@@ -3,7 +3,7 @@
 
 use klaw_ops::{
     home_dir, kst_date_hms, kst_iso8601, now_unix, now_unix_secs, parse_json, read_env_file,
-    try_flock_exclusive, JVal,
+    try_flock_exclusive, write_atomic, JVal,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -253,18 +253,33 @@ impl Publisher {
         self.code = self.get_code()?;
         self.get_report()?;
         let gh = self.state.join("github.json");
+        let gh_tmp = self.state.join("github.json.tmp");
+        let _ = fs::remove_file(&gh_tmp);
         let ghs = gh.to_string_lossy().to_string();
-        if let Err(e) = self.tool(&["github", "--out", &ghs], "GitHub 읽기") {
+        let gh_tmps = gh_tmp.to_string_lossy().to_string();
+        let gh_res = self
+            .tool(&["github", "--out", &gh_tmps], "GitHub 읽기")
+            .and_then(|_| {
+                if !is_valid_json_obj_file(&gh_tmp) {
+                    Err("GitHub 읽기: 출력 JSON이 올바르지 않음".to_string())
+                } else {
+                    fs::rename(&gh_tmp, &gh).map_err(|e| format!("GitHub 읽기: {e}"))
+                }
+            });
+        if let Err(e) = gh_res {
+            let _ = fs::remove_file(&gh_tmp);
+            self.errors.push(e.clone());
             if files.is_empty() {
-                self.errors.push(e);
                 return Ok(false);
             }
-            eprintln!("{e}");
-            let fallback = format!(
-                "{{\"at\":{},\"error\":\"읽지 못함\"}}",
-                klaw_ops::json_escape(&kst_iso8601(now_unix_secs()))
-            );
-            let _ = fs::write(&gh, fallback);
+            eprintln!("경고: {e}");
+            if !has_valid_github_cache(&gh) {
+                let fallback = format!(
+                    "{{\"at\":{},\"error\":\"읽지 못함\"}}",
+                    klaw_ops::json_escape(&kst_iso8601(now_unix_secs()))
+                );
+                let _ = write_atomic(&gh, &fallback);
+            }
         }
 
         let tmp = self.state.join("items");
@@ -354,8 +369,59 @@ impl Publisher {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrReportMode {
+    Run { tick: bool },
+    Help,
+}
+
+const IR_REPORT_USAGE: &str = "사용법: klaw-ir-report [--tick] [--help]";
+
+fn parse_args(args: &[String]) -> Result<IrReportMode, String> {
+    match args {
+        [] => Ok(IrReportMode::Run { tick: false }),
+        [a] => match a.as_str() {
+            "--tick" => Ok(IrReportMode::Run { tick: true }),
+            "-h" | "--help" => Ok(IrReportMode::Help),
+            _ => Err(format!("klaw-ir-report: 알 수 없는 인자: {a}\n{IR_REPORT_USAGE}")),
+        },
+        _ => Err(format!(
+            "klaw-ir-report: 지원하지 않는 인자 조합: {}\n{IR_REPORT_USAGE}",
+            args.join(" ")
+        )),
+    }
+}
+
+fn has_valid_github_cache(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_json(&s))
+        .and_then(|v| v.as_obj().cloned())
+        .map(|o| !o.contains_key("error"))
+        .unwrap_or(false)
+}
+
+fn is_valid_json_obj_file(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_json(&s))
+        .and_then(|v| v.as_obj().cloned())
+        .is_some()
+}
+
 fn main() {
-    let tick = env::args().any(|a| a == "--tick");
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let tick = match parse_args(&cli_args) {
+        Ok(IrReportMode::Help) => {
+            println!("{IR_REPORT_USAGE}");
+            return;
+        }
+        Ok(IrReportMode::Run { tick }) => tick,
+        Err(msg) => {
+            eprintln!("{msg}");
+            process::exit(2);
+        }
+    };
     let conf_path = env::var("KLAW_IR_CONF")
         .ok()
         .filter(|s| !s.is_empty())
@@ -378,7 +444,7 @@ fn main() {
     let cfg = read_env_file(&conf_path);
     if cfg.is_empty() {
         eprintln!("설정이 없음: ir-report.env");
-        process::exit(if tick { 0 } else { 2 });
+        process::exit(2);
     }
     let _ = fs::create_dir_all(&state_dir);
     let Ok(lock_file) = OpenOptions::new()
@@ -436,13 +502,11 @@ fn main() {
         "errors".to_string(),
         JVal::Arr(pub_.errors.iter().cloned().map(JVal::Str).collect()),
     );
-    if daily || made {
-        st.insert("daily".to_string(), JVal::Str(today.clone()));
-    }
     if made {
+        st.insert("daily".to_string(), JVal::Str(today.clone()));
         st.insert("made".to_string(), JVal::Str(kst_iso8601(now_unix_secs())));
     }
-    let _ = fs::write(&status_path, JVal::Obj(st).to_json());
+    let _ = write_atomic(&status_path, &JVal::Obj(st).to_json());
     for e in &pub_.errors {
         eprintln!("실패: {e}");
     }
@@ -450,4 +514,19 @@ fn main() {
         println!("보고서 {today} 을 만듦");
     }
     process::exit(if pub_.errors.is_empty() { 0 } else { 1 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_args() {
+        assert_eq!(parse_args(&[]), Ok(IrReportMode::Run { tick: false }));
+        assert_eq!(parse_args(&["--tick".into()]), Ok(IrReportMode::Run { tick: true }));
+        assert_eq!(parse_args(&["--help".into()]), Ok(IrReportMode::Help));
+        assert_eq!(parse_args(&["-h".into()]), Ok(IrReportMode::Help));
+        assert!(parse_args(&["--tik".into()]).is_err());
+        assert!(parse_args(&["--tick".into(), "--extra".into()]).is_err());
+    }
 }
