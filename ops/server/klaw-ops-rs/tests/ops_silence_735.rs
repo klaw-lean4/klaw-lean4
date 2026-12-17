@@ -984,6 +984,10 @@ fn ir_report_bad_rename_does_not_overwrite_existing_bad_735() {
         "기존 .bad 를 덮어쓰면 안 된다"
     );
     assert!(!fx.inbox.join("build1.json").exists());
+    assert!(
+        fx.inbox.join("build1.json.bad.2").is_file(),
+        "새 이름으로 옮겨야 기존 .bad 를 덮지 않는다"
+    );
 }
 
 #[test]

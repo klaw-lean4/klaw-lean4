@@ -643,7 +643,6 @@ fn main() {
                     if errors_changed {
                         if let Err(e) = fire_notify(&notify_cmd, &payload, dry_run, timeout) {
                             eprintln!("psi_guard: {e}");
-                            exit_code = 1;
                         }
                     }
                 }
