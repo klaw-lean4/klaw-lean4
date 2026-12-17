@@ -104,6 +104,58 @@ fn default_fonts() -> Fonts {
     }
 }
 
+fn absolutize(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path)
+}
+
+static TMP_PDF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn temp_pdf_path(out_dir: &Path, lang: &str) -> PathBuf {
+    let seq = TMP_PDF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    out_dir.join(format!(
+        ".tmp-{}-{seq}-{nanos}-klaw-guide-{lang}.pdf",
+        std::process::id()
+    ))
+}
+
+/// 예측 불가능한 고유 임시 PDF 경로를 O_CREAT|O_EXCL 로 배타 생성해 dangling symlink 추적을 차단한다 (#630).
+fn prepare_temp_pdf(out_dir: &Path, lang: &str) -> Result<PathBuf, String> {
+    for _ in 0..16 {
+        let p = temp_pdf_path(out_dir, lang);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("임시 PDF 생성 실패 ({}): {e}", p.display())),
+        }
+    }
+    Err("고유 임시 PDF 경로를 확보하지 못함".into())
+}
+
+pub(crate) fn verify_pdf_output(pdf: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(pdf)
+        .map_err(|e| format!("PDF 출력이 생성되지 않음 ({}): {e}", pdf.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("PDF 출력이 심볼릭 링크임: {}", pdf.display()));
+    }
+    if !meta.file_type().is_file() || meta.len() < 5 {
+        return Err(format!("PDF 출력이 너무 작거나 비어 있음: {}", pdf.display()));
+    }
+    let mut header = [0u8; 5];
+    let mut file = fs::File::open(pdf)
+        .map_err(|e| format!("PDF 출력을 열지 못함 ({}): {e}", pdf.display()))?;
+    use std::io::Read;
+    file.read_exact(&mut header)
+        .map_err(|e| format!("PDF 출력 헤더를 읽지 못함 ({}): {e}", pdf.display()))?;
+    if &header != b"%PDF-" {
+        return Err(format!("PDF 출력 헤더가 올바르지 않음: {}", pdf.display()));
+    }
+    Ok(())
+}
+
 fn which_exists(bin: &str) -> bool {
     Command::new("which")
         .arg(bin)
@@ -265,7 +317,46 @@ fn write_stubs(td: &Path) -> Vec<&'static str> {
     out
 }
 
+fn write_manifest_entry(
+    out_dir: &Path,
+    lang: &str,
+    src_hash: &str,
+    chapters_len: usize,
+    built: &str,
+    basis: &str,
+) -> Result<(), String> {
+    let man_path = out_dir.join("manifest.json");
+    let mut man: Map<String, Value> = fs::read_to_string(&man_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    man.insert(
+        lang.to_string(),
+        json!({
+            "pdf": format!("klaw-guide-{lang}.pdf"),
+            "source_sha256": src_hash,
+            "chapters": chapters_len,
+            "built": built,
+            "head": basis,
+        }),
+    );
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(man)).unwrap()
+    );
+    fs::write(&man_path, text).map_err(|e| format!("manifest.json 쓰기 실패: {e}"))
+}
+
 fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bool) -> i32 {
+    // pandoc 실행 도중 원문이 바뀌어도 빌드한 입력 기준 해시만 manifest 에 기록되도록 읽기 전에 스냅샷한다 (#630).
+    let src_hash = match source_hash(root, lang) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            return 1;
+        }
+    };
     let (chapters, errors) = load_chapters(root);
     let lang_errors: Vec<&String> = errors
         .iter()
@@ -281,6 +372,17 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let basis = git(root, &["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let built = today_iso();
     let md = assemble(root, lang, &chs);
+    let unchanged = match source_hash(root, lang) {
+        Ok(h) => h == src_hash,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            return 1;
+        }
+    };
+    if !unchanged {
+        eprintln!("빌드 입력을 읽는 동안 docs/guide/{lang}/ 원문이 변경되었습니다.");
+        return 1;
+    }
     if let Err(e) = fs::create_dir_all(out_dir) {
         eprintln!("출력 디렉터리 생성 실패: {e}");
         return 1;
@@ -352,18 +454,31 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let src = td.join("book.md");
     let pre = td.join("pre.tex");
     let metafile = td.join("meta.json");
-    let _ = fs::write(&src, &md);
-    let _ = fs::write(&pre, &pre_tex);
-    let _ = fs::write(&metafile, serde_json::to_string(&meta).unwrap());
+    if let Err(e) = fs::write(&src, &md)
+        .and_then(|()| fs::write(&pre, &pre_tex))
+        .and_then(|()| fs::write(&metafile, serde_json::to_string(&meta).unwrap()))
+    {
+        eprintln!("임시 빌드 파일 쓰기 실패: {e}");
+        let _ = fs::remove_dir_all(&td);
+        return 1;
+    }
 
     let pdf = out_dir.join(format!("klaw-guide-{lang}.pdf"));
+    let tmp_pdf = match prepare_temp_pdf(out_dir, lang) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            let _ = fs::remove_dir_all(&td);
+            return 1;
+        }
+    };
     let guide_tools = root.join("docs/guide/tools");
     let stubs = write_stubs(&td);
     let mut cmd = Command::new("pandoc");
     cmd.current_dir(&td)
         .arg(&src)
         .arg("-o")
-        .arg(&pdf)
+        .arg(&tmp_pdf)
         .args(["-f", "markdown-tex_math_dollars-raw_tex-implicit_figures-smart"])
         .arg("--metadata-file")
         .arg(&metafile)
@@ -392,35 +507,29 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let _ = fs::remove_dir_all(&td);
     match status {
         Ok(s) if s.success() => {}
-        Ok(s) => return s.code().unwrap_or(1),
+        Ok(s) => {
+            let _ = fs::remove_file(&tmp_pdf);
+            return s.code().unwrap_or(1);
+        }
         Err(e) => {
             eprintln!("pandoc 실행 실패: {e}");
+            let _ = fs::remove_file(&tmp_pdf);
             return 1;
         }
     }
+    if let Err(e) = verify_pdf_output(&tmp_pdf) {
+        eprintln!("{e}");
+        let _ = fs::remove_file(&tmp_pdf);
+        return 1;
+    }
+    if let Err(e) = fs::rename(&tmp_pdf, &pdf) {
+        eprintln!("PDF 출력 이동 실패: {e}");
+        let _ = fs::remove_file(&tmp_pdf);
+        return 1;
+    }
 
-    let man_path = out_dir.join("manifest.json");
-    let mut man: Map<String, Value> = fs::read_to_string(&man_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    man.insert(
-        lang.to_string(),
-        json!({
-            "pdf": format!("klaw-guide-{lang}.pdf"),
-            "source_sha256": source_hash(root, lang),
-            "chapters": chs.len(),
-            "built": built,
-            "head": basis,
-        }),
-    );
-    let text = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(man)).unwrap()
-    );
-    if let Err(e) = fs::write(&man_path, text) {
-        eprintln!("manifest.json 쓰기 실패: {e}");
+    if let Err(e) = write_manifest_entry(out_dir, lang, &src_hash, chs.len(), &built, &basis) {
+        eprintln!("{e}");
         return 1;
     }
     0
@@ -499,7 +608,20 @@ pub fn run(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let out = out_dir.unwrap_or_else(|| root.join("docs/guide/pdf"));
+    let root = match absolutize(&root) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("루트 경로 정규화 실패: {e}");
+            return 1;
+        }
+    };
+    let out = match absolutize(&out_dir.unwrap_or_else(|| root.join("docs/guide/pdf"))) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("출력 경로 정규화 실패: {e}");
+            return 1;
+        }
+    };
     let target_langs: Vec<&str> = if langs.is_empty() {
         LANGS.to_vec()
     } else {
@@ -514,4 +636,80 @@ pub fn run(args: &[String]) -> i32 {
         rc |= build_one(&root, lang, &fonts, &out, md_only);
     }
     rc
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolutize_makes_relative_out_path_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let out = absolutize(Path::new(".")).unwrap();
+        assert!(out.is_absolute());
+        assert_eq!(out, cwd);
+        let nested = absolutize(Path::new("relative/out")).unwrap();
+        assert_eq!(nested, cwd.join("relative/out"));
+    }
+
+    #[test]
+    fn verify_pdf_output_rejects_missing_and_empty_files() {
+        let dir = std::env::temp_dir().join(format!("klaw_guide_pdf_verify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("klaw-guide-en.pdf");
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "not a pdf\n").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "1234").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "%PDF-fake\n").unwrap();
+        assert!(verify_pdf_output(&pdf).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_pdf_path_keeps_pdf_extension_for_pandoc() {
+        let tmp1 = temp_pdf_path(Path::new("/tmp/out"), "ko");
+        let tmp2 = temp_pdf_path(Path::new("/tmp/out"), "ko");
+        assert_ne!(tmp1, tmp2, "임시 PDF 경로는 호출마다 고유해야 함");
+        assert_eq!(tmp1.extension().and_then(|s| s.to_str()), Some("pdf"));
+        assert!(tmp1
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with('.')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_pdf_output_rejects_symlinks_and_prepare_temp_pdf_creates_regular_file() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("klaw_guide_symlink_630_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("real.pdf");
+        fs::write(&target, b"%PDF-1.7\nok\n").unwrap();
+        let link = dir.join("link.pdf");
+        symlink(&target, &link).unwrap();
+        assert!(verify_pdf_output(&link).is_err(), "심볼릭 링크 PDF 는 거부되어야 함");
+
+        let dangling = dir.join("dangling.pdf");
+        symlink(dir.join("outside.pdf"), &dangling).unwrap();
+        assert!(verify_pdf_output(&dangling).is_err());
+
+        let tmp = prepare_temp_pdf(&dir, "ko").unwrap();
+        let meta = fs::symlink_metadata(&tmp).unwrap();
+        assert!(!meta.file_type().is_symlink() && meta.file_type().is_file());
+
+        // manifest 에는 빌드 전 스냅샷 해시가 기록되어 빌드 중 원문 수정 시 stale 로 탐지된다 (#630)
+        write_manifest_entry(&dir, "ko", "before_hash", 1, "2026-12-17", "deadbeef").unwrap();
+        let man: Value = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(man["ko"]["source_sha256"].as_str(), Some("before_hash"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

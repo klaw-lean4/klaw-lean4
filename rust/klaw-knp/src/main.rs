@@ -22,25 +22,57 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+const KNOWN_FLAGS: &[&str] = &[
+    "texts",
+    "out",
+    "templates",
+    "jobs",
+    "window",
+    "kiwi-lib",
+    "kiwi-model",
+];
+
+fn parse_cli_opts(args: &[String]) -> Result<HashMap<String, String>, String> {
+    let mut opt: HashMap<String, String> = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        let Some(k) = raw.strip_prefix("--") else {
+            return Err(format!("알 수 없는 위치 인자: {raw}\n{USAGE}"));
+        };
+        if !KNOWN_FLAGS.contains(&k) {
+            return Err(format!("지원하지 않는 플래그: {raw}\n{USAGE}"));
+        }
+        let Some(v) = args.get(i + 1) else {
+            return Err(format!("플래그 값이 비어 있음: {raw}\n{USAGE}"));
+        };
+        if v.starts_with("--") {
+            return Err(format!("플래그 값이 누락됨: {raw} (다음 인자: {v})\n{USAGE}"));
+        }
+        opt.insert(k.to_string(), v.clone());
+        i += 2;
+    }
+    Ok(opt)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().cloned().unwrap_or_default();
     if cmd != "table" && cmd != "tokens" && cmd != "bodies" {
         die(USAGE);
     }
-    let mut opt: HashMap<String, String> = HashMap::new();
-    let mut i = 1;
-    while i < args.len() {
-        let k = args[i].trim_start_matches("--").to_string();
-        let v = args.get(i + 1).cloned().unwrap_or_else(|| die(USAGE));
-        opt.insert(k, v);
-        i += 2;
-    }
-    let jobs: usize = opt.get("jobs").map(|x| x.parse().unwrap()).unwrap_or(0);
+    let opt = parse_cli_opts(&args[1..]).unwrap_or_else(|e| die(&e));
+    let jobs: usize = opt
+        .get("jobs")
+        .map(|x| x.parse().unwrap_or_else(|_| die(&format!("잘못된 --jobs 값: {x}"))))
+        .unwrap_or(0);
     if jobs > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global().unwrap();
     }
-    let window: usize = opt.get("window").map(|x| x.parse().unwrap()).unwrap_or(4096);
+    let window: usize = opt
+        .get("window")
+        .map(|x| x.parse().unwrap_or_else(|_| die(&format!("잘못된 --window 값: {x}"))))
+        .unwrap_or(4096);
     let an = Analyzer::load(opt.get("kiwi-lib").map(|s| s.as_str()), opt.get("kiwi-model").map(|s| s.as_str()))
         .unwrap_or_else(|e| die(&e));
     let rd = BufReader::new(File::open(opt.get("texts").unwrap_or_else(|| die(USAGE))).unwrap_or_else(|e| die(&format!("texts: {e}"))));
@@ -134,4 +166,24 @@ fn main() {
         w.flush().unwrap();
     }
     eprintln!("klaw-knp: {cmd} texts={n}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_opts_rejects_unknown_and_dangling_flags() {
+        let ok = parse_cli_opts(&["--texts".into(), "a.jsonl".into(), "--jobs".into(), "2".into()]);
+        assert!(ok.is_ok());
+
+        let unknown = parse_cli_opts(&["--typo-flag".into(), "123".into()]);
+        assert!(unknown.is_err(), "미지원 플래그는 오류여야 함 (#538)");
+
+        let dangling = parse_cli_opts(&["--texts".into(), "--jobs".into(), "2".into()]);
+        assert!(dangling.is_err(), "값 누락 플래그는 오류여야 함 (#538)");
+
+        let pos = parse_cli_opts(&["positional".into()]);
+        assert!(pos.is_err(), "위치 인자는 오류여야 함 (#538)");
+    }
 }

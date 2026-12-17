@@ -516,14 +516,14 @@ pub struct WorkOut {
     pub st: Option<Value>,
     pub shard_lines: Vec<(&'static str, u32, Vec<u8>)>,
     pub typing: Vec<Value>,
-    pub expired: [(&'static str, i64); 4],
+    pub expired: [(&'static str, i64); 5],
     pub cached: bool,
     pub err: Option<String>,
 }
 
 /// `absorb` 의 샤드 줄: norms → qtys → defs → dls.
-/// 효력 기한이 지난 조항(#214): 규범은 표지를 단 채 보내고, 수치·정의·기한은 여기서 뺀다.
-pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static str, u32, Vec<u8>)>, [(&'static str, i64); 4])> {
+/// 효력 기한이 지난 조항(#214, #643): 규범은 표지를 단 채 보내고, 수치·정의·기한·법률유보(typing)는 여기서 빼고 집계한다.
+pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static str, u32, Vec<u8>)>, [(&'static str, i64); 5])> {
     let g = |v: &Value, k: &str| -> R<String> { Ok(klaw_rec::text::py_str(key(v, k)?)) };
     let count_exp = |rows: &[Value]| rows.iter().filter(|x| x.get("expired").is_some()).count() as i64;
     let exp = [
@@ -531,6 +531,7 @@ pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static
         ("qty", count_exp(&r.qtys)),
         ("def", count_exp(&r.defs)),
         ("deadline", count_exp(&r.dls)),
+        ("typing", count_exp(&r.typing)),
     ];
     let mut out = Vec::with_capacity(r.norms.len() + r.qtys.len() + r.defs.len() + r.dls.len());
     for n in &r.norms {
@@ -584,10 +585,16 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
                     let (lines, exp) = shard_lines(&recs, env.style)?;
                     CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
+                    let active_typing = recs
+                        .typing
+                        .into_iter()
+                        .filter(|t| t.get("expired").is_none())
+                        .collect();
                     return Ok(WorkOut {
                         st: Some(st),
                         shard_lines: lines,
-                        typing: recs.typing,
+                        typing: active_typing,
                         expired: exp,
                         cached: true,
                         err: None,
@@ -601,10 +608,32 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let sig = law_input_sig(law);
     let cache_state = read_cache_state(&path, law, env.version, &sig)?;
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    let (res, cached) = match cache_state {
-        SemCacheState::Exact(r) => (r, true),
-        other => {
-            let prev_map = match &other {
+    let mut cached = false;
+    let mut processed = None;
+    match &cache_state {
+        SemCacheState::Exact(res) => {
+            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
+            // 폐기하고 다시 분석한다 (#490).
+            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
+                Ok(pair) => {
+                    cached = true;
+                    processed = Some(pair);
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        SemCacheState::Partial(_) => {}
+        SemCacheState::Miss => {
+            // 버전·해시 불일치 또는 손상된 기존 캐시 파일이 재분석 실패 뒤에도 남지 않도록 미리 제거한다 (#490).
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let (st, recs) = match processed {
+        Some(pair) => pair,
+        None => {
+            let prev_map = match &cache_state {
                 SemCacheState::Partial(m) => Some(m),
                 _ => None,
             };
@@ -621,23 +650,31 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             meta.insert("arts".into(), Value::Array(arts_meta));
             let mut tmp = path.clone().into_os_string();
             tmp.push(format!(".{}.tmp", std::process::id()));
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?);
-            f.write_all(&pyjson::line(&Value::Object(meta), env.style)).map_err(|e| e.to_string())?;
-            let mut buf = Vec::with_capacity(512);
-            for r in &res {
-                buf.clear();
-                pyjson::write(&mut buf, r, env.style);
-                buf.push(b'\n');
-                f.write_all(&buf).map_err(|e| e.to_string())?;
+            let write_res = (|| -> R<()> {
+                let mut f = std::io::BufWriter::new(
+                    std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?,
+                );
+                f.write_all(&pyjson::line(&Value::Object(meta), env.style))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = Vec::with_capacity(512);
+                for r in &res {
+                    buf.clear();
+                    pyjson::write(&mut buf, r, env.style);
+                    buf.push(b'\n');
+                    f.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+                f.into_inner().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
             }
-            f.into_inner().map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            (res, false)
+            klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
     };
-    let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
-    drop(res);
     let t_out = std::time::Instant::now();
     if let Some(r) = &env.rec {
         if r.todo.contains(&id) {
@@ -647,20 +684,171 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     }
     let (lines, exp) = shard_lines(&recs, env.style)?;
     CACHE_IO_NS.fetch_add(t_out.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: recs.typing, expired: exp, cached, err: None })
+    let active_typing = recs
+        .typing
+        .into_iter()
+        .filter(|t| t.get("expired").is_none())
+        .collect();
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, err: None })
 }
 
 /// `_worker((law, out, ctx))`. 실패한 법령은 err 만 채운다(파이썬은 `f"{type(e).__name__}: {e}"`).
 pub fn worker(law: &Value, env: &Env) -> WorkOut {
     match work_inner(law, env) {
         Ok(w) => w,
-        Err(e) => WorkOut { st: None, shard_lines: vec![], typing: vec![], expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0)], cached: false, err: Some(e) },
+        Err(e) => {
+            if let Ok(id_v) = key(law, "id") {
+                let id = klaw_rec::text::py_str(id_v);
+                let _ = std::fs::remove_file(env.sem_dir.join(format!("{id}.jsonl")));
+                if let Some(r) = &env.rec {
+                    let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
+                }
+            }
+            WorkOut {
+                st: None,
+                shard_lines: vec![],
+                typing: vec![],
+                expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
+                cached: false,
+                err: Some(e),
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn issue_643_expired_typing_excluded_and_counted_in_fresh_and_cached() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_sem_643_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sem_dir = dir.join("sem");
+        let rec_dir = sem_dir.join("_rec");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let law = json!({
+            "id": "E643",
+            "name": "테스트법 시행령",
+            "kind": "대통령령",
+            "sha256": "abc643",
+            "expired": [[1000, 0, 0, [2020, 1, 1], true]],
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(만료 의무) 사업자는 영업비밀을 신고하여야 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "text": "제2조(현행 의무) 사업자는 시설현황을 보고하여야 한다.",
+                    "paras": []
+                }
+            ]
+        });
+
+        let rec_ver = klaw_rec::recpkl::P::Int(1);
+        let mut todo_all = HashSet::new();
+        todo_all.insert("E643".to_string());
+        let env_fresh = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+        };
+        let w1 = worker(&law, &env_fresh);
+        assert!(w1.err.is_none(), "fresh err: {:?}", w1.err);
+        assert_eq!(w1.typing.len(), 1, "만료 조문은 typing에서 제외돼야 함: {:?}", w1.typing);
+        assert_eq!(w1.typing[0]["art"], json!(2000));
+        assert!(w1.typing[0].get("expired").is_none());
+        let exp1: HashMap<&str, i64> = w1.expired.into_iter().collect();
+        assert_eq!(exp1.get("typing"), Some(&1), "expired_records[typing] 누락: {:?}", exp1);
+
+        // 2차 실행: recpkl 캐시 히트 경로에서도 동일하게 만료 typing 제외·집계
+        let empty_todo = HashSet::new();
+        let env_cached = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+        };
+        let w2 = worker(&law, &env_cached);
+        assert!(w2.err.is_none(), "cached err: {:?}", w2.err);
+        assert!(w2.cached, "recpkl 캐시 히트 기대");
+        assert_eq!(w2.typing.len(), 1, "캐시 히트에서도 만료 typing 제외돼야 함: {:?}", w2.typing);
+        assert_eq!(w2.typing[0]["art"], json!(2000));
+        let exp2: HashMap<&str, i64> = w2.expired.into_iter().collect();
+        assert_eq!(exp2.get("typing"), Some(&1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_640_sem_law_to_records_end_to_end() {
+        let law = json!({
+            "id": "L640",
+            "name": "전력망법",
+            "kind": "법률",
+            "org": "",
+            "articles": [
+                {
+                    "code": 2000,
+                    "text": "",
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "① 이 항에서 사용하는 용어의 뜻은 다음과 같다.",
+                            "items": [
+                                {"no": 1000, "text": "1. \"전용구역\"이란 제1항의 관할 구역을 말한다."},
+                                {"no": 2000, "text": "2. \"단서시설\"이란 토지에 정착하는 영구 구조물을 말한다. 다만, 임시천막은 제외한다."}
+                            ]
+                        },
+                        {
+                            "no": 2,
+                            "text": "② 이 법에서 \"전역용어\"란 국가 전력망 설비를 말한다.",
+                            "items": []
+                        },
+                        {
+                            "no": 3,
+                            "text": "③ 이 법에서 무인용어란 지역 배전망 설비를 말한다.",
+                            "items": []
+                        }
+                    ]
+                }
+            ]
+        });
+        let rows = sem_law(&law).expect("sem_law");
+        let (_st, recs) = klaw_rec::process_rows(&law, &rows, None, None, None).expect("process_rows");
+        let by_term: HashMap<String, (&str, &str)> = recs
+            .defs
+            .iter()
+            .map(|d| {
+                (
+                    d["term"].as_str().unwrap().to_string(),
+                    (d["scope"].as_str().unwrap(), d["scope_key"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(by_term.get("전용구역"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("단서시설"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("전역용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("무인용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+    }
 
     fn sample_law(sha: &str, art2_text: &str, art3_future: bool) -> Value {
         json!({
@@ -887,3 +1075,4 @@ mod tests {
         assert!(j.get("cache_io_ms").is_some());
     }
 }
+

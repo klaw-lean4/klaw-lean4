@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DOC_SCOPES: &[(&str, &str, &str, &str, &str)] = &[
@@ -68,6 +69,7 @@ pub struct CorpusMetrics {
     pub resolved: u64,
     pub quantity_conflicts: u64,
     pub definition_conflicts: u64,
+    pub farkas_conflicts: u64,
     pub typing_candidates: u64,
     pub audit_declarations: u64,
 }
@@ -154,15 +156,37 @@ fn count_jsonl(path: &Path) -> u64 {
 }
 
 fn audit_count(dir: &Path) -> u64 {
-    let rx = Regex::new(r"axiom audit ok:\s*(\d+)\s*declarations").expect("valid audit regex");
-    for rel in ["lake.log", "lean/lake.log", "lean/.lake/check.log"] {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new(r"(?:(\S+\.lean):\d+:\d+:\s*)?axiom audit ok:\s*(\d+)\s*declarations")
+            .expect("valid audit regex")
+    });
+    for rel in [
+        "lake.log",
+        "lean/lake.log",
+        "lean/audit.log",
+        "audit.log",
+        "lean/.lake/check.log",
+    ] {
         let p = dir.join(rel);
         if p.is_file() {
             if let Ok(text) = fs::read_to_string(&p) {
-                if let Some(last) = rx.captures_iter(&text).last() {
-                    if let Ok(n) = last[1].parse::<u64>() {
-                        return n;
+                let mut by_file: BTreeMap<String, u64> = BTreeMap::new();
+                let mut fallback: Option<u64> = None;
+                for cap in rx.captures_iter(&text) {
+                    if let Ok(n) = cap[2].parse::<u64>() {
+                        if let Some(m) = cap.get(1) {
+                            by_file.insert(m.as_str().to_string(), n);
+                        } else {
+                            fallback = Some(n);
+                        }
                     }
+                }
+                if !by_file.is_empty() {
+                    return by_file.values().sum();
+                }
+                if let Some(n) = fallback {
+                    return n;
                 }
             }
         }
@@ -205,13 +229,13 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
         }
         let mut combined = CorpusMetrics {
             laws: rows[0].laws,
-            roundtrip_checked: rows[0].roundtrip_checked,
-            roundtrip_ok: rows[0].roundtrip_ok,
             ..Default::default()
         };
         for r in &rows {
             combined.refs += r.refs;
             combined.refs_ok += r.refs_ok;
+            combined.roundtrip_checked += r.roundtrip_checked;
+            combined.roundtrip_ok += r.roundtrip_ok;
             combined.structural_faults += r.structural_faults;
             combined.delegation_candidates += r.delegation_candidates;
             combined.units += r.units;
@@ -220,8 +244,23 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
             combined.resolved += r.resolved;
             combined.quantity_conflicts += r.quantity_conflicts;
             combined.definition_conflicts += r.definition_conflicts;
+            combined.farkas_conflicts += r.farkas_conflicts;
             combined.typing_candidates += r.typing_candidates;
             combined.audit_declarations += r.audit_declarations;
+        }
+        if let Some(merged_s) = summary.as_ref() {
+            if let Some(v) = merged_s.get("laws").and_then(Value::as_u64) {
+                combined.laws = v;
+            }
+            if let Some(v) = merged_s.get("roundtrip_checked").and_then(Value::as_u64) {
+                combined.roundtrip_checked = v;
+            }
+            if let Some(v) = merged_s.get("roundtrip_ok").and_then(Value::as_u64) {
+                combined.roundtrip_ok = v;
+            }
+        }
+        if combined.audit_declarations == 0 {
+            combined.audit_declarations = audit_count(&dir);
         }
         return Some(combined);
     }
@@ -260,6 +299,7 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
         resolved: count_jsonl(&dir.join("resolved.jsonl")),
         quantity_conflicts: count_jsonl(&dir.join("quantity_conflicts.jsonl")),
         definition_conflicts: count_jsonl(&dir.join("definition_conflicts.jsonl")),
+        farkas_conflicts: count_jsonl(&dir.join("farkas_conflicts.jsonl")),
         typing_candidates: count_jsonl(&dir.join("typing.jsonl")),
         audit_declarations: audit_count(&dir),
     })
@@ -1408,7 +1448,8 @@ pub fn check_repo(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     let code_rx = Regex::new(r"(?s)```.*?```").expect("valid code regex");
     let heading_rx = Regex::new(r"(?m)^#{1,6}\s+(.+)$").expect("valid heading regex");
-    let link_rx = Regex::new(r"\]\(([^)\s]+)\)").expect("valid link regex");
+    let link_rx = Regex::new(r#"\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)"#)
+        .expect("valid link regex");
     let warn_adj_rx = Regex::new(r"<!-- AUTO_CORPUS_REPORT_END -->\s*> \[!WARNING\]\n")
         .expect("valid warning regex");
     let snap_rx =
@@ -1492,7 +1533,9 @@ pub fn check_repo(root: &Path) -> Vec<String> {
         let mut slugs = Vec::new();
         for cap in heading_rx.captures_iter(&no_code) {
             let h = &cap[1];
-            if h.chars().any(|c| ('\u{1F300}'..='\u{1FAFF}').contains(&c)) {
+            if h.chars()
+                .any(|c| ('\u{1F300}'..='\u{1FAFF}').contains(&c) || ('\u{2600}'..='\u{27BF}').contains(&c))
+            {
                 errs.push(format!("{name}: 제목에 이모지 포함: {h}"));
             }
             slugs.push(github_slug(h));
@@ -1518,7 +1561,7 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             }
         }
 
-        let hits = crate::sensitive_guard::check("Write", &serde_json::json!({ "content": txt }));
+        let hits = crate::sensitive_guard::check_text(&txt);
         for h in hits {
             errs.push(format!("{name}: 민감 정보 탐지: {h}"));
         }
@@ -1644,7 +1687,11 @@ fn run_build(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some(en_path) = readme_en.filter(|p| p.is_file()) {
+    if let Some(en_path) = readme_en {
+        if !en_path.is_file() {
+            eprintln!("--readme-en 파일이 없습니다: {}", en_path.display());
+            return 1;
+        }
         if let Err(e) = update_readme_en_build(&en_path, &log, elapsed, date_override.as_deref()) {
             eprintln!("{e}");
             return 1;
@@ -1732,7 +1779,11 @@ fn run_corpus(args: &[String]) -> i32 {
     if !ko_ok {
         return 1;
     }
-    if let Some(en_path) = readme_en.filter(|p| p.is_file()) {
+    if let Some(en_path) = readme_en {
+        if !en_path.is_file() {
+            eprintln!("--readme-en 파일이 없습니다: {}", en_path.display());
+            return 1;
+        }
         if let Err(e) = update_readme_en_corpus(
             &en_path,
             &snap,
@@ -1981,11 +2032,21 @@ mod tests {
         assert_eq!(m.refs, 20);
         assert_eq!(m.structural_faults, 4);
         assert_eq!(m.audit_declarations, 24);
-        // 최상위 병합 summary.json 이 존재해도 샤드의 conflicts.jsonl·lake.log 를 누락하지 않는다.
-        fs::write(law.join("summary.json"), r#"{"laws":9,"refs":20,"shards":["p00","p01"]}"#).unwrap();
+        // 최상위 병합 summary.json 이 존재하면 비가산 필드(laws 등)를 병합본으로 보정하면서 샤드의 conflicts·audit 은 유지한다.
+        fs::write(law.join("summary.json"), r#"{"laws":18,"refs":20,"roundtrip_checked":14,"roundtrip_ok":12,"shards":["p00","p01"]}"#).unwrap();
+        fs::create_dir_all(law.join("p00/lean")).unwrap();
+        fs::remove_file(law.join("p00/lake.log")).unwrap();
+        fs::write(
+            law.join("p00/lean/audit.log"),
+            "info: KLawC/Refs/R0.lean:1:0: axiom audit ok: 5 declarations\ninfo: KLawC/Refs/R1.lean:1:0: axiom audit ok: 7 declarations\n",
+        )
+        .unwrap();
         fs::write(law.join("p00/conflicts.jsonl"), "{}\n").unwrap();
         fs::write(law.join("p01/conflicts.jsonl"), "{}\n{}\n").unwrap();
         let m2 = load_corpus_metrics(&root, "law").unwrap();
+        assert_eq!(m2.laws, 18);
+        assert_eq!(m2.roundtrip_checked, 14);
+        assert_eq!(m2.roundtrip_ok, 12);
         assert_eq!(m2.conflicts, 3);
         assert_eq!(m2.audit_declarations, 24);
         fs::create_dir_all(law.join("p02")).unwrap();
@@ -2044,6 +2105,61 @@ mod tests {
         assert!(en_after.contains("<h3>20</h3>"));
         assert!(en_after.contains("<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->"));
         assert!(en_after.contains("837 declarations passed (0 Lean warnings)"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_readme_en_fails_and_check_catches_titled_links_and_symbol_emoji() {
+        let tmp = temp_dir("659");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = tmp.join("README.md");
+        let en = tmp.join("README.en.md");
+        fs::copy(repo.join("README.md"), &ko).unwrap();
+        fs::copy(repo.join("README.en.md"), &en).unwrap();
+        let log = tmp.join("check.log");
+        fs::write(&log, "PASS: a\n총 실행 시간: 1s\ninfo: axiom audit ok: 1 declarations\nCHECK OK\n").unwrap();
+        let out = make_synthetic_corpus(&tmp);
+        let missing_en = tmp.join("DOES_NOT_EXIST.en.md");
+
+        // 존재하지 않는 --readme-en 경로는 침묵 무시 대신 실패(exit 1)해야 한다.
+        assert_eq!(
+            run(&[
+                "build".into(),
+                "--log".into(),
+                log.to_string_lossy().into_owned(),
+                "--readme".into(),
+                ko.to_string_lossy().into_owned(),
+                "--readme-en".into(),
+                missing_en.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
+        assert_eq!(
+            run(&[
+                "corpus".into(),
+                "--snapshot".into(),
+                tmp.join("2026-12-14").to_string_lossy().into_owned(),
+                "--out".into(),
+                out.to_string_lossy().into_owned(),
+                "--readme".into(),
+                ko.to_string_lossy().into_owned(),
+                "--readme-en".into(),
+                missing_en.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
+
+        // 제목이 붙은 깨진 상대 링크·내부 앵커 및 기호 이모지 제목을 탐지해야 한다.
+        let mut ko_bad = fs::read_to_string(&ko).unwrap();
+        ko_bad.push_str(
+            "\n## ⚠️ 주의\n\n[없는문서](docs/no_such_file.md \"설명\") [없는앵커](#no-such-anchor '설명')\n",
+        );
+        fs::write(&ko, ko_bad).unwrap();
+        let errs = check_repo(&tmp);
+        assert!(errs.iter().any(|e| e.contains("제목에 이모지 포함")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("없는 상대 경로 링크 docs/no_such_file.md")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("깨진 내부 앵커 #no-such-anchor")), "{errs:?}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

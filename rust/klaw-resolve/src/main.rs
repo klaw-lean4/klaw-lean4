@@ -80,12 +80,11 @@ fn probe() {
     for line in stdin.lock().lines() {
         let s: String = serde_json::from_str(&line.unwrap()).unwrap();
         let ci = |b: usize| s[..b].chars().count();
-        let g = |c: &regex::Captures, n: &str| -> Value { c.name(n).map_or(Value::Null, |m| Value::from(m.as_str())) };
+        let opt = |v: Option<&str>| -> Value { v.map_or(Value::Null, Value::from) };
         let cite: Vec<Value> = klaw_resolve::cite_iter(&s)
             .iter()
             .map(|c| {
-                let m = c.get(0).unwrap();
-                json!([ci(m.start()), ci(m.end()), g(c, "law"), g(c, "rel"), g(c, "a"), g(c, "ab"), g(c, "p"), g(c, "i"), g(c, "ib"), g(c, "m")])
+                json!([ci(c.start), ci(c.end), opt(c.law), opt(c.rel), c.a, opt(c.ab), opt(c.p), opt(c.i), opt(c.ib), opt(c.m)])
             })
             .collect();
         let ch: Vec<char> = s.chars().collect();
@@ -174,6 +173,40 @@ fn write_cache_entry(dst: &Path, entry: &CachedResolveLaw) {
     }
 }
 
+fn register_head(
+    h: Option<&LawHead>,
+    line_idx: usize,
+    keep: &mut Vec<bool>,
+    active: &mut Vec<bool>,
+    seen_ids: &mut HashMap<(String, String), (usize, bool)>,
+    ctx: &mut Ctx,
+) {
+    let (ok, is_active) = match h {
+        Some(l) if !l.id.is_empty() => {
+            let key = (l.id.clone(), l.kind.trim().to_string());
+            if let Some(&(prev_idx, prev_ctx)) = seen_ids.get(&key) {
+                if prev_ctx && !l.context {
+                    keep[prev_idx] = false;
+                    active[prev_idx] = false;
+                    seen_ids.insert(key, (line_idx, false));
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            } else {
+                seen_ids.insert(key, (line_idx, l.context));
+                (true, !l.context)
+            }
+        }
+        _ => (false, false),
+    };
+    keep.push(ok);
+    active.push(is_active);
+    if ok {
+        ctx.add(h.unwrap());
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("probe") {
         probe();
@@ -243,35 +276,14 @@ pub fn run_resolve(
     let mut ctx = Ctx::default();
     let mut keep: Vec<bool> = Vec::new();
     let mut active: Vec<bool> = Vec::new();
-    let mut seen_ids: HashMap<String, String> = HashMap::new();
+    // (id, kind) -> (선행 줄 인덱스, 문맥 전용 여부). 문맥 사본이 먼저 와도 뒤의 비문맥 본본으로 승격한다 (#634).
+    let mut seen_ids: std::collections::HashMap<(String, String), (usize, bool)> = std::collections::HashMap::new();
     let mut base = 0usize;
     for_windows(inputs, |w| {
         let heads: Vec<Result<Option<LawHead>, String>> = pool.install(|| w.par_iter().map(|l| decode::<LawHead>(l, wrapped)).collect());
         for (k, h) in heads.into_iter().enumerate() {
             let h = h.unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e)));
-            let ok = match &h {
-                Some(l) if !l.id.is_empty() => {
-                    let kind = l.kind.trim();
-                    if let Some(prev_kind) = seen_ids.get(&l.id) {
-                        if prev_kind != kind {
-                            eprintln!(
-                                "[klaw-resolve] 경고: 동일 id '{}' 의 서로 다른 kind('{}' vs '{}')가 입력되어 뒤 항목을 건너뜁니다",
-                                l.id, prev_kind, kind
-                            );
-                        }
-                        false
-                    } else {
-                        seen_ids.insert(l.id.clone(), kind.to_string());
-                        true
-                    }
-                }
-                _ => false,
-            };
-            keep.push(ok);
-            active.push(ok && !h.as_ref().unwrap().context);
-            if ok {
-                ctx.add(h.as_ref().unwrap());
-            }
+            register_head(h.as_ref(), base + k, &mut keep, &mut active, &mut seen_ids, &mut ctx);
         }
         base += w.len();
     });
@@ -484,4 +496,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn context_first_does_not_drop_subsequent_non_context_law() {
+        let ctx_line = r#"{"id":"001000","kind":"법률","name":"시험법","org":"","context":true,"articles":[{"code":1000,"deleted":false},{"code":99000,"deleted":false}]}"#;
+        let full_line = r#"{"id":"001000","kind":"법률","name":"시험법","org":"","context":false,"articles":[{"code":1000,"deleted":false,"text":"제1조(목적) 제2조를 준용한다.","paras":[]},{"code":2000,"deleted":false,"text":"제2조(본문) 본문","paras":[]}]}"#;
+        let h_ctx: LawHead = serde_json::from_str(ctx_line).unwrap();
+        let h_full: LawHead = serde_json::from_str(full_line).unwrap();
+
+        let mut keep = Vec::new();
+        let mut active = Vec::new();
+        let mut seen = HashMap::new();
+        let mut ctx = Ctx::default();
+        register_head(Some(&h_ctx), 0, &mut keep, &mut active, &mut seen, &mut ctx);
+        register_head(Some(&h_full), 1, &mut keep, &mut active, &mut seen, &mut ctx);
+        ctx.finish();
+
+        assert_eq!(keep, vec![false, true]);
+        assert_eq!(active, vec![false, true]);
+        assert_eq!(ctx.live_labels.get("001000"), Some(&vec![1000, 2000]));
+
+        let full_law: Law = serde_json::from_str(full_line).unwrap();
+        let out = resolve_one(&full_law, &ctx);
+        assert_eq!(out.refs.len(), 1);
+        assert_eq!(out.junyong.len(), 1);
+    }
 }
+

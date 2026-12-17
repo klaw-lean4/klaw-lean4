@@ -41,10 +41,57 @@ fn state_of(unit: &str) -> String {
     run_cmd_stdout("systemctl", &["--user", "is-active", unit])
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HealthOpts {
+    dry: bool,
+    quiet: bool,
+    help: bool,
+}
+
+const HEALTH_USAGE: &str = "사용법: klaw-health [--dry-run] [--quiet] [--help]";
+
+fn parse_args(args: &[String]) -> Result<HealthOpts, String> {
+    let mut opts = HealthOpts::default();
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => opts.dry = true,
+            "--quiet" => opts.quiet = true,
+            "-h" | "--help" => opts.help = true,
+            _ => return Err(format!("klaw-health: 알 수 없는 인자: {arg}\n{HEALTH_USAGE}")),
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_skip_units(raw: &str) -> BTreeSet<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            if x.ends_with(".service") {
+                x.to_string()
+            } else {
+                format!("{x}.service")
+            }
+        })
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let dry = args.iter().any(|a| a == "--dry-run");
-    let quiet = args.iter().any(|a| a == "--quiet");
+    let opts = match parse_args(&args) {
+        Ok(o) if o.help => {
+            println!("{HEALTH_USAGE}");
+            return;
+        }
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            process::exit(2);
+        }
+    };
+    let dry = opts.dry;
+    let quiet = opts.quiet;
     let home = home_dir();
     let cfg = read_env_file(&home.join(".config/klaw/health.env"));
     let state_path = home.join(".local/state/klaw/health.json");
@@ -52,7 +99,7 @@ fn main() {
 
     let skip: BTreeSet<String> = cfg
         .get("SKIP")
-        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+        .map(|s| parse_skip_units(s))
         .unwrap_or_default();
 
     let (mut fixed, mut broken, mut fine) = (Vec::new(), Vec::new(), Vec::new());
@@ -158,4 +205,28 @@ fn main() {
         }
     }
     process::exit(if broken.is_empty() { 0 } else { 1 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_args_and_skip_units() {
+        assert_eq!(parse_args(&[]), Ok(HealthOpts::default()));
+        assert_eq!(
+            parse_args(&["--dry-run".into(), "--quiet".into()]),
+            Ok(HealthOpts { dry: true, quiet: true, help: false })
+        );
+        assert_eq!(
+            parse_args(&["--help".into()]),
+            Ok(HealthOpts { dry: false, quiet: false, help: true })
+        );
+        assert!(parse_args(&["--dryrun".into()]).is_err());
+
+        let skip = parse_skip_units("klaw-demo, klaw-keep.service , ");
+        assert!(skip.contains("klaw-demo.service"));
+        assert!(skip.contains("klaw-keep.service"));
+        assert_eq!(skip.len(), 2);
+    }
 }

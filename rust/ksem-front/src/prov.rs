@@ -1,7 +1,7 @@
 //! `#388` 6절 계약 5: 문장·호목 파싱 결과의 12B 프로비넌스 레코드(`Provenance12`) 결정적 추출기.
 //!
 //! 레이아웃 (`#[repr(C)]`, 정확히 12바이트):
-//! - `lattice_term_mask: u32` — `grammar::TABLES.sym_id` 의 17개 단말(`0..17`) 출현 비트마스크
+//! - `lattice_term_mask: u32` — `grammar::TABLES.sym_id` 의 단말(`0..NUM_TERMINALS`) 출현 비트마스크
 //! - `flags: u32` — `ok(0) | is_item(1) | used_norm(2) | used_kb_term(3) | fail_reason(4..8) | pred_rule_id(8..20) | mod_id(20..28)`
 //! - `tail_id: u32` — 미인식 술어 꼬리(`tail`) 또는 문법 실패 위치 어절(`at`)의 비영(non-zero) FNV-1a 32-bit 해시 (없으면 `0`)
 
@@ -11,7 +11,7 @@ use crate::kterm;
 use crate::lexer::{lex_refs, PRED_RX};
 use crate::py::{split_ws, V};
 
-pub const NUM_TERMINALS: usize = 20;
+pub const NUM_TERMINALS: usize = 21;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

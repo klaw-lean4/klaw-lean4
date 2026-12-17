@@ -107,7 +107,7 @@ fn summaries(out: &Path, part: &str) -> Vec<PathBuf> {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         let bytes = s.as_bytes();
-        if bytes.len() == 3 && bytes[0] == b'p' && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit() {
+        if bytes.len() >= 2 && bytes[0] == b'p' && bytes[1..].iter().all(u8::is_ascii_digit) {
             let p = entry.path().join("summary.json");
             if p.is_file() {
                 found.push(p);
@@ -135,10 +135,15 @@ pub fn scrub(v: &Value) -> Value {
 }
 
 pub fn report(out: &Path) -> Result<String, String> {
+    if !out.is_dir() {
+        return Err(format!("빌드 출력 디렉터리가 없음: {}", out.display()));
+    }
     let mut lines = Vec::new();
     let st_path = out.join("build_status.json");
     let mut shards = 0usize;
+    let mut found_any = false;
     if st_path.is_file() {
+        found_any = true;
         let s = load_json(&st_path)?;
         let res = scrub(s.get("result").unwrap_or(&Value::String("?".into())));
         let res_str = res.as_str().map(String::from).unwrap_or_else(|| res.to_string());
@@ -154,17 +159,18 @@ pub fn report(out: &Path) -> Result<String, String> {
         }
         shards = s.get("ordin_shards").and_then(|v| v.as_array()).map_or(0, |a| a.len());
     }
-    let mut parts: Vec<&str> = vec!["law", "ordin"];
+    let mut parts: Vec<&str> = vec!["law", "admrul", "ordin"];
     parts.extend_from_slice(DOCS);
     for part in parts {
         let files = summaries(out, part);
-        if files.is_empty() && DOCS.contains(&part) {
+        if files.is_empty() && (DOCS.contains(&part) || part == "admrul") {
             continue;
         }
         if files.is_empty() {
             lines.push(format!("- {part}: 결과 없음"));
             continue;
         }
+        found_any = true;
         let mut rows = Vec::with_capacity(files.len());
         for f in &files {
             rows.push(load_json(f)?);
@@ -179,7 +185,16 @@ pub fn report(out: &Path) -> Result<String, String> {
                 }
             }
         }
-        let laws_n = rows[0].get("laws").and_then(|v| v.as_i64()).unwrap_or(0);
+        let laws_n: i64 = if part == "ordin" && shards > 0 {
+            rows.iter()
+                .filter_map(|r| r.get("laws").and_then(|v| v.as_i64()))
+                .max()
+                .unwrap_or(0)
+        } else {
+            rows.iter()
+                .filter_map(|r| r.get("laws").and_then(|v| v.as_i64()))
+                .sum()
+        };
         let note = if part == "ordin" && shards > 0 {
             let completed_shards = if rows.len() == 1 {
                 rows[0]
@@ -198,19 +213,28 @@ pub fn report(out: &Path) -> Result<String, String> {
         let f_str = faults.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
         lines.push(format!("- {part}{note}: 법령 {laws_n}, 인용 {refs_sum}, 진단 {f_str}"));
     }
+    if !found_any {
+        return Err(format!("요약할 빌드 결과가 없음: {}", out.display()));
+    }
     Ok(lines.join("\n"))
 }
 
 pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
+    if !out.is_dir() {
+        return Err(format!("빌드 출력 디렉터리가 없음: {}", out.display()));
+    }
     let mut files = Vec::new();
     let st = out.join("build_status.json");
     if st.is_file() {
         files.push(st);
     }
-    let mut parts: Vec<&str> = vec!["law", "ordin"];
+    let mut parts: Vec<&str> = vec!["law", "admrul", "ordin"];
     parts.extend_from_slice(DOCS);
     for part in parts {
         files.extend(summaries(out, part));
+    }
+    if files.is_empty() {
+        return Err(format!("내보낼 빌드 요약이 없음: {}", out.display()));
     }
     for f in files {
         let rel = f.strip_prefix(out).map_err(|e| e.to_string())?;
@@ -346,6 +370,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn report_and_export_include_three_digit_shards() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs_p100_{}", std::process::id()));
+        let exp = std::env::temp_dir().join(format!("klaw_cs_p100_exp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&exp);
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p100")).unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":10,"refs":2,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p100/summary.json"),
+            r#"{"laws":7,"refs":5,"faults":{"A":2,"B":1}}"#,
+        )
+        .unwrap();
+
+        let txt = report(&dir).unwrap();
+        assert!(txt.contains("- ordin: 법령 17, 인용 7, 진단 A 3, B 1"), "{txt}");
+
+        export(&dir, &exp).unwrap();
+        assert!(exp.join("ordin/p00/summary.json").is_file());
+        assert!(exp.join("ordin/p100/summary.json").is_file());
+
+        // build_status.json 에 ordin_shards 가 기록된 문맥 포함 샤드 출력에서도 p100 을 누락하지 않는다.
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","ordin_shards":["p00","p100"],"steps":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":20,"refs":2,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p100/summary.json"),
+            r#"{"laws":20,"refs":5,"faults":{"A":2,"B":1}}"#,
+        )
+        .unwrap();
+        let txt_with_status = report(&dir).unwrap();
+        assert!(
+            txt_with_status.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 A 3, B 1"),
+            "{txt_with_status}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&exp);
+    }
+
+    #[test]
+    fn export_rejects_missing_or_empty_build_output() {
+        let root = std::env::temp_dir().join(format!("klaw_cs_export_missing_{}", std::process::id()));
+        let dest = root.join("dest");
+        let _ = fs::remove_dir_all(&root);
+        assert!(export(&root.join("missing"), &dest).is_err());
+        assert!(report(&root.join("missing")).is_err());
+        assert_eq!(run(&[root.join("missing").to_string_lossy().into_owned()]), 1);
+        assert!(!dest.exists());
+        fs::create_dir_all(root.join("empty")).unwrap();
+        assert!(export(&root.join("empty"), &dest).is_err());
+        assert!(report(&root.join("empty")).is_err());
+        assert!(!dest.exists());
+
+        // admrul 요약이 report 및 --export 양쪽에 포함돼야 한다 (#665).
+        let with_adm = root.join("with_admrul");
+        fs::create_dir_all(with_adm.join("admrul")).unwrap();
+        fs::write(
+            with_adm.join("admrul/summary.json"),
+            r#"{"laws":12,"refs":34,"faults":{"M":5}}"#,
+        )
+        .unwrap();
+        let rep = report(&with_adm).unwrap();
+        assert!(rep.contains("- admrul: 법령 12, 인용 34, 진단 M 5"), "{rep}");
+        export(&with_adm, &dest).unwrap();
+        assert!(dest.join("admrul/summary.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn fetch_all_sh_forwards_targets_env_and_positional_args() {
@@ -380,6 +486,7 @@ mod tests {
         assert!(stdout.contains("ARG:--snapshot\nARG:snap/2026-12-15\n"), "{stdout}");
         assert!(stdout.contains("ARG:--rps\nARG:3.5\nARG:--workers\nARG:2\n"), "{stdout}");
         assert!(stdout.contains("ARG:--targets\nARG:law,admrul,ordin\n"), "{stdout}");
+        assert!(stdout.contains("ARG:--include-nts\n"), "default should enable --include-nts: {stdout}");
         assert!(!stdout.contains("test_secret_key"), "OC leaked in argv: {stdout}");
 
         let out_default = Command::new("bash")
@@ -391,7 +498,18 @@ mod tests {
         assert!(out_default.status.success());
         let stdout_def = String::from_utf8_lossy(&out_default.stdout);
         assert!(stdout_def.contains("ARG:--tier\nARG:all\n"), "{stdout_def}");
+        assert!(stdout_def.contains("ARG:--include-nts\n"), "{stdout_def}");
         assert!(!stdout_def.contains("test_secret_key"), "OC leaked in argv: {stdout_def}");
+
+        let out_no_nts = Command::new("bash")
+            .arg(fetch_dir.join("fetch_all.sh"))
+            .args(["--oc", "test_secret_key", "--no-nts", "snap/2026-12-15"])
+            .env_remove("KLAW_FETCH_TARGETS")
+            .output()
+            .unwrap();
+        assert!(out_no_nts.status.success());
+        let stdout_no_nts = String::from_utf8_lossy(&out_no_nts.stdout);
+        assert!(!stdout_no_nts.contains("ARG:--include-nts\n"), "{stdout_no_nts}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

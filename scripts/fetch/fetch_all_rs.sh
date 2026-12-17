@@ -19,7 +19,7 @@ reuse_from=""
 tier="all"
 targets=""
 base_url="https://www.law.go.kr/DRF"
-include_nts="false"
+include_nts="true"
 nts_rps=""
 nts_workers=""
 nts_staging=""
@@ -41,6 +41,7 @@ while [ $# -gt 0 ]; do
     --base-url) [ $# -ge 2 ] || { echo "--base-url 뒤에 URL이 없습니다" >&2; exit 2; }; base_url="$2"; shift 2 ;;
     --base-url=*) base_url="${1#--base-url=}"; shift ;;
     --include-nts) include_nts="true"; shift ;;
+    --no-nts) include_nts="false"; shift ;;
     --nts-rps) [ $# -ge 2 ] || { echo "--nts-rps 뒤에 값이 없습니다" >&2; exit 2; }; nts_rps="$2"; shift 2 ;;
     --nts-rps=*) nts_rps="${1#--nts-rps=}"; shift ;;
     --nts-workers) [ $# -ge 2 ] || { echo "--nts-workers 뒤에 값이 없습니다" >&2; exit 2; }; nts_workers="$2"; shift 2 ;;

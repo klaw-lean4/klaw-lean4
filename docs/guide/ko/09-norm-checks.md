@@ -4,8 +4,8 @@ order: 9
 lang: ko
 title: 규범 충돌 검사와 해소
 summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
@@ -129,7 +129,7 @@ theorem f0_resolved : ∀ v, sat [fitClause 7 f0b] v = true → clash f0a f0b v 
 
 ### 4.5 묵시적 특별규정
 
-같은 위계에서 한쪽 요건(조건 리터럴 집합)이 다른 쪽 요건을 **모두 포함하고 더 있으면**, 더 구체적인 쪽이 우선합니다. 생성 코드 `Checks/S*.lean`은 포함 관계를 커널이 확인하게 합니다.
+같은 위계에서 한쪽 요건·예외(조건 리터럴과 예외 원자 집합)가 다른 쪽 요건·예외를 **모두 포함하고 더 있으면**, 더 구체적인 쪽이 우선합니다. 생성 코드 `Checks/S*.lean`은 조건·예외 포함 관계를 커널이 확인하게 합니다.
 
 ```lean
 theorem s0_special : KLawC.Specialis.subsumes s0g s0s = true := by decide
@@ -291,7 +291,7 @@ Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기�
 | 배타 조건 | 함께 적용 불가 | `clash_false_of_*`, `consistent_of_check` (`K*`) | `resolved.jsonl` |
 | 단서·특칙 | 원문 표지가 우선순위 결정 | `Specialis.resolves` (`V*`) | `resolved.jsonl` |
 | 적합·위임 범위 | 제약 아래 충돌 없음 | `fit_resolves` (`F*`) | `resolved.jsonl` |
-| 묵시적 특별규정 | 요건 포함, 같은 위계 | `subsumes`, `resolves` (`S*`) | `resolved.jsonl` |
+| 묵시적 특별규정 | 요건·예외 포함, 같은 위계 | `subsumes`, `resolves` (`S*`) | `resolved.jsonl` |
 | 효력 기한 지남 | 부칙이 정한 기한이 기준일 전 | `Period.before` (`Periods.lean`) | `resolved.jsonl` |
 | 한정어 | 공존 이행 존재 | `Restrict.coexist` (`R*`), `inW` (`I*`) | `resolved.jsonl` |
 | 남은 후보 | B: 모든 상황 / C: 증인 | `clash_all` / `clash` + `decide` (`C*`) | `conflicts.jsonl` |

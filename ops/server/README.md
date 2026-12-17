@@ -7,7 +7,7 @@
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
 | `bin/klaw-queue`, `klaw-queue-rs/` | 운영체제 전반의 동적 리소스 큐입니다(Rust 엔진 + Python 호환 래퍼, #241, #334). 다중 레인(`bypass`·`interactive`·`build`·`heavy`·`background`), DRF·EDF-SRPT·ILS/SA 백필링, EWMA 유휴 예약 회수, Gradient-AIMD 슬롯, 긴급 바이패스(`--bypass`, 저우선순위 cgroup 선점)를 지원하며 GitHub Actions(`server-check`, `corpus-build`)와 100% 호환됩니다. |
-| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | OS·빌드 줄 관제 현황판. Discord 채널(`build-queue`)에 메시지 하나를 두고, `klaw-queue --status --json`의 OS 전반 텔레메트리(메모리·유휴 회수가능·코어 히트맵·Load Avg·PSI CPU/Mem/IO·디스크·자동 슬롯)와 레인별/바이패스(`⚡BYPASS`)/선점(`🧊`)·탄력(`🔄`) 실행 작업, 대기열, 최근 완료를 5초마다 실시간 갱신합니다(#254, #263, #266, #334). |
+| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | OS·빌드 줄 관제 현황판. Discord 채널(`build-queue`)에 메시지 하나를 두고, `klaw-queue --status --json`의 OS 전반 텔레메트리(메모리·유휴 회수가능·코어 히트맵·Load Avg·PSI CPU/Mem/IO·디스크·자동 슬롯)와 레인별/바이패스(`⚡BYPASS`)/선점(`🧊`)·탄력(`🔄`) 실행 작업, 실행 중 빌드 로그(`📜 실행 중 빌드 로그`), GitHub Actions 단계 진행·최근 실패 오류 로그(`⚙️ GitHub Actions`), 대기열, 최근 완료(실패 시 마지막 로그 포함)를 5초마다 실시간 갱신합니다(#254, #263, #266, #334, #509, #516). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
@@ -33,7 +33,8 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
-- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`
+- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_LOG_CAPTURE`(기본 `1`, `0`이면 실시간 로그 캡처 끔)
+- `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`, `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`이면 끔), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, 최소 `15`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`)
 - `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
 - `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
@@ -187,11 +188,19 @@ GitHub 는 공개 저장소에 self-hosted runner 를 쓰면 포크 PR 이 runne
 - 떠 있는 Remote Control 은 다시 띄우지 않습니다. 없을 때만 새로 띄웁니다.
 - 빌드처럼 한 번 도는 유닛은 `klaw-health` 대상이 아닙니다. 끊긴 빌드를 자동으로 다시 돌리면 여러 개가 한꺼번에 떠 메모리가 다시 모자랄 수 있습니다.
 
-## Copilot 전용 러너 (#292)
+## Copilot 전용 러너 (#292, #698)
 
 Copilot cloud agent 가 쓰는 조직 러너입니다(라벨 `klaw-copilot`). 작업마다 새 컨테이너를 띄우고, 작업 하나가 끝나면 컨테이너를 버립니다.
 
 - 상한: 메모리 8G(swap 없음), CPU 3, 낮은 CPU 몫, 프로세스 수 제한, 권한 모두 뺌. 호스트 경로·도커 소켓·비밀값은 붙이지 않고, 러너 등록 정보만 읽기 전용으로 붙입니다.
-- 빌드 줄이 새 일을 멈춘 동안(메모리 주의 이상)에는 다음 작업을 받지 않습니다.
+- 컨테이너는 완료 신호 파일을 쓰지 않습니다. 러너가 한 작업만 받고 스스로 끝나면(`run.sh --once`) 그 종료 코드로 컨테이너가 끝나므로, 작업이 완료 표시를 미리 만들어도 컨테이너가 먼저 끝나지 않고 결과 보고도 잘리지 않습니다.
+- 컨테이너 정지 신호는 `exec` 와 `RUNNER_MANUALLY_TRAP_SIG` 로 러너까지 그대로 전달됩니다.
+- 빌드 줄이 새 일을 멈춘 동안(메모리 주의 이상)에는 다음 작업을 받지 않습니다. 이미 떠서 작업을 기다리는 유휴 컨테이너는 `QUEUE_LOCK` 의 `.pause` 표시를 주기적으로 보고 곧바로 멈추며, 이미 작업을 받아 실행 중인(`Runner.Worker`) 컨테이너는 그 한 작업(`--once`)만 끝낸 뒤 `.pause` 가 사라질 때까지 새 컨테이너를 띄우지 않습니다.
+- 등록 정보는 `CREDS/current` 가 가리키는 버전 디렉터리에 세 파일과 `registered` 표시를 함께 모은 뒤 심볼릭 링크를 바꿔 끼웁니다. 등록이 중간에 끊기면 옛 판이 그대로 남고, 세 파일 중 하나가 없거나 표시가 없으면 loop 가 컨테이너를 띄우지 않고 재등록 안내와 함께 멈춥니다.
+- 등록 토큰은 표준 입력으로만 컨테이너에 갑니다(호스트 프로세스 목록·`docker inspect` 에 남지 않음). `RUNNER_GROUP` 도 컨테이너로 전달됩니다.
+- 이미지가 없거나 같은 실패가 `COPILOT_FAIL_MAX`(기본 3)번 이어지면 loop 가 종료 코드 3으로 멈춥니다(무한 재시도로 서비스만 정상처럼 보이는 상태를 없앰). 컨테이너 이름은 `klaw-copilot-runner` 하나로 고정해 같은 등록 정체성이 둘 동시에 온라인이 되지 않게 합니다.
+- `runner.sh build` 는 저장소의 `lean/lean-toolchain`·`pilot/lean-toolchain` 둘 다에서 툴체인을 읽고, 러너 최신판 응답에 `tag_name` 이 없거나 조회가 실패하면 진단과 함께 멈춥니다. 네트워크 없이 빌드하려면 `RUNNER_VERSION=<버전>` 을 줍니다.
+- 남은 위험: 러너는 작업을 자기 사용자로 실행하므로(upstream 동작, actions/runner#580), 컨테이너가 살아 있는 동안 작업 단계는 등록 정보를 읽을 수 있습니다. 작업마다 단명 등록을 발급하는 방식으로 줄이는 일은 등록 토큰 자동 발급이 필요해 별도 결정입니다.
 - 준비: `copilot-runner/runner.sh build`, 조직 러너 등록 토큰으로 `runner.sh register <토큰>`, 그다음 `klaw-copilot-runner.service`를 켭니다.
+- 시험: `bash ops/server/tests/test_copilot_runner.sh` (가짜 docker·curl 로 돌고 실제 컨테이너는 띄우지 않음)
 - Copilot 을 self-hosted 에서 돌리려면 저장소 설정에서 Copilot 의 내장 방화벽을 꺼야 합니다(GitHub 문서). 그래서 격리는 이 컨테이너가 맡습니다.

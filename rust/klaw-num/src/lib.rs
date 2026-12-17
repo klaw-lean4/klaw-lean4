@@ -26,11 +26,18 @@ pub fn read_laws(path: &str) -> Vec<laws::Law> {
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(&line).expect("JSON");
-        let v = if v.get("articles").is_none() && v.get("law").is_some() { v["law"].clone() } else { v };
-        if v.is_null() {
+        let law_v = if v.get("articles").is_none() {
+            match v.get("law") {
+                Some(inner) => inner,
+                None => &v,
+            }
+        } else {
+            &v
+        };
+        if law_v.is_null() {
             continue;
         }
-        out.push(laws::Law::from_value(&v));
+        out.push(laws::Law::from_value(law_v));
     }
     out
 }

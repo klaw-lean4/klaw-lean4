@@ -4,8 +4,8 @@ order: 0
 lang: en
 title: Before You Read
 summary: Who this guide is for, how to read it, and the notation conventions used throughout.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-17
+basis_commit: c47dca262372
 sources:
   - README.md
   - docs/guide/README.md
@@ -93,4 +93,4 @@ Each chapter header shows:
 - **Basis commit**: the git commit it was checked against.
 - **Sources described**: the repository files covered by that chapter.
 
-If a listed source file changed after the basis commit, `python3 scripts/guide_check.py` warns that the chapter may be stale.
+If a listed source file changed after the basis commit, `rust/target/release/klaw-tools guide-check` warns that the chapter may be stale.

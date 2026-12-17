@@ -28,18 +28,42 @@ pub use lexer::clean;
 pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
 pub use py::V;
 
+/// 오류 응답 한 줄(`{"err": ...}`).
+fn err_line(msg: &str) -> String {
+    let mut s = String::new();
+    dict! {"err" => V::s(msg)}.dumps(&mut s);
+    s
+}
+
 /// 한 줄 요청을 처리해 결과 JSON 한 줄을 돌려준다.
 /// 요청: `{"op": "text"|"item"|"clean"|"karith", "text": str, "article": bool}` (article 은 text·clean 에만).
+/// `op` 를 생략한 옛 호출자(문장 회귀 검사 등)는 `text` 로 본다. `text` 와 `op`·`article` 의
+/// 타입이 틀리거나 `text` 가 없으면 빈 입력으로 조용히 처리하지 않고 `err` 를 돌려준다.
 /// 응답: text → `{"out": [절 결과...]}`, item → `{"ok": bool, "res": {...}}`, clean → `{"out": str}`,
 /// karith → 산술 함수(is_arith, parse_expr, phrases, formulas, has_table)를 글 하나에 바로 돌린 값(시험용).
 pub fn handle(line: &str) -> String {
     let req: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return format!("{{\"err\": {}}}", serde_json::to_string(&e.to_string()).unwrap()),
+        Err(e) => return err_line(&e.to_string()),
     };
-    let op = req.get("op").and_then(|x| x.as_str()).unwrap_or("text");
-    let text = req.get("text").and_then(|x| x.as_str()).unwrap_or("");
-    let article = req.get("article").and_then(|x| x.as_bool()).unwrap_or(false);
+    let Some(obj) = req.as_object() else {
+        return err_line("요청은 JSON 객체여야 한다");
+    };
+    let op = match obj.get("op") {
+        None => "text",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return err_line("op 는 문자열이어야 한다"),
+    };
+    let text = match obj.get("text") {
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return err_line("text 는 문자열이어야 한다"),
+        None => return err_line("text 필드가 없다"),
+    };
+    let article = match obj.get("article") {
+        None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return err_line("article 은 불리언이어야 한다"),
+    };
     let v = match op {
         "text" => dict! {"out" => V::List(analyze_text(text, article))},
         "item" => {
@@ -72,4 +96,51 @@ pub fn handle(line: &str) -> String {
     let mut s = String::new();
     v.dumps(&mut s);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle;
+
+    fn parsed(line: &str) -> serde_json::Value {
+        serde_json::from_str(&handle(line)).unwrap()
+    }
+
+    #[test]
+    fn malformed_requests_return_err_instead_of_silent_defaults() {
+        for line in [
+            "123",
+            "null",
+            "[]",
+            "{}",
+            "{\"op\":\"text\",\"text\":123}",
+            "{\"op\":\"clean\",\"text\":\"…\",\"article\":\"yes\"}",
+            "{\"op\":123,\"text\":\"가\"}",
+            "{\"op\":\"text\"}",
+            "{\"op\":\"item\",\"text\":null}",
+            "{\"op\":\"text\",\"text\":\"가\",\"article\":1}",
+        ] {
+            let v = parsed(line);
+            assert!(v.get("err").is_some(), "err 가 없음: {line} -> {v}");
+            assert!(v.get("out").is_none() && v.get("ok").is_none(), "정상 응답처럼 보임: {line} -> {v}");
+        }
+        let v = parsed("{\"op\":\"no-such-op\",\"text\":\"가\"}");
+        assert_eq!(v["err"], "unknown op");
+    }
+
+    #[test]
+    fn documented_and_legacy_requests_still_work() {
+        // op 를 생략한 옛 호출자(문장 회귀 검사 등)는 text 로 처리한다.
+        let v = parsed("{\"id\":1,\"text\":\"신고하여야 한다\"}");
+        assert!(v["out"].is_array(), "legacy 요청 실패: {v}");
+
+        let v = parsed("{\"op\":\"clean\",\"text\":\"1. 가. 신고할 것\"}");
+        assert_eq!(v["out"], "신고할 것");
+
+        let v = parsed("{\"op\":\"clean\",\"text\":\"① 1. 신고할 것\",\"article\":true}");
+        assert_eq!(v["out"], "신고할 것");
+
+        let v = parsed("{\"op\":\"item\",\"text\":\"상호 또는 대표자의 변경\"}");
+        assert!(v.get("ok").is_some(), "item 요청 실패: {v}");
+    }
 }

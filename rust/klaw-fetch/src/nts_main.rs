@@ -13,9 +13,9 @@ use anyhow::Result;
 use chrono::Local;
 use clap::{Parser, Subcommand};
 use nts::{
-    extract_dcm_id, load_prec_evt_map_from_list_dir, make_nts_client, scrape_cgm_expc_one,
-    scrape_prec_one, write_xml_atomic, CgmMeta, EvtInfo, NtsEndpointConfig, RETRY_BACKOFF_SECS,
-    SOURCE_NTS, STATUS_EMPTY, STATUS_NO_DCM_ID, STATUS_OK,
+    extract_dcm_id, is_valid_nts_xml, load_prec_evt_map_from_list_dir, make_nts_client,
+    scrape_cgm_expc_one, scrape_prec_one, write_xml_atomic, CgmMeta, EvtInfo, NtsEndpointConfig,
+    RETRY_BACKOFF_SECS, SOURCE_NTS, STATUS_EMPTY, STATUS_NO_DCM_ID, STATUS_OK,
 };
 use rate::RateLimiter;
 use reqwest::Client;
@@ -164,7 +164,7 @@ fn load_cgm_items(
             continue;
         };
         let dst = staging.join(format!("{serial}.xml"));
-        if fs::metadata(&dst).map(|m| m.len() > 200).unwrap_or(false) {
+        if is_valid_nts_xml(&dst, "CgmExpcService") {
             continue;
         }
         let link_opt = d
@@ -341,10 +341,8 @@ async fn main() -> Result<()> {
                         continue;
                     };
                     let out = staging.join(format!("{s}.xml"));
-                    if let Ok(meta) = fs::metadata(&out) {
-                        if meta.len() > 200 {
-                            continue;
-                        }
+                    if is_valid_nts_xml(&out, "PrecService") {
+                        continue;
                     }
                     serials.push(s);
                 }
@@ -429,17 +427,17 @@ async fn main() -> Result<()> {
                 let _ = h.await;
             }
             let stopped = stop.load(Ordering::Relaxed);
+            let failed = fail_cnt.load(Ordering::Relaxed);
             log_line(&format!(
                 "DONE ok={} fail={} empty={} elapsed={:.0}s stopped={stopped}",
                 ok_cnt.load(Ordering::Relaxed),
-                fail_cnt.load(Ordering::Relaxed),
+                failed,
                 empty_cnt.load(Ordering::Relaxed),
                 t0.elapsed().as_secs_f64()
             ));
-            if stopped {
-                std::process::exit(2);
+            if let Err(code) = finalize_batch_done(&done_path, stopped, failed)? {
+                std::process::exit(code);
             }
-            fs::write(&done_path, b"")?;
             Ok(())
         }
         Cmd::BatchCgm {
@@ -544,20 +542,32 @@ async fn main() -> Result<()> {
                 let _ = h.await;
             }
             let stopped = stop.load(Ordering::Relaxed);
+            let failed = fail_cnt.load(Ordering::Relaxed);
             log_line(&format!(
                 "DONE ok={} fail={} empty={} elapsed={:.0}s stopped={stopped}",
                 ok_cnt.load(Ordering::Relaxed),
-                fail_cnt.load(Ordering::Relaxed),
+                failed,
                 empty_cnt.load(Ordering::Relaxed),
                 t0.elapsed().as_secs_f64()
             ));
-            if stopped {
-                std::process::exit(2);
+            if let Err(code) = finalize_batch_done(&done_path, stopped, failed)? {
+                std::process::exit(code);
             }
-            fs::write(&done_path, b"")?;
             Ok(())
         }
     }
+}
+
+fn finalize_batch_done(done_path: &Path, stopped: bool, failed: usize) -> Result<std::result::Result<(), i32>> {
+    if stopped {
+        return Ok(Err(2));
+    }
+    if failed > 0 {
+        log_line(&format!("INCOMPLETE fail={failed}; skip writing {}", done_path.display()));
+        return Ok(Err(1));
+    }
+    fs::write(done_path, b"")?;
+    Ok(Ok(()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,4 +747,28 @@ async fn run_cgm_one_with_retry(
         }
     }
     (last_kind, last_detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_batch_done_blocks_on_failures_or_stop() {
+        let dir = std::env::temp_dir().join(format!("klaw_nts_done_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let done = dir.join("nts_batch.DONE");
+
+        let _ = fs::remove_file(&done);
+        assert_eq!(finalize_batch_done(&done, true, 0).unwrap(), Err(2));
+        assert!(!done.exists());
+
+        assert_eq!(finalize_batch_done(&done, false, 3).unwrap(), Err(1));
+        assert!(!done.exists());
+
+        assert_eq!(finalize_batch_done(&done, false, 0).unwrap(), Ok(()));
+        assert!(done.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

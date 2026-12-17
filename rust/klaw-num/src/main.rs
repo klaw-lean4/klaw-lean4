@@ -103,9 +103,12 @@ fn main() {
             f.flush().unwrap();
             let mut mods = vec![];
             if !no_lean {
+                let cpath = dir.join("lean").join("KLawC").join("Caps.lean");
                 if let Some(t) = kcap::lean_text(&pairs) {
-                    kcap::write_if_changed(&dir.join("lean").join("KLawC").join("Caps.lean"), &t).unwrap();
+                    kcap::write_if_changed(&cpath, &t).unwrap();
                     mods.push(J::s("KLawC.Caps"));
+                } else if cpath.exists() {
+                    let _ = std::fs::remove_file(&cpath);
                 }
             }
             let summary = J::obj(vec![

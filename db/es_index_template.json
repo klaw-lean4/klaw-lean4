@@ -43,10 +43,10 @@
   "mappings": {
     "dynamic": "strict",
     "properties": {
-      "mst":         { "type": "keyword" },
-      "law_id":      { "type": "keyword" },
-      "kind":        { "type": "keyword" },
-      "level":       { "type": "keyword" },
+      "mst":         { "type": "keyword", "ignore_above": 512 },
+      "law_id":      { "type": "keyword", "ignore_above": 512 },
+      "kind":        { "type": "keyword", "ignore_above": 512 },
+      "level":       { "type": "keyword", "ignore_above": 512 },
       "law_name": {
         "type": "text",
         "analyzer": "ko",
@@ -54,13 +54,13 @@
           "exact": { "type": "text", "analyzer": "ko_name" }
         }
       },
-      "part":        { "type": "keyword" },
+      "part":        { "type": "keyword", "ignore_above": 512 },
       "jo":          { "type": "integer" },
       "jo_br":       { "type": "integer" },
       "ord":         { "type": "integer" },
-      "jo_label":    { "type": "keyword" },
+      "jo_label":    { "type": "keyword", "ignore_above": 512 },
       "paras":       { "type": "integer" },
-      "items":       { "type": "keyword" },
+      "items":       { "type": "keyword", "ignore_above": 512 },
       "promulgated": { "type": "date", "format": "yyyy-MM-dd" },
       "effective":   { "type": "date", "format": "yyyy-MM-dd" },
       "valid":       { "type": "date_range", "format": "yyyy-MM-dd" },

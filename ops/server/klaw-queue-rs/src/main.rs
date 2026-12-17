@@ -1,6 +1,7 @@
 //! klaw-queue (Rust): 운영체제 전반 동적 리소스 큐 & 스케줄러 CLI.
 
 mod json;
+mod logtail;
 mod queue;
 mod scheduler;
 mod sysfs;
@@ -13,12 +14,12 @@ use std::process::ExitCode;
 use crate::json::{obj, Value};
 use crate::queue::{
     acquire, acquire_bypass, build_job_spec, execute, load_conf, print_status, run_rebalance,
-    wait_for_target, AcquireResult, PreemptGuard, Queue,
+    wait_for_target, AcquireResult, BypassResult, PreemptGuard, Queue,
 };
-use crate::scheduler::{parse_size, Lane};
+use crate::scheduler::{parse_size, Lane, PRIO_MAX, PRIO_MIN};
 use crate::sysfs::{install_signal_handlers, set_umask};
 
-const USAGE: &str = "쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--key 키] [--key-ttl 초] [--log 경로] [--notify [URL]] [--lane bypass|interactive|build|heavy|background] [--bypass] [--deadline 초] [--io-weight N] [--elastic 최소메모리] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...] | --wait <키|번호> [--wait-timeout 초] | --status [--json] | --slots N|auto | --rebalance | --pause [이유] | --resume | --help";
+const USAGE: &str = "쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--key 키] [--key-ttl 초] [--log 경로] [--no-log-capture] [--notify [URL]] [--lane bypass|interactive|build|heavy|background] [--bypass] [--deadline 초] [--io-weight N] [--elastic 최소메모리] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...] | --wait <키|번호> [--wait-timeout 초] | --status [--json] | --slots N|auto | --rebalance | --pause [이유] | --resume | --help";
 
 fn run(mut argv: Vec<String>) -> i32 {
     set_umask(0o002);
@@ -163,6 +164,10 @@ fn run(mut argv: Vec<String>) -> i32 {
     let mut opt_key: Option<String> = None;
     let mut opt_key_ttl: Option<String> = None;
     let mut opt_log: Option<String> = None;
+    let mut capture_log = conf
+        .get("QUEUE_LOG_CAPTURE")
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true);
     let mut notify = false;
     let mut notify_url: Option<String> = None;
     let mut wait = true;
@@ -204,6 +209,7 @@ fn run(mut argv: Vec<String>) -> i32 {
             }
             "--key-ttl" if !argv.is_empty() => opt_key_ttl = Some(argv.remove(0)),
             "--log" if !argv.is_empty() => opt_log = Some(argv.remove(0)),
+            "--no-log-capture" => capture_log = false,
             "--notify" => {
                 notify = true;
                 if let Some(next) = argv.first() {
@@ -232,7 +238,11 @@ fn run(mut argv: Vec<String>) -> i32 {
     }
 
     let mem = match parse_size(&opt_mem) {
-        Ok(m) => m,
+        Ok(m) if m > 0 => m,
+        Ok(_) => {
+            eprintln!("klaw-queue: --mem 은 0보다 커야 함: {}", opt_mem);
+            return 2;
+        }
         Err(e) => {
             eprintln!("klaw-queue: {}", e);
             return 2;
@@ -240,7 +250,7 @@ fn run(mut argv: Vec<String>) -> i32 {
     };
     let cpu = match opt_cpu {
         Some(ref s) => match s.parse::<f64>() {
-            Ok(v) if v > 0.0 => Some(v),
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
             _ => {
                 eprintln!("klaw-queue: 잘못된 CPU 값: {}", s);
                 return 2;
@@ -249,7 +259,14 @@ fn run(mut argv: Vec<String>) -> i32 {
         None => None,
     };
     let prio = match opt_prio.parse::<i64>() {
-        Ok(v) => v,
+        Ok(v) if (PRIO_MIN..=PRIO_MAX).contains(&v) => v,
+        Ok(_) => {
+            eprintln!(
+                "klaw-queue: --prio 는 {}..={} 범위여야 함: {}",
+                PRIO_MIN, PRIO_MAX, opt_prio
+            );
+            return 2;
+        }
         Err(_) => {
             eprintln!("klaw-queue: 잘못된 우선순위: {}", opt_prio);
             return 2;
@@ -257,7 +274,11 @@ fn run(mut argv: Vec<String>) -> i32 {
     };
     let min_mem = match opt_elastic {
         Some(ref s) => match parse_size(s) {
-            Ok(v) => Some(v),
+            Ok(v) if v > 0 => Some(v),
+            Ok(_) => {
+                eprintln!("klaw-queue: --elastic 은 0보다 커야 함: {}", s);
+                return 2;
+            }
             Err(e) => {
                 eprintln!("klaw-queue: {}", e);
                 return 2;
@@ -370,8 +391,8 @@ fn run(mut argv: Vec<String>) -> i32 {
     install_signal_handlers();
 
     if bypass {
-        return match acquire_bypass(&q, &me) {
-            Ok((lockf, runf, info, preempt)) => execute(
+        return match acquire_bypass(&q, &me, wait, eff_key_ttl) {
+            BypassResult::Acquired(lockf, runf, info, preempt) => execute(
                 &q,
                 lockf,
                 runf,
@@ -380,8 +401,15 @@ fn run(mut argv: Vec<String>) -> i32 {
                 preempt,
                 notify,
                 notify_url.as_deref(),
+                capture_log,
             ),
-            Err(rc) => rc,
+            BypassResult::DedupHit(cached) => report_cached_hit(&cached),
+            BypassResult::DedupJoin(dk) => wait_for_target(&q, &dk, None, false),
+            BypassResult::NoRoom => {
+                eprintln!("klaw-queue: 지금 돌릴 자리가 없어 그만둠. klaw-queue --status 로 확인");
+                75
+            }
+            BypassResult::Error(rc) => rc,
         };
     }
 
@@ -395,21 +423,9 @@ fn run(mut argv: Vec<String>) -> i32 {
             PreemptGuard::none(),
             notify,
             notify_url.as_deref(),
+            capture_log,
         ),
-        AcquireResult::DedupHit(cached) => {
-            let rc = cached.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-            let key = cached.get("key").and_then(|x| x.as_str()).unwrap_or("");
-            let log_part = cached
-                .get("log")
-                .and_then(|x| x.as_str())
-                .map(|l| format!(", log={}", l))
-                .unwrap_or_default();
-            eprintln!(
-                "klaw-queue: 캐시된 결과 반환 (key={}, rc={}{})",
-                key, rc, log_part
-            );
-            rc
-        }
+        AcquireResult::DedupHit(cached) => report_cached_hit(&cached),
         AcquireResult::DedupJoin(dk) => wait_for_target(&q, &dk, None, false),
         AcquireResult::NoRoom => {
             eprintln!("klaw-queue: 지금 돌릴 자리가 없어 그만둠. klaw-queue --status 로 확인");
@@ -417,6 +433,21 @@ fn run(mut argv: Vec<String>) -> i32 {
         }
         AcquireResult::Signaled(sig) => 128 + sig,
     }
+}
+
+fn report_cached_hit(cached: &Value) -> i32 {
+    let rc = cached.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+    let key = cached.get("key").and_then(|x| x.as_str()).unwrap_or("");
+    let log_part = cached
+        .get("log")
+        .and_then(|x| x.as_str())
+        .map(|l| format!(", log={}", l))
+        .unwrap_or_default();
+    eprintln!(
+        "klaw-queue: 캐시된 결과 반환 (key={}, rc={}{})",
+        key, rc, log_part
+    );
+    rc
 }
 
 fn main() -> ExitCode {

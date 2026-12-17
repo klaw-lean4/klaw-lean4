@@ -226,6 +226,11 @@ pub fn in_use_paths_for_uid(uid: u32) -> BTreeSet<PathBuf> {
         if let Ok(cwd) = fs::read_link(pid_dir.join("cwd")) {
             insert_proc_link(&mut out, cwd);
         }
+        // 실행 중인 바이너리 자신도 사용 중이다. `cwd` 와 `fd` 만 보면 다른 폴더에서 돌아가는
+        // 산출물 바이너리의 상위 폴더가 후보로 남아 실제로 삭제된다(#657).
+        if let Ok(exe) = fs::read_link(pid_dir.join("exe")) {
+            insert_proc_link(&mut out, exe);
+        }
         if let Ok(fds) = fs::read_dir(pid_dir.join("fd")) {
             for fd in fds.flatten() {
                 if let Ok(target) = fs::read_link(fd.path()) {
@@ -398,15 +403,19 @@ fn fmt_gb(bytes: u64) -> f64 {
 }
 
 fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> ExitCode {
+    // KEEP_DAYS 가 잘못되었으면 추측하지 않고 삭제·보고 전에 멈춘다(#657).
+    let keep_days = match parse_keep_days(cfg.get("KEEP_DAYS").map(String::as_str)) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("klaw-janitor: 설정 오류: {msg} — 삭제도 보고도 하지 않습니다");
+            return ExitCode::from(2);
+        }
+    };
     let raw_roots = parse_csv_list(cfg, "ROOTS");
     if raw_roots.is_empty() {
         return ExitCode::SUCCESS;
     }
     let roots: Vec<PathBuf> = raw_roots.iter().map(|r| expand_tilde(r)).collect();
-    let keep_days: f64 = cfg
-        .get("KEEP_DAYS")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7.0);
     let keep_patterns = parse_csv_list(cfg, "KEEP");
     let do_delete = !dry && cfg.get("DELETE").map(String::as_str) == Some("1");
 
@@ -496,13 +505,70 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
     code
 }
 
+pub const USAGE: &str = "쓰기: klaw-janitor [--dry-run] [--quiet] | --help";
+
+pub const DEFAULT_KEEP_DAYS: f64 = 7.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Args {
+    pub dry: bool,
+    pub quiet: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgError {
+    /// `--help`/`-h`: 사용법만 보여 주고 삭제·보고 없이 끝난다.
+    Help,
+    /// 모르는 인자: `DELETE=1` 이어도 삭제 전에 종료 코드 2로 거부한다.
+    Invalid(String),
+}
+
+/// 인자를 해석한다. 모르는 플래그를 모의 실행으로 오해하거나 무시하지 않는다(#657).
+pub fn parse_args(args: &[String]) -> Result<Args, ArgError> {
+    let mut out = Args::default();
+    for a in args {
+        match a.as_str() {
+            "--help" | "-h" => return Err(ArgError::Help),
+            "--dry-run" => out.dry = true,
+            "--quiet" => out.quiet = true,
+            other => return Err(ArgError::Invalid(format!("알 수 없는 인자: {other}"))),
+        }
+    }
+    Ok(out)
+}
+
+/// `KEEP_DAYS`(일) 를 읽는다. 키가 없으면 기본 7일, 있는데 0 이하·NaN·무한·숫자 아님은 설정 오류다.
+pub fn parse_keep_days(raw: Option<&str>) -> Result<f64, String> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(DEFAULT_KEEP_DAYS);
+    };
+    if raw.is_empty() {
+        return Ok(DEFAULT_KEEP_DAYS);
+    }
+    match raw.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        Ok(_) => Err(format!("KEEP_DAYS 는 0보다 큰 유한한 수여야 합니다: {raw}")),
+        Err(_) => Err(format!("KEEP_DAYS 가 숫자가 아닙니다: {raw}")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let dry = args.iter().any(|a| a == "--dry-run");
-    let quiet = args.iter().any(|a| a == "--quiet");
+    let parsed = match parse_args(&args) {
+        Ok(a) => a,
+        Err(ArgError::Help) => {
+            eprintln!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(ArgError::Invalid(msg)) => {
+            eprintln!("klaw-janitor: {msg}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let mut cfg = read_env_file(&home_dir().join(".config/klaw/health.env"));
     cfg.extend(read_env_file(&home_dir().join(".config/klaw/janitor.env")));
-    run_with_config(&cfg, dry, quiet)
+    run_with_config(&cfg, parsed.dry, parsed.quiet)
 }
 
 #[cfg(test)]
@@ -721,6 +787,67 @@ mod tests {
         assert_eq!(outcome.skipped_changed, vec![race_mod.clone()]);
         assert!(race_mod.join("late-output.txt").is_file());
         assert!(outcome.failed.is_empty());
+    }
+
+    #[test]
+    fn test_issue_657_arg_parser_rejects_unknown_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(parse_args(&a(&["--help"])), Err(ArgError::Help));
+        assert_eq!(parse_args(&a(&["-h"])), Err(ArgError::Help));
+        // DELETE=1 에서 `--dryrun` 오타는 삭제가 아니라 사용 오류로 끝나야 한다
+        assert!(matches!(parse_args(&a(&["--dryrun"])), Err(ArgError::Invalid(_))));
+        assert!(matches!(parse_args(&a(&["--interval", "999"])), Err(ArgError::Invalid(_))));
+        assert!(matches!(parse_args(&a(&["dry-run"])), Err(ArgError::Invalid(_))));
+        assert_eq!(parse_args(&a(&[])), Ok(Args::default()));
+        assert_eq!(parse_args(&a(&["--dry-run", "--quiet"])), Ok(Args { dry: true, quiet: true }));
+    }
+
+    #[test]
+    fn test_issue_657_keep_days_validation() {
+        assert_eq!(parse_keep_days(None), Ok(DEFAULT_KEEP_DAYS));
+        assert_eq!(parse_keep_days(Some("")), Ok(DEFAULT_KEEP_DAYS));
+        assert_eq!(parse_keep_days(Some("7")), Ok(7.0));
+        assert_eq!(parse_keep_days(Some(" 0.5 ")), Ok(0.5));
+        for raw in ["0", "-1", "-0.5", "NaN", "nan", "inf", "-inf", "abc"] {
+            assert!(
+                parse_keep_days(Some(raw)).is_err(),
+                "KEEP_DAYS={raw} 는 설정 오류여야 한다"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_issue_657_running_binary_folder_is_in_use() {
+        let exe = env::current_exe().expect("current_exe");
+        let parent = exe.parent().expect("exe parent").to_path_buf();
+        let used = in_use_paths_for_uid(current_uid());
+        assert!(
+            is_dir_in_use(&parent, &used),
+            "실행 중 바이너리 폴더 `{}` 가 사용 중으로 잡히지 않는다",
+            parent.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_issue_657_invalid_keep_days_stops_before_delete() {
+        for raw in ["-1", "0", "NaN", "abc"] {
+            let td = TempDir::new(&format!("keep657_{}", raw.replace('-', "neg")));
+            let root = td.path().join("root");
+            let fresh = root.join("just-made");
+            fs::create_dir_all(&fresh).unwrap();
+
+            let mut cfg = BTreeMap::new();
+            cfg.insert("ROOTS".into(), root.display().to_string());
+            cfg.insert("KEEP_DAYS".into(), raw.to_string());
+            cfg.insert("DELETE".into(), "1".into());
+
+            let code = run_with_config(&cfg, false, true);
+            assert!(fresh.exists(), "KEEP_DAYS={raw} 에서 방금 만든 폴더가 지워졌다");
+            assert_eq!(code, ExitCode::from(2), "KEEP_DAYS={raw} 는 설정 오류로 멈춰야 한다");
+        }
     }
 
     #[cfg(unix)]

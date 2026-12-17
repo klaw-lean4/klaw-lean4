@@ -58,7 +58,7 @@ pub fn cgroup_dir() -> Option<PathBuf> {
 pub fn cgroup_limit() -> Option<u64> {
     let mut d = cgroup_dir()?;
     let mut best: Option<u64> = None;
-    while d.starts_with("/sys/fs/cgroup") && d.as_os_str().len() > "/sys/fs/cgroup".len() {
+    while d.starts_with("/sys/fs/cgroup") && d != std::path::Path::new("/sys/fs/cgroup") {
         if let Some(v) = read_int(&d.join("memory.max")) {
             best = Some(best.map_or(v, |b| b.min(v)));
         }
@@ -273,24 +273,85 @@ pub fn grant() -> Option<Grant> {
     Some(Grant { mem, cpu })
 }
 
+pub fn cgroup_stat_used(dir: &Path) -> Option<u64> {
+    if let Ok(s) = std::fs::read_to_string(dir.join("memory.stat")) {
+        let mut sum = 0u64;
+        let mut saw = false;
+        for line in s.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+            if matches!(k, "anon" | "shmem" | "kernel") {
+                if let Ok(n) = v.parse::<u64>() {
+                    sum = sum.saturating_add(n);
+                    saw = true;
+                }
+            }
+        }
+        if saw {
+            return Some(sum);
+        }
+    }
+    read_int(&dir.join("memory.current"))
+}
+
 /// 이 일(cgroup) 전체가 쓰는 익명·공유·커널 메모리 (`ksem/kpool.py:_used()` 와 같은 식).
 pub fn cgroup_used() -> u64 {
     if let Some(d) = cgroup_dir() {
-        if let Ok(s) = std::fs::read_to_string(d.join("memory.stat")) {
-            let mut sum = 0u64;
-            for line in s.lines() {
-                let mut it = line.split_whitespace();
-                let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
-                if matches!(k, "anon" | "shmem" | "kernel") {
-                    if let Ok(n) = v.parse::<u64>() {
-                        sum = sum.saturating_add(n);
-                    }
-                }
-            }
+        if let Some(sum) = cgroup_stat_used(&d) {
             return sum;
         }
     }
     rss_now().unwrap_or(0)
+}
+
+/// 현재 cgroup 부터 상위 cgroup(`klawqueue.slice` 등)까지 모든 `memory.max` 계층에서
+/// 가장 빠듯한 잔여 메모리(`memory.max - used`, 바이트)를 구한다 (#576).
+/// 형제 큐 작업이 상위 슬라이스 메모리를 함께 쓰고 있을 때도 실제 남은 여유분을 정확히 반영한다.
+pub fn cgroup_headroom_bytes() -> Option<u64> {
+    let mut d = cgroup_dir()?;
+    let mut tightest: Option<u64> = None;
+    while d.starts_with("/sys/fs/cgroup") && d != std::path::Path::new("/sys/fs/cgroup") {
+        if let Some(limit) = read_int(&d.join("memory.max")) {
+            let used = cgroup_stat_used(&d).unwrap_or_else(|| cgroup_used());
+            let rem = limit.saturating_sub(used);
+            tightest = Some(tightest.map_or(rem, |prev| prev.min(rem)));
+        }
+        match d.parent() {
+            Some(p) => d = p.to_path_buf(),
+            None => break,
+        }
+    }
+    tightest
+}
+
+/// 호스트 `/proc/meminfo` 의 `MemAvailable` (바이트).
+pub fn host_mem_available_bytes() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for ln in txt.lines() {
+        if let Some(rest) = ln.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// 부여된 `KLAW_GRANT` 잔여분, 상위 포함 모든 cgroup 계층의 잔여분, 호스트 `MemAvailable` 중
+/// 가장 작은 실제 가용 메모리(바이트)를 돌려준다 (#576).
+pub fn min_headroom_bytes(
+    grant_rem: Option<u64>,
+    cgroup_rem: Option<u64>,
+    host_avail: Option<u64>,
+) -> Option<u64> {
+    [grant_rem, cgroup_rem, host_avail]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
+pub fn available_mem_bytes() -> Option<u64> {
+    let grant_rem = grant().map(|g| g.mem.saturating_sub(cgroup_used()));
+    min_headroom_bytes(grant_rem, cgroup_headroom_bytes(), host_mem_available_bytes())
 }
 
 /// `ksem/kpool.py:worker_target()` 와 같은 작업자 수 계산(1 ~ limit).
@@ -319,6 +380,17 @@ pub fn grant_jobs_with_reserve(limit: i64, extra_reserve: u64) -> i64 {
             let base = cgroup_used().saturating_add(capped_reserve);
             worker_target(g.mem, g.cpu, base, WORKER_MEM, limit)
         }
+        None => limit,
+    }
+}
+
+/// `KLAW_GRANT` 의 총 부여 몫(현재 사용량 `cgroup_used()` 미차감) 기준 작업자 상한(1 ~ limit).
+/// `run_dag` 가 동시 실행 태스크들에 `--jobs` 상한을 분배할 때, 이미 실행 중인 자식의 메모리를
+/// `cgroup_used()` 와 `planned` 로 이중 차감해 `--jobs 1` 로 붕괴하는 것을 막는다 (#545).
+pub fn grant_budget_jobs(limit: i64) -> i64 {
+    let limit = limit.max(1);
+    match grant() {
+        Some(g) => worker_target(g.mem, g.cpu, 0, WORKER_MEM, limit),
         None => limit,
     }
 }
@@ -395,5 +467,22 @@ mod tests {
         assert!(is_gpu_staging_active());
         assert!(leave_gpu_staging());
         assert_eq!(gpu_staging_reserve_bytes(), 0);
+    }
+
+    #[test]
+    fn grant_budget_jobs_avoids_double_deduction() {
+        // 16 GiB grant, 12 cpu 에서 이미 자식이 12 GiB 사용 중이어도
+        // 총 예산 기준 상한은 8 (per_jobs = 8 / 2 = 4)로 유지되고,
+        // 실시간 압박 시점의 worker_target 은 2 로 동적 감속된다 (#545).
+        assert_eq!(worker_target(16 * G, 12.0, 0, WORKER_MEM, 12), 8);
+        assert_eq!(worker_target(16 * G, 12.0, 12 * G, WORKER_MEM, 12), 2);
+    }
+
+    #[test]
+    fn min_headroom_bytes_picks_tightest_across_grant_ancestor_cgroup_and_host() {
+        // leaf grant 는 18 GiB 남았지만 상위 klawqueue.slice(44 GiB)에 형제 작업이 있어 5 GiB 만 남은 경우
+        assert_eq!(min_headroom_bytes(Some(18 * G), Some(5 * G), Some(22 * G)), Some(5 * G));
+        assert_eq!(min_headroom_bytes(None, Some(14 * G), Some(9 * G)), Some(9 * G));
+        assert_eq!(min_headroom_bytes(None, None, None), None);
     }
 }

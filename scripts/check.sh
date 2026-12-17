@@ -47,10 +47,15 @@ phase_end() {
 source scripts/check_runner.sh
 
 phase_start "0. 셸 스크립트 구문 검사 (bash -n)"
-for sh_file in scripts/*.sh tests/*.sh; do
-  [ -f "$sh_file" ] || continue
-  bash -n "$sh_file" || record_failure "셸 구문 오류: $sh_file"
-done
+check_shell_syntax scripts tests || :
+phase_end
+
+phase_start "0b. .github/scripts 회귀 시험 (node --test)"
+if command -v node >/dev/null 2>&1; then
+  node --test tests/test_github_scripts.mjs || record_failure ".github/scripts 회귀 시험"
+else
+  echo "node 가 없어 .github/scripts 회귀 시험을 건너뜀 (CI 는 node 가 있는 러너에서 돈다)"
+fi
 phase_end
 
 phase_start "1. Lean 소스의 금지 토큰"
@@ -62,11 +67,7 @@ else
   [ "$rc" -eq 1 ] || record_failure "Lean 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
 
-if grep -rnP --include='*.rs' 'native_decide|\+native|\bsorry\b|\bsorryAx\b|\badmit\b|\baxiom\b|\bopaque\b|\bunsafe\b|implemented_by|@\[extern|debug\.skipKernelTC|ofReduceBool|\bLean\.trustCompiler\b' rust/klaw-emit/src rust/klaw-tables/src rust/klaw-check/src \
-  | grep -vP '^\S+:\d+:\s*//' \
-  | grep -P 'format!|writeln!|write!|push_str|concat!'; then
-  record_failure "Rust Lean 생성기가 금지 토큰을 낼 수 있음"
-fi
+check_rust_banned_emit rust/klaw-emit/src rust/klaw-tables/src rust/klaw-check/src || :
 phase_end
 
 phase_start "2. opaque 는 Core/OpenTexture.lean 에서만"
@@ -108,13 +109,14 @@ if command -v cargo >/dev/null 2>&1; then
   cargo test --manifest-path rust/Cargo.toml -j "$check_jobs" || record_failure "Rust 워크스페이스 단위 시험"
   cargo test --manifest-path ops/server/klaw-queue-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 큐(klaw-queue-rs) 단위 시험"
   cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 서버 운영(klaw-ops-rs) 단위 시험"
+  bash ops/server/tests/test_copilot_runner.sh || record_failure "copilot-runner 셸 회귀 시험"
   rust/target/release/klaw-tools sensitive-guard --self-test || record_failure "klaw-tools sensitive-guard 자체 시험"
   rust/target/release/klaw-tools skill-check || record_failure "klaw-tools skill-check"
+  sent_in="$tmp_root/sentences_in.jsonl"
   sent_out="$tmp_root/sentences.jsonl"
-  if jq -c -R -s 'split("\n") | to_entries | .[] | select(.value | test("\\S")) | {id: (.key + 1), text: .value}' tests/sentences.txt \
-    | rust/target/release/ksem-front run --jobs "$check_jobs" > "$sent_out"; then
-    jq -s -e 'length > 0 and all(.[]; (.out | length > 0) and all(.out[]; (.fail == null) and (.ir | length > 0)))' "$sent_out" >/dev/null \
-      || { jq -s '[.[] | select((.out | length == 0) or any(.out[]; .fail != null or (.ir | length == 0)))]' "$sent_out" | head -30; record_failure "tests/sentences.txt 문장 문법 회귀 (전수 파싱 실패)"; }
+  if jq -c -R -s 'split("\n") | to_entries | .[] | select(.value | test("\\S")) | {id: (.key + 1), text: .value}' tests/sentences.txt > "$sent_in" \
+    && rust/target/release/ksem-front run --jobs "$check_jobs" < "$sent_in" > "$sent_out"; then
+    check_sentences_output "$sent_in" "$sent_out" || :
   else
     record_failure "tests/sentences.txt ksem-front 실행"
   fi
@@ -336,10 +338,7 @@ else
   if ! "$KLAW_BUILD" all --raw tests/samples/sample_ext --out "$ext_inc" --incremental --jobs "$check_jobs" > "$ext_inc/log_inc.txt" 2>&1; then
     tail -20 "$ext_inc/log_inc.txt"; record_failure "확장 견본 증분 재실행"
   else
-    diff -u <(jq -S . "$ext/summary.json") <(jq -S . "$ext_inc/summary.json") \
-      || record_failure "확장 견본 전체 vs 증분 summary.json 동치"
-    diff -u <(sort "$ext/faults.jsonl") <(sort "$ext_inc/faults.jsonl") \
-      || record_failure "확장 견본 전체 vs 증분 faults.jsonl 동치"
+    check_incremental_equiv "$ext" "$ext_inc" "$tmp_root/ext_diff" || :
   fi
 fi
 ord="$tmp_root/ordin"
@@ -355,6 +354,20 @@ else
     .faults == {"A/danglingArticle": 2}
   ' "$ord/summary.json" >/dev/null \
     || record_failure "자치법규 문맥 연동 결함 검증 (A/danglingArticle 2건)"
+fi
+ord_snap="$tmp_root/ordin_full_snap"
+mkdir -p "$ord_snap/law/body" "$ord_snap/ordin/body"
+cp tests/samples/sample/*.xml "$ord_snap/law/body/"
+cp tests/samples/sample_ordin/*.xml "$ord_snap/ordin/body/"
+ord_full_0="$tmp_root/ordin_full_0"
+ord_full_2="$tmp_root/ordin_full_2"
+if ! "$KLAW_BUILD" full --snap "$ord_snap" --out "$ord_full_0" --no-docs --no-trty --no-sem --no-lean --ordin-shard-max 0 --jobs "$check_jobs" > "$tmp_root/ordin_full_0.log" 2>&1 \
+  || ! "$KLAW_BUILD" full --snap "$ord_snap" --out "$ord_full_2" --no-docs --no-trty --no-sem --no-lean --ordin-shard-max 2 --jobs "$check_jobs" > "$tmp_root/ordin_full_2.log" 2>&1; then
+  record_failure "자치법규 full 비샤드·2샤드 실행 (#520)"
+else
+  jq -e '.laws == 9 and .roundtrip_checked == 7 and .roundtrip_ok == 7' "$ord_full_0/ordin/summary.json" >/dev/null \
+    && jq -e '.laws == 9 and .roundtrip_checked == 7 and .roundtrip_ok == 7 and (.shards | length) == 2' "$ord_full_2/ordin/summary.json" >/dev/null \
+    || record_failure "자치법규 full 비샤드·2샤드 roundtrip 동치 검증 (#520)"
 fi
 phase_end
 
@@ -439,7 +452,7 @@ outc="$tmp_root/checks"
 mkdir -p "$outc"
 if ! "$KLAW_BUILD" all --raw tests/samples/sample_checks --out "$outc" > "$outc/log.txt" 2>&1; then
   tail -20 "$outc/log.txt"; record_failure "검사 모듈 견본 생성(klaw-build)"
-elif ! bash scripts/lake_gate.sh "$outc/lean" "$outc/lake.txt" KLawC/Shards; then
+elif ! bash scripts/lake_gate.sh "$outc/lean" "$outc/lake.txt" KLawC/Shards --replay KLawC; then
   record_failure "검사 모듈 견본의 생성 프로젝트 (빌드·샤드별 감사)"
 else
   got=$(ls "$outc/lean/KLawC/Checks/" 2>/dev/null | sed -nE 's/^([A-Z])[0-9]+\.lean$/\1/p' | sort -u | tr -d '\n')
@@ -456,7 +469,7 @@ oute="$tmp_root/expiry"
 mkdir -p "$oute"
 if ! "$KLAW_BUILD" all --raw tests/samples/sample_expiry --out "$oute" --date 20261209 > "$oute/log.txt" 2>&1; then
   tail -20 "$oute/log.txt"; record_failure "효력 기한 견본 생성(klaw-build)"
-elif ! bash scripts/lake_gate.sh "$oute/lean" "$oute/lake.txt" KLawC/Shards; then
+elif ! bash scripts/lake_gate.sh "$oute/lean" "$oute/lake.txt" KLawC/Shards --replay KLawC; then
   record_failure "효력 기한 견본의 생성 프로젝트 (빌드·샤드별 감사)"
 else
   [ "$(grep -c '^theorem p_000214_.*before ⟨2020, 12, 31⟩ ⟨2026, 12, 9⟩ = true' "$oute/lean/KLawC/Periods.lean")" = 2 ] \
@@ -468,25 +481,13 @@ phase_start "6d. Lean 게이트 변이 시험"
 bash tests/test_check_gate.sh lean "$out/lean" || record_failure "게이트 변이 시험"
 phase_end
 
-phase_start "7. 시범판 빌드"
+phase_start "7. 시범판 빌드 + 공리 감사 + 커널 리플레이"
 pl="$tmp_root/pilot.log"
-(cd pilot && LEAN_NUM_THREADS="$check_jobs" lake build > "$pl" 2>&1) || { tail -20 "$pl"; record_failure "pilot 빌드 종료 코드"; }
-grep -q "Build completed successfully" "$pl" || record_failure "pilot 빌드 완료 줄 없음"
-if grep -nE "^error|declaration uses 'sorry'" "$pl"; then
-  record_failure "pilot 오류·sorry"
-else
-  rc=$?
-  [ "$rc" -eq 1 ] || record_failure "pilot 오류 검색 명령 오류 (exit $rc)"
-fi
+bash scripts/lake_gate.sh pilot "$pl" "" --replay KLaw || record_failure "pilot 시범판 빌드·공리 감사·리플레이"
 phase_end
 
 phase_start "8. REVIEW 태그 이슈 번호 검사"
-if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then
-  record_failure "번호 없는 REVIEW 태그"
-else
-  rc=$?
-  [ "$rc" -eq 1 ] || record_failure "REVIEW 태그 검사 명령 오류 (exit $rc)"
-fi
+check_review_tags lean pilot || :
 phase_end
 
 phase_start "9. Lean 경고 기록 (실패로 치지 않음, #26)"
@@ -526,11 +527,12 @@ for i in "${!phase_names[@]}"; do
   printf '%-58s %ss\n' "${phase_names[$i]}" "${phase_durations[$i]}"
 done
 echo "총 실행 시간: $((SECONDS - script_started))s"
+check_axiom_audit_log lean/.lake/check.log || :
 if [ "$fail" -ne 0 ]; then
   echo "검사 실패 ${#failures[@]}건:"
   printf ' - %s\n' "${failures[@]}"
   echo "CHECK FAILED"
   exit 1
 fi
-grep "axiom audit ok" lean/.lake/check.log | tail -1
+printf '%s\n' "$axiom_audit_line"
 echo "CHECK OK"

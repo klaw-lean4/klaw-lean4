@@ -19,11 +19,15 @@ pub struct Rx {
     pub fault: PyRe,
     pub fault_prev_ok: PyRe,
     pub deleg: PyRe,
+    pub deleg_tok: PyRe,
+    pub deleg_notice: PyRe,
     // quantities
     pub ratio: PyRe,
     pub qty: PyRe,
     pub ratio2: PyRe,
     pub comp_ym: PyRe,
+    pub comp_hm: PyRe,
+    pub comp_krw: PyRe,
     pub comp_eok: PyRe,
     pub comp_man: PyRe,
     pub date: PyRe,
@@ -40,6 +44,7 @@ pub struct Rx {
     pub local_addr_resident: PyRe,
     pub local_addr_ambig: PyRe,
     pub local_addr_thing: PyRe,
+    pub local_addr_private: PyRe,
     pub local_addr_sanctioned: PyRe,
     pub local_addr_official_in: PyRe,
     pub local_addr_benef_in: PyRe,
@@ -58,8 +63,10 @@ pub struct Rx {
     pub dl_within: PyRe,
     pub dl_after: PyRe,
     pub scope: PyRe,
+    pub def_inline_scope: PyRe,
     pub label_subj: PyRe,
     pub basis_ref: PyRe,
+    pub rel_basis_ref: PyRe,
     pub term_word: PyRe,
     pub def_qt: PyRe,
     pub def_body_strip: PyRe,
@@ -85,15 +92,27 @@ pub fn rx() -> &'static Rx {
         exc_tail: PyRe::new(r"(?:(?:은|는|을|를)?\s*(?:제외하고는|제외하고|제외하며|제외한다|제외한)|(?:하지|되지)?\s*(?:아니하고는|않고는|아니하고서는|아니면)|(?:외에는|외에도|외에))$"),
         fault: PyRe::new(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*"),
         fault_prev_ok: PyRe::new(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$"),
-        deleg: PyRe::new(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)"),
+        // 병렬·선택 위임, 별표/별지 위임, 행정규칙 위임을 함께 본다 (#579, #587).
+        deleg: PyRe::new(r"(?<![가-힣0-9])((?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침)(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침))*)(?:[ \t]*(?:별표[ \t]*\d+(?:[ \t]*의[ \t]*\d+)?|별지[ \t]*제[ \t]*\d+[ \t]*호(?:[ \t]*의[ \t]*\d+)?[ \t]*서식))?[ \t]*(?:으로|로|이|가|에서|에)[ \t]*정하는"),
+        deleg_tok: PyRe::new(r"대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침"),
+        deleg_notice: PyRe::new(r"(?:장관|처장|청장|위원장|위원회|원장|총장|도지사|시장|군수|구청장)(?:이|가)?[ \t]*정하여[ \t]*고시하는"),
         ratio: PyRe::new(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|초과)?"),
-        qty: PyRe::new(concat!(r"(\d+(?:,\d{3})*(?:\.\d+)?)", r"\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|퍼센트|%)", r"\s*(이내|이상|이하|미만|초과|까지|전까지)?")),
-        ratio2: PyRe::new(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|초과)?"),
+        qty: PyRe::new(concat!(
+            r"(\d+(?:,\d{3})*(?:\.\d+)?)",
+            r"\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|인|퍼센트|%)",
+            r"\s*(이내|이상|이하|미만|(?:[을를]\s*)?초과|부터|까지|전까지)?"
+        )),
+        ratio2: PyRe::new(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
         comp_ym: PyRe::new(r"(\d+)\s*년\s*(\d+)\s*개월"),
+        comp_hm: PyRe::new(r"(\d+)\s*시간\s*(\d+)\s*분"),
+        comp_krw: PyRe::new(r"(\d[\d,.]*(?:\s*(?:조|억|천만|백만|십만|만|천|백)\s*(?:\d[\d,.]*)?)+)\s*원"),
         comp_eok: PyRe::new(r"(\d+)\s*억\s*(\d+)\s*천만\s*원"),
         comp_man: PyRe::new(r"(\d+)\s*만\s*(\d+)\s*천\s*원"),
         date: PyRe::new(concat!(r"\d{4}\s*년(?:\s*\d{1,2}\s*월)?(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일|", r"\d{1,2}\s*월\s*(?:말일?|초|중|분)|(?:매년|매월|매분기)\s*\d{1,2}\s*(?:월|일)")),
-        rate: PyRe::new(r"\d+\s*(?:주일|주|일|개월|월|년|시간)\s*(?:에|당|마다)?\s*[\d,.]+\s*(?:시간|분|일|회|명|원|만원)"),
+        rate: PyRe::new(concat!(
+            r"\d+\s*(?:(?:주일|주|일|개월|월|년)\s*(?:에|당|마다)?|시간\s*(?:에|당|마다))\s*[\d,.]+\s*(?:시간|분|일|회|명|원|만원)|",
+            r"\d+\s*시간\s*[\d,.]+\s*(?:회|명|원|만원)"
+        )),
         paren: PyRe::new(r"\([^()]*\)"),
         body: PyRe::new(r"([가-힣·ㆍ]{2,}(?:위원회|심의회|협의회|심의위원회|조정위원회))"),
         defin_qty: PyRe::new(concat!(r"(?:은|는)\s.*\d[\d,.]*\s*(?:년|개월|월|일|시간|분|명|인|원|퍼센트|%)\s*(?:이내|이하|이상|미만|초과)?\s*(?:으로|로)\s*한다$|", r"(?:은|는)\s.*\d[\d,.]*\s*(?:년|개월|월|일|시간|분|명|인|원)\s*(?:이내|이하|이상)?(?:으)?(?:로\s*)?(?:이다|한다)$")),
@@ -101,7 +120,7 @@ pub fn rx() -> &'static Rx {
         bad_subj: PyRe::new(r"(?:해서|대해서|대하여|하려|끝나|있는|하는|되는|한|된|하여|에서|으로|로|에게|경우)$"),
         public_subj: PyRe::new(concat!(r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|", r"정부|국가|지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사)$")),
         local_addr_official: PyRe::new(concat!(
-            r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|정부|국가|",
+            r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|대통령|국무총리|정부|국가|",
             r"지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사|",
             r"의원|간사|서기|출납원|출납공무원|관리관|운용관|보호관|감사관|징수관|분임관|담당자|근무자|당직사령|사령|공무관|운전원|지출원|",
             r"분과|협의회|협의체|자문단|심의회|회의|의회|재단|소송수행자|소송대리인|직원|인계자|인수자|권자|이사|감사|평가단|조사반|",
@@ -118,11 +137,15 @@ pub fn rx() -> &'static Rx {
         )),
         local_addr_ambig: PyRe::new(r"(?<!건축물)(?:관리자|책임자|대표자)(?:등)?$"),
         local_addr_thing: PyRe::new(r"(?:잔액|이자|기금|계획|장부|대책|회의록|사용료|수수료|의안|예산|재산|물품)(?:등)?$"),
+        // 민간 주체·사설 시설 표지 (#587). `기업`·`회사`·`업체` 는 주어 끝에 올 때만 민간 표지로 본다:
+        // `중소기업청장`·`중소벤처기업부장관` 처럼 기관 이름 안에 들어간 낱말까지 민간으로 보면
+        // 행정 내부 주어가 `other` 로 떨어져 typing 오탐이 생긴다.
+        local_addr_private: PyRe::new(r"민간|민영|사설|영리|협회|(?:업체|회사|기업|사업장|공장|주차장|작업장|영업장|판매장|매장|창고|전통시장|재래시장|상설시장|도매시장|소매시장|농수산물시장)$"),
         local_addr_sanctioned: PyRe::new(r"(?:처분|명령|통지|고지|부과)을받은"),
-        local_addr_official_in: PyRe::new(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량|소속"),
+        local_addr_official_in: PyRe::new(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량"),
         local_addr_benef_in: PyRe::new(r"받고자|받으려|받은|받는|신청|응시|위탁|수탁|하고자하는|하려는"),
         local_hortatory: PyRe::new(concat!(r"노력하여야|노력해야|힘써야|협조하여야|협조해야|협력하여야|협력해야|이바지하여야|참여하여야|", r"적극(?:적으로|적인)?\s|최대한")),
-        local_ref_law: PyRe::anchored(r"^\s*(?:「(?P<n>[^」]+)」|(?:법|영|같은\s?법|시행령|시행규칙)\s*(?:제|에))"),
+        local_ref_law: PyRe::anchored(r"^\s*(?:「(?P<n>[^」]+)」|(?:(?:같은|이)\s?)?(?:법|영)\s*(?:제|에)|(?:(?:같은|이)\s?(?:법\s*)?)?(?:시행\s?령|시행\s?규칙)\s*(?:제|에))"),
         local_ref_ord: PyRe::anchored(r"^\s*(?:조례|이\s?조례|같은\s?조례)\s*제"),
         local_strip: PyRe::new(r"[\s⟨⟩]"),
         local_quote: PyRe::new(r"「([^」]+)」"),
@@ -132,17 +155,19 @@ pub fn rx() -> &'static Rx {
         anaph: PyRe::anchored(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)"),
         kyungu_tail: PyRe::new(r"(?:경우|때)$"),
         imgi: PyRe::anchored(r"임기"),
-        dl_before: PyRe::new(r"(?P<e1>[가-힣]{2,8}?)일\s*(?P<d>\d+)\s*일\s*전까지\s*(?P<e2>[가-힣]{2,8}?)(?:하여야|하여야\s*한다)"),
-        dl_within: PyRe::new(r"(?P<e2>[가-힣]{2,8}?)(?:한|된)\s*날부터\s*(?P<d>\d+)\s*일\s*이내에\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e1>[가-힣]{2,8}?)(?:하여야|하여야\s*한다)"),
-        dl_after: PyRe::new(r"(?P<e1>[가-힣]{2,8}?)일부터\s*(?P<d>\d+)\s*일\s*이상\s*경과한\s*(?:후|날)[에는]*\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e2>[가-힣]{2,8}?)(?:하여야|할\s*수)"),
+        dl_before: PyRe::new(r"(?P<e1>[가-힣]{2,8}?)일\s*(?P<d>\d+)\s*일\s*전까지\s*(?P<e2>[가-힣]{2,8}?)(?:하여야|해야)(?:\s*한다)?"),
+        dl_within: PyRe::new(r"(?P<e2>[가-힣]{2,8}?)(?:한|된)\s*날부터\s*(?P<d>\d+)\s*일\s*이내에\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e1>[가-힣]{2,8}?)(?:하여야|해야)(?:\s*한다)?"),
+        dl_after: PyRe::new(r"(?P<e1>[가-힣]{2,8}?)일부터\s*(?P<d>\d+)\s*일\s*이상\s*경과한\s*(?:후|날)[에는]*\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e2>[가-힣]{2,8}?)(?:(?:하여야|해야)(?:\s*한다)?|할\s*수)"),
         scope: PyRe::new(r"이\s*(법|영|규칙|조례|조|항|장|절)에서"),
+        def_inline_scope: PyRe::anchored(r"^\s*(?:\d+\.\s*)?(?:이|같은)\s*(법|영|규칙|조례|조|항|장|절)에서"),
         label_subj: PyRe::anchored(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$"),
         basis_ref: PyRe::anchored(r"^(?:「|법\s*제|영\s*제|같은\s?법)"),
+        rel_basis_ref: PyRe::anchored(r"^(?:「|(?:같은\s*)?(?:법|영|시행령|규칙|시행규칙|조례)\s*제|같은\s?(?:법|영|시행령|규칙|시행규칙|조례))"),
         term_word: PyRe::new(r"용어|정의|뜻"),
-        def_qt: PyRe::anchored(r#"^\s*(?:\d+\.\s*)?["“]([^"”]{1,60})["”]"#),
+        def_qt: PyRe::anchored(r#"^\s*(?:\d+\.\s*)?(?:(?:이|같은)\s*(?:법|영|규칙|조례|편|장|절|관|조|항)(?:\s*(?:및|과|와)\s*(?:이|같은)?\s*(?:법|영|규칙|조례|편|장|절|관|조|항))?\s*에서\s*(?:사용하는\s*)?)?["“]([^"”]{1,60})["”]"#),
         def_body_strip: PyRe::new(r#"[\s"'“”]"#),
         def_multi: PyRe::new(r#"["“][^"”]{1,60}["”]\s*(?:\([^)]*\)\s*)?(?:이)?(?:란|라\s*함은)"#),
-        def_recite: PyRe::full(concat!(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-하]목)?)+", r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")),
+        def_recite: PyRe::full(concat!(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?)+", r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")),
         next_items: PyRe::new(r"다음\s?각\s?(?:호|목)"),
         qqual_num: PyRe::new(r"\d[\d,.]*\s*[가-힣%]{0,2}"),
         qsubj_word: PyRe::new(r"위원|임기|정원|의장"),
@@ -270,13 +295,21 @@ pub fn deleg_atoms(args: &[&str], refs: &[&str]) -> Vec<String> {
     let mut out = vec![];
     for a in args {
         let t = unref(a, refs);
-        if !t.contains("정하는") {
-            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 이 있어야 한다
+        if !t.contains("정하는") && !t.contains("고시하는") {
+            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 또는 "고시하는" 이 있어야 한다 (#579)
         }
-        for m in rx().deleg.captures_all(&t) {
-            let g = m.get(1).unwrap().as_str();
-            let k = if g.ends_with("부령") { "부령" } else { g };
-            out.push(format!("위임:{k}"));
+        if t.contains("정하는") {
+            for m in rx().deleg.captures_all(&t) {
+                let chain = m.get(1).unwrap().as_str();
+                for tm in rx().deleg_tok.captures_all(chain) {
+                    let g = tm.get(0).unwrap().as_str();
+                    let k = if g.ends_with("부령") { "부령" } else { g };
+                    out.push(format!("위임:{k}"));
+                }
+            }
+        }
+        if t.contains("고시하는") && rx().deleg_notice.is_match(&t) {
+            out.push("위임:고시".to_string());
         }
     }
     sorted_set(out)
@@ -313,6 +346,14 @@ pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
     let cs: Vec<char> = kd.chars().collect();
     if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| klaw_xml::py::is_decimal(c)) {
         return if kd == "C0001" { 5 } else { 6 };
+    }
+    let kt = kd.trim();
+    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kt.starts_with("학교")
+        || kt.contains("공단")
+        || kt.contains("공공기관")
+    {
+        return 4;
     }
     if let Some(k) = kind {
         if let Some(v) = level_get(k) {

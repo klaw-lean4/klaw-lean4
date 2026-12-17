@@ -14,7 +14,7 @@
 
 use klaw_xml::py::{is_decimal, is_space};
 
-pub const GANADA: &str = "가나다라마바사아자차카타파하";
+pub const GANADA: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Span(pub usize, pub usize);
@@ -55,14 +55,72 @@ fn is_ganada(c: char) -> bool {
     GANADA.contains(c)
 }
 
-/// `(?:\s*X목)?` 를 시도: 맞으면 (끝, X 자리).
+fn is_hangul_ch(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+fn starts_with_chars(t: &[char], k: usize, pat: &str) -> Option<usize> {
+    let mut i = k;
+    for pc in pat.chars() {
+        if at(t, i) != Some(pc) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+/// 공백이 끼인 `X 목` 뒤가 복합명사(`목적`, `목록`, `목표` 등)가 아닌 경계·조사인지 확인한다 (#632).
+pub(crate) fn is_spaced_mok_boundary(t: &[char], after_mok: usize) -> bool {
+    let Some(next) = at(t, after_mok) else {
+        return true;
+    };
+    if !is_hangul_ch(next) {
+        return true;
+    }
+    const PARTICLES: &[&str] = &[
+        "에서", "으로", "부터", "까지", "이나", "또는", "에는", "에도", "에만", "과의", "와의",
+        "의", "에", "을", "를", "은", "는", "이", "가", "와", "과", "도", "만", "로", "나", "및",
+    ];
+    for p in PARTICLES {
+        if let Some(end) = starts_with_chars(t, after_mok, p) {
+            if !at(t, end).map_or(false, is_hangul_ch) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 공백이 끼인 `의 N` 뒤가 분수·수량 단위(`2분의 1`, `3년` 등)인지 확인한다 (#632).
+pub(crate) fn is_spaced_branch_unit(t: &[char], after_digits: usize) -> bool {
+    let k = skip_ws(t, after_digits);
+    const UNITS: &[&str] = &[
+        "분의", "개월", "시간", "퍼센트", "호실", "세대", "가구", "리터", "배수", "이상", "이하", "초과", "미만", "이내",
+        "년", "월", "일", "분", "초", "주", "명", "인", "원", "회", "차", "배", "개", "%", "층", "평", "㎡", "톤",
+    ];
+    for u in UNITS {
+        if starts_with_chars(t, k, u).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// `(?:\s*X\s*목)?` 를 시도: 맞으면 (끝, X 자리). 공백이 끼인 경우 경계 가드 적용 (#632).
 fn mok_at(t: &[char], k: usize) -> Option<(usize, usize)> {
     let j = skip_ws(t, k);
-    if at(t, j).map_or(false, is_ganada) && at(t, j + 1) == Some('목') {
-        Some((j + 2, j))
-    } else {
-        None
+    if !at(t, j).map_or(false, is_ganada) {
+        return None;
     }
+    let m = skip_ws(t, j + 1);
+    if at(t, m) != Some('목') {
+        return None;
+    }
+    if m > j + 1 && !is_spaced_mok_boundary(t, m + 1) {
+        return None;
+    }
+    Some((m + 1, j))
 }
 
 /// 끝의 부정 앞보기 `\s*(?:의\s*\d+\s*)?(?:서식|증|표)` 가 e 에서 맞는가.
@@ -85,30 +143,40 @@ fn la(t: &[char], e: usize) -> bool {
     tail(k)
 }
 
-/// `제N호(?:의M)?(?:\s*X목)?` 꼴의 후보(역추적 순서). q 는 `제` 의 자리, 앞부분은 이미 맞았다.
+/// `제\s*N\s*호(?:\s*의\s*M)?(?:\s*X\s*목)?` 꼴의 후보(역추적 순서). q 는 `제` 의 자리, 앞부분은 이미 맞았다.
 /// 돌려주는 것: (끝, 호 숫자, 의 숫자, 목 자리).
 fn ho_cands(t: &[char], q: usize) -> Vec<(usize, Span, Option<Span>, Option<usize>)> {
     let mut out = Vec::new();
     if at(t, q) != Some('제') {
         return out;
     }
-    let d = digits(t, q + 1);
-    if d == q + 1 || at(t, d) != Some('호') {
+    let d0 = skip_ws(t, q + 1);
+    let d = digits(t, d0);
+    if d == d0 {
         return out;
     }
-    let num = Span(q + 1, d);
-    let e1 = d + 1;
-    if at(t, e1) == Some('의') {
-        let dd = digits(t, e1 + 1);
-        // \d+ 는 긴 것부터
-        let mut l = dd;
-        while l > e1 + 1 {
-            let ib = Some(Span(e1 + 1, l));
-            if let Some((e3, mk)) = mok_at(t, l) {
-                out.push((e3, num, ib, Some(mk)));
+    let h = skip_ws(t, d);
+    if at(t, h) != Some('호') {
+        return out;
+    }
+    let num = Span(d0, d);
+    let e1 = h + 1;
+    let ui = skip_ws(t, e1);
+    if at(t, ui) == Some('의') {
+        let dd0 = skip_ws(t, ui + 1);
+        let dd = digits(t, dd0);
+        let spaced = ui > e1 || dd0 > ui + 1;
+        if dd > dd0 && !(spaced && is_spaced_branch_unit(t, dd)) {
+            // \d+ 는 긴 것부터
+            let mut l = dd;
+            while l > dd0 {
+                let ib = Some(Span(dd0, l));
+                if let Some((e3, mk)) = mok_at(t, l) {
+                    out.push((e3, num, ib, Some(mk)));
+                }
+                out.push((l, num, ib, None));
+                l -= 1;
             }
-            out.push((l, num, ib, None));
-            l -= 1;
         }
     }
     if let Some((e3, mk)) = mok_at(t, e1) {
@@ -132,15 +200,10 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
             } else {
                 k += 1;
             }
-            // \s? (욕심): 공백을 먹으면 다음이 조|항 이어야 한다. 안 먹으면 지금 글자가 조|항
             let jo = |c: Option<char>| matches!(c, Some('조') | Some('항'));
-            if at(t, k).map_or(false, is_space) {
-                if !jo(at(t, k + 1)) {
-                    return None;
-                }
-                k += 2;
-            } else if jo(at(t, k)) {
-                k += 1;
+            let k_sp = skip_ws(t, k);
+            if jo(at(t, k_sp)) {
+                k = k_sp + 1;
             } else {
                 return None;
             }
@@ -154,11 +217,13 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
         // same 을 빼고 다시 해도 s 에 '제' 가 없으므로 실패
         return None;
     }
-    // 갈래 1: 제P항(...)?
-    let d = digits(t, q + 1);
-    if d > q + 1 && at(t, d) == Some('항') {
-        let p = Some(Span(q + 1, d));
-        let e0 = d + 1;
+    // 갈래 1: 제\s*P\s*항(...)?
+    let p0 = skip_ws(t, q + 1);
+    let d = digits(t, p0);
+    let h = skip_ws(t, d);
+    if d > p0 && at(t, h) == Some('항') {
+        let p = Some(Span(p0, d));
+        let e0 = h + 1;
         let g = skip_ws(t, e0);
         for (e, num, ib, mk) in ho_cands(t, g) {
             if !la(t, e) {
@@ -169,7 +234,7 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
             return Some(RelPi { start: s, end: e0, same, p, ..Default::default() });
         }
     }
-    // 갈래 2: (?<![\d항])제I호...
+    // 갈래 2: (?<![\d항])제\s*I\s*호...
     let lb_ok = q == 0 || !(is_decimal(t[q - 1]) || t[q - 1] == '항');
     if lb_ok {
         for (e, num, ib, mk) in ho_cands(t, q) {
@@ -189,6 +254,83 @@ pub fn find_iter(t: &[char]) -> Vec<RelPi> {
         // 시작 글자는 같·이·동·제 뿐이다
         if matches!(t[s], '같' | '이' | '동' | '제') {
             if let Some(m) = match_at(t, s) {
+                s = m.end;
+                out.push(m);
+                continue;
+            }
+        }
+        s += 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------ 목 단독 (#628)
+
+/// `같은 호 가목`·`나목` 처럼 호 번호 없이 목만 가리키는 참조.
+/// REL_PI 는 `제N호` 가 있어야 목을 붙이므로, `제1호 가목·나목 및 다목` 의 뒤 목들과
+/// `같은 호 나목` 은 여기서 맞춘다. 붙일 대상(앞 인용)이 있는지는 부르는 쪽이 본다.
+#[derive(Clone, Copy, Debug)]
+pub struct MokPi {
+    pub start: usize,
+    pub end: usize,
+    /// `같은 조`·`같은 항`·`같은 호`·`같은 목`(또는 이·동) 자리
+    pub same: Option<Span>,
+    /// 목 글자 자리
+    pub m: usize,
+}
+
+/// 자리 s 에서 목 단독 참조가 시작하는가. `same` 이 있으면 `같은 호 ` 같은 머리를 함께 본다.
+pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
+    let mut k = s;
+    let mut same = None;
+    if matches!(t[s], '같' | '이' | '동') {
+        let mut j = s;
+        if t[j] == '같' {
+            if at(t, j + 1) != Some('은') {
+                return None;
+            }
+            j += 2;
+        } else {
+            j += 1;
+        }
+        // `\s?` : 공백을 삼키면 다음이 조·항·호·목 이어야 한다
+        let ok = |c: Option<char>| matches!(c, Some('조') | Some('항') | Some('호') | Some('목'));
+        if at(t, j).map_or(false, is_space) {
+            if !ok(at(t, j + 1)) {
+                return None;
+            }
+            j += 2;
+        } else if ok(at(t, j)) {
+            j += 1;
+        } else {
+            return None;
+        }
+        k = skip_ws(t, j);
+        same = Some(Span(s, k));
+    }
+    // 목 글자 + `목`. `같은 호` 뒤에는 바로 목이 온다.
+    let m = skip_ws(t, k);
+    if !at(t, m).map_or(false, is_ganada) || at(t, m + 1) != Some('목') {
+        return None;
+    }
+    // 앞이 한글이면 낱말의 일부(`제1호가목`, `나무과목`)로 보고 맞추지 않는다.
+    if same.is_none() && m > 0 && is_hangul_char(t[m - 1]) {
+        return None;
+    }
+    Some(MokPi { start: s, end: m + 2, same, m })
+}
+
+fn is_hangul_char(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+/// 목 단독 참조 전체(글자 순서).
+pub fn find_mok_iter(t: &[char]) -> Vec<MokPi> {
+    let mut out = Vec::new();
+    let mut s = 0;
+    while s < t.len() {
+        if matches!(t[s], '같' | '이' | '동') || is_ganada(t[s]) {
+            if let Some(m) = mok_match_at(t, s) {
                 s = m.end;
                 out.push(m);
                 continue;

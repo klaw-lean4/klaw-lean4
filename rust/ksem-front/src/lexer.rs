@@ -31,11 +31,98 @@ static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|본[ \t]*조[ \t]*개[ \t]*정|본[ \t]*항[ \t]*개[ \t]*정|본[ \t]*호[ \t]*개[ \t]*정|본[ \t]*목[ \t]*개[ \t]*정",
     r"|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|전[ \t]*면[ \t]*개[ \t]*정|전[ \t]*면[ \t]*삭[ \t]*제|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정|제[ \t]*목[ \t]*개[ \t]*정|제[ \t]*목[ \t]*변[ \t]*경|단[ \t]*서(?:조항)?[ \t]*삭[ \t]*제|종[ \t]*전|시행일|법률|대통령령",
     r"|헌법불합치|단순위헌|한정위헌|위헌|(?:종전[ \t]*)?제\s*\d+\s*(?:조|항|호)(?:\s*의\s*\d+)?에서\s*이동)[^\]\〕]*[\]\〕]")));
-static HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|\[[^\]]*\]\s*|(?=[①-㊿])|$)"));
 static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+"));
+static ART_CITATION_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+(?:제\s*\d+\s*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:\s|$))")
+});
 static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
-static ITEM_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\d+(?:의\d+)?\.\s*"));
-static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가-하]\.\s*"));
+static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*"));
+
+fn skip_spaces(s: &str) -> &str {
+    s.trim_start_matches(is_space)
+}
+
+fn take_digits(s: &str) -> Option<(&str, &str)> {
+    let end = s.find(|c: char| !c.is_numeric()).unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some((&s[..end], &s[end..]))
+    }
+}
+
+fn balanced_end(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i + c.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// 제목 괄호가 중첩돼도 조 머리말 전체를 벗긴다 (#581).
+fn strip_article_head(s: &str) -> Option<&str> {
+    let s = skip_spaces(s).strip_prefix('제')?;
+    let (_, s) = take_digits(skip_spaces(s))?;
+    let mut s = skip_spaces(s).strip_prefix('조')?;
+    if let Some(rest) = skip_spaces(s).strip_prefix('의') {
+        let (_, rest) = take_digits(skip_spaces(rest))?;
+        s = rest;
+    }
+    let s = skip_spaces(s);
+    if s.is_empty() || s.chars().next().map_or(false, |c| ('①'..='㊿').contains(&c)) {
+        return Some(s);
+    }
+    let (open, close) = match s.chars().next()? {
+        '(' => ('(', ')'),
+        '（' => ('（', '）'),
+        '[' => ('[', ']'),
+        '［' => ('［', '］'),
+        _ => return None,
+    };
+    let line_end = s.find('\n').unwrap_or(s.len());
+    let end = balanced_end(&s[..line_end], open, close)
+        .or_else(|| s[1..line_end].find(close).map(|i| 1 + i + close.len_utf8()))?;
+    Some(skip_spaces(&s[end..]))
+}
+
+/// 선두 소수·날짜를 호 번호로 절삭하지 않는다 (#581, #632).
+fn strip_item_no(s: &str) -> &str {
+    let t = skip_spaces(s);
+    let Some((no, mut rest)) = take_digits(t) else {
+        return s;
+    };
+    let rest_sp = skip_spaces(rest);
+    if let Some(branch) = rest_sp.strip_prefix('의') {
+        let Some((_, after_branch)) = take_digits(skip_spaces(branch)) else {
+            return s;
+        };
+        rest = after_branch;
+    }
+    let Some(after_dot) = rest.strip_prefix('.') else {
+        return s;
+    };
+    // 1.5배 같은 소수는 호 번호가 아니다.
+    if after_dot.chars().next().map_or(false, |c| c.is_numeric()) {
+        return s;
+    }
+    // 2026. 1. 1. 같은 날짜도 호 번호가 아니다.
+    if no.chars().count() == 4 {
+        let after_spaces = skip_spaces(after_dot);
+        if let Some((_, after_month)) = take_digits(after_spaces) {
+            if after_month.starts_with('.') {
+                return s;
+            }
+        }
+    }
+    skip_spaces(after_dot)
+}
 
 fn clean_trans(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -76,38 +163,22 @@ pub fn clean(s: &str, article: bool) -> String {
     if s.contains("[]") {
         s = s.replace("[]", "");
     }
-    if s.contains(['<', '〈', '＜', '&', '(']) {
-        s = py::sub(&AMEND, &s, "", 0);
+    s = py::sub(&AMEND, &s, "", 0);
+    s = py::sub(&BRACKET, &s, "", 0);
+    if let Some(rest) = strip_article_head(&s) {
+        s = rest.to_string();
+    } else if article && !ART_CITATION_HEAD.is_match(&s).unwrap_or(false) {
+        s = py::sub(&HEAD_BARE, &s, "", 1);
     }
-    if s.contains(['[', '〔']) {
-        s = py::sub(&BRACKET, &s, "", 0);
-    }
-    if s.trim_start_matches(is_space).starts_with('제') {
-        s = py::sub(&HEAD, &s, "", 1);
-        if article && s.trim_start_matches(is_space).starts_with('제') {
-            s = py::sub(&HEAD_BARE, &s, "", 1);
-        }
-    }
-    if s.trim_start_matches(is_space)
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '\u{2460}'..='\u{2473}' | '\u{3251}'..='\u{325f}' | '\u{32b1}'..='\u{32bf}'))
-    {
+    // 항(①)·호(1.)·목(가.) 번호는 어느 순서로 붙어 있어도 선두 묶음 전체를 벗긴다.
+    loop {
+        let before = s.len();
         s = py::sub(&PARA_NO, &s, "", 1);
-    }
-    if s.trim_start_matches(is_space)
-        .chars()
-        .next()
-        .is_some_and(|c| py::decimal_value(c).is_some())
-    {
-        s = py::sub(&ITEM_NO, &s, "", 1);
-    }
-    if s.trim_start_matches(is_space)
-        .chars()
-        .next()
-        .is_some_and(|c| ('가'..='하').contains(&c))
-    {
+        s = strip_item_no(&s).to_string();
         s = py::sub(&MOK_NO, &s, "", 1);
+        if s.len() == before {
+            break;
+        }
     }
     join_ws(&s)
 }
@@ -304,11 +375,11 @@ pub fn clauses_long(sent: &str) -> Vec<String> {
 
 // ================================================================ 3. lex-ref
 static CITE_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
-    r"(?:「(?P<law>[^」]{1,80})」\s*|(?P<rel>같은\s?법|이\s?법|같은\s?영|같은\s?규칙|이\s?영|이\s?규칙|이\s?조례|법|영|규칙)\s*)?",
-    r"(?P<arts>(?:제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?",
-    r"(?:\s*(?:및|또는|·|,|부터|까지|ㆍ)\s*)?)+)",
-    r"|(?:제\d+항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?|제\d+호(?:의\d+)?(?:\s*[가나다라마바사아자차카타파하]목)?|(?<![가-힣])[가나다라마바사아자차카타파하]목(?=[에의을를은는부까및또\s·,]|$))",
-    r"(?:\s*(?:본문|단서|전단|후단))?(?:\s*(?:및|또는|·|,|부터|까지)\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하]목))*",
+    r"(?:「(?P<law>[^」]{1,80})」\s*|(?<![가-힣])(?P<rel>같은\s?법|이\s?법|같은\s?영|같은\s?규칙|이\s?영|이\s?규칙|이\s?조례|법|영|규칙)\s*)?",
+    r"(?P<arts>제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?",
+    r"(?:(?:\s*(?:및|또는|·|,|부터|까지|ㆍ)\s*)?제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?)*)",
+    r"|(?:제\d+항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|제\d+호(?:의\d+)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|(?<![가-힣])[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목(?=[에의을를은는부까및또\s·,]|$))",
+    r"(?:\s*(?:본문|단서|전단|후단))?(?:\s*(?:및|또는|·|,|부터|까지)\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목))*",
     r"|「[^」]{1,80}」")));
 static ALIAS_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\(\s*이하\s*(?:이\s*(?:조|항|장|절)에서\s*)?"?([^"()]{1,30})"?\s*(?:이)?라\s*한다\s*\)"#));
@@ -340,7 +411,8 @@ pub fn lex_refs(s: &str, mut arith: Option<&mut Vec<String>>) -> Lexed {
     }
     let (mut excl, mut incl) = (Vec::new(), Vec::new());
     if s.contains('(') {
-        for _ in 0..3 {
+        // 가장 안쪽 괄호부터 한 겹씩 벗기되, 더 바뀌지 않을 때까지 반복해 중첩 깊이에 상한을 두지 않는다.
+        loop {
             let s2 = py::sub_fn(&PAREN_RX, &s, 0, |m| {
                 let body = strip(m.get(1).unwrap().as_str());
                 if py::is_match(&EXCL_RX, body) {
@@ -389,35 +461,35 @@ pub struct PredRule {
 
 pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
     let rules: Vec<(&str, String, &str)> = vec![
-        ("def", r"(?P<v>)(?:이란|란|이라 함은|라 함은)\s.*(?:을|를)?\s*말한다$".into(), "DEF"),
-        ("def2", r"(?P<v>)(?:을|를)?\s*말한다$".into(), "DEF"),
-        ("purpose", r"(?P<v>)(?:을|를)?\s*목적으로\s*한다$".into(), "PURPOSE"),
-        ("enum", r"(?P<v>)(?:다음\s*각\s*호|다음)(?:와|과)\s*같다$".into(), "ENUM"),
-        ("deleg_obl", format!(r"{DELEG7}(?:으로|로)\s*정하여야\s*한다$"), "DELEG_OBL"),
-        ("deleg_perm", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정할\s*수\s*있다$"), "DELEG_PERM"),
-        ("deleg", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정한다$"), "DELEG"),
-        ("deleg_follow", format!(r"{DELEG4}(?:으로|로)\s*정하는\s*바에\s*따른다$"), "DELEG"),
-        ("exempt", r"(?P<v>)그러하지\s*아니하다$".into(), "EXEMPT"),
-        ("noapply", r"(?P<v>)(?:을|를|은|는)?\s*적용하지\s*아니한다$".into(), "NOAPPLY"),
-        ("apply", r"(?P<v>)(?:을|를)?\s*(?:준용|적용)한다$".into(), "APPLY"),
-        ("follow", r"(?P<v>)에\s*따른다$".into(), "FOLLOW"),
-        ("deem", r"(?P<v>)(?:으로|로)\s*본다$".into(), "DEEM"),
-        ("presume", r"(?P<v>)(?:으로|로)?\s*추정한다$".into(), "PRESUME"),
-        ("penalty", r"(?P<v>)에\s*처한다$".into(), "PENALTY"),
-        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:병과|감경|면제)(?:한다|할\s*수\s*있다)$".into(), "PENALTY"),
-        ("fine", r"(?P<v>)과태료를\s*부과(?:한다|·징수한다)$".into(), "SANCTION"),
-        ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*된다$"), "PROH"),
-        ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*못한다$"), "PROH"),
-        ("obl_thing", r"(?<=것)(?P<v>이)어야\s*한다$".into(), "OBL"),
-        ("obl", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*한다$"), "OBL"),
-        ("obl2", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:하는\s*것으로\s*)?본다$"), "OBL"),
-        ("noperm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를|를)?\s*수\s*없다$"), "NOPOWER"),
-        ("perm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*있다$"), "PERM"),
-        ("establish", r"(?P<v>)(?:을|를)?\s*둔다$".into(), "ESTABLISH"),
-        ("establish2", r"(?P<v>)(?:을|를)?\s*둘\s*수\s*있다$".into(), "ESTABLISH"),
-        ("effective", r"(?P<v>)\s*시행한다$".into(), "EFFECTIVE"),
-        ("expire", r"(?P<v>)효력을\s*(?:잃는다|가진다|상실한다)$".into(), "EFFECT"),
-        ("neg", format!(r"{VG}(?:하지|되지|지)\s*아니한다$"), "NEG"),
+        ("def", r"(?P<v>)(?:이란|란|이라 함은|라 함은)\s.*(?:을|를)?\s*말(?:한다|합니다)$".into(), "DEF"),
+        ("def2", r"(?P<v>)(?:을|를)?\s*말(?:한다|합니다)$".into(), "DEF"),
+        ("purpose", r"(?P<v>)(?:을|를)?\s*목적으로\s*(?:한다|합니다)$".into(), "PURPOSE"),
+        ("enum", r"(?P<v>)(?:다음\s*각\s*호|다음)(?:와|과)\s*(?:같다|같습니다)$".into(), "ENUM"),
+        ("deleg_obl", format!(r"{DELEG7}(?:으로|로)\s*정하여야\s*(?:한다|합니다)$"), "DELEG_OBL"),
+        ("deleg_perm", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정할\s*수\s*(?:있다|있습니다)$"), "DELEG_PERM"),
+        ("deleg", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정(?:한다|합니다)$"), "DELEG"),
+        ("deleg_follow", format!(r"{DELEG4}(?:으로|로)\s*정하는\s*바에\s*(?:따른다|따릅니다)$"), "DELEG"),
+        ("exempt", r"(?P<v>)그러하지\s*(?:아니하다|아니합니다|않습니다)$".into(), "EXEMPT"),
+        ("noapply", r"(?P<v>)(?:을|를|은|는)?\s*적용하지\s*(?:아니한다|아니합니다|않습니다)$".into(), "NOAPPLY"),
+        ("apply", r"(?P<v>)(?:을|를)?\s*(?:준용|적용)(?:한다|합니다)$".into(), "APPLY"),
+        ("follow", r"(?P<v>)에\s*(?:따른다|따릅니다)$".into(), "FOLLOW"),
+        ("deem", r"(?P<v>)(?:으로|로)\s*(?:본다|봅니다)$".into(), "DEEM"),
+        ("presume", r"(?P<v>)(?:으로|로)?\s*추정(?:한다|합니다)$".into(), "PRESUME"),
+        ("penalty", r"(?P<v>)에\s*처(?:한다|합니다)$".into(), "PENALTY"),
+        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
+        ("fine", r"(?P<v>)과태료를\s*부과(?:한다|합니다|·징수(?:한다|합니다))$".into(), "SANCTION"),
+        ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*(?:된다|됩니다)$"), "PROH"),
+        ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*(?:못한다|못합니다)$"), "PROH"),
+        ("obl_thing", r"(?<=것)(?P<v>이)어야\s*(?:한다|합니다)$".into(), "OBL"),
+        ("obl", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:한다|합니다)$"), "OBL"),
+        ("obl2", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:하는\s*것으로\s*)?(?:본다|봅니다)$"), "OBL"),
+        ("noperm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를|를)?\s*수\s*(?:없다|없습니다)$"), "NOPOWER"),
+        ("perm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*(?:있다|있습니다)$"), "PERM"),
+        ("establish", r"(?P<v>)(?:을|를)?\s*(?:둔다|둡니다)$".into(), "ESTABLISH"),
+        ("establish2", r"(?P<v>)(?:을|를)?\s*둘\s*수\s*(?:있다|있습니다)$".into(), "ESTABLISH"),
+        ("effective", r"(?P<v>)\s*시행(?:한다|합니다)$".into(), "EFFECTIVE"),
+        ("expire", r"(?P<v>)효력을\s*(?:잃는다|잃습니다|가진다|가집니다|상실한다|상실합니다)$".into(), "EFFECT"),
+        ("neg", format!(r"{VG}(?:하지|되지|지)\s*(?:아니한다|아니합니다|않습니다)$"), "NEG"),
         ("same", r"(?P<v>)(?:와|과)\s*같다$".into(), "DECL"),
         ("same_also", r"또한\s+(?P<v>같)다$".into(), "DECL"),
         ("decl", format!(r"{VG}(?:한다|된다|진다|있다|없다|이다|본다|둔다|따른다|갖는다|가진다|받는다|잃는다|든다|된다|른다|친다|낸다|합니다|됩니다|입니다|습니다|다)$"), "DECL"),
@@ -432,6 +504,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("decl_nom", format!(r"{VG}(?:함|됨|임|있음|없음|같음|다름|않음|받음|따름|았음|었음|였음|음)$"), "DECL"),
         ("case_example", format!(r"{VG}(?:고\s*한|한|인|된|본|인정한|판단한|부정한|취소한|기각한|각하한|파기한|선고한|결정한|의결한)\s*(?:재결\s*)?(?:사례|예)$"), "DECL"),
         ("judg_nom", r"(?P<v>)(?:무죄|유죄|공소기각|면소|선고유예|집행유예|형의\s*면제|판결(?:\s*및\s*가집행선고)?|가집행선고)$".into(), "DECL"),
+        ("decl_haedang", format!(r"{VG}해당$"), "DECL"),
         ("obl_thing_nom", format!(r"{VG}(?:할|될|볼|줄|둘|있을|없을|받을|않을|말|을|를)\s*것$"), "OBL"),
     ];
     rules.into_iter().map(|(n, rx, m)| PredRule { name: n, rx: re(&format!(r"\s*{rx}")), mode: m }).collect()
@@ -483,7 +556,8 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
             || c.ends_with("면소")
             || c.ends_with("선고유예")
             || c.ends_with("집행유예")
-            || c.ends_with("면제"))
+            || c.ends_with("면제")
+            || c.ends_with("해당"))
     {
         return None;
     }
@@ -505,4 +579,159 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
         return Some(Pred { rule: r.name, mode: r.mode, pre: strip(&pre).to_string(), verb, deleg });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polite_endings_map_to_deontic_modes_not_decl() {
+        assert_eq!(lex_pred("신고를 하여서는 아니 됩니다").unwrap().mode, "PROH");
+        assert_eq!(lex_pred("서류를 제출하여야 합니다").unwrap().mode, "OBL");
+        assert_eq!(lex_pred("자료를 요청할 수 있습니다").unwrap().mode, "PERM");
+        assert_eq!(lex_pred("영업을 할 수 없습니다").unwrap().mode, "NOPOWER");
+        assert_eq!(lex_pred("그러하지 아니합니다").unwrap().mode, "EXEMPT");
+        assert_eq!(lex_pred("적용하지 아니합니다").unwrap().mode, "NOAPPLY");
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::clean;
+
+    #[test]
+    fn clean_preserves_leading_article_citation_after_titled_head() {
+        assert_eq!(
+            clean("제8조(공백항인용) 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+    }
+
+    #[test]
+    fn clean_preserves_leading_decimal_and_date() {
+        assert_eq!(clean("제8조(과태료) 1.5배의 금액을 부과한다.", true), "1.5배의 금액을 부과한다.");
+        assert_eq!(clean("① 1.5배의 금액을 부과한다.", false), "1.5배의 금액을 부과한다.");
+        assert_eq!(
+            clean("제8조(시행일) 2026. 1. 1.부터 시행한다.", true),
+            "2026. 1. 1.부터 시행한다."
+        );
+    }
+
+    #[test]
+    fn clean_preserves_nested_parentheses_in_article_title() {
+        assert_eq!(
+            clean("제1조(정의(용어)) 이 훈령에서 사용하는 용어는 다음과 같다.", true),
+            "이 훈령에서 사용하는 용어는 다음과 같다."
+        );
+    }
+
+    #[test]
+    fn clean_removes_only_bare_head_before_leading_article_citation() {
+        assert_eq!(
+            clean("제8조 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+        assert_eq!(
+            clean("제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+        assert_eq!(
+            clean("제2조 이 영은 공포한 날부터 시행한다.", true),
+            "이 영은 공포한 날부터 시행한다."
+        );
+        assert_eq!(
+            clean("제8조(시행일) 2026. 1.부터 시행한다.", true),
+            "2026. 1.부터 시행한다."
+        );
+        assert_eq!(
+            clean("제1조(정의(용어) 이 훈령에서 사용하는 용어는 다음과 같다.", true),
+            "이 훈령에서 사용하는 용어는 다음과 같다."
+        );
+    }
+
+    #[test]
+    fn clean_strips_leading_number_bundle_in_any_order() {
+        for input in [
+            "1. 가. 신고할 것",
+            "가. 1. 신고할 것",
+            "① 가. 신고할 것",
+            "가. ① 신고할 것",
+            "1. ① 신고할 것",
+            "① 1. 신고할 것",
+            "가. 1. ① 신고할 것",
+        ] {
+            assert_eq!(clean(input, false), "신고할 것", "입력: {input}");
+        }
+        // 번호 묶음을 벗긴 뒤에도 소수·날짜는 호 번호로 절삭하지 않는다.
+        assert_eq!(clean("가. 1.5배의 금액을 부과한다.", false), "1.5배의 금액을 부과한다.");
+        assert_eq!(clean("가. 2026. 1. 1.부터 시행한다.", false), "2026. 1. 1.부터 시행한다.");
+    }
+
+    #[test]
+    fn clean_handles_fullwidth_heading_and_spaced_item_branch_632() {
+        assert_eq!(
+            clean("제 1 조（목적（세부）） 신고를 하여야 한다.", true),
+            "신고를 하여야 한다."
+        );
+        assert_eq!(clean("2 의 1. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
+        assert_eq!(clean("2의 3. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
+    }
+}
+
+#[cfg(test)]
+mod ref_tests {
+    use super::lex_refs;
+
+    #[test]
+    fn cite_does_not_absorb_last_syllable_of_ordinary_noun() {
+        let l = lex_refs("방법 제1조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["제1조"]);
+        assert_eq!(l.s, "방법 ⟦R0⟧에 따라 신고한다");
+
+        let l = lex_refs("운영 제1조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["제1조"]);
+        assert_eq!(l.s, "운영 ⟦R0⟧에 따라 신고한다");
+
+        // 독립한 관계어는 종전대로 인용에 포함한다.
+        let l = lex_refs("법 제1조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["법 제1조"]);
+        assert_eq!(l.s, "⟦R0⟧에 따라 신고한다");
+    }
+
+    #[test]
+    fn cite_leaves_trailing_connectors_in_body() {
+        for (input, expected_s) in [
+            ("제1조 및 신고하여야 한다", "⟦R0⟧ 및 신고하여야 한다"),
+            ("제1조, 신고하여야 한다", "⟦R0⟧, 신고하여야 한다"),
+            ("제1조부터 신고하여야 한다", "⟦R0⟧부터 신고하여야 한다"),
+            ("제1항 및 신고하여야 한다", "⟦R0⟧ 및 신고하여야 한다"),
+        ] {
+            let l = lex_refs(input, None);
+            assert_eq!(l.refs.len(), 1, "입력: {input}");
+            assert_eq!(l.refs[0], if input.contains("항") { "제1항" } else { "제1조" }, "입력: {input}");
+            assert_eq!(l.s, expected_s, "입력: {input}");
+        }
+        // 인용이 이어지는 연결어는 종전대로 하나의 인용으로 묶는다.
+        let l = lex_refs("제1조 및 제2조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["제1조 및 제2조"]);
+        assert_eq!(l.s, "⟦R0⟧에 따라 신고한다");
+    }
+
+    #[test]
+    fn nested_parentheses_are_removed_at_any_depth() {
+        assert_eq!(lex_refs("신고(가(나(다)))하여야 한다", None).s, "신고하여야 한다");
+        assert_eq!(lex_refs("신고(가(나(다(라))))하여야 한다", None).s, "신고하여야 한다");
+        assert_eq!(
+            lex_refs("신고(가(나(다(라(마)))))하여야 한다", None).s,
+            "신고하여야 한다"
+        );
+        // 깊은 안쪽의 포함·제외 판정도 안쪽부터 그대로 적용된다.
+        let l = lex_refs("신고(가(나(다(라를 포함한다))))하여야 한다", None);
+        assert_eq!(l.s, "신고하여야 한다");
+        assert_eq!(l.incl, vec!["라"]);
+        let l = lex_refs("신고(가(나(다(라를 제외한다))))하여야 한다", None);
+        assert_eq!(l.s, "신고하여야 한다");
+        assert_eq!(l.excl, vec!["라"]);
+    }
 }

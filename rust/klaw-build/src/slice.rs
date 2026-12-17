@@ -917,7 +917,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
 
     if final_rc == 0 && lake && !no_lean {
         let t_lake = Instant::now();
-        let rc_lake = crate::run_lake_batched(&build_out.join("lean"), lake_batch, jobs_eff as i64);
+        let rc_lake = crate::run_lake_batched(&build_out.join("lean"), lake_batch, jobs_eff as i64, false);
         let secs_lake = (t_lake.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         steps.push(json!({"name": "lake_slice", "rc": rc_lake, "seconds": secs_lake}));
         final_rc = rc_lake;

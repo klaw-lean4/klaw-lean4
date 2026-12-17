@@ -4,8 +4,8 @@ order: 11
 lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -270,9 +270,10 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 
 | 이름 | 뜻 |
 |---|---|
-| `subsumes g s` | g의 요건 리터럴이 모두 s의 요건에 있다 |
+| `subsumes g s` | g의 요건 리터럴과 예외 원자가 모두 s의 요건과 예외에 있다 |
 | `special_case` | s의 요건이 성립하면 g의 요건도 성립한다 |
-| `clash_without_priority` | (g에 예외가 없고 같은 행위·반대 양상이면) 우선순위 없이는 s가 적용되는 모든 상황에서 충돌한다 |
+| `special_case_applies` | s가 적용되면(요건 성립·예외 불성립) g도 적용된다 |
+| `clash_without_priority` | (같은 행위·반대 양상이면 g에 예외가 있더라도) 우선순위 없이는 s가 적용되는 모든 상황에서 충돌한다 |
 | `yieldTo g s v` | g가 s에 양보한 뒤의 적용: g가 적용되고 s는 적용되지 않음 |
 | `effClash g s v` | 양보한 뒤의 충돌 |
 | `resolves` | **양보한 뒤에는 어떤 상황에서도 충돌이 없다** |

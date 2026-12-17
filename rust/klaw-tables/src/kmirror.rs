@@ -44,7 +44,7 @@ fn rxs_m() -> &'static Rx {
         date: rx(r"\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|<(?:개정|신설)[^>]*>|\[[^\]]*\]"),
         sunset: rx(r"(\d{4})\s*년\s*12\s*월\s*31\s*일\s*(?:까지|이\s*속하는\s*과세연도\s*까지|이전에\s*(?:양도|취득))"),
         cite: rx(r"「(소득세법|조세특례제한법)」\s*제(\d+)조(?:의(\d+))?"),
-        cite_path: rx(r"「(소득세법|조세특례제한법)」\s*제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의\d+)?)?"),
+        cite_path: rx(r"「(소득세법|조세특례제한법)」\s*제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?"),
         share: rx(r"(?:공제|감면)(?:되는|받는|하는|한)?\s*(?:금액|세액|액)\s*의\s*100\s*분의\s*(\d+(?:\.\d+)?)"),
         person: Lb::new(r"(\d[\d,]*)\s*명").not_after(deny_num),
         year: Lb::new(r"(\d{4})\s*년").not_after(deny_num),
@@ -83,11 +83,15 @@ fn opt_int(m: Option<regex::Match>) -> Result<BigInt, ValueError> {
 
 fn citation(text: &str) -> Result<Option<Cite>, ValueError> {
     let Some(c) = rxs_m().cite_path.captures(text) else { return Ok(None) };
+    let item = match c.get(5) {
+        Some(m) => dec_int(m.as_str())? * 1000 + opt_int(c.get(6))?,
+        None => BigInt::zero(),
+    };
     Ok(Some(Cite {
         law: c[1].to_string(),
         art: dec_int(&c[2])? * 1000 + opt_int(c.get(3))?,
         para: opt_int(c.get(4))?,
-        item: opt_int(c.get(5))?,
+        item,
     }))
 }
 
@@ -429,7 +433,10 @@ pub fn scan(pack: Option<&Pack>) -> Result<(Vec<J>, Vec<Item2>, Stats), ValueErr
     for li in [1usize, 2] {
         for a in &pk.laws[li].articles {
             if !truthy(&a.deleted) {
-                nat.entry(title_key(&a.title)).or_default().push((li, a.code));
+                let tk = title_key(&a.title);
+                if !tk.is_empty() {
+                    nat.entry(tk).or_default().push((li, a.code));
+                }
             }
         }
     }
@@ -478,7 +485,12 @@ pub fn scan(pack: Option<&Pack>) -> Result<(Vec<J>, Vec<Item2>, Stats), ValueErr
             });
         }
         let mut pair_how = "title";
-        let mut cs: Vec<(usize, i64)> = nat.get(&title_key(&a.title)).cloned().unwrap_or_default();
+        let tk = title_key(&a.title);
+        let mut cs: Vec<(usize, i64)> = if !tk.is_empty() {
+            nat.get(&tk).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if cs.is_empty() {
             pair_how = "cite";
             for c in r.cite.captures_iter(&raw) {
@@ -673,7 +685,11 @@ fn lean_item(i: &Item2) -> String {
 }
 
 pub fn emit(items: &[Item2], out: &Path) -> Vec<String> {
+    let mpath = out.join("lean/KLawC/Mirrors.lean");
     if items.is_empty() {
+        if mpath.exists() {
+            let _ = std::fs::remove_file(&mpath);
+        }
         return vec![];
     }
     let mut l: Vec<String> = vec![
@@ -721,4 +737,22 @@ pub fn emit(items: &[Item2], out: &Path) -> Vec<String> {
     l.push("end KLawC.Mirrors\n".into());
     write_if_changed(&out.join("lean/KLawC/Mirrors.lean"), &l.join("\n"));
     vec!["KLawC.Mirrors".into()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn citation_item_uses_scaled_code_and_preserves_branch() {
+        let c1 = citation("「소득세법」 제59조제1항제2호에 따른 공제").unwrap().unwrap();
+        assert_eq!(c1.art, BigInt::from(59000));
+        assert_eq!(c1.para, BigInt::from(1));
+        assert_eq!(c1.item, BigInt::from(2000));
+
+        let c2 = citation("「조세특례제한법」 제126조의2제3항제2호의2에 따른 감면").unwrap().unwrap();
+        assert_eq!(c2.art, BigInt::from(126002));
+        assert_eq!(c2.para, BigInt::from(3));
+        assert_eq!(c2.item, BigInt::from(2002));
+    }
 }

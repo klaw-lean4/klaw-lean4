@@ -22,14 +22,39 @@ import KLaw.Text.Election
 
 namespace KLaw.Election
 
-/-- 그레고리력 날짜 → 날 번호 (0000-03-01 = 0). 1년 이상에서 쓴다. -/
-def days (y m d : Nat) : Nat :=
+/-- 그레고리력 윤년 판정. -/
+def isLeap (y : Nat) : Bool :=
+  (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+
+/-- 그레고리력 `y` 년 `m` 월의 일수. 월이 1~12 밖이면 0. -/
+def daysInMonth (y m : Nat) : Nat :=
+  match m with
+  | 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+  | 4 | 6 | 9 | 11 => 30
+  | 2 => if isLeap y then 29 else 28
+  | _ => 0
+
+/-- 그레고리력 유효 날짜 판정 (`1 ≤ y`, `1 ≤ m ≤ 12`, `1 ≤ d ≤ daysInMonth y m`). -/
+def validDate (y m d : Nat) : Bool :=
+  decide (1 ≤ y) && decide (1 ≤ m) && decide (m ≤ 12) &&
+  decide (1 ≤ d) && decide (d ≤ daysInMonth y m)
+
+/-- 유효성 검사 없는 내부 환산식 (0000-03-01 = 0). `validDate y m d = true` 인 입력에만 쓴다. -/
+private def daysRaw (y m d : Nat) : Nat :=
   let y' := if m ≤ 2 then y - 1 else y
   let era := y' / 400
   let yoe := y' - era * 400
   let mp := (m + 9) % 12
   let doy := (153 * mp + 2) / 5 + d - 1
   era * 146097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy)
+
+/-- 그레고리력 날짜 → 날 번호 (0000-03-01 = 0). 없는 날짜는 컴파일 시점 증명 `_h` 로 거부한다. -/
+def days (y m d : Nat) (_h : validDate y m d = true := by decide) : Nat :=
+  daysRaw y m d
+
+/-- 없는 날짜에 `none` 을 돌려주는 안전한 날짜 환산. -/
+def days? (y m d : Nat) : Option Nat :=
+  if validDate y m d then some (daysRaw y m d) else none
 
 /-- 요일 기준 `o` 에서 날 `s` 와 같거나 뒤인 첫 수요일. -/
 def firstWed (o s : Nat) : Nat := s + (7 - (s + o) % 7) % 7
@@ -48,8 +73,13 @@ def start : Count → Nat → Nat
   | .incl, e => e - 70
   | .excl, e => e - 69
 
-/-- 제34조 ②가 걸리는 날: 그날이나 전날이나 다음날이 공휴일(민속절 포함은 `hol` 에 넣는다). -/
-def bad (hol : Nat → Bool) (d : Nat) : Bool := hol d || hol (d - 1) || hol (d + 1)
+/-- 제34조 ②가 걸리는 날: 그날이나 전날이나 다음날이 공휴일(민속절 포함은 `hol` 에 넣는다).
+`d = 0` 에서는 자연수 전날이 없으므로 전날 항을 생략한다(`0 - 1 = 0` 절삭 방지). -/
+def bad (hol : Nat → Bool) (d : Nat) : Bool :=
+  hol d || (match d with | 0 => false | d' + 1 => hol d') || hol (d + 1)
+
+theorem bad_zero_eq (hol : Nat → Bool) : bad hol 0 = (hol 0 || hol 1) := by
+  simp [bad]
 
 /-- 한 번만 옮기는 읽기. -/
 def shiftOnce (hol : Nat → Bool) (d : Nat) : Nat := if bad hol d then d + 7 else d
@@ -59,8 +89,8 @@ def shiftRep : Nat → (Nat → Bool) → Nat → Nat
   | 0, _, d => d
   | k + 1, hol, d => if bad hol d then shiftRep k hol (d + 7) else d
 
-/-- 헌법 제68조 ①의 구간: 임기만료 70일 내지 40일 전. -/
-def inWindow (e d : Nat) : Prop := e - 70 ≤ d ∧ d ≤ e - 40
+/-- 헌법 제68조 ①의 구간: 임기만료 70일 내지 40일 전(`70 ≤ e` 전제에서 자연수 절삭 없음). -/
+def inWindow (e d : Nat) : Prop := 70 ≤ e ∧ d + 40 ≤ e ∧ e ≤ d + 70
 
 theorem shiftRep_form (k : Nat) (hol : Nat → Bool) (d : Nat) : ∃ j, j ≤ k ∧ shiftRep k hol d = d + 7 * j := by
   induction k generalizing d with
@@ -115,13 +145,27 @@ theorem allHol_never_stops (k d : Nat) : shiftRep k (fun _ => true) d = d + 7 * 
 theorem y2022 (c : Count) (hol : Nat → Bool) (h31 : hol (days 2022 3 1) = true) :
     shiftOnce hol (firstWed 0 (start c (days 2022 5 9))) = days 2022 3 9 := by
   have hw : firstWed 0 (start c (days 2022 5 9)) = days 2022 3 2 := by cases c <;> decide
-  have hp : days 2022 3 2 - 1 = days 2022 3 1 := by decide
-  rw [hw]
-  simp [shiftOnce, bad, hp, h31]
+  have hp : days 2022 3 2 = days 2022 3 1 + 1 := by decide
+  rw [hw, hp]
+  simp [shiftOnce, bad, h31]
   decide
 
 example : days 2022 3 9 % 7 = 0 := by decide   -- 2022. 3. 9.은 수요일
 example : days 2022 2 28 = days 2022 5 9 - 70 := by decide
+example : ¬ inWindow 50 5 := by unfold inWindow; omega
+
+-- 없는 날짜 거부 및 경계 확인
+#guard days? 2022 2 30 == none
+#guard days? 2022 13 1 == none
+#guard days? 2022 1 0 == none
+#guard days? 2022 2 29 == none
+#guard days? 1900 2 29 == none
+#guard days? 2000 2 29 == some (days 2000 2 29)
+#guard days? 2024 2 29 == some (days 2024 2 29)
+#guard days? 2022 3 9 == some (days 2022 3 9)
+#guard bad (fun d => d == 0) 0 == true
+#guard bad (fun d => d == 1) 0 == true
+#guard bad (fun _ => false) 0 == false
 
 /-! ## 원문 대조: 형식화가 쓰는 수와 낱말이 원문에 있다 -/
 open Text

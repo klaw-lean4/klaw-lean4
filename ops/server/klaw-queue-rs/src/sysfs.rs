@@ -26,6 +26,7 @@ extern "C" {
     fn umask(mask: u32) -> u32;
     fn getuid() -> u32;
     fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
@@ -142,6 +143,13 @@ pub fn current_uid() -> u32 {
 
 pub fn current_pid() -> u32 {
     unsafe { getpid() as u32 }
+}
+
+pub fn send_signal(pid: u32, sig: i32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe { kill(pid as i32, sig) == 0 }
 }
 
 pub fn current_user() -> String {
@@ -457,6 +465,17 @@ pub fn cgroup_set_freeze(pid: u32, scope: &str, freeze: bool) -> bool {
         return false;
     };
     fs::write(dir.join("cgroup.freeze"), if freeze { "1" } else { "0" }).is_ok()
+}
+
+/// cgroup v2 `memory.reclaim` 으로 파일 캐시 등 회수 가능 메모리의 선제 회수를 시도한다(지원·권한 없으면 false).
+pub fn cgroup_try_reclaim(pid: u32, scope: &str, bytes: u64) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let Some(dir) = find_scope_cgroup_dir(pid, scope) else {
+        return false;
+    };
+    fs::write(dir.join("memory.reclaim"), bytes.to_string()).is_ok()
 }
 
 pub fn user_systemd_available() -> bool {

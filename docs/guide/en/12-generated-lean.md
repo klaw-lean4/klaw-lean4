@@ -3,11 +3,12 @@ id: generated-lean
 order: 12
 lang: en
 title: Reading Generated Lean Code
-summary: Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12 Refs buckets, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+summary: Layout of the generated <out>/lean/KLawC/ project—128 hash-partitioned Laws and Refs buckets with 2 MiB sub-splits, lake-manifest.json, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
+updated: 2026-12-16
+basis_commit: 55930bd8ac31
 sources:
   - rust/klaw-build/src/main.rs
+  - rust/klaw-emit/src/lib.rs
   - rust/klaw-norm/src/main.rs
   - rust/klaw-tables/src/ktax.rs
   - rust/klaw-num/src/kcap.rs
@@ -26,9 +27,10 @@ keywords:
 
 Running `python3 ksem/klawc.py all --raw … --out <out>` produces a complete Lean 4 project under `<out>/lean/KLawC/`:
 
+- **`lakefile.toml`, `lean-toolchain`, `lake-manifest.json`**: deterministic Lake configuration and manifest written with `write_if_changed` so `lake build` skips manifest initialization per shard.
 - **`Core/` & `Theories/` & `AuditCmd.lean`**: copied verbatim from `lean/KLawC/`.
-- **`Laws/B00.lean`–`B23.lean`**: 24 buckets (`LAW_BUCKETS = 24`) holding `Law` definitions (`ATree`, `dups`, `annexes`).
-- **`Refs/R00.lean`–`R11.lean`**: 12 buckets (`REF_BUCKETS = 12`) proving `(mkRefs …).all Ref.ok = true` for valid citations and exact negations for each Grade A fault.
+- **`Laws/B000.lean`–`B127.lean` (plus `B{b:03}_{part:02}.lean` above 2 MiB)**: up to 128 MD5-hash buckets (`LAW_BUCKETS = 128`, empty buckets omitted) holding `Law` definitions (`ATree`, `dups`, `annexes`), split into 2 MiB auxiliary sub-modules (`MAX_LAW_BUCKET_BYTES`) on large corpora while preserving hash locality for incremental rebuilds.
+- **`Refs/R000.lean`–`R127.lean` (plus `R{b:03}_{part:02}.lean` above 2 MiB)**: up to 128 MD5-hash buckets (`REF_BUCKETS = 128`, `MAX_REF_BUCKET_BYTES = 2 MiB`) proving `(mkRefs …).all Ref.ok = true` for valid citations and exact negations for each Grade A fault, importing only the exact `KLawC.Laws.<module>` submodules referenced by that file.
 - **`Checks/`**: semantic check modules chunked by 400 items, identified by single-letter prefixes:
   - `C`: conflict candidates (`c{k}_all` / `c{k}_witness` + `c{k}_cover`)
   - `K`: consistency certificates (`clash_false_of_*`, `ResolutionCert.consistent_of_res`, or `consistent_of_check`)

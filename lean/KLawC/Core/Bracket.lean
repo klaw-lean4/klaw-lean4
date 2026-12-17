@@ -46,17 +46,26 @@ def pairs : List Row → List (Row × Row)
   | a :: c :: rest => (a, c) :: pairs (c :: rest)
   | _ => []
 
-def Table.ok (t : List Row) : Bool := t.all Row.wf && (pairs t).all (fun p => joins p.1 p.2)
+/-- 완전한 누진 구간표: 비어 있지 않고, 0 이상에서 시작해 상한 없이(`hi = none`) 끝까지 덮으며 모든 이웃 행이 이어진다 (#607). -/
+def Table.ok (t : List Row) : Bool :=
+  match t, t.getLast? with
+  | first :: _, some last =>
+    first.lo == 0 && first.loIn && last.hi.isNone &&
+      t.all Row.wf && (pairs t).all (fun p => joins p.1 p.2)
+  | _, _ => false
 
 /-- 표가 ok 이면 모든 이웃 쌍이 이어지고 경계에서 값이 같다. -/
 theorem Table.ok_sound (t : List Row) (h : Table.ok t = true) :
     ∀ p ∈ pairs t, (p.1.hi = some p.2.lo ∧ p.1.hiIn ≠ p.2.loIn) ∧
       p.1.scaled p.2.lo * p.2.den = p.2.scaled p.2.lo * p.1.den := by
   intro p hp
-  simp only [Table.ok, Bool.and_eq_true] at h
-  have := List.all_eq_true.mp h.2 p hp
-  simp only [joins, adjacent, agreeAt, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at this
-  exact this
+  unfold Table.ok at h
+  split at h
+  · simp only [Bool.and_eq_true] at h
+    have := List.all_eq_true.mp h.2 p hp
+    simp only [joins, adjacent, agreeAt, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at this
+    exact this
+  · simp at h
 
 /-- 반례: 이어진 두 행이 경계에서 서로 다른 값을 준다. -/
 theorem jump_sound (a c : Row) (h : agreeAt a c c.lo = false) :
@@ -67,5 +76,12 @@ theorem jump_sound (a c : Row) (h : agreeAt a c c.lo = false) :
 theorem gap_sound (a c : Row) (h : adjacent a c = false) : a.hi ≠ some c.lo ∨ a.hiIn = c.loIn := by
   simp only [adjacent, Bool.and_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq] at h
   exact h
+
+-- 빈 표와 부분 구간 표(0 미포함 또는 위로 닫힌 표)는 Table.ok 를 통과하지 못한다 (#607).
+example : Table.ok [] = false := by decide
+example : Table.ok [⟨100, none, 0, 100, 1, 10, true, false⟩] = false := by decide
+example : Table.ok [⟨0, some 100, 0, 0, 1, 10, true, true⟩] = false := by decide
+example : Table.ok [⟨0, none, 0, 0, 1, 10, false, false⟩] = false := by decide
+example : Table.ok [⟨0, none, 0, 0, 1, 10, true, false⟩] = true := by decide
 
 end KLawC.Bracket
