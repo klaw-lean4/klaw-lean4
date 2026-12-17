@@ -92,18 +92,21 @@ fn ho_cands(t: &[char], q: usize) -> Vec<(usize, Span, Option<Span>, Option<usiz
     if at(t, q) != Some('제') {
         return out;
     }
-    let d = digits(t, q + 1);
-    if d == q + 1 || at(t, d) != Some('호') {
+    // `제 5조`, `제5조의 2` 처럼 `제`·`의` 뒤에 공백이 와도 같은 번호로 본다 (#628).
+    let qn = skip_ws(t, q + 1);
+    let d = digits(t, qn);
+    if d == qn || at(t, d) != Some('호') {
         return out;
     }
-    let num = Span(q + 1, d);
+    let num = Span(qn, d);
     let e1 = d + 1;
     if at(t, e1) == Some('의') {
-        let dd = digits(t, e1 + 1);
-        // \d+ 는 긴 것부터
+        let dd0 = skip_ws(t, e1 + 1);
+        let dd = digits(t, dd0);
+        // `의` 뒤 숫자는 긴 것부터
         let mut l = dd;
-        while l > e1 + 1 {
-            let ib = Some(Span(e1 + 1, l));
+        while l > dd0 {
+            let ib = Some(Span(dd0, l));
             if let Some((e3, mk)) = mok_at(t, l) {
                 out.push((e3, num, ib, Some(mk)));
             }
@@ -155,9 +158,10 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
         return None;
     }
     // 갈래 1: 제P항(...)?
-    let d = digits(t, q + 1);
-    if d > q + 1 && at(t, d) == Some('항') {
-        let p = Some(Span(q + 1, d));
+    let qn = skip_ws(t, q + 1);
+    let d = digits(t, qn);
+    if d > qn && at(t, d) == Some('항') {
+        let p = Some(Span(qn, d));
         let e0 = d + 1;
         let g = skip_ws(t, e0);
         for (e, num, ib, mk) in ho_cands(t, g) {
@@ -189,6 +193,83 @@ pub fn find_iter(t: &[char]) -> Vec<RelPi> {
         // 시작 글자는 같·이·동·제 뿐이다
         if matches!(t[s], '같' | '이' | '동' | '제') {
             if let Some(m) = match_at(t, s) {
+                s = m.end;
+                out.push(m);
+                continue;
+            }
+        }
+        s += 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------ 목 단독 (#628)
+
+/// `같은 호 가목`·`나목` 처럼 호 번호 없이 목만 가리키는 참조.
+/// REL_PI 는 `제N호` 가 있어야 목을 붙이므로, `제1호 가목·나목 및 다목` 의 뒤 목들과
+/// `같은 호 나목` 은 여기서 맞춘다. 붙일 대상(앞 인용)이 있는지는 부르는 쪽이 본다.
+#[derive(Clone, Copy, Debug)]
+pub struct MokPi {
+    pub start: usize,
+    pub end: usize,
+    /// `같은 조`·`같은 항`·`같은 호`·`같은 목`(또는 이·동) 자리
+    pub same: Option<Span>,
+    /// 목 글자 자리
+    pub m: usize,
+}
+
+/// 자리 s 에서 목 단독 참조가 시작하는가. `same` 이 있으면 `같은 호 ` 같은 머리를 함께 본다.
+pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
+    let mut k = s;
+    let mut same = None;
+    if matches!(t[s], '같' | '이' | '동') {
+        let mut j = s;
+        if t[j] == '같' {
+            if at(t, j + 1) != Some('은') {
+                return None;
+            }
+            j += 2;
+        } else {
+            j += 1;
+        }
+        // `\s?` : 공백을 삼키면 다음이 조·항·호·목 이어야 한다
+        let ok = |c: Option<char>| matches!(c, Some('조') | Some('항') | Some('호') | Some('목'));
+        if at(t, j).map_or(false, is_space) {
+            if !ok(at(t, j + 1)) {
+                return None;
+            }
+            j += 2;
+        } else if ok(at(t, j)) {
+            j += 1;
+        } else {
+            return None;
+        }
+        k = skip_ws(t, j);
+        same = Some(Span(s, k));
+    }
+    // 목 글자 + `목`. `같은 호` 뒤에는 바로 목이 온다.
+    let m = skip_ws(t, k);
+    if !at(t, m).map_or(false, is_ganada) || at(t, m + 1) != Some('목') {
+        return None;
+    }
+    // 앞이 한글이면 낱말의 일부(`제1호가목`, `나무과목`)로 보고 맞추지 않는다.
+    if same.is_none() && m > 0 && is_hangul_char(t[m - 1]) {
+        return None;
+    }
+    Some(MokPi { start: s, end: m + 2, same, m })
+}
+
+fn is_hangul_char(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+/// 목 단독 참조 전체(글자 순서).
+pub fn find_mok_iter(t: &[char]) -> Vec<MokPi> {
+    let mut out = Vec::new();
+    let mut s = 0;
+    while s < t.len() {
+        if matches!(t[s], '같' | '이' | '동') || is_ganada(t[s]) {
+            if let Some(m) = mok_match_at(t, s) {
                 s = m.end;
                 out.push(m);
                 continue;

@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-17
+
+- [기록만 / log only] `klaw-check` 부칙의 타법개정 조문 상태가 제목 없는 조문·새 부칙 머리에서 끝나고, 헌재 주문의 겹친 개정연혁 괄호와 항 번호 없는 조문의 호 단위 대상(`제2조 제1호`)을 제대로 다루게 고쳤습니다. 장 본문에 적힌 동작(타법개정 부칙 제외, 삭제된 항·호면 신호 없음)이 그대로 지켜지도록 만든 수정입니다. (#600)
+- [log only] Fixed `klaw-check` so the other-law amendment state in addenda ends at untitled articles and new addendum heads, and so Constitutional Court orders with nested amendment-history parentheses and item-level targets in unnumbered-paragraph articles (`Article 2 item 1`) are handled as documented. (#600)
+
 ## 2026-12-16
 
 - [파이프라인·생성 Lean 코드(한·영) / pipeline, generated-lean] `klaw-emit`이 법령 키 MD5 상위 64비트 해시 기반 128버킷(`B000..B127`, `R000..R127`)과 2 MiB 바이트 상한 보조 분할(`_{part:02}`), 정밀 `Laws` 하위 모듈 `import`, 결정적 `lake-manifest.json` 기록을 수행하고, `klaw-build full`이 중량 본문 코퍼스별 샤드 상한(`eflaw_history` 10,000, `ttSpecialDecc`·`ordinbyl`·`nlrc`·`prec` 15,000)을 세분화하도록 갱신된 내용을 반영했습니다. (#549)

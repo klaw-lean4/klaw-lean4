@@ -61,6 +61,9 @@ pub fn sync_outbox(
     batch_size: usize,
     bulk_chunk: usize,
 ) -> Result<Value> {
+    if batch_size == 0 {
+        anyhow::bail!("batch_size는 1 이상이어야 함");
+    }
     let mut last_seq = get_last_seq(pg, consumer)?;
     let mut events_processed = 0usize;
     let mut docs_upserted = 0usize;
@@ -202,7 +205,13 @@ pub fn run(args: &[String]) -> i32 {
             while j < rest.len() {
                 match rest[j].as_str() {
                     "--target" if j + 1 < rest.len() => { target = rest[j + 1].clone(); j += 2; }
-                    "--batch-size" if j + 1 < rest.len() => { batch_size = rest[j + 1].parse().unwrap_or(200); j += 2; }
+                    "--batch-size" if j + 1 < rest.len() => {
+                        match super::parse_positive_usize("--batch-size", &rest[j + 1]) {
+                            Ok(v) => batch_size = v,
+                            Err(e) => { eprintln!("es-sync sync: {e}"); return 2; }
+                        }
+                        j += 2;
+                    }
                     other => { eprintln!("es-sync sync: 알 수 없는 인자: {other}"); return 2; }
                 }
             }
@@ -231,5 +240,22 @@ pub fn run(args: &[String]) -> i32 {
     match res {
         Ok(v) => { println!("{v}"); 0 }
         Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_rejects_malformed_or_zero_batch_size() {
+        for bad in ["abc", "0", "-1", "1.5"] {
+            let rc = run(&[
+                "--es-url".into(), "http://127.0.0.1:1".into(),
+                "sync".into(),
+                "--batch-size".into(), bad.into(),
+            ]);
+            assert_eq!(rc, 2, "es-sync sync --batch-size {bad} 손상값은 거부해야 함");
+        }
     }
 }
