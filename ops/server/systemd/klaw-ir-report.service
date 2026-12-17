@@ -2,6 +2,8 @@
 Description=klaw: IR 보고서 만들기와 게시 (새 빌드 기록이 있거나 하루 한 번)
 
 [Service]
+# 종료 코드 1: 보고서를 올리지 못했거나 받은편지함·완료 기록·vault 복사에서 실패함(#735).
+# 종료 코드 2: 설정 오류(INBOX·REPORT_REPO·VAULT 가 모두 빔, DAILY_HOUR·CMD_TIMEOUT_SECS 해석 불가).
 Type=oneshot
 Nice=10
 ExecStart=%h/.local/bin/klaw-ir-report --tick

@@ -412,10 +412,14 @@ impl KnpTable {
         Ok(Cow::Owned(Knp { ok: r.ok, truncated: Value::Bool(r.truncated), heads: r.heads, keys: r.keys }))
     }
 
-    /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"})
+    /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"}).
     pub fn write_templates(&self, path: &std::path::Path) -> R<()> {
-        use std::io::Write;
         let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+        self.write_templates_to(&mut w)
+    }
+
+    /// 이미 열어 둔 파일에 쓴다. 처리 전에 열어 경로 오류를 먼저 드러내는 쪽이 쓴다(#751).
+    pub fn write_templates_to(&self, w: &mut dyn std::io::Write) -> R<()> {
         if let Some(lv) = &self.live {
             for l in lv.seen.lock().unwrap().values() {
                 w.write_all(l.as_bytes()).map_err(|e| e.to_string())?;

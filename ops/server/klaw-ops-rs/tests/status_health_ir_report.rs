@@ -62,35 +62,50 @@ fn test_klaw_status_rejects_unknown_flags_and_preserves_state_on_read_modes() {
     let initial = r#"{"_vm":{"pswpin":123,"t":1000}}"#;
     fs::write(&state_path, initial).unwrap();
 
+    // #735: 디스크·실패 유닛 조회가 실패하면 "정상"이 아니라 오류다. 이 시험은 상태 파일 보존만
+    // 보므로, 러너의 `df`/systemd 유무에 기대지 않고 모의 명령을 PATH 앞에 둔다.
+    let mock_bin = home.join("mockbin");
+    write_exec(
+        &mock_bin.join("df"),
+        "#!/usr/bin/env bash\nprintf 'Use%%\\n 42%%\\n'\nexit 0\n",
+    );
+    write_exec(&mock_bin.join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
+    let test_path = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
     let bin = env!("CARGO_BIN_EXE_klaw-status");
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", &test_path)
+            .output()
+            .expect("run klaw-status")
+    };
 
     // 알 수 없는 플래그는 exit 2로 거부하고 status.json을 건드리지 않는다.
-    let bad = Command::new(bin)
-        .arg("--chek")
-        .env("HOME", home)
-        .output()
-        .expect("run klaw-status --chek");
+    let bad = run(&["--chek"]);
     assert_eq!(bad.status.code(), Some(2));
     assert_eq!(fs::read_to_string(&state_path).unwrap(), initial);
 
     // --help는 exit 0이고 status.json을 건드리지 않는다.
-    let help = Command::new(bin)
-        .arg("--help")
-        .env("HOME", home)
-        .output()
-        .expect("run klaw-status --help");
+    let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&help.stdout).contains("사용법:"));
     assert_eq!(fs::read_to_string(&state_path).unwrap(), initial);
 
     // 읽기 전용 모드(인자 없음, --print, --daily)는 status.json의 _vm 기준선을 덮어쓰지 않는다.
     for args in [&[][..], &["--print"][..], &["--daily"][..]] {
-        let out = Command::new(bin)
-            .args(args)
-            .env("HOME", home)
-            .output()
-            .expect("run klaw-status read mode");
-        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        let out = run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(
             fs::read_to_string(&state_path).unwrap(),
             initial,
@@ -99,12 +114,13 @@ fn test_klaw_status_rejects_unknown_flags_and_preserves_state_on_read_modes() {
     }
 
     // --check 모드에서만 status.json의 _vm 기준선을 갱신한다.
-    let chk = Command::new(bin)
-        .arg("--check")
-        .env("HOME", home)
-        .output()
-        .expect("run klaw-status --check");
-    assert_eq!(chk.status.code(), Some(0));
+    let chk = run(&["--check"]);
+    assert_eq!(
+        chk.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
     let updated = parse_json(&fs::read_to_string(&state_path).unwrap()).expect("valid json");
     let vm_t = updated
         .get("_vm")

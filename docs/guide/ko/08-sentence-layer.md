@@ -117,7 +117,7 @@ keywords:
 
 표로 읽은 문장에는 쓴 규칙이 `norm` 칸에 남습니다. 규칙마다 어느 문장에서 나왔는지(`src`)도 적습니다.
 
-갱신안은 `klaw-tools propose-norm-rules`가 모으고(`propose`) 거릅니다(`gate`). 안은 LLM이 내거나(`propose`), 어절 빈도표만으로 내거나(`--no-llm`), 사람이 씁니다. 누가 냈든 같은 게이트를 지나고, 빌드는 통과한 표만 읽습니다.
+갱신안은 `klaw-tools propose-norm-rules`가 모으고(`propose`) 거릅니다(`gate`). `propose`는 읽히는 문장의 어절 빈도표만으로 안을 내고, LLM을 부르는 옵션(`--model`·`--jobs` 등)은 받지 않습니다. 사람이 쓴 안은 `--proposals`로 같은 게이트에 넣습니다. 게이트는 안마다 받음·까닭·이득을 `verdict.jsonl`에 남기고, `--accept`를 주면 받은 안을 `ksem/norm_rules.json`에 더합니다. 빌드는 통과한 표만 읽습니다.
 
 띄어쓰기 규칙은 어느 조항을 따르는지 코드(`knorm.basis`)가 정해 `basis` 칸에 적습니다. 설명할 조항이 없거나 조항에 어긋나면 받지 않습니다. 근거는 [「한글 맞춤법」](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001)(문화체육관광부 고시, 국립국어원)과 법제처 [「알기 쉬운 법령 정비기준」](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd)입니다.
 
