@@ -106,8 +106,20 @@ pub fn run(args: &[String]) -> i32 {
             "--live-psql" if i + 1 < args.len() => { live_psql = args[i + 1].clone(); i += 2; }
             "--restored-dsn" if i + 1 < args.len() => { restored_dsn = args[i + 1].clone(); i += 2; }
             "--restored-psql" if i + 1 < args.len() => { restored_psql = args[i + 1].clone(); i += 2; }
-            "--hash-sample" if i + 1 < args.len() => { hash_sample = args[i + 1].parse().unwrap_or(1000); i += 2; }
-            "--pit-sample" if i + 1 < args.len() => { pit_sample = args[i + 1].parse().unwrap_or(10); i += 2; }
+            "--hash-sample" if i + 1 < args.len() => {
+                match super::parse_positive_usize("--hash-sample", &args[i + 1]) {
+                    Ok(v) => hash_sample = v,
+                    Err(e) => { eprintln!("backup-verify: {e}"); return 2; }
+                }
+                i += 2;
+            }
+            "--pit-sample" if i + 1 < args.len() => {
+                match super::parse_positive_usize("--pit-sample", &args[i + 1]) {
+                    Ok(v) => pit_sample = v,
+                    Err(e) => { eprintln!("backup-verify: {e}"); return 2; }
+                }
+                i += 2;
+            }
             "-h" | "--help" => {
                 eprintln!("usage: klaw-db backup-verify [--live-dsn ...] [--live-psql ...] [--restored-dsn ...] [--restored-psql ...] [--hash-sample 1000] [--pit-sample 10]");
                 return 0;
@@ -123,5 +135,20 @@ pub fn run(args: &[String]) -> i32 {
             if report.get("ok").and_then(Value::as_bool) == Some(true) { 0 } else { 1 }
         }
         Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_zero_sample_sizes_are_rejected() {
+        for flag in ["--hash-sample", "--pit-sample"] {
+            for bad in ["abc", "0", "-5", "2.5"] {
+                let rc = run(&[flag.into(), bad.into()]);
+                assert_eq!(rc, 2, "backup-verify {flag} {bad} 손상값은 거부해야 함");
+            }
+        }
     }
 }
