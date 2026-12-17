@@ -627,6 +627,21 @@ fn run_health(fx: &Fixture, args: &[&str]) -> std::process::Output {
         .expect("run klaw-health")
 }
 
+/// 시작 중 유예를 시험이 정한 값으로 고정해 실행한다(러너의 부팅 경과에 기대지 않게).
+fn run_health_grace(fx: &Fixture, args: &[&str], grace_secs: &str) -> std::process::Output {
+    fx.cmd(env!("CARGO_BIN_EXE_klaw-health"))
+        .env("KLAW_HEALTH_STARTING_GRACE_SEC", grace_secs)
+        .args(args)
+        .output()
+        .expect("run klaw-health with grace")
+}
+
+/// 부팅 뒤 `secs` 초 전 시각(모노토닉, µs).
+fn uptime_micros_ago(secs: u64) -> String {
+    let now: u64 = uptime_micros().parse().unwrap_or(0);
+    now.saturating_sub(secs * 1_000_000).max(1).to_string()
+}
+
 fn uptime_micros() -> String {
     let text = fs::read_to_string("/proc/uptime").unwrap_or_else(|_| "0 0".to_string());
     let secs: f64 = text
@@ -720,11 +735,13 @@ fn health_stuck_activating_unit_is_restarted_733() {
     // 오래 `activating` 에 머문 유닛은 정상이 아니라 다시 시작 대상이다.
     let fx = Fixture::new("health-activating-stuck");
     fx.write_mock_curl();
-    // 부팅 1초 뒤에 activating 에 들어간 것으로 보고한다.
-    fx.write_mock_systemctl("simple", "activating", "1000000", None);
+    // 5초 전에 activating 에 들어간 것으로 보고하고, 유예를 1초로 고정한다
+    // (러너의 부팅 경과에 기대지 않게).
+    let ts = uptime_micros_ago(5);
+    fx.write_mock_systemctl("simple", "activating", &ts, None);
     fx.write_wants(&["klaw-stuck.service"]);
 
-    let out = run_health(&fx, &[]);
+    let out = run_health_grace(&fx, &[], "1");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let log = fx.systemctl_log();
     assert!(
@@ -743,7 +760,8 @@ fn health_fresh_activating_unit_is_reported_as_starting_733() {
     fx.write_mock_systemctl("simple", "activating", &ts, None);
     fx.write_wants(&["klaw-starting.service"]);
 
-    let out = run_health(&fx, &[]);
+    // 기본 유예(5분)에서 방금 시작한 유닛은 시작 중으로 남는다.
+    let out = run_health_grace(&fx, &[], "300");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let log = fx.systemctl_log();
     assert!(

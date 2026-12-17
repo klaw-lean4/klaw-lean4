@@ -17,7 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 /// `activating`·`reloading` 에 이 시간(초)을 넘게 머물면 멈춘 것으로 보고 다시 시작한다.
-const STARTING_GRACE_SECS: f64 = 300.0;
+const DEFAULT_STARTING_GRACE_SECS: f64 = 300.0;
 /// 알림 본문에 이름을 나열하는 상한. 넘치면 "외 N개".
 const LIST_NAMES: usize = 12;
 const DETAIL_CHARS: usize = 200;
@@ -170,6 +170,16 @@ fn start_age_secs(unit: &str) -> Option<f64> {
 
 fn is_starting_state(state: &str) -> bool {
     matches!(state, "activating" | "reloading")
+}
+
+/// 시작 중 유예 시간(초). `KLAW_HEALTH_STARTING_GRACE_SEC` 는 시험·디버깅용이며,
+/// 값이 없거나 숫자가 아니면 기본 5분을 쓴다.
+fn starting_grace_secs() -> f64 {
+    env::var("KLAW_HEALTH_STARTING_GRACE_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_STARTING_GRACE_SECS)
 }
 
 /// 내려갔거나 멈춘 유닛을 다시 띄우고, 결과를 고침/실패로 나눈다.
@@ -374,6 +384,7 @@ fn main() {
         .map(|s| parse_skip_units(s))
         .unwrap_or_default();
 
+    let grace = starting_grace_secs();
     let scan = resident_units(&skip);
     let (mut fixed, mut broken, mut fine, mut starting) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -393,7 +404,7 @@ fn main() {
         if is_starting_state(&state) {
             let age = start_age_secs(u);
             if let Some(a) = age {
-                if a < STARTING_GRACE_SECS {
+                if a < grace {
                     starting.push(format!("{u}: {state} ({}초)", a.round() as i64));
                     continue;
                 }
