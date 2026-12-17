@@ -136,102 +136,205 @@ fn default_today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn read_json_obj(path: &Path) -> Option<Map<String, Value>> {
-    if !path.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    val.as_object().cloned()
+fn file_label(path: &Path) -> String {
+    path.display().to_string()
 }
 
-fn count_jsonl(path: &Path) -> u64 {
-    if !path.is_file() {
-        return 0;
+/// JSON 객체를 읽는다. 없는 파일은 `None`, 깨진 파일은 오류다(침묵 0 금지).
+fn read_json_obj(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    if !path.exists() {
+        return Ok(None);
     }
-    let Ok(text) = fs::read_to_string(path) else {
-        return 0;
-    };
-    text.lines().filter(|l| !l.trim().is_empty()).count() as u64
+    let text = fs::read_to_string(path).map_err(|e| format!("{} 읽기 실패: {e}", file_label(path)))?;
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{} JSON 파싱 실패: {e}", file_label(path)))?;
+    match val {
+        Value::Object(m) => Ok(Some(m)),
+        _ => Err(format!("{} 가 JSON 객체가 아님", file_label(path))),
+    }
 }
 
-fn audit_count(dir: &Path) -> u64 {
+/// JSONL 을 읽어 0이 아닌 줄을 돌려준다. 깨진 줄은 오류로 끝내고, 같은 내용의 줄은 한 번만 센다.
+fn read_jsonl_rows(path: &Path) -> Result<Vec<String>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("{} 읽기 실패: {e}", file_label(path)))?;
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("{} {}행이 JSON 이 아님: {e}", file_label(path), idx + 1))?;
+        let canonical = serde_json::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
+        if seen.insert(canonical) {
+            rows.push(trimmed.to_string());
+        }
+    }
+    Ok(rows)
+}
+
+fn count_jsonl(path: &Path) -> Result<u64, String> {
+    Ok(read_jsonl_rows(path)?.len() as u64)
+}
+
+const AUDIT_LOG_CANDIDATES: &[&str] = &[
+    "lake.log",
+    "lean/lake.log",
+    "lean/audit.log",
+    "audit.log",
+    "lean/.lake/check.log",
+];
+
+fn audit_declarations_in(text: &str) -> Option<u64> {
     static RX: OnceLock<Regex> = OnceLock::new();
     let rx = RX.get_or_init(|| {
         Regex::new(r"(?:(\S+\.lean):\d+:\d+:\s*)?axiom audit ok:\s*(\d+)\s*declarations")
             .expect("valid audit regex")
     });
-    for rel in [
-        "lake.log",
-        "lean/lake.log",
-        "lean/audit.log",
-        "audit.log",
-        "lean/.lake/check.log",
-    ] {
-        let p = dir.join(rel);
-        if p.is_file() {
-            if let Ok(text) = fs::read_to_string(&p) {
-                let mut by_file: BTreeMap<String, u64> = BTreeMap::new();
-                let mut fallback: Option<u64> = None;
-                for cap in rx.captures_iter(&text) {
-                    if let Ok(n) = cap[2].parse::<u64>() {
-                        if let Some(m) = cap.get(1) {
-                            by_file.insert(m.as_str().to_string(), n);
-                        } else {
-                            fallback = Some(n);
-                        }
-                    }
-                }
-                if !by_file.is_empty() {
-                    return by_file.values().sum();
-                }
-                if let Some(n) = fallback {
-                    return n;
-                }
+    let mut by_file: BTreeMap<String, u64> = BTreeMap::new();
+    let mut fallback: Option<u64> = None;
+    for cap in rx.captures_iter(text) {
+        if let Ok(n) = cap[2].parse::<u64>() {
+            if let Some(m) = cap.get(1) {
+                by_file.insert(m.as_str().to_string(), n);
+            } else {
+                fallback = Some(n);
             }
         }
     }
-    0
+    if !by_file.is_empty() {
+        return Some(by_file.values().sum());
+    }
+    fallback
 }
 
-fn val_u64(obj: &Map<String, Value>, key: &str) -> u64 {
-    obj.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
+/// 감사 선언 수는 후보 로그 가운데 "감사 줄이 있는 가장 최근 파일"에서 읽는다.
+/// 같은 파일이 다른 경로 표기로 두 번 나오면 한 번만 센다.
+fn audit_count(dir: &Path) -> Result<u64, String> {
+    let mut best: Option<(SystemTime, u64)> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for rel in AUDIT_LOG_CANDIDATES {
+        let path = dir.join(rel);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let text =
+            fs::read_to_string(&path).map_err(|e| format!("{} 읽기 실패: {e}", file_label(&path)))?;
+        let Some(n) = audit_declarations_in(&text) else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        if best.is_none_or(|(t, _)| mtime >= t) {
+            best = Some((mtime, n));
+        }
+    }
+    Ok(best.map(|(_, n)| n).unwrap_or(0))
 }
 
-pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
+fn val_u64(obj: &Map<String, Value>, key: &str, path: &Path) -> Result<u64, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => v.as_u64().ok_or_else(|| {
+            format!(
+                "{}: '{key}' 값이 0 이상의 정수가 아님: {v}",
+                file_label(path)
+            )
+        }),
+    }
+}
+
+fn metric_dir(out: &Path, name: &str) -> PathBuf {
     let mut dir = out.join(name);
     if name == "law" && (out.join("law_admrul").is_dir() || !dir.is_dir()) {
         dir = out.join("law_admrul");
     }
-    let summary = read_json_obj(&dir.join("summary.json"));
-    let coverage = read_json_obj(&dir.join("coverage.json"));
+    dir
+}
+
+/// 샤드 이름은 `p` + 숫자다. 실제 샤드 수는 수백을 넘지 않으므로 `p2026` 같은 네 자리
+/// 백업 디렉터리는 샤드로 보지 않는다.
+fn shard_number(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix('p')?;
+    if rest.is_empty() || rest.len() > 3 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// 샤드 디렉터리를 번호 순서로 돌려준다. 번호가 0부터 이어지지 않으면 합산이 불완전하므로 오류다.
+/// 상위 디렉터리를 가리키는 심볼릭 링크는 따라가지 않는다(재귀가 끝나지 않는다).
+fn shard_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{} 읽기 실패: {e}", file_label(dir)))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("{} 읽기 실패: {e}", file_label(dir)))?;
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(n) = shard_number(&name) {
+            found.push((n, entry.path()));
+        }
+    }
+    found.sort_by_key(|(n, _)| *n);
+    // 번호는 숫자 순서로 읽고, 가장 작은 번호부터 하나씩 이어져야 한다(빠지면 합산이 불완전하다).
+    if let Some(&(base, _)) = found.first() {
+        for (idx, (n, path)) in found.iter().enumerate() {
+            let expect = base + idx as u64;
+            if *n != expect {
+                return Err(format!(
+                    "샤드 번호가 {base}부터 이어지지 않음: {} ({expect}번 기대)",
+                    file_label(path)
+                ));
+            }
+        }
+    }
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
+pub fn load_corpus_metrics(out: &Path, name: &str) -> Result<Option<CorpusMetrics>, String> {
+    load_metrics_in(&metric_dir(out, name), 0)
+}
+
+fn load_metrics_in(dir: &Path, depth: usize) -> Result<Option<CorpusMetrics>, String> {
+    if depth > 2 {
+        return Err(format!("샤드 디렉터리가 너무 깊음: {}", file_label(dir)));
+    }
+    let summary_path = dir.join("summary.json");
+    let summary = read_json_obj(&summary_path)?;
+    let coverage = read_json_obj(&dir.join("coverage.json"))?;
     // 병합된 최상위 summary.json 이 있더라도 p00.. 샤드가 있으면 샤드별 conflicts.jsonl·lake.log 를 합산한다.
-    let mut shards: Vec<PathBuf> = fs::read_dir(&dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    let b = n.as_bytes();
-                    b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit)
-                })
-        })
-        .collect();
-    shards.sort();
+    let shards = shard_dirs(dir)?;
     if !shards.is_empty() {
         let mut rows = Vec::with_capacity(shards.len());
         for shard in &shards {
-            let sname = shard.file_name()?.to_str()?;
-            rows.push(load_corpus_metrics(&dir, sname)?);
+            match load_metrics_in(shard, depth + 1)? {
+                Some(m) => rows.push(m),
+                None => {
+                    return Err(format!("샤드 {} 에 summary.json 이 없음", file_label(shard)));
+                }
+            }
         }
-        let mut combined = CorpusMetrics {
-            laws: rows[0].laws,
-            ..Default::default()
-        };
+        let mut combined = CorpusMetrics::default();
         for r in &rows {
+            // 샤드는 법령을 나눠 맡으므로 법령 수도 합한다.
+            combined.laws += r.laws;
             combined.refs += r.refs;
             combined.refs_ok += r.refs_ok;
             combined.roundtrip_checked += r.roundtrip_checked;
@@ -260,16 +363,19 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
             }
         }
         if combined.audit_declarations == 0 {
-            combined.audit_declarations = audit_count(&dir);
+            combined.audit_declarations = audit_count(dir)?;
         }
-        return Some(combined);
+        return Ok(Some(combined));
     }
-    if summary.is_none() {
-        return None;
-    }
-
-    let summary = summary?;
-    let coverage = coverage.unwrap_or_default();
+    let Some(summary) = summary else {
+        return Ok(None);
+    };
+    let coverage = coverage.ok_or_else(|| {
+        format!(
+            "{} 에 coverage.json 이 없음",
+            file_label(&dir.join("coverage.json"))
+        )
+    })?;
     let faults = summary.get("faults").and_then(|v| v.as_object());
     let mut structural_faults = 0u64;
     let mut delegation_candidates = 0u64;
@@ -285,55 +391,72 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
         }
     }
 
-    Some(CorpusMetrics {
-        laws: val_u64(&summary, "laws"),
-        refs: val_u64(&summary, "refs"),
-        refs_ok: val_u64(&summary, "refs_ok"),
-        roundtrip_checked: val_u64(&summary, "roundtrip_checked"),
-        roundtrip_ok: val_u64(&summary, "roundtrip_ok"),
+    Ok(Some(CorpusMetrics {
+        laws: val_u64(&summary, "laws", &summary_path)?,
+        refs: val_u64(&summary, "refs", &summary_path)?,
+        refs_ok: val_u64(&summary, "refs_ok", &summary_path)?,
+        roundtrip_checked: val_u64(&summary, "roundtrip_checked", &summary_path)?,
+        roundtrip_ok: val_u64(&summary, "roundtrip_ok", &summary_path)?,
         structural_faults,
         delegation_candidates,
-        units: val_u64(&coverage, "units"),
-        parsed: val_u64(&coverage, "parsed"),
-        conflicts: count_jsonl(&dir.join("conflicts.jsonl")),
-        resolved: count_jsonl(&dir.join("resolved.jsonl")),
-        quantity_conflicts: count_jsonl(&dir.join("quantity_conflicts.jsonl")),
-        definition_conflicts: count_jsonl(&dir.join("definition_conflicts.jsonl")),
-        farkas_conflicts: count_jsonl(&dir.join("farkas_conflicts.jsonl")),
-        typing_candidates: count_jsonl(&dir.join("typing.jsonl")),
-        audit_declarations: audit_count(&dir),
-    })
+        units: val_u64(&coverage, "units", &dir.join("coverage.json"))?,
+        parsed: val_u64(&coverage, "parsed", &dir.join("coverage.json"))?,
+        conflicts: count_jsonl(&dir.join("conflicts.jsonl"))?,
+        resolved: count_jsonl(&dir.join("resolved.jsonl"))?,
+        quantity_conflicts: count_jsonl(&dir.join("quantity_conflicts.jsonl"))?,
+        definition_conflicts: count_jsonl(&dir.join("definition_conflicts.jsonl"))?,
+        farkas_conflicts: count_jsonl(&dir.join("farkas_conflicts.jsonl"))?,
+        typing_candidates: count_jsonl(&dir.join("typing.jsonl"))?,
+        audit_declarations: audit_count(dir)?,
+    }))
 }
 
-fn doc_kinds(out: &Path) -> Vec<&'static str> {
+/// 표에 넣기 전에 분모보다 큰 분자를 걸러 낸다(120.00% 같은 값이 새지 않게).
+fn check_metrics(label: &str, m: &CorpusMetrics) -> Result<(), String> {
+    for (what, num, den) in [
+        ("유효 인용", m.refs_ok, m.refs),
+        ("원문 왕복", m.roundtrip_ok, m.roundtrip_checked),
+        ("IR 파싱", m.parsed, m.units),
+    ] {
+        if num > den {
+            return Err(format!(
+                "{label}: {what} {num} 이 전체 {den} 보다 큼(지표가 서로 맞지 않음)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn doc_kinds(out: &Path) -> Result<Vec<&'static str>, String> {
     let mut out_kinds = Vec::new();
     for &(kind, _, _, _, _) in DOC_SCOPES {
-        let cov_ok = read_json_obj(&out.join(kind).join("coverage.json"))
+        let cov_ok = read_json_obj(&out.join(kind).join("coverage.json"))?
             .is_some_and(|m| !m.is_empty());
-        let sum_ok = read_json_obj(&out.join(kind).join("summary.json"))
+        let sum_ok = read_json_obj(&out.join(kind).join("summary.json"))?
             .and_then(|m| m.get("doc").and_then(|v| v.as_str()).map(|s| s == kind))
             .unwrap_or(false);
         if cov_ok && sum_ok {
             out_kinds.push(kind);
         }
     }
-    out_kinds
+    Ok(out_kinds)
 }
 
-fn format_doc_kinds_ko(out: &Path) -> String {
-    let kinds = doc_kinds(out);
+fn format_doc_kinds_ko(out: &Path) -> Result<String, String> {
+    let kinds = doc_kinds(out)?;
     if kinds.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let mut rows = Vec::new();
     for kind in kinds {
-        let Some(m) = load_corpus_metrics(out, kind) else {
+        let Some(m) = load_corpus_metrics(out, kind)? else {
             continue;
         };
-        let summary = read_json_obj(&out.join(kind).join("summary.json")).unwrap_or_default();
+        check_metrics(kind, &m)?;
+        let summary = read_json_obj(&out.join(kind).join("summary.json"))?.unwrap_or_default();
         let stats = summary.get("doc_stats").and_then(|v| v.as_object());
-        let docs_read = stats.map(|s| val_u64(s, "docs_read")).unwrap_or(0);
-        let docs_tot = stats.map(|s| val_u64(s, "docs")).unwrap_or(0);
+        let docs_read = stats.map(|s| val_u64(s, "docs_read", &out.join(kind))).transpose()?.unwrap_or(0);
+        let docs_tot = stats.map(|s| val_u64(s, "docs", &out.join(kind))).transpose()?.unwrap_or(0);
         let mut missing = 0u64;
         if let Some(f) = summary.get("faults").and_then(|v| v.as_object()) {
             for (k, v) in f {
@@ -368,9 +491,9 @@ fn format_doc_kinds_ko(out: &Path) -> String {
         ));
     }
     if rows.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
-    format!(
+    Ok(format!(
         "#### 법령 아닌 원문의 규범 분석\n\n\
          | 원문 유형 | 읽은 문서 / 전체 | 유효 인용 / 전체 | IR 파싱 | 없는·삭제된 조 인용 | 충돌 후보 | 해소 쌍 | Lean 감사 선언 |\n\
          |---|---:|---:|---:|---:|---:|---:|---:|\n\
@@ -378,7 +501,17 @@ fn format_doc_kinds_ko(out: &Path) -> String {
          판례류는 요지·회답·주문만 읽고, 문서마다 사안 조건을 붙입니다. 그래서 판례류가 낀 충돌 후보는 모든 상황의 모순(B)이 아닙니다. \
          문서 날짜가 현행 판보다 앞서면 없는 조 인용을 세지 않습니다.\n\n",
         rows.join("\n")
-    )
+    ))
+}
+
+/// 원문 유형 코드가 표를 깨뜨리지 않는지 본다(`|`, 줄바꿈, 그 밖의 문자 금지).
+fn validate_category_code(code: &str) -> Result<(), String> {
+    if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(format!(
+            "원문 유형 코드에 표를 깨는 글자나 알 수 없는 문자가 있음: {code:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn source_audit_totals(audit: &Map<String, Value>) -> Result<(usize, u64, u64), String> {
@@ -390,6 +523,7 @@ fn source_audit_totals(audit: &Map<String, Value>) -> Result<(usize, u64, u64), 
     let mut total_catalog = 0u64;
     let mut total_chars = 0u64;
     for (code, entry_val) in cats {
+        validate_category_code(code)?;
         let entry = entry_val
             .as_object()
             .ok_or_else(|| format!("{code} 원문 유형 메트릭 형식이 객체가 아닙니다"))?;
@@ -442,6 +576,9 @@ fn format_source_audit(
     }
 
     let sorted: BTreeMap<&String, &Value> = cats.iter().collect();
+    for code in sorted.keys() {
+        validate_category_code(code)?;
+    }
     let mut rows = Vec::with_capacity(sorted.len());
     for (code, entry_val) in sorted {
         let entry = entry_val
@@ -493,6 +630,22 @@ fn format_source_audit(
                 fmt_comma(n)
             }
         };
+
+        if body_valid > body_files || list_valid > list_files {
+            return Err(format!(
+                "{code} 원문 유형: XML 정상 수가 전체 파일 수보다 큼"
+            ));
+        }
+        if let Some(missing) = entry
+            .get("body_missing_records")
+            .and_then(|v| v.as_u64())
+        {
+            if missing > catalog {
+                return Err(format!(
+                    "{code} 원문 유형: 본문 미확보 건수가 카탈로그 항목 수보다 큼"
+                ));
+            }
+        }
 
         let mode = entry.get("mode").and_then(|v| v.as_str()).unwrap_or("");
         let scope = if english {
@@ -813,53 +966,134 @@ fn format_kpi_en(
     )
 }
 
-fn snapshot_label(snapshot: &Path) -> String {
+/// 문자열 안에서 달력 날짜로 읽히는 마지막 값을 고른다.
+/// `backup20260101-snap-2026-12-14` → `2026-12-14`, `2026-99-99` → 없음.
+fn date_in_name(name: &str) -> Option<String> {
+    let rx = Regex::new(r"\d{4}-?\d{2}-?\d{2}").expect("valid date regex");
+    let mut best: Option<String> = None;
+    for m in rx.find_iter(name) {
+        let raw = m.as_str();
+        let norm = if raw.len() == 8 {
+            format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
+        } else {
+            raw.to_string()
+        };
+        if chrono::NaiveDate::parse_from_str(&norm, "%Y-%m-%d").is_ok() {
+            best = Some(norm);
+        }
+    }
+    best
+}
+
+/// 스냅샷 경로에서 라벨을 뽑는다. 경로가 없으면 오류다(없는 경로의 라벨을 만들지 않는다).
+fn snapshot_label(snapshot: &Path) -> Result<String, String> {
+    if !snapshot.exists() {
+        return Err(format!("스냅샷 경로가 없음: {}", file_label(snapshot)));
+    }
     let name = snapshot
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("unknown");
-    let rx = Regex::new(r"\d{4}-?\d{2}-?\d{2}").expect("valid date regex");
-    let raw = rx
-        .find(name)
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_else(|| name.to_string());
-    if raw.len() == 8 && raw.bytes().all(|b| b.is_ascii_digit()) {
-        format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
+    date_in_name(name).ok_or_else(|| format!("스냅샷 경로 이름에서 달력 날짜를 찾지 못함: {name:?}"))
+}
+
+/// 지표를 만든 빌드가 성공으로 끝났고, 그 빌드의 스냅샷이 README 에 적는 스냅샷과 같은지 본다.
+/// `build_status.json` 이 없는 예전 산출물은 대조할 재료가 없으므로 건너뛴다.
+fn check_build_status(out: &Path, snap_label: &str) -> Result<(), String> {
+    let path = out.join("build_status.json");
+    let Some(status) = read_json_obj(&path)? else {
+        return Ok(());
+    };
+    match status.get("result").and_then(Value::as_str) {
+        Some("ok") => {}
+        Some(other) => {
+            return Err(format!(
+                "{}: 코퍼스 빌드 결과가 {other:?} (ok 여야 함)",
+                file_label(&path)
+            ));
+        }
+        None => {}
+    }
+    if let Some(snap) = status
+        .get("snap")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let built = date_in_name(snap).ok_or_else(|| {
+            format!(
+                "{}: snap 값에서 달력 날짜를 찾지 못함: {snap:?}",
+                file_label(&path)
+            )
+        })?;
+        if built != snap_label {
+            return Err(format!(
+                "지표를 만든 스냅샷({built})과 README 에 적는 스냅샷({snap_label})이 다름"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 빌드 로그의 감사 선언 수를 `[kbuild] lake build <범위>:` 표지별로 모은다. 표지가 없으면
+/// 빈 키("")로 모아 둔다.
+fn extract_build_log_audits(
+    build_log: Option<&Path>,
+) -> Result<BTreeMap<String, Vec<u64>>, String> {
+    let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let Some(path) = build_log else {
+        return Ok(out);
+    };
+    if !path.exists() {
+        return Ok(out);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("{} 읽기 실패: {e}", file_label(path)))?;
+    let text = raw.replace("\r\n", "\n");
+    static SCOPE_RX: OnceLock<Regex> = OnceLock::new();
+    let scope_rx = SCOPE_RX
+        .get_or_init(|| Regex::new(r"^\[kbuild\] lake build ([A-Za-z0-9_]+):").expect("valid scope"));
+    let audit_rx = Regex::new(r"axiom audit ok:\s*(\d+)\s*declarations").expect("valid audit");
+    let mut scope = String::new();
+    for line in text.lines() {
+        if let Some(c) = scope_rx.captures(line) {
+            scope = c[1].to_string();
+        } else if line.starts_with("[kbuild]") {
+            scope.clear();
+        }
+        for cap in audit_rx.captures_iter(line) {
+            if let Ok(n) = cap[1].parse::<u64>() {
+                out.entry(scope.clone()).or_default().push(n);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn first_scope_audit(audits: &BTreeMap<String, Vec<u64>>, scope: &str) -> Option<u64> {
+    audits
+        .get(scope)
+        .and_then(|v| v.first().copied())
+        .or_else(|| audits.get("").and_then(|v| v.first().copied()))
+}
+
+fn sum_scope_audits(audits: &BTreeMap<String, Vec<u64>>, scope: &str) -> (u64, usize) {
+    match audits.get(scope) {
+        Some(v) => (v.iter().sum(), v.len()),
+        None => (0, 0),
+    }
+}
+
+/// 해소 세부 내역을 세는 파일들. 샤드가 있으면 샤드별 resolved.jsonl 이 기준이다.
+fn resolution_files(out: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = metric_dir(out, "law");
+    let shards = shard_dirs(&dir)?;
+    Ok(if shards.is_empty() {
+        vec![dir.join("resolved.jsonl")]
     } else {
-        raw
-    }
+        shards.iter().map(|s| s.join("resolved.jsonl")).collect()
+    })
 }
 
-fn extract_build_log_audits(build_log: Option<&Path>) -> Vec<u64> {
-    let Some(p) = build_log else {
-        return Vec::new();
-    };
-    if !p.is_file() {
-        return Vec::new();
-    }
-    let Ok(mut text) = fs::read_to_string(p) else {
-        return Vec::new();
-    };
-    let scopes: Vec<&str> = DOC_SCOPES.iter().map(|x| x.0).collect();
-    let strip_pat = format!(
-        r"(?ms)^\[kbuild\] lake build (?:{}):.*?(?=^\[kbuild\]|\z)",
-        scopes.join("|")
-    );
-    if let Ok(strip_rx) = Regex::new(&strip_pat) {
-        text = strip_rx.replace_all(&text, NoExpand("")).into_owned();
-    }
-    let rx = Regex::new(r"axiom audit ok:\s*(\d+)\s*declarations").expect("valid audit regex");
-    rx.captures_iter(&text)
-        .filter_map(|c| c[1].parse::<u64>().ok())
-        .collect()
-}
-
-fn count_resolution_labels(out: &Path) -> Vec<(&'static str, &'static str, u64)> {
-    let mut dir = out.join("law_admrul");
-    if !dir.is_dir() {
-        dir = out.join("law");
-    }
-    let resolved_file = dir.join("resolved.jsonl");
+fn count_resolution_labels(out: &Path) -> Result<Vec<(&'static str, &'static str, u64)>, String> {
     let labels: &[(&str, &str, &str)] = &[
         ("Restrict.coexist", "Restrict.coexist", "Restrict.coexist"),
         ("묵시적 특별규정", "Implicit lex specialis", "묵시적 특별규정"),
@@ -871,16 +1105,18 @@ fn count_resolution_labels(out: &Path) -> Vec<(&'static str, &'static str, u64)>
         ("효력 기한 지남", "Expired effective deadline", "효력 기한이 기준일 전에 지난"),
     ];
     let mut counts: Vec<(&'static str, &'static str, u64)> = Vec::new();
-    if let Ok(content) = fs::read_to_string(&resolved_file) {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let why = serde_json::from_str::<Value>(trimmed)
+    for file in resolution_files(out)? {
+        for row in read_jsonl_rows(&file)? {
+            let why = serde_json::from_str::<Value>(&row)
                 .ok()
                 .and_then(|v| v.get("why").and_then(|w| w.as_str()).map(str::to_string))
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    format!(
+                        "{}: 'why' 가 없는 해소 줄: {}",
+                        file_label(&file),
+                        row.chars().take(80).collect::<String>()
+                    )
+                })?;
             let (ko, en) = labels
                 .iter()
                 .find(|(_, _, marker)| why.contains(marker))
@@ -893,78 +1129,123 @@ fn count_resolution_labels(out: &Path) -> Vec<(&'static str, &'static str, u64)>
             }
         }
     }
-    counts
+    Ok(counts)
+}
+
+fn validate_iso_date(value: &str, what: &str) -> Result<(), String> {
+    if value.len() == 10 && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
+        Ok(())
+    } else {
+        Err(format!("{what} 값이 YYYY-MM-DD 달력 날짜가 아님: {value:?}"))
+    }
+}
+
+fn check_elapsed(elapsed: f64) -> Result<(), String> {
+    if elapsed.is_finite() && elapsed >= 0.0 {
+        Ok(())
+    } else {
+        Err(format!("--elapsed 값이 0 이상의 유한한 수가 아님: {elapsed}"))
+    }
 }
 
 pub fn parse_build_log(log_path: &Path) -> Result<BuildLogResult, String> {
-    let text = fs::read_to_string(log_path)
+    let raw = fs::read_to_string(log_path)
         .map_err(|e| format!("빌드 로그를 읽지 못했습니다 ({}): {e}", log_path.display()))?;
+    // CRLF·CR 로그도 같은 규칙으로 읽는다.
+    let text = raw.replace("\r\n", "\n").replace('\r', "");
     let total_rx = Regex::new(r"(?m)^총 실행 시간:\s*(\d+)s$").expect("valid regex");
     let audit_rx = Regex::new(r"axiom audit ok:\s*(\d+)\s*declarations").expect("valid regex");
     let warn_rx = Regex::new(r"(?m)^lean warnings:\s*(\d+)").expect("valid regex");
-    let pass_rx = Regex::new(r"(?m)^PASS:").expect("valid regex");
+    let pass_rx = Regex::new(r"(?m)^PASS:\s*\S").expect("valid regex");
     let phase_rx = Regex::new(r"(?m)^DONE:\s*(.+?)\s*\((\d+)s\)$").expect("valid regex");
     let ok_rx = Regex::new(r"(?m)^CHECK OK$").expect("valid regex");
     let fail_rx = Regex::new(r"(?m)^CHECK FAILED$").expect("valid regex");
 
-    let status = if ok_rx.is_match(&text) {
-        "CHECK OK"
-    } else if fail_rx.is_match(&text) {
-        "CHECK FAILED"
+    // 이어 붙인 로그에서는 마지막 실행만 읽는다. 두 상태가 모두 있으면 나중 줄이 그 실행의 결과다.
+    let mut statuses: Vec<(usize, usize, bool)> = Vec::new();
+    for m in ok_rx.find_iter(&text) {
+        statuses.push((m.start(), m.end(), true));
+    }
+    for m in fail_rx.find_iter(&text) {
+        statuses.push((m.start(), m.end(), false));
+    }
+    statuses.sort_by_key(|(start, _, _)| *start);
+    let run_start = if statuses.len() >= 2 {
+        statuses[statuses.len() - 2].1
     } else {
-        "비정상 종료"
+        0
     };
-    let phases: Vec<String> = phase_rx
-        .captures_iter(&text)
-        .map(|c| format!("- `{}`: {}초", &c[1], &c[2]))
+    let status = match statuses.last() {
+        Some((_, _, true)) => "CHECK OK",
+        Some((_, _, false)) => "CHECK FAILED",
+        None => "비정상 종료",
+    };
+    let run = &text[run_start..];
+    let last = |rx: &Regex| {
+        rx.captures_iter(run)
+            .last()
+            .map(|c| c[1].to_string())
+            .unwrap_or_default()
+    };
+    let audits: Vec<u64> = audit_rx
+        .captures_iter(run)
+        .filter_map(|c| c[1].parse::<u64>().ok())
         .collect();
     Ok(BuildLogResult {
         status: status.to_string(),
-        total: total_rx
-            .captures(&text)
-            .map(|c| c[1].to_string())
-            .unwrap_or_default(),
-        audit: audit_rx
-            .captures(&text)
-            .map(|c| c[1].to_string())
-            .unwrap_or_default(),
-        warnings: warn_rx
-            .captures(&text)
-            .map(|c| c[1].to_string())
-            .unwrap_or_default(),
-        passed_tests: pass_rx.find_iter(&text).count(),
-        phases,
+        total: last(&total_rx),
+        audit: if audits.is_empty() {
+            String::new()
+        } else {
+            audits.iter().sum::<u64>().to_string()
+        },
+        warnings: last(&warn_rx),
+        passed_tests: pass_rx.find_iter(run).count(),
+        phases: phase_rx
+            .captures_iter(run)
+            .map(|c| format!("- `{}`: {}초", &c[1], &c[2]))
+            .collect(),
     })
 }
 
-pub fn update_readme_ko_build(
+// CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
+#[allow(dead_code)]
+fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
+    crate::site_data::write_files_atomically(&[(path.to_path_buf(), text.as_bytes().to_vec())])
+}
+
+fn plan_ko_build(
     readme_path: &Path,
     log_path: &Path,
     elapsed: f64,
     date_override: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
+    check_elapsed(elapsed)?;
     let result = parse_build_log(log_path)?;
     let heading = "### 최근 전체 빌드 결과";
     let divider = "\n---\n";
     let text = fs::read_to_string(readme_path)
         .map_err(|e| format!("README를 읽지 못했습니다: {e}"))?;
-    let current_date = date_override
-        .map(str::to_string)
-        .unwrap_or_else(default_today);
+    let current_date = match date_override {
+        Some(d) => {
+            validate_iso_date(d, "--date")?;
+            d.to_string()
+        }
+        None => default_today(),
+    };
 
     let date_rx =
         Regex::new(r"(<!-- AUTO_BUILD_DATE -->).*?(<!-- /AUTO_BUILD_DATE -->)").expect("valid regex");
-    let date_hits = date_rx.find_iter(&text).count();
     let replacement = format!("<!-- AUTO_BUILD_DATE -->{current_date}<!-- /AUTO_BUILD_DATE -->");
     let text = date_rx
         .replace_all(&text, NoExpand(&replacement))
         .into_owned();
 
     let Some(start) = text.find(heading) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(rel_end) = text[start..].find(divider) else {
-        return Ok(false);
+        return Ok(None);
     };
     let end = start + rel_end;
 
@@ -1028,26 +1309,47 @@ pub fn update_readme_ko_build(
     updated.push_str(&text[..start]);
     updated.push_str(&block);
     updated.push_str(&text[end..]);
-    fs::write(readme_path, updated).map_err(|e| format!("README 쓰기 실패: {e}"))?;
-    Ok(date_hits > 0 || start > 0)
+    // 절을 실제로 교체했으므로 성공이다(제목이 파일 맨 앞이어도 마찬가지).
+    Ok(Some(updated))
 }
 
-pub fn update_readme_en_build(
+// CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
+#[allow(dead_code)]
+pub fn update_readme_ko_build(
     readme_path: &Path,
     log_path: &Path,
     elapsed: f64,
     date_override: Option<&str>,
 ) -> Result<bool, String> {
+    match plan_ko_build(readme_path, log_path, elapsed, date_override)? {
+        Some(updated) => {
+            write_text_atomic(readme_path, &updated)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn plan_en_build(
+    readme_path: &Path,
+    log_path: &Path,
+    elapsed: f64,
+    date_override: Option<&str>,
+) -> Result<Option<String>, String> {
+    check_elapsed(elapsed)?;
     let result = parse_build_log(log_path)?;
     let text = fs::read_to_string(readme_path)
         .map_err(|e| format!("README.en.md를 읽지 못했습니다: {e}"))?;
-    let current_date = date_override
-        .map(str::to_string)
-        .unwrap_or_else(default_today);
+    let current_date = match date_override {
+        Some(d) => {
+            validate_iso_date(d, "--date")?;
+            d.to_string()
+        }
+        None => default_today(),
+    };
 
     let date_rx =
         Regex::new(r"(<!-- AUTO_BUILD_DATE -->).*?(<!-- /AUTO_BUILD_DATE -->)").expect("valid regex");
-    let date_hits = date_rx.find_iter(&text).count();
     let date_rep = format!("<!-- AUTO_BUILD_DATE -->{current_date}<!-- /AUTO_BUILD_DATE -->");
     let text = date_rx.replace_all(&text, NoExpand(&date_rep)).into_owned();
 
@@ -1089,58 +1391,82 @@ pub fn update_readme_en_build(
     let block_rx =
         Regex::new(r"(?s)<!-- AUTO_BUILD_REPORT_START -->.*?<!-- AUTO_BUILD_REPORT_END -->")
             .expect("valid regex");
-    let has_block = block_rx.is_match(&text);
-    if !has_block && date_hits == 0 {
-        return Ok(false);
+    if !block_rx.is_match(&text) {
+        // 보고서 블록이 없으면 날짜 표지만 바꾸고 성공이라고 보고하지 않는다.
+        return Ok(None);
     }
-    let text = block_rx.replace(&text, NoExpand(&block)).into_owned();
-    fs::write(readme_path, text).map_err(|e| format!("README.en.md 쓰기 실패: {e}"))?;
-    Ok(true)
+    let text = block_rx.replace_all(&text, NoExpand(&block)).into_owned();
+    Ok(Some(text))
 }
 
-pub fn update_readme_ko_corpus(
+// CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
+#[allow(dead_code)]
+pub fn update_readme_en_build(
+    readme_path: &Path,
+    log_path: &Path,
+    elapsed: f64,
+    date_override: Option<&str>,
+) -> Result<bool, String> {
+    match plan_en_build(readme_path, log_path, elapsed, date_override)? {
+        Some(updated) => {
+            write_text_atomic(readme_path, &updated)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn plan_ko_corpus(
     readme_path: &Path,
     snapshot: &Path,
     out: &Path,
     completed_date: Option<&str>,
     build_log: Option<&Path>,
-) -> Result<bool, String> {
-    let Some(mut law) = load_corpus_metrics(out, "law") else {
-        return Ok(false);
+) -> Result<Option<String>, String> {
+    let Some(mut law) = load_corpus_metrics(out, "law")? else {
+        return Ok(None);
     };
-    let Some(mut ord) = load_corpus_metrics(out, "ordin") else {
-        return Ok(false);
+    let Some(mut ord) = load_corpus_metrics(out, "ordin")? else {
+        return Ok(None);
     };
     if law.laws == 0 || ord.laws == 0 {
-        return Ok(false);
+        return Ok(None);
     }
+    check_metrics("법령·행정규칙", &law)?;
+    check_metrics("자치법규", &ord)?;
 
-    let docs = doc_kinds(out);
+    let docs = doc_kinds(out)?;
     let audit_path = out.join("source_audit.json");
     let (source_report, source_totals) = if audit_path.is_file() {
-        let audit_obj = read_json_obj(&audit_path)
-            .ok_or_else(|| "원문 유형별 메트릭이 없거나 객체 형식이 아닙니다".to_string())?;
+        let audit_obj = read_json_obj(&audit_path)?
+            .ok_or_else(|| format!("{} 가 JSON 객체가 아님", file_label(&audit_path)))?;
         let sr = format_source_audit(&audit_obj, &docs, false)?;
         let totals = source_audit_totals(&audit_obj).ok();
         (sr, totals)
     } else {
         (String::new(), None)
     };
-    let doc_report = format_doc_kinds_ko(out);
+    let doc_report = format_doc_kinds_ko(out)?;
     let full_source_report = if doc_report.is_empty() {
         source_report
     } else {
         format!("{source_report}\n{doc_report}")
     };
 
-    let audit_counts = extract_build_log_audits(build_log);
-    if law.audit_declarations == 0 && !audit_counts.is_empty() {
-        law.audit_declarations = audit_counts[0];
+    // 감사 선언 수는 로그의 실행 범위 표지로 나눠 배정한다(순서로 짐작하지 않는다).
+    let audits = extract_build_log_audits(build_log)?;
+    if law.audit_declarations == 0 {
+        if let Some(n) = first_scope_audit(&audits, "law") {
+            law.audit_declarations = n;
+        }
     }
     let mut ordinance_runs = 1usize;
-    if ord.audit_declarations == 0 && audit_counts.len() > 1 {
-        ord.audit_declarations = audit_counts[1..].iter().sum();
-        ordinance_runs = audit_counts.len() - 1;
+    if ord.audit_declarations == 0 {
+        let (sum, runs) = sum_scope_audits(&audits, "ordin");
+        if runs > 0 {
+            ord.audit_declarations = sum;
+            ordinance_runs = runs;
+        }
     }
     let ordinance_note = if ordinance_runs > 1 {
         format!(
@@ -1150,10 +1476,24 @@ pub fn update_readme_ko_corpus(
         String::new()
     };
 
-    let snap_label = snapshot_label(snapshot);
-    let build_date = completed_date
-        .map(str::to_string)
-        .unwrap_or_else(default_today);
+    let snap_label = snapshot_label(snapshot)?;
+    check_build_status(out, &snap_label)?;
+    let build_date = match completed_date {
+        Some(d) => {
+            validate_iso_date(d, "--completed-date")?;
+            d.to_string()
+        }
+        None => default_today(),
+    };
+    let res_counts = count_resolution_labels(out)?;
+    let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
+    if total_res != law.resolved {
+        return Err(format!(
+            "해소 세부 내역 합계({total_res})가 코퍼스 해소 쌍 수({})와 다름",
+            law.resolved
+        ));
+    }
+
     let heading = "### 최신 전체 코퍼스 빌드";
     let generated = format!(
         "<!-- AUTO_CORPUS_REPORT_START -->\n\
@@ -1178,9 +1518,48 @@ pub fn update_readme_ko_corpus(
     let report_rx =
         Regex::new(r"(?s)<!-- AUTO_CORPUS_REPORT_START -->.*?<!-- AUTO_CORPUS_REPORT_END -->")
             .expect("valid regex");
+    let kpi_rx = Regex::new(r"(?s)<!-- AUTO_KPI_START -->.*?<!-- AUTO_KPI_END -->")
+        .expect("valid regex");
+    let int_rx = Regex::new(r"(?m)^\| \*\*법령·행정규칙 통합 .*?$").expect("valid regex");
+    let ord_rx = Regex::new(r"(?m)^\| \*\*자치법규 전체 .*?$").expect("valid regex");
+    let details_rx = Regex::new(
+        r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역)",
+    )
+    .expect("valid regex");
+    let badge_rx = Regex::new(r"Axioms_Audited-[^)]*").expect("valid regex");
+
+    // 자동 갱신 자리가 하나라도 없으면 일부만 바꾸고 성공하지 않는다.
+    let has_report_slot = report_rx.is_match(&text) || text.contains("\n| 검증 대상 코퍼스 |");
+    let mut missing: Vec<&str> = Vec::new();
+    if !has_report_slot {
+        missing.push("AUTO_CORPUS_REPORT 블록");
+    }
+    if !kpi_rx.is_match(&text) {
+        missing.push("AUTO_KPI 블록");
+    }
+    if !int_rx.is_match(&text) {
+        missing.push("법령·행정규칙 통합 요약 행");
+    }
+    if !ord_rx.is_match(&text) {
+        missing.push("자치법규 전체 요약 행");
+    }
+    if details_rx.find(&text).is_none() {
+        missing.push("해소 세부 내역 블록");
+    }
+    if !badge_rx.is_match(&text) {
+        missing.push("Axioms_Audited 배지");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "README.md 에 자동 갱신 자리가 없어 일부만 바꾸지 않음: {}",
+            missing.join(", ")
+        ));
+    }
+
     if report_rx.is_match(&text) {
-        text = report_rx.replace(&text, NoExpand(&generated)).into_owned();
-    } else if let Some(pos) = text.find("\n| 검증 대상 코퍼스 |") {
+        text = report_rx.replace_all(&text, NoExpand(&generated)).into_owned();
+    } else {
+        let pos = text.find("\n| 검증 대상 코퍼스 |").expect("slot checked");
         let mut inserted = String::with_capacity(text.len() + generated.len() + 4);
         inserted.push_str(&text[..pos]);
         inserted.push_str("\n\n");
@@ -1188,61 +1567,44 @@ pub fn update_readme_ko_corpus(
         inserted.push('\n');
         inserted.push_str(&text[pos..]);
         text = inserted;
-    } else {
-        return Ok(false);
     }
 
-    let kpi_rx = Regex::new(r"(?s)<!-- AUTO_KPI_START -->.*?<!-- AUTO_KPI_END -->")
-        .expect("valid regex");
-    if kpi_rx.is_match(&text) {
-        let kpi = format_kpi_ko(&law, &ord, &snap_label, &build_date, source_totals);
-        text = kpi_rx.replace(&text, NoExpand(&kpi)).into_owned();
-    }
+    let kpi = format_kpi_ko(&law, &ord, &snap_label, &build_date, source_totals);
+    text = kpi_rx.replace_all(&text, NoExpand(&kpi)).into_owned();
 
     let int_row = format_summary_row_ko("**법령·행정규칙 통합 (`law` + `admrul`)**", &law, "");
-    let int_rx = Regex::new(r"(?m)^\| \*\*법령·행정규칙 통합 .*?$").expect("valid regex");
-    text = int_rx.replace(&text, NoExpand(&int_row)).into_owned();
+    text = int_rx.replace_all(&text, NoExpand(&int_row)).into_owned();
 
     let ord_row = format_summary_row_ko("**자치법규 전체 (`ordin`)**", &ord, " (실행 합계)");
-    let ord_rx = Regex::new(r"(?m)^\| \*\*자치법규 전체 .*?$").expect("valid regex");
-    text = ord_rx.replace(&text, NoExpand(&ord_row)).into_owned();
+    text = ord_rx.replace_all(&text, NoExpand(&ord_row)).into_owned();
 
     let legacy1 = Regex::new(r"(?m)^\| \*\*법률 등\*\*.*\n").expect("valid regex");
-    text = legacy1.replace(&text, NoExpand("")).into_owned();
+    text = legacy1.replace_all(&text, NoExpand("")).into_owned();
     let legacy2 = Regex::new(r"(?m)^\| \*\*자치법규 \(1차분\)\*\*.*\n").expect("valid regex");
-    text = legacy2.replace(&text, NoExpand("")).into_owned();
+    text = legacy2.replace_all(&text, NoExpand("")).into_owned();
 
-    let res_counts = count_resolution_labels(out);
-    let details_rx = Regex::new(
-        r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역)",
-    )
-    .expect("valid regex");
-    if let Some(m) = details_rx.find(&text) {
-        if let Some(rel_end) = text[m.start()..].find("</details>") {
-            let end = m.start() + rel_end + "</details>".len();
-            let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
-            let bullets: String = res_counts
-                .iter()
-                .map(|(ko, _, c)| format!("- `{ko}`: **{}건**\n", fmt_comma(*c)))
-                .collect();
-            let details = format!(
-                "<details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 ({}건)</b></summary>\n\n{bullets}\n</details>",
-                fmt_comma(total_res)
-            );
-            let mut next = String::with_capacity(text.len());
-            next.push_str(&text[..m.start()]);
-            next.push_str(&details);
-            next.push_str(&text[end..]);
-            text = next;
+    let bullets: String = res_counts
+        .iter()
+        .map(|(ko, _, c)| format!("- `{ko}`: **{}건**\n", fmt_comma(*c)))
+        .collect();
+    let details = format!(
+        "<details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 ({}건)</b></summary>\n\n{bullets}\n</details>",
+        fmt_comma(total_res)
+    );
+    // 낡은 블록이 남지 않게 중복된 자동 블록도 모두 바꾼다.
+    let starts: Vec<usize> = details_rx.find_iter(&text).map(|m| m.start()).collect();
+    for start in starts.into_iter().rev() {
+        if let Some(rel_end) = text[start..].find("</details>") {
+            let end = start + rel_end + "</details>".len();
+            text.replace_range(start..end, &details);
         }
     }
 
-    let badge_rx = Regex::new(r"Axioms_Audited-[^)]*").expect("valid regex");
     let badge_rep = format!(
         "Axioms_Audited-{}-blueviolet.svg",
         fmt_comma(law.audit_declarations).replace(',', "%2C")
     );
-    text = badge_rx.replace(&text, NoExpand(&badge_rep)).into_owned();
+    text = badge_rx.replace_all(&text, NoExpand(&badge_rep)).into_owned();
 
     let en_combined_rx = Regex::new(
         r"Across \*\*[\d,]+\*\* statutes, administrative rules, and local ordinances, it verified \*\*[\d,]+\*\* cross-references and audited \*\*[\d,]+\*\* Lean 4 declarations",
@@ -1255,7 +1617,7 @@ pub fn update_readme_ko_corpus(
         fmt_comma(law.audit_declarations + ord.audit_declarations),
     );
     text = en_combined_rx
-        .replace(&text, NoExpand(&en_combined_rep))
+        .replace_all(&text, NoExpand(&en_combined_rep))
         .into_owned();
 
     let en_legacy_rx = Regex::new(
@@ -1269,40 +1631,59 @@ pub fn update_readme_ko_corpus(
         fmt_comma(law.audit_declarations),
     );
     text = en_legacy_rx
-        .replace(&text, NoExpand(&en_legacy_rep))
+        .replace_all(&text, NoExpand(&en_legacy_rep))
         .into_owned();
 
     let anchor_rx = Regex::new(r"(\[한눈에 보는 결과\]\(#)[^)]+(\))").expect("valid regex");
     let heading_anchor = "최신-전체-코퍼스-빌드";
     let anchor_rep = format!("${{1}}{heading_anchor}${{2}}");
-    text = anchor_rx.replace(&text, anchor_rep.as_str()).into_owned();
+    text = anchor_rx.replace_all(&text, anchor_rep.as_str()).into_owned();
 
-    fs::write(readme_path, text).map_err(|e| format!("README 쓰기 실패: {e}"))?;
-    Ok(true)
+    Ok(Some(text))
 }
 
-pub fn update_readme_en_corpus(
+// CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
+#[allow(dead_code)]
+pub fn update_readme_ko_corpus(
     readme_path: &Path,
     snapshot: &Path,
     out: &Path,
     completed_date: Option<&str>,
     build_log: Option<&Path>,
 ) -> Result<bool, String> {
-    let Some(mut law) = load_corpus_metrics(out, "law") else {
-        return Ok(false);
+    match plan_ko_corpus(readme_path, snapshot, out, completed_date, build_log)? {
+        Some(text) => {
+            write_text_atomic(readme_path, &text)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn plan_en_corpus(
+    readme_path: &Path,
+    snapshot: &Path,
+    out: &Path,
+    completed_date: Option<&str>,
+    build_log: Option<&Path>,
+) -> Result<Option<String>, String> {
+    let Some(mut law) = load_corpus_metrics(out, "law")? else {
+        return Ok(None);
     };
-    let Some(mut ord) = load_corpus_metrics(out, "ordin") else {
-        return Ok(false);
+    let Some(mut ord) = load_corpus_metrics(out, "ordin")? else {
+        return Ok(None);
     };
     if law.laws == 0 || ord.laws == 0 {
-        return Ok(false);
+        return Ok(None);
     }
+    check_metrics("Statutes", &law)?;
+    check_metrics("Ordinances", &ord)?;
 
-    let docs = doc_kinds(out);
+    let docs = doc_kinds(out)?;
     let audit_path = out.join("source_audit.json");
     let (source_report, source_totals) = if audit_path.is_file() {
-        let audit_obj = read_json_obj(&audit_path)
-            .ok_or_else(|| "원문 유형별 메트릭이 없거나 객체 형식이 아닙니다".to_string())?;
+        let audit_obj = read_json_obj(&audit_path)?
+            .ok_or_else(|| format!("{} 가 JSON 객체가 아님", file_label(&audit_path)))?;
         let sr = format_source_audit(&audit_obj, &docs, true)?;
         let totals = source_audit_totals(&audit_obj).ok();
         (sr, totals)
@@ -1310,14 +1691,19 @@ pub fn update_readme_en_corpus(
         (String::new(), None)
     };
 
-    let audit_counts = extract_build_log_audits(build_log);
-    if law.audit_declarations == 0 && !audit_counts.is_empty() {
-        law.audit_declarations = audit_counts[0];
+    let audits = extract_build_log_audits(build_log)?;
+    if law.audit_declarations == 0 {
+        if let Some(n) = first_scope_audit(&audits, "law") {
+            law.audit_declarations = n;
+        }
     }
     let mut ordinance_runs = 1usize;
-    if ord.audit_declarations == 0 && audit_counts.len() > 1 {
-        ord.audit_declarations = audit_counts[1..].iter().sum();
-        ordinance_runs = audit_counts.len() - 1;
+    if ord.audit_declarations == 0 {
+        let (sum, runs) = sum_scope_audits(&audits, "ordin");
+        if runs > 0 {
+            ord.audit_declarations = sum;
+            ordinance_runs = runs;
+        }
     }
     let ordinance_note = if ordinance_runs > 1 {
         format!(
@@ -1327,10 +1713,24 @@ pub fn update_readme_en_corpus(
         String::new()
     };
 
-    let snap_label = snapshot_label(snapshot);
-    let build_date = completed_date
-        .map(str::to_string)
-        .unwrap_or_else(default_today);
+    let snap_label = snapshot_label(snapshot)?;
+    check_build_status(out, &snap_label)?;
+    let build_date = match completed_date {
+        Some(d) => {
+            validate_iso_date(d, "--completed-date")?;
+            d.to_string()
+        }
+        None => default_today(),
+    };
+    let res_counts = count_resolution_labels(out)?;
+    let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
+    if total_res != law.resolved {
+        return Err(format!(
+            "해소 세부 내역 합계({total_res})가 코퍼스 해소 쌍 수({})와 다름",
+            law.resolved
+        ));
+    }
+
     let sep = if source_report.is_empty() { "" } else { "\n" };
     let generated = format!(
         "<!-- AUTO_CORPUS_REPORT_START -->\n\
@@ -1355,64 +1755,81 @@ pub fn update_readme_en_corpus(
     let report_rx =
         Regex::new(r"(?s)<!-- AUTO_CORPUS_REPORT_START -->.*?<!-- AUTO_CORPUS_REPORT_END -->")
             .expect("valid regex");
-    if !report_rx.is_match(&text) {
-        return Ok(false);
-    }
-    text = report_rx.replace(&text, NoExpand(&generated)).into_owned();
-
     let kpi_rx = Regex::new(r"(?s)<!-- AUTO_KPI_START -->.*?<!-- AUTO_KPI_END -->")
         .expect("valid regex");
-    if kpi_rx.is_match(&text) {
-        let kpi = format_kpi_en(&law, &ord, &snap_label, &build_date, source_totals);
-        text = kpi_rx.replace(&text, NoExpand(&kpi)).into_owned();
-    }
-
-    let int_row = format_summary_row_en("**Statutes &amp; Administrative Rules (`law` + `admrul`)**", &law, "");
-    let int_rx =
-        Regex::new(r"(?m)^\| \*\*Statutes &amp; Administrative Rules .*?$").expect("valid regex");
-    text = int_rx.replace(&text, NoExpand(&int_row)).into_owned();
-
-    let ord_row = format_summary_row_en("**Local Ordinances (`ordin`)**", &ord, " (sum across runs)");
+    let int_rx = Regex::new(r"(?m)^\| \*\*Statutes &amp; Administrative Rules .*?$")
+        .expect("valid regex");
     let ord_rx = Regex::new(r"(?m)^\| \*\*Local Ordinances .*?$").expect("valid regex");
-    text = ord_rx.replace(&text, NoExpand(&ord_row)).into_owned();
-
-    let res_counts = count_resolution_labels(out);
     let details_rx = Regex::new(
         r"<details>\n<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules",
     )
     .expect("valid regex");
-    if let Some(m) = details_rx.find(&text) {
-        if let Some(rel_end) = text[m.start()..].find("</details>") {
-            let end = m.start() + rel_end + "</details>".len();
-            let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
-            let bullets: String = res_counts
-                .iter()
-                .map(|(ko, en, c)| {
-                    if !ko.is_empty() && ko != en {
-                        format!("- `{en}` (`{ko}`): **{}**\n", fmt_comma(*c))
-                    } else {
-                        format!("- `{en}`: **{}**\n", fmt_comma(*c))
-                    }
-                })
-                .collect();
-            let details = format!(
-                "<details>\n<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules ({} resolved pairs)</b></summary>\n\n{bullets}\n</details>",
-                fmt_comma(total_res)
-            );
-            let mut next = String::with_capacity(text.len());
-            next.push_str(&text[..m.start()]);
-            next.push_str(&details);
-            next.push_str(&text[end..]);
-            text = next;
+    let badge_rx = Regex::new(r"Axioms_Audited-[^)]*").expect("valid regex");
+
+    let mut missing: Vec<&str> = Vec::new();
+    if !report_rx.is_match(&text) {
+        missing.push("AUTO_CORPUS_REPORT 블록");
+    }
+    if !kpi_rx.is_match(&text) {
+        missing.push("AUTO_KPI 블록");
+    }
+    if !int_rx.is_match(&text) {
+        missing.push("Statutes & Administrative Rules 요약 행");
+    }
+    if !ord_rx.is_match(&text) {
+        missing.push("Local Ordinances 요약 행");
+    }
+    if details_rx.find(&text).is_none() {
+        missing.push("해소 세부 내역 블록");
+    }
+    if !badge_rx.is_match(&text) {
+        missing.push("Axioms_Audited 배지");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "README.en.md 에 자동 갱신 자리가 없어 일부만 바꾸지 않음: {}",
+            missing.join(", ")
+        ));
+    }
+
+    text = report_rx.replace_all(&text, NoExpand(&generated)).into_owned();
+    let kpi = format_kpi_en(&law, &ord, &snap_label, &build_date, source_totals);
+    text = kpi_rx.replace_all(&text, NoExpand(&kpi)).into_owned();
+
+    let int_row =
+        format_summary_row_en("**Statutes &amp; Administrative Rules (`law` + `admrul`)**", &law, "");
+    text = int_rx.replace_all(&text, NoExpand(&int_row)).into_owned();
+
+    let ord_row = format_summary_row_en("**Local Ordinances (`ordin`)**", &ord, " (sum across runs)");
+    text = ord_rx.replace_all(&text, NoExpand(&ord_row)).into_owned();
+
+    let bullets: String = res_counts
+        .iter()
+        .map(|(ko, en, c)| {
+            if !ko.is_empty() && ko != en {
+                format!("- `{en}` (`{ko}`): **{}**\n", fmt_comma(*c))
+            } else {
+                format!("- `{en}`: **{}**\n", fmt_comma(*c))
+            }
+        })
+        .collect();
+    let details = format!(
+        "<details>\n<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules ({} resolved pairs)</b></summary>\n\n{bullets}\n</details>",
+        fmt_comma(total_res)
+    );
+    let starts: Vec<usize> = details_rx.find_iter(&text).map(|m| m.start()).collect();
+    for start in starts.into_iter().rev() {
+        if let Some(rel_end) = text[start..].find("</details>") {
+            let end = start + rel_end + "</details>".len();
+            text.replace_range(start..end, &details);
         }
     }
 
-    let badge_rx = Regex::new(r"Axioms_Audited-[^)]*").expect("valid regex");
     let badge_rep = format!(
         "Axioms_Audited-{}-blueviolet.svg",
         fmt_comma(law.audit_declarations).replace(',', "%2C")
     );
-    text = badge_rx.replace(&text, NoExpand(&badge_rep)).into_owned();
+    text = badge_rx.replace_all(&text, NoExpand(&badge_rep)).into_owned();
 
     let ko_sum_rx = Regex::new(
         r"통합 코퍼스 \*\*[\d,]+건\*\*에서 유효 인용 \*\*[\d,]+건\*\*과 Lean 선언 \*\*[\d,]+건\*\*\(실행 합계\)",
@@ -1424,15 +1841,154 @@ pub fn update_readme_en_corpus(
         fmt_comma(law.refs_ok + ord.refs_ok),
         fmt_comma(law.audit_declarations + ord.audit_declarations),
     );
-    text = ko_sum_rx.replace(&text, NoExpand(&ko_sum_rep)).into_owned();
+    text = ko_sum_rx.replace_all(&text, NoExpand(&ko_sum_rep)).into_owned();
 
-    fs::write(readme_path, text).map_err(|e| format!("README.en.md 쓰기 실패: {e}"))?;
-    Ok(true)
+    Ok(Some(text))
 }
 
-fn github_slug(heading: &str) -> String {
+// CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
+#[allow(dead_code)]
+pub fn update_readme_en_corpus(
+    readme_path: &Path,
+    snapshot: &Path,
+    out: &Path,
+    completed_date: Option<&str>,
+    build_log: Option<&Path>,
+) -> Result<bool, String> {
+    match plan_en_corpus(readme_path, snapshot, out, completed_date, build_log)? {
+        Some(text) => {
+            write_text_atomic(readme_path, &text)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count >= 3 {
+        Some((ch, count))
+    } else {
+        None
+    }
+}
+
+/// 펜스 코드 블록(백틱·물결)과 HTML 주석을 뺀 글. 해당 줄은 빈 줄로 남긴다.
+fn without_fences_and_comments(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    for line in text.lines() {
+        if let Some((fch, fcnt)) = fence {
+            if let Some((ch, cnt)) = fence_marker(line) {
+                if ch == fch && cnt >= fcnt && line.trim().chars().all(|c| c == ch) {
+                    fence = None;
+                }
+            }
+            out.push(String::new());
+            continue;
+        }
+        if let Some(d) = fence_marker(line) {
+            fence = Some(d);
+            out.push(String::new());
+            continue;
+        }
+        let mut rest = line;
+        let mut cleaned = String::with_capacity(line.len());
+        loop {
+            if in_comment {
+                match rest.find("-->") {
+                    Some(pos) => {
+                        in_comment = false;
+                        rest = &rest[pos + 3..];
+                    }
+                    None => break,
+                }
+            } else {
+                match rest.find("<!--") {
+                    Some(pos) => {
+                        cleaned.push_str(&rest[..pos]);
+                        in_comment = true;
+                        rest = &rest[pos + 4..];
+                    }
+                    None => {
+                        cleaned.push_str(rest);
+                        break;
+                    }
+                }
+            }
+        }
+        out.push(cleaned);
+    }
+    out.join("\n")
+}
+
+fn strip_inline_code(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            let mut found = None;
+            let mut k = i;
+            while k < bytes.len() {
+                if bytes[k] == b'`' {
+                    let s2 = k;
+                    while k < bytes.len() && bytes[k] == b'`' {
+                        k += 1;
+                    }
+                    if k - s2 == ticks {
+                        found = Some(k);
+                        break;
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+            match found {
+                Some(end) => {
+                    out.push(' ');
+                    i = end;
+                }
+                None => out.push_str(&s[start..i]),
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// 링크·이미지·인라인 코드·HTML 태그를 걷어낸 제목 글자(주소가 앵커에 섞이지 않게).
+fn slug_base(text: &str) -> String {
+    let img = Regex::new(r"!\[([^\]]*)\]\([^)]*\)").expect("valid image regex");
+    let link = Regex::new(r"\[([^\]]*)\]\([^)]*\)").expect("valid link regex");
+    let ref_link = Regex::new(r"\[([^\]]*)\]\[[^\]]*\]").expect("valid ref link regex");
+    let code = Regex::new(r"`+([^`]*)`+").expect("valid code regex");
+    let tag = Regex::new(r"</?[A-Za-z][^<>]*>").expect("valid tag regex");
+    let s = img.replace_all(text, "$1").into_owned();
+    let s = link.replace_all(&s, "$1").into_owned();
+    let s = ref_link.replace_all(&s, "$1").into_owned();
+    let s = code.replace_all(&s, "$1").into_owned();
+    tag.replace_all(&s, " ").into_owned()
+}
+
+pub fn github_slug(heading: &str) -> String {
+    let base = slug_base(heading);
     let mut out = String::new();
-    for ch in heading.trim().chars() {
+    for ch in base.trim().chars() {
         if ch.is_whitespace() {
             out.push('-');
         } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
@@ -1444,21 +2000,133 @@ fn github_slug(heading: &str) -> String {
     out
 }
 
+/// 문서의 제목과 앵커. 같은 제목이 두 번 나오면 GitHub 처럼 뒤에 `-1`, `-2` 를 붙인다.
+fn heading_slugs(text: &str) -> Vec<String> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for heading in headings(text) {
+        let base = github_slug(&heading);
+        let count = seen.entry(base.clone()).or_insert(0);
+        if *count == 0 {
+            out.push(base.clone());
+        } else {
+            out.push(format!("{base}-{count}"));
+        }
+        *count += 1;
+    }
+    out
+}
+
+fn headings(text: &str) -> Vec<String> {
+    let visible = without_fences_and_comments(text);
+    let lines: Vec<&str> = visible.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|&c| c == '#').count();
+            let after = &trimmed[level..];
+            if level <= 6 && after.starts_with(' ') && !after.trim().is_empty() {
+                out.push(after.trim().trim_end_matches('#').trim().to_string());
+                i += 1;
+                continue;
+            }
+        }
+        // 밑줄 제목(setext): 다음 줄이 = 또는 - 만으로 된 줄
+        if !trimmed.is_empty() && i + 1 < lines.len() {
+            let next = lines[i + 1].trim();
+            if !next.is_empty()
+                && (next.chars().all(|c| c == '=') || next.chars().all(|c| c == '-'))
+            {
+                out.push(trimmed.to_string());
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_iso_date(s: &str) -> bool {
+    s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+fn is_emoji(c: char) -> bool {
+    let cp = c as u32;
+    matches!(cp, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE00..=0xFE0F)
+        || cp == 0x20E3
+}
+
+/// 표지 한 쌍의 안쪽 글. 표지가 여러 개거나 순서가 뒤집혀 있으면 오류를 남긴다.
+fn marker_region(
+    text: &str,
+    name: &str,
+    label: &str,
+    start: &str,
+    end: &str,
+    errs: &mut Vec<String>,
+) -> Option<String> {
+    let starts: Vec<usize> = text.match_indices(start).map(|(i, _)| i).collect();
+    let ends: Vec<usize> = text.match_indices(end).map(|(i, _)| i).collect();
+    if starts.len() != 1 {
+        errs.push(format!(
+            "{name}: {label} 시작 표지가 {}개임(1개여야 함)",
+            starts.len()
+        ));
+    }
+    if ends.len() != 1 {
+        errs.push(format!(
+            "{name}: {label} 끝 표지가 {}개임(1개여야 함)",
+            ends.len()
+        ));
+    }
+    match (starts.first(), ends.first()) {
+        (Some(&s), Some(&e)) if s + start.len() <= e => {
+            Some(text[s + start.len()..e].to_string())
+        }
+        (Some(_), Some(_)) => {
+            errs.push(format!("{name}: {label} 시작 표지가 끝 표지보다 뒤에 있음"));
+            None
+        }
+        _ => None,
+    }
+}
+
+fn first_date(inner: &str, pattern: &str) -> Option<String> {
+    let rx = Regex::new(pattern).ok()?;
+    Some(rx.captures(inner)?.get(1)?.as_str().to_string())
+}
+
 pub fn check_repo(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
-    let code_rx = Regex::new(r"(?s)```.*?```").expect("valid code regex");
-    let heading_rx = Regex::new(r"(?m)^#{1,6}\s+(.+)$").expect("valid heading regex");
-    let link_rx = Regex::new(r#"\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)"#)
+    let warn_adj_rx =
+        Regex::new(r"<!-- AUTO_CORPUS_REPORT_END -->\s*> \[!WARNING\]\n").expect("valid warning regex");
+    let link_rx = Regex::new(r#"\]\(\s*([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"#)
         .expect("valid link regex");
-    let warn_adj_rx = Regex::new(r"<!-- AUTO_CORPUS_REPORT_END -->\s*> \[!WARNING\]\n")
-        .expect("valid warning regex");
-    let snap_rx =
-        Regex::new(r"입력 스냅샷:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*").expect("valid snap regex");
-    let re_rx = Regex::new(r"코퍼스 재분석 완료:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*")
-        .expect("valid reanalyzed regex");
-    let block_rx =
-        Regex::new(r"(?s)<!-- AUTO_CORPUS_REPORT_START -->(.*?)<!-- AUTO_CORPUS_REPORT_END -->")
-            .expect("valid block regex");
+    let ref_def_rx = Regex::new(r"(?m)^\s{0,3}\[[^\]]+\]:\s*(\S+)").expect("valid ref def regex");
+    let html_link_rx = Regex::new(r#"(?i)<a\s[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+        .expect("valid html link regex");
 
     for name in ["README.md", "README.en.md"] {
         let p = root.join(name);
@@ -1466,31 +2134,126 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             errs.push(format!("{name}: 파일을 읽을 수 없음"));
             continue;
         };
-        for marker in [
+
+        // 자동 표지: 정확히 하나씩, 시작이 끝보다 앞.
+        let kpi = marker_region(
+            &txt,
+            name,
+            "AUTO_KPI",
             "<!-- AUTO_KPI_START -->",
             "<!-- AUTO_KPI_END -->",
+            &mut errs,
+        );
+        let build_date = marker_region(
+            &txt,
+            name,
+            "AUTO_BUILD_DATE",
             "<!-- AUTO_BUILD_DATE -->",
             "<!-- /AUTO_BUILD_DATE -->",
+            &mut errs,
+        );
+        let corpus = marker_region(
+            &txt,
+            name,
+            "AUTO_CORPUS_REPORT",
             "<!-- AUTO_CORPUS_REPORT_START -->",
             "<!-- AUTO_CORPUS_REPORT_END -->",
-        ] {
-            if !txt.contains(marker) {
-                errs.push(format!("{name}: {marker} 표지가 없음"));
+            &mut errs,
+        );
+        if name == "README.en.md" {
+            marker_region(
+                &txt,
+                name,
+                "AUTO_BUILD_REPORT",
+                "<!-- AUTO_BUILD_REPORT_START -->",
+                "<!-- AUTO_BUILD_REPORT_END -->",
+                &mut errs,
+            );
+        }
+
+        if let Some(inner) = &build_date {
+            let value = inner.trim();
+            if !is_iso_date(value) {
+                errs.push(format!(
+                    "{name}: AUTO_BUILD_DATE 안 값이 달력 날짜가 아님: {value:?}"
+                ));
             }
         }
+
+        // 스냅샷·재분석 날짜는 형식이 아니라 달력 날짜인지 보고, KPI 와 코퍼스 보고가 같은 날짜를 쓰는지 본다.
+        let (snap_pat, re_pat, kpi_snap_pat, kpi_re_pat) = if name == "README.md" {
+            (
+                r"입력 스냅샷(?: 기준일)?:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*",
+                r"코퍼스 재분석 완료:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*",
+                r"입력 스냅샷 기준일:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*",
+                r"코퍼스 재분석 완료:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*",
+            )
+        } else {
+            (
+                r"Input snapshot:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*",
+                r"Corpus reanalysis completed:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*",
+                r"\*\*Input Snapshot:\*\*\s*(\d{4}-\d{2}-\d{2})",
+                r"\*\*Corpus Reanalysis Completed:\*\*\s*(\d{4}-\d{2}-\d{2})",
+            )
+        };
+        let corpus_snap = corpus.as_deref().and_then(|t| first_date(t, snap_pat));
+        let corpus_re = corpus.as_deref().and_then(|t| first_date(t, re_pat));
+        let kpi_snap = kpi.as_deref().and_then(|t| first_date(t, kpi_snap_pat));
+        let kpi_re = kpi.as_deref().and_then(|t| first_date(t, kpi_re_pat));
+        if corpus.is_some() {
+            if corpus_snap.is_none() {
+                errs.push(format!("{name}: AUTO_CORPUS_REPORT 안에 입력 스냅샷 날짜가 없음"));
+            }
+            if corpus_re.is_none() {
+                errs.push(format!("{name}: AUTO_CORPUS_REPORT 안에 코퍼스 재분석 날짜가 없음"));
+            }
+        }
+        if kpi.is_some() {
+            if kpi_snap.is_none() {
+                errs.push(format!("{name}: AUTO_KPI 안에 입력 스냅샷 날짜가 없음"));
+            }
+            if kpi_re.is_none() {
+                errs.push(format!("{name}: AUTO_KPI 안에 코퍼스 재분석 날짜가 없음"));
+            }
+        }
+        for (what, value) in [
+            ("입력 스냅샷", &corpus_snap),
+            ("코퍼스 재분석", &corpus_re),
+            ("KPI 입력 스냅샷", &kpi_snap),
+            ("KPI 코퍼스 재분석", &kpi_re),
+        ] {
+            if let Some(v) = value {
+                if !is_iso_date(v) {
+                    errs.push(format!("{name}: {what} 날짜가 달력 날짜가 아님: {v:?}"));
+                }
+            }
+        }
+        if let (Some(a), Some(b)) = (&corpus_snap, &kpi_snap) {
+            if a != b {
+                errs.push(format!(
+                    "{name}: 코퍼스 보고 스냅샷({a})과 KPI 스냅샷({b})이 다름"
+                ));
+            }
+        }
+        if let (Some(a), Some(b)) = (&corpus_re, &kpi_re) {
+            if a != b {
+                errs.push(format!(
+                    "{name}: 코퍼스 보고 재분석일({a})과 KPI 재분석일({b})이 다름"
+                ));
+            }
+        }
+
         if name == "README.md" {
-            if let Some(cap) = block_rx.captures(&txt) {
-                let block = &cap[1];
-                if !snap_rx.is_match(block) {
-                    errs.push("README.md: AUTO_CORPUS_REPORT 안에 입력 스냅샷 날짜가 없음".into());
-                }
-                if !re_rx.is_match(block) {
-                    errs.push("README.md: AUTO_CORPUS_REPORT 안에 코퍼스 재분석 날짜가 없음".into());
-                }
-                let first_header = block.lines().find(|l| l.trim_start().starts_with('|')).unwrap_or("");
+            if let Some(block) = corpus.as_deref() {
+                let first_header = block
+                    .lines()
+                    .find(|l| l.trim_start().starts_with('|'))
+                    .unwrap_or("");
                 for col in ["법령", "유효 인용", "원문 왕복", "IR 파싱", "Lean 감사"] {
                     if !first_header.contains(col) {
-                        errs.push(format!("README.md: AUTO_CORPUS_REPORT 표 머리에 '{col}' 열이 없음"));
+                        errs.push(format!(
+                            "README.md: AUTO_CORPUS_REPORT 표 머리에 '{col}' 열이 없음"
+                        ));
                     }
                 }
             }
@@ -1499,7 +2262,9 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             }
             if let Some(pos) = txt.find("### 최근 전체 빌드 결과") {
                 if !txt[pos..].contains("\n---\n") {
-                    errs.push("README.md: '### 최근 전체 빌드 결과' 뒤에 '\\n---\\n' 구분선이 없음".into());
+                    errs.push(
+                        "README.md: '### 최근 전체 빌드 결과' 뒤에 '\\n---\\n' 구분선이 없음".into(),
+                    );
                 }
             } else {
                 errs.push("README.md: '### 최근 전체 빌드 결과' 절이 없음".into());
@@ -1512,51 +2277,115 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             } else {
                 errs.push("README.md: '### 한계' 절이 없음".into());
             }
-        } else {
-            for marker in ["<!-- AUTO_BUILD_REPORT_START -->", "<!-- AUTO_BUILD_REPORT_END -->"] {
-                if !txt.contains(marker) {
-                    errs.push(format!("README.en.md: {marker} 표지가 없음"));
-                }
-            }
         }
 
         if txt.contains("for-the-badge") {
             errs.push(format!("{name}: for-the-badge 장식 배지가 포함되어 있음"));
         }
+
+        // 코드·주석을 뺀 글에서 링크·제목·가치 판단어를 본다.
+        let no_code = strip_inline_code(&without_fences_and_comments(&txt));
+        let prose: String = no_code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('>'))
+            .collect::<Vec<_>>()
+            .join("\n");
         for bad in ["부당하다", "허점", "입법 의도"] {
-            if txt.contains(bad) {
+            if prose.contains(bad) {
                 errs.push(format!("{name}: 가치 판단어 '{bad}' 포함"));
             }
         }
 
-        let no_code = code_rx.replace_all(&txt, "");
-        let mut slugs = Vec::new();
-        for cap in heading_rx.captures_iter(&no_code) {
-            let h = &cap[1];
-            if h.chars()
-                .any(|c| ('\u{1F300}'..='\u{1FAFF}').contains(&c) || ('\u{2600}'..='\u{27BF}').contains(&c))
-            {
-                errs.push(format!("{name}: 제목에 이모지 포함: {h}"));
+        let slugs = heading_slugs(&txt);
+        for heading in headings(&txt) {
+            if heading.chars().any(is_emoji) {
+                errs.push(format!("{name}: 제목에 이모지 포함: {heading}"));
             }
-            slugs.push(github_slug(h));
         }
 
+        let mut targets: Vec<String> = Vec::new();
         for cap in link_rx.captures_iter(&no_code) {
-            let target = &cap[1];
-            if target.starts_with("http://")
-                || target.starts_with("https://")
-                || target.starts_with("mailto:")
-            {
+            targets.push(cap[1].to_string());
+        }
+        for cap in ref_def_rx.captures_iter(&no_code) {
+            targets.push(cap[1].to_string());
+        }
+        for cap in html_link_rx.captures_iter(&no_code) {
+            let target = cap
+                .get(1)
+                .or_else(|| cap.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            targets.push(target.to_string());
+        }
+
+        for target in targets {
+            let target = target.trim();
+            if target.is_empty() || target.starts_with('<') {
                 continue;
             }
-            if let Some(anchor) = target.strip_prefix('#') {
-                if !slugs.iter().any(|s| s == anchor) {
-                    errs.push(format!("{name}: 깨진 내부 앵커 #{anchor}"));
+            // 스킴은 대소문자 구분 없이 본다(`HTTPS://`, `tel:`).
+            if let Some(colon) = target.find(':') {
+                let scheme = &target[..colon];
+                if !scheme.is_empty()
+                    && !scheme.contains('/')
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                {
+                    continue;
                 }
-            } else {
-                let rel = target.split('#').next().unwrap_or(target);
-                if !root.join(rel).exists() {
-                    errs.push(format!("{name}: 없는 상대 경로 링크 {rel}"));
+            }
+            let (path_part, frag) = match target.split_once('#') {
+                Some((p, f)) => (p, Some(f)),
+                None => (target, None),
+            };
+            let decoded = percent_decode(path_part);
+            if decoded.is_empty() {
+                if let Some(f) = frag.filter(|f| !f.is_empty()) {
+                    let anchor = percent_decode(f);
+                    if !slugs.iter().any(|s| s == &anchor) {
+                        errs.push(format!("{name}: 깨진 내부 앵커 #{anchor}"));
+                    }
+                }
+                continue;
+            }
+            if decoded.starts_with('/') {
+                errs.push(format!("{name}: 저장소 밖 절대 경로 링크 {decoded}"));
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut escapes = false;
+            for seg in decoded.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        depth -= 1;
+                        if depth < 0 {
+                            escapes = true;
+                        }
+                    }
+                    _ => depth += 1,
+                }
+            }
+            if escapes {
+                errs.push(format!("{name}: 저장소 밖으로 나가는 상대 경로 링크 {decoded}"));
+                continue;
+            }
+            let target_path = root.join(&decoded);
+            if !target_path.exists() {
+                errs.push(format!("{name}: 없는 상대 경로 링크 {decoded}"));
+                continue;
+            }
+            if let Some(f) = frag.filter(|f| !f.is_empty()) {
+                // 마크다운 대상만 조각을 확인한다(코드 파일의 앵커는 여기서 다루지 않는다).
+                if decoded.ends_with(".md") {
+                    if let Ok(t) = fs::read_to_string(&target_path) {
+                        let anchor = percent_decode(f);
+                        if !heading_slugs(&t).iter().any(|s| s == &anchor) {
+                            errs.push(format!("{name}: {decoded} 에 없는 조각 #{anchor}"));
+                        }
+                    }
                 }
             }
         }
@@ -1595,12 +2424,16 @@ fn run_check(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= args.len() {
+            "--root" => match take_value(args, &mut i, "--root") {
+                Ok(v) => root = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                root = PathBuf::from(&args[i]);
+            },
+            "-h" | "--help" => {
+                eprintln!("usage: klaw-tools readme-sync check [--root DIR]");
+                return 0;
             }
             other => {
                 eprintln!("알 수 없는 인자: {other}");
@@ -1621,6 +2454,17 @@ fn run_check(args: &[String]) -> i32 {
     }
 }
 
+fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
+    let Some(value) = args.get(*i + 1) else {
+        return Err(format!("{name} 뒤에 값이 없습니다"));
+    };
+    if value.starts_with('-') {
+        return Err(format!("{name} 뒤에 값이 없습니다 (다음 인자 {value:?})"));
+    }
+    *i += 1;
+    Ok(value.clone())
+}
+
 fn run_build(args: &[String]) -> i32 {
     let mut log_path: Option<PathBuf> = None;
     let mut elapsed: f64 = 0.0;
@@ -1630,44 +2474,59 @@ fn run_build(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--log" => {
-                i += 1;
-                if i >= args.len() {
+            "--log" => match take_value(args, &mut i, "--log") {
+                Ok(v) => log_path = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                log_path = Some(PathBuf::from(&args[i]));
-            }
+            },
             "--elapsed" => {
-                i += 1;
-                if i >= args.len() {
-                    return 2;
-                }
-                let Ok(v) = args[i].parse::<f64>() else {
-                    eprintln!("잘못된 --elapsed 값: {}", args[i]);
-                    return 2;
+                let value = match take_value(args, &mut i, "--elapsed") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
                 };
-                elapsed = v;
+                match value.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => elapsed = v,
+                    _ => {
+                        eprintln!("잘못된 --elapsed 값(0 이상의 유한한 수가 아님): {value}");
+                        return 2;
+                    }
+                }
             }
-            "--date" => {
-                i += 1;
-                if i >= args.len() {
+            "--date" => match take_value(args, &mut i, "--date") {
+                Ok(v) => {
+                    if let Err(e) = validate_iso_date(&v, "--date") {
+                        eprintln!("{e}");
+                        return 2;
+                    }
+                    date_override = Some(v)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                date_override = Some(args[i].clone());
-            }
-            "--readme" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--readme" => match take_value(args, &mut i, "--readme") {
+                Ok(v) => readme = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                readme = PathBuf::from(&args[i]);
-            }
-            "--readme-en" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--readme-en" => match take_value(args, &mut i, "--readme-en") {
+                Ok(v) => readme_en = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                readme_en = Some(PathBuf::from(&args[i]));
+            },
+            "-h" | "--help" => {
+                eprintln!("usage: klaw-tools readme-sync build --log FILE [options]");
+                return 0;
             }
             other => {
                 eprintln!("알 수 없는 인자: {other}");
@@ -1680,24 +2539,43 @@ fn run_build(args: &[String]) -> i32 {
         eprintln!("--log 인자가 필요합니다");
         return 2;
     };
-    let ko_ok = match update_readme_ko_build(&readme, &log, elapsed, date_override.as_deref()) {
-        Ok(b) => b,
+    // 두 README 를 모두 계획한 뒤에 함께 쓴다(한쪽만 바뀐 채 실패하지 않게).
+    let ko = match plan_ko_build(&readme, &log, elapsed, date_override.as_deref()) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            eprintln!("README 에 '### 최근 전체 빌드 결과' 절과 '---' 구분선이 없어 갱신하지 않음");
+            return 1;
+        }
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
-    if let Some(en_path) = readme_en {
-        if !en_path.is_file() {
-            eprintln!("--readme-en 파일이 없습니다: {}", en_path.display());
+    let mut entries = vec![(readme, ko.into_bytes())];
+    if let Some(en) = readme_en {
+        if !en.is_file() {
+            eprintln!("--readme-en 파일이 없습니다: {}", en.display());
             return 1;
         }
-        if let Err(e) = update_readme_en_build(&en_path, &log, elapsed, date_override.as_deref()) {
-            eprintln!("{e}");
-            return 1;
+        match plan_en_build(&en, &log, elapsed, date_override.as_deref()) {
+            Ok(Some(text)) => entries.push((en, text.into_bytes())),
+            Ok(None) => {
+                eprintln!("README.en.md 에 AUTO_BUILD_REPORT 블록이 없어 갱신하지 않음");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
         }
     }
-    if ko_ok { 0 } else { 1 }
+    match crate::site_data::write_files_atomically(&entries) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 fn run_corpus(args: &[String]) -> i32 {
@@ -1710,47 +2588,57 @@ fn run_corpus(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--snapshot" => {
-                i += 1;
-                if i >= args.len() {
+            "--snapshot" => match take_value(args, &mut i, "--snapshot") {
+                Ok(v) => snapshot = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                snapshot = Some(PathBuf::from(&args[i]));
-            }
-            "--out" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--out" => match take_value(args, &mut i, "--out") {
+                Ok(v) => out = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                out = Some(PathBuf::from(&args[i]));
-            }
-            "--readme" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--readme" => match take_value(args, &mut i, "--readme") {
+                Ok(v) => readme = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                readme = PathBuf::from(&args[i]);
-            }
-            "--readme-en" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--readme-en" => match take_value(args, &mut i, "--readme-en") {
+                Ok(v) => readme_en = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                readme_en = Some(PathBuf::from(&args[i]));
-            }
-            "--completed-date" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--completed-date" => match take_value(args, &mut i, "--completed-date") {
+                Ok(v) => {
+                    if let Err(e) = validate_iso_date(&v, "--completed-date") {
+                        eprintln!("{e}");
+                        return 2;
+                    }
+                    completed_date = Some(v)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                completed_date = Some(args[i].clone());
-            }
-            "--build-log" => {
-                i += 1;
-                if i >= args.len() {
+            },
+            "--build-log" => match take_value(args, &mut i, "--build-log") {
+                Ok(v) => build_log = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("{e}");
                     return 2;
                 }
-                build_log = Some(PathBuf::from(&args[i]));
+            },
+            "-h" | "--help" => {
+                eprintln!("usage: klaw-tools readme-sync corpus --snapshot DIR --out DIR [options]");
+                return 0;
             }
             other => {
                 eprintln!("알 수 없는 인자: {other}");
@@ -1763,39 +2651,55 @@ fn run_corpus(args: &[String]) -> i32 {
         eprintln!("--snapshot 과 --out 인자가 필요합니다");
         return 2;
     };
-    let ko_ok = match update_readme_ko_corpus(
+    // 한국어·영어 README 를 모두 계획한 뒤에 함께 쓴다.
+    let ko = match plan_ko_corpus(
         &readme,
         &snap,
         &out_dir,
         completed_date.as_deref(),
         build_log.as_deref(),
     ) {
-        Ok(b) => b,
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            eprintln!("코퍼스 산출물이 없어 README 코퍼스 보고를 갱신하지 않음");
+            return 1;
+        }
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
-    if !ko_ok {
-        return 1;
-    }
-    if let Some(en_path) = readme_en {
-        if !en_path.is_file() {
-            eprintln!("--readme-en 파일이 없습니다: {}", en_path.display());
+    let mut entries = vec![(readme, ko.into_bytes())];
+    if let Some(en) = readme_en {
+        if !en.is_file() {
+            eprintln!("--readme-en 파일이 없습니다: {}", en.display());
             return 1;
         }
-        if let Err(e) = update_readme_en_corpus(
-            &en_path,
+        match plan_en_corpus(
+            &en,
             &snap,
             &out_dir,
             completed_date.as_deref(),
             build_log.as_deref(),
         ) {
-            eprintln!("{e}");
-            return 1;
+            Ok(Some(text)) => entries.push((en, text.into_bytes())),
+            Ok(None) => {
+                eprintln!("코퍼스 산출물이 없어 README.en.md 갱신을 건너뜀");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
         }
     }
-    0
+    match crate::site_data::write_files_atomically(&entries) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1813,6 +2717,13 @@ mod tests {
         dir
     }
 
+    /// 스냅샷 경로는 실제로 있어야 한다(없는 경로의 라벨을 만들지 않는다).
+    fn snapshot_dir(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join("snap").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn make_synthetic_corpus(root: &Path) -> PathBuf {
         let out = root.join("build");
         for name in ["law", "law_admrul", "ordin"] {
@@ -1826,17 +2737,9 @@ mod tests {
                 ),
             )
             .unwrap();
-            fs::write(
-                dir.join("coverage.json"),
-                r#"{"units":100,"parsed":90}"#,
-            )
-            .unwrap();
+            fs::write(dir.join("coverage.json"), r#"{"units":100,"parsed":90}"#).unwrap();
             if name == "law_admrul" {
-                fs::write(
-                    dir.join("lake.log"),
-                    "info: axiom audit ok: 12 declarations\n",
-                )
-                .unwrap();
+                fs::write(dir.join("lake.log"), "info: axiom audit ok: 12 declarations\n").unwrap();
             }
             for f in [
                 "conflicts.jsonl",
@@ -1850,7 +2753,9 @@ mod tests {
                 } else {
                     1
                 };
-                let body = "{\"why\":\"묵시적 특별규정\"}\n".repeat(cnt);
+                let body: String = (0..cnt)
+                    .map(|i| format!("{{\"why\":\"묵시적 특별규정\",\"i\":{i}}}\n"))
+                    .collect();
                 fs::write(dir.join(f), body).unwrap();
             }
         }
@@ -1883,47 +2788,146 @@ mod tests {
         out
     }
 
+    fn ko_readme() -> String {
+        "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-1-blueviolet.svg)](lean/KLawC/Audit.lean)\n\
+         Across **1** statutes, administrative rules, and local ordinances, it verified **1** cross-references and audited **1** Lean 4 declarations.\n\
+         <!-- AUTO_KPI_START -->\nold kpi\n<!-- AUTO_KPI_END -->\n\
+         > 전체 코드 검증(`scripts/check.sh`) 실행일: **<!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->**\n\
+         | 검증 대상 코퍼스 | 규모 | 원문 왕복·인용·IR | 구조·충돌 지표 | Lean 4 커널 검증 결과 |\n\
+         |---|---|---|---|---|\n\
+         | **법령·행정규칙 통합 (`law` + `admrul`)** | old |\n\
+         | **자치법규 전체 (`ordin`)** | old |\n\
+         <details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 (0건)</b></summary>\nold\n</details>\n\
+         <!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->\n\
+         > [!WARNING]\n> keep warning\n"
+            .to_string()
+    }
+
+    fn en_readme() -> String {
+        "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-1-blueviolet.svg)](lean/KLawC/Audit.lean)\n\
+         통합 코퍼스 **1건**에서 유효 인용 **1건**과 Lean 선언 **1건**(실행 합계) 검증.\n\
+         <!-- AUTO_KPI_START -->\nold\n<!-- AUTO_KPI_END -->\n\
+         > Full code verification: <!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->\n\
+         | **Statutes &amp; Administrative Rules (`law` + `admrul`)** | old |\n\
+         | **Local Ordinances (`ordin`)** | old |\n\
+         <details>\n<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (0 resolved pairs)</b></summary>\nold\n</details>\n\
+         <!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->\n\
+         <!-- AUTO_BUILD_REPORT_START -->\nold\n<!-- AUTO_BUILD_REPORT_END -->\n"
+            .to_string()
+    }
+
+    #[test]
+    fn build_log_reads_only_last_run_and_crlf() {
+        let dir = temp_dir("log");
+        let log = dir.join("check.log");
+        fs::write(
+            &log,
+            "PASS: 옛 시험\nDONE: 0. 옛 단계 (3s)\n총 실행 시간: 99s\nCHECK OK\n\
+             PASS: a\nPASS: b\nDONE: 1. 빌드 (12s)\n총 실행 시간: 20s\n\
+             info: axiom audit ok: 837 declarations\nlean warnings: 3\nCHECK FAILED\n",
+        )
+        .unwrap();
+        let r = parse_build_log(&log).unwrap();
+        // 두 상태가 모두 있으면 나중 줄이 그 실행의 결과다.
+        assert_eq!(r.status, "CHECK FAILED");
+        // 옛 실행의 값이 아니라 마지막 실행 값
+        assert_eq!(r.total, "20");
+        assert_eq!(r.audit, "837");
+        assert_eq!(r.warnings, "3");
+        assert_eq!(r.passed_tests, 2);
+        assert_eq!(r.phases.len(), 1);
+
+        let crlf = dir.join("crlf.log");
+        fs::write(
+            &crlf,
+            "PASS: a\r\nDONE: 1. 빌드 (12s)\r\n총 실행 시간: 20s\r\nlean warnings: 3\r\nCHECK OK\r\n",
+        )
+        .unwrap();
+        let r2 = parse_build_log(&crlf).unwrap();
+        assert_eq!(r2.status, "CHECK OK");
+        assert_eq!(r2.total, "20");
+        assert_eq!(r2.warnings, "3");
+        assert_eq!(r2.phases.len(), 1);
+        assert_eq!(r2.passed_tests, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_cli_rejects_bad_elapsed_and_bad_dates() {
+        let dir = temp_dir("buildargs");
+        let readme = dir.join("README.md");
+        fs::write(&readme, "### 최근 전체 빌드 결과\n\nold\n\n---\n\n## 다음\n").unwrap();
+        let log = dir.join("check.log");
+        fs::write(&log, "CHECK OK\n").unwrap();
+        let args = |extra: &[&str]| {
+            let mut v: Vec<String> = vec![
+                "--log".into(),
+                log.to_string_lossy().into_owned(),
+                "--readme".into(),
+                readme.to_string_lossy().into_owned(),
+            ];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        assert_eq!(run_build(&args(&["--elapsed", "NaN"])), 2);
+        assert_eq!(run_build(&args(&["--elapsed", "-5"])), 2);
+        assert_eq!(run_build(&args(&["--elapsed", "inf"])), 2);
+        assert_eq!(run_build(&args(&["--date", "2026-13-01"])), 2);
+        assert_eq!(run_build(&args(&["--elapsed"])), 2);
+        assert_eq!(run_build(&args(&["--elapsed", "20", "--date", "2026-12-14"])), 0);
+        let got = fs::read_to_string(&readme).unwrap();
+        assert!(got.contains("전체 20초"), "{got}");
+        assert!(got.contains("2026-12-14"));
+        assert!(!got.contains("nan"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ko_build_heading_at_file_start_reports_success() {
+        let dir = temp_dir("ko-head");
+        let readme = dir.join("README.md");
+        fs::write(&readme, "### 최근 전체 빌드 결과\n\nold\n\n---\n\n## 다음\n").unwrap();
+        let log = dir.join("check.log");
+        fs::write(&log, "CHECK OK\n").unwrap();
+        assert!(update_readme_ko_build(&readme, &log, 1.0, Some("2026-12-14")).unwrap());
+        let got = fs::read_to_string(&readme).unwrap();
+        assert!(got.starts_with("### 최근 전체 빌드 결과"));
+        assert!(got.contains("## 다음"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn en_build_without_report_block_is_not_success() {
+        let dir = temp_dir("en-noblock");
+        let readme = dir.join("README.en.md");
+        fs::write(
+            &readme,
+            "> run: <!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->\n",
+        )
+        .unwrap();
+        let log = dir.join("check.log");
+        fs::write(&log, "CHECK OK\n").unwrap();
+        assert!(!update_readme_en_build(&readme, &log, 1.0, Some("2026-12-14")).unwrap());
+        // 보고서 블록이 없으면 날짜도 바꾸지 않는다(부분 갱신 금지).
+        let got = fs::read_to_string(&readme).unwrap();
+        assert!(got.contains("2020-01-01"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
     #[test]
     fn ko_corpus_updates_kpi_tables_and_preserves_warning_and_build_date() {
         let root = temp_dir("ko-corpus");
         let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
         let readme = root.join("README.md");
-        fs::write(
-            &readme,
-            "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-1-blueviolet.svg)](lean/KLawC/Audit.lean)\n\
-             Across **1** statutes, administrative rules, and local ordinances, it verified **1** cross-references and audited **1** Lean 4 declarations.\n\
-             <!-- AUTO_KPI_START -->\nold kpi\n<!-- AUTO_KPI_END -->\n\
-             > 전체 코드 검증(`scripts/check.sh`) 실행일: **<!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->**\n\
-             | 검증 대상 코퍼스 | 규모 | 원문 왕복·인용·IR | 구조·충돌 지표 | Lean 4 커널 검증 결과 |\n\
-             |---|---|---|---|---|\n\
-             | **법령·행정규칙 통합 (`law` + `admrul`)** | old |\n\
-             | **자치법규 전체 (`ordin`)** | old |\n\
-             <details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 (0건)</b></summary>\nold\n</details>\n\
-             <!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->\n\
-             > [!WARNING]\n> keep warning\n",
-        )
-        .unwrap();
+        fs::write(&readme, ko_readme()).unwrap();
 
-        assert!(update_readme_ko_corpus(
-            &readme,
-            Path::new("/data/snap/2026-12-09"),
-            &out,
-            Some("2026-12-12"),
-            None,
-        )
-        .unwrap());
+        assert!(update_readme_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None).unwrap());
         // Idempotent second run
-        assert!(update_readme_ko_corpus(
-            &readme,
-            Path::new("/data/snap/2026-12-09"),
-            &out,
-            Some("2026-12-12"),
-            None,
-        )
-        .unwrap());
+        assert!(update_readme_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None).unwrap());
 
         let got = fs::read_to_string(&readme).unwrap();
-        assert!(got.contains("<h3>20건</h3>"));
         assert!(got.contains("<h3>20건</h3>"));
         assert!(got.contains("<h3>180문장</h3>"));
         assert!(got.contains("<h3>12선언</h3>"));
@@ -1935,6 +2939,320 @@ mod tests {
         assert!(got.contains("Axioms_Audited-12-blueviolet.svg"));
         assert!(got.contains("> [!WARNING]\n> keep warning"));
         assert!(got.contains("입력 스냅샷: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corpus_requires_every_automatic_slot() {
+        let root = temp_dir("corpus-slots");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+        let readme = root.join("README.md");
+        let partial = "| 검증 대상 코퍼스 |\n<!-- AUTO_CORPUS_REPORT_START -->\n<!-- AUTO_CORPUS_REPORT_END -->\n";
+        fs::write(&readme, partial).unwrap();
+        let err = plan_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None).unwrap_err();
+        assert!(err.contains("AUTO_KPI 블록"), "{err}");
+        assert!(err.contains("해소 세부 내역"), "{err}");
+        assert!(err.contains("Axioms_Audited 배지"), "{err}");
+        // 일부만 바뀌지 않는다
+        assert_eq!(fs::read_to_string(&readme).unwrap(), partial);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corpus_replaces_every_duplicate_block() {
+        let root = temp_dir("corpus-dups");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+        let readme = root.join("README.md");
+        let mut body = ko_readme();
+        body.push_str("<!-- AUTO_CORPUS_REPORT_START -->\n낡은 사본\n<!-- AUTO_CORPUS_REPORT_END -->\n");
+        fs::write(&readme, &body).unwrap();
+        let updated = plan_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.matches("<!-- AUTO_CORPUS_REPORT_START -->").count(), 2);
+        assert!(!updated.contains("낡은 사본"), "중복 블록이 낡은 채 남음");
+        assert_eq!(updated.matches("입력 스냅샷: **2026-12-09**").count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corpus_writes_ko_and_en_together_or_not_at_all() {
+        let root = temp_dir("corpus-pair");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+        let ko = root.join("README.md");
+        let en = root.join("README.en.md");
+        let before = ko_readme();
+        fs::write(&ko, &before).unwrap();
+        // 영어 README 에 자동 표지가 없다.
+        fs::write(&en, "## English\n").unwrap();
+        let code = run_corpus(&[
+            "--snapshot".into(),
+            snap.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+            "--readme".into(),
+            ko.to_string_lossy().into_owned(),
+            "--readme-en".into(),
+            en.to_string_lossy().into_owned(),
+            "--completed-date".into(),
+            "2026-12-12".into(),
+        ]);
+        assert_eq!(code, 1);
+        assert_eq!(
+            fs::read_to_string(&ko).unwrap(),
+            before,
+            "영어 갱신이 실패하면 한국어 README 도 바뀌지 않아야 한다"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metrics_reject_silent_zero_and_impossible_percentages() {
+        let root = temp_dir("metrics-bad");
+        let out = root.join("out");
+        for name in ["law", "ordin"] {
+            fs::create_dir_all(out.join(name)).unwrap();
+            fs::write(out.join(name).join("summary.json"), r#"{"laws":-3}"#).unwrap();
+            fs::write(out.join(name).join("coverage.json"), r#"{"units":1,"parsed":1}"#).unwrap();
+        }
+        // 음수·문자열은 조용히 0 이 되지 않는다.
+        assert!(load_corpus_metrics(&out, "law").is_err());
+        fs::write(out.join("law").join("summary.json"), r#"{"laws":"많음"}"#).unwrap();
+        assert!(load_corpus_metrics(&out, "law").is_err());
+        // coverage.json 이 없으면 오류
+        fs::write(out.join("law").join("summary.json"), r#"{"laws":3}"#).unwrap();
+        fs::remove_file(out.join("law").join("coverage.json")).unwrap();
+        assert!(load_corpus_metrics(&out, "law")
+            .unwrap_err()
+            .contains("coverage.json"));
+        // 분자가 분모보다 크면 표로 만들지 않는다
+        fs::write(out.join("law").join("coverage.json"), r#"{"units":100,"parsed":120}"#).unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        assert!(check_metrics("law", &m).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_status_must_be_ok_and_from_the_same_snapshot() {
+        let root = temp_dir("build-status");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+        let readme = root.join("README.md");
+        fs::write(&readme, ko_readme()).unwrap();
+        // 빌드가 실패로 끝난 산출물은 README 에 적지 않는다.
+        fs::write(
+            out.join("build_status.json"),
+            serde_json::json!({"result": "failed", "snap": snap.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        assert!(plan_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None).is_err());
+        // 다른 스냅샷으로 만든 지표를 이 스냅샷 이름으로 적지 않는다.
+        fs::write(
+            out.join("build_status.json"),
+            serde_json::json!({"result": "ok", "snap": "/data/snap/2026-12-01"}).to_string(),
+        )
+        .unwrap();
+        let err = plan_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None).unwrap_err();
+        assert!(err.contains("2026-12-01"), "{err}");
+        // 같은 스냅샷으로 만든 성공 산출물은 통과한다.
+        fs::write(
+            out.join("build_status.json"),
+            serde_json::json!({"result": "ok", "snap": snap.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        assert!(plan_ko_corpus(&readme, &snap, &out, Some("2026-12-12"), None)
+            .unwrap()
+            .is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jsonl_counts_valid_unique_rows_only() {
+        let dir = temp_dir("jsonl");
+        let p = dir.join("conflicts.jsonl");
+        fs::write(&p, "{\"a\":1}\n{\"a\":1}\n\n{\"b\":2}\n").unwrap();
+        assert_eq!(count_jsonl(&p).unwrap(), 2);
+        fs::write(&p, "{\"a\":1}\n깨진 줄\n").unwrap();
+        assert!(count_jsonl(&p).is_err());
+        fs::write(&p, "").unwrap();
+        assert_eq!(count_jsonl(&p).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shard_detection_sorts_numerically_and_ignores_backup_dirs() {
+        let root = temp_dir("shard-order");
+        let law = root.join("law_admrul");
+        for n in 2..=10u64 {
+            let s = law.join(format!("p{n}"));
+            fs::create_dir_all(&s).unwrap();
+            fs::write(
+                s.join("summary.json"),
+                format!("{{\"laws\":1,\"refs\":{n},\"refs_ok\":0,\"roundtrip_checked\":0,\"roundtrip_ok\":0}}"),
+            )
+            .unwrap();
+            fs::write(s.join("coverage.json"), r#"{"units":1,"parsed":1}"#).unwrap();
+        }
+        // `p2026` 백업 디렉터리는 샤드가 아니다(합산 대상이 아님).
+        fs::create_dir_all(law.join("p2026")).unwrap();
+        fs::write(law.join("p2026/summary.json"), "{\"laws\":999,\"refs\":999}").unwrap();
+        // 상위를 가리키는 심볼릭 링크는 따라가지 않는다.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&law, law.join("p11"));
+        let dirs = shard_dirs(&law).unwrap();
+        let names: Vec<String> = dirs
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // 문자열 순서가 아니라 숫자 순서다(p2 가 p10 보다 앞).
+        assert_eq!(
+            names,
+            (2..=10).map(|n| format!("p{n}")).collect::<Vec<String>>()
+        );
+        // 번호가 이어지지 않으면 합산하지 않는다.
+        fs::create_dir_all(law.join("p20")).unwrap();
+        assert!(shard_dirs(&law).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shard_metrics_sum_laws_and_fail_on_missing_shard_summary() {
+        let root = temp_dir("shards");
+        let law = root.join("law_admrul");
+        for (name, refs) in [("p00", 10), ("p01", 10)] {
+            let s = law.join(name);
+            fs::create_dir_all(&s).unwrap();
+            fs::write(
+                s.join("summary.json"),
+                format!("{{\"laws\":9,\"refs\":{refs},\"refs_ok\":8,\"roundtrip_checked\":7,\"roundtrip_ok\":6,\"faults\":{{\"A/danglingArticle\":2}}}}"),
+            )
+            .unwrap();
+            fs::write(s.join("coverage.json"), r#"{"units":5,"parsed":4}"#).unwrap();
+            fs::write(s.join("lake.log"), "info: axiom audit ok: 12 declarations\n").unwrap();
+        }
+        let m = load_corpus_metrics(&root, "law").unwrap().unwrap();
+        // 샤드는 법령을 나눠 맡으므로 법령 수도 합한다.
+        assert_eq!(m.laws, 18);
+        assert_eq!(m.refs, 20);
+        assert_eq!(m.structural_faults, 4);
+        assert_eq!(m.audit_declarations, 24);
+        // 최상위 병합 summary.json 이 존재하면 비가산 필드(laws 등)를 병합본으로 보정하면서 샤드의 conflicts·audit 은 유지한다.
+        fs::write(law.join("summary.json"), r#"{"laws":18,"refs":20,"roundtrip_checked":14,"roundtrip_ok":12,"shards":["p00","p01"]}"#).unwrap();
+        fs::create_dir_all(law.join("p00/lean")).unwrap();
+        fs::remove_file(law.join("p00/lake.log")).unwrap();
+        fs::write(
+            law.join("p00/lean/audit.log"),
+            "info: KLawC/Refs/R0.lean:1:0: axiom audit ok: 5 declarations\ninfo: KLawC/Refs/R1.lean:1:0: axiom audit ok: 7 declarations\n",
+        )
+        .unwrap();
+        fs::write(law.join("p00/conflicts.jsonl"), "{}\n").unwrap();
+        fs::write(law.join("p01/conflicts.jsonl"), "{\"i\":1}\n{\"i\":2}\n").unwrap();
+        let m2 = load_corpus_metrics(&root, "law").unwrap().unwrap();
+        assert_eq!(m2.laws, 18);
+        assert_eq!(m2.roundtrip_checked, 14);
+        assert_eq!(m2.roundtrip_ok, 12);
+        assert_eq!(m2.conflicts, 3);
+        assert_eq!(m2.audit_declarations, 24);
+        // summary.json 이 없는 샤드는 합산하지 않고 실패한다.
+        fs::create_dir_all(law.join("p02")).unwrap();
+        assert!(load_corpus_metrics(&root, "law").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_label_needs_a_real_path_and_a_calendar_date() {
+        let root = temp_dir("snap-label");
+        assert_eq!(
+            snapshot_label(&snapshot_dir(&root, "2026-12-14")).unwrap(),
+            "2026-12-14"
+        );
+        // 날짜처럼 생긴 첫 부분이 아니라, 달력 날짜로 읽히는 마지막 부분을 쓴다.
+        assert_eq!(
+            snapshot_label(&snapshot_dir(&root, "backup20260101-snap-2026-12-14")).unwrap(),
+            "2026-12-14"
+        );
+        assert!(snapshot_label(Path::new("/no/such/2026-12-14")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_count_uses_newest_log_and_counts_a_file_once() {
+        let dir = temp_dir("audit-count");
+        fs::write(dir.join("lake.log"), "axiom audit ok: 5 declarations\n").unwrap();
+        fs::create_dir_all(dir.join("lean")).unwrap();
+        // 더 새로운 로그가 있으면 낡은 로그 값을 쓰지 않는다.
+        fs::write(dir.join("lean/lake.log"), "axiom audit ok: 9 declarations\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(dir.join("lake.log"), "axiom audit ok: 5 declarations\n").unwrap();
+        assert_eq!(audit_count(&dir).unwrap(), 5);
+        // 같은 파일을 다른 표기로 두 번 세지 않는다.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(dir.join("lake.log"), dir.join("audit.log"));
+        assert_eq!(audit_count(&dir).unwrap(), 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_log_audits_are_assigned_by_scope_not_by_order() {
+        let dir = temp_dir("audit-scope");
+        let log = dir.join("kbuild.log");
+        fs::write(
+            &log,
+            "[kbuild] lake build ordin: start\naxiom audit ok: 40 declarations\n\
+             [kbuild] lake build law: start\naxiom audit ok: 7 declarations\n",
+        )
+        .unwrap();
+        let audits = extract_build_log_audits(Some(&log)).unwrap();
+        assert_eq!(first_scope_audit(&audits, "law"), Some(7));
+        assert_eq!(sum_scope_audits(&audits, "ordin"), (40, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_audit_rejects_table_breaking_codes_and_impossible_counts() {
+        let root = temp_dir("source-audit");
+        let mut cats = Map::new();
+        cats.insert(
+            "law|x".to_string(),
+            serde_json::json!({
+                "catalog_records": 1,
+                "body": {"files": 1, "xml_valid": 1, "text_characters": 1},
+                "list": {"files": 0, "xml_valid": 0, "text_characters": 0},
+            }),
+        );
+        let audit = serde_json::json!({"semantic_scope": ["law+admrul"], "categories": cats});
+        let obj = audit.as_object().unwrap().clone();
+        assert!(format_source_audit(&obj, &[], false).is_err());
+
+        let mut cats = Map::new();
+        cats.insert(
+            "law".to_string(),
+            serde_json::json!({
+                "catalog_records": 1,
+                "body": {"files": 1, "xml_valid": 2, "text_characters": 1},
+                "list": {"files": 0, "xml_valid": 0, "text_characters": 0},
+            }),
+        );
+        let audit = serde_json::json!({"semantic_scope": ["law+admrul"], "categories": cats});
+        let obj = audit.as_object().unwrap().clone();
+        assert!(format_source_audit(&obj, &[], false).is_err());
+
+        let mut cats = Map::new();
+        cats.insert(
+            "law".to_string(),
+            serde_json::json!({
+                "catalog_records": 1,
+                "body_missing_records": 5,
+                "body": {"files": 1, "xml_valid": 1, "text_characters": 1},
+                "list": {"files": 0, "xml_valid": 0, "text_characters": 0},
+            }),
+        );
+        let audit = serde_json::json!({"semantic_scope": ["law+admrul"], "categories": cats});
+        let obj = audit.as_object().unwrap().clone();
+        assert!(format_source_audit(&obj, &[], false).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1969,20 +3287,9 @@ mod tests {
     fn en_corpus_and_build_updates_all_markers_idempotently() {
         let root = temp_dir("en-all");
         let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
         let readme_en = root.join("README.en.md");
-        fs::write(
-            &readme_en,
-            "[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-1-blueviolet.svg)](lean/KLawC/Audit.lean)\n\
-             통합 코퍼스 **1건**에서 유효 인용 **1건**과 Lean 선언 **1건**(실행 합계) 검증.\n\
-             <!-- AUTO_KPI_START -->\nold\n<!-- AUTO_KPI_END -->\n\
-             > Full code verification: <!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->\n\
-             | **Statutes &amp; Administrative Rules (`law` + `admrul`)** | old |\n\
-             | **Local Ordinances (`ordin`)** | old |\n\
-             <details>\n<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (0 resolved pairs)</b></summary>\nold\n</details>\n\
-             <!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->\n\
-             <!-- AUTO_BUILD_REPORT_START -->\nold\n<!-- AUTO_BUILD_REPORT_END -->\n",
-        )
-        .unwrap();
+        fs::write(&readme_en, en_readme()).unwrap();
         let log = root.join("check.log");
         fs::write(
             &log,
@@ -1990,14 +3297,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(update_readme_en_corpus(
-            &readme_en,
-            Path::new("/data/snap/2026-12-09"),
-            &out,
-            Some("2026-12-12"),
-            None,
-        )
-        .unwrap());
+        assert!(update_readme_en_corpus(&readme_en, &snap, &out, Some("2026-12-12"), None).unwrap());
         assert!(update_readme_en_build(&readme_en, &log, 140.0, Some("2026-12-14")).unwrap());
 
         let got = fs::read_to_string(&readme_en).unwrap();
@@ -2013,45 +3313,140 @@ mod tests {
     }
 
     #[test]
-    fn sharded_metrics_aggregate_and_fail_on_incomplete_shard() {
-        let root = temp_dir("shards");
-        let law = root.join("law_admrul");
-        for (name, refs) in [("p00", 10), ("p01", 10)] {
-            let s = law.join(name);
-            fs::create_dir_all(&s).unwrap();
-            fs::write(
-                s.join("summary.json"),
-                format!("{{\"laws\":9,\"refs\":{refs},\"refs_ok\":8,\"roundtrip_checked\":7,\"roundtrip_ok\":6,\"faults\":{{\"A/danglingArticle\":2}}}}"),
-            )
-            .unwrap();
-            fs::write(s.join("coverage.json"), r#"{"units":5,"parsed":4}"#).unwrap();
-            fs::write(s.join("lake.log"), "info: axiom audit ok: 12 declarations\n").unwrap();
-        }
-        let m = load_corpus_metrics(&root, "law").unwrap();
-        assert_eq!(m.laws, 9);
-        assert_eq!(m.refs, 20);
-        assert_eq!(m.structural_faults, 4);
-        assert_eq!(m.audit_declarations, 24);
-        // 최상위 병합 summary.json 이 존재하면 비가산 필드(laws 등)를 병합본으로 보정하면서 샤드의 conflicts·audit 은 유지한다.
-        fs::write(law.join("summary.json"), r#"{"laws":18,"refs":20,"roundtrip_checked":14,"roundtrip_ok":12,"shards":["p00","p01"]}"#).unwrap();
-        fs::create_dir_all(law.join("p00/lean")).unwrap();
-        fs::remove_file(law.join("p00/lake.log")).unwrap();
+    fn slugs_handle_duplicates_titles_links_and_setext() {
+        assert_eq!(github_slug("소개"), "소개");
+        assert_eq!(github_slug("[링크](https://example.com/x) 제목"), "링크-제목");
+        assert_eq!(
+            heading_slugs("# 소개\n\n## 소개\n\n## 소개\n"),
+            vec!["소개".to_string(), "소개-1".into(), "소개-2".into()]
+        );
+        assert_eq!(heading_slugs("밑줄 제목\n=====\n\n본문\n"), vec!["밑줄-제목"]);
+        assert_eq!(
+            heading_slugs("## 설계 원칙과 등급 체계\n"),
+            vec!["설계-원칙과-등급-체계"]
+        );
+        // 펜스 안의 `# 제목` 은 제목이 아니다.
+        assert!(heading_slugs("```\n# 제목\n```\n").is_empty());
+    }
+
+    #[test]
+    fn check_rejects_inverted_duplicate_markers_and_invalid_dates() {
+        let dir = temp_dir("check-markers");
+        let ko = dir.join("README.md");
+        let en = dir.join("README.en.md");
         fs::write(
-            law.join("p00/lean/audit.log"),
-            "info: KLawC/Refs/R0.lean:1:0: axiom audit ok: 5 declarations\ninfo: KLawC/Refs/R1.lean:1:0: axiom audit ok: 7 declarations\n",
+            &ko,
+            "<!-- AUTO_KPI_END -->\n<!-- AUTO_KPI_START -->\n\
+             > 실행일 <!-- AUTO_BUILD_DATE -->2026-99-99<!-- /AUTO_BUILD_DATE -->\n\
+             <!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-99-99** · 코퍼스 재분석 완료: **2026-99-99**\n\
+             | 검증 대상 코퍼스 | 법령 | 유효 인용 | 원문 왕복 | IR 파싱 | Lean 감사 |\n\
+             <!-- AUTO_CORPUS_REPORT_END -->\n\
+             > [!WARNING]\n### 최근 전체 빌드 결과\n---\n### 한계\n### 다음\n\
+             <!-- AUTO_CORPUS_REPORT_START -->\n또 하나\n<!-- AUTO_CORPUS_REPORT_END -->\n",
         )
         .unwrap();
-        fs::write(law.join("p00/conflicts.jsonl"), "{}\n").unwrap();
-        fs::write(law.join("p01/conflicts.jsonl"), "{}\n{}\n").unwrap();
-        let m2 = load_corpus_metrics(&root, "law").unwrap();
-        assert_eq!(m2.laws, 18);
-        assert_eq!(m2.roundtrip_checked, 14);
-        assert_eq!(m2.roundtrip_ok, 12);
-        assert_eq!(m2.conflicts, 3);
-        assert_eq!(m2.audit_declarations, 24);
-        fs::create_dir_all(law.join("p02")).unwrap();
-        assert!(load_corpus_metrics(&root, "law").is_none());
-        let _ = fs::remove_dir_all(&root);
+        fs::write(
+            &en,
+            "<!-- AUTO_KPI_START -->\n<!-- AUTO_KPI_END -->\n\
+             <!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->\n\
+             <!-- AUTO_CORPUS_REPORT_START -->\nInput snapshot: **2026-99-99** · Corpus reanalysis completed: **2026-12-14**\n<!-- AUTO_CORPUS_REPORT_END -->\n\
+             <!-- AUTO_BUILD_REPORT_START -->\n<!-- AUTO_BUILD_REPORT_END -->\n",
+        )
+        .unwrap();
+        let errs = check_repo(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("AUTO_KPI 시작 표지가 끝 표지보다 뒤")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("AUTO_CORPUS_REPORT 시작 표지가 2개")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("AUTO_BUILD_DATE 안 값이 달력 날짜가 아님")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("입력 스냅샷 날짜가 달력 날짜가 아님")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_links_cover_schemes_absolute_escapes_percent_and_fragments() {
+        let dir = temp_dir("check-links");
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/x.md"), "# 제목\n\n## 세부\n").unwrap();
+        fs::write(dir.join("docs/한글.md"), "# 한글\n").unwrap();
+        let ko = dir.join("README.md");
+        let en = dir.join("README.en.md");
+        let body = "[절대](/etc/passwd) [밖](../secret) [스킴](HTTPS://example.com) [전화](tel:120) \
+                    [한글](docs/%ED%95%9C%EA%B8%80.md) [조각](docs/x.md#세부) [없는조각](docs/x.md#없음) \
+                    [참조][ref1] <a href=\"docs/no_such.md\">html</a> `[코드](docs/없음.md)`\n\n[ref1]: docs/also_missing.md\n";
+        fs::write(&ko, body).unwrap();
+        fs::write(&en, body).unwrap();
+        let errs = check_repo(&dir);
+        assert!(
+            errs.iter().any(|e| e.contains("저장소 밖 절대 경로 링크 /etc/passwd")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("저장소 밖으로 나가는 상대 경로 링크 ../secret")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("docs/x.md 에 없는 조각 #없음")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("없는 상대 경로 링크 docs/no_such.md")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("없는 상대 경로 링크 docs/also_missing.md")),
+            "{errs:?}"
+        );
+        // 외부 스킴·tel·퍼센트 인코딩한 한글 경로·있는 조각·코드 안 링크는 문제가 아니다.
+        for good in [
+            "HTTPS://example.com",
+            "tel:120",
+            "docs/%ED%95%9C%EA%B8%80.md",
+            "docs/x.md#세부",
+            "docs/없음.md",
+        ] {
+            assert!(
+                !errs.iter().any(|e| e.contains(good)),
+                "{good} => {errs:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_value_words_and_emoji_skip_code_and_quotes() {
+        let dir = temp_dir("check-words");
+        let ko = dir.join("README.md");
+        let en = dir.join("README.en.md");
+        let body = "`부당하다`\n> 허점\n\n## ⭐ 제목\n\n## 정상 제목\n";
+        fs::write(&ko, body).unwrap();
+        fs::write(&en, "## Normal\n").unwrap();
+        let errs = check_repo(&dir);
+        assert!(
+            errs.iter().any(|e| e.contains("제목에 이모지 포함")),
+            "{errs:?}"
+        );
+        // 코드·인용 안의 판단어는 세지 않는다.
+        assert!(
+            !errs.iter().any(|e| e.contains("가치 판단어")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2062,6 +3457,7 @@ mod tests {
 
         let tmp = temp_dir("real-roundtrip");
         let out = make_synthetic_corpus(&tmp);
+        let snap = snapshot_dir(&tmp, "2026-12-14");
         let ko_copy = tmp.join("README.md");
         let en_copy = tmp.join("README.en.md");
         fs::copy(repo.join("README.md"), &ko_copy).unwrap();
@@ -2074,23 +3470,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(update_readme_ko_corpus(
-            &ko_copy,
-            Path::new("/data/snap/2026-12-14"),
-            &out,
-            Some("2026-12-14"),
-            None,
-        )
-        .unwrap());
+        assert!(update_readme_ko_corpus(&ko_copy, &snap, &out, Some("2026-12-14"), None).unwrap());
         assert!(update_readme_ko_build(&ko_copy, &log, 10.0, Some("2026-12-14")).unwrap());
-        assert!(update_readme_en_corpus(
-            &en_copy,
-            Path::new("/data/snap/2026-12-14"),
-            &out,
-            Some("2026-12-14"),
-            None,
-        )
-        .unwrap());
+        assert!(update_readme_en_corpus(&en_copy, &snap, &out, Some("2026-12-14"), None).unwrap());
         assert!(update_readme_en_build(&en_copy, &log, 10.0, Some("2026-12-14")).unwrap());
 
         let ko_after = fs::read_to_string(&ko_copy).unwrap();
@@ -2109,7 +3491,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_readme_en_fails_and_check_catches_titled_links_and_symbol_emoji() {
+    fn missing_readme_en_fails_and_check_catches_broken_links_and_emoji() {
         let tmp = temp_dir("659");
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let ko = tmp.join("README.md");
@@ -2119,6 +3501,7 @@ mod tests {
         let log = tmp.join("check.log");
         fs::write(&log, "PASS: a\n총 실행 시간: 1s\ninfo: axiom audit ok: 1 declarations\nCHECK OK\n").unwrap();
         let out = make_synthetic_corpus(&tmp);
+        let snap = snapshot_dir(&tmp, "2026-12-14");
         let missing_en = tmp.join("DOES_NOT_EXIST.en.md");
 
         // 존재하지 않는 --readme-en 경로는 침묵 무시 대신 실패(exit 1)해야 한다.
@@ -2138,7 +3521,7 @@ mod tests {
             run(&[
                 "corpus".into(),
                 "--snapshot".into(),
-                tmp.join("2026-12-14").to_string_lossy().into_owned(),
+                snap.to_string_lossy().into_owned(),
                 "--out".into(),
                 out.to_string_lossy().into_owned(),
                 "--readme".into(),
@@ -2157,9 +3540,16 @@ mod tests {
         fs::write(&ko, ko_bad).unwrap();
         let errs = check_repo(&tmp);
         assert!(errs.iter().any(|e| e.contains("제목에 이모지 포함")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("없는 상대 경로 링크 docs/no_such_file.md")), "{errs:?}");
-        assert!(errs.iter().any(|e| e.contains("깨진 내부 앵커 #no-such-anchor")), "{errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("없는 상대 경로 링크 docs/no_such_file.md")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("깨진 내부 앵커 #no-such-anchor")),
+            "{errs:?}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
