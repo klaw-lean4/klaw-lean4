@@ -257,8 +257,8 @@ fn main() {
     // 산출 파일은 먼저 열어 두고(권한·경로 오류를 미리 본다) 자르기는 샤드 정리가 끝난 뒤에 한다.
     // 본 출력 뒤에 쓰는 `--knp-templates`·`--knp-collect` 도 마찬가지다: 처리 뒤에야 열면
     // 경로 오류가 이미 쓴 본 산출물과 함께 종료 코드 2 로 나간다(#751).
-    // 후행 산출물이 `--out`·입력 `--laws`·서로 같은 파일이면 뒤의 자르기가 앞의
-    // 산출물이나 입력을 덮어쓰고도 종료 코드 0 이 되므로, 열기 전에 거부한다(#751).
+    // 산출물이 서로·읽는 파일 입력과 같은 파일이면 뒤의 자르기가 앞의 산출물이나
+    // 입력을 덮어쓰고도 종료 코드 0 이 되므로, 열기 전에 거부한다(#751).
     let mut outputs: Vec<(&str, &str)> = vec![];
     if let Some(p) = cfg.out.as_deref().filter(|p| *p != "-") {
         outputs.push(("out", p));
@@ -271,9 +271,29 @@ fn main() {
     if let Some(p) = cfg.knp_collect.as_deref() {
         outputs.push(("knp-collect", p));
     }
+    let mut inputs: Vec<(&str, &str)> = vec![("laws", cfg.laws.as_str())];
+    for (what, p) in [
+        ("chains", cfg.chains.as_deref()),
+        ("rec-ids", cfg.rec_ids.as_deref()),
+        ("knp", cfg.knp.as_deref()),
+        ("knp-keep", cfg.knp_keep.as_deref()),
+        ("kiwi-lib", cfg.kiwi_lib.as_deref()),
+    ] {
+        if let Some(p) = p {
+            inputs.push((what, p));
+        }
+    }
+    // `--ord-deleg` 는 쉼표로 나눈 경로 목록이다.
+    if let Some(csv) = cfg.ord_deleg.as_deref() {
+        for p in csv.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            inputs.push(("ord-deleg", p));
+        }
+    }
     for (i, (what, p)) in outputs.iter().enumerate() {
-        if same_path(Path::new(p), Path::new(&cfg.laws)) {
-            die(&format!("{what} {p}: 입력 --laws 와 같은 파일입니다"));
+        for (input, q) in &inputs {
+            if same_path(Path::new(p), Path::new(q)) {
+                die(&format!("{what} {p}: 입력 --{input} 와 같은 파일입니다"));
+            }
         }
         for (other, q) in &outputs[..i] {
             if same_path(Path::new(p), Path::new(q)) {

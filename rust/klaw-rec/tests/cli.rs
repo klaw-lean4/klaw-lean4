@@ -337,3 +337,43 @@ fn trailing_output_same_file_as_out_or_laws_is_rejected() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn output_same_file_as_other_inputs_is_rejected() {
+    // 산출물이 `--laws` 밖의 파일 입력(`--chains`·`--ord-deleg`·`--rec-ids`·`--knp`)과
+    // 같은 파일이면 입력이 산출물로 덮어써지고도 종료 코드 0 이던 자리(#751 재리뷰):
+    // 열기 전에 거부하고 입력은 손대지 않는다.
+    let d = tmp("output_input_same");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws = write_laws(&d, &[law("L1")]);
+    let chains = d.join("chains.json");
+    std::fs::write(&chains, b"{}").unwrap();
+    let deleg = d.join("deleg.jsonl");
+    std::fs::write(&deleg, b"").unwrap();
+    let deleg_csv = format!("{},{}", d.join("none.jsonl").display(), deleg.display());
+    let ids = d.join("ids.json");
+    std::fs::write(&ids, b"[\"L1\"]").unwrap();
+    let knp = d.join("knp.jsonl");
+    std::fs::write(&knp, b"").unwrap();
+    let rec_dir = d.join("rec");
+    for (extra, input) in [
+        (vec!["--chains", chains.to_str().unwrap(), "--knp-collect", chains.to_str().unwrap()], &chains),
+        (vec!["--ord-deleg", deleg_csv.as_str(), "--out", deleg.to_str().unwrap()], &deleg),
+        (
+            vec![
+                "--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", "{}", "--rec-ids", ids.to_str().unwrap(),
+                "--knp-collect", ids.to_str().unwrap(),
+            ],
+            &ids,
+        ),
+        (vec!["--knp", knp.to_str().unwrap(), "--knp-collect", knp.to_str().unwrap()], &knp),
+        (vec!["--knp", knp.to_str().unwrap(), "--knp-templates", knp.to_str().unwrap()], &knp),
+    ] {
+        let before = std::fs::read(input).unwrap();
+        let o = run(&d, &laws, &extra);
+        assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains("같은 파일"), "{extra:?}: {}", stderr(&o));
+        assert_eq!(std::fs::read(input).unwrap(), before, "{extra:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
