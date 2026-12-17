@@ -701,6 +701,17 @@ fn register_head(
     }
 }
 
+/// 2차 패스에서 `active[idx]` 를 안전하게 조회한다. 두 패스 사이에 입력이 늘어나도
+/// 범위 밖 인덱스 패닉 대신 명시 오류로 멈춘다 (#762).
+fn active_at(active: &[bool], idx: usize, path: &Path) -> Result<bool, Failure> {
+    active.get(idx).copied().ok_or_else(|| {
+        fail(format!(
+            "{}: 읽는 사이에 입력이 늘어났습니다(줄 수 불일치). 입력을 다시 만들고 한 번에 넘기십시오",
+            path.display()
+        ))
+    })
+}
+
 fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
     let t_start = std::time::Instant::now();
     let inputs = prepare_inputs(&opts.inputs)?;
@@ -770,7 +781,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
             w.par_iter()
                 .enumerate()
                 .map(|(k, r)| {
-                    if !active[base + k] {
+                    if !active_at(&active, base + k, &inputs.paths[r.file])? {
                         return Ok(None);
                     }
                     let wrapped = shapes[r.file].unwrap_or(false);
@@ -1052,6 +1063,17 @@ mod tests {
         assert_eq!(a[0].lines, b[0].lines);
         assert_ne!(a, b, "내용 해시가 달라야 한다");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_at_returns_error_instead_of_panicking_when_input_grows() {
+        let active = vec![true, false];
+        let p = Path::new("laws.jsonl");
+        assert!(active_at(&active, 0, p).unwrap());
+        assert!(!active_at(&active, 1, p).unwrap());
+        let e = active_at(&active, 2, p).unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.msg);
+        assert!(e.msg.contains("늘어났습니다"), "{}", e.msg);
     }
 
     #[test]
