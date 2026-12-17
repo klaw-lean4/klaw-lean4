@@ -60,7 +60,8 @@ theorem isInfix_iff (p t : List Nat) : isInfix p t = true ↔ ∃ s u, t = s ++ 
 `…부령`의 부처 이름은 넣지 않는다(부처 개편으로 이름만 바뀐 경우를 같은 위계로 본다). -/
 def heads : Nat → List (List Nat)
   | 0 => [[45824, 53685, 47161, 47161]]
-  | _ => [[48512, 47161], [52509, 47532, 47161]]
+  | 1 => [[48512, 47161], [52509, 47532, 47161]]
+  | _ => []
 
 /-- 위계 이름 뒤에 붙어 위임 표지가 되는 말: `으로`, `이`, `(`, `또는`, `및`, `ㆍ`, `·`, `,`. -/
 def sufs : List (List Nat) :=
@@ -89,65 +90,97 @@ inductive Verdict where
 def Item.marked (i : Item) : Bool := (marks i.rank).any (fun m => isInfix m i.cited)
 
 def Item.verdict (i : Item) : Verdict :=
-  if isInfix i.phrase i.cited then .exact
-  else if !i.phrase.isEmpty && isInfix i.phrase i.wit then .misplaced
+  if i.phrase.isEmpty || decide (2 ≤ i.rank) then .noDeleg
+  else if isInfix i.phrase i.cited then .exact
+  else if isInfix i.phrase i.wit then .misplaced
   else if i.marked then .drift
   else .noDeleg
 
-/-- 문구가 인용 조항에 있다. -/
-theorem exact_sound (i : Item) (h : i.verdict = .exact) : ∃ s u, i.cited = s ++ i.phrase ++ u := by
+/-- 문구가 비어 있지 않고 유효한 위계에서 인용 조항에 있다. -/
+theorem exact_sound (i : Item) (h : i.verdict = .exact) :
+    i.phrase ≠ [] ∧ i.rank < 2 ∧ ∃ s u, i.cited = s ++ i.phrase ++ u := by
   unfold Item.verdict at h
   split at h
-  · rename_i h1; exact (isInfix_iff _ _).mp h1
-  · split at h
-    · cases h
-    · split at h <;> cases h
+  · cases h
+  · rename_i hwf
+    simp only [Bool.or_eq_true, List.isEmpty_iff, decide_eq_true_eq, not_or, Nat.not_le] at hwf
+    split at h
+    · rename_i h1
+      exact ⟨hwf.1, hwf.2, (isInfix_iff _ _).mp h1⟩
+    · split at h
+      · cases h
+      · split at h <;> cases h
 
-/-- 판정이 `exact`가 아니면 문구는 인용 조항에 없다. -/
-theorem absent_of_not_exact (i : Item) (h : i.verdict ≠ .exact) : ¬ ∃ s u, i.cited = s ++ i.phrase ++ u := by
+/-- 판정이 `exact`가 아니면(문구가 비어 있지 않고 유효한 위계일 때) 문구는 인용 조항에 없다. -/
+theorem absent_of_not_exact (i : Item) (h : i.verdict ≠ .exact)
+    (hp : i.phrase ≠ []) (hr : i.rank < 2) : ¬ ∃ s u, i.cited = s ++ i.phrase ++ u := by
   intro hx
   apply h
-  simp [Item.verdict, (isInfix_iff _ _).mpr hx]
+  have hw : (i.phrase.isEmpty || decide (2 ≤ i.rank)) = false := by
+    simp [hp, Nat.not_le_of_lt hr]
+  simp [Item.verdict, hw, (isInfix_iff _ _).mpr hx]
 
 /-- 문구는 인용 조항에 없고 증인 원문에 있다. -/
 theorem misplaced_sound (i : Item) (h : i.verdict = .misplaced) :
     (¬ ∃ s u, i.cited = s ++ i.phrase ++ u) ∧ ∃ s u, i.wit = s ++ i.phrase ++ u := by
-  refine ⟨absent_of_not_exact i (by simp [h]), ?_⟩
+  have hne : i.verdict ≠ .exact := by simp [h]
   unfold Item.verdict at h
   split at h
   · cases h
-  · split at h
-    · rename_i h2
-      simp only [Bool.and_eq_true] at h2
-      exact (isInfix_iff _ _).mp h2.2
-    · split at h <;> cases h
+  · rename_i hwf
+    simp only [Bool.or_eq_true, List.isEmpty_iff, decide_eq_true_eq, not_or, Nat.not_le] at hwf
+    split at h
+    · cases h
+    · split at h
+      · rename_i h2
+        exact ⟨absent_of_not_exact i hne hwf.1 hwf.2, (isInfix_iff _ _).mp h2⟩
+      · split at h <;> cases h
 
 /-- 문구는 인용 조항에 없고, 같은 위계의 위임 표지 가운데 하나는 있다. -/
 theorem drift_sound (i : Item) (h : i.verdict = .drift) :
     (¬ ∃ s u, i.cited = s ++ i.phrase ++ u) ∧ ∃ m ∈ marks i.rank, ∃ s u, i.cited = s ++ m ++ u := by
-  refine ⟨absent_of_not_exact i (by simp [h]), ?_⟩
+  have hne : i.verdict ≠ .exact := by simp [h]
   unfold Item.verdict at h
   split at h
   · cases h
-  · split at h
+  · rename_i hwf
+    simp only [Bool.or_eq_true, List.isEmpty_iff, decide_eq_true_eq, not_or, Nat.not_le] at hwf
+    split at h
     · cases h
     · split at h
-      · rename_i hm
-        obtain ⟨m, hm1, hm2⟩ := List.any_eq_true.mp hm
-        exact ⟨m, hm1, (isInfix_iff _ _).mp hm2⟩
+      · cases h
+      · split at h
+        · rename_i hm
+          obtain ⟨m, hm1, hm2⟩ := List.any_eq_true.mp hm
+          exact ⟨absent_of_not_exact i hne hwf.1 hwf.2, m, hm1, (isInfix_iff _ _).mp hm2⟩
+        · cases h
+
+/-- 문구가 비어 있거나 위계가 범위 밖이거나, 문구도 같은 위계의 위임 표지도 인용 조항 원문에 없다 (#607). -/
+theorem noDeleg_sound (i : Item) (h : i.verdict = .noDeleg) :
+    i.phrase = [] ∨ 2 ≤ i.rank ∨
+      ((¬ ∃ s u, i.cited = s ++ i.phrase ++ u) ∧ ∀ m ∈ marks i.rank, ¬ ∃ s u, i.cited = s ++ m ++ u) := by
+  have hne : i.verdict ≠ .exact := by simp [h]
+  unfold Item.verdict at h
+  split at h
+  · rename_i hbad
+    simp only [Bool.or_eq_true, List.isEmpty_iff, decide_eq_true_eq] at hbad
+    rcases hbad with hp | hr
+    · exact Or.inl hp
+    · exact Or.inr (Or.inl hr)
+  · rename_i hwf
+    simp only [Bool.or_eq_true, List.isEmpty_iff, decide_eq_true_eq, not_or, Nat.not_le] at hwf
+    refine Or.inr (Or.inr ⟨absent_of_not_exact i hne hwf.1 hwf.2, ?_⟩)
+    intro m hm hx
+    have hmk : i.marked = true := List.any_eq_true.mpr ⟨m, hm, (isInfix_iff _ _).mpr hx⟩
+    split at h
+    · cases h
+    · split at h
+      · cases h
       · cases h
 
-/-- 문구도, 같은 위계의 어떤 위임 표지도 인용 조항 원문에 없다. -/
-theorem noDeleg_sound (i : Item) (h : i.verdict = .noDeleg) :
-    (¬ ∃ s u, i.cited = s ++ i.phrase ++ u) ∧ ∀ m ∈ marks i.rank, ¬ ∃ s u, i.cited = s ++ m ++ u := by
-  refine ⟨absent_of_not_exact i (by simp [h]), ?_⟩
-  intro m hm hx
-  unfold Item.verdict at h
-  have hmk : i.marked = true := List.any_eq_true.mpr ⟨m, hm, (isInfix_iff _ _).mpr hx⟩
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · cases h
+-- 빈 문구는 exact 가 아니며 범위 밖 rank 는 총리령·부령으로 처리되지 않는다 (#607).
+example : (Item.mk 0 [] [45824, 53685, 47161, 47161] []).verdict = .noDeleg := by decide
+example : (Item.mk 2 [65] [48512, 47161, 51004, 47196] []).verdict = .noDeleg := by decide
+example : marks 2 = [] := by decide
 
 end KLawC.Deleg

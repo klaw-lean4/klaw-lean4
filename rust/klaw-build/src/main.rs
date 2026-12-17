@@ -2524,6 +2524,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("resolved".into(), st["resolved"].clone());
         o.insert("quantity_conflicts".into(), st["quantity_conflicts"].clone());
         o.insert("definition_conflicts".into(), st["definition_conflicts"].clone());
+        o.insert("farkas_conflicts".into(), st["farkas_conflicts"].clone());
         o.insert("typing_candidates".into(), json!(ntyping));
         o.insert("penalty_targets".into(), pst.clone());
         o.insert("group_size".into(), st["group_size"].clone());
@@ -3311,6 +3312,10 @@ fn prune_stale_shard_dirs(parent_out: &Path, keep_shards: &[String]) {
 }
 
 fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
+    merge_shard_summaries(ordin_out, shard_names, true)
+}
+
+fn merge_shard_summaries(ordin_out: &Path, shard_names: &[String], peer_shards_in_context: bool) -> R<()> {
     prune_stale_shard_dirs(ordin_out, shard_names);
     let mut sum_merged: Option<Map<String, Value>> = None;
     let mut pf_unique: HashSet<String> = HashSet::new();
@@ -3367,9 +3372,23 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
-        if saw_law_articles && (saw_explicit_ctx_laws || acc.contains_key("doc")) {
+        let peer_in_ctx = peer_shards_in_context && !acc.contains_key("doc");
+        if saw_law_articles {
             if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
-                acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                if peer_in_ctx {
+                    // ordin 샤드는 타 샤드 자치법규를 --context로 받으므로 각 샤드의 laws가 이미
+                    // (전체 자치법규 + 외부 법령 문맥)이다. context_laws에서 타 샤드 몫을 빼 비샤드와 일치시킨다 (#670).
+                    let total_laws = acc.get("laws").and_then(|v| v.as_i64()).unwrap_or(0).max(la_total);
+                    acc.insert("laws".into(), json!(total_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!((total_laws - la_total).max(0)));
+                    }
+                } else if saw_explicit_ctx_laws || acc.contains_key("doc") {
+                    acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!(max_ctx_laws));
+                    }
+                }
             }
         }
         if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
@@ -3685,9 +3704,21 @@ const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
 const HEAVY_TASK_MEM_BYTES: u64 = 8 * (1 << 30);
 const LAKE_CO_MEM_BYTES: u64 = 12 * (1 << 30);
 
-/// `run_dag` 의 실시간 메모리 백프레셔 판정 (#576).
-/// - `running_heavy == 0` 이면 교착 방지를 위해 항상 1개 태스크 진입을 허용한다.
-/// - 이미 heavy 태스크가 돌고 있을 때는 실시간 가용 메모리(`avail_mem`, 상위 cgroup·호스트 포함)가
+fn dag_mem_req(task_is_lake: bool, running_lake: usize, mem_cap: Option<u64>) -> u64 {
+    let base_req = if task_is_lake || running_lake > 0 {
+        LAKE_CO_MEM_BYTES
+    } else {
+        HEAVY_TASK_MEM_BYTES
+    };
+    match mem_cap {
+        Some(cap) if cap > 0 => base_req.min(cap / 2),
+        _ => base_req,
+    }
+}
+
+/// `run_dag` 의 실시간 메모리 백프레셔 판정 (#576, #630).
+/// - `running_heavy == 0 && running_lake == 0` 이면 교착 방지를 위해 항상 1개 태스크 진입을 허용한다.
+/// - 이미 heavy 또는 lake 태스크가 돌고 있을 때는 실시간 가용 메모리(`avail_mem`, 상위 cgroup·호스트 포함)가
 ///   요구 여유분(`lake` 동반 시 12 GiB, 일반 heavy 8 GiB; 소형 cgroup 한도에서는 한도의 절반 상한) 이상일 때만 추가 진입시킨다.
 fn dag_mem_allows_more_heavy(
     running_heavy: usize,
@@ -3696,21 +3727,13 @@ fn dag_mem_allows_more_heavy(
     avail_mem: Option<u64>,
     mem_cap: Option<u64>,
 ) -> bool {
-    if running_heavy == 0 {
+    if running_heavy == 0 && running_lake == 0 {
         return true;
     }
     let Some(avail) = avail_mem else {
         return true;
     };
-    let base_req = if task_is_lake || running_lake > 0 {
-        LAKE_CO_MEM_BYTES
-    } else {
-        HEAVY_TASK_MEM_BYTES
-    };
-    let req = match mem_cap {
-        Some(cap) if cap > 0 => base_req.min(cap / 2),
-        _ => base_req,
-    };
+    let req = dag_mem_req(task_is_lake, running_lake, mem_cap);
     avail >= req
 }
 
@@ -3825,29 +3848,36 @@ where
                 let per_jobs = (cur_total / planned as i64).max(1);
                 let dag_mem_cap = mem_cap_fn();
                 let mut avail_left = mem_avail_fn();
+                let pre_running_lake = st.running_lake;
                 let mut deferred_by_mem = false;
 
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
                     let slot_ok = (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap);
-                    let mem_ok = !t.heavy
-                        || dag_mem_allows_more_heavy(
-                            st.running_heavy,
-                            st.running_lake,
-                            t.lake,
-                            avail_left,
-                            dag_mem_cap,
-                        );
+                    let mem_gated = t.heavy || t.lake;
+                    let mem_ok = if !mem_gated {
+                        true
+                    } else if st.running_heavy == 0 && st.running_lake == 0 {
+                        true
+                    } else {
+                        // 이번 틱에 이미 투입된 lake 는 avail_left 에서 몫을 뺐으므로, 이전부터 실행 중이던 pre_running_lake 만 동반 가중에 반영한다 (#630).
+                        match avail_left {
+                            Some(avail) => avail >= dag_mem_req(t.lake, pre_running_lake, dag_mem_cap),
+                            None => true,
+                        }
+                    };
                     if deps_ok && slot_ok && mem_ok {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
-                            let reserve = if t.lake { LAKE_CO_MEM_BYTES } else { HEAVY_TASK_MEM_BYTES };
-                            avail_left = avail_left.map(|a| a.saturating_sub(reserve));
                         }
                         if t.lake {
                             st.running_lake += 1;
+                        }
+                        if mem_gated {
+                            let reserve = dag_mem_req(t.lake, 0, dag_mem_cap);
+                            avail_left = avail_left.map(|a| a.saturating_sub(reserve));
                         }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
@@ -4676,7 +4706,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: shard_task_names,
                     heavy: false,
                     lake: false,
-                    run: Box::new(move |_| match merge_ordin_summaries(&doc_out_m, &snames_m) {
+                    run: Box::new(move |_| match merge_shard_summaries(&doc_out_m, &snames_m, false) {
                         Ok(()) => 0,
                         Err(msg) => {
                             eprintln!("klaw-build full: {kind_m}_merge 실패: {msg}");
@@ -5800,14 +5830,19 @@ mod tests {
         let merged = read_json(&mdir.join("summary.json")).unwrap();
         assert_eq!(merged["laws"], 8);
 
-        // 자치법규(ordin) 샤드도 context_laws 가 기록된 경우 비샤드와 동일한 laws 합계(자치법규 합집합 + 문맥 법령)를 유지해야 함
+        // 자치법규(ordin) 샤드는 타 샤드 자치법규를 --context로 받으므로(p00: O3+법령6=ctx 7, p01: O1·O2+법령6=ctx 8)
+        // 병합 시 이중 계상 없이 비샤드와 동일한 laws(9)·context_laws(6)를 복원해야 함 (#670)
         let odir = dir.join("ordin_merge");
-        for (sh, ords) in [("p00", json!({"O1": 4, "O2": 2})), ("p01", json!({"O3": 5}))] {
+        for (sh, ords, peer_cnt) in [
+            ("p00", json!({"O1": 4, "O2": 2}), 1usize),
+            ("p01", json!({"O3": 5}), 2usize),
+        ] {
             fs::create_dir_all(odir.join(sh)).unwrap();
             let n_ords = ords.as_object().unwrap().len();
+            let ctx = 6 + peer_cnt;
             fs::write(
                 odir.join(sh).join("summary.json"),
-                json!({"laws": n_ords + 6, "context_laws": 6, "law_articles": ords}).to_string(),
+                json!({"laws": n_ords + ctx, "context_laws": ctx, "law_articles": ords}).to_string(),
             )
             .unwrap();
         }
@@ -6061,6 +6096,88 @@ mod tests {
         assert_eq!(rc2, 0);
         assert_eq!(steps2.len(), 2);
         assert_eq!(*overlap.lock().unwrap(), 2);
+
+        // 3) #630: heavy=false, lake=true 태스크도 메모리 백프레셔를 우회하지 못한다.
+        assert!(!dag_mem_allows_more_heavy(0, 1, false, Some(10 * G), Some(44 * G)));
+        let active3 = Arc::new(Mutex::new(0usize));
+        let max3 = Arc::new(Mutex::new(0usize));
+        let mk_task = |name: &str, heavy: bool, lake: bool| {
+            let a = Arc::clone(&active3);
+            let m = Arc::clone(&max3);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy,
+                lake,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps3, rc3) = run_dag_with(
+            vec![mk_task("lake_only", false, true), mk_task("h_only", true, false)],
+            6,
+            2,
+            || Some(4 * G),
+            || Some(44 * G),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        );
+        assert_eq!(rc3, 0);
+        assert_eq!(steps3.len(), 2);
+        assert_eq!(*max3.lock().unwrap(), 1, "lake(heavy=false) 와 heavy 는 4 GiB 에서 동시 실행되면 안 됨");
+
+        // 4) #630: 소형 cgroup(10 GiB, 가용 10 GiB)에서는 cap/2=5 GiB 기준으로 heavy 2개가 동시 진입할 수 있고,
+        //    20 GiB 가용에서 [lake, heavy] 순서도 [heavy, lake] 와 동일하게 동시 진입한다.
+        let run_pair_overlap = |tasks: Vec<(bool, bool)>, avail_v: u64, cap_v: Option<u64>| -> usize {
+            let act = Arc::new(Mutex::new(0usize));
+            let max = Arc::new(Mutex::new(0usize));
+            let mut dag_tasks = Vec::new();
+            for (i, (heavy, lake)) in tasks.into_iter().enumerate() {
+                let a = Arc::clone(&act);
+                let m = Arc::clone(&max);
+                dag_tasks.push(DagTask {
+                    name: format!("p{i}"),
+                    deps: vec![],
+                    heavy,
+                    lake,
+                    run: Box::new(move |_| {
+                        {
+                            let mut g = a.lock().unwrap();
+                            *g += 1;
+                            let mut mg = m.lock().unwrap();
+                            *mg = (*mg).max(*g);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        *a.lock().unwrap() -= 1;
+                        0
+                    }),
+                });
+            }
+            let (_s, rc) = run_dag_with(
+                dag_tasks,
+                4,
+                2,
+                move || Some(avail_v),
+                move || cap_v,
+                std::time::Duration::from_millis(10),
+                |_| {},
+            );
+            assert_eq!(rc, 0);
+            let out = *max.lock().unwrap();
+            out
+        };
+        assert_eq!(run_pair_overlap(vec![(true, false), (true, false)], 10 * G, Some(10 * G)), 2);
+        assert_eq!(run_pair_overlap(vec![(true, true), (true, false)], 20 * G, None), 2);
+        assert_eq!(run_pair_overlap(vec![(true, false), (true, true)], 20 * G, None), 2);
     }
 
     #[test]

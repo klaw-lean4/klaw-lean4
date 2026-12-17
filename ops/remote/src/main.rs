@@ -2,7 +2,7 @@
 
 use klaw_remote::cas::{pack_result_dir, verify_archive_bytes};
 use klaw_remote::coordinator::{Coordinator, DEFAULT_LEASE_TTL, DEFAULT_OFFLINE_SEC};
-use klaw_remote::pinning::{snapshot_manifest, sync_snapshot, toolchain_hash};
+use klaw_remote::pinning::{snapshot_manifest, sync_snapshot, toolchain_hash_checked};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -21,8 +21,16 @@ fn main() -> ExitCode {
         },
         Some("toolchain") => {
             let root = args.get(1).map(|s| Path::new(s.as_str()));
-            println!("{}", toolchain_hash(root));
-            ExitCode::SUCCESS
+            match toolchain_hash_checked(root) {
+                Ok(h) => {
+                    println!("{h}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some("sync") if args.len() == 3 => {
             let (ok, sh, dh) = sync_snapshot(Path::new(&args[1]), Path::new(&args[2]), true);

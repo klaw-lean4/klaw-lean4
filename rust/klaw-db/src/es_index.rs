@@ -70,17 +70,45 @@ pub fn make_doc_id(mst: &str, part: &str, jo: i64, jo_br: i64, ord_idx: i64) -> 
     format!("{mst}:{part}:{jo}:{jo_br}:{ord_idx}")
 }
 
+/// 항·호·목 본문이 삭제 표시만 남긴 것인지 판별한다 (#637).
+/// klaw-xml 의 deleted 판정에 호·목 번호 접두어(`2.`, `가.`, `제2호`)를 허용한다.
+fn is_deleted_component_text(text: &str) -> bool {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:제\s*\d+\s*(?:조|항|호|목)(?:\s*의\s*\d+)?\s*)?(?:[①-⑳]\s*)?(?:\d+(?:\s*의\s*\d+)?\s*\.\s*|[가-힣]\s*\.\s*|제\s*\d+\s*호\s*)?삭제\s*(?:<|〈|\[|$)",
+        )
+        .unwrap()
+    });
+    rx.is_match(text.trim())
+}
+
+fn value_is_deleted(v: &Value) -> bool {
+    v.get("deleted").and_then(Value::as_bool).unwrap_or(false)
+        || is_deleted_component_text(v.get("text").and_then(Value::as_str).unwrap_or(""))
+}
+
 pub fn extract_paras_and_items(body: &Value) -> (Vec<i64>, Vec<String>) {
     let mut paras = Vec::new();
     let mut items = Vec::new();
+    // 삭제된 조문은 속한 항·호·목도 살아 있는 것으로 색인하지 않는다.
+    if body.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+        return (paras, items);
+    }
     if let Some(arr) = body.get("paras").and_then(Value::as_array) {
         for p in arr {
+            if value_is_deleted(p) {
+                continue;
+            }
             let pno = p.get("no").and_then(Value::as_i64).unwrap_or(0);
             if pno > 0 {
                 paras.push(pno);
             }
             if let Some(its) = p.get("items").and_then(Value::as_array) {
                 for it in its {
+                    if value_is_deleted(it) {
+                        continue;
+                    }
                     let code = it.get("no").and_then(Value::as_i64).unwrap_or(0);
                     let (in_n, in_b) = (code / 1000, code % 1000);
                     let i_str = if in_b != 0 {
@@ -96,6 +124,9 @@ pub fn extract_paras_and_items(body: &Value) -> (Vec<i64>, Vec<String>) {
                     items.push(path.clone());
                     if let Some(subs) = it.get("subs").and_then(Value::as_array) {
                         for sub in subs {
+                            if value_is_deleted(sub) {
+                                continue;
+                            }
                             let sno = sub.get("no").and_then(Value::as_i64).unwrap_or(0);
                             if sno <= 0 {
                                 continue;
@@ -287,12 +318,22 @@ impl EsClient {
     pub fn delete_by_mst(&self, index: &str, mst: &str) -> Result<usize> {
         let (code, res) = self.request(
             Method::POST,
-            &format!("/{index}/_delete_by_query"),
+            &format!("/{index}/_delete_by_query?conflicts=proceed"),
             Some(json!({"query": {"term": {"mst": mst}}}).to_string()),
             "application/json",
         )?;
-        if code != 200 {
-            bail!("delete_by_query 실패 ({mst}, HTTP {code}): {res}");
+        let has_failures = res
+            .get("failures")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty());
+        // conflicts=proceed 로 보냈으므로 버전 충돌 문서는 실패 목록이 아니라 version_conflicts 로 온다.
+        // 이를 보지 않으면 문서가 남은 채로 last_seq 만 전진해 유령 문서가 된다 (#620).
+        let version_conflicts = res.get("version_conflicts").and_then(Value::as_u64).unwrap_or(0);
+        let timed_out = res.get("timed_out").and_then(Value::as_bool).unwrap_or(false);
+        if code != 200 || has_failures || version_conflicts > 0 || timed_out {
+            bail!(
+                "delete_by_query 실패 ({mst}, HTTP {code}, version_conflicts {version_conflicts}, timed_out {timed_out}): {res}"
+            );
         }
         Ok(res.get("deleted").and_then(Value::as_u64).unwrap_or(0) as usize)
     }
@@ -314,6 +355,9 @@ impl EsClient {
     }
 
     pub fn switch_alias(&self, alias: &str, new_index: &str, drop_old: bool) -> Result<Value> {
+        // 색인·별칭 이름 하나만 받는다. 목록·와일드카드가 들어오면 엉뚱한 색인을 지울 수 있다 (#620).
+        crate::es_sync::check_index_name("--alias", alias)?;
+        crate::es_sync::check_index_name("--index", new_index)?;
         let old_targets: Vec<String> = self
             .get_alias_targets(alias)?
             .into_iter()
@@ -335,7 +379,7 @@ impl EsClient {
         }
         if drop_old {
             for old in &old_targets {
-                let _ = self.request(Method::DELETE, &format!("/{old}"), None, "application/json");
+                self.delete_index(old)?;
             }
         }
         Ok(json!({"alias": alias, "removed": old_targets, "added": new_index, "response": res}))
@@ -443,5 +487,76 @@ mod tests {
         assert_eq!(id, "law:1:본칙:1:2:0");
         assert_eq!(doc["jo_label"], "제1조의2");
         assert_eq!(doc["items"], json!(["1.2의1", "1.2의1.가"]));
+    }
+
+    #[test]
+    fn deleted_paras_items_and_subs_are_not_indexed() {
+        let body = json!({
+            "code": 1000,
+            "title": "목적",
+            "text": "제1조(목적) 본문",
+            "deleted": false,
+            "paras": [
+                {
+                    "no": 1, "text": "① 살아있는 항", "deleted": false,
+                    "items": [
+                        {
+                            "no": 1000, "text": "1. 살아있는 호",
+                            "subs": [
+                                {"no": 1, "text": "가. 살아있는 목"},
+                                {"no": 2, "text": "나. 삭제 <2020. 1. 1.>"}
+                            ]
+                        },
+                        {
+                            "no": 2000, "text": "2. 삭제 <2020. 1. 1.>",
+                            "subs": [{"no": 1, "text": "가. 삭제된 호에 딸린 목"}]
+                        }
+                    ]
+                },
+                {
+                    "no": 2, "text": "② 삭제 <2020. 1. 1.>", "deleted": true,
+                    "items": [
+                        {
+                            "no": 1000, "text": "1. 삭제된 항의 호",
+                            "subs": [{"no": 1, "text": "가. 삭제된 항의 목"}]
+                        }
+                    ]
+                },
+                {"no": 3, "text": "③ 살아있는 항", "deleted": false, "items": []}
+            ]
+        });
+        let row = json!({
+            "mst": "law:1", "law_id": "law:001", "kind": "law", "level": "법률",
+            "law_name": "민법", "part": "본칙", "jo": 1, "jo_br": 0, "ord": 0,
+            "effective": "2025-01-01", "valid": "[2025-01-01,)",
+            "title": "목적", "text": "본문", "body": body
+        });
+        let (_id, doc) = article_row_to_es_doc(&row, 1).unwrap();
+        assert_eq!(doc["paras"], json!([1, 3]), "삭제된 항은 paras에 들어가면 안 됨");
+        assert_eq!(
+            doc["items"],
+            json!(["1.1", "1.1.가"]),
+            "삭제된 호·목은 items에 들어가면 안 됨"
+        );
+    }
+
+    #[test]
+    fn deleted_article_does_not_index_paras_or_items() {
+        let body = json!({
+            "code": 1000, "title": "", "text": "제5조 삭제", "deleted": true,
+            "paras": [
+                {"no": 1, "text": "① 남아 있는 것처럼 보이는 항", "deleted": false,
+                 "items": [{"no": 1000, "text": "1. 호", "subs": []}]}
+            ]
+        });
+        let row = json!({
+            "mst": "law:1", "law_id": "law:001", "kind": "law", "level": "법률",
+            "law_name": "민법", "part": "본칙", "jo": 5, "jo_br": 0, "ord": 0,
+            "effective": "2025-01-01", "valid": "[2025-01-01,)",
+            "title": "", "text": "제5조 삭제", "body": body
+        });
+        let (_id, doc) = article_row_to_es_doc(&row, 1).unwrap();
+        assert_eq!(doc["paras"], json!([]));
+        assert_eq!(doc["items"], json!([]));
     }
 }

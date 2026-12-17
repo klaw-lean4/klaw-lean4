@@ -539,7 +539,7 @@ fn rx() -> &'static Rx {
             r"|\(구\)\s*[「｢]?\s*[가-힣]",
             r"|구\s+[가-힣0-9ㆍ·]{1,25}(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|조례|규칙|규정|헌법)(?:\s*(?:시행령|시행규칙))?(?:\s*(?:제\s*\d+\s*조|\()|[의에을를은는이가와과,.]|$)",
             r"|구\s+[가-힣0-9ㆍ·\s]{1,40}?(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|조례|규칙|규정|헌법)\s*(?:제\s*\d+\s*조|\()",
-            r"|구\s*법(?:\s*제\s*\d+\s*조|[의에을은이과,.()\s]|$)",
+            r"|구\s*(?:시행령|시행규칙|법률|법|조례|규칙|규정|헌법)(?:\s*제\s*\d+\s*조|[의에을를은는이가와과,.()\s]|$)",
             r")|(?:개정|폐지|제정)(?:되기\s*(?:이\s*)?전|\s*전(?:의|\s))|전의\s*것|종전의?\s",
         ))
         .unwrap(),
@@ -1221,24 +1221,45 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     Some(law)
 }
 
+fn is_trty_section_heading_line(trimmed: &str) -> bool {
+    static BRACKET_RX: OnceLock<Regex> = OnceLock::new();
+    static KO_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    static EN_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return false;
+    }
+    let br = BRACKET_RX.get_or_init(|| {
+        Regex::new(r"^\[(?:부속서|의정서|부록|별첨|부칙)(?:[^\]]{0,40})\]$").unwrap()
+    });
+    if br.is_match(trimmed) {
+        return true;
+    }
+    // 문장 종결(다./한다./함.)로 끝나는 본문 줄은 부속서/별첨 표제가 아니다 (#631).
+    if trimmed.ends_with("다.") || trimmed.ends_with("함.") {
+        return false;
+    }
+    let ko = KO_HEAD_RX.get_or_init(|| {
+        Regex::new(
+            r"^(?:부속서|의정서|부록|별첨|부칙)(?:\s+(?:제\s*\d+\s*호|[0-9]+(?:[-.][0-9]+)?|[IVXivx]{1,6}|[A-Za-z]|[가-하])|\s*[0-9]+(?:[-.][0-9]+)?)?(?:\s*[:\-–—]\s*[^\n]{1,60})?$",
+        )
+        .unwrap()
+    });
+    if ko.is_match(trimmed) {
+        return true;
+    }
+    let en = EN_HEAD_RX.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:ANNEX|PROTOCOL|APPENDIX)(?:\s+(?:NO\.?\s*)?(?:[0-9]+(?:[-.][0-9]+)?|[IVX]{1,6}|[A-Z]))?(?:\s*[:\-–—]\s*[^\n]{1,60})?$",
+        )
+        .unwrap()
+    });
+    en.is_match(trimmed)
+}
+
 fn find_trty_section_marker(gap: &str) -> Option<usize> {
     let mut offset = 0usize;
     for line in gap.split('\n') {
-        let trimmed = line.trim();
-        let is_marker = trimmed.starts_with("[부속서")
-            || trimmed.starts_with("[의정서")
-            || trimmed.starts_with("[부록")
-            || trimmed.starts_with("[별첨")
-            || trimmed.starts_with("[부칙")
-            || trimmed.starts_with("부속서")
-            || trimmed.starts_with("의정서")
-            || trimmed.starts_with("부록")
-            || trimmed.starts_with("별첨")
-            || trimmed.starts_with("부칙")
-            || trimmed.to_ascii_uppercase().starts_with("ANNEX")
-            || trimmed.to_ascii_uppercase().starts_with("PROTOCOL")
-            || trimmed.to_ascii_uppercase().starts_with("APPENDIX");
-        if is_marker {
+        if is_trty_section_heading_line(line.trim()) {
             return Some(offset);
         }
         offset += line.len() + 1;
@@ -2769,6 +2790,17 @@ mod tests {
         assert_eq!(arts.len(), 5, "본칙 3조 + 부속서 2조 = 5조여야 함 (#543)");
         assert!(!arts[2].text.contains("부속서의 목적"), "부속서 조문이 본칙 제3조에 병합되면 안 됨");
         assert_ne!(arts[3].code, arts[0].code, "부속서 제1조 code 는 본칙 제1조와 충돌하면 안 됨");
+
+        // #631: 조문 본문 줄이 '별첨에…'/'부속서의…'/'Annex to…'로 시작해도 섹션 마커로 오인해 본문을 자르거나 코드를 밀지 않아야 함
+        let prose_body = "[본문]\n제1조 범위\n당사국은 다음을 적용한다.\n별첨에 규정된 바에 따라 이행한다.\n제2조 절차\n부속서의 규정은 본문에 따른다.\nANNEX to this Agreement shall apply.\n제3조 효력\n효력을 가진다.\n[/본문]";
+        let (parts, pcontig) = parse_trty_articles(prose_body);
+        assert!(pcontig);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].code, Int::Small(1000));
+        assert_eq!(parts[1].code, Int::Small(2000));
+        assert_eq!(parts[2].code, Int::Small(3000));
+        assert!(parts[0].text.contains("별첨에 규정된 바에 따라"));
+        assert!(parts[1].text.contains("부속서의 규정은 본문에 따른다"));
     }
 
     #[test]
@@ -2798,11 +2830,17 @@ mod tests {
         assert!(!r.is_match("구분하여 관리한다."));
         assert!(!r.is_match("구청장이 허가한다."));
         assert!(!r.is_match("구성원은 의결에 참여한다."));
-        // 실제 구법 표기는 계속 탐지
+        // 실제 구법 표기는 계속 탐지 (붙여 쓴 구시행령·구시행규칙·구조례·구규칙 포함, #631)
         assert!(r.is_match("구 「건축법」 제3조"));
         assert!(r.is_match("구 건축법 제3조"));
         assert!(r.is_match("구(舊) 소득세법 시행령"));
         assert!(r.is_match("개정 전의 법률"));
+        assert!(r.is_match("구시행령 제3조"));
+        assert!(r.is_match("구시행규칙 제5조"));
+        assert!(r.is_match("구조례 제4조"));
+        assert!(r.is_match("구규칙에 따라"));
+        assert!(!r.is_match("구조물 안전 기준"));
+        assert!(!r.is_match("자치구 조례 제3조"));
     }
 
     #[test]

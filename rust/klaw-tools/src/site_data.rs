@@ -3,13 +3,14 @@
 //! - `klaw-tools site-data [--root DIR] [--commit SHA] [--check]`
 
 use regex::{Captures, Regex};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const REPO_URL: &str = "https://github.com/klaw-lean4/klaw-lean4";
+const RAW_BASE_URL: &str = "https://raw.githubusercontent.com/klaw-lean4/klaw-lean4/main";
 
 fn parse_num(cell: &str) -> Option<u64> {
     let re = Regex::new(r"^\s*([\d,]+)").unwrap();
@@ -60,10 +61,12 @@ fn parse_table(lines: &[&str]) -> Result<(Vec<String>, Vec<Vec<String>>), String
     Ok((header, body))
 }
 
-fn rel_to_github(md: &str) -> String {
-    let re = Regex::new(r"\]\(([^)\s]+)\)").unwrap();
+fn rel_to_github(md: &str, root: Option<&Path>) -> String {
+    let re = Regex::new(r#"(!?\[[^\]]*\])\(([^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'))?)\)"#).unwrap();
     re.replace_all(md, |caps: &Captures| {
-        let target = &caps[1];
+        let prefix = &caps[1];
+        let target = &caps[2];
+        let title = &caps[3];
         if target.starts_with("http://")
             || target.starts_with("https://")
             || target.starts_with("mailto:")
@@ -72,7 +75,15 @@ fn rel_to_github(md: &str) -> String {
             caps[0].to_string()
         } else {
             let trimmed = target.trim_start_matches("./");
-            format!("]({REPO_URL}/blob/main/{trimmed})")
+            if prefix.starts_with('!') {
+                format!("{prefix}({RAW_BASE_URL}/{trimmed}{title})")
+            } else {
+                let rel_no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+                let is_dir = trimmed.ends_with('/')
+                    || root.is_some_and(|r| !rel_no_frag.is_empty() && r.join(rel_no_frag).is_dir());
+                let kind = if is_dir { "tree" } else { "blob" };
+                format!("{prefix}({REPO_URL}/{kind}/main/{trimmed}{title})")
+            }
         }
     })
     .into_owned()
@@ -148,14 +159,66 @@ fn parse_corpus(readme: &str) -> Result<CorpusData, String> {
     })
 }
 
-fn transform_changelog(text: &str) -> String {
-    let body = match text.find("\n## ") {
-        Some(idx) => &text[idx + 1..],
-        None => text,
-    };
-    let re = Regex::new(r"(?m)^(#{2,5}) ").unwrap();
-    let shifted = re.replace_all(body, "#$1 ");
-    rel_to_github(&shifted)
+fn fence_delim(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count >= 3 {
+        Some((ch, count))
+    } else {
+        None
+    }
+}
+
+fn transform_changelog(text: &str, root: Option<&Path>) -> String {
+    let heading_re = Regex::new(r"^(#{2,5}) ").unwrap();
+    // 코드블록 외부의 첫 `## ` 절부터 추출한다.
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut start_idx = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((fch, fcnt)) = in_fence {
+            if let Some((ch, cnt)) = fence_delim(line) {
+                if ch == fch && cnt >= fcnt && line.trim().chars().all(|c| c == ch) {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(d) = fence_delim(line) {
+            in_fence = Some(d);
+            continue;
+        }
+        if line.starts_with("## ") {
+            start_idx = i;
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len().saturating_sub(start_idx));
+    let mut fence: Option<(char, usize)> = None;
+    for line in &lines[start_idx..] {
+        if let Some((fch, fcnt)) = fence {
+            if let Some((ch, cnt)) = fence_delim(line) {
+                if ch == fch && cnt >= fcnt && line.trim().chars().all(|c| c == ch) {
+                    fence = None;
+                }
+            }
+            out.push((*line).to_string());
+            continue;
+        }
+        if let Some(d) = fence_delim(line) {
+            fence = Some(d);
+            out.push((*line).to_string());
+            continue;
+        }
+        let shifted = heading_re.replace(line, "#$1 ");
+        out.push(rel_to_github(&shifted, root));
+    }
+    out.join("\n")
 }
 
 fn head_commit(root: &Path) -> String {
@@ -217,23 +280,36 @@ pub fn run(args: &[String]) -> i32 {
     };
     let bd_re = Regex::new(r"<!-- AUTO_BUILD_DATE -->(.*?)<!-- /AUTO_BUILD_DATE -->").unwrap();
     let check_date = bd_re.captures(&readme).map(|c| c[1].trim().to_string());
-    let version = fs::read_to_string(root.join("VERSION"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let version = match fs::read_to_string(root.join("VERSION")) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => {
+            eprintln!("VERSION 파일이 비어 있습니다");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("VERSION 읽기 실패: {e}");
+            return 1;
+        }
+    };
     let commit_sha = if commit.is_empty() {
         head_commit(&root)
     } else {
         commit
     };
+    if commit_sha.trim().is_empty() {
+        eprintln!("커밋 SHA 를 확인할 수 없습니다 (--commit 지정 또는 git 저장소 필요)");
+        return 1;
+    }
 
     let mut totals_map = serde_json::Map::new();
     let mut totals_fmt = serde_json::Map::new();
     for (k, v) in corpus.totals {
-        totals_map.insert(k.into(), match v { Some(n) => json!(n), None => Value::Null });
-        totals_fmt.insert(
-            k.into(),
-            json!(v.map(fmt_commas).unwrap_or_else(|| "?".into())),
-        );
+        let Some(n) = v else {
+            eprintln!("README.md AUTO_CORPUS_REPORT 표에 필수 집계 열이 없습니다: {k}");
+            return 1;
+        };
+        totals_map.insert(k.into(), json!(n));
+        totals_fmt.insert(k.into(), json!(fmt_commas(n)));
     }
     let meta = json!({
         "version": version,
@@ -252,49 +328,60 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let log = transform_changelog(&changelog_src);
+    let log = transform_changelog(&changelog_src, Some(&root));
+    let corpus_json = json!({
+        "header": corpus.header,
+        "rows": corpus.rows,
+        "note": corpus.note,
+    });
 
-    if check_only {
-        println!("{}", serde_json::to_string_pretty(&meta).unwrap());
-        return 0;
-    }
+    let meta_str = serde_json::to_string_pretty(&meta).unwrap();
+    let corpus_str = serde_json::to_string_pretty(&corpus_json).unwrap();
+    let note_str = wrap_raw(&corpus.note);
+    let log_str = wrap_raw(&log);
 
     let site = root.join("site");
     let data = site.join("_data/generated");
     let inc = site.join("_includes/generated");
     let img = site.join("assets/img");
+
+    let expected_files = [
+        (data.join("meta.json"), meta_str.as_str()),
+        (data.join("corpus.json"), corpus_str.as_str()),
+        (inc.join("corpus-note.md"), note_str.as_str()),
+        (inc.join("changelog.md"), log_str.as_str()),
+    ];
+
+    if check_only {
+        let mut mismatches = Vec::new();
+        for (path, expected) in &expected_files {
+            match fs::read_to_string(path) {
+                Ok(actual) if actual == *expected => {}
+                Ok(_) => mismatches.push(format!("불일치: {}", path.display())),
+                Err(e) => mismatches.push(format!("누락/읽기 실패 ({}): {e}", path.display())),
+            }
+        }
+        if !mismatches.is_empty() {
+            for m in &mismatches {
+                eprintln!("site-data --check 실패: {m}");
+            }
+            return 1;
+        }
+        println!("{meta_str}");
+        return 0;
+    }
+
     for d in [&data, &inc, &img] {
         if let Err(e) = fs::create_dir_all(d) {
             eprintln!("디렉터리 생성 실패 ({}): {e}", d.display());
             return 1;
         }
     }
-    let corpus_json = json!({
-        "header": corpus.header,
-        "rows": corpus.rows,
-        "note": corpus.note,
-    });
-    if let Err(e) = fs::write(
-        data.join("meta.json"),
-        serde_json::to_string_pretty(&meta).unwrap(),
-    ) {
-        eprintln!("meta.json 쓰기 실패: {e}");
-        return 1;
-    }
-    if let Err(e) = fs::write(
-        data.join("corpus.json"),
-        serde_json::to_string_pretty(&corpus_json).unwrap(),
-    ) {
-        eprintln!("corpus.json 쓰기 실패: {e}");
-        return 1;
-    }
-    if let Err(e) = fs::write(inc.join("corpus-note.md"), wrap_raw(&corpus.note)) {
-        eprintln!("corpus-note.md 쓰기 실패: {e}");
-        return 1;
-    }
-    if let Err(e) = fs::write(inc.join("changelog.md"), wrap_raw(&log)) {
-        eprintln!("changelog.md 쓰기 실패: {e}");
-        return 1;
+    for (path, content) in &expected_files {
+        if let Err(e) = fs::write(path, content) {
+            eprintln!("{} 쓰기 실패: {e}", path.display());
+            return 1;
+        }
     }
     for svg in ["logo.svg", "banner-light.svg", "banner-dark.svg"] {
         let src = root.join("assets").join(svg);
@@ -323,8 +410,67 @@ mod tests {
     fn fmt_commas_and_rel_links() {
         assert_eq!(fmt_commas(1234567), "1,234,567");
         assert_eq!(
-            rel_to_github("보기 [문서](docs/RIGOR.md) 및 [외부](https://example.com)"),
-            format!("보기 [문서]({REPO_URL}/blob/main/docs/RIGOR.md) 및 [외부](https://example.com)")
+            rel_to_github(
+                "보기 [문서](docs/RIGOR.md), [커널](lean/), ![배너](assets/banner-light.svg), [외부](https://example.com)",
+                None,
+            ),
+            format!(
+                "보기 [문서]({REPO_URL}/blob/main/docs/RIGOR.md), [커널]({REPO_URL}/tree/main/lean/), ![배너]({RAW_BASE_URL}/assets/banner-light.svg), [외부](https://example.com)"
+            )
         );
+    }
+
+    #[test]
+    fn transform_changelog_preserves_fenced_code_comments() {
+        let md = "# Changelog\n\n## [1.0.0] - 2026-01-01\n\n```sh\n## keep this comment\n```\n\n### 변경\n- [커널](lean/) ![로고](assets/logo.svg)\n";
+        let out = transform_changelog(md, None);
+        assert!(out.contains("### [1.0.0] - 2026-01-01"), "{out}");
+        assert!(out.contains("\n## keep this comment\n"), "{out}");
+        assert!(out.contains("#### 변경"), "{out}");
+        assert!(out.contains(&format!("({REPO_URL}/tree/main/lean/)")), "{out}");
+        assert!(out.contains(&format!("({RAW_BASE_URL}/assets/logo.svg)")), "{out}");
+    }
+
+    #[test]
+    fn check_mode_verifies_generated_files_and_required_meta() {
+        let dir = std::env::temp_dir().join(format!("klaw_site_data_659_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let readme = "\
+<!-- AUTO_BUILD_DATE -->2026-12-16<!-- /AUTO_BUILD_DATE -->
+<!-- AUTO_CORPUS_REPORT_START -->
+입력 스냅샷: **2026-12-14** · 코퍼스 재분석 완료: **2026-12-16**
+
+| 구분 | 법령 | 유효 인용 | 원문 왕복 | IR 파싱 | Lean 감사 |
+|---|---:|---:|---:|---:|---:|
+| 법률 | 10 | 20 | 30 | 40 | 50 |
+<!-- AUTO_CORPUS_REPORT_END -->
+";
+        fs::write(dir.join("README.md"), readme).unwrap();
+        fs::write(dir.join("CHANGELOG.md"), "# Changelog\n\n## [1.0.0]\n- ok\n").unwrap();
+        let root_s = dir.to_string_lossy().into_owned();
+
+        // VERSION 없으면 실패해야 한다.
+        assert_eq!(run(&["--root".into(), root_s.clone(), "--commit".into(), "abc1234".into(), "--check".into()]), 1);
+
+        fs::write(dir.join("VERSION"), "1.0.0\n").unwrap();
+        // commit 없으면 (비 git 디렉터리) 실패해야 한다.
+        assert_eq!(run(&["--root".into(), root_s.clone(), "--check".into()]), 1);
+        // 산출물이 디스크에 없으면 --check 실패해야 한다.
+        assert_eq!(run(&["--root".into(), root_s.clone(), "--commit".into(), "abc1234".into(), "--check".into()]), 1);
+
+        // 생성 후 --check 통과
+        assert_eq!(run(&["--root".into(), root_s.clone(), "--commit".into(), "abc1234".into()]), 0);
+        assert_eq!(run(&["--root".into(), root_s.clone(), "--commit".into(), "abc1234".into(), "--check".into()]), 0);
+
+        // 산출물 변조 시 --check 실패
+        fs::write(dir.join("site/_data/generated/meta.json"), "{}\n").unwrap();
+        assert_eq!(run(&["--root".into(), root_s.clone(), "--commit".into(), "abc1234".into(), "--check".into()]), 1);
+
+        // 필수 표 열 누락 시 실패
+        fs::write(dir.join("README.md"), readme.replace("Lean 감사", "기타")).unwrap();
+        assert_eq!(run(&["--root".into(), root_s, "--commit".into(), "abc1234".into()]), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

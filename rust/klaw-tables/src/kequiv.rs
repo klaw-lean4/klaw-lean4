@@ -81,9 +81,7 @@ fn candidates(national: &[Row], local: &[Row], s: &BigInt) -> Vec<BigInt> {
     }
     for r in national {
         for v in [Some(&r.rg.lo), r.rg.hi.as_ref()].into_iter().flatten() {
-            if v.mod_floor(s).is_zero() {
-                points.insert(v.div_floor(s));
-            }
+            points.insert(v.div_floor(s));
         }
     }
     let mut out = BTreeSet::new();
@@ -257,4 +255,59 @@ pub fn emit(results: &[Result1], tables: &[Table], out: &Path) -> Vec<String> {
     let keep: HashSet<String> = mods.iter().map(|m| format!("{}.lean", m.rsplit('.').next().unwrap())).collect();
     prune_stale_lean(&out.join("lean/KLawC/Equivs"), &keep);
     mods
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ktax::{Range, Row};
+
+    fn mk_row(lo: i64, hi: Option<i64>, base: i64, thr: i64, num: i64, den: i64) -> Row {
+        Row {
+            orig_row: 0,
+            rg: Range {
+                lo: BigInt::from(lo),
+                hi: hi.map(BigInt::from),
+                lo_kind: (if lo == 0 { "start" } else { "초과" }).to_string(),
+                hi_kind: (if hi.is_some() { "이하" } else { "open" }).to_string(),
+            },
+            lo_in: lo == 0,
+            hi_in: hi.is_some(),
+            base: BigInt::from(base),
+            thr: BigInt::from(thr),
+            num: BigInt::from(num),
+            den: BigInt::from(den),
+            item: None,
+            range_text: String::new(),
+            formula_text: String::new(),
+            rate: None,
+        }
+    }
+
+    #[test]
+    fn candidates_include_non_multiple_scaled_boundaries() {
+        // 국세 경계 75는 s=10의 배수가 아니지만 x=7, 8 근처에서 반례를 탐지해야 한다.
+        let nat = vec![
+            mk_row(0, Some(75), 0, 0, 10, 100),
+            mk_row(75, None, 75, 75, 20, 100),
+        ];
+        let loc = vec![
+            mk_row(0, Some(10), 0, 0, 1, 100),
+            mk_row(10, None, 10, 10, 2, 100),
+        ];
+        let s = BigInt::from(10);
+        let cands = candidates(&nat, &loc, &s);
+        assert!(cands.contains(&BigInt::from(7)));
+        assert!(cands.contains(&BigInt::from(8)));
+        let ten = q_int(BigInt::from(10));
+        let found_cx = cands.iter().any(|x| {
+            let nx = &s * x;
+            match (table_value(&nat, &nx), table_value(&loc, x)) {
+                (Some(a), Some(b)) => a != &ten * b,
+                (None, None) => false,
+                _ => true,
+            }
+        });
+        assert!(found_cx, "비배수 경계 구간 불일치 반례를 찾아야 함");
+    }
 }

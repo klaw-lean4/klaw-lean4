@@ -122,17 +122,18 @@ fn num(q: Frac, unit: &'static str) -> E {
 /// exprs 의 한 칸: (트리 또는 None, 이유 또는 None)
 pub type Parsed = (Option<E>, Option<String>);
 
-pub const RATE_TOK: &str = r"\d[\d,]*\s*[천만]?\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
+pub const RATE_TOK: &str = r"(?:\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
 fn num_tok() -> String {
     format!(r"(?:{}|{}\s*원|\d+(?:\.\d+)?(?![\d,.]))", RATE_TOK, NUMK)
 }
 
-re!(split_rx, r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}])\s*-\s*(?=[A-Za-z(\[{])|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)");
+re!(split_rx, r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)");
 re!(eref, r"⟦E(\d+)⟧");
+re!(eref_end, r"⟦E(\d+)⟧$");
 // tokens 는 NUM_TOK 를 fullmatch 로만 쓴다. 끝의 `(?![\d,.])` 는 문자열 끝에서 늘 참이므로 떼어 regex 크레이트(선형)로 돌린다
 // (NUMK 의 겹친 반복이 fancy-regex 역추적에서 지수 시간이 들지 않게)
 re!(num_tok_rx, num_tok().replace(r"(?![\d,.])", ""));
-re!(rate_full, r"(\d[\d,]*[천만]?)분의(\d+(?:\.\d+)?)");
+re!(rate_full, r"(\d[\d,]*[십백천만]?|[십백천만])분의(\d+(?:\.\d+)?)");
 re!(pct_full, r"(\d+(?:\.\d+)?)(?:퍼센트|%|％)");
 re!(won_full, r"(.+)원");
 re!(eq_sign, r"[=＝]");
@@ -144,7 +145,7 @@ re!(unwrap1, r"(?<=[가-힣])│\s*│(?=[가-힣])");
 re!(unwrap2, r"\s*│\s*│\s*");
 re!(arith_sent, r"(?:한다|말한다|본다|같다|이다)\s*$");
 re!(arith_op, r"[＋+×÷Ｘ]");
-re!(arith_minus, r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)");
+re!(arith_minus, r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)|(?<=[가-힣)\]}）⟧])-(?=[가-힣0-9(\[{（⟦])|(?<=[A-Za-z)\]}）⟧])-(?=[A-Za-z(\[{（⟦])");
 re!(legend_rx, r"^\s*([A-Za-z][A-Za-z0-9]{0,2})\s*[:：]\s*(.+?)\s*$");
 re!(eq_rx, r"^\s*([^=＝:：]{1,60}?)\s*[=＝]\s*(.+)$");
 re!(box_rx, r"(?s)┌.*?┘");
@@ -620,7 +621,7 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
             };
             let x = m.gs(xi);
             let mut left = None;
-            if let Some(r) = eref().fullmatch(x) {
+            if let Some(r) = eref_end().search(x) {
                 let k = num_traits::ToPrimitive::to_usize(&crate::frac::dec_int(r.gs(1))).unwrap_or(usize::MAX);
                 if k < exprs.len() {
                     if let Some(e) = &exprs[k].0 {
@@ -707,4 +708,39 @@ pub fn arith_of(raw: &str, lexed: &str, arith: &[String]) -> J {
         out.push(("formulas".to_string(), J::Arr(fs.iter().map(|f| f.to_j()).collect())));
     }
     J::Obj(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nospace_minus_korean_rates_and_inline_eref() {
+        assert!(is_arith("산출세액-기납부세액"));
+        assert!(is_arith("100만원-50만원"));
+        assert!(!is_arith("2025-01-01"));
+        assert!(!is_arith("별표 1-1"));
+
+        let (e, why) = parse_expr("산출세액-기납부세액", &[], false);
+        assert_eq!(why, None);
+        assert_eq!(
+            e,
+            Some(E::Bin("sub", Box::new(E::Var("산출세액".into())), Box::new(E::Var("기납부세액".into()))))
+        );
+
+        assert_eq!(number("백분의 20"), Some(E::Num(BigInt::from(1), BigInt::from(5), "rate")));
+        assert_eq!(number("천분의 5"), Some(E::Num(BigInt::from(1), BigInt::from(200), "rate")));
+
+        let inner = parse_expr("총수입금액-필요경비", &[], false);
+        let ps = phrases("금액⟦E0⟧의 백분의 20", &[inner.clone()]);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(
+            ps[0].expr,
+            E::Bin(
+                "mul",
+                Box::new(inner.0.unwrap()),
+                Box::new(E::Num(BigInt::from(1), BigInt::from(5), "rate")),
+            )
+        );
+    }
 }

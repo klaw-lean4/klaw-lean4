@@ -32,6 +32,9 @@ static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|전[ \t]*면[ \t]*개[ \t]*정|전[ \t]*면[ \t]*삭[ \t]*제|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정|제[ \t]*목[ \t]*개[ \t]*정|제[ \t]*목[ \t]*변[ \t]*경|단[ \t]*서(?:조항)?[ \t]*삭[ \t]*제|종[ \t]*전|시행일|법률|대통령령",
     r"|헌법불합치|단순위헌|한정위헌|위헌|(?:종전[ \t]*)?제\s*\d+\s*(?:조|항|호)(?:\s*의\s*\d+)?에서\s*이동)[^\]\〕]*[\]\〕]")));
 static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+"));
+static ART_CITATION_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+(?:제\s*\d+\s*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:\s|$))")
+});
 static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
 static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가-하]\.\s*"));
 
@@ -83,7 +86,9 @@ fn strip_article_head(s: &str) -> Option<&str> {
         '［' => ('［', '］'),
         _ => return None,
     };
-    let end = balanced_end(s, open, close)?;
+    let line_end = s.find('\n').unwrap_or(s.len());
+    let end = balanced_end(&s[..line_end], open, close)
+        .or_else(|| s[1..line_end].find(close).map(|i| 1 + i + close.len_utf8()))?;
     Some(skip_spaces(&s[end..]))
 }
 
@@ -162,12 +167,19 @@ pub fn clean(s: &str, article: bool) -> String {
     s = py::sub(&BRACKET, &s, "", 0);
     if let Some(rest) = strip_article_head(&s) {
         s = rest.to_string();
-    } else if article {
+    } else if article && !ART_CITATION_HEAD.is_match(&s).unwrap_or(false) {
         s = py::sub(&HEAD_BARE, &s, "", 1);
     }
-    s = py::sub(&PARA_NO, &s, "", 1);
-    s = strip_item_no(&s).to_string();
-    s = py::sub(&MOK_NO, &s, "", 1);
+    // 항(①)·호(1.)·목(가.) 번호는 어느 순서로 붙어 있어도 선두 묶음 전체를 벗긴다.
+    loop {
+        let before = s.len();
+        s = py::sub(&PARA_NO, &s, "", 1);
+        s = strip_item_no(&s).to_string();
+        s = py::sub(&MOK_NO, &s, "", 1);
+        if s.len() == before {
+            break;
+        }
+    }
     join_ws(&s)
 }
 
@@ -351,9 +363,9 @@ pub fn clauses_long(sent: &str) -> Vec<String> {
 
 // ================================================================ 3. lex-ref
 static CITE_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
-    r"(?:「(?P<law>[^」]{1,80})」\s*|(?P<rel>같은\s?법|이\s?법|같은\s?영|같은\s?규칙|이\s?영|이\s?규칙|이\s?조례|법|영|규칙)\s*)?",
-    r"(?P<arts>(?:제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?",
-    r"(?:\s*(?:및|또는|·|,|부터|까지|ㆍ)\s*)?)+)",
+    r"(?:「(?P<law>[^」]{1,80})」\s*|(?<![가-힣])(?P<rel>같은\s?법|이\s?법|같은\s?영|같은\s?규칙|이\s?영|이\s?규칙|이\s?조례|법|영|규칙)\s*)?",
+    r"(?P<arts>제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?",
+    r"(?:(?:\s*(?:및|또는|·|,|부터|까지|ㆍ)\s*)?제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?)*)",
     r"|(?:제\d+항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?|제\d+호(?:의\d+)?(?:\s*[가나다라마바사아자차카타파하]목)?|(?<![가-힣])[가나다라마바사아자차카타파하]목(?=[에의을를은는부까및또\s·,]|$))",
     r"(?:\s*(?:본문|단서|전단|후단))?(?:\s*(?:및|또는|·|,|부터|까지)\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하]목))*",
     r"|「[^」]{1,80}」")));
@@ -387,7 +399,8 @@ pub fn lex_refs(s: &str, mut arith: Option<&mut Vec<String>>) -> Lexed {
     }
     let (mut excl, mut incl) = (Vec::new(), Vec::new());
     if s.contains('(') {
-        for _ in 0..3 {
+        // 가장 안쪽 괄호부터 한 겹씩 벗기되, 더 바뀌지 않을 때까지 반복해 중첩 깊이에 상한을 두지 않는다.
+        loop {
             let s2 = py::sub_fn(&PAREN_RX, &s, 0, |m| {
                 let body = strip(m.get(1).unwrap().as_str());
                 if py::is_match(&EXCL_RX, body) {
@@ -607,6 +620,40 @@ mod clean_tests {
             clean("제8조 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
             "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
         );
+        assert_eq!(
+            clean("제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+        assert_eq!(
+            clean("제2조 이 영은 공포한 날부터 시행한다.", true),
+            "이 영은 공포한 날부터 시행한다."
+        );
+        assert_eq!(
+            clean("제8조(시행일) 2026. 1.부터 시행한다.", true),
+            "2026. 1.부터 시행한다."
+        );
+        assert_eq!(
+            clean("제1조(정의(용어) 이 훈령에서 사용하는 용어는 다음과 같다.", true),
+            "이 훈령에서 사용하는 용어는 다음과 같다."
+        );
+    }
+
+    #[test]
+    fn clean_strips_leading_number_bundle_in_any_order() {
+        for input in [
+            "1. 가. 신고할 것",
+            "가. 1. 신고할 것",
+            "① 가. 신고할 것",
+            "가. ① 신고할 것",
+            "1. ① 신고할 것",
+            "① 1. 신고할 것",
+            "가. 1. ① 신고할 것",
+        ] {
+            assert_eq!(clean(input, false), "신고할 것", "입력: {input}");
+        }
+        // 번호 묶음을 벗긴 뒤에도 소수·날짜는 호 번호로 절삭하지 않는다.
+        assert_eq!(clean("가. 1.5배의 금액을 부과한다.", false), "1.5배의 금액을 부과한다.");
+        assert_eq!(clean("가. 2026. 1. 1.부터 시행한다.", false), "2026. 1. 1.부터 시행한다.");
     }
 
     #[test]
@@ -617,5 +664,62 @@ mod clean_tests {
         );
         assert_eq!(clean("2 의 1. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
         assert_eq!(clean("2의 3. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
+    }
+}
+
+#[cfg(test)]
+mod ref_tests {
+    use super::lex_refs;
+
+    #[test]
+    fn cite_does_not_absorb_last_syllable_of_ordinary_noun() {
+        let l = lex_refs("방법 제1조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["제1조"]);
+        assert_eq!(l.s, "방법 ⟦R0⟧에 따라 신고한다");
+
+        let l = lex_refs("운영 제1조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["제1조"]);
+        assert_eq!(l.s, "운영 ⟦R0⟧에 따라 신고한다");
+
+        // 독립한 관계어는 종전대로 인용에 포함한다.
+        let l = lex_refs("법 제1조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["법 제1조"]);
+        assert_eq!(l.s, "⟦R0⟧에 따라 신고한다");
+    }
+
+    #[test]
+    fn cite_leaves_trailing_connectors_in_body() {
+        for (input, expected_s) in [
+            ("제1조 및 신고하여야 한다", "⟦R0⟧ 및 신고하여야 한다"),
+            ("제1조, 신고하여야 한다", "⟦R0⟧, 신고하여야 한다"),
+            ("제1조부터 신고하여야 한다", "⟦R0⟧부터 신고하여야 한다"),
+            ("제1항 및 신고하여야 한다", "⟦R0⟧ 및 신고하여야 한다"),
+        ] {
+            let l = lex_refs(input, None);
+            assert_eq!(l.refs.len(), 1, "입력: {input}");
+            assert_eq!(l.refs[0], if input.contains("항") { "제1항" } else { "제1조" }, "입력: {input}");
+            assert_eq!(l.s, expected_s, "입력: {input}");
+        }
+        // 인용이 이어지는 연결어는 종전대로 하나의 인용으로 묶는다.
+        let l = lex_refs("제1조 및 제2조에 따라 신고한다", None);
+        assert_eq!(l.refs, vec!["제1조 및 제2조"]);
+        assert_eq!(l.s, "⟦R0⟧에 따라 신고한다");
+    }
+
+    #[test]
+    fn nested_parentheses_are_removed_at_any_depth() {
+        assert_eq!(lex_refs("신고(가(나(다)))하여야 한다", None).s, "신고하여야 한다");
+        assert_eq!(lex_refs("신고(가(나(다(라))))하여야 한다", None).s, "신고하여야 한다");
+        assert_eq!(
+            lex_refs("신고(가(나(다(라(마)))))하여야 한다", None).s,
+            "신고하여야 한다"
+        );
+        // 깊은 안쪽의 포함·제외 판정도 안쪽부터 그대로 적용된다.
+        let l = lex_refs("신고(가(나(다(라를 포함한다))))하여야 한다", None);
+        assert_eq!(l.s, "신고하여야 한다");
+        assert_eq!(l.incl, vec!["라"]);
+        let l = lex_refs("신고(가(나(다(라를 제외한다))))하여야 한다", None);
+        assert_eq!(l.s, "신고하여야 한다");
+        assert_eq!(l.excl, vec!["라"]);
     }
 }
