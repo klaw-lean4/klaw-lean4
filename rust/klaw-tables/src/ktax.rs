@@ -906,11 +906,8 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
 /// 법령 하나 → 표 목록 (문맥 전용 법령은 호출하지 않는다)
 pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
     let mut out = Vec::new();
-    let law_j = match &l.id {
-        serde_json::Value::String(s) => J::Str(s.clone()),
-        serde_json::Value::Number(n) => J::I(n.as_i64().expect("법령 id 수")),
-        v => panic!("법령 id: {v}"),
-    };
+    // `Law::check_id` 를 지난 법령만 오므로 여기서 패닉하지 않는다 (#765).
+    let law_j = l.id_json();
     for (art, para, item, text) in units(l) {
         if !text.contains('┌') {
             continue;

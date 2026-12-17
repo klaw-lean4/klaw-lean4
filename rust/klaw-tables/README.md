@@ -30,8 +30,29 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
   `lean/KLawC/Brackets/L*.lean`, `lean/KLawC/Equivs/P*.lean`, `lean/KLawC/Mirrors.lean` (내용이 같으면 건드리지 않고,
   `Brackets/`·`Equivs/` 의 낡은 `.lean` 은 지운다. `Mirrors.lean` 은 항목이 없을 때 파이썬처럼 그대로 둔다).
 - 표준 출력 한 줄 JSON: `tax`(tables, read, rows, row_failed, faults), `tax_grades`([["A/bracketGap", n], ...] 정렬),
-  `equiv`(pairs, ok, counterexample, hold), `mirror`(kmirror 의 st 전부와 numberRoles), `tmods`, `emods`, `mmods`.
+  `equiv`(pairs, ok, counterexample, hold), `mirror`(kmirror 의 st 전부와 numberRoles), `tmods`, `emods`, `mmods`,
+  `input`(lines, laws, err, context, dup_name, dup_id, empty, unknown_keys), `lean_stale`(이번 `--no-lean` 실행에서 갱신되지 않고 남은 Lean 모듈 수).
 - 파이썬이라면 처리되지 않은 `ValueError` 로 빌드가 멈출 자리(예: 구간 칸의 `1.5원 이하`)에서는 `ValueError: …` 를 찍고 2 로 끝난다.
+
+### 입력·인자·산출물 경계 (#765)
+
+- **법령 줄은 꼴을 먼저 확정한다.** `law` 키가 있는 줄만 래퍼로 보고, 없으면 법령 dict로 읽는다. 어느 쪽으로도 읽히지 않는 줄은
+  버리지 않고 `입력 N번째 줄: …` 사유로 멈춘다(종료 코드 2). 스키마 위반(`articles` 가 배열이 아님, `name`·`text` 누락, `code` 가 문자열,
+  같은 키 중복), `id` 가 문자열도 i64 정수도 아님, 본문이 전부 빈 골격인데 `context` 가 아님(`context` 오타 경로)이 여기 들어간다.
+- `context`·`deleted`·`future` 는 **JSON true/false 만** 받는다. 문자열 `"false"`·숫자·null 은 판정을 뒤집으므로 오류다.
+- 이 단계가 읽는 키와 한 글자 차이(자리바꿈 포함)인 모르는 키는 처음 본 것만 경고한다(`모르는 키 'conext' — 'context' 오타로 보입니다`).
+  같은 이름·id 가 두 번 나와도 처음 한 번만 경고하고 `input.dup_name`·`input.dup_id` 로 센다(예전에는 마지막이 조용히 이겼다).
+- 래퍼의 `err` 는 앞 단계가 그 법령을 읽지 못했다는 뜻이다. 그 줄은 처리하지 않고 `경고: 입력 N번째 줄: klaw-xml 이 남긴 err (파일) — 사유` 로 남기고
+  `input.err` 로 센다. `run` 은 쓸 수 있는 법령이 0건이면 멈추고, 드라이버가 `--part` 셔드나 전부 못 읽은 코퍼스를 넣는 `all` 은
+  경고와 `input.empty: true` 로 드러내고 계속한다(0 이 아닌 종료 코드는 그 코퍼스 전체 빌드 실패다).
+- 인자 값 누락(`--out` 으로 끝남), 옵션이 값으로 흡수됨(`--out --no-lean`), 중복 옵션, `--jobs` 의 정수 아님·범위 밖(0=자동, 1..=1024),
+  잘못된 `--date`·`--hours-date`(빈 값 또는 실제 달력의 `YYYYMMDD`), 없거나 디렉터리이거나 읽히지 않는 `--files-list` 는 쓰임을 찍고 2 로 끝난다.
+  목록 파일의 BOM·빈 줄·`\r` 은 걷어낸다.
+- 산출물은 `.이름.<pid>.tmp` 에 쓰고 끝에서 한 번에 바꿔 단다. 중간에 실패하면 임시 파일을 지우고 이전 산출물은 그대로 둔다(예전 산출물과 섞이지 않음).
+  `--laws` 가 `OUT` 의 산출물과 같은 파일이면(입력을 절삭하므로) 실행 전에 멈춘다.
+- `--no-lean` 으로 다시 돌면 지워지지 않고 남는 이전 Lean 모듈 수를 `lean_stale` 과 표준오류 경고로 알린다.
+- `probe` 는 여분 인자를 거부하고, 줄 단위 실패(모르는 함수·깨진 JSON·빈 줄·인자 누락·타입 오류·분모 0·계산 중 패닉)는
+  그 줄만 `"ValueError"` 로 돌려주고 다음 줄로 넘어간다.
 
 ### 파이썬 쪽에서 부르는 법 (통합용)
 

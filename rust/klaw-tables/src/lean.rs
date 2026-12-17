@@ -1,9 +1,14 @@
 //! klawc 의 Lean 생성 도구 (lean_ident, lean_doc, artlabel, write_if_changed, _prune_stale_lean).
+//!
+//! 쓰기 경계 (#765): 임시 파일 이름을 고정하지 않고(`create_new`) 쓰고 나서 바꿔 단다. 고정 이름을 쓰면
+//! 그 자리에 미리 놓인 링크를 따라가 다른 파일을 덮어쓸 수 있었다. 낡은 모듈 정리는 실패를 삼키지 않고
+//! 부르는 쪽에 돌려준다.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 pub fn lean_ident(id: &str) -> String {
     let mut s = String::from("L");
@@ -39,39 +44,108 @@ pub fn artlabel(code: i64) -> String {
     }
 }
 
-/// 내용이 같으면 건드리지 않는다. 다르면 .tmp 에 쓰고 바꿔 단다.
+/// 같은 디렉터리에 다른 이름으로 임시 파일을 새로 만든다(`create_new` 는 이미 있는 이름·링크를 거부한다).
+fn create_unique_tmp(path: &Path) -> (std::fs::File, PathBuf) {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 0..10_000u32 {
+        let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return (f, tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => crate::die_msg(&format!("{} 를 쓰지 못했습니다: {e}", tmp.display())),
+        }
+    }
+    crate::die_msg(&format!(
+        "{} 의 임시 파일 이름을 만들지 못했습니다",
+        path.display()
+    ))
+}
+
+/// 내용이 같으면 건드리지 않는다. 다르면 임시 파일에 쓰고 바꿔 단다.
 pub fn write_if_changed(path: &Path, text: &str) -> bool {
     if let Ok(old) = fs::read(path) {
         // 파이썬 open(..., encoding="utf-8").read() 는 보편 줄바꿈(\r\n, \r → \n)으로 읽는다
         if let Ok(old) = String::from_utf8(old) {
-            let old = if old.contains('\r') { old.replace("\r\n", "\n").replace('\r', "\n") } else { old };
+            let old = if old.contains('\r') {
+                old.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                old
+            };
             if old == text {
                 return false;
             }
         }
     }
     if let Some(d) = path.parent() {
-        fs::create_dir_all(d).expect("디렉터리를 만들지 못함");
+        if let Err(e) = fs::create_dir_all(d) {
+            crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", d.display()));
+        }
     }
-    let tmp = format!("{}.tmp", path.display());
-    fs::write(&tmp, text).expect("파일을 쓰지 못함");
-    fs::rename(&tmp, path).expect("파일을 바꿔 달지 못함");
+    let (mut f, tmp) = create_unique_tmp(path);
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.flush()) {
+        let _ = fs::remove_file(&tmp);
+        crate::die_msg(&format!("{} 를 쓰지 못했습니다: {e}", path.display()));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        crate::die_msg(&format!("{} 를 바꿔 달지 못했습니다: {e}", path.display()));
+    }
     true
 }
 
-pub fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+/// `keep` 에 없는 낡은 `.lean` 을 지운다. 지우지 못한 경로를 돌려준다(예전에는 삼켰다).
+pub fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) -> Vec<PathBuf> {
+    let mut failed = Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failed,
+        Err(e) => {
+            failed.push(dir.to_path_buf());
+            eprintln!(
+                "경고: {}/ 를 읽지 못해 낡은 모듈을 지우지 못했습니다: {e}",
+                dir.display()
+            );
+            return failed;
+        }
+    };
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("경고: {}/ 항목을 읽지 못했습니다: {err}", dir.display());
+                failed.push(dir.to_path_buf());
+                continue;
+            }
+        };
         let name = e.file_name().to_string_lossy().into_owned();
         if name.ends_with(".lean") && !keep.contains(&name) {
-            let _ = fs::remove_file(e.path());
+            if let Err(err) = fs::remove_file(e.path()) {
+                eprintln!(
+                    "경고: 낡은 Lean 모듈을 지우지 못했습니다: {}: {err}",
+                    e.path().display()
+                );
+                failed.push(e.path());
+            }
         }
     }
+    failed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("klaw-tables-lean-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
 
     #[test]
     fn lean_ident_keeps_ascii_and_separates_non_ascii_collisions() {
@@ -81,5 +155,37 @@ mod tests {
         let b = lean_ident("훈령:001234");
         assert_ne!(a, b);
         assert!(a.starts_with("L___001234_h"));
+    }
+
+    #[test]
+    fn write_if_changed_does_not_follow_a_symlink_at_the_temp_name() {
+        let d = tmpdir("symlink");
+        let victim = d.join("victim.txt");
+        fs::write(&victim, "원본").unwrap();
+        let target = d.join("out.lean");
+        // 예전 고정 이름(`out.lean.tmp`)에 다른 파일로 가는 링크를 미리 놓아 둔다.
+        let legacy_tmp = d.join("out.lean.tmp");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &legacy_tmp).unwrap();
+        assert!(write_if_changed(&target, "새 내용"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "새 내용");
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "원본",
+            "링크를 따라 다른 파일을 덮어씀"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prune_stale_lean_removes_unlisted_and_keeps_listed() {
+        let d = tmpdir("prune");
+        fs::write(d.join("L1.lean"), "a").unwrap();
+        fs::write(d.join("L2.lean"), "b").unwrap();
+        let keep: HashSet<String> = ["L1.lean".to_string()].into_iter().collect();
+        assert!(prune_stale_lean(&d, &keep).is_empty());
+        assert!(d.join("L1.lean").exists());
+        assert!(!d.join("L2.lean").exists());
+        let _ = fs::remove_dir_all(&d);
     }
 }
