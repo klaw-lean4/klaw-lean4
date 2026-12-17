@@ -12,7 +12,7 @@
 //! klaw-emit shards --mods FILE --out OUT
 //!   파이썬 `klawc.stage_shards` 와 같은 Shards/*.lean, KLawC.lean 을 쓴다. stdout: 샤드 모듈 이름 JSON 배열.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!("usage: klaw-emit checks --in DIR --out OUT [--mutations FILE] [--jobs N]");
@@ -20,6 +20,15 @@ fn usage() -> ! {
     eprintln!("       klaw-emit penalty --rows FILE --out OUT");
     eprintln!("       klaw-emit --laws FILE --refs FILE --faults FILE --out DIR [--kernel DIR] [--jobs N] [--mods FILE]");
     std::process::exit(2);
+}
+
+/// 인자 하나를 값으로 받는다. 다음 인자가 없거나 옵션(`--…`)이면 사용법 오류다
+/// (예전에는 `--mods --out` 이 `--out` 을 값으로 흡수했다, #823).
+fn value(args: &mut std::iter::Peekable<std::vec::IntoIter<String>>) -> PathBuf {
+    match args.peek() {
+        Some(a) if !a.starts_with("--") => PathBuf::from(args.next().unwrap()),
+        _ => usage(),
+    }
 }
 
 /// 같은 옵션을 두 번 주면 마지막 값이 조용히 이기지 않고 사용법 오류다.
@@ -34,18 +43,21 @@ const MAX_JOBS: usize = 1024;
 
 fn parse_jobs(v: PathBuf) -> usize {
     let n: usize = v.to_str().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
-    if n > MAX_JOBS {
-        eprintln!("klaw-emit: --jobs 는 {} 이하여야 한다: {}", MAX_JOBS, n);
+    // 0 은 스레드 수가 아니라 "기본값"으로 조용히 해석되던 값이다(#823).
+    if n == 0 || n > MAX_JOBS {
+        eprintln!("klaw-emit: --jobs 는 1 이상 {} 이하여야 한다: {}", MAX_JOBS, n);
         std::process::exit(2);
     }
     n
 }
 
-fn pool(jobs: usize) -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs)
-        .build()
-        .unwrap_or_else(|e| die(format!("스레드 풀 생성 실패: {}", e)))
+/// `--jobs` 를 주지 않으면 rayon 기본(코어 수)을 쓴다.
+fn pool(jobs: Option<usize>) -> rayon::ThreadPool {
+    let b = match jobs {
+        Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n),
+        None => rayon::ThreadPoolBuilder::new(),
+    };
+    b.build().unwrap_or_else(|e| die(format!("스레드 풀 생성 실패: {}", e)))
 }
 
 fn die(e: String) -> ! {
@@ -53,21 +65,34 @@ fn die(e: String) -> ! {
     std::process::exit(1)
 }
 
-fn main_checks(mut args: impl Iterator<Item = String>) {
+fn args() -> std::iter::Peekable<std::vec::IntoIter<String>> {
+    // args() 는 UTF-8 이 아닌 인자에서 패닉한다. 경로는 UTF-8 이어야 하고, 아니면 사용법 오류다(#823).
+    let v: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            a.into_string().unwrap_or_else(|_| {
+                eprintln!("klaw-emit: 인자가 UTF-8 이 아니다");
+                std::process::exit(2);
+            })
+        })
+        .collect();
+    v.into_iter().peekable()
+}
+
+fn main_checks(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
     let (mut input, mut out, mut mutations) = (None, None, None);
     let mut jobs: Option<usize> = None;
     while let Some(a) = args.next() {
-        let mut v = || PathBuf::from(args.next().unwrap_or_else(|| usage()));
         match a.as_str() {
-            "--jobs" => set_once(&mut jobs, parse_jobs(v())),
-            "--in" => set_once(&mut input, v()),
-            "--out" => set_once(&mut out, v()),
-            "--mutations" => set_once(&mut mutations, v()),
+            "--jobs" => set_once(&mut jobs, parse_jobs(value(&mut args))),
+            "--in" => set_once(&mut input, value(&mut args)),
+            "--out" => set_once(&mut out, value(&mut args)),
+            "--mutations" => set_once(&mut mutations, value(&mut args)),
             _ => usage(),
         }
     }
     let (Some(input), Some(out)) = (input, out) else { usage() };
-    let pool = pool(jobs.unwrap_or(0));
+    let pool = pool(jobs);
     match pool.install(|| klaw_emit::checks::emit_checks(&input, &out, mutations.as_deref())) {
         Ok(st) => {
             println!(
@@ -91,13 +116,12 @@ fn main_checks(mut args: impl Iterator<Item = String>) {
     }
 }
 
-fn main_shards(mut args: impl Iterator<Item = String>) {
+fn main_shards(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
     let (mut mods, mut out) = (None, None);
     while let Some(a) = args.next() {
-        let mut v = || PathBuf::from(args.next().unwrap_or_else(|| usage()));
         match a.as_str() {
-            "--mods" => set_once(&mut mods, v()),
-            "--out" => set_once(&mut out, v()),
+            "--mods" => set_once(&mut mods, value(&mut args)),
+            "--out" => set_once(&mut out, value(&mut args)),
             _ => usage(),
         }
     }
@@ -123,13 +147,12 @@ fn main_shards(mut args: impl Iterator<Item = String>) {
     }
 }
 
-fn main_penalty(mut args: impl Iterator<Item = String>) {
+fn main_penalty(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
     let (mut rows, mut out) = (None, None);
     while let Some(a) = args.next() {
-        let mut v = || PathBuf::from(args.next().unwrap_or_else(|| usage()));
         match a.as_str() {
-            "--rows" => set_once(&mut rows, v()),
-            "--out" => set_once(&mut out, v()),
+            "--rows" => set_once(&mut rows, value(&mut args)),
+            "--out" => set_once(&mut out, value(&mut args)),
             _ => usage(),
         }
     }
@@ -143,8 +166,16 @@ fn main_penalty(mut args: impl Iterator<Item = String>) {
     }
 }
 
+/// 두 경로가 같은 파일인가(있는 파일은 링크를 풀어 비교한다).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = args();
     match args.peek().map(|s| s.as_str()) {
         Some("checks") => {
             args.next();
@@ -166,34 +197,41 @@ fn main() {
     let mut kernel_set = false;
     let mut jobs: Option<usize> = None;
     while let Some(a) = args.next() {
-        let mut v = || PathBuf::from(args.next().unwrap_or_else(|| usage()));
         match a.as_str() {
-            "--laws" => set_once(&mut laws, v()),
-            "--refs" => set_once(&mut refs, v()),
-            "--faults" => set_once(&mut faults, v()),
-            "--out" => set_once(&mut out, v()),
+            "--laws" => set_once(&mut laws, value(&mut args)),
+            "--refs" => set_once(&mut refs, value(&mut args)),
+            "--faults" => set_once(&mut faults, value(&mut args)),
+            "--out" => set_once(&mut out, value(&mut args)),
             "--kernel" => {
                 if kernel_set {
                     usage();
                 }
                 kernel_set = true;
-                kernel = v();
+                kernel = value(&mut args);
             }
-            "--mods" => set_once(&mut mods_out, v()),
-            "--jobs" => set_once(&mut jobs, parse_jobs(v())),
+            "--mods" => set_once(&mut mods_out, value(&mut args)),
+            "--jobs" => set_once(&mut jobs, parse_jobs(value(&mut args))),
             _ => usage(),
         }
     }
     let (Some(laws), Some(refs), Some(faults), Some(out)) = (laws, refs, faults, out) else { usage() };
-    let pool = pool(jobs.unwrap_or(0));
+    // --mods 가 입력 파일과 같은 경로면 그 입력을 덮어쓴다. 막는다(#823).
+    if let Some(p) = &mods_out {
+        for (name, input) in [("--laws", &laws), ("--refs", &refs), ("--faults", &faults)] {
+            if same_file(p, input) {
+                die(format!("--mods 경로가 {} 입력과 같다: {}", name, p.display()));
+            }
+        }
+    }
+    let pool = pool(jobs);
     match pool.install(|| klaw_emit::emit(&laws, &refs, &faults, &out, &kernel)) {
         Ok(st) => {
             let j = klaw_emit::mods_json(&st.mods);
             match mods_out {
-                Some(p) => std::fs::write(&p, j + "\n").unwrap_or_else(|e| {
-                    eprintln!("{}: {}", p.display(), e);
-                    std::process::exit(1)
-                }),
+                // 임시 파일에 쓰고 이름을 바꾼다(링크를 따라가지 않는다, #823).
+                Some(p) => {
+                    klaw_emit::write_if_changed(&p, &(j + "\n")).unwrap_or_else(|e| die(e));
+                }
                 None => println!("{}", j),
             }
             eprintln!("[4 emit] 구조 Lean 모듈 {}개 (법령 {}, 쓴 파일 {}, 그대로 둔 파일 {})", st.mods.len(), st.laws, st.written, st.unchanged);
