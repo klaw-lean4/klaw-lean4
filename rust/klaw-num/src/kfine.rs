@@ -507,7 +507,14 @@ pub type Paras = Option<Vec<i64>>; // frozenset: 정렬·중복 제거한 목록
 
 /// kfine._paras_at (pos 는 바이트)
 pub fn paras_at(text: &str, p: usize) -> Paras {
-    let m = para_lead().match_at(text, p)?;
+    paras_at_ex(text, p).0
+}
+
+/// `paras_at` 과 같되, 항 표기는 있었으나 범위를 전개하지 못한 경우를 따로 표시한다.
+/// 두 번째 값이 `true` 면 “항 지정 없음”이 아니라 “지정은 있었지만 해석 실패”다.
+/// 해석 실패를 지정 없음으로 접으면 조 전체 상한을 쓰면서 `para_fallback` 이 false 로 남는다 (#617).
+pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
+    let Some(m) = para_lead().match_at(text, p) else { return (None, false) };
     let mut v = Vec::new();
     let mut last = int_sat(m.gs(1));
     v.push(last);
@@ -516,7 +523,7 @@ pub fn paras_at(text: &str, p: usize) -> Paras {
         if let Some(rm) = para_range_step().match_at(text, cur) {
             let hi = int_sat(rm.gs(1));
             if hi < last || hi - last > 200 {
-                return None;
+                return (None, true);
             }
             for k in (last + 1)..=hi {
                 v.push(k);
@@ -541,7 +548,7 @@ pub fn paras_at(text: &str, p: usize) -> Paras {
             if let Some(rm) = para_range_step().match_at(text, scur) {
                 let hi = int_sat(rm.gs(1));
                 if hi < sp || hi - sp > 200 {
-                    return None;
+                    return (None, true);
                 }
                 for k in (sp + 1)..=hi {
                     v.push(k);
@@ -561,17 +568,18 @@ pub fn paras_at(text: &str, p: usize) -> Paras {
     }
     v.sort();
     v.dedup();
-    Some(v)
+    (Some(v), false)
 }
 
 fn code_of(a: &str, b: Option<&str>) -> i64 {
     int_sat(a).saturating_mul(1000).saturating_add(b.map(int_sat).unwrap_or(0))
 }
 
-fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) -> Vec<(i64, Paras)> {
+fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) -> Vec<(i64, Paras, bool)> {
     let mut out = Vec::new();
     let mut cur = first_code;
-    out.push((cur, paras_at(text, after_art)));
+    let (p0, bad0) = paras_at_ex(text, after_art);
+    out.push((cur, p0, bad0));
     let mut p = after_art;
     while let Some(n) = chain_next().match_at(text, p) {
         let nxt = code_of(n.gs(2), n.g(3));
@@ -579,13 +587,14 @@ fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) 
         let conj = n.gs(1);
         if conj == "부터" {
             if let Some(u) = chain_until().match_at(text, n.end()) {
-                out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None)));
+                out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None, false)));
                 end = u.end();
             }
         } else if conj == "내지" {
-            out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None)));
+            out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None, false)));
         }
-        out.push((nxt, if conj != "부터" && conj != "내지" { paras_at(text, n.end()) } else { None }));
+        let (pn, badn) = if conj != "부터" && conj != "내지" { paras_at_ex(text, n.end()) } else { (None, false) };
+        out.push((nxt, pn, badn));
         cur = nxt;
         p = end;
     }
@@ -594,6 +603,11 @@ fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) 
 
 /// kfine.parent_cites(text, codes, with_paras=True)
 pub fn parent_cites(text: &str, codes: &[i64]) -> Vec<(i64, Paras)> {
+    parent_cites_ex(text, codes).into_iter().map(|(c, p, _)| (c, p)).collect()
+}
+
+/// `parent_cites` 와 같되, 항 범위 해석 실패 표시를 함께 낸다.
+pub fn parent_cites_ex(text: &str, codes: &[i64]) -> Vec<(i64, Paras, bool)> {
     let mut out = Vec::new();
     for m in cited_parent().finditer(text) {
         out.extend(chain_cites_at(text, code_of(m.gs(1), m.g(2)), m.end(), codes));
@@ -757,7 +771,7 @@ impl<'a> Ctx<'a> {
 /// 법령마다의 기억(파이썬 `arts`): 결과가 순수 함수라 스레드마다 따로 둔다
 #[derive(Default)]
 pub struct Memo {
-    arts: HashMap<(usize, i64, Paras), (Vec<BigInt>, bool)>,
+    arts: HashMap<(usize, i64, Paras, bool), (Vec<BigInt>, bool)>,
     fa: HashMap<usize, std::sync::Arc<Vec<(i64, Vec<BigInt>, HashSet<i64>)>>>,
 }
 
@@ -772,10 +786,12 @@ impl<'c, 'a> W<'c, 'a> {
     }
     /// art_caps: (상한들, 항에서 조 전체로 돌아갔는가)
     fn art_caps(&mut self, li: usize, code: i64, paras: &Paras) -> Vec<BigInt> {
-        self.art_caps_f(li, code, paras).0
+        self.art_caps_f(li, code, paras, false).0
     }
-    fn art_caps_f(&mut self, li: usize, code: i64, paras: &Paras) -> (Vec<BigInt>, bool) {
-        let key = (li, code, paras.clone());
+    /// 두 번째 값은 “항 지정을 지키지 못하고 조 전체 상한으로 떨어졌다”는 표시다.
+    /// `malformed` 는 항 표기는 있었으나 범위를 전개하지 못한 경우로, 이것도 같은 표시를 남긴다.
+    fn art_caps_f(&mut self, li: usize, code: i64, paras: &Paras, malformed: bool) -> (Vec<BigInt>, bool) {
+        let key = (li, code, paras.clone(), malformed);
         if let Some(v) = self.m.arts.get(&key) {
             return v.clone();
         }
@@ -791,7 +807,7 @@ impl<'c, 'a> W<'c, 'a> {
             }
         }
         let whole = if !got.is_empty() || paras.is_none() { got.clone() } else { self.art_caps(li, code, &None) };
-        let fell = got.is_empty() && paras.is_some() && !whole.is_empty();
+        let fell = malformed || (got.is_empty() && paras.is_some() && !whole.is_empty());
         let r = (whole, fell);
         self.m.arts.insert(key, r.clone());
         r
@@ -808,8 +824,8 @@ impl<'c, 'a> W<'c, 'a> {
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.usable(self.lookup(m.gs(1)), ctx_ok) {
                 let codes = self.law(tl).codes_sorted.clone();
-                for (code, paras) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes) {
-                    let (c, f) = self.art_caps_f(tl, code, &paras);
+                for (code, paras, bad) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes) {
+                    let (c, f) = self.art_caps_f(tl, code, &paras, bad);
                     caps.extend(c);
                     fb |= f;
                 }
@@ -817,8 +833,8 @@ impl<'c, 'a> W<'c, 'a> {
         }
         if let Some(p) = self.usable(parent, ctx_ok) {
             let codes = self.law(p).codes_sorted.clone();
-            for (code, paras) in parent_cites(text, &codes) {
-                let (c, f) = self.art_caps_f(p, code, &paras);
+            for (code, paras, bad) in parent_cites_ex(text, &codes) {
+                let (c, f) = self.art_caps_f(p, code, &paras, bad);
                 caps.extend(c);
                 fb |= f;
             }
@@ -833,7 +849,7 @@ impl<'c, 'a> W<'c, 'a> {
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.lookup(m.gs(1)) {
                 let codes = self.law(tl).codes_sorted.clone();
-                for (c, _) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes) {
+                for (c, _, _) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes) {
                     if !self.art_caps(tl, c, &None).is_empty() {
                         out.insert((tl, c));
                     }
@@ -876,7 +892,7 @@ impl<'c, 'a> W<'c, 'a> {
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.lookup(m.gs(1)) {
                 let codes = &self.law(tl).codes_sorted;
-                for (c, _) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), codes) {
+                for (c, _, _) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), codes) {
                     out.insert((tl, c));
                 }
             }
@@ -1324,7 +1340,7 @@ mod tests {
                 kind: 1,
                 code: 1000,
                 title: "과태료의 부과기준".into(),
-                text: "(단위: 만원)\n┃ 순번 ┃ 위반행위 ┃ 과태료 ┃\n┃ 1 ┃ 법 제10조제1항부터 제3항까지 위반 ┃ 500 ┃\n".into(),
+                text: "(단위: 만원)\n┃ 순번 ┃ 위반행위 ┃ 과태료 ┃\n┃ 1 ┃ 법 제10조제1항부터 제3항까지 위반 ┃ 500 ┃\n┃ 2 ┃ 법 제10조제3항부터 제1항까지 위반 ┃ 500 ┃\n".into(),
             }],
         };
 
@@ -1336,7 +1352,7 @@ mod tests {
         let mut m2 = Memo::default();
         let out_raw: Vec<String> = law_fines(&raw_ctx, &mut m1, 1).into_iter().map(|j| j.dump()).collect();
         let out_ctx: Vec<String> = law_fines(&ctx_ctx, &mut m2, 1).into_iter().map(|j| j.dump()).collect();
-        assert_eq!(out_raw.len(), 4);
+        assert_eq!(out_raw.len(), 5);
         assert_eq!(out_raw, out_ctx, "--context 모법 전달 시에도 --raw 단독과 동일한 fines 결과가 나와야 함 (#617)");
 
         let recs: Vec<serde_json::Value> = out_ctx.iter().map(|s| serde_json::from_str(s).unwrap()).collect();
@@ -1350,5 +1366,10 @@ mod tests {
         assert_eq!(recs[3]["cap"], 1_000_000);
         assert_eq!(recs[3]["row_caps"], serde_json::json!([1_000_000]));
         assert_eq!(recs[3]["para_fallback"], false);
+        // 별표 1 둘째 줄: 법 제10조제3항부터 제1항까지 — 범위를 전개할 수 없으므로 조 전체 상한(1천만원)을
+        // 쓰되, 항 지정을 지키지 못했다는 표시(para_fallback)가 남아야 한다 (#617).
+        assert_eq!(recs[4]["cap"], 10_000_000);
+        assert_eq!(recs[4]["para_fallback"], true, "해석 실패가 표지 없이 조 전체 상한으로 접힘");
+        assert_eq!(recs[4]["row_caps"], serde_json::json!([1_000_000, 10_000_000]));
     }
 }
