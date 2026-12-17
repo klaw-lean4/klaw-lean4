@@ -22,7 +22,7 @@ use crate::norms_idx::NormIndexMap;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -156,6 +156,32 @@ fn law_id_from_line(body: &[u8]) -> Option<&str> {
 }
 
 impl NormStore {
+    /// 세대 규범 파일을 순차로 한 번 읽어 페이지 캐시에 올린다(로드맵 S3-후속 3).
+    ///
+    /// 첫 조회는 그 법령의 줄만 임의 읽기하므로, 파일 페이지가 캐시에 없으면 디스크 지연이
+    /// 그대로 첫 미스 지연이 된다(측정: 60k 코퍼스 규범 166MB 에서 조문 첫 미스 p50 6.7ms,
+    /// 그중 파싱·조립은 10µs). 기동 뒤 한 번 훑어 두면 첫 미스가 페이지 캐시 적중이 된다는데
+    /// 측정값을 로드맵에 남겼다.
+    ///
+    /// 읽은 바이트는 재사용 버퍼에 받아 그대로 버리므로 프로세스 RSS 는 늘지 않는다
+    /// (페이지 캐시는 커널이 회수할 수 있는 몫이다). 파일 내용·색인은 바꾸지 않는다.
+    pub fn prefetch_pages(&self) -> Result<u64, String> {
+        let mut file =
+            File::open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+        }
+        Ok(total)
+    }
+
     /// 세대의 규범 파일을 한 번 훑어 색인을 만든다(파싱 결과는 담지 않는다).
     pub fn open(path: &Path, limits: NormCacheLimits) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
