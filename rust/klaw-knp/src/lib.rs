@@ -74,7 +74,13 @@ impl Analyzer {
     pub fn flush(&self) -> usize {
         if let Some(st) = &self.store {
             if let Ok(mut g) = st.lock() {
-                return g.flush().unwrap_or(0);
+                return match g.flush() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("[주의] 명사구 캐시를 저장하지 못했습니다: {e}");
+                        0
+                    }
+                };
             }
         }
         0
@@ -84,6 +90,9 @@ impl Analyzer {
     pub fn analyze(&self, text: &str) -> Result<Analysis, String> {
         let (body, refs, pfx) = np::template_of(text);
         let key = TKey { body, n_refs: refs.len(), pfx };
+        // 템플릿을 만들 때 고른 자리표시자 표지. 본문에 없는 제어 문자라 본문에 원래 있던
+        // `\x01<숫자>\x01` 같은 표기를 인용으로 바꾸지 않는다(#755).
+        let marker = np::marker_for(&key.body).ok_or("본문에 자리표시자로 쓸 수 있는 제어 문자(U+0001–U+0007)가 모두 들어 있음")?;
         let hit = self.memo.lock().unwrap().get(&key);
         let template = match hit {
             Some(t) => t,
@@ -93,7 +102,7 @@ impl Analyzer {
                 self.memo.lock().unwrap().insert(key.clone(), t)
             }
         };
-        let res = np::finish(&template, &refs);
+        let res = np::finish(&template, &refs, marker);
         Ok(Analysis { key, template, res })
     }
 
@@ -103,14 +112,14 @@ impl Analyzer {
             match cached {
                 Some(u) => u,
                 None => {
-                    let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
+                    let (_marker, phs) = np::placeholders(body, n_refs)?;
                     let u = np::units_from_body(&self.kiwi, body, &phs, pfx)?;
                     st.lock().unwrap().put_morph(body, n_refs, pfx, &u);
                     u
                 }
             }
         } else {
-            let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
+            let (_marker, phs) = np::placeholders(body, n_refs)?;
             np::units_from_body(&self.kiwi, body, &phs, pfx)?
         };
         let Some(us) = units else {

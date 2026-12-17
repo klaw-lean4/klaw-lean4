@@ -91,8 +91,9 @@ unsafe impl Send for Kiwi {}
 unsafe impl Sync for Kiwi {}
 
 /// libkiwi 경로: 인자 → 환경변수 KLAW_KIWI_LIB → 시스템 탐색("libkiwi.so")
+/// 빈 인자는 없는 것으로 본다(환경변수도 빈 값을 건너뛰는 것과 같게).
 pub fn lib_path(arg: Option<&str>) -> PathBuf {
-    if let Some(a) = arg {
+    if let Some(a) = arg.filter(|a| !a.trim().is_empty()) {
         return PathBuf::from(a);
     }
     if let Ok(v) = std::env::var("KLAW_KIWI_LIB") {
@@ -103,9 +104,11 @@ pub fn lib_path(arg: Option<&str>) -> PathBuf {
     PathBuf::from(if cfg!(target_os = "macos") { "libkiwi.dylib" } else { "libkiwi.so" })
 }
 
-/// 모델 폴더: 인자 → 환경변수 KLAW_KIWI_MODEL
+/// 모델 폴더: 인자 → 환경변수 KLAW_KIWI_MODEL. 빈 인자는 없는 것으로 본다.
 pub fn model_path(arg: Option<&str>) -> Option<PathBuf> {
-    arg.map(PathBuf::from).or_else(|| std::env::var("KLAW_KIWI_MODEL").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
+    arg.filter(|a| !a.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("KLAW_KIWI_MODEL").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
 }
 
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
@@ -171,6 +174,11 @@ impl Kiwi {
 
     /// `kiwi.tokenize(text)` (top 1). 위치는 코드 포인트 단위.
     pub fn tokenize(&self, text: &str) -> Result<Vec<Token>, String> {
+        // kiwi_analyze_w 는 길이를 받지 않고 NUL 종단 UTF-16 을 받는다. 본문에 NUL 이 있으면
+        // 그 뒤가 조용히 분석에서 빠지므로, 넘기기 전에 거절한다(#755).
+        if text.contains('\0') {
+            return Err("본문에 NUL(U+0000) 문자가 있어 분석할 수 없습니다".into());
+        }
         let mut u16s: Vec<u16> = Vec::with_capacity(text.len() + 1);
         // UTF-16 위치 → 코드 포인트 위치. cp_at[i] = UTF-16 위치 i 앞의 코드 포인트 수 (i 가 서로게이트 쌍 가운데면 그 쌍 앞)
         let mut cp_floor: Vec<usize> = Vec::with_capacity(text.len() + 1);
@@ -205,7 +213,12 @@ impl Kiwi {
                 return Err(format!("kiwi_analyze_w 실패: {msg}"));
             }
             let n = (self.res_word_num)(res, 0);
-            let mut out = Vec::with_capacity(n.max(0) as usize);
+            // 음수는 오류다. 예전에는 빈 토큰 목록으로 성공 처리해 빈 단위 열이 되었다.
+            if n < 0 {
+                (self.res_close)(res);
+                return Err(format!("kiwi_res_word_num 이 음수를 돌려줌: {n}"));
+            }
+            let mut out = Vec::with_capacity(n as usize);
             for i in 0..n {
                 let f = (self.res_form)(res, 0, i);
                 let t = (self.res_tag)(res, 0, i);
@@ -217,8 +230,13 @@ impl Kiwi {
                 }
                 let (p, l) = (p as usize, l as usize);
                 let max = cp_floor.len() - 1;
-                let b = cp_floor[p.min(max)];
-                let e = cp_ceil[(p + l).min(max)];
+                // 범위 밖 위치는 오류다. 예전에는 끝으로 clamp 해 길이 0 토큰을 만들었다.
+                if p > max || p + l > max {
+                    (self.res_close)(res);
+                    return Err(format!("kiwi_res_* 위치가 본문 범위 밖: start={p}, len={l}, 본문 UTF-16 길이={max}"));
+                }
+                let b = cp_floor[p];
+                let e = cp_ceil[p + l];
                 let form = CStr::from_ptr(f).to_string_lossy().into_owned();
                 let tag = py_tag(CStr::from_ptr(t).to_string_lossy().into_owned(), &form);
                 out.push(Token {
