@@ -169,9 +169,18 @@ check_rust_banned_emit() {
       return 0
     }
     {
-      if (match($0, /^([^:]+):([0-9]+):/, m)) {
-        check_hit(m[1], m[2] + 0)
-      }
+      # 세 번째 인자를 받는 match() 는 gawk 확장이라 mawk·BSD awk 에서 문법 오류가 난다.
+      # "파일:줄:내용" 을 index/substr 로 나눠 POSIX awk 에서도 같은 결과가 나오게 한다.
+      rec = $0
+      c1 = index(rec, ":")
+      if (c1 == 0) next
+      fname = substr(rec, 1, c1 - 1)
+      tail = substr(rec, c1 + 1)
+      c2 = index(tail, ":")
+      if (c2 == 0) next
+      lstr = substr(tail, 1, c2 - 1)
+      if (lstr !~ /^[0-9]+$/) next
+      check_hit(fname, lstr + 0)
     }
   ' "$hits_file")
   rc=$?
