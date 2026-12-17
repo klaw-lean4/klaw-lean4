@@ -189,8 +189,48 @@ fn clean_shards(d: &Path) {
     }
 }
 
+/// 경로를 절대 경로로 펴되, 존재하는 가장 깊은 조상까지만 정규화(심볼릭 링크 해소)하고
+/// 그 아래 아직 없는 조각은 어휘적으로 붙인다. `follow_final` 이 거짓이면 마지막 조각이
+/// 심볼릭 링크여도 따라가지 않는다(링크 이름 자체가 어느 폴더에 있는지를 본다).
+fn resolved(p: &Path, follow_final: bool) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    };
+    let (base, tail) = if follow_final {
+        (abs.clone(), None)
+    } else {
+        match (abs.parent(), abs.file_name()) {
+            (Some(parent), Some(name)) => (parent.to_path_buf(), Some(name.to_os_string())),
+            _ => (abs.clone(), None),
+        }
+    };
+    for anc in base.ancestors() {
+        if let Ok(c) = std::fs::canonicalize(anc) {
+            let mut r = c;
+            if let Ok(rest) = base.strip_prefix(anc) {
+                for comp in rest.components() {
+                    match comp {
+                        std::path::Component::Normal(x) => r.push(x),
+                        std::path::Component::ParentDir => {
+                            r.pop();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(name) = tail {
+                r.push(name);
+            }
+            return r;
+        }
+    }
+    abs
+}
+
 /// 같은 파일을 가리키는가. 서로 다른 이름의 하드링크는 정규화한 경로가 달라도 같은
-/// 파일이므로, 둘 다 있으면 장치·inode 도 견준다. 아직 없는 경로는 부모를 정규화해
+/// 파일이므로, 둘 다 있으면 장치·inode 도 견준다. 아직 없는 경로는 조상을 정규화해
 /// 견준다(심볼릭 링크·`./` 표기 차이로 같은 산출물을 두 번 여는 것을 막는다).
 fn same_path(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -202,21 +242,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
             }
         }
     }
-    let norm = |p: &Path| -> PathBuf {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            return c;
-        }
-        let parent = match p.parent() {
-            Some(x) if !x.as_os_str().is_empty() => x,
-            _ => Path::new("."),
-        };
-        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        match p.file_name() {
-            Some(f) => base.join(f),
-            None => base,
-        }
-    };
-    norm(a) == norm(b)
+    resolved(a, true) == resolved(b, true)
+}
+
+/// 산출물이 입력 디렉터리 안에 있는가. 이름 자체가 안에 있는 경우(`--shards` 안
+/// `*.jsonl` 은 연 뒤 정리 단계가 지운다)와, 밖의 심볼릭 링크가 안의 파일을
+/// 가리키는 경우(`--sem-dir` 캐시를 자른다) 모두 본다(#751 재리뷰).
+fn inside_dir(p: &Path, dir: &Path) -> bool {
+    let d = resolved(dir, true);
+    resolved(p, false).starts_with(&d) || resolved(p, true).starts_with(&d)
 }
 
 fn main() {
@@ -289,10 +323,27 @@ fn main() {
             inputs.push(("ord-deleg", p));
         }
     }
+    // 디렉터리 입력 안에 산출물을 두면 샤드 정리가 지우거나 캐시·모델 파일을
+    // 자르고도 종료 코드 0 이 되므로, 파일 입력과 마찬가지로 열기 전에 거부한다.
+    let mut input_dirs: Vec<(&str, &Path)> = vec![("sem-dir", cfg.sem_dir.as_path())];
+    if let Some(d) = &cfg.shards {
+        input_dirs.push(("shards", d.as_path()));
+    }
+    if let Some(d) = &cfg.rec_dir {
+        input_dirs.push(("rec-dir", d.as_path()));
+    }
+    if let Some(d) = &cfg.kiwi_model {
+        input_dirs.push(("kiwi-model", Path::new(d.as_str())));
+    }
     for (i, (what, p)) in outputs.iter().enumerate() {
         for (input, q) in &inputs {
             if same_path(Path::new(p), Path::new(q)) {
                 die(&format!("{what} {p}: 입력 --{input} 와 같은 파일입니다"));
+            }
+        }
+        for (input, d) in &input_dirs {
+            if inside_dir(Path::new(p), d) {
+                die(&format!("{what} {p}: 입력 --{input} 디렉터리 안에 있습니다"));
             }
         }
         for (other, q) in &outputs[..i] {

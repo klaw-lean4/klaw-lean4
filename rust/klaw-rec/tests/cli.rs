@@ -377,3 +377,66 @@ fn output_same_file_as_other_inputs_is_rejected() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn output_inside_input_dirs_is_rejected() {
+    // 산출물이 디렉터리 입력(`--shards`·`--sem-dir`·`--rec-dir`) 안에 있으면
+    // 샤드 정리가 연 파일을 지우거나 캐시를 자르고도 종료 코드 0 이던 자리
+    // (#751 재리뷰): 열기 전에 거부하고 안의 파일은 손대지 않는다.
+    let d = tmp("output_inside_dirs");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws = write_laws(&d, &[law("L1")]);
+    let cache = d.join("sem").join("L1.jsonl");
+    let cache_body = std::fs::read(&cache).unwrap();
+    let shards = d.join("shards");
+    std::fs::create_dir_all(&shards).unwrap();
+    let stale = shards.join("norm-00.jsonl");
+    std::fs::write(&stale, b"{\"old\":true}\n").unwrap();
+    let in_shards = shards.join("recs.jsonl");
+    std::fs::write(&in_shards, b"{\"id\":\"OLD\"}\n").unwrap();
+    let rec_dir = d.join("rec");
+    let in_rec = rec_dir.join("c.jsonl");
+    let shards2 = d.join("shards2");
+    let in_shards2 = shards2.join("recs.jsonl");
+    for extra in [
+        vec!["--shards", shards.to_str().unwrap(), "--out", in_shards.to_str().unwrap()],
+        vec!["--out", cache.to_str().unwrap()],
+        vec!["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", "{}", "--knp-collect", in_rec.to_str().unwrap()],
+        // 아직 없는 샤드 폴더 안 산출물도 거부한다(폴더를 만들지 않는다)
+        vec!["--shards", shards2.to_str().unwrap(), "--out", in_shards2.to_str().unwrap()],
+    ] {
+        let o = run(&d, &laws, &extra);
+        assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains("디렉터리 안"), "{extra:?}: {}", stderr(&o));
+    }
+    assert_eq!(std::fs::read(&in_shards).unwrap(), b"{\"id\":\"OLD\"}\n");
+    assert_eq!(std::fs::read(&stale).unwrap(), b"{\"old\":true}\n");
+    assert_eq!(std::fs::read(&cache).unwrap(), cache_body);
+    assert!(!rec_dir.join("c.jsonl").exists());
+    assert!(!d.join("shards2").exists());
+    // 심볼릭 링크로 우회해도 거부한다: 밖 링크가 캐시를 가리키거나,
+    // 샤드 안 링크 이름이 밖 파일을 가리키는 경우 모두다.
+    #[cfg(unix)]
+    {
+        let link_out = d.join("link-out.jsonl");
+        std::os::unix::fs::symlink(&cache, &link_out).unwrap();
+        let o = run(&d, &laws, &["--out", link_out.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+        let target = d.join("target.jsonl");
+        std::fs::write(&target, b"{\"id\":\"OLD\"}\n").unwrap();
+        let link_in = shards.join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link_in).unwrap();
+        let o = run(&d, &laws, &["--shards", shards.to_str().unwrap(), "--out", link_in.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"id\":\"OLD\"}\n");
+        assert_eq!(std::fs::read(&cache).unwrap(), cache_body);
+    }
+    // 이름 접두사만 같은 형제 폴더(`sem2`) 안 산출물은 정상이다.
+    let sem2 = d.join("sem2");
+    std::fs::create_dir_all(&sem2).unwrap();
+    let ok_out = sem2.join("recs.jsonl");
+    let o = run(&d, &laws, &["--shards", shards.to_str().unwrap(), "--out", ok_out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(std::fs::read_to_string(&ok_out).unwrap().contains("\"L1\""));
+    let _ = std::fs::remove_dir_all(&d);
+}
