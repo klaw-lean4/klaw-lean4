@@ -28,7 +28,7 @@ KLAW_OC=<인증키> rust/target/release/klaw-fetch --targets law --snapshot snap
 
 기본 속도는 초당 4건, 동시 요청 4개입니다(`fetch_all.sh <스냅샷> <rps> <workers>`). 공용 API이므로 올리지 않는 것을 권합니다.
 
-옵션은 스냅샷 디렉터리 앞에 둡니다. 모르는 옵션, 여분 위치 인자, 중복 옵션, 빈 값, 서로 충돌하는 조합(`--tier`와 `--targets`, `--no-nts`와 `--nts-*`, `--oc`와 `--oc-file`)은 수집 시작 전에 사용법 오류(종료 코드 2)로 거부합니다. `KLAW_FETCH_TARGETS`가 설정돼 있는데 비어 있으면 전체 수집으로 넓히지 않고 거부하므로, 전체 수집을 원하면 환경변수를 지우세요. 래퍼는 소스보다 낡은 `klaw-fetch` 바이너리를 그대로 실행하지 않고 다시 빌드하며, 빌드 산출물 위치는 `CARGO_TARGET_DIR`를 따릅니다. 저장소 `.cargo/config.toml`의 `build.target-dir`는 래퍼가 해석하지 않으므로, 그 설정을 쓰면 `CARGO_TARGET_DIR`도 같은 위치로 지정해야 합니다(지정하지 않으면 시작 전에 거부합니다). `RUSTFLAGS`가 설정돼 있으면 파일 수정 시각으로 판정하지 않고 `cargo`의 지문 판정에 맡겨 빌드 단계를 거칩니다.
+옵션은 스냅샷 디렉터리 앞에 둡니다. 모르는 옵션, 여분 위치 인자, 중복 옵션, 빈 값, 서로 충돌하는 조합(`--tier`와 `--targets`, `--no-nts`와 `--nts-*`, `--oc`와 `--oc-file`)은 수집 시작 전에 사용법 오류(종료 코드 2)로 거부합니다. `KLAW_FETCH_TARGETS`가 설정돼 있는데 비어 있으면 전체 수집으로 넓히지 않고 거부하므로, 전체 수집을 원하면 환경변수를 지우세요. 래퍼는 소스보다 낡은 `klaw-fetch` 바이너리를 그대로 실행하지 않고 다시 빌드하며, 빌드 산출물 위치는 `CARGO_TARGET_DIR`를 따릅니다. cargo가 읽는 설정(현재 디렉터리와 매니페스트 디렉터리의 모든 상위 `.cargo/config.toml`·`.cargo/config`, `$CARGO_HOME` 아래 두 파일)의 `build.target-dir`는 래퍼가 해석하지 않으므로, 그 설정을 쓰면 `CARGO_TARGET_DIR`도 같은 위치로 지정해야 합니다(지정하지 않으면 시작 전에 거부하고, 설정을 읽을 수 없어도 거부합니다). `RUSTFLAGS`가 설정돼 있으면 파일 수정 시각으로 판정하지 않고 `cargo`의 지문 판정에 맡겨 빌드 단계를 거칩니다.
 
 | 유형 | 내용 | 대략 건수(2026-12) |
 |---|---|---:|

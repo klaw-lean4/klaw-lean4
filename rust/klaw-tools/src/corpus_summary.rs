@@ -1139,6 +1139,7 @@ mod tests {
             .env("KLAW_FETCH_TARGETS", "law  admrul, ordin ")
             .env_remove("LAW_OC")
             .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
@@ -1158,6 +1159,7 @@ mod tests {
             .env_remove("KLAW_OC")
             .env_remove("LAW_OC")
             .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
@@ -1175,6 +1177,7 @@ mod tests {
             .env_remove("KLAW_OC")
             .env_remove("LAW_OC")
             .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
@@ -1192,6 +1195,7 @@ mod tests {
                 .env_remove("KLAW_OC")
                 .env_remove("LAW_OC")
                 .env_remove("CARGO_TARGET_DIR")
+                .env("CARGO_HOME", tmp.join("cargo-home-empty"))
                 .env_remove("RUSTFLAGS")
                 .env_remove("CARGO_ENCODED_RUSTFLAGS");
             for (key, value) in envs {
@@ -1382,6 +1386,56 @@ mod tests {
         assert_ne!(code, Some(0), "{stdout} {stderr}");
         assert!(!stdout.contains("ARG:"), "{stdout}");
         assert!(stderr.contains("CARGO_TARGET_DIR"), "{stderr}");
+        fs::remove_dir_all(&cargo_cfg_dir).unwrap();
+
+        // 상위 디렉터리의 .cargo/config(확장자 없음)에만 target-dir 가 있어도 거부한다.
+        let parent_cfg = tmp.join("parent/.cargo");
+        fs::create_dir_all(&parent_cfg).unwrap();
+        fs::create_dir_all(tmp.join("parent/child")).unwrap();
+        fs::write(parent_cfg.join("config"), "[build]\ntarget-dir = \"elsewhere\"\n").unwrap();
+        let out = Command::new("bash")
+            .arg(&fetch_all)
+            .args(["--oc", "k", "snap"])
+            .current_dir(tmp.join("parent/child"))
+            .env_remove("KLAW_FETCH_TARGETS")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("CARGO_TARGET_DIR"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // $CARGO_HOME/config 에만 target-dir 가 있어도 거부한다.
+        let cargo_home = tmp.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::write(
+            cargo_home.join("config"),
+            "build.target-dir = \"elsewhere\"\n",
+        )
+        .unwrap();
+        let cargo_home_arg = cargo_home.to_string_lossy().into_owned();
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[("CARGO_HOME", Some(&cargo_home_arg))],
+        );
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        assert!(stderr.contains("CARGO_TARGET_DIR"), "{stderr}");
+
+        // 설정 파일을 읽을 수 없으면(디렉터리) 침묵 통과하지 않고 명시 오류로 끝난다.
+        fs::create_dir_all(&cargo_cfg_dir).unwrap();
+        fs::create_dir(cargo_cfg_dir.join("config.toml")).unwrap();
+        let (code, stdout, stderr) = run(&fetch_all, &["--oc", "k", "snap"], &[]);
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        assert!(stderr.contains("읽을 수 없습니다"), "{stderr}");
         fs::remove_dir_all(&cargo_cfg_dir).unwrap();
 
         // 소스가 바이너리보다 새로우면 낡은 바이너리를 실행하지 않고 다시 빌드한다.

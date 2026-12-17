@@ -239,16 +239,56 @@ else
 fi
 
 # 빌드 산출물 위치는 CARGO_TARGET_DIR 를 따른다(상대 경로는 현재 디렉터리 기준).
-# 저장소 .cargo 설정의 build.target-dir 는 래퍼가 해석하지 않으므로, 설정돼 있는데
+# .cargo 설정의 build.target-dir 는 래퍼가 해석하지 않으므로, 설정돼 있는데
 # CARGO_TARGET_DIR 가 없으면 엉뚱한 위치의 낡은 바이너리를 실행하지 않고 거부한다.
 # (같은 위치를 CARGO_TARGET_DIR 로도 지정하면 그 값을 따른다.)
-if [ "${CARGO_TARGET_DIR+x}" != "x" ]; then
-  for cargo_config in "$repo_root/.cargo/config.toml" "$repo_root/rust/.cargo/config.toml"; do
-    if [ -f "$cargo_config" ] && grep -Eq '^[[:space:]]*target-dir[[:space:]]*=' "$cargo_config"; then
+# cargo 가 읽는 설정은 현재 디렉터리와 매니페스트 디렉터리의 모든 상위
+# .cargo/config.toml·.cargo/config 와 $CARGO_HOME(기본 $HOME/.cargo) 아래
+# 두 파일이므로, 그 전부를 검사한다. 설정을 읽지 못하면 침묵 통과하지 않는다.
+check_cargo_config() {
+  cargo_config="$1"
+  if [ ! -e "$cargo_config" ] && [ ! -L "$cargo_config" ]; then
+    return 0
+  fi
+  if [ ! -f "$cargo_config" ] || [ ! -r "$cargo_config" ]; then
+    echo "ERROR: cargo 설정을 읽을 수 없습니다: $cargo_config" >&2
+    exit 1
+  fi
+  grep_rc=0
+  grep -Eq '^[[:space:]]*(build\.)?target-dir[[:space:]]*=' "$cargo_config" || grep_rc=$?
+  case "$grep_rc" in
+    0)
       echo "ERROR: $cargo_config 에 build.target-dir 가 있습니다. 래퍼가 산출물 위치를 알 수 있게 CARGO_TARGET_DIR 도 같은 위치로 지정하세요." >&2
       exit 1
-    fi
+      ;;
+    1) ;;
+    *)
+      echo "ERROR: cargo 설정을 읽을 수 없습니다: $cargo_config" >&2
+      exit 1
+      ;;
+  esac
+}
+if [ "${CARGO_TARGET_DIR+x}" != "x" ]; then
+  for start_dir in "$PWD" "$repo_root/rust"; do
+    dir="$start_dir"
+    while :; do
+      check_cargo_config "$dir/.cargo/config.toml"
+      check_cargo_config "$dir/.cargo/config"
+      [ "$dir" = "/" ] && break
+      dir="$(dirname "$dir")"
+    done
   done
+  if [ -n "${CARGO_HOME:-}" ]; then
+    cargo_home="$CARGO_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    cargo_home="$HOME/.cargo"
+  else
+    cargo_home=""
+  fi
+  if [ -n "$cargo_home" ]; then
+    check_cargo_config "$cargo_home/config.toml"
+    check_cargo_config "$cargo_home/config"
+  fi
 fi
 if [ "${CARGO_TARGET_DIR+x}" = "x" ]; then
   [ -n "$CARGO_TARGET_DIR" ] || usage_error "CARGO_TARGET_DIR 가 비어 있습니다"
@@ -278,16 +318,19 @@ if [ -e "$bin" ] || [ -L "$bin" ]; then
     "$repo_root/rust-toolchain.toml" \
     "$repo_root/rust-toolchain" \
     "$repo_root/.cargo/config.toml" \
-    "$repo_root/rust/.cargo/config.toml"
+    "$repo_root/.cargo/config" \
+    "$repo_root/rust/.cargo/config.toml" \
+    "$repo_root/rust/.cargo/config"
   do
     [ -e "$src_path" ] || continue
     # 읽기 오류를 삼키면 낡은 바이너리를 그대로 실행할 수 있어, find 실패는
-    # "새 파일 없음"과 구분해 명시 오류로 돌린다.
-    if ! newer_list="$(find "$src_path" -newer "$bin" -print)"; then
+    # "새 파일 없음"과 구분해 명시 오류로 돌린다. 새 파일 전체 목록을 메모리에
+    # 담지 않게 첫 항목에서 멈춘다(-quit). 새 파일을 찾은 뒤의 탐색 오류는
+    # 이미 빌드 판정이 서 있어 건너뛰어도 판정이 바뀌지 않는다.
+    if ! newer="$(find "$src_path" -newer "$bin" -print -quit)"; then
       echo "ERROR: 소스 신선도를 확인할 수 없습니다(find 실패): $src_path" >&2
       exit 1
     fi
-    newer="${newer_list%%$'\n'*}"
     if [ -n "$newer" ]; then
       needs_build="true"
       build_reason="소스가 바이너리보다 새로움"
