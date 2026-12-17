@@ -851,25 +851,33 @@ fn main() {
             (vec![format!("조회 실패({e})")], false)
         }
     };
-    // 빌드 줄을 읽지 못한 사실이 하루 요약까지 숨는 것을 막는다 (#805). 유닛을 매번 failed 로
-    // 만들면 타이머 주기(2분)마다 실패 알림이 오므로, 상태가 바뀔 때 한 번만 알린다.
+    // 빌드 줄을 읽지 못한 사실이 하루 요약까지 숨는 것을 막는다 (#805). 타이머 주기(2분)마다
+    // 유닛을 failed 로 만들면 실패 알림이 쏟아지므로, 상태가 바뀔 때 한 번만 알린다.
     if mode == StatusMode::Check {
-        let prev_q = st.get("queue").and_then(JVal::as_str).unwrap_or("ok").to_string();
-        let q_state = if queue_err.is_some() { "fail" } else { "ok" };
-        if q_state != prev_q {
-            let (title, color, line_q) = match (&queue_err, q_state) {
-                (Some(e), _) => (
-                    "🟡 빌드 줄 상태를 읽지 못함",
-                    YELLOW,
-                    format!("빌드 줄: {e} (PATH 에 ~/.local/bin 이 있는지 보세요)"),
-                ),
-                _ => ("🟢 빌드 줄 상태 복구됨", GREEN, format!("빌드 줄: {head}")),
-            };
-            if notify(&cfg, title, color, &[line_q]) {
-                st.insert("queue".to_string(), JVal::Str(q_state.to_string()));
-            } else {
-                exit_code = 1;
+        let prev_q = st
+            .get("queue")
+            .and_then(JVal::as_str)
+            .unwrap_or("ok")
+            .to_string();
+        match (&queue_err, prev_q.as_str()) {
+            (Some(_), "fail") => {}
+            (Some(e), _) => {
+                let lines = [format!("빌드 줄: {e} (PATH 에 ~/.local/bin 이 있는지 보세요)")];
+                if notify(&cfg, "🟡 빌드 줄 상태를 읽지 못함", YELLOW, &lines) {
+                    st.insert("queue".to_string(), JVal::Str("fail".to_string()));
+                } else {
+                    exit_code = 1;
+                }
             }
+            (None, "fail") => {
+                let lines = [format!("빌드 줄: {head}")];
+                if notify(&cfg, "🟢 빌드 줄 상태 복구됨", GREEN, &lines) {
+                    st.insert("queue".to_string(), JVal::Str("ok".to_string()));
+                } else {
+                    exit_code = 1;
+                }
+            }
+            (None, _) => {}
         }
     }
     let mut metrics: Vec<String> = vals.iter().map(|(k, (v, _))| label(k, *v)).collect();
@@ -882,13 +890,13 @@ fn main() {
     } else {
         fails.join(", ")
     };
+    let queue_text = match &queue_err {
+        Some(e) => format!("{head} ({e})"),
+        None => head.clone(),
+    };
     let line = format!(
-        "{} · 빌드 줄: {head}{} · 실패한 klaw 유닛: {fails_text}",
-        metrics.join(" · "),
-        match &queue_err {
-            Some(e) => format!(" ({e})"),
-            None => String::new(),
-        },
+        "{} · 빌드 줄: {queue_text} · 실패한 klaw 유닛: {fails_text}",
+        metrics.join(" · ")
     );
     if mode == StatusMode::Daily {
         let bad = vals.values().any(|(_, lv)| *lv != "ok")

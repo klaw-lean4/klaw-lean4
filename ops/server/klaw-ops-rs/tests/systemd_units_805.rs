@@ -560,6 +560,13 @@ fn memory_limits_declare_swap_and_high() {
             .unwrap_or_else(|| panic!("{n} 에 MemoryMax 가 없다"));
         assert!(high > 0.0 && high < max, "{n}: MemoryHigh={high} 가 (0, {max}) 밖이다");
     }
+    // klaw-rc 는 tmux 와 Node.js(claude)를 cgroup 안에 남기고(KillMode=none) 돌리므로,
+    // 메모리 상한을 걸면 OOM killer 가 Remote Control 호스트를 사살한다 (#805).
+    let rc = unit_text("klaw-rc.service");
+    assert!(
+        !has(&rc, "Service", "MemoryMax"),
+        "klaw-rc.service: tmux·claude 를 품은 유닛에 MemoryMax 를 걸면 cgroup OOM 이 원격 제어를 죽인다"
+    );
 }
 
 #[test]

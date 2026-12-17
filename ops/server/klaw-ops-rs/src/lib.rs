@@ -188,9 +188,10 @@ fn cmd_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// 출력을 모으면서 `timeout` 안에 끝나지 않으면 자식을 죽이고 `TimedOut` 으로 끝난다.
+/// `run_limited`(#735) 를 `Output` 으로 감싼다. 상한을 넘기면 `TimedOut` 오류다.
 ///
-/// 파이프를 물린 손자 프로세스가 남아 있어도 매달리지 않도록 `try_wait` 로 직접 기다린다.
+/// 파이프를 물린 손자 프로세스가 남아 있어도 매달리지 않도록 자식 대기·파이프 읽기 모두
+/// 시간 상한을 둔다(#805).
 pub fn run_cmd_timeout(
     prog: &str,
     args: &[&str],
@@ -199,71 +200,24 @@ pub fn run_cmd_timeout(
     extra_env: &[(&str, &str)],
 ) -> std::io::Result<Output> {
     let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel();
-    let mut readers = 0;
-    if let Some(mut out) = stdout {
-        let tx = tx.clone();
-        readers += 1;
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            let _ = tx.send((0usize, buf));
-        });
-    }
-    if let Some(mut err) = stderr {
-        let tx = tx.clone();
-        readers += 1;
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            let _ = tx.send((1usize, buf));
-        });
-    }
-    drop(tx);
-
-    let Some(status) = wait_child_with_timeout(&mut child, timeout) else {
+    let out = run_limited(cmd, timeout, None)?;
+    let Some(status) = out.status else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("{prog} 가 {}초 안에 끝나지 않아 멈췄습니다", timeout.as_secs()),
         ));
     };
-    let mut out_buf = Vec::new();
-    let mut err_buf = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while readers > 0 && Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok((0, buf)) => {
-                out_buf = buf;
-                readers -= 1;
-            }
-            Ok((_, buf)) => {
-                err_buf = buf;
-                readers -= 1;
-            }
-            Err(_) => {
-                if readers == 0 {
-                    break;
-                }
-            }
-        }
-    }
     Ok(Output {
         status,
-        stdout: out_buf,
-        stderr: err_buf,
+        stdout: out.stdout.into_bytes(),
+        stderr: out.stderr.into_bytes(),
     })
 }
 
@@ -273,12 +227,7 @@ pub fn run_cmd(prog: &str, args: &[&str]) -> std::io::Result<Output> {
 
 /// 환경 변수를 얹어 실행한다. 오류 문구를 문자열로 가르는 호출부가 로케일을 고정할 때 쓴다.
 pub fn run_cmd_env(prog: &str, args: &[&str], envs: &[(&str, &str)]) -> std::io::Result<Output> {
-    let mut cmd = Command::new(prog);
-    cmd.args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.output()
+    run_cmd_timeout(prog, args, cmd_timeout(), None, envs)
 }
 
 pub fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {

@@ -244,10 +244,8 @@ fn user_unit(action: &str, unit: &str, dry: bool, timeout: Duration) -> Result<(
     if dry {
         return Ok(());
     }
-    // `--no-block`: 유닛이 멈추기를 기다리는 동안 감시 루프가 멈추면 watchdog 이 건강한 감시기를
-    // 죽인다(#805). 작업을 넣기만 하고 바로 돌아온다.
     let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "--no-block", action, unit]);
+    cmd.args(["--user", action, unit]);
     let out = run_limited(cmd, timeout, None).map_err(|e| format!("systemctl 실행 실패: {e}"))?;
     if out.timed_out {
         return Err(format!(

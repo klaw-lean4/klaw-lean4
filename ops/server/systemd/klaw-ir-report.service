@@ -13,7 +13,8 @@ ExecStart=%h/.local/bin/klaw-ir-report --tick
 MemoryMax=512M
 MemoryHigh=384M
 MemorySwapMax=0
-# git clone·fetch 가 네트워크를 기다리며 멈출 수 있다. 벽시계 타이머(10분)는 실행이 길어도
-# 밀리지 않으므로, 상한은 '멈춤'만 자르는 값으로 넉넉히 둔다 (#805).
+# 자식 호출(`git`·`klaw-tools`)은 프로그램이 `CMD_TIMEOUT_SECS`(기본 900초)로 끊고, 이 상한은
+# 보고서 한 번(여러 명령)이 통째로 멈추는 경우를 자르는 마지막 그물이다. 벽시계 타이머(10분)는
+# 실행이 길어도 밀리지 않으므로 넉넉히 둔다 (#735, #805).
 TimeoutStartSec=30min
 TimeoutStopSec=1min

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 const RETRY_SECS: f64 = 3600.0;
 /// 외부 명령(`git`·`klaw-tools`)의 기본 시간 상한(초). 이 상한이 없으면 멈춘 명령이 잠금을 쥔 채
-/// 무기한 매달려 이후 실행이 모두 "다른 보고서 생성이 돌고 있음" 으로 끝난다(#735, #805).
+/// 무기한 매달려 이후 실행이 모두 "다른 보고서 생성이 돌고 있음" 으로 끝난다(#735).
 const DEFAULT_CMD_TIMEOUT_SECS: f64 = 900.0;
 
 struct Publisher {
@@ -56,8 +56,8 @@ impl Publisher {
     ) -> Result<String, String> {
         let mut cmd = Command::new(prog);
         cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
-        if let Some(d) = cwd {
-            cmd.current_dir(d);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
         }
         if let Some(key) = self.cfg.get("SSH_KEY").filter(|s| !s.is_empty()) {
             cmd.env(
