@@ -452,7 +452,6 @@ impl GpuWorkerTelemetry {
             score: i32,
             is_cpu: bool,
             vram_mb: u64,
-            vram_known: bool,
         }
 
         let mut devices: Vec<VkDev> = Vec::new();
@@ -506,8 +505,8 @@ impl GpuWorkerTelemetry {
                         if let Ok(bytes) = bytes_str.parse::<u64>() {
                             if bytes >= 64 * 1024 * 1024 {
                                 // 힙 크기는 용량이라 장치 선택 순위에만 쓴다.
-                                // 여유 VRAM 측정값이 아니므로 vram_known은
-                                // 세우지 않는다.
+                                // 여유 VRAM 측정값이 아니므로 아래 매핑에서
+                                // 미상(`vram_known: false`)으로 둔다.
                                 cur.vram_mb = bytes / (1024 * 1024);
                             }
                         }
@@ -527,7 +526,7 @@ impl GpuWorkerTelemetry {
                     gpu_busy: false,
                     // 힙 용량(d.vram_mb)은 여유가 아니므로 미상 하한 0이다.
                     vram_free_mb: 0,
-                    vram_known: d.vram_known,
+                    vram_known: false,
                 },
                 gpu_name: d.name,
                 gpu_backend: "vulkan".to_string(),

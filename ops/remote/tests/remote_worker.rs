@@ -1062,6 +1062,7 @@ GPU1:
 	deviceID           = 0x7550
 	deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
 	deviceName         = AMD Radeon RX 9070 XT
+	size               = 17179869184
 GPU2:
 	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
 	deviceName         = llvmpipe (LLVM 17.0.6, 256 bits)
@@ -1070,7 +1071,7 @@ GPU2:
     assert_eq!(vk_det.gpu_backend, "vulkan");
     assert_eq!(vk_det.gpu_name.as_deref(), Some("AMD Radeon RX 9070 XT"));
     assert!(vk_det.telemetry.gpu && !vk_det.telemetry.gpu_busy);
-    // summary 텍스트에는 힙 크기가 없어 여유 VRAM은 미상이다.
+    // 힙 크기(size)가 있어도 용량일 뿐 여유가 아니므로 미상이다.
     assert!(!vk_det.telemetry.vram_known);
     assert_eq!(vk_det.telemetry.vram_free_mb, 0);
 
