@@ -43,6 +43,11 @@ re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의
 re_static!(add_eff, r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*(?:시행|\z)");
 re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하])목)?");
 re_static!(add_art_head_rx, r"제\d+조(?:의\d+)?\s*\(([^)]*)\)");
+// 부칙 조 경계 (#600): 문장·줄 첫머리의 제목 없는 조문과 새 부칙 머리.
+// 문장 중간의 조문 인용(`다만, 제99조의 개정규정은 ...`)은 첫머리가 아니라 경계가 아니고,
+// 타법 개정 지시문의 대상 조문(`제5조 중 "..."을 ...`)은 `add_art_boundaries` 가 걸러 낸다.
+re_static!(add_art_bare_rx, r"(?m)^[^\S\n]*(제\d+조(?:의\d+)?)(?:[^\S\n]+|$)");
+re_static!(add_addendum_head_rx, r"(?m)^[^\S\n]*부칙(?:[^\S\n]|<|$)");
 re_static!(add_quoted_law_rx, r"「([^」]{1,80})」");
 re_static!(amend_mark, r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]");
 re_static!(ymd_rx, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})");
@@ -50,7 +55,7 @@ re_static!(detc_deadline, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?
 re_static!(detc_art_rx, r"제(\d+)조(?:의(\d+))?");
 re_static!(detc_phrase_rx, r#"[‘“"']([^’”"'\n]{2,200})[’”"']"#);
 re_static!(detc_old_rx, r"^\s*\([^()]*전의\s*것");
-re_static!(detc_subunit_rx, r"^\s*제(\d+)항(?:\s*(?:전문|후문|본문|단서|전단|후단))?(?:\s*제(\d+)호(?:의(\d+))?)?");
+re_static!(detc_subunit_rx, r"^\s*(?:제(\d+)항(?:\s*(?:전문|후문|본문|단서|전단|후단))?)?\s*(?:제(\d+)호(?:의(\d+))?)?");
 re_static!(detc_partial_rx, r"중|가운데|부분|전단|후단|본문|단서");
 re_static!(detc_addenda_rx, r"부칙\s*\z");
 re_static!(detc_interim_stop, r"적용을\s*중지");
@@ -121,7 +126,6 @@ fn detc_mask_rxs() -> &'static [Regex] {
             rx(r"“[^”]*”"),
             rx(r#""[^"\n]*""#),
             rx(r"'[^'\n]*'"),
-            rx(r"\([^()]*\)"),
         ]
     })
 }
@@ -167,6 +171,47 @@ fn add_sent_split(s: &str) -> Vec<&str> {
     }
     out.push(&s[piece_start..]);
     out
+}
+
+/// 부칙 한 절 안의 조 경계: (문자 위치, 타법개정 조인가)
+///
+/// - 제목 있는 조문(`제1조(다른 법률의 개정)`)은 절 안 어디에 있어도 경계다.
+/// - 제목 없는 조문(`제2조 이 법은 ...`)과 새 부칙 머리(`부칙 <법률 ...>`)는 줄·절 첫머리에서만 경계다.
+///   문장 중간의 조문 인용(`다만, 제99조의 개정규정은 ...`)과 타법 개정 지시문의 대상 조문
+///   (`제5조 중 "..."을 ...`)을 조 경계로 오인하면 타법개정 상태가 엉뚱하게 끝난다 (#600).
+fn add_art_boundaries(sent: &str) -> Vec<(usize, bool)> {
+    let mut b: Vec<(usize, bool)> = Vec::new();
+    for c in add_art_head_rx().captures_iter(sent) {
+        let ttl = c.get(1).map_or("", |g| g.as_str());
+        let is_other = ttl.contains("다른") && (ttl.contains("개정") || ttl.contains("폐지"));
+        b.push((c.get(0).unwrap().start(), is_other));
+    }
+    for m in add_art_bare_rx().captures_iter(sent) {
+        // 조 번호 뒤 같은 줄 나머지가 타법 개정 지시문이면(`제5조 중 "..."을 ...`) 조 표제가 아니다
+        let tail = &sent[m.get(0).unwrap().end()..];
+        let rest = tail[..tail.find('\n').unwrap_or(tail.len())].trim_start();
+        if is_amend_directive(rest) {
+            continue;
+        }
+        b.push((m.get(0).unwrap().start(), false));
+    }
+    for m in add_addendum_head_rx().find_iter(sent) {
+        b.push((m.start(), false));
+    }
+    // 같은 자리에 겹치면 먼저 넣은 제목 있는 경계를 남긴다
+    b.sort_by_key(|&(p, _)| p);
+    b.dedup_by_key(|(p, _)| *p);
+    b
+}
+
+/// 타법 개정 지시문의 대상 조문 꼴인가: `제5조 중 "..."을 "..."로 한다`, `제5조부터 ...`
+fn is_amend_directive(rest: &str) -> bool {
+    const WORDS: &[&str] = &["중", "부터", "까지", "및", "또는", "각", "본문", "전단", "후단", "단서"];
+    if WORDS.iter().any(|w| rest.starts_with(w)) {
+        return true;
+    }
+    let mut ch = rest.chars();
+    matches!(ch.next(), Some('제')) && ch.next().is_some_and(|c| c.is_ascii_digit())
 }
 
 // ------------------------------------------------------------ 입력 (법령 JSON 가운데 검사에 쓰는 것만)
@@ -476,15 +521,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         let self_norm = norm(&l.name);
         let mut other_law_art = false;
         for sent in add_sent_split(add_text) {
-            let heads: Vec<(usize, bool)> = add_art_head_rx()
-                .captures_iter(sent)
-                .map(|c| {
-                    let pos = c.get(0).unwrap().start();
-                    let ttl = c.get(1).map_or("", |g| g.as_str());
-                    let is_other = ttl.contains("다른") && (ttl.contains("개정") || ttl.contains("폐지"));
-                    (pos, is_other)
-                })
-                .collect();
+            let heads: Vec<(usize, bool)> = add_art_boundaries(sent);
             let effs: Vec<(usize, String)> = add_eff()
                 .captures_iter(sent)
                 .map(|c| (c.get(0).unwrap().start(), c.get(1).unwrap().as_str().to_string()))
@@ -1729,9 +1766,39 @@ fn detc_mask(t: &str, tb: &[usize]) -> (String, Vec<usize>) {
             }
         }
     }
+    // 괄호는 겹친 것까지 한 번에 가린다. 안쪽만 가리면
+    // `(2020. 1. 1. 법률 제17000호(특별개정법)로 개정된 것)` 같은 개정연혁에서 바깥 `)` 가 남아
+    // `」` 로 끝나는 법령명을 못 찾는다 (#600). 가린 자리는 같은 수의 공백으로 바꾸므로 문자 인덱스는 그대로다.
+    let cur: String = out.iter().collect();
+    for (a, b) in balanced_paren_spans(&cur) {
+        for ch in &mut out[a..b] {
+            *ch = ' ';
+        }
+    }
     let ms: String = out.into_iter().collect();
     let mb = char_bytes(&ms);
     (ms, mb)
+}
+
+/// 짝이 맞는 괄호 구간을 문자 인덱스로 돌려준다(겹친 괄호 포함).
+///
+/// 안쪽 짝도 모두 돌려주므로 바깥 괄호가 닫히지 않은 원문(`(가(나)`)에서도 안쪽 짝은 가려진다
+/// (예전 `\\([^()]*\\)` 마스킹과 같은 자리를 가리면서 겹친 괄호까지 덮는다).
+fn balanced_paren_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, c) in s.chars().enumerate() {
+        match c {
+            '(' => stack.push(i),
+            ')' => {
+                if let Some(o) = stack.pop() {
+                    spans.push((o, i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
 }
 
 fn detc_jumun_str(fields: &HashMap<&str, String>) -> String {
@@ -2026,7 +2093,8 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
                     }
                     let tail_ms = &ms[mb[am_e_c]..mb[next_s_c]];
                     let (para, item) = if let Some(sub) = detc_subunit_rx().captures(tail_ms) {
-                        let p = small_int(&sub[1]);
+                        // 항 번호 없이 호만 가리키는 주문(`제2조 제1호`)도 호 단위 대상이다 (#600)
+                        let p = sub.get(1).map_or(0, |g| small_int(g.as_str()));
                         let it = if let Some(i_m) = sub.get(2) {
                             artnum(i_m.as_str(), sub.get(3).map_or("", |x| x.as_str()))?
                         } else {
@@ -2075,19 +2143,21 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
 }
 
 fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
-    if para == 0 {
+    if para == 0 && *item == Code::S(0) {
         return false;
     }
     let pcode = Code::S(para);
+    let mut seen = false;
     for a in arts {
         let mut ps: Vec<&Para> = a.paras.iter().filter(|p| p.no == pcode).collect();
         if ps.is_empty() {
-            if !a.paras.is_empty() && a.paras.iter().all(|p| p.no == Code::S(0)) {
+            if para != 0 && !a.paras.is_empty() && a.paras.iter().all(|p| p.no == Code::S(0)) {
                 ps = a.paras.iter().collect();
             } else {
                 continue;
             }
         }
+        seen = true;
         for p in ps {
             if p.deleted {
                 continue;
@@ -2101,6 +2171,11 @@ fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
                 }
             }
         }
+    }
+    // 항 번호 없이 호만 가리키는 주문인데 조문에 항 번호가 있어 검사할 항을 못 찾은 경우에는
+    // 대상을 지웠다고 단정하지 않는다(기존처럼 검출 쪽으로 둔다) (#600)
+    if para == 0 && !seen {
+        return false;
     }
     true
 }
@@ -2741,5 +2816,214 @@ mod tests {
         assert_eq!(ck.laws.len(), 1);
         assert!(!ck.laws[0].context);
         assert_eq!(ck.duplicate_faults().unwrap().len(), 1);
+    }
+
+    // 부칙 한 벌을 검사해 (종류:조) 목록으로 돌려준다 (#600)
+    fn addendum_fault_keys(name: &str, addendum: &str) -> Vec<String> {
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADD600",
+            "name": name,
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": addendum,
+            "articles": [{ "code": 1000, "text": "제1조(목적) 이 법은 시험을 목적으로 한다." }],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        ck.addendum_faults()
+            .iter()
+            .map(|f| {
+                let kind = f.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let art = f.get("dst_art").or_else(|| f.get("art")).map(|v| v.to_string()).unwrap_or_default();
+                format!("{kind}:{art}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn addendum_other_law_flag_resets_at_untitled_article_and_addendum_head() {
+        // #600: 제1조(다른 법률의 개정) 뒤에 오는 제목 없는 조문(제2조 이 법은 ...)이
+        // 타법개정 조문 상태를 끝내지 못하면 뒤따르는 `제99조의 개정규정` 이 침묵한다.
+        let untitled = concat!(
+            "제1조(다른 법률의 개정) 「타법」 일부를 다음과 같이 개정한다.\n",
+            "제2조 이 법은 공포한 날부터 시행한다. 다만, 제99조의 개정규정은 2026년 7월 1일부터 시행하고, ",
+            "제1조의 개정규정은 2026년 3월 1일부터 시행하며, 제1조의 개정규정은 2026년 9월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("부칙누수시험법", untitled);
+        assert!(
+            keys.iter().any(|k| k == "addendumDangling:99000"),
+            "타법개정 조문 뒤 무제목 조문은 타법개정 상태를 끝내야 함: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "addendumDateClash:1000"),
+            "제1조의 개정규정에 시행일이 둘 이상이면 충돌로 남아야 함: {keys:?}"
+        );
+
+        // 병합된 부칙 문자열에서 새 `부칙 <법률 ...>` 머리 뒤의 제목 없는 조문도 같은 경계다.
+        let merged = concat!(
+            "제1조(다른 법률의 개정) 「타법」 일부를 다음과 같이 개정한다.\n",
+            "부칙 <법률 제20000호, 2026. 1. 1.>\n",
+            "제1조 이 법은 공포한 날부터 시행한다. 다만, 제99조의 개정규정은 2026년 7월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("부칙누수시험법", merged);
+        assert!(
+            keys.iter().any(|k| k == "addendumDangling:99000"),
+            "새 부칙 머리 뒤의 제목 없는 조문도 타법개정 상태를 끝내야 함: {keys:?}"
+        );
+
+        // 대조군: 타법개정 조문 안의 개정규정은 여전히 자법 부칙 대상이 아니다.
+        let inside_other = concat!(
+            "제1조(다른 법률의 개정) ① 「타법」 일부를 다음과 같이 개정한다.\n",
+            "제5조 중 \"가\"를 \"나\"로 한다.\n",
+            "제7조의 개정규정은 2026년 7월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("부칙누수시험법", inside_other);
+        assert!(
+            !keys.iter().any(|k| k == "addendumDangling:7000"),
+            "타법개정 조문 안의 개정규정을 자법 것으로 오인하면 안 됨: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn detc_nested_amend_history_paren_keeps_law_name() {
+        // #600: 개정연혁 괄호 안에 다시 괄호가 있으면(`(2020. 1. 1. 법률 제17000호(특별개정법)로 개정된 것)`)
+        // 안쪽만 가려져 바깥 `)` 가 남고, 법령명(`」`)을 못 찾아 대상이 0건이 된다.
+        let dir = std::env::temp_dir().join(format!("klaw_detc_600_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("case1.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2023헌마9</사건번호>
+  <종국일자>20240115</종국일자>
+  <주문><p>「위헌시험법」(2020. 1. 1. 법률 제17000호(특별개정법)로 개정된 것) 제5조는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml).unwrap();
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(5000),
+            vec![Art {
+                deleted: false,
+                aeff: "20200101".into(),
+                paras: vec![],
+                amend: String::new(),
+                body: "제5조(시험) 시험은 다음과 같다.".into(),
+                note_detc_cases: vec![],
+            }],
+        );
+        let law = Law {
+            id: "UNS1".into(),
+            name: "위헌시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
+        assert_eq!(fs.len(), 1, "겹친 괄호 개정연혁 뒤에서도 대상 조문을 찾아야 함: {msgs:?}");
+        assert!(msgs[0].contains("제5조"), "{msgs:?}");
+    }
+
+    #[test]
+    fn detc_single_paragraph_item_target_detects_deleted_item() {
+        // #600: 항 번호 없는 조문의 `제2조 제1호` 위헌 주문이 호 삭제를 보지 못하고 M 을 방출한다.
+        let dir = std::env::temp_dir().join(format!("klaw_detc_600i_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("case1.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2023헌마9</사건번호>
+  <종국일자>20240115</종국일자>
+  <주문><p>「단일항시험법」 제2조 제1호는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml).unwrap();
+        let mk_art = |items: Vec<Item>| Art {
+            deleted: false,
+            aeff: "20200101".into(),
+            paras: vec![Para { no: Code::S(0), deleted: false, items }],
+            amend: String::new(),
+            body: "제2조(기준) 1. 삭제 2. 미성년자".into(),
+            note_detc_cases: vec![],
+        };
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(2000),
+            vec![mk_art(vec![
+                Item { no: Code::S(1000), subs: vec![], deleted: true },
+                Item { no: Code::S(2000), subs: vec![], deleted: false },
+            ])],
+        );
+        let law = Law {
+            id: "SP1".into(),
+            name: "단일항시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
+        assert!(fs.is_empty(), "이미 삭제된 제1호를 현행 원문에 있다고 하면 안 됨: {msgs:?}");
+
+        // 대조군: 남아 있는 제2호는 그대로 검출되어야 한다.
+        let xml_keep = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2023헌마9</사건번호>
+  <종국일자>20240115</종국일자>
+  <주문><p>「단일항시험법」 제2조 제2호는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml_keep).unwrap();
+        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
+        assert_eq!(fs.len(), 1, "남아 있는 제2호는 검출되어야 함: {msgs:?}");
+        assert!(msgs[0].contains("제2조 제2호"), "{msgs:?}");
+    }
+
+    #[test]
+    fn detc_mask_masks_nested_paren_spans_without_shifting_indexes() {
+        // 겹친 개정연혁 괄호는 바깥 구간까지 한 번에 가린다 (#600).
+        let s = "「시험법」(2020. 1. 1. 법률 제1호(별표)로 개정된 것) 제5조는 헌법에 위반된다.";
+        let tb = char_bytes(s);
+        let (ms, _mb) = detc_mask(s, &tb);
+        assert_eq!(ms.chars().count(), s.chars().count(), "마스킹은 문자 수를 바꾸지 않는다");
+        assert!(!ms.contains("법률 제1호"), "겹친 괄호 안쪽까지 가려야 함: {ms}");
+        assert!(ms.contains("「시험법」"), "{ms}");
+        assert!(ms.contains("제5조는"), "{ms}");
+
+        // 바깥 괄호가 닫히지 않은 원문에서도 안쪽 짝은 가린다(예전 정규식 마스킹과 같은 자리).
+        let s = "「시험법」 제5조 (미닫힘(안쪽) 끝";
+        let tb = char_bytes(s);
+        let (ms, _mb) = detc_mask(s, &tb);
+        assert!(ms.contains("(미닫힘"), "짝이 없는 바깥 괄호는 남는다: {ms}");
+        assert!(!ms.contains("(안쪽)"), "안쪽 짝은 가려야 함: {ms}");
     }
 }

@@ -5,9 +5,9 @@
 //! 이 판은 이웃을 정렬해 돌므로 dict 순서는 정렬된 DFS 의 역후위 순서다. 값은 열쇠로 찾아 쓰므로 순서는 결과에 닿지 않는다.
 
 use indexmap::IndexMap;
-use klaw_rec::text::level_of;
+use klaw_rec::text::{family_key, level_of};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub struct LawBrief {
     pub id: String,
@@ -18,6 +18,14 @@ pub struct LawBrief {
 
 const ROOT: &str = "ROOT";
 
+fn same_family(child_name: Option<&str>, parent_name: Option<&str>) -> bool {
+    let (Some(cn), Some(pn)) = (child_name, parent_name) else {
+        return false;
+    };
+    let cf = family_key(cn);
+    !cf.is_empty() && cf == family_key(pn)
+}
+
 /// refs 는 (src, dst) 들 (dst 가 None/빈 글이면 None)
 pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)>>(laws: &[LawBrief], refs: I) -> Map<String, Value> {
     let mut lv: IndexMap<&str, i64> = IndexMap::new();
@@ -27,6 +35,8 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
         names.insert(&l.id, l.name.as_deref());
     }
     let mut g: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut parents: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut edge_weight: HashMap<(String, String), usize> = HashMap::new();
     for (lid, v) in &lv {
         if *v <= 1 {
             g.entry(ROOT.into()).or_default().insert(lid.to_string());
@@ -43,18 +53,56 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
         let lb = lv.get(b.as_str()).copied().unwrap_or(9);
         let la = a.as_deref().and_then(|a| lv.get(a).copied()).unwrap_or(0);
         if lb < la {
-            g.entry(b).or_default().insert(a.unwrap());
+            let a = a.unwrap();
+            *edge_weight.entry((b.clone(), a.clone())).or_insert(0) += 1;
+            parents.entry(a.clone()).or_default().insert(b.clone());
+            g.entry(b).or_default().insert(a);
         }
     }
     let idom = dominators(&g, ROOT);
+    // 다중 상위법령 인용으로 직접 지배자가 ROOT 로 붕괴한 하위법령(lv > 1)은
+    // ROOT 도달 가능한 직계 상위법령 중 동일 법령군(근접 위계 우선)·인용 빈도·근접 위계·ID 순으로 주 상위법령을 선택해 위계 사슬을 보존한다 (#643).
+    let eff_parent = |x: &str| -> &str {
+        let p = idom[x].as_str();
+        if p != ROOT || lv.get(x).copied().unwrap_or(0) <= 1 {
+            return p;
+        }
+        let Some(cands) = parents.get(x) else {
+            return p;
+        };
+        let x_name = names.get(x).copied().flatten();
+        let best = cands
+            .iter()
+            .filter(|c| c.as_str() != ROOT && idom.contains_key(c.as_str()))
+            .max_by(|a, b| {
+                let sf_a = same_family(x_name, names.get(a.as_str()).copied().flatten());
+                let sf_b = same_family(x_name, names.get(b.as_str()).copied().flatten());
+                let lv_a = lv.get(a.as_str()).copied().unwrap_or(-1);
+                let lv_b = lv.get(b.as_str()).copied().unwrap_or(-1);
+                let fam_lv_a = if sf_a { lv_a } else { -1 };
+                let fam_lv_b = if sf_b { lv_b } else { -1 };
+                let w_a = edge_weight.get(&((*a).clone(), x.to_string())).copied().unwrap_or(0);
+                let w_b = edge_weight.get(&((*b).clone(), x.to_string())).copied().unwrap_or(0);
+                sf_a.cmp(&sf_b)
+                    .then_with(|| fam_lv_a.cmp(&fam_lv_b))
+                    .then_with(|| w_a.cmp(&w_b))
+                    .then_with(|| lv_a.cmp(&lv_b))
+                    .then_with(|| b.cmp(a))
+            });
+        best.map(|s| s.as_str()).unwrap_or(p)
+    };
     let mut out = Map::new();
     for (v, _) in idom.iter() {
         if v == ROOT {
             continue;
         }
         let mut chain = vec![];
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut x = v.as_str();
         loop {
+            if !seen.insert(x) {
+                break;
+            }
             if x != ROOT {
                 chain.push(match names.get(x) {
                     Some(Some(n)) => Value::String(n.to_string()),
@@ -62,8 +110,8 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
                     None => Value::String(x.to_string()),
                 });
             }
-            let p = idom[x].as_str();
-            if p == x {
+            let p = eff_parent(x);
+            if p == x || p == ROOT {
                 break;
             }
             x = p;
@@ -165,5 +213,59 @@ mod tests {
         assert_eq!(d["c"], "R");
         assert_eq!(d["d"], "c");
         assert_eq!(d["a"], "R");
+    }
+
+    #[test]
+    fn issue_643_multi_parent_delegation_chains_preserve_hierarchy() {
+        let brief = |id: &str, name: &str, kind: &str| LawBrief {
+            id: id.into(),
+            name: Some(name.into()),
+            kind: Some(kind.into()),
+            context: false,
+        };
+        let laws = vec![
+            brief("L1", "테스트법", "법률"),
+            brief("L2", "민법", "법률"),
+            brief("E1", "테스트법 시행령", "대통령령"),
+            brief("R1", "테스트법 시행규칙", "부령"),
+            brief("L3", "건축법", "법률"),
+            brief("L4", "지방자치법", "법률"),
+            brief("O1", "서울특별시 건축 조례", "조례"),
+        ];
+        let edge = |a: &str, b: &str| (Some(a.to_string()), Some(b.to_string()));
+        let refs = vec![
+            // E1 이 모법(L1) 1회 + 일반법(L2) 3회 인용 -> 명칭 계보 우선으로 ["테스트법", "테스트법 시행령"]
+            edge("E1", "L1"),
+            edge("E1", "L2"),
+            edge("E1", "L2"),
+            edge("E1", "L2"),
+            // R1 이 E1 과 L1 을 모두 인용 -> ["테스트법", "테스트법 시행령", "테스트법 시행규칙"]
+            edge("R1", "E1"),
+            edge("R1", "L1"),
+            // O1 이 L3 3회 + L4 1회 인용 -> 인용 빈도 우선으로 ["건축법", "서울특별시 건축 조례"]
+            edge("O1", "L3"),
+            edge("O1", "L3"),
+            edge("O1", "L3"),
+            edge("O1", "L4"),
+        ];
+        let chains = delegation_chains(&laws, refs);
+        assert_eq!(
+            chains.get("E1"),
+            Some(&serde_json::json!(["테스트법", "테스트법 시행령"])),
+            "다중 부모 시행령의 상위 법률 사슬이 소실됨: {:?}",
+            chains.get("E1")
+        );
+        assert_eq!(
+            chains.get("R1"),
+            Some(&serde_json::json!(["테스트법", "테스트법 시행령", "테스트법 시행규칙"])),
+            "시행규칙 전체 위계 사슬 복원 실패: {:?}",
+            chains.get("R1")
+        );
+        assert_eq!(
+            chains.get("O1"),
+            Some(&serde_json::json!(["건축법", "서울특별시 건축 조례"])),
+            "다중 부모 조례의 주 상위 법률 사슬 복원 실패: {:?}",
+            chains.get("O1")
+        );
     }
 }
