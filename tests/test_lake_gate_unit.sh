@@ -13,9 +13,19 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 
-# 고치기 전 게이트(HEAD = origin/develop)를 함께 돌려, 시험하는 결함이 실제로 있던 것인지 보인다.
-old_gate=$tmp/old_lake_gate.sh
-git -C "$root" show HEAD:scripts/lake_gate.sh > "$old_gate" 2>/dev/null || { old_gate=; rm -f "$tmp/old_lake_gate.sh"; }
+# 고치기 전 게이트를 함께 돌려, 시험하는 결함이 실제로 있던 것인지 보인다.
+# 작업 트리가 HEAD 와 다를 때만(고치는 중) 비교하고, 이미 머지된 상태에서는 건너뛴다.
+# 다른 게이트와 견주려면 `OLD_GATE=<경로> bash tests/test_lake_gate_unit.sh` 로 준다.
+old_gate=${OLD_GATE:-}
+if [ -z "$old_gate" ]; then
+  old_gate=$tmp/old_lake_gate.sh
+  if git -C "$root" show HEAD:scripts/lake_gate.sh > "$old_gate" 2>/dev/null && ! cmp -s "$old_gate" "$gate"; then
+    :
+  else
+    old_gate=
+  fi
+  [ -n "$old_gate" ] || echo "note: 고치기 전 게이트 비교는 건너뜁니다 (HEAD 와 scripts/lake_gate.sh 가 같음)"
+fi
 
 # 가짜 툴체인. 게이트는 `export PATH="$HOME/.elan/bin:$PATH"` 로 elan 을 먼저 보므로,
 # HOME 을 바꾸면 진짜 lake 대신 이 파일이 잡힌다.

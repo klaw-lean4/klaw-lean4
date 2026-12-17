@@ -115,6 +115,13 @@ fresh_case() {
   local name=$1 want=$2 d="$tmp/$1"; shift 2
   cp -a "$kernel" "$d"
   (cd "$d" && bash -s)
+  # 루트가 import 하지 않는 모듈은 `lake build` 가 짓지 않는다. 올레인이 있는 "빌됐지만 미임포트" 상태를
+  # 만들어 둔여야 게이트가 그 모듈을 커널에 넣는지(올레인이 없어서가 아니라)를 시험할 수 있다.
+  if [ -f "$d/KLawC/GateMutFresh.lean" ]; then
+    if ! (cd "$d" && PATH="$HOME/.elan/bin:$PATH" lake build KLawC.GateMutFresh) > "$d.prebuild" 2>&1; then
+      echo "FAIL $name: 미임포트 모듈 빌드 실패"; tail -20 "$d.prebuild"; fail=1; rm -rf "$d"; return
+    fi
+  fi
   if LAKE_GATE_FRESH=1 bash "$gate" "$d" "$d.log" "" --replay KLawC > "$d.out" 2>&1; then got=pass; else got=fail; fi
   if [ "$got" = "$want" ]; then
     echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
@@ -147,15 +154,19 @@ run gen_shard_type_error "$gen" fail KLawC/Shards <<< "sed -i 's/^#audit_axioms/
 run gen_shard_no_audit "$gen" fail KLawC/Shards <<< "sed -i '/^#audit_axioms/d' $shard"
 # 감사 줄 없는 빈 샤드를 하나 더 둠: 다른 샤드의 ok 로 가려지면 안 된다
 run gen_extra_shard "$gen" fail KLawC/Shards <<< "printf 'import KLawC.Core\n' > KLawC/Shards/S999.lean; sed -i '\$a import KLawC.Shards.S999' KLawC.lean"
-# 하위 버킷 디렉터리(b00/)의 샤드가 감사를 받지 않으면, 상위 Shards/Top.lean 의 ok 로 가려지면 안 된다 (#655)
+# 하위 버킷 디렉터리(b00/)의 샤드가 감사를 받지 않으면, 상위 Shards/*.lean 의 ok 로 가려지면 안 된다 (#655)
+# 루트가 import 하지 않는 모듈은 `lake build` 가 짓지 않으므로, "감사 줄이 없음"과 "짓지 않음"을 구분하려면
+# 루트가 그 모듈을 import 하게 해 빌드되게 둔다(생성기는 모든 샤드를 KLawC.lean 에서 import 한다).
 run gen_shard_nested_no_audit "$gen" fail KLawC/Shards <<'MUT'
 mkdir -p KLawC/Shards/b00
 printf 'import KLawC.AuditCmd\n' > KLawC/Shards/b00/S0.lean
+sed -i '$a import KLawC.Shards.b00.S0' KLawC.lean
 MUT
 # 대조군: 하위 버킷 샤드도 #audit_axioms 를 찍으면 통과한다
 run gen_shard_nested_clean "$gen" pass KLawC/Shards <<'MUT'
 mkdir -p KLawC/Shards/b00
 printf 'import KLawC.AuditCmd\n#audit_axioms\n' > KLawC/Shards/b00/S0.lean
+sed -i '$a import KLawC.Shards.b00.S0' KLawC.lean
 MUT
 # 접두 문자가 붙은 다른 샤드(XS000.lean)의 감사 ok 가 감사 없는 S000.lean 의 ok 로 부분일치 우회되면 안 된다 (#544)
 run gen_shard_partial_match_bypass "$gen" fail KLawC/Shards <<'MUT'
