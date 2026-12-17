@@ -538,7 +538,7 @@ impl Coordinator {
                     rejections.push(Rejection { job_id: jid, reason: "gpu_busy".into(), diffs: vec![] });
                     continue;
                 }
-                // 미상 VRAM(하한 0)은 요구량을 満た한 것으로 보지 않는다.
+                // 미상 VRAM(하한 0)은 요구량을 충족한 것으로 보지 않는다.
                 if job.req_gpu
                     && job.req_vram_mb > 0
                     && (!gpu_telemetry.vram_known || gpu_telemetry.vram_free_mb < job.req_vram_mb)

@@ -697,9 +697,15 @@ impl GpuWorkerTelemetry {
         if !probe.telemetry.vram_known {
             // 측정된 여유 0(가득 참)은 다른 백엔드 값으로 덮지 않는다. 미상일 때만 채운다.
             if let Some(extra) = Self::probe_cuda_gpu(busy_threshold_pct)
-                .or_else(|| Self::probe_rocm_gpu(busy_threshold_pct))
-                .or_else(|| Self::probe_drm_sysfs(busy_threshold_pct, None))
                 .filter(|extra| extra.telemetry.vram_known)
+                .or_else(|| {
+                    Self::probe_rocm_gpu(busy_threshold_pct)
+                        .filter(|extra| extra.telemetry.vram_known)
+                })
+                .or_else(|| {
+                    Self::probe_drm_sysfs(busy_threshold_pct, None)
+                        .filter(|extra| extra.telemetry.vram_known)
+                })
             {
                 probe.telemetry.vram_free_mb = extra.telemetry.vram_free_mb;
                 probe.telemetry.vram_known = true;
@@ -721,9 +727,15 @@ impl GpuWorkerTelemetry {
             let mut busy = false;
             if !vram_known {
                 if let Some(extra) = Self::probe_drm_sysfs(busy_threshold_pct, None)
-                    .or_else(|| Self::probe_cuda_gpu(busy_threshold_pct))
-                    .or_else(|| Self::probe_rocm_gpu(busy_threshold_pct))
                     .filter(|extra| extra.telemetry.vram_known)
+                    .or_else(|| {
+                        Self::probe_cuda_gpu(busy_threshold_pct)
+                            .filter(|extra| extra.telemetry.vram_known)
+                    })
+                    .or_else(|| {
+                        Self::probe_rocm_gpu(busy_threshold_pct)
+                            .filter(|extra| extra.telemetry.vram_known)
+                    })
                 {
                     free_mb = extra.telemetry.vram_free_mb;
                     vram_known = true;
