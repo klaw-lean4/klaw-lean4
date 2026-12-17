@@ -104,6 +104,12 @@ impl PgClient {
         Ok(())
     }
 
+    /// 단일 문장을 실행하고 그 출력(예: `INSERT … RETURNING id` 의 값)을 돌려준다.
+    /// 서브쿼리로 감싸면 `INSERT` 나 데이터 수정 `WITH` 를 쓸 수 없으므로 문장을 그대로 실행한다.
+    pub fn execute_returning(&self, sql: &str) -> Result<String> {
+        Ok(self.run_psql(sql, true)?.trim().to_string())
+    }
+
     pub fn query_json(&self, sql: &str) -> Result<Vec<Value>> {
         let trimmed = sql.trim_end().trim_end_matches(';');
         let wrapped = format!(

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::pg_client::{sql_array_text, sql_quote_bytes, sql_quote_str, PgClient};
+use crate::ES_KEYWORD_MAX_BYTES;
 
 pub fn parse_date(raw: &str) -> Option<NaiveDate> {
     static RX: OnceLock<Regex> = OnceLock::new();
@@ -107,6 +108,94 @@ pub fn format_daterange(start: NaiveDate, end: Option<NaiveDate>) -> String {
         None => format!("[{},)", start.format("%Y-%m-%d")),
         Some(e) => format!("[{},{})", start.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
     }
+}
+
+/// Elasticsearch keyword 필드(mst·law_id·kind·level·part 등)의 UTF-8 바이트 상한.
+/// 스키마의 CHECK, 적재기 검증, db/es_index_template.json 의 ignore_above 가 같은 값을 쓴다 (#695).
+fn abbreviate(value: &str) -> String {
+    let mut s: String = value.chars().take(40).collect();
+    if s.len() < value.len() {
+        s.push('…');
+    }
+    s
+}
+
+fn check_keyword_len(what: &str, value: &str) -> Result<()> {
+    let bytes = value.len();
+    if bytes == 0 || bytes > ES_KEYWORD_MAX_BYTES {
+        bail!(
+            "{what} 길이가 1..{ES_KEYWORD_MAX_BYTES}바이트를 벗어남({bytes}바이트): {:?}",
+            abbreviate(value)
+        );
+    }
+    Ok(())
+}
+
+/// 적재기가 만드는 유효 구간 문자열(`[하한,상한)` / `[하한,)`)만 받아들인다.
+/// 하한이 비었거나 구간이 비면(상한 <= 하한) 저장 전에 거부한다 (#695).
+fn parse_generated_valid_range(valid: &str) -> Option<(NaiveDate, Option<NaiveDate>)> {
+    let v = valid.trim();
+    let rest = v.strip_prefix('[')?.strip_suffix(')')?;
+    let (lo, hi) = rest.split_once(',')?;
+    let lo = NaiveDate::parse_from_str(lo.trim(), "%Y-%m-%d").ok()?;
+    let hi_trim = hi.trim();
+    let hi = if hi_trim.is_empty() {
+        None
+    } else {
+        Some(NaiveDate::parse_from_str(hi_trim, "%Y-%m-%d").ok()?)
+    };
+    Some((lo, hi))
+}
+
+/// 적재 전에 스키마 계약(길이·구간·음수)을 먼저 검사한다.
+/// DB CHECK 에 닿기 전에 어떤 판본·조문이 계약을 어겼는지 보고한다 (#695).
+pub fn validate_version_records(records: &[VersionRecord]) -> Result<()> {
+    for r in records {
+        check_keyword_len("law_version.mst", &r.mst)?;
+        check_keyword_len("law_version.law_id", &r.law_id)?;
+        check_keyword_len("law_version.kind", &r.kind)?;
+        check_keyword_len("law.level", &r.level)?;
+        let Some((lo, hi)) = parse_generated_valid_range(&r.valid) else {
+            bail!("판본 {} 의 유효 구간 형식이 잘못됨: {:?}", r.mst, r.valid);
+        };
+        if lo != r.effective {
+            bail!(
+                "판본 {} 의 유효 구간 하한({})이 시행일({})과 다름",
+                r.mst,
+                lo.format("%Y-%m-%d"),
+                r.effective.format("%Y-%m-%d")
+            );
+        }
+        if hi.is_some_and(|h| h <= lo) {
+            bail!("판본 {} 의 유효 구간이 비어 있음: {:?}", r.mst, r.valid);
+        }
+        for a in &r.articles {
+            check_keyword_len("article.part", &a.part)?;
+            if a.jo < 0 || a.jo_br < 0 || a.ord < 0 {
+                bail!(
+                    "조문 {}/{}/{} (판본 {}) 의 jo·jo_br·ord 가 음수",
+                    a.part, a.jo, a.jo_br, a.mst
+                );
+            }
+            let Some((alo, ahi)) = parse_generated_valid_range(&a.valid) else {
+                bail!("조문 {}/{} (판본 {}) 의 유효 구간 형식이 잘못됨: {:?}", a.part, a.jo, a.mst, a.valid);
+            };
+            if alo < r.effective {
+                bail!(
+                    "조문 {}/{} (판본 {}) 의 유효 구간 하한({})이 판 시행일({})보다 이름",
+                    a.part,
+                    a.jo,
+                    a.mst,
+                    alo.format("%Y-%m-%d"),
+                    r.effective.format("%Y-%m-%d")
+                );
+            }
+            if ahi.is_some_and(|h| h <= alo) {
+                bail!("조문 {}/{} (판본 {}) 의 유효 구간이 비어 있음: {:?}", a.part, a.jo, a.mst, a.valid);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// XML 주석을 제거한 사본을 만든다. CDATA 안의 `<!--`는 주석이 아니다 (#637).
@@ -713,7 +802,7 @@ pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
 
 fn next_effective_subquery(law_id: &str, mst: &str, after_date: &str) -> String {
     format!(
-        "(SELECT effective FROM law_version WHERE law_id = {} AND mst <> {} AND effective > {}::date ORDER BY effective ASC LIMIT 1)",
+        "(SELECT effective FROM public.law_version WHERE law_id = {} AND mst <> {} AND effective > {}::date ORDER BY effective ASC LIMIT 1)",
         sql_quote_str(law_id),
         sql_quote_str(mst),
         sql_quote_str(after_date)
@@ -760,32 +849,79 @@ fn article_valid_range_sql(
     }
 }
 
+/// 1시간 넘게 `running` 인 적재 행을 중단된 적재로 닫는다.
+/// 적재 프로세스가 죽으면 `failed` 를 쓸 주체가 없으므로, 다음 적재가 시작할 때 정리한다 (#695).
+pub fn build_load_stale_log_sql() -> String {
+    "UPDATE public.load_log SET status = 'failed', finished_at = now(), \
+     note = left(note || ' / 중단된 적재(running 잔류)로 실패 처리', 4000) \
+     WHERE status = 'running' AND started_at < now() - interval '1 hour';"
+        .to_string()
+}
+
+/// 적재 시작 행. 적재 본문과 다른 트랜잭션에서 먼저 기록해, 본문이 되돌아가도 실행 사실과 경계가 남는다 (#695).
+pub fn build_load_log_start_sql(fetched_on: NaiveDate, kinds: &[String], note: &str) -> String {
+    format!(
+        "INSERT INTO public.load_log (snap_date, kinds, status, note) VALUES ({}::date, {}, 'running', {}) RETURNING id;",
+        sql_quote_str(&fetched_on.format("%Y-%m-%d").to_string()),
+        sql_array_text(kinds),
+        sql_quote_str(note)
+    )
+}
+
+/// 실패한 적재를 닫는다. 본문 트랜잭션이 되돌아간 뒤 별도 트랜잭션(autocommit)에서 실행한다 (#695).
+pub fn build_load_log_failed_sql(log_id: i64, message: &str) -> String {
+    let brief: String = message
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(1000)
+        .collect();
+    format!(
+        "UPDATE public.load_log SET finished_at = now(), status = 'failed', note = left(note || ' / 실패: ' || {}, 4000) WHERE id = {log_id};",
+        sql_quote_str(&brief)
+    )
+}
+
 pub fn build_load_sql(
     records: &[VersionRecord],
     fetched_on: NaiveDate,
     kinds: &[String],
     note: &str,
+    log_id: Option<i64>,
 ) -> String {
-    let mut lines = vec!["BEGIN;".to_string()];
+    let mut lines: Vec<String> = Vec::new();
+    // SQL 파일(--sql-out)로 내보낼 때는 시작 행을 같은 세션의 별도 트랜잭션으로 먼저 남기고
+    // 아래에서 currval 로 잇는다. 실행 경로는 호출자가 log_id 를 넘긴다 (#695).
+    if log_id.is_none() {
+        lines.push(build_load_stale_log_sql());
+        lines.push("BEGIN;".into());
+        lines.push(build_load_log_start_sql(fetched_on, kinds, note));
+        lines.push("COMMIT;".into());
+    }
+    let log_ref = match log_id {
+        Some(id) => id.to_string(),
+        None => "currval(pg_get_serial_sequence('public.load_log', 'id'))".to_string(),
+    };
+    lines.push("BEGIN;".into());
+    // outbox 의 seq 순서와 커밋 순서를 같게 만드는 쓰기 잠금을 먼저 잡는다 (#695).
+    // 잠금은 이 트랜잭션이 끝날 때 풀리므로, 동시 적재는 여기서 줄을 서고 seq 도 커밋 순서로 배정된다.
+    lines.push("SELECT public.klaw_outbox_write_lock();".into());
     let total_files = records.len();
     let total_laws: HashSet<&str> = records.iter().map(|r| r.law_id.as_str()).collect();
     let total_articles: usize = records.iter().map(|r| r.articles.len()).sum();
     let total_dups: usize = records.iter().map(|r| r.dup_articles).sum();
 
-    lines.push(format!(
-        "WITH _log AS (INSERT INTO load_log (snap_date, kinds, status, note) VALUES ({}::date, {}, 'running', {}) RETURNING id) SELECT id FROM _log;",
-        sql_quote_str(&fetched_on.format("%Y-%m-%d").to_string()),
-        sql_array_text(kinds),
-        sql_quote_str(note)
-    ));
-
-    let mut seen_hashes = HashSet::new();
+    // 원문 정체성은 (내용 해시, 적재 종류)다. 같은 바이트가 law·ordin 양쪽에 쓰여도 둘 다 남긴다 (#695).
+    let mut seen_docs: HashSet<(&str, &str)> = HashSet::new();
     for r in records {
-        if !seen_hashes.insert(&r.raw_hash) {
+        if !seen_docs.insert((r.raw_hash.as_str(), r.kind.as_str())) {
             continue;
         }
         lines.push(format!(
-            "INSERT INTO raw_doc (hash, kind, fetched_on, xml) VALUES ({}, {}, {}::date, {}) ON CONFLICT (hash) DO NOTHING;",
+            "INSERT INTO public.raw_doc (hash, kind, fetched_on, xml) VALUES ({}, {}, {}::date, {}) ON CONFLICT (hash, kind) DO NOTHING;",
             sql_quote_str(&r.raw_hash),
             sql_quote_str(&r.kind),
             sql_quote_str(&r.fetched_on.format("%Y-%m-%d").to_string()),
@@ -819,7 +955,7 @@ pub fn build_load_sql(
     }
     for r in latest_laws.values() {
         lines.push(format!(
-            "INSERT INTO law (law_id, kind, level) VALUES ({}, {}, {}) ON CONFLICT (law_id) DO UPDATE SET level = EXCLUDED.level;",
+            "INSERT INTO public.law (law_id, kind, level) VALUES ({}, {}, {}) ON CONFLICT (law_id) DO UPDATE SET level = EXCLUDED.level;",
             sql_quote_str(&r.law_id),
             sql_quote_str(&r.kind),
             sql_quote_str(&r.level)
@@ -835,23 +971,24 @@ pub fn build_load_sql(
         let law_q = sql_quote_str(&r.law_id);
         let mst_q = sql_quote_str(&r.mst);
         lines.push(format!(
-            "WITH _del_ver AS (DELETE FROM law_version WHERE law_id = {law_q} AND mst <> {mst_q} AND effective = {eff_sql} RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"
+            "WITH _del_ver AS (DELETE FROM public.law_version WHERE law_id = {law_q} AND mst <> {mst_q} AND effective = {eff_sql} RETURNING mst) INSERT INTO public.es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"
         ));
         lines.push(format!(
-            "WITH _upd_art AS (UPDATE article a SET valid = daterange(CASE WHEN lower(a.valid) < {eff_sql} THEN lower(a.valid) ELSE v.effective END, {eff_sql}, '[)') FROM law_version v WHERE a.mst = v.mst AND a.law_id = {law_q} AND a.mst <> {mst_q} AND v.effective < {eff_sql} AND (upper_inf(a.valid) OR upper(a.valid) > {eff_sql}) RETURNING a.mst), _upd_ver AS (UPDATE law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {law_q} AND mst <> {mst_q} AND effective < {eff_sql} AND (upper_inf(valid) OR upper(valid) > {eff_sql}) RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"
+            "WITH _upd_art AS (UPDATE public.article a SET valid = daterange(CASE WHEN lower(a.valid) < {eff_sql} THEN lower(a.valid) ELSE v.effective END, {eff_sql}, '[)') FROM public.law_version v WHERE a.mst = v.mst AND a.law_id = {law_q} AND a.mst <> {mst_q} AND v.effective < {eff_sql} AND (upper_inf(a.valid) OR upper(a.valid) > {eff_sql}) RETURNING a.mst), _upd_ver AS (UPDATE public.law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {law_q} AND mst <> {mst_q} AND effective < {eff_sql} AND (upper_inf(valid) OR upper(valid) > {eff_sql}) RETURNING mst) INSERT INTO public.es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"
         ));
         lines.push(format!(
-            "INSERT INTO law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash) VALUES ({mst_q}, {law_q}, {}, {prom_sql}, {}, {eff_sql}, {}, {}) ON CONFLICT (mst) DO UPDATE SET name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, promul_no = EXCLUDED.promul_no, effective = EXCLUDED.effective, valid = EXCLUDED.valid, raw_hash = EXCLUDED.raw_hash;",
+            "INSERT INTO public.law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash, raw_kind) VALUES ({mst_q}, {law_q}, {}, {prom_sql}, {}, {eff_sql}, {}, {}, {}) ON CONFLICT (mst) DO UPDATE SET name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, promul_no = EXCLUDED.promul_no, effective = EXCLUDED.effective, valid = EXCLUDED.valid, raw_hash = EXCLUDED.raw_hash, raw_kind = EXCLUDED.raw_kind;",
             sql_quote_str(&r.name),
             sql_quote_str(&r.promul_no),
             valid_range_sql(&r.valid, &r.law_id, &r.mst),
-            sql_quote_str(&r.raw_hash)
+            sql_quote_str(&r.raw_hash),
+            sql_quote_str(&r.kind)
         ));
-        lines.push(format!("DELETE FROM article WHERE mst = {mst_q};"));
+        lines.push(format!("DELETE FROM public.article WHERE mst = {mst_q};"));
         for a in &r.articles {
             let body_json = serde_json::to_string(&a.body).unwrap_or_else(|_| "{}".into());
             lines.push(format!(
-                "INSERT INTO article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}::jsonb, {});",
+                "INSERT INTO public.article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}::jsonb, {});",
                 sql_quote_str(&a.mst),
                 sql_quote_str(&a.law_id),
                 sql_quote_str(&a.part),
@@ -865,13 +1002,13 @@ pub fn build_load_sql(
             ));
         }
         lines.push(format!(
-            "INSERT INTO es_outbox (mst, op) VALUES ({}, 'upsert');",
+            "INSERT INTO public.es_outbox (mst, op) VALUES ({}, 'upsert');",
             sql_quote_str(&r.mst)
         ));
     }
 
     lines.push(format!(
-        "UPDATE load_log SET finished_at = now(), files_loaded = {total_files}, laws_loaded = {}, articles_loaded = {total_articles}, dup_articles = {total_dups}, status = 'ok' WHERE id = currval(pg_get_serial_sequence('load_log', 'id'));",
+        "UPDATE public.load_log SET finished_at = now(), files_loaded = {total_files}, laws_loaded = {}, articles_loaded = {total_articles}, dup_articles = {total_dups}, status = 'ok' WHERE id = {log_ref};",
         total_laws.len()
     ));
     lines.push("COMMIT;".into());
@@ -970,10 +1107,14 @@ pub fn run(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(e) => { eprintln!("load: {e:#}"); return 1; }
     };
-    let sql = build_load_sql(&records, fetched_on, &db_kinds, &note);
+    if let Err(e) = validate_version_records(&records) {
+        eprintln!("load: {e:#}");
+        return 1;
+    }
     let total_articles: usize = records.iter().map(|r| r.articles.len()).sum();
     let total_dups: usize = records.iter().map(|r| r.dup_articles).sum();
     if !sql_out.is_empty() {
+        let sql = build_load_sql(&records, fetched_on, &db_kinds, &note, None);
         if let Err(e) = fs::write(&sql_out, &sql) {
             eprintln!("SQL 쓰기 실패: {e}");
             return 1;
@@ -982,7 +1123,26 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     let pg = PgClient::new(&dsn, &psql_cmd);
+    // 시작 행은 적재 본문과 다른 트랜잭션에 먼저 남긴다. 본문이 되돌아가도 이 줄은 남아,
+    // 실패한 적재를 failed 로 닫을 수 있다 (#695).
+    if let Err(e) = pg.execute_script(&build_load_stale_log_sql()) {
+        eprintln!("적재 이력 정리 실패: {e}");
+        return 1;
+    }
+    let log_id = match pg.execute_returning(&build_load_log_start_sql(fetched_on, &db_kinds, &note)) {
+        Ok(s) => s.trim().parse::<i64>().ok(),
+        Err(e) => { eprintln!("적재 이력 시작 행 기록 실패: {e}"); return 1; }
+    };
+    let Some(log_id) = log_id else {
+        eprintln!("적재 이력 시작 행의 id 를 읽지 못했습니다");
+        return 1;
+    };
+    let sql = build_load_sql(&records, fetched_on, &db_kinds, &note, Some(log_id));
     if let Err(e) = pg.execute_script(&sql) {
+        let msg = format!("{e:#}");
+        if let Err(mark) = pg.execute_script(&build_load_log_failed_sql(log_id, &msg)) {
+            eprintln!("적재 실패 상태 기록 실패: {mark}");
+        }
         eprintln!("적재 실패: {e}");
         return 1;
     }
@@ -1008,9 +1168,60 @@ mod tests {
 
     #[test]
     fn build_load_sql_updates_load_log_by_currval() {
-        let sql = build_load_sql(&[], NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), &["law".into()], "test");
-        assert!(sql.contains("WHERE id = currval(pg_get_serial_sequence('load_log', 'id'));"));
-        assert!(!sql.contains("SELECT max(id) FROM load_log"));
+        let sql = build_load_sql(
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            &["law".into()],
+            "test",
+            None,
+        );
+        assert!(sql.contains(
+            "WHERE id = currval(pg_get_serial_sequence('public.load_log', 'id'));"
+        ));
+        assert!(!sql.contains("SELECT max(id) FROM public.load_log"));
+    }
+
+    #[test]
+    fn load_log_start_and_failed_rows_are_written_outside_the_load_transaction() {
+        // 시작 행은 본문 트랜잭션 앞에서 COMMIT 되고, 본문 실패는 별도 UPDATE 로 failed 가 된다 (#695).
+        let sql = build_load_sql(
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            &["law".into()],
+            "note",
+            None,
+        );
+        let start = sql
+            .find("INSERT INTO public.load_log (snap_date, kinds, status, note)")
+            .expect("시작 행 INSERT 누락");
+        let marker = sql
+            .find("SELECT public.klaw_outbox_write_lock();")
+            .expect("outbox 쓰기 잠금 누락");
+        let commit = sql.find("COMMIT;").expect("COMMIT 누락");
+        assert!(start < commit && commit < marker, "시작 행이 본문 트랜잭션과 분리되지 않음: {sql}");
+        assert!(
+            sql.starts_with("UPDATE public.load_log SET status = 'failed'"),
+            "crash 로 남은 running 행을 정리하는 문장이 먼저 와야 함: {sql}"
+        );
+
+        let failed = build_load_log_failed_sql(7, "psql 실행 실패 (rc=Some(3)):\nERROR:  1\nERROR:  중복 키");
+        assert!(failed.contains("status = 'failed'"));
+        assert!(failed.contains("WHERE id = 7;"));
+        assert!(!failed.contains('\n'), "실패 메시지 개행이 SQL 리터럴을 깨면 안 됨: {failed}");
+
+        let with_id = build_load_sql(
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+            &["law".into()],
+            "note",
+            Some(42),
+        );
+        assert!(with_id.contains("WHERE id = 42;"));
+        assert!(!with_id.contains("currval("), "id 를 넘기면 currval 에 기대지 않아야 함: {with_id}");
+        assert!(
+            !with_id.contains("INSERT INTO public.load_log"),
+            "id 를 넘기면 시작 행을 다시 넣으면 안 됨: {with_id}"
+        );
     }
 
     #[test]
@@ -1045,21 +1256,21 @@ mod tests {
             }],
             dup_articles: 0,
         };
-        let sql = build_load_sql(&[rec], eff, &["law".into()], "unit-test");
+        let sql = build_load_sql(&[rec], eff, &["law".into()], "unit-test", None);
         assert!(
-            sql.contains("DELETE FROM law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective = '2026-06-01'::date RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"),
+            sql.contains("DELETE FROM public.law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective = '2026-06-01'::date RETURNING mst) INSERT INTO public.es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"),
             "동일 시행일 구판 교체 및 delete outbox CTE 누락: {sql}"
         );
         assert!(
-            sql.contains("RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"),
+            sql.contains("RETURNING mst) INSERT INTO public.es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"),
             "구판 valid 종료 시 구판 mst upsert outbox CTE 누락: {sql}"
         );
         assert!(
-            sql.contains("INSERT INTO es_outbox (mst, op) VALUES ('law:200', 'upsert');"),
+            sql.contains("INSERT INTO public.es_outbox (mst, op) VALUES ('law:200', 'upsert');"),
             "신판 mst upsert outbox 누락: {sql}"
         );
         assert!(
-            sql.contains("CASE WHEN (SELECT effective FROM law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective > '2026-06-01'::date ORDER BY effective ASC LIMIT 1) IS NOT NULL AND '2026-09-01'::date >="),
+            sql.contains("CASE WHEN (SELECT effective FROM public.law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective > '2026-06-01'::date ORDER BY effective ASC LIMIT 1) IS NOT NULL AND '2026-09-01'::date >="),
             "유예 조문 지연 적재 시 소속 판 시행일 기준 상한 조회 및 하한 클램핑 누락: {sql}"
         );
     }
@@ -1357,9 +1568,15 @@ mod tests {
             "대통령령",
             "신판 본문",
         );
-        let sql = build_load_sql(&[old, new], NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(), &["law".into()], "test");
+        let sql = build_load_sql(
+            &[old, new],
+            NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+            &["law".into()],
+            "test",
+            None,
+        );
         assert!(
-            sql.contains("INSERT INTO law (law_id, kind, level) VALUES ('law:001234', 'law', '대통령령')"),
+            sql.contains("INSERT INTO public.law (law_id, kind, level) VALUES ('law:001234', 'law', '대통령령')"),
             "법령 위계는 오래된 판본이 아니라 최신 판본의 것을 써야 함: {sql}"
         );
         assert!(!sql.contains("'law', '총리령·부령'"));
