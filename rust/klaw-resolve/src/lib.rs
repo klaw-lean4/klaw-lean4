@@ -293,9 +293,10 @@ macro_rules! rx {
 }
 
 // CITE: 파이썬의 두 뒤보기 `(?<![가-힣])` 는 뺐다. 그 갈래로 맞으면 바로 앞 글자를 보고, 한글이면 한 글자 뒤에서 다시 찾는다(cite_iter).
-rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
+// #628: `제 5조`·`제5조의 2` 의 공백, 한 단계 깊은 괄호(`제5조(제1항(가목))`)를 받는다.
+rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제\s*(?P<a>\d+)조(?:의\s*(?P<ab>\d+))?(?:\s*\([^()]{0,60}(?:\([^()]{0,40}\)[^()]{0,60})?\))?(?:\s*제\s*(?P<p>\d+)항)?(?:\s*제\s*(?P<i>\d+)호(?:의\s*(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
 rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로|이|가)\s*정(?:한다|하는|할|하여|하되)");
-rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
+rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|외의\s*부분|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
 rx!(sub_rx, r#"["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)"#);
 rx!(jun_this_case_rx, r"^준용한다\.?\s*이\s*경우");
 rx!(lawname_rx, r"「([^」]{1,80})」");
@@ -348,9 +349,9 @@ fn strip_rel_toks(s: &str) -> String {
     out
 }
 
-rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
+rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*(?:이\s*(?:법|영|규칙|조례|장|절|조|항)(?:에서|에서는)\s*)?["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
 rx!(addenda_before_rx, r"부칙\s*(?:\([^)]{0,40}\)\s*)?\z");
-rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}\z");
+rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고|~|∼|～|–|—|-)\s*){0,6}\z");
 rx!(not_rel_before_rx, r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*\z");
 rx!(broken_name_rx, r"(?:법|법률|령|규칙|규정|조례)\s*[?？」｣』\u{fffd}]+\s*\z");
 rx!(treaty_kind_rx, r"협약|협정|조약|의정서|규약|헌장|약정");
@@ -359,9 +360,25 @@ rx!(other_treaty_tail_rx, r"(?:협약|협정|조약|의정서|규약|헌장|규�
 rx!(old_before_rx, r"(?:종전|개정\s?전)(?:의|에)?\s*\z");
 rx!(old_after_rx, r"^[^.()]{0,20}\([^)]{0,80}(?:개정|폐지|삭제)(?:되|하)?기?\s?전");
 rx!(garbled_branch_rx, r"의\s?\d+\z");
+// #628: `「A」 및 「B」 제5조`·`AㆍB 제5조` 처럼 이어진 법령명에서 바로 앞 이름을 집는다.
+rx!(chain_quoted_law_rx, r"「(?P<law>[^」]{1,80})」\s*(?:,|·|ㆍ|및|또는|와|과|그리고)\s*\z");
+// #628: `이하 이 조에서 "기준법"이라 한다`·`이 조에서는 "기준법"이라 한다`
+rx!(alias_def_this_rx, r#"(?:이하\s*)?이\s*조(?:에서|에서는)\s*["“]([^"”]{1,20})["”]\s*(?:이|이라|라)?\s*한다"#);
+// #628: `「A」 및 「B」를 이하 "양 법"이라 한다` (복합 약칭)
+rx!(alias_def_multi_rx, r#"「([^」]{1,80})」((?:\s*(?:,|·|ㆍ|및|또는|와|과)\s*「[^」]{1,80}」)+)\s*(?:을|를)?\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이|이라|라)?\s*한다"#);
+// #628: `전항`·`전조`·`전호`·`본조` 단독 상대참조
+rx!(prev_ref_rx, r"전조|전항|전호|본조");
+// 괄호 안 병렬 항·호·목 (#628)
+rx!(paren_tok_rx, r"제\s*(?P<p>\d+)\s*항(?:\s*\(\s*(?P<pm>[가나다라마바사아자차카타파하])\s*목?\s*\))?|제\s*(?P<i>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?|(?P<m>[가나다라마바사아자차카타파하])목");
+rx!(sep_only_rx, r"[\s,·ㆍ]|및|또는|와|과|그리고");
+rx!(sep_head_rx, r"^(?:[\s,·ㆍ]|및|또는|와|과|그리고)*");
+// #628: `「X」`·`“X”`·`"X"` 로 감싼 법령명 (앞을 `“`/`"` 로 쓴 본문 통일용)
+rx!(quoted_any_law_rx, r#"[“"]([^“”"\n]{1,80})[”"]"#);
 // ANNEX_A/B 의 앞 `(?<![가-힣])` 도 cite 와 같은 방법으로 옮긴다
-rx!(annex_a_rx, r"별표\s*(\d+)(?:\s*의\s*(\d+))?");
-rx!(annex_b_rx, r"별지\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?\s*서식");
+// #628: `별표 1-1`·`별표 제1호`, `별지 1호서식`·`별지 제1-1호서식`, `서식 제1호` 를 함께 받는다.
+rx!(annex_a_rx, r"별표\s*(?:제\s*)?(\d+)\s*(?:호)?(?:\s*(?:의|[-–~∼])\s*(\d+))?");
+rx!(annex_b_rx, r"별지\s*(?:제\s*)?(\d+)\s*(?:(?:호\s*의|의|[-–~∼])\s*(\d+))?\s*호?\s*서식");
+rx!(annex_c_rx, r"서식\s*(?:제\s*)?(\d+)\s*(?:(?:호\s*의|의|[-–~∼])\s*(\d+))?\s*호");
 rx!(annex_other_rx, r"(?:법률|법|령|영|규칙|조례|규정|」)\s*\z");
 rx!(annex_after_cite_rx, r"(?:법|영|령|규칙|조례)\s*제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?\s*(?:및|또는|,|·)?\s*\z");
 
@@ -543,6 +560,82 @@ fn parse_subs(seg: &str) -> Vec<[String; 2]> {
         .collect()
 }
 
+/// 인용 조각 끝의 괄호가 항·호·목 목록이면 `(항, 호, 목)` 목록을 낸다 (#628).
+/// `제3조(제1항·제2항)` → [(1,0,0),(2,0,0)], `제4조(제1호·제2호)` → [(0,1000,0),(0,2000,0)],
+/// `제5조(제1항(가목))` → [(1,0,1)]. 그 밖의 괄호(조 목록·주석·긴 문장)는 빈 목록이다.
+fn trailing_paren_list(seg: &str) -> Option<Vec<(i64, i64, i64)>> {
+    let s = seg.trim_end();
+    if !s.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut open = None;
+    for (i, ch) in s.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = &s[open? + 1..s.len() - 1];
+    // 괄호 안이 항·호·목 토큰과 구분자만인지 본다. 구분자를 먼저 건너뛰고 토큰을 본다.
+    let tok = paren_tok_rx();
+    let sep = sep_head_rx();
+    let mut out: Vec<(i64, i64, i64)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < inner.len() {
+        let rest = &inner[pos..];
+        if let Some(m0) = sep.find(rest) {
+            pos += m0.end();
+            if pos >= inner.len() {
+                break;
+            }
+        }
+        if let Some(c) = tok.captures(&inner[pos..]) {
+            let m0 = c.get(0).unwrap();
+            if m0.start() != 0 {
+                return None;
+            }
+            if let Some(p) = c.name("p") {
+                let para = dnum(p.as_str());
+                let mut mok = 0;
+                if let Some(k) = c.name("pm") {
+                    if let Some(ch) = k.as_str().chars().next() {
+                        mok = ganada_index(&ch.to_string()) + 1;
+                    }
+                }
+                out.push((para, 0, mok));
+            } else if let Some(i) = c.name("i") {
+                let br = c.name("ib").map(|x| dnum(x.as_str())).unwrap_or(0);
+                out.push((0, dnum(i.as_str()) * 1000 + br, 0));
+            } else if let Some(k) = c.name("m") {
+                let mok = k.as_str().chars().next().map(|ch| ganada_index(&ch.to_string()) + 1).unwrap_or(0);
+                out.push((0, 0, mok));
+            }
+            pos += m0.end();
+        } else {
+            // 남은 것이 구분자·공백이면 끝, 아니면 이 괄호는 병렬 목록이 아니다.
+            let rest = &inner[pos..];
+            if sep_only_rx().replace_all(rest, "").is_empty() {
+                pos = inner.len();
+            } else {
+                return None;
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// `parent_names(name)`
 fn parent_names(name: &str) -> HashMap<&'static str, String> {
     let n = norm(name);
@@ -581,7 +674,8 @@ fn is_ext_law_before(t: &T, pos: usize) -> bool {
 }
 
 /// `bare_law_before(byname, text, pos, alias, dup, fold_id)`
-fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>) -> Option<String> {
+/// 두 번째 값은 첫 원소가 주 대상인지 여부다(복합 약칭은 먼저 적힌 이름이 주 대상, #628).
+fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>, alias_alts: Option<&HashMap<String, Vec<String>>>) -> (Vec<String>, bool) {
     let mut scan_pos = pos;
     let alo = pos.saturating_sub(55);
     let awin = t.sl(alo, pos);
@@ -610,16 +704,110 @@ fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>
         let cand: String = words[words.len() - k..].concat();
         let inb = ctx.byname_id.contains_key(&cand) || ctx.fold_id.contains_key(&name_key(&cand));
         if inb && ends_any(&cand, LAW_SUF) {
-            return Some(cand);
+            return (vec![cand], false);
         }
         if let Some(a) = alias.get(&cand) {
-            return Some(a.clone());
+            // 복합 약칭(`「A」 및 「B」를 이하 "양 법"`)이면 가리킬 수 있는 이름을 모두 낸다 (#628).
+            // 먼저 적힌 이름이 주 대상이고 나머지가 alts 다.
+            let mut out = vec![a.clone()];
+            if let Some(rest) = alias_alts.and_then(|m| m.get(&cand)) {
+                out.extend(rest.iter().cloned());
+            }
+            return (out, true);
         }
         if adjacent && inb && ends_any(&cand, ADM_SUF) {
-            return if ctx.dup_names.contains(&cand) { None } else { Some(cand) };
+            return (if ctx.dup_names.contains(&cand) { vec![] } else { vec![cand] }, false);
         }
     }
-    None
+    (vec![], false)
+}
+
+/// `이 법`·`이 영`·`이 규칙`·`이 조례`·`같은 법` 등이 가리키는 법령 이름 (#628).
+/// 시행령·시행규칙·조례시행규칙에서는 자기 문서가 아니라 상위 법령을 가리킨다.
+fn parent_or_self(par: &HashMap<&'static str, String>, r: &str, own: &str) -> String {
+    let key = match r {
+        "이법" | "같은법" => "법",
+        "이영" | "같은영" => "영",
+        "이규칙" | "같은규칙" => "규칙",
+        "이조례" => "조례",
+        _ => return own.to_string(),
+    };
+    par.get(key).cloned().unwrap_or_else(|| own.to_string())
+}
+
+/// `「A」 및 「B」` 처럼 바로 앞에 이어진 「」 법령명들 (텍스트 순서).
+fn quoted_parallel_before(t: &T, pos: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut end = pos;
+    for _ in 0..4 {
+        let lo = end.saturating_sub(100);
+        let win = t.sl(lo, end);
+        let Some(c) = chain_quoted_law_rx().captures(win) else { break };
+        let m0 = c.get(0).unwrap();
+        out.insert(0, norm(&c[1]));
+        // 창 안의 글자 자리로 옮긴다
+        end = lo + nchars(&win[..m0.start()]);
+    }
+    out
+}
+
+/// `bare_law_before` 를 넓게: `AㆍB 제5조` 처럼 가운뎃점으로 이은 이름을 모두 돌려준다 (#628).
+fn bare_law_names_before(
+    ctx: &Ctx,
+    t: &T,
+    pos: usize,
+    alias: &HashMap<String, String>,
+    alias_alts: Option<&HashMap<String, Vec<String>>>,
+) -> (Vec<String>, bool) {
+    // 마지막 한글 덩어리가 `갑법ㆍ을법` 이고 각 조각이 법령명이면 그 둘이다.
+    let lo = pos.saturating_sub(60);
+    let win = t.sl(lo, pos);
+    if win.contains('ㆍ') || win.contains('·') {
+        if let Some(mm) = kor_word_rx().find_iter(win).last() {
+            let parts: Vec<&str> = mm.as_str().split(['ㆍ', '·']).filter(|x| !x.is_empty()).collect();
+            if parts.len() >= 2 {
+                let mut names: Vec<String> = Vec::new();
+                for p in &parts {
+                    let n = norm(p);
+                    if ctx.lookup_law_for(&n, "").is_some() || alias.contains_key(&n) {
+                        names.push(alias.get(&n).cloned().unwrap_or(n));
+                    }
+                }
+                if names.len() >= 2 {
+                    return (names, false);
+                }
+            }
+        }
+    }
+    bare_law_before(ctx, t, pos, alias, alias_alts)
+}
+
+/// `“갑법”`·`"갑법"` 로 감싼 법령명을 `「갑법」` 으로 통일한다 (#628).
+/// mask_quotes 가 큰따옴표 안을 지우기 전에 불러야 이름이 살아남는다. 이름이 실제 법령이 아니면 그대로 둔다.
+fn unify_quoted_law_names(text: &str, ctx: &Ctx, org: &str) -> Option<String> {
+    if !text.contains('“') && !text.contains('"') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut changed = false;
+    for c in quoted_any_law_rx().captures_iter(text) {
+        let m0 = c.get(0).unwrap();
+        let name = norm(&c[1]);
+        if !name.is_empty() && ctx.lookup_law_for(&name, org).is_some() {
+            out.push_str(&text[last..m0.start()]);
+            out.push('「');
+            out.push_str(&c[1]);
+            out.push('」');
+            last = m0.end();
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[last..]);
+    Some(out)
 }
 
 /// `alt_laws(text, pos, named, own)`
@@ -885,7 +1073,7 @@ pub fn write_annex(out: &mut String, lid: &str, lname: &str, a: &Annex) {
 
 // ------------------------------------------------------------ _resolve_one_law
 
-/// spans·anchors 의 한 칸: (시작, 끝, 대상, 조, 항, 단위). 위치는 글자 단위.
+/// spans·anchors 의 한 칸: (시작, 끝, 대상, 조, 항, 호, 목, 단위). 위치는 글자 단위.
 #[derive(Clone)]
 struct Anchor {
     s: usize,
@@ -893,6 +1081,8 @@ struct Anchor {
     tgt: Option<String>,
     art: i64,
     para: i64,
+    item: i64,
+    mok: i64,
     unit: u8,
 }
 
@@ -1035,15 +1225,61 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
 
     let law_units = units(l);
     let empty_alias: HashMap<String, String> = HashMap::new();
-    let mut aliases_by_own: HashMap<Option<&str>, HashMap<String, String>> = HashMap::new();
-    for u in &law_units {
-        if u.3.contains("이하") {
-            let entry = aliases_by_own.entry(u.4).or_default();
+    // #628: 약칭 정의를 문서 전역 맵 하나에 몰아 넣으면 나중 재정의가 앞선 사용까지 덮어쓴다.
+    // 단위 순서대로 (단위 번호, 별칭, 대상) 을 모아 두고 본문 루프에서 그 자리까지 적용된 맵을 쓴다.
+    let mut alias_defs: HashMap<Option<&str>, Vec<(usize, String, String)>> = HashMap::new();
+    // 복합 약칭(`「A」 및 「B」를 이하 "양 법"이라 한다`)이 가리킬 수 있는 다른 이름
+    let mut alias_alts: HashMap<Option<&str>, HashMap<String, Vec<String>>> = HashMap::new();
+    for (idx, u) in law_units.iter().enumerate() {
+        // `이하 ...` 약칭과 `이 조에서는 "..."라 한다` 를 모은다. 뒤쪽은 `이하` 없이 쓰이기도 한다 (#628).
+        let has_iha = u.3.contains("이하");
+        if !has_iha && !u.3.contains("이 조") {
+            continue;
+        }
+        let defs = alias_defs.entry(u.4).or_default();
+        let mut defined_in_unit: HashSet<String> = HashSet::new();
+        if has_iha {
             for c in alias_def_rx().captures_iter(&u.3) {
-                entry.insert(norm(&c[2]), norm(&c[1]));
+                let a = norm(&c[2]);
+                defined_in_unit.insert(a.clone());
+                defs.push((idx, a, norm(&c[1])));
+            }
+            // `「A」 및 「B」를 이하 "X"라 한다` — 먼저 적힌 이름으로 잇고 나머지는 alts 로 남긴다.
+            for c in alias_def_multi_rx().captures_iter(&u.3) {
+                let mut names: Vec<String> = Vec::new();
+                names.push(norm(&c[1]));
+                for m in lawname_rx().captures_iter(&c[2]) {
+                    names.push(norm(&m[1]));
+                }
+                names.retain(|n| !n.is_empty());
+                if names.is_empty() {
+                    continue;
+                }
+                let a = norm(&c[3]);
+                defined_in_unit.insert(a.clone());
+                defs.push((idx, a.clone(), names[0].clone()));
+                if names.len() > 1 {
+                    alias_alts.entry(u.4).or_default().insert(a, names[1..].to_vec());
+                }
+            }
+        }
+        // `이하 이 조에서 "기준법"이라 한다`·`이 조에서는 "기준법"이라 한다` — 앞선 「외부법」 약칭이 아닐 때만 이 조가 속한 법령을 가리킨다.
+        for c in alias_def_this_rx().captures_iter(&u.3) {
+            let a = norm(&c[1]);
+            if defined_in_unit.contains(&a) {
+                continue;
+            }
+            let target = match u.4 {
+                Some(n) => norm(n),
+                None => doc_own.clone(),
+            };
+            if !target.is_empty() {
+                defs.push((idx, a, target));
             }
         }
     }
+    let mut alias_state: HashMap<Option<&str>, HashMap<String, String>> = HashMap::new();
+    let mut alias_cursor: HashMap<Option<&str>, usize> = HashMap::new();
     let mut own_items: HashMap<(&PInt, &PInt), bool> = HashMap::new();
     for a in &l.articles {
         for p in &a.paras {
@@ -1057,7 +1293,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     let mut cur_own: String = doc_own.clone();
     let mut cur_par: HashMap<&'static str, String> = doc_par.clone();
 
-    for (code, pno, ino, text0, unit_own) in &law_units {
+    for (unit_idx, (code, pno, ino, text0, unit_own)) in law_units.iter().enumerate() {
         let (code, pno, ino) = (*code, *pno, ino.get());
         if last_code != Some(code) || *unit_own != cur_art_own_raw {
             last_explicit = None;
@@ -1080,10 +1316,26 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         }
         let own = &cur_own;
         let par = &cur_par;
-        let alias = aliases_by_own.get(&cur_art_own_raw).unwrap_or(&empty_alias);
+        // 이 단위까지 정의된 약칭만 쓴다 (#628).
+        if let Some(defs) = alias_defs.get(&cur_art_own_raw) {
+            let cur = alias_cursor.entry(cur_art_own_raw).or_insert(0);
+            while *cur < defs.len() && defs[*cur].0 <= unit_idx {
+                let (_, alias, target) = &defs[*cur];
+                alias_state.entry(cur_art_own_raw).or_default().insert(alias.clone(), target.clone());
+                *cur += 1;
+            }
+        }
+        let alias = alias_state.get(&cur_art_own_raw).unwrap_or(&empty_alias);
+        let alias_alt = alias_alts.get(&cur_art_own_raw);
         if text0.is_empty() || text0.chars().all(is_space) {
             continue;
         }
+        // `“갑법”`·`"갑법"` 처럼 큰따옴표로 감싼 법령명을 「」 로 통일한다 (mask_quotes 가 이름을 지우기 전에).
+        let text_unified: std::borrow::Cow<str> = match unify_quoted_law_names(text0, ctx, &l.org) {
+            Some(s) => std::borrow::Cow::Owned(s),
+            None => std::borrow::Cow::Borrowed(text0),
+        };
+        let text0: &str = &text_unified;
         let mut text_s = mask_quotes(text0);
         if !is_case && amend_text_rx().is_match(&text_s) {
             text_s = " ".repeat(nchars(&text_s));
@@ -1104,7 +1356,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         } else {
             vec![]
         };
-        let none_span = |s, e| Anchor { s, e, tgt: None, art: 0, para: 0, unit: 0 };
+        let none_span = |s, e| Anchor { s, e, tgt: None, art: 0, para: 0, item: 0, mok: 0, unit: 0 };
         for m in cite_iter(text) {
             let mut defaulted = false;
             let mut chained_cite = false;
@@ -1126,7 +1378,34 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 continue;
             }
             let has_lr = lawname.is_some() || rel.is_some();
-            let mut bare: Option<String> = if has_lr { None } else { bare_law_before(ctx, &t, m_start, alias) };
+            // #628: `「A」 및 「B」 제5조`·`AㆍB 제5조` 는 둘 다 같은 조를 가리킨다. 마지막 이름을 주 대상으로 쓰고 앞의 이름들은 따로 낸다.
+            // `법`·`영`·`규칙`·`조례` 한 낱말짜리 rel 뒤라도 약칭 정의가 있으면 그쪽을 먼저 본다(`양 법 제5조`).
+            let generic_rel = rel.map_or(false, |r| matches!(norm(r).as_str(), "법" | "영" | "규칙" | "조례"));
+            let (mut bare_names, mut primary_first): (Vec<String>, bool) = if has_lr && !generic_rel {
+                (Vec::new(), false)
+            } else {
+                bare_law_names_before(ctx, &t, m_start, alias, alias_alt)
+            };
+            // `법`·`영`·`규칙`·`조례` 낱말이 rel 로 먼저 먹혔으면, 그 낱말까지 포함해 약칭·이름을 다시 본다.
+            if bare_names.is_empty() && generic_rel {
+                if let Some(r) = rel {
+                    let re = m_start + nchars(r);
+                    (bare_names, primary_first) = bare_law_names_before(ctx, &t, re, alias, alias_alt);
+                }
+            }
+            let mut bare: Option<String> = if primary_first { bare_names.first().cloned() } else { bare_names.last().cloned() };
+            let mut parallel: Vec<String> = if primary_first {
+                bare_names.iter().skip(1).cloned().collect()
+            } else if bare_names.len() > 1 {
+                bare_names.drain(..bare_names.len() - 1).collect()
+            } else {
+                Vec::new()
+            };
+            // 복합 약칭의 나머지 이름은 글자 순서대로 주 대상 뒤에 낸다(주 대상이 먼저 적힌 법령이다).
+            let mut parallel_after: Vec<String> = if primary_first { parallel.clone() } else { Vec::new() };
+            if primary_first {
+                parallel.clear();
+            }
             let mut rel_paren: Option<String> = None;
             let in_qparen = qparen_end.map_or(false, |q| m_start < q);
             qparen_end = None;
@@ -1136,13 +1415,15 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 let pm_name = pm.as_ref().map(|c| norm(&c[1]));
                 if pm_name.as_ref().map_or(false, |n| ctx.lookup_law_for(n, &l.org).is_some()) {
                     bare = pm_name;
+                    parallel.clear();
+                    parallel_after.clear();
                     qparen_end = text[t.byte(m_end)..].find(')').map(|b| t.ci(t.byte(m_end) + b));
                 } else if bare.is_none() {
                     let w = t.sl(m_start.saturating_sub(REL_PAREN_WIN), m_start);
                     if let Some(rm) = rel_paren_rx().captures(w) {
                         let r65 = norm(&rm[1]);
                         if matches!(r65.as_str(), "이법" | "이영" | "이규칙" | "이조례") {
-                            rel_paren = Some(own.clone());
+                            rel_paren = Some(parent_or_self(par, &r65, own));
                         } else if last_explicit.is_some() && r65.starts_with("같은법시행") {
                             rel_paren = Some(last_explicit.clone().unwrap() + &r65["같은법".len()..]);
                             rel_paren_same = true;
@@ -1152,8 +1433,22 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                         } else if last_explicit.is_some() && r65.starts_with("같은") {
                             rel_paren = last_explicit.clone();
                             rel_paren_same = true;
+                        } else if r65.starts_with("같은") {
+                            // 앞선 인용이 없는 시행령·시행규칙의 `같은 법(제5조)` 은 모법을 가리킨다 (#628).
+                            let t2 = parent_or_self(par, &r65, own);
+                            if t2 != *own {
+                                rel_paren = Some(t2);
+                                rel_paren_same = true;
+                            }
                         }
                     }
+                }
+            }
+            // `「A」 및 「B」 제5조` — 「」 로 이어진 앞 이름들 (has_lr 인 경우)
+            if lawname.is_some() || bare.is_some() {
+                let qp = quoted_parallel_before(&t, m_start);
+                if !qp.is_empty() {
+                    parallel.splice(0..0, qp);
                 }
             }
             let target: Option<String>;
@@ -1184,7 +1479,8 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             } else if let Some(rel) = rel {
                 let r = norm(rel);
                 if matches!(r.as_str(), "이법" | "이영" | "이규칙" | "이조례") {
-                    target = Some(own.clone());
+                    // #628: 시행령·시행규칙의 `이 법` 은 모법, 시행규칙의 `이 영` 은 모 시행령을 가리킨다.
+                    target = Some(parent_or_self(par, &r, own));
                 } else if r.starts_with("같은법시행") {
                     let Some(le) = &last_explicit else {
                         spans.push(none_span(m_start, m_end));
@@ -1195,18 +1491,30 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 } else if (r == "같은영" || r == "같은규칙") && last_sub.get(&r["같은".len()..]).map_or(false, |v| !v.is_empty()) {
                     target = Some(last_sub[&r["같은".len()..]].clone());
                 } else if r.starts_with("같은") {
-                    let Some(le) = &last_explicit else {
-                        spans.push(none_span(m_start, m_end));
-                        prev_end = None;
-                        continue;
-                    };
-                    target = Some(le.clone());
+                    match last_explicit.clone() {
+                        Some(le) => target = Some(le),
+                        None => {
+                            // 앞선 인용이 없는 시행령·시행규칙의 `같은 법` 은 모법을 가리킨다 (#628).
+                            let t2 = parent_or_self(par, &r, own);
+                            if t2 != *own && ctx.lookup_law_for(&t2, &l.org).is_some() {
+                                target = Some(t2);
+                            } else {
+                                spans.push(none_span(m_start, m_end));
+                                prev_end = None;
+                                continue;
+                            }
+                        }
+                    }
                 } else {
                     let mut tg = par.get(r.as_str()).cloned();
                     if let Some(x) = &tg {
                         if ctx.lookup_law_for(x, &l.org).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
                             tg = None;
                         }
+                    }
+                    // #628: 시행규칙 본문의 `규칙 제5조`·시행령 본문의 `영 제5조` 는 자기 자신이다.
+                    if tg.is_none() && (r == "규칙" || r == "영") && ends_any(own, &[if r == "규칙" { "규칙" } else { "령" }]) {
+                        tg = Some(own.clone());
                     }
                     if tg.is_none() {
                         prev_end = Some(m_end);
@@ -1230,7 +1538,14 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     paren_amb = true;
                 }
                 let gap_clean = strip_rel_toks(t.sl(prev_end.unwrap(), m_start));
-                chained_range = gap_clean.contains("부터") || gap_clean.contains("내지");
+                chained_range = gap_clean.contains("부터")
+                    || gap_clean.contains("내지")
+                    || gap_clean.contains('~')
+                    || gap_clean.contains('∼')
+                    || gap_clean.contains('～')
+                    || gap_clean.contains('–')
+                    || gap_clean.contains('—')
+                    || gap_clean.contains('-');
                 if target.is_none() {
                     spans.push(none_span(m_start, m_end));
                     prev_end = Some(m_end);
@@ -1256,11 +1571,35 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             let para = g("p").map_or(0, dnum);
             let item = g("i").map_or(0, |i| artnum(i, g("ib")));
             let mok = g("m").map_or(0, |x| ganada_index(x) + 1);
+            // `「A」 및 「B」 제5조`·`AㆍB 제5조`: 앞 이름들도 같은 조를 가리킨다 (#628).
+            for nm in parallel.drain(..) {
+                if nm == target {
+                    continue;
+                }
+                let _ = mk.mkref(code, pno, ino, &t, m_start, m_end, &nm, art, para, item, mok);
+            }
+            // 조 뒤 괄호 안의 병렬 항·호·목: `제3조(제1항·제2항)`, `제4조(제1호·제2호)`, `제5조(제1항(가목))` (#628)
+            if !is_annex {
+                let seg = &text[t.byte(m_start)..t.byte(m_end)];
+                if let Some(plist) = trailing_paren_list(seg) {
+                    for (pa, it, mk2) in plist {
+                        let p2 = if pa != 0 { pa } else { para };
+                        let i2 = if it != 0 { it } else { item };
+                        let _ = mk.mkref(code, pno, ino, &t, m_start, m_end, &target, art, p2, i2, mk2);
+                    }
+                }
+            }
             let Some(ri) = mk.mkref(code, pno, ino, &t, m_start, m_end, &target, art, para, item, mok) else {
                 spans.push(none_span(m_start, m_end));
                 prev_end = None;
                 continue;
             };
+            // 복합 약칭에서 먼저 적힌 법령이 주 대상이면, 나머지 법령 인용은 글자 순서대로 그 뒤에 낸다.
+            for nm in parallel_after.drain(..) {
+                if nm != target {
+                    let _ = mk.mkref(code, pno, ino, &t, m_start, m_end, &nm, art, para, item, mok);
+                }
+            }
             let has_explicit_target = lawname.is_some() || truthy(&bare) || truthy(&rel_paren) || rel.is_some();
             let prev_is_explicit = prev_ref.is_some_and(|pr| mk.refs[pr].extra.iter().any(|e| matches!(e, Extra::Explicit)));
             if doc == "trty"
@@ -1313,6 +1652,8 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 tgt: Some(target.clone()),
                 art: mk.refs[ri].dst_art,
                 para: mk.refs[ri].dst_para,
+                item,
+                mok,
                 unit: if g("i").is_some() { b'i' } else if g("p").is_some() { b'p' } else { b'a' },
             });
             let tail_jun = t.sl(m_end, m_end + 300);
@@ -1451,12 +1792,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     own_para0 = *pno == ZERO && own_items.get(&(code, &ZERO)).copied().unwrap_or(false);
                 }
                 if para == 0 && !own_para0 {
-                    anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para: 0, unit: b'i' });
+                    anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para: 0, item: 0, mok: 0, unit: b'i' });
                     continue;
                 }
             }
             let Some(tg) = tgt.clone() else {
-                anchors.push(Anchor { s: m_start, e: m_end, tgt: None, art: 0, para, unit: 0 });
+                anchors.push(Anchor { s: m_start, e: m_end, tgt: None, art: 0, para, item: 0, mok: 0, unit: 0 });
                 continue;
             };
             let mkc = m.m1.or(m.m2);
@@ -1486,8 +1827,127 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 tgt,
                 art,
                 para,
+                item,
+                mok,
                 unit: if m.p.is_some() && m.i.is_none() { b'p' } else { b'i' },
             });
+        }
+        // 목 단독·병렬·범위 (#628): `제1호 가목·나목 및 다목`, `같은 호 나목`, `가목부터 다목까지`
+        for m in relpi::find_mok_iter(&mc) {
+            let (m_start, m_end) = (m.start, m.end);
+            let mut prev: Option<usize> = None;
+            for (k, an) in anchors.iter().enumerate() {
+                if an.e <= m_start && prev.map_or(true, |p| an.e > anchors[p].e) {
+                    prev = Some(k);
+                }
+            }
+            let mok = relpi::GANADA.chars().position(|g| g == mc[m.m]).map(|k| k as i64 + 1).unwrap_or(0);
+            if mok == 0 {
+                continue;
+            }
+            let same: String = m.same.map_or(String::new(), |s| mstr(s.0, s.1).replace(' ', ""));
+            let tgt: Option<String>;
+            let (art, para, item);
+            let mut range_from = 0i64;
+            match prev {
+                Some(p) => {
+                    let a = &anchors[p];
+                    if !same.is_empty() {
+                        // `같은 호 가목`·`같은 항 가목`·`같은 조 가목`
+                        tgt = a.tgt.clone();
+                        art = a.art;
+                        para = if same.ends_with('조') { 0 } else { a.para };
+                        item = if same.ends_with('조') || same.ends_with('항') { 0 } else { a.item };
+                    } else {
+                        let gap = mstr(a.e, m_start);
+                        if !(gap.trim().is_empty() || list_gap_rx().is_match(&gap)) {
+                            continue;
+                        }
+                        if a.mok == 0 {
+                            // 목만 나열하는 사슬은 앞선 목이 있을 때만 잇는다 (`제1항 및 나목` 같은 오인 방지).
+                            continue;
+                        }
+                        tgt = a.tgt.clone();
+                        art = a.art;
+                        para = a.para;
+                        item = a.item;
+                        // `가목부터 다목까지`·`가목~다목`
+                        let range = gap.contains("부터") || gap.contains("내지") || gap.contains('~') || gap.contains('∼') || gap.contains('～') || gap.contains('–') || gap.contains('—') || gap.contains('-');
+                        if range && a.mok > 0 && a.mok < mok {
+                            range_from = a.mok + 1;
+                        }
+                    }
+                }
+                None => continue,
+            }
+            let Some(tg) = tgt.clone() else {
+                anchors.push(Anchor { s: m_start, e: m_end, tgt: None, art: 0, para, item: 0, mok: 0, unit: 0 });
+                continue;
+            };
+            if range_from > 0 {
+                for k in range_from..mok {
+                    if let Some(r2) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, k) {
+                        mk.refs[r2].extra.push(Extra::Relative);
+                        mk.refs[r2].extra.push(Extra::Range);
+                    }
+                }
+            }
+            if let Some(r) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, mok) {
+                mk.refs[r].extra.push(Extra::Relative);
+            }
+            anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para, item, mok, unit: b'm' });
+        }
+        // 전항·전조·전호·본조 단독 상대참조 (#628)
+        if !is_case && !is_annex {
+            for pm in prev_ref_rx().find_iter(text) {
+                let (s, e) = (t.ci(pm.start()), t.ci(pm.end()));
+                // 낱말의 일부(`전조작`, `공전조`)를 걸러낸다.
+                if s > 0 && t.sl(s - 1, s).chars().next().is_some_and(is_hangul) {
+                    continue;
+                }
+                match t.sl(e, e + 1).chars().next() {
+                    Some(c) if is_hangul(c) && !matches!(c, '에' | '의' | '는' | '를' | '가' | '과' | '와' | '도' | '만' | '로') => continue,
+                    _ => {}
+                }
+                let (art, para, item) = match pm.as_str() {
+                    // 가지번호 조문(`제44조의2`)의 전조는 앞 번지수가 아니라 같은 번지수의 본조(`제44조`)다.
+                    "전조" => (
+                        if code.v % 1000 > 0 { code.v - (code.v % 1000) } else { code.v - 1000 },
+                        0,
+                        0,
+                    ),
+                    "본조" => (code.v, 0, 0),
+                    "전항" => {
+                        if pno.v <= 1 {
+                            continue;
+                        }
+                        (code.v, pno.v - 1, 0)
+                    }
+                    "전호" => {
+                        // klaw-xml 의 호 번호(ino.v)는 artnum 규약(1000 배수, 가지번호 +1)을 따른다.
+                        let prev_item = if ino.v >= 1000 {
+                            if ino.v % 1000 > 0 {
+                                ino.v - 1
+                            } else {
+                                ino.v - 1000
+                            }
+                        } else {
+                            0
+                        };
+                        if prev_item <= 0 {
+                            continue;
+                        }
+                        (code.v, pno.v, prev_item)
+                    }
+                    _ => continue,
+                };
+                if art <= 0 {
+                    continue;
+                }
+                if let Some(r) = mk.mkref(code, pno, ino, &t, s, e, own, art, para, item, 0) {
+                    mk.refs[r].extra.push(Extra::Relative);
+                }
+            }
         }
         // 앞거르기: 결정례(CASE)는 위임 추출 대상이 아니며, DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
         let may_deleg = !is_case && text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));
@@ -1534,7 +1994,7 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
     }
     let is_case = klaw_xml::kdocs::is_case_kind(l.doc.as_str());
     for (code, pno, ino, text0, _) in units(l) {
-        if !text0.contains("별표") && !text0.contains("별지") {
+        if !text0.contains("별표") && !text0.contains("별지") && !text0.contains("서식") {
             continue;
         }
         let text = mask_quotes(&text0);
@@ -1542,7 +2002,11 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
             continue;
         }
         let t = T::new(&text);
-        for (kd, ms) in [(1, annex_iter(annex_a_rx(), &text)), (2, annex_iter(annex_b_rx(), &text))] {
+        for (kd, ms) in [
+            (1, annex_iter(annex_a_rx(), &text)),
+            (2, annex_iter(annex_b_rx(), &text)),
+            (2, annex_iter(annex_c_rx(), &text)),
+        ] {
             for c in ms {
                 let m = c.get(0).unwrap();
                 let (s, e) = (t.ci(m.start()), t.ci(m.end()));

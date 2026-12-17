@@ -41,9 +41,60 @@ fn has_modality_or_negation(s: &str) -> bool {
     TOKENS.iter().any(|t| s.contains(t))
 }
 
+fn has_korean_numeral_article_ref(s: &str) -> bool {
+    const NUMS: &[char] = &['일', '이', '삼', '사', '오', '육', '칠', '팔', '구', '십', '백', '천'];
+    const UNITS: &[char] = &['조', '항', '호', '목', '편', '장', '절'];
+    let cs: Vec<char> = s.chars().collect();
+    let n = cs.len();
+    for i in 0..n {
+        if cs[i] != '제' {
+            continue;
+        }
+        // '규제사항'·'공제사항'·'국제사절' 등 어절 내부의 한자어 '제'를 배제한다.
+        if i > 0 && cs[i - 1] != ' ' && !UNITS.contains(&cs[i - 1]) && !NUMS.contains(&cs[i - 1]) {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < n && cs[j] == ' ' {
+            j += 1;
+        }
+        let num_start = j;
+        while j < n && NUMS.contains(&cs[j]) {
+            j += 1;
+        }
+        if j > num_start {
+            while j < n && cs[j] == ' ' {
+                j += 1;
+            }
+            if j < n && UNITS.contains(&cs[j]) {
+                // '제사장'(祭祀長) 단일 일반명사 예외
+                let matched: String = cs[i..=j].iter().collect();
+                if matched == "제사장" {
+                    continue;
+                }
+                let k = j + 1;
+                let after_ok = if k == n || cs[k] == ' ' || cs[k] == '제' {
+                    true
+                } else {
+                    let tail: String = cs[k..].iter().collect();
+                    const ALLOWED_AFTER: &[&str] = &[
+                        "의", "에서", "에게", "으로", "부터", "까지", "이나", "에는", "에도",
+                        "에", "은", "는", "이", "가", "을", "를", "와", "과", "로", "및", "도", "만", "나",
+                    ];
+                    ALLOWED_AFTER.iter().any(|p| tail.starts_with(p))
+                };
+                if after_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_article_ref_or_digit(s: &str) -> bool {
     s.chars().any(|c| c.is_ascii_digit() || ('0'..='9').contains(&c) || matches!(c, '①'..='㊿'))
-        || (s.contains('제') && s.contains('조'))
+        || has_korean_numeral_article_ref(s)
         || s.chars().any(|c| matches!(c, '(' | ')' | '[' | ']' | '「' | '」' | '"' | '\'' | ',' | '.'))
 }
 
@@ -176,12 +227,50 @@ fn modality_ok(text: &str, mods: &[String]) -> bool {
     true
 }
 
-fn first_match_src(failures: &[FailureRecord], needle: &str) -> Option<RuleSource> {
-    failures.iter().find(|r| r.text.contains(needle)).map(|r| RuleSource {
-        law: r.law.clone(),
-        art: r.art,
-        text: r.text.clone(),
-    })
+fn pick_better_rescued_src(cur: &mut Option<(bool, u64, RuleSource)>, rec: &FailureRecord) {
+    let has_law = !rec.law.is_empty();
+    let cand_src = RuleSource {
+        law: rec.law.clone(),
+        art: rec.art,
+        text: rec.text.clone(),
+    };
+    let replace = match cur {
+        None => true,
+        Some((cur_has_law, cur_cnt, cur_src)) => {
+            (has_law, rec.count) > (*cur_has_law, *cur_cnt)
+                || ((has_law, rec.count) == (*cur_has_law, *cur_cnt)
+                    && (&cand_src.law, cand_src.art, &cand_src.text)
+                        < (&cur_src.law, cur_src.art, &cur_src.text))
+        }
+    };
+    if replace {
+        *cur = Some((has_law, rec.count, cand_src));
+    }
+}
+
+#[derive(Clone)]
+struct AggNounCand {
+    name: String,
+    term_id: String,
+    homonym: bool,
+}
+
+#[derive(Clone)]
+struct AggSubCand {
+    find: String,
+    to: String,
+    rel_id: String,
+    rel_cd: String,
+    source: String,
+    homonym: bool,
+}
+
+fn effective_rel_cd(rel: &TermRelation) -> String {
+    let name = rel.rel_name.trim();
+    if rel.rel_cd == REL_SYNONYM && !name.is_empty() && name != "동의어" {
+        return format!("CONFLICT:{name}");
+    }
+    rel.rel_cd.clone()
 }
 
 /// 캐시된 법령용어/연계 관계와 실패 문장을 바탕으로 게이트를 실행한다.
@@ -231,14 +320,36 @@ pub fn run_gate(
         }
     }
 
-    // 1. 법령용어 명사(`lstrmAI`) 후보 병렬 평가 (결과는 사전순 병합으로 결정적)
-    let mut noun_cands_map: BTreeMap<String, &LegalTerm> = BTreeMap::new();
+    // 동음이의어 집합을 입력 순서와 무관하게 먼저 구축한다 (#612).
+    let mut homonym_legal_names: BTreeSet<String> = BTreeSet::new();
     for t in legal_terms {
-        if word_to_fails.contains_key(&t.name) {
-            noun_cands_map.entry(t.name.clone()).or_insert(t);
+        if t.homonym || t.note.contains("동음이의") {
+            homonym_legal_names.insert(t.name.clone());
         }
     }
-    let noun_cands: Vec<(String, &LegalTerm)> = noun_cands_map.into_iter().collect();
+
+    // 1. 법령용어 명사(`lstrmAI`) 후보 병렬 평가 (결과는 사전순·순서 무관 병합으로 결정적)
+    let mut noun_cands_map: BTreeMap<String, AggNounCand> = BTreeMap::new();
+    for t in legal_terms {
+        if !word_to_fails.contains_key(&t.name) {
+            continue;
+        }
+        let is_hom = homonym_legal_names.contains(&t.name);
+        noun_cands_map
+            .entry(t.name.clone())
+            .and_modify(|e| {
+                e.homonym |= is_hom;
+                if !t.term_id.is_empty() && (e.term_id.is_empty() || t.term_id < e.term_id) {
+                    e.term_id = t.term_id.clone();
+                }
+            })
+            .or_insert_with(|| AggNounCand {
+                name: t.name.clone(),
+                term_id: t.term_id.clone(),
+                homonym: is_hom,
+            });
+    }
+    let noun_cands: Vec<AggNounCand> = noun_cands_map.into_values().collect();
     let noun_workers = 4usize.min(noun_cands.len().max(1));
     let noun_chunk = (noun_cands.len() + noun_workers - 1) / noun_workers;
 
@@ -253,7 +364,8 @@ pub fn run_gate(
                 handles.push(s.spawn(move || {
                     let mut rules = Vec::new();
                     let mut vs = Vec::new();
-                    for (name, term) in chunk {
+                    for term in chunk {
+                        let name = &term.name;
                         let label = format!("N:{name}");
                         if let Some(why) = validate_noun(name, term.homonym) {
                             vs.push(GateVerdict {
@@ -270,6 +382,7 @@ pub fn run_gate(
                         let mut gain = 0u64;
                         let mut bad_mod = false;
                         let mut examples = Vec::new();
+                        let mut rescued_src: Option<(bool, u64, RuleSource)> = None;
                         if let Some(idxs) = idx_ref.get(name.as_str()) {
                             for &i in idxs {
                                 let rec = active_ref[i];
@@ -280,7 +393,8 @@ pub fn run_gate(
                                         break;
                                     }
                                     gain += rec.count;
-                                    if examples.len() < 3 {
+                                    pick_better_rescued_src(&mut rescued_src, rec);
+                                    if examples.len() < 3 && !examples.contains(&rec.text) {
                                         examples.push(rec.text.clone());
                                     }
                                 }
@@ -294,7 +408,7 @@ pub fn run_gate(
                             (true, None)
                         };
                         if ok {
-                            let src = first_match_src(failures, name).unwrap_or(RuleSource {
+                            let src = rescued_src.map(|(_, _, s)| s).unwrap_or(RuleSource {
                                 law: String::new(),
                                 art: 0,
                                 text: String::new(),
@@ -341,10 +455,15 @@ pub fn run_gate(
             .collect()
     };
 
-    // 2. 동의어(`140301`) 치환 후보 병렬 평가: find 별 distinct 동의어 대상 수를 먼저 집계 (1:N 거부용)
+    // 2. 동의어(`140301`) 치환 후보 병렬 평가: find 별 distinct 동의어 대상 수 및 동음이의어 여부를 순서 무관하게 집계 (#612)
     let mut syn_targets_by_find: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut homonym_daily_names: BTreeSet<String> = BTreeSet::new();
     for rel in relations {
-        if rel.rel_cd == REL_SYNONYM && rel.daily_term != rel.legal_term {
+        if rel.homonym || rel.note.contains("동음이의") {
+            homonym_daily_names.insert(rel.daily_term.clone());
+        }
+        let rel_cd = effective_rel_cd(rel);
+        if rel_cd == REL_SYNONYM && rel.daily_term != rel.legal_term {
             syn_targets_by_find
                 .entry(rel.daily_term.clone())
                 .or_default()
@@ -352,16 +471,41 @@ pub fn run_gate(
         }
     }
 
-    // 동일 (find, to) 중복 제거 (결정적 BTreeMap)
-    let mut sub_cands_map: BTreeMap<(String, String), &TermRelation> = BTreeMap::new();
+    // 동일 (find, to) 중복 제거 — 동음이의어·비동의어 충돌을 순서와 무관하게 보수적으로 병합
+    let mut sub_cands_map: BTreeMap<(String, String), AggSubCand> = BTreeMap::new();
     for rel in relations {
-        if sub_fails.iter().any(|r| r.text.contains(&rel.daily_term)) {
-            sub_cands_map
-                .entry((rel.daily_term.clone(), rel.legal_term.clone()))
-                .or_insert(rel);
+        if !sub_fails.iter().any(|r| r.text.contains(&rel.daily_term)) {
+            continue;
         }
+        let rel_cd = effective_rel_cd(rel);
+        let is_hom = rel.homonym
+            || rel.note.contains("동음이의")
+            || homonym_daily_names.contains(&rel.daily_term)
+            || homonym_legal_names.contains(&rel.legal_term);
+        sub_cands_map
+            .entry((rel.daily_term.clone(), rel.legal_term.clone()))
+            .and_modify(|e| {
+                e.homonym |= is_hom;
+                if rel_cd != REL_SYNONYM && (e.rel_cd == REL_SYNONYM || rel_cd < e.rel_cd) {
+                    e.rel_cd = rel_cd.clone();
+                }
+                if !rel.rel_id.is_empty() && (e.rel_id.is_empty() || rel.rel_id < e.rel_id) {
+                    e.rel_id = rel.rel_id.clone();
+                }
+                if !rel.source.is_empty() && (e.source.is_empty() || rel.source < e.source) {
+                    e.source = rel.source.clone();
+                }
+            })
+            .or_insert_with(|| AggSubCand {
+                find: rel.daily_term.clone(),
+                to: rel.legal_term.clone(),
+                rel_id: rel.rel_id.clone(),
+                rel_cd,
+                source: rel.source.clone(),
+                homonym: is_hom,
+            });
     }
-    let sub_cands: Vec<((String, String), &TermRelation)> = sub_cands_map.into_iter().collect();
+    let sub_cands: Vec<AggSubCand> = sub_cands_map.into_values().collect();
     let sub_workers = 4usize.min(sub_cands.len().max(1));
     let sub_chunk = (sub_cands.len() + sub_workers - 1) / sub_workers;
 
@@ -373,10 +517,13 @@ pub fn run_gate(
             for chunk in sub_cands.chunks(sub_chunk) {
                 let sub_fails_ref = &sub_fails;
                 let syn_ref = &syn_targets_by_find;
+                let hom_legal_ref = &homonym_legal_names;
                 handles.push(s.spawn(move || {
                     let mut rules = Vec::new();
                     let mut vs = Vec::new();
-                    for ((find, to), rel) in chunk {
+                    for rel in chunk {
+                        let find = &rel.find;
+                        let to = &rel.to;
                         let label = format!("S:{find}->{to}");
                         let distinct_targets = syn_ref.get(find).map_or(0, |st| st.len());
                         if let Some(why) =
@@ -392,20 +539,24 @@ pub fn run_gate(
                             });
                             continue;
                         }
-                        let extra_noun = legal_terms
-                            .iter()
-                            .find(|t| {
-                                t.name == *to && !t.homonym && validate_noun(&t.name, false).is_none()
-                            })
-                            .map(|t| vec![t.name.clone()])
-                            .unwrap_or_default();
+                        let extra_noun = if !hom_legal_ref.contains(to)
+                            && legal_terms.iter().any(|t| t.name == *to)
+                            && validate_noun(to, false).is_none()
+                        {
+                            vec![to.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let sub_only_table =
+                            TermTable::from_entries(vec![], vec![(find.clone(), to.clone())]);
                         let cand_table =
                             TermTable::from_entries(extra_noun, vec![(find.clone(), to.clone())]);
                         let mut gain = 0u64;
                         let mut bad_mod = false;
                         let mut examples = Vec::new();
+                        let mut rescued_src: Option<(bool, u64, RuleSource)> = None;
                         for rec in sub_fails_ref {
-                            if !rec.text.contains(find.as_str()) {
+                            if sub_only_table.apply(&rec.text).1.is_empty() {
                                 continue;
                             }
                             let (ok, mods) = parse_with_table(rec, &cand_table);
@@ -415,7 +566,8 @@ pub fn run_gate(
                                     break;
                                 }
                                 gain += rec.count;
-                                if examples.len() < 3 {
+                                pick_better_rescued_src(&mut rescued_src, rec);
+                                if examples.len() < 3 && !examples.contains(&rec.text) {
                                     examples.push(rec.text.clone());
                                 }
                             }
@@ -428,7 +580,7 @@ pub fn run_gate(
                             (true, None)
                         };
                         if ok {
-                            let src = first_match_src(failures, find).unwrap_or(RuleSource {
+                            let src = rescued_src.map(|(_, _, s)| s).unwrap_or(RuleSource {
                                 law: String::new(),
                                 art: 0,
                                 text: String::new(),
@@ -444,7 +596,7 @@ pub fn run_gate(
                         }
                         vs.push(GateVerdict {
                             rule: label,
-                            to: Some(rel.legal_term.clone()),
+                            to: Some(to.clone()),
                             ok,
                             why,
                             gain,

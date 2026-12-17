@@ -1,6 +1,6 @@
 //! 법령 XML 스냅샷 → PostgreSQL 적재기 (`db/loader.py` Rust 포팅, #147, #366).
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::{NaiveDate, Utc};
 use klaw_xml::{parse_law_xml, Art};
 use regex::Regex;
@@ -20,10 +20,22 @@ pub fn parse_date(raw: &str) -> Option<NaiveDate> {
     let y: i32 = c[1].parse().ok()?;
     let m: u32 = c[2].parse().ok()?;
     let d: u32 = c[3].parse().ok()?;
-    if !(1900..=2200).contains(&y) {
+    // 근대 법령 연혁에는 1900년 이전(예: 1899년) 시행일도 있다 (#637).
+    if !(1800..=2200).contains(&y) {
         return None;
     }
     NaiveDate::from_ymd_opt(y, m, d)
+}
+
+pub fn canonical_db_kind(kind: &str) -> Result<&'static str> {
+    match kind.trim() {
+        "law" | "eflaw_history" | "eflaw_current" | "eflaw_upcoming" => Ok("law"),
+        "admrul" => Ok("admrul"),
+        "ordin" => Ok("ordin"),
+        other => Err(anyhow::anyhow!(
+            "지원하지 않는 kind: {other} (지원: law, admrul, ordin, eflaw_history, eflaw_current, eflaw_upcoming)"
+        )),
+    }
 }
 
 pub fn normalize_level(kind: &str, raw_kind: &str) -> String {
@@ -34,13 +46,24 @@ pub fn normalize_level(kind: &str, raw_kind: &str) -> String {
     if kind == "ordin" {
         return if rk.contains("규칙") { "규칙" } else { "조례" }.into();
     }
+    for org_rule in [
+        "대법원규칙",
+        "국회규칙",
+        "헌법재판소규칙",
+        "중앙선거관리위원회규칙",
+        "감사원규칙",
+    ] {
+        if rk.contains(org_rule) {
+            return org_rule.into();
+        }
+    }
     if rk.contains("헌법") {
         "헌법".into()
     } else if rk.contains("법률") {
         "법률".into()
     } else if rk.contains("대통령령") || rk.contains("긴급명령") || rk.contains("긴급재정") {
         "대통령령".into()
-    } else if rk.contains("총리령") || rk.contains("부령") || rk.contains("규칙") {
+    } else if rk.contains("총리령") || rk.contains("부령") {
         "총리령·부령".into()
     } else if !rk.is_empty() {
         rk.into()
@@ -84,6 +107,36 @@ pub fn format_daterange(start: NaiveDate, end: Option<NaiveDate>) -> String {
         None => format!("[{},)", start.format("%Y-%m-%d")),
         Some(e) => format!("[{},{})", start.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
     }
+}
+
+/// XML 주석을 제거한 사본을 만든다. CDATA 안의 `<!--`는 주석이 아니다 (#637).
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut i = 0usize;
+    while i < xml.len() {
+        let rest = &xml[i..];
+        if rest.starts_with("<![CDATA[") {
+            if let Some(p) = rest[9..].find("]]>") {
+                let end = i + 9 + p + 3;
+                out.push_str(&xml[i..end]);
+                i = end;
+            } else {
+                out.push_str(rest);
+                break;
+            }
+        } else if rest.starts_with("<!--") {
+            if let Some(p) = rest[4..].find("-->") {
+                i += 4 + p + 3;
+            } else {
+                break;
+            }
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn xml_first_tag(xml: &str, tags: &[&str]) -> String {
@@ -150,7 +203,139 @@ fn xml_tag_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     out
 }
 
-/// `<부칙>` 섹션에서 부칙 조문을 추출해 `ArticleRow` 목록을 반환한다 (#536).
+/// 부칙 본문 행이 인용·개정 지시문이 아닌 실제 부칙 조문 표제인지 판별한다 (#602).
+fn starts_with_addendum_citation_token(rest_trim: &str) -> bool {
+    static CITE_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    let rx = CITE_HEAD_RX.get_or_init(|| {
+        Regex::new(
+            r"^(?:,|·|ㆍ|~|제\s*\d+\s*(?:항|호|목|조)|의\s*\d+|각\s*(?:호|항|목)|단서|본문|전단|후단|제목|표제|(?:중|및|또는|부터|까지|다음에|앞에|뒤에)(?:\s|$))",
+        )
+        .unwrap()
+    });
+    rx.is_match(rest_trim)
+}
+
+fn parse_addendum_article_header(
+    trimmed: &str,
+    chunks: &[(i64, i64, String, Vec<String>)],
+) -> Option<(i64, i64, String)> {
+    static ADD_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    let rx = ADD_HEAD_RX.get_or_init(|| {
+        Regex::new(r"^제\s*(\d+)\s*조(?:의\s*(\d+))?(.*)$").unwrap()
+    });
+    let c = rx.captures(trimmed)?;
+    let jo: i64 = c[1].parse().ok()?;
+    if jo <= 0 {
+        return None;
+    }
+    let jo_br: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+    let after_jo = &c[3];
+    let after_jo_ltrim = after_jo.trim_start();
+
+    let prev_ctx = chunks.last();
+    let in_other_law_amend = prev_ctx.is_some_and(|(_, _, t, lines)| {
+        t.contains("다른 법")
+            || t.contains("타법")
+            || lines.iter().any(|l| {
+                l.contains("일부를 다음과 같이 개정한다") || l.contains("전부를 다음과 같이 개정한다")
+            })
+    });
+    let prev_line_opens_quote = prev_ctx
+        .and_then(|(_, _, _, lines)| lines.last())
+        .is_some_and(|l| {
+            let lt = l.trim_end();
+            !lt.contains("일부를 다음과 같이 개정한다")
+                && !lt.contains("전부를 다음과 같이 개정한다")
+                && (lt.ends_with("다음과 같이 신설한다.")
+                    || lt.ends_with("다음과 같이 한다.")
+                    || lt.ends_with("다음과 같이 개정한다."))
+        });
+
+    if after_jo_ltrim.starts_with('(') {
+        let close_idx = after_jo_ltrim.find(')')?;
+        let title = after_jo_ltrim[1..close_idx].trim().to_string();
+        let after_paren = &after_jo_ltrim[close_idx + 1..];
+        if let Some(ch) = after_paren.chars().next() {
+            if !ch.is_whitespace() && !('①'..='⑳').contains(&ch) && ch != '<' {
+                return None;
+            }
+        }
+        let rest_trim = after_paren.trim_start();
+        if !rest_trim.is_empty() && starts_with_addendum_citation_token(rest_trim) {
+            return None;
+        }
+        if prev_line_opens_quote {
+            return None;
+        }
+        if let Some((prev_jo, prev_jo_br, _, _)) = prev_ctx {
+            let is_seq = (jo == *prev_jo + 1 && jo_br == 0)
+                || (jo == *prev_jo && jo_br > *prev_jo_br)
+                || (jo > *prev_jo && jo <= *prev_jo + 2);
+            if in_other_law_amend && !is_seq {
+                return None;
+            }
+        }
+        return Some((jo, jo_br, title));
+    }
+
+    if let Some(ch) = after_jo.chars().next() {
+        if !ch.is_whitespace() && !('①'..='⑳').contains(&ch) {
+            return None;
+        }
+    }
+    let rest_trim = after_jo_ltrim;
+    if rest_trim.is_empty() && prev_ctx.is_some() {
+        return None;
+    }
+    if !rest_trim.is_empty() && starts_with_addendum_citation_token(rest_trim) {
+        return None;
+    }
+    if prev_line_opens_quote {
+        return None;
+    }
+    if let Some((prev_jo, prev_jo_br, _, prev_lines)) = prev_ctx {
+        let has_titled = chunks.iter().any(|(_, _, t, _)| !t.is_empty());
+        let is_del = rest_trim.starts_with("삭제");
+        let is_amend_directive = rest_trim.ends_with("개정한다.")
+            || rest_trim.ends_with("신설한다.")
+            || rest_trim.ends_with("삭제한다.")
+            || (rest_trim.contains("다음과 같이") && rest_trim.ends_with("한다."));
+        if is_amend_directive {
+            return None;
+        }
+        if in_other_law_amend {
+            let jo_token = if jo_br > 0 {
+                format!("제{jo}조의{jo_br}")
+            } else {
+                format!("제{jo}조")
+            };
+            let quoted_by_directive = prev_lines.iter().any(|l| {
+                let lt = l.trim_end();
+                (lt.ends_with("다음과 같이 신설한다.")
+                    || lt.ends_with("다음과 같이 한다.")
+                    || lt.ends_with("다음과 같이 개정한다."))
+                    && lt.contains(&jo_token)
+            });
+            if quoted_by_directive || (has_titled && !is_del && !(jo == *prev_jo + 1 && jo_br == 0)) {
+                return None;
+            }
+        }
+        let is_seq = if has_titled && !is_del {
+            (jo == *prev_jo + 1 && jo_br == 0)
+                || (jo == *prev_jo && jo_br == *prev_jo_br + 1)
+        } else {
+            (jo == *prev_jo + 1 && jo_br == 0)
+                || (jo == *prev_jo && jo_br > *prev_jo_br)
+                || (jo > *prev_jo && jo <= *prev_jo + 2)
+        };
+        if !is_seq {
+            return None;
+        }
+    }
+    Some((jo, jo_br, String::new()))
+}
+
+/// `<부칙>` 섹션에서 부칙 조문을 추출해 `ArticleRow` 목록을 반환한다 (#536, #602).
 fn extract_addenda_articles(
     raw_str: &str,
     mst: &str,
@@ -159,11 +344,6 @@ fn extract_addenda_articles(
     seen_counts: &mut HashMap<(String, i64, i64), i64>,
     dup_count: &mut usize,
 ) -> Vec<ArticleRow> {
-    static ADD_ART_RX: OnceLock<Regex> = OnceLock::new();
-    let art_rx = ADD_ART_RX.get_or_init(|| {
-        Regex::new(r"^\s*제\s*(\d+)\s*조(?:의\s*(\d+))?(?:\s*\(([^)]*)\))?(.*)$").unwrap()
-    });
-
     let mut out = Vec::new();
     let mut unit_blocks: Vec<&str> = Vec::new();
     for sec in xml_tag_blocks(raw_str, "부칙") {
@@ -206,10 +386,7 @@ fn extract_addenda_articles(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(c) = art_rx.captures(trimmed) {
-                let jo: i64 = c[1].parse().unwrap_or(0);
-                let jo_br: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-                let title = c.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+            if let Some((jo, jo_br, title)) = parse_addendum_article_header(trimmed, &chunks) {
                 chunks.push((jo, jo_br, title, vec![trimmed.to_string()]));
             } else if let Some(last) = chunks.last_mut() {
                 last.3.push(trimmed.to_string());
@@ -293,23 +470,40 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
 
     let parsed = parse_law_xml(&xml_path.to_string_lossy(), false, None, false)
         .map_err(|e| anyhow::anyhow!(e))?;
+    // 원시 문자열을 훑는 아래 태그 추출이 주석 속 가짜 값을 채택하지 않도록 주석을 먼저 걷어낸다 (#637).
+    // raw_xml 과 raw_hash 는 원문 그대로 보존한다.
+    let scan_str = strip_xml_comments(&raw_str);
     let stem = xml_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_string();
+    let db_kind = canonical_db_kind(kind)?;
     let serial = {
-        let s = xml_first_tag(&raw_str, &["법령일련번호", "행정규칙일련번호", "자치법규일련번호"]);
+        let s = xml_first_tag(&scan_str, &["법령일련번호", "행정규칙일련번호", "자치법규일련번호"]);
         if s.is_empty() { stem.clone() } else { s }
     };
-    let law_id = format!("{kind}:{}", parsed.id);
-    let mst = format!("{kind}:{serial}");
-    let promulgated = parse_date(&xml_first_tag(&raw_str, &["공포일자", "발령일자"]));
-    let promul_no = xml_first_tag(&raw_str, &["공포번호", "발령번호"]);
-    let effective = parse_date(&parsed.effective)
-        .or(promulgated)
-        .unwrap_or(fetched_on);
-    let level = normalize_level(kind, &parsed.kind);
+    let promulgated = parse_date(&xml_first_tag(&scan_str, &["공포일자", "발령일자"]));
+    let promul_no = xml_first_tag(&scan_str, &["공포번호", "발령번호"]);
+    let stem_eff = stem
+        .rsplit_once('_')
+        .and_then(|(_, sfx)| (sfx.len() == 8 && sfx.chars().all(|c| c.is_ascii_digit())).then(|| parse_date(sfx)).flatten());
+    let intrinsic_eff = parse_date(&parsed.effective)
+        .or_else(|| parse_date(&xml_first_tag(&scan_str, &["시행일자", "발효일자"])))
+        .or(stem_eff)
+        .or(promulgated);
+    let effective = intrinsic_eff.unwrap_or(fetched_on);
+    let law_id = format!("{db_kind}:{}", parsed.id);
+    let mst = if matches!(kind.trim(), "eflaw_history" | "eflaw_current" | "eflaw_upcoming") {
+        let sfx = match intrinsic_eff {
+            Some(d) => d.format("%Y%m%d").to_string(),
+            None => raw_hash[..8].to_string(),
+        };
+        format!("{db_kind}:{serial}_{sfx}")
+    } else {
+        format!("{db_kind}:{serial}")
+    };
+    let level = normalize_level(db_kind, &parsed.kind);
     let name = if parsed.name.is_empty() { stem } else { parsed.name.clone() };
 
     let mut seen_counts: HashMap<(String, i64, i64), i64> = HashMap::new();
@@ -374,7 +568,7 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
 
     // <부칙> 조문 추출 및 적재 (#536)
     articles.extend(extract_addenda_articles(
-        &raw_str,
+        &scan_str,
         &mst,
         &law_id,
         effective,
@@ -385,7 +579,7 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
     Ok(VersionRecord {
         mst,
         law_id,
-        kind: kind.to_string(),
+        kind: db_kind.to_string(),
         level,
         name,
         promulgated,
@@ -400,7 +594,7 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
     })
 }
 
-pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
+pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Result<Vec<VersionRecord>> {
     let mut by_law: BTreeMap<String, Vec<VersionRecord>> = BTreeMap::new();
     for r in records {
         by_law.entry(r.law_id.clone()).or_default().push(r);
@@ -411,26 +605,71 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
             a.effective
                 .cmp(&b.effective)
                 .then_with(|| a.promulgated.cmp(&b.promulgated))
-                .then_with(|| a.mst.cmp(&b.mst))
+                .then_with(|| {
+                    a.promul_no
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .cmp(&b.promul_no.trim().parse::<u64>().ok())
+                })
+                .then_with(|| a.promul_no.cmp(&b.promul_no))
         });
         let mut deduped: Vec<VersionRecord> = Vec::new();
         for v in vers {
             if let Some(last) = deduped.last_mut() {
                 if last.effective == v.effective {
+                    // 같은 시행일이면 늦게 공포된 판본이 이긴다. 공포 정보까지 같으면
+                    // mst 문자열 크기로 조용히 고르지 않고 판본 충돌로 보고한다 (#637).
+                    let same_prom = last.promulgated == v.promulgated
+                        && last.promul_no.trim() == v.promul_no.trim();
+                    if same_prom {
+                        if last.mst != v.mst {
+                            bail!(
+                                "판본 충돌: law_id={} 시행일={} 에 같은 공포 정보({:?}, 공포번호 {:?})를 가진 mst {} 와 {} 가 겹침",
+                                v.law_id,
+                                v.effective.format("%Y-%m-%d"),
+                                v.promulgated.map(|d| d.format("%Y-%m-%d").to_string()),
+                                v.promul_no,
+                                last.mst,
+                                v.mst
+                            );
+                        }
+                        if last.raw_hash != v.raw_hash {
+                            bail!(
+                                "판본 충돌: law_id={} 시행일={} mst {} 의 원문이 서로 다름",
+                                v.law_id,
+                                v.effective.format("%Y-%m-%d"),
+                                v.mst
+                            );
+                        }
+                        continue;
+                    }
                     *last = v;
                     continue;
                 }
             }
             deduped.push(v);
         }
+        let mut mst_counts: HashMap<String, usize> = HashMap::new();
+        for v in &deduped {
+            *mst_counts.entry(v.mst.clone()).or_default() += 1;
+        }
         let n = deduped.len();
         let next_effs: Vec<Option<NaiveDate>> = (0..n)
             .map(|i| if i + 1 < n { Some(deduped[i + 1].effective) } else { None })
             .collect();
         for (idx, mut v) in deduped.into_iter().enumerate() {
+            if mst_counts.get(&v.mst).copied().unwrap_or(0) > 1 {
+                let eff_tag = v.effective.format("%Y%m%d").to_string();
+                let suffix = format!("_{eff_tag}");
+                if !v.mst.ends_with(&suffix) {
+                    v.mst = format!("{}{suffix}", v.mst);
+                }
+            }
             let next_eff = next_effs[idx];
             v.valid = format_daterange(v.effective, next_eff);
             for a in &mut v.articles {
+                a.mst = v.mst.clone();
                 let mut a_start = match a.effective {
                     Some(ae) if ae >= v.effective => ae,
                     _ => v.effective,
@@ -445,7 +684,7 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
             resolved.push(v);
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
@@ -554,11 +793,31 @@ pub fn build_load_sql(
         ));
     }
 
-    let mut seen_laws = HashSet::new();
+    // 한 law_id 에 판본이 여럿이면 가장 최신 판본(시행일 → 공포일 → 공포번호)의 위계를 쓴다 (#637).
+    let mut latest_laws: BTreeMap<&str, &VersionRecord> = BTreeMap::new();
     for r in records {
-        if !seen_laws.insert(&r.law_id) {
-            continue;
+        let replace = match latest_laws.get(r.law_id.as_str()) {
+            None => true,
+            Some(prev) => {
+                r.effective
+                    .cmp(&prev.effective)
+                    .then_with(|| r.promulgated.cmp(&prev.promulgated))
+                    .then_with(|| {
+                        r.promul_no
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                            .cmp(&prev.promul_no.trim().parse::<u64>().ok())
+                    })
+                    .then_with(|| r.promul_no.cmp(&prev.promul_no))
+                    == std::cmp::Ordering::Greater
+            }
+        };
+        if replace {
+            latest_laws.insert(r.law_id.as_str(), r);
         }
+    }
+    for r in latest_laws.values() {
         lines.push(format!(
             "INSERT INTO law (law_id, kind, level) VALUES ({}, {}, {}) ON CONFLICT (law_id) DO UPDATE SET level = EXCLUDED.level;",
             sql_quote_str(&r.law_id),
@@ -634,7 +893,13 @@ pub fn run(args: &[String]) -> i32 {
             "--raw" if i + 1 < args.len() => { raw = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--kinds" if i + 1 < args.len() => { kinds = args[i + 1].clone(); i += 2; }
             "--date" if i + 1 < args.len() => { date_str = args[i + 1].clone(); i += 2; }
-            "--limit" if i + 1 < args.len() => { limit = args[i + 1].parse().unwrap_or(0); i += 2; }
+            "--limit" if i + 1 < args.len() => {
+                match super::parse_positive_usize("--limit", &args[i + 1]) {
+                    Ok(v) => limit = v,
+                    Err(e) => { eprintln!("load: {e}"); return 2; }
+                }
+                i += 2;
+            }
             "--dsn" if i + 1 < args.len() => { dsn = args[i + 1].clone(); i += 2; }
             "--psql-cmd" if i + 1 < args.len() => { psql_cmd = args[i + 1].clone(); i += 2; }
             "--sql-out" if i + 1 < args.len() => { sql_out = args[i + 1].clone(); i += 2; }
@@ -648,12 +913,49 @@ pub fn run(args: &[String]) -> i32 {
     }
     let Some(raw) = raw else { eprintln!("--raw 필요"); return 2; };
     let kind_list: Vec<String> = kinds.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let fetched_on = parse_date(&date_str)
+    if kind_list.is_empty() {
+        eprintln!("--kinds 가 비어 있음");
+        return 2;
+    }
+    let mut db_kinds: Vec<String> = Vec::new();
+    for k in &kind_list {
+        match canonical_db_kind(k) {
+            Ok(dk) => {
+                if !db_kinds.iter().any(|x| x == dk) {
+                    db_kinds.push(dk.to_string());
+                }
+            }
+            Err(e) => {
+                eprintln!("load: {e}");
+                return 2;
+            }
+        }
+    }
+    let explicit_date = if date_str.trim().is_empty() {
+        None
+    } else {
+        match parse_date(&date_str) {
+            Some(d) => Some(d),
+            None => {
+                eprintln!("load: --date 형식이 올바르지 않음: {date_str:?}");
+                return 2;
+            }
+        }
+    };
+    if !raw.is_dir() {
+        eprintln!("load: --raw 경로가 디렉터리가 아님: {}", raw.display());
+        return 1;
+    }
+    let fetched_on = explicit_date
         .or_else(|| raw.file_name().and_then(|s| s.to_str()).and_then(parse_date))
         .unwrap_or_else(|| Utc::now().date_naive());
     let mut records = Vec::new();
     for k in &kind_list {
         let mut files = discover_xml_files(&raw, k);
+        if files.is_empty() {
+            eprintln!("load: {k} XML 파일을 찾지 못함: {}", raw.display());
+            return 1;
+        }
         if limit > 0 {
             files.truncate(limit);
         }
@@ -664,8 +966,11 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let records = assign_valid_ranges(records);
-    let sql = build_load_sql(&records, fetched_on, &kind_list, &note);
+    let records = match assign_valid_ranges(records) {
+        Ok(r) => r,
+        Err(e) => { eprintln!("load: {e:#}"); return 1; }
+    };
+    let sql = build_load_sql(&records, fetched_on, &db_kinds, &note);
     let total_articles: usize = records.iter().map(|r| r.articles.len()).sum();
     let total_dups: usize = records.iter().map(|r| r.dup_articles).sum();
     if !sql_out.is_empty() {
@@ -781,5 +1086,331 @@ mod tests {
         assert_eq!(rows[0].title, "시행일");
         assert_eq!(rows[1].jo, 2);
         assert_eq!(rows[1].title, "경과조치");
+    }
+
+    #[test]
+    fn constitutional_organ_rules_preserve_distinct_levels_and_history_editions_do_not_collide_mst() {
+        for org in ["대법원규칙", "국회규칙", "헌법재판소규칙", "중앙선거관리위원회규칙", "감사원규칙"] {
+            assert_eq!(normalize_level("law", org), org);
+            assert_ne!(normalize_level("law", org), "총리령·부령");
+            assert_ne!(normalize_level("law", org), "헌법");
+        }
+        assert_eq!(normalize_level("law", "헌법"), "헌법");
+        assert_eq!(normalize_level("law", "총리령"), "총리령·부령");
+        assert_eq!(normalize_level("law", "행정안전부령"), "총리령·부령");
+        assert!(canonical_db_kind("prec").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("klaw_db_589_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let hist_dir = tmp.join("eflaw_history").join("body");
+        fs::create_dir_all(&hist_dir).unwrap();
+        fs::write(
+            hist_dir.join("253527_20250101.xml"),
+            r#"<법령><기본정보><법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법령명_한글>연혁시험법</법령명_한글><법종구분>대법원규칙</법종구분><시행일자>20250101</시행일자><공포일자>20241201</공포일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 구판 본문이다.</조문내용></조문단위></조문></법령>"#,
+        )
+        .unwrap();
+        fs::write(
+            hist_dir.join("253527_20260101.xml"),
+            r#"<법령><기본정보><법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법령명_한글>연혁시험법</법령명_한글><법종구분>대법원규칙</법종구분><시행일자>20260101</시행일자><공포일자>20251201</공포일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 신판 본문이다.</조문내용></조문단위></조문></법령>"#,
+        )
+        .unwrap();
+        let sql_out = tmp.join("out.sql");
+        let rc = run(&[
+            "--raw".into(),
+            tmp.to_string_lossy().into_owned(),
+            "--kinds".into(),
+            "eflaw_history".into(),
+            "--date".into(),
+            "2026-12-17".into(),
+            "--sql-out".into(),
+            sql_out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        let sql = fs::read_to_string(&sql_out).unwrap();
+        assert!(sql.contains("'law', '대법원규칙'"), "헌법기관 규칙 level 유지 필요: {sql}");
+        assert!(sql.contains("'law:253527_20250101'"), "2025 판본 고유 mst 보존 필요: {sql}");
+        assert!(sql.contains("'law:253527_20260101'"), "2026 판본 고유 mst 보존 필요: {sql}");
+        assert!(sql.contains("구판 본문이다."));
+        assert!(sql.contains("신판 본문이다."));
+
+        let bad_rc = run(&[
+            "--raw".into(),
+            tmp.to_string_lossy().into_owned(),
+            "--kinds".into(),
+            "prec".into(),
+            "--sql-out".into(),
+            sql_out.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(bad_rc, 0, "지원하지 않는 kind 는 nonzero 종료여야 함");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_addenda_articles_keeps_wrapped_citations_and_amendment_directives_intact() {
+        let xml = r#"<법령><부칙><부칙단위>
+            <부칙공포일자>20251201</부칙공포일자><부칙공포번호>20500</부칙공포번호>
+            <부칙내용><![CDATA[제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만,
+제5조제2항의 개정규정은 2027년 1월 1일부터 시행한다.
+제2조(다른 법률의 개정) 건축법 일부를 다음과 같이 개정한다.
+제10조제1항 중 "시장"을 "특별시장"으로 한다.
+제15조의2를 삭제한다.
+제18조(보고)를 다음과 같이 신설한다.
+제18조(보고) 시장은 매년 보고하여야 한다.
+제3조(경과조치) 이 법 시행 당시 종전의 규정에 따른다.]]></부칙내용>
+        </부칙단위>
+        <부칙단위>
+            <부칙공포일자>20200101</부칙공포일자><부칙공포번호>10000</부칙공포번호>
+            <부칙내용><![CDATA[제1조 이 법은 공포한 날부터 시행한다.
+제2조 이 법 시행 당시의 처분은 유효하다.]]></부칙내용>
+        </부칙단위></부칙></법령>"#;
+        let eff = NaiveDate::from_ymd_opt(2025, 12, 1).unwrap();
+        let mut seen = HashMap::new();
+        let mut dups = 0;
+        let rows = extract_addenda_articles(xml, "law:1", "law:001", eff, &mut seen, &mut dups);
+        assert_eq!(rows.len(), 5, "부칙단위 1의 3개 조문 + 무제목 부칙단위 2의 2개 조문만 생성되어야 함");
+        assert_eq!(rows[0].jo, 1);
+        assert!(rows[0].text.contains("제5조제2항의 개정규정은"));
+        assert_eq!(rows[1].jo, 2);
+        assert!(rows[1].text.contains("제10조제1항 중"));
+        assert!(rows[1].text.contains("제15조의2를 삭제한다."));
+        assert!(rows[1].text.contains("제18조(보고) 시장은 매년 보고하여야 한다."));
+        assert_eq!(rows[2].jo, 3);
+        assert_eq!(rows[2].title, "경과조치");
+        assert_eq!(rows[3].jo, 1);
+        assert_eq!(rows[3].title, "");
+        assert_eq!(rows[4].jo, 2);
+        assert_eq!(rows[4].title, "");
+
+        // 제목 있는 제1조(시행일) 뒤에 제목 없는 제2조가 이어지는 혼합 부칙도 누락 없이 분리되어야 함 (#602)
+        let mixed_xml = r#"<법령><부칙><부칙단위>
+            <부칙공포일자>20260301</부칙공포일자><부칙공포번호>21000</부칙공포번호>
+            <부칙내용><![CDATA[제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만,
+제2조의 개정규정은 6개월이 경과한 날부터 시행한다.
+제2조 이 법 시행 당시 종전의 규정에 따른 처분은 이 법에 따른 것으로 본다.]]></부칙내용>
+        </부칙단위></부칙></법령>"#;
+        let mut mixed_seen = HashMap::new();
+        let mut mixed_dups = 0;
+        let mixed_rows =
+            extract_addenda_articles(mixed_xml, "law:2", "law:002", eff, &mut mixed_seen, &mut mixed_dups);
+        assert_eq!(mixed_rows.len(), 2, "혼합 부칙의 제목 없는 제2조가 제1조에 흡수되면 안 됨");
+        assert_eq!(mixed_rows[0].jo, 1);
+        assert_eq!(mixed_rows[0].title, "시행일");
+        assert!(mixed_rows[0].text.contains("제2조의 개정규정은"));
+        assert_eq!(mixed_rows[1].jo, 2);
+        assert_eq!(mixed_rows[1].title, "");
+        assert!(mixed_rows[1].text.contains("종전의 규정에 따른 처분은"));
+    }
+
+    #[test]
+    fn parse_date_preserves_pre_1900_effective_dates() {
+        assert_eq!(parse_date("18990101"), NaiveDate::from_ymd_opt(1899, 1, 1));
+        assert_eq!(parse_date("1899-01-01"), NaiveDate::from_ymd_opt(1899, 1, 1));
+        assert_eq!(parse_date("18941201"), NaiveDate::from_ymd_opt(1894, 12, 1));
+        assert_eq!(parse_date("00000101"), None);
+    }
+
+    #[test]
+    fn extract_version_record_ignores_xml_comment_values_and_preserves_xml_dates() {
+        let tmp = std::env::temp_dir().join(format!("klaw_db_637_comment_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let xml_path = tmp.join("sample.xml");
+        // 주석 안에 가짜 일련번호·공포일·시행일·부칙을 실제 값보다 먼저 둔다.
+        let xml = r#"<법령>
+<!-- <법령일련번호>999999</법령일련번호><공포일자>20991231</공포일자><시행일자>20991231</시행일자>
+<부칙><부칙단위><부칙공포일자>20991231</부칙공포일자><부칙공포번호>9</부칙공포번호><부칙내용><![CDATA[제1조(가짜) 주석 속 부칙이다.]]></부칙내용></부칙단위></부칙> -->
+<기본정보><법령ID>001234</법령ID><법령일련번호>253527</법령일련번호><법령명_한글>주석시험법</법령명_한글><법종구분>법률</법종구분><시행일자>18990101</시행일자><공포일자>18981201</공포일자><공포번호>123</공포번호></기본정보>
+<조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문내용>제1조(목적) 본칙 조문이다.</조문내용></조문단위></조문>
+</법령>"#;
+        fs::write(&xml_path, xml).unwrap();
+
+        let fetched_on = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let rec = extract_version_record(&xml_path, "law", fetched_on).unwrap();
+        assert_eq!(rec.mst, "law:253527", "주석 속 가짜 일련번호가 실제 값을 덮으면 안 됨");
+        assert_eq!(rec.law_id, "law:001234");
+        assert_eq!(rec.promulgated, NaiveDate::from_ymd_opt(1898, 12, 1));
+        assert_eq!(rec.promul_no, "123");
+        assert_eq!(
+            rec.effective,
+            NaiveDate::from_ymd_opt(1899, 1, 1).unwrap(),
+            "1899년 시행일이 수집일로 바뀌면 안 됨"
+        );
+        assert_eq!(rec.valid, "[1899-01-01,)");
+        assert_eq!(rec.articles.len(), 1, "주석 속 부칙이 조문으로 채택되면 안 됨");
+        assert!(rec.articles[0].text.contains("본칙 조문이다."));
+
+        let out = tmp.join("out.sql");
+        let rc = run(&[
+            "--raw".into(), tmp.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--date".into(), "2026-12-17".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        let sql = fs::read_to_string(&out).unwrap();
+        assert!(sql.contains("'law:253527'"), "SQL 에 실제 일련번호 판본이 들어가야 함: {sql}");
+        assert!(!sql.contains("law:999999"), "주석 속 가짜 일련번호가 SQL 에 들어가면 안 됨");
+        assert!(sql.contains("'1899-01-01'::date"), "1899년 시행일이 SQL 에 보존되어야 함: {sql}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_rejects_missing_raw_path_empty_input_and_malformed_numeric_args() {
+        let tmp = std::env::temp_dir().join(format!("klaw_db_637_missing_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let out = tmp.join("out.sql");
+        let missing_raw = tmp.join("no_such_dir");
+
+        let rc = run(&[
+            "--raw".into(), missing_raw.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--date".into(), "2026-12-17".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(rc, 0, "없는 입력 경로는 오류로 보고해야 함");
+        assert!(!out.exists(), "입력이 없으면 성공 SQL(load_log status='ok')을 쓰면 안 됨");
+
+        let empty_raw = tmp.join("empty");
+        fs::create_dir_all(empty_raw.join("law")).unwrap();
+        let rc = run(&[
+            "--raw".into(), empty_raw.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--date".into(), "2026-12-17".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(rc, 0, "XML이 하나도 없는 입력은 오류로 보고해야 함");
+        assert!(!out.exists());
+
+        let rc = run(&[
+            "--raw".into(), empty_raw.to_string_lossy().into_owned(),
+            "--kinds".into(), ",".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "빈 kind 목록은 사용 오류(2)여야 함");
+
+        for bad in ["abc", "0", "-3", "1.5"] {
+            let rc = run(&[
+                "--raw".into(), empty_raw.to_string_lossy().into_owned(),
+                "--kinds".into(), "law".into(),
+                "--limit".into(), bad.into(),
+                "--sql-out".into(), out.to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(rc, 2, "--limit {bad} 손상값은 거부해야 함");
+        }
+        let rc = run(&[
+            "--raw".into(), empty_raw.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--date".into(), "not-a-date".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "손상된 --date 인자는 거부해야 함");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn mk_version(mst: &str, effective: NaiveDate, promulgated: NaiveDate, promul_no: &str, level: &str, body: &str) -> VersionRecord {
+        VersionRecord {
+            mst: mst.into(),
+            law_id: "law:001234".into(),
+            kind: "law".into(),
+            level: level.into(),
+            name: "시험법".into(),
+            promulgated: Some(promulgated),
+            promul_no: promul_no.into(),
+            effective,
+            valid: format_daterange(effective, None),
+            raw_hash: format!("hash-{mst}"),
+            fetched_on: NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+            raw_xml: b"<law/>".to_vec(),
+            articles: vec![ArticleRow {
+                mst: mst.into(),
+                law_id: "law:001234".into(),
+                part: "본칙".into(),
+                jo: 1,
+                jo_br: 0,
+                ord: 0,
+                effective: None,
+                valid: format_daterange(effective, None),
+                title: "목적".into(),
+                body: json!({"code": 1000, "deleted": false, "paras": []}),
+                text: body.into(),
+            }],
+            dup_articles: 0,
+        }
+    }
+
+    #[test]
+    fn build_load_sql_uses_newest_version_level_for_law_table() {
+        let old = mk_version(
+            "law:100",
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2023, 12, 1).unwrap(),
+            "100",
+            "총리령·부령",
+            "구판 본문",
+        );
+        let new = mk_version(
+            "law:200",
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 12, 1).unwrap(),
+            "200",
+            "대통령령",
+            "신판 본문",
+        );
+        let sql = build_load_sql(&[old, new], NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(), &["law".into()], "test");
+        assert!(
+            sql.contains("INSERT INTO law (law_id, kind, level) VALUES ('law:001234', 'law', '대통령령')"),
+            "법령 위계는 오래된 판본이 아니라 최신 판본의 것을 써야 함: {sql}"
+        );
+        assert!(!sql.contains("'law', '총리령·부령'"));
+    }
+
+    #[test]
+    fn assign_valid_ranges_rejects_unresolved_same_day_version_conflict() {
+        let eff = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let prom = NaiveDate::from_ymd_opt(2024, 12, 1).unwrap();
+        let a = mk_version("law:100", eff, prom, "100", "법률", "갑 판본");
+        let b = mk_version("law:200", eff, prom, "100", "법률", "을 판본");
+        let err = match assign_valid_ranges(vec![a, b]) {
+            Ok(_) => panic!("같은 시행일·공포 정보의 판본 충돌은 조용히 고르면 안 됨"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("law:100") && msg.contains("law:200"), "충돌한 mst를 보고해야 함: {msg}");
+    }
+
+    #[test]
+    fn assign_valid_ranges_keeps_later_promulgation_for_same_effective_date() {
+        let eff = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let older_prom = mk_version("law:900", eff, NaiveDate::from_ymd_opt(2024, 11, 1).unwrap(), "90", "법률", "먼저 공포");
+        let newer_prom = mk_version("law:100", eff, NaiveDate::from_ymd_opt(2024, 12, 1).unwrap(), "100", "법률", "나중 공포");
+        let resolved = assign_valid_ranges(vec![older_prom, newer_prom]).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].mst, "law:100", "같은 시행일이면 늦게 공포된 판본이 남아야 함");
+    }
+
+    #[test]
+    fn run_reports_same_day_version_conflict_as_error() {
+        let tmp = std::env::temp_dir().join(format!("klaw_db_637_conflict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let body_dir = tmp.join("law").join("body");
+        let xml = |serial: &str, body: &str| {
+            format!(
+                r#"<법령><기본정보><법령ID>001234</법령ID><법령일련번호>{serial}</법령일련번호><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자><공포일자>20241201</공포일자><공포번호>100</공포번호></기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문내용>제1조(목적) {body}</조문내용></조문단위></조문></법령>"#
+            )
+        };
+        fs::create_dir_all(&body_dir).unwrap();
+        fs::write(body_dir.join("100.xml"), xml("100", "갑 판본")).unwrap();
+        fs::write(body_dir.join("200.xml"), xml("200", "을 판본")).unwrap();
+        let out = tmp.join("out.sql");
+        let rc = run(&[
+            "--raw".into(), tmp.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--date".into(), "2026-12-17".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(rc, 0, "같은 시행일 판본 충돌은 오류로 보고해야 함");
+        assert!(!out.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

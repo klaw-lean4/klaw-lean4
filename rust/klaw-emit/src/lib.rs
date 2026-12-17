@@ -932,7 +932,22 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             deduped.push(o);
         }
     }
+    for src in by_src.keys() {
+        if !seen_idx.contains_key(src) {
+            return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
+        }
+    }
+    for src in fault_by_src.keys() {
+        if !seen_idx.contains_key(src) {
+            return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
+        }
+    }
     let mut outs = deduped;
+    for o in &outs {
+        if o.is_ctx && o.ref_chunk.is_some() {
+            return Err(format!("문맥 전용 법령은 원본 인용·결함 정리를 가질 수 없음: {}", o.key));
+        }
+    }
     // 나중에 필요해진 법령(뒤에 같은 id 의 비문맥 법령이 온 경우)
     outs.par_iter_mut()
         .map(|o| -> R<()> {
@@ -960,6 +975,15 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         }
     }
     let (law_files, law_mods_of) = pack_law_files(&lb, MAX_LAW_BUCKET_BYTES);
+    for o in &outs {
+        if let Some((_, dep_keys)) = &o.ref_chunk {
+            for k in dep_keys {
+                if !law_mods_of.contains_key(k.as_str()) {
+                    return Err(format!("참조 대상 법령 정의가 laws 에 없음: {k}"));
+                }
+            }
+        }
+    }
 
     // Refs/R*.lean (실제 참조하는 Laws 하위 모듈만 정밀 import, #549)
     let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
@@ -1316,6 +1340,57 @@ mod tests {
             }
         }
         assert_eq!(def_count, 1, "def L001234 는 정확히 1회만 출력되어야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_rejects_orphan_src_missing_dst_and_context_src_theorems() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_590_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let refs_p = dir.join("refs.jsonl");
+        let faults_p = dir.join("faults.jsonl");
+        let out_dir = dir.join("out");
+        let kernel_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+
+        // 1. 고아 원본 인용 (laws 에 없는 src)
+        fs::write(
+            &laws_p,
+            "{\"id\":\"000001\",\"name\":\"대상법\",\"kind\":\"법률\",\"sha256\":\"1111222233334444\",\"effective\":\"20260101\",\"context\":false,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+        )
+        .unwrap();
+        fs::write(
+            &refs_p,
+            "{\"status\":\"ok\",\"src\":\"999999\",\"src_art\":1000,\"dst\":\"000001\",\"dst_name\":\"대상법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0}\n",
+        )
+        .unwrap();
+        fs::write(&faults_p, "").unwrap();
+        assert!(emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).is_err());
+
+        // 2. 없는 대상 법령(dst)을 참조하는 인용
+        fs::write(
+            &refs_p,
+            "{\"status\":\"ok\",\"src\":\"000001\",\"src_art\":1000,\"dst\":\"888888\",\"dst_name\":\"없는법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0}\n",
+        )
+        .unwrap();
+        assert!(emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).is_err());
+
+        // 3. 정의 없는 문맥 법령(context: true)을 원본으로 하는 정리
+        fs::write(
+            &laws_p,
+            concat!(
+                "{\"id\":\"000001\",\"name\":\"대상법\",\"kind\":\"법률\",\"sha256\":\"1111222233334444\",\"effective\":\"20260101\",\"context\":false,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+                "{\"id\":\"000002\",\"name\":\"문맥원본법\",\"kind\":\"법률\",\"sha256\":\"5555666677778888\",\"effective\":\"20260101\",\"context\":true,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &refs_p,
+            "{\"status\":\"ok\",\"src\":\"000002\",\"src_art\":1000,\"dst\":\"000001\",\"dst_name\":\"대상법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0}\n",
+        )
+        .unwrap();
+        assert!(emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
