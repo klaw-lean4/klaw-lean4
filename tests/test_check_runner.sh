@@ -74,4 +74,220 @@ fi
 grep -q "first ran" "$tmp_root/output.log" || { echo "first command output was lost"; exit 1; }
 grep -q "injected output" "$tmp_root/output.log" || { echo "failed command output was lost"; exit 1; }
 grep -q "last ran" "$tmp_root/output.log" || { echo "command after failure did not run"; exit 1; }
+
+reset_state() {
+  fail=0
+  failures=()
+}
+
+# 1. queue_check 빈 명령·비숫자 check_jobs·예측 불가 로그 파일(심볼릭 링크 비추종)
+reset_state
+if queue_check "empty command"; then
+  echo "empty queue_check command unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "empty command was not recorded as failure"; exit 1; }
+
+reset_state
+check_jobs="abc"
+queue_check "non-numeric jobs check" bash -c 'true' > /dev/null 2>&1
+wait_checks > /dev/null 2>&1
+check_jobs=2
+[ "$fail" -eq 1 ] || { echo "non-numeric check_jobs was not rejected"; exit 1; }
+printf '%s\n' "${failures[@]}" | grep -q "양의 정수" || { echo "unexpected check_jobs failure: ${failures[*]}"; exit 1; }
+
+# 폴백 TMPDIR에 예측 가능 이름 심볼릭 링크를 심어도 절삭되지 않아야 한다.
+sym_dir="$tmp_root/sym_fallback"
+mkdir -p "$sym_dir"
+victim="$tmp_root/victim.txt"
+printf 'keep-me\n' > "$victim"
+ln -s "$victim" "$sym_dir/check-$$-$check_counter.log"
+(
+  unset tmp_root check_jobs
+  export TMPDIR="$sym_dir"
+  source "$root/scripts/check_runner.sh"
+  queue_check "mktemp safety" bash -c 'printf "overwrite\n"'
+  wait_checks
+) > /dev/null 2>&1
+[ "$(cat "$victim")" = "keep-me" ] || { echo "symlink target was truncated"; exit 1; }
+
+# 2. 문장 회귀 출력: 행 수 누락·중복 복제·id 불일치 거부
+sent_dir="$tmp_root/sent"
+mkdir -p "$sent_dir"
+cat > "$sent_dir/in.jsonl" <<'EOF'
+{"id":1,"text":"갑은 신고하여야 한다."}
+{"id":2,"text":"을은 제출하여야 한다."}
+{"id":3,"text":"병은 통지하여야 한다."}
+EOF
+valid_a='{"out":[{"fail":null,"ir":[{"mod":"OBL"}]}]}'
+valid_b='{"out":[{"fail":null,"ir":[{"mod":"PRM"}]}]}'
+valid_c='{"out":[{"fail":null,"ir":[{"mod":"PRH"}]}]}'
+
+printf '%s\n' "$valid_a" > "$sent_dir/missing.jsonl"
+reset_state
+if check_sentences_output "$sent_dir/in.jsonl" "$sent_dir/missing.jsonl" > /dev/null 2>&1; then
+  echo "missing sentence rows passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing sentence failure not recorded"; exit 1; }
+
+printf '%s\n%s\n%s\n' "$valid_a" "$valid_a" "$valid_a" > "$sent_dir/dup.jsonl"
+reset_state
+if check_sentences_output "$sent_dir/in.jsonl" "$sent_dir/dup.jsonl" > /dev/null 2>&1; then
+  echo "duplicated identical sentence outputs passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "duplicated output failure not recorded"; exit 1; }
+
+cat > "$sent_dir/bad_id.jsonl" <<'EOF'
+{"id":1,"out":[{"fail":null,"ir":[{"mod":"OBL"}]}]}
+{"id":1,"out":[{"fail":null,"ir":[{"mod":"PRM"}]}]}
+{"id":3,"out":[{"fail":null,"ir":[{"mod":"PRH"}]}]}
+EOF
+reset_state
+if check_sentences_output "$sent_dir/in.jsonl" "$sent_dir/bad_id.jsonl" > /dev/null 2>&1; then
+  echo "duplicate id sentence output passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "duplicate id failure not recorded"; exit 1; }
+
+printf '%s\n%s\n%s\n' "$valid_a" "$valid_b" "$valid_c" > "$sent_dir/ok.jsonl"
+reset_state
+check_sentences_output "$sent_dir/in.jsonl" "$sent_dir/ok.jsonl" || { echo "valid sentence output failed"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "valid sentence output set fail"; exit 1; }
+
+# 3. 공리 감사 로그 부재·감사 줄 누락 거부
+reset_state
+if check_axiom_audit_log "$tmp_root/no_such_audit.log"; then
+  echo "missing audit log passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing audit log did not set fail"; exit 1; }
+
+printf 'build done without audit line\n' > "$tmp_root/empty_audit.log"
+reset_state
+if check_axiom_audit_log "$tmp_root/empty_audit.log"; then
+  echo "audit log without axiom line passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing audit line did not set fail"; exit 1; }
+
+printf 'info: KLawC/Audit.lean:15:0: axiom audit ok: 2129 declarations\n' > "$tmp_root/ok_audit.log"
+reset_state
+check_axiom_audit_log "$tmp_root/ok_audit.log" || { echo "valid audit log failed"; exit 1; }
+printf '%s\n' "$axiom_audit_line" | grep -q "axiom audit ok: 2129" || { echo "unexpected axiom_audit_line: $axiom_audit_line"; exit 1; }
+
+# 4. Rust 금지 토큰: 부재 디렉터리(exit 2) + 여러 줄 format! 적발 + 일반 비교 허용
+rs_dir="$tmp_root/rs_emit"
+mkdir -p "$rs_dir/bad" "$rs_dir/ok"
+cat > "$rs_dir/bad/gen.rs" <<'EOF'
+fn emit(name: &str) -> String {
+    format!(
+        "theorem {} : True := by\n  sorry\n",
+        name
+    )
+}
+EOF
+cat > "$rs_dir/ok/safe.rs" <<'EOF'
+fn classify(kind: &str) -> bool {
+    // sorry in comment is fine
+    let _ = format!("safe");
+    let why = "opaque";
+    kind == why
+}
+EOF
+reset_state
+if check_rust_banned_emit "$tmp_root/does_not_exist_dir" > /dev/null 2>&1; then
+  echo "missing rust emit dir passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing rust emit dir did not set fail"; exit 1; }
+
+reset_state
+if check_rust_banned_emit "$rs_dir/bad" > /dev/null 2>&1; then
+  echo "multiline format! sorry passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "multiline format! sorry did not set fail"; exit 1; }
+
+reset_state
+check_rust_banned_emit "$rs_dir/ok" || { echo "safe rust code failed banned emit check"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "safe rust code set fail"; exit 1; }
+
+# 5. 중첩 .sh 구문 검사
+sh_dir="$tmp_root/nested_sh"
+mkdir -p "$sh_dir/sub"
+printf '#!/usr/bin/env bash\necho ok\n' > "$sh_dir/top.sh"
+printf '#!/usr/bin/env bash\nif true; then\n' > "$sh_dir/sub/broken.sh"
+reset_state
+if check_shell_syntax "$sh_dir" > /dev/null 2>&1; then
+  echo "nested broken shell script passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "nested broken shell script did not set fail"; exit 1; }
+printf '#!/usr/bin/env bash\necho fixed\n' > "$sh_dir/sub/broken.sh"
+reset_state
+check_shell_syntax "$sh_dir" || { echo "valid nested shell scripts failed"; exit 1; }
+
+# 6. 증분 동치 검사: 양쪽 faults.jsonl 부재 및 lean/sem 낡은 파일 거부
+inc_a="$tmp_root/inc_a"
+inc_b="$tmp_root/inc_b"
+mkdir -p "$inc_a/lean/KLawC" "$inc_b/lean/KLawC" "$inc_a/sem" "$inc_b/sem"
+printf '{"laws":1}\n' > "$inc_a/summary.json"
+printf '{"laws":1}\n' > "$inc_b/summary.json"
+reset_state
+if check_incremental_equiv "$inc_a" "$inc_b" "$tmp_root/inc_w1" > /dev/null 2>&1; then
+  echo "both-missing faults.jsonl passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing faults.jsonl did not set fail"; exit 1; }
+
+printf '{"k":1}\n' > "$inc_a/faults.jsonl"
+printf '{"k":1}\n' > "$inc_b/faults.jsonl"
+printf 'def a := 1\n' > "$inc_a/lean/KLawC/A.lean"
+printf 'def a := 1\n' > "$inc_b/lean/KLawC/A.lean"
+printf 'def stale := 2\n' > "$inc_b/lean/KLawC/Stale.lean"
+printf '{}\n' > "$inc_a/sem/001.jsonl"
+printf '{}\n' > "$inc_b/sem/001.jsonl"
+reset_state
+if check_incremental_equiv "$inc_a" "$inc_b" "$tmp_root/inc_w2" > /dev/null 2>&1; then
+  echo "stale lean file in incremental output passed"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "stale lean file did not set fail"; exit 1; }
+
+rm -f "$inc_b/lean/KLawC/Stale.lean"
+printf '{}\n' > "$inc_b/sem/stale.jsonl"
+reset_state
+if check_incremental_equiv "$inc_a" "$inc_b" "$tmp_root/inc_w3" > /dev/null 2>&1; then
+  echo "stale sem file in incremental output passed"; exit 1
+fi
+rm -f "$inc_b/sem/stale.jsonl"
+reset_state
+check_incremental_equiv "$inc_a" "$inc_b" "$tmp_root/inc_w4" || { echo "identical incremental outputs failed"; exit 1; }
+
+# 7. REVIEW 태그 표기 변형 거부
+rev_dir="$tmp_root/rev"
+mkdir -p "$rev_dir"
+for bad_rev in '--REVIEW' '/- REVIEW -/' '-- REVIEW: #0' '-- REVIEW: #12abc'; do
+  printf '%s\n' "$bad_rev" > "$rev_dir/Test.lean"
+  reset_state
+  if check_review_tags "$rev_dir" > /dev/null 2>&1; then
+    echo "malformed REVIEW tag passed: $bad_rev"; exit 1
+  fi
+  [ "$fail" -eq 1 ] || { echo "malformed REVIEW tag did not set fail: $bad_rev"; exit 1; }
+done
+printf '%s\n' '-- REVIEW: #210 정상' > "$rev_dir/Test.lean"
+reset_state
+check_review_tags "$rev_dir" || { echo "valid REVIEW tag failed"; exit 1; }
+
+# 8. install.sh 모순 플래그(exit 2) 및 lean-toolchain 부재 시 실패
+rc=0
+bash "$root/scripts/install.sh" --deps-only --no-deps > /dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || { echo "install.sh --deps-only --no-deps expected exit 2, got $rc"; exit 1; }
+
+rc=0
+bash "$root/scripts/install.sh" --deps-only --check > /dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || { echo "install.sh --deps-only --check expected exit 2, got $rc"; exit 1; }
+
+inst_dir="$tmp_root/inst_empty_tc"
+mkdir -p "$inst_dir/scripts" "$inst_dir/mock_bin"
+cp "$root/scripts/install.sh" "$inst_dir/scripts/install.sh"
+for tool in gcc jq cargo elan; do
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$inst_dir/mock_bin/$tool"
+  chmod +x "$inst_dir/mock_bin/$tool"
+done
+rc=0
+PATH="$inst_dir/mock_bin:$PATH" bash "$inst_dir/scripts/install.sh" --deps-only > /dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "install.sh --deps-only with missing lean-toolchain unexpectedly succeeded"; exit 1; }
+
 echo "check runner mutations ok"

@@ -1448,7 +1448,8 @@ pub fn check_repo(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     let code_rx = Regex::new(r"(?s)```.*?```").expect("valid code regex");
     let heading_rx = Regex::new(r"(?m)^#{1,6}\s+(.+)$").expect("valid heading regex");
-    let link_rx = Regex::new(r"\]\(([^)\s]+)\)").expect("valid link regex");
+    let link_rx = Regex::new(r#"\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)"#)
+        .expect("valid link regex");
     let warn_adj_rx = Regex::new(r"<!-- AUTO_CORPUS_REPORT_END -->\s*> \[!WARNING\]\n")
         .expect("valid warning regex");
     let snap_rx =
@@ -1532,7 +1533,9 @@ pub fn check_repo(root: &Path) -> Vec<String> {
         let mut slugs = Vec::new();
         for cap in heading_rx.captures_iter(&no_code) {
             let h = &cap[1];
-            if h.chars().any(|c| ('\u{1F300}'..='\u{1FAFF}').contains(&c)) {
+            if h.chars()
+                .any(|c| ('\u{1F300}'..='\u{1FAFF}').contains(&c) || ('\u{2600}'..='\u{27BF}').contains(&c))
+            {
                 errs.push(format!("{name}: 제목에 이모지 포함: {h}"));
             }
             slugs.push(github_slug(h));
@@ -1684,7 +1687,11 @@ fn run_build(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Some(en_path) = readme_en.filter(|p| p.is_file()) {
+    if let Some(en_path) = readme_en {
+        if !en_path.is_file() {
+            eprintln!("--readme-en 파일이 없습니다: {}", en_path.display());
+            return 1;
+        }
         if let Err(e) = update_readme_en_build(&en_path, &log, elapsed, date_override.as_deref()) {
             eprintln!("{e}");
             return 1;
@@ -1772,7 +1779,11 @@ fn run_corpus(args: &[String]) -> i32 {
     if !ko_ok {
         return 1;
     }
-    if let Some(en_path) = readme_en.filter(|p| p.is_file()) {
+    if let Some(en_path) = readme_en {
+        if !en_path.is_file() {
+            eprintln!("--readme-en 파일이 없습니다: {}", en_path.display());
+            return 1;
+        }
         if let Err(e) = update_readme_en_corpus(
             &en_path,
             &snap,
@@ -2094,6 +2105,61 @@ mod tests {
         assert!(en_after.contains("<h3>20</h3>"));
         assert!(en_after.contains("<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->"));
         assert!(en_after.contains("837 declarations passed (0 Lean warnings)"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_readme_en_fails_and_check_catches_titled_links_and_symbol_emoji() {
+        let tmp = temp_dir("659");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = tmp.join("README.md");
+        let en = tmp.join("README.en.md");
+        fs::copy(repo.join("README.md"), &ko).unwrap();
+        fs::copy(repo.join("README.en.md"), &en).unwrap();
+        let log = tmp.join("check.log");
+        fs::write(&log, "PASS: a\n총 실행 시간: 1s\ninfo: axiom audit ok: 1 declarations\nCHECK OK\n").unwrap();
+        let out = make_synthetic_corpus(&tmp);
+        let missing_en = tmp.join("DOES_NOT_EXIST.en.md");
+
+        // 존재하지 않는 --readme-en 경로는 침묵 무시 대신 실패(exit 1)해야 한다.
+        assert_eq!(
+            run(&[
+                "build".into(),
+                "--log".into(),
+                log.to_string_lossy().into_owned(),
+                "--readme".into(),
+                ko.to_string_lossy().into_owned(),
+                "--readme-en".into(),
+                missing_en.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
+        assert_eq!(
+            run(&[
+                "corpus".into(),
+                "--snapshot".into(),
+                tmp.join("2026-12-14").to_string_lossy().into_owned(),
+                "--out".into(),
+                out.to_string_lossy().into_owned(),
+                "--readme".into(),
+                ko.to_string_lossy().into_owned(),
+                "--readme-en".into(),
+                missing_en.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
+
+        // 제목이 붙은 깨진 상대 링크·내부 앵커 및 기호 이모지 제목을 탐지해야 한다.
+        let mut ko_bad = fs::read_to_string(&ko).unwrap();
+        ko_bad.push_str(
+            "\n## ⚠️ 주의\n\n[없는문서](docs/no_such_file.md \"설명\") [없는앵커](#no-such-anchor '설명')\n",
+        );
+        fs::write(&ko, ko_bad).unwrap();
+        let errs = check_repo(&tmp);
+        assert!(errs.iter().any(|e| e.contains("제목에 이모지 포함")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("없는 상대 경로 링크 docs/no_such_file.md")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("깨진 내부 앵커 #no-such-anchor")), "{errs:?}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

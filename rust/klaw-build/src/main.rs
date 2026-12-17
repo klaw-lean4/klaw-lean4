@@ -3312,6 +3312,10 @@ fn prune_stale_shard_dirs(parent_out: &Path, keep_shards: &[String]) {
 }
 
 fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
+    merge_shard_summaries(ordin_out, shard_names, true)
+}
+
+fn merge_shard_summaries(ordin_out: &Path, shard_names: &[String], peer_shards_in_context: bool) -> R<()> {
     prune_stale_shard_dirs(ordin_out, shard_names);
     let mut sum_merged: Option<Map<String, Value>> = None;
     let mut pf_unique: HashSet<String> = HashSet::new();
@@ -3368,9 +3372,23 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
-        if saw_law_articles && (saw_explicit_ctx_laws || acc.contains_key("doc")) {
+        let peer_in_ctx = peer_shards_in_context && !acc.contains_key("doc");
+        if saw_law_articles {
             if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
-                acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                if peer_in_ctx {
+                    // ordin 샤드는 타 샤드 자치법규를 --context로 받으므로 각 샤드의 laws가 이미
+                    // (전체 자치법규 + 외부 법령 문맥)이다. context_laws에서 타 샤드 몫을 빼 비샤드와 일치시킨다 (#670).
+                    let total_laws = acc.get("laws").and_then(|v| v.as_i64()).unwrap_or(0).max(la_total);
+                    acc.insert("laws".into(), json!(total_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!((total_laws - la_total).max(0)));
+                    }
+                } else if saw_explicit_ctx_laws || acc.contains_key("doc") {
+                    acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!(max_ctx_laws));
+                    }
+                }
             }
         }
         if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
@@ -4677,7 +4695,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: shard_task_names,
                     heavy: false,
                     lake: false,
-                    run: Box::new(move |_| match merge_ordin_summaries(&doc_out_m, &snames_m) {
+                    run: Box::new(move |_| match merge_shard_summaries(&doc_out_m, &snames_m, false) {
                         Ok(()) => 0,
                         Err(msg) => {
                             eprintln!("klaw-build full: {kind_m}_merge 실패: {msg}");
@@ -5801,14 +5819,19 @@ mod tests {
         let merged = read_json(&mdir.join("summary.json")).unwrap();
         assert_eq!(merged["laws"], 8);
 
-        // 자치법규(ordin) 샤드도 context_laws 가 기록된 경우 비샤드와 동일한 laws 합계(자치법규 합집합 + 문맥 법령)를 유지해야 함
+        // 자치법규(ordin) 샤드는 타 샤드 자치법규를 --context로 받으므로(p00: O3+법령6=ctx 7, p01: O1·O2+법령6=ctx 8)
+        // 병합 시 이중 계상 없이 비샤드와 동일한 laws(9)·context_laws(6)를 복원해야 함 (#670)
         let odir = dir.join("ordin_merge");
-        for (sh, ords) in [("p00", json!({"O1": 4, "O2": 2})), ("p01", json!({"O3": 5}))] {
+        for (sh, ords, peer_cnt) in [
+            ("p00", json!({"O1": 4, "O2": 2}), 1usize),
+            ("p01", json!({"O3": 5}), 2usize),
+        ] {
             fs::create_dir_all(odir.join(sh)).unwrap();
             let n_ords = ords.as_object().unwrap().len();
+            let ctx = 6 + peer_cnt;
             fs::write(
                 odir.join(sh).join("summary.json"),
-                json!({"laws": n_ords + 6, "context_laws": 6, "law_articles": ords}).to_string(),
+                json!({"laws": n_ords + ctx, "context_laws": ctx, "law_articles": ords}).to_string(),
             )
             .unwrap();
         }

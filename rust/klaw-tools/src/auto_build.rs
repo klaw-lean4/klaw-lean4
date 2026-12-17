@@ -45,20 +45,21 @@ fn file_content_sha256(path: &Path) -> Option<[u8; 32]> {
 
 /// 빌드 전 안정 스냅샷(`stable`)과 빌드 완료 직후 스냅샷(`post`)을 비교해 다음 감시 기준 스냅샷을 계산한다.
 /// - 빌드 도중 mtime 이 바뀌었더라도 파일 내용(SHA-256)이 빌드 전(`pre_hashes`)과 동일하면 빌드 명령의 무변경 재기록으로 보고 새 mtime 을 기준에 흡수한다(무한 재빌드 방지).
-/// - 빌드 도중 실제 내용이 바뀌었거나 추가·삭제된 파일이 있으면, 빌드 자체가 생성·갱신한 산출물 재빌드 폭주를 막기 위해 연속 자동 재빌드는 1회(`consecutive_during == 0`)까지만 허용하고 그 이상 연속되면 `post` 로 수렴시킨다.
+/// - 빌드 도중 실제 내용이 바뀌었거나 추가·삭제된 파일 중 직전 빌드에서도 반복 변경된 자체 수정 산출물(`prev_during_files`)만 개별적으로 `post` 상태로 흡수해 루프를 끊고,
+///   이번 빌드에서 처음 편집된 별도 파일(`fresh`)은 기준선에 삼키지 않고 남겨 재빌드를 보장한다 (#665).
 fn next_baseline_after_build(
     root: &Path,
     stable: &Snapshot,
     post: Snapshot,
     pre_hashes: &BTreeMap<String, [u8; 32]>,
-    consecutive_during: &mut usize,
+    prev_during_files: &mut HashSet<String>,
 ) -> Snapshot {
     if post == *stable {
-        *consecutive_during = 0;
+        prev_during_files.clear();
         return post;
     }
     let mut next = stable.clone();
-    let mut has_real_change = false;
+    let mut changed_files = HashSet::new();
 
     for (rel, &post_meta) in &post {
         match stable.get(rel) {
@@ -71,30 +72,47 @@ fn next_baseline_after_build(
                 if same_content {
                     next.insert(rel.clone(), post_meta);
                 } else {
-                    has_real_change = true;
+                    changed_files.insert(rel.clone());
                 }
             }
             _ => {
-                has_real_change = true;
+                changed_files.insert(rel.clone());
             }
         }
     }
-    if stable.keys().any(|k| !post.contains_key(k)) {
-        has_real_change = true;
+    for rel in stable.keys() {
+        if !post.contains_key(rel) {
+            changed_files.insert(rel.clone());
+        }
     }
 
-    if !has_real_change {
-        *consecutive_during = 0;
+    if changed_files.is_empty() {
+        prev_during_files.clear();
         return next;
     }
-    if *consecutive_during >= 1 {
-        eprintln!(
-            "== 경고: 빌드 실행 중 감시 파일 변경이 연속 감지되어 자동 재빌드 루프를 멈추고 현재 스냅샷을 기준으로 삼습니다."
-        );
-        *consecutive_during = 0;
-        return post;
+
+    let mut fresh_changes = false;
+    for rel in &changed_files {
+        if prev_during_files.contains(rel) {
+            // 직전 빌드에서도 수정된 파일은 빌드 산출물 루프로 간주해 해당 파일만 흡수한다.
+            if let Some(&post_meta) = post.get(rel) {
+                next.insert(rel.clone(), post_meta);
+            } else {
+                next.remove(rel);
+            }
+        } else {
+            fresh_changes = true;
+        }
     }
-    *consecutive_during += 1;
+
+    if !fresh_changes {
+        eprintln!(
+            "== 경고: 빌드 실행 중 동일 감시 파일 변경이 연속 감지되어 자동 재빌드 루프를 멈추고 현재 스냅샷을 기준으로 삼습니다."
+        );
+        prev_during_files.clear();
+        return next;
+    }
+    prev_during_files.extend(changed_files);
     next
 }
 
@@ -161,6 +179,16 @@ fn run_command(cmd: &[String], cwd: &Path) -> i32 {
     code
 }
 
+fn parse_pos_finite(flag: &str, raw: &str) -> Result<f64, String> {
+    let v = raw
+        .parse::<f64>()
+        .map_err(|_| format!("auto-build: 잘못된 {flag} 값: {raw}"))?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("auto-build: {flag} 은 양의 유한 실수여야 합니다: {raw}"));
+    }
+    Ok(v)
+}
+
 pub fn run(args: &[String]) -> i32 {
     let mut once = false;
     let mut interval = 1.0f64;
@@ -171,9 +199,36 @@ pub fn run(args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--once" => { once = true; i += 1; }
-            "--interval" if i + 1 < args.len() => { interval = args[i + 1].parse().unwrap_or(1.0); i += 2; }
-            "--debounce" if i + 1 < args.len() => { debounce = args[i + 1].parse().unwrap_or(1.5); i += 2; }
-            "--root" if i + 1 < args.len() => { root = PathBuf::from(&args[i + 1]); i += 2; }
+            "--interval" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("auto-build: --interval 값이 필요합니다");
+                    return 2;
+                };
+                match parse_pos_finite("--interval", raw) {
+                    Ok(v) => interval = v,
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                }
+                i += 2;
+            }
+            "--debounce" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("auto-build: --debounce 값이 필요합니다");
+                    return 2;
+                };
+                match parse_pos_finite("--debounce", raw) {
+                    Ok(v) => debounce = v,
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                }
+                i += 2;
+            }
+            "--root" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("auto-build: --root 값이 필요합니다");
+                    return 2;
+                };
+                root = PathBuf::from(raw);
+                i += 2;
+            }
             "--" => { cmd = args[i + 1..].to_vec(); break; }
             "-h" | "--help" => {
                 eprintln!("usage: klaw-tools auto-build [--once] [--interval SEC] [--debounce SEC] [--root DIR] [-- CMD...]");
@@ -181,6 +236,10 @@ pub fn run(args: &[String]) -> i32 {
             }
             other => { eprintln!("auto-build: 알 수 없는 인자: {other}"); return 2; }
         }
+    }
+    if !root.is_dir() {
+        eprintln!("auto-build: --root 디렉터리가 없습니다: {}", root.display());
+        return 2;
     }
     if cmd.is_empty() {
         cmd = vec!["bash".into(), "scripts/check.sh".into()];
@@ -196,13 +255,13 @@ fn watch(root: &Path, cmd: &[String], interval: f64, debounce: f64, max_builds: 
     let ignore = HashSet::new();
     let mut prev = take_snapshot(root, &ignore);
     let mut builds = 0usize;
-    let mut consecutive_during = 0usize;
+    let mut prev_during_files: HashSet<String> = HashSet::new();
     println!("== 감시 시작: {} (interval={interval}s, debounce={debounce}s)", root.display());
     loop {
         thread::sleep(Duration::from_secs_f64(interval.max(0.1)));
         let cur = take_snapshot(root, &ignore);
         if cur == prev {
-            consecutive_during = 0;
+            prev_during_files.clear();
             continue;
         }
         let mut stable = cur;
@@ -229,7 +288,7 @@ fn watch(root: &Path, cmd: &[String], interval: f64, debounce: f64, max_builds: 
             return;
         }
         let post = take_snapshot(root, &ignore);
-        prev = next_baseline_after_build(root, &stable, post, &pre_hashes, &mut consecutive_during);
+        prev = next_baseline_after_build(root, &stable, post, &pre_hashes, &mut prev_during_files);
     }
 }
 
@@ -298,18 +357,18 @@ mod tests {
         thread::sleep(Duration::from_millis(15));
         fs::write(&src, "same-body\n").unwrap();
         let post_same = take_snapshot(&dir, &ignore);
-        let mut consecutive = 0usize;
-        let next = next_baseline_after_build(&dir, &stable, post_same.clone(), &pre_hashes, &mut consecutive);
+        let mut prev_during: HashSet<String> = HashSet::new();
+        let next = next_baseline_after_build(&dir, &stable, post_same.clone(), &pre_hashes, &mut prev_during);
         assert_eq!(next, post_same);
-        assert_eq!(consecutive, 0);
+        assert!(prev_during.is_empty());
 
-        // 2) 실제 내용이 바뀐 첫 번째 빌드 중 변경은 재빌드(stable 유지, consecutive=1)를 유발하지만,
-        //    그 재빌드에서도 또 파일이 바뀌면 무한 루프를 막기 위해 post 로 수렴한다.
+        // 2) 실제 내용이 바뀐 첫 번째 빌드 중 변경은 재빌드(stable 유지)를 유발하지만,
+        //    그 재빌드에서도 같은 파일만 또 바뀌면 무한 루프를 막기 위해 post 로 수렴한다.
         fs::write(&src, "modified-1\n").unwrap();
         let post_diff1 = take_snapshot(&dir, &ignore);
-        let next1 = next_baseline_after_build(&dir, &stable, post_diff1.clone(), &pre_hashes, &mut consecutive);
+        let next1 = next_baseline_after_build(&dir, &stable, post_diff1.clone(), &pre_hashes, &mut prev_during);
         assert_eq!(next1, stable);
-        assert_eq!(consecutive, 1);
+        assert!(prev_during.contains("doc.md"));
 
         let pre_hashes2: BTreeMap<String, [u8; 32]> = post_diff1
             .keys()
@@ -317,10 +376,51 @@ mod tests {
             .collect();
         fs::write(&src, "modified-2\n").unwrap();
         let post_diff2 = take_snapshot(&dir, &ignore);
-        let next2 = next_baseline_after_build(&dir, &post_diff1, post_diff2.clone(), &pre_hashes2, &mut consecutive);
+        let next2 = next_baseline_after_build(&dir, &post_diff1, post_diff2.clone(), &pre_hashes2, &mut prev_during);
         assert_eq!(next2, post_diff2);
-        assert_eq!(consecutive, 0);
+        assert!(prev_during.is_empty());
+
+        // 3) 2차 빌드 중 동일 산출물(doc.md)이 반복 변경될 때 무관한 별도 파일(b.rs)을 새로 편집하면
+        //    doc.md 만 흡수하고 b.rs 는 기준선에 남기지 않아 재빌드가 유지돼야 한다 (#665).
+        let other = dir.join("b.rs");
+        fs::write(&other, "fn b() { /* v0 */ }\n").unwrap();
+        let s1 = take_snapshot(&dir, &ignore);
+        let h1: BTreeMap<String, [u8; 32]> = s1
+            .keys()
+            .filter_map(|rel| file_content_sha256(&dir.join(rel)).map(|h| (rel.clone(), h)))
+            .collect();
+        fs::write(&src, "gen-1\n").unwrap();
+        let p1 = take_snapshot(&dir, &ignore);
+        let b1 = next_baseline_after_build(&dir, &s1, p1.clone(), &h1, &mut prev_during);
+        assert_eq!(b1, s1);
+
+        let h2: BTreeMap<String, [u8; 32]> = p1
+            .keys()
+            .filter_map(|rel| file_content_sha256(&dir.join(rel)).map(|h| (rel.clone(), h)))
+            .collect();
+        fs::write(&src, "gen-2\n").unwrap();
+        fs::write(&other, "fn b() { /* edited by user */ }\n").unwrap();
+        let p2 = take_snapshot(&dir, &ignore);
+        let b2 = next_baseline_after_build(&dir, &p1, p2.clone(), &h2, &mut prev_during);
+        // doc.md 는 흡수됐으나 b.rs 는 p1 상태로 유지되어 다음 폴링에서 재빌드가 트리거된다.
+        assert_eq!(b2.get("doc.md"), p2.get("doc.md"));
+        assert_eq!(b2.get("b.rs"), p1.get("b.rs"));
+        assert_ne!(b2, p2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_rejects_missing_root_and_invalid_duration_args() {
+        let missing = std::env::temp_dir().join(format!("klaw_autobuild_no_such_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        assert_eq!(
+            run(&["--root".into(), missing.to_string_lossy().into_owned(), "--once".into()]),
+            2
+        );
+        for bad in ["inf", "NaN", "-1", "0", "abc"] {
+            assert_eq!(run(&["--interval".into(), bad.into(), "--once".into()]), 2, "interval={bad}");
+            assert_eq!(run(&["--debounce".into(), bad.into(), "--once".into()]), 2, "debounce={bad}");
+        }
     }
 }
