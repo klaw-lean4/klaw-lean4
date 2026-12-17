@@ -151,6 +151,12 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
     // `articles` 가 없거나 빈 목록인 법령은 뽑을 조문이 없는 정상 입력이지만,
     // 있는데 목록이 아니면 모양 오류라 빈 결과로 접지 않는다 (#774).
     for art in ga(l, "articles")? {
+        if !art.is_object() {
+            return Err(format!(
+                "TypeError: 'articles' element expected object, got {}",
+                type_name(art)
+            ));
+        }
         if truthy(art.get("deleted")) || truthy(art.get("future")) {
             continue;
         }
@@ -165,8 +171,32 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
             ));
         }
         for p in ga(art, "paras")? {
+            if !p.is_object() {
+                return Err(format!(
+                    "TypeError: 'paras' element expected object, got {}",
+                    type_name(p)
+                ));
+            }
             if truthy(p.get("deleted")) {
                 continue;
+            }
+            // 모양 검증은 적중 판정보다 먼저 한다: 항·호 본문이 위임 표현에 맞아도
+            // 그 아래 items·subs 가 목록이 아니면 오류로 돌린다 (도달 순서 무관).
+            for it in ga(p, "items")? {
+                if !it.is_object() {
+                    return Err(format!(
+                        "TypeError: 'items' element expected object, got {}",
+                        type_name(it)
+                    ));
+                }
+                for sub in ga(it, "subs")? {
+                    if !sub.is_object() {
+                        return Err(format!(
+                            "TypeError: 'subs' element expected object, got {}",
+                            type_name(sub)
+                        ));
+                    }
+                }
             }
             let mut hit: Option<&str> = None;
             let pt = gs_or(p, "text")?;
@@ -1671,10 +1701,32 @@ mod tests {
                    "articles": [{"code": 1000, "text": "",
                                  "paras": [{"no": 1, "text": "",
                                             "items": [{"text": "", "subs": "not_a_list"}]}]}]}),
+            // 항 본문이 위임 표현에 맞아도 아래 items 모양 오류를 건너뛰지 않는다.
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "조례로 정한다", "items": "not_a_list"}]}]}),
+            // 호 본문이 맞아도 subs 모양 오류를, 적중 뒤 항목의 오류도 건너뛰지 않는다.
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "",
+                                            "items": [{"text": "조례로 정한다", "subs": "not_a_list"}]}]}]}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "",
+                                            "items": [{"text": "조례로 정한다", "subs": []},
+                                                      {"text": "", "subs": "not_a_list"}]}]}]}),
+            // 목록 원소가 객체가 아니면 침묵으로 건너뛰지 않는다.
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "", "paras": [123]}]}),
         ] {
             let err = extract_ord_deleg_law(&bad).unwrap_err();
-            assert!(err.contains("expected list"), "모양 오류가 오류로 나와야 함: {err}");
+            assert!(err.contains("expected"), "모양 오류가 오류로 나와야 함: {err}");
         }
+        // 오류 메시지는 값 전체가 아니라 타입 이름만 담는다 (거대한 객체로 로그가 부풀지 않음).
+        let huge = json!({"id": "000001", "name": "시험법", "kind": "법률",
+                          "articles": {"blob": "x".repeat(100_000)}});
+        let err = extract_ord_deleg_law(&huge).unwrap_err();
+        assert!(err.contains("got object") && err.len() < 100, "타입 이름만: {err}");
         // `articles` 가 없거나 빈 목록인 법령은 뽑을 조문이 없는 정상 입력이다.
         for ok in [
             json!({"id": "000001", "name": "시험법", "kind": "법률"}),
