@@ -194,6 +194,20 @@ pub struct JunyongEnv<'a> {
     pub knp: Option<&'a KnpTable>,
 }
 
+fn canonical_subs_key(subs: Option<&Value>) -> String {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(arr) = subs.and_then(|v| v.as_array()) {
+        for p in arr {
+            let x = p.get(0).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
+            let y = p.get(1).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
+            if !x.is_empty() {
+                map.insert(x, y);
+            }
+        }
+    }
+    serde_json::to_string(&map).unwrap_or_default()
+}
+
 /// 간선 목록 (정렬 순서). `byid` 는 문맥 전용이 아닌 법령 id 의 집합.
 pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
     let mut g: HashMap<Node, BTreeSet<Node>> = HashMap::new();
@@ -235,7 +249,7 @@ pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
         let src_item = j.get("src_item").and_then(|v| v.as_i64()).unwrap_or(0);
         let dst_item = j.get("dst_item").and_then(|v| v.as_i64()).unwrap_or(0);
         let dst_mok = j.get("dst_mok").and_then(|v| v.as_i64()).unwrap_or(0);
-        let subs_key = serde_json::to_string(j.get("subs").unwrap_or(&Value::Null)).unwrap_or_default();
+        let subs_key = canonical_subs_key(j.get("subs"));
         edges.insert(
             EdgeKey {
                 src,
@@ -354,8 +368,15 @@ pub fn propagate(
             }
             o.insert("art".into(), j["src_art"].clone());
             o.insert("para".into(), j["src_para"].clone());
-            if src_item != 0 {
+            if src_item != 0 || dst_item != 0 || dst_mok != 0 {
                 o.insert("item".into(), Value::from(src_item));
+            }
+            if (dst_item != 0 || dst_mok != 0)
+                && matches!(r.get("unit").and_then(|v| v.as_str()), Some("item" | "mok" | "subitem"))
+            {
+                o.insert("junyong_unit".into(), Value::Bool(true));
+                o.entry("sent".to_string()).or_insert_with(|| Value::from(0));
+                o.entry("role".to_string()).or_insert_with(|| Value::String("main".into()));
             }
             o.insert("ir".into(), Value::Array(irs));
             let t = sb.sub(r.get("text").unwrap_or(&Value::String(String::new())), Some("text"), &mut audit);
@@ -542,11 +563,64 @@ mod tests {
             "subs": [["위원장", "시장"]]
         });
         let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
-        let _moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
+        let moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 1, "목 단위 준용 규범이 실제 샤드로 1건 전파되어야 한다 (#629)");
+        let shard_text: String = std::fs::read_dir(dir.join("shards"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(shard_text.contains("시장은 가목 금액을 지급하여야 한다"), "치환된 목 규범이 샤드에 기록되어야 한다 (#629): {shard_text}");
+        assert!(!shard_text.contains("나목"), "다른 목 규범이 섞이면 안 된다: {shard_text}");
         let audit_text = std::fs::read_to_string(dir.join("junyong_audit.jsonl")).unwrap();
         assert!(audit_text.contains("가목"), "{audit_text}");
         assert!(!audit_text.contains("나목"), "나목 행이 전파되면 안 된다 (#586): {audit_text}");
         assert!(audit_text.contains("\"dst_mok\": 1"), "감사 기록에 목이 남아야 한다 (#586): {audit_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_edges_deduplicates_reordered_subs_and_propagates_item_unit() {
+        let j1 = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 0,
+            "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 1000, "dst_mok": 0,
+            "subs": [["위원장", "시장"], ["법원", "위원회"]]
+        });
+        let j2 = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 0,
+            "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 1000, "dst_mok": 0,
+            "subs": [["법원", "위원회"], ["위원장", "시장"]]
+        });
+        let byid: HashSet<String> = ["L1".to_string(), "L2".to_string()].into_iter().collect();
+        let selected = edges(&[j1, j2], &byid).unwrap();
+        assert_eq!(selected.len(), 1, "치환쌍 순서만 다른 준용 간선은 하나로 중복 제거되어야 한다 (#629)");
+
+        // 호(item) 단위 준용에서 sent/role 없는 analyze_item 행도 규범으로 전파되어야 한다
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_item_629_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!(
+                "{{\"version\":\"v\",\"sha\":\"s\"}}\n{}\n",
+                json!({
+                    "ok": true, "law": "L2", "art": 3000, "para": 1, "item": 1000, "mok": 0,
+                    "unit": "item", "text": "위원장은 서류를 제출하여야 한다",
+                    "ir": [{"mod": "OBL", "subj": "위원장", "obj": "서류", "verb": "제출하여야 한다", "conds": [], "args": [], "excs": []}]
+                })
+            ),
+        )
+        .unwrap();
+        let src = json!({
+            "id": "L1", "name": "시험법", "kind": "법률", "org": "", "level": 1,
+            "articles": [{"code": 10000, "title": "", "text": "", "deleted": false,
+                "paras": [{"no": 1, "text": "준용한다", "items": [], "deleted": false}]}]
+        });
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src)].into_iter().collect();
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
+        let moved = propagate(&selected, &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 1, "호 단위 준용 규범이 1건 전파되어야 한다 (#629)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

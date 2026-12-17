@@ -955,7 +955,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 continue;
             }
             let unit = as_s(req(r, "unit")?)?;
-            if unit == "item" || unit == "mok" || !truthy(ir.get("subj")) {
+            let allow_junyong_unit = truthy(r.get("junyong_unit"));
+            if (!allow_junyong_unit && (unit == "item" || unit == "mok" || unit == "subitem")) || !truthy(ir.get("subj")) {
                 continue;
             }
             let ir_subj = as_s(req(ir, "subj")?)?;
@@ -1008,9 +1009,19 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             base.insert("fam".into(), s(fam));
             base.insert("art".into(), req(r, "art")?.clone());
             base.insert("para".into(), para_v.clone());
+            let sent_v = if allow_junyong_unit {
+                r.get("sent").cloned().unwrap_or(json!(0))
+            } else {
+                req(r, "sent")?.clone()
+            };
+            let role_v = if allow_junyong_unit {
+                r.get("role").cloned().unwrap_or_else(|| s("main"))
+            } else {
+                req(r, "role")?.clone()
+            };
             base.insert("item".into(), r.get("item").cloned().unwrap_or(json!(0)));
-            base.insert("sent".into(), req(r, "sent")?.clone());
-            base.insert("role".into(), req(r, "role")?.clone());
+            base.insert("sent".into(), sent_v);
+            base.insert("role".into(), role_v.clone());
             base.insert("subj".into(), s(&subj));
             base.insert("act".into(), s(&act));
             base.insert("obj_raw".into(), s(&obj_raw));
@@ -1032,7 +1043,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 base.insert("expired".into(), xp);
             }
             let case_conds: Vec<(String, bool)> = ctx.case_atom.iter().map(|a| (a.clone(), false)).collect();
-            let role = as_s(req(r, "role")?)?;
+            let role = as_s(&role_v)?;
             let conds_raw = gl(ir, "conds")?;
             if ri == 0 {
                 let defin = x.defin_qty.is_match(text) && !x.nondef_qty.is_match(text) && !truthy(ir.get("conds")) && role == "main";
@@ -1086,7 +1097,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                     Some(v) => as_i(v)?,
                     None => gi_or(r, "item", 0)?,
                 };
-                exempt.get(&(art, as_i(para_v)?, oi, gi(r, "sent")?)).cloned().unwrap_or_default()
+                let sv = if allow_junyong_unit { gi_or(r, "sent", 0)? } else { gi(r, "sent")? };
+                exempt.get(&(art, as_i(para_v)?, oi, sv)).cloned().unwrap_or_default()
             } else {
                 vec![]
             };
