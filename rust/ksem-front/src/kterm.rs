@@ -239,48 +239,63 @@ pub fn has_default_entries() -> bool {
     n || s
 }
 
+/// 환경 변수 `KLAW_KB_TERMS` 를 해석한다.
+///
+/// `0|off|false` 는 표를 끄고(`EnvRules::Off`), 빈 값은 설정하지 않은 것으로 본다.
+/// 파일 경로는 읽기·해석 실패를 숨기지 않고 같은 메시지로 실패한다 — 캐시 버전 해시
+/// (`active_rules_bytes`)와 전역 표(`TABLE`)가 서로 다른 판단을 하지 않게 한다 (#638).
+enum EnvRules {
+    Unset,
+    Off,
+    Loaded(Vec<u8>, TermTable),
+}
+
+fn env_rules() -> EnvRules {
+    let Ok(val) = std::env::var("KLAW_KB_TERMS") else {
+        return EnvRules::Unset;
+    };
+    let trimmed = val.trim();
+    if matches!(trimmed, "0" | "off" | "false") {
+        return EnvRules::Off;
+    }
+    if trimmed.is_empty() {
+        return EnvRules::Unset;
+    }
+    let bytes = std::fs::read(trimmed)
+        .unwrap_or_else(|e| panic!("KLAW_KB_TERMS 파일 읽기 실패 ({trimmed}): {e}"));
+    let table = TermTable::from_json(&String::from_utf8_lossy(&bytes))
+        .unwrap_or_else(|e| panic!("KLAW_KB_TERMS JSON 오류 ({trimmed}): {e}"));
+    EnvRules::Loaded(bytes, table)
+}
+
 /// 현재 활성화된 지식베이스 규칙 표의 원문 바이트를 돌려준다(캐시 버전 해시용).
 /// 비어 있으면 `None`을 돌려주어 기존 Python↔Rust 캐시 동치를 유지한다.
 pub fn active_rules_bytes() -> Option<Vec<u8>> {
-    if let Ok(val) = std::env::var("KLAW_KB_TERMS") {
-        let trimmed = val.trim();
-        if matches!(trimmed, "0" | "off" | "false") {
-            return None;
-        }
-        if !trimmed.is_empty() {
-            if let Ok(bytes) = std::fs::read(trimmed) {
-                if let Ok(t) = TermTable::from_json(&String::from_utf8_lossy(&bytes)) {
-                    if !t.is_empty() {
-                        return Some(bytes);
-                    }
-                }
+    match env_rules() {
+        EnvRules::Off => None,
+        EnvRules::Loaded(bytes, t) => {
+            if t.is_empty() {
+                None
+            } else {
+                Some(bytes)
             }
-            return None;
         }
-    }
-    if has_default_entries() {
-        Some(KB_TERM_RULES_JSON.as_bytes().to_vec())
-    } else {
-        None
+        EnvRules::Unset => {
+            if has_default_entries() {
+                Some(KB_TERM_RULES_JSON.as_bytes().to_vec())
+            } else {
+                None
+            }
+        }
     }
 }
 
 /// 전역 지식베이스 용어·동의어 표.
 /// `KLAW_KB_TERMS=0|off|false`로 끄거나, 파일 경로로 덮어쓸 수 있다.
-pub static TABLE: LazyLock<TermTable> = LazyLock::new(|| {
-    if let Ok(val) = std::env::var("KLAW_KB_TERMS") {
-        let trimmed = val.trim();
-        if matches!(trimmed, "0" | "off" | "false") {
-            return TermTable::empty();
-        }
-        if !trimmed.is_empty() {
-            let raw = std::fs::read_to_string(trimmed)
-                .unwrap_or_else(|e| panic!("KLAW_KB_TERMS 파일 읽기 실패 ({trimmed}): {e}"));
-            return TermTable::from_json(&raw)
-                .unwrap_or_else(|e| panic!("KLAW_KB_TERMS JSON 오류 ({trimmed}): {e}"));
-        }
-    }
-    TermTable::from_json(KB_TERM_RULES_JSON).expect("기본 kb_term_rules.json 로드 실패")
+pub static TABLE: LazyLock<TermTable> = LazyLock::new(|| match env_rules() {
+    EnvRules::Off => TermTable::empty(),
+    EnvRules::Loaded(_, t) => t,
+    EnvRules::Unset => TermTable::from_json(KB_TERM_RULES_JSON).expect("기본 kb_term_rules.json 로드 실패"),
 });
 
 #[cfg(test)]
