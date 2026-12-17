@@ -40,12 +40,18 @@
 - 전역 설정: kiwipiepy 는 분석마다 파이썬 `KiwiConfig` 데이터클래스 값을 넘깁니다. `oov_global_weight` 가 **75**(C++ 기본 35)라
   `kiwi_set_global_config` 로 같은 값을 넣습니다. 데이터클래스에 없는 칸(`max_unk_form_size_followed_by_j_class`,
   `oov_cut_off_threshold`, `oov_total_smoothness`)은 C++ 기본값.
-- 위치: Kiwi 는 UTF-16 위치를 줍니다. kiwipiepy 처럼 코드 포인트 위치로 바꿉니다(시작 내림, 끝 올림). `t.start < len(body)` 가 이것을 봅니다.
+- 위치: Kiwi 는 UTF-16 위치를 줍니다. kiwipiepy 처럼 코드 포인트 위치로 바꿉니다(시작 내림, 끝 올림). 본문 밖에서 시작한 토큰은 버리고,
+  본문 끝을 넘어 뒤에 붙인 문맥(`에 관한 규정`)까지 걸친 토큰은 본문 부분만 씁니다(예전에는 문맥 글자까지 단위가 됐습니다, #755).
+  NUL(U+0000)이 들어 있는 본문, 음수 토큰 수, 본문 범위 밖 위치는 빈 결과가 아니라 오류입니다.
 - 태그: C API 는 `VV-R`/`VV-I` 꼴을 줍니다. knp.py 는 `tag.split("-")[0]` 만 씁니다.
 - `str.strip`·`\s` 는 파이썬 `isspace`(U+001C..U+001F 포함), `\d` 는 유니코드 Nd(블록 표, `int()` 값까지).
 - CYK 칸은 기호를 넣은 차례를 지킵니다(`_close` 가 차례대로 돌고 `MAX_READINGS` 에서 자르므로 결과가 차례에 달림).
   나무는 해시 콘싱해 `t not in lst` 가 번호 비교가 됩니다.
-- `flat` 은 접속 dict 에 붙은 det/rel/gen 을 버립니다(파이썬과 같게). IR dict 의 같음은 열쇠 차례와 무관(`x not in irs`).
+- `flat` 은 접속 dict 에 붙은 det/rel/gen 을 **보존합니다**(예전에는 버렸습니다). 버리면 `위원장의 (승인 및 지명)` 의 첫 읽기가
+  수식어 없는 `승인 및 지명` 으로 변질돼, 다른 읽기와 구분되지 않습니다(#755).
+- 자리표시자 표지는 본문에 없는 제어 문자(U+0001–U+0007 중 첫 번째)를 골라 `finish` 가 되돌립니다. 본문에 원래 있던
+  `\x01<숫자>\x01` 같은 표기를 인용으로 바꾸지 않습니다(#755).
+- IR dict 의 같음은 열쇠 차례와 무관(`x not in irs`).
 - 표 줄은 `json.dumps(..., ensure_ascii=False)` 와 같은 바이트(`, `·`: ` 구분, 제어 문자 `\uXXXX`).
 
 ## 명령
@@ -57,6 +63,19 @@ klaw-knp tokens --texts T.jsonl [--out F] [--jobs N]
 
 - `T.jsonl`: 줄마다 JSON 문자열(주어 글). `K.jsonl`: `_knp_rows` 와 같은 줄을 같은 차례로(klaw-rec·klaw-sem `--knp` 가 받는 표).
 - `--templates`: 줄마다 `{"text","key","res"}` — `knp._analyze_body` 의 열쇠(`[body, n_refs]` 또는 `[body, n_refs, pfx]`)와 결과.
+- 실행 경계(#755): `--out` 이 `--texts` 와 같거나, `--templates` 가 입력·출력과 같으면 종료 코드 2 로 거부합니다(입력을 연 뒤 출력을 만들면 입력이 0줄이 됩니다).
+  `--templates` 는 `table` 에서만 받습니다(`tokens`·`bodies` 에서는 쓰지 않고 파일만 절삭하던 경로). 빈 줄은 건너뛰지 않고 줄 번호를 붙여 오류입니다(줄 차례 대응).
+  같은 플래그의 반복, `bodies` 의 잘못된 원소(문자열이 아닌 pfx·넷째 원소·음수 n_refs), 상한을 넘는 `--jobs`·`--window` 도 오류이고 패닉이 아닙니다.
+
+## 공유 캐시 (`knp.sqlite`)
+
+`KLAW_KNP_CACHE`(없으면 `XDG_CACHE_HOME` 또는 `$HOME/.cache` 아래 `klaw/knp.sqlite`)의 두 층 캐시를 씁니다. 상대 `XDG_CACHE_HOME` 은
+XDG 규격대로 무시합니다(#755).
+
+- 열쇠가 맞아도 값이 본문·단위와 대응하지 않으면(다른 판·다른 도구가 쓴 값) 무효로 보고 다시 계산합니다. 형태소 층은 자리표시자를 뺀
+  글자열이 본문과 같은지, 문법 층은 읽기의 모든 표기가 단위 표기이고 GEN 을 뺀 단위가 모두 읽기에 나오는지 봅니다. `readings` 상한(8)과 중복도 거부합니다.
+- 조회·쓰기 실패(기존 `kv` 스키마가 다른 경우 등)는 경고로 드러내고 그 실행에서는 캐시를 끊습니다. 실패한 값은 버려 pending 이 상한(512)을 넘지 않습니다.
+- 모델 지문은 깊이 제한 없이, 링크 디렉터리 대상 안까지, 빈 폴더와 읽지 못한 폴더까지 포함합니다(깊은 파일이나 링크 대상이 바뀌면 옛 캐시를 쓰지 않습니다).
 
 klaw-rec·klaw-sem 은 이 크레이트를 라이브러리로 씁니다: `--kiwi-model DIR [--kiwi-lib F]` 를 주면 표 없이 그 자리에서 분석하고,
 `--knp-templates FILE [--knp-keep IDS.json]` 은 분석한 글의 템플릿(keep 이 있으면 그 법령 id 에서 부른 글만)을 씁니다.
