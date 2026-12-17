@@ -48,14 +48,18 @@ fn value_sig(ns: &str, k: &str, v: &str) -> String {
     sha_full(&["kv1", ns, k, v])
 }
 
-/// 저장된 값의 서명을 검사한다. 값에서 `sig` 칸을 빼고 다시 적은 글자열로 서명을 계산해 견준다.
-/// 서명 칸은 언제나 마지막에 붙으므로(serde_json 의 순서 보존) 다시 적은 글자열이 저장할 때의
-/// 글자열과 같다.
-fn verify_sig(ns: &str, k: &str, raw: &str) -> bool {
-    let Ok(serde_json::Value::Object(mut m)) = serde_json::from_str(raw) else { return false };
-    let Some(serde_json::Value::String(sig)) = m.remove("sig") else { return false };
-    let Ok(unsigned) = serde_json::to_string(&serde_json::Value::Object(m)) else { return false };
-    value_sig(ns, k, &unsigned) == sig
+/// 저장된 값의 서명을 검사하고, 맞으면 파싱한 값(`sig` 칸을 뺀 것)을 돌려준다. 값에서 `sig` 칸을
+/// 빼고 다시 적은 글자열로 서명을 계산해 견준다. 서명 칸은 언제나 마지막에 붙으므로(serde_json 의
+/// 순서 보존) 다시 적은 글자열이 저장할 때의 글자열과 같다. 검사에서 파싱한 값을 함께 돌려줘
+/// 적중 경로에서 같은 JSON 을 두 번 파싱하지 않는다.
+fn verify_sig(ns: &str, k: &str, raw: &str) -> Option<serde_json::Value> {
+    let Ok(serde_json::Value::Object(mut m)) = serde_json::from_str(raw) else { return None };
+    let Some(serde_json::Value::String(sig)) = m.remove("sig") else { return None };
+    let unsigned = serde_json::to_string(&serde_json::Value::Object(m.clone())).ok()?;
+    if value_sig(ns, k, &unsigned) != sig {
+        return None;
+    }
+    Some(serde_json::Value::Object(m))
 }
 
 /// 형태소 층·문법 층 이름공간.
@@ -407,14 +411,11 @@ impl Store {
         }
     }
 
-    /// 저장한 값 그대로(서명 포함)를 돌려준다. 서명이 없거나 열쇠와 맞지 않으면(다른 판·다른 도구가
+    /// 서명이 맞는 값을 파싱한 채로 돌려준다. 서명이 없거나 열쇠와 맞지 않으면(다른 판·다른 도구가
     /// 쓴 값, 손상) 캐시 없음으로 본다. 이 판이 쓴 값만 믿기 위해서다(#815).
-    fn get_signed(&mut self, ns: &str, k: &str) -> Option<String> {
+    fn get_signed(&mut self, ns: &str, k: &str) -> Option<serde_json::Value> {
         let raw = self.lookup_raw(ns, k)?;
-        if !verify_sig(ns, k, &raw) {
-            return None;
-        }
-        Some(raw)
+        verify_sig(ns, k, &raw)
     }
 
     /// 값을 서명과 함께 저장할 JSON 글자열로 만든다. 서명은 값(열쇠 차례를 지킨 글자열)에
@@ -433,8 +434,7 @@ impl Store {
 
     pub fn get_morph(&mut self, body: &str, n_refs: usize, pfx: &str) -> Option<Option<Vec<(K, String)>>> {
         let k = serde_json::to_string(&(body, n_refs, pfx)).ok()?;
-        let v = self.get_signed(&self.ns_morph.clone(), &k)?;
-        let val: serde_json::Value = serde_json::from_str(&v).ok()?;
+        let val = self.get_signed(&self.ns_morph.clone(), &k)?;
         let u = val.get("u")?;
         if u.is_null() {
             return Some(None);
@@ -485,8 +485,7 @@ impl Store {
     pub fn get_gram(&mut self, units: &[(K, String)]) -> Option<Res> {
         let pairs: Vec<[&str; 2]> = units.iter().map(|(kind, s)| [kind.as_str(), s.as_str()]).collect();
         let k = serde_json::to_string(&pairs).ok()?;
-        let v = self.get_signed(&self.ns_gram.clone(), &k)?;
-        let val: serde_json::Value = serde_json::from_str(&v).ok()?;
+        let val = self.get_signed(&self.ns_gram.clone(), &k)?;
         let res = Res::from_json(&val)?;
         // 실패 결과는 단위 대조를 할 읽기가 없어 그대로 최종 결과가 된다. 이 층은 실패를 저장하지
         // 않으므로 실패가 캐시에 있다는 것 자체가 다른 판·다른 도구의 값이다. 쓰지 않는다(#815).

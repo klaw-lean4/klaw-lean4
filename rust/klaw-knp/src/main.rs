@@ -18,9 +18,10 @@ use klaw_knp::{row_line, row_of, Analyzer};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "usage: klaw-knp table|tokens|bodies --texts FILE [--out FILE|-] [--templates FILE|-] [--jobs N] [--window N] \
 [--kiwi-lib FILE] [--kiwi-model DIR]";
@@ -205,16 +206,38 @@ struct Sink {
     tmp: Option<(PathBuf, PathBuf)>,
 }
 
-fn tmp_path(p: &Path) -> PathBuf {
+static SINK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 대상과 같은 폴더의 유일한 후보 이름. pid 만으로는 예측할 수 있어 미리 심어 둔 심볼릭 링크를
+/// 따라갈 수 있으므로, 호출 차례와 시각을 섞고 `create_new` 로 배타 생성한다.
+fn unique_sibling(p: &Path, tag: &str) -> PathBuf {
+    let seq = SINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut name = OsString::from(".");
     if let Some(n) = p.file_name() {
         name.push(n);
     }
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}.{seq}.{nanos}.{tag}", std::process::id()));
     match p.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.join(name),
         _ => PathBuf::from(name),
     }
+}
+
+/// 유일 이름으로 임시 파일을 배타 생성한다. 이미 있는 이름·심볼릭 링크는 따라가지 않고 다음 이름으로 넘어간다.
+fn create_unique(p: &Path, tag: &str) -> std::io::Result<(File, PathBuf)> {
+    for _ in 0..1000 {
+        let cand = unique_sibling(p, tag);
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => return Ok((f, cand)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 만들지 못했습니다"))
 }
 
 impl Sink {
@@ -228,8 +251,7 @@ impl Sink {
                 if x.is_dir() {
                     return Err(format!("{label} {}: 디렉터리입니다", x.display()));
                 }
-                let tmp = tmp_path(x);
-                let f = File::create(&tmp).map_err(|e| format!("{label} {}: {e}", tmp.display()))?;
+                let (f, tmp) = create_unique(x, "tmp").map_err(|e| format!("{label} {}: {e}", x.display()))?;
                 Ok(Sink { w: Some(Box::new(BufWriter::new(f))), tmp: Some((tmp, x.to_path_buf())) })
             }
         }
@@ -241,15 +263,94 @@ impl Sink {
         w.write_all(b"\n").map_err(|e| e.to_string())
     }
 
-    fn commit(mut self) -> Result<(), String> {
-        if let Some(mut w) = self.w.take() {
-            w.flush().map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    fn commit(self) -> Result<(), String> {
+        Sink::commit_all(vec![self])
+    }
+
+    /// 산출물 여럿을 한꺼번에 확정한다. 파일 산출물은 기존 대상을 백업 이름으로 옮긴 뒤
+    /// 임시 파일을 제자리에 놓고, 하나라도 실패하면 놓은 것을 치우고 백업을 되돌려
+    /// 한쪽만 새 산출물로 바뀐 부분 교체를 남기지 않는다. 표준 출력은 되돌릴 수 없어 마지막에 비운다.
+    /// 대상 경로가 서로 다름은 호출부(`check_paths`)가 보장한다.
+    fn commit_all(mut sinks: Vec<Sink>) -> Result<(), String> {
+        // 파일 산출물부터 비우고 닫는다. 실패하면 아직 아무것도 바꾸지 않은 상태다.
+        for s in sinks.iter_mut() {
+            if s.tmp.is_some() {
+                if let Some(mut w) = s.w.take() {
+                    w.flush().map_err(|e| e.to_string())?;
+                }
+            }
         }
-        if let Some((ref tmp, ref dst)) = self.tmp {
-            std::fs::rename(tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        // 대상 자리에 디렉터리가 생겼으면 바꾸기 전에 멈춘다.
+        for s in &sinks {
+            if let Some((_, dst)) = &s.tmp {
+                if std::fs::symlink_metadata(dst).map(|m| m.is_dir()).unwrap_or(false) {
+                    return Err(format!("{}: 디렉터리입니다", dst.display()));
+                }
+            }
         }
-        self.tmp = None;
+        // 기존 대상을 백업으로 옮긴다. 백업 이름은 배타 생성한 자리표시자를 rename 으로
+        // 덮어써, 이름이 비는 틈에 남이 끼어들지 못하게 한다.
+        let mut backups: Vec<Option<PathBuf>> = Vec::with_capacity(sinks.len());
+        for s in &sinks {
+            let backup = match &s.tmp {
+                Some((_, dst)) if std::fs::symlink_metadata(dst).is_ok() => {
+                    let placed = create_unique(dst, "bak").and_then(|(f, bak)| {
+                        drop(f);
+                        std::fs::rename(dst, &bak).map(|_| bak.clone()).inspect_err(|_| {
+                            let _ = std::fs::remove_file(&bak);
+                        })
+                    });
+                    match placed {
+                        Ok(bak) => Some(bak),
+                        Err(e) => {
+                            rollback(&sinks, &backups, &[]);
+                            return Err(format!("{}: {e}", dst.display()));
+                        }
+                    }
+                }
+                _ => None,
+            };
+            backups.push(backup);
+        }
+        // 임시 파일을 제자리에 놓는다.
+        let mut placed: Vec<usize> = Vec::new();
+        for (i, s) in sinks.iter().enumerate() {
+            if let Some((tmp, dst)) = &s.tmp {
+                if let Err(e) = std::fs::rename(tmp, dst) {
+                    rollback(&sinks, &backups, &placed);
+                    return Err(format!("{}: {e}", dst.display()));
+                }
+                placed.push(i);
+            }
+        }
+        // 확정됐으므로 백업을 지우고 임시 파일 기록을 비운다(Drop 이 새 산출물을 건드리지 않게).
+        for bak in backups.into_iter().flatten() {
+            let _ = std::fs::remove_file(&bak);
+        }
+        for s in sinks.iter_mut() {
+            s.tmp = None;
+        }
+        for s in sinks.iter_mut() {
+            if let Some(mut w) = s.w.take() {
+                w.flush().map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
+    }
+}
+
+/// 확정 도중 실패했을 때 놓은 새 산출물을 치우고 백업한 기존 산출물을 되돌린다.
+fn rollback(sinks: &[Sink], backups: &[Option<PathBuf>], placed: &[usize]) {
+    for &i in placed {
+        if let Some((_, dst)) = &sinks[i].tmp {
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+    for (s, bak) in sinks.iter().zip(backups.iter()) {
+        if let (Some((_, dst)), Some(bak)) = (&s.tmp, bak) {
+            let _ = std::fs::rename(bak, dst);
+        }
     }
 }
 
@@ -420,10 +521,11 @@ fn run() -> Result<(), String> {
         // 다음 배치. 마지막이면 빈 벡터를 받아 위에서 빠져나간다.
         batch = read_batch(&mut lines, &mut lineno, window, &cmd)?;
     }
-    out.commit()?;
+    let mut sinks = vec![out];
     if let Some(t) = tpl {
-        t.commit()?;
+        sinks.push(t);
     }
+    Sink::commit_all(sinks)?;
     // 남은 캐시를 저장한다. 실패해도 결과에는 영향이 없으니 알리고 끝낸다.
     an.flush();
     eprintln!("klaw-knp: {cmd} texts={n}");
@@ -578,10 +680,75 @@ mod tests {
         let mut s2 = Sink::open(Some(&p2), "out").unwrap();
         s2.write_line("새 줄").unwrap();
         std::fs::create_dir_all(&p2).unwrap();
-        let expected_tmp = tmp_path(&p2);
-        assert!(expected_tmp.exists());
         assert!(s2.commit().is_err(), "대상 자리에 디렉터리가 생기면 commit 은 실패해야 합니다");
-        assert!(!expected_tmp.exists(), "commit 실패 뒤 임시 파일이 남으면 안 됩니다");
+        assert_eq!(leftover(&dir), Vec::<String>::new(), "commit 실패 뒤 임시 파일이 남으면 안 됩니다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn leftover(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn sink_tmp_name_is_not_predictable_or_followed() {
+        let dir = std::env::temp_dir().join(format!("klaw_knp_sink_tmp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.jsonl");
+        // 예전 예측 가능 이름에 미리 심어 둔 파일·링크는 건드리지 않는다.
+        let planted = dir.join(format!(".out.jsonl.{}.tmp", std::process::id()));
+        std::fs::write(&planted, "심어 둔 파일\n").unwrap();
+
+        let mut s = Sink::open(Some(&p), "out").unwrap();
+        s.write_line("새 줄").unwrap();
+        s.commit().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "심어 둔 파일\n", "예측 가능 이름의 파일을 덮었습니다");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sink_commit_all_rolls_back_partial_replacement() {
+        let dir = std::env::temp_dir().join(format!("klaw_knp_sink_pair_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_p = dir.join("out.jsonl");
+        let tpl_p = dir.join("tpl.jsonl");
+        std::fs::write(&out_p, "이전 out\n").unwrap();
+        std::fs::write(&tpl_p, "이전 tpl\n").unwrap();
+
+        // 둘째 대상 자리에 디렉터리가 생기면 첫째도 새 산출물로 바뀌면 안 된다.
+        let mut out = Sink::open(Some(&out_p), "out").unwrap();
+        out.write_line("새 out").unwrap();
+        let mut tpl = Sink::open(Some(&tpl_p), "templates").unwrap();
+        tpl.write_line("새 tpl").unwrap();
+        std::fs::remove_file(&tpl_p).unwrap();
+        std::fs::create_dir_all(&tpl_p).unwrap();
+        assert!(Sink::commit_all(vec![out, tpl]).is_err(), "디렉터리 대상이면 확정이 실패해야 합니다");
+        assert_eq!(std::fs::read_to_string(&out_p).unwrap(), "이전 out\n", "부분 교체가 남았습니다");
+        assert!(tpl_p.is_dir());
+        assert_eq!(leftover(&dir), Vec::<String>::new(), "실패 뒤 임시·백업 파일이 남으면 안 됩니다");
+
+        // 둘 다 정상이면 한꺼번에 바뀐다.
+        std::fs::remove_dir_all(&tpl_p).unwrap();
+        std::fs::write(&tpl_p, "이전 tpl\n").unwrap();
+        let mut out = Sink::open(Some(&out_p), "out").unwrap();
+        out.write_line("새 out").unwrap();
+        let mut tpl = Sink::open(Some(&tpl_p), "templates").unwrap();
+        tpl.write_line("새 tpl").unwrap();
+        Sink::commit_all(vec![out, tpl]).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_p).unwrap(), "새 out\n");
+        assert_eq!(std::fs::read_to_string(&tpl_p).unwrap(), "새 tpl\n");
+        assert_eq!(leftover(&dir), Vec::<String>::new(), "확정 뒤 임시·백업 파일이 남으면 안 됩니다");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

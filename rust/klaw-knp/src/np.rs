@@ -1093,11 +1093,30 @@ fn collect_strings<'a>(x: &'a Ir, out: &mut Vec<&'a str>) {
     }
 }
 
+/// IR 안의 접속(`conj`) 표지를 모두 모은다.
+fn collect_conj_ops<'a>(x: &'a Ir, out: &mut Vec<&'a str>) {
+    match x {
+        Ir::S(_) => {}
+        Ir::L(v) => v.iter().for_each(|y| collect_conj_ops(y, out)),
+        Ir::D(m) => {
+            for (k, v) in m {
+                if k == "conj" {
+                    if let Ir::S(s) = v {
+                        out.push(s);
+                    }
+                }
+                collect_conj_ops(v, out);
+            }
+        }
+    }
+}
+
 /// 문법 층 캐시 값을 단위 열과 대조한다. 읽기의 문자열은 모두 단위 표기 중 하나이고,
 /// GEN 표지와 쉼표를 뺀 단위 표기는 그 개수만큼 읽기에 나타나야 한다(한 나무가 모든 단위를 덮는다).
 /// 같은 표기가 두 번 필요한 단위 열에 한 번만 든 읽기는 한 단위를 덮지 않으므로 무효다(#815).
 /// GEN 표지는 IR 에 남지 않고(수식 대상만 남는다). CJ 표지는 `flat` 이 겹친 접속을 펴면서
-/// 마지막 표지만 남기므로, 쉼표가 아닌 마지막 CJ 표지(쉼표뿐이면 쉼표)만 요구한다.
+/// 접속 마디마다 마지막 표지 하나만 남기므로, 표지마다 단위 열에 든 개수까지만 허용한다.
+/// `A 및 B 또는 C` 에서 `또는` 이 빠지고 `및` 만 두 번 든 읽기는 이 상한에 걸린다.
 pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
     let unit_texts: Vec<&str> = units.iter().map(|(_, s)| s.as_str()).collect();
     let required: Vec<&str> = units
@@ -1123,18 +1142,28 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
                 None => return false,
             }
         }
-        // 접속(CJ) 단위가 있으면 남은 표기 가운데 쉼표 아닌 접속 표지(쉼표뿐이면 쉼표)가 있어야 한다.
+        // 접속 표지는 `conj` 칸에서 직접 센다. 표지마다 단위 열에 든 개수까지만 허용하고,
+        // CJ 단위가 아닌 표기(명사 등)가 접속 표지로 앉은 읽기도 무효다.
         // `A 및 B 또는 C` 는 결합 방향에 따라 `및`·`또는` 어느 쪽이든 바깥 표지가 될 수 있으므로
-        // 마지막 표지 하나만 고정해 요구하지 않는다.
-        if !cj.is_empty() {
-            let has_cj = if non_comma_cj.is_empty() {
-                pool.contains(&",")
-            } else {
-                pool.iter().any(|s| non_comma_cj.contains(s))
-            };
-            if !has_cj {
+        // 마지막 표지 하나만 고정해 요구하지는 않는다. 다만 쉼표 아닌 CJ 단위가 있으면
+        // 그 단위를 덮은 접속 마디의 표지는 쉼표 아닌 표지이므로 최소 하나는 남아야 한다.
+        let mut ops: Vec<&str> = Vec::new();
+        collect_conj_ops(r, &mut ops);
+        for op in &ops {
+            if ops.iter().filter(|o| o == &op).count() > cj.iter().filter(|c| c == &op).count() {
                 return false;
             }
+        }
+        if cj.is_empty() {
+            if !ops.is_empty() {
+                return false;
+            }
+        } else if non_comma_cj.is_empty() {
+            if !ops.contains(&",") {
+                return false;
+            }
+        } else if !ops.iter().any(|s| non_comma_cj.contains(s)) {
+            return false;
         }
     }
     true
@@ -1569,6 +1598,42 @@ mod tests {
             Ir::L(vec![d(vec![("head", Ir::S("가".into()))]), d(vec![("head", Ir::S("나".into()))])]),
         )])];
         assert!(!readings_match_units(&comma_units, &comma_without_op), "쉼표 표지가 빠진 읽기를 받아들입니다");
+
+        // 혼합 접속 `가 및 나 또는 다`: 한 표지가 빠지고 다른 표지만 두 번 든 읽기는 무효다.
+        // 표지마다 단위 열에 든 개수(각 1개)까지만 허용한다.
+        let mixed_units = vec![
+            (K::N, "가".to_string()),
+            (K::Cj, "및".to_string()),
+            (K::N, "나".to_string()),
+            (K::Cj, "또는".to_string()),
+            (K::N, "다".to_string()),
+        ];
+        let item = |head: &str| d(vec![("head", Ir::S(head.into()))]);
+        let nested = |outer: &str, inner: &str| {
+            vec![d(vec![
+                ("conj", Ir::S(outer.into())),
+                (
+                    "items",
+                    Ir::L(vec![
+                        d(vec![
+                            ("conj", Ir::S(inner.into())),
+                            ("items", Ir::L(vec![item("가"), item("나")])),
+                        ]),
+                        item("다"),
+                    ]),
+                ),
+            ])]
+        };
+        assert!(readings_match_units(&mixed_units, &nested("또는", "및")), "혼합 접속 정상 읽기를 거부합니다");
+        assert!(!readings_match_units(&mixed_units, &nested("및", "및")), "한 표지가 빠지고 다른 표지만 두 번 든 읽기를 받아들입니다");
+        assert!(!readings_match_units(&mixed_units, &nested("가", "및")), "명사 표기가 접속 표지로 앉은 읽기를 받아들입니다");
+        // CJ 단위가 없는데 접속 마디가 있는 읽기도 무효다.
+        let no_cj = vec![(K::N, "가".to_string()), (K::N, "나".to_string())];
+        let conj_reading = vec![d(vec![
+            ("conj", Ir::S("가".into())),
+            ("items", Ir::L(vec![item("가"), item("나")])),
+        ])];
+        assert!(!readings_match_units(&no_cj, &conj_reading), "CJ 단위 없는 접속 읽기를 받아들입니다");
     }
 
     #[test]
