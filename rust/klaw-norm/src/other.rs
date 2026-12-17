@@ -280,18 +280,23 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     n_out
 }
 
-/// analysis.negative_cycle (Bellman–Ford)
-fn negative_cycle(n: usize, edges: &[(usize, usize, i128)]) -> Option<Vec<usize>> {
+/// analysis.negative_cycle (Bellman–Ford, 활성 간선 집합 안에서 음수 순환 1개 탐지)
+fn negative_cycle_active(n: usize, edges: &[(usize, usize, i128)], active: &[bool]) -> Option<Vec<usize>> {
     let mut dist = vec![0i128; n];
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut x: Option<usize> = None;
     for _ in 0..n {
         x = None;
         for (k, &(u, v, w)) in edges.iter().enumerate() {
+            if !active[k] {
+                continue;
+            }
             if dist[u] + w < dist[v] {
                 dist[v] = dist[u] + w;
                 parent[v] = Some(k);
-                x = Some(v);
+                if x.is_none() {
+                    x = Some(v);
+                }
             }
         }
         if x.is_none() {
@@ -323,7 +328,7 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         let ds = g.read(gi);
         let mut ev: HashMap<String, usize> = HashMap::new();
         let mut edges: Vec<(usize, usize, i128)> = Vec::new();
-        let mut eset: HashSet<(usize, usize, i128)> = HashSet::new();
+        let mut eidx: HashMap<(usize, usize, i128), usize> = HashMap::new();
         let mut srcs: Vec<&Value> = Vec::new();
         for d in &ds {
             let f = dumps(field(d, "e_from"));
@@ -331,53 +336,107 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
             let t = dumps(field(d, "e_to"));
             let v = { let l = ev.len(); *ev.entry(t).or_insert(l) };
             let w = i(d, "w");
-            if (u != v || w < 0) && eset.insert((u, v, w)) {
-                edges.push((u, v, w));
-                srcs.push(d);
+            if u != v || w < 0 {
+                if let Some(&idx) = eidx.get(&(u, v, w)) {
+                    if get_truthy(srcs[idx], "ext") && !get_truthy(d, "ext") {
+                        srcs[idx] = d;
+                    }
+                } else {
+                    let idx = edges.len();
+                    eidx.insert((u, v, w), idx);
+                    edges.push((u, v, w));
+                    srcs.push(d);
+                }
             }
         }
+        if edges.is_empty() {
+            continue;
+        }
         let n = ev.len();
-        let cyc = if edges.is_empty() { None } else { negative_cycle(n, &edges) };
-        let Some(cyc) = cyc else { continue };
-        if cyc.is_empty() {
-            continue;
+        let lin: Vec<(Vec<i128>, i128)> = edges
+            .iter()
+            .map(|&(u, v, w)| {
+                let mut a = vec![0i128; n];
+                a[v] += 1;
+                a[u] -= 1;
+                (a, w)
+            })
+            .collect();
+        let mut active = vec![true; edges.len()];
+        let mut emitted_rows: Vec<(String, String)> = Vec::new();
+        while let Some(cyc) = negative_cycle_active(n, &edges, &active) {
+            if cyc.is_empty() {
+                break;
+            }
+            if cyc.iter().all(|&k| get_truthy(srcs[k], "ext")) {
+                active[cyc[0]] = false;
+                continue;
+            }
+            for &k in &cyc {
+                active[k] = false;
+            }
+            let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
+            let comb_zero = (0..n).all(|j| lin.iter().zip(&lam).map(|((a, _), l)| l * a[j]).sum::<i128>() == 0);
+            let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
+            if !(comb_zero && rhs < 0) {
+                continue;
+            }
+            let mut used: Vec<usize> = (0..edges.len()).filter(|k| cyc.contains(k)).collect();
+            used.sort_by(|&ka, &kb| {
+                let (sa, sb) = (srcs[ka], srcs[kb]);
+                let key_a = (dumps(field(sa, "law_name")), ksem_label(sa), edges[ka].2, dumps(field(sa, "e_from")), dumps(field(sa, "e_to")));
+                let key_b = (dumps(field(sb, "law_name")), ksem_label(sb), edges[kb].2, dumps(field(sb, "e_from")), dumps(field(sb, "e_to")));
+                key_a.cmp(&key_b)
+            });
+            let mut vmap: HashMap<usize, usize> = HashMap::new();
+            for &k in &used {
+                let (u, v, _) = edges[k];
+                let l = vmap.len();
+                vmap.entry(u).or_insert(l);
+                let l = vmap.len();
+                vmap.entry(v).or_insert(l);
+            }
+            let m_v = vmap.len();
+            let lin_j = arr(used.iter().map(|&k| {
+                let (u, v, w) = edges[k];
+                let mut a = vec![0i128; m_v];
+                a[vmap[&v]] += 1;
+                a[vmap[&u]] -= 1;
+                format!("[{}, {}]", arr(a.iter().map(|x| x.to_string())), w)
+            }));
+            let mut cons_keys = Vec::new();
+            let cons = arr(used.iter().map(|&k| {
+                let s = srcs[k];
+                let law_j = dumps(field(s, "law_name"));
+                let art_j = ksem_label(s);
+                let from_j = dumps(field(s, "e_from"));
+                let to_j = dumps(field(s, "e_to"));
+                cons_keys.push(format!("{law_j}|{art_j}|{}|{from_j}|{to_j}", edges[k].2));
+                Obj::new()
+                    .raw("law", &law_j)
+                    .s("art", &art_j)
+                    .n("w", edges[k].2)
+                    .raw("from", &from_j)
+                    .raw("to", &to_j)
+                    .raw("text", &dumps(field(s, "text")))
+                    .end()
+            }));
+            let sort_key = cons_keys.join(";;");
+            let o = Obj::new()
+                .s("grade", "C")
+                .s("kind", "기한 모순")
+                .raw("fam", &dumps(field(&ds[0], "fam")))
+                .raw("lin", &lin_j)
+                .raw("lam", &arr(used.iter().map(|_| "1")))
+                .raw("constraints", &cons)
+                .end();
+            emitted_rows.push((sort_key, o));
         }
-        // diff_to_lin 과 farkas_ok (승수: 순환에 든 간선 1, 나머지 0)
-        let lin: Vec<(Vec<i128>, i128)> = edges.iter().map(|&(u, v, w)| {
-            let mut a = vec![0i128; n];
-            a[v] += 1;
-            a[u] -= 1;
-            (a, w)
-        }).collect();
-        let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
-        let comb_zero = (0..n).all(|j| lin.iter().zip(&lam).map(|((a, _), l)| l * a[j]).sum::<i128>() == 0);
-        let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
-        if !(comb_zero && rhs < 0) {
-            continue;
+        emitted_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, o) in emitted_rows {
+            writeln!(out, "{o}").unwrap();
+            n_out += 1;
         }
-        let used: Vec<usize> = (0..edges.len()).filter(|k| cyc.contains(k)).collect();
-        let lin_j = arr(used.iter().map(|&k| format!("[{}, {}]", arr(lin[k].0.iter().map(|x| x.to_string())), lin[k].1)));
-        let cons = arr(used.iter().map(|&k| {
-            let s = srcs[k];
-            Obj::new()
-                .raw("law", &dumps(field(s, "law_name")))
-                .s("art", &ksem_label(s))
-                .n("w", edges[k].2)
-                .raw("from", &dumps(field(s, "e_from")))
-                .raw("to", &dumps(field(s, "e_to")))
-                .raw("text", &dumps(field(s, "text")))
-                .end()
-        }));
-        let o = Obj::new()
-            .s("grade", "C")
-            .s("kind", "기한 모순")
-            .raw("fam", &dumps(field(&ds[0], "fam")))
-            .raw("lin", &lin_j)
-            .raw("lam", &arr(used.iter().map(|_| "1")))
-            .raw("constraints", &cons)
-            .end();
-        writeln!(out, "{o}").unwrap();
-        n_out += 1;
     }
     n_out
 }
@@ -522,6 +581,66 @@ mod tests {
         let mut buf = Vec::new();
         let n = check_qty_shard(&shard_p.to_string_lossy(), &mut buf);
         assert!(n >= 1, "시행령 무조건 10일 이내 규범이 법률 조건부 규범에 가려 탈락하지 않아야 한다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_dl_shard_emits_all_independent_cycles_order_independently_and_skips_ext_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_dl_multi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c1_a = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 1000, "para": 1, "item": 1000, "ext": false,
+            "e_from": "신청", "e_to": "통보", "w": -10,
+            "text": "신청일 10일 전까지 통보해야 한다."
+        });
+        let c1_b = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 1000, "para": 1, "item": 2000, "ext": false,
+            "e_from": "통보", "e_to": "신청", "w": 5,
+            "text": "통보한 날부터 5일 이내에 신청해야 한다."
+        });
+        let c2_a = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 2000, "para": 1, "item": 0, "ext": false,
+            "e_from": "개시", "e_to": "승인", "w": -20,
+            "text": "개시일 20일 전까지 승인해야 한다."
+        });
+        let c2_b = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 2000, "para": 2, "item": 0, "ext": false,
+            "e_from": "승인", "e_to": "개시", "w": 7,
+            "text": "승인한 날부터 7일 이내에 개시해야 한다."
+        });
+        let ext_a = serde_json::json!({
+            "fam": "기한시험법", "law": "999999", "law_name": "문맥전용법",
+            "art": 3000, "para": 1, "item": 0, "ext": true,
+            "e_from": "등록", "e_to": "심사", "w": -15,
+            "text": "등록일 15일 전까지 심사해야 한다."
+        });
+        let ext_b = serde_json::json!({
+            "fam": "기한시험법", "law": "999999", "law_name": "문맥전용법",
+            "art": 3000, "para": 2, "item": 0, "ext": true,
+            "e_from": "심사", "e_to": "등록", "w": 3,
+            "text": "심사한 날부터 3일 이내에 등록해야 한다."
+        });
+
+        let p_fwd = dir.join("dl-fwd.jsonl");
+        let p_rev = dir.join("dl-rev.jsonl");
+        let fwd = [&c1_a, &c1_b, &c2_a, &c2_b, &ext_a, &ext_b];
+        let rev = [&ext_b, &c2_b, &c2_a, &ext_a, &c1_b, &c1_a];
+        std::fs::write(&p_fwd, fwd.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(&p_rev, rev.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+
+        let mut buf_fwd = Vec::new();
+        let mut buf_rev = Vec::new();
+        assert_eq!(check_dl_shard(&p_fwd.to_string_lossy(), &mut buf_fwd), 2);
+        assert_eq!(check_dl_shard(&p_rev.to_string_lossy(), &mut buf_rev), 2);
+        assert_eq!(String::from_utf8(buf_fwd).unwrap(), String::from_utf8(buf_rev).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

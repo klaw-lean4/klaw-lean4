@@ -28,10 +28,13 @@ impl Default for Limits {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     NumSyms,
+    Mask,
     SpecialSym,
     Rules,
     RuleShape(usize),
+    LhsTerm(usize),
     RhsSym(usize),
+    RuleReq(usize),
     LatticeLen(usize),
     StartSym,
     TagId(usize),
@@ -74,21 +77,52 @@ impl Grammar {
         if num_syms == 0 || num_syms > MAX_SYMS {
             return Err(Error::NumSyms);
         }
-        if elems_sym.map_or(false, |s| s >= num_syms) || args_sym.map_or(false, |s| s >= num_syms) {
+        let valid_mask: u64 = if num_syms == MAX_SYMS { u64::MAX } else { (1u64 << num_syms) - 1 };
+        if (nonterm & !valid_mask) != 0 || (nullable & !valid_mask) != 0 || (nullable & !nonterm) != 0 {
+            return Err(Error::Mask);
+        }
+        if elems_sym.map_or(false, |s| s >= num_syms || (nonterm >> s) & 1 == 0)
+            || args_sym.map_or(false, |s| s >= num_syms || (nonterm >> s) & 1 == 0)
+            || (elems_sym.is_some() && elems_sym == args_sym)
+        {
             return Err(Error::SpecialSym);
         }
         if rules.is_empty() || rules.len() > limits.max_rules {
             return Err(Error::Rules);
         }
+        let term_mask = valid_mask & !nonterm;
         let mut by_lhs = vec![Vec::new(); num_syms];
         for (ri, r) in rules.iter().enumerate() {
             if r.lhs >= num_syms || r.rhs.len() > limits.max_rhs {
                 return Err(Error::RuleShape(ri));
             }
+            if (nonterm >> r.lhs) & 1 == 0 {
+                return Err(Error::LhsTerm(ri));
+            }
             if r.rhs.iter().any(|&s| s >= num_syms) {
                 return Err(Error::RhsSym(ri));
             }
+            if (r.req & !term_mask) != 0 {
+                return Err(Error::RuleReq(ri));
+            }
             by_lhs[r.lhs].push(ri);
+        }
+        let mut actual_null = 0u64;
+        loop {
+            let mut changed = false;
+            for r in &rules {
+                let bit = 1u64 << r.lhs;
+                if (actual_null & bit) == 0 && r.rhs.iter().all(|&s| (actual_null >> s) & 1 == 1) {
+                    actual_null |= bit;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if nullable != actual_null {
+            return Err(Error::Mask);
         }
         let mut dot_off = Vec::with_capacity(rules.len());
         let mut dots = 0;
@@ -678,10 +712,20 @@ pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[
 
 /// `prune` 이면 Lean `closedT` 처럼, 남은 입력에 요구 품사가 없는 규칙의 예측은 요구하지 않는다.
 pub fn check_closed_with(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[Item], prune: bool) -> Result<(), String> {
+    if start >= g.num_syms {
+        return Err("범위 밖 시작 기호".into());
+    }
     let n = lattice.len();
     let mut suffix = vec![0u64; n + 1];
     for k in (0..n).rev() {
-        suffix[k] = suffix[k + 1] | lattice[k].iter().fold(0u64, |a, &t| a | (1u64 << t));
+        let mut cell_mask = 0u64;
+        for &t in &lattice[k] {
+            if t >= g.num_syms {
+                return Err(format!("범위 밖 품사 번호: 어절 {k}"));
+            }
+            cell_mask |= 1u64 << t;
+        }
+        suffix[k] = suffix[k + 1] | cell_mask;
     }
     let need = |k: usize, rj: usize| !prune || g.rules[rj].req & !suffix.get(k).copied().unwrap_or(0) == 0;
     use std::collections::HashSet;
@@ -696,7 +740,16 @@ pub fn check_closed_with(g: &Grammar, lattice: &[Vec<usize>], start: usize, item
         }
     }
     for (x, it) in items.iter().enumerate() {
+        if it.ri >= g.rules.len() {
+            return Err(format!("범위 밖 규칙 번호: 항목 {x}"));
+        }
         let r = &g.rules[it.ri];
+        if it.k > n || it.org > it.k {
+            return Err(format!("범위 밖 위치: 항목 {x}"));
+        }
+        if it.dot > r.rhs.len() {
+            return Err(format!("범위 밖 점 위치: 항목 {x}"));
+        }
         match r.rhs.get(it.dot) {
             Some(&s) if g.is_nonterm(s) => {
                 for &rj in &g.by_lhs[s] {
@@ -802,40 +855,66 @@ pub fn lean_req(g: &Grammar) -> (String, String) {
     (format!("{:?}", sr), format!("{:?}", rr))
 }
 
-/// 공유 포리스트가 나타내는 파스 트리(유도) 수. 넘치면 `u128::MAX` 에서 멈춘다.
+/// 공유 포리스트가 나타내는 파스 트리(유도) 수. 순환이나 넘침이 있으면 `u128::MAX` 로 포화시킨다 (#627).
 /// 의미값은 서로 다른 트리가 같은 값을 낼 수 있으므로 이 수는 서로 다른 읽기 수의 상한이다.
 pub fn count_trees(d: &Dag) -> u128 {
-    fn sym(d: &Dag, s: usize, ms: &mut Vec<Option<u128>>, mi: &mut Vec<Option<u128>>) -> u128 {
-        if let Some(v) = ms[s] {
-            return v;
+    #[derive(Clone, Copy)]
+    enum Visit {
+        Unseen,
+        Active,
+        Done(u128),
+    }
+    fn sym(d: &Dag, s: usize, ms: &mut [Visit], mi: &mut [Visit]) -> u128 {
+        match ms[s] {
+            Visit::Done(v) => return v,
+            Visit::Active => return u128::MAX,
+            Visit::Unseen => {}
         }
-        ms[s] = Some(0); // 순환 방지
+        ms[s] = Visit::Active;
         let mut t: u128 = 0;
         for &(_, iid) in &d.sym_nodes[s] {
-            let c = match iid { None => 1, Some(i) => item(d, i, ms, mi) };
+            let c = match iid {
+                None => 1,
+                Some(i) => item(d, i, ms, mi),
+            };
             t = t.saturating_add(c);
         }
-        ms[s] = Some(t);
+        ms[s] = Visit::Done(t);
         t
     }
-    fn item(d: &Dag, i: usize, ms: &mut Vec<Option<u128>>, mi: &mut Vec<Option<u128>>) -> u128 {
-        if let Some(v) = mi[i] {
-            return v;
+    fn item(d: &Dag, i: usize, ms: &mut [Visit], mi: &mut [Visit]) -> u128 {
+        match mi[i] {
+            Visit::Done(v) => return v,
+            Visit::Active => return u128::MAX,
+            Visit::Unseen => {}
         }
-        mi[i] = Some(0);
+        mi[i] = Visit::Active;
         let mut t: u128 = 0;
         for &(p, ch) in &d.item_nodes[i] {
-            let a = match p { None => 1, Some(p) => item(d, p, ms, mi) };
-            let b = match ch { Child::Term { .. } => 1, Child::Sym(s) => sym(d, s, ms, mi) };
-            t = t.saturating_add(a.saturating_mul(b));
+            let a = match p {
+                None => 1,
+                Some(p) => item(d, p, ms, mi),
+            };
+            let b = match ch {
+                Child::Term { .. } => 1,
+                Child::Sym(s) => sym(d, s, ms, mi),
+            };
+            let prod = if a == 0 || b == 0 {
+                0
+            } else if a == u128::MAX || b == u128::MAX {
+                u128::MAX
+            } else {
+                a.saturating_mul(b)
+            };
+            t = t.saturating_add(prod);
         }
-        mi[i] = Some(t);
+        mi[i] = Visit::Done(t);
         t
     }
     if d.sym_nodes.is_empty() {
         return 0;
     }
-    let mut ms = vec![None; d.sym_nodes.len()];
-    let mut mi = vec![None; d.item_nodes.len()];
+    let mut ms = vec![Visit::Unseen; d.sym_nodes.len()];
+    let mut mi = vec![Visit::Unseen; d.item_nodes.len()];
     sym(d, 0, &mut ms, &mut mi)
 }

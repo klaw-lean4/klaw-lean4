@@ -66,3 +66,80 @@ fn unpruned_chart_is_closed() {
         let _ = check_closed(&g, &lat, 0, &less);
     }
 }
+
+#[test]
+fn text_protocol_rejects_truncation_duplicates_misordered_lines_and_bad_masks() {
+    let lim = Limits::default();
+    // 정상 입력
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nE\n", lim).unwrap().starts_with("OK "));
+    // 문장 끝 E 누락
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\n", lim).is_err());
+    // E 중복 및 S 없이 L/E
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nE\nE\n", lim).is_err());
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nE\nL 1\nE\n", lim).is_err());
+    // S 뒤 R, S 전 L
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nR 0 2 1\nL 1\nE\n", lim).is_err());
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nL 1\nS 0\nE\n", lim).is_err());
+    // S 여분 숫자, E 여분 토큰
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0 999\nL 1\nE\n", lim).is_err());
+    assert!(text::run("G 2 1 0 -1 -1\nR 0 2 1\nS 0\nL 1\nE extra\n", lim).is_err());
+    // 음수 마스크 및 -2 특수 기호
+    assert!(text::run("G 2 -1 0 -1 -1\nR 0 0 1\nS 0\nL 1\nE\n", lim).is_err());
+    assert!(text::run("G 2 1 -1 -1 -1\nR 0 2 1\nS 0\nL 1\nE\n", lim).is_err());
+    assert!(text::run("G 2 1 0 -2 -1\nR 0 2 1\nS 0\nL 1\nE\n", lim).is_err());
+}
+
+#[test]
+fn grammar_validates_masks_lhs_req_and_count_trees_saturates_on_cycle() {
+    let lim = Limits::default();
+    // 1) 빈 유도 불가능한 기호 A(1)에 빈 규칙 마스크 비트가 켜진 경우 거부
+    let rules_bad_null = vec![
+        Rule { lhs: 0, rhs: vec![1, 2], req: 0 },
+        Rule { lhs: 1, rhs: vec![3], req: 0 },
+    ];
+    assert_eq!(
+        Grammar::new(4, 0b0011, 0b0010, rules_bad_null, None, None, lim).err(),
+        Some(Error::Mask)
+    );
+    // 2) 좌변이 단말인 규칙 거부
+    assert_eq!(
+        Grammar::new(2, 0b01, 0, vec![Rule { lhs: 1, rhs: vec![1], req: 0 }], None, None, lim).err(),
+        Some(Error::LhsTerm(0))
+    );
+    // 3) 요구 마스크(req)에 비단말 비트나 기호 수 밖 비트가 켜진 경우 거부
+    assert_eq!(
+        Grammar::new(2, 0b01, 0, vec![Rule { lhs: 0, rhs: vec![1], req: 0b01 }], None, None, lim).err(),
+        Some(Error::RuleReq(0))
+    );
+    assert_eq!(
+        Grammar::new(2, 0b01, 0, vec![Rule { lhs: 0, rhs: vec![1], req: 0b100 }], None, None, lim).err(),
+        Some(Error::RuleReq(0))
+    );
+    // 4) 단말 특수 기호 또는 동일한 Elems/Args 거부
+    assert_eq!(
+        Grammar::new(3, 0b011, 0, vec![Rule { lhs: 0, rhs: vec![2], req: 0 }], Some(2), None, lim).err(),
+        Some(Error::SpecialSym)
+    );
+    assert_eq!(
+        Grammar::new(3, 0b011, 0, vec![Rule { lhs: 0, rhs: vec![2], req: 0 }], Some(0), Some(0), lim).err(),
+        Some(Error::SpecialSym)
+    );
+    // 5) 순환 유도 A -> A | a 에서 count_trees 는 u128::MAX 로 포화
+    let cyc_g = Grammar::new(
+        2,
+        0b01,
+        0,
+        vec![
+            Rule { lhs: 0, rhs: vec![0], req: 0 },
+            Rule { lhs: 0, rhs: vec![1], req: 1 << 1 },
+        ],
+        None,
+        None,
+        lim,
+    )
+    .unwrap();
+    let c = recognize(&cyc_g, &[vec![1]], 0).unwrap();
+    assert!(c.parsed(0));
+    let dag = extract_dag(&c, 0);
+    assert_eq!(count_trees(&dag), u128::MAX);
+}
