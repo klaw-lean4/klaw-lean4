@@ -560,8 +560,8 @@ pub fn note_date(note: &str) -> String {
 }
 
 fn part_bucket(name: &str, n: i64) -> Result<i64, String> {
-    if n == 0 {
-        return Err("ZeroDivisionError: integer modulo by zero".into());
+    if n <= 0 {
+        return Err(format!("invalid --part divisor: {n} (expected N > 0)"));
     }
     let mut fam = norm(name);
     for suf in ["시행규칙", "시행령"] {
@@ -571,9 +571,7 @@ fn part_bucket(name: &str, n: i64) -> Result<i64, String> {
         }
     }
     let h = md5::compute_hex8(fam.as_bytes());
-    // 파이썬 % 는 나머지의 부호가 나누는 수를 따른다
-    let r = (h as i64) % n;
-    Ok(if r != 0 && ((r < 0) != (n < 0)) { r + n } else { r })
+    Ok((h as i64) % n)
 }
 
 fn skeleton(law: &mut Law) {
@@ -887,13 +885,13 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     }
     let first_rx = FIRST_RX.get_or_init(|| {
         Regex::new(
-            r"([\[<(【〔（]\s*)?(?P<k>별표|별지|서식)\s*(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
+            r"([\[<(【〔（]\s*)?(?P<k>별표|별지|서식)\s*(?:제\s*)?\(?\s*(?P<n>\d+)(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d+))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
         )
         .unwrap()
     });
     let cont_rx = CONT_RX.get_or_init(|| {
         Regex::new(
-            r"^\s*(?:(?P<rng>~|∼|～|부터|내지|-)|(?P<sep>,|·|ㆍ|및))?\s*(?P<br>[\[<(【〔（]\s*)?(?:(?P<k>별표|별지|서식)\s*)?(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
+            r"^\s*(?:(?P<rng>~|∼|～|부터|내지|-)|(?P<sep>,|·|ㆍ|및))?\s*(?P<br>[\[<(【〔（]\s*)?(?:(?P<k>별표|별지|서식)\s*)?(?:제\s*)?\(?\s*(?P<n>\d+)(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d+))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
         )
         .unwrap()
     });
@@ -910,14 +908,22 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
             continue;
         }
         let mut kd = if &cap["k"] == "별표" { 1 } else { 2 };
-        let Ok(n0) = cap["n"].parse::<i64>() else { continue };
-        let b0: i64 = cap.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let mut prev_main: Option<i64> = if n0 > 0 && n0 <= 2000 && b0 <= 999 {
-            push_unique(&mut out, kd, Int::Small(n0 * 1000 + b0));
-            if b0 == 0 { Some(n0) } else { None }
-        } else {
-            None
+        let Ok(n0) = cap["n"].parse::<i64>() else {
+            return Vec::new();
         };
+        let b0: i64 = match cap.name("b") {
+            Some(m) => match m.as_str().parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            },
+            None => 0,
+        };
+        if n0 <= 0 || n0 > 2000 || b0 > 999 {
+            // 범위 밖 큰 별표 번호는 잘린 코드로 오인하지 않고 unsure 처리한다 (#634).
+            return Vec::new();
+        }
+        push_unique(&mut out, kd, Int::Small(n0 * 1000 + b0));
+        let mut prev_main: Option<i64> = if b0 == 0 { Some(n0) } else { None };
         while let Some(cc) = cont_rx.captures(&title[cursor..]) {
             let rng = cc.name("rng").map(|m| m.as_str());
             let sep = cc.name("sep");
@@ -941,11 +947,18 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
                 kd = next_kd;
                 prev_main = None;
             }
-            let Ok(n) = cc["n"].parse::<i64>() else { continue };
-            let b: i64 = cc.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            if n == 0 || n > 2000 || b > 999 {
-                prev_main = None;
-                continue;
+            let Ok(n) = cc["n"].parse::<i64>() else {
+                return Vec::new();
+            };
+            let b: i64 = match cc.name("b") {
+                Some(m) => match m.as_str().parse::<i64>() {
+                    Ok(v) => v,
+                    Err(_) => return Vec::new(),
+                },
+                None => 0,
+            };
+            if n <= 0 || n > 2000 || b > 999 {
+                return Vec::new();
             }
             if rng.is_some() && b == 0 {
                 if let Some(p) = prev_main {
@@ -955,6 +968,9 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
                         }
                         prev_main = Some(n);
                         continue;
+                    }
+                    if n > p && n - p > 100 {
+                        return Vec::new();
                     }
                 }
             }
@@ -1016,6 +1032,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         }
     };
     let mut id = or_root(ID_TAGS);
+    let has_explicit_id = !id.is_empty();
     if id.is_empty() {
         id = splitext_stem(basename(path)).to_string();
     }
@@ -1174,6 +1191,11 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         law.structure = "text";
     }
 
+    if let Some((k, n)) = part {
+        if n <= 0 || k < 0 || k >= n {
+            return Err(format!("invalid --part {k}/{n}: expected 0 <= K < N and N > 0"));
+        }
+    }
     let mut make_skel = is_ctx;
     let mut keep_mirror_body = false;
     if !make_skel {
@@ -1277,6 +1299,18 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     } else {
         expiry::expiry_clauses(root, info, &law.articles, &units)
     };
+    if !has_info
+        && !has_explicit_id
+        && law.name.is_empty()
+        && law.kind.is_empty()
+        && law.effective.is_empty()
+        && law.articles.is_empty()
+        && law.annexes.is_empty()
+        && law.addendum.is_empty()
+        && law.amendment.is_empty()
+    {
+        return Err("empty root XML: no law metadata or articles".into());
+    }
     if make_skel && !law.id.is_empty() {
         if keep_mirror_body {
             law.context = true;
@@ -1595,10 +1629,12 @@ fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClau
     if let Some(m) = x.eff_n.captures(&flat) {
         let g0 = m.get(0).unwrap();
         if flat[..g0.start()].chars().count() < 40 {
-            out.form = Some("elapsed");
-            out.n = m.get(1).and_then(|g| g.as_str().parse().ok());
-            out.unit = Some(eff_unit(m.get(2).unwrap().as_str()));
-            matched = Some((g0.start(), g0.end()));
+            if let Some(n) = m.get(1).and_then(|g| g.as_str().parse::<i64>().ok()).filter(|&n| n > 0 && n <= 10_000) {
+                out.form = Some("elapsed");
+                out.n = Some(n);
+                out.unit = Some(eff_unit(m.get(2).unwrap().as_str()));
+                matched = Some((g0.start(), g0.end()));
+            }
         }
     }
     if out.form.is_none() {
@@ -1632,12 +1668,15 @@ fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClau
         out.text = Some(flat[ms..me].to_string());
     }
     if let Some(v) = x.valid.captures(&flat) {
-        out.valid = Some(EffValid {
-            from: v.get(1).unwrap().as_str().to_string(),
-            n: v.get(2).unwrap().as_str().parse().unwrap_or(0),
-            unit: eff_unit(v.get(3).unwrap().as_str()),
-            text: v.get(0).unwrap().as_str().to_string(),
-        });
+        // 숫자 오버플로나 0이 거짓 validityExpired 로 번지지 않도록 양수 상한 내에서만 채택한다 (#634).
+        if let Some(n) = v.get(2).and_then(|g| g.as_str().parse::<i64>().ok()).filter(|&n| n > 0 && n <= 10_000) {
+            out.valid = Some(EffValid {
+                from: v.get(1).unwrap().as_str().to_string(),
+                n,
+                unit: eff_unit(v.get(3).unwrap().as_str()),
+                text: v.get(0).unwrap().as_str().to_string(),
+            });
+        }
     }
     if out.form.is_some() || out.valid.is_some() {
         Some(out)
@@ -2170,5 +2209,61 @@ mod json_tests {
         assert!(!items[1].deleted);
         assert!(items[1].subs[0].deleted, "삭제된 목의 deleted 플래그가 skeleton에서도 유지되어야 함");
         assert!(!items[1].subs[1].deleted);
+    }
+
+    #[test]
+    fn boundary_part_annex_overflow_and_empty_root_are_rejected_or_marked_unsure() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>001234</법령ID>
+                <법령명_한글>경계시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20250101</시행일자>
+                <공포일자>20250101</공포일자>
+                <공포번호>1</공포번호>
+            </기본정보>
+            <부칙>
+                <부칙단위>
+                    <부칙공포일자>20250101</부칙공포일자>
+                    <부칙공포번호>1</부칙공포번호>
+                    <부칙내용>부칙 &lt;제1호, 2025.1.1.&gt; 이 법은 공포한 날부터 시행한다. 이 법은 시행일부터 9999999999999999999999년간 효력을 가진다.</부칙내용>
+                </부칙단위>
+            </부칙>
+        </법령>"#;
+
+        // 1) --part 범위 밖 입력 거부
+        assert!(super::parse_law_bytes("001234.xml", xml.as_bytes(), false, Some((2, 2)), false).is_err());
+        assert!(super::parse_law_bytes("001234.xml", xml.as_bytes(), false, Some((-1, -2)), false).is_err());
+        assert!(super::parse_law_bytes("001234.xml", xml.as_bytes(), false, Some((0, 0)), false).is_err());
+
+        // 2) 유효기간 숫자 오버플로가 0으로 바뀌어 valid에 들어가면 안 됨
+        let parsed = super::parse_law_bytes("001234.xml", xml.as_bytes(), false, None, false).unwrap();
+        assert!(parsed.eff_clause.as_ref().and_then(|e| e.valid.as_ref()).is_none());
+
+        // 3) 자치법규 별표 큰 번호가 잘린 코드가 되지 않고 annex_unsure=true로 표시됨
+        assert!(super::parse_annex_title("별표 12345").is_empty());
+        assert!(super::parse_annex_title("별표 1의1234").is_empty());
+        assert!(super::parse_annex_title("별표 1, 3000").is_empty());
+        let ord_xml = r#"<법령>
+            <자치법규기본정보>
+                <자치법규ID>900001</자치법규ID>
+                <자치법규명>시험조례</자치법규명>
+                <시행일자>20250101</시행일자>
+            </자치법규기본정보>
+            <별표>
+                <별표단위>
+                    <별표구분>별표</별표구분>
+                    <별표번호>1</별표번호>
+                    <별표제목>별표 12345 기준</별표제목>
+                </별표단위>
+            </별표>
+        </법령>"#;
+        let ord = super::parse_law_bytes("900001.xml", ord_xml.as_bytes(), false, None, false).unwrap();
+        assert!(ord.annex_unsure, "범위 초과 별표 번호는 annex_unsure=true 이어야 함");
+        assert!(!ord.annexes.iter().any(|a| a.code == super::Int::Small(1234000)));
+
+        // 4) 빈 루트 XML은 유령 법령을 만들지 않고 오류 반환
+        assert!(super::parse_law_bytes("ghost.xml", b"<root/>", false, None, false).is_err());
+        assert!(super::parse_law_bytes("ghost.xml", "<법령/>".as_bytes(), false, None, false).is_err());
     }
 }

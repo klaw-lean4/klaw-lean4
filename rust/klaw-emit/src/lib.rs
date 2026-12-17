@@ -143,13 +143,39 @@ pub fn lean_ident(v: &V) -> String {
     o
 }
 
+/// Lean 문서 주석 안에서 주석을 닫거나 여는 `-/`, `/-` 를 깨뜨린다.
+pub(crate) fn lean_doc_text(s: &str) -> String {
+    s.replace("/-", "/ -").replace("-/", "- /")
+}
+
 /// `lean_doc(t)`: `(t or "").replace("/-", "/ -").replace("-/", "- /")`
 pub fn lean_doc(v: Option<&V>) -> R<String> {
     match v {
         None => Err("KeyError".into()),
         Some(v) if !v.truthy() => Ok(String::new()),
-        Some(V::Str(s)) => Ok(s.replace("/-", "/ -").replace("-/", "- /")),
+        Some(V::Str(s)) => Ok(lean_doc_text(s)),
         Some(v) => Err(format!("AttributeError: '{}' object has no attribute 'replace'", v.type_name())),
+    }
+}
+
+/// Lean `Nat` 리터럴 자리에 끼워 넣는 값은 10진 비음수 정수 글자만 허용한다.
+/// 문자열이 Lean 식(예: `0 ∨ True`)으로 주입되는 것을 막는다.
+pub(crate) fn nat_text(v: &V, what: &str) -> R<String> {
+    let t = match v {
+        V::Int(s) | V::Str(s) => s.clone(),
+        _ => return Err(format!("TypeError: {} 는 Nat 정수가 아니다 ({})", what, v.type_name())),
+    };
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("ValueError: {} 는 10진 비음수 정수가 아니다: {:?}", what, t));
+    }
+    Ok(t)
+}
+
+/// Lean `Span` 생성자(`.days`, `.months`, `.years`)에 허용된 단위만 받는다.
+fn span_unit_text(v: &V) -> R<&str> {
+    match v {
+        V::Str(s) if matches!(s.as_str(), "days" | "months" | "years") => Ok(s.as_str()),
+        _ => Err(format!("ValueError: 기간 단위가 days·months·years 가 아니다: {}", v.to_py_str())),
     }
 }
 
@@ -186,11 +212,11 @@ fn fault_key(f: &V, seen: &mut HashMap<String, u32>) -> String {
 // ------------------------------------------------------------ 목록 리터럴
 
 /// `(cN (nat_lit x0) (cN (nat_lit x1) … nilN))` 꼴. 파이썬은 뒤에서부터 감싸며, 뒤에서 i번째 원소 뒤에 sep(i) 가 온다.
-fn leaf_list<T>(xs: &[T], nil: &str, every: usize, nl: &str, head: impl Fn(&mut String, &T)) -> String {
+fn leaf_list<T>(xs: &[T], nil: &str, every: usize, nl: &str, head: impl Fn(&mut String, &T) -> R<()>) -> R<String> {
     let n = xs.len();
     let mut s = String::new();
     for (j, x) in xs.iter().enumerate() {
-        head(&mut s, x);
+        head(&mut s, x)?;
         let i = n - j;
         if i % every == 0 {
             s.push_str(nl);
@@ -202,61 +228,62 @@ fn leaf_list<T>(xs: &[T], nil: &str, every: usize, nl: &str, head: impl Fn(&mut 
     for _ in 0..n {
         s.push(')');
     }
-    s
+    Ok(s)
 }
 
-fn nat(s: &mut String, v: &V) {
+fn nat(s: &mut String, v: &V) -> R<()> {
     s.push_str("(nat_lit ");
-    v.py_str(s);
+    s.push_str(&nat_text(v, "nat")?);
     s.push(')');
+    Ok(())
 }
 
-fn emit_list_n(xs: &[&V]) -> String {
+fn emit_list_n(xs: &[&V]) -> R<String> {
     if xs.is_empty() {
-        return "nilN".into();
+        return Ok("nilN".into());
     }
     if xs.len() <= LEAN_LIST_LEAF {
         return leaf_list(xs, "nilN", 8, "\n      ", |s, x| {
             s.push_str("(cN ");
-            nat(s, x);
+            nat(s, x)
         });
     }
     let m = xs.len() / 2;
-    format!("(appN\n      {}\n      {})", emit_list_n(&xs[..m]), emit_list_n(&xs[m..]))
+    Ok(format!("(appN\n      {}\n      {})", emit_list_n(&xs[..m])?, emit_list_n(&xs[m..])?))
 }
 
-fn emit_list_p2(xs: &[(&V, &V)]) -> String {
+fn emit_list_p2(xs: &[(&V, &V)]) -> R<String> {
     if xs.is_empty() {
-        return "nilP2".into();
+        return Ok("nilP2".into());
     }
     if xs.len() <= LEAN_LIST_LEAF {
         return leaf_list(xs, "nilP2", 4, "\n      ", |s, (x, y)| {
             s.push_str("(cP2 ");
-            nat(s, x);
+            nat(s, x)?;
             s.push(' ');
-            nat(s, y);
+            nat(s, y)
         });
     }
     let m = xs.len() / 2;
-    format!("(appP2\n      {}\n      {})", emit_list_p2(&xs[..m]), emit_list_p2(&xs[m..]))
+    Ok(format!("(appP2\n      {}\n      {})", emit_list_p2(&xs[..m])?, emit_list_p2(&xs[m..])?))
 }
 
-fn emit_list_p3(xs: &[(&V, &V, &V)]) -> String {
+fn emit_list_p3(xs: &[(&V, &V, &V)]) -> R<String> {
     if xs.is_empty() {
-        return "nilP3".into();
+        return Ok("nilP3".into());
     }
     if xs.len() <= LEAN_LIST_LEAF {
         return leaf_list(xs, "nilP3", 4, "\n      ", |s, (x, y, z)| {
             s.push_str("(cP3 ");
-            nat(s, x);
+            nat(s, x)?;
             s.push(' ');
-            nat(s, y);
+            nat(s, y)?;
             s.push(' ');
-            nat(s, z);
+            nat(s, z)
         });
     }
     let m = xs.len() / 2;
-    format!("(appP3\n      {}\n      {})", emit_list_p3(&xs[..m]), emit_list_p3(&xs[m..]))
+    Ok(format!("(appP3\n      {}\n      {})", emit_list_p3(&xs[..m])?, emit_list_p3(&xs[m..])?))
 }
 
 /// 인용 하나. r5 는 `(nat_lit src_art) (nat_lit dst_art) (nat_lit dst_para) (nat_lit dst_item) (nat_lit dst_mok)` 을
@@ -267,18 +294,19 @@ struct Ref {
     r5: String,
 }
 
-fn emit_list_r5(rs: &[&Ref]) -> String {
+fn emit_list_r5(rs: &[&Ref]) -> R<String> {
     if rs.is_empty() {
-        return "nilR5".into();
+        return Ok("nilR5".into());
     }
     if rs.len() <= LEAN_LIST_LEAF {
         return leaf_list(rs, "nilR5", 2, "\n    ", |s, r| {
             s.push_str("(cR5 ");
             s.push_str(&r.r5);
+            Ok(())
         });
     }
     let m = rs.len() / 2;
-    format!("(appR5\n    {}\n    {})", emit_list_r5(&rs[..m]), emit_list_r5(&rs[m..]))
+    Ok(format!("(appR5\n    {}\n    {})", emit_list_r5(&rs[..m])?, emit_list_r5(&rs[m..])?))
 }
 
 // ------------------------------------------------------------ 조 리터럴
@@ -351,15 +379,15 @@ fn art_lit(a: &V) -> R<String> {
         }
     }
     let mut s = String::from("(Art.mk ");
-    nat(&mut s, a.at("code")?);
+    nat(&mut s, a.at("code")?)?;
     s.push_str(if a.at("deleted")?.truthy() { " false " } else { " true " });
-    s.push_str(&emit_list_n(&ps));
+    s.push_str(&emit_list_n(&ps)?);
     s.push(' ');
-    s.push_str(&emit_list_p2(&its));
+    s.push_str(&emit_list_p2(&its)?);
     s.push(' ');
-    s.push_str(&emit_list_n(&dps));
+    s.push_str(&emit_list_n(&dps)?);
     s.push(' ');
-    s.push_str(&emit_list_p3(&mks));
+    s.push_str(&emit_list_p3(&mks)?);
     s.push(')');
     Ok(s)
 }
@@ -454,18 +482,19 @@ fn law_chunk(l: &V, numeric: &str) -> R<String> {
         }
     }
     let sha = l.at("sha256")?.as_str().ok_or("TypeError: sha256 is not subscriptable")?;
-    let sha16: String = sha.chars().take(16).collect();
+    let sha16: String = lean_doc_text(&sha.chars().take(16).collect::<String>());
+    let effective = lean_doc_text(&l.at("effective")?.to_py_str());
     Ok(format!(
         "/-- 「{}」 ({}, 시행 {}, 원문 sha256 {}) -/\nnoncomputable def {} : Law := Law.mk (nat_lit {})\n  {}\n  {}\n  {}\n",
         lean_doc(l.get("name"))?,
         lean_doc(l.get("kind"))?,
-        l.at("effective")?.to_py_str(),
+        effective,
         sha16,
         i_,
         numeric,
         tree_lit(&primary)?,
         emit_list_art(&dups)?,
-        emit_list_p2(&ax)
+        emit_list_p2(&ax)?
     ))
 }
 
@@ -494,7 +523,7 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
                 lean_doc(group[0].dst_name.as_ref())?,
                 group.len()
             ));
-            lines.push(format!("theorem {}_refs_ok_{} : (mkRefs {} {} {}).all Ref.ok = true := by decide +kernel\n", i_, dn, i_, dn, emit_list_r5(group)));
+            lines.push(format!("theorem {}_refs_ok_{} : (mkRefs {} {} {}).all Ref.ok = true := by decide +kernel\n", i_, dn, i_, dn, emit_list_r5(group)?));
         }
     }
     let mut seen: HashMap<String, u32> = HashMap::new();
@@ -507,9 +536,11 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         let q = lean_doc(Some(f.get("quote").unwrap_or(&V::Str(String::new()))))?;
         let art = f.at("art")?;
         let al = if art.truthy() { artlabel(art)? } else { "부칙".to_string() };
-        let doc = format!("[{}] {}: {}\n  원문: …{}… -/", f.at("kind")?.to_py_str(), al, lean_doc(f.get("msg"))?, q);
-        let g = |k: &str| -> R<String> { Ok(f.at(k)?.to_py_str()) };
-        let t = |k: &str| -> R<bool> { Ok(f.at(k)?.truthy()) };
+        let doc = format!("[{}] {}: {}\n  원문: …{}… -/", lean_doc_text(&f.at("kind")?.to_py_str()), al, lean_doc(f.get("msg"))?, q);
+        let g = |k: &str| -> R<String> { nat_text(f.at(k)?, k) };
+        // 수 리터럴 자리 검증은 그대로 하고, 참·거짓 판정은 파이썬과 같이 원래 값의 truthiness 로 한다
+        // (문자열 `"0"` 은 파이썬에서 참이다).
+        let t = |k: &str| -> R<bool> { nat_text(f.at(k)?, k)?; Ok(f.at(k)?.truthy()) };
         let kind = f.at("kind")?;
         let kind = kind.as_str().unwrap_or("");
         let prop: Option<String> = match kind {
@@ -623,6 +654,8 @@ pub struct Stats {
 /// 법령 하나의 결과(입력 순서대로 모은다).
 struct LawOut {
     key: String,
+    id_str: String,
+    kind: String,
     is_ctx: bool,
     bucket: u64,
     /// 그때 이미 필요하다고 알면 조각을, 아니면 조 dict 를 들고 있다가 끝에 다시 본다
@@ -630,6 +663,52 @@ struct LawOut {
     pending: Option<V>,
     ref_bucket: u64,
     ref_chunk: Option<(String, Vec<String>)>,
+}
+
+fn emit_kind_priority(kind: &str) -> u8 {
+    match kind.trim() {
+        "헌법" | "법률" => 0,
+        "대통령령" | "총리령" | "부령" | "헌법기관 규칙" => 1,
+        _ => 2,
+    }
+}
+
+fn disambiguate_emit_id(raw_id: &str, kind: &str, used: &HashSet<String>) -> String {
+    let tk = kind.trim();
+    if tk.is_empty() {
+        let base = format!("{raw_id}_kempty");
+        if !used.contains(&base) {
+            return base;
+        }
+    } else {
+        let h = format!("{:x}", Sha256::digest(tk.as_bytes()));
+        for len in (8..=64).step_by(4) {
+            let cand = format!("{raw_id}_k{}", &h[..len]);
+            if !used.contains(&cand) {
+                return cand;
+            }
+        }
+    }
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{raw_id}_k{n}");
+        if !used.contains(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn rewrite_law_id(l: &mut V, new_id: &str) {
+    if let V::Dict(kv) = l {
+        for (k, v) in kv.iter_mut() {
+            if k == "id" {
+                *v = V::Str(new_id.to_string());
+                return;
+            }
+        }
+        kv.push(("id".to_string(), V::Str(new_id.to_string())));
+    }
 }
 
 /// 법령 키의 MD5 상위 64비트로 결정적 기본 버킷을 배정한다 (#549).
@@ -652,9 +731,11 @@ fn bucket_mod_name(prefix: char, b: u64, part: usize) -> String {
 fn pack_law_files<'a>(
     lb: &BTreeMap<u64, Vec<(&'a str, &'a str)>>,
     max_bytes: usize,
-) -> (Vec<(String, String)>, HashMap<&'a str, Vec<String>>) {
+) -> (Vec<(String, String)>, HashMap<&'a str, Vec<String>>, Vec<String>) {
     let mut law_files: Vec<(String, String)> = Vec::new();
     let mut law_mods_of: HashMap<&'a str, Vec<String>> = HashMap::new();
+    // 단일 법령 조각 하나가 상한을 넘어 더 쪼갤 수 없을 때의 경고(조용히 넘기지 않는다).
+    let mut warnings: Vec<String> = Vec::new();
     for (&b, entries) in lb {
         let mut part = 0usize;
         let mut mod_name = bucket_mod_name('B', b, part);
@@ -672,6 +753,15 @@ fn pack_law_files<'a>(
             s.push('\n');
             s.push_str(chunk);
             in_part += 1;
+            if in_part == 1 && s.len() + LAW_TAIL.len() > max_bytes {
+                warnings.push(format!(
+                    "Laws/{}.lean: 법령 {} 조각 하나가 상한 {}바이트를 넘는다 ({}바이트, 조각 분할 불가)",
+                    mod_name,
+                    key,
+                    max_bytes,
+                    s.len() + LAW_TAIL.len()
+                ));
+            }
             let slots = law_mods_of.entry(key).or_default();
             if slots.last().map_or(true, |last| last != &mod_name) {
                 slots.push(mod_name.clone());
@@ -682,7 +772,7 @@ fn pack_law_files<'a>(
             law_files.push((mod_name, s));
         }
     }
-    (law_files, law_mods_of)
+    (law_files, law_mods_of, warnings)
 }
 
 fn flush_ref_part(
@@ -710,10 +800,11 @@ fn pack_ref_files<'a>(
     rbk: &BTreeMap<u64, Vec<&'a (String, Vec<String>)>>,
     law_mods_of: &'a HashMap<&'a str, Vec<String>>,
     max_bytes: usize,
-) -> Vec<(String, String)> {
+) -> (Vec<(String, String)>, Vec<String>) {
     let base_bytes = REF_HEAD_PRE.len() + REF_HEAD_SUF.len() + REF_TAIL.len();
     let import_prefix_len = "\nimport KLawC.Laws.".len();
     let mut ref_files: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for (&b, items) in rbk {
         let mut part = 0usize;
         let mut cur_deps: BTreeSet<&'a str> = BTreeSet::new();
@@ -762,6 +853,14 @@ fn pack_ref_files<'a>(
                 cur_chunks.push(chunk.as_str());
                 cur_bytes += added_import_bytes + added_chunk_bytes;
             }
+            if cur_chunks.len() == 1 && cur_bytes > max_bytes {
+                warnings.push(format!(
+                    "Refs/{}.lean: 조각 하나가 상한 {}바이트를 넘는다 ({}바이트, 조각 분할 불가)",
+                    bucket_mod_name('R', b, part),
+                    max_bytes,
+                    cur_bytes
+                ));
+            }
         }
         if !cur_chunks.is_empty() {
             let flushed = flush_ref_part(b, part, &cur_deps, &cur_chunks);
@@ -769,7 +868,7 @@ fn pack_ref_files<'a>(
             ref_files.push(flushed);
         }
     }
-    ref_files
+    (ref_files, warnings)
 }
 
 /// `emit(laws, refs, faults, out)`. 입력은 JSONL 파일 셋(파이썬 dict 를 json.dumps 한 줄들)이다.
@@ -805,7 +904,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             if i > 0 {
                 r5.push(' ');
             }
-            nat(&mut r5, v);
+            nat(&mut r5, v)?;
         }
         Ok(Some((r.at("src")?.key()?, Ref { dst, dst_name: r.get("dst_name").cloned(), r5 })))
     };
@@ -869,27 +968,32 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let empty_f: Vec<V> = Vec::new();
     let process = |win: &mut Vec<String>, needed: &mut HashSet<String>, outs: &mut Vec<LawOut>| -> R<()> {
         // 이 창에서 문맥 전용이 아닌 법령은 먼저 needed 에 넣을 수 없다(파싱 전) → 창 안에서는 파싱 뒤 판단
-        let parsed: Vec<R<(V, String, String, bool)>> = win
+        let parsed: Vec<R<(V, String, String, String, String, bool)>> = win
             .par_iter()
             .map(|line| {
                 let l = pyval::parse_json_skip(line, LAW_SKIP)?;
                 let id = l.at("id")?;
                 let key = id.key()?;
+                let id_str = id.to_py_str();
+                let kind = match l.get("kind") {
+                    Some(V::Str(s)) => s.trim().to_string(),
+                    _ => String::new(),
+                };
                 let num = numeric_of(id)?;
                 let ctx = l.get("context").map_or(false, |c| c.truthy());
-                Ok((l, key, num, ctx))
+                Ok((l, key, id_str, kind, num, ctx))
             })
             .collect();
-        let mut parsed: Vec<(V, String, String, bool)> = parsed.into_iter().collect::<R<_>>()?;
+        let mut parsed: Vec<(V, String, String, String, String, bool)> = parsed.into_iter().collect::<R<_>>()?;
         for p in &parsed {
-            if !p.3 {
+            if !p.5 {
                 needed.insert(p.1.clone());
             }
         }
         let needed_r: &HashSet<String> = needed;
         let res: Vec<R<LawOut>> = parsed
             .par_drain(..)
-            .map(|(l, key, num, is_ctx)| {
+            .map(|(l, key, id_str, kind, num, is_ctx)| {
                 let bucket = hash_bucket(&key, LAW_BUCKETS);
                 let ref_bucket = hash_bucket(&key, REF_BUCKETS);
                 let rs = by_src.get(&key).unwrap_or(&empty_r);
@@ -911,7 +1015,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     None
                 };
                 let (chunk, pending) = if needed_r.contains(&key) { (Some(law_chunk(&l, &num)?), None) } else { (None, Some(strip_law(l, num))) };
-                Ok(LawOut { key, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk })
+                Ok(LawOut { key, id_str, kind, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk })
             })
             .collect();
         for r in res {
@@ -928,26 +1032,127 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         Ok(())
     })?;
     process(&mut win, &mut needed, &mut outs)?;
-    // 동일 법령 ID 중복 입력 정규화: 비문맥(!is_ctx) 우선, 같은 성격이면 후행 레코드 유지 (#535)
+    // 동일 (id, kind) 중복 입력 정규화: 비문맥(!is_ctx) 우선, 같은 성격이면 후행 레코드 유지 (#535, #631)
     let mut deduped: Vec<LawOut> = Vec::with_capacity(outs.len());
-    let mut seen_idx: HashMap<String, usize> = HashMap::with_capacity(outs.len());
+    let mut seen_pair: HashMap<(String, String), usize> = HashMap::with_capacity(outs.len());
     for o in outs {
-        if let Some(&idx) = seen_idx.get(&o.key) {
+        let pk = (o.key.clone(), o.kind.clone());
+        if let Some(&idx) = seen_pair.get(&pk) {
             if !o.is_ctx || deduped[idx].is_ctx {
                 deduped[idx] = o;
             }
         } else {
-            seen_idx.insert(o.key.clone(), deduped.len());
+            seen_pair.insert(pk, deduped.len());
             deduped.push(o);
         }
     }
+    // 서로 다른 법종(kind)이 같은 id 를 공유하는 경우 덮어쓰지 않고 #410 규칙으로 결정적 분리한다 (#631).
+    let mut kinds_by_key: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for o in &deduped {
+        kinds_by_key
+            .entry(o.key.clone())
+            .or_insert_with(|| (o.id_str.clone(), BTreeSet::new()))
+            .1
+            .insert(o.kind.clone());
+    }
+    let mut used_ids: HashSet<String> = deduped.iter().map(|o| o.id_str.clone()).collect();
+    let mut remap: HashMap<(String, String), String> = HashMap::new();
+    for (raw_key, (raw_id_str, kinds)) in &kinds_by_key {
+        if kinds.len() <= 1 {
+            continue;
+        }
+        let min_p = kinds.iter().map(|k| emit_kind_priority(k)).min().unwrap_or(2);
+        let top: Vec<&String> = kinds.iter().filter(|k| emit_kind_priority(k) == min_p).collect();
+        let winner: Option<&str> = if min_p < 2 && top.len() == 1 {
+            Some(top[0].as_str())
+        } else {
+            None
+        };
+        for k in kinds {
+            if winner == Some(k.as_str()) {
+                continue;
+            }
+            let new_id = disambiguate_emit_id(raw_id_str, k, &used_ids);
+            used_ids.insert(new_id.clone());
+            remap.insert((raw_key.clone(), k.clone()), new_id);
+        }
+    }
+    if !remap.is_empty() {
+        // 충돌 분리된 레코드만 원본 laws.jsonl 에서 다시 읽어 새 id 로 Lean 정의를 재구성한다.
+        let mut raw_by_pair: HashMap<(String, String), (V, bool)> = HashMap::new();
+        for_lines(laws, |line| {
+            let l = pyval::parse_json_skip(&line, LAW_SKIP)?;
+            let key = l.at("id")?.key()?;
+            let kind = match l.get("kind") {
+                Some(V::Str(s)) => s.trim().to_string(),
+                _ => String::new(),
+            };
+            let pk = (key, kind);
+            if remap.contains_key(&pk) {
+                let is_ctx = l.get("context").map_or(false, |c| c.truthy());
+                if let Some((_, prev_ctx)) = raw_by_pair.get(&pk) {
+                    if !is_ctx || *prev_ctx {
+                        raw_by_pair.insert(pk, (l, is_ctx));
+                    }
+                } else {
+                    raw_by_pair.insert(pk, (l, is_ctx));
+                }
+            }
+            Ok(())
+        })?;
+        for o in &mut deduped {
+            let pk = (o.key.clone(), o.kind.clone());
+            if let Some(new_id) = remap.get(&pk) {
+                let (mut l, _) = raw_by_pair
+                    .remove(&pk)
+                    .ok_or_else(|| format!("충돌 분리 대상 법령을 다시 읽지 못함: {}:{}", pk.0, pk.1))?;
+                rewrite_law_id(&mut l, new_id);
+                let new_v = V::Str(new_id.clone());
+                let new_key = new_v.key()?;
+                let num = numeric_of(&new_v)?;
+                o.id_str = new_id.clone();
+                o.key = new_key;
+                o.bucket = hash_bucket(&o.key, LAW_BUCKETS);
+                o.ref_bucket = hash_bucket(&o.key, REF_BUCKETS);
+                if !o.is_ctx {
+                    needed.insert(o.key.clone());
+                }
+                let rs = by_src.get(&o.key).unwrap_or(&empty_r);
+                let fs = fault_by_src.get(&o.key).unwrap_or(&empty_f);
+                o.ref_chunk = if !rs.is_empty() || !fs.is_empty() {
+                    let mut deps = vec![o.key.clone()];
+                    for r in rs {
+                        deps.push(r.dst.key()?);
+                    }
+                    for f in fs {
+                        if let Some(d) = f.get("dst") {
+                            if d.truthy() {
+                                deps.push(d.key()?);
+                            }
+                        }
+                    }
+                    Some((ref_chunk(&l, rs, fs)?, deps))
+                } else {
+                    None
+                };
+                if needed.contains(&o.key) {
+                    o.chunk = Some(law_chunk(&l, &num)?);
+                    o.pending = None;
+                } else {
+                    o.chunk = None;
+                    o.pending = Some(strip_law(l, num));
+                }
+            }
+        }
+    }
+    let seen_keys: HashSet<&str> = deduped.iter().map(|o| o.key.as_str()).collect();
     for src in by_src.keys() {
-        if !seen_idx.contains_key(src) {
+        if !seen_keys.contains(src.as_str()) {
             return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
         }
     }
     for src in fault_by_src.keys() {
-        if !seen_idx.contains_key(src) {
+        if !seen_keys.contains(src.as_str()) {
             return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
         }
     }
@@ -983,7 +1188,10 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             lb.entry(o.bucket).or_default().push((o.key.as_str(), c.as_str()));
         }
     }
-    let (law_files, law_mods_of) = pack_law_files(&lb, MAX_LAW_BUCKET_BYTES);
+    let (law_files, law_mods_of, law_warnings) = pack_law_files(&lb, MAX_LAW_BUCKET_BYTES);
+    for w in &law_warnings {
+        eprintln!("klaw-emit: 경고: {}", w);
+    }
     for o in &outs {
         if let Some((_, dep_keys)) = &o.ref_chunk {
             for k in dep_keys {
@@ -1001,7 +1209,10 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             rbk.entry(o.ref_bucket).or_default().push(rc);
         }
     }
-    let ref_files = pack_ref_files(&rbk, &law_mods_of, MAX_REF_BUCKET_BYTES);
+    let (ref_files, ref_warnings) = pack_ref_files(&rbk, &law_mods_of, MAX_REF_BUCKET_BYTES);
+    for w in &ref_warnings {
+        eprintln!("klaw-emit: 경고: {}", w);
+    }
 
     let res: Vec<R<bool>> = law_files
         .par_iter()
@@ -1035,7 +1246,9 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             if ymd.len() != 3 {
                 return Err(format!("ValueError: 날짜가 세 수가 아니다: {}", d.to_py_str()));
             }
-            let (y, m, dd) = (ymd[0].to_py_str(), ymd[1].to_py_str(), ymd[2].to_py_str());
+            let y = nat_text(&ymd[0], "date.year")?;
+            let m = nat_text(&ymd[1], "date.month")?;
+            let dd = nat_text(&ymd[2], "date.day")?;
             s.push_str(&format!("\ntheorem invalid_{y}_{m}_{dd} : Date.valid {y} {m} {dd} = false := by decide\n"));
         }
         s.push_str("\nend KLawC.Dates\n");
@@ -1052,15 +1265,20 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             if a.len() != 3 {
                 return Err(format!("ValueError: 날짜가 세 수가 아니다: {}", v.to_py_str()));
             }
-            Ok(format!("⟨{}, {}, {}⟩", a[0].to_py_str(), a[1].to_py_str(), a[2].to_py_str()))
+            Ok(format!(
+                "⟨{}, {}, {}⟩",
+                nat_text(&a[0], "date.year")?,
+                nat_text(&a[1], "date.month")?,
+                nat_text(&a[2], "date.day")?
+            ))
         };
         let mut s = String::from(
             "import KLawC.Core.Period\nset_option linter.all false\n\n/-! 부칙 시행일 조항·유효기간 조항의 날짜 계산(민법 제157조·제159조·제160조). 생성됨: 손으로 고치지 말 것.\n    어느 법령인지는 faults.jsonl 의 effectiveDate·validityExpired·provisionExpired. -/\nnamespace KLawC.Periods\nopen KLawC.Period\n",
         );
         let mut seen: HashMap<String, u32> = HashMap::new();
         for f in &pfs {
-            let lname = f.at("law_name")?.to_py_str().replace("/-", "/ -").replace("-/", "- /");
-            let msg = f.at("msg")?.to_py_str().replace("/-", "/ -").replace("-/", "- /");
+            let lname = lean_doc_text(&f.at("law_name")?.to_py_str());
+            let msg = lean_doc_text(&f.at("msg")?.to_py_str());
             s.push_str(&format!("\n/-- {}: {} -/", lname, msg));
             let kind_s = match f.at("kind")? {
                 V::Str(k) => k.as_str(),
@@ -1070,16 +1288,16 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 let mut p = format!(
                     "elapsedDay {} {} .{} ≠ {}",
                     day(f.at("prom")?)?,
-                    f.at("n")?.to_py_str(),
-                    f.at("unit")?.to_py_str(),
+                    nat_text(f.at("n")?, "n")?,
+                    span_unit_text(f.at("unit")?)?,
                     day(f.at("eff")?)?
                 );
                 if f.get("first_day_counted").map_or(false, |v| v.truthy()) {
                     p.push_str(&format!(
                         " ∧ succ (expiry {} {} .{}) = {}",
                         day(f.at("prom")?)?,
-                        f.at("n")?.to_py_str(),
-                        f.at("unit")?.to_py_str(),
+                        nat_text(f.at("n")?, "n")?,
+                        span_unit_text(f.at("unit")?)?,
                         day(f.at("eff")?)?
                     ));
                 }
@@ -1105,8 +1323,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 format!(
                     "∀ z : Bool, before (lastDay {} {} .{} z) {} = true",
                     day(f.at("start")?)?,
-                    f.at("n")?.to_py_str(),
-                    f.at("unit")?.to_py_str(),
+                    nat_text(f.at("n")?, "n")?,
+                    span_unit_text(f.at("unit")?)?,
                     day(f.at("basis")?)?
                 )
             };
@@ -1264,7 +1482,8 @@ mod tests {
 
         // c1+c2 는 한 모듈에 들어가고 c3 에서 보조 모듈 B005_01 로 넘어가는 상한 설정
         let cap_law = LAW_HEAD.len() + LAW_TAIL.len() + 2 + c1.len() + c2.len() + 16;
-        let (law_files, law_mods_of) = pack_law_files(&lb, cap_law);
+        let (law_files, law_mods_of, law_warnings) = pack_law_files(&lb, cap_law);
+        assert!(law_warnings.is_empty(), "정상 분할에서는 경고가 없어야 함: {:?}", law_warnings);
         assert_eq!(law_files.len(), 2);
         assert_eq!(law_files[0].0, "B005");
         assert_eq!(law_files[1].0, "B005_01");
@@ -1280,7 +1499,8 @@ mod tests {
         rbk.insert(9, vec![&r_item1, &r_item2]);
 
         let cap_ref = REF_HEAD_PRE.len() + REF_HEAD_SUF.len() + REF_TAIL.len() + 30 + r_item1.0.len();
-        let ref_files = pack_ref_files(&rbk, &law_mods_of, cap_ref);
+        let (ref_files, ref_warnings) = pack_ref_files(&rbk, &law_mods_of, cap_ref);
+        assert!(ref_warnings.is_empty(), "정상 분할에서는 경고가 없어야 함: {:?}", ref_warnings);
         assert_eq!(ref_files.len(), 2);
         assert_eq!(ref_files[0].0, "R009");
         assert_eq!(ref_files[1].0, "R009_01");
@@ -1288,6 +1508,29 @@ mod tests {
         assert!(!ref_files[0].1.contains("B005_01"));
         assert!(ref_files[1].1.contains("\nimport KLawC.Laws.B005_01\n"));
         assert!(!ref_files[1].1.contains("\nimport KLawC.Laws.B005\n"));
+    }
+
+    #[test]
+    fn pack_warns_when_a_single_chunk_exceeds_byte_cap() {
+        // 법령 조각 하나만으로 상한을 넘으면 더 쪼갤 수 없으므로 조용히 넘기지 않고 경고한다.
+        let big_law = "noncomputable def Lbig : Nat := 0\n".repeat(20);
+        let mut lb: BTreeMap<u64, Vec<(&str, &str)>> = BTreeMap::new();
+        lb.insert(7, vec![("big-law", big_law.as_str()), ("ok-law", "noncomputable def Lok : Nat := 1\n")]);
+        let cap = 300;
+        let (law_files, _mods, warnings) = pack_law_files(&lb, cap);
+        assert_eq!(warnings.len(), 1, "상한 초과 단일 조각은 경고 한 번: {:?}", warnings);
+        assert!(warnings[0].contains("big-law") && warnings[0].contains("B007"), "{}", warnings[0]);
+        assert!(law_files[0].1.len() > cap, "분할 불가한 조각은 상한을 넘는다");
+        assert_eq!(law_files.len(), 2, "다음 법령은 새 조각으로 간다");
+
+        let big_ref = ("theorem r1 : True := trivial\n".repeat(10), Vec::new());
+        let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
+        rbk.insert(3, vec![&big_ref]);
+        let (ref_files, warnings) = pack_ref_files(&rbk, &HashMap::new(), 64);
+        assert_eq!(ref_files.len(), 1);
+        assert_eq!(warnings.len(), 1, "상한 초과 단일 인용 조각은 경고: {:?}", warnings);
+        assert!(warnings[0].contains("R003") && warnings[0].contains("64"), "{}", warnings[0]);
+        assert!(ref_files[0].1.len() > 64);
     }
 
     #[test]
@@ -1400,6 +1643,43 @@ mod tests {
         )
         .unwrap();
         assert!(emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_separates_same_id_across_different_kinds_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_631_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let refs_p = dir.join("refs.jsonl");
+        let faults_p = dir.join("faults.jsonl");
+        let out_dir = dir.join("out");
+        let kernel_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+
+        fs::write(
+            &laws_p,
+            concat!(
+                "{\"id\":\"001234\",\"name\":\"갑법\",\"kind\":\"법률\",\"sha256\":\"1111222233334444\",\"effective\":\"20260101\",\"context\":false,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+                "{\"id\":\"001234\",\"name\":\"갑조례\",\"kind\":\"조례\",\"sha256\":\"5555666677778888\",\"effective\":\"20260101\",\"context\":false,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&refs_p, "").unwrap();
+        fs::write(&faults_p, "").unwrap();
+
+        let st = emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).unwrap();
+        assert_eq!(st.laws, 2, "법률과 조례가 같은 id 를 써도 둘 다 보존되어야 함 (#631)");
+        let laws_dir = out_dir.join("lean/KLawC/Laws");
+        let mut all_text = String::new();
+        for ent in fs::read_dir(&laws_dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) == Some("lean") {
+                all_text.push_str(&fs::read_to_string(&p).unwrap());
+            }
+        }
+        assert!(all_text.contains("def L001234 :"), "우선순위 높은 법률은 L001234 유지");
+        assert!(all_text.contains("def L001234_k"), "조례는 해시 접미사로 분리 생성");
         let _ = fs::remove_dir_all(&dir);
     }
 }

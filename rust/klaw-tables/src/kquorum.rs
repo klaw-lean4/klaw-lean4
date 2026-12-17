@@ -803,9 +803,14 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     continue;
                 }
                 let ln = m.g1.unwrap_or(l.name.as_str());
-                let Some(&tidx) = by.get(ln) else {
-                    *why.entry("noLaw".to_string()).or_insert(0) += 1;
-                    continue;
+                let tidx = if let Some(g1) = m.g1 {
+                    let Some(&idx) = by.get(g1) else {
+                        *why.entry("noLaw".to_string()).or_insert(0) += 1;
+                        continue;
+                    };
+                    idx
+                } else {
+                    li
                 };
                 let ta = if let Some(g2) = m.g2 {
                     g2.parse::<i64>().unwrap() * 1000 + m.g3.map_or(0, |s| s.parse::<i64>().unwrap())
@@ -1174,5 +1179,20 @@ mod tests {
         assert_eq!(pairs.len(), 1, "earlier context shadow must not hide later raw law: {why:?}");
         assert_eq!(pairs[0].law, Value::String("RAW".to_string()));
         assert_eq!(pairs[0].gen_law, Value::String("RAW".to_string()));
+    }
+
+    #[test]
+    fn scan_resolves_self_reference_to_own_law_when_duplicate_non_context_names_exist() {
+        let ord_a = law(
+            r#"{"id":"ORD_A","name":"시험위원회 운영 조례","kind":"조례","context":false,"articles":[{"code":1000,"text":"제1조(의결)","paras":[{"no":1,"text":"① 위원회의 회의는 재적위원 과반수의 출석과 출석위원 과반수의 찬성으로 의결한다.","items":[]},{"no":2,"text":"② 제1항에도 불구하고 해산에 관한 사항은 재적위원 과반수의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","items":[]}]}]}"#,
+        );
+        let ord_b = law(
+            r#"{"id":"ORD_B","name":"시험위원회 운영 조례","kind":"조례","context":false,"articles":[{"code":1000,"text":"제1조(의결)","paras":[{"no":1,"text":"① 위원회의 회의는 재적위원 3분의 2 이상의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","items":[]}]}]}"#,
+        );
+        let (pairs, why) = scan(&[ord_a, ord_b]);
+        assert_eq!(pairs.len(), 1, "동명 비문맥 법령이 있어도 자기 인용은 자기 법령(ORD_A)으로 풀려야 함: {why:?}");
+        assert_eq!(pairs[0].law, Value::String("ORD_A".to_string()));
+        assert_eq!(pairs[0].gen_law, Value::String("ORD_A".to_string()));
+        assert_eq!(pairs[0].cert.rel, "narrower");
     }
 }
