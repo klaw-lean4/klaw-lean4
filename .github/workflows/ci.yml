@@ -1,8 +1,12 @@
 name: check
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -82,6 +86,8 @@ jobs:
           cargo build --manifest-path ops/server/klaw-queue-rs/Cargo.toml --release -j 2
           cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j 2
           cargo build --manifest-path ops/server/klaw-ops-rs/Cargo.toml --release -j 2
+      - name: copilot-runner 셸 시험 (가짜 docker·curl)
+        run: bash ops/server/tests/test_copilot_runner.sh
   db:
     # Plane 1·Plane 2 독립 매니페스트 크레이트 및 DB 로더·서빙 정합성 시험 (#147, #366, #388)
     runs-on: ubuntu-latest
@@ -133,3 +139,13 @@ jobs:
         run: |
           cargo test --manifest-path rust/Cargo.toml -p klaw-tools commit_authors -j 2
           cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- commit-authors --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+  github-scripts:
+    # .github/scripts 회귀 시험 (#686, #697)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/test_github_scripts.mjs
