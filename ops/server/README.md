@@ -11,16 +11,17 @@
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
+| `bin/klaw-psi-guard` | 위 Python 판의 Rust 구현. 표본을 읽지 못한 경우(빈·깨진 압력 파일, `avg10=NaN`, 범위 밖 값, `some`/`full` 줄 누락·중복)를 `ok` 로 바꾸지 않고 판정을 건너뛰며, 시작할 때 상태 파일을 덮어써 이전 실행의 `crit` 이 남지 않게 합니다. 동결·유닛 중지·알림이 실패하면 상태 파일의 `errors`·알림·종료 코드 `1` 로 남기고, 알림 명령과 `systemctl` 은 `--action-timeout`(기본 10초, 최대 그 시간 뒤 중단) 안에서만 기다립니다. 종료할 때는 동결을 풀고 내려 둔 유닛을 다시 띄우며, `--release` 가 실패해도 종료 코드 `1` 입니다(#735). |
 | `bin/klaw-psi-notify` | `psi_guard` 가 수준을 바꿀 때 표준 입력으로 받은 상태를 Discord 에 알립니다. `critical`·`warning` 같은 표기는 같은 수준으로 읽고, 알 수 없는 수준·빈 입력·깨진 JSON 은 정상 복귀로 흘리지 않고 경고로 알린 뒤 종료 코드 `2` 로 끝납니다. 넘어온 값은 한 줄로 정리해 넣고, PSI·가용 메모리가 범위를 벗어나면 그대로 쓰지 않습니다(#733). |
 | `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅의 커널 오류와 pstore 덤프를 Discord 에 알립니다. `journalctl -b -1` 조회가 실패하면 "오류 없음"이 아니라 조회 실패로 알리고 종료 코드 `1` 로 끝나며, 저널에 이전 부팅이 없는 경우(첫 부팅·회전)는 따로 적습니다. `-p err..emerg` 로 가져온 줄은 키워드가 없어도 오류로 세고, 가장 최근 12줄을 싣습니다(#733). |
 | `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). `PSI_ARGS` 는 유닛이 아니라 감시기가 직접 읽으므로 공백이 든 cgroup·유닛 이름을 `--freeze "app.slice/my build.service"` 처럼 따옴표로 적을 수 있습니다(#805). |
 | `root/harden_runner.sh` | GitHub Actions self-hosted runner 서비스(`actions.runner.*.service`)에 메모리 상한(기본 8G, swap 0)과 권한 제한(`NoNewPrivileges`, `ProtectSystem=full` 등)을 drop-in 으로 덧붙입니다. runner 가 작업 중이면 다시 띄우지 않습니다. runner 계정이 관리자·docker 무리에 있으면 경고합니다(#161). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
-| `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). swap 은 쓰인 양이 아니라 다시 읽는 속도로 보고, 진입·해제 기준을 달리하고 10분 머문 뒤에만 내려갑니다(#275). |
+| `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). swap 은 쓰인 양이 아니라 다시 읽는 속도로 보고, 진입·해제 기준을 달리하고 10분 머문 뒤에만 내려갑니다(#275). 임계값·`HOLD_MIN` 이 `NaN`·`inf`·숫자가 아니면 기본값으로 바꾸지 않고 종료 코드 `2` 로 거부하며, `df` 실패·실패 유닛 조회 실패·`thaw` 실패·알림 실패·상태 쓰기 실패는 종료 코드 `1` 과 보고로 드러냅니다. 녹이지 못한 유닛은 상태에 남겨 다음 실행이 다시 시도하고, `--check` 는 잠금을 잡아 겹쳐 돌지 않으며 손상된 상태 파일은 덮지 않습니다(#735). |
 | `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
-| `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1` 로 켜야 지웁니다. git 저장소·워크트리, 프로세스가 쓰는 폴더, `KEEP` 이름은 건드리지 않습니다. |
-| `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 10분마다 새 빌드 기록이 있는지 보고, 하루 한 번은 반드시 만듭니다(벽시계 기준, 앞 실행이 아직 돌면 그 회차는 건너뜁니다). 설정은 아래 "IR 보고서" 절에 있습니다. |
-| `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. 이미 도는 상주 데몬은 새 바이너리로 다시 띄우고(`try-restart`), `HOME` 이 계정 홈과 다르면 아무것도 설치하지 않고 멈춥니다. `--uninstall` 은 실행 중인 oneshot 을 멈춘 뒤 바이너리·유닛을 지웁니다. |
+| `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1`(또는 `true`·`yes`·`on`)로 켜야 지웁니다. git 저장소·워크트리(하위 폴더의 중첩 저장소 포함), 프로세스가 쓰는 폴더(심볼릭 링크 별칭 포함), 다른 계정 파일이 섞인 폴더, `KEEP` 패턴(이름·경로)은 건드리지 않고 건너뛴 이유를 보고에 남깁니다. `ROOTS` 가 비었거나 `DELETE`·`KEEP_DAYS` 를 알아볼 수 없으면 종료 코드 `2`, 읽지 못한 루트나 지우지 못한 폴더가 있으면 종료 코드 `1` 입니다(#735). |
+| `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 10분마다 새 빌드 기록이 있는지 보고, 하루 한 번은 반드시 만듭니다(벽시계 기준, 앞 실행이 아직 돌면 그 회차는 건너뜁니다, #805). 설정은 아래 "IR 보고서" 절에 있습니다. `DAILY_HOUR`(0~23)·`CMD_TIMEOUT_SECS`(외부 명령 시간 상한, 기본 900초)를 검증하고, 빌드 보고서를 올린 날에도 일간 시각 전이면 일간 완료로 기록하지 않습니다. 완료 기록 복사에 실패하면 원본을 남기고, 받은편지함·기록 형식 오류와 시간 초과는 종료 코드 `1` 로 보고합니다. vault `Reports/`는 심볼릭 링크를 따라가지 않고 보고서에서 지워진 파일을 함께 지웁니다(#735). |
+| `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. 이미 도는 상주 데몬은 새 바이너리로 다시 띄우고(`try-restart`), `HOME` 이 계정 홈과 다르면 아무것도 설치하지 않고 멈춥니다. `--uninstall` 은 실행 중인 oneshot 을 멈춘 뒤 바이너리·유닛을 지웁니다(#805). |
 | `systemd/klaw-unit-failure@.service` | `OnFailure=klaw-unit-failure@%n.service` 로 붙어, 실패한 유닛의 결과·최근 저널을 Discord 로 알립니다(#805). 같은 유닛은 30분에 한 번만 알립니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). |
 
 ## 설치
@@ -36,9 +37,10 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려�
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_LOG_CAPTURE`(기본 `1`, `0`이면 실시간 로그 캡처 끔)
 - `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`(owner/repo 형식만 이슈 링크로 씀), `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김, 최대 `50`), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`, `20`~`200`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`·`false`·`off`·`disabled`이면 끔. 해석할 수 없는 값은 경고 후 기본값), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, `15`~`3600`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`). 상태는 `queue-board.json` 에 두고 고칠 때마다 `.bak` 사본을 함께 남깁니다(손상되면 사본으로 복구). `--print` 는 Discord 에 게시하지 않고 한 번만 렌더링하며, 스냅샷을 얻지 못하면 종료 코드 `1` 로 끝납니다.
-- `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
+- `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`/`MEM_FATAL`(남은 %), `PSI_WARN`/`PSI_CRIT`/`PSI_FATAL`, `PSI_GATE_AVAIL_GB`/`PSI_GATE_PCT`, `SWAPIN_WARN`/`SWAPIN_CRIT`(MB/s), `HOLD_MIN`, `NOTIFY_MIN`, `RELIEF`(완화 기능, 기본 `1`), `QUEUE_LOCK`(일시정지 파일 위치)
 - `psi-guard.env`: `PSI_ARGS`(`--freeze "<cgroup>"`, `--stop <unit>`; 감시기가 직접 읽어 따옴표를 지킵니다), `MENTION`, `DCARD_DIR`, `CHANNEL`. 대상이 하나도 없으면 유닛은 `active` 로 뜨지 않고 종료 코드 `2` 로 끝납니다(알림만 원하면 `--allow-no-targets`).
-- `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
+- `janitor.env`: `ROOTS`(쉼표, 필수), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표. `/` 가 든 패턴은 경로와 견주고 `[...]` 안의 쉼표는 목록 구분자가 아님), `DELETE`(`1`/`0`/`true`/`false`)
+- `ir-report.env`: `INBOX`, `REPORT_REPO`, `REPORT_BRANCH`, `SSH_KEY`, `VAULT`, `CODE_DIR`, `KLAW_TOOLS`, `QUEUE_HIST`, `DAILY_HOUR`(0~23, 기본 `7`), `CMD_TIMEOUT_SECS`(기본 `900`), `GIT_NAME`/`GIT_EMAIL`
 
 로그인하지 않아도 부팅 때 사용자 유닛이 뜨려면 그 계정의 linger 가 켜져 있어야 합니다(`loginctl show-user <계정> -p Linger`). 꺼져 있으면 관리자가 한 번 `loginctl enable-linger` 를 합니다.
 
@@ -157,8 +159,8 @@ corpus-build(runner) ── 지표 파일 ──▶ INBOX ──▶ klaw-ir-repo
 ```
 
 - runner 는 숫자만 든 파일을 INBOX 에 쓰고 끝납니다. 보고서 레포의 배포 키는 runner 에 두지 않습니다.
-- 타이머가 10분마다 봅니다. 새 파일이 있거나, 그날 보고서를 아직 만들지 않았고 아침 7시가 지났으면 만듭니다.
-- 올리지 못하면 파일을 INBOX 에 그대로 두고 한 시간 뒤 다시 합니다. 그동안 유닛이 실패로 남아 `klaw-status` 요약에 나옵니다. 이유는 상태 폴더의 `status.json`에 있습니다.
+- 타이머가 10분마다 봅니다. 새 파일이 있거나, 그날 일간 보고서를 아직 만들지 않았고 `DAILY_HOUR`(기본 아침 7시)가 지났으면 만듭니다. 일간 시각 전에 새 빌드 기록으로 올린 보고서는 `posted` 로만 적고 `daily`(그날 일간 완료)로 적지 않습니다(#735).
+- 올리지 못하면 파일을 INBOX 에 그대로 두고 한 시간 뒤 다시 합니다. 그동안 유닛이 실패로 남아 `klaw-status` 요약에 나옵니다. 이유는 상태 폴더의 `status.json`에 있습니다. 받은편지함을 읽지 못했거나 `INBOX`·`REPORT_REPO`·`VAULT` 가 모두 비어 있으면 성공으로 끝나지 않습니다(#735).
 - 민감 정보 훅과 같은 패턴으로 검사하고, 하나라도 걸리면 올리지 않습니다.
 - 손으로 돌린 전체 빌드는 이렇게 넘깁니다: `python3 scripts/ir_metrics.py pack <출력> --commit <40자 해시> --snap <스냅샷> --to <INBOX>`
 

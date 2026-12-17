@@ -3,6 +3,8 @@ Description=klaw: 디스크·메모리·swap 경고 (수준이 바뀔 때만 Dis
 OnFailure=klaw-unit-failure@%n.service
 
 [Service]
+# 종료 코드 1: 디스크 측정·실패 유닛 조회를 하지 못했거나 상태 파일을 쓰지 못함(알림 실패 포함).
+# 종료 코드 2: 설정 오류(status.env 의 숫자·RELIEF 값), 겹쳐 돌아 물러난 경우는 0(#735).
 Type=oneshot
 # klaw-queue·systemctl·df 를 맨 이름으로 부른다. 사용자 매니저 기본 PATH 에는 ~/.local/bin 이
 # 없어 빌드 줄이 조용히 '?' 가 된다 (#805).
