@@ -8,8 +8,10 @@ import KLaw.Rules
 원문에서 사라지므로 빌드가 실패한다.
 
 이 검사는 커널 증명이 아니라 컴파일 시점의 실행 검사(`#guard`)다. 무엇을 잡고 무엇을 못 잡는지:
-* 잡는다: 비율, 기준(재적/출석/선거권자/투표자), 요건 종류(출석/찬성)를 잘못 옮긴 경우.
-* 못 잡는다: 규칙을 엉뚱한 조문에 붙인 경우, 원문 자체가 틀린 경우, 해석의 선택 문제.
+* 잡는다: 비율, 기준(재적/출석/선거권자/투표자), 요건 종류(출석/찬성)를 잘못 옮긴 경우,
+  한 항에 대상별 정족수가 여럿 있을 때(`phrasesInSentence`) 정족수를 맞바꾼 경우.
+* 못 잡는다: 규칙을 엉뚱한 조문에 붙인 경우, 원문 자체가 틀린 경우, 해석의 선택 문제,
+  `VoteRule` 이 다루지 않는 발의 요건(제63조 제2항·제65조 제2항의 발의 정족수 등)의 누락.
 -/
 
 namespace KLaw
@@ -38,8 +40,12 @@ def VoteRule.ko (r : VoteRule) : String :=
   | none => r.approve.koApprove
   | some a => s!"{a.koAttend}과 {r.approve.koApprove}"
 
-/-- 띄어쓰기 무시. -/
-def squash (s : String) : List Char := s.toList.filter (· != ' ')
+/-- 공백 문자 판정(일반 공백, 탭, 줄바꿈, 캐리지 리턴, 전각 공백). -/
+def isBlank (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u3000'
+
+/-- 공백·줄바꿈 무시. -/
+def squash (s : String) : List Char := s.toList.filter (!isBlank ·)
 
 def isInfix : List Char → List Char → Bool
   | [], _ => true
@@ -53,6 +59,20 @@ def phrasesIn (r : VoteRule) (a : Text.Article) : Bool :=
   (match r.attend with
    | none => true
    | some a0 => isInfix (squash a0.koAttend) q)
+
+/-- 원문을 마침표(`.`) 기준 문장으로 나누고, `subjectCue` 를 포함한 문장 안에
+역번역 요건 문구가 모두 들어 있는지 확인한다. 한 항 안에 대상별 정족수가 여럿 적힌 조문
+(예: 헌법 제65조 제2항 본문·단서)에서 정족수 맞바꿈을 잡는다. -/
+def phrasesInSentence (subjectCue : String) (r : VoteRule) (a : Text.Article) : Bool :=
+  let cue := squash subjectCue
+  let approve := squash r.approve.koApprove
+  let attend? := r.attend.map (fun q => squash q.koAttend)
+  (a.quote.splitOn ".").any fun sent =>
+    let s := squash sent
+    isInfix cue s && isInfix approve s &&
+    (match attend? with
+     | none => true
+     | some att => isInfix att s)
 
 open Text
 
@@ -68,11 +88,19 @@ open Text
 #guard phrasesIn (amendVote .replacesAll) c130_1
 #guard phrasesIn (impeach .replacesAll .byOffice .other) c65_2
 #guard phrasesIn (impeach .replacesAll .byOffice .president) c65_2
+-- 제65조 제2항 본문(일반)과 단서(대통령)의 대상-정족수 짝 확인
+#guard phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .other) c65_2
+#guard phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .president) c65_2
 
 -- 일부러 틀린 형식화는 걸러진다 (검사가 실제로 무언가를 잡는지 확인하는 음성 대조군)
 #guard !phrasesIn ⟨none, ⟨Frac.majority, .enrolled⟩⟩ c64_3          -- 제명을 과반수로 잘못 옮김
 #guard !phrasesIn ⟨none, ⟨Frac.twoThirds, .present⟩⟩ c130_1         -- 재적을 출석으로 잘못 옮김
 #guard !phrasesIn ⟨some (maj .enrolled), maj .voters⟩ c130_2        -- 국민투표 출석 기준을 재적으로
+-- 탄핵 정족수 맞바꿈 음성 대조군: 본문·단서의 대상과 정족수를 뒤바꾸면 걸러진다
+#guard !phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .other) c65_2
+#guard !phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .president) c65_2
+-- 공백 정규화 확인: 탭·줄바꿈·전각 공백도 무시한다
+#guard squash "재적의원\t과반수의\n찬성\r\u3000" == squash "재적의원 과반수의 찬성"
 
 /-- info: "재적의원 과반수의 출석과 출석의원 과반수의 찬성" -/
 #guard_msgs in #eval general.ko

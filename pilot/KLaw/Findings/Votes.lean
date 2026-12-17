@@ -25,19 +25,21 @@ theorem tie_already_fails (e p yes : Nat) (h : 2 * yes ≤ p) :
 이 모호성은 실재하지만 무해하다는 것이 증명된다. (재적이 0 인 국회는 제외: 그때는 "3분의 2 이상" 이 0표로 채워진다.) -/
 theorem attend_harmless (approve : Req)
     (hA : approve = maj .enrolled ∨ approve = twoThirdsOf .enrolled)
-    (e p y : Nat) (hy : y ≤ p) (_hp : p ≤ e) (he : 0 < e) :
+    (e p y : Nat) (hy : y ≤ p) (hp : p ≤ e) (he : 0 < e) :
     (special .replacesAll approve).passes ⟨e, p, y, 0⟩ =
     (special .approveOnly approve).passes ⟨e, p, y, 0⟩ := by
   rcases hA with rfl | rfl
-  · simp [special, VoteRule.passes, VoteRule.attendOk, VoteRule.approveOk, Req.count, Tally.base,
-      Frac.meets, maj, Frac.majority]
+  · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
+      VoteRule.approveOk, Req.count, Tally.base, Frac.meets, maj, Frac.majority, hy, hp]
     omega
   · have key : 2 * e ≤ y * 3 → e < p * 2 := by intro; omega
     by_cases h : 2 * e ≤ y * 3
-    · simp [special, VoteRule.passes, VoteRule.attendOk, VoteRule.approveOk, Req.count, Tally.base,
-        Frac.meets, maj, twoThirdsOf, Frac.majority, Frac.twoThirds, h, key h]
-    · simp [special, VoteRule.passes, VoteRule.attendOk, VoteRule.approveOk, Req.count, Tally.base,
-        Frac.meets, maj, twoThirdsOf, Frac.majority, Frac.twoThirds, h]
+    · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
+        VoteRule.approveOk, Req.count, Tally.base, Frac.meets, maj, twoThirdsOf,
+        Frac.majority, Frac.twoThirds, hy, hp, h, key h]
+    · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
+        VoteRule.approveOk, Req.count, Tally.base, Frac.meets, maj, twoThirdsOf,
+        Frac.majority, Frac.twoThirds, hy, hp, h]
 
 /-! ## 발견 3. 권한대행 탄핵 정족수의 모호성은 실재하며, 갈리는 구간은 정확히 찬성 151~199표다
 
