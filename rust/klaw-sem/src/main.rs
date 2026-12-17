@@ -465,6 +465,19 @@ fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
     Ok(d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string())
 }
 
+/// 이번에 만들지 않은 산출물의 옛 파일을 지운다(소비자가 낡은 결과를 읽지 않게, #760).
+fn clear_stale_outputs(o: &Opts, keys: &[&str]) -> usize {
+    let mut n = 0;
+    for k in keys {
+        if let Some(p) = o.get(*k) {
+            if std::fs::remove_file(p).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// 다음 실행에서 다시 분석할 법령 판정에 쓰는 옵션 서명 글
 fn opt_sig_text(sig: &str) -> String {
     format!("|opt:{sig}")
@@ -811,11 +824,7 @@ fn cmd_run(o: Opts) {
             .unwrap_or_else(|e| die(&e));
         pen = json!({"rows": n, "stats": st});
     } else if !errors.is_empty() {
-        for k in ["penalty", "penalty-stats"] {
-            if let Some(p) = o.get(k) {
-                let _ = std::fs::remove_file(p);
-            }
-        }
+        clear_stale_outputs(&o, &["penalty", "penalty-stats"]);
     }
     let report = json!({"laws": n_laws, "cached": cached_n, "errors": errors.len(), "typing": n_typing, "junyong_moved": n_moved,
                         "units": rep["units"], "parsed": rep["parsed"], "penalty": pen, "sem_seconds": (t_sem * 1000.0).round() / 1000.0});

@@ -212,6 +212,42 @@ fn issue_760_version_from_dir_separates_absence_from_read_error() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #760: 법령 오류로 penalty 단계를 건너뛸 때 옛 산출물만 지우는 부분(실행 파일 없이도 검증).
+#[test]
+fn issue_760_clear_stale_outputs_removes_only_given_paths() {
+    let d = tmp_dir("stale_unit");
+    let pen = d.join("penalty.jsonl");
+    let stats = d.join("penalty-stats.json");
+    let keep = d.join("report.json");
+    for p in [&pen, &stats, &keep] {
+        std::fs::write(p, "{}").unwrap();
+    }
+    let o = opts(
+        &args(&[
+            "--laws",
+            "a",
+            "--out",
+            "o",
+            "--version",
+            "v",
+            "--penalty",
+            &pen.to_string_lossy(),
+            "--penalty-stats",
+            &stats.to_string_lossy(),
+            "--report",
+            &keep.to_string_lossy(),
+        ]),
+        run_spec(),
+    )
+    .unwrap();
+    assert_eq!(clear_stale_outputs(&o, &["penalty", "penalty-stats"]), 2);
+    assert!(!pen.exists());
+    assert!(!stats.exists());
+    assert!(keep.exists(), "이번 단계가 만든 산출물은 건드리면 안 됨");
+    assert_eq!(clear_stale_outputs(&o, &["penalty", "penalty-stats"]), 0, "없는 파일은 세지 않음");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn test_opts_ord_deleg_only_flag() {
     let o = opts(&args(&["--laws", "a.jsonl", "--out", "out_dir", "--ord-deleg-only", "--jobs", "4"]), run_spec()).unwrap();
