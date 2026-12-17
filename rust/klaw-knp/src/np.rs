@@ -404,8 +404,12 @@ pub fn units_from_body(kiwi: &Kiwi, body: &str, refs: &[String], pfx: &str) -> R
 }
 
 /// kiwi 토큰이 본문을 덮는지 본다. 겹침은 Z_CODA 처럼 받침을 가른 토큰이 같은 자리를 다시 쓰는
-/// 경우가 있어 허용하되, 시작 위치가 뒤로 가면(순서가 깨지면) 오류다. 본문의 공백 아닌 글자가
-/// 어떤 토큰에도 덮이지 않으면 오류다(빠진 토큰이 조용히 단위 열에서 사라지는 경로, #815).
+/// 경우가 있어 허용하되, 시작 위치가 뒤로 가면(순서가 깨지면) 오류다. 본문의 글자 가운데 단위가
+/// 반드시 담아야 하는 글자가 어떤 토큰에도 덮이지 않으면 오류다(빠진 토큰이 조용히 단위 열에서
+/// 사라지는 경로, #815).
+///
+/// 덮임을 요구하는 글자는 단위 표기 대조가 보는 글자와 같다(글자·숫자, `·`·`ㆍ`). 공백과 기호는
+/// 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
 fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Result<(), String> {
     let cs: Vec<char> = body.chars().collect();
     let blen = cs.len();
@@ -428,7 +432,8 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
             *c = true;
         }
     }
-    if let Some(i) = (0..blen).find(|&i| !covered[i] && !is_space(cs[i])) {
+    let must_carry = |c: char| !is_space(c) && (c.is_alphanumeric() || c == '·' || c == 'ㆍ');
+    if let Some(i) = (0..blen).find(|&i| !covered[i] && must_carry(cs[i])) {
         return Err(format!("kiwi 토큰이 본문 {i}번째 글자({:?})를 덮지 않습니다", cs[i]));
     }
     Ok(())
@@ -1106,8 +1111,13 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
             None => return false,
         }
     };
-    if n_refs == 0 && units.iter().any(|(_, s)| s.chars().any(|c| ('\u{1}'..='\u{7}').contains(&c))) {
-        return false;
+    // 인용이 없으면 제어 문자는 본문에 원래 있던 글자일 수 없다. 그런 글자가 든 단위는 이 층이 만들
+    // 수 없으므로 거부한다(본문에 같은 글자가 있으면 본문 표기의 일부라 받아들인다).
+    if n_refs == 0 {
+        let in_body: Vec<char> = body.chars().filter(|c| ('\u{1}'..='\u{7}').contains(c)).collect();
+        if units.iter().any(|(_, s)| s.chars().any(|c| ('\u{1}'..='\u{7}').contains(&c) && !in_body.contains(&c))) {
+            return false;
+        }
     }
     let keep = |c: char| !is_space(c) && (c.is_alphanumeric() || c == '·' || c == 'ㆍ');
     let cs: Vec<char> = body.chars().collect();
