@@ -1346,6 +1346,15 @@ mod tests {
         for s in ["공무원", "시장", "군수", "위원회", "기관의 장", "지방자치단체 직원"] {
             assert_eq!(local_addr(s), "official", "행정 내부 주어: {s}");
         }
+        // 기관 이름 안에 민간 표지 낱말(`기업`·`회사`·`업체`)이 들어 있어도 행정 내부 주어는 official 이다.
+        for s in [
+            "중소기업청장",
+            "중소벤처기업부장관",
+            "기업도시지원센터",
+            "한국토지주택공사",
+        ] {
+            assert_eq!(local_addr(s), "official", "민간 표지 낱말이 기관 이름 안에 있는 주어: {s}");
+        }
         assert_eq!(local_addr("주민"), "resident");
         assert_eq!(local_addr("신청인"), "benef");
 
