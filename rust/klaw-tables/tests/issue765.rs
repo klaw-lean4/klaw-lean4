@@ -758,3 +758,40 @@ fn probe_formula_and_range_still_work() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[1], "100000000", "krw 결과: {lines:?}");
 }
+
+#[test]
+fn compact_all_checks_context_skeleton_schema_and_wrapper_err() {
+    let d = Dir::new("compact765");
+    // 1. compact 빠른 경로(`all`)에서도 래퍼 `err` 가 붙은 문맥 골격 줄을 유효 법령으로 통과시키면 안 된다.
+    let err_ctx = d.write(
+        "err_ctx.jsonl",
+        "{\"file\":\"ctx.xml\",\"law\":{\"id\":\"1\",\"name\":\"문맥법\",\"kind\":\"법률\",\"context\":true,\"articles\":[]},\"err\":\"부분 실패\"}\n",
+    );
+    let o = cmd(&["all", "--laws", &err_ctx, "--out", &d.s("out1"), "--no-lean"]);
+    assert_no_panic(&o, "all wrapper err + context");
+    assert_eq!(o.status.code(), Some(0), "stderr={}", err(&o));
+    let e = err(&o);
+    assert!(
+        e.contains("ctx.xml") && e.contains("부분 실패"),
+        "문맥 골격 래퍼의 err 가 경고로 남지 않음: {e}"
+    );
+    let s = summary(&o);
+    assert_eq!(s["run"]["input"]["err"], 1, "summary: {s}");
+    assert_eq!(s["run"]["input"]["laws"], 0, "summary: {s}");
+
+    // 2. compact 빠른 경로(`all`)에서도 문맥 골격의 깨진 annexes·articles 를 거부해야 한다.
+    for (what, line) in [
+        (
+            "문맥 골격 깨진 annexes",
+            r#"{"id":"8","name":"시험법","kind":"법률","context":true,"annexes":"x","articles":[]}"#,
+        ),
+        (
+            "문맥 골격 깨진 articles",
+            r#"{"id":"9","name":"시험법","kind":"법률","context":true,"articles":"x"}"#,
+        ),
+    ] {
+        let broken = d.write("broken_ctx.jsonl", &format!("{line}\n"));
+        let o = cmd(&["all", "--laws", &broken, "--out", &d.s("out2"), "--no-lean"]);
+        assert_explicit_error(&o, what);
+    }
+}

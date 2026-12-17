@@ -226,6 +226,27 @@ struct WrappedShape {
     _law: serde::de::IgnoredAny,
 }
 
+fn de_json_array<'de, D>(d: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ArrayVisitor;
+    impl<'de> serde::de::Visitor<'de> for ArrayVisitor {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON 배열")
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+    d.deserialize_seq(ArrayVisitor)
+}
+
 #[derive(Deserialize)]
 pub struct LawHead {
     pub id: Value,
@@ -240,6 +261,11 @@ pub struct LawHead {
     pub context: Flag,
     #[serde(default)]
     pub effective: Value,
+    /// `compact` 빠른 경로에서도 `articles` 누락·비배열과 `annexes` 비배열을 놓치지 않는다 (#765).
+    #[serde(rename = "articles", deserialize_with = "de_json_array")]
+    _articles: (),
+    #[serde(default, rename = "annexes", deserialize_with = "de_json_array")]
+    _annexes: (),
 }
 
 #[derive(Deserialize)]
@@ -377,16 +403,45 @@ impl Law {
             && line_marks_context(line)
             && !has_non_empty_text_field(line)
         {
-            let head_opt = match serde_json::from_str::<LawHead>(line) {
-                Ok(h) => Ok(Some(h)),
-                Err(e) => serde_json::from_str::<WrappedHead>(line)
-                    .map(|w| w.law)
-                    .map_err(|_| e),
-            };
-            let h = match head_opt {
-                Ok(Some(h)) => h,
-                Ok(None) => return Err("래퍼의 law 가 null 인데 err 가 없습니다".to_string()),
-                Err(e) => return Err(format!("법령 JSON 을 읽지 못함: {e}")),
+            let h = match serde_json::from_str::<LawHead>(line) {
+                Ok(h) => h,
+                Err(e_law) => {
+                    let shape = match serde_json::from_str::<WrappedShape>(line) {
+                        Ok(s) => s,
+                        Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
+                    };
+                    if let Some(err) = err_message(&shape.err) {
+                        return Ok(Line::ErrLine {
+                            file: shape.file,
+                            err,
+                        });
+                    }
+                    match serde_json::from_str::<WrappedHead>(line) {
+                        Ok(w) => match w.law {
+                            Some(h) => h,
+                            None => {
+                                return Err(format!(
+                                    "래퍼의 law 가 null 인데 err 가 없습니다{}",
+                                    if shape.file.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" (파일 {})", shape.file)
+                                    }
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            return Err(format!(
+                                "래퍼 law 스키마 위반{}",
+                                if shape.file.is_empty() {
+                                    format!(": {e}")
+                                } else {
+                                    format!(" (파일 {}): {e}", shape.file)
+                                }
+                            ));
+                        }
+                    }
+                }
             };
             if truthy(&h.context) {
                 let l = Law {
