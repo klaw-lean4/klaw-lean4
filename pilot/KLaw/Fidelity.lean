@@ -60,14 +60,42 @@ def phrasesIn (r : VoteRule) (a : Text.Article) : Bool :=
    | none => true
    | some a0 => isInfix (squash a0.koAttend) q)
 
-/-- 원문을 마침표(`.`) 기준 문장으로 나누고, `subjectCue` 를 포함한 문장 안에
+/-- 번호 표기(`제N조`·`제N항`·`제N호`·`제N목`)로 끝나는 조각 뒤의 마침표는 문장 경계가 아니다. -/
+def isNumberMark (frag : String) : Bool :=
+  let isDigitChar (c : Char) : Bool :=
+    c == '0' || c == '1' || c == '2' || c == '3' || c == '4' ||
+    c == '5' || c == '6' || c == '7' || c == '8' || c == '9'
+  match (squash frag).reverse with
+  | c :: rest =>
+    if c == '조' || c == '항' || c == '호' || c == '목' then
+      match rest.dropWhile isDigitChar with
+      | '제' :: _ => true
+      | _ => false
+    else false
+  | [] => false
+
+/-- 마침표를 문장 경계로 본 조각 목록. 번호 표기 뒤의 마침표는 앞 조각에 다시 붙인다. -/
+def sentenceParts (s : String) : List String :=
+  let rec merge : List String → List String
+    | [] => []
+    | [x] => [x]
+    | x :: (y :: ys) =>
+      if isNumberMark x then
+        match merge (y :: ys) with
+        | z :: zs => (x ++ "." ++ z) :: zs
+        | [] => [x]
+      else
+        x :: merge (y :: ys)
+  merge (s.splitOn ".")
+
+/-- 원문을 마침표 기준 문장으로 나누고(`sentenceParts`), `subjectCue` 를 포함한 문장 안에
 역번역 요건 문구가 모두 들어 있는지 확인한다. 한 항 안에 대상별 정족수가 여럿 적힌 조문
 (예: 헌법 제65조 제2항 본문·단서)에서 정족수 맞바꿈을 잡는다. -/
 def phrasesInSentence (subjectCue : String) (r : VoteRule) (a : Text.Article) : Bool :=
   let cue := squash subjectCue
   let approve := squash r.approve.koApprove
   let attend? := r.attend.map (fun q => squash q.koAttend)
-  (a.quote.splitOn ".").any fun sent =>
+  (sentenceParts a.quote).any fun sent =>
     let s := squash sent
     isInfix cue s && isInfix approve s &&
     (match attend? with
@@ -101,6 +129,11 @@ open Text
 #guard !phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .president) c65_2
 -- 공백 정규화 확인: 탭·줄바꿈·전각 공백도 무시한다
 #guard squash "재적의원\t과반수의\n찬성\r\u3000" == squash "재적의원 과반수의 찬성"
+-- 항 번호 뒤 마침표(`제2항.`)는 문장 경계로 자르지 않는다
+#guard phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .president)
+  ⟨"시험", "대통령에 대한 탄핵소추는 국회재적의원 과반수의 발의와 제2항. 국회재적의원 3분의 2 이상의 찬성이 있어야 한다."⟩
+#guard !phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .other)
+  ⟨"시험", "대통령에 대한 탄핵소추는 국회재적의원 과반수의 발의와 제2항. 국회재적의원 3분의 2 이상의 찬성이 있어야 한다."⟩
 
 /-- info: "재적의원 과반수의 출석과 출석의원 과반수의 찬성" -/
 #guard_msgs in #eval general.ko

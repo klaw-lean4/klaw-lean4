@@ -32,6 +32,7 @@ structure Frac where
   strict : Bool
   den_pos : 0 < den := by decide
   num_le_den : num ≤ den := by decide
+  -- `DecidableEq` 는 증명 필드(`den_pos`, `num_le_den`)를 무시하고 `num`·`den`·`strict` 만 비교한다(증명 무시).
   deriving DecidableEq
 
 instance : Repr Frac where
@@ -117,20 +118,14 @@ structure Tally where
   electorate : Nat := 0
   deriving DecidableEq, Repr
 
-/-- 집계가 말이 되는가:
-찬성 ≤ 출석(투표자)이며, 국민투표 선거권자가 주어지면 투표자 ≤ 선거권자, 그 밖에는 출석 ≤ 재적이다. -/
-def Tally.sane (t : Tally) : Bool :=
-  decide (t.yes ≤ t.present) &&
-  if 0 < t.electorate then decide (t.present ≤ t.electorate)
-  else decide (t.present ≤ t.enrolled)
-
 def Basis.isNational : Basis → Bool
   | .electorate | .voters => true
   | .enrolled | .present => false
 
-/-- 규칙이 참조하는 기준에 맞는 집계 정합성:
-항상 `yes ≤ present` 이며, 국민투표 기준(`.electorate`/`.voters`)을 쓰면 `present ≤ electorate`,
-국회 기준(`.enrolled`/`.present`)을 쓰면 `present ≤ enrolled` 를 요구한다. -/
+/-- 집계가 말이 되는가 — 규칙 `r` 이 참조하는 기준으로 판정한다:
+항상 `찬성 ≤ 출석(투표자)` 이며, 국민투표 기준(`.electorate`/`.voters`)을 쓰면 `투표자 ≤ 선거권자`,
+국회 기준(`.enrolled`/`.present`)을 쓰면 `출석 ≤ 재적` 을 요구한다.
+국회 표결에 선거권자 값이 잘못 들어가도 규칙이 쓰지 않는 기준이므로 재적 검사는 그대로 남는다. -/
 def VoteRule.saneFor (r : VoteRule) (t : Tally) : Bool :=
   let usesNat := r.approve.basis.isNational ||
     match r.attend with | some a => a.basis.isNational | none => false
@@ -205,10 +200,12 @@ theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
   · simp [hp]
   · by_cases ha : r.attendOk t <;> simp [hp, ha]
 
--- 경계 검증: 불가능한 집계는 가결되지 않으며, `Tally.sane` 도 국민투표 역전을 걸러 낸다
-#guard !Tally.sane ⟨300, 151, 200, 0⟩
-#guard !Tally.sane ⟨300, 300, 200, 100⟩
-#guard Tally.sane ⟨0, 80, 50, 100⟩
+-- 경계 검증: 불가능한 집계는 가결되지 않으며, 규칙이 쓰는 기준(`saneFor`)으로 정합성을 판정한다
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 151, 200, 0⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨300, 300, 200, 100⟩
+#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨0, 80, 50, 100⟩
+-- 국회 규칙은 선거권자 값이 잘못 들어가도(여기서는 1000) 재적 기준(400 ≤ 300)을 계속 검사한다
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 400, 100, 1000⟩
 #guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).passes ⟨300, 151, 200, 0⟩
 #guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 300, 200, 100⟩
 #guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 100, 60, 0⟩
