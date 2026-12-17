@@ -354,6 +354,9 @@ pub fn propagate(
             }
             o.insert("art".into(), j["src_art"].clone());
             o.insert("para".into(), j["src_para"].clone());
+            // 좌표 정규화는 규범을 만든 뒤에 한다. 여기서 item 을 먼저 지우면 `fold_items` 가
+            // 접힌 줄의 호 번호를 잃는다(#639). 줄의 피준용 좌표는 `fold_items` 가 쓰고,
+            // src 단위로의 정규화는 아래 norm 단계에서 한 번만 한다.
             if src_item != 0 {
                 o.insert("item".into(), Value::from(src_item));
             }
@@ -397,8 +400,27 @@ pub fn propagate(
         for mut n in norms {
             serial += 1;
             let o = n.as_object_mut().ok_or("norm is not a dict")?;
+            // `law_records` 의 `fold_items` 는 접힌 줄마다 피준용 호 번호를 `item` 으로 넣는다.
+            // 준용으로 옮긴 규범은 src 단위가 정본이므로 다시 맞추고, 옮긴 줄의 원래 좌표는 `junyong_from` 에 남긴다 (#639).
+            let row_item = o.get("item").and_then(|v| v.as_i64()).unwrap_or(0);
+            let row_mok = o.get("mok").and_then(|v| v.as_i64()).unwrap_or(0);
+            o.insert("item".into(), Value::from(src_item));
+            if row_mok != 0 {
+                o.insert("mok".into(), Value::from(0));
+            }
+            let mut jf = jf.clone();
+            if row_item != src_item || row_mok != 0 {
+                if let Some(m) = jf.as_object_mut() {
+                    if row_item != src_item {
+                        m.insert("row_item".into(), Value::from(row_item));
+                    }
+                    if row_mok != 0 {
+                        m.insert("row_mok".into(), Value::from(row_mok));
+                    }
+                }
+            }
             o.insert("idx".into(), Value::from(serial));
-            o.insert("junyong_from".into(), jf.clone());
+            o.insert("junyong_from".into(), jf);
             let g = |k: &str| klaw_rec::text::py_str(o.get(k).unwrap_or(&Value::Null));
             let sk = klaw_rec::shard_of(&format!("{}|{}|{}", g("fam"), g("subj"), g("act")));
             if !files.contains_key(&sk) {
@@ -547,6 +569,74 @@ mod tests {
         assert!(audit_text.contains("가목"), "{audit_text}");
         assert!(!audit_text.contains("나목"), "나목 행이 전파되면 안 된다 (#586): {audit_text}");
         assert!(audit_text.contains("\"dst_mok\": 1"), "감사 기록에 목이 남아야 한다 (#586): {audit_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #639: 조·항 단위 준용(src_item=0)이 호를 `fold_items` 로 접은 조·항을 준용할 때,
+    /// 접힌 줄의 호 좌표가 그대로 전파되어 유령 호가 생기면 안 된다. 원래 좌표는 `junyong_from` 에 남긴다.
+    #[test]
+    fn propagate_normalizes_folded_item_coordinates_to_src_units() {
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_units_norm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        let base = |unit: &str, item: i64, mok: i64, text: &str, ir: Value| {
+            json!({
+                "ok": true, "law": "L2", "art": 5000, "para": 1, "item": item, "mok": mok,
+                "unit": unit, "role": "main", "sent": 1, "readings": 1, "refs": [],
+                "text": text, "ir": [ir]
+            })
+            .to_string()
+        };
+        let para = base(
+            "para",
+            0,
+            0,
+            "위원장은 다음 각 호의 금원을 지급하여야 한다",
+            json!({"mod": "OBL", "subj": "위원장", "obj": "다음 각 호", "verb": "지급하여야 한다", "conds": [], "args": [], "excs": []}),
+        );
+        let item = |no: i64, np: &str| base("item", no, 0, np, json!({"mod": "ITEM", "np": np}));
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!("{{\"version\":\"v\",\"sha\":\"s\"}}\n{}\n{}\n{}\n", para, item(1000, "정착지원금"), item(2000, "특별장려금")),
+        )
+        .unwrap();
+        let src = json!({
+            "id": "L1", "name": "시험법 시행령", "kind": "대통령령", "org": "", "level": 2,
+            "articles": [
+                {"code": 14000, "title": "", "text": "", "deleted": false,
+                 "paras": [{"no": 1, "text": "「시험법」 제5조제1항을 준용한다", "items": [], "deleted": false}]}
+            ]
+        });
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src)].into_iter().collect();
+        let edge = json!({
+            "src": "L1", "src_art": 14000, "src_para": 1, "src_item": 0,
+            "dst": "L2", "dst_art": 5000, "dst_para": 1, "dst_item": 0, "dst_mok": 0,
+            "subs": [["위원장", "시장"]]
+        });
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
+        let moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 3, "본문 1줄 + 접힌 줄 2개가 전파되어야 함");
+        let mut norms: Vec<Value> = vec![];
+        for e in std::fs::read_dir(dir.join("shards")).unwrap() {
+            let p = e.unwrap().path();
+            let body = std::fs::read_to_string(&p).unwrap();
+            for line in body.lines().filter(|l| !l.trim().is_empty()) {
+                norms.push(serde_json::from_str(line).unwrap());
+            }
+        }
+        assert_eq!(norms.len(), 3, "{norms:?}");
+        let zi = |n: &Value, k: &str| n.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        for n in &norms {
+            assert_eq!(zi(n, "art"), 14000);
+            assert_eq!(zi(n, "para"), 1);
+            assert_eq!(zi(n, "item"), 0, "src_item=0 이면 피준용 호 좌표를 물려받으면 안 됨 (#639): {n}");
+            assert_eq!(zi(n, "mok"), 0, "src 에 목 단위가 없으면 목 좌표를 물려받으면 안 됨 (#639): {n}");
+        }
+        let mut row_items: Vec<i64> = norms.iter().map(|n| zi(&n["junyong_from"], "row_item")).collect();
+        row_items.sort_unstable();
+        assert_eq!(row_items, vec![0, 1000, 2000], "옮긴 줄의 원래 호 좌표는 junyong_from 에 남아야 함 (#639): {norms:?}");
+        assert!(norms.iter().any(|n| n["text"].as_str().unwrap_or("").contains("⟨정착지원금⟩")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
