@@ -529,8 +529,8 @@ fn rx() -> &'static Rx {
             r"(?:^|\D)(\d{4})\s*(?:[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})|년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일)(?:\D|$)",
         )
         .unwrap(),
-        jumun_start: Regex::new(r"(?m)(?:[【\[]\s*주\s*문\s*[】\]]|^[ \t]*주\s{2,}문[ \t]*$)").unwrap(),
-        jumun_end: Regex::new(r"(?m)(?:[【\[]\s*이\s*유\s*[】\]]|^[ \t]*이\s{2,}유[ \t]*$)").unwrap(),
+        jumun_start: Regex::new(r"(?m)(?:[【\[]\s*주\s*문\s*[】\]]|^[ \t]*주\s{2,}문[ \t]*$|^[ \t]*주\s*문\s*[:：])").unwrap(),
+        jumun_end: Regex::new(r"(?m)(?:[【\[]\s*이\s*유\s*[】\]]|^[ \t]*이\s{2,}유[ \t]*$|^[ \t]*이\s*유\s*[:：])").unwrap(),
         head: Regex::new(r"(?m)^[ \t]*(?:\[\d{1,2}\]|(?:[가-하]|\d{1,2})\.(?:[ \t]+|$))[ \t]*").unwrap(),
         old_ver: Regex::new(concat!(
             r"(?:^|[^가-힣])(?:",
@@ -794,14 +794,73 @@ fn level_of(kind: &str, name: &str) -> i64 {
     }
 }
 
+fn is_hidden_span(n: Node) -> bool {
+    if !n.is_element() || !n.tag_name().name().eq_ignore_ascii_case("span") {
+        return false;
+    }
+    n.attribute("style").is_some_and(|st| {
+        let compact: String = st
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        compact.contains("display:none")
+    })
+}
+
+fn collect_elem_text(n: Node, out: &mut String) {
+    for ch in n.children() {
+        if ch.is_text() {
+            if let Some(t) = ch.text() {
+                out.push_str(t);
+            }
+        } else if ch.is_element() {
+            if is_hidden_span(ch) {
+                out.push(' ');
+                continue;
+            }
+            let tag = ch.tag_name().name();
+            if tag.eq_ignore_ascii_case("br") {
+                out.push('\n');
+            } else if tag.eq_ignore_ascii_case("p")
+                || tag.eq_ignore_ascii_case("div")
+                || tag.eq_ignore_ascii_case("li")
+                || tag.eq_ignore_ascii_case("tr")
+            {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                collect_elem_text(ch, out);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                let before = out.len();
+                collect_elem_text(ch, out);
+                if out.len() > before && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+}
+
+fn elem_text(n: Node) -> String {
+    let mut out = String::new();
+    collect_elem_text(n, &mut out);
+    out
+}
+
 fn tag_text_joined(root: Node, tag: &str) -> String {
     let mut parts = Vec::new();
     for n in root.descendants() {
         if n.is_element() && n.tag_name().name() == tag {
-            if let Some(t) = n.text() {
-                if !t.trim().is_empty() {
-                    parts.push(t);
-                }
+            let t = elem_text(n);
+            if !t.trim().is_empty() {
+                parts.push(t);
             }
         }
     }
@@ -811,11 +870,10 @@ fn tag_text_joined(root: Node, tag: &str) -> String {
 fn first_tag_text(root: Node, tag: &str) -> String {
     for n in root.descendants() {
         if n.is_element() && n.tag_name().name() == tag {
-            if let Some(t) = n.text() {
-                let s = t.trim();
-                if !s.is_empty() {
-                    return s.to_string();
-                }
+            let t = elem_text(n);
+            let s = t.trim();
+            if !s.is_empty() {
+                return s.to_string();
             }
         }
     }
@@ -825,7 +883,7 @@ fn first_tag_text(root: Node, tag: &str) -> String {
 fn child_text(parent: Node, tag: &str) -> String {
     for ch in parent.children() {
         if ch.is_element() && ch.tag_name().name() == tag {
-            return ch.text().map(strip).unwrap_or("").to_string();
+            return strip(&elem_text(ch)).to_string();
         }
     }
     String::new()
@@ -916,6 +974,7 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
         fam: None,
         ratified: None,
         doc_stats: None,
+        alias_text: None,
     }
 }
 
@@ -1159,6 +1218,9 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     law.case_atom = Some(format!("사안: {kname} {no} ({did})"));
     law.fams = Some(fams);
     law.doc_stats = Some(st);
+    if refs.contains("이하") {
+        law.alias_text = Some(refs);
+    }
     Some(law)
 }
 
@@ -2782,5 +2844,60 @@ mod tests {
         assert!(r.is_match("구규칙에 따라"));
         assert!(!r.is_match("구조물 안전 기준"));
         assert!(!r.is_match("자치구 조례 제3조"));
+    }
+
+    #[test]
+    fn test_kdocs_child_tags_expc_alias_and_jumun_boundaries_580() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_580_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) 판례 <판결요지> 내부 <br/> 및 <span> 뒤 텍스트가 소실되면 안 됨
+        let prec_p = dir.join("prec_child.xml");
+        std::fs::write(
+            &prec_p,
+            "<PrecService><판례정보일련번호>5801</판례정보일련번호><사건번호>2025다5801</사건번호><선고일자>20250101</선고일자><판결요지>「건축법」 제11조제1항에 따라 허가를 받아야 한다.<br/>「건축법」 제14조제2항에 따라 신고하여야 한다.<span>「건축법」 제15조를 적용한다.</span></판결요지><판례내용>주문: 상고를 기각한다.\n이유: 상고이유를 본다.</판례내용></PrecService>",
+        )
+        .unwrap();
+        let prec = parse_doc_xml(prec_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        let joined: String = prec
+            .articles
+            .iter()
+            .flat_map(|a| a.paras.iter().map(|p| p.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("제11조제1항"), "앞부분 누락: {joined}");
+        assert!(joined.contains("제14조제2항"), "<br/> 뒤 텍스트 소실 (#580): {joined}");
+        assert!(joined.contains("제15조"), "<span> 안 텍스트 소실 (#580): {joined}");
+        assert!(joined.contains("상고를 기각한다"), "주문:/이유: 구간 추출 실패 (#580): {joined}");
+
+        // 2) 【주문】만 있고 【이유】가 없으면 전문 본문 유입을 막기 위해 noOrder 제한을 유지
+        let no_reason_p = dir.join("prec_no_reason.xml");
+        std::fs::write(
+            &no_reason_p,
+            "<PrecService><판례정보일련번호>5802</판례정보일련번호><사건번호>2025다5802</사건번호><선고일자>20250101</선고일자><판례내용>【주문】\n상고를 기각한다.\n당사자 사실관계 본문</판례내용></PrecService>",
+        )
+        .unwrap();
+        let no_reason = parse_doc_xml(no_reason_p.to_str().unwrap(), "prec").unwrap().unwrap();
+        assert_eq!(no_reason.doc_stats.as_ref().and_then(|s| s.get("noOrder")).copied(), Some(1));
+        assert!(no_reason.articles.is_empty());
+
+        // 3) 해석례 <질의요지>의 약칭 정의가 alias_text로 전달되고 <회답>의 <span> 내부 텍스트도 보존
+        let expc_p = dir.join("expc_alias.xml");
+        std::fs::write(
+            &expc_p,
+            "<ExpcService><법령해석례일련번호>5803</법령해석례일련번호><안건번호>25-0001</안건번호><해석일자>20250201</해석일자><질의요지>「건축법」(이하 “기준법”이라 한다) 제11조와 관련하여 문의한다.</질의요지><회답>기준법 제14조에 따라 신고하여야 한다.<span>기준법 제15조를 따른다.</span></회답></ExpcService>",
+        )
+        .unwrap();
+        let expc = parse_doc_xml(expc_p.to_str().unwrap(), "expc").unwrap().unwrap();
+        assert!(
+            expc.alias_text.as_deref().is_some_and(|t| t.contains("기준법")),
+            "질의요지 약칭이 alias_text로 전달되어야 함 (#580): {:?}",
+            expc.alias_text
+        );
+        let ans = &expc.articles[0].paras[0].text;
+        assert!(ans.contains("제14조") && ans.contains("제15조"), "<span> 내부 텍스트 소실: {ans}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -379,6 +379,8 @@ fn deleg_level(k: &str) -> Option<i128> {
     match k {
         "대통령령" => Some(2),
         "총리령" | "부령" => Some(3),
+        "고시" | "훈령" | "예규" | "지침" => Some(4),
+        "조례" => Some(5),
         _ => None,
     }
 }
@@ -959,6 +961,37 @@ mod tests {
         // 상호 특칙이면 임의로 한쪽을 특칙으로 고르지 않는다.
         a.refs.push("제6조".into());
         assert_eq!(resolved_detail(&a, &b), None);
+    }
+
+    #[test]
+    fn deleg_level_resolves_admin_rules_and_ordinance_579() {
+        for (tag, lv) in [
+            ("위임:고시", 4i128),
+            ("위임:훈령", 4),
+            ("위임:예규", 4),
+            ("위임:지침", 4),
+            ("위임:조례", 5),
+        ] {
+            let mut upper = mk_norm("OBL", &[], &[]);
+            upper.law = "\"L1\"".into();
+            upper.law_name = "환경시험법".into();
+            upper.level = 1;
+            upper.fam = "환경시험법".into();
+            upper.art = 5000;
+            upper.deleg = vec![tag.into()];
+
+            let mut lower = mk_norm("PROH", &[], &[]);
+            lower.law = "\"A1\"".into();
+            lower.law_name = "환경시험법 세부기준 고시".into();
+            lower.level = lv;
+            lower.fam = "환경시험법".into();
+            lower.art = 3000;
+            lower.art_refs = vec!["법 제5조".into()];
+            lower.refs = vec!["법 제5조".into()];
+
+            let r = resolved_detail(&upper, &lower).expect("상위법 위임에 따른 하위법령/행정규칙 해소");
+            assert!(matches!(r.kind, ResolvedKind::Deleg { .. }), "tag={tag}");
+        }
     }
 
     #[test]

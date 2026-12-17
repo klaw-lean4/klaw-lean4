@@ -41,7 +41,7 @@ def Case.fits (rd : Reading) (c : Case) : Bool := c.predict rd == c.recorded
 def consistent : List Reading := allReadings.filter (fun rd => cases.all (·.fits rd))
 
 /-- **기록이 해석을 골라 준다.** 12가지 해석 가운데 다섯 표결 기록과 모두 맞는 것은 정확히 둘이다:
-권한대행은 본래 신분으로(`byOffice`), 불성립은 "투표자 수가 필요한 찬성 수에 못 미칠 때"(`needVoid`).
+권한대행은 본래 신분으로(`byOffice`), 불성립은 "출석 요건을 못 채우거나 투표자 수가 필요한 찬성 수에 못 미칠 때"(`needVoid`).
 제49조 출석 요건이 특별 규정에도 남는지(`special`)는 기록으로 가려지지 않는다. -/
 theorem records_pick_readings :
     consistent = [⟨.replacesAll, .byOffice, .needVoid⟩, ⟨.approveOnly, .byOffice, .needVoid⟩] := by
