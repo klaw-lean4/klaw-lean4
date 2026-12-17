@@ -223,8 +223,15 @@ fn validate_base_url(raw: &str) -> Result<String> {
     match parsed.scheme() {
         "https" => {}
         "http" => {
-            let host = parsed.host_str().unwrap_or("");
-            if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+            // `host_str` 는 IPv6 를 `[::1]` 로 돌려주므로 문자열 대조로는 루프백을 놓친다.
+            // 파싱된 호스트로 판정해 127.0.0.0/8·::1·localhost 만 허용한다 (#814).
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if !loopback {
                 return Err(anyhow!(
                     "--base-url http:// would send the API key in clear text; use https (http is allowed only for loopback test servers)"
                 ));
@@ -537,6 +544,11 @@ mod tests {
         assert!(validate_base_url("https://user:pw@example.test/DRF").is_err());
         assert!(validate_base_url("http://example.test/DRF").is_err());
         assert!(validate_base_url("http://127.0.0.1:8080/DRF").is_ok());
+        assert!(validate_base_url("http://127.0.0.2:8080/DRF").is_ok());
+        assert!(validate_base_url("http://[::1]:8080/DRF").is_ok());
+        assert!(validate_base_url("http://localhost:8080/DRF").is_ok());
+        assert!(validate_base_url("http://[2001:db8::1]/DRF").is_err());
+        assert!(validate_base_url("http://192.168.0.1/DRF").is_err());
         assert!(validate_base_url("ftp://example.test/DRF").is_err());
         assert!(validate_base_url("not a url").is_err());
     }

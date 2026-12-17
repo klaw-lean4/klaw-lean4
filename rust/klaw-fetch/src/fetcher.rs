@@ -6,8 +6,8 @@ use crate::fsutil::{atomic_write, hardlink_or_copy, safe_body_path};
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
-    is_safe_serial, parse_list_page_checked, redact_list_xml_bytes, redact_oc, validate_body_xml,
-    validate_body_xml_with_date_policy, validate_xml, CatalogItem, XmlVerdict,
+    body_has_date_tag, is_safe_serial, parse_list_page_checked, redact_list_xml_bytes, redact_oc,
+    validate_body_xml, validate_body_xml_with_date_policy, validate_xml, CatalogItem, XmlVerdict,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
@@ -277,6 +277,83 @@ fn load_prev_eff_map(reuse_dir: &Path) -> Result<HashMap<String, String>> {
     Ok(map)
 }
 
+/// 이전 실행이 남긴 `manifest.jsonl` 의 `serial -> (eff, sha256)`. 파일이 없으면 `None`
+/// (대조할 기록이 없음), 있는데 깨졌으면 오류로 멈춘다 (#814).
+fn load_manifest_sha_map(dir: &Path) -> Result<Option<HashMap<String, (String, String)>>> {
+    let path = dir.join("manifest.jsonl");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    for (idx, line) in read_jsonl(&path)?.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: serde_json::Value = serde_json::from_str(line).with_context(|| {
+            format!(
+                "{} line {} is not a manifest record",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        let serial = rec.get("serial").and_then(|v| v.as_str()).unwrap_or("");
+        let eff = rec.get("eff").and_then(|v| v.as_str()).unwrap_or("");
+        let sha = rec.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+        if serial.is_empty() || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!(
+                "{} line {} has an empty serial or malformed sha256",
+                path.display(),
+                idx + 1
+            ));
+        }
+        let entry = (eff.to_string(), sha.to_ascii_lowercase());
+        if let Some(prev) = map.insert(serial.to_string(), entry.clone()) {
+            if prev != entry {
+                return Err(anyhow!(
+                    "{} has duplicate serial '{}' with different eff/sha256",
+                    path.display(),
+                    serial
+                ));
+            }
+        }
+    }
+    Ok(Some(map))
+}
+
+/// 본문 날짜 태그가 없는 타깃은 `eff` 가 같아도 본문 파일만 다른 판본으로 바뀌면
+/// 카탈로그 대조만으로는 알 수 없다. 이전 manifest 기록이 있으면 해시까지 대조하고,
+/// 기록에 없는 serial·해시 불일치는 캐시를 믿지 않는다(다시 받는다) (#814).
+/// 날짜 태그가 있는 타깃과 manifest 가 없는 옛 스냅샷은 기존 판정을 유지한다.
+fn manifest_body_ok(
+    manifest: &Option<HashMap<String, (String, String)>>,
+    spec: &TargetSpec,
+    item: &CatalogItem,
+    alt_serial: &str,
+    path: &Path,
+) -> bool {
+    if body_has_date_tag(spec) {
+        return true;
+    }
+    let Some(map) = manifest else {
+        return true;
+    };
+    // 레거시 id 로 기록된 manifest 도 같은 항목으로 본다(eff 맵의 레거시 대조와 동일).
+    let Some((eff, sha)) = map.get(&item.serial).or_else(|| map.get(alt_serial)) else {
+        return false;
+    };
+    if eff != &item.eff {
+        return false;
+    }
+    match std::fs::read(path) {
+        Ok(raw) => {
+            let mut hasher = Sha256::new();
+            hasher.update(&raw);
+            hex::encode(hasher.finalize()) == *sha
+        }
+        Err(_) => false,
+    }
+}
+
 fn is_valid_cached_body_xml(
     path: &Path,
     spec: &TargetSpec,
@@ -343,12 +420,35 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 fn retry_after_secs(resp: &reqwest::Response) -> Option<f64> {
     let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?;
-    raw.to_str()
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+    parse_retry_after(raw.to_str().ok()?, chrono::Utc::now())
+}
+
+/// `Retry-After` 는 초 수(delay-seconds) 또는 HTTP-date 두 형태다(RFC 9110 §10.2.3).
+/// 날짜 형태를 못 읽으면 서버가 알려 준 대기 시간을 버리고 짧은 지수 백오프로
+/// 재시도하게 되므로, 수신 측이 파싱해야 하는 세 날짜 표기를 모두 받는다 (#814).
+fn parse_retry_after(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
+    let raw = raw.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        return Some(secs).filter(|v| v.is_finite() && *v >= 0.0);
+    }
+    let when = parse_http_date(raw)?;
+    let delta = when.signed_duration_since(now).num_milliseconds() as f64 / 1000.0;
+    Some(delta.max(0.0))
+}
+
+fn parse_http_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    // RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT` (2자리 연도는 1970~2069 로 본다)
+    // asctime: `Sun Nov  6 08:49:37 1994`
+    for fmt in ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
 }
 
 /// 본문을 상한까지만 읽는다. 상한을 넘기면 받는 도중에 멈춘다 (#767).
@@ -1085,6 +1185,12 @@ pub async fn run_target(
     } else {
         HashMap::new()
     };
+    // 날짜 태그 없는 타깃의 본문 교체 감지용 이전 manifest 해시 (#814).
+    let prior_snap_manifest = if body_has_date_tag(spec) {
+        None
+    } else {
+        load_manifest_sha_map(&out_dir)?
+    };
 
     let mut items = match spec.mode {
         TargetMode::ListAndBody | TargetMode::ListOnly => {
@@ -1149,6 +1255,12 @@ pub async fn run_target(
         Some(d) => load_prev_eff_map(d)?,
         None => HashMap::new(),
     };
+    let prev_manifest = match prev_target_dir.as_ref() {
+        Some(d) if !body_has_date_tag(spec) && d.join("body").is_dir() => {
+            load_manifest_sha_map(d)?
+        }
+        _ => None,
+    };
 
     let mut to_fetch = Vec::new();
     let mut nts_to_fetch = Vec::new();
@@ -1194,6 +1306,7 @@ pub async fn run_target(
             || it.eff.is_empty()
             || prior_snap_eff_map.get(&it.serial) == Some(&it.eff);
         if !snap_eff_conflict
+            && (!check_meta || manifest_body_ok(&prior_snap_manifest, spec, it, exp_serial, &dst))
             && is_valid_cached_body_xml(
                 &dst,
                 spec,
@@ -1223,7 +1336,8 @@ pub async fn run_target(
             if let Some(pbd) = prev_body_dir.as_ref() {
                 if prev_eff_map.get(&it.serial) == Some(&it.eff) {
                     let psrc = safe_body_path(pbd, &it.serial)?;
-                    if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta, true)
+                    if (!check_meta || manifest_body_ok(&prev_manifest, spec, it, exp_serial, &psrc))
+                        && is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta, true)
                         && hardlink_or_copy(&psrc, &dst).is_ok()
                     {
                         reused_count += 1;
@@ -1233,7 +1347,11 @@ pub async fn run_target(
                 let legacy_id = exp_serial;
                 if legacy_id != it.serial && prev_eff_map.get(legacy_id) == Some(&it.eff) {
                     if let Ok(psrc) = safe_body_path(pbd, legacy_id) {
-                        if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta, true)
+                        if (!check_meta
+                            || manifest_body_ok(&prev_manifest, spec, it, exp_serial, &psrc))
+                            && is_valid_cached_body_xml(
+                                &psrc, spec, it, exp_serial, check_meta, true,
+                            )
                             && hardlink_or_copy(&psrc, &dst).is_ok()
                         {
                             reused_count += 1;
@@ -1832,6 +1950,82 @@ async fn run_nts_batch(
 mod tests {
     use super::*;
     use crate::targets::find_target;
+
+    #[test]
+    fn retry_after_accepts_delay_seconds_and_http_dates() {
+        let now = chrono::DateTime::parse_from_rfc2822("Sun, 06 Nov 1994 08:49:37 GMT")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(parse_retry_after("120", now), Some(120.0));
+        assert_eq!(parse_retry_after("-5", now), None);
+        // IMF-fixdate / RFC 850 / asctime 모두 같은 시각(+90초)으로 읽힌다.
+        for raw in [
+            "Sun, 06 Nov 1994 08:51:07 GMT",
+            "Sunday, 06-Nov-94 08:51:07 GMT",
+            "Sun Nov  6 08:51:07 1994",
+        ] {
+            assert_eq!(parse_retry_after(raw, now), Some(90.0), "{raw}");
+        }
+        // 지난 날짜는 즉시 재시도(0초), 깨진 값은 없음으로 접는다.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:00:00 GMT", now),
+            Some(0.0)
+        );
+        assert_eq!(parse_retry_after("soon", now), None);
+    }
+
+    #[test]
+    fn dateless_body_swap_is_caught_by_manifest_sha() {
+        let spec = find_target("elaw").unwrap();
+        assert!(!body_has_date_tag(spec));
+        let dir = std::env::temp_dir().join(format!("klaw_814_manifest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = dir.join("101.xml");
+        std::fs::write(&body, b"<Law><body>v1</body></Law>").unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"<Law><body>v1</body></Law>");
+        let sha = hex::encode(hasher.finalize());
+        std::fs::write(
+            dir.join("manifest.jsonl"),
+            format!(
+                "{{\"serial\":\"101\",\"eff\":\"20260101\",\"bytes\":25,\"sha256\":\"{sha}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let item = CatalogItem {
+            serial: "101".to_string(),
+            body_id: None,
+            law_id: String::new(),
+            name: "test".to_string(),
+            kind: String::new(),
+            eff: "20260101".to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+        let manifest = load_manifest_sha_map(&dir).unwrap();
+        assert!(manifest_body_ok(&manifest, spec, &item, "101", &body));
+        // eff 는 그대로인데 본문만 다른 판본으로 바뀌면 믿지 않는다.
+        std::fs::write(&body, b"<Law><body>v2</body></Law>").unwrap();
+        assert!(!manifest_body_ok(&manifest, spec, &item, "101", &body));
+        // manifest 에 없는 serial 도 믿지 않고, manifest 자체가 없으면 기존 판정 유지.
+        let mut other = item.clone();
+        other.serial = "102".to_string();
+        assert!(!manifest_body_ok(&manifest, spec, &other, "102", &body));
+        assert!(manifest_body_ok(&None, spec, &item, "101", &body));
+        // 깨진 manifest 는 침묵 통과하지 않는다.
+        std::fs::write(
+            dir.join("manifest.jsonl"),
+            "{\"serial\":\"101\",\"sha256\":\"x\"}\n",
+        )
+        .unwrap();
+        assert!(load_manifest_sha_map(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn builds_urls_with_trimmed_base_url() {

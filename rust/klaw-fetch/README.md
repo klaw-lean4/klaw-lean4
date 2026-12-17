@@ -35,7 +35,8 @@ KLAW_OC=<인증키> rust/target/release/klaw-fetch \
 - `--base-url` (기본 `https://www.law.go.kr/DRF`): API 기본 주소. 쿼리·조각(`?x=1`, `#frag`)·자격 증명이 붙은 주소는 거부하고, `http://` 는 loopback 시험 서버에만 허용합니다(인증키가 평문으로 나가지 않게).
 - `--tier` (`existing` | `core` | `bulk` | `all`, 기본 `all`): 수집 계층 선택
 - `--targets <a,b,...>`: 특정 타깃만 실행 (`--tier` 무시)
-- `--reuse-from <dir>`: 이전 스냅샷에서 무변경 본문 하드링크 재사용
+- `--reuse-from <dir>`: 이전 스냅샷에서 무변경 본문 하드링크 재사용. 본문 날짜 태그가 없는 타깃은 이전 `manifest.jsonl` 의 해시까지 대조해, 시행일이 같아도 본문 파일이 바뀐 경우 다시 받습니다.
+- 목록 XML 은 저장 전에 인증키(`OC`)를 마스킹하며, UTF-8 이 아닌 목록도 바이트 단위로 마스킹합니다. `429` 응답의 `Retry-After` 는 초 수와 HTTP-date 형태를 모두 따릅니다.
 - `--oc-file <path>`: 인증키 파일 경로 (`KLAW_OC`/`LAW_OC` 환경변수도 지원)
 - `--limit <n>`: 타깃별 최대 건수(목록 페이지 수도 비례 제한, `0`=전체)
 - `--list-only`: 본문 타깃도 목록만 수집

@@ -1259,10 +1259,90 @@ fn split_encoded_delimiter_tail(val: &str) -> &str {
     cut.map_or("", |idx| &val[idx..])
 }
 
+fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// UTF-8 경로의 정규식과 같은 범위(쿼리 구분자 뒤 `oc` 키)만 바이트로 마스킹한다.
+fn redact_list_xml_non_utf8(bytes: &[u8]) -> Vec<u8> {
+    const DELIMS: &[u8] = b"&\"'<>#;,)]}>";
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 구분자: `?`·`&`·`&amp;`·인코딩 구분자(`%3f`·`%26` 등)
+        let pre_len = if bytes[i] == b'?' || bytes[i] == b'&' {
+            if eq_ascii_ci(&bytes[i..bytes.len().min(i + 5)], b"&amp;") {
+                5
+            } else {
+                1
+            }
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && matches!(bytes[i + 1], b'2' | b'3')
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            3
+        } else {
+            0
+        };
+        let key_at = i + pre_len;
+        if pre_len > 0
+            && key_at + 2 <= bytes.len()
+            && eq_ascii_ci(&bytes[key_at..key_at + 2], b"oc")
+        {
+            // 구분자: 공백* (`=` | `%3d`) 공백*
+            let mut j = key_at + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let sep_len = if j < bytes.len() && bytes[j] == b'=' {
+                1
+            } else if j + 3 <= bytes.len() && eq_ascii_ci(&bytes[j..j + 3], b"%3d") {
+                3
+            } else {
+                0
+            };
+            if sep_len > 0 {
+                let mut val_at = j + sep_len;
+                while val_at < bytes.len() && bytes[val_at].is_ascii_whitespace() {
+                    val_at += 1;
+                }
+                let mut end = val_at;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !DELIMS.contains(&bytes[end])
+                {
+                    // 인코딩된 구분자(`%26` 등)부터는 값 뒤 파라미터로 남긴다.
+                    if bytes[end] == b'%'
+                        && end + 3 <= bytes.len()
+                        && [b"26", b"23", b"3b", b"22", b"27", b"5d", b"7d", b"3e"]
+                            .iter()
+                            .any(|p| eq_ascii_ci(&bytes[end + 1..end + 3], p.as_slice()))
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end > val_at {
+                    out.extend_from_slice(&bytes[i..val_at]);
+                    out.extend_from_slice(b"***");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 /// 목록 XML 원본 바이트를 디스크에 저장하기 전에 URL 쿼리 안의 `OC` 인증키를 마스킹한다 (#767).
+/// UTF-8 이 아닌 목록(EUC-KR 등)도 바이트 단위로 마스킹해, 인코딩이 다르다는 이유로
+/// `OC=` 값이 원본 그대로 저장되지 않게 한다 (#814). 나머지 바이트는 건드리지 않는다.
 pub fn redact_list_xml_bytes(bytes: &[u8]) -> Vec<u8> {
     let Ok(s) = std::str::from_utf8(bytes) else {
-        return bytes.to_vec();
+        return redact_list_xml_non_utf8(bytes);
     };
     static URL_OC_RX: OnceLock<Regex> = OnceLock::new();
     let rx = URL_OC_RX.get_or_init(|| {
@@ -1755,6 +1835,26 @@ mod tests {
         let cleaned = String::from_utf8(redact_list_xml_bytes(raw_list)).unwrap();
         assert!(!cleaned.contains("raw_list_secret"), "{cleaned}");
         assert!(cleaned.contains("MST=1]]>"), "{cleaned}");
+
+        // 비UTF-8(EUC-KR 흉내) 목록도 OC 값만 가리고 나머지 바이트는 그대로 둔다.
+        let mut euckr: Vec<u8> = Vec::new();
+        euckr.extend_from_slice(
+            b"<?xml version=\"1.0\" encoding=\"EUC-KR\"?><LawSearch><law><name>",
+        );
+        euckr.extend_from_slice(&[0xB9, 0xFD, 0xB7, 0xC9]); // EUC-KR 바이트열
+        euckr.extend_from_slice(
+            b"</name><link>/DRF/lawService.do?OC=euckr_secret&amp;MST=2</link><link2>%3Foc%3Denc_secret%26target=law</link2></law></LawSearch>",
+        );
+        let cleaned = redact_list_xml_bytes(&euckr);
+        let text = String::from_utf8_lossy(&cleaned);
+        assert!(!text.contains("euckr_secret"), "{text}");
+        assert!(!text.contains("enc_secret"), "{text}");
+        assert!(text.contains("MST=2"), "{text}");
+        assert!(text.contains("%26target=law"), "{text}");
+        assert!(
+            cleaned.windows(4).any(|w| w == [0xB9, 0xFD, 0xB7, 0xC9]),
+            "non-UTF-8 bytes outside the OC value must be preserved"
+        );
     }
 
     #[test]
