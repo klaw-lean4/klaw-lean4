@@ -107,6 +107,10 @@ pub fn py_float_repr(f: f64) -> String {
 }
 
 pub fn py_float(f: f64) -> Value {
+    // NaN·무한대는 JSON 숫자가 될 수 없어 패닉 대신 null 로 적는다 (#768).
+    if !f.is_finite() {
+        return Value::Null;
+    }
     Value::Number(serde_json::from_str(&py_float_repr(f)).expect("float"))
 }
 

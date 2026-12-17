@@ -8,7 +8,7 @@
 //! 파이썬과 같게 맞춘 것:
 //! - 읽지 못하거나 판 `(KIWI_VERSION, _KNP_HASH)` 이 다르면 옛 캐시는 없는 것으로 보고, 새 템플릿만으로 새 파일을 씁니다.
 //! - 새 템플릿은 `--knp-templates` 줄 차례로, 옛 캐시와 앞 줄에 없는 열쇠만(`_knp_templates`). 더할 것이 없으면 파일을 건드리지 않습니다.
-//! - 임시 파일 `{path}.{pid}.tmp` 에 쓰고 이름을 바꿉니다.
+//! - 고유 임시 파일에 쓰고 이름을 바꿉니다.
 
 use crate::conv::json_to_pv;
 use crate::pickle::{enc, PV};
@@ -24,6 +24,9 @@ enum K {
     Str(String),
     Int(i64),
     Bool(bool),
+    Float(f64),
+    BigInt(String),
+    Bytes(Vec<u8>),
     None,
     Tuple(Vec<K>),
     Opaque,
@@ -61,14 +64,80 @@ enum S {
 }
 
 fn key_json(k: &K) -> Option<Value> {
+    // 파이썬 dict 동등성: True == 1, 1.0 == 1, -0.0 == 0 (#768).
     Some(match k {
         K::Str(s) => Value::String(s.clone()),
         K::Int(i) => Value::from(*i),
-        K::Bool(b) => Value::Bool(*b),
+        K::Bool(b) => Value::from(*b as i64),
+        K::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
+                Value::from(*f as i64)
+            } else if f.is_finite() {
+                serde_json::Number::from_f64(*f).map(Value::Number)?
+            } else {
+                return None;
+            }
+        }
+        K::BigInt(d) => serde_json::from_str::<Value>(d).ok()?,
+        K::Bytes(b) => Value::String(format!("\u{0}bytes:{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())),
         K::None => Value::Null,
         K::Tuple(t) => Value::Array(t.iter().map(key_json).collect::<Option<_>>()?),
         K::Opaque | K::Fresh | K::Ref(_) => return None,
     })
+}
+
+/// 새 템플릿 JSON 열쇠도 같은 동등성으로 정규화한다.
+fn canon_json_key(v: &Value) -> Value {
+    match v {
+        Value::Bool(b) => Value::from(*b as i64),
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if n.as_i64().is_none() && f.is_finite() && f.fract() == 0.0
+                    && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                    return Value::from(f as i64);
+                }
+            }
+            v.clone()
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canon_json_key).collect()),
+        _ => v.clone(),
+    }
+}
+
+fn long_decimal(b: &[u8]) -> String {
+    if b.is_empty() {
+        return "0".into();
+    }
+    let neg = b[b.len() - 1] & 0x80 != 0;
+    let mut mag: Vec<u8> = b.to_vec();
+    if neg {
+        // 2의 보수 절댓값
+        let mut carry = 1i32;
+        for x in mag.iter_mut() {
+            let v = (!*x) as i32 + carry;
+            *x = (v & 0xff) as u8;
+            carry = v >> 8;
+        }
+    }
+    // 작은 끝 바이트 → 십진 문자열
+    let mut digits: Vec<u8> = vec![0];
+    for &byte in mag.iter().rev() {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            let v = (*d as u32) * 256 + carry;
+            *d = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            digits.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+    }
+    let body: String = digits.iter().rev().map(|d| char::from(b'0' + d)).collect();
+    if neg && body != "0" { format!("-{body}") } else { body }
 }
 
 fn bad(m: &str) -> io::Error {
@@ -120,8 +189,15 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
         buf.clear();
         buf.push(op);
         let mut arg = |n: usize, buf: &mut Vec<u8>| -> io::Result<Vec<u8>> {
-            let mut a = vec![0u8; n];
-            rd.read_exact(&mut a)?;
+            // 길이 접두사를 믿고 선할당하지 않는다 (#768).
+            if n > (1 << 30) {
+                return Err(bad("length too large"));
+            }
+            let mut a = Vec::new();
+            let got = (&mut *rd).take(n as u64).read_to_end(&mut a)?;
+            if got != n {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
             buf.extend_from_slice(&a);
             Ok(a)
         };
@@ -160,14 +236,31 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                 let a = arg(4, &mut buf)?;
                 st.push(S::V(K::Int(i32::from_le_bytes(a.try_into().unwrap()) as i64)));
             }
-            0x8a => {
-                let n = arg(1, &mut buf)?[0] as usize;
-                arg(n, &mut buf)?;
-                st.push(S::V(K::Opaque));
+            0x8a | 0x8b => {
+                let n = if op == 0x8a { arg(1, &mut buf)?[0] as usize }
+                    else { u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) as usize };
+                if n > 4096 {
+                    return Err(bad("bigint too large"));
+                }
+                let a = arg(n, &mut buf)?;
+                let d = long_decimal(&a);
+                match d.parse::<i64>() {
+                    Ok(i) => st.push(S::V(K::Int(i))),
+                    Err(_) => st.push(S::V(K::BigInt(d))),
+                }
             }
             b'G' => {
-                arg(8, &mut buf)?;
-                st.push(S::V(K::Opaque));
+                let a = arg(8, &mut buf)?;
+                st.push(S::V(K::Float(f64::from_be_bytes(a.try_into().unwrap()))));
+            }
+            b'B' | b'C' | 0x8e => {
+                let n = match op {
+                    b'C' => arg(1, &mut buf)?[0] as usize,
+                    b'B' => u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) as usize,
+                    _ => u64::from_le_bytes(arg(8, &mut buf)?.try_into().unwrap()) as usize,
+                };
+                let a = arg(n, &mut buf)?;
+                st.push(S::V(if scan { K::Fresh } else { K::Bytes(a) }));
             }
             b'N' => st.push(S::V(K::None)),
             0x88 => st.push(S::V(K::Bool(true))),
@@ -197,6 +290,14 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                     if std::env::var_os("KLAW_KNP_DEBUG").is_some() {
                         eprintln!("knp-add {}: memo {} of {}, needed {}, keys {}, max stack {}", if scan { "scan" } else { "copy" },
                                   memo.len(), memo_n, needed.len(), keys.len(), maxst);
+                    }
+                    let mut tail = [0u8; 1];
+                    rd.read_exact(&mut tail)?;
+                    if tail[0] != b'.' {
+                        return Err(bad("missing STOP"));
+                    }
+                    if rd.read(&mut tail)? != 0 {
+                        return Err(bad("trailing bytes after STOP"));
                     }
                     if scan {
                         return Ok(Got::Needed(needed));
@@ -229,6 +330,9 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                 } else {
                     pop_mark(&mut st)?
                 };
+                if items.len() % 2 != 0 {
+                    return Err(bad("setitems odd"));
+                }
                 if matches!(st.last(), Some(S::Top)) {
                     let mut it = items.into_iter();
                     while let (Some(k), Some(_)) = (it.next(), it.next()) {
@@ -290,6 +394,9 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                 } else {
                     memo.insert(i, v);
                 }
+                if i >= memo_n {
+                    memo_n = i + 1;
+                }
             }
             b'h' | b'j' => {
                 let i = if op == b'h' { arg(1, &mut buf)?[0] as u32 } else { u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) };
@@ -321,7 +428,7 @@ fn append_new<W: Write>(tpl: &Path, old: &HashSet<String>, out: &mut W) -> io::R
         }
         let r: Value = serde_json::from_str(&ln).map_err(|e| bad(&format!("template json: {e}")))?;
         let key = r.get("key").ok_or_else(|| bad("template key"))?;
-        let ks = serde_json::to_string(key).unwrap();
+        let ks = serde_json::to_string(&canon_json_key(key)).unwrap();
         if old.contains(&ks) || seen.contains(&ks) {
             continue;
         }
@@ -353,10 +460,31 @@ fn append_new<W: Write>(tpl: &Path, old: &HashSet<String>, out: &mut W) -> io::R
 
 /// `knp_cache_add(out, tpl)` 의 Rust 판. ver 는 `[KIWI_VERSION, _KNP_HASH]`. (더한 수, 옛 캐시를 이어 썼는지)
 pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)> {
-    if !tpl.exists() {
-        return Ok((0, false));
+    if !tpl.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("templates: {}", tpl.display())));
     }
-    let tmp = std::path::PathBuf::from(format!("{}.{}.tmp", cache.display(), std::process::id()));
+    let same = cache == tpl || match (std::fs::canonicalize(cache), std::fs::canonicalize(tpl)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same {
+        return Err(bad("cache and templates are the same file"));
+    }
+    // 예측 가능한 이름·심볼릭 링크를 따라가지 않는 고유 임시 파일 (#768).
+    let mut tmp = None;
+    for n in 0..100u32 {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let cand = std::path::PathBuf::from(format!("{}.{}.{n}.{t}.tmp", cache.display(), std::process::id()));
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&cand) {
+            Ok(_) => {
+                tmp = Some(cand);
+                break;
+            }
+            Err(x) if x.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(x) => return Err(x),
+        }
+    }
+    let tmp = tmp.ok_or_else(|| bad("tmp"))?;
     let r = add_inner(cache, tpl, ver, &tmp);
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -366,7 +494,8 @@ pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)
 
 fn add_inner(cache: &Path, tpl: &Path, ver: &[String], tmp: &Path) -> io::Result<(usize, bool)> {
     let want = K::Tuple(ver.iter().map(|s| K::Str(s.clone())).collect());
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+    let mut w = BufWriter::with_capacity(1 << 20,
+        std::fs::OpenOptions::new().write(true).truncate(true).open(tmp)?);
     // 1. 옛 캐시를 두 번 훑는다: 열쇠 자리에 쓰이는 메모 번호를 고르고, 옮기며 열쇠만 모은다.
     //    끝이 잘린 파일(파이썬 pickle.load 가 실패)은 없는 것으로, 이 판독기가 모르는 꼴은 오류로 멈춘다(조용히 지우지 않음)
     let mut kept = None;
@@ -392,7 +521,8 @@ fn add_inner(cache: &Path, tpl: &Path, ver: &[String], tmp: &Path) -> io::Result
     // 2. 옛 캐시를 못 쓰면 새로 시작: (ver, {
     if kept.is_none() {
         drop(w);
-        w = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+        w = BufWriter::with_capacity(1 << 20,
+            std::fs::OpenOptions::new().write(true).truncate(true).open(tmp)?);
         let mut b = vec![0x80, 4];
         enc(&mut b, &PV::Tuple(ver.iter().map(|s| PV::Str(s.clone())).collect()));
         b.push(b'}');

@@ -13,26 +13,45 @@ fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
 }
 
 fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        let mut ents: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        ents.sort();
-        for p in ents {
-            if p.is_dir() {
-                collect_ext(&p, ext, out);
-            } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
-                out.push(p);
-            }
+    let rd = fs::read_dir(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
+    let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
+    ents.sort();
+    for p in ents {
+        let ft = fs::symlink_metadata(&p).unwrap_or_else(|x| panic!("{}: {x}", p.display())).file_type();
+        if ft.is_dir() {
+            collect_ext(&p, ext, out);
+        } else if ft.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(p);
+        }
+    }
+}
+
+/// 크레이트 안의 모든 일반 파일(소스·규칙 표·build.rs·Cargo.toml)을 해시에 넣는다.
+/// include_str! 데이터 파일 변경이 캐시 버전에 반영되지 않던 경로를 막는다 (#768).
+fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let rd = fs::read_dir(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
+    let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
+    ents.sort();
+    for p in ents {
+        if p.file_name().and_then(|n| n.to_str()) == Some("target") {
+            continue;
+        }
+        let ft = fs::symlink_metadata(&p).unwrap_or_else(|x| panic!("{}: {x}", p.display())).file_type();
+        if ft.is_dir() {
+            collect_all(&p, out);
+        } else if ft.is_file() {
+            out.push(p);
         }
     }
 }
 
 fn collect_crate(rust_root: &Path, name: &str, out: &mut Vec<PathBuf>) {
     let dir = rust_root.join(name);
-    let toml = dir.join("Cargo.toml");
-    if toml.is_file() {
-        out.push(toml);
+    if !dir.join("Cargo.toml").is_file() {
+        panic!("크레이트가 없습니다: {}", dir.display());
     }
-    collect_ext(&dir.join("src"), "rs", out);
+    collect_all(&dir, out);
 }
 
 fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
@@ -46,10 +65,9 @@ fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
             h = fnv1a64(rel_str.as_bytes(), h);
             h = fnv1a64(&[0], h);
         }
-        if let Ok(bytes) = fs::read(f) {
-            h = fnv1a64(&bytes, h);
-            h = fnv1a64(&[0xff], h);
-        }
+        let bytes = fs::read(f).unwrap_or_else(|x| panic!("{}: {x}", f.display()));
+        h = fnv1a64(&bytes, h);
+        h = fnv1a64(&[0xff], h);
     }
     format!("{h:016x}")
 }
@@ -61,8 +79,8 @@ fn main() {
     let repo_root = rust_root.parent().unwrap_or(rust_root);
 
     // 0. klaw-build 자체 해시 (기존 KLAW_BUILD_SRC_HASH 호환)
-    let mut build_files = vec![root.join("Cargo.toml")];
-    collect_ext(&root.join("src"), "rs", &mut build_files);
+    let mut build_files = Vec::new();
+    collect_all(root, &mut build_files);
     let build_hash = hash_files(root, &mut build_files);
     println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
 
@@ -80,9 +98,10 @@ fn main() {
         rust_root.join("ksem-front/data/kb_term_rules.json"),
         rust_root.join("ksem-front/norm_rules.json"),
     ] {
-        if extra.is_file() {
-            sem_files.push(extra);
+        if !extra.is_file() {
+            panic!("규칙 표가 없습니다: {}", extra.display());
         }
+        sem_files.push(extra);
     }
     let sem_base_ver = hash_files(repo_root, &mut sem_files);
     println!("cargo:rustc-env=KLAW_SEM_BASE_VER={sem_base_ver}");
@@ -119,6 +138,12 @@ fn main() {
         collect_crate(rust_root, c, &mut pipe_files);
     }
     collect_ext(&repo_root.join("lean/KLawC"), "lean", &mut pipe_files);
+    for extra in [rust_root.join("Cargo.toml"), rust_root.join("Cargo.lock")] {
+        if !extra.is_file() {
+            panic!("워크스페이스 파일이 없습니다: {}", extra.display());
+        }
+        pipe_files.push(extra);
+    }
     let pipe_ver = hash_files(repo_root, &mut pipe_files);
     println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={pipe_ver}");
 
