@@ -70,12 +70,11 @@ fn probe() {
     for line in stdin.lock().lines() {
         let s: String = serde_json::from_str(&line.unwrap()).unwrap();
         let ci = |b: usize| s[..b].chars().count();
-        let g = |c: &regex::Captures, n: &str| -> Value { c.name(n).map_or(Value::Null, |m| Value::from(m.as_str())) };
+        let opt = |v: Option<&str>| -> Value { v.map_or(Value::Null, Value::from) };
         let cite: Vec<Value> = klaw_resolve::cite_iter(&s)
             .iter()
             .map(|c| {
-                let m = c.get(0).unwrap();
-                json!([ci(m.start()), ci(m.end()), g(c, "law"), g(c, "rel"), g(c, "a"), g(c, "ab"), g(c, "p"), g(c, "i"), g(c, "ib"), g(c, "m")])
+                json!([ci(c.start), ci(c.end), opt(c.law), opt(c.rel), c.a, opt(c.ab), opt(c.p), opt(c.i), opt(c.ib), opt(c.m)])
             })
             .collect();
         let ch: Vec<char> = s.chars().collect();
