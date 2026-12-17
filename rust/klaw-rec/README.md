@@ -31,39 +31,64 @@ cargo test --release -j 2
 ## 쓰기
 
 ```bash
-target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem [--chains CHAINS.json] [--knp KNP.jsonl] \
-    [--sem-version V] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]
+target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-version V [--chains CHAINS.json] [--knp KNP.jsonl] \
+    [--shards DIR] [--out FILE|-] [--jobs N] [--window N]
 ```
 
-입력:
+인자는 닫힌 목록입니다. 모르는 옵션(`--job 4` 같은 오타), `--` 없는 토큰(`laws FILE`), 같은 옵션의 반복,
+값을 삼킨 옵션(`--laws --sem-dir DIR`)은 모두 종료 코드 2로 끝납니다. `--jobs`·`--window` 가 음이 아닌 정수가 아니거나,
+`--window` 가 0 이면 같은 자리에서 멈춥니다. `--rec-dir`에는 `--rec-ver`, `--rec-ids`에는 `--rec-dir`,
+`--kiwi-lib`·`--knp-keep` 에는 `--kiwi-model`, `--knp-templates` 에는 `--knp` 나 `--kiwi-model` 이 필요합니다.
+
+입력
 
 - `--laws`: 한 줄에 법령 dict 하나(`parse_law_xml` 결과, `klaw-xml parse` 의 `{"file","law","err"}` 줄도 받음).
   `run_sem(laws, …)` 에 넘기는 목록 그대로입니다(부르는 쪽이 `context` 법령을 뺍니다). 쓰는 키는
   `id`, `name`, `kind`, `org`, `sha256`, `articles[].code`, `articles[].title`.
-- `--sem-dir`: `OUT/sem/<id>.jsonl`(첫 줄 `_meta`, 그다음 IR 한 줄씩). `_meta.sha256` 이 법령의 `sha256` 과
-  다르면(`--sem-version` 을 주면 version 도) 그 법령은 오류입니다. 기준일에 따라 결과가 달라지는(volatile)
-  법령은 파이썬이 sem 캐시를 쓰지 않으므로, 부르는 쪽이 같은 형식의 파일을 따로 둬야 합니다.
+  - `err` 가 실린 줄은 처리하지 않고 건너뛰며, `law` 가 `null` 인 줄도 건너뜁니다. 건너뛴 수는 마지막 줄의
+    `skipped=N (err=A, null=B)` 로 보고합니다(예전에는 조용히 사라졌습니다).
+  - 같은 `id` 가 두 번 나오면 두 번째부터는 그 줄을 `err` 로 내고 처리하지 않습니다(샤드 중복과 레코드 캐시 병렬 쓰기 방지).
+  - `id` 는 파일 이름으로 쓸 수 있어야 합니다(`[A-Za-z0-9_.-]`, 120자 이하, `.` 으로 시작하지 않음). 아니면 그 법령은 오류입니다.
+- `--sem-dir`: `OUT/sem/<id>.jsonl`(첫 줄 `_meta`, 그다음 IR 한 줄씩). 다음이 모두 맞아야 그 법령을 처리합니다.
+  - `_meta` 가 `true` (참값 `1`·`"x"` 는 받지 않음)
+  - 법령의 `sha256` 이 있고 `_meta.sha256` 과 같음 — 해시가 없는 법령은 다른 법령의 캐시를 받아들이지 않고 오류입니다.
+  - `_meta.version` 이 `--sem-version` 과 같음(`--sem-version` 은 필수)
 - `--chains`: `delegation_chains(laws, refs)` 의 dict (`{id: [이름, …]}`) JSON. 없으면 모든 사슬이 None.
 - `--knp`: 명사구 층 표. 줄마다 `{"text": 주어 원문, "ok", "truncated", "heads": [[…]], "keys": [...]}`,
   `keys = sorted({knp.np_key(x) for x in analyze(text)["readings"]})`. 주면 `_knp.available()` 이 True 인 것과 같고,
   표에 없는 주어가 나오면 그 법령은 오류입니다. 주지 않으면 `available()` 이 False 인 것과 같습니다.
+  - 칸의 형을 가립니다: `ok`·`truncated` 는 참거짓으로 꼭 있어야 하고, `heads` 는 목록의 목록, `keys` 는 문자열 목록입니다.
+    같은 `text` 가 두 번 나오면 오류입니다. 오류 메시지는 `파일:줄` 을 답니다.
 
 - `--knp-collect FILE` (통합용): 표를 보지 않고, `law_records` 가 `knp.analyze` 를 부를 자리의 주어 글을 모아 정렬해
   한 줄에 JSON 문자열 하나로 씁니다. 그 자리 뒤의 흐름(어느 IR 을 보는가)은 명사구 결과와 무관하므로, 모은 글이 파이썬이
   부르는 글과 같습니다. 이때 `--out` 의 레코드는 명사구 층이 없는 것처럼 나오므로 쓰지 않습니다(`klawc` 의 `sem_rec` 단계가
   이 글만 kiwipiepy 로 분석해 `--knp` 표를 만듭니다).
 
-출력:
+출력
 
 - `--out`: 법령마다 한 줄, 입력 순서대로 `{"id", "st", "recs": [norms, qtys, defs, typing, dls], "err"}`.
   `st` 는 `_stats` 결과에 `qty_drop` 을 넣고 `examples` 를 dict 로 바꾼 것(`_worker` 가 돌려주는 것)이며,
-  Counter 는 `[[열쇠, 수], …]`(처음 센 순서, 튜플 열쇠는 배열)입니다. 파이썬 Counter 로 되돌리려면
+  Counter 는 `[[열쇠, 수], …]`(처음 센 순서, 튜플 열쇠는 배열)입니다. 열쇠의 같음은 파이썬 dict 를 따릅니다
+  (`1`·`1.0`·`true` 는 같은 열쇠). `st.expired` 는 만료 표지가 붙은 레코드 수입니다(`norm`·`qty`·`def`·`deadline`·`typing`).
+  파이썬 Counter 로 되돌리려면
   `Counter({tuple(k) if isinstance(k, list) else k: n for k, n in pairs})`. 레코드 안의 튜플(`conds` 의
   `(원자, 부정)`)은 JSON 배열입니다(orjson 샤드와 같음).
-- `--shards`: `run_sem` 처럼 폴더의 `*.jsonl` 을 지우고 `{norm,qty,def,dl}-NN.jsonl` 을 씁니다. 오류 난 법령은
-  쓰지 않습니다(파이썬 `errors[lid]`).
+- `--shards`: `run_sem` 처럼 폴더의 `*.jsonl`(확장자 대소문자 무시)을 지우고 `{norm,qty,def,dl}-NN.jsonl` 을 씁니다.
+  오류 난 법령은 쓰지 않습니다(파이썬 `errors[lid]`). 이름이 `*.jsonl` 인 폴더가 있으면 일부를 지운 뒤 멈추지 않고,
+  지우기 전에 확인해 종료 코드 2로 끝납니다.
 - 법령 단위 병렬(rayon, `--jobs`), `--window`(기본 jobs×4) 개씩 읽고 바로 내보내므로 말뭉치 전체를 들지 않습니다.
-  sem 파일이 큰 법령(수십 MB)이 있어 창을 작게 둡니다.
+  sem 파일이 큰 법령(수십 MB)이 있어 창을 작게 둡니다. 창 크기만큼 미리 할당하지는 않습니다.
+- 산출물을 지우는 순서: 입력(`--laws`·`--chains`·`--knp`·`--rec-ids`)을 모두 연 뒤에 `--shards` 를 정리하고
+  `--out` 을 자릅니다. 입력 경로 오타로 기존 산출물이 먼저 사라지지 않습니다. 다만 `--knp-templates`·`--knp-collect` 는
+  본 출력을 다 쓴 뒤에 쓰므로, 그 쓰기가 실패하면 본 출력과 함께 종료 코드 2가 나갑니다.
+
+종료 코드
+
+- `0`: 적어도 한 법령을 처리했습니다(법령별 오류가 일부 있어도 0 — `errors=` 로 보고).
+- `1`: 처리한 법령 수와 오류 수가 같거나(전건 실패), 입력이 모두 건너뛴 줄뿐이라 산출물이 비었습니다.
+- `2`: 인자·입력·출력 파일 오류(패닉 대신 메시지).
+
 
 ## 파이썬과 견주기
 
@@ -109,6 +134,9 @@ Rust 시간의 약 40% 는 sem JSONL 을 `serde_json::Value` 로 읽는 데 듭�
 
 ## 맞춘 파이썬 의미 (함정)
 
+- **칸의 형**: sem 캐시의 `_meta`·`sha256`·`version`, knp 표의 `ok`·`truncated`·`heads`·`keys`, sem 줄의 `ir`·`readings` 는
+  형을 가립니다(참거짓은 참거짓, 목록은 목록). 형이 어긋나면 그 법령(또는 표 전체)이 오류로 끝납니다.
+  `readings` 는 정수값 실수(`2.0`)를 받고 1 미만은 오류입니다. 효력 기한은 칸의 존재가 아니라 값(참거짓)으로 판단합니다.
 - **`\s`, `str.split()`, `strip()`**: `str.isspace()` 기준(U+001C~U+001F 포함). klaw-xml 의 파이썬 표로 판정하고,
   정규식의 `\s` 는 그 글자 집합의 클래스로 바꿉니다. `\d` 는 `isdecimal`(Nd) 집합입니다.
 - **`int()`·`Fraction()`**: 아랍-인도 숫자 같은 유니코드 숫자도 값으로 읽습니다. 수치 구간은 `BigRational`
