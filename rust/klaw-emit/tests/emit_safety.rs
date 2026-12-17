@@ -253,3 +253,109 @@ fn single_law_over_shard_cap_warns_instead_of_passing_silently() {
     }
     assert!(max_bytes > 2 * 1024 * 1024, "fixture did not exceed the 2MiB shard cap (max={max_bytes})");
 }
+
+fn run_checks(tmp: &TmpDir, res_pairs: &str, mutations: &Path) -> Output {
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+    for name in ["conflicts", "certs", "qconf", "typing", "fines", "farkas"] {
+        fs::write(input.join(format!("{name}.jsonl")), "").unwrap();
+    }
+    fs::write(input.join("res_pairs.jsonl"), res_pairs).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+        .arg("checks")
+        .arg("--in")
+        .arg(&input)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--mutations")
+        .arg(mutations)
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn issue_747_unclassified_res_pair_errors_and_preserves_mutations() {
+    let tmp = TmpDir::new("res-unclassified");
+    let mutations = tmp.path().join("mutations.jsonl");
+    fs::write(&mutations, "이전 기록\n").unwrap();
+    // why 문구가 한 글자 다른 해소 쌍은 조용히 사라지지 않는다.
+    let out = run_checks(&tmp, "{\"why\":\"알 수 없는 해소 사유\"}\n", &mutations);
+    assert_eq!(out.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(&mutations).unwrap(), "이전 기록\n", "실패한 실행이 변이 기록을 지우면 안 된다");
+    // 알려진 건너뜀(인증서·만료)은 세어 보고하고 성공한다.
+    let expired = "부칙이 정한 효력 기한이 기준일 전에 지난 조항의 규범이다 (faults.jsonl provisionExpired, 날짜 비교는 Lean Periods.lean)";
+    let ok = run_checks(
+        &tmp,
+        &format!("{{\"why\":\"조건이 서로 배타\"}}\n{{\"why\":\"{expired}\"}}\n"),
+        &mutations,
+    );
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("\"res_skipped\": 2"), "{}", String::from_utf8_lossy(&ok.stdout));
+    // 여러 갈래 동시 해당도 오류다.
+    let multi = run_checks(&tmp, "{\"a_full\":{},\"marker\":\"true\"}\n", &mutations);
+    assert_eq!(multi.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&multi.stderr));
+}
+
+#[test]
+fn issue_747_shards_and_cli_reject_injection_duplicates_and_huge_jobs() {
+    let tmp = TmpDir::new("shards-cli");
+    let mods = tmp.path().join("mods.json");
+    for bad in ["[123]", "[null]", "[\"KLawC.Core\", \"X\\nimport Evil\"]"] {
+        fs::write(&mods, bad).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+            .arg("shards").arg("--mods").arg(&mods).arg("--out").arg(tmp.path().join("out"))
+            .output().unwrap();
+        assert_ne!(out.status.code(), Some(0), "입력 {bad} 를 받아들이면 안 된다");
+    }
+    assert!(!tmp.path().join("out/lean/KLawC.lean").exists());
+    // 중복 옵션과 거대한 --jobs 는 패닉이 아니라 사용법 오류다.
+    let dup = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+        .args(["shards", "--mods", "a", "--mods", "b", "--out", "c"])
+        .output().unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+    let huge = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+        .args(["checks", "--in", "a", "--out", "b", "--jobs", "999999999"])
+        .output().unwrap();
+    assert_eq!(huge.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&huge.stderr));
+}
+
+#[test]
+fn review_793_orphan_stage_is_cleaned_and_marker_null_is_rejected() {
+    let tmp = TmpDir::new("orphan-stage");
+    let mutations = tmp.path().join("mutations.jsonl");
+    // 강제 종료로 남은 스테이징 고아는 다음 실행을 막지 않고 치워진다.
+    let orphan = tmp.path().join("out/lean/KLawC/Checks.stage-999999");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("A0000.lean"), "고아\n").unwrap();
+    // 동시 실행 중인 스테이징(살아 있는 pid·최근 생성)은 고아 청소로 지우지 않는다.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let live = tmp.path().join(format!(
+        "out/lean/KLawC/Checks.stage-{}-{}-0",
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join("B0000.lean"), "진행 중\n").unwrap();
+    // 시각 자리가 있는데 못 읽는 이름도 pid만 있는 옛 형식과 구분해,
+    // 살아 있는 pid의 최근 스테이징이면 지우지 않는다.
+    let malformed = tmp.path().join(format!(
+        "out/lean/KLawC/Checks.stage-{}-abc",
+        std::process::id()
+    ));
+    fs::create_dir_all(&malformed).unwrap();
+    fs::write(malformed.join("C0000.lean"), "진행 중\n").unwrap();
+    let ok = run_checks(&tmp, "", &mutations);
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert!(!orphan.exists(), "스테이징 고아가 남으면 안 된다");
+    assert!(live.join("B0000.lean").exists(), "동시 실행 스테이징을 지우면 안 된다");
+    assert!(malformed.join("C0000.lean").exists(), "깨진 시각 이름의 동시 실행 스테이징을 지우면 안 된다");
+    // marker: null 은 거짓으로 접지 않고 오류다.
+    let bad = run_checks(&tmp, "{\"marker\":null}\n", &mutations);
+    assert_eq!(bad.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&bad.stderr));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("marker"), "{}", String::from_utf8_lossy(&bad.stderr));
+}
