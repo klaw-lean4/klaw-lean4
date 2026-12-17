@@ -2,6 +2,7 @@
 //!
 //! 파일마다 한 줄 JSON: {"file": 경로, "law": dict 또는 null, "err": 문자열 또는 null}.
 //! 손상 수리(제어문자 제거, 맨 `&` 이스케이프)가 일어난 줄에는 `"repairs": {"bad_chars": N, "amps": M}` 이 붙는다.
+//! 수리 후에도 다시 읽기에 실패한 `err` 줄에도 붙는다.
 //! 출력 순서는 입력 순서와 같다. 파일을 창(256개) 단위로 나눠 병렬로 읽고 바로 내보내므로
 //! 말뭉치 전체를 메모리에 들고 있지 않는다.
 //!
@@ -245,7 +246,7 @@ fn one_file(f: &str, doc: Option<&str>, ctx: bool, part: Option<(i64, i64)>, str
                 write_law(&mut b, &l);
                 b
             }), None, rep),
-            Err(e) => (None, Some(e), Repairs::default()),
+            Err(e) => (None, Some(e.message), e.repairs),
         }
     } else {
         match parse_law_xml_report(f, ctx, part, strict) {
@@ -254,7 +255,7 @@ fn one_file(f: &str, doc: Option<&str>, ctx: bool, part: Option<(i64, i64)>, str
                 write_law(&mut b, &p.law);
                 (Some(b), None, p.repairs)
             }
-            Err(e) => (None, Some(e), Repairs::default()),
+            Err(e) => (None, Some(e.message), e.repairs),
         }
     };
     match law_out {
@@ -264,15 +265,18 @@ fn one_file(f: &str, doc: Option<&str>, ctx: bool, part: Option<(i64, i64)>, str
         }
         None => s.push_str(", \"law\": null"),
     }
-    match err {
+    let failed = match err {
         Some(e) => {
             s.push_str(", \"err\": ");
             json_str(&mut s, &e);
-            s.push_str("}\n");
-            return (s, true);
+            true
         }
-        None => s.push_str(", \"err\": null"),
-    }
+        None => {
+            s.push_str(", \"err\": null");
+            false
+        }
+    };
+    // 수리 후에도 실패한 줄에도 수리 사실을 남긴다.
     if !repairs.is_empty() {
         s.push_str(&format!(
             ", \"repairs\": {{\"bad_chars\": {}, \"amps\": {}}}",
@@ -280,5 +284,5 @@ fn one_file(f: &str, doc: Option<&str>, ctx: bool, part: Option<(i64, i64)>, str
         ));
     }
     s.push_str("}\n");
-    (s, false)
+    (s, failed)
 }

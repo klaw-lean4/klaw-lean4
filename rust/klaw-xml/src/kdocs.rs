@@ -1661,7 +1661,7 @@ fn first_child_tag_text(parent: Node, tags: &[&str]) -> String {
     String::new()
 }
 
-fn parse_statute_doc(doc: &str, path: &str) -> Result<(Option<Law>, crate::Repairs), String> {
+fn parse_statute_doc(doc: &str, path: &str) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
     let parsed = crate::parse_law_xml_report(path, false, None, false)?;
     let repairs = parsed.repairs;
     let mut law = parsed.law;
@@ -2458,31 +2458,34 @@ fn check_depth(xml: &str) -> Result<(), String> {
 
 /// 비법령 XML 하나를 `Law` 레코드로 바꾼다. 해당 유형 문서가 아니거나 별표가 없으면 `Ok(None)`.
 pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
-    Ok(parse_doc_xml_report(path, doc)?.0)
+    Ok(parse_doc_xml_report(path, doc).map_err(|e| e.message)?.0)
 }
 
-/// `parse_doc_xml` 과 같고, 손상 수리 사실을 함께 돌려준다(#763).
-pub fn parse_doc_xml_report(path: &str, doc: &str) -> Result<(Option<Law>, crate::Repairs), String> {
+/// `parse_doc_xml` 과 같고, 손상 수리 사실을 함께 돌려준다(#763). 실패해도 시도한 수리는 오류에 실린다.
+pub fn parse_doc_xml_report(
+    path: &str,
+    doc: &str,
+) -> Result<(Option<Law>, crate::Repairs), crate::ParseFailure> {
     let Some(cat) = category_of(doc) else {
-        return Err(format!("알 수 없는 문서 유형: {doc}"));
+        return Err(format!("알 수 없는 문서 유형: {doc}").into());
     };
     if cat == DocCategory::Statute {
         return parse_statute_doc(doc, path);
     }
-    let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let raw = std::fs::read(path).map_err(|e| crate::ParseFailure::from(format!("{path}: {e}")))?;
     let sha = hex_sha256(&raw);
     // 법령 경로와 같은 디코드 정책을 쓴다: 선언의 encoding 을 읽고, 실패는 오류로 낸다(#763).
-    let decoded = crate::decode(&raw).map_err(|e| format!("{path}: {e}"))?;
+    let decoded = crate::decode(&raw).map_err(|e| crate::ParseFailure::from(format!("{path}: {e}")))?;
     let xml = decoded.into_owned();
     let mut repairs = crate::Repairs::default();
     let sanitized;
-    check_depth(&xml)?;
+    check_depth(&xml).map_err(crate::ParseFailure::from)?;
     let parsed = match Document::parse(&xml) {
         Ok(d) => d,
         Err(e) => {
             let (fixed, r) = crate::sanitize_xml_lossy_report(&xml);
             if r.is_empty() {
-                return Err(format!("{path}: XML 오류: {e}"));
+                return Err(format!("{path}: XML 오류: {e}").into());
             }
             sanitized = fixed;
             match Document::parse(&sanitized) {
@@ -2490,7 +2493,13 @@ pub fn parse_doc_xml_report(path: &str, doc: &str) -> Result<(Option<Law>, crate
                     repairs = r;
                     d
                 }
-                Err(_) => return Err(format!("{path}: XML 오류: {e}")),
+                // 다시 읽기에 실패해도 시도한 수리가 오류 레코드에 남는다.
+                Err(_) => {
+                    return Err(crate::ParseFailure {
+                        message: format!("{path}: XML 오류: {e}"),
+                        repairs: r,
+                    })
+                }
             }
         }
     };

@@ -224,6 +224,32 @@ fn decode_declaration_version_and_standalone_are_checked() {
 }
 
 #[test]
+fn decode_declaration_duplicate_spacing_and_trim_are_rejected() {
+    // 재리뷰 비차단: 중복 의사 속성은 마지막 값이 조용히 이기고, 속성 사이 공백이 없어도,
+    // 값 앞뒤 공백을 다듬어서도 통과하던 자리.
+    for (decl, tag) in [
+        ("<?xml version=\"1.0\" encoding=\"UTF-8\" encoding=\"EUC-KR\"?>", "decl-dup-enc"),
+        ("<?xml version=\"1.0\" standalone=\"yes\" standalone=\"no\"?>", "decl-dup-sa"),
+        ("<?xml version=\"1.0\"encoding=\"UTF-8\"?>", "decl-nospace"),
+        ("<?xml version=\"1.0\" encoding=\"UTF-8\"standalone=\"yes\"?>", "decl-nospace2"),
+        ("<?xml version=\"1.0\" encoding=\" UTF-8\"?>", "decl-trim-l"),
+        ("<?xml version=\"1.0\" encoding=\"UTF-8 \"?>", "decl-trim-r"),
+        ("<?xml version=\" 1.0\"?>", "decl-trim-ver"),
+    ] {
+        let e = parse_err(law_xml(decl, "", "").as_bytes(), tag);
+        assert!(e.contains("declaration"), "{decl} 를 수용했다: {e}");
+    }
+    // 문법대로인 선언은 그대로 통과한다: `?>` 앞 공백 없음, `=` 둘레 공백, 작은따옴표.
+    for (decl, tag) in [
+        ("<?xml version=\"1.0\"?>", "decl-ok1"),
+        ("<?xml version = '1.0' encoding = \"UTF-8\" standalone=\"yes\" ?>", "decl-ok2"),
+    ] {
+        let law = parse_ok(law_xml(decl, "", "").as_bytes(), tag);
+        assert_eq!(law.name, "시험법", "{decl}");
+    }
+}
+
+#[test]
 fn decode_html_only_labels_are_rejected() {
     // WHATWG HTML 라벨(utf8, latin1)은 XML 인코딩 이름이 아니다.
     for label in ["utf8", "latin1"] {
@@ -320,6 +346,72 @@ fn sanitize_rejects_invalid_character_reference_as_valid_entity() {
     let o = run(&["parse", p.to_str().unwrap()]);
     assert_eq!(o.code, 0, "비허용 문자 참조를 고치지 않고 원래 오류로 떨어졌다: {}", o.stderr);
     assert!(o.stdout.contains("\"repairs\""), "수리 사실이 레코드에 없다: {}", o.stdout);
+}
+
+#[test]
+fn sanitize_doctype_subset_comment_and_literal_are_not_repaired() {
+    // 재리뷰 비차단: 부분집합 안 주석의 `>` 에서 태그 상태가 끝나 그 뒤 `&` 가 이스케이프되던 자리.
+    let (out, rep) = klaw_xml::sanitize_xml_lossy_report(
+        "<!DOCTYPE r [<!-- a > b & c --><?pi x > y & z?><!ENTITY e \"p>]&q\">]><r>a & b</r>",
+    );
+    assert!(out.contains("<!-- a > b & c -->"), "부분집합 주석이 바뀌었다: {out}");
+    assert!(out.contains("<?pi x > y & z?>"), "부분집합 처리명령이 바뀌었다: {out}");
+    assert!(out.contains("<!ENTITY e \"p>]&q\">"), "엔티티 리터럴이 바뀌었다: {out}");
+    assert!(out.contains("<r>a &amp; b</r>"), "본문 & 를 고치지 않았다: {out}");
+    assert_eq!(rep.amps, 1, "부분집합 안 & 까지 셌다: {rep:?}");
+    // 부분집합 없는 DOCTYPE 의 외부 식별자 리터럴도 마찬가지다.
+    let (out, rep) = klaw_xml::sanitize_xml_lossy_report(
+        "<!DOCTYPE r SYSTEM \"a>b&c\"><r>x & y</r>",
+    );
+    assert!(out.contains("SYSTEM \"a>b&c\""), "외부 식별자가 바뀌었다: {out}");
+    assert_eq!(rep.amps, 1, "{rep:?}");
+}
+
+#[test]
+fn sanitize_doctype_subset_comment_amp_is_not_counted_in_record() {
+    let d = tmpdir("doctype-subset");
+    let mut xml = law_xml_with_doctype(
+        "<!DOCTYPE 법령 [<!-- a > b & c -->]>",
+        "",
+    );
+    xml = xml.replace("이 법은 시험을", "이 법은 a & b 를 시험을");
+    let p = write_file(&d, "a.xml", xml.as_bytes());
+    let o = run(&["parse", p.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "실패: {}", o.stderr);
+    assert!(o.stdout.contains("\"amps\": 1"), "부분집합 주석 안의 & 까지 셌다: {}", o.stdout);
+}
+
+#[test]
+fn sanitize_failed_repair_still_records_repairs_on_err() {
+    // 재리뷰 비차단: 수리를 시도했지만 다시 읽기에 실패하면 err 레코드에 repairs 가 사라지던 자리.
+    let d = tmpdir("repair-err");
+    let xml = law_xml("<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "", "")
+        .replace("이 법은 시험을", "이 법은 a & b 를 시험을")
+        .replace("</법령>", "<닫히지 않음></법령>");
+    let p = write_file(&d, "a.xml", xml.as_bytes());
+    let o = run(&["parse", p.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "닫히지 않은 문서가 성공했다: {}", o.stdout);
+    assert!(o.stdout.contains("\"err\": \""), "err 줄이 없다: {}", o.stdout);
+    assert!(o.stdout.contains("\"repairs\": {\"bad_chars\": 0, \"amps\": 1}"),
+        "실패한 수리 사실이 err 레코드에 없다: {}", o.stdout);
+    // API 로도 같은 사실이 오류에 실린다.
+    match klaw_xml::parse_law_xml_report(p.to_str().unwrap(), false, None, false) {
+        Ok(_) => panic!("닫히지 않은 문서가 파싱됐다"),
+        Err(e) => {
+            assert_eq!(e.repairs.amps, 1, "오류에 수리 사실이 없다: {e:?}");
+            assert!(!e.message.is_empty());
+        }
+    }
+    // 문서 경로(--doc)도 같다.
+    let doc = doc_xml(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<법령명>a & b</법령명><닫히지 않음>",
+    );
+    let dp = write_file(&d, "doc.xml", doc.as_bytes());
+    let o = run(&["parse", "--doc", "lsAbrv", dp.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "닫히지 않은 문서가 성공했다: {}", o.stdout);
+    assert!(o.stdout.contains("\"amps\": 1"),
+        "문서 경로의 실패한 수리 사실이 없다: {}", o.stdout);
 }
 
 // ---------------------------------------------------------------- 4. DOM 적격성 검사

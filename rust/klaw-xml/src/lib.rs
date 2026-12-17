@@ -830,12 +830,18 @@ fn parse_decl(text: &str) -> R<Option<Decl>> {
     let mut d = Decl::default();
     let mut order: Vec<&str> = Vec::new();
     loop {
-        s = s.trim_start_matches([' ', '\t', '\r', '\n']);
+        // 의사 속성 사이는 공백으로 갈라야 한다: `version="1.0"encoding="UTF-8"` 은 문법 위반이다.
+        let trimmed = s.trim_start_matches([' ', '\t', '\r', '\n']);
+        let had_ws = trimmed.len() != s.len();
+        s = trimmed;
         if s.starts_with("?>") {
             break;
         }
         if s.is_empty() {
             return Err("XMLSyntaxError: XML declaration not well-formed".into());
+        }
+        if !had_ws {
+            return Err("XMLSyntaxError: XML declaration not well-formed: attributes must be separated by whitespace".into());
         }
         let name_end = s
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
@@ -858,6 +864,13 @@ fn parse_decl(text: &str) -> R<Option<Decl>> {
         };
         let value = &after[..end];
         s = &after[end + quote.len_utf8()..];
+        if order.contains(&name) {
+            return Err(format!("XMLSyntaxError: XML declaration not well-formed: duplicate attribute '{name}'"));
+        }
+        // 값 앞뒤 공백을 다듬어 수용하지 않는다: `encoding=" UTF-8"` 은 선언된 이름이 아니다.
+        if value.trim_matches([' ', '\t', '\r', '\n']) != value {
+            return Err(format!("XMLSyntaxError: XML declaration not well-formed: value of '{name}' has surrounding whitespace"));
+        }
         match name {
             "version" => {
                 if !order.is_empty() {
@@ -896,7 +909,7 @@ fn parse_decl(text: &str) -> R<Option<Decl>> {
 /// XML 인코딩 이름(XML 1.0 4.3.3 EncName)만 정식 이름으로 바꾼다. WHATWG HTML 라벨 표는 쓰지 않는다.
 /// `utf8`·`latin1` 같은 HTML 라벨은 여기서 걸린다(#763).
 fn xml_encoding_name(label: &str) -> R<&'static str> {
-    let up = label.trim().to_ascii_uppercase();
+    let up = label.to_ascii_uppercase();
     Ok(match up.as_str() {
         "UTF-8" => "UTF-8",
         "UTF-16LE" => "UTF-16LE",
@@ -1030,7 +1043,7 @@ pub fn decode_xml_bytes(raw: &[u8]) -> R<String> {
 
 /// `parse_law_xml(path, is_ctx, part)`. 오류는 파이썬에서 예외가 나는 경우다.
 pub fn parse_law_xml(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
-    Ok(parse_law_xml_report(path, is_ctx, part, strict)?.law)
+    Ok(parse_law_xml_report(path, is_ctx, part, strict).map_err(|e| e.message)?.law)
 }
 
 /// 손상 수리(제어문자 제거, 맨 `&` 이스케이프)의 사실. 수리했는데 조용히 넘기지 않도록 레코드에 싣는다(#763).
@@ -1054,9 +1067,40 @@ pub struct Parsed {
     pub repairs: Repairs,
 }
 
-/// `parse_law_xml` 과 같고, 손상 수리 사실을 함께 돌려준다.
-pub fn parse_law_xml_report(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Parsed> {
-    let raw = std::fs::read(path).map_err(|e| format!("OSError: {}", e))?;
+/// 파싱 실패와, 실패하기 전에 시도한 손상 수리의 사실.
+/// 수리 후에도 다시 읽기에 실패하면 오류 레코드에도 `repairs` 가 실려야 손상 정도를 볼 수 있다(#763).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseFailure {
+    pub message: String,
+    pub repairs: Repairs,
+}
+
+impl From<String> for ParseFailure {
+    fn from(message: String) -> Self {
+        ParseFailure { message, repairs: Repairs::default() }
+    }
+}
+
+impl From<&str> for ParseFailure {
+    fn from(message: &str) -> Self {
+        ParseFailure { message: message.to_string(), repairs: Repairs::default() }
+    }
+}
+
+impl std::fmt::Display for ParseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// `parse_law_xml` 과 같고, 손상 수리 사실을 함께 돌려준다. 실패해도 시도한 수리는 오류에 실린다.
+pub fn parse_law_xml_report(
+    path: &str,
+    is_ctx: bool,
+    part: Option<(i64, i64)>,
+    strict: bool,
+) -> Result<Parsed, ParseFailure> {
+    let raw = std::fs::read(path).map_err(|e| ParseFailure::from(format!("OSError: {}", e)))?;
     parse_law_bytes_report(path, &raw, is_ctx, part, strict)
 }
 
@@ -1068,17 +1112,35 @@ pub fn sanitize_xml_lossy(xml: &str) -> String {
 
 /// [`sanitize_xml_lossy`] 와 같고, 무엇을 몇 개 고쳤는지 함께 돌려준다(#763).
 ///
-/// 주석·CDATA·처리명령·속성값을 구분해 다룬다: CDATA 는 `<![CDATA[` 가 본문 자리에서 시작할 때만 열리고,
-/// 주석·처리명령·CDATA 안의 `&` 는 그 자리에서 이미 정당하므로 건드리지 않는다.
+/// 주석·CDATA·처리명령·속성값·DOCTYPE 내부 부분집합을 구분해 다룬다: CDATA 는 `<![CDATA[` 가 본문 자리에서
+/// 시작할 때만 열리고, 주석·처리명령·CDATA·부분집합 안의 `&` 는 그 자리에서 이미 정당하므로 건드리지 않는다.
+/// 부분집합(`[...]`) 안 주석의 `>` 에서 태그가 끝난 것으로 보지 않는다(#763).
 pub fn sanitize_xml_lossy_report(xml: &str) -> (String, Repairs) {
+    /// 주석·처리명령·DTD 리터럴이 끝나면 돌아갈 자리.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Back {
+        Text,
+        Doctype,
+        Subset,
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum M {
         Text,
-        Comment,
+        Comment(Back),
         Cdata,
-        Pi,
+        Pi(Back),
         Tag,
         Attr(char),
+        Doctype,
+        Subset,
+        DtdAttr(char, Back),
+    }
+    fn back_state(b: Back) -> M {
+        match b {
+            Back::Text => M::Text,
+            Back::Doctype => M::Doctype,
+            Back::Subset => M::Subset,
+        }
     }
     let mut out = String::with_capacity(xml.len() + 32);
     let mut rep = Repairs::default();
@@ -1092,7 +1154,7 @@ pub fn sanitize_xml_lossy_report(xml: &str) -> (String, Repairs) {
                 if rest.starts_with("<!--") {
                     out.push_str("<!--");
                     i += 4;
-                    m = M::Comment;
+                    m = M::Comment(Back::Text);
                 } else if rest.starts_with("<![CDATA[") {
                     out.push_str("<![CDATA[");
                     i += 9;
@@ -1100,7 +1162,13 @@ pub fn sanitize_xml_lossy_report(xml: &str) -> (String, Repairs) {
                 } else if rest.starts_with("<?") {
                     out.push_str("<?");
                     i += 2;
-                    m = M::Pi;
+                    m = M::Pi(Back::Text);
+                } else if rest.starts_with("<!DOCTYPE")
+                    && rest[9..].starts_with([' ', '\t', '\r', '\n'])
+                {
+                    out.push_str("<!DOCTYPE");
+                    i += 9;
+                    m = M::Doctype;
                 } else if rest.starts_with('<') {
                     out.push('<');
                     i += 1;
@@ -1122,16 +1190,16 @@ pub fn sanitize_xml_lossy_report(xml: &str) -> (String, Repairs) {
                     i += c.len_utf8();
                 }
             }
-            M::Comment | M::Cdata | M::Pi => {
-                let close = match m {
-                    M::Comment => "-->",
-                    M::Cdata => "]]>",
-                    _ => "?>",
+            M::Comment(_) | M::Pi(_) | M::Cdata => {
+                let (close, next) = match m {
+                    M::Comment(b) => ("-->", back_state(b)),
+                    M::Pi(b) => ("?>", back_state(b)),
+                    _ => ("]]>", M::Text),
                 };
                 if rest.starts_with(close) {
                     out.push_str(close);
                     i += close.len();
-                    m = M::Text;
+                    m = next;
                 } else {
                     let c = rest.chars().next().unwrap();
                     if is_bad_xml_char(c) {
@@ -1139,6 +1207,50 @@ pub fn sanitize_xml_lossy_report(xml: &str) -> (String, Repairs) {
                     } else {
                         out.push(c);
                     }
+                    i += c.len_utf8();
+                }
+            }
+            M::Doctype | M::Subset => {
+                let back = if m == M::Doctype { Back::Doctype } else { Back::Subset };
+                if rest.starts_with("<!--") {
+                    out.push_str("<!--");
+                    i += 4;
+                    m = M::Comment(back);
+                } else if rest.starts_with("<?") {
+                    out.push_str("<?");
+                    i += 2;
+                    m = M::Pi(back);
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    if is_bad_xml_char(c) {
+                        rep.bad_chars += 1;
+                        i += c.len_utf8();
+                        continue;
+                    }
+                    out.push(c);
+                    i += c.len_utf8();
+                    // 부분집합 안 선언의 `>`·`&` 는 본문이 아니다: `]` 로 부분집합이 닫힐 때까지 그대로 둔다.
+                    // 리터럴(엔티티 값·외부 식별자) 안의 `>`·`]`·`&` 도 건드리지 않는다.
+                    m = match (m, c) {
+                        (M::Doctype, '[') => M::Subset,
+                        (M::Doctype, '>') => M::Text,
+                        (M::Subset, ']') => M::Doctype,
+                        (_, '"' | '\'') => M::DtdAttr(c, back),
+                        (cur, _) => cur,
+                    };
+                }
+            }
+            M::DtdAttr(q, back) => {
+                let c = rest.chars().next().unwrap();
+                if c == q {
+                    out.push(c);
+                    i += 1;
+                    m = back_state(back);
+                } else if is_bad_xml_char(c) {
+                    rep.bad_chars += 1;
+                    i += c.len_utf8();
+                } else {
+                    out.push(c);
                     i += c.len_utf8();
                 }
             }
@@ -1334,11 +1446,33 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
 
 /// `strict` 면 XML 을 roxmltree 로 읽는다(적격성 검사가 lxml 에 더 가깝고 느리다).
 pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
-    Ok(parse_law_bytes_report(path, raw, is_ctx, part, strict)?.law)
+    Ok(parse_law_bytes_report(path, raw, is_ctx, part, strict).map_err(|e| e.message)?.law)
 }
 
-/// `parse_law_bytes` 와 같고, 손상 수리 사실을 함께 돌려준다.
-pub fn parse_law_bytes_report(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Parsed> {
+/// `parse_law_bytes` 와 같고, 손상 수리 사실을 함께 돌려준다. 실패해도 시도한 수리는 오류에 실린다.
+pub fn parse_law_bytes_report(
+    path: &str,
+    raw: &[u8],
+    is_ctx: bool,
+    part: Option<(i64, i64)>,
+    strict: bool,
+) -> Result<Parsed, ParseFailure> {
+    // 수리 뒤의 어느 단계에서 실패해도(다시 읽기 포함) 수리 사실이 오류에서 사라지지 않게 한다.
+    let attempted = std::cell::Cell::new(Repairs::default());
+    parse_law_bytes_inner(path, raw, is_ctx, part, strict, &attempted).map_err(|message| ParseFailure {
+        message,
+        repairs: attempted.get(),
+    })
+}
+
+fn parse_law_bytes_inner(
+    path: &str,
+    raw: &[u8],
+    is_ctx: bool,
+    part: Option<(i64, i64)>,
+    strict: bool,
+    attempted: &std::cell::Cell<Repairs>,
+) -> R<Parsed> {
     // 샤드 지정 오류는 조문을 다 읽기 전에 알린다(#763).
     if let Some((k, n)) = part {
         if n <= 0 || k < 0 || k >= n {
@@ -1347,7 +1481,6 @@ pub fn parse_law_bytes_report(path: &str, raw: &[u8], is_ctx: bool, part: Option
     }
     let decoded = decode(raw)?;
     let s = dom::normalize_eol(&decoded);
-    let mut repairs = Repairs::default();
     let sanitized;
     let doc = match Dom::parse(&s, strict) {
         Ok(d) => d,
@@ -1357,12 +1490,11 @@ pub fn parse_law_bytes_report(path: &str, raw: &[u8], is_ctx: bool, part: Option
                 // 고칠 것이 없었으면 다시 읽을 필요가 없다: 원래 오류를 그대로 돌려준다
                 return Err(e);
             }
+            // 다시 읽기에 실패해도 시도한 수리가 오류 레코드에 남는다.
+            attempted.set(r);
             sanitized = fixed;
             match Dom::parse(&sanitized, false) {
-                Ok(d) => {
-                    repairs = r;
-                    d
-                }
+                Ok(d) => d,
                 Err(_) => return Err(e),
             }
         }
@@ -1696,7 +1828,7 @@ pub fn parse_law_bytes_report(path: &str, raw: &[u8], is_ctx: bool, part: Option
             skeleton(&mut law);
         }
     }
-    Ok(Parsed { law, repairs })
+    Ok(Parsed { law, repairs: attempted.get() })
 }
 
 mod md5 {
