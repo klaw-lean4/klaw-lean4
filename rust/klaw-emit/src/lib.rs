@@ -529,7 +529,9 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         let al = if art.truthy() { artlabel(art)? } else { "부칙".to_string() };
         let doc = format!("[{}] {}: {}\n  원문: …{}… -/", lean_doc_text(&f.at("kind")?.to_py_str()), al, lean_doc(f.get("msg"))?, q);
         let g = |k: &str| -> R<String> { nat_text(f.at(k)?, k) };
-        let t = |k: &str| -> R<bool> { Ok(!g(k)?.bytes().all(|b| b == b'0')) };
+        // 수 리터럴 자리 검증은 그대로 하고, 참·거짓 판정은 파이썬과 같이 원래 값의 truthiness 로 한다
+        // (문자열 `"0"` 은 파이썬에서 참이다).
+        let t = |k: &str| -> R<bool> { nat_text(f.at(k)?, k)?; Ok(f.at(k)?.truthy()) };
         let kind = f.at("kind")?;
         let kind = kind.as_str().unwrap_or("");
         let prop: Option<String> = match kind {

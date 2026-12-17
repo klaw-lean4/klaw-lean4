@@ -338,7 +338,7 @@ pub fn parse_json(s: &str) -> R<V> {
 /// skip 에 든 키(어느 깊이든)의 값은 읽지 않고 건너뛰며, 그 키는 결과 dict 에 넣지 않는다.
 /// emit 이 읽지 않는 큰 값(조문 본문 등)에 쓴다.
 pub fn parse_json_skip(s: &str, skip: &[&str]) -> R<V> {
-    let mut p = P { b: s.as_bytes(), s, i: 0, skip };
+    let mut p = P { b: s.as_bytes(), s, i: 0, skip, depth: 0 };
     p.ws();
     let v = p.val()?;
     p.ws();
@@ -348,11 +348,16 @@ pub fn parse_json_skip(s: &str, skip: &[&str]) -> R<V> {
     Ok(v)
 }
 
+/// 컨테이너 중첩 상한. 정상 레코드의 깊이는 10 남짓이고, 상한이 없으면 깊게 중첩된 입력이
+/// 재귀(`val`·`skip_val`)로 스택을 소진한다.
+const MAX_DEPTH: usize = 128;
+
 struct P<'a> {
     b: &'a [u8],
     s: &'a str,
     i: usize,
     skip: &'a [&'a str],
+    depth: usize,
 }
 
 impl<'a> P<'a> {
@@ -363,6 +368,14 @@ impl<'a> P<'a> {
     }
     fn err<T>(&self, m: &str) -> R<T> {
         Err(format!("json: {} at {}", m, self.i))
+    }
+    /// 컨테이너에 들어간다. 상한을 넘으면 조용히 받지 않고 오류로 끝낸다.
+    fn enter(&mut self) -> R<()> {
+        if self.depth >= MAX_DEPTH {
+            return self.err("nesting too deep");
+        }
+        self.depth += 1;
+        Ok(())
     }
     fn lit(&mut self, w: &str, v: V) -> R<V> {
         if self.s[self.i..].starts_with(w) {
@@ -378,11 +391,13 @@ impl<'a> P<'a> {
         }
         match self.b[self.i] {
             b'{' => {
+                self.enter()?;
                 self.i += 1;
                 let mut kv: Vec<(String, V)> = Vec::new();
                 self.ws();
                 if self.b.get(self.i) == Some(&b'}') {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(V::Dict(kv));
                 }
                 loop {
@@ -414,6 +429,7 @@ impl<'a> P<'a> {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
+                            self.depth -= 1;
                             return Ok(V::Dict(kv));
                         }
                         _ => return self.err("object"),
@@ -421,11 +437,13 @@ impl<'a> P<'a> {
                 }
             }
             b'[' => {
+                self.enter()?;
                 self.i += 1;
                 let mut v = Vec::new();
                 self.ws();
                 if self.b.get(self.i) == Some(&b']') {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(V::List(v));
                 }
                 loop {
@@ -436,6 +454,7 @@ impl<'a> P<'a> {
                         Some(b',') => self.i += 1,
                         Some(b']') => {
                             self.i += 1;
+                            self.depth -= 1;
                             return Ok(V::List(v));
                         }
                         _ => return self.err("array"),
@@ -459,10 +478,12 @@ impl<'a> P<'a> {
         }
         match self.b[self.i] {
             b'{' => {
+                self.enter()?;
                 self.i += 1;
                 self.ws();
                 if self.b.get(self.i) == Some(&b'}') {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 loop {
@@ -479,6 +500,7 @@ impl<'a> P<'a> {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
+                            self.depth -= 1;
                             return Ok(());
                         }
                         _ => return self.err("object"),
@@ -486,10 +508,12 @@ impl<'a> P<'a> {
                 }
             }
             b'[' => {
+                self.enter()?;
                 self.i += 1;
                 self.ws();
                 if self.b.get(self.i) == Some(&b']') {
                     self.i += 1;
+                    self.depth -= 1;
                     return Ok(());
                 }
                 loop {
@@ -499,6 +523,7 @@ impl<'a> P<'a> {
                         Some(b',') => self.i += 1,
                         Some(b']') => {
                             self.i += 1;
+                            self.depth -= 1;
                             return Ok(());
                         }
                         _ => return self.err("array"),
@@ -545,7 +570,8 @@ impl<'a> P<'a> {
                     match e {
                         b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
                         b'u' => {
-                            self.hex4()?;
+                            // 정상 파싱과 같은 규칙(짝 없는 서로게이트 거부)으로 검사한다.
+                            self.unicode_escape()?;
                         }
                         _ => return self.err("escape"),
                     }
@@ -636,6 +662,23 @@ impl<'a> P<'a> {
         self.i += 4;
         u32::from_str_radix(h, 16).map_err(|_| "json: \\u".to_string())
     }
+    /// `\uXXXX` 이스케이프를 읽어 문자 하나를 낸다. 짝을 이루는 서로게이트만 받고
+    /// 짝 없는 서로게이트는 거부한다(정상 파싱과 건너뛰기가 같은 규칙을 쓴다).
+    fn unicode_escape(&mut self) -> R<char> {
+        let mut u = self.hex4()?;
+        if (0xD800..0xDC00).contains(&u) {
+            if !self.s[self.i..].starts_with("\\u") {
+                return self.err("lone surrogate");
+            }
+            self.i += 2;
+            let lo = self.hex4()?;
+            if !(0xDC00..0xE000).contains(&lo) {
+                return self.err("lone surrogate");
+            }
+            u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+        }
+        char::from_u32(u).ok_or_else(|| "json: lone surrogate (파이썬 str 은 받지만 여기서는 거부)".to_string())
+    }
     fn string(&mut self) -> R<String> {
         self.i += 1;
         let mut out = String::new();
@@ -667,19 +710,7 @@ impl<'a> P<'a> {
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
-                        b'u' => {
-                            let mut u = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&u) && self.s[self.i..].starts_with("\\u") {
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&lo) {
-                                    u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
-                                } else {
-                                    return self.err("lone surrogate");
-                                }
-                            }
-                            out.push(char::from_u32(u).ok_or_else(|| "json: lone surrogate (파이썬 str 은 받지만 여기서는 거부)".to_string())?);
-                        }
+                        b'u' => out.push(self.unicode_escape()?),
                         _ => return self.err("escape"),
                     }
                 }
@@ -720,6 +751,34 @@ mod tests {
             assert!(parse_json(ok).is_ok(), "valid JSON rejected: {ok:?}");
         }
         assert!(matches!(parse_json("-0").unwrap(), V::Int(ref s) if s == "0"));
+    }
+    #[test]
+    fn deep_nesting_is_rejected_instead_of_exhausting_the_stack() {
+        // 정상 레코드의 깊이는 10 남짓이다. 상한을 넘는 입력은 조용히 받지 않고 거부한다.
+        let ok = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse_json(&ok).is_ok(), "상한 길이의 중첩은 받아야 함");
+        let deep = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        assert!(parse_json(&deep).is_err(), "상한을 넘는 중첩을 받아들임");
+        // 건너뛰는 필드도 같은 상한을 지킨다.
+        let skip: &[&str] = &["text"];
+        let deep_skip = format!(r#"{{"text":{},"id":"1"}}"#, format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1)));
+        assert!(parse_json_skip(&deep_skip, skip).is_err(), "건너뛰는 필드의 깊은 중첩을 받아들임");
+    }
+    #[test]
+    fn skipped_strings_use_the_same_surrogate_rules_as_parsed_strings() {
+        let skip: &[&str] = &["text"];
+        // 짝 없는 서로게이트는 정상 파싱 경로와 똑같이 거부한다.
+        for bad in [r#""\ud800""#, r#""\udc00""#, r#""\ud800\u0041""#] {
+            assert!(parse_json(bad).is_err(), "정상 경로가 받아들임: {bad}");
+            let doc = format!(r#"{{"text":{bad},"id":"1"}}"#);
+            assert!(parse_json_skip(&doc, skip).is_err(), "건너뛰는 필드가 받아들임: {bad}");
+        }
+        // 올바른 짝과 BMP 문자는 양쪽 경로가 모두 받는다.
+        for good in [r#""\ud83d\ude00""#, r#""\u0041""#] {
+            assert!(parse_json(good).is_ok(), "정상 경로가 거부: {good}");
+            let doc = format!(r#"{{"text":{good},"id":"1"}}"#);
+            assert!(parse_json_skip(&doc, skip).is_ok(), "건너뛰는 필드가 거부: {good}");
+        }
     }
     #[test]
     fn skipped_fields_are_still_validated_as_json() {
