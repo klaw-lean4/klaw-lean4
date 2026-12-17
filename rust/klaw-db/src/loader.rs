@@ -431,29 +431,6 @@ fn xml_tag_blocks<'a>(xml: &'a str, tag: &str) -> Result<Vec<&'a str>> {
     Ok(xml_tag_block_spans(xml, tag)?.into_iter().map(|b| b.content).collect())
 }
 
-/// 지정 태그 블록들을 걷어낸 나머지 문자열.
-fn xml_without_tag_blocks(xml: &str, tags: &[&str]) -> Result<String> {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for t in tags {
-        for b in xml_tag_block_spans(xml, t)? {
-            spans.push((b.start, b.end));
-        }
-    }
-    spans.sort();
-    let mut out = String::new();
-    let mut pos = 0usize;
-    for (s, e) in spans {
-        if s > pos {
-            out.push_str(&xml[pos..s]);
-        }
-        pos = pos.max(e);
-    }
-    if pos < xml.len() {
-        out.push_str(&xml[pos..]);
-    }
-    Ok(out)
-}
-
 /// 엔티티를 한 번만 해석한다. 숫자 엔티티(`&#55;`·`&#x37;`)도 포함한다 (#745).
 fn decode_xml_entities(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -771,24 +748,47 @@ fn extract_addenda_articles(
             (true, false) => format!("부칙:{no_part}"),
             (true, true) => "부칙".to_string(),
         };
-        let contents = xml_tag_blocks(unit, "부칙내용")?;
         // 부칙내용이 없으면 단위 원문 마크업이 본문이 되지 않게 메타 태그를 걷어낸
         // 텍스트만 쓰고, 부칙내용이 있어도 그 밖의 본문을 버리지 않는다 (#745).
-        let outside = xml_without_tag_blocks(
-            unit,
-            &["부칙공포일자", "부칙공포일", "부칙발령일자", "부칙공포번호", "부칙발령번호", "부칙내용"],
-        )?;
-        let mut pieces: Vec<String> = Vec::new();
-        let outside_text = strip_cdata_and_entities(&outside);
-        if !outside_text.is_empty() {
-            pieces.push(outside_text);
+        // 밖 본문 전체를 앞에 붙이면 부칙내용 뒤 본문의 순서가 뒤집히므로,
+        // 메타 태그를 걷어낸 구간과 부칙내용 내부를 문서 순서대로 조립한다.
+        let mut spans: Vec<(usize, usize, Option<&str>)> = Vec::new();
+        for t in ["부칙공포일자", "부칙공포일", "부칙발령일자", "부칙공포번호", "부칙발령번호"] {
+            for b in xml_tag_block_spans(unit, t)? {
+                spans.push((b.start, b.end, None));
+            }
         }
-        pieces.extend(
-            contents
-                .into_iter()
-                .map(strip_cdata_and_entities)
-                .filter(|s| !s.is_empty()),
-        );
+        for b in xml_tag_block_spans(unit, "부칙내용")? {
+            spans.push((b.start, b.end, Some(b.content)));
+        }
+        spans.sort_by_key(|(s, _, _)| *s);
+        let mut pieces: Vec<String> = Vec::new();
+        let mut pos = 0usize;
+        for (s, e, content) in spans {
+            if s < pos {
+                // 앞 구간(부칙내용 등) 안에 중첩된 태그는 이미 그 구간에 포함됐다.
+                continue;
+            }
+            if s > pos {
+                let outside_text = strip_cdata_and_entities(&unit[pos..s]);
+                if !outside_text.is_empty() {
+                    pieces.push(outside_text);
+                }
+            }
+            if let Some(content) = content {
+                let text = strip_cdata_and_entities(content);
+                if !text.is_empty() {
+                    pieces.push(text);
+                }
+            }
+            pos = e;
+        }
+        if pos < unit.len() {
+            let outside_text = strip_cdata_and_entities(&unit[pos..]);
+            if !outside_text.is_empty() {
+                pieces.push(outside_text);
+            }
+        }
         let full_text = pieces.join("\n");
         if full_text.is_empty() {
             continue;
@@ -1136,7 +1136,18 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Result<Vec<VersionRec
         let next_effs: Vec<Option<NaiveDate>> = (0..n)
             .map(|i| if i + 1 < n { Some(deduped[i + 1].effective) } else { None })
             .collect();
-        for (idx, mut v) in deduped.into_iter().enumerate() {
+        // 미래 조문의 보존 이동 대상 판본을 정하려면 각 판본이 원래 싣는 조문 키와
+        // 접미사까지 붙인 최종 mst 를 먼저 확정해 둔다.
+        let orig_keys: Vec<HashSet<(String, i64, i64)>> = deduped
+            .iter()
+            .map(|v| {
+                v.articles
+                    .iter()
+                    .map(|a| (a.part.clone(), a.jo, a.jo_br))
+                    .collect()
+            })
+            .collect();
+        for v in &mut deduped {
             if mst_counts.get(&v.mst).copied().unwrap_or(0) > 1 {
                 let eff_tag = v.effective.format("%Y%m%d").to_string();
                 let suffix = format!("_{eff_tag}");
@@ -1144,36 +1155,102 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Result<Vec<VersionRec
                     v.mst = format!("{}{suffix}", v.mst);
                 }
             }
+        }
+        let effs: Vec<NaiveDate> = deduped.iter().map(|v| v.effective).collect();
+        let mut idx = 0usize;
+        while idx < deduped.len() {
             let next_eff = next_effs[idx];
-            v.valid = format_daterange(v.effective, next_eff);
+            deduped[idx].valid = format_daterange(deduped[idx].effective, next_eff);
+            let had_articles = !deduped[idx].articles.is_empty();
             // 다음 판본 시행일 이후에 시작하는 조문을 이 판본 구간으로 되돌리지 않는다.
-            // 아직 시행되지 않은 조문이 과거 구간에 유효한 것으로 적재되기 때문이다.
-            // 그 조문은 시행일을 포함하는 뒤 판본이 싣고, 여기서는 경고와 함께 뺀다 (#745).
+            // 아직 시행되지 않은 조문이 과거 구간에 유효한 것으로 적재되기 때문이다 (#745).
+            // 시행일을 포함하는 뒤 판본이 같은 조문을 실으면 그쪽이 이기지만, 싣지 않으면
+            // 조문이 그대로 사라지므로 그 판본으로 옮겨 보존한다.
             let mut kept = Vec::new();
-            for mut a in std::mem::take(&mut v.articles) {
-                a.mst = v.mst.clone();
+            let mut moved: Vec<(usize, ArticleRow)> = Vec::new();
+            for mut a in std::mem::take(&mut deduped[idx].articles) {
+                a.mst = deduped[idx].mst.clone();
                 let a_start = match a.effective {
-                    Some(ae) if ae >= v.effective => ae,
-                    _ => v.effective,
+                    Some(ae) if ae >= deduped[idx].effective => ae,
+                    _ => deduped[idx].effective,
                 };
                 if let Some(ne) = next_eff {
                     if a_start >= ne {
-                        eprintln!(
-                            "경고: 판본 {} 의 조문 {}/{} 시행일 {} 가 다음 판본 시행일 {} 이후라 이 판본에서 뺌",
-                            v.mst,
-                            a.part,
-                            a.jo,
-                            a_start.format("%Y-%m-%d"),
-                            ne.format("%Y-%m-%d")
-                        );
+                        // 시행일을 포함하는 마지막 판본(없으면 마지막 판본)이 대상이다.
+                        let target = (idx + 1..n)
+                            .rev()
+                            .find(|&j| effs[j] <= a_start)
+                            .unwrap_or(n - 1);
+                        let already_carried = orig_keys[target]
+                            .contains(&(a.part.clone(), a.jo, a.jo_br))
+                            || moved.iter().any(|(t, m)| {
+                                *t == target && m.part == a.part && m.jo == a.jo && m.jo_br == a.jo_br
+                            })
+                            || deduped[target].articles.iter().any(|m| {
+                                m.part == a.part && m.jo == a.jo && m.jo_br == a.jo_br
+                            });
+                        if already_carried {
+                            eprintln!(
+                                "경고: 판본 {} 의 조문 {}/{} 시행일 {} 가 다음 판본 시행일 {} 이후라 이 판본에서 뺌 (뒤 판본이 같은 조문을 실음)",
+                                deduped[idx].mst,
+                                a.part,
+                                a.jo,
+                                a_start.format("%Y-%m-%d"),
+                                ne.format("%Y-%m-%d")
+                            );
+                        } else {
+                            eprintln!(
+                                "경고: 판본 {} 의 조문 {}/{} 시행일 {} 를 뒤 판본 {} 가 싣지 않아 그 판본으로 옮겨 보존함",
+                                deduped[idx].mst,
+                                a.part,
+                                a.jo,
+                                a_start.format("%Y-%m-%d"),
+                                deduped[target].mst
+                            );
+                            a.mst = deduped[target].mst.clone();
+                            moved.push((target, a));
+                        }
                         continue;
                     }
                 }
                 a.valid = format_daterange(a_start, next_eff);
                 kept.push(a);
             }
-            v.articles = kept;
-            resolved.push(v);
+            deduped[idx].articles = kept;
+            for (target, a) in moved {
+                deduped[target].articles.push(a);
+            }
+            // 미래 조문만 있던 판본은 비게 되는데, 조문 0건 검증으로 적재 전체를
+            // 실패시키지 않고 경고와 함께 이 판본만 제외한다. 원래부터 비어 있던
+            // 판본은 검증이 그대로 오류로 돌린다.
+            if had_articles && deduped[idx].articles.is_empty() {
+                eprintln!(
+                    "경고: 판본 {} 의 조문이 모두 미래 시행이라 뒤 판본으로 넘어가 이 판본을 제외함",
+                    deduped[idx].mst
+                );
+            } else {
+                let (eff, fetched) = (deduped[idx].effective, deduped[idx].fetched_on);
+                resolved.push(std::mem::replace(
+                    &mut deduped[idx],
+                    VersionRecord {
+                        mst: String::new(),
+                        law_id: String::new(),
+                        kind: String::new(),
+                        level: String::new(),
+                        name: String::new(),
+                        promulgated: None,
+                        promul_no: String::new(),
+                        effective: eff,
+                        valid: String::new(),
+                        raw_hash: String::new(),
+                        fetched_on: fetched,
+                        raw_xml: Vec::new(),
+                        articles: Vec::new(),
+                        dup_articles: 0,
+                    },
+                ));
+            }
+            idx += 1;
         }
     }
     // 접미사를 붙인 뒤에도 mst 가 법령을 가로질러 겹치면 적재 전에 보고한다 (#745).
@@ -1406,9 +1483,26 @@ pub fn build_load_sql(
             "DO $$ BEGIN IF EXISTS (SELECT 1 FROM public.law_version WHERE mst = {mst_q} AND law_id <> {law_q}) THEN RAISE EXCEPTION 'mst 충돌: % 가 다른 law_id 에 이미 쓰임 (이번 law_id %)', {mst_q}, {law_q}; END IF; END $$;"
         ));
         // 구간을 닫는 것은 하한이 이 판본 시행일보다 이른 조문만이다. 하한이 그 이후인
-        // 유예 조문을 옛 판본 시행일로 되돌려 닫지 않고, 뒤 판본이 싣도록 지운다 (#745).
+        // 유예 조문은 이 판본이 같은 조문을 실을 때만 지운다. 싣지 않으면 옛 판본에
+        // 남은 미래 조문을 보존해 시행일에 유효해지게 한다 (#745).
+        let carried_keys = if r.articles.is_empty() {
+            "false".to_string()
+        } else {
+            r.articles
+                .iter()
+                .map(|a| {
+                    format!(
+                        "(a.part = {} AND a.jo = {} AND a.jo_br = {})",
+                        sql_quote_str(&a.part),
+                        a.jo,
+                        a.jo_br
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        };
         lines.push(format!(
-            "WITH _del_art AS (DELETE FROM public.article a USING public.law_version v WHERE a.mst = v.mst AND a.law_id = {law_q} AND a.mst <> {mst_q} AND v.effective < {eff_sql} AND lower(a.valid) >= {eff_sql} RETURNING a.mst) INSERT INTO public.es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM _del_art;"
+            "WITH _del_art AS (DELETE FROM public.article a USING public.law_version v WHERE a.mst = v.mst AND a.law_id = {law_q} AND a.mst <> {mst_q} AND v.effective < {eff_sql} AND lower(a.valid) >= {eff_sql} AND ({carried_keys}) RETURNING a.mst) INSERT INTO public.es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM _del_art;"
         ));
         lines.push(format!(
             "WITH _upd_art AS (UPDATE public.article a SET valid = daterange(lower(a.valid), {eff_sql}, '[)') FROM public.law_version v WHERE a.mst = v.mst AND a.law_id = {law_q} AND a.mst <> {mst_q} AND v.effective < {eff_sql} AND lower(a.valid) < {eff_sql} AND (upper_inf(a.valid) OR upper(a.valid) > {eff_sql}) RETURNING a.mst), _upd_ver AS (UPDATE public.law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {law_q} AND mst <> {mst_q} AND effective < {eff_sql} AND (upper_inf(valid) OR upper(valid) > {eff_sql}) RETURNING mst) INSERT INTO public.es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"
@@ -1464,19 +1558,43 @@ fn write_sql_out_atomic(path: &Path, sql: &str) -> Result<()> {
         }
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("sql-out"),
-        std::process::id()
-    ));
-    let write_tmp = || -> Result<()> {
+    // 예측 가능한 이름에 미리 놓인 심볼릭 링크를 따라 쓰지 않도록, 유일한 이름을
+    // 배타 생성(create_new)하고 이미 있으면 다음 이름으로 넘어간다.
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("sql-out");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = None;
+    let mut tmp_file = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".{base}.tmp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => {
+                tmp = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let (Some(tmp), Some(mut f)) = (tmp, tmp_file) else {
+        bail!("--sql-out 임시 파일을 만들 수 없음: {}", path.display());
+    };
+    let write_tmp = |f: &mut fs::File| -> Result<()> {
         use std::io::Write;
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(sql.as_bytes())?;
         f.sync_all()?;
         Ok(())
     };
-    if let Err(e) = write_tmp().and_then(|_| fs::rename(&tmp, path).map_err(anyhow::Error::from)) {
+    if let Err(e) = write_tmp(&mut f).and_then(|_| {
+        drop(f);
+        fs::rename(&tmp, path).map_err(anyhow::Error::from)
+    }) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -1691,17 +1809,14 @@ pub fn run(args: &[String]) -> i32 {
         Err(e) => { eprintln!("적재 이력 시작 행 기록 실패: {e}"); return 1; }
     };
     let Some(log_id) = log_id else {
-        // id 를 못 읽어도 시작 행을 running 으로 남기지 않는다. 같은 수집일·종류의
-        // 가장 최근 running 행을 실패로 닫는다 (#745).
-        let close_sql = format!(
-            "UPDATE public.load_log SET finished_at = now(), status = 'failed', note = left(note || ' / 실패: 시작 행 id 를 읽지 못함', 4000) WHERE id = (SELECT max(id) FROM public.load_log WHERE status = 'running' AND snap_date = {}::date AND kinds = {});",
-            sql_quote_str(&fetched_on.format("%Y-%m-%d").to_string()),
-            sql_array_text(&db_kinds)
+        // 자기 시작 행을 특정할 수 없으면 닫지 않는다. 같은 수집일·종류의 최근
+        // running 행을 고르면 동시 적재의 행을 실패로 닫을 수 있다. 남은 행은
+        // 다음 적재의 잔류 정리(1시간 경과)가 닫는다.
+        eprintln!(
+            "적재 이력 시작 행의 id 를 읽지 못했습니다 (수집일 {}, 종류 {}). 자기 행을 특정할 수 없어 닫지 않으며, 잔류 정리가 나중에 닫습니다",
+            fetched_on.format("%Y-%m-%d"),
+            db_kinds.join(",")
         );
-        if let Err(mark) = pg.execute_script(&close_sql) {
-            eprintln!("적재 실패 상태 기록 실패: {mark}");
-        }
-        eprintln!("적재 이력 시작 행의 id 를 읽지 못했습니다");
         return 1;
     };
     let sql = build_load_sql(&records, fetched_on, &db_kinds, &note, Some(log_id));
@@ -2292,8 +2407,11 @@ mod tests {
         old.articles[0].effective = Some(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
         let new = mk_version("law:200", NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), prom, "2", "법률", "신판");
         let resolved = assign_valid_ranges(vec![old, new]).unwrap();
-        let old_res = resolved.iter().find(|r| r.mst == "law:100").unwrap();
-        assert!(old_res.articles.is_empty(), "미래 조문이 과거 판본에 남음");
+        assert!(
+            resolved.iter().all(|r| r.mst != "law:100"),
+            "미래 조문만 있던 판본은 비어 제외돼야 함"
+        );
+        validate_version_records(&resolved).unwrap();
         // 조문 0건·DB int 범위 초과·빈 id 검증
         let mut empty = mk_version("law:300", eff, prom, "1", "법률", "빈");
         empty.articles.clear();
@@ -2304,6 +2422,72 @@ mod tests {
         let mut noid = mk_version("law:302", eff, prom, "1", "법률", "무id");
         noid.law_id = "law:".into();
         assert!(validate_version_records(&[noid]).is_err());
+    }
+
+    #[test]
+    fn pr_790_future_article_preserved_addenda_order_and_tmp_link() {
+        let eff = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let prom = NaiveDate::from_ymd_opt(2024, 12, 1).unwrap();
+        // 뒤 판본이 싣지 않는 미래 조문은 사라지지 않고 시행일을 포함하는 판본으로 옮겨진다
+        let mut old = mk_version("law:100", eff, prom, "1", "법률", "구판");
+        let future = ArticleRow {
+            mst: old.mst.clone(),
+            law_id: old.law_id.clone(),
+            part: "본칙".into(),
+            jo: 3,
+            jo_br: 0,
+            ord: 0,
+            effective: Some(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()),
+            valid: format_daterange(eff, None),
+            title: "미래".into(),
+            body: json!({"code": 3000, "deleted": false, "paras": []}),
+            text: "미래 조문".into(),
+        };
+        old.articles.push(future);
+        let mut new = mk_version(
+            "law:200",
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            prom,
+            "2",
+            "법률",
+            "신판",
+        );
+        new.articles[0].jo = 2;
+        let resolved = assign_valid_ranges(vec![old, new]).unwrap();
+        let new_res = resolved.iter().find(|r| r.mst == "law:200").unwrap();
+        let moved = new_res.articles.iter().find(|a| a.jo == 3).expect("미래 조문 보존");
+        assert_eq!(moved.mst, "law:200");
+        assert_eq!(moved.valid, "[2027-01-01,)");
+        assert!(resolved.iter().find(|r| r.mst == "law:100").unwrap().articles.iter().all(|a| a.jo != 3));
+        validate_version_records(&resolved).unwrap();
+        // 적재 SQL 도 이 판본이 싣지 않는 옛 미래 조문을 지우지 않는다
+        let sql = build_load_sql(&resolved, eff, &["law".into()], "t", Some(1));
+        assert!(sql.contains("(a.part = '본칙' AND a.jo = 3 AND a.jo_br = 0)"), "{sql}");
+
+        // 부칙내용 앞·중간·뒤 본문이 문서 순서대로 조립된다
+        let mut seen = HashMap::new();
+        let mut dups = 0;
+        let rows = extract_addenda_articles(
+            "<법령><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자>제1조(시행일) 시행한다.<부칙내용>제2조(경과조치) 종전 규정에 따른다.</부칙내용>제3조(적용례) 적용한다.</부칙단위></부칙></법령>",
+            "law:1", "law:001", eff, &mut seen, &mut dups,
+        ).unwrap();
+        assert_eq!(rows.iter().map(|r| r.jo).collect::<Vec<_>>(), vec![1, 2, 3], "{:?}", rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>());
+
+        // 예측 가능한 임시 이름에 미리 놓인 심볼릭 링크를 따라 쓰지 않는다
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("klaw_db_790_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            let victim = tmp.join("victim.txt");
+            fs::write(&victim, "원본").unwrap();
+            let planted = tmp.join(format!(".out.sql.tmp-{}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &planted).unwrap();
+            write_sql_out_atomic(&tmp.join("out.sql"), "SELECT 1;\n").unwrap();
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "원본");
+            assert_eq!(fs::read_to_string(tmp.join("out.sql")).unwrap(), "SELECT 1;\n");
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 
     #[test]
