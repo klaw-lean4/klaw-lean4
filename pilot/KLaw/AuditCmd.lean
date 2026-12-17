@@ -32,19 +32,27 @@ private def onlyCommentsOrWs : List Char → Bool → Nat → Bool
 
 elab tk:"#audit_axioms" : command => do
   let fm ← getFileMap
-  match tk.getTailPos? with
-  | none => throwError "axiom audit FAILED: missing source position for #audit_axioms"
-  | some tailPos =>
+  match tk.getPos?, tk.getTailPos? with
+  | some pos, some tailPos =>
+    -- 다른 모듈의 매크로가 인용으로 복사한 토큰은 위치가 그 정의 파일 기준이다. 이 파일의 같은 자리에
+    -- `#audit_axioms` 글자가 없으면 매크로 경유 호출로 보고 거부한다 (#607).
+    if tailPos.byteIdx > fm.source.rawEndPos.byteIdx || pos.byteIdx > tailPos.byteIdx ||
+        String.Pos.Raw.extract fm.source ⟨pos.byteIdx⟩ ⟨tailPos.byteIdx⟩ != "#audit_axioms" then
+      throwError "axiom audit FAILED: #audit_axioms 는 현재 파일에 직접 써야 한다 (매크로 경유 호출 거부)"
     let rest := String.Pos.Raw.extract fm.source ⟨tailPos.byteIdx⟩ fm.source.rawEndPos
     if !onlyCommentsOrWs rest.toList false 0 then
       throwError "axiom audit FAILED: trailing declarations or commands after #audit_axioms"
+  | _, _ => throwError "axiom audit FAILED: missing source position for #audit_axioms"
+  -- 기준 경로는 툴체인의 라이브러리 디렉터리다. `findOLean` 탐색 결과로 만들면 프로젝트에
+  -- `Init/Prelude.lean` 같은 그림자 모듈을 두어 접두사를 프로젝트 빌드 디렉터리로 바꿀 수 있고,
+  -- 그러면 프로젝트 모듈이 감사에서 빠진다 (#607).
   let sysLibPrefix? : Option String ← do
     try
-      let pInit ← IO.FS.realPath (← Lean.findOLean `Init.Prelude)
-      pure <| (pInit.parent.bind (·.parent)).map (fun d =>
-        let s := d.toString
-        let sep := System.FilePath.pathSeparator.toString
-        if s.endsWith sep then s else s ++ sep)
+      let lib ← getLibDir (← findSysroot)
+      let p ← IO.FS.realPath lib
+      let s := p.toString
+      let sep := System.FilePath.pathSeparator.toString
+      pure <| some (if s.endsWith sep then s else s ++ sep)
     catch _ =>
       pure none
   let env ← getEnv

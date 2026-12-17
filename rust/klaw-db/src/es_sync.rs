@@ -63,7 +63,7 @@ pub fn sync_outbox(
     bulk_chunk: usize,
 ) -> Result<Value> {
     if batch_size == 0 {
-        bail!("batch_size 는 1 이상이어야 합니다");
+        bail!("batch_size는 1 이상이어야 함");
     }
     let mut last_seq = get_last_seq(pg, consumer)?;
     let mut events_processed = 0usize;
@@ -145,6 +145,31 @@ pub fn sync_outbox(
     }))
 }
 
+/// 색인·별칭 이름 하나인지 검사한다. Elasticsearch 이름 규칙(소문자·숫자·`.`, `_`, `-`,
+/// `_`·`-`·`+` 로 시작 불가)을 강제해 `articles_v1,articles_v2` 나 `articles_v1*` 같은
+/// 목록·와일드카드가 활성 색인 보호를 비껴가지 못하게 한다 (#620).
+pub fn check_index_name(what: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("{what} 가 비어 있습니다");
+    }
+    if name.len() > 255 {
+        bail!("{what} ({name}) 가 255바이트를 넘습니다");
+    }
+    if name == "." || name == ".." {
+        bail!("{what} ({name}) 는 색인 이름으로 쓸 수 없습니다");
+    }
+    if name.starts_with('_') || name.starts_with('-') || name.starts_with('+') {
+        bail!("{what} ({name}) 는 '_'·'-'·'+' 로 시작할 수 없습니다");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("{what} ({name}) 에는 소문자·숫자·'.'·'_'·'-' 만 쓸 수 있습니다");
+    }
+    Ok(())
+}
+
 pub fn full_reindex(
     pg: &PgClient,
     es: &EsClient,
@@ -158,6 +183,9 @@ pub fn full_reindex(
     if page_size == 0 {
         bail!("page_size 는 1 이상이어야 합니다");
     }
+    // 이름 하나가 아니면 아래 활성 색인 보호(문자열 동등 비교)를 비껴갈 수 있으므로 먼저 거부한다.
+    check_index_name("--new-index", new_index)?;
+    check_index_name("--alias", alias)?;
     if new_index == alias {
         bail!("--new-index ({new_index}) 는 --alias ({alias}) 와 같을 수 없습니다");
     }
@@ -255,12 +283,9 @@ pub fn run(args: &[String]) -> i32 {
                 match rest[j].as_str() {
                     "--target" if j + 1 < rest.len() => { target = rest[j + 1].clone(); j += 2; }
                     "--batch-size" if j + 1 < rest.len() => {
-                        match rest[j + 1].parse::<usize>() {
-                            Ok(n) if n > 0 => batch_size = n,
-                            _ => {
-                                eprintln!("es-sync sync: 유효하지 않은 --batch-size: {}", rest[j + 1]);
-                                return 2;
-                            }
+                        match super::parse_positive_usize("--batch-size", &rest[j + 1]) {
+                            Ok(v) => batch_size = v,
+                            Err(e) => { eprintln!("es-sync sync: {e}"); return 2; }
                         }
                         j += 2;
                     }
@@ -311,6 +336,8 @@ mod tests {
         indices: BTreeMap<String, (BTreeMap<String, Value>, BTreeMap<String, Value>)>,
         aliases: BTreeMap<String, Vec<String>>,
         fail_delete_index: Option<String>,
+        // _delete_by_query 가 version_conflicts 를 돌려주는 mst (충돌 문서는 지워지지 않는다)
+        conflict_mst: Option<String>,
     }
 
     fn spawn_mock_es(state: Arc<Mutex<MockEsState>>) -> (String, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
@@ -415,13 +442,18 @@ mod tests {
                         let idx = p.trim_start_matches('/').trim_end_matches("/_delete_by_query");
                         let q: Value = serde_json::from_str(&body).unwrap();
                         let mst = q["query"]["term"]["mst"].as_str().unwrap_or("");
-                        let mut deleted = 0usize;
-                        if let Some((searchable, _pending)) = st.indices.get_mut(idx) {
-                            let before = searchable.len();
-                            searchable.retain(|_, doc| doc["mst"].as_str() != Some(mst));
-                            deleted = before - searchable.len();
+                        if st.conflict_mst.as_deref() == Some(mst) {
+                            // conflicts=proceed: 문서는 남고 version_conflicts 만 올라간다.
+                            (200, json!({"deleted": 0, "failures": [], "version_conflicts": 1, "timed_out": false}).to_string())
+                        } else {
+                            let mut deleted = 0usize;
+                            if let Some((searchable, _pending)) = st.indices.get_mut(idx) {
+                                let before = searchable.len();
+                                searchable.retain(|_, doc| doc["mst"].as_str() != Some(mst));
+                                deleted = before - searchable.len();
+                            }
+                            (200, json!({"deleted": deleted, "failures": [], "version_conflicts": 0, "timed_out": false}).to_string())
                         }
-                        (200, json!({"deleted": deleted, "failures": []}).to_string())
                     }
                     ("GET", p) if p.ends_with("/_count") => {
                         let idx = p.trim_start_matches('/').trim_end_matches("/_count");
@@ -475,14 +507,6 @@ mod tests {
     }
 
     #[test]
-    fn es_sync_rejects_zero_or_invalid_batch_size() {
-        let rc_zero = run(&["sync".into(), "--batch-size".into(), "0".into()]);
-        assert_eq!(rc_zero, 2);
-        let rc_nan = run(&["sync".into(), "--batch-size".into(), "abc".into()]);
-        assert_eq!(rc_nan, 2);
-    }
-
-    #[test]
     fn es_sync_prevents_ghost_docs_and_protects_active_alias_and_drop_old_errors() {
         let dir = std::env::temp_dir().join(format!("klaw_es_sync_620_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -530,6 +554,21 @@ mod tests {
         assert!(full_reindex(&pg, &es, "articles_v1", "articles", "es-articles", None, 100, false).is_err());
         assert!(es.index_exists("articles_v1").unwrap());
 
+        // 2b) 색인 이름 하나가 아닌 --new-index(쉼표 목록·와일드카드·대문자·공백)도 선삭제 전에 거부되어야 함 (#620)
+        for bad in ["articles_v1,articles_v2", "articles_v1*", "*", "_all", "Articles_V3", "articles v3", "-articles_v3"] {
+            assert!(
+                full_reindex(&pg, &es, bad, "articles", "es-articles", None, 100, false).is_err(),
+                "--new-index {bad:?} 를 받아들임"
+            );
+        }
+        assert!(es.index_exists("articles_v1").unwrap());
+        assert!(es.switch_alias("articles", "articles_v1,articles_v2", true).is_err());
+
+        // 2c) _delete_by_query 가 version_conflicts 를 돌려주면 문서가 남은 채 last_seq 만 전진하지 않도록 오류
+        es_state.lock().unwrap().conflict_mst = Some("M2".into());
+        assert!(es.delete_by_mst("articles_v1", "M2").is_err(), "version_conflicts 를 무시함");
+        es_state.lock().unwrap().conflict_mst = None;
+
         // 3) switch_alias --drop-old 에서 구 색인 삭제가 HTTP 500 이면 오류를 전파해야 함
         es.create_index("articles_v2", None, "30s").unwrap();
         es_state.lock().unwrap().fail_delete_index = Some("articles_v1".into());
@@ -538,5 +577,17 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_rejects_malformed_or_zero_batch_size() {
+        for bad in ["abc", "0", "-1", "1.5"] {
+            let rc = run(&[
+                "--es-url".into(), "http://127.0.0.1:1".into(),
+                "sync".into(),
+                "--batch-size".into(), bad.into(),
+            ]);
+            assert_eq!(rc, 2, "es-sync sync --batch-size {bad} 손상값은 거부해야 함");
+        }
     }
 }
