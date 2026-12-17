@@ -1544,22 +1544,28 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 let Some(r) = mk.mkref(code, pno, ino, &t, ms, me, &tg, part, ppara, pitem, mok) else {
                     continue;
                 };
-                if !truthy(&mk.refs[r].dst) {
-                    continue;
-                }
                 mk.refs[r].extra.push(Extra::Relative);
                 let key = (ps, pe);
-                if let Some(&why) = doubt_spans.get(&key) {
+                // 앞 목의 표시를 이어받고, 이 목 자리도 기록해 뒤따르는 목(`나목·다목`)까지 전파한다.
+                let doubt = doubt_spans.get(&key).copied();
+                if let Some(why) = doubt {
                     mk.refs[r].extra.push(Extra::Doubt(why));
+                    doubt_spans.insert((ms, me), why);
                 }
                 if bare_spans.contains(&key) {
                     mk.refs[r].extra.push(Extra::Bare);
+                    bare_spans.insert((ms, me));
                 }
                 if same_law_spans.contains(&key) {
                     mk.refs[r].extra.push(Extra::SameLaw);
+                    same_law_spans.insert((ms, me));
                 }
-                mk.refs[r].extra.push(Extra::Subs(subs_at(me)));
-                junyong.push(r);
+                // 미등록 법령을 가리키는 목에는 준용 간선(치환쌍)을 붙이지 않지만,
+                // 이전 사슬 원소와 같이 relative 인용으로는 남긴다.
+                if truthy(&mk.refs[r].dst) {
+                    mk.refs[r].extra.push(Extra::Subs(subs_at(me)));
+                    junyong.push(r);
+                }
                 anchors.push(Anchor { s: ms, e: me, tgt: Some(tg), art: part, para: ppara, item: pitem, mok, unit: b'm' });
             }
         }
@@ -2217,6 +2223,72 @@ mod tests {
         };
         let out_unres = resolve_one(&unres, &ctx);
         assert!(out_unres.junyong.is_empty(), "미등록 법령 병렬 준용은 간선을 내면 안 됨: {:?}", out_unres.junyong);
+
+        // 미등록 법령의 목 사슬(`가목 및 나목`)도 준용 간선은 내지 않지만, 뒤 목은 relative 인용으로 남는다.
+        let unres_mok = Law {
+            id: "001002".into(),
+            name: "준용원본법 시행령".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(13000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![para("「미등록법」 제4조제1항제1호가목 및 나목을 준용한다.")],
+                own_name: None,
+            }],
+        };
+        let out_um = resolve_one(&unres_mok, &ctx);
+        assert!(out_um.junyong.is_empty(), "미등록 법령 목 준용은 간선을 내면 안 됨: {:?}", out_um.junyong);
+        let nm = out_um.refs.iter().find(|r| r.dst_mok == 2).expect("나목 인용이 사라짐");
+        assert!(nm.extra.iter().any(|e| matches!(e, Extra::Relative)), "나목 인용에 relative 표시가 없음");
+    }
+
+    /// #639: 별표 문서의 목 준용 사슬(`가목 및 나목·다목`)에서 앞 목의 표시(bare·doubt)가 뒤 목까지 전파된다.
+    #[test]
+    fn junyong_mok_chain_propagates_flags() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "G2".into(),
+            kind: "대통령령".into(),
+            name: "갑법 시행령".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(32000), deleted: false }],
+        });
+        ctx.finish();
+        let para = |t: &str| Para { no: PInt::small(1), text: t.into(), deleted: false, items: vec![] };
+        let annex = Law {
+            id: "A1".into(),
+            name: "갑법 시행령 별표".into(),
+            doc: "licbyl".into(),
+            own_name: Some("갑법 시행령".into()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(600_000_001),
+                text: "[별표 1] 기준표".into(),
+                deleted: false,
+                paras: vec![para("종전의 제32조제1항제1호가목 및 나목·다목을 준용한다.")],
+                own_name: None,
+            }],
+        };
+        let out = resolve_one(&annex, &ctx);
+        assert_eq!(out.junyong.len(), 3, "목 준용 간선 셋이 나와야 함: {:?}", out.junyong);
+        for i in 1..out.refs.len() {
+            let r = &out.refs[i];
+            assert!(r.extra.iter().any(|e| matches!(e, Extra::Relative)), "ref#{i} relative 누락");
+            assert!(r.extra.iter().any(|e| matches!(e, Extra::Bare)), "ref#{i} bare 누락");
+            assert!(
+                r.extra.iter().any(|e| matches!(e, Extra::Doubt("oldVersion"))),
+                "ref#{i} doubt 누락: {:?}",
+                r.dst_mok
+            );
+        }
     }
 
     /// #639: `이 영`·`같은 규칙`·`각 목` 표기도 준용 서술로 인정해야 한다.
