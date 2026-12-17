@@ -255,6 +255,11 @@ impl Publisher {
     /// `src` 를 `dst` 에 맞춘다. 심볼릭 링크는 따라가지 않고 건너뛰며(순환·밖 경로 복사 방지),
     /// `src` 에서 지워진 파일은 `dst` 에서도 지운다(#735: vault 에 남던 문제).
     fn sync_tree(src: &Path, dst: &Path, errors: &mut Vec<String>) -> std::io::Result<()> {
+        if let Ok(dmeta) = fs::symlink_metadata(dst) {
+            if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+                fs::remove_file(dst)?;
+            }
+        }
         fs::create_dir_all(dst)?;
         let mut seen: BTreeSet<std::ffi::OsString> = BTreeSet::new();
         for entry in fs::read_dir(src)? {
@@ -272,6 +277,17 @@ impl Publisher {
                 continue;
             }
             seen.insert(entry.file_name());
+            // 대상이 이미 있는데 유형이 다르면(파일↔디렉터리, 링크) 먼저 지운다.
+            // 안 그러면 copy/create_dir_all 실패로 매 실행 같은 자리에서 막힌다(#743 재리뷰).
+            if let Ok(tmeta) = fs::symlink_metadata(&target) {
+                if tmeta.file_type().is_symlink() || tmeta.is_dir() != meta.is_dir() {
+                    if tmeta.is_dir() && !tmeta.file_type().is_symlink() {
+                        fs::remove_dir_all(&target)?;
+                    } else {
+                        fs::remove_file(&target)?;
+                    }
+                }
+            }
             if meta.is_dir() {
                 Self::sync_tree(&p, &target, errors)?;
             } else {
@@ -808,6 +824,20 @@ mod tests {
             errors.iter().any(|e| e.contains("심볼릭 링크")),
             "건너뛴 이유를 남긴다: {errors:?}"
         );
+        // 유형이 바뀐 항목(파일→디렉터리, 디렉터리→파일)도 막히지 않고 맞춰진다(#743 재리뷰).
+        fs::remove_file(src.join("today.md")).unwrap();
+        fs::create_dir_all(src.join("today.md")).unwrap();
+        fs::write(src.join("today.md/inner.md"), "inner\n").unwrap();
+        fs::create_dir_all(dst.join("plain.md")).unwrap();
+        fs::write(dst.join("plain.md/stale.md"), "stale\n").unwrap();
+        fs::write(src.join("plain.md"), "plain\n").unwrap();
+        let mut errors2 = Vec::new();
+        Publisher::sync_tree(&src, &dst, &mut errors2).expect("유형 불일치 동기화");
+        assert_eq!(
+            fs::read_to_string(dst.join("today.md/inner.md")).unwrap(),
+            "inner\n"
+        );
+        assert_eq!(fs::read_to_string(dst.join("plain.md")).unwrap(), "plain\n");
         let _ = fs::remove_dir_all(&state);
     }
 }

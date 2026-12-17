@@ -228,10 +228,11 @@ fn matches_keep(path: &Path, name: &str, keep_patterns: &[String]) -> bool {
         full.clone()
     };
     keep_patterns.iter().any(|pat| {
+        // 끝 슬래시는 디렉터리 표기일 뿐이라 걷어낸 값으로 견준다(#743 재리뷰:
+        // `~/builds/keep-gold/`·`~/builds/keep-*/` 가 무효라 삭제될 수 있었다).
+        let pat = pat.trim_end_matches('/');
         if pat.contains('/') {
-            fnmatch_glob(pat, &full)
-                || fnmatch_glob(pat, &tilde_form)
-                || pat.trim_end_matches('/') == full
+            fnmatch_glob(pat, &full) || fnmatch_glob(pat, &tilde_form)
         } else {
             fnmatch_glob(pat, name)
         }
@@ -947,6 +948,20 @@ mod tests {
         let keep_name = vec!["keep-*".to_string()];
         assert!(matches_keep(&p, "keep-gold", &keep_name));
         assert!(!matches_keep(&home.join("builds/other"), "other", &keep_name));
+        // 끝 슬래시가 있는 경로 패턴도 후보를 지킨다(#743 재리뷰 차단).
+        for pat in ["~/builds/keep-gold/", "~/builds/keep-*/", "~/builds/keep-gold//"] {
+            assert!(
+                matches_keep(&p, "keep-gold", &[pat.to_string()]),
+                "끝 슬래시 패턴 `{pat}` 이 무효가 되면 안 된다"
+            );
+        }
+        let keep_abs_slash = vec![format!("{}/builds/keep-gold/", home.display())];
+        assert!(matches_keep(&p, "keep-gold", &keep_abs_slash));
+        assert!(!matches_keep(
+            &home.join("builds/other"),
+            "other",
+            &["~/builds/keep-*/".to_string()]
+        ));
     }
 
     #[test]

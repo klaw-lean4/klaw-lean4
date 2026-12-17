@@ -7,6 +7,7 @@
 
 use klaw_ops::{
     install_stop_handlers, json_escape, now_unix, run_limited, stop_requested, tail_chars,
+    write_atomic,
 };
 use std::collections::BTreeSet;
 use std::env;
@@ -524,7 +525,7 @@ fn main() {
     // 이전 실행이 남긴 `crit` 상태 파일이 그대로 남지 않게, 시작 상태를 먼저 적는다.
     if !status_file.is_empty() && !dry_run {
         let payload = status_payload("ok", "", "start", None, &[], &[], &[], &startup_errors);
-        if let Err(e) = fs::write(&status_file, &payload) {
+        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
             eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
             exit_code = 1;
         }
@@ -621,7 +622,7 @@ fn main() {
                         status_payload(nxt, level, "ok", Some(s), &actions, &fv, &sv, &errors);
                     println!("{payload}");
                     if !status_file.is_empty() && !dry_run {
-                        if let Err(e) = fs::write(&status_file, &payload) {
+                        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
                             eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
                             exit_code = 1;
                         }
@@ -663,7 +664,7 @@ fn main() {
                     );
                     println!("{payload}");
                     if !status_file.is_empty() && !dry_run {
-                        if let Err(e) = fs::write(&status_file, &payload) {
+                        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
                             eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
                             exit_code = 1;
                         }
