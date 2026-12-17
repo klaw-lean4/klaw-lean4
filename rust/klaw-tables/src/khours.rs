@@ -2047,20 +2047,19 @@ pub fn main(args: &[String]) {
     let laws_path = laws_path.expect("--laws 필요");
     let out = out.expect("--out 필요");
     std::fs::create_dir_all(&out).unwrap();
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let mut files = Vec::new();
-    if !files_list.is_empty() && Path::new(&files_list).exists() {
-        if let Ok(s) = fs::read_to_string(&files_list) {
-            for ln in s.lines() {
-                if !ln.is_empty() {
-                    files.push(ln.to_string());
-                }
-            }
-        }
-    }
+    // 목록 파일이 없거나 읽히지 않으면 조용히 빈 목록으로 돌지 않는다 (#765).
+    let files = if files_list.is_empty() {
+        Vec::new()
+    } else {
+        crate::cli::read_files_list(&files_list).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        })
+    };
     match run(&laws, &out, no_lean, &date, &files) {
         Ok(res) => println!("{}", res.dumps()),
         Err(e) => {
@@ -2076,21 +2075,18 @@ mod tests {
 
     #[test]
     fn families_binds_decree_to_non_context_parent_despite_context_shadow() {
-        let act_raw = Law::from_line(
+        let act_raw = crate::law::law_of(
             r#"{"id":"ACT_RAW","name":"근로시험법","kind":"법률","context":false,"articles":[]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let dec_raw = Law::from_line(
+            false,
+        );
+        let dec_raw = crate::law::law_of(
             r#"{"id":"DEC_RAW","name":"근로시험법 시행령","kind":"대통령령","context":false,"articles":[]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let act_ctx = Law::from_line(
+            false,
+        );
+        let act_ctx = crate::law::law_of(
             r#"{"id":"ACT_CTX","name":"근로시험법","kind":"법률","context":true,"articles":[]}"#,
-        )
-        .unwrap()
-        .unwrap();
+            false,
+        );
         let fams = families(&[act_raw, dec_raw, act_ctx], &[]);
         assert_eq!(fams.get("DEC_RAW"), fams.get("ACT_RAW"));
         assert_ne!(fams.get("DEC_RAW"), fams.get("ACT_CTX"));
@@ -2125,16 +2121,14 @@ mod tests {
         fs::write(&pa, xml_a).unwrap();
         fs::write(&pb, xml_b).unwrap();
 
-        let law_a = Law::from_line(
+        let law_a = crate::law::law_of(
             r#"{"id":"100001","name":"근로기한법","kind":"법률","file":"dup.xml","context":false,"articles":[{"code":2000,"text":"제2조(근로시간) 1주 간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let law_b = Law::from_line(
+            false,
+        );
+        let law_b = crate::law::law_of(
             r#"{"id":"777777","name":"무관한법","kind":"법률","file":"dup.xml","context":false,"articles":[{"code":1000,"text":"제1조(목적) 목적.","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
+            false,
+        );
 
         let files = vec![pa.to_string_lossy().into_owned(), pb.to_string_lossy().into_owned()];
         run(&[law_a, law_b], &out, false, "20261209", &files).unwrap();

@@ -1186,7 +1186,7 @@ pub fn main(args: &[String]) {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global();
     }
     std::fs::create_dir_all(&out).unwrap();
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -1210,7 +1210,7 @@ mod tests {
     use super::*;
 
     fn law(raw: &str) -> Law {
-        Law::from_line(raw).unwrap().unwrap()
+        crate::law::law_of(raw, false)
     }
 
     #[test]

@@ -1650,7 +1650,7 @@ pub fn main(args: &[String]) {
     let out = out.expect("--out");
     std::fs::create_dir_all(&out).unwrap();
 
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -1896,7 +1896,7 @@ mod tests {
         );
 
         // 같은 항에 호별로 상이한 법정형이 있을 때 제2항 준용이 모든 호의 형량을 상속해야 함 (#562)
-        let law = Law::from_line(r#"{
+        let law = crate::law::law_of(r#"{
             "id": "L2",
             "name": "형벌시험법",
             "kind": "법률",
@@ -1920,7 +1920,7 @@ mod tests {
                     }
                 ]
             }]
-        }"#).unwrap().unwrap();
+        }"#, false);
         let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
         let (crimes, _, _) = scan_penalties(&[law], &frame);
         let inherited: Vec<i64> = crimes
@@ -1933,7 +1933,7 @@ mod tests {
 
     #[test]
     fn klimit_handles_subs_pen_end_item_targets_and_missing_table() {
-        let law = Law::from_line(r#"{
+        let law = crate::law::law_of(r#"{
             "id": "L3",
             "name": "형벌확장법",
             "kind": "법률",
@@ -1978,7 +1978,7 @@ mod tests {
                     ]
                 }
             ]
-        }"#).unwrap().unwrap();
+        }"#, false);
         let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
         let (crimes, _, _) = scan_penalties(&[law.clone()], &frame);
         assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1000 && c.pens == vec![("imp", 24)]));
