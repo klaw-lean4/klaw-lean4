@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 // ------------------------------------------------------------ 상수 (klawc.py 와 같은 이름)
 
 const CIRCLED: &str = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿";
-const GANADA: &str = "가나다라마바사아자차카타파하";
+const GANADA: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 const INFO_TAGS: &[&str] = &["기본정보", "자치법규기본정보", "행정규칙기본정보"];
 const ID_TAGS: &[&str] = &["법령ID", "자치법규ID", "행정규칙ID", "법령일련번호", "자치법규일련번호", "행정규칙일련번호"];
 const NAME_TAGS: &[&str] = &["법령명_한글", "법령명한글", "자치법규명", "행정규칙명", "법령명"];
@@ -2013,5 +2013,40 @@ mod json_tests {
         assert_ne!(p0.context, p1.context);
         assert_eq!(p0.roundtrip_checked + p1.roundtrip_checked, 2);
         assert_eq!(p0.roundtrip_ok + p1.roundtrip_ok, 2);
+    }
+
+    #[test]
+    fn ganada_supports_28_moks_geo_through_heo() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>006210</법령ID>
+                <법령명_한글>목확장시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20260101</시행일자>
+            </기본정보>
+            <조문>
+                <조문단위>
+                    <조문번호>1</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제1조(목록)</조문내용>
+                    <항>
+                        <항번호>①</항번호>
+                        <항내용>① 다음 각 목과 같다.</항내용>
+                        <호>
+                            <호번호>1.</호번호>
+                            <호내용>1. 항목</호내용>
+                            <목><목번호>가.</목번호><목내용>가. 첫째</목내용></목>
+                            <목><목번호>하.</목번호><목내용>하. 열넷째</목내용></목>
+                            <목><목번호>거.</목번호><목내용>거. 열다섯째</목내용></목>
+                            <목><목번호>허.</목번호><목내용>허. 스물여덟째</목내용></목>
+                        </호>
+                    </항>
+                </조문단위>
+            </조문>
+        </법령>"#;
+        let law = super::parse_law_bytes("006210.xml", xml.as_bytes(), false, None, false).unwrap();
+        let subs = &law.articles[0].paras[0].items[0].subs;
+        let nos: Vec<super::Int> = subs.iter().map(|s| s.no.clone()).collect();
+        assert_eq!(nos, vec![super::Int::Small(1), super::Int::Small(14), super::Int::Small(15), super::Int::Small(28)]);
     }
 }

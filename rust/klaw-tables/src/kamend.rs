@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 
 const NATIONAL_BASE: [&str; 5] = ["소득세법", "법인세법", "조세특례제한법", "상속세및증여세법", "부가가치세법"];
 const LOCAL: [&str; 2] = ["지방세법", "지방세특례제한법"];
-const MOK: &str = "가나다라마바사아자차카타파하";
+const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 const WINDOW: usize = 256;
 
 pub fn is_national(name: &str) -> bool {

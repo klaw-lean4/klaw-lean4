@@ -9,7 +9,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const GANADA: &[char] = &['가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하'];
+const GANADA: &[char] = &[
+    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
+    '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
+];
 const DEFAULT_TEMPLATE: &str = include_str!("../../../db/es_index_template.json");
 
 pub fn load_index_template(
@@ -437,11 +440,11 @@ mod tests {
             "law_name": "민법", "part": "본칙", "jo": 1, "jo_br": 2, "ord": 0,
             "effective": "2025-01-01", "valid": "[2025-01-01,)",
             "title": "제목", "text": "본문",
-            "body": {"paras": [{"no": 1, "items": [{"no": 2001, "subs": [{"no": 1}]}]}]}
+            "body": {"paras": [{"no": 1, "items": [{"no": 2001, "subs": [{"no": 1}, {"no": 15}, {"no": 28}]}]}]}
         });
         let (id, doc) = article_row_to_es_doc(&row, 42).unwrap();
         assert_eq!(id, "law:1:본칙:1:2:0");
         assert_eq!(doc["jo_label"], "제1조의2");
-        assert_eq!(doc["items"], json!(["1.2의1", "1.2의1.가"]));
+        assert_eq!(doc["items"], json!(["1.2의1", "1.2의1.가", "1.2의1.거", "1.2의1.허"]));
     }
 }

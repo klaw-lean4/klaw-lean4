@@ -293,9 +293,9 @@ macro_rules! rx {
 }
 
 // CITE: 파이썬의 두 뒤보기 `(?<![가-힣])` 는 뺐다. 그 갈래로 맞으면 바로 앞 글자를 보고, 한글이면 한 글자 뒤에서 다시 찾는다(cite_iter).
-rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
+rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?");
 rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로|이|가)\s*정(?:한다|하는|할|하여|하되)");
-rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
+rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
 rx!(sub_rx, r#"["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)"#);
 rx!(jun_this_case_rx, r"^준용한다\.?\s*이\s*경우");
 rx!(lawname_rx, r"「([^」]{1,80})」");
@@ -320,7 +320,7 @@ rx!(alias_paren_tail_rx, r"\s*\(\s*이하[^)]{0,40}\)\s*(?:중\s*)?\z");
 rx!(frag_tok_rx, r"본문|단서|전단|후단|각\s?호\s?외의\s?부분|\s*\([^)]{0,80}\)");
 rx!(sent_da_split_rx, r"다\.\s");
 rx!(heading_rx, r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
-rx!(rel_tok_rx, r"(?:같은|이|동)\s?(?:조|항|호)|제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정");
+rx!(rel_tok_rx, r"(?:같은|이|동)\s?(?:조|항|호)|제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정");
 
 /// `REL_TOK.sub("", s)`: `(?:같은|이|동)\s?(?:조|항|호)(?![가-힣])` 의 부정 앞보기를 손으로 확인한다 (#193).
 fn strip_rel_toks(s: &str) -> String {
@@ -2040,5 +2040,46 @@ mod tests {
         let deleg_tos: Vec<&str> = sout.deleg.iter().map(|d| d.to.as_str()).collect();
         assert!(deleg_tos.contains(&"대통령령"), "대통령령이 정하는 누락 (#559): {deleg_tos:?}");
         assert!(deleg_tos.contains(&"조례"), "조례가 정하는 누락 (#559): {deleg_tos:?}");
+    }
+
+    #[test]
+    fn resolve_supports_geo_through_heo_mok_citations() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "L621".into(),
+            kind: "법률".into(),
+            name: "목시험법".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![
+                ArtHead { code: PInt::small(1000), deleted: false },
+                ArtHead { code: PInt::small(2000), deleted: false },
+            ],
+        });
+        ctx.finish();
+        let law = Law {
+            id: "L621".into(),
+            name: "목시험법".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(2000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "제1조제1항제1호거목 및 제1조제1항제1호허목과 같은 조 제1항제1호너목에 따른다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let out = resolve_one(&law, &ctx);
+        let moks: Vec<i64> = out.refs.iter().map(|r| r.dst_mok).collect();
+        assert_eq!(moks, vec![15, 28, 16]);
     }
 }

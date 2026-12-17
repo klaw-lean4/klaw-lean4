@@ -22,7 +22,10 @@ use std::sync::OnceLock;
 pub type R<T> = Result<T, String>;
 type Obj = Map<String, Value>;
 
-const GANADA: &[&str] = &["가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하"];
+const GANADA: &[&str] = &[
+    "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하",
+    "거", "너", "더", "러", "머", "버", "서", "어", "저", "처", "커", "터", "퍼", "허",
+];
 
 // ------------------------------------------------------------ 정규식 (klawc.py 와 같은 이름)
 
@@ -39,9 +42,9 @@ macro_rules! re_static {
     };
 }
 
-re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하]목)?\s*(?:(?:및|,|·|ㆍ|부터|까지|~|～)\s*)?)+)의\s*개정\s*규정");
+re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?\s*(?:(?:및|,|·|ㆍ|부터|까지|~|～)\s*)?)+)의\s*개정\s*규정");
 re_static!(add_eff, r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*(?:시행|\z)");
-re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하])목)?");
+re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?");
 re_static!(add_art_head_rx, r"제\d+조(?:의\d+)?\s*\(([^)]*)\)");
 re_static!(add_quoted_law_rx, r"「([^」]{1,80})」");
 re_static!(amend_mark, r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]");
@@ -1275,10 +1278,11 @@ impl Checker {
                             .any(|p| p.items.iter().filter(|i| i.no == *item).any(|i| i.subs.contains(mok))))
                 {
                     let mv = mok.small().unwrap_or(i64::MAX);
-                    let g = if (1..=14).contains(&mv) {
+                    let n = GANADA.len() as i64;
+                    let g = if (1..=n).contains(&mv) {
                         GANADA[(mv - 1) as usize]
-                    } else if (-13..=0).contains(&mv) {
-                        GANADA[(14 + mv - 1) as usize] // 파이썬 음수 첨자
+                    } else if (-(n - 1)..=0).contains(&mv) {
+                        GANADA[(n + mv - 1) as usize] // 파이썬 음수 첨자
                     } else {
                         return Err(format!("IndexError: GANADA[{mok} - 1]"));
                     };
@@ -2639,5 +2643,76 @@ mod tests {
         assert!(msgs.iter().any(|m| m.contains("제2조 제1항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제2조 제2항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제7조")), "{msgs:?}");
+    }
+
+    #[test]
+    fn check_ref_supports_geo_through_heo_mok_without_index_error() {
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(1000),
+            vec![Art {
+                deleted: false,
+                aeff: "20260101".into(),
+                paras: vec![Para {
+                    no: Code::S(1),
+                    deleted: false,
+                    items: vec![Item {
+                        no: Code::S(1000),
+                        subs: vec![Code::S(1), Code::S(15)], // 가, 거
+                        deleted: false,
+                    }],
+                }],
+                amend: String::new(),
+                body: String::new(),
+                note_detc_cases: vec![],
+            }],
+        );
+        let law = Law {
+            id: "L621".into(),
+            name: "목시험법".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let mk_ref = |mok: i64, q: &str| {
+            obj(vec![
+                ("src", s("L621")),
+                ("src_name", s("목시험법")),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L621")),
+                ("dst_name", s("목시험법")),
+                ("dst_art", Value::from(1000)),
+                ("dst_para", Value::from(1)),
+                ("dst_item", Value::from(1000)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s(q)),
+            ])
+        };
+        let mut r_ok = mk_ref(15, "제1조제1항제1호거목");
+        let out_ok = ck.check_ref(&mut r_ok, false).unwrap();
+        assert!(out_ok.ok);
+        assert!(out_ok.fault.is_none());
+
+        let mut r_miss = mk_ref(28, "제1조제1항제1호허목");
+        let out_miss = ck.check_ref(&mut r_miss, false).unwrap();
+        assert!(!out_miss.ok);
+        let f = out_miss.fault.expect("expected danglingMok for 허목");
+        assert_eq!(f.get("kind").and_then(|v| v.as_str()), Some("danglingMok"));
+        assert!(f.get("msg").and_then(|v| v.as_str()).unwrap_or("").contains("허목"));
     }
 }
