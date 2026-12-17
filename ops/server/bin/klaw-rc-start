@@ -51,14 +51,31 @@ export PATH="${PATH:+$PATH:}$HOME/.local/bin:$HOME/.elan/bin:/usr/local/bin:/usr
 RC_DIR_REAL=$(readlink -f "$RC_DIR")
 
 # 내 계정에서 RC_DIR 을 작업 폴더로 쓰는 `claude remote-control` 또는 재시작 대기 루프가 있는가
+# pgrep 이 없는 최소 이미지에서도 같은 판정이 되도록 /proc 을 직접 읽는 길을 둔다 (#666 리뷰).
+proc_pids() {
+  local d uid
+  uid=$(id -u)
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -u "$uid" -f "$1" 2>/dev/null
+    return 0
+  fi
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    [ "$(stat -c %u "$d" 2>/dev/null)" = "$uid" ] || continue
+    tr '\0' ' ' < "$d/cmdline" 2>/dev/null | grep -Eq -- "$1" || continue
+    basename "$d"
+  done
+  return 0
+}
+
 running() {
   local pid cwd win dead pane_path start_cmd
-  for pid in $(pgrep -u "$(id -u)" -f '(^|/)claude remote-control( |$)' 2>/dev/null); do
+  for pid in $(proc_pids '(^|/)claude remote-control( |$)'); do
     [ "$pid" = "$$" ] && continue
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
     [ "$cwd" = "$RC_DIR_REAL" ] && return 0
   done
-  for pid in $(pgrep -u "$(id -u)" -f '[w]hile true; do claude remote-control ' 2>/dev/null); do
+  for pid in $(proc_pids '[w]hile true; do claude remote-control '); do
     [ "$pid" = "$$" ] && continue
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
     [ "$cwd" = "$RC_DIR_REAL" ] && return 0

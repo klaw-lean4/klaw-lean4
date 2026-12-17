@@ -378,6 +378,10 @@ enum IrReportMode {
 const IR_REPORT_USAGE: &str = "사용법: klaw-ir-report [--tick] [--help]";
 
 fn parse_args(args: &[String]) -> Result<IrReportMode, String> {
+    // 도움말은 다른 인자와 같이 와도 도움말로 처리한다(#666 리뷰).
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(IrReportMode::Help);
+    }
     match args {
         [] => Ok(IrReportMode::Run { tick: false }),
         [a] => match a.as_str() {
@@ -528,5 +532,6 @@ mod tests {
         assert_eq!(parse_args(&["-h".into()]), Ok(IrReportMode::Help));
         assert!(parse_args(&["--tik".into()]).is_err());
         assert!(parse_args(&["--tick".into(), "--extra".into()]).is_err());
+        assert_eq!(parse_args(&["--tick".into(), "--help".into()]), Ok(IrReportMode::Help));
     }
 }
