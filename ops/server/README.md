@@ -34,7 +34,7 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_LOG_CAPTURE`(기본 `1`, `0`이면 실시간 로그 캡처 끔)
-- `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`, `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`이면 끔), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, 최소 `15`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`)
+- `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`(owner/repo 형식만 이슈 링크로 씀), `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김, 최대 `50`), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`, `20`~`200`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`·`false`·`off`·`disabled`이면 끔. 해석할 수 없는 값은 경고 후 기본값), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, `15`~`3600`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`). 상태는 `queue-board.json` 에 두고 고칠 때마다 `.bak` 사본을 함께 남깁니다(손상되면 사본으로 복구). `--print` 는 Discord 에 게시하지 않고 한 번만 렌더링하며, 스냅샷을 얻지 못하면 종료 코드 `1` 로 끝납니다.
 - `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
 - `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
