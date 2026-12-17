@@ -30,6 +30,26 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn is_transient_reject_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some("lease_expired" | "not_leased"))
+}
+
+fn is_safe_buffer_blob_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.ends_with(".tar.gz")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn collect_files_sorted(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -420,15 +440,41 @@ impl ContentStore {
     }
 
     pub fn blob_path(&self, sha256: &str) -> PathBuf {
-        self.blobs.join(format!("{sha256}.tar.gz"))
+        if is_valid_sha256(sha256) {
+            self.blobs
+                .join(format!("{}.tar.gz", sha256.to_ascii_lowercase()))
+        } else {
+            let safe = &sha256_hex(sha256.as_bytes())[..24];
+            self.blobs.join(format!("_invalid_{safe}.tar.gz"))
+        }
     }
 
     pub fn has_blob(&self, sha256: &str) -> bool {
-        self.blob_path(sha256).is_file()
+        if !is_valid_sha256(sha256) {
+            return false;
+        }
+        let bp = self.blob_path(sha256);
+        fs::symlink_metadata(&bp)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| fs::read(&bp).ok())
+            .is_some_and(|b| sha256_hex(&b).eq_ignore_ascii_case(sha256))
     }
 
     pub fn read_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-        fs::read(self.blob_path(sha256)).map_err(|e| e.to_string())
+        if !is_valid_sha256(sha256) {
+            return Err(format!("invalid sha256: {sha256}"));
+        }
+        let bp = self.blob_path(sha256);
+        let meta = fs::symlink_metadata(&bp).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("blob is not a regular file".into());
+        }
+        let data = fs::read(&bp).map_err(|e| e.to_string())?;
+        if !sha256_hex(&data).eq_ignore_ascii_case(sha256) {
+            return Err("corrupt blob: sha256 mismatch".into());
+        }
+        Ok(data)
     }
 
     fn part_path(&self, upload_id: &str) -> PathBuf {
@@ -502,7 +548,22 @@ impl ContentStore {
         expected_sha256: &str,
         worker: &str,
     ) -> PutResponse {
-        let (ok, reason) = verify_archive_bytes(data, expected_sha256);
+        if shard_id.trim().is_empty() || !is_valid_sha256(expected_sha256) {
+            let reason = "invalid shard_id or sha256".to_string();
+            let mut ex = BTreeMap::new();
+            ex.insert("expected", expected_sha256.into());
+            ex.insert("reason", reason.clone());
+            self.log_audit("reject", shard_id, worker, ex);
+            return PutResponse {
+                ok: false,
+                status: "rejected".into(),
+                sha256: None,
+                shas: vec![],
+                reason: Some(reason),
+            };
+        }
+        let expected_norm = expected_sha256.to_ascii_lowercase();
+        let (ok, reason) = verify_archive_bytes(data, &expected_norm);
         if !ok {
             let mut ex = BTreeMap::new();
             ex.insert("expected", expected_sha256.into());
@@ -517,8 +578,13 @@ impl ContentStore {
             };
         }
 
-        let bp = self.blob_path(expected_sha256);
-        if !bp.is_file() {
+        let bp = self.blob_path(&expected_norm);
+        let existing_valid = fs::symlink_metadata(&bp)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| fs::read(&bp).ok())
+            .is_some_and(|b| verify_archive_bytes(&b, &expected_norm).0);
+        if !existing_valid {
             let tmp = bp.with_extension("tmp");
             if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &bp)) {
                 let reason = format!("write blob failed: {e}");
@@ -536,30 +602,74 @@ impl ContentStore {
         }
 
         let mp = self.shard_meta_path(shard_id);
-        let mut meta: ShardRecord = fs::read_to_string(&mp)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(ShardRecord {
+        let mut meta: ShardRecord = if fs::symlink_metadata(&mp).is_ok() {
+            let parsed = fs::read_to_string(&mp)
+                .map_err(|e| format!("read shard meta failed: {e}"))
+                .and_then(|s| {
+                    serde_json::from_str::<ShardRecord>(&s)
+                        .map_err(|e| format!("corrupt shard meta json: {e}"))
+                });
+            match parsed {
+                Ok(rec)
+                    if rec.shard_id == shard_id
+                        && !rec.shas.is_empty()
+                        && rec.shas.iter().all(|h| is_valid_sha256(h))
+                        && rec.sources.iter().all(|src| src.at.is_finite()) =>
+                {
+                    rec
+                }
+                Ok(_) => {
+                    let reason = format!("corrupt shard meta mismatch for '{shard_id}'");
+                    let mut ex = BTreeMap::new();
+                    ex.insert("reason", reason.clone());
+                    self.log_audit("corrupt_shard_meta", shard_id, worker, ex);
+                    return PutResponse {
+                        ok: false,
+                        status: "io_error".into(),
+                        sha256: None,
+                        shas: vec![],
+                        reason: Some(reason),
+                    };
+                }
+                Err(reason) => {
+                    let mut ex = BTreeMap::new();
+                    ex.insert("reason", reason.clone());
+                    self.log_audit("corrupt_shard_meta", shard_id, worker, ex);
+                    return PutResponse {
+                        ok: false,
+                        status: "io_error".into(),
+                        sha256: None,
+                        shas: vec![],
+                        reason: Some(reason),
+                    };
+                }
+            }
+        } else {
+            ShardRecord {
                 shard_id: shard_id.to_string(),
                 shas: vec![],
                 status: "ok".into(),
                 sources: vec![],
-            });
+            }
+        };
         meta.sources.push(ShardSource {
             worker: worker.to_string(),
-            sha256: expected_sha256.to_string(),
+            sha256: expected_norm.clone(),
             at: now_secs(),
         });
 
         let status = if meta.shas.is_empty() {
-            meta.shas.push(expected_sha256.to_string());
+            meta.shas.push(expected_norm.clone());
             meta.status = "ok".into();
             "stored"
-        } else if meta.shas.len() == 1 && meta.shas[0] == expected_sha256 {
+        } else if meta.status != "determinism_failed"
+            && meta.shas.len() == 1
+            && meta.shas[0].eq_ignore_ascii_case(&expected_norm)
+        {
             "deduplicated"
         } else {
-            if !meta.shas.iter().any(|s| s == expected_sha256) {
-                meta.shas.push(expected_sha256.to_string());
+            if !meta.shas.iter().any(|s| s.eq_ignore_ascii_case(&expected_norm)) {
+                meta.shas.push(expected_norm.clone());
             }
             meta.status = "determinism_failed".into();
             "determinism_failed"
@@ -599,8 +709,23 @@ impl ContentStore {
     }
 
     pub fn shard_record(&self, shard_id: &str) -> Option<ShardRecord> {
-        let text = fs::read_to_string(self.shard_meta_path(shard_id)).ok()?;
-        serde_json::from_str(&text).ok()
+        self.shard_record_checked(shard_id).ok().flatten()
+    }
+
+    pub fn shard_record_checked(&self, shard_id: &str) -> Result<Option<ShardRecord>, String> {
+        let mp = self.shard_meta_path(shard_id);
+        if fs::symlink_metadata(&mp).is_err() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&mp).map_err(|e| e.to_string())?;
+        let rec: ShardRecord = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        if rec.shard_id != shard_id
+            || rec.shas.is_empty()
+            || !rec.shas.iter().all(|h| is_valid_sha256(h))
+        {
+            return Err(format!("corrupt shard metadata for '{shard_id}'"));
+        }
+        Ok(Some(rec))
     }
 }
 
@@ -657,7 +782,7 @@ impl ResultBuffer {
         Ok(meta)
     }
 
-    pub fn pending(&self) -> Vec<(PathBuf, PathBuf, BufferedItem)> {
+    fn list_meta_files(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         if let Ok(rd) = fs::read_dir(&self.root) {
             for e in rd.flatten() {
@@ -668,20 +793,90 @@ impl ResultBuffer {
             }
         }
         paths.sort();
+        paths
+    }
+
+    fn inspect_entry(&self, mp: &Path) -> Result<(PathBuf, BufferedItem), String> {
+        let meta = fs::symlink_metadata(mp).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("buffer metadata is not a regular file".into());
+        }
+        let s = fs::read_to_string(mp).map_err(|e| format!("read buffer meta failed: {e}"))?;
+        let item: BufferedItem =
+            serde_json::from_str(&s).map_err(|e| format!("corrupt buffer metadata: {e}"))?;
+        if item.job_id.trim().is_empty() || item.shard_id.trim().is_empty() {
+            return Err("empty job_id or shard_id in buffer metadata".into());
+        }
+        if !item.created_at.is_finite() {
+            return Err("non-finite created_at in buffer metadata".into());
+        }
+        if !is_valid_sha256(&item.sha256) {
+            return Err(format!("invalid sha256 in buffer metadata: {}", item.sha256));
+        }
+        if !is_safe_buffer_blob_name(&item.blob) {
+            return Err(format!("unsafe buffer blob path: {}", item.blob));
+        }
+        let bp = self.root.join(&item.blob);
+        let bmeta = fs::symlink_metadata(&bp).map_err(|e| format!("missing buffer blob: {e}"))?;
+        if !bmeta.is_file() {
+            return Err("buffer blob is not a regular file".into());
+        }
+        let data = fs::read(&bp).map_err(|e| format!("read buffer blob failed: {e}"))?;
+        if !sha256_hex(&data).eq_ignore_ascii_case(&item.sha256) {
+            return Err("corrupt buffer blob: sha256 mismatch".into());
+        }
+        Ok((bp, item))
+    }
+
+    fn quarantine_entry(&self, mp: &Path, reason: &str) {
+        let qdir = self.root.join("quarantine");
+        let _ = fs::create_dir_all(&qdir);
+        if let Some(fname) = mp.file_name().and_then(|s| s.to_str()) {
+            let _ = fs::rename(mp, qdir.join(fname));
+        }
+        if let Some(stem) = mp.file_stem().and_then(|s| s.to_str()) {
+            let local_blob = self.root.join(format!("{stem}.tar.gz"));
+            if fs::symlink_metadata(&local_blob).is_ok_and(|m| m.is_file()) {
+                let _ = fs::rename(&local_blob, qdir.join(format!("{stem}.tar.gz")));
+            }
+            let _ = fs::write(qdir.join(format!("{stem}.error.txt")), reason);
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for mp in self.list_meta_files() {
+            if let Err(reason) = self.inspect_entry(&mp) {
+                self.quarantine_entry(&mp, &reason);
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn quarantined_count(&self) -> usize {
+        let qdir = self.root.join("quarantine");
+        fs::read_dir(&qdir)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn pending(&self) -> Vec<(PathBuf, PathBuf, BufferedItem)> {
         let mut out = Vec::new();
-        for mp in paths {
-            if let Ok(s) = fs::read_to_string(&mp) {
-                if let Ok(item) = serde_json::from_str::<BufferedItem>(&s) {
-                    let bp = self.root.join(&item.blob);
-                    out.push((mp, bp, item));
-                }
+        for mp in self.list_meta_files() {
+            if let Ok((bp, item)) = self.inspect_entry(&mp) {
+                out.push((mp, bp, item));
             }
         }
         out
     }
 
     pub fn count(&self) -> usize {
-        self.pending().len()
+        self.list_meta_files().len()
     }
 
     pub fn flush<F>(&self, mut upload_fn: F) -> (usize, usize)
@@ -689,25 +884,39 @@ impl ResultBuffer {
         F: FnMut(&BufferedItem, &[u8]) -> Result<PutResponse, String>,
     {
         let mut sent = 0;
-        for (mp, bp, item) in self.pending() {
+        for mp in self.list_meta_files() {
+            let (bp, item) = match self.inspect_entry(&mp) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    self.quarantine_entry(&mp, &reason);
+                    continue;
+                }
+            };
             let Ok(data) = fs::read(&bp) else {
-                let _ = fs::remove_file(&mp);
+                self.quarantine_entry(&mp, "buffer blob disappeared");
                 continue;
             };
             let resp = match upload_fn(&item, &data) {
                 Ok(r) => r,
                 Err(_) => break,
             };
-            let ok_status = matches!(resp.status.as_str(), "stored" | "deduplicated" | "determinism_failed");
-            if resp.sha256.as_deref() == Some(item.sha256.as_str()) && ok_status {
+            let ok_status =
+                matches!(resp.status.as_str(), "stored" | "deduplicated" | "determinism_failed");
+            if resp
+                .sha256
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&item.sha256))
+                && ok_status
+            {
                 let _ = fs::remove_file(&bp);
                 let _ = fs::remove_file(&mp);
                 sent += 1;
             } else if resp.status == "rejected" {
-                let _ = fs::remove_file(&bp);
-                let _ = fs::remove_file(&mp);
+                if !is_transient_reject_reason(resp.reason.as_deref()) {
+                    let _ = fs::remove_file(&bp);
+                    let _ = fs::remove_file(&mp);
+                }
             } else if resp.status == "io_error" {
-                // 일시적인 저장소 쓰기 실패 시 로컬 버퍼를 보존하고 다음 플러시에서 재시도한다 (#622).
                 break;
             }
         }

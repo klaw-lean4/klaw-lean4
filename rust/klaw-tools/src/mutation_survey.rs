@@ -48,12 +48,28 @@ fn extract_article_header(block: &str) -> Option<(i64, i64)> {
     if n > 0 { Some((n, b)) } else { None }
 }
 
-fn is_external_citation_prefix(before: &str) -> bool {
+fn is_self_citation_prefix(before: &str) -> bool {
     static SELF_RX: OnceLock<Regex> = OnceLock::new();
+    let self_rx = SELF_RX
+        .get_or_init(|| Regex::new(r#"(?:^|[\s,(·ㆍ“"「\[])이\s*(?:법|영|규칙|조례)$"#).unwrap());
+    self_rx.is_match(before.trim_end())
+}
+
+fn is_chained_citation_gap(gap: &str) -> bool {
+    static CHAIN_GAP_RX: OnceLock<Regex> = OnceLock::new();
+    let rx = CHAIN_GAP_RX.get_or_init(|| {
+        Regex::new(
+            r"^(?:\s*(?:제\d+항|제\d+호(?:의\d+)?|[가-하거-허]목))*(?:\s*(?:및|또는|와|과|이나|나|부터|내지|에서|[~∼,·ㆍ]))+\s*$",
+        )
+        .unwrap()
+    });
+    rx.is_match(gap)
+}
+
+fn is_external_citation_prefix(before: &str) -> bool {
     static BRACKET_LAW_RX: OnceLock<Regex> = OnceLock::new();
     static BARE_LEVEL_RX: OnceLock<Regex> = OnceLock::new();
     static NAMED_LAW_RX: OnceLock<Regex> = OnceLock::new();
-    let self_rx = SELF_RX.get_or_init(|| Regex::new(r#"(?:^|[\s,(·ㆍ“"「\[])이\s*(?:법|영|규칙|조례)$"#).unwrap());
     let bracket_law_rx = BRACKET_LAW_RX.get_or_init(|| {
         Regex::new(r"」\s*(?:시행령|시행규칙|규칙|조례)?$").unwrap()
     });
@@ -65,10 +81,7 @@ fn is_external_citation_prefix(before: &str) -> bool {
     });
 
     let trimmed = before.trim_end();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if self_rx.is_match(trimmed) {
+    if trimmed.is_empty() || is_self_citation_prefix(trimmed) {
         return false;
     }
     bracket_law_rx.is_match(trimmed)
@@ -128,6 +141,8 @@ fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)>
             .map(|nm| (nm.start(), nm.end()))
             .collect();
 
+        let mut prev_cite_end: Option<usize> = None;
+        let mut prev_was_external = false;
         for cap in cite_rx.captures_iter(inner) {
             let Some(full) = cap.get(0) else { continue };
             if full.start() < heading_skip {
@@ -140,7 +155,18 @@ fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)>
                 continue;
             }
             let before = &inner[heading_skip..full.start()];
-            if is_external_citation_prefix(before) {
+            let is_ext = if is_self_citation_prefix(before) {
+                false
+            } else if is_external_citation_prefix(before) {
+                true
+            } else if let Some(pe) = prev_cite_end {
+                prev_was_external && is_chained_citation_gap(&inner[pe..full.start()])
+            } else {
+                false
+            };
+            prev_cite_end = Some(full.end());
+            prev_was_external = is_ext;
+            if is_ext {
                 continue;
             }
             let rn: i64 = cap[1].parse().unwrap_or(0);
@@ -569,6 +595,30 @@ mod tests {
         );
         let mutated = replace_reference(with_self_prefix, 2, 0, "제2조", "제99999조").unwrap();
         assert!(mutated.contains("「민법」 제2조 및 이 법 제99999조에 따른다."));
+
+        // 타법 인용 연쇄(`및`, `또는`, `부터 ~ 까지`) 뒤쪽 조문을 자기 인용으로 오인하면 안 된다 (#708)
+        let chained_external = concat!(
+            "<법령>",
+            "<조문단위><조문번호>1</조문번호><조문여부>조문</조문여부>",
+            "<조문내용>제1조(목적) 「민법」 제2조 및 제3조, 같은 법 제2조제1항부터 제3조까지 또는 「상법」 제2조 또는 제3조에 따른다.</조문내용></조문단위>",
+            "<조문단위><조문번호>2</조문번호><조문여부>조문</조문여부><조문내용>제2조(정의) 정의다.</조문내용></조문단위>",
+            "<조문단위><조문번호>3</조문번호><조문여부>조문</조문여부><조문내용>제3조(적용) 적용이다.</조문내용></조문단위>",
+            "</법령>"
+        );
+        assert_eq!(find_referenced_article(chained_external), None);
+
+        let chained_then_self = concat!(
+            "<법령>",
+            "<조문단위><조문번호>1</조문번호><조문여부>조문</조문여부>",
+            "<조문내용>제1조(목적) 「민법」 제2조 및 이 법 제3조에 따른다.</조문내용></조문단위>",
+            "<조문단위><조문번호>2</조문번호><조문여부>조문</조문여부><조문내용>제2조(정의) 정의다.</조문내용></조문단위>",
+            "<조문단위><조문번호>3</조문번호><조문여부>조문</조문여부><조문내용>제3조(적용) 적용이다.</조문내용></조문단위>",
+            "</법령>"
+        );
+        assert_eq!(
+            find_referenced_article(chained_then_self),
+            Some((3, 0, "제3조".to_string()))
+        );
     }
 
     #[test]

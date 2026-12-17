@@ -211,7 +211,8 @@ fn test_278_shard_dispatch_and_deadline() {
 
     let t_now = std::cell::Cell::new(0.0_f64);
     let mut remote_ready = HashMap::new();
-    remote_ready.insert("p00".to_string(), (b"ok".to_vec(), base["p00"].sha256.clone()));
+    let p00_packed = pack_result_dir(&td.path().join("local/p00")).unwrap();
+    remote_ready.insert("p00".to_string(), p00_packed);
 
     let mut got = dispatch_sem_shards(
         &shards,
@@ -666,5 +667,173 @@ fn test_622_manifest_and_toolchain_reject_missing_paths() {
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let h = toolchain_hash_checked(Some(repo_root)).expect("실제 저장소 루트 해시 성공");
     assert_eq!(h.len(), 64);
+}
+
+#[test]
+fn test_703_duplicate_enqueue_nan_traversal_corrupt_meta_dispatch_and_expired_buffer() {
+    let td = TempDir::new("703_all");
+    let pin = InputPin::new("", "c1", "s1", "t1");
+
+    // 1) NaN·Inf·음수 TTL 코디네이터 생성 거부 및 NaN 연산 거부 후 정상 동작 유지
+    assert!(Coordinator::new(td.path().join("bad_c1"), f64::NAN, 300.0).is_err());
+    assert!(Coordinator::new(td.path().join("bad_c2"), -10.0, 300.0).is_err());
+    assert!(Coordinator::new(td.path().join("bad_c3"), 300.0, f64::INFINITY).is_err());
+
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+    assert!(coord
+        .enqueue_job(
+            "j_nan",
+            "p00",
+            pin.clone(),
+            JobSpec { req_cpu: f64::NAN, ..Default::default() },
+            Some(1000.0),
+        )
+        .is_err());
+    assert!(coord
+        .report_worker("w-nan", f64::NAN, 4096, false, None, "idle", 0, Some(1000.0))
+        .is_err());
+    assert!(coord
+        .report_worker("w-inf", 4.0, 4096, false, None, "idle", 0, Some(f64::INFINITY))
+        .is_err());
+    assert!(coord
+        .request_lease("w-nan", &pin, f64::NAN, 4096, false, 0, Some(1000.0))
+        .is_err());
+    let adm = AdmissionPolicy::default();
+    assert!(!adm.check(12, f64::NAN, 50.0, false).0);
+    assert!(!adm.check(12, 10.0, f64::NAN, false).0);
+
+    // 거부 뒤에도 state.json이 오염되지 않고 정상 작업 등록·임대·완료가 동작해야 함
+    let out_a = td.path().join("out_a");
+    let out_b = td.path().join("out_b");
+    fs::create_dir_all(&out_a).unwrap();
+    fs::create_dir_all(&out_b).unwrap();
+    fs::write(out_a.join("sem.jsonl"), "{\"v\":1}\n").unwrap();
+    fs::write(out_b.join("sem.jsonl"), "{\"v\":2}\n").unwrap();
+    let (data_a, sha_a) = pack_result_dir(&out_a).unwrap();
+    let (data_b, sha_b) = pack_result_dir(&out_b).unwrap();
+
+    coord.enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1000.0)).unwrap();
+    let lease1 = coord
+        .request_lease("worker-a", &pin, 4.0, 4096, false, 0, Some(1005.0))
+        .unwrap()
+        .lease
+        .unwrap();
+    // 임대 중(leased) 작업 재등록이 임대를 지우지 않음
+    assert!(coord
+        .enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1006.0))
+        .is_err());
+    assert_eq!(coord.get_job("j1").unwrap().unwrap().state, "leased");
+
+    coord
+        .submit_result("j1", "worker-a", &lease1.token, &pin, &data_a, &sha_a, Some(1010.0))
+        .unwrap();
+    // 완료(done) 작업 재등록이 상태를 queued로 되살리지 않음
+    assert!(coord
+        .enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1020.0))
+        .is_err());
+    let done_j1 = coord.get_job("j1").unwrap().unwrap();
+    assert_eq!(done_j1.state, "done");
+    assert_eq!(done_j1.result_sha.as_deref(), Some(sha_a.as_str()));
+    assert_eq!(done_j1.attempts, 1);
+
+    // 2) ContentStore sha256 경로 탈출 차단 + 기존 손상 블롭 재검증/복구 + 손상 샤드 메타 덮어쓰기 차단
+    let outside = td.path().join("outside_secret.txt");
+    fs::write(&outside, "do-not-read-or-delete").unwrap();
+    assert!(!coord.store.has_blob("../../outside_secret"));
+    assert!(coord.store.read_blob("../../outside_secret").is_err());
+    assert!(coord.store.blob_path("../../outside_secret").starts_with(&coord.store.blobs));
+
+    let store2 = ContentStore::new(td.path().join("cas2")).unwrap();
+    let bp_a = store2.blob_path(&sha_a);
+    fs::write(&bp_a, b"truncated-corrupt-blob").unwrap();
+    assert!(!store2.has_blob(&sha_a));
+    assert!(store2.read_blob(&sha_a).is_err());
+    // put_result는 기존 손상 블롭을 건너뛰지 않고 검증된 바이트로 복구해야 함
+    let healed = store2.put_result("s_heal", &data_a, &sha_a, "w1");
+    assert!(healed.ok && healed.status == "stored");
+    assert_eq!(store2.read_blob(&sha_a).unwrap(), data_a);
+
+    // 손상된 샤드 메타 JSON이 있을 때 빈 기록으로 초기화해 determinism_failed를 우회하면 안 됨
+    let shard_meta_dir = td.path().join("cas2/shards");
+    for ent in fs::read_dir(&shard_meta_dir).unwrap().flatten() {
+        fs::write(ent.path(), "{corrupt-json").unwrap();
+    }
+    let meta_err = store2.put_result("s_heal", &data_b, &sha_b, "w2");
+    assert!(!meta_err.ok && meta_err.status == "io_error");
+    assert!(store2.shard_record_checked("s_heal").is_err());
+
+    // 3) ResultBuffer blob 경로 탈출 차단 + 손상 메타 격리 + 임대 만료 거부 시 버퍼 보존
+    let buf = ResultBuffer::new(td.path().join("buf_sec")).unwrap();
+    let escape_meta = serde_json::json!({
+        "job_id": "j_esc",
+        "shard_id": "p00",
+        "token": "tok",
+        "pin": pin,
+        "sha256": sha_a,
+        "blob": "../outside_secret.txt",
+        "created_at": 1000.0
+    });
+    fs::write(buf.root.join("escape.json"), serde_json::to_string(&escape_meta).unwrap()).unwrap();
+    fs::write(buf.root.join("broken.json"), "{not-valid-json").unwrap();
+    assert_eq!(buf.count(), 2, "손상/비정상 메타가 침묵 0건으로 보이면 안 됨");
+    let mut upload_called = false;
+    let (_s, rem_after_q) = buf.flush(|_, _| {
+        upload_called = true;
+        Ok(klaw_remote::cas::PutResponse {
+            ok: false,
+            status: "rejected".into(),
+            sha256: None,
+            shas: vec![],
+            reason: Some("invalid_token".into()),
+        })
+    });
+    assert!(!upload_called, "경로 탈출 메타가 외부 파일을 읽어 업로드하면 안 됨");
+    assert_eq!(rem_after_q, 0);
+    assert_eq!(buf.quarantined_count(), 2);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "do-not-read-or-delete");
+
+    buf.enqueue("j_exp", "p09", "tok_exp", pin.clone(), &data_a, &sha_a).unwrap();
+    let (s_exp, rem_exp) = buf.flush(|_, _| {
+        Ok(klaw_remote::cas::PutResponse {
+            ok: false,
+            status: "rejected".into(),
+            sha256: None,
+            shas: vec![],
+            reason: Some("lease_expired".into()),
+        })
+    });
+    assert_eq!((s_exp, rem_exp), (0, 1), "임대 만료로 거부된 버퍼 결과는 삭제되면 안 됨");
+
+    // 4) dispatch 원격 바이트 해시 검증, 중복 샤드 거부, 늦은 결과 누적 불일치 판정
+    let dup_shards = vec![("p00", &data_a), ("p00", &data_b), ("p01", &data_a)];
+    let mut dispatched = dispatch_sem_shards(
+        &dup_shards,
+        |s| s.0,
+        |_| sha_a.clone(),
+        Some(|sid: &str| {
+            if sid == "p01" {
+                Some((b"tampered-bytes".to_vec(), sha_a.clone()))
+            } else {
+                None
+            }
+        }),
+        1.0,
+        1.0,
+        0.1,
+        || 0.0,
+        |_| {},
+    );
+    assert_eq!(dispatched["p00"].status, "duplicate_shard");
+    assert_eq!(dispatched["p01"].status, "hash_mismatch");
+
+    // 모르는 샤드의 늦은 결과와 서로 다른 두 늦은 결과, 불일치 뒤 일치 결과 모두 실패 상태 유지
+    let u1 = reconcile_late_shard_result(&mut dispatched, "p_unknown", &sha_a);
+    assert_eq!(u1.status, "unknown_shard");
+    let u2 = reconcile_late_shard_result(&mut dispatched, "p_unknown", &sha_b);
+    assert_eq!(u2.status, "determinism_failed");
+    assert_eq!(u2.reconciled.as_deref(), Some("mismatch"));
+    let u3 = reconcile_late_shard_result(&mut dispatched, "p_unknown", &sha_a);
+    assert_eq!(u3.status, "determinism_failed");
+    assert_eq!(u3.reconciled.as_deref(), Some("mismatch"));
 }
 

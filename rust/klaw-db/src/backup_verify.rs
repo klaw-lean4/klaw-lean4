@@ -80,6 +80,14 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
     Ok(digests)
 }
 
+fn evaluate_pit_digests(
+    live_pit: &BTreeMap<String, String>,
+    restored_pit: &BTreeMap<String, String>,
+    allow_empty: bool,
+) -> bool {
+    live_pit == restored_pit && (allow_empty || (!live_pit.is_empty() && !restored_pit.is_empty()))
+}
+
 fn evaluate_non_empty(counts: &BTreeMap<String, i64>, allow_empty: bool) -> (bool, Vec<String>) {
     if allow_empty {
         return (true, Vec::new());
@@ -127,7 +135,7 @@ pub fn compare_instances_with_options(
     let hashes_ok = hash_res.get("mismatches").and_then(Value::as_u64) == Some(0);
     let live_pit = point_in_time_digest(live_pg, pit_sample)?;
     let restored_pit = point_in_time_digest(restored_pg, pit_sample)?;
-    let pit_ok = live_pit == restored_pit;
+    let pit_ok = evaluate_pit_digests(&live_pit, &restored_pit, allow_empty);
     let ok = counts_ok && non_empty_ok && hashes_ok && pit_ok;
     Ok(json!({
         "ok": ok,
@@ -242,9 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn pit_digest_key_distinguishes_same_law_and_effective_by_mst() {
+    fn pit_digest_key_distishes_or_zero_pit_samples_rejected_unless_allow_empty_708() {
         let k1 = pit_digest_key("001234", "2025-01-01", "100001");
         let k2 = pit_digest_key("001234", "2025-01-01", "100002");
         assert_ne!(k1, k2);
+
+        let empty_pit = BTreeMap::new();
+        assert!(
+            !evaluate_pit_digests(&empty_pit, &empty_pit, false),
+            "--allow-empty가 아니면 PIT 표본 0건은 실패로 처리되어야 함 (#708)"
+        );
+        assert!(evaluate_pit_digests(&empty_pit, &empty_pit, true));
+
+        let non_empty_pit = BTreeMap::from([(k1, "abc".to_string())]);
+        assert!(evaluate_pit_digests(&non_empty_pit, &non_empty_pit, false));
     }
 }

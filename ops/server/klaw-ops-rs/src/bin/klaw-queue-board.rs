@@ -641,7 +641,7 @@ fn format_active_job_line(
     step_max: usize,
 ) -> String {
     let jname = escape_text(&job.name, "", 32);
-    if job.status == "queued" {
+    if job.status != "in_progress" {
         return format!("• ⏳ **{jname}** · 러너 대기 중");
     }
     let total_steps = job.steps.len();
@@ -788,7 +788,10 @@ fn actions_part(
         let has_live_console = live_runs.contains(&run.id);
         let mut shown_jobs = 0usize;
         for job in &run.jobs {
-            if job.status == "in_progress" || job.status == "queued" {
+            if matches!(
+                job.status.as_str(),
+                "in_progress" | "queued" | "waiting" | "pending" | "requested"
+            ) {
                 if job.status == "in_progress" && is_github_hosted_runner(&job.runner_name) {
                     has_gh_hosted_running = true;
                 }
@@ -805,9 +808,10 @@ fn actions_part(
             .jobs
             .iter()
             .filter(|j| {
-                j.status == "in_progress"
-                    || j.status == "queued"
-                    || matches!(j.conclusion.as_str(), "failure" | "timed_out")
+                matches!(
+                    j.status.as_str(),
+                    "in_progress" | "queued" | "waiting" | "pending" | "requested"
+                ) || matches!(j.conclusion.as_str(), "failure" | "timed_out")
             })
             .count()
             .saturating_sub(shown_jobs);
@@ -1013,10 +1017,11 @@ fn publish(
     let ts = utc_iso8601(now_unix() as i64);
     let mut embeds = Vec::new();
     for (idx, (t, c, d)) in parts.iter().enumerate() {
+        let safe_t: String = t.chars().take(256).collect();
         if idx + 1 == parts.len() {
             embeds.push(format!(
                 "{{\"title\":{},\"color\":{c},\"description\":{},\"footer\":{{\"text\":{}}},\"timestamp\":{}}}",
-                json_escape(t),
+                json_escape(&safe_t),
                 json_escape(d),
                 json_escape(foot),
                 json_escape(&ts)
@@ -1024,7 +1029,7 @@ fn publish(
         } else {
             embeds.push(format!(
                 "{{\"title\":{},\"color\":{c},\"description\":{}}}",
-                json_escape(t),
+                json_escape(&safe_t),
                 json_escape(d)
             ));
         }
