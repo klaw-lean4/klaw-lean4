@@ -798,6 +798,15 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     let withax = |head: Vec<(&str, V)>, tail: Vec<(&str, V)>| -> V {
         let mut d: Vec<(String, V)> = head.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         let mut d2 = V::Dict(std::mem::take(&mut d));
+        if !lx.aliases.is_empty() {
+            d2.set("aliases", V::strs(&lx.aliases));
+        }
+        if !lx.excl.is_empty() {
+            d2.set("paren_excl", V::strs(&lx.excl));
+        }
+        if !lx.incl.is_empty() {
+            d2.set("paren_incl", V::strs(&lx.incl));
+        }
         for (k, v) in &ax {
             d2.set(k, v.clone());
         }
@@ -808,7 +817,7 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     };
     if words.is_empty() {
         let ir = dict! {"mod" => V::s("ITEM"), "np" => V::s(""), "refs" => refs.clone()};
-        return (true, dict! {"rule" => V::s("refOnly"), "readings" => V::i(1), "ir" => V::List(vec![ir]), "refs" => refs});
+        return (true, withax(vec![("rule", V::s("refOnly")), ("readings", V::i(1)), ("ir", V::List(vec![ir])), ("refs", refs)], vec![]));
     }
     if words.len() > 90 {
         return (false, withax(vec![("reason", V::s("tooLong")), ("refs", refs)], vec![]));
@@ -1470,6 +1479,18 @@ mod tests {
         } else {
             panic!("ir 목록 기대: {:?}", out3[0]);
         }
+    }
+
+    #[test]
+    fn analyze_item_preserves_paren_excl_633() {
+        // #633: 호 단위의 괄호 제외 단서가 analyze_item 결과의 paren_excl에 보존되어야 한다
+        let (ok, res) = analyze_item("신고인(제2조에 해당하는 자는 제외한다)");
+        assert!(ok, "호 분석 실패: {res:?}");
+        let excl = match res.get("paren_excl") {
+            Some(V::List(xs)) => xs,
+            other => panic!("paren_excl 누락: {other:?} (res={res:?})"),
+        };
+        assert!(!excl.is_empty(), "paren_excl 비어 있음: {res:?}");
     }
 }
 

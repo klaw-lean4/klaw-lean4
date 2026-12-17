@@ -519,6 +519,20 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
             let rb = gi_or(it, "readings", 1)?;
             o.insert("readings".into(), json!(ra.max(rb)));
             o.insert("readings_truncated".into(), Value::Bool(truthy(r.get("readings_truncated")) || truthy(it.get("readings_truncated"))));
+            let it_excl = gl(it, "paren_excl")?;
+            if !it_excl.is_empty() {
+                let mut merged: Vec<Value> = match o.get("paren_excl") {
+                    Some(Value::Array(a)) => a.clone(),
+                    _ => vec![],
+                };
+                for e in it_excl {
+                    let v = s(&unref(e, &irefs));
+                    if !merged.contains(&v) {
+                        merged.push(v);
+                    }
+                }
+                o.insert("paren_excl".into(), Value::Array(merged));
+            }
             let t = format!("{} ⟨{}⟩", as_s(req(r, "text")?)?, as_s(req(it, "text")?)?);
             o.insert("text".into(), s(prefix(&t, 300)));
             extra.push(Cow::Owned(Value::Object(o)));
@@ -834,6 +848,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let ts = strip(t);
             if x.basis_ref.is_match(ts) {
                 art_basis.insert(art);
+            }
+            if x.rel_basis_ref.is_match(ts) {
                 art_refs.entry(art).or_default().push(ts.to_string());
                 para_refs.entry((art, gi(r, "para")?)).or_default().push(ts.to_string());
             }
@@ -1228,5 +1244,47 @@ mod tests {
         assert!(local_basis(&["「지방자치법」 제28조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「지방자치법 시행령」 제10조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「서울특별시 건축 조례」 제5조".into()], 6, "서울특별시"));
+    }
+
+    #[test]
+    fn fold_items_preserves_item_paren_excl_and_rel_refs_kept_in_para_refs() {
+        // #633: 호의 paren_excl이 접힌 규범 레코드에 전파되고, '같은 영 제3조' 등 상대 법령 인용이 para_refs/art_refs에 수록된다
+        let law = json!({"id": "000001", "name": "시험법 시행규칙", "level": 3, "articles": []});
+        let res = vec![
+            json!({
+                "ok": true, "art": 5000, "para": 1, "item": 0, "sent": 0, "role": "main",
+                "unit": "para",
+                "text": "시장은 같은 영 제3조에 따라 다음 각 호의 자에게 통보하여야 한다.",
+                "refs": ["같은 영 제3조"],
+                "ir": [{"mod": "OBL", "subj": "시장", "obj": "다음 각 호의 자", "verb": "통보하다", "conds": [], "args": []}],
+                "readings": 1
+            }),
+            json!({
+                "ok": true, "art": 5000, "para": 1, "item": 1000, "sent": 0, "role": "main",
+                "unit": "item",
+                "text": "신고인(⟦R0⟧에 해당하는 자는 제외한다)",
+                "refs": ["제2조"],
+                "paren_excl": ["⟦R0⟧에 해당하는 자는 제외한다"],
+                "ir": [{"mod": "ITEM", "np": "신고인"}],
+                "readings": 1
+            }),
+        ];
+        let ctx = Ctx {
+            fam: "시험법".into(),
+            level: 3,
+            skip_arts: HashSet::new(),
+            chain: None,
+            expired: vec![],
+            doc: "law".into(),
+            case_atom: None,
+            fams: None,
+            ord_deleg: None,
+        };
+        let recs = law_records(&law, &res, &ctx, None).unwrap();
+        let folded = recs.norms.iter().find(|n| n.get("item") == Some(&json!(1000))).expect("접힌 호 레코드 필요");
+        let pr = folded.get("para_refs").and_then(|v| v.as_array()).expect("para_refs 필요");
+        assert!(pr.iter().any(|v| v == &json!("같은 영 제3조")), "상대 법령 인용 누락: {pr:?}");
+        let ex = folded.get("excs").and_then(|v| v.as_array()).expect("excs 필요");
+        assert!(ex.iter().any(|v| v.as_str().is_some_and(|s| s.contains("제2조"))), "호 paren_excl 전파 누락: {ex:?}");
     }
 }

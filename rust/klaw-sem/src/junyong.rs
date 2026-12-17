@@ -117,6 +117,23 @@ fn ends_hangul(a: &str) -> bool {
 
 const BLOCK: &[char] = &['서', '원', '관', '소', '청', '실', '표', '권', '금', '비', '율'];
 
+/// 가운뎃점(`ㆍ` U+318D / `·` U+00B7)을 동치 비교하기 위한 정규화 (#633).
+fn norm_dot(c: char) -> char {
+    if c == 'ㆍ' { '·' } else { c }
+}
+
+/// `rest` 앞머리가 `pat`과 중점 변이를 무시하고 일치하면 `rest`에서 소비한 바이트 길이를 돌려준다.
+fn starts_with_dot_eq(rest: &str, pat: &str) -> Option<usize> {
+    let mut r_it = rest.char_indices();
+    for pc in pat.chars() {
+        let (_, rc) = r_it.next()?;
+        if norm_dot(rc) != norm_dot(pc) {
+            return None;
+        }
+    }
+    Some(r_it.next().map_or(rest.len(), |(i, _)| i))
+}
+
 struct Subst {
     /// (a, b, 뒤보기 금지 여부) — 길이 내림차순(같으면 처음 나온 순서)
     pairs: Vec<(String, String, bool)>,
@@ -129,7 +146,7 @@ impl Subst {
             for p in a {
                 let (x, y) = (p.get(0).and_then(|v| v.as_str()).unwrap_or(""), p.get(1).and_then(|v| v.as_str()).unwrap_or(""));
                 if !x.is_empty() {
-                    m.insert(x.to_string(), y.to_string());
+                    m.insert(x.replace('ㆍ', "·"), y.to_string());
                 }
             }
         }
@@ -138,7 +155,7 @@ impl Subst {
         Subst { pairs }
     }
 
-    /// `rx.sub(rep, x)` (대안 순서대로 시도하는 글자 그대로의 식)
+    /// `rx.sub(rep, x)` (대안 순서대로 시도하는 글자 그대로의 식; 중점 `ㆍ`/`·` 변이 동치)
     fn sub_str(&self, x: &str, tag: Option<&str>, audit: &mut Vec<Map<String, Value>>) -> String {
         if self.pairs.is_empty() {
             return x.to_string();
@@ -148,9 +165,9 @@ impl Subst {
         'outer: while pos < x.len() {
             let rest = &x[pos..];
             for (a, b, la) in &self.pairs {
-                if rest.starts_with(a.as_str()) {
+                if let Some(mlen) = starts_with_dot_eq(rest, a.as_str()) {
                     if *la {
-                        if let Some(c) = rest[a.len()..].chars().next() {
+                        if let Some(c) = rest[mlen..].chars().next() {
                             if BLOCK.contains(&c) {
                                 continue;
                             }
@@ -165,7 +182,7 @@ impl Subst {
                         audit.push(e);
                     }
                     out.push_str(b);
-                    pos += a.len();
+                    pos += mlen;
                     continue 'outer;
                 }
             }
@@ -641,5 +658,19 @@ mod tests {
         byid.insert("L2".to_string());
         let selected = edges(&[j1, j2], &byid).unwrap();
         assert_eq!(selected.len(), 2, "같은 조·항의 서로 다른 호(src_item)/치환(subs) 준용 간선이 모두 보존되어야 한다");
+    }
+
+    #[test]
+    fn subst_matches_middle_dot_variants_equivalently() {
+        // #633: 치환표의 'ㆍ'(U+318D)와 IR/본문의 '·'(U+00B7) 변이가 서로 매칭되어야 한다
+        let sub_a = Subst::new(&json!([["시ㆍ도지사", "시장ㆍ군수"]]));
+        let mut audit = vec![];
+        assert_eq!(sub_a.sub_str("시·도지사는 신고하여야 한다.", Some("text"), &mut audit), "시장ㆍ군수는 신고하여야 한다.");
+        assert_eq!(audit.len(), 1);
+
+        let sub_b = Subst::new(&json!([["시·도지사", "시장·군수"]]));
+        let mut audit2 = vec![];
+        assert_eq!(sub_b.sub_str("시ㆍ도지사는 신고하여야 한다.", Some("text"), &mut audit2), "시장·군수는 신고하여야 한다.");
+        assert_eq!(audit2.len(), 1);
     }
 }

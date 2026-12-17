@@ -231,6 +231,8 @@ fn kind_name(k: &str) -> &str {
         "danglingAnnex" => "없는 별표·서식 인용",
         "deletedArticle" => "삭제된 조 인용",
         "deletedPara" => "삭제된 항 인용",
+        "deletedItem" => "삭제된 호 인용",
+        "deletedMok" => "삭제된 목 인용",
         "duplicateArticle" => "같은 조 번호가 둘",
         "addendumDangling" => "부칙의 없는 조 인용",
         "addendumDateClash" => "부칙 시행일 충돌 후보",

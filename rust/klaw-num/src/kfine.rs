@@ -481,26 +481,32 @@ fn code_of(a: &str, b: Option<&str>) -> i64 {
     int_sat(a).saturating_mul(1000).saturating_add(b.map(int_sat).unwrap_or(0))
 }
 
+/// `cited_law`·`cited_parent` 첫 매칭 뒤 이어지는 `, 제B조`·`및 제B조`·`부터 제B조까지` 연쇄를 펼친다 (#633).
+fn expand_cite_chain(text: &str, start_code: i64, start_end: usize, codes: &[i64]) -> Vec<(i64, Paras)> {
+    let mut out = vec![(start_code, paras_at(text, start_end))];
+    let mut cur = start_code;
+    let mut p = start_end;
+    while let Some(n) = chain_next().match_at(text, p) {
+        let nxt = code_of(n.gs(2), n.g(3));
+        let mut end = n.end();
+        if n.gs(1) == "부터" {
+            if let Some(u) = chain_until().match_at(text, n.end()) {
+                out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None)));
+                end = u.end();
+            }
+        }
+        out.push((nxt, if n.gs(1) != "부터" { paras_at(text, n.end()) } else { None }));
+        cur = nxt;
+        p = end;
+    }
+    out
+}
+
 /// kfine.parent_cites(text, codes, with_paras=True)
 pub fn parent_cites(text: &str, codes: &[i64]) -> Vec<(i64, Paras)> {
     let mut out = Vec::new();
     for m in cited_parent().finditer(text) {
-        let mut cur = code_of(m.gs(1), m.g(2));
-        out.push((cur, paras_at(text, m.end())));
-        let mut p = m.end();
-        while let Some(n) = chain_next().match_at(text, p) {
-            let nxt = code_of(n.gs(2), n.g(3));
-            let mut end = n.end();
-            if n.gs(1) == "부터" {
-                if let Some(u) = chain_until().match_at(text, n.end()) {
-                    out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None)));
-                    end = u.end();
-                }
-            }
-            out.push((nxt, if n.gs(1) != "부터" { paras_at(text, n.end()) } else { None }));
-            cur = nxt;
-            p = end;
-        }
+        out.extend(expand_cite_chain(text, code_of(m.gs(1), m.g(2)), m.end(), codes));
     }
     out
 }
@@ -711,9 +717,12 @@ impl<'c, 'a> W<'c, 'a> {
         let mut fb = false;
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.usable(self.lookup(m.gs(1)), ctx_ok) {
-                let (c, f) = self.art_caps_f(tl, code_of(m.gs(2), m.g(3)), &paras_at(text, m.end()));
-                caps.extend(c);
-                fb |= f;
+                let cites = expand_cite_chain(text, code_of(m.gs(2), m.g(3)), m.end(), &self.law(tl).codes_sorted);
+                for (code, paras) in cites {
+                    let (c, f) = self.art_caps_f(tl, code, &paras);
+                    caps.extend(c);
+                    fb |= f;
+                }
             }
         }
         if let Some(p) = self.usable(parent, ctx_ok) {
@@ -733,15 +742,20 @@ impl<'c, 'a> W<'c, 'a> {
         let mut out = HashSet::new();
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.lookup(m.gs(1)) {
-                let c = code_of(m.gs(2), m.g(3));
-                if !self.law(tl).context && !self.art_caps(tl, c, &None).is_empty() {
-                    out.insert((tl, c));
+                if !self.law(tl).context {
+                    let cites = expand_cite_chain(text, code_of(m.gs(2), m.g(3)), m.end(), &self.law(tl).codes_sorted);
+                    for (c, _) in cites {
+                        if !self.art_caps(tl, c, &None).is_empty() {
+                            out.insert((tl, c));
+                        }
+                    }
                 }
             }
         }
         if let Some(p) = parent {
             if !self.law(p).context {
-                for c in parent_codes(text, &[]) {
+                let cites = parent_codes(text, &self.law(p).codes_sorted);
+                for c in cites {
                     if !self.art_caps(p, c, &None).is_empty() {
                         out.insert((p, c));
                     }
@@ -1129,5 +1143,51 @@ mod tests {
             .map(BigInt::from)
             .collect();
         assert_eq!(fines, expected, "순번 1·2는 과태료 금액으로 오탐되면 안 됨 (#542)");
+    }
+
+    #[test]
+    fn cited_law_expands_parallel_and_range_article_chains_633() {
+        // #633: 「법령명」 제10조 및 제11조 / 제10조부터 제12조까지 연쇄 인용의 과태료 상한이 모두 수집되어야 한다
+        let laws = [Law {
+            id: "L1".into(),
+            name: "시험법".into(),
+            kind: Some("법률".into()),
+            context: false,
+            articles: vec![
+                Article {
+                    code: 10000,
+                    title: "과태료".into(),
+                    text: Some("제10조(과태료) 100만원 이하의 과태료를 부과한다.".into()),
+                    ..Default::default()
+                },
+                Article {
+                    code: 11000,
+                    title: "과태료".into(),
+                    text: Some("제11조(과태료) 500만원 이하의 과태료를 부과한다.".into()),
+                    ..Default::default()
+                },
+                Article {
+                    code: 12000,
+                    title: "과태료".into(),
+                    text: Some("제12조(과태료) 1000만원 이하의 과태료를 부과한다.".into()),
+                    ..Default::default()
+                },
+            ],
+            annexes: vec![],
+            codes_sorted: vec![10000, 11000, 12000],
+        }];
+        let ctx = Ctx::new(&laws);
+        let mut memo = Memo::default();
+        let mut w = W { c: &ctx, m: &mut memo };
+        let caps_par = w.unit_caps("「시험법」 제10조 및 제11조에 따른 과태료", None, None, false);
+        assert!(caps_par.contains(&BigInt::from(1_000_000i64)), "제10조 상한 누락: {caps_par:?}");
+        assert!(caps_par.contains(&BigInt::from(5_000_000i64)), "병렬 제11조 상한 누락: {caps_par:?}");
+
+        let caps_rng = w.unit_caps("「시험법」 제10조부터 제12조까지에 따른 과태료", None, None, false);
+        assert!(caps_rng.contains(&BigInt::from(5_000_000i64)), "범위 중간 제11조 상한 누락: {caps_rng:?}");
+        assert!(caps_rng.contains(&BigInt::from(10_000_000i64)), "범위 끝 제12조 상한 누락: {caps_rng:?}");
+
+        let codes = w.fine_codes("「시험법」 제10조 및 제12조에 따른 과태료", None);
+        assert!(codes.contains(&(0, 10000)) && codes.contains(&(0, 12000)), "fine_codes 병렬 인용 누락: {codes:?}");
     }
 }

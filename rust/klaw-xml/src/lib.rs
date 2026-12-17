@@ -66,6 +66,8 @@ struct Rx {
     para_item_head: Regex,
     art_text_head: Regex,
     item_no: Regex,
+    item_lead_no: Regex,
+    mok_lead_no: Regex,
     deleted: Regex,
     lead_circled: Regex,
     /// #318: `^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<)` — 장·절 표제 행
@@ -99,6 +101,10 @@ fn rx() -> &'static Rx {
             art_text_head: mk(format!(r"\A제{s}*({d}+){s}*조(?:{s}*의{s}*({d}+))?{s}*(?:\(([^)]*)\))?")),
             // (\d+)(?:의(\d+))?
             item_no: mk(format!(r"\A({d}+)(?:의({d}+))?")),
+            // ^\s*\d+(?:의\d+)?\.\s*
+            item_lead_no: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}*")),
+            // ^\s*[가..허]\.\s*
+            mok_lead_no: mk(format!(r"\A{s}*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.{s}*")),
             // ^\s*(제\d+조(의\d+)?\s*)?삭제\s*(<|〈|\[|$)   — 파이썬 $ 는 끝, 또는 끝의 줄바꿈 바로 앞
             deleted: mk(format!(r"\A{s}*(?:제{d}+조(?:의{d}+)?{s}*)?삭제{s}*(?:<|〈|\[|\n?\z)")),
             // ^[①-㊿]\s*
@@ -125,6 +131,22 @@ fn rx() -> &'static Rx {
 
 fn deleted(s: &str) -> bool {
     rx().deleted.is_match(s)
+}
+
+pub(crate) fn item_deleted(s: &str) -> bool {
+    let body = match rx().item_lead_no.find(s) {
+        Some(m) => &s[m.end()..],
+        None => s,
+    };
+    deleted(body)
+}
+
+pub(crate) fn sub_deleted(s: &str) -> bool {
+    let body = match rx().mok_lead_no.find(s) {
+        Some(m) => &s[m.end()..],
+        None => s,
+    };
+    deleted(body)
 }
 
 fn strip_lead_circled(s: &str) -> &str {
@@ -209,11 +231,13 @@ fn para_split(text: &str) -> Vec<&str> {
 pub struct Sub {
     pub no: Int,
     pub text: String,
+    pub deleted: bool,
 }
 pub struct Item {
     pub no: Int,
     pub text: String,
     pub subs: Vec<Sub>,
+    pub deleted: bool,
 }
 pub struct Para {
     pub no: Int,
@@ -323,7 +347,9 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
             Some(m) => artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?,
             None => Int::Small(0),
         };
-        items.push(Item { no, text: strip(p).to_string(), subs: vec![] });
+        let itxt = strip(p).to_string();
+        let idel = item_deleted(&itxt);
+        items.push(Item { no, text: itxt, subs: vec![], deleted: idel });
     }
     Ok(Para { no, text: strip(head).to_string(), items, deleted: deleted(strip_lead_circled(head)) })
 }
@@ -703,11 +729,15 @@ fn item_no(ho: El) -> R<Int> {
 fn items_of(parent: El) -> R<Vec<Item>> {
     let mut items = Vec::new();
     for ho in findall(parent, "호") {
-        let mut item = Item { no: item_no(ho)?, text: txt(ho, "호내용"), subs: vec![] };
+        let htext = txt(ho, "호내용");
+        let hdel = item_deleted(&htext);
+        let mut item = Item { no: item_no(ho)?, text: htext, subs: vec![], deleted: hdel };
         for mok in findall(ho, "목") {
             let mm = txt(mok, "목번호");
             let mm = prefix_chars(&mm, 1);
-            item.subs.push(Sub { no: Int::Small(ganada(mm)), text: txt(mok, "목내용") });
+            let mtext = txt(mok, "목내용");
+            let mdel = sub_deleted(&mtext);
+            item.subs.push(Sub { no: Int::Small(ganada(mm)), text: mtext, deleted: mdel });
         }
         items.push(item);
     }
@@ -1350,8 +1380,14 @@ fn write_item(out: &mut String, it: &Item) {
         let mut o = Obj::new(out);
         o.i("no", &s.no);
         o.s("text", &s.text);
+        if s.deleted {
+            o.b("deleted", true);
+        }
         o.end();
     });
+    if it.deleted {
+        o.b("deleted", true);
+    }
     o.end();
 }
 
@@ -2098,5 +2134,41 @@ mod json_tests {
         assert!(!body1.contains("제2장의2 조직"), "가지번호 장 표제가 제거되어야 함: {body1}");
         assert!(!body1.contains("제1관 보칙"), "관 표제가 제거되어야 함: {body1}");
         assert!(!body1.contains("제2장제1절 운영"), "연속 계층 표제가 제거되어야 함: {body1}");
+    }
+
+    #[test]
+    fn deleted_item_and_sub_flags_preserved_in_skeleton_633() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>006330</법령ID>
+                <법령명_한글>삭제호목법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20260101</시행일자>
+            </기본정보>
+            <조문>
+                <조문단위>
+                    <조문번호>1</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제1조(목록)</조문내용>
+                    <항>
+                        <항번호>①</항번호>
+                        <항내용>① 다음 각 호와 같다.</항내용>
+                        <호><호번호>1.</호번호><호내용>1. 삭제 &lt;2025. 1. 1.&gt;</호내용></호>
+                        <호>
+                            <호번호>2.</호번호>
+                            <호내용>2. 유효한 호</호내용>
+                            <목><목번호>가.</목번호><목내용>가. 삭제 &lt;2025. 1. 1.&gt;</목내용></목>
+                            <목><목번호>나.</목번호><목내용>나. 유효한 목</목내용></목>
+                        </호>
+                    </항>
+                </조문단위>
+            </조문>
+        </법령>"#;
+        let law = super::parse_law_bytes("006330.xml", xml.as_bytes(), true, None, false).unwrap();
+        let items = &law.articles[0].paras[0].items;
+        assert!(items[0].deleted, "삭제된 호의 deleted 플래그가 skeleton에서도 유지되어야 함");
+        assert!(!items[1].deleted);
+        assert!(items[1].subs[0].deleted, "삭제된 목의 deleted 플래그가 skeleton에서도 유지되어야 함");
+        assert!(!items[1].subs[1].deleted);
     }
 }
