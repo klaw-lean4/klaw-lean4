@@ -15,8 +15,11 @@ function stripMarkdownCodeAndComments(body) {
   let prevBlank = true;
 
   for (const line of lines) {
+    // 인 용문(`> `) 안의 펜스도 펜스로 본다. 인용 안 코드 블록의 닫기 키워드가
+    // 이슈를 닫는 일을 막는다.
+    const scan = line.replace(/^[ \t]*(?:>[ \t]?)+/, '');
     if (fenceChar !== null) {
-      const closeMatch = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      const closeMatch = scan.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
       if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
         fenceChar = null;
         fenceLen = 0;
@@ -26,14 +29,14 @@ function stripMarkdownCodeAndComments(body) {
       continue;
     }
 
-    const isBlank = /^[ \t]*$/.test(line);
+    const isBlank = /^[ \t]*$/.test(scan);
     if (inIndented) {
       if (isBlank) {
         kept.push('');
         prevBlank = true;
         continue;
       }
-      if (/^(?: {4}|\t)/.test(line)) {
+      if (/^(?: {4}|\t)/.test(scan)) {
         kept.push('');
         prevBlank = false;
         continue;
@@ -41,7 +44,7 @@ function stripMarkdownCodeAndComments(body) {
       inIndented = false;
     }
 
-    const btOpen = line.match(/^[ ]{0,3}(`{3,})([^`]*)$/);
+    const btOpen = scan.match(/^[ ]{0,3}(`{3,})([^`]*)$/);
     if (btOpen) {
       fenceChar = '`';
       fenceLen = btOpen[1].length;
@@ -49,7 +52,7 @@ function stripMarkdownCodeAndComments(body) {
       prevBlank = false;
       continue;
     }
-    const tildeOpen = line.match(/^[ ]{0,3}(~{3,}).*$/);
+    const tildeOpen = scan.match(/^[ ]{0,3}(~{3,}).*$/);
     if (tildeOpen) {
       fenceChar = '~';
       fenceLen = tildeOpen[1].length;
@@ -58,7 +61,7 @@ function stripMarkdownCodeAndComments(body) {
       continue;
     }
 
-    if (prevBlank && !isBlank && /^(?: {4}|\t)/.test(line)) {
+    if (prevBlank && !isBlank && /^(?: {4}|\t)/.test(scan)) {
       inIndented = true;
       kept.push('');
       prevBlank = false;

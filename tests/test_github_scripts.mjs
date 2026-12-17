@@ -38,6 +38,9 @@ test('close_fixed_issues.linkedIssues: 코드·주석 제외와 목록 파싱', 
   assert.deepEqual(closeFixed.linkedIssues('Closes #10, #11, 및 #12\nFixes owner/repo#99\nRefs #50'), [10, 11, 12]);
   // 닫힌 펜스 뒤의 실제 키워드는 정상 추출
   assert.deepEqual(closeFixed.linkedIssues('~~~md\nFixes #1\n~~~\n\nFixes #2'), [2]);
+  // 인용문 안의 펜스 코드도 코드로 본다 (#686 후속)
+  assert.deepEqual(closeFixed.linkedIssues('> ```\n> Fixes #131\n> ```'), []);
+  assert.deepEqual(closeFixed.linkedIssues('> ~~~\n> Fixes #132\n> ~~~\n\nFixes #133'), [133]);
 });
 
 test('close_fixed_issues.run: 한 이슈 실패 시 뒤 이슈 계속 처리 + 재실행 댓글 중복 방지', async () => {
@@ -122,6 +125,9 @@ test('discussions_bridge: 본문 인용 표지는 무시하고 경계 단독 표
   assert.equal(bridge.mirrored('<!-- bridge -->\n> 옮김'), true);
   assert.equal(bridge.mirrored('<!-- bridge discussion:12 -->\n사본'), true);
   assert.equal(bridge.mirrored('<!-- bridge source:issue_comment:5 -->\n> 옮김'), true);
+  // 본문이 빈 줄로 시작해도 첫 내용 줄의 표지는 인식한다 (#686 후속)
+  assert.equal(bridge.mirrored('\n\n<!-- bridge -->\n> 옮김'), true);
+  assert.equal(bridge.bridgeIssueNumber('\n<!-- bridge issue:9 -->\n본문'), 9);
 
   assert.equal(bridge.bridgeDiscussionNumber('예시: <!-- bridge discussion:999 -->\n본문 끝'), null);
   assert.equal(bridge.bridgeDiscussionNumber('```\n<!-- bridge discussion:999 -->'), null);

@@ -5,12 +5,13 @@ const CATEGORY = 'Ideas';
 const LABEL = 'idea';
 
 // 본문 첫 줄 단독 표지만 다리가 쓴 글로 본다. 본문 중간·코드 안의 인용은 무시한다.
-const FIRST_LINE_MARK_RX = /^\uFEFF?[ \t]*<!-- bridge(?: (?:issue|discussion):\d+| source:(?:issue_comment|discussion_comment):\d+)? -->[ \t]*(?:\r?\n|$)/;
+// 본문이 빈 줄로 시작해도 첫 내용 줄의 표지는 인식한다(앞 빈 줄은 표지가 아니다).
+const MARK_LINE_RX = /^<!-- bridge(?: (?:issue|discussion):\d+| source:(?:issue_comment|discussion_comment):\d+)? -->$/;
 const EXACT_ISSUE_MARK_RX = /^<!-- bridge issue:(\d+) -->$/;
 const EXACT_DISC_MARK_RX = /^<!-- bridge discussion:(\d+) -->$/;
 const SOURCE_MARK_RX = /^\uFEFF?[ \t]*<!-- bridge source:((?:issue_comment|discussion_comment):\d+) -->[ \t]*(?:\r?\n|$)/;
 
-const mirrored = (body) => FIRST_LINE_MARK_RX.test(body || '');
+const mirrored = (body) => MARK_LINE_RX.test(edgeLinesOutsideFence(body).first);
 const bridgeSourceKey = (body) => {
   const m = (body || '').match(SOURCE_MARK_RX);
   return m ? m[1] : null;
@@ -18,7 +19,7 @@ const bridgeSourceKey = (body) => {
 
 function edgeLinesOutsideFence(body) {
   const lines = (body || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
-  const first = (lines[0] || '').trim();
+  let first = '';
   let fenceChar = null;
   let fenceLen = 0;
   let lastNonEmpty = '';
@@ -55,6 +56,7 @@ function edgeLinesOutsideFence(body) {
       continue;
     }
     if (trimmed !== '') {
+      if (first === '') first = trimmed;
       lastNonEmpty = trimmed;
       lastInsideFence = false;
     }
