@@ -70,18 +70,24 @@ impl KbStore {
     }
 
     /// 같은 캐시에 다른 수집 과정이 쓰고 있으면 오류를 돌려준다.
+    ///
+    /// 잠금 파일에 적힌 pid가 이미 끝난 과정이면, 비정상 종료로 남은 잠금임을
+    /// 구분해 알린다. pid 재사용·다른 기계 공유 가능성을 배제할 수 없어 자동으로
+    /// 지우지는 않고, 확인 후 직접 지우도록 안내한다 (#770 리뷰).
     pub fn lock(&self) -> Result<KbLock, String> {
         let path = self.path(".klaw-kb.lock");
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                let _ = f.sync_data();
+                if let Err(e) = writeln!(f, "{}", std::process::id()).and_then(|()| f.sync_data()) {
+                    drop(f);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("수집 잠금 파일 쓰기 실패: {e}"));
+                }
                 Ok(KbLock { path })
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-                "다른 수집 과정이 이 캐시를 쓰고 있습니다(잠금 파일: {}). 끝난 뒤 다시 실행하세요.",
-                path.display()
-            )),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(lock_conflict_message(&path))
+            }
             Err(e) => Err(format!("수집 잠금 파일 생성 실패: {e}")),
         }
     }
@@ -341,5 +347,80 @@ impl KbStore {
             return Err(format!("manifest 교체 실패: {e}"));
         }
         Ok(())
+    }
+}
+
+/// 잠금 파일에 적힌 pid. 읽을 수 없거나 숫자가 아니면 `None`.
+fn lock_owner_pid(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// pid가 살아 있는지. 확인할 수 없는 플랫폼에서는 `None`.
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> Option<bool> {
+    Some(Path::new(&format!("/proc/{pid}")).exists())
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> Option<bool> {
+    None
+}
+
+fn lock_conflict_message(path: &Path) -> String {
+    match lock_owner_pid(path) {
+        Some(pid) if pid_alive(pid) == Some(false) => format!(
+            "이전 수집 과정(pid {pid})이 끝났는데 잠금 파일이 남아 있습니다(잠금 파일: {}). \
+             같은 캐시를 쓰는 과정이 없는지 확인한 뒤 잠금 파일을 지우고 다시 실행하세요.",
+            path.display()
+        ),
+        Some(pid) => format!(
+            "다른 수집 과정(pid {pid})이 이 캐시를 쓰고 있습니다(잠금 파일: {}). 끝난 뒤 다시 실행하세요.",
+            path.display()
+        ),
+        None => format!(
+            "다른 수집 과정이 이 캐시를 쓰고 있습니다(잠금 파일: {}). 끝난 뒤 다시 실행하세요.",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (PathBuf, KbStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw-kb-store-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = KbStore::open(&dir).expect("임시 저장소 열기");
+        (dir, store)
+    }
+
+    #[test]
+    fn lock_conflict_reports_owner_pid() {
+        let (dir, store) = temp_store("conflict");
+        let _lock = store.lock().expect("첫 잠금");
+        let err = store.lock().err().expect("두 번째 잠금은 실패해야 한다");
+        assert!(
+            err.contains(&format!("pid {}", std::process::id())),
+            "{err}"
+        );
+        drop(_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_lock_from_dead_pid_is_distinguished() {
+        let (dir, store) = temp_store("stale");
+        // pid 상한을 넘는 값이라 /proc에 있을 수 없다.
+        fs::write(store.path(".klaw-kb.lock"), format!("{}\n", u32::MAX)).expect("잠금 파일 쓰기");
+        let err = store.lock().err().expect("남은 잠금은 실패해야 한다");
+        assert!(err.contains("남아 있습니다"), "{err}");
+        assert!(err.contains("지우고 다시 실행"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

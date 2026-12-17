@@ -248,7 +248,9 @@ fn load_queries(
 /// 한 질의의 페이지를 끝까지 받아 저장한다.
 ///
 /// - 페이지 종료는 파싱된 항목 수가 아니라 **원본 행 수**와 총건수로 판단한다.
-/// - 같은 페이지가 반복되면 중복을 새 결과로 세지 않고 오류로 끝낸다.
+/// - 같은 페이지가 반복되면 중복을 새 결과로 세지 않고 오류로 끝낸다. 단, 원본 행이
+///   전부 제외돼 항목이 빈 페이지는 지문이 모두 같아지므로 반복 판정에서 뺀다 (#770 리뷰).
+///   종료는 원본 행 수·총건수·최대 페이지 수가 계속 보장한다.
 /// - 제외한 행은 사유별 건수로 경고에 남긴다.
 fn collect_pages<T, F>(
     store: &KbStore,
@@ -271,7 +273,7 @@ where
         for (why, n) in &p.skipped {
             *skipped.entry(why.clone()).or_insert(0) += n;
         }
-        if p.raw_rows > 0 {
+        if !p.items.is_empty() {
             let fingerprint = serde_json::to_string(&p.items).unwrap_or_default();
             if !seen.insert(fingerprint) {
                 return Err(format!(
@@ -334,6 +336,12 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
 
     let store = KbStore::open(Path::new(cache_dir))?;
     let _lock = store.lock()?;
+    // 질의 로딩·검증이 끝나기 전에는 기존 수집 파일을 옮기지 않는다. 질의 파일이
+    // 없거나 비면 오류로 끝나는데, 그때 캐시까지 비어 있으면 안 된다 (#770 리뷰).
+    let queries = load_queries(opts, Path::new(cache_dir), max_q)?;
+    if queries.is_empty() {
+        return Err("수집할 질의어가 비어 있습니다.".to_string());
+    }
     if refresh {
         let moved = store.reset_collected()?;
         if !moved.is_empty() {
@@ -342,10 +350,6 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
                 moved.len()
             );
         }
-    }
-    let queries = load_queries(opts, Path::new(cache_dir), max_q)?;
-    if queries.is_empty() {
-        return Err("수집할 질의어가 비어 있습니다.".to_string());
     }
     let mut done = if refresh {
         Default::default()
@@ -634,5 +638,61 @@ fn main() -> ExitCode {
             eprintln!("[klaw-kb] 오류: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (PathBuf, KbStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw-kb-main-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = KbStore::open(&dir).expect("임시 저장소 열기");
+        (dir, store)
+    }
+
+    /// 전부 제외된 페이지가 두 번 와도 반복 페이지로 오판하지 않는다 (#770 리뷰 차단).
+    #[test]
+    fn collect_pages_accepts_two_all_skipped_pages() {
+        let (dir, store) = temp_store("all-skipped");
+        let mut calls = 0u32;
+        let written = collect_pages(&store, "out.jsonl", "lstrmAI", "질의", |_page| {
+            calls += 1;
+            let mut skipped = BTreeMap::new();
+            skipped.insert("이름 없음".to_string(), u64::from(PAGE_DISPLAY));
+            Ok(PageOutcome::<String> {
+                items: Vec::new(),
+                total: 100,
+                raw_rows: u64::from(PAGE_DISPLAY),
+                skipped,
+            })
+        })
+        .expect("전부 제외된 두 페이지는 정상 종료해야 한다");
+        assert_eq!(written, 0);
+        assert_eq!(calls, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 항목이 있는 같은 페이지 반복은 여전히 오류다.
+    #[test]
+    fn collect_pages_rejects_repeated_nonempty_page() {
+        let (dir, store) = temp_store("repeated");
+        let err = collect_pages(&store, "out.jsonl", "lstrmAI", "질의", |_page| {
+            Ok(PageOutcome::<String> {
+                items: vec!["같은 항목".to_string()],
+                total: 100,
+                raw_rows: u64::from(PAGE_DISPLAY),
+                skipped: BTreeMap::new(),
+            })
+        })
+        .err()
+        .expect("반복 페이지는 오류여야 한다");
+        assert!(err.contains("같은 페이지가 반복"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
