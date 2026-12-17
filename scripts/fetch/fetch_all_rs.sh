@@ -239,6 +239,17 @@ else
 fi
 
 # 빌드 산출물 위치는 CARGO_TARGET_DIR 를 따른다(상대 경로는 현재 디렉터리 기준).
+# 저장소 .cargo 설정의 build.target-dir 는 래퍼가 해석하지 않으므로, 설정돼 있는데
+# CARGO_TARGET_DIR 가 없으면 엉뚱한 위치의 낡은 바이너리를 실행하지 않고 거부한다.
+# (같은 위치를 CARGO_TARGET_DIR 로도 지정하면 그 값을 따른다.)
+if [ "${CARGO_TARGET_DIR+x}" != "x" ]; then
+  for cargo_config in "$repo_root/.cargo/config.toml" "$repo_root/rust/.cargo/config.toml"; do
+    if [ -f "$cargo_config" ] && grep -Eq '^[[:space:]]*target-dir[[:space:]]*=' "$cargo_config"; then
+      echo "ERROR: $cargo_config 에 build.target-dir 가 있습니다. 래퍼가 산출물 위치를 알 수 있게 CARGO_TARGET_DIR 도 같은 위치로 지정하세요." >&2
+      exit 1
+    fi
+  done
+fi
 if [ "${CARGO_TARGET_DIR+x}" = "x" ]; then
   [ -n "$CARGO_TARGET_DIR" ] || usage_error "CARGO_TARGET_DIR 가 비어 있습니다"
   case "$CARGO_TARGET_DIR" in
@@ -270,7 +281,13 @@ if [ -e "$bin" ] || [ -L "$bin" ]; then
     "$repo_root/rust/.cargo/config.toml"
   do
     [ -e "$src_path" ] || continue
-    newer="$(find "$src_path" -newer "$bin" -print 2>/dev/null | sed -n '1p')"
+    # 읽기 오류를 삼키면 낡은 바이너리를 그대로 실행할 수 있어, find 실패는
+    # "새 파일 없음"과 구분해 명시 오류로 돌린다.
+    if ! newer_list="$(find "$src_path" -newer "$bin" -print)"; then
+      echo "ERROR: 소스 신선도를 확인할 수 없습니다(find 실패): $src_path" >&2
+      exit 1
+    fi
+    newer="${newer_list%%$'\n'*}"
     if [ -n "$newer" ]; then
       needs_build="true"
       build_reason="소스가 바이너리보다 새로움"
@@ -280,6 +297,13 @@ if [ -e "$bin" ] || [ -L "$bin" ]; then
 else
   needs_build="true"
   build_reason="바이너리 없음"
+fi
+
+# RUSTFLAGS 변경은 파일 수정 시각에 드러나지 않으므로, 설정돼 있으면 cargo 의
+# 지문 판정에 맡겨 매번 빌드 단계를 거친다(바뀐 게 없으면 cargo 가 건너뛴다).
+if [ -n "${RUSTFLAGS:-}" ] || [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+  needs_build="true"
+  build_reason="RUSTFLAGS 설정됨"
 fi
 
 if [ "$needs_build" = "true" ]; then
@@ -310,10 +334,11 @@ if [ "$include_nts" = "true" ]; then
 fi
 if [ "$targets_seen" = "true" ]; then
   cmd+=(--targets "$targets")
-  scope="targets=$targets"
+  # 개행 등이 든 값으로 가짜 로그 줄을 만들 수 없게 %q 로 찍는다(스냅샷과 같은 방식).
+  scope="targets=$(printf '%q' "$targets")"
 else
   cmd+=(--tier "$tier")
-  scope="tier=$tier"
+  scope="tier=$(printf '%q' "$tier")"
 fi
 
 printf '=== klaw-fetch 시작 %s | 스냅샷=%q | rps=%s | workers=%s | %s | include_nts=%s ===\n' \
