@@ -46,7 +46,7 @@ use std::sync::{Mutex, OnceLock};
 const WINDOW: usize = 256;
 
 /// 이 단계가 `--out` 아래에 쓰는 산출물. 입력 경로와 겹치면 실행 전에 멈춘다(#765).
-const ARTIFACTS: [&str; 10] = [
+const ARTIFACTS: [&str; 11] = [
     "brackets.jsonl",
     "equiv.jsonl",
     "number_roles.jsonl",
@@ -57,6 +57,7 @@ const ARTIFACTS: [&str; 10] = [
     "surcharges.jsonl",
     "hours.jsonl",
     "amend_impact.jsonl",
+    "treaty_cites.jsonl",
 ];
 
 /// `--no-lean` 으로 다시 돌 때 갱신되지 않고 남는 Lean 모듈(`emit` 이 쓰는 자리).
@@ -138,6 +139,16 @@ impl TempArtifact {
     }
 }
 
+/// 계산이 모두 끝난 뒤 한 번에 바꿔 달 임시 산출물. 실패할 수 있는 계산보다 먼저 교체하면
+/// 새 산출물과 옛 산출물이 섞인다 (#765 리뷰 후속).
+type PendingArtifact = (BufWriter<File>, TempArtifact, &'static str);
+
+fn commit_pending(out: &Path, pending: Vec<PendingArtifact>) {
+    for (w, tmp, name) in pending {
+        TempArtifact::commit(w, tmp, out, name);
+    }
+}
+
 fn write_or_die(w: &mut impl Write, body: &[u8], out: &Path, name: &str) {
     if let Err(e) = w.write_all(body) {
         die_msg(&format!(
@@ -168,6 +179,43 @@ fn check_input_is_not_output(laws_path: &str, out: &Path) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// 단독 하위 명령(`deleg`·`limit`·`quorum`·`surch`·`hours`·`amend`·`trty`) 입구의 겹침 검사.
+///
+/// 각 하위 명령이 인자를 따로 읽으므로, 넘기기 전에 마지막 `--laws`·`--out` 값만 훑어
+/// `run`·`all` 과 같은 검사를 적용한다. 값이 없거나 입력이 아직 없으면 하위 명령의
+/// 기존 인자·파일 오류 처리에 맡긴다.
+fn check_subcommand_input_is_not_output(args: &[String]) {
+    let mut laws_path: Option<&str> = None;
+    let mut out: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        // 값을 받는 인자는 값까지 건너뛴다. 값 자리에 온 `--laws` 같은 문자열을 인자로 오인하지 않는다.
+        let takes_value = matches!(
+            args[i].as_str(),
+            "--laws" | "--out" | "--date" | "--jobs" | "--files-list" | "--trty" | "--refs"
+        );
+        if takes_value && i + 1 < args.len() {
+            match args[i].as_str() {
+                "--laws" => laws_path = Some(args[i + 1].as_str()),
+                "--out" => out = Some(args[i + 1].as_str()),
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let (Some(laws_path), Some(out)) = (laws_path, out) else {
+        return;
+    };
+    if laws_path == "-" || std::fs::canonicalize(laws_path).is_err() {
+        return;
+    }
+    if let Err(e) = check_input_is_not_output(laws_path, Path::new(out)) {
+        die_msg(&e);
+    }
 }
 
 /// `--no-lean` 일 때 갱신되지 않는 Lean 모듈 수.
@@ -480,12 +528,9 @@ fn finish_run_summary(
     out: &Path,
     no_lean: bool,
     input: &InputStats,
-) -> J {
-    let tmods = if no_lean {
-        vec![]
-    } else {
-        ktax::emit(tables, out)
-    };
+) -> (J, Vec<PendingArtifact>) {
+    // 실패할 수 있는 계산(equiv·mirror)을 모두 끝내기 전에는 어떤 산출물도 교체하지 않는다.
+    // equiv·mirrors 는 임시 파일로만 쓰고, 부르는 쪽이 brackets·number_roles 와 함께 한 번에 교체한다.
     let mut grades: BTreeMap<String, i64> = BTreeMap::new();
     for t in tables {
         for f in &t.faults {
@@ -516,23 +561,6 @@ fn finish_run_summary(
     ]);
 
     let eqs = kequiv::scan(tables);
-    {
-        let (mut f, tmp) = TempArtifact::create(out, "equiv.jsonl");
-        for e in &eqs {
-            write_or_die(
-                &mut f,
-                (e.json.dumps() + "\n").as_bytes(),
-                out,
-                "equiv.jsonl",
-            );
-        }
-        TempArtifact::commit(f, tmp, out, "equiv.jsonl");
-    }
-    let emods = if no_lean {
-        vec![]
-    } else {
-        kequiv::emit(&eqs, tables, out)
-    };
     let cnt = |s: &str| J::I(eqs.iter().filter(|e| e.status == s).count() as i64);
     let equiv = J::Obj(vec![
         ("pairs", J::I(eqs.len() as i64)),
@@ -581,13 +609,38 @@ fn finish_run_summary(
     };
     let (mjs, mitems, mut mst) = kmirror::scan(pack.as_ref()).unwrap_or_else(|e| die(e));
     mst.insert("numberRoles".into(), n_roles);
+
+    // 계산이 끝난 뒤에야 임시 산출물을 쓰고 Lean 모듈을 낸다. 교체는 부르는 쪽 몫이다.
+    let mut pending: Vec<PendingArtifact> = Vec::new();
+    {
+        let (mut f, tmp) = TempArtifact::create(out, "equiv.jsonl");
+        for e in &eqs {
+            write_or_die(
+                &mut f,
+                (e.json.dumps() + "\n").as_bytes(),
+                out,
+                "equiv.jsonl",
+            );
+        }
+        pending.push((f, tmp, "equiv.jsonl"));
+    }
     {
         let (mut f, tmp) = TempArtifact::create(out, "mirrors.jsonl");
         for j in &mjs {
             write_or_die(&mut f, (j.dumps() + "\n").as_bytes(), out, "mirrors.jsonl");
         }
-        TempArtifact::commit(f, tmp, out, "mirrors.jsonl");
+        pending.push((f, tmp, "mirrors.jsonl"));
     }
+    let tmods = if no_lean {
+        vec![]
+    } else {
+        ktax::emit(tables, out)
+    };
+    let emods = if no_lean {
+        vec![]
+    } else {
+        kequiv::emit(&eqs, tables, out)
+    };
     let mmods = if no_lean {
         vec![]
     } else {
@@ -603,7 +656,7 @@ fn finish_run_summary(
     }
 
     let strs = |v: &[String]| J::Arr(v.iter().map(|s| J::s(s)).collect());
-    J::Obj(vec![
+    let summary = J::Obj(vec![
         ("tax", tax),
         (
             "tax_grades",
@@ -645,7 +698,8 @@ fn finish_run_summary(
             ]),
         ),
         ("lean_stale", J::I(stale as i64)),
-    ])
+    ]);
+    (summary, pending)
 }
 
 /// `run`(단독 입구)은 쓸 수 있는 법령이 하나도 없으면 멈춘다 (#765).
@@ -733,6 +787,12 @@ fn run_all(args: &[String]) {
     if let Err(e) = check_input_is_not_output(&laws_path, &out) {
         die_msg(&e);
     }
+    // 목록 파일은 어떤 산출물도 교체하기 전에 읽는다. 뒤 단계에서 읽으면 목록이 없을 때
+    // 이미 바뀐 산출물과 옛 산출물이 섞인 채 종료한다 (#765 리뷰 후속).
+    let files = match files_list.as_deref() {
+        Some(p) => cli::read_files_list(p).unwrap_or_else(|e| die_msg(&e)),
+        None => Vec::new(),
+    };
 
     let mut input: Box<dyn BufRead> = if laws_path == "-" {
         Box::new(BufReader::new(std::io::stdin()))
@@ -784,10 +844,8 @@ fn run_all(args: &[String]) {
     if seen.stats.laws == 0 {
         warn_no_laws(&laws_path, &seen.stats);
     }
-    TempArtifact::commit(fb, fb_tmp, &out, "brackets.jsonl");
-    TempArtifact::commit(fr, fr_tmp, &out, "number_roles.jsonl");
-
-    let sres = finish_run_summary(
+    // equiv·mirror 계산이 실패할 수 있으므로 네 산출물은 계산이 끝난 뒤 한 번에 교체한다.
+    let (sres, pending) = finish_run_summary(
         &tables,
         &by_first,
         &keep,
@@ -795,6 +853,16 @@ fn run_all(args: &[String]) {
         &out,
         no_lean,
         &seen.stats,
+    );
+    commit_pending(
+        &out,
+        vec![
+            (fb, fb_tmp, "brackets.jsonl"),
+            (fr, fr_tmp, "number_roles.jsonl"),
+        ]
+        .into_iter()
+        .chain(pending)
+        .collect(),
     );
     drop(tables);
     drop(by_first);
@@ -817,10 +885,6 @@ fn run_all(args: &[String]) {
     let limit = klimit::run(&laws, &out, no_lean);
     let quorum = kquorum::run(&laws, &out, no_lean);
 
-    let files = match files_list.as_deref() {
-        Some(p) => cli::read_files_list(p).unwrap_or_else(|e| die_msg(&e)),
-        None => Vec::new(),
-    };
     let hours =
         khours::run(&laws, &out, no_lean, &eff_hours_date, &files).unwrap_or_else(|e| die_msg(&e));
 
@@ -847,30 +911,37 @@ fn main() {
         return;
     }
     if args.len() >= 2 && args[1] == "amend" {
+        check_subcommand_input_is_not_output(&args[2..]);
         kamend::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "deleg" {
+        check_subcommand_input_is_not_output(&args[2..]);
         kdeleg::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "quorum" {
+        check_subcommand_input_is_not_output(&args[2..]);
         kquorum::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "hours" {
+        check_subcommand_input_is_not_output(&args[2..]);
         khours::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "surch" {
+        check_subcommand_input_is_not_output(&args[2..]);
         ksurch::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "limit" {
+        check_subcommand_input_is_not_output(&args[2..]);
         klimit::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "trty" {
+        check_subcommand_input_is_not_output(&args[2..]);
         ktrty::main(&args[2..]);
         return;
     }
@@ -947,10 +1018,7 @@ fn main() {
     if seen.stats.laws == 0 {
         no_laws_msg(&laws_path, &seen.stats);
     }
-    TempArtifact::commit(fb, fb_tmp, &out, "brackets.jsonl");
-    TempArtifact::commit(fr, fr_tmp, &out, "number_roles.jsonl");
-
-    let summary = finish_run_summary(
+    let (summary, pending) = finish_run_summary(
         &tables,
         &by_first,
         &keep,
@@ -958,6 +1026,16 @@ fn main() {
         &out,
         no_lean,
         &seen.stats,
+    );
+    commit_pending(
+        &out,
+        vec![
+            (fb, fb_tmp, "brackets.jsonl"),
+            (fr, fr_tmp, "number_roles.jsonl"),
+        ]
+        .into_iter()
+        .chain(pending)
+        .collect(),
     );
     println!("{}", summary.dumps());
 }

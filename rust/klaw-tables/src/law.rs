@@ -226,12 +226,93 @@ struct WrappedShape {
     _law: serde::de::IgnoredAny,
 }
 
-fn de_json_array<'de, D>(d: D) -> Result<(), D::Error>
+/// 문자열인지만 보고 버린다. 골격의 빈 본문을 적재하지 않으면서 `text: 123` 같은 꼴 어긋남은 잡는다.
+#[derive(Default)]
+struct DiscardString;
+impl<'de> Deserialize<'de> for DiscardString {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = DiscardString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("문자열")
+            }
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<DiscardString, E> {
+                Ok(DiscardString)
+            }
+            fn visit_string<E: serde::de::Error>(self, _v: String) -> Result<DiscardString, E> {
+                Ok(DiscardString)
+            }
+        }
+        d.deserialize_string(V)
+    }
+}
+
+/// `compact` 빠른 경로에서 원소 스키마만 대조하는 머리 구조체들. 본문 문자열은 버리므로
+/// 골격을 적재하지 않지만, 필수 칸·타입은 전체 역직렬화(`Article`·`Annex` 등)와 같은 기준으로 본다.
+#[derive(Deserialize)]
+struct SubHead {
+    #[serde(rename = "no")]
+    _no: i64,
+    #[serde(rename = "text")]
+    _text: DiscardString,
+}
+#[derive(Deserialize)]
+struct ItemHead {
+    #[serde(rename = "no")]
+    _no: i64,
+    #[serde(rename = "text")]
+    _text: DiscardString,
+    #[serde(default, rename = "subs")]
+    _subs: Vec<SubHead>,
+}
+#[derive(Deserialize)]
+struct ParaHead {
+    #[serde(rename = "no")]
+    _no: i64,
+    #[serde(rename = "text")]
+    _text: DiscardString,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
+    #[serde(rename = "items")]
+    _items: Vec<ItemHead>,
+}
+#[derive(Deserialize)]
+struct ArticleHead {
+    #[serde(rename = "code")]
+    _code: i64,
+    #[serde(default, rename = "title")]
+    _title: Option<DiscardString>,
+    #[serde(default, rename = "text")]
+    _text: DiscardString,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
+    #[serde(default, rename = "effective")]
+    _effective: serde::de::IgnoredAny,
+    #[serde(default, deserialize_with = "de_future", rename = "future")]
+    _future: Flag,
+    #[serde(rename = "paras")]
+    _paras: Vec<ParaHead>,
+}
+#[derive(Deserialize)]
+struct AnnexHead {
+    #[serde(rename = "kind")]
+    _kind: i64,
+    #[serde(rename = "code")]
+    _code: i64,
+    #[serde(default, rename = "title")]
+    _title: DiscardString,
+    #[serde(default, rename = "text")]
+    _text: DiscardString,
+}
+
+fn de_array_of<'de, D, T>(d: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    struct ArrayVisitor;
-    impl<'de> serde::de::Visitor<'de> for ArrayVisitor {
+    struct ArrayVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ArrayVisitor<T> {
         type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("JSON 배열")
@@ -240,11 +321,25 @@ where
         where
             A: serde::de::SeqAccess<'de>,
         {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            while seq.next_element::<T>()?.is_some() {}
             Ok(())
         }
     }
-    d.deserialize_seq(ArrayVisitor)
+    d.deserialize_seq(ArrayVisitor::<T>(std::marker::PhantomData))
+}
+
+fn de_articles<'de, D>(d: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_array_of::<D, ArticleHead>(d)
+}
+
+fn de_annexes<'de, D>(d: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_array_of::<D, AnnexHead>(d)
 }
 
 #[derive(Deserialize)]
@@ -261,10 +356,10 @@ pub struct LawHead {
     pub context: Flag,
     #[serde(default)]
     pub effective: Value,
-    /// `compact` 빠른 경로에서도 `articles` 누락·비배열과 `annexes` 비배열을 놓치지 않는다 (#765).
-    #[serde(rename = "articles", deserialize_with = "de_json_array")]
+    /// `compact` 빠른 경로에서도 `articles`·`annexes` 누락·비배열·원소 스키마 위반을 놓치지 않는다 (#765).
+    #[serde(rename = "articles", deserialize_with = "de_articles")]
     _articles: (),
-    #[serde(default, rename = "annexes", deserialize_with = "de_json_array")]
+    #[serde(default, rename = "annexes", deserialize_with = "de_annexes")]
     _annexes: (),
 }
 

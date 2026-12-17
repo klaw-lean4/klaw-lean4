@@ -795,3 +795,155 @@ fn compact_all_checks_context_skeleton_schema_and_wrapper_err() {
         assert_explicit_error(&o, what);
     }
 }
+
+#[test]
+fn compact_all_checks_context_skeleton_element_schema() {
+    let d = Dir::new("compactelem");
+    for (what, line) in [
+        (
+            "articles 원소가 숫자",
+            r#"{"id":"8","name":"시험법","kind":"법률","context":true,"articles":[123]}"#,
+        ),
+        (
+            "annexes 원소가 숫자",
+            r#"{"id":"8","name":"시험법","kind":"법률","context":true,"annexes":[123],"articles":[]}"#,
+        ),
+        (
+            "article code 가 문자열",
+            r#"{"id":"8","name":"시험법","kind":"법률","context":true,"articles":[{"code":"x","text":"","paras":[]}]}"#,
+        ),
+        (
+            "paras 원소가 숫자",
+            r#"{"id":"8","name":"시험법","kind":"법률","context":true,"articles":[{"code":1000,"text":"","paras":[123]}]}"#,
+        ),
+        (
+            "article text 가 숫자",
+            r#"{"id":"8","name":"시험법","kind":"법률","context":true,"articles":[{"code":1000,"text":123,"paras":[]}]}"#,
+        ),
+    ] {
+        let broken = d.write("broken_elem.jsonl", &format!("{line}\n"));
+        let o = cmd(&["all", "--laws", &broken, "--out", &d.s("out"), "--no-lean"]);
+        assert_explicit_error(&o, what);
+    }
+}
+
+#[test]
+fn missing_files_list_leaves_previous_artifacts_untouched() {
+    let d = Dir::new("listpartial");
+    let laws = d.write("laws.jsonl", &format!("{LAW_WITH_TABLE}\n"));
+    let out = d.path("out");
+    fs::create_dir_all(&out).unwrap();
+    let names = [
+        "brackets.jsonl",
+        "equiv.jsonl",
+        "number_roles.jsonl",
+        "mirrors.jsonl",
+        "hours.jsonl",
+    ];
+    for n in names {
+        fs::write(out.join(n), format!("sentinel-{n}\n")).unwrap();
+    }
+    let missing = d.s("없는목록.txt");
+    let o = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &out.to_string_lossy(),
+        "--files-list",
+        &missing,
+        "--no-lean",
+    ]);
+    assert_explicit_error(&o, "없는 files-list (산출물 보존)");
+    for n in names {
+        assert_eq!(
+            fs::read_to_string(out.join(n)).unwrap(),
+            format!("sentinel-{n}\n"),
+            "{n}: files-list 실패가 이전 산출물을 건드림"
+        );
+    }
+}
+
+#[test]
+fn summary_failure_leaves_previous_artifacts_untouched() {
+    // 지방세특례제한법과 소득세법이 같은 id 를 쓰면 mirror 계산에서 멈춘다.
+    // 그 실패가 brackets·number_roles·equiv 교체 뒤에 오면 새·옛 산출물이 섞인다.
+    let d = Dir::new("summarypartial");
+    let laws = d.write(
+        "laws.jsonl",
+        concat!(
+            "{\"id\":\"1\",\"name\":\"지방세특례제한법\",\"kind\":\"법률\",\"articles\":[]}\n",
+            "{\"id\":\"1\",\"name\":\"소득세법\",\"kind\":\"법률\",\"articles\":[]}\n",
+            "{\"id\":\"2\",\"name\":\"조세특례제한법\",\"kind\":\"법률\",\"articles\":[]}\n",
+        ),
+    );
+    let out = d.path("out");
+    fs::create_dir_all(&out).unwrap();
+    let names = [
+        "brackets.jsonl",
+        "equiv.jsonl",
+        "number_roles.jsonl",
+        "mirrors.jsonl",
+    ];
+    for n in names {
+        fs::write(out.join(n), format!("sentinel-{n}\n")).unwrap();
+    }
+    let o = cmd(&[
+        "run",
+        "--laws",
+        &laws,
+        "--out",
+        &out.to_string_lossy(),
+        "--no-lean",
+    ]);
+    assert_explicit_error(&o, "mirror 같은 id 실패");
+    for n in names {
+        assert_eq!(
+            fs::read_to_string(out.join(n)).unwrap(),
+            format!("sentinel-{n}\n"),
+            "{n}: 요약 계산 실패가 이전 산출물을 건드림"
+        );
+    }
+    let leftovers: Vec<String> = fs::read_dir(&out)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "임시 파일이 남음: {leftovers:?}");
+}
+
+#[test]
+fn subcommand_input_equal_to_its_artifact_is_rejected() {
+    let d = Dir::new("suboverlap");
+    let body = "{\"id\":\"1\",\"name\":\"시험법\",\"kind\":\"법률\",\"articles\":[]}\n";
+    for (sub, artifact) in [
+        ("deleg", "deleg.jsonl"),
+        ("limit", "limitation.jsonl"),
+        ("quorum", "quorum.jsonl"),
+        ("surch", "surcharges.jsonl"),
+        ("hours", "hours.jsonl"),
+        ("amend", "amend_impact.jsonl"),
+        ("trty", "treaty_cites.jsonl"),
+    ] {
+        let out = d.path(sub);
+        fs::create_dir_all(&out).unwrap();
+        let input = out.join(artifact);
+        fs::write(&input, body).unwrap();
+        let o = cmd(&[
+            sub,
+            "--laws",
+            &input.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--no-lean",
+        ]);
+        let e = assert_explicit_error(&o, &format!("{sub} 입력=산출물"));
+        assert!(e.contains("입력"), "{sub}: 사유: {e}");
+        assert_eq!(
+            fs::read_to_string(&input).unwrap(),
+            body,
+            "{sub}: 입력 파일을 산출물로 덮어씀"
+        );
+    }
+}
