@@ -419,16 +419,18 @@ fn is_gpu_job_kind(kind: &str) -> bool {
     lower.starts_with("gpu_") || lower.contains("_gpu")
 }
 
+/// `(gpu, gpu_busy, vram_free_mb, vram_known, gpu_name, gpu_backend)`.
+/// `vram_known`이 `false`면 `vram_free_mb`는 측정값이 아니라 하한 `0`이다(#741).
 pub fn probe_worker_telemetry(
     cfg: &WorkerConnectConfig,
-) -> (bool, bool, u64, Option<String>, String) {
+) -> (bool, bool, u64, bool, Option<String>, String) {
     let explicit_cpu = cfg
         .gpu_backend
         .as_deref()
         .map(|s| s.trim().eq_ignore_ascii_case("cpu"))
         .unwrap_or(false);
     if !cfg.gpu_enabled || explicit_cpu {
-        (false, false, 0, None, "cpu".to_string())
+        (false, false, 0, false, None, "cpu".to_string())
     } else if cfg.gpu_busy.is_some() && cfg.vram_free_mb.is_some() {
         let gname = cfg
             .gpu_name
@@ -447,6 +449,7 @@ pub fn probe_worker_telemetry(
             true,
             cfg.gpu_busy.unwrap_or(false),
             cfg.vram_free_mb.unwrap_or(0),
+            true,
             gname,
             gbackend,
         )
@@ -454,6 +457,7 @@ pub fn probe_worker_telemetry(
         let probed = GpuWorkerTelemetry::probe_local_with_backend(15, cfg.gpu_backend.as_deref());
         let gpu_busy = cfg.gpu_busy.unwrap_or(probed.telemetry.gpu_busy);
         let vram_free_mb = cfg.vram_free_mb.unwrap_or(probed.telemetry.vram_free_mb);
+        let vram_known = cfg.vram_free_mb.is_some() || probed.telemetry.vram_known;
         let gname = cfg
             .gpu_name
             .as_deref()
@@ -480,12 +484,13 @@ pub fn probe_worker_telemetry(
                     "cpu".to_string()
                 }
             });
-        (gpu, gpu_busy, vram_free_mb, gname, gbackend)
+        (gpu, gpu_busy, vram_free_mb, vram_known, gname, gbackend)
     }
 }
 
 pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
-    let (gpu, gpu_busy, vram_free_mb, gpu_name, gpu_backend) = probe_worker_telemetry(cfg);
+    let (gpu, gpu_busy, vram_free_mb, vram_known, gpu_name, gpu_backend) =
+        probe_worker_telemetry(cfg);
 
     let free_disk_gb = cfg
         .free_disk_gb
@@ -498,6 +503,7 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
         "gpu_backend": gpu_backend,
         "gpu_busy": gpu_busy,
         "vram_free_mb": vram_free_mb,
+        "vram_known": vram_known,
         "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
         "free_disk_gb": (free_disk_gb * 10.0).round() / 10.0,
         "active_leases": cfg.active_leases,
@@ -594,12 +600,13 @@ pub fn run_worker_cycle(
         return Ok(hb_resp);
     }
 
-    let (gpu, gpu_busy, vram_free_mb, _, _) = probe_worker_telemetry(cfg);
+    let (gpu, gpu_busy, vram_free_mb, vram_known, _, _) = probe_worker_telemetry(cfg);
     let decision = gate.evaluate_telemetry(
         GpuWorkerTelemetry {
             gpu,
             gpu_busy,
             vram_free_mb,
+            vram_known,
         },
         now_sec,
     );
@@ -1057,6 +1064,7 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert_eq!(p_cpu["gpu"], false);
         assert_eq!(p_cpu["gpu_backend"], "cpu");
         assert_eq!(p_cpu["vram_free_mb"], 0);
+        assert_eq!(p_cpu["vram_known"], false);
 
         let args_bad: Vec<String> = vec!["--gpu-backend", "invalid-backend"]
             .into_iter()

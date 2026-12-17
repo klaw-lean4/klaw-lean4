@@ -312,7 +312,9 @@ pub fn parse_proc_stat_cpu_line(line: &str) -> Option<(u64, u64)> {
 
 /// Windows `Get-CimInstance Win32_VideoController` 출력(`Name|AdapterRAM`)에서
 /// 가상 디스플레이 어댑터를 제외하고 대표 GPU 이름과 VRAM(MB)을 선택한다.
-pub fn parse_windows_video_controller_lines(text: &str) -> Option<(String, u64)> {
+/// 이름과 어댑터 RAM(MB)을 돌려준다. RAM을 읽지 못한 어댑터는 `None`으로
+/// 표시해 측정된 `0`과 섞지 않는다(#741).
+pub fn parse_windows_video_controller_lines(text: &str) -> Option<(String, Option<u64>)> {
     let mut best: Option<(i32, String, u64)> = None;
     for raw in text.lines() {
         let line = raw.trim();
@@ -359,7 +361,7 @@ pub fn parse_windows_video_controller_lines(text: &str) -> Option<(String, u64)>
             best = Some((score, name.to_string(), ram_mb));
         }
     }
-    best.map(|(_, name, ram_mb)| (name, ram_mb))
+    best.map(|(_, name, ram_mb)| (name, (ram_mb > 0).then_some(ram_mb)))
 }
 
 /// Linux `lspci` 출력에서 VGA / 3D / Display 컨트롤러 이름을 추출한다.
@@ -502,7 +504,8 @@ pub fn cpu_usage_pct() -> f64 {
 }
 
 /// OS 어댑터 쿼리(Windows `Win32_VideoController`, Linux `lspci`)로 GPU 모델명과 VRAM(MB)을 조회한다.
-pub fn probe_os_gpu_adapter() -> Option<(String, u64)> {
+/// Linux `lspci`는 이름만 주므로 VRAM은 `None`(미상)이다. 측정된 `0`으로 뭉개지 않는다(#741).
+pub fn probe_os_gpu_adapter() -> Option<(String, Option<u64>)> {
     #[cfg(windows)]
     {
         if let Ok(out) = std::process::Command::new("powershell")
@@ -529,7 +532,7 @@ pub fn probe_os_gpu_adapter() -> Option<(String, u64)> {
         if let Ok(out) = std::process::Command::new("lspci").output() {
             if out.status.success() {
                 if let Some(name) = parse_lspci_gpu_name(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some((name, 0));
+                    return Some((name, None));
                 }
             }
         }

@@ -95,6 +95,9 @@ pub struct WorkerInfo {
     pub gpu_busy: bool,
     #[serde(default)]
     pub vram_free_mb: u64,
+    /// `vram_free_mb`가 측정값인지 여부. 미상이면 하한 `0`이다(#741).
+    #[serde(default)]
+    pub vram_known: bool,
     pub pin: Option<InputPin>,
     pub idle_reason: String,
     pub buffered: usize,
@@ -149,6 +152,8 @@ pub struct WorkerSummaryRow {
     pub gpu_busy: bool,
     #[serde(default)]
     pub vram_free_mb: u64,
+    #[serde(default)]
+    pub vram_known: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -268,6 +273,7 @@ impl Coordinator {
                 gpu: w.gpu,
                 gpu_busy: w.gpu_busy,
                 vram_free_mb: w.vram_free_mb,
+                vram_known: w.vram_known,
             })
             .collect();
         if now.is_finite() {
@@ -431,6 +437,7 @@ impl Coordinator {
                     gpu: gpu_telemetry.gpu,
                     gpu_busy: gpu_telemetry.gpu_busy,
                     vram_free_mb: gpu_telemetry.vram_free_mb,
+                    vram_known: gpu_telemetry.vram_known,
                     pin,
                     idle_reason: idle_reason.to_string(),
                     buffered,
@@ -495,6 +502,7 @@ impl Coordinator {
                     gpu: gpu_telemetry.gpu,
                     gpu_busy: gpu_telemetry.gpu_busy,
                     vram_free_mb: gpu_telemetry.vram_free_mb,
+                    vram_known: gpu_telemetry.vram_known,
                     pin: Some(worker_pin.clone()),
                     idle_reason: idle_note,
                     buffered,
@@ -530,7 +538,11 @@ impl Coordinator {
                     rejections.push(Rejection { job_id: jid, reason: "gpu_busy".into(), diffs: vec![] });
                     continue;
                 }
-                if job.req_gpu && job.req_vram_mb > 0 && gpu_telemetry.vram_free_mb < job.req_vram_mb {
+                // 미상 VRAM(하한 0)은 요구량을 満た한 것으로 보지 않는다.
+                if job.req_gpu
+                    && job.req_vram_mb > 0
+                    && (!gpu_telemetry.vram_known || gpu_telemetry.vram_free_mb < job.req_vram_mb)
+                {
                     rejections.push(Rejection { job_id: jid, reason: "insufficient_vram".into(), diffs: vec![] });
                     continue;
                 }

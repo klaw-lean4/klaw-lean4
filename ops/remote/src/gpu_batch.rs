@@ -48,6 +48,12 @@ pub struct GpuWorkerTelemetry {
     pub gpu: bool,
     pub gpu_busy: bool,
     pub vram_free_mb: u64,
+    /// `vram_free_mb`가 실제로 측정된 값인지 여부. 어댑터 이름·사용률만 알고
+    /// 여유 VRAM을 읽지 못한 프로브는 `false`이며, 이때 `vram_free_mb`는
+    /// 측정값이 아니라 보수적인 하한 `0`이다(#741). 옛 JSON에는 이 필드가
+    /// 없어 `false`(미상)로 읽힌다.
+    #[serde(default)]
+    pub vram_known: bool,
 }
 
 /// 백엔드(`cuda` / `rocm` / `vulkan` / `wgpu` / `cpu`) 및 GPU 모델명을 포함한 상세 로컬 프로브 결과.
@@ -103,6 +109,7 @@ impl GpuWorkerTelemetry {
             gpu: false,
             gpu_busy: false,
             vram_free_mb: 0,
+            vram_known: false,
         }
     }
 
@@ -111,6 +118,7 @@ impl GpuWorkerTelemetry {
             gpu: true,
             gpu_busy: false,
             vram_free_mb,
+            vram_known: true,
         }
     }
 
@@ -119,6 +127,18 @@ impl GpuWorkerTelemetry {
             gpu: true,
             gpu_busy: true,
             vram_free_mb,
+            vram_known: true,
+        }
+    }
+
+    /// GPU 존재는 확인됐지만 여유 VRAM을 읽지 못한 상태. `vram_free_mb`는
+    /// 측정값 `0`이 아니라 미상을 나타내는 하한 `0`이다.
+    pub fn unknown_vram_gpu(gpu_busy: bool) -> Self {
+        Self {
+            gpu: true,
+            gpu_busy,
+            vram_free_mb: 0,
+            vram_known: false,
         }
     }
 
@@ -133,6 +153,7 @@ impl GpuWorkerTelemetry {
             gpu: true,
             gpu_busy: util_pct >= busy_threshold_pct,
             vram_free_mb,
+            vram_known: true,
         })
     }
 
@@ -151,6 +172,7 @@ impl GpuWorkerTelemetry {
             gpu: true,
             gpu_busy: gpu_busy_pct >= busy_threshold_pct,
             vram_free_mb: free_bytes / (1024 * 1024),
+            vram_known: true,
         })
     }
 
@@ -184,6 +206,7 @@ impl GpuWorkerTelemetry {
                     gpu: true,
                     gpu_busy: util_pct >= busy_threshold_pct,
                     vram_free_mb,
+                    vram_known: true,
                 },
                 gpu_name,
                 gpu_backend: "cuda".to_string(),
@@ -211,19 +234,17 @@ impl GpuWorkerTelemetry {
                 .get("VRAM Total Used Memory (B)")
                 .and_then(json_val_as_u64)
                 .unwrap_or(0);
-            let vram_free_mb = if total_bytes > 0 {
-                total_bytes.saturating_sub(used_bytes) / (1024 * 1024)
-            } else {
-                map.get("VRAM Total Memory (MB)")
+            let (vram_free_mb, vram_known) = if total_bytes > 0 {
+                (total_bytes.saturating_sub(used_bytes) / (1024 * 1024), true)
+            } else if let Some(tot) = map.get("VRAM Total Memory (MB)").and_then(json_val_as_u64) {
+                let used = map
+                    .get("VRAM Total Used Memory (MB)")
                     .and_then(json_val_as_u64)
-                    .map(|tot| {
-                        let used = map
-                            .get("VRAM Total Used Memory (MB)")
-                            .and_then(json_val_as_u64)
-                            .unwrap_or(0);
-                        tot.saturating_sub(used)
-                    })
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                (tot.saturating_sub(used), true)
+            } else {
+                // 이름·사용률만 있고 메모리 항목이 없으면 미상이다. 측정된 0과 섞지 않는다.
+                (0, false)
             };
             if total_bytes == 0 && vram_free_mb == 0 && !map.contains_key("GPU use (%)") {
                 continue;
@@ -246,6 +267,7 @@ impl GpuWorkerTelemetry {
                     gpu: true,
                     gpu_busy: util_pct >= busy_threshold_pct,
                     vram_free_mb,
+                    vram_known,
                 },
                 gpu_name,
                 gpu_backend: "rocm".to_string(),
@@ -286,28 +308,30 @@ impl GpuWorkerTelemetry {
                 })
                 .and_then(json_val_as_u64)
                 .unwrap_or(0);
-            let vram_free_mb = if let Some(mem) = map.get("mem_usage") {
+            let (vram_free_mb, vram_known) = if let Some(mem) = map.get("mem_usage") {
                 if let Some(free) = mem
                     .get("free_vram")
                     .and_then(|f| f.get("value").or(Some(f)))
                     .and_then(json_val_as_u64)
                 {
-                    free
-                } else {
-                    let tot = mem
-                        .get("total_vram")
-                        .and_then(|f| f.get("value").or(Some(f)))
-                        .and_then(json_val_as_u64)
-                        .unwrap_or(0);
+                    (free, true)
+                } else if let Some(tot) = mem
+                    .get("total_vram")
+                    .and_then(|f| f.get("value").or(Some(f)))
+                    .and_then(json_val_as_u64)
+                {
                     let used = mem
                         .get("used_vram")
                         .and_then(|f| f.get("value").or(Some(f)))
                         .and_then(json_val_as_u64)
                         .unwrap_or(0);
-                    tot.saturating_sub(used)
+                    (tot.saturating_sub(used), true)
+                } else {
+                    (0, false)
                 }
             } else {
-                0
+                // 이름만 있고 mem_usage가 없으면 미상이다.
+                (0, false)
             };
             if gpu_name.is_none() && vram_free_mb == 0 {
                 continue;
@@ -317,6 +341,7 @@ impl GpuWorkerTelemetry {
                     gpu: true,
                     gpu_busy: util_pct >= busy_threshold_pct,
                     vram_free_mb,
+                    vram_known,
                 },
                 gpu_name,
                 gpu_backend: "rocm".to_string(),
@@ -354,6 +379,7 @@ impl GpuWorkerTelemetry {
                         .filter(|s| !s.is_empty())
                     {
                         let mut vram_free_mb = 0u64;
+                        let mut vram_known = false;
                         if let Some(heaps) = val
                             .get("VkPhysicalDeviceMemoryProperties")
                             .and_then(|m| m.get("memoryHeaps"))
@@ -381,6 +407,7 @@ impl GpuWorkerTelemetry {
                                 if is_local {
                                     if let Some(sz) = heap.get("size").and_then(json_val_as_u64) {
                                         vram_free_mb = vram_free_mb.max(sz / (1024 * 1024));
+                                        vram_known = true;
                                     }
                                 }
                             }
@@ -390,6 +417,7 @@ impl GpuWorkerTelemetry {
                                 gpu: true,
                                 gpu_busy: false,
                                 vram_free_mb,
+                                vram_known,
                             },
                             gpu_name: Some(name.to_string()),
                             gpu_backend: "vulkan".to_string(),
@@ -405,6 +433,7 @@ impl GpuWorkerTelemetry {
             score: i32,
             is_cpu: bool,
             vram_mb: u64,
+            vram_known: bool,
         }
 
         let mut devices: Vec<VkDev> = Vec::new();
@@ -458,6 +487,7 @@ impl GpuWorkerTelemetry {
                         if let Ok(bytes) = bytes_str.parse::<u64>() {
                             if bytes >= 64 * 1024 * 1024 {
                                 cur.vram_mb = bytes / (1024 * 1024);
+                                cur.vram_known = true;
                             }
                         }
                     }
@@ -475,6 +505,7 @@ impl GpuWorkerTelemetry {
                     gpu: true,
                     gpu_busy: false,
                     vram_free_mb: d.vram_mb,
+                    vram_known: d.vram_known,
                 },
                 gpu_name: d.name,
                 gpu_backend: "vulkan".to_string(),
@@ -569,6 +600,7 @@ impl GpuWorkerTelemetry {
                         gpu: true,
                         gpu_busy: false,
                         vram_free_mb: native.free_bytes / (1024 * 1024),
+                        vram_known: true,
                     },
                     gpu_name,
                     gpu_backend: "cuda".to_string(),
@@ -626,6 +658,7 @@ impl GpuWorkerTelemetry {
                         gpu: true,
                         gpu_busy: false,
                         vram_free_mb: native.free_bytes / (1024 * 1024),
+                        vram_known: true,
                     },
                     gpu_name,
                     gpu_backend: "rocm".to_string(),
@@ -652,7 +685,8 @@ impl GpuWorkerTelemetry {
                     telemetry: Self {
                         gpu: true,
                         gpu_busy: false,
-                        vram_free_mb: vram_mb,
+                        vram_free_mb: vram_mb.unwrap_or(0),
+                        vram_known: vram_mb.is_some(),
                     },
                     gpu_name: Some(name),
                     gpu_backend: "vulkan".to_string(),
@@ -660,15 +694,19 @@ impl GpuWorkerTelemetry {
             }
         }
         let mut probe = probed?;
-        if probe.telemetry.vram_free_mb == 0 {
+        if !probe.telemetry.vram_known {
+            // 측정된 여유 0(가득 참)은 다른 백엔드 값으로 덮지 않는다. 미상일 때만 채운다.
             if let Some(extra) = Self::probe_cuda_gpu(busy_threshold_pct)
                 .or_else(|| Self::probe_rocm_gpu(busy_threshold_pct))
                 .or_else(|| Self::probe_drm_sysfs(busy_threshold_pct, None))
+                .filter(|extra| extra.telemetry.vram_known)
             {
                 probe.telemetry.vram_free_mb = extra.telemetry.vram_free_mb;
+                probe.telemetry.vram_known = true;
                 probe.telemetry.gpu_busy = extra.telemetry.gpu_busy;
-            } else if let Some((_, vram_mb)) = crate::sys::probe_os_gpu_adapter() {
+            } else if let Some((_, Some(vram_mb))) = crate::sys::probe_os_gpu_adapter() {
                 probe.telemetry.vram_free_mb = vram_mb;
+                probe.telemetry.vram_known = true;
             }
         }
         probe.gpu_backend = "vulkan".to_string();
@@ -677,14 +715,18 @@ impl GpuWorkerTelemetry {
 
     fn probe_wgpu_gpu(busy_threshold_pct: u64) -> Option<LocalGpuProbe> {
         if let Some((name, vram_mb)) = crate::sys::probe_os_gpu_adapter() {
-            let mut free_mb = vram_mb;
+            // OS 어댑터가 이름만 준 경우(Linux lspci) VRAM은 미상이다.
+            let mut free_mb = vram_mb.unwrap_or(0);
+            let mut vram_known = vram_mb.is_some();
             let mut busy = false;
-            if free_mb == 0 {
+            if !vram_known {
                 if let Some(extra) = Self::probe_drm_sysfs(busy_threshold_pct, None)
                     .or_else(|| Self::probe_cuda_gpu(busy_threshold_pct))
                     .or_else(|| Self::probe_rocm_gpu(busy_threshold_pct))
+                    .filter(|extra| extra.telemetry.vram_known)
                 {
                     free_mb = extra.telemetry.vram_free_mb;
+                    vram_known = true;
                     busy = extra.telemetry.gpu_busy;
                 }
             }
@@ -693,6 +735,7 @@ impl GpuWorkerTelemetry {
                     gpu: true,
                     gpu_busy: busy,
                     vram_free_mb: free_mb,
+                    vram_known,
                 },
                 gpu_name: Some(name),
                 gpu_backend: "wgpu".to_string(),
@@ -1250,6 +1293,18 @@ impl IdleVramGate {
         vram_free_mb: u64,
         now_sec: f64,
     ) -> GateDecision {
+        // 값을 직접 받는 호출자는 측정값을 넘긴 것으로 본다.
+        self.evaluate_inner(gpu, util_pct, vram_free_mb, true, now_sec)
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        gpu: bool,
+        util_pct: u64,
+        vram_free_mb: u64,
+        vram_known: bool,
+        now_sec: f64,
+    ) -> GateDecision {
         if !gpu {
             self.gated = true;
             self.consecutive_bad_samples = 0;
@@ -1263,8 +1318,9 @@ impl IdleVramGate {
         }
 
         let is_busy = util_pct >= self.config.busy_threshold_pct;
-        let is_low_vram =
-            self.config.min_idle_vram_mb > 0 && vram_free_mb < self.config.min_idle_vram_mb;
+        // 미상은 하한 0으로 취급해 최소 VRAM 요구를 통과시키지 않는다.
+        let is_low_vram = self.config.min_idle_vram_mb > 0
+            && (!vram_known || vram_free_mb < self.config.min_idle_vram_mb);
 
         let exit_busy_pct = self
             .config
@@ -1276,7 +1332,8 @@ impl IdleVramGate {
             .saturating_add(self.config.vram_hysteresis_mb);
 
         let recovered_busy = util_pct < exit_busy_pct;
-        let recovered_vram = self.config.min_idle_vram_mb == 0 || vram_free_mb >= exit_vram_mb;
+        let recovered_vram = self.config.min_idle_vram_mb == 0
+            || (vram_known && vram_free_mb >= exit_vram_mb);
 
         if !self.gated {
             if is_busy || is_low_vram {
@@ -1299,6 +1356,7 @@ impl IdleVramGate {
                             gpu: true,
                             gpu_busy: is_busy,
                             vram_free_mb,
+                            vram_known,
                         },
                     };
                 }
@@ -1313,6 +1371,7 @@ impl IdleVramGate {
                     gpu: true,
                     gpu_busy: is_busy,
                     vram_free_mb,
+                    vram_known,
                 },
             };
         }
@@ -1339,6 +1398,7 @@ impl IdleVramGate {
                     gpu: true,
                     gpu_busy: true,
                     vram_free_mb,
+                    vram_known,
                 },
             };
         }
@@ -1355,6 +1415,7 @@ impl IdleVramGate {
                     gpu: true,
                     gpu_busy: false,
                     vram_free_mb,
+                    vram_known,
                 },
             }
         } else {
@@ -1370,6 +1431,7 @@ impl IdleVramGate {
                     gpu: true,
                     gpu_busy: !recovered_busy,
                     vram_free_mb,
+                    vram_known,
                 },
             }
         }
@@ -1385,6 +1447,6 @@ impl IdleVramGate {
         } else {
             0
         };
-        self.evaluate(tel.gpu, util, tel.vram_free_mb, now_sec)
+        self.evaluate_inner(tel.gpu, util, tel.vram_free_mb, tel.vram_known, now_sec)
     }
 }
