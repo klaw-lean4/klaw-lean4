@@ -11,6 +11,8 @@ use std::os::unix::fs::FileExt;
 pub struct Grouped {
     file: File,
     pub groups: Vec<Vec<(u64, u32)>>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Deserialize)]
@@ -37,43 +39,64 @@ pub enum Kind {
     Dl,
 }
 
-fn need<'a>(r: Option<&'a RawValue>, k: &str) -> &'a str {
-    r.unwrap_or_else(|| panic!("레코드에 키 {k:?} 가 없다")).get()
+fn need_str<'a>(r: Option<&'a RawValue>, k: &str) -> String {
+    let raw = r.unwrap_or_else(|| panic!("레코드에 키 {k:?} 가 없다")).get();
+    let v: Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("키 {k:?} 값을 읽지 못함: {e}"));
+    match v {
+        Value::String(s) => crate::py::js(&s),
+        x => panic!("키 {k:?} 가 문자열이 아니다: {x}"),
+    }
 }
 
-/// 그룹 열쇠: 열쇠 값들의 JSON 원문(orjson 이 쓴 것이라 같은 값이면 같은 글)
+/// 그룹 열쇠: 열쇠 값들을 정규화한 구조화 튜플 (#758)
 fn key_of(kind: Kind, line: &[u8]) -> String {
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
+        panic!("샤드 빈 줄");
+    }
     let k: K = serde_json::from_slice(line).unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"));
-    let mut s = String::new();
-    let mut add = |x: &str| {
-        s.push_str(x);
-        s.push('\u{0}');
-    };
+    let mut parts: Vec<String> = Vec::new();
     match kind {
         Kind::Norm => {
-            add(need(k.fam, "fam"));
-            add(need(k.subj, "subj"));
-            add(need(k.act, "act"));
+            parts.push(need_str(k.fam, "fam"));
+            parts.push(need_str(k.subj, "subj"));
+            parts.push(need_str(k.act, "act"));
         }
         Kind::Qty => {
-            add(need(k.fam, "fam"));
-            add(need(k.subj, "subj"));
-            add(need(k.act, "act"));
-            add(need(k.kind, "kind"));
+            parts.push(need_str(k.fam, "fam"));
+            parts.push(need_str(k.subj, "subj"));
+            parts.push(need_str(k.act, "act"));
+            parts.push(need_str(k.kind, "kind"));
         }
         Kind::Def => {
-            add(need(k.fam, "fam"));
-            add(need(k.term, "term"));
-            add(k.scope_key.map_or("\"\"", |r| r.get()));
+            parts.push(need_str(k.fam, "fam"));
+            parts.push(need_str(k.term, "term"));
+            // scope_key 누락과 null 은 같은 범위 없음으로 본다. 있으면 문자열이어야 한다.
+            match k.scope_key {
+                None => parts.push(crate::py::js("")),
+                Some(r) => {
+                    let v: Value = serde_json::from_str(r.get()).expect("scope_key");
+                    match v {
+                        Value::Null => parts.push(crate::py::js("")),
+                        Value::String(s) => parts.push(crate::py::js(&s)),
+                        x => panic!("키 \"scope_key\" 가 문자열이 아니다: {x}"),
+                    }
+                }
+            }
         }
-        Kind::Dl => add(need(k.fam, "fam")),
+        Kind::Dl => parts.push(need_str(k.fam, "fam")),
     }
-    s
+    // 각 조각이 JSON 문자열이라 이어 붙여도 경계가 모호하지 않다
+    parts.join("\u{0}")
 }
 
 impl Grouped {
     pub fn open(path: &str, kind: Kind) -> Grouped {
         let file = File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let md = file.metadata().unwrap_or_else(|e| panic!("{path}: {e}"));
+        if !md.is_file() {
+            panic!("{path}: 일반 파일이 아니다");
+        }
+        let (len0, modified) = (md.len(), md.modified().ok());
         let mut rd = BufReader::with_capacity(1 << 20, file.try_clone().unwrap());
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut groups: Vec<Vec<(u64, u32)>> = Vec::new();
@@ -91,14 +114,25 @@ impl Grouped {
                 groups.push(Vec::new());
                 groups.len() - 1
             });
-            groups[g].push((off, line.len() as u32));
+            let line_len = u32::try_from(line.len()).unwrap_or_else(|_| panic!("{path}: 한 줄이 4GiB 를 넘는다"));
+            groups[g].push((off, line_len));
             off += n as u64;
         }
-        Grouped { file, groups }
+        Grouped { file, groups, len: len0, modified }
+    }
+
+    fn check_unchanged(&self) {
+        // 스캔 뒤 파일이 바뀌면 오프셋이 어긋난 줄을 읽게 되므로 드러낸다 (#758)
+        if let Ok(md) = self.file.metadata() {
+            if md.len() != self.len || (self.modified.is_some() && md.modified().ok() != self.modified) {
+                panic!("샤드 파일이 스캔 뒤 바뀌었다");
+            }
+        }
     }
 
     /// 그룹의 줄들 (원문 바이트)
     pub fn read_raw(&self, g: usize) -> Vec<Vec<u8>> {
+        self.check_unchanged();
         self.groups[g]
             .iter()
             .map(|&(off, len)| {
@@ -110,6 +144,7 @@ impl Grouped {
     }
 
     pub fn read(&self, g: usize) -> Vec<Value> {
+        self.check_unchanged();
         let mut buf = Vec::new();
         self.groups[g]
             .iter()

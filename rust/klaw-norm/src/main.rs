@@ -12,29 +12,57 @@ mod shard;
 
 use py::Obj;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "사용: klaw-norm check --shards DIR --out DIR [--jobs N] [--full]";
 
+fn die(msg: &str) -> ! {
+    eprintln!("{msg}\n{USAGE}");
+    std::process::exit(2);
+}
+
+/// 샤드 파일 목록. 읽기 오류·비UTF-8 이름·빈 접미사·일반 파일이 아닌 항목·같은 파일 중복을 드러낸다 (#758).
 fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
-    // glob("prefix-*.jsonl") 을 sorted() 로: 이름의 바이트 순서
-    let mut v: Vec<PathBuf> = fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.starts_with(&format!("{prefix}-")) && n.ends_with(".jsonl") && !n.starts_with('.')
-        })
-        .collect();
+    let mut v: Vec<PathBuf> = Vec::new();
+    let rd = fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    for e in rd {
+        let e = e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let name = e.file_name();
+        let Some(n) = name.to_str() else {
+            // 접두사·확장자가 맞는 비UTF-8 이름은 침묵 제외하지 않는다
+            let bytes = name.as_encoded_bytes();
+            if bytes.starts_with(format!("{prefix}-").as_bytes()) && bytes.ends_with(b".jsonl") {
+                panic!("샤드 파일 이름이 UTF-8 이 아니다: {}", e.path().display());
+            }
+            continue;
+        };
+        if n.starts_with('.') || !n.starts_with(&format!("{prefix}-")) || !n.ends_with(".jsonl") {
+            continue;
+        }
+        let suffix = &n[prefix.len() + 1..n.len() - ".jsonl".len()];
+        if suffix.is_empty() {
+            panic!("샤드 파일 접미사가 비어 있다: {}", e.path().display());
+        }
+        let md = fs::metadata(e.path()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
+        if !md.is_file() {
+            panic!("샤드가 일반 파일이 아니다: {}", e.path().display());
+        }
+        v.push(e.path());
+    }
     v.sort();
     v
 }
 
 fn bw(p: &Path) -> BufWriter<File> {
     BufWriter::with_capacity(1 << 16, File::create(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+}
+
+fn flush(w: &mut BufWriter<File>, what: &str) {
+    w.flush().unwrap_or_else(|e| panic!("{what} 쓰기 실패: {e}"));
+    w.get_ref().sync_all().unwrap_or_else(|e| panic!("{what} 동기화 실패: {e}"));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,7 +79,7 @@ struct TaskOut {
 }
 
 fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
-    let p = path.to_str().unwrap();
+    let p = path.to_str().unwrap_or_else(|| panic!("샤드 경로가 UTF-8 이 아니다: {}", path.display()));
     let f = |ext: &str| tmp.join(format!("{k:05}.{ext}"));
     let mut st = norm::Stats::default();
     let n = match t {
@@ -65,19 +93,47 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
                 certs: full.then(|| bw(&f("ce"))),
             };
             norm::check_norm_shard(p, &mut st, &mut o);
+            // drop 의 flush 실패를 침묵하지 않는다 (#758)
+            flush(&mut o.conf_strip, "conflicts 임시 파일");
+            if let Some(w) = o.conf_full.as_mut() {
+                flush(w, "conflicts.full 임시 파일");
+            }
+            flush(&mut o.side, "옆 기록 임시 파일");
+            flush(&mut o.res_strip, "resolved 임시 파일");
+            if let Some(w) = o.res_full.as_mut() {
+                flush(w, "resolved.full 임시 파일");
+            }
+            if let Some(w) = o.certs.as_mut() {
+                flush(w, "certs 임시 파일");
+            }
             0
         }
-        T::Qty => other::check_qty_shard(p, &mut bw(&f("o"))),
-        T::Def => other::check_def_shard(p, &mut bw(&f("o"))),
-        T::Dl => other::check_dl_shard(p, &mut bw(&f("o"))),
+        T::Qty => {
+            let mut w = bw(&f("o"));
+            let n = other::check_qty_shard(p, &mut w);
+            flush(&mut w, "quantity 임시 파일");
+            n
+        }
+        T::Def => {
+            let mut w = bw(&f("o"));
+            let n = other::check_def_shard(p, &mut w);
+            flush(&mut w, "definition 임시 파일");
+            n
+        }
+        T::Dl => {
+            let mut w = bw(&f("o"));
+            let n = other::check_dl_shard(p, &mut w);
+            flush(&mut w, "farkas 임시 파일");
+            n
+        }
     };
     TaskOut { stats: st, n }
 }
 
+/// 임시 조각이 없으면 빠진 몫을 침묵 통과하지 않는다 (#758)
 fn append(dst: &mut impl Write, src: &Path) {
-    if let Ok(mut f) = File::open(src) {
-        std::io::copy(&mut f, dst).unwrap();
-    }
+    let mut f = File::open(src).unwrap_or_else(|e| panic!("임시 산출물이 없다 {}: {e}", src.display()));
+    std::io::copy(&mut f, dst).unwrap_or_else(|e| panic!("{} 이어 붙이기 실패: {e}", src.display()));
 }
 
 fn main() {
@@ -91,41 +147,103 @@ fn main() {
         return;
     }
     if args.len() < 2 || args[1] != "check" {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
+        die("check 하위 명령이 필요하다");
     }
-    let (mut shards, mut out, mut jobs, mut full) = (None, None, 1usize, false);
-    let mut it = args[2..].iter();
+    let (mut shards, mut out, mut jobs, mut full) = (None::<String>, None::<String>, None::<usize>, false);
+    let mut it = args[2..].iter().peekable();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--shards" => shards = it.next().cloned(),
-            "--out" => out = it.next().cloned(),
-            "--jobs" => jobs = it.next().and_then(|x| x.parse().ok()).expect("--jobs N"),
-            "--full" => full = true,
-            _ => {
-                eprintln!("{USAGE}");
-                std::process::exit(2);
+        let mut value = |name: &str| -> String {
+            match it.next() {
+                Some(v) if !v.starts_with("--") => v.clone(),
+                _ => die(&format!("{name} 값이 없다")),
             }
+        };
+        match a.as_str() {
+            "--shards" => {
+                if shards.is_some() {
+                    die("--shards 가 중복됐다");
+                }
+                shards = Some(value("--shards"));
+            }
+            "--out" => {
+                if out.is_some() {
+                    die("--out 이 중복됐다");
+                }
+                out = Some(value("--out"));
+            }
+            "--jobs" => {
+                if jobs.is_some() {
+                    die("--jobs 가 중복됐다");
+                }
+                let v = value("--jobs");
+                let n: usize = v.parse().unwrap_or_else(|_| die("--jobs 는 양의 정수여야 한다"));
+                if n == 0 || n > 256 {
+                    die("--jobs 는 1 이상 256 이하여야 한다");
+                }
+                jobs = Some(n);
+            }
+            "--full" => {
+                if full {
+                    die("--full 이 중복됐다");
+                }
+                full = true;
+            }
+            _ => die(&format!("알 수 없는 인자: {a}")),
         }
     }
     let (Some(shards), Some(out)) = (shards, out) else {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
+        die("--shards 와 --out 이 필요하다");
     };
-    let sd = PathBuf::from(shards);
-    let od = PathBuf::from(out);
-    fs::create_dir_all(&od).unwrap();
-    let tmp = od.join(".klaw-norm-tmp");
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
-
-    // 작업 순서: run_checks 와 같이 norm, qty, def, dl 각각 이름순
-    let mut tasks: Vec<(T, PathBuf)> = Vec::new();
-    for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
-        tasks.extend(shard_files(&sd, pre).into_iter().map(|p| (t, p)));
+    let jobs = jobs.unwrap_or(1);
+    let sd = PathBuf::from(&shards);
+    let od = PathBuf::from(&out);
+    let sd_canon = fs::canonicalize(&sd).unwrap_or_else(|e| panic!("샤드 디렉터리 {}: {e}", sd.display()));
+    if !sd_canon.is_dir() {
+        panic!("샤드 경로가 디렉터리가 아니다: {}", sd.display());
     }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs.max(1)).build().unwrap();
-    // 샤드마다 임시 파일에 쓰고(메모리에 결과를 모으지 않음), 끝난 뒤 샤드 순서대로 잇는다
+    // 작업 목록을 먼저 확정한다. 종류마다 최소 하나가 없으면 빈 성공으로 끝내지 않는다 (#758).
+    let mut tasks: Vec<(T, PathBuf)> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
+        let files = shard_files(&sd, pre);
+        if files.is_empty() {
+            panic!("{pre} 샤드가 하나도 없다: {}", sd.display());
+        }
+        for p in files {
+            let canon = fs::canonicalize(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            if !seen_files.insert(canon) {
+                panic!("같은 샤드 파일이 두 이름으로 들어왔다: {}", p.display());
+            }
+            tasks.push((t, p));
+        }
+    }
+    fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
+    let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
+    // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758)
+    if od_canon == sd_canon || od_canon.starts_with(&sd_canon) || sd_canon.starts_with(&od_canon) {
+        panic!("--shards 와 --out 이 겹친다");
+    }
+    // 동시 실행이 서로의 임시 파일을 지우지 않게 유일한 임시 디렉터리를 새로 만든다 (#758)
+    let tmp = {
+        let mut made = None;
+        for attempt in 0..100u32 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let cand = od.join(format!(".klaw-norm-tmp-{}-{nanos}-{attempt}", std::process::id()));
+            match fs::create_dir(&cand) {
+                Ok(()) => {
+                    made = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{}: {e}", cand.display()),
+            }
+        }
+        made.expect("임시 디렉터리를 만들지 못했다")
+    };
+    let stage = tmp.join("stage");
+    fs::create_dir(&stage).unwrap_or_else(|e| panic!("{}: {e}", stage.display()));
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap_or_else(|e| panic!("스레드 풀: {e}"));
     let results: Vec<TaskOut> = pool.install(|| {
         tasks.par_iter().enumerate().map(|(k, (t, p))| run_task(*t, p, &tmp, k, full)).collect()
     });
@@ -154,26 +272,31 @@ fn main() {
     let tf = |k: usize, ext: &str| tmp.join(format!("{k:05}.{ext}"));
     let norm_ks: Vec<usize> = tasks.iter().enumerate().filter(|(_, (t, _))| *t == T::Norm).map(|(k, _)| k).collect();
 
-    // 충돌 묶기 (group_conflicts): 옆 기록만 읽는다
+    // 충돌 묶기 (group_conflicts): 옆 기록만 읽는다. 조각이 없으면 실패한다 (#758).
     let mut g = group::Grouper::default();
     let mut side_files: Vec<File> = Vec::new();
+    let mut side_lines = 0usize;
     for &k in &norm_ks {
-        if let Ok(f) = File::open(tf(k, "side")) {
-            let fi = side_files.len() as u32;
-            let mut rd = BufReader::with_capacity(1 << 20, f.try_clone().unwrap());
-            let (mut buf, mut off) = (Vec::new(), 0u64);
-            loop {
-                buf.clear();
-                let n = rd.read_until(b'\n', &mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
-                g.add(line, (fi, off, line.len() as u32));
-                off += n as u64;
+        let f = File::open(tf(k, "side")).unwrap_or_else(|e| panic!("옆 기록 임시 파일이 없다: {e}"));
+        let fi = u32::try_from(side_files.len()).expect("샤드가 너무 많다");
+        let mut rd = BufReader::with_capacity(1 << 20, f.try_clone().unwrap());
+        let (mut buf, mut off) = (Vec::new(), 0u64);
+        loop {
+            buf.clear();
+            let n = rd.read_until(b'\n', &mut buf).unwrap();
+            if n == 0 {
+                break;
             }
-            side_files.push(f);
+            let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+            let line_len = u32::try_from(line.len()).expect("옆 기록 한 줄이 너무 길다");
+            g.add(line, (fi, off, line_len));
+            side_lines += 1;
+            off += n as u64;
         }
+        side_files.push(f);
+    }
+    if side_lines as u64 != st.conflicts {
+        panic!("옆 기록 줄 수({side_lines})와 충돌 건수({})가 다르다", st.conflicts);
     }
     let read = |(fi, off, len): group::Loc| {
         use std::os::unix::fs::FileExt;
@@ -181,34 +304,44 @@ fn main() {
         side_files[fi as usize].read_exact_at(&mut b, off).unwrap();
         b
     };
+    // 산출물은 staging 에 다 쓰고 나서 한 번에 교체한다. 중간 실패 시 부분 파일이 남지 않는다 (#758).
     let (n_groups, pg) = {
-        let mut w = bw(&od.join("conflict_groups.jsonl"));
-        g.finish(&mut w, &read)
+        let mut w = bw(&stage.join("conflict_groups.jsonl"));
+        let r = g.finish(&mut w, &read);
+        flush(&mut w, "conflict_groups.jsonl");
+        r
     };
-    // conflicts.jsonl: 줄 끝에 pair_group 을 붙인다
+    if pg.len() != side_lines {
+        panic!("pair_group 개수({})와 충돌 줄 수({side_lines})가 다르다", pg.len());
+    }
     let write_conf = |ext: &str, name: &str| {
-        let mut w = bw(&od.join(name));
+        let mut w = bw(&stage.join(name));
         let mut i = 0usize;
         for &k in &norm_ks {
-            if let Ok(f) = File::open(tf(k, ext)) {
-                for line in BufReader::new(f).lines() {
-                    let line = line.unwrap();
-                    let body = line.strip_suffix('}').expect("충돌 줄이 '}' 로 끝나지 않는다");
-                    writeln!(w, "{body}, \"pair_group\": {}}}", pg[i]).unwrap();
-                    i += 1;
-                }
+            let f = File::open(tf(k, ext)).unwrap_or_else(|e| panic!("임시 산출물이 없다 {ext}: {e}"));
+            for line in BufReader::new(f).lines() {
+                let line = line.unwrap();
+                let body = line.strip_suffix('}').expect("충돌 줄이 '}' 로 끝나지 않는다");
+                let group = pg.get(i).unwrap_or_else(|| panic!("pair_group 이 모자란다: {i}"));
+                writeln!(w, "{body}, \"pair_group\": {group}}}").unwrap();
+                i += 1;
             }
         }
+        if i != pg.len() {
+            panic!("{name} 줄 수({i})와 pair_group 개수({})가 다르다", pg.len());
+        }
+        flush(&mut w, name);
     };
     write_conf("cs", "conflicts.jsonl");
     if full {
         write_conf("cf", "conflicts.full.jsonl");
     }
     let cat = |ext: &str, name: &str, ks: &[usize]| {
-        let mut w = bw(&od.join(name));
+        let mut w = bw(&stage.join(name));
         for &k in ks {
             append(&mut w, &tf(k, ext));
         }
+        flush(&mut w, name);
     };
     cat("rs", "resolved.jsonl", &norm_ks);
     if full {
@@ -219,8 +352,6 @@ fn main() {
         let ks: Vec<usize> = tasks.iter().enumerate().filter(|(_, (tt, _))| *tt == t).map(|(k, _)| k).collect();
         cat("o", name, &ks);
     }
-    let _ = fs::remove_dir_all(&tmp);
-
     let gs = format!(
         "{{{}}}",
         st.group_size.iter().map(|(b, c)| format!("{}: {}", py::js(&b.to_string()), c)).collect::<Vec<_>>().join(", ")
@@ -240,7 +371,41 @@ fn main() {
         .n("qual_order_ambiguous", st.amb)
         .n("max_group", st.max_group)
         .end();
-    fs::write(od.join("check_stats.json"), stats + "\n").unwrap();
+    {
+        let mut w = bw(&stage.join("check_stats.json"));
+        writeln!(w, "{stats}").unwrap();
+        flush(&mut w, "check_stats.json");
+    }
+    // 교체: --full 이 아니면 옛 full 산출물을 지워 최신 결과로 오인되지 않게 한다 (#758)
+    if !full {
+        for name in ["conflicts.full.jsonl", "resolved.full.jsonl", "certs.jsonl"] {
+            match fs::remove_file(od.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("옛 {name} 삭제 실패: {e}"),
+            }
+        }
+    }
+    let mut names: Vec<String> = fs::read_dir(&stage)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    // 통계는 마지막에 교체한다
+    names.retain(|n| n != "check_stats.json");
+    names.push("check_stats.json".into());
+    for name in &names {
+        fs::rename(stage.join(name), od.join(name)).unwrap_or_else(|e| panic!("{name} 교체 실패: {e}"));
+    }
+    fs::remove_dir_all(&tmp).unwrap_or_else(|e| panic!("임시 디렉터리 정리 실패: {e}"));
+}
+
+fn probe_write(w: &mut impl Write, line: &str) {
+    match writeln!(w, "{line}") {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(e) => panic!("표준 출력 쓰기 실패: {e}"),
+    }
 }
 
 /// 대조용: 표준 입력의 JSON 문자열 한 줄마다 [qual_template, quantities_ex, qual_window] 를 낸다
@@ -249,15 +414,17 @@ fn probe_qty() {
     let mut w = BufWriter::new(std::io::stdout().lock());
     let fr = |x: &num_rational::BigRational| format!("[{}, {}]", x.numer(), x.denom());
     for line in stdin.lock().lines() {
-        let t: String = serde_json::from_str(&line.unwrap()).unwrap();
+        let line = line.unwrap_or_else(|e| die(&format!("표준 입력 읽기 실패: {e}")));
+        let t: String = serde_json::from_str(&line).unwrap_or_else(|e| die(&format!("probe-qty 입력이 JSON 문자열이 아니다: {e}")));
         let q = py::arr(qty::quantities_ex(&t).iter().map(|(k, (lo, hi, lo_o, hi_o))| {
             format!("[{}, {}, {}, {}, {}]", py::js(k), fr(lo), hi.as_ref().map_or("null".into(), fr), lo_o, hi_o)
         }));
         let win = py::arr(qty::qual_window(&t).iter().map(|(k, (lo, hi))| {
             format!("[{}, {}, {}]", py::js(k), lo, hi.as_ref().map_or("null".into(), |h| h.to_string()))
         }));
-        writeln!(w, "[{}, {}, {}]", py::js(&qty::qual_template(&t)), q, win).unwrap();
+        probe_write(&mut w, &format!("[{}, {}, {}]", py::js(&qty::qual_template(&t)), q, win));
     }
+    let _ = w.flush();
 }
 
 /// 대조용: 표준 입력의 [a, b] 한 줄마다 SequenceMatcher(None, a, b) 의 [real_quick_ratio, quick_ratio, ratio]
@@ -265,9 +432,11 @@ fn probe_ratio() {
     let stdin = std::io::stdin();
     let mut w = BufWriter::new(std::io::stdout().lock());
     for line in stdin.lock().lines() {
-        let (a, b): (String, String) = serde_json::from_str(&line.unwrap()).unwrap();
+        let line = line.unwrap_or_else(|e| die(&format!("표준 입력 읽기 실패: {e}")));
+        let (a, b): (String, String) = serde_json::from_str(&line).unwrap_or_else(|e| die(&format!("probe-ratio 입력이 [문자열, 문자열] 이 아니다: {e}")));
         let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
         let mut sm = difflib::Sm::new(&a, &b);
-        writeln!(w, "[{}, {}, {}]", py::py_float(sm.real_quick_ratio()), py::py_float(sm.quick_ratio()), py::py_float(sm.ratio())).unwrap();
+        probe_write(&mut w, &format!("[{}, {}, {}]", py::py_float(sm.real_quick_ratio()), py::py_float(sm.quick_ratio()), py::py_float(sm.ratio())));
     }
+    let _ = w.flush();
 }
