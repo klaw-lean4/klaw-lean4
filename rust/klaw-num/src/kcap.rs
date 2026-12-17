@@ -139,15 +139,22 @@ fn caps_rr_rx(what: &str) -> Re {
 #[derive(Default)]
 pub struct CapsCache;
 
+/// 이름마다 정규식을 만드는 전역 캐시의 상한. 넘으면 비운다(이름이 끊임없이 들어와도 메모리가 자라지 않게, #817).
+const REGEX_CACHE_MAX: usize = 1024;
+
 fn caps_rx_cached(what: &str) -> (std::sync::Arc<Re>, std::sync::Arc<Re>) {
     static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::sync::Arc<Re>, std::sync::Arc<Re>)>>> =
         std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
-    if let Some(r) = m.lock().unwrap().get(what) {
+    let mut g = m.lock().unwrap();
+    if let Some(r) = g.get(what) {
         return r.clone();
     }
+    if g.len() >= REGEX_CACHE_MAX {
+        g.clear();
+    }
     let r = (std::sync::Arc::new(caps_rr_rx(what)), std::sync::Arc::new(caps_rx(what)));
-    m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
+    g.entry(what.to_string()).or_insert(r).clone()
 }
 
 fn w_pat(what: &str) -> String {
@@ -158,8 +165,12 @@ fn w_pat(what: &str) -> String {
 fn gate_cached(what: &str) -> std::sync::Arc<Re> {
     static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
-    if let Some(r) = m.lock().unwrap().get(what) {
+    let mut g = m.lock().unwrap();
+    if let Some(r) = g.get(what) {
         return r.clone();
+    }
+    if g.len() >= REGEX_CACHE_MAX {
+        g.clear();
     }
     let r = std::sync::Arc::new(Re::new(&format!(
         r"(?:{}|까지의\s*범위{})[^.]{{0,40}}?{}\s*{}",
@@ -168,7 +179,7 @@ fn gate_cached(what: &str) -> std::sync::Arc<Re> {
         DELEG,
         w_pat(what)
     )));
-    m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
+    g.entry(what.to_string()).or_insert(r).clone()
 }
 
 /// kcap.caps_for
@@ -234,6 +245,7 @@ pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
         };
         let g2 = m.gs(2);
         let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
+        // #817: 역주된 구간(`5억원 이상 1억원 이하`)은 한도가 아니다.
         let mut bounds: Vec<Bound> = vec![(upper, strict, v.1.clone())];
         let mut start = m.start();
         let w0 = back(text, start, 40);
@@ -241,6 +253,9 @@ pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
             if upper {
                 if let Some(lv) = value(lo.gs(1)) {
                     if lv.0 == v.0 {
+                        if lv.1 > v.1 {
+                            continue;
+                        }
                         bounds.insert(0, (false, lo.gs(2) == "초과", lv.1));
                         start = w0 + lo.start();
                     }
@@ -320,6 +335,10 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
             if upper {
                 if let Some(lv) = value(lo.gs(1)) {
                     if lv.0 == v.0 {
+                        // #817: 역주된 구간은 한도가 아니다.
+                        if lv.1 > v.1 {
+                            continue;
+                        }
                         bounds.insert(0, (false, lo.gs(2) == "초과", lv.1));
                         start = w0 + lo.start();
                     }
@@ -380,7 +399,7 @@ pub fn assignments(text: &str) -> Vec<(String, Loc, String)> {
         pieces.push(&g2[last..]);
         out.push((strip(pieces[0]).to_string(), (a, p, i), g3.clone()));
         for (idx, para_s) in caps.into_iter().enumerate() {
-            let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()]);
+            let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()]).unwrap_or(crate::laws::INVALID_CODE);
             out.push((strip(pieces[idx + 1]).to_string(), (a, pn, 0), g3.clone()));
         }
     }
@@ -398,7 +417,8 @@ pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Ve
     }
     if let Some(m) = rate_of().fullmatch(&core) {
         let base = rm_ws(&noparen(m.gs(1)));
-        if !law_pre.ends_with(&format!("{}의", base)) && !law_pre.ends_with(&base) {
+        // #817: 기준 이름이 빈 괄호 구간(`()의 100분의 20`)은 `ends_with("")` 로 늘 통과하지 않는다.
+        if base.is_empty() || (!law_pre.ends_with(&format!("{}의", base)) && !law_pre.ends_with(&base)) {
             return Ok(Err("baseMismatch"));
         }
         let v = value(m.gs(2)).ok_or_else(|| "TypeError: 'NoneType' object is not subscriptable".to_string())?;
@@ -479,27 +499,60 @@ pub type Loc = (i64, i64, i64);
 /// 표현할 수 없는 갈래는 쓰지 않고 호만 남긴다.
 pub const ITEM_SUB_MAX: i64 = 999;
 
+/// 호 갈래(제N호의M) 를 `호*1000 + 갈래` 로 인코딩한다. 호가 0 이하이거나 갈래가 0~999 밖이면
+/// 기본 위치(0·호만)로 접지 않고 `laws::INVALID_CODE` 를 낸다(#817).
 pub fn encode_item(item: i64, sub: i64) -> i64 {
-    if item <= 0 {
-        return 0;
+    if item <= 0 || !(0..=ITEM_SUB_MAX).contains(&sub) {
+        return crate::laws::INVALID_CODE;
     }
-    let sub = if (0..=ITEM_SUB_MAX).contains(&sub) { sub } else { 0 };
-    item.saturating_mul(1000).saturating_add(sub)
+    match item.checked_mul(1000).and_then(|x| x.checked_add(sub)) {
+        Some(v) => v,
+        None => crate::laws::INVALID_CODE,
+    }
 }
 
 pub fn loc(s: &str) -> Loc {
+    use crate::laws::{encode_branch, INVALID_CODE};
     let t = rm_ws(s);
     let m = loc_rx().fullmatch(&t).expect("loc");
-    // #754: 조 갈래도 호 갈래와 같은 0~999 상한을 쓴다(`제1조의1000` = `제2조` 를 막는다).
-    let art = crate::laws::encode_branch(int_sat(m.gs(1)), m.g(2).map(int_sat).unwrap_or(0));
-    // #611: 호 단위는 1000 배로 나타내고, 같은 호 갈래(제N호의M)는 N*1000+M 이다. 항·조의 의N 과 겹치지 않게 호 0 은 그대로 0 을 쓴다.
-    let item = m.g(4).map(int_sat).unwrap_or(0);
-    let item_sub = m.g(5).map(int_sat).unwrap_or(0);
-    let i = encode_item(item, item_sub);
-    (art, m.g(3).map(int_sat).unwrap_or(0), i)
+    let num = |x: &str| -> Option<i64> { int_sat(x) };
+    // #817: 숫자가 아닌 글자·i64 밖 번호·0~999 밖 갈래는 기본 위치로 접지 않고 INVALID_CODE 로 표시한다.
+    let art = match (num(m.gs(1)), m.g(2)) {
+        (Some(n), None) => encode_branch(n, 0),
+        (Some(n), Some(b)) => match num(b) {
+            Some(bn) => encode_branch(n, bn),
+            None => INVALID_CODE,
+        },
+        _ => INVALID_CODE,
+    };
+    let para = match m.g(3) {
+        None => 0,
+        Some(x) => num(x).unwrap_or(INVALID_CODE),
+    };
+    let item = match m.g(4) {
+        None => 0,
+        Some(x) => {
+            let iv = match num(x) {
+                Some(v) => v,
+                None => return (art, para, INVALID_CODE),
+            };
+            match m.g(5) {
+                None => encode_item(iv, 0),
+                Some(sub) => match num(sub) {
+                    Some(sv) => encode_item(iv, sv),
+                    None => INVALID_CODE,
+                },
+            }
+        }
+    };
+    (art, para, item)
 }
 
 pub fn locstr(a: i64, p: i64, i: i64) -> String {
+    // #817: 음수 위치 코드를 `제-1조의999` 처럼 되돌려 쓰지 않는다.
+    if a < 0 || p < 0 || i < 0 {
+        return "알 수 없는 위치".to_string();
+    }
     let mut s = format!("제{}조", a.div_euclid(1000));
     if a.rem_euclid(1000) != 0 {
         s += &format!("의{}", a.rem_euclid(1000));
@@ -559,7 +612,7 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     // #754: 첫 항이 없는 `법 제5조 및 제2항` 연쇄에서도 뒤 항을 버리지 않는다.
                     let g2 = r.gs(2);
                     for pm in more_para_rx().finditer(g2) {
-                        more.push((w.0, int_sat(pm.gs(1)), 0));
+                        more.push((w.0, int_sat(pm.gs(1)).unwrap_or(crate::laws::INVALID_CODE), 0));
                     }
                 } else if prev.is_none() {
                     why = Some("noLawRef");
@@ -568,14 +621,20 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     // #611: 같은 조·항 참조에서 호 갈래(제N호의M)는 N*1000+M 으로 인코딩하고, 같은 호 참조는 기존 호 갈래를 보존한다.
                     let item_of = |r: &crate::pyre::Caps| -> i64 {
                         match r.g(3) {
-                            Some(x) => encode_item(int_sat(x), r.g(4).map(int_sat).unwrap_or(0)),
+                            Some(x) => encode_item(
+                                int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
+                                r.g(4).and_then(int_sat).unwrap_or(0),
+                            ),
                             None => 0,
                         }
                     };
                     where_ = Some(match r.gs(1) {
                         // #754: `같은 조` 처럼 항·호를 새로 정하지 않으면 앞 참조의 호 지정을 그대로 둔다.
                         "조" => {
-                            let para = r.g(2).map(int_sat).unwrap_or(p);
+                            let para = match r.g(2) {
+                                None => p,
+                                Some(x) => int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
+                            };
                             let item = if r.g(3).is_some() {
                                 item_of(&r)
                             } else if r.g(2).is_none() {
@@ -591,9 +650,8 @@ pub fn definitions(text: &str) -> Vec<Def> {
                 }
             }
         }
-        if where_.is_some() {
-            prev = where_;
-        }
+        // #817: 실패한 정의 뒤에는 앞 참조를 버린다(옛 참조가 `같은 조`와 이어진다).
+        prev = where_;
         match t {
             None => {
                 out.push((what, where_, None, Some(why.unwrap_or("defShape"))));
@@ -648,15 +706,19 @@ enum ItemCapsResult {
 fn each_cap_rx_cached(what: &str) -> std::sync::Arc<Re> {
     static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
-    if let Some(r) = m.lock().unwrap().get(what) {
+    let mut g = m.lock().unwrap();
+    if let Some(r) = g.get(what) {
         return r.clone();
+    }
+    if g.len() >= REGEX_CACHE_MAX {
+        g.clear();
     }
     let r = std::sync::Arc::new(Re::new(&format!(
         r"{}{}(?=[을를이가은는의과와로에도및\s,.)」]|$)",
         each_cap_prefix(),
         w_pat(what)
     )));
-    m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
+    g.entry(what.to_string()).or_insert(r).clone()
 }
 
 fn item_caps(head_text: &str, items: &[(i64, &str)], what: &str) -> ItemCapsResult {
@@ -675,6 +737,10 @@ fn item_caps(head_text: &str, items: &[(i64, &str)], what: &str) -> ItemCapsResu
             return ItemCapsResult::Bad("itemCapShape");
         };
         if lo.0 != hi.0 {
+            return ItemCapsResult::Bad("itemCapShape");
+        }
+        // #817: 뒤집힌 구간(`5억원부터 1억원까지`)은 한도가 아니다.
+        if lo.1 > hi.1 {
             return ItemCapsResult::Bad("itemCapShape");
         }
         let base = rm_ws(m.gs(1));
@@ -829,7 +895,11 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
     let pname = rm_ws(&dec.name[..dec.name.len() - "시행령".len()]);
     let pi = match by_name.get(&pname) {
         Some(&p) => p,
-        None => return Ok((pairs, why)),
+        None => {
+            // #817: 짝지을 모법이 없으면 사유 없이 빈 결과를 내지 않는다.
+            why.push("noParent".into());
+            return Ok((pairs, why));
+        }
     };
     let parent = &laws[pi];
     let punits = units(parent);
@@ -884,6 +954,16 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 }
                 why.push(if ic.is_empty() { "noCap" } else { "ambiguousCap" }.into());
                 continue;
+            }
+            if cs.len() > 1 {
+                // #817: 같은 상한이 조·항 본문에 겹쳐 두 번 잡힌 것은 같은 한도다.
+                let mut uniq: Vec<Cap> = Vec::new();
+                for c in cs {
+                    if !uniq.iter().any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext) {
+                        uniq.push(c);
+                    }
+                }
+                cs = uniq;
             }
             if cs.len() > 1 {
                 why.push("ambiguousCap".into());
@@ -1053,6 +1133,10 @@ pub fn lean_doc(t: &str) -> String {
 }
 
 pub fn artlabel(code: i64) -> String {
+    // #817: 음수 코드를 `제-1조의999` 처럼 되돌려 쓰지 않는다.
+    if code < 0 {
+        return "알 수 없는 위치".to_string();
+    }
     let (n, b) = (code.div_euclid(1000), code.rem_euclid(1000));
     format!("제{}조", n) + &if b != 0 { format!("의{}", b) } else { String::new() }
 }
@@ -1146,6 +1230,8 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
 /// #754: 고정 이름 임시 파일(`Caps.lean.tmp`)은 미리 심은 링크를 따라가고 동시 실행과 다툰다.
 /// 이제 프로세스·호출마다 다른 이름을 `create_new` 로 열고, 파일을 동기화한 뒤 바꾼다.
 /// 읽기 실패(권한·비UTF-8)는 "내용이 같다"로 접지 않고 오류로 올린다.
+/// #817: 기존 파일 권한을 유지하고, 바꾼 뒤 디렉터리를 동기화하며, 같은 pid·순번의 임시 파일이
+/// 남아 있으면 다음 번호로 다시 연다.
 pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<bool> {
     // 파일 이름 없는 경로(`..`·`/`·빈 경로)는 패닉이 아니라 오류로 돌려준다(#754 재리뷰).
     let file_name = path.file_name().ok_or_else(|| {
@@ -1160,18 +1246,41 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    // 기존 파일이 보통 파일이면 권한을 옮겨 심는다(교체 뒤 실행 비트·읽기 권한을 잃지 않게).
+    let perm = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions());
+    let mut opened = None;
+    for _ in 0..64 {
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            "{}.tmp.{}.{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            n
+        ));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                opened = Some((tmp, f));
+                break;
+            }
+            // 같은 pid·순번의 임시 파일이 남아 있으면 다음 번호로 다시 시도한다.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        "{}.tmp.{}.{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        n
-    ));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let (tmp, mut f) = opened.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 고를 수 없다")
+    })?;
+    if let Some(p) = perm {
+        let _ = f.set_permissions(p);
+    }
     let r = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
     drop(f);
     if let Err(e) = r {
@@ -1182,8 +1291,18 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    // 바꾼 이름이 디렉터리 항목에 남도록 디렉터리도 동기화한다.
+    let d = std::fs::File::open(dir)?;
+    match d.sync_all() {
+        Ok(()) => {}
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported) => {}
+        Err(e) => return Err(e),
+    }
     Ok(true)
 }
+
+/// 임시 파일 번호(프로세스 안에서만 오른다).
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn pair_to_caps_line(p: &Pair) -> String {
     p.j.dump()
@@ -1369,18 +1488,25 @@ mod tests {
     }
 
     /// #611 후속(비차단): 호 갈래 인코딩은 0~999 만 표현한다.
-    /// 범위를 벗어난 갈래는 호만 남겨 `제1호의1000` 이 `제2호` 와 섞이지 않게 한다.
+    /// #817: 범위를 벗어난 갈래·음수 갈래는 기본 위치(호만)로 접지 않고 `INVALID_CODE` 로 표시한다.
     #[test]
     fn item_sub_encoding_stays_within_thousand_and_does_not_collide() {
+        use crate::laws::INVALID_CODE;
         assert_eq!(encode_item(1, 2), 1002);
         assert_eq!(encode_item(1, ITEM_SUB_MAX), 1999);
-        assert_eq!(encode_item(1, 1000), 1000, "범위 밖 갈래는 호만 남긴다");
+        assert_eq!(encode_item(1, 1000), INVALID_CODE, "범위 밖 갈래를 호만으로 접으면 제1호와 같아진다");
+        assert_eq!(encode_item(1, -1), INVALID_CODE, "음수 갈래를 기본 위치로 접음");
+        assert_ne!(encode_item(1, 1000), encode_item(1, 0), "제1호의1000 이 제1호와 같은 값이 됨");
         assert_ne!(encode_item(1, 1000), encode_item(2, 0), "제1호의1000 이 제2호와 같은 값이 됨");
-        assert_eq!(encode_item(0, 5), 0, "호 0 은 갈래를 쓰지 않는다");
-        assert_eq!(loc("제2조제1항제1호의1000"), (2000, 1, 1000), "범위 밖 갈래는 호만 남긴다");
-        assert_ne!(loc("제2조제1항제1호의1000"), loc("제2조제1항제2호"), "제1호의1000 이 제2호와 같은 값이 됨");
+        assert_eq!(encode_item(0, 5), INVALID_CODE, "제0호는 호 지정이 아니다");
+        assert_eq!(loc("제2조제1항제1호의1000"), (2000, 1, INVALID_CODE), "범위 밖 갈래는 표현할 수 없는 위치");
+        assert_ne!(loc("제2조제1항제1호의1000"), loc("제2조제1항제1호"));
+        assert_ne!(loc("제2조제1항제1호의1000"), loc("제2조제1항제2호"));
         assert_eq!(loc("제2조제1항제1호의0"), (2000, 1, 1000), "제1호의0 은 제1호와 같다");
         assert_eq!(loc("제2조제1항제1호의999"), (2000, 1, 1999));
+        assert_ne!(loc("제1조의1000"), loc("제1조"));
+        assert_ne!(loc("제1조의1000"), loc("제2조"));
+        assert_eq!(locstr(INVALID_CODE, 0, 0), "알 수 없는 위치", "음수 코드를 제-1조의999 처럼 되돌려 쓰지 않는다");
     }
 
     /// #611: 앞 참조가 제N호의M 일 때 '같은 호'는 기존 갈래 번호를 잃지 않고 유지해야 한다.
@@ -1400,5 +1526,43 @@ mod tests {
         let xs = assignments("법 제2조제1항제1호의2에 따른 기준은 100분의 10으로 한다.");
         assert_eq!(xs.len(), 1, "{:?}", xs);
         assert_eq!(xs[0].1, (2000, 1, 1002));
+    }
+
+    /// #817: item_caps 는 뒤집힌 구간을 한도로 받지 않는다.
+    #[test]
+    fn item_caps_rejects_reversed_range_and_accepts_forward() {
+        let head = "다음 각 호의 어느 하나에서 정한 범위에서 대통령령으로 정하는 기준";
+        match item_caps(head, &[(1000, "가. 소형: 5억원부터 1억원까지")], "기준") {
+            ItemCapsResult::Bad(w) => assert_eq!(w, "itemCapShape"),
+            _ => panic!("뒤집힌 구간을 한도로 받음"),
+        }
+        match item_caps(head, &[(1000, "가. 소형: 1억원부터 5억원까지")], "기준") {
+            ItemCapsResult::Ok(v) => {
+                assert_eq!(v[0].3[0], (false, false, Frac::from_i64(100_000_000)));
+                assert_eq!(v[0].3[1], (true, false, Frac::from_i64(500_000_000)));
+            }
+            _ => panic!("정상 구간을 거부함"),
+        }
+    }
+
+    /// #817: 교체할 때 기존 파일 권한을 지키고, 같은 pid·순번의 남은 임시 파일을 건너뛴다.
+    #[test]
+    fn write_if_changed_keeps_mode_and_retries_leftover_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        let d = std::env::temp_dir().join(format!("klaw-num-817-wifc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("Caps.lean");
+        std::fs::write(&p, "옛 내용\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let seq = TMP_SEQ.load(Ordering::Relaxed);
+        let leftover = d.join(format!("Caps.lean.tmp.{}.{}", std::process::id(), seq));
+        std::fs::write(&leftover, "남은 임시\n").unwrap();
+        assert!(write_if_changed(&p, "새 내용\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 내용\n");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "교체 뒤 기존 파일 권한을 잃음");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

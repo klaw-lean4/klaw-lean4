@@ -18,7 +18,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 |---|---|---|---|
 | 00 | [읽기 전에](ko/00-preface.md) | [Before You Read](en/00-preface.md) | 2026-12-17 |
 | 01 | [한눈에 보는 klaw](ko/01-overview.md) | [klaw at a Glance](en/01-overview.md) | 2026-12-10 |
-| 02 | [법령의 기초](ko/02-law-basics.md) | [Statutory Basics](en/02-law-basics.md) | 2026-12-10 |
+| 02 | [법령의 기초](ko/02-law-basics.md) | [Statutory Basics](en/02-law-basics.md) | 2026-12-18 |
 | 03 | [논리와 수학의 기초](ko/03-logic-basics.md) | [Logic and Math Basics](en/03-logic-basics.md) | 2026-12-10 |
 | 04 | [법 해석 원칙을 수학으로 옮기기](ko/04-legal-reasoning.md) | [Translating Legal Principles into Math](en/04-legal-reasoning.md) | 2026-12-16 |
 | 05 | [Lean과 증명 검사기](ko/05-lean-basics.md) | [Lean and the Proof Checker](en/05-lean-basics.md) | 2026-12-10 |
@@ -28,7 +28,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 09 | [규범 충돌 검사와 해소](ko/09-norm-checks.md) | [Normative Conflict Checks & Resolution](en/09-norm-checks.md) | 2026-12-16 |
 | 10 | [수치 검사](ko/10-numeric-checks.md) | [Numeric Checks](en/10-numeric-checks.md) | 2026-12-18 |
 | 11 | [Lean 커널 정리 해설](ko/11-lean-kernel.md) | [Inside the Lean Kernel](en/11-lean-kernel.md) | 2026-12-16 |
-| 12 | [생성되는 Lean 코드 읽는 법](ko/12-generated-lean.md) | [Reading Generated Lean Code](en/12-generated-lean.md) | 2026-12-16 |
+| 12 | [생성되는 Lean 코드 읽는 법](ko/12-generated-lean.md) | [Reading Generated Lean Code](en/12-generated-lean.md) | 2026-12-18 |
 | 13 | [등급과 출력 파일 읽는 법](ko/13-grades-and-outputs.md) | [Grades and Output Files](en/13-grades-and-outputs.md) | 2026-12-17 |
 | 14 | [헌법·국회법 정족수 시범판](ko/14-pilot-constitution.md) | [Constitution & National Assembly Pilot](en/14-pilot-constitution.md) | 2026-12-10 |
 | 15 | [신뢰 경계와 한계](ko/15-trust-and-limits.md) | [Trust Boundaries and Limitations](en/15-trust-and-limits.md) | 2026-12-10 |

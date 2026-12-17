@@ -5,7 +5,7 @@ lang: en
 title: Numeric Checks
 summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
 updated: 2026-12-18
-basis_commit: 2794f58
+basis_commit: 6169bc8bbdd0
 sources:
   - rust/klaw-norm/src/main.rs
   - rust/klaw-num/src/kfine.rs
@@ -50,9 +50,11 @@ An initial run on 4,506 statutes produced 702 candidates—all false positives o
 
 ## 2. Administrative Fine Ceilings (`kfine.py`, `Checks/W*`, `P*`)
 
-`kfine.py` checks ordinance and decree fines (both main text and annex tables) against ceilings in priority order: (1) explicitly cited Act fine cap, (2) Local Autonomy Act Art. 156(2) (500,000 KRW or 5× evaded amount), (3) Local Autonomy Act Art. 34(1) (10 million KRW). Compliant items are batched (400 per `W*` file) via `Fine.all_within`; excesses emit `Fine.over` (`P*`).
+`kfine.py` checks ordinance and decree fines (both main text and annex tables) against ceilings in priority order: (1) explicitly cited Act fine cap, (2) Local Autonomy Act Art. 156(2) (500,000 KRW or 5× evaded amount), or (3) Local Autonomy Act Art. 34(1) (10 million KRW). Compliant items are batched (400 per `W*` file) via `Fine.all_within`; excesses emit `Fine.over` (`P*`).
 
-For annex tables, the cited article or provision in the amount's row is preferred. A citation that names a paragraph uses that paragraph's cap; if no cap is found there but one exists in the article, the fallback is recorded as `para_fallback`. If a row has multiple cited articles, the amount line's citation is preferred; otherwise the nearest citation above it is used and marked `ambiguous` with `amb_reason: ["near-line"]`. When the selected row cites articles with different caps, the largest cap is used and `amb_reason: ["caps-differ"]` is recorded. If the body cites one annex from several units whose ceilings differ, a row without its own citation does not get a merged ceiling but is marked `amb_reason: ["annex-caps-differ"]`, and two annexes sharing a number get `annex-duplicate-number`. A `(단위: 만원)` declaration applies only to amounts after it inside the same table block: it neither reaches back to amounts above it nor carries over to a following table without a declaration. The pairing still involves heuristics, so an excess remains Grade C.
+Korean amounts are read hierarchically (`kfine.won`, `ktax.krw`, including the `조` unit as in "1조원"). Commas are accepted only between three-digit groups ("1,234"), small units must descend once each ("1천2백3십4"), and non-integer amounts ("2.5원") are rejected rather than rounded. A negative sign before the amount is recognized even with spaces between them (`- 100원`). When a malformed amount would otherwise swallow a following valid amount in one match (`1억2억 3만원`), the match is split at whitespace and read again, so `3만원` is kept. Unit cells in tables are comma-checked (`1,2,3` is not read), a header that names the column (such as `과태료`) takes precedence over the first-column heuristic, and table amounts are emitted in document order.
+
+For annex tables, the cited article or provision in the amount's row is preferred. A citation that names a paragraph uses that paragraph's cap; if no cap is found there but one exists in the article, the fallback is recorded as `para_fallback`. If a row cites an article but no cap can be found for that citation and the whole-annex cap is used instead, `para_fallback` is true and `amb_reason: ["row-caps-missing"]` is recorded. If a row has multiple cited articles, the amount line's citation is preferred; otherwise the nearest citation above it is used and marked `ambiguous` with `amb_reason: ["near-line"]`. When the selected row cites articles with different caps, the largest cap is used and `amb_reason: ["caps-differ"]` is recorded. If the body cites one annex from several units whose ceilings differ, a row without its own citation does not get a merged ceiling but is marked `amb_reason: ["annex-caps-differ"]`, and two annexes sharing a number get `annex-duplicate-number`. A `(단위: 만원)` declaration applies only to amounts after it inside the same table block: it neither reaches back to amounts above it nor carries over to a following table without a declaration. The pairing still involves heuristics, so an excess remains Grade C.
 
 ## 3. Deadline Contradictions (`deadlines`, `Checks/Z*.lean`)
 
@@ -66,7 +68,7 @@ The same structure written as numbered items is read too, e.g. Article 2(1) of �
 
 ## 5. Delegation Caps (`kcap.py`, `Core/Cap.lean`)
 
-Pairs `"prescribed by Presidential Decree within cap W"` in an Act with `"prescribed by Presidential Decree means V"` in the Decree (same kind: ratio or KRW). Lean cross-multiplies `(vn/vd)` vs `(cn/cd)` via `Item.within`, proving `kept_ok` (`all_ok`) or `over_k` (`over_upper` / `under_lower`).
+Pairs `"prescribed by Presidential Decree within cap W"` in an Act with `"prescribed by Presidential Decree means V"` in the Decree (same kind: ratio or KRW). Lean cross-multiplies `(vn/vd)` vs `(cn/cd)` via `Item.within`, proving `kept_ok` (`all_ok`) or `over_k` (`over_upper` / `under_lower`). A reversed range whose lower bound exceeds its upper bound (`5억원 이상 1억원 이하`, `5억원부터 1억원까지`) is not a cap. An identical cap repeated in an article's own text and in one of its paragraphs is counted once. A location that cannot be represented (a branch outside 0–999 as in `제1조의1000`, or a number beyond the integer range) is not folded into the default location: it is shown as `알 수 없는 위치` (unknown location) and never paired with a provision's cap. A Decree whose parent Act is missing is counted as `noParent`.
 
 ## 6. Special-rule vs. general-rule vote and holding ratios (`kquorum.py`, `Core/Quorum.lean`)
 

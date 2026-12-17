@@ -90,7 +90,7 @@ fn issue754_read_laws_does_not_mistake_law_dict_for_wrapper() {
     let d = tmpdir("nokey");
     write(
         &d.join("laws.jsonl"),
-        "{\"id\": \"L754\", \"name\": \"시험법\", \"law\": \"별개 낱말\", \"kind\": \"법률\", \"context\": false}\n",
+        "{\"id\": \"L754\", \"name\": \"시험법\", \"law\": \"별개 낱말\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n",
     );
     let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
     assert_eq!(o.code, Some(0), "법령 dict 를 래퍼로 오인해 멈춤: {:?}", o.stderr);
@@ -142,16 +142,16 @@ fn issue754_law_from_value_rejects_wrong_types() {
 fn issue754_truthy_zero_numbers_are_false() {
     // arbitrary_precision 은 숫자 원문을 그대로 둔다: `0e10` 은 파이썬 float 0.0 이다.
     let raw = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
-    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 0e10}"#));
+    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 0e10, "articles": [], "annexes": []}"#));
     assert!(!l.context, "0e10 이 문맥 법령으로 뒤집힘");
-    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 0.0e5}"#));
+    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 0.0e5, "articles": [], "annexes": []}"#));
     assert!(!l.context, "0.0e5 가 문맥 법령으로 뒤집힘");
     let l = Law::from_value(&raw(
-        r#"{"id": "L", "name": "법", "articles": [{"code": 1000, "deleted": 0.0e5}, {"code": 2000, "deleted": 1}]}"#,
+        r#"{"id": "L", "name": "법", "articles": [{"code": 1000, "deleted": 0.0e5, "paras": []}, {"code": 2000, "deleted": 1, "paras": []}], "annexes": []}"#,
     ));
     assert!(!l.articles[0].deleted, "deleted 0.0e5 가 삭제로 뒤집힘");
     assert!(l.articles[1].deleted);
-    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 1e10}"#));
+    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 1e10, "articles": [], "annexes": []}"#));
     assert!(l.context, "0 이 아닌 수는 참이어야 함");
 }
 
@@ -161,8 +161,8 @@ fn issue754_read_laws_rejects_duplicate_ids() {
     let d = tmpdir("dupid");
     write(
         &d.join("laws.jsonl"),
-        "{\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false}\n\
-         {\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false}\n",
+        "{\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n\
+         {\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n",
     );
     let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
     assert_ne!(o.code, Some(0), "같은 id 의 법령 두 벌이 그대로 나감");
@@ -731,12 +731,14 @@ fn issue754_call_survives_bad_lines() {
     let input = "\n{\"fn\":\"karith.krw\",\"args\":[1.5]}\n깨진 JSON\n{\"fn\":\"karith.krw\",\"args\":[\"1만\"]}\n{\"fn\":\"karith.krw\",\"args\":\"x\"}\n";
     let o = run(&["call"], input);
     assert_eq!(o.code, Some(0), "한 줄 때문에 전체가 멈춤: {:?}", o.stderr);
+    // #817: 빈 줄도 한 줄로 답한다(입력 5줄 → 출력 5줄).
     let lines: Vec<&str> = o.stdout.lines().collect();
-    assert_eq!(lines.len(), 4, "줄마다 한 결과가 나와야 함: {:?}", o.stdout);
-    assert!(lines[0].starts_with("{\"err\""), "실수 인자: {}", lines[0]);
-    assert!(lines[1].starts_with("{\"err\""), "깨진 JSON: {}", lines[1]);
-    assert_eq!(lines[2], "{\"ok\": 10000}");
-    assert!(lines[3].starts_with("{\"err\""), "배열 아닌 args: {}", lines[3]);
+    assert_eq!(lines.len(), 5, "줄마다 한 결과가 나와야 함: {:?}", o.stdout);
+    assert!(lines[0].starts_with("{\"err\""), "빈 줄: {}", lines[0]);
+    assert!(lines[1].starts_with("{\"err\""), "실수 인자: {}", lines[1]);
+    assert!(lines[2].starts_with("{\"err\""), "깨진 JSON: {}", lines[2]);
+    assert_eq!(lines[3], "{\"ok\": 10000}");
+    assert!(lines[4].starts_with("{\"err\""), "배열 아닌 args: {}", lines[4]);
 }
 
 /// 6.3 `caps` 는 Lean 을 먼저 쓰고, 실패하면 caps.jsonl 을 남기지 않는다.
