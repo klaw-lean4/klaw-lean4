@@ -3062,29 +3062,9 @@ impl ServeState {
         Ok(Some(out))
     }
 
-    fn plane1_impact_closure(&self, raw_id: &str) -> Result<Vec<String>, String> {
-        let lid = self.resolve_plane1_law_id(raw_id)?;
-        let Some(start) = self.graph.find_law_idx(&lid) else {
-            return Ok(vec![raw_id.to_string()]);
-        };
-        let mut visited: BTreeSet<u32> = BTreeSet::new();
-        let mut q: VecDeque<u32> = VecDeque::new();
-        let laws_len = self.graph.laws_len();
-        visited.insert(start);
-        q.push_back(start);
-        while let Some(v) = q.pop_front() {
-            for src_idx in self.graph.in_sources(v) {
-                if (src_idx as usize) < laws_len && visited.insert(src_idx) {
-                    q.push_back(src_idx);
-                }
-            }
-        }
-        let mut ids: Vec<String> = visited
-            .into_iter()
-            .filter_map(|i| self.graph.law(i as usize).map(|n| n.law_id.to_string()))
-            .collect();
-        ids.sort();
-        Ok(ids)
+    fn plane1_impact_closure_resolved(&self, resolved_law_id: &str, raw_id: &str) -> Vec<String> {
+        plane1_impact_closure_in(&self.graph, resolved_law_id)
+            .unwrap_or_else(|| vec![raw_id.to_string()])
     }
 
     fn plane1_shortest_path(
@@ -3103,6 +3083,83 @@ impl ServeState {
         };
         Ok(bfs_shortest_reverse_path_graph(&self.graph, target_idx, from_idx, max_hops))
     }
+}
+
+/// 영향 폐포(역방향 도달 법령 집합)를 `law_id` 오름차순으로 돌려준다. 법령이 없으면 `None`.
+///
+/// 종전 구현(S3 이전)은 방문 표시를 `BTreeSet<u32>` 로 두고 마지막에 `law_id` 문자열을
+/// 정렬했다. 200k 법령·3M 간선에서 역간선 도는 매 회마다 나무 탐색(캐시 미스)이 생기고
+/// 문자열 정렬이 `O(n log n)` 비교를 했다(로드맵 S3 보고: `/impact` p50 ~350ms).
+///
+/// 여기서는
+/// - 방문 표시를 비트셋(`Vec<u64>`)으로 바꾸고,
+/// - 역간선은 백킹 분기를 밖으로 뺀 [`GraphStore::for_each_in_source`] 로 직접 순회하며,
+/// - 법령 테이블이 `law_id` 오름차순이라는 레이아웃 불변식(모든 적재 경로가
+///   `KlawGraph::build` 정렬·`validate_invariants`·`GraphLayout::parse` 로 강제한다)에
+///   기대어 노드 인덱스 오름차순으로 id 를 모은다(정렬 제거).
+///
+/// 결과 집합·순서는 [`plane1_impact_closure_reference`] 와 같다(동치 시험).
+fn plane1_impact_closure_in(graph: &GraphStore, start_law_id: &str) -> Option<Vec<String>> {
+    let start = graph.find_law_idx(start_law_id)?;
+    let laws_len = graph.laws_len();
+    let mut seen = vec![0u64; laws_len / 64 + 1];
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    seen[(start as usize) >> 6] |= 1u64 << (start & 63);
+    stack.push(start);
+    while let Some(v) = stack.pop() {
+        graph.for_each_in_source(v, |src| {
+            let i = src as usize;
+            if i < laws_len {
+                let w = i >> 6;
+                let bit = 1u64 << (i & 63);
+                if seen[w] & bit == 0 {
+                    seen[w] |= bit;
+                    stack.push(src);
+                }
+            }
+        });
+    }
+    let mut ids: Vec<String> = Vec::with_capacity(
+        seen.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
+    );
+    for (wi, &word) in seen.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let Some(id) = graph.law_id(wi * 64 + bit) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    Some(ids)
+}
+
+/// 영향 폐포 참조 구현(최적화 전 형태). `BTreeSet<u32>` 방문 + `law_id` 문자열 정렬로
+/// 느리지만 규칙이 그대로 남아 있어 동치 시험의 기준이 된다(로드맵 N1 의 참조 구현 유지).
+#[cfg(test)]
+fn plane1_impact_closure_reference(graph: &GraphStore, start_law_id: &str) -> Vec<String> {
+    let Some(start) = graph.find_law_idx(start_law_id) else {
+        return Vec::new();
+    };
+    let mut visited: BTreeSet<u32> = BTreeSet::new();
+    let mut q: VecDeque<u32> = VecDeque::new();
+    let laws_len = graph.laws_len();
+    visited.insert(start);
+    q.push_back(start);
+    while let Some(v) = q.pop_front() {
+        for src_idx in graph.in_sources(v) {
+            if (src_idx as usize) < laws_len && visited.insert(src_idx) {
+                q.push_back(src_idx);
+            }
+        }
+    }
+    let mut ids: Vec<String> = visited
+        .into_iter()
+        .filter_map(|i| graph.law(i as usize).map(|n| n.law_id.to_string()))
+        .collect();
+    ids.sort();
+    ids
 }
 
 /// 법령 id 별칭(베어 id·약칭)까지 풀어 그래프의 `law_id` 로 맞춘다.
@@ -4194,10 +4251,7 @@ fn handle_request_inner(
                     Ok(v) => v,
                     Err(e) => return HttpResponse::err(500, "law_derived_error", e),
                 };
-                let ids = match state.plane1_impact_closure(&law_id) {
-                    Ok(v) => v,
-                    Err(e) => return HttpResponse::err(500, "law_derived_error", e),
-                };
+                let ids = state.plane1_impact_closure_resolved(&resolved_target, &law_id);
                 return HttpResponse::json(
                     200,
                     &ImpactClosureResponse {
@@ -5442,6 +5496,165 @@ mod tests {
         }
     }
 
+    /// 시험용 무작위 법령 그래프(자기고리·순환·같은 (원천,대상) 다른 종류 간선·외부 센티넬 포함).
+    /// 법령 id 는 서로 다르고 `법률:{i:04}` 로 오름차순이다.
+    fn random_law_graph(seed: u64, n_laws: usize, n_edges: usize, n_ext: usize) -> KlawGraph {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407)
+            | 1;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let laws: Vec<LawNode> = (0..n_laws)
+            .map(|i| LawNode {
+                law_id: format!("법률:{i:04}"),
+                name: format!("시험법 {i}"),
+                kind: "법률".into(),
+                mst: format!("mst:{i:04}"),
+                effective: "20260101".into(),
+            })
+            .collect();
+        let kinds = [
+            EdgeKind::Cite,
+            EdgeKind::Junyong,
+            EdgeKind::Delegate,
+            EdgeKind::Amend,
+        ];
+        let mut edges: Vec<EdgeInput> = Vec::with_capacity(n_edges);
+        for i in 0..n_edges {
+            let src = next() % n_laws;
+            let external = n_ext > 0 && next() % 4 == 0;
+            let (dst_law, is_external) = if external {
+                (format!("외부:{:04}", next() % n_ext), true)
+            } else {
+                (format!("법률:{:04}", next() % n_laws), false)
+            };
+            edges.push(EdgeInput {
+                src_law: format!("법률:{src:04}"),
+                dst_law,
+                kind: kinds[i % kinds.len()],
+                src_art_jo: (i % 7) as u32,
+                dst_art_jo: (i % 5) as u32,
+                is_external,
+            });
+        }
+        KlawGraph::build("2026-12-17", laws, Vec::new(), edges)
+    }
+
+    /// S3-후속 1 동치: 무작위 그래프에서 최적화한 영향 폐포가 구현 전 참조 구현과 전 법령에서
+    /// 같고(`law_id` 순서까지), 세 백킹(`owned`/`view`/`mmap`)이 같은 값을 준다.
+    #[test]
+    fn impact_closure_matches_reference_on_random_graphs_all_backings() {
+        let dir = std::env::temp_dir().join(format!("klaw_impact_eq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempCleanup(dir.clone());
+        let mut compared = 0usize;
+        let cases = [
+            (1u64, 1usize, 0usize, 0usize),
+            (2, 2, 6, 1),
+            (3, 12, 40, 3),
+            (4, 60, 240, 7),
+            (5, 120, 900, 12),
+            (6, 200, 600, 0),
+        ];
+        for (seed, laws, edges, ext) in cases {
+            let graph = random_law_graph(seed, laws, edges, ext);
+            let bytes = graph.to_bytes();
+            let heap_view = klaw_store::graph::KlawGraphView::from_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("seed={seed} 힙 뷰: {e}"));
+            let path = dir.join(format!("g{seed}.klaw.graph"));
+            fs::write(&path, &bytes).unwrap();
+            let mmap_view = klaw_store::graph::KlawGraphView::from_file_mmap(&path)
+                .unwrap_or_else(|e| panic!("seed={seed} mmap 뷰: {e}"));
+            assert_eq!(heap_view.laws_len(), laws, "seed={seed} 법령 수");
+            assert!(
+                heap_view.ext_sentinels_len() <= ext,
+                "seed={seed} 외부 센티넬 수가 생성한 종류보다 많다"
+            );
+            let stores = [
+                GraphStore::owned(graph.clone()),
+                GraphStore::view(heap_view),
+                GraphStore::view(mmap_view),
+            ];
+            let ids: Vec<String> = graph.laws.iter().map(|l| l.law_id.clone()).collect();
+            for store in &stores {
+                for lid in &ids {
+                    let fast = plane1_impact_closure_in(store, lid)
+                        .unwrap_or_else(|| panic!("seed={seed} {lid}: 그래프에 있는 법령인데 None"));
+                    let slow = plane1_impact_closure_reference(store, lid);
+                    assert_eq!(
+                        fast, slow,
+                        "seed={seed} backing={} law={lid} 폐포 불일치",
+                        store.backing_detail()
+                    );
+                    assert!(
+                        fast.windows(2).all(|w| w[0] < w[1]),
+                        "seed={seed} law={lid} 폐포가 오름차순·중복 없음이 아니다"
+                    );
+                    assert!(
+                        !fast.iter().any(|s| s.starts_with("외부:")),
+                        "외부 센티넬이 법령 폐포에 들어왔다: seed={seed} law={lid}"
+                    );
+                    compared += 1;
+                }
+                // 그래프에 없는 법령은 `None` 이고, 호출부는 원문 id 한 건으로 처리한다.
+                assert!(plane1_impact_closure_in(store, "없는법령:9999").is_none());
+            }
+        }
+        assert!(compared >= 1_000, "비교 횟수가 너무 적다: {compared}");
+    }
+
+    /// S3-후속 1 동치(스토어·HTTP 경로): 합성 스토어를 세 백킹으로 띄워 모든 법령의 `/impact`
+    /// 응답이 참조 구현과 같고, 세 백킹의 응답 본문 바이트도 서로 같다.
+    #[test]
+    fn impact_closure_on_synthetic_store_matches_reference_and_backings() {
+        let root = std::env::temp_dir().join(format!("klaw_impact_store_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store_dir = root.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let build_out = root.join("build_out");
+        write_synthetic_build_out(&build_out, 400, 2_500, 0, 0x2b);
+        ingest_build_dir(&build_out, &store_dir, Some("2026-12-17")).unwrap();
+        let _ = fs::remove_dir_all(&build_out);
+        let _cleanup = TempCleanup(root);
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let mut compared = 0usize;
+        for mode in [
+            GraphBackingMode::Owned,
+            GraphBackingMode::View,
+            GraphBackingMode::Mmap,
+        ] {
+            let state = ServeState::load_with_options_and_backing(
+                &store_dir, None, None, None, false, None, Some(mode),
+            )
+            .unwrap();
+            let mut joined: Vec<u8> = Vec::new();
+            for idx in 0..state.graph.laws_len() {
+                let lid = state.graph.law_id(idx).unwrap().to_string();
+                let enc = url_encode(&lid);
+                let resp = handle_request(&state, "GET", &format!("/v1/laws/{enc}/impact"));
+                assert_eq!(resp.status, 200, "{lid}");
+                let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                let got: Vec<String> =
+                    serde_json::from_value(body["impacted_law_ids"].clone()).unwrap();
+                let expected = plane1_impact_closure_reference(&state.graph, &lid);
+                assert_eq!(got, expected, "{} {lid}", state.graph.backing_detail());
+                assert_eq!(body["target_law_id"], serde_json::json!(lid));
+                joined.extend_from_slice(&resp.body);
+                compared += 1;
+            }
+            bodies.push(joined);
+        }
+        assert!(compared >= 1_200, "비교 횟수가 너무 적다: {compared}");
+        assert_eq!(bodies[1], bodies[0], "owned/view 응답 본문 불일치");
+        assert_eq!(bodies[2], bodies[0], "owned/mmap 응답 본문 불일치");
+    }
+
     fn env_usize(name: &str, default: usize) -> usize {
         std::env::var(name)
             .ok()
@@ -5991,6 +6204,99 @@ mod tests {
                 "first_articles_us": first_articles_us,
                 "norms_cache_laws": cached_laws,
                 "norms_cache_bytes": cached_bytes,
+            })
+        );
+    }
+
+    /// S3-후속 1 측정: `/impact` 지연을 폐포 계산과 응답 직렬화로 나눠 잰다.
+    /// 폐포 자체가 얼마나 줄었는지와, 남은 시간이 응답 페이로드(법령 id 수만 건 JSON)인지를
+    /// 같은 스토어에서 구분하기 위한 것이다.
+    #[test]
+    #[ignore = "S3-후속 1 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml s3_f1_bench -- --ignored --nocapture"]
+    fn s3_f1_bench_impact_closure_and_serialization() {
+        #[derive(Serialize)]
+        struct BorrowedImpact<'a> {
+            target_law_id: &'a str,
+            as_of: Option<&'a str>,
+            plane: &'a str,
+            impacted_law_ids: &'a [String],
+        }
+        let Ok(dir) = std::env::var("KLAW_BENCH_STORE_DIR") else {
+            return;
+        };
+        let store = PathBuf::from(dir);
+        let state = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(GraphBackingMode::Mmap),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Lazy),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let laws = state.graph.laws_len();
+        let pick: Vec<String> = [0usize, 1, 10, 100, 1_000, 10_000, laws / 2, laws.saturating_sub(1)]
+            .iter()
+            .filter(|i| **i < laws)
+            .map(|i| state.graph.law_id(*i).unwrap().to_string())
+            .collect();
+        let mut closure_us: Vec<u64> = Vec::new();
+        let mut serialize_us: Vec<u64> = Vec::new();
+        let mut full_us: Vec<u64> = Vec::new();
+        let mut materialize_us: Vec<u64> = Vec::new();
+        let mut sizes: Vec<u64> = Vec::new();
+        for round in 0..6 {
+            for lid in &pick {
+                let t = Instant::now();
+                let ids = state.plane1_impact_closure_resolved(lid, lid);
+                let c = t.elapsed().as_micros() as u64;
+                // 같은 수의 법령 id 를 `String` 으로 만드는 값(폐포 순회 몫과 구분하기 위한 참고값).
+                let t = Instant::now();
+                let all: Vec<String> = (0..laws)
+                    .filter_map(|i| state.graph.law_id(i).map(|s| s.to_string()))
+                    .collect();
+                let m = t.elapsed().as_micros() as u64;
+                assert_eq!(all.len(), laws);
+                let t = Instant::now();
+                let body = serde_json::to_vec(&BorrowedImpact {
+                    target_law_id: lid,
+                    as_of: None,
+                    plane: "plane1_csr",
+                    impacted_law_ids: &ids,
+                })
+                .unwrap();
+                let s = t.elapsed().as_micros() as u64;
+                let t = Instant::now();
+                let resp = handle_request(&state, "GET", &format!("/v1/laws/{}/impact", url_encode(lid)));
+                let f = t.elapsed().as_micros() as u64;
+                assert_eq!(resp.status, 200, "{lid}");
+                assert_eq!(resp.body, body, "직렬화 측정 본문이 응답과 다름: {lid}");
+                if round > 0 {
+                    closure_us.push(c);
+                    materialize_us.push(m);
+                    serialize_us.push(s);
+                    full_us.push(f);
+                    sizes.push(resp.body.len() as u64);
+                }
+            }
+        }
+        println!(
+            "BENCH528 {}",
+            json!({
+                "bench": "serve_s3_followup_impact_breakdown",
+                "laws": laws,
+                "edges": state.graph.edge_count(),
+                "targets": pick.len(),
+                "rounds": 5,
+                "closure_us": latency_summary(closure_us),
+                "materialize_all_ids_us": latency_summary(materialize_us),
+                "serialize_us": latency_summary(serialize_us),
+                "full_us": latency_summary(full_us),
+                "body_bytes_max": sizes.iter().max().copied().unwrap_or(0),
+                "body_bytes_min": sizes.iter().min().copied().unwrap_or(0),
             })
         );
     }

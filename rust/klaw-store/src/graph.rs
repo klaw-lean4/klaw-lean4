@@ -1719,6 +1719,38 @@ impl GraphStore {
         }
     }
 
+    /// 1-hop 역방향 원천을 [`Self::in_sources`] 와 같은 순서로 방문한다(콜백).
+    ///
+    /// 순회자와 값은 같지만 백킹 분기를 루프 밖으로 빼므로, 영향 폐포처럼 역간선을
+    /// 수백만 번 도는 경로에서 항목당 enum match 가 사라진다(로드맵 S3-후속 1).
+    pub fn for_each_in_source(&self, v_id: u32, mut f: impl FnMut(u32)) {
+        match self {
+            Self::Owned(g) => {
+                let idx = v_id as usize;
+                if idx + 1 < g.rev_offsets.len() {
+                    let s = g.rev_offsets[idx] as usize;
+                    let e = g.rev_offsets[idx + 1] as usize;
+                    for &src in &g.rev_sources[s..e] {
+                        f(src);
+                    }
+                }
+            }
+            Self::View(v) => {
+                let (s, e) = v.rev_range(v_id);
+                // `e <= s` 는 빈 구간이다(종전 순회자도 아무것도 내지 않았다).
+                if e <= s {
+                    return;
+                }
+                let buf = v.bytes();
+                let base = v.layout.rev_sources_off + s * 4;
+                let end = base + (e - s) * 4;
+                for chunk in buf[base..end].chunks_exact(4) {
+                    f(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+        }
+    }
+
     /// 한 법령의 조문들. `(law_idx, jo, jo_br, ord)` 오름차순이며, 전 조문을 훑는
     /// `arts.iter().filter(...)` 와 결과가 같다.
     pub fn law_arts(&self, law_idx: u32) -> LawArtsIter<'_> {
