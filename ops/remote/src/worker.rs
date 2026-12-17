@@ -72,10 +72,14 @@ impl AdmissionPolicy {
         if self.yield_when_gpu_busy && tel.gpu_busy {
             return (false, "GPU 슬롯 사용 중".into());
         }
-        if self.min_vram_mb > 0 && tel.vram_free_mb < self.min_vram_mb {
+        if self.min_vram_mb > 0 && (!tel.vram_known || tel.vram_free_mb < self.min_vram_mb) {
             return (
                 false,
-                format!("남은 VRAM 부족({}MB < {}MB)", tel.vram_free_mb, self.min_vram_mb),
+                if tel.vram_known {
+                    format!("남은 VRAM 부족({}MB < {}MB)", tel.vram_free_mb, self.min_vram_mb)
+                } else {
+                    format!("여유 VRAM 미상({}MB 필요)", self.min_vram_mb)
+                },
             );
         }
         (true, String::new())

@@ -5,7 +5,7 @@ use klaw_remote::cas::{
     pack_result_dir, pack_result_dir_with_compression, sha256_hex, unpack_result_bytes,
     unpack_result_bytes_with_limits, verify_archive_bytes, verify_archive_bytes_with_limits,
 };
-use klaw_remote::coordinator::{Coordinator, JobSpec};
+use klaw_remote::coordinator::{Coordinator, JobSpec, WorkerInfo, WorkerSummaryRow};
 use klaw_remote::dispatch::{dispatch_sem_shards, reconcile_late_shard_result};
 use klaw_remote::pinning::{
     InputPin, SYNCING_MARKER, is_syncing, snapshot_manifest, sync_snapshot, toolchain_hash, verify_pin,
@@ -959,7 +959,10 @@ fn test_cross_platform_sys_lock_rng_disk_sync_and_gpu_probe() {
 
     let tel = GpuWorkerTelemetry::probe_local(15);
     eprintln!("probe_local telemetry: {:?}", tel);
-    assert!(!tel.gpu || tel.vram_free_mb > 0);
+    // GPU가 있어도 여유 VRAM을 못 읽으면 미상(vram_known=false, 하한 0)으로
+    // 보고돼야 한다. 측정된 0과 미상이 섞이면 안 된다(#741).
+    assert!(!tel.gpu || tel.vram_known || tel.vram_free_mb == 0);
+    assert!(tel.vram_known || tel.vram_free_mb == 0);
 
     // 6) CUDA / ROCm(rocm-smi, amd-smi) / wgpu-OS / CPU 프로브 파서 단위 테스트
     let cuda_det = GpuWorkerTelemetry::parse_nvidia_smi_detailed_csv(
@@ -1014,7 +1017,13 @@ AMD Radeon RX 9070 XT|4293918720
     let (win_name, win_mb) =
         klaw_remote::sys::parse_windows_video_controller_lines(win_vc).unwrap();
     assert_eq!(win_name, "AMD Radeon RX 9070 XT");
-    assert!(win_mb >= 4095);
+    assert!(win_mb.expect("adapter RAM known") >= 4095);
+    // RAM을 읽지 못한 어댑터만 있으면 미상(None)이다. 측정된 0이 아니다.
+    let (_, unknown_mb) = klaw_remote::sys::parse_windows_video_controller_lines(
+        "AMD Radeon RX 9070 XT|0\n",
+    )
+    .unwrap();
+    assert_eq!(unknown_mb, None);
 
     let lspci_out = "\
 00:02.0 Host bridge: Advanced Micro Devices, Inc. [AMD] Device 14d8
@@ -1053,6 +1062,7 @@ GPU1:
 	deviceID           = 0x7550
 	deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
 	deviceName         = AMD Radeon RX 9070 XT
+	size               = 17179869184
 GPU2:
 	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
 	deviceName         = llvmpipe (LLVM 17.0.6, 256 bits)
@@ -1061,6 +1071,9 @@ GPU2:
     assert_eq!(vk_det.gpu_backend, "vulkan");
     assert_eq!(vk_det.gpu_name.as_deref(), Some("AMD Radeon RX 9070 XT"));
     assert!(vk_det.telemetry.gpu && !vk_det.telemetry.gpu_busy);
+    // 힙 크기(size)가 있어도 용량일 뿐 여유가 아니므로 미상이다.
+    assert!(!vk_det.telemetry.vram_known);
+    assert_eq!(vk_det.telemetry.vram_free_mb, 0);
 
     let vk_cpu_only = r#"
 GPU0:
@@ -1083,12 +1096,117 @@ GPU0:
     let vk_json_det = GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_json).unwrap();
     assert_eq!(vk_json_det.gpu_backend, "vulkan");
     assert_eq!(vk_json_det.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
-    assert_eq!(vk_json_det.telemetry.vram_free_mb, 24564);
+    // 힙 크기는 용량이지 여유가 아니므로 미상(하한 0)으로 보고된다.
+    assert_eq!(vk_json_det.telemetry.vram_free_mb, 0);
+    assert!(!vk_json_det.telemetry.vram_known);
+
+    // #741 회귀: 이름·사용률만 있는 입력은 gpu=true여도 VRAM 미상으로 표시되고,
+    // 측정된 여유 0은 vram_known=true로 구분된다.
+    let rocm_name_only = GpuWorkerTelemetry::parse_rocm_smi_json(
+        r#"{"card0": {"Card Series": "AMD Radeon RX 9070 XT", "GPU use (%)": "4"}}"#,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_name_only.telemetry.gpu);
+    assert!(!rocm_name_only.telemetry.vram_known);
+    assert_eq!(rocm_name_only.telemetry.vram_free_mb, 0);
+
+    let amd_name_only = GpuWorkerTelemetry::parse_amd_smi_json(
+        r#"[{"asic": {"market_name": "AMD Radeon RX 9070 XT"}}]"#,
+        15,
+    )
+    .unwrap();
+    assert!(amd_name_only.telemetry.gpu);
+    assert!(!amd_name_only.telemetry.vram_known);
+
+    let cuda_full = GpuWorkerTelemetry::parse_nvidia_smi_csv("99, 0\n", 15).unwrap();
+    assert!(cuda_full.gpu && cuda_full.gpu_busy);
+    assert!(cuda_full.vram_known);
+    assert_eq!(cuda_full.vram_free_mb, 0);
+
+    // 총량만 있고 사용량이 없으면 여유 미상이다. 총량 전체를 여유로
+    // 보고하면서 측정값으로 표시하면 안 된다.
+    let rocm_total_only = GpuWorkerTelemetry::parse_rocm_smi_json(
+        r#"{"card0": {"Card Series": "AMD Radeon RX 9070 XT", "VRAM Total Memory (B)": "17179869184", "GPU use (%)": "4"}}"#,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_total_only.telemetry.gpu);
+    assert!(!rocm_total_only.telemetry.vram_known);
+    assert_eq!(rocm_total_only.telemetry.vram_free_mb, 0);
+
+    let rocm_total_mb_only = GpuWorkerTelemetry::parse_rocm_smi_json(
+        r#"{"card0": {"Card Series": "AMD Radeon RX 9070 XT", "VRAM Total Memory (MB)": "16384", "GPU use (%)": "4"}}"#,
+        15,
+    )
+    .unwrap();
+    assert!(!rocm_total_mb_only.telemetry.vram_known);
+    assert_eq!(rocm_total_mb_only.telemetry.vram_free_mb, 0);
+
+    let amd_total_only = GpuWorkerTelemetry::parse_amd_smi_json(
+        r#"[{"asic": {"market_name": "AMD Radeon RX 9070 XT"}, "mem_usage": {"total_vram": {"value": 16384, "unit": "MB"}}}]"#,
+        15,
+    )
+    .unwrap();
+    assert!(amd_total_only.telemetry.gpu);
+    assert!(!amd_total_only.telemetry.vram_known);
+    assert_eq!(amd_total_only.telemetry.vram_free_mb, 0);
+
+    // 옛 JSON(vram_known 키 없음): 0은 미상, 양수는 옛 프로브가 측정한
+    // 값이라 측정값으로 인정한다(롤링 업그레이드 거부 방지).
+    let legacy: GpuWorkerTelemetry =
+        serde_json::from_str(r#"{"gpu":true,"gpu_busy":false,"vram_free_mb":0}"#).unwrap();
+    assert!(legacy.gpu);
+    assert!(!legacy.vram_known);
+    assert_eq!(legacy.vram_free_mb, 0);
+
+    let legacy_positive: GpuWorkerTelemetry =
+        serde_json::from_str(r#"{"gpu":true,"gpu_busy":false,"vram_free_mb":8192}"#).unwrap();
+    assert!(legacy_positive.vram_known);
+    assert_eq!(legacy_positive.vram_free_mb, 8192);
+
+    // 명시된 vram_known=false에 양수가 실려 있어도 "미상이면 하한 0"
+    // 불변식으로 정규화된다.
+    let explicit_unknown: GpuWorkerTelemetry = serde_json::from_str(
+        r#"{"gpu":true,"gpu_busy":false,"vram_free_mb":8192,"vram_known":false}"#,
+    )
+    .unwrap();
+    assert!(!explicit_unknown.vram_known);
+    assert_eq!(explicit_unknown.vram_free_mb, 0);
+
+    // 코디네이터 상태·요약 행도 같은 정규화를 탄다.
+    let legacy_worker: WorkerInfo = serde_json::from_str(
+        r#"{"alias":"w1","cpu":1.0,"mem_mb":1024,"gpu":true,"vram_free_mb":8192,"pin":null,"idle_reason":"","buffered":0,"last_seen":1.0}"#,
+    )
+    .unwrap();
+    assert!(legacy_worker.vram_known);
+    assert_eq!(legacy_worker.vram_free_mb, 8192);
+    let unknown_worker: WorkerInfo = serde_json::from_str(
+        r#"{"alias":"w1","cpu":1.0,"mem_mb":1024,"gpu":true,"vram_free_mb":8192,"vram_known":false,"pin":null,"idle_reason":"","buffered":0,"last_seen":1.0}"#,
+    )
+    .unwrap();
+    assert!(!unknown_worker.vram_known);
+    assert_eq!(unknown_worker.vram_free_mb, 0);
+    let legacy_row: WorkerSummaryRow = serde_json::from_str(
+        r#"{"alias":"w1","online":true,"last_seen":1.0,"leases":0,"buffered":0,"idle_reason":"","gpu":true,"vram_free_mb":8192}"#,
+    )
+    .unwrap();
+    assert!(legacy_row.vram_known);
+    assert_eq!(legacy_row.vram_free_mb, 8192);
+
+    // 명시된 측정값 0은 그대로 구분된다.
+    let explicit_zero: GpuWorkerTelemetry = serde_json::from_str(
+        r#"{"gpu":true,"gpu_busy":true,"vram_free_mb":0,"vram_known":true}"#,
+    )
+    .unwrap();
+    assert!(explicit_zero.vram_known);
+    assert_eq!(explicit_zero.vram_free_mb, 0);
 
     let cpu_probe = GpuWorkerTelemetry::probe_local_with_backend(15, Some("cpu"));
     assert_eq!(cpu_probe.gpu_backend, "cpu");
     assert!(!cpu_probe.telemetry.gpu);
     assert_eq!(cpu_probe.telemetry.vram_free_mb, 0);
+    assert!(!cpu_probe.telemetry.vram_known);
 
     for backend in ["auto", "cuda", "rocm", "vulkan", "wgpu"] {
         let p = GpuWorkerTelemetry::probe_local_with_backend(15, Some(backend));
@@ -1097,6 +1215,8 @@ GPU0:
         } else if !p.telemetry.gpu {
             assert_eq!(p.gpu_backend, "cpu");
         }
+        // 어느 백엔드든 미상이면 하한 0으로만 보고된다.
+        assert!(p.telemetry.vram_known || p.telemetry.vram_free_mb == 0);
     }
 }
 
