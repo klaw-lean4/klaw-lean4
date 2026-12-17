@@ -1,40 +1,126 @@
 //! 두 빌드 출력 디렉터리 비교 (`scripts/compare_build.py` 포팅, #366).
 //!
 //! 사용법: `klaw-tools compare-build OLD_OUT NEW_OUT`
+//!
+//! 비교 범위(#737):
+//! - 디렉터리·심볼릭 링크·FIFO·소켓까지 수집한다. 빈 디렉터리나 소켓이 한쪽에만 있어도 차이다.
+//! - 읽을 수 없는 디렉터리는 "차이 없음"이 아니라 읽기 실패로 보고한다. 그 아래 항목은
+//!   반대쪽에만 있다고 오표시하지 않는다.
+//! - 이름 기준 제외(`build_stages.json`, `.lake`)는 최상위에만 적용한다. 하위 폴더의 같은 이름은 비교한다.
+//! - `.jsonl` 은 `_meta` 가 `true` 인 행에서만 `version` 을 무시한다. 경로 깊이와 무관하게 같다.
+//! - `state.json` 은 빌드 상태 모양(`sha256` 객체 + 문자열 `args_sig` 배열)일 때만 `args_sig[0]` 을 정규화한다.
+//! - 파일은 권한(실행 비트 포함)까지 비교하고, 내용은 통째로 읽지 않고 청크로 비교한다.
 
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const SKIP_FILES: &[&str] = &["build_stages.json"];
 const SKIP_DIRS: &[&str] = &[".lake"];
 
-fn walk(root: &Path) -> BTreeSet<PathBuf> {
-    let mut out = BTreeSet::new();
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Kind {
+    Dir,
+    File,
+    Symlink,
+    Other(String),
+}
+
+struct Tree {
+    entries: BTreeMap<PathBuf, Kind>,
+    problems: BTreeMap<PathBuf, String>,
+    opaque: BTreeSet<PathBuf>,
+}
+
+fn rel_of(root: &Path, p: &Path) -> PathBuf {
+    p.strip_prefix(root).unwrap_or(p).to_path_buf()
+}
+
+fn walk(root: &Path) -> Tree {
+    let mut tree = Tree {
+        entries: BTreeMap::new(),
+        problems: BTreeMap::new(),
+        opaque: BTreeSet::new(),
+    };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
+        let at_root = dir == root;
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                let rel = rel_of(root, &dir);
+                tree.problems.insert(rel.clone(), e.to_string());
+                tree.opaque.insert(rel.clone());
+                tree.entries.insert(rel, Kind::Dir);
+                continue;
+            }
+        };
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    tree.problems.insert(rel_of(root, &dir), e.to_string());
+                    continue;
+                }
+            };
             let p = entry.path();
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
+            let rel = rel_of(root, &p);
+            let Ok(ft) = entry.file_type() else {
+                tree.problems.insert(rel, "파일 종류를 읽지 못함".to_string());
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
-                if !SKIP_DIRS.contains(&s.as_ref()) {
-                    stack.push(p);
+                if at_root && SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
                 }
-            } else if (ft.is_file() || ft.is_symlink()) && !SKIP_FILES.contains(&s.as_ref()) {
-                if let Ok(rel) = p.strip_prefix(root) {
-                    out.insert(rel.to_path_buf());
+                tree.entries.insert(rel, Kind::Dir);
+                stack.push(p);
+            } else if ft.is_symlink() {
+                tree.entries.insert(rel, Kind::Symlink);
+            } else if ft.is_file() {
+                if at_root && SKIP_FILES.contains(&name.as_str()) {
+                    continue;
                 }
+                tree.entries.insert(rel, Kind::File);
+            } else {
+                let kind = special_kind(&p);
+                tree.entries.insert(rel, Kind::Other(kind));
             }
         }
     }
-    out
+    tree
 }
 
-fn same_jsonl_ignoring_meta_version(p: &Path, q: &Path) -> bool {
+/// FIFO·소켓·장치 파일을 종류별로 구분한다.
+fn special_kind(p: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(m) = fs::symlink_metadata(p) {
+            let ft = m.file_type();
+            if ft.is_fifo() {
+                return "fifo".to_string();
+            }
+            if ft.is_socket() {
+                return "socket".to_string();
+            }
+            if ft.is_char_device() {
+                return "char-device".to_string();
+            }
+            if ft.is_block_device() {
+                return "block-device".to_string();
+            }
+        }
+    }
+    let _ = p;
+    "special".to_string()
+}
+
+/// `_meta` 가 `true` 인 행에서만 version 을 지운다. 데이터 행(`_meta:false`)은 version 차이도 비교한다.
+fn same_jsonl(p: &Path, q: &Path) -> bool {
     let parse_rows = |path: &Path| -> Option<Vec<Value>> {
         let text = fs::read_to_string(path).ok()?;
         let mut rows = Vec::new();
@@ -43,7 +129,11 @@ fn same_jsonl_ignoring_meta_version(p: &Path, q: &Path) -> bool {
                 continue;
             }
             let mut r: Value = serde_json::from_str(ln).ok()?;
-            if r.get("_meta").is_some() {
+            let is_meta = r
+                .get("_meta")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_meta {
                 if let Some(m) = r.as_object_mut() {
                     m.remove("version");
                 }
@@ -58,72 +148,190 @@ fn same_jsonl_ignoring_meta_version(p: &Path, q: &Path) -> bool {
     }
 }
 
-fn same_state_json(p: &Path, q: &Path) -> bool {
-    let load_norm = |path: &Path| -> Option<Value> {
-        let text = fs::read_to_string(path).ok()?;
-        let mut v: Value = serde_json::from_str(&text).ok()?;
-        if let Some(sig) = v.get_mut("args_sig").and_then(|x| x.as_array_mut()) {
-            if !sig.is_empty() {
-                sig[0] = Value::Null;
-            }
+/// 빌드 상태(`klaw-build` 가 쓰는 state.json) 모양인지 본다.
+fn load_build_state(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut v: Value = serde_json::from_str(&text).ok()?;
+    let o = v.as_object()?;
+    if !o.get("sha256").is_some_and(|x| x.is_object()) {
+        return None;
+    }
+    let sig_ok = o
+        .get("args_sig")
+        .and_then(|x| x.as_array())
+        .is_some_and(|a| a.iter().all(|v| v.is_string()));
+    if !sig_ok {
+        return None;
+    }
+    if let Some(sig) = v.get_mut("args_sig").and_then(|x| x.as_array_mut()) {
+        if let Some(first) = sig.first_mut() {
+            // 출력 경로는 두 빌드에서 당연히 다르므로 정규화한다.
+            *first = Value::Null;
         }
-        Some(v)
-    };
-    match (load_norm(p), load_norm(q)) {
+    }
+    Some(v)
+}
+
+fn same_state_json(p: &Path, q: &Path) -> bool {
+    match (load_build_state(p), load_build_state(q)) {
         (Some(a), Some(b)) => a == b,
+        // 빌드 상태 모양이 아니면 이름과 무관하게 그대로 비교한다.
+        _ => same_bytes(p, q),
+    }
+}
+
+fn read_chunk(f: &mut File, buf: &mut [u8]) -> Option<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
+/// 큰 파일도 통째로 메모리에 올리지 않고 청크로 비교한다.
+fn same_bytes(p: &Path, q: &Path) -> bool {
+    let (Ok(mp), Ok(mq)) = (fs::metadata(p), fs::metadata(q)) else {
+        return false;
+    };
+    if mp.len() != mq.len() {
+        return false;
+    }
+    let (Ok(mut a), Ok(mut b)) = (File::open(p), File::open(q)) else {
+        return false;
+    };
+    let mut ba = vec![0u8; 1 << 16];
+    let mut bb = vec![0u8; 1 << 16];
+    loop {
+        let (Some(na), Some(nb)) = (read_chunk(&mut a, &mut ba), read_chunk(&mut b, &mut bb)) else {
+            return false;
+        };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn same_mode(p: &Path, q: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match (fs::metadata(p), fs::metadata(q)) {
+        (Ok(a), Ok(b)) => a.permissions().mode() & 0o7777 == b.permissions().mode() & 0o7777,
         _ => false,
     }
 }
 
-fn same_file(old: &Path, new: &Path, rel: &Path) -> bool {
+#[cfg(not(unix))]
+fn same_mode(_p: &Path, _q: &Path) -> bool {
+    true
+}
+
+fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
     let p = old.join(rel);
     let q = new.join(rel);
-    let Ok(sym_p) = fs::symlink_metadata(&p) else { return false };
-    let Ok(sym_q) = fs::symlink_metadata(&q) else { return false };
-    if sym_p.file_type().is_symlink() || sym_q.file_type().is_symlink() {
-        if !(sym_p.file_type().is_symlink() && sym_q.file_type().is_symlink()) {
-            return false;
-        }
-        return match (fs::read_link(&p), fs::read_link(&q)) {
+    match kind {
+        Kind::Dir => true,
+        Kind::Symlink => match (fs::read_link(&p), fs::read_link(&q)) {
             (Ok(tp), Ok(tq)) => tp == tq,
             _ => false,
-        };
+        },
+        Kind::Other(_) => true, // 종류가 같은지는 호출부에서 확인한다.
+        Kind::File => {
+            let name = rel
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let is_jsonl = rel
+                .extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("jsonl"))
+                .unwrap_or(false);
+            if name == "state.json" {
+                return same_state_json(&p, &q);
+            }
+            if is_jsonl {
+                return same_jsonl(&p, &q);
+            }
+            same_mode(&p, &q) && same_bytes(&p, &q)
+        }
     }
-    let name = rel.file_name().and_then(|x| x.to_str()).unwrap_or("");
-    let in_sem_dir = rel
-        .parent()
-        .and_then(|d| d.file_name())
-        .and_then(|x| x.to_str())
-        == Some("sem");
-    if in_sem_dir && name.ends_with(".jsonl") {
-        return same_jsonl_ignoring_meta_version(&p, &q);
+}
+
+fn kind_label(k: &Kind) -> String {
+    match k {
+        Kind::Dir => " (디렉터리)".to_string(),
+        Kind::Symlink => " (심볼릭 링크)".to_string(),
+        Kind::Other(t) => format!(" ({t})"),
+        Kind::File => String::new(),
     }
-    if name == "state.json" {
-        return same_state_json(&p, &q);
-    }
-    if sym_p.len() != sym_q.len() {
+}
+
+fn under_opaque(rel: &Path, opaque: &BTreeSet<PathBuf>) -> bool {
+    if opaque.is_empty() {
         return false;
     }
-    match (fs::read(&p), fs::read(&q)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    rel.ancestors().any(|a| !a.as_os_str().is_empty() && opaque.contains(a))
 }
 
 pub fn compare(old: &Path, new: &Path) -> (usize, Vec<String>) {
     let fo = walk(old);
     let fn_ = walk(new);
-    let mut bad = Vec::new();
-    for r in fo.difference(&fn_) {
-        bad.push(format!("only in old: {}", r.display()));
+    let mut bad: Vec<String> = Vec::new();
+
+    let mut problem_rels: BTreeSet<PathBuf> = fo.problems.keys().cloned().collect();
+    problem_rels.extend(fn_.problems.keys().cloned());
+    for rel in problem_rels {
+        let what = match (fo.problems.get(&rel), fn_.problems.get(&rel)) {
+            (Some(a), Some(b)) => format!("양쪽: {a} / {b}"),
+            (Some(a), None) => format!("이전: {a}"),
+            (None, Some(b)) => format!("새: {b}"),
+            (None, None) => String::new(),
+        };
+        bad.push(format!("읽을 수 없음: {} ({what})", rel.display()));
     }
-    for r in fn_.difference(&fo) {
-        bad.push(format!("only in new: {}", r.display()));
+
+    for (r, k) in &fo.entries {
+        if fn_.entries.contains_key(r) {
+            continue;
+        }
+        if under_opaque(r, &fn_.opaque) || under_opaque(r, &fo.opaque) {
+            continue;
+        }
+        bad.push(format!("only in old: {}{}", r.display(), kind_label(k)));
     }
+    for (r, k) in &fn_.entries {
+        if fo.entries.contains_key(r) {
+            continue;
+        }
+        if under_opaque(r, &fo.opaque) || under_opaque(r, &fn_.opaque) {
+            continue;
+        }
+        bad.push(format!("only in new: {}{}", r.display(), kind_label(k)));
+    }
+
     let mut common = 0usize;
-    for r in fo.intersection(&fn_) {
+    for (r, k_old) in &fo.entries {
+        let Some(k_new) = fn_.entries.get(r) else {
+            continue;
+        };
         common += 1;
-        if !same_file(old, new, r) {
+        if k_old != k_new {
+            bad.push(format!(
+                "종류 다름: {} ({k_old:?} → {k_new:?})",
+                r.display()
+            ));
+            continue;
+        }
+        if under_opaque(r, &fo.opaque) || under_opaque(r, &fn_.opaque) {
+            continue;
+        }
+        if !same_file(old, new, r, k_old) {
             bad.push(format!("differs: {}", r.display()));
         }
     }
@@ -178,16 +386,177 @@ mod tests {
         let b = root.join("new");
         fs::create_dir_all(a.join("sem")).unwrap();
         fs::create_dir_all(b.join("sem")).unwrap();
-        fs::write(a.join("state.json"), r#"{"args_sig":["v1","x"],"ok":1}"#).unwrap();
-        fs::write(b.join("state.json"), r#"{"args_sig":["v2","x"],"ok":1}"#).unwrap();
+        // 빌드 상태 모양(sha256·files_sha256·args_sig)을 갖춘 state.json 만 args_sig[0] 을 정규화한다.
+        fs::write(
+            a.join("state.json"),
+            r#"{"sha256":{"1":"aa"},"files_sha256":null,"args_sig":["/out/a","x"],"edges":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            b.join("state.json"),
+            r#"{"sha256":{"1":"aa"},"files_sha256":null,"args_sig":["/out/b","x"],"edges":[]}"#,
+        )
+        .unwrap();
         fs::write(a.join("sem/001.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n").unwrap();
         fs::write(b.join("sem/001.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n").unwrap();
         fs::write(a.join("build_stages.json"), "{\"t\":1}").unwrap();
         fs::write(b.join("build_stages.json"), "{\"t\":99}").unwrap();
 
         let (common, bad) = compare(&a, &b);
-        assert_eq!(common, 2);
+        assert_eq!(common, 3, "state.json·sem/·sem/001.jsonl");
         assert!(bad.is_empty(), "unexpected diffs: {bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: 읽을 수 없는 하위 디렉터리는 SAME 으로 통과하지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectories_are_reported_instead_of_same() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("klaw_cb_unreadable_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("locked")).unwrap();
+        fs::create_dir_all(b.join("locked")).unwrap();
+        fs::write(a.join("locked/x.txt"), "1").unwrap();
+        fs::write(b.join("locked/x.txt"), "1").unwrap();
+        fs::write(a.join("ok.txt"), "1").unwrap();
+        fs::write(b.join("ok.txt"), "1").unwrap();
+
+        fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let (_c, both) = compare(&a, &b);
+
+        // 한쪽만 읽을 수 없어도 반대쪽 파일을 `only in` 으로 오표시하지 않고 읽기 실패로 알린다.
+        fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (_c2, one) = compare(&a, &b);
+        fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(both.iter().any(|d| d.contains("읽을 수 없음")), "{both:?}");
+        assert!(one.iter().any(|d| d.contains("읽을 수 없음")), "{one:?}");
+        assert!(!one.iter().any(|d| d.contains("only in new") && d.contains("locked/x.txt")), "{one:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: 빈 디렉터리·소켓 같은 수집 대상 밖 항목도 있어도 없어도 같지 않다.
+    #[cfg(unix)]
+    #[test]
+    fn empty_dirs_sockets_and_fifos_are_compared() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_special_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("empty")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("same.txt"), "x").unwrap();
+        fs::write(b.join("same.txt"), "x").unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(a.join("sock")).unwrap();
+        let (_c, bad) = compare(&a, &b);
+        drop(sock);
+        assert!(bad.iter().any(|d| d.contains("empty")), "{bad:?}");
+        assert!(bad.iter().any(|d| d.contains("sock")), "{bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: 이름 기준 제외는 최상위에만 적용한다.
+    #[test]
+    fn nested_build_stages_and_lake_are_compared() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_nested_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        for d in [&a, &b] {
+            fs::create_dir_all(d.join("sub/.lake")).unwrap();
+            fs::write(d.join("same.txt"), "x").unwrap();
+        }
+        fs::write(a.join("build_stages.json"), "{\"t\":1}").unwrap();
+        fs::write(b.join("build_stages.json"), "{\"t\":2}").unwrap();
+        fs::write(a.join("sub/build_stages.json"), "{\"t\":1}").unwrap();
+        fs::write(b.join("sub/build_stages.json"), "{\"t\":2}").unwrap();
+        fs::write(a.join("sub/.lake/cache.bin"), "1").unwrap();
+        fs::write(b.join("sub/.lake/cache.bin"), "2").unwrap();
+
+        let (_c, bad) = compare(&a, &b);
+        assert!(bad.iter().any(|d| d.contains("sub/build_stages.json")), "{bad:?}");
+        assert!(bad.iter().any(|d| d.contains("sub/.lake/cache.bin")), "{bad:?}");
+        assert!(!bad.iter().any(|d| d == "differs: build_stages.json"), "{bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: `_meta` 가 false 인 데이터 행은 version 차이를 숨기지 않는다.
+    #[test]
+    fn data_rows_with_meta_false_keep_version_difference() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_metafalse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("sem")).unwrap();
+        fs::create_dir_all(b.join("sem")).unwrap();
+        fs::write(
+            a.join("sem/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"1\"}\n{\"_meta\":false,\"version\":\"1\",\"k\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            b.join("sem/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"2\"}\n{\"_meta\":false,\"version\":\"2\",\"k\":1}\n",
+        )
+        .unwrap();
+        let (_c, bad) = compare(&a, &b);
+        assert!(bad.iter().any(|d| d.contains("sem/001.jsonl")), "{bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: `sem` 바로 아래가 아닌 중첩 경로의 `.jsonl` 도 `_meta` 행의 version 만 무시한다.
+    #[test]
+    fn nested_jsonl_meta_rows_ignore_version_too() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_nestedsem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("sem/sub")).unwrap();
+        fs::create_dir_all(b.join("sem/sub")).unwrap();
+        fs::write(a.join("sem/sub/001.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n").unwrap();
+        fs::write(b.join("sem/sub/001.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n").unwrap();
+        let (_c, bad) = compare(&a, &b);
+        assert!(bad.is_empty(), "{bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: 이름이 `state.json` 이어도 빌드 상태 모양이 아니면 그대로 비교한다.
+    #[test]
+    fn state_json_normalization_only_for_build_state_shape() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_state_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(b.join("sub")).unwrap();
+        fs::write(a.join("sub/state.json"), r#"{"args_sig":["/out/a"],"note":1}"#).unwrap();
+        fs::write(b.join("sub/state.json"), r#"{"args_sig":["/out/b"],"note":1}"#).unwrap();
+        let (_c, bad) = compare(&a, &b);
+        assert!(bad.iter().any(|d| d.contains("sub/state.json")), "{bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 737: 실행 비트·권한 차이도 본다.
+    #[cfg(unix)]
+    #[test]
+    fn permission_and_exec_bit_differences_are_compared() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("klaw_cb_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("run.sh"), "echo hi\n").unwrap();
+        fs::write(b.join("run.sh"), "echo hi\n").unwrap();
+        fs::set_permissions(a.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(b.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (_c, bad) = compare(&a, &b);
+        assert!(bad.iter().any(|d| d.contains("run.sh")), "{bad:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
