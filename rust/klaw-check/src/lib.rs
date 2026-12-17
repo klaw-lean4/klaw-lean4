@@ -303,7 +303,7 @@ pub struct LawIn {
     context: Value,
     #[serde(default = "null")]
     effective: Value,
-    #[serde(default)]
+    /// 조문 목록. 빠지면(오타 `artikles` 등) 조문 없는 법령으로 조용히 성공하지 않도록 필수로 받는다 (#766).
     articles: Vec<ArtIn>,
     #[serde(default)]
     annexes: Vec<AnnexIn>,
@@ -342,12 +342,188 @@ pub struct Wrapped {
 
 impl Wrapped {
     /// wrapped 줄에 비어 있지 않은 `err` 가 실려 있으면 오류 메시지를 돌려준다 (#634).
+    ///
+    /// 빈 비문자열(`err: 0`, `false`, `[]`, `{}`)은 파이썬 참거짓으로 거짓이라 오류가 아니다 (#766).
     pub fn err_message(&self) -> Option<String> {
         match self.err.as_ref() {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(Value::String(s)) => Some(s.clone()),
-            Some(v) => Some(v.to_string()),
+            Some(v) if !truthy(v) => None,
+            Some(v) => Some(format!("err 칸의 값이 문자열이 아니다: {v}")),
+        }
+    }
+}
+
+/// JSON 한 줄의 같은 객체 안에 같은 키가 두 번 나오는지 본다 (#766).
+/// `serde_json` 은 중복 키에서 마지막 값을 조용히 쓰므로, 경계에서 먼저 드러낸다.
+/// 키를 찾으면 `Some(키)`, 없으면 None. JSON 모양이 깨졌으면 Err(그 판단은 serde 가 한다).
+pub fn dup_key(line: &str) -> R<Option<String>> {
+    const MAX_DEPTH: usize = 64;
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut dup = None;
+    scan_json_value(b, &mut i, 0, MAX_DEPTH, &mut dup)?;
+    Ok(dup)
+}
+
+fn json_skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+}
+
+/// 키 문자열의 내용 구간(따옴표 사이)만 돌려준다. 이스케이프는 그대로 둔 채 건너뛴다
+/// (같은 이스케이프 표기끼리는 바이트 비교로 충분하고, 다르면 `key_decoded` 로 견준다).
+fn json_key_span<'a>(b: &'a [u8], i: &mut usize) -> R<&'a [u8]> {
+    if b.get(*i) != Some(&b'"') {
+        return Err("JSON 키가 문자열이 아니다".into());
+    }
+    *i += 1;
+    let st = *i;
+    while *i < b.len() {
+        match b[*i] {
+            b'"' => {
+                let raw = &b[st..*i];
+                *i += 1;
+                return Ok(raw);
+            }
+            b'\\' => *i += 2,
+            _ => *i += 1,
+        }
+    }
+    Err("JSON 문자열이 닫히지 않았다".into())
+}
+
+fn json_key_decoded(raw: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&e) = raw.get(i) else { break };
+        match e {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let hex = std::str::from_utf8(raw.get(i + 1..i + 5).unwrap_or(b"")).unwrap_or("");
+                let v = u32::from_str_radix(hex, 16).unwrap_or(0xFFFD);
+                let c = char::from_u32(v).unwrap_or('\u{fffd}');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                i += 4;
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn json_key_eq(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.contains(&b'\\') && !b.contains(&b'\\') {
+        return false;
+    }
+    json_key_decoded(a) == json_key_decoded(b)
+}
+
+/// 객체 하나의 키들. 흔한 경우(적은 수의 키)에는 해시·문자열 할당 없이 선형 비교한다.
+fn key_seen<'a>(keys: &mut Vec<&'a [u8]>, raw: &'a [u8]) -> bool {
+    for k in keys.iter() {
+        if json_key_eq(k, raw) {
+            return true;
+        }
+    }
+    keys.push(raw);
+    false
+}
+
+fn scan_json_value(b: &[u8], i: &mut usize, depth: usize, max: usize, dup: &mut Option<String>) -> R<()> {
+    if depth > max {
+        return Err(format!("JSON 중첩이 너무 깊다({max} 초과)"));
+    }
+    json_skip_ws(b, i);
+    let Some(&c) = b.get(*i) else {
+        return Err("JSON 값이 잘렸다".into());
+    };
+    match c {
+        b'{' => {
+            *i += 1;
+            let mut keys: Vec<&[u8]> = Vec::new();
+            json_skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Ok(());
+            }
+            loop {
+                json_skip_ws(b, i);
+                let raw = json_key_span(b, i)?;
+                if key_seen(&mut keys, raw) && dup.is_none() {
+                    *dup = Some(json_key_decoded(raw));
+                }
+                json_skip_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return Err("JSON 객체에 ':' 가 없다".into());
+                }
+                *i += 1;
+                scan_json_value(b, i, depth + 1, max, dup)?;
+                json_skip_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b'}') => {
+                        *i += 1;
+                        return Ok(());
+                    }
+                    _ => return Err("JSON 객체가 닫히지 않았다".into()),
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            json_skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Ok(());
+            }
+            loop {
+                scan_json_value(b, i, depth + 1, max, dup)?;
+                json_skip_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b']') => {
+                        *i += 1;
+                        return Ok(());
+                    }
+                    _ => return Err("JSON 배열이 닫히지 않았다".into()),
+                }
+            }
+        }
+        b'"' => {
+            json_key_span(b, i)?;
+            Ok(())
+        }
+        _ => {
+            let st = *i;
+            while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                *i += 1;
+            }
+            if *i == st {
+                return Err("JSON 값이 비었다".into());
+            }
+            Ok(())
         }
     }
 }
@@ -413,6 +589,16 @@ pub struct Law {
     reg_date: String,
     old_version: bool,
     eff_digits: String,
+}
+
+/// 참거짓 칸. 참거짓만 받고, 문자열 `"false"`·숫자 0/1 은 명시 오류로 거부한다 (#766).
+/// 파이썬 참거짓으로 읽으면 `context: "false"` 가 참이 되어 문맥 법령 검사가 통째로 사라진다.
+fn flag(v: &Value, what: &str) -> R<bool> {
+    match v {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        other => Err(format!("{what} 는 참거짓(true/false)이어야 한다: {other}")),
+    }
 }
 
 /// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
@@ -505,6 +691,9 @@ fn extract_note_detc_cases(v: &Value) -> Vec<String> {
 }
 
 pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
+    let context = flag(&l.context, "context")?;
+    let annex_unsure = flag(&l.annex_unsure, "annex_unsure")?;
+    let old_version = flag(&l.old_version, "old_version")?;
     let mut arts: IndexMap<Code, Vec<Art>> = IndexMap::new();
     for a in &l.articles {
         let mut paras = Vec::with_capacity(a.paras.len());
@@ -514,19 +703,19 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                 let mut subs = Vec::with_capacity(it.subs.len());
                 for sb in &it.subs {
                     let stxt = text_of(&sb.text)?;
-                    let sdel = truthy(&sb.deleted)
+                    let sdel = flag(&sb.deleted, "호의 하위 항목 deleted")?
                         || (!stxt.is_empty() && deleted_rx().is_match(&mok_prefix_rx().replace(stxt, "")));
                     subs.push(Sub { no: Code::from_value(&sb.no)?, deleted: sdel });
                 }
                 let itxt = text_of(&it.text)?;
-                let idel = truthy(&it.deleted)
+                let idel = flag(&it.deleted, "호의 deleted")?
                     || (!itxt.is_empty() && deleted_rx().is_match(&item_prefix_rx().replace(itxt, "")));
                 items.push(Item { no: Code::from_value(&it.no)?, subs, deleted: idel });
             }
-            paras.push(Para { no: Code::from_value(&p.no)?, deleted: truthy(&p.deleted), items });
+            paras.push(Para { no: Code::from_value(&p.no)?, deleted: flag(&p.deleted, "항의 deleted")?, items });
         }
         let art = Art {
-            deleted: truthy(&a.deleted),
+            deleted: flag(&a.deleted, "조의 deleted")?,
             aeff: after(&a.effective, date)?,
             paras,
             amend: if want_amend { last_amend_date(a)? } else { String::new() },
@@ -544,7 +733,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         None
     } else {
         let mut ad = Addendum {
-            date_str: py_str(&l.addendum_date),
+            date_str: py_str(&l.addendum_date)?,
             refs: Vec::new(),
             quotes: Vec::new(),
             dates: IndexMap::new(),
@@ -723,7 +912,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         }
         Some(ad)
     };
-    let signals = if truthy(&l.context) {
+    let signals = if context {
         Vec::new()
     } else {
         let mut sarts = Vec::with_capacity(l.articles.len());
@@ -744,26 +933,25 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                 }
                 paras.push(signals::SPara {
                     no: Code::from_value(&p.no)?,
-                    deleted: truthy(&p.deleted),
+                    deleted: flag(&p.deleted, "항의 deleted")?,
                     text: text_of(&p.text)?,
                     items,
                 });
             }
-            sarts.push(signals::SArt { code: Code::from_value(&a.code)?, deleted: truthy(&a.deleted), text: text_of(&a.text)?, paras });
+            sarts.push(signals::SArt { code: Code::from_value(&a.code)?, deleted: flag(&a.deleted, "조의 deleted")?, text: text_of(&a.text)?, paras });
         }
         signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
     };
     let doc = l.doc.as_str().map(|s| s.to_string());
     let doc_date = digits_only(text_of(&l.doc_date)?);
     let reg_date = digits_only(text_of(&l.reg_date)?);
-    let old_version = truthy(&l.old_version);
     let eff_digits = digits_only(text_of(&l.effective)?);
-    let periods = if truthy(&l.context) || !truthy(&l.eff_clause) {
+    let periods = if context || l.eff_clause.is_null() {
         vec![]
     } else {
         period_faults_for_law(&l.id, &l.name, &l.eff_clause, date)?
     };
-    let expiries = if truthy(&l.context) || !truthy(&l.expiry) {
+    let expiries = if context || l.expiry.is_null() {
         vec![]
     } else {
         expiry_faults_for_law(&l.id, &l.name, &l.expiry, date)?
@@ -780,10 +968,10 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         eff_digits,
         id: l.id,
         name: l.name,
-        context: truthy(&l.context),
+        context,
         leff: after(&l.effective, date)?,
         have,
-        annex_unsure: truthy(&l.annex_unsure),
+        annex_unsure,
         arts,
         add,
     })
@@ -862,21 +1050,37 @@ fn d8_tuple(date: &str) -> Option<(i64, i64, i64)> {
     None
 }
 
-/// CLI `--date` 기준일 검증 (#634): 빈 문자열은 기준일 없음으로 허용하고,
-/// 값이 주어지면 8자리 유효 달력 날짜(`YYYYMMDD`)만 통과시킨다.
-pub fn parse_basis_date(raw: &str) -> R<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+/// CLI 날짜 인자 검증 (#634, #766): 빈 문자열은 날짜 없음으로 허용하고, 값이 주어지면
+/// `YYYYMMDD` 또는 `YYYY-MM-DD` 꼴의 유효 달력 날짜만 통과시킨다.
+/// 숫자 8개만 모이면 통과하던 옛 판은 `2 0 2 6 0 1 0 2`·`2026--01--02` 까지 받았다.
+pub fn parse_date_arg(raw: &str, what: &str) -> R<String> {
+    let t = raw.trim();
+    if t.is_empty() {
         return Ok(String::new());
     }
-    if !trimmed.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '/' | ' ')) {
-        return Err(format!("유효하지 않은 기준일(--date): '{raw}'"));
-    }
-    let d = digits_only(trimmed);
-    if d.len() != 8 || d8_tuple(&d).is_none() {
-        return Err(format!("유효하지 않은 기준일(--date): '{raw}' (YYYYMMDD 유효 달력 날짜 필요)"));
+    let b = t.as_bytes();
+    let d = if b.len() == 8 && b.iter().all(u8::is_ascii_digit) {
+        t.to_string()
+    } else if b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..].iter().all(u8::is_ascii_digit)
+    {
+        format!("{}{}{}", &t[0..4], &t[5..7], &t[8..10])
+    } else {
+        return Err(format!("유효하지 않은 {what}: '{raw}' (YYYYMMDD 또는 YYYY-MM-DD 필요)"));
+    };
+    if d8_tuple(&d).is_none() {
+        return Err(format!("유효하지 않은 {what}: '{raw}' (유효한 달력 날짜가 아니다)"));
     }
     Ok(d)
+}
+
+/// CLI `--date` 기준일
+pub fn parse_basis_date(raw: &str) -> R<String> {
+    parse_date_arg(raw, "기준일(--date)")
 }
 
 fn ymd_from_val(v: &Value) -> R<(i64, i64, i64)> {
@@ -1045,6 +1249,8 @@ pub struct Checker {
     byname: HashMap<String, usize>,
     /// 정리한 기준일 (YYYYMMDD 또는 "")
     pub date: String,
+    /// 같은 ID 로 두 번 온 법령 (#766: 침묵으로 하나로 접히지 않게 알린다)
+    pub dup_ids: Vec<String>,
 }
 
 /// 인용 하나의 대상 항·호·목
@@ -1162,8 +1368,12 @@ impl Checker {
         // 동일 ID 중복 법령을 정규화(비문맥 우선, 같은 성격이면 후행 유지)해 이중 계수와 중복 결함을 막는다 (#634).
         let mut deduped: Vec<Law> = Vec::with_capacity(laws.len());
         let mut byid: HashMap<String, usize> = HashMap::with_capacity(laws.len());
+        let mut dup_ids: Vec<String> = Vec::new();
         for l in laws {
             if let Some(&idx) = byid.get(&l.id) {
+                if !dup_ids.iter().any(|d| d == &l.id) {
+                    dup_ids.push(l.id.clone());
+                }
                 if !l.context || deduped[idx].context {
                     deduped[idx] = l;
                 }
@@ -1180,7 +1390,7 @@ impl Checker {
                 byname.insert(k, i);
             }
         }
-        Checker { laws: deduped, byid, byname, date }
+        Checker { laws: deduped, byid, byname, date, dup_ids }
     }
 
     /// `idx[id]` (= byid 가 가리키는 법령의 조 표)
@@ -1393,7 +1603,7 @@ impl Checker {
             if out.ok {
                 if let Some(Value::String(d)) = r.get("dst") {
                     if !d.is_empty() {
-                        out.recv = Some((py_str(get(r, "src")?), d.clone(), get_code(r, "dst_art")?));
+                        out.recv = Some((py_str(get(r, "src")?)?, d.clone(), get_code(r, "dst_art")?));
                     }
                 }
             }
@@ -1410,6 +1620,12 @@ impl Checker {
             Value::String(d) => d.clone(),
             v => return Err(format!("dst 가 문자열이 아니다: {v}")),
         };
+        // `src` 는 법령 ID(문자열)다. 숫자를 문자열처럼 읽으면 그 인용이 어느 법에서 나왔는지
+        // 조용히 흐려지므로 명시 오류로 거부한다 (#766).
+        match get(r, "src")? {
+            Value::String(_) | Value::Null => {}
+            v => return Err(format!("src 가 문자열이 아니다: {v}")),
+        }
         let w = Want {
             para: get_code(r, "dst_para")?,
             item: get_code(r, "dst_item")?,
@@ -1608,7 +1824,7 @@ impl Checker {
             return Ok(None);
         }
         let art = get_code(d, "art")?;
-        if received(&dec.id, &py_str(get(d, "law")?), &art) {
+        if received(&dec.id, &py_str(get(d, "law")?)?, &art) {
             return Ok(None);
         }
         let al = artlabel(&art);
@@ -1860,37 +2076,63 @@ pub fn ymd(s: &str) -> String {
 }
 
 /// `sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))` — 숨은 파일·폴더(점으로 시작)는 glob 처럼 건너뛴다.
-pub fn glob_xml(d: &str) -> Vec<String> {
-    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
+/// `glob.glob(os.path.join(d, "**", "*.xml"), recursive=True)` 와 같은 파일 목록.
+///
+/// #766: 없는 디렉터리·읽지 못한 하위 디렉터리를 침묵으로 건너뛰지 않고 오류로 돌려준다.
+/// 심볼릭 링크 디렉터리는 따라가지 않고(순환·중복 방지), 깊이 상한을 둔다.
+/// 이름이 `.` 으로 시작하는 파일과 `.xml` 이 아닌 확장자(`.XML`)는 건너뛰되 목록으로 돌려준다.
+#[derive(Debug, Default)]
+pub struct Globbed {
+    pub files: Vec<String>,
+    /// 건너뛴 항목 (`숨김 파일`, `대문자 확장자`, `심볼릭 링크 디렉터리` 등)
+    pub skipped: Vec<String>,
+}
+
+pub fn glob_xml(d: &str) -> R<Globbed> {
+    const MAX_DEPTH: usize = 64;
+    fn walk(dir: &std::path::Path, depth: usize, out: &mut Globbed) -> R<()> {
+        if depth > MAX_DEPTH {
+            return Err(format!(
+                "detc 디렉터리가 너무 깊다(깊이 {MAX_DEPTH} 초과): {}",
+                dir.display()
+            ));
+        }
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("detc 디렉터리를 읽지 못했다: {}: {e}", dir.display()))?;
+        for e in rd {
+            let e = e.map_err(|e| format!("detc 디렉터리를 읽지 못했다: {}: {e}", dir.display()))?;
             let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') {
+            let name = name.to_string_lossy().into_owned();
+            let p = e.path();
+            let ft = e.file_type().map_err(|e| format!("detc 항목을 살피지 못했다: {}: {e}", p.display()))?;
+            if ft.is_symlink() && p.is_dir() {
+                out.skipped.push(format!("심볼릭 링크 디렉터리(따라가지 않음): {}", p.display()));
                 continue;
             }
-            let p = e.path();
-            if p.is_dir() {
-                walk(&p, out);
+            if name.starts_with('.') {
+                out.skipped.push(format!("숨김 항목: {}", p.display()));
+                continue;
+            }
+            if ft.is_dir() {
+                walk(&p, depth + 1, out)?;
+                continue;
             }
             if name.ends_with(".xml") {
-                out.push(p.to_string_lossy().into_owned());
+                out.files.push(p.to_string_lossy().into_owned());
+            } else if name.to_ascii_lowercase().ends_with(".xml") {
+                out.skipped.push(format!("대문자 확장자(.xml 이 아님): {}", p.display()));
             }
         }
+        Ok(())
     }
-    let mut out = vec![];
-    // os.path.join(d, "**", "*.xml"): d 가 '/' 로 끝나지 않으면 '/' 를 붙인다
-    let base = if d.ends_with('/') || d.is_empty() { d.to_string() } else { format!("{d}/") };
-    let root = if base.is_empty() { "." } else { base.as_str() };
-    let mut raw = vec![];
-    walk(std::path::Path::new(root), &mut raw);
-    for p in raw {
-        // walk 는 root 를 앞에 붙여 준다. root 가 "." 이면 glob 은 "./" 없이 돌려준다.
-        let p = if base.is_empty() { p.trim_start_matches("./").to_string() } else { p };
-        out.push(p);
+    let root = if d.is_empty() { "." } else { d };
+    let meta = std::fs::metadata(root).map_err(|e| format!("detc 디렉터리가 없다: {root}: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("detc 경로가 디렉터리가 아니다: {root}"));
     }
-    out.sort();
-    out
+    let mut out = Globbed::default();
+    walk(std::path::Path::new(root), 0, &mut out)?;
+    out.files.sort();
+    Ok(out)
 }
 
 fn basename(p: &str) -> &str {
@@ -2554,13 +2796,30 @@ fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
 }
 
 /// 결정례 파일 하나: (읽었는가, 결함들)
-pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
+/// 헌재결정례 XML 파일 하나를 읽은 결과 (#766). 읽지 못한 파일을 침묵으로 건너뛰지 않도록
+/// `seen`(읽음)과 `skip`(건너뛴 까닭)을 구분해 돌려준다.
+pub struct DetcFileOut {
+    pub seen: bool,
+    pub skip: Option<String>,
+    pub faults: Vec<Obj>,
+}
+
+pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
     const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
-    let Ok(raw) = std::fs::read(f) else { return Ok((false, vec![])) };
+    let raw = match std::fs::read(f) {
+        Ok(r) => r,
+        Err(e) => return Ok(DetcFileOut { seen: false, skip: Some(format!("읽기 실패: {e}")), faults: vec![] }),
+    };
     let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
-    let Ok(text) = std::str::from_utf8(raw) else { return Ok((false, vec![])) };
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t,
+        Err(_) => return Ok(DetcFileOut { seen: false, skip: Some("비UTF-8 파일".into()), faults: vec![] }),
+    };
     let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    let Ok(doc) = roxmltree::Document::parse_with_options(text, opt) else { return Ok((false, vec![])) };
+    let doc = match roxmltree::Document::parse_with_options(text, opt) {
+        Ok(d) => d,
+        Err(e) => return Ok(DetcFileOut { seen: false, skip: Some(format!("XML 파싱 실패: {e}")), faults: vec![] }),
+    };
     let mut fields: HashMap<&str, String> = HashMap::new();
     for el in doc.root_element().descendants().filter(|n| n.is_element()) {
         let tn = el.tag_name();
@@ -2580,7 +2839,7 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
     let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
     let jumun = detc_jumun_str(&fields);
     if jumun.is_empty() {
-        return Ok((true, vec![]));
+        return Ok(DetcFileOut { seen: true, skip: None, faults: vec![] });
     }
     let case = strip(if fget("사건번호").is_empty() { basename(f) } else { fget("사건번호") }).to_string();
     let decided = ymd(if fget("종국일자").is_empty() { fget("선고일자") } else { fget("종국일자") });
@@ -2687,7 +2946,7 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
             ]));
         }
     }
-    Ok((true, out))
+    Ok(DetcFileOut { seen: true, skip: None, faults: out })
 }
 
 #[cfg(test)]
@@ -2763,6 +3022,7 @@ mod tests {
             .collect(),
             byname: HashMap::new(),
             date: String::new(),
+            dup_ids: vec![],
         };
         let mut r = Obj::new();
         let w = Want {
@@ -2816,6 +3076,7 @@ mod tests {
             byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1)].into_iter().collect(),
             byname: HashMap::new(),
             date: String::new(),
+            dup_ids: vec![],
         };
         let mk_ref = |lid: &str| {
             obj(vec![
@@ -2898,6 +3159,7 @@ mod tests {
             .collect(),
             byname: HashMap::new(),
             date: String::new(),
+            dup_ids: vec![],
         };
 
         let w = Want {
@@ -3133,7 +3395,7 @@ mod tests {
             eff_digits: "20200101".into(),
         };
         let ck = Checker::new(vec![law], "20260101".into());
-        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap().faults;
         let _ = std::fs::remove_dir_all(&dir);
         let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
         // 제2조 제1항, 제2조 제2항(같은 조 다른 항 모두 보존), 같은 법 제7조(합헌 뒤 위헌 절에서 같은 법 해소) = 3건
@@ -3450,7 +3712,7 @@ mod tests {
             eff_digits: "20200101".into(),
         };
         let ck = Checker::new(vec![law], "20260101".into());
-        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap().faults;
         let _ = std::fs::remove_dir_all(&dir);
         let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
         assert_eq!(fs.len(), 1, "겹친 괄호 개정연혁 뒤에서도 대상 조문을 찾아야 함: {msgs:?}");
@@ -3507,7 +3769,7 @@ mod tests {
             eff_digits: "20200101".into(),
         };
         let ck = Checker::new(vec![law], "20260101".into());
-        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap().faults;
         let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
         assert!(fs.is_empty(), "이미 삭제된 제1호를 현행 원문에 있다고 하면 안 됨: {msgs:?}");
 
@@ -3519,7 +3781,7 @@ mod tests {
   <주문><p>「단일항시험법」 제2조 제2호는 헌법에 위반된다.</p></주문>
 </DetcService>"#;
         std::fs::write(&xml_path, xml_keep).unwrap();
-        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap().faults;
         let _ = std::fs::remove_dir_all(&dir);
         let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
         assert_eq!(fs.len(), 1, "남아 있는 제2호는 검출되어야 함: {msgs:?}");
@@ -3664,5 +3926,86 @@ mod tests {
             ],
             "헌재결정 대상 집합 불일치 (#583): {flat:?}"
         );
+    }
+
+    // ------------------------------------------------------------ #766 경계 시험
+
+    #[test]
+    fn parse_date_arg_rejects_stray_separators() {
+        assert_eq!(parse_date_arg("20260102", "--date").unwrap(), "20260102");
+        assert_eq!(parse_date_arg("2026-01-02", "--date").unwrap(), "20260102");
+        assert_eq!(parse_date_arg(" 2026-01-02 ", "--date").unwrap(), "20260102");
+        assert_eq!(parse_date_arg("", "--date").unwrap(), "");
+        for bad in ["2 0 2 6 0 1 0 2", "2026--01--02", "2026.01.02", "2026/01/02", "2026-1-2", "20261301", "20260132"] {
+            assert!(parse_date_arg(bad, "--date").is_err(), "{bad} 를 받아들였다");
+        }
+    }
+
+    #[test]
+    fn flag_accepts_only_booleans() {
+        assert!(!flag(&Value::Null, "context").unwrap());
+        assert!(flag(&Value::Bool(true), "context").unwrap());
+        assert!(!flag(&Value::Bool(false), "context").unwrap());
+        for bad in [Value::String("false".into()), Value::from(0), Value::from(1), serde_json::json!([])] {
+            assert!(flag(&bad, "context").is_err(), "{bad} 를 참거짓으로 읽었다");
+        }
+    }
+
+    #[test]
+    fn dup_key_finds_repeats_at_any_level() {
+        assert_eq!(dup_key(r#"{"a":1,"b":2}"#).unwrap(), None);
+        assert_eq!(dup_key(r#"{"dst":"x","dst":"y"}"#).unwrap().as_deref(), Some("dst"));
+        assert_eq!(dup_key(r#"{"a":{"k":1,"k":2}}"#).unwrap().as_deref(), Some("k"));
+        assert_eq!(dup_key(r#"[{"a":1},{"b":2}]"#).unwrap(), None);
+        assert_eq!(dup_key(r#"{"a":"\"q\"","b":"x"}"#).unwrap(), None);
+        assert!(dup_key("{oops").is_err());
+    }
+
+    #[test]
+    fn code_rejects_bool_and_negative_numbers() {
+        assert!(Code::from_value(&Value::Bool(true)).is_err());
+        assert!(Code::from_value(&Value::from(-1)).is_err());
+        assert!(Code::from_value(&serde_json::json!(-1000)).is_err());
+        assert!(Code::from_value(&Value::from(1.5)).is_err());
+        assert_eq!(Code::from_value(&Value::from(1000)).unwrap(), Code::S(1000));
+        assert_eq!(Code::from_value(&Value::from(0)).unwrap(), Code::ZERO);
+    }
+
+    #[test]
+    fn py_str_returns_error_instead_of_panicking() {
+        assert_eq!(py_str(&Value::from("x")).unwrap(), "x");
+        assert_eq!(py_str(&Value::Null).unwrap(), "None");
+        assert_eq!(py_str(&Value::Bool(true)).unwrap(), "True");
+        assert!(py_str(&serde_json::json!([2026, 1, 1])).is_err());
+        assert!(py_str(&serde_json::json!({"a": 1})).is_err());
+    }
+
+    #[test]
+    fn wrapped_err_message_ignores_falsy_nonstrings() {
+        for falsy in [r#"{"err": false, "law": null}"#, r#"{"err": 0, "law": null}"#, r#"{"err": [], "law": null}"#, r#"{"err": "   ", "law": null}"#] {
+            let w: Wrapped = serde_json::from_str(falsy).unwrap();
+            assert!(w.err_message().is_none(), "{falsy}");
+        }
+        let w: Wrapped = serde_json::from_str(r#"{"err": {"a": 1}, "law": null}"#).unwrap();
+        assert!(w.err_message().is_some());
+        let w: Wrapped = serde_json::from_str(r#"{"err": "boom", "law": null}"#).unwrap();
+        assert_eq!(w.err_message().as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn glob_xml_reports_missing_directory_and_skipped_entries() {
+        assert!(glob_xml("/nonexistent/detc-766").is_err());
+        let base = std::env::temp_dir().join(format!("klaw-check-glob-766-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.xml"), "<r/>").unwrap();
+        std::fs::write(base.join("sub/b.xml"), "<r/>").unwrap();
+        std::fs::write(base.join("UP.XML"), "<r/>").unwrap();
+        std::fs::write(base.join(".hidden.xml"), "<r/>").unwrap();
+        std::fs::write(base.join("note.txt"), "x").unwrap();
+        let g = glob_xml(base.to_str().unwrap()).unwrap();
+        assert_eq!(g.files.len(), 2, "{:?}", g.files);
+        assert_eq!(g.skipped.len(), 2, "{:?}", g.skipped);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
