@@ -349,7 +349,7 @@ fn strip_rel_toks(s: &str) -> String {
     out
 }
 
-rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
+rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*(?:이\s*(?:법|영|규칙|조례|장|절|조|항)(?:에서|에서는)\s*)?["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
 rx!(addenda_before_rx, r"부칙\s*(?:\([^)]{0,40}\)\s*)?\z");
 rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고|~|∼|～|–|—|-)\s*){0,6}\z");
 rx!(not_rel_before_rx, r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*\z");
@@ -1233,18 +1233,11 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             continue;
         }
         let defs = alias_defs.entry(u.4).or_default();
+        let mut defined_in_unit: HashSet<String> = HashSet::new();
         for c in alias_def_rx().captures_iter(&u.3) {
-            defs.push((idx, norm(&c[2]), norm(&c[1])));
-        }
-        // `이하 이 조에서 "기준법"이라 한다` — 이 조가 속한 법령을 가리킨다.
-        for c in alias_def_this_rx().captures_iter(&u.3) {
-            let target = match u.4 {
-                Some(n) => norm(n),
-                None => doc_own.clone(),
-            };
-            if !target.is_empty() {
-                defs.push((idx, norm(&c[1]), target));
-            }
+            let a = norm(&c[2]);
+            defined_in_unit.insert(a.clone());
+            defs.push((idx, a, norm(&c[1])));
         }
         // `「A」 및 「B」를 이하 "X"라 한다` — 먼저 적힌 이름으로 잇고 나머지는 alts 로 남긴다.
         for c in alias_def_multi_rx().captures_iter(&u.3) {
@@ -1257,9 +1250,25 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             if names.is_empty() {
                 continue;
             }
-            defs.push((idx, norm(&c[3]), names[0].clone()));
+            let a = norm(&c[3]);
+            defined_in_unit.insert(a.clone());
+            defs.push((idx, a.clone(), names[0].clone()));
             if names.len() > 1 {
-                alias_alts.entry(u.4).or_default().insert(norm(&c[3]), names[1..].to_vec());
+                alias_alts.entry(u.4).or_default().insert(a, names[1..].to_vec());
+            }
+        }
+        // `이하 이 조에서 "기준법"이라 한다` — 앞선 「외부법」 약칭이 아닐 때만 이 조가 속한 법령을 가리킨다.
+        for c in alias_def_this_rx().captures_iter(&u.3) {
+            let a = norm(&c[1]);
+            if defined_in_unit.contains(&a) {
+                continue;
+            }
+            let target = match u.4 {
+                Some(n) => norm(n),
+                None => doc_own.clone(),
+            };
+            if !target.is_empty() {
+                defs.push((idx, a, target));
             }
         }
     }
@@ -1882,10 +1891,20 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                         (code.v, pno.v - 1, 0)
                     }
                     "전호" => {
-                        if ino.v <= 1 {
+                        // klaw-xml 의 호 번호(ino.v)는 artnum 규약(1000 배수, 가지번호 +1)을 따른다.
+                        let prev_item = if ino.v >= 1000 {
+                            if ino.v % 1000 > 0 {
+                                ino.v - 1
+                            } else {
+                                ino.v - 1000
+                            }
+                        } else {
+                            0
+                        };
+                        if prev_item <= 0 {
                             continue;
                         }
-                        (code.v, pno.v, (ino.v - 1) * 1000)
+                        (code.v, pno.v, prev_item)
                     }
                     _ => continue,
                 };

@@ -130,6 +130,19 @@ fn alias_definition_this_article_and_compound_alias_keep_later_uses() {
     let out = resolve_one(&c, &ctx);
     assert_eq!(targets(&out), vec![(Some("G"), 5000, 0, 0, 0)], "이 조 약칭 정의 뒤 인용이 사라짐");
 
+    // `「갑법」(이하 이 조에서 "기준법"이라 한다)` — 외부 법령 약칭이 자기 법령으로 덮이면 안 됨.
+    let l_ext = law(
+        "T",
+        "시험법",
+        &["「갑법」(이하 이 조에서 \"기준법\"이라 한다) 및 기준법 제5조에 따른다."],
+    );
+    let out_ext = resolve_one(&l_ext, &ctx);
+    assert_eq!(
+        targets(&out_ext),
+        vec![(Some("G"), 5000, 0, 0, 0)],
+        "외부 법령 '이하 이 조에서' 약칭이 자기 법령으로 덮임"
+    );
+
     // 복합 약칭: `「갑법」 및 「을법」을 이하 "양 법"이라 한다` → 둘 다 낸다.
     let l = law("T", "시험법", &["「갑법」 및 「을법」을 이하 \"양 법\"이라 한다. 양 법 제5조에 따른다."]);
     let out = resolve_one(&l, &ctx);
@@ -223,8 +236,8 @@ fn previous_and_this_article_relative_references_make_refs() {
             text: "제2항 본문이다.".into(),
             deleted: false,
             items: vec![
-                Item { no: p(1), text: "제1호다.".into(), subs: vec![] },
-                Item { no: p(2), text: "전항 및 전조, 전호, 본조에 따른다.".into(), subs: vec![Sub { text: "가목이다.".into() }] },
+                Item { no: p(1000), text: "제1호다. 전호에 따른다.".into(), subs: vec![] },
+                Item { no: p(2000), text: "전항 및 전조, 전호, 본조에 따른다.".into(), subs: vec![Sub { text: "가목이다.".into() }] },
             ],
         },
     ];
@@ -238,6 +251,7 @@ fn previous_and_this_article_relative_references_make_refs() {
     assert!(rel.contains(&(2000, 1, 0)), "전항: {rel:?}");
     assert!(rel.contains(&(1000, 0, 0)), "전조: {rel:?}");
     assert!(rel.contains(&(2000, 2, 1000)), "전호: {rel:?}");
+    assert!(!rel.iter().any(|&(_, _, i)| i > 1000), "제1호의 전호·1000배수 오계산 금지: {rel:?}");
     assert!(rel.contains(&(2000, 0, 0)), "본조: {rel:?}");
 }
 
