@@ -70,8 +70,10 @@ fn starts_new_block(trimmed: &str) -> bool {
 /// 인용의 연속 줄로 보고(`> 인용` 다음 줄 `@alice`), 빈 줄 없이 이어지는 들여쓰기는
 /// 코드 블록이 아니라 문단의 연속 줄로 본다.
 pub fn strip_non_mentions(body: &str) -> String {
-    let tag_re = Regex::new(r"</?[A-Za-z][^<>]*>").expect("valid tag regex");
-    let link_re = Regex::new(r"\]\([^)]*\)|<https?://[^>]*>|https?://\S+").expect("valid link regex");
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"</?[A-Za-z][^<>]*>").expect("valid tag regex"));
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    let link_re = LINK_RE.get_or_init(|| Regex::new(r"\]\([^)]*\)|<https?://[^>]*>|https?://\S+").expect("valid link regex"));
 
     let mut kept: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
