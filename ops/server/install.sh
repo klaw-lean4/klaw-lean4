@@ -126,23 +126,37 @@ systemctl --user enable klaw-boot-report.service
 # 데몬은 이미 새 바이너리라 try-restart 로 또 재시작하면 동결 해제·재동결만
 # 겹친다(#809 리뷰).
 WAS_ACTIVE=""
+daemon_hint() {
+  case "$1" in
+    klaw-psi-guard.service)
+      printf '%s' "$CFG/psi-guard.env 의 PSI_ARGS(멈출 빌드·유닛)를 채운 뒤 systemctl --user restart klaw-psi-guard.service"
+      ;;
+    klaw-queue-board.service)
+      printf '%s' "Discord 설정(DISCORD_BOT_TOKEN·DCARD_DIR)을 확인하세요."
+      ;;
+  esac
+}
 start_daemon() {
   unit="$1"; hint="$2"
+  was_running=0
   if systemctl --user is-active --quiet "$unit"; then
     WAS_ACTIVE="$WAS_ACTIVE $unit"
+    was_running=1
   fi
   if ! systemctl --user enable --now "$unit"; then
     echo "주의: $unit 가 뜨지 않았습니다. $hint"
     return
   fi
-  sleep 1
-  if ! systemctl --user is-active --quiet "$unit"; then
-    echo "주의: $unit 가 떴다가 곧바로 끝났습니다. $hint"
-    echo "      systemctl --user status $unit"
+  if [ "$was_running" = 0 ]; then
+    sleep 1
+    if ! systemctl --user is-active --quiet "$unit"; then
+      echo "주의: $unit 가 떴다가 곧바로 끝났습니다. $hint"
+      echo "      systemctl --user status $unit"
+    fi
   fi
 }
-start_daemon klaw-psi-guard.service "$CFG/psi-guard.env 의 PSI_ARGS(멈출 빌드·유닛)를 채운 뒤 systemctl --user restart klaw-psi-guard.service"
-start_daemon klaw-queue-board.service "Discord 설정(DISCORD_BOT_TOKEN·DCARD_DIR)을 확인하세요."
+start_daemon klaw-psi-guard.service "$(daemon_hint klaw-psi-guard.service)"
+start_daemon klaw-queue-board.service "$(daemon_hint klaw-queue-board.service)"
 systemctl --user enable --now klaw-health.timer
 # 새 바이너리로 갈아 끼운다: 이미 돌고 있던 데몬은 enable --now 로는 다시 뜨지 않는다(#805).
 # try-restart 는 돌고 있지 않은 유닛에는 아무 일도 하지 않고 성공으로 끝나므로,
@@ -156,7 +170,13 @@ for unit in klaw-psi-guard.service klaw-queue-board.service; do
     echo "새로 띄움: $unit (이미 새 바이너리라 다시 띄우지 않음)"
   elif systemctl --user is-active --quiet "$unit"; then
     if systemctl --user try-restart "$unit"; then
-      echo "다시 띄움: $unit (새 바이너리)"
+      sleep 1
+      if systemctl --user is-active --quiet "$unit"; then
+        echo "다시 띄움: $unit (새 바이너리)"
+      else
+        echo "주의: $unit 를 다시 띄웠다가 곧바로 끝났습니다. $(daemon_hint "$unit")"
+        echo "      systemctl --user status $unit"
+      fi
     else
       echo "주의: $unit 를 다시 띄우지 못했습니다. systemctl --user status $unit" >&2
     fi

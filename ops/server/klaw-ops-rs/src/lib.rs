@@ -1031,7 +1031,8 @@ impl DiscordClient {
         }
 
         let text = String::from_utf8_lossy(&out_bytes);
-        let (resp, code_str) = text.rsplit_once('\n').unwrap_or((&text, "0"));
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let (resp, code_str) = trimmed.rsplit_once('\n').unwrap_or((trimmed, "0"));
         let code: u16 = code_str.trim().parse().unwrap_or(0);
         if code >= 400 || code == 0 {
             let snip: String = resp.chars().take(200).collect();

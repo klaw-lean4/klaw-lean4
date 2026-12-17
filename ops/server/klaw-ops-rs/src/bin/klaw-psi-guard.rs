@@ -520,6 +520,7 @@ pub fn config_targets_partial(path: &Path) -> (Vec<String>, Vec<String>, Option<
     let (tokens, tok_err) = tokenize_args_partial(&raw);
     let mut freeze = Vec::new();
     let mut stop = Vec::new();
+    let mut first_err: Option<String> = None;
     let mut it = tokens.into_iter();
     while let Some(tok) = it.next() {
         let (flag, inline) = match tok.split_once('=') {
@@ -533,20 +534,18 @@ pub fn config_targets_partial(path: &Path) -> (Vec<String>, Vec<String>, Option<
                     None => match it.next() {
                         Some(v) => v,
                         None => {
-                            return (
-                                freeze,
-                                stop,
-                                Some(format!("PSI_ARGS 의 {flag} 다음에 값이 없습니다")),
-                            )
+                            if first_err.is_none() {
+                                first_err = Some(format!("PSI_ARGS 의 {flag} 다음에 값이 없습니다"));
+                            }
+                            break;
                         }
                     },
                 };
                 if value.is_empty() {
-                    return (
-                        freeze,
-                        stop,
-                        Some(format!("PSI_ARGS 의 {flag} 값이 비어 있습니다")),
-                    );
+                    if first_err.is_none() {
+                        first_err = Some(format!("PSI_ARGS 의 {flag} 값이 비어 있습니다"));
+                    }
+                    continue;
                 }
                 if flag == "--freeze" {
                     freeze.push(value);
@@ -555,17 +554,15 @@ pub fn config_targets_partial(path: &Path) -> (Vec<String>, Vec<String>, Option<
                 }
             }
             other => {
-                return (
-                    freeze,
-                    stop,
-                    Some(format!(
+                if first_err.is_none() {
+                    first_err = Some(format!(
                         "PSI_ARGS 에 쓸 수 없는 항목입니다: {other} (--freeze·--stop 만 읽습니다; 다른 옵션은 유닛의 ExecStart 에 적으세요)"
-                    )),
-                )
+                    ));
+                }
             }
         }
     }
-    (freeze, stop, tok_err)
+    (freeze, stop, first_err.or(tok_err))
 }
 
 /// 인자를 해석한다. 모르는 플래그·값 없는 플래그·잘못된 숫자를 침묵 속에 넘기지 않는다(#657).
@@ -1213,6 +1210,17 @@ mod tests {
         assert!(stop.is_empty());
         assert!(err.is_some(), "깨진 항목은 오류로 남아야 한다");
         assert!(config_targets(&p).is_err(), "평소 실행은 엄격하게 거부한다");
+
+        // 깨진 토큰 뒤에 오는 정상 --freeze 대상도 함께 회수한다.
+        let p = write_cfg(
+            "partial_after_typo",
+            "PSI_ARGS=--frezze app.slice/a.service --freeze app.slice/b.service\n",
+        );
+        let (freeze, stop, err) = config_targets_partial(&p);
+        assert_eq!(freeze, vec!["app.slice/b.service".to_string()]);
+        assert!(stop.is_empty());
+        assert!(err.is_some());
+        assert!(config_targets(&p).is_err());
 
         // 닫히지 않은 따옴표 뒤 대상은 버리되 앞 대상은 남는다.
         let p = write_cfg(

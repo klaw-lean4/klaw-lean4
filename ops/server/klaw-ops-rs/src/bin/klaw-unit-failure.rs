@@ -10,8 +10,8 @@
 //! 그때도 표준 출력에는 매번 남긴다.
 
 use klaw_ops::{
-    flock_exclusive, home_dir, notify_discord, now_unix, one_line, parse_json, read_env_file,
-    run_cmd, write_atomic, JVal, RED,
+    discord_configured, flock_exclusive, home_dir, notify_discord, now_unix, one_line, parse_json,
+    read_env_file, run_cmd, write_atomic, JVal, RED,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -229,14 +229,15 @@ fn main() {
         return;
     }
     let posted = notify_discord(&cfg, &title, RED, &lines);
-    if posted || !cfg.contains_key("DCARD_DIR") {
-        // Discord 를 켜지 않은 환경(DCARD_DIR 없음)은 표준 출력이 곧 기록이다.
+    if posted || !discord_configured(&cfg) {
+        // Discord 를 켜지 않은 환경(토큰 미설정)은 표준 출력이 곧 기록이다.
         st.insert(unit.clone(), JVal::Num(now as f64));
         if let Err(e) = write_atomic(&state_path(), &JVal::Obj(st).to_json()) {
             eprintln!("klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}");
         }
     } else {
         eprintln!("klaw-unit-failure: Discord 로 알리지 못했습니다(설정과 토큰을 보세요)");
+        std::process::exit(1);
     }
 }
 

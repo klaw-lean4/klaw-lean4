@@ -5,8 +5,8 @@
 //! Remote Control 실행 실패를 기록하며, 미리보기(`--dry-run`) 종료 코드에 발견한 이상을 싣는다 (#733).
 
 use klaw_ops::{
-    home_dir, notify_discord, one_line, parse_json, read_env_file, run_cmd, write_atomic, JVal,
-    GREEN, YELLOW,
+    discord_configured, home_dir, notify_discord, one_line, parse_json, read_env_file, run_cmd,
+    write_atomic, JVal, GREEN, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -534,7 +534,7 @@ fn main() {
         // 알림이 실제로 나가지 못하면(전송 실패든 이 설정에 Discord 가 없든)
         // 스스로 알린 것이 아니므로 종료 코드 2 로 갈라 핸들러가 대신 알린다.
         notify_failed = !posted;
-        if posted || !cfg.contains_key("DCARD_DIR") {
+        if posted || !discord_configured(&cfg) {
             st.insert("boot".to_string(), JVal::Str(bid));
             st.insert("watch".to_string(), JVal::Str(watch.as_str().to_string()));
             if let Err(e) = write_atomic(&state_path, &JVal::Obj(st).to_json()) {
@@ -544,6 +544,8 @@ fn main() {
                 );
                 state_failed = true;
             }
+        } else {
+            eprintln!("klaw-health: Discord 알림을 보내지 못했습니다");
         }
     }
     process::exit(exit_code(problems, state_failed, notify_failed));

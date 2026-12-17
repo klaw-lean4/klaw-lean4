@@ -12,6 +12,7 @@
 //!
 //! 실행: `cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml systemd_units_805`
 
+use std::env;
 use std::fs;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -1001,6 +1002,7 @@ fn unit_failure_notifier_reports_what_it_knows() {
     let mut c = Command::new(&bin);
     c.arg("klaw-health.service")
         .env("HOME", &home)
+        .env_remove("DISCORD_BOT_TOKEN")
         // systemctl·journalctl 이 느린 환경에서도 시험이 매딜리지 않게 상한을 짧게 준다.
         .env("KLAW_CMD_TIMEOUT_SEC", "4");
     let mut child = c
@@ -1028,6 +1030,7 @@ fn unit_failure_notifier_reports_what_it_knows() {
 
     let out = Command::new(&bin)
         .env("HOME", &home)
+        .env_remove("DISCORD_BOT_TOKEN")
         .output()
         .expect("run klaw-unit-failure without args");
     assert_eq!(out.status.code(), Some(2), "유닛 이름이 없으면 2 로 거부해야 한다");
@@ -1046,6 +1049,7 @@ fn unit_failure_concurrent_units_keep_all_state() {
         let child = Command::new(&bin)
             .arg(u)
             .env("HOME", &home)
+            .env_remove("DISCORD_BOT_TOKEN")
             .env("KLAW_CMD_TIMEOUT_SEC", "4")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1062,4 +1066,223 @@ fn unit_failure_concurrent_units_keep_all_state() {
     for u in &units {
         assert!(state.contains(u), "{u} 의 알림 시각이 유실됐다: {state}");
     }
+}
+
+#[test]
+fn health_notify_failure_is_not_suppressed_as_self_reported() {
+    // klaw-health 가 이상을 찾았더라도 자체 Discord 전송이 실패하면 종료 코드 2 로 끝나
+    // klaw-unit-failure 가 중복 억제로 건너뛰지 않고 실패 알림을 이어받아야 한다(#809 리뷰).
+    let td = TempDir::new("health_notify_fail");
+    let home = td.path().join("home");
+    let mock_bin = td.path().join("mockbin");
+    fs::create_dir_all(home.join(".config/klaw")).unwrap();
+    fs::create_dir_all(&mock_bin).unwrap();
+    fs::write(home.join(".config/klaw/health.env"), "CHANNEL=123\n").unwrap();
+
+    let bad_curl = mock_bin.join("curl");
+    let good_curl = mock_bin.join("curl-ok");
+    let curl_log = td.path().join("curl.log");
+    let mock_sc = mock_bin.join("systemctl");
+    let mock_jc = mock_bin.join("journalctl");
+
+    fs::write(
+        &bad_curl,
+        "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' '{\"message\":\"boom\"}'\nprintf '%s\\n' '500'\n",
+    )
+    .unwrap();
+    fs::write(
+        &good_curl,
+        format!(
+            "#!/usr/bin/env bash\nprev=\"\"; body=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-d\" ]; then body=\"$a\"; fi; prev=\"$a\"; done\ncat > /dev/null\nprintf '%s\\n' \"$body\" >> '{}'\nprintf '%s\\n' '{{\"id\":\"1\"}}'\nprintf '%s\\n' '200'\n",
+            curl_log.display()
+        ),
+    )
+    .unwrap();
+    let health_bin = bin_path("klaw-health");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&bad_curl, &good_curl] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let orig_path = env::var("PATH").unwrap_or_default();
+    let health_out = Command::new(&health_bin)
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", mock_bin.display()))
+        .env("KLAW_CURL_BIN", &bad_curl)
+        .env("DISCORD_BOT_TOKEN", "test-token")
+        .env("DISCORD_GUILD_ID", "1")
+        .output()
+        .expect("run klaw-health with failing curl");
+    let code = health_out.status.code().unwrap_or(-1);
+    assert_eq!(
+        code, 2,
+        "Discord 전송 실패 시 종료 코드 1 과 구분되는 2 여야 한다: {}",
+        String::from_utf8_lossy(&health_out.stderr)
+    );
+
+    fs::write(
+        &mock_sc,
+        format!(
+            "#!/usr/bin/env bash\nif [ \"${{2:-}}\" = \"show\" ]; then\n  printf 'Result=exit-code\\nExecMainStatus={code}\\nNRestarts=0\\nActiveState=failed\\n'\n  exit 0\nfi\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    fs::write(&mock_jc, "#!/usr/bin/env bash\necho 'health failed'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&mock_sc, &mock_jc] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // 1) 알림기 자신도 Discord 전송에 실패하면 시각을 저장하지 않고 종료 코드 1 을 돌려준다.
+    let fail_out = Command::new(bin_path("klaw-unit-failure"))
+        .arg("klaw-health.service")
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", mock_bin.display()))
+        .env("KLAW_CURL_BIN", &bad_curl)
+        .env("DISCORD_BOT_TOKEN", "test-token")
+        .env("DISCORD_GUILD_ID", "1")
+        .output()
+        .expect("run klaw-unit-failure with failing curl");
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert!(
+        !home.join(".local/state/klaw/unit-failure.json").exists(),
+        "전송 실패 시 알림 시각을 기록하면 30분 동안 재시도가 막힌다"
+    );
+
+    // 2) 일시 장애가 풀리면 klaw-unit-failure 가 정상 전송하고 시각을 기록한다.
+    let ok_out = Command::new(bin_path("klaw-unit-failure"))
+        .arg("klaw-health.service")
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", mock_bin.display()))
+        .env("KLAW_CURL_BIN", &good_curl)
+        .env("DISCORD_BOT_TOKEN", "test-token")
+        .env("DISCORD_GUILD_ID", "1")
+        .output()
+        .expect("run klaw-unit-failure with working curl");
+    assert!(
+        ok_out.status.success(),
+        "klaw-unit-failure failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let posted = fs::read_to_string(&curl_log).unwrap_or_default();
+    assert!(
+        posted.contains("klaw-health.service"),
+        "klaw-health 알림 실패를 klaw-unit-failure 가 이어받지 못했다: {posted}"
+    );
+}
+
+#[test]
+fn installer_avoids_double_restart_on_fresh_install_and_catches_upgrade_crash() {
+    // 신규 설치(미기동)에서는 enable --now 한 번만 띄우고 try-restart 로 이중 기동하지 않으며,
+    // 재설치(기동 중)에서는 try-restart 뒤 곧바로 죽는 새 바이너리를 감지해 안내한다(#809 리뷰).
+    let td = TempDir::new("install_flow");
+    let home = td.path().join("home");
+    let mock_bin = td.path().join("mockbin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&mock_bin).unwrap();
+
+    let full = fs::read_to_string(ops_dir().join("install.sh")).unwrap();
+    let start_idx = full.find("WAS_ACTIVE=\"\"").expect("WAS_ACTIVE in install.sh");
+    let after_start = &full[start_idx..];
+    let end_rel = after_start
+        .find("\nif ! loginctl ")
+        .expect("loginctl check after daemon loop");
+    let snippet = &after_start[..end_rel];
+    let runner = td.path().join("run_snippet.sh");
+    fs::write(
+        &runner,
+        format!("set -eu\nCFG=\"$HOME/.config/klaw\"\n{snippet}\n"),
+    )
+    .unwrap();
+
+    let sc_log = td.path().join("sc.log");
+    let state_dir = td.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let mock_sc = mock_bin.join("systemctl");
+    fs::write(
+        &mock_sc,
+        format!(
+            r#"#!/usr/bin/env bash
+echo "$*" >> '{log}'
+cmd="${{2:-}}"
+unit="${{3:-}}"
+if [ "$cmd" = "is-active" ]; then
+  unit="${{4:-}}"
+  [ -f '{st}/'"$unit" ] && exit 0 || exit 1
+fi
+if [ "$cmd" = "enable" ] && [ "${{3:-}}" = "--now" ]; then
+  unit="${{4:-}}"
+  if [ "$unit" != "klaw-health.timer" ]; then
+    touch '{st}/'"$unit"
+  fi
+  exit 0
+fi
+if [ "$cmd" = "try-restart" ]; then
+  if [ "$unit" = "klaw-psi-guard.service" ]; then
+    rm -f '{st}/'"$unit"
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            log = sc_log.display(),
+            st = state_dir.display(),
+        ),
+    )
+    .unwrap();
+    let mock_sleep = mock_bin.join("sleep");
+    fs::write(&mock_sleep, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&mock_sc, &mock_sleep] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let orig_path = env::var("PATH").unwrap_or_default();
+    let fresh = Command::new("bash")
+        .arg(&runner)
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", mock_bin.display()))
+        .output()
+        .expect("run fresh install snippet");
+    assert!(fresh.status.success());
+    let log1 = fs::read_to_string(&sc_log).unwrap_or_default();
+    assert!(
+        !log1.contains("try-restart"),
+        "신규 설치에서 막 띄운 데몬을 try-restart 로 두 번 띄웠다:\n{log1}"
+    );
+    let out1 = String::from_utf8_lossy(&fresh.stdout);
+    assert!(
+        out1.contains("새로 띄움: klaw-psi-guard.service (이미 새 바이너리라 다시 띄우지 않음)"),
+        "{out1}"
+    );
+
+    fs::write(&sc_log, "").unwrap();
+    let upgrade = Command::new("bash")
+        .arg(&runner)
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", mock_bin.display()))
+        .output()
+        .expect("run upgrade install snippet");
+    assert!(upgrade.status.success());
+    let log2 = fs::read_to_string(&sc_log).unwrap_or_default();
+    assert!(log2.contains("try-restart klaw-psi-guard.service"), "{log2}");
+    assert!(log2.contains("try-restart klaw-queue-board.service"), "{log2}");
+    let out2 = String::from_utf8_lossy(&upgrade.stdout);
+    assert!(
+        out2.contains("다시 띄웠다가 곧바로 끝났습니다") && out2.contains("PSI_ARGS"),
+        "업그레이드 직후 죽은 데몬 안내가 빠졌다: {out2}"
+    );
+    assert!(
+        out2.contains("다시 띄움: klaw-queue-board.service"),
+        "살아 있는 데몬 재기동 안내가 빠졌다: {out2}"
+    );
 }

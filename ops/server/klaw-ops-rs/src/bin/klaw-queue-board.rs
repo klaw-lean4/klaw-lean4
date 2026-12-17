@@ -1896,14 +1896,10 @@ fn main() {
                     }
                 }
                 let start = Instant::now();
-                let mut last_ping = Instant::now();
+                // watchdog 신호는 주 스냅샷·게시 루프만 보낸다. 보조 Actions 스레드가 여기서
+                // 신호를 보내면 주 루프가 멈춰도 systemd 가 정상으로 오인한다(#809 리뷰).
                 while start.elapsed() < Duration::from_secs(sleep_sec) && !stop_requested() {
                     thread::sleep(Duration::from_millis(200));
-                    // 오래 기다려도(최대 300초) 루프가 살아 있다는 신호는 끊지 않는다 (#805).
-                    if last_ping.elapsed() >= Duration::from_secs(10) {
-                        watchdog_ping();
-                        last_ping = Instant::now();
-                    }
                 }
             }
         }))
