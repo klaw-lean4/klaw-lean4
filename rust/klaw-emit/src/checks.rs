@@ -236,6 +236,59 @@ impl Sym {
     }
 }
 
+/// pid 재사용·강제 종료로 남은 고아와 부딪히지 않는 유일 접미사.
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, SEQ.fetch_add(1, AOrd::Relaxed))
+}
+
+/// 대상 옆 유일한 임시 파일에 내용을 써 둔다(미리 심은 링크를 따라가지 않는다).
+fn stage_sibling(path: &Path, text: &str) -> R<PathBuf> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+        }
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", unique_suffix()));
+    let tmp = PathBuf::from(tmp);
+    let write = || -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {}", tmp.display(), e));
+    }
+    Ok(tmp)
+}
+
+/// 앞 실행이 강제 종료돼 남은 `Checks.stage-*` 고아를 치운다. 출력 디렉터리는
+/// 한 번에 한 실행만 쓰는 자리라, 시작 시점에 있는 스테이징은 전부 낡은 것이다.
+fn clean_stale_stages(klawc_dir: &Path) -> R<()> {
+    let rd = match fs::read_dir(klawc_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {}", klawc_dir.display(), e)),
+    };
+    for e in rd {
+        let e = e.map_err(|e| e.to_string())?;
+        if !e.file_name().to_str().map_or(false, |s| s.starts_with("Checks.stage-")) {
+            continue;
+        }
+        let p = e.path();
+        let md = fs::symlink_metadata(&p).map_err(|err| format!("{}: {}", p.display(), err))?;
+        let r = if md.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+        r.map_err(|err| format!("{}: {}", p.display(), err))?;
+    }
+    Ok(())
+}
+
 struct Ctx {
     checks_dir: PathBuf,
     /// 바뀐 모듈을 모아 두는 자리. 전체가 성공한 뒤에만 checks_dir 로 옮긴다.
@@ -271,18 +324,124 @@ impl Ctx {
         self.written += 1;
         Ok(())
     }
-    /// 모아 둔 모듈을 제자리로 옮기고 낡은 모듈을 정리한다.
-    fn commit_stage(&mut self) -> R<()> {
-        if self.stage_dir.exists() {
-            fs::create_dir_all(&self.checks_dir).map_err(|e| format!("{}: {}", self.checks_dir.display(), e))?;
-            for e in fs::read_dir(&self.stage_dir).map_err(|e| e.to_string())? {
-                let e = e.map_err(|e| e.to_string())?;
-                let dst = self.checks_dir.join(e.file_name());
-                fs::rename(e.path(), &dst).map_err(|err| format!("{}: {}", dst.display(), err))?;
+    /// 모아 둔 모듈·심볼·변이를 한 번에 확정한다. 확정 대상의 옛 파일과 낡은 모듈은
+    /// 먼저 유일한 백업 이름으로 옮겨 두고, 중간에 실패하면 이미 옮긴 새 파일을
+    /// 걷어 내고 백업을 되돌려 앞 실행의 조합을 그대로 남긴다. 낡은 `.lean`
+    /// 디렉터리는 종전처럼 무시한다.
+    fn commit_all(&mut self, symbols_path: &Path, symbols_text: &str) -> R<()> {
+        // 심볼은 내용이 바뀔 때만 확정 대상에 넣는다(같으면 mtime 을 건드리지 않는다).
+        let symbols_tmp = match fs::read(symbols_path) {
+            Ok(b) => {
+                let s = std::str::from_utf8(&b)
+                    .map_err(|e| format!("{}: UnicodeDecodeError: {}", symbols_path.display(), e))?;
+                if crate::universal_newlines(s) == symbols_text {
+                    None
+                } else {
+                    Some(stage_sibling(symbols_path, symbols_text)?)
+                }
             }
-            let _ = fs::remove_dir(&self.stage_dir);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(stage_sibling(symbols_path, symbols_text)?),
+            Err(e) => return Err(format!("{}: {}", symbols_path.display(), e)),
+        };
+        let result = self.commit_placements(symbols_path, symbols_tmp.as_deref());
+        if result.is_err() {
+            if let Some(t) = &symbols_tmp {
+                let _ = fs::remove_file(t);
+            }
         }
-        prune_stale_lean(&self.checks_dir, &self.keep);
+        result
+    }
+
+    fn commit_placements(&mut self, symbols_path: &Path, symbols_tmp: Option<&Path>) -> R<()> {
+        let mut placements: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if self.stage_dir.exists() {
+            let mut names: Vec<_> = fs::read_dir(&self.stage_dir)
+                .map_err(|e| format!("{}: {}", self.stage_dir.display(), e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
+            names.sort_by_key(|e| e.file_name());
+            for e in names {
+                placements.push((e.path(), self.checks_dir.join(e.file_name())));
+            }
+        }
+        if let Some(t) = symbols_tmp {
+            placements.push((t.to_path_buf(), symbols_path.to_path_buf()));
+        }
+        if let (Some(tmp), Some(dst)) = (&self.mut_tmp, &self.mut_path) {
+            placements.push((tmp.clone(), dst.clone()));
+        }
+        // 낡은 모듈은 확정과 함께 사라져야 하므로 백업 대상에 넣는다.
+        let mut stale: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&self.checks_dir) {
+            for e in rd {
+                let e = e.map_err(|e| e.to_string())?;
+                let name = e.file_name();
+                let is_lean = name.to_str().map_or(false, |s| s.ends_with(".lean"));
+                let kept = name.to_str().map_or(false, |s| self.keep.contains(s));
+                if is_lean && !kept && !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    stale.push(e.path());
+                }
+            }
+        }
+        stale.sort();
+
+        // 옮기기 전에 전부 검사한다: 대상이 디렉터리이거나 부모를 만들 수 없으면
+        // 아무것도 건드리지 않고 끝낸다.
+        for (_, dst) in &placements {
+            if let Some(parent) = dst.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+                }
+            }
+            if let Ok(md) = fs::symlink_metadata(dst) {
+                if md.is_dir() {
+                    return Err(format!("{}: 확정 대상이 디렉터리다", dst.display()));
+                }
+            }
+        }
+
+        let unique = unique_suffix();
+        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new(); // (원래 자리, 백업 자리)
+        let mut placed: Vec<PathBuf> = Vec::new();
+        let attempt = |backups: &mut Vec<(PathBuf, PathBuf)>, placed: &mut Vec<PathBuf>| -> R<()> {
+            for (i, dst) in placements.iter().map(|(_, d)| d).chain(stale.iter()).enumerate() {
+                if fs::symlink_metadata(dst).is_ok() {
+                    let mut bak = dst.as_os_str().to_owned();
+                    bak.push(format!(".bak-{}-{}", unique, i));
+                    let bak = PathBuf::from(bak);
+                    fs::rename(dst, &bak).map_err(|e| format!("{}: {}", dst.display(), e))?;
+                    backups.push((dst.clone(), bak));
+                }
+            }
+            for (src, dst) in &placements {
+                fs::rename(src, dst).map_err(|e| format!("{}: {}", dst.display(), e))?;
+                placed.push(dst.clone());
+            }
+            Ok(())
+        };
+        if let Err(e) = attempt(&mut backups, &mut placed) {
+            // 되돌리기: 새로 놓은 파일을 걷어 내고 백업을 원래 자리로 돌린다.
+            let mut rollback_errors = Vec::new();
+            for dst in &placed {
+                if let Err(re) = fs::remove_file(dst) {
+                    rollback_errors.push(format!("{}: {}", dst.display(), re));
+                }
+            }
+            for (dst, bak) in backups.iter().rev() {
+                if let Err(re) = fs::rename(bak, dst) {
+                    rollback_errors.push(format!("{}: {}", dst.display(), re));
+                }
+            }
+            return Err(if rollback_errors.is_empty() {
+                format!("확정 실패, 앞 실행 상태로 되돌렸다: {}", e)
+            } else {
+                format!("확정 실패: {}; 되돌리기 실패: {}", e, rollback_errors.join("; "))
+            });
+        }
+        for (_, bak) in &backups {
+            let _ = fs::remove_file(bak);
+        }
+        let _ = fs::remove_dir(&self.stage_dir);
         Ok(())
     }
     fn discard_stage(&mut self) {
@@ -516,13 +675,13 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
     Ok(None)
 }
 
-struct CertOk {
+struct PassedCert {
     line: usize,
     atoms: Vec<usize>,
     pair: Option<(&'static str, usize, bool)>,
 }
 
-fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &CertOk) -> R<Vec<String>> {
+fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &PassedCert) -> R<Vec<String>> {
     let (a, b) = pair(cert)?;
     let act = a.at("act")?;
     check_act(b, act)?;
@@ -680,6 +839,9 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
     let local = match t.get("local") {
         None | Some(V::Null) | Some(V::Bool(false)) => None,
         Some(v @ V::Dict(_)) if v.truthy() => Some(v),
+        // 생산자(klaw-rec)는 local 을 넣을 때 addr 등 칸을 모두 채운 객체로만 넣고,
+        // 아니면 키 자체가 없다. 빈 객체는 그 계약 밖이라 따로 알린다.
+        Some(V::Dict(_)) => return Err("ValueError: local 이 빈 객체다 (생산자는 채운 객체만 넣거나 키를 빼야 한다)".into()),
         Some(v) => return Err(format!("TypeError: local 은 객체가 아니다 ({})", v.type_name())),
     };
     if let Some(loc) = local {
@@ -777,8 +939,10 @@ fn deleg_atom(n: &V) -> R<V> {
             }
             Ok(xs[0].clone())
         }
-        // 문자열이면 첫 글자가 아니라 문구 전체가 원자다.
+        // 문자열이면 첫 글자가 아니라 문구 전체가 원자다. 빈 문자열은 위임 없음이
+        // 아니라 계약 밖이다(생산자는 빈 목록이나 키 없음으로 적는다).
         Some(V::Str(t)) if !t.is_empty() => Ok(V::Str(t.clone())),
+        Some(V::Str(_)) => Err("ValueError: deleg 이 빈 문자열이다 (위임 없음은 빈 목록이나 키 없음으로 적어야 한다)".into()),
         Some(v) => Err(format!("TypeError: deleg 은 문자열 목록이 아니다 ({})", v.type_name())),
     }
 }
@@ -959,9 +1123,12 @@ fn fine_auths(f: &V) -> R<String> {
     if let Some(v) = f.get("auth_srcs") {
         for x in v.as_list()? {
             match x.as_str() {
-                Some(t) => {
+                // 생산자(klaw-num kfine)가 내는 출처는 지역 상수 셋과 cited·basis-law 뿐이다.
+                // 모르는 이름은 오타로 보고 provenance 소실을 침묵 통과시키지 않는다.
+                Some(t) if LOCAL_CONSTS.iter().any(|(n, _, _)| *n == t) || matches!(t, "cited" | "basis-law") => {
                     srcs.insert(t.to_string());
                 }
+                Some(t) => return Err(format!("ValueError: auth_srcs 에 알 수 없는 출처가 있다: {}", t)),
                 None => return Err(format!("TypeError: auth_srcs 원소는 문자열이어야 한다 ({})", x.type_name())),
             }
         }
@@ -1059,7 +1226,7 @@ fn flush_lines(ctx: &mut Ctx, prefix: &'static str, path: &Path, lines: impl Fn(
 
 pub struct ChecksOut {
     pub mods: Vec<String>,
-    pub certs_ok: usize,
+    pub certs_passed: usize,
     pub certs_total: usize,
     /// 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수
     pub res_skipped: usize,
@@ -1079,16 +1246,15 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     };
     let p = |n: &str| input.join(format!("{}.jsonl", n));
     let checks_dir = out.join("lean").join("KLawC").join("Checks");
-    let stage_dir = out.join("lean").join("KLawC").join(format!("Checks.stage-{}", std::process::id()));
-    if stage_dir.exists() {
-        return Err(format!("{}: 스테이징 자리가 이미 있다", stage_dir.display()));
-    }
+    // 스테이징은 유일 이름이라 pid 재사용·고아와 부딪히지 않고, 남은 고아는 시작 때 치운다.
+    clean_stale_stages(&out.join("lean").join("KLawC"))?;
+    let stage_dir = out.join("lean").join("KLawC").join(format!("Checks.stage-{}", unique_suffix()));
     // 변이는 임시 파일에 쌓고 전체 성공 후에만 제자리로 옮긴다.
     // 실패한 실행이 앞 실행의 변이 기록을 지우지 않는다.
     let (mutw, mut_tmp) = match mutations {
         Some(m) => {
             let mut tmp = m.as_os_str().to_owned();
-            tmp.push(format!(".tmp-{}", std::process::id()));
+            tmp.push(format!(".tmp-{}", unique_suffix()));
             let tmp = PathBuf::from(tmp);
             let f = fs::OpenOptions::new()
                 .write(true)
@@ -1127,7 +1293,7 @@ fn emit_checks_inner(
     lap: &dyn Fn(&str),
 ) -> R<ChecksOut> {
     // 무모순 인증서 고르기 (원자 번호가 여기서 먼저 매겨진다)
-    let mut certs_ok: Vec<CertOk> = Vec::new();
+    let mut certs_passed: Vec<PassedCert> = Vec::new();
     let mut certs_total = 0usize;
     each(&p("certs"), |i, cert| {
         certs_total += 1;
@@ -1146,9 +1312,9 @@ fn emit_checks_inner(
         let atoms: Vec<usize> = set.into_iter().collect();
         if let Some((kind, x, sv)) = contra(a, b)? {
             let xa = ctx.atoms.get(x)?;
-            certs_ok.push(CertOk { line: i, atoms, pair: Some((kind, xa, sv)) });
+            certs_passed.push(PassedCert { line: i, atoms, pair: Some((kind, xa, sv)) });
         } else if atoms.len() <= ATOM_CAP {
-            certs_ok.push(CertOk { line: i, atoms, pair: None });
+            certs_passed.push(PassedCert { line: i, atoms, pair: None });
         }
         Ok(())
     })?;
@@ -1220,7 +1386,13 @@ fn emit_checks_inner(
             let ok = matches!(mk, V::Bool(true) | V::Bool(false))
                 || matches!(mk, V::Str(t) if t == "true" || t == "false");
             if !ok {
-                return Err(format!("res_pairs 행 {}: marker 값이 참/거짓이 아니다: {}", i, mk.to_py_str()));
+                // 생산자(klaw-norm)는 marker 를 문자열 "true" 로만 쓰고, 아니면 키가 없다.
+                // null 을 거짓으로 접지 않는다.
+                return Err(format!(
+                    "res_pairs 행 {}: marker 값이 참/거짓이 아니다: {} (null·빈 값은 허용하지 않는다)",
+                    i,
+                    mk.to_py_str()
+                ));
             }
         }
         let mut m = 0u8;
@@ -1253,13 +1425,13 @@ fn emit_checks_inner(
     {
         let mut ch = Chunker::new("K");
         let mut j = 0usize;
-        let ok: HashSet<usize> = certs_ok.iter().map(|c| c.line).collect();
+        let ok: HashSet<usize> = certs_passed.iter().map(|c| c.line).collect();
         each_where(&p("certs"), |i| ok.contains(&i), |i, cert| {
-            if j >= certs_ok.len() || certs_ok[j].line != i {
+            if j >= certs_passed.len() || certs_passed[j].line != i {
                 return Ok(());
             }
             let (k, _) = ch.next(ctx)?;
-            let l = r_cert(ctx, k, &cert, &certs_ok[j])?;
+            let l = r_cert(ctx, k, &cert, &certs_passed[j])?;
             ch.add(l);
             j += 1;
             Ok(())
@@ -1276,14 +1448,13 @@ fn emit_checks_inner(
         w.flush().map_err(|e| e.to_string())?;
         drop(w);
     }
-    ctx.commit_stage()?;
-    write_if_changed(&sp, &sym)?;
-    if let (Some(tmp), Some(dst)) = (ctx.mut_tmp.take(), ctx.mut_path.take()) {
-        fs::rename(&tmp, &dst).map_err(|e| format!("{}: {}", dst.display(), e))?;
-    }
+    // 모듈·심볼·변이를 한 확정으로 묶는다. 중간 실패는 앞 실행 조합으로 되돌아간다.
+    ctx.commit_all(&sp, &sym)?;
+    ctx.mut_tmp = None;
+    ctx.mut_path = None;
     Ok(ChecksOut {
         mods: std::mem::take(&mut ctx.mods),
-        certs_ok: certs_ok.len(),
+        certs_passed: certs_passed.len(),
         certs_total,
         res_skipped,
         written: ctx.written,
@@ -1542,4 +1713,79 @@ mod tests {
         assert!(r_fit(&mut ctx, 0, &fit, "F0000", 0).is_err());
     }
 
+    #[test]
+    fn review_793_commit_rolls_back_and_empty_boundaries_are_explicit() {
+        let pj = |s: &str| crate::pyval::parse_json(s).unwrap();
+        // 알 수 없는 auth_srcs 출처는 거부, 생산자 출처(cited·basis-law)는 리터럴 유지.
+        assert!(fine_auths(&pj(r#"{"cap":10,"auths":[10],"auth_srcs":["local-ordinace"]}"#)).is_err());
+        assert_eq!(fine_auths(&pj(r#"{"cap":10,"auths":[10],"auth_srcs":["cited","basis-law"]}"#)).unwrap(), "[10]");
+        // 빈 값 경계 메시지가 실제 사유를 말한다.
+        assert!(deleg_atom(&pj(r#"{"deleg":""}"#)).unwrap_err().contains("빈 문자열"));
+        let mut ctx = Ctx {
+            checks_dir: PathBuf::new(),
+            stage_dir: PathBuf::new(),
+            atoms: Sym::default(),
+            acts: Sym::default(),
+            fit: fit_rx(),
+            mutw: None,
+            mut_tmp: None,
+            mut_path: None,
+            mods: Vec::new(),
+            keep: HashSet::new(),
+            written: 0,
+            unchanged: 0,
+        };
+        let typing = pj(r#"{"level":5,"mod":"OBL","law_name":"조례","art":1000,"text":"T","local":{}}"#);
+        assert!(r_typing(&mut ctx, 0, &typing, "T0000", 0).unwrap_err().contains("빈 객체"));
+
+        // 확정 중간 실패(변이 임시 파일 없음)는 모듈·심볼·낡은 모듈까지 앞 상태로 되돌린다.
+        let dir = std::env::temp_dir().join(format!("klaw_emit_793_commit_{}", unique_suffix()));
+        let checks_dir = dir.join("Checks");
+        let stage_dir = dir.join("stage");
+        fs::create_dir_all(&checks_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(checks_dir.join("A0000.lean"), "old-a\n").unwrap();
+        fs::write(checks_dir.join("Z9999.lean"), "stale\n").unwrap();
+        fs::write(stage_dir.join("A0000.lean"), "new-a\n").unwrap();
+        fs::write(stage_dir.join("B0000.lean"), "new-b\n").unwrap();
+        let symbols = dir.join("check_symbols.json");
+        fs::write(&symbols, "old-symbols").unwrap();
+        let mutations = dir.join("mutations.jsonl");
+        fs::write(&mutations, "old-mut\n").unwrap();
+        let mut ctx = Ctx {
+            checks_dir: checks_dir.clone(),
+            stage_dir: stage_dir.clone(),
+            atoms: Sym::default(),
+            acts: Sym::default(),
+            fit: fit_rx(),
+            mutw: None,
+            mut_tmp: Some(dir.join("없는-변이-임시")),
+            mut_path: Some(mutations.clone()),
+            mods: Vec::new(),
+            keep: ["A0000.lean".to_string(), "B0000.lean".to_string()].into_iter().collect(),
+            written: 0,
+            unchanged: 0,
+        };
+        assert!(ctx.commit_all(&symbols, "new-symbols").is_err());
+        assert_eq!(fs::read_to_string(checks_dir.join("A0000.lean")).unwrap(), "old-a\n");
+        assert_eq!(fs::read_to_string(checks_dir.join("Z9999.lean")).unwrap(), "stale\n");
+        assert!(!checks_dir.join("B0000.lean").exists());
+        assert_eq!(fs::read_to_string(&symbols).unwrap(), "old-symbols");
+        assert_eq!(fs::read_to_string(&mutations).unwrap(), "old-mut\n");
+
+        // 성공 확정은 낡은 모듈을 지우고 백업을 남기지 않는다.
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("A0000.lean"), "new-a\n").unwrap();
+        fs::write(stage_dir.join("B0000.lean"), "new-b\n").unwrap();
+        let mut_tmp = dir.join("mutations.tmp");
+        fs::write(&mut_tmp, "new-mut\n").unwrap();
+        ctx.mut_tmp = Some(mut_tmp);
+        ctx.commit_all(&symbols, "new-symbols").unwrap();
+        assert_eq!(fs::read_to_string(checks_dir.join("A0000.lean")).unwrap(), "new-a\n");
+        assert!(!checks_dir.join("Z9999.lean").exists());
+        assert_eq!(fs::read_to_string(&symbols).unwrap(), "new-symbols");
+        assert_eq!(fs::read_to_string(&mutations).unwrap(), "new-mut\n");
+        assert!(fs::read_dir(&checks_dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".bak-")));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

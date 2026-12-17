@@ -73,15 +73,15 @@ fn main_checks(mut args: impl Iterator<Item = String>) {
             println!(
                 "{{\"mods\": {}, \"certs_ok\": {}, \"certs_skipped\": {}, \"res_skipped\": {}}}",
                 klaw_emit::mods_json(&st.mods),
-                st.certs_ok,
-                st.certs_total - st.certs_ok,
+                st.certs_passed,
+                st.certs_total - st.certs_passed,
                 st.res_skipped
             );
             eprintln!(
                 "[7 check] 검사 Lean 모듈 {}개, 무모순 인증서 {}개 (건너뜀 {}), 해소 쌍 건너뜀 {}, 쓴 파일 {}, 그대로 둔 파일 {}",
                 st.mods.len(),
-                st.certs_ok,
-                st.certs_total - st.certs_ok,
+                st.certs_passed,
+                st.certs_total - st.certs_passed,
                 st.res_skipped,
                 st.written,
                 st.unchanged

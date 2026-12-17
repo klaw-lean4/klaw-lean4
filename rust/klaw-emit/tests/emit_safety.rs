@@ -320,3 +320,20 @@ fn issue_747_shards_and_cli_reject_injection_duplicates_and_huge_jobs() {
         .output().unwrap();
     assert_eq!(huge.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&huge.stderr));
 }
+
+#[test]
+fn review_793_orphan_stage_is_cleaned_and_marker_null_is_rejected() {
+    let tmp = TmpDir::new("orphan-stage");
+    let mutations = tmp.path().join("mutations.jsonl");
+    // 강제 종료로 남은 스테이징 고아는 다음 실행을 막지 않고 치워진다.
+    let orphan = tmp.path().join("out/lean/KLawC/Checks.stage-999999");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("A0000.lean"), "고아\n").unwrap();
+    let ok = run_checks(&tmp, "", &mutations);
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert!(!orphan.exists(), "스테이징 고아가 남으면 안 된다");
+    // marker: null 은 거짓으로 접지 않고 오류다.
+    let bad = run_checks(&tmp, "{\"marker\":null}\n", &mutations);
+    assert_eq!(bad.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&bad.stderr));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("marker"), "{}", String::from_utf8_lossy(&bad.stderr));
+}
