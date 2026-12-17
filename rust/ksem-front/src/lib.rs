@@ -27,9 +27,24 @@ pub fn handle(line: &str) -> String {
         Ok(v) => v,
         Err(e) => return format!("{{\"err\": {}}}", serde_json::to_string(&e.to_string()).unwrap()),
     };
-    let op = req.get("op").and_then(|x| x.as_str()).unwrap_or("text");
-    let text = req.get("text").and_then(|x| x.as_str()).unwrap_or("");
-    let article = req.get("article").and_then(|x| x.as_bool()).unwrap_or(false);
+    let Some(obj) = req.as_object() else {
+        return "{\"err\": \"request must be a JSON object\"}".to_string();
+    };
+    let op = match obj.get("op") {
+        None | Some(serde_json::Value::Null) => "text",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return "{\"err\": \"op must be a string\"}".to_string(),
+    };
+    let text = match obj.get("text") {
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        None => return "{\"err\": \"missing required field: text\"}".to_string(),
+        Some(_) => return "{\"err\": \"text must be a string\"}".to_string(),
+    };
+    let article = match obj.get("article") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return "{\"err\": \"article must be a boolean\"}".to_string(),
+    };
     let v = match op {
         "text" => dict! {"out" => V::List(analyze_text(text, article))},
         "item" => {
@@ -48,4 +63,29 @@ pub fn handle(line: &str) -> String {
     let mut s = String::new();
     v.dumps(&mut s);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle;
+
+    #[test]
+    fn malformed_front_requests_return_err_instead_of_empty_analysis() {
+        for bad in [
+            "123",
+            "[]",
+            "null",
+            r#"{"op":"text"}"#,
+            r#"{"op":123,"text":"가"}"#,
+            r#"{"op":"text","text":42}"#,
+            r#"{"op":"text","text":"가","article":"yes"}"#,
+        ] {
+            let out: serde_json::Value = serde_json::from_str(&handle(bad)).unwrap();
+            assert!(out.get("err").is_some(), "expected err for {bad}, got {out}");
+        }
+        // 기존 호출 형식(op/article 생략, text 문자열)은 계속 허용
+        let ok: serde_json::Value = serde_json::from_str(&handle(r#"{"id":1,"text":"이 법은 목적을 정한다."}"#)).unwrap();
+        assert!(ok.get("err").is_none(), "unexpected err: {ok}");
+        assert!(ok.get("out").is_some(), "expected out: {ok}");
+    }
 }

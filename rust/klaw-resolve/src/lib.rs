@@ -149,6 +149,7 @@ pub struct Ctx {
     byname_all: HashMap<String, Vec<(String, String)>>,
     raw_entries: Vec<(String, String, String, bool)>,
     non_ctx_names: HashSet<String>,
+    non_ctx_ids: HashSet<String>,
 }
 
 impl Ctx {
@@ -162,16 +163,28 @@ impl Ctx {
         }
         self.raw_entries.push((n, l.id.clone(), l.org.clone(), l.context));
         let mut codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
-        if let Some(existing) = self.live_labels.get_mut(&l.id) {
-            existing.extend(codes);
-            existing.sort_unstable();
-            existing.dedup();
-            existing.shrink_to_fit();
-        } else {
-            codes.sort_unstable();
-            codes.dedup();
-            codes.shrink_to_fit();
-            self.live_labels.insert(l.id.clone(), codes);
+        codes.sort_unstable();
+        codes.dedup();
+        codes.shrink_to_fit();
+        if !l.context {
+            if self.non_ctx_ids.insert(l.id.clone()) {
+                // 문맥 사본이 먼저 들어온 뒤 비문맥 본본이 오면 live_labels 를 본본으로 교체한다 (#634).
+                self.live_labels.insert(l.id.clone(), codes);
+            } else if let Some(existing) = self.live_labels.get_mut(&l.id) {
+                existing.extend(codes);
+                existing.sort_unstable();
+                existing.dedup();
+                existing.shrink_to_fit();
+            }
+        } else if !self.non_ctx_ids.contains(&l.id) {
+            if let Some(existing) = self.live_labels.get_mut(&l.id) {
+                existing.extend(codes);
+                existing.sort_unstable();
+                existing.dedup();
+                existing.shrink_to_fit();
+            } else {
+                self.live_labels.insert(l.id.clone(), codes);
+            }
         }
     }
 
@@ -188,8 +201,8 @@ impl Ctx {
         self.dup_names.clear();
         let mut seen: HashMap<String, u32> = HashMap::new();
         for (n, id, org, is_ctx) in &self.raw_entries {
-            // 동일 (법령명, 기관)에 비문맥 대상 문서가 이미 있으면 문맥의 구 현행본은 그림자이므로 제외한다 (#496).
-            if *is_ctx && non_ctx_name_orgs.contains(&(n.clone(), org.clone())) {
+            // 동일 (법령명, 기관) 또는 동일 id 에 비문맥 본본이 이미 있으면 문맥 사본은 그림자이므로 제외한다 (#496, #634).
+            if *is_ctx && (self.non_ctx_ids.contains(id) || non_ctx_name_orgs.contains(&(n.clone(), org.clone()))) {
                 continue;
             }
             let c = seen.entry(n.clone()).or_insert(0);

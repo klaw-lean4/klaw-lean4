@@ -267,6 +267,20 @@ pub struct LawIn {
 #[derive(Deserialize)]
 pub struct Wrapped {
     pub law: Option<LawIn>,
+    #[serde(default)]
+    pub err: Option<Value>,
+}
+
+impl Wrapped {
+    /// wrapped 줄에 비어 있지 않은 `err` 가 실려 있으면 오류 메시지를 돌려준다 (#634).
+    pub fn err_message(&self) -> Option<String> {
+        match self.err.as_ref() {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(v) => Some(v.to_string()),
+        }
+    }
 }
 
 // ------------------------------------------------------------ 압축한 법령
@@ -694,10 +708,31 @@ fn p_last_day(p: (i64, i64, i64), n: i64, unit: &str, zero_hour: bool) -> (i64, 
 fn d8_tuple(date: &str) -> Option<(i64, i64, i64)> {
     let d = digits_only(date);
     if d.len() == 8 {
-        Some((d[0..4].parse().ok()?, d[4..6].parse().ok()?, d[6..8].parse().ok()?))
-    } else {
-        None
+        let y: i64 = d[0..4].parse().ok()?;
+        let m: i64 = d[4..6].parse().ok()?;
+        let day: i64 = d[6..8].parse().ok()?;
+        if (1..=12).contains(&m) && (1..=p_days_in(y, m)).contains(&day) {
+            return Some((y, m, day));
+        }
     }
+    None
+}
+
+/// CLI `--date` 기준일 검증 (#634): 빈 문자열은 기준일 없음으로 허용하고,
+/// 값이 주어지면 8자리 유효 달력 날짜(`YYYYMMDD`)만 통과시킨다.
+pub fn parse_basis_date(raw: &str) -> R<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '/' | ' ')) {
+        return Err(format!("유효하지 않은 기준일(--date): '{raw}'"));
+    }
+    let d = digits_only(trimmed);
+    if d.len() != 8 || d8_tuple(&d).is_none() {
+        return Err(format!("유효하지 않은 기준일(--date): '{raw}' (YYYYMMDD 유효 달력 날짜 필요)"));
+    }
+    Ok(d)
 }
 
 fn ymd_from_val(v: &Value) -> R<(i64, i64, i64)> {
@@ -783,6 +818,9 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
     if let (Some(v), Some(b)) = (c.get("valid").filter(|v| v.is_object()), basis) {
         let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("");
         let n = v.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+        if n <= 0 || n > 10_000 {
+            return Ok(out);
+        }
         let unit = v.get("unit").and_then(|x| x.as_str()).unwrap_or("days");
         let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
         let start = if from == "시행" { eff } else { prom };
@@ -957,17 +995,28 @@ pub fn jun_nodes(r: &Obj) -> R<(Node, Node)> {
 
 impl Checker {
     pub fn new(laws: Vec<Law>, date: String) -> Checker {
-        let mut byid = HashMap::new();
+        // 동일 ID 중복 법령을 정규화(비문맥 우선, 같은 성격이면 후행 유지)해 이중 계수와 중복 결함을 막는다 (#634).
+        let mut deduped: Vec<Law> = Vec::with_capacity(laws.len());
+        let mut byid: HashMap<String, usize> = HashMap::with_capacity(laws.len());
+        for l in laws {
+            if let Some(&idx) = byid.get(&l.id) {
+                if !l.context || deduped[idx].context {
+                    deduped[idx] = l;
+                }
+            } else {
+                byid.insert(l.id.clone(), deduped.len());
+                deduped.push(l);
+            }
+        }
         let mut byname: HashMap<String, usize> = HashMap::new();
-        for (i, l) in laws.iter().enumerate() {
-            byid.insert(l.id.clone(), i);
+        for (i, l) in deduped.iter().enumerate() {
             let k = norm(&l.name);
-            let keep_existing = byname.get(&k).is_some_and(|&prev| !laws[prev].context && l.context);
+            let keep_existing = byname.get(&k).is_some_and(|&prev| !deduped[prev].context && l.context);
             if !keep_existing {
                 byname.insert(k, i);
             }
         }
-        Checker { laws, byid, byname, date }
+        Checker { laws: deduped, byid, byname, date }
     }
 
     /// `idx[id]` (= byid 가 가리키는 법령의 조 표)
@@ -2639,5 +2688,58 @@ mod tests {
         assert!(msgs.iter().any(|m| m.contains("제2조 제1항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제2조 제2항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제7조")), "{msgs:?}");
+    }
+
+    #[test]
+    fn check_basis_date_wrapped_err_and_duplicate_law_dedup() {
+        // 1) 기준일 유효 달력 검증
+        assert_eq!(parse_basis_date("").unwrap(), "");
+        assert_eq!(parse_basis_date("20260228").unwrap(), "20260228");
+        assert_eq!(parse_basis_date("2024-02-29").unwrap(), "20240229");
+        assert!(parse_basis_date("20260230").is_err());
+        assert!(parse_basis_date("20261301").is_err());
+        assert!(parse_basis_date("2026").is_err());
+        assert!(parse_basis_date("not-a-date").is_err());
+        assert!(d8_tuple("20260230").is_none());
+        assert!(d8_tuple("20260228").is_some());
+
+        // 2) wrapped err 무시 금지
+        let w_ok: Wrapped = serde_json::from_str(r#"{"law":null,"err":null}"#).unwrap();
+        assert!(w_ok.err_message().is_none());
+        let w_err: Wrapped = serde_json::from_str(r#"{"law":null,"err":"XML parse error"}"#).unwrap();
+        assert_eq!(w_err.err_message().as_deref(), Some("XML parse error"));
+
+        // 3) 동일 ID 중복 법령 이중 계수·중복 결함 방지(비문맥 우선)
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(1000),
+            vec![
+                Art { deleted: false, aeff: String::new(), paras: vec![], amend: String::new(), body: String::new(), note_detc_cases: vec![] },
+                Art { deleted: false, aeff: String::new(), paras: vec![], amend: String::new(), body: String::new(), note_detc_cases: vec![] },
+            ],
+        );
+        let mk = |ctx: bool, a: IndexMap<Code, Vec<Art>>| Law {
+            id: "DUP1".into(),
+            name: "중복시험법".into(),
+            context: ctx,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts: a,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+        };
+        let ck = Checker::new(vec![mk(true, IndexMap::new()), mk(false, arts), mk(true, IndexMap::new())], "20260101".into());
+        assert_eq!(ck.laws.len(), 1);
+        assert!(!ck.laws[0].context);
+        assert_eq!(ck.duplicate_faults().unwrap().len(), 1);
     }
 }
