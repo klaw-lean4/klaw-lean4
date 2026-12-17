@@ -1,14 +1,16 @@
 //! 결과 업로드 · 내용 해시 저장소(CAS) · 워커 로컬 버퍼 (#277).
 
+use crate::paths::{posix_rel, prepare_target};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ARCHIVE_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
@@ -30,71 +32,173 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
-fn collect_files_sorted(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectedKind {
+    File,
+    Dir,
+}
+
+/// 결과 트리를 결정적 순서(파일 먼저, 디렉터리 뒤)로 모은다.
+///
+/// 심볼릭 링크는 따라가지 않고 거부한다. 따라가면 순환(`loop -> .`)이 같은 파일의 유령 복사본으로
+/// 전개되고, 결과 디렉터리 밖 파일이 결과물처럼 실린다 (#711). 기타 특수 파일도 거부한다.
+/// 빈 디렉터리는 [`CollectedKind::Dir`] 항목으로 모아 tar에 남긴다 (#711).
+fn collect_entries(
+    cur: &Path,
+    out: &mut Vec<(PathBuf, CollectedKind)>,
+) -> Result<(), String> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for entry in fs::read_dir(cur)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() {
+    for e in fs::read_dir(cur).map_err(|e| format!("read directory {}: {e}", cur.display()))? {
+        let e = e.map_err(|e| format!("read directory {}: {e}", cur.display()))?;
+        let p = e.path();
+        let md = fs::symlink_metadata(&p).map_err(|e| format!("stat {}: {e}", p.display()))?;
+        let ft = md.file_type();
+        if ft.is_symlink() {
+            return Err(format!("symbolic link not allowed in result directory: {}", p.display()));
+        }
+        if ft.is_dir() {
             dirs.push(p);
-        } else if p.is_file() {
+        } else if ft.is_file() {
             files.push(p);
+        } else {
+            return Err(format!(
+                "unsupported file type in result directory: {} ({ft:?})",
+                p.display()
+            ));
         }
     }
     dirs.sort();
     files.sort();
-    out.extend(files);
+    out.extend(files.into_iter().map(|p| (p, CollectedKind::File)));
     for d in dirs {
-        collect_files_sorted(root, &d, out)?;
+        let before = out.len();
+        collect_entries(&d, out)?;
+        if out.len() == before {
+            out.push((d, CollectedKind::Dir));
+        }
     }
     Ok(())
 }
 
 /// 디렉터리 내용을 결정적 tar.gz 바이트와 sha256 해시로 묶는다.
 pub fn pack_result_dir(src_dir: &Path) -> Result<(Vec<u8>, String), String> {
-    let mut files = Vec::new();
-    collect_files_sorted(src_dir, src_dir, &mut files).map_err(|e| e.to_string())?;
-    files.sort();
+    pack_result_dir_with_limits(
+        src_dir,
+        MAX_ARCHIVE_ENTRY_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+/// [`verify_archive_bytes_with_limits`]와 같은 상한으로 묶는다. 묶는 쪽이 푸는 쪽보다 느슨하면
+/// 자기 아카이브가 검증에서 거부되어 워커가 결과를 영원히 올리지 못한다 (#711).
+/// 실행 비트(`& 0o777`)와 빈 디렉터리도 tar 항목으로 남긴다 (#711).
+pub fn pack_result_dir_with_limits(
+    src_dir: &Path,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+) -> Result<(Vec<u8>, String), String> {
+    let mut items = Vec::new();
+    collect_entries(src_dir, &mut items)?;
+    if items.len() > max_entries {
+        return Err(format!(
+            "result directory entry count exceeds limit: {} > {max_entries}",
+            items.len()
+        ));
+    }
+    // 내용을 읽기 전에 크기 상한을 먼저 본다.
+    let mut total = 0u64;
+    let mut sizes = Vec::with_capacity(items.len());
+    for (p, kind) in &items {
+        let md = fs::symlink_metadata(p).map_err(|e| format!("stat {}: {e}", p.display()))?;
+        let size = if *kind == CollectedKind::File { md.len() } else { 0 };
+        if size > max_entry_bytes {
+            return Err(format!(
+                "result file exceeds size limit: {} > {max_entry_bytes} ({})",
+                size,
+                p.display()
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > max_total_bytes {
+            return Err(format!("result directory exceeds size limit: > {max_total_bytes}"));
+        }
+        sizes.push((size, md.permissions().mode() & 0o777));
+    }
 
     let mut raw = Vec::new();
     {
         let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, Compression::default());
         let mut tar = tar::Builder::new(gz);
-        for p in files {
-            let rel = p.strip_prefix(src_dir).map_err(|e| e.to_string())?;
-            let rel_posix = rel.to_string_lossy().replace('\\', "/");
-            let data = fs::read(&p).map_err(|e| e.to_string())?;
+        for ((p, kind), (_size, mode)) in items.iter().zip(sizes) {
+            let rel = posix_rel(p.strip_prefix(src_dir).map_err(|e| e.to_string())?)?;
             let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
             header.set_mtime(0);
             header.set_uid(0);
             header.set_gid(0);
-            header.set_mode(0o644);
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_cksum();
-            tar.append_data(&mut header, &rel_posix, Cursor::new(data)).map_err(|e| e.to_string())?;
+            match kind {
+                CollectedKind::Dir => {
+                    header.set_size(0);
+                    header.set_mode(0o755);
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_cksum();
+                    tar.append_data(&mut header, format!("{rel}/"), io::empty())
+                        .map_err(|e| e.to_string())?;
+                }
+                CollectedKind::File => {
+                    let data = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+                    header.set_size(data.len() as u64);
+                    header.set_mode(if mode == 0 { 0o644 } else { mode });
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_cksum();
+                    tar.append_data(&mut header, &rel, Cursor::new(data)).map_err(|e| e.to_string())?;
+                }
+            }
         }
         let gz = tar.into_inner().map_err(|e| e.to_string())?;
         gz.finish().map_err(|e| e.to_string())?;
+    }
+    if raw.len() as u64 > MAX_ARCHIVE_COMPRESSED_BYTES {
+        return Err(format!(
+            "compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}",
+            raw.len()
+        ));
     }
     let sha = sha256_hex(&raw);
     Ok((raw, sha))
 }
 
-fn is_safe_archive_path(p: &Path) -> bool {
-    if p.as_os_str().is_empty() || p.is_absolute() {
-        return false;
-    }
-    let mut has_normal = false;
-    for c in p.components() {
-        match c {
-            Component::Normal(_) => has_normal = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+/// 아카이브 항목 경로를 매니페스트와 같은 POSIX 키로 정규화한다. 절대 경로·상위 이동·
+/// 비UTF-8·역슬래시 이름은 거부한다. 정규화하지 않으면 `a.txt`와 `./a.txt`, `a/`와 `a`가
+/// 서로 다른 항목으로 통과해 풀 때 조용히 덮어쓴다 (#711).
+fn archive_key(p: &Path) -> Option<String> {
+    posix_rel(p).ok()
+}
+
+/// 이미 지나간 항목과 겹치는지 본다 (#711).
+///
+/// - 조상이 파일 항목이면 그 아래에 쓸 수 없다(예: 파일 `a` 뒤의 `a/b`).
+/// - 파일 항목이 이미 지나간 자식이 있으면 그 자리를 덮을 수 없다(예: `a/b` 뒤의 파일 `a`).
+fn path_conflict(key: &str, is_dir: bool, files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> Option<String> {
+    let mut prefix = String::new();
+    for part in key.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if prefix != key && files.contains(&prefix) {
+            return Some(format!("file/directory conflict at {prefix}"));
         }
     }
-    has_normal
+    if !is_dir {
+        let child_prefix = format!("{key}/");
+        if dirs.range(child_prefix.clone()..).next().is_some_and(|k| k.starts_with(&child_prefix)) {
+            return Some(format!("file/directory conflict at {key}"));
+        }
+    }
+    None
 }
 
 /// tar 헤더·PAX 확장·EOF 뒤 잉여 스트림까지 포함해 gzip 해제 총량을 제한하는 리더.
@@ -152,6 +256,10 @@ pub fn verify_archive_bytes(data: &[u8], expected_sha256: &str) -> (bool, String
     )
 }
 
+/// 바이트의 sha256과 함께 tar.gz 압축 무결성·경로 안전성·항목 중복/충돌·풀린 크기 상한을 본다.
+///
+/// 풀 때 실패할 수 있는 아카이브는 검증 단계에서 거부한다. 그래야 검증을 통과한 결과만
+/// 저장소에 들어가고, 풀기 실패가 뒤늦게 부분 결과로 남지 않는다 (#711).
 pub fn verify_archive_bytes_with_limits(
     data: &[u8],
     expected_sha256: &str,
@@ -175,6 +283,9 @@ pub fn verify_archive_bytes_with_limits(
     let mut entry_count = 0usize;
     let mut total_unpacked = 0u64;
     let mut chunk = [0u8; 65536];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
     {
         let entries = match ar.entries() {
             Ok(e) => e,
@@ -198,8 +309,20 @@ pub fn verify_archive_bytes_with_limits(
                     Ok(p) => p.into_owned(),
                     Err(e) => return (false, format!("corrupt archive: {e}")),
                 };
-                if !is_safe_archive_path(&path) {
+                let Some(key) = archive_key(&path) else {
                     return (false, format!("unsafe archive member: {}", path.display()));
+                };
+                if !seen.insert(key.clone()) {
+                    return (false, format!("duplicate archive member: {key}"));
+                }
+                let is_dir = et == tar::EntryType::Directory;
+                if let Some(reason) = path_conflict(&key, is_dir, &files, &dirs) {
+                    return (false, reason);
+                }
+                if is_dir {
+                    dirs.insert(key);
+                } else {
+                    files.insert(key);
                 }
             }
             let declared = match entry.header().size() {
@@ -252,6 +375,13 @@ pub fn unpack_result_bytes(data: &[u8], dst_dir: &Path) -> Result<(), String> {
     )
 }
 
+/// 아카이브를 대상 디렉터리에 푼다.
+///
+/// - 항목 경로는 매니페스트와 같은 POSIX 키로 정규화해 중복·파일/디렉터리 충돌을 거부한다 (#711).
+/// - 대상에 이미 있는 심볼릭 링크를 따라 쓰지 않는다. 성분마다 링크가 아닌 디렉터리인지 확인하고,
+///   파일은 `O_NOFOLLOW`로 연다 (#711).
+/// - 실행 비트를 포함한 권한 비트를 적용한다 (#711).
+/// - 도중에 실패하면 이번 호출이 쓴 파일과 만든 디렉터리를 되돌린다 (#711).
 pub fn unpack_result_bytes_with_limits(
     data: &[u8],
     dst_dir: &Path,
@@ -263,12 +393,39 @@ pub fn unpack_result_bytes_with_limits(
         return Err(format!("compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}", data.len()));
     }
     fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let res = extract_into(data, dst_dir, max_entry_bytes, max_total_bytes, max_entries, &mut written, &mut created);
+    if let Err(e) = res {
+        for p in written.iter().rev() {
+            let _ = fs::remove_file(p);
+        }
+        for p in created.iter().rev() {
+            let _ = fs::remove_dir(p);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn extract_into(
+    data: &[u8],
+    dst_dir: &Path,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+    written: &mut Vec<PathBuf>,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let stream_cap = max_total_bytes.saturating_add(TAR_FRAMING_ALLOWANCE);
     let gz = CappedReader::new(GzDecoder::new(Cursor::new(data)), stream_cap);
     let mut ar = tar::Archive::new(gz);
     let mut entry_count = 0usize;
     let mut total_unpacked = 0u64;
     let mut chunk = [0u8; 65536];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
     {
         for entry in ar.entries().map_err(|e| e.to_string())? {
             let mut entry = entry.map_err(|e| e.to_string())?;
@@ -303,45 +460,58 @@ pub fn unpack_result_bytes_with_limits(
                 continue;
             }
             let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-            if !is_safe_archive_path(&rel) {
+            let Some(key) = archive_key(&rel) else {
                 return Err(format!("unsafe archive member: {}", rel.display()));
+            };
+            let is_dir = et == tar::EntryType::Directory;
+            if !seen.insert(key.clone()) {
+                return Err(format!("duplicate archive member: {key}"));
             }
-            if et == tar::EntryType::Directory {
-                fs::create_dir_all(dst_dir.join(&rel)).map_err(|e| e.to_string())?;
+            if let Some(reason) = path_conflict(&key, is_dir, &files, &dirs) {
+                return Err(reason);
+            }
+            if is_dir {
+                dirs.insert(key.clone());
+                let dir = prepare_target(dst_dir, &key, true, false, created)?;
+                let mode = entry.header().mode().unwrap_or(0) & 0o777;
+                if mode != 0 {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("set mode on {}: {e}", dir.display()))?;
+                }
                 continue;
             }
-            if et.is_file() {
-                let target = dst_dir.join(&rel);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            files.insert(key.clone());
+            let target = prepare_target(dst_dir, &key, false, false, created)?;
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .map_err(|e| format!("create {}: {e}", target.display()))?;
+            written.push(target.clone());
+            let mut entry_read = 0u64;
+            loop {
+                let n = match entry.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => return Err(e.to_string()),
+                };
+                entry_read = entry_read.saturating_add(n as u64);
+                total_unpacked = total_unpacked.saturating_add(n as u64);
+                if entry_read > max_entry_bytes {
+                    return Err(format!("archive entry exceeds size limit: > {max_entry_bytes}"));
                 }
-                let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
-                let mut entry_read = 0u64;
-                loop {
-                    let n = match entry.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(e) => {
-                            let _ = fs::remove_file(&target);
-                            return Err(e.to_string());
-                        }
-                    };
-                    entry_read = entry_read.saturating_add(n as u64);
-                    total_unpacked = total_unpacked.saturating_add(n as u64);
-                    if entry_read > max_entry_bytes {
-                        let _ = fs::remove_file(&target);
-                        return Err(format!("archive entry exceeds size limit: > {max_entry_bytes}"));
-                    }
-                    if total_unpacked > max_total_bytes {
-                        let _ = fs::remove_file(&target);
-                        return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
-                    }
-                    if let Err(e) = out.write_all(&chunk[..n]) {
-                        let _ = fs::remove_file(&target);
-                        return Err(e.to_string());
-                    }
+                if total_unpacked > max_total_bytes {
+                    return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
                 }
+                out.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
             }
+            drop(out);
+            let mode = entry.header().mode().unwrap_or(0) & 0o777;
+            let mode = if mode == 0 { 0o644 } else { mode };
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("set mode on {}: {e}", target.display()))?;
         }
     }
     let mut gz = ar.into_inner();
