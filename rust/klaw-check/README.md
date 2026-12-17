@@ -77,7 +77,8 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   빈 `--snapshot`, 달력 날짜가 아닌 `--snapshot`/`--date` 는 거부합니다. 모든 입력 줄에서 같은 객체의 중복 키를 거부합니다.
 - **인자**: 같은 옵션을 두 번 주거나 `--laws-wrapped` 와 `--laws-plain` 을 함께 주면 거부하고, 옵션 값이 `--` 로 시작하면 값이
   없는 것으로 봅니다(다음 옵션을 먹지 않음). `--jobs` 는 1 이상 1024 이하만 받고, 비UTF-8 인자는 패닉이 아니라 오류(종료 코드 2)입니다.
-- **타입**: 참거짓 칸(`context`·`deleted`·`annex_unsure`·`old_version`)은 참거짓만, 번호 칸은 0 이상 정수만 받습니다. `src` 는 문자열,
+- **타입**: 참거짓 칸(`context`·`deleted`·`annex_unsure`·`old_version`·`same_law`·`bare`·`explicit`·`proviso`)은 참거짓만,
+  번호 칸(`src_art`·`dst_art`·`art`·`para`·`item` 등)은 0 이상 정수만 받습니다(외부 인용 `dst: null` 포함). `src` 및 별표·위임의 `to` 는 문자열,
   법령 `articles` 는 필수입니다. `addendum_date` 목록이나 큰 음수 번호처럼 옮기지 못하는 값은 패닉(101) 대신 명시 오류(2)입니다.
 
 메모리: 법령은 한 줄씩 읽어 검사에 쓰는 뼈대(조·항·호·목 번호, 삭제 표시, 시행일, 별표 번호, 부칙에서 뽑은 조 번호)만

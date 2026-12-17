@@ -1008,7 +1008,12 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         }
         signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
     };
-    let doc = l.doc.as_str().map(|s| s.to_string());
+    let doc = match &l.doc {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        other => return Err(format!("doc 가 문자열이 아니다: {other}")),
+    };
     let doc_date = digits_only(text_of(&l.doc_date)?);
     let reg_date = digits_only(text_of(&l.reg_date)?);
     let eff_digits = digits_only(text_of(&l.effective)?);
@@ -1177,12 +1182,19 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
     if let Some(form) = c.get("form").and_then(|v| v.as_str()) {
         let (exp, how) = if form == "elapsed" {
             let n = c.get("n").and_then(|v| v.as_i64()).ok_or("eff_clause.n")?;
+            if !(0..=100_000).contains(&n) {
+                return Err(format!("eff_clause.n 범위 밖: {n}"));
+            }
             let unit = c.get("unit").and_then(|v| v.as_str()).ok_or("eff_clause.unit")?;
             (p_elapsed_day(prom, n, unit), "elapsed")
         } else if form == "date" {
             (ymd_from_val(c.get("date").ok_or("eff_clause.date")?)?, "date")
         } else {
             (prom, "prom")
+        };
+        let proviso = match c.get("proviso") {
+            None => false,
+            Some(v) => flag(v, "eff_clause.proviso")?,
         };
         if exp != eff {
             let txt = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -1205,7 +1217,7 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
                 ("prom", ymd_val(prom)),
                 ("eff", ymd_val(eff)),
                 ("expect", ymd_val(exp)),
-                ("proviso", Value::from(c.get("proviso").and_then(|v| v.as_bool()).unwrap_or(false))),
+                ("proviso", Value::from(proviso)),
                 ("quote", s(txt)),
                 ("msg", s("")),
                 ("meta_is_prom", Value::from(eff == prom)),
@@ -1267,8 +1279,15 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
 
 fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) -> R<Vec<Obj>> {
     let mut out = Vec::new();
+    let eobj = exp
+        .as_object()
+        .ok_or_else(|| format!("expiry 가 객체가 아니다: {exp}"))?;
+    let targets = match eobj.get("targets") {
+        None | Some(Value::Null) => return Ok(out),
+        Some(Value::Array(a)) => a,
+        Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
+    };
     let Some(basis) = d8_tuple(date) else { return Ok(out) };
-    let Some(targets) = exp.get("targets").and_then(|v| v.as_array()) else { return Ok(out) };
     for t in targets {
         let Some(tobj) = t.as_object() else { continue };
         let expires = ymd_from_val(tobj.get("expires").ok_or("expiry.expires")?)?;
@@ -1388,6 +1407,19 @@ fn opt_code(o: &Obj, k: &str) -> R<Option<Code>> {
     match o.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => Code::from_value(v).map(Some),
+    }
+}
+fn opt_flag(o: &Obj, k: &str) -> R<bool> {
+    match o.get(k) {
+        None => Ok(false),
+        Some(v) => flag(v, k),
+    }
+}
+fn opt_str<'a>(o: &'a Obj, k: &str) -> R<Option<&'a str>> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(format!("{k} 가 문자열이 아니다: {other}")),
     }
 }
 
@@ -1526,13 +1558,20 @@ impl Checker {
 
     /// 없는 별표·별지 인용 (`annex_refs` 한 줄)
     pub fn annex_fault(&self, x: &Obj) -> R<Option<Obj>> {
-        // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
-        if x.get("to").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
-            return Ok(None);
-        }
+        let to = opt_str(x, "to")?;
         let law = get_str(x, "law")?;
+        let _ = get_str(x, "law_name")?;
+        let _ = get_code(x, "art")?;
+        let _ = get_code(x, "para")?;
+        let _ = get_code(x, "item")?;
         let kind = get_code(x, "kind")?;
         let annex = get_code(x, "annex")?;
+        let _ = get_str(x, "quote")?;
+        // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
+        // 비문자열 `to` 는 위에서 명시 오류로 거부해 거짓 결함으로 둔갑하지 않게 한다 (#766).
+        if to.is_some_and(|s| !s.is_empty()) {
+            return Ok(None);
+        }
         let li = *self.byid.get(law).ok_or_else(|| format!("KeyError: {law}"))?;
         if self.laws[li].have.contains(&(kind.clone(), annex.clone())) {
             return Ok(None);
@@ -1575,43 +1614,53 @@ impl Checker {
     }
 
     /// 비법령 문서(`doc`)의 이어지지 않는 인용을 결함으로 단정할 수 없는 까닭 (`kdocs.unverifiable`).
-    fn doc_unverifiable(&self, r: &Obj, di: usize, w: &Want) -> Option<String> {
-        let src_id = r.get("src").and_then(|v| v.as_str())?;
-        let &si = self.byid.get(src_id)?;
+    fn doc_unverifiable(&self, r: &Obj, di: usize, w: &Want) -> R<Option<String>> {
+        let same_law = opt_flag(r, "same_law")?;
+        let bare = opt_flag(r, "bare")?;
+        let explicit = opt_flag(r, "explicit")?;
+        let doubt = opt_str(r, "doubt")?;
+        let Some(src_id) = r.get("src").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Some(&si) = self.byid.get(src_id) else {
+            return Ok(None);
+        };
         let src = &self.laws[si];
-        let k = src.doc.as_deref()?;
+        let Some(k) = src.doc.as_deref() else {
+            return Ok(None);
+        };
         let dst = &self.laws[di];
         if klaw_xml::kdocs::is_case_kind(k) {
             if src.old_version {
-                return Some("oldVersion".into());
+                return Ok(Some("oldVersion".into()));
             }
-            if r.get("same_law").is_some_and(truthy) {
-                return Some("sameLaw".into());
+            if same_law {
+                return Ok(Some("sameLaw".into()));
             }
             if src.doc_date.len() != 8 || dst.eff_digits.len() != 8 || src.doc_date < dst.eff_digits {
-                return Some("versionUnknown".into());
+                return Ok(Some("versionUnknown".into()));
             }
         }
-        if let Some(d) = r.get("doubt").and_then(|v| v.as_str()) {
+        if let Some(d) = doubt {
             if !d.is_empty() {
-                return Some(d.into());
+                return Ok(Some(d.into()));
             }
         }
-        if klaw_xml::kdocs::is_annex_kind(k) && r.get("bare").is_some_and(truthy) {
-            return Some("bareArticle".into());
+        if klaw_xml::kdocs::is_annex_kind(k) && bare {
+            return Ok(Some("bareArticle".into()));
         }
         if k == "eflaw_history" && src.old_version {
-            return Some("oldVersion".into());
+            return Ok(Some("oldVersion".into()));
         }
         if klaw_xml::kdocs::is_aux_kind(k) {
-            return Some("auxDoc".into());
+            return Ok(Some("auxDoc".into()));
         }
         if k == "trty" {
             if dst.id != src.id {
-                return Some("versionUnknown".into());
+                return Ok(Some("versionUnknown".into()));
             }
-            if !r.get("explicit").is_some_and(truthy) {
-                return Some("otherTreaty".into());
+            if !explicit {
+                return Ok(Some("otherTreaty".into()));
             }
             let mut nums: Vec<i64> = src
                 .arts
@@ -1623,13 +1672,13 @@ impl Checker {
             nums.sort_unstable();
             nums.dedup();
             if nums.iter().enumerate().any(|(i, &n)| n != (i as i64) + 1) {
-                return Some("gappedArticles".into());
+                return Ok(Some("gappedArticles".into()));
             }
             if w.para.nz() || w.item.nz() || w.mok.nz() {
-                return Some("paraStyle".into());
+                return Ok(Some("paraStyle".into()));
             }
         }
-        None
+        Ok(None)
     }
 
     /// 중복 조문번호
@@ -1678,6 +1727,26 @@ impl Checker {
             }
             Ok(out)
         };
+        // `src` 및 출처·대상 단위 칸은 `dst: null`(외부 인용)이거나 해소 성공(`ok`)일 때도 먼저 검증한다 (#766).
+        match get(r, "src")? {
+            Value::String(_) | Value::Null => {}
+            v => return Err(format!("src 가 문자열이 아니다: {v}")),
+        }
+        let _ = get_str(r, "src_name")?;
+        let _ = get_code(r, "src_art")?;
+        let _ = get_code(r, "src_para")?;
+        let _ = get_code(r, "src_item")?;
+        let w = Want {
+            para: get_code(r, "dst_para")?,
+            item: get_code(r, "dst_item")?,
+            mok: opt_code(r, "dst_mok")?.unwrap_or(Code::ZERO),
+        };
+        let dst_art = get_code(r, "dst_art")?;
+        let _ = get_str(r, "quote")?;
+        let _ = opt_flag(r, "same_law")?;
+        let _ = opt_flag(r, "bare")?;
+        let _ = opt_flag(r, "explicit")?;
+        let doubt_opt = opt_str(r, "doubt")?.map(str::to_string);
         let dst0 = match get(r, "dst")? {
             Value::Null => {
                 r.insert("status".into(), s("external"));
@@ -1686,18 +1755,6 @@ impl Checker {
             Value::String(d) => d.clone(),
             v => return Err(format!("dst 가 문자열이 아니다: {v}")),
         };
-        // `src` 는 법령 ID(문자열)다. 숫자를 문자열처럼 읽으면 그 인용이 어느 법에서 나왔는지
-        // 조용히 흐려지므로 명시 오류로 거부한다 (#766).
-        match get(r, "src")? {
-            Value::String(_) | Value::Null => {}
-            v => return Err(format!("src 가 문자열이 아니다: {v}")),
-        }
-        let w = Want {
-            para: get_code(r, "dst_para")?,
-            item: get_code(r, "dst_item")?,
-            mok: opt_code(r, "dst_mok")?.unwrap_or(Code::ZERO),
-        };
-        let dst_art = get_code(r, "dst_art")?;
         let mut dst = dst0;
         if r.get("alts").is_some_and(truthy) && !self.ref_resolves(&dst, &w, &dst_art) {
             let alts = match r.get("alts") {
@@ -1838,7 +1895,8 @@ impl Checker {
                 out.ok = true;
             }
             Some(mut f) => {
-                if let Some(why) = self.doc_unverifiable(r, di, &w) {
+                if let Some(why) = self.doc_unverifiable(r, di, &w)? {
+                    let has_doubt = doubt_opt.as_deref().is_some_and(|d| !d.is_empty());
                     let reg_signal = (why == "versionUnknown").then(|| {
                         let sid = r.get("src")?.as_str()?;
                         let &si = self.byid.get(sid)?;
@@ -1846,7 +1904,7 @@ impl Checker {
                         let dst = &self.laws[di];
                         let k = src.doc.as_deref()?;
                         (klaw_xml::kdocs::is_case_kind(k)
-                            && !r.get("doubt").is_some_and(truthy)
+                            && !has_doubt
                             && src.doc_date.len() != 8
                             && src.reg_date.len() == 8
                             && dst.eff_digits.len() == 8
@@ -1880,17 +1938,22 @@ impl Checker {
 
     /// 위임 미이행 후보 (deleg 한 줄)
     pub fn deleg_fault(&self, d: &Obj, received: impl Fn(&str, &str, &Code) -> bool) -> R<Option<Obj>> {
-        if get(d, "to")?.as_str() != Some("대통령령") {
+        let to = get_str(d, "to")?;
+        let law = get_str(d, "law")?;
+        let law_name = get_str(d, "law_name")?;
+        let art = get_code(d, "art")?;
+        let _ = get_code(d, "para")?;
+        let _ = get_str(d, "quote")?;
+        if to != "대통령령" {
             return Ok(None);
         }
-        let key = norm(get_str(d, "law_name")?) + "시행령";
+        let key = norm(law_name) + "시행령";
         let Some(&di) = self.byname.get(&key) else { return Ok(None) };
         let dec = &self.laws[di];
         if dec.context {
             return Ok(None);
         }
-        let art = get_code(d, "art")?;
-        if received(&dec.id, &py_str(get(d, "law")?)?, &art) {
+        if received(&dec.id, law, &art) {
             return Ok(None);
         }
         let al = artlabel(&art);
@@ -2184,9 +2247,15 @@ pub fn glob_xml(d: &str) -> R<Globbed> {
             }
             if name.ends_with(".xml") {
                 // FIFO·소켓·장치 파일을 읽으면 무기한 멈출 수 있다: 일반 파일만 읽는다
-                // (일반 파일을 가리키는 심볼릭 링크는 따라간다).
-                if ft.is_file() || (ft.is_symlink() && p.is_file()) {
+                // (일반 파일을 가리키는 심볼릭 링크는 따라가고, 깨진 심볼릭 링크는 detc_file 이 읽지 못한 파일로 세게 넘긴다).
+                if ft.is_file() {
                     out.files.push(p.to_string_lossy().into_owned());
+                } else if ft.is_symlink() {
+                    match std::fs::metadata(&p) {
+                        Ok(m) if m.is_file() => out.files.push(p.to_string_lossy().into_owned()),
+                        Ok(_) => out.skipped.push(format!("일반 파일이 아님: {}", p.display())),
+                        Err(_) => out.files.push(p.to_string_lossy().into_owned()),
+                    }
                 } else {
                     out.skipped.push(format!("일반 파일이 아님: {}", p.display()));
                 }
@@ -2204,6 +2273,7 @@ pub fn glob_xml(d: &str) -> R<Globbed> {
     let mut out = Globbed::default();
     walk(std::path::Path::new(root), 0, &mut out)?;
     out.files.sort();
+    out.skipped.sort();
     Ok(out)
 }
 
@@ -3121,23 +3191,25 @@ mod tests {
             mok: Code::S(0),
         };
         r.insert("src".into(), Value::String("CGM1".into()));
-        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("versionUnknown"));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("versionUnknown"));
 
         r.insert("src".into(), Value::String("ACR1".into()));
-        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("oldVersion"));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("oldVersion"));
 
         r.insert("src".into(), Value::String("HIST1".into()));
-        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("oldVersion"));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("oldVersion"));
 
         r.insert("src".into(), Value::String("ELAW1".into()));
-        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("auxDoc"));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("auxDoc"));
 
         r.insert("src".into(), Value::String("DEL1".into()));
-        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("auxDoc"));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("auxDoc"));
 
         r.insert("src".into(), Value::String("BYL1".into()));
         r.insert("bare".into(), Value::Bool(true));
-        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("bareArticle"));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("bareArticle"));
+        r.insert("bare".into(), Value::String("false".into()));
+        assert!(ck.doc_unverifiable(&r, 0, &w).is_err());
     }
 
     #[test]
@@ -3258,9 +3330,9 @@ mod tests {
             mok: Code::S(0),
         };
         let mut r_trty = obj(vec![("src", s("TRTY_GAP")), ("explicit", Value::Bool(true))]);
-        assert_eq!(ck.doc_unverifiable(&r_trty, 1, &w).as_deref(), Some("gappedArticles"));
+        assert_eq!(ck.doc_unverifiable(&r_trty, 1, &w).unwrap().as_deref(), Some("gappedArticles"));
         r_trty.insert("src".into(), s("TRTY_OK"));
-        assert_eq!(ck.doc_unverifiable(&r_trty, 2, &w), None);
+        assert_eq!(ck.doc_unverifiable(&r_trty, 2, &w).unwrap(), None);
 
         let mk_case_ref = |src: &str| {
             obj(vec![

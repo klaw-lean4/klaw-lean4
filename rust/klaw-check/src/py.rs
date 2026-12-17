@@ -26,12 +26,18 @@ impl Code {
         !matches!(self, Code::S(0))
     }
 
-    /// 10진 문자열(부호 없음)에서
+    /// 10진 문자열에서 정규형 Code 를 만든다 (i64::MIN 까지 S 로 유지).
     pub fn from_dec(s: &str) -> Code {
-        let neg = s.starts_with('-');
-        let body = s.trim_start_matches('-').trim_start_matches('0');
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        let body = rest.trim_start_matches('0');
         if body.is_empty() {
             return Code::S(0);
+        }
+        if neg && body == "9223372036854775808" {
+            return Code::S(i64::MIN);
         }
         match body.parse::<i64>() {
             Ok(v) => Code::S(if neg { -v } else { v }),
@@ -55,7 +61,8 @@ impl Code {
                     Code::S(i)
                 } else {
                     let s = n.to_string();
-                    if s.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    let digits = s.strip_prefix('-').unwrap_or(&s);
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                         Code::from_dec(&s)
                     } else {
                         return Err(format!("정수가 아닌 번호: {s}"));
@@ -347,5 +354,6 @@ mod tests {
     fn code_div() {
         assert_eq!(artlabel(&Code::S(3002)), "제3조의2");
         assert_eq!(artlabel(&Code::from_dec("123456789012345678901234")), "제123456789012345678901조의234");
+        assert_eq!(Code::from_dec("-9223372036854775808"), Code::S(i64::MIN));
     }
 }

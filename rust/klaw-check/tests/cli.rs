@@ -802,3 +802,119 @@ fn refs_out_directory_keeps_previous_outputs_and_stats() {
         "디렉터리를 옮겨 버리면 안 된다"
     );
 }
+
+#[test]
+fn external_ref_and_src_unit_types_are_checked() {
+    let c = Case::new("external_ref_types");
+    let empty = c.write("empty.jsonl", "");
+    for (name, bad_ref) in [
+        (
+            "ext_numeric_src",
+            r#"{"src":123,"src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":null,"dst_art":1000,"dst_para":0,"dst_item":0,"quote":"타법 제1조"}"#,
+        ),
+        (
+            "ext_bool_dst_art",
+            r#"{"src":"L1","src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":null,"dst_art":true,"dst_para":0,"dst_item":0,"quote":"타법 제1조"}"#,
+        ),
+        (
+            "ok_neg_src_art",
+            r#"{"src":"L1","src_name":"가시험법","src_art":-1000,"src_para":0,"src_item":0,"dst":"L1","dst_art":1000,"dst_para":0,"dst_item":0,"quote":"제1조"}"#,
+        ),
+        (
+            "str_false_same_law",
+            r#"{"src":"L1","src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":"L1","dst_art":1000,"dst_para":0,"dst_item":0,"quote":"제1조","same_law":"false"}"#,
+        ),
+    ] {
+        let refs = c.write(&format!("{name}.jsonl"), &format!("{bad_ref}\n"));
+        let mut args = vec!["--laws".to_string(), c.write("laws.jsonl", LAW)];
+        arg(&mut args, "--refs", &refs);
+        arg(&mut args, "--deleg", &empty);
+        arg(&mut args, "--junyong-idx", &empty);
+        arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+        let o = c.run(&args);
+        assert_eq!(code(&o), 2, "{name}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn non_string_annex_and_deleg_to_are_errors() {
+    let c = Case::new("annex_deleg_to");
+    let annex = c.write(
+        "annex.jsonl",
+        "{\"law\":\"L1\",\"law_name\":\"가시험법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":1000,\"quote\":\"별표 1\",\"to\":123}\n",
+    );
+    let mut args = c.base();
+    arg(&mut args, "--annex", &annex);
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("to"), "{}", stderr(&o));
+
+    let deleg = c.write(
+        "deleg_bad.jsonl",
+        "{\"law\":\"L1\",\"law_name\":\"가시험법\",\"art\":1000,\"para\":0,\"to\":123,\"quote\":\"대통령령으로 정한다\"}\n",
+    );
+    let empty = c.write("empty.jsonl", "");
+    let mut args = vec!["--laws".to_string(), c.write("laws.jsonl", LAW)];
+    arg(&mut args, "--refs", &c.write("refs.jsonl", REF));
+    arg(&mut args, "--deleg", &deleg);
+    arg(&mut args, "--junyong-idx", &empty);
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("to"), "{}", stderr(&o));
+}
+
+#[test]
+fn huge_eff_clause_n_and_non_object_expiry_are_errors() {
+    let c = Case::new("eff_expiry_bounds");
+    let empty = c.write("empty.jsonl", "");
+    let laws_huge_n = c.write(
+        "huge_n.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","eff_clause":{"prom":[2026,1,1],"eff":[2026,1,2],"form":"elapsed","n":999999999999,"unit":"days"},"#,
+            r#""articles":[{"code":1000,"text":"제1조(목적) 시험."}]}"#,
+            "\n"
+        ),
+    );
+    let mut args = vec!["--laws".to_string(), laws_huge_n];
+    arg(&mut args, "--refs", &empty);
+    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--junyong-idx", &empty);
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+
+    let laws_bad_exp = c.write(
+        "bad_exp.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","expiry":"false","#,
+            r#""articles":[{"code":1000,"text":"제1조(목적) 시험."}]}"#,
+            "\n"
+        ),
+    );
+    let mut args = vec!["--laws".to_string(), laws_bad_exp];
+    arg(&mut args, "--refs", &empty);
+    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--junyong-idx", &empty);
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_broken_symlink_xml_is_counted_unreadable() {
+    let c = Case::new("detc_broken_symlink");
+    let dir = c.mkdir("d");
+    let d = Path::new(&dir);
+    std::fs::write(d.join("ok.xml"), "<root/>").unwrap();
+    std::os::unix::fs::symlink(d.join("missing_target.xml"), d.join("broken.xml")).unwrap();
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &dir);
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let s = stats(&c);
+    assert!(s.contains("\"detc_seen\": 1"), "{s}");
+    assert!(s.contains("\"detc_unreadable\": 1"), "{s}");
+}
