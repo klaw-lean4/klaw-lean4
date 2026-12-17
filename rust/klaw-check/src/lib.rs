@@ -1731,7 +1731,10 @@ fn detc_mask(t: &str, tb: &[usize]) -> (String, Vec<usize>) {
     (ms, mb)
 }
 
-/// 짝이 맞는 괄호 구간을 바깥 구간의 문자 인덱스로 돌려준다(겹친 괄호 포함).
+/// 짝이 맞는 괄호 구간을 문자 인덱스로 돌려준다(겹친 괄호 포함).
+///
+/// 안쪽 짝도 모두 돌려주므로 바깥 괄호가 닫히지 않은 원문(`(가(나)`)에서도 안쪽 짝은 가려진다
+/// (예전 `\\([^()]*\\)` 마스킹과 같은 자리를 가리면서 겹친 괄호까지 덮는다).
 fn balanced_paren_spans(s: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -1740,9 +1743,7 @@ fn balanced_paren_spans(s: &str) -> Vec<(usize, usize)> {
             '(' => stack.push(i),
             ')' => {
                 if let Some(o) = stack.pop() {
-                    if stack.is_empty() {
-                        spans.push((o, i + 1));
-                    }
+                    spans.push((o, i + 1));
                 }
             }
             _ => {}
@@ -2903,5 +2904,24 @@ mod tests {
         let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
         assert_eq!(fs.len(), 1, "남아 있는 제2호는 검출되어야 함: {msgs:?}");
         assert!(msgs[0].contains("제2조 제2호"), "{msgs:?}");
+    }
+
+    #[test]
+    fn detc_mask_masks_nested_paren_spans_without_shifting_indexes() {
+        // 겹친 개정연혁 괄호는 바깥 구간까지 한 번에 가린다 (#600).
+        let s = "「시험법」(2020. 1. 1. 법률 제1호(별표)로 개정된 것) 제5조는 헌법에 위반된다.";
+        let tb = char_bytes(s);
+        let (ms, _mb) = detc_mask(s, &tb);
+        assert_eq!(ms.chars().count(), s.chars().count(), "마스킹은 문자 수를 바꾸지 않는다");
+        assert!(!ms.contains("법률 제1호"), "겹친 괄호 안쪽까지 가려야 함: {ms}");
+        assert!(ms.contains("「시험법」"), "{ms}");
+        assert!(ms.contains("제5조는"), "{ms}");
+
+        // 바깥 괄호가 닫히지 않은 원문에서도 안쪽 짝은 가린다(예전 정규식 마스킹과 같은 자리).
+        let s = "「시험법」 제5조 (미닫힘(안쪽) 끝";
+        let tb = char_bytes(s);
+        let (ms, _mb) = detc_mask(s, &tb);
+        assert!(ms.contains("(미닫힘"), "짝이 없는 바깥 괄호는 남는다: {ms}");
+        assert!(!ms.contains("(안쪽)"), "안쪽 짝은 가려야 함: {ms}");
     }
 }
