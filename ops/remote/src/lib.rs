@@ -10,6 +10,7 @@
 pub mod cas;
 pub mod coordinator;
 pub mod dispatch;
+pub mod fsatom;
 pub mod paths;
 pub mod pinning;
 pub mod worker;

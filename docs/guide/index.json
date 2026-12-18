@@ -350,8 +350,8 @@
     },
     {
       "basis_commit": {
-        "en": "14ca48d5a1ad",
-        "ko": "14ca48d5a1ad"
+        "en": "ce7a4196eceb",
+        "ko": "ce7a4196eceb"
       },
       "files": {
         "en": "docs/guide/en/07-structure-checks.md",
@@ -395,14 +395,14 @@
         "ko": "구조 검사"
       },
       "updated": {
-        "en": "2026-12-13",
-        "ko": "2026-12-13"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
       "basis_commit": {
-        "en": "ce7a4196eceb",
-        "ko": "ce7a4196eceb"
+        "en": "c7389bf8dd31",
+        "ko": "c7389bf8dd31"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",

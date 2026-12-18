@@ -10,8 +10,8 @@
 //! 그때도 표준 출력에는 매번 남긴다.
 
 use klaw_ops::{
-    discord_configured, flock_exclusive, home_dir, notify_discord, now_unix, one_line, parse_json,
-    read_env_file, run_cmd, write_atomic, JVal, RED,
+    discord_configured, env_contract, flock_exclusive, home_dir, notify_discord, now_unix, one_line,
+    parse_json, read_env_file, run_cmd, write_atomic, JVal, RED,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -28,11 +28,7 @@ fn state_path() -> PathBuf {
 }
 
 fn gap_secs() -> i64 {
-    env::var("KLAW_UNIT_FAILURE_MIN_GAP_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .filter(|&v| v >= 0)
-        .unwrap_or(DEFAULT_GAP_SECS)
+    env_contract::env_i64_nonneg("KLAW_UNIT_FAILURE_MIN_GAP_SEC", DEFAULT_GAP_SECS)
 }
 
 fn load_state() -> BTreeMap<String, JVal> {
