@@ -62,7 +62,7 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려�
 
 - `Restart=` 재시작도 `StartLimitIntervalSec`·`StartLimitBurst` 에 걸립니다. 상한에 닿은 유닛은 `failed` 로 남고, `klaw-health` 가 5분마다 `reset-failed` 뒤 다시 띄웁니다. 그래서 재시작 폭주 대신 5분 간격 재시도가 됩니다.
 - `klaw-ir-report.timer` 는 `OnCalendar=*:0/10`(벽시계 10분)입니다. 앞 실행이 아직 돌고 있으면 systemd 는 그 회차를 다시 띄우지 않고 그대로 둡니다.
-- 실패 알림은 같은 유닛을 30분에 한 번만 Discord 로 보냅니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). 표준 출력에는 매번 남습니다. Discord 가 설정되지 않았거나 전송에 실패하면 알림 시각을 기록하지 않으며, 실패한 실행의 결과는 systemd 가 넘긴 `SERVICE_RESULT`·`EXIT_CODE`·`EXIT_STATUS` 를 우선 씁니다. 손상·미래 시각 상태 기록은 경고하고 버립니다(#887).
+- 실패 알림은 같은 유닛을 30분에 한 번만 Discord 로 보냅니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). 표준 출력에는 매번 남습니다. Discord 가 설정되지 않았거나 전송에 실패하면 알림 시각을 기록하지 않으며, 실패한 실행의 결과는 systemd `OnFailure=` 가 넘긴 `MONITOR_SERVICE_RESULT`·`MONITOR_EXIT_CODE`·`MONITOR_EXIT_STATUS`·`MONITOR_INVOCATION_ID`(또는 `SERVICE_RESULT`·`EXIT_CODE`·`EXIT_STATUS`)를 우선 씁니다. 손상·미래 시각 상태 기록은 경고하고 버립니다(#887).
 - `klaw-janitor`·`klaw-ir-report`·`klaw-status-*` 같은 oneshot 은 자기 주기 안에 끝나도록 `TimeoutStartSec` 을 주기보다 짧게 두었습니다(2분 주기 → 90초, 5분 주기 → 4분).
 
 ## 빌드 줄 (`klaw-queue`)

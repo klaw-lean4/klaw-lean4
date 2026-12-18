@@ -1182,18 +1182,74 @@ impl Drop for CurlHeaders {
     }
 }
 
-/// `Retry-After` 헤더(초, 소수 허용) 또는 Discord 응답 본문의 `retry_after` 를 읽는다 (#887).
-fn parse_retry_after(headers: &str, body: &str) -> Option<u64> {
+/// IMF-fixdate (`Fri, 18 Dec 2026 07:30:05 GMT`) 형식의 HTTP 날짜를 Unix 초로 바꾼다 (#887).
+fn parse_http_date_unix(s: &str) -> Option<i64> {
+    let (_, rest) = s.trim().split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let mut hms = parts[3].split(':');
+    let hh: i64 = hms.next()?.parse().ok()?;
+    let mm: i64 = hms.next()?.parse().ok()?;
+    let ss: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
+        return None;
+    }
+    let days = actions::days_from_civil(year, month, day);
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// `Retry-After` 헤더(초, 소수, 또는 HTTP-date) 또는 Discord 응답 본문의 `retry_after` 를 읽는다 (#887).
+fn parse_retry_after_at(headers: &str, body: &str, now_unix: Option<i64>) -> Option<u64> {
+    let mut header_val: Option<u64> = None;
     for line in headers.lines() {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("retry-after") {
-                if let Ok(secs) = v.trim().parse::<f64>() {
+                let raw = v.trim();
+                if let Ok(secs) = raw.parse::<f64>() {
                     if secs.is_finite() && secs >= 0.0 {
-                        return Some(secs.ceil().min(u64::MAX as f64) as u64);
+                        header_val = Some(secs.ceil().min(u64::MAX as f64) as u64);
                     }
+                } else if let (Some(target), Some(now)) = (parse_http_date_unix(raw), now_unix) {
+                    header_val = Some(if target > now { (target - now) as u64 } else { 0 });
                 }
             }
         }
+    }
+    if header_val.is_some() {
+        return header_val;
     }
     if let Some(v) = parse_json(body.trim()) {
         if let Some(secs) = v.get("retry_after").and_then(JVal::as_f64) {
@@ -1203,6 +1259,10 @@ fn parse_retry_after(headers: &str, body: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn parse_retry_after(headers: &str, body: &str) -> Option<u64> {
+    parse_retry_after_at(headers, body, now_unix_secs_checked())
 }
 
 /// Discord REST 호출 (봇 토큰 + 길드 ID + 채널: 환경변수 또는 ~/.config/klaw/discord*.env).
@@ -1302,7 +1362,9 @@ impl DiscordClient {
         let url = format!("https://discord.com/api/v10{path}");
         let curl_bin = non_empty_trimmed(env::var("KLAW_CURL_BIN").ok())
             .unwrap_or_else(|| "curl".to_string());
-        let max_time = format!("{:.3}", timeout.as_secs_f64().max(0.001));
+        let max_secs = timeout.as_secs_f64().max(0.001);
+        let connect_time = format!("{:.3}", max_secs.min(10.0));
+        let max_time = format!("{:.3}", max_secs);
         let curl_headers = CurlHeaders::new();
 
         // 인증 헤더는 프로세스 인자(ps/cmdline)에 노출하지 않고 `-K -` stdin 파이프로만 전달한다 (#702).
@@ -1310,7 +1372,7 @@ impl DiscordClient {
         cmd.args([
             "-sS",
             "--connect-timeout",
-            "10",
+            &connect_time,
             "--max-time",
             &max_time,
             "-w",
@@ -1375,7 +1437,9 @@ impl DiscordClient {
             let _ = err_tx.send(buf);
         });
 
-        let Some(st) = wait_child_with_timeout(&mut child, timeout) else {
+        // curl 이 `--max-time` 에 닿아 스스로 표준 오류·종료 코드(28)를 남기고 빠져나올 짧은 여유를 둔다.
+        let wait_limit = timeout.saturating_add(Duration::from_millis(200));
+        let Some(st) = wait_child_with_timeout(&mut child, wait_limit) else {
             return Err(DiscordError::transient(
                 format!("curl 시간 초과 ({}ms)", timeout.as_millis()),
                 None,
@@ -1530,15 +1594,14 @@ impl DiscordClient {
             .map_err(|e| e.message)
     }
 
-    fn send_embed_deadline_inner(
+    fn post_embed_to_channel_deadline(
         &self,
-        chan_name: &str,
+        cid: &str,
         title: &str,
         color: u32,
         desc: &str,
         deadline: Instant,
     ) -> Result<(), DiscordError> {
-        let cid = self.find_channel_id_deadline(chan_name, deadline)?;
         let Some(timeout) = curl_timeout_for(deadline) else {
             return Err(DiscordError::transient(
                 "Discord 전송 시간 예산을 넘었습니다",
@@ -1561,6 +1624,18 @@ impl DiscordClient {
             timeout,
         )?;
         Ok(())
+    }
+
+    fn send_embed_deadline_inner(
+        &self,
+        chan_name: &str,
+        title: &str,
+        color: u32,
+        desc: &str,
+        deadline: Instant,
+    ) -> Result<(), DiscordError> {
+        let cid = self.find_channel_id_deadline(chan_name, deadline)?;
+        self.post_embed_to_channel_deadline(&cid, title, color, desc, deadline)
     }
 
     /// `deadline` 안에서만 채널 조회·전송을 한다 (#887).
@@ -1640,6 +1715,7 @@ pub fn notify_discord_until(
     let desc = lines.join("\n");
     let attempts = max_attempts.max(1);
     let mut last = String::new();
+    let mut cached_cid: Option<String> = None;
     for n in 1..=attempts {
         if remaining_until(deadline).is_none() {
             return NotifyResult::Failed {
@@ -1651,7 +1727,19 @@ pub fn notify_discord_until(
                 attempts: if last.is_empty() { 0 } else { n - 1 },
             };
         }
-        match client.send_embed_deadline(&chan, title, color, &desc, deadline) {
+        let step_res = match cached_cid.as_deref() {
+            Some(cid) => client.post_embed_to_channel_deadline(cid, title, color, &desc, deadline),
+            None => match client.find_channel_id_deadline(&chan, deadline) {
+                Ok(cid) => {
+                    let res =
+                        client.post_embed_to_channel_deadline(&cid, title, color, &desc, deadline);
+                    cached_cid = Some(cid);
+                    res
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match step_res {
             Ok(()) => return NotifyResult::Posted { attempts: n },
             Err(e) if e.config => return NotifyResult::Misconfigured(e.message),
             Err(e) => {
@@ -1973,6 +2061,22 @@ mod lib_tests {
         );
         assert_eq!(parse_retry_after("", "{\"message\":\"x\",\"retry_after\":0.5}"), Some(1));
         assert_eq!(parse_retry_after("HTTP/1.1 429\r\nretry-after: 0\r\n", ""), Some(0));
+        assert_eq!(
+            parse_retry_after_at(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Fri, 18 Dec 2026 07:30:05 GMT\r\n",
+                "",
+                Some(1_797_579_000),
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            parse_retry_after_at(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Fri, 18 Dec 2026 07:29:50 GMT\r\n",
+                "",
+                Some(1_797_579_000),
+            ),
+            Some(0)
+        );
         assert_eq!(parse_retry_after("", "not json"), None);
     }
 
