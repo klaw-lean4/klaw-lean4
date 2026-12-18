@@ -87,6 +87,65 @@ pub struct VerifyFinding {
     pub grade: String,
     pub lean_theorem: String,
     pub summary: String,
+    /// 충돌 한쪽 조항 표기(예: `제5조 제1항`). 스토어 `StoredConflict.art_a` 보존 (#918).
+    #[serde(default)]
+    pub art_a: String,
+    /// 충돌 상대 조항 표기. 스토어 `StoredConflict.art_b` 보존 (#918).
+    #[serde(default)]
+    pub art_b: String,
+}
+
+/// 발견 상세의 충돌 한쪽 위치와 조문 원문 (#918).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingPlace {
+    /// 발견 레코드에 적힌 법령 식별자 또는 법령명 원문.
+    pub law: String,
+    /// 스토어에서 해석된 법령 ID. 해석 실패 시 빈 문자열.
+    pub resolved_law_id: String,
+    /// 조항 표기(예: `제5조 제1항`).
+    pub art: String,
+    /// 해당 조의 규범 원문. 찾지 못하면 빈 문자열(침묵 대체 금지, 명시적 빈 값).
+    pub quote: String,
+}
+
+/// `GET /v1/findings/{id}` 상세 응답 (#918).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingDetail {
+    #[serde(flatten)]
+    pub finding: VerifyFinding,
+    /// 등급의 뜻(등급 근거 표기).
+    pub grade_label: String,
+    /// 충돌 쌍 양쪽 위치·조문. 상대가 없으면 한쪽만 담는다.
+    pub places: Vec<FindingPlace>,
+}
+
+/// 등급 표기(포털 GRADE_META와 같은 뜻).
+pub fn grade_label(grade: &str) -> &'static str {
+    match grade {
+        "A" => "등급 A · 인용/형식 결함",
+        "B" => "등급 B · 적합 조건 해소",
+        "C" => "등급 C · 규범 충돌 후보",
+        "M" => "등급 M · 정의 불일치/기타",
+        _ => "등급 미상",
+    }
+}
+
+/// 조항 표기에서 (조, 조의 가지) 번호를 뽑는다. `제5조`, `제5조의2 제1항` 형태.
+pub fn parse_art_jo(art: &str) -> Option<(u32, u16)> {
+    let rest = art.trim().strip_prefix('제')?;
+    let (jo_raw, tail) = rest.split_once('조')?;
+    let jo: u32 = jo_raw.trim().parse().ok()?;
+    if jo == 0 {
+        return None;
+    }
+    let jo_br = match tail.strip_prefix('의') {
+        Some(br) => {
+            let digits: String = br.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        }
+        None => 0,
+    };
+    Some((jo, jo_br))
 }
 
 // ============================================================
@@ -1379,7 +1438,7 @@ impl EndpointSlot {
         if norm_path == "/openapi.yaml" || norm_path == "/v1/openapi.yaml" {
             return Self::OpenApi;
         }
-        if norm_path == "/v1/findings" {
+        if norm_path == "/v1/findings" || norm_path.starts_with("/v1/findings/") {
             return Self::Findings;
         }
         if norm_path == "/metrics" {
@@ -2869,6 +2928,8 @@ impl ServeState {
                 grade,
                 lean_theorem: c.lean_theorem,
                 summary: c.summary,
+                art_a: c.art_a,
+                art_b: c.art_b,
             });
         }
         if let Some(Plane2Backend::Snapshot(snap)) = &plane2 {
@@ -3427,6 +3488,64 @@ impl ServeState {
                 .then_with(|| a.ord.cmp(&b.ord))
         });
         Ok(Some(out))
+    }
+
+    /// 발견 상세 (#918): 충돌 쌍 양쪽의 조문 원문을 스토어에서 붙인다.
+    /// 법령 식별자는 ID일 수도, 법령명일 수도 있다(충돌 레코드는 이름). 이름은
+    /// 그래프 노드 이름 정확 일치로만 해석하고, 못 찾으면 빈 원문으로 명시한다.
+    fn finding_detail(&self, finding: &VerifyFinding) -> Result<FindingDetail, String> {
+        let mut sides: Vec<(&str, &str)> = vec![(finding.law_id.as_str(), finding.art_a.as_str())];
+        if let Some(peer) = finding.peer_law_id.as_deref() {
+            if !peer.trim().is_empty() {
+                sides.push((peer, finding.art_b.as_str()));
+            }
+        }
+        let mut places = Vec::with_capacity(sides.len());
+        for (law, art) in sides {
+            let resolved = self.resolve_finding_law_id(law)?;
+            let quote = match (&resolved, parse_art_jo(art)) {
+                (Some(lid), Some((jo, jo_br))) => self
+                    .plane1_articles(lid)?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.jo == jo as i32 && a.jo_br == jo_br as i32 && !a.text.is_empty())
+                    .map(|a| a.text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            places.push(FindingPlace {
+                law: law.to_string(),
+                resolved_law_id: resolved.unwrap_or_default(),
+                art: art.to_string(),
+                quote,
+            });
+        }
+        Ok(FindingDetail {
+            grade_label: grade_label(&finding.grade).to_string(),
+            finding: finding.clone(),
+            places,
+        })
+    }
+
+    /// 발견 레코드의 법령 표기(ID·약칭·법령명)를 스토어 법령 ID로 해석한다.
+    fn resolve_finding_law_id(&self, raw: &str) -> Result<Option<String>, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let resolved = self.resolve_plane1_law_id(raw)?;
+        if self.graph.find_law_idx(&resolved).is_some() {
+            return Ok(Some(resolved));
+        }
+        for idx in 0..self.graph.laws_len() {
+            if let Some(node) = self.graph.law(idx) {
+                if node.name == raw {
+                    return Ok(Some(node.law_id.to_string()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn plane1_impact_closure_resolved(&self, resolved_law_id: &str, raw_id: &str) -> Vec<String> {
@@ -4495,6 +4614,27 @@ fn handle_request_inner(
                 etag: None,
             },
             None => HttpResponse::err(404, "not_found", "openapi.yaml 경로가 설정되지 않았습니다"),
+        };
+    }
+
+    if let Some(rest) = norm_path.strip_prefix("/v1/findings/") {
+        let id_raw = match percent_decode(rest, false) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::err(400, "invalid_finding_id", e),
+        };
+        let Ok(id) = id_raw.trim().parse::<u64>() else {
+            return HttpResponse::err(
+                400,
+                "invalid_finding_id",
+                format!("발견 id는 양의 정수여야 합니다: {id_raw}"),
+            );
+        };
+        let Some(finding) = state.findings.iter().find(|f| f.id == id) else {
+            return HttpResponse::err(404, "finding_not_found", format!("발견 {id} 없음"));
+        };
+        return match state.finding_detail(finding) {
+            Ok(detail) => HttpResponse::json(200, &detail),
+            Err(e) => HttpResponse::err(500, "finding_detail_error", e),
         };
     }
 
@@ -8758,6 +8898,27 @@ mod tests {
         assert_eq!(fnds.len(), 1);
         assert_eq!(fnds[0].grade, "B");
         assert_eq!(fnds[0].lean_theorem, "KLawC.Checks.C0001.clash_0");
+        // #918: 충돌 조항 표기가 목록 응답에 보존된다
+        assert_eq!(fnds[0].art_a, "제2조");
+        assert_eq!(fnds[0].art_b, "제1조");
+
+        // (f-2) /v1/findings/{id} 상세: 충돌 쌍 조문 원문·등급 표기 (#918)
+        let r_detail = handle_request(&st, "GET", "/v1/findings/1");
+        assert_eq!(r_detail.status, 200);
+        let detail: FindingDetail = serde_json::from_slice(&r_detail.body).unwrap();
+        assert_eq!(detail.finding.id, 1);
+        assert_eq!(detail.grade_label, "등급 B · 적합 조건 해소");
+        assert_eq!(detail.places.len(), 2);
+        assert_eq!(detail.places[0].resolved_law_id, "law:001");
+        assert_eq!(detail.places[0].art, "제2조");
+        assert!(detail.places[0].quote.contains("5년간"));
+        assert_eq!(detail.places[1].resolved_law_id, "law:002");
+        assert!(detail.places[1].quote.contains("제출"));
+        assert_eq!(handle_request(&st, "GET", "/v1/findings/999").status, 404);
+        assert_eq!(handle_request(&st, "GET", "/v1/findings/abc").status, 400);
+        assert_eq!(parse_art_jo("제5조 제1항"), Some((5, 0)));
+        assert_eq!(parse_art_jo("제5조의2 제1항 제1호"), Some((5, 2)));
+        assert_eq!(parse_art_jo(""), None);
 
         assert_eq!(handle_request(&st, "POST", "/v1/findings").status, 405);
         assert_eq!(

@@ -3,6 +3,7 @@ import { Filter, ShieldAlert } from "lucide-react";
 import { listFindings } from "../api/client";
 import type { VerifyFinding } from "../types";
 import { HelpHint } from "./HelpHint";
+import { FindingDetailModal } from "./FindingDetailModal";
 
 const GRADES = ["ALL", "A", "B", "C", "M"] as const;
 
@@ -35,6 +36,7 @@ const GRADE_META: Record<
 export function CorpusView() {
   const [grade, setGrade] = useState<string>("ALL");
   const [allFindings, setAllFindings] = useState<VerifyFinding[]>([]);
+  const [selected, setSelected] = useState<VerifyFinding | null>(null);
 
   useEffect(() => {
     void listFindings(undefined, "ALL").then(setAllFindings);
@@ -133,9 +135,12 @@ export function CorpusView() {
       {/* Findings Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {filtered.map((f) => (
-          <div
+          <button
             key={String(f.id)}
-            className="rounded-2xl border border-border bg-card p-4 space-y-2 min-w-0"
+            type="button"
+            onClick={() => setSelected(f)}
+            aria-label={`${f.law_name ?? f.law_id} 발견 상세 보기`}
+            className="rounded-2xl border border-border bg-card p-4 space-y-2 min-w-0 text-left cursor-pointer transition-colors hover:border-primary/40 focus-visible:outline-2 focus-visible:outline-primary"
           >
             <div className="flex items-center justify-between gap-2 min-w-0">
               <span
@@ -157,9 +162,13 @@ export function CorpusView() {
               <span className="truncate">{f.lean_theorem}</span>
               <span className="shrink-0 tabular-nums">{f.snap_date}</span>
             </div>
-          </div>
+          </button>
         ))}
       </div>
+
+      {selected && (
+        <FindingDetailModal finding={selected} onClose={() => setSelected(null)} />
+      )}
     </div>
   );
 }
