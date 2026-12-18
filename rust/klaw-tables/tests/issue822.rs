@@ -589,3 +589,173 @@ fn files_list_keeps_path_spaces_and_refuses_a_fifo() {
         assert!(e.contains("정규 파일이 아닙니다"), "{e}");
     }
 }
+
+#[test]
+fn stale_single_file_lean_modules_are_pruned_in_run_and_all() {
+    let d = Dir::new("prunesingles");
+    let laws = d.write(
+        "laws.jsonl",
+        &law_with_box(
+            "009101",
+            "소득세법",
+            "┌──┬──┐\n│a│b│\n├──┼──┤\n│1천만원 이하│과세표준의 100분의 10│\n├──┼──┤\n│1천만원 초과│100만원 + (1천만원을 초과하는 금액의 100분의 20)│\n└──┴──┘",
+        ),
+    );
+    let out = d.s("out");
+    fs::create_dir_all(d.path("out/lean/KLawC")).unwrap();
+    for stale in [
+        "Mirrors.lean",
+        "Delegs.lean",
+        "Surcharges.lean",
+        "HoursChecks.lean",
+        "Limitations.lean",
+        "Quorums.lean",
+    ] {
+        fs::write(d.path(&format!("out/lean/KLawC/{stale}")), "-- stale\n").unwrap();
+    }
+    // `run` 은 자신이 담당하는 `Mirrors.lean` 이 0건일 때 정리하고 다른 하위 명령 모듈은 건드리지 않는다.
+    let o = cmd(&["run", "--laws", &laws, "--out", &out]);
+    assert_no_panic(&o, "run 낡은 Mirrors 정리");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!d.path("out/lean/KLawC/Mirrors.lean").exists());
+    assert!(d.path("out/lean/KLawC/Delegs.lean").exists());
+
+    // `all` 은 7개 하위 단계 전체를 관장하므로 0건이 된 단일 Lean 모듈을 모두 정리한다.
+    let o = cmd(&["all", "--laws", &laws, "--out", &out]);
+    assert_no_panic(&o, "all 낡은 단일 Lean 모듈 정리");
+    assert!(o.status.success(), "{}", err(&o));
+    for removed in [
+        "Mirrors.lean",
+        "Delegs.lean",
+        "Surcharges.lean",
+        "HoursChecks.lean",
+        "Limitations.lean",
+        "Quorums.lean",
+    ] {
+        assert!(
+            !d.path(&format!("out/lean/KLawC/{removed}")).exists(),
+            "낡은 단일 Lean 모듈이 남음: {removed}"
+        );
+    }
+}
+
+#[test]
+fn equal_lower_bounds_keep_item_order_and_duplicate_open_ranges_report_gap() {
+    let d = Dir::new("dupopen");
+    let law = json!({
+        "id": "009101", "name": "소득세법", "kind": "법률",
+        "articles": [{
+            "code": 2000, "text": "제2조(세율)", "deleted": false,
+            "paras": [{"no": 1, "text": "① 다음 각 호의 세율을 적용한다.", "deleted": false, "items": [
+                {"no": 1000, "text": "1. 과세표준이 1천만원 초과인 경우: 과세표준에 100분의 10을 곱한 금액", "subs": [], "deleted": false},
+                {"no": 2000, "text": "2. 과세표준이 1천만원 초과인 경우: 과세표준에 100분의 20을 곱한 금액", "subs": [], "deleted": false}
+            ]}]
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out")]);
+    assert_no_panic(&o, "중복 하한 열린 구간");
+    assert!(o.status.success(), "{}", err(&o));
+    let tables: Vec<Value> = fs::read_to_string(d.path("out/brackets.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(tables.len(), 1);
+    let items: Vec<i64> = tables[0]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["item"].as_i64().unwrap())
+        .collect();
+    assert_eq!(items, vec![1000, 2000], "같은 하한 행이 내림차순으로 뒤집히면 안 됨");
+    let faults = tables[0]["faults"].as_array().unwrap();
+    assert!(
+        faults.iter().any(|f| f["kind"] == "bracketGap" && f["grade"] == "A"),
+        "중복 열린 구간이 cumulativeThreshold 로 숨지 않고 bracketGap 결함이 되어야 함: {tables:?}"
+    );
+}
+
+#[test]
+fn nested_and_unclosed_boxes_preserve_outer_tail_and_following_tables() {
+    let nested = "┌──┬──────────┐\n│구분│ ┌──┬──┐ │\n│   │ │내│부│ │\n│   │ └──┴──┘ │\n├──┼──────────┤\n│꼬리│남아야함│\n└──┴──────────┘";
+    let got: Value = serde_json::from_str(&one_probe("boxes", json!([nested]))).unwrap();
+    let arr = got.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert!(
+        arr[0].as_str().unwrap().contains("남아야함"),
+        "중첩 상자가 첫 ┘ 에서 잘려 바깥 상자 꼬리가 소실됨: {arr:?}"
+    );
+
+    let d = Dir::new("unclosed_then_good");
+    let text = "┌──┬──┐\n│미닫힘│표│\n\n┌──┬──┐\n│과세표준│세율│\n├──┼──┤\n│1천만원 이하│과세표준의 100분의 10│\n├──┼──┤\n│1천만원 초과│100만원 + (1천만원을 초과하는 금액의 100분의 20)│\n└──┴──┘";
+    let laws = d.write("laws.jsonl", &law_with_box("009101", "소득세법", text));
+    let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
+    assert_no_panic(&o, "미닫힘 뒤 정상 표");
+    let s = summary(&o);
+    assert_eq!(s["tax"]["box_problems"], 1, "{s}");
+    assert_eq!(s["tax"]["tables"], 1, "뒤따르는 정상 표가 소실되면 안 됨: {s}");
+}
+
+#[test]
+fn money_notation_rejects_trailing_bare_units_and_accepts_comma_decimals() {
+    for bad in [
+        json!("1조억"),
+        json!("1조만"),
+        json!("1억만"),
+        json!("1만천"),
+        json!("1만백"),
+        json!("1.2,345만"),
+    ] {
+        assert_eq!(
+            one_probe("krw", json!([bad])),
+            "\"ValueError\"",
+            "단위 앞 숫자 누락·잘못된 소수 쉼표가 통과함: {bad}"
+        );
+    }
+    assert_eq!(one_probe("krw", json!(["1,000.5만"])), "10005000");
+}
+
+#[test]
+fn deleted_sub_escaped_stray_err_and_subcommand_cli_boundaries() {
+    let d = Dir::new("sub_and_cli");
+    // 삭제된 목(`subs[].deleted: true`)의 상자 표가 `units` 본문에 섞여 들어가면 안 된다.
+    let del_box = "┌──┬──┐\n│과세표준│세율│\n├──┼──┤\n│1천만원 이하│과세표준의 100분의 10│\n├──┼──┤\n│1천만원 초과│100만원 + (1천만원을 초과하는 금액의 100분의 20)│\n└──┴──┘";
+    let law = json!({
+        "id": "009101", "name": "소득세법", "kind": "법률",
+        "articles": [{
+            "code": 2000, "text": "제2조(세율)", "deleted": false,
+            "paras": [{"no": 1, "text": "① 다음 각 호와 같다.", "deleted": false, "items": [
+                {"no": 1000, "text": "1. 세율 구분", "deleted": false, "subs": [
+                    {"no": 1, "text": del_box, "deleted": true},
+                    {"no": 2, "text": "나. 살아 있는 목", "deleted": false}
+                ]}
+            ]}]
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
+    assert_no_panic(&o, "삭제 목 제외");
+    let s = summary(&o);
+    assert_eq!(s["tax"]["tables"], 0, "삭제된 목의 표가 검사에 들어가면 안 됨: {s}");
+
+    // 유니코드 이스케이프된 `err` 키(`\u0065rr`)도 법령 dict 에서 무시되지 않아야 한다.
+    let esc_err = d.write(
+        "esc_err.jsonl",
+        "{\"id\":\"1\",\"name\":\"시험법\",\"articles\":[{\"code\":1000,\"text\":\"제1조 시험.\",\"deleted\":false,\"paras\":[]}],\"\\u0065rr\":\"이스케이프 실패\"}\n",
+    );
+    let o = cmd(&["run", "--laws", &esc_err, "--out", &d.s("out2"), "--no-lean"]);
+    let e = assert_explicit_error(&o, "이스케이프 err");
+    assert!(e.contains("이스케이프 실패"), "{e}");
+
+    // 단독 하위 명령도 값 누락·연도 0·중복 `--no-lean` 에서 패닉하지 않고 2 로 멈춘다.
+    assert_explicit_error(
+        &cmd(&["deleg", "--laws", &laws, "--out", &d.s("od"), "--date", "00000229"]),
+        "deleg 연도 0",
+    );
+    assert_explicit_error(
+        &cmd(&["deleg", "--laws", &laws, "--out", &d.s("od"), "--no-lean", "--no-lean"]),
+        "deleg 중복 --no-lean",
+    );
+    assert_explicit_error(&cmd(&["deleg", "--laws"]), "deleg 값 누락");
+}

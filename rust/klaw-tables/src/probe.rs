@@ -54,8 +54,9 @@ fn one(f: &str, a: &[Value]) -> Option<J> {
             Err(_) => J::s(VE),
             Ok(None) => J::Null,
             Ok(Some((h, rows, failed))) => {
-                let faults = if !rows.is_empty() && failed.is_empty() {
-                    ktax::check(&rows, false, rows.len())
+                let faults = if !rows.is_empty() && !failed.iter().any(|f| f.row < 0) {
+                    let n_data = rows.len() + failed.iter().filter(|f| f.row >= 0).count();
+                    ktax::check(&rows, false, n_data)
                         .iter()
                         .map(|f| J::Arr(vec![J::s(f.kind), J::I(f.row as i64), J::s(&f.msg)]))
                         .collect()

@@ -261,8 +261,14 @@ pub fn law_numbers(law: &Law, with_ckey: bool) -> Result<Vec<Num>, ValueError> {
             }
             out.extend(extract_numbers(a.code, p.no, 0, 0, &p.text, with_ckey)?);
             for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
                 out.extend(extract_numbers(a.code, p.no, it.no, 0, &it.text, with_ckey)?);
                 for sb in &it.subs {
+                    if truthy(&sb.deleted) {
+                        continue;
+                    }
                     out.extend(extract_numbers(a.code, p.no, it.no, sb.no, &sb.text, with_ckey)?);
                 }
             }
@@ -692,9 +698,7 @@ fn lean_item(i: &Item2) -> String {
 pub fn emit(items: &[Item2], out: &Path) -> Vec<String> {
     let mpath = out.join("lean/KLawC/Mirrors.lean");
     if items.is_empty() {
-        if mpath.exists() {
-            let _ = std::fs::remove_file(&mpath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&mpath);
         return vec![];
     }
     let mut l: Vec<String> = vec![

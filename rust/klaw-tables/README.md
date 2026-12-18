@@ -28,7 +28,7 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
   `-` 이면 표준 입력.
 - `OUT` 에 쓰는 것: `brackets.jsonl`, `equiv.jsonl`, `number_roles.jsonl`, `mirrors.jsonl`, 그리고 `--no-lean` 이 아니면
   `lean/KLawC/Brackets/L*.lean`, `lean/KLawC/Equivs/P*.lean`, `lean/KLawC/Mirrors.lean` (내용이 같으면 건드리지 않고,
-  `Brackets/`·`Equivs/` 의 낡은 `.lean` 은 지운다. `Mirrors.lean` 은 항목이 없을 때 파이썬처럼 그대로 둔다).
+  `Brackets/`·`Equivs/`·`Mirrors.lean` 의 낡은 `.lean` 은 지운다).
 - 표준 출력 한 줄 JSON: `tax`(tables, read, rows, row_failed, faults, box_problems), `tax_grades`([["A/bracketGap", n], ...] 정렬),
   `equiv`(pairs, ok, counterexample, hold), `mirror`(kmirror 의 st 전부와 numberRoles), `tmods`, `emods`, `mmods`,
   `input`(lines, laws, err, context, dup_name, dup_id, unknown_keys, code_problems, empty_law), `lean_stale`(이번 `--no-lean` 실행에서 갱신되지 않고 남은 Lean 모듈 수).
@@ -48,7 +48,7 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
 - 인자 값 누락(`--out` 으로 끝남), 옵션이 값으로 흡수됨(`--out --no-lean`), 중복 옵션, `--jobs` 의 정수 아님·범위 밖(0=자동, 1..=1024),
   잘못된 `--date`·`--hours-date`(빈 값 또는 실제 달력의 `YYYYMMDD`), 없거나 디렉터리이거나 읽히지 않는 `--files-list` 는 쓰임을 찍고 2 로 끝난다.
   목록 파일의 BOM·빈 줄·`\r` 은 걷어낸다.
-- 산출물은 `out` 안 임시 디렉터리(`.klaw-tables-stage.<pid>`)에 모으고, **모든 단계가 성공한 뒤에만** 내용이 달라진 파일을 `out` 으로 옮긴다.
+- 산출물은 `out` 안 고유 임시 디렉터리(`.klaw-tables-stage.<pid>.<n>`, `create_dir` 로 원자 생성해 기존 파일·링크를 지우거나 따라가지 않음)에 모으고, **모든 단계가 성공한 뒤에만** 내용이 달라진 파일을 `out` 으로 옮기고 이번에 0건이 된 단일 Lean 모듈(`Mirrors.lean`·`Delegs.lean` 등)도 함께 정리한다.
   중간에 실패하면 임시 디렉터리를 지우고 이전 산출물은 그대로 둔다(예전 산출물과 섞이지 않음). `--laws` 가 `OUT` 의 산출물, 또는 생성기가 쓰고 지우는
   `lean/KLawC/Brackets`·`lean/KLawC/Equivs` 안의 파일이면(입력을 절삭하므로) 실행 전에 멈춘다.
 - `--no-lean` 으로 다시 돌면 지워지지 않고 남는 이전 Lean 모듈 수를 `lean_stale` 과 표준오류 경고로 알린다. 낡은 모듈을 지우지 못하면 종료 코드 2다.
@@ -69,7 +69,7 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
   수 없이 홀로 쓴 단위 하나(`백분의 20` 의 분모 `백`, `만분의 2` 의 `만`)만 1×그 단위로 읽는다. 쉼표는 세 자리마다, 첫 묶음은 1~3자리여야 한다.
 - 아주 큰 분수는 `inf` 로 바꾸지 않는다. `float(Fraction)` 이 범위를 넘던 자리는 `None` 이 되어 `fmt` 는 분수 문자열을, `fmt_g`·`probe` 는 `"ValueError"` 를 낸다.
 - 법령 dict 에 래퍼 키 `err`·`law` 가 함께 오면 조용히 무시하지 않는다. `err` 는 문자열만 받고(빈 문자열도 `(빈 문자열)` 로 드러냄), `err: 0`·`false` 는 스키마 오류다.
-  빈 이름·빈 문자열 `id` 는 멈추고, 삭제된 호(`items[].deleted: true`)의 본문은 표 검사에 들어가지 않는다. 음수·중복 코드·번호와 조문 0건 비문맥 법령은
+  빈 이름·빈 문자열 `id` 는 멈추고, 삭제된 호·목(`items[].deleted: true`, `subs[].deleted: true`)의 본문은 표·대응 검사에 들어가지 않는다. 음수·중복 코드·번호와 조문 0건 비문맥 법령은
   경고와 `input.code_problems`·`input.empty_law` 로 센다. `input.unknown_keys` 는 서로 다른 오타 키 수가 아니라 **발생 건수**이고, `\u0063ontext` 처럼
   이스케이프된 키도 오타 스캔에 넣는다.
 - `--date` 의 연도 0(`00000229`)은 달력에 없으므로 거부한다. `--files-list` 는 경로 앞뒤 공백을 그대로 두고, 정규 파일이 아닌 입력(FIFO·장치)은 받지 않는다(읽다 멈출 수 있다).

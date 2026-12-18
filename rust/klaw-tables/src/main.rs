@@ -61,15 +61,15 @@ const ARTIFACTS: [&str; 11] = [
     "treaty_cites.jsonl",
 ];
 
-/// `--no-lean` 으로 다시 돌 때 갱신되지 않고 남는 Lean 모듈(`emit` 이 쓰는 자리).
-const LEAN_MODULES: [&str; 7] = [
-    "lean/KLawC/Mirrors.lean",
-    "lean/KLawC/Delegs.lean",
-    "lean/KLawC/AmendImpact.lean",
-    "lean/KLawC/HoursChecks.lean",
-    "lean/KLawC/Limitations.lean",
-    "lean/KLawC/Quorums.lean",
-    "lean/KLawC/Surcharges.lean",
+/// `--no-lean` 으로 다시 돌 때 갱신되지 않고 남는 Lean 모듈(`emit` 이 쓰는 자리)과 모듈 이름.
+const LEAN_MODULE_SPECS: [(&str, &str); 7] = [
+    ("lean/KLawC/Mirrors.lean", "KLawC.Mirrors"),
+    ("lean/KLawC/Delegs.lean", "KLawC.Delegs"),
+    ("lean/KLawC/AmendImpact.lean", "KLawC.AmendImpact"),
+    ("lean/KLawC/HoursChecks.lean", "KLawC.HoursChecks"),
+    ("lean/KLawC/Limitations.lean", "KLawC.Limitations"),
+    ("lean/KLawC/Quorums.lean", "KLawC.Quorums"),
+    ("lean/KLawC/Surcharges.lean", "KLawC.Surcharges"),
 ];
 
 /// 실패로 끝날 때 지울 임시 산출물. `process::exit` 는 `Drop` 을 부르지 않으므로 `die_msg` 가 직접 지운다.
@@ -112,15 +112,23 @@ struct Stage {
 
 impl Stage {
     fn new(out: &Path) -> Stage {
-        let dir = out.join(format!(".klaw-tables-stage.{}", std::process::id()));
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
+        let pid = std::process::id();
+        for n in 0..10_000u32 {
+            let dir = out.join(format!(".klaw-tables-stage.{pid}.{n}"));
+            // `create_dir` 는 이미 있는 파일·디렉터리·심볼릭 링크를 지우거나 따라가지 않고 원자적으로 거절한다 (#822).
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    *stage_slot().lock().expect("임시 디렉터리") = Some(dir.clone());
+                    return Stage { dir };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => die_msg(&format!("{} 를 만들지 못했습니다: {e}", dir.display())),
+            }
         }
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            die_msg(&format!("{} 를 만들지 못했습니다: {e}", dir.display()));
-        }
-        *stage_slot().lock().expect("임시 디렉터리") = Some(dir.clone());
-        Stage { dir }
+        die_msg(&format!(
+            "{} 에 임시 작업 디렉터리를 만들지 못했습니다",
+            out.display()
+        ))
     }
 
     /// 성공했을 때만 부른다. 내용이 달라진 파일만 `out` 으로 옮긴다(같은 파일은 건드리지 않는다).
@@ -169,30 +177,30 @@ fn commit_tree(stage: &Path, out: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 산출물을 `.이름.<pid>.tmp` 에 쓰고, 다 쓴 뒤에만 제자리로 바꿔 단다.
+/// 산출물을 고유한 `.이름.<pid>.<n>.tmp` 에 새로 만들고(`create_new`), 다 쓴 뒤에만 제자리로 바꿔 단다.
 struct TempArtifact {
     tmp: PathBuf,
 }
 
 impl TempArtifact {
     fn create(out: &Path, name: &str) -> (BufWriter<File>, TempArtifact) {
-        let tmp = out.join(format!(".{name}.{}.tmp", std::process::id()));
-        if tmp.exists() {
-            let _ = std::fs::remove_file(&tmp);
+        let pid = std::process::id();
+        for n in 0..10_000u32 {
+            let tmp = out.join(format!(".{name}.{pid}.{n}.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => {
+                    temps().lock().expect("임시 파일 목록").push(tmp.clone());
+                    return (BufWriter::new(f), TempArtifact { tmp });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => die_msg(&format!("{}/{} 를 쓰지 못했습니다: {e}", out.display(), name)),
+            }
         }
-        let f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .unwrap_or_else(|e| {
-                die_msg(&format!(
-                    "{}/{} 를 쓰지 못했습니다: {e}",
-                    out.display(),
-                    name
-                ))
-            });
-        temps().lock().expect("임시 파일 목록").push(tmp.clone());
-        (BufWriter::new(f), TempArtifact { tmp })
+        die_msg(&format!(
+            "{}/{} 의 임시 파일을 만들지 못했습니다",
+            out.display(),
+            name
+        ))
     }
 
     fn commit(mut w: BufWriter<File>, a: TempArtifact, out: &Path, name: &str) {
@@ -248,7 +256,11 @@ fn check_input_is_not_output(laws_path: &str, out: &Path) -> Result<(), String> 
     }
     let input = std::fs::canonicalize(laws_path)
         .map_err(|e| format!("--laws {laws_path} 를 열지 못했습니다: {e}"))?;
-    for name in ARTIFACTS.iter().copied().chain(LEAN_MODULES) {
+    for name in ARTIFACTS
+        .iter()
+        .copied()
+        .chain(LEAN_MODULE_SPECS.iter().map(|(rel, _)| *rel))
+    {
         let target = out.join(name);
         let same = std::fs::canonicalize(&target)
             .map(|c| c == input)
@@ -282,6 +294,7 @@ fn check_input_is_not_output(laws_path: &str, out: &Path) -> Result<(), String> 
 /// 기존 인자·파일 오류 처리에 맡긴다.
 fn check_subcommand_input_is_not_output(args: &[String]) {
     let mut laws_path: Option<&str> = None;
+    let mut refs_path: Option<&str> = None;
     let mut out: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
@@ -293,6 +306,7 @@ fn check_subcommand_input_is_not_output(args: &[String]) {
         if takes_value && i + 1 < args.len() {
             match args[i].as_str() {
                 "--laws" => laws_path = Some(args[i + 1].as_str()),
+                "--refs" => refs_path = Some(args[i + 1].as_str()),
                 "--out" => out = Some(args[i + 1].as_str()),
                 _ => {}
             }
@@ -301,14 +315,16 @@ fn check_subcommand_input_is_not_output(args: &[String]) {
             i += 1;
         }
     }
-    let (Some(laws_path), Some(out)) = (laws_path, out) else {
+    let Some(out) = out else {
         return;
     };
-    if laws_path == "-" || std::fs::canonicalize(laws_path).is_err() {
-        return;
-    }
-    if let Err(e) = check_input_is_not_output(laws_path, Path::new(out)) {
-        die_msg(&e);
+    for inp in [laws_path, refs_path].into_iter().flatten() {
+        if inp == "-" || std::fs::canonicalize(inp).is_err() {
+            continue;
+        }
+        if let Err(e) = check_input_is_not_output(inp, Path::new(out)) {
+            die_msg(&e);
+        }
     }
 }
 
@@ -326,9 +342,9 @@ fn count_stale_lean(out: &Path) -> usize {
                 .count();
         }
     }
-    n + LEAN_MODULES
+    n + LEAN_MODULE_SPECS
         .iter()
-        .filter(|m| out.join(m).is_file())
+        .filter(|(m, _)| out.join(m).is_file())
         .count()
 }
 
@@ -801,11 +817,12 @@ fn finish_run_summary(
     ]);
     let mut mods = tmods;
     mods.extend(emods);
+    mods.extend(mmods);
     (summary, pending, mods)
 }
 
 /// 요약 한 줄을 표준출력에 쓴다. 닫힌 파이프(`| head` 등)에서 패닉하지 않고 명시 오류로 끝난다 (#822).
-fn print_summary(j: &J) {
+pub(crate) fn print_summary(j: &J) {
     use std::io::Write;
     let mut o = std::io::stdout().lock();
     if let Err(e) = writeln!(o, "{}", j.dumps()).and_then(|_| o.flush()) {
@@ -813,8 +830,26 @@ fn print_summary(j: &J) {
     }
 }
 
+fn push_json_mods(dst: &mut Vec<String>, obj: &J, key: &str) {
+    if let J::Obj(kv) = obj {
+        for (k, v) in kv {
+            if *k == key {
+                if let J::Arr(items) = v {
+                    for it in items {
+                        if let J::Str(s) = it {
+                            dst.push(s.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `out` 에 남은 낡은 Lean 모듈을 이번에 낸 모듈 목록으로 정리한다(임시 디렉터리 밖이라 따로 한다).
-fn prune_lean_out(out: &Path, mods: &[String]) {
+/// 디렉터리형(`Brackets/`·`Equivs/`)뿐 아니라 이번에 0건이 되어 생성되지 않은 단일 파일 모듈
+/// (`Mirrors.lean`·`Delegs.lean` 등)도 함께 지운다 (#822).
+fn prune_lean_out(out: &Path, mods: &[String], singles: &[(&str, &str)]) {
     let dirs = [
         ("lean/KLawC/Brackets", "KLawC.Brackets."),
         ("lean/KLawC/Equivs", "KLawC.Equivs."),
@@ -826,6 +861,12 @@ fn prune_lean_out(out: &Path, mods: &[String]) {
             .filter_map(|m| m.rsplit('.').next().map(|s| format!("{s}.lean")))
             .collect();
         lean::prune_stale_lean_checked(&out.join(dir), &keep);
+    }
+    let keep_mods: HashSet<&str> = mods.iter().map(String::as_str).collect();
+    for (rel, mod_name) in singles {
+        if !keep_mods.contains(mod_name) {
+            lean::remove_stale_lean_file_checked(&out.join(rel));
+        }
     }
 }
 
@@ -1024,7 +1065,14 @@ fn run_all(args: &[String]) {
     // 여기까지 왔으면 모든 단계가 성공했다. 이제 산출물을 `out` 으로 옮기고 낡은 Lean 모듈을 정리한다.
     stage.commit(&out);
     if !no_lean {
-        prune_lean_out(&out, &mods);
+        let mut all_mods = mods;
+        push_json_mods(&mut all_mods, &deleg, "mods");
+        push_json_mods(&mut all_mods, &surch, "mods");
+        push_json_mods(&mut all_mods, &limit, "mods");
+        push_json_mods(&mut all_mods, &amend, "amods");
+        push_json_mods(&mut all_mods, &quorum, "mods");
+        push_json_mods(&mut all_mods, &hours, "mods");
+        prune_lean_out(&out, &all_mods, &LEAN_MODULE_SPECS);
     }
 
     let all_summary = J::Obj(vec![
@@ -1190,7 +1238,40 @@ fn main() {
     // 교체가 실패하면 Lean 만 새것이 됐다 (#822).
     stage.commit(&out);
     if !no_lean {
-        prune_lean_out(&out, &mods);
+        prune_lean_out(&out, &mods, &[LEAN_MODULE_SPECS[0]]);
     }
     print_summary(&summary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_new_does_not_delete_or_follow_preexisting_symlink_at_slot_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-tables-stage-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "원본").unwrap();
+
+        let slot0 = out.join(format!(".klaw-tables-stage.{}.0", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &slot0).unwrap();
+
+        let stage = Stage::new(&out);
+        assert_ne!(stage.dir, slot0);
+        assert!(stage.dir.ends_with(format!(".klaw-tables-stage.{}.1", std::process::id())));
+        std::fs::write(stage.dir.join("brackets.jsonl"), "{}\n").unwrap();
+        stage.commit(&out);
+
+        assert_eq!(std::fs::read_to_string(victim.join("keep.txt")).unwrap(), "원본");
+        assert!(!victim.join("brackets.jsonl").exists(), "심볼릭 링크 대상 디렉터리에 파일이 쓰이면 안 됨");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

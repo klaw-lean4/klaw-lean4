@@ -140,6 +140,9 @@ impl AsTruthy for Value {
 pub struct Sub {
     pub no: i64,
     pub text: String,
+    /// 삭제된 목. 삭제된 호와 마찬가지로 본문이 표·대응 검사에 섞이지 않게 거른다 (#822).
+    #[serde(default, deserialize_with = "de_deleted")]
+    pub deleted: Flag,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -267,6 +270,8 @@ struct SubHead {
     _no: i64,
     #[serde(rename = "text")]
     _text: DiscardString,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
 }
 #[derive(Deserialize)]
 struct ItemHead {
@@ -574,7 +579,7 @@ impl Law {
             };
             if truthy(&h.context) {
                 // 골격 빠른 경로에서도 래퍼 키가 남은 줄을 정상 법령으로 넘기지 않는다 (#822).
-                if line.contains("\"err\"") || line.contains("\"law\"") {
+                if line.contains("\"err\"") || line.contains("\"law\"") || line.contains("\\u") {
                     if let Ok(s) = serde_json::from_str::<StrayWrapperKeys>(line) {
                         if s.law.is_some() {
                             return Err(add_file(
@@ -630,7 +635,7 @@ impl Law {
             Ok(l) => {
                 // 법령 dict 로 읽혔는데 래퍼 키(`err`·`law`)가 함께 있으면 그 표시를 버리지 않는다 (#822).
                 // 예전에는 serde 가 모르는 키로 보고 넘어가, 실패 표시가 붙은 줄을 정상 법령으로 처리했다.
-                if line.contains("\"err\"") || line.contains("\"law\"") {
+                if line.contains("\"err\"") || line.contains("\"law\"") || line.contains("\\u") {
                     if let Ok(s) = serde_json::from_str::<StrayWrapperKeys>(line) {
                         if s.law.is_some() {
                             return Err(add_file(
@@ -854,7 +859,12 @@ pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
                 if truthy(&it.deleted) {
                     continue;
                 }
-                let subs: Vec<&str> = it.subs.iter().map(|s| s.text.as_str()).collect();
+                let subs: Vec<&str> = it
+                    .subs
+                    .iter()
+                    .filter(|s| !truthy(&s.deleted))
+                    .map(|s| s.text.as_str())
+                    .collect();
                 out.push((
                     a.code,
                     p.no,

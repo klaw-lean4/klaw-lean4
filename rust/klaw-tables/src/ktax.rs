@@ -123,15 +123,12 @@ fn small(t: &str) -> Result<Q, ValueError> {
     let mut v = Q::zero();
     let mut num = String::new();
     // 단위는 숫자 뒤에만 오고, 천 > 백 > 십 순서로 한 번씩만 온다.
-    // 예전에는 더하기만 해서 `십십` 이 20, `1천1천` 이 2,000 으로 읽혔다 (#822).
-    // 단, `백분의 20`·`천분의 5` 같은 비율 표기의 분모처럼 수 없이 홀로 쓰인 단위 하나는 1×그 단위다.
+    // 예전에는 더하기만 해서 `십십` 이 20, `1천1천` 이 2,000, `1만백` 이 10,100 으로 읽혔다 (#822).
+    // 수 없이 홀로 쓴 단위 하나(`백`, `천` 등)는 `krw` 입구에서 따로 처리한다.
     let mut last_rank = 4u32;
-    let mut seen_any = false;
-    let chars: Vec<char> = t.chars().collect();
-    for (i, ch) in chars.iter().copied().enumerate() {
+    for ch in t.chars() {
         if is_decimal(ch) || ch == '.' {
             num.push(ch);
-            seen_any = true;
         } else if let Some((m, rank)) = match ch {
             '천' => Some((1000, 3)),
             '백' => Some((100, 2)),
@@ -141,18 +138,13 @@ fn small(t: &str) -> Result<Q, ValueError> {
             if rank >= last_rank {
                 return Err(ValueError(format!("금액 단위가 겹치거나 순서가 뒤집힘: {t:?}")));
             }
+            if num.is_empty() {
+                return Err(ValueError(format!("단위 앞에 수가 없는 금액: {t:?}")));
+            }
             last_rank = rank;
-            let f = if num.is_empty() {
-                if seen_any || i + 1 != chars.len() {
-                    return Err(ValueError(format!("단위 앞에 수가 없는 금액: {t:?}")));
-                }
-                Q::one()
-            } else {
-                fraction_str(&num)?
-            };
+            let f = fraction_str(&num)?;
             v += f * q_int(int(m));
             num.clear();
-            seen_any = true;
         } else {
             return Err(ValueError(format!("_small({t:?})")));
         }
@@ -163,8 +155,9 @@ fn small(t: &str) -> Result<Q, ValueError> {
     Ok(v)
 }
 
-/// 쉼표는 세 자리마다, 첫 묶음은 1~3자리여야 한다. 예전에는 쉼표를 지우기만 해서 `1,0,0만` 이
-/// 100만원으로 읽혔다 (#822).
+/// 쉼표는 정수부의 세 자리마다, 첫 묶음은 1~3자리여야 한다(소수점 뒤에는 쉼표 불가).
+/// 예전에는 쉼표를 지우기만 해서 `1,0,0만` 이 100만원으로 읽혔고, 소수점을 한 덩어리로 묶으면
+/// `1,000.5만` 같은 유효한 소수 금액이 잘못 거절된다 (#822).
 fn check_comma_groups(s: &str) -> Result<(), ValueError> {
     let cs: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -181,10 +174,17 @@ fn check_comma_groups(s: &str) -> Result<(), ValueError> {
         if !run.contains(',') {
             continue;
         }
-        let parts: Vec<&str> = run.split(',').collect();
+        let (int_part, frac_part) = match run.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (run.as_str(), None),
+        };
+        if frac_part.is_some_and(|f| f.contains(',')) {
+            return Err(ValueError(format!("금액의 쉼표 위치가 올바르지 않습니다: {run:?}")));
+        }
+        let parts: Vec<&str> = int_part.split(',').collect();
         let bad = parts[0].is_empty()
             || parts[0].chars().count() > 3
-            || parts[0].contains('.')
+            || !parts[0].chars().all(is_decimal)
             || parts[1..]
                 .iter()
                 .any(|p| p.chars().count() != 3 || !p.chars().all(is_decimal));
@@ -199,6 +199,18 @@ fn check_comma_groups(s: &str) -> Result<(), ValueError> {
 pub fn krw(s: &str) -> Result<BigInt, ValueError> {
     let compact: String = s.chars().filter(|&c| !is_space(c)).collect();
     check_comma_groups(&compact)?;
+    if !compact.contains(',') {
+        // `백분의 20`·`만분의 2` 같은 비율 표기의 분모처럼 수 없이 홀로 쓰인 단위 하나만 1×그 단위로 읽는다 (#822).
+        match compact.as_str() {
+            "십" => return Ok(BigInt::from(10)),
+            "백" => return Ok(BigInt::from(100)),
+            "천" => return Ok(BigInt::from(1_000)),
+            "만" => return Ok(BigInt::from(10_000)),
+            "억" => return Ok(BigInt::from(100_000_000i64)),
+            "조" => return Ok(BigInt::from(1_000_000_000_000i64)),
+            _ => {}
+        }
+    }
     let mut rest: String = compact.chars().filter(|&c| c != ',').collect();
     if rest.is_empty() {
         return Err(ValueError(format!("빈 금액: {s:?}")));
@@ -208,16 +220,11 @@ pub fn krw(s: &str) -> Result<BigInt, ValueError> {
         if let Some(i) = rest.find(unit) {
             let head = rest[..i].to_string();
             rest = rest[i + unit.len()..].to_string();
-            // `조억만` 처럼 단위만 늘어놓은 표기는 금액이 아니다 (#822).
-            // 다만 `만분의 2` 같은 비율 표기의 분모처럼 수 없이 홀로 쓰인 큰 단위는 1×그 단위다.
-            let h = if head.is_empty() {
-                if !rest.is_empty() {
-                    return Err(ValueError(format!("단위 앞에 수가 없는 금액: {s:?}")));
-                }
-                Q::one()
-            } else {
-                small(&head)?
-            };
+            // `조억만`·`1조억`·`1억만` 처럼 단위 앞에 수가 없는 표기는 금액이 아니다 (#822).
+            if head.is_empty() {
+                return Err(ValueError(format!("단위 앞에 수가 없는 금액: {s:?}")));
+            }
+            let h = small(&head)?;
             total += h * q_int(num_traits::pow(BigInt::from(10), mul as usize));
         }
     }
@@ -384,32 +391,45 @@ pub fn parse_formula(cell: &str, header: &str, lo: &BigInt) -> Result<Result<For
     Ok(Err("noRate"))
 }
 
-/// 본문 안의 상자 그림 표 (┌ … ┘)
+/// 본문 안의 상자 그림 표 (┌ … ┘).
+///
+/// `┌`·`┘` 깊이를 맞춰 짝지으므로 중첩 상자가 있어도 첫 `┘` 에서 잘려 바깥 상자의 뒤쪽이 소실되지 않고,
+/// 닫히지 않은 `┌` 가 앞쪽에 있어도 뒤따르는 정상 상자를 삼키거나 버리지 않는다 (#822).
 pub fn boxes(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(i) = text[pos..].find('┌') {
         let s = pos + i;
         let rest = &text[s + '┌'.len_utf8()..];
-        let close = rest.find('┘');
-        match close {
-            Some(j) => {
-                // 상자 안에 다시 `┌` 가 오면 상자가 겹쳐 있다. 첫 `┘` 에서 자르면 바깥 상자의 남은
-                // 부분을 잃으므로, 잃는다는 사실을 경고와 통계로 드러낸다 (#822).
-                if rest[..j].contains('┌') {
+        let mut depth = 1usize;
+        let mut nested = false;
+        let mut matched_end: Option<usize> = None;
+        for (rel, ch) in rest.char_indices() {
+            if ch == '┌' {
+                depth += 1;
+                nested = true;
+            } else if ch == '┘' {
+                depth -= 1;
+                if depth == 0 {
+                    matched_end = Some(s + '┌'.len_utf8() + rel + '┘'.len_utf8());
+                    break;
+                }
+            }
+        }
+        match matched_end {
+            Some(e) => {
+                if nested {
                     note_box_problem(
-                        "표 상자가 겹쳐 있다 (바깥 ┘ 앞에 ┌ 가 또 온다): 바깥 상자만 읽는다",
+                        "표 상자가 겹쳐 있다 (바깥 ┘ 앞에 ┌ 가 또 온다): 바깥 상자 전체를 읽는다",
                     );
                 }
-                let e = s + '┌'.len_utf8() + j + '┘'.len_utf8();
                 out.push(&text[s..e]);
                 pos = e;
             }
             None => {
-                // 예전에는 닫히지 않은 상자를 조용히 버렸다. 표 하나가 통째로 사라지는 일이라
-                // 경고와 통계로 남긴다 (#822).
-                note_box_problem("표 상자가 닫히지 않았다 (┘ 가 없다): 그 뒤 내용을 표로 읽지 않는다");
-                break;
+                // 닫히지 않은 상자를 경고와 통계로 남기고, 이 `┌` 만 건너뛰어 뒤쪽의 정상 상자는 살린다 (#822).
+                note_box_problem("표 상자가 닫히지 않았다 (┘ 가 없다): 닫히지 않은 상자를 건너뛴다");
+                pos = s + '┌'.len_utf8();
             }
         }
     }
@@ -1064,12 +1084,19 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         failed.push(Failed { row: -1, reason: "mixedRate".into(), text: String::new() });
     }
     if rows.len() > 1 {
-        let is_desc = rows.windows(2).all(|w| w[0].rg.lo >= w[1].rg.lo);
+        // 모든 행의 하한이 같을 때(`>=` 만 본 예전 조건)는 내림차순이 아니므로 원래 호 순서를 뒤집지 않는다 (#822).
+        let is_desc = rows.windows(2).all(|w| w[0].rg.lo >= w[1].rg.lo)
+            && rows.windows(2).any(|w| w[0].rg.lo > w[1].rg.lo);
         if is_desc {
             rows.reverse();
         }
     }
-    if rows.len() > 1 && rows.iter().all(|row| row.rg.hi.is_none()) {
+    // 누적 문턱(`cumulativeThreshold`)은 하한이 단조 증가(`lo_0 < lo_1 < …`)할 때만 해당한다.
+    // 같은 하한이 중복된 열린 구간(`1천만원 초과` 두 번 등)은 `check` 로 내려보내 `bracketGap` 결함으로 드러낸다 (#822).
+    if rows.len() > 1
+        && rows.iter().all(|row| row.rg.hi.is_none())
+        && rows.windows(2).all(|w| w[0].rg.lo < w[1].rg.lo)
+    {
         failed.push(Failed { row: -1, reason: "cumulativeThreshold".into(), text: String::new() });
     } else if !rows.windows(2).all(|w| w[0].rg.lo <= w[1].rg.lo) {
         failed.push(Failed { row: -1, reason: "order".into(), text: String::new() });

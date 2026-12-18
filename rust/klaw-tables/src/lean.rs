@@ -157,6 +157,25 @@ pub fn prune_stale_lean_checked(dir: &Path, keep: &HashSet<String>) {
     ));
 }
 
+/// 단일 Lean 모듈 파일이 이번 실행에서 생성되지 않았을 때 낡은 파일을 지운다.
+/// 원래 없으면 넘어가고, 지우지 못하면 삼키지 않고 멈춘다 (#822).
+pub fn remove_stale_lean_file_checked(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!(
+                "경고: 낡은 Lean 모듈을 지우지 못했습니다: {}: {e}",
+                path.display()
+            );
+            crate::die_msg(&format!(
+                "낡은 Lean 모듈 1개를 지우지 못했습니다: {}",
+                path.display()
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
