@@ -318,6 +318,10 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
     let mut k = s;
     let mut same = None;
     if matches!(t[s], '같' | '이' | '동') {
+        // 앞이 한글이면 복합어 일부(`공동호`, `이동항`, `간이조`)이므로 상대 표지가 아니다 (#861).
+        if matches!(t[s], '이' | '동') && s > 0 && is_hangul_char(t[s - 1]) {
+            return None;
+        }
         let mut j = s;
         if t[j] == '같' {
             if at(t, j + 1) != Some('은') {

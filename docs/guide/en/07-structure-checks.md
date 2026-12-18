@@ -5,7 +5,7 @@ lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
 updated: 2026-12-18
-basis_commit: 8fec6ac4aeb4
+basis_commit: ce7a4196eceb
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-build/src/conv.rs
@@ -67,7 +67,7 @@ In `lean/KLawC/Core/Refs.lean`:
 
 Generated `Refs/R*.lean` files prove `(mkRefs …).all Ref.ok = true` by `decide +kernel` for all valid citations (1,094,334 in the 29,512-statute corpus) and prove the exact negation for each Grade A fault.
 
-Unquoted administrative-rule names are resolved only in a narrow form: a corpus title ending in `directive`, `standard`, `notice`, `guideline`, or another recognized admin-rule suffix must match exactly, with only whitespace between the title and article number. A standalone middle dot (`ㆍ` or `·`) between the title and article number is not part of the title and breaks this adjacency condition. Aliases take precedence, and duplicate corpus titles are left unresolved rather than choosing an arbitrary document. This path does not accept a postposition attached to the title.
+Unquoted administrative-rule names are resolved only in a narrow form: a corpus title ending in `directive`, `standard`, `notice`, `guideline`, or another recognized admin-rule suffix must match exactly, with only whitespace between the title and article number (an attached possessive `의`, as in `…지침의 제5조`, is stripped before matching, while other postpositions are not accepted). A standalone middle dot (`ㆍ` or `·`) between the title and article number is not part of the title and breaks this adjacency condition. Aliases take precedence, and duplicate corpus titles are left unresolved rather than choosing an arbitrary document.
 
 ## 3. Why Grade A Still Has Premises
 
