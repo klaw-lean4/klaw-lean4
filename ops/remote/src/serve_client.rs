@@ -664,7 +664,9 @@ pub fn execute_job(job: &serde_json::Value) -> Result<JobExecution, String> {
                         .ok_or_else(|| "cyk unit이 [code, text] 쌍이 아님".to_string())?;
                     let code = pair.first().and_then(|v| v.as_u64())
                         .ok_or_else(|| "cyk unit code가 없음".to_string())?;
-                    let text = pair.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let text = pair.get(1).and_then(|v| v.as_str())
+                        .ok_or_else(|| "cyk unit text가 문자열이 아님".to_string())?
+                        .to_string();
                     let k = match code {
                         0 => klaw_knp::np::K::N, 1 => klaw_knp::np::K::Gen,
                         2 => klaw_knp::np::K::Cj, 3 => klaw_knp::np::K::V,
@@ -680,17 +682,19 @@ pub fn execute_job(job: &serde_json::Value) -> Result<JobExecution, String> {
             let outs = klaw_gpu::cyk_parse_batch(&items);
             let gpu_count = outs.iter()
                 .filter(|(_, b)| *b == klaw_gpu::CykBackend::Gpu).count();
+            let fast_count = outs.iter()
+                .filter(|(_, b)| *b == klaw_gpu::CykBackend::CpuFastPath).count();
             let backend = if gpu_count == outs.len() && !outs.is_empty() {
                 "gpu".to_string()
+            } else if gpu_count == 0 && fast_count == outs.len() && !outs.is_empty() {
+                "cpu-fastpath".to_string()
             } else if gpu_count == 0 {
                 "cpu-fallback".to_string()
             } else {
                 format!("gpu({gpu_count}/{})", outs.len())
             };
-            let results: Vec<serde_json::Value> = outs.iter().map(|(r, _)| {
-                serde_json::json!({"ok": r.ok, "why": r.why, "truncated": r.truncated,
-                    "heads": r.heads})
-            }).collect();
+            // Res::to_json 은 klaw-knp 대외 JSON 형식(readings 포함)과 같고 from_json 왕복이 된다.
+            let results: Vec<serde_json::Value> = outs.iter().map(|(r, _)| r.to_json()).collect();
             let body = serde_json::to_vec(&serde_json::json!({"results": results}))
                 .map_err(|e| e.to_string())?;
             Ok(JobExecution {
@@ -1226,6 +1230,51 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
     }
 
     #[test]
+    fn execute_job_cyk_returns_canonical_res_json_with_readings() {
+        let payload = serde_json::json!({"items": [[[0, "시장"]]]});
+        let job = serde_json::json!({
+            "kind": "gpu_cyk_batch",
+            "payload_b64": b64_encode(&serde_json::to_vec(&payload).unwrap())
+        });
+        let exec = execute_job(&job).expect("cyk 실행");
+        let body = b64_decode(&exec.result_b64).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let first = &doc["results"][0];
+        assert_eq!(first["ok"], true);
+        assert!(first["readings"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(
+            klaw_knp::np::Res::from_json(first).is_some(),
+            "결과가 klaw-knp Res JSON 왕복 형식이어야 함: {first}"
+        );
+    }
+
+    #[test]
+    fn execute_job_norm_sat_returns_knr1_response() {
+        let req = klaw_gpu::BatchNormSatReq {
+            problems: vec![vec![vec![(0, false)], vec![(0, true)]]],
+        };
+        let job = serde_json::json!({
+            "kind": "gpu_norm_sat_batch",
+            "payload_b64": b64_encode(&req.encode())
+        });
+        let exec = execute_job(&job).expect("norm_sat 실행");
+        let body = b64_decode(&exec.result_b64).unwrap();
+        let resp = klaw_gpu::BatchNormSatResp::decode(&body).expect("KNR1 디코딩");
+        assert_eq!(resp.certs.len(), 1);
+        assert!(exec.summary.contains("norm_sat 1 problems"));
+    }
+
+    #[test]
+    fn execute_job_rejects_malformed_cyk_unit_text() {
+        let payload = serde_json::json!({"items": [[[0, 123]]]});
+        let job = serde_json::json!({
+            "kind": "gpu_cyk_batch",
+            "payload_b64": b64_encode(&serde_json::to_vec(&payload).unwrap())
+        });
+        assert!(execute_job(&job).is_err());
+    }
+
+    #[test]
     fn claim_payload_carries_vram_known() {
         let cfg = WorkerConnectConfig {
             worker_id: "claim-worker".to_string(),
@@ -1351,6 +1400,8 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
                     "/v1/workers/jobs/job-0001/result" => {
                         assert_eq!(parsed["worker_id"], "loop-worker");
                         assert_eq!(parsed["status"], "completed");
+                        assert!(parsed["result_b64"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(parsed["backend"].as_str().is_some_and(|s| !s.is_empty()));
                         r#"{"ok":true,"job":{"job_id":"job-0001","status":"completed"}}"#.to_string()
                     }
                     _ => unreachable!(),
