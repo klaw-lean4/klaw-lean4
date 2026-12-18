@@ -32,6 +32,32 @@ use std::time::Instant;
 
 type R<T> = Result<T, String>;
 
+/// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 등은 끔, 해석할 수 없는
+/// 값은 경고하고 기본값. 값의 존재만 보지 않는다.
+pub(crate) fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return default;
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "y" | "t" => true,
+                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
+                _ => {
+                    eprintln!("klaw-build: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
+                    default
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("klaw-build: {key} 값이 UTF-8 이 아니어서 기본값({default})을 씁니다");
+            default
+        }
+    }
+}
+
 fn e<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
     move |x| format!("{ctx}: {x}")
 }
@@ -288,37 +314,79 @@ const BINS: [(&str, &str); 9] = [
     ("klaw-norm", "klaw-norm"),
 ];
 
-fn detect_kiwi_lib() -> Option<String> {
-    if let Ok(p) = std::env::var("KLAW_KIWI_LIB") {
-        if !p.is_empty() && Path::new(&p).is_file() {
-            return Some(p);
-        }
-    }
-    for cand in [
-        "/usr/local/lib/libkiwi.so",
-        "/usr/lib/libkiwi.so",
-        "/usr/lib/x86_64-linux-gnu/libkiwi.so",
-        "/usr/lib/aarch64-linux-gnu/libkiwi.so",
-    ] {
-        if Path::new(cand).is_file() {
-            return Some(cand.to_string());
-        }
-    }
-    None
+/// `KLAW_KIWI_LIB`·`KLAW_KIWI_MODEL` 해석(#903). 값이 있으면 그 값을 그대로 쓴다.
+/// klaw-knp(`kiwi::lib_path`·`model_path`)와 같은 규칙이라, 지정한 경로가 없거나 비UTF-8 일 때
+/// 시스템 후보로 슬그머니 폴백하지 않고 이유를 돌려준다(단독 klaw-knp 도 같은 경로를 쓰다 실패함).
+enum KiwiEnvPath {
+    Unset,
+    Value(String),
+    Invalid(String),
 }
 
-fn detect_kiwi_model() -> Option<String> {
-    if let Ok(p) = std::env::var("KLAW_KIWI_MODEL") {
-        if !p.is_empty() && Path::new(&p).is_dir() {
-            return Some(p);
+fn env_kiwi_path_os(key: &str, v: Option<std::ffi::OsString>) -> KiwiEnvPath {
+    match v {
+        None => KiwiEnvPath::Unset,
+        Some(v) if v.is_empty() => KiwiEnvPath::Unset,
+        Some(v) => match v.into_string() {
+            Ok(s) => KiwiEnvPath::Value(s),
+            Err(_) => KiwiEnvPath::Invalid(format!("{key} 값이 UTF-8 이 아닙니다")),
+        },
+    }
+}
+
+fn env_kiwi_path(key: &str) -> KiwiEnvPath {
+    env_kiwi_path_os(key, std::env::var_os(key))
+}
+
+fn check_kiwi_lib_path(p: &str) -> Result<String, String> {
+    if Path::new(p).is_file() {
+        Ok(p.to_string())
+    } else {
+        Err(format!("KLAW_KIWI_LIB 경로가 파일이 아닙니다: {p}"))
+    }
+}
+
+fn check_kiwi_model_path(p: &str) -> Result<String, String> {
+    if Path::new(p).is_dir() {
+        Ok(p.to_string())
+    } else {
+        Err(format!("KLAW_KIWI_MODEL 경로가 폴더가 아닙니다: {p}"))
+    }
+}
+
+fn detect_kiwi_lib() -> Result<Option<String>, String> {
+    match env_kiwi_path("KLAW_KIWI_LIB") {
+        KiwiEnvPath::Value(p) => check_kiwi_lib_path(&p).map(Some),
+        KiwiEnvPath::Invalid(why) => Err(why),
+        KiwiEnvPath::Unset => {
+            for cand in [
+                "/usr/local/lib/libkiwi.so",
+                "/usr/lib/libkiwi.so",
+                "/usr/lib/x86_64-linux-gnu/libkiwi.so",
+                "/usr/lib/aarch64-linux-gnu/libkiwi.so",
+            ] {
+                if Path::new(cand).is_file() {
+                    return Ok(Some(cand.to_string()));
+                }
+            }
+            Ok(None)
         }
     }
-    for cand in ["/usr/local/share/kiwi/models/cong/base", "/usr/share/kiwi/models/cong/base"] {
-        if Path::new(cand).is_dir() {
-            return Some(cand.to_string());
+}
+
+fn detect_kiwi_model() -> Result<Option<String>, String> {
+    match env_kiwi_path("KLAW_KIWI_MODEL") {
+        KiwiEnvPath::Value(p) => check_kiwi_model_path(&p).map(Some),
+        KiwiEnvPath::Invalid(why) => Err(why),
+        KiwiEnvPath::Unset => {
+            for cand in ["/usr/local/share/kiwi/models/cong/base", "/usr/share/kiwi/models/cong/base"] {
+                if Path::new(cand).is_dir() {
+                    return Ok(Some(cand.to_string()));
+                }
+            }
+            Ok(None)
         }
     }
-    None
 }
 
 const PARSE_CACHE_VER_BASE: &str = env!("KLAW_PARSE_CACHE_VER");
@@ -346,8 +414,16 @@ fn hash_tag(parts: &[&[u8]]) -> String {
 
 /// 런타임 `KLAW_KB_TERMS` 규칙 표 바이트와 `np_avail`·Kiwi 모델 경로를 반영해 계층별 동적 캐시 버전을 계산한다 (#382).
 fn compute_cache_versions(np_avail: bool, kiwi_model: Option<&str>, kb_terms_env: Option<&str>) -> (String, String, String, String, String) {
+    // 끄는 값 철자는 ksem-front::kterm 과 같은 규칙으로 대소문자를 가리지 않는다(#903).
     let kb_salt: Vec<u8> = match kb_terms_env.map(str::trim) {
-        Some("0" | "off" | "false") => b"__kb_terms_off__".to_vec(),
+        Some(p)
+            if matches!(
+                p.to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no" | "n" | "f" | "disabled" | "disable"
+            ) =>
+        {
+            b"__kb_terms_off__".to_vec()
+        }
         Some(p) if !p.is_empty() => fs::read(p).unwrap_or_else(|_| p.as_bytes().to_vec()),
         _ => Vec::new(),
     };
@@ -383,19 +459,20 @@ fn native_probe(rust_root: &Path) -> Value {
     let lean_src = fs::canonicalize(&lean_src).unwrap_or(lean_src);
     let kiwi_lib = detect_kiwi_lib();
     let kiwi_model = detect_kiwi_model();
-    let model_ref = kiwi_model.clone();
+    let model_ref = kiwi_model.clone().ok().flatten();
     let (np_avail, kiwi_args, kiwi_why) = match (kiwi_lib, kiwi_model) {
-        (Some(lib), Some(model)) => (
+        (Ok(Some(lib)), Ok(Some(model))) => (
             true,
             json!(["--kiwi-lib", lib, "--kiwi-model", model]),
             Value::Null,
         ),
-        (None, _) => (
+        (Err(e), _) | (_, Err(e)) => (false, Value::Null, json!(e)),
+        (Ok(None), _) => (
             false,
             Value::Null,
             json!("libkiwi 를 찾지 못함 (KLAW_KIWI_LIB 로 경로를 줄 수 있음)"),
         ),
-        (_, None) => (
+        (_, Ok(None)) => (
             false,
             Value::Null,
             json!("Kiwi 모델 폴더를 찾지 못함 (KLAW_KIWI_MODEL 로 경로를 줄 수 있음)"),
@@ -488,6 +565,18 @@ fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) 
 }
 
 /// `--cache-dir` / `KLAW_CACHE_DIR` 가 지정된 경우 `$out` 밖의 영속 캐시로 `parse_cache` 와 `sem/` 을 분리한다 (#387).
+fn acquire_cache_dir_lock(cache_dir: Option<&str>) -> R<Option<DirLock>> {
+    let Some(cd) = cache_dir.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(cd);
+    fs::create_dir_all(&dir).map_err(e("cache_dir"))?;
+    let lock = DirLock::try_acquire(&dir).map_err(|m| {
+        format!("다른 빌드가 같은 영속 캐시를 쓰고 있습니다 ({}): {m}", dir.display())
+    })?;
+    Ok(Some(lock))
+}
+
 fn prepare_persistent_cache(
     cache_dir: &Path,
     out: &Path,
@@ -545,13 +634,18 @@ fn env_setup(_a: &Args) -> R<Env> {
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     // 워크스페이스(rust/target/release/klaw-build) 또는 개별 크레이트(rust/klaw-build/target/release/klaw-build)
     let up3 = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("실행 파일 위치")?.to_path_buf();
-    let rust_root = std::env::var("KLAW_RUST_ROOT").map(PathBuf::from).unwrap_or_else(|_| {
-        if up3.join("Cargo.toml").is_file() && up3.join("klaw-build").is_dir() {
-            up3
-        } else {
-            up3.parent().map(PathBuf::from).unwrap_or(up3)
-        }
-    });
+    // 빈 값·공백뿐인 값은 미설정으로 보고 실행 파일 기준 기본 경로를 쓴다(#903).
+    let rust_root = std::env::var("KLAW_RUST_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if up3.join("Cargo.toml").is_file() && up3.join("klaw-build").is_dir() {
+                up3
+            } else {
+                up3.parent().map(PathBuf::from).unwrap_or(up3)
+            }
+        });
     let mut bins = HashMap::new();
     for (crate_, exe) in BINS {
         let exe_name = format!("{exe}{}", std::env::consts::EXE_SUFFIX);
@@ -865,6 +959,48 @@ fn read_json(p: &Path) -> R<Value> {
 
 fn write_bytes(p: &Path, b: &[u8]) -> R<()> {
     fs::write(p, b).map_err(|x| format!("{}: {x}", p.display()))
+}
+
+/// 같은 디렉터리 고유 임시 파일에 쓰고 fsync 한 뒤 rename 한다 (#911).
+fn write_bytes_atomic(p: &Path, b: &[u8]) -> R<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = STATUS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = p.as_os_str().to_owned();
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        let mut f = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(format!("{}: {e}", tmp.display()));
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        };
+        let res = (|| -> R<()> {
+            f.write_all(b).map_err(|x| format!("{}: {x}", tmp.display()))?;
+            f.sync_all().map_err(|x| format!("{}: {x}", tmp.display()))?;
+            drop(f);
+            fs::rename(&tmp, p).map_err(|x| format!("{}: {x}", p.display()))?;
+            if let Some(parent) = p.parent() {
+                if let Ok(df) = fs::File::open(parent) {
+                    let _ = df.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return res;
+    }
+    Err(last_err.unwrap_or_else(|| format!("{}: 임시 파일 경로 확보 실패", p.display())))
 }
 
 fn lines(p: &Path) -> R<BufReader<File>> {
@@ -1661,7 +1797,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut hits = Spool::new(tmp.join("hits.jsonl"))?;
 
     // 1. 이전 캐시를 한 항목씩 읽어, 지금 파일과 해시가 같은 것만 꺼낸다
-    let dbg = std::env::var("KLAW_BUILD_DEBUG").is_ok();
+    let dbg = env_flag("KLAW_BUILD_DEBUG", false);
     let mut writer = if b.a.parse_cache_readonly {
         None
     } else {
@@ -3180,7 +3316,7 @@ fn can_dag_parallel_with(
 }
 
 fn can_dag_parallel(b: &Build) -> bool {
-    if std::env::var("KLAW_DAG").as_deref() == Ok("0") {
+    if !env_flag("KLAW_DAG", true) {
         return false;
     }
     let laws_bytes = fs::metadata(b.laws_p()).map(|m| m.len()).unwrap_or(0);
@@ -4090,7 +4226,11 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
     if !lean_dir.is_dir() {
         return 0;
     }
-    let lake_exe = std::env::var("LAKE").unwrap_or_else(|_| "lake".into());
+    // 빈 값·공백뿐인 값은 미설정으로 보고 기본 `lake` 를 쓴다(#903: 빈 명령으로 실패하던 문제).
+    let lake_exe = std::env::var("LAKE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "lake".into());
     let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
     let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> (i32, Vec<u8>) {
         match Command::new(&lake_exe)
@@ -4109,7 +4249,12 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
                 }
                 (out.status.code().unwrap_or(1), combined)
             }
-            Err(_) => (1, Vec::new()),
+            Err(e) => {
+                // 실행 실패 이유를 삼키지 않고 표준오류와 lake.log 에 남긴다(#903).
+                let msg = format!("klaw-build: lake 실행 실패 ({lake_exe}): {e}\n");
+                let _ = std::io::stderr().write_all(msg.as_bytes());
+                (1, msg.into_bytes())
+            }
         }
     };
     let mut all_logs: Vec<u8> = Vec::new();
@@ -4359,7 +4504,7 @@ where
         }
     }
     let total_init = effective_total_jobs(base_jobs);
-    let dag_off = std::env::var("KLAW_DAG").ok().as_deref() == Some("0");
+    let dag_off = !env_flag("KLAW_DAG", true);
     let seq_mode = base_jobs == 1 || max_parallel == 1 || dag_off;
     let conc_cap = if seq_mode {
         1usize
@@ -4738,6 +4883,14 @@ fn run_full(argv: &[String]) -> i32 {
             return 1;
         }
     };
+    // 같은 영속 캐시를 공유하는 다른 out 빌드와의 GC·레코드 삭제 경합을 막는다 (#911).
+    let _cache_lock = match acquire_cache_dir_lock(cache_dir.as_deref()) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("klaw-build full: {msg}");
+            return 1;
+        }
+    };
     if date.is_empty() {
         if let Some(name) = snap_p.file_name().and_then(|s| s.to_str()) {
             date = path_date(name);
@@ -4817,7 +4970,9 @@ fn run_full(argv: &[String]) -> i32 {
             st.as_object_mut().unwrap().insert("ordin_shards".into(), json!(shard_names_status));
         }
         let p = out_status.join("build_status.json");
-        let _ = write_bytes(&p, &indent1(&st));
+        if let Err(e) = write_bytes_atomic(&p, &indent1(&st)) {
+            eprintln!("klaw-build: build_status.json 쓰기 실패: {e}");
+        }
     });
     save_status(&[], "running");
 
@@ -5753,6 +5908,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let cache_dir_opt = a
+        .cache_dir
+        .clone()
+        .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
+    let _cache_lock = match acquire_cache_dir_lock(cache_dir_opt.as_deref()) {
+        Ok(l) => l,
+        Err(m) => {
+            eprintln!("klaw-build: {m}");
+            std::process::exit(1);
+        }
+    };
     let mut b = match Build::new(a, env) {
         Ok(x) => x,
         Err(m) => {
@@ -6146,6 +6312,49 @@ mod tests {
         assert_ne!(s1, "06e70337dd8be46f");
         assert_ne!(p1, "2da0c2e6ae02b01d");
         assert_ne!(pipe1, "84de0d78d62e161a");
+        // 끄는 값 철자는 대소문자를 가리지 않는다(#903).
+        let (_, s_upper, _, _, pipe_upper) = compute_cache_versions(false, None, Some("FALSE"));
+        let (_, s_off, _, _, pipe_off) = compute_cache_versions(false, None, Some("off"));
+        assert_eq!(s_upper, s_off);
+        assert_eq!(pipe_upper, pipe_off);
+        assert_ne!(s_upper, s1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_903_env_flag_tokens_and_kiwi_env_paths() {
+        let key = "KLAW_BUILD_TEST_FLAG_903";
+        for off in ["0", "false", "FALSE", "off", "no", "disabled", ""] {
+            std::env::set_var(key, off);
+            assert!(!env_flag(key, true) || off.is_empty(), "{off}");
+            if off.is_empty() {
+                assert!(env_flag(key, true), "빈 값은 기본값");
+            }
+        }
+        std::env::set_var(key, "1");
+        assert!(env_flag(key, false));
+        std::env::set_var(key, "flase");
+        assert!(!env_flag(key, false));
+        std::env::remove_var(key);
+
+        assert!(matches!(env_kiwi_path_os("X", None), KiwiEnvPath::Unset));
+        assert!(matches!(
+            env_kiwi_path_os("X", Some(std::ffi::OsString::from(""))),
+            KiwiEnvPath::Unset
+        ));
+        assert!(matches!(
+            env_kiwi_path_os("X", Some(std::ffi::OsString::from("/nope"))),
+            KiwiEnvPath::Value(_)
+        ));
+        // 지정한 경로가 없으면 시스템 후보로 폴백하지 않고 오류를 돌려준다(#903).
+        let dir = mk_temp_dir("kiwi903");
+        let missing = dir.join("missing").to_string_lossy().into_owned();
+        assert!(check_kiwi_lib_path(&missing).is_err());
+        assert!(check_kiwi_model_path(&missing).is_err());
+        let lib = dir.join("libkiwi.so");
+        fs::write(&lib, b"x").unwrap();
+        assert!(check_kiwi_lib_path(lib.to_str().unwrap()).is_ok());
+        assert!(check_kiwi_model_path(dir.to_str().unwrap()).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6245,6 +6454,20 @@ mod tests {
         assert!(DirLock::try_acquire(&dir).is_err());
         drop(l1);
         let _l2 = DirLock::try_acquire(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #911: out 이 달라도 같은 영속 캐시를 공유하는 두 빌드는 동시에 돌면 GC·레코드 삭제가 겹친다.
+    #[test]
+    fn issue_911_shared_cache_dir_lock_excludes_second_build() {
+        let dir = mk_temp_dir("cache_lock");
+        let cache = dir.join("cache");
+        let cache_s = cache.to_string_lossy().into_owned();
+        let l1 = acquire_cache_dir_lock(Some(&cache_s)).unwrap();
+        #[cfg(unix)]
+        assert!(acquire_cache_dir_lock(Some(&cache_s)).is_err());
+        drop(l1);
+        let _l2 = acquire_cache_dir_lock(Some(&cache_s)).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

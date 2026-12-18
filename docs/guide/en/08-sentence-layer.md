@@ -5,7 +5,7 @@ lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
 updated: 2026-12-18
-basis_commit: 7c234c01bcf1
+basis_commit: c7389bf8dd31
 sources:
   - rust/ksem-front/src/lib.rs
   - rust/ksem-earley/src/lib.rs
@@ -56,6 +56,8 @@ Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` �
 | `nouns` | Words that may also be read as nouns. The original tags stay, and every resulting reading is kept | "주식의 **분할** 또는 병합" |
 
 A sentence read this way records the rules it used in `norm`, and each rule records its source sentence in `src`.
+
+Spacing rules for `…외에` apply to every tail form (particles such as `는`·`도`·`만`·`까지`·`라도`·`조차` after `외에`·`이외에`, as well as adnominal `외의`·`이외의`) of each stem in the table; `외에` after a stem that is not in the table is left alone. Rules with an empty `find`, with `find` equal to `to`, or with leading/trailing whitespace, and nouns containing whitespace or commas, are dropped at load time.
 
 `klaw-tools propose-norm-rules` collects candidates (`propose`) and filters them (`gate`). `propose` derives candidates from the word frequencies of sentences that already parse; the LLM options (`--model`, `--jobs`, …) are rejected rather than ignored. A person's candidates go through the same gate with `--proposals`. The gate records accepted/rejected, the reason and the gain in `verdict.jsonl`, and `--accept` appends the accepted candidates to `ksem/norm_rules.json`. The build reads only the accepted table.
 

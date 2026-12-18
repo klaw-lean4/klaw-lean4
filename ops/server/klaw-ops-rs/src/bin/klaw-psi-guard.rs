@@ -494,7 +494,7 @@ fn tokenize_args_partial(raw: &str) -> (Vec<String>, Option<String>) {
 
 /// 설정 파일에서 멈출 대상을 읽는다. 값은 `PSI_ARGS=--freeze "<cgroup>" --stop <unit>` 꼴이다.
 ///
-/// 이 파일의 다른 키(`MENTION`·`DCARD_DIR`·`CHANNEL`)는 알림기가 직접 읽으므로 건드리지 않는다.
+/// 이 파일의 다른 키(`CHANNEL`)는 알림기가 직접 읽으므로 건드리지 않는다.
 pub fn config_targets(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let (freeze, stop, err) = config_targets_partial(path);
     match err {
@@ -1167,7 +1167,7 @@ mod tests {
     fn test_issue_805_config_targets_reads_psi_args_only() {
         let p = write_cfg(
             "ok",
-            "MENTION=someone\nPSI_ARGS=--freeze \"app.slice/my build.service\" --stop search.service\n",
+            "CHANNEL=builds\nPSI_ARGS=--freeze \"app.slice/my build.service\" --stop search.service\n",
         );
         assert_eq!(
             config_targets(&p).unwrap(),

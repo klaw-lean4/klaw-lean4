@@ -15,7 +15,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -93,8 +92,15 @@ impl StatusStore {
     }
 
     /// 다른 타깃의 기록을 지우지 않는다. `status.json` 이 손상됐거나 객체가 아니면 쓰지 않고 오류를 낸다 (#767).
+    /// 읽기·고치기·쓰기를 파일 잠금으로 직렬화해 다른 프로세스의 기록도 덮어쓰지 않는다 (#911).
     pub async fn update(&self, target: &str, mut info: serde_json::Value) -> Result<()> {
         let _g = self.lock.lock().await;
+        let lock_path = self
+            .path
+            .parent()
+            .map(|p| p.join(".status.lock"))
+            .unwrap_or_else(|| std::path::PathBuf::from(".status.lock"));
+        let _flock = crate::fsutil::lock_exclusive_file_async(lock_path).await?;
         let mut root: serde_json::Map<String, serde_json::Value> = match std::fs::read(&self.path) {
             Ok(raw) => match serde_json::from_slice::<serde_json::Value>(&raw) {
                 Ok(serde_json::Value::Object(m)) => m,
@@ -243,6 +249,17 @@ fn load_unavailable(path: &Path) -> Result<HashSet<String>> {
 
 fn unavailable_hit(set: &HashSet<String>, serial: &str, eff: &str, route: &str) -> bool {
     set.contains(&unavail_key(serial, eff, route)) || set.contains(&unavail_key(serial, "*", route))
+}
+
+/// unavailable 기록을 파일에 쓰고 flush·fsync 까지 마쳐야 성공으로 본다 (#911).
+/// 쓰기 오류를 버리고 카운터만 올리면 phase 가 done 이 되고 기록만 조용히 사라진다.
+fn write_unavail_record(uf: &mut std::fs::File, rec: &UnavailRecord) -> Result<(), String> {
+    use std::io::Write;
+    let line = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+    writeln!(uf, "{line}").map_err(|e| e.to_string())?;
+    uf.flush().map_err(|e| e.to_string())?;
+    uf.sync_data().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn load_prev_eff_map(reuse_dir: &Path) -> Result<HashMap<String, String>> {
@@ -1158,6 +1175,36 @@ pub async fn run_target(
     let out_dir = cfg.snapshot.join(spec.dir_name);
     let body_dir = out_dir.join("body");
     std::fs::create_dir_all(&out_dir)?;
+    // 같은 스냅샷에 두 수집 과정이 겹치면 status·catalog·본문 캐시 삭제가 서로를 덮어쓴다.
+    // 스냅샷 디렉터리 단위 배타 잠금으로 전체 실행을 직렬화한다 (#911).
+    // 잠금 대기는 종료 신호를 보며 블로킹 풀에서 한다: 동기 flock 으로 기다리면
+    // SIGINT/SIGTERM 을 받아도 앞 프로세스가 끝날 때까지 종료하지 못하고,
+    // 같은 스냅샷 동시 태스크에서는 Tokio 워커가 막힌다.
+    let lock_path = cfg.snapshot.join(".fetch.lock");
+    let shutdown_wait = shutdown.clone();
+    let snapshot_lock = tokio::task::spawn_blocking(move || {
+        crate::fsutil::lock_exclusive_file_cancellable(&lock_path, &shutdown_wait)
+    })
+    .await
+    .map_err(|e| anyhow!("snapshot lock task: {e}"))??;
+    let Some(_snapshot_lock) = snapshot_lock else {
+        let msg = format!("target {} interrupted while waiting for snapshot lock", spec.dir_name);
+        let _ = status
+            .update(
+                spec.dir_name,
+                serde_json::json!({
+                    "phase": "interrupted",
+                    "interrupted": true,
+                    "error": &msg,
+                }),
+            )
+            .await;
+        return Err(anyhow::Error::new(TargetRunError {
+            message: msg,
+            pure_interrupt: true,
+            status_recorded: true,
+        }));
+    };
 
     if shutdown.load(Ordering::Relaxed) {
         let msg = format!("target {} interrupted before start", spec.dir_name);
@@ -1482,18 +1529,27 @@ pub async fn run_target(
                         match validate_body_xml(&data, spec, &it, exp_serial, true) {
                             XmlVerdict::Valid => {}
                             XmlVerdict::Unavailable(reason) => {
-                                unavail_now.fetch_add(1, Ordering::Relaxed);
                                 let rec = UnavailRecord {
-                                    serial: it.serial,
-                                    name: it.name,
+                                    serial: it.serial.clone(),
+                                    name: it.name.clone(),
                                     reason,
                                     eff: item_eff.clone(),
                                     route,
                                 };
-                                if let Ok(line) = serde_json::to_string(&rec) {
-                                    let mut uf = unavail_file.lock().await;
-                                    let _ = writeln!(uf, "{line}");
-                                    let _ = uf.flush();
+                                let mut uf = unavail_file.lock().await;
+                                match write_unavail_record(&mut uf, &rec) {
+                                    Ok(()) => {
+                                        drop(uf);
+                                        unavail_now.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        drop(uf);
+                                        failed_vec.lock().await.push(FailRecord {
+                                            serial: it.serial,
+                                            name: it.name,
+                                            error: format!("unavailable 기록 실패: {e}"),
+                                        });
+                                    }
                                 }
                                 return;
                             }
@@ -1577,18 +1633,27 @@ pub async fn run_target(
                         }
                     }
                     Err(FetchError::Unavailable(reason)) => {
-                        unavail_now.fetch_add(1, Ordering::Relaxed);
                         let rec = UnavailRecord {
-                            serial: it.serial,
-                            name: it.name,
+                            serial: it.serial.clone(),
+                            name: it.name.clone(),
                             reason,
                             eff: item_eff.clone(),
                             route,
                         };
-                        if let Ok(line) = serde_json::to_string(&rec) {
-                            let mut uf = unavail_file.lock().await;
-                            let _ = writeln!(uf, "{line}");
-                            let _ = uf.flush();
+                        let mut uf = unavail_file.lock().await;
+                        match write_unavail_record(&mut uf, &rec) {
+                            Ok(()) => {
+                                drop(uf);
+                                unavail_now.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                drop(uf);
+                                failed_vec.lock().await.push(FailRecord {
+                                    serial: it.serial,
+                                    name: it.name,
+                                    error: format!("unavailable 기록 실패: {e}"),
+                                });
+                            }
                         }
                     }
                     Err(FetchError::Fatal(err)) => {
@@ -1889,19 +1954,28 @@ async fn run_nts_batch(
                     }
                 }
                 Some(Ok((_, reason))) => {
-                    nts_unavail.fetch_add(1, Ordering::Relaxed);
                     consec_fails.store(0, Ordering::Relaxed);
                     let rec = UnavailRecord {
-                        serial: it.serial,
-                        name: it.name,
+                        serial: it.serial.clone(),
+                        name: it.name.clone(),
                         reason,
                         eff: it.eff.clone(),
                         route: ROUTE_NTS,
                     };
-                    if let Ok(line) = serde_json::to_string(&rec) {
-                        let mut uf = unavail_file.lock().await;
-                        let _ = writeln!(uf, "{line}");
-                        let _ = uf.flush();
+                    let mut uf = unavail_file.lock().await;
+                    match write_unavail_record(&mut uf, &rec) {
+                        Ok(()) => {
+                            drop(uf);
+                            nts_unavail.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            drop(uf);
+                            failed_vec.lock().await.push(FailRecord {
+                                serial: it.serial.clone(),
+                                name: it.name.clone(),
+                                error: format!("unavailable 기록 실패: {e}"),
+                            });
+                        }
                     }
                 }
                 Some(Err(err)) => {
@@ -2894,6 +2968,53 @@ mod tests {
         );
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #911: 스냅샷 디렉터리 잠금 없이 두 수집 과정이 겹치면 status.json 의 다른 타깃 기록을
+    /// 잃고, 본문 캐시 삭제가 방금 쓴 본문을 지운다. 파일 잠금이 갱신을 직렬화해야 한다.
+    #[tokio::test]
+    async fn status_store_serializes_concurrent_updates() {
+        let tmp = std::env::temp_dir().join(format!("klaw_911_status_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        let s1 = StatusStore::new(&snap);
+        let s2 = StatusStore::new(&snap);
+        let a = async {
+            for i in 0..20 {
+                s1.update(&format!("a{i}"), serde_json::json!({"phase": "body"})).await.unwrap();
+            }
+        };
+        let b = async {
+            for i in 0..20 {
+                s2.update(&format!("b{i}"), serde_json::json!({"phase": "body"})).await.unwrap();
+            }
+        };
+        tokio::join!(a, b);
+        let txt = std::fs::read_to_string(snap.join("status.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        let obj = v.as_object().unwrap();
+        assert_eq!(obj.len(), 40, "겹친 status 갱신이 서로를 덮어썼다");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_unavail_record_propagates_write_errors() {
+        let tmp = std::env::temp_dir().join(format!("klaw_911_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("unavailable.jsonl");
+        std::fs::write(&p, "").unwrap();
+        let mut f = std::fs::File::open(&p).unwrap();
+        let rec = UnavailRecord {
+            serial: "1".into(),
+            name: "x".into(),
+            reason: "y".into(),
+            eff: "".into(),
+            route: ROUTE_LAW,
+        };
+        assert!(write_unavail_record(&mut f, &rec).is_err(), "쓰기 오류를 성공으로 보면 안 된다");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

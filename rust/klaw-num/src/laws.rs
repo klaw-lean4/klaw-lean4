@@ -65,6 +65,8 @@ pub struct Law {
     pub dup_articles: HashSet<i64>,
     /// 같은 번호로 두 번 이상 나온 (조 코드, 항 번호) (#817).
     pub dup_paras: HashSet<(i64, i64)>,
+    /// 같은 항 안에서 같은 번호로 두 번 이상 나온 (조 코드, 항 번호, 호 번호) (#867).
+    pub dup_items: HashSet<(i64, i64, i64)>,
 }
 
 /// 문자열 칸. 없거나 null 이면 빈 문자열, 그 밖의 형이면 멈춘다(#754).
@@ -111,13 +113,21 @@ fn arr<'a>(v: Option<&'a Value>, what: &str) -> &'a [Value] {
 }
 
 fn para_array_has_text(ps: &[Value]) -> bool {
+    // #867: 형이 틀린 본문을 빈 본문으로 보아 문맥 골격에서 조를 통째로 빠뜨리지 않게, 형 검사를 먼저 한다.
+    let has = |v: Option<&Value>, what: &str| -> bool {
+        match v {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(other) => panic!("{} 이(가) 문자열이 아니다: {}", what, other),
+        }
+    };
     ps.iter().any(|p| {
-        p.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
+        has(p.get("text"), "항 text")
             || arr(p.get("items"), "항 items").iter().any(|it| {
-                it.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
+                has(it.get("text"), "호 text")
                     || arr(it.get("subs"), "호 subs")
                         .iter()
-                        .any(|s| s.get("text").and_then(|x| x.as_str()).is_some_and(|t| !t.is_empty()))
+                        .any(|s| has(s.get("text"), "목 text"))
             })
     })
 }
@@ -147,8 +157,13 @@ impl Law {
         let mut seen_codes: HashSet<i64> = HashSet::new();
         let mut dup_articles: HashSet<i64> = HashSet::new();
         let mut dup_paras: HashSet<(i64, i64)> = HashSet::new();
+        let mut dup_items: HashSet<(i64, i64, i64)> = HashSet::new();
         for a in raw_articles {
             let code = i_of(a.get("code"), "조 번호");
+            // #867: 표현할 수 없는 조 위치(음수·0·제0조꼴)를 그대로 받지 않는다.
+            if code < 1000 {
+                panic!("조 코드(code)가 표현할 수 없는 위치다: {}", code);
+            }
             let deleted = truthy(a.get("deleted"));
             // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다.
             if !deleted {
@@ -231,29 +246,51 @@ impl Law {
                 }
                 continue;
             }
-            let paras = raw_paras
-                .iter()
-                .map(|p| Para {
-                    no: i_of(p.get("no"), "항 번호"),
-                    text: s_of(p.get("text"), "항 text"),
-                    deleted: truthy(p.get("deleted")),
-                    items: arr(p.get("items"), "항 items")
-                        .iter()
-                        .map(|it| Item {
-                            no: i_of(it.get("no"), "호 번호"),
-                            text: s_of(it.get("text"), "호 text"),
-                            deleted: truthy(it.get("deleted")),
-                            subs: arr(it.get("subs"), "호 subs")
-                                .iter()
-                                .map(|s| Sub {
-                                    text: s_of(s.get("text"), "목 text"),
-                                    deleted: truthy(s.get("deleted")),
-                                })
-                                .collect(),
-                        })
-                        .collect(),
-                })
-                .collect();
+            let mut paras = Vec::new();
+            for p in raw_paras {
+                let pno = i_of(p.get("no"), "항 번호");
+                let ptext = s_of(p.get("text"), "항 text");
+                let pdel = truthy(p.get("deleted"));
+                let mut items = Vec::new();
+                let mut seen_items: HashSet<i64> = HashSet::new();
+                for it in arr(p.get("items"), "항 items") {
+                    let ino = i_of(it.get("no"), "호 번호");
+                    // #867: 호 번호는 호*1000+갈래의 양수만 표현할 수 있다.
+                    if ino < 1000 {
+                        panic!("호 번호(no)가 표현할 수 없는 위치다: {}", ino);
+                    }
+                    let idel = truthy(it.get("deleted"));
+                    if !deleted
+                        && !skeleton_skip
+                        && !idel
+                        && !seen_items.insert(ino)
+                        && dup_items.insert((code, pno, ino))
+                    {
+                        eprintln!(
+                            "경고: 법령 {} ({:?}) 조 {} 항 {} 의 호 번호가 중복된다: {}",
+                            id, name, code, pno, ino
+                        );
+                    }
+                    items.push(Item {
+                        no: ino,
+                        text: s_of(it.get("text"), "호 text"),
+                        deleted: idel,
+                        subs: arr(it.get("subs"), "호 subs")
+                            .iter()
+                            .map(|s| Sub {
+                                text: s_of(s.get("text"), "목 text"),
+                                deleted: truthy(s.get("deleted")),
+                            })
+                            .collect(),
+                    });
+                }
+                // #867: 항 번호는 1 이상만 표현한다. 다만 klaw-xml 이 항 없이 바로 호를 둘 때
+                // 만드는 의사 항(no 0, 빈 본문, 호 있음)은 허용한다.
+                if pno < 0 || (pno == 0 && !(ptext.is_empty() && !items.is_empty())) {
+                    panic!("항 번호(no)가 표현할 수 없는 위치다: {}", pno);
+                }
+                paras.push(Para { no: pno, text: ptext, deleted: pdel, items });
+            }
             articles.push(Article {
                 code,
                 title: s_of(a.get("title"), "조 title"),
@@ -306,6 +343,7 @@ impl Law {
             codes_sorted,
             dup_articles,
             dup_paras,
+            dup_items,
         }
     }
 }
@@ -325,7 +363,8 @@ pub const INVALID_CODE: i64 = -1;
 
 pub fn encode_branch(no: i64, sub: i64) -> i64 {
     // #817: 표현할 수 없는 갈래를 기본 위치(0)로 접으면 엉뚱한 조와 짝지어진다.
-    if no < 0 || !(0..=BRANCH_MAX).contains(&sub) {
+    // #867: 번호 0 이하도 기본 위치(0)나 빈 위치와 겹치므로 받지 않는다.
+    if no <= 0 || !(0..=BRANCH_MAX).contains(&sub) {
         return INVALID_CODE;
     }
     match no.checked_mul(1000).and_then(|x| x.checked_add(sub)) {

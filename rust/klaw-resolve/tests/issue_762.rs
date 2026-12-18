@@ -7,8 +7,21 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_klaw-resolve")
+fn bin() -> String {
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_klaw-resolve") {
+        return p;
+    }
+    // `--test` 로 이 시험만 빌드하면 Cargo 가 이 변수를 정의하지 않는다: 산출물 폴더를 거슬러 올라가 찾는다.
+    let exe = std::env::current_exe().expect("current exe");
+    let mut dir = exe.parent().map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let cand = d.join("klaw-resolve");
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    panic!("klaw-resolve 실행 파일을 찾지 못했다")
 }
 
 /// 조 셋짜리 작은 말뭉치. `A` 는 자기 제2조를, `C` 는 문맥 전용 `을법`(B)의 제1조를 인용한다.

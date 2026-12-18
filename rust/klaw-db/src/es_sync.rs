@@ -7,6 +7,195 @@ use std::collections::HashMap;
 use crate::es_index::{article_row_to_es_doc, EsClient};
 use crate::pg_client::{sql_quote_str, PgClient};
 
+/// 같은 consumer 로 동기화·재색인을 돌리는 과정끼리 직렬화하는 잠금 (#911).
+/// 잠금이 없으면 한쪽이 옛 조문을 읽고 멈춘 사이 다른 쪽이 삭제·교체를 반영해 워터마크를 올린 뒤,
+/// 먼저 쪽이 늦게 bulk 를 써서 삭제됐거나 교체된 문서를 되살리고 워터마크는 지나가 재처리되지 않는다.
+/// 내부 `File` 이 닫힐 때 커널이 `flock` 잠금을 자동 해제한다.
+pub struct SyncRunLock(#[allow(dead_code)] Option<std::fs::File>);
+
+#[cfg(unix)]
+fn libc_free_flock(fd: i32, op: i32) -> i32 {
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    unsafe { flock(fd, op) }
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+fn default_es_sync_lock_dir() -> Result<std::path::PathBuf> {
+    if let Some(dir) = std::env::var("KLAW_ES_SYNC_LOCK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        return Ok(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let uid = current_euid();
+        let dir = std::env::temp_dir().join(format!("klaw-es-sync-uid-{uid}"));
+        if std::fs::symlink_metadata(&dir).is_err() {
+            let mut db = std::fs::DirBuilder::new();
+            db.recursive(true).mode(0o700);
+            db.create(&dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        }
+        let md = std::fs::symlink_metadata(&dir)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            bail!("잠금 디렉터리 {} 가 정규 디렉터리가 아닙니다", dir.display());
+        }
+        if md.uid() != uid {
+            bail!("잠금 디렉터리 {} 소유자가 현재 사용자({uid})가 아닙니다", dir.display());
+        }
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::env::temp_dir())
+    }
+}
+
+fn consumer_lock_path_in(dir: &std::path::Path, consumer: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(consumer.as_bytes());
+    let mut hex = String::new();
+    for b in h.iter().take(12) {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    // 기본 임시 디렉터리는 다중 UID 가 공유한다. 파일 이름에 UID 를 넣지 않으면
+    // 먼저 만든 다른 UID 의 파일 때문에 fs.protected_regular 로 영구 EACCES 가 된다.
+    // UID 가 다르면 잠금도 갈리므로, 계정을 넘나드는 직렬화가 필요하면
+    // KLAW_ES_SYNC_LOCK_DIR 을 공유 디렉터리로 지정해야 한다(네임스페이스 간도 마찬가지).
+    #[cfg(unix)]
+    let uid = unsafe { libc_getuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    dir.join(format!("klaw-es-sync-{uid}-{hex}.lock"))
+}
+
+fn consumer_lock_path(consumer: &str) -> Result<std::path::PathBuf> {
+    let dir = default_es_sync_lock_dir()?;
+    Ok(consumer_lock_path_in(&dir, consumer))
+}
+
+/// 심볼릭 링크를 따라가지 않고 정규 잠금 파일을 연다 (#911).
+fn open_lock_file_no_follow(path: &std::path::Path) -> Result<std::fs::File> {
+    for _ in 0..8 {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let sm = match std::fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => {
+                        return Err(anyhow::anyhow!("잠금 파일 {} 확인 실패: {e2}", path.display()))
+                    }
+                };
+                if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+                    bail!("잠금 파일 {} 자리에 심볼릭 링크 또는 비정규 항목이 있습니다", path.display());
+                }
+                let f = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+                    Ok(f) => f,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => {
+                        return Err(anyhow::anyhow!("잠금 파일 {} 열기 실패: {e2}", path.display()))
+                    }
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fm = f
+                        .metadata()
+                        .map_err(|e2| anyhow::anyhow!("잠금 파일 {} 메타데이터 실패: {e2}", path.display()))?;
+                    if !fm.file_type().is_file() || fm.dev() != sm.dev() || fm.ino() != sm.ino() {
+                        continue;
+                    }
+                }
+                return Ok(f);
+            }
+            Err(e) => return Err(anyhow::anyhow!("잠금 파일 {} 열기 실패: {e}", path.display())),
+        }
+    }
+    bail!("잠금 파일 {} 를 안전하게 열지 못했습니다", path.display())
+}
+
+#[cfg(unix)]
+fn libc_getuid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(test)]
+fn try_acquire_consumer_lock(consumer: &str) -> Result<Option<SyncRunLock>> {
+    check_consumer(consumer)?;
+    let path = consumer_lock_path(consumer)?;
+    let f = open_lock_file_no_follow(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if libc_free_flock(f.as_raw_fd(), 2 | 4) == 0 {
+                return Ok(Some(SyncRunLock(Some(f))));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(anyhow::anyhow!("flock {}: {e}", path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        Ok(Some(SyncRunLock(None)))
+    }
+}
+
+pub fn acquire_consumer_lock(consumer: &str) -> Result<SyncRunLock> {
+    check_consumer(consumer)?;
+    let path = consumer_lock_path(consumer)?;
+    let f = open_lock_file_no_follow(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if libc_free_flock(f.as_raw_fd(), 2) == 0 {
+                return Ok(SyncRunLock(Some(f)));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::anyhow!("flock {}: {e}", path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        Ok(SyncRunLock(None))
+    }
+}
+
 fn articles_by_mst_sql(mst: &str) -> String {
     format!(
         "SELECT a.mst, a.law_id, l.kind, l.level, v.name AS law_name, \
@@ -464,6 +653,18 @@ fn sync_outbox_inner(
     batch_size: usize,
     bulk_chunk: usize,
 ) -> Result<SyncOutcome> {
+    let _lock = acquire_consumer_lock(consumer)?;
+    sync_outbox_inner_unlocked(pg, es, target_index, consumer, batch_size, bulk_chunk)
+}
+
+fn sync_outbox_inner_unlocked(
+    pg: &PgClient,
+    es: &EsClient,
+    target_index: &str,
+    consumer: &str,
+    batch_size: usize,
+    bulk_chunk: usize,
+) -> Result<SyncOutcome> {
     // 쉼표 목록·와일드카드·상위 경로 형태가 색인 이름 하나로 둔갑하지 못하게 한다 (#740).
     check_index_name("--target", target_index)?;
     check_consumer(consumer)?;
@@ -674,6 +875,7 @@ pub fn full_reindex(
     if new_index == alias {
         bail!("--new-index ({new_index}) 는 --alias ({alias}) 와 같을 수 없습니다");
     }
+    let _lock = acquire_consumer_lock(consumer)?;
     let active_targets = es.get_alias_targets(alias)?;
     let catchup_consumer = format!("{consumer}#reindex:{new_index}");
     if active_targets.iter().any(|idx| idx == new_index) {
@@ -2257,5 +2459,32 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #911: 같은 consumer 로 두 과정이 겹쳐 돌면 한쪽의 늦은 bulk 가 삭제·교체된 문서를 되살린다.
+    #[test]
+    fn issue_911_sync_consumer_lock_excludes_second_process() {
+        let c = format!("es-lock-test-911-{}", std::process::id());
+        let l1 = try_acquire_consumer_lock(&c).unwrap().expect("첫 잠금");
+        assert!(
+            try_acquire_consumer_lock(&c).unwrap().is_none(),
+            "다른 과정이 같은 consumer 동기화에 동시에 들어갈 수 있다"
+        );
+        drop(l1);
+        assert!(try_acquire_consumer_lock(&c).unwrap().is_some());
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("klaw_es_lock_sym_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"keep").unwrap();
+            let lock_p = consumer_lock_path_in(&dir, "sym-consumer");
+            std::os::unix::fs::symlink(&victim, &lock_p).unwrap();
+            assert!(open_lock_file_no_follow(&lock_p).is_err(), "심볼릭 링크 잠금 파일은 거부해야 함");
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

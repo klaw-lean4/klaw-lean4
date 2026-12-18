@@ -369,4 +369,127 @@ rc=0
 PATH="$inst_dir/mock_bin:$PATH" bash "$inst_dir/scripts/install.sh" --deps-only > /dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || { echo "install.sh --deps-only with missing lean-toolchain unexpectedly succeeded"; exit 1; }
 
+# 9. ops/ 제외 분기(체크아웃 누락 실패 vs 아카이브·이미지 건너뜀) 및 최상위 설정(.gitignore·.gitattributes) 검증 (#786)
+ops_missing_git_dir="$tmp_root/ops_missing_git_dir"
+mkdir -p "$ops_missing_git_dir/.git"
+reset_state
+if run_ops_checks 1 "$ops_missing_git_dir" > /dev/null 2>&1; then
+  echo "missing ops/ in .git directory checkout unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops/ in .git directory checkout did not set fail"; exit 1; }
+
+ops_missing_git_file="$tmp_root/ops_missing_git_file"
+mkdir -p "$ops_missing_git_file"
+printf 'gitdir: /tmp/fake-wt\n' > "$ops_missing_git_file/.git"
+reset_state
+if run_ops_checks 1 "$ops_missing_git_file" > /dev/null 2>&1; then
+  echo "missing ops/ in worktree .git file checkout unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops/ in worktree .git file checkout did not set fail"; exit 1; }
+
+ops_archive_dir="$tmp_root/ops_archive_dir"
+mkdir -p "$ops_archive_dir"
+reset_state
+ops_skip_msg=$(run_ops_checks 1 "$ops_archive_dir") || { echo "archive/image skip returned nonzero"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "archive/image skip unexpectedly set fail"; exit 1; }
+printf '%s\n' "$ops_skip_msg" | grep -q "건너뜀" || { echo "missing explicit skip message: $ops_skip_msg"; exit 1; }
+
+# 10. 최상위 설정 가드(.gitignore·.gitattributes·.dockerignore·.gemini) — #786, #898
+reset_state
+check_top_config "$root" || { echo "top config guard returned nonzero"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "top config guard failed on repo: ${failures[*]}"; exit 1; }
+
+top_fixture() {
+  local d=$1
+  mkdir -p "$d/.gemini"
+  cp "$root/.gemini/styleguide.md" "$d/.gemini/styleguide.md"
+  cp "$root/.gemini/config.yaml" "$d/.gemini/config.yaml"
+  cp "$root/.dockerignore" "$d/.dockerignore"
+  cp "$root/.gitignore" "$d/.gitignore"
+  cp "$root/.gitattributes" "$d/.gitattributes"
+}
+top_dir="$tmp_root/top_ok"
+top_fixture "$top_dir"
+reset_state
+top_log=$(check_top_config "$top_dir")
+[ "$fail" -eq 0 ] || { echo "top config fixture failed: ${failures[*]}"; exit 1; }
+printf '%s\n' "$top_log" | grep -q "건너뜀" || { echo "top config fixture must print explicit skip: $top_log"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_no_guide"
+top_fixture "$top_dir"
+rm "$top_dir/.gemini/styleguide.md"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on missing styleguide"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing styleguide was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_drafts"
+top_fixture "$top_dir"
+sed 's/include_drafts: false/include_drafts: true/' "$top_dir/.gemini/config.yaml" > "$top_dir/.gemini/config.yaml.tmp" \
+  && mv "$top_dir/.gemini/config.yaml.tmp" "$top_dir/.gemini/config.yaml"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on include_drafts: true"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "include_drafts: true was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_assets"
+top_fixture "$top_dir"
+printf "  - 'assets/**'\n" >> "$top_dir/.gemini/config.yaml"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on assets/** ignore"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "assets/** ignore pattern was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_ops"
+top_fixture "$top_dir"
+grep -vx 'ops' "$root/.dockerignore" > "$top_dir/.dockerignore"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on missing ops line"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops line in .dockerignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_ops_neg"
+top_fixture "$top_dir"
+printf '!ops\n' >> "$top_dir/.dockerignore"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on !ops negation"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "!ops negation in .dockerignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_broken_git"
+top_fixture "$top_dir"
+mkdir -p "$top_dir/.git"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on broken .git directory"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "broken .git directory was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_scope"
+top_fixture "$top_dir"
+grep -v 'scripts/check_runner.sh' "$root/.gemini/styleguide.md" > "$top_dir/.gemini/styleguide.md"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "styleguide without check_runner.sh scope was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_gitignore"
+top_fixture "$top_dir"
+grep -vx '\*\*/target/' "$root/.gitignore" > "$top_dir/.gitignore"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing **/target/ in .gitignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_gitattributes"
+top_fixture "$top_dir"
+grep -vx 'ops/ export-ignore' "$root/.gitattributes" > "$top_dir/.gitattributes"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing ops/ export-ignore in .gitattributes was not caught"; exit 1; }
+reset_state
+
 echo "check runner mutations ok"

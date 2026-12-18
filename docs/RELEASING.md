@@ -96,9 +96,9 @@ docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out ghcr.io/klaw-lean4/klaw
 ```bash
 # 필요한 것: Python 3.11+ (venv, 헤더), gcc, curl, tar
 #   Debian/Ubuntu: sudo apt-get install python3 python3-dev python3-venv gcc curl
-bash scripts/install.sh --check     # .venv 와 ~/.elan 에만 설치, 마지막에 CHECK OK
+bash scripts/install.sh --check     # 도구 체인(RUSTUP_HOME·CARGO_HOME·ELAN_HOME)에만 설치, 마지막에 CHECK OK
 ```
 
-`install.sh`는 시스템 패키지를 설치하지 않고, 저장소 안 `.venv`(또는 `KLAW_VENV`)와 `ELAN_HOME`(기본 `~/.elan`)에만 씁니다. 경로는 모두 인자와 환경변수로 받습니다.
+`install.sh`는 시스템 패키지를 설치하지 않고, 사용자 도구 체인 디렉터리(`ELAN_HOME` 기본 `~/.elan`, `RUSTUP_HOME` 기본 `~/.rustup`, `CARGO_HOME` 기본 `~/.cargo`)에만 씁니다. Python 가상환경(`.venv`·`KLAW_VENV`)은 만들지 않습니다(#903). 경로는 환경변수 `ELAN_HOME`·`RUSTUP_HOME`·`CARGO_HOME` 으로 받습니다.
 
 전체 코퍼스 빌드는 메모리를 많이 씁니다(자치법규 의미 단계 기준 작업당 약 6GB). 공용 서버에서는 메모리 상한을 걸고, 다른 전체 빌드와 함께 돌리지 않습니다.

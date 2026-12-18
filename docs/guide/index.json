@@ -86,8 +86,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8bbdd0",
-        "ko": "6169bc8bbdd0"
+        "en": "238337ad7d01",
+        "ko": "238337ad7d01"
       },
       "files": {
         "en": "docs/guide/en/02-law-basics.md",
@@ -350,8 +350,8 @@
     },
     {
       "basis_commit": {
-        "en": "14ca48d5a1ad",
-        "ko": "14ca48d5a1ad"
+        "en": "ce7a4196eceb",
+        "ko": "ce7a4196eceb"
       },
       "files": {
         "en": "docs/guide/en/07-structure-checks.md",
@@ -395,14 +395,14 @@
         "ko": "구조 검사"
       },
       "updated": {
-        "en": "2026-12-13",
-        "ko": "2026-12-13"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
       "basis_commit": {
-        "en": "7c234c01bcf1",
-        "ko": "7c234c01bcf1"
+        "en": "c7389bf8dd31",
+        "ko": "c7389bf8dd31"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",
@@ -513,8 +513,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8bbdd0",
-        "ko": "6169bc8bbdd0"
+        "en": "238337ad7d01",
+        "ko": "238337ad7d01"
       },
       "files": {
         "en": "docs/guide/en/10-numeric-checks.md",
@@ -572,8 +572,8 @@
     },
     {
       "basis_commit": {
-        "en": "04dfd237a62a",
-        "ko": "04dfd237a62a"
+        "en": "6f9ccb1471b4",
+        "ko": "6f9ccb1471b4"
       },
       "files": {
         "en": "docs/guide/en/11-lean-kernel.md",
@@ -634,14 +634,14 @@
         "ko": "Lean 커널 정리 해설"
       },
       "updated": {
-        "en": "2026-12-16",
-        "ko": "2026-12-16"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
       "basis_commit": {
-        "en": "8d57f4d3c6cb",
-        "ko": "8d57f4d3c6cb"
+        "en": "238337ad7d01",
+        "ko": "238337ad7d01"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
