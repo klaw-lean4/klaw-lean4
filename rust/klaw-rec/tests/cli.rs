@@ -440,3 +440,117 @@ fn output_inside_input_dirs_is_rejected() {
     assert!(std::fs::read_to_string(&ok_out).unwrap().contains("\"L1\""));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn jobs_and_window_bounds_are_enforced_904() {
+    let d = tmp("bounds_904");
+    let laws = d.join("no-such-laws.jsonl");
+    for (flag, value) in [("--jobs", "1025"), ("--window", "1048577")] {
+        let o = run(&d, &laws, &[flag, value]);
+        assert_eq!(o.status.code(), Some(2), "{flag} {value}: {}", stderr(&o));
+        assert!(stderr(&o).contains("상한"), "{flag} {value}: {}", stderr(&o));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_arg_is_usage_error_904() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let o = Command::new(BIN)
+        .arg(OsString::from_vec(vec![b'x', 0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(stderr(&o).contains("UTF-8"), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("panicked"), "{}", stderr(&o));
+}
+
+#[test]
+fn mid_run_failure_keeps_old_output_and_removes_temp_904() {
+    use std::io::Write;
+    let d = tmp("out_atomic_904");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws_path = d.join("laws.jsonl");
+    {
+        let mut f = std::fs::File::create(&laws_path).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&law("L1")).unwrap()).unwrap();
+        writeln!(f, "{{not json").unwrap();
+    }
+    let out = d.join("recs.jsonl");
+    std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
+    let o = run(&d, &laws_path, &["--out", out.to_str().unwrap(), "--window", "1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        b"{\"id\":\"OLD\"}\n",
+        "중간 실패에 옛 산출물이 사라지면 안 된다"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "임시 파일이 남았다: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn successful_run_commits_output_via_rename_904() {
+    let d = tmp("out_commit_904");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws = write_laws(&d, &[law("L1")]);
+    let out = d.join("recs.jsonl");
+    std::fs::write(&out, b"OLD\n").unwrap();
+    let o = run(&d, &laws, &["--out", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let body = std::fs::read_to_string(&out).unwrap();
+    assert!(body.contains("\"L1\""), "{body}");
+    assert!(!body.contains("OLD"), "{body}");
+    let leftovers: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "임시 파일이 남았다: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn empty_or_all_failing_laws_and_dir_out_preserve_existing_out_904() {
+    let d = tmp("out_preserve_on_exit1_904");
+    write_sem(&d, "L1", "abc", "v1");
+    let out = d.join("recs.jsonl");
+    std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
+
+    // 빈 입력·err 래퍼만 있는 입력·전건 실패 입력(exit 1) 모두 옛 `--out` 을 덮어쓰지 않고 임시 파일을 남기지 않는다.
+    let empty_laws = d.join("empty.jsonl");
+    std::fs::write(&empty_laws, "\n").unwrap();
+    let err_laws = d.join("err_only.jsonl");
+    std::fs::write(&err_laws, "{\"file\":\"bad.xml\",\"law\":null,\"err\":\"boom\"}\n").unwrap();
+    let fail_laws = write_laws(&d, &[law("NOPE")]);
+
+    for p in [&empty_laws, &err_laws, &fail_laws] {
+        let o = run(&d, p, &["--out", out.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(1), "{}: {}", p.display(), stderr(&o));
+        assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n", "{}", p.display());
+        let leftovers: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    // `--out` 이 디렉터리면 법령을 처리하기 전에 즉시 거부한다.
+    let out_dir = d.join("out_is_dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let ok_laws = write_laws(&d, &[law("L1")]);
+    let o = run(&d, &ok_laws, &["--out", out_dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&d);
+}

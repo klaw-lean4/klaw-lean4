@@ -19,7 +19,7 @@ pub use lexer::clean;
 pub use py::V;
 
 /// 오류 응답 한 줄(`{"err": ...}`).
-fn err_line(msg: &str) -> String {
+pub fn err_line(msg: &str) -> String {
     let mut s = String::new();
     dict! {"err" => V::s(msg)}.dumps(&mut s);
     s

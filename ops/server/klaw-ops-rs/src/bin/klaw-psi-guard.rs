@@ -406,11 +406,15 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, ArgE
     }
 }
 
+/// 시간 인자 상한(초). `1e30` 같은 값은 `Duration::from_secs_f64` 패닉이나 `as u64` 포화로
+/// 사실상 영원히 자는 감시기가 된다(#904).
+const MAX_SECS: f64 = 86_400.0;
+
 fn positive_secs(flag: &str, raw: &str) -> Result<f64, ArgError> {
     match raw.parse::<f64>() {
-        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        Ok(v) if v.is_finite() && v > 0.0 && v <= MAX_SECS => Ok(v),
         _ => Err(ArgError::Invalid(format!(
-            "{flag} 값이 잘못되었습니다(0보다 큰 초): {raw}"
+            "{flag} 값이 잘못되었습니다(0보다 크고 {MAX_SECS} 이하인 초): {raw}"
         ))),
     }
 }
@@ -568,10 +572,11 @@ pub fn config_targets_partial(path: &Path) -> (Vec<String>, Vec<String>, Option<
 /// 인자를 해석한다. 모르는 플래그·값 없는 플래그·잘못된 숫자를 침묵 속에 넘기지 않는다(#657).
 pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
     let mut cfg = Config::default();
+    let mut want_help = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--help" | "-h" => return Err(ArgError::Help),
+            "--help" | "-h" => want_help = true,
             "--freeze" => {
                 let v = take_value(args, &mut i, "--freeze")?;
                 cfg.freeze_targets.push(v);
@@ -607,11 +612,44 @@ pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
         }
         i += 1;
     }
+    if want_help {
+        return Err(ArgError::Help);
+    }
     Ok(cfg)
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("klaw-psi-guard: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 상태 저장·알림·동결 해제를 해치지 않는다(#904).
+fn print_lines_safe(lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
+}
+
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let mut cfg = match parse_args(&args) {
         Ok(c) => c,
         Err(ArgError::Help) => {
@@ -688,9 +726,12 @@ fn main() {
             eprintln!("klaw-psi-guard: 풀 대상이 없습니다(--config 의 PSI_ARGS 를 확인하세요) — 아무것도 풀지 않고 끝납니다");
         }
         let mut failed = 0;
+        let mut released: Vec<String> = Vec::new();
         for t in &freeze_targets {
             match set_freeze(&root, t, false, dry_run) {
-                Ok(()) => println!("psi_guard: {t} 풀림 (--release)"),
+                // 인쇄는 모든 대상을 푼 뒤로 미룬다. 첫 대상에서 EPIPE 로 패닉하면
+                // 나머지 대상의 동결이 풀리지 않는다(#904).
+                Ok(()) => released.push(format!("psi_guard: {t} 풀림 (--release)")),
                 Err(e) => {
                     eprintln!("psi_guard: {t} 동결을 풀지 못했습니다: {e}");
                     failed += 1;
@@ -702,6 +743,7 @@ fn main() {
             eprintln!("klaw-psi-guard: 설정을 다 읽지 못해 풀지 못한 대상이 남았을 수 있습니다");
             failed += 1;
         }
+        print_lines_safe(&released);
         if failed > 0 {
             std::process::exit(1);
         }
@@ -715,7 +757,15 @@ fn main() {
     let mut frozen: BTreeSet<String> = BTreeSet::new();
     let mut stopped: BTreeSet<String> = BTreeSet::new();
     let mut last_errors: Vec<String> = Vec::new();
-    let mut exit_code = 0;
+    // 종료 코드는 종료 시점의 미해소 오류 기준이다(#904). 한때 실패했다가 다음 시도에서
+    // 성공하면 다시 0/성공으로 본다.
+    let mut state_failed = false;
+    let mut cleanup_failed = false;
+    // 알림을 확정하지 못한 상태. 다음 반복에서 같은 전이와 조치를 다시 보낸다.
+    let mut notify_pending = false;
+    let mut pending_actions: Vec<String> = Vec::new();
+    // 마지막으로 알림을 실제로 보낸 데까지의 수준.
+    let mut notified_level: &'static str = "ok";
     let start = Instant::now();
 
     // 시작 때 이전 실행이 남긴 멈춤을 먼저 푼다. 풀지 못한 대상은 `pending_thaw` 에 넣어
@@ -733,9 +783,12 @@ fn main() {
     // 이전 실행이 남긴 `crit` 상태 파일이 그대로 남지 않게, 시작 상태를 먼저 적는다.
     if !status_file.is_empty() && !dry_run {
         let payload = status_payload("ok", "", "start", None, &[], &[], &[], &startup_errors);
-        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
-            eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
-            exit_code = 1;
+        match write_atomic(Path::new(&status_file), &payload) {
+            Ok(()) => state_failed = false,
+            Err(e) => {
+                eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+                state_failed = true;
+            }
         }
     }
     let mut first = true;
@@ -825,24 +878,60 @@ fn main() {
                     }
                 }
                 let errors_changed = errors != last_errors;
-                if first || nxt != level || !actions.is_empty() || errors_changed || once {
+                let transition = nxt != level;
+                for a in &actions {
+                    if !pending_actions.contains(a) {
+                        pending_actions.push(a.clone());
+                    }
+                }
+                let should_notify =
+                    transition || errors_changed || notify_pending || notified_level != nxt;
+                if first
+                    || transition
+                    || !actions.is_empty()
+                    || errors_changed
+                    || notify_pending
+                    || state_failed
+                    || once
+                {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
+                    let prev = if notified_level != nxt { notified_level } else { level };
+                    let shown_actions: &[String] = if should_notify {
+                        &pending_actions
+                    } else {
+                        &actions
+                    };
                     let payload =
-                        status_payload(nxt, level, "ok", Some(s), &actions, &fv, &sv, &errors);
-                    println!("{payload}");
+                        status_payload(nxt, prev, "ok", Some(s), shown_actions, &fv, &sv, &errors);
+                    // 상태 파일을 먼저 저장하고 알림을 보낸 뒤에 인쇄한다(#904).
+                    // stdout 이 닫혀 있어도 쓰기·알림은 끝나 있다.
                     if !status_file.is_empty() && !dry_run {
-                        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
-                            eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
-                            exit_code = 1;
+                        match write_atomic(Path::new(&status_file), &payload) {
+                            Ok(()) => state_failed = false,
+                            Err(e) => {
+                                eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+                                state_failed = true;
+                            }
                         }
                     }
-                    if nxt != level || errors_changed {
-                        if let Err(e) = fire_notify(&notify_cmd, &payload, dry_run, timeout) {
-                            eprintln!("psi_guard: {e}");
-                            exit_code = 1;
+                    if should_notify {
+                        match fire_notify(&notify_cmd, &payload, dry_run, timeout) {
+                            Ok(()) => {
+                                notify_pending = false;
+                                pending_actions.clear();
+                                notified_level = nxt;
+                            }
+                            Err(e) => {
+                                // 전이를 확정하지 않는다: 다음 반복에서 같은 알림과 조치를 다시 보낸다.
+                                eprintln!("psi_guard: {e}");
+                                notify_pending = true;
+                            }
                         }
+                    } else {
+                        pending_actions.clear();
                     }
+                    print_lines_safe(&[payload]);
                     level = nxt;
                     first = false;
                 }
@@ -859,32 +948,48 @@ fn main() {
                     cur_errors.push(msg.clone());
                 }
                 let errors_changed = cur_errors != last_errors;
-                if once || errors_changed {
+                if once || errors_changed || notify_pending || state_failed {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
+                    // prev 는 마지막으로 알린 수준 기준이다. 계측치 없는 오류 페이로드로
+                    // 미알림 전이를 확정하지 않는다 (#904).
                     let payload = status_payload(
                         level,
-                        level,
+                        notified_level,
                         "unreadable",
                         None,
-                        &[],
+                        &pending_actions,
                         &fv,
                         &sv,
                         &cur_errors,
                     );
-                    println!("{payload}");
                     if !status_file.is_empty() && !dry_run {
-                        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
-                            eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
-                            exit_code = 1;
+                        match write_atomic(Path::new(&status_file), &payload) {
+                            Ok(()) => state_failed = false,
+                            Err(e) => {
+                                eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+                                state_failed = true;
+                            }
                         }
                     }
-                    if errors_changed {
-                        if let Err(e) = fire_notify(&notify_cmd, &payload, dry_run, timeout) {
-                            eprintln!("psi_guard: {e}");
-                            exit_code = 1;
+                    if errors_changed || notify_pending {
+                        match fire_notify(&notify_cmd, &payload, dry_run, timeout) {
+                            Ok(()) => {
+                                // 오류 알림 자체는 확정해 unreadable 지속 중 매 주기
+                                // 중복 발송하지 않는다. 미알림 전이는 정상 표본 주기의
+                                // notified_level != nxt 조건으로 계측치와 함께 다시 보낸다.
+                                notify_pending = false;
+                                if notified_level == level {
+                                    pending_actions.clear();
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("psi_guard: {e}");
+                                notify_pending = true;
+                            }
                         }
                     }
+                    print_lines_safe(&[payload]);
                 }
                 last_errors = cur_errors;
             }
@@ -903,23 +1008,26 @@ fn main() {
     }
 
     // 종료할 때 멈춘 cgroup 을 모두 풀고, 내려 둔 유닛을 다시 띄운다(#735).
+    // 모두 끝낸 뒤에 인쇄한다(#904).
+    let mut exit_lines: Vec<String> = Vec::new();
     for t in &freeze_targets {
         if let Err(e) = set_freeze(&root, t, false, dry_run) {
             eprintln!("psi_guard: 종료하며 {t} 동결을 풀지 못했습니다: {e}");
-            exit_code = 1;
+            cleanup_failed = true;
         }
     }
     for u in stopped.iter() {
         match user_unit("start", u, dry_run, timeout) {
-            Ok(()) => println!("psi_guard: {u} 다시 띄움 (종료)"),
+            Ok(()) => exit_lines.push(format!("psi_guard: {u} 다시 띄움 (종료)")),
             Err(e) => {
                 eprintln!("psi_guard: 종료하며 {u} 를 다시 띄우지 못했습니다: {e}");
-                exit_code = 1;
+                cleanup_failed = true;
             }
         }
     }
+    print_lines_safe(&exit_lines);
     // 종료 코드는 종료 시점의 미해소 오류 기준이다: 한때 오류였다가 복구됐으면 0이다.
-    if exit_code != 0 || !last_errors.is_empty() {
+    if state_failed || notify_pending || cleanup_failed || !last_errors.is_empty() {
         std::process::exit(1);
     }
 }
