@@ -5,6 +5,11 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-18
 
+- [수치 검사(한·영) / numeric-checks] `klaw-num` #897 수정(숫자 없는 분모 비율·`cap_gap`·호별 한도 `이하`/`이상~이하`/`미만`/단독 하한과 단서 `proviso`·두 주어 문장의 마지막 절 주어·과태료 `미만`/`초과하지 아니하는`/`넘지 아니하는` 상한·조 범위 끝 항·두 낱말 피연산자·숫자 먼저 최대/최소·별표 `kind`/`code` 검사·삭제 항 호 중복 제외·`fine_text` 검사·빈 조문 `caps` 오류·`id` 없는 법령 dict·비정규 `to_f64`·지수 앞자리 0·`call` 스트리밍·`level_of` 경계·여러 줄 `row_text`·한 글자 기준명 경계)을 코드와 대조해 반영했습니다. (#897)
+- [numeric-checks] Documented the klaw-num #897 rules: word-denominator rates, cap gap, per-item `이하`/`이상~이하`/`미만`/single bounds and proviso notes, last-clause subject in two-subject sentences, `미만`/`초과하지 아니하는`/`넘지 아니하는` fine ceilings, article-range end paragraph, two-word operands and number-first max/min, annex `kind`/`code` validation, deleted-paragraph item duplicates, `fine_text` validation, empty-articles `caps` error, law dicts without `id`, subnormal `to_f64`, exponent leading zeros, `call` streaming, `level_of` boundaries, multi-line `row_text`, and one-character base names. (#897)
+- [법령의 기초·생성되는 Lean 코드(한·영) / law-basics, generated-lean] `klaw-num` 소스 변경에 따라 내용을 대조하고 기준 커밋을 올렸습니다. (#897)
+- [law-basics, generated-lean] Re-checked the chapters against the klaw-num source changes and bumped the basis commit. (#897)
+
 - [문장을 읽는 법(한·영) / sentence-layer] `knorm` 의 `…외에` 띄어쓰기 폐포가 `외에`·`이외에`의 조사 꼬리(`는`·`도`·`만`·`까지`·`라도`·`조차`·`마저` 등)와 관형격 `외의`·`이외의`까지 결정적으로 닫아 적용하고, 빈 `find`, `find == to`, 앞뒤 공백 포함 규칙과 공백·쉼표 포함 명사를 로드 시점에 버리는 동작을 반영했습니다. (#885)
 - [sentence-layer] Documented that `knorm` deterministically closes `…외에` spacing rules across productive particle tails after `외에`/`이외에` as well as adnominal `외의`/`이외의`, and drops empty `find`, `find == to`, or leading/trailing-whitespace rules and whitespace/comma nouns at load time. (#885)
 
