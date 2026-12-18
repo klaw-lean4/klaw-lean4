@@ -440,7 +440,7 @@ pub fn expiry_clauses(root: El, info: Option<El>, articles: &[Art], units: &[El]
                 skipped.push(ExpirySkipped { why: "noDate", prom, quote: take_chars(sent.trim(), 240), tgt: None });
                 continue;
             };
-            if !(1..=days_in(until[0], until[1])).contains(&until[2]) {
+            if until[0] < 1 || !(1..=days_in(until[0], until[1])).contains(&until[2]) {
                 skipped.push(ExpirySkipped { why: "noDate", prom, quote: take_chars(sent.trim(), 240), tgt: None });
                 continue;
             }
@@ -560,6 +560,35 @@ mod tests {
         assert!(reasons.contains(&"reamended"), "expected reamended in {reasons:?}");
         assert!(reasons.contains(&"otherLaw"), "expected otherLaw in {reasons:?}");
         assert!(reasons.contains(&"proviso"), "expected proviso in {reasons:?}");
+    }
+
+    #[test]
+    fn expiry_rejects_year_zero_date_as_no_date_771() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999771</법령ID>
+    <법령명_한글>연도영기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>10</조문번호>
+      <조문내용>제10조(시험) 사용자는 기준을 지켜야 한다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2018. 3. 20.&gt; 제2조(유효기간) 제10조의 개정규정은 0000년 2월 29일까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#;
+        let law = parse_law_bytes("test_771.xml", xml.as_bytes(), false, None, false).expect("law parsed");
+        assert!(law.expiry.targets.is_empty());
+        assert!(law.expiry.skipped.iter().any(|s| s.why == "noDate"));
     }
 }
 
