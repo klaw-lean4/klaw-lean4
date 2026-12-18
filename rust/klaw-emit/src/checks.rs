@@ -10,8 +10,14 @@
 //! 조용히 버리거나 덮지 않고 오류로 끝낸다. 인증서·효력 기한 경과 쌍만 알려진 건너뜀으로 세어 보고한다.
 
 use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
-use crate::{for_lines, lean_doc, lean_doc_text, nat_text, prune_stale_lean, write_if_changed};
+use crate::{
+    art_code_canon, commit_txn, for_lines, lean_doc, lean_doc_text, nat_canon, nat_text, path_within,
+    read_regular_output, recover_legacy_backups, recover_txns, reject_symlink_dir, replacement_permissions,
+    scan_stale_lean,
+    unique_suffix, universal_newlines, TxnOp,
+};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -19,6 +25,31 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const CHUNK: usize = 400;
+
+/// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 는 끔, 모르는 값은 경고 후 기본값.
+fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return default;
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "y" | "t" => true,
+                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
+                _ => {
+                    eprintln!("klaw-emit: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
+                    default
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("klaw-emit: {key} 값이 UTF-8 이 아니어서 기본값({default})을 씁니다");
+            default
+        }
+    }
+}
 const ATOM_CAP: usize = 12;
 pub const SHARD_MODS: usize = 400;
 
@@ -91,7 +122,6 @@ fn pair(v: &V) -> R<(&V, &V)> {
 fn int_text(v: &V) -> R<String> {
     match v {
         V::Int(t) => Ok(t.clone()),
-        V::Bool(b) => Ok(if *b { "1".into() } else { "0".into() }),
         _ => Err(format!("TypeError: 정수가 아닌 값 {} (이 포팅은 정수만 받는다)", v.type_name())),
     }
 }
@@ -118,19 +148,22 @@ fn bool_of(v: &V, what: &str) -> R<bool> {
     }
 }
 
-fn bool_field(d: &V, k: &str) -> R<bool> {
-    match d.get(k) {
-        None => Ok(false),
-        Some(v) => bool_of(v, k),
+/// 규범이 들고 있는 행위가 쌍 쪽 행위와 다르면, 생성 규범이 원본과 다른 행위에 대한 정리가 된다.
+/// 규범에 act 칸이 없거나 null 이어도 통과시키지 않는다(#875).
+fn check_act(norm: &V, act: &V) -> R<()> {
+    let a = norm.at("act").map_err(|_| "KeyError: 규범에 act 칸이 없다".to_string())?;
+    if matches!(a, V::Null) || matches!(act, V::Null) {
+        return Err("ValueError: 규범 행위(act)가 null 이다".into());
     }
+    if !py_eq(a, act) {
+        return Err(format!("ValueError: 규범 행위 {} 가 쌍 행위 {} 와 다르다", a.to_py_str(), act.to_py_str()));
+    }
+    Ok(())
 }
 
-/// 규범이 들고 있는 행위가 쌍 쪽 행위와 다르면, 생성 규범이 원본과 다른 행위에 대한 정리가 된다.
-fn check_act(norm: &V, act: &V) -> R<()> {
-    match norm.get("act") {
-        Some(a) if !py_eq(a, act) => Err(format!("ValueError: 규범 행위 {} 가 쌍 행위 {} 와 다르다", a.to_py_str(), act.to_py_str())),
-        _ => Ok(()),
-    }
+/// 조건의 부정 플래그는 불리언만 받는다(문자열 "false"·숫자 2 를 참으로 뒤집지 않는다, #875).
+fn cond_neg(v: &V) -> R<bool> {
+    bool_of(v, "조건 부정 플래그")
 }
 
 fn tf(b: bool) -> &'static str {
@@ -151,6 +184,9 @@ fn int_lit_text(v: &V, what: &str) -> R<String> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("ValueError: {} 는 10진 정수가 아니다: {:?}", what, t));
     }
+    if digits.trim_start_matches('0').len() > crate::MAX_NAT_DIGITS {
+        return Err(format!("ValueError: {} 자릿수가 상한({})을 넘는다", what, crate::MAX_NAT_DIGITS));
+    }
     Ok(t)
 }
 
@@ -166,32 +202,43 @@ fn list_repr<T: std::fmt::Display>(xs: impl IntoIterator<Item = T>) -> String {
     format!("[{}]", v.join(", "))
 }
 
-/// `ksem_label(r)`: 조 번호는 내림 나눗셈
+fn nat_ge_1000(c: &str) -> bool {
+    c.len() > 4 || (c.len() == 4 && c >= "1000")
+}
+
+/// `ksem_label(r)`: 조 번호는 내림 나눗셈.
+/// 조·호 번호는 조 코드(1000 이상)여야 한다. 1·true 같은 값이 `제0조의1` 표기가 되지 않게 한다(#875).
 fn ksem_label(r: &V) -> R<String> {
-    let art = int_text(r.at("art")?)?;
-    if art.starts_with('-') {
-        return Err(format!("ValueError: 조 번호가 음수다: {}", art));
-    }
+    let art = art_code_canon(r.at("art")?, "art")?;
     let (q, rem) = divmod1000(&art);
     let mut out = format!("제{}조", q);
     if rem != 0 {
         out.push_str(&format!("의{}", rem));
     }
     if let Some(p) = r.get("para") {
-        if p.truthy() {
-            out.push_str(&format!(" 제{}항", nat_text(p, "para")?));
+        if matches!(p, V::Null) {
+            // 항 없음
+        } else {
+            let pc = nat_canon(p, "para")?;
+            if pc != "0" {
+                out.push_str(&format!(" 제{}항", pc));
+            }
         }
     }
     if let Some(it) = r.get("item") {
-        if it.truthy() {
-            let item = int_text(it)?;
-            if item.starts_with('-') {
-                return Err(format!("ValueError: 호 번호가 음수다: {}", item));
-            }
-            let (iq, irem) = divmod1000(&item);
-            out.push_str(&format!(" 제{}호", iq));
-            if irem != 0 {
-                out.push_str(&format!("의{}", irem));
+        if matches!(it, V::Null) {
+            // 호 없음
+        } else {
+            let ic = nat_canon(it, "item")?;
+            if ic != "0" {
+                if !nat_ge_1000(&ic) {
+                    return Err(format!("ValueError: 호 번호가 호 코드(1000 이상)가 아니다: {}", ic));
+                }
+                let (iq, irem) = divmod1000(&ic);
+                out.push_str(&format!(" 제{}호", iq));
+                if irem != 0 {
+                    out.push_str(&format!("의{}", irem));
+                }
             }
         }
     }
@@ -213,6 +260,21 @@ struct Sym {
 
 impl Sym {
     fn get(&mut self, v: &V) -> R<usize> {
+        if matches!(v, V::Null) {
+            return Err("ValueError: 원자·행위 값이 null 이다".into());
+        }
+        // 심볼 표는 check_symbols.json 으로 나가므로 엄격한 JSON 소비자가 읽을 수
+        // 없는 Infinity·NaN 토큰을 만들지 않는다. 실수 정규화의 지수 표기
+        // (1e+16·1e-05)는 JSON 수 문법 안이다. 결함 키·인증서 지문은 내부 해시
+        // 입력이라 정규화 표기가 그대로 쓰여도 밖으로 나가지 않는다.
+        if let V::Float(t) = v {
+            if matches!(t.as_str(), "Infinity" | "-Infinity" | "NaN") {
+                return Err(format!(
+                    "ValueError: 원자·행위 값이 유한한 수가 아니다: {}",
+                    t
+                ));
+            }
+        }
         let k = v.key()?;
         if let Some(&i) = self.idx.get(&k) {
             return Ok(i);
@@ -236,19 +298,10 @@ impl Sym {
     }
 }
 
-/// pid 재사용·강제 종료로 남은 고아와 부딪히지 않는 유일 접미사.
-fn unique_suffix() -> String {
-    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{}-{}-{}", std::process::id(), nanos, SEQ.fetch_add(1, AOrd::Relaxed))
-}
-
 /// 대상 옆 유일한 임시 파일에 내용을 써 둔다(미리 심은 링크를 따라가지 않는다).
+/// 기존 파일 권한은 내용 기록 전에 적용하고, 디렉터리·FIFO 출구는 경계에서 거른다(#875).
 fn stage_sibling(path: &Path, text: &str) -> R<PathBuf> {
+    let perms = replacement_permissions(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
@@ -259,6 +312,9 @@ fn stage_sibling(path: &Path, text: &str) -> R<PathBuf> {
     let tmp = PathBuf::from(tmp);
     let write = || -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Some(p) = perms {
+            f.set_permissions(p)?;
+        }
         f.write_all(text.as_bytes())
     };
     if let Err(e) = write() {
@@ -328,8 +384,9 @@ fn stage_is_stale(name: &str, mtime: Option<std::time::SystemTime>) -> bool {
             // 시각 자리가 있는데 못 읽는 이름은 옛 형식과 구분한다. 살아 있는
             // pid의 스테이징일 수 있으므로 mtime 하루 기준으로만 치운다.
             StageTime::Malformed => {}
-            // pid만 있는 옛 형식은 현행 실행이 만들지 않으므로 항상 고아다.
-            StageTime::Missing => return true,
+            // pid만 있는 옛 형식도 살아 있는 pid 의 동시 실행일 수 있으므로
+            // pid 생존만으로 고아라 하지 않고 mtime 하루 기준으로만 치운다(#875).
+            StageTime::Missing => {}
         }
     }
     mtime.map_or(false, |t| t.elapsed().map_or(false, |age| age > DAY))
@@ -364,6 +421,8 @@ struct Ctx {
     /// 바뀐 모듈을 모아 두는 자리. 전체가 성공한 뒤에만 checks_dir 로 옮긴다.
     /// 중간에 실패하면 앞 실행의 모듈과 변이 기록이 그대로 남는다.
     stage_dir: PathBuf,
+    /// 확정 저널을 두는 디렉터리(out/lean).
+    marker_dir: PathBuf,
     keep: HashSet<String>,
     mods: Vec<String>,
     atoms: Sym,
@@ -379,18 +438,27 @@ struct Ctx {
 impl Ctx {
     fn write(&mut self, name: &str, text: &str) -> R<()> {
         let target = self.checks_dir.join(format!("{}.lean", name));
-        let same = match fs::read(&target) {
-            Ok(b) => std::str::from_utf8(&b).map(|t| crate::universal_newlines(t) == text).unwrap_or(false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(format!("{}: {}", target.display(), e)),
+        // 심볼릭 링크는 내용이 같아도 새 일반 파일로 교체해야 한다. 링크 대상을 읽지 않는다(#875).
+        let same = match read_regular_output(&target)? {
+            Some(b) => std::str::from_utf8(&b).map(|t| universal_newlines(t) == text).unwrap_or(false),
+            None => false,
         };
         if same {
             self.unchanged += 1;
             return Ok(());
         }
+        let perms = replacement_permissions(&target)?;
         fs::create_dir_all(&self.stage_dir).map_err(|e| format!("{}: {}", self.stage_dir.display(), e))?;
         let staged = self.stage_dir.join(format!("{}.lean", name));
-        fs::write(&staged, text).map_err(|e| format!("{}: {}", staged.display(), e))?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|e| format!("{}: {}", staged.display(), e))?;
+        if let Some(p) = perms {
+            f.set_permissions(p).map_err(|e| format!("{}: {}", staged.display(), e))?;
+        }
+        f.write_all(text.as_bytes()).map_err(|e| format!("{}: {}", staged.display(), e))?;
         self.written += 1;
         Ok(())
     }
@@ -400,18 +468,18 @@ impl Ctx {
     /// 디렉터리는 종전처럼 무시한다.
     fn commit_all(&mut self, symbols_path: &Path, symbols_text: &str) -> R<()> {
         // 심볼은 내용이 바뀔 때만 확정 대상에 넣는다(같으면 mtime 을 건드리지 않는다).
-        let symbols_tmp = match fs::read(symbols_path) {
-            Ok(b) => {
+        // 심볼릭 링크는 대상 내용이 같아도 새 일반 파일로 교체한다(#875).
+        let symbols_tmp = match read_regular_output(symbols_path)? {
+            Some(b) => {
                 let s = std::str::from_utf8(&b)
                     .map_err(|e| format!("{}: UnicodeDecodeError: {}", symbols_path.display(), e))?;
-                if crate::universal_newlines(s) == symbols_text {
+                if universal_newlines(s) == symbols_text {
                     None
                 } else {
                     Some(stage_sibling(symbols_path, symbols_text)?)
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(stage_sibling(symbols_path, symbols_text)?),
-            Err(e) => return Err(format!("{}: {}", symbols_path.display(), e)),
+            None => Some(stage_sibling(symbols_path, symbols_text)?),
         };
         let result = self.commit_placements(symbols_path, symbols_tmp.as_deref());
         if result.is_err() {
@@ -455,79 +523,52 @@ impl Ctx {
             placements.push((t.to_path_buf(), symbols_path.to_path_buf()));
         }
         if let (Some(tmp), Some(dst)) = (&self.mut_tmp, &self.mut_path) {
+            // 변이 출력이 심볼·모듈 자리를 덮으면 그 파일이 사라진다. 확정 전에 막는다(#875).
+            if path_within(dst, &self.checks_dir) {
+                return Err(format!("{}: 변이 출력이 Checks 디렉터리 안에 있다", dst.display()));
+            }
+            let dkey = crate::abs_path(dst);
+            if dkey == crate::abs_path(symbols_path) {
+                return Err(format!("{}: 변이 출력이 심볼 파일과 같다", dst.display()));
+            }
+            for name in &self.keep {
+                if dkey == crate::abs_path(&self.checks_dir.join(name)) {
+                    return Err(format!("{}: 변이 출력이 생성 모듈 {} 와 같다", dst.display(), name));
+                }
+            }
             placements.push((tmp.clone(), dst.clone()));
         }
-        // 낡은 모듈은 확정과 함께 사라져야 하므로 백업 대상에 넣는다.
+        // 낡은 모듈: 읽기 오류를 삼키지 않고, 비UTF-8 이름의 .lean 도 낡은 모듈로 센다(#875).
         let mut stale: Vec<PathBuf> = Vec::new();
-        if let Ok(rd) = fs::read_dir(&self.checks_dir) {
-            for e in rd {
-                let e = e.map_err(|e| e.to_string())?;
-                let name = e.file_name();
-                let is_lean = name.to_str().map_or(false, |s| s.ends_with(".lean"));
-                let kept = name.to_str().map_or(false, |s| self.keep.contains(s));
-                if is_lean && !kept && !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    stale.push(e.path());
+        match fs::read_dir(&self.checks_dir) {
+            Ok(rd) => {
+                for e in rd {
+                    let e = e.map_err(|er| format!("{}: {}", self.checks_dir.display(), er))?;
+                    let name = e.file_name();
+                    let is_lean = name.to_string_lossy().ends_with(".lean");
+                    let kept = name.to_str().map_or(false, |s| self.keep.contains(s));
+                    if is_lean && !kept {
+                        let ft = e.file_type().map_err(|er| format!("{}: {}", e.path().display(), er))?;
+                        if !ft.is_dir() {
+                            stale.push(e.path());
+                        }
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {}", self.checks_dir.display(), e)),
         }
         stale.sort();
-
-        // 옮기기 전에 전부 검사한다: 대상이 디렉터리이거나 부모를 만들 수 없으면
-        // 아무것도 건드리지 않고 끝낸다.
-        for (_, dst) in &placements {
-            if let Some(parent) = dst.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
-                }
-            }
-            if let Ok(md) = fs::symlink_metadata(dst) {
-                if md.is_dir() {
-                    return Err(format!("{}: 확정 대상이 디렉터리다", dst.display()));
-                }
-            }
+        let mut ops: Vec<TxnOp> = Vec::with_capacity(placements.len() + stale.len());
+        for (src, dst) in &placements {
+            ops.push(TxnOp::Place { src: src.clone(), dst: dst.clone() });
         }
-
-        let unique = unique_suffix();
-        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new(); // (원래 자리, 백업 자리)
-        let mut placed: Vec<PathBuf> = Vec::new();
-        let attempt = |backups: &mut Vec<(PathBuf, PathBuf)>, placed: &mut Vec<PathBuf>| -> R<()> {
-            for (i, dst) in placements.iter().map(|(_, d)| d).chain(stale.iter()).enumerate() {
-                if fs::symlink_metadata(dst).is_ok() {
-                    let mut bak = dst.as_os_str().to_owned();
-                    bak.push(format!(".bak-{}-{}", unique, i));
-                    let bak = PathBuf::from(bak);
-                    fs::rename(dst, &bak).map_err(|e| format!("{}: {}", dst.display(), e))?;
-                    backups.push((dst.clone(), bak));
-                }
-            }
-            for (src, dst) in &placements {
-                fs::rename(src, dst).map_err(|e| format!("{}: {}", dst.display(), e))?;
-                placed.push(dst.clone());
-            }
-            Ok(())
-        };
-        if let Err(e) = attempt(&mut backups, &mut placed) {
-            // 되돌리기: 새로 놓은 파일을 걷어 내고 백업을 원래 자리로 돌린다.
-            let mut rollback_errors = Vec::new();
-            for dst in &placed {
-                if let Err(re) = fs::remove_file(dst) {
-                    rollback_errors.push(format!("{}: {}", dst.display(), re));
-                }
-            }
-            for (dst, bak) in backups.iter().rev() {
-                if let Err(re) = fs::rename(bak, dst) {
-                    rollback_errors.push(format!("{}: {}", dst.display(), re));
-                }
-            }
-            return Err(if rollback_errors.is_empty() {
-                format!("확정 실패, 앞 실행 상태로 되돌렸다: {}", e)
-            } else {
-                format!("확정 실패: {}; 되돌리기 실패: {}", e, rollback_errors.join("; "))
-            });
+        for dst in &stale {
+            ops.push(TxnOp::Delete { dst: dst.clone() });
         }
-        for (_, bak) in &backups {
-            let _ = fs::remove_file(bak);
-        }
+        // 목적지 중복·디렉터리·임시 파일 누락은 commit_txn 이 먼저 검사하고,
+        // 중간 실패나 강제 종료 뒤에는 저널·백업으로 앞 조합을 되돌린다(#875).
+        commit_txn(&ops, &self.marker_dir)?;
         let _ = fs::remove_dir(&self.stage_dir);
         Ok(())
     }
@@ -557,7 +598,8 @@ impl Ctx {
         let mut cs = Vec::new();
         for c in n.at("conds")?.as_list()? {
             let (x, ng) = pair(c)?;
-            cs.push(format!("({}, {})", self.atoms.get(x)?, tf(ng.truthy())));
+            let ng = cond_neg(ng)?;
+            cs.push(format!("({}, {})", self.atoms.get(x)?, tf(ng)));
         }
         let mut ex = Vec::new();
         for e in n.at("excs")?.as_list()? {
@@ -613,7 +655,7 @@ const WINDOW: usize = 1024;
 
 /// JSONL 을 줄 번호와 함께 차례로. `want(i)` 가 참인 줄만 JSON 으로 읽는다.
 /// 읽기(JSON 해석)는 WINDOW 줄씩 rayon 으로 나눠 하고, 콜백은 입력 순서대로 하나씩 부른다(원자 번호가 순서에 달려 있다).
-fn each_where(path: &Path, want: impl Fn(usize) -> bool, mut f: impl FnMut(usize, V) -> R<()>) -> R<()> {
+fn each_where(path: &Path, want: impl Fn(usize) -> bool, mut f: impl FnMut(usize, V) -> R<()>) -> R<usize> {
     use rayon::prelude::*;
     // (빈 줄을 뺀 행 번호, 물리 줄 번호, 줄). 행 번호는 변이·갈래 인덱스 기준이고,
     // 오류 메시지는 실제 파일 줄 번호를 쓴다.
@@ -630,6 +672,7 @@ fn each_where(path: &Path, want: impl Fn(usize) -> bool, mut f: impl FnMut(usize
         buf.clear();
         Ok(())
     };
+    let mut total = 0usize;
     for_lines(path, |phys, line| {
         if want(i) {
             buf.push((i, phys, line));
@@ -637,13 +680,15 @@ fn each_where(path: &Path, want: impl Fn(usize) -> bool, mut f: impl FnMut(usize
                 run(&mut buf)?;
             }
         }
+        total += 1;
         i += 1;
         Ok(())
     })?;
-    run(&mut buf)
+    run(&mut buf)?;
+    Ok(total)
 }
 
-fn each(path: &Path, f: impl FnMut(usize, V) -> R<()>) -> R<()> {
+fn each(path: &Path, f: impl FnMut(usize, V) -> R<()>) -> R<usize> {
     each_where(path, |_| true, f)
 }
 
@@ -655,7 +700,7 @@ fn r_conflict(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<Strin
     for n in [a, b] {
         for x in n.at("conds")?.as_list()? {
             let (x, ng) = pair(x)?;
-            if !ng.truthy() {
+            if !cond_neg(ng)? {
                 witness.insert(ctx.atoms.get(x)?);
             }
         }
@@ -703,7 +748,7 @@ fn cover_verdict(ctx: &mut Ctx, a: &V, b: &V) -> R<&'static str> {
     for n in [a, b] {
         for x in n.at("conds")?.as_list()? {
             let (x, ng) = pair(x)?;
-            l.push((ctx.atoms.get(x)?, !ng.truthy()));
+            l.push((ctx.atoms.get(x)?, !cond_neg(ng)?));
         }
         for e in n.at("excs")?.as_list()? {
             l.push((ctx.atoms.get(e)?, false));
@@ -723,8 +768,8 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
         let mut h = HashSet::new();
         for c in n.at("conds")?.as_list()? {
             let (x, s) = pair(c)?;
-            // 조회 쪽 tkey 와 같은 truthy 기준: 2 나 "false" 같은 참인 비불리언도 부정으로 찾는다.
-            h.insert(format!("{}\u{0}i{}", x.key()?, s.truthy() as u8));
+            // 부정 플래그는 불리언만 받는다(#875).
+            h.insert(format!("{}\u{0}i{}", x.key()?, cond_neg(s)? as u8));
         }
         Ok(h)
     };
@@ -738,7 +783,7 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
     let (bc, be, ac, ae) = (conds_set(b)?, excs_set(b)?, conds_set(a)?, excs_set(a)?);
     for c in a.at("conds")?.as_list()? {
         let (x, sv) = pair(c)?;
-        let st = sv.truthy();
+        let st = cond_neg(sv)?;
         if bc.contains(&tkey(x, !st)?) {
             return Ok(Some(("contra", x, st)));
         }
@@ -751,7 +796,7 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
     }
     for c in b.at("conds")?.as_list()? {
         let (x, sv) = pair(c)?;
-        let st = sv.truthy();
+        let st = cond_neg(sv)?;
         if !st && ae.contains(&x.key()?) {
             return Ok(Some(("exc_cond", x, false)));
         }
@@ -766,6 +811,14 @@ struct VerifiedEntry {
     line: usize,
     atoms: Vec<usize>,
     pair: Option<(&'static str, usize, bool)>,
+    /// 1차 읽기 내용의 지문. 2차 읽기 사이 파일이 바뀌면 행 번호가 같아도 드러낸다(#875).
+    fp: Vec<u8>,
+}
+
+fn cert_fp(cert: &V) -> Vec<u8> {
+    let mut s = String::new();
+    cert.json(&mut s);
+    Sha256::digest(s.as_bytes()).to_vec()
 }
 
 fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &VerifiedEntry) -> R<Vec<String>> {
@@ -845,6 +898,9 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
             h => Ok(Some(frac(h)?)),
         }
     };
+    // lo_open·hi_open 은 생산자가 항상 채운다. 누락·null·비불리언을 거짓으로 접지 않는다(#875).
+    let (a_lo_o, a_hi_o) = (bool_of(a.at("lo_open")?, "lo_open")?, bool_of(a.at("hi_open")?, "hi_open")?);
+    let (b_lo_o, b_hi_o) = (bool_of(b.at("lo_open")?, "lo_open")?, bool_of(b.at("hi_open")?, "hi_open")?);
     let (alo_f, ahi_f, blo_f, bhi_f) = (frac(a.at("lo")?)?, hi_of(a)?, frac(b.at("lo")?)?, hi_of(b)?);
     let mut dens = vec![alo_f.1, blo_f.1];
     if let Some((_, d)) = ahi_f {
@@ -890,15 +946,26 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
         let shifted = x.checked_add(shift).ok_or("OverflowError: i128")?;
         u128::try_from(shifted).map_err(|_| "OverflowError: negative bound after shift".to_string())
     };
+    // 빈 구간(lo>hi 또는 lo==hi 이면서 열린 끝)은 서로소 정리가 공허하게 참이 된다. 받지 않는다(#875).
+    let empty_iv = |lo: i128, hi: Option<i128>, lo_o: bool, hi_o: bool| match hi {
+        Some(h) => h < lo || (h == lo && (lo_o || hi_o)),
+        None => false,
+    };
+    if empty_iv(alo, ahi, a_lo_o, a_hi_o) {
+        return Err(format!("ValueError: 수치 구간 a 가 비어 있다: qconf {}", i));
+    }
+    if empty_iv(blo, bhi, b_lo_o, b_hi_o) {
+        return Err(format!("ValueError: 수치 구간 b 가 비어 있다: qconf {}", i));
+    }
     let (alo_u, ahi_u) = (to_nat(alo)?, ahi.map(to_nat).transpose()?);
     let (blo_u, bhi_u) = (to_nat(blo)?, bhi.map(to_nat).transpose()?);
-    let fmt = |lo: u128, hi: Option<u128>, q: &V| -> R<String> {
+    let fmt = |lo: u128, hi: Option<u128>, lo_o: bool, hi_o: bool| -> R<String> {
         Ok(format!(
             "⟨{}, {}, {}, {}⟩",
             lo,
             hi.map_or("none".to_string(), |h| format!("some {}", h)),
-            tf(bool_field(q, "lo_open")?),
-            tf(bool_field(q, "hi_open")?)
+            tf(lo_o),
+            tf(hi_o)
         ))
     };
     let shift_note = if shift > 0 { format!(", +{shift}") } else { String::new() };
@@ -913,8 +980,8 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
             doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
             doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?
         ),
-        format!("def q{}a : Iv := {}", k, fmt(alo_u, ahi_u, a)?),
-        format!("def q{}b : Iv := {}", k, fmt(blo_u, bhi_u, b)?),
+        format!("def q{}a : Iv := {}", k, fmt(alo_u, ahi_u, a_lo_o, a_hi_o)?),
+        format!("def q{}b : Iv := {}", k, fmt(blo_u, bhi_u, b_lo_o, b_hi_o)?),
         format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide)\n"),
     ];
     ctx.mutate("qconf", i, &[("lean", &format!("KLawC.Checks.{}.q{}_disjoint", md, k))])?;
@@ -943,7 +1010,7 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
             tf(bool_of(loc.at("art_basis")?, "art_basis")?),
             tf(purp),
             tf(hort),
-            tf(bool_field(loc, "law_delegates")?)
+            tf(bool_of(loc.at("law_delegates")?, "law_delegates")?)
         );
         let head = format!(
             "/-- [M·조례 법률유보 후보·{}] 「{}」 {} (위계 {}): 받는 쪽 {}, 조 안 위임 근거 인용 없음{}{}\n  {} -/",
@@ -988,7 +1055,7 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
 fn fit_atom<'a>(ctx: &Ctx, n: &'a V) -> R<Option<&'a V>> {
     for c in n.at("conds")?.as_list()? {
         let (x, ng) = pair(c)?;
-        if !ng.truthy() {
+        if !cond_neg(ng)? {
             let t = x.as_str().ok_or_else(|| format!("TypeError: expected string, got {}", x.type_name()))?;
             if ctx.fit.is_match(t) {
                 return Ok(Some(x));
@@ -998,9 +1065,10 @@ fn fit_atom<'a>(ctx: &Ctx, n: &'a V) -> R<Option<&'a V>> {
     Ok(None)
 }
 
+/// 적합 문구가 없을 때 위임 범위 원자를 찾는다. 원자가 없으면 null 을 발명하지 않고 오류다(#875).
 fn deleg_atom(n: &V) -> R<V> {
     match n.get("deleg") {
-        None | Some(V::Null) => Ok(V::Null),
+        None | Some(V::Null) => Err("ValueError: 적합 문구도 위임 원자(deleg)도 없다".into()),
         Some(V::List(xs)) => {
             for x in xs {
                 if x.as_str().map_or(true, |t| t.is_empty()) {
@@ -1008,27 +1076,75 @@ fn deleg_atom(n: &V) -> R<V> {
                 }
             }
             if xs.is_empty() {
-                return Ok(V::Null);
+                return Err("ValueError: deleg 이 빈 목록이다 (적합 문구도 없다)".into());
             }
-            // with_deleg_full 이 매칭된 deleg 원자를 conds 끝에 [d, false] 로 추가하므로 이를 우선 찾는다 (#533).
+            // with_deleg_full 이 매칭된 deleg 원자를 conds 끝에 [d, false] 로 추가하므로 이를 찾는다 (#533).
+            // 규범 조건(conds)에 없는 원자를 임의로 쓰지 않는다(#875).
+            // 뒤에서 첫 일치만 보고 멈추지 않고 전체를 훑어 형식 오류와, 고른 원자의
+            // 양·음 모순을 함께 드러낸다.
             if let Some(V::List(conds)) = n.get("conds") {
-                for c in conds.iter().rev() {
-                    if let Ok((atom, neg)) = pair(c) {
-                        if !neg.truthy() {
-                            if let Some(a_s) = atom.as_str() {
-                                if xs.iter().any(|d| d.as_str() == Some(a_s)) {
-                                    return Ok(atom.clone());
-                                }
+                let mut chosen: Option<V> = None;
+                let mut negatives: Vec<String> = Vec::new();
+                for c in conds {
+                    let (atom, neg) = pair(c)?;
+                    let neg = cond_neg(neg)?;
+                    if let Some(a_s) = atom.as_str() {
+                        if xs.iter().any(|d| d.as_str() == Some(a_s)) {
+                            if neg {
+                                negatives.push(a_s.to_string());
+                            } else {
+                                chosen = Some(atom.clone());
                             }
                         }
                     }
                 }
+                if let Some(atom) = chosen {
+                    if negatives.iter().any(|x| Some(x.as_str()) == atom.as_str()) {
+                        return Err(format!(
+                            "ValueError: deleg 원자 {} 가 규범 조건(conds)에 양·음으로 함께 있다",
+                            atom.to_py_str()
+                        ));
+                    }
+                    return Ok(atom);
+                }
             }
-            Ok(xs[0].clone())
+            Err(format!(
+                "ValueError: deleg 원자 {} 가 규범 조건(conds)에 없다",
+                xs.iter().map(|x| x.to_py_str()).collect::<Vec<_>>().join(", ")
+            ))
         }
         // 문자열이면 첫 글자가 아니라 문구 전체가 원자다. 빈 문자열은 위임 없음이
         // 아니라 계약 밖이다(생산자는 빈 목록이나 키 없음으로 적는다).
-        Some(V::Str(t)) if !t.is_empty() => Ok(V::Str(t.clone())),
+        // 목록 갈래와 마찬가지로 규범 조건(conds)에 [t, false] 로 실제로 들어 있어야
+        // fit_resolves 의 (fit, false) ∈ a.conds 전제가 성립한다(#875).
+        Some(V::Str(t)) if !t.is_empty() => {
+            if let Some(V::List(conds)) = n.get("conds") {
+                // 전체를 훑는다: 뒤쪽 양의 조건만 보고 앞쪽 모순·형식 오류를 놓치지 않는다.
+                let (mut positive, mut negative) = (false, false);
+                for c in conds {
+                    let (atom, neg) = pair(c)?;
+                    if atom.as_str() == Some(t.as_str()) {
+                        if cond_neg(neg)? {
+                            negative = true;
+                        } else {
+                            positive = true;
+                        }
+                    } else {
+                        cond_neg(neg)?;
+                    }
+                }
+                if positive && negative {
+                    return Err(format!(
+                        "ValueError: deleg 원자 {} 가 규범 조건(conds)에 양·음으로 함께 있다",
+                        t
+                    ));
+                }
+                if positive {
+                    return Ok(V::Str(t.clone()));
+                }
+            }
+            Err(format!("ValueError: deleg 원자 {} 가 규범 조건(conds)에 없다", t))
+        }
         Some(V::Str(_)) => Err("ValueError: deleg 이 빈 문자열이다 (위임 없음은 빈 목록이나 키 없음으로 적어야 한다)".into()),
         Some(v) => Err(format!("TypeError: deleg 은 문자열 목록이 아니다 ({})", v.type_name())),
     }
@@ -1088,13 +1204,17 @@ fn r_restrict(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Strin
     Ok(lines)
 }
 
+fn nat_cmp_str(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
 fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
     let (w, a, b) = (r.at("win")?, r.at("a")?, r.at("b")?);
-    let opt = |h: &V| -> R<String> {
+    let opt = |h: &V| -> R<Option<String>> {
         if matches!(h, V::Null) {
-            Ok("none".to_string())
+            Ok(None)
         } else {
-            Ok(format!("(some {})", nat_text(h, "win.bound")?))
+            Ok(Some(nat_canon(h, "win.bound")?))
         }
     };
     let (wa, wb) = (w.at("wa")?, w.at("wb")?);
@@ -1104,9 +1224,29 @@ fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>
             return Err(format!("ValueError: win.{} 구간은 원소 2개여야 한다 ({}개)", name, xs.len()));
         }
     }
-    let t = nat_text(w.at("t")?, "win.t")?;
-    let (wa0, wa1) = (nat_text(idx(wa, 0)?, "win.wa")?, opt(idx(wa, 1)?)?);
-    let (wb0, wb1) = (nat_text(idx(wb, 0)?, "win.wb")?, opt(idx(wb, 1)?)?);
+    let t = nat_canon(w.at("t")?, "win.t")?;
+    let (wa0, wa1) = (nat_canon(idx(wa, 0)?, "win.wa")?, opt(idx(wa, 1)?)?);
+    let (wb0, wb1) = (nat_canon(idx(wb, 0)?, "win.wb")?, opt(idx(wb, 1)?)?);
+    // 구간이 역전됐거나 증인 t 가 명제(inW wa t = true ∧ inW wb t = false)를 만족하지 않으면
+    // 그럴듯한 공존 정리를 만들지 않고 받지 않는다(#875).
+    for (name, lo, hi) in [("wa", &wa0, &wa1), ("wb", &wb0, &wb1)] {
+        if let Some(h) = hi {
+            if nat_cmp_str(h, lo) == Ordering::Less {
+                return Err(format!("ValueError: win.{} 구간이 역전됐다: [{}, {}]", name, lo, h));
+            }
+        }
+    }
+    let in_w = |lo: &str, hi: &Option<String>, v: &str| -> bool {
+        nat_cmp_str(lo, v) != Ordering::Greater && hi.as_ref().map_or(true, |h| nat_cmp_str(v, h) != Ordering::Greater)
+    };
+    if !in_w(&wa0, &wa1, &t) {
+        return Err(format!("ValueError: win.t {} 가 wa 구간 안이 아니다", t));
+    }
+    if in_w(&wb0, &wb1, &t) {
+        return Err(format!("ValueError: win.t {} 가 wb 구간 안이다 (금지 구간 밖이어야 한다)", t));
+    }
+    let wa1_lit = wa1.as_ref().map_or_else(|| "none".to_string(), |h| format!("(some {})", h));
+    let wb1_lit = wb1.as_ref().map_or_else(|| "none".to_string(), |h| format!("(some {})", h));
     let lines = vec![
         format!(
             "/-- [공존·구간] 「{}」 {}: {}\n  「{}」 {}: {}\n  {} 의 구간 안이면서 {} 의 구간 밖인 값 {} ({})으로 이행하면 둘 다 지킨다. -/",
@@ -1123,7 +1263,7 @@ fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>
         ),
         format!(
             "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide\n",
-            wa0, wa1, wb0, wb1
+            wa0, wa1_lit, wb0, wb1_lit
         ),
     ];
     ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.w{}_window", md, k))])?;
@@ -1170,7 +1310,12 @@ fn r_marker(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>
 /// 과태료 금액·상한은 정수여야 한다. 문자열·실수·NaN 은 분류와 정리가 갈라진다.
 fn fine_int(v: &V, what: &str) -> R<String> {
     match v {
-        V::Int(t) if !t.starts_with('-') => Ok(t.clone()),
+        V::Int(t) if !t.starts_with('-') => {
+            if t.trim_start_matches('0').len() > crate::MAX_NAT_DIGITS {
+                return Err(format!("ValueError: {} 자릿수가 상한({})을 넘는다", what, crate::MAX_NAT_DIGITS));
+            }
+            Ok(t.clone())
+        }
         _ => Err(format!("TypeError: {} 는 비음수 정수가 아니다 ({})", what, v.type_name())),
     }
 }
@@ -1266,14 +1411,40 @@ fn r_over(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>> 
 
 fn r_farkas(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>> {
     let mut cs = Vec::new();
-    for c in f.at("lin")?.as_list()? {
+    let lin = f.at("lin")?.as_list()?;
+    if lin.is_empty() {
+        return Err("ValueError: Farkas 선형 제약(lin)이 비어 있다".into());
+    }
+    let mut dim: Option<usize> = None;
+    for c in lin {
         let (a, b) = pair(c)?;
         let xs: Vec<String> = a.as_list()?.iter().map(|x| int_lit_text(x, "lin.a")).collect::<R<_>>()?;
+        // 행마다 차원이 다르면 커널 decide 실패로만 드러난다. 경계에서 거부한다.
+        match dim {
+            None => dim = Some(xs.len()),
+            Some(d) if d != xs.len() => {
+                return Err(format!(
+                    "ValueError: Farkas lin 행 차원이 서로 다르다 ({} 와 {})",
+                    d,
+                    xs.len()
+                ));
+            }
+            _ => {}
+        }
         cs.push(format!("⟨[{}], {}⟩", xs.join(", "), int_lit_text(b, "lin.b")?));
     }
     let ls: Vec<String> = f.at("lam")?.as_list()?.iter().map(|x| nat_text(x, "lam")).collect::<R<_>>()?;
+    // λ 와 출처 제약 수는 선형 제약 수와 같아야 한다. 출처가 비면 문서 주석에 법령 근거 없이
+    // 정리와 변이가 생기므로 받지 않는다(#875).
+    if ls.len() != lin.len() {
+        return Err(format!("ValueError: Farkas lam 개수({})가 선형 제약 개수({})와 다르다", ls.len(), lin.len()));
+    }
     let mut lines = Vec::new();
-    for c in f.at("constraints")?.as_list()? {
+    let cons = f.at("constraints")?.as_list()?;
+    if cons.len() != lin.len() {
+        return Err(format!("ValueError: Farkas 제약 출처 개수({})가 선형 제약 개수({})와 다르다", cons.len(), lin.len()));
+    }
+    for c in cons {
         lines.push(format!(
             "  「{}」 {}: {}",
             doc(c, "law")?,
@@ -1327,21 +1498,58 @@ pub struct ChecksOut {
 /// `input` 에 `{conflicts,certs,qconf,typing,res_pairs,fines,farkas}.jsonl`. `mutations` 가 있으면 결과 dict 변경을 거기에.
 pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<ChecksOut> {
     let t0 = std::time::Instant::now();
-    let timing = std::env::var_os("KLAW_EMIT_TIMING").is_some();
+    let timing = env_flag("KLAW_EMIT_TIMING", false);
     let lap = |what: &str| {
         if timing {
             eprintln!("  {:>8.3}s {}", t0.elapsed().as_secs_f64(), what);
         }
     };
     let p = |n: &str| input.join(format!("{}.jsonl", n));
-    let checks_dir = out.join("lean").join("KLawC").join("Checks");
+    let lean_root = out.join("lean");
+    let klawc_dir = lean_root.join("KLawC");
+    let checks_dir = klawc_dir.join("Checks");
+    // 출력 하위 디렉터리가 링크면 stale 수집·확정 쓰기가 트리 밖을 지우고 덮는다.
+    reject_symlink_dir(&klawc_dir)?;
+    reject_symlink_dir(&checks_dir)?;
+    // 변이 출력이 입력·심볼·모듈 자리를 덮으면 그 파일이 사라진다. 레거시 백업 복구보다
+    // 먼저 막아야 잘못 넘긴 입력 경로 옆의 `.bak` 이 입력 원본을 덮어쓰지 않는다(#875).
+    if let Some(m) = mutations {
+        for n in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            if crate::abs_path(m) == crate::abs_path(&p(n)) {
+                return Err(format!("{}: --mutations 경로가 {} 입력과 같다", m.display(), n));
+            }
+        }
+        if crate::abs_path(m) == crate::abs_path(&out.join("check_symbols.json")) {
+            return Err(format!("{}: --mutations 경로가 심볼 파일과 같다", m.display()));
+        }
+        if path_within(m, &lean_root) {
+            return Err(format!("{}: --mutations 경로가 출력 lean 디렉터리 안에 있다", m.display()));
+        }
+    }
+    // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
+    // 레거시 복구를 먼저 해야 완료 표지가 지워지기 전에 확정 완료분 백업을 가릴 수 있다.
+    recover_legacy_backups(&checks_dir, None, &lean_root)?;
+    recover_legacy_backups(out, Some("check_symbols.json"), &lean_root)?;
+    if let Some(m) = mutations {
+        if let Some(name) = m.file_name().and_then(|n| n.to_str()) {
+            let parent = m.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            recover_legacy_backups(parent, Some(name), &lean_root)?;
+        }
+    }
+    recover_txns(&lean_root)?;
     // 스테이징은 유일 이름이라 pid 재사용·고아와 부딪히지 않고, 남은 고아는 시작 때 치운다.
-    clean_stale_stages(&out.join("lean").join("KLawC"))?;
-    let stage_dir = out.join("lean").join("KLawC").join(format!("Checks.stage-{}", unique_suffix()));
+    clean_stale_stages(&klawc_dir)?;
+    let stage_dir = klawc_dir.join(format!("Checks.stage-{}", unique_suffix()));
     // 변이는 임시 파일에 쌓고 전체 성공 후에만 제자리로 옮긴다.
     // 실패한 실행이 앞 실행의 변이 기록을 지우지 않는다.
     let (mutw, mut_tmp) = match mutations {
         Some(m) => {
+            let perms = replacement_permissions(m)?;
+            if let Some(parent) = m.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+                }
+            }
             let mut tmp = m.as_os_str().to_owned();
             tmp.push(format!(".tmp-{}", unique_suffix()));
             let tmp = PathBuf::from(tmp);
@@ -1350,6 +1558,10 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
                 .create_new(true)
                 .open(&tmp)
                 .map_err(|e| format!("{}: {}", tmp.display(), e))?;
+            // 기존 권한은 내용을 쓰기 전에 맞춘다(#875).
+            if let Some(p) = perms {
+                f.set_permissions(p).map_err(|e| format!("{}: {}", tmp.display(), e))?;
+            }
             (Some(BufWriter::new(f)), Some(tmp))
         }
         None => (None, None),
@@ -1357,6 +1569,7 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     let mut ctx = Ctx {
         checks_dir: checks_dir.clone(),
         stage_dir,
+        marker_dir: lean_root,
         keep: HashSet::new(),
         mods: Vec::new(),
         atoms: Sym::default(),
@@ -1383,10 +1596,9 @@ fn emit_checks_inner(
 ) -> R<ChecksOut> {
     // 무모순 인증서 고르기 (원자 번호가 여기서 먼저 매겨진다)
     let mut verified_entries: Vec<VerifiedEntry> = Vec::new();
-    let mut total_count = 0usize;
-    each(&p("certs"), |i, cert| {
-        total_count += 1;
+    let total_count = each(&p("certs"), |i, cert| {
         let (a, b) = pair(&cert)?;
+        let fp = cert_fp(&cert);
         let mut set = BTreeSet::new();
         for n in [a, b] {
             for c in n.at("conds")?.as_list()? {
@@ -1401,9 +1613,9 @@ fn emit_checks_inner(
         let atoms: Vec<usize> = set.into_iter().collect();
         if let Some((kind, x, sv)) = contra(a, b)? {
             let xa = ctx.atoms.get(x)?;
-            verified_entries.push(VerifiedEntry { line: i, atoms, pair: Some((kind, xa, sv)) });
+            verified_entries.push(VerifiedEntry { line: i, atoms, pair: Some((kind, xa, sv)), fp });
         } else if atoms.len() <= ATOM_CAP {
-            verified_entries.push(VerifiedEntry { line: i, atoms, pair: None });
+            verified_entries.push(VerifiedEntry { line: i, atoms, pair: None, fp });
         }
         Ok(())
     })?;
@@ -1422,7 +1634,7 @@ fn emit_checks_inner(
                 format!("namespace KLawC.Checks.{}\n", name),
                 format!("def fs : List FineA := [{}]", items.join(",\n  ")),
                 "theorem all_ok : fs.all FineA.ok = true := by decide +kernel".to_string(),
-                "theorem within : ∀ f ∈ fs, ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n".to_string(),
+                "theorem within : ∀ f ∈ fs, f.amount = 0 ∨ ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n".to_string(),
                 format!("end KLawC.Checks.{}\n", name),
             ]
             .join("\n");
@@ -1515,9 +1727,16 @@ fn emit_checks_inner(
         let mut ch = Chunker::new("K");
         let mut j = 0usize;
         let ok: HashSet<usize> = verified_entries.iter().map(|c| c.line).collect();
-        each_where(&p("certs"), |i| ok.contains(&i), |i, cert| {
+        let read_count = each_where(&p("certs"), |i| ok.contains(&i), |i, cert| {
             if j >= verified_entries.len() || verified_entries[j].line != i {
-                return Ok(());
+                let expected = verified_entries.get(j).map(|e| e.line.to_string()).unwrap_or_else(|| "없음".into());
+                return Err(format!(
+                    "certs.jsonl: 인증서 2차 읽기 행이 1차와 어긋났다 (기대 행 {}, 실제 행 {})",
+                    expected, i
+                ));
+            }
+            if cert_fp(&cert) != verified_entries[j].fp {
+                return Err(format!("certs.jsonl: 인증서 {} 내용이 1차 읽기와 달라졌다", i));
             }
             let (k, _) = ch.next(ctx)?;
             let l = r_cert(ctx, k, &cert, &verified_entries[j])?;
@@ -1525,6 +1744,19 @@ fn emit_checks_inner(
             j += 1;
             Ok(())
         })?;
+        if j != verified_entries.len() {
+            return Err(format!(
+                "certs.jsonl: 인증서 {}건 중 {}건만 2차 읽기에서 소비했다",
+                verified_entries.len(),
+                j
+            ));
+        }
+        if read_count != total_count {
+            return Err(format!(
+                "certs.jsonl 행 수가 1차({})와 2차({}) 읽기에서 다르다",
+                total_count, read_count
+            ));
+        }
         ch.close(ctx)?;
     }
     lap("K");
@@ -1572,17 +1804,39 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
         if !seen.insert(m.as_str()) {
             return Err(format!("ValueError: 모듈 이름이 중복이다: {}", m));
         }
+        if m == "KLawC.AuditCmd" {
+            return Err("ValueError: 모듈 목록에 KLawC.AuditCmd 가 있다 (샤드가 이미 import 한다)".into());
+        }
+        if m == "KLawC.Shards" || m.starts_with("KLawC.Shards.") {
+            return Err(format!("ValueError: 샤드 모듈 {} 를 샤드 입력에 넣을 수 없다 (자기 import)", m));
+        }
     }
     let is_core = |m: &String| m == "KLawC.Core" || m == "KLawC.Theories";
+    // 핵심 모듈이 빠진 목록이나 빈 목록은 빈 최상위 파일·빈 샤드로 성공하지 않는다(#875).
+    for req in ["KLawC.Core", "KLawC.Theories"] {
+        if !mods.iter().any(|m| m == req) {
+            return Err(format!("ValueError: 모듈 목록에 핵심 모듈 {} 가 없다", req));
+        }
+    }
     let core: Vec<&String> = mods.iter().filter(|m| is_core(m)).collect();
     let rest: Vec<&String> = mods.iter().filter(|m| !is_core(m)).collect();
-    let dir = out.join("lean").join("KLawC").join("Shards");
+    let lean_root = out.join("lean");
+    let dir = lean_root.join("KLawC").join("Shards");
+    reject_symlink_dir(&lean_root.join("KLawC"))?;
+    reject_symlink_dir(&dir)?;
+    recover_txns(&lean_root)?;
     let mut shards = Vec::new();
     let mut keep = HashSet::new();
     let mut written = 0;
     if rest.is_empty() {
         eprintln!("klaw-emit: 경고: 감사 대상 생성 모듈이 0개이므로 빈 샤드(S000)를 생성하지 않습니다.");
     }
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let cleanup_staged = |staged: &Vec<(PathBuf, PathBuf)>| {
+        for (tmp, _) in staged {
+            let _ = fs::remove_file(tmp);
+        }
+    };
     let mut i = 0;
     while i < rest.len() {
         let name = format!("S{:03}", i / SHARD_MODS);
@@ -1591,16 +1845,48 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
         body.extend(core.iter().chain(rest[i..(i + SHARD_MODS).min(rest.len())].iter()).map(|m| format!("import {}", m)));
         body.push(String::new());
         body.push("#audit_axioms".into());
-        if write_if_changed(&dir.join(format!("{}.lean", name)), &(body.join("\n") + "\n"))? {
-            written += 1;
+        let dst = dir.join(format!("{}.lean", name));
+        match crate::stage_output(&dst, &(body.join("\n") + "\n"), "tmp") {
+            Ok(Some(tmp)) => {
+                written += 1;
+                staged.push((tmp, dst));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                cleanup_staged(&staged);
+                return Err(e);
+            }
         }
         shards.push(format!("KLawC.Shards.{}", name));
         i += SHARD_MODS;
     }
-    prune_stale_lean(&dir, &keep);
     let top: Vec<String> = core.iter().map(|m| m.to_string()).chain(shards.iter().cloned()).map(|m| format!("import {}", m)).collect();
-    if write_if_changed(&out.join("lean").join("KLawC.lean"), &(top.join("\n") + "\n"))? {
-        written += 1;
+    let top_path = lean_root.join("KLawC.lean");
+    match crate::stage_output(&top_path, &(top.join("\n") + "\n"), "tmp") {
+        Ok(Some(tmp)) => {
+            written += 1;
+            staged.push((tmp, top_path));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            cleanup_staged(&staged);
+            return Err(e);
+        }
+    }
+    let stale = match scan_stale_lean(&dir, &keep) {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_staged(&staged);
+            return Err(e);
+        }
+    };
+    let mut ops: Vec<TxnOp> = staged.iter().map(|(src, dst)| TxnOp::Place { src: src.clone(), dst: dst.clone() }).collect();
+    for dst in stale {
+        ops.push(TxnOp::Delete { dst });
+    }
+    if let Err(e) = commit_txn(&ops, &lean_root) {
+        cleanup_staged(&staged);
+        return Err(format!("샤드 확정 실패, 앞 상태로 되돌렸다: {}", e));
     }
     Ok((shards, written))
 }
@@ -1648,6 +1934,7 @@ mod tests {
         let mut ctx = Ctx {
             checks_dir: PathBuf::new(),
             stage_dir: PathBuf::new(),
+            marker_dir: PathBuf::new(),
             atoms: Sym::default(),
             acts: Sym::default(),
             fit: fit_rx(),
@@ -1688,6 +1975,7 @@ mod tests {
         let mut ctx = Ctx {
             checks_dir: PathBuf::new(),
             stage_dir: PathBuf::new(),
+            marker_dir: PathBuf::new(),
             atoms: Sym::default(),
             acts: Sym::default(),
             fit: fit_rx(),
@@ -1719,6 +2007,7 @@ mod tests {
         let mut ctx = Ctx {
             checks_dir: PathBuf::new(),
             stage_dir: PathBuf::new(),
+            marker_dir: PathBuf::new(),
             atoms: Sym::default(),
             acts: Sym::default(),
             fit: fit_rx(),
@@ -1742,8 +2031,13 @@ mod tests {
     #[test]
     fn issue_747_input_boundaries_are_explicit_errors() {
         let pj = |s: &str| crate::pyval::parse_json(s).unwrap();
-        // contra: 참인 비불리언 부정 플래그도 배타 쌍으로 찾는다.
-        let a = pj(r#"{"conds":[["x",2]],"excs":[]}"#);
+        // contra: 부정 플래그는 불리언만 받는다. 숫자 2·문자열 "false" 는 참으로 뒤집지 않고 오류다(#875).
+        for bad in ["2", "\"false\""] {
+            let a = pj(&format!(r#"{{"conds":[["x",{bad}]],"excs":[]}}"#));
+            let b = pj(r#"{"conds":[["x",false]],"excs":[]}"#);
+            assert!(contra(&a, &b).is_err(), "부정 플래그 {bad} 를 받아들임");
+        }
+        let a = pj(r#"{"conds":[["x",true]],"excs":[]}"#);
         let b = pj(r#"{"conds":[["x",false]],"excs":[]}"#);
         assert!(matches!(contra(&a, &b).unwrap(), Some(("contra", _, true))));
         // frac: i128 최소값은 패닉이 아니라 오류다.
@@ -1752,8 +2046,14 @@ mod tests {
         // ksem_label: 음수 조 거부, 호 가지번호 보존.
         assert!(ksem_label(&pj(r#"{"art":-1000}"#)).is_err());
         assert_eq!(ksem_label(&pj(r#"{"art":1000,"item":1500}"#)).unwrap(), "제1조 제1호의500");
-        // deleg 문자열은 전체가 원자다.
-        assert_eq!(deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다"}"#)).unwrap().as_str(), Some("대통령령으로 정한다"));
+        // deleg 문자열은 전체가 원자이며, 규범 조건(conds)에 양의 조건으로 있어야 한다.
+        assert_eq!(
+            deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다","conds":[["대통령령으로 정한다",false]]}"#))
+                .unwrap()
+                .as_str(),
+            Some("대통령령으로 정한다")
+        );
+        assert!(deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다","conds":[]}"#)).is_err());
         assert!(deleg_atom(&pj(r#"{"deleg":123}"#)).is_err());
         // 과태료: cap != max(auths), 빈 auths, 문자열 근거, 출처 값 부재는 오류다.
         assert!(fine_auths(&pj(r#"{"cap":10,"auths":[5]}"#)).is_err());
@@ -1776,6 +2076,7 @@ mod tests {
         let mut ctx = Ctx {
             checks_dir: PathBuf::new(),
             stage_dir: PathBuf::new(),
+            marker_dir: PathBuf::new(),
             atoms: Sym::default(),
             acts: Sym::default(),
             fit: fit_rx(),
@@ -1813,6 +2114,7 @@ mod tests {
         let mut ctx = Ctx {
             checks_dir: PathBuf::new(),
             stage_dir: PathBuf::new(),
+            marker_dir: PathBuf::new(),
             atoms: Sym::default(),
             acts: Sym::default(),
             fit: fit_rx(),
@@ -1844,6 +2146,7 @@ mod tests {
         let mut ctx = Ctx {
             checks_dir: checks_dir.clone(),
             stage_dir: stage_dir.clone(),
+            marker_dir: dir.clone(),
             atoms: Sym::default(),
             acts: Sym::default(),
             fit: fit_rx(),
@@ -1880,5 +2183,22 @@ mod tests {
         assert!(ctx.commit_all(&symbols, "third-symbols").unwrap_err().contains("스테이징"));
         assert_eq!(fs::read_to_string(&symbols).unwrap(), "new-symbols");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_903 {
+    use super::*;
+
+    #[test]
+    fn issue_903_emit_timing_flag_tokens() {
+        let key = "KLAW_EMIT_TIMING_TEST_903";
+        for off in ["0", "false", "off", "disabled", ""] {
+            std::env::set_var(key, off);
+            assert!(!env_flag(key, true) || off.is_empty(), "{off}");
+        }
+        std::env::set_var(key, "yes");
+        assert!(env_flag(key, false));
+        std::env::remove_var(key);
     }
 }

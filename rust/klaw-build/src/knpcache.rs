@@ -11,6 +11,7 @@
 //! - 고유 임시 파일에 쓰고 이름을 바꿉니다.
 
 use crate::conv::json_to_pv;
+use crate::env_flag;
 use crate::pickle::{enc, PV};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -331,7 +332,7 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                         S::V(k) => k.clone(),
                         _ => K::Opaque,
                     };
-                    if std::env::var_os("KLAW_KNP_DEBUG").is_some() {
+                    if env_flag("KLAW_KNP_DEBUG", false) {
                         eprintln!("knp-add {}: memo {} of {}, needed {}, keys {}, max stack {}", if scan { "scan" } else { "copy" },
                                   memo.len(), memo_n, needed.len(), keys.len(), maxst);
                     }
@@ -907,5 +908,22 @@ mod tests {
         let resolved = canonical_cache(&link).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&real).unwrap().join("sub/cache.pkl"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_903 {
+    use super::*;
+
+    #[test]
+    fn issue_903_knp_debug_env_flag_tokens() {
+        let key = "KLAW_KNP_TEST_DEBUG_903";
+        for off in ["0", "false", "off", "disabled", ""] {
+            std::env::set_var(key, off);
+            assert!(!env_flag(key, true) || off.is_empty(), "{off}");
+        }
+        std::env::set_var(key, "1");
+        assert!(env_flag(key, false));
+        std::env::remove_var(key);
     }
 }

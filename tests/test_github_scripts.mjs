@@ -26,6 +26,54 @@ function makeCore() {
   };
 }
 
+// 실제 Octokit paginate 와 같은 모양으로 흉내 낸다 (#776).
+// 목록 엔드포인트는 {data: [...]} 를 돌려주고, paginate 는 page 를 넘기며 끝까지 모아 배열로 준다.
+// 서버가 per_page 보다 적게 줄 수도 있으므로 목 엔드포인트는 한 페이지에 최대 2건만 준다.
+// 대상 코드가 paginate 를 버리고 첫 페이지만 보거나 .data 를 배열로 취급하면 여기서 깨진다.
+const PAGE_CAP = 2;
+function pagedEndpoint(items) {
+  return async (params = {}) => {
+    const perPage = Math.min(params.per_page || 30, PAGE_CAP);
+    const page = params.page || 1;
+    return { data: items.slice((page - 1) * perPage, page * perPage) };
+  };
+}
+async function paginate(fn, params = {}) {
+  const perPage = Math.min(params.per_page || 30, PAGE_CAP);
+  const all = [];
+  for (let page = 1; ; page += 1) {
+    const { data } = await fn({ ...params, page });
+    assert.ok(Array.isArray(data), '목록 엔드포인트는 {data: [...]} 를 돌려줘야 함');
+    all.push(...data);
+    if (data.length < perPage) return all;
+  }
+}
+
+// 워크플로에서 이름이 같은 단계의 run: | 블록을 그대로 꺼낸다 (#776).
+// 시험 파일 안에 복사본을 두거나 문자열 존재만 보면 실제 워크플로에서 검증 로직이 사라져도 통과한다.
+function extractStepRun(wf, stepName) {
+  const lines = wf.split('\n');
+  const nameIdx = lines.findIndex((l) => l.trim() === `- name: ${stepName}`);
+  assert.ok(nameIdx >= 0, `워크플로에 '${stepName}' 단계가 있어야 함`);
+  let runIdx = -1;
+  for (let i = nameIdx + 1; i < lines.length; i += 1) {
+    if (/^\s*- name: /.test(lines[i])) break;
+    if (/^\s*run: \|\s*$/.test(lines[i])) { runIdx = i; break; }
+  }
+  assert.ok(runIdx >= 0, `'${stepName}' 단계에 run: | 블록이 있어야 함`);
+  const runIndent = lines[runIdx].match(/^(\s*)/)[1].length;
+  const body = [];
+  for (let i = runIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() === '') { body.push(''); continue; }
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (indent <= runIndent) break;
+    body.push(line);
+  }
+  const bodyIndent = body.find((l) => l.trim() !== '').match(/^(\s*)/)[1].length;
+  return body.map((l) => l.slice(bodyIndent)).join('\n');
+}
+
 test('close_fixed_issues.linkedIssues: 코드·주석 제외와 목록 파싱', () => {
   assert.deepEqual(closeFixed.linkedIssues('``Fixes #111``'), []);
   assert.deepEqual(closeFixed.linkedIssues('```Fixes #111```'), []);
@@ -44,16 +92,26 @@ test('close_fixed_issues.linkedIssues: 코드·주석 제외와 목록 파싱', 
 });
 
 test('close_fixed_issues.run: 한 이슈 실패 시 뒤 이슈 계속 처리 + 재실행 댓글 중복 방지', async () => {
-  const comments = { 10: [], 11: [{ body: 'PR #77이 `develop`에 머지되어 닫습니다.\n\n<!-- close-fixed-issues:pr=77 -->' }] };
+  // 안내 댓글은 첫 페이지(2건) 뒤에 둔다: paginate 가 끝까지 모으지 않으면 중복 댓글이 생긴다.
+  const comments = {
+    10: [],
+    11: [
+      { body: '다른 댓글 1' },
+      { body: '다른 댓글 2' },
+      { body: 'PR #77이 `develop`에 머지되어 닫습니다.\n\n<!-- close-fixed-issues:pr=77 -->' },
+    ],
+  };
   const closed = [];
+  const removedLabels = [];
   const github = {
-    paginate: async (fn, params) => fn(params),
+    paginate,
     rest: {
       issues: {
         get: async ({ issue_number }) => ({
           data: { number: issue_number, state: 'open', labels: [{ name: 'status: in-progress' }] },
         }),
-        listComments: async ({ issue_number }) => comments[issue_number] || [],
+        listComments: ({ issue_number, page, per_page }) =>
+          pagedEndpoint(comments[issue_number] || [])({ page, per_page }),
         createComment: async ({ issue_number, body }) => {
           if (issue_number === 10) {
             const err = new Error('Issue is locked');
@@ -62,7 +120,7 @@ test('close_fixed_issues.run: 한 이슈 실패 시 뒤 이슈 계속 처리 + �
           }
           comments[issue_number].push({ body });
         },
-        removeLabel: async () => {},
+        removeLabel: async (args) => { removedLabels.push(args); },
         update: async ({ issue_number, state }) => {
           if (issue_number === 10) {
             const err = new Error('Locked cannot update');
@@ -94,14 +152,22 @@ test('close_fixed_issues.run: 한 이슈 실패 시 뒤 이슈 계속 처리 + �
 
   // #10 실패에도 #11은 정상 닫힘, 이미 안내 댓글이 있는 #11에는 중복 댓글 미작성
   assert.deepEqual(closed, [{ issue_number: 11, state: 'closed' }]);
-  assert.equal(comments[11].length, 1);
+  assert.equal(comments[11].length, 3);
   assert.equal(core.logs.failed.length, 1);
+  // 닫을 때 status 라벨을 실제로 떼는지 확인한다 (#776: 예전에는 호출 여부를 보지 않았다)
+  assert.deepEqual(
+    removedLabels.map(({ issue_number, name }) => ({ issue_number, name })),
+    [
+      { issue_number: 10, name: 'status: in-progress' },
+      { issue_number: 11, name: 'status: in-progress' },
+    ],
+  );
 });
 
 test('close_fixed_issues.hasCloseComment: 다른 PR 번호의 옛 안내 댓글과 구분', async () => {
   const makeGithub = (bodies) => ({
-    paginate: async (fn, params) => fn(params),
-    rest: { issues: { listComments: async () => bodies.map((b) => ({ body: b })) } },
+    paginate,
+    rest: { issues: { listComments: pagedEndpoint(bodies.map((b) => ({ body: b }))) } },
   });
   const legacy = (n) => `PR #${n}이 \`develop\`에 머지되어 닫습니다 (abcdef1).\n\n<!-- close-fixed-issues -->`;
 
@@ -147,7 +213,7 @@ test('discussions_bridge.run: Discussion 재실행 중복 이슈 방지 + 선행
   let existingIssue = null;
 
   const github = {
-    paginate: async (fn, params) => fn(params),
+    paginate,
     graphql: async (q) => {
       if (q.includes('comments(')) {
         return {
@@ -165,13 +231,20 @@ test('discussions_bridge.run: Discussion 재실행 중복 이슈 방지 + 선행
     },
     rest: {
       issues: {
-        listForRepo: async () => (existingIssue ? [existingIssue] : []),
+        // 짝 이슈는 첫 페이지 뒤에 둔다: listForRepo 를 한 페이지만 보면 재실행 때 중복 이슈가 생긴다.
+        listForRepo: ({ page, per_page }) =>
+          pagedEndpoint(
+            existingIssue
+              ? [{ number: 199, body: '무관한 이슈 1' }, { number: 200, body: '무관한 이슈 2' }, existingIssue]
+              : [],
+          )({ page, per_page }),
         create: async ({ title, body }) => {
           existingIssue = { number: 201, title, body };
           createdIssues.push(existingIssue);
           return { data: existingIssue };
         },
-        listComments: async ({ issue_number }) => issueComments[issue_number] || [],
+        listComments: ({ issue_number, page, per_page }) =>
+          pagedEndpoint(issueComments[issue_number] || [])({ page, per_page }),
         createComment: async ({ issue_number, body }) => {
           issueComments[issue_number].push({ body });
         },
@@ -216,7 +289,7 @@ test('discussions_bridge.run: issues 방향 인용 표지 무시 + 선행 댓글
   ];
 
   const github = {
-    paginate: async (fn, params) => fn(params),
+    paginate,
     graphql: async (q, vars) => {
       if (q.includes('discussion(number:$n){id number body}')) {
         return { repository: { discussion: null } };
@@ -252,7 +325,7 @@ test('discussions_bridge.run: issues 방향 인용 표지 무시 + 선행 댓글
     rest: {
       issues: {
         update: async (args) => { updatedIssues.push(args); },
-        listComments: async () => issueComments,
+        listComments: pagedEndpoint(issueComments),
         createComment: async () => {},
       },
     },
@@ -286,75 +359,218 @@ test('discussions_bridge.run: issues 방향 인용 표지 무시 + 선행 댓글
   assert.match(addedDiscComments[0], /^<!-- bridge source:issue_comment:901 -->/);
 });
 
-test('corpus-build.yml: WANT 경로 탈출·개행 주입 차단 및 실패 시 기존 corpus 보존', () => {
+test('corpus-build.yml: 실제 스냅샷 고르기 단계가 WANT 경로 탈출·개행 주입·링크 탈출을 차단', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/corpus-build.yml'), 'utf8');
   assert.match(wf, /group: corpus-build-\$\{\{ github\.event_name \}\}-/);
+  // 복사본이 아니라 워크플로 본문의 단계 스크립트를 그대로 실행한다 (#776).
+  const snapScript = extractStepRun(wf, '스냅샷 고르기');
 
-  // snap 단계 검증 로직을 임시 디렉터리에서 직접 실행
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'klaw-wf-test-'));
   try {
     const snapRoot = path.join(tmp, 'snaps');
+    fs.mkdirSync(path.join(snapRoot, '2026-12-16', 'law'), { recursive: true });
     fs.mkdirSync(path.join(snapRoot, '2026-12-17', 'law'), { recursive: true });
     fs.mkdirSync(path.join(tmp, 'outside', 'law'), { recursive: true });
+    // 날짜 모양이지만 밖을 가리키는 심볼릭 링크 스냅샷
+    fs.symlinkSync(path.join(tmp, 'outside'), path.join(snapRoot, '2026-12-18'));
 
-    const snapScript = `
-set -euo pipefail
-root_real="$(realpath -e "$KLAW_SNAP_ROOT")"
-if [ -n "$WANT" ]; then
-  if [[ ! "$WANT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then exit 1; fi
-  snap_name="$WANT"
-  snap="$root_real/$snap_name"
-else
-  snap="$(find "$root_real" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort | tail -1)"
-  test -n "$snap"
-  snap_name="$(basename "$snap")"
-fi
-snap_real="$(realpath -e "$snap")"
-test "$snap_real" = "$root_real/$snap_name"
-test -d "$snap_real/law"
-case "$snap_real$snap_name" in *$'\\n'*|*$'\r'*) exit 1 ;; esac
-printf 'dir=%s\\nname=%s\\n' "$snap_real" "$snap_name" > "$GITHUB_OUTPUT"
-`;
     const ghOut = path.join(tmp, 'gh_output');
+    const runSnap = (want) => {
+      fs.rmSync(ghOut, { force: true });
+      execFileSync('bash', ['-ec', snapScript], {
+        env: { ...process.env, KLAW_SNAP_ROOT: snapRoot, WANT: want, GITHUB_OUTPUT: ghOut },
+        stdio: 'pipe',
+      });
+      return fs.readFileSync(ghOut, 'utf8');
+    };
     // 경로 탈출 거부
-    assert.throws(() =>
-      execFileSync('bash', ['-c', snapScript], {
-        env: { ...process.env, KLAW_SNAP_ROOT: snapRoot, WANT: '../outside', GITHUB_OUTPUT: ghOut },
-      }),
-    );
-    // 개행 주입 거부
-    assert.throws(() =>
-      execFileSync('bash', ['-c', snapScript], {
-        env: { ...process.env, KLAW_SNAP_ROOT: snapRoot, WANT: '2026-12-17\nname=injected', GITHUB_OUTPUT: ghOut },
-      }),
-    );
+    assert.throws(() => runSnap('../outside'));
+    // 개행 주입 거부 (GITHUB_OUTPUT 에 가짜 name= 줄을 끼워 넣을 수 없어야 함)
+    assert.throws(() => runSnap('2026-12-17\nname=injected'));
+    // 심볼릭 링크로 루트 밖을 가리키는 날짜 폴더 거부
+    assert.throws(() => runSnap('2026-12-18'));
+    // 없는 날짜 거부
+    assert.throws(() => runSnap('2026-12-15'));
     // 정상 날짜 허용
-    execFileSync('bash', ['-c', snapScript], {
-      env: { ...process.env, KLAW_SNAP_ROOT: snapRoot, WANT: '2026-12-17', GITHUB_OUTPUT: ghOut },
-    });
-    const out = fs.readFileSync(ghOut, 'utf8');
-    assert.match(out, /name=2026-12-17\n$/);
+    assert.match(runSnap('2026-12-17'), /name=2026-12-17\n$/);
+    // WANT 가 비면 가장 최근 날짜 폴더를 고른다 (링크 폴더는 -type d 가 아니라 제외됨)
+    assert.match(runSnap(''), /name=2026-12-17\n$/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('release.yml: 부분 완료 감지 분기와 노트·첨부 일치 확인', () => {
+test('release.yml: 실제 게시 상태 확인 단계가 부분 완료를 감지하고, 릴리스 생성이 첨부와 노트를 맞춤', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'), 'utf8');
   assert.match(wf, /group: release-\$\{\{ github\.event_name \}\}-/);
-  assert.match(wf, /has_release=false/);
-  assert.match(wf, /has_image=false/);
-  assert.match(wf, /tag_commit.*!=.*head_commit/);
-  assert.match(wf, /has_files_asset=false/);
+  // 문자열 존재 확인이 아니라 워크플로 본문의 단계 스크립트를 가짜 gh/docker 로 실행한다 (#776).
+  const stateScript = extractStepRun(wf, '버전과 게시 상태 확인');
+  const createScript = extractStepRun(wf, 'GitHub Release 생성');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'klaw-release-test-'));
+  try {
+    const bin = path.join(tmp, 'bin');
+    fs.mkdirSync(bin);
+    // 가짜 gh: release view 는 FAKE_RELEASE, release create 는 인자를 기록한다.
+    fs.writeFileSync(
+      path.join(bin, 'gh'),
+      [
+        '#!/usr/bin/env bash',
+        'if [ "$1 $2" = "release view" ]; then [ "${FAKE_RELEASE:-0}" = 1 ]; exit $?; fi',
+        'if [ "$1 $2" = "release create" ]; then printf "%s\\n" "$@" > "$FAKE_GH_ARGS"; exit 0; fi',
+        'echo "fake gh: unsupported: $*" >&2; exit 1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    // 가짜 docker: login 은 표준 입력을 버리고, manifest inspect 는 FAKE_IMAGE 를 따른다.
+    fs.writeFileSync(
+      path.join(bin, 'docker'),
+      [
+        '#!/usr/bin/env bash',
+        'if [ "$1" = login ]; then cat > /dev/null; exit 0; fi',
+        'if [ "$1 $2" = "manifest inspect" ]; then [ "${FAKE_IMAGE:-0}" = 1 ]; exit $?; fi',
+        'echo "fake docker: unsupported: $*" >&2; exit 1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo);
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+          GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+        },
+        stdio: 'pipe',
+      });
+    git(['init', '-q']);
+    fs.writeFileSync(path.join(repo, 'VERSION'), '1.2.3\n');
+    git(['add', 'VERSION']);
+    git(['commit', '-qm', 'v1']);
+    // 단계 스크립트의 git fetch --tags origin 이 닿을 곳 (자기 자신)
+    git(['remote', 'add', 'origin', repo]);
+
+    const ghOut = path.join(tmp, 'gh_output');
+    const runState = (env) => {
+      fs.rmSync(ghOut, { force: true });
+      execFileSync('bash', ['-ec', stateScript], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          GITHUB_OUTPUT: ghOut,
+          GITHUB_REPOSITORY: 'klaw-lean4/klaw-lean4',
+          GITHUB_ACTOR: 'test',
+          GH_TOKEN: 'test-token',
+          ...env,
+        },
+        stdio: 'pipe',
+      });
+      return fs.readFileSync(ghOut, 'utf8');
+    };
+
+    // 아무것도 게시되지 않음: 전부 필요
+    let out = runState({ FAKE_RELEASE: '0', FAKE_IMAGE: '0' });
+    assert.match(out, /need_tag=true/);
+    assert.match(out, /need_release=true/);
+    assert.match(out, /need_image=true/);
+    // 태그는 없는데 릴리스만 있음: 부분 완료 모순이라 실패
+    assert.throws(() => runState({ FAKE_RELEASE: '1', FAKE_IMAGE: '0' }));
+
+    git(['tag', '-a', 'v1.2.3', '-m', 'v1.2.3']);
+    // 태그=HEAD, 릴리스만 완료: 이미지만 이어서 게시
+    out = runState({ FAKE_RELEASE: '1', FAKE_IMAGE: '0' });
+    assert.match(out, /need_tag=false/);
+    assert.match(out, /need_release=false/);
+    assert.match(out, /need_image=true/);
+    // 전부 완료: 건너뜀
+    out = runState({ FAKE_RELEASE: '1', FAKE_IMAGE: '1' });
+    assert.match(out, /need_tag=false/);
+    assert.match(out, /need_release=false/);
+    assert.match(out, /need_image=false/);
+
+    // 태그 뒤에 새 커밋이 있고 게시가 미완료면 실패 (다른 커밋으로 이어 게시하면 안 됨)
+    fs.writeFileSync(path.join(repo, 'VERSION'), '1.2.3\n');
+    fs.writeFileSync(path.join(repo, 'extra.txt'), 'x\n');
+    git(['add', 'extra.txt']);
+    git(['commit', '-qm', 'after tag']);
+    assert.throws(() => runState({ FAKE_RELEASE: '1', FAKE_IMAGE: '0' }));
+
+    // 릴리스 생성 단계: snapshot-files 첨부 유무에 따라 gh 인자와 노트가 함께 갈리는지 본다.
+    fs.writeFileSync(
+      path.join(repo, 'CHANGELOG.md'),
+      '# 변경 기록\n\n## [1.2.3] - 2026-12-17 · 데이터 2026-12-09\n',
+    );
+    fs.mkdirSync(path.join(repo, 'data/snapshots'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'data/snapshots/2026-12-09.json'), '{}\n');
+    fs.mkdirSync(path.join(repo, 'rust/target/release'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'rust/target/release/klaw-tools'),
+      '#!/usr/bin/env bash\necho "릴리스 노트"\n',
+      { mode: 0o755 },
+    );
+    git(['add', 'CHANGELOG.md', 'data/snapshots/2026-12-09.json']);
+    git(['commit', '-qm', 'release inputs']);
+
+    const ghArgs = path.join(tmp, 'gh_args');
+    const runCreate = () => {
+      fs.rmSync(path.join(repo, 'dist'), { recursive: true, force: true });
+      fs.rmSync(ghArgs, { force: true });
+      execFileSync('bash', ['-ec', createScript], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          GH_TOKEN: 'test-token',
+          VER: '1.2.3',
+          FAKE_GH_ARGS: ghArgs,
+        },
+        stdio: 'pipe',
+      });
+      return {
+        args: fs.readFileSync(ghArgs, 'utf8'),
+        notes: fs.readFileSync(path.join(repo, 'notes.md'), 'utf8'),
+        sums: fs.readFileSync(path.join(repo, 'dist/SHA256SUMS'), 'utf8'),
+      };
+    };
+
+    // 파일별 목록이 없으면 첨부·노트·해시 목록 어디에도 없어야 한다.
+    let created = runCreate();
+    assert.doesNotMatch(created.args, /snapshot-files/);
+    assert.doesNotMatch(created.notes, /--files snapshot-files/);
+    assert.doesNotMatch(created.sums, /snapshot-files/);
+    assert.match(created.args, /snapshot-2026-12-09\.json/);
+
+    // 파일별 목록이 있으면 첨부·노트·해시 목록에 함께 들어가야 한다.
+    fs.writeFileSync(path.join(repo, 'data/snapshots/snapshot-files-2026-12-09.jsonl.gz'), 'gz\n');
+    created = runCreate();
+    assert.match(created.args, /snapshot-files-2026-12-09\.jsonl\.gz/);
+    assert.match(created.notes, /--files snapshot-files-2026-12-09\.jsonl\.gz/);
+    assert.match(created.sums, /snapshot-files-2026-12-09\.jsonl\.gz/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
-test('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, 사례·영문 표·링크 검증 (#783)', () => {
+test('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, 사례·영문 표·링크 검증 (#783)', (t) => {
   const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/pages.yml'), 'utf8');
   // bash set -e 는 `! cmd` 실패를 무시하므로 워크플로 안에 단독 `! grep` 이 없어야 한다.
   assert.doesNotMatch(wf, /^\s*!\s+grep\b/m);
 
   const stepMatch = wf.match(/- name: 빌드 결과 확인\n\s+run: \|\n([\s\S]*?)(?=\n      - name: )/);
   assert.ok(stepMatch, 'pages.yml 에 빌드 결과 확인 단계가 있어야 함');
+  if (!fs.existsSync(path.join(ROOT, 'site'))) {
+    if (fs.existsSync(path.join(ROOT, '.git'))) {
+      assert.fail('저장소 체크아웃(.git 있음)에 site/ 디렉터리가 없음');
+    }
+    t.skip('site/ 없음: 배포 이미지 컨텍스트(.dockerignore)로 보고 pages.yml 사이트 원본 대조를 건너뜀');
+    return;
+  }
   const lines = stepMatch[1].split('\n');
   const indent = lines.find((l) => l.trim().length > 0).match(/^(\s*)/)[1].length;
   const checkScript = lines.map((l) => l.slice(indent)).join('\n');
@@ -488,6 +704,44 @@ test('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, �
       '<a href="https://github.com/klaw-lean4/klaw-lean4/blob/main/docs/NO_SUCH_DOC.md">x</a>',
     );
     assert.throws(runCheck);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('pages.yml: .git·site/ 없는 배포 이미지 컨텍스트에서는 ENOENT 없이 건너뛰고 체크아웃 누락은 실패 (#786)', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'klaw-docker-ctx-'));
+  try {
+    for (const rel of [
+      'tests/test_github_scripts.mjs',
+      '.github/scripts/close_fixed_issues.js',
+      '.github/scripts/discussions_bridge.js',
+      '.github/workflows/corpus-build.yml',
+      '.github/workflows/release.yml',
+      '.github/workflows/pages.yml',
+    ]) {
+      const dst = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, rel), dst);
+    }
+    const childEnv = { ...process.env };
+    delete childEnv.NODE_TEST_CONTEXT;
+    // 1) .git 도 없고 site/ 도 없는 배포 이미지 컨텍스트: ENOENT 없이 통과(skip 1건)해야 함
+    const skipOut = execFileSync(
+      process.execPath,
+      ['--test', '--test-reporter=tap', '--test-name-pattern=부정 검사', path.join(tmp, 'tests/test_github_scripts.mjs')],
+      { cwd: tmp, env: childEnv, encoding: 'utf8', stdio: 'pipe' },
+    );
+    assert.match(skipOut, /# skipped 1\b/);
+    // 2) .git 이 있는데 site/ 가 빠진 체크아웃: 침묵 건너뜀이 아니라 실패해야 함
+    fs.writeFileSync(path.join(tmp, '.git'), 'gitdir: /tmp/fake\n');
+    assert.throws(() =>
+      execFileSync(
+        process.execPath,
+        ['--test', '--test-reporter=tap', '--test-name-pattern=부정 검사', path.join(tmp, 'tests/test_github_scripts.mjs')],
+        { cwd: tmp, env: childEnv, stdio: 'pipe' },
+      ),
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

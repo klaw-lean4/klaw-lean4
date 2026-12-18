@@ -16,7 +16,7 @@
 | `humanizer` | 영어 글의 AI 글투를 걷어낼 때 | [blader/humanizer](https://github.com/blader/humanizer) `SKILL.md` v4.0.0 | `a32f24407364c74c812b43c15926d638bee1e072` | MIT (`humanizer/LICENSE`) |
 | `humanizer-ko` | 한국어 글의 AI 글투(번역투, 쉼표 과다 등)를 걷어낼 때 | [DaleSeo/korean-skills](https://github.com/DaleSeo/korean-skills) `skills/humanizer/` v1.6.0 | `ae12ba27982ebeff03b46dc738365aaa34260d9a` | MIT (`humanizer-ko/LICENSE`) |
 
-밖에서 가져온 스킬에서 바꾼 것: `humanizer`는 원문·대화에 없는 사실·수치·인용·기전·동기·반응을 더하지 못하게 고치고(Voice 및 §3·§4·§6·§12·§13·§14·§15·§17·§23·§25 규칙·예시·메타 지시 분리 정정), 패턴별 작동 기준(§8·## E·§26 포함)·인용 예외 우선순위(`When not to act` 정렬)·File/Embedded mode 기본값을 명시했습니다(#812). `humanizer-ko`는 영어판과 이름이 겹치지 않게 머리말 `name`만 `humanizer-ko`로 바꿨습니다. `humanizer-ko/references/structure-patterns.md`가 가리키는 `style-guide` 스킬은 가져오지 않아 그 링크는 열리지 않습니다.
+밖에서 가져온 스킬에서 바꾼 것: `humanizer`는 원문·대화에 없는 사실·수치·인용·기전·동기·반응을 더하지 못하게 고치고(Voice 및 §3·§4·§6·§12·§13·§14·§15·§17·§23·§25 규칙·예시·메타 지시 분리 정정), 패턴별 작동 기준(§8·## E·§26 포함)·인용 예외 우선순위(`When not to act` 정렬)·File/Embedded mode 기본값을 명시했습니다(#812). `humanizer-ko`는 영어판과 이름이 겹치지 않게 머리말 `name`을 `humanizer-ko`로 바꾸고, 카테고리 단위 AUC 표기 정정·패턴 6 경험적 등급 조정·중복 계수 금지 규칙 명시·패턴 14 심각도(S2)와 원문 수치·주장 강도 보존(패턴 14·38) 정정·패턴 16(`~를 통해`를 패턴 26으로 분리)·패턴 24 깨진 `style-guide` 링크 제거·패턴 27·34 명사화 상호참조(패턴 11) 정정·예시(`after-1`~`after-3`) 격식체 통일 및 검출 요약·건수 정정을 반영했습니다(#810).
 
 ## 이 저장소 문서에 쓸 때 적용하지 않는 것
 
@@ -35,11 +35,11 @@
 2. **폴더 하나.** `.claude/skills/<이름>/SKILL.md`. 머리말에 `name`(폴더 이름과 같게)과 `description`(언제 쓰는지 한두 문장)을 씁니다. 긴 참고 자료는 같은 폴더의 `references/`에 둡니다. 텍스트(`.md`, `.txt`)와 LICENSE·NOTICE만 둡니다.
 3. **가져오는 스킬은** 아래 "저작권과 라이선스"를 모두 지킵니다.
 4. **목록에 한 줄.** 위 표에 이름, 언제, 출처, 커밋, 라이선스를 적고, 가져온 스킬은 저장소 뿌리 `THIRD_PARTY_NOTICES.md`에도 한 줄(원본, 커밋, 라이선스·저작권자, 바꾼 것)을 적습니다.
-5. **검사.** `python3 -I scripts/skill_check.py`가 `SKILL CHECK OK`여야 합니다. 폴더·머리말·목록 표, 출처 고정과 LICENSE, 실행 파일, 위험 지시 꼴, 보이지 않는 글자, 허용 목록 밖 링크를 봅니다. CI `skills`가 같은 검사를 돌립니다.
+5. **검사.** `cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- skill-check`가 `SKILL CHECK OK`여야 합니다. 폴더·머리말·목록 표, 출처 고정과 LICENSE, 실행 파일, 위험 지시 꼴, 보이지 않는 글자, 허용 목록 밖 링크를 봅니다. CI `skills`가 같은 검사를 돌립니다.
 6. **PR 열기.** 양식 `skill`을 씁니다: PR을 열 때 주소 끝에 `?template=skill.md`를 붙이거나 `gh pr create --template skill.md`. 원본 URL, 40자 커밋, 라이선스, 바꾼 것, 읽은 파일 수를 채웁니다.
 7. **리뷰.** 리뷰하는 에이전트는 `vet-skill` 스킬을 따릅니다. `.claude/skills/`를 건드리는 PR은 사람 한 명의 승인이 있어야 합니다(AGENTS.md "develop 자동 머지" 예외).
 
-색인·고지·`skill_check.py`만 고치는 PR은 스킬 하나 규칙의 예외입니다. 이때 사람이 `skills: bulk` 라벨을 붙여 CI의 스킬 개수 검사를 넘깁니다.
+색인·고지·`skill_check.rs`만 고치는 PR은 스킬 하나 규칙의 예외입니다. 이때 사람이 `skills: bulk` 라벨을 붙여 CI의 스킬 개수 검사를 넘깁니다.
 
 ## 저작권과 라이선스
 

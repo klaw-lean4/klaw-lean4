@@ -11,7 +11,8 @@
   <link rel="alternate" hreflang="{{ lang }}" href="{{ page.url | absolute_url }}">
   <link rel="alternate" hreflang="x-default" href="{% if lang == 'en' %}{{ page.alternate | absolute_url }}{% else %}{{ page.url | absolute_url }}{% endif %}">
   {%- endif %}
-  <meta name="theme-color" content="#1f2a44">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#11151d">
   <link rel="icon" href="{{ '/assets/img/logo.svg' | relative_url }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ '/assets/css/site.css' | relative_url }}">
   <link rel="sitemap" type="application/xml" href="{{ '/sitemap.xml' | relative_url }}">
@@ -39,7 +40,7 @@
     </div>
   </header>
 
-  <main id="main" class="wrap">
+  <main id="main" class="wrap" tabindex="-1">
     {{ content }}
   </main>
 
@@ -49,7 +50,8 @@
       <p>
         {% if lang == 'en' %}Code{% else %}코드{% endif %} <code>v{{ g.version | default: "?" }}</code>
         · {% if lang == 'en' %}data snapshot{% else %}데이터 스냅샷{% endif %} <code>{{ g.snapshot | default: "?" }}</code>
-        · {% if lang == 'en' %}site built from{% else %}사이트 빌드 커밋{% endif %} <a href="{{ site.repo_url }}/commit/{{ g.commit }}"><code>{{ g.commit | slice: 0, 7 }}</code></a>
+        {% assign commit_sha = g.commit | default: "" | strip -%}
+        · {% if lang == 'en' %}site built from{% else %}사이트 빌드 커밋{% endif %} {% if commit_sha != "" %}<a href="{{ site.repo_url }}/commit/{{ commit_sha }}"><code>{{ commit_sha | slice: 0, 7 }}</code></a>{% else %}<code>?</code>{% endif %}
       </p>
       <p>
         <a href="{{ site.repo_url }}/blob/main/LICENSE">Apache License 2.0</a>
@@ -60,11 +62,15 @@
   {%- if page.mermaid %}
   <script type="module">
     const blocks = document.querySelectorAll("pre.mermaid");
-    const sources = [...blocks].map((b) => b.textContent);
+    const sources = [...blocks].map((b) => {
+      const clone = b.cloneNode(true);
+      clone.querySelectorAll("br").forEach((br) => br.replaceWith("<br/>"));
+      return clone.textContent;
+    });
     const showFallback = () => {
       blocks.forEach((b, i) => {
         b.removeAttribute("data-processed");
-        b.textContent = sources[i];
+        b.textContent = sources[i].replace(/<br\s*\/?>/gi, " / ");
         b.classList.add("mermaid-fallback");
       });
     };

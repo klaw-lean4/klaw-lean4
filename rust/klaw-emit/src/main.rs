@@ -126,6 +126,10 @@ fn main_shards(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
         }
     }
     let (Some(mods), Some(out)) = (mods, out) else { usage() };
+    // 모듈 목록 파일이 출력 트리 안이면 읽은 뒤 최상위 파일 등으로 덮어쓰거나 정리된다. 막는다(#875).
+    if klaw_emit::path_is_within(&mods, &out.join("lean")) {
+        die(format!("--mods 경로가 출력 디렉터리 안에 있다: {}", mods.display()));
+    }
     let text = std::fs::read_to_string(&mods).unwrap_or_else(|e| die(format!("{}: {}", mods.display(), e)));
     let v = klaw_emit::pyval::parse_json(text.trim()).unwrap_or_else(|e| die(e));
     // 모듈 목록 원소는 문자열만 받는다. 숫자·null 을 파이썬 문자열 변환으로 바꾸지 않는다.
@@ -166,12 +170,9 @@ fn main_penalty(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
     }
 }
 
-/// 두 경로가 같은 파일인가(있는 파일은 링크를 풀어 비교한다).
+/// 두 경로가 같은 자리인가(없는 출력 경로도 부모 링크·`..`·`.` 를 풀어 비교한다).
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
+    klaw_emit::same_path(a, b)
 }
 
 fn main() {
@@ -216,11 +217,23 @@ fn main() {
     }
     let (Some(laws), Some(refs), Some(faults), Some(out)) = (laws, refs, faults, out) else { usage() };
     // --mods 가 입력 파일과 같은 경로면 그 입력을 덮어쓴다. 막는다(#823).
+    // 출력 나무 안이면 생성 모듈·커널 복사본을 덮어쓰므로 그 자리도 막는다(#875).
     if let Some(p) = &mods_out {
         for (name, input) in [("--laws", &laws), ("--refs", &refs), ("--faults", &faults)] {
             if same_file(p, input) {
                 die(format!("--mods 경로가 {} 입력과 같다: {}", name, p.display()));
             }
+        }
+        if klaw_emit::path_is_within(p, &out.join("lean")) {
+            die(format!("--mods 경로가 출력 디렉터리 안에 있다: {}", p.display()));
+        }
+        // 커널 원본 트리 안이면 원본 .lean 을 모듈 목록으로 덮어쓰므로 막는다(#875).
+        if klaw_emit::path_is_within(p, &kernel) {
+            die(format!("--mods 경로가 커널 원본 디렉터리 안에 있다: {}", p.display()));
+        }
+        // checks 단계가 쓰는 심볼 파일을 모듈 목록으로 덮지 않는다.
+        if same_file(p, &out.join("check_symbols.json")) {
+            die(format!("--mods 경로가 심볼 파일과 같다: {}", p.display()));
         }
     }
     let pool = pool(jobs);
@@ -234,7 +247,7 @@ fn main() {
                 }
                 None => println!("{}", j),
             }
-            eprintln!("[4 emit] 구조 Lean 모듈 {}개 (법령 {}, 쓴 파일 {}, 그대로 둔 파일 {})", st.mods.len(), st.laws, st.written, st.unchanged);
+            eprintln!("[4 emit] 구조 Lean 모듈 {}개 (법령 {}, 쓴 파일 {}, 그대로 둔 파일 {}, 경고 {}건)", st.mods.len(), st.laws, st.written, st.unchanged, st.warnings.len());
         }
         Err(e) => {
             eprintln!("klaw-emit: {}", e);

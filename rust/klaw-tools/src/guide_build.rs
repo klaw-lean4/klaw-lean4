@@ -70,43 +70,75 @@ struct Fonts {
     sym: String,
 }
 
-fn default_fonts() -> Result<Fonts, String> {
-    let (main, bold, mono, hanmono, hanscale, sym) = if cfg!(target_os = "windows") {
-        (
-            "Malgun Gothic",
-            "Malgun Gothic Bold",
-            "Consolas",
-            "GulimChe",
-            "0.968",
-            "Segoe UI Symbol",
-        )
+/// 명령줄 글꼴 인자(#903). 환경 변수보다 먼저 적용해 인자가 있으면 환경 변수는 읽지 않는다.
+#[derive(Default)]
+struct FontOverrides {
+    main: Option<String>,
+    bold: Option<String>,
+    mono: Option<String>,
+    hanmono: Option<String>,
+    sym: Option<String>,
+}
+
+/// 플랫폼 기본 글꼴. 환경 변수를 읽지 않는다(#903 `--md-only` 는 글꼴을 쓰지 않으므로 검증하지 않는다).
+fn platform_defaults() -> Fonts {
+    if cfg!(target_os = "windows") {
+        Fonts {
+            main: "Malgun Gothic".into(),
+            bold: "Malgun Gothic Bold".into(),
+            mono: "Consolas".into(),
+            hanmono: "GulimChe".into(),
+            hanscale: "0.968".into(),
+            sym: "Segoe UI Symbol".into(),
+        }
     } else if cfg!(target_os = "macos") {
-        (
-            "Apple SD Gothic Neo",
-            "Apple SD Gothic Neo Bold",
-            "Menlo",
-            "Apple SD Gothic Neo",
-            "0.88",
-            "Apple Symbols",
-        )
+        Fonts {
+            main: "Apple SD Gothic Neo".into(),
+            bold: "Apple SD Gothic Neo Bold".into(),
+            mono: "Menlo".into(),
+            hanmono: "Apple SD Gothic Neo".into(),
+            hanscale: "0.88".into(),
+            sym: "Apple Symbols".into(),
+        }
     } else {
-        (
-            "Noto Sans CJK KR",
-            "Noto Sans CJK KR Bold",
-            "DejaVu Sans Mono",
-            "Noto Sans Mono CJK KR",
-            "0.88",
-            "DejaVu Sans",
-        )
+        Fonts {
+            main: "Noto Sans CJK KR".into(),
+            bold: "Noto Sans CJK KR Bold".into(),
+            mono: "DejaVu Sans Mono".into(),
+            hanmono: "Noto Sans Mono CJK KR".into(),
+            hanscale: "0.88".into(),
+            sym: "DejaVu Sans".into(),
+        }
+    }
+}
+
+/// 최종 글꼴을 정한다(#903): 명령줄 인자 → 환경 변수 → 플랫폼 기본값 순서.
+/// 인자가 있는 글꼴은 빈·비UTF-8 환경 변수가 있어도 오류가 나지 않는다.
+fn resolve_fonts<F: Fn(&str) -> Result<Option<String>, String>>(
+    ov: &FontOverrides,
+    env_lookup: F,
+) -> Result<Fonts, String> {
+    let d = platform_defaults();
+    let pick = |cli: &Option<String>, key: &str, default: &str| -> Result<String, String> {
+        if let Some(v) = cli {
+            return Ok(v.clone());
+        }
+        match env_lookup(key)? {
+            Some(raw) => font_value(&raw, key),
+            None => Ok(default.to_string()),
+        }
     };
-    let env_or = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let hanscale = match env_lookup("GUIDE_HANMONO_SCALE")? {
+        Some(raw) => scale_value(&raw, "GUIDE_HANMONO_SCALE")?,
+        None => d.hanscale.clone(),
+    };
     Ok(Fonts {
-        main: font_value(&env_or("GUIDE_MAIN_FONT", main), "GUIDE_MAIN_FONT")?,
-        bold: font_value(&env_or("GUIDE_BOLD_FONT", bold), "GUIDE_BOLD_FONT")?,
-        mono: font_value(&env_or("GUIDE_MONO_FONT", mono), "GUIDE_MONO_FONT")?,
-        hanmono: font_value(&env_or("GUIDE_HANMONO_FONT", hanmono), "GUIDE_HANMONO_FONT")?,
-        hanscale: scale_value(&env_or("GUIDE_HANMONO_SCALE", hanscale), "GUIDE_HANMONO_SCALE")?,
-        sym: font_value(&env_or("GUIDE_SYM_FONT", sym), "GUIDE_SYM_FONT")?,
+        main: pick(&ov.main, "GUIDE_MAIN_FONT", &d.main)?,
+        bold: pick(&ov.bold, "GUIDE_BOLD_FONT", &d.bold)?,
+        mono: pick(&ov.mono, "GUIDE_MONO_FONT", &d.mono)?,
+        hanmono: pick(&ov.hanmono, "GUIDE_HANMONO_FONT", &d.hanmono)?,
+        hanscale,
+        sym: pick(&ov.sym, "GUIDE_SYM_FONT", &d.sym)?,
     })
 }
 
@@ -1240,7 +1272,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut langs: Vec<String> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut md_only = false;
-    let mut fonts = default_fonts()?;
+    let mut ov = FontOverrides::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -1250,15 +1282,28 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
             "--lang" => langs.push(take_value(args, &mut i, flag)?.to_string()),
             "--out" => out_dir = Some(PathBuf::from(take_value(args, &mut i, flag)?)),
             "--md-only" => md_only = true,
-            "--main-font" => fonts.main = font_value(take_value(args, &mut i, flag)?, flag)?,
-            "--bold-font" => fonts.bold = font_value(take_value(args, &mut i, flag)?, flag)?,
-            "--mono-font" => fonts.mono = font_value(take_value(args, &mut i, flag)?, flag)?,
-            "--hanmono-font" => fonts.hanmono = font_value(take_value(args, &mut i, flag)?, flag)?,
-            "--sym-font" => fonts.sym = font_value(take_value(args, &mut i, flag)?, flag)?,
+            "--main-font" => ov.main = Some(font_value(take_value(args, &mut i, flag)?, flag)?),
+            "--bold-font" => ov.bold = Some(font_value(take_value(args, &mut i, flag)?, flag)?),
+            "--mono-font" => ov.mono = Some(font_value(take_value(args, &mut i, flag)?, flag)?),
+            "--hanmono-font" => ov.hanmono = Some(font_value(take_value(args, &mut i, flag)?, flag)?),
+            "--sym-font" => ov.sym = Some(font_value(take_value(args, &mut i, flag)?, flag)?),
             other => return Err(format!("알 수 없는 인자: {other}")),
         }
         i += 1;
     }
+    // 환경 변수는 인자 파싱(명령줄 우선) 뒤에 읽는다. `--md-only` 는 글꼴을 쓰지 않으므로
+    // 글꼴 환경 변수를 아예 검증하지 않는다(#903).
+    let fonts = if md_only {
+        platform_defaults()
+    } else {
+        resolve_fonts(&ov, |k| match std::env::var(k) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{k} 환경 변수가 유효한 UTF-8 이 아닙니다"))
+            }
+        })?
+    };
     Ok(Config {
         root,
         langs,
@@ -1648,6 +1693,59 @@ mod tests_722 {
         assert_eq!(combine_codes(&[1]), 1);
         assert_eq!(combine_codes(&[2, 2]), 2);
         assert_eq!(combine_codes(&[1, 2]), 1, "1|2=3 같은 값이 나오면 안 된다");
+    }
+
+    #[test]
+    fn issue_903_cli_font_overrides_env_and_md_only_skips_font_env() {
+        // 빈 환경 변수보다 명령줄 인자가 먼저다.
+        let ov = FontOverrides {
+            main: Some("CLI Font".into()),
+            ..Default::default()
+        };
+        let fonts = resolve_fonts(&ov, |k| {
+            if k == "GUIDE_MAIN_FONT" {
+                Err("GUIDE_MAIN_FONT 환경 변수가 유효한 UTF-8 이 아닙니다".into())
+            } else {
+                Ok(None)
+            }
+        })
+        .expect("명령줄 인자가 깨진 환경 변수보다 우선해야 한다");
+        assert_eq!(fonts.main, "CLI Font");
+
+        // 인자가 없으면 환경 변수를 읽는다.
+        let fonts = resolve_fonts(&FontOverrides::default(), |k| {
+            if k == "GUIDE_MAIN_FONT" {
+                Ok(Some("Env Font".into()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        assert_eq!(fonts.main, "Env Font");
+
+        // 인자도 없고 환경 변수가 빈 값·비UTF-8 이면 오류다(기존 경계 보존).
+        assert!(resolve_fonts(&FontOverrides::default(), |k| {
+            if k == "GUIDE_MAIN_FONT" {
+                Ok(Some(String::new()))
+            } else {
+                Ok(None)
+            }
+        })
+        .is_err());
+        assert!(resolve_fonts(&FontOverrides::default(), |k| {
+            if k == "GUIDE_MAIN_FONT" {
+                Err("GUIDE_MAIN_FONT 환경 변수가 유효한 UTF-8 이 아닙니다".into())
+            } else {
+                Ok(None)
+            }
+        })
+        .is_err());
+
+        // `--md-only` 는 글꼴을 쓰지 않으므로 글꼴 환경 변수를 검증하지 않는다.
+        std::env::set_var("GUIDE_MAIN_FONT", "");
+        let cfg = parse_args(&["--md-only".into()]);
+        std::env::remove_var("GUIDE_MAIN_FONT");
+        assert!(cfg.is_ok(), "--md-only 가 글꼴 환경 변수를 검증했다: {:?}", cfg.err());
     }
 
     #[test]
