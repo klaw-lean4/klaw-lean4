@@ -189,6 +189,32 @@ async function syncDiscussionCommentsToIssue(github, owner, repo, discNum, issue
   }
 }
 
+// 이슈→Discussion 짝이 이미 있을 때(생성 뒤 중단·재실행) 본문 표지와 안내 댓글까지 마저 붙인다 (#915).
+// 짝 찾기만 하고 돌아가면 표지·안내 댓글이 영원히 달리지 않는다.
+async function ensureIssueDiscussionMarker(github, owner, repo, issue, discNum) {
+  const body = issue.body || '';
+  if (bridgeDiscussionNumber(body) !== discNum) {
+    const suffix = `\n\n${MARK} discussion:${discNum} -->`;
+    if (!body.endsWith(suffix)) {
+      const updatedBody = `${body}${suffix}`;
+      await github.rest.issues.update({owner, repo, issue_number: issue.number, body: updatedBody});
+      if (issue && typeof issue === 'object') issue.body = updatedBody;
+    }
+  }
+  const intro = `Discussion #${discNum} 을 만들었습니다`;
+  const comments = await github.paginate(github.rest.issues.listComments, {
+    owner, repo, issue_number: issue.number, per_page: 100,
+  });
+  if (!comments.some((c) => (c.body || '').includes(intro))) {
+    await github.rest.issues.createComment({
+      owner,
+      repo,
+      issue_number: issue.number,
+      body: `${MARK} -->\n${intro}. 이 이슈의 댓글과 Discussion 댓글은 서로 옮겨집니다.`,
+    });
+  }
+}
+
 async function syncIssueCommentsToDiscussion(github, owner, repo, issueNum, discNum, discNodeId) {
   const [issueComments, discComments] = await Promise.all([
     github.paginate(github.rest.issues.listComments, {owner, repo, issue_number: issueNum, per_page: 100}),
@@ -250,6 +276,8 @@ async function run({github, context, core}) {
     if (!isIdea || mirrored(i.body)) return;
     const existingNum = await discussionForIssue(github, owner, repo, i);
     if (existingNum) {
+      // 생성 뒤 중단됐을 수 있으므로 표지·안내 댓글을 먼저 마저 붙인 뒤 댓글을 동기화한다 (#915).
+      await ensureIssueDiscussionMarker(github, owner, repo, i, existingNum);
       await syncIssueCommentsToDiscussion(github, owner, repo, i.number, existingNum);
       core.info(`issue #${i.number}: 기존 짝 discussion #${existingNum} 재사용`);
       return;

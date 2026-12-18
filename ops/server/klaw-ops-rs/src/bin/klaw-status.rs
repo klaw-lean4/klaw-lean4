@@ -561,12 +561,29 @@ fn our_queue_scopes() -> Vec<String> {
         .collect()
 }
 
+/// 얼린 유닛 목록을 상태 파일에 바로 저장한다 (#915).
+/// freeze 뒤 메인 끝의 한 번만 저장하면, 그 사이 종료·쓰기 실패 시 목록을 잃어
+/// 메모리가 회복된 뒤 그 scope 를 다시 녹일 수 없다.
+fn save_frozen_state(
+    state_path: &Path,
+    st: &mut BTreeMap<String, JVal>,
+    frozen: &[String],
+) -> Result<(), String> {
+    st.insert(
+        "frozen".to_string(),
+        JVal::Arr(frozen.iter().cloned().map(JVal::Str).collect()),
+    );
+    write_atomic(state_path, &JVal::Obj(st.clone()).to_json())
+        .map_err(|e| format!("상태 파일에 얼린 목록을 저장하지 못했습니다: {e}"))
+}
+
 /// 얼린 유닛을 녹인다. 녹이지 못한 유닛은 목록에 남겨 다음 실행이 다시 시도한다(#735).
 fn relieve(
     cfg: &BTreeMap<String, String>,
     relief_enabled: bool,
     vals: &BTreeMap<String, (f64, &'static str)>,
     st: &mut BTreeMap<String, JVal>,
+    state_path: &Path,
 ) -> (Vec<String>, bool) {
     let mut did = Vec::new();
     let mut failed = false;
@@ -633,7 +650,27 @@ fn relieve(
                     .unwrap_or(false)
             {
                 did.push(format!("얼림: {u}"));
-                frozen.push(u);
+                frozen.push(u.clone());
+                // 얼린 직후 상태 파일에 기록한다 (#915). 저장 전에 죽거나 저장이 실패하면
+                // 목록 없는 얼림이 남아 메모리 회복 뒤에도 영원히 안 녹는다.
+                if let Err(e) = save_frozen_state(state_path, st, &frozen) {
+                    eprintln!("klaw-status: {e}");
+                    did.pop();
+                    match run_cmd("systemctl", &["--user", "thaw", &u])
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                    {
+                        true => {
+                            frozen.pop();
+                            did.push(format!("얼리지 못함(상태 저장 실패, 바로 녹임): {u}"));
+                        }
+                        false => {
+                            // 녹이지도 못했으면 목록에 남겨 메인 끝의 저장이 다시 시도하게 한다.
+                            did.push(format!("얼었으나 상태 저장·되돌리기 실패: {u}"));
+                        }
+                    }
+                    failed = true;
+                }
             }
         }
     } else if !frozen.is_empty() {
@@ -670,7 +707,10 @@ fn relieve(
         }
         frozen = still;
     }
-    st.insert("frozen".to_string(), JVal::Arr(frozen.into_iter().map(JVal::Str).collect()));
+    if let Err(e) = save_frozen_state(state_path, st, &frozen) {
+        eprintln!("klaw-status: {e}");
+        failed = true;
+    }
     (did, failed)
 }
 
@@ -845,7 +885,7 @@ fn main() {
                 }
             }
         }
-        let (did, relief_failed) = relieve(&cfg, relief_enabled, &vals, &mut st);
+        let (did, relief_failed) = relieve(&cfg, relief_enabled, &vals, &mut st, &state_path);
         if relief_failed {
             exit_code = 1;
         }

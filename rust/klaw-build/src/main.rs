@@ -2380,8 +2380,24 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 return false;
             }
         }
-        if non_ctx_laws > 0 && (!out.join("sem").is_dir() || !out.join("shards").is_dir()) {
-            return false;
+        if non_ctx_laws > 0 {
+            let sh = out.join("shards");
+            if !out.join("sem").is_dir() || !sh.is_dir() {
+                return false;
+            }
+            // klaw-sem 이 끝까지 성공했을 때만 남기는 완료 표식을 확인한다 (#915).
+            // 디렉터리 존재만 보면 중간 종료된 부분 샤드를 완성으로 오인한다.
+            let marker_ok = fs::read_to_string(sh.join(".complete"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .map(|v| {
+                    v.get("laws").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+                        && v.get("files").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+                })
+                .unwrap_or(false);
+            if !marker_ok {
+                return false;
+            }
         }
     }
     if !no_lean {
@@ -3341,6 +3357,14 @@ fn stage_check(b: &mut Build) -> R<bool> {
                 trty_stats = Some(v.clone());
             }
         }
+    } else {
+        // 조약 입력이 빠진 빌드: 이전 빌드의 조약 인용 산출물이 새 summary 와 함께 남지 않게 지운다 (#915).
+        let tc = p(b, "treaty_cites.jsonl");
+        match fs::remove_file(&tc) {
+            Ok(()) => println!("[3 check] 조약 입력 없음: 이전 treaty_cites.jsonl 제거"),
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => {}
+            Err(x) => eprintln!("[주의] 이전 treaty_cites.jsonl 을 지우지 못함 ({}): {x}", tc.display()),
+        }
     }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
@@ -3631,8 +3655,39 @@ struct SemOut {
     gpu_report: Option<Value>,
 }
 
+/// `--no-sem` 빌드는 sem 산출물을 만들지 않는다. 이전 빌드의 sem 산출물을 그대로 두면
+/// 새 summary·state 와 옛 입력 기준 coverage·shards 가 섞여 최신 결과처럼 남는다 (#915).
+fn cleanup_sem_outputs(out: &Path) {
+    for f in [
+        "coverage.json",
+        "typing.jsonl",
+        "conflicts.jsonl",
+        "resolved.jsonl",
+        "quantity_conflicts.jsonl",
+        "definition_conflicts.jsonl",
+        "farkas_conflicts.jsonl",
+        "conflict_groups.jsonl",
+        "fines.jsonl",
+        "penalty_targets.jsonl",
+    ] {
+        let p = out.join(f);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => {}
+            Err(x) => eprintln!("[주의] 오래된 sem 산출물을 지우지 못함 ({}): {x}", p.display()),
+        }
+    }
+    let sh = out.join("shards");
+    if sh.exists() {
+        if let Err(x) = remove_dir_all_safe(&sh) {
+            eprintln!("[주의] 오래된 샤드 디렉터리를 지우지 못함 ({}): {x}", sh.display());
+        }
+    }
+}
+
 fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>)> {
     if b.a.no_sem {
+        cleanup_sem_outputs(Path::new(&b.a.out));
         return Ok((None, Vec::new()));
     }
     let _gpu_guard = GpuStageGuard::enter(b.a.gpu, Some(tmp_root));
@@ -9535,6 +9590,25 @@ mod tests {
         assert_ne!(ra, rb);
     }
 
+    /// #915: --no-sem 빌드는 옛 sem 산출물(coverage·shards·JSONL)을 지워 새 summary 와 섞이지 않게 한다.
+    #[test]
+    fn issue_915_no_sem_cleanup_removes_stale_sem_outputs() {
+        let dir = mk_temp_dir("915_no_sem_cleanup");
+        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "penalty_targets.jsonl"] {
+            fs::write(dir.join(f), "stale").unwrap();
+        }
+        fs::create_dir_all(dir.join("shards")).unwrap();
+        fs::write(dir.join("shards/law-00.jsonl"), "stale").unwrap();
+        fs::write(dir.join("summary.json"), "{}").unwrap();
+        cleanup_sem_outputs(&dir);
+        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "penalty_targets.jsonl"] {
+            assert!(!dir.join(f).exists(), "{f} 가 남았다");
+        }
+        assert!(!dir.join("shards").exists(), "shards 디렉터리가 남았다");
+        assert!(dir.join("summary.json").exists(), "sem 밖 산출물은 건드리면 안 된다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn issue_768_xml_files_errors_and_count_lines() {
         let dir = mk_temp_dir("768_xml");
@@ -9612,6 +9686,9 @@ mod tests {
                 "conflicts": {}
             })).unwrap(),
         ).unwrap();
+        // klaw-sem 완료 표식(.complete)이 없는 샤드는 부분 샤드로 보고 거부해야 한다 (#915).
+        assert!(!outputs_ready(&dir, false, false, false), "완료 표식 없는 샤드 디렉터리는 부분 샤드다");
+        fs::write(dir.join("shards/.complete"), b"{\"laws\":3,\"files\":1}\n").unwrap();
         assert!(outputs_ready(&dir, false, false, false), "무결함·법률유보 0건 정상 빌드는 증분 준비 상태여야 함");
 
         // 2) summary.json 에 결함 1건이 기록되어 있는데 faults.jsonl 이 빈 파일로 절단된 경우(다른 JSONL 이 비어 있지 않아도) false

@@ -461,5 +461,58 @@ RUNNER_HOME="$e/home" CREDS_DIR="$e/creds" OUT="$e" "$SRC/entrypoint.sh" bogus >
 RC=$?
 [ "$RC" -eq 2 ] || bad "모르는 인자 종료 코드: $RC"
 
+# ---- entrypoint register: 중단이 남긴 임시 링크(.current.new.1)가 재등록을 영구 차단하지 않는다 (#915)
+e="$T/ep9"
+mkdir -p "$e/home" "$e/creds/vold"
+seed_creds "$e/creds" old
+ln -s "nowhere" "$e/creds/.current.new.1"
+mkdir -p "$e/creds/.stage.1"
+cat > "$e/home/config.sh" <<'SH'
+#!/usr/bin/env bash
+printf '{"agentName":"%s"}\n' "$RUNNER_NAME" > .runner
+printf 'cred-new\n' > .credentials
+printf 'rsa-new\n' > .credentials_rsaparams
+exit 0
+SH
+chmod +x "$e/home/config.sh"
+printf 'TOK' | OUT="$e" RUNNER_HOME="$e/home" CREDS_DIR="$e/creds" \
+  RUNNER_URL="https://example.test/org" RUNNER_NAME="n9" RUNNER_LABELS="klaw-copilot" \
+  "$SRC/entrypoint.sh" register > "$e/out" 2> "$e/err"
+RC=$?
+[ "$RC" -eq 0 ] || bad "임시 링크 잔재가 있는데 재등록 종료 코드: $RC — $(tr '\n' ' ' < "$e/err")"
+[ "$(awk '{print $1}' "$e/creds/current/registered")" = "n9" ] || bad "잔재 뒤 재등록이 current 를 바꾸지 않음: $(cat "$e/creds/current/registered")"
+[ ! -e "$e/creds/.current.new.1" ] && [ ! -L "$e/creds/.current.new.1" ] || bad "중단 잔재 .current.new.1 이 남음"
+[ ! -d "$e/creds/.stage.1" ] || bad "중단 잔재 .stage.1 이 남음"
+
+# ---- entrypoint register: 컨테이너처럼 $$=1 이고 같은 초에 두 번 등록해도 버전이 겹치지 않는다 (#915)
+e="$T/ep10"
+mkdir -p "$e/home" "$e/creds" "$e/bin"
+cat > "$e/bin/date" <<'SH'
+#!/bin/sh
+echo 20261218T000000Z
+SH
+chmod +x "$e/bin/date"
+cat > "$e/home/config.sh" <<'SH'
+#!/usr/bin/env bash
+printf '{"agentName":"%s"}\n' "$RUNNER_NAME" > .runner
+printf 'cred-%s\n' "$RUNNER_NAME" > .credentials
+printf 'rsa-%s\n' "$RUNNER_NAME" > .credentials_rsaparams
+exit 0
+SH
+chmod +x "$e/home/config.sh"
+sed 's/\$\$/1/g' "$SRC/entrypoint.sh" > "$e/entrypoint.pid1.sh"
+chmod +x "$e/entrypoint.pid1.sh"
+for n in n1 n2; do
+  printf 'TOK' | PATH="$e/bin:$PATH" OUT="$e" RUNNER_HOME="$e/home" CREDS_DIR="$e/creds" \
+    RUNNER_URL="https://example.test/org" RUNNER_NAME="$n" RUNNER_LABELS="klaw-copilot" \
+    "$e/entrypoint.pid1.sh" register > "$e/out-$n" 2> "$e/err-$n"
+  RC=$?
+  [ "$RC" -eq 0 ] || bad "같은 초 등록($n) 종료 코드: $RC — $(tr '\n' ' ' < "$e/err-$n")"
+done
+ver_count=$(find "$e/creds" -mindepth 1 -maxdepth 1 -type d -name '20261218T000000Z.*' | wc -l)
+[ "$ver_count" -eq 2 ] || bad "같은 초 두 등록이 별도 버전 디렉터리를 만들지 않음: $(ls -1 "$e/creds")"
+[ "$(cat "$e/creds/current/.credentials" 2>/dev/null)" = "cred-n2" ] || bad "두 번째 등록이 current 에 반영되지 않음(버려짐): $(cat "$e/creds/current/.credentials" 2>/dev/null)"
+[ ! -d "$e/creds/current/20261218T000000Z.1" ] || bad "두 번째 버전이 첫 버전 디렉터리 안으로 들어감"
+
 [ "$fail" -eq 0 ] && echo "copilot-runner 시험 ok"
 exit "$fail"

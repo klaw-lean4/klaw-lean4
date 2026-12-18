@@ -14,7 +14,7 @@ use chrono::Local;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1143,6 +1143,111 @@ fn item_route(cfg: &FetchConfig, spec: &TargetSpec, it: &CatalogItem) -> &'stati
     }
 }
 
+/// 카탈로그에 남은 법령 중 지금도 본문이 없고 unavailable 인 것만 남기도록 unavailable.jsonl 을 다시 쓴다 (#915).
+/// - 본문을 다시 확보한 법령(재사용·수집 성공)의 옛 줄을 지운다(감사의 "본문과 unavailable 양쪽" 오류 방지).
+/// - 시행일·라우트가 바뀐 옛 줄은 지워 같은 serial 줄이 쌓이지 않게 한다.
+/// - 카탈로그에서 빠진 법령의 줄도 지운다.
+fn finalize_unavailable<F>(
+    path: &Path,
+    items: &[CatalogItem],
+    body_dir: &Path,
+    route_of: F,
+) -> Result<usize>
+where
+    F: Fn(&CatalogItem) -> &'static str,
+{
+    if !path.exists() {
+        return Ok(0);
+    }
+    let lines = read_jsonl(path)?;
+    let by_serial: HashMap<&str, &CatalogItem> =
+        items.iter().map(|it| (it.serial.as_str(), it)).collect();
+    // serial 별로 가장 잘 맞는 줄 하나만 남긴다(정확한 시행일 > 와일드카드).
+    // BTreeMap: 다시 쓴 줄 순서를 실행마다 같게 한다 (#915 리뷰 후속).
+    let mut kept: BTreeMap<String, (u8, String)> = BTreeMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line).with_context(|| {
+            format!("{} line {} is not JSON", path.display(), idx + 1)
+        })?;
+        let Some(serial) = v.get("serial").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let Some(it) = by_serial.get(serial) else {
+            continue;
+        };
+        let eff = v.get("eff").and_then(|x| x.as_str()).unwrap_or("*");
+        let exact = eff == it.eff;
+        let wildcard = eff == "*";
+        if !exact && !wildcard {
+            continue;
+        }
+        let route = v.get("route").and_then(|x| x.as_str()).unwrap_or(ROUTE_LAW);
+        if route != route_of(it) {
+            continue;
+        }
+        let body = safe_body_path(body_dir, serial)?;
+        if std::fs::metadata(&body).map(|m| m.len() > 0).unwrap_or(false) {
+            continue;
+        }
+        let score = if exact { 2 } else { 1 };
+        match kept.get(serial) {
+            Some((prev, _)) if *prev > score => {}
+            _ => {
+                kept.insert(serial.to_string(), (score, line.clone()));
+            }
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut n = 0usize;
+    for (_, (_, line)) in kept {
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        n += 1;
+    }
+    if n == 0 {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        atomic_write(path, &buf)?;
+    }
+    Ok(n)
+}
+
+/// 카탈로그에서 빠진 법령의 본문 파일을 지운다 (#915).
+/// `--limit` 재실행·원본 목록 축소 뒤 옛 본문이 남아 감사 오류가 나지 않게 한다.
+fn prune_stale_bodies(body_dir: &Path, items: &[CatalogItem]) -> Result<usize> {
+    let expected: HashSet<&str> = items.iter().map(|it| it.serial.as_str()).collect();
+    let rd = match std::fs::read_dir(body_dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".xml") else {
+            continue;
+        };
+        if expected.contains(stem) {
+            continue;
+        }
+        std::fs::remove_file(&p).with_context(|| format!("remove stale body {}", p.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn write_manifest(
     out_dir: &Path,
     body_dir: &Path,
@@ -1715,6 +1820,37 @@ pub async fn run_target(
 
     let fetched_final = fetched.load(Ordering::Relaxed) + nts_fetched_final;
     let unavail_final = unavail_now.load(Ordering::Relaxed) + nts_unavail_final;
+    drop(unavail_file);
+    // 카탈로그와 본문·unavailable 기록을 같은 집합으로 맞춘다 (#915):
+    // 빠진 법령의 옛 본문을 지우고, 본문을 확보한 법령의 unavailable 기록을 정리한다.
+    let pruned_bodies = match prune_stale_bodies(&body_dir, &items) {
+        Ok(n) => n,
+        Err(e) => {
+            failed_vec.lock().await.push(FailRecord {
+                serial: String::new(),
+                name: String::new(),
+                error: format!("카탈로그에서 빠진 본문 정리 실패: {e}"),
+            });
+            0
+        }
+    };
+    if pruned_bodies > 0 {
+        println!("[body] target={} 카탈로그에서 빠진 옛 본문 {}개 제거", spec.dir_name, pruned_bodies);
+    }
+    match finalize_unavailable(&unavail_path, &items, &body_dir, |it| item_route(cfg, spec, it)) {
+        Ok(n) => {
+            if n > 0 {
+                println!("[body] target={} unavailable 기록 {}건만 남김", spec.dir_name, n);
+            }
+        }
+        Err(e) => {
+            failed_vec.lock().await.push(FailRecord {
+                serial: String::new(),
+                name: String::new(),
+                error: format!("unavailable 기록 정리 실패: {e}"),
+            });
+        }
+    }
     let failed_final = failed_vec.lock().await;
     let failed_count = failed_final.len();
 
@@ -3022,6 +3158,80 @@ mod tests {
         );
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn item_915(serial: &str, eff: &str) -> CatalogItem {
+        CatalogItem {
+            serial: serial.to_string(),
+            body_id: None,
+            law_id: String::new(),
+            name: "test".to_string(),
+            kind: String::new(),
+            eff: eff.to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        }
+    }
+
+    /// #915: 본문을 확보한 법령·시행일이 바뀐 옛 기록·카탈로그에서 빠진 법령의 unavailable 줄을
+    /// 정리하고 같은 serial 중복을 하나로 접는다.
+    #[test]
+    fn issue_915_finalize_unavailable_keeps_only_still_missing_current_catalog() {
+        let tmp = std::env::temp_dir().join(format!("klaw_fetch_915_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let body = tmp.join("body");
+        std::fs::create_dir_all(&body).unwrap();
+        std::fs::write(body.join("A.xml"), b"<Law/>").unwrap();
+        // B 는 본문이 없다(아직 unavailable).
+        let up = tmp.join("unavailable.jsonl");
+        let lines = [
+            r#"{"serial":"A","name":"a","reason":"x","eff":"20260101","route":"law"}"#,
+            r#"{"serial":"B","name":"b","reason":"old","eff":"20250101","route":"law"}"#,
+            r#"{"serial":"B","name":"b","reason":"new1","eff":"20260101","route":"law"}"#,
+            r#"{"serial":"B","name":"b","reason":"new2","eff":"20260101","route":"law"}"#,
+            r#"{"serial":"C","name":"c","reason":"x","eff":"20260101","route":"nts"}"#,
+            r#"{"serial":"Z","name":"z","reason":"gone","eff":"20260101","route":"law"}"#,
+        ];
+        std::fs::write(&up, format!("{}\n", lines.join("\n"))).unwrap();
+        let items = vec![item_915("A", "20260101"), item_915("B", "20260101"), item_915("C", "20260101")];
+        let n = finalize_unavailable(&up, &items, &body, |_| ROUTE_LAW).unwrap();
+        assert_eq!(n, 1, "남아야 하는 것은 B 하나뿐이다");
+        let kept = std::fs::read_to_string(&up).unwrap();
+        assert!(kept.contains(r#""serial":"B""#), "{kept}");
+        assert!(kept.contains("new2"), "마지막 기록을 남겨야 한다: {kept}");
+        assert!(!kept.contains(r#""serial":"A""#), "본문을 확보한 A 가 남음: {kept}");
+        assert!(!kept.contains(r#""serial":"Z""#), "카탈로그에서 빠진 Z 가 남음: {kept}");
+        assert!(!kept.contains("20250101"), "옛 시행일 기록이 남음: {kept}");
+        assert!(!kept.contains(r#""serial":"C""#), "라우트가 바뀐 옛 기록이 남음: {kept}");
+        assert_eq!(kept.lines().count(), 1, "중복 줄: {kept}");
+
+        // 본문이 하나도 없고 카탈로그에서도 빠지면 파일을 비운다(빈 파일 대신 삭제).
+        let items_a = vec![item_915("A", "20260101")];
+        assert_eq!(finalize_unavailable(&up, &items_a, &body, |_| ROUTE_LAW).unwrap(), 0);
+        assert!(!up.exists(), "남은 unavailable 기록이 없으면 파일을 지운다");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #915: 카탈로그에서 빠진 serial 의 옛 본문 파일을 지운다.
+    #[test]
+    fn issue_915_prune_stale_bodies_removes_only_out_of_catalog() {
+        let tmp = std::env::temp_dir().join(format!("klaw_fetch_915_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for s in ["A", "B", "Z"] {
+            std::fs::write(tmp.join(format!("{s}.xml")), b"<Law/>").unwrap();
+        }
+        std::fs::write(tmp.join("notes.txt"), b"keep").unwrap();
+        let items = vec![item_915("A", ""), item_915("B", "")];
+        assert_eq!(prune_stale_bodies(&tmp, &items).unwrap(), 1);
+        assert!(tmp.join("A.xml").is_file() && tmp.join("B.xml").is_file());
+        assert!(!tmp.join("Z.xml").exists(), "카탈로그에서 빠진 Z.xml 이 남음");
+        assert!(tmp.join("notes.txt").is_file(), ".xml 이 아닌 파일은 건드리지 않는다");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

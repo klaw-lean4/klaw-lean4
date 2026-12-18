@@ -378,34 +378,81 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+fn files_gz_bytes(rows: &BTreeMap<String, Vec<Row>>) -> std::io::Result<Vec<u8>> {
+    // mtime=0 으로 gzip 헤더를 고정해 같은 입력이면 같은 바이트가 나오게 한다.
+    let mut gz: GzEncoder<Vec<u8>> = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::default());
+    for (t, rs) in rows {
+        for (serial, size, sha) in rs {
+            let mut obj = Map::new();
+            obj.insert("bytes".into(), json!(size));
+            obj.insert("serial".into(), json!(serial));
+            obj.insert("sha256".into(), json!(sha));
+            obj.insert("target".into(), json!(t));
+            let line =
+                serde_json::to_string(&Value::Object(obj)).map_err(std::io::Error::other)?;
+            gz.write_all(line.as_bytes())?;
+            gz.write_all(b"\n")?;
+        }
+    }
+    gz.finish()
+}
+
 pub fn write_files(path: &Path, rows: &BTreeMap<String, Vec<Row>>) -> std::io::Result<()> {
+    let raw = files_gz_bytes(rows)?;
+    write_bytes_atomic(path, &raw)
+}
+
+/// 두 출력 경로가 같은 파일을 가리키는지 본다. 심볼릭 링크·상대 경로·하드링크도 포함한다 (#915).
+fn same_output_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        if let Ok(c) = fs::canonicalize(&abs) {
+            return c;
+        }
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(cp) = fs::canonicalize(parent) {
+                return cp.join(name);
+            }
+        }
+        abs
+    };
+    if norm(a) == norm(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 최종 경로 옆의 임시 파일에 먼저 쓴다. 최종 경로는 아직 건드리지 않는다 (#915).
+fn write_staged(path: &Path, bytes: &[u8], tag: &str) -> std::io::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let raw: Vec<u8>;
-    {
-        // mtime=0 으로 gzip 헤더를 고정해 같은 입력이면 같은 바이트가 나오게 한다.
-        let mut gz: GzEncoder<Vec<u8>> = GzBuilder::new()
-            .mtime(0)
-            .write(Vec::new(), Compression::default());
-        for (t, rs) in rows {
-            for (serial, size, sha) in rs {
-                let mut obj = Map::new();
-                obj.insert("bytes".into(), json!(size));
-                obj.insert("serial".into(), json!(serial));
-                obj.insert("sha256".into(), json!(sha));
-                obj.insert("target".into(), json!(t));
-                let line =
-                    serde_json::to_string(&Value::Object(obj)).map_err(std::io::Error::other)?;
-                gz.write_all(line.as_bytes())?;
-                gz.write_all(b"\n")?;
-            }
-        }
-        raw = gz.finish()?;
-    }
-    write_bytes_atomic(path, &raw)
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".into());
+    let tmp = path.with_file_name(format!(".{name}.{tag}{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    Ok(tmp)
 }
 
 pub fn read_files(path: &Path) -> std::io::Result<BTreeMap<(String, String), (u64, String)>> {
@@ -884,6 +931,14 @@ fn run_build(args: &[String]) -> i32 {
             eprintln!("--files 가 스냅샷 body/list 아래에 있습니다: {}", fp.display());
             return 2;
         }
+        // --out 과 --files 가 같은 파일이면 요약을 쓴 뒤 같은 파일을 gzip 목록으로 덮어 요약이 사라진다 (#915).
+        if same_output_path(&out, fp) {
+            eprintln!(
+                "--out 과 --files 가 같은 파일을 가리킵니다: {}",
+                out.display()
+            );
+            return 2;
+        }
     }
     let rows = match scan(&snap, jobs) {
         Ok(r) => r,
@@ -906,15 +961,78 @@ fn run_build(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = write_bytes_atomic(&out, text.as_bytes()) {
+    // 두 출력을 모두 임시 파일에 먼저 쓰고, 성공한 뒤에만 최종 경로로 옮긴다 (#915).
+    // 파일 목록 쓰기가 실패하면 새 요약과 옛 목록이 섞이지 않게 기존 요약을 되돌린다.
+    let tmp_out = match write_staged(&out, text.as_bytes(), "tmp") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("출력 쓰기 실패: {e}");
+            return 1;
+        }
+    };
+    let tmp_files = match &files {
+        Some(fp) => match files_gz_bytes(&rows).and_then(|b| write_staged(fp, &b, "tmp")) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                eprintln!("파일 목록 쓰기 실패: {e}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let backup_out = if files.is_some() && out.exists() {
+        let b = out.with_file_name(format!(
+            ".{}.bak{}",
+            out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into()),
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&b);
+        match fs::rename(&out, &b) {
+            Ok(()) => Some(b),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                if let Some(tf) = &tmp_files {
+                    let _ = fs::remove_file(tf);
+                }
+                eprintln!("출력 교체 준비 실패: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&tmp_out, &out) {
+        if let Some(b) = &backup_out {
+            if let Err(re) = fs::rename(b, &out) {
+                eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+            }
+        }
+        let _ = fs::remove_file(&tmp_out);
+        if let Some(tf) = &tmp_files {
+            let _ = fs::remove_file(tf);
+        }
         eprintln!("출력 쓰기 실패: {e}");
         return 1;
     }
-    if let Some(fp) = &files {
-        if let Err(e) = write_files(fp, &rows) {
+    if let (Some(fp), Some(tf)) = (&files, &tmp_files) {
+        if let Err(e) = fs::rename(tf, fp) {
+            // 방금 놓은 새 요약을 지우고 기존 요약을 되돌린다.
+            if let Err(re) = fs::remove_file(&out) {
+                eprintln!("새 요약 제거 실패({}: {re})", out.display());
+            }
+            if let Some(b) = &backup_out {
+                if let Err(re) = fs::rename(b, &out) {
+                    eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+                }
+            }
+            let _ = fs::remove_file(tf);
             eprintln!("파일 목록 쓰기 실패: {e}");
             return 1;
         }
+    }
+    if let Some(b) = &backup_out {
+        let _ = fs::remove_file(b);
     }
     let sha = s["sha256"].as_str().unwrap_or("");
     let prefix = &sha[..sha.len().min(16)];
@@ -1471,4 +1589,83 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// #915: `--out` 과 `--files` 가 같은 파일이면 요약을 gzip 목록으로 덮지 않고 거부한다.
+    #[test]
+    fn issue_915_build_rejects_same_out_and_files_path() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_915_same_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        let same = root.join("same.json");
+        let s = snap.to_string_lossy().into_owned();
+        let p = same.to_string_lossy().into_owned();
+        let rc = run(&[
+            "build".into(), s.clone(), "--date".into(), "2026-12-15".into(),
+            "--out".into(), p.clone(), "--files".into(), p.clone(),
+        ]);
+        assert_eq!(rc, 2, "같은 경로는 사용법 오류로 거부해야 한다");
+        assert!(!same.exists(), "같은 경로에 아무것도 쓰면 안 된다");
+        // 심볼릭 링크로 같은 파일을 가리켜도 거부한다.
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let real = sub.join("x.json");
+        fs::write(&real, "old").unwrap();
+        let link = root.join("link.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let rc = run(&[
+            "build".into(), s.clone(), "--date".into(), "2026-12-15".into(),
+            "--out".into(), real.to_string_lossy().into_owned(),
+            "--files".into(), link.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "심볼릭 링크로 같은 파일을 가리켜도 거부해야 한다");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old");
+        // ./ 가 섞인 경로도 같은 파일로 본다.
+        let dot = format!("{}/./x.json", sub.display());
+        let rc = run(&[
+            "build".into(), s, "--date".into(), "2026-12-15".into(),
+            "--out".into(), real.to_string_lossy().into_owned(),
+            "--files".into(), dot,
+        ]);
+        assert_eq!(rc, 2, "./ 가 섞인 같은 파일도 거부해야 한다");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #915: 파일 목록을 쓸 수 없으면 요약도 새로 쓰지 않아 새 요약+옛 목록 쌍을 남기지 않는다.
+    #[test]
+    fn issue_915_build_unwritable_files_keeps_previous_summary() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_915_partial_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        let out = root.join("summary.json");
+        fs::write(&out, "이전 요약").unwrap();
+        // --files 부모 자리에 파일을 두어 쓰기를 실패시킨다.
+        let blocker = root.join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let bad_files = blocker.join("files.jsonl.gz");
+        let rc = run(&[
+            "build".into(), snap.to_string_lossy().into_owned(),
+            "--date".into(), "2026-12-15".into(),
+            "--out".into(), out.to_string_lossy().into_owned(),
+            "--files".into(), bad_files.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(rc, 0, "파일 목록을 쓰지 못했는데 성공하면 안 된다");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "이전 요약",
+            "파일 목록 실패 시 기존 요약을 그대로 보존해야 한다"
+        );
+        // 쓰지 못한 경로에 새 요약 조각(.summary.json.tmp*)도 남지 않는다.
+        let leftovers: Vec<_> = fs::read_dir(&root).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".summary.json.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

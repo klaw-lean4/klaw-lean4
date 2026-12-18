@@ -478,6 +478,68 @@ fn issue_760_option_signature_rejects_fifo() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #915: 샤드는 임시 디렉터리에 다 쓴 뒤에만 out/shards 로 교체되고, 완료 표식은 법령 오류가
+/// 없을 때만 남는다. 부분 샤드가 완성처럼 남으면 klaw-build 증분이 다시 빌드하지 않는다.
+#[test]
+fn issue_915_publish_shards_is_atomic_and_marks_only_complete() {
+    let d = tmp_dir("publish_shards");
+    let out = d.join("out");
+    let final_dir = out.join("shards");
+    std::fs::create_dir_all(&final_dir).unwrap();
+    std::fs::write(final_dir.join("old-00.jsonl"), "old\n").unwrap();
+    let tmp = out.join(".shards.tmp.1");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("law-00.jsonl"), "new\n").unwrap();
+    publish_shards(&out, &final_dir, &tmp).unwrap();
+    assert!(final_dir.join("law-00.jsonl").is_file(), "새 샤드가 게시돼야 한다");
+    assert!(!final_dir.join("old-00.jsonl").exists(), "옛 샤드는 남지 않아야 한다");
+    assert!(!final_dir.join(".complete").exists(), "완료 표식은 후처리·오류 검사 뒤에만 남긴다");
+    assert!(!tmp.exists(), "임시 디렉터리는 남지 않아야 한다");
+    write_shards_complete(&final_dir, 3, 1).unwrap();
+    let marker = std::fs::read_to_string(final_dir.join(".complete")).expect("완료 표식");
+    let v: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    assert_eq!(v["laws"], json!(3));
+    assert_eq!(v["files"], json!(1));
+
+    // 법령 오류가 있는 실행은 샤드를 게시하되 완료 표식을 남기지 않는다.
+    let tmp2 = out.join(".shards.tmp.2");
+    std::fs::create_dir_all(&tmp2).unwrap();
+    std::fs::write(tmp2.join("law-00.jsonl"), "partial\n").unwrap();
+    publish_shards(&out, &final_dir, &tmp2).unwrap();
+    assert!(!final_dir.join(".complete").exists(), "오류 실행의 샤드는 완료로 표시하면 안 된다");
+    assert!(final_dir.join("law-00.jsonl").is_file());
+
+    // 중간에 죽어 게시하지 못한 임시 디렉터리는 기존 out/shards 를 건드리지 않는다.
+    let tmp3 = out.join(".shards.tmp.3");
+    std::fs::create_dir_all(&tmp3).unwrap();
+    std::fs::write(tmp3.join("law-00.jsonl"), "half\n").unwrap();
+    assert_eq!(std::fs::read_to_string(final_dir.join("law-00.jsonl")).unwrap(), "partial\n");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #915 리뷰 후속: out/shards 가 없고 백업만 남으면 시작부 정리가 지우지 말고 복원하고,
+/// 살아 있는 다른 프로세스의 임시 디렉터리는 건드리지 않는다.
+#[test]
+fn issue_915_cleanup_restores_orphan_backup_and_skips_live_pid() {
+    let d = tmp_dir("cleanup_leftovers");
+    let out = d.join("out");
+    let final_dir = out.join("shards");
+    let backup = out.join(".shards.old.999999999");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("law-00.jsonl"), "old\n").unwrap();
+    let live_tmp = out.join(".shards.tmp.1");
+    std::fs::create_dir_all(&live_tmp).unwrap();
+    cleanup_shard_leftovers(&out, &final_dir);
+    assert_eq!(std::fs::read_to_string(final_dir.join("law-00.jsonl")).unwrap(), "old\n", "고아 백업은 복원돼야 한다");
+    assert!(!backup.exists());
+    assert!(live_tmp.exists(), "살아 있는 PID의 임시 디렉터리는 지우면 안 된다");
+    // final 이 있으면 죽은 PID 백업은 정리된다.
+    let stale = out.join(".shards.old.999999998");
+    std::fs::create_dir_all(&stale).unwrap();
+    cleanup_shard_leftovers(&out, &final_dir);
+    assert!(!stale.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
 /// #904: `--jobs`·`--window` 에 상한이 없어 스레드 생성 정지·메모리 축적·곱셈 넘침이 가능했다.
 #[test]
 fn issue_904_jobs_and_window_have_upper_bounds() {
