@@ -29,8 +29,8 @@ Word habits change with every model release; the structural habits above persist
 
 Every sentence you keep must add something the reader did not already have, from earlier in the text or from the conversation around it. The patterns are numbered strongest first, by how rarely a careful writer would use one on purpose. When to act:
 
-- §1 to §5, and §22 to §24: one clear sighting justifies an edit.
-- §6, §7, and §12 to §20: act on one clear sighting where the pattern is doing the work its Problem describes (a forced third item, a word used as dressing, decoration on every item). A single ordinary use that carries its meaning is not a sighting.
+- §1 to §5, §12 (in the senses its list marks), and §22 to §24: one clear sighting in the writer's own prose justifies an edit.
+- §6, §7, and §13 to §20: act on one clear sighting where the pattern is doing the work its Problem describes (a forced third item, a phrase used as dressing, decoration on every item). A single ordinary use that carries its meaning is not a sighting.
 - Patterns marked *weak alone* (§8 as evidence, §9, §10, §11, §21, §25): act only with other tells in the same passage, or when the passage is being rewritten anyway.
 - §26: act only when the surrounding conversation is visible or the text is clearly a reply. When you cannot ask (Embedded mode, File mode), leave the background in place rather than guessing what the reader knows.
 
@@ -131,7 +131,7 @@ These are the strongest and most frequent tells in current model prose. Act on o
 > Symmetry is the language of trust. Efficiency becomes a trap when teams forget the human layer.
 
 **After:**
-> Symmetry makes a layout easier to trust. When teams forget the human layer, efficiency becomes a trap for the people using the workflow.
+> Symmetry builds trust. Pursuing efficiency backfires when teams forget the people involved.
 
 ### 4. Staged run-up before the point
 
@@ -155,7 +155,7 @@ These are the strongest and most frequent tells in current model prose. Act on o
 > Sharing one build folder nearly works. This post is about the part that doesn't. The slow part is the dependencies.
 
 **After:**
-> Sharing one build folder nearly works, except for the dependencies, which are the slow part.
+> Sharing one build folder nearly works; this post covers where it fails. Dependencies are what take the time.
 
 ### 5. Arguing with no one
 
@@ -207,7 +207,7 @@ Shapes and punctuation applied everywhere, whether or not the meaning asks for t
 
 ### 8. Dashes as the universal connector
 
-**Rule:** One dash is not evidence and never justifies a rewrite by itself. But once a passage is being rewritten, for repeated dashes or for other tells, the final rewrite must not contain em dashes (—) or en dashes (–) in its own prose unless the writer's sample uses them; then match the sample's rate. Replace each dash with a period, comma, colon, or parentheses, or rewrite the sentence. This includes spaced dashes and double hyphens (` -- `) used as dashes. Dashes inside a quotation, a title, a proper name, code blocks, inline code, commands, paths, and URLs stay as they are.
+**Rule:** One dash is not evidence and never justifies a rewrite by itself. But once a passage is being rewritten, for repeated dashes or for other tells, the final rewrite must not contain em dashes (—) or en dashes (–) in its own prose unless the writer's sample uses them; then match the sample's rate. Replace each dash with a period, comma, colon, or parentheses, or rewrite the sentence. This includes spaced dashes and double hyphens (` -- `) used as dashes. Dashes inside a quotation, a title, a proper name, a passage discussing dashes, code blocks, inline code, commands, paths, and URLs stay as they are.
 
 **Problem:** A dash lets the writer skip choosing how two clauses relate, so a model reaches for it everywhere. Many editors and journalists also use dashes, so one dash is *weak alone*; a text full of them is not.
 
@@ -259,7 +259,7 @@ The fact underneath is usually sound. Keep it and remove the dressing.
 
 **Watch for:** Actually, additionally, align with, bolstered, crucial, deep dive, delve, enduring, enhance, garner, gate/gated/gating (figurative; keep technical uses), highlight (verb), interplay, intricate/intricacies, key (adjective), landscape (abstract noun), meticulous/meticulously, pivotal, quietly, robust (figurative; keep technical uses), showcase, tapestry (abstract noun), testament, underscore (verb), valuable, vibrant
 
-**Problem:** Models use these words far more often than people do, especially in clusters. Unlike the phrases in §13 to §18, which are tells because of how they are used, these words are tells wherever they appear in the writer's own prose. Inside a quotation, a title, or a proper name they stay, as "When not to act" says. A formal word outside these lists is not a tell by itself.
+**Problem:** Models use these words far more often than people do, especially in clusters. Unlike the phrases in §13 to §18, which are tells because of how they are used, these words are tells wherever they appear in the writer's own prose. Inside a quotation, a title, a proper name, code, or a passage discussing the word they stay, and the writer's sample still overrides this list, as "Voice" and "When not to act" say. A formal word outside these lists is not a tell by itself.
 
 **Before:**
 > Additionally, a distinctive feature of Somali cuisine is the incorporation of camel meat. An enduring testament to Italian colonial influence is the widespread adoption of pasta in the local culinary landscape, showcasing how these dishes have integrated into the traditional diet.
@@ -295,7 +295,7 @@ The fact underneath is usually sound. Keep it and remove the dressing.
 
 **Watch for:** associated with, in association with, connected to, in connection with, linked to, tied to
 
-**Problem:** The text says two things are connected without saying how. "He was associated with the leadership of ExampleCorp" hides whether he was the CEO, a board member, or a consultant. Name the relationship. If you do not know it, keep the vague wording.
+**Problem:** The text says two things are connected without saying how. "He was associated with the leadership of ExampleCorp" hides whether he was the CEO, a board member, or a consultant. Name the relationship when the text or surrounding conversation gives it; otherwise keep the vague wording.
 
 **Before:**
 > He is associated with the Rajhans Orchestra, which he founded and conducts. The concerts were organised in connection with the celebrations of Pakistan's 50th anniversary.
@@ -331,7 +331,7 @@ The fact underneath is usually sound. Keep it and remove the dressing.
 
 **Watch for:** experts argue, observers have cited, industry reports, some critics, several publications; cited, featured, or profiled in [a list of outlets], trade publications, independent coverage; active social media presence, over N followers
 
-**Problem:** A name or an unnamed authority stands in for what was said. Unnamed experts prop up a claim; a list of prestige outlets props up a person. When you know the real source and what it said, name it. Otherwise cut the unsupported claim or the list. A missing citation alone is not a tell; most writing is unsourced.
+**Problem:** A name or an unnamed authority stands in for what was said. Unnamed experts prop up a claim, a list of prestige outlets props up a person, and a follower count props up reach. When the text or surrounding conversation gives the real source and what it said, name them; otherwise cut the unsupported claim, list, or count. A missing citation alone is not a tell; most writing is unsourced.
 
 **Before (unnamed authority):**
 > Due to its unique characteristics, the Haolai River is of interest to researchers and conservationists. Experts believe it plays a crucial role in the regional ecosystem.
@@ -466,7 +466,7 @@ Remove these outright.
 > This function was added to replace the previous approach of iterating through all items, which caused O(n²) performance.
 
 **After:**
-> Iterating through every item costs O(n²). (Name the replacement only when the source does; do not supply a data structure or a complexity the source never states.)
+> This function avoids iterating through all items, which caused O(n²) performance. (Name the replacement only when the source does; do not supply a data structure or a complexity the source never states.)
 
 **Before (method narration):**
 > The figures below are drawn from each vendor's published pricing; anything we could not confirm is flagged rather than guessed.
