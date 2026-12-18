@@ -10,4 +10,25 @@ ops/ export-ignore
 *.svg text eol=lf
 *.png binary
 *.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.avif binary
 *.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tgz binary
+*.xz binary
+*.zst binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.mp3 binary
+*.mp4 binary
+*.wav binary
+*.onnx binary
+*.bin binary
+*.db binary
+*.sqlite binary

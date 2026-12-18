@@ -183,6 +183,31 @@ fn is_vendored(row: &str) -> bool {
     cells.len() > 2 && looks_remote(cells[1])
 }
 
+/// 라이선스 파일 이름인지 본다. 대소문자를 가리지 않고 `LICENSE*`·`COPYING*`를
+/// 받는다 (#869 리뷰: 소문자 `license*`·`COPYING` 누락).
+fn is_license_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("license") || lower.starts_with("copying")
+}
+
+/// 스킬 폴더 아래 어디에든(하위 폴더 포함) 라이선스 파일이 있는지 본다.
+/// 심볼릭 링크 폴더는 따라가지 않는다(순환 방지, 링크 자체는 scan_files가 잡는다).
+fn has_license_file(base: &Path) -> std::io::Result<bool> {
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if is_license_name(&entry.file_name().to_string_lossy()) {
+                return Ok(true);
+            }
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// THIRD_PARTY_NOTICES.md 안에서 특정 스킬 경로가 적힌 표 행(또는 해당 구역)에만
 /// 커밋 해시가 일치하는지 확인해 다른 스킬의 SHA 로 교차 통과하는 우회를 막는다 (#656).
 fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool, bool) {
@@ -198,7 +223,9 @@ fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool,
         let shas_ok = shas.iter().all(|s| joined.contains(s));
         return (true, shas_ok);
     }
-    // 표 형식이 아닌 섹션 형식이라면 해당 스킬을 다루는 단일 섹션 범위에서만 검사한다.
+    // 표 형식이 아닌 섹션 형식이라면 제목에 스킬 경로가 적힌 섹션 범위에서만
+    // 검사한다. 산문이나 다른 항목 비고의 경로 언급만으로는 통과하지 않는다
+    // (#869 리뷰).
     let mut sections: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ln in notices_text.lines() {
@@ -213,7 +240,11 @@ fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool,
     }
     let matched: Vec<&String> = sections
         .iter()
-        .filter(|sec| sec.contains(&needle))
+        .filter(|sec| {
+            sec.lines()
+                .next()
+                .is_some_and(|head| head.starts_with('#') && head.contains(&needle))
+        })
         .collect();
     if matched.is_empty() {
         return (false, false);
@@ -474,10 +505,8 @@ pub fn check(root: &Path) -> Vec<String> {
                 if shas.is_empty() {
                     errs.push(format!("{d}: 가져온 스킬인데 목록 표에 40자 고정 커밋 없음"));
                 }
-                let has_license = match fs::read_dir(&base) {
-                    Ok(rd) => rd.filter_map(|e| e.ok()).any(|e| {
-                        e.file_name().to_string_lossy().starts_with("LICENSE")
-                    }),
+                let has_license = match has_license_file(&base) {
+                    Ok(v) => v,
                     Err(e) => {
                         errs.push(format!("{d}: 폴더를 읽을 수 없음 ({e})"));
                         false
@@ -495,16 +524,16 @@ pub fn check(root: &Path) -> Vec<String> {
             } else {
                 // 자체 스킬이라도 LICENSE 파일이 있으면(원본 생각을 빌린 경우 등)
                 // 고지 표에 있어야 한다. 가져온 스킬 검사는 위에서 이미 본다 (#786).
-                let has_license = match fs::read_dir(&base) {
-                    Ok(rd) => rd.filter_map(|e| e.ok()).any(|e| {
-                        e.file_name().to_string_lossy().starts_with("LICENSE")
-                    }),
+                let has_license = match has_license_file(&base) {
+                    Ok(v) => v,
                     Err(e) => {
                         errs.push(format!("{d}: 폴더를 읽을 수 없음 ({e})"));
                         false
                     }
                 };
-                if has_license && !notices_text.contains(&format!(".claude/skills/{d}/")) {
+                // 산문·다른 항목 비고에 경로 문자열만 있어도 통과하지 않게
+                // 가져온 스킬과 같은 표 행·섹션 단위 대조를 쓴다 (#869 리뷰).
+                if has_license && !notices_skill_match(&notices_text, d, &[]).0 {
                     errs.push(format!(
                         "{d}: LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음"
                     ));
@@ -559,7 +588,8 @@ fn scan_files(sk: &Path, root: &Path) -> Vec<String> {
             .and_then(|s| s.to_str())
             .map(|s| format!(".{}", s.to_lowercase()))
             .unwrap_or_default();
-        let is_license = fname.starts_with("LICENSE") || fname.starts_with("NOTICE");
+        let is_license = is_license_name(fname)
+            || fname.to_ascii_lowercase().starts_with("notice");
         if !TEXT_EXT.contains(&ext.as_str()) && !is_license {
             errs.push(format!("{rel}: 텍스트 지침이 아닌 파일 확장자({ext})"));
         }
@@ -806,6 +836,18 @@ mod tests {
                 .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
             "{errs:?}"
         );
+        // 표 바깥 산문에 경로 문자열만 있어도 통과하지 않는다 (#869 리뷰).
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            "이 문서는 `.claude/skills/alpha/` 를 언급만 한다.\n",
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
+            "{errs:?}"
+        );
         // 고지 표에 적으면 통과한다.
         fs::write(
             dir.join("THIRD_PARTY_NOTICES.md"),
@@ -814,6 +856,20 @@ mod tests {
         .unwrap();
         let errs = check(&dir);
         assert!(errs.is_empty(), "{errs:?}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 하위 폴더의 소문자 copying 파일도 라이선스로 본다 (#869 리뷰).
+        let dir = temp_root("license_notices_nested");
+        write_index(&dir, &["| `alpha` | t | 자체 | — | MIT |"]);
+        write_skill(&dir, "alpha", &skill_doc("alpha", "test", "본문"));
+        fs::create_dir_all(dir.join(".claude/skills/alpha/vendor")).unwrap();
+        fs::write(dir.join(".claude/skills/alpha/vendor/copying.txt"), "MIT").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
+            "{errs:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
