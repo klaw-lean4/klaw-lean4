@@ -15,7 +15,7 @@
 1. 시작 전에 남은 메모리와 다른 무거운 작업을 봅니다.
    ```bash
    free -m
-   pgrep -af 'check.sh|lake|klaw-build|klaw-tools|postgres|elasticsearch'
+   pgrep -af 'check.sh|lake|cargo|klaw-build|klaw-sem|ksem-front|klaw-tools|postgres|elasticsearch'
    ```
 2. 공용 빌드 줄 `klaw-queue`로 돌립니다(TEAM.md "빌드"와 같은 규칙). 메모리 상한은 `--mem`으로 줍니다.
    ```bash

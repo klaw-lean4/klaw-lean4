@@ -21,15 +21,16 @@ docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<버전>
 
 ## 2. 원본 묶음이나 클론으로
 
-필요한 것은 gcc, jq, git, tar이고, rustup·elan이 없으면 받을 curl도 필요합니다. Debian·Ubuntu라면 `gcc jq git curl tar` 패키지입니다.
+필요한 것은 gcc(C 표준 라이브러리 헤더 포함), jq, git, tar이고, rustup·elan이 없으면 받을 curl(CA 인증서 포함)도 필요합니다. Debian·Ubuntu라면 `gcc libc6-dev jq git curl ca-certificates tar` 패키지입니다.
 
 ```bash
 git clone https://github.com/klaw-lean4/klaw-lean4.git
 cd klaw-lean4
 bash scripts/install.sh --check
+export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
 ```
 
-`install.sh`는 시스템 패키지를 건드리지 않고 사용자 폴더의 rustup(`~/.rustup`, `~/.cargo`)과 elan(`~/.elan`)에만 설치하고, 이어서 Rust 워크스페이스와 Lean 커널을 빌드합니다. `--check`를 주면 끝에 전체 검사를 돌립니다.
+`install.sh`는 시스템 패키지와 셸 설정 파일을 건드리지 않고 사용자 폴더의 rustup(`~/.rustup`, `~/.cargo`)과 elan(`~/.elan`)에만 설치한 뒤 Rust 워크스페이스와 Lean 커널을 빌드합니다. 이후 현재 셸에서 `lake` 등을 바로 쓰려면 위처럼 `PATH`를 잡아 둡니다. `--check`를 주면 끝에 전체 검사를 돌립니다.
 
 ## 3. 견본으로 끝에서 끝까지
 
@@ -37,7 +38,7 @@ bash scripts/install.sh --check
 
 ```bash
 rust/target/release/klaw-build all --raw tests/samples/sample --out /tmp/kx
-cd /tmp/kx/lean && lake build
+(cd /tmp/kx/lean && lake build)
 ```
 
 발견을 검토 카드로 보거나 두 실행을 비교하려면 다음을 씁니다.
@@ -68,5 +69,5 @@ docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out ghcr.io/klaw-lean4/klaw
 
 <section class="en-summary" lang="en">
 <h2>English summary</h2>
-<p>Linux x86_64 only for now. Either run the container image (<code>docker run --rm ghcr.io/klaw-lean4/klaw-lean4:&lt;version&gt;</code> runs the full check and should end with <code>CHECK OK</code>), or clone the repository and run <code>bash scripts/install.sh --check</code>, which installs only into the user rustup (<code>~/.rustup</code>, <code>~/.cargo</code>) and elan (<code>~/.elan</code>) folders and builds the Rust workspace and Lean kernel. Try the hand-written sample statutes end to end with <code>rust/target/release/klaw-build all</code>, then fetch a real snapshot with your own law.go.kr Open API key (<code>scripts/fetch/</code>) and run <code>rust/target/release/klaw-build full</code>. A full build needs about 6 GB of memory per job.</p>
+<p>Linux x86_64 only for now. Either run the container image (<code>docker run --rm ghcr.io/klaw-lean4/klaw-lean4:&lt;version&gt;</code> runs the full check and should end with <code>CHECK OK</code>), or clone the repository and run <code>bash scripts/install.sh --check</code>, which installs only into the user rustup (<code>~/.rustup</code>, <code>~/.cargo</code>) and elan (<code>~/.elan</code>) folders without touching shell rc files (add <code>~/.cargo/bin</code> and <code>~/.elan/bin</code> to <code>PATH</code> afterwards) and builds the Rust workspace and Lean kernel. Try the hand-written sample statutes end to end with <code>rust/target/release/klaw-build all</code>, then fetch a real snapshot with your own law.go.kr Open API key (<code>scripts/fetch/</code>) and run <code>rust/target/release/klaw-build full</code>. A full build needs about 6 GB of memory per job.</p>
 </section>
