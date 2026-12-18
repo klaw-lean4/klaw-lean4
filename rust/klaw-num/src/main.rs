@@ -223,33 +223,67 @@ fn main() {
             // #867: UTF-8 이 아닌 줄이 있어도 패닉으로 배치 전체를 무너뜨리지 않고 그 줄만 오류로 답한다.
             // #910: 전 줄을 다 받은 뒤에야 처리하던 것을 4096줄마다 처리·출력·flush 하도록 바꾼다.
             // 끝나지 않는 스트림에서도 출력 없이 입력만 메모리에 쌓이지 않는다.
+            // 줄 수만이 아니라 바이트로도 묶음을 끊는다. 개행 없는 거대 단일 줄이
+            // 상한 없이 쌓이지 않도록 한 줄 상한을 넘으면 그 줄만 오류로 답하고
+            // 줄 끝까지 버린 뒤 다음 줄부터 정상 처리한다.
+            const MAX_CALL_LINE_BYTES: usize = 16 * 1024 * 1024;
+            const MAX_CALL_BATCH_BYTES: usize = 64 * 1024 * 1024;
             let mut reader = std::io::stdin().lock();
             let mut batch: Vec<Result<String, String>> = Vec::with_capacity(4096);
+            let mut batch_bytes = 0usize;
             let mut buf: Vec<u8> = Vec::new();
             loop {
                 buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if buf.last() == Some(&b'\n') {
-                            buf.pop();
-                            if buf.last() == Some(&b'\r') {
-                                buf.pop();
-                            }
+                let mut too_long = false;
+                let mut got_any = false;
+                loop {
+                    let avail = match reader.fill_buf() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("표준입력 읽기 실패: {}", e);
+                            std::process::exit(1);
                         }
-                        match std::str::from_utf8(&buf) {
-                            Ok(s) => batch.push(Ok(s.to_string())),
-                            Err(e) => batch.push(Err(format!("UTF-8: {}", e))),
-                        }
-                        if batch.len() >= 4096 {
-                            process_call_batch(&pool, &batch, &mut w);
-                            batch.clear();
-                        }
+                    };
+                    if avail.is_empty() {
+                        break;
                     }
-                    Err(e) => {
-                        eprintln!("표준입력 읽기 실패: {}", e);
-                        std::process::exit(1);
+                    got_any = true;
+                    let (chunk, done) = match avail.iter().position(|b| *b == b'\n') {
+                        Some(k) => (&avail[..k], true),
+                        None => (avail, false),
+                    };
+                    let room = MAX_CALL_LINE_BYTES.saturating_sub(buf.len());
+                    if chunk.len() > room {
+                        too_long = true;
+                        buf.extend_from_slice(&chunk[..room]);
+                    } else {
+                        buf.extend_from_slice(chunk);
                     }
+                    let consumed = chunk.len() + usize::from(done);
+                    reader.consume(consumed);
+                    if done {
+                        break;
+                    }
+                }
+                if !got_any {
+                    break;
+                }
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                batch_bytes += buf.len();
+                if too_long {
+                    batch.push(Err(format!("line exceeds {MAX_CALL_LINE_BYTES} bytes")));
+                } else {
+                    match std::str::from_utf8(&buf) {
+                        Ok(s) => batch.push(Ok(s.to_string())),
+                        Err(e) => batch.push(Err(format!("UTF-8: {}", e))),
+                    }
+                }
+                if batch.len() >= 4096 || batch_bytes >= MAX_CALL_BATCH_BYTES {
+                    process_call_batch(&pool, &batch, &mut w);
+                    batch.clear();
+                    batch_bytes = 0;
                 }
             }
             if !batch.is_empty() {

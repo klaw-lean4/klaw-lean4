@@ -195,11 +195,28 @@ const OPNAMES: [&str; 6] = ["add", "sub", "mul", "div", "min", "max"];
 /// 스택을 넘지 않도록 파싱 단계에서 거부한다.
 const MAX_EXPR_DEPTH: usize = 256;
 
-fn e_depth(e: &E) -> usize {
-    match e {
-        E::Num(..) | E::Var(_) => 1,
-        E::Bin(_, a, b) => 1 + e_depth(a).max(e_depth(b)),
+/// 식 트리 노드 수 상한 (#910). 깊이 상한만으로는 `⟦E(k-1)⟧+⟦E(k-1)⟧` 를 쌓아
+/// 깊이는 얕은 채 노드 수가 지수로 불어나는 복제를 막지 못한다. 참조를 복제하기 전에
+/// (깊이, 노드 수)를 재고, 연산으로 합칠 때 누적 노드 수가 상한을 넘으면 거부한다.
+const MAX_EXPR_NODES: usize = 10_000;
+
+/// (깊이, 노드 수)를 상한에서 끊어 반복으로 잰다. 깊은 외부 트리에서도 재귀하지 않는다.
+fn e_size(e: &E) -> (usize, usize) {
+    let mut depth = 0usize;
+    let mut nodes = 0usize;
+    let mut stack: Vec<(&E, usize)> = vec![(e, 1)];
+    while let Some((cur, d)) = stack.pop() {
+        depth = depth.max(d);
+        nodes += 1;
+        if depth > MAX_EXPR_DEPTH || nodes > MAX_EXPR_NODES {
+            return (depth, nodes);
+        }
+        if let E::Bin(_, a, b) = cur {
+            stack.push((a, d + 1));
+            stack.push((b, d + 1));
+        }
     }
+    (depth, nodes)
 }
 
 fn num(q: Frac, unit: &'static str) -> E {
@@ -400,6 +417,8 @@ struct P<'a> {
     pos: usize,
     exprs: &'a [Parsed],
     nest: usize,
+    /// exprs[k] 의 (깊이, 노드 수) 캐시. 같은 참조를 거듭 재지 않는다.
+    sizes: Vec<Option<(usize, usize)>>,
 }
 
 impl<'a> P<'a> {
@@ -412,7 +431,7 @@ impl<'a> P<'a> {
             _ => None,
         }
     }
-    fn atom(&mut self) -> Result<(E, usize), &'static str> {
+    fn atom(&mut self) -> Result<(E, usize, usize), &'static str> {
         match self.peek() {
             Some(Tok::Lp(v)) => {
                 self.pos += 1;
@@ -422,17 +441,17 @@ impl<'a> P<'a> {
                 self.nest += 1;
                 let r = self.add();
                 self.nest -= 1;
-                let (e, d) = r?;
+                let (e, d, n) = r?;
                 match self.peek() {
                     Some(Tok::Rp(v2)) if pair(v) == pair(v2) => {}
                     _ => return Err("paren"),
                 }
                 self.pos += 1;
-                Ok((e, d))
+                Ok((e, d, n))
             }
             Some(Tok::Val(v)) => {
                 self.pos += 1;
-                Ok((v.clone(), 1))
+                Ok((v.clone(), 1, 1))
             }
             Some(Tok::Ref(v)) => {
                 self.pos += 1;
@@ -440,12 +459,18 @@ impl<'a> P<'a> {
                 if k >= self.exprs.len() || self.exprs[k].0.is_none() {
                     return Err("ref");
                 }
-                let e = self.exprs[k].0.clone().unwrap();
-                let d = e_depth(&e);
-                if d > MAX_EXPR_DEPTH {
+                let (d, n) = match self.sizes[k] {
+                    Some(sz) => sz,
+                    None => {
+                        let sz = e_size(self.exprs[k].0.as_ref().unwrap());
+                        self.sizes[k] = Some(sz);
+                        sz
+                    }
+                };
+                if d > MAX_EXPR_DEPTH || n > MAX_EXPR_NODES {
                     return Err("depth");
                 }
-                Ok((e, d))
+                Ok((self.exprs[k].0.clone().unwrap(), d, n))
             }
             Some(Tok::Op("-")) => {
                 self.pos += 1;
@@ -455,42 +480,46 @@ impl<'a> P<'a> {
                 self.nest += 1;
                 let r = self.atom();
                 self.nest -= 1;
-                let (a, da) = r?;
-                if da + 1 > MAX_EXPR_DEPTH {
+                let (a, da, na) = r?;
+                if da + 1 > MAX_EXPR_DEPTH || na + 2 > MAX_EXPR_NODES {
                     return Err("depth");
                 }
-                Ok((E::Bin("sub", Box::new(E::Num(BigInt::zero(), BigInt::one(), "")), Box::new(a)), da + 1))
+                Ok((E::Bin("sub", Box::new(E::Num(BigInt::zero(), BigInt::one(), "")), Box::new(a)), da + 1, na + 2))
             }
             _ => Err("operand"),
         }
     }
-    fn mul(&mut self) -> Result<(E, usize), &'static str> {
-        let (mut e, mut d) = self.atom()?;
+    fn mul(&mut self) -> Result<(E, usize, usize), &'static str> {
+        let (mut e, mut d, mut n) = self.atom()?;
         while let Some(op @ ("*" | "/")) = self.peek_op() {
             self.pos += 1;
-            let (b, db) = self.atom()?;
+            let (b, db, nb) = self.atom()?;
             let nd = d.max(db) + 1;
-            if nd > MAX_EXPR_DEPTH {
+            let nn = n + nb + 1;
+            if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
             }
             e = E::Bin(if op == "*" { "mul" } else { "div" }, Box::new(e), Box::new(b));
             d = nd;
+            n = nn;
         }
-        Ok((e, d))
+        Ok((e, d, n))
     }
-    fn add(&mut self) -> Result<(E, usize), &'static str> {
-        let (mut e, mut d) = self.mul()?;
+    fn add(&mut self) -> Result<(E, usize, usize), &'static str> {
+        let (mut e, mut d, mut n) = self.mul()?;
         while let Some(op @ ("+" | "-")) = self.peek_op() {
             self.pos += 1;
-            let (b, db) = self.mul()?;
+            let (b, db, nb) = self.mul()?;
             let nd = d.max(db) + 1;
-            if nd > MAX_EXPR_DEPTH {
+            let nn = n + nb + 1;
+            if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
             }
             e = E::Bin(if op == "+" { "add" } else { "sub" }, Box::new(e), Box::new(b));
             d = nd;
+            n = nn;
         }
-        Ok((e, d))
+        Ok((e, d, n))
     }
 }
 
@@ -508,9 +537,9 @@ pub fn parse_expr(s: &str, exprs: &[Parsed], wrap: bool) -> Parsed {
     if !ts.iter().any(|t| matches!(t, Tok::Op(_))) && !ts.iter().any(|t| matches!(t, Tok::Ref(_))) {
         return fail("noOperator");
     }
-    let mut p = P { ts: &ts, pos: 0, exprs, nest: 0 };
+    let mut p = P { ts: &ts, pos: 0, exprs, nest: 0, sizes: vec![None; exprs.len()] };
     let e = match p.add() {
-        Ok((e, _)) => e,
+        Ok((e, _, _)) => e,
         Err(w) => return fail(w),
     };
     if p.pos != ts.len() {

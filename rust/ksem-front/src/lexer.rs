@@ -265,8 +265,10 @@ fn ascii_tag_at(hay: &str, pat: &str) -> bool {
 /// 닫힘 없는 `<style>` 반복에서 시작 자리마다 끝까지 훑던 이차 시간을 없앤다.
 fn strip_style_script_tags(s: &str) -> String {
     let bytes = s.as_bytes();
-    // 미리 모든 닫힘 태그의 (시작, 끝, 종류)를 모은다. 종류 0=style, 1=script.
-    let mut closings: Vec<(usize, usize, u8)> = Vec::new();
+    // 미리 모든 닫힘 태그의 (시작, 끝)을 종류별로 모은다. 종류 0=style, 1=script.
+    // 왼쪽부터 훑으므로 종류별 목록은 시작 위치 순으로 정렬돼 있어 이진 탐색으로 찾는다.
+    // 열림마다 닫힘 전체를 순회하면 쌍이 많을 때 이차 시간이 된다.
+    let mut closings: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
@@ -284,7 +286,7 @@ fn strip_style_script_tags(s: &str) -> String {
                     j += c.len_utf8();
                 }
                 if j < bytes.len() && bytes[j] == b'>' {
-                    closings.push((i, j + 1, kind));
+                    closings[kind as usize].push((i, j + 1));
                     i = j + 1;
                     consumed = true;
                     break;
@@ -336,11 +338,9 @@ fn strip_style_script_tags(s: &str) -> String {
             }
             let gt = gt_cache.unwrap();
             let open_end = gt + 1;
-            let close = closings
-                .iter()
-                .filter(|c| c.2 == kind && c.0 >= open_end)
-                .min_by_key(|c| c.0);
-            if let Some(&(_, close_end, _)) = close {
+            let kind_closings = &closings[kind as usize];
+            let idx = kind_closings.partition_point(|c| c.0 < open_end);
+            if let Some(&(_, close_end)) = kind_closings.get(idx) {
                 out.push_str(&s[last..pos]);
                 out.push(' ');
                 last = close_end;

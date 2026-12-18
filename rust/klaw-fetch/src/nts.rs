@@ -481,7 +481,24 @@ fn looks_like_error_html(body: &str) -> bool {
 const MAX_NTS_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// 응답 본문을 상한까지만 읽는다 (#910). 압축 응답은 reqwest 가 풀어 주므로 이 상한은 풀린 바이트에 건다.
+/// Content-Type 의 charset 라벨. 없거나 읽을 수 없으면 None(UTF-8 로 본다).
+fn charset_label(resp: &reqwest::Response) -> Option<String> {
+    let ct = resp.headers().get(reqwest::header::CONTENT_TYPE)?.to_str().ok()?;
+    for part in ct.split(';').skip(1) {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("charset=").or_else(|| part.strip_prefix("Charset=")) {
+            return Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
 async fn read_capped_text_with_limit(mut resp: reqwest::Response, limit: usize) -> Result<String> {
+    // 비-UTF-8 charset(EUC-KR 등) 응답의 한글 패턴 매칭이 깨지지 않도록
+    // 선언된 charset 으로 디코딩한다. 라벨이 없거나 모르는 값이면 UTF-8 손실 변환이다.
+    let encoding = charset_label(&resp)
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
     if let Some(len) = resp.content_length() {
         if len as u64 > limit as u64 {
             return Err(anyhow!("response declares {len} bytes (limit {limit})"));
@@ -500,7 +517,7 @@ async fn read_capped_text_with_limit(mut resp: reqwest::Response, limit: usize) 
             Err(e) => return Err(anyhow!("response read failed: {e}")),
         }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(encoding.decode(&out).0.into_owned())
 }
 
 async fn read_capped_text(resp: reqwest::Response) -> Result<String> {

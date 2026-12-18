@@ -82,3 +82,24 @@ fn deeply_nested_parentheses_are_masked_linearly() {
     assert_eq!(qs[0].0, "day");
     assert!(t.elapsed() < Duration::from_secs(2), "mask_nonbounds too slow: {:?}", t.elapsed());
 }
+
+/// 자기 자신을 담은 목록(순환 참조)은 고리를 빈 컨테이너로 끊어 읽히고,
+/// 내부 간선은 `loads` 종료 시 끊겨 고립 고리가 누수되지 않는다.
+#[test]
+fn self_referential_list_loads_and_breaks_cycle() {
+    let payload = vec![0x80, 4, b']', b'q', 0, b'h', 0, b'a', b'.'];
+    let v = klaw_rec::recpkl::loads(&payload).unwrap();
+    assert_eq!(
+        v,
+        klaw_rec::recpkl::P::List(vec![klaw_rec::recpkl::P::List(vec![])])
+    );
+}
+
+/// BINUNICODE8 의 64비트 길이가 `usize::MAX` 근처여도 덧셈 오버플로 패닉이 아니라 오류다.
+#[test]
+fn huge_binunicode8_length_is_error_not_panic() {
+    let mut payload = vec![0x80, 4, 0x8d];
+    payload.extend_from_slice(&(u64::MAX - 9).to_le_bytes());
+    let r = klaw_rec::recpkl::loads(&payload);
+    assert!(r.is_err(), "거대 길이 피클이 오류 없이 읽힘: {r:?}");
+}

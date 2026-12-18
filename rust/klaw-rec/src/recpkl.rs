@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
 
 pub const COUNTER_STATS: &[&str] = &["unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "expired"];
@@ -594,6 +594,36 @@ impl Drop for Obj {
     }
 }
 
+
+/// `loads` 가 만든 가변 컨테이너 등록부. 자기 참조 고리(예: 자기 자신을 담은 목록)는
+/// 내부 참조 때문에 `Obj` 의 drop 작업 목록만으로는 풀리지 않아 고립된 채 누수된다.
+/// `loads` 가 끝날 때(성공·오류 모두) 등록된 컨테이너의 내부 간선을 먼저 끊어
+/// 남은 참조가 정상적으로 해제되게 한다. 스냅샷(`P`)은 이미 복사본이라 영향이 없다.
+#[derive(Default)]
+struct CycleGuard {
+    lists: Vec<Weak<RefCell<Vec<Obj>>>>,
+    dicts: Vec<Weak<RefCell<Vec<(Obj, Obj)>>>>,
+}
+
+impl Drop for CycleGuard {
+    fn drop(&mut self) {
+        for w in &self.lists {
+            if let Some(rc) = w.upgrade() {
+                if let Ok(mut v) = rc.try_borrow_mut() {
+                    v.clear();
+                }
+            }
+        }
+        for w in &self.dicts {
+            if let Some(rc) = w.upgrade() {
+                if let Ok(mut v) = rc.try_borrow_mut() {
+                    v.clear();
+                }
+            }
+        }
+    }
+}
+
 /// 파이썬 pickle 의 부분집합을 읽는다(색인처럼 None·bool·int·float·str·tuple·list·dict 만 든 것).
 /// 모르는 op 를 만나면 오류(부르는 쪽은 빈 색인으로 본다: 파이썬도 읽지 못하면 빈 색인).
 ///
@@ -606,6 +636,8 @@ pub fn loads(data: &[u8]) -> R<P> {
         V(Obj),
         Mark,
     }
+    // 스택·메모보다 먼저 선언해 그것들이 먼저 떨어진 뒤 고리를 끊는다.
+    let mut cycles = CycleGuard::default();
     let mut st: Vec<S> = vec![];
     let mut memo: HashMap<u32, Obj> = HashMap::new();
     // 만든 값·저장 항목의 수. 스택·용기가 들고 있는 참조를 모두 센다.
@@ -626,7 +658,7 @@ pub fn loads(data: &[u8]) -> R<P> {
     };
     let mut i = 0usize;
     let take = |i: &mut usize, n: usize| -> R<&[u8]> {
-        if *i + n > data.len() {
+        if n > data.len().saturating_sub(*i) {
             return Err("pickle: truncated".into());
         }
         let s = &data[*i..*i + n];
@@ -744,11 +776,15 @@ pub fn loads(data: &[u8]) -> R<P> {
             }
             b']' => {
                 charge(1)?;
-                st.push(S::V(Obj::List(Rc::new(RefCell::new(vec![])))))
+                let rc = Rc::new(RefCell::new(vec![]));
+                cycles.lists.push(Rc::downgrade(&rc));
+                st.push(S::V(Obj::List(rc)))
             }
             b'}' => {
                 charge(1)?;
-                st.push(S::V(Obj::Dict(Rc::new(RefCell::new(vec![])))))
+                let rc = Rc::new(RefCell::new(vec![]));
+                cycles.dicts.push(Rc::downgrade(&rc));
+                st.push(S::V(Obj::Dict(rc)))
             }
             b'a' => {
                 let x = pop_v(&mut st)?;
@@ -852,7 +888,9 @@ pub fn loads(data: &[u8]) -> R<P> {
                     Obj::Dict(items) => {
                         let cloned = items.borrow().clone();
                         charge(cloned.len() * 2 + 1)?;
-                        st.push(S::V(Obj::Counter(Rc::new(RefCell::new(cloned)))));
+                        let rc = Rc::new(RefCell::new(cloned));
+                        cycles.dicts.push(Rc::downgrade(&rc));
+                        st.push(S::V(Obj::Counter(rc)));
                     }
                     _ => return Err("pickle: Counter arg is not dict".into()),
                 }

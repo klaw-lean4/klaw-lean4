@@ -375,6 +375,24 @@ impl LbRe {
         let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base))).collect();
         Caps { text: s, pos }
     }
+    /// `from` 이상에서 뒤보기를 통과할 수 있는 첫 자리. 뒤보기 판정은 바로 앞 글자만으로
+    /// 정해지므로, 통과할 수 없는 자리는 일치 시작이 될 수 없어 건너뛰어도 결과가 같다.
+    /// 긴 숫자열처럼 통과 불가 자리가 이어지면 한 글자씩 접미사를 다시 훑지 않는다.
+    fn next_candidate(&self, s: &str, from: usize) -> Option<usize> {
+        let mut q = from;
+        loop {
+            if q > s.len() {
+                return None;
+            }
+            if self.lb_ok(s, q) {
+                return Some(q);
+            }
+            if q >= s.len() {
+                return None;
+            }
+            q = fwd(s, q, 1);
+        }
+    }
     pub fn finditer<'t>(&self, s: &'t str) -> Vec<Caps<'t>> {
         let mut out = Vec::new();
         let mut p = 0usize;
@@ -386,7 +404,9 @@ impl LbRe {
                 let caps = self.caps_at(c, s, p);
                 let e = caps.end();
                 out.push(caps);
-                if e > p {
+                // 빈 일치(e == start)는 한 글자 전진해야 같은 자리를 다시 내지 않는다.
+                // p 가 아니라 start 기준이다: 검색이 건너뛴 자리 뒤의 빈 일치도 마찬가지다.
+                if e > start {
                     p = e;
                     continue;
                 }
@@ -394,7 +414,8 @@ impl LbRe {
             if start >= s.len() {
                 break;
             }
-            p = fwd(s, start, 1);
+            let Some(q) = self.next_candidate(s, fwd(s, start, 1)) else { break };
+            p = q;
         }
         out
     }
@@ -409,7 +430,7 @@ impl LbRe {
             if start >= s.len() {
                 return None;
             }
-            p = fwd(s, start, 1);
+            p = self.next_candidate(s, fwd(s, start, 1))?;
         }
         None
     }

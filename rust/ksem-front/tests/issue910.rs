@@ -48,6 +48,18 @@ fn unclosed_style_repeats_do_not_rescan_quadratically_and_closed_ones_are_remove
     );
     // 대소문자·공백 닫힘 태그도 원래 식과 같다.
     assert_eq!(clean("가<STYLE type='x'>a</STYLE >나", false), "가 나");
+
+    // 정상 쌍이 많아도 열림마다 닫힘 전체를 순회하지 않는다.
+    let pairs = "<style>x</style>가".repeat(30_000);
+    let t = Instant::now();
+    assert_eq!(clean(&pairs, false), "가".repeat(30_000));
+    assert!(t.elapsed() < Duration::from_secs(1), "style pairs too slow: {:?}", t.elapsed());
+
+    // 닫힘이 앞에 몰리고 미닫힘 열림이 뒤에 이어져도 이차가 되지 않는다.
+    let orphan = format!("{}{}", "</style>".repeat(30_000), "<style>".repeat(30_000));
+    let t = Instant::now();
+    let _ = clean(&orphan, false);
+    assert!(t.elapsed() < Duration::from_secs(1), "orphan tags too slow: {:?}", t.elapsed());
 }
 
 #[test]
@@ -70,4 +82,26 @@ fn karith_parser_rejects_deep_nesting_without_stack_overflow() {
     // 정상 식은 그대로 파싱된다.
     let (e, why) = karith::parse_expr("1+2*3", &[], false);
     assert!(e.is_some(), "why={why:?}");
+}
+
+/// 참조 복제 지수 폭주: 깊이는 얕아도 노드 수 상한에서 거부된다.
+#[test]
+fn karith_ref_duplication_is_node_bounded() {
+    let mut exprs: Vec<karith::Expr> = Vec::new();
+    exprs.push(karith::parse_expr("1+1", &exprs, false));
+    assert!(exprs[0].0.is_some());
+    let t = Instant::now();
+    let mut rejected = None;
+    for k in 1..32usize {
+        let src = format!("⟦E{}⟧+⟦E{}⟧", k - 1, k - 1);
+        let p = karith::parse_expr(&src, &exprs, false);
+        if p.0.is_none() {
+            rejected = Some(p.1.clone());
+            break;
+        }
+        exprs.push(p);
+    }
+    assert!(t.elapsed() < Duration::from_secs(1), "ref duplication too slow: {:?}", t.elapsed());
+    assert!(exprs.len() > 5 && exprs.len() < 32, "exprs {}", exprs.len());
+    assert_eq!(rejected, Some(Some("depth".to_string())));
 }
