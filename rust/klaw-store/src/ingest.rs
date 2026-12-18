@@ -652,8 +652,8 @@ fn kind_rank(kind: &str) -> u8 {
     }
 }
 
-/// 샤드 빌드이거나 종류를 지정한 적재의 지문. 샤드마다 `sem` 파일이 수만 개라 내용 해시 대신
-/// 법령별 해시를 담은 `state.json`·요약 내용과 입력 파일 목록(이름·크기)으로 결정한다.
+/// 샤드 빌드이거나 종류를 지정한 적재의 지문. 샤드마다 `sem` 파일이 수만 개라 파일 목록을
+/// 훑는 대신 법령별 해시와 빌드 인자를 담은 `state.json`·요약 내용으로 결정한다.
 fn compute_ingest_fingerprint_roots(
     roots: &[PathBuf],
     snap_date: &str,
@@ -688,27 +688,6 @@ fn compute_ingest_fingerprint_roots(
                 } else {
                     let len = fs::metadata(&p).map_err(|e| e.to_string())?.len();
                     h.update(format!("{rname}:{rel}:{len}\0").as_bytes());
-                }
-            }
-        }
-        for sub in ["shards", "sem"] {
-            let dir = root.join(sub);
-            if dir.is_dir() {
-                let mut entries: Vec<(String, u64)> = fs::read_dir(&dir)
-                    .map_err(|e| e.to_string())?
-                    .flatten()
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if !name.ends_with(".jsonl") {
-                            return None;
-                        }
-                        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        Some((name, len))
-                    })
-                    .collect();
-                entries.sort();
-                for (name, len) in entries {
-                    h.update(format!("{rname}:{sub}:{name}:{len}\0").as_bytes());
                 }
             }
         }
@@ -1300,7 +1279,9 @@ pub fn ingest_build_dir_with_kind(
                         .filter_map(|e| {
                             let p = e.path();
                             // sem 디렉터리는 캐시 디렉터리를 가리키는 심볼릭 링크일 수 있다.
-                            let is_file = p.is_file();
+                            // 항목마다 stat하면 수만 개 파일에서 느려져 dirent 종류를 쓴다.
+                            let is_file =
+                                e.file_type().map(|t| t.is_file()).unwrap_or(false);
                             let is_jsonl =
                                 p.extension().and_then(|s| s.to_str()) == Some("jsonl");
                             let not_underscore =
