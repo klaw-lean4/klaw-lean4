@@ -312,7 +312,11 @@ impl CpuTracker {
     pub fn job(&mut self, pid: u64, usec: u64, at: f64) -> Option<f64> {
         let old = self.jobs.get(&pid).copied();
         let rate = old.and_then(|(u0, t0, ema)| {
-            if at > t0 {
+            if usec < u0 {
+                // 누적값이 줄었다면 같은 pid로 새 작업이 시작된 것이다. 기준값만 새로
+                // 잡고 이번 폴링에서는 비워 둔다 (#855 리뷰).
+                None
+            } else if at > t0 {
                 let inst = ((usec.saturating_sub(u0)) as f64 / 1e6 / (at - t0)).max(0.0);
                 let alpha = 1.0 - (-(at - t0) / 60.0).exp();
                 Some(match ema {
@@ -557,23 +561,25 @@ fn total_progress(snap: &JVal, now: f64) -> Option<(f64, Option<i64>, usize)> {
         }
         counted += 1;
     }
+    let mut finish_unknown = false;
     for t in wait {
         let Some(work) = work_of(t) else { continue };
         let Some(est) = est_dur(t) else { continue };
-        let eta = t
-            .get("eta")
-            .and_then(JVal::as_f64)
-            .filter(|e| e.is_finite() && *e > now)
-            .unwrap_or(now);
+        // eta가 없으면(큐가 일정 계산을 건너뛴 상태) 시작 시각을 지어내지 않는다 (#855 리뷰).
+        match t.get("eta").and_then(JVal::as_f64).filter(|e| e.is_finite()) {
+            Some(eta) => finish = finish.max(eta.max(now) + est),
+            None => finish_unknown = true,
+        }
         total += work;
-        finish = finish.max(eta + est);
         counted += 1;
     }
     if total <= 0.0 || counted == 0 {
         return None;
     }
     let frac = (done_work / total).clamp(0.0, 0.99);
-    let finish_ts = if finish > now {
+    let finish_ts = if finish_unknown {
+        None
+    } else if finish > now {
         Some(finish as i64).filter(|&t| eta_valid(t))
     } else {
         None
