@@ -203,9 +203,11 @@ pub(crate) fn is_fence_close(line: &str, fch: char, fcnt: usize) -> bool {
     count >= fcnt && rest[count..].trim().is_empty()
 }
 
-/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 여부.
-fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
-    let mut quoted = false;
+/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 깊이.
+/// 펜스는 연 줄의 인용 깊이를 함께 기록해야 인용이 끝난 뒤에도 본문 펜스가 남지 않고,
+/// 최상위 펜스 안의 인용 펜스 닫기 줄이 최상위 펜스를 조기 종료하지 않는다.
+fn strip_blockquote_prefix_info(mut line: &str) -> (&str, usize) {
+    let mut depth = 0usize;
     loop {
         let lead = line.bytes().take_while(|&b| b == b' ').count();
         if lead > 3 {
@@ -213,29 +215,29 @@ fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
         }
         let rest = &line[lead..];
         if let Some(after) = rest.strip_prefix('>') {
-            quoted = true;
+            depth += 1;
             line = after.strip_prefix(' ').unwrap_or(after);
         } else {
             break;
         }
     }
-    (line, quoted)
+    (line, depth)
 }
 
 /// 코드 펜스(``` / ~~~)와 들여쓴 코드 블록 밖의 줄만 돌려준다.
 /// 코드 블록이 있던 자리는 `None` 경계로 남겨 앞뒤 줄이 Setext 제목으로 합쳐지지 않게 한다.
 fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize, bool)> = None;
+    let mut fence: Option<(char, usize, usize)> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
     for ln in body.lines() {
-        let (bq, quoted) = strip_blockquote_prefix_info(ln);
-        if let Some((c, want, fquoted)) = fence {
-            if fquoted && !quoted {
+        let (bq, depth) = strip_blockquote_prefix_info(ln);
+        if let Some((c, want, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
-                if is_fence_close(bq, c, want) {
+                if depth == fdepth && is_fence_close(bq, c, want) {
                     fence = None;
                 }
                 if out.last() != Some(&None) {
@@ -256,7 +258,7 @@ fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
             in_indented = false;
         }
         if let Some((c, n)) = fence_open_delim(bq) {
-            fence = Some((c, n, quoted));
+            fence = Some((c, n, depth));
             if out.last() != Some(&None) {
                 out.push(None);
             }
@@ -875,7 +877,6 @@ fn ignored_sources(
             queries.push((format!("{s}/"), s.clone()));
         }
     }
-    use std::io::Write;
     use std::process::Stdio;
     let mut child = Command::new("git")
         .args(["check-ignore", "-z", "--stdin"])
@@ -885,18 +886,28 @@ fn ignored_sources(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git check-ignore 실행 실패: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload: Vec<u8> = queries
-            .iter()
-            .flat_map(|(q, _)| q.bytes().chain(std::iter::once(0)))
-            .collect();
-        stdin
-            .write_all(&payload)
-            .map_err(|e| format!("git check-ignore 입력 실패: {e}"))?;
-    }
+    let payload: Vec<u8> = queries
+        .iter()
+        .flat_map(|(q, _)| q.bytes().chain(std::iter::once(0)))
+        .collect();
+    // 자식 출력을 동시에 읽지 않고 stdin 에 몰아 쓰면 파이프 버퍼가 가득 찰 때
+    // 서로 기다리다 막힌다. 쓰기는 별도 스레드에 맡기고 wait_with_output 이 출력을 읽게 한다.
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            stdin.write_all(&payload)
+        })
+    });
     let out = child
         .wait_with_output()
         .map_err(|e| format!("git check-ignore 실행 실패: {e}"))?;
+    if let Some(handle) = writer {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("git check-ignore 입력 실패: {e}")),
+            Err(_) => return Err("git check-ignore 입력 스레드가 패닉함".into()),
+        }
+    }
     match out.status.code() {
         Some(0) | Some(1) => {
             let by_query: std::collections::HashMap<&str, &str> = queries
@@ -1109,7 +1120,7 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
         }
     }
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize, bool)> = None;
+    let mut fence: Option<(char, usize, usize)> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut offset = 0usize;
@@ -1117,13 +1128,13 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
     for line in text.split_inclusive('\n') {
         let content = line.strip_suffix('\n').unwrap_or(line);
         let content = content.strip_suffix('\r').unwrap_or(content);
-        let (bq, quoted) = strip_blockquote_prefix_info(content);
-        if let Some((c, want, fquoted)) = fence {
-            if fquoted && !quoted {
+        let (bq, depth) = strip_blockquote_prefix_info(content);
+        if let Some((c, want, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
                 collect_segment(text, &mut segment, needle, &mut out);
-                if is_fence_close(bq, c, want) {
+                if depth == fdepth && is_fence_close(bq, c, want) {
                     fence = None;
                 }
                 offset += line.len();
@@ -1143,7 +1154,7 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
         }
         if let Some((c, n)) = fence_open_delim(bq) {
             collect_segment(text, &mut segment, needle, &mut out);
-            fence = Some((c, n, quoted));
+            fence = Some((c, n, depth));
             offset += line.len();
             prev_blank = false;
             continue;
@@ -3412,6 +3423,47 @@ mod tests_878 {
         let (c, _e) = load_chapters(&root);
         let errs = check_sources(&root, &c);
         assert!(errs.iter().any(|e| e.contains(".git")), "{errs:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn top_level_fence_is_not_closed_by_quoted_fence_line() {
+        let (_, h1s) = body_h1s("```\n> ```\n# 안쪽\n```\n# 바깥\n");
+        assert_eq!(
+            h1s,
+            vec!["바깥".to_string()],
+            "최상위 펜스 안 인용 펜스 닫기 줄이 펜스를 조기 종료함"
+        );
+
+        let readme = "```\n> ```\n<!-- guide-toc:start -->\n```\n<!-- guide-toc:start -->\n<!-- guide-toc:end -->\n";
+        let starts = marker_positions_outside_fences(readme, TOC_START);
+        assert_eq!(starts.len(), 1, "펜스 밖 차례 표지만 세야 함: {starts:?}");
+    }
+
+    #[test]
+    fn ignored_sources_large_batch_does_not_block_on_pipe() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("klaw878-ign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs/guide/ko")).unwrap();
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        let mut cands = BTreeSet::new();
+        for i in 0..4000 {
+            cands.insert(format!("docs/guide/ko/generated-{i:04}.ignored"));
+        }
+        let ignored = ignored_sources(&root, &cands).unwrap();
+        assert_eq!(
+            ignored.len(),
+            cands.len(),
+            "큰 입력에서 gitignore 판정 결과가 잘림"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

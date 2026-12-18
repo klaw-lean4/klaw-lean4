@@ -793,17 +793,76 @@ fn normalize_ref_label(raw: &str) -> String {
     out
 }
 
+/// 참조 정의 앞에 올 수 있는 블록 컨테이너 접두(인용 `>`, 목록 표시 `-`·`1.` 등)를 건너뛴다.
+/// CommonMark 에서 링크 참조 정의는 블록 인용·목록 안에서도 정의되며 문서 전체에 적용된다.
+/// 접두 뒤 4칸 이상 들여쓰기처럼 들여쓴 코드 블록이면 `None`.
+fn skip_ref_def_container_prefix(s: &str, line_start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = line_start;
+    loop {
+        let mut j = i;
+        let mut spaces = 0usize;
+        while j < bytes.len() && bytes[j] == b' ' && spaces < 4 {
+            j += 1;
+            spaces += 1;
+        }
+        if spaces > 3 {
+            return None;
+        }
+        i = j;
+        if bytes.get(i) == Some(&b'>') {
+            i += 1;
+            if matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                i += 1;
+            }
+            continue;
+        }
+        let mut k = i;
+        let marker = match bytes.get(k) {
+            Some(b'-' | b'*' | b'+') => {
+                k += 1;
+                true
+            }
+            Some(b) if b.is_ascii_digit() => {
+                let start = k;
+                while k < bytes.len() && bytes[k].is_ascii_digit() && k - start < 9 {
+                    k += 1;
+                }
+                if k - start <= 9 && matches!(bytes.get(k), Some(b'.' | b')')) {
+                    k += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if marker {
+            let ws_start = k;
+            while k < bytes.len()
+                && matches!(bytes.get(k), Some(b' ' | b'\t'))
+                && k - ws_start < 4
+            {
+                k += 1;
+            }
+            if k > ws_start {
+                if matches!(bytes.get(k), Some(b' ' | b'\t')) {
+                    return None;
+                }
+                i = k;
+                continue;
+            }
+        }
+        return Some(i);
+    }
+}
+
 /// 링크 참조 정의(`[label]: destination "title"`)를 줄 머리에서 읽는다.
 /// `end` 는 정의가 끝난 줄 끝 위치(개행 직전)다.
 fn parse_ref_def(s: &str, line_start: usize) -> Option<RefDef> {
     let bytes = s.as_bytes();
-    let mut i = line_start;
-    let mut spaces = 0;
-    while i < bytes.len() && bytes[i] == b' ' && spaces < 4 {
-        i += 1;
-        spaces += 1;
-    }
-    if spaces > 3 || bytes.get(i) != Some(&b'[') {
+    let mut i = skip_ref_def_container_prefix(s, line_start)?;
+    if bytes.get(i) != Some(&b'[') {
         return None;
     }
     i += 1;
@@ -972,7 +1031,9 @@ fn parse_ref_def(s: &str, line_start: usize) -> Option<RefDef> {
     })
 }
 
-/// HTML 태그의 끝(`>` 다음 위치)을 따옴표 안 `>` 와 줄바꿈을 건너뛰며 찾는다.
+/// HTML 태그의 끝(`>` 다음 위치)을 속성 이름·`=`·인용/비인용 값 모양대로 읽으며 찾는다.
+/// 따옴표는 `=` 뒤 값의 첫 글자일 때만 문자열을 열므로 `alt=it's` 같은 따옴표 없는 값의
+/// 아포스트로피가 태그 끝을 삼키지 않는다. 속성 주변 줄바꿈도 공백으로 건너뛴다.
 fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'<') {
@@ -994,23 +1055,66 @@ fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
     {
         return None;
     }
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
+    if bytes.get(start + 1) == Some(&b'/') {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
-        } else {
-            match b {
-                b'"' | b'\'' => {
-                    quote = Some(b);
+        }
+        return (bytes.get(i) == Some(&b'>')).then_some(i + 1);
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i).copied()? {
+            b'>' => return Some(i + 1),
+            b'/' => {
+                i += 1;
+                return (bytes.get(i) == Some(&b'>')).then_some(i + 1);
+            }
+            b'<' => return None,
+            _ => {}
+        }
+        let attr_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>' | b'<')
+        {
+            i += 1;
+        }
+        if i == attr_start {
+            return None;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'=') {
+            i = j;
+            continue;
+        }
+        i = j + 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i).copied()? {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
                     i += 1;
                 }
-                b'>' => return Some(i + 1),
-                b'<' => return None,
-                _ => i += 1,
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b'>' | b'<' => return None,
+            _ => {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'>' | b'<')
+                {
+                    i += 1;
+                }
             }
         }
     }
@@ -1051,14 +1155,15 @@ fn rewrite_html_tag(
         // 속성 이름
         let name_start = i;
         while i < bytes.len()
-            && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+            && !bytes[i].is_ascii_whitespace()
         {
             i += 1;
         }
         let name = &tag[name_start..i];
         out.push_str(name);
         let mut j = i;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
         if bytes.get(j) != Some(&b'=') {
@@ -1068,7 +1173,7 @@ fn rewrite_html_tag(
         out.push('=');
         j += 1;
         let ws_start = j;
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
         out.push_str(&tag[ws_start..j]);
@@ -1093,7 +1198,7 @@ fn rewrite_html_tag(
             _ => {
                 let start = i;
                 let mut e = start;
-                while e < bytes.len() && !matches!(bytes[e], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
+                while e < bytes.len() && !bytes[e].is_ascii_whitespace() && bytes[e] != b'>' {
                     e += 1;
                 }
                 (None, start, e, e)
@@ -1357,9 +1462,11 @@ fn rewrite_links_block(
     Ok(out)
 }
 
-/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 여부.
-fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
-    let mut quoted = false;
+/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 깊이.
+/// 펜스는 연 줄의 인용 깊이를 함께 기록해야 최상위 펜스 안의 인용 펜스 닫기 줄이
+/// 최상위 펜스를 조기에 닫지 않고, 인용 안 펜스는 인용이 끝나면 함께 끝난다.
+fn strip_blockquote_prefix_info(mut line: &str) -> (&str, usize) {
+    let mut depth = 0usize;
     loop {
         let lead = line.bytes().take_while(|&b| b == b' ').count();
         if lead > 3 {
@@ -1367,21 +1474,55 @@ fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
         }
         let rest = &line[lead..];
         if let Some(after) = rest.strip_prefix('>') {
-            quoted = true;
+            depth += 1;
             line = after.strip_prefix(' ').unwrap_or(after);
         } else {
             break;
         }
     }
-    (line, quoted)
+    (line, depth)
 }
 
-/// 한 줄을 읽고 HTML 주석 상태를 이어간다. 인라인 코드 안의 `<!--`/`-->` 는 세지 않는다.
-fn comment_state_after(line: &str, mut in_comment: bool) -> bool {
+/// HTML 주석과 다줄 인라인 코드 스팬 상태.
+/// 인라인 코드 스팬은 문단 안에서 줄을 넘을 수 있으므로 한 줄 안 백틱 쌍만 보면
+/// 둘째 줄의 `<!--` 를 주석 시작으로 오인해 장 끝까지 주석 상태가 고착된다.
+#[derive(Default, Clone, Copy)]
+struct CommentState {
+    in_comment: bool,
+    inline_tick: Option<usize>,
+}
+
+/// 한 줄을 읽고 HTML 주석·다줄 인라인 코드 스팬 상태를 이어간다.
+/// 인라인 코드 안의 `<!--`/`-->` 는 세지 않는다.
+fn scan_comment_state(line: &str, state: &mut CommentState) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if !in_comment && bytes[i] == b'`' {
+        if state.in_comment {
+            if let Some(p) = line[i..].find("-->") {
+                state.in_comment = false;
+                i += p + 3;
+                continue;
+            } else {
+                return;
+            }
+        }
+        if let Some(ticks) = state.inline_tick {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                if i - start == ticks {
+                    state.inline_tick = None;
+                }
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
             let start = i;
             while i < bytes.len() && bytes[i] == b'`' {
                 i += 1;
@@ -1389,26 +1530,20 @@ fn comment_state_after(line: &str, mut in_comment: bool) -> bool {
             let ticks = i - start;
             if let Some(close) = find_closing_backticks(line, i, ticks) {
                 i = close;
+            } else {
+                state.inline_tick = Some(ticks);
+                return;
             }
             continue;
         }
-        if in_comment {
-            if let Some(p) = line[i..].find("-->") {
-                in_comment = false;
-                i += p + 3;
-                continue;
-            } else {
-                return true;
-            }
-        } else if line[i..].starts_with("<!--") {
-            in_comment = true;
+        if line[i..].starts_with("<!--") {
+            state.in_comment = true;
             i += 4;
             continue;
         }
         let ch = line[i..].chars().next().unwrap();
         i += ch.len_utf8();
     }
-    in_comment
 }
 
 /// 펜스·들여쓰기 코드 블록·인용 블록을 지키며 링크를 재작성한다.
@@ -1436,8 +1571,8 @@ fn rewrite_links_scoped(
 
     let mut segs: Vec<Seg> = Vec::new();
     let mut chunk: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize, bool)> = None;
-    let mut in_comment = false;
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut comment_state = CommentState::default();
     let mut in_indented = false;
     let mut prev_blank = true;
 
@@ -1449,13 +1584,13 @@ fn rewrite_links_scoped(
     };
 
     for line in text.split('\n') {
-        let starts_in_comment = in_comment;
-        let (bq, quoted) = strip_blockquote_prefix_info(line);
-        if let Some((ch, cnt, fquoted)) = fence {
-            if fquoted && !quoted {
+        let starts_in_comment = comment_state.in_comment;
+        let (bq, depth) = strip_blockquote_prefix_info(line);
+        if let Some((ch, cnt, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
-                if is_fence_close(bq, ch, cnt) {
+                if depth == fdepth && is_fence_close(bq, ch, cnt) {
                     fence = None;
                 }
                 flush_chunk(&mut chunk, &mut segs);
@@ -1477,13 +1612,15 @@ fn rewrite_links_scoped(
             if let Some((ch, cnt)) = fence_open_delim(bq) {
                 flush_chunk(&mut chunk, &mut segs);
                 segs.push(Seg::Verbatim(line.to_string()));
-                fence = Some((ch, cnt, quoted));
+                fence = Some((ch, cnt, depth));
+                comment_state.inline_tick = None;
                 prev_blank = false;
                 continue;
             }
         }
         if line.trim().is_empty() {
-            if in_comment {
+            comment_state.inline_tick = None;
+            if comment_state.in_comment {
                 chunk.push(String::new());
                 prev_blank = true;
                 continue;
@@ -1497,12 +1634,16 @@ fn rewrite_links_scoped(
         {
             flush_chunk(&mut chunk, &mut segs);
             in_indented = true;
+            comment_state.inline_tick = None;
             segs.push(Seg::Verbatim(line.to_string()));
             prev_blank = false;
             continue;
         }
         chunk.push(line.to_string());
-        in_comment = comment_state_after(line, in_comment);
+        scan_comment_state(line, &mut comment_state);
+        if atx_heading(line).is_some() {
+            comment_state.inline_tick = None;
+        }
         prev_blank = false;
     }
     flush_chunk(&mut chunk, &mut segs);
@@ -1822,19 +1963,19 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
         Some(&c.id),
     )?;
     let mut lines: Vec<String> = body.lines().map(String::from).collect();
-    let mut fence: Option<(char, usize, bool)> = None;
-    let mut in_comment = false;
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut comment_state = CommentState::default();
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut target: Option<usize> = None;
     for i in 0..lines.len() {
-        let starts_in_comment = in_comment;
-        let (bq, quoted) = strip_blockquote_prefix_info(&lines[i]);
-        if let Some((fch, fcnt, fquoted)) = fence {
-            if fquoted && !quoted {
+        let starts_in_comment = comment_state.in_comment;
+        let (bq, depth) = strip_blockquote_prefix_info(&lines[i]);
+        if let Some((fch, fcnt, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
-                if is_fence_close(bq, fch, fcnt) {
+                if depth == fdepth && is_fence_close(bq, fch, fcnt) {
                     fence = None;
                 }
                 prev_blank = false;
@@ -1853,7 +1994,8 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
         }
         if !starts_in_comment {
             if let Some((ch, cnt)) = fence_open_delim(bq) {
-                fence = Some((ch, cnt, quoted));
+                fence = Some((ch, cnt, depth));
+                comment_state.inline_tick = None;
                 prev_blank = false;
                 continue;
             }
@@ -1862,36 +2004,43 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
                 && (lines[i].starts_with("    ") || lines[i].starts_with('\t'))
             {
                 in_indented = true;
+                comment_state.inline_tick = None;
                 prev_blank = false;
                 continue;
             }
         }
-        in_comment = comment_state_after(&lines[i], in_comment);
-        if starts_in_comment || in_comment {
+        if lines[i].trim().is_empty() {
+            comment_state.inline_tick = None;
+        }
+        scan_comment_state(&lines[i], &mut comment_state);
+        if atx_heading(&lines[i]).is_some() {
+            comment_state.inline_tick = None;
+        }
+        if starts_in_comment || comment_state.in_comment {
             prev_blank = lines[i].trim().is_empty();
             continue;
         }
         prev_blank = lines[i].trim().is_empty();
-        if !quoted && atx_heading(&lines[i]).map(|(level, _)| level) == Some(1) {
+        if depth == 0 && atx_heading(&lines[i]).map(|(level, _)| level) == Some(1) {
             target = Some(i);
             break;
         }
     }
     // 2단계 이하 제목(ATX H2..H6 및 Setext H2)에도 장별 고유 앵커를 붙여 다른 장의 같은 제목과 섞이지 않게 한다.
     let mut used_slugs: HashSet<String> = HashSet::new();
-    let mut fstate: Option<(char, usize, bool)> = None;
-    let mut cstate = false;
+    let mut fstate: Option<(char, usize, usize)> = None;
+    let mut cstate = CommentState::default();
     let mut indstate = false;
     let mut pblank = true;
     let mut prev_prose_idx: Option<usize> = None;
     for idx in 0..lines.len() {
-        let starts_in_comment = cstate;
-        let (bq, quoted) = strip_blockquote_prefix_info(&lines[idx]);
-        if let Some((fch, fcnt, fquoted)) = fstate {
-            if fquoted && !quoted {
+        let starts_in_comment = cstate.in_comment;
+        let (bq, depth) = strip_blockquote_prefix_info(&lines[idx]);
+        if let Some((fch, fcnt, fdepth)) = fstate {
+            if fdepth > 0 && depth < fdepth {
                 fstate = None;
             } else {
-                if is_fence_close(bq, fch, fcnt) {
+                if depth == fdepth && is_fence_close(bq, fch, fcnt) {
                     fstate = None;
                 }
                 pblank = false;
@@ -1912,7 +2061,8 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
         }
         if !starts_in_comment {
             if let Some((ch, cnt)) = fence_open_delim(bq) {
-                fstate = Some((ch, cnt, quoted));
+                fstate = Some((ch, cnt, depth));
+                cstate.inline_tick = None;
                 pblank = false;
                 prev_prose_idx = None;
                 continue;
@@ -1922,13 +2072,20 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
                 && (lines[idx].starts_with("    ") || lines[idx].starts_with('\t'))
             {
                 indstate = true;
+                cstate.inline_tick = None;
                 pblank = false;
                 prev_prose_idx = None;
                 continue;
             }
         }
-        cstate = comment_state_after(&lines[idx], cstate);
-        if starts_in_comment || cstate {
+        if lines[idx].trim().is_empty() {
+            cstate.inline_tick = None;
+        }
+        scan_comment_state(&lines[idx], &mut cstate);
+        if atx_heading(&lines[idx]).is_some() {
+            cstate.inline_tick = None;
+        }
+        if starts_in_comment || cstate.in_comment {
             pblank = lines[idx].trim().is_empty();
             prev_prose_idx = None;
             continue;
@@ -1939,7 +2096,7 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
             continue;
         }
         pblank = false;
-        if quoted || Some(idx) == target {
+        if depth > 0 || Some(idx) == target {
             prev_prose_idx = None;
             continue;
         }
@@ -1995,20 +2152,20 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
         )
     })?;
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize, bool)> = None;
-    let mut in_comment = false;
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut comment_state = CommentState::default();
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut dropped_title = false;
     let mut seen_content = false;
     for line in text.split('\n') {
-        let starts_in_comment = in_comment;
-        let (bq, quoted) = strip_blockquote_prefix_info(line);
-        if let Some((fch, fcnt, fquoted)) = fence {
-            if fquoted && !quoted {
+        let starts_in_comment = comment_state.in_comment;
+        let (bq, depth) = strip_blockquote_prefix_info(line);
+        if let Some((fch, fcnt, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
-                if is_fence_close(bq, fch, fcnt) {
+                if depth == fdepth && is_fence_close(bq, fch, fcnt) {
                     fence = None;
                 }
                 out.push(line.to_string());
@@ -2027,7 +2184,8 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
         }
         if !starts_in_comment {
             if let Some((ch, cnt)) = fence_open_delim(bq) {
-                fence = Some((ch, cnt, quoted));
+                fence = Some((ch, cnt, depth));
+                comment_state.inline_tick = None;
                 out.push(line.to_string());
                 prev_blank = false;
                 seen_content = true;
@@ -2038,14 +2196,21 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
                 && !line.trim().is_empty()
             {
                 in_indented = true;
+                comment_state.inline_tick = None;
                 out.push(line.to_string());
                 prev_blank = false;
                 seen_content = true;
                 continue;
             }
         }
-        in_comment = comment_state_after(line, in_comment);
-        if starts_in_comment || in_comment {
+        if line.trim().is_empty() {
+            comment_state.inline_tick = None;
+        }
+        scan_comment_state(line, &mut comment_state);
+        if atx_heading(line).is_some() {
+            comment_state.inline_tick = None;
+        }
+        if starts_in_comment || comment_state.in_comment {
             out.push(line.to_string());
             prev_blank = line.trim().is_empty();
             continue;
@@ -2190,12 +2355,33 @@ fn read_manifest(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
+/// 잠금 소유 PID 가 살아 있는지 본다.
+/// `/proc` 가 있는 Linux 전용으로 보면 macOS·Windows에서 항상 거짓이 되어
+/// 300초 지난 살아 있는 잠금을 회수한다. Unix 는 `kill(pid, 0)` 로 확인한다.
 #[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    Path::new(&format!("/proc/{pid}")).exists()
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM(1): 프로세스는 있으나 신호를 보낼 권한이 없다.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+/// 플랫폼별 생존 확인을 할 수 없으면 살아 있는 잠금으로 보수적으로 본다.
+#[cfg(not(unix))]
+fn pid_is_alive(pid: u32) -> bool {
+    let _ = pid;
+    true
 }
 
 /// 같은 출력 디렉터리로 ko·en 빌드를 병렬 실행해도 manifest 읽기-교체가 겹치지 않도록
@@ -2237,21 +2423,10 @@ fn acquire_out_lock(out_dir: &Path) -> Result<OutDirLock, String> {
                             .map(|d| d.as_secs() > 300)
                             .unwrap_or(false)
                         {
-                            let owner_alive = {
-                                #[cfg(unix)]
-                                {
-                                    fs::read_to_string(path.join("owner"))
-                                        .ok()
-                                        .and_then(|s| {
-                                            s.trim().split(':').next()?.parse::<u32>().ok()
-                                        })
-                                        .is_some_and(pid_is_alive)
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    false
-                                }
-                            };
+                            let owner_alive = fs::read_to_string(path.join("owner"))
+                                .ok()
+                                .and_then(|s| s.trim().split(':').next()?.parse::<u32>().ok())
+                                .is_some_and(pid_is_alive);
                             if !owner_alive {
                                 let stale = out_dir.join(format!(
                                     ".manifest.lock.stale.{}.{}",
@@ -2389,12 +2564,15 @@ fn invalidate_manifest_for_md_only(
     )))
 }
 
-/// docs/guide 아래 커밋되지 않은 변경이 있는지 본다.
-fn guide_worktree_dirty(root: &Path) -> Result<bool, String> {
+/// docs/guide 아래 커밋되지 않은 원문 변경이 있는지 본다.
+/// 사용자 지정 `--out` 이 docs/guide 아래여도 빌드 산출물은 기준 커밋을 흐리는 변경이 아니고,
+/// gitignore 에 걸린 자산도 원문 변경이 아니므로 제외한다.
+fn guide_worktree_dirty(root: &Path, out_dir: &Path) -> Result<bool, String> {
     let out = Command::new("git")
         .args([
             "status",
-            "--porcelain",
+            "--porcelain=v1",
+            "-z",
             "--untracked-files=all",
             "--",
             "docs/guide",
@@ -2408,7 +2586,100 @@ fn guide_worktree_dirty(root: &Path) -> Result<bool, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(!out.stdout.is_empty())
+    let root_abs = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let out_abs = fs::canonicalize(out_dir).unwrap_or_else(|_| {
+        if out_dir.is_absolute() {
+            out_dir.to_path_buf()
+        } else {
+            root.join(out_dir)
+        }
+    });
+    let out_rel = out_abs
+        .strip_prefix(&root_abs)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+    let out_rel = out_rel
+        .as_deref()
+        .map(|p| p.trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty());
+    let entries: Vec<&[u8]> = out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()).collect();
+    let mut untracked: Vec<String> = Vec::new();
+    let mut dirty = false;
+    let mut pending_ignored_check = false;
+    for entry in &entries {
+        // 형식: `XY path` (이름 변경은 두 경로가 추가로 붙는다).
+        if entry.len() < 4 {
+            dirty = true;
+            continue;
+        }
+        let status = &entry[..2];
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        let path = path.replace('\\', "/");
+        if out_rel
+            .as_deref()
+            .is_some_and(|o| path == o || path.starts_with(&format!("{o}/")))
+        {
+            continue;
+        }
+        if status == b"??" {
+            untracked.push(path);
+            pending_ignored_check = true;
+        } else {
+            dirty = true;
+        }
+    }
+    if pending_ignored_check {
+        // git status 가 보통은 무시된 파일을 빼지만, 설정에 따라 섞여 들어온
+        // gitignore 자산은 실제 원문 변경이 아니므로 한 번에 걸러 낸다.
+        let mut child = Command::new("git")
+            .args(["check-ignore", "-z", "--stdin"])
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("git check-ignore 실행 실패: {e}"))?;
+        let payload: Vec<u8> = untracked
+            .iter()
+            .flat_map(|s| s.bytes().chain(std::iter::once(0)))
+            .collect();
+        let writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                stdin.write_all(&payload)
+            })
+        });
+        let chk = child
+            .wait_with_output()
+            .map_err(|e| format!("git check-ignore 실행 실패: {e}"))?;
+        if let Some(handle) = writer {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("git check-ignore 입력 실패: {e}")),
+                Err(_) => return Err("git check-ignore 입력 스레드가 패닉함".into()),
+            }
+        }
+        match chk.status.code() {
+            Some(0) | Some(1) => {
+                let ignored: HashSet<String> = chk
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|f| !f.is_empty())
+                    .map(|f| String::from_utf8_lossy(f).into_owned())
+                    .collect();
+                if untracked.iter().any(|p| !ignored.contains(p)) {
+                    dirty = true;
+                }
+            }
+            code => {
+                return Err(format!(
+                    "git check-ignore 가 종료 상태 {code:?} 로 끝남: {}",
+                    String::from_utf8_lossy(&chk.stderr).trim()
+                ))
+            }
+        }
+    }
+    Ok(dirty)
 }
 
 fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bool) -> i32 {
@@ -2469,7 +2740,7 @@ fn build_one_inner(
         return Ok(());
     }
     // 커밋되지 않은 장 수정을 HEAD 로 적으면 PDF·manifest 의 기준 커밋이 틀린다 (#878).
-    match guide_worktree_dirty(root) {
+    match guide_worktree_dirty(root, out_dir) {
         Ok(true) => {
             return Err((
                 1,
@@ -3952,9 +4223,162 @@ mod tests_878 {
             .current_dir(&root)
             .status()
             .unwrap();
-        assert_eq!(guide_worktree_dirty(&root).unwrap(), false);
+        let out_dir = root.join("docs/guide/pdf");
+        assert_eq!(guide_worktree_dirty(&root, &out_dir).unwrap(), false);
         fs::write(root.join("docs/guide/ko/02-b.md"), "# b\n").unwrap();
-        assert_eq!(guide_worktree_dirty(&root).unwrap(), true);
+        assert_eq!(guide_worktree_dirty(&root, &out_dir).unwrap(), true);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn top_level_fence_ignores_quoted_fence_close() {
+        let md = "```\n> ```\n[a](01-intro.md)\n```\n[b](01-intro.md)\n";
+        let out = rw(md);
+        assert!(
+            out.contains("```\n> ```\n[a](01-intro.md)\n```\n"),
+            "참고 펜스 안 링크가 바뀜: {out}"
+        );
+        assert!(out.contains("[b](#chap-intro)"), "{out}");
+
+        let ch = chapter(
+            "f",
+            1,
+            "# F\n\n```\n> ```\n## 안쪽\n```\n## 바깥\n",
+        );
+        let out_ch = chapter_md(&ch, "ko", &ids(&["f"])).unwrap();
+        assert!(!out_ch.contains("chap-f-안쪽"), "펜스 안 제목에 앵커가 붙음: {out_ch}");
+        assert!(
+            out_ch.contains("## 바깥 {#chap-f-바깥}"),
+            "펜스 뒤 제목 앵커가 사라짐: {out_ch}"
+        );
+
+        let root = std::env::temp_dir().join(format!("klaw878-clfence-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs/guide")).unwrap();
+        fs::write(
+            root.join("docs/guide/CHANGELOG.md"),
+            "# 기록\n\n```\n> ```\n# 코드 안 제목\n```\n\n# 릴리스 A\n",
+        )
+        .unwrap();
+        let cl = changelog_md(&root, "ko", &ids(&[])).unwrap();
+        assert!(
+            cl.contains("# 코드 안 제목\n"),
+            "펜스 안 제목이 변형됨: {cl}"
+        );
+        assert!(cl.contains("## 릴리스 A"), "펜스 뒤 제목이 변형되지 않음: {cl}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quoted_and_list_reference_image_targets_are_blocked() {
+        for md in [
+            "> [img]: file:///etc/passwd\n> ![x][img]\n",
+            "> - [img]: /etc/passwd\n>   ![x][img]\n",
+            "- [img]: //host/x.png\n  ![x][img]\n",
+            "1. [img]: file:///etc/passwd\n   ![x][img]\n",
+        ] {
+            let res = rewrite_links(md, "docs/guide/ko", &ids(&["intro"]), "ko");
+            assert!(res.is_err(), "컨테이너 안 참조 이미지 차단이 우회됨: {md:?}");
+        }
+        assert_eq!(rw("> [intro]: 01-intro.md\n"), "> [intro]: #chap-intro\n");
+        assert_eq!(rw("- [intro]: 01-intro.md\n"), "- [intro]: #chap-intro\n");
+    }
+
+    #[test]
+    fn html_tag_newline_equals_and_unquoted_apostrophe_are_parsed() {
+        for md in [
+            "<img src\n=\n\"/etc/x.png\">",
+            "<img\n  src =\n  \"file:///etc/passwd\">",
+            "<img alt=it's src=\"/etc/x.png\">",
+        ] {
+            let res = rewrite_links(md, "docs/guide/ko", &ids(&["intro"]), "ko");
+            assert!(res.is_err(), "HTML 이미지 절대 경로 차단이 우회됨: {md:?}");
+        }
+        let keep = r#"<img alt=it's src="img/a.png">"#;
+        assert_eq!(rw(keep), keep);
+        let anchor_ml = rw("<a href\n=\n\"01-intro.md\">x</a>");
+        assert!(
+            anchor_ml.contains("#chap-intro"),
+            "줄바꿈 낀 href 가 재작성되지 않음: {anchor_ml}"
+        );
+    }
+
+    #[test]
+    fn multiline_inline_code_comment_marker_does_not_fix_comment_state() {
+        let md = "`예시\n<!-- 주석 아님`\n\n## 절\n\n[소개](01-intro.md)\n";
+        let out = rw(md);
+        assert!(out.contains("[소개](#chap-intro)"), "{out}");
+
+        let ch = chapter("comment", 1, &format!("# 주석\n\n{md}"));
+        let out_ch = chapter_md(&ch, "ko", &ids(&["comment", "intro"])).unwrap();
+        assert!(
+            out_ch.contains("## 절 {#chap-comment-절}"),
+            "다줄 코드 둘째 줄 주석 표지가 제목 앵커를 가림: {out_ch}"
+        );
+        assert!(out_ch.contains("[소개](#chap-intro)"), "{out_ch}");
+
+        let real = rw("<!--\n[소개](01-intro.md)\n-->\n\n[소개](01-intro.md)\n");
+        assert_eq!(
+            real.matches("[소개](#chap-intro)").count(),
+            1,
+            "실제 주석이 링크를 가리지 않음: {real}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_is_alive_checks_current_process() {
+        assert!(pid_is_alive(std::process::id()));
+        assert!(!pid_is_alive(0));
+    }
+
+    #[test]
+    fn dirty_guide_worktree_excludes_custom_out_and_ignored_assets() {
+        let root = std::env::temp_dir().join(format!("klaw878-dirty2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs/guide/ko")).unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(
+            root.join(".gitignore"),
+            "docs/guide/pdf/\ndocs/guide/cache/\n",
+        )
+        .unwrap();
+        fs::write(root.join("docs/guide/ko/01-a.md"), "# a\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+
+        let out_dir = root.join("docs/guide/custom-out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("klaw-guide-ko.md"), "generated\n").unwrap();
+        assert_eq!(
+            guide_worktree_dirty(&root, &out_dir).unwrap(),
+            false,
+            "사용자 지정 --out 산출물을 변경으로 셈"
+        );
+        fs::create_dir_all(root.join("docs/guide/cache")).unwrap();
+        fs::write(root.join("docs/guide/cache/x.bin"), "ignored\n").unwrap();
+        assert_eq!(
+            guide_worktree_dirty(&root, &out_dir).unwrap(),
+            false,
+            "gitignore 자산을 변경으로 셈"
+        );
+        fs::write(root.join("docs/guide/ko/02-b.md"), "# b\n").unwrap();
+        assert_eq!(
+            guide_worktree_dirty(&root, &out_dir).unwrap(),
+            true,
+            "실제 원문 변경을 놓침"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

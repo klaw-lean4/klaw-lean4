@@ -233,8 +233,11 @@ fn is_hex64_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
-    let mut quoted = false;
+/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 깊이.
+/// 펜스는 연 줄의 인용 깊이를 함께 기록해야 최상위 펜스 안의 인용 펜스 닫기 줄이
+/// 최상위 펜스를 조기 종료하지 않는다.
+fn strip_blockquote_prefix_info(mut line: &str) -> (&str, usize) {
+    let mut depth = 0usize;
     loop {
         let lead = line.bytes().take_while(|&b| b == b' ').count();
         if lead > 3 {
@@ -242,13 +245,13 @@ fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
         }
         let rest = &line[lead..];
         if let Some(after) = rest.strip_prefix('>') {
-            quoted = true;
+            depth += 1;
             line = after.strip_prefix(' ').unwrap_or(after);
         } else {
             break;
         }
     }
-    (line, quoted)
+    (line, depth)
 }
 
 fn fence_open_delim(line: &str) -> Option<(char, usize)> {
@@ -289,16 +292,16 @@ fn is_fence_close(line: &str, fch: char, fcnt: usize) -> bool {
 /// 주석 안의 펜스 표시는 펜스를 열지 않는다.
 fn visible_lines(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize, bool)> = None;
+    let mut fence: Option<(char, usize, usize)> = None;
     let mut in_comment = false;
     let mut inline_tick: Option<usize> = None;
     for (i, line) in text.lines().enumerate() {
-        let (bq, quoted) = strip_blockquote_prefix_info(line);
-        if let Some((fch, fcnt, fquoted)) = fence {
-            if fquoted && !quoted {
+        let (bq, depth) = strip_blockquote_prefix_info(line);
+        if let Some((fch, fcnt, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
-                if is_fence_close(bq, fch, fcnt) {
+                if depth == fdepth && is_fence_close(bq, fch, fcnt) {
                     fence = None;
                 }
                 out.push((i, String::new()));
@@ -323,12 +326,13 @@ fn visible_lines(text: &str) -> Vec<(usize, String)> {
                     continue;
                 }
             }
-        } else if inline_tick.is_none() {
-            if let Some((ch, cnt)) = fence_open_delim(bq) {
-                fence = Some((ch, cnt, quoted));
-                out.push((i, String::new()));
-                continue;
-            }
+        } else if let Some((ch, cnt)) = fence_open_delim(bq) {
+            // 펜스는 문단을 끊는 블록 경계다. 앞줄의 짝 없는 백틱이 남아 있어도
+            // 이 줄의 펜스를 열어야 예시 절·빌드 커밋 줄이 본문으로 노출되지 않는다.
+            fence = Some((ch, cnt, depth));
+            inline_tick = None;
+            out.push((i, String::new()));
+            continue;
         }
         let bytes = line.as_bytes();
         let mut cleaned = String::with_capacity(line.len());
@@ -584,19 +588,20 @@ fn section_has_content(body: &str) -> bool {
 fn readme_snapshot(text: &str) -> Result<String, String> {
     let mut starts = Vec::new();
     let mut ends = Vec::new();
-    let mut fence: Option<(char, usize, bool)> = None;
+    let mut fence: Option<(char, usize, usize)> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut offset = 0usize;
+    let mut inline_tick: Option<usize> = None;
     for raw in text.split_inclusive('\n') {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let (bq, quoted) = strip_blockquote_prefix_info(line);
-        if let Some((fch, fcnt, fquoted)) = fence {
-            if fquoted && !quoted {
+        let (bq, depth) = strip_blockquote_prefix_info(line);
+        if let Some((fch, fcnt, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
-                if is_fence_close(bq, fch, fcnt) {
+                if depth == fdepth && is_fence_close(bq, fch, fcnt) {
                     fence = None;
                 }
                 offset += raw.len();
@@ -606,14 +611,21 @@ fn readme_snapshot(text: &str) -> Result<String, String> {
         }
         if in_indented {
             if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
+                if line.trim().is_empty() {
+                    inline_tick = None;
+                }
                 offset += raw.len();
                 prev_blank = line.trim().is_empty();
                 continue;
             }
             in_indented = false;
         }
+        if line.trim().is_empty() {
+            inline_tick = None;
+        }
         if let Some((ch, cnt)) = fence_open_delim(bq) {
-            fence = Some((ch, cnt, quoted));
+            fence = Some((ch, cnt, depth));
+            inline_tick = None;
             offset += raw.len();
             prev_blank = false;
             continue;
@@ -623,12 +635,13 @@ fn readme_snapshot(text: &str) -> Result<String, String> {
             && (line.starts_with("    ") || line.starts_with('\t'))
         {
             in_indented = true;
+            inline_tick = None;
             offset += raw.len();
             prev_blank = false;
             continue;
         }
         prev_blank = line.trim().is_empty();
-        let masked = mask_inline_code_same_len(line);
+        let masked = mask_inline_code_line(line, &mut inline_tick);
         let mut s = 0usize;
         while let Some(p) = masked[s..].find("<!-- AUTO_CORPUS_REPORT_START -->") {
             starts.push(offset + s + p + "<!-- AUTO_CORPUS_REPORT_START -->".len());
@@ -668,11 +681,31 @@ fn readme_snapshot(text: &str) -> Result<String, String> {
     Ok(snaps[0].clone())
 }
 
-fn mask_inline_code_same_len(line: &str) -> String {
+/// 인라인 코드 스팬을 같은 바이트 길이의 공백으로 가린다. 백틱 쌍은 문단 안에서
+/// 다음 줄로 이어질 수 있으므로 `inline_tick` 상태를 줄 사이로 넘긴다.
+fn mask_inline_code_line(line: &str, inline_tick: &mut Option<usize>) -> String {
     let bytes = line.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0usize;
     while i < bytes.len() {
+        if let Some(ticks) = *inline_tick {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                for b in &mut out[start..i] {
+                    *b = b' ';
+                }
+                if i - start == ticks {
+                    *inline_tick = None;
+                }
+            } else {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i] == b'`' {
             let start = i;
             while i < bytes.len() && bytes[i] == b'`' {
@@ -700,6 +733,12 @@ fn mask_inline_code_same_len(line: &str) -> String {
                     *b = b' ';
                 }
                 i = end;
+            } else {
+                for b in &mut out[start..] {
+                    *b = b' ';
+                }
+                *inline_tick = Some(ticks);
+                break;
             }
         } else {
             i += 1;
@@ -2518,5 +2557,49 @@ mod tests_878 {
         let _ = ok;
         let today = today_iso();
         assert_eq!(today, chrono::Utc::now().format("%Y-%m-%d").to_string());
+    }
+
+
+    #[test]
+    fn top_level_fence_is_not_closed_by_quoted_fence_line() {
+        let text = "## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n```\n> ```\n## [0.1.1] - 2026-12-14 · 데이터 2026-12-13\n- 빌드 커밋: `abc`\n```\n\n- 실제 변경\n";
+        let secs = changelog_sections(text);
+        assert_eq!(secs.len(), 1, "펜스 안 절 제목이 노출됨: {secs:?}");
+
+        let inside = "```\n> ```\n<!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-12-14**\n<!-- AUTO_CORPUS_REPORT_END -->\n```\n";
+        assert!(
+            readme_snapshot(inside).is_err(),
+            "펜스 안 보고 블록 표지를 세었음"
+        );
+    }
+
+    #[test]
+    fn fence_opens_after_unmatched_backtick_line() {
+        let text = "`짝 없는 백틱\n```\n## [0.1.1] - 2026-12-14 · 데이터 2026-12-13\n- 빌드 커밋: `abc`\n```\n\n- 실제 변경\n";
+        let vis = visible_lines(text);
+        assert_eq!(vis[1].1, "", "짝 없는 백틱 뒤 펜스가 열리지 않음");
+        assert_eq!(vis[2].1, "");
+        assert_eq!(vis[3].1, "");
+        assert_eq!(vis[6].1, "- 실제 변경");
+
+        let text2 = "## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n`짝\n```\n## [0.1.1] - 2026-12-14 · 데이터 2026-12-13\n```\n";
+        let secs = changelog_sections(text2);
+        assert_eq!(secs.len(), 1, "펜스 안 예시 절이 노출됨: {secs:?}");
+
+        let example_body = "## 예시 `짝\n```\n- 펜스 안 줄\n```\n";
+        assert!(
+            !section_has_content(example_body),
+            "펜스 안 예시가 실제 본문으로 노출됨"
+        );
+    }
+
+    #[test]
+    fn readme_snapshot_ignores_markers_inside_multiline_inline_code() {
+        let text = "`코드 시작\n<!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-12-14**\n<!-- AUTO_CORPUS_REPORT_END -->\n코드 끝`\n\n<!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-12-14**\n<!-- AUTO_CORPUS_REPORT_END -->\n";
+        assert_eq!(
+            readme_snapshot(text).unwrap(),
+            "2026-12-14",
+            "다줄 인라인 코드 안 표지를 보고 블록으로 셈"
+        );
     }
 }

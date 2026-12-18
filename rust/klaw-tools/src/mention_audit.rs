@@ -135,7 +135,7 @@ pub fn strip_non_mentions(body: &str) -> String {
     let mut blank_before = true;
 
     for raw in body.split('\n') {
-        let mut line = raw.strip_suffix('\r').unwrap_or(raw);
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.trim().is_empty() {
             // 문단 경계에서는 인라인 코드 쌍을 이어 붙이지 않는다.
             // 인용 안에서 열린 펜스·미닫힘 주석도 인용과 함께 끝난다.
@@ -153,6 +153,9 @@ pub fn strip_non_mentions(body: &str) -> String {
             continue;
         }
         let (depth, probe) = quote_depth(line);
+        // 이후 처리는 인용 접두를 뗀 내용을 쓰고, 인용 깊이는 depth 에 그대로 남긴다.
+        // 다줄 주석이 닫힌 줄에서 `-->` 앞의 인용 기호를 잘라도 인용 안 멘션을 본문으로 오인하지 않는다.
+        let mut content = probe;
         let mut fence_just_ended = false;
         if let Some((fch, flen, fdepth)) = fence {
             if fdepth > 0 && depth < fdepth {
@@ -170,14 +173,27 @@ pub fn strip_non_mentions(body: &str) -> String {
         // HTML 주석 안에서는 펜스 표시를 펜스로 읽지 않는다.
         if let Some(cdepth) = in_comment {
             if cdepth > 0 && depth < cdepth {
-                // 인용 안에서 열린 미닫힘 주석은 인용 밖 본문을 지우지 않는다.
+                // 인용 안에서 열린 미닫힘 주석은 인용 밖으로 나오면 끝난다.
+                // 이 줄에 닫힘 표지가 있으면 그 뒤는 lazy 연속이 아니라 본문으로 이어 읽는다.
                 in_comment = None;
+                if let Some(p) = content.find("-->") {
+                    content = &content[p + 3..];
+                    quote_lazy = false;
+                    if content.trim().is_empty() {
+                        inline_tick = None;
+                        quote_lazy = false;
+                        code_block = false;
+                        blank_before = true;
+                        kept.push(String::new());
+                        continue;
+                    }
+                }
             } else {
-                match line.find("-->") {
+                match content.find("-->") {
                     Some(p) => {
                         in_comment = None;
-                        line = &line[p + 3..];
-                        if line.trim().is_empty() {
+                        content = &content[p + 3..];
+                        if content.trim().is_empty() {
                             inline_tick = None;
                             quote_lazy = false;
                             code_block = false;
@@ -190,15 +206,14 @@ pub fn strip_non_mentions(body: &str) -> String {
                 }
             }
         }
-        let (depth, probe) = quote_depth(line);
-        if let Some((ch, len)) = fence_open_delim(probe) {
+        if let Some((ch, len)) = fence_open_delim(content) {
             fence = Some((ch, len, depth));
             inline_tick = None;
             blank_before = false;
             continue;
         }
         let cleaned =
-            scrub_comments_and_code_spans(line, &mut in_comment, depth, &mut inline_tick);
+            scrub_comments_and_code_spans(content, &mut in_comment, depth, &mut inline_tick);
         let line = cleaned.as_str();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -208,7 +223,7 @@ pub fn strip_non_mentions(body: &str) -> String {
             kept.push(String::new());
             continue;
         }
-        if quote_depth(line).0 > 0 {
+        if depth > 0 {
             quote_lazy = true;
             blank_before = false;
             inline_tick = None;
@@ -832,6 +847,105 @@ fn signature_body(line: &str) -> (&str, bool) {
     (rest, quoted)
 }
 
+/// 서명 판정용으로 한 줄에서 HTML 주석·인라인 코드 스팬·`<pre>`/`<code>` 내용을 뺀 가시 글을 만든다.
+/// 인라인 코드 스팬과 `<pre>`·`<code>` 블록은 줄을 넘어 이어지므로 상태를 줄 사이로 넘긴다.
+#[derive(Default, Clone, Copy)]
+struct SignatureScan {
+    in_comment: Option<usize>,
+    inline_tick: Option<usize>,
+    pre_depth: usize,
+    code_depth: usize,
+}
+
+fn signature_visible_line(line: &str, depth: usize, st: &mut SignatureScan) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if st.in_comment.is_some() {
+            if let Some(p) = line[i..].find("-->") {
+                st.in_comment = None;
+                i += p + 3;
+                out.push(' ');
+                continue;
+            }
+            break;
+        }
+        if st.pre_depth > 0 || st.code_depth > 0 {
+            if bytes[i] == b'<' {
+                if let Some((end, kind)) = classify_html_tag(line, i) {
+                    match kind {
+                        HtmlTagKind::OpenPre => st.pre_depth += 1,
+                        HtmlTagKind::ClosePre => st.pre_depth = st.pre_depth.saturating_sub(1),
+                        HtmlTagKind::OpenCode => st.code_depth += 1,
+                        HtmlTagKind::CloseCode => st.code_depth = st.code_depth.saturating_sub(1),
+                        HtmlTagKind::Other => {}
+                    }
+                    i = end;
+                    out.push(' ');
+                    continue;
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(ticks) = st.inline_tick {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                if i - start == ticks {
+                    st.inline_tick = None;
+                    out.push(' ');
+                }
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            if let Some(rel) = find_closing_ticks(&bytes[i..], ticks) {
+                i += rel + ticks;
+                out.push(' ');
+            } else {
+                st.inline_tick = Some(ticks);
+                break;
+            }
+            continue;
+        }
+        if line[i..].starts_with("<!--") {
+            st.in_comment = Some(depth);
+            i += 4;
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some((end, kind)) = classify_html_tag(line, i) {
+                match kind {
+                    HtmlTagKind::OpenPre => st.pre_depth += 1,
+                    HtmlTagKind::OpenCode => st.code_depth += 1,
+                    HtmlTagKind::ClosePre | HtmlTagKind::CloseCode | HtmlTagKind::Other => {}
+                }
+                i = end;
+                out.push(' ');
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn is_agent(login: &str, body: &str) -> bool {
     if login.to_ascii_lowercase().ends_with("[bot]") {
         return true;
@@ -853,21 +967,20 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     // 펜스·주석이 열린 인용 깊이까지 기록한다. 인용 안 펜스·주석은 인용이 끝나면
     // 함께 끝나고, 본문 펜스는 인용 줄(`> ``` `)로 닫히지 않는다.
     let mut fence: Option<(char, usize, usize)> = None;
-    let mut in_comment: Option<usize> = None;
-    let mut inline_tick: Option<usize> = None;
+    let mut scan = SignatureScan::default();
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut hidden: Vec<bool> = vec![false; lines.len()];
     for (k, &raw_line) in lines.iter().enumerate() {
         let (depth, probe) = quote_depth(raw_line);
         if probe.trim().is_empty() {
-            inline_tick = None;
+            scan.inline_tick = None;
             if fence.is_some_and(|(_, _, d)| depth < d) {
                 fence = None;
             }
-            if in_comment.is_some_and(|d| depth < d) {
-                in_comment = None;
-            } else if in_comment.is_some() {
+            if scan.in_comment.is_some_and(|d| depth < d) {
+                scan.in_comment = None;
+            } else if scan.in_comment.is_some() {
                 hidden[k] = true;
             }
             if fence.is_none() {
@@ -887,23 +1000,17 @@ pub fn is_agent(login: &str, body: &str) -> bool {
                 continue;
             }
         }
-        if let Some(cdepth) = in_comment {
+        if let Some(cdepth) = scan.in_comment {
             if cdepth > 0 && depth < cdepth {
-                in_comment = None;
+                scan.in_comment = None;
             } else {
                 hidden[k] = true;
                 if let Some(p) = probe.find("-->") {
-                    in_comment = None;
+                    scan.in_comment = None;
                     let rest = &probe[p + 3..];
                     if !rest.trim().is_empty() {
-                        let mut sub_tick = None;
-                        let cleaned = scrub_comments_and_code_spans(
-                            rest,
-                            &mut in_comment,
-                            depth,
-                            &mut sub_tick,
-                        );
-                        if in_comment.is_none() && !cleaned.trim().is_empty() {
+                        let cleaned = signature_visible_line(rest, depth, &mut scan);
+                        if scan.in_comment.is_none() && !cleaned.trim().is_empty() {
                             hidden[k] = false;
                         }
                     }
@@ -923,21 +1030,27 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         if let Some((ch, len)) = fence_open_delim(probe) {
             hidden[k] = true;
             fence = Some((ch, len, depth));
-            inline_tick = None;
+            scan.inline_tick = None;
+            scan.pre_depth = 0;
+            scan.code_depth = 0;
             prev_blank = false;
             continue;
         }
         if prev_blank && (raw_line.starts_with("    ") || raw_line.starts_with('\t')) {
             hidden[k] = true;
             in_indented = true;
-            inline_tick = None;
+            scan.inline_tick = None;
             prev_blank = false;
             continue;
         }
-        let cleaned =
-            scrub_comments_and_code_spans(probe, &mut in_comment, depth, &mut inline_tick);
+        let cleaned = signature_visible_line(probe, depth, &mut scan);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
+        }
+        // ATX 제목은 한 줄 블록이라 인라인 코드 스팬이 다음 줄로 이어지지 않는다.
+        let trimmed = probe.trim_start();
+        if trimmed.starts_with('#') {
+            scan.inline_tick = None;
         }
         prev_blank = false;
     }
@@ -968,6 +1081,10 @@ pub fn audit_posts(posts: &[Post]) -> Value {
         let author_lc = p.author.to_ascii_lowercase();
         for login in extract_mentions(&p.body) {
             if login == author_lc {
+                continue;
+            }
+            // 봇 계정(`dependabot[bot]` 등) 멘션은 사람을 향한 멘션이 아니다.
+            if login.to_ascii_lowercase().ends_with("[bot]") {
                 continue;
             }
             let entry = cnt
@@ -2129,6 +2246,66 @@ mod tests_878 {
         assert!(is_agent(
             "someone",
             "> ```\n> 인용 예시\n\n_Generated by Muse_"
+        ));
+    }
+
+
+    #[test]
+    fn quoted_unclosed_comment_release_keeps_body_mentions_and_quoted_mentions() {
+        // 인용 안 미닫힘 주석이 인용 밖에서 닫히면 그 뒤 본문 멘션을 lazy 연속으로 버리지 않는다.
+        assert_eq!(
+            extract_mentions("> <!-- 미닫힘\n--> @alice\n@bob"),
+            vec!["alice", "bob"]
+        );
+        assert_eq!(extract_mentions("> <!-- 미닫힘\n-->\n@bob"), vec!["bob"]);
+        // 다줄 주석 닫힘 뒤 같은 인용 줄에 있는 멘션은 인용 안이므로 본문으로 세지 않는다.
+        assert!(extract_mentions("> <!--\n> --> @alice\n").is_empty());
+        assert!(extract_mentions(">> <!--\n>> --> @alice\n").is_empty());
+        // 인용 문단의 lazy 연속 줄은 여전히 인용 안이다.
+        assert_eq!(
+            extract_mentions("> 인용 <!-- 미닫힘\n@alice\n\n@bob"),
+            vec!["bob"]
+        );
+    }
+
+    #[test]
+    fn audit_posts_excludes_bot_mention_targets() {
+        let posts = vec![Post {
+            thread: "PR #1".into(),
+            author: "someone".into(),
+            body: "@dependabot[bot] 확인 @alice".into(),
+            kind: "comment".into(),
+            url: "u".into(),
+            agent_ctx: Some(false),
+        }];
+        let v = audit_posts(&posts);
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "봇 멘션이 대상에 남음: {v}");
+        assert_eq!(rows[0]["login"], "alice");
+        assert_eq!(rows[0]["human"], 1);
+    }
+
+    #[test]
+    fn is_agent_hides_signatures_in_html_code_and_multiline_code_spans() {
+        assert!(!is_agent(
+            "someone",
+            "본문\n\n<pre>\n_Generated by Muse_\n</pre>"
+        ));
+        assert!(!is_agent(
+            "someone",
+            "본문\n\n<code>\n_Generated by Muse_\n</code>"
+        ));
+        assert!(!is_agent(
+            "someone",
+            "본문\n\n<pre>_Generated by Muse_</pre>"
+        ));
+        assert!(!is_agent(
+            "someone",
+            "본문\n\n`예시\n_Generated by Muse_\n`"
+        ));
+        assert!(is_agent(
+            "someone",
+            "본문\n\n`예시\n코드 끝`\n\n_Generated by Muse_"
         ));
     }
 }
