@@ -480,7 +480,97 @@ fn rel_ts(ts: Option<i64>) -> Option<String> {
     ts.filter(|&t| eta_valid(t)).map(|t| format!("<t:{t}:R>"))
 }
 
-fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit: usize) -> String {
+/// 큐가 내보낸 이력 기반 예상 소요 초 (#854). 없거나 망가진 값이면 진행도를 지어내지 않는다.
+fn est_dur(v: &JVal) -> Option<f64> {
+    v.get("est_dur")
+        .and_then(JVal::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// 도는 중 작업 하나의 예상 진행 비율(0..=0.99)과 예상 완료 시각. 예상 시간을 넘기면 완료 시각은 `None`.
+fn job_progress(r: &JVal, now: f64) -> Option<(f64, Option<i64>)> {
+    let est = est_dur(r)?;
+    let start = r.get("start").and_then(JVal::as_f64).filter(|t| t.is_finite())?;
+    let elapsed = (now - start).max(0.0);
+    let frac = (elapsed / est).clamp(0.0, 0.99);
+    let finish = start + est;
+    let finish_ts = if finish > now {
+        Some(finish as i64).filter(|&t| eta_valid(t))
+    } else {
+        None
+    };
+    Some((frac, finish_ts))
+}
+
+/// 전체 예상 작업량(도는 중+기다리는 중) 대비 진행 비율과 전체 예상 완료 시각 (#854).
+/// 진행분은 도는 중 작업의 경과(예상 소요로 상한)를 합한 값이다. 새 일이 들어오면 비율은 내려갈 수 있다.
+fn total_progress(snap: &JVal, now: f64) -> Option<(f64, Option<i64>, usize)> {
+    let run = snap.get("running").and_then(JVal::as_arr).unwrap_or(&[]);
+    let wait = snap.get("waiting").and_then(JVal::as_arr).unwrap_or(&[]);
+    let mut total = 0.0;
+    let mut done_work = 0.0;
+    let mut finish = 0.0f64;
+    let mut counted = 0usize;
+    for r in run {
+        let Some(est) = est_dur(r) else { continue };
+        let Some(start) = r.get("start").and_then(JVal::as_f64).filter(|t| t.is_finite()) else {
+            continue;
+        };
+        total += est;
+        done_work += (now - start).clamp(0.0, est);
+        finish = finish.max(start + est);
+        counted += 1;
+    }
+    for t in wait {
+        let Some(est) = est_dur(t) else { continue };
+        let eta = t
+            .get("eta")
+            .and_then(JVal::as_f64)
+            .filter(|e| e.is_finite() && *e > now)
+            .unwrap_or(now);
+        total += est;
+        finish = finish.max(eta + est);
+        counted += 1;
+    }
+    if total <= 0.0 || counted == 0 {
+        return None;
+    }
+    let frac = (done_work / total).clamp(0.0, 0.99);
+    let finish_ts = if finish > now {
+        Some(finish as i64).filter(|&t| eta_valid(t))
+    } else {
+        None
+    };
+    Some((frac, finish_ts, counted))
+}
+
+/// 큐가 내보낸 누적 `cpu_usec` 두 스냅샷 차이로 작업별 사용 코어(`cpu_used`)를 채운다 (#854).
+/// 첫 스냅샷에서는 이전 값이 없어 비워 두고, 다음 폴링(5초 뒤)부터 표시된다.
+fn apply_job_cpu(snap: &mut JVal, cpu: &mut CpuTracker, now: f64) {
+    let mut alive: Vec<u64> = Vec::new();
+    if let Some(JVal::Arr(run)) = snap.as_obj_mut().and_then(|o| o.get_mut("running")) {
+        for r in run.iter_mut() {
+            let Some(pid) = r.get("pid").and_then(JVal::as_u64).filter(|&p| p > 0) else {
+                continue;
+            };
+            alive.push(pid);
+            if r.get("cpu_used").and_then(JVal::as_f64).is_some() {
+                continue;
+            }
+            let Some(usec) = r.get("cpu_usec").and_then(JVal::as_u64) else {
+                continue;
+            };
+            if let Some(used) = cpu.job(pid, usec, now).filter(|u| u.is_finite()) {
+                if let Some(obj) = r.as_obj_mut() {
+                    obj.insert("cpu_used".to_string(), JVal::Num(used));
+                }
+            }
+        }
+    }
+    cpu.forget(&alive);
+}
+
+fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit: usize, now: f64) -> String {
     let run = snap.get("running").and_then(JVal::as_arr).unwrap_or(&[]);
     let m = snap.get("mem");
     let used = m.and_then(|x| x.get("used")).and_then(JVal::as_f64).unwrap_or(0.0);
@@ -544,6 +634,21 @@ fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit
     if let Some(psi) = snap.get("psi").filter(|v| v.as_obj().map(|o| !o.is_empty()).unwrap_or(false)) {
         lines.push(format!("-# {}", psi_badge(psi, m)));
     }
+    if let Some((frac, finish_ts, counted)) = total_progress(snap, now) {
+        let eta_desc = match finish_ts {
+            Some(t) => format!("예상 완료 <t:{t}:T> (<t:{t}:R>)"),
+            None => "예상 시간 초과".to_string(),
+        };
+        lines.push(String::new());
+        lines.push(format!(
+            "**전체 진행** {} **{:.0}%** · {eta_desc}",
+            bar(frac, 1.0, 20),
+            frac * 100.0
+        ));
+        lines.push(format!(
+            "-# 남은 일 {counted}개의 이력 기반 예상 소요 기준입니다. 새 일이 들어오면 비율이 내려갈 수 있습니다"
+        ));
+    }
     let outsider = snap.get("outsider").and_then(JVal::as_str).unwrap_or("");
     let n_run = run.len() + usize::from(!outsider.is_empty());
     lines.push(format!("**도는 중 {n_run}**"));
@@ -564,7 +669,7 @@ fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit
         let rcpu = r.get("res_cpu").and_then(JVal::as_f64).unwrap_or(0.0);
         let cused = r.get("cpu_used").and_then(JVal::as_f64);
         let cused_str = cused.map(|v| fixed(v, 1)).unwrap_or_else(|| "–".to_string());
-        lines.push(format!(
+        let mut entry = format!(
             "{icon} {} · {start_desc}\n{} 메모리 {} / {} GB\n{} CPU {cused_str} / {} 코어",
             escape_text(name, repo, max_chars),
             bar(rused, rmem, 12),
@@ -572,7 +677,19 @@ fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit
             gb(rmem),
             bar(cused.unwrap_or(0.0), rcpu, 12),
             fixed(rcpu, 1)
-        ));
+        );
+        if let Some((frac, finish_ts)) = job_progress(r, now) {
+            let eta_desc = match finish_ts {
+                Some(t) => format!("예상 완료 <t:{t}:R>"),
+                None => "예상 시간 초과".to_string(),
+            };
+            entry.push_str(&format!(
+                "\n{} 진행 {:.0}% · {eta_desc}",
+                bar(frac, 1.0, 12),
+                frac * 100.0
+            ));
+        }
+        lines.push(entry);
     }
     if run.len() > shown {
         lines.push(format!("-# 외 도는 중 {}개", run.len() - shown));
@@ -634,8 +751,11 @@ fn wait_part(snap: &JVal, repo: &str, max_chars: usize, now: f64, limit: Option<
         } else {
             format!("{} GB · {}코어", gb(mem), fixed(cpu, 1))
         };
+        let dur_str = est_dur(t)
+            .map(|d| format!(" · 예상 소요 {}", span(d)))
+            .unwrap_or_default();
         lines.push(format!(
-            "`{i:>2}` {} · p{prio} · {mem_str} · {eta_str}",
+            "`{i:>2}` {} · p{prio} · {mem_str} · {eta_str}{dur_str}",
             escape_text(name, repo, max_chars)
         ));
     }
@@ -1353,7 +1473,7 @@ pub fn render_view_full(
         let mut out = vec![(
             title.clone(),
             color,
-            head_part(snap, lim.link, trend, lim.name_size, lim.run_limit),
+            head_part(snap, lim.link, trend, lim.name_size, lim.run_limit, now),
         )];
         if let Some(log_desc) = logs_part(snap, lim.link, lim.name_size, lim.log_lines, lim.log_width) {
             out.push(("📜 실행 중 빌드 로그".to_string(), color, log_desc));
@@ -1491,6 +1611,7 @@ fn snapshot(cpu: &mut CpuTracker) -> Option<JVal> {
         eprintln!("klaw-queue-board: 스냅샷 형식이 깨짐: {e}");
         return None;
     }
+    apply_job_cpu(&mut data, cpu, now_unix());
     let cores = cpu.usage(CpuTracker::read_proc_stat());
     if let Some(obj) = data.as_obj_mut() {
         obj.insert(
@@ -2027,6 +2148,61 @@ mod tests {
             escape_text("@everyone **x** <@1> [a](b)", "", 80),
             r"\@everyone \*\*x\*\* \<\@1\> \[a\]\(b\)"
         );
+    }
+
+    #[test]
+    fn test_progress_bars_and_job_cpu() {
+        // 도는 중 1개(예상 1000초 중 500초 경과) + 기다리는 중 1개(예상 1000초, 500초 뒤 시작)
+        let now = 1_700_000_500.0;
+        let mut snap = parse_json(&format!(
+            r#"{{
+                "outsider": null, "paused": "", "done": [],
+                "budget": {}, "cap_cpu": 12, "cores": [0.5], "core_ids": [0],
+                "mem": {{"total": {}, "used": {}, "swap": 0, "swap_used": 0}},
+                "running": [{{"id": "r", "pid": 42, "name": "check.sh #12", "start": 1700000000,
+                              "res_mem": {}, "res_cpu": 2, "used": {}, "cpu_usec": 10000000, "est_dur": 1000}}],
+                "waiting": [{{"id": "a", "name": "다음", "prio": 5, "eta": 1700001000,
+                              "mem": {}, "cpu": 2.0, "alone": false, "est_dur": 1000}}]
+            }}"#,
+            36.0 * G, 46.0 * G, 23.0 * G, 8.0 * G, 4.0 * G, 7.0 * G
+        ))
+        .unwrap();
+
+        // 첫 스냅샷은 이전 누적값이 없어 cpu_used 를 채우지 않고, 두 번째부터 코어 수를 구한다 (#854).
+        let mut cpu = CpuTracker::new();
+        apply_job_cpu(&mut snap, &mut cpu, now);
+        assert!(snap.get("running").unwrap().as_arr().unwrap()[0]
+            .get("cpu_used")
+            .is_none());
+        if let Some(JVal::Arr(run)) = snap.as_obj_mut().and_then(|o| o.get_mut("running")) {
+            run[0]
+                .as_obj_mut()
+                .unwrap()
+                .insert("cpu_usec".to_string(), JVal::Num(20_000_000.0));
+        }
+        apply_job_cpu(&mut snap, &mut cpu, now + 5.0);
+        let used = snap.get("running").unwrap().as_arr().unwrap()[0]
+            .get("cpu_used")
+            .unwrap()
+            .as_f64()
+            .unwrap();
+        assert!((used - 2.0).abs() < 1e-6, "10 CPU초 / 5초 = 2코어, got {used}");
+
+        let v = render_view(&snap, "", now, &[]);
+        let body: String = v.iter().map(|(_, _, d)| d.as_str()).collect::<Vec<_>>().join("\n");
+        // 전체: 진행분 500 / 전체 예상 2000 = 25%, 완료는 대기 작업 끝(1700002000)
+        assert!(body.contains("**전체 진행**"), "{body}");
+        assert!(body.contains("**25%**"), "{body}");
+        assert!(body.contains("예상 완료 <t:1700002000:T>"), "{body}");
+        // 작업별: 500/1000 = 50%, 완료 1700001000
+        assert!(body.contains("진행 50% · 예상 완료 <t:1700001000:R>"), "{body}");
+        assert!(body.contains("CPU 2.0 / 2.0 코어"), "{body}");
+        assert!(body.contains("예상 소요 16분 40초"), "{body}");
+
+        // 예상 시간을 넘긴 작업은 완료 시각을 지어내지 않는다.
+        let v = render_view(&snap, "", 1_700_005_000.0, &[]);
+        let body: String = v.iter().map(|(_, _, d)| d.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(body.contains("진행 99% · 예상 시간 초과"), "{body}");
     }
 
     #[test]

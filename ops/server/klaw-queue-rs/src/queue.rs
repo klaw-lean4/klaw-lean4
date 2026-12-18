@@ -964,6 +964,13 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                 let slack = res_mem.saturating_sub(used.saturating_add(512 * 1024 * 1024));
                 reclaimable_mem = reclaimable_mem.saturating_add(slack);
                 let frozen = cg.as_ref().map(|u| u.frozen).unwrap_or(false);
+                // 현황판이 두 스냅샷 차이로 작업별 사용 코어를 구할 수 있게 cgroup 누적 CPU 시간을 내보낸다 (#854).
+                let cpu_usec = cg
+                    .as_ref()
+                    .map(|u| Value::Int((u.cpu_sec * 1e6) as i64))
+                    .unwrap_or(Value::Null);
+                // 이력 기반 예상 소요 초. 현황판 진행 바·예상 완료 시각의 기준이다 (#854).
+                let (est_dur, _, _) = q.ask(r, &hist);
                 let id_str = r.get("id").and_then(|x| x.as_str()).unwrap_or("");
                 let log_tail = load_running_log_tail(q, id_str, r, DEFAULT_TAIL_LINES);
                 obj(vec![
@@ -980,6 +987,8 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("claim", r.get("claim").cloned().unwrap_or(Value::Null)),
                     ("min_mem", r.get("min_mem").cloned().unwrap_or(Value::Null)),
                     ("frozen", Value::Bool(frozen)),
+                    ("cpu_usec", cpu_usec),
+                    ("est_dur", Value::Num(est_dur)),
                     ("log", r.get("log").cloned().unwrap_or(Value::Null)),
                     (
                         "log_tail",
@@ -995,10 +1004,10 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                 let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
                 let alone = t.get("old").and_then(|x| x.as_bool()).unwrap_or(false)
                     || t.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false);
+                let (est_dur, em, ec) = q.ask(t, &hist);
                 let (m, c) = if alone {
                     (q.cap_mem, q.cap_cpu)
                 } else {
-                    let (_, em, ec) = q.ask(t, &hist);
                     (em.min(q.cap_mem), ec.min(q.cap_cpu))
                 };
                 let eta = starts
@@ -1017,6 +1026,7 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("cpu", Value::Num(c)),
                     ("alone", Value::Bool(alone)),
                     ("eta", eta),
+                    ("est_dur", Value::Num(est_dur)),
                 ])
             })
             .collect();
