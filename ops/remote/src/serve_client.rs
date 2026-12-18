@@ -59,6 +59,7 @@ impl Default for WorkerConnectConfig {
             allowed_job_kinds: vec![
                 "gpu_norm_sat_batch".to_string(),
                 "gpu_cyk_batch".to_string(),
+                "gpu_earley_batch".to_string(),
             ],
             active_leases: 0,
             completed_jobs: 0,
@@ -606,6 +607,7 @@ pub fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[derive(Debug)]
 pub struct JobExecution {
     pub summary: String,
     pub result_b64: String,
@@ -703,8 +705,39 @@ pub fn execute_job(job: &serde_json::Value) -> Result<JobExecution, String> {
                 backend,
             })
         }
-        "gpu_earley_batch" => Err(
-            "gpu_earley_batch는 문법이 와이어 요청에 없어 워커 실행 미연결 (#894)".into()),
+        "gpu_earley_batch" => {
+            let decoded = klaw_gpu::decode_earley_job_payload(&payload)
+                .map_err(|e| format!("gpu_earley_batch 페이로드 디코딩 실패: {e}"))?;
+            let (resp, backends) = klaw_gpu::earley_parse_wire_req_with_backends(
+                &decoded.grammar,
+                &decoded.request,
+            )
+            .map_err(|e| format!("gpu_earley_batch 실행 실패: {e}"))?;
+            let total = backends.len();
+            let gpu_count = backends
+                .iter()
+                .filter(|b| **b == klaw_gpu::EarleyBackend::Gpu)
+                .count();
+            let fast_count = backends
+                .iter()
+                .filter(|b| **b == klaw_gpu::EarleyBackend::CpuFastPath)
+                .count();
+            let backend = if gpu_count == total && total > 0 {
+                "gpu".to_string()
+            } else if gpu_count == 0 && fast_count == total && total > 0 {
+                "cpu-fastpath".to_string()
+            } else if gpu_count == 0 {
+                "cpu-fallback".to_string()
+            } else {
+                format!("gpu({gpu_count}/{total})")
+            };
+            let body = resp.encode();
+            Ok(JobExecution {
+                summary: format!("earley {} sentences via {backend}", resp.items.len()),
+                result_b64: b64_encode(&body),
+                backend,
+            })
+        }
         other => Err(format!("지원하지 않는 작업 종류: {other}")),
     }
 }
@@ -1274,6 +1307,145 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert!(execute_job(&job).is_err());
     }
 
+    /// S -> A, A -> T A | T 인 작은 문법. 기호 0=S, 1=A(비단말), 2=T(단말).
+    fn test_earley_grammar() -> klaw_gpu::Grammar {
+        let rules = vec![
+            klaw_gpu::Rule { lhs: 0, rhs: vec![1], req: 0 },
+            klaw_gpu::Rule { lhs: 1, rhs: vec![2, 1], req: 1 << 2 },
+            klaw_gpu::Rule { lhs: 1, rhs: vec![2], req: 1 << 2 },
+        ];
+        klaw_gpu::Grammar::new(3, 0b011, 0, rules, None, None, klaw_gpu::Limits::default())
+            .expect("테스트 문법")
+    }
+
+    fn test_earley_req(g: &klaw_gpu::Grammar) -> klaw_gpu::BatchEarleyReq {
+        klaw_gpu::BatchEarleyReq {
+            bucket_max_len: 16,
+            start_sym: 0,
+            grammar_sha256: klaw_gpu::grammar_sha256(g),
+            // 6어절(길이 버킷 B16, 성공) + 3어절(CPU 패스트패스, 마지막 기호가 비단말이라 실패)
+            sentences: vec![vec![1 << 2; 6], vec![1 << 2, 1 << 2, 1 << 0]],
+        }
+    }
+
+    fn earley_keb2_job(
+        g: &klaw_gpu::Grammar,
+        req: &klaw_gpu::BatchEarleyReq,
+    ) -> serde_json::Value {
+        let payload = klaw_gpu::EarleyJobPayload {
+            grammar: g.clone(),
+            request: req.clone(),
+        }
+        .encode()
+        .expect("KEB2 encode");
+        serde_json::json!({
+            "kind": "gpu_earley_batch",
+            "payload_b64": b64_encode(&payload),
+        })
+    }
+
+    #[test]
+    fn default_allowed_job_kinds_include_gpu_earley_batch() {
+        let cfg = WorkerConnectConfig::default();
+        for kind in ["gpu_norm_sat_batch", "gpu_cyk_batch", "gpu_earley_batch"] {
+            assert!(
+                cfg.allowed_job_kinds.iter().any(|k| k == kind),
+                "기본 허용 종류에 {kind}가 없음: {:?}",
+                cfg.allowed_job_kinds
+            );
+        }
+    }
+
+    #[test]
+    fn execute_job_earley_runs_keb2_payload_and_matches_cpu() {
+        let g = test_earley_grammar();
+        let req = test_earley_req(&g);
+        let exec = execute_job(&earley_keb2_job(&g, &req)).expect("earley 실행");
+        assert!(exec.summary.contains("earley 2 sentences"), "{}", exec.summary);
+        assert!(matches!(
+            exec.backend.as_str(),
+            "gpu" | "cpu-fastpath" | "cpu-fallback"
+        ) || exec.backend.starts_with("gpu("));
+
+        let body = b64_decode(&exec.result_b64).expect("result b64");
+        assert_eq!(&body[0..4], b"KER1");
+        let resp = klaw_gpu::BatchEarleyResp::decode(&body).expect("KER1 decode");
+        assert_eq!(resp.items.len(), 2);
+        assert!(resp.items[0].parsed);
+        assert!(!resp.items[1].parsed);
+
+        // 같은 격자를 직접 실행한 결과와 parsed/best_prefix/DAG가 일치해야 한다.
+        // 실제 문법(TABLES)에 대한 ksem-earley CPU 참조 대조는 klaw-gpu tests/parity.rs에서 한다.
+        let lattices: Vec<Vec<Vec<usize>>> = req
+            .sentences
+            .iter()
+            .map(|masks| {
+                masks
+                    .iter()
+                    .map(|m| {
+                        let mut v = Vec::new();
+                        let mut cur = *m;
+                        while cur != 0 {
+                            v.push(cur.trailing_zeros() as usize);
+                            cur &= cur - 1;
+                        }
+                        v
+                    })
+                    .collect()
+            })
+            .collect();
+        let cpu = klaw_gpu::earley_parse_batch(&g, &lattices, req.start_sym as usize, true)
+            .expect("CPU 패리티");
+        for (got, want) in resp.items.iter().zip(cpu.iter()) {
+            assert_eq!(got.parsed, want.parsed);
+            assert_eq!(got.best_prefix as usize, want.best_prefix);
+            assert_eq!(got.dag, want.dag);
+        }
+    }
+
+    #[test]
+    fn execute_job_earley_rejects_legacy_keb1_without_grammar() {
+        let g = test_earley_grammar();
+        let req = test_earley_req(&g);
+        let legacy = req.encode().expect("KEB1 encode");
+        let job = serde_json::json!({
+            "kind": "gpu_earley_batch",
+            "payload_b64": b64_encode(&legacy),
+        });
+        let err = execute_job(&job).expect_err("문법 없는 KEB1은 실패해야 함");
+        assert!(err.contains("KEB1"), "err={err}");
+        assert!(err.contains("문법 본문이 없음"), "err={err}");
+    }
+
+    #[test]
+    fn execute_job_earley_rejects_grammar_hash_mismatch() {
+        let g = test_earley_grammar();
+        let mut req = test_earley_req(&g);
+        req.grammar_sha256[0] ^= 0xff;
+        let err = execute_job(&earley_keb2_job(&g, &req)).expect_err("해시 불일치는 실패해야 함");
+        assert!(err.contains("해시 불일치"), "err={err}");
+    }
+
+    #[test]
+    fn execute_job_earley_rejects_tampered_keb2() {
+        let g = test_earley_grammar();
+        let req = test_earley_req(&g);
+        let mut payload = klaw_gpu::EarleyJobPayload {
+            grammar: g.clone(),
+            request: req,
+        }
+        .encode()
+        .unwrap();
+        let last = payload.len() - 1;
+        payload[last] ^= 0x01;
+        let job = serde_json::json!({
+            "kind": "gpu_earley_batch",
+            "payload_b64": b64_encode(&payload),
+        });
+        let err = execute_job(&job).expect_err("변조된 KEB2는 실패해야 함");
+        assert!(err.contains("체크섬") || err.contains("ChecksumMismatch"), "err={err}");
+    }
+
     #[test]
     fn claim_payload_carries_vram_known() {
         let cfg = WorkerConnectConfig {
@@ -1447,6 +1619,126 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert_eq!(c2["result"]["ok"], true);
         assert_eq!(cfg.completed_jobs, 1);
 
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn worker_cycle_executes_gpu_earley_batch_keb2_job_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().unwrap().port();
+        let g = test_earley_grammar();
+        let req = test_earley_req(&g);
+        let payload = klaw_gpu::EarleyJobPayload {
+            grammar: g.clone(),
+            request: req,
+        }
+        .encode()
+        .expect("KEB2 encode");
+        let payload_b64 = b64_encode(&payload);
+
+        let handle = std::thread::spawn(move || {
+            for expected_path in [
+                "/v1/workers/heartbeat",
+                "/v1/workers/jobs/claim",
+                "/v1/workers/jobs/job-899/result",
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let (hdr_end, content_len) = loop {
+                    let n = stream.read(&mut tmp).expect("read");
+                    assert!(n > 0, "unexpected EOF before headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        let len = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        break (pos, len);
+                    }
+                };
+                while buf.len() < hdr_end + 4 + content_len {
+                    let n = stream.read(&mut tmp).expect("read body");
+                    assert!(n > 0, "unexpected EOF in body");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                assert!(
+                    req_str.starts_with(&format!("POST {expected_path} HTTP/1.1")),
+                    "expected {expected_path}, got: {req_str}"
+                );
+                let body_bytes = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+                let parsed: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+
+                let resp_body = match expected_path {
+                    "/v1/workers/heartbeat" => {
+                        r#"{"ok":true,"node":{"worker":"earley-worker","online":true}}"#.to_string()
+                    }
+                    "/v1/workers/jobs/claim" => {
+                        assert_eq!(parsed["worker_id"], "earley-worker");
+                        assert!(
+                            parsed["allowed_job_kinds"]
+                                .as_array()
+                                .is_some_and(|ks| ks.iter().any(|k| k == "gpu_earley_batch")),
+                            "기본 허용 종류로 gpu_earley_batch를 요청해야 함: {parsed}"
+                        );
+                        format!(
+                            "{{\"ok\":true,\"job\":{{\"job_id\":\"job-899\",\"kind\":\"gpu_earley_batch\",\"batch_kind\":\"gpu_earley_batch\",\"shard_id\":\"law_p01\",\"status\":\"running\",\"payload_b64\":\"{payload_b64}\"}}}}"
+                        )
+                    }
+                    "/v1/workers/jobs/job-899/result" => {
+                        assert_eq!(parsed["worker_id"], "earley-worker");
+                        assert_eq!(parsed["status"], "completed");
+                        assert!(parsed["summary"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("earley 2 sentences")));
+                        assert!(parsed["backend"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty()));
+                        let body = b64_decode(parsed["result_b64"].as_str().expect("result_b64"))
+                            .expect("result b64");
+                        assert_eq!(&body[0..4], b"KER1");
+                        let resp = klaw_gpu::BatchEarleyResp::decode(&body).expect("KER1 decode");
+                        assert_eq!(resp.items.len(), 2);
+                        assert!(resp.items[0].parsed);
+                        r#"{"ok":true,"job":{"job_id":"job-899","status":"completed"}}"#.to_string()
+                    }
+                    _ => unreachable!(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut cfg = WorkerConnectConfig {
+            server_url: format!("http://127.0.0.1:{port}"),
+            worker_id: "earley-worker".to_string(),
+            gpu_enabled: true,
+            gpu_backend: Some("vulkan".to_string()),
+            gpu_busy: Some(false),
+            vram_free_mb: Some(4096),
+            cpu_pct: Some(5.0),
+            free_disk_gb: Some(100.0),
+            claim_jobs: true,
+            ..Default::default()
+        };
+        let mut gate = build_idle_vram_gate(&cfg);
+        let out = run_worker_cycle(&mut cfg, &mut gate, 100.0).expect("earley worker cycle");
+        assert_eq!(out["claimed_job"]["job_id"], "job-899");
+        assert_eq!(out["result"]["ok"], true);
+        assert_eq!(cfg.completed_jobs, 1);
         handle.join().unwrap();
     }
 }
