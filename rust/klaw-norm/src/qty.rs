@@ -50,23 +50,24 @@ pub fn rx() -> &'static Rx {
 /// `\([^()]*\)` 를 변화 없을 때까지 " " 로 바꾸는 것과 같은 결과를 한 번의 선형 훑기로 낸다 (#910).
 /// 가장 바깥의 짝지어진 괄호 덩어리(안에 든 것은 통째로)가 바뀌고, 짝이 없는 괄호는 남는다.
 fn strip_nested_parens(text: &str) -> String {
-    use std::collections::HashSet;
     let mut stack: Vec<usize> = Vec::new();
     let mut pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
-    let mut matched: HashSet<usize> = HashSet::new();
+    // 짝지어진 열림 위치 표시. 해시 집합 대신 위치 배열을 써서 괄호가
+    // 몰린 입력에서도 해싱 비용과 항목당 메모리 없이 선형으로 끝난다 (#910).
+    let mut matched = vec![false; text.len()];
     for (i, b) in text.bytes().enumerate() {
         if b == b'(' {
             stack.push(i);
         } else if b == b')' {
             if let Some(open) = stack.pop() {
                 pairs.push((open, i + 1, stack.last().copied()));
-                matched.insert(open);
+                matched[open] = true;
             }
         }
     }
     let mut spans: Vec<(usize, usize)> = pairs
         .into_iter()
-        .filter(|(_, _, parent)| parent.map_or(true, |p| !matched.contains(&p)))
+        .filter(|(_, _, parent)| parent.map_or(true, |p| !matched[p]))
         .map(|(a, b, _)| (a, b))
         .collect();
     if spans.is_empty() {

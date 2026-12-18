@@ -56,10 +56,21 @@ fn unclosed_style_repeats_do_not_rescan_quadratically_and_closed_ones_are_remove
     assert!(t.elapsed() < Duration::from_secs(1), "style pairs too slow: {:?}", t.elapsed());
 
     // 닫힘이 앞에 몰리고 미닫힘 열림이 뒤에 이어져도 이차가 되지 않는다.
+    // 절대 상한만으로는 선형 회귀를 놓치므로 절반 크기와의 비율도 본다:
+    // 선형이면 약 2배, 이차로 되돌아가면 약 4배가 된다.
+    let orphan_half = format!("{}{}", "</style>".repeat(15_000), "<style>".repeat(15_000));
+    let t = Instant::now();
+    let _ = clean(&orphan_half, false);
+    let half_elapsed = t.elapsed();
     let orphan = format!("{}{}", "</style>".repeat(30_000), "<style>".repeat(30_000));
     let t = Instant::now();
     let _ = clean(&orphan, false);
-    assert!(t.elapsed() < Duration::from_secs(5), "orphan tags too slow: {:?}", t.elapsed());
+    let orphan_elapsed = t.elapsed();
+    assert!(orphan_elapsed < Duration::from_secs(5), "orphan tags too slow: {orphan_elapsed:?}");
+    assert!(
+        orphan_elapsed < half_elapsed * 3 + Duration::from_millis(500),
+        "orphan tags scale superlinearly: half {half_elapsed:?}, full {orphan_elapsed:?}"
+    );
 }
 
 #[test]
