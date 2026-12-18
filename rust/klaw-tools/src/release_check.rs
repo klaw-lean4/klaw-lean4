@@ -233,44 +233,96 @@ fn is_hex64_lower(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn fence_delim(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
-    let ch = trimmed.chars().next()?;
+fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
+    let mut quoted = false;
+    loop {
+        let lead = line.bytes().take_while(|&b| b == b' ').count();
+        if lead > 3 {
+            break;
+        }
+        let rest = &line[lead..];
+        if let Some(after) = rest.strip_prefix('>') {
+            quoted = true;
+            line = after.strip_prefix(' ').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    (line, quoted)
+}
+
+fn fence_open_delim(line: &str) -> Option<(char, usize)> {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let rest = &line[leading..];
+    let ch = rest.chars().next()?;
     if ch != '`' && ch != '~' {
         return None;
     }
-    let count = trimmed.chars().take_while(|&c| c == ch).count();
-    if count >= 3 {
-        Some((ch, count))
-    } else {
-        None
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
     }
+    if ch == '`' && rest[count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_close(line: &str, fch: char, fcnt: usize) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &line[leading..];
+    let count = rest.chars().take_while(|&c| c == fch).count();
+    count >= fcnt
+        && rest[count..]
+            .trim_matches(|c| c == ' ' || c == '\t' || c == '\r')
+            .is_empty()
 }
 
 /// 줄마다 원래 인덱스와 "펜스 코드 블록·HTML 주석 밖에서 보이는 글"을 돌려준다.
-/// 보이지 않는 줄은 빈 문자열이다. 인라인 코드 안의 `<!--` 는 주석을 시작하지 않는다.
+/// 보이지 않는 줄은 빈 문자열이다. 인라인 코드 안의 `<!--` 는 주석을 시작하지 않고,
+/// 주석 안의 펜스 표시는 펜스를 열지 않는다.
 fn visible_lines(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize, bool)> = None;
     let mut in_comment = false;
     for (i, line) in text.lines().enumerate() {
-        if let Some((fch, fcnt)) = fence {
-            if let Some((ch, cnt)) = fence_delim(line) {
-                if ch == fch && cnt >= fcnt && line.trim().chars().all(|c| c == ch) {
+        let (bq, quoted) = strip_blockquote_prefix_info(line);
+        if let Some((fch, fcnt, fquoted)) = fence {
+            if fquoted && !quoted {
+                fence = None;
+            } else {
+                if is_fence_close(bq, fch, fcnt) {
                     fence = None;
                 }
+                out.push((i, String::new()));
+                continue;
             }
-            out.push((i, String::new()));
-            continue;
         }
-        if let Some(d) = fence_delim(line) {
-            fence = Some(d);
+        let mut j = 0usize;
+        if in_comment {
+            match line.find("-->") {
+                Some(p) => {
+                    in_comment = false;
+                    j = p + 3;
+                }
+                None => {
+                    out.push((i, String::new()));
+                    continue;
+                }
+            }
+        } else if let Some((ch, cnt)) = fence_open_delim(bq) {
+            fence = Some((ch, cnt, quoted));
             out.push((i, String::new()));
             continue;
         }
         let bytes = line.as_bytes();
         let mut cleaned = String::with_capacity(line.len());
-        let mut j = 0usize;
         while j < bytes.len() {
             if in_comment {
                 match line[j..].find("-->") {
@@ -410,7 +462,12 @@ fn changelog_sections(text: &str) -> Vec<Section> {
             .to_string();
         let body_visible = visible_text(&body);
         let mut builds = Vec::new();
+        let mut raw_build_lines = 0usize;
         for ln in body_visible.lines() {
+            let trimmed = ln.trim_start();
+            if trimmed.starts_with("- 빌드 커밋:") {
+                raw_build_lines += 1;
+            }
             if let Some(c) = build_re.captures(ln) {
                 builds.push(c[1].to_string());
             }
@@ -422,7 +479,7 @@ fn changelog_sections(text: &str) -> Vec<Section> {
             line: *line,
             body,
             build: builds.first().cloned(),
-            build_lines: builds.len(),
+            build_lines: raw_build_lines.max(builds.len()),
         });
     }
     out
@@ -817,10 +874,15 @@ fn run_check_impl(
     let snap_rel = format!("data/snapshots/{data_date}.json");
     match show_file(root, rev, &snap_rel)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok().map(|v| (t, v)))
     {
-        Some(v) if v.is_object() && is_valid_iso_date(data_date) => {
-            let errs = manifest_errors(&v, data_date);
+        Some((raw_snap, v)) if v.is_object() && is_valid_iso_date(data_date) => {
+            let mut errs = Vec::new();
+            if let Some(dup) = crate::guide_check::duplicate_json_key(&raw_snap) {
+                errs.push(format!("같은 키 '{dup}' 가 둘 이상 있음"));
+            } else {
+                errs.extend(manifest_errors(&v, data_date));
+            }
             res.push((
                 errs.is_empty(),
                 if errs.is_empty() {
@@ -988,6 +1050,26 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
     let Some(unrel) = find_section(&secs, "Unreleased") else {
         return Err("CHANGELOG 에 [Unreleased] 절이 없음".into());
     };
+    if secs.first().map(|s| s.ver.as_str()) != Some("Unreleased") {
+        return Err("CHANGELOG 첫 절이 [Unreleased] 가 아님: 릴리스 절을 만들지 않음".into());
+    }
+    let existing_releases: Vec<(Semver, &str)> = secs
+        .iter()
+        .filter(|s| s.ver != "Unreleased")
+        .filter_map(|s| parse_version(&s.ver).ok().map(|v| (v, s.ver.as_str())))
+        .collect();
+    if !existing_releases.windows(2).all(|w| w[0].0 > w[1].0) {
+        return Err(
+            "CHANGELOG 기존 릴리스 절 순서가 최신부터가 아님: 릴리스 절을 만들지 않음".into(),
+        );
+    }
+    if let Some((top_sec, top_str)) = existing_releases.first() {
+        if new_ver <= *top_sec {
+            return Err(format!(
+                "VERSION {ver} 이 CHANGELOG 의 기존 첫 릴리스 절 [{top_str}] 보다 크지 않음"
+            ));
+        }
+    }
     if unrel.body.trim().is_empty() {
         return Err("[Unreleased] 절이 비어 있음: 빈 릴리스는 만들지 않음".into());
     }
@@ -1019,6 +1101,11 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
         .map_err(|e| format!("스냅샷 목록 {snap_path} JSON 구문 오류: {e}"))?;
     if !snap_val.is_object() {
         return Err(format!("스냅샷 목록 {snap_path} 최상위가 객체가 아님"));
+    }
+    if let Some(dup) = crate::guide_check::duplicate_json_key(&snap_raw) {
+        return Err(format!(
+            "스냅샷 목록 {snap_path} 에 같은 키 '{dup}' 가 둘 이상 있음"
+        ));
     }
     let snap_errs = manifest_errors(&snap_val, data);
     if !snap_errs.is_empty() {
@@ -2177,6 +2264,18 @@ mod tests_878 {
         assert_eq!(secs.len(), 2, "인라인 코드 안 <!-- 가 절을 가림: {secs:?}");
         assert_eq!(duplicate_versions(&secs), vec!["0.1.1"]);
 
+        // 한 줄짜리 3백틱 인라인 코드나 HTML 주석 안 펜스 표시가 뒤의 중복 절을 가리면 안 된다.
+        let inline_triple = "## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n```예시``` 본문\n\n## [0.1.1] - 2026-12-14 · 데이터 2026-12-13\n";
+        assert_eq!(
+            duplicate_versions(&changelog_sections(inline_triple)),
+            vec!["0.1.1"]
+        );
+        let comment_fence = "## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n<!--\n```\n-->\n\n## [0.1.1] - 2026-12-14 · 데이터 2026-12-13\n";
+        assert_eq!(
+            duplicate_versions(&changelog_sections(comment_fence)),
+            vec!["0.1.1"]
+        );
+
         // 표 머리글·구분선만 있는 절은 내용이 아니다.
         assert!(!section_has_content("| 항목 | 내용 |\n|---|---|\n"));
         assert!(section_has_content(
@@ -2219,6 +2318,21 @@ mod tests_878 {
         assert!(
             res.iter().any(|(ok, m)| !ok && m.contains("빌드 커밋")),
             "{res:?}"
+        );
+
+        // 유효한 빌드 커밋 줄 뒤에 잘못된 두 번째 `- 빌드 커밋:` 줄이 있어도 거부해야 한다.
+        fs::write(
+            fx2_owned.root.join("CHANGELOG.md"),
+            format!(
+                "# Changelog\n\n## [Unreleased]\n\n- x\n\n## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n- 빌드 커밋: `{short2}`\n- 빌드 커밋: `{short2}` `{head2}`\n- 내용\n"
+            ),
+        )
+        .unwrap();
+        let res2 = run_check_impl(&fx2_owned.root, "HEAD", false, true);
+        assert!(
+            res2.iter()
+                .any(|(ok, m)| !ok && m.contains("빌드 커밋 줄이 하나")),
+            "잘못된 두 번째 빌드 커밋 줄이 무시됨: {res2:?}"
         );
     }
 

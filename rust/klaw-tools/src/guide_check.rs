@@ -201,22 +201,76 @@ pub(crate) fn is_fence_close(line: &str, fch: char, fcnt: usize) -> bool {
     count >= fcnt && rest[count..].trim().is_empty()
 }
 
-/// 코드 펜스(``` / ~~~) 밖의 줄만 돌려준다. 펜스 안의 `# 주석` 은 제목이 아니다.
-fn outside_fence_lines(body: &str) -> Vec<&str> {
+/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 여부.
+fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
+    let mut quoted = false;
+    loop {
+        let lead = line.bytes().take_while(|&b| b == b' ').count();
+        if lead > 3 {
+            break;
+        }
+        let rest = &line[lead..];
+        if let Some(after) = rest.strip_prefix('>') {
+            quoted = true;
+            line = after.strip_prefix(' ').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    (line, quoted)
+}
+
+/// 코드 펜스(``` / ~~~)와 들여쓴 코드 블록 밖의 줄만 돌려준다.
+/// 코드 블록이 있던 자리는 `None` 경계로 남겨 앞뒤 줄이 Setext 제목으로 합쳐지지 않게 한다.
+fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize, bool)> = None;
+    let mut in_indented = false;
+    let mut prev_blank = true;
     for ln in body.lines() {
-        if let Some((c, want)) = fence {
-            if is_fence_close(ln, c, want) {
+        let (bq, quoted) = strip_blockquote_prefix_info(ln);
+        if let Some((c, want, fquoted)) = fence {
+            if fquoted && !quoted {
                 fence = None;
+            } else {
+                if is_fence_close(bq, c, want) {
+                    fence = None;
+                }
+                if out.last() != Some(&None) {
+                    out.push(None);
+                }
+                prev_blank = false;
+                continue;
             }
+        }
+        if in_indented {
+            if ln.trim().is_empty() || ln.starts_with("    ") || ln.starts_with('\t') {
+                if out.last() != Some(&None) {
+                    out.push(None);
+                }
+                prev_blank = ln.trim().is_empty();
+                continue;
+            }
+            in_indented = false;
+        }
+        if let Some((c, n)) = fence_open_delim(bq) {
+            fence = Some((c, n, quoted));
+            if out.last() != Some(&None) {
+                out.push(None);
+            }
+            prev_blank = false;
             continue;
         }
-        if let Some((c, n)) = fence_open_delim(ln) {
-            fence = Some((c, n));
+        if prev_blank && !ln.trim().is_empty() && (ln.starts_with("    ") || ln.starts_with('\t')) {
+            in_indented = true;
+            if out.last() != Some(&None) {
+                out.push(None);
+            }
+            prev_blank = false;
             continue;
         }
-        out.push(ln);
+        prev_blank = ln.trim().is_empty();
+        out.push(Some(ln));
     }
     out
 }
@@ -265,13 +319,46 @@ fn is_setext_underline(line: &str, ch: char) -> bool {
     !t.is_empty() && t.chars().all(|c| c == ch)
 }
 
-/// (본문 첫 내용이 H1 인가, 코드 펜스 밖 H1 목록). ATX `# 제목` 과 Setext `제목\n===` 를 모두 센다.
+fn is_setext_paragraph_line(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let ptrim = rest.trim();
+    if ptrim.is_empty()
+        || atx_h1_text(line).is_some()
+        || is_setext_underline(line, '=')
+        || is_setext_underline(line, '-')
+        || ptrim.starts_with('>')
+        || ptrim.starts_with('#')
+        || ptrim.starts_with("<!--")
+    {
+        return false;
+    }
+    let mut chars = ptrim.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, '-' | '*' | '+') && chars.next().is_some_and(char::is_whitespace) {
+            return false;
+        }
+        if matches!(first, '-' | '*' | '_')
+            && ptrim.chars().filter(|&c| c == first).count() >= 3
+            && ptrim.chars().all(|c| c == first || c == ' ' || c == '\t')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// (본문 첫 내용이 ATX `# 제목` 인가, 코드 블록 밖 H1 목록).
+/// 첫 제목은 `guide-build` 가 장 앵커를 다는 ATX `# 제목` 이어야 하고, 본문 안의 Setext `제목\n===` 도 H1 개수에 센다.
 fn body_h1s(body: &str) -> (bool, Vec<String>) {
-    let lines = outside_fence_lines(body);
+    let lines = outside_code_block_lines(body);
     let mut h1s = Vec::new();
     let mut first_content: Option<usize> = None;
     for i in 0..lines.len() {
-        let ln = lines[i];
+        let Some(ln) = lines[i] else {
+            continue;
+        };
         if ln.trim().is_empty() {
             continue;
         }
@@ -283,25 +370,16 @@ fn body_h1s(body: &str) -> (bool, Vec<String>) {
             continue;
         }
         if is_setext_underline(ln, '=') && i > 0 {
-            let prev = lines[i - 1];
-            let ptrim = prev.trim();
-            if !ptrim.is_empty()
-                && atx_h1_text(prev).is_none()
-                && !is_setext_underline(prev, '=')
-                && !is_setext_underline(prev, '-')
-                && !ptrim.starts_with('>')
-                && !ptrim.starts_with('#')
-            {
-                h1s.push(ptrim.to_string());
+            if let Some(prev) = lines[i - 1] {
+                if is_setext_paragraph_line(prev) {
+                    h1s.push(prev.trim().to_string());
+                }
             }
         }
     }
-    let starts = first_content.is_some_and(|i| {
-        atx_h1_text(lines[i]).is_some()
-            || (i + 1 < lines.len()
-                && !lines[i].trim_start().starts_with('>')
-                && is_setext_underline(lines[i + 1], '='))
-    });
+    let starts = first_content
+        .and_then(|i| lines[i])
+        .is_some_and(|ln| atx_h1_text(ln).is_some());
     (starts, h1s)
 }
 
@@ -323,22 +401,52 @@ fn required_scalar(
     }
 }
 
-
-fn dir_contains_markdown(dir: &Path) -> std::io::Result<bool> {
-    for ent in fs::read_dir(dir)? {
-        let ent = ent?;
-        let p = ent.path();
-        if ent.file_type()?.is_dir() {
-            if dir_contains_markdown(&p)? {
-                return Ok(true);
+fn check_asset_subdir(dir: &Path, rel_prefix: &str, errors: &mut Vec<String>) {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            errors.push(format!("{rel_prefix}: 디렉터리 읽기 실패: {err}"));
+            return;
+        }
+    };
+    for ent in rd {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(format!("{rel_prefix}: 디렉터리 항목 읽기 실패: {err}"));
+                continue;
             }
-        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            if name.to_ascii_lowercase().ends_with(".md") {
-                return Ok(true);
+        };
+        let name = match ent.file_name().into_string() {
+            Ok(n) => n,
+            Err(bad) => {
+                errors.push(format!("{rel_prefix}: UTF-8 이 아닌 파일 이름: {bad:?}"));
+                continue;
+            }
+        };
+        let rel = format!("{rel_prefix}/{name}");
+        let meta = match fs::symlink_metadata(ent.path()) {
+            Ok(m) => m,
+            Err(err) => {
+                errors.push(format!("{rel}: 확인 실패: {err}"));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            errors.push(format!("{rel}: 심볼릭 링크는 해설서 입력에 넣을 수 없음"));
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            check_asset_subdir(&ent.path(), &rel, errors);
+        } else {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                errors.push(format!(
+                    "{rel}: 하위 디렉터리에 장 파일이 있음 (최상위 'NN-이름.md' 여야 함)"
+                ));
             }
         }
     }
-    Ok(false)
 }
 
 pub fn load_chapters(root: &Path) -> (BTreeMap<String, Vec<Chapter>>, Vec<String>) {
@@ -363,19 +471,29 @@ pub fn load_chapters(root: &Path) -> (BTreeMap<String, Vec<Chapter>>, Vec<String
                     match ent {
                         Ok(e) => match e.file_name().into_string() {
                             Ok(n) => {
-                                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                                if is_dir {
-                                    // 자산(이미지 등)만 있는 하위 디렉터리는 해시에 넣을 수 있도록 두고,
-                                    // 하위 디렉터리에 숨은 장(.md/.MD)이 있으면 조용히 지나가지 않는다.
-                                    match dir_contains_markdown(&e.path()) {
-                                        Ok(true) => errors.push(format!(
-                                            "docs/guide/{lang}/{n}: 하위 디렉터리에 장 파일이 있음 (최상위 'NN-이름.md' 여야 함)"
-                                        )),
-                                        Ok(false) => {}
-                                        Err(err) => errors.push(format!(
-                                            "docs/guide/{lang}/{n}: 디렉터리 읽기 실패: {err}"
-                                        )),
+                                let meta = match fs::symlink_metadata(e.path()) {
+                                    Ok(m) => m,
+                                    Err(err) => {
+                                        errors.push(format!(
+                                            "docs/guide/{lang}/{n}: 확인 실패: {err}"
+                                        ));
+                                        continue;
                                     }
+                                };
+                                if meta.file_type().is_symlink() {
+                                    errors.push(format!(
+                                        "docs/guide/{lang}/{n}: 심볼릭 링크는 해설서 입력에 넣을 수 없음"
+                                    ));
+                                    continue;
+                                }
+                                if meta.file_type().is_dir() {
+                                    // 자산(이미지 등)만 있는 하위 디렉터리는 해시에 넣을 수 있도록 두고,
+                                    // 하위 디렉터리에 숨은 장(.md/.MD/.markdown)이나 심볼릭 링크가 있으면 조용히 지나가지 않는다.
+                                    check_asset_subdir(
+                                        &e.path(),
+                                        &format!("docs/guide/{lang}/{n}"),
+                                        &mut errors,
+                                    );
                                 } else if n.ends_with(".md") {
                                     names.push(n);
                                 } else {
@@ -831,28 +949,98 @@ fn build_toc(index: &Value) -> String {
     rows.join("\n")
 }
 
-/// 코드 펜스 밖에서 `needle` 이 나오는 바이트 위치를 모두 돌려준다.
+/// 한 줄에서 인라인 코드 스팬(`...`)을 같은 바이트 길이의 공백으로 가린다.
+fn mask_inline_code_same_len(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            let mut k = i;
+            let mut close = None;
+            while k < bytes.len() {
+                if bytes[k] == b'`' {
+                    let cs = k;
+                    while k < bytes.len() && bytes[k] == b'`' {
+                        k += 1;
+                    }
+                    if k - cs == ticks {
+                        close = Some(k);
+                        break;
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+            if let Some(end) = close {
+                for b in &mut out[start..end] {
+                    *b = b' ';
+                }
+                i = end;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| line.to_string())
+}
+
+/// 코드 블록(펜스·인용 펜스·들여쓰기)과 인라인 코드 스팬 밖에서 `needle` 이 나오는 바이트 위치를 모두 돌려준다.
 fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize, bool)> = None;
+    let mut in_indented = false;
+    let mut prev_blank = true;
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
         let content = line.strip_suffix('\n').unwrap_or(line);
         let content = content.strip_suffix('\r').unwrap_or(content);
-        if let Some((c, want)) = fence {
-            if is_fence_close(content, c, want) {
+        let (bq, quoted) = strip_blockquote_prefix_info(content);
+        if let Some((c, want, fquoted)) = fence {
+            if fquoted && !quoted {
                 fence = None;
+            } else {
+                if is_fence_close(bq, c, want) {
+                    fence = None;
+                }
+                offset += line.len();
+                prev_blank = false;
+                continue;
             }
+        }
+        if in_indented {
+            if content.trim().is_empty() || content.starts_with("    ") || content.starts_with('\t')
+            {
+                offset += line.len();
+                prev_blank = content.trim().is_empty();
+                continue;
+            }
+            in_indented = false;
+        }
+        if let Some((c, n)) = fence_open_delim(bq) {
+            fence = Some((c, n, quoted));
             offset += line.len();
+            prev_blank = false;
             continue;
         }
-        if let Some((c, n)) = fence_open_delim(content) {
-            fence = Some((c, n));
+        if prev_blank
+            && !content.trim().is_empty()
+            && (content.starts_with("    ") || content.starts_with('\t'))
+        {
+            in_indented = true;
             offset += line.len();
+            prev_blank = false;
             continue;
         }
+        prev_blank = content.trim().is_empty();
+        let masked = mask_inline_code_same_len(content);
         let mut search = 0usize;
-        while let Some(p) = content[search..].find(needle) {
+        while let Some(p) = masked[search..].find(needle) {
             out.push(offset + search + p);
             search += p + needle.len();
         }
@@ -2849,6 +3037,27 @@ mod tests_878 {
             errors.iter().any(|e| e.contains("머리말")),
             "--- id: intro 가 통과: {errors:?}"
         );
+
+        // `## 소제목\n===` 뒤에 `# 소개` 가 오는 문서는 첫 내용이 `# 제목` 이 아니므로 거부되어야 한다.
+        let front_only = base.split_once("\n\n# ").unwrap().0;
+        fs::write(
+            &p,
+            format!("{front_only}\n\n## 소제목\n===\n\n# 소개\n\n본문\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("시작해야")),
+            "## 소제목 + === 시작이 통과함: {errors:?}"
+        );
+
+        // 코드 펜스를 사이에 둔 문단과 `===` 는 Setext H1 로 합쳐지지 않아야 한다.
+        fs::write(&p, format!("{base}\n문단\n```\ncode\n```\n===\n")).unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.is_empty(),
+            "코드 펜스 너머 `===` 가 Setext H1 로 오인됨: {errors:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2860,13 +3069,29 @@ mod tests_878 {
             !check_toc_markers(readme_in_fence).is_empty(),
             "코드 블록 안 표지가 실제 표지로 인정됨"
         );
+        let readme_in_inline =
+            "# 안내\n\n표지는 `<!-- guide-toc:start -->` 와 `<!-- guide-toc:end -->` 입니다.\n";
+        assert!(
+            !check_toc_markers(readme_in_inline).is_empty(),
+            "인라인 코드 안 표지가 실제 표지로 인정됨"
+        );
+        let readme_in_indented =
+            "# 안내\n\n    <!-- guide-toc:start -->\n    <!-- guide-toc:end -->\n";
+        assert!(
+            !check_toc_markers(readme_in_indented).is_empty(),
+            "들여쓴 코드 블록 안 표지가 실제 표지로 인정됨"
+        );
         let toc = "| 1 | 새 |";
         assert_eq!(replace_toc(readme_in_fence, toc), readme_in_fence);
 
-        let outside = "앞\n<!-- guide-toc:start -->\n옛\n<!-- guide-toc:end -->\n\n```md\n<!-- guide-toc:start -->\n```\n";
+        let outside = "앞\n<!-- guide-toc:start -->\n옛\n<!-- guide-toc:end -->\n\n설명 `<!-- guide-toc:start -->`\n\n```md\n<!-- guide-toc:start -->\n```\n";
         assert!(check_toc_markers(outside).is_empty());
         let replaced = replace_toc(outside, toc);
         assert!(replaced.contains("| 1 | 새 |"));
+        assert!(
+            replaced.contains("설명 `<!-- guide-toc:start -->`"),
+            "인라인 코드 안 표지가 바뀜: {replaced}"
+        );
         assert!(
             replaced.contains("```md\n<!-- guide-toc:start -->\n```"),
             "코드 안 표지가 바뀜: {replaced}"

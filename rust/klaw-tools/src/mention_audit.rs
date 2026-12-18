@@ -35,12 +35,38 @@ pub struct Collection {
 /// GitHub 로그인 최대 길이.
 const MAX_LOGIN_LEN: usize = 39;
 
-fn fence_marker(line: &str) -> Option<(char, usize)> {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    let rx = RX.get_or_init(|| Regex::new(r"^\s{0,3}(`{3,}|~{3,})").expect("valid fence regex"));
-    let cap = rx.captures(line)?;
-    let m = &cap[1];
-    Some((m.chars().next()?, m.len()))
+fn fence_open_delim(line: &str) -> Option<(char, usize)> {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let rest = &line[leading..];
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    // CommonMark: 백틱 펜스의 정보 문자열에는 백틱이 올 수 없다(` ```foo``` ` 는 인라인 코드다).
+    if ch == '`' && rest[count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_close(line: &str, fch: char, flen: usize) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &line[leading..];
+    let count = rest.chars().take_while(|&c| c == fch).count();
+    count >= flen
+        && rest[count..]
+            .trim_matches(|c| c == ' ' || c == '\t' || c == '\r')
+            .is_empty()
 }
 
 /// 인용 문단의 lazy 연속 줄이 끝나는 자리(새 블록이 시작되는 줄)인지 본다.
@@ -48,7 +74,7 @@ fn starts_new_block(trimmed: &str) -> bool {
     if trimmed.starts_with('#') || trimmed.starts_with('>') || trimmed.starts_with('<') {
         return true;
     }
-    if fence_marker(trimmed).is_some() {
+    if fence_open_delim(trimmed).is_some() {
         return true;
     }
     let mut chars = trimmed.chars();
@@ -97,10 +123,8 @@ pub fn strip_non_mentions(body: &str) -> String {
             continue;
         }
         if let Some((fch, flen)) = fence {
-            if let Some((ch, len)) = fence_marker(line) {
-                if ch == fch && len >= flen && line.trim()[len..].trim().is_empty() {
-                    fence = None;
-                }
+            if is_fence_close(line, fch, flen) {
+                fence = None;
             }
             continue;
         }
@@ -122,7 +146,7 @@ pub fn strip_non_mentions(body: &str) -> String {
                 None => continue,
             }
         }
-        if let Some((ch, len)) = fence_marker(line) {
+        if let Some((ch, len)) = fence_open_delim(line) {
             fence = Some((ch, len));
             inline_tick = None;
             blank_before = false;
@@ -168,9 +192,7 @@ pub fn strip_non_mentions(body: &str) -> String {
         kept.push(line.to_string());
     }
     let text = kept.join("\n");
-    let text = strip_html_code_pre(&text);
-    let text = strip_inline_code_paragraphs(&text);
-    let text = strip_html_tags(&text);
+    let text = strip_inline_and_html(&text);
     link_re.replace_all(&text, " ").into_owned()
 }
 
@@ -251,44 +273,139 @@ fn scrub_comments_and_code_spans(
     out
 }
 
-/// `<code>`·`<pre>` 요소의 안쪽 글자(멘션 포함)는 GitHub 이 멘션으로 만들지 않는다.
-fn strip_html_code_pre(s: &str) -> String {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    let rx = RX.get_or_init(|| {
-        Regex::new("(?is)<(?:pre|code)\\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?</(?:pre|code)\\s*>")
-            .expect("valid code/pre regex")
-    });
-    rx.replace_all(s, " ").into_owned()
+enum HtmlTagKind {
+    OpenPre,
+    ClosePre,
+    OpenCode,
+    CloseCode,
+    Other,
 }
 
-fn strip_inline_code_paragraphs(s: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut para: Vec<&str> = Vec::new();
-    for line in s.split('\n') {
-        if line.trim().is_empty() {
-            if !para.is_empty() {
-                out.push(strip_inline_code(&para.join("\n")));
-                para.clear();
-            }
-            out.push(String::new());
+fn classify_html_tag(s: &str, start: usize) -> Option<(usize, HtmlTagKind)> {
+    let end = html_tag_end(s, start)?;
+    let inner = &s[start + 1..end - 1];
+    let (closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r),
+        None => (false, inner),
+    };
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    let name = &rest[..name_len];
+    let after_name = &rest[name_len..];
+    if !after_name.is_empty()
+        && !after_name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_whitespace() || b == b'/')
+    {
+        return Some((end, HtmlTagKind::Other));
+    }
+    let self_closing = !closing && inner.trim_end().ends_with('/');
+    let kind = if name.eq_ignore_ascii_case("pre") {
+        if closing {
+            HtmlTagKind::ClosePre
+        } else if self_closing {
+            HtmlTagKind::Other
         } else {
-            para.push(line);
+            HtmlTagKind::OpenPre
         }
-    }
-    if !para.is_empty() {
-        out.push(strip_inline_code(&para.join("\n")));
-    }
-    out.join("\n")
+    } else if name.eq_ignore_ascii_case("code") {
+        if closing {
+            HtmlTagKind::CloseCode
+        } else if self_closing {
+            HtmlTagKind::Other
+        } else {
+            HtmlTagKind::OpenCode
+        }
+    } else {
+        HtmlTagKind::Other
+    };
+    Some((end, kind))
 }
 
-/// 따옴표 안 `>` 를 건너뛰며 HTML 태그를 지운다. 속성값 안의 멘션이 태그 밖으로 새지 않는다.
-fn strip_html_tags(s: &str) -> String {
+fn paragraph_end_offset(s: &str, from: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = from;
+    while let Some(nl_rel) = s[i..].find('\n') {
+        let nl = i + nl_rel;
+        let next_start = nl + 1;
+        let next_end = s[next_start..]
+            .find('\n')
+            .map(|p| next_start + p)
+            .unwrap_or(bytes.len());
+        if s[next_start..next_end].trim().is_empty() {
+            return nl;
+        }
+        i = next_start;
+    }
+    bytes.len()
+}
+
+/// 인라인 코드 스팬, `<code>`·`<pre>` 블록, 일반 HTML 태그를 CommonMark 순서(왼쪽→오른쪽)로 한 번에 지운다.
+/// `` `<code>` @alice `</code>` `` 와 `<pre><code>x</code> @alice</pre>` 가 서로를 깨뜨리지 않는다.
+fn strip_inline_and_html(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
+    let mut pre_depth = 0usize;
+    let mut code_depth = 0usize;
+    let mut para_end = paragraph_end_offset(s, 0);
+
     while i < bytes.len() {
+        if i > para_end {
+            para_end = paragraph_end_offset(s, i);
+        }
+        if bytes[i] == b'\n' {
+            out.push('\n');
+            i += 1;
+            if i > para_end {
+                para_end = paragraph_end_offset(s, i);
+            }
+            continue;
+        }
+        if pre_depth > 0 || code_depth > 0 {
+            if bytes[i] == b'<' {
+                if let Some((end, kind)) = classify_html_tag(s, i) {
+                    match kind {
+                        HtmlTagKind::OpenPre => pre_depth += 1,
+                        HtmlTagKind::ClosePre => pre_depth = pre_depth.saturating_sub(1),
+                        HtmlTagKind::OpenCode => code_depth += 1,
+                        HtmlTagKind::CloseCode => code_depth = code_depth.saturating_sub(1),
+                        HtmlTagKind::Other => {}
+                    }
+                    out.push(' ');
+                    i = end;
+                    continue;
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            let search_end = para_end.max(i).min(bytes.len());
+            if let Some(rel) = find_closing_ticks(&bytes[i..search_end], ticks) {
+                out.push(' ');
+                i += rel + ticks;
+            } else {
+                out.push_str(&s[start..i]);
+            }
+            continue;
+        }
         if bytes[i] == b'<' {
-            if let Some(end) = html_tag_end(s, i) {
+            if let Some((end, kind)) = classify_html_tag(s, i) {
+                match kind {
+                    HtmlTagKind::OpenPre => pre_depth += 1,
+                    HtmlTagKind::OpenCode => code_depth += 1,
+                    HtmlTagKind::ClosePre | HtmlTagKind::CloseCode | HtmlTagKind::Other => {}
+                }
                 out.push(' ');
                 i = end;
                 continue;
@@ -336,32 +453,6 @@ fn html_tag_end(s: &str, start: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn strip_inline_code(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            let ticks = i - start;
-            if let Some(rel) = find_closing_ticks(&bytes[i..], ticks) {
-                out.push(' ');
-                i += rel + ticks;
-            } else {
-                out.push_str(&s[start..i]);
-            }
-        } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
 }
 
 fn find_closing_ticks(hay: &[u8], ticks: usize) -> Option<usize> {
@@ -477,12 +568,13 @@ fn signature_body(line: &str) -> (&str, bool) {
 }
 
 pub fn is_agent(login: &str, body: &str) -> bool {
-    if login.ends_with("[bot]") {
+    if login.to_ascii_lowercase().ends_with("[bot]") {
         return true;
     }
     static AGENT_SIG_RX: OnceLock<Regex> = OnceLock::new();
     let sig_rx = AGENT_SIG_RX.get_or_init(|| {
-        Regex::new(r"^_[^_\n]+\([^)\n]*\bagent\b[^)\n]*\)[._]*$").expect("valid agent sig regex")
+        Regex::new(r"^_[^_\n]*\([^)\n]*\bagent\b[^)\n]*\)[^_\n]*_[.]*$")
+            .expect("valid agent sig regex")
     });
     static GENERATED_SIG_RX: OnceLock<Regex> = OnceLock::new();
     let generated_rx = GENERATED_SIG_RX.get_or_init(|| {
@@ -492,28 +584,81 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     // 서명은 끝자락에 온다. 다만 사람이 서명을 인용하고 자기 글을 이어 쓰는 글은
     // 에이전트 글이 아니므로, 인용된 서명은 그 줄이 마지막 내용 줄일 때만 저자 서명으로 본다.
     let lines: Vec<&str> = body.lines().collect();
-    // 펜스 안에 예시로 적은 서명은 저자 서명이 아니다.
+    // 펜스·들여쓴 코드 블록·HTML 주석 안에 적은 서명은 저자 서명이 아니다.
     let mut fence: Option<(char, usize)> = None;
-    let mut in_fence: Vec<bool> = vec![false; lines.len()];
-    for (k, line) in lines.iter().enumerate() {
-        let probe = line_without_quotes(line);
-        if let Some((fch, flen)) = fence {
-            in_fence[k] = true;
-            if let Some((ch, len)) = fence_marker(probe) {
-                if ch == fch && len >= flen && probe.trim()[len..].trim().is_empty() {
-                    fence = None;
-                }
+    let mut in_comment = false;
+    let mut inline_tick: Option<usize> = None;
+    let mut in_indented = false;
+    let mut prev_blank = true;
+    let mut hidden: Vec<bool> = vec![false; lines.len()];
+    for (k, &raw_line) in lines.iter().enumerate() {
+        let probe = line_without_quotes(raw_line);
+        if probe.trim().is_empty() {
+            inline_tick = None;
+            if in_comment {
+                hidden[k] = true;
+            }
+            if fence.is_none() {
+                prev_blank = true;
             }
             continue;
         }
-        if let Some((ch, len)) = fence_marker(probe) {
-            in_fence[k] = true;
-            fence = Some((ch, len));
+        if let Some((fch, flen)) = fence {
+            hidden[k] = true;
+            if is_fence_close(probe, fch, flen) {
+                fence = None;
+            }
+            prev_blank = false;
+            continue;
         }
+        if in_comment {
+            hidden[k] = true;
+            if let Some(p) = probe.find("-->") {
+                in_comment = false;
+                let rest = &probe[p + 3..];
+                if !rest.trim().is_empty() {
+                    let mut sub_tick = None;
+                    let cleaned =
+                        scrub_comments_and_code_spans(rest, &mut in_comment, &mut sub_tick);
+                    if !in_comment && !cleaned.trim().is_empty() {
+                        hidden[k] = false;
+                    }
+                }
+            }
+            prev_blank = false;
+            continue;
+        }
+        if in_indented {
+            if raw_line.starts_with("    ") || raw_line.starts_with('\t') {
+                hidden[k] = true;
+                prev_blank = false;
+                continue;
+            }
+            in_indented = false;
+        }
+        if let Some((ch, len)) = fence_open_delim(probe) {
+            hidden[k] = true;
+            fence = Some((ch, len));
+            inline_tick = None;
+            prev_blank = false;
+            continue;
+        }
+        if prev_blank && (raw_line.starts_with("    ") || raw_line.starts_with('\t')) {
+            hidden[k] = true;
+            in_indented = true;
+            inline_tick = None;
+            prev_blank = false;
+            continue;
+        }
+        let cleaned = scrub_comments_and_code_spans(probe, &mut in_comment, &mut inline_tick);
+        if cleaned.trim().is_empty() {
+            hidden[k] = true;
+        }
+        prev_blank = false;
     }
     let tail_start = lines.len().saturating_sub(20);
     let nonblank: Vec<usize> = (tail_start..lines.len())
-        .filter(|&k| !in_fence[k] && !lines[k].trim().is_empty())
+        .filter(|&k| !hidden[k] && !lines[k].trim().is_empty())
         .collect();
     let last = nonblank.last().copied();
     for &k in &nonblank {
@@ -827,10 +972,19 @@ fn parse_graphql_reviews_page(data: &Value) -> Result<(Vec<Value>, bool, Option<
         if !node.is_object() {
             return Err("GraphQL 응답의 reviews.nodes 항목이 객체가 아님".to_string());
         }
+        let is_bot = node["author"]["__typename"]
+            .as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("Bot"));
+        let login_val = match node["author"]["login"].as_str() {
+            Some(l) if is_bot && !l.is_empty() && !l.to_ascii_lowercase().ends_with("[bot]") => {
+                Value::String(format!("{l}[bot]"))
+            }
+            _ => node["author"]["login"].clone(),
+        };
         out.push(json!({
             "body": node["body"],
             "html_url": node["url"],
-            "user": {"login": node["author"]["login"]},
+            "user": {"login": login_val},
             "submitted_at": node["submittedAt"],
             "updated_at": node["updatedAt"],
         }));
@@ -855,7 +1009,7 @@ fn parse_graphql_reviews_page(data: &Value) -> Result<(Vec<Value>, bool, Option<
 fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>, String> {
     const QUERY: &str = "query($owner:String!,$name:String!,$num:Int!,$after:String){\
         repository(owner:$owner,name:$name){pullRequest(number:$num){reviews(first:100,after:$after){\
-        pageInfo{hasNextPage endCursor} nodes{author{login} body url submittedAt updatedAt}}}}}";
+        pageInfo{hasNextPage endCursor} nodes{author{__typename login} body url submittedAt updatedAt}}}}}";
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -1459,11 +1613,15 @@ mod tests_878 {
         assert!(parse_graphql_reviews_page(&no_cursor).is_err());
         // 정상 페이지
         let ok = json!({"data": {"repository": {"pullRequest": {"reviews": {
-            "nodes": [{"body": "hi", "url": "u", "author": {"login": "a"}, "submittedAt": "t", "updatedAt": "t"}],
+            "nodes": [
+                {"body": "hi", "url": "u", "author": {"login": "a"}, "submittedAt": "t", "updatedAt": "t"},
+                {"body": "bot", "url": "u2", "author": {"__typename": "Bot", "login": "gemini-code-assist"}, "submittedAt": "t", "updatedAt": "t"}
+            ],
             "pageInfo": {"hasNextPage": false}
         }}}}});
         let (nodes, has_next, next) = parse_graphql_reviews_page(&ok).unwrap();
-        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[1]["user"]["login"], "gemini-code-assist[bot]");
         assert!(!has_next);
         assert!(next.is_none());
     }
@@ -1514,6 +1672,18 @@ mod tests_878 {
             extract_mentions("<!--\n```\n@alice\n```\n-->\n@bob"),
             vec!["bob"]
         );
+        // 한 줄 3백틱 인라인 코드가 미닫힘 펜스로 바뀌어 뒤 멘션을 지우면 안 된다.
+        assert_eq!(extract_mentions("```@alice```\n@bob"), vec!["bob"]);
+        // 인라인 코드 안의 `<code>`·`</code>` 사이에 있는 본문 멘션이 지워지면 안 되고,
+        // `<pre><code>...</code> @alice</pre>` 의 중첩 닫힘 뒤에 남은 `<pre>` 안 멘션도 세지 않아야 한다.
+        assert_eq!(
+            extract_mentions("`<code>` 태그와 @bob 멘션 그리고 `</code>`"),
+            vec!["bob"]
+        );
+        assert_eq!(
+            extract_mentions("<pre><code>x</code> @alice</pre> @bob"),
+            vec!["bob"]
+        );
     }
 
     #[test]
@@ -1526,5 +1696,15 @@ mod tests_878 {
             "~~~md\n_Claude (`someone` agent)_\n~~~"
         ));
         assert!(is_agent("someone", "본문\n\n_Generated by Muse_"));
+        // REVIEW_TEMPLATE.md 리뷰 서명 및 본문 내 한 줄 3백틱·HTML 주석 펜스 뒤 서명 인식
+        assert!(is_agent(
+            "someone",
+            "리뷰 본문\n\n_리뷰 쓴 이: GemBridge (klaw agent). 다른 리뷰를 읽기 전에 썼음: 예_"
+        ));
+        assert!(is_agent(
+            "someone",
+            "```인라인``` 확인\n<!--\n```\n-->\n\n_Generated by Muse_"
+        ));
+        assert!(!is_agent("someone", "본문\n<!--\n_Generated by Muse_\n-->"));
     }
 }

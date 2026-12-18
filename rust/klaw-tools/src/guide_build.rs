@@ -487,7 +487,7 @@ fn parse_inline_link(s: &str, bracket_open: usize) -> Option<(usize, &str, Strin
         if j == start {
             return None;
         }
-        s[start..j].to_string()
+        decode_backslash_escapes(&s[start..j])
     };
 
     let title_start = j;
@@ -500,18 +500,19 @@ fn parse_inline_link(s: &str, bracket_open: usize) -> Option<(usize, &str, Strin
     let title_end = if bytes[j] == b')' {
         title_start
     } else if matches!(bytes[j], b'"' | b'\'' | b'(') {
-        let close_delim = if bytes[j] == b'(' { b')' } else { bytes[j] };
+        let open_delim = bytes[j];
+        let close_delim = if open_delim == b'(' { b')' } else { open_delim };
         j += 1;
         let mut closed = false;
         while j < bytes.len() {
             if bytes[j] == b'\\' && is_escaped_punct(bytes, j) {
                 j += 2;
+            } else if open_delim == b'(' && bytes[j] == b'(' {
+                return None;
             } else if bytes[j] == close_delim {
                 j += 1;
                 closed = true;
                 break;
-            } else if bytes[j] == b'\n' || bytes[j] == b'\r' {
-                return None;
             } else {
                 j += 1;
             }
@@ -722,7 +723,27 @@ struct RefDef {
     end: usize,
     dest_start: usize,
     dest_end: usize,
+    label: String,
     target: String,
+}
+
+fn normalize_ref_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            in_ws = false;
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
 }
 
 /// 링크 참조 정의(`[label]: destination "title"`)를 줄 머리에서 읽는다.
@@ -753,6 +774,10 @@ fn parse_ref_def(s: &str, line_start: usize) -> Option<RefDef> {
         }
     }
     if !closed || i == label_start {
+        return None;
+    }
+    let norm_label = normalize_ref_label(&s[label_start..i]);
+    if norm_label.is_empty() {
         return None;
     }
     i += 1;
@@ -830,65 +855,94 @@ fn parse_ref_def(s: &str, line_start: usize) -> Option<RefDef> {
         dest_end = i;
         target = decode_backslash_escapes(&s[dest_start..dest_end]);
     }
-    // 선택적 제목과 줄 끝 공백만 남아야 한다.
+    // 선택적 제목(같은 줄 또는 다음 줄)과 줄 끝 공백만 남아야 한다.
     let after_dest = i;
     let mut j = i;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
-        if !matches!(bytes[j], b'"' | b'\'' | b'(') {
-            return None;
-        }
-        if j == after_dest {
-            // 제목 앞에는 공백이 있어야 한다.
-            return None;
-        }
-        let close = if bytes[j] == b'(' { b')' } else { bytes[j] };
-        j += 1;
-        let mut closed = false;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' && is_escaped_punct(bytes, j) {
-                j += 2;
-            } else if bytes[j] == close {
-                j += 1;
-                closed = true;
+    let mut title_nl = 0usize;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+        if bytes[j] == b'\n' {
+            title_nl += 1;
+            if title_nl > 1 {
                 break;
-            } else if bytes[j] == b'\n' {
-                return None;
-            } else {
-                j += 1;
             }
         }
-        if !closed {
-            return None;
+        j += 1;
+    }
+    let mut end_pos = after_dest;
+    while end_pos < bytes.len() && matches!(bytes[end_pos], b' ' | b'\t' | b'\r') {
+        end_pos += 1;
+    }
+    if j < bytes.len() && matches!(bytes[j], b'"' | b'\'' | b'(') && j > after_dest {
+        let open = bytes[j];
+        let close = if open == b'(' { b')' } else { open };
+        let mut k = j + 1;
+        let mut closed = false;
+        while k < bytes.len() {
+            if bytes[k] == b'\\' && is_escaped_punct(bytes, k) {
+                k += 2;
+            } else if open == b'(' && bytes[k] == b'(' {
+                closed = false;
+                break;
+            } else if bytes[k] == close {
+                k += 1;
+                closed = true;
+                break;
+            } else {
+                k += 1;
+            }
         }
-        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
-            j += 1;
+        if closed {
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r') {
+                k += 1;
+            }
+            if k == bytes.len() || bytes[k] == b'\n' {
+                return Some(RefDef {
+                    end: k,
+                    dest_start,
+                    dest_end,
+                    label: norm_label,
+                    target,
+                });
+            }
         }
-        if j < bytes.len() && bytes[j] != b'\n' {
+        if title_nl == 0 {
             return None;
         }
     }
+    if end_pos < bytes.len() && bytes[end_pos] != b'\n' {
+        return None;
+    }
     Some(RefDef {
-        end: j,
+        end: end_pos,
         dest_start,
         dest_end,
+        label: norm_label,
         target,
     })
 }
 
-/// HTML 시작 태그의 끝(`>` 다음 위치)을 따옴표 안 `>` 를 건너뛰며 찾는다.
+/// HTML 태그의 끝(`>` 다음 위치)을 따옴표 안 `>` 와 줄바꿈을 건너뛰며 찾는다.
 fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'<') {
         return None;
     }
-    let next = *bytes.get(start + 1)?;
-    if !(next.is_ascii_alphabetic() || next == b'/' || next == b'!' || next == b'?') {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    if !bytes.get(i).is_some_and(|b| b.is_ascii_alphabetic()) {
         return None;
     }
-    let mut i = start + 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    if !bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_whitespace() || matches!(*b, b'/' | b'>'))
+    {
+        return None;
+    }
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
@@ -904,7 +958,7 @@ fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
                     i += 1;
                 }
                 b'>' => return Some(i + 1),
-                b'<' | b'\n' => return None,
+                b'<' => return None,
                 _ => i += 1,
             }
         }
@@ -1014,6 +1068,103 @@ fn rewrite_html_tag(
     Ok(out)
 }
 
+/// 대괄호 `[` 위치에서 닫는 `]` 위치와 안쪽 문자열을 읽는다.
+fn parse_bracket_span(s: &str, open: usize) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.get(open) != Some(&b'[') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += if is_escaped_punct(bytes, i) { 2 } else { 1 },
+            b'`' => {
+                let ts = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                if let Some(close) = find_closing_backticks(s, i, i - ts) {
+                    i = close;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i + 1, &s[open + 1..i]));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// 블록 하나에서 참조식 이미지(`![alt][ref]`·`![ref][]`·`![ref]`)가 쓰는 정규화된 참조 라벨을 모은다.
+fn collect_image_refs_in_block(s: &str, out: &mut HashSet<String>) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if let Some(close) = find_closing_backticks(s, i, i - start) {
+                i = close;
+            }
+            continue;
+        }
+        if s[i..].starts_with("<!--") {
+            if let Some(p) = s[i + 4..].find("-->") {
+                i += 4 + p + 3;
+                continue;
+            }
+            break;
+        }
+        if b == b'\\' {
+            i += if is_escaped_punct(bytes, i) { 2 } else { 1 };
+            continue;
+        }
+        if b == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some((end, _, _, _)) = parse_inline_link(s, i + 1) {
+                i = end;
+                continue;
+            }
+            if let Some((after_alt, alt)) = parse_bracket_span(s, i + 1) {
+                if bytes.get(after_alt) == Some(&b'[') {
+                    if let Some((after_ref, rlabel)) = parse_bracket_span(s, after_alt) {
+                        let key = if rlabel.trim().is_empty() {
+                            normalize_ref_label(alt)
+                        } else {
+                            normalize_ref_label(rlabel)
+                        };
+                        if !key.is_empty() {
+                            out.insert(key);
+                        }
+                        i = after_ref;
+                        continue;
+                    }
+                }
+                let key = normalize_ref_label(alt);
+                if !key.is_empty() {
+                    out.insert(key);
+                }
+                i = after_alt;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+}
+
 /// 문단·블록 하나 안의 링크를 재작성한다. 인라인 코드·HTML 주석·원시 HTML·이스케이프를 지킨다.
 fn rewrite_links_block(
     s: &str,
@@ -1021,25 +1172,43 @@ fn rewrite_links_block(
     ids: &HashSet<String>,
     lang: &str,
     cur_chapter: Option<&str>,
+    image_refs: &HashSet<String>,
 ) -> Result<String, String> {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     let mut line_start = true;
+    let mut can_parse_ref_def = true;
+    let mut line_keeps_ref_def_slot = false;
     while i < bytes.len() {
         if line_start {
-            if let Some(def) = parse_ref_def(s, i) {
-                match rewrite_target(false, &def.target, base, ids, lang, cur_chapter)? {
-                    Some(new_url) => {
-                        out.push_str(&s[i..def.dest_start]);
-                        out.push_str(&new_url);
-                        out.push_str(&s[def.dest_end..def.end]);
+            if can_parse_ref_def {
+                if let Some(def) = parse_ref_def(s, i) {
+                    let is_img_ref = image_refs.contains(&def.label);
+                    match rewrite_target(is_img_ref, &def.target, base, ids, lang, cur_chapter)? {
+                        Some(new_url) => {
+                            out.push_str(&s[i..def.dest_start]);
+                            out.push_str(&new_url);
+                            out.push_str(&s[def.dest_end..def.end]);
+                        }
+                        None => out.push_str(&s[i..def.end]),
                     }
-                    None => out.push_str(&s[i..def.end]),
+                    i = def.end;
+                    if bytes.get(i) == Some(&b'\n') {
+                        out.push('\n');
+                        i += 1;
+                        line_start = true;
+                    } else {
+                        line_start = false;
+                    }
+                    continue;
                 }
-                i = def.end;
-                line_start = false;
-                continue;
+                let line_end = s[i..].find('\n').map(|p| i + p).unwrap_or(s.len());
+                let cur_line = s[i..line_end].trim_end_matches('\r');
+                line_keeps_ref_def_slot =
+                    cur_line.trim().is_empty() || atx_heading(cur_line).is_some();
+            } else {
+                line_keeps_ref_def_slot = false;
             }
         }
         let b = bytes[i];
@@ -1047,7 +1216,11 @@ fn rewrite_links_block(
             out.push('\n');
             i += 1;
             line_start = true;
+            can_parse_ref_def = line_keeps_ref_def_slot;
             continue;
+        }
+        if !line_keeps_ref_def_slot && !b.is_ascii_whitespace() {
+            can_parse_ref_def = false;
         }
         if b == b'`' {
             let start = i;
@@ -1104,7 +1277,8 @@ fn rewrite_links_block(
         if is_image || b == b'[' {
             let bracket_pos = if is_image { i + 1 } else { i };
             if let Some((end, label, target, title)) = parse_inline_link(s, bracket_pos) {
-                let rewritten_label = rewrite_links_block(label, base, ids, lang, cur_chapter)?;
+                let rewritten_label =
+                    rewrite_links_block(label, base, ids, lang, cur_chapter, image_refs)?;
                 let prefix = if is_image { "!" } else { "" };
                 match rewrite_target(is_image, &target, base, ids, lang, cur_chapter)? {
                     Some(new_url) => {
@@ -1202,30 +1376,24 @@ fn rewrite_links_scoped(
     lang: &str,
     cur_chapter: Option<&str>,
 ) -> Result<String, String> {
-    fn flush(
-        chunk: &mut Vec<String>,
-        out_lines: &mut Vec<String>,
-        base: &str,
-        ids: &HashSet<String>,
-        lang: &str,
-        cur_chapter: Option<&str>,
-    ) -> Result<(), String> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let joined = chunk.join("\n");
-        chunk.clear();
-        let rewritten = rewrite_links_block(&joined, base, ids, lang, cur_chapter)?;
-        out_lines.extend(rewritten.split('\n').map(String::from));
-        Ok(())
+    enum Seg {
+        Verbatim(String),
+        Prose(String),
     }
 
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut segs: Vec<Seg> = Vec::new();
     let mut chunk: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut in_comment = false;
     let mut in_indented = false;
     let mut prev_blank = true;
+
+    let flush_chunk = |chunk: &mut Vec<String>, segs: &mut Vec<Seg>| {
+        if !chunk.is_empty() {
+            segs.push(Seg::Prose(chunk.join("\n")));
+            chunk.clear();
+        }
+    };
 
     for line in text.split('\n') {
         let starts_in_comment = in_comment;
@@ -1234,15 +1402,15 @@ fn rewrite_links_scoped(
             if is_fence_close(bq, ch, cnt) {
                 fence = None;
             }
-            flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
-            out_lines.push(line.to_string());
+            flush_chunk(&mut chunk, &mut segs);
+            segs.push(Seg::Verbatim(line.to_string()));
             prev_blank = false;
             continue;
         }
         if in_indented {
             if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
-                flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
-                out_lines.push(line.to_string());
+                flush_chunk(&mut chunk, &mut segs);
+                segs.push(Seg::Verbatim(line.to_string()));
                 prev_blank = line.trim().is_empty();
                 continue;
             }
@@ -1250,8 +1418,8 @@ fn rewrite_links_scoped(
         }
         if !starts_in_comment {
             if let Some((ch, cnt)) = fence_open_delim(bq) {
-                flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
-                out_lines.push(line.to_string());
+                flush_chunk(&mut chunk, &mut segs);
+                segs.push(Seg::Verbatim(line.to_string()));
                 fence = Some((ch, cnt));
                 prev_blank = false;
                 continue;
@@ -1263,16 +1431,16 @@ fn rewrite_links_scoped(
                 prev_blank = true;
                 continue;
             }
-            flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
-            out_lines.push(String::new());
+            flush_chunk(&mut chunk, &mut segs);
+            segs.push(Seg::Verbatim(String::new()));
             prev_blank = true;
             continue;
         }
         if !starts_in_comment && (line.starts_with("    ") || line.starts_with('\t')) && prev_blank
         {
-            flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+            flush_chunk(&mut chunk, &mut segs);
             in_indented = true;
-            out_lines.push(line.to_string());
+            segs.push(Seg::Verbatim(line.to_string()));
             prev_blank = false;
             continue;
         }
@@ -1280,7 +1448,26 @@ fn rewrite_links_scoped(
         in_comment = comment_state_after(line, in_comment);
         prev_blank = false;
     }
-    flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+    flush_chunk(&mut chunk, &mut segs);
+
+    let mut image_refs = HashSet::new();
+    for seg in &segs {
+        if let Seg::Prose(p) = seg {
+            collect_image_refs_in_block(p, &mut image_refs);
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for seg in segs {
+        match seg {
+            Seg::Verbatim(line) => out_lines.push(line),
+            Seg::Prose(joined) => {
+                let rewritten =
+                    rewrite_links_block(&joined, base, ids, lang, cur_chapter, &image_refs)?;
+                out_lines.extend(rewritten.split('\n').map(String::from));
+            }
+        }
+    }
     Ok(out_lines.join("\n"))
 }
 
@@ -1553,7 +1740,8 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
 }
 
 /// CHANGELOG 를 부록으로 옮긴다. 펜스 안 줄은 그대로 두고, 제목 단계는 하나 내리되 6단계를 넘기지 않는다 (#722).
-/// 문서 제목 H1 은 하나만 빼고, 릴리스 절마다 쓰는 H1 은 H2 로 살린다 (#878).
+/// 문서 제목 H1 은 맨 앞 하나만 빼고, 릴리스 절마다 쓰는 H1 은 H2 로 살린다 (#878).
+/// 링크 재작성은 전체 문맥(다줄 링크·참조 정의·주석·목록 연속 줄)을 유지한 채 한 번에 실행한다.
 fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String, String> {
     let p = root.join("docs/guide/CHANGELOG.md");
     let text = fs::read_to_string(&p).map_err(|e| {
@@ -1564,37 +1752,88 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
     })?;
     let mut out: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    let mut in_indented = false;
+    let mut prev_blank = true;
     let mut dropped_title = false;
+    let mut seen_content = false;
     for line in text.split('\n') {
+        let starts_in_comment = in_comment;
+        let bq = strip_blockquote_prefix(line);
         if let Some((fch, fcnt)) = fence {
-            if is_fence_close(line, fch, fcnt) {
+            if is_fence_close(bq, fch, fcnt) {
                 fence = None;
             }
             out.push(line.to_string());
+            prev_blank = false;
+            seen_content = true;
             continue;
         }
-        if let Some(d) = fence_open_delim(line) {
-            fence = Some(d);
+        if in_indented {
+            if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
+                out.push(line.to_string());
+                prev_blank = line.trim().is_empty();
+                continue;
+            }
+            in_indented = false;
+        }
+        if !starts_in_comment {
+            if let Some(d) = fence_open_delim(bq) {
+                fence = Some(d);
+                out.push(line.to_string());
+                prev_blank = false;
+                seen_content = true;
+                continue;
+            }
+            if (line.starts_with("    ") || line.starts_with('\t'))
+                && prev_blank
+                && !line.trim().is_empty()
+            {
+                in_indented = true;
+                out.push(line.to_string());
+                prev_blank = false;
+                seen_content = true;
+                continue;
+            }
+        }
+        in_comment = comment_state_after(line, in_comment);
+        if starts_in_comment || in_comment {
             out.push(line.to_string());
+            prev_blank = line.trim().is_empty();
             continue;
         }
+        if line.trim().is_empty() {
+            out.push(line.to_string());
+            prev_blank = true;
+            continue;
+        }
+        prev_blank = false;
         match atx_heading(line) {
-            Some((1, _)) if !dropped_title => {
+            Some((1, _)) if !dropped_title && !seen_content => {
                 dropped_title = true;
                 continue;
             }
             Some((level, after)) => {
+                seen_content = true;
+                let indent_len = line.len() - line.trim_start_matches(' ').len();
                 let new_level = (level + 1).min(6);
                 out.push(format!(
-                    "{}{}",
+                    "{}{}{}",
+                    &line[..indent_len],
                     "#".repeat(new_level),
-                    rewrite_links(after, "docs/guide", ids, lang)?
+                    after
                 ));
             }
-            None => out.push(rewrite_links(line, "docs/guide", ids, lang)?),
+            None => {
+                if !line.trim_start().starts_with("<!--") {
+                    seen_content = true;
+                }
+                out.push(line.to_string());
+            }
         }
     }
-    let body = out.join("\n");
+    let shifted = out.join("\n");
+    let body = rewrite_links(&shifted, "docs/guide", ids, lang)?;
     Ok(format!(
         "# {} {{#chap-changelog .unnumbered}}\n\n{}\n",
         lang_text(lang).appendix,
@@ -3116,10 +3355,21 @@ mod tests_878 {
     fn destination_escaping_query_only_and_escaped_brackets_are_safe() {
         let out = rw("[a](<foo).md>)");
         assert_eq!(out, format!("[a]({BLOB}docs/guide/ko/foo%29.md)"), "{out}");
+        let bare_esc = rw(r"[a](foo\).md)");
+        assert_eq!(
+            bare_esc,
+            format!("[a]({BLOB}docs/guide/ko/foo%29.md)"),
+            "{bare_esc}"
+        );
 
         assert_eq!(rw("[a](?page=2)"), "[a](?page=2)");
         assert_eq!(rw(r"\[a](01-intro.md)"), r"\[a](01-intro.md)");
         assert_eq!(rw(r"\\[a](01-intro.md)"), r"\\[a](#chap-intro)");
+        // 문단 중간 줄의 `[예시]: 값` 은 CommonMark 참조 정의가 아니다.
+        assert_eq!(
+            rw("문단 첫 줄\n[예시]: 01-intro.md\n"),
+            "문단 첫 줄\n[예시]: 01-intro.md\n"
+        );
     }
 
     #[test]
@@ -3129,14 +3379,21 @@ mod tests_878 {
         fs::create_dir_all(root.join("docs/guide")).unwrap();
         fs::write(
             root.join("docs/guide/CHANGELOG.md"),
-            "# 기록\n\n# 릴리스 A\n\n- 본문\n\n# 릴리스 B\n\n- [보기](../../README.md)\n",
+            "# 기록\n\n# 릴리스 A\n\n- 본문\n    [연속 줄 링크](../../README.md)\n\n# 릴리스 B\n\n- [다줄\n  보기](ko/01-intro.md)\n",
         )
         .unwrap();
         let out = changelog_md(&root, "ko", &ids(&["intro"])).unwrap();
         assert!(!out.contains("# 기록"), "문서 제목이 남음: {out}");
         assert!(out.contains("## 릴리스 A"), "두 번째 H1 이 사라짐: {out}");
         assert!(out.contains("## 릴리스 B"), "세 번째 H1 이 사라짐: {out}");
-        assert!(out.contains(&format!("[보기]({BLOB}README.md)")), "{out}");
+        assert!(
+            out.contains(&format!("[연속 줄 링크]({BLOB}README.md)")),
+            "목록 연속 줄 링크가 재작성되지 않음: {out}"
+        );
+        assert!(
+            out.contains("[다줄\n  보기](#chap-intro)"),
+            "CHANGELOG 다줄 링크가 재작성되지 않음: {out}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3147,6 +3404,12 @@ mod tests_878 {
         assert!(
             out.contains(&format!("href=\"{BLOB}docs/guide/en/01-intro.md\"")),
             "{out}"
+        );
+        let multiline_html = "<a\n  href=\"../en/01-intro.md\">other</a>";
+        let out_ml = rw(multiline_html);
+        assert!(
+            out_ml.contains(&format!("href=\"{BLOB}docs/guide/en/01-intro.md\"")),
+            "다줄 HTML 링크 누락: {out_ml}"
         );
 
         assert!(rewrite_links("![x](/etc/passwd)", "docs/guide/ko", &ids(&[]), "ko").is_err());
@@ -3160,8 +3423,41 @@ mod tests_878 {
         assert!(
             rewrite_links("<img src=\"/etc/x.png\">", "docs/guide/ko", &ids(&[]), "ko").is_err()
         );
+        assert!(rewrite_links(
+            "<img\n  src=\"/etc/x.png\">",
+            "docs/guide/ko",
+            &ids(&[]),
+            "ko"
+        )
+        .is_err());
         assert!(
             rewrite_links("![x](file:///etc/passwd)", "docs/guide/ko", &ids(&[]), "ko").is_err()
+        );
+        // 참조식 이미지도 절대·외부·file: 경로는 거부하고 상대 경로는 보존해야 한다.
+        assert!(rewrite_links(
+            "![x][leak]\n\n[leak]: /etc/passwd\n",
+            "docs/guide/ko",
+            &ids(&[]),
+            "ko"
+        )
+        .is_err());
+        assert!(rewrite_links(
+            "![x][leak]\n\n[leak]: file:///etc/passwd\n",
+            "docs/guide/ko",
+            &ids(&[]),
+            "ko"
+        )
+        .is_err());
+        assert!(rewrite_links(
+            "![x][leak]\n\n[leak]: ../../../../etc/passwd\n",
+            "docs/guide/ko",
+            &ids(&[]),
+            "ko"
+        )
+        .is_err());
+        assert_eq!(
+            rw("![도표][diag]\n\n[diag]: img/diagram.png\n"),
+            "![도표][diag]\n\n[diag]: img/diagram.png\n"
         );
         assert_eq!(rw("![img](img/diagram.png)"), "![img](img/diagram.png)");
     }
