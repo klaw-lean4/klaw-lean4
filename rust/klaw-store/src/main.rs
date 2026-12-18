@@ -1,15 +1,15 @@
 //! `klaw-store` CLI (`#388` Part 2):
 //! - `klaw-store verify [--store] <STORE_DIR>`
-//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]`
+//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND]`
 
-use klaw_store::ingest::{ingest_build_dir, merge_sub_stores};
+use klaw_store::ingest::{ingest_build_dir_with_kind, merge_sub_stores};
 use klaw_store::manifest::verify_store;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
     );
 }
 
@@ -54,6 +54,7 @@ fn main() -> ExitCode {
             let mut build_out: Option<String> = None;
             let mut store_dir: Option<String> = None;
             let mut snap_date: Option<String> = None;
+            let mut kind: Option<String> = None;
             let mut abrv_file: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
@@ -68,6 +69,10 @@ fn main() -> ExitCode {
                     }
                     "--snap-date" if i + 1 < args.len() => {
                         snap_date = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--kind" if i + 1 < args.len() => {
+                        kind = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "--abrv" if i + 1 < args.len() => {
@@ -89,7 +94,12 @@ fn main() -> ExitCode {
                 let _ = std::fs::create_dir_all(&sdir);
                 let _ = std::fs::copy(af, Path::new(&sdir).join("_ls_abrv.jsonl"));
             }
-            match ingest_build_dir(Path::new(&bout), Path::new(&sdir), snap_date.as_deref()) {
+            match ingest_build_dir_with_kind(
+                Path::new(&bout),
+                Path::new(&sdir),
+                snap_date.as_deref(),
+                kind.as_deref(),
+            ) {
                 Ok(m) => {
                     println!(
                         "klaw-store ingest OK (v{}, laws={}, arts={}, edges={}, units={}/{}, norms={}, conflicts={})",
