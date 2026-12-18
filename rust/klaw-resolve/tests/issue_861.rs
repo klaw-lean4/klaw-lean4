@@ -797,3 +797,159 @@ fn probe_does_not_silently_skip_blank_lines() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 2);
 }
+
+// ---------------------------------------------------------------- 9. 판정 리뷰 후속 (#874)
+
+#[test]
+fn jung_between_law_name_and_citation_still_links_but_sentence_end_does_not() {
+    let ctx = std_ctx();
+    // 차단: `갑법 중 제5조`·약칭 `기준법 중 제5조`는 갑법으로 이어진다.
+    let out = resolve_one(&one("갑법 중 제5조에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("G"), 5000, 0, 0, 0)], "갑법 중: {:?}", triples(&out));
+    let out = resolve_one(
+        &one("「갑법」을 이하 \"기준법\"이라 한다. 기준법 중 제5조에 따른다."),
+        &ctx,
+    );
+    assert_eq!(triples(&out), vec![(Some("G"), 5000, 0, 0, 0)], "기준법 중: {:?}", triples(&out));
+    // 문장 끝 과잉 연결 차단은 유지한다.
+    let out = resolve_one(&one("갑법. 제5조에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("T"), 5000, 0, 0, 0)], "갑법.: {:?}", triples(&out));
+}
+
+#[test]
+fn later_this_article_redefinition_overrides_earlier_alias_definition() {
+    let ctx = std_ctx();
+    // 비차단 1: 앞선 「갑법」 정의와 같은 별칭을 뒤에서 `이 조에서`로 다시 정의하면
+    // 그 뒤 인용은 자기 법령(시험법)을 가리킨다.
+    let l = law(
+        "T",
+        "시험법",
+        vec![art(
+            1000,
+            "제1조(목적) 「갑법」(이하 \"기준법\"이라 한다) 기준법 제5조에 따른다. 이하 이 조에서 \"기준법\"이라 한다. 기준법 제6조에 따른다.",
+            vec![],
+        )],
+    );
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(
+        triples(&out),
+        vec![(Some("G"), 5000, 0, 0, 0), (Some("T"), 6000, 0, 0, 0)],
+        "뒤 재정의가 무시됐다: {:?}",
+        triples(&out)
+    );
+}
+
+#[test]
+fn possessive_owner_combines_with_subordinate_token_and_kinds_must_match() {
+    let ctx = ctx_of(&[
+        ("G", "법률", "갑법", &[5000]),
+        ("GD", "대통령령", "갑법 시행령", &[5000]),
+        ("GR", "부령", "갑법 시행규칙", &[5000]),
+        ("GA", "법률", "건축법", &[5000]),
+        ("GA2", "대통령령", "건축법 시행령", &[5000]),
+        ("GA3", "부령", "건축법 시행규칙", &[5000]),
+    ]);
+    let build = |name: &str, text: &str| law("T", name, vec![art(1000, &format!("제1조(목적) {text}"), vec![])]);
+    // 비차단 2: 소유 법령이 앞에 있으면 결합한 이름이 먼저다(자기 모 시행령으로 가지 않는다).
+    let out = resolve_one(&build("건축법 시행규칙", "「갑법」의 시행령 제5조에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("GD"), 5000, 0, 0, 0)], "「갑법」의 시행령: {:?}", triples(&out));
+    let out = resolve_one(&build("건축법 시행규칙", "갑법의 시행령 제5조에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("GD"), 5000, 0, 0, 0)], "갑법의 시행령: {:?}", triples(&out));
+    let out = resolve_one(&build("건축법", "갑법의 시행규칙 제5조에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("GR"), 5000, 0, 0, 0)], "갑법의 시행규칙: {:?}", triples(&out));
+    // 총리령은 부령(시행규칙)으로 갈아치우지 않고 이름만 남긴다.
+    let out = resolve_one(&build("건축법", "총리령 제5조에 따른다."), &ctx);
+    assert_eq!(out.refs.len(), 1, "총리령: {:?}", triples(&out));
+    assert_eq!(out.refs[0].dst_name, "총리령");
+    assert_eq!(out.refs[0].dst, None, "총리령이 부령으로 연결됐다");
+    // 대통령령은 령으로 끝나는 아무 자기 문서가 아니라 시행령·대통령령일 때만 자기 자신이다.
+    let out = resolve_one(&build("시험령", "대통령령 제5조에 따른다."), &ctx);
+    assert_eq!(out.refs.len(), 1, "시험령의 대통령령: {:?}", triples(&out));
+    assert_eq!(out.refs[0].dst, None, "시험령이 대통령령 자기 자신으로 연결됐다");
+    let out = resolve_one(&build("건축법 시행령", "대통령령 제5조에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("T"), 5000, 0, 0, 0)], "시행령의 대통령령: {:?}", triples(&out));
+}
+
+#[test]
+fn own_article_citation_at_body_start_is_not_stripped_as_heading() {
+    let ctx = std_ctx();
+    // 비차단 3: 제목 괄호 없이 자기 조 인용으로 시작하면 인용을 남긴다.
+    let l = law("T", "시험법", vec![art(3000, "제3조에 따라 신고하여야 한다.", vec![])]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("T"), 3000, 0, 0, 0)], "제3조에: {:?}", triples(&out));
+    // 머리말(공백·괄호 뒤)은 여전히 벗긴다.
+    let l = law("T", "시험법", vec![art(3000, "제3조(신고) 제5조에 따라 신고하여야 한다.", vec![])]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("T"), 5000, 0, 0, 0)], "제3조(신고): {:?}", triples(&out));
+    let l = law("T", "시험법", vec![art(3000, "제3조 신고는 제5조에 따른다.", vec![])]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("T"), 5000, 0, 0, 0)], "제3조 신고: {:?}", triples(&out));
+}
+
+#[test]
+fn parenthesized_item_list_under_para_and_deep_nesting_are_bounded() {
+    let ctx = std_ctx();
+    // 비차단 4: 항 아래 호 목록도 받는다.
+    let out = resolve_one(&one("「갑법」 제3조(제1항(제1호·제2호))에 따른다."), &ctx);
+    let t = triples(&out);
+    assert!(
+        t.contains(&(Some("G"), 3000, 1, 1000, 0)) && t.contains(&(Some("G"), 3000, 1, 2000, 0)),
+        "항 아래 호 목록 소실: {t:?}"
+    );
+    // 깊은 중첩은 스택 오버플로 없이 거절된다(인용 자체는 남는다).
+    let deep = format!("「갑법」 제3조({}제1항{})에 따른다.", "제1항(".repeat(200), ")".repeat(200));
+    let out = resolve_one(&one(&deep), &ctx);
+    assert!(out.refs.iter().any(|r| r.dst_art == 3000), "깊은 중첩: {:?}", triples(&out));
+}
+
+#[test]
+fn reversed_wave_range_makes_no_endpoint_and_start_branch_is_not_fabricated() {
+    let ctx = std_ctx();
+    // 비차단 5 뒤쪽: 역전 물결표 범위는 끝점을 만들지 않는다.
+    assert_eq!(annex_vals(&one("별지 제3~1호서식에 따른다.")), vec![(2, 3000)]);
+    assert_eq!(annex_vals(&one("서식 제3~1호에 따른다.")), vec![(2, 3000)]);
+    // 비차단 5 앞쪽 반박 고정: 시작점 가지번호 뒤(제1호의4…)의 존재는 범위 표기만으로
+    // 알 수 없으므로 만들지 않는다. 본번 중간값만 전개한다.
+    let out = resolve_one(&one("「갑법」 제5조제1호의3부터 제3호까지에 따른다."), &ctx);
+    let items: Vec<i64> = out.refs.iter().map(|r| r.dst_item).collect();
+    assert_eq!(items, vec![1003, 2000, 3000], "{items:?}");
+    assert_eq!(
+        annex_vals(&one("별표 1의3부터 별표 3까지에 따른다.")),
+        vec![(1, 1003), (1, 2000), (1, 3000)]
+    );
+}
+
+#[test]
+fn annex_branch_numbers_must_be_below_1000() {
+    // 비차단 6: 별표·별지 가지번호 1000 이상은 다음 본번과 겹치므로 만들지 않는다.
+    assert!(annex_vals(&one("별표 1의1000에 따른다.")).is_empty());
+    assert!(annex_vals(&one("별표 1-1000에 따른다.")).is_empty());
+    assert!(annex_vals(&one("서식 제1호의1000에 따른다.")).is_empty());
+    assert!(annex_vals(&one("별지 제1호의1000서식에 따른다.")).is_empty());
+    // 1000 미만은 유지한다.
+    assert_eq!(annex_vals(&one("별표 1의999에 따른다.")), vec![(1, 1999)]);
+}
+
+#[test]
+fn annex_self_reference_needs_a_name_boundary() {
+    // 비차단 7: 자기 이름 `시험법`에 창 끝 `재시험법`이 오면 타법 가드를 건너뛰지 않는다.
+    let build = |name: &str, text: &str| law("T", name, vec![art(1000, &format!("제1조(목적) {text}"), vec![])]);
+    assert!(
+        annex_vals(&build("시험법", "재시험법 별표 1에 따른다.")).is_empty(),
+        "재시험법 별표가 자기 별표로 통과했다"
+    );
+    assert_eq!(annex_vals(&build("시험법", "시험법 별표 1에 따른다.")), vec![(1, 1000)]);
+}
+
+#[test]
+fn mok_and_unit_boundary_accept_copula_particles() {
+    let ctx = std_ctx();
+    // 비차단 8: 서술격 조사 연쇄 뒤 목도 받는다.
+    for tail in ["가 목이다.", "가 목이며, 따른다.", "가 목이고, 따른다.", "가 목이라 한다."] {
+        let out = resolve_one(&one(&format!("「갑법」 제1조제1항제1호 {tail}")), &ctx);
+        assert_eq!(triples(&out), vec![(Some("G"), 1000, 1, 1000, 1)], "{tail}: {:?}", triples(&out));
+    }
+    // 단위 경계도 같은 함수다: `의 3년이다`는 가지번호가 아니라 수량이다.
+    let out = resolve_one(&one("「갑법」 제1조제1호 의 3년이다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("G"), 1000, 0, 1000, 0)], "3년이다: {:?}", triples(&out));
+}

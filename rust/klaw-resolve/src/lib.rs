@@ -543,6 +543,8 @@ fn is_range_gap(gap: &str, after_end: &str) -> bool {
 
 /// 호 코드(`1000 * 본번 + 가지번호`) 범위의 중간 호 코드들을 돌려준다 (#582, #861).
 /// 끝점에 가지번호가 있어도 중간 본번을 빠뜨리지 않는다: `제1호부터 제3호의2까지` → 2호, 3호.
+/// 시작점 가지번호 뒤(`제1호의3부터`의 `제1호의4`…)는 범위 표기만으로 존재를 알 수 없어
+/// 만들지 않는다 (#874 판정 리뷰 비차단 5 앞쪽 반박: 다음이 곧바로 `제2호`일 수 있다).
 fn mid_item_codes(lo: i64, hi: i64) -> Vec<i64> {
     if lo <= 0 || hi <= lo {
         return Vec::new();
@@ -794,6 +796,14 @@ fn parse_subs(seg: &str) -> Vec<[String; 2]> {
 
 /// 괄호 안 병렬 항·호·목 목록을 읽는다 (#628, #861). 중첩 괄호(`제1항(가목·나목)`), 전각 괄호, 가지번호를 받는다.
 fn parse_unit_list(inner: &str) -> Option<Vec<(i64, i64, i64)>> {
+    parse_unit_list_depth(inner, 0)
+}
+
+fn parse_unit_list_depth(inner: &str, depth: usize) -> Option<Vec<(i64, i64, i64)>> {
+    // #874: 머리말 괄호 안 깊은 중첩(`제1항(제1항(…))`)에서 재귀가 스택을 넘지 않게 상한을 둔다.
+    if depth > 16 {
+        return None;
+    }
     let s = inner;
     let n = s.len();
     let ws = |mut p: usize| -> usize {
@@ -892,7 +902,7 @@ fn parse_unit_list(inner: &str) -> Option<Vec<(i64, i64, i64)>> {
             let (open, close) = if s[q..].starts_with('(') { ('(', ')') } else { ('（', '）') };
             let end = balanced_paren_end(&s[q..], open, close)?;
             let sub_inner = &s[q + open.len_utf8()..q + end - close.len_utf8()];
-            subs = parse_unit_list(sub_inner)?;
+            subs = parse_unit_list_depth(sub_inner, depth + 1)?;
             p = q + end;
         }
         if subs.is_empty() {
@@ -900,7 +910,8 @@ fn parse_unit_list(inner: &str) -> Option<Vec<(i64, i64, i64)>> {
         } else {
             for (sp, si, sm) in subs {
                 let (np, ni) = if bp != 0 && si != 0 {
-                    return None;
+                    // #874: 항 아래 호 목록(`제1항(제1호·제2호)`)도 받는다.
+                    (bp, si)
                 } else if bp != 0 && sp != 0 {
                     return None;
                 } else if bp != 0 {
@@ -1330,7 +1341,11 @@ fn collect_defs_in_text(
     if !text.contains("이하") && !text.contains("이 ") && !text.contains("이\t") {
         return out;
     }
-    let mut defined: HashSet<String> = HashSet::new();
+    // #874: 같은 별칭의 뒤 재정의도 위치 순으로 모두 모은다. 같은 정의가 여러 갈래에
+    // 겹쳐 잡힌 경우(끝 위치가 2글자 이내)만 앞 갈래 우선순위로 한 번만 남긴다.
+    let already = |out: &Vec<AliasDef>, al: &str, pos: usize| {
+        out.iter().any(|d| d.alias == al && d.pos.abs_diff(pos) <= 2)
+    };
     // 1) 「X」 … (이하 [이 조/항…에서] "별칭"이라 한다) — 괄호 유무·조사·범위 포함
     for c in alias_def_rx().captures_iter(text) {
         let nm = norm(c.name("nm").unwrap().as_str());
@@ -1339,7 +1354,6 @@ fn collect_defs_in_text(
             continue;
         }
         let pos = nchars(&text[..c.get(0).unwrap().end()]);
-        defined.insert(al.clone());
         out.push(mk(pos, al, nm, vec![], c.name("su").map(|m| m.as_str())));
     }
     // 2) 「A」 및 「B」를 이하 "X"라 한다 (복합 약칭)
@@ -1354,25 +1368,26 @@ fn collect_defs_in_text(
             continue;
         }
         let pos = nchars(&text[..c.get(0).unwrap().end()]);
-        defined.insert(al.clone());
+        // 복합 정의는 같은 자리의 단일 정의(마지막 이름만) 뒤에 적용돼 나머지 목록까지 덮는다.
         out.push(mk(pos, al, names[0].clone(), names[1..].to_vec(), c.name("su").map(|m| m.as_str())));
     }
-    // 3) `이하 이 조(항)에서 "X"라 한다`·`이 조에서는 "X"라 한다` — 앞선 정의에 없는 별칭만.
+    // 3) `이하 이 조(항)에서 "X"라 한다`·`이 조에서는 "X"라 한다` — 앞선 정의가 있어도
+    // 뒤 재정의로 수집한다 (#874).
     for c in alias_def_this_rx().captures_iter(text) {
         let a = norm(c.name("al").unwrap().as_str());
-        if a.is_empty() || defined.contains(&a) || own_for_this.is_empty() {
+        if a.is_empty() || own_for_this.is_empty() {
             continue;
         }
         let pos = nchars(&text[..c.get(0).unwrap().end()]);
-        defined.insert(a.clone());
-        out.push(mk(pos, a, own_for_this.to_string(), vec![], c.name("su").map(|m| m.as_str())));
+        if !already(&out, &a, pos) {
+            out.push(mk(pos, a, own_for_this.to_string(), vec![], c.name("su").map(|m| m.as_str())));
+        }
     }
     // 4) 낫표 없는 약칭·홑따옴표 약칭·`이하에서` 표기
     for (pos, al, target, su) in collect_aliases(text, ctx) {
-        if defined.contains(&al) {
+        if already(&out, &al, pos) {
             continue;
         }
-        defined.insert(al.clone());
         let su_s = match su {
             1 => Some("조"),
             2 => Some("항"),
@@ -1380,6 +1395,7 @@ fn collect_defs_in_text(
         };
         out.push(mk(pos, al, target, vec![], su_s));
     }
+    out.sort_by_key(|d| d.pos); // stable: 같은 자리에서는 갈래 우선순위 유지
     out
 }
 
@@ -1408,12 +1424,18 @@ fn bare_law_before(
             spans.push((t.ci(base + mm.start()), t.ci(base + mm.end()), w));
         }
     }
-    if spans.last().map_or(false, |s| s.2 == "중") {
-        spans.pop();
-    }
+    // #874: 떼어낸 `중`은 인접 검사에서도 제외한다(`갑법 중 제5조`·`기준법 중 제5조`).
+    let jung = if spans.last().map_or(false, |s| s.2 == "중") {
+        spans.pop()
+    } else {
+        None
+    };
     // 인접 검사: 마지막 이름과 인용 사이에 공백 말고 다른 글자가 없어야 한다 (#861: `갑법. 제5조` 과잉 연결 차단).
     let adjacent = match spans.last() {
-        Some(s) => strip(t.sl(s.1, scan_pos)).is_empty(),
+        Some(s) => match jung {
+            Some(j) => strip(t.sl(s.1, j.0)).is_empty() && strip(t.sl(j.1, scan_pos)).is_empty(),
+            None => strip(t.sl(s.1, scan_pos)).is_empty(),
+        },
         None => false,
     };
     let words: Vec<&str> = spans.iter().map(|s| s.2).collect();
@@ -1669,6 +1691,13 @@ fn strip_art_heading(s: &str, own_code: i64) -> &str {
     }
     if let Some(end) = consumed_branch_end {
         p = &s[end..];
+    }
+    // #874: 머리말은 뒤가 공백·괄호·끝일 때만 벗긴다. `제3조에 따라…`(제3조, 제목 없음)처럼
+    // 조사가 바로 붙으면 자기 조 인용이므로 남긴다.
+    match p.chars().next() {
+        None => return p,
+        Some(c) if is_space(c) || c == '(' || c == '（' => {}
+        Some(_) => return s,
     }
     let after_sp = p.trim_start_matches(is_space);
     if let Some((open, close)) = after_sp.chars().next().and_then(|c| match c {
@@ -2744,6 +2773,16 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     // 그 이름으로 잇고, 없으면 이름만 남긴다(dst 없음). 자기 규칙으로 보정하는 것은
                     // 맨 `부령` 과 자기 법 이름의 줄기와 맞는 `X부령`(환경시험법→환경부령) 뿐이다.
                     let mut tg = unit_alias.get(r.as_str()).map(|x| x.0.clone());
+                    // #874: `「갑법」의 시행령 제5조`·`갑법의 시행령 제5조`처럼 소유 법령이 앞에
+                    // 있으면 결합한 이름(`갑법시행령`)을 먼저 찾는다. 자기 모 시행령으로 가지 않는다.
+                    if tg.is_none() && matches!(r.as_str(), "시행령" | "시행규칙") {
+                        let (owners, _) = bare_law_before(ctx, &t, m_start, &unit_alias);
+                        if let Some(owner) = owners.last() {
+                            if ends_any(owner, LAW_ONLY_SUF) || owner.ends_with("조례") {
+                                tg = Some(format!("{owner}{r}"));
+                            }
+                        }
+                    }
                     if tg.is_none() {
                         if let Some(x) = par.get(r.as_str()) {
                             if ctx.lookup_law_for(x, &l.org).is_some() && !(r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
@@ -2754,7 +2793,8 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     if tg.is_none() {
                         let keys: &[&str] = match r.as_str() {
                             "부령" => &["부령"],
-                            "총리령" => &["부령"],
+                            // #874: 총리령은 부령 키로 갈아치우지 않는다. 종류가 맞는 키만 본다.
+                            "총리령" => &["총리령"],
                             "대통령령" | "시행령" => &["영", "법시행령", "이법시행령"],
                             "시행규칙" => &["규칙", "법시행규칙", "이법시행규칙"],
                             _ => &[],
@@ -2772,7 +2812,11 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     if tg.is_none() {
                         let self_ok = match r.as_str() {
                             "법" => ends_any(own, &["법", "법률"]),
-                            "영" | "시행령" | "대통령령" => own.ends_with('령'),
+                            "영" => own.ends_with('령'),
+                            // #874: 대통령령은 령으로 끝나는 아무 문서가 아니라 시행령·대통령령일 때만 자기 자신이다.
+                            "시행령" => own.ends_with("시행령"),
+                            "대통령령" => own.ends_with("시행령") || own.ends_with("대통령령"),
+                            "총리령" => own.ends_with("총리령"),
                             "규칙" | "시행규칙" => own.ends_with("규칙"),
                             "조례" => own.ends_with("조례"),
                             _ => false,
@@ -2796,6 +2840,10 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                                 None => r.clone(),
                             });
                         }
+                    }
+                    // #874: 종류가 맞는 대상이 없으면 명시 `*부령` 처리와 같이 이름만 남긴다.
+                    if tg.is_none() && matches!(r.as_str(), "대통령령" | "총리령" | "시행령" | "시행규칙" | "부령") {
+                        tg = Some(r.clone());
                     }
                     let Some(tg) = tg else {
                         prev_end = Some(m_end);
@@ -3411,6 +3459,7 @@ pub fn annex_rx(kind: u8) -> Result<&'static Regex, String> {
 
 /// 별표·별지 코드(`1000 * 본번 + 가지번호`) 범위의 중간 값들 (#582, #861).
 /// 끝점에 가지번호가 있어도 중간 본번을 빠뜨리지 않는다: `별표 1부터 별표 3의2까지` → 별표 2, 별표 3.
+/// 시작점 가지번호 뒤는 호와 같은 이유로 만들지 않는다 (#874).
 fn mid_annex_pairs(pm: i64, ps: i64, cm: i64, cs: i64) -> Vec<(i64, i64)> {
     if pm <= 0 || (cm, cs) <= (pm, ps) {
         return Vec::new();
@@ -3466,7 +3515,12 @@ fn annex_self_reference(window: &str, own: &str) -> bool {
         }
     }
     let wn = norm(w);
-    wn.ends_with(own)
+    // #874: 이름 앞 글자 경계를 본다. 자기 이름 `시험법`에 창 끝 `재시험법`이 오면
+    // 다른 법령 이름의 꼬리이므로 자기 문서로 보지 않는다.
+    match wn.strip_suffix(own) {
+        Some(head) => !head.chars().next_back().is_some_and(is_hangul),
+        None => false,
+    }
 }
 
 /// `annex_refs([l])` 의 한 법령 몫.
@@ -3539,6 +3593,32 @@ pub fn annex_scan(l: &Law) -> Result<Option<Vec<Annex>>, String> {
                     Some(x) => Some(klaw_xml::py::py_int(x.as_str())?),
                     None => None,
                 };
+                // #874: 별표·별지 가지번호 1000 이상은 다음 본번과 겹치므로 레코드를 만들지 않는다.
+                // `서식 제1호의1000`처럼 가지번호가 맞춤 밖에 남는 표기도 같은 이유로 거른다.
+                let tail_branch_bad = {
+                    let tail = t.sl(e, e + 16);
+                    let tail = tail.trim_start_matches(is_space);
+                    match tail.strip_prefix('의') {
+                        Some(rest) => {
+                            let digits: String = rest
+                                .trim_start_matches(is_space)
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            digits.len() > 3 || digits.parse::<i64>().map_or(false, |v| v >= 1000)
+                        }
+                        None => false,
+                    }
+                };
+                let branch_bad = tail_branch_bad
+                    || match &b {
+                        Int::Small(v) => *v >= 1000,
+                        Int::Big(_) => true,
+                    };
+                if branch_bad {
+                    prev_annex = None;
+                    continue;
+                }
                 let cur_pair = match (&a, &b) {
                     (Int::Small(am), Int::Small(bm)) => Some((*am, *bm)),
                     _ => None,
@@ -3572,7 +3652,9 @@ pub fn annex_scan(l: &Law) -> Result<Option<Vec<Annex>>, String> {
                 let mut last_e = e;
                 let mut last_pair = cur_pair;
                 // #861: 한 맞춤 안의 범위(`별지 제1~3호서식`): 첫값·중간·끝값을 차례로 낸다.
+                // #874: 역전 물결표 범위(`별지 제3~1호서식`)는 끝점을 만들지 않는다.
                 if let (Some(Int::Small(rm)), Int::Small(am), Int::Small(bm)) = (&range_end, &a, &b) {
+                    if rm > am {
                     for (mm, ms2) in mid_annex_pairs(*am, *bm, *rm, 0) {
                         out.push(Annex {
                             art: code.clone(),
@@ -3594,6 +3676,7 @@ pub fn annex_scan(l: &Law) -> Result<Option<Vec<Annex>>, String> {
                         to: sub_to.clone(),
                     });
                     last_pair = Some((*rm, 0));
+                    }
                 }
                 // `별표 1 내지 3`, `별표 1·2`, `별표 1부터 3까지` 처럼 `별표` 생략 목록·범위를 전개한다 (#582).
                 if kd == 1 {
@@ -3619,6 +3702,12 @@ pub fn annex_scan(l: &Law) -> Result<Option<Vec<Annex>>, String> {
                             Some(x) => klaw_xml::py::py_int(x.as_str())?,
                             None => Int::Small(0),
                         };
+                        if match &nb {
+                            Int::Small(v) => *v >= 1000,
+                            Int::Big(_) => true,
+                        } {
+                            break;
+                        }
                         let step_e = t.ci(t.byte(last_e) + bm0.end());
                         let next_pair = match (&na, &nb) {
                             (Int::Small(am), Int::Small(bm)) => Some((*am, *bm)),
