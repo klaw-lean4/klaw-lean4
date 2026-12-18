@@ -171,28 +171,49 @@ fn split_env_tokens(line: &str) -> Vec<String> {
     out
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn expand_env_vars(s: &str) -> String {
     let mut out = String::new();
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let start = i + 2;
+                if start < bytes.len() && is_ident_start(bytes[start]) {
+                    let mut end = start + 1;
+                    while end < bytes.len() && is_ident_cont(bytes[end]) {
+                        end += 1;
+                    }
+                    if end < bytes.len() && bytes[end] == b'}' {
+                        if let Ok(val) = std::env::var(&s[start..end]) {
+                            out.push_str(&val);
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            } else if i + 1 < bytes.len() && is_ident_start(bytes[i + 1]) {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len() && is_ident_cont(bytes[end]) {
+                    end += 1;
+                }
+                if let Ok(val) = std::env::var(&s[start..end]) {
+                    out.push_str(&val);
+                }
+                i = end;
+                continue;
+            }
+            out.push('$');
             i += 1;
-            let braced = i < bytes.len() && bytes[i] == b'{';
-            if braced {
-                i += 1;
-            }
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let name = &s[start..i];
-            if braced && i < bytes.len() && bytes[i] == b'}' {
-                i += 1;
-            }
-            if let Ok(val) = std::env::var(name) {
-                out.push_str(&val);
-            }
         } else {
             let rest = &s[i..];
             let ch = rest.chars().next().unwrap();
@@ -212,7 +233,7 @@ pub fn apply_queue_env_text(text: &str, conf: &mut BTreeMap<String, String>) {
         }
         for token in split_env_tokens(body) {
             if let Some((k, v)) = token.split_once('=') {
-                let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
+                let clean_v = expand_env_vars(v);
                 conf.insert(k.trim().to_string(), clean_v);
             }
         }
@@ -229,30 +250,87 @@ pub fn read_queue_env_file(path: &std::path::Path) -> BTreeMap<String, String> {
     out
 }
 
-/// `klaw-queue` 가 보는 `queue.env` 들(실행 파일 옆, 사용자 파일)을 같은 규칙으로 읽어 합친다.
+fn find_prog_in_path(prog: &str) -> Option<PathBuf> {
+    if prog.contains('/') {
+        let p = PathBuf::from(prog);
+        return p.exists().then_some(p);
+    }
+    let path_os = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(prog);
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_queue_bin_for_env() -> Option<PathBuf> {
+    if let Some(q) = env_nonempty("KLAW_QUEUE") {
+        let q = q.trim();
+        if let Some(p) = find_prog_in_path(q) {
+            return Some(p);
+        }
+    }
+    if let Some(p) = find_prog_in_path("klaw-queue") {
+        return Some(p);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("klaw-queue");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+    let local = crate::home_dir().join(".local/bin/klaw-queue");
+    if local.exists() {
+        return Some(local);
+    }
+    None
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, p: PathBuf) {
+    if !paths.contains(&p) {
+        paths.push(p);
+    }
+}
+
+/// `klaw-queue` 가 보는 `queue.env` 들(심링크를 따라간 `klaw-queue` 실행 파일 옆 공용 파일 →
+/// 사용자 파일)을 같은 규칙으로 읽고 프로세스 환경변수(`QUEUE_*`, `KLAW_BUILD_LOCK`,
+/// `KLAW_NOTIFY_WEBHOOK`)를 덮어쓴다 (#903).
 pub fn load_queue_env() -> BTreeMap<String, String> {
     let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
+    if let Some(qbin) = resolve_queue_bin_for_env() {
+        let real = fs::canonicalize(&qbin).unwrap_or(qbin);
+        if let Some(dir) = real.parent() {
+            push_unique_path(&mut paths, dir.join("queue.env"));
+        }
+    } else if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
         if let Some(dir) = exe.parent() {
-            paths.push(dir.join("queue.env"));
+            push_unique_path(&mut paths, dir.join("queue.env"));
         }
     }
     let user_env = env::var_os("KLAW_QUEUE_ENV")
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            let home = env::var_os("HOME")
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/tmp".into());
-            format!("{home}/.config/klaw/queue.env")
-        });
-    paths.push(PathBuf::from(user_env));
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::home_dir().join(".config/klaw/queue.env"));
+    push_unique_path(&mut paths, user_env);
     let mut conf = BTreeMap::new();
     for p in paths {
         let Ok(text) = fs::read_to_string(&p) else {
             continue;
         };
         apply_queue_env_text(&text, &mut conf);
+    }
+    for (k, v) in env::vars() {
+        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" || k == "KLAW_NOTIFY_WEBHOOK" {
+            conf.insert(k, v);
+        }
     }
     conf
 }
@@ -331,7 +409,11 @@ mod tests {
         std::env::set_var("KLAW_OPS_903_HOME", "/home/tester");
         let mut conf = BTreeMap::new();
         apply_queue_env_text(
-            "QUEUE_LOCK=$KLAW_OPS_903_HOME/lock\nQUEUE_OTHER=${KLAW_OPS_903_HOME}/x\n",
+            "QUEUE_LOCK=$KLAW_OPS_903_HOME/lock\n\
+             QUEUE_OTHER=${KLAW_OPS_903_HOME}/x\n\
+             QUEUE_DOLLAR='end$' # 끝에 붙은 리터럴 $\n\
+             QUEUE_SPECIAL='echo $? $1 ${} ${KLAW_OPS_903_HOME'\n\
+             QUEUE_NESTED=\"'/my dir/cmd' 'arg'\"\n",
             &mut conf,
         );
         std::env::remove_var("KLAW_OPS_903_HOME");
@@ -342,6 +424,15 @@ mod tests {
         assert_eq!(
             conf.get("QUEUE_OTHER").map(String::as_str),
             Some("/home/tester/x")
+        );
+        assert_eq!(conf.get("QUEUE_DOLLAR").map(String::as_str), Some("end$"));
+        assert_eq!(
+            conf.get("QUEUE_SPECIAL").map(String::as_str),
+            Some("echo $? $1 ${} ${KLAW_OPS_903_HOME")
+        );
+        assert_eq!(
+            conf.get("QUEUE_NESTED").map(String::as_str),
+            Some("'/my dir/cmd' 'arg'")
         );
     }
 }

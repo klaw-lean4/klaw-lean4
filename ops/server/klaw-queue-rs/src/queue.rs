@@ -68,7 +68,7 @@ fn load_conf_with(env: &[(String, String)], paths: &[PathBuf]) -> BTreeMap<Strin
         apply_env_text(&text, &mut conf);
     }
     for (k, v) in env {
-        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" {
+        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" || k == "KLAW_NOTIFY_WEBHOOK" {
             conf.insert(k.clone(), v.clone());
         }
     }
@@ -144,7 +144,7 @@ fn apply_env_text(text: &str, conf: &mut BTreeMap<String, String>) {
         }
         for token in split_env_tokens(body) {
             if let Some((k, v)) = token.split_once('=') {
-                let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
+                let clean_v = expand_env_vars(v);
                 conf.insert(k.trim().to_string(), clean_v);
             }
         }
@@ -189,28 +189,49 @@ fn split_env_tokens(line: &str) -> Vec<String> {
     out
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn expand_env_vars(s: &str) -> String {
     let mut out = String::new();
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let start = i + 2;
+                if start < bytes.len() && is_ident_start(bytes[start]) {
+                    let mut end = start + 1;
+                    while end < bytes.len() && is_ident_cont(bytes[end]) {
+                        end += 1;
+                    }
+                    if end < bytes.len() && bytes[end] == b'}' {
+                        if let Ok(val) = std::env::var(&s[start..end]) {
+                            out.push_str(&val);
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            } else if i + 1 < bytes.len() && is_ident_start(bytes[i + 1]) {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len() && is_ident_cont(bytes[end]) {
+                    end += 1;
+                }
+                if let Ok(val) = std::env::var(&s[start..end]) {
+                    out.push_str(&val);
+                }
+                i = end;
+                continue;
+            }
+            out.push('$');
             i += 1;
-            let braced = i < bytes.len() && bytes[i] == b'{';
-            if braced {
-                i += 1;
-            }
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let name = &s[start..i];
-            if braced && i < bytes.len() && bytes[i] == b'}' {
-                i += 1;
-            }
-            if let Ok(val) = std::env::var(name) {
-                out.push_str(&val);
-            }
         } else {
             let rest = &s[i..];
             let ch = rest.chars().next().unwrap();
@@ -245,8 +266,14 @@ impl Queue {
     pub fn new(conf: BTreeMap<String, String>) -> Result<Self, String> {
         let lock = conf
             .get("QUEUE_LOCK")
-            .or_else(|| conf.get("KLAW_BUILD_LOCK"))
-            .cloned()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                conf.get("KLAW_BUILD_LOCK")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .map(String::from)
             .unwrap_or_default();
         if lock.is_empty() {
             return Err("klaw-queue: 잠금 파일이 정해지지 않음 (QUEUE_LOCK 또는 KLAW_BUILD_LOCK)".into());
@@ -1655,21 +1682,22 @@ impl Queue {
     }
 }
 
-/// 웹훅 주소를 정한다(#903). `queue.env` 의 `QUEUE_NOTIFY_WEBHOOK`·`KLAW_NOTIFY_WEBHOOK`
-/// 어느 이름으로 적어도 읽고, 프로세스 환경변수의 두 이름도 읽는다.
+/// 웹훅 주소를 정한다(#903). 명령줄(`--notify-url`) → 프로세스 환경변수(`QUEUE_NOTIFY_WEBHOOK`·
+/// `KLAW_NOTIFY_WEBHOOK`) → `queue.env` 의 두 이름 순서로 읽으며(#658: 환경변수가 설정 파일을 덮어씀),
+/// 빈 값·공백뿐인 값은 다음 출처로 넘어간다.
 fn resolve_notify_webhook(
     conf: &BTreeMap<String, String>,
     notify_url: Option<&str>,
     env_klaw: Option<&str>,
     env_queue: Option<&str>,
 ) -> Option<String> {
-    notify_url
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| conf.get("QUEUE_NOTIFY_WEBHOOK").filter(|s| !s.is_empty()).cloned())
-        .or_else(|| conf.get("KLAW_NOTIFY_WEBHOOK").filter(|s| !s.is_empty()).cloned())
-        .or_else(|| env_klaw.filter(|s| !s.is_empty()).map(String::from))
-        .or_else(|| env_queue.filter(|s| !s.is_empty()).map(String::from))
+    let non_empty =
+        |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    non_empty(notify_url)
+        .or_else(|| non_empty(env_queue))
+        .or_else(|| non_empty(env_klaw))
+        .or_else(|| non_empty(conf.get("QUEUE_NOTIFY_WEBHOOK").map(String::as_str)))
+        .or_else(|| non_empty(conf.get("KLAW_NOTIFY_WEBHOOK").map(String::as_str)))
 }
 
 pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Option<&str>) {
@@ -1685,12 +1713,16 @@ pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Optio
         name, rc, dur, key_part
     );
 
-    if let Some(cmd) = q
-        .conf
-        .get("QUEUE_NOTIFY_CMD")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .or_else(|| std::env::var("QUEUE_NOTIFY_CMD").ok().filter(|s| !s.is_empty()))
+    if let Some(cmd) = std::env::var("QUEUE_NOTIFY_CMD")
+        .ok()
+        .and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()))
+        .or_else(|| {
+            q.conf
+                .get("QUEUE_NOTIFY_CMD")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
     {
         let _ = Command::new("sh")
             .args(["-c", &cmd])
@@ -2783,12 +2815,22 @@ mod tests {
         conf.insert("QUEUE_DYNAMIC".into(), "flase".into());
         assert!(conf_bool(&conf, "QUEUE_DYNAMIC", true), "모르는 값은 경고 후 기본값");
 
-        // queue.env 의 $HOME 확장은 klaw-ops env_contract 와 같은 시험 입력으로 확인한다(#903).
+        // queue.env 의 $HOME 확장·리터럴 $·중첩 따옴표는 klaw-ops env_contract 와 같다(#903).
         std::env::set_var("KLAW_QUEUE_903_HOME", "/home/queue-test");
         let mut conf = BTreeMap::new();
-        apply_env_text("QUEUE_LOCK=$KLAW_QUEUE_903_HOME/lock\n", &mut conf);
+        apply_env_text(
+            "QUEUE_LOCK=$KLAW_QUEUE_903_HOME/lock$\nQUEUE_CMD=\"'/my dir/cmd' $?\"\n",
+            &mut conf,
+        );
         std::env::remove_var("KLAW_QUEUE_903_HOME");
-        assert_eq!(conf.get("QUEUE_LOCK").map(String::as_str), Some("/home/queue-test/lock"));
+        assert_eq!(
+            conf.get("QUEUE_LOCK").map(String::as_str),
+            Some("/home/queue-test/lock$")
+        );
+        assert_eq!(
+            conf.get("QUEUE_CMD").map(String::as_str),
+            Some("'/my dir/cmd' $?")
+        );
     }
 
     #[test]
@@ -2839,12 +2881,17 @@ mod tests {
             resolve_notify_webhook(&conf2, None, None, None).as_deref(),
             Some("http://hook/queue")
         );
-        // 빈 값은 다른 출처로 넘어간다.
+        // 빈 값·공백뿐인 값은 다른 출처로 넘어간다.
         let mut conf3 = BTreeMap::new();
-        conf3.insert("QUEUE_NOTIFY_WEBHOOK".into(), "".into());
+        conf3.insert("QUEUE_NOTIFY_WEBHOOK".into(), "   ".into());
         assert_eq!(
-            resolve_notify_webhook(&conf3, None, Some("http://env/klaw"), None).as_deref(),
+            resolve_notify_webhook(&conf3, None, Some(" http://env/klaw "), None).as_deref(),
             Some("http://env/klaw")
+        );
+        // 프로세스 환경변수 KLAW_NOTIFY_WEBHOOK 이 queue.env 의 QUEUE_NOTIFY_WEBHOOK 을 덮어쓴다(#658/#903).
+        assert_eq!(
+            resolve_notify_webhook(&conf2, None, Some("http://env/override"), None).as_deref(),
+            Some("http://env/override")
         );
         assert_eq!(resolve_notify_webhook(&BTreeMap::new(), None, None, None), None);
     }

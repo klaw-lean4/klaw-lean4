@@ -10,32 +10,8 @@
 //! - 새 템플릿은 `--knp-templates` 줄 차례로, 옛 캐시와 앞 줄에 없는 열쇠만(`_knp_templates`). 더할 것이 없으면 파일을 건드리지 않습니다.
 //! - 고유 임시 파일에 쓰고 이름을 바꿉니다.
 
-/// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 는 끔, 모르는 값은 경고 후 기본값.
-fn env_flag(key: &str, default: bool) -> bool {
-    match std::env::var(key) {
-        Ok(raw) => {
-            let t = raw.trim();
-            if t.is_empty() {
-                return default;
-            }
-            match t.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" | "y" | "t" => true,
-                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
-                _ => {
-                    eprintln!("klaw-build: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
-                    default
-                }
-            }
-        }
-        Err(std::env::VarError::NotPresent) => default,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("klaw-build: {key} 값이 UTF-8 이 아니어서 기본값({default})을 씁니다");
-            default
-        }
-    }
-}
-
 use crate::conv::json_to_pv;
+use crate::env_flag;
 use crate::pickle::{enc, PV};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

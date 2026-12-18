@@ -34,7 +34,7 @@ type R<T> = Result<T, String>;
 
 /// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 등은 끔, 해석할 수 없는
 /// 값은 경고하고 기본값. 값의 존재만 보지 않는다.
-fn env_flag(key: &str, default: bool) -> bool {
+pub(crate) fn env_flag(key: &str, default: bool) -> bool {
     match std::env::var(key) {
         Ok(raw) => {
             let t = raw.trim();

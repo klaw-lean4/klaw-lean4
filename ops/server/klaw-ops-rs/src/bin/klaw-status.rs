@@ -578,13 +578,21 @@ fn relieve(
     let mem_crit = mem_lv >= 2;
     let swap_crit = matches!(vals.get("swap in").map(|x| x.1).unwrap_or("ok"), "crit" | "fatal");
 
-    let lock = cfg.get("QUEUE_LOCK").cloned().unwrap_or_else(|| {
-        // klaw-queue 와 같은 파서·같은 파일 목록으로 읽는다(#903).
-        env_contract::load_queue_env()
-            .get("QUEUE_LOCK")
-            .cloned()
-            .unwrap_or_default()
-    });
+    let lock = cfg
+        .get("QUEUE_LOCK")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            // klaw-queue 와 같은 파서·같은 파일 목록(심링크된 klaw-queue 옆 공용 파일 포함)으로 읽는다(#903).
+            let q = env_contract::load_queue_env();
+            q.get("QUEUE_LOCK")
+                .or_else(|| q.get("KLAW_BUILD_LOCK"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_default()
+        });
     if !lock.is_empty() {
         let pause = PathBuf::from(format!("{lock}.pause"));
         if (mem_warn || swap_crit) && !pause.exists() {

@@ -113,8 +113,8 @@ fn platform_defaults() -> Fonts {
 }
 
 /// 최종 글꼴을 정한다(#903): 명령줄 인자 → 환경 변수 → 플랫폼 기본값 순서.
-/// 인자가 있는 글꼴은 빈 환경 변수가 있어도 오류가 나지 않는다.
-fn resolve_fonts<F: Fn(&str) -> Option<String>>(
+/// 인자가 있는 글꼴은 빈·비UTF-8 환경 변수가 있어도 오류가 나지 않는다.
+fn resolve_fonts<F: Fn(&str) -> Result<Option<String>, String>>(
     ov: &FontOverrides,
     env_lookup: F,
 ) -> Result<Fonts, String> {
@@ -123,12 +123,12 @@ fn resolve_fonts<F: Fn(&str) -> Option<String>>(
         if let Some(v) = cli {
             return Ok(v.clone());
         }
-        match env_lookup(key) {
+        match env_lookup(key)? {
             Some(raw) => font_value(&raw, key),
             None => Ok(default.to_string()),
         }
     };
-    let hanscale = match env_lookup("GUIDE_HANMONO_SCALE") {
+    let hanscale = match env_lookup("GUIDE_HANMONO_SCALE")? {
         Some(raw) => scale_value(&raw, "GUIDE_HANMONO_SCALE")?,
         None => d.hanscale.clone(),
     };
@@ -1296,7 +1296,13 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let fonts = if md_only {
         platform_defaults()
     } else {
-        resolve_fonts(&ov, |k| std::env::var(k).ok())?
+        resolve_fonts(&ov, |k| match std::env::var(k) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(format!("{k} 환경 변수가 유효한 UTF-8 이 아닙니다"))
+            }
+        })?
     };
     Ok(Config {
         root,
@@ -1698,31 +1704,39 @@ mod tests_722 {
         };
         let fonts = resolve_fonts(&ov, |k| {
             if k == "GUIDE_MAIN_FONT" {
-                Some(String::new())
+                Err("GUIDE_MAIN_FONT 환경 변수가 유효한 UTF-8 이 아닙니다".into())
             } else {
-                None
+                Ok(None)
             }
         })
-        .expect("명령줄 인자가 빈 환경 변수보다 우선해야 한다");
+        .expect("명령줄 인자가 깨진 환경 변수보다 우선해야 한다");
         assert_eq!(fonts.main, "CLI Font");
 
         // 인자가 없으면 환경 변수를 읽는다.
         let fonts = resolve_fonts(&FontOverrides::default(), |k| {
             if k == "GUIDE_MAIN_FONT" {
-                Some("Env Font".into())
+                Ok(Some("Env Font".into()))
             } else {
-                None
+                Ok(None)
             }
         })
         .unwrap();
         assert_eq!(fonts.main, "Env Font");
 
-        // 인자도 없고 환경 변수가 빈 값이면 오류다(기존 경계 보존).
+        // 인자도 없고 환경 변수가 빈 값·비UTF-8 이면 오류다(기존 경계 보존).
         assert!(resolve_fonts(&FontOverrides::default(), |k| {
             if k == "GUIDE_MAIN_FONT" {
-                Some(String::new())
+                Ok(Some(String::new()))
             } else {
-                None
+                Ok(None)
+            }
+        })
+        .is_err());
+        assert!(resolve_fonts(&FontOverrides::default(), |k| {
+            if k == "GUIDE_MAIN_FONT" {
+                Err("GUIDE_MAIN_FONT 환경 변수가 유효한 UTF-8 이 아닙니다".into())
+            } else {
+                Ok(None)
             }
         })
         .is_err());

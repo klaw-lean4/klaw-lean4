@@ -82,3 +82,72 @@ fn issue_903_status_reads_queue_env_with_queue_rules() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_903_status_follows_symlinked_klaw_queue_shared_env() {
+    let dir =
+        std::env::temp_dir().join(format!("klaw-ops-903-shared-qenv-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    let cfg = home.join(".config/klaw");
+    let state = home.join(".local/state/klaw");
+    let bin = dir.join("bin");
+    let shared = dir.join("shared-ops");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+
+    // 개인 ~/.config/klaw/queue.env 없이, 심링크된 klaw-queue 옆 공용 queue.env 만 있는 서버 구성.
+    // status.env 에 빈 QUEUE_LOCK= 이 있어도 공용 queue.env 로 넘어가야 한다.
+    write_exec(&shared.join("klaw-queue"), "#!/bin/sh\nprintf '비어 있음\\n'\n");
+    std::os::unix::fs::symlink(shared.join("klaw-queue"), bin.join("klaw-queue")).unwrap();
+    fs::write(
+        shared.join("queue.env"),
+        "QUEUE_LOCK=$HOME/shared$.lock#comment\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg.join("status.env"),
+        "DISKS=/\nMEM_WARN=100\nCHANNEL=123\nQUEUE_LOCK=   \n",
+    )
+    .unwrap();
+
+    write_exec(&bin.join("df"), "#!/bin/sh\nprintf 'Use%%\\n 42%%\\n'\n");
+    write_exec(&bin.join("systemctl"), "#!/bin/sh\nexit 0\n");
+    write_exec(
+        &bin.join("curl"),
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"id\":\"1\"}\\n200'\n",
+    );
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_once = || {
+        Command::new(env!("CARGO_BIN_EXE_klaw-status"))
+            .arg("--check")
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env_remove("QUEUE_LOCK")
+            .env_remove("KLAW_BUILD_LOCK")
+            .env_remove("KLAW_QUEUE_ENV")
+            .env("DISCORD_BOT_TOKEN", "test-token")
+            .env("DISCORD_GUILD_ID", "1")
+            .env("KLAW_CURL_BIN", bin.join("curl"))
+            .output()
+            .expect("run klaw-status")
+    };
+    assert_eq!(run_once().status.code(), Some(0));
+    let out = run_once();
+    assert_eq!(out.status.code(), Some(0));
+
+    let expected = home.join("shared$.lock.pause");
+    assert!(
+        expected.exists(),
+        "심링크된 klaw-queue 옆 공용 queue.env 에서 QUEUE_LOCK 을 읽어야 한다"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
