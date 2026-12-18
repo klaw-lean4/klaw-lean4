@@ -12,27 +12,84 @@ fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
     h
 }
 
+/// 심볼릭 링크는 대상을 따라간다. 링크 파일이 해시에서 빠져 캐시 버전이 동결되던 경로를 막고,
+/// 깨진 링크·순환·일반 파일/디렉터리가 아닌 항목은 조용히 빼지 않고 명시 오류로 드러낸다 (#826 재리뷰).
+fn entry_kind(p: &Path) -> bool {
+    // true = 디렉터리, false = 일반 파일
+    let md = fs::metadata(p).unwrap_or_else(|x| panic!("{}: {x}", p.display()));
+    if md.is_dir() {
+        true
+    } else if md.is_file() {
+        false
+    } else {
+        panic!("일반 파일·디렉터리가 아닙니다: {}", p.display());
+    }
+}
+
+fn enter_dir(dir: &Path, visited: &mut std::collections::HashSet<PathBuf>) {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
+    if !visited.insert(canon) {
+        panic!("디렉터리 순환·별칭이 있습니다: {}", dir.display());
+    }
+}
+
 fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        let mut ents: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        ents.sort();
-        for p in ents {
-            if p.is_dir() {
-                collect_ext(&p, ext, out);
-            } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
-                out.push(p);
-            }
+    collect_ext_in(dir, ext, out, &mut std::collections::HashSet::new());
+}
+
+fn collect_ext_in(
+    dir: &Path,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    enter_dir(dir, visited);
+    let rd = fs::read_dir(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
+    let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
+    ents.sort();
+    for p in ents {
+        if entry_kind(&p) {
+            collect_ext_in(&p, ext, out, visited);
+        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(p);
+        }
+    }
+}
+
+/// 크레이트 안의 모든 일반 파일(소스·규칙 표·build.rs·Cargo.toml)을 해시에 넣는다.
+/// include_str! 데이터 파일 변경이 캐시 버전에 반영되지 않던 경로를 막는다 (#768).
+fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_all_in(dir, out, &mut std::collections::HashSet::new());
+}
+
+fn collect_all_in(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    enter_dir(dir, visited);
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let rd = fs::read_dir(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
+    let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
+    ents.sort();
+    for p in ents {
+        if matches!(p.file_name().and_then(|n| n.to_str()), Some("target" | ".git")) {
+            continue;
+        }
+        if entry_kind(&p) {
+            collect_all_in(&p, out, visited);
+        } else {
+            out.push(p);
         }
     }
 }
 
 fn collect_crate(rust_root: &Path, name: &str, out: &mut Vec<PathBuf>) {
     let dir = rust_root.join(name);
-    let toml = dir.join("Cargo.toml");
-    if toml.is_file() {
-        out.push(toml);
+    if !dir.join("Cargo.toml").is_file() {
+        panic!("크레이트가 없습니다: {}", dir.display());
     }
-    collect_ext(&dir.join("src"), "rs", out);
+    collect_all(&dir, out);
 }
 
 fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
@@ -46,10 +103,9 @@ fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
             h = fnv1a64(rel_str.as_bytes(), h);
             h = fnv1a64(&[0], h);
         }
-        if let Ok(bytes) = fs::read(f) {
-            h = fnv1a64(&bytes, h);
-            h = fnv1a64(&[0xff], h);
-        }
+        let bytes = fs::read(f).unwrap_or_else(|x| panic!("{}: {x}", f.display()));
+        h = fnv1a64(&bytes, h);
+        h = fnv1a64(&[0xff], h);
     }
     format!("{h:016x}")
 }
@@ -61,8 +117,8 @@ fn main() {
     let repo_root = rust_root.parent().unwrap_or(rust_root);
 
     // 0. klaw-build 자체 해시 (기존 KLAW_BUILD_SRC_HASH 호환)
-    let mut build_files = vec![root.join("Cargo.toml")];
-    collect_ext(&root.join("src"), "rs", &mut build_files);
+    let mut build_files = Vec::new();
+    collect_all(root, &mut build_files);
     let build_hash = hash_files(root, &mut build_files);
     println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
 
@@ -72,19 +128,21 @@ fn main() {
     let parse_ver = hash_files(repo_root, &mut parse_files);
     println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={parse_ver}");
 
-    // 2. sem_base_ver: ksem-front + ksem-earley + 규칙 표(kb_term_rules.json, norm_rules.json)
+    // 2. sem_base_ver: ksem-front + ksem-earley + klaw-sem + 규칙 표(kb_term_rules.json, norm_rules.json)
     let mut sem_files = Vec::new();
     collect_crate(rust_root, "ksem-front", &mut sem_files);
     collect_crate(rust_root, "ksem-earley", &mut sem_files);
+    collect_crate(rust_root, "klaw-sem", &mut sem_files);
     for extra in [
         rust_root.join("ksem-front/data/kb_term_rules.json"),
         rust_root.join("ksem-front/norm_rules.json"),
         rust_root.join("klaw-sem/src/lib.rs"),
         rust_root.join("klaw-sem/src/sem.rs"),
     ] {
-        if extra.is_file() {
-            sem_files.push(extra);
+        if !extra.is_file() {
+            panic!("규칙 표가 없습니다: {}", extra.display());
         }
+        sem_files.push(extra);
     }
     let sem_base_ver = hash_files(repo_root, &mut sem_files);
     println!("cargo:rustc-env=KLAW_SEM_BASE_VER={sem_base_ver}");
@@ -114,13 +172,18 @@ fn main() {
         "klaw-tables",
         "klaw-num",
         "klaw-norm",
-        "klaw-sem",
         "klaw-audit",
         "klaw-build",
     ] {
         collect_crate(rust_root, c, &mut pipe_files);
     }
     collect_ext(&repo_root.join("lean/KLawC"), "lean", &mut pipe_files);
+    for extra in [rust_root.join("Cargo.toml"), rust_root.join("Cargo.lock")] {
+        if !extra.is_file() {
+            panic!("워크스페이스 파일이 없습니다: {}", extra.display());
+        }
+        pipe_files.push(extra);
+    }
     let pipe_ver = hash_files(repo_root, &mut pipe_files);
     println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={pipe_ver}");
 

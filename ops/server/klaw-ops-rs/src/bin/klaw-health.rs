@@ -1,45 +1,26 @@
 //! 서버 자동 복구 점검: 상주 사용자 서비스(klaw-*)와 Remote Control 호스트를 점검·복구한다.
 //! Python `ops/server/bin/klaw-health`의 Rust 포팅.
+//!
+//! 점검 대상을 하나도 보지 못한 상태와 전부 정상인 상태를 구분하고, 오래 시작 중인 유닛과
+//! Remote Control 실행 실패를 기록하며, 미리보기(`--dry-run`) 종료 코드에 발견한 이상을 싣는다 (#733).
 
 use klaw_ops::{
-    home_dir, notify_discord, parse_json, read_env_file, run_cmd, run_cmd_stdout, write_atomic,
-    JVal, GREEN, YELLOW,
+    discord_configured, home_dir, notify_discord, one_line, parse_json, read_env_file, run_cmd,
+    write_atomic, JVal, GREEN, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
 use std::time::Duration;
 
-fn resident_units(skip: &BTreeSet<String>) -> Vec<String> {
-    let wants = home_dir().join(".config/systemd/user/default.target.wants");
-    let Ok(entries) = fs::read_dir(&wants) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with("klaw-") && n.ends_with(".service"))
-        .collect();
-    names.sort();
-    let mut out = Vec::new();
-    for n in names {
-        if skip.contains(&n) || n == "klaw-health.service" || n == "klaw-rc.service" {
-            continue;
-        }
-        let typ = run_cmd_stdout("systemctl", &["--user", "show", &n, "-p", "Type", "--value"]);
-        if typ == "oneshot" {
-            continue;
-        }
-        out.push(n);
-    }
-    out
-}
-
-fn state_of(unit: &str) -> String {
-    run_cmd_stdout("systemctl", &["--user", "is-active", unit])
-}
+/// `activating`·`reloading` 에 이 시간(초)을 넘게 머물면 멈춘 것으로 보고 다시 시작한다.
+const DEFAULT_STARTING_GRACE_SECS: f64 = 300.0;
+/// 알림 본문에 이름을 나열하는 상한. 넘치면 "외 N개".
+const LIST_NAMES: usize = 12;
+const DETAIL_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HealthOpts {
@@ -77,6 +58,326 @@ fn parse_skip_units(raw: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// 점검 대상 목록과, 목록을 만들면서 만난 오류 (#733).
+#[derive(Debug, Default)]
+struct Scan {
+    units: Vec<String>,
+    errors: Vec<String>,
+    read_failed: bool,
+}
+
+/// `default.target.wants` 를 읽어 상주 유닛(oneshot 이 아닌 `klaw-*`)을 고른다.
+/// 읽지 못한 사실을 빈 목록으로 감추지 않고 `read_failed`·`errors` 에 남긴다 (#733).
+fn resident_units(skip: &BTreeSet<String>) -> Scan {
+    let wants = home_dir().join(".config/systemd/user/default.target.wants");
+    let mut scan = Scan::default();
+    let entries = match fs::read_dir(&wants) {
+        Ok(e) => e,
+        Err(e) => {
+            scan.read_failed = true;
+            scan.errors
+                .push(format!("{} 를 읽지 못함: {e}", wants.display()));
+            return scan;
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("klaw-") && n.ends_with(".service") {
+                    names.push(n);
+                }
+            }
+            Err(e) => scan.errors.push(format!("목록 항목 읽기 실패: {e}")),
+        }
+    }
+    names.sort();
+    for n in names {
+        if skip.contains(&n) || n == "klaw-health.service" || n == "klaw-rc.service" {
+            continue;
+        }
+        match run_cmd("systemctl", &["--user", "show", &n, "-p", "Type", "--value"]) {
+            Ok(o) if o.status.success() => {
+                if String::from_utf8_lossy(&o.stdout).trim() == "oneshot" {
+                    continue;
+                }
+            }
+            Ok(o) => {
+                scan.errors.push(format!(
+                    "{n}: Type 을 읽지 못함(exit {})",
+                    o.status.code().unwrap_or(-1)
+                ));
+                continue;
+            }
+            Err(e) => {
+                scan.errors.push(format!(
+                    "{n}: systemctl 실행 실패: {}",
+                    one_line(&e.to_string(), DETAIL_CHARS)
+                ));
+                continue;
+            }
+        }
+        scan.units.push(n);
+    }
+    scan
+}
+
+fn state_of(unit: &str) -> Result<String, String> {
+    let out = run_cmd("systemctl", &["--user", "is-active", unit])
+        .map_err(|e| format!("systemctl 실행 실패: {}", one_line(&e.to_string(), DETAIL_CHARS)))?;
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if state.is_empty() {
+        return Err(format!("상태를 읽지 못함(exit {})", out.status.code().unwrap_or(-1)));
+    }
+    Ok(state)
+}
+
+/// 유닛이 지금 상태에 들어온 시각(부팅 뒤 마이크로초). 확인하지 못하면 `None`.
+fn enter_timestamp(unit: &str) -> Option<u64> {
+    let out = run_cmd(
+        "systemctl",
+        &[
+            "--user",
+            "show",
+            unit,
+            "-p",
+            "ActiveEnterTimestampMonotonic",
+            "--value",
+        ],
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+}
+
+/// 유닛이 지금 상태에 들어온 뒤 흐른 시간(초). 확인하지 못하면 `None`.
+fn start_age_secs(unit: &str) -> Option<f64> {
+    let entered_us = enter_timestamp(unit)?;
+    let uptime: f64 = fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let age = uptime - entered_us as f64 / 1_000_000.0;
+    if age.is_finite() && age >= 0.0 {
+        Some(age)
+    } else {
+        None
+    }
+}
+
+fn is_starting_state(state: &str) -> bool {
+    matches!(state, "activating" | "reloading")
+}
+
+/// 시작 중 유예 시간(초). `KLAW_HEALTH_STARTING_GRACE_SEC` 는 시험·디버깅용이며,
+/// 값이 없거나 숫자가 아니면 기본 5분을 쓴다.
+fn starting_grace_secs() -> f64 {
+    env::var("KLAW_HEALTH_STARTING_GRACE_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_STARTING_GRACE_SECS)
+}
+
+/// 내려갔거나 멈춘 유닛을 다시 띄우고, 결과를 고침/실패로 나눈다.
+fn restart_and_classify(
+    unit: &str,
+    before: &str,
+    fixed: &mut Vec<String>,
+    broken: &mut Vec<String>,
+) {
+    let ts_before = enter_timestamp(unit);
+    let _ = run_cmd("systemctl", &["--user", "reset-failed", unit]);
+    let _ = run_cmd("systemctl", &["--user", "start", unit]);
+    let after = match state_of(unit) {
+        Ok(s) => s,
+        Err(e) => {
+            broken.push(format!("{unit}: {before} → {e}"));
+            return;
+        }
+    };
+    if after == "active" {
+        fixed.push(format!("{unit}: {before} → active"));
+        return;
+    }
+    if is_starting_state(&after) {
+        // 다시 시작이 먹혔는지는 상태 진입 시각이 바뀌었는지로 가른다.
+        let ts_after = enter_timestamp(unit);
+        if ts_after.is_some() && ts_after != ts_before {
+            fixed.push(format!("{unit}: {before} → {after}(다시 시작함)"));
+        } else {
+            broken.push(format!("{unit}: {before} → {after} 에 머묾"));
+        }
+        return;
+    }
+    broken.push(format!("{unit}: {before} → {after}"));
+}
+
+/// `klaw-rc-start` 자리의 상태.
+#[derive(Debug, PartialEq, Eq)]
+enum RcEntry {
+    /// 점검 스크립트가 설치되어 있지 않다.
+    Missing,
+    Present,
+    /// 심볼릭 링크가 가리키는 대상이 없다.
+    Dangling(String),
+}
+
+fn rc_entry(path: &Path) -> RcEntry {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if path.exists() {
+                RcEntry::Present
+            } else {
+                let target = fs::read_link(path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "알 수 없음".to_string());
+                RcEntry::Dangling(one_line(&target, DETAIL_CHARS))
+            }
+        }
+        Ok(_) => {
+            if path.exists() {
+                RcEntry::Present
+            } else {
+                RcEntry::Missing
+            }
+        }
+        Err(_) => RcEntry::Missing,
+    }
+}
+
+/// Remote Control 점검. `rc_start` 는 `klaw-rc-start --dry-run` 을 부른다.
+fn check_remote_control(
+    rc_start: &PathBuf,
+    dry: bool,
+    fine: &mut Vec<String>,
+    fixed: &mut Vec<String>,
+    broken: &mut Vec<String>,
+) {
+    match rc_entry(rc_start) {
+        RcEntry::Missing => {}
+        RcEntry::Dangling(target) => broken.push(format!(
+            "Remote Control: klaw-rc-start 링크가 깨짐 → {target}"
+        )),
+        RcEntry::Present => {
+            let rc_str = rc_start.to_string_lossy().to_string();
+            let run = match run_cmd(&rc_str, &["--dry-run"]) {
+                Ok(r) => r,
+                Err(e) => {
+                    broken.push(format!(
+                        "Remote Control: klaw-rc-start 실행 실패: {}",
+                        one_line(&e.to_string(), DETAIL_CHARS)
+                    ));
+                    return;
+                }
+            };
+            let code = run.status.code().unwrap_or(1);
+            if code == 0 {
+                fine.push("Remote Control".to_string());
+            } else if code == 10 && dry {
+                fixed.push("Remote Control: 내려가 있음 → (dry-run) klaw-rc.service 다시 시작".to_string());
+            } else if code == 10 {
+                let _ = run_cmd("systemctl", &["--user", "reset-failed", "klaw-rc.service"]);
+                let _ = run_cmd("systemctl", &["--user", "restart", "klaw-rc.service"]);
+                thread::sleep(Duration::from_secs(5));
+                if run_cmd(&rc_str, &["--dry-run"]).map(|o| o.status.success()).unwrap_or(false) {
+                    fixed.push("Remote Control: 내려가 있어 tmux 에 다시 띄움".to_string());
+                } else {
+                    broken.push("Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임".to_string());
+                }
+            } else {
+                broken.push(format!("Remote Control: 종료 코드 {code}"));
+            }
+        }
+    }
+}
+
+fn join_capped(items: &[String], max: usize) -> String {
+    if items.is_empty() {
+        return "없음".to_string();
+    }
+    let shown = items.len().min(max);
+    let mut out = items[..shown].join(", ");
+    if items.len() > shown {
+        out.push_str(&format!(" 외 {}개", items.len() - shown));
+    }
+    out
+}
+
+/// 점검 결과 요약. `(제목, 색, 정상인가)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watch {
+    Ok,
+    ReadFailed,
+    NoTargets,
+}
+
+impl Watch {
+    fn as_str(self) -> &'static str {
+        match self {
+            Watch::Ok => "ok",
+            Watch::ReadFailed => "read_failed",
+            Watch::NoTargets => "no_targets",
+        }
+    }
+
+    fn from_str(s: &str) -> Watch {
+        match s {
+            "read_failed" => Watch::ReadFailed,
+            "no_targets" => Watch::NoTargets,
+            _ => Watch::Ok,
+        }
+    }
+}
+
+/// 종료 코드 계약: 이상을 찾아 스스로 알렸으면 1(`klaw-unit-failure` 가 중복이라
+/// 건너뜀), 이상이 있는데 알림이 나가지 못했으면 2(핸들러가 대신 알림), 이상이
+/// 없으면 0. 상태 저장 실패만으로는 1 이다(#809 리뷰).
+fn exit_code(problems: bool, state_failed: bool, notify_failed: bool) -> i32 {
+    if problems && notify_failed {
+        2
+    } else if problems || state_failed {
+        1
+    } else {
+        0
+    }
+}
+
+fn report_title(first: bool, watch: Watch, ok: bool, fixed_empty: bool, starting_empty: bool) -> String {
+    let phase = if first { "🩺 부팅 뒤 점검" } else { "🩺 자동 복구" };
+    let tail = match watch {
+        Watch::ReadFailed => "점검 목록을 읽지 못함",
+        Watch::NoTargets => "점검 대상 0건",
+        Watch::Ok => {
+            if !ok {
+                "다시 못 띄운 것 있음"
+            } else if first {
+                if !fixed_empty {
+                    "고친 것 있음"
+                } else if !starting_empty {
+                    "시작 중"
+                } else {
+                    "모두 떠 있음"
+                }
+            } else if !fixed_empty {
+                "다시 띄웠음"
+            } else {
+                "이상 없음"
+            }
+        }
+    };
+    format!("{phase}: {tail}")
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let opts = match parse_args(&args) {
@@ -102,50 +403,61 @@ fn main() {
         .map(|s| parse_skip_units(s))
         .unwrap_or_default();
 
-    let (mut fixed, mut broken, mut fine) = (Vec::new(), Vec::new(), Vec::new());
+    let grace = starting_grace_secs();
+    let scan = resident_units(&skip);
+    let (mut fixed, mut broken, mut fine, mut starting) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
-    for u in resident_units(&skip) {
-        let s = state_of(&u);
-        if matches!(s.as_str(), "active" | "activating" | "reloading") {
-            fine.push(u);
+    for u in &scan.units {
+        let state = match state_of(u) {
+            Ok(s) => s,
+            Err(e) => {
+                broken.push(format!("{u}: {e}"));
+                continue;
+            }
+        };
+        if state == "active" {
+            fine.push(u.clone());
+            continue;
+        }
+        if is_starting_state(&state) {
+            let age = start_age_secs(u);
+            if let Some(a) = age {
+                if a < grace {
+                    starting.push(format!("{u}: {state} ({}초)", a.round() as i64));
+                    continue;
+                }
+            }
+            // 오래 시작 중이거나 경과를 알 수 없으면 멈춘 것으로 보고 다시 시작한다.
+            let why = match age {
+                Some(a) => format!("{}분 넘게 {state}", (a / 60.0).round() as i64),
+                None => format!("{state}(경과 미상)"),
+            };
+            if dry {
+                fixed.push(format!("{u}: {why} → (dry-run) 다시 시작"));
+            } else {
+                restart_and_classify(u, &why, &mut fixed, &mut broken);
+            }
             continue;
         }
         if dry {
-            fixed.push(format!("{u}: {s} → (dry-run) 다시 시작"));
+            fixed.push(format!("{u}: {state} → (dry-run) 다시 시작"));
             continue;
         }
-        let _ = run_cmd("systemctl", &["--user", "reset-failed", &u]);
-        let _ = run_cmd("systemctl", &["--user", "start", &u]);
-        let s2 = state_of(&u);
-        if matches!(s2.as_str(), "active" | "activating") {
-            fixed.push(format!("{u}: {s} → {s2}"));
-        } else {
-            broken.push(format!("{u}: {s} → {s2}"));
-        }
+        restart_and_classify(u, &state, &mut fixed, &mut broken);
     }
 
-    if rc_start.exists() {
-        let rc_str = rc_start.to_string_lossy().to_string();
-        if let Ok(r) = run_cmd(&rc_str, &["--dry-run"]) {
-            let code = r.status.code().unwrap_or(1);
-            if code == 0 {
-                fine.push("Remote Control".to_string());
-            } else if code == 10 && dry {
-                fixed.push("Remote Control: 내려가 있음 → (dry-run) klaw-rc.service 다시 시작".to_string());
-            } else if code == 10 {
-                let _ = run_cmd("systemctl", &["--user", "reset-failed", "klaw-rc.service"]);
-                let _ = run_cmd("systemctl", &["--user", "restart", "klaw-rc.service"]);
-                thread::sleep(Duration::from_secs(5));
-                if run_cmd(&rc_str, &["--dry-run"]).map(|o| o.status.success()).unwrap_or(false) {
-                    fixed.push("Remote Control: 내려가 있어 tmux 에 다시 띄움".to_string());
-                } else {
-                    broken.push("Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임".to_string());
-                }
-            } else {
-                broken.push(format!("Remote Control: 종료 코드 {code}"));
-            }
-        }
-    }
+    check_remote_control(&rc_start, dry, &mut fine, &mut fixed, &mut broken);
+
+    let watch = if scan.read_failed {
+        Watch::ReadFailed
+    } else if scan.units.is_empty() {
+        Watch::NoTargets
+    } else {
+        Watch::Ok
+    };
+    let scan_failed = !scan.errors.is_empty();
+    let problems = !broken.is_empty() || scan_failed || watch != Watch::Ok;
 
     let mut st: BTreeMap<String, JVal> = fs::read_to_string(&state_path)
         .ok()
@@ -157,54 +469,86 @@ fn main() {
         .trim()
         .to_string();
     let first = st.get("boot").and_then(JVal::as_str) != Some(bid.as_str());
+    let watch_before = st
+        .get("watch")
+        .and_then(JVal::as_str)
+        .map(Watch::from_str)
+        .unwrap_or(Watch::Ok);
 
+    for e in &scan.errors {
+        println!("klaw-health: {e}");
+    }
     for l in fixed.iter().chain(broken.iter()) {
         println!("klaw-health: {l}");
     }
     if !quiet {
+        match watch {
+            Watch::ReadFailed => {
+                println!("klaw-health: 점검 목록을 읽지 못했습니다 — 대상을 확인하지 못했습니다")
+            }
+            Watch::NoTargets => {
+                println!("klaw-health: 점검 대상 0건 — 상주 klaw-* 유닛을 확인하지 못했습니다")
+            }
+            Watch::Ok => {}
+        }
         println!(
-            "klaw-health: 정상 {}, 고침 {}, 실패 {}",
+            "klaw-health: 점검 {}건, 정상 {}, 시작 중 {}, 고침 {}, 실패 {}",
+            scan.units.len(),
             fine.len(),
+            starting.len(),
             fixed.len(),
             broken.len()
         );
     }
     if dry {
-        process::exit(0);
+        // 미리보기도 발견한 이상을 종료 코드로 알린다 (#733).
+        let found = problems || !fixed.is_empty();
+        process::exit(if found { 1 } else { 0 });
     }
-    if first || !fixed.is_empty() || !broken.is_empty() {
-        let ok = broken.is_empty();
-        let title = if first {
-            if ok && fixed.is_empty() {
-                "🩺 부팅 뒤 점검: 모두 떠 있음"
-            } else if ok {
-                "🩺 부팅 뒤 점검: 고친 것 있음"
-            } else {
-                "🩺 부팅 뒤 점검: 다시 못 띄운 것 있음"
-            }
-        } else if ok {
-            "🩺 자동 복구: 다시 띄움"
-        } else {
-            "🩺 자동 복구: 다시 못 띄운 것 있음"
-        };
-        let mut lines = vec![format!(
-            "정상: {}",
-            if fine.is_empty() { "없음".to_string() } else { fine.join(", ") }
-        )];
+
+    let notify_needed = first
+        || watch != watch_before
+        || !fixed.is_empty()
+        || !broken.is_empty()
+        || scan_failed;
+    let mut state_failed = false;
+    let mut notify_failed = false;
+    if notify_needed {
+        let ok = !problems;
+        let title = report_title(first, watch, ok, fixed.is_empty(), starting.is_empty());
+        let mut lines = vec![format!("점검 대상 {}건", scan.units.len())];
+        lines.push(format!("정상: {}", join_capped(&fine, LIST_NAMES)));
+        if !starting.is_empty() {
+            lines.push(format!("시작 중: {}", join_capped(&starting, LIST_NAMES)));
+        }
         for l in &fixed {
             lines.push(format!("고침: {l}"));
         }
         for l in &broken {
             lines.push(format!("실패: {l}"));
         }
-        if notify_discord(&cfg, title, if ok { GREEN } else { YELLOW }, &lines)
-            || !cfg.contains_key("DCARD_DIR")
-        {
+        for e in &scan.errors {
+            lines.push(format!("점검 오류: {e}"));
+        }
+        let posted = notify_discord(&cfg, &title, if ok { GREEN } else { YELLOW }, &lines);
+        // 알림이 실제로 나가지 못하면(전송 실패든 이 설정에 Discord 가 없든)
+        // 스스로 알린 것이 아니므로 종료 코드 2 로 갈라 핸들러가 대신 알린다.
+        notify_failed = !posted;
+        if posted || !discord_configured(&cfg) {
             st.insert("boot".to_string(), JVal::Str(bid));
-            let _ = write_atomic(&state_path, &JVal::Obj(st).to_json());
+            st.insert("watch".to_string(), JVal::Str(watch.as_str().to_string()));
+            if let Err(e) = write_atomic(&state_path, &JVal::Obj(st).to_json()) {
+                eprintln!(
+                    "klaw-health: 상태 저장 실패: {} — 다음 실행이 같은 점검을 되풀이합니다",
+                    one_line(&e.to_string(), DETAIL_CHARS)
+                );
+                state_failed = true;
+            }
+        } else {
+            eprintln!("klaw-health: Discord 알림을 보내지 못했습니다");
         }
     }
-    process::exit(if broken.is_empty() { 0 } else { 1 });
+    process::exit(exit_code(problems, state_failed, notify_failed));
 }
 
 #[cfg(test)]
@@ -228,5 +572,60 @@ mod tests {
         assert!(skip.contains("klaw-demo.service"));
         assert!(skip.contains("klaw-keep.service"));
         assert_eq!(skip.len(), 2);
+    }
+
+    #[test]
+    fn test_report_title_tells_zero_targets_and_read_failure_733() {
+        assert_eq!(
+            report_title(true, Watch::Ok, true, true, true),
+            "🩺 부팅 뒤 점검: 모두 떠 있음"
+        );
+        assert_eq!(
+            report_title(true, Watch::Ok, true, true, false),
+            "🩺 부팅 뒤 점검: 시작 중"
+        );
+        assert_eq!(
+            report_title(false, Watch::NoTargets, false, true, true),
+            "🩺 자동 복구: 점검 대상 0건"
+        );
+        assert_eq!(
+            report_title(true, Watch::ReadFailed, false, true, true),
+            "🩺 부팅 뒤 점검: 점검 목록을 읽지 못함"
+        );
+        assert_eq!(
+            report_title(false, Watch::Ok, false, false, true),
+            "🩺 자동 복구: 다시 못 띄운 것 있음"
+        );
+        assert_eq!(
+            report_title(false, Watch::Ok, true, false, true),
+            "🩺 자동 복구: 다시 띄웠음"
+        );
+        assert_eq!(
+            report_title(false, Watch::Ok, true, true, true),
+            "🩺 자동 복구: 이상 없음"
+        );
+    }
+
+    #[test]
+    fn test_exit_code_distinguishes_unnotified_problems_809() {
+        // 이상 + 알림 성공(또는 알림 불필요) = 1: 핸들러가 중복이라 건너뛴다.
+        assert_eq!(exit_code(true, false, false), 1);
+        // 이상 + 알림 실패 = 2: 핸들러가 대신 알린다.
+        assert_eq!(exit_code(true, false, true), 2);
+        assert_eq!(exit_code(true, true, true), 2);
+        // 이상 없음: 알림(부팅 보고 등) 실패만으로는 실패로 치지 않는다.
+        assert_eq!(exit_code(false, false, true), 0);
+        assert_eq!(exit_code(false, false, false), 0);
+        // 상태 저장 실패는 기존대로 1.
+        assert_eq!(exit_code(false, true, false), 1);
+    }
+
+    #[test]
+    fn test_join_capped_733() {
+        let items: Vec<String> = (1..=20).map(|i| format!("u{i}")).collect();
+        let s = join_capped(&items, 12);
+        assert!(s.contains("u12"));
+        assert!(s.contains("외 8개"));
+        assert_eq!(join_capped(&[], 3), "없음");
     }
 }

@@ -96,8 +96,38 @@ pub(crate) fn is_spaced_mok_boundary(t: &[char], after_mok: usize) -> bool {
 pub(crate) fn is_spaced_branch_unit(t: &[char], after_digits: usize) -> bool {
     let k = skip_ws(t, after_digits);
     const UNITS: &[&str] = &[
-        "분의", "개월", "시간", "퍼센트", "호실", "세대", "가구", "리터", "배수", "이상", "이하", "초과", "미만", "이내",
-        "년", "월", "일", "분", "초", "주", "명", "인", "원", "회", "차", "배", "개", "%", "층", "평", "㎡", "톤",
+        "분의",
+        "개월",
+        "시간",
+        "퍼센트",
+        "호실",
+        "세대",
+        "가구",
+        "리터",
+        "배수",
+        "이상",
+        "이하",
+        "초과",
+        "미만",
+        "이내",
+        "년",
+        "월",
+        "일",
+        "분",
+        "초",
+        "주",
+        "명",
+        "인",
+        "원",
+        "회",
+        "차",
+        "배",
+        "개",
+        "%",
+        "층",
+        "평",
+        "㎡",
+        "톤",
     ];
     for u in UNITS {
         if starts_with_chars(t, k, u).is_some() {
@@ -227,11 +257,26 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
         let g = skip_ws(t, e0);
         for (e, num, ib, mk) in ho_cands(t, g) {
             if !la(t, e) {
-                return Some(RelPi { start: s, end: e, same, p, i: Some(num), ib, m1: mk, ..Default::default() });
+                return Some(RelPi {
+                    start: s,
+                    end: e,
+                    same,
+                    p,
+                    i: Some(num),
+                    ib,
+                    m1: mk,
+                    ..Default::default()
+                });
             }
         }
         if !la(t, e0) {
-            return Some(RelPi { start: s, end: e0, same, p, ..Default::default() });
+            return Some(RelPi {
+                start: s,
+                end: e0,
+                same,
+                p,
+                ..Default::default()
+            });
         }
     }
     // 갈래 2: (?<![\d항])제\s*I\s*호...
@@ -239,7 +284,15 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
     if lb_ok {
         for (e, num, ib, mk) in ho_cands(t, q) {
             if !la(t, e) {
-                return Some(RelPi { start: s, end: e, same, i2: Some(num), ib2: ib, m2: mk, ..Default::default() });
+                return Some(RelPi {
+                    start: s,
+                    end: e,
+                    same,
+                    i2: Some(num),
+                    ib2: ib,
+                    m2: mk,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -317,7 +370,12 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
     if same.is_none() && m > 0 && is_hangul_char(t[m - 1]) {
         return None;
     }
-    Some(MokPi { start: s, end: m + 2, same, m })
+    Some(MokPi {
+        start: s,
+        end: m + 2,
+        same,
+        m,
+    })
 }
 
 fn is_hangul_char(c: char) -> bool {

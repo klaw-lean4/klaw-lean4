@@ -106,3 +106,4 @@ td { font-variant-numeric: tabular-nums; }
 .bottom { border-top: 1px solid var(--line); color: var(--muted); font-size: .88rem; padding: 18px 0 28px; }
 .bottom p { margin: .3rem 0; }
 .mermaid { background: var(--panel); border-radius: 8px; padding: 12px; overflow-x: auto; }
+.mermaid-fallback { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: .85rem; }

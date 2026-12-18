@@ -4,8 +4,8 @@ order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+updated: 2026-12-18
+basis_commit: 6169bc8
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
@@ -31,7 +31,7 @@ keywords:
 
 | 등급 | 뜻 | 근거 | 예 |
 |---|---|---|---|
-| **A** | 구조 결함 | 원문에서 추출한 조문표 위에서 Lean 커널이 확인(추출의 정확성은 커널 밖, `docs/RIGOR.md` 9절) | 없는 조·항·호·목·별표 인용, 삭제된 조·항 인용, 중복 조문, 부칙이 없는 조문 가리킴, 누진표 구간 끊김·겹침(`bracketGap`) |
+| **A** | 구조 결함 | 원문에서 추출한 조문표 위에서 Lean 커널이 확인(추출의 정확성은 커널 밖, `docs/RIGOR.md` 9절) | 없는 조·항·호·목·별표 인용, 삭제된 조·항 인용, 중복 조문, 부칙이 없는 조문 가리킴, 누진표 구간 끊김·겹침(`bracketGap`), 첫·마지막 경계가 빈 채로 남음(`bracketOpen`) |
 | **B** | 모든 상황에서 충돌·모순 | 조건·예외·모호성 없이 어떤 상황에서도 성립함을 커널이 증명 | 무조건 의무↔금지(`clash_all`), 같은 위원회 임기 2년 vs 3년(`disjointQ_sound`) |
 | **C** | 증인 상황에서 충돌하거나, 어떤 읽기에서 충돌 | 원자를 독립으로 볼 때 충돌하는 상황 하나(증인)를 커널이 확인. 또는 어간 일치 등 휴리스틱으로 짝지은 수치·기한·과태료 | 조건이 붙은 규범 충돌 후보, 과태료 상한 초과, 기한 모순 |
 | **M** | 기계적 신호 | 커널 증명 없음. 결함이라고 단정하지 않음 | 준용 순환, 위임 미이행 후보, 법률유보 타입 오류 후보, 정의 불일치, 누진표 경계 값 불일치(`bracketJump`), 사본 조건 갈림(`copySplit`), 부칙 시행일 둘 이상(`addendumDateClash`), 문언 신호(`citeOrder`·`invalidDate`·`repeatedWord`·`paraJump`·`itemJump`), 벌칙이 인용한 조·항에 의무·금지 없음(`penaltyTargetNoDuty`) |
@@ -64,7 +64,7 @@ keywords:
 | `penalty_targets.jsonl` | 벌칙·과태료 문장이 "…을 위반한"으로 가리키는 같은 법 조·항의 모든 읽기에 의무·금지 양상이 없는 경우 (M). 집계(보류·범위 밖 포함)는 `coverage.json`의 `penalty_targets` |
 | `fines.jsonl` | 검사한 과태료 금액과 상한 목록 (상한 초과는 C; 별표 행은 `row`, `row_caps`, `src`, `amb_reason`, `para_fallback`으로 근거를 기록) |
 | `farkas_conflicts.jsonl` | 기한 모순 후보 (C)과 Farkas 승수 `lam` |
-| `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
+| `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketOpen`(A)·`bracketJump`(M) |
 | `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
 | `deleg.jsonl` | 따옴표 위임 문구마다 인용 위치와 판정(`exact`·`misplaced`·`drift`·`noDeleg`), 표기 차이(`spelling`), 시행일 어긋남(`skew`), 등급(위임 문언 없음은 A, 시행일이 기준일 뒤거나 다른 판정은 M) (#205) |
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
@@ -86,7 +86,7 @@ JSONL 파일은 기계가 읽기 좋지만 사람이 훑어보기 어렵습니�
 rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REVIEW_CARDS.md
 ```
 
-이 스크립트는 다섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`)에서 발견을 모아 다음을 자동으로 붙입니다.
+이 스크립트는 여섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`)에서 발견을 모으고, 하위 코퍼스 폴더의 같은 파일도 세 단계까지 함께 봅니다(`sem`·`ast`·`lean`·`raw`·`shards` 폴더는 제외). 객체가 아닌 줄, 상대측이 빠진 충돌, 변형이 둘 미만인 정의 충돌, 제약이 빈 Farkas 행은 카드로 만들지 않고 경고로 남깁니다. 카드는 다음을 자동으로 붙입니다.
 
 - 조 번호 코드를 한국어 라벨(`3002` → `제3조의2`)로 바꾼 제목
 - 법제처 국가법령정보센터(`law.go.kr/법령/…`) 바로가기 링크
@@ -99,7 +99,7 @@ rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REV
 rust/target/release/klaw-tools render-review --diff <이전_출력> <새_출력> --out diff.md
 ```
 
-코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
+코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 같은 항목이 1건에서 2건으로 늘어난 것도 새 항목으로 셉니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
 
 ## 4. 사람이 원문과 대조해 검토하는 절차 (`docs/REVIEW.md`)
 

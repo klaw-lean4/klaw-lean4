@@ -27,12 +27,18 @@ impl Code {
         !matches!(self, Code::S(0))
     }
 
-    /// 10진 문자열(부호 없음)에서
+    /// 10진 문자열에서 정규형 Code 를 만든다 (i64::MIN 까지 S 로 유지).
     pub fn from_dec(s: &str) -> Code {
-        let neg = s.starts_with('-');
-        let body = s.trim_start_matches('-').trim_start_matches('0');
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        let body = rest.trim_start_matches('0');
         if body.is_empty() {
             return Code::S(0);
+        }
+        if neg && body == "9223372036854775808" {
+            return Code::S(i64::MIN);
         }
         match body.parse::<i64>() {
             Ok(v) => Code::S(if neg { -v } else { v }),
@@ -46,22 +52,38 @@ impl Code {
         Code::from_dec(&s)
     }
 
-    /// JSON 숫자 → 정수. 정수가 아닌 값(실수·문자열 등)은 오류.
+    /// JSON 숫자 → 정수. 정수가 아닌 값(실수·문자열·참거짓)과 음수는 오류 (#766).
+    /// 참거짓을 0/1 로 읽으면 `dst_art: true` 가 `제0조의1` 이 되고 `code: -1000` 이
+    /// `제-1조` 로 표시되므로, 경계에서 명시 오류로 거부한다.
     pub fn from_value(v: &Value) -> Result<Code, String> {
         match v {
             Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    return Ok(Code::S(i));
-                }
-                let s = n.to_string();
-                if s.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                    Ok(Code::from_dec(&s))
+                let c = if let Some(i) = n.as_i64() {
+                    Code::S(i)
                 } else {
-                    Err(format!("정수가 아닌 번호: {s}"))
+                    let s = n.to_string();
+                    let digits = s.strip_prefix('-').unwrap_or(&s);
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        Code::from_dec(&s)
+                    } else {
+                        return Err(format!("정수가 아닌 번호: {s}"));
+                    }
+                };
+                if c.is_negative() {
+                    return Err(format!("음수 번호: {c}"));
                 }
+                Ok(c)
             }
-            Value::Bool(b) => Ok(Code::S(*b as i64)), // 파이썬 True == 1
+            Value::Bool(_) => Err(format!("참거짓은 번호가 아니다(정수를 써야 한다): {v}")),
             _ => Err(format!("정수가 아닌 번호: {v}")),
+        }
+    }
+
+    /// 0 보다 작은가 (큰 수는 음수 표시가 붙은 것만)
+    pub fn is_negative(&self) -> bool {
+        match self {
+            Code::S(v) => *v < 0,
+            Code::B(s) => s.starts_with('-'),
         }
     }
 
@@ -198,14 +220,17 @@ pub fn truthy(v: &Value) -> bool {
 }
 
 /// f-string 의 `{v}` (str(v)). 문자열·정수·None·참거짓만.
-pub fn py_str(v: &Value) -> String {
+/// 목록·객체처럼 str() 의 모양을 옮기지 않은 값은 패닉 대신 명시 오류로 돌려준다 (#766).
+pub fn py_str(v: &Value) -> Result<String, String> {
     match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => panic!("str() 를 흉내 내지 않는 값: {other}"),
+        Value::Null => Ok("None".into()),
+        Value::Bool(true) => Ok("True".into()),
+        Value::Bool(false) => Ok("False".into()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => Ok(s.clone()),
+        other => Err(format!(
+            "문자열이어야 하는 칸의 값이 문자열이 아니다(str() 로 옮기지 않는 모양): {other}"
+        )),
     }
 }
 
@@ -330,5 +355,6 @@ mod tests {
     fn code_div() {
         assert_eq!(artlabel(&Code::S(3002)), "제3조의2");
         assert_eq!(artlabel(&Code::from_dec("123456789012345678901234")), "제123456789012345678901조의234");
+        assert_eq!(Code::from_dec("-9223372036854775808"), Code::S(i64::MIN));
     }
 }

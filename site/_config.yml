@@ -1,5 +1,5 @@
 # klaw-lean4 프로젝트 사이트 (#216). 빌드: .github/workflows/pages.yml
-# 숫자와 변경 기록은 손으로 적지 않는다. scripts/site_data.py 가 빌드 때 README·CHANGELOG·VERSION 에서
+# 숫자와 변경 기록은 손으로 적지 않는다. klaw-tools site-data 가 빌드 때 README·CHANGELOG·VERSION 에서
 # _data/generated/, _includes/generated/ 를 만든다(저장소에 커밋하지 않음).
 title: klaw-lean4
 tagline: 대한민국 법령 컴파일러 · Lean 4 형식 검증기
@@ -36,6 +36,14 @@ nav:
   - { title: 릴리스, url: /releases/ }
   - { title: 설치, url: /install/ }
   - { title: English, url: /en/ }
+nav_en:
+  - { title: Overview, url: /en/ }
+  - { title: How it works, url: /how-it-works/ }
+  - { title: Results, url: /results/ }
+  - { title: Cases, url: /cases/ }
+  - { title: Releases, url: /releases/ }
+  - { title: Install, url: /install/ }
+  - { title: 한국어, url: / }
 
 defaults:
   - scope: { path: "" }

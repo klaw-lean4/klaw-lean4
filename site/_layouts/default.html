@@ -5,9 +5,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {% seo %}
+  {%- comment %} hreflang 은 한국어·영어 본문이 따로 있는 첫 화면 쌍에만 낸다. 나머지 페이지는 같은 페이지 안 영어 요약(en-summary)이라 대체 언어 주소가 없다. {%- endcomment %}
   {%- if page.alternate %}
   <link rel="alternate" hreflang="{% if lang == 'en' %}ko{% else %}en{% endif %}" href="{{ page.alternate | absolute_url }}">
   <link rel="alternate" hreflang="{{ lang }}" href="{{ page.url | absolute_url }}">
+  <link rel="alternate" hreflang="x-default" href="{% if lang == 'en' %}{{ page.alternate | absolute_url }}{% else %}{{ page.url | absolute_url }}{% endif %}">
   {%- endif %}
   <meta name="theme-color" content="#1f2a44">
   <link rel="icon" href="{{ '/assets/img/logo.svg' | relative_url }}" type="image/svg+xml">
@@ -18,13 +20,15 @@
   <a class="skip" href="#main">{% if lang == 'en' %}Skip to content{% else %}본문으로 건너뛰기{% endif %}</a>
   <header class="top">
     <div class="wrap top-row">
-      <a class="brand" href="{{ '/' | relative_url }}">
+      <a class="brand" href="{% if lang == 'en' %}{{ '/en/' | relative_url }}{% else %}{{ '/' | relative_url }}{% endif %}">
         <img src="{{ '/assets/img/logo.svg' | relative_url }}" alt="" width="28" height="28">
         <span>klaw-lean4</span>
       </a>
       <nav aria-label="{% if lang == 'en' %}Site{% else %}사이트{% endif %}">
         <ul>
-          {%- for item in site.nav %}
+          {%- assign nav = site.nav -%}
+          {%- if lang == 'en' %}{%- assign nav = site.nav_en -%}{%- endif -%}
+          {%- for item in nav %}
           {%- assign here = false -%}
           {%- if page.url == item.url -%}{%- assign here = true -%}{%- endif %}
           <li><a href="{{ item.url | relative_url }}"{% if here %} aria-current="page"{% endif %}>{{ item.title }}</a></li>
@@ -55,8 +59,33 @@
   </footer>
   {%- if page.mermaid %}
   <script type="module">
-    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-    mermaid.initialize({ startOnLoad: true, theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral" });
+    const blocks = document.querySelectorAll("pre.mermaid");
+    const sources = [...blocks].map((b) => b.textContent);
+    const showFallback = () => {
+      blocks.forEach((b, i) => {
+        b.removeAttribute("data-processed");
+        b.textContent = sources[i];
+        b.classList.add("mermaid-fallback");
+      });
+    };
+    try {
+      const { default: mermaid } = await import("https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs");
+      const render = async () => {
+        blocks.forEach((b, i) => {
+          b.classList.remove("mermaid-fallback");
+          b.removeAttribute("data-processed");
+          b.textContent = sources[i];
+        });
+        mermaid.initialize({ startOnLoad: false, theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral" });
+        await mermaid.run({ nodes: blocks });
+      };
+      await render();
+      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+        render().catch(showFallback);
+      });
+    } catch (e) {
+      showFallback();
+    }
   </script>
   {%- endif %}
 </body>

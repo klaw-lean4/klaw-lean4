@@ -502,8 +502,8 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
     let fsha: IndexMap<String, String> = match st.files_sha256.filter(|m| !m.is_empty()) {
         Some(m) => m,
         None => {
-            let mut files = crate::xml_files(&sig_str(1));
-            files.extend(crate::xml_files(&sig_str(3)));
+            let mut files = crate::xml_files(&sig_str(1))?;
+            files.extend(crate::xml_files(&sig_str(3))?);
             if files.is_empty() {
                 return Err(format!(
                     "{} 에 files_sha256 이 없고 원문 디렉터리도 찾지 못했습니다",

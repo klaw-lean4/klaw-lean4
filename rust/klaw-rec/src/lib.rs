@@ -51,30 +51,52 @@ impl LawOut {
     }
 }
 
-/// sem 캐시 읽기. `_meta` 의 sha256 이 법령의 것과 다르거나(있을 때) version 이 다르면(주었을 때) 오류.
-pub fn read_sem(path: &std::path::Path, law: &Value, version: Option<&str>) -> R<Vec<Value>> {
+/// 법령 id 를 파일 이름으로 쓸 수 있는지. 쓸 수 없으면 sem 캐시 경로가 폴더 밖을 가리킬 수 있다(#742).
+/// `recpkl::rec_path` 도 같은 판정을 쓴다(그쪽은 못 쓰는 id 를 sha256 이름으로 바꾼다).
+pub fn safe_law_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+        && !id.starts_with('.')
+        && id != ".."
+}
+
+/// sem 캐시 읽기. 다음이 하나라도 어긋나면 오류다(#742).
+/// - 첫 줄 `_meta` 가 `true` (참값 `1`·`"x"` 는 받지 않는다)
+/// - 법령의 `sha256` 이 있고 `_meta.sha256` 과 같다 (없는 법령은 다른 법령의 캐시를 받아들이지 않는다)
+/// - `_meta.version` 이 `--sem-version` 과 같다
+pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Value>> {
     let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     let mut rd = BufReader::new(f);
     let mut line = String::new();
-    rd.read_line(&mut line).map_err(|e| e.to_string())?;
-    let meta: Value = serde_json::from_str(&line).map_err(|e| format!("sem meta: {e}"))?;
-    if !truthy(meta.get("_meta")) {
-        return Err("sem cache: no _meta".into());
+    let n = rd.read_line(&mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+    if n == 0 {
+        return Err(format!("sem cache {}: 비어 있습니다", path.display()));
     }
-    if let Some(sha) = law.get("sha256") {
-        if meta.get("sha256") != Some(sha) {
-            return Err("sem cache: sha256 mismatch".into());
-        }
+    let meta: Value = serde_json::from_str(&line).map_err(|e| format!("sem meta {}: {e}", path.display()))?;
+    match meta.get("_meta") {
+        Some(Value::Bool(true)) => {}
+        _ => return Err(format!("sem cache {}: 첫 줄 _meta 가 true 가 아닙니다", path.display())),
     }
-    if let Some(v) = version {
-        if meta.get("version").and_then(|x| x.as_str()) != Some(v) {
-            return Err("sem cache: version mismatch".into());
-        }
+    let sha = match law.get("sha256") {
+        Some(Value::String(s)) if !s.is_empty() => s,
+        _ => return Err("sem cache: 법령에 sha256 이 없어 캐시를 대조할 수 없습니다".into()),
+    };
+    match meta.get("sha256") {
+        Some(Value::String(m)) if m == sha => {}
+        Some(_) => return Err("sem cache: sha256 mismatch".into()),
+        None => return Err(format!("sem cache {}: _meta 에 sha256 이 없습니다", path.display())),
+    }
+    match meta.get("version") {
+        Some(Value::String(v)) if v == version => {}
+        Some(Value::String(v)) => return Err(format!("sem cache: version mismatch ({v} != {version})")),
+        Some(_) => return Err("sem cache: version 이 문자열이 아닙니다".into()),
+        None => return Err(format!("sem cache {}: _meta 에 version 이 없습니다", path.display())),
     }
     let mut res = vec![];
-    for l in rd.lines() {
-        let l = l.map_err(|e| e.to_string())?;
-        res.push(serde_json::from_str(&l).map_err(|e| format!("sem row: {e}"))?);
+    for (i, l) in rd.lines().enumerate() {
+        let l = l.map_err(|e| format!("sem cache {}:{}: {e}", path.display(), i + 2))?;
+        res.push(serde_json::from_str(&l).map_err(|e| format!("sem row {}:{}: {e}", path.display(), i + 2))?);
     }
     Ok(res)
 }
@@ -89,20 +111,29 @@ pub fn process_rows(
 ) -> R<(Value, Records)> {
     let ctx = law_ctx(law, chains, ord_deleg)?;
     let recs = law_records(law, res, &ctx, knp)?;
-    let st = stats::stats(law, res, ctx.level, recs.qty_dropped, &recs.local_reserve)?;
+    let st = stats::stats(law, res, ctx.level, &recs)?;
     Ok((st, recs))
 }
 
 pub fn process_law(
     law: &Value,
     sem_dir: &std::path::Path,
-    version: Option<&str>,
+    version: &str,
     chains: Option<&serde_json::Map<String, Value>>,
     knp: Option<&KnpTable>,
     ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
 ) -> LawOut {
     let id = law.get("id").cloned().unwrap_or(Value::Null);
-    let path = sem_dir.join(format!("{}.jsonl", text::py_str(&id)));
+    let lid = text::py_str(&id);
+    // id 를 그대로 파일 이름에 넣으면 `../` 나 절대 경로가 sem 폴더 밖을 가리킨다. 없거나 참거짓 값이면
+    // `None.jsonl`·`True.jsonl` 같은 엉뚱한 이름을 찾는다(#742).
+    let lid = match &id {
+        Value::String(s) if safe_law_id(s) => s.clone(),
+        _ => {
+            return LawOut { id, st: None, recs: None, err: Some(format!("sem cache: 법령 id 를 파일 이름으로 쓸 수 없습니다: {lid:?}")) };
+        }
+    };
+    let path = sem_dir.join(format!("{lid}.jsonl"));
     let r = read_sem(&path, law, version).and_then(|res| process_rows(law, &res, chains, knp, ord_deleg));
     match r {
         Ok((st, recs)) => LawOut { id, st: Some(st), recs: Some(recs), err: None },
@@ -118,49 +149,77 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     for n in &r.norms {
         out.push(("norm", shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
     }
+    // 효력 기한 칸의 '존재'가 아니라 값을 본다: `expired: false`·`null`·`0` 은 만료가 아니다(#742).
     for q in &r.qtys {
-        if q.get("expired").is_none() {
+        if !truthy(q.get("expired")) {
             out.push(("qty", shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
         }
     }
     for d in &r.defs {
-        if d.get("expired").is_none() {
+        if !truthy(d.get("expired")) {
             out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
         }
     }
     for d in &r.dls {
-        if d.get("expired").is_none() {
+        if !truthy(d.get("expired")) {
             out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
         }
     }
     Ok(out)
 }
 
-/// knp 표 읽기: 줄마다 `{"text","ok","truncated","heads","keys"}`
+/// knp 표 읽기: 줄마다 `{"text","ok","truncated","heads","keys"}`.
+/// 칸의 형을 가리지 않는다: `heads`·`keys` 는 목록, `ok`·`truncated` 는 참거짓이어야 하고(둘 다 꼭 있어야 한다),
+/// 같은 `text` 가 두 번 나오면 오류다. 예전에는 `heads` 가 목록이 아니면 빈 목록으로 접고, `ok: "false"` 를 참으로,
+/// `truncated` 를 아무 형이나 받아 레코드에 그대로 실었고, 같은 text 는 마지막 줄이 조용히 이겼다(#742).
 pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let f = std::fs::File::open(path).map_err(|e| format!("knp {}: {e}", path.display()))?;
     let mut t = std::collections::HashMap::new();
-    for l in BufReader::new(f).lines() {
-        let l = l.map_err(|e| e.to_string())?;
+    for (n, l) in BufReader::new(f).lines().enumerate() {
+        let at = format!("knp {}:{}", path.display(), n + 1);
+        let l = l.map_err(|e| format!("{at}: {e}"))?;
         if l.trim().is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
-        let strs = |x: &Value| -> R<Vec<String>> {
-            x.as_array().ok_or("not a list")?.iter().map(|y| as_s(y).map(|z| z.to_string())).collect()
+        let v: Value = serde_json::from_str(&l).map_err(|e| format!("{at}: {e}"))?;
+        let strs = |x: &Value, k: &str| -> R<Vec<String>> {
+            x.as_array()
+                .ok_or_else(|| format!("{at}: {k} 가 목록이 아닙니다"))?
+                .iter()
+                .map(|y| as_s(y).map(|z| z.to_string()).map_err(|e| format!("{at}: {k}: {e}")))
+                .collect()
+        };
+        let text = match v.get("text") {
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(format!("{at}: text 가 문자열이 아닙니다")),
+            None => return Err(format!("{at}: text 가 없습니다")),
+        };
+        let ok = match v.get("ok") {
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("{at}: ok 가 참거짓이 아닙니다")),
+            None => return Err(format!("{at}: ok 가 없습니다")),
+        };
+        let truncated = match v.get("truncated") {
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("{at}: truncated 가 참거짓이 아닙니다")),
+            None => return Err(format!("{at}: truncated 가 없습니다")),
         };
         let heads = match v.get("heads") {
-            Some(Value::Array(a)) => a.iter().map(strs).collect::<R<Vec<_>>>()?,
-            _ => vec![],
-        };
-        let keys = match v.get("keys") {
-            Some(k) => strs(k)?,
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|h| strs(h, "heads"))
+                .collect::<R<Vec<_>>>()?,
+            Some(_) => return Err(format!("{at}: heads 가 목록이 아닙니다")),
             None => vec![],
         };
-        t.insert(
-            as_s(req(&v, "text")?)?.to_string(),
-            rec::Knp { ok: truthy(v.get("ok")), truncated: v.get("truncated").cloned().unwrap_or(Value::Bool(false)), heads, keys },
-        );
+        let keys = match v.get("keys") {
+            Some(k) => strs(k, "keys")?,
+            None => vec![],
+        };
+        if t.contains_key(&text) {
+            return Err(format!("{at}: 같은 text 가 두 번 나옵니다: {text:?}"));
+        }
+        t.insert(text, rec::Knp { ok, truncated: Value::Bool(truncated), heads, keys });
     }
     Ok(KnpTable::from_table(t))
 }
@@ -184,6 +243,177 @@ pub fn live_knp<S: std::hash::BuildHasher>(opt: &std::collections::HashMap<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("klaw_rec_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sem_file(dir: &std::path::Path, meta: &Value, rows: &[Value]) -> std::path::PathBuf {
+        let p = dir.join("L1.jsonl");
+        let mut s = String::new();
+        s.push_str(&serde_json::to_string(meta).unwrap());
+        s.push('\n');
+        for r in rows {
+            s.push_str(&serde_json::to_string(r).unwrap());
+            s.push('\n');
+        }
+        std::fs::write(&p, s).unwrap();
+        p
+    }
+
+    fn law_with_sha() -> Value {
+        json!({"id": "L1", "name": "시험법", "kind": "법률", "org": "", "sha256": "abc"})
+    }
+
+    fn sem_row() -> Value {
+        json!({"ok": true, "unit": "para", "art": 1000, "para": 1, "item": 0, "sent": 0, "role": "main",
+               "text": "신청인은 신청해야 한다.", "refs": [], "readings": 1,
+               "ir": [{"mod": "OBL", "subj": "신청인", "act": "신청", "obj": "", "args": [], "conds": [], "excs": []}]})
+    }
+
+    #[test]
+    fn safe_law_id_rejects_path_shaped_names() {
+        for ok in ["L001", "000001", "a.b-c_1", "ORD-2024-1"] {
+            assert!(safe_law_id(ok), "{ok}");
+        }
+        for bad in ["", "../x", "a/b", "/abs", "..", ".hidden", "a b", "x\ny", "가나다"] {
+            assert!(!safe_law_id(bad), "{bad}");
+        }
+        assert!(safe_law_id(&"a".repeat(120)));
+        assert!(!safe_law_id(&"a".repeat(121)));
+    }
+
+    #[test]
+    fn read_sem_requires_true_meta_and_matching_sha_and_version() {
+        let d = tmp("read_sem");
+        let law = law_with_sha();
+        // `1` 은 참값이지만 `_meta` 로는 받지 않는다
+        let p = sem_file(&d, &json!({"_meta": 1, "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("_meta"));
+        let p = sem_file(&d, &json!({"_meta": "x", "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("_meta"));
+        // 해시가 다르면 오류
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "zzz", "version": "v1"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("sha256"));
+        // 버전이 다르면 오류
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc", "version": "v2"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("version"));
+        // 버전이 없어도 오류
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("version"));
+        // 해시가 없는 법령은 다른 법령의 캐시를 받아들이지 않는다
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        let no_sha = json!({"id": "L1", "name": "시험법", "kind": "법률"});
+        assert!(read_sem(&p, &no_sha, "v1").unwrap_err().contains("sha256"));
+        // 빈 파일
+        let empty = d.join("empty.jsonl");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_sem(&empty, &law, "v1").unwrap_err().contains("비어"));
+        // 맞는 캐시
+        assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn process_law_rejects_ids_that_escape_the_sem_dir() {
+        let d = tmp("escape");
+        // sem 폴더 밖에 캐시를 두고 `../` 로 읽히는지 본다
+        let outside = d.join("outside.jsonl");
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"_meta": true, "sha256": "abc", "version": "v1"})).unwrap(),
+            serde_json::to_string(&sem_row()).unwrap()
+        );
+        std::fs::write(&d.join("x.jsonl"), body).unwrap();
+        std::fs::create_dir_all(d.join("sem")).unwrap();
+        std::fs::copy(&d.join("x.jsonl"), &outside).unwrap();
+        for id in [json!("../outside"), json!("/etc/passwd"), Value::Null, json!(true)] {
+            let law = json!({"id": id, "name": "시험법", "kind": "법률", "sha256": "abc"});
+            let o = process_law(&law, &d.join("sem"), "v1", None, None, None);
+            let e = o.err.unwrap_or_default();
+            assert!(e.contains("파일 이름으로 쓸 수 없습니다"), "{id}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn err_of<T>(r: R<T>) -> String {
+        match r {
+            Ok(_) => panic!("오류여야 합니다"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn read_knp_checks_types_and_duplicates() {
+        let d = tmp("read_knp");
+        let write = |name: &str, lines: &[&str]| {
+            let p = d.join(name);
+            std::fs::write(&p, lines.join("\n")).unwrap();
+            p
+        };
+        let good = "{\"text\":\"신청인\",\"ok\":true,\"truncated\":false,\"heads\":[[\"신청인\"]],\"keys\":[\"a\"]}";
+        assert_eq!(read_knp(&write("ok.jsonl", &[good])).unwrap().table.len(), 1);
+        // heads 가 목록이 아니면 예전에는 빈 목록으로 접었다
+        let p = write("heads.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":3}"]);
+        assert!(err_of(read_knp(&p)).contains("heads"));
+        let p = write("heads2.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":[\"t\"]}"]);
+        assert!(err_of(read_knp(&p)).contains("heads"));
+        // keys 가 목록이 아니면 오류(예전과 같다)
+        let p = write("keys.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"]);
+        assert!(err_of(read_knp(&p)).contains("keys"));
+        // ok 가 문자열이면 예전에는 참으로 읽었다
+        let p = write("okstr.jsonl", &["{\"text\":\"t\",\"ok\":\"false\",\"truncated\":false}"]);
+        assert!(err_of(read_knp(&p)).contains("ok"));
+        // ok 가 없어도 오류
+        let p = write("oknone.jsonl", &["{\"text\":\"t\",\"truncated\":false}"]);
+        assert!(err_of(read_knp(&p)).contains("ok"));
+        // truncated 는 형을 보지 않고 그대로 실렸다
+        let p = write("trunc.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":\"yes\"}"]);
+        assert!(err_of(read_knp(&p)).contains("truncated"));
+        // 같은 text 가 두 번이면 마지막 줄이 이기던 것
+        let p = write("dup.jsonl", &[good, good]);
+        assert!(err_of(read_knp(&p)).contains("두 번"));
+        // 줄 번호를 알려 준다
+        let p = write("line.jsonl", &["", "{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"]);
+        assert!(err_of(read_knp(&p)).contains(":2"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn recs(qty: Value, def: Value, dl: Value) -> rec::Records {
+        rec::Records {
+            norms: vec![json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
+            qtys: vec![qty],
+            defs: vec![def],
+            typing: vec![],
+            dls: vec![dl],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        }
+    }
+
+    #[test]
+    fn shard_lines_drop_only_truthy_expired() {
+        // 만료가 아닌 값(false·null·0)이 실린 레코드는 샤드에서 사라지면 안 된다
+        let r = recs(
+            json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": false}),
+            json!({"fam": "f", "term": "t", "expired": Value::Null}),
+            json!({"fam": "f", "expired": 0}),
+        );
+        assert_eq!(shard_lines(&r).unwrap().len(), 4, "규범 1 + 수치·정의·기한 3");
+        let r = recs(
+            json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+            json!({"fam": "f", "term": "t", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+            json!({"fam": "f", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+        );
+        // 규범은 만료 표지를 단 채 남고, 수치·정의·기한은 빠진다
+        let out = shard_lines(&r).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "norm");
+    }
 
     #[test]
     fn shard_of_matches_python() {
