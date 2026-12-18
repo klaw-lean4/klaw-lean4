@@ -35,10 +35,23 @@ fn phrase_alt() -> String {
     phrases().into_iter().map(|x| x.0).collect::<Vec<_>>().join("|")
 }
 const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
+/// 한도 문구와 위임 문구 사이 구간(#871 재리뷰). 조 번호(`법 제5조에 따라`)처럼
+/// 숫자가 끼는 정상 문구는 받되, 다른 금액·비율 문구는 삼키지 않는다.
+/// 예전 `[^.\d]` 는 숫자 전체를 막아 조 번호가 낀 문구를 통째로 떨어뜨렸다.
+fn cap_gap(n: usize) -> String {
+    format!(
+        r"(?:(?!\d[\d,]*(?:\.\d+)?\s*(?:천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?\s*원|\d[\d,]*\s*[천만]?\s*분\s*의|\d+(?:\.\d+)?\s*(?:퍼센트|%|％))[^.]){{0,{}}}?",
+        n
+    )
+}
 re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
 re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
-re!(lawref, r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?)((?:\s*(?:및|,)\s*제\d+항)*)");
-re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
+// 법인용 위치 하나와 그 뒤의 연쇄(`및 제6조`, `및 제2항`, `, 제3호` …).
+const LOC1: &str = r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?";
+const LOC_CHAIN: &str = r"(?:\s*(?:및|,)\s*(?:제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?|제\d+항|제\d+호(?:의\d+)?))*";
+re!(lawref, format!(r"(?<![가-힣」])(?:동)?법\s*({})({})", LOC1, LOC_CHAIN));
+re!(chain_tok_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?|제(\d+)항|제(\d+)호(?:의(\d+))?");
+re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?(?=$|[^가-힣]|에서|으로|에|의|은|는|이|가|을|를|도|만|와|과|로|부터|까지|및|또는|제)");
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
 re!(more_para_rx, r"제(\d+)항");
 re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
@@ -50,7 +63,7 @@ re!(v_won, format!("({})원", NUMK));
 // '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
 // #611 후속: '초과하여'·'초과한'·'이상인'·'이상이며' 같은 활용형도 창 끝에서 잡는다.
 // '초과하지 아니하고'는 꼬리 어형이 달라 여기서 잡히지 않는다(하한이 없는 문장이므로 맞다).
-re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|한|이며|인|이면|이라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
+re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|하는|한|으로서|이며|인|이면|이라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
 re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
 re!(malhaedoe_rx, r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+");
@@ -62,13 +75,13 @@ re!(item_no_rx, r"^\d+(?:의\d+)?\.\s*");
 re!(proviso_rx, r"[.,]?\s*다만\s*,");
 re!(paren_rx, r"\([^()]*\)");
 re!(item_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(?:부터|에서)\s*({})\s*까지\s*\.?", val(), val()));
-re!(final_rx, format!(r"({})\s*({})([^.]{{0,60}}?)대통령령(?:으로|이)\s*정한다", val(), phrase_alt()));
-re!(obj_rx, format!(r"({})\s*({})([^.]{{0,60}}?)대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt()));
+re!(final_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정한다", val(), phrase_alt(), cap_gap(60)));
+re!(obj_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt(), cap_gap(60)));
 re!(subj_rx, r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s");
 re!(art_head_rx, r"^제\d+조(?:의\d+)?\([^)]*\)\s*");
 re!(rate_noun_end_rx, r"(?:요율|비율|금액)$");
 re!(of_split_rx, r"의\s*");
-re!(assign_rx, r#"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?)(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{1,80}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?[^.]{1,120}?)\s*(?:으로|로)\s*한다"#);
+re!(assign_rx, format!(r#"(?<![가-힣」])(?:동)?법\s*({})({})(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{{1,80}}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?(?:[^.]|\.(?=\d)){{1,120}}?)\s*(?:으로|로)\s*한다"#, LOC1, LOC_CHAIN));
 re!(same_part_rx, r"\s*및\s*같은\s*조\s*(제\d+항)\s*에\s*따른\s*");
 
 fn upto() -> String {
@@ -109,29 +122,40 @@ pub struct Cap {
     pub bounds: Vec<Bound>,
     pub ctext: String,
     pub pre: String,
+    /// 공백을 지우지 않은 앞말. 기준 이름의 낱말 경계를 보려고 둔다(#867).
+    pub pre_raw: String,
     pub start: usize,
 }
+
+/// 한도 이름 뒤에 올 수 있는 경계. 닫는 따옴표·`인`·`만`·`부터`를 포함한다(#867).
+/// #871 재리뷰: `인`·`만`은 뒤 경계까지 보고 `부`는 `부터` 전체를 봐서
+/// `기준인원`·`기준부분`·`기준만료` 같은 낱말 중간에서 통과하지 않는다.
+const W_END: &str = r##"(?:[을를이가은는의과와으로에도및\s,.)」”"'』》]|인(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|만|와|과|부터|까지|및|또는|경우)|만(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|와|과|부터|까지|및|또는)|부터)"##;
 
 fn caps_rx(what: &str) -> Re {
     let w = w_pat(what);
     Re::new(&format!(
-        r"({})\s*({})[^.]{{0,40}}?{}\s*{}(?=[을를이가은는의과와으로에도및\s,.)」]|$)",
+        r"({})\s*({}){}{}\s*{}(?={}|$)",
         val(),
         phrase_alt(),
+        cap_gap(40),
         DELEG,
-        w
+        w,
+        W_END
     ))
 }
 
 fn caps_rr_rx(what: &str) -> Re {
     let w = w_pat(what);
     Re::new(&format!(
-        r"({})\s*(?:부터|에서)\s*{}\s*까지의\s*범위{}[^.]{{0,40}}?{}\s*{}(?=[을를이가은는의과와로에도및\s,.)」]|$)",
+        r"({})\s*(?:부터|에서)\s*{}\s*까지의\s*범위{}{}{}\s*{}(?={}|$)",
         val(),
         upto(),
         IN,
+        cap_gap(40),
         DELEG,
-        w
+        w,
+        W_END
     ))
 }
 
@@ -223,12 +247,14 @@ pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
         if lo.1 > hi.1 {
             continue;
         }
-        let pre = rm_ws(&text[back(text, m.start(), 40)..m.start()]);
+        let raw = &text[back(text, m.start(), 40)..m.start()];
+        let pre = rm_ws(raw);
         out.push(Cap {
             kind: lo.0,
             bounds: vec![(false, false, lo.1), (true, false, hi.1)],
             ctext: ws1(g),
             pre,
+            pre_raw: raw.to_string(),
             start: m.start(),
         });
     }
@@ -253,17 +279,27 @@ pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
             if upper {
                 if let Some(lv) = value(lo.gs(1)) {
                     if lv.0 == v.0 {
-                        if lv.1 > v.1 {
+                        let lo_strict = lo.gs(2) == "초과";
+                        // #817: 역주된 구간은 한도가 아니다. #867: 같은 값에 엄격 경계가 하나라도 있으면 빈 구간이다.
+                        if lv.1 > v.1 || (lv.1 == v.1 && (lo_strict || strict)) {
                             continue;
                         }
-                        bounds.insert(0, (false, lo.gs(2) == "초과", lv.1));
+                        bounds.insert(0, (false, lo_strict, lv.1));
                         start = w0 + lo.start();
                     }
                 }
             }
         }
-        let pre = rm_ws(&text[back(text, start, 40)..start]);
-        out.push(Cap { kind: v.0, bounds, ctext: ws1(&text[start..m.end()]), pre, start });
+        let raw = &text[back(text, start, 40)..start];
+        let pre = rm_ws(raw);
+        out.push(Cap {
+            kind: v.0,
+            bounds,
+            ctext: ws1(&text[start..m.end()]),
+            pre,
+            pre_raw: raw.to_string(),
+            start,
+        });
     }
     out
 }
@@ -335,18 +371,27 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
             if upper {
                 if let Some(lv) = value(lo.gs(1)) {
                     if lv.0 == v.0 {
-                        // #817: 역주된 구간은 한도가 아니다.
-                        if lv.1 > v.1 {
+                        let lo_strict = lo.gs(2) == "초과";
+                        // #817: 역주된 구간은 한도가 아니다. #867: 같은 값의 엄격 경계는 빈 구간이다.
+                        if lv.1 > v.1 || (lv.1 == v.1 && (lo_strict || strict)) {
                             continue;
                         }
-                        bounds.insert(0, (false, lo.gs(2) == "초과", lv.1));
+                        bounds.insert(0, (false, lo_strict, lv.1));
                         start = w0 + lo.start();
                     }
                 }
             }
         }
-        let pre = rm_ws(&text[back(text, start, 40)..start]);
-        out.push(Cap { kind: v.0, bounds, ctext: ws1(&text[start..m.end()]), pre, start });
+        let raw = &text[back(text, start, 40)..start];
+        let pre = rm_ws(raw);
+        out.push(Cap {
+            kind: v.0,
+            bounds,
+            ctext: ws1(&text[start..m.end()]),
+            pre,
+            pre_raw: raw.to_string(),
+            start,
+        });
     }
     for m in obj_rx().finditer(text) {
         if m.gs(3).contains("대통령령") {
@@ -362,8 +407,34 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
         };
         let g2 = m.gs(2);
         let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
-        let pre = rm_ws(&text[back(text, m.start(), 40)..m.start()]);
-        out.push(Cap { kind: v.0, bounds: vec![(upper, strict, v.1)], ctext: ws1(m.all()), pre, start: m.start() });
+        // #867: obj_rx 경로도 앞의 하한을 버리지 않는다.
+        let mut bounds: Vec<Bound> = vec![(upper, strict, v.1.clone())];
+        let mut start = m.start();
+        if upper {
+            let w0 = back(text, start, 40);
+            if let Some(lo) = lo_rx().search(&text[w0..start]) {
+                if let Some(lv) = value(lo.gs(1)) {
+                    if lv.0 == v.0 {
+                        let lo_strict = lo.gs(2) == "초과";
+                        if lv.1 > v.1 || (lv.1 == v.1 && (lo_strict || strict)) {
+                            continue;
+                        }
+                        bounds.insert(0, (false, lo_strict, lv.1));
+                        start = w0 + lo.start();
+                    }
+                }
+            }
+        }
+        let raw = &text[back(text, start, 40)..start];
+        let pre = rm_ws(raw);
+        out.push(Cap {
+            kind: v.0,
+            bounds,
+            ctext: ws1(&text[start..m.end()]),
+            pre,
+            pre_raw: raw.to_string(),
+            start,
+        });
     }
     let parts = split_by_re(of_split_rx(), name);
     for k in 0..parts.len() {
@@ -385,28 +456,65 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
 pub fn assignments(text: &str) -> Vec<(String, Loc, String)> {
     let mut out = Vec::new();
     for m in assign_rx().finditer(text) {
-        let (a, p, i) = loc(m.gs(1));
-        let g2 = m.gs(2);
-        let g3 = m.gs(3).to_string();
+        let base = loc(m.gs(1));
+        let mut locs = vec![base];
+        locs.extend(chain_locs(base, m.gs(2)));
+        let what = m.gs(3);
+        let g3 = m.gs(4).to_string();
         let mut pieces: Vec<&str> = Vec::new();
         let mut caps: Vec<&str> = Vec::new();
         let mut last = 0;
-        for sm in same_part_rx().finditer(g2) {
-            pieces.push(&g2[last..sm.start()]);
+        for sm in same_part_rx().finditer(what) {
+            pieces.push(&what[last..sm.start()]);
             caps.push(sm.gs(1));
             last = sm.end();
         }
-        pieces.push(&g2[last..]);
-        out.push((strip(pieces[0]).to_string(), (a, p, i), g3.clone()));
+        pieces.push(&what[last..]);
+        let w0 = strip(pieces[0]).to_string();
+        for &lc in &locs {
+            out.push((w0.clone(), lc, g3.clone()));
+        }
         for (idx, para_s) in caps.into_iter().enumerate() {
             let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()]).unwrap_or(crate::laws::INVALID_CODE);
-            out.push((strip(pieces[idx + 1]).to_string(), (a, pn, 0), g3.clone()));
+            out.push((strip(pieces[idx + 1]).to_string(), (base.0, pn, 0), g3.clone()));
         }
     }
     out
 }
 
 pub type Vals = Result<Vec<(Kind, Frac, String)>, &'static str>;
+
+/// 한도 앞말(`law_pre`)이 기준 이름 `base` 와 맞는지 본다.
+/// #867: 공백을 지우기 전의 앞말을 받아, `상한기준의` 속 `기준` 같은 낱말 안 접미사를 거른다.
+/// `의` 접미사가 있는 경우에는 낱말 경계를 요구하고, 없는 경우에는 종전(#817) 접미사 일치를 유지한다.
+fn base_matches(law_pre: &str, base: &str) -> bool {
+    let pre = law_pre.trim_end();
+    if let Some(core) = pre.strip_suffix('의') {
+        let cs: Vec<char> = core.chars().collect();
+        let bcs: Vec<char> = base.chars().collect();
+        let mut ci = cs.len();
+        let mut bi = bcs.len();
+        while bi > 0 {
+            if ci == 0 {
+                return false;
+            }
+            ci -= 1;
+            if cs[ci].is_whitespace() {
+                continue;
+            }
+            if cs[ci] != bcs[bi - 1] {
+                return false;
+            }
+            bi -= 1;
+        }
+        if ci > 0 && cs[ci - 1].is_alphanumeric() {
+            return false;
+        }
+        true
+    } else {
+        rm_ws(pre).ends_with(base)
+    }
+}
 
 /// kcap.values. 바깥 Err 는 파이썬이 예외(TypeError)를 내는 경우
 pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Vec<&'static str>>) -> Result<Vals, String> {
@@ -418,7 +526,8 @@ pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Ve
     if let Some(m) = rate_of().fullmatch(&core) {
         let base = rm_ws(&noparen(m.gs(1)));
         // #817: 기준 이름이 빈 괄호 구간(`()의 100분의 20`)은 `ends_with("")` 로 늘 통과하지 않는다.
-        if base.is_empty() || (!law_pre.ends_with(&format!("{}의", base)) && !law_pre.ends_with(&base)) {
+        // #867: 공백을 지운 접미사 일치 대신 낱말 경계를 본다.
+        if base.is_empty() || !base_matches(law_pre, &base) {
             return Ok(Err("baseMismatch"));
         }
         let v = value(m.gs(2)).ok_or_else(|| "TypeError: 'NoneType' object is not subscriptable".to_string())?;
@@ -527,7 +636,11 @@ pub fn loc(s: &str) -> Loc {
     };
     let para = match m.g(3) {
         None => 0,
-        Some(x) => num(x).unwrap_or(INVALID_CODE),
+        Some(x) => match num(x) {
+            // #867: 제0항을 기본 위치(항 없음)로 접지 않는다.
+            Some(p) if p > 0 => p,
+            _ => INVALID_CODE,
+        },
     };
     let item = match m.g(4) {
         None => 0,
@@ -574,6 +687,28 @@ pub fn locstr(a: i64, p: i64, i: i64) -> String {
 
 pub type Def = (String, Option<Loc>, Option<String>, Option<&'static str>);
 
+/// 법 인용의 뒤 연쇄(`및 제6조`, `및 제2항`, `, 제3호` …)를 위치들로 푼다(#867).
+fn chain_locs(base: Loc, chain: &str) -> Vec<Loc> {
+    let (a, p, _) = base;
+    let mut out = Vec::new();
+    for m in chain_tok_rx().finditer(chain) {
+        if m.g(1).is_some() {
+            out.push(loc(m.all()));
+        } else if let Some(x) = m.g(6) {
+            let pn = int_sat(x).unwrap_or(crate::laws::INVALID_CODE);
+            out.push((a, if pn > 0 { pn } else { crate::laws::INVALID_CODE }, 0));
+        } else if let Some(x) = m.g(7) {
+            let iv = int_sat(x).unwrap_or(crate::laws::INVALID_CODE);
+            let sub = match m.g(8) {
+                None => 0,
+                Some(s) => int_sat(s).unwrap_or(crate::laws::INVALID_CODE),
+            };
+            out.push((a, p, encode_item(iv, sub)));
+        }
+    }
+    out
+}
+
 /// kcap.definitions
 pub fn definitions(text: &str) -> Vec<Def> {
     let mut out = Vec::new();
@@ -610,10 +745,8 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     let w = loc(r.gs(1));
                     where_ = Some(w);
                     // #754: 첫 항이 없는 `법 제5조 및 제2항` 연쇄에서도 뒤 항을 버리지 않는다.
-                    let g2 = r.gs(2);
-                    for pm in more_para_rx().finditer(g2) {
-                        more.push((w.0, int_sat(pm.gs(1)).unwrap_or(crate::laws::INVALID_CODE), 0));
-                    }
+                    // #867: `및 제6조` 처럼 뒤 조도 위치로 남긴다.
+                    more.extend(chain_locs(w, r.gs(2)));
                 } else if prev.is_none() {
                     why = Some("noLawRef");
                 } else {
@@ -724,9 +857,10 @@ fn each_cap_rx_cached(what: &str) -> std::sync::Arc<Re> {
         g.clear();
     }
     let r = std::sync::Arc::new(Re::new(&format!(
-        r"{}{}(?=[을를이가은는의과와로에도및\s,.)」]|$)",
+        r"{}{}(?={}|$)",
         each_cap_prefix(),
-        w_pat(what)
+        w_pat(what),
+        W_END
     )));
     g.entry(what.to_string()).or_insert(r).clone()
 }
@@ -863,7 +997,7 @@ fn pair_items(
     }
     let kids: Vec<&(i64, i64, i64, String)> = dunits
         .iter()
-        .filter(|u| u.0 == art && u.1 == para && u.2 != 0 && u.2.rem_euclid(1000) == 0)
+        .filter(|u| u.0 == art && u.1 == para && u.2 != 0)
         .collect();
     let ivs: Vec<Option<(String, String, bool)>> = kids.iter().map(|u| item_value(&u.3)).collect();
     if kids.len() != ic.len()
@@ -913,13 +1047,14 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
     };
     let parent = &laws[pi];
     let punits = units(parent);
-    let parent_dup_loc = |la: i64, lp: i64| -> bool {
+    let parent_dup_loc = |la: i64, lp: i64, li: i64| -> bool {
         parent.dup_articles.contains(&la)
             || if lp == 0 {
                 parent.dup_paras.iter().any(|&(ac, _)| ac == la)
             } else {
                 parent.dup_paras.contains(&(la, lp))
             }
+            || (li != 0 && parent.dup_items.contains(&(la, lp, li)))
     };
     let dunits = units(dec);
     for (art, para, item, text) in &dunits {
@@ -943,7 +1078,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                     if u.2 == 0 {
                         let pitems: Vec<(i64, &str)> = punits
                             .iter()
-                            .filter(|v| v.0 == u.0 && v.1 == u.1 && v.2 != 0 && v.2.rem_euclid(1000) == 0)
+                            .filter(|v| v.0 == u.0 && v.1 == u.1 && v.2 != 0)
                             .map(|v| (v.2, v.3.as_str()))
                             .collect();
                         let r = item_caps(&u.3, &pitems, &what);
@@ -952,7 +1087,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                         }
                     }
                 }
-                if ic.len() == 1 && !parent_dup_loc(la, lp) {
+                if ic.len() == 1 && !parent_dup_loc(la, lp, li) {
                     pair_items(
                         ic.pop().unwrap(),
                         dec,
@@ -973,7 +1108,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 why.push(if ic.is_empty() { "noCap" } else { "ambiguousCap" }.into());
                 continue;
             }
-            if parent_dup_loc(la, lp) {
+            if parent_dup_loc(la, lp, li) {
                 why.push("ambiguousCap".into());
                 continue;
             }
@@ -991,21 +1126,18 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 why.push("ambiguousCap".into());
                 continue;
             }
-            let Cap { kind, bounds, ctext, pre, .. } = cs.pop().unwrap();
-            let mut kids: Vec<String> = if *item == 0 {
+            let Cap { kind, bounds, ctext, pre_raw, .. } = cs.pop().unwrap();
+            let kids: Vec<String> = if *item == 0 {
                 dunits
                     .iter()
-                    .filter(|u| u.0 == *art && u.1 == *para && u.2 != 0 && u.2.rem_euclid(1000) == 0)
+                    .filter(|u| u.0 == *art && u.1 == *para && u.2 != 0)
                     .map(|u| u.3.clone())
                     .collect()
             } else {
                 vec![]
             };
-            if *item == 0 && dunits.iter().any(|u| u.0 == *art && u.1 == *para && u.2.rem_euclid(1000) != 0) {
-                kids = vec![];
-            }
             let mut notes = Vec::new();
-            let vs = values(vtext.as_deref().unwrap_or(""), &pre, &kids, Some(&mut notes))?;
+            let vs = values(vtext.as_deref().unwrap_or(""), &pre_raw, &kids, Some(&mut notes))?;
             for n in notes {
                 why.push(n.to_string());
             }
@@ -1056,7 +1188,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 why.push("assign:noCap".into());
                 continue;
             }
-            if parent_dup_loc(la, lp) {
+            if parent_dup_loc(la, lp, li) {
                 why.push("assign:ambiguousCap".into());
                 continue;
             }
@@ -1074,20 +1206,22 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 why.push("assign:ambiguousCap".into());
                 continue;
             }
-            let Cap { kind, bounds, ctext, pre, .. } = cs.pop().unwrap();
-            let mut kids: Vec<String> = if *item == 0 {
+            let Cap { kind, bounds, ctext, pre_raw, .. } = cs.pop().unwrap();
+            let kids: Vec<String> = if *item == 0 {
                 dunits
                     .iter()
-                    .filter(|u| u.0 == *art && u.1 == *para && u.2 != 0 && u.2.rem_euclid(1000) == 0)
+                    .filter(|u| u.0 == *art && u.1 == *para && u.2 != 0)
                     .map(|u| u.3.clone())
                     .collect()
             } else {
                 vec![]
             };
-            if *item == 0 && dunits.iter().any(|u| u.0 == *art && u.1 == *para && u.2.rem_euclid(1000) != 0) {
-                kids = vec![];
+            let mut notes = Vec::new();
+            let r = values(&vtext, &pre_raw, &kids, Some(&mut notes))?;
+            for n in notes {
+                why.push(n.to_string());
             }
-            let vs = match values(&vtext, &pre, &kids, None)? {
+            let vs = match r {
                 Ok(v) => v,
                 Err(w) => {
                     why.push(format!("assign:{w}"));
@@ -1355,6 +1489,182 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
 /// 임시 파일 번호(프로세스 안에서만 오른다).
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `text` 를 담은 임시 파일을 대상과 같은 디렉터리에 만들어 동기화한다(교체 전 단계).
+fn prepare_temp(path: &std::path::Path, text: &str) -> std::io::Result<std::path::PathBuf> {
+    prepare_temp_with_perm(path, text, None)
+}
+
+/// 권한을 따로 받아 임시 파일을 만든다. 대상이 이미 지워진 뒤 되돌릴 때
+/// 옛 파일 권한을 되살리려고 둔다(#871 재리뷰).
+fn prepare_temp_with_perm(
+    path: &std::path::Path,
+    text: &str,
+    keep_perm: Option<std::fs::Permissions>,
+) -> std::io::Result<std::path::PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "파일 이름이 없는 경로")
+    })?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    let perm = keep_perm.or_else(|| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.permissions())
+    });
+    let mut opened = None;
+    for _ in 0..64 {
+        let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            "{}.tmp.{}.{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            n
+        ));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                opened = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = opened.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 고를 수 없다")
+    })?;
+    if let Some(p) = perm {
+        if let Err(e) = f.set_permissions(p) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("기존 파일 권한을 임시 파일에 옮기지 못했다: {e}"),
+            ));
+        }
+    }
+    let r = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+/// `Caps.lean` 과 `caps.jsonl` 을 함께 바꿔 쓴다(#867).
+/// 예전에는 Lean 을 먼저 바꾸고 caps.jsonl 을 나중에 썼으므로, 뒤 쓰기가 실패하면 새 Lean 과
+/// 옛 caps.jsonl 이 함께 남았다. 이제 둘 다 임시 파일로 준비한 뒤 교체하고, 어느 한 단계라도
+/// 실패하면 이미 바꾼 쪽을 옛 내용으로 되돌린다.
+pub fn write_outputs(
+    lean_path: &std::path::Path,
+    lean_text: Option<&str>,
+    caps_path: &std::path::Path,
+    caps_text: &str,
+) -> std::io::Result<()> {
+    fn read_old(path: &std::path::Path) -> std::io::Result<Option<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let old_lean = read_old(lean_path)?;
+    // #871 재리뷰: 삭제 경로에서 되돌릴 때 옛 권한을 되살리려고 지우기 전에 보관한다.
+    let old_lean_perm = std::fs::symlink_metadata(lean_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions());
+    let old_caps = read_old(caps_path)?;
+    let lean_write: Option<&str> = match lean_text {
+        Some(t) => {
+            if old_lean.as_deref() == Some(t) {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        None => None,
+    };
+    let lean_remove = lean_text.is_none() && old_lean.is_some();
+    let caps_write: Option<&str> = if old_caps.as_deref() == Some(caps_text) {
+        None
+    } else {
+        Some(caps_text)
+    };
+    let mut lean_tmp: Option<std::path::PathBuf> = None;
+    let mut caps_tmp: Option<std::path::PathBuf> = None;
+    if let Some(t) = lean_write {
+        lean_tmp = Some(prepare_temp(lean_path, t)?);
+    }
+    if let Some(t) = caps_write {
+        match prepare_temp(caps_path, t) {
+            Ok(p) => caps_tmp = Some(p),
+            Err(e) => {
+                if let Some(p) = &lean_tmp {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let mut lean_done = false;
+    if let Some(tmp) = &lean_tmp {
+        if let Err(e) = std::fs::rename(tmp, lean_path) {
+            let _ = std::fs::remove_file(tmp);
+            if let Some(c) = &caps_tmp {
+                let _ = std::fs::remove_file(c);
+            }
+            return Err(e);
+        }
+        lean_done = true;
+    } else if lean_remove {
+        if let Err(e) = std::fs::remove_file(lean_path) {
+            if let Some(c) = &caps_tmp {
+                let _ = std::fs::remove_file(c);
+            }
+            return Err(e);
+        }
+        lean_done = true;
+    }
+    if let Some(tmp) = &caps_tmp {
+        if let Err(e) = std::fs::rename(tmp, caps_path) {
+            let _ = std::fs::remove_file(tmp);
+            if lean_done {
+                let restore = match &old_lean {
+                    Some(old) => prepare_temp_with_perm(lean_path, old, old_lean_perm.clone()).and_then(|tp| {
+                        std::fs::rename(&tp, lean_path).map_err(|e| {
+                            let _ = std::fs::remove_file(&tp);
+                            e
+                        })
+                    }),
+                    None => std::fs::remove_file(lean_path),
+                };
+                let _ = restore;
+            }
+            return Err(e);
+        }
+    }
+    for p in [lean_path, caps_path] {
+        if p.exists() {
+            if let Some(dir) = p.parent() {
+                let dir = if dir.as_os_str().is_empty() {
+                    std::path::Path::new(".")
+                } else {
+                    dir
+                };
+                if let Ok(d) = std::fs::File::open(dir) {
+                    let _ = d.sync_all();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn pair_to_caps_line(p: &Pair) -> String {
     p.j.dump()
 }
@@ -1614,6 +1924,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 내용\n");
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "교체 뒤 기존 파일 권한을 잃음");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #871 재리뷰: 대상이 이미 지워진 뒤 되돌릴 때도 보관한 옛 권한을 되살린다.
+    #[test]
+    fn prepare_temp_with_perm_restores_deleted_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("klaw-num-871-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("Caps.lean");
+        std::fs::write(&p, "옛 내용\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let perm = std::fs::metadata(&p).unwrap().permissions();
+        std::fs::remove_file(&p).unwrap();
+        let tmp = prepare_temp_with_perm(&p, "옛 내용\n", Some(perm)).unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o751, "삭제 뒤 되돌리기에서 옛 권한을 잃음");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

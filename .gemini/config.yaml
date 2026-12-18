@@ -9,10 +9,18 @@ code_review:
     help: false
     summary: true
     code_review: true
+    # 초안 PR은 리뷰하지 않음: 준비가 끝난 PR만 리뷰해 댓글 상한과 한도를 아낀다 (#786).
     include_drafts: false
 ignore_patterns:
   - "**/__pycache__/**"
   - "**/.lake/**"
   - "lean/lake-manifest.json"
   - "pilot/lake-manifest.json"
-  - "assets/**"
+  # 잠금 파일, 사이트 생성물은 리뷰 대상이 아니다 (#786).
+  # 가져온 스킬(humanizer·humanizer-ko)은 이 저장소가 SKILL.md를 직접 고치므로
+  # 폴더째 제외하면 로컬 수정까지 리뷰에서 가려진다. 제외하지 않는다 (#869 리뷰).
+  - "**/Cargo.lock"
+  - "site/_data/generated/**"
+  - "site/_includes/generated/**"
+  - "site/_site/**"
+  - "site/assets/img/**"

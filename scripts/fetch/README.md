@@ -28,7 +28,9 @@ KLAW_OC=<인증키> rust/target/release/klaw-fetch --targets law --snapshot snap
 
 기본 속도는 초당 4건, 동시 요청 4개입니다(`fetch_all.sh <스냅샷> <rps> <workers>`). 공용 API이므로 올리지 않는 것을 권합니다.
 
-옵션은 스냅샷 디렉터리 앞에 둡니다. 모르는 옵션, 여분 위치 인자, 중복 옵션, 빈 값, 서로 충돌하는 조합(`--tier`와 `--targets`, `--no-nts`와 `--nts-*`, `--oc`와 `--oc-file`)은 수집 시작 전에 사용법 오류(종료 코드 2)로 거부합니다. `KLAW_FETCH_TARGETS`가 설정돼 있는데 비어 있으면 전체 수집으로 넓히지 않고 거부하므로, 전체 수집을 원하면 환경변수를 지우세요. 래퍼는 소스보다 낡은 `klaw-fetch` 바이너리를 그대로 실행하지 않고 다시 빌드하며, 빌드 산출물 위치는 `CARGO_TARGET_DIR`를 따릅니다. cargo가 읽는 설정(현재 디렉터리와 매니페스트 디렉터리의 모든 상위 `.cargo/config.toml`·`.cargo/config`, `$CARGO_HOME` 아래 두 파일)의 `build.target-dir`는 래퍼가 해석하지 않으므로, 그 설정을 쓰면 `CARGO_TARGET_DIR`도 같은 위치로 지정해야 합니다(지정하지 않으면 시작 전에 거부하고, 설정을 읽을 수 없어도 거부합니다). `RUSTFLAGS`가 설정돼 있으면 파일 수정 시각으로 판정하지 않고 `cargo`의 지문 판정에 맡겨 빌드 단계를 거칩니다.
+옵션은 스냅샷 디렉터리 앞에 둡니다. 모르는 옵션, 여분 위치 인자, 중복 옵션, 빈 값, 서로 충돌하는 조합(`--tier`와 `--targets`, `--no-nts`와 `--nts-*`, `--oc`와 `--oc-file`)은 수집 시작 전에 사용법 오류(종료 코드 2)로 거부합니다. 중복 타깃은 경고와 함께 한 번만 수집합니다. `KLAW_FETCH_TARGETS`가 설정돼 있는데 비어 있으면 전체 수집으로 넓히지 않고 거부하므로, 전체 수집을 원하면 환경변수를 지우세요. 인증키 앞뒤 공백은 다듬고 내부 공백은 거부하며, 공백뿐인 `KLAW_OC`/`LAW_OC`는 다른 출처로 넘어가지 않고 오류로 드러납니다(빈 값은 미설정으로 봅니다). 빈 값이나 공백·여러 줄이 든 `--oc-file`은 거부하고, 다른 사용자가 읽을 수 있는 `--oc-file`은 경고합니다(권한 `600` 권장). 스냅샷 디렉터리와 `--reuse-from`이 같은 디렉터리면 거부합니다.
+
+래퍼는 낡은 `klaw-fetch` 바이너리를 그대로 실행하지 않습니다. `cargo`를 쓸 수 있으면(`CARGO` 환경변수로 지정한 cargo 포함) 매번 빌드 단계를 거쳐 `cargo` 지문 판정에 맡기고(바뀐 게 없으면 cargo가 건너뜁니다), 쓸 수 없을 때만 수정 시각으로 판정하되 소스 시각이 바이너리와 같아도 낡은 것으로 봅니다. 빌드 결과를 바꾸는 환경 변수(`RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `RUSTC`, `CARGO_PROFILE_RELEASE_*`, `CARGO_TARGET_*_RUSTFLAGS` 등)나 cargo 설정의 `rustflags`·`profile.release`·`env`가 걸려 있는데 cargo가 없으면 판정할 수 없어 거부합니다. 빌드 산출물 위치는 `CARGO_TARGET_DIR`(또는 `CARGO_BUILD_TARGET_DIR`)와 `CARGO_BUILD_TARGET`를 따릅니다. cargo가 읽는 설정(현재 디렉터리와 매니페스트 디렉터리의 모든 상위 `.cargo/config.toml`·`.cargo/config`, `$CARGO_HOME` 아래 두 파일)의 `build.target-dir`·`build.target`은 래퍼가 해석하지 않으므로(따옴표 키·중첩 인라인 테이블 같은 표기 변형도 봅니다), 그 설정을 쓰면 대응 환경변수도 같은 값으로 지정해야 합니다(지정하지 않으면 시작 전에 거부하고, 설정을 읽을 수 없어도 거부합니다).
 
 | 유형 | 내용 | 대략 건수(2026-12) |
 |---|---|---:|
