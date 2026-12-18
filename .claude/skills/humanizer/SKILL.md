@@ -343,7 +343,9 @@ The fact underneath is usually sound. Keep it and remove the dressing.
 > Her views have been cited in The New York Times, BBC, Financial Times, and The Hindu. She maintains an active social media presence with over 500,000 followers.
 
 **After:**
-> She has been covered by The New York Times, BBC, Financial Times, and The Hindu. (Keep the list only if the reader needs a source; otherwise cut the sentence. Do not replace the list with a specific interview, date, or claim the source does not give.)
+> She has been covered by The New York Times, BBC, Financial Times, and The Hindu.
+
+Keep the list only if the reader needs a source; otherwise cut the sentence. Do not replace the list with a specific interview, date, or claim the source does not give.
 
 ### 18. Avoiding is, are, and has
 
@@ -466,7 +468,9 @@ Remove these outright.
 > This function was added to replace the previous approach of iterating through all items, which caused O(n²) performance.
 
 **After:**
-> This function avoids iterating through all items, which caused O(n²) performance. (Name the replacement only when the source does; do not supply a data structure or a complexity the source never states.)
+> This function avoids iterating through all items, which caused O(n²) performance.
+
+Name the replacement only when the source does; do not supply a data structure or a complexity the source never states.
 
 **Before (method narration):**
 > The figures below are drawn from each vendor's published pricing; anything we could not confirm is flagged rather than guessed.
