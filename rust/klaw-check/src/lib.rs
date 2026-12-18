@@ -311,6 +311,8 @@ pub struct LawIn {
     #[serde(default = "false_v")]
     annex_unsure: Value,
     #[serde(default = "null")]
+    annex_known: Value,
+    #[serde(default = "null")]
     addendum: Value,
     #[serde(default = "empty_str")]
     addendum_date: Value,
@@ -666,6 +668,8 @@ pub struct CachedLaw {
     #[serde(default)]
     annex_unsure: bool,
     #[serde(default)]
+    annex_known: bool,
+    #[serde(default)]
     reg_date: String,
     #[serde(default)]
     old_version: bool,
@@ -681,6 +685,7 @@ pub struct Law {
     leff: String,
     have: HashSet<(Code, Code)>,
     annex_unsure: bool,
+    annex_known: bool,
     /// `index(laws)[id]`: 조 번호 → 같은 번호의 사본들 (처음 나온 차례)
     arts: IndexMap<Code, Vec<Art>>,
     add: Option<Addendum>,
@@ -728,6 +733,7 @@ impl Law {
             doc: self.doc.clone(),
             doc_date: self.doc_date.clone(),
             annex_unsure: self.annex_unsure,
+            annex_known: self.annex_known,
             reg_date: self.reg_date.clone(),
             old_version: self.old_version,
             eff_digits: self.eff_digits.clone(),
@@ -762,6 +768,7 @@ impl Law {
             doc: c.doc,
             doc_date: c.doc_date,
             annex_unsure: c.annex_unsure,
+            annex_known: c.annex_known,
             reg_date: c.reg_date,
             old_version: c.old_version,
             eff_digits: c.eff_digits,
@@ -871,6 +878,7 @@ fn extract_note_detc_cases(v: &Value) -> Vec<String> {
 pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     let context = flag(&l.context, "context")?;
     let annex_unsure = flag(&l.annex_unsure, "annex_unsure")?;
+    let annex_known = flag(&l.annex_known, "annex_known")?;
     let old_version = flag(&l.old_version, "old_version")?;
     let mut arts: IndexMap<Code, Vec<Art>> = IndexMap::new();
     for a in &l.articles {
@@ -1155,6 +1163,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         leff: after(&l.effective, date)?,
         have,
         annex_unsure,
+        annex_known,
         arts,
         add,
     })
@@ -1796,7 +1805,8 @@ impl Checker {
             if lo != 0 { format!("의{lo}") } else { String::new() },
             if k1 { "" } else { "호서식" }
         );
-        let unsure = self.laws[li].annex_unsure;
+        // 별표 목록 자체가 원문에 없으면(annex_known=false) 목록에 없다는 단정을 할 수 없다 (#935).
+        let unsure = self.laws[li].annex_unsure || !self.laws[li].annex_known;
         let mut f = obj(vec![
             ("grade", s(if unsure { "M" } else { "A" })),
             ("kind", s("danglingAnnex")),
@@ -1858,7 +1868,9 @@ impl Checker {
                 return Ok(Some(d.into()));
             }
         }
-        if klaw_xml::kdocs::is_annex_kind(k) && bare {
+        // 별표 문서의 조문 번호는 모법령 조문을 가리킨다. 자기 자신으로 해소된 인용은
+        // 별표 문서에 그 조가 없다는 뜻이 아니므로 검증 불가다 (#935).
+        if klaw_xml::kdocs::is_annex_kind(k) && (bare || dst.id == src.id) {
             return Ok(Some("bareArticle".into()));
         }
         if k == "eflaw_history" && src.old_version {
@@ -3488,6 +3500,7 @@ mod tests {
             leff: String::new(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -3542,6 +3555,9 @@ mod tests {
         assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("auxDoc"));
 
         r.insert("src".into(), Value::String("BYL1".into()));
+        // #935: 별표 문서 자기 대상 인용은 bare 표시가 없어도 검증 불가다.
+        r.insert("bare".into(), Value::Bool(false));
+        assert_eq!(ck.doc_unverifiable(&r, 6, &w).unwrap().as_deref(), Some("bareArticle"));
         r.insert("bare".into(), Value::Bool(true));
         assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("bareArticle"));
         r.insert("bare".into(), Value::String("false".into()));
@@ -3557,6 +3573,7 @@ mod tests {
             leff: String::new(),
             have: HashSet::new(),
             annex_unsure: unsure,
+            annex_known: true,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -3569,9 +3586,13 @@ mod tests {
             old_version: false,
             eff_digits: String::new(),
         };
+        let mut unknown = mk_law("ORD_UNKNOWN", false);
+        unknown.annex_known = false;
         let ck = Checker {
-            laws: vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true)],
-            byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1)].into_iter().collect(),
+            laws: vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true), unknown],
+            byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1), ("ORD_UNKNOWN".into(), 2)]
+                .into_iter()
+                .collect(),
             byname: HashMap::new(),
             date: String::new(),
             dup_ids: vec![],
@@ -3592,6 +3613,9 @@ mod tests {
         assert_eq!(f_sure.get("grade").and_then(|v| v.as_str()), Some("A"));
         let f_unsure = ck.annex_fault(&mk_ref("ORD_UNSURE")).unwrap().unwrap();
         assert_eq!(f_unsure.get("grade").and_then(|v| v.as_str()), Some("M"));
+        // #935: 별표 목록 자체가 없으면(annex_known=false) 등급 A로 단정하지 않는다.
+        let f_unknown = ck.annex_fault(&mk_ref("ORD_UNKNOWN")).unwrap().unwrap();
+        assert_eq!(f_unknown.get("grade").and_then(|v| v.as_str()), Some("M"));
 
         // #579: 하위법령 별표 위임(to: "대통령령")은 자기 법령의 별표 누락 결함이 아니다.
         let mut sub_ref = mk_ref("ORD_SURE");
@@ -3631,6 +3655,7 @@ mod tests {
             leff: String::new(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -3715,6 +3740,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -3775,6 +3801,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: parent_arts,
             add: None,
             signals: vec![],
@@ -3794,6 +3821,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: dec_arts,
             add: None,
             signals: vec![],
@@ -3892,6 +3920,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -3947,6 +3976,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -4090,6 +4120,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: a,
             add: None,
             signals: vec![],
@@ -4209,6 +4240,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -4266,6 +4298,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -4394,6 +4427,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
