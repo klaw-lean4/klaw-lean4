@@ -4,8 +4,8 @@ order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-15
-basis_commit: 624477f93a0c
+updated: 2026-12-17
+basis_commit: d1bdcaf
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
@@ -86,7 +86,7 @@ JSONL 파일은 기계가 읽기 좋지만 사람이 훑어보기 어렵습니�
 rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REVIEW_CARDS.md
 ```
 
-이 스크립트는 다섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`)에서 발견을 모아 다음을 자동으로 붙입니다.
+이 스크립트는 여섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`)에서 발견을 모으고, 하위 코퍼스 폴더의 같은 파일도 세 단계까지 함께 봅니다(`sem`·`ast`·`lean`·`raw`·`shards` 폴더는 제외). 객체가 아닌 줄, 상대측이 빠진 충돌, 변형이 둘 미만인 정의 충돌, 제약이 빈 Farkas 행은 카드로 만들지 않고 경고로 남깁니다. 카드는 다음을 자동으로 붙입니다.
 
 - 조 번호 코드를 한국어 라벨(`3002` → `제3조의2`)로 바꾼 제목
 - 법제처 국가법령정보센터(`law.go.kr/법령/…`) 바로가기 링크
@@ -99,7 +99,7 @@ rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REV
 rust/target/release/klaw-tools render-review --diff <이전_출력> <새_출력> --out diff.md
 ```
 
-코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
+코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 같은 항목이 1건에서 2건으로 늘어난 것도 새 항목으로 셉니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
 
 ## 4. 사람이 원문과 대조해 검토하는 절차 (`docs/REVIEW.md`)
 

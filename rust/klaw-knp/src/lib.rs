@@ -9,33 +9,126 @@ pub mod np;
 pub mod store;
 
 use np::{Res, TKey};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const TEMPLATE_CACHE_MAX: usize = 50_000;
 
-#[derive(Default)]
+/// 템플릿 메모의 LRU(가장 오래 안 쓴 것부터 축출). 예전에는 넣은 차례만 보는 FIFO 라 한 번 쓰고
+/// 다시 쓰는 뜨거운 템플릿도 먼저 밀려났다(#815). 칸과 값을 한 벌의 이중 연결 목록으로 잡아
+/// 맞을 때마다 O(1) 로 꼬리(가장 최근)로 옮긴다.
 struct BoundedMemo {
-    map: HashMap<TKey, Arc<Res>>,
-    order: VecDeque<TKey>,
+    cap: usize,
+    map: HashMap<TKey, usize>,
+    nodes: Vec<Option<MemoNode>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    free: Vec<usize>,
+}
+
+struct MemoNode {
+    key: TKey,
+    val: Arc<Res>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+impl Default for BoundedMemo {
+    fn default() -> BoundedMemo {
+        BoundedMemo::with_cap(TEMPLATE_CACHE_MAX)
+    }
 }
 
 impl BoundedMemo {
-    fn get(&self, k: &TKey) -> Option<Arc<Res>> {
-        self.map.get(k).cloned()
+    fn with_cap(cap: usize) -> BoundedMemo {
+        BoundedMemo { cap, map: HashMap::new(), nodes: Vec::new(), head: None, tail: None, free: Vec::new() }
     }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn node(&self, i: usize) -> &MemoNode {
+        self.nodes[i].as_ref().expect("메모 칸")
+    }
+
+    /// 목록의 꼬리(가장 최근)로 옮긴다.
+    fn touch(&mut self, i: usize) {
+        if self.tail == Some(i) {
+            return;
+        }
+        let (prev, next) = (self.node(i).prev, self.node(i).next);
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].as_mut().unwrap().prev = prev;
+        }
+        let tail = self.tail;
+        let n = self.nodes[i].as_mut().unwrap();
+        n.prev = tail;
+        n.next = None;
+        if let Some(t) = tail {
+            self.nodes[t].as_mut().unwrap().next = Some(i);
+        }
+        self.tail = Some(i);
+        if self.head.is_none() {
+            self.head = Some(i);
+        }
+    }
+
+    fn unlink_head(&mut self) -> Option<usize> {
+        let h = self.head?;
+        let next = self.node(h).next;
+        self.head = next;
+        match next {
+            Some(n) => self.nodes[n].as_mut().unwrap().prev = None,
+            None => self.tail = None,
+        }
+        Some(h)
+    }
+
+    fn get(&mut self, k: &TKey) -> Option<Arc<Res>> {
+        let i = *self.map.get(k)?;
+        self.touch(i);
+        Some(self.node(i).val.clone())
+    }
+
     fn insert(&mut self, k: TKey, v: Arc<Res>) -> Arc<Res> {
-        if let Some(existing) = self.map.get(&k) {
-            return existing.clone();
+        if self.cap == 0 {
+            return v;
         }
-        if self.map.len() >= TEMPLATE_CACHE_MAX {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+        if let Some(&i) = self.map.get(&k) {
+            self.touch(i);
+            return self.node(i).val.clone();
+        }
+        while self.len() >= self.cap {
+            let Some(h) = self.unlink_head() else { break };
+            let key = self.nodes[h].take().map(|n| n.key).expect("메모 칸");
+            self.map.remove(&key);
+            self.free.push(h);
+        }
+        let slot = match self.free.pop() {
+            Some(i) => {
+                self.nodes[i] = Some(MemoNode { key: k.clone(), val: v.clone(), prev: self.tail, next: None });
+                i
             }
+            None => {
+                self.nodes.push(Some(MemoNode { key: k.clone(), val: v.clone(), prev: self.tail, next: None }));
+                self.nodes.len() - 1
+            }
+        };
+        if let Some(t) = self.tail {
+            self.nodes[t].as_mut().unwrap().next = Some(slot);
         }
-        self.order.push_back(k.clone());
-        self.map.insert(k, v.clone());
+        self.tail = Some(slot);
+        if self.head.is_none() {
+            self.head = Some(slot);
+        }
+        self.map.insert(k, slot);
         v
     }
 }
@@ -65,6 +158,16 @@ impl Analyzer {
     /// 인자나 환경변수(KLAW_KIWI_LIB, KLAW_KIWI_MODEL)로 libkiwi 와 모델을 찾아 적재한다.
     /// 공유 SQLite 캐시(`KLAW_KNP_CACHE` 또는 `~/.cache/klaw/knp.sqlite`)도 함께 연다.
     pub fn load(lib: Option<&str>, model: Option<&str>) -> Result<Analyzer, String> {
+        if let Some(a) = lib {
+            if a.trim().is_empty() {
+                return Err("--kiwi-lib 값이 비어 있습니다: 지정하지 않으려면 플래그를 빼세요".into());
+            }
+        }
+        if let Some(a) = model {
+            if a.trim().is_empty() {
+                return Err("--kiwi-model 값이 비어 있습니다: 지정하지 않으려면 플래그를 빼세요".into());
+            }
+        }
         let m = kiwi::model_path(model).ok_or("Kiwi 모델 폴더가 없습니다 (--kiwi-model 또는 KLAW_KIWI_MODEL)")?;
         let l = kiwi::lib_path(lib);
         let st = store::Store::open_default(&m.to_string_lossy());
@@ -73,59 +176,86 @@ impl Analyzer {
 
     pub fn flush(&self) -> usize {
         if let Some(st) = &self.store {
-            if let Ok(mut g) = st.lock() {
-                return g.flush().unwrap_or(0);
+            match st.lock() {
+                Ok(mut g) => match g.flush() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("[주의] 명사구 캐시를 저장하지 못했습니다: {e}");
+                        0
+                    }
+                },
+                Err(_) => {
+                    // 잠금이 오염되면 예전에는 아무 일 없이 0 을 돌려줘, 저장한 건수를 0 으로 보고했다.
+                    eprintln!("[주의] 명사구 캐시 잠금이 오염되어 남은 값을 저장하지 못했습니다");
+                    0
+                }
+            }
+        } else {
+            0
+        }
+    }
+
+    /// 캐시를 잡고 몸을 돌린다. 잠금이 오염(다른 스레드의 패닉)이면 캐시 없이 계산하고 그 사실을 알린다.
+    fn store_op<R>(&self, f: impl FnOnce(&mut store::Store) -> R) -> Option<R> {
+        let st = self.store.as_ref()?;
+        match st.lock() {
+            Ok(mut g) => Some(f(&mut g)),
+            Err(_) => {
+                eprintln!("[주의] 명사구 캐시 잠금이 오염되어 캐시 없이 계산합니다");
+                None
             }
         }
-        0
     }
 
     /// `knp.analyze(text)`
     pub fn analyze(&self, text: &str) -> Result<Analysis, String> {
         let (body, refs, pfx) = np::template_of(text);
         let key = TKey { body, n_refs: refs.len(), pfx };
-        let hit = self.memo.lock().unwrap().get(&key);
+        // 템플릿을 만들 때 고른 자리표시자 표지. 본문에 없는 제어 문자라 본문에 원래 있던
+        // `\x01<숫자>\x01` 같은 표기를 인용으로 바꾸지 않는다(#755). 인용이 없으면 자리표시자도
+        // 없으므로 표지를 고를 필요가 없다(본문에 제어 문자가 다 들어 있어도 오류가 아니다, #815).
+        let marker = if key.n_refs == 0 {
+            '\u{1}'
+        } else {
+            np::marker_for(&key.body).ok_or("본문에 자리표시자로 쓸 수 있는 제어 문자(U+0001–U+0007)가 모두 들어 있음")?
+        };
+        let hit = self.memo.lock().map_err(|_| "템플릿 메모 잠금이 오염되었습니다")?.get(&key);
         let template = match hit {
             Some(t) => t,
             None => {
                 let res = self.analyze_body_cached(&key.body, key.n_refs, &key.pfx)?;
                 let t = Arc::new(res);
-                self.memo.lock().unwrap().insert(key.clone(), t)
+                self.memo.lock().map_err(|_| "템플릿 메모 잠금이 오염되었습니다")?.insert(key.clone(), t)
             }
         };
-        let res = np::finish(&template, &refs);
+        let res = np::finish(&template, &refs, marker);
         Ok(Analysis { key, template, res })
     }
 
     fn analyze_body_cached(&self, body: &str, n_refs: usize, pfx: &str) -> Result<Res, String> {
-        let units = if let Some(st) = &self.store {
-            let cached = st.lock().unwrap().get_morph(body, n_refs, pfx);
-            match cached {
-                Some(u) => u,
-                None => {
-                    let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
+        let units = if self.store.is_some() {
+            match self.store_op(|st| st.get_morph(body, n_refs, pfx)) {
+                Some(Some(u)) => u,
+                _ => {
+                    let (_marker, phs) = np::placeholders(body, n_refs)?;
                     let u = np::units_from_body(&self.kiwi, body, &phs, pfx)?;
-                    st.lock().unwrap().put_morph(body, n_refs, pfx, &u);
+                    self.store_op(|st| st.put_morph(body, n_refs, pfx, &u));
                     u
                 }
             }
         } else {
-            let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
+            let (_marker, phs) = np::placeholders(body, n_refs)?;
             np::units_from_body(&self.kiwi, body, &phs, pfx)?
         };
         let Some(us) = units else {
             return Ok(Res { ok: false, why: Some("morph"), readings: vec![], heads: vec![], truncated: false });
         };
-        if let Some(st) = &self.store {
-            if let Some(hit) = st.lock().unwrap().get_gram(&us) {
-                return Ok(hit);
-            }
-            let res = np::gram_only(&us);
-            st.lock().unwrap().put_gram(&us, &res);
-            Ok(res)
-        } else {
-            Ok(np::gram_only(&us))
+        if let Some(hit) = self.store_op(|st| st.get_gram(&us)).flatten() {
+            return Ok(hit);
         }
+        let res = np::gram_only(&us);
+        self.store_op(|st| st.put_gram(&us, &res));
+        Ok(res)
     }
 }
 
@@ -197,4 +327,46 @@ pub fn row_line(text: &str, r: &Row) -> String {
     py_str_list(&mut o, &r.keys);
     o.push('}');
     o
+}
+
+#[cfg(test)]
+mod fix815_tests {
+    use super::*;
+
+    fn key(body: &str) -> TKey {
+        TKey { body: body.to_string(), n_refs: 0, pfx: "Qref".to_string() }
+    }
+
+    fn val() -> Arc<Res> {
+        Arc::new(Res { ok: false, why: Some("morph"), readings: vec![], heads: vec![], truncated: false })
+    }
+
+    #[test]
+    fn memo_evicts_least_recently_used() {
+        // 예전 축출은 넣은 차례만 보는 FIFO 라, 다시 쓰는 뜨거운 템플릿도 먼저 밀려났다(#815).
+        let mut m = BoundedMemo::with_cap(2);
+        m.insert(key("가"), val());
+        m.insert(key("나"), val());
+        assert!(m.get(&key("가")).is_some());
+        m.insert(key("다"), val());
+        assert!(m.get(&key("가")).is_some(), "방금 쓴 템플릿이 먼저 밀려났습니다");
+        assert!(m.get(&key("나")).is_none(), "가장 오래 안 쓴 템플릿이 남았습니다");
+        assert!(m.get(&key("다")).is_some());
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn memo_returns_existing_value_without_duplicating() {
+        let mut m = BoundedMemo::with_cap(4);
+        let a = m.insert(key("가"), val());
+        let again = m.insert(key("가"), val());
+        assert_eq!(m.len(), 1);
+        assert!(Arc::ptr_eq(&a, &again), "같은 열쇠의 값을 새로 넣었습니다");
+    }
+
+    #[test]
+    fn load_rejects_explicit_empty_paths() {
+        assert!(Analyzer::load(Some(""), Some("/nonexistent")).is_err(), "빈 lib 인자는 폴백하면 안 됨");
+        assert!(Analyzer::load(None, Some("   ")).is_err(), "공백뿐인 model 인자는 폴백하면 안 됨");
+    }
 }

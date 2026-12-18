@@ -1125,7 +1125,11 @@ mod tests {
             fs::write(fetch_dir.join(name), src.replace("\r\n", "\n")).unwrap();
         }
         let stub = bin_dir.join("klaw-fetch");
-        fs::write(&stub, "#!/usr/bin/env bash\nprintf 'ARG:%s\\n' \"$@\"\n").unwrap();
+        fs::write(
+            &stub,
+            "#!/usr/bin/env bash\nprintf 'ARG:%s\\n' \"$@\"\nprintf 'ENV:KLAW_OC=%s LAW_OC=%s\\n' \"${KLAW_OC-<unset>}\" \"${LAW_OC-<unset>}\"\n",
+        )
+        .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
         let out = Command::new("bash")
@@ -1133,6 +1137,11 @@ mod tests {
             .args(["snap/2026-12-15", "3.5", "2"])
             .env("KLAW_OC", "test_secret_key")
             .env("KLAW_FETCH_TARGETS", "law  admrul, ordin ")
+            .env_remove("LAW_OC")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -1141,29 +1150,344 @@ mod tests {
         assert!(stdout.contains("ARG:--rps\nARG:3.5\nARG:--workers\nARG:2\n"), "{stdout}");
         assert!(stdout.contains("ARG:--targets\nARG:law,admrul,ordin\n"), "{stdout}");
         assert!(stdout.contains("ARG:--include-nts\n"), "default should enable --include-nts: {stdout}");
-        assert!(!stdout.contains("test_secret_key"), "OC leaked in argv: {stdout}");
+        assert!(!stdout.contains("ARG:test_secret_key"), "OC leaked in argv: {stdout}");
 
         let out_default = Command::new("bash")
             .arg(fetch_dir.join("fetch_all.sh"))
             .args(["--oc", "test_secret_key", "snap/2026-12-15"])
             .env_remove("KLAW_FETCH_TARGETS")
+            .env_remove("KLAW_OC")
+            .env_remove("LAW_OC")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(out_default.status.success());
         let stdout_def = String::from_utf8_lossy(&out_default.stdout);
         assert!(stdout_def.contains("ARG:--tier\nARG:all\n"), "{stdout_def}");
         assert!(stdout_def.contains("ARG:--include-nts\n"), "{stdout_def}");
-        assert!(!stdout_def.contains("test_secret_key"), "OC leaked in argv: {stdout_def}");
+        assert!(!stdout_def.contains("ARG:test_secret_key"), "OC leaked in argv: {stdout_def}");
 
         let out_no_nts = Command::new("bash")
             .arg(fetch_dir.join("fetch_all.sh"))
             .args(["--oc", "test_secret_key", "--no-nts", "snap/2026-12-15"])
             .env_remove("KLAW_FETCH_TARGETS")
+            .env_remove("KLAW_OC")
+            .env_remove("LAW_OC")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(out_no_nts.status.success());
         let stdout_no_nts = String::from_utf8_lossy(&out_no_nts.stdout);
         assert!(!stdout_no_nts.contains("ARG:--include-nts\n"), "{stdout_no_nts}");
+
+        // #773: 잘못된 인자는 수집 시작 전에 사용법 오류(2)로 거부하고 스텁을 실행하지 않는다.
+        let run = |script: &Path, args: &[&str], envs: &[(&str, Option<&str>)]| {
+            let mut cmd = Command::new("bash");
+            cmd.arg(script)
+                .args(args)
+                .env_remove("KLAW_FETCH_TARGETS")
+                .env_remove("KLAW_OC")
+                .env_remove("LAW_OC")
+                .env_remove("CARGO_TARGET_DIR")
+                .env("CARGO_HOME", tmp.join("cargo-home-empty"))
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS");
+            for (key, value) in envs {
+                match value {
+                    Some(v) => {
+                        cmd.env(key, v);
+                    }
+                    None => {
+                        cmd.env_remove(key);
+                    }
+                }
+            }
+            let out = cmd.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let fetch_all = fetch_dir.join("fetch_all.sh");
+        let bad_cases: &[&[&str]] = &[
+            &["--oc", "k", "--bogus", "snap"],
+            &["--oc", "k", "snap", "4", "4", "EXTRA"],
+            &["--oc", "k", "snap", "--tier", "core", "8"],
+            &["--oc", "--tier", "core", "snap"],
+            &["--oc-file=", "snap"],
+            &["--oc", "k", "--reuse-from=", "snap"],
+            &["--oc", "k", "--targets=", "snap"],
+            &["--oc", "k", "--tier=", "snap"],
+            &["--oc", "k", "--base-url=", "snap"],
+            &["--oc", "k", ""],
+            &["--oc", "k", "snap", "", ""],
+            &["--oc", "k1", "--oc", "k2", "snap"],
+            &["--oc", "k", "--tier", "core", "--tier", "bulk", "snap"],
+            &["--oc", "k", "--no-nts", "--nts-rps", "9", "snap"],
+            &["--oc", "k", "--include-nts", "--no-nts", "snap"],
+            &["--oc", "-h", "snap"],
+            &["--oc", "k", "snap", "--help"],
+            &["--oc", "k", "--tier", "core", "--targets", "law", "snap"],
+            &["--oc", "k", "--targets", "law,,admrul", "snap"],
+        ];
+        for args in bad_cases {
+            let (code, stdout, stderr) = run(&fetch_all, args, &[]);
+            assert_eq!(code, Some(2), "args={args:?} stdout={stdout} stderr={stderr}");
+            assert!(!stdout.contains("ARG:"), "args={args:?} stdout={stdout}");
+        }
+        // 공백뿐인 환경변수 대상 목록은 전체 수집으로 넓히지 않는다.
+        let (code, stdout, _) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[("KLAW_FETCH_TARGETS", Some("   "))],
+        );
+        assert_eq!(code, Some(2), "{stdout}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        // 값 자리의 --targets 문자열이 환경변수 대상을 억제하지 않는다(값 자리 플래그는 거부).
+        let (code, stdout, _) = run(
+            &fetch_all,
+            &["--oc", "--targets", "snap"],
+            &[("KLAW_FETCH_TARGETS", Some("law"))],
+        );
+        assert_eq!(code, Some(2), "{stdout}");
+
+        // 시작 로그는 실제 전달 범위(targets)와 일치한다.
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "--targets", "law", "snap"],
+            &[],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("targets=law"), "{stdout}");
+        assert!(!stdout.contains("tier="), "{stdout}");
+
+        // 개행이 든 targets 값으로 가짜 시작 로그 줄을 만들 수 없다(%q 이스케이프).
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "--targets", "law\n=== 가짜 시작 ===", "snap"],
+            &[],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        let start_lines: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.contains("klaw-fetch 시작"))
+            .collect();
+        assert_eq!(start_lines.len(), 1, "{stdout}");
+        assert!(start_lines[0].contains("\\n"), "{}", start_lines[0]);
+        // 스텁이 인자를 그대로 찍는 부분(ARG: 뒤)은 빼고 시작 로그만 본다.
+        let log_part = stdout.split("ARG:").next().unwrap_or("");
+        assert!(
+            !log_part.lines().any(|line| line.starts_with("=== 가짜")),
+            "{stdout}"
+        );
+
+        // 인증키 출처는 하나로 확정한다: --oc-file이면 환경변수 키가 자식에 보이지 않는다.
+        let key_file = tmp.join("key.txt");
+        fs::write(&key_file, "file_key\n").unwrap();
+        let key_arg = key_file.to_string_lossy().into_owned();
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc-file", &key_arg, "snap"],
+            &[("KLAW_OC", Some("env_key")), ("LAW_OC", Some("law_key"))],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("ENV:KLAW_OC=<unset> LAW_OC=<unset>"), "{stdout}");
+        let (code, stdout, _) = run(
+            &fetch_all,
+            &["--oc", "k", "--oc-file", &key_arg, "snap"],
+            &[],
+        );
+        assert_eq!(code, Some(2), "{stdout}");
+        // 환경변수가 둘이면 KLAW_OC 하나로 확정한다.
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["snap"],
+            &[("KLAW_OC", Some("env_key")), ("LAW_OC", Some("law_key"))],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("ENV:KLAW_OC=env_key LAW_OC=<unset>"), "{stdout}");
+
+        // CARGO_TARGET_DIR 산출물을 실행한다.
+        let custom_bin = tmp.join("custom/release/klaw-fetch");
+        fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+        fs::write(&custom_bin, "#!/usr/bin/env bash\necho CUSTOM-TARGET-STUB\n").unwrap();
+        fs::set_permissions(&custom_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let custom_dir = tmp.join("custom").to_string_lossy().into_owned();
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[("CARGO_TARGET_DIR", Some(&custom_dir))],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("CUSTOM-TARGET-STUB"), "{stdout}");
+
+        // 심볼릭 링크로 실행해도 실제 스크립트 위치의 바이너리를 찾는다.
+        let link_dir = tmp.join("elsewhere");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("fetch_link.sh");
+        std::os::unix::fs::symlink(&fetch_all, &link).unwrap();
+        let (code, stdout, stderr) = run(&link, &["--oc", "k", "snap"], &[]);
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("ARG:--snapshot\nARG:snap\n"), "{stdout}");
+
+        // 바이너리 자리가 디렉터리면 시작 로그 전에 실패한다.
+        let stub_bak = bin_dir.join("klaw-fetch.bak");
+        fs::rename(&stub, &stub_bak).unwrap();
+        fs::create_dir(&stub).unwrap();
+        let (code, stdout, _) = run(&fetch_all, &["--oc", "k", "snap"], &[]);
+        assert_ne!(code, Some(0), "{stdout}");
+        assert!(!stdout.contains("klaw-fetch 시작"), "{stdout}");
+        fs::remove_dir(&stub).unwrap();
+        fs::rename(&stub_bak, &stub).unwrap();
+
+        // find 가 실패하면(읽기 오류 등) 낡은 바이너리를 침묵 실행하지 않고 오류로 끝난다.
+        let early_src = tmp.join("rust/klaw-fetch/src");
+        fs::create_dir_all(&early_src).unwrap();
+        fs::write(early_src.join("main.rs"), "// old\n").unwrap();
+        let failbin = tmp.join("failbin");
+        fs::create_dir_all(&failbin).unwrap();
+        let fake_find = failbin.join("find");
+        fs::write(
+            &fake_find,
+            "#!/usr/bin/env bash\necho 'find: permission denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_find, fs::Permissions::from_mode(0o755)).unwrap();
+        let fail_path = format!(
+            "{}:{}",
+            failbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[("PATH", Some(&fail_path))],
+        );
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        assert!(stderr.contains("신선도를 확인할 수 없습니다"), "{stderr}");
+
+        // .cargo 설정의 build.target-dir 만 있고 CARGO_TARGET_DIR 가 없으면 거부한다.
+        let cargo_cfg_dir = tmp.join(".cargo");
+        fs::create_dir_all(&cargo_cfg_dir).unwrap();
+        fs::write(
+            cargo_cfg_dir.join("config.toml"),
+            "[build]\ntarget-dir = \"elsewhere\"\n",
+        )
+        .unwrap();
+        let (code, stdout, stderr) = run(&fetch_all, &["--oc", "k", "snap"], &[]);
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        assert!(stderr.contains("CARGO_TARGET_DIR"), "{stderr}");
+        fs::remove_dir_all(&cargo_cfg_dir).unwrap();
+
+        // 상위 디렉터리의 .cargo/config(확장자 없음)에만 target-dir 가 있어도 거부한다.
+        let parent_cfg = tmp.join("parent/.cargo");
+        fs::create_dir_all(&parent_cfg).unwrap();
+        fs::create_dir_all(tmp.join("parent/child")).unwrap();
+        fs::write(parent_cfg.join("config"), "[build]\ntarget-dir = \"elsewhere\"\n").unwrap();
+        let out = Command::new("bash")
+            .arg(&fetch_all)
+            .args(["--oc", "k", "snap"])
+            .current_dir(tmp.join("parent/child"))
+            .env_remove("KLAW_FETCH_TARGETS")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("CARGO_TARGET_DIR"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // $CARGO_HOME/config 에만 target-dir 가 있어도 거부한다.
+        let cargo_home = tmp.join("cargo-home");
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::write(
+            cargo_home.join("config"),
+            "build.target-dir = \"elsewhere\"\n",
+        )
+        .unwrap();
+        let cargo_home_arg = cargo_home.to_string_lossy().into_owned();
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[("CARGO_HOME", Some(&cargo_home_arg))],
+        );
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        assert!(stderr.contains("CARGO_TARGET_DIR"), "{stderr}");
+
+        // 설정 파일을 읽을 수 없으면(디렉터리) 침묵 통과하지 않고 명시 오류로 끝난다.
+        fs::create_dir_all(&cargo_cfg_dir).unwrap();
+        fs::create_dir(cargo_cfg_dir.join("config.toml")).unwrap();
+        let (code, stdout, stderr) = run(&fetch_all, &["--oc", "k", "snap"], &[]);
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!stdout.contains("ARG:"), "{stdout}");
+        assert!(stderr.contains("읽을 수 없습니다"), "{stderr}");
+        fs::remove_dir_all(&cargo_cfg_dir).unwrap();
+
+        // 소스가 바이너리보다 새로우면 낡은 바이너리를 실행하지 않고 다시 빌드한다.
+        let touch = Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(touch.success());
+        let src_dir = tmp.join("rust/klaw-fetch/src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("main.rs"), "// newer\n").unwrap();
+        let fakebin = tmp.join("fakebin");
+        fs::create_dir_all(&fakebin).unwrap();
+        let fake_cargo = fakebin.join("cargo");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!/usr/bin/env bash\nprintf '#!/usr/bin/env bash\\necho REBUILT-STUB\\n' > '{}'\nchmod +x '{}'\n",
+                stub.display(),
+                stub.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            fakebin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[("PATH", Some(&path_env))],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("REBUILT-STUB"), "{stdout}");
+
+        // RUSTFLAGS 가 설정돼 있으면 파일 시각과 무관하게 빌드 단계를 거친다.
+        fs::write(&stub, "#!/usr/bin/env bash\necho STALE-STUB\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, stdout, stderr) = run(
+            &fetch_all,
+            &["--oc", "k", "snap"],
+            &[
+                ("PATH", Some(&path_env)),
+                ("RUSTFLAGS", Some("-C opt-level=2")),
+            ],
+        );
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert!(stdout.contains("REBUILT-STUB"), "{stdout}");
+        assert!(!stdout.contains("STALE-STUB"), "{stdout}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

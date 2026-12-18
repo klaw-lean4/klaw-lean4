@@ -925,7 +925,7 @@ pub fn main(args: &[String]) {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global();
     }
     std::fs::create_dir_all(&out).unwrap();
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -939,21 +939,18 @@ mod tests {
 
     #[test]
     fn scan_preserves_non_context_parent_over_later_context_shadow() {
-        let parent_raw = Law::from_line(
+        let parent_raw = crate::law::law_of(
             r#"{"id":"ACT_RAW","name":"시험위임법","kind":"법률","context":false,"articles":[{"code":2000,"text":"제2조(위임) 세부 기준은 대통령령으로 정하는 기준에 따른다.","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let dec_raw = Law::from_line(
+            false,
+        );
+        let dec_raw = crate::law::law_of(
             r#"{"id":"DEC_RAW","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[{"code":2000,"text":"제2조(기준) 법 제2조에 따른 “대통령령으로 정하는 기준”은 다음과 같다.","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let parent_ctx = Law::from_line(
+            false,
+        );
+        let parent_ctx = crate::law::law_of(
             r#"{"id":"ACT_CTX","name":"시험위임법","kind":"법률","context":true,"articles":[{"code":2000,"text":"","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
+            false,
+        );
         let (recs, why) = scan(&[parent_raw, dec_raw, parent_ctx], "");
         assert_eq!(recs.len(), 1, "trailing context parent skeleton must not shadow raw parent");
         assert_eq!(recs[0].verdict, "exact");
@@ -1006,7 +1003,7 @@ mod tests {
 
     #[test]
     fn scan_handles_mok_parallel_range_relative_and_prime_minister_vs_ministry_drift() {
-        let parent = Law::from_line(
+        let parent = crate::law::law_of(
             r#"{"id":"P609","name":"시험위임법","kind":"법률","context":false,"articles":[
                 {"code":2000,"text":"","paras":[
                     {"no":1,"text":"① 기준은 다음 각 호와 같다.","items":[
@@ -1020,10 +1017,9 @@ mod tests {
                 ]},
                 {"code":3000,"text":"제3조(위임) 총리령으로 정하는 세부기준에 따른다.","paras":[]}
             ]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let dec = Law::from_line(
+            false,
+        );
+        let dec = crate::law::law_of(
             r#"{"id":"D609","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[
                 {"code":2000,"text":"","paras":[
                     {"no":1,"text":"① 법 제2조제1항제1호가목에서 “대통령령으로 정하는 목기준”이란 갑을 말한다.","items":[]},
@@ -1032,16 +1028,14 @@ mod tests {
                     {"no":4,"text":"④ 법 제2조제1항에 따라 적용한다. 같은 조 제2항에서 “대통령령으로 정하는 상대항기준”이란 정을 말한다.","items":[]}
                 ]}
             ]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let rule = Law::from_line(
+            false,
+        );
+        let rule = crate::law::law_of(
             r#"{"id":"R609","name":"시험위임법 시행규칙","kind":"부령","context":false,"articles":[
                 {"code":2000,"text":"제2조(세부기준) 법 제3조에 따른 “국토교통부령으로 정하는 세부기준”은 다음과 같다.","paras":[]}
             ]}"#,
-        )
-        .unwrap()
-        .unwrap();
+            false,
+        );
 
         let (recs, why) = scan(&[parent, dec, rule], "");
         assert_eq!(recs.len(), 5, "목·병렬·범위·상대항 4건 + 총리령↔부령 1건 모두 대조: {why:?}");

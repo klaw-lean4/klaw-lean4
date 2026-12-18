@@ -44,7 +44,7 @@ const FAULT_KEY_FIELDS: [&str; 11] =
 // ------------------------------------------------------------ 파일 쓰기
 
 /// 파이썬 텍스트 모드 읽기(newline=None): `\r\n`, 홀로 선 `\r` 은 `\n` 이 된다.
-fn universal_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn universal_newlines(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\r') {
         return s.into();
     }
@@ -73,11 +73,26 @@ pub fn write_if_changed(path: &Path, text: &str) -> R<bool> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(ctx)?;
     }
+    // 예측 가능한 고정 임시 이름은 미리 심어 둔 링크를 따라갈 수 있다.
+    // 유일한 이름을 create_new 로 만들어 링크·기존 파일을 따라가지 않는다.
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, AOrd::Relaxed)));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text.as_bytes()).map_err(ctx)?;
-    fs::rename(&tmp, path).map_err(ctx)?;
+    let write_tmp = || -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(ctx(e));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ctx(e));
+    }
     Ok(true)
 }
 
@@ -632,14 +647,15 @@ fn numeric_of(id: &V) -> R<String> {
     }
 }
 
-pub(crate) fn for_lines(path: &Path, mut f: impl FnMut(String) -> R<()>) -> R<()> {
+/// 빈 줄은 건너뛰되, 콜백에는 빈 줄을 포함한 물리 줄 번호(1부터)를 함께 넘긴다.
+pub(crate) fn for_lines(path: &Path, mut f: impl FnMut(usize, String) -> R<()>) -> R<()> {
     let rd = BufReader::new(fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?);
-    for line in rd.lines() {
+    for (n, line) in rd.lines().enumerate() {
         let line = line.map_err(|e| format!("{}: {}", path.display(), e))?;
         if line.trim().is_empty() {
             continue;
         }
-        f(line)?;
+        f(n + 1, line)?;
     }
     Ok(())
 }
@@ -920,7 +936,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         rwin.clear();
         Ok(())
     };
-    for_lines(refs, |line| {
+    for_lines(refs, |_, line| {
         rwin.push(line);
         if rwin.len() >= WINDOW * 16 {
             flush_refs(&mut rwin, &mut needed)?;
@@ -933,7 +949,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut dates: Vec<V> = Vec::new();
     // 시행일·유효기간(#221)
     let mut pfs: Vec<V> = Vec::new();
-    for_lines(faults, |line| {
+    for_lines(faults, |_, line| {
         let f = pyval::parse_json(&line)?;
         let kind_s = match f.at("kind")? {
             V::Str(k) => k.as_str(),
@@ -1024,7 +1040,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         win.clear();
         Ok(())
     };
-    for_lines(laws, |line| {
+    for_lines(laws, |_, line| {
         win.push(line);
         if win.len() >= WINDOW {
             process(&mut win, &mut needed, &mut outs)?;
@@ -1080,7 +1096,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     if !remap.is_empty() {
         // 충돌 분리된 레코드만 원본 laws.jsonl 에서 다시 읽어 새 id 로 Lean 정의를 재구성한다.
         let mut raw_by_pair: HashMap<(String, String), (V, bool)> = HashMap::new();
-        for_lines(laws, |line| {
+        for_lines(laws, |_, line| {
             let l = pyval::parse_json_skip(&line, LAW_SKIP)?;
             let key = l.at("id")?.key()?;
             let kind = match l.get("kind") {
@@ -1400,7 +1416,7 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         "import KLawC.Core.Deontic\nset_option linter.all false\n\n/-! 벌칙이 인용한 조·항의 양상 목록. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 penalty_targets.jsonl. -/\nnamespace KLawC.PenaltyTargets\nopen KLawC.Deontic\n\ndef noDuty (ms : List (Option Mod)) : Bool := ms.all (fun m => m != some .obl && m != some .proh)\n",
     );
     let mut n = 0usize;
-    for_lines(rows, |line| {
+    for_lines(rows, |_, line| {
         let r = pyval::parse_json(&line)?;
         let ms: Vec<&str> = r.at("target_mods")?.as_list()?.iter().map(lean_mod).collect::<R<_>>()?;
         s.push_str(&format!(

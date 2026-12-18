@@ -82,10 +82,10 @@ pub fn json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// serde_json 값 → J (입력 인자용)
-pub fn from_serde(v: &serde_json::Value) -> J {
+/// serde_json 값 → J (입력 인자용). #754: 실수처럼 값 꼴이 아닌 수는 멈추지 않고 오류로 돌려준다.
+pub fn from_serde(v: &serde_json::Value) -> Result<J, String> {
     use serde_json::Value as V;
-    match v {
+    Ok(match v {
         V::Null => J::Null,
         V::Bool(b) => J::Bool(*b),
         V::Number(n) => {
@@ -93,11 +93,15 @@ pub fn from_serde(v: &serde_json::Value) -> J {
             let t = n.to_string();
             match t.parse::<BigInt>() {
                 Ok(b) => J::Int(b),
-                Err(_) => panic!("정수가 아닌 수: {}", t),
+                Err(_) => return Err(format!("정수가 아닌 수: {}", t)),
             }
         }
         V::String(s) => J::Str(s.clone()),
-        V::Array(xs) => J::Arr(xs.iter().map(from_serde).collect()),
-        V::Object(m) => J::Obj(m.iter().map(|(k, v)| (k.clone(), from_serde(v))).collect()),
-    }
+        V::Array(xs) => J::Arr(xs.iter().map(from_serde).collect::<Result<_, _>>()?),
+        V::Object(m) => J::Obj(
+            m.iter()
+                .map(|(k, v)| Ok((k.clone(), from_serde(v)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+    })
 }

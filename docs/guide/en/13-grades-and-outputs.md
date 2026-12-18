@@ -4,8 +4,8 @@ order: 13
 lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
-updated: 2026-12-15
-basis_commit: 624477f93a0c
+updated: 2026-12-17
+basis_commit: d1bdcaf
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
@@ -60,5 +60,7 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 rust/target/release/klaw-tools render-review --build <out> --out <out>/REVIEW_CARDS.md
 rust/target/release/klaw-tools render-review --diff <old> <new> --out diff.md
 ```
+
+The tool collects findings from `faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl` and `farkas_conflicts.jsonl`, including the same files up to three levels down in per-corpus folders (`sem`, `ast`, `lean`, `raw` and `shards` folders are skipped). Rows that are not objects, clashes with a missing opposing side, definition clashes with fewer than two distinct variants, and deadline expressions with no constraints are skipped with a warning instead of becoming cards. The diff counts an item that grew from one row to two rows as a new item.
 
 Human reviewers (no Lean knowledge needed) open `review`-labeled GitHub issues, compare the `law.go.kr` source text against the theorem statement, and answer **Yes / No / Unsure**. Two Yes votes with zero No votes earn the `reviewed` label and remove `-- REVIEW: #N` tags; any No vote triggers a parser/linker fix + regression test or a Discussions thread for new readings.
