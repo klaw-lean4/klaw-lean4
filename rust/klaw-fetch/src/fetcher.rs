@@ -14,7 +14,7 @@ use chrono::Local;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1145,7 +1145,8 @@ where
     let by_serial: HashMap<&str, &CatalogItem> =
         items.iter().map(|it| (it.serial.as_str(), it)).collect();
     // serial 별로 가장 잘 맞는 줄 하나만 남긴다(정확한 시행일 > 와일드카드).
-    let mut kept: HashMap<String, (u8, String)> = HashMap::new();
+    // BTreeMap: 다시 쓴 줄 순서를 실행마다 같게 한다 (#915 리뷰 후속).
+    let mut kept: BTreeMap<String, (u8, String)> = BTreeMap::new();
     for (idx, line) in lines.iter().enumerate() {
         if line.trim().is_empty() {
             continue;

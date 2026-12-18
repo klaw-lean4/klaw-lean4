@@ -517,6 +517,30 @@ fn issue_915_publish_shards_is_atomic_and_marks_only_complete() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #915 리뷰 후속: out/shards 가 없고 백업만 남으면 시작부 정리가 지우지 말고 복원하고,
+/// 살아 있는 다른 프로세스의 임시 디렉터리는 건드리지 않는다.
+#[test]
+fn issue_915_cleanup_restores_orphan_backup_and_skips_live_pid() {
+    let d = tmp_dir("cleanup_leftovers");
+    let out = d.join("out");
+    let final_dir = out.join("shards");
+    let backup = out.join(".shards.old.999999999");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("law-00.jsonl"), "old\n").unwrap();
+    let live_tmp = out.join(".shards.tmp.1");
+    std::fs::create_dir_all(&live_tmp).unwrap();
+    cleanup_shard_leftovers(&out, &final_dir);
+    assert_eq!(std::fs::read_to_string(final_dir.join("law-00.jsonl")).unwrap(), "old\n", "고아 백업은 복원돼야 한다");
+    assert!(!backup.exists());
+    assert!(live_tmp.exists(), "살아 있는 PID의 임시 디렉터리는 지우면 안 된다");
+    // final 이 있으면 죽은 PID 백업은 정리된다.
+    let stale = out.join(".shards.old.999999998");
+    std::fs::create_dir_all(&stale).unwrap();
+    cleanup_shard_leftovers(&out, &final_dir);
+    assert!(!stale.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #911: 색인이 맞고 파일이 있어도 내용이 다른 입력의 레코드면 캐시 히트로 보면 안 된다.
 #[test]
 fn issue_911_rec_hit_verifies_record_file_contents() {

@@ -839,14 +839,7 @@ fn cmd_run(o: Opts) {
     // 샤드는 임시 디렉터리에 쓰고 끝까지 성공했을 때만 out/shards 로 원자적으로 바꿔 끼운다 (#915).
     // 곧바로 out/shards 에 배치마다 쓰면 중간 종료 시 부분 샤드가 완성처럼 남는다.
     let sd_final = out.join("shards");
-    if let Ok(rd) = std::fs::read_dir(&out) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".shards.tmp.") || name.starts_with(".shards.old.") {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
-    }
+    cleanup_shard_leftovers(&out, &sd_final);
     let sd = out.join(format!(".shards.tmp.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&sd);
     std::fs::create_dir_all(&sem_dir).unwrap_or_else(|e| die(&format!("{}: {e}", sem_dir.display())));
@@ -1113,6 +1106,55 @@ fn cmd_run(o: Opts) {
     }
 }
 
+/// 지난 실행이 남긴 샤드 임시·백업 디렉터리를 정리한다 (#915 리뷰 후속).
+/// 살아 있는 다른 프로세스의 잔재는 건드리지 않고, out/shards 가 없는데 백업만
+/// 남아 있으면(교체·롤백 동시 실패) 지우지 말고 그 백업을 복원한다.
+fn cleanup_shard_leftovers(out: &Path, final_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(out) else { return };
+    let mut olds: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_tmp = name.starts_with(".shards.tmp.");
+        let is_old = name.starts_with(".shards.old.");
+        if !is_tmp && !is_old {
+            continue;
+        }
+        let pid = name.rsplit('.').next().and_then(|s| s.parse::<u32>().ok());
+        if pid.is_some_and(|pid| pid != std::process::id() && pid_alive(pid)) {
+            continue;
+        }
+        if is_old {
+            olds.push(e.path());
+        } else {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    olds.sort();
+    let mut restored = false;
+    for old in olds {
+        if !final_dir.exists() && !restored {
+            match std::fs::rename(&old, final_dir) {
+                Ok(()) => restored = true,
+                Err(e) => eprintln!("옛 샤드 백업 복원 실패({} → {}: {e}) — 백업을 남긴다", old.display(), final_dir.display()),
+            }
+        } else if final_dir.exists() {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// 완료된 임시 샤드 디렉터리를 out/shards 로 바꿔 끼운다 (#915).
 /// 호출 전에 샤드 쓰기가 모두 끝나 있어야 한다(준용 전파는 out/shards 를 직접 읽고 고친다).
 fn publish_shards(out: &Path, final_dir: &Path, tmp_dir: &Path) -> Result<(), String> {
@@ -1125,7 +1167,15 @@ fn publish_shards(out: &Path, final_dir: &Path, tmp_dir: &Path) -> Result<(), St
     }
     if let Err(e) = std::fs::rename(tmp_dir, final_dir) {
         if had_old {
-            let _ = std::fs::rename(&backup, final_dir);
+            if let Err(re) = std::fs::rename(&backup, final_dir) {
+                return Err(format!(
+                    "{} → {}: {e}; 옛 샤드 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다",
+                    tmp_dir.display(),
+                    final_dir.display(),
+                    backup.display(),
+                    final_dir.display()
+                ));
+            }
         }
         return Err(format!("{} → {}: {e}", tmp_dir.display(), final_dir.display()));
     }

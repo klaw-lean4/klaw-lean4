@@ -929,7 +929,9 @@ fn run_build(args: &[String]) -> i32 {
     };
     if let Err(e) = fs::rename(&tmp_out, &out) {
         if let Some(b) = &backup_out {
-            let _ = fs::rename(b, &out);
+            if let Err(re) = fs::rename(b, &out) {
+                eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+            }
         }
         let _ = fs::remove_file(&tmp_out);
         if let Some(tf) = &tmp_files {
@@ -941,9 +943,13 @@ fn run_build(args: &[String]) -> i32 {
     if let (Some(fp), Some(tf)) = (&files, &tmp_files) {
         if let Err(e) = fs::rename(tf, fp) {
             // 방금 놓은 새 요약을 지우고 기존 요약을 되돌린다.
-            let _ = fs::remove_file(&out);
+            if let Err(re) = fs::remove_file(&out) {
+                eprintln!("새 요약 제거 실패({}: {re})", out.display());
+            }
             if let Some(b) = &backup_out {
-                let _ = fs::rename(b, &out);
+                if let Err(re) = fs::rename(b, &out) {
+                    eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+                }
             }
             let _ = fs::remove_file(tf);
             eprintln!("파일 목록 쓰기 실패: {e}");

@@ -1615,10 +1615,12 @@ impl Queue {
             m.insert("notify".into(), Value::Str(status.into()));
             let body = v.to_json_string();
             let tmp = p.with_extension(format!("{}.tmp", current_pid()));
-            if fs::write(&tmp, &body).is_ok() {
-                let _ = fs::rename(&tmp, &p);
-            } else {
-                let _ = fs::remove_file(&tmp);
+            match fs::write(&tmp, &body).and_then(|()| fs::rename(&tmp, &p)) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    eprintln!("klaw-queue: 알림 상태 기록 실패({}: {e})", p.display());
+                }
             }
         }
     }
