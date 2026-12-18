@@ -86,8 +86,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8bbdd0",
-        "ko": "6169bc8bbdd0"
+        "en": "238337ad7d01",
+        "ko": "238337ad7d01"
       },
       "files": {
         "en": "docs/guide/en/02-law-basics.md",
@@ -513,8 +513,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8bbdd0",
-        "ko": "6169bc8bbdd0"
+        "en": "238337ad7d01",
+        "ko": "238337ad7d01"
       },
       "files": {
         "en": "docs/guide/en/10-numeric-checks.md",
@@ -640,8 +640,8 @@
     },
     {
       "basis_commit": {
-        "en": "8d57f4d3c6cb",
-        "ko": "8d57f4d3c6cb"
+        "en": "238337ad7d01",
+        "ko": "238337ad7d01"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
