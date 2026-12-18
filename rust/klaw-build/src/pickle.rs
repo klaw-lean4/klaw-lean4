@@ -7,9 +7,11 @@
 //!
 //! 쓰기는 프로토콜 4 의 연산만(FRAME·메모 없이) 쓴다. 파이썬 `pickle.load` 가 읽으면 같은 값(`==`)이다.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PV {
@@ -26,8 +28,24 @@ pub enum PV {
     Dict(Vec<(PV, PV)>),
 }
 
+/// 읽는 동안의 값. 리스트·dict 는 피클 메모와 스택이 같은 객체를 가리키도록 공유 참조로 둔다 (#865).
+/// 채움이 끝난 뒤 콜백에 넘길 때만 `snap_obj` 로 PV 나무를 만든다.
+#[derive(Clone)]
+enum Obj {
+    None,
+    Bool(bool),
+    Int(i64),
+    BigInt(Vec<u8>),
+    Float(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    List(Rc<RefCell<Vec<Obj>>>),
+    Tuple(Vec<Obj>),
+    Dict(Rc<RefCell<Vec<(Obj, Obj)>>>),
+}
+
 enum Slot {
-    V(PV),
+    V(Obj),
     Mark,
     /// 바깥 dict (항목은 콜백으로 넘겼다)
     Top,
@@ -175,18 +193,68 @@ fn pop_mark(st: &mut Vec<Slot>, marks: &mut Vec<usize>) -> io::Result<Vec<Slot>>
     }
 }
 
-fn vals(v: Vec<Slot>) -> io::Result<Vec<PV>> {
+fn vals(v: Vec<Slot>) -> io::Result<Vec<Obj>> {
     v.into_iter().map(|s| match s {
         Slot::V(x) => Ok(x),
-        Slot::Top => Ok(PV::Dict(Vec::new())), // 끝의 (판, dict) 튜플: 값은 쓰지 않는다
+        Slot::Top => Ok(Obj::Dict(Rc::new(RefCell::new(Vec::new())))), // 끝의 (판, dict) 튜플: 값은 쓰지 않는다
         Slot::Mark => bad("value expected"),
     }).collect()
 }
 
-fn pop_v(st: &mut Vec<Slot>) -> io::Result<PV> {
+fn pop_v(st: &mut Vec<Slot>) -> io::Result<Obj> {
     match st.pop() {
         Some(Slot::V(x)) => Ok(x),
         _ => bad("stack"),
+    }
+}
+
+/// 공유 객체(리스트·dict)의 현재 내용을 PV 나무로 뜬다. 스스로를 참조하는 고리는 빈 컨테이너로 끊는다.
+fn snap_obj(o: &Obj, active: &mut Vec<usize>) -> PV {
+    match o {
+        Obj::None => PV::None,
+        Obj::Bool(b) => PV::Bool(*b),
+        Obj::Int(x) => PV::Int(*x),
+        Obj::BigInt(b) => PV::BigInt(b.clone()),
+        Obj::Float(f) => PV::Float(*f),
+        Obj::Str(s) => PV::Str(s.clone()),
+        Obj::Bytes(b) => PV::Bytes(b.clone()),
+        Obj::Tuple(t) => PV::Tuple(t.iter().map(|x| snap_obj(x, active)).collect()),
+        Obj::List(rc) => {
+            let id = Rc::as_ptr(rc) as *const () as usize;
+            if active.contains(&id) {
+                return PV::List(Vec::new());
+            }
+            active.push(id);
+            let items = rc.borrow().iter().map(|x| snap_obj(x, active)).collect();
+            active.pop();
+            PV::List(items)
+        }
+        Obj::Dict(rc) => {
+            let id = Rc::as_ptr(rc) as *const () as usize;
+            if active.contains(&id) {
+                return PV::Dict(Vec::new());
+            }
+            active.push(id);
+            let items = rc.borrow().iter().map(|(k, v)| (snap_obj(k, active), snap_obj(v, active))).collect();
+            active.pop();
+            PV::Dict(items)
+        }
+    }
+}
+
+fn snap(o: &Obj) -> PV {
+    snap_obj(o, &mut Vec::new())
+}
+
+fn key_eq(a: &Obj, b: &Obj) -> bool {
+    match (a, b) {
+        (Obj::Str(x), Obj::Str(y)) => x == y,
+        (Obj::Int(x), Obj::Int(y)) => x == y,
+        (Obj::Bool(x), Obj::Bool(y)) => x == y,
+        (Obj::BigInt(x), Obj::BigInt(y)) => x == y,
+        (Obj::Float(x), Obj::Float(y)) => x == y,
+        (Obj::None, Obj::None) => true,
+        _ => snap(a) == snap(b),
     }
 }
 
@@ -203,11 +271,11 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
     let mut rd = Rd { r: BufReader::with_capacity(1 << 20, File::open(path)?) };
     let mut st: Vec<Slot> = Vec::new();
     let mut marks: Vec<usize> = Vec::new();
-    let mut memo: HashMap<u64, PV> = HashMap::new();
+    let mut memo: HashMap<u64, Obj> = HashMap::new();
     let mut memo_len: u64 = 0;
     let mut ver: Option<String> = None;
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let put = |st: &Vec<Slot>, memo: &mut HashMap<u64, PV>, idx: u64| -> io::Result<()> {
+    let put = |st: &Vec<Slot>, memo: &mut HashMap<u64, Obj>, idx: u64| -> io::Result<()> {
         if refs.contains(&idx) {
             match st.last() {
                 Some(Slot::V(x)) => {
@@ -241,46 +309,46 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 }
                 _ => return bad("pop"),
             },
-            b'N' => st.push(Slot::V(PV::None)),
-            0x88 => st.push(Slot::V(PV::Bool(true))),
-            0x89 => st.push(Slot::V(PV::Bool(false))),
+            b'N' => st.push(Slot::V(Obj::None)),
+            0x88 => st.push(Slot::V(Obj::Bool(true))),
+            0x89 => st.push(Slot::V(Obj::Bool(false))),
             b'K' => {
                 let x = rd.le(1)? as i64;
-                st.push(Slot::V(PV::Int(x)))
+                st.push(Slot::V(Obj::Int(x)))
             }
             b'M' => {
                 let x = rd.le(2)? as i64;
-                st.push(Slot::V(PV::Int(x)))
+                st.push(Slot::V(Obj::Int(x)))
             }
             b'J' => {
                 let x = rd.le(4)? as u32 as i32 as i64;
-                st.push(Slot::V(PV::Int(x)))
+                st.push(Slot::V(Obj::Int(x)))
             }
             0x8a | 0x8b => {
                 let n = rd.checked_len(if op == 0x8a { 1 } else { 4 })?;
                 let b = rd.n(n)?;
-                st.push(Slot::V(long_from_bytes(b)))
+                st.push(Slot::V(long_to_obj(b)))
             }
             b'G' => {
                 let b = rd.n(8)?;
-                st.push(Slot::V(PV::Float(f64::from_be_bytes(b.try_into().unwrap()))))
+                st.push(Slot::V(Obj::Float(f64::from_be_bytes(b.try_into().unwrap()))))
             }
             b'X' | 0x8c | 0x8d => {
                 let n = rd.checked_len(match op { b'X' => 4, 0x8c => 1, _ => 8 })?;
                 let b = rd.n(n)?;
                 let s = String::from_utf8(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "utf8"))?;
-                st.push(Slot::V(PV::Str(s)))
+                st.push(Slot::V(Obj::Str(s)))
             }
             b'B' | b'C' | 0x8e => {
                 let n = rd.checked_len(match op { b'B' => 4, b'C' => 1, _ => 8 })?;
                 let b = rd.n(n)?;
-                st.push(Slot::V(PV::Bytes(b)))
+                st.push(Slot::V(Obj::Bytes(b)))
             }
             b'}' => {
                 if st.len() == 1 && marks.is_empty() && ver.is_none() {
                     // (판, dict) 의 dict
                     let v = match st.first() {
-                        Some(Slot::V(PV::Str(s))) => s.clone(),
+                        Some(Slot::V(Obj::Str(s))) => s.clone(),
                         _ => return bad("version"),
                     };
                     if !ver_ok(&v) {
@@ -289,26 +357,26 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                     ver = Some(v);
                     st.push(Slot::Top);
                 } else {
-                    st.push(Slot::V(PV::Dict(Vec::new())))
+                    st.push(Slot::V(Obj::Dict(Rc::new(RefCell::new(Vec::new())))))
                 }
             }
-            b']' => st.push(Slot::V(PV::List(Vec::new()))),
-            b')' => st.push(Slot::V(PV::Tuple(Vec::new()))),
+            b']' => st.push(Slot::V(Obj::List(Rc::new(RefCell::new(Vec::new()))))),
+            b')' => st.push(Slot::V(Obj::Tuple(Vec::new()))),
             0x85 | 0x86 | 0x87 => {
                 let n = (op - 0x84) as usize;
                 if st.len() < n {
                     return bad("tuple");
                 }
                 let v = vals(st.split_off(st.len() - n))?;
-                st.push(Slot::V(PV::Tuple(v)))
+                st.push(Slot::V(Obj::Tuple(v)))
             }
             b't' => {
                 let v = vals(pop_mark(&mut st, &mut marks)?)?;
-                st.push(Slot::V(PV::Tuple(v)))
+                st.push(Slot::V(Obj::Tuple(v)))
             }
             b'l' => {
                 let v = vals(pop_mark(&mut st, &mut marks)?)?;
-                st.push(Slot::V(PV::List(v)))
+                st.push(Slot::V(Obj::List(Rc::new(RefCell::new(v)))))
             }
             b'd' => {
                 let v = vals(pop_mark(&mut st, &mut marks)?)?;
@@ -320,19 +388,19 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 while let (Some(k), Some(x)) = (it.next(), it.next()) {
                     d.push((k, x));
                 }
-                st.push(Slot::V(PV::Dict(d)))
+                st.push(Slot::V(Obj::Dict(Rc::new(RefCell::new(d)))))
             }
             b'a' => {
                 let x = pop_v(&mut st)?;
-                match st.last_mut() {
-                    Some(Slot::V(PV::List(l))) => l.push(x),
+                match st.last() {
+                    Some(Slot::V(Obj::List(l))) => l.borrow_mut().push(x),
                     _ => return bad("append"),
                 }
             }
             b'e' => {
                 let v = vals(pop_mark(&mut st, &mut marks)?)?;
-                match st.last_mut() {
-                    Some(Slot::V(PV::List(l))) => l.extend(v),
+                match st.last() {
+                    Some(Slot::V(Obj::List(l))) => l.borrow_mut().extend(v),
                     _ => return bad("appends"),
                 }
             }
@@ -347,23 +415,25 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 if v.len() % 2 != 0 {
                     return bad("setitems");
                 }
-                match st.last_mut() {
+                match st.last() {
                     Some(Slot::Top) => {
                         let mut it = v.into_iter();
                         while let (Some(k), Some(x)) = (it.next(), it.next()) {
-                            let PV::Str(ks) = &k else {
+                            let Obj::Str(ks) = &k else {
                                 return bad("non-str top-level key");
                             };
                             if !seen_keys.insert(ks.clone()) {
                                 return bad("duplicate top-level key");
                             }
-                            f(k, x)?;
+                            let ks = ks.clone();
+                            f(PV::Str(ks), snap(&x))?;
                         }
                     }
-                    Some(Slot::V(PV::Dict(d))) => {
+                    Some(Slot::V(Obj::Dict(rc))) => {
+                        let mut d = rc.borrow_mut();
                         let mut it = v.into_iter();
                         while let (Some(k), Some(x)) = (it.next(), it.next()) {
-                            if let Some(e) = d.iter_mut().find(|(a, _)| *a == k) {
+                            if let Some(e) = d.iter_mut().find(|(a, _)| key_eq(a, &k)) {
                                 e.1 = x;
                             } else {
                                 d.push((k, x));
@@ -398,7 +468,7 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
         return bad("trailing bytes after STOP");
     }
     match (st.len(), st.last()) {
-        (1, Some(Slot::V(PV::Tuple(t)))) if t.len() == 2 => {}
+        (1, Some(Slot::V(Obj::Tuple(t)))) if t.len() == 2 => {}
         _ => return bad("final stack shape"),
     }
     if ver.is_none() {
@@ -407,9 +477,9 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
     Ok(ver)
 }
 
-fn long_from_bytes(b: Vec<u8>) -> PV {
+fn long_to_obj(b: Vec<u8>) -> Obj {
     if b.is_empty() {
-        return PV::Int(0);
+        return Obj::Int(0);
     }
     if b.len() <= 8 {
         let neg = b[b.len() - 1] & 0x80 != 0;
@@ -418,9 +488,9 @@ fn long_from_bytes(b: Vec<u8>) -> PV {
             x &= !(0xffu64 << (8 * i));
             x |= (*c as u64) << (8 * i);
         }
-        return PV::Int(x as i64);
+        return Obj::Int(x as i64);
     }
-    PV::BigInt(b)
+    Obj::BigInt(b)
 }
 
 /// 피클 쓰기(프로토콜 4 연산, 메모 없음).
@@ -576,6 +646,15 @@ mod tests {
         std::fs::write(&p, bytes).unwrap();
         p.to_string_lossy().into_owned()
     }
+    fn collect(path: &str) -> io::Result<Vec<(PV, PV)>> {
+        let refs = scan(path)?;
+        let mut out = Vec::new();
+        let _ = stream_entries(path, &refs, &|_| true, &mut |k, v| {
+            out.push((k, v));
+            Ok(())
+        })?;
+        Ok(out)
+    }
     #[test]
     fn scan_rejects_trailing_and_huge_length() {
         // (ver, {}) + STOP + 쓰레기
@@ -615,5 +694,116 @@ mod tests {
         let p = tmp_pickle("stack", &b);
         let refs = scan(&p).unwrap();
         assert!(stream_entries(&p, &refs, &|_| true, &mut |_, _| Ok(())).is_err());
+    }
+    #[test]
+    fn memo_aliases_see_later_appends_and_setitems() {
+        // 파이썬 피클러처럼 빈 리스트·dict 를 메모에 넣은 뒤 APPENDS·SETITEM 으로 채우고,
+        // 나중에 BINGET 으로 꺼내 Top["k"] 에 넣는 스트림 (#865).
+        let mut outer = vec![0x80, 4];
+        enc(&mut outer, &PV::Str("v".into()));
+        outer.push(b'}'); // Top
+        outer.push(b']');
+        outer.push(b'q');
+        outer.push(0);
+        outer.push(b'(');
+        enc(&mut outer, &PV::Str("x".into()));
+        enc(&mut outer, &PV::Str("y".into()));
+        outer.push(b'e');
+        outer.push(b'0'); // POP 리스트 (메모 0 에 남음)
+        outer.push(b'}'); // inner dict (stack [ver, Top, dict])
+        outer.push(b'q');
+        outer.push(1);
+        outer.push(b'(');
+        enc(&mut outer, &PV::Str("l".into()));
+        outer.push(b'h');
+        outer.push(0);
+        outer.push(b'u');
+        outer.push(b'0'); // POP 원본 dict (메모 1 에 남음)
+        enc(&mut outer, &PV::Str("k".into()));
+        outer.push(b'h');
+        outer.push(1); // BINGET 1: 채워진 dict
+        outer.push(b's'); // SETITEM Top["k"] = dict
+        outer.extend_from_slice(&[0x86, b'.']);
+        let op = tmp_pickle("alias_outer", &outer);
+        let got = collect(&op).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, PV::Str("k".into()));
+        let expected_dict = PV::Dict(vec![(
+            PV::Str("l".into()),
+            PV::List(vec![PV::Str("x".into()), PV::Str("y".into())]),
+        )]);
+        assert_eq!(got[0].1, expected_dict, "메모 복사본이 아니라 나중에 채운 내용이 보여야 한다");
+    }
+
+    #[test]
+    fn memo_aliases_share_filled_list_and_nested_dict_in_list() {
+        // Top["v"] = list(7, 8, dict{"a":1,"b":"c"}) — list 와 dict 모두 빈 채로 메모된 뒤 채워진다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}'); // Top
+        // inner dict (stack [ver, Top, dict])
+        b.push(b'}');
+        b.push(b'q');
+        b.push(0);
+        b.push(b'(');
+        enc(&mut b, &PV::Str("a".into()));
+        enc(&mut b, &PV::Int(1));
+        enc(&mut b, &PV::Str("b".into()));
+        enc(&mut b, &PV::Str("c".into()));
+        b.push(b'u'); // SETITEMS dict
+        b.push(b'0'); // POP dict
+        // list memo 1
+        b.push(b']');
+        b.push(b'q');
+        b.push(1);
+        b.push(b'(');
+        enc(&mut b, &PV::Int(7));
+        enc(&mut b, &PV::Int(8));
+        b.push(b'e');
+        b.push(b'h');
+        b.push(0); // BINGET 0 dict (filled)
+        b.push(b'a'); // APPEND to list
+        b.push(b'0'); // POP list (메모 1 에 남음)
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'h');
+        b.push(1); // BINGET 1 list (filled)
+        b.push(b's'); // Top["v"] = list
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("alias_nested", &b);
+        let got = collect(&p).unwrap();
+        assert_eq!(got.len(), 1);
+        let expected_dict = PV::Dict(vec![
+            (PV::Str("a".into()), PV::Int(1)),
+            (PV::Str("b".into()), PV::Str("c".into())),
+        ]);
+        assert_eq!(
+            got[0].1,
+            PV::List(vec![PV::Int(7), PV::Int(8), expected_dict]),
+            "리스트와 중첩 dict 의 늦은 채움이 모두 보존되어야 한다"
+        );
+    }
+
+    #[test]
+    fn self_referential_list_terminates() {
+        // a = []; a.append(a) — 고리는 빈 컨테이너로 끊되, 바깥 리스트가 비지는 않는다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b']');
+        b.push(b'q');
+        b.push(0);
+        b.push(b'h');
+        b.push(0);
+        b.push(b'a'); // list.append(self)
+        b.push(b'0'); // POP list (memo 0 에 남음)
+        b.push(b'}'); // Top
+        enc(&mut b, &PV::Str("cyc".into()));
+        b.push(b'h');
+        b.push(0);
+        b.push(b's');
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("selfref", &b);
+        let got = collect(&p).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, PV::List(vec![PV::List(vec![])]));
     }
 }

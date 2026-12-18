@@ -54,20 +54,31 @@ pub fn cgroup_dir() -> Option<PathBuf> {
     None
 }
 
-/// 이 프로세스에 걸린 가장 작은 memory.max(바이트). 위쪽 cgroup 까지 본다
-pub fn cgroup_limit() -> Option<u64> {
-    let mut d = cgroup_dir()?;
+/// 이 프로세스에 걸린 가장 작은 memory.max(바이트). 위쪽 cgroup 까지 본다(루트 cgroup 포함, #865).
+fn cgroup_limit_from(start: &Path, root: &Path) -> Option<u64> {
+    if !start.starts_with(root) {
+        return None;
+    }
+    let mut d = start.to_path_buf();
     let mut best: Option<u64> = None;
-    while d.starts_with("/sys/fs/cgroup") && d != std::path::Path::new("/sys/fs/cgroup") {
+    loop {
         if let Some(v) = read_int(&d.join("memory.max")) {
             best = Some(best.map_or(v, |b| b.min(v)));
         }
+        if d == root {
+            break;
+        }
         match d.parent() {
-            Some(p) => d = p.to_path_buf(),
-            None => break,
+            Some(p) if p.starts_with(root) => d = p.to_path_buf(),
+            _ => break,
         }
     }
     best
+}
+
+pub fn cgroup_limit() -> Option<u64> {
+    let d = cgroup_dir()?;
+    cgroup_limit_from(&d, Path::new("/sys/fs/cgroup"))
 }
 
 #[cfg(unix)]
@@ -217,17 +228,80 @@ pub struct Grant {
     pub cpu: f64,
 }
 
-/// `ksem/kpool.py:grant()` 와 같은 규칙으로 `KLAW_GRANT` JSON(`{"mem": bytes, "cpu": cores}`)을 읽는다.
-pub fn grant() -> Option<Grant> {
-    let p = std::env::var("KLAW_GRANT").ok()?;
-    if p.trim().is_empty() {
-        return None;
+/// `KLAW_GRANT` 상태. 파일이 있는데 읽지 못하거나 값이 깨진 경우를 "부여 없음"과 구분한다 (#865).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GrantState {
+    Absent,
+    Valid(Grant),
+    Invalid,
+}
+
+/// `KLAW_GRANT` JSON(`{"mem": bytes, "cpu": cores}`)을 엄격하게 읽는다.
+pub fn parse_grant_json(s: &str) -> Result<Grant, String> {
+    let v: Value = serde_json::from_str(s).map_err(|e| format!("JSON 아님: {e}"))?;
+    let Some(obj) = v.as_object() else {
+        return Err("JSON 객체가 아님".into());
+    };
+    let mem = match obj.get("mem") {
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| "mem 은 0 이상 정수여야 함".to_string())?,
+        _ => return Err("mem 이 없거나 숫자가 아님".into()),
+    };
+    let cpu = match obj.get("cpu") {
+        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| "cpu 를 읽지 못함".to_string())?,
+        _ => return Err("cpu 가 없거나 숫자가 아님".into()),
+    };
+    if !cpu.is_finite() || cpu < 0.0 {
+        return Err("cpu 가 유효한 범위 밖".into());
     }
-    let s = std::fs::read_to_string(p).ok()?;
-    let v: Value = serde_json::from_str(&s).ok()?;
-    let mem = v.get("mem")?.as_u64()?;
-    let cpu = v.get("cpu")?.as_f64()?;
-    Some(Grant { mem, cpu })
+    Ok(Grant { mem, cpu })
+}
+
+fn grant_state_from_path(p: Option<&std::ffi::OsStr>) -> GrantState {
+    let Some(p) = p else {
+        return GrantState::Absent;
+    };
+    if p.is_empty() {
+        return GrantState::Absent;
+    }
+    match std::fs::read_to_string(Path::new(p)) {
+        Ok(s) => match parse_grant_json(&s) {
+            Ok(g) => GrantState::Valid(g),
+            Err(why) => {
+                warn_invalid_grant(&why);
+                GrantState::Invalid
+            }
+        },
+        Err(e) => {
+            warn_invalid_grant(&format!("읽기 실패: {e}"));
+            GrantState::Invalid
+        }
+    }
+}
+
+fn warn_invalid_grant(why: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("[주의] KLAW_GRANT 부여 파일을 읽지 못해 ({why}) 안전하게 작업자를 최소(1개)로 제한합니다");
+    }
+}
+
+/// `ksem/kpool.py:grant()` 와 같은 규칙으로 `KLAW_GRANT` JSON(`{"mem": bytes, "cpu": cores}`)을 읽는다.
+pub fn grant() -> GrantState {
+    grant_state_from_path(std::env::var_os("KLAW_GRANT").as_deref())
+}
+
+/// 부여 파일이 있는가(깨졌어도 있는 것으로 본다: 병렬 분할 설정에서 없음으로 접지 않는다).
+pub fn grant_present() -> bool {
+    !matches!(grant(), GrantState::Absent)
+}
+
+/// 부여 메모리 예산. 부여 파일이 깨졌으면 0 으로 두어 동시 실행을 늘리지 않게 한다 (#865).
+pub fn grant_mem_budget() -> Option<u64> {
+    match grant() {
+        GrantState::Absent => None,
+        GrantState::Valid(g) => Some(g.mem),
+        GrantState::Invalid => Some(0),
+    }
 }
 
 pub fn cgroup_stat_used(dir: &Path) -> Option<u64> {
@@ -263,22 +337,33 @@ pub fn cgroup_used() -> u64 {
 
 /// 현재 cgroup 부터 상위 cgroup(`klawqueue.slice` 등)까지 모든 `memory.max` 계층에서
 /// 가장 빠듯한 잔여 메모리(`memory.max - used`, 바이트)를 구한다 (#576).
-/// 형제 큐 작업이 상위 슬라이스 메모리를 함께 쓰고 있을 때도 실제 남은 여유분을 정확히 반영한다.
-pub fn cgroup_headroom_bytes() -> Option<u64> {
-    let mut d = cgroup_dir()?;
+/// 루트 cgroup 의 `memory.max` 도 검사한다 (#865).
+fn cgroup_headroom_from(start: &Path, root: &Path, fallback_used: u64) -> Option<u64> {
+    if !start.starts_with(root) {
+        return None;
+    }
+    let mut d = start.to_path_buf();
     let mut tightest: Option<u64> = None;
-    while d.starts_with("/sys/fs/cgroup") && d != std::path::Path::new("/sys/fs/cgroup") {
+    loop {
         if let Some(limit) = read_int(&d.join("memory.max")) {
-            let used = cgroup_stat_used(&d).unwrap_or_else(|| cgroup_used());
+            let used = cgroup_stat_used(&d).unwrap_or(fallback_used);
             let rem = limit.saturating_sub(used);
             tightest = Some(tightest.map_or(rem, |prev| prev.min(rem)));
         }
+        if d == root {
+            break;
+        }
         match d.parent() {
-            Some(p) => d = p.to_path_buf(),
-            None => break,
+            Some(p) if p.starts_with(root) => d = p.to_path_buf(),
+            _ => break,
         }
     }
     tightest
+}
+
+pub fn cgroup_headroom_bytes() -> Option<u64> {
+    let d = cgroup_dir()?;
+    cgroup_headroom_from(&d, Path::new("/sys/fs/cgroup"), cgroup_used())
 }
 
 /// 호스트 `/proc/meminfo` 의 `MemAvailable` (바이트).
@@ -307,8 +392,14 @@ pub fn min_headroom_bytes(
 }
 
 pub fn available_mem_bytes() -> Option<u64> {
-    let grant_rem = grant().map(|g| g.mem.saturating_sub(cgroup_used()));
-    min_headroom_bytes(grant_rem, cgroup_headroom_bytes(), host_mem_available_bytes())
+    match grant() {
+        GrantState::Absent => min_headroom_bytes(None, cgroup_headroom_bytes(), host_mem_available_bytes()),
+        GrantState::Valid(g) => {
+            min_headroom_bytes(Some(g.mem.saturating_sub(cgroup_used())), cgroup_headroom_bytes(), host_mem_available_bytes())
+        }
+        // 부여를 읽지 못했으면 무제한으로 접지 않는다: 병렬 진입 여유 없음으로 보수적으로 둔다.
+        GrantState::Invalid => Some(0),
+    }
 }
 
 /// `ksem/kpool.py:worker_target()` 와 같은 작업자 수 계산(1 ~ limit).
@@ -325,11 +416,13 @@ pub fn worker_target(mem: u64, cpu: f64, base: u64, per: u64, limit: i64) -> i64
 }
 
 /// `KLAW_GRANT` 가 있으면 현재 몫 안에서 쓸 수 있는 작업자 수(1 ~ limit), 없으면 `limit.max(1)`.
+/// 부여 파일을 읽지 못한 비정상 상태는 보수적으로 1 로 제한한다 (#865).
 pub fn grant_jobs(limit: i64) -> i64 {
     let limit = limit.max(1);
     match grant() {
-        Some(g) => worker_target(g.mem, g.cpu, cgroup_used(), WORKER_MEM, limit),
-        None => limit,
+        GrantState::Valid(g) => worker_target(g.mem, g.cpu, cgroup_used(), WORKER_MEM, limit),
+        GrantState::Absent => limit,
+        GrantState::Invalid => 1,
     }
 }
 
@@ -339,8 +432,9 @@ pub fn grant_jobs(limit: i64) -> i64 {
 pub fn grant_budget_jobs(limit: i64) -> i64 {
     let limit = limit.max(1);
     match grant() {
-        Some(g) => worker_target(g.mem, g.cpu, 0, WORKER_MEM, limit),
-        None => limit,
+        GrantState::Valid(g) => worker_target(g.mem, g.cpu, 0, WORKER_MEM, limit),
+        GrantState::Absent => limit,
+        GrantState::Invalid => 1,
     }
 }
 
@@ -398,5 +492,63 @@ mod tests {
         assert_eq!(min_headroom_bytes(Some(18 * G), Some(5 * G), Some(22 * G)), Some(5 * G));
         assert_eq!(min_headroom_bytes(None, Some(14 * G), Some(9 * G)), Some(9 * G));
         assert_eq!(min_headroom_bytes(None, None, None), None);
+    }
+
+    #[test]
+    fn cgroup_limit_and_headroom_include_root_cgroup() {
+        let dir = std::env::temp_dir().join(format!("klaw_kmem_cg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("memory.max"), "1000\n").unwrap();
+        std::fs::write(child.join("memory.max"), "800\n").unwrap();
+
+        // 루트만 걸려 있어도 제한을 찾는다
+        assert_eq!(cgroup_limit_from(&root, &root), Some(1000));
+        // 자식과 루트 중 가장 작은 값
+        assert_eq!(cgroup_limit_from(&child, &root), Some(800));
+        std::fs::write(child.join("memory.max"), "2000\n").unwrap();
+        assert_eq!(cgroup_limit_from(&child, &root), Some(1000), "자식이 커도 루트 memory.max 가 상한");
+        // 경로가 root 밖이면 None
+        assert_eq!(cgroup_limit_from(&dir, &root), None);
+
+        // headroom: 루트 사용 300 → 700 남음, 자식 사용 600/1000 → 400 남음 → 400
+        std::fs::write(child.join("memory.max"), "1000\n").unwrap();
+        std::fs::write(root.join("memory.stat"), "anon 300\n").unwrap();
+        std::fs::write(child.join("memory.stat"), "anon 600\n").unwrap();
+        assert_eq!(cgroup_headroom_from(&child, &root, 0), Some(400));
+        // 자식에 제한이 없으면 루트의 잔여 700
+        std::fs::remove_file(child.join("memory.max")).unwrap();
+        assert_eq!(cgroup_headroom_from(&child, &root, 0), Some(700));
+        // 루트 자체에서 시작해도 루트 제한을 본다
+        assert_eq!(cgroup_headroom_from(&root, &root, 0), Some(700));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grant_state_distinguishes_absent_valid_and_corrupt() {
+        assert_eq!(grant_state_from_path(None), GrantState::Absent);
+        assert_eq!(grant_state_from_path(Some(std::ffi::OsStr::new(""))), GrantState::Absent);
+        assert_eq!(parse_grant_json("{\"mem\": 1024, \"cpu\": 2.5}").unwrap(), Grant { mem: 1024, cpu: 2.5 });
+        assert!(parse_grant_json("{\"mem\": 1.5, \"cpu\": 2}").is_err());
+        assert!(parse_grant_json("{\"mem\": -1, \"cpu\": 2}").is_err());
+        assert!(parse_grant_json("{\"mem\": \"1024\", \"cpu\": 2}").is_err());
+        assert!(parse_grant_json("{\"mem\": 1024}").is_err());
+        assert!(parse_grant_json("{\"mem\": 1024, \"cpu\": -1}").is_err());
+        assert!(parse_grant_json("not json").is_err());
+
+        let dir = std::env::temp_dir().join(format!("klaw_kmem_grant_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        assert_eq!(grant_state_from_path(Some(missing.as_os_str())), GrantState::Invalid, "지정된 파일이 없으면 부여 없음이 아니라 비정상");
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{\"mem\": \"oops\"").unwrap();
+        assert_eq!(grant_state_from_path(Some(corrupt.as_os_str())), GrantState::Invalid);
+        let good = dir.join("good.json");
+        std::fs::write(&good, "{\"mem\": 4096, \"cpu\": 2}").unwrap();
+        assert_eq!(grant_state_from_path(Some(good.as_os_str())), GrantState::Valid(Grant { mem: 4096, cpu: 2.0 }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -528,6 +528,59 @@ fn append_new<W: Write>(tpl: &Path, old: &HashSet<String>, out: &mut W) -> io::R
     Ok(n)
 }
 
+/// 같은 캐시에 동시에 덧붙이지 않도록 읽기부터 이름 바꾸기까지 잠그는 파일 잠금 (#865).
+struct AddLock {
+    _file: File,
+    #[cfg(not(unix))]
+    lock_p: std::path::PathBuf,
+}
+
+impl AddLock {
+    fn acquire(cache: &Path) -> io::Result<Self> {
+        let lock_p = std::path::PathBuf::from(format!("{}.lock", cache.display()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+            let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_p)?;
+            loop {
+                let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
+                if rc == 0 {
+                    return Ok(AddLock { _file: f });
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for _ in 0..6000 {
+                match std::fs::OpenOptions::new().create_new(true).write(true).open(&lock_p) {
+                    Ok(f) => return Ok(AddLock { _file: f, lock_p }),
+                    Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(x) => return Err(x),
+                }
+            }
+            Err(io::Error::new(io::ErrorKind::WouldBlock, format!("knpcache 잠금 대기 시간 초과: {}", lock_p.display())))
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for AddLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_p);
+    }
+}
+
 /// `knp_cache_add(out, tpl)` 의 Rust 판. ver 는 `[KIWI_VERSION, _KNP_HASH]`. (더한 수, 옛 캐시를 이어 썼는지)
 pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)> {
     if !tpl.is_file() {
@@ -540,6 +593,7 @@ pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)
     if same {
         return Err(bad("cache and templates are the same file"));
     }
+    let _lock = AddLock::acquire(cache)?;
     // 예측 가능한 이름·심볼릭 링크를 따라가지 않는 고유 임시 파일 (#768).
     let mut tmp = None;
     for n in 0..100u32 {
@@ -704,5 +758,41 @@ mod tests {
             key_json(&K::Tuple(vec![K::Bool(true), K::None])).unwrap(),
             canon_json_key(&Value::Array(vec![Value::from(1), Value::Null]))
         );
+    }
+
+    #[test]
+    fn concurrent_adds_serialize_and_do_not_lose_templates() {
+        let dir = std::env::temp_dir().join(format!("klaw_knpcache_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("_knp_cache.pkl");
+        let t1 = dir.join("t1.jsonl");
+        let t2 = dir.join("t2.jsonl");
+        std::fs::write(&t1, "{\"key\": [\"첫째\"], \"res\": [1]}\n").unwrap();
+        std::fs::write(&t2, "{\"key\": [\"둘째\"], \"res\": [2]}\n").unwrap();
+        let ver = vec!["0.25.1".to_string(), "mh1".to_string()];
+        let bar = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let c1 = cache.clone();
+        let c2 = cache.clone();
+        let v1 = ver.clone();
+        let v2 = ver.clone();
+        let b1 = bar.clone();
+        let b2 = bar.clone();
+        let h1 = std::thread::spawn(move || {
+            b1.wait();
+            add(&c1, &t1, &v1)
+        });
+        let h2 = std::thread::spawn(move || {
+            b2.wait();
+            add(&c2, &t2, &v2)
+        });
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        assert_eq!(r1.0, 1);
+        assert_eq!(r2.0, 1);
+        let mut kept_flags = [r1.1, r2.1];
+        kept_flags.sort();
+        assert_eq!(kept_flags, [false, true], "두 번째 추가는 첫 번째 결과를 이어 써야 한다 (잠금으로 직렬화)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
