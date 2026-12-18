@@ -950,11 +950,13 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
     )?);
 
     // S5: 피준용 만료 기한(expiry) 및 호출 법령 메타 수정
+    // mark 는 생산자(klaw-xml)의 Option<[연, 월, 일]> 정본 형식을 따른다. 개정 표시가
+    // 없으면 null 이며, 문자열 같은 비정본 값은 klaw-check 가 명시 오류로 거부한다 (#862).
     let mut s5 = base_corpus.clone();
     s5[0]["sha256"] = json!("sha_100_s5");
     s5[0].as_object_mut().unwrap().insert(
         "expiry".into(),
-        json!({"targets": [{"art": 2000, "para": 0, "item": 0, "prom": [2025, 1, 1], "expires": [2026, 1, 1], "mark": "유효기간"}]}),
+        json!({"targets": [{"art": 2000, "para": 0, "item": 0, "prom": [2025, 1, 1], "expires": [2026, 1, 1], "mark": null}]}),
     );
     scenarios.push(verify_scenario(
         work_root,
