@@ -644,10 +644,15 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
     let q_norm = mnorm(&quote);
     // 후보가 여럿이면 최대 MAX_ENTRIES_PER_SIDE 개를 순회해 하나라도 인용문이 일치하면 인정한다 (#912).
     // 인용문이 일치한 출처 후보 목록은 자체 구조 주장(`duplicateArticle`)의 대상 좁히기에도 쓴다.
+    // 읽지 못한 동명 후보가 섞이면, 일치 후보가 없을 때 인용문이 없다고 단정하지 않는다.
     let mut src_ok = false;
+    let mut src_unreadable_any = false;
     let mut matched_src: Vec<CatEntry> = Vec::new();
     for e in src.entries.iter().take(MAX_ENTRIES_PER_SIDE) {
-        let Some(law) = parse_cached(cache, &e.path) else { continue };
+        let Some(law) = parse_cached(cache, &e.path) else {
+            src_unreadable_any = true;
+            continue;
+        };
         src_ok = true;
         let texts = if art_ok && !art.trim().is_empty() && label_is_article(&art) {
             let scoped = scope_texts(law, &art);
@@ -743,6 +748,7 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
         None if !dst.is_empty() && t_entries.is_empty() => "target_law_missing",
         None if !src_ok => "source_unreadable",
         None if !quote.is_empty() && q_norm.chars().count() < MIN_MATCH_CHARS => "source_text_too_short",
+        None if !quote.is_empty() && !quote_ok && src_unreadable_any => "source_unreadable",
         None if !quote.is_empty() => if quote_ok { "source_confirmed" } else { "source_text_missing" },
         _ => "no_quote",
     };
@@ -1392,6 +1398,18 @@ mod tests {
         assert_eq!(
             v_unread["status"], "target_law_unreadable",
             "읽지 못한 동명 후보가 있으면 나머지 후보만으로 확정하면 안 된다: {v_unread}"
+        );
+
+        // 동명 출처 후보 가운데 인용문을 가진 쪽이 깨진 XML 이고 읽힌 후보에는 인용문이
+        // 없으면, 인용문이 없다고 단정하지 않고 읽지 못함으로 구분한다.
+        let v_src_unread = verify_fault(
+            &cat,
+            &mut cache,
+            &json!({"kind": "otherKind", "grade": "C", "law_name": "시험법", "art": 4000, "quote": "특례를 정하는 바에 따른다"}),
+        );
+        assert_eq!(
+            v_src_unread["status"], "source_unreadable",
+            "읽지 못한 동명 출처 후보가 있으면 source_text_missing 으로 단정하면 안 된다: {v_src_unread}"
         );
         let _ = fs::remove_dir_all(&snap);
     }
