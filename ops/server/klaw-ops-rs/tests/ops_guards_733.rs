@@ -811,7 +811,8 @@ fn health_state_write_failure_is_surfaced_733() {
 
     let out = run_health(&fx, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert_eq!(out.status.code(), Some(1), "상태 저장 실패는 정상 종료가 아니다");
+    // 상태 저장 실패는 자체 보고(1)와 구분되는 종료 코드 3 이다 (#887).
+    assert_eq!(out.status.code(), Some(3), "상태 저장 실패는 정상 종료가 아니며 자체 보고로 오인되면 안 된다");
     assert!(stderr.contains("상태"), "표준 오류에 이유를 남긴다: {stderr}");
 }
 

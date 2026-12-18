@@ -49,6 +49,31 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 벽시계가 epoch 이전이라 읽히면 `None` (#887). `now_unix_secs` 의 0 을 실제 시각으로
+/// 오해하면 상태 기록이 통째로 억제 조건에 들어가므로, 시각이 필요한 판정은 이 함수를 쓴다.
+pub fn now_unix_secs_checked() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+}
+
+/// 파일을 `max_bytes` 까지만 읽는다. 넘으면 오류다(전체를 메모리에 올리지 않는다, #887).
+pub fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let f = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    let mut take = f.take(max_bytes as u64 + 1);
+    take.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("파일이 상한({max_bytes}바이트)을 넘습니다"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("UTF-8 이 아닙니다: {e}")))
+}
+
 /// YYYY-MM-DD HH:MM:SS (UTC+9 KST)
 pub fn kst_date_hms(unix_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
     let s = unix_secs + 9 * 3600;
@@ -145,13 +170,10 @@ fn parse_env_value(raw_v: &str) -> String {
     strip_inline_env_comment(v)
 }
 
-/// KEY=VAL 형식 설정 파일 파싱 (UTF-8 BOM, `export `, 짝 맞는 따옴표, 인라인 `#` 주석 처리, #702).
-pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
+/// KEY=VAL 형식 설정 본문 파싱 (UTF-8 BOM, `export `, 짝 맞는 따옴표, 인라인 `#` 주석 처리, #702).
+pub fn parse_env_text(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let Ok(text) = fs::read_to_string(path) else {
-        return out;
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for raw_line in text.lines() {
         let mut line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -171,6 +193,23 @@ pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+/// KEY=VAL 형식 설정 파일 파싱 (UTF-8 BOM, `export `, 짝 맞는 따옴표, 인라인 `#` 주석 처리, #702).
+pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .map(|t| parse_env_text(&t))
+        .unwrap_or_default()
+}
+
+/// 설정 파일을 바이트 상한 안에서 읽는다. 없는 파일은 `Ok(None)`, 읽기·크기·UTF-8 오류는 `Err` 로
+/// 돌려주어 '설정 없음'과 구분한다 (#887).
+pub fn read_env_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Option<BTreeMap<String, String>>> {
+    match read_file_bounded(path, max_bytes) {
+        Ok(text) => Ok(Some(parse_env_text(&text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// 자식 프로세스 출력을 기다리는 기본 상한(초). `KLAW_CMD_TIMEOUT_SEC` 로 바꾼다.
@@ -328,6 +367,110 @@ pub fn run_limited(
         stderr,
         timed_out,
     })
+}
+
+/// 출력 상한을 건 외부 명령 실행 결과 (#887).
+#[derive(Debug, Clone)]
+pub struct CappedOutput {
+    /// `None` 이면 상한을 넘겨 중단했다(`timed_out`).
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+/// `run_limited` 와 달리 파이프를 `max_stdout`·`max_stderr` 바이트까지만 읽는다 (#887).
+///
+/// 거대한 한 줄을 남긴 유닛의 저널을 상한 없이 버퍼링하면 `MemoryMax=64M` 의 알림기가
+/// 자르기 전에 OOM 으로 죽는다. 상한을 넘으면 나머지를 버리며 읽어 자식이 SIGPIPE 로
+/// 죽지 않게 한다.
+pub fn run_limited_capped(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> std::io::Result<CappedOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let (out_tx, out_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    if let Some(mut s) = out_pipe {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let mut truncated = false;
+            {
+                let mut limited = (&mut s).take(max_stdout as u64 + 1);
+                let _ = Read::read_to_end(&mut limited, &mut b);
+            }
+            if b.len() > max_stdout {
+                b.truncate(max_stdout);
+                truncated = true;
+                // 파이프를 바로 닫으면 자식이 SIGPIPE 로 죽어 잘림 안내에 닿지 못할 수
+                // 있다. 나머지는 버리며 끝까지 읽는다(메모리 상한 유지, #887).
+                let mut sink = [0u8; 8192];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+            }
+            drop(s);
+            let _ = out_tx.send((b, truncated));
+        });
+    }
+    let (err_tx, err_rx) = mpsc::channel::<(Vec<u8>, bool)>();
+    if let Some(mut s) = err_pipe {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let mut truncated = false;
+            {
+                let mut limited = (&mut s).take(max_stderr as u64 + 1);
+                let _ = Read::read_to_end(&mut limited, &mut b);
+            }
+            if b.len() > max_stderr {
+                b.truncate(max_stderr);
+                truncated = true;
+                // 파이프를 바로 닫으면 자식이 SIGPIPE 로 죽어 잘림 안내에 닿지 못할 수
+                // 있다. 나머지는 버리며 끝까지 읽는다(메모리 상한 유지, #887).
+                let mut sink = [0u8; 8192];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+            }
+            drop(s);
+            let _ = err_tx.send((b, truncated));
+        });
+    }
+    let status = wait_child_with_timeout(&mut child, timeout);
+    let timed_out = status.is_none();
+    let wait = Duration::from_millis(500);
+    let (out_b, out_trunc) = out_rx.recv_timeout(wait).unwrap_or_else(|_| {
+        (
+            "[출력을 읽지 못했습니다]".as_bytes().to_vec(),
+            false,
+        )
+    });
+    let (err_b, err_trunc) = err_rx.recv_timeout(wait).unwrap_or_default();
+    Ok(CappedOutput {
+        status,
+        stdout: String::from_utf8_lossy(&out_b).to_string(),
+        stderr: String::from_utf8_lossy(&err_b).to_string(),
+        timed_out,
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+    })
+}
+
+/// `run_cmd` 의 출력 상한판 (#887).
+pub fn run_cmd_capped(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> std::io::Result<CappedOutput> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    run_limited_capped(cmd, timeout, max_stdout, max_stderr)
 }
 
 /// 오류 메시지의 마지막 `max_chars` 글자만 남긴다.
@@ -525,7 +668,7 @@ pub fn page_size() -> u64 {
 }
 
 /// 보이지 않는 방향·제로폭 문자인가 (#733).
-fn is_invisible_char(c: char) -> bool {
+pub fn is_invisible_char(c: char) -> bool {
     matches!(c,
         '\u{00ad}' | '\u{061c}'
         | '\u{200b}'..='\u{200f}'
@@ -673,10 +816,14 @@ impl JVal {
     }
 }
 
+/// JSON 중첩 깊이 상한 (#887). 깊게 중첩된 상태 파일이 재귀 파서의 스택을 넘기지 않게 한다.
+const JSON_MAX_DEPTH: usize = 128;
+
 pub fn parse_json(input: &str) -> Option<JVal> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_val()?;
     p.skip_ws();
@@ -690,6 +837,7 @@ pub fn parse_json(input: &str) -> Option<JVal> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -708,8 +856,24 @@ impl<'a> JsonParser<'a> {
             b't' => self.lit(b"true").map(|_| JVal::Bool(true)),
             b'f' => self.lit(b"false").map(|_| JVal::Bool(false)),
             b'"' => self.parse_str().map(JVal::Str),
-            b'[' => self.parse_arr(),
-            b'{' => self.parse_obj(),
+            b'[' => {
+                if self.depth >= JSON_MAX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                let r = self.parse_arr();
+                self.depth -= 1;
+                r
+            }
+            b'{' => {
+                if self.depth >= JSON_MAX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                let r = self.parse_obj();
+                self.depth -= 1;
+                r
+            }
             b'-' | b'0'..=b'9' => self.parse_num(),
             _ => None,
         }
@@ -895,27 +1059,262 @@ fn curl_cfg_escape(s: &str) -> String {
     out
 }
 
-/// Discord REST 호출 (봇 토큰 + 길드 ID: 환경변수 또는 ~/.config/klaw/discord.env).
+/// Discord REST 호출 결과의 오류 (#887).
+///
+/// '설정이 모자라 요청을 만들 수 없음'과 '전송이 일시적으로 실패함', '영구 실패'를 구분한다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscordError {
+    pub message: String,
+    pub status: Option<u16>,
+    pub retry_after_secs: Option<u64>,
+    pub retryable: bool,
+    /// 토큰·길드·채널 설정이 모자라 요청 자체를 만들 수 없는 경우.
+    pub config: bool,
+}
+
+impl DiscordError {
+    fn config(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            status: None,
+            retry_after_secs: None,
+            retryable: false,
+            config: true,
+        }
+    }
+    fn permanent(message: impl Into<String>, status: Option<u16>) -> Self {
+        Self {
+            message: message.into(),
+            status,
+            retry_after_secs: None,
+            retryable: false,
+            config: false,
+        }
+    }
+    fn transient(
+        message: impl Into<String>,
+        status: Option<u16>,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            status,
+            retry_after_secs,
+            retryable: true,
+            config: false,
+        }
+    }
+}
+
+impl std::fmt::Display for DiscordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn discord_timeout() -> Duration {
+    let timeout_ms: u64 =
+        env_contract::env_u64_positive("KLAW_DISCORD_TIMEOUT_MS", DISCORD_DEFAULT_TIMEOUT_MS);
+    Duration::from_millis(timeout_ms)
+}
+
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(Instant::now())
+}
+
+/// `deadline` 안에서 curl 한 번에 줄 수 있는 시간. 남은 시간이 없으면 `None`.
+fn curl_timeout_for(deadline: Instant) -> Option<Duration> {
+    let rem = remaining_until(deadline)?;
+    if rem.is_zero() {
+        return None;
+    }
+    Some(discord_timeout().min(rem))
+}
+
+static CURL_HEADER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// curl 응답 헤더(`Retry-After`)를 담을 사설 임시 폴더 (#887).
+///
+/// 공유 `/tmp` 의 예측 가능한 파일 이름을 쓰면 다른 사용자가 심볼릭 링크로 우리 파일을 덮어쓸 수
+/// 있어, 0700 폴더를 만들고 그 안에만 헤더를 쓴다. `Drop` 에서 폴더째 지운다.
+struct CurlHeaders {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl CurlHeaders {
+    fn new() -> Option<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..8 {
+            let seq = CURL_HEADER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "klaw-curl-{}-{seq}-{nanos}",
+                std::process::id()
+            ));
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&dir);
+            match created {
+                Ok(()) => {
+                    let file = dir.join("headers");
+                    return Some(Self { dir, file });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn path(&self) -> &Path {
+        &self.file
+    }
+
+    fn read(&self) -> String {
+        read_file_bounded(&self.file, 16 * 1024).unwrap_or_default()
+    }
+}
+
+impl Drop for CurlHeaders {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// IMF-fixdate (`Fri, 18 Dec 2026 07:30:05 GMT`) 형식의 HTTP 날짜를 Unix 초로 바꾼다 (#887).
+fn parse_http_date_unix(s: &str) -> Option<i64> {
+    let (_, rest) = s.trim().split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let mut hms = parts[3].split(':');
+    let hh: i64 = hms.next()?.parse().ok()?;
+    let mm: i64 = hms.next()?.parse().ok()?;
+    let ss: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
+        return None;
+    }
+    let days = actions::days_from_civil(year, month, day);
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// `Retry-After` 헤더(초, 소수, 또는 HTTP-date) 또는 Discord 응답 본문의 `retry_after` 를 읽는다 (#887).
+fn parse_retry_after_at(headers: &str, body: &str, now_unix: Option<i64>) -> Option<u64> {
+    let mut header_val: Option<u64> = None;
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("retry-after") {
+                let raw = v.trim();
+                if let Ok(secs) = raw.parse::<f64>() {
+                    if secs.is_finite() && secs >= 0.0 {
+                        header_val = Some(secs.ceil().min(u64::MAX as f64) as u64);
+                    }
+                } else if let (Some(target), Some(now)) = (parse_http_date_unix(raw), now_unix) {
+                    header_val = Some(if target > now { (target - now) as u64 } else { 0 });
+                }
+            }
+        }
+    }
+    if header_val.is_some() {
+        return header_val;
+    }
+    if let Some(v) = parse_json(body.trim()) {
+        if let Some(secs) = v.get("retry_after").and_then(JVal::as_f64) {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(secs.ceil().min(u64::MAX as f64) as u64);
+            }
+        }
+    }
+    None
+}
+
+fn parse_retry_after(headers: &str, body: &str) -> Option<u64> {
+    parse_retry_after_at(headers, body, now_unix_secs_checked())
+}
+
+/// Discord REST 호출 (봇 토큰 + 길드 ID + 채널: 환경변수 또는 ~/.config/klaw/discord*.env).
 pub struct DiscordClient {
     pub token: String,
     pub guild: String,
+    pub channel: Option<String>,
 }
 
 impl DiscordClient {
     pub fn from_cfg(cfg: &BTreeMap<String, String>) -> Option<Self> {
         let mut token = non_empty_trimmed(env::var("DISCORD_BOT_TOKEN").ok())
-            .or_else(|| non_empty_trimmed(cfg.get("DISCORD_BOT_TOKEN").cloned()))
+            .or_else(|| {
+                non_empty_trimmed(
+                    cfg.get("DISCORD_BOT_TOKEN")
+                        .or_else(|| cfg.get("BOT_TOKEN"))
+                        .cloned(),
+                )
+            })
             .unwrap_or_default();
         let mut guild = non_empty_trimmed(env::var("DISCORD_GUILD_ID").ok())
-            .or_else(|| non_empty_trimmed(cfg.get("DISCORD_GUILD_ID").cloned()))
+            .or_else(|| {
+                non_empty_trimmed(
+                    cfg.get("DISCORD_GUILD_ID")
+                        .or_else(|| cfg.get("GUILD"))
+                        .cloned(),
+                )
+            })
             .unwrap_or_default();
-        if token.is_empty() || guild.is_empty() {
+        let mut channel = non_empty_trimmed(env::var("CHANNEL").ok()).or_else(|| {
+            non_empty_trimmed(
+                cfg.get("CHANNEL")
+                    .or_else(|| cfg.get("DISCORD_CHANNEL"))
+                    .cloned(),
+            )
+        });
+        if token.is_empty() || guild.is_empty() || channel.is_none() {
             for p in [
                 home_dir().join(".config/klaw/discord.env"),
                 home_dir().join(".config/klaw/discord-bot.env"),
                 home_dir().join(".config/klaw/dcard.env"),
             ] {
-                let m = read_env_file(&p);
+                let m = read_env_file_bounded(&p, 64 * 1024)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 if token.is_empty() {
                     if let Some(t) = non_empty_trimmed(
                         m.get("DISCORD_BOT_TOKEN")
@@ -934,30 +1333,71 @@ impl DiscordClient {
                         guild = g;
                     }
                 }
+                if channel.is_none() {
+                    if let Some(c) = non_empty_trimmed(
+                        m.get("CHANNEL")
+                            .or_else(|| m.get("DISCORD_CHANNEL"))
+                            .cloned(),
+                    ) {
+                        channel = Some(c);
+                    }
+                }
             }
         }
         if token.is_empty() {
             return None;
         }
-        Some(Self { token, guild })
+        Some(Self {
+            token,
+            guild,
+            channel,
+        })
+    }
+
+    /// 알림에 쓸 채널 이름(또는 숫자 ID). 비어 있으면 기본 `builds`.
+    pub fn channel_name(&self) -> &str {
+        self.channel.as_deref().unwrap_or("builds")
     }
 
     pub fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<JVal, String> {
+        self.call_detailed(method, path, body, discord_timeout())
+            .map_err(|e| e.message)
+    }
+
+    /// 시간 상한을 건 Discord REST 호출 (#887).
+    ///
+    /// curl 이 실패하면 `-w` 가 남기는 `HTTP 0` 이 아니라 curl 종료 코드와 표준 오류를 남기고,
+    /// 429·5xx·네트워크 오류는 재시도 가능(`retryable`)으로 표시하며 `Retry-After` 를 읽는다.
+    pub fn call_detailed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        timeout: Duration,
+    ) -> Result<JVal, DiscordError> {
+        if timeout.is_zero() {
+            return Err(DiscordError::transient(
+                "Discord 요청 시간 예산을 넘었습니다",
+                None,
+                None,
+            ));
+        }
         let url = format!("https://discord.com/api/v10{path}");
         let curl_bin = non_empty_trimmed(env::var("KLAW_CURL_BIN").ok())
             .unwrap_or_else(|| "curl".to_string());
-        let timeout_ms: u64 =
-            env_contract::env_u64_positive("KLAW_DISCORD_TIMEOUT_MS", DISCORD_DEFAULT_TIMEOUT_MS);
-        let timeout = Duration::from_millis(timeout_ms);
+        let max_secs = timeout.as_secs_f64().max(0.001);
+        let connect_time = format!("{:.3}", max_secs.min(10.0));
+        let max_time = format!("{:.3}", max_secs);
+        let curl_headers = CurlHeaders::new();
 
         // 인증 헤더는 프로세스 인자(ps/cmdline)에 노출하지 않고 `-K -` stdin 파이프로만 전달한다 (#702).
         let mut cmd = Command::new(&curl_bin);
         cmd.args([
             "-sS",
             "--connect-timeout",
-            "10",
+            &connect_time,
             "--max-time",
-            "20",
+            &max_time,
             "-w",
             "\n%{http_code}",
             "-X",
@@ -969,16 +1409,27 @@ impl DiscordClient {
             "-H",
             "User-Agent: klaw-ops/1.0",
         ]);
+        if let Some(h) = &curl_headers {
+            cmd.arg("-D").arg(h.path());
+        }
         if let Some(b) = body {
             cmd.args(["-d", b]);
         }
         cmd.arg(&url);
-        let mut child = cmd
+        let mut child = match cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("curl 실행 실패: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(DiscordError::permanent(
+                    format!("curl 실행 실패: {e}"),
+                    None,
+                ));
+            }
+        };
 
         if let Some(mut stdin) = child.stdin.take() {
             let cfg_line = format!(
@@ -990,7 +1441,7 @@ impl DiscordClient {
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("curl stdout 파이프 생성 실패".to_string());
+            return Err(DiscordError::permanent("curl stdout 파이프 생성 실패", None));
         };
         let stderr = child.stderr.take();
 
@@ -1009,69 +1460,197 @@ impl DiscordClient {
             let _ = err_tx.send(buf);
         });
 
-        let Some(st) = wait_child_with_timeout(&mut child, timeout) else {
-            return Err(format!("curl 시간 초과 ({timeout_ms}ms)"));
+        // curl 이 `--max-time` 에 닿아 스스로 표준 오류·종료 코드(28)를 남기고 빠져나올 짧은 여유를 둔다.
+        let wait_limit = timeout.saturating_add(Duration::from_millis(200));
+        let Some(st) = wait_child_with_timeout(&mut child, wait_limit) else {
+            return Err(DiscordError::transient(
+                format!("curl 시간 초과 ({}ms)", timeout.as_millis()),
+                None,
+                None,
+            ));
         };
-        let out_bytes = out_rx
-            .recv_timeout(Duration::from_millis(200))
-            .map_err(|_| "curl 응답 읽기 시간 초과".to_string())?;
-        if out_bytes.len() > DISCORD_MAX_RESP_BYTES {
-            return Err("Discord 응답 크기 상한 초과".to_string());
-        }
+        let out_bytes = match out_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(b) => b,
+            Err(_) => {
+                return Err(DiscordError::transient("curl 응답 읽기 시간 초과", None, None));
+            }
+        };
         let err_bytes = err_rx.recv_timeout(Duration::from_millis(100)).unwrap_or_default();
-        if !st.success() && out_bytes.is_empty() {
-            let err_snip: String = String::from_utf8_lossy(&err_bytes).trim().chars().take(200).collect();
-            return Err(format!("curl 종료 오류({st}): {err_snip}"));
-        }
+        let headers = curl_headers.as_ref().map(|h| h.read()).unwrap_or_default();
 
+        let err_snip: String = String::from_utf8_lossy(&err_bytes)
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
         let text = String::from_utf8_lossy(&out_bytes);
         let trimmed = text.trim_end_matches(['\r', '\n']);
-        let (resp, code_str) = trimmed.rsplit_once('\n').unwrap_or((trimmed, "0"));
+        let (resp, code_str) = trimmed.rsplit_once('\n').unwrap_or((trimmed, ""));
         let code: u16 = code_str.trim().parse().unwrap_or(0);
-        if code >= 400 || code == 0 {
-            let snip: String = resp.chars().take(200).collect();
-            return Err(format!("HTTP {code}: {snip}"));
+        let retry_after = parse_retry_after(&headers, resp);
+
+        if out_bytes.len() > DISCORD_MAX_RESP_BYTES {
+            return Err(DiscordError::permanent("Discord 응답 크기 상한 초과", None));
+        }
+        if !st.success() {
+            let detail = if err_snip.is_empty() {
+                format!("{st}")
+            } else {
+                format!("{st}: {err_snip}")
+            };
+            let status = if code > 0 { Some(code) } else { None };
+            return Err(DiscordError::transient(
+                format!("curl 종료 오류({detail})"),
+                status,
+                retry_after,
+            ));
+        }
+        if code == 0 {
+            let detail = if err_snip.is_empty() {
+                "응답 코드 없음".to_string()
+            } else {
+                format!("응답 코드 없음: {err_snip}")
+            };
+            return Err(DiscordError::transient(
+                format!("curl 오류: {detail}"),
+                None,
+                retry_after,
+            ));
+        }
+        if code >= 400 {
+            let snip: String = resp.trim().chars().take(200).collect();
+            let msg = format!("HTTP {code}: {snip}");
+            if code == 429 || (500..=599).contains(&code) {
+                return Err(DiscordError::transient(msg, Some(code), retry_after));
+            }
+            return Err(DiscordError::permanent(msg, Some(code)));
         }
         if resp.trim().is_empty() {
             return Ok(JVal::Null);
         }
         parse_json(resp).ok_or_else(|| {
-            let snip: String = resp.chars().take(120).collect();
-            format!("JSON 파싱 실패: {snip}")
+            let snip: String = resp.trim().chars().take(120).collect();
+            DiscordError::permanent(format!("JSON 파싱 실패: {snip}"), Some(code))
         })
     }
 
-    pub fn find_channel_id(&self, chan_name: &str) -> Result<String, String> {
+    /// 채널 이름(또는 숫자 ID)을 채널 ID 로 푼다. `deadline` 안에서만 Discord 를 부른다 (#887).
+    pub fn find_channel_id_deadline(
+        &self,
+        chan_name: &str,
+        deadline: Instant,
+    ) -> Result<String, DiscordError> {
         let chan_name = chan_name.trim();
         if chan_name.is_empty() {
-            return Err("채널 이름이 비어 있음".to_string());
+            return Err(DiscordError::config("채널 이름이 비어 있음"));
         }
-        if chan_name.chars().all(|c| c.is_ascii_digit()) {
-            return Ok(chan_name.to_string());
-        }
+        let pure_digits = chan_name.chars().all(|c| c.is_ascii_digit());
         let guild = self.guild.trim();
         if guild.is_empty() {
-            return Err(format!(
+            if pure_digits {
+                return Ok(chan_name.to_string());
+            }
+            return Err(DiscordError::config(format!(
                 "DISCORD_GUILD_ID가 비어 있어 채널 '{chan_name}'을 조회할 수 없음"
-            ));
+            )));
         }
-        let chans = self.call("GET", &format!("/guilds/{guild}/channels"), None)?;
+        let Some(timeout) = curl_timeout_for(deadline) else {
+            return Err(DiscordError::transient(
+                "Discord 채널 조회 시간 예산을 넘었습니다",
+                None,
+                None,
+            ));
+        };
+        let chans = match self.call_detailed(
+            "GET",
+            &format!("/guilds/{guild}/channels"),
+            None,
+            timeout,
+        ) {
+            Ok(v) => v,
+            // 명시적 숫자 채널 ID 가 주어졌으면 길드 채널 목록 조회가 어떤 오류로 실패하든
+            // (권한·경로 등 비일시 오류는 물론 429·5xx·네트워크 일시 오류까지) 숫자 채널 ID 로
+            // 직접 전송을 시도할 수 있게 폴백한다. 조회 성공 시에는 숫자 채널명 우선 규칙을
+            // 그대로 따르되, 조회 실패만으로 알림을 소실시키지 않는다. 전송 자체가 일시 오류로
+            // 실패하면 상위 재시도가 그 오류를 보고 다시 보낸다.
+            Err(_) if pure_digits => return Ok(chan_name.to_string()),
+            Err(e) => return Err(e),
+        };
         if let Some(arr) = chans.as_arr() {
-            for c in arr {
-                if c.get("type").and_then(JVal::as_i64) == Some(0)
-                    && c.get("name").and_then(JVal::as_str) == Some(chan_name)
-                {
-                    if let Some(id) = c.get("id").and_then(JVal::as_str) {
-                        return Ok(id.to_string());
+            // 숫자 입력이 길드 내 텍스트(0)·공지(5) 채널의 실제 ID 와 정확히 일치하면 동명 채널보다 우선한다.
+            if pure_digits {
+                for c in arr {
+                    let ty = c.get("type").and_then(JVal::as_i64);
+                    let is_text = ty == Some(0) || ty == Some(5);
+                    if is_text && c.get("id").and_then(JVal::as_str) == Some(chan_name) {
+                        return Ok(chan_name.to_string());
                     }
                 }
             }
+            // 글자 채널(0)과 공지 채널(5)을 모두 찾는다. 동명 채널이 여럿이면 조용히 고르지 않는다.
+            let mut matches: Vec<String> = Vec::new();
+            for c in arr {
+                let ty = c.get("type").and_then(JVal::as_i64);
+                let is_text = ty == Some(0) || ty == Some(5);
+                if is_text && c.get("name").and_then(JVal::as_str) == Some(chan_name) {
+                    if let Some(id) = c.get("id").and_then(JVal::as_str) {
+                        if !matches.iter().any(|m| m == id) {
+                            matches.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            if matches.len() == 1 {
+                return Ok(matches.remove(0));
+            }
+            if matches.len() > 1 {
+                return Err(DiscordError::permanent(
+                    format!(
+                        "채널 '{chan_name}' 이름이 {}개라 하나를 고를 수 없음: {}",
+                        matches.len(),
+                        matches.join(", ")
+                    ),
+                    None,
+                ));
+            }
+            if pure_digits {
+                return Ok(chan_name.to_string());
+            }
+            return Err(DiscordError::permanent(
+                format!("채널 '{chan_name}' 을 찾을 수 없음"),
+                None,
+            ));
         }
-        Err(format!("채널 '{chan_name}' 을 찾을 수 없음"))
+        if pure_digits {
+            return Ok(chan_name.to_string());
+        }
+        Err(DiscordError::permanent(
+            format!("채널 '{chan_name}' 을 찾을 수 없음"),
+            None,
+        ))
     }
 
-    pub fn send_embed(&self, chan_name: &str, title: &str, color: u32, desc: &str) -> Result<(), String> {
-        let cid = self.find_channel_id(chan_name)?;
+    pub fn find_channel_id(&self, chan_name: &str) -> Result<String, String> {
+        let deadline = Instant::now() + discord_timeout();
+        self.find_channel_id_deadline(chan_name, deadline)
+            .map_err(|e| e.message)
+    }
+
+    fn post_embed_to_channel_deadline(
+        &self,
+        cid: &str,
+        title: &str,
+        color: u32,
+        desc: &str,
+        deadline: Instant,
+    ) -> Result<(), DiscordError> {
+        let Some(timeout) = curl_timeout_for(deadline) else {
+            return Err(DiscordError::transient(
+                "Discord 전송 시간 예산을 넘었습니다",
+                None,
+                None,
+            ));
+        };
         let safe_title: String = title.chars().take(DISCORD_MAX_TITLE_CHARS).collect();
         let safe_desc: String = desc.chars().take(DISCORD_MAX_DESC_CHARS).collect();
         let payload = format!(
@@ -1080,8 +1659,43 @@ impl DiscordClient {
             color,
             json_escape(&safe_desc)
         );
-        self.call("POST", &format!("/channels/{cid}/messages"), Some(&payload))?;
+        self.call_detailed(
+            "POST",
+            &format!("/channels/{cid}/messages"),
+            Some(&payload),
+            timeout,
+        )?;
         Ok(())
+    }
+
+    fn send_embed_deadline_inner(
+        &self,
+        chan_name: &str,
+        title: &str,
+        color: u32,
+        desc: &str,
+        deadline: Instant,
+    ) -> Result<(), DiscordError> {
+        let cid = self.find_channel_id_deadline(chan_name, deadline)?;
+        self.post_embed_to_channel_deadline(&cid, title, color, desc, deadline)
+    }
+
+    /// `deadline` 안에서만 채널 조회·전송을 한다 (#887).
+    pub fn send_embed_deadline(
+        &self,
+        chan_name: &str,
+        title: &str,
+        color: u32,
+        desc: &str,
+        deadline: Instant,
+    ) -> Result<(), DiscordError> {
+        self.send_embed_deadline_inner(chan_name, title, color, desc, deadline)
+    }
+
+    pub fn send_embed(&self, chan_name: &str, title: &str, color: u32, desc: &str) -> Result<(), String> {
+        let deadline = Instant::now() + discord_timeout() * 2;
+        self.send_embed_deadline_inner(chan_name, title, color, desc, deadline)
+            .map_err(|e| e.message)
     }
 }
 
@@ -1095,14 +1709,114 @@ pub fn notify_discord(cfg: &BTreeMap<String, String>, title: &str, color: u32, l
     let Some(client) = DiscordClient::from_cfg(cfg) else {
         return false;
     };
-    let chan = cfg.get("CHANNEL").map(String::as_str).unwrap_or("builds");
+    let chan = client.channel_name().to_string();
     let desc = lines.join("\n");
-    match client.send_embed(chan, title, color, &desc) {
+    let deadline = Instant::now() + discord_timeout() * 2;
+    match client.send_embed_deadline(&chan, title, color, &desc, deadline) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("klaw-ops: Discord 보고 실패: {e}");
+            eprintln!("klaw-ops: Discord 보고 실패: {}", e.message);
             false
         }
+    }
+}
+
+/// `notify_discord_until` 의 결과 (#887).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyResult {
+    /// 토큰이 없어 Discord 가 꺼져 있다.
+    Unconfigured,
+    Posted {
+        attempts: u32,
+    },
+    /// 설정이 모자라 보낼 수 없다(재시도해도 같다).
+    Misconfigured(String),
+    /// 여러 번 시도했지만 보내지 못했다.
+    Failed {
+        message: String,
+        attempts: u32,
+    },
+}
+
+/// `deadline` 안에서 `max_attempts` 까지 Discord 알림을 다시 보낸다 (#887).
+///
+/// 429 는 `Retry-After`(초)를 지키고, 5xx·네트워크 오류는 짧게 물러났다가 다시 보낸다.
+/// 4xx(429 제외)와 설정 부족은 재시도하지 않는다.
+pub fn notify_discord_until(
+    cfg: &BTreeMap<String, String>,
+    title: &str,
+    color: u32,
+    lines: &[String],
+    deadline: Instant,
+    max_attempts: u32,
+) -> NotifyResult {
+    let Some(client) = DiscordClient::from_cfg(cfg) else {
+        return NotifyResult::Unconfigured;
+    };
+    let chan = client.channel_name().to_string();
+    let desc = lines.join("\n");
+    let attempts = max_attempts.max(1);
+    let mut last = String::new();
+    let mut cached_cid: Option<String> = None;
+    for n in 1..=attempts {
+        if remaining_until(deadline).is_none() {
+            return NotifyResult::Failed {
+                message: if last.is_empty() {
+                    "Discord 전송 시간 예산을 넘었습니다".to_string()
+                } else {
+                    format!("{last} (시간 예산 소진)")
+                },
+                attempts: if last.is_empty() { 0 } else { n - 1 },
+            };
+        }
+        let step_res = match cached_cid.as_deref() {
+            Some(cid) => client.post_embed_to_channel_deadline(cid, title, color, &desc, deadline),
+            None => match client.find_channel_id_deadline(&chan, deadline) {
+                Ok(cid) => {
+                    let res =
+                        client.post_embed_to_channel_deadline(&cid, title, color, &desc, deadline);
+                    cached_cid = Some(cid);
+                    res
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match step_res {
+            Ok(()) => return NotifyResult::Posted { attempts: n },
+            Err(e) if e.config => return NotifyResult::Misconfigured(e.message),
+            Err(e) => {
+                last = e.message.clone();
+                if !e.retryable || n == attempts {
+                    return NotifyResult::Failed {
+                        message: last,
+                        attempts: n,
+                    };
+                }
+                let wait_secs = e.retry_after_secs.unwrap_or(1u64 << (n - 1).min(5));
+                let Some(rem) = remaining_until(deadline) else {
+                    return NotifyResult::Failed {
+                        message: format!("{last} (시간 예산 소진)"),
+                        attempts: n,
+                    };
+                };
+                if Duration::from_secs(wait_secs) >= rem {
+                    return NotifyResult::Failed {
+                        message: format!(
+                            "{last} (재시도 대기 {wait_secs}초가 남은 시간 {:.0}초를 넘음)",
+                            rem.as_secs_f64()
+                        ),
+                        attempts: n,
+                    };
+                }
+                if wait_secs > 0 {
+                    thread::sleep(Duration::from_secs(wait_secs));
+                }
+            }
+        }
+    }
+    NotifyResult::Failed {
+        message: last,
+        attempts,
     }
 }
 
@@ -1349,6 +2063,311 @@ mod lib_tests {
         match prev_tmo {
             Some(v) => env::set_var("KLAW_DISCORD_TIMEOUT_MS", v),
             None => env::remove_var("KLAW_DISCORD_TIMEOUT_MS"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_json_depth_limit_and_bounded_io_887() {
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        assert!(parse_json(&deep).is_none(), "깊은 중첩은 스택을 넘기지 않고 거부해야 한다");
+        assert!(parse_json("{\"a\":[1,{\"b\":2}]}").is_some());
+
+        let dir = temp_test_dir("bounded");
+        let f = dir.join("big.txt");
+        fs::write(&f, "a".repeat(100)).unwrap();
+        assert!(read_file_bounded(&f, 99).is_err());
+        assert_eq!(read_file_bounded(&f, 100).unwrap().len(), 100);
+        assert!(read_file_bounded(&dir.join("missing"), 10).is_err());
+        let env_map = read_env_file_bounded(&f, 10);
+        assert!(env_map.is_err());
+
+        let out = run_cmd_capped(
+            "sh",
+            &["-c", "i=0; while [ $i -lt 20000 ]; do printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; i=$((i+1)); done"],
+            Duration::from_secs(5),
+            1024,
+            1024,
+        )
+        .expect("run capped");
+        assert!(out.stdout_truncated, "상한을 넘으면 잘렸다고 표시해야 한다");
+        assert!(out.stdout.len() <= 1024);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_retry_after_header_and_body_887() {
+        assert_eq!(
+            parse_retry_after("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1.2\r\n", ""),
+            Some(2)
+        );
+        assert_eq!(parse_retry_after("", "{\"message\":\"x\",\"retry_after\":0.5}"), Some(1));
+        assert_eq!(parse_retry_after("HTTP/1.1 429\r\nretry-after: 0\r\n", ""), Some(0));
+        assert_eq!(
+            parse_retry_after_at(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Fri, 18 Dec 2026 07:30:05 GMT\r\n",
+                "",
+                Some(1_797_579_000),
+            ),
+            Some(5)
+        );
+        assert_eq!(
+            parse_retry_after_at(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Fri, 18 Dec 2026 07:29:50 GMT\r\n",
+                "",
+                Some(1_797_579_000),
+            ),
+            Some(0)
+        );
+        assert_eq!(parse_retry_after("", "not json"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_curl_connection_error_keeps_curl_cause_not_http_zero_887() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("curlerr");
+        let fake = dir.join("curl");
+        fs::write(
+            &fake,
+            "#!/usr/bin/env bash\ncat > /dev/null\necho 'curl: (6) Could not resolve host: discord.com' >&2\nexit 6\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let prev = env::var_os("KLAW_CURL_BIN");
+        env::set_var("KLAW_CURL_BIN", &fake);
+        let client = DiscordClient { token: "t".into(), guild: "1".into(), channel: None };
+        let err = client
+            .call_detailed("GET", "/users/@me", None, Duration::from_secs(2))
+            .unwrap_err();
+        match prev {
+            Some(v) => env::set_var("KLAW_CURL_BIN", v),
+            None => env::remove_var("KLAW_CURL_BIN"),
+        }
+        assert!(err.retryable);
+        assert!(err.message.contains("curl 종료 오류"), "msg={}", err.message);
+        assert!(err.message.contains("Could not resolve host"), "msg={}", err.message);
+        assert!(!err.message.contains("HTTP 0"), "msg={}", err.message);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_channel_duplicate_announcement_and_numeric_name_887() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("channels");
+        let fake = dir.join("curl");
+        let body = r#"[{"id":"111","type":0,"name":"dup"},{"id":"112","type":0,"name":"dup"},{"id":"555","type":5,"name":"notice"},{"id":"777","type":0,"name":"123"},{"id":"888","type":2,"name":"voice"}]"#;
+        fs::write(
+            &fake,
+            format!(
+                "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' '{}'\nprintf '%s\\n' '200'\n",
+                body
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let prev = env::var_os("KLAW_CURL_BIN");
+        env::set_var("KLAW_CURL_BIN", &fake);
+        let client = DiscordClient { token: "t".into(), guild: "1".into(), channel: None };
+        let dup = client.find_channel_id("dup").unwrap_err();
+        let notice = client.find_channel_id("notice").unwrap();
+        let numeric_name = client.find_channel_id("123").unwrap();
+        let numeric_missing = client.find_channel_id("999").unwrap();
+        let voice = client.find_channel_id("voice").unwrap_err();
+        match prev {
+            Some(v) => env::set_var("KLAW_CURL_BIN", v),
+            None => env::remove_var("KLAW_CURL_BIN"),
+        }
+        assert!(dup.contains("여러 개") || dup.contains("하나를 고를 수 없음"), "dup={dup}");
+        assert_eq!(notice, "555");
+        assert_eq!(numeric_name, "777", "숫자 채널명은 ID 가 아니라 이름으로 먼저 찾아야 한다");
+        assert_eq!(numeric_missing, "999");
+        assert!(voice.contains("찾을 수 없"), "voice={voice}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_channel_numeric_id_falls_back_on_retryable_error_887() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("chan429");
+        // 길드 채널 목록 조회가 429(재시도 가능)·503 으로 실패해도 숫자 채널 ID 는 폴백한다.
+        for (tag, code) in [("429", "429"), ("503", "503")] {
+            let fake = dir.join(format!("curl-{tag}"));
+            fs::write(
+                &fake,
+                format!(
+                    "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' '{{\"message\":\"busy\"}}'\nprintf '%s\\n' '{code}'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let prev = env::var_os("KLAW_CURL_BIN");
+            env::set_var("KLAW_CURL_BIN", &fake);
+            let client = DiscordClient { token: "t".into(), guild: "1".into(), channel: None };
+            let numeric = client.find_channel_id("1234567890");
+            let named = client.find_channel_id("notice");
+            match prev {
+                Some(v) => env::set_var("KLAW_CURL_BIN", v),
+                None => env::remove_var("KLAW_CURL_BIN"),
+            }
+            assert_eq!(
+                numeric.unwrap(),
+                "1234567890",
+                "HTTP {code} 에서도 숫자 채널 ID 로 폴백해야 한다"
+            );
+            assert!(named.is_err(), "이름 채널은 조회 실패를 그대로 드러내야 한다");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_notify_retries_429_then_succeeds_and_stops_on_400_887() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("retry");
+        let home = dir.join("home");
+        fs::create_dir_all(home.join(".config/klaw")).unwrap();
+        let count = dir.join("count");
+        let fake = dir.join("curl");
+        fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env bash
+cat > /dev/null
+n=0
+if [ -f '{c}' ]; then n=$(cat '{c}'); fi
+n=$((n+1))
+printf '%s' "$n" > '{c}'
+hdr=""
+prev=""
+for a in "$@"; do if [ "$prev" = "-D" ]; then hdr="$a"; fi; prev="$a"; done
+if [ "$n" -eq 1 ]; then
+  if [ -n "$hdr" ]; then printf 'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\n\r\n' > "$hdr"; fi
+  printf '%s\n' '{{"message":"rate limited","retry_after":0}}'
+  printf '%s\n' '429'
+else
+  if [ -n "$hdr" ]; then printf 'HTTP/1.1 200 OK\r\n\r\n' > "$hdr"; fi
+  printf '%s\n' '{{"id":"1"}}'
+  printf '%s\n' '200'
+fi
+"#,
+                c = count.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let prev_home = env::var_os("HOME");
+        let prev_tok = env::var_os("DISCORD_BOT_TOKEN");
+        let prev_guild = env::var_os("DISCORD_GUILD_ID");
+        let prev_chan = env::var_os("CHANNEL");
+        let prev_curl = env::var_os("KLAW_CURL_BIN");
+        let prev_tmo = env::var_os("KLAW_DISCORD_TIMEOUT_MS");
+        env::set_var("HOME", &home);
+        env::set_var("DISCORD_BOT_TOKEN", "t");
+        env::remove_var("DISCORD_GUILD_ID");
+        env::remove_var("CHANNEL");
+        env::set_var("KLAW_CURL_BIN", &fake);
+        env::set_var("KLAW_DISCORD_TIMEOUT_MS", "2000");
+        let mut cfg = BTreeMap::new();
+        cfg.insert("CHANNEL".to_string(), "123".to_string());
+        let res = notify_discord_until(
+            &cfg,
+            "제목",
+            RED,
+            &["본문".to_string()],
+            Instant::now() + Duration::from_secs(5),
+            3,
+        );
+        let attempts = fs::read_to_string(&count).unwrap_or_default();
+        assert_eq!(res, NotifyResult::Posted { attempts: 2 }, "res={res:?}");
+        assert_eq!(attempts.trim(), "2");
+
+        // 400 은 재시도하지 않는다.
+        let fake400 = dir.join("curl400");
+        let count400 = dir.join("count400");
+        fs::write(
+            &fake400,
+            format!(
+                "#!/usr/bin/env bash\ncat > /dev/null\nprintf '1' >> '{}'\nprintf '%s\\n' '{{\"message\":\"bad\"}}'\nprintf '%s\\n' '400'\n",
+                count400.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake400, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("KLAW_CURL_BIN", &fake400);
+        let res = notify_discord_until(
+            &cfg,
+            "제목",
+            RED,
+            &["본문".to_string()],
+            Instant::now() + Duration::from_secs(5),
+            3,
+        );
+        assert!(matches!(res, NotifyResult::Failed { attempts: 1, .. }), "res={res:?}");
+        assert_eq!(fs::read_to_string(&count400).unwrap().len(), 1);
+
+        for (k, v) in [
+            ("HOME", prev_home),
+            ("DISCORD_BOT_TOKEN", prev_tok),
+            ("DISCORD_GUILD_ID", prev_guild),
+            ("CHANNEL", prev_chan),
+            ("KLAW_CURL_BIN", prev_curl),
+            ("KLAW_DISCORD_TIMEOUT_MS", prev_tmo),
+        ] {
+            match v {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_discord_channel_resolution_env_cfg_and_file_887() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("chanresolve");
+        let home = dir.join("home");
+        fs::create_dir_all(home.join(".config/klaw")).unwrap();
+        fs::write(
+            home.join(".config/klaw/discord.env"),
+            "DISCORD_BOT_TOKEN=tok\nDISCORD_GUILD_ID=9\nCHANNEL=444\n",
+        )
+        .unwrap();
+        let prev_home = env::var_os("HOME");
+        let prev_tok = env::var_os("DISCORD_BOT_TOKEN");
+        let prev_guild = env::var_os("DISCORD_GUILD_ID");
+        let prev_chan = env::var_os("CHANNEL");
+        env::set_var("HOME", &home);
+        env::remove_var("DISCORD_BOT_TOKEN");
+        env::remove_var("DISCORD_GUILD_ID");
+        env::remove_var("CHANNEL");
+        let mut cfg = BTreeMap::new();
+        cfg.insert("CHANNEL".to_string(), "".to_string());
+        let c = DiscordClient::from_cfg(&cfg).expect("file token");
+        assert_eq!(c.channel_name(), "444", "빈 CHANNEL 은 discord.env 값을 지우면 안 된다");
+        cfg.insert("CHANNEL".to_string(), "111".to_string());
+        let c = DiscordClient::from_cfg(&cfg).expect("cfg channel");
+        assert_eq!(c.channel_name(), "111");
+        env::set_var("CHANNEL", "222");
+        let c = DiscordClient::from_cfg(&cfg).expect("env channel");
+        assert_eq!(c.channel_name(), "222", "환경 변수 CHANNEL 이 우선해야 한다");
+        for (k, v) in [
+            ("HOME", prev_home),
+            ("DISCORD_BOT_TOKEN", prev_tok),
+            ("DISCORD_GUILD_ID", prev_guild),
+            ("CHANNEL", prev_chan),
+        ] {
+            match v {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }
