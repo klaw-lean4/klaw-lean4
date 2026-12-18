@@ -256,6 +256,13 @@ fn non_string_law_id_ambiguous_kind_split_attribution_and_kernel_tree_edges_are_
             "{\"kind\":\"danglingArticle\",\"grade\":\"A\",\"law\":\"999999\",\"dst\":\"000001\",\"art\":1000,\"dst_art\":2000,\"msg\":\"x\",\"quote\":\"y\"}\n",
         ),
         (
+            // Periods.lean 수집(등급 M validityExpired)도 law 귀속이 남으므로 같은 거부.
+            "split-period-law",
+            format!("{law_a}\n{law_b}\n"),
+            "",
+            "{\"kind\":\"validityExpired\",\"grade\":\"M\",\"law\":\"000001\",\"law_name\":\"시험법 시행령\",\"start\":[2020,1,1],\"n\":1,\"unit\":\"years\",\"basis\":[2026,1,1],\"msg\":\"x\"}\n",
+        ),
+        (
             "split-tie-src",
             format!(
                 "{}\n{}\n",

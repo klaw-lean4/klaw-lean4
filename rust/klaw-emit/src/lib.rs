@@ -1577,6 +1577,10 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         if generated && !FAULT_KINDS.contains(&kind_s) {
             return Err(at(format!("ValueError: 알 수 없는 결함 kind: {:?}", kind_s)));
         }
+        // invalidDate·validityExpired·provisionExpired 와 elapsed effectiveDate 는 등급과
+        // 무관하게 Dates.lean·Periods.lean 전용 정리가 있어 커널 대상이다. 반면 date·prom
+        // effectiveDate 는 날짜 계산 명제가 없어 등급 M 신호로만 남으므로, 생성 대상
+        // (등급 A·kernel)으로 표시되면 만들 수 없는 정리를 요구하는 입력이라 거부한다(#769).
         if generated && kind_s == "effectiveDate" && !is_elapsed_eff {
             return Err(at("ValueError: form 이 elapsed 가 아닌 effectiveDate 는 커널 정리 대상이 아니다".into()));
         }
@@ -1821,6 +1825,16 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     if d.truthy() && raw_keys.contains(d.key().unwrap_or_default().as_str()) {
                         ambiguous += 1;
                     }
+                }
+            }
+        }
+        // Periods.lean 수집(pfs)은 등급 M 이라 fault_by_src 에 없지만 정리 이름 접미사와
+        // 문서 주석에 law 귀속이 남으므로 같은 검사를 받는다. Dates.lean 은 날짜만으로
+        // 정리를 만들어 법령 귀속이 없으므로 검사 대상이 아니다(#769).
+        for (_, f) in &pfs {
+            if let Some(law) = f.get("law") {
+                if law.truthy() && raw_keys.contains(law.key().unwrap_or_default().as_str()) {
+                    ambiguous += 1;
                 }
             }
         }
