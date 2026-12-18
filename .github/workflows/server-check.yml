@@ -9,7 +9,10 @@ name: server-check
 # 병렬 처리 (#322): 같은 라벨(klaw-corpus)의 runner 를 여럿 등록하면 여러 PR 의 check 가 동시에 들어오고,
 # klaw-queue --serial-on-heavy 가 큐에 대규모 빌드(heavy)가 없고 자원이 남을 때만 병렬로, 있으면 순차(최대 1개)로 돌린다.
 # 같은 PR·브랜치의 이전 실행은 새 push 가 오면 취소한다(코퍼스 빌드와 다른 concurrency 무리라 서로 취소하지 않음).
-# 끄기: 저장소 변수 KLAW_SERVER_CHECK 를 'false' 로. runner 가 없으면(KLAW_CORPUS_RUNNER != 'true') 돌지 않는다.
+# 끄기: 저장소 변수 KLAW_SERVER_CHECK 를 'false' 로. push·PR 계기만 꺼지고 손 실행(workflow_dispatch)은 돈다 (#951).
+# runner 가 없으면(KLAW_CORPUS_RUNNER != 'true') 손 실행도 돌지 않는다.
+# 손 실행: gh workflow run server-check.yml --ref develop -f ref=<이 저장소 브랜치>
+#   입력 ref 는 이 저장소의 브랜치 이름만 받는다(포크 PR 의 refs/pull/* 는 받지 않음). 비우면 --ref 의 브랜치를 검사한다.
 # 서버 경로·계정은 여기 쓰지 않는다. runner 쪽 환경변수 KLAW_QUEUE(없으면 PATH 의 klaw-queue)로 받는다.
 on:
   push:
@@ -19,22 +22,42 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore: ["docs/**", "site/**", "**/*.md"]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "검사할 이 저장소의 브랜치 이름 (비우면 워크플로를 고른 브랜치)"
+        required: false
+        default: ""
 permissions:
   contents: read
 concurrency:
-  group: server-check-${{ github.event.pull_request.number || github.ref }}
+  group: server-check-${{ github.event.pull_request.number || inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
   check:
     if: >-
-      vars.KLAW_CORPUS_RUNNER == 'true' && vars.KLAW_SERVER_CHECK != 'false' &&
+      vars.KLAW_CORPUS_RUNNER == 'true' &&
+      (github.event_name == 'workflow_dispatch' || vars.KLAW_SERVER_CHECK != 'false') &&
       (github.event_name != 'pull_request' ||
        (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
     runs-on: [self-hosted, linux, klaw-corpus]
     timeout-minutes: 180
     steps:
+      - name: 손 실행 브랜치 확인
+        id: target
+        if: github.event_name == 'workflow_dispatch' && inputs.ref != ''
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -eu
+          name="${REF_INPUT#refs/heads/}"
+          git check-ref-format --branch "$name" >/dev/null || { echo "브랜치 이름이 아님: $REF_INPUT" >&2; exit 1; }
+          git ls-remote --exit-code --heads "$REPO_URL" "refs/heads/$name" >/dev/null \
+            || { echo "이 저장소에 없는 브랜치: $name" >&2; exit 1; }
+          echo "ref=refs/heads/$name" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
+          ref: ${{ steps.target.outputs.ref }}
           persist-credentials: false
       - name: Rust·Lean 툴체인 확인
         run: |
@@ -49,6 +72,8 @@ jobs:
             done
           ) 9>"$HOME/.elan/install.lock"
       - name: scripts/check.sh (공용 빌드 줄, 메모리 상한)
+        env:
+          TARGET_REF: ${{ steps.target.outputs.ref }}
         run: |
           set -o pipefail
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -56,11 +81,12 @@ jobs:
           log="$RUNNER_TEMP/check.log"
           rc=0
           q="${KLAW_QUEUE:-klaw-queue}"
+          sha="$(git rev-parse --short=12 HEAD)"
           extra=()
           if "$q" --help 2>&1 | grep -q -- --serial-on-heavy; then
             extra+=(--serial-on-heavy)
           fi
-          "$q" --name "actions check ${GITHUB_SHA::12}" --mem 12G "${extra[@]}" -- \
+          "$q" --name "actions check $sha" --mem 12G "${extra[@]}" -- \
             bash scripts/check.sh 2>&1 | tee "$log" || rc=$?
           if [ "$rc" -ne 0 ] && [ ! -S "$XDG_RUNTIME_DIR/bus" ] && [ -f "$log" ] && grep -q "Failed to connect to bus" "$log"; then
             echo "경고: runner 계정의 user systemd bus($XDG_RUNTIME_DIR/bus)가 없어 직접 실행으로 폴백합니다 (서버에서 harden_runner.sh / loginctl enable-linger 필요)" >&2
@@ -69,7 +95,7 @@ jobs:
           fi
           {
             echo "### scripts/check.sh (서버)"
-            echo "- 코드: \`${GITHUB_SHA::12}\`, 종료 코드 $rc"
+            echo "- 코드: \`$sha\`${TARGET_REF:+ (손 실행: $TARGET_REF)}, 종료 코드 $rc"
             echo '```'
             tail -15 "$log"
             echo '```'
