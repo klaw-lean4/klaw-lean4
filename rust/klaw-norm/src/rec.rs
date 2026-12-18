@@ -27,6 +27,16 @@ pub fn i(v: &Value, k: &str) -> i128 {
     int_of(field(v, k), k)
 }
 
+/// 호 없음: 키 누락과 null 을 모두 0 으로 본다 (파이썬 원본 계약, #886).
+pub fn item_of(v: &Value) -> i128 {
+    let item = match v.get("item") {
+        None | Some(Value::Null) => 0,
+        Some(it) => int_of(it, "item"),
+    };
+    assert!(item >= 0, "item 이 음수다: {item}");
+    item
+}
+
 /// n.get(k, []) 의 문자열 목록
 pub fn str_list(v: &Value, k: &str) -> Vec<String> {
     match v.get(k) {
@@ -53,8 +63,7 @@ pub fn ksem_label(v: &Value) -> String {
     // 키가 존재하면 거짓값이나 섹션 분기라도 정수 타입과 음수 여부를 검증한다 (#886).
     let para = v.get("para").map_or(0, |p| int_of(p, "para"));
     assert!(para >= 0, "para 가 음수다: {para}");
-    let item = v.get("item").map_or(0, |it| int_of(it, "item"));
-    assert!(item >= 0, "item 이 음수다: {item}");
+    let item = item_of(v);
     if art >= 100_000_000 {
         let k = art / 100_000_000;
         let sec = match k {

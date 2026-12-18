@@ -224,6 +224,19 @@ fn main() {
     if od_resolved == sd_canon || od_resolved.starts_with(&sd_canon) || sd_canon.starts_with(&od_resolved) {
         panic!("--shards 와 --out 이 겹친다");
     }
+    // 입력 샤드 이름·하드링크 중복을 출력 디렉터리 생성 전에 검증해, 거부하면서
+    // 빈 출력 폴더를 남기지 않는다. 잠금 뒤 본 열거에서 다시 확정한다 (#886).
+    {
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        for pre in ["norm", "qty", "def", "dl"] {
+            for p in shard_files(&sd, pre) {
+                let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                if !seen.insert((md.dev(), md.ino())) {
+                    panic!("같은 샤드 파일이 두 이름으로 들어왔다: {}", p.display());
+                }
+            }
+        }
+    }
     fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
     let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
     // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758). 생성 뒤에도 다시 본다.
@@ -632,7 +645,13 @@ fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&s
     let rollback = |backed: &[String], placed: &[String], guard: &mut TempGuard| -> Option<String> {
         let mut restore_err = None;
         for name in placed {
-            let _ = fs::remove_file(od.join(name));
+            // 신규 파일 삭제 실패도 복원 실패와 같게 드러낸다. 옛·새 산출물이 섞인
+            // 상태가 경고 없이 남지 않게 백업 보존 조건에도 포함한다 (#886).
+            if let Err(e) = fs::remove_file(od.join(name)) {
+                if e.kind() != std::io::ErrorKind::NotFound && restore_err.is_none() {
+                    restore_err = Some(format!("{name} 신규 파일 삭제 실패({e})"));
+                }
+            }
         }
         for name in backed {
             if let Err(e) = fs::rename(backup.join(name), od.join(name)) {

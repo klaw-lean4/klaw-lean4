@@ -172,6 +172,9 @@ fn check_def_scope(fields: &HashMap<String, Value>, scope: &Option<String>, sk: 
                 fields.get("para").unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다")),
                 "para",
             );
+            if sc == "항" && para < 1 {
+                panic!("정의 범위 \"항\" 인데 para 가 1 이상이 아니다: {para}");
+            }
             let p = if sc == "항" { para } else { 0 };
             let expect = format!("{law}:{art}:{p}");
             if sk != expect {
@@ -230,7 +233,8 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(x) => panic!("키 \"scope\" 가 문자열이 아니다: {x}"),
             };
-            // scope_key 누락과 null 은 같은 범위 없음으로 본다. 있으면 문자열이어야 한다.
+            // scope·scope_key 누락과 null 은 전역 범위와 같은 빈 키로 본다(기존 생산자
+            // 계약: 범위 없는 정의는 위계 간 비교 그룹에 합류한다). 있으면 문자열이어야 한다.
             // 전역 범위(법·영·규칙·조례)는 모두 빈 scope_key 를 써 같은 (fam, term) 그룹에서 위계 간
             // 정의 충돌을 견주고, 지역 범위는 "{law}:{art}:{para|0}" 로 갈라 묶는다 (#886).
             let sk = match fields.get("scope_key") {

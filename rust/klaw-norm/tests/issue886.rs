@@ -788,3 +788,66 @@ fn more_edge_cases_nested_dup_escaped_key_scopes_idx_argv0_and_probe_ratio() {
     assert!(leftovers.is_empty(), "세대 불일치 실패 뒤 임시 디렉터리가 남으면 안 된다: {leftovers:?}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn carbon_review_boundaries_886() {
+    let root = tmpdir("carbon");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    // 항 범위인데 para 0 인 손상 레코드는 거부
+    let bad_para = serde_json::json!({
+        "fam": "시험법", "term": "용어", "scope": "항", "scope_key": "000001:2000:0",
+        "law": "000001", "law_name": "시험법", "art": 2000, "para": 0, "item": 0,
+        "body": "뜻을 말한다", "text": "정의", "ext": false
+    });
+    write_shards(&shards, &[], &[], &[bad_para.to_string()], &[]);
+    assert!(!run(&shards, &out, &[]).status.success(), "항 범위 para 0 은 거부");
+    // item null 은 호 없음(0)으로 통과, idx·sent 음수는 거부
+    let mut n: serde_json::Value = serde_json::from_str(&norm_rec("000001", "시험법", "OBL", 1000, 1)).unwrap();
+    n["item"] = serde_json::Value::Null;
+    write_shards(&shards, &[n.to_string()], &[], &[], &[]);
+    let r = run(&shards, &out, &[]);
+    assert!(r.status.success(), "item null: {}", String::from_utf8_lossy(&r.stderr));
+    for (k, v) in [("idx", -1), ("sent", -1)] {
+        let mut bad: serde_json::Value = serde_json::from_str(&norm_rec("000001", "시험법", "OBL", 1000, 1)).unwrap();
+        bad[k] = serde_json::json!(v);
+        write_shards(&shards, &[bad.to_string()], &[], &[], &[]);
+        assert!(!run(&shards, &out, &[]).status.success(), "{k} 음수는 거부");
+    }
+    // 하드링크 중복으로 거부될 때 빈 출력 폴더가 생기지 않는다
+    let root2 = tmpdir("carbon_out");
+    let shards2 = root2.join("shards");
+    write_shards(&shards2, &[], &[], &[], &[]);
+    fs::hard_link(shards2.join("norm-00.jsonl"), shards2.join("norm-01.jsonl")).unwrap();
+    let out2 = root2.join("out");
+    assert!(!run(&shards2, &out2, &[]).status.success());
+    assert!(!out2.exists(), "입력 검증 실패 시 출력 폴더를 만들지 않는다");
+    // 변형 동률 순서는 군집 첫 등장 본문이 아니라 정규 대표 본문 기준이라 역순 입력과 같다
+    let common = "공통 정의 본문 ".repeat(12);
+    let mk_def = |law: &str, body: String| {
+        serde_json::json!({
+            "fam": "시험법", "term": "용어", "scope": "법", "scope_key": "",
+            "law": law, "law_name": "시험법", "art": 2000, "para": 1, "item": 0,
+            "body": body, "text": body, "ext": false
+        })
+        .to_string()
+    };
+    let lines = vec![
+        mk_def("000002", format!("힣{common}")),
+        mk_def("000001", format!("가{common}")),
+        mk_def("000003", "전혀 다른 마 변형 본문으로 구성된 정의 내용이다".to_string()),
+        mk_def("000004", "전혀 다른 마 변형 본문으로 구성된 정의 내용이다".to_string()),
+    ];
+    let mut outputs = Vec::new();
+    for ls in [lines.clone(), lines.iter().rev().cloned().collect::<Vec<_>>()] {
+        write_shards(&shards, &[], &[], &ls, &[]);
+        let r = run(&shards, &out, &[]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        outputs.push(fs::read_to_string(out.join("definition_conflicts.jsonl")).unwrap());
+    }
+    assert_eq!(outputs[0], outputs[1], "입력 역순에도 변형 순서가 같아야 한다");
+    let row: serde_json::Value = serde_json::from_str(outputs[0].lines().next().unwrap()).unwrap();
+    assert!(row["variants"][0]["text"].as_str().unwrap().starts_with('가'), "{row}");
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root2);
+}

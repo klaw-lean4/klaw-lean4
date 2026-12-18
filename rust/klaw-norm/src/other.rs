@@ -1,7 +1,7 @@
 //! check_qty_shard, check_def_shard, check_dl_shard 포팅.
 use crate::difflib::Sm;
 use crate::py::{arr, dumps, pyre, Obj};
-use crate::rec::{bool_field, dumps_get, field, i, int_of, ksem_label, s};
+use crate::rec::{bool_field, dumps_get, field, i, int_of, item_of, ksem_label, s};
 use crate::shard::{Grouped, Kind};
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -73,10 +73,7 @@ struct Q {
 impl Q {
     fn new(v: Value) -> Q {
         let r = rx();
-        if let Some(it) = v.get("item") {
-            let item_num = int_of(it, "item");
-            assert!(item_num >= 0, "item 이 음수다: {item_num}");
-        }
+        let _ = item_of(&v);
         Q {
             full: dumps(&v),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
@@ -348,13 +345,19 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 .collect();
             // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고르고(같으면 정규화 본문·대표 출처 순),
             // 변형 안의 대표 출처도 비외부 우선 내용 기준으로 골라 입력 순서에 의존하지 않게 한다 (#886).
+            // 동률 비교는 군집 첫 등장 본문이 아니라 정규 대표 본문 기준이다. 입력 순서가
+            // 바뀌어도 변형 순서와 6개 절단 탈락이 달라지지 않는다 (#886).
+            let rep_nb: Vec<String> = reps
+                .iter()
+                .map(|d| r.norm_def.replace_all(s(d, "body"), "").into_owned())
+                .collect();
             let mut order: Vec<usize> = (0..keys.len()).collect();
             order.sort_by(|&ia, &ib| {
                 keys[ib]
                     .2
                     .len()
                     .cmp(&keys[ia].2.len())
-                    .then_with(|| keys[ia].0.cmp(&keys[ib].0))
+                    .then_with(|| rep_nb[ia].cmp(&rep_nb[ib]))
                     .then_with(|| def_rep_key(reps[ia]).cmp(&def_rep_key(reps[ib])))
             });
             let variants = arr(order.iter().take(6).map(|&ki| {
@@ -443,7 +446,7 @@ fn dl_source_key(d: &Value) -> (String, String, String, i128, i128, String, bool
         dumps(field(d, "law_name")),
         ksem_label(d),
         i(d, "para"),
-        d.get("item").map_or(0, |x| int_of(x, "item")),
+        item_of(d),
         dumps(field(d, "text")),
         bool_field(d, "ext"),
     )

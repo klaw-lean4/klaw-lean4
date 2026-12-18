@@ -1,7 +1,7 @@
 //! check_norm_shard 와 그 도우미(resolved, ref_points_to, cited_parent_arts, deleg_basis, covers_detail, brief …) 포팅.
 use crate::py::{arr, dumps, js, pyre, py_strip, strip_all_ws, truthy, Obj};
 use crate::qty::{iv_intersect, iv_sub, iv_witness_nat, qual_template, quantities_ex, Iv, Win};
-use crate::rec::{bool_field, dumps_get, field, get_truthy, head_chars, i, int_of, ksem_label, s, str_list};
+use crate::rec::{bool_field, dumps_get, field, get_truthy, head_chars, i, int_of, item_of, ksem_label, s, str_list};
 use crate::shard::{Grouped, Kind};
 use num_bigint::BigInt;
 use regex::Regex;
@@ -463,8 +463,19 @@ impl Norm {
         };
         let qual_info = std::cell::OnceCell::new();
         let para = v.get("para").map_or(0, |p| int_of(p, "para"));
-        let item = v.get("item").map_or(0, |p| int_of(p, "item"));
-        let sent = v.get("sent").map(|p| int_of(p, "sent"));
+        assert!(para >= 0, "para 가 음수다: {para}");
+        let item = item_of(&v);
+        // idx·sent 음수는 art·para·item 과 같은 경계로 거부한다 (#886).
+        let idx_n = i(&v, "idx");
+        assert!(idx_n >= 0, "idx 가 음수다: {idx_n}");
+        let sent = match v.get("sent") {
+            None | Some(Value::Null) => None,
+            Some(p) => {
+                let s = int_of(p, "sent");
+                assert!(s >= 0, "sent 가 음수다: {s}");
+                Some(s)
+            }
+        };
         Norm {
             side: format!("{}, {}, {}, {}", dumps(field(&v, "law")), i(&v, "art"), dumps(field(&v, "law_name")), para),
             overrides_truthy: get_truthy(&v, "overrides"),
@@ -479,7 +490,7 @@ impl Norm {
             para_num: para,
             item,
             sent,
-            idx: i(&v, "idx").to_string(),
+            idx: idx_n.to_string(),
             role: s(&v, "role").to_string(),
             subj: dumps(field(&v, "subj")),
             act: dumps(field(&v, "act")),
