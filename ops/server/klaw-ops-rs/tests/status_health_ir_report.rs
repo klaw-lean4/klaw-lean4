@@ -440,7 +440,10 @@ esac
         .expect("run klaw-rc-start");
     assert_eq!(start_out.status.code(), Some(10));
     let log_first = fs::read_to_string(&tmux_log).expect("mock tmux must be called via caller PATH");
-    assert!(log_first.contains("new-window -t klaw-rc-test -n rc"));
+    assert!(
+        log_first.contains("new-window -t =klaw-rc-test -n rc"),
+        "exact-match session target expected; log:\n{log_first}"
+    );
 
     // 이제 재시작 대기 루프(claude remote-control 종료 후 sleep 구간)를 실제로 띄운 뒤
     // klaw-rc-start가 중복 윈도우를 만들지 않고 exit 0으로 종료하는지 검증한다.
