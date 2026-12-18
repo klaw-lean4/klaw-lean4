@@ -1652,7 +1652,7 @@ impl DiscordClient {
             ));
         };
         let safe_title: String = title.chars().take(DISCORD_MAX_TITLE_CHARS).collect();
-        let safe_desc: String = desc.chars().take(DISCORD_MAX_DESC_CHARS).collect();
+        let safe_desc = fit_embed_desc(desc, DISCORD_MAX_DESC_CHARS);
         let payload = format!(
             "{{\"embeds\":[{{\"title\":{},\"color\":{},\"description\":{}}}],\"allowed_mentions\":{{\"parse\":[]}}}}",
             json_escape(&safe_title),
@@ -1696,6 +1696,30 @@ impl DiscordClient {
         let deadline = Instant::now() + discord_timeout() * 2;
         self.send_embed_deadline_inner(chan_name, title, color, desc, deadline)
             .map_err(|e| e.message)
+    }
+}
+
+/// Discord 설명 본문을 상한 안에 맞춘다. 상한을 넘으면 잘랐다는 사실과 버린 글자 수를 남긴다 (#912).
+/// 예전에는 `take` 로 조용히 잘라, 뒤쪽의 실패 항목이 사라져도 알 수 없었다.
+fn fit_embed_desc(desc: &str, max_chars: usize) -> String {
+    let total = desc.chars().count();
+    if total <= max_chars {
+        return desc.to_string();
+    }
+    let mut keep = max_chars.saturating_sub(32).min(total);
+    loop {
+        let omitted = total - keep;
+        let marker = format!("\n… (본문 상한 초과: {omitted}자 생략)");
+        let mlen = marker.chars().count();
+        if keep + mlen <= max_chars {
+            let mut out: String = desc.chars().take(keep).collect();
+            out.push_str(&marker);
+            return out;
+        }
+        if keep == 0 {
+            return marker.chars().take(max_chars).collect();
+        }
+        keep -= 1;
     }
 }
 
@@ -1960,6 +1984,17 @@ mod lib_tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn fit_embed_desc_marks_truncation_912() {
+        let short = "짧은 본문";
+        assert_eq!(fit_embed_desc(short, 100), short);
+        let long: String = "가".repeat(200);
+        let fitted = fit_embed_desc(&long, 100);
+        assert!(fitted.chars().count() <= 100, "상한 초과: {}", fitted.chars().count());
+        assert!(fitted.ends_with("생략)"), "잘림을 밝혀야 한다: {fitted}");
+        assert!(fitted.contains("본문 상한 초과"), "{fitted}");
+    }
+
     #[test]
     fn test_discord_client_stdin_auth_timeout_title_cap_and_empty_env_702() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

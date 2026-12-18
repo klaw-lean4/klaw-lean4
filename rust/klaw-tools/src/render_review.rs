@@ -292,8 +292,8 @@ fn object_at<'a>(rec: &'a Value, k: &str) -> Option<&'a Value> {
 pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
     let mut items = Vec::new();
     let mut warnings = Vec::new();
-    // 같은 이유의 경고가 수천 줄이 되지 않게 파일마다 세 번까지만 적는다.
-    let mut art_warned: HashMap<String, usize> = HashMap::new();
+    // 같은 이유의 경고가 수천 줄이 되지 않게 파일마다 세 번까지만 적되, 초과분은 마지막에 총수로 남긴다 (#912).
+    let mut art_warned: BTreeMap<String, usize> = BTreeMap::new();
     let mut warn_art = |label: &str, law: &str, warnings: &mut Vec<String>| {
         let n = art_warned.entry(label.to_string()).or_insert(0);
         if *n < 3 {
@@ -311,7 +311,8 @@ pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
                     let law = law_of(&rec);
                     let (art, art_ok) = art_of(&rec);
                     if !art_ok {
-                        warn_art(&label, &field_str(&rec, "quote"), &mut warnings);
+                        // 인용문이 아니라 법령명을 남긴다 (#912).
+                        warn_art(&label, &law, &mut warnings);
                     }
                     let quote_full = field_str(&rec, "quote");
                     let quote = take_chars(&quote_full, 200);
@@ -347,7 +348,7 @@ pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
                     let law = law_of(side_a);
                     let (art, art_ok) = art_of(side_a);
                     if !art_ok {
-                        warnings.push(format!("{label}: 조 코드가 없거나 잘못됨 ({})", law));
+                        warn_art(&label, &law, &mut warnings);
                     }
                     let quote_full = field_str(side_a, "text");
                     let quote = take_chars(&quote_full, 200);
@@ -409,7 +410,7 @@ pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
                     let law = law_of(first);
                     let (art, art_ok) = art_of(first);
                     if !art_ok {
-                        warnings.push(format!("{label}: 조 코드가 없거나 잘못됨 ({})", law));
+                        warn_art(&label, &law, &mut warnings);
                     }
                     let quote_full = field_str(first, "text");
                     let quote = take_chars(&quote_full, 200);
@@ -511,6 +512,11 @@ pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
                 }
                 _ => {}
             }
+        }
+    }
+    for (label, n) in &art_warned {
+        if *n > 3 {
+            warnings.push(format!("{label}: 조 코드 경고 {n}건 (앞 3건만 표시)"));
         }
     }
     (items, warnings)
@@ -980,6 +986,31 @@ mod tests {
         let def = items.iter().find(|i| i.source == "definition_conflicts.jsonl").unwrap();
         let fk = items.iter().find(|i| i.source == "farkas_conflicts.jsonl").unwrap();
         assert_ne!(def.key, fk.key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn art_warning_cap_reports_overflow_and_faults_warning_uses_law_name_912() {
+        let dir = tmp("artcap");
+        let mut body = String::new();
+        for i in 0..5 {
+            body.push_str(&format!(
+                "{{\"grade\":\"A\",\"kind\":\"k\",\"law_name\":\"시험법\",\"art\":null,\"quote\":\"인용문 {i}호\",\"msg\":\"m\"}}\n"
+            ));
+        }
+        fs::write(dir.join("faults.jsonl"), body).unwrap();
+        let (items, warnings) = findings(&dir);
+        assert_eq!(items.len(), 5);
+        let cap_lines: Vec<&String> = warnings.iter().filter(|w| w.contains("조 코드가 없거나 잘못됨")).collect();
+        assert_eq!(cap_lines.len(), 3, "파일당 3건까지 보여 준다: {warnings:?}");
+        assert!(
+            cap_lines.iter().all(|w| w.contains("(시험법)") && !w.contains("인용문")),
+            "법령 자리에 인용문이 아니라 법령명이 와야 한다: {cap_lines:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("조 코드 경고 5건")),
+            "초과분 총수를 남긴다: {warnings:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

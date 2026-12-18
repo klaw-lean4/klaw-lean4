@@ -292,5 +292,23 @@ fi
 [ -n "$old_gate" ] && { CASE_FRESH=1 expect old:fresh_clean "$old_gate" 0 "$p" "" --replay Mini || fail=1; }
 unset CASE_FRESH
 
+# ── 4. 열거 중 실패는 부분 목록으로 통과하지 않는다 (#912)
+p=$(new_proj partial_shard_enum)
+mkdir -p "$p/Shards/locked"
+printf 'import KLawC.Core\n#audit_axioms\n' > "$p/Shards/Top.lean"
+printf 'import KLawC.Core\n#audit_axioms\n' > "$p/Shards/locked/H.lean"
+chmod 000 "$p/Shards/locked"
+CASE_REASON='완전히 열거하지 못함'
+both partial_shard_enum_fails "$p" 1 0 Shards
+chmod 755 "$p/Shards/locked"
+
+p=$(mk_replay_proj replay_partial_enum)
+mkdir -p "$p/Mini/locked"
+printf 'import Lean\n#audit_axioms\n' > "$p/Mini/locked/H.lean"
+chmod 000 "$p/Mini/locked"
+CASE_REASON='완전히 열거하지 못함'
+both partial_replay_enum_fails "$p" 1 0 "" --replay Mini
+chmod 755 "$p/Mini/locked"
+
 if [ "$fail" -ne 0 ]; then echo "LAKE GATE UNIT FAILED"; exit 1; fi
 echo "lake gate unit ok"
