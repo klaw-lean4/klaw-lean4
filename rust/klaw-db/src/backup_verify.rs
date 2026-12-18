@@ -80,6 +80,144 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
     Ok(digests)
 }
 
+/// 한 인스턴스의 검증 자료를 한 트랜잭션 스냅샷에서 읽는다 (#879).
+/// 개수·해시 표본·PIT 표본을 별도 질의로 나눠 읽으면 검증 중 변경이 섞여
+/// 거짓 실패나 우연한 통과가 날 수 있어, `REPEATABLE READ READ ONLY`
+/// 트랜잭션 안의 한 질의로 함께 받는다.
+struct InstanceSnapshot {
+    counts: BTreeMap<String, i64>,
+    hash_rows: Vec<(String, String)>,
+    hash_total: i64,
+    pit: BTreeMap<String, String>,
+    pit_total: i64,
+}
+
+fn snapshot_sql(hash_sample: usize, pit_sample: usize) -> String {
+    format!(
+        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n\
+         WITH counts AS (\n\
+           SELECT json_build_object(\n\
+             'raw_doc', (SELECT count(*) FROM public.raw_doc),\n\
+             'law', (SELECT count(*) FROM public.law),\n\
+             'law_version', (SELECT count(*) FROM public.law_version),\n\
+             'article', (SELECT count(*) FROM public.article),\n\
+             'es_outbox', (SELECT count(*) FROM public.es_outbox)\n\
+           ) AS v\n\
+         ),\n\
+         hash_total AS (SELECT count(*)::bigint AS n FROM public.raw_doc),\n\
+         hash_rows AS (\n\
+           SELECT COALESCE(json_agg(json_build_object('hash', s.hash, 'computed', encode(sha256(s.xml), 'hex'))), '[]'::json) AS v\n\
+           FROM (SELECT hash, xml FROM public.raw_doc ORDER BY hash, kind LIMIT {hash_sample}) s\n\
+         ),\n\
+         pit_total AS (SELECT count(*)::bigint AS n FROM public.law_version WHERE effective IS NOT NULL),\n\
+         pit_targets AS (\n\
+           SELECT mst::text AS mst, law_id, to_char(effective, 'YYYY-MM-DD') AS eff\n\
+           FROM public.law_version\n\
+           WHERE effective IS NOT NULL\n\
+           ORDER BY md5(mst::text), law_id, effective, mst\n\
+           LIMIT {pit_sample}\n\
+         ),\n\
+         pit_rows AS (\n\
+           SELECT COALESCE(json_agg(json_build_object(\n\
+             'mst', t.mst, 'law_id', t.law_id, 'eff', t.eff,\n\
+             'rows', COALESCE((\n\
+               SELECT json_agg(r)\n\
+               FROM (SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5\n\
+                     FROM public.article\n\
+                     WHERE law_id = t.law_id AND valid @> t.eff::date\n\
+                     ORDER BY mst, part, jo, jo_br, ord) r\n\
+             ), '[]'::json)\n\
+           )), '[]'::json) AS v\n\
+           FROM pit_targets t\n\
+         )\n\
+         SELECT json_build_object(\n\
+           'counts', counts.v,\n\
+           'hash_rows', hash_rows.v,\n\
+           'hash_total', hash_total.n,\n\
+           'pit_rows', pit_rows.v,\n\
+           'pit_total', pit_total.n\n\
+         )::text\n\
+         FROM counts, hash_rows, hash_total, pit_rows, pit_total;\n\
+         COMMIT;\n"
+    )
+}
+
+fn parse_snapshot_json(v: &Value) -> Result<InstanceSnapshot> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 결과가 객체가 아닙니다: {v}"))?;
+    let counts_obj = obj
+        .get("counts")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 결과에 counts 객체가 없습니다: {v}"))?;
+    let mut counts = BTreeMap::new();
+    for t in TABLES {
+        let n = counts_obj
+            .get(*t)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("스냅샷 counts.{t} 가 정수가 아닙니다"))?;
+        if n < 0 {
+            bail!("스냅샷 counts.{t} 가 음수입니다: {n}");
+        }
+        counts.insert((*t).to_string(), n);
+    }
+    let hash_total = obj
+        .get("hash_total")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 hash_total 이 음수가 아닌 정수가 아닙니다"))?;
+    let hash_rows_val = obj
+        .get("hash_rows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 결과에 hash_rows 배열이 없습니다"))?;
+    let mut hash_rows = Vec::with_capacity(hash_rows_val.len());
+    for row in hash_rows_val {
+        let h = row.get("hash").and_then(Value::as_str).unwrap_or("");
+        let c = row.get("computed").and_then(Value::as_str).unwrap_or("");
+        hash_rows.push((h.to_string(), c.to_string()));
+    }
+    let pit_total = obj
+        .get("pit_total")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 pit_total 이 음수가 아닌 정수가 아닙니다"))?;
+    let pit_rows_val = obj
+        .get("pit_rows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 결과에 pit_rows 배열이 없습니다"))?;
+    let mut pit = BTreeMap::new();
+    for t in pit_rows_val {
+        let mst = t.get("mst").and_then(Value::as_str).unwrap_or("");
+        let law_id = t.get("law_id").and_then(Value::as_str).unwrap_or("");
+        let eff = t.get("eff").and_then(Value::as_str).unwrap_or("");
+        let rows = t
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("스냅샷 pit_rows 항목에 rows 배열이 없습니다"))?;
+        let payload = serde_json::to_string(rows)?;
+        pit.insert(
+            pit_digest_key(law_id, eff, mst),
+            hex::encode(Sha256::digest(payload.as_bytes())),
+        );
+    }
+    Ok(InstanceSnapshot {
+        counts,
+        hash_rows,
+        hash_total,
+        pit,
+        pit_total,
+    })
+}
+
+fn fetch_instance_snapshot(
+    pg: &PgClient,
+    hash_sample: usize,
+    pit_sample: usize,
+) -> Result<InstanceSnapshot> {
+    let v = pg.query_json_script(&snapshot_sql(hash_sample, pit_sample))?;
+    parse_snapshot_json(&v)
+}
+
 fn evaluate_pit_digests(
     live_pit: &BTreeMap<String, String>,
     restored_pit: &BTreeMap<String, String>,
@@ -123,19 +261,52 @@ pub fn compare_instances_with_options(
     if pit_sample == 0 {
         bail!("pit_sample must be >= 1");
     }
-    let live_counts = table_counts(live_pg)?;
-    let restored_counts = table_counts(restored_pg)?;
+    if live_pg.same_connection(restored_pg) {
+        bail!("live 와 restored 가 같은 psql 접속으로 접힙니다. 서로 다른 접속을 지정하세요");
+    }
+    let live = fetch_instance_snapshot(live_pg, hash_sample, pit_sample)?;
+    let restored = fetch_instance_snapshot(restored_pg, hash_sample, pit_sample)?;
+    let live_counts = live.counts;
+    let restored_counts = restored.counts;
     let counts_match = live_counts == restored_counts;
     let (live_non_empty, live_empty_tables) = evaluate_non_empty(&live_counts, allow_empty);
     let (restored_non_empty, restored_empty_tables) =
         evaluate_non_empty(&restored_counts, allow_empty);
     let non_empty_ok = live_non_empty && restored_non_empty;
     let counts_ok = counts_match && non_empty_ok;
-    let hash_res = verify_raw_doc_hashes(restored_pg, hash_sample)?;
-    let hashes_ok = hash_res.get("mismatches").and_then(Value::as_u64) == Some(0);
-    let live_pit = point_in_time_digest(live_pg, pit_sample)?;
-    let restored_pit = point_in_time_digest(restored_pg, pit_sample)?;
+    let bad: Vec<String> = restored
+        .hash_rows
+        .iter()
+        .filter(|(h, c)| h != c)
+        .map(|(h, _)| h.clone())
+        .collect();
+    let hash_checked = restored.hash_rows.len();
+    let hashes_ok = bad.is_empty();
+    let hash_sampled = (hash_checked as i64) < restored.hash_total;
+    let hash_scope = if hash_sampled { "sample" } else { "full" };
+    let hash_res = json!({
+        "checked": hash_checked,
+        "mismatches": bad.len(),
+        "bad_hashes": &bad[..bad.len().min(10)],
+        "total": restored.hash_total,
+        "sampled": hash_sampled,
+        "scope": hash_scope,
+    });
+    let live_pit = live.pit;
+    let restored_pit = restored.pit;
     let pit_ok = evaluate_pit_digests(&live_pit, &restored_pit, allow_empty);
+    let pit_checked = live_pit.len();
+    let pit_sampled =
+        (pit_checked as i64) < live.pit_total || (restored_pit.len() as i64) < restored.pit_total;
+    let pit_scope = if pit_sampled { "sample" } else { "full" };
+    let pit_res = json!({
+        "checked": pit_checked,
+        "total_live": live.pit_total,
+        "total_restored": restored.pit_total,
+        "sampled": pit_sampled,
+        "scope": pit_scope,
+    });
+    let full_verification = hash_scope == "full" && pit_scope == "full";
     let ok = counts_ok && non_empty_ok && hashes_ok && pit_ok;
     Ok(json!({
         "ok": ok,
@@ -150,19 +321,65 @@ pub fn compare_instances_with_options(
         "restored_counts": restored_counts,
         "hashes_ok": hashes_ok,
         "hash_check": hash_res,
+        "hash_scope": hash_scope,
+        "hash_checked": hash_checked,
+        "hash_total": restored.hash_total,
         "pit_ok": pit_ok,
-        "pit_checked": live_pit.len(),
+        "pit_checked": pit_checked,
+        "pit_check": pit_res,
+        "pit_scope": pit_scope,
+        "pit_total": live.pit_total,
+        "full_verification": full_verification,
+        "sample_only": !full_verification,
+        "sampled": !full_verification,
+        "verification_scope": if full_verification { "full" } else { "sample" },
     }))
 }
 
 fn parse_positive_usize(flag: &str, raw: &str) -> std::result::Result<usize, String> {
     match raw.parse::<usize>() {
         Ok(v) if v >= 1 => Ok(v),
-        _ => Err(format!("backup-verify: {flag} 는 1 이상의 정수여야 합니다: {raw}")),
+        _ => Err(format!(
+            "backup-verify: {flag} 는 1 이상의 정수여야 합니다: {raw}"
+        )),
     }
 }
 
+/// 옵션 값을 꺼낸다. 값이 없거나 다음 토큰이 옵션이면 흡수하지 않고 오류를 낸다 (#879).
+fn option_value(args: &[String], i: usize, opt: &str) -> Result<String, String> {
+    match args.get(i + 1) {
+        None => Err(format!("{opt} 값이 필요합니다")),
+        Some(v) if v.starts_with("--") || v == "-h" => {
+            Err(format!("{opt} 값이 다음 옵션을 흡수할 수 없습니다: {v}"))
+        }
+        Some(v) => Ok(v.clone()),
+    }
+}
+
+/// 같은 옵션을 두 번 주면 뒤의 값이 앞의 값을 조용히 덮지 않도록 거부한다 (#879).
+fn claim_option(seen: &mut Vec<&'static str>, opt: &'static str) -> Result<(), String> {
+    if seen.contains(&opt) {
+        return Err(format!("{opt} 옵션이 중복됐습니다"));
+    }
+    seen.push(opt);
+    Ok(())
+}
+
+const USAGE: &str = "usage: klaw-db backup-verify [--live-dsn ...] [--live-psql ...] [--restored-dsn ...] [--restored-psql ...] [--hash-sample 1000] [--pit-sample 10] [--allow-empty]";
+
 pub fn run(args: &[String]) -> i32 {
+    let fail = |e: String| -> i32 {
+        eprintln!("backup-verify: {e}");
+        2
+    };
+    // --help 는 단독으로만 받는다. 뒤에 다른 인자를 조용히 무시하지 않는다 (#879).
+    if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
+        eprintln!("{USAGE}");
+        return 0;
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return fail("--help 는 다른 인자와 함께 쓸 수 없습니다".to_string());
+    }
     let mut live_dsn = String::new();
     let mut live_psql = String::new();
     let mut restored_dsn = String::new();
@@ -170,43 +387,79 @@ pub fn run(args: &[String]) -> i32 {
     let mut hash_sample = 1000usize;
     let mut pit_sample = 10usize;
     let mut allow_empty = false;
+    let mut seen: Vec<&'static str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--live-dsn" if i + 1 < args.len() => { live_dsn = args[i + 1].clone(); i += 2; }
-            "--live-psql" if i + 1 < args.len() => { live_psql = args[i + 1].clone(); i += 2; }
-            "--restored-dsn" if i + 1 < args.len() => { restored_dsn = args[i + 1].clone(); i += 2; }
-            "--restored-psql" if i + 1 < args.len() => { restored_psql = args[i + 1].clone(); i += 2; }
-            "--hash-sample" if i + 1 < args.len() => {
-                match super::parse_positive_usize("--hash-sample", &args[i + 1]) {
-                    Ok(v) => hash_sample = v,
-                    Err(e) => { eprintln!("backup-verify: {e}"); return 2; }
+        let opt: &'static str = match args[i].as_str() {
+            "--live-dsn" => "--live-dsn",
+            "--live-psql" => "--live-psql",
+            "--restored-dsn" => "--restored-dsn",
+            "--restored-psql" => "--restored-psql",
+            "--hash-sample" => "--hash-sample",
+            "--pit-sample" => "--pit-sample",
+            "--allow-empty" => {
+                if let Err(e) = claim_option(&mut seen, "--allow-empty") {
+                    return fail(e);
                 }
-                i += 2;
+                allow_empty = true;
+                i += 1;
+                continue;
             }
-            "--pit-sample" if i + 1 < args.len() => {
-                match super::parse_positive_usize("--pit-sample", &args[i + 1]) {
-                    Ok(v) => pit_sample = v,
-                    Err(e) => { eprintln!("backup-verify: {e}"); return 2; }
-                }
-                i += 2;
+            other => {
+                return fail(format!("알 수 없는 인자: {other}"));
             }
-            "--allow-empty" => { allow_empty = true; i += 1; }
-            "-h" | "--help" => {
-                eprintln!("usage: klaw-db backup-verify [--live-dsn ...] [--live-psql ...] [--restored-dsn ...] [--restored-psql ...] [--hash-sample 1000] [--pit-sample 10] [--allow-empty]");
-                return 0;
-            }
-            other => { eprintln!("backup-verify: 알 수 없는 인자: {other}"); return 2; }
+        };
+        if let Err(e) = claim_option(&mut seen, opt) {
+            return fail(e);
         }
+        let value = match option_value(args, i, opt) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        match opt {
+            "--live-dsn" => live_dsn = value,
+            "--live-psql" => live_psql = value,
+            "--restored-dsn" => restored_dsn = value,
+            "--restored-psql" => restored_psql = value,
+            "--hash-sample" => match super::parse_positive_usize("--hash-sample", &value) {
+                Ok(v) => hash_sample = v,
+                Err(e) => return fail(e.to_string()),
+            },
+            "--pit-sample" => match super::parse_positive_usize("--pit-sample", &value) {
+                Ok(v) => pit_sample = v,
+                Err(e) => return fail(e.to_string()),
+            },
+            _ => unreachable!(),
+        }
+        i += 2;
     }
     let live_pg = PgClient::new(&live_dsn, &live_psql);
     let restored_pg = PgClient::new(&restored_dsn, &restored_psql);
-    match compare_instances_with_options(&live_pg, &restored_pg, hash_sample, pit_sample, allow_empty) {
+    if live_pg.same_connection(&restored_pg) {
+        return fail(
+            "live 와 restored 가 같은 psql 접속으로 접힙니다. 서로 다른 접속을 지정하세요"
+                .to_string(),
+        );
+    }
+    match compare_instances_with_options(
+        &live_pg,
+        &restored_pg,
+        hash_sample,
+        pit_sample,
+        allow_empty,
+    ) {
         Ok(report) => {
             println!("{report}");
-            if report.get("ok").and_then(Value::as_bool) == Some(true) { 0 } else { 1 }
+            if report.get("ok").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                1
+            }
         }
-        Err(e) => { eprintln!("{e}"); 1 }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
     }
 }
 
@@ -264,5 +517,79 @@ mod tests {
 
         let non_empty_pit = BTreeMap::from([(k1, "abc".to_string())]);
         assert!(evaluate_pit_digests(&non_empty_pit, &non_empty_pit, false));
+    }
+
+    #[test]
+    fn same_connection_and_malformed_options_are_rejected_879() {
+        // 인자 없이 돌리면 live·restored 모두 기본 psql 접속으로 접히므로 거부해야 한다.
+        assert_eq!(run(&[]), 2);
+        // 같은 DSN·같은 psql 은 자기 비교다.
+        assert_eq!(
+            run(&[
+                "--live-dsn".into(),
+                "dbname=same".into(),
+                "--restored-dsn".into(),
+                "dbname=same".into()
+            ]),
+            2
+        );
+        // 중복 옵션 거부.
+        assert_eq!(
+            run(&[
+                "--live-dsn".into(),
+                "a".into(),
+                "--live-dsn".into(),
+                "b".into()
+            ]),
+            2
+        );
+        // 값 자리에 다음 옵션이 오면 흡수하지 않고 거부.
+        assert_eq!(
+            run(&["--live-dsn".into(), "--restored-dsn".into(), "x".into()]),
+            2
+        );
+        // --help 뒤 인자를 무시하지 않는다.
+        assert_eq!(run(&["--help".into(), "bogus".into()]), 2);
+        assert_eq!(run(&["--help".into()]), 0);
+        // 서로 다른 접속이면 인자 검사를 통과한다(접속은 하지 않는다).
+        let live = PgClient::new("dbname=live", "");
+        let restored = PgClient::new("dbname=restored", "");
+        assert!(!live.same_connection(&restored));
+        let empty = PgClient::new("", "");
+        let empty2 = PgClient::new("", "");
+        assert!(empty.same_connection(&empty2));
+    }
+
+    #[test]
+    fn snapshot_parsing_reports_sample_scope_and_rejects_malformed_879() {
+        let v = json!({
+            "counts": {"raw_doc": 1, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0},
+            "hash_rows": [{"hash": "h1", "computed": "h1"}],
+            "hash_total": 5,
+            "pit_rows": [{"mst": "M1", "law_id": "L1", "eff": "2025-01-01", "rows": []}],
+            "pit_total": 5
+        });
+        let sql = snapshot_sql(10, 2);
+        assert!(sql.contains("ISOLATION LEVEL REPEATABLE READ"), "{sql}");
+        assert!(sql.contains("READ ONLY"), "{sql}");
+        assert!(sql.contains("LIMIT 10") && sql.contains("LIMIT 2"), "{sql}");
+        let snap = parse_snapshot_json(&v).unwrap();
+        assert_eq!(snap.hash_rows.len(), 1);
+        assert_eq!(snap.hash_total, 5);
+        assert_eq!(snap.pit.len(), 1);
+        assert_eq!(snap.pit_total, 5);
+        assert_eq!(snap.counts["article"], 1);
+
+        for bad in [
+            json!([]),
+            json!({"counts": {"raw_doc": 1}}),
+            json!({"counts": {"raw_doc": -1, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0}, "hash_rows": [], "hash_total": 0, "pit_rows": [], "pit_total": 0}),
+            json!({"counts": {"raw_doc": 1, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0}, "hash_rows": {}, "hash_total": 0, "pit_rows": [], "pit_total": 0}),
+        ] {
+            assert!(
+                parse_snapshot_json(&bad).is_err(),
+                "손상 스냅샷을 받아들임: {bad}"
+            );
+        }
     }
 }

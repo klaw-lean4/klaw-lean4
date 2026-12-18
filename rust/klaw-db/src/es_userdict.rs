@@ -15,8 +15,53 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+/// 유니코드 정규화를 외부 크레이트 없이 처리한다 (#879).
+///
+/// - 전각 영숫자·기호(U+FF01..U+FF5E)와 전각 공백(U+3000)을 ASCII 로 접는다.
+///   `ＡＩ기본법` 처럼 전각 영숫자가 섞인 법령명이 문자 검사에서 탈락하지 않게 한다.
+/// - NFD 로 분해된 한글 자모(초성 U+1100.., 중성 U+1161.., 종성 U+11A7..)를
+///   완성형 음절(U+AC00..)로 합친다. 자모 분해된 법령명이 완성형 음절 검사에서
+///   조용히 소실되지 않게 한다.
+fn normalize_unicode(input: &str) -> String {
+    let mapped: Vec<char> = input
+        .chars()
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            c => c,
+        })
+        .collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < mapped.len() {
+        let c = mapped[i];
+        if ('\u{1100}'..='\u{1112}').contains(&c)
+            && i + 1 < mapped.len()
+            && ('\u{1161}'..='\u{1175}').contains(&mapped[i + 1])
+        {
+            let l = c as u32 - 0x1100;
+            let v = mapped[i + 1] as u32 - 0x1161;
+            let mut t = 0u32;
+            let mut consumed = 2usize;
+            if i + 2 < mapped.len() && ('\u{11A7}'..='\u{11C2}').contains(&mapped[i + 2]) {
+                t = mapped[i + 2] as u32 - 0x11A7;
+                consumed = 3;
+            }
+            if let Some(syllable) = char::from_u32(0xAC00 + (l * 21 + v) * 28 + t) {
+                out.push(syllable);
+                i += consumed;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 pub fn normalize_dict_term(term: &str) -> Option<String> {
-    let cleaned: String = term
+    let normalized = normalize_unicode(term);
+    let cleaned: String = normalized
         .trim()
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '·' | 'ㆍ' | '‧' | '・'))
@@ -29,9 +74,11 @@ pub fn normalize_dict_term(term: &str) -> Option<String> {
     if !has_hangul {
         return None;
     }
-    let valid = cleaned
-        .chars()
-        .all(|c| ('가'..='힣').contains(&c) || c.is_ascii_alphanumeric());
+    let valid = cleaned.chars().all(|c| {
+        ('가'..='힣').contains(&c)
+            || c.is_ascii_alphanumeric()
+            || matches!(c, '(' | ')' | '[' | ']')
+    });
     if valid {
         Some(cleaned)
     } else {
@@ -42,14 +89,19 @@ pub fn normalize_dict_term(term: &str) -> Option<String> {
 /// 따옴표 쌍별로 대안을 나눈 정의·약칭 패턴. 여는 따옴표와 닫는 따옴표의
 /// 종류가 다르면(예: `"용어'`, `“용어"`) 어느 대안에도 맞지 않아 거부된다.
 /// 작은따옴표(`'용어'`, `‘용어’`)도 정의·약칭 표기로 인식한다.
+///
+/// 길이·문자 검사는 여기서 하드코딩하지 않고 `normalize_dict_term` 에 맡긴다.
+/// 패턴은 탭·NBSP·공백을 포함한 원문을 그대로 받아 두어, 공백을 제거하면 30자
+/// 이하가 되는 정의나 괄호가 든 정의가 정규화 단계에 닿기 전에 빠지지 않게 한다 (#879).
 fn quoted_term_pattern() -> String {
-    const TERM: &str = "[가-힣A-Za-z0-9·ㆍ‧・ ]{2,30}";
-    format!(r#"(?:["]({TERM})["]|“({TERM})”|[']({TERM})[']|‘({TERM})’)"#)
+    const RAW: &str = "{1,120}";
+    format!(r#"(?:["]([^"]{RAW})["]|“([^”]{RAW})”|[']([^']{RAW})[']|‘([^’]{RAW})’)"#)
 }
 
 pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
     static DEF_RX: OnceLock<Regex> = OnceLock::new();
     static ABBR_RX: OnceLock<Regex> = OnceLock::new();
+    let normalized = normalize_unicode(text);
     let def_rx = DEF_RX.get_or_init(|| {
         Regex::new(&format!(r"{}(?:이?란|이?라\s*함은)", quoted_term_pattern())).unwrap()
     });
@@ -62,7 +114,7 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
     });
     let mut terms = BTreeSet::new();
     for rx in [def_rx, abbr_rx] {
-        for c in rx.captures_iter(text) {
+        for c in rx.captures_iter(&normalized) {
             // 따옴표 대안 넷 중 실제로 맞은 캡처 하나만 값이 있다.
             let Some(m) = (1..=4).find_map(|i| c.get(i)) else {
                 continue;
@@ -195,7 +247,7 @@ fn is_xml_path(path: &Path) -> bool {
 /// 디렉터리 XML도 포함한다. `exclude_list_dir`가 참이면 최상위 `list`
 /// 디렉터리(목록 페이지 XML이 모이는 자리, 본문이 아님)는 제외한다.
 /// 디렉터리를 읽지 못하거나 링크가 끊긴 항목이 있으면 오류로 돌려준다.
-fn collect_xml_files(dir: &Path, exclude_list_dir: bool) -> Result<Vec<PathBuf>, String> {
+fn collect_xml_files(dir: &Path, _exclude_list_dir: bool) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
@@ -221,9 +273,12 @@ fn collect_xml_files(dir: &Path, exclude_list_dir: bool) -> Result<Vec<PathBuf>,
             let meta = fs::metadata(&path)
                 .map_err(|e| format!("XML 입력 항목을 확인하지 못함: {}: {e}", path.display()))?;
             if meta.is_dir() {
-                let is_list = exclude_list_dir
-                    && current == dir
-                    && path.file_name().is_some_and(|n| n == "list");
+                // 목록 페이지 XML 이 모이는 list 디렉터리는 body 아래든 kind 루트든,
+                // 대소문자와관계없이 본문에서 제외한다 (#879).
+                let is_list = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("list"));
                 if !is_list {
                     stack.push(path);
                 }
@@ -264,11 +319,19 @@ fn extract_terms_from_xml_files(
                 continue;
             }
         };
-        // 이름도 조문도 없으면 법령 문서로 볼 수 없어 파싱 실패로 센다.
-        if parsed.name.trim().is_empty() && parsed.articles.is_empty() {
+        // 일부만 읽힌 XML(이름만 있거나 조문만 있음)은 성공으로 세지 않는다.
+        // 둘 다 있어야 법령 문서로 보고 실패로 집계한다 (#879).
+        if parsed.name.trim().is_empty() || parsed.articles.is_empty() {
             stats.files_failed += 1;
             if examples.len() < 5 {
-                examples.push(format!("{}: 법령명과 조문이 모두 비어 있음", p.display()));
+                let why = if parsed.name.trim().is_empty() && parsed.articles.is_empty() {
+                    "법령명과 조문이 모두 비어 있음"
+                } else if parsed.name.trim().is_empty() {
+                    "법령명이 비어 있음"
+                } else {
+                    "조문이 비어 있음"
+                };
+                examples.push(format!("{}: {why}", p.display()));
             }
             continue;
         }
@@ -315,10 +378,41 @@ pub fn extract_terms_from_xml_dir(
     extract_terms_from_xml_files(files, allowed_levels, limit)
 }
 
+/// 출력 경로가 심볼릭 링크이면 링크를 따라 실제 대상 경로를 돌려준다.
+/// 링크 자체를 일반 파일로 바꾸면 링크 대상은 낡은 내용으로 남으므로,
+/// 대상을 직접 원자적으로 갈아쓴다 (#879).
+fn resolve_output_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&cur)?;
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            Ok(_) => return Ok(cur),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("심볼릭 링크가 너무 깊음: {}", path.display()),
+    ))
+}
+
 /// 원자 쓰기. 임시 파일은 예측할 수 없는 유일 이름으로 `create_new`
 /// (O_EXCL 상당)해 미리 심어 둔 링크를 따라가지 않고, 실패하면 임시
 /// 파일을 정리한다. 기존 출력 파일이 있으면 그 권한을 새 파일에 옮긴다.
 fn write_file_atomic(out: &Path, body: &str) -> std::io::Result<()> {
+    let resolved = resolve_output_symlink(out)?;
+    let out = resolved.as_path();
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -1069,7 +1163,11 @@ mod tests {
         fs::create_dir_all(&real_sub).unwrap();
         fs::write(
             real_sub.join("1.xml"),
-            law_xml("개인정보보호법", "법률", "제1조(목적) 이 법은 목적을 정한다."),
+            law_xml(
+                "개인정보보호법",
+                "법률",
+                "제1조(목적) 이 법은 목적을 정한다.",
+            ),
         )
         .unwrap();
         // 같은 디렉터리를 가리키는 링크(DAG)와 상위 디렉터리를 가리키는 순환 링크
@@ -1083,6 +1181,132 @@ mod tests {
         );
         assert_eq!(stats.files_failed, 0);
         assert!(terms.contains("개인정보보호법"), "{terms:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn nfd(s: &str) -> String {
+        let mut out = String::new();
+        for ch in s.chars() {
+            let code = ch as u32;
+            if (0xAC00..=0xD7A3).contains(&code) {
+                let idx = code - 0xAC00;
+                let l = idx / 588;
+                let v = (idx % 588) / 28;
+                let t = idx % 28;
+                out.push(char::from_u32(0x1100 + l).unwrap());
+                out.push(char::from_u32(0x1161 + v).unwrap());
+                if t > 0 {
+                    out.push(char::from_u32(0x11A7 + t).unwrap());
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn normalizes_nfd_and_fullwidth_and_accepts_spaces_tabs_parens_879() {
+        // NFD 로 분해된 한글 법령명이 완성형으로 합쳐져야 한다.
+        assert_eq!(
+            normalize_dict_term(&nfd("개인정보보호법")).as_deref(),
+            Some("개인정보보호법")
+        );
+        // 전각 영숫자는 ASCII 로 접힌다.
+        assert_eq!(
+            normalize_dict_term("ＡＩ기본법").as_deref(),
+            Some("AI기본법")
+        );
+        // 탭·NBSP·괄호가 든 정의도 정규화 단계에서 살아남는다.
+        let txt = "\"개인\u{00a0}정보\t처리자\"란 업무를 목적으로 한다. \"위험물(위해물질)\"이란 것을 말한다.";
+        let terms = extract_terms_from_text(txt);
+        assert!(terms.contains("개인정보처리자"), "{terms:?}");
+        assert!(terms.contains("위험물(위해물질)"), "{terms:?}");
+        // 공백 포함 31자(제거 후 30자)도 빠지지 않는다.
+        let base = "가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나";
+        assert_eq!(base.chars().count(), 30);
+        let spaced = format!(
+            "{} {}",
+            &base[..base.char_indices().nth(15).unwrap().0],
+            &base[base.char_indices().nth(15).unwrap().0..]
+        );
+        let txt = format!("\"{spaced}\"란 정의한다.");
+        let terms = extract_terms_from_text(&txt);
+        assert!(
+            terms.contains(base),
+            "공백 포함 31자 정의가 소실됨: {terms:?}"
+        );
+    }
+
+    #[test]
+    fn xml_with_only_name_or_only_articles_fails_879() {
+        let tmp = test_dir("partial_xml");
+        fs::write(
+            tmp.join("name_only.xml"),
+            r#"<법령><기본정보><법령ID>001</법령ID><법령명_한글>이름만법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자></기본정보><조문></조문></법령>"#,
+        )
+        .unwrap();
+        let err = extract_terms_from_xml_dir(&tmp, None, 0).unwrap_err();
+        assert!(
+            err.contains("실패") && err.contains("조문이 비어 있음"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn list_directories_are_excluded_case_insensitively_879() {
+        let tmp = test_dir("list_exclude");
+        let body = tmp.join("body");
+        fs::create_dir_all(body.join("list")).unwrap();
+        fs::create_dir_all(body.join("List")).unwrap();
+        fs::create_dir_all(body.join("nested").join("LIST")).unwrap();
+        fs::write(
+            body.join("list").join("1.xml"),
+            law_xml("목록법", "법률", "제1조(목적) 이 법은 목록이다."),
+        )
+        .unwrap();
+        fs::write(
+            body.join("List").join("2.xml"),
+            law_xml("대문자목록법", "법률", "제1조(목적) 이 법은 목록이다."),
+        )
+        .unwrap();
+        fs::write(
+            body.join("nested").join("LIST").join("3.xml"),
+            law_xml("중첩목록법", "법률", "제1조(목적) 이 법은 목록이다."),
+        )
+        .unwrap();
+        fs::write(
+            body.join("real.xml"),
+            law_xml("본문법", "법률", "제1조(목적) 이 법은 본문이다."),
+        )
+        .unwrap();
+        let (terms, stats) = extract_terms_from_xml_dir(&body, None, 0).unwrap();
+        assert_eq!(stats.files_attempted, 1, "목록 디렉터리 XML 을 제외해야 함");
+        assert!(terms.contains("본문법"), "{terms:?}");
+        assert!(
+            !terms.contains("목록법")
+                && !terms.contains("대문자목록법")
+                && !terms.contains("중첩목록법")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_through_output_symlink_updates_target_879() {
+        let tmp = test_dir("out_symlink");
+        let target = tmp.join("real_userdict.txt");
+        fs::write(&target, "기존용어\n").unwrap();
+        let out = tmp.join("userdict.txt");
+        std::os::unix::fs::symlink(&target, &out).unwrap();
+        write_file_atomic(&out, "새용어\n").unwrap();
+        assert!(
+            fs::symlink_metadata(&out).unwrap().file_type().is_symlink(),
+            "출력 심볼릭 링크가 일반 파일로 바뀜"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "새용어\n");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "새용어\n");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
