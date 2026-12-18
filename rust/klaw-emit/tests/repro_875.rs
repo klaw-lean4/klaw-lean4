@@ -780,12 +780,22 @@ fn output_permissions_drop_special_bits_and_non_regular_outputs_are_rejected() {
     let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f1}\n"));
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let dates = tmp.path().join("out/lean/KLawC/Dates.lean");
-    fs::set_permissions(&dates, fs::Permissions::from_mode(0o4600)).unwrap();
-    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f2}\n"));
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let mode = fs::metadata(&dates).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
-    assert_eq!(mode & 0o7000, 0, "특수 비트가 새 파일에 이어졌다: {mode:o}");
+    // setuid 비트를 걸 수 없는 환경(systemd RestrictSUIDSGID=yes 인 서버 runner 등)에서는
+    // 커널이 EPERM 을 낸다. 그때는 특수 비트 부분만 건너뛰고 아래 FIFO 시험은 그대로 돈다 (#961).
+    match fs::set_permissions(&dates, fs::Permissions::from_mode(0o4600)) {
+        Ok(()) => {
+            let out =
+                run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f2}\n"));
+            assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+            let mode = fs::metadata(&dates).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+            assert_eq!(mode & 0o7000, 0, "특수 비트가 새 파일에 이어졌다: {mode:o}");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("건너뜀: 이 환경은 setuid 비트를 걸 수 없음({e}), 특수 비트 시험 생략 (#961)");
+        }
+        Err(e) => panic!("set_permissions: {e}"),
+    }
 
     // 출력 자리가 FIFO 면 읽기에서 멈추지 않고 오류다.
     let tmp = TmpDir::new("fifo-out");

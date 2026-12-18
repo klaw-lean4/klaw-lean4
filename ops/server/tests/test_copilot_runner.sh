@@ -3,6 +3,18 @@
 # 완료 신호 파일 없이 러너 종료 코드가 컨테이너 종료 코드가 됨. 실제 컨테이너·네트워크는 쓰지 않는다:
 # docker·curl 을 가짜로 PATH 앞에 두고, 컨테이너 안의 entrypoint.sh 는 임시 홈에서 직접 돌린다.
 set -u
+# 서버 runner·운영 셸에서 물려받은 큐 설정이 시험의 가짜 klaw-queue·queue.env 를 가리지 않게 지운다 (#961).
+unset KLAW_QUEUE KLAW_QUEUE_ENV QUEUE_LOCK KLAW_BUILD_LOCK
+# 서버에서는 PATH 에 진짜 klaw-queue 가 있어, 시험 홈의 ~/.local/bin/klaw-queue 대신 그것(과 그 옆 queue.env)을 찾는다.
+# klaw-queue 가 든 PATH 칸을 빼서 시험이 자기 가짜만 보게 한다 (#961).
+clean_path=""
+IFS=: read -r -a _path_dirs <<< "$PATH"
+for _d in "${_path_dirs[@]}"; do
+  [ -n "$_d" ] && [ -e "$_d/klaw-queue" ] && continue
+  clean_path="${clean_path:+$clean_path:}$_d"
+done
+PATH="$clean_path"
+unset clean_path _path_dirs _d
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../copilot-runner"
 T="$(mktemp -d)"

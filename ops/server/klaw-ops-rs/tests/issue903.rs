@@ -133,6 +133,7 @@ fn issue_903_status_follows_symlinked_klaw_queue_shared_env() {
             .env_remove("QUEUE_LOCK")
             .env_remove("KLAW_BUILD_LOCK")
             .env_remove("KLAW_QUEUE_ENV")
+            .env_remove("KLAW_QUEUE")
             .env("DISCORD_BOT_TOKEN", "test-token")
             .env("DISCORD_GUILD_ID", "1")
             .env("KLAW_CURL_BIN", bin.join("curl"))
