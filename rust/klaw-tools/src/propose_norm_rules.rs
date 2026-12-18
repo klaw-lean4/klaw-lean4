@@ -351,6 +351,8 @@ fn known_rule_names(path: &Path) -> HashSet<String> {
 
 /// 받은 안을 규칙 표에 더한다. 기존 항목은 그대로 두고 find·noun 으로 정렬한다.
 fn accept_rules(path: &Path, accepted: &[Value]) -> Result<usize, String> {
+    // 두 게이트가 겹쳐 돌아 서로 다른 규칙을 받아들여도 나중 쓰기가 먼저 것을 지우지 않게 한다 (#911).
+    let _lock = crate::filelock::lock_exclusive(&crate::filelock::sibling_lock_path(path))?;
     let txt = fs::read_to_string(path).map_err(|e| format!("규칙 표를 읽지 못함 ({}): {e}", path.display()))?;
     let mut v: Value = serde_json::from_str(&txt).map_err(|e| format!("규칙 표 해석 실패: {e}"))?;
     let key = |p: &Value| -> String {
@@ -940,6 +942,31 @@ mod tests {
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
         assert_eq!(v["rules"].as_array().unwrap().len(), 1);
         assert_eq!(v["nouns"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #911: 두 게이트가 겹쳐 돌아 서로 다른 규칙을 받아들여도 나중 쓰기가 먼저 것을 지우면 안 된다.
+    #[test]
+    fn issue_911_concurrent_accept_rules_does_not_lose_entries() {
+        let root = tmp("accept_911");
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut hs = vec![];
+        for (find, to) in [("가", "가 나"), ("다", "다 라")] {
+            let p = rules.clone();
+            let b = barrier.clone();
+            hs.push(std::thread::spawn(move || {
+                b.wait();
+                accept_rules(&p, &[json!({"find": find, "to": to})]).unwrap();
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
+        let finds: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["find"].as_str().unwrap()).collect();
+        assert!(finds.contains(&"기존") && finds.contains(&"가") && finds.contains(&"다"), "{finds:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }

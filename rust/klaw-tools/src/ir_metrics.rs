@@ -1140,17 +1140,51 @@ pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
 }
 
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
     if let Some(p) = path.parent() {
-        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
     }
+    // 임시 파일은 고유 이름으로 O_EXCL 로 연다. 고정 이름이면 미리 심은 심볼릭 링크를
+    // 따라가 대상을 절삭하거나, 같은 프로세스의 다른 스레드와 겹친다.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
-    fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let mut created = false;
+    let res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        // create_new(O_EXCL)는 심볼릭 링크가 이미 있어도 실패하므로 링크를 따라가지 않는다.
+        opts.write(true).create_new(true);
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        created = true;
+        #[cfg(unix)]
+        if let Ok(m) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o7777))
+                .map_err(|e| e.to_string())?;
+        }
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        if let Some(p) = path.parent() {
+            if let Ok(df) = fs::File::open(p) {
+                let _ = df.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() && created {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn upsert(path: &Path, row: &Value) -> Result<(), String> {
+    // 읽기·판정·쓰기 사이에 다른 프로세스가 넣은 행을 덮어쓰지 않도록 직렬화한다 (#911).
+    let _lock = crate::filelock::lock_exclusive(&crate::filelock::sibling_lock_path(path))?;
     let _ = read_rows(path)?;
     let old = if path.is_file() {
         fs::read_to_string(path).map_err(|e| e.to_string())?
@@ -1440,6 +1474,41 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_911_concurrent_upsert_does_not_lose_rows() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_upsert_911_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut hs = vec![];
+        for t in 0..2u32 {
+            let p = path.clone();
+            let b = barrier.clone();
+            hs.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..15u32 {
+                    let commit = format!("{:040x}", (t as u64) * 1000 + i as u64 + 1);
+                    let row = json!({
+                        "schema": 1,
+                        "finished": "2026-12-14T12:00:00+09:00",
+                        "commit": commit,
+                        "snapshot": {"date": "2026-12-09", "sha256": null},
+                        "corpora": {"law": {"laws": 1}},
+                        "build": {}
+                    });
+                    upsert(&p, &row).unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let rows = read_rows(&path).unwrap();
+        assert_eq!(rows.len(), 30, "겹친 upsert 가 서로의 행을 덮어썼다");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn check_row_validates_schema() {

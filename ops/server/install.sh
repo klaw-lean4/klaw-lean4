@@ -96,15 +96,15 @@ if [ ! -e "$CFG/rc.env" ]; then
   echo "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)"
 fi
 if [ ! -e "$CFG/health.env" ]; then
-  printf '# SKIP=klaw-foo.service\n# DCARD_DIR=\nCHANNEL=builds\n' > "$CFG/health.env"
-  echo "만듦: $CFG/health.env (Discord 보고는 DCARD_DIR 을 채우면 켜짐)"
+  printf '# SKIP=klaw-foo.service\nCHANNEL=builds\n' > "$CFG/health.env"
+  echo "만듦: $CFG/health.env (Discord 보고는 ~/.config/klaw/discord.env 의 DISCORD_BOT_TOKEN·DISCORD_GUILD_ID 로 켜짐)"
 fi
 if [ ! -e "$CFG/psi-guard.env" ]; then
-  printf '# PSI_ARGS=--freeze "app.slice/<빌드 서비스>.service" --stop <검색엔진>.service\n# (따옴표 안의 공백도 그대로 대상 이름이 됩니다)\nPSI_ARGS=\n# MENTION=<GitHub 로그인>,<GitHub 로그인>\n' > "$CFG/psi-guard.env"
-  echo "만듦: $CFG/psi-guard.env (멈출 빌드·멘션할 사람)"
+  printf '# PSI_ARGS=--freeze "app.slice/<빌드 서비스>.service" --stop <검색엔진>.service\n# (따옴표 안의 공백도 그대로 대상 이름이 됩니다)\nPSI_ARGS=\n' > "$CFG/psi-guard.env"
+  echo "만듦: $CFG/psi-guard.env (멈출 빌드·유닛)"
 fi
 if [ ! -e "$CFG/queue-board.env" ]; then
-  printf '# DCARD_DIR= (비우면 health.env 값)\nCHANNEL=build-queue\n# 번호를 이슈 링크로: REPO=<owner>/<repo>\n' > "$CFG/queue-board.env"
+  printf 'CHANNEL=build-queue\n# 번호를 이슈 링크로: REPO=<owner>/<repo>\n' > "$CFG/queue-board.env"
   echo "만듦: $CFG/queue-board.env (빌드 줄 현황판 채널)"
 fi
 if [ ! -e "$CFG/janitor.env" ]; then
@@ -132,7 +132,7 @@ daemon_hint() {
       printf '%s' "$CFG/psi-guard.env 의 PSI_ARGS(멈출 빌드·유닛)를 채운 뒤 systemctl --user restart klaw-psi-guard.service"
       ;;
     klaw-queue-board.service)
-      printf '%s' "Discord 설정(DISCORD_BOT_TOKEN·DCARD_DIR)을 확인하세요."
+      printf '%s' "Discord 설정(~/.config/klaw/discord.env 의 DISCORD_BOT_TOKEN·DISCORD_GUILD_ID)을 확인하세요."
       ;;
   esac
 }
