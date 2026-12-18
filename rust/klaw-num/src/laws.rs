@@ -252,6 +252,7 @@ impl Law {
                 let ptext = s_of(p.get("text"), "항 text");
                 let pdel = truthy(p.get("deleted"));
                 let mut items = Vec::new();
+                let mut skipped_empty_header = 0usize;
                 let mut seen_items: HashSet<i64> = HashSet::new();
                 for it in arr(p.get("items"), "항 items") {
                     let ino = i_of(it.get("no"), "호 번호");
@@ -267,6 +268,7 @@ impl Law {
                     // `no: 0`, 빈 text·subs 인 호로 들어온다. 이는 호가 아니라 머리말 자리이므로 건너뛴다.
                     // 글이 있는 `no < 1000` 호는 #867 대로 거부한다.
                     if ino == 0 && itext.is_empty() && isubs.is_empty() {
+                        skipped_empty_header += 1;
                         continue;
                     }
                     // #867: 호 번호는 호*1000+갈래의 양수만 표현할 수 있다.
@@ -291,6 +293,12 @@ impl Law {
                         deleted: idel,
                         subs: isubs,
                     });
+                }
+                // #964: 무항 조문의 의사 항에 빈 머리말 호만 있어 건너뛴 뒤 항이 비면
+                // 호 없는 무항 조문과 같으므로 항 자체를 건너뛴다. 처음부터 비어
+                // 들어온 의사 항은 아래에서 기존대로 거부한다.
+                if pno == 0 && ptext.is_empty() && items.is_empty() && skipped_empty_header > 0 {
+                    continue;
                 }
                 // #867: 항 번호는 1 이상만 표현한다. 다만 klaw-xml 이 항 없이 바로 호를 둘 때
                 // 만드는 의사 항(no 0, 빈 본문, 호 있음)은 허용한다.

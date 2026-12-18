@@ -200,3 +200,31 @@ fn issue964_sample_admrul_with_empty_header_ho_passes_caps() {
     );
     assert!(out.join("caps.jsonl").exists(), "caps.jsonl 이 만들어지지 않음");
 }
+
+/// 무항 조문의 의사 항(`no: 0`, 빈 본문)에 빈 머리말 호만 있으면 호를 건너뛴 뒤
+/// 항이 비므로 항 자체를 건너뛴다. 처음부터 `items`가 비어 들어온 의사 항은 거부한다.
+#[test]
+fn issue964_pseudo_para_with_only_empty_header_ho_is_skipped() {
+    let j = json!({
+        "id": "A964", "name": "사무처리규정", "kind": "훈령", "context": false,
+        "articles": [{"code": 3000, "title": "사무처리", "deleted": false,
+            "text": "제3조(사무처리) 신청서 처리 절차는 다음 각 호와 같다.",
+            "paras": [{"no": 0, "text": "", "deleted": false,
+                "items": [{"no": 0, "text": "", "subs": []}]}]}],
+        "annexes": []
+    });
+    let law = Law::from_value(&j);
+    assert!(law.articles[0].paras.is_empty(), "빈 의사 항이 남았다: {:?}", law.articles[0].paras.len());
+
+    let originally_empty = json!({
+        "id": "A964", "name": "사무처리규정", "kind": "훈령", "context": false,
+        "articles": [{"code": 3000, "title": "사무처리", "deleted": false,
+            "text": "제3조(사무처리)",
+            "paras": [{"no": 0, "text": "", "deleted": false, "items": []}]}],
+        "annexes": []
+    });
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| Law::from_value(&originally_empty))).is_err(),
+        "처음부터 빈 의사 항을 받아들임"
+    );
+}
