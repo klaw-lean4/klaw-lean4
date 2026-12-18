@@ -350,8 +350,8 @@
     },
     {
       "basis_commit": {
-        "en": "fd5e02b54125",
-        "ko": "fd5e02b54125"
+        "en": "ce7a4196eceb",
+        "ko": "ce7a4196eceb"
       },
       "files": {
         "en": "docs/guide/en/07-structure-checks.md",
@@ -395,8 +395,8 @@
         "ko": "구조 검사"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {

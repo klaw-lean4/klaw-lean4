@@ -280,14 +280,21 @@ pub fn namespaces(model_path: &str) -> (String, String) {
     namespaces_for_src(&fp, include_str!("kiwi.rs"), include_str!("np.rs"))
 }
 
-/// 공유 캐시 경로. `KLAW_KNP_CACHE` 가 있으면 그것(빈값/off/0/none 이면 끔),
+/// `KLAW_KNP_CACHE` 의 끄는 값인가. 대소문자를 가리지 않는다(#903: `false` 가 상대 경로 `false` 가 됐다).
+fn is_cache_off_token(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "" | "off" | "0" | "none" | "false" | "no" | "n" | "f" | "disabled" | "disable"
+    )
+}
+
+/// 공유 캐시 경로. `KLAW_KNP_CACHE` 가 있으면 그것(빈값/off/0/none/false 등이면 끔),
 /// 없으면 `XDG_CACHE_HOME` 또는 `$HOME/.cache` 아래 `klaw/knp.sqlite`.
 /// 환경변수 값은 UTF-8 이 아니어도 그대로 경로로 받는다(없는 것으로 보고 다른 곳에 쓰지 않는다).
 pub fn default_store_path() -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("KLAW_KNP_CACHE") {
         if let Some(s) = v.to_str() {
-            let low = s.to_ascii_lowercase();
-            if matches!(low.as_str(), "" | "off" | "0" | "none") {
+            if is_cache_off_token(s) {
                 return None;
             }
             return Some(PathBuf::from(s));
@@ -310,8 +317,7 @@ pub fn default_store_path_for(
     home: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(p) = knp_cache {
-        let low = p.to_ascii_lowercase();
-        if matches!(low.as_str(), "" | "off" | "0" | "none") {
+        if is_cache_off_token(p) {
             return None;
         }
         return Some(PathBuf::from(p));
@@ -1009,9 +1015,19 @@ mod fix755_tests {
             default_store_path_for(None, Some("/abs/cache"), Some("/home/u")),
             Some(PathBuf::from("/abs/cache/klaw/knp.sqlite"))
         );
+        assert_eq!(default_store_path_for(Some("off"), Some("/abs/cache"), Some("/home/u")), None);
+        // #903: false·no·disabled 도 끄는 값이다(예전에는 상대 경로 `false` 로 취급했다).
+        for off in ["false", "FALSE", "no", "disabled", "none", "0"] {
+            assert_eq!(
+                default_store_path_for(Some(off), Some("/abs/cache"), Some("/home/u")),
+                None,
+                "KLAW_KNP_CACHE={off} 는 꺼야 한다"
+            );
+        }
         assert_eq!(
-            default_store_path_for(Some("off"), Some("/abs/cache"), Some("/home/u")),
-            None
+            default_store_path_for(Some("false.db"), None, None),
+            Some(PathBuf::from("false.db")),
+            "끄는 값과 다른 경로 이름까지 끄면 안 된다"
         );
         assert_eq!(
             default_store_path_for(Some("cache.db"), None, None),

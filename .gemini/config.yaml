@@ -16,7 +16,6 @@ ignore_patterns:
   - "**/.lake/**"
   - "lean/lake-manifest.json"
   - "pilot/lake-manifest.json"
-  - "assets/**"
   # 잠금 파일, 사이트 생성물은 리뷰 대상이 아니다 (#786).
   # 가져온 스킬(humanizer·humanizer-ko)은 이 저장소가 SKILL.md를 직접 고치므로
   # 폴더째 제외하면 로컬 수정까지 리뷰에서 가려진다. 제외하지 않는다 (#869 리뷰).

@@ -23,6 +23,32 @@ pub const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안�
 const PROVISO_WHY: &str = "같은 항의 단서(다만)";
 pub const EXCEPTION_WHY: &str =
     "예외 관계(exception_of): 같은 법령 인접 항·인접 조의 조건부 반대 양상이 본칙의 예외로 기록돼 우선한다 (Lean Specialis.yieldTo)";
+
+/// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 는 끔, 모르는 값은 경고 후 기본값.
+fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return default;
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "y" | "t" => true,
+                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
+                _ => {
+                    eprintln!("klaw-norm: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
+                    default
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("klaw-norm: {key} 값이 UTF-8 이 아니어서 기본값({default})을 씁니다");
+            default
+        }
+    }
+}
+
 const PAIR_CAP: usize = 20;
 
 struct Rx {
@@ -1259,14 +1285,8 @@ pub fn check_norm_shard<W: Write>(path: &str, st: &mut Stats, out: &mut NormOut<
         }
         check_group(&ns, st, out);
     }
-    if std::env::var_os("KLAW_NORM_TIME").is_some() {
-        eprintln!(
-            "{path}: key {:?} read {:?} new {:?} total {:?}",
-            t1,
-            tread,
-            tnew,
-            t0.elapsed()
-        );
+    if env_flag("KLAW_NORM_TIME", false) {
+        eprintln!("{path}: key {:?} read {:?} new {:?} total {:?}", t1, tread, tnew, t0.elapsed());
     }
 }
 
@@ -2052,5 +2072,22 @@ mod tests {
         let refs2 = vec!["「초·중등교육법」 제12조".to_string()];
         assert!(ref_points_to(&refs2, 12000, "초ㆍ중등교육법", false));
         assert!(cited_parent_arts(&refs2, "초ㆍ중등교육법").contains(&12000));
+    }
+}
+
+#[cfg(test)]
+mod tests_903 {
+    use super::*;
+
+    #[test]
+    fn issue_903_norm_time_flag_tokens() {
+        let key = "KLAW_NORM_TIME_TEST_903";
+        for off in ["0", "false", "off", "disabled", ""] {
+            std::env::set_var(key, off);
+            assert!(!env_flag(key, true) || off.is_empty(), "{off}");
+        }
+        std::env::set_var(key, "TRUE");
+        assert!(env_flag(key, false));
+        std::env::remove_var(key);
     }
 }

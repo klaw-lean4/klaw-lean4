@@ -6,7 +6,7 @@
 
 use klaw_ops::actions::{is_valid_repo, strip_ansi, ActionJob, ActionRun, ActionsSnap, ActionsTracker};
 use klaw_ops::{
-    home_dir, install_stop_handlers, json_escape, now_unix, parse_json, read_env_file,
+    env_contract, home_dir, install_stop_handlers, json_escape, now_unix, parse_json, read_env_file,
     stop_requested, utc_iso8601, watchdog_ping, write_atomic, DiscordClient, JVal, BLUE, GREEN, GREY,
     PURPLE, RED, YELLOW,
 };
@@ -1583,11 +1583,7 @@ pub fn render_view_full(
 
 /// `klaw-queue --status --json`을 시간·출력 상한 안에서 실행한다 (#727).
 fn run_queue_status(qbin: &str) -> Result<String, String> {
-    let timeout_ms: u64 = env::var("KLAW_QUEUE_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(QUEUE_TIMEOUT_MS);
+    let timeout_ms: u64 = env_contract::env_u64_positive("KLAW_QUEUE_TIMEOUT_MS", QUEUE_TIMEOUT_MS);
     let mut child = Command::new(qbin)
         .args(["--status", "--json"])
         .stdin(Stdio::null())
@@ -1658,7 +1654,8 @@ fn validate_snapshot(data: &JVal) -> Result<(), String> {
 }
 
 fn snapshot(cpu: &mut CpuTracker) -> Option<JVal> {
-    let qbin = env::var("KLAW_QUEUE").unwrap_or_else(|_| "klaw-queue".to_string());
+    // 빈 값은 미설정으로 보고 기본 실행 파일 이름을 쓴다(#903).
+    let qbin = env_contract::env_nonempty("KLAW_QUEUE").unwrap_or_else(|| "klaw-queue".to_string());
     let text = match run_queue_status(&qbin) {
         Ok(t) => t,
         Err(e) => {
@@ -1999,11 +1996,7 @@ fn main() {
         eprintln!("klaw-queue-board: ACTIONS_REPO={shown:?} 가 owner/repo 형식이 아니어서 Actions 표시를 끕니다");
     }
     // 시험·디버깅용 폴링 간격 (초). 설정 파일에는 두지 않는다.
-    let poll_sec: u64 = env::var("KLAW_BOARD_POLL_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(POLL);
+    let poll_sec: u64 = env_contract::env_u64_positive("KLAW_BOARD_POLL_SEC", POLL);
 
     let mut cpu = CpuTracker::new();
     if print_only {

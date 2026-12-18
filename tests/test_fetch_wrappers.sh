@@ -212,8 +212,16 @@ expect_rc "--oc 내부 공백 거부" nonzero
 out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
   CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo \
   KLAW_OC='   ' LAW_OC=realkey bash "$rs" snap 2>&1)"; rc=$?
-expect_rc "공백 KLAW_OC 에서 LAW_OC 로 안 넘어감" nonzero
-expect_not_contains "공백 KLAW_OC 바이너리 미실행" "BIN"
+# 공백뿐인 KLAW_OC 는 미설정으로 보고 LAW_OC 로 넘어간다 (#903: klaw-fetch 와 같은 계약).
+expect_rc "공백 KLAW_OC 에서 LAW_OC 로 넘어감" 0
+expect_contains "공백 KLAW_OC 대신 LAW_OC 사용" "OC=[realkey]"
+
+echo2="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo \
+  KLAW_OC='' LAW_OC=realkey bash "$rs" snap 2>&1)"; rc=$?
+out="$echo2"
+expect_rc "빈 KLAW_OC 에서 LAW_OC 로 넘어감" 0
+expect_contains "빈 KLAW_OC 대신 LAW_OC 사용" "OC=[realkey]"
 
 out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
   CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo \
