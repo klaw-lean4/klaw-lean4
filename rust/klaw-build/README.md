@@ -79,6 +79,14 @@ rust/klaw-build/target/release/klaw-build all --raw DIR[,DIR] --out OUT [--conte
   이전 항목은 지우지 않습니다(파이썬과 같음). 바뀐 것이 없으면 쓰지 않습니다.
 - 큰 정수(`LONG1`·`LONG4`)는 10진 글 ↔ 2의 보수 바이트로 옮깁니다(조문 번호가 i64 를 넘을 수 있음).
 
+## 영속 캐시 (`--cache-dir` / `KLAW_CACHE_DIR`)
+
+출력 디렉터리가 매 실행 새로 만들어져도 캐시 성격인 것은 출력 밖에 남습니다(#387, #942).
+
+- 파싱 캐시 `parse_v_<판>.pkl`, `sem/` 심볼릭 링크 `sem_v_<판>`, `lean/.lake` 심볼릭 링크 `lake_v_<툴체인 해시>` 를 캐시 디렉터리에 두고, 판별 항목은 최신 2개만 남깁니다.
+- `state.json` 은 단계 끝에서 캐시에 복사 보존하고, 다음 실행 출력에 없을 때만 복원합니다. 산출물 자체는 복원하지 않으므로 `fast_unchanged` 는 산출물이 실재하고 `args_sig`·파일 해시가 맞을 때만 멈춥니다.
+- 이미 실제 경로인 `sem/`·`lean/.lake` 는 덮어쓰지 않고 경고만 남깁니다. `--no-lean` 이면 `lean/` 을 만들지 않습니다.
+
 ## 맞춘 파이썬 의미 (함정)
 
 - JSON 꼴: `json.dumps(ensure_ascii=False)`(구분자 `, `·`: `), `indent=1`. serde_json 은 `preserve_order`(dict 차례)와
