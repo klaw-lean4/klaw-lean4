@@ -189,7 +189,14 @@ fn canon_ish(p: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
+    let mut args = std::env::args_os().skip(1).map(|a| match a.into_string() {
+        Ok(s) => s,
+        Err(os) => {
+            eprintln!("klaw-num: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy());
+            usage()
+        }
+    });
     let cmd = args.next().unwrap_or_else(|| usage());
     if !matches!(cmd.as_str(), "call" | "fines" | "caps") {
         usage();

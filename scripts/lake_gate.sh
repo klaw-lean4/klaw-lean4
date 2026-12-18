@@ -76,6 +76,13 @@ if [ -n "$shards" ]; then
   while [ "${shards#./}" != "$shards" ]; do shards=${shards#./}; done
   while [ "$shards" != "${shards%/}" ] && [ -n "${shards%/}" ]; do shards=${shards%/}; done
   # 깊이 1 글롭(`dir/shards/*.lean`)은 하위 버킷 디렉터리를 통째로 건너뛴다. find 로 모든 샤드를 대조한다.
+  # 프로세스 치환은 find 의 종료 코드·stderr 를 버려 부분 열거 실패를 못 잡으므로 파일로 받는다 (#912).
+  shard_list="$log.shards.list"
+  shard_err="$log.shards.err"
+  if ! (cd "$dir" && find "$shards" -type f -name '*.lean' | LC_ALL=C sort) > "$shard_list" 2> "$shard_err"; then
+    reason=$(head -n 1 "$shard_err" 2>/dev/null | tr '\n' ' ')
+    say "샤드 목록을 완전히 열거하지 못함 ($shards)${reason:+: $reason}"
+  fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     n=$((n + 1))
@@ -84,13 +91,21 @@ if [ -n "$shards" ]; then
     f_re=$(path_re "$f")
     grep -E "(^|[[:space:]:])${f_re}:[0-9]+:[0-9]+: axiom audit ok(:|[[:space:]]|$)" "$log" > /dev/null \
       || say "샤드 $f 의 감사 ok 없음"
-  done < <(cd "$dir" && find "$shards" -type f -name '*.lean' 2>/dev/null | LC_ALL=C sort)
+  done < "$shard_list"
+  rm -f "$shard_list" "$shard_err"
   [ "$n" -gt 0 ] || say "샤드 파일이 없음 ($shards)"
 fi
 
 if [ -n "$replay" ]; then
   # 루트 모듈과, 루트 이름 디렉터리 아래 모든 .lean 모듈(KLawC/Core/Arith.lean → KLawC.Core.Arith)
-  mapfile -t replay_mods < <(cd "$dir" && find "${replay//.//}" -name '*.lean' 2>/dev/null | sed 's/\.lean$//; s#/#.#g' | LC_ALL=C sort)
+  replay_list="$log.replay.list"
+  replay_err="$log.replay.err"
+  if ! (cd "$dir" && find "${replay//.//}" -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | LC_ALL=C sort) > "$replay_list" 2> "$replay_err"; then
+    reason=$(head -n 1 "$replay_err" 2>/dev/null | tr '\n' ' ')
+    say "replay 모듈 목록을 완전히 열거하지 못함 (${replay//.//})${reason:+: $reason}"
+  fi
+  mapfile -t replay_mods < "$replay_list"
+  rm -f "$replay_list" "$replay_err"
   [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
   # 루트가 import 하지 않는 모듈(같은 이름 디렉터리에 있고 defaultTargets 로 함께 빌드되는 모듈)도
   # 커널에 넣는다. `--fresh` 는 모듈 하나만 받으므로(툴체인 LeanChecker.lean 의 checkOlean 제약) 이 목록으로는

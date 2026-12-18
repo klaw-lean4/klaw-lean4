@@ -435,6 +435,8 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
         found_any = true;
 
         // 상위 병합 요약과 조각 요약이 함께 있으면 둘을 대조한다. 조각 결과를 쓴다.
+        // 대조에서 읽은 조각 요약을 아래 행 집계에서 다시 읽지 않는다 — 같은 문제를 두 번 세지 않게 (#912).
+        let mut loaded_shards: Option<Vec<Value>> = None;
         if let (Some(merged_path), false) = (&scan.merged, scan.shards.is_empty()) {
             let merged = load_summary(merged_path, &mut problems)?;
             let mut merged_laws = 0i64;
@@ -450,6 +452,7 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                     }
                 }
             }
+            let mut shard_vals: Vec<Value> = Vec::with_capacity(scan.shards.len());
             if ok {
                 let mut shard_laws_max = 0i64;
                 let mut shard_laws_sum = 0i64;
@@ -460,6 +463,7 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                     shard_laws_sum += laws;
                     shard_laws_max = shard_laws_max.max(laws);
                     shard_refs += r.get("refs").and_then(|v| v.as_i64()).unwrap_or(0);
+                    shard_vals.push(r);
                 }
                 // ordin 의 병합 법령 수는 샤드 합계일 수도, 문맥 포함 최대값일 수도 있다.
                 // 둘 다 아니면 낡은 병합 요약으로 본다.
@@ -473,7 +477,12 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                         "{part}: 병합 요약({merged_laws}법령/{merged_refs}인용)과 조각 요약(합계 {shard_laws_sum}, 최대 {shard_laws_max}법령/{shard_refs}인용)이 다름"
                     ));
                 }
+            } else {
+                for (_, f) in &scan.shards {
+                    shard_vals.push(load_summary(f, &mut problems)?);
+                }
             }
+            loaded_shards = Some(shard_vals);
         }
 
         let files: Vec<PathBuf> = if !scan.shards.is_empty() {
@@ -482,8 +491,12 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
             vec![scan.merged.clone().expect("merged or shards")]
         };
         let mut rows = Vec::with_capacity(files.len());
-        for f in &files {
-            rows.push(load_summary(f, &mut problems)?);
+        if let Some(v) = loaded_shards {
+            rows = v;
+        } else {
+            for f in &files {
+                rows.push(load_summary(f, &mut problems)?);
+            }
         }
 
         let mut faults: BTreeMap<String, i64> = BTreeMap::new();
@@ -961,6 +974,21 @@ mod tests {
             run(&[dir.to_string_lossy().into_owned(), "--export".into(), "--foo".into()]),
             2
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 이슈 912: 병합·조각 요약 대조에서 읽은 조각 요약을 행 집계에서 다시 읽어 문제를 두 번 세지 않는다.
+    #[test]
+    fn merged_and_shard_problems_are_counted_once_912() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs_dup912_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::write(dir.join("ordin/summary.json"), r#"{"laws":0,"refs":0}"#).unwrap();
+        fs::write(dir.join("ordin/p00/summary.json"), "{}").unwrap();
+        let rep = report_detailed(&dir).unwrap();
+        let empty_hits = rep.problems.iter().filter(|p| p.contains("빈 요약({})")).count();
+        assert_eq!(empty_hits, 1, "같은 문제를 두 번 세면 안 된다: {:?}", rep.problems);
         let _ = fs::remove_dir_all(&dir);
     }
 

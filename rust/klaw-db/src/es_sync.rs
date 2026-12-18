@@ -253,6 +253,7 @@ fn parse_nonnegative_i64(value: &Value, what: &str) -> Result<i64> {
 
 /// `sync_state` 조회 결과를 해석한다. 행이 없는 것만 정상 초기 상태(0)이고,
 /// 행은 있는데 `last_seq` 가 null·비정수·음수이면 손상으로 보고 오류를 낸다 (#740).
+#[cfg(test)]
 fn parse_last_seq_value(val: Option<&Value>) -> Result<i64> {
     match val {
         None => Ok(0),
@@ -260,25 +261,87 @@ fn parse_last_seq_value(val: Option<&Value>) -> Result<i64> {
     }
 }
 
-pub fn get_last_seq(pg: &PgClient, consumer: &str) -> Result<i64> {
+/// `sync_state` 한 행의 워터마크와 마지막으로 기록한 색인 이름.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncState {
+    last_seq: i64,
+    index_name: String,
+}
+
+/// `sync_state` 행을 해석한다. 행이 없는 것만 정상 초기 상태(0·빈 이름)이고,
+/// 행은 있는데 `last_seq` 가 null·비정수·음수이거나 `index_name` 이 문자열이
+/// 아니면 손상으로 보고 오류를 낸다 (#740, #879). 스키마에서 `index_name` 은
+/// `text NOT NULL DEFAULT ''` 라 null 은 레거시 초기 상태가 아니라 손상이며,
+/// 빈 이름으로 접으면 어느 색인에 적용됐는지 모르는 워터마크를 대상 색인의
+/// 것으로 확정하게 된다. 칸 자체가 없는 옛 모양만 빈 이름으로 받는다.
+fn parse_sync_state_row(row: Option<&Value>) -> Result<SyncState> {
+    let Some(row) = row else {
+        return Ok(SyncState {
+            last_seq: 0,
+            index_name: String::new(),
+        });
+    };
+    let Some(obj) = row.as_object() else {
+        bail!("sync_state 행이 객체가 아닙니다: {row}");
+    };
+    let Some(last_seq_value) = obj.get("last_seq") else {
+        bail!("sync_state 행에 last_seq 칸이 없습니다: {row}");
+    };
+    let last_seq = parse_nonnegative_i64(last_seq_value, "sync_state.last_seq")?;
+    let index_name = match obj.get("index_name") {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => bail!("sync_state.index_name 이 문자열이 아닙니다: {other}"),
+    };
+    Ok(SyncState {
+        last_seq,
+        index_name,
+    })
+}
+
+fn get_sync_state(pg: &PgClient, consumer: &str) -> Result<SyncState> {
     check_consumer(consumer)?;
-    let val = pg.query_scalar(&format!(
-        "SELECT last_seq FROM public.sync_state WHERE consumer = {}",
+    let rows = pg.query_json(&format!(
+        "SELECT last_seq, index_name FROM public.sync_state WHERE consumer = {} LIMIT 1",
         sql_quote_str(consumer)
     ))?;
-    parse_last_seq_value(val.as_ref())
+    parse_sync_state_row(rows.first())
+}
+
+#[allow(dead_code)]
+pub fn get_last_seq(pg: &PgClient, consumer: &str) -> Result<i64> {
+    Ok(get_sync_state(pg, consumer)?.last_seq)
 }
 
 /// 워터마크 기록 SQL. `index_name` 은 이 기록의 `last_seq` 가 기존 값 이상일 때만
 /// 갱신한다. 늦게 끝난 옛 과정이 뒤처진 `last_seq` 로 새 색인 이름을 되돌리지
 /// 못하게 하기 위함이다 (#740).
+///
+/// 기존 `last_seq` 가 NULL 인 행에서 `GREATEST(NULL, 42)` 가 NULL 이 되어 값이
+/// 남지 않던 문제를 막도록 `COALESCE` 로 비교한다 (#879).
 fn set_sync_state_sql(consumer: &str, last_seq: i64, index_name: &str) -> String {
+    set_sync_state_sql_inner(consumer, last_seq, index_name, false)
+}
+
+/// 일반 배치 기록은 기존 색인과 같거나 비어 있을 때만 갱신한다. 별칭 전환
+/// 전에 시작해 옛 색인을 대상으로 늦게 끝난 동기화가 새 색인으로 확정된
+/// 워터마크를 옛 색인으로 되돌리고, 새 색인에 없는 이벤트를 처리 완료로
+/// 기록하는 것을 막기 위함이다. 옛 별칭 이름을 구체 색인으로 고정하는
+/// 경로만 `allow_index_change` 로 예외를 허용한다.
+fn set_sync_state_sql_inner(
+    consumer: &str,
+    last_seq: i64,
+    index_name: &str,
+    allow_index_change: bool,
+) -> String {
     format!(
         "INSERT INTO public.sync_state (consumer, last_seq, index_name, updated_at) VALUES ({}, {last_seq}, {}, now()) \
-         ON CONFLICT (consumer) DO UPDATE SET last_seq = GREATEST(public.sync_state.last_seq, EXCLUDED.last_seq), \
-         index_name = CASE WHEN EXCLUDED.index_name <> '' AND EXCLUDED.last_seq >= public.sync_state.last_seq \
+         ON CONFLICT (consumer) DO UPDATE SET last_seq = GREATEST(COALESCE(public.sync_state.last_seq, 0), EXCLUDED.last_seq), \
+         index_name = CASE WHEN EXCLUDED.index_name <> '' AND EXCLUDED.last_seq >= COALESCE(public.sync_state.last_seq, 0) \
          THEN EXCLUDED.index_name ELSE public.sync_state.index_name END, \
-         updated_at = now();",
+         updated_at = now() \
+         WHERE {allow_index_change} OR public.sync_state.index_name = '' \
+         OR public.sync_state.index_name = EXCLUDED.index_name;",
         sql_quote_str(consumer),
         sql_quote_str(index_name)
     )
@@ -302,10 +365,158 @@ pub fn set_sync_state(
     pg.execute_script(&set_sync_state_sql(consumer, last_seq, index_name))
 }
 
+/// 옛 별칭 이름을 같은 단일 대상 색인으로 고정할 때만 쓰는 기록 경로.
+fn set_sync_state_allow_index_change(
+    pg: &PgClient,
+    consumer: &str,
+    last_seq: i64,
+    index_name: &str,
+) -> Result<()> {
+    check_consumer(consumer)?;
+    if last_seq < 0 {
+        bail!("last_seq 가 음수입니다: {last_seq}");
+    }
+    check_index_name("index_name", index_name)?;
+    pg.execute_script(&set_sync_state_sql_inner(
+        consumer,
+        last_seq,
+        index_name,
+        true,
+    ))
+}
+
+/// 전체 재색인 별칭 전환 직후나 보조 consumer 초기화처럼 대상 색인과 기준 워터마크를
+/// 권위 있게 확정해야 할 때 쓰는 SQL. `es-sync prune` 으로 `es_outbox` 가 비워진 뒤
+/// 재색인하거나 기존 보조 행이 남아 있어도 새 색인 이름과 워터마크가 정확히 기록된다 (#879).
+fn overwrite_sync_state_sql(consumer: &str, last_seq: i64, index_name: &str) -> String {
+    format!(
+        "INSERT INTO public.sync_state (consumer, last_seq, index_name, updated_at) VALUES ({}, {last_seq}, {}, now()) \
+         ON CONFLICT (consumer) DO UPDATE SET last_seq = EXCLUDED.last_seq, \
+         index_name = EXCLUDED.index_name, \
+         updated_at = now();",
+        sql_quote_str(consumer),
+        sql_quote_str(index_name)
+    )
+}
+
+fn overwrite_sync_state(
+    pg: &PgClient,
+    consumer: &str,
+    last_seq: i64,
+    index_name: &str,
+) -> Result<()> {
+    check_consumer(consumer)?;
+    if last_seq < 0 {
+        bail!("last_seq 가 음수입니다: {last_seq}");
+    }
+    if !index_name.is_empty() {
+        check_index_name("index_name", index_name)?;
+    }
+    pg.execute_script(&overwrite_sync_state_sql(consumer, last_seq, index_name))
+}
+
+/// 동기화 대상이 별칭이면 실제 단일 대상 색인으로 풀어낸다 (#879).
+/// `reindex --new-index articles_v1 --alias articles` 뒤 `sync --target articles` 가
+/// 워터마크 색인(`articles_v1`)과 어긋나 실패하거나, 별칭 이름을 워터마크에 적어
+/// 재색인 없는 별칭 전환을 놓치는 문제를 함께 막는다.
+fn resolve_sync_target_index(es: &EsClient, target_index: &str) -> Result<String> {
+    let alias_targets = es.get_alias_targets(target_index)?;
+    match alias_targets.as_slice() {
+        [] => Ok(target_index.to_string()),
+        [only] => Ok(only.clone()),
+        many => bail!(
+            "대상 별칭 ({target_index}) 이 여러 색인({many:?})을 가리켜 동기화 대상을 하나로 특정할 수 없습니다"
+        ),
+    }
+}
+
+/// 재색인 따라잡기용 보조 consumer 행을 정리한다.
+fn delete_sync_state(pg: &PgClient, consumer: &str) -> Result<()> {
+    check_consumer(consumer)?;
+    pg.execute_script(&format!(
+        "DELETE FROM public.sync_state WHERE consumer = {};",
+        sql_quote_str(consumer)
+    ))
+}
+
+/// 비정상 종료로 남은 같은 consumer 의 옛 재색인 보조 행을 정리한다.
+/// 남으면 `klaw_outbox_prune` 의 `min(last_seq)` 상한에 걸려 outbox 정리가
+/// 오류 없이 영구 정지한다. 이번 재색인의 보조 행(`keep`)은 건드리지 않고,
+/// 동시 재색인의 살아 있는 행을 지우지 않도록 1시간 넘게 갱신되지 않은
+/// 행만 지운다(적재 루프가 페이지마다 보조 행을 갱신해 임대를 연장한다).
+/// LIKE 패턴 대신 접두사 동등 비교를 써 consumer 이름의 `%`·`_` 를 이스케이프할
+/// 필요가 없게 한다.
+fn delete_stale_reindex_consumers(pg: &PgClient, consumer: &str, keep: &str) -> Result<()> {
+    check_consumer(consumer)?;
+    let prefix = format!("{consumer}#reindex:");
+    pg.execute_script(&format!(
+        "DELETE FROM public.sync_state WHERE consumer <> {} AND left(consumer, {}) = {} \
+         AND updated_at < now() - interval '1 hour';",
+        sql_quote_str(keep),
+        prefix.chars().count(),
+        sql_quote_str(&prefix)
+    ))
+}
+
+/// 별칭 전환 뒤 본 consumer 워터마크를 새 색인으로 확정한다.
+///
+/// 병행 동기화가 옛 색인에서 본 consumer 를 따라잡기 지점보다 전진시켰어도
+/// 확정값은 따라잡기 지점이다. 새 색인에는 그 사이 이벤트가 적용되지 않았으므로
+/// 다음 동기화가 그 구간을 새 색인에 다시 적용해야 하고, 확정 전까지 보조
+/// consumer 행이 남아 prune 상한을 따라잡기 지점 이하로 묶어 그 이벤트가
+/// 지워지지 않는다. 이미 같은 새 색인으로 더 전진한 확정값이 있으면 되돌리지
+/// 않는다.
+fn confirm_reindex_watermark(
+    pg: &PgClient,
+    consumer: &str,
+    catchup_last_seq: i64,
+    new_index: &str,
+    allowed_prior_indexes: &[String],
+) -> Result<()> {
+    let current = get_sync_state(pg, consumer)?;
+    if current.index_name == new_index && current.last_seq >= catchup_last_seq {
+        return Ok(());
+    }
+    // 읽고-쓰는 사이 다른 재색인이 다른 색인으로 확정했으면 그 확정을
+    // 되돌리지 않도록, 기존 색인이 시작 시점 값·초기 별칭 대상·새 색인·빈
+    // 이름 중 하나일 때만 원자적으로 갱신하고 실제 적용을 RETURNING 으로
+    // 확인한다.
+    let mut allowed: Vec<String> = allowed_prior_indexes.to_vec();
+    for name in [new_index, ""] {
+        if !allowed.iter().any(|a| a == name) {
+            allowed.push(name.to_string());
+        }
+    }
+    let allowed_sql = allowed
+        .iter()
+        .map(|name| sql_quote_str(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let applied = pg.execute_returning(&format!(
+        "INSERT INTO public.sync_state (consumer, last_seq, index_name, updated_at) VALUES ({}, {catchup_last_seq}, {}, now()) \
+         ON CONFLICT (consumer) DO UPDATE SET last_seq = EXCLUDED.last_seq, \
+         index_name = EXCLUDED.index_name, updated_at = now() \
+         WHERE public.sync_state.index_name IN ({allowed_sql}) \
+         RETURNING last_seq;",
+        sql_quote_str(consumer),
+        sql_quote_str(new_index)
+    ))?;
+    if applied.trim().is_empty() {
+        bail!(
+            "본 consumer 워터마크가 다른 색인으로 이미 확정돼 있어 낡은 재색인 확정을 거부합니다"
+        );
+    }
+    Ok(())
+}
+
 /// 정리 결과를 해석한다. 삭제 건수가 null·비정수·음수이면 0 으로 보고하지 않고
 /// 오류를 내며, `kept_from_seq` 는 넘침을 검사한다. `i64::MAX` 다음 값은
 /// 표현할 수 없으므로 포화시켜 거짓 값을 보고하지 않는다 (#740).
-fn parse_prune_counts(deleted: Option<&Value>, up_to: Option<&Value>) -> Result<(i64, i64)> {
+fn parse_prune_counts(
+    deleted: Option<&Value>,
+    up_to: Option<&Value>,
+    keep_seq: Option<i64>,
+) -> Result<(i64, i64)> {
     let Some(deleted) = deleted else {
         bail!("klaw_outbox_prune 결과가 없습니다");
     };
@@ -314,6 +525,8 @@ fn parse_prune_counts(deleted: Option<&Value>, up_to: Option<&Value>) -> Result<
         bail!("sync_state 최소 last_seq 조회 결과가 없습니다");
     };
     let up_to = parse_nonnegative_i64(up_to, "sync_state 최소 last_seq")?;
+    // keep_seq 가 min(last_seq) 보다 크면 실제 삭제 상한은 min 쪽이다.
+    let up_to = keep_seq.map_or(up_to, |keep| up_to.min(keep));
     let kept_from_seq = up_to
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("kept_from_seq 가 i64 범위를 넘습니다: last_seq={up_to}"))?;
@@ -331,12 +544,18 @@ pub fn prune_outbox(pg: &PgClient, keep_seq: Option<i64>) -> Result<Value> {
         Some(v) => v.to_string(),
         None => "NULL::bigint".to_string(),
     };
+    // 재색인을 다시 돌리지 않아도 비정상 종료로 남은 낡은 보조 행이 prune 을
+    // 영구히 막지 않게, 1시간 넘게 갱신되지 않은 보조 행을 먼저 회수한다.
+    pg.execute_script(
+        "DELETE FROM public.sync_state WHERE consumer LIKE '%#reindex:%' \
+         AND updated_at < now() - interval '1 hour';",
+    )?;
     let deleted = pg.query_scalar(&format!(
         "SELECT public.klaw_outbox_prune({keep}) AS deleted"
     ))?;
     let last_seq =
         pg.query_scalar("SELECT COALESCE(min(last_seq), 0) AS up_to FROM public.sync_state")?;
-    let (deleted, kept_from_seq) = parse_prune_counts(deleted.as_ref(), last_seq.as_ref())?;
+    let (deleted, kept_from_seq) = parse_prune_counts(deleted.as_ref(), last_seq.as_ref(), keep_seq)?;
     Ok(json!({"deleted": deleted, "kept_from_seq": kept_from_seq}))
 }
 
@@ -452,7 +671,29 @@ fn sync_outbox_inner_unlocked(
     if batch_size == 0 {
         bail!("batch_size는 1 이상이어야 함");
     }
-    let mut last_seq = get_last_seq(pg, consumer)?;
+    let state = get_sync_state(pg, consumer)?;
+    let resolved_target = resolve_sync_target_index(es, target_index)?;
+    // 워터마크가 다른 색인을 기준으로 기록돼 있으면, 이 색인은 그 뒤 변경을 받지
+    // 못한 채 events: 0 으로 성공 보고하게 된다. 별칭이면 실제 대상 색인으로 풀어
+    // 비교하고, 기존 행이 옛 별칭 이름을 담고 있던 경우에는 같은 단일 색인을 가리킬
+    // 때만 구체 색인 이름으로 고정한다 (#879).
+    if !state.index_name.is_empty() && state.index_name != resolved_target {
+        let legacy_alias_matches = check_index_name("sync_state.index_name", &state.index_name)
+            .is_ok()
+            && es
+                .get_alias_targets(&state.index_name)
+                .map(|ts| ts.as_slice() == [resolved_target.as_str()])
+                .unwrap_or(false);
+        if !legacy_alias_matches {
+            bail!(
+                "동기화 워터마크({consumer})가 가리키는 색인({})과 대상 색인({resolved_target})이 다릅니다. 새 색인을 만들었다면 먼저 해당 색인을 동기화하거나 재색인하세요",
+                state.index_name
+            );
+        }
+        set_sync_state_allow_index_change(pg, consumer, state.last_seq, &resolved_target)?;
+    }
+    let target_index = resolved_target.as_str();
+    let mut last_seq = state.last_seq;
     let mut events_processed = 0usize;
     let mut docs_upserted = 0usize;
     let mut docs_deleted = 0usize;
@@ -486,7 +727,12 @@ fn sync_outbox_inner_unlocked(
             })
             .collect();
 
-        if !coalesced.is_empty() && dirty_since_refresh {
+        // 다른 프로세스가 이 색인에 넣었지만 아직 refresh 하지 않은 문서는
+        // _delete_by_query 가 보지 못해 유령으로 남을 수 있으므로, 배치마다
+        // 삭제 전에 refresh 해 최신 문서를 조회 대상에 넣는다 (#879). 기본
+        // 배치 크기는 200 이고 `--batch-size` 로 조절할 수 있어, refresh 를
+        // 건너뛰어 얻는 처리량보다 삭제 가시성을 우선한다.
+        if !coalesced.is_empty() {
             es.refresh(target_index)?;
             dirty_since_refresh = false;
         }
@@ -494,12 +740,16 @@ fn sync_outbox_inner_unlocked(
         for ev in coalesced {
             match ev.op {
                 OutboxOp::Delete => {
+                    // _delete_by_query 는 refresh 를 하지 않는다. 삭제만 있는
+                    // 동기화도 최종 refresh 를 거쳐야 검색에서 사라진다 (#879).
                     let deleted = es.delete_by_mst(target_index, &ev.mst)?;
+                    dirty_since_refresh = true;
                     docs_deleted += deleted;
                     add_doc_delta(&mut net_docs_delta, 0, deleted)?;
                 }
                 OutboxOp::Upsert => {
                     let replaced = es.delete_by_mst(target_index, &ev.mst)?;
+                    dirty_since_refresh = true;
                     add_doc_delta(&mut net_docs_delta, 0, replaced)?;
                     let art_rows = pg.query_json(&articles_by_mst_sql(&ev.mst))?;
                     let mut docs = Vec::with_capacity(art_rows.len());
@@ -508,22 +758,24 @@ fn sync_outbox_inner_unlocked(
                     }
                     for chunk in docs.chunks(bulk_chunk.max(1)) {
                         let n = es.bulk_upsert(target_index, chunk)?;
-                        if n > 0 {
-                            dirty_since_refresh = true;
-                        }
+                        // 문서가 0건인 upsert 도 선삭제를 했으므로 refresh 가 필요하다.
+                        dirty_since_refresh = true;
                         docs_upserted += n;
                         add_doc_delta(&mut net_docs_delta, n, 0)?;
                     }
                 }
             }
-            set_sync_state(pg, consumer, ev.seq, target_index)?;
         }
         last_seq = batch_max_seq;
         events_processed += batch_events;
+        // refresh 가 끝난 뒤에야 워터마크를 전진시킨다. 최종 refresh 가 실패한
+        // 실행을 재실행하면 남은 이벤트가 없더라도 워터마크가 아직 이 배치에
+        // 머물러 있어 다시 처리·refresh 한다 (#879).
+        if dirty_since_refresh {
+            es.refresh(target_index)?;
+            dirty_since_refresh = false;
+        }
         set_sync_state(pg, consumer, last_seq, target_index)?;
-    }
-    if dirty_since_refresh && events_processed > 0 {
-        es.refresh(target_index)?;
     }
     Ok(SyncOutcome {
         report: json!({
@@ -625,77 +877,184 @@ pub fn full_reindex(
     }
     let _lock = acquire_consumer_lock(consumer)?;
     let active_targets = es.get_alias_targets(alias)?;
+    let catchup_consumer = format!("{consumer}#reindex:{new_index}");
     if active_targets.iter().any(|idx| idx == new_index) {
-        bail!("--new-index ({new_index}) 가 활성 별칭 ({alias}) 대상이므로 선삭제할 수 없습니다");
+        // 별칭은 전환됐지만 본 consumer 확정에 실패해 보조 행이 남은 경우,
+        // 같은 재색인 재실행이 그 행으로 확정을 마치고 정리한다. 보조 행이
+        // 없으면 활성 색인 선삭제 보호를 그대로 적용한다.
+        let aux = get_sync_state(pg, &catchup_consumer)?;
+        if aux.index_name != new_index {
+            bail!(
+                "--new-index ({new_index}) 가 활성 별칭 ({alias}) 대상이므로 선삭제할 수 없습니다"
+            );
+        }
+        let current = get_sync_state(pg, consumer)?;
+        if current.index_name != new_index || current.last_seq < aux.last_seq {
+            overwrite_sync_state(pg, consumer, aux.last_seq, new_index)?;
+        }
+        delete_sync_state(pg, &catchup_consumer)?;
+        return Ok(json!({
+            "new_index": new_index,
+            "alias": alias,
+            "recovered": true,
+            "last_seq": aux.last_seq,
+        }));
+    }
+    let initial_alias_targets = active_targets.clone();
+    // `es-sync prune` 으로 outbox 가 비워진 뒤에도 기존 consumer 가 이미 도달한 워터마크보다
+    // 낮은 값(0)으로 되돌아가지 않게 쓰기 잠금 획득 전에 기존 상태를 먼저 읽는다 (#879).
+    let prior_state = get_sync_state(pg, consumer)?;
+    let mut confirm_allowed = initial_alias_targets.clone();
+    if !prior_state.index_name.is_empty() {
+        confirm_allowed.push(prior_state.index_name.clone());
     }
     let start_seq_value = pg.query_scalar(start_seq_sql())?;
-    let start_seq = parse_start_seq_value(start_seq_value.as_ref())?;
-    // 재실행 시 잔류 문서가 남지 않도록 기존 대상 색인을 비우고 새로 만든다 (#536).
-    if es.index_exists(new_index)? {
-        es.delete_index(new_index)?;
-    }
-    es.create_index(new_index, user_dictionary, "-1")?;
-    let mut cur_mst = String::new();
-    let mut cur_part = String::new();
-    let mut cur_jo = -1i64;
-    let mut cur_jo_br = -1i64;
-    let mut cur_ord = -1i64;
-    let mut total_docs = 0usize;
+    let start_seq = parse_start_seq_value(start_seq_value.as_ref())?.max(prior_state.last_seq);
+    // 본문 적재 중에 다른 과정이 `es-sync prune` 을 돌려도 `start_seq` 이후 이벤트가
+    // 지워지지 않도록 보조 consumer 를 재색인 시작 시점에 곧바로 등록한다 (#879).
+    // 이전 재색인이 비정상 종료해 남은 보조 행이 prune 을 영구히 막지 않게
+    // 이번 보조 행을 등록하기 전에 정리한다.
+    delete_stale_reindex_consumers(pg, consumer, &catchup_consumer)?;
+    overwrite_sync_state(pg, &catchup_consumer, start_seq, new_index)?;
+    // 별칭은 전환됐는데 본 consumer 확정에 실패하면 보조 행을 지우지 않는다.
+    // 보조 행이 prune 상한을 따라잡기 지점에 묶어 두어야 재실행 때 필요한
+    // 이벤트가 남아 있다.
+    let mut keep_catchup = false;
+    let result = (|| -> Result<Value> {
+        // 재실행 시 잔류 문서가 남지 않도록 기존 대상 색인을 비우고 새로 만든다 (#536).
+        if es.index_exists(new_index)? {
+            es.delete_index(new_index)?;
+        }
+        es.create_index(new_index, user_dictionary, "-1")?;
+        let mut cur_mst = String::new();
+        let mut cur_part = String::new();
+        let mut cur_jo = -1i64;
+        let mut cur_jo_br = -1i64;
+        let mut cur_ord = -1i64;
+        let mut total_docs = 0usize;
 
-    loop {
-        let rows = pg.query_json(&all_articles_page_sql(
-            &cur_mst, &cur_part, cur_jo, cur_jo_br, cur_ord, page_size,
-        ))?;
-        if rows.is_empty() {
-            break;
+        loop {
+            let rows = pg.query_json(&all_articles_page_sql(
+                &cur_mst, &cur_part, cur_jo, cur_jo_br, cur_ord, page_size,
+            ))?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut docs = Vec::with_capacity(rows.len());
+            for r in &rows {
+                docs.push(article_row_to_es_doc(r, start_seq)?);
+            }
+            total_docs += es.bulk_upsert(new_index, &docs)?;
+            // 보조 행 임대를 연장해 동시 재색인의 낡은 행 정리에 지워지지 않게 한다.
+            set_sync_state(pg, &catchup_consumer, start_seq, new_index)?;
+            let last = rows.last().unwrap();
+            cur_mst = last
+                .get("mst")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            cur_part = last
+                .get("part")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            cur_jo = last.get("jo").and_then(Value::as_i64).unwrap_or(0);
+            cur_jo_br = last.get("jo_br").and_then(Value::as_i64).unwrap_or(0);
+            cur_ord = last.get("ord").and_then(Value::as_i64).unwrap_or(0);
+            if rows.len() < page_size {
+                break;
+            }
         }
-        let mut docs = Vec::with_capacity(rows.len());
-        for r in &rows {
-            docs.push(article_row_to_es_doc(r, start_seq)?);
+        // refresh_interval=-1 상태에서 벌크 색인한 문서가 sync_outbox의 _delete_by_query에 보이도록 선행 refresh (#536)
+        es.refresh(new_index)?;
+        // 따라잡기는 별도 consumer 로 진행하고, 별칭 전환이 확인된 뒤에만 본 consumer 의
+        // 워터마크를 새 색인으로 옮긴다. 중간에 실패하면 본 consumer 는 옛 색인과 그
+        // 워터마크를 그대로 유지해, 옛 색인 동기화가 따라잡기 이벤트를 건너뛰지 않는다 (#879).
+        let catchup_outcome = sync_outbox_inner(pg, es, new_index, &catchup_consumer, 200, 500)?;
+        let catchup_last_seq = catchup_outcome.last_seq;
+        let catchup = catchup_outcome.report;
+        // 별칭을 전환하기 전에 실제 문서 수를 대조한다. 어긋나면 전환도,
+        // refresh 간격 복원도 하지 않은 채 오류를 내 재실행할 수 있게 둔다 (#740).
+        es.refresh(new_index)?;
+        let es_count = es.count(new_index)?;
+        check_reindex_count(total_docs, catchup_outcome.net_docs_delta, es_count)?;
+        es.set_refresh_interval(new_index, "30s")?;
+        es.refresh(new_index)?;
+        // 재색인 도중 다른 과정이 별칭을 바꿨으면 그 색인을 옛 색인으로 오인해
+        // 제거·삭제하지 않도록 전환 직전에 확인한다 (#879).
+        let current_targets = es.get_alias_targets(alias)?;
+        if current_targets != initial_alias_targets {
+            bail!(
+                "별칭 ({alias}) 대상이 재색인 중에 바뀌었습니다: 시작={initial_alias_targets:?}, 현재={current_targets:?}. 동시 재색인을 확인하세요"
+            );
         }
-        total_docs += es.bulk_upsert(new_index, &docs)?;
-        let last = rows.last().unwrap();
-        cur_mst = last
-            .get("mst")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        cur_part = last
-            .get("part")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        cur_jo = last.get("jo").and_then(Value::as_i64).unwrap_or(0);
-        cur_jo_br = last.get("jo_br").and_then(Value::as_i64).unwrap_or(0);
-        cur_ord = last.get("ord").and_then(Value::as_i64).unwrap_or(0);
-        if rows.len() < page_size {
-            break;
+        let switch_result = es.switch_alias(alias, new_index, drop_old);
+        match switch_result {
+            Ok(switched) => {
+                // 별칭 전환이 완료됐으므로 새 색인과 그 최종 워터마크로 확정한다.
+                if let Err(e) =
+                    confirm_reindex_watermark(pg, consumer, catchup_last_seq, new_index, &confirm_allowed)
+                {
+                    keep_catchup = true;
+                    return Err(anyhow::anyhow!(
+                        "별칭 ({alias}) 은 새 색인 ({new_index}) 으로 전환됐지만 본 consumer 워터마크 확정에 실패했습니다. 보조 consumer 행을 남겨 두었으니 재색인을 다시 실행하세요: {e}"
+                    ));
+                }
+                Ok(json!({
+                    "new_index": new_index,
+                    "alias": alias,
+                    "reindexed_docs": total_docs,
+                    "catchup": catchup,
+                    "es_count": es_count,
+                    "switched": switched,
+                }))
+            }
+            Err(e) => {
+                // 별칭 전환은 됐는데 옛 색인 삭제만 실패한 경우에는 본 consumer 를
+                // 새 색인으로 옮겨야 다음 동기화가 낡은 옛 색인을 갱신하지 않는다.
+                // 전환 여부를 확인하지 못하면 보조 행을 남겨 prune 이 필요한
+                // 이벤트를 지우지 않게 한다.
+                match es.get_alias_targets(alias) {
+                    Ok(targets) if targets.iter().any(|t| t == new_index) => {
+                        if let Err(confirm_err) =
+                            confirm_reindex_watermark(pg, consumer, catchup_last_seq, new_index, &confirm_allowed)
+                        {
+                            keep_catchup = true;
+                            return Err(anyhow::anyhow!(
+                                "별칭 ({alias}) 전환 뒤 오류가 났고 본 consumer 워터마크 확정도 실패했습니다. 보조 consumer 행을 남겨 두었으니 재색인을 다시 실행하세요: 전환 오류: {e}; 확정 오류: {confirm_err}"
+                            ));
+                        }
+                        Err(e)
+                    }
+                    Ok(_) => Err(e),
+                    Err(alias_err) => {
+                        keep_catchup = true;
+                        Err(anyhow::anyhow!(
+                            "별칭 ({alias}) 전환 오류 뒤 전환 여부를 확인하지 못했습니다. 보조 consumer 행을 남겨 두었으니 재색인을 다시 실행하세요: 전환 오류: {e}; 조회 오류: {alias_err}"
+                        ))
+                    }
+                }
+            }
         }
+    })();
+    // 보조 consumer 행은 확정 실패로 남기기로 한 경우를 빼고 성공·실패와
+    // 무관하게 남기지 않는다. 남으면 prune 의 min(last_seq) 계산에 끼어들어
+    // 정리 지점을 막을 수 있으므로 정리 실패도 오류로 드러낸다. 정리하지
+    // 못한 행은 다음 재색인 시작 때 옛 보조 행으로 정리된다.
+    if keep_catchup {
+        return result;
     }
-    // refresh_interval=-1 상태에서 벌크 색인한 문서가 sync_outbox의 _delete_by_query에 보이도록 선행 refresh (#536)
-    es.refresh(new_index)?;
-    set_sync_state(pg, consumer, start_seq, new_index)?;
-    let catchup_outcome = sync_outbox_inner_unlocked(pg, es, new_index, consumer, 200, 500)?;
-    let catchup = catchup_outcome.report;
-    // 별칭을 전환하기 전에 실제 문서 수를 대조한다. 어긋나면 전환도,
-    // refresh 간격 복원도 하지 않은 채 오류를 내 재실행할 수 있게 둔다 (#740).
-    es.refresh(new_index)?;
-    let es_count = es.count(new_index)?;
-    check_reindex_count(total_docs, catchup_outcome.net_docs_delta, es_count)?;
-    // 따라잡기 이벤트가 없어도 최종 워터마크와 같은 값으로 새 색인 이름을 확정한다.
-    // 시작 워터마크 기록만으로는 기존 워터마크가 더 클 때 index_name 이 옛 색인에 남는다.
-    set_sync_state(pg, consumer, catchup_outcome.last_seq, new_index)?;
-    es.set_refresh_interval(new_index, "30s")?;
-    es.refresh(new_index)?;
-    let switched = es.switch_alias(alias, new_index, drop_old)?;
-    Ok(json!({
-        "new_index": new_index,
-        "alias": alias,
-        "reindexed_docs": total_docs,
-        "catchup": catchup,
-        "es_count": es_count,
-        "switched": switched,
-    }))
+    let cleanup = delete_sync_state(pg, &catchup_consumer);
+    match (result, cleanup) {
+        (Ok(val), Ok(())) => Ok(val),
+        (Ok(_), Err(cleanup_err)) => Err(anyhow::anyhow!(
+            "재색인은 끝났지만 보조 consumer 행 정리에 실패했습니다. 다음 재색인 시작 때 정리됩니다: {cleanup_err}"
+        )),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(cleanup_err)) => Err(anyhow::anyhow!(
+            "{e}; 보조 consumer 행 정리도 실패했습니다. 다음 재색인 시작 때 정리됩니다: {cleanup_err}"
+        )),
+    }
 }
 
 struct GlobalArgs {
@@ -962,6 +1321,9 @@ mod tests {
         fail_delete_index: Option<String>,
         // _delete_by_query 가 version_conflicts 를 돌려주는 mst (충돌 문서는 지워지지 않는다)
         conflict_mst: Option<String>,
+        refresh_calls: usize,
+        refresh_attempts: usize,
+        fail_refresh_on_attempt: Option<usize>,
     }
 
     fn spawn_mock_es(
@@ -1074,12 +1436,18 @@ mod tests {
                     }
                     ("POST", p) if p.ends_with("/_refresh") => {
                         let idx = p.trim_start_matches('/').trim_end_matches("/_refresh");
-                        if let Some((searchable, pending)) = st.indices.get_mut(idx) {
-                            for (k, v) in std::mem::take(pending) {
-                                searchable.insert(k, v);
+                        st.refresh_attempts += 1;
+                        if st.fail_refresh_on_attempt == Some(st.refresh_attempts) {
+                            (500, "{\"error\":\"refresh_failed\"}".into())
+                        } else {
+                            st.refresh_calls += 1;
+                            if let Some((searchable, pending)) = st.indices.get_mut(idx) {
+                                for (k, v) in std::mem::take(pending) {
+                                    searchable.insert(k, v);
+                                }
                             }
+                            (200, "{\"_shards\":{\"failed\":0}}".into())
                         }
-                        (200, "{\"_shards\":{\"failed\":0}}".into())
                     }
                     ("POST", p) if p.ends_with("/_delete_by_query") => {
                         let idx = p
@@ -1162,7 +1530,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsf = pathlib.Path({:?})\nif 'INSERT INTO public.sync_state' in sql:\n    m = re.search(r\"VALUES \\([^,]+, (\\d+),\", sql)\n    if m: sf.write_text(m.group(1))\n    sys.exit(0)\nif 'SELECT last_seq FROM public.sync_state' in sql:\n    print(json.dumps([{{'last_seq': int(sf.read_text())}}]))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+).*LIMIT (\\d+)', sql)\n    gt, lim = int(m.group(1)), int(m.group(2))\n    evs = [\n        {{'seq': 11, 'mst': 'M1', 'op': 'upsert'}},\n        {{'seq': 12, 'mst': 'M1', 'op': 'delete'}},\n        {{'seq': 13, 'mst': 'M2', 'op': 'upsert'}},\n    ]\n    print(json.dumps([e for e in evs if e['seq'] > gt][:lim]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M1'\" in sql:\n    print(json.dumps([{{'mst':'M1','law_id':'L1','kind':'law','level':'법률','law_name':'시험법1','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문1'}}]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M2'\" in sql:\n    print(json.dumps([{{'mst':'M2','law_id':'L2','kind':'law','level':'법률','law_name':'시험법2','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문2'}}]))\n    sys.exit(0)\nprint('[]')\n",
+                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsf = pathlib.Path({:?})\nif 'INSERT INTO public.sync_state' in sql:\n    m = re.search(r\"VALUES \\([^,]+, (\\d+),\", sql)\n    if m: sf.write_text(m.group(1))\n    sys.exit(0)\nif 'FROM public.sync_state WHERE consumer' in sql:\n    print('[]' if '#reindex:' in sql else json.dumps([{{'last_seq': int(sf.read_text()), 'index_name': 'articles_v1'}}]))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+).*LIMIT (\\d+)', sql)\n    gt, lim = int(m.group(1)), int(m.group(2))\n    evs = [\n        {{'seq': 11, 'mst': 'M1', 'op': 'upsert'}},\n        {{'seq': 12, 'mst': 'M1', 'op': 'delete'}},\n        {{'seq': 13, 'mst': 'M2', 'op': 'upsert'}},\n    ]\n    print(json.dumps([e for e in evs if e['seq'] > gt][:lim]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M1'\" in sql:\n    print(json.dumps([{{'mst':'M1','law_id':'L1','kind':'law','level':'법률','law_name':'시험법1','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문1'}}]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M2'\" in sql:\n    print(json.dumps([{{'mst':'M2','law_id':'L2','kind':'law','level':'법률','law_name':'시험법2','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문2'}}]))\n    sys.exit(0)\nprint('[]')\n",
                 state_file.to_string_lossy()
             ),
         )
@@ -1304,7 +1672,9 @@ mod tests {
         set_sync_state(&pg, "es-articles", 42, "articles_v1").unwrap();
         let captured = fs::read_to_string(&sql_log).unwrap();
         assert!(
-            captured.contains("last_seq = GREATEST(public.sync_state.last_seq, EXCLUDED.last_seq)"),
+            captured.contains(
+                "last_seq = GREATEST(COALESCE(public.sync_state.last_seq, 0), EXCLUDED.last_seq)"
+            ),
             "동기화 워터마크가 단조 증가를 지키지 않음: {captured}"
         );
 
@@ -1336,6 +1706,46 @@ mod tests {
             ]);
             assert_eq!(rc, 2, "es-sync prune --keep-seq {bad} 손상값은 거부해야 함");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_reindex_consumers_are_cleaned_and_confirm_does_not_regress_884() {
+        let dir = std::env::temp_dir().join(format!("klaw_es_sync_884_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (sql_log, script) = spawn_sql_recorder(
+            &dir,
+            &[(
+                "FROM public.sync_state WHERE consumer",
+                "[{\"last_seq\": 99, \"index_name\": \"articles_v2\"}]",
+            )],
+        );
+        let pg = PgClient::new("", &script.to_string_lossy());
+
+        // 비정상 종료로 남은 옛 보조 행은 접두사 동등 비교로 지우고 이번 행은 남긴다.
+        delete_stale_reindex_consumers(
+            &pg,
+            "es-articles",
+            "es-articles#reindex:articles_v2",
+        )
+        .unwrap();
+        let captured = fs::read_to_string(&sql_log).unwrap();
+        assert!(
+            captured.contains(
+                "DELETE FROM public.sync_state WHERE consumer <> 'es-articles#reindex:articles_v2' AND left(consumer, 20) = 'es-articles#reindex:' AND updated_at < now() - interval '1 hour'"
+            ),
+            "옛 보조 행 정리 SQL 이 다름: {captured}"
+        );
+
+        // 이미 같은 새 색인으로 더 전진한 확정값은 따라잡기 지점으로 되돌리지 않는다.
+        fs::remove_file(&sql_log).ok();
+        confirm_reindex_watermark(&pg, "es-articles", 10, "articles_v2", &["articles_v1".to_string()]).unwrap();
+        let captured = fs::read_to_string(&sql_log).unwrap();
+        assert!(
+            !captured.contains("INSERT INTO public.sync_state"),
+            "확정값을 되돌리는 기록이 나감: {captured}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1496,12 +1906,66 @@ mod tests {
     #[test]
     fn set_sync_state_sql_index_name_guard_740() {
         let sql = set_sync_state_sql("es-articles", 42, "articles_v2");
-        assert!(sql.contains("last_seq = GREATEST(public.sync_state.last_seq, EXCLUDED.last_seq)"));
         assert!(
-            sql.contains("EXCLUDED.last_seq >= public.sync_state.last_seq"),
+            sql.contains(
+                "last_seq = GREATEST(COALESCE(public.sync_state.last_seq, 0), EXCLUDED.last_seq)"
+            ),
+            "NULL last_seq 행에서 값이 남지 않게 COALESCE 가 필요함: {sql}"
+        );
+        assert!(
+            sql.contains("EXCLUDED.last_seq >= COALESCE(public.sync_state.last_seq, 0)"),
             "index_name 갱신에 last_seq 전진·동일 조건이 없음: {sql}"
         );
         assert!(sql.contains("ELSE public.sync_state.index_name END"));
+        // 일반 기록은 기존 색인과 다르면 갱신 자체를 하지 않는다(지연된 옛 동기화).
+        assert!(
+            sql.contains(
+                "WHERE false OR public.sync_state.index_name = '' OR public.sync_state.index_name = EXCLUDED.index_name"
+            ),
+            "색인 불일치 기록 가드가 없음: {sql}"
+        );
+        let pin_sql = set_sync_state_sql_inner("es-articles", 42, "articles_v2", true);
+        assert!(pin_sql.contains("WHERE true OR"), "{pin_sql}");
+    }
+
+    #[test]
+    fn sync_state_row_parsing_rejects_corrupt_values_879() {
+        assert_eq!(
+            parse_sync_state_row(None).unwrap(),
+            SyncState {
+                last_seq: 0,
+                index_name: String::new()
+            }
+        );
+        assert_eq!(
+            parse_sync_state_row(Some(&json!({"last_seq": 7, "index_name": "articles_v1"})))
+                .unwrap(),
+            SyncState {
+                last_seq: 7,
+                index_name: "articles_v1".into()
+            }
+        );
+        // index_name 이 없는 기존 모양은 빈 이름으로 받는다.
+        assert_eq!(
+            parse_sync_state_row(Some(&json!({"last_seq": 7})))
+                .unwrap()
+                .index_name,
+            ""
+        );
+        for bad in [
+            json!({"last_seq": null, "index_name": "articles_v1"}),
+            json!({"last_seq": -1, "index_name": "articles_v1"}),
+            json!({"last_seq": "7", "index_name": "articles_v1"}),
+            json!({"last_seq": 7, "index_name": 3}),
+            json!({"last_seq": 7, "index_name": null}),
+            json!({"index_name": "articles_v1"}),
+            json!([]),
+        ] {
+            assert!(
+                parse_sync_state_row(Some(&bad)).is_err(),
+                "손상 sync_state 행을 받아들임: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1526,15 +1990,24 @@ mod tests {
     #[test]
     fn prune_counts_740() {
         assert_eq!(
-            parse_prune_counts(Some(&json!(4)), Some(&json!(13))).unwrap(),
+            parse_prune_counts(Some(&json!(4)), Some(&json!(13)), None).unwrap(),
             (4, 14)
         );
         assert_eq!(
-            parse_prune_counts(Some(&json!(0)), Some(&json!(0))).unwrap(),
+            parse_prune_counts(Some(&json!(0)), Some(&json!(0)), None).unwrap(),
             (0, 1)
         );
+        // keep_seq 가 min(last_seq) 보다 크면 보고도 min 쪽으로 캡한다.
         assert_eq!(
-            parse_prune_counts(Some(&json!(1)), Some(&json!(i64::MAX - 1))).unwrap(),
+            parse_prune_counts(Some(&json!(4)), Some(&json!(13)), Some(700)).unwrap(),
+            (4, 14)
+        );
+        assert_eq!(
+            parse_prune_counts(Some(&json!(4)), Some(&json!(13)), Some(5)).unwrap(),
+            (4, 6)
+        );
+        assert_eq!(
+            parse_prune_counts(Some(&json!(1)), Some(&json!(i64::MAX - 1)), None).unwrap(),
             (1, i64::MAX)
         );
         for (deleted, up_to) in [
@@ -1550,7 +2023,7 @@ mod tests {
             (Some(json!(4)), Some(json!(i64::MAX))),
         ] {
             assert!(
-                parse_prune_counts(deleted.as_ref(), up_to.as_ref()).is_err(),
+                parse_prune_counts(deleted.as_ref(), up_to.as_ref(), None).is_err(),
                 "정리 결과를 받아들임: deleted={deleted:?} up_to={up_to:?}"
             );
         }
@@ -1668,6 +2141,324 @@ mod tests {
             ])),
             2
         );
+    }
+
+    /// 단순 outbox(이벤트 JSON 하나)를 돌려주는 psql 대역과 상태 파일을 만든다.
+    fn spawn_simple_event_psql(
+        dir: &std::path::Path,
+        events_json: &str,
+        index_name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let state_file = dir.join("state.txt");
+        fs::write(&state_file, "0").unwrap();
+        let script = dir.join("mock_psql.py");
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsf = pathlib.Path({:?})\nif 'INSERT INTO public.sync_state' in sql:\n    m = re.search(r\"VALUES \\([^,]+, (\\d+),\", sql)\n    if m: sf.write_text(m.group(1))\n    sys.exit(0)\nif 'FROM public.sync_state WHERE consumer' in sql:\n    print(json.dumps([{{'last_seq': int(sf.read_text()), 'index_name': {:?}}}]))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    evs = {events_json}\n    m = re.search(r'seq > (\\d+)', sql)\n    gt = int(m.group(1))\n    print(json.dumps([e for e in evs if e['seq'] > gt]))\n    sys.exit(0)\nprint('[]')\n",
+                state_file.to_string_lossy(),
+                index_name
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        (state_file, script)
+    }
+
+    #[test]
+    fn delete_only_sync_refreshes_and_failed_final_refresh_retries_879() {
+        let dir = std::env::temp_dir().join(format!("klaw_es_sync_879_del_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let events = r#"[{"seq": 11, "mst": "M1", "op": "delete"}]"#;
+        let (state_file, script) = spawn_simple_event_psql(&dir, events, "articles_v1");
+        let es_state = Arc::new(Mutex::new(MockEsState::default()));
+        {
+            let mut st = es_state.lock().unwrap();
+            let mut docs = BTreeMap::new();
+            docs.insert(
+                "M1:part:1:0:0".to_string(),
+                json!({"mst": "M1", "text": "old"}),
+            );
+            st.indices
+                .insert("articles_v1".into(), (docs, BTreeMap::new()));
+        }
+        let (es_url, stop, handle) = spawn_mock_es(Arc::clone(&es_state));
+        let es = EsClient::new(&es_url, 5).unwrap();
+        let pg = PgClient::new("", &script.to_string_lossy());
+
+        // 1) 삭제만 있는 동기화도 최종 refresh 를 해야 한다: 배치 시작 1회 + 삭제 뒤 1회.
+        let res = sync_outbox(&pg, &es, "articles_v1", "es-articles", 200, 500).unwrap();
+        assert_eq!(res["events"], 1);
+        assert_eq!(res["deleted"], 1);
+        assert_eq!(
+            es_state.lock().unwrap().refresh_calls,
+            2,
+            "삭제만 있는 동기화 뒤 최종 refresh 가 빠짐"
+        );
+        assert_eq!(es.count("articles_v1").unwrap(), 0);
+        assert_eq!(fs::read_to_string(&state_file).unwrap().trim(), "11");
+
+        // 2) 최종 refresh 가 실패하면 워터마크를 전진시키지 않고 오류를 낸다.
+        //    재실행하면 남은 이벤트가 없더라도 같은 이벤트를 다시 받아 refresh 한다.
+        fs::write(&state_file, "0").unwrap();
+        {
+            let mut st = es_state.lock().unwrap();
+            st.indices.insert(
+                "articles_v1".into(),
+                (
+                    BTreeMap::from([(
+                        "M1:part:1:0:0".to_string(),
+                        json!({"mst": "M1", "text": "old"}),
+                    )]),
+                    BTreeMap::new(),
+                ),
+            );
+            // 배치 시작 refresh 는 성공하고 최종 refresh 만 실패하게 한다.
+            st.refresh_attempts = 0;
+            st.fail_refresh_on_attempt = Some(2);
+        }
+        assert!(
+            sync_outbox(&pg, &es, "articles_v1", "es-articles", 200, 500).is_err(),
+            "refresh 실패를 성공으로 보고함"
+        );
+        assert_eq!(
+            fs::read_to_string(&state_file).unwrap().trim(),
+            "0",
+            "refresh 실패 뒤 워터마크가 전진함"
+        );
+        {
+            let mut st = es_state.lock().unwrap();
+            st.fail_refresh_on_attempt = None;
+            st.refresh_attempts = 0;
+        }
+        let res = sync_outbox(&pg, &es, "articles_v1", "es-articles", 200, 500).unwrap();
+        assert_eq!(res["events"], 1, "재실행이 이벤트를 다시 처리해야 함");
+        assert_eq!(fs::read_to_string(&state_file).unwrap().trim(), "11");
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_reindex_psql(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("sql.log");
+        let evf = dir.join("events.json");
+        fs::write(&evf, "[]").unwrap();
+        let script = dir.join("mock_psql.py");
+        let row = r#"[{"mst":"M1","law_id":"L1","kind":"law","level":"법률","law_name":"시험법","part":"본칙","jo":1,"jo_br":0,"ord":0,"promulgated":"2025-01-01","effective":"2025-01-01","valid":"[2025-01-01,)","title":"목적","body":{"paras":[]},"text":"본문"}]"#;
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport json, pathlib, sys\nsql = sys.stdin.read()\npathlib.Path({:?}).open('a').write(sql + '\\n---\\n')\nif 'klaw_outbox_start_seq' in sql:\n    print(json.dumps([{{'start_seq': 10}}]))\n    sys.exit(0)\nif 'FROM public.sync_state WHERE consumer' in sql:\n    import re\n    m = re.search(r\"#reindex:([a-z0-9_]+)'\", sql)\n    idx = m.group(1) if m else 'articles_v1'\n    print(json.dumps([{{'last_seq': 10, 'index_name': idx}}]))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    print(pathlib.Path({:?}).read_text())\n    sys.exit(0)\nif 'WHERE (a.mst, a.part, a.jo, a.jo_br, a.ord) >' in sql:\n    print({row:?})\n    sys.exit(0)\nif 'INSERT INTO public.sync_state' in sql or 'DELETE FROM public.sync_state' in sql:\n    print(10)\n    sys.exit(0)\nprint('[]')\n",
+                log.to_string_lossy(),
+                evf.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        (log, evf)
+    }
+
+    #[test]
+    fn reindex_failure_before_alias_switch_leaves_main_watermark_on_old_index_879() {
+        let dir = std::env::temp_dir().join(format!("klaw_es_reindex_879_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (log, evf) = spawn_reindex_psql(&dir);
+        let es_state = Arc::new(Mutex::new(MockEsState::default()));
+        {
+            let mut st = es_state.lock().unwrap();
+            st.indices
+                .insert("articles_v1".into(), (BTreeMap::new(), BTreeMap::new()));
+            st.aliases
+                .insert("articles".into(), vec!["articles_v1".into()]);
+        }
+        let (es_url, stop, handle) = spawn_mock_es(Arc::clone(&es_state));
+        let es = EsClient::new(&es_url, 5).unwrap();
+        let psql = script_path(&dir).to_string_lossy().into_owned();
+        let pg = PgClient::new("", &psql);
+
+        // 1) 정상 재색인은 별칭 전환 뒤에만 본 consumer 의 워터마크를 새 색인으로 옮긴다.
+        fs::remove_file(&log).ok();
+        let res = full_reindex(
+            &pg,
+            &es,
+            "articles_v2",
+            "articles",
+            "es-articles",
+            None,
+            100,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res["reindexed_docs"], 1);
+        assert_eq!(
+            es.get_alias_targets("articles").unwrap(),
+            vec!["articles_v2"]
+        );
+        let logged = fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("'es-articles', 10, 'articles_v2'"),
+            "새 색인 전환 뒤 본 consumer 워터마크를 옮겨야 함"
+        );
+
+        // 2) 따라잡기 이벤트가 손상돼 별칭 전환 전에 실패하면 본 consumer 는 옛 색인과
+        //    옛 워터마크를 유지하고, 보조 consumer 행은 정리된다.
+        fs::remove_file(&log).ok();
+        fs::write(&evf, r#"[{"seq": 11, "mst": "M1", "op": "bogus"}]"#).unwrap();
+        let res = full_reindex(
+            &pg,
+            &es,
+            "articles_v3",
+            "articles",
+            "es-articles",
+            None,
+            100,
+            false,
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            es.get_alias_targets("articles").unwrap(),
+            vec!["articles_v2"],
+            "실패한 재색인이 별칭을 바꾸면 안 됨"
+        );
+        let logged = fs::read_to_string(&log).unwrap();
+        assert!(
+            !logged.contains("'es-articles', 10, 'articles_v3'"),
+            "중간 실패인데 본 consumer 워터마크가 새 색인으로 전진함"
+        );
+        assert!(
+            logged.contains("DELETE FROM public.sync_state"),
+            "보조 consumer 행을 정리해야 함"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn script_path(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("mock_psql.py")
+    }
+
+    #[test]
+    fn sync_rejects_watermark_index_mismatch_879() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_es_sync_879_mismatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (_sql_log, script) = spawn_sql_recorder(
+            &dir,
+            &[(
+                "FROM public.sync_state WHERE consumer",
+                "[{\"last_seq\": 5, \"index_name\": \"articles_v1\"}]",
+            )],
+        );
+        let es_state = Arc::new(Mutex::new(MockEsState::default()));
+        let (es_url, stop, handle) = spawn_mock_es(Arc::clone(&es_state));
+        let es = EsClient::new(&es_url, 5).unwrap();
+        let pg = PgClient::new("", &script.to_string_lossy());
+        let err = sync_outbox(&pg, &es, "articles_v2", "es-articles", 200, 500)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("articles_v1") && err.contains("articles_v2"),
+            "색인 불일치 오류여야 함: {err}"
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reindex_then_alias_sync_and_post_prune_reindex_work_879() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_es_sync_879_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_json = dir.join("sync_state.json");
+        fs::write(
+            &state_json,
+            r#"{"es-articles": {"last_seq": 500, "index_name": "articles_v1"}}"#,
+        )
+        .unwrap();
+        let outbox_json = dir.join("outbox.json");
+        // prune 직후 outbox 가 비어 klaw_outbox_start_seq() 가 0 을 돌려주는 상태.
+        fs::write(&outbox_json, "[]").unwrap();
+        let script = dir.join("mock_psql.py");
+        let row = r#"[{"mst":"M1","law_id":"L1","kind":"law","level":"법률","law_name":"시험법","part":"본칙","jo":1,"jo_br":0,"ord":0,"promulgated":"2025-01-01","effective":"2025-01-01","valid":"[2025-01-01,)","title":"목적","body":{"paras":[]},"text":"본문"}]"#;
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsjf = pathlib.Path({:?})\nobf = pathlib.Path({:?})\nst = json.loads(sjf.read_text())\nevs = json.loads(obf.read_text())\nif 'klaw_outbox_start_seq' in sql:\n    mx = max([e['seq'] for e in evs], default=0)\n    print(json.dumps([{{'start_seq': mx}}]))\n    sys.exit(0)\nif 'INSERT INTO public.sync_state' in sql:\n    m = re.search(r\"VALUES \\('([^']+)', (\\d+), '([^']*)'\", sql)\n    if m:\n        c, seq, idx = m.group(1), int(m.group(2)), m.group(3)\n        if 'GREATEST' in sql and c in st:\n            old_seq = st[c]['last_seq']\n            new_seq = max(old_seq, seq)\n            new_idx = idx if (idx and seq >= old_seq) else st[c]['index_name']\n            st[c] = {{'last_seq': new_seq, 'index_name': new_idx}}\n        else:\n            st[c] = {{'last_seq': seq, 'index_name': idx}}\n        sjf.write_text(json.dumps(st))\n        print(seq)\n    sys.exit(0)\nif 'DELETE FROM public.sync_state' in sql:\n    m = re.search(r\"consumer = '([^']+)'\", sql)\n    if m and m.group(1) in st:\n        del st[m.group(1)]\n        sjf.write_text(json.dumps(st))\n    sys.exit(0)\nif 'FROM public.sync_state WHERE consumer' in sql:\n    m = re.search(r\"consumer = '([^']+)'\", sql)\n    c = m.group(1) if m else ''\n    print(json.dumps([st[c]] if c in st else []))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+)', sql)\n    gt = int(m.group(1))\n    print(json.dumps([e for e in evs if e['seq'] > gt]))\n    sys.exit(0)\nif 'WHERE (a.mst, a.part, a.jo, a.jo_br, a.ord) >' in sql or \"WHERE a.mst = 'M1'\" in sql:\n    print({row:?})\n    sys.exit(0)\nprint('[]')\n",
+                state_json.to_string_lossy(),
+                outbox_json.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let es_state = Arc::new(Mutex::new(MockEsState::default()));
+        {
+            let mut st = es_state.lock().unwrap();
+            st.indices
+                .insert("articles_v1".into(), (BTreeMap::new(), BTreeMap::new()));
+            st.aliases
+                .insert("articles".into(), vec!["articles_v1".into()]);
+        }
+        let (es_url, stop, handle) = spawn_mock_es(Arc::clone(&es_state));
+        let es = EsClient::new(&es_url, 5).unwrap();
+        let pg = PgClient::new("", &script.to_string_lossy());
+
+        // 1) prune 직후 outbox 가 비어 있어도 재색인은 기존 워터마크(500)와 새 색인(articles_v2)을 기록한다.
+        full_reindex(
+            &pg,
+            &es,
+            "articles_v2",
+            "articles",
+            "es-articles",
+            None,
+            100,
+            true,
+        )
+        .unwrap();
+        let st_after: Value = serde_json::from_str(&fs::read_to_string(&state_json).unwrap()).unwrap();
+        assert_eq!(st_after["es-articles"]["last_seq"], 500);
+        assert_eq!(st_after["es-articles"]["index_name"], "articles_v2");
+
+        // 2) 문서화된 기본 경로(`sync --target articles`)로 별칭을 넘겨도 실제 대상 색인(articles_v2)으로 풀어 동기화된다.
+        fs::write(
+            &outbox_json,
+            r#"[{"seq": 501, "mst": "M1", "op": "upsert"}]"#,
+        )
+        .unwrap();
+        let sync_res = sync_outbox(&pg, &es, "articles", "es-articles", 200, 500).unwrap();
+        assert_eq!(sync_res["events"], 1);
+        assert_eq!(sync_res["last_seq"], 501);
+        let st_after: Value = serde_json::from_str(&fs::read_to_string(&state_json).unwrap()).unwrap();
+        assert_eq!(st_after["es-articles"]["index_name"], "articles_v2");
+
+        // 3) 재색인 없이 별칭만 새 빈 색인(articles_v3)으로 돌린 뒤 `sync --target articles` 를 실행하면 거부된다.
+        es.create_index("articles_v3", None, "30s").unwrap();
+        es.switch_alias("articles", "articles_v3", false).unwrap();
+        let err = sync_outbox(&pg, &es, "articles", "es-articles", 200, 500)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("articles_v2") && err.contains("articles_v3"),
+            "재색인 없는 별칭 전환을 잡아내야 함: {err}"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #911: 같은 consumer 로 두 과정이 겹쳐 돌면 한쪽의 늦은 bulk 가 삭제·교체된 문서를 되살린다.
