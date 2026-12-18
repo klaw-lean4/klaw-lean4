@@ -286,6 +286,20 @@ fn is_closed_class(w: &str) -> bool {
         "받은",
         "있는",
         "없는",
+        // 시간·정도 부사와 부사성 어절 (#835): 명사 후보로 들어가면 격자에
+        // `N` 태그가 강제 추가돼 명사로 읽히는 경로가 열린다.
+        "각각",
+        "계속",
+        "다시",
+        "매년",
+        "매월",
+        "매일",
+        "모두",
+        "미리",
+        "즉시",
+        "지체없이",
+        "최대한",
+        "서로",
     ];
     CLOSED.contains(&w)
 }
@@ -377,7 +391,44 @@ pub fn validate_sub(
     if is_closed_class(find) || is_closed_class(to) {
         return Some("폐쇄류 품사 어절");
     }
+    // 관형사·형용사 활용형(`새로운`·`…스러운`·`…다운`)을 명사로 바꾸면 품사가
+    // 달라져 서술·부사 위치에서 문법이 깨진 채 치환된다 (#835).
+    const ADNOMINAL_ENDINGS: &[&str] = &["로운", "스러운", "다운"];
+    if ADNOMINAL_ENDINGS.iter().any(|e| find.ends_with(e)) {
+        return Some("관형사·형용사 활용형 치환");
+    }
+    // 현행 법령의 표준 용어는 동의어 관계만으로 다른 용어로 바꾸지 않는다 (#835).
+    // 품사·표준 용어 데이터가 게이트에 없어 확인된 표준 용어를 명시 목록으로 막는다.
+    const STANDARD_TERMS: &[&str] = &["징계"];
+    if STANDARD_TERMS.contains(&find) {
+        return Some("표준 법령 용어 치환");
+    }
     None
+}
+
+/// 출처 문장이 후보 명사를 독립 어절(또는 명사+조사 어절)로 보여 주는지 (#835).
+///
+/// `신고서로` 안의 `서로`, `적극행정` 안의 `적극`처럼 부분 문자열로만 나타나는
+/// 출처는 규칙의 효과를 보여 주지 못하므로 출처로 고르지 않는다. 출처가
+/// 후보 한 단어뿐인 경우도 어느 문장에서 구제됐는지 검증할 수 없어 제외한다.
+fn source_shows_noun(text: &str, noun: &str) -> bool {
+    const JOSA: &[&str] = &[
+        "에게서", "에게는", "에게도", "에서는", "에서도", "에서만", "으로서", "으로써",
+        "으로는", "으로도", "으로부터", "부터는", "까지는", "까지도", "이라는", "이라고",
+        "에게", "에서", "으로", "부터", "까지", "이나", "에는", "에도", "로서", "로써",
+        "보다", "처럼", "마다", "의", "은", "는", "이", "가", "을", "를", "에", "로", "와",
+        "과", "도", "만", "나",
+    ];
+    let eojeols: Vec<&str> = text.split_whitespace().collect();
+    if eojeols.len() < 2 {
+        return false;
+    }
+    eojeols.iter().any(|raw| {
+        let t = raw.trim_matches(|c: char| !is_han(c));
+        t == noun
+            || t.strip_prefix(noun)
+                .is_some_and(|tail| JOSA.contains(&tail))
+    })
 }
 
 fn check_baseline_ok(rec: &FailureRecord, empty: &TermTable) -> bool {
@@ -446,7 +497,17 @@ fn modality_ok(mods: &[(String, String)]) -> bool {
     true
 }
 
-fn pick_better_rescued_src(cur: &mut Option<(bool, u64, RuleSource)>, rec: &FailureRecord) {
+fn pick_better_rescued_src(
+    cur: &mut Option<(bool, u64, RuleSource)>,
+    rec: &FailureRecord,
+    noun: Option<&str>,
+) {
+    // 명사 규칙의 출처는 후보가 독립 어절로 나타나는 문장만 고른다 (#835).
+    if let Some(noun) = noun {
+        if !source_shows_noun(&rec.text, noun) {
+            return;
+        }
+    }
     let has_law = !rec.law.is_empty();
     let cand_src = RuleSource {
         law: rec.law.clone(),
@@ -612,7 +673,7 @@ pub fn run_gate(
                                         break;
                                     }
                                     gain = gain.saturating_add(rec.count);
-                                    pick_better_rescued_src(&mut rescued_src, rec);
+                                    pick_better_rescued_src(&mut rescued_src, rec, Some(name));
                                     if examples.len() < 3 && !examples.contains(&rec.text) {
                                         examples.push(rec.text.clone());
                                     }
@@ -786,7 +847,7 @@ pub fn run_gate(
                                     break;
                                 }
                                 gain = gain.saturating_add(rec.count);
-                                pick_better_rescued_src(&mut rescued_src, rec);
+                                pick_better_rescued_src(&mut rescued_src, rec, None);
                                 if examples.len() < 3 && !examples.contains(&rec.text) {
                                     examples.push(rec.text.clone());
                                 }

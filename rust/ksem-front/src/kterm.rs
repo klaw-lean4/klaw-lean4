@@ -315,6 +315,39 @@ mod tests {
     }
 
     #[test]
+    fn default_table_has_no_adverbs_or_substring_sources() {
+        // #835: 부사성 어절·부분 문자열 출처·표준 용어/품사 변경 치환이
+        // 기본 표에 다시 들어오지 않게 데이터 자체를 감사한다.
+        let v: serde_json::Value = serde_json::from_str(KB_TERM_RULES_JSON).unwrap();
+        let adverbs = [
+            "각각", "계속", "다시", "매년", "매월", "매일", "모두", "미리", "즉시",
+            "지체없이", "최대한", "서로", "적극",
+        ];
+        for item in v["nouns"].as_array().unwrap() {
+            let noun = item["noun"].as_str().unwrap();
+            assert!(!adverbs.contains(&noun), "부사성 명사 후보: {noun}");
+            let text = item["src"]["text"].as_str().unwrap();
+            let shown = text.split_whitespace().count() >= 2
+                && text.split_whitespace().any(|raw| {
+                    let t = raw.trim_matches(|c: char| !is_han(c));
+                    t == noun
+                        || t.strip_prefix(noun).is_some_and(|tail| {
+                            ["의", "은", "는", "이", "가", "을", "를", "에", "로", "와", "과", "도", "만", "나", "에서", "으로", "부터", "까지", "에게"]
+                                .contains(&tail)
+                        })
+                });
+            assert!(shown, "출처가 독립 어절로 보여 주지 않음: {noun} <- {text}");
+        }
+        for item in v["substitutions"].as_array().unwrap() {
+            let find = item["find"].as_str().unwrap();
+            assert!(
+                !["새로운", "징계"].contains(&find),
+                "표준 용어·품사 변경 치환: {find}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_table_is_noop() {
         let t = TermTable::empty();
         assert!(t.is_empty());
@@ -404,9 +437,10 @@ mod tests {
         assert_eq!(used, vec!["S:지급->지불"]);
 
         assert_eq!(t.apply("지급한다").0, "지불한다");
-        assert_eq!(t.apply("징계를 한다").0, "징벌를 한다");
-        assert_eq!(t.apply("징계를 한다").1, vec!["S:징계->징벌"]);
-        assert_eq!(t.apply("새로운 기준시가").0, "신규 기준시가");
+        // #835: 표준 용어 `징계`와 관형형 `새로운`은 내장 표에서 제거돼 그대로 둔다.
+        assert_eq!(t.apply("징계를 한다").0, "징계를 한다");
+        assert!(t.apply("징계를 한다").1.is_empty());
+        assert_eq!(t.apply("새로운 기준시가").0, "새로운 기준시가");
 
         // 내장 치환 모두가 자기 출처 문장에서 실제로 걸려야 한다.
         let v: serde_json::Value = serde_json::from_str(KB_TERM_RULES_JSON).unwrap();
