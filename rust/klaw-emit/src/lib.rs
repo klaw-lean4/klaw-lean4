@@ -172,10 +172,22 @@ fn abs_path(path: &Path) -> PathBuf {
         use std::path::Component::*;
         match c {
             CurDir => {}
+            // `..`는 링크가 풀린 자리에서 올라가야 운영체제 해석과 같다.
             ParentDir => {
                 out.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => {
+                out.push(other.as_os_str());
+                // 없는 경로라도 있는 부모가 심볼릭 링크면 풀어 붙인다. 어휘로만
+                // 정규화하면 링크를 거친 출력이 입력과 겹치는지 놓친다(#852 리뷰).
+                // 깨진 링크는 canonicalize가 실패해 어휘 경로가 남지만, 그 경로는
+                // 만들거나 읽을 수 없어 뒤 단계에서 오류로 드러난다.
+                if fs::symlink_metadata(&out).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    if let Ok(c) = fs::canonicalize(&out) {
+                        out = c;
+                    }
+                }
+            }
         }
     }
     out
@@ -2127,6 +2139,25 @@ mod tests {
         assert!(w, "내용이 다르면 쓴다");
         assert_eq!(fs::read_to_string(&path).unwrap(), "새 내용\n");
         assert_eq!(fs::read_to_string(&other).unwrap(), "다른 실행\n", "다른 임시 파일을 지웠다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abs_path_resolves_symlink_parent_of_missing_path() {
+        // 없는 출력 경로가 심볼릭 링크 부모를 거치면 실제 자리로 풀려야
+        // 입력·출력 겹침 검사가 우회되지 않는다(#852 리뷰 비차단).
+        let dir = std::env::temp_dir().join(format!("klaw_emit_abs_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let missing = link.join("lean").join("KLawC");
+        assert_eq!(abs_path(&missing), fs::canonicalize(&real).unwrap().join("lean").join("KLawC"));
+        assert!(path_within(&missing, &real));
+        // 링크 뒤 `..`는 링크 대상의 부모로 올라간다.
+        assert_eq!(abs_path(&link.join("..").join("other")), fs::canonicalize(&dir).unwrap().join("other"));
         let _ = fs::remove_dir_all(&dir);
     }
 
