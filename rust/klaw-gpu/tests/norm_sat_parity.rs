@@ -6,9 +6,44 @@
 
 use klaw_gpu::{
     global_gpu_context, norm_sat_solve_batch, norm_sat_solve_wire_req, BatchNormSatReq,
-    BatchNormSatResp, NormSatCert, NormSatProblem,
+    BatchNormSatResp, NormSatBackend, NormSatCert, NormSatProblem,
 };
 use klaw_norm::cert::solve_norm_sat_batch_cpu;
+
+/// `KLAW_ASSERT_BACKEND` 요구 백엔드. 빈 값은 미설정으로 본다.
+fn assert_backend_req() -> Option<String> {
+    std::env::var("KLAW_ASSERT_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 실행 백엔드별 개수를 출력한다. 요구 백엔드가 있으면 CPU 폴백 결과와
+/// GPU 커널 미실행을 실패로 처리하고, 현재 컨텍스트 종류까지 대조한다.
+fn assert_gpu_parity(gpu: usize, cpu_fallback: usize) {
+    eprintln!("klaw-gpu parity[norm-sat]: gpu={gpu} cpu_fallback={cpu_fallback}");
+    if gpu == 0 {
+        eprintln!("klaw-gpu parity[norm-sat]: GPU kernel was NOT exercised; CPU fallback parity only");
+    }
+    if let Some(req_be) = assert_backend_req() {
+        assert_eq!(
+            cpu_fallback, 0,
+            "GPU parity required[norm-sat]: {cpu_fallback} outcomes used CpuFallback"
+        );
+        assert!(
+            gpu > 0,
+            "GPU parity required[norm-sat]: GPU kernel was NOT exercised (gpu=0)"
+        );
+        let ctx = global_gpu_context()
+            .expect("expected active GPU backend, but no GPU adapter was initialized");
+        assert_eq!(
+            ctx.backend_kind().as_str(),
+            req_be,
+            "expected active GPU backend {req_be}, got {}",
+            ctx.backend_kind().as_str()
+        );
+    }
+}
 
 fn xorshift64(state: &mut u64) -> u64 {
     let mut x = *state;
@@ -93,12 +128,9 @@ fn build_13_to_64_atom_benchmark() -> Vec<NormSatProblem> {
     probs
 }
 
+/// GPU 러너에서는 `KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> cargo test --release --manifest-path rust/klaw-gpu/Cargo.toml`로 실제 GPU 패리티를 검증한다.
 #[test]
 fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
-    if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
-        let ctx = global_gpu_context().expect("expected hardware GPU context");
-        assert_eq!(ctx.backend_kind().as_str(), req_be.trim());
-    }
     let probs = build_13_to_64_atom_benchmark();
     assert!(probs.len() >= 350);
 
@@ -108,9 +140,17 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
 
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
-    for (idx, ((prob, cpu_c), (gpu_c, _backend))) in
-        probs.iter().zip(cpu_certs.iter()).zip(gpu_outs.iter()).enumerate()
+    let (mut gpu_count, mut cpu_fallback_count) = (0usize, 0usize);
+    for (idx, ((prob, cpu_c), (gpu_c, backend))) in probs
+        .iter()
+        .zip(cpu_certs.iter())
+        .zip(gpu_outs.iter())
+        .enumerate()
     {
+        match backend {
+            NormSatBackend::Gpu => gpu_count += 1,
+            NormSatBackend::CpuFallback => cpu_fallback_count += 1,
+        }
         assert_eq!(
             gpu_c, cpu_c,
             "GPU vs CPU certificate mismatch at problem idx={idx} (atoms={})",
@@ -135,6 +175,7 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
         }
     }
     assert!(sat_cnt > 50 && unsat_cnt > 100);
+    assert_gpu_parity(gpu_count, cpu_fallback_count);
 }
 
 #[test]
