@@ -338,6 +338,12 @@ fn target_laws_from_summary(summary: &Map<String, Value>, summary_path: &Path) -
                 )
             })?;
             let la_len = la.len() as u64;
+            if la_len == 0 && raw > 0 {
+                return Err(format!(
+                    "{}: law_articles가 비어 있는데 laws({raw})가 0보다 큼",
+                    file_label(summary_path)
+                ));
+            }
             if la_len > raw {
                 return Err(format!(
                     "{}: law_articles 개수({la_len})가 laws({raw})보다 큼",
@@ -2259,9 +2265,8 @@ fn check_corpus_consistency(
             "{name}: AUTO_KPI 에서 Lean 공리 감사 선언 수를 읽지 못함"
         ));
     }
-    let kpi_has_source_line = kpi
-        .map(|k| k.contains("전체 원문") || k.contains("Source Audit"))
-        .unwrap_or(false);
+    // AUTO_KPI 블록이 있으면 전체 원문 합계 줄도 있어야 한다. 줄 자체를 지워
+    // 카탈로그·문자 합계 대조를 침묵으로 빼는 것을 막는다.
     let kpi_source_totals = kpi.and_then(|k| {
         let pat = if is_ko {
             r"전체 원문 \d+개 유형 \*\*([\d,]+)건\*\*, 총 \*\*([\d,]+)자"
@@ -2271,7 +2276,7 @@ fn check_corpus_consistency(
         let cap = Regex::new(pat).ok()?.captures(k)?;
         Some((parse_comma_u64(&cap[1])?, parse_comma_u64(&cap[2])?))
     });
-    if kpi_has_source_line && kpi_source_totals.is_none() {
+    if kpi.is_some() && kpi_source_totals.is_none() {
         errs.push(format!(
             "{name}: AUTO_KPI 에서 전체 원문 분류 합계(카탈로그·문자 수)를 읽지 못함"
         ));
@@ -2295,7 +2300,6 @@ fn check_corpus_consistency(
     let mut cat_sum: Option<u64> = Some(0);
     let mut chars_sum: Option<u64> = Some(0);
     let mut audit_rows = 0usize;
-    let mut saw_7_header = false;
 
     for line in corp.lines() {
         let Some(cells) = split_md_cells(line) else {
@@ -2335,7 +2339,6 @@ fn check_corpus_consistency(
             }
         } else if cells.len() == 7 {
             if cells[0] == "원문 유형" || cells[0] == "Source Category" {
-                saw_7_header = true;
                 continue;
             }
             let (Some(cat), Some((body_ok, body_tot)), Some((list_ok, list_tot)), Some(chars)) = (
@@ -2381,9 +2384,9 @@ fn check_corpus_consistency(
             "{name}: AUTO_CORPUS_REPORT 에 법령·행정규칙 또는 자치법규 집계 행이 없음"
         ));
     }
-    if (saw_7_header || audit_rows > 0 || kpi_has_source_line)
-        && (law_cat.is_none() || admrul_cat.is_none() || ordin_cat.is_none())
-    {
+    // 원문 분류 표 전체를 지워도 필수 행 검사가 사라지지 않게, 코퍼스 블록이
+    // 있으면(위에서 corpus 부재 시 반환) 필수 행을 항상 요구한다.
+    if law_cat.is_none() || admrul_cat.is_none() || ordin_cat.is_none() {
         errs.push(format!(
             "{name}: 원문 분류 표에 필수 행(법령·행정규칙·자치법규)이 빠짐"
         ));
@@ -4078,6 +4081,52 @@ mod tests {
         )
         .unwrap();
         assert!(load_corpus_metrics(&dir, "ordin").unwrap_err().contains("law_articles 개수(2)가 laws(1)보다 큼"));
+
+        // 4) 빈 law_articles는 laws>0이면 대상 0으로 접히지 않고 오류여야 한다.
+        fs::write(
+            ord.join("summary.json"),
+            r#"{"laws":10,"law_articles":{},"refs":1,"refs_ok":1,"roundtrip_checked":1,"roundtrip_ok":1,"faults":{}}"#,
+        )
+        .unwrap();
+        assert!(load_corpus_metrics(&dir, "ordin")
+            .unwrap_err()
+            .contains("law_articles가 비어 있는데"));
+
+
+        // 5) 전체 원문 줄과 원문 분류 표(7열)를 함께 지워도 검사가 사라지지 않아야 한다.
+        let stripped: String = ko
+            .lines()
+            .filter(|l| {
+                !(l.contains("전체 원문") && l.contains("개 유형")) && l.matches('|').count() != 8
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut s_errs = Vec::new();
+        let s_k = marker_region(
+            &stripped,
+            "README.md",
+            "AUTO_KPI",
+            "<!-- AUTO_KPI_START -->",
+            "<!-- AUTO_KPI_END -->",
+            &mut s_errs,
+        );
+        let s_c = marker_region(
+            &stripped,
+            "README.md",
+            "AUTO_CORPUS_REPORT",
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            "<!-- AUTO_CORPUS_REPORT_END -->",
+            &mut s_errs,
+        );
+        check_corpus_consistency("README.md", &stripped, s_k.as_deref(), s_c.as_deref(), &mut s_errs);
+        assert!(
+            s_errs.iter().any(|e| e.contains("전체 원문 분류 합계")),
+            "{s_errs:?}"
+        );
+        assert!(
+            s_errs.iter().any(|e| e.contains("필수 행")),
+            "{s_errs:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
