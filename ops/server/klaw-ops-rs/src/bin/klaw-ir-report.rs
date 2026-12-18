@@ -605,14 +605,15 @@ fn main() {
             process::exit(2);
         }
     };
+    // 빈 값·공백뿐인 값은 미설정으로 보고 기본 경로를 쓴다(#903).
     let conf_path = env::var("KLAW_IR_CONF")
         .ok()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config/klaw/ir-report.env"));
     let state_dir_raw = env::var("KLAW_IR_STATE")
         .ok()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local/state/klaw/ir-report"));
     let state_dir = if state_dir_raw.is_relative() {

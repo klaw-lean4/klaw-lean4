@@ -7,6 +7,32 @@ use klaw_num::{calls, kcap, kfine, read_laws};
 use rayon::prelude::*;
 use std::io::{BufRead, Write};
 
+/// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 등은 끔, 해석할 수 없는
+/// 값은 경고하고 기본값. 값의 존재만 보지 않으므로 `KN_TIME=0` 이 시간 로그를 켜지 않는다.
+fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return default;
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "y" | "t" => true,
+                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
+                _ => {
+                    eprintln!("klaw-num: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
+                    default
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("klaw-num: {key} 값이 UTF-8 이 아니어서 기본값({default})을 씁니다");
+            default
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!("usage: klaw-num call [--jobs N] | fines --laws FILE [--jobs N] | caps --laws FILE --out DIR [--no-lean] [--jobs N]");
     std::process::exit(2);
@@ -304,7 +330,7 @@ fn main() {
         "caps" => {
             let t0 = std::time::Instant::now();
             let ls = read_laws(o.laws.as_deref().unwrap());
-            if std::env::var("KN_TIME").is_ok() {
+            if env_flag("KN_TIME", false) {
                 eprintln!("load {:.2}s", t0.elapsed().as_secs_f64());
             }
             // #817: 빈 입력을 "짝 0건" 성공으로 내거나 기존 Caps.lean 을 지우지 않는다.
@@ -325,7 +351,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if std::env::var("KN_TIME").is_ok() {
+            if env_flag("KN_TIME", false) {
                 eprintln!("scan {:.2}s", t0.elapsed().as_secs_f64());
             }
             // #867: Lean 과 caps.jsonl 을 함께 바꾼다. 하나의 쓰기가 실패해도 둘이 어긋나지 않는다.
@@ -385,5 +411,24 @@ fn call_one(line: &str) -> String {
     match calls::call(&name, &args) {
         Ok(j) => J::obj(vec![("ok", j)]).dump(),
         Err(e) => err_json(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests_903 {
+    use super::*;
+
+    #[test]
+    fn issue_903_kn_time_flag_tokens() {
+        let key = "KN_TIME_TEST_903";
+        for off in ["0", "false", "OFF", "disabled", ""] {
+            std::env::set_var(key, off);
+            assert!(!env_flag(key, true) || off.is_empty(), "{off}");
+        }
+        std::env::set_var(key, "1");
+        assert!(env_flag(key, false));
+        std::env::set_var(key, "maybe");
+        assert!(!env_flag(key, false));
+        std::env::remove_var(key);
     }
 }

@@ -13,8 +13,8 @@ use std::process::ExitCode;
 
 use crate::json::{obj, Value};
 use crate::queue::{
-    acquire, acquire_bypass, build_job_spec, execute, load_conf, print_status, run_rebalance,
-    wait_for_target, AcquireResult, BypassResult, PreemptGuard, Queue,
+    acquire, acquire_bypass, build_job_spec, conf_bool, execute, load_conf, print_status,
+    run_rebalance, wait_for_target, AcquireResult, BypassResult, PreemptGuard, Queue,
 };
 use crate::scheduler::{parse_size, Lane, PRIO_MAX, PRIO_MIN};
 use crate::sysfs::{install_signal_handlers, set_umask};
@@ -164,10 +164,7 @@ fn run(mut argv: Vec<String>) -> i32 {
     let mut opt_key: Option<String> = None;
     let mut opt_key_ttl: Option<String> = None;
     let mut opt_log: Option<String> = None;
-    let mut capture_log = conf
-        .get("QUEUE_LOG_CAPTURE")
-        .map(|s| s.trim() != "0")
-        .unwrap_or(true);
+    let mut capture_log = conf_bool(&conf, "QUEUE_LOG_CAPTURE", true);
     let mut notify = false;
     let mut notify_url: Option<String> = None;
     let mut wait = true;

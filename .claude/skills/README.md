@@ -35,11 +35,11 @@
 2. **폴더 하나.** `.claude/skills/<이름>/SKILL.md`. 머리말에 `name`(폴더 이름과 같게)과 `description`(언제 쓰는지 한두 문장)을 씁니다. 긴 참고 자료는 같은 폴더의 `references/`에 둡니다. 텍스트(`.md`, `.txt`)와 LICENSE·NOTICE만 둡니다.
 3. **가져오는 스킬은** 아래 "저작권과 라이선스"를 모두 지킵니다.
 4. **목록에 한 줄.** 위 표에 이름, 언제, 출처, 커밋, 라이선스를 적고, 가져온 스킬은 저장소 뿌리 `THIRD_PARTY_NOTICES.md`에도 한 줄(원본, 커밋, 라이선스·저작권자, 바꾼 것)을 적습니다.
-5. **검사.** `python3 -I scripts/skill_check.py`가 `SKILL CHECK OK`여야 합니다. 폴더·머리말·목록 표, 출처 고정과 LICENSE, 실행 파일, 위험 지시 꼴, 보이지 않는 글자, 허용 목록 밖 링크를 봅니다. CI `skills`가 같은 검사를 돌립니다.
+5. **검사.** `cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- skill-check`가 `SKILL CHECK OK`여야 합니다. 폴더·머리말·목록 표, 출처 고정과 LICENSE, 실행 파일, 위험 지시 꼴, 보이지 않는 글자, 허용 목록 밖 링크를 봅니다. CI `skills`가 같은 검사를 돌립니다.
 6. **PR 열기.** 양식 `skill`을 씁니다: PR을 열 때 주소 끝에 `?template=skill.md`를 붙이거나 `gh pr create --template skill.md`. 원본 URL, 40자 커밋, 라이선스, 바꾼 것, 읽은 파일 수를 채웁니다.
 7. **리뷰.** 리뷰하는 에이전트는 `vet-skill` 스킬을 따릅니다. `.claude/skills/`를 건드리는 PR은 사람 한 명의 승인이 있어야 합니다(AGENTS.md "develop 자동 머지" 예외).
 
-색인·고지·`skill_check.py`만 고치는 PR은 스킬 하나 규칙의 예외입니다. 이때 사람이 `skills: bulk` 라벨을 붙여 CI의 스킬 개수 검사를 넘깁니다.
+색인·고지·`skill_check.rs`만 고치는 PR은 스킬 하나 규칙의 예외입니다. 이때 사람이 `skills: bulk` 라벨을 붙여 CI의 스킬 개수 검사를 넘깁니다.
 
 ## 저작권과 라이선스
 

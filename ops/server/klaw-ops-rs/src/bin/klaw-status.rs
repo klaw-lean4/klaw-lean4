@@ -8,9 +8,9 @@
 //! 잡고, (4) 얼었는데 풀지 못한 유닛은 목록에 남겨 다음 실행이 다시 시도한다.
 
 use klaw_ops::{
-    discord_configured, home_dir, notify_discord, now_unix, page_size, parse_json, read_env_file,
-    run_cmd, run_cmd_env, run_cmd_stdout, tail_chars, try_flock_exclusive, write_atomic, JVal, GREEN, RED,
-    YELLOW,
+    discord_configured, env_contract, home_dir, notify_discord, now_unix, page_size, parse_json,
+    read_env_file, run_cmd, run_cmd_env, run_cmd_stdout, tail_chars, try_flock_exclusive, write_atomic,
+    JVal, GREEN, RED, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -76,7 +76,11 @@ fn psi_avg60(kind: &str) -> f64 {
 }
 
 fn cfg_f64(cfg: &BTreeMap<String, String>, k: &str, default: f64) -> f64 {
-    cfg.get(k).and_then(|s| s.parse().ok()).unwrap_or(default)
+    // validate_cfg 는 앞뒤 공백을 다듬어 검사하므로(cfg_f64 는 #903 전까지 다듬지 않았다),
+    // 따옴표 안 공백이 든 값이 검증을 통과한 뒤 조용히 기본값으로 돌아가지 않게 같은 규칙으로 읽는다.
+    cfg.get(k)
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(default)
 }
 
 /// 숫자 설정 키의 허용 범위. `최소`·`최대` 는 포함이다.
@@ -574,12 +578,21 @@ fn relieve(
     let mem_crit = mem_lv >= 2;
     let swap_crit = matches!(vals.get("swap in").map(|x| x.1).unwrap_or("ok"), "crit" | "fatal");
 
-    let lock = cfg.get("QUEUE_LOCK").cloned().unwrap_or_else(|| {
-        read_env_file(&home_dir().join(".config/klaw/queue.env"))
-            .get("QUEUE_LOCK")
-            .cloned()
-            .unwrap_or_default()
-    });
+    let lock = cfg
+        .get("QUEUE_LOCK")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            // klaw-queue 와 같은 파서·같은 파일 목록(심링크된 klaw-queue 옆 공용 파일 포함)으로 읽는다(#903).
+            let q = env_contract::load_queue_env();
+            q.get("QUEUE_LOCK")
+                .or_else(|| q.get("KLAW_BUILD_LOCK"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_default()
+        });
     if !lock.is_empty() {
         let pause = PathBuf::from(format!("{lock}.pause"));
         if (mem_warn || swap_crit) && !pause.exists() {
@@ -1040,6 +1053,19 @@ mod tests {
         let mut c = BTreeMap::new();
         c.insert("HOLD_MIN".to_string(), "0".to_string());
         assert_eq!(validate_cfg(&c), Ok(()));
+    }
+
+    #[test]
+    fn test_issue_903_numeric_config_trim_matches_validation() {
+        // 따옴표 안 공백은 설정 파일 읽기가 보존한다. 검증은 다듬어 통과시키므로 읽기도 다듬어야 한다.
+        let mut cfg = BTreeMap::new();
+        cfg.insert("DISK_WARN".into(), " 90".into());
+        assert_eq!(validate_cfg(&cfg), Ok(()));
+        assert_eq!(cfg_f64(&cfg, "DISK_WARN", 85.0), 90.0);
+        cfg.insert("DISK_WARN".into(), "90 ".into());
+        assert_eq!(cfg_f64(&cfg, "DISK_WARN", 85.0), 90.0);
+        cfg.insert("DISK_WARN".into(), "   ".into());
+        assert_eq!(cfg_f64(&cfg, "DISK_WARN", 85.0), 85.0);
     }
 
     #[test]

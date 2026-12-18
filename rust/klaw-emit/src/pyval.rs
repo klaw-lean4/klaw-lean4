@@ -156,6 +156,11 @@ impl V {
             V::Int(s) => format!("i{}", s),
             V::Float(s) => {
                 let f = float_of(s);
+                if f.is_nan() {
+                    // 파이썬은 NaN 키를 서로 다른 객체로 보지만, JSON 에서 온 NaN 을
+                    // 하나의 키로 접으면 서로 다른 값이 같은 번호·식별자가 된다 (#875).
+                    return Err("ValueError: NaN 은 사전 키가 될 수 없다".into());
+                }
                 if f.is_finite() && f.fract() == 0.0 {
                     // 정수형 실수는 크기와 무관하게 같은 값의 정수와 같은 키다.
                     // {:.0} 은 f64 가 실제로 나타내는 정수를 정확히 찍는다(-0.0 은 0 으로).
@@ -182,6 +187,71 @@ fn float_of(s: &str) -> f64 {
         "NaN" => f64::NAN,
         _ => s.parse().unwrap_or(f64::NAN),
     }
+}
+
+/// 파이썬 `repr(float)` 와 `json.dumps(float)` 의 글자.
+/// json.loads 는 실수 리터럴을 f64 로 읽으므로 `1.50` 은 `1.5`, `1e999` 는 `Infinity` 가 된다.
+/// 심볼 JSON·결함 키가 원문 표기에 따라 갈리지 않도록 여기서 한 번에 정규화한다 (#875).
+fn py_float_repr(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    // Rust 의 {:e} 는 왕복 가능한 최단 가수를 내고, 파이썬 repr 도 같은 최단 가수를 쓴다.
+    // 다른 것은 지수 표기 조건(-4 이하 또는 16 이상만 지수)과 지수 꼴(+ 부호, 두 자리)뿐이다.
+    let e = format!("{:e}", f);
+    let (mant, exp_s) = e.split_once('e').expect("{:e} 형식");
+    let neg = mant.starts_with('-');
+    let mant = mant.strip_prefix('-').unwrap_or(mant);
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let exp: i32 = exp_s.parse().expect("지수");
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if exp < -4 || exp >= 16 {
+        out.push(digits.as_bytes()[0] as char);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp < 0 {
+            out.push('-');
+        } else {
+            out.push('+');
+        }
+        let ae = exp.unsigned_abs();
+        if ae < 10 {
+            out.push('0');
+        }
+        out.push_str(&ae.to_string());
+    } else if exp >= 0 {
+        let int_len = exp as usize + 1;
+        if digits.len() <= int_len {
+            out.push_str(&digits);
+            for _ in digits.len()..int_len {
+                out.push('0');
+            }
+            out.push_str(".0");
+        } else {
+            out.push_str(&digits[..int_len]);
+            out.push('.');
+            out.push_str(&digits[int_len..]);
+        }
+    } else {
+        out.push_str("0.");
+        for _ in 0..(-exp - 1) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    }
+    out
 }
 
 fn str_repr(out: &mut String, s: &str) {
@@ -687,7 +757,7 @@ impl<'a> P<'a> {
         let (st, is_float) = self.scan_number()?;
         let t = &self.s[st..self.i];
         if is_float {
-            Ok(V::Float(t.to_string()))
+            Ok(V::Float(py_float_repr(t.parse::<f64>().unwrap_or(f64::NAN))))
         } else if t == "-0" {
             // 파이썬 json 은 -0 을 정수 0으로 읽는다.
             Ok(V::Int("0".into()))
@@ -822,6 +892,31 @@ mod tests {
         let deep_skip = format!(r#"{{"text":{},"id":"1"}}"#, format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1)));
         assert!(parse_json_skip(&deep_skip, skip).is_err(), "건너뛰는 필드의 깊은 중첩을 받아들임");
     }
+    #[test]
+    fn float_literals_are_canonicalized_like_python_json_and_repr() {
+        // json.loads 는 실수 리터럴을 f64 로 읽고 json.dumps 는 repr 로 내므로,
+        // 표기만 다른 같은 값이 심볼 JSON·결함 키에서 갈리지 않는다(#875).
+        let j = |s: &str| {
+            let v = parse_json(s).unwrap();
+            let mut o = String::new();
+            v.json(&mut o);
+            o
+        };
+        assert_eq!(j("1.50"), "1.5");
+        assert_eq!(j("1.5"), "1.5");
+        assert_eq!(j("1e999"), "Infinity");
+        assert_eq!(j("Infinity"), "Infinity");
+        assert_eq!(j("-1e999"), "-Infinity");
+        assert_eq!(j("-0.0"), "-0.0");
+        assert_eq!(j("1e16"), "1e+16");
+        assert_eq!(j("1234567890123456.0"), "1234567890123456.0");
+        assert_eq!(j("0.00001"), "1e-05");
+        // NaN 은 파이썬 사전에서 서로 다른 키인데 하나로 접히면 안 된다.
+        assert!(parse_json("NaN").unwrap().key().is_err());
+        assert_ne!(parse_json("1.50").unwrap().key().unwrap(), parse_json("2").unwrap().key().unwrap());
+        assert_eq!(parse_json("1.50").unwrap().key().unwrap(), parse_json("1.5").unwrap().key().unwrap());
+    }
+
     #[test]
     fn skipped_strings_use_the_same_surrogate_rules_as_parsed_strings() {
         let skip: &[&str] = &["text"];

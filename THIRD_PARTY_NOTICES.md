@@ -8,7 +8,7 @@
 | `.claude/skills/humanizer-ko/` | https://github.com/DaleSeo/korean-skills (`skills/humanizer/`) | v1.6.0 (`ae12ba27982ebeff03b46dc738365aaa34260d9a`) | MIT · Copyright (c) 2026 Dale Seo | `SKILL.md` 머리말 `name`을 `humanizer`에서 `humanizer-ko`로 바꾸고, 카테고리 단위 AUC 표기·패턴 6 검증 등급·중복 계수 금지 규칙·패턴 14 심각도(S2)와 수치·주장 보존(패턴 14·38)·패턴 16 목록·패턴 24 깨진 링크 제거·패턴 27·34 상호참조(패턴 11)·예시(`after-1`~`after-3`) 격식체·요약 건수 정정 (#810) |
 | `.claude/skills/brainstorming/`, `docs/BRAINSTORMING.md` | https://github.com/obra/superpowers (`brainstorming` 스킬) | 자체 작성이라 고정 커밋 없음(원본 복사본 아님) | MIT · Copyright (c) 2025 Jesse Vincent (`.claude/skills/brainstorming/LICENSE-superpowers`) | 원본의 생각을 이 저장소에 맞게 새로 고쳐 씀(복사본 아님) |
 
-새 제3자 저작물을 넣는 절차는 `.claude/skills/README.md` "스킬 더하기"에 있습니다. 이 표도 같은 PR에서 고칩니다. `klaw-tools skill-check`가 가져온 스킬의 고정 커밋·LICENSE와 이 표의 일치, LICENSE·COPYING·NOTICE 파일이 있는 스킬 폴더의 고지 표 기재 여부, 고지 표 칸의 빈값·자리표시자(`—`) 유무와 경로 실재를 함께 검사합니다.
+새 제3자 저작물을 넣는 절차는 `.claude/skills/README.md` "스킬 더하기"에 있습니다. 이 표도 같은 PR에서 고칩니다. `klaw-tools skill-check`가 가져온 스킬의 고정 커밋·LICENSE와 이 표의 일치, 고지 표의 원본 URL·판 표기·라이선스·저작권자와 목록 표 및 LICENSE 본문의 일치, LICENSE·COPYING·NOTICE 파일이 있는 스킬 폴더의 고지 표 기재 여부, 고지 표 칸의 빈값·자리표시자(`—`·`TBD`·`미정`·`N/A` 등) 유무와 경로 실재를 함께 검사합니다(코드 펜스·HTML 주석 안 행은 보지 않습니다).
 
 ## Rust 의존성
 
