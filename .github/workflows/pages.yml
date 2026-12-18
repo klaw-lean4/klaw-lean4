@@ -187,20 +187,43 @@ jobs:
               print("영어 결과 표(en/index.html)에 미번역 한글이 남아 있음", file=sys.stderr)
               sys.exit(1)
 
-          # 4) 내부 링크(href/src /klaw-lean4/...)와 저장소 경로 링크(blob|tree/main/..., changelog 제외) 실재 확인
+          # 4) 내부 링크(href/src/srcset의 /klaw-lean4/... 절대·상대 경로, 큰따옴표·작은따옴표)와
+          #    저장소 경로 링크(blob|tree/main/..., changelog 제외) 실재 확인.
+          #    한계: 스킴 있는 외부 링크와 /klaw-lean4/ 밖 절대 경로는 검사하지 않는다.
           missing = []
           repo_link_re = re.compile(r'https://github\.com/klaw-lean4/klaw-lean4/(blob|tree)/main/([^"#?\s<>]+)')
+          attr_re = re.compile(r"""(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)')""")
+          srcset_re = re.compile(r"""srcset\s*=\s*(?:"([^"]+)"|'([^']+)')""")
+          def check_url(html, attr_url):
+              url = attr_url.strip()
+              if not url or url.startswith(("#", "mailto:", "tel:", "data:", "javascript:")):
+                  return
+              if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", url) or url.startswith("//"):
+                  return
+              path = urllib.parse.unquote(url.split("#")[0].split("?")[0])
+              if not path:
+                  return
+              if path.startswith("/klaw-lean4/"):
+                  target = root / path[len("/klaw-lean4/"):]
+              elif path.startswith("/"):
+                  return
+              else:
+                  target = html.parent / path
+              if path.endswith("/") or target.is_dir():
+                  target = target / "index.html"
+              if not target.is_file():
+                  missing.append(f"{html}: {attr_url}")
           for html in sorted(root.rglob("*.html")):
               raw = html.read_text(encoding="utf-8", errors="replace")
-              for attr_url in re.findall(r'(?:href|src)="([^"]+)"', raw):
-                  if not attr_url.startswith("/klaw-lean4/"):
+              for dq, sq in attr_re.findall(raw):
+                  check_url(html, dq or sq)
+              for dq, sq in srcset_re.findall(raw):
+                  if "data:" in (dq or sq):
                       continue
-                  rel = urllib.parse.unquote(attr_url[len("/klaw-lean4/"):].split("#")[0].split("?")[0])
-                  if not rel:
-                      continue
-                  target = (root / rel / "index.html") if rel.endswith("/") else (root / rel)
-                  if not target.is_file():
-                      missing.append(f"{html}: {attr_url}")
+                  for entry in (dq or sq).split(","):
+                      parts = entry.strip().split()
+                      if parts:
+                          check_url(html, parts[0])
               body = changelog_re.sub("", raw) if html.as_posix().endswith("releases/index.html") else raw
               for kind, raw_rel in repo_link_re.findall(body):
                   rel_path = pathlib.Path(urllib.parse.unquote(raw_rel).strip("/"))
