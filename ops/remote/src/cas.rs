@@ -676,7 +676,15 @@ impl ContentStore {
 
     pub fn append_chunk(&self, upload_id: &str, offset: u64, chunk: &[u8]) -> Result<u64, String> {
         let p = self.part_path(upload_id);
-        let cur = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        // offset 검사와 append 사이를 잠금으로 묶는다 (#911).
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .map_err(|e| e.to_string())?;
+        crate::fsatom::flock_exclusive(&f).map_err(|e| e.to_string())?;
+        let cur = f.metadata().map(|m| m.len()).unwrap_or(0);
         if offset != cur {
             return Err(format!("offset mismatch: expected={cur} got={offset}"));
         }
@@ -688,8 +696,12 @@ impl ContentStore {
                 "upload exceeds compressed archive limit: {next_len} > {MAX_ARCHIVE_COMPRESSED_BYTES}"
             ));
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
+        {
+            use std::io::{Seek, SeekFrom};
+            f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
+        }
         f.write_all(chunk).map_err(|e| e.to_string())?;
+        f.sync_data().map_err(|e| e.to_string())?;
         Ok(next_len)
     }
 
@@ -768,8 +780,7 @@ impl ContentStore {
             .and_then(|_| fs::read(&bp).ok())
             .is_some_and(|b| verify_archive_bytes(&b, &expected_norm).0);
         if !existing_valid {
-            let tmp = bp.with_extension("tmp");
-            if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &bp)) {
+            if let Err(e) = crate::fsatom::write_atomic(&bp, data) {
                 let reason = format!("write blob failed: {e}");
                 let mut ex = BTreeMap::new();
                 ex.insert("reason", reason.clone());
@@ -858,12 +869,10 @@ impl ContentStore {
             "determinism_failed"
         };
 
-        let tmp_m = mp.with_extension("tmp");
         let meta_res = serde_json::to_string(&meta)
             .map_err(|e| format!("serialize shard meta failed: {e}"))
             .and_then(|text| {
-                fs::write(&tmp_m, text)
-                    .and_then(|_| fs::rename(&tmp_m, &mp))
+                crate::fsatom::write_atomic_str(&mp, &text)
                     .map_err(|e| format!("write shard meta failed: {e}"))
             });
         if let Err(reason) = meta_res {
@@ -944,11 +953,15 @@ impl ResultBuffer {
         data: &[u8],
         sha256: &str,
     ) -> Result<PathBuf, String> {
+        // flush 의 삭제와 겹쳐 새로 넣은 항목을 지우는 일이 없도록 버퍼 전체를 직렬화한다 (#911).
+        let _g = self.lock_buffer()?;
         let key = &sha256_hex(format!("{job_id}:{shard_id}:{sha256}").as_bytes())[..24];
         let blob_name = format!("{key}.tar.gz");
         let blob = self.root.join(&blob_name);
         let meta = self.root.join(format!("{key}.json"));
-        fs::write(&blob, data).map_err(|e| e.to_string())?;
+        // 키가 결정적이므로 재enqueue 가 이미 meta 가 참조하는 blob 을 제자리에서 절삭하지 않도록
+        // 고유 임시 파일에 fsync 하고 rename 으로 통째로 바꾼다 (#911).
+        crate::fsatom::write_atomic(&blob, data)?;
         let item = BufferedItem {
             job_id: job_id.to_string(),
             shard_id: shard_id.to_string(),
@@ -958,11 +971,22 @@ impl ResultBuffer {
             blob: blob_name,
             created_at: now_secs(),
         };
-        let tmp = meta.with_extension("tmp");
         let text = serde_json::to_string(&item).map_err(|e| e.to_string())?;
-        fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &meta).map_err(|e| e.to_string())?;
+        crate::fsatom::write_atomic_str(&meta, &text)?;
         Ok(meta)
+    }
+
+    fn lock_buffer(&self) -> Result<fs::File, String> {
+        let p = self.root.join(".buffer.lock");
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+            .map_err(|e| format!("open {}: {e}", p.display()))?;
+        crate::fsatom::flock_exclusive(&f).map_err(|e| format!("flock {}: {e}", p.display()))?;
+        Ok(f)
     }
 
     fn list_meta_files(&self) -> Vec<PathBuf> {
@@ -1066,6 +1090,13 @@ impl ResultBuffer {
     where
         F: FnMut(&BufferedItem, &[u8]) -> Result<PutResponse, String>,
     {
+        let _g = match self.lock_buffer() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("result buffer: flush lock failed: {e}");
+                return (0, self.count());
+            }
+        };
         let mut sent = 0;
         for mp in self.list_meta_files() {
             let (bp, item) = match self.inspect_entry(&mp) {

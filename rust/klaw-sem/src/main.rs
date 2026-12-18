@@ -600,6 +600,18 @@ fn cleanup_shards(dir: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
+/// 레코드 캐시 파일이 실제로 현재 입력의 sha·csig 와 맞는 내용인지 읽어서 확인한다 (#911).
+/// 색인과 파일 존재만 보면 다른 빌드가 덮어쓴 파일을 자기 해시의 캐시로 읽는다.
+fn rec_file_matches(path: &Path, sha: &klaw_rec::recpkl::P, csig: &klaw_rec::recpkl::P) -> bool {
+    let Ok(data) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(klaw_rec::recpkl::P::Tuple(t)) = klaw_rec::recpkl::loads(&data) else {
+        return false;
+    };
+    t.len() == 5 && &t[1] == sha && &t[2] == csig
+}
+
 /// 다시 분석해야 하는지: 색인이 맞고 레코드 파일과 sem 캐시가 모두 있어야 재사용한다 (#760).
 fn rec_hit(
     vol: bool,
@@ -613,7 +625,7 @@ fn rec_hit(
 ) -> bool {
     !vol
         && idx.map.get(lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]))
-        && klaw_rec::recpkl::rec_path(rec_dir, lid).exists()
+        && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), sha, cs)
         && sem_dir.join(format!("{lid}.jsonl")).exists()
 }
 
@@ -893,7 +905,16 @@ fn cmd_run(o: Opts) {
                 dirty = true;
             }
         }
-        let gone: Vec<String> = idx.map.keys().filter(|k| !all_ids.contains(*k)).cloned().collect();
+        // 영속 캐시를 out/sem 심링크로 공유하는 빌드라면 내 입력에 없는 법령의 레코드를 지우지
+        // 않는다. 부분 입력 빌드가 다른 빌드가 쓰는 공용 캐시를 비워 버리기 때문이다 (#911).
+        let shared_sem = std::fs::symlink_metadata(&sem_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let gone: Vec<String> = if shared_sem {
+            vec![]
+        } else {
+            idx.map.keys().filter(|k| !all_ids.contains(*k)).cloned().collect()
+        };
         for lid in gone {
             let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
             idx.map.shift_remove(&lid);

@@ -24,6 +24,26 @@ impl Drop for SyncLockGuard {
     }
 }
 
+/// 스냅샷 읽기(워커 실행·제출) 동안 배타적 동기화를 막는 공유 잠금 (#911).
+/// 잡지 않은 채 입장 검사를 통과하면 실행 중에 별도 프로세스가 스냅샷을 바꿔
+/// 옛 파일과 새 파일이 섞인 입력으로 결과가 만들어지고 옛 핀으로 제출이 통과한다.
+pub struct SnapshotReadGuard(fs::File);
+impl Drop for SnapshotReadGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+pub fn lock_snapshot_read(snap_dir: &Path) -> Result<SnapshotReadGuard, String> {
+    let lock_path = snap_dir.join(SYNC_LOCK_FILE);
+    let f = open_no_follow(&lock_path, false)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    crate::fsatom::flock_shared(&f).map_err(|e| format!("flock {}: {e}", lock_path.display()))?;
+    Ok(SnapshotReadGuard(f))
+}
+
 struct SyncMarkerGuard {
     path: PathBuf,
     remove_on_drop: bool,
@@ -482,10 +502,8 @@ pub fn write_manifest_file(snap_dir: &Path, out_path: &Path) -> Result<String, S
         "manifest_hash": digest,
         "files": entries,
     });
-    let tmp = PathBuf::from(format!("{}.tmp", out_path.display()));
     let text = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, out_path).map_err(|e| e.to_string())?;
+    crate::fsatom::write_atomic_str(out_path, &text)?;
     Ok(digest)
 }
 

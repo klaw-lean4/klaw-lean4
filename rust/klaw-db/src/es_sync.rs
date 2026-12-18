@@ -7,6 +7,115 @@ use std::collections::HashMap;
 use crate::es_index::{article_row_to_es_doc, EsClient};
 use crate::pg_client::{sql_quote_str, PgClient};
 
+/// 같은 consumer 로 동기화·재색인을 돌리는 과정끼리 직렬화하는 잠금 (#911).
+/// 잠금이 없으면 한쪽이 옛 조문을 읽고 멈춘 사이 다른 쪽이 삭제·교체를 반영해 워터마크를 올린 뒤,
+/// 먼저 쪽이 늦게 bulk 를 써서 삭제됐거나 교체된 문서를 되살리고 워터마크는 지나가 재처리되지 않는다.
+pub struct SyncRunLock(Option<std::fs::File>);
+
+impl Drop for SyncRunLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(f) = &self.0 {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc_free_flock(f.as_raw_fd(), 8);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn libc_free_flock(fd: i32, op: i32) -> i32 {
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    unsafe { flock(fd, op) }
+}
+
+fn consumer_lock_path(consumer: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::var("KLAW_ES_SYNC_LOCK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let h = Sha256::digest(consumer.as_bytes());
+    let mut hex = String::new();
+    for b in h.iter().take(12) {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    dir.join(format!("klaw-es-sync-{hex}.lock"))
+}
+
+fn try_acquire_consumer_lock(consumer: &str) -> Result<Option<SyncRunLock>> {
+    check_consumer(consumer)?;
+    let path = consumer_lock_path(consumer);
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("잠금 파일 {} 열기 실패: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if libc_free_flock(f.as_raw_fd(), 2 | 4) == 0 {
+                return Ok(Some(SyncRunLock(Some(f))));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(anyhow::anyhow!("flock {}: {e}", path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        Ok(Some(SyncRunLock(None)))
+    }
+}
+
+pub fn acquire_consumer_lock(consumer: &str) -> Result<SyncRunLock> {
+    check_consumer(consumer)?;
+    let path = consumer_lock_path(consumer);
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("잠금 파일 {} 열기 실패: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if libc_free_flock(f.as_raw_fd(), 2) == 0 {
+                return Ok(SyncRunLock(Some(f)));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::anyhow!("flock {}: {e}", path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        Ok(SyncRunLock(None))
+    }
+}
+
 fn articles_by_mst_sql(mst: &str) -> String {
     format!(
         "SELECT a.mst, a.law_id, l.kind, l.level, v.name AS law_name, \
@@ -245,6 +354,18 @@ fn sync_outbox_inner(
     batch_size: usize,
     bulk_chunk: usize,
 ) -> Result<SyncOutcome> {
+    let _lock = acquire_consumer_lock(consumer)?;
+    sync_outbox_inner_unlocked(pg, es, target_index, consumer, batch_size, bulk_chunk)
+}
+
+fn sync_outbox_inner_unlocked(
+    pg: &PgClient,
+    es: &EsClient,
+    target_index: &str,
+    consumer: &str,
+    batch_size: usize,
+    bulk_chunk: usize,
+) -> Result<SyncOutcome> {
     // 쉼표 목록·와일드카드·상위 경로 형태가 색인 이름 하나로 둔갑하지 못하게 한다 (#740).
     check_index_name("--target", target_index)?;
     check_consumer(consumer)?;
@@ -422,6 +543,7 @@ pub fn full_reindex(
     if new_index == alias {
         bail!("--new-index ({new_index}) 는 --alias ({alias}) 와 같을 수 없습니다");
     }
+    let _lock = acquire_consumer_lock(consumer)?;
     let active_targets = es.get_alias_targets(alias)?;
     if active_targets.iter().any(|idx| idx == new_index) {
         bail!("--new-index ({new_index}) 가 활성 별칭 ({alias}) 대상이므로 선삭제할 수 없습니다");
@@ -473,7 +595,7 @@ pub fn full_reindex(
     // refresh_interval=-1 상태에서 벌크 색인한 문서가 sync_outbox의 _delete_by_query에 보이도록 선행 refresh (#536)
     es.refresh(new_index)?;
     set_sync_state(pg, consumer, start_seq, new_index)?;
-    let catchup_outcome = sync_outbox_inner(pg, es, new_index, consumer, 200, 500)?;
+    let catchup_outcome = sync_outbox_inner_unlocked(pg, es, new_index, consumer, 200, 500)?;
     let catchup = catchup_outcome.report;
     // 별칭을 전환하기 전에 실제 문서 수를 대조한다. 어긋나면 전환도,
     // refresh 간격 복원도 하지 않은 채 오류를 내 재실행할 수 있게 둔다 (#740).
@@ -1466,5 +1588,18 @@ mod tests {
             ])),
             2
         );
+    }
+
+    /// #911: 같은 consumer 로 두 과정이 겹쳐 돌면 한쪽의 늦은 bulk 가 삭제·교체된 문서를 되살린다.
+    #[test]
+    fn issue_911_sync_consumer_lock_excludes_second_process() {
+        let c = format!("es-lock-test-911-{}", std::process::id());
+        let l1 = try_acquire_consumer_lock(&c).unwrap().expect("첫 잠금");
+        assert!(
+            try_acquire_consumer_lock(&c).unwrap().is_none(),
+            "다른 과정이 같은 consumer 동기화에 동시에 들어갈 수 있다"
+        );
+        drop(l1);
+        assert!(try_acquire_consumer_lock(&c).unwrap().is_some());
     }
 }

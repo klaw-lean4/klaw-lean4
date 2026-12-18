@@ -15,7 +15,7 @@ use klaw_rec::util::{truthy, R};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// 순환 판정 노드: 법령 id · 조 · 항 · 호. 조 단위로 묶으면 같은 조의 다른 항을 준용하는 간선도
@@ -660,19 +660,51 @@ pub fn propagate_reported(
                 Err(e) => return Err(format!("{}: {e}", p.display())),
             };
             undo.push((p.clone(), prev));
-            let mut f = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            f.write_all(body).map_err(|e| e.to_string())?;
+            // 중단 뒤 다시 실행해도 같은 규범이 중복되지 않게, 기존 줄과 같은 내용은 다시 쓰지 않는다.
+            // 마지막 줄이 잘려 있으면 그 조각을 버리고 완전한 줄 경계에서만 이어 쓴다 (#911).
+            let mut f = OpenOptions::new().create(true).read(true).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let mut existing = Vec::new();
+            f.read_to_end(&mut existing).map_err(|e| e.to_string())?;
+            let cut = existing.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
+            if cut != existing.len() {
+                f.set_len(cut as u64).map_err(|e| e.to_string())?;
+                existing.truncate(cut);
+            }
+            let have: HashSet<&[u8]> = existing
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .collect();
+            let mut add = Vec::new();
+            for line in body.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                if !have.contains(line) {
+                    add.extend_from_slice(line);
+                    add.push(b'\n');
+                }
+            }
+            if !add.is_empty() {
+                use std::io::Seek;
+                f.seek(std::io::SeekFrom::Start(cut as u64)).map_err(|e| e.to_string())?;
+                f.write_all(&add).map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+            }
             f.flush().map_err(|e| e.to_string())?;
         }
         if !audit_body.is_empty() {
-            // 감사 기록은 임시 파일에 다 쓴 뒤 이름을 바꾼다
-            let tmp = env.out.join(format!("junyong_audit.jsonl.tmp-{}", std::process::id()));
+            // 감사 기록은 고유 임시 파일에 다 쓰고 fsync 한 뒤 이름을 바꾼다
+            static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = env.out.join(format!("junyong_audit.jsonl.tmp-{}-{seq}", std::process::id()));
             let staged = (|| -> R<()> {
                 let f = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
                 let mut f = BufWriter::new(f);
                 f.write_all(&audit_body).map_err(|e| e.to_string())?;
                 f.flush().map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, &audit_path).map_err(|e| format!("{}: {e}", audit_path.display()))
+                f.get_ref().sync_all().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &audit_path).map_err(|e| format!("{}: {e}", audit_path.display()))?;
+                if let Ok(df) = std::fs::File::open(&env.out) {
+                    let _ = df.sync_all();
+                }
+                Ok(())
             })();
             if let Err(e) = staged {
                 return Err(match std::fs::remove_file(&tmp) {
@@ -911,6 +943,39 @@ mod tests {
             let body = std::fs::read_to_string(e.unwrap().path()).unwrap();
             assert!(body.is_empty(), "롤백되지 않은 샤드 규범이 남음: {body}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #911: 첫 append 뒤 중단되고 재실행되면 같은 규범이 중복되거나, 잘린 마지막 줄에
+    /// 다음 append 가 붙어 깨진 JSONL 이 남았다.
+    #[test]
+    fn issue_911_rerun_after_partial_append_is_idempotent_and_repairs_tail() {
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_911_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!(
+                "{}\n",
+                json!({"ok": true, "law": "L2", "art": 3000, "para": 1, "item": 0, "mok": 0, "unit": "para", "role": "main", "sent": 1, "readings": 1, "refs": [], "text": "위원장은 지급하여야 한다", "ir": [{"mod": "OBL", "subj": "위원장", "obj": "", "verb": "지급하여야 한다", "conds": [], "args": [], "excs": []}]})
+            ),
+        )
+        .unwrap();
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
+        let e = edge(json!({}));
+        assert_eq!(propagate(&[e.clone()], &src_laws, &HashMap::new(), &env).unwrap(), 1);
+        let shard = std::fs::read_dir(dir.join("shards")).unwrap().next().unwrap().unwrap().path();
+        let first = std::fs::read_to_string(&shard).unwrap();
+        assert_eq!(first.lines().count(), 1);
+        // 중단으로 마지막 줄 일부가 잘린 상황을 만든다
+        std::fs::OpenOptions::new().append(true).open(&shard).unwrap().write_all(b"{\"partial\":").unwrap();
+        assert_eq!(propagate(&[e], &src_laws, &HashMap::new(), &env).unwrap(), 1);
+        let second = std::fs::read_to_string(&shard).unwrap();
+        let lines: Vec<&str> = second.lines().collect();
+        assert_eq!(lines.len(), 1, "재실행에서 규범이 중복되거나 조각이 남으면 안 됨: {second}");
+        serde_json::from_str::<Value>(lines[0]).expect("샤드 줄이 완전한 JSON 이어야 함");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

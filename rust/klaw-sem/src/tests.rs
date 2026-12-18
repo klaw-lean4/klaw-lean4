@@ -477,3 +477,40 @@ fn issue_760_option_signature_rejects_fifo() {
     assert!(r.is_err(), "FIFO는 서명 오류여야 함: {r:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #911: 색인이 맞고 파일이 있어도 내용이 다른 입력의 레코드면 캐시 히트로 보면 안 된다.
+#[test]
+fn issue_911_rec_hit_verifies_record_file_contents() {
+    let d = tmp_dir("rec_hit_content");
+    let rec_dir = d.join("_rec");
+    let sem_dir = d.join("sem");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    std::fs::create_dir_all(&sem_dir).unwrap();
+    std::fs::write(sem_dir.join("L1.jsonl"), "{}\n").unwrap();
+    let sha: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("sha-current".into());
+    let cs: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ctx".into());
+    let sig: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("sig".into());
+    let mut idx = klaw_rec::recpkl::Index { ver: klaw_rec::recpkl::P::None, map: Default::default() };
+    idx.map.insert("L1".into(), klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]));
+    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &sha, &cs, &sig), "파일이 없으면 히트가 아니다");
+    // 다른 세대의 레코드 파일이 놓여 있다
+    let stale = klaw_rec::recpkl::P::Tuple(vec![
+        klaw_rec::recpkl::P::Str("other-ver".into()),
+        klaw_rec::recpkl::P::Str("sha-other".into()),
+        cs.clone(),
+        klaw_rec::recpkl::P::Tuple(vec![]),
+        klaw_rec::recpkl::P::Tuple(vec![]),
+    ]);
+    std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&stale)).unwrap();
+    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &sha, &cs, &sig), "내용이 다른 레코드 파일을 히트로 읽었다");
+    let good = klaw_rec::recpkl::P::Tuple(vec![
+        klaw_rec::recpkl::P::Str("ver".into()),
+        sha.clone(),
+        cs.clone(),
+        klaw_rec::recpkl::P::Tuple(vec![]),
+        klaw_rec::recpkl::P::Tuple(vec![]),
+    ]);
+    std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
+    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &sha, &cs, &sig));
+    let _ = std::fs::remove_dir_all(&d);
+}

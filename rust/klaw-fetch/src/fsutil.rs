@@ -69,6 +69,79 @@ pub fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
     res
 }
 
+/// 파일 잠금(flock). 핸들이 drop 될 때 풀린다. `EINTR` 은 재시도한다 (#911).
+pub struct FileLock(std::fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            unsafe {
+                let _ = flock(self.0.as_raw_fd(), 8);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn flock_lock(path: &Path, operation: i32) -> Result<FileLock> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+        }
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open lock {}", path.display()))?;
+    loop {
+        if unsafe { flock(f.as_raw_fd(), operation) } == 0 {
+            return Ok(FileLock(f));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(anyhow!("flock {}: {e}", path.display()));
+    }
+}
+
+#[cfg(unix)]
+pub fn lock_exclusive_file(path: &Path) -> Result<FileLock> {
+    flock_lock(path, 2)
+}
+
+#[cfg(unix)]
+pub fn lock_shared_file(path: &Path) -> Result<FileLock> {
+    flock_lock(path, 1)
+}
+
+#[cfg(not(unix))]
+pub fn lock_exclusive_file(path: &Path) -> Result<FileLock> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open lock {}", path.display()))?;
+    Ok(FileLock(f))
+}
+
+#[cfg(not(unix))]
+pub fn lock_shared_file(path: &Path) -> Result<FileLock> {
+    lock_exclusive_file(path)
+}
+
 /// 본문 파일명(`<serial>.xml`)으로 안전하게 쓸 수 있는 단일 경로 컴포넌트인지 검사한다 (#635).
 pub fn is_safe_serial(s: &str) -> bool {
     if s.is_empty() || s == "." || s == ".." || s.contains("..") {

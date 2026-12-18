@@ -227,9 +227,9 @@ impl Coordinator {
             .write(true)
             .open(&self.lock_path)
             .map_err(|e| e.to_string())?;
-        let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err("flock LOCK_EX failed".into());
+        let rc = crate::fsatom::flock_exclusive(&lf);
+        if let Err(e) = rc {
+            return Err(format!("flock LOCK_EX failed: {e}"));
         }
         let result = (|| -> Result<T, String> {
             let mut st: CoordState = if self.state_path.is_file() {
@@ -240,10 +240,8 @@ impl Coordinator {
             };
             let out = f(&mut st)?;
             st.validate_finite()?;
-            let tmp = self.state_path.with_extension("tmp");
             let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
-            fs::write(&tmp, txt).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, &self.state_path).map_err(|e| e.to_string())?;
+            crate::fsatom::write_atomic_str(&self.state_path, &txt)?;
             Ok(out)
         })();
         unsafe {
@@ -278,9 +276,10 @@ impl Coordinator {
                 "updated_at": now,
                 "workers": rows,
             });
-            let tmp = self.workers_summary_path.with_extension("tmp");
             if let Ok(txt) = serde_json::to_string(&payload) {
-                let _ = fs::write(&tmp, txt).and_then(|_| fs::rename(&tmp, &self.workers_summary_path));
+                if let Err(e) = crate::fsatom::write_atomic_str(&self.workers_summary_path, &txt) {
+                    eprintln!("coordinator: workers summary write failed: {e}");
+                }
             }
         }
         rows

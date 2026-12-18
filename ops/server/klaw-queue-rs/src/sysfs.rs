@@ -173,18 +173,65 @@ pub fn current_user() -> String {
     uid_str
 }
 
-pub fn flock_blocking(file: &File, how: i32) -> std::io::Result<()> {
-    let rc = unsafe { flock(file.as_raw_fd(), how) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+/// `EINTR` 로 중단된 호출을 다시 시도한다. 큐 프로세스는 SIGTERM/SIGHUP/SIGINT 핸들러를
+/// 설치하므로 잠금을 기다리는 동안 신호가 오면 flock 이 EINTR 로 실패할 수 있다 (#911).
+fn retry_eintr<T, F: FnMut() -> std::io::Result<T>>(mut f: F) -> std::io::Result<T> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
     }
 }
 
+pub fn flock_blocking(file: &File, how: i32) -> std::io::Result<()> {
+    retry_eintr(|| {
+        if unsafe { flock(file.as_raw_fd(), how) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
 pub fn try_flock(file: &File, how: i32) -> bool {
-    let rc = unsafe { flock(file.as_raw_fd(), how | LOCK_NB) };
-    rc == 0
+    retry_eintr(|| {
+        if unsafe { flock(file.as_raw_fd(), how | LOCK_NB) } == 0 {
+            Ok(true)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod flock_tests {
+    use super::*;
+
+    #[test]
+    fn retry_eintr_retries_interrupted_and_preserves_result() {
+        let mut calls = 0;
+        let got = retry_eintr(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!(got, 7);
+        assert_eq!(calls, 3);
+        let mut calls = 0;
+        let err = retry_eintr::<(), _>(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 }
 
 pub fn clear_cloexec(file: &File) {

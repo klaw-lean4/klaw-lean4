@@ -9,6 +9,7 @@ use klaw_remote::coordinator::{Coordinator, JobSpec};
 use klaw_remote::dispatch::{dispatch_sem_shards, reconcile_late_shard_result};
 use klaw_remote::pinning::{
     InputPin, SYNCING_MARKER, is_syncing, snapshot_manifest, sync_snapshot, toolchain_hash, verify_pin,
+    write_manifest_file,
 };
 use klaw_remote::worker::{AdmissionPolicy, RemoteWorker};
 use std::collections::HashMap;
@@ -597,8 +598,8 @@ fn test_622_io_error_preserves_local_buffer_and_lease() {
         .lease
         .unwrap();
 
-    // 1) blob 임시 경로에 디렉터리를 만들어 blob 쓰기 I/O 실패(EISDIR)를 유도
-    let blob_blocker = coord.store.blob_path(&sha).with_extension("tmp");
+    // 1) blob 경로 자리에 디렉터리를 만들어 blob 쓰기 I/O 실패(EISDIR)를 유도
+    let blob_blocker = coord.store.blob_path(&sha);
     fs::create_dir_all(&blob_blocker).unwrap();
 
     let resp = coord
@@ -620,7 +621,7 @@ fn test_622_io_error_preserves_local_buffer_and_lease() {
     // 2) blob 장애 해소 후 shard 메타 쓰기 실패(EISDIR)에서도 io_error 및 버퍼 보존 확인
     fs::remove_dir_all(&blob_blocker).unwrap();
     let meta_safe = &sha256_hex(b"p00")[..24];
-    let meta_blocker = td.path().join(format!("coord/cas/shards/{meta_safe}.tmp"));
+    let meta_blocker = td.path().join(format!("coord/cas/shards/{meta_safe}.json"));
     fs::create_dir_all(&meta_blocker).unwrap();
     let (sent_meta_err, rem_meta_err) = buf.flush(|item, bytes| {
         coord.submit_result(&item.job_id, "worker-a", &item.token, &item.pin, bytes, &item.sha256, Some(1018.0))
@@ -836,4 +837,117 @@ fn test_703_duplicate_enqueue_nan_traversal_corrupt_meta_dispatch_and_expired_bu
     assert_eq!(u3.status, "determinism_failed");
     assert_eq!(u3.reconciled.as_deref(), Some("mismatch"));
 }
+
+/// #911: 코디네이터 상태 파일의 고정 `.tmp` 자리에 심은 링크를 따라 대상을 절삭하고, 0600 권한을
+/// umask 기본값으로 되돌렸다. 고유 임시 파일·권한 승계·fsync 로 바뀌었는지 확인한다.
+#[test]
+fn issue_911_coordinator_state_write_does_not_follow_tmp_symlink_and_keeps_mode() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let td = TempDir::new("911_coord");
+    let coord = Coordinator::new(td.path().join("coord"), 600.0, 60.0).unwrap();
+    let pin = InputPin::new("p00", "c1", "s1", "t1");
+    coord.enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1.0)).unwrap();
+    fs::set_permissions(&coord.state_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let victim = td.path().join("victim.txt");
+    fs::write(&victim, b"original").unwrap();
+    let old_tmp = coord.state_path.with_extension("tmp");
+    let _ = fs::remove_file(&old_tmp);
+    symlink(&victim, &old_tmp).unwrap();
+    coord.enqueue_job("j2", "p01", pin, JobSpec::default(), Some(2.0)).unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"original", "미리 심은 tmp 링크 대상을 절삭했다");
+    let mode = fs::metadata(&coord.state_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "운영자가 조인 권한이 풀렸다");
+}
+
+/// #911: 버퍼 재enqueue 가 이미 meta 가 참조하는 blob 을 제자리에서 절삭하지 않는지,
+/// 고정 tmp 링크를 따르지 않는지 확인한다.
+#[test]
+fn issue_911_result_buffer_enqueue_is_atomic_and_ignores_tmp_symlink() {
+    use std::os::unix::fs::symlink;
+    let td = TempDir::new("911_buf");
+    let buf = ResultBuffer::new(td.path().join("buf")).unwrap();
+    let pin = InputPin::new("p00", "c1", "s1", "t1");
+    let data = b"payload-v1";
+    let sha = sha256_hex(data);
+    let meta = buf.enqueue("j1", "p00", "tok", pin.clone(), data, &sha).unwrap();
+    let blob_name = fs::read_to_string(&meta).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&blob_name).unwrap();
+    let blob = buf.root.join(v["blob"].as_str().unwrap());
+    assert_eq!(fs::read(&blob).unwrap(), data);
+    // 고정 tmp 자리에 링크를 심고 재enqueue
+    let victim = td.path().join("victim.txt");
+    fs::write(&victim, b"original").unwrap();
+    let old_tmp = meta.with_extension("tmp");
+    let _ = fs::remove_file(&old_tmp);
+    symlink(&victim, &old_tmp).unwrap();
+    let data2 = b"payload-v2";
+    buf.enqueue("j1", "p00", "tok", pin, data2, &sha).unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"original", "tmp 링크 대상을 절삭했다");
+    assert_eq!(fs::read(&blob).unwrap(), data2, "재enqueue 가 blob 을 갱신하지 않았다");
+    assert_eq!(buf.count(), 1);
+}
+
+/// #911: 매니페스트 쓰기도 고정 `.tmp` 링크를 따라가 절삭했다.
+#[test]
+fn issue_911_manifest_write_does_not_follow_tmp_symlink() {
+    use std::os::unix::fs::symlink;
+    let td = TempDir::new("911_manifest");
+    let snap = td.path().join("snap");
+    fs::create_dir_all(&snap).unwrap();
+    fs::write(snap.join("a.txt"), "hi").unwrap();
+    let out = td.path().join("manifest.json");
+    let victim = td.path().join("victim.txt");
+    fs::write(&victim, b"original").unwrap();
+    symlink(&victim, td.path().join("manifest.json.tmp")).unwrap();
+    write_manifest_file(&snap, &out).unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"original");
+    assert!(out.is_file());
+}
+
+/// #911: 입장 검사 뒤 실행 중에 스냅샷이 바뀌면 옛 핀으로 제출을 통과시키지 않고 리스를 반납해야 한다.
+#[test]
+fn issue_911_worker_rehashes_snapshot_and_rejects_changed_input() {
+    let td = TempDir::new("911_toctou");
+    let src = td.path().join("src");
+    let snap = td.path().join("snap");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("law.jsonl"), "v1\n").unwrap();
+    let (ok, _, hash) = sync_snapshot(&src, &snap, false);
+    assert!(ok);
+    let pin = InputPin::new("p00", "c1", &hash, "t1");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+    coord.enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(100.0)).unwrap();
+    let worker = RemoteWorker::new(
+        "worker-a",
+        4.0,
+        4096,
+        false,
+        &snap,
+        td.path().join("buf"),
+        pin,
+        AdmissionPolicy::default(),
+    )
+    .unwrap();
+    let err = worker
+        .step(
+            Some(&coord),
+            |_job, out| {
+                // 실행 중 별도 과정이 스냅샷을 바꾼 상황
+                fs::write(snap.join("law.jsonl"), "v2\n").unwrap();
+                fs::write(out.join("r.jsonl"), "{}\n").map_err(|e| e.to_string())
+            },
+            &td.path().join("work"),
+            12,
+            10.0,
+            Some(50.0),
+            Some(101.0),
+            true,
+        )
+        .unwrap_err();
+    assert!(err.contains("snapshot hash mismatch"), "{err}");
+    let job = coord.get_job("j1").unwrap().unwrap();
+    assert_eq!(job.state, "queued", "바뀐 입력 결과를 제출하지 않고 리스를 반납해야 함");
+    assert!(job.lease.is_none());
+}
+
 

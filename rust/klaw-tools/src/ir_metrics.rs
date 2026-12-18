@@ -1151,6 +1151,8 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 }
 
 pub fn upsert(path: &Path, row: &Value) -> Result<(), String> {
+    // 읽기·판정·쓰기 사이에 다른 프로세스가 넣은 행을 덮어쓰지 않도록 직렬화한다 (#911).
+    let _lock = crate::filelock::lock_exclusive(&crate::filelock::sibling_lock_path(path))?;
     let _ = read_rows(path)?;
     let old = if path.is_file() {
         fs::read_to_string(path).map_err(|e| e.to_string())?
@@ -1440,6 +1442,41 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_911_concurrent_upsert_does_not_lose_rows() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_upsert_911_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut hs = vec![];
+        for t in 0..2u32 {
+            let p = path.clone();
+            let b = barrier.clone();
+            hs.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..15u32 {
+                    let commit = format!("{:040x}", (t as u64) * 1000 + i as u64 + 1);
+                    let row = json!({
+                        "schema": 1,
+                        "finished": "2026-12-14T12:00:00+09:00",
+                        "commit": commit,
+                        "snapshot": {"date": "2026-12-09", "sha256": null},
+                        "corpora": {"law": {"laws": 1}},
+                        "build": {}
+                    });
+                    upsert(&p, &row).unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let rows = read_rows(&path).unwrap();
+        assert_eq!(rows.len(), 30, "겹친 upsert 가 서로의 행을 덮어썼다");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn check_row_validates_schema() {

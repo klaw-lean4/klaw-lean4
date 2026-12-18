@@ -22,7 +22,7 @@ use nts::{
 use rate::RateLimiter;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -179,6 +179,8 @@ fn load_cgm_items(
     }
 
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dup = 0usize;
     let f = fs::File::open(catalog)?;
     for line in BufReader::new(f).lines() {
         let ln = line?;
@@ -198,6 +200,12 @@ fn load_cgm_items(
                 "unsafe serial '{serial}' in {}; refusing to write outside the staging directory",
                 catalog.display()
             ));
+        }
+        // 같은 serial 이 다른 메타데이터로 두 번 있으면 두 태스크가 같은 staging 파일을
+        // rename 으로 경합해 결과가 비결정적이고 OK 가 두 번 세어진다 (#911).
+        if !seen.insert(serial.clone()) {
+            dup += 1;
+            continue;
         }
         let dst = staging_xml_path(staging, &serial)?;
         if is_valid_nts_xml(&dst, "CgmExpcService") {
@@ -236,6 +244,9 @@ fn load_cgm_items(
             dcm_id,
             meta,
         });
+    }
+    if dup > 0 {
+        log_line(&format!("duplicate serials skipped: {dup}"));
     }
     Ok(out)
 }
@@ -374,6 +385,8 @@ async fn main() -> Result<()> {
             }
 
             let mut serials = Vec::new();
+            let mut seen_serials: HashSet<String> = HashSet::new();
+            let mut dup_serials = 0usize;
             {
                 let f = fs::File::open(&catalog)?;
                 for line in BufReader::new(f).lines() {
@@ -398,12 +411,21 @@ async fn main() -> Result<()> {
                             catalog.display()
                         ));
                     }
+                    // 중복 serial 은 한 번만 스폰한다(#911). 둘이 같은 staging 경로에 rename 으로
+                    // 경합하면 마지막에 끝난 쪽이 비결정적으로 남고 둘 다 OK 로 세어진다.
+                    if !seen_serials.insert(s.clone()) {
+                        dup_serials += 1;
+                        continue;
+                    }
                     let out = staging_xml_path(&staging, &s)?;
                     if is_valid_nts_xml(&out, "PrecService") {
                         continue;
                     }
                     serials.push(s);
                 }
+            }
+            if dup_serials > 0 {
+                log_line(&format!("duplicate serials skipped: {dup_serials}"));
             }
             if let Some(lim) = limit {
                 serials.truncate(lim);
@@ -481,9 +503,7 @@ async fn main() -> Result<()> {
                     );
                 }));
             }
-            for h in handles {
-                let _ = h.await;
-            }
+            join_batch_handles(handles, &fail_cnt).await;
             let stopped = stop.load(Ordering::Relaxed);
             let failed = fail_cnt.load(Ordering::Relaxed);
             log_line(&format!(
@@ -598,9 +618,7 @@ async fn main() -> Result<()> {
                     );
                 }));
             }
-            for h in handles {
-                let _ = h.await;
-            }
+            join_batch_handles(handles, &fail_cnt).await;
             let stopped = stop.load(Ordering::Relaxed);
             let failed = fail_cnt.load(Ordering::Relaxed);
             log_line(&format!(
@@ -614,6 +632,18 @@ async fn main() -> Result<()> {
                 std::process::exit(code);
             }
             Ok(())
+        }
+    }
+}
+
+/// 배치 태스크를 모두 기다린다. 패닉·취소로 끝난 태스크(JoinError)는 어느 카운터도 올리지
+/// 않으므로 실패로 승격한다. 그러지 않으면 수집되지 않은 항목이 있는데도 fail=0 으로
+/// DONE 표지가 쓰이고 종료 코드 0 이 된다 (#911).
+async fn join_batch_handles(handles: Vec<tokio::task::JoinHandle<()>>, fail_cnt: &AtomicUsize) {
+    for h in handles {
+        if let Err(e) = h.await {
+            fail_cnt.fetch_add(1, Ordering::Relaxed);
+            log_line(&format!("task join error (counted as failure): {e}"));
         }
     }
 }
@@ -855,5 +885,18 @@ mod tests {
         assert!(done.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_batch_handles_counts_panics_as_failures() {
+        let fail_cnt = AtomicUsize::new(0);
+        let handles = vec![
+            tokio::spawn(async {}),
+            tokio::spawn(async {
+                panic!("boom in batch task");
+            }),
+        ];
+        join_batch_handles(handles, &fail_cnt).await;
+        assert_eq!(fail_cnt.load(Ordering::Relaxed), 1);
     }
 }
