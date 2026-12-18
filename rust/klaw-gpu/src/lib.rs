@@ -20,14 +20,17 @@ pub use device::{
     global_gpu_context, release_global_gpu_context, GpuBackendKind, GpuContext,
 };
 pub use earley::{
-    earley_parse_batch, earley_parse_wire_req, lattice_to_pos_masks, EarleyBackend, EarleyOutcome,
+    earley_parse_batch, earley_parse_wire_req, earley_parse_wire_req_with_backends,
+    lattice_to_pos_masks, EarleyBackend, EarleyOutcome,
 };
+pub use ksem_earley::{Grammar, Limits, Rule};
 pub use klaw_norm::cert::{
     BatchNormSatReq, BatchNormSatResp, NormSatCert, NormSatProblem, SatWitness, UnsatRes,
     KNR1_MAGIC, KNS1_MAGIC, MAX_NORM_SAT_ATOMS,
 };
 pub use norm_sat::{norm_sat_solve_batch, norm_sat_solve_wire_req, NormSatBackend};
 pub use wire::{
-    grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp, WireError,
-    KEB1_MAGIC, KER1_MAGIC,
+    decode_earley_job_payload, decode_grammar, encode_grammar, grammar_sha256, BatchEarleyReq,
+    BatchEarleyResp, BucketLen, EarleyItemResp, EarleyJobPayload, EarleyPayloadError, WireError,
+    KEB1_MAGIC, KEB2_MAGIC, KER1_MAGIC, KGR1_MAGIC,
 };

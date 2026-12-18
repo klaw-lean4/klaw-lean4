@@ -7,9 +7,10 @@
 //! 5. 10만 문장 이상 대량 배치 스트리밍 0-Diff 및 VRAM 상한 검증 (`--ignored --release`)
 
 use klaw_gpu::{
-    cyk_parse_batch, earley_parse_batch, earley_parse_wire_req, global_gpu_context, grammar_sha256,
+    cyk_parse_batch, decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
+    earley_parse_wire_req_with_backends, global_gpu_context, grammar_sha256,
     lattice_to_pos_masks, release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen,
-    GpuBackendKind, GpuContext,
+    EarleyJobPayload, EarleyPayloadError, GpuBackendKind, GpuContext,
 };
 use klaw_knp::np::{gram_only, K};
 use ksem_earley::{extract_dag, recognize_with};
@@ -179,6 +180,61 @@ fn wire_keb1_ker1_roundtrip_and_tamper_detection() {
 
     rbytes[8] ^= 0x80;
     assert!(BatchEarleyResp::decode(&rbytes).is_err());
+}
+
+#[test]
+fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
+    let t = &*TABLES;
+    let g = &t.grammar;
+    let gsha = grammar_sha256(g);
+    let s_sym = t.sym_id["S"] as u8;
+
+    let sample = collect_corpus_lattices();
+    let sents: Vec<(Vec<Vec<usize>>, Vec<u64>)> = sample
+        .iter()
+        .filter(|(lat, sid)| *sid == s_sym as usize && BucketLen::for_len(lat.len()) == Some(BucketLen::B16))
+        .take(16)
+        .map(|(lat, _)| (lat.clone(), lattice_to_pos_masks(lat)))
+        .collect();
+    assert!(!sents.is_empty());
+
+    let req = BatchEarleyReq {
+        bucket_max_len: 16,
+        start_sym: s_sym,
+        grammar_sha256: gsha,
+        sentences: sents.iter().map(|(_, m)| m.clone()).collect(),
+    };
+    // 문법 본문(KGR1)을 싣는 KEB2 페이로드가 왕복되고, 해석한 문법·요청으로 실행되어야 한다.
+    let payload = EarleyJobPayload { grammar: g.clone(), request: req.clone() };
+    let bytes = payload.encode().expect("KEB2 encode");
+    assert_eq!(&bytes[0..4], b"KEB2");
+    let decoded = decode_earley_job_payload(&bytes).expect("KEB2 decode");
+    assert_eq!(decoded.request, req);
+    assert_eq!(grammar_sha256(&decoded.grammar), gsha);
+
+    let (resp, backends) =
+        earley_parse_wire_req_with_backends(&decoded.grammar, &decoded.request).expect("KEB2 실행");
+    assert_eq!(backends.len(), sents.len());
+    assert_eq!(resp, earley_parse_wire_req(g, &req).expect("KEB1 직접 실행"));
+
+    // CPU 참조 구현(ksem-earley)과 parsed/best_prefix/DAG 노드 번호까지 일치해야 한다.
+    for (idx, (lat, _)) in sents.iter().enumerate() {
+        let cpu = recognize_with(g, lat, s_sym as usize, true).expect("cpu recognize");
+        let item = &resp.items[idx];
+        assert_eq!(item.parsed, cpu.parsed(s_sym as usize), "parsed mismatch at {idx}");
+        assert_eq!(item.best_prefix as usize, cpu.best_prefix(), "best_prefix mismatch at {idx}");
+        if item.parsed {
+            assert_eq!(item.dag, extract_dag(&cpu, s_sym as usize), "dag mismatch at {idx}");
+        }
+    }
+
+    // 레거시 KEB1은 하위 호환으로 디코딩되지만 문법이 없어 명시 실패한다.
+    let legacy = req.encode().expect("KEB1 encode");
+    assert_eq!(BatchEarleyReq::decode(&legacy).expect("KEB1 decode"), req);
+    assert_eq!(
+        decode_earley_job_payload(&legacy).err(),
+        Some(EarleyPayloadError::MissingGrammar)
+    );
 }
 
 #[test]
