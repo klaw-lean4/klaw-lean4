@@ -323,7 +323,7 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
     let mut same = None;
     if matches!(t[s], '같' | '이' | '동') {
         // 앞이 한글이면 복합어 일부(`공동호`, `이동항`, `간이조`, `똑같은호`)이므로 상대 표지가 아니다 (#861, #874).
-        if s > 0 && is_hangul_char(t[s - 1]) {
+        if s > 0 && is_hangul_ch(t[s - 1]) {
             return None;
         }
         let mut j = s;
@@ -356,7 +356,7 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
         return None;
     }
     // 앞이 한글이면 낱말의 일부(`제1호가목`, `나무과목`)로 보고 맞추지 않는다.
-    if same.is_none() && m > 0 && is_hangul_char(t[m - 1]) {
+    if same.is_none() && m > 0 && is_hangul_ch(t[m - 1]) {
         return None;
     }
     // 목 뒤가 복합명사(`가목적`, `가목록`, `다목표`)이면 목이 아니다 (#861).
@@ -366,9 +366,6 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
     Some(MokPi { start: s, end: mok_ch + 1, same, m })
 }
 
-fn is_hangul_char(c: char) -> bool {
-    ('가'..='힣').contains(&c)
-}
 
 /// 목 단독 참조 전체(글자 순서).
 pub fn find_mok_iter(t: &[char]) -> Vec<MokPi> {
