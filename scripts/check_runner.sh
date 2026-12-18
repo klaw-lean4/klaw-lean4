@@ -8,7 +8,16 @@ pending_count=0
 record_pipeline_errors() {
   local label=$1 status
   shift
+  # 상태가 없거나 숫자가 아니면 파이프라인 판정 자체가 깨진 것이므로 침묵 통과시키지 않는다 (#776).
+  if [ "$#" -eq 0 ]; then
+    record_failure "$label (파이프라인 상태 없음)"
+    return 0
+  fi
   for status in "$@"; do
+    if ! [[ "$status" =~ ^[0-9]+$ ]]; then
+      record_failure "$label (파이프라인 상태가 숫자가 아님: $status)"
+      return 0
+    fi
     if [ "$status" -ge 2 ]; then
       record_failure "$label (exit $status)"
       return 0
