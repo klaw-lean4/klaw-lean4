@@ -550,7 +550,7 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
         let pc_s = pc.to_string_lossy().into_owned();
         if let Ok(refs) = pickle::scan(&pc_s) {
             let _ = pickle::stream_entries(&pc_s, &refs, &|v| v == parse_ver, &mut |k, v| {
-                if let (PV::Str(sha), PV::Tuple(t)) = (k, v) {
+                if let (PV::Str(sha), PV::Tuple(t)) = (&k, &v) {
                     if t.len() == 3 {
                         let name = match &t[1] {
                             PV::Str(s) => s.clone(),
@@ -566,7 +566,7 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
                                 }
                             }
                         }
-                        cached_name_kind.insert(sha, (name, kind));
+                        cached_name_kind.insert(sha.clone(), (name, kind));
                     }
                 }
                 Ok(())

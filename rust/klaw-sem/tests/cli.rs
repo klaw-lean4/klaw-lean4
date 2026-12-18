@@ -4,7 +4,10 @@
 //! 경로를 넘겨주므로, `cargo build` 를 먼저 돌리지 않은 `cargo test` 에서도 늘 실행된다.
 
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::process::Command;
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
@@ -312,4 +315,18 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
     assert!(p_ctx < p_ord && p_ord < p_sem, "law_errors 는 입력 법령 순서를 지켜야 함: {cov_raw}");
 
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #904: 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다.
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_usage_error_904() {
+    let out = Command::new(env!("CARGO_BIN_EXE_klaw-sem"))
+        .arg(std::ffi::OsString::from_vec(vec![b'x', 0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("UTF-8"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
 }

@@ -5,7 +5,6 @@
 //! 키워드는 낱말 경계로 보고, 가장 최근 줄을 남긴다 (#733).
 
 use klaw_ops::{home_dir, notify_discord, one_line, read_env_file, run_cmd, GREEN, YELLOW};
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::process;
@@ -52,6 +51,30 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(opts)
+}
+
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 알림·종료 코드를 해치지 않는다(#904).
+fn print_safe(title: &str, lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(w, "{title}");
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -286,10 +309,17 @@ fn boot_id() -> String {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("{USAGE}");
+            process::exit(2);
+        }
+    };
     let opts = match parse_args(&args) {
         Ok(o) if o.help => {
-            println!("{USAGE}");
+            print_safe(USAGE, &[]);
             return;
         }
         Ok(o) => o,
@@ -313,22 +343,27 @@ fn main() {
     // 정상 부팅 보고가 환경 탓에 경고로 보일 수 있다 (#912).
     let warn = problem;
 
-    println!("{title}");
-    for l in &lines {
-        println!("{l}");
+    // 알림을 먼저 보낸다. 예전에는 인쇄가 먼저라 stdout 이 닫혀 있으면 알림이 나가지 않았다(#904).
+    // 진단·보고를 마쳤으면 지난 부팅 오류만으로는 성공(0)이다(#912). 전송 실패는 3,
+    // 오류와 전송 실패가 겹치면 4, 진단 자체가 실패하면 1 로 구분한다.
+    let notify_failed = if opts.dry {
+        false
+    } else {
+        !notify_discord(&cfg, &title, if warn { YELLOW } else { GREEN }, &lines)
+    };
+    if notify_failed {
+        eprintln!("klaw-boot-report: Discord 알림을 보내지 못했습니다");
     }
-    let mut notify_failed = false;
-    if !opts.dry {
-        if !notify_discord(&cfg, &title, if warn { YELLOW } else { GREEN }, &lines) {
-            eprintln!("klaw-boot-report: Discord 알림을 보내지 못했습니다");
-            notify_failed = true;
-        }
-    }
-    // 진단과 보고를 마쳤으면 지난 부팅 오류를 찾았더라도 boot-report 자체는 성공이다 (#912).
-    // 종료 코드 1 은 진단·전달이 실패했을 때만 쓴다(유닛의 Restart=on-failure·OnFailure 가 잘못 깨우지 않게).
+    print_safe(&title, &lines);
     let diagnosis_failed = matches!(prev, PrevBoot::Unavailable(_));
-    if notify_failed || diagnosis_failed {
-        process::exit(1);
+    let code = match (problem, notify_failed, diagnosis_failed) {
+        (true, true, _) => 4,
+        (false, true, _) => 3,
+        (_, false, true) => 1,
+        _ => 0,
+    };
+    if code != 0 {
+        process::exit(code);
     }
 }
 
@@ -398,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_pstore_summary_caps_names_733() {
-        let dir = env::temp_dir().join(format!("klaw-boot-pstore-{}", process::id()));
+        let dir = std::env::temp_dir().join(format!("klaw-boot-pstore-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for i in 0..8 {
@@ -415,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_pstore_summary_read_failure_is_not_no_dumps_912() {
-        let dir = env::temp_dir().join(format!("klaw-boot-pstore-file-{}", process::id()));
+        let dir = std::env::temp_dir().join(format!("klaw-boot-pstore-file-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::write(&dir, b"not a dir").unwrap();
         let (lines, failed) = pstore_summary(&dir);

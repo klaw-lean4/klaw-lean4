@@ -448,7 +448,17 @@ fn report_cached_hit(cached: &Value) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = env::args().skip(1).collect();
+    // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
+    let argv: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|a| match a.into_string() {
+            Ok(s) => s,
+            Err(os) => {
+                eprintln!("klaw-queue: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy());
+                std::process::exit(2);
+            }
+        })
+        .collect();
     let code = run(argv);
     ExitCode::from((code & 0xff) as u8)
 }

@@ -207,6 +207,8 @@ END
 $fn$;
 
 -- 처리된 outbox 정리. 모든 consumer 가 지나간 지점(min(last_seq))까지만 지운다.
+-- keep_seq 를 줘도 그 상한을 넘지 않는다. 재색인 따라잡기 구간처럼 아직
+-- 새 색인에 적용되지 않은 이벤트를 지우면 워터마크만 뒤로 가고 내용이 사라진다.
 -- 새 consumer 는 이 지점부터 따라잡을 수 없으므로 먼저 전체 재색인으로 시작해야 한다 (#695).
 CREATE OR REPLACE FUNCTION public.klaw_outbox_prune(keep_seq bigint DEFAULT NULL) RETURNS bigint
 LANGUAGE plpgsql
@@ -215,10 +217,9 @@ DECLARE
   v_up_to  bigint;
   v_deleted bigint;
 BEGIN
-  IF keep_seq IS NULL THEN
-    SELECT min(last_seq) INTO v_up_to FROM public.sync_state;
-  ELSE
-    v_up_to := keep_seq;
+  SELECT min(last_seq) INTO v_up_to FROM public.sync_state;
+  IF keep_seq IS NOT NULL THEN
+    v_up_to := LEAST(keep_seq, v_up_to);
   END IF;
   IF v_up_to IS NULL OR v_up_to <= 0 THEN
     RETURN 0;

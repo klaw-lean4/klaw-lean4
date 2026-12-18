@@ -562,11 +562,41 @@ pub fn validate_config(cfg: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("klaw-ir-report: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 상태 저장·게시를 해치지 않는다(#904).
+fn print_lines_safe(lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
+}
+
 fn main() {
-    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let cli_args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("{IR_REPORT_USAGE}");
+            process::exit(2);
+        }
+    };
     let tick = match parse_args(&cli_args) {
         Ok(IrReportMode::Help) => {
-            println!("{IR_REPORT_USAGE}");
+            print_lines_safe(&[IR_REPORT_USAGE.to_string()]);
             return;
         }
         Ok(IrReportMode::Run { tick }) => tick,
@@ -614,16 +644,27 @@ fn main() {
         process::exit(1);
     };
     if !try_flock_exclusive(&lock_file) {
-        println!("다른 보고서 생성이 돌고 있음");
+        print_lines_safe(&["다른 보고서 생성이 돌고 있음".to_string()]);
         process::exit(0);
     }
 
     let status_path = state_dir.join("status.json");
-    let mut st: BTreeMap<String, JVal> = fs::read_to_string(&status_path)
-        .ok()
-        .and_then(|s| parse_json(&s))
-        .and_then(|v| v.as_obj().cloned())
-        .unwrap_or_default();
+    // 상태 파일이 있는데 읽지 못하거나 손상됐으면 빈 맵으로 초기화하지 않는다.
+    // 그러면 `posted`·`daily` 표시가 사라져 같은 보고서를 중복 게시하고, 오류 재시도 간격도 잃는다(#904).
+    let mut st: BTreeMap<String, JVal> = match fs::read_to_string(&status_path) {
+        Ok(s) => match parse_json(&s).and_then(|v| v.as_obj().cloned()) {
+            Some(obj) => obj,
+            None => {
+                eprintln!("klaw-ir-report: 상태 파일이 손상되었습니다(JSON 객체 아님): {}", status_path.display());
+                process::exit(1);
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => {
+            eprintln!("klaw-ir-report: 상태 파일을 읽지 못했습니다: {}: {e}", status_path.display());
+            process::exit(1);
+        }
+    };
 
     let (y, mo, d, h, _, _) = kst_date_hms(now_unix_secs());
     let today = format!("{y:04}-{mo:02}-{d:02}");
@@ -692,14 +733,22 @@ fn main() {
         }
         st.insert("made".to_string(), JVal::Str(kst_iso8601(now_unix_secs())));
     }
-    let _ = write_atomic(&status_path, &JVal::Obj(st).to_json());
+    let mut state_write_failed = false;
+    if let Err(e) = write_atomic(&status_path, &JVal::Obj(st).to_json()) {
+        // 상태 저장 실패를 종료 코드 0 으로 숨기면 posted/daily 표시가 남지 않아
+        // 다음 틱에 같은 보고서를 중복 게시한다(#904).
+        eprintln!("klaw-ir-report: 상태 파일을 쓰지 못했습니다: {e}");
+        state_write_failed = true;
+    }
     for e in &pub_.errors {
         eprintln!("실패: {e}");
     }
+    let mut out_lines: Vec<String> = Vec::new();
     if made {
-        println!("보고서 {today} 을 만듦");
+        out_lines.push(format!("보고서 {today} 을 만듦"));
     }
-    process::exit(if pub_.errors.is_empty() { 0 } else { 1 });
+    print_lines_safe(&out_lines);
+    process::exit(if pub_.errors.is_empty() && !state_write_failed { 0 } else { 1 });
 }
 
 #[cfg(test)]

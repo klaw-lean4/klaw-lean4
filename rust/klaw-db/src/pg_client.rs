@@ -17,8 +17,172 @@ const SCALAR_COLUMN: &str = "klaw_scalar";
 /// 있어도 수집 단계에서 무한 대기하지 않게 한다.
 const COLLECT_GRACE: Duration = Duration::from_secs(1);
 
+/// 문자열을 SQL 리터럴로 인용한다. 작은따옴표는 두 번 써서 이스케이프한다.
+///
+/// 역슬래시나 제어문자(개행 포함)가 있으면 E'...' 리터럴로 내보내 백슬래시를
+/// 두 번 쓰고 개행·탭 등을 이스케이프 시퀀스로 바꾼다. 그래야 값 안에 섞인
+/// 실제 개행 뒤의 `\q` 같은 줄이 psql 메타명령으로 해석되지 않고(#879),
+/// `standard_conforming_strings=off` 세션에서도 문자열 경계가 달라지지 않는다.
+/// 특수문자가 없는 보통 문자열은 기존처럼 '...' 로 내보낸다.
 pub fn sql_quote_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let needs_escape = s.chars().any(|c| c == '\\' || c.is_control());
+    if !needs_escape {
+        return format!("'{}'", s.replace('\'', "''"));
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push_str("E'");
+    for c in s.chars() {
+        match c {
+            // 8진수로 적어 뒤의 글자와 붙어 `\q` 같은 메타명령 모양이 남지 않게 한다.
+            '\\' => out.push_str("\\134"),
+            '\'' => out.push_str("''"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code < 0x80 {
+                    // ASCII 제어문자는 3자리 8진수로 적어 뒤의 문자가 흡수되지 않게 한다.
+                    out.push_str(&format!("\\{:03o}", code));
+                } else {
+                    // C1 제어문자(U+0080..U+009F)는 단일 바이트 8진수(\200..)로 적으면
+                    // UTF-8 인코딩 오류가 나므로 4자리 유니코드 이스케이프로 적는다.
+                    out.push_str(&format!("\\u{:04x}", code));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// SQL 스크립트가 문자열·주석 밖에서 트랜잭션 제어 문장을 직접 쓰는지 본다.
+/// 달러 인용 본문(함수·DO 블록) 안의 BEGIN 등은 세지 않는다.
+fn script_has_transaction_control(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    let mut word_start: Option<usize> = None;
+    let mut prev_was_start = false;
+    fn flush_word(w: &[u8], prev_was_start: &mut bool) -> bool {
+        let is_tx = w.eq_ignore_ascii_case(b"BEGIN")
+            || w.eq_ignore_ascii_case(b"COMMIT")
+            || w.eq_ignore_ascii_case(b"ROLLBACK")
+            || w.eq_ignore_ascii_case(b"ABORT")
+            || (*prev_was_start && w.eq_ignore_ascii_case(b"TRANSACTION"));
+        *prev_was_start = w.eq_ignore_ascii_case(b"START");
+        is_tx
+    }
+    while i < len {
+        let c = b[i];
+        if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(s) = word_start.take() {
+            if flush_word(&b[s..i], &mut prev_was_start) {
+                return true;
+            }
+        }
+        let is_comment = (c == b'-' && i + 1 < len && b[i + 1] == b'-')
+            || (c == b'/' && i + 1 < len && b[i + 1] == b'*');
+        if !c.is_ascii_whitespace() && !is_comment {
+            prev_was_start = false;
+        }
+        match c {
+            b'-' if i + 1 < len && b[i + 1] == b'-' => {
+                i += 2;
+                while i < len && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && b[i] == b'*' && b[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                let escaped_str = i > 0
+                    && matches!(b[i - 1], b'e' | b'E')
+                    && (i == 1 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_'));
+                i += 1;
+                while i < len {
+                    if escaped_str && b[i] == b'\\' && i + 1 < len {
+                        let next_len = sql[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        i += 1 + next_len;
+                    } else if b[i] == b'\'' {
+                        i += 1;
+                        if i < len && b[i] == b'\'' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if b[i] == b'"' {
+                        i += 1;
+                        if i < len && b[i] == b'"' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+            }
+            b'$' => {
+                if let Some(tag_end) = parse_dollar_quote_tag(b, i) {
+                    let tag = &b[i..=tag_end];
+                    i = tag_end + 1;
+                    while i < len {
+                        if b[i..].starts_with(tag) {
+                            i += tag.len();
+                            break;
+                        }
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    if let Some(s) = word_start {
+        if flush_word(&b[s..len], &mut prev_was_start) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn sql_quote_bytes(bytes: &[u8]) -> String {
@@ -163,8 +327,9 @@ impl PgClient {
                     config_error: Some(format!("--psql-cmd 해석 실패: {e}")),
                 },
             }
-        } else if !dsn.is_empty() {
+        } else if !dsn.trim().is_empty() {
             // DSN은 셸 단어 분할을 거치지 않고 직접 인자로 전달해 작은따옴표/공백 손상을 막는다 (#536).
+            // 공백뿐인 DSN은 psql 기본 로컬 접속과 같으므로 빈 DSN과 동일하게 정규화한다 (#879).
             Self {
                 argv: vec!["psql".to_string(), dsn.to_string()],
                 display_cmd: "psql <dsn>".to_string(),
@@ -296,9 +461,25 @@ impl PgClient {
         Ok(output)
     }
 
+    /// 여러 문장을 한 스크립트로 실행한다. 스크립트가 스스로 트랜잭션을
+    /// 열지 않으면(BEGIN/COMMIT 등이 없으면) 전체를 한 트랜잭션으로 감싸
+    /// 중간 오류 뒤 앞부분만 커밋된 채 남지 않게 한다 (#879).
     pub fn execute_script(&self, sql: &str) -> Result<()> {
-        let _ = self.run_psql(sql, false)?;
+        let body = if script_has_transaction_control(sql) {
+            sql.to_string()
+        } else {
+            // 끝에 개행을 둬 말미 줄 주석이 COMMIT 을 먹지 않게 하고,
+            // 세미콜론이 없는 마지막 문장도 COMMIT 앞에서 끊기게 한다.
+            format!("BEGIN;\n{sql}\n;\nCOMMIT;\n")
+        };
+        let _ = self.run_psql(&body, false)?;
         Ok(())
+    }
+
+    /// 두 클라이언트가 같은 접속으로 접히는지 본다. 빈 DSN·빈 psql 명령은
+    /// 모두 기본 로컬 접속으로 접히므로 서로 같은 접속으로 판정된다 (#879).
+    pub fn same_connection(&self, other: &PgClient) -> bool {
+        !self.argv.is_empty() && self.argv == other.argv
     }
 
     /// 단일 문장을 실행하고 그 출력(예: `INSERT … RETURNING id` 의 값)을 돌려준다.
@@ -311,6 +492,18 @@ impl PgClient {
         let wrapped = wrap_query_json(sql)?;
         let out = self.run_psql(&wrapped, true)?;
         parse_query_json_output(&out)
+    }
+
+    /// 스크립트를 그대로 실행해 하나의 JSON 값을 결과로 받는다.
+    /// 여러 문장을 한 번의 psql 세션(예: 한 트랜잭션 스냅샷)에서 돌리고
+    /// 마지막 SELECT 가 `...::text` 로 내보낸 JSON 객체 하나를 해석할 때 쓴다 (#879).
+    pub fn query_json_script(&self, script: &str) -> Result<Value> {
+        let out = self.run_psql(script, true)?;
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            bail!("psql 스크립트 출력이 비어 있습니다 (JSON 값을 기대함)");
+        }
+        serde_json::from_str(trimmed).context("psql 스크립트 JSON 출력 해석 실패")
     }
 
     /// 단일 열 질의의 첫 행 값을 돌려준다. 서브쿼리 열 별칭으로 열 이름을
@@ -453,10 +646,7 @@ fn parse_dollar_quote_tag(b: &[u8], start: usize) -> Option<usize> {
     while j < b.len() {
         match b[j] {
             b'$' => return Some(j),
-            c if c.is_ascii_alphabetic()
-                || c == b'_'
-                || (j > start + 1 && c.is_ascii_digit()) =>
-            {
+            c if c.is_ascii_alphabetic() || c == b'_' || (j > start + 1 && c.is_ascii_digit()) => {
                 j += 1;
             }
             _ => return None,
@@ -664,6 +854,58 @@ mod tests {
             sql_array_text(&["law".into(), "ordin".into()]),
             "ARRAY['law', 'ordin']::text[]"
         );
+    }
+
+    #[test]
+    fn sql_quoting_escapes_meta_commands_and_backslashes_879() {
+        assert_eq!(sql_quote_str("a'b"), "'a''b'");
+        let q = sql_quote_str("line1\n\\q");
+        assert!(q.starts_with("E'"), "{q}");
+        assert!(
+            !q.contains('\n'),
+            "리터럴에 실제 개행이 남으면 psql 메타명령 줄이 될 수 있음: {q}"
+        );
+        assert!(!q.contains("\\q"), "메타명령 모양이 남음: {q}");
+        assert!(q.contains("\\n"), "{q}");
+        let q2 = sql_quote_str("\\set ON_ERROR_STOP off");
+        assert!(!q2.contains("\\set"), "{q2}");
+        // C1 제어문자(U+0085 등)는 잘못된 단일 바이트 8진수(\205)가 아니라 유니코드 이스케이프여야 한다.
+        let q_c1 = sql_quote_str("가\u{0085}나\u{001b}다");
+        assert!(q_c1.contains("\\u0085"), "{q_c1}");
+        assert!(q_c1.contains("\\033"), "{q_c1}");
+        assert!(!q_c1.contains("\\205"), "{q_c1}");
+        assert_eq!(sql_quote_str("plain"), "'plain'");
+        // 숫자·유니코드가 붙은 식별자는 트랜잭션 제어어로 오인하지 않고 START TRANSACTION 은 인식한다.
+        assert!(!script_has_transaction_control(
+            "SELECT commit2, a1begin, 한글begin FROM t;"
+        ));
+        assert!(script_has_transaction_control("START TRANSACTION; SELECT 1; COMMIT;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_script_wraps_untransacted_scripts_once_879() {
+        let dir = std::env::temp_dir().join(format!("klaw_pg_script_879_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = dir.join("stdin.sql");
+        let pg = PgClient::new("", &format!("sh -c 'cat > {}'", cap.display()));
+        pg.execute_script("CREATE TABLE a (x int); INSERT INTO a VALUES (1);")
+            .unwrap();
+        let got = std::fs::read_to_string(&cap).unwrap();
+        assert!(
+            got.starts_with("BEGIN;\n"),
+            "트랜잭션으로 감싸지 않음: {got}"
+        );
+        assert!(got.trim_end().ends_with("COMMIT;"), "COMMIT 누락: {got}");
+        assert!(got.contains("CREATE TABLE a"), "{got}");
+
+        // 이미 BEGIN/COMMIT 을 가진 스크립트는 다시 감싸지 않는다.
+        pg.execute_script("BEGIN;\nSELECT 1;\nCOMMIT;\n").unwrap();
+        let got = std::fs::read_to_string(&cap).unwrap();
+        assert_eq!(got.matches("BEGIN;").count(), 1, "{got}");
+        assert_eq!(got.matches("COMMIT;").count(), 1, "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

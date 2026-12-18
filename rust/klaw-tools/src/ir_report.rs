@@ -2311,13 +2311,35 @@ pub fn run(args: &[String]) -> i32 {
     let cmd = args[0].as_str();
     match cmd {
         "github" => {
+            let take_val = |args: &[String], idx: usize, flag: &str| -> Result<String, i32> {
+                match args.get(idx + 1) {
+                    // 단일 대시 플래그(-h 등)도 옵션 값으로 흡수하지 않는다 (#904).
+                    Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
+                    _ => {
+                        eprintln!("ir-report github: {flag} 뒤에 값이 필요합니다");
+                        Err(2)
+                    }
+                }
+            };
             let mut repo = REPO.to_string();
             let mut out: Option<PathBuf> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--repo" if i + 1 < args.len() => { repo = args[i + 1].clone(); i += 2; }
-                    "--out" if i + 1 < args.len() => { out = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--repo" => {
+                        repo = match take_val(args, i, "--repo") {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        i += 2;
+                    }
+                    "--out" => {
+                        out = match take_val(args, i, "--out") {
+                            Ok(v) => Some(PathBuf::from(v)),
+                            Err(c) => return c,
+                        };
+                        i += 2;
+                    }
                     other => { eprintln!("ir-report github: 알 수 없는 인자: {other}"); return 2; }
                 }
             }
@@ -2357,39 +2379,147 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "render" => {
-            if args.len() < 2 {
+            if args.len() < 2 || args[1].is_empty() || args[1].starts_with('-') {
                 eprintln!("usage: klaw-tools ir-report render DIR [--date YYYY-MM-DD] [--days 7] [--github FILE] [--findings FILE] [--comment-file FILE]");
                 return 2;
             }
+            let take_val = |args: &[String], idx: usize, flag: &str| -> Result<String, i32> {
+                match args.get(idx + 1) {
+                    // 단일 대시 플래그(-h 등)도 옵션 값으로 흡수하지 않는다 (#904).
+                    Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
+                    _ => {
+                        eprintln!("ir-report render: {flag} 뒤에 값이 필요합니다");
+                        Err(2)
+                    }
+                }
+            };
             let dir = PathBuf::from(&args[1]);
             let mut day = Utc::now().with_timezone(&M::kst()).date_naive();
             let mut days = 7i64;
             let mut github_path: Option<PathBuf> = None;
-            let mut findings_path = PathBuf::from("docs/ir-report/findings.jsonl");
+            // 명시 여부를 구분한다: 생략 시 기본 경로가 없을 수 있는 CWD 에서도
+            // 빈 발견 목록으로 렌더링되고, 명시한 경우에만 읽기 실패가 오류다 (#904).
+            let mut findings_path: Option<PathBuf> = None;
+            let mut seen_opts: Vec<&str> = Vec::new();
             let mut comment_file: Option<PathBuf> = None;
             let mut i = 2;
             while i < args.len() {
+                if seen_opts.contains(&args[i].as_str()) {
+                    eprintln!("ir-report render: {} 가 중복됐습니다", args[i]);
+                    return 2;
+                }
+                seen_opts.push(match args[i].as_str() {
+                    "--date" => "--date",
+                    "--days" => "--days",
+                    "--github" => "--github",
+                    "--findings" => "--findings",
+                    "--comment-file" => "--comment-file",
+                    _ => "",
+                });
                 match args[i].as_str() {
-                    "--date" if i + 1 < args.len() => {
-                        match NaiveDate::parse_from_str(&args[i + 1], "%Y-%m-%d") {
+                    "--date" => {
+                        let raw = match take_val(args, i, "--date") {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        match NaiveDate::parse_from_str(&raw, "%Y-%m-%d") {
                             Ok(d) => day = d,
                             Err(e) => { eprintln!("--date 오류: {e}"); return 2; }
                         }
                         i += 2;
                     }
-                    "--days" if i + 1 < args.len() => {
-                        days = args[i + 1].parse().unwrap_or(7);
+                    "--days" => {
+                        let raw = match take_val(args, i, "--days") {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        // 숫자 오타를 조용히 7 로 바꾸지 않는다(#904).
+                        days = match raw.parse::<i64>() {
+                            Ok(d) if (1..=36_500).contains(&d) => d,
+                            _ => {
+                                eprintln!("--days 오류: {:?} (1~36500 정수)", raw);
+                                return 2;
+                            }
+                        };
                         i += 2;
                     }
-                    "--github" if i + 1 < args.len() => { github_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
-                    "--findings" if i + 1 < args.len() => { findings_path = PathBuf::from(&args[i + 1]); i += 2; }
-                    "--comment-file" if i + 1 < args.len() => { comment_file = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--github" => {
+                        let raw = match take_val(args, i, "--github") {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        github_path = Some(PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--findings" => {
+                        let raw = match take_val(args, i, "--findings") {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        findings_path = Some(PathBuf::from(raw));
+                        i += 2;
+                    }
+                    "--comment-file" => {
+                        let raw = match take_val(args, i, "--comment-file") {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        comment_file = Some(PathBuf::from(raw));
+                        i += 2;
+                    }
                     other => { eprintln!("ir-report render: 알 수 없는 인자: {other}"); return 2; }
                 }
             }
-            let gh = github_path.and_then(|p| fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok());
-            let findings = ir_findings::load(&findings_path).unwrap_or_default();
-            let comment = comment_file.and_then(|p| fs::read_to_string(p).ok()).map(|s| s.trim_matches('\n').to_string());
+            // 명시한 입력을 읽지 못했으면 빈 값으로 보고서를 내지 않고 오류로 멈춘다(#904).
+            let gh = match github_path {
+                Some(p) => match fs::read_to_string(&p) {
+                    Ok(s) => match serde_json::from_str::<Value>(&s) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            eprintln!("ir-report render: --github {}: JSON 오류: {e}", p.display());
+                            return 1;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("ir-report render: --github {}: {e}", p.display());
+                        return 1;
+                    }
+                },
+                None => None,
+            };
+            let findings = match &findings_path {
+                Some(p) => match ir_findings::load(p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("ir-report render: findings: {e}");
+                        return 1;
+                    }
+                },
+                None => {
+                    let default = PathBuf::from("docs/ir-report/findings.jsonl");
+                    if default.exists() {
+                        match ir_findings::load(&default) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("ir-report render: findings: {e}");
+                                return 1;
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            let comment = match comment_file {
+                Some(p) => match fs::read_to_string(&p) {
+                    Ok(s) => Some(s.trim_matches('\n').to_string()),
+                    Err(e) => {
+                        eprintln!("ir-report render: --comment-file {}: {e}", p.display());
+                        return 1;
+                    }
+                },
+                None => None,
+            };
             match render(&dir, day, gh, &findings, days, comment) {
                 Ok(_) => { println!("reports/{day}.md"); 0 }
                 Err(e) => { eprintln!("ir-report: {e}"); 1 }
@@ -2720,5 +2850,46 @@ mod tests {
         assert!(!out_old.contains("### 확장 문서 종류별 검출 후보 사례"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #904: `--days`·`--github`·`findings`·`--comment-file` 오류를 빈 값으로 숨기지 않는다.
+    #[test]
+    fn render_cli_rejects_bad_days_and_unreadable_inputs_904() {
+        let d = std::env::temp_dir().join(format!("klaw_ir_904_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        let missing = d.join("missing.json").to_string_lossy().into_owned();
+
+        assert_eq!(run(&["render".into(), dir.clone(), "--days".into(), "abc".into()]), 2);
+        assert_eq!(run(&["render".into(), dir.clone(), "--days".into(), "0".into()]), 2);
+        assert_eq!(run(&["render".into(), dir.clone(), "--days".into()]), 2);
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--github".into(), "--findings".into(), missing.clone()]),
+            2
+        );
+        assert_eq!(run(&["render".into(), "--days".into(), "7".into()]), 2);
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--github".into(), missing.clone()]),
+            1
+        );
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--findings".into(), missing.clone()]),
+            1
+        );
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--comment-file".into(), missing.clone()]),
+            1
+        );
+        // 단일 대시 플래그를 값으로 흡수하지 않고, 중복 지정도 거부한다 (#904).
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--findings".into(), "-h".into()]),
+            2
+        );
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--days".into(), "7".into(), "--days".into(), "8".into()]),
+            2
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 }
