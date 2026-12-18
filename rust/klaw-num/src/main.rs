@@ -81,6 +81,87 @@ fn err_json(msg: &str) -> String {
     J::obj(vec![("err", J::Str(msg.to_string()))]).dump()
 }
 
+fn write_line(w: &mut impl Write, s: &str) {
+    if let Err(e) = writeln!(w, "{}", s) {
+        eprintln!("표준출력 쓰기 실패: {}", e);
+        std::process::exit(1);
+    }
+}
+
+/// 존재하지 않는 경로는 있는 조상까지 정규화한 뒤 남은 조각을 붙인다(심볼릭 링크·상대 경로를 풀어 비교).
+/// #828 재리뷰: 조각을 하나씩 밟으며 심볼릭 링크를 그 자리에서 풀어야, 링크를 거친 뒤의 `..` 가
+/// 링크가 가리키는 쪽 부모로 올라간다(어휘로 접으면 입력과 같은 자리여도 겹침 검사를 통과한다).
+fn canon_ish(p: &std::path::Path) -> std::path::PathBuf {
+    use std::collections::VecDeque;
+    use std::path::{Component, PathBuf};
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    };
+    // 남은 조각 큐: 링크를 풀면 그 대상 조각을 앞에 다시 넣는다.
+    let mut queue: VecDeque<std::ffi::OsString> = abs
+        .components()
+        .map(|c| match c {
+            Component::RootDir => std::ffi::OsString::from("/"),
+            Component::CurDir => std::ffi::OsString::from("."),
+            Component::ParentDir => std::ffi::OsString::from(".."),
+            Component::Normal(s) => s.to_os_string(),
+            Component::Prefix(pr) => pr.as_os_str().to_os_string(),
+        })
+        .collect();
+    let mut out = PathBuf::new();
+    let mut links = 0usize;
+    while let Some(comp) = queue.pop_front() {
+        if comp == "/" {
+            out = PathBuf::from("/");
+        } else if comp == "." {
+            // 그대로 둔다.
+        } else if comp == ".." {
+            out.pop();
+        } else {
+            let cand = out.join(&comp);
+            match std::fs::symlink_metadata(&cand) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    links += 1;
+                    if links > 40 {
+                        // 링크 순환: 더 풀지 않고 어휘 경로로 비교한다(실제 쓰기도 같은 자리에서 실패한다).
+                        out = cand;
+                        for rest in queue {
+                            if rest == ".." {
+                                out.pop();
+                            } else if rest != "." && rest != "/" {
+                                out.push(rest);
+                            }
+                        }
+                        return out;
+                    }
+                    match std::fs::read_link(&cand) {
+                        Ok(target) => {
+                            let mut front: VecDeque<std::ffi::OsString> = target
+                                .components()
+                                .map(|c| match c {
+                                    Component::RootDir => std::ffi::OsString::from("/"),
+                                    Component::CurDir => std::ffi::OsString::from("."),
+                                    Component::ParentDir => std::ffi::OsString::from(".."),
+                                    Component::Normal(s) => s.to_os_string(),
+                                    Component::Prefix(pr) => pr.as_os_str().to_os_string(),
+                                })
+                                .collect();
+                            front.extend(queue);
+                            queue = front;
+                            // 상대 대상은 링크가 있는 디렉터리(out) 기준으로 푼다: out 은 그대로 둔다.
+                        }
+                        Err(_) => out = cand,
+                    }
+                }
+                _ => out = cand,
+            }
+        }
+    }
+    out
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| usage());
@@ -88,6 +169,25 @@ fn main() {
         usage();
     }
     let o = parse_args(&cmd, args.collect());
+    // #817: `--out` 이 입력 법령 파일과 겹치면 읽은 뒤 입력을 산출물로 덮어쓴다. 그 자리에서 거절한다.
+    if cmd == "caps" {
+        if let (Some(laws), Some(out)) = (o.laws.as_deref(), o.out.as_deref()) {
+            if laws != "-" {
+                let lp = canon_ish(std::path::Path::new(laws));
+                let dir = std::path::PathBuf::from(out);
+                let caps_p = canon_ish(&dir.join("caps.jsonl"));
+                let lean_p = canon_ish(&dir.join("lean").join("KLawC").join("Caps.lean"));
+                if lp == caps_p || lp == lean_p {
+                    eprintln!(
+                        "--out {} 의 산출물이 입력 법령 파일 {} 과 같은 파일이다: 입력을 덮어쓰지 않는다",
+                        dir.display(),
+                        laws
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.jobs)
         .build()
@@ -100,11 +200,11 @@ fn main() {
     match cmd.as_str() {
         "call" => {
             std::panic::set_hook(Box::new(|_| {}));
+            // #817: 빈 줄도 한 줄로 답한다(입력 줄 수와 출력 줄 수가 어긋나지 않게).
             let lines: Vec<String> = std::io::stdin()
                 .lock()
                 .lines()
                 .map(|l| l.unwrap())
-                .filter(|l| !l.trim().is_empty())
                 .collect();
             for win in lines.chunks(4096) {
                 let res: Vec<String> = pool.install(|| {
@@ -123,12 +223,17 @@ fn main() {
                         .collect()
                 });
                 for r in res {
-                    writeln!(w, "{}", r).unwrap();
+                    write_line(&mut w, &r);
                 }
             }
         }
         "fines" => {
             let ls = read_laws(o.laws.as_deref().unwrap());
+            // #817: 빈 입력을 "과태료 없음" 성공으로 내지 않는다.
+            if ls.is_empty() {
+                eprintln!("{}: 법령이 하나도 없다", o.laws.as_deref().unwrap());
+                std::process::exit(1);
+            }
             let ctx = kfine::Ctx::new(&ls);
             let idx: Vec<usize> = (0..ls.len()).collect();
             for win in idx.chunks(512) {
@@ -136,7 +241,7 @@ fn main() {
                     .install(|| win.par_iter().map_init(kfine::Memo::default, |m, &i| kfine::law_fines(&ctx, m, i)).collect());
                 for recs in res {
                     for r in recs {
-                        writeln!(w, "{}", r.dump()).unwrap();
+                        write_line(&mut w, &r.dump());
                     }
                 }
             }
@@ -146,6 +251,11 @@ fn main() {
             let ls = read_laws(o.laws.as_deref().unwrap());
             if std::env::var("KN_TIME").is_ok() {
                 eprintln!("load {:.2}s", t0.elapsed().as_secs_f64());
+            }
+            // #817: 빈 입력을 "짝 0건" 성공으로 내거나 기존 Caps.lean 을 지우지 않는다.
+            if ls.is_empty() {
+                eprintln!("{}: 법령이 하나도 없다", o.laws.as_deref().unwrap());
+                std::process::exit(1);
             }
             let dir = std::path::PathBuf::from(o.out.unwrap());
             let (pairs, why) = match kcap::scan(&ls, o.jobs) {
@@ -200,9 +310,14 @@ fn main() {
                 ("why", J::Obj(why.into_iter().map(|(k, v)| (k.to_string(), J::i(v))).collect())),
                 ("mods", J::Arr(mods)),
             ]);
-            writeln!(w, "{}", summary.dump()).unwrap();
+            write_line(&mut w, &summary.dump());
         }
         _ => usage(),
+    }
+    // #817: BufWriter 의 마지막 flush 실패를 버리지 않는다(쓰기 실패인데 종료 코드 0 으로 끝나던 자리).
+    if let Err(e) = w.flush() {
+        eprintln!("표준출력 flush 실패: {}", e);
+        std::process::exit(1);
     }
 }
 

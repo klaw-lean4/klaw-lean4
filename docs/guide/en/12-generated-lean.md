@@ -5,7 +5,7 @@ lang: en
 title: Reading Generated Lean Code
 summary: Layout of the generated <out>/lean/KLawC/ project—128 hash-partitioned Laws and Refs buckets with 2 MiB sub-splits, lake-manifest.json, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
 updated: 2026-12-18
-basis_commit: 6169bc8
+basis_commit: 6169bc8bbdd0
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs

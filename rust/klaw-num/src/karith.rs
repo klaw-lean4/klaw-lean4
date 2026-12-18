@@ -7,7 +7,8 @@ use crate::pyre::{rm_ws, split_ws, strip, Re};
 use crate::re;
 use klaw_xml::py::isdigit;
 use num_bigint::BigInt;
-use num_traits::{One, Zero};
+use num_integer::Integer;
+use num_traits::{One, Signed, Zero};
 
 // ------------------------------------------------------------ ktax.krw
 pub const NUMK: &str = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*";
@@ -161,8 +162,9 @@ impl E {
                     J::Str(s) if s.is_empty() => "",
                     _ => return None,
                 };
+                // #817: 음수 분모와 약분되지 않은 분수는 받지 않는다(E::Num 은 기약분수만 갖는다).
                 match (&xs[1], &xs[2]) {
-                    (J::Int(n), J::Int(d)) if !d.is_zero() => Some(E::Num(n.clone(), d.clone(), u)),
+                    (J::Int(n), J::Int(d)) if d.is_positive() && n.gcd(d).is_one() => Some(E::Num(n.clone(), d.clone(), u)),
                     _ => None,
                 }
             }
@@ -171,7 +173,8 @@ impl E {
                     return None;
                 }
                 match &xs[1] {
-                    J::Str(s) => Some(E::Var(s.clone())),
+                    // #817: 빈 변수 이름은 받지 않는다.
+                    J::Str(s) if !s.trim().is_empty() => Some(E::Var(s.clone())),
                     _ => None,
                 }
             }
@@ -617,33 +620,49 @@ pub fn formulas(text: &str) -> Vec<Formula> {
         // (이름, 본문, 밑줄, 그 식 앞까지의 범례)
         let mut eqs: Vec<(String, String, bool, Vec<(String, String)>)> = Vec::new();
         let mut cur: Option<usize> = None;
+        // #817: `비고` 줄과 그 뒤의 연속 줄은 버리지 않고 remark 로 남긴다.
+        let mut remarks: Vec<String> = Vec::new();
+        let mut in_remark = false;
         for ln in &lines {
             let m = legend_rx().match_at(ln, 0);
             let q = eq_rx().match_at(ln, 0);
             if ln.is_empty() {
                 continue;
             }
-            if ln == "├" || ln.starts_with("비고") {
+            if ln == "├" {
                 cur = None;
                 last = None;
+                in_remark = false;
+                continue;
+            }
+            if ln.starts_with("비고") {
+                cur = None;
+                last = None;
+                in_remark = true;
+                remarks.push(ln.clone());
                 continue;
             }
             if ln == "─" {
+                in_remark = false;
                 if let Some(c) = cur {
                     eqs[c].2 = true;
                 }
                 continue;
             }
             if let (Some(m), None) = (&m, &q) {
+                in_remark = false;
                 let k = m.gs(1).to_string();
                 legend_set(&mut legend, &k, m.gs(2).to_string());
                 last = Some(k);
                 cur = None;
             } else if let Some(q) = &q {
+                in_remark = false;
                 // #754: 범례는 그 식 앞에 선 것만 붙인다(뒤에 선 범례가 소급하지 않는다).
                 eqs.push((strip(q.gs(1)).to_string(), strip(q.gs(2)).to_string(), false, legend.clone()));
                 cur = Some(eqs.len() - 1);
                 last = None;
+            } else if in_remark {
+                remarks.push(ln.clone());
             } else if let Some(c) = cur {
                 eqs[c].1.push(' ');
                 eqs[c].1.push_str(ln);
@@ -652,6 +671,21 @@ pub fn formulas(text: &str) -> Vec<Formula> {
                 x.1.push(' ');
                 x.1.push_str(ln);
             }
+        }
+        // #817: 범례만 있거나 빈 상자도 이유 없이 사라지지 않는다.
+        if eqs.is_empty() && remarks.is_empty() {
+            out.push((
+                *a,
+                Formula {
+                    name: String::new(),
+                    expr: None,
+                    text: crate::pyre::head(bx, 80).to_string(),
+                    legend,
+                    vars: vec![],
+                    reason: Some("noFormula".into()),
+                },
+            ));
+            continue;
         }
         for (name, rhs, frac, legend) in eqs {
             let (mut e, mut why) = parse_expr(&rhs, &[], true);
@@ -669,6 +703,19 @@ pub fn formulas(text: &str) -> Vec<Formula> {
                 None => vec![],
             };
             out.push((*a, Formula { name, expr: e, text: rhs, legend, vars, reason: why }));
+        }
+        if !remarks.is_empty() {
+            out.push((
+                *a,
+                Formula {
+                    name: String::new(),
+                    expr: None,
+                    text: remarks.join(" "),
+                    legend: vec![],
+                    vars: vec![],
+                    reason: Some("remark".into()),
+                },
+            ));
         }
     }
     // #754: 닫히지 않은 상자(`┌` 는 있는데 `┘` 가 없다)가 아예 보이지 않던 것을 이유와 함께 낸다.

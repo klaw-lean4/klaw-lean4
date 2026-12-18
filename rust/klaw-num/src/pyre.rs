@@ -84,9 +84,13 @@ pub fn tr(p: &str) -> String {
     out
 }
 
+/// 역추적 상한. 예전에는 `usize::MAX` 라 병적인 입력에서 사실상 끝나지 않았다(#817).
+/// 넘으면 fancy-regex 가 오류를 내고 부르는 쪽이 멈춘다(조용히 다른 값으로 접지 않는다).
+const BACKTRACK_LIMIT: usize = 10_000_000;
+
 fn build(p: &str) -> Regex {
     RegexBuilder::new(p)
-        .backtrack_limit(usize::MAX)
+        .backtrack_limit(BACKTRACK_LIMIT)
         .build()
         .unwrap_or_else(|e| panic!("정규식 {}: {}", p, e))
 }
@@ -215,7 +219,9 @@ impl Re {
         out
     }
     pub fn count(&self, s: &str) -> usize {
-        self.r.find_iter(s).count()
+        // #817: find_iter 는 오류 항목(역추백 상한 초과)을 내고 그 자리에서 멈추지 않을 수 있으므로
+        // 성공한 일치만, 첫 오류 앞까지만 센다.
+        self.r.find_iter(s).take_while(|m| m.is_ok()).count()
     }
 }
 
@@ -319,16 +325,21 @@ pub fn sl(s: &str, a: usize, b: usize) -> &str {
     }
 }
 
-/// 10진 숫자열(유니코드 Nd) → i64, 넘치면 i64::MAX 로 포화.
-/// 조·항·호 번호는 입력의 실제 번호와 같음·대소만 견주므로 포화해도 결과가 같다(README).
-pub fn int_sat(s: &str) -> i64 {
+/// 10진 숫자열(유니코드 Nd) → i64. 숫자가 아닌 글자·빈 문자열·i64 밖 번호는 `None`.
+///
+/// #817: 예전에는 숫자가 아닌 글자를 건너뛰고(`1a2`→12, `-5`→5, `""`→0) 넘침을 `i64::MAX` 로
+/// 포화시켜 서로 다른 거대 번호가 같은 값이 됐다. 이제 읽지 못한 번호는 `None` 이고, 부르는 쪽이
+/// 표현할 수 없는 위치로 표시한다.
+pub fn int_sat(s: &str) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
     let mut v: i64 = 0;
     for c in s.chars() {
-        if let Some(d) = klaw_xml::py::decimal_value(c) {
-            v = v.saturating_mul(10).saturating_add(d as i64);
-        }
+        let d = klaw_xml::py::decimal_value(c)?;
+        v = v.checked_mul(10)?.checked_add(d as i64)?;
     }
-    v
+    Some(v)
 }
 
 /// `(?<!C)BODY` / `(?<=C)BODY` 꼴(C 는 글자 하나짜리 클래스, BODY 에 둘러보기 없음)을 선형으로 찾는다.
