@@ -260,7 +260,7 @@ fn grant_state_from_path(p: Option<&std::ffi::OsStr>) -> GrantState {
     let Some(p) = p else {
         return GrantState::Absent;
     };
-    if p.is_empty() {
+    if p.is_empty() || p.to_str().is_some_and(|s| s.trim().is_empty()) {
         return GrantState::Absent;
     }
     match std::fs::read_to_string(Path::new(p)) {
@@ -530,6 +530,7 @@ mod tests {
     fn grant_state_distinguishes_absent_valid_and_corrupt() {
         assert_eq!(grant_state_from_path(None), GrantState::Absent);
         assert_eq!(grant_state_from_path(Some(std::ffi::OsStr::new(""))), GrantState::Absent);
+        assert_eq!(grant_state_from_path(Some(std::ffi::OsStr::new("   "))), GrantState::Absent);
         assert_eq!(parse_grant_json("{\"mem\": 1024, \"cpu\": 2.5}").unwrap(), Grant { mem: 1024, cpu: 2.5 });
         assert!(parse_grant_json("{\"mem\": 1.5, \"cpu\": 2}").is_err());
         assert!(parse_grant_json("{\"mem\": -1, \"cpu\": 2}").is_err());

@@ -265,6 +265,15 @@ fn parse_args(argv: &[String]) -> Args {
     }
     a.raw = raw.filter(|v| !v.is_empty()).unwrap_or_else(|| usage_exit("the following arguments are required: --raw"));
     a.out = out.filter(|v| !v.is_empty()).unwrap_or_else(|| usage_exit("the following arguments are required: --out"));
+    if a.out.contains(',') {
+        usage_exit("argument --out: 쉼표(,)가 들어간 경로는 쓸 수 없습니다");
+    }
+    if a.cache_dir.as_ref().is_some_and(|s| s.contains(',')) {
+        usage_exit("argument --cache-dir: 쉼표(,)가 들어간 경로는 쓸 수 없습니다");
+    }
+    if !a.parse_cache_readonly && a.parse_cache.as_ref().is_some_and(|s| s.contains(',')) {
+        usage_exit("argument --parse-cache: 쓰기 모드에서는 쉼표(,)가 들어간 경로를 쓸 수 없습니다");
+    }
     a
 }
 
@@ -506,9 +515,9 @@ fn native_probe(rust_root: &Path) -> R<Value> {
 /// 영속 캐시 항목을 쓰는 동안 잡아 두는 잠금(#865). 잠긴 버전은 GC 가 지우지 않는다.
 #[derive(Default)]
 struct CacheLease {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     files: Vec<File>,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     paths: Vec<PathBuf>,
 }
 
@@ -550,7 +559,24 @@ fn acquire_cache_use_lock(cache_dir: &Path, item_name: &str) -> R<CacheLease> {
         }
         Err(format!("캐시 사용 잠금을 얻지 못했습니다: {}", lock_p.display()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        for _ in 0..200 {
+            match fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .share_mode(1 | 2)
+                .open(&lock_p)
+            {
+                Ok(f) => return Ok(CacheLease { files: vec![f] }),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        Err(format!("캐시 사용 잠금을 얻지 못했습니다: {}", lock_p.display()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         for _ in 0..200 {
             match fs::OpenOptions::new().create_new(true).write(true).open(&lock_p) {
@@ -570,16 +596,16 @@ fn acquire_cache_use_lock(cache_dir: &Path, item_name: &str) -> R<CacheLease> {
 
 impl CacheLease {
     fn merge(&mut self, mut other: CacheLease) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.files.append(&mut other.files);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.paths.append(&mut other.paths);
     }
 }
 
 impl Drop for CacheLease {
     fn drop(&mut self) {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         for p in &self.paths {
             let _ = fs::remove_file(p);
         }
@@ -603,7 +629,21 @@ fn try_lock_cache_for_delete(cache_dir: &Path, item_name: &str) -> R<Option<Cach
             Ok(None)
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_p)
+        {
+            Ok(f) => Ok(Some(CacheLease { files: vec![f] })),
+            Err(_) => Ok(None),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         match fs::OpenOptions::new().create_new(true).write(true).open(&lock_p) {
             Ok(f) => {
@@ -699,8 +739,9 @@ fn prepare_persistent_cache(
     }
     let s_name = format!("sem_v_{sem_version}");
     let s_target = cache_dir.join(&s_name);
-    fs::create_dir_all(&s_target).map_err(e("sem cache_dir"))?;
+    // 공유 사용 잠금을 먼저 잡은 뒤 디렉터리를 만들어 경쟁 GC 가 그사이 지우지 못하게 한다 (#865).
     lease.merge(acquire_cache_use_lock(cache_dir, &s_name)?);
+    fs::create_dir_all(&s_target).map_err(e("sem cache_dir"))?;
     gc_cache_versions(cache_dir, "sem_v_", &s_name, keep_versions);
     #[cfg(unix)]
     {
@@ -764,6 +805,45 @@ fn pick_newer_exec(ws: &Path, cr: &Path) -> Option<PathBuf> {
             }
         }
     }
+}
+
+/// `prepare_ordinance_delegations` 등 보조 경로에서도 `KLAW_RUST_ROOT` 와 워크스페이스·크레이트 중
+/// 더 새로운 실행 파일을 일관되게 고르고, 평면 설치 디렉터리에서는 인접 바이너리로 폴백한다 (#865).
+fn resolve_tool_bin(exe: &Path, crate_name: &str, bin_name: &str) -> PathBuf {
+    let exe_name = format!("{bin_name}{}", std::env::consts::EXE_SUFFIX);
+    let exe_canon = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let sibling = exe_canon
+        .parent()
+        .or_else(|| exe.parent())
+        .unwrap_or_else(|| Path::new("."))
+        .join(&exe_name);
+    if let Ok(rr) = std::env::var("KLAW_RUST_ROOT") {
+        let rr = PathBuf::from(rr.trim());
+        if !rr.as_os_str().is_empty() {
+            let ws = rr.join("target").join("release").join(&exe_name);
+            let cr = rr.join(crate_name).join("target").join("release").join(&exe_name);
+            return pick_newer_exec(&ws, &cr).unwrap_or(ws);
+        }
+    }
+    if let Some(up3) = exe_canon.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        let candidate_root = if up3.join("Cargo.toml").is_file() && up3.join("klaw-build").is_dir() {
+            Some(up3.to_path_buf())
+        } else {
+            up3.parent()
+                .filter(|r| r.join("Cargo.toml").is_file() && r.join("klaw-build").is_dir())
+                .map(PathBuf::from)
+        };
+        if let Some(rr) = candidate_root {
+            let ws = rr.join("target").join("release").join(&exe_name);
+            let cr = rr.join(crate_name).join("target").join("release").join(&exe_name);
+            return match (pick_newer_exec(&ws, &cr), is_exec(&sibling)) {
+                (Some(p), true) => pick_newer_exec(&p, &sibling).unwrap_or(p),
+                (Some(p), false) => p,
+                (None, _) => sibling,
+            };
+        }
+    }
+    sibling
 }
 
 #[cfg(unix)]
@@ -854,15 +934,9 @@ fn xml_files(dirs: &str) -> R<Vec<String>> {
                 continue;
             }
             let is_dir = if is_sym {
-                match fs::metadata(&p) {
-                    Ok(m) => m.is_dir(),
-                    Err(x) => {
-                        if lossy.to_ascii_lowercase().ends_with(".xml") {
-                            return Err(format!("{}: {x}", p.display()));
-                        }
-                        continue;
-                    }
-                }
+                fs::metadata(&p)
+                    .map_err(|x| format!("{}: {x}", p.display()))?
+                    .is_dir()
             } else {
                 ft.is_dir()
             };
@@ -1224,6 +1298,7 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
     let want: HashMap<String, String> = wanted.iter().map(|x| (norm_key(x), x.clone())).collect();
     let mut out: HashMap<String, String> = HashMap::new();
     for part in path.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let table_mtime = fs::metadata(part).and_then(|m| m.modified()).ok();
         let raw = match fs::read_to_string(part) {
             Ok(r) => r,
             Err(x) => {
@@ -1253,6 +1328,12 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
                 eprintln!("[주의] --files-sha 해시 꼴이 달라 대조표를 쓰지 않습니다 ({part}: {k})");
                 return None;
             };
+            // 대조표 파일보다 나중에 수정된 원문 XML 은 옛 해시를 쓰지 않고 다시 해시하게 한다 (#865).
+            if let (Some(tm), Ok(fm)) = (table_mtime, fs::metadata(orig).and_then(|m| m.modified())) {
+                if fm > tm {
+                    continue;
+                }
+            }
             let h = h.to_ascii_lowercase();
             match out.get(orig) {
                 Some(prev) if *prev != h => {
@@ -1303,6 +1384,7 @@ struct Build {
     eff_date: String,
     np_layer: Option<bool>,
     args_sig: Value,
+    prev_incomplete: bool,
     outputs_ok: bool,
     cur_fsha_pre: Option<HashMap<String, String>>,
     laws: Vec<LawMeta>,
@@ -1346,6 +1428,9 @@ impl Build {
             .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
         let mut cache_lease = CacheLease::default();
         if let Some(cd) = &cache_dir_str {
+            if cd.contains(',') {
+                return Err("--cache-dir / KLAW_CACHE_DIR 경로에는 쉼표(,)를 쓸 수 없습니다".into());
+            }
             let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
             cache_lease = prepare_persistent_cache(
@@ -1356,18 +1441,18 @@ impl Build {
                 &sver,
                 2,
             )?;
-            // 다른 빌드가 넘긴 읽기 전용 파싱 캐시(예: 문서 빌드의 law/ordin 캐시)도 쓰는 동안 잠가 GC 대상에서 뺀다 (#865).
-            if let Some(pc) = &a.parse_cache {
-                for item in pc.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-                    let path = Path::new(item);
-                    if let (Some(parent), Some(name)) = (
-                        path.parent().filter(|x| !x.as_os_str().is_empty()),
-                        path.file_name().and_then(|x| x.to_str()),
-                    ) {
-                        if parent.is_dir() {
-                            if let Ok(l) = acquire_cache_use_lock(parent, name) {
-                                cache_lease.merge(l);
-                            }
+        }
+        // 다른 빌드가 넘긴 영속 파싱 캐시(`parse_v_*.pkl`)는 `--cache-dir` 지정 여부와 무관하게 쓰는 동안 잠가 GC 대상에서 뺀다 (#865).
+        if let Some(pc) = &a.parse_cache {
+            for item in pc.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                let path = Path::new(item);
+                if let (Some(parent), Some(name)) = (
+                    path.parent().filter(|x| !x.as_os_str().is_empty()),
+                    path.file_name().and_then(|x| x.to_str()),
+                ) {
+                    if (cache_dir_str.is_some() || name.starts_with("parse_v_")) && parent.is_dir() {
+                        if let Ok(l) = acquire_cache_use_lock(parent, name) {
+                            cache_lease.merge(l);
                         }
                     }
                 }
@@ -1386,13 +1471,7 @@ impl Build {
         let trty_files = xml_files(&a.trty)?;
         let mut eff_date = a.date.clone();
         if !detc_dirs.is_empty() && eff_date.is_empty() {
-            match detc_basis_date(&a.raw) {
-                Ok(d) => eff_date = d,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    std::process::exit(1);
-                }
-            }
+            eff_date = detc_basis_date(&a.raw)?;
         }
         let np_layer = if a.no_sem { None } else { Some(env.pv("np_avail").as_bool().unwrap_or(false)) };
         let opt_s = |s: &str| Value::String(s.to_string());
@@ -1451,7 +1530,7 @@ impl Build {
         Ok(Build {
             out: PathBuf::from(&a.out),
             files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
-            outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
+            prev_incomplete: false, outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
             doc_stats: std::collections::BTreeMap::new(),
@@ -1822,9 +1901,60 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
     true
 }
 
+/// 직전 빌드의 `build_stages.json` 이 미완료(`completed != true`)이거나 깨져 있으면 true (#865).
+/// 파일이 아예 없을 때(NotFound)만 false 로 둔다.
+fn is_prev_build_incomplete(out: &Path) -> bool {
+    let p = out.join("build_stages.json");
+    match fs::read_to_string(&p) {
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v.get("completed").and_then(Value::as_bool) != Some(true),
+            Err(_) => true,
+        },
+    }
+}
+
+/// 초기 설정 실패 등으로 `run_build` 에 들어가기 전에 멈출 때도 이전 성공 `build_stages.json` 이
+/// 그대로 남지 않도록 미완료 상태로 덮어쓴다 (#865).
+fn mark_build_stages_failed(out: &Path, stage: &str) {
+    if !out.is_dir() {
+        return;
+    }
+    let v = json!({
+        "stages": [],
+        "stopped_at": Value::Null,
+        "completed": false,
+        "running": stage,
+        "cgroup_limit": kmem::cgroup_limit(),
+    });
+    if let Err(x) = write_status_atomic(&out.join("build_stages.json"), &indent1(&v)) {
+        eprintln!("klaw-build: build_stages.json 실패 상태 기록 실패: {x}");
+    }
+}
+
+/// 산출물을 덮어쓰기 시작하기 전에 이전 `state.json` 을 지워 반쪽 산출물이 증분 통과로 굳지 않게 한다 (#865).
+fn invalidate_state_file(state_p: &Path) -> R<()> {
+    match fs::remove_file(state_p) {
+        Ok(()) => Ok(()),
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(x) => Err(format!("이전 state.json 제거 실패 ({}): {x}", state_p.display())),
+    }
+}
+
+fn join_parallel_results<A, B>(r1: R<A>, label1: &str, r2: R<B>, label2: &str) -> R<(A, B)> {
+    match (r1, r2) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Err(e1), Err(e2)) => Err(format!("[{label1}] {e1}; [{label2}] {e2}")),
+        (Err(e1), Ok(_)) => Err(e1),
+        (Ok(_), Err(e2)) => Err(e2),
+    }
+}
+
 fn stage_prepare(b: &mut Build) -> R<bool> {
     fs::create_dir_all(&b.out).map_err(e("mkdir out"))?;
-    b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean, !b.trty_dirs.is_empty());
+    b.outputs_ok = !b.prev_incomplete
+        && outputs_ready(&b.out, b.a.no_sem, b.a.no_lean, !b.trty_dirs.is_empty());
     if b.np_layer == Some(false) {
         eprintln!("[주의] 명사구 층 꺼짐: libkiwi 또는 모델 경로가 없습니다 (KLAW_KIWI_LIB, KLAW_KIWI_MODEL). 명사구 층 없이 실행합니다.");
     }
@@ -2635,6 +2765,7 @@ struct FaultGK {
 }
 
 fn stage_check(b: &mut Build) -> R<bool> {
+    invalidate_state_file(&b.state_path())?;
     let d = b.tmp()?;
     let rd = b.resolve_dir.clone().unwrap();
     let jidx_p = d.join("junyong_idx.txt");
@@ -2895,8 +3026,7 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     };
     let _ = fs::remove_file(&hours_files_p);
 
-    let all_res = r_all?;
-    let c = r_caps?;
+    let (all_res, c) = join_parallel_results(r_all, "klaw-tables all", r_caps, "klaw-num caps")?;
     let sres = &all_res["run"];
     let deleg = &all_res["deleg"];
     let surch = &all_res["surch"];
@@ -3183,8 +3313,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
             )
         })
     };
-    r_norm?;
-    r_fines?;
+    join_parallel_results(r_norm, "klaw-norm", r_fines, "klaw-num fines")?;
     let st = read_json(&nd.join("check_stats.json"))?;
     let typ = b.typing_path.clone().unwrap();
     let ntyping = count_lines(&typ)?;
@@ -3263,8 +3392,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 h_chk.join().unwrap_or_else(|_| Err("klaw-emit checks thread panicked".into())),
             )
         });
-        let m = r_pen?;
-        let res = r_chk?;
+        let (m, res) = join_parallel_results(r_pen, "klaw-emit penalty", r_chk, "klaw-emit checks")?;
         extend_mods(b, &m);
         extend_mods(b, &res["mods"]);
         println!("        무모순 인증서 {}개 (원자가 많아 건너뜀 {})", s(&res, "certs_ok"), s(&res, "certs_skipped"));
@@ -3475,6 +3603,7 @@ fn can_dag_parallel(b: &Build) -> bool {
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
 /// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
 fn run_build(b: &mut Build) -> R<Option<String>> {
+    b.prev_incomplete = is_prev_build_incomplete(&b.out);
     let mut stopped: Option<String> = None;
     let mut res: R<()> = Ok(());
     let mut mem: HashMap<String, Value> = HashMap::new();
@@ -3561,9 +3690,20 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                     idx += 3;
                     continue;
                 }
-                (Err(x), _, _) => { res = Err(format!("[emit] {x}")); break; }
-                (_, Err(x), _) => { res = Err(format!("[tables] {x}")); break; }
-                (_, _, Err(x)) => { res = Err(format!("[sem] {x}")); break; }
+                (re, rt, rs) => {
+                    let mut errs = Vec::new();
+                    if let Err(x) = re {
+                        errs.push(format!("[emit] {x}"));
+                    }
+                    if let Err(x) = rt {
+                        errs.push(format!("[tables] {x}"));
+                    }
+                    if let Err(x) = rs {
+                        errs.push(format!("[sem] {x}"));
+                    }
+                    res = Err(errs.join("; "));
+                    break;
+                }
             }
         }
         current = Some(name);
@@ -3683,8 +3823,39 @@ fn decode_xml_entities(s: &str) -> String {
     out
 }
 
+/// XML 요소 본문에서 CDATA 구간·주석·일반 엔티티가 섞인 텍스트를 순서대로 푼다 (#865).
+fn decode_xml_content(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            if let Some(end) = after_cdata.find("]]>") {
+                out.push_str(&after_cdata[..end]);
+                i += 9 + end + 3;
+            } else {
+                out.push_str(after_cdata);
+                break;
+            }
+        } else if let Some(after_comment) = rest.strip_prefix("<!--") {
+            if let Some(end) = after_comment.find("-->") {
+                i += 4 + end + 3;
+            } else {
+                break;
+            }
+        } else {
+            let next_cdata = rest.find("<![CDATA[").unwrap_or(rest.len());
+            let next_comment = rest.find("<!--").unwrap_or(rest.len());
+            let cut = next_cdata.min(next_comment);
+            out.push_str(&decode_xml_entities(&rest[..cut]));
+            i += cut;
+        }
+    }
+    out
+}
+
 /// 자치법규 XML 에서 `<지자체기관명>` 값을 읽는다 (#865).
-/// 앞 4096바이트만 보지 않고 파일을 훑어 태그 위치·속성·엔티티·CDATA 를 처리한다.
+/// 앞 4096바이트만 보지 않고 파일을 훑어 주석·바깥 CDATA·자체닫힘 태그·속성·엔티티·CDATA 를 처리한다.
 fn extract_region(path: &str) -> String {
     const OPEN: &str = "<지자체기관명";
     const CLOSE: &str = "</지자체기관명";
@@ -3693,10 +3864,12 @@ fn extract_region(path: &str) -> String {
     let (open, close) = (OPEN.as_bytes(), CLOSE.as_bytes());
     let mut window: Vec<u8> = Vec::new();
     let mut content: Vec<u8> = Vec::new();
-    // 0: 여는 태그 찾기, 1: 여는 태그 끝 '>' 찾기, 2: 닫는 태그까지 내용 모으기
+    // 0: 여는 태그 찾기, 1: 여는 태그 끝 '>' 찾기, 2: 닫는 태그까지 내용 모으기,
+    // 3: 바깥 XML 주석('-->') 건너뛰기, 4: 바깥 CDATA(']]>') 건너뛰기, 5: 안쪽 CDATA(']]>') 모으기
     let mut state: u8 = 0;
-    let mut search_from = 0usize;
     let mut quote: Option<u8> = None;
+    let mut last_non_ws: Option<u8> = None;
+    let mut attr_bytes: usize = 0;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match rd.read(&mut buf) {
@@ -3708,98 +3881,206 @@ fn extract_region(path: &str) -> String {
         loop {
             match state {
                 0 => {
-                    if let Some(rel) = find_sub(&window[search_from..], open) {
-                        let abs = search_from + rel;
-                        let after = abs + open.len();
-                        if after >= window.len() {
-                            search_from = abs;
-                            break;
-                        }
-                        let c = window[after];
-                        if c == b'>' || c == b'/' || c.is_ascii_whitespace() {
-                            state = 1;
-                            search_from = after;
-                            quote = None;
+                    let p_comment = find_sub(&window, b"<!--");
+                    let p_cdata = find_sub(&window, b"<![CDATA[");
+                    let p_open = find_sub(&window, open);
+                    let earliest = [
+                        p_comment.map(|idx| (idx, 3u8)),
+                        p_cdata.map(|idx| (idx, 4u8)),
+                        p_open.map(|idx| (idx, 1u8)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|(idx, _)| *idx);
+                    match earliest {
+                        Some((abs, 3)) => {
+                            window.drain(..abs + 4);
+                            state = 3;
                             continue;
                         }
-                        search_from = abs + 1;
-                        continue;
+                        Some((abs, 4)) => {
+                            window.drain(..abs + 9);
+                            state = 4;
+                            continue;
+                        }
+                        Some((abs, _)) => {
+                            let after = abs + open.len();
+                            if after >= window.len() {
+                                if abs > 0 {
+                                    window.drain(..abs);
+                                }
+                                break;
+                            }
+                            let c = window[after];
+                            if c == b'>' || c == b'/' || c.is_ascii_whitespace() {
+                                window.drain(..after);
+                                state = 1;
+                                quote = None;
+                                last_non_ws = None;
+                                attr_bytes = 0;
+                                continue;
+                            }
+                            window.drain(..abs + 1);
+                            continue;
+                        }
+                        None => {
+                            let keep = open.len().max(9).saturating_sub(1);
+                            if window.len() > keep {
+                                let cut = window.len() - keep;
+                                window.drain(..cut);
+                            }
+                            break;
+                        }
                     }
-                    let keep = open.len().saturating_sub(1);
-                    if window.len() > keep {
-                        let cut = window.len() - keep;
-                        window.drain(..cut);
-                    }
-                    search_from = 0;
-                    break;
                 }
                 1 => {
-                    let mut i = search_from;
-                    let mut found = None;
-                    let mut restart = false;
+                    let mut i = 0usize;
+                    let mut action: u8 = 0; // 0: 더 읽기, 1: 닫힘 '>', 2: 깨진 '<'
+                    let mut pos = 0usize;
                     while i < window.len() {
                         let c = window[i];
                         match quote {
                             Some(q) => {
                                 if c == q {
                                     quote = None;
+                                    last_non_ws = Some(c);
                                 }
                             }
                             None => {
                                 if c == b'"' || c == b'\'' {
                                     quote = Some(c);
+                                    last_non_ws = Some(c);
                                 } else if c == b'>' {
-                                    found = Some(i);
+                                    action = 1;
+                                    pos = i;
                                     break;
                                 } else if c == b'<' {
-                                    state = 0;
-                                    search_from = i;
-                                    restart = true;
+                                    action = 2;
+                                    pos = i;
                                     break;
+                                } else if !c.is_ascii_whitespace() {
+                                    last_non_ws = Some(c);
                                 }
                             }
                         }
                         i += 1;
                     }
-                    if restart {
+                    if action == 1 {
+                        let self_closing = last_non_ws == Some(b'/');
+                        window.drain(..pos + 1);
+                        if self_closing {
+                            // `<지자체기관명/>` 등 자체닫힘 태그는 빈 값이므로 다음 태그를 계속 찾는다 (#865).
+                            state = 0;
+                        } else {
+                            content.clear();
+                            state = 2;
+                        }
                         continue;
                     }
-                    if let Some(gt) = found {
-                        window.drain(..gt + 1);
+                    if action == 2 {
+                        window.drain(..pos);
+                        state = 0;
+                        continue;
+                    }
+                    attr_bytes = attr_bytes.saturating_add(window.len());
+                    if attr_bytes > (1 << 20) {
+                        return "_other".into();
+                    }
+                    window.clear();
+                    break;
+                }
+                3 => {
+                    if let Some(rel) = find_sub(&window, b"-->") {
+                        window.drain(..rel + 3);
+                        state = 0;
+                        continue;
+                    }
+                    if window.len() > 2 {
+                        let cut = window.len() - 2;
+                        window.drain(..cut);
+                    }
+                    break;
+                }
+                4 => {
+                    if let Some(rel) = find_sub(&window, b"]]>") {
+                        window.drain(..rel + 3);
+                        state = 0;
+                        continue;
+                    }
+                    if window.len() > 2 {
+                        let cut = window.len() - 2;
+                        window.drain(..cut);
+                    }
+                    break;
+                }
+                5 => {
+                    if let Some(rel) = find_sub(&window, b"]]>") {
+                        content.extend_from_slice(&window[..rel + 3]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..rel + 3);
                         state = 2;
-                        search_from = 0;
                         continue;
                     }
-                    search_from = window.len();
+                    if window.len() > 2 {
+                        let cut = window.len() - 2;
+                        content.extend_from_slice(&window[..cut]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..cut);
+                    }
                     break;
                 }
                 _ => {
-                    if let Some(rel) = find_sub(&window[search_from..], close) {
-                        let abs = search_from + rel;
+                    let p_cdata = find_sub(&window, b"<![CDATA[");
+                    let p_close = find_sub(&window, close);
+                    if let Some(c_pos) = p_cdata.filter(|&cp| p_close.map_or(true, |cl| cp < cl)) {
+                        content.extend_from_slice(&window[..c_pos + 9]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..c_pos + 9);
+                        state = 5;
+                        continue;
+                    }
+                    if let Some(abs) = p_close {
                         let after = abs + close.len();
                         let mut j = after;
                         while j < window.len() && window[j].is_ascii_whitespace() {
                             j += 1;
                         }
                         if j >= window.len() {
-                            search_from = abs;
+                            if abs > 0 {
+                                content.extend_from_slice(&window[..abs]);
+                                if content.len() > (1 << 20) {
+                                    return "_other".into();
+                                }
+                                window.drain(..abs);
+                            }
                             break;
                         }
                         if window[j] == b'>' {
                             content.extend_from_slice(&window[..abs]);
-                            let raw = String::from_utf8_lossy(&content).trim().to_string();
-                            let inner = if let Some(rest) = raw.strip_prefix("<![CDATA[") {
-                                rest.strip_suffix("]]>").unwrap_or(rest).trim().to_string()
-                            } else {
-                                decode_xml_entities(&raw)
-                            };
-                            let inner = inner.trim().to_string();
-                            return if inner.is_empty() { "_other".into() } else { inner };
+                            let raw = String::from_utf8_lossy(&content);
+                            let inner = decode_xml_content(raw.trim()).trim().to_string();
+                            if !inner.is_empty() {
+                                return inner;
+                            }
+                            window.drain(..j + 1);
+                            content.clear();
+                            state = 0;
+                            continue;
                         }
-                        search_from = abs + 1;
+                        content.extend_from_slice(&window[..abs + 1]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..abs + 1);
                         continue;
                     }
-                    let keep = close.len().saturating_sub(1);
+                    let keep = close.len().max(9).saturating_sub(1);
                     if window.len() > keep {
                         let cut = window.len() - keep;
                         content.extend_from_slice(&window[..cut]);
@@ -3808,7 +4089,6 @@ fn extract_region(path: &str) -> String {
                         }
                         window.drain(..cut);
                     }
-                    search_from = 0;
                     break;
                 }
             }
@@ -3904,17 +4184,22 @@ fn materialize_shard_dirs(bins: &[Vec<String>], shards_root: &Path) -> R<Vec<Pat
         let d = shards_root.join(format!("p{idx:02}"));
         fs::create_dir_all(&d).map_err(e("mkdir shard"))?;
         let mut used: HashSet<String> = HashSet::new();
-        for (fi, f) in files.iter().enumerate() {
+        for (_fi, f) in files.iter().enumerate() {
             let src = Path::new(f);
             let base = src.file_name().and_then(|s| s.to_str()).unwrap_or("doc.xml");
-            // 대체 이름이 이미 쓰인 이름과 다시 충돌하지 않을 때까지 만든다 (#865).
+            // 대체 이름이 이미 쓰인 이름과 다시 충돌하지 않을 때까지 만들고,
+            // 앞자리 MST(`file_stem().split('_').next()`)와 확장자를 보존하며 대소문자 비구분 충돌도 피한다 (#865).
+            let (stem, ext_dot) = match base.rsplit_once('.') {
+                Some((s, ext)) if !s.is_empty() => (s, format!(".{ext}")),
+                _ => (base, String::new()),
+            };
             let mut dst_name = base.to_string();
-            let mut n = fi;
-            while used.contains(&dst_name) {
-                dst_name = format!("{n}_{base}");
+            let mut n = 1usize;
+            while used.contains(&dst_name.to_ascii_lowercase()) {
+                dst_name = format!("{stem}__dup{n}{ext_dot}");
                 n += 1;
             }
-            used.insert(dst_name.clone());
+            used.insert(dst_name.to_ascii_lowercase());
             link_shard_xml(src, &d.join(dst_name))?;
         }
         dirs.push(d);
@@ -5192,6 +5477,21 @@ fn run_full(argv: &[String]) -> i32 {
         eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
         return 2;
     };
+    if snap.contains(',') {
+        eprintln!("klaw-build full: --snap 경로에는 쉼표(,)를 쓸 수 없습니다");
+        return 2;
+    }
+    if out.contains(',') {
+        eprintln!("klaw-build full: --out 경로에는 쉼표(,)를 쓸 수 없습니다");
+        return 2;
+    }
+    if cache_dir.as_ref().is_some_and(|s| s.contains(',')) {
+        eprintln!("klaw-build full: --cache-dir 경로에는 쉼표(,)를 쓸 수 없습니다");
+        return 2;
+    }
+    if lake && no_lean {
+        eprintln!("[주의] --no-lean 이 지정되어 --lake 검증 태스크는 생성하지 않습니다");
+    }
     let snap_p = PathBuf::from(&snap);
     let out_p = PathBuf::from(&out);
     if let Err(e) = fs::create_dir_all(&out_p) {
@@ -5250,18 +5550,30 @@ fn run_full(argv: &[String]) -> i32 {
         }};
     }
 
+    if cache_dir.is_none()
+        && std::env::var("KLAW_CACHE_DIR").ok().is_some_and(|s| s.contains(','))
+    {
+        fail_full!("KLAW_CACHE_DIR 경로에는 쉼표(,)를 쓸 수 없습니다");
+    }
     let mut raw_dirs = Vec::new();
     let law_body = snap_p.join("law").join("body");
-    if law_body.is_dir() {
-        raw_dirs.push(law_body.to_string_lossy().into_owned());
-    } else if snap_p.join("law").is_dir() {
-        raw_dirs.push(snap_p.join("law").to_string_lossy().into_owned());
-    } else {
-        fail_full!("스냅샷에 law 디렉터리가 없습니다: {}", snap_p.display());
+    match check_optional_dir(&law_body) {
+        Ok(true) => raw_dirs.push(law_body.to_string_lossy().into_owned()),
+        Ok(false) => {
+            let law_root = snap_p.join("law");
+            match check_optional_dir(&law_root) {
+                Ok(true) => raw_dirs.push(law_root.to_string_lossy().into_owned()),
+                Ok(false) => fail_full!("스냅샷에 law 디렉터리가 없습니다: {}", snap_p.display()),
+                Err(msg) => fail_full!("{msg}"),
+            }
+        }
+        Err(msg) => fail_full!("{msg}"),
     }
     let adm_body = snap_p.join("admrul").join("body");
-    if adm_body.is_dir() {
-        raw_dirs.push(adm_body.to_string_lossy().into_owned());
+    match check_optional_dir(&adm_body) {
+        Ok(true) => raw_dirs.push(adm_body.to_string_lossy().into_owned()),
+        Ok(false) => {}
+        Err(msg) => fail_full!("{msg}"),
     }
 
     let mut shard_names: Vec<String> = Vec::new();
@@ -5269,7 +5581,15 @@ fn run_full(argv: &[String]) -> i32 {
     // run_full 이 들고 있는 영속 캐시 사용 잠금 (하위 태스크가 끝날 때까지 유지, #865).
     let mut run_cache_leases: Vec<CacheLease> = Vec::new();
     let ord_body = snap_p.join("ordin").join("body");
-    let has_ordin = !law_only && ord_body.is_dir();
+    let ord_exists = if law_only {
+        false
+    } else {
+        match check_optional_dir(&ord_body) {
+            Ok(v) => v,
+            Err(msg) => fail_full!("{msg}"),
+        }
+    };
+    let has_ordin = !law_only && ord_exists;
     if has_ordin && ordin_shard_max > 0 {
         let ord_files = match xml_files(&ord_body.to_string_lossy()) {
             Ok(v) => v,
@@ -5316,7 +5636,11 @@ fn run_full(argv: &[String]) -> i32 {
     };
     let detc_dir_opt = if detc {
         let p = snap_p.join("detc").join("body");
-        p.is_dir().then(|| p.to_string_lossy().into_owned())
+        match check_optional_dir(&p) {
+            Ok(true) => Some(p.to_string_lossy().into_owned()),
+            Ok(false) => None,
+            Err(msg) => fail_full!("{msg}"),
+        }
     } else {
         None
     };
@@ -5655,10 +5979,16 @@ fn run_full(argv: &[String]) -> i32 {
                     Ok(v) => v,
                     Err(msg) => fail_full!("{msg}"),
                 };
+                if ordin_shard_max > 0
+                    && doc_shard_max > ordin_shard_max
+                    && dfiles.len() > ordin_shard_max
+                {
+                    eprintln!(
+                        "[주의] {kind} 샤드 상한은 {} (지정한 --ordin-shard-max {} 는 하한 25,000 보다 작아 그대로 쓰지 않습니다)",
+                        doc_shard_max, ordin_shard_max
+                    );
+                }
                 if dfiles.len() > doc_shard_max {
-                    if ordin_shard_max > 0 && doc_shard_max != ordin_shard_max && doc_shard_max > ordin_shard_max {
-                        eprintln!("[주의] {kind} 샤드 상한은 {} (지정한 --ordin-shard-max {} 는 하한 25,000 보다 작아 그대로 쓰지 않습니다)", doc_shard_max, ordin_shard_max);
-                    }
                     let bins: Vec<Vec<String>> = dfiles.chunks(doc_shard_max).map(|c| c.to_vec()).collect();
                     if bins.len() > 1 {
                         let shards_root = doc_out.join("_shards");
@@ -5874,6 +6204,22 @@ fn run_full(argv: &[String]) -> i32 {
     rc
 }
 
+/// 선택적 스냅샷 하위 디렉터리 존재 여부를 확인한다 (#865).
+/// 경로가 아예 없을 때(NotFound)만 Ok(false)로 두고,
+/// 일반 파일·깨진 심볼릭 링크·권한 오류 등은 빈 코퍼스로 접지 않고 Err 로 알린다.
+fn check_optional_dir(p: &Path) -> R<bool> {
+    match fs::symlink_metadata(p) {
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(x) => return Err(format!("입력 디렉터리 {}: {x}", p.display())),
+        Ok(_) => {}
+    }
+    match fs::metadata(p) {
+        Err(x) => Err(format!("입력 디렉터리 {}: {x}", p.display())),
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(format!("입력 디렉터리가 아닙니다: {}", p.display())),
+    }
+}
+
 /// 디렉터리 안에 XML 파일이 있는지 본다. 없는 디렉터리(NotFound)는 Ok(false),
 /// 읽기·메타데이터·링크 오류는 Err 로 알린다 (#865). 실제 수집기 `xml_files` 와 같은 기준을 쓴다.
 fn has_xml_files(dir: &Path) -> R<bool> {
@@ -5897,15 +6243,9 @@ fn has_xml_files(dir: &Path) -> R<bool> {
                 continue;
             }
             let is_dir = if is_sym {
-                match fs::metadata(&p) {
-                    Ok(m) => m.is_dir(),
-                    Err(x) => {
-                        if lossy.to_ascii_lowercase().ends_with(".xml") {
-                            return Err(format!("{}: {x}", p.display()));
-                        }
-                        continue;
-                    }
-                }
+                fs::metadata(&p)
+                    .map_err(|x| format!("{}: {x}", p.display()))?
+                    .is_dir()
             } else {
                 ft.is_dir()
             };
@@ -5932,19 +6272,8 @@ fn has_xml_files(dir: &Path) -> R<bool> {
         }
         Ok(false)
     }
-    match fs::symlink_metadata(dir) {
-        Err(x) if x.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(x) => return Err(format!("입력 디렉터리 {}: {x}", dir.display())),
-        Ok(_) => {}
-    }
-    match fs::metadata(dir) {
-        Err(x) if x.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(x) => return Err(format!("입력 디렉터리 {}: {x}", dir.display())),
-        Ok(m) => {
-            if !m.is_dir() {
-                return Err(format!("입력 디렉터리가 아닙니다: {}", dir.display()));
-            }
-        }
+    if !check_optional_dir(dir)? {
+        return Ok(false);
     }
     walk(dir, &mut HashSet::new())
 }
@@ -5953,7 +6282,7 @@ fn has_xml_files(dir: &Path) -> R<bool> {
 /// 디렉터리 읽기 오류는 빈 디렉터리로 접지 않고 Err 로 전파한다 (#865).
 fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> R<Option<(String, bool)>> {
     if kind == "licbyl" {
-        if !snap_p.join("licbyl").is_dir() {
+        if !check_optional_dir(&snap_p.join("licbyl"))? {
             return Ok(None);
         }
         if has_xml_files(Path::new(&raw_dirs[0]))? {
@@ -5963,7 +6292,7 @@ fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> R<Optio
         return Ok(has_xml_files(&list_d)?.then(|| (list_d.to_string_lossy().into_owned(), true)));
     }
     if kind == "admbyl" {
-        if !snap_p.join("admbyl").is_dir() {
+        if !check_optional_dir(&snap_p.join("admbyl"))? {
             return Ok(None);
         }
         let adm_body = snap_p.join("admrul").join("body");
@@ -5974,7 +6303,7 @@ fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> R<Optio
         return Ok(has_xml_files(&list_d)?.then(|| (list_d.to_string_lossy().into_owned(), true)));
     }
     if kind == "ordinbyl" {
-        if !snap_p.join("ordinbyl").is_dir() {
+        if !check_optional_dir(&snap_p.join("ordinbyl"))? {
             return Ok(None);
         }
         let ord_body = snap_p.join("ordin").join("body");
@@ -6007,6 +6336,7 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
     match prepare_ordinance_delegations_impl(exe, law_dir, out_jsonl, basis_date, jobs) {
         Ok(()) => 0,
         Err(msg) => {
+            let _ = fs::remove_file(out_jsonl);
             eprintln!("ord_deleg: {msg}");
             1
         }
@@ -6033,9 +6363,8 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     write_bytes(&list_p, list_body.as_bytes())?;
     let raw_laws_p = tmp.join("raw_laws.jsonl");
     let laws_p = tmp.join("laws.jsonl");
-    let bdir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let xml_bin = bdir.join(format!("klaw-xml{}", std::env::consts::EXE_SUFFIX));
-    let sem_bin = bdir.join(format!("klaw-sem{}", std::env::consts::EXE_SUFFIX));
+    let xml_bin = resolve_tool_bin(exe, "klaw-xml", "klaw-xml");
+    let sem_bin = resolve_tool_bin(exe, "klaw-sem", "klaw-sem");
     let mut child = Command::new(&xml_bin)
         .args(["parse", "--list", &list_p.to_string_lossy(), "--jobs", &jobs.max(1).to_string()])
         .stdout(Stdio::piped())
@@ -6050,6 +6379,7 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     let mut best_by_key: IndexMap<String, (EditionRank, u64, usize)> = IndexMap::new();
     let mut surviving_kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut no_id_spans: Vec<(u64, usize)> = Vec::new();
+    let mut seen_rows: usize = 0;
     let mut parse_err: Option<String> = None;
     {
         let mut lines = BufReader::new(stdout).lines();
@@ -6087,19 +6417,28 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
             }
             let law_str = law.to_string();
             let bytes = law_str.as_bytes();
+            let meta = match parse_law_dedup_meta(bytes, &file) {
+                Ok(m) => m,
+                Err(msg) => {
+                    parse_err = Some(msg);
+                    break;
+                }
+            };
+            seen_rows += 1;
             if let Err(x) = rlw.write_all(bytes).and_then(|_| rlw.write_all(b"\n")) {
                 parse_err = Some(format!("raw_laws.jsonl 쓰기 실패: {x}"));
                 break;
             }
             let span = (offset, bytes.len());
             offset += bytes.len() as u64 + 1;
-            let idv = law.get("id");
-            if truthy(idv) {
-                let raw_id = id_str(idv.unwrap());
-                let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if truthy(Some(&meta.id)) {
+                let raw_id = id_str(&meta.id);
+                let kind = meta.kind.as_deref().unwrap_or("").trim().to_string();
                 let dkey = dedup_key_parts(&raw_id, &kind);
                 surviving_kinds.entry(raw_id).or_default().insert(kind);
-                let rank = edition_rank(law, &file, true, basis_date);
+                let eff_raw = meta.effective.as_deref().unwrap_or("");
+                let prom = meta.eff_clause.as_ref().and_then(|ec| ec.prom.as_deref());
+                let rank = edition_rank_parts(true, eff_raw, prom, &file, basis_date);
                 match best_by_key.get(&dkey) {
                     Some((prev_rank, _, _)) if prev_rank >= &rank => {}
                     _ => {
@@ -6121,6 +6460,9 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     let st_xml = st_xml?;
     if st_xml != 0 {
         return Err(format!("klaw-xml exit {st_xml}"));
+    }
+    if seen_rows != files.len() {
+        return Err(format!("klaw-xml 출력 행 수 불일치: 예상 {}, 실제 {seen_rows}", files.len()));
     }
     let id_remap = canonical_id_map(&surviving_kinds);
     let mut rf = File::open(&raw_laws_p).map_err(|x| format!("raw_laws.jsonl open: {x}"))?;
@@ -6184,6 +6526,7 @@ fn run_summary(argv: &[String]) -> i32 {
         return 1;
     }
     let mut shown = 0usize;
+    let mut summary_shown = 0usize;
     let mut bad = false;
     let status_p = out.join("build_status.json");
     if status_p.exists() {
@@ -6194,7 +6537,11 @@ fn run_summary(argv: &[String]) -> i32 {
                          py_str(&st["driver"]), py_str(&st["git_head"]), py_str(&st["src_hash"]), result);
                 if let Some(steps) = st["steps"].as_array() {
                     for step in steps {
+                        let rc_ok = step.get("rc").and_then(Value::as_i64) == Some(0);
                         println!("  - {}: rc={}, {}s", py_str(&step["name"]), py_str(&step["rc"]), py_str(&step["seconds"]));
+                        if !rc_ok {
+                            bad = true;
+                        }
                     }
                 }
                 if result != "ok" {
@@ -6224,12 +6571,14 @@ fn run_summary(argv: &[String]) -> i32 {
                     eprintln!("klaw-build summary: {} 에 필수 칸(laws·refs·faults)이 없습니다", sp.display());
                     bad = true;
                     shown += 1;
+                    summary_shown += 1;
                     continue;
                 }
                 let articles = summary_articles_total(&s);
                 println!("- `{sub}`: 법령 {}, 조 {articles}, 참조 {}, 오류 {}",
                          py_str(&s["laws"]), py_str(&s["refs"]), py_str(&s["faults"]));
                 shown += 1;
+                summary_shown += 1;
             }
             Err(x) => {
                 eprintln!("klaw-build summary: {x}");
@@ -6237,7 +6586,7 @@ fn run_summary(argv: &[String]) -> i32 {
             }
         }
     }
-    if shown == 0 {
+    if shown == 0 || summary_shown == 0 {
         eprintln!("klaw-build summary: 요약 파일이 없습니다: {}", out.display());
         return 1;
     }
@@ -6290,14 +6639,8 @@ fn main() {
         return;
     }
     let a = parse_args(&argv);
-    let env = match env_setup(&a) {
-        Ok(x) => x,
-        Err(m) => {
-            eprintln!("{m}");
-            std::process::exit(1)
-        }
-    };
-    // Build::new 의 prepare_persistent_cache 가 out/sem 링크를 먼저 건드리지 않도록 잠금부터 잡는다 (#768).
+    // Build::new 및 env_setup 보다 먼저 출력 디렉터리 잠금을 잡아 경쟁을 막고,
+    // 초기 검사 실패 시에도 이전 성공 build_stages.json 이 그대로 남지 않게 한다 (#768, #865).
     let out_dir = PathBuf::from(&a.out);
     if let Err(x) = fs::create_dir_all(&out_dir) {
         eprintln!("klaw-build: mkdir {}: {x}", out_dir.display());
@@ -6310,9 +6653,18 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let env = match env_setup(&a) {
+        Ok(x) => x,
+        Err(m) => {
+            mark_build_stages_failed(&out_dir, "env_setup");
+            eprintln!("{m}");
+            std::process::exit(1)
+        }
+    };
     let mut b = match Build::new(a, env) {
         Ok(x) => x,
         Err(m) => {
+            mark_build_stages_failed(&out_dir, "init");
             eprintln!("klaw-build: {m}");
             std::process::exit(1)
         }
@@ -8185,9 +8537,114 @@ mod tests {
 
         write_exec_script(&bin.join("klaw-xml"), "#!/bin/sh\nexit 3\n");
         assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        assert!(!out.exists(), "실패한 ord_deleg 뒤에 이전 결과 파일이 남으면 안 됨");
         mock_xml("good");
         write_exec_script(&bin.join("klaw-sem"), "#!/bin/sh\nexit 4\n");
         assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        // 행 수가 입력 XML 수와 다르면(조용히 잘린 출력) 종료 코드 0 이어도 실패해야 한다
+        write_exec_script(&bin.join("klaw-xml"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&bin.join("klaw-sem"), mock_sem_good);
+        assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        // 역직렬화 불가 메타(숫자 effective 등)도 거부해야 한다
+        write_exec_script(
+            &bin.join("klaw-xml"),
+            "#!/bin/sh\necho '{\"file\":\"/x/1.xml\",\"law\":{\"id\":\"001\",\"effective\":20250101}}'\n",
+        );
+        assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_865_review_edge_cases_mst_suffix_self_closing_region_symlinks_and_state() {
+        let dir = mk_temp_dir("865_rev_edges");
+
+        // 1) materialize_shard_dirs: 충돌 대체 이름도 앞자리 MST 와 .xml 확장자를 보존한다
+        let s1 = dir.join("s1");
+        let s2 = dir.join("s2");
+        fs::create_dir_all(&s1).unwrap();
+        fs::create_dir_all(&s2).unwrap();
+        let f1 = s1.join("250001.xml");
+        let f2 = s2.join("250001.xml");
+        fs::write(&f1, b"<a/>").unwrap();
+        fs::write(&f2, b"<b/>").unwrap();
+        let mdirs = materialize_shard_dirs(
+            &[vec![f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned()]],
+            &dir.join("shards"),
+        )
+        .unwrap();
+        let collected = xml_files(&mdirs[0].to_string_lossy()).unwrap();
+        assert_eq!(collected.len(), 2);
+        for c in &collected {
+            let rank = edition_rank_parts(true, "20260101", None, c, "");
+            assert_eq!(rank.4, 250001, "충돌 대체 이름에서도 MST 가 유지되어야 함: {c}");
+        }
+
+        // 2) extract_region: 주석·바깥 CDATA·자체닫힘 `<지자체기관명/>`·혼합 CDATA+엔티티 처리
+        let reg_self = dir.join("self_close.xml");
+        fs::write(&reg_self, "<x><!-- <지자체기관명>가짜</지자체기관명> --><지자체기관명 코드=\"00\"/><메모>본문</메모></x>").unwrap();
+        assert_eq!(extract_region(&reg_self.to_string_lossy()), "_other");
+
+        let reg_after_self = dir.join("after_self_close.xml");
+        fs::write(
+            &reg_after_self,
+            "<x><![CDATA[<지자체기관명>가짜</지자체기관명>]]><지자체기관명/><지자체기관명><![CDATA[광주]]>&amp;<![CDATA[전남]]></지자체기관명></x>",
+        )
+        .unwrap();
+        assert_eq!(extract_region(&reg_after_self.to_string_lossy()), "광주&전남");
+
+        // 3) 깨진 디렉터리 심볼릭 링크 전파 (Unix)
+        #[cfg(unix)]
+        {
+            let cdir = dir.join("corpus");
+            fs::create_dir_all(&cdir).unwrap();
+            std::os::unix::fs::symlink(dir.join("unmounted_sub"), cdir.join("part_a")).unwrap();
+            assert!(xml_files(&cdir.to_string_lossy()).is_err(), "깨진 하위 디렉터리 링크를 조용히 건너뛰면 안 됨");
+            assert!(has_xml_files(&cdir).is_err());
+
+            let broken_top = dir.join("broken_top");
+            std::os::unix::fs::symlink(dir.join("missing_target"), &broken_top).unwrap();
+            assert!(check_optional_dir(&broken_top).is_err(), "깨진 최상위 링크는 없는 폴더가 아니라 오류");
+        }
+
+        // 4) load_files_sha: 대조표보다 나중에 수정된 원문 XML 은 건너뛴다
+        let xml_p = dir.join("live.xml");
+        let tbl_p = dir.join("table.json");
+        let fake_hash = "a".repeat(64);
+        fs::write(&tbl_p, serde_json::to_vec(&json!({ "files_sha256": { xml_p.to_string_lossy().into_owned(): fake_hash } })).unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&xml_p, b"<updated/>").unwrap();
+        let wanted = vec![xml_p.to_string_lossy().into_owned()];
+        assert!(load_files_sha(&tbl_p.to_string_lossy(), &wanted).is_none(), "수정된 파일의 옛 해시는 버려야 함");
+
+        // 5) 상태 무효화·미완료 build_stages 감지·병렬 형제 오류 합산·summary 검증
+        let st_out = dir.join("st_out");
+        fs::create_dir_all(&st_out).unwrap();
+        assert!(!is_prev_build_incomplete(&st_out));
+        mark_build_stages_failed(&st_out, "init");
+        assert!(is_prev_build_incomplete(&st_out));
+        let st_file = st_out.join("state.json");
+        fs::write(&st_file, b"{}").unwrap();
+        invalidate_state_file(&st_file).unwrap();
+        assert!(!st_file.exists());
+
+        let joined_err = join_parallel_results::<(), ()>(Err("첫 실패".into()), "a", Err("둘째 실패".into()), "b").unwrap_err();
+        assert!(joined_err.contains("[a] 첫 실패") && joined_err.contains("[b] 둘째 실패"));
+
+        let status_only = dir.join("status_only");
+        fs::create_dir_all(&status_only).unwrap();
+        fs::write(
+            status_only.join("build_status.json"),
+            "{\"driver\":\"rust\",\"git_head\":\"x\",\"src_hash\":\"y\",\"result\":\"ok\",\"steps\":[]}",
+        )
+        .unwrap();
+        assert_eq!(run_summary(&[status_only.to_string_lossy().into()]), 1, "summary.json 이 하나도 없으면 실패해야 함");
+
+        // 6) full 인자에서 쉼표(,) 경로 거부
+        assert_eq!(
+            run_full(&["--snap".into(), "a,b".into(), "--out".into(), dir.join("o").to_string_lossy().into()]),
+            2
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
