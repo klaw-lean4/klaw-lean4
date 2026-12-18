@@ -15,14 +15,20 @@ mod shard;
 
 use py::Obj;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-const USAGE: &str = "사용: klaw-norm check --shards DIR --out DIR [--jobs N] [--full]";
+const USAGE: &str =
+    "사용: klaw-norm check --shards DIR --out DIR [--jobs N] [--full] [--cache-dir DIR]";
+const NORM_SRC_HASH: &str = env!("KLAW_NORM_SRC_HASH");
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}\n{USAGE}");
@@ -51,7 +57,8 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
         if suffix.is_empty() {
             panic!("샤드 파일 접미사가 비어 있다: {}", e.path().display());
         }
-        let md = fs::metadata(e.path()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
+        let md =
+            fs::metadata(e.path()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
         if !md.is_file() {
             panic!("샤드가 일반 파일이 아니다: {}", e.path().display());
         }
@@ -62,12 +69,18 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
 }
 
 fn bw(p: &Path) -> BufWriter<File> {
-    BufWriter::with_capacity(1 << 16, File::create(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+    BufWriter::with_capacity(
+        1 << 16,
+        File::create(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    )
 }
 
 fn flush(w: &mut BufWriter<File>, what: &str) {
-    w.flush().unwrap_or_else(|e| panic!("{what} 쓰기 실패: {e}"));
-    w.get_ref().sync_all().unwrap_or_else(|e| panic!("{what} 동기화 실패: {e}"));
+    w.flush()
+        .unwrap_or_else(|e| panic!("{what} 쓰기 실패: {e}"));
+    w.get_ref()
+        .sync_all()
+        .unwrap_or_else(|e| panic!("{what} 동기화 실패: {e}"));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,8 +97,134 @@ struct TaskOut {
     dl_truncated: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedTaskMeta {
+    group_size: Vec<(u64, u64)>,
+    sig_pairs: u64,
+    capped_pairs: u64,
+    amb: u64,
+    conflicts: u64,
+    resolved: u64,
+    certs: u64,
+    max_group: usize,
+    n: u64,
+    #[serde(default)]
+    dl_truncated: u64,
+}
+
+fn task_exts(t: T, full: bool) -> &'static [&'static str] {
+    match (t, full) {
+        (T::Norm, true) => &["cs", "cf", "side", "rs", "rf", "ce"],
+        (T::Norm, false) => &["cs", "side", "rs"],
+        _ => &["o"],
+    }
+}
+
+fn task_tag(t: T, full: bool) -> &'static str {
+    match (t, full) {
+        (T::Norm, true) => "norm_full",
+        (T::Norm, false) => "norm_strip",
+        (T::Qty, _) => "qty",
+        (T::Def, _) => "def",
+        (T::Dl, _) => "dl",
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    let d = hasher.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Some(s)
+}
+
+/// 내용주소 캐시 파일 원자적 기록: 같은 경로는 항상 같은 바이트이므로 이미 존재하면 덮어쓰거나 삭제하지 않는다.
+fn write_atomic_file(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, bytes)?;
+    match fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            if dst.exists() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// 대용량 샤드 산출물을 메모리 전체 적재 없이 내용주소 캐시로 원자적 복사한다.
+fn copy_atomic_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    fs::copy(src, &tmp)?;
+    match fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            if dst.exists() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn gc_norm_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(cache_root) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("norm_v_") {
+            continue;
+        }
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((mtime, name, ent.path()));
+    }
+    entries.sort_by(|a, b| {
+        let a_cur = a.1 == current_name;
+        let b_cur = b.1 == current_name;
+        b_cur
+            .cmp(&a_cur)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    for (_, _, path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
-    let p = path.to_str().unwrap_or_else(|| panic!("샤드 경로가 UTF-8 이 아니다: {}", path.display()));
+    let p = path
+        .to_str()
+        .unwrap_or_else(|| panic!("샤드 경로가 UTF-8 이 아니다: {}", path.display()));
     let f = |ext: &str| tmp.join(format!("{k:05}.{ext}"));
     let mut st = norm::Stats::default();
     let mut dl_truncated = 0u64;
@@ -135,13 +274,100 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
             n
         }
     };
-    TaskOut { stats: st, n, dl_truncated }
+    TaskOut {
+        stats: st,
+        n,
+        dl_truncated,
+    }
+}
+
+fn run_task_cached(
+    t: T,
+    path: &Path,
+    tmp: &Path,
+    k: usize,
+    full: bool,
+    bucket_dir: Option<&Path>,
+) -> (TaskOut, bool) {
+    let Some(bdir) = bucket_dir else {
+        return (run_task(t, path, tmp, k, full), false);
+    };
+    let Some(sha) = sha256_file_hex(path) else {
+        return (run_task(t, path, tmp, k, full), false);
+    };
+    let tag = task_tag(t, full);
+    let exts = task_exts(t, full);
+    let meta_path = bdir.join(format!("{tag}_{sha}.meta.json"));
+
+    if let Ok(meta_bytes) = fs::read(&meta_path) {
+        if let Ok(cm) = serde_json::from_slice::<CachedTaskMeta>(&meta_bytes) {
+            let mut ok_all = true;
+            for &ext in exts {
+                let src = bdir.join(format!("{tag}_{sha}.{ext}"));
+                let dst = tmp.join(format!("{k:05}.{ext}"));
+                if fs::copy(&src, &dst).is_err() {
+                    ok_all = false;
+                    break;
+                }
+            }
+            if ok_all {
+                return (
+                    TaskOut {
+                        stats: norm::Stats {
+                            group_size: cm.group_size,
+                            sig_pairs: cm.sig_pairs,
+                            capped_pairs: cm.capped_pairs,
+                            amb: cm.amb,
+                            conflicts: cm.conflicts,
+                            resolved: cm.resolved,
+                            certs: cm.certs,
+                            max_group: cm.max_group,
+                        },
+                        n: cm.n,
+                        dl_truncated: cm.dl_truncated,
+                    },
+                    true,
+                );
+            }
+        }
+    }
+
+    let out = run_task(t, path, tmp, k, full);
+    let mut stored_all = true;
+    for &ext in exts {
+        let src = tmp.join(format!("{k:05}.{ext}"));
+        let dst = bdir.join(format!("{tag}_{sha}.{ext}"));
+        if copy_atomic_file(&src, &dst).is_err() {
+            stored_all = false;
+            break;
+        }
+    }
+    if stored_all {
+        let cm = CachedTaskMeta {
+            group_size: out.stats.group_size.clone(),
+            sig_pairs: out.stats.sig_pairs,
+            capped_pairs: out.stats.capped_pairs,
+            amb: out.stats.amb,
+            conflicts: out.stats.conflicts,
+            resolved: out.stats.resolved,
+            certs: out.stats.certs,
+            max_group: out.stats.max_group,
+            n: out.n,
+            dl_truncated: out.dl_truncated,
+        };
+        if let Ok(mb) = serde_json::to_vec(&cm) {
+            let _ = write_atomic_file(&meta_path, &mb);
+        }
+    }
+    (out, false)
 }
 
 /// 임시 조각이 없으면 빠진 몫을 침묵 통과하지 않는다 (#758)
 fn append(dst: &mut impl Write, src: &Path) {
-    let mut f = File::open(src).unwrap_or_else(|e| panic!("임시 산출물이 없다 {}: {e}", src.display()));
-    std::io::copy(&mut f, dst).unwrap_or_else(|e| panic!("{} 이어 붙이기 실패: {e}", src.display()));
+    let mut f =
+        File::open(src).unwrap_or_else(|e| panic!("임시 산출물이 없다 {}: {e}", src.display()));
+    std::io::copy(&mut f, dst)
+        .unwrap_or_else(|e| panic!("{} 이어 붙이기 실패: {e}", src.display()));
 }
 
 fn main() {
@@ -153,7 +379,10 @@ fn main() {
         args.push(prog.to_string_lossy().into_owned());
     }
     for a in args_os {
-        args.push(a.into_string().unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")));
+        args.push(
+            a.into_string()
+                .unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")),
+        );
     }
     if args.len() == 2 && args[1] == "probe-ratio" {
         probe_ratio();
@@ -166,7 +395,13 @@ fn main() {
     if args.len() < 2 || args[1] != "check" {
         die("check 하위 명령이 필요하다");
     }
-    let (mut shards, mut out, mut jobs, mut full) = (None::<String>, None::<String>, None::<usize>, false);
+    let (mut shards, mut out, mut jobs, mut full) =
+        (None::<String>, None::<String>, None::<usize>, false);
+    // 캐시 디렉터리는 환경 변수 기본값 위에 --cache-dir 가 덮는다. 빈 값은 캐시 끔이다.
+    let mut cache_dir = std::env::var("KLAW_NORM_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut cache_dir_seen = false;
     let mut it = args[2..].iter().peekable();
     while let Some(a) = it.next() {
         let mut value = |name: &str| -> String {
@@ -193,7 +428,9 @@ fn main() {
                     die("--jobs 가 중복됐다");
                 }
                 let v = value("--jobs");
-                let n: usize = v.parse().unwrap_or_else(|_| die("--jobs 는 양의 정수여야 한다"));
+                let n: usize = v
+                    .parse()
+                    .unwrap_or_else(|_| die("--jobs 는 양의 정수여야 한다"));
                 if n == 0 || n > 256 {
                     die("--jobs 는 1 이상 256 이하여야 한다");
                 }
@@ -205,6 +442,13 @@ fn main() {
                 }
                 full = true;
             }
+            "--cache-dir" => {
+                if cache_dir_seen {
+                    die("--cache-dir 가 중복됐다");
+                }
+                cache_dir_seen = true;
+                cache_dir = Some(value("--cache-dir")).filter(|v| !v.trim().is_empty());
+            }
             _ => die(&format!("알 수 없는 인자: {a}")),
         }
     }
@@ -212,16 +456,35 @@ fn main() {
         die("--shards 와 --out 이 필요하다");
     };
     let jobs = jobs.unwrap_or(1);
-    let sd = PathBuf::from(&shards);
-    let od = PathBuf::from(&out);
-    let sd_canon = fs::canonicalize(&sd).unwrap_or_else(|e| panic!("샤드 디렉터리 {}: {e}", sd.display()));
+    let sd = PathBuf::from(shards);
+    let od = PathBuf::from(out);
+    let cd = cache_dir.map(PathBuf::from);
+    run_checks_dir(&sd, &od, jobs, full, cd.as_deref());
+}
+
+/// 4종 샤드(`norm`, `qty`, `def`, `dl`)를 병렬 검사하고 전역 `Grouper` 를 선형 재실행해 결과를 기록한다.
+/// 입력·출력 겹침 거부, 유일한 임시 디렉터리, staging 일괄 교체는 #758 경화를 따른다.
+/// `cache_dir` 이 주어지면 내용주소(SHA-256) 버킷 캐시에서 미변경 샤드를 복원한다 (`#388` Part 3).
+/// 반환값: `(캐시 적중 샤드 수, 새로 계산한 샤드 수)`.
+pub fn run_checks_dir(
+    sd: &Path,
+    od: &Path,
+    jobs: usize,
+    full: bool,
+    cache_dir: Option<&Path>,
+) -> (usize, usize) {
+    let sd_canon =
+        fs::canonicalize(sd).unwrap_or_else(|e| panic!("샤드 디렉터리 {}: {e}", sd.display()));
     if !sd_canon.is_dir() {
         panic!("샤드 경로가 디렉터리가 아니다: {}", sd.display());
     }
     // 겹침 검사는 출력 디렉터리를 만들기 전에 한다. 거부하면서 입력 안에 빈 디렉터리를 남기지 않는다.
     // 아직 없는 중간 구성 요소가 입력 안에 놓였다가 `..` 로 빠져나가는 경로도 생성 전에 막는다 (#886).
-    let od_resolved = resolve_lexical(&od, Some(&sd_canon));
-    if od_resolved == sd_canon || od_resolved.starts_with(&sd_canon) || sd_canon.starts_with(&od_resolved) {
+    let od_resolved = resolve_lexical(od, Some(&sd_canon));
+    if od_resolved == sd_canon
+        || od_resolved.starts_with(&sd_canon)
+        || sd_canon.starts_with(&od_resolved)
+    {
         panic!("--shards 와 --out 이 겹친다");
     }
     // 입력 샤드 이름·하드링크 중복을 출력 디렉터리 생성 전에 검증해, 거부하면서
@@ -229,7 +492,7 @@ fn main() {
     {
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         for pre in ["norm", "qty", "def", "dl"] {
-            for p in shard_files(&sd, pre) {
+            for p in shard_files(sd, pre) {
                 let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
                 if !seen.insert((md.dev(), md.ino())) {
                     panic!("같은 샤드 파일이 두 이름으로 들어왔다: {}", p.display());
@@ -237,8 +500,8 @@ fn main() {
             }
         }
     }
-    fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
-    let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
+    fs::create_dir_all(od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
+    let od_canon = fs::canonicalize(od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
     // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758). 생성 뒤에도 다시 본다.
     if od_canon == sd_canon || od_canon.starts_with(&sd_canon) || sd_canon.starts_with(&od_canon) {
         panic!("--shards 와 --out 이 겹친다");
@@ -256,7 +519,12 @@ fn main() {
     let mut seen_files: HashSet<(u64, u64)> = HashSet::new();
     let mut missing_kinds: Vec<&str> = Vec::new();
     let mut input_snap: Vec<InputSnap> = Vec::new();
-    for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
+    for (t, pre) in [
+        (T::Norm, "norm"),
+        (T::Qty, "qty"),
+        (T::Def, "def"),
+        (T::Dl, "dl"),
+    ] {
         let files = shard_files(&sd, pre);
         if files.is_empty() {
             missing_kinds.push(pre);
@@ -273,14 +541,23 @@ fn main() {
         }
     }
     if tasks.is_empty() {
-        eprintln!("경고: 샤드가 하나도 없다 (norm/qty/def/dl 모두 없음, 레코드 0건으로 처리): {}", sd.display());
+        eprintln!(
+            "경고: 샤드가 하나도 없다 (norm/qty/def/dl 모두 없음, 레코드 0건으로 처리): {}",
+            sd.display()
+        );
     }
     // 동시 실행이 서로의 임시 파일을 지우지 않게 유일한 임시 디렉터리를 새로 만든다 (#758)
     let tmp = {
         let mut made = None;
         for attempt in 0..100u32 {
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let cand = od.join(format!(".klaw-norm-tmp-{}-{nanos}-{attempt}", std::process::id()));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let cand = od.join(format!(
+                ".klaw-norm-tmp-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
             match fs::create_dir(&cand) {
                 Ok(()) => {
                     made = Some(cand);
@@ -293,14 +570,37 @@ fn main() {
         made.expect("임시 디렉터리를 만들지 못했다")
     };
     // 패닉·실패로 끝나도 임시 디렉터리와 대용량 임시 파일이 출력 디렉터리에 남지 않게 한다 (#886).
-    let mut tmp_guard = TempGuard { path: tmp.clone(), armed: true };
+    let mut tmp_guard = TempGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
     let stage = tmp.join("stage");
     fs::create_dir(&stage).unwrap_or_else(|e| panic!("{}: {e}", stage.display()));
 
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap_or_else(|e| panic!("스레드 풀: {e}"));
-    let results: Vec<TaskOut> = pool.install(|| {
-        tasks.par_iter().enumerate().map(|(k, (t, p))| run_task(*t, p, &tmp, k, full)).collect()
+    let bucket_dir = cache_dir.and_then(|root| {
+        let vname = format!("norm_v_{NORM_SRC_HASH}");
+        let bdir = root.join(&vname);
+        fs::create_dir_all(&bdir).ok()?;
+        gc_norm_cache_versions(root, &vname, 2);
+        Some(bdir)
     });
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build()
+        .unwrap_or_else(|e| panic!("스레드 풀: {e}"));
+    // 샤드마다 임시 파일에 쓰고(메모리에 결과를 모으지 않음), 끝난 뒤 샤드 순서대로 잇는다.
+    // 캐시가 있으면 내용주소 버킷에서 미변경 샤드를 복원한다.
+    let pairs: Vec<(TaskOut, bool)> = pool.install(|| {
+        tasks
+            .par_iter()
+            .enumerate()
+            .map(|(k, (t, p))| run_task_cached(*t, p, &tmp, k, full, bucket_dir.as_deref()))
+            .collect()
+    });
+    let hits = pairs.iter().filter(|(_, h)| *h).count();
+    let misses = pairs.len() - hits;
+    let results: Vec<TaskOut> = pairs.into_iter().map(|(o, _)| o).collect();
 
     let mut st = norm::Stats::default();
     let (mut nq, mut nd, mut nf, mut dl_truncated) = (0u64, 0u64, 0u64, 0u64);
@@ -327,7 +627,12 @@ fn main() {
         }
     }
     let tf = |k: usize, ext: &str| tmp.join(format!("{k:05}.{ext}"));
-    let norm_ks: Vec<usize> = tasks.iter().enumerate().filter(|(_, (t, _))| *t == T::Norm).map(|(k, _)| k).collect();
+    let norm_ks: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, (t, _))| *t == T::Norm)
+        .map(|(k, _)| k)
+        .collect();
 
     // 충돌 묶기 (group_conflicts): 옆 기록만 읽는다. 조각이 없으면 실패한다 (#758).
     // 옆 기록 파일은 스캔할 때 하나씩 열고 닫으며, 묶기 단계에서도 정해진 수만 열어 둔다 (#886).
@@ -335,7 +640,8 @@ fn main() {
     let mut side_paths: Vec<PathBuf> = Vec::new();
     let mut side_lines = 0usize;
     for &k in &norm_ks {
-        let f = File::open(tf(k, "side")).unwrap_or_else(|e| panic!("옆 기록 임시 파일이 없다: {e}"));
+        let f =
+            File::open(tf(k, "side")).unwrap_or_else(|e| panic!("옆 기록 임시 파일이 없다: {e}"));
         let fi = u32::try_from(side_paths.len()).expect("샤드가 너무 많다");
         let mut rd = BufReader::with_capacity(1 << 20, f);
         let (mut buf, mut off) = (Vec::new(), 0u64);
@@ -354,9 +660,15 @@ fn main() {
         side_paths.push(tf(k, "side"));
     }
     if side_lines as u64 != st.conflicts {
-        panic!("옆 기록 줄 수({side_lines})와 충돌 건수({})가 다르다", st.conflicts);
+        panic!(
+            "옆 기록 줄 수({side_lines})와 충돌 건수({})가 다르다",
+            st.conflicts
+        );
     }
-    let side_reader = SideReader { paths: side_paths, cache: RefCell::new(VecDeque::new()) };
+    let side_reader = SideReader {
+        paths: side_paths,
+        cache: RefCell::new(VecDeque::new()),
+    };
     let read = |loc: group::Loc| side_reader.read(loc);
     // 산출물은 staging 에 다 쓰고 나서 한 번에 교체한다. 중간 실패 시 부분 파일이 남지 않는다 (#758).
     let (n_groups, pg) = {
@@ -366,17 +678,25 @@ fn main() {
         r
     };
     if pg.len() != side_lines {
-        panic!("pair_group 개수({})와 충돌 줄 수({side_lines})가 다르다", pg.len());
+        panic!(
+            "pair_group 개수({})와 충돌 줄 수({side_lines})가 다르다",
+            pg.len()
+        );
     }
     let write_conf = |ext: &str, name: &str| {
         let mut w = bw(&stage.join(name));
         let mut i = 0usize;
         for &k in &norm_ks {
-            let f = File::open(tf(k, ext)).unwrap_or_else(|e| panic!("임시 산출물이 없다 {ext}: {e}"));
+            let f =
+                File::open(tf(k, ext)).unwrap_or_else(|e| panic!("임시 산출물이 없다 {ext}: {e}"));
             for line in BufReader::new(f).lines() {
                 let line = line.unwrap();
-                let body = line.strip_suffix('}').expect("충돌 줄이 '}' 로 끝나지 않는다");
-                let group = pg.get(i).unwrap_or_else(|| panic!("pair_group 이 모자란다: {i}"));
+                let body = line
+                    .strip_suffix('}')
+                    .expect("충돌 줄이 '}' 로 끝나지 않는다");
+                let group = pg
+                    .get(i)
+                    .unwrap_or_else(|| panic!("pair_group 이 모자란다: {i}"));
                 writeln!(w, "{body}, \"pair_group\": {group}}}").unwrap();
                 i += 1;
             }
@@ -402,13 +722,26 @@ fn main() {
         cat("rf", "resolved.full.jsonl", &norm_ks);
         cat("ce", "certs.jsonl", &norm_ks);
     }
-    for (t, name) in [(T::Qty, "quantity_conflicts.jsonl"), (T::Def, "definition_conflicts.jsonl"), (T::Dl, "farkas_conflicts.jsonl")] {
-        let ks: Vec<usize> = tasks.iter().enumerate().filter(|(_, (tt, _))| *tt == t).map(|(k, _)| k).collect();
+    for (t, name) in [
+        (T::Qty, "quantity_conflicts.jsonl"),
+        (T::Def, "definition_conflicts.jsonl"),
+        (T::Dl, "farkas_conflicts.jsonl"),
+    ] {
+        let ks: Vec<usize> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, (tt, _))| *tt == t)
+            .map(|(k, _)| k)
+            .collect();
         cat("o", name, &ks);
     }
     let gs = format!(
         "{{{}}}",
-        st.group_size.iter().map(|(b, c)| format!("{}: {}", py::js(&b.to_string()), c)).collect::<Vec<_>>().join(", ")
+        st.group_size
+            .iter()
+            .map(|(b, c)| format!("{}: {}", py::js(&b.to_string()), c))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let stats = Obj::new()
         .n("conflicts", st.conflicts)
@@ -461,6 +794,7 @@ fn main() {
     }
     fs::remove_dir_all(&tmp).unwrap_or_else(|e| panic!("임시 디렉터리 정리 실패: {e}"));
     tmp_guard.armed = false;
+    (hits, misses)
 }
 
 /// 임시 디렉터리 정리 장치: 패닉·조기 종료에도 남은 임시 파일을 지운다 (#886).
@@ -508,7 +842,12 @@ fn snap_one(t: T, p: PathBuf) -> InputSnap {
 /// 교체 직전에 입력 디렉터리를 다시 훑어 시작 때와 같은 세대인지 비교한다.
 fn snapshot_inputs(sd: &Path) -> Vec<InputSnap> {
     let mut v = Vec::new();
-    for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
+    for (t, pre) in [
+        (T::Norm, "norm"),
+        (T::Qty, "qty"),
+        (T::Def, "def"),
+        (T::Dl, "dl"),
+    ] {
         for p in shard_files(sd, pre) {
             v.push(snap_one(t, p));
         }
@@ -535,15 +874,12 @@ impl SideReader {
             if cache.len() >= MAX_OPEN {
                 cache.pop_front();
             }
-            let f = File::open(&self.paths[fi]).unwrap_or_else(|e| panic!("옆 기록 파일을 열지 못했다: {e}"));
+            let f = File::open(&self.paths[fi])
+                .unwrap_or_else(|e| panic!("옆 기록 파일을 열지 못했다: {e}"));
             cache.push_back((fi, f));
         }
         let mut b = vec![0u8; len as usize];
-        cache
-            .back()
-            .unwrap()
-            .1
-            .read_exact_at(&mut b, off)
+        shard::read_exact_at_file(&cache.back().unwrap().1, &mut b, off)
             .unwrap_or_else(|e| panic!("옆 기록을 읽지 못했다: {e}"));
         b
     }
@@ -570,7 +906,12 @@ fn resolve_lexical(p: &Path, forbid_missing_under: Option<&Path>) -> PathBuf {
     out
 }
 
-fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize, forbid_missing_under: Option<&Path>) {
+fn resolve_components(
+    out: &mut PathBuf,
+    p: &Path,
+    links: &mut usize,
+    forbid_missing_under: Option<&Path>,
+) {
     use std::path::Component::*;
     for c in p.components() {
         match c {
@@ -582,13 +923,17 @@ fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize, forbid_mis
             Normal(name) => {
                 out.push(name);
                 let meta = fs::symlink_metadata(&*out);
-                let is_link = meta.as_ref().map(|md| md.file_type().is_symlink()).unwrap_or(false);
+                let is_link = meta
+                    .as_ref()
+                    .map(|md| md.file_type().is_symlink())
+                    .unwrap_or(false);
                 if is_link {
                     *links += 1;
                     if *links > 40 {
                         panic!("심볼릭 링크가 너무 깊다: {}", out.display());
                     }
-                    let target = fs::read_link(&*out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+                    let target =
+                        fs::read_link(&*out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
                     out.pop();
                     resolve_components(out, &target, links, forbid_missing_under);
                 } else if meta.is_ok() {
@@ -627,12 +972,25 @@ fn lock_dir(dir: &Path) -> File {
 
 /// staging 산출물을 옛 산출물 백업 후 일괄 교체한다. 중간 실패 시 놓인 새 파일을 지우고 백업을 되돌린다.
 /// stale 은 새 산출물 없이 치울 옛 파일 이름이다(백업 경유라 실패 시 함께 복원된다).
-fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&str], tmp_guard: &mut TempGuard) {
+fn commit_all(
+    od: &Path,
+    stage: &Path,
+    tmp: &Path,
+    names: &[String],
+    stale: &[&str],
+    tmp_guard: &mut TempGuard,
+) {
     // 호출자가 실행 시작부터 출력 디렉터리 잠금을 쥐고 있다 (#886).
     // 목적지가 디렉터리면 옮기기 전에 거부한다
-    for name in names.iter().map(|n| n.as_str()).chain(stale.iter().copied()) {
+    for name in names
+        .iter()
+        .map(|n| n.as_str())
+        .chain(stale.iter().copied())
+    {
         match fs::metadata(od.join(name)) {
-            Ok(md) if md.is_dir() => panic!("산출물 자리가 디렉터리다: {}", od.join(name).display()),
+            Ok(md) if md.is_dir() => {
+                panic!("산출물 자리가 디렉터리다: {}", od.join(name).display())
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => panic!("{}: {e}", od.join(name).display()),
@@ -642,37 +1000,45 @@ fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&s
     fs::create_dir(&backup).unwrap_or_else(|e| panic!("{}: {e}", backup.display()));
     let mut backed: Vec<String> = Vec::new();
     let mut placed: Vec<String> = Vec::new();
-    let rollback = |backed: &[String], placed: &[String], guard: &mut TempGuard| -> Option<String> {
-        let mut restore_err = None;
-        for name in placed {
-            // 신규 파일 삭제 실패도 복원 실패와 같게 드러낸다. 옛·새 산출물이 섞인
-            // 상태가 경고 없이 남지 않게 백업 보존 조건에도 포함한다 (#886).
-            if let Err(e) = fs::remove_file(od.join(name)) {
-                if e.kind() != std::io::ErrorKind::NotFound && restore_err.is_none() {
-                    restore_err = Some(format!("{name} 신규 파일 삭제 실패({e})"));
+    let rollback =
+        |backed: &[String], placed: &[String], guard: &mut TempGuard| -> Option<String> {
+            let mut restore_err = None;
+            for name in placed {
+                // 신규 파일 삭제 실패도 복원 실패와 같게 드러낸다. 옛·새 산출물이 섞인
+                // 상태가 경고 없이 남지 않게 백업 보존 조건에도 포함한다 (#886).
+                if let Err(e) = fs::remove_file(od.join(name)) {
+                    if e.kind() != std::io::ErrorKind::NotFound && restore_err.is_none() {
+                        restore_err = Some(format!("{name} 신규 파일 삭제 실패({e})"));
+                    }
                 }
             }
-        }
-        for name in backed {
-            if let Err(e) = fs::rename(backup.join(name), od.join(name)) {
-                if restore_err.is_none() {
-                    restore_err = Some(format!("{name} 복원 실패({e})"));
+            for name in backed {
+                if let Err(e) = fs::rename(backup.join(name), od.join(name)) {
+                    if restore_err.is_none() {
+                        restore_err = Some(format!("{name} 복원 실패({e})"));
+                    }
                 }
             }
-        }
-        if restore_err.is_some() {
-            // 되돌리기에 실패했으면 백업이 든 임시 디렉터리를 지우지 않고 보존한다 (#886).
-            guard.armed = false;
-        }
-        restore_err
-    };
-    for name in names.iter().map(|n| n.clone()).chain(stale.iter().map(|n| n.to_string())) {
+            if restore_err.is_some() {
+                // 되돌리기에 실패했으면 백업이 든 임시 디렉터리를 지우지 않고 보존한다 (#886).
+                guard.armed = false;
+            }
+            restore_err
+        };
+    for name in names
+        .iter()
+        .map(|n| n.clone())
+        .chain(stale.iter().map(|n| n.to_string()))
+    {
         match fs::rename(od.join(&name), backup.join(&name)) {
             Ok(()) => backed.push(name),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 if let Some(re) = rollback(&backed, &placed, tmp_guard) {
-                    panic!("옛 {name} 백업 실패: {e} ({re}; 백업 보존: {})", backup.display());
+                    panic!(
+                        "옛 {name} 백업 실패: {e} ({re}; 백업 보존: {})",
+                        backup.display()
+                    );
                 }
                 panic!("옛 {name} 백업 실패: {e}");
             }
@@ -681,7 +1047,10 @@ fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&s
     for name in names {
         if let Err(e) = fs::rename(stage.join(name), od.join(name)) {
             if let Some(re) = rollback(&backed, &placed, tmp_guard) {
-                panic!("{name} 교체 실패: {e} ({re}; 백업 보존: {})", backup.display());
+                panic!(
+                    "{name} 교체 실패: {e} ({re}; 백업 보존: {})",
+                    backup.display()
+                );
             }
             panic!("{name} 교체 실패: {e}");
         }
@@ -728,15 +1097,37 @@ fn probe_qty() {
         };
         let t: String = match serde_json::from_str(&line) {
             Ok(t) => t,
-            Err(e) => probe_die(&mut w, &format!("probe-qty 입력이 JSON 문자열이 아니다: {e}")),
+            Err(e) => probe_die(
+                &mut w,
+                &format!("probe-qty 입력이 JSON 문자열이 아니다: {e}"),
+            ),
         };
-        let q = py::arr(qty::quantities_ex(&t).iter().map(|(k, (lo, hi, lo_o, hi_o))| {
-            format!("[{}, {}, {}, {}, {}]", py::js(k), fr(lo), hi.as_ref().map_or("null".into(), fr), lo_o, hi_o)
-        }));
+        let q = py::arr(
+            qty::quantities_ex(&t)
+                .iter()
+                .map(|(k, (lo, hi, lo_o, hi_o))| {
+                    format!(
+                        "[{}, {}, {}, {}, {}]",
+                        py::js(k),
+                        fr(lo),
+                        hi.as_ref().map_or("null".into(), fr),
+                        lo_o,
+                        hi_o
+                    )
+                }),
+        );
         let win = py::arr(qty::qual_window(&t).iter().map(|(k, (lo, hi))| {
-            format!("[{}, {}, {}]", py::js(k), lo, hi.as_ref().map_or("null".into(), |h| h.to_string()))
+            format!(
+                "[{}, {}, {}]",
+                py::js(k),
+                lo,
+                hi.as_ref().map_or("null".into(), |h| h.to_string())
+            )
         }));
-        probe_write(&mut w, &format!("[{}, {}, {}]", py::js(&qty::qual_template(&t)), q, win));
+        probe_write(
+            &mut w,
+            &format!("[{}, {}, {}]", py::js(&qty::qual_template(&t)), q, win),
+        );
     }
     probe_finish(&mut w);
 }
@@ -752,11 +1143,125 @@ fn probe_ratio() {
         };
         let (a, b): (String, String) = match serde_json::from_str(&line) {
             Ok(x) => x,
-            Err(e) => probe_die(&mut w, &format!("probe-ratio 입력이 [문자열, 문자열] 이 아니다: {e}")),
+            Err(e) => probe_die(
+                &mut w,
+                &format!("probe-ratio 입력이 [문자열, 문자열] 이 아니다: {e}"),
+            ),
         };
         let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
         let mut sm = difflib::Sm::new(&a, &b);
-        probe_write(&mut w, &format!("[{}, {}, {}]", py::py_float(sm.real_quick_ratio()), py::py_float(sm.quick_ratio()), py::py_float(sm.ratio())));
+        probe_write(
+            &mut w,
+            &format!(
+                "[{}, {}, {}]",
+                py::py_float(sm.real_quick_ratio()),
+                py::py_float(sm.quick_ratio()),
+                py::py_float(sm.ratio())
+            ),
+        );
     }
     probe_finish(&mut w);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn norm_row(
+        law: &str,
+        law_name: &str,
+        art: i64,
+        subj: &str,
+        act: &str,
+        modal: &str,
+        idx: i64,
+    ) -> String {
+        format!(
+            "{{\"law\":\"{law}\",\"law_name\":\"{law_name}\",\"level\":1,\"fam\":\"{law_name}\",\"art\":{art},\"para\":1,\"item\":0,\"sent\":0,\"role\":\"main\",\"subj\":\"{subj}\",\"act\":\"{act}\",\"obj_raw\":\"서류\",\"qual\":[],\"text\":\"{subj}는 서류를 {act}.\",\"reading\":0,\"readings\":1,\"truncated\":false,\"anaph_res\":false,\"folded\":false,\"idx\":{idx},\"mod\":\"{modal}\",\"conds\":[],\"deleg\":[],\"overrides\":[],\"excs\":[],\"refs\":[],\"art_refs\":[],\"para_refs\":[]}}\n"
+        )
+    }
+
+    #[test]
+    fn shard_bucket_cache_reuses_unchanged_shards_and_produces_zero_diff_on_mutation() {
+        let root = std::env::temp_dir().join(format!("klaw_norm_incr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shards_dir = root.join("shards");
+        let cache_dir = root.join("cache");
+        let out_clean1 = root.join("out_clean1");
+        let out_cached1 = root.join("out_cached1");
+        let out_cached2 = root.join("out_cached2");
+        let out_clean2 = root.join("out_clean2");
+        let out_mut_cached = root.join("out_mut_cached");
+        fs::create_dir_all(&shards_dir).unwrap();
+
+        let s0 = format!(
+            "{}{}",
+            norm_row("000101", "갑법", 1000, "관리자", "보존", "OBL", 0),
+            norm_row("000101", "갑법", 2000, "관리자", "보존", "PROH", 1),
+        );
+        let s1 = format!(
+            "{}{}",
+            norm_row("000202", "을법", 1000, "신청인", "제출", "OBL", 2),
+            norm_row("000202", "을법", 2000, "신청인", "제출", "PROH", 3),
+        );
+        fs::write(shards_dir.join("norm-00.jsonl"), &s0).unwrap();
+        fs::write(shards_dir.join("norm-01.jsonl"), &s1).unwrap();
+        fs::write(shards_dir.join("qty-00.jsonl"), b"").unwrap();
+        fs::write(shards_dir.join("def-00.jsonl"), b"").unwrap();
+        fs::write(shards_dir.join("dl-00.jsonl"), b"").unwrap();
+
+        // 1. 캐시 없는 클린 실행 vs 첫 캐시 적재 실행
+        let (h0, m0) = run_checks_dir(&shards_dir, &out_clean1, 2, true, None);
+        assert_eq!((h0, m0), (0, 5));
+        let (h1, m1) = run_checks_dir(&shards_dir, &out_cached1, 2, true, Some(&cache_dir));
+        assert_eq!((h1, m1), (0, 5));
+
+        // 2. 무변경 재실행: 5개 샤드 전부 캐시 히트
+        let (h2, m2) = run_checks_dir(&shards_dir, &out_cached2, 2, true, Some(&cache_dir));
+        assert_eq!((h2, m2), (5, 0));
+
+        let check_files = [
+            "conflicts.jsonl",
+            "conflicts.full.jsonl",
+            "conflict_groups.jsonl",
+            "resolved.jsonl",
+            "resolved.full.jsonl",
+            "certs.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "farkas_conflicts.jsonl",
+            "check_stats.json",
+        ];
+        for fname in check_files {
+            assert_eq!(
+                fs::read(out_clean1.join(fname)).unwrap(),
+                fs::read(out_cached2.join(fname)).unwrap(),
+                "mismatch on unchanged cached run: {fname}"
+            );
+        }
+
+        // 3. norm-01.jsonl 1개 샤드만 변이 → 4개 샤드 캐시 히트, 1개만 재계산 + 전역 Grouper 재번호 부여 0-Diff
+        let s1_mut = format!(
+            "{}{}{}{}",
+            s1,
+            norm_row("000303", "병법", 1000, "운전자", "신고", "OBL", 4),
+            norm_row("000303", "병법", 3000, "운전자", "신고", "PROH", 5),
+            norm_row("000303", "병법", 4000, "운전자", "신고", "PROH", 6),
+        );
+        fs::write(shards_dir.join("norm-01.jsonl"), &s1_mut).unwrap();
+
+        let (hm, mm) = run_checks_dir(&shards_dir, &out_mut_cached, 2, true, Some(&cache_dir));
+        assert_eq!((hm, mm), (4, 1));
+        run_checks_dir(&shards_dir, &out_clean2, 2, true, None);
+
+        for fname in check_files {
+            assert_eq!(
+                fs::read(out_clean2.join(fname)).unwrap(),
+                fs::read(out_mut_cached.join(fname)).unwrap(),
+                "0-Diff violated after single-shard mutation on {fname}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

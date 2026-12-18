@@ -60,7 +60,8 @@ type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnError = unsafe extern "C" fn() -> *const c_char;
 type FnInit = unsafe extern "C" fn(*const c_char, c_int, c_int, c_int) -> *mut c_void;
 type FnSetConfig = unsafe extern "C" fn(*mut c_void, Config);
-type FnAnalyzeW = unsafe extern "C" fn(*mut c_void, *const u16, c_int, AnalyzeOption, *mut c_void) -> *mut c_void;
+type FnAnalyzeW =
+    unsafe extern "C" fn(*mut c_void, *const u16, c_int, AnalyzeOption, *mut c_void) -> *mut c_void;
 type FnResWordNum = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnResStr = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *const c_char;
 type FnResInt = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
@@ -107,25 +108,36 @@ pub fn lib_path(arg: Option<&str>) -> PathBuf {
             return PathBuf::from(v);
         }
     }
-    PathBuf::from(if cfg!(target_os = "macos") { "libkiwi.dylib" } else { "libkiwi.so" })
+    PathBuf::from(if cfg!(target_os = "macos") {
+        "libkiwi.dylib"
+    } else {
+        "libkiwi.so"
+    })
 }
 
 /// 모델 폴더: 인자 → 환경변수 KLAW_KIWI_MODEL. 빈 인자는 없는 것으로 본다.
 pub fn model_path(arg: Option<&str>) -> Option<PathBuf> {
     arg.filter(|a| !a.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("KLAW_KIWI_MODEL").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("KLAW_KIWI_MODEL")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    lib.get::<T>(name).map(|s| *s).map_err(|e| format!("libkiwi: {} 없음: {e}", String::from_utf8_lossy(name)))
+    lib.get::<T>(name)
+        .map(|s| *s)
+        .map_err(|e| format!("libkiwi: {} 없음: {e}", String::from_utf8_lossy(name)))
 }
 
 impl Kiwi {
     /// libkiwi 를 불러오고 모델을 적재한다. 판이 0.25.0 이 아니면 실패한다(분석 결과가 판에 따라 다르다).
     pub fn load(lib: &Path, model: &Path) -> Result<Kiwi, String> {
         unsafe {
-            let l = Library::new(lib).map_err(|e| format!("libkiwi 를 불러오지 못함 ({}): {e}", lib.display()))?;
+            let l = Library::new(lib)
+                .map_err(|e| format!("libkiwi 를 불러오지 못함 ({}): {e}", lib.display()))?;
             let version: FnVersion = sym(&l, b"kiwi_version\0")?;
             // 반환 포인터를 널 검사 없이 `CStr::from_ptr` 에 넘기면 라이브러리 오류 하나로 프로세스가 죽는다(#815).
             let vp = version();
@@ -134,7 +146,9 @@ impl Kiwi {
             }
             let v = CStr::from_ptr(vp).to_string_lossy().into_owned();
             if v != KIWI_LIB_VERSION {
-                return Err(format!("libkiwi {KIWI_LIB_VERSION} 이 필요합니다 (지금 {v})"));
+                return Err(format!(
+                    "libkiwi {KIWI_LIB_VERSION} 이 필요합니다 (지금 {v})"
+                ));
             }
             // 심볼을 모두 먼저 찾는다. `kiwi_init` 뒤에 찾다 실패하면 핸들을 닫지 않은 채 함수를 빠져나가
             // 라이브러리가 적재된 채 남는다(#815).
@@ -159,7 +173,11 @@ impl Kiwi {
             let h = init(mp.as_ptr(), 0, BUILD_DEFAULT, 0);
             if h.is_null() {
                 let e = error();
-                let msg = if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() };
+                let msg = if e.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(e).to_string_lossy().into_owned()
+                };
                 return Err(format!("kiwi_init 실패 ({}): {msg}", model.display()));
             }
             // kiwipiepy KiwiConfig 데이터클래스 기본값 + C++ KiwiConfig 기본값(데이터클래스에 없는 칸)
@@ -236,7 +254,11 @@ impl Kiwi {
             let res = (self.analyze_w)(self.handle, u16s.as_ptr(), 1, opt, std::ptr::null_mut());
             if res.is_null() {
                 let e = (self.error)();
-                let msg = if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() };
+                let msg = if e.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(e).to_string_lossy().into_owned()
+                };
                 return Err(format!("kiwi_analyze_w 실패: {msg}"));
             }
             let n = (self.res_word_num)(res, 0);
@@ -273,14 +295,18 @@ impl Kiwi {
                     Ok(x) => x.to_string(),
                     Err(_) => {
                         (self.res_close)(res);
-                        return Err(format!("kiwi 토큰 표기를 UTF-8 로 읽지 못했습니다(위치 {p})"));
+                        return Err(format!(
+                            "kiwi 토큰 표기를 UTF-8 로 읽지 못했습니다(위치 {p})"
+                        ));
                     }
                 };
                 let tag = match CStr::from_ptr(t).to_str() {
                     Ok(x) => py_tag(x.to_string(), &form),
                     Err(_) => {
                         (self.res_close)(res);
-                        return Err(format!("kiwi 토큰 태그를 UTF-8 로 읽지 못했습니다(위치 {p})"));
+                        return Err(format!(
+                            "kiwi 토큰 태그를 UTF-8 로 읽지 못했습니다(위치 {p})"
+                        ));
                     }
                 };
                 // 빈 표기는 뒤에서 조용히 버려져 본문 글자 하나가 단위 열에서 사라진다(#815).

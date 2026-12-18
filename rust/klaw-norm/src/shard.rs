@@ -6,7 +6,52 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::{FileExt, MetadataExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+/// 플랫폼 독립 위치 지정 읽기 (Unix `pread`, Windows `OVERLAPPED seek_read`).
+#[cfg_attr(not(windows), allow(unused_mut))]
+pub fn read_exact_at_file(file: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, off)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            buf = &mut buf[n..];
+            off += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut c = file.try_clone()?;
+        c.seek(SeekFrom::Start(off))?;
+        c.read_exact(buf)
+    }
+}
+
+/// 파일 변경 세대 표지(ctime). Unix 밖에서는 (0, 0) 으로 두고 길이·mtime 검사만 쓴다.
+/// 선행의 플랫폼 독립 읽기(read_exact_at_file)를 깨지 않으면서 #886 ctime 탐지를 흡수한다.
+#[cfg(unix)]
+fn ctime_of(md: &std::fs::Metadata) -> (i64, i64) {
+    (md.ctime(), md.ctime_nsec())
+}
+#[cfg(not(unix))]
+fn ctime_of(_md: &std::fs::Metadata) -> (i64, i64) {
+    (0, 0)
+}
 
 pub struct Grouped {
     file: File,
@@ -62,7 +107,9 @@ impl<'de> Visitor<'de> for SkipDupVisitor {
         let mut seen: HashSet<String> = HashSet::new();
         while let Some(k) = map.next_key::<String>()? {
             if !seen.insert(k.clone()) {
-                return Err(de::Error::custom(format!("샤드 줄에 중복 키가 있다: {k:?}")));
+                return Err(de::Error::custom(format!(
+                    "샤드 줄에 중복 키가 있다: {k:?}"
+                )));
             }
             map.next_value::<SkipDup>()?;
         }
@@ -118,7 +165,9 @@ impl<'de> DeserializeSeed<'de> for LineFieldsSeed {
                 let mut fields: HashMap<String, Value> = HashMap::new();
                 while let Some(k) = map.next_key::<String>()? {
                     if !seen.insert(k.clone()) {
-                        return Err(de::Error::custom(format!("샤드 줄에 중복 키가 있다: {k:?}")));
+                        return Err(de::Error::custom(format!(
+                            "샤드 줄에 중복 키가 있다: {k:?}"
+                        )));
                     }
                     if is_key_field(self.0, &k) {
                         fields.insert(k, map.next_value::<Value>()?);
@@ -165,11 +214,15 @@ fn check_def_scope(fields: &HashMap<String, Value>, scope: &Option<String>, sk: 
                 None => panic!("레코드에 키 \"law\" 가 없다"),
             };
             let art = crate::rec::int_of(
-                fields.get("art").unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다")),
+                fields
+                    .get("art")
+                    .unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다")),
                 "art",
             );
             let para = crate::rec::int_of(
-                fields.get("para").unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다")),
+                fields
+                    .get("para")
+                    .unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다")),
                 "para",
             );
             if sc == "항" && para < 1 {
@@ -192,10 +245,14 @@ fn check_loc_fields(fields: &HashMap<String, Value>) {
         Some(x) => panic!("키 \"law\" 가 문자열이 아니다: {x}"),
         None => panic!("레코드에 키 \"law\" 가 없다"),
     }
-    let art = fields.get("art").unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다"));
+    let art = fields
+        .get("art")
+        .unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다"));
     let art_n = crate::rec::int_of(art, "art");
     assert!(art_n >= 0, "art 가 음수다: {art_n}");
-    let para = fields.get("para").unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다"));
+    let para = fields
+        .get("para")
+        .unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다"));
     let para_n = crate::rec::int_of(para, "para");
     assert!(para_n >= 0, "para 가 음수다: {para_n}");
 }
@@ -209,7 +266,8 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
     let parsed: LineFields = LineFieldsSeed(kind)
         .deserialize(&mut de)
         .unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"));
-    de.end().unwrap_or_else(|e| panic!("샤드 줄 뒤에 여분 토큰이 있다: {e}"));
+    de.end()
+        .unwrap_or_else(|e| panic!("샤드 줄 뒤에 여분 토큰이 있다: {e}"));
     let fields = &parsed.fields;
     check_loc_fields(fields);
     let mut parts: Vec<String> = Vec::new();
@@ -258,7 +316,7 @@ impl Grouped {
         if !md.is_file() {
             panic!("{path}: 일반 파일이 아니다");
         }
-        let (len0, modified, ctime) = (md.len(), md.modified().ok(), (md.ctime(), md.ctime_nsec()));
+        let (len0, modified, ctime) = (md.len(), md.modified().ok(), ctime_of(&md));
         let mut rd = BufReader::with_capacity(1 << 20, file.try_clone().unwrap());
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut groups: Vec<Vec<(u64, u32)>> = Vec::new();
@@ -276,11 +334,18 @@ impl Grouped {
                 groups.push(Vec::new());
                 groups.len() - 1
             });
-            let line_len = u32::try_from(line.len()).unwrap_or_else(|_| panic!("{path}: 한 줄이 4GiB 를 넘는다"));
+            let line_len = u32::try_from(line.len())
+                .unwrap_or_else(|_| panic!("{path}: 한 줄이 4GiB 를 넘는다"));
             groups[g].push((off, line_len));
             off += n as u64;
         }
-        let out = Grouped { file, groups, len: len0, modified, ctime };
+        let out = Grouped {
+            file,
+            groups,
+            len: len0,
+            modified,
+            ctime,
+        };
         if off != len0 {
             panic!("샤드 파일이 스캔 중에 바뀌었다");
         }
@@ -300,8 +365,11 @@ impl Grouped {
             (Some(_), Err(e)) => panic!("샤드 수정 시각을 읽지 못해 변경 검사를 할 수 없다: {e}"),
             (_, m) => m.ok(),
         };
-        let ctime = (md.ctime(), md.ctime_nsec());
-        if md.len() != self.len || (self.modified.is_some() && modified != self.modified) || ctime != self.ctime {
+        let ctime = ctime_of(&md);
+        if md.len() != self.len
+            || (self.modified.is_some() && modified != self.modified)
+            || ctime != self.ctime
+        {
             panic!("샤드 파일이 스캔 뒤 바뀌었다");
         }
     }
@@ -313,7 +381,7 @@ impl Grouped {
             .iter()
             .map(|&(off, len)| {
                 let mut buf = vec![0u8; len as usize];
-                self.file.read_exact_at(&mut buf, off).unwrap();
+                read_exact_at_file(&self.file, &mut buf, off).unwrap();
                 buf
             })
             .collect()
@@ -326,8 +394,9 @@ impl Grouped {
             .iter()
             .map(|&(off, len)| {
                 buf.resize(len as usize, 0);
-                self.file.read_exact_at(&mut buf, off).unwrap();
-                serde_json::from_slice::<Value>(&buf).unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"))
+                read_exact_at_file(&self.file, &mut buf, off).unwrap();
+                serde_json::from_slice::<Value>(&buf)
+                    .unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"))
             })
             .collect()
     }
@@ -337,12 +406,16 @@ impl Grouped {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn check_unchanged_detects_in_place_overwrite_even_when_len_and_mtime_restored() {
         let p = std::env::temp_dir().join(format!(
             "klaw_norm_shard_ctime_{}_{}.jsonl",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let line1 = r#"{"fam":"가","subj":"갑","act":"허가","law":"000001","art":1000,"para":1}"#;
         let line2 = r#"{"fam":"가","subj":"갑","act":"허가","law":"000002","art":1000,"para":1}"#;
@@ -359,6 +432,9 @@ mod tests {
         }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.read(0)));
         let _ = std::fs::remove_file(&p);
-        assert!(r.is_err(), "같은 길이·복원된 mtime 의 제자리 덮어쓰기도 ctime 으로 탐지해야 한다");
+        assert!(
+            r.is_err(),
+            "같은 길이·복원된 mtime 의 제자리 덮어쓰기도 ctime 으로 탐지해야 한다"
+        );
     }
 }

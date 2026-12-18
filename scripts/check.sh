@@ -22,6 +22,8 @@ case "$check_jobs" in
   1|2|3|4) ;;
   *) echo "FAIL: CHECK_JOBS 는 1~4 사이의 정수여야 합니다 (현재: $check_jobs)"; exit 2 ;;
 esac
+export CHECK_JOBS="$check_jobs"
+export LAKE_GATE_JOBS="$check_jobs"
 
 record_failure() {
   fail=1

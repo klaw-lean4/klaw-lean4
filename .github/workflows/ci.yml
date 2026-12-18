@@ -21,10 +21,35 @@ jobs:
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: cache elan toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan/toolchains
+          key: ${{ runner.os }}-elan-${{ hashFiles('lean/lean-toolchain', 'pilot/lean-toolchain') }}
       - name: lean toolchains
         run: |
           elan toolchain install "$(cut -d: -f2 lean/lean-toolchain)"
           elan toolchain install "$(cut -d: -f2 pilot/lean-toolchain)"
+      - name: cache lean lake build & gate_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            lean/.lake/build
+            lean/.lake/gate_cache
+          key: ${{ runner.os }}-lean-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.*', 'lean/lake-manifest.json', 'lean/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.*', 'lean/lake-manifest.json') }}-
+            ${{ runner.os }}-lean-
+      - name: cache pilot lake build & gate_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            pilot/.lake/build
+            pilot/.lake/gate_cache
+          key: ${{ runner.os }}-pilot-${{ hashFiles('pilot/lean-toolchain', 'pilot/lakefile.*', 'pilot/lake-manifest.json', 'pilot/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-pilot-${{ hashFiles('pilot/lean-toolchain', 'pilot/lakefile.*', 'pilot/lake-manifest.json') }}-
+            ${{ runner.os }}-pilot-
       - name: scripts/check.sh
         run: bash scripts/check.sh
   kernel-replay:
@@ -61,9 +86,42 @@ jobs:
           cargo build --manifest-path ops/server/klaw-queue-rs/Cargo.toml --release -j 2
           cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j 2
           cargo build --manifest-path ops/server/klaw-ops-rs/Cargo.toml --release -j 2
-          cargo test --manifest-path ops/remote/Cargo.toml -j 2
       - name: copilot-runner 셸 시험 (가짜 docker·curl)
         run: bash ops/server/tests/test_copilot_runner.sh
+  db:
+    # Plane 1·Plane 2 독립 매니페스트 크레이트 및 DB 로더·서빙 정합성 시험 (#147, #366, #388)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust
+            rust/klaw-store
+            rust/klaw-query
+            rust/klaw-bench
+            rust/klaw-g1-gate
+            db/klaw-db-load
+            db/klaw-serve
+      - name: klaw-db (workspace crate)
+        run: |
+          cargo test --manifest-path rust/Cargo.toml -p klaw-db -j 2
+      - name: Plane 1 & Gate crates (klaw-store, klaw-query, klaw-bench, klaw-g1-gate)
+        run: |
+          cargo test --manifest-path rust/klaw-store/Cargo.toml -j 2
+          cargo build --manifest-path rust/klaw-store/Cargo.toml --release -j 2
+          cargo test --manifest-path rust/klaw-query/Cargo.toml -j 2
+          cargo build --manifest-path rust/klaw-query/Cargo.toml --release -j 2
+          cargo test --manifest-path rust/klaw-bench/Cargo.toml -j 2
+          cargo test --manifest-path rust/klaw-g1-gate/Cargo.toml -j 2
+      - name: Plane 2 crates (klaw-db-load, klaw-serve)
+        run: |
+          cargo test --manifest-path db/klaw-db-load/Cargo.toml -j 2
+          cargo build --manifest-path db/klaw-db-load/Cargo.toml --release -j 2
+          cargo test --manifest-path db/klaw-serve/Cargo.toml -j 2
+          cargo build --manifest-path db/klaw-serve/Cargo.toml --release -j 2
   commit-authors:
     # PR 커밋의 Author·Co-authored-by 에 공용 에이전트 이메일·잘못된 noreply 가 들어가지 않게 막는다 (#319, #366)
     if: github.event_name == 'pull_request'

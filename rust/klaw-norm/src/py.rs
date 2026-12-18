@@ -18,7 +18,11 @@ pub fn dec_value(c: char) -> Option<u32> {
         Err(i) => i - 1,
     };
     let d = cp - PY_DEC_ZERO[i];
-    if d < 10 { Some(d) } else { None }
+    if d < 10 {
+        Some(d)
+    } else {
+        None
+    }
 }
 
 fn class_char(out: &mut String, cp: u32) {
@@ -71,16 +75,37 @@ pub fn pyre(src: &str) -> regex::Regex {
                 let n = it.next().expect("끝의 역슬래시");
                 match n {
                     's' => {
-                        if in_class { out.push_str(&sp) } else { out.push('['); out.push_str(&sp); out.push(']') }
+                        if in_class {
+                            out.push_str(&sp)
+                        } else {
+                            out.push('[');
+                            out.push_str(&sp);
+                            out.push(']')
+                        }
                     }
                     'd' => {
-                        if in_class { out.push_str(&dg) } else { out.push('['); out.push_str(&dg); out.push(']') }
+                        if in_class {
+                            out.push_str(&dg)
+                        } else {
+                            out.push('[');
+                            out.push_str(&dg);
+                            out.push(']')
+                        }
                     }
-                    _ => { out.push('\\'); out.push(n); }
+                    _ => {
+                        out.push('\\');
+                        out.push(n);
+                    }
                 }
             }
-            '[' if !in_class => { in_class = true; out.push(c); }
-            ']' if in_class => { in_class = false; out.push(c); }
+            '[' if !in_class => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
             _ => out.push(c),
         }
     }
@@ -99,7 +124,10 @@ pub fn py_strip(s: &str) -> &str {
 
 /// `int(s)` (s 는 십진 숫자만)
 pub fn py_int(s: &str) -> BigInt {
-    let digits: Vec<u8> = s.chars().map(|c| dec_value(c).expect("십진 숫자") as u8).collect();
+    let digits: Vec<u8> = s
+        .chars()
+        .map(|c| dec_value(c).expect("십진 숫자") as u8)
+        .collect();
     BigInt::from_radix_be(num_bigint::Sign::Plus, &digits, 10).unwrap_or_default()
 }
 
@@ -135,7 +163,9 @@ pub fn dump_str(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -150,25 +180,45 @@ pub fn js(s: &str) -> String {
 
 /// 파이썬 float repr
 pub fn py_float(f: f64) -> String {
-    if f.is_nan() { return "NaN".into(); }
-    if f.is_infinite() { return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() }; }
-    if f == 0.0 { return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() }; }
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
+    }
     let e = format!("{:e}", f); // 가장 짧은 왕복 숫자열: "-1.234e5"
     let (mant, exp) = e.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
     let neg = mant.starts_with('-');
     let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
     let mut s = String::new();
-    if neg { s.push('-'); }
+    if neg {
+        s.push('-');
+    }
     if (-4..16).contains(&exp) {
         let point = exp + 1; // 소수점 앞 자릿수
         if point <= 0 {
             s.push_str("0.");
-            for _ in 0..(-point) { s.push('0'); }
+            for _ in 0..(-point) {
+                s.push('0');
+            }
             s.push_str(&digits);
         } else if (point as usize) >= digits.len() {
             s.push_str(&digits);
-            for _ in 0..(point as usize - digits.len()) { s.push('0'); }
+            for _ in 0..(point as usize - digits.len()) {
+                s.push('0');
+            }
             s.push_str(".0");
         } else {
             s.push_str(&digits[..point as usize]);
@@ -177,7 +227,10 @@ pub fn py_float(f: f64) -> String {
         }
     } else {
         s.push_str(&digits[..1]);
-        if digits.len() > 1 { s.push('.'); s.push_str(&digits[1..]); }
+        if digits.len() > 1 {
+            s.push('.');
+            s.push_str(&digits[1..]);
+        }
         let _ = write!(s, "e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
     }
     s
@@ -222,7 +275,9 @@ pub fn dump(out: &mut String, v: &Value) {
         Value::Array(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
+                if i > 0 {
+                    out.push_str(", ");
+                }
                 dump(out, x);
             }
             out.push(']');
@@ -230,7 +285,9 @@ pub fn dump(out: &mut String, v: &Value) {
         Value::Object(o) => {
             out.push('{');
             for (i, (k, x)) in o.iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
+                if i > 0 {
+                    out.push_str(", ");
+                }
                 dump_str(out, k);
                 out.push_str(": ");
                 dump(out, x);
@@ -249,26 +306,43 @@ pub fn dumps(v: &Value) -> String {
 /// 키 순서를 지키는 객체 쓰개: 값은 이미 직렬화한 문자열
 pub struct Obj(String, bool);
 impl Obj {
-    pub fn new() -> Self { Obj(String::from("{"), false) }
+    pub fn new() -> Self {
+        Obj(String::from("{"), false)
+    }
     pub fn raw(mut self, k: &str, v: &str) -> Self {
-        if self.1 { self.0.push_str(", "); }
+        if self.1 {
+            self.0.push_str(", ");
+        }
         self.1 = true;
         dump_str(&mut self.0, k);
         self.0.push_str(": ");
         self.0.push_str(v);
         self
     }
-    pub fn s(self, k: &str, v: &str) -> Self { let j = js(v); self.raw(k, &j) }
-    pub fn b(self, k: &str, v: bool) -> Self { self.raw(k, if v { "true" } else { "false" }) }
-    pub fn n<T: std::fmt::Display>(self, k: &str, v: T) -> Self { let j = v.to_string(); self.raw(k, &j) }
-    pub fn end(mut self) -> String { self.0.push('}'); self.0 }
+    pub fn s(self, k: &str, v: &str) -> Self {
+        let j = js(v);
+        self.raw(k, &j)
+    }
+    pub fn b(self, k: &str, v: bool) -> Self {
+        self.raw(k, if v { "true" } else { "false" })
+    }
+    pub fn n<T: std::fmt::Display>(self, k: &str, v: T) -> Self {
+        let j = v.to_string();
+        self.raw(k, &j)
+    }
+    pub fn end(mut self) -> String {
+        self.0.push('}');
+        self.0
+    }
 }
 
 /// 직렬화한 값들의 배열
 pub fn arr<I: IntoIterator<Item = S>, S: AsRef<str>>(it: I) -> String {
     let mut s = String::from("[");
     for (i, x) in it.into_iter().enumerate() {
-        if i > 0 { s.push_str(", "); }
+        if i > 0 {
+            s.push_str(", ");
+        }
         s.push_str(x.as_ref());
     }
     s.push(']');
@@ -301,7 +375,10 @@ mod tests {
         // f64 언더플로로 0.0 이 되는 0 아닌 토큰은 원문 보존 (#886)
         assert_eq!(d("1e-400"), "1e-400");
         assert_eq!(d("-1e-400"), "-1e-400");
-        assert_eq!(d(&format!("0.{}1", "0".repeat(330))), format!("0.{}1", "0".repeat(330)));
+        assert_eq!(
+            d(&format!("0.{}1", "0".repeat(330))),
+            format!("0.{}1", "0".repeat(330))
+        );
         assert_eq!(d("0.0"), "0.0");
         assert_eq!(significant_digits("1.2300e5"), 3);
         assert_eq!(significant_digits("0.000"), 0);

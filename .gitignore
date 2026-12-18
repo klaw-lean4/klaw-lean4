@@ -20,3 +20,4 @@ site/assets/img/banner-*.svg
 # Rust 빌드 산출물 및 미추적 잠금 파일: 워크스페이스·ops 크레이트 어디서 빌드해도 무시 (#786)
 **/target/
 ops/server/klaw-queue-rs/Cargo.lock
+.klaw-portal-store/

@@ -1,31 +1,20 @@
 //! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280), 상태 무결성(#703).
 
 use crate::cas::{ContentStore, PutResponse, now_secs};
+use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry, normalize_vram};
 use crate::pinning::{InputPin, verify_pin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_LEASE_TTL: f64 = 300.0;
 pub const DEFAULT_HEARTBEAT_SEC: f64 = 60.0;
 pub const DEFAULT_OFFLINE_SEC: f64 = 300.0;
 
 fn gen_token() -> Result<String, String> {
-    static URANDOM: OnceLock<Mutex<fs::File>> = OnceLock::new();
     let mut buf = [0u8; 24];
-    if let Some(lock) = URANDOM.get() {
-        let mut f = lock.lock().map_err(|_| "urandom mutex poisoned".to_string())?;
-        f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
-    } else {
-        let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
-        f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
-        let _ = URANDOM.set(Mutex::new(f));
-    }
+    crate::sys::fill_os_random(&mut buf)?;
     let mut out = String::with_capacity(48);
     for b in buf {
         use std::fmt::Write;
@@ -77,6 +66,10 @@ pub struct Job {
     pub req_cpu: f64,
     pub req_mem_mb: u64,
     pub req_gpu: bool,
+    #[serde(default)]
+    pub req_vram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_kind: Option<String>,
     pub coordinator_only: bool,
     #[serde(default)]
     pub payload: serde_json::Value,
@@ -92,16 +85,61 @@ pub struct Job {
     pub updated_at: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct WorkerInfo {
     pub alias: String,
     pub cpu: f64,
     pub mem_mb: u64,
     pub gpu: bool,
+    pub gpu_busy: bool,
+    pub vram_free_mb: u64,
+    /// `vram_free_mb`가 측정값인지 여부. 미상이면 하한 `0`이다(#741).
+    /// 옛 상태 파일 역직렬화 정규화는 `normalize_vram`을 본다.
+    pub vram_known: bool,
     pub pin: Option<InputPin>,
     pub idle_reason: String,
     pub buffered: usize,
     pub last_seen: f64,
+}
+
+impl<'de> Deserialize<'de> for WorkerInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            alias: String,
+            cpu: f64,
+            mem_mb: u64,
+            gpu: bool,
+            #[serde(default)]
+            gpu_busy: bool,
+            #[serde(default)]
+            vram_free_mb: u64,
+            #[serde(default)]
+            vram_known: Option<bool>,
+            pin: Option<InputPin>,
+            idle_reason: String,
+            buffered: usize,
+            last_seen: f64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let (vram_free_mb, vram_known) = normalize_vram(raw.vram_free_mb, raw.vram_known);
+        Ok(Self {
+            alias: raw.alias,
+            cpu: raw.cpu,
+            mem_mb: raw.mem_mb,
+            gpu: raw.gpu,
+            gpu_busy: raw.gpu_busy,
+            vram_free_mb,
+            vram_known,
+            pin: raw.pin,
+            idle_reason: raw.idle_reason,
+            buffered: raw.buffered,
+            last_seen: raw.last_seen,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -138,7 +176,7 @@ impl CoordState {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct WorkerSummaryRow {
     pub alias: String,
     pub online: bool,
@@ -146,6 +184,49 @@ pub struct WorkerSummaryRow {
     pub leases: usize,
     pub buffered: usize,
     pub idle_reason: String,
+    pub gpu: bool,
+    pub gpu_busy: bool,
+    pub vram_free_mb: u64,
+    pub vram_known: bool,
+}
+
+impl<'de> Deserialize<'de> for WorkerSummaryRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            alias: String,
+            online: bool,
+            last_seen: f64,
+            leases: usize,
+            buffered: usize,
+            idle_reason: String,
+            #[serde(default)]
+            gpu: bool,
+            #[serde(default)]
+            gpu_busy: bool,
+            #[serde(default)]
+            vram_free_mb: u64,
+            #[serde(default)]
+            vram_known: Option<bool>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let (vram_free_mb, vram_known) = normalize_vram(raw.vram_free_mb, raw.vram_known);
+        Ok(Self {
+            alias: raw.alias,
+            online: raw.online,
+            last_seen: raw.last_seen,
+            leases: raw.leases,
+            buffered: raw.buffered,
+            idle_reason: raw.idle_reason,
+            gpu: raw.gpu,
+            gpu_busy: raw.gpu_busy,
+            vram_free_mb,
+            vram_known,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,6 +260,8 @@ pub struct JobSpec {
     pub req_cpu: f64,
     pub req_mem_mb: u64,
     pub req_gpu: bool,
+    pub req_vram_mb: u64,
+    pub batch_kind: Option<String>,
     pub coordinator_only: bool,
     pub payload: serde_json::Value,
 }
@@ -189,6 +272,8 @@ impl Default for JobSpec {
             req_cpu: 1.0,
             req_mem_mb: 1024,
             req_gpu: false,
+            req_vram_mb: 0,
+            batch_kind: None,
             coordinator_only: false,
             payload: serde_json::json!({}),
         }
@@ -222,34 +307,21 @@ impl Coordinator {
     where
         F: FnOnce(&mut CoordState) -> Result<T, String>,
     {
-        let lf = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.lock_path)
-            .map_err(|e| e.to_string())?;
-        let rc = crate::fsatom::flock_exclusive(&lf);
-        if let Err(e) = rc {
-            return Err(format!("flock LOCK_EX failed: {e}"));
-        }
-        let result = (|| -> Result<T, String> {
-            let mut st: CoordState = if self.state_path.is_file() {
-                let txt = fs::read_to_string(&self.state_path).map_err(|e| e.to_string())?;
-                serde_json::from_str(&txt).map_err(|e| e.to_string())?
-            } else {
-                CoordState::default()
-            };
-            let out = f(&mut st)?;
-            st.validate_finite()?;
-            let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
-            crate::fsatom::write_atomic_str(&self.state_path, &txt)?;
-            Ok(out)
-        })();
-        unsafe {
-            libc::flock(lf.as_raw_fd(), libc::LOCK_UN);
-        }
-        result
+        // 잠금은 선행 크로스플랫폼 가드(#890)로 잡고, 상태 교체는 develop #911 의
+        // 원자적 쓰기(고유 임시 파일·권한 승계·fsync)를 쓴다. 고정 `.tmp` 자리는
+        // 심은 링크를 따라 절삭할 수 있어 쓰지 않는다.
+        let _guard = crate::sys::ExclusiveFileLock::acquire(&self.lock_path)?;
+        let mut st: CoordState = if self.state_path.is_file() {
+            let txt = fs::read_to_string(&self.state_path).map_err(|e| e.to_string())?;
+            serde_json::from_str(&txt).map_err(|e| e.to_string())?
+        } else {
+            CoordState::default()
+        };
+        let out = f(&mut st)?;
+        st.validate_finite()?;
+        let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
+        crate::fsatom::write_atomic_str(&self.state_path, &txt)?;
+        Ok(out)
     }
 
     fn write_worker_summary_unlocked(&self, st: &CoordState, now: f64) -> Vec<WorkerSummaryRow> {
@@ -271,6 +343,10 @@ impl Coordinator {
                 leases: leased_by.get(w.alias.as_str()).copied().unwrap_or(0),
                 buffered: w.buffered,
                 idle_reason: w.idle_reason.clone(),
+                gpu: w.gpu,
+                gpu_busy: w.gpu_busy,
+                vram_free_mb: w.vram_free_mb,
+                vram_known: w.vram_known,
             })
             .collect();
         if now.is_finite() {
@@ -329,6 +405,11 @@ impl Coordinator {
         if job_id.trim().is_empty() || shard_id.trim().is_empty() {
             return Err("job_id and shard_id must be non-empty".into());
         }
+        if let Some(ref bk) = spec.batch_kind {
+            if GpuBatchKind::from_name(bk).is_none() {
+                return Err(format!("unsupported gpu batch_kind: {bk}"));
+            }
+        }
         let req_cpu = require_finite_nonneg("req_cpu", spec.req_cpu)?;
         let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
@@ -356,6 +437,8 @@ impl Coordinator {
                 req_cpu,
                 req_mem_mb: spec.req_mem_mb,
                 req_gpu: spec.req_gpu,
+                req_vram_mb: spec.req_vram_mb,
+                batch_kind: spec.batch_kind,
                 coordinator_only: spec.coordinator_only,
                 payload: spec.payload,
                 state: "queued".into(),
@@ -381,12 +464,33 @@ impl Coordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn report_worker(
         &self,
         alias: &str,
         cpu: f64,
         mem_mb: u64,
         gpu: bool,
+        pin: Option<InputPin>,
+        idle_reason: &str,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<(), String> {
+        let tel = if gpu {
+            GpuWorkerTelemetry::idle_gpu(u64::MAX)
+        } else {
+            GpuWorkerTelemetry::cpu_only()
+        };
+        self.report_worker_with_gpu(alias, cpu, mem_mb, tel, pin, idle_reason, buffered, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_worker_with_gpu(
+        &self,
+        alias: &str,
+        cpu: f64,
+        mem_mb: u64,
+        gpu_telemetry: GpuWorkerTelemetry,
         pin: Option<InputPin>,
         idle_reason: &str,
         buffered: usize,
@@ -404,7 +508,10 @@ impl Coordinator {
                     alias: alias.to_string(),
                     cpu,
                     mem_mb,
-                    gpu,
+                    gpu: gpu_telemetry.gpu,
+                    gpu_busy: gpu_telemetry.gpu_busy,
+                    vram_free_mb: gpu_telemetry.vram_free_mb,
+                    vram_known: gpu_telemetry.vram_known,
                     pin,
                     idle_reason: idle_reason.to_string(),
                     buffered,
@@ -416,6 +523,7 @@ impl Coordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn request_lease(
         &self,
         alias: &str,
@@ -423,6 +531,25 @@ impl Coordinator {
         cpu: f64,
         mem_mb: u64,
         gpu: bool,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<LeaseResponse, String> {
+        let tel = if gpu {
+            GpuWorkerTelemetry::idle_gpu(u64::MAX)
+        } else {
+            GpuWorkerTelemetry::cpu_only()
+        };
+        self.request_lease_with_gpu(alias, worker_pin, cpu, mem_mb, tel, buffered, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_lease_with_gpu(
+        &self,
+        alias: &str,
+        worker_pin: &InputPin,
+        cpu: f64,
+        mem_mb: u64,
+        gpu_telemetry: GpuWorkerTelemetry,
         buffered: usize,
         now: Option<f64>,
     ) -> Result<LeaseResponse, String> {
@@ -435,15 +562,23 @@ impl Coordinator {
         let fresh_token = gen_token()?;
         self.with_locked_state(|st| {
             Self::reap_expired_unlocked(st, t);
+            let idle_note = if gpu_telemetry.gpu && gpu_telemetry.gpu_busy {
+                "GPU 슬롯 사용 중".to_string()
+            } else {
+                String::new()
+            };
             st.workers.insert(
                 alias.to_string(),
                 WorkerInfo {
                     alias: alias.to_string(),
                     cpu,
                     mem_mb,
-                    gpu,
+                    gpu: gpu_telemetry.gpu,
+                    gpu_busy: gpu_telemetry.gpu_busy,
+                    vram_free_mb: gpu_telemetry.vram_free_mb,
+                    vram_known: gpu_telemetry.vram_known,
                     pin: Some(worker_pin.clone()),
-                    idle_reason: String::new(),
+                    idle_reason: idle_note,
                     buffered,
                     last_seen: t,
                 },
@@ -469,8 +604,20 @@ impl Coordinator {
                     });
                     continue;
                 }
-                if !(cpu >= job.req_cpu) || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu) {
+                if !(cpu >= job.req_cpu) || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu_telemetry.gpu) {
                     rejections.push(Rejection { job_id: jid, reason: "insufficient_resources".into(), diffs: vec![] });
+                    continue;
+                }
+                if job.req_gpu && gpu_telemetry.gpu_busy {
+                    rejections.push(Rejection { job_id: jid, reason: "gpu_busy".into(), diffs: vec![] });
+                    continue;
+                }
+                // 미상 VRAM(하한 0)은 요구량을 충족한 것으로 보지 않는다.
+                if job.req_gpu
+                    && job.req_vram_mb > 0
+                    && (!gpu_telemetry.vram_known || gpu_telemetry.vram_free_mb < job.req_vram_mb)
+                {
+                    rejections.push(Rejection { job_id: jid, reason: "insufficient_vram".into(), diffs: vec![] });
                     continue;
                 }
 
@@ -716,6 +863,26 @@ impl Coordinator {
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
         self.with_locked_state(|st| Ok(st.jobs.get(job_id).cloned()))
+    }
+
+    /// 반환된 원격 GPU 배치가 호스트 1% 무작위 CPU 표본 결정성 감사에서 불일치할 때 작업을
+    /// `determinism_failed` 로 격리한다 (`#456` Track `GPU-E`).
+    pub fn mark_determinism_failed(
+        &self,
+        job_id: &str,
+        now: Option<f64>,
+    ) -> Result<bool, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return Ok(false);
+            };
+            job.state = "determinism_failed".into();
+            job.lease = None;
+            job.updated_at = t;
+            self.write_worker_summary_unlocked(st, t);
+            Ok(true)
+        })
     }
 
     pub fn worker_summary(&self, now: Option<f64>) -> Result<Vec<WorkerSummaryRow>, String> {

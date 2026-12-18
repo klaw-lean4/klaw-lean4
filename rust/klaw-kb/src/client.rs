@@ -859,7 +859,12 @@ fn is_known_xml_root(root: &str) -> bool {
     ) {
         return false;
     }
-    XML_ROOTS.iter().any(|r| *r == root)
+    // 스냅샷 파일의 루트는 대소문자가 API 응답과 다를 수 있어 대소문자를 가리지 않는다.
+    XML_ROOTS.iter().any(|r| r.eq_ignore_ascii_case(root))
+        || matches!(
+            low.as_str(),
+            "lstrmaisearch" | "dlytrmsearch" | "lstrmrltsearch" | "lstrmrltjosearch"
+        )
 }
 
 /// XML 응답의 반복 엔트리 태그를 `BTreeMap<String, String>` 목록으로 추출한다 (#613, #756).
@@ -1394,6 +1399,98 @@ fn relation_from_map(
     });
 }
 
+/// `lstrm/body/*.xml` (`<LsTrmService>`) 단건 본문에서 법령용어 사전 항목을 추출한다.
+pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let page = parse_xml_records(trimmed, &["LsTrmService", "lstrm", "법령용어"]).ok()?;
+    let r = page.items.first()?;
+    let name = map_str(r, &["법령용어명_한글", "법령용어명", "lstrmNm"]);
+    if name.is_empty() || !name.chars().any(|c| ('가'..='힣').contains(&c)) {
+        return None;
+    }
+    let term_id = map_str(r, &["법령용어일련번호", "법령용어ID", "법령용어id", "id"]);
+    let note = map_str(r, &["법령용어코드명", "사전구분명"]);
+    Some(LegalTerm {
+        term_id,
+        name,
+        homonym: false,
+        note,
+        term_rel_link: String::new(),
+        article_rel_link: String::new(),
+    })
+}
+
+fn parse_nested_xml_children(
+    xml: &str,
+    parent_tags: &[&str],
+    child_tags: &[&str],
+) -> Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut parent_rec: Option<BTreeMap<String, String>> = None;
+    let mut child_rec: Option<BTreeMap<String, String>> = None;
+    let mut cur_tag = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if child_tags.contains(&name.as_str()) {
+                    child_rec = Some(BTreeMap::new());
+                    cur_tag.clear();
+                } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
+                    parent_rec = Some(BTreeMap::new());
+                    cur_tag.clear();
+                } else {
+                    cur_tag = name;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().unwrap_or_default().trim().to_string();
+                if !text.is_empty() && !cur_tag.is_empty() {
+                    if let Some(ch) = &mut child_rec {
+                        ch.insert(cur_tag.clone(), text);
+                    } else if let Some(pr) = &mut parent_rec {
+                        pr.insert(cur_tag.clone(), text);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                if !text.is_empty() && !cur_tag.is_empty() {
+                    if let Some(ch) = &mut child_rec {
+                        ch.insert(cur_tag.clone(), text);
+                    } else if let Some(pr) = &mut parent_rec {
+                        pr.insert(cur_tag.clone(), text);
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if child_tags.contains(&name.as_str()) {
+                    if let Some(ch) = child_rec.take() {
+                        if !ch.is_empty() {
+                            out.push((parent_rec.clone().unwrap_or_default(), ch));
+                        }
+                    }
+                } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
+                    parent_rec = None;
+                }
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
 pub fn parse_term_relations(
     body: &str,
     source: &str,
@@ -1404,26 +1501,64 @@ pub fn parse_term_relations(
         return Err(format!("{source} 빈 응답 본문"));
     }
     if trimmed.starts_with('<') {
-        let page = parse_xml_records(
+        // 부모(법령용어·일상용어) 안에 연계용어가 중첩된 꼴은 부모 필드를 폴백으로 쓴다.
+        // 그래도 총건수·원본 행·버린 행 집계와 XML 검증(알 수 없는 루트·API 오류·절단)은
+        // develop 의 parse_xml_records 를 거쳐 남긴다: 중첩 꼴에서는 자식 태그만 항목으로 센다.
+        let nested = parse_nested_xml_children(
             trimmed,
-            &[
-                "연계용어",
-                "일상용어",
-                "법령용어",
-                "dlytrmRlt",
-                "lstrmRlt",
-                "item",
-            ],
-        )?;
-        let mut out: PageOutcome<TermRelation> = PageOutcome {
-            total: page.total,
-            raw_rows: page.raw_rows,
-            skipped: page.skipped,
-            items: Vec::new(),
+            &["법령용어", "일상용어"],
+            &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
+        );
+        let (pairs, mut out): (
+            Vec<(BTreeMap<String, String>, BTreeMap<String, String>)>,
+            PageOutcome<TermRelation>,
+        ) = if !nested.is_empty() {
+            let page = parse_xml_records(
+                trimmed,
+                &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
+            )?;
+            let out = PageOutcome {
+                total: page.total,
+                raw_rows: page.raw_rows.max(nested.len() as u64),
+                skipped: page.skipped,
+                items: Vec::new(),
+            };
+            (nested, out)
+        } else {
+            let page = parse_xml_records(
+                trimmed,
+                &[
+                    "연계용어",
+                    "일상용어",
+                    "법령용어",
+                    "dlytrmRlt",
+                    "lstrmRlt",
+                    "item",
+                ],
+            )?;
+            let out = PageOutcome {
+                total: page.total,
+                raw_rows: page.raw_rows,
+                skipped: page.skipped,
+                items: Vec::new(),
+            };
+            (
+                page.items
+                    .into_iter()
+                    .map(|r| (BTreeMap::new(), r))
+                    .collect(),
+                out,
+            )
         };
-        for r in page.items {
-            let daily = map_str(&r, &["일상용어명", "dlytrmNm"]);
-            let legal = map_str(&r, &["법령용어명", "lstrmNm"]);
+        for (pr, r) in pairs {
+            let mut daily = map_str(&r, &["일상용어명", "dlytrmNm"]);
+            if daily.is_empty() {
+                daily = map_str(&pr, &["일상용어명", "dlytrmNm"]);
+            }
+            let mut legal = map_str(&r, &["법령용어명", "lstrmNm"]);
+            if legal.is_empty() {
+                legal = map_str(&pr, &["법령용어명", "lstrmNm"]);
+            }
             let (daily_term, legal_term) = match source {
                 "dlytrmRlt" => (
                     if daily.is_empty() {
@@ -1446,8 +1581,13 @@ pub fn parse_term_relations(
                 out.skip("용어명 없음");
                 continue;
             }
-            let note = map_str(&r, &["비고", "note"]);
+            let mut note = map_str(&r, &["비고", "note"]);
+            if note.is_empty() {
+                note = map_str(&pr, &["비고", "note"]);
+            }
+            // 비고 판정은 develop 의 부정형 인식(`동음이의어 아님` 은 거짓)을 쓴다.
             let homonym = is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"]))
+                || is_homonym_flag(&map_str(&pr, &["동음이의어존재여부", "동음이의어여부"]))
                 || note_is_homonym(&note);
             let explicit = map_str(&r, &["연계용어id", "연계용어ID", "relId", "id"]);
             let rel_id = if !explicit.is_empty() {
@@ -1579,27 +1719,82 @@ pub fn parse_article_relations(
         return Err(format!("{source} 빈 응답 본문"));
     }
     if trimmed.starts_with('<') {
-        let page = parse_xml_records(
+        // 용어 관계와 같은 방식: 중첩 꼴은 부모 폴백을 살리고, 집계·검증은 parse_xml_records 를 거친다.
+        let nested = parse_nested_xml_children(
             trimmed,
-            &["조문", "법령용어", "lstrmRltJo", "joRltLstrm", "item"],
-        )?;
-        let mut out: PageOutcome<ArticleRelation> = PageOutcome {
-            total: page.total,
-            raw_rows: page.raw_rows,
-            skipped: page.skipped,
-            items: Vec::new(),
-        };
-        for r in page.items {
-            let term = {
-                let t = map_str(&r, &["법령용어명", "lstrmNm"]);
-                if t.is_empty() {
-                    query.to_string()
-                } else {
-                    t
-                }
+            &["법령용어", "일상용어"],
+            &[
+                "연계법령",
+                "조문",
+                "연계조문",
+                "lstrmRltJo",
+                "joRltLstrm",
+                "item",
+            ],
+        );
+        let (pairs, mut out): (
+            Vec<(BTreeMap<String, String>, BTreeMap<String, String>)>,
+            PageOutcome<ArticleRelation>,
+        ) = if !nested.is_empty() {
+            let page = parse_xml_records(
+                trimmed,
+                &[
+                    "연계법령",
+                    "조문",
+                    "연계조문",
+                    "lstrmRltJo",
+                    "joRltLstrm",
+                    "item",
+                ],
+            )?;
+            let out = PageOutcome {
+                total: page.total,
+                raw_rows: page.raw_rows.max(nested.len() as u64),
+                skipped: page.skipped,
+                items: Vec::new(),
             };
+            (nested, out)
+        } else {
+            let page = parse_xml_records(
+                trimmed,
+                &[
+                    "연계법령",
+                    "조문",
+                    "법령용어",
+                    "lstrmRltJo",
+                    "joRltLstrm",
+                    "item",
+                ],
+            )?;
+            let out = PageOutcome {
+                total: page.total,
+                raw_rows: page.raw_rows,
+                skipped: page.skipped,
+                items: Vec::new(),
+            };
+            (
+                page.items
+                    .into_iter()
+                    .map(|r| (BTreeMap::new(), r))
+                    .collect(),
+                out,
+            )
+        };
+        for (pr, r) in pairs {
+            let mut t = map_str(&r, &["법령용어명", "lstrmNm"]);
+            if t.is_empty() {
+                t = map_str(&pr, &["법령용어명", "lstrmNm"]);
+            }
+            let term = if t.is_empty() { query.to_string() } else { t };
             let law_name = map_str(&r, &["법령명", "lawNm"]);
-            let article_no = map_str(&r, &["조문번호", "조번호", "joNo"]);
+            let base_jo = map_str(&r, &["조문번호", "조번호", "joNo"]);
+            let br_jo = map_str(&r, &["조가지번호", "조문가지번호", "joBrNo"]);
+            let article_no =
+                if !base_jo.is_empty() && !br_jo.is_empty() && br_jo.chars().any(|c| c != '0') {
+                    format!("{base_jo}-{br_jo}")
+                } else {
+                    base_jo
+                };
             if law_name.is_empty() && article_no.is_empty() {
                 out.skip("조문 정보 없음");
                 continue;
@@ -1707,12 +1902,7 @@ mod tests {
         let enc_lower = enc_upper.to_ascii_lowercase();
         let enc_form = url_encode_form("ab cd/ef");
         assert_eq!(enc_form, "ab+cd%2Fef");
-        for v in [
-            enc_upper,
-            enc_lower,
-            enc_form,
-            "ab+cd%2fef".to_string(),
-        ] {
+        for v in [enc_upper, enc_lower, enc_form, "ab+cd%2fef".to_string()] {
             assert!(
                 !client.redact(&format!("x={v}")).contains(&v),
                 "인코딩 변형이 남음: {v}"

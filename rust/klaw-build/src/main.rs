@@ -13,6 +13,7 @@ mod kmem;
 mod knpcache;
 mod pickle;
 mod pyjson;
+mod slice;
 
 use conv::{law_to_pv, pv_to_json};
 use indexmap::IndexMap;
@@ -64,6 +65,117 @@ fn e<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
 
 // ───────────────────────────────────────────────────────── 인자 (klawc.make_parser 와 같은 것)
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GpuMode {
+    #[default]
+    Off,
+    Local,
+    Cuda,
+    Rocm,
+    Wgpu,
+    Remote,
+    Auto,
+}
+
+impl GpuMode {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" | "false" => Some(Self::Off),
+            "local" => Some(Self::Local),
+            "cuda" => Some(Self::Cuda),
+            "rocm" | "hip" => Some(Self::Rocm),
+            "wgpu" | "vulkan" => Some(Self::Wgpu),
+            "remote" => Some(Self::Remote),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_env() -> Result<Self, String> {
+        match std::env::var("KLAW_GPU") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).ok_or_else(|| {
+                format!(
+                    "argument KLAW_GPU: invalid choice: '{v}' (choose from off, local, cuda, rocm, wgpu, remote, auto)"
+                )
+            }),
+            _ => Ok(Self::Off),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Local => "local",
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+            Self::Wgpu => "wgpu",
+            Self::Remote => "remote",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub(crate) fn backend_env(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Cuda => Some("cuda"),
+            Self::Rocm => Some("rocm"),
+            Self::Wgpu => Some("wgpu"),
+            Self::Local | Self::Remote | Self::Auto => Some("auto"),
+        }
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// `[5 sem]` / `[7 check]` 종료 직후 및 `lake_*` 진입 전에 호스트 GPU 스테이징 임시 버퍼를 정리하고 회수 상태를 확인한다.
+pub(crate) fn reclaim_gpu_before_lake(tmp_root: Option<&Path>) -> bool {
+    if let Some(root) = tmp_root {
+        let gpu_stage_dir = root.join("gpu_staging");
+        if gpu_stage_dir.exists() {
+            let _ = fs::remove_dir_all(&gpu_stage_dir);
+        }
+    }
+    !kmem::is_gpu_staging_active()
+}
+
+struct GpuStageGuard {
+    active: bool,
+    tmp_root: Option<PathBuf>,
+}
+
+impl GpuStageGuard {
+    fn enter(mode: GpuMode, tmp_root: Option<&Path>) -> Self {
+        if mode.is_active() {
+            kmem::enter_gpu_staging();
+            Self {
+                active: true,
+                tmp_root: tmp_root.map(Path::to_path_buf),
+            }
+        } else {
+            Self {
+                active: false,
+                tmp_root: None,
+            }
+        }
+    }
+}
+
+impl Drop for GpuStageGuard {
+    fn drop(&mut self) {
+        if self.active {
+            kmem::leave_gpu_staging();
+            if let Some(root) = self.tmp_root.as_deref() {
+                let gpu_stage_dir = root.join("gpu_staging");
+                if gpu_stage_dir.exists() {
+                    let _ = fs::remove_dir_all(&gpu_stage_dir);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct Args {
     raw: String,
@@ -85,7 +197,10 @@ struct Args {
     files_sha: Option<String>,
     latest_mst: bool,
     cache_dir: Option<String>,
+    store: Option<String>,
+    ordin_shard: Option<String>,
     doc: String,
+    gpu: GpuMode,
 }
 
 fn removed_flag_error(flag: &str) -> Option<&'static str> {
@@ -172,7 +287,8 @@ fn check_part(v: &str) -> Option<(i64, i64)> {
 }
 
 fn parse_args(argv: &[String]) -> Args {
-    let mut a = Args { python: "python3".into(), ..Default::default() };
+    let env_gpu = GpuMode::from_env().unwrap_or_else(|msg| usage_exit(&msg));
+    let mut a = Args { python: "python3".into(), gpu: env_gpu, ..Default::default() };
     let mut cmd = None;
     let mut raw = None;
     let mut out = None;
@@ -270,6 +386,28 @@ fn parse_args(argv: &[String]) -> Args {
                     usage_exit("argument --cache-dir: 빈 값은 허용되지 않습니다");
                 }
                 a.cache_dir = Some(v);
+            }
+            "--store" => {
+                let v = val(&mut i);
+                if v.trim().is_empty() {
+                    usage_exit("argument --store: 빈 값은 허용되지 않습니다");
+                }
+                a.store = Some(v);
+            }
+            "--ordin-shard" => {
+                let v = val(&mut i);
+                if v.trim().is_empty() {
+                    usage_exit("argument --ordin-shard: 빈 값은 허용되지 않습니다");
+                }
+                a.ordin_shard = Some(v);
+            }
+            "--gpu" => {
+                let v = val(&mut i);
+                a.gpu = GpuMode::parse(&v).unwrap_or_else(|| {
+                    usage_exit(&format!(
+                        "argument --gpu: invalid choice: '{v}' (choose from off, local, cuda, rocm, wgpu, remote, auto)"
+                    ))
+                });
             }
             "--doc" => {
                 let v = val(&mut i);
@@ -1093,6 +1231,74 @@ fn run(args: &[&str]) -> R<String> {
     run_cmd(c, None)
 }
 
+fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
+    if let Ok(ov) = std::env::var("KLAW_GPU_BIN") {
+        let p = PathBuf::from(ov.trim());
+        if is_exec(&p) {
+            return Some(p);
+        }
+    }
+    let exe_name = format!("klaw-gpu{}", std::env::consts::EXE_SUFFIX);
+    for cand in [
+        rust_root.join("klaw-gpu").join("target").join("release").join(&exe_name),
+        rust_root.join("target").join("release").join(&exe_name),
+        rust_root.join("klaw-gpu").join("target").join("debug").join(&exe_name),
+        rust_root.join("target").join("debug").join(&exe_name),
+    ] {
+        if is_exec(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn ensure_klaw_gpu_bin(rust_root: &Path, gpu: GpuMode) -> Option<PathBuf> {
+    if !gpu.is_active() {
+        return None;
+    }
+    if let Some(p) = find_existing_klaw_gpu_bin(rust_root) {
+        return Some(p);
+    }
+    static BUILD_ONCE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BUILD_ONCE
+        .get_or_init(|| {
+            let manifest = rust_root.join("klaw-gpu").join("Cargo.toml");
+            if !manifest.is_file() {
+                return None;
+            }
+            let status = Command::new("cargo")
+                .args(["build", "--manifest-path"])
+                .arg(&manifest)
+                .arg("--release")
+                .status()
+                .ok()?;
+            if status.success() {
+                find_existing_klaw_gpu_bin(rust_root)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+fn run_with_gpu(args: &[&str], gpu: GpuMode, rust_root: Option<&Path>) -> R<String> {
+    let mut c = Command::new(args[0]);
+    c.args(&args[1..]);
+    c.env("KLAW_GPU", gpu.as_str());
+    if let Some(be) = gpu.backend_env() {
+        c.env("KLAW_GPU_BACKEND", be);
+    } else {
+        c.env("KLAW_GPU_BACKEND", "off");
+    }
+    if let Some(rr) = rust_root {
+        if let Some(gbin) = ensure_klaw_gpu_bin(rr, gpu) {
+            c.env("KLAW_GPU_BIN", gbin);
+        }
+    }
+    c.env("KLAW_GPU_STAGING_CAP_BYTES", kmem::GPU_STAGING_MEM.to_string());
+    run_cmd(c, None)
+}
+
 fn cpu_count() -> i64 {
     std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1)
 }
@@ -1647,6 +1853,7 @@ struct Build {
     bad: Vec<String>,
     dup: Vec<String>,
     superseded: Vec<String>,
+    manifest_rows: Vec<slice::LawManifestRow>,
     files_sha256: IndexMap<String, String>,
     nfuture: i64,
     expiry_targets: i64,
@@ -1662,6 +1869,7 @@ struct Build {
     refs_checked: Option<PathBuf>,
     faults_n: usize,
     rep: Option<Value>,
+    gpu_sem_report: Option<Value>,
     typing_path: Option<PathBuf>,
     penalty: Option<(PathBuf, PathBuf)>,
     mods: Vec<Value>,
@@ -1674,12 +1882,36 @@ fn p(b: &Build, name: &str) -> PathBuf {
     b.out.join(name)
 }
 
+fn sub_cache_dir(base_cache: Option<&str>, stage: &str) -> Option<String> {
+    let cd = base_cache?.trim();
+    if cd.is_empty() {
+        return None;
+    }
+    Some(Path::new(cd).join(stage).to_string_lossy().into_owned())
+}
+
+fn find_klaw_store_bin(rust_root: &Path) -> Option<PathBuf> {
+    let exe_name = format!("klaw-store{}", std::env::consts::EXE_SUFFIX);
+    for cand in [
+        rust_root.join("klaw-store").join("target").join("release").join(&exe_name),
+        rust_root.join("target").join("release").join(&exe_name),
+        rust_root.join("klaw-store").join("target").join("debug").join(&exe_name),
+        rust_root.join("target").join("debug").join(&exe_name),
+    ] {
+        if is_exec(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 impl Build {
     fn new(mut a: Args, env: Env) -> R<Build> {
         let cache_dir_str = a
             .cache_dir
             .clone()
             .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
+        a.cache_dir = cache_dir_str.clone();
         // 인자 검증이 잠금보다 먼저다. 무효한 --cache-dir 인데 .locks 생성과
         // 최대 600초 대기가 먼저 일어나면 안 된다 (#876).
         if let Some(cd) = &cache_dir_str {
@@ -1794,12 +2026,12 @@ impl Build {
             out: PathBuf::from(&a.out),
             files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             prev_incomplete: false, outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
-            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
+            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
-            refs_checked: None, faults_n: 0, rep: None, typing_path: None, penalty: None, mods: Vec::new(),
+            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(),
             timings: Vec::new(), tmp: None, _cache_lease: cache_lease, a, env,
         })
     }
@@ -2757,6 +2989,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     let my_rank = edition_rank(&law, f, i < raw_len, &date);
                     if b.a.latest_mst && (&my_rank.2, &my_rank.3, my_rank.4) != (&best_rank.2, &best_rank.3, best_rank.4) {
                         b.superseded.push(format!("{f}: {ekey} 구판 제외 (최신 판본 {chosen} 채택)"));
+                        if b.a.store.is_some() {
+                            if let Some(mr) = slice::manifest_row_from_law(&law, f, b.a.ordin_shard.as_deref(), true) {
+                                b.manifest_rows.push(mr);
+                            }
+                        }
                     } else {
                         b.dup.push(format!("{f}: 법령ID {ekey} 중복 ({chosen} 를 쓴다)"));
                     }
@@ -2867,6 +3104,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
             }
             let n_articles = law.get("articles").and_then(|x| x.as_array()).map_or(0, |x| x.len());
+            if b.a.store.is_some() && !ctx {
+                if let Some(mr) = slice::manifest_row_from_law(&law, f, b.a.ordin_shard.as_deref(), false) {
+                    b.manifest_rows.push(mr);
+                }
+            }
             lw.put(&std_line(&law))?;
             b.laws.push(LawMeta { id, sha: id_str(&law["sha256"]), ctx, n_articles });
         } else {
@@ -2918,6 +3160,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     }
     let nctx = b.laws.iter().filter(|l| l.ctx).count();
+    if let Some(sd) = &b.a.store {
+        slice::write_laws_manifest(Path::new(sd), b.manifest_rows.clone())?;
+    }
     println!("[1 parse] {}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {}, 법령ID 중복으로 건너뜀 {}", b.laws.len() - nctx, b.bad.len(), b.dup.len());
     Ok(false)
 }
@@ -2935,7 +3180,15 @@ struct RefSD {
 fn stage_resolve(b: &mut Build) -> R<bool> {
     let d = b.tmp()?.join("resolve");
     let ds = d.to_string_lossy().into_owned();
-    run(&[b.env.bin("klaw-resolve"), "--jobs", &b.jobs_s(), "--annex", "--out", &ds, &b.laws_p()])?;
+    let jobs_s = b.jobs_s();
+    let laws_s = b.laws_p();
+    let res_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "resolve");
+    let mut rcmd: Vec<&str> = vec![b.env.bin("klaw-resolve"), "--jobs", &jobs_s, "--annex", "--out", &ds];
+    if let Some(rc) = res_cache.as_deref() {
+        rcmd.extend(["--cache-dir", rc]);
+    }
+    rcmd.push(&laws_s);
+    run(&rcmd)?;
     let jlines: Vec<String> = lines(&d.join("junyong.jsonl"))?.lines().collect::<Result<_, _>>().map_err(e("junyong"))?;
     let want: HashSet<&str> = jlines.iter().map(|s| s.as_str()).collect();
     let mut by_line: HashMap<String, usize> = HashMap::new();
@@ -3064,6 +3317,9 @@ fn stage_check(b: &mut Build) -> R<bool> {
     }
     if !b.detc_dirs.is_empty() {
         cmd.extend(["--detc".into(), b.detc_dirs.join(","), "--snapshot".into(), b.eff_date.clone()]);
+    }
+    if let Some(cc) = sub_cache_dir(b.a.cache_dir.as_deref(), "check") {
+        cmd.extend(["--cache-dir".into(), cc]);
     }
     run(&cmd.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let st = read_json(&stats_p)?;
@@ -3396,6 +3652,7 @@ struct SemOut {
     penalty: (PathBuf, PathBuf),
     typing_path: PathBuf,
     rep: Value,
+    gpu_report: Option<Value>,
 }
 
 /// `--no-sem` 빌드는 sem 산출물을 만들지 않는다. 이전 빌드의 sem 산출물을 그대로 두면
@@ -3433,6 +3690,7 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
         cleanup_sem_outputs(Path::new(&b.a.out));
         return Ok((None, Vec::new()));
     }
+    let _gpu_guard = GpuStageGuard::enter(b.a.gpu, Some(tmp_root));
     let t0 = Instant::now();
     let mut logs = Vec::new();
     let d = tmp_root.join("klaw-sem");
@@ -3480,14 +3738,18 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
         c.extend(ka.iter().cloned());
     }
     c.extend(rec_ver);
+    if let Some(jc) = sub_cache_dir(b.a.cache_dir.as_deref(), "junyong") {
+        c.extend(["--junyong-cache".into(), jc]);
+    }
     c.extend(["--chains-out".into(), ps(&chp), "--coverage".into(), ps(&cov), "--typing".into(), ps(&typ),
               "--report".into(), ps(&r1), "--penalty".into(), ps(&pen), "--penalty-stats".into(), ps(&pen_st)]);
-    run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+    run_with_gpu(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>(), b.a.gpu, Some(&b.env.rust_root))?;
     let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
     if old_knp.exists() {
         let _ = fs::remove_file(&old_knp);
     }
     let rep1 = read_json(&r1)?;
+    let gpu_report = rep1.get("gpu").cloned();
     logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
     let rep2 = rep1.clone();
     let rep = read_json(&cov)?;
@@ -3509,7 +3771,7 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     let fr: Vec<String> = rep["fail_reason"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {}", py_str(v))).collect()).unwrap_or_default();
     logs.push(format!("        실패 사유: {}", fr.join(", ")));
-    Ok((Some(SemOut { penalty: (pen, pen_st), typing_path: typ, rep }), logs))
+    Ok((Some(SemOut { penalty: (pen, pen_st), typing_path: typ, rep, gpu_report }), logs))
 }
 
 fn stage_sem(b: &mut Build) -> R<bool> {
@@ -3519,6 +3781,7 @@ fn stage_sem(b: &mut Build) -> R<bool> {
         b.penalty = Some(s.penalty);
         b.typing_path = Some(s.typing_path);
         b.rep = Some(s.rep);
+        b.gpu_sem_report = s.gpu_report;
     }
     for ln in logs {
         println!("{ln}");
@@ -3586,6 +3849,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     }
     let t0 = Instant::now();
     let d = b.tmp()?;
+    let _gpu_guard = GpuStageGuard::enter(b.a.gpu, Some(&d));
     let nd = d.join("norm");
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let shards_s = ps(&p(b, "shards"));
@@ -3605,21 +3869,32 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let no_lean = b.a.no_lean;
     let fines_raw = d.join("fines.raw.jsonl");
 
+    let norm_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "norm");
+    let gpu_mode = b.a.gpu;
+    let rust_root_ref = &b.env.rust_root;
+
     // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 예산(conc)이 2 이상이면 동시에 실행한다 (#362).
     let (r_norm, r_fines): (R<String>, R<String>) = if conc <= 1 {
         let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
         if !no_lean { cmd.push("--full"); }
-        let rn = run(&cmd);
+        if let Some(nc) = norm_cache.as_deref() {
+            cmd.extend(["--cache-dir", nc]);
+        }
+        let rn = run_with_gpu(&cmd, gpu_mode, Some(rust_root_ref));
         let mut fc = Command::new(&num_bin);
         fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
         let rf = run_cmd(fc, Some(&fines_raw));
         (rn, rf)
     } else {
+        let nc_ref = norm_cache.as_deref();
         std::thread::scope(|sc| {
             let h_norm = sc.spawn(|| {
                 let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
                 if !no_lean { cmd.push("--full"); }
-                run(&cmd)
+                if let Some(nc) = nc_ref {
+                    cmd.extend(["--cache-dir", nc]);
+                }
+                run_with_gpu(&cmd, gpu_mode, Some(rust_root_ref))
             });
             let h_fines = sc.spawn(|| {
                 let mut fc = Command::new(&num_bin);
@@ -3703,7 +3978,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit penalty"))
             });
             let h_chk = sc.spawn(|| {
-                let o = run(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s])?;
+                let o = run_with_gpu(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s], gpu_mode, Some(rust_root_ref))?;
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit checks"))
             });
             (
@@ -3714,7 +3989,14 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         let (m, res) = join_parallel_results(r_pen, "klaw-emit penalty", r_chk, "klaw-emit checks")?;
         extend_mods(b, &m);
         extend_mods(b, &res["mods"]);
-        println!("        무모순 인증서 {}개 (원자가 많아 건너뜀 {})", s(&res, "certs_ok"), s(&res, "certs_skipped"));
+        println!(
+            "        무모순 인증서 {}개 (건너뜀 {}: 원자 상한 초과 {}, 변환 실패 {}, SAT {})",
+            s(&res, "certs_ok"),
+            s(&res, "certs_skipped"),
+            s(&res, "certs_over_cap"),
+            s(&res, "certs_convert_failed"),
+            s(&res, "certs_sat")
+        );
         println!("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀");
         for ln in lines(&mut_p)?.lines() {
             let ln = ln.map_err(e("mutations"))?;
@@ -3783,6 +4065,10 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
 }
 
 fn stage_shards(b: &mut Build) -> R<bool> {
+    // [5 sem]/[7 check] 완료 직후 Lean 샤드·lake 진입 전에 GPU 스테이징 예산을 명시적으로 회수한다.
+    if !reclaim_gpu_before_lake(b.tmp.as_deref()) {
+        eprintln!("[klaw-build] WARN: GPU staging active count non-zero before lake");
+    }
     if b.a.no_lean {
         return Ok(false);
     }
@@ -3851,6 +4137,47 @@ fn stage_state(b: &mut Build) -> R<bool> {
         w.flush().map_err(e("state.json.tmp"))?;
     }
     fs::rename(&tmp, &dst).map_err(e("state.json"))?;
+    if let Some(sd) = &b.a.store {
+        let sdir = Path::new(sd);
+        fs::create_dir_all(sdir).map_err(e("mkdir store"))?;
+        if let Some(rp) = &b.refs_checked {
+            if rp.is_file() {
+                fs::copy(rp, sdir.join("_refs_checked.jsonl"))
+                    .map_err(e("copy _refs_checked.jsonl"))?;
+            }
+        }
+        if let Some(rd) = &b.resolve_dir {
+            let jp = rd.join("junyong.jsonl");
+            if jp.is_file() {
+                fs::copy(&jp, sdir.join("_junyong.jsonl"))
+                    .map_err(e("copy _junyong.jsonl"))?;
+            }
+        }
+        if let Some(sbin) = find_klaw_store_bin(&b.env.rust_root) {
+            let sbin_s = sbin.to_string_lossy().into_owned();
+            let mut scmd: Vec<String> = vec![
+                sbin_s,
+                "ingest".into(),
+                "--build-out".into(),
+                b.a.out.clone(),
+                "--store".into(),
+                sd.clone(),
+            ];
+            if b.eff_date.len() == 8 && b.eff_date.is_ascii() {
+                let iso = format!("{}-{}-{}", &b.eff_date[0..4], &b.eff_date[4..6], &b.eff_date[6..8]);
+                scmd.extend(["--snap-date".into(), iso]);
+            }
+            let out_msg = run(&scmd.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+            if !out_msg.trim().is_empty() {
+                println!("[store] {}", out_msg.trim());
+            }
+        } else {
+            eprintln!(
+                "[store] WARN: klaw-store binary not found under {}; skipping ingest",
+                b.env.rust_root.display()
+            );
+        }
+    }
     Ok(false)
 }
 
@@ -3934,8 +4261,17 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
         let st: Vec<Value> = b.timings.iter()
             .map(|(n, s_)| json!({"name": n, "seconds": py_float(*s_), "mem": mem.get(n).cloned().unwrap_or(Value::Null)}))
             .collect();
-        let v = json!({"stages": st, "stopped_at": stopped, "completed": completed,
-                       "running": running, "cgroup_limit": cg_limit});
+        let v = json!({
+            "stages": st,
+            "stopped_at": stopped,
+            "completed": completed,
+            "running": running,
+            "cgroup_limit": cg_limit,
+            "gpu_mode": b.a.gpu.as_str(),
+            "gpu_staging_cap_bytes": if b.a.gpu.is_active() { kmem::GPU_STAGING_MEM } else { 0 },
+            "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
+            "gpu_sem": b.gpu_sem_report,
+        });
         let path = p(b, "build_stages.json");
         write_status_atomic(&path, &indent1(&v))
     };
@@ -3997,6 +4333,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                         b.penalty = Some(so.penalty);
                         b.typing_path = Some(so.typing_path);
                         b.rep = Some(so.rep);
+                        b.gpu_sem_report = so.gpu_report;
                     }
                     for ln in elogs.into_iter().chain(tlogs).chain(slogs) {
                         println!("{ln}");
@@ -5191,7 +5528,252 @@ fn collect_replay_modules(lean_dir: &Path, root_mod: &str) -> Vec<String> {
     mods
 }
 
+fn collect_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
+        let p = ent.path();
+        if ft.is_dir() {
+            if p.file_name().and_then(|s| s.to_str()) == Some(".lake") {
+                continue;
+            }
+            collect_files_with_ext(&p, base, ext, out);
+        } else if ft.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            if let Ok(rel) = p.strip_prefix(base) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), p));
+            }
+        }
+    }
+}
+
+/// Lean 프로젝트의 설정·소스(`.lean`)와 빌드된 `.olean` 전체의 결정적 SHA-256 매니페스트를 계산한다.
+/// `.olean` 이 하나도 없으면 `None` 을 반환해 캐시 히트를 방지한다.
+fn compute_lean_manifest_hash(lean_dir: &Path) -> Option<String> {
+    let mut olean_files = Vec::new();
+    let olean_root = lean_dir.join(".lake/build/lib");
+    if olean_root.is_dir() {
+        collect_files_with_ext(&olean_root, lean_dir, "olean", &mut olean_files);
+    }
+    if olean_files.is_empty() {
+        return None;
+    }
+    olean_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut lean_files = Vec::new();
+    collect_files_with_ext(lean_dir, lean_dir, "lean", &mut lean_files);
+    lean_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for cfg in ["lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+        let p = lean_dir.join(cfg);
+        if let Ok(bytes) = fs::read(&p) {
+            hasher.update(b"CFG:");
+            hasher.update(cfg.as_bytes());
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    for (rel, p) in &lean_files {
+        let bytes = fs::read(p).ok()?;
+        hasher.update(b"LEAN:");
+        hasher.update(rel.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    for (rel, p) in &olean_files {
+        let bytes = fs::read(p).ok()?;
+        hasher.update(b"OLEAN:");
+        hasher.update(rel.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// `Checks/T00..T63` 등 생성 모듈을 `batch_size` 단위로 분할한다.
+fn partition_lake_batches(mods: &[String], batch_size: usize) -> Vec<Vec<String>> {
+    if mods.is_empty() {
+        return Vec::new();
+    }
+    let step = batch_size.max(1);
+    mods.chunks(step).map(|c| c.to_vec()).collect()
+}
+
+fn mod_olean_path(lean_dir: &Path, mod_name: &str) -> PathBuf {
+    let rel = format!("{}.olean", mod_name.replace('.', "/"));
+    lean_dir.join(".lake/build/lib/lean").join(rel)
+}
+
+fn max_kernel_olean_mtime(lean_dir: &Path, kernel_mods: &[String]) -> Option<std::time::SystemTime> {
+    let mut max_t: Option<std::time::SystemTime> = None;
+    for m in kernel_mods {
+        let p = mod_olean_path(lean_dir, m);
+        if let Ok(md) = fs::metadata(&p) {
+            if let Ok(mt) = md.modified() {
+                max_t = Some(match max_t {
+                    Some(cur) if cur >= mt => cur,
+                    _ => mt,
+                });
+            }
+        }
+    }
+    max_t
+}
+
+/// `.lean` 파일에서 `import` 대상 모듈 이름 목록을 추출한다 (`--` 및 `/- ... -/` 주석 제외).
+fn parse_lean_imports(src_path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(src_path) else {
+        return Vec::new();
+    };
+    let mut imports = Vec::new();
+    let mut block_depth: usize = 0;
+
+    for raw_line in text.lines() {
+        let mut clean = String::with_capacity(raw_line.len());
+        let mut chars = raw_line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if block_depth == 0 && c == '-' && chars.peek() == Some(&'-') {
+                break;
+            }
+            if c == '/' && chars.peek() == Some(&'-') {
+                block_depth += 1;
+                chars.next();
+                continue;
+            }
+            if block_depth > 0 && c == '-' && chars.peek() == Some(&'/') {
+                block_depth -= 1;
+                chars.next();
+                continue;
+            }
+            if block_depth == 0 {
+                clean.push(c);
+            }
+        }
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("import ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("public import ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("private import ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("meta import ") {
+            r
+        } else {
+            continue;
+        };
+        let rest = rest.trim_start().strip_prefix("all ").unwrap_or(rest).trim_start();
+        for tok in rest.split_whitespace() {
+            if tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+            {
+                imports.push(tok.to_string());
+            } else {
+                break;
+            }
+        }
+    }
+    imports
+}
+
+/// `.olean` 이 없거나 `.lean` 소스 / 커널 `.olean` / import 대상보다 오래된 모듈과
+/// 그 전이적 의존(reverse-dependency DAG BFS) 모듈을 반환한다.
+fn filter_stale_lake_modules(
+    lean_dir: &Path,
+    mods: &[String],
+    kernel_mtime: Option<std::time::SystemTime>,
+) -> Vec<String> {
+    let mod_set: HashSet<&str> = mods.iter().map(|s| s.as_str()).collect();
+    let mut rev_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stale_set: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+
+    for m in mods {
+        let src = lean_dir.join(format!("{}.lean", m.replace('.', "/")));
+        let olean = mod_olean_path(lean_dir, m);
+        let imports = parse_lean_imports(&src);
+        for imp in &imports {
+            if mod_set.contains(imp.as_str()) {
+                rev_deps.entry(imp.clone()).or_default().push(m.clone());
+            }
+        }
+
+        let mut is_stale = false;
+        let ol_t = match (fs::metadata(&src), fs::metadata(&olean)) {
+            (Ok(src_md), Ok(ol_md)) => match (src_md.modified(), ol_md.modified()) {
+                (Ok(src_t), Ok(ol_t)) => {
+                    if src_t > ol_t {
+                        is_stale = true;
+                    }
+                    if let Some(km) = kernel_mtime {
+                        if km > ol_t {
+                            is_stale = true;
+                        }
+                    }
+                    Some(ol_t)
+                }
+                _ => {
+                    is_stale = true;
+                    None
+                }
+            },
+            _ => {
+                is_stale = true;
+                None
+            }
+        };
+
+        if !is_stale {
+            if let Some(ol_t) = ol_t {
+                for imp in &imports {
+                    let imp_src = lean_dir.join(format!("{}.lean", imp.replace('.', "/")));
+                    if let Ok(md) = fs::metadata(&imp_src) {
+                        if let Ok(t) = md.modified() {
+                            if t > ol_t {
+                                is_stale = true;
+                                break;
+                            }
+                        }
+                    }
+                    let imp_ol = mod_olean_path(lean_dir, imp);
+                    if let Ok(md) = fs::metadata(&imp_ol) {
+                        if let Ok(t) = md.modified() {
+                            if t > ol_t {
+                                is_stale = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_stale && stale_set.insert(m.clone()) {
+            queue.push_back(m.clone());
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        if let Some(dependents) = rev_deps.get(&cur) {
+            for dep in dependents {
+                if stale_set.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    mods.iter()
+        .filter(|m| stale_set.contains(m.as_str()))
+        .cloned()
+        .collect()
+}
+
 fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: bool) -> i32 {
+    let _ = reclaim_gpu_before_lake(None);
     if !lean_dir.is_dir() {
         return 0;
     }
@@ -5201,9 +5783,33 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "lake".into());
     let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
+    let cache_dir = lean_dir.join(".lake");
+    let manifest_file = cache_dir.join("klaw_lake_manifest.sha256");
+    let cached_log_file = cache_dir.join("klaw_lake_ok.log");
+    let cache_enabled = std::env::var("KLAW_LAKE_CACHE").ok().as_deref() != Some("0");
+    let mut all_logs: Vec<u8> = Vec::new();
+    let mut cache_hit = false;
+
+    if cache_enabled {
+        if let (Some(cur_hash), Ok(saved_hash)) = (
+            compute_lean_manifest_hash(lean_dir),
+            fs::read_to_string(&manifest_file),
+        ) {
+            if cur_hash == saved_hash.trim() && cached_log_file.is_file() {
+                if let Ok(bytes) = fs::read(&cached_log_file) {
+                    all_logs = bytes;
+                    cache_hit = true;
+                }
+            }
+        }
+    }
+
+    let lean_threads = per_jobs.max(1).to_string();
     let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> (i32, Vec<u8>) {
         match Command::new(&lake_exe)
             .args(args)
+            .env("KLAW_GPU", "off")
+            .env("LEAN_NUM_THREADS", &lean_threads)
             .current_dir(lean_dir)
             .output()
         {
@@ -5226,63 +5832,72 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
             }
         }
     };
-    let mut all_logs: Vec<u8> = Vec::new();
-    let mut run_mods = |mods: &[String]| -> i32 {
-        if mods.is_empty() {
-            return 0;
-        }
-        if lake_batch == 0 {
-            let mut args = vec!["build".to_string()];
-            args.extend(mods.iter().cloned());
-            let (rc, chunk) = run_lake_logged(&args, None);
-            all_logs.extend_from_slice(&chunk);
-            return rc;
-        }
-        let mut idx = 0usize;
-        while idx < mods.len() {
-            let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
-            let take = kmem::grant_jobs(limit).max(1) as usize;
-            let end = (idx + take).min(mods.len());
-            let mut args = vec!["build".to_string()];
-            args.extend(mods[idx..end].iter().cloned());
-            let (rc, chunk) = run_lake_logged(&args, None);
-            all_logs.extend_from_slice(&chunk);
-            if rc != 0 {
-                return rc;
-            }
-            idx = end;
-        }
-        0
-    };
-    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
-    let rc = run_mods(&kernel_mods);
-    if rc != 0 {
+
+    if cache_hit {
+        // 캐시에 남은 ok 로그는 검증을 통과한 뒤에만 기록되므로 그대로 되살린다.
         if let Some(lp) = log_path.as_deref() {
             let _ = write_bytes(lp, &all_logs);
         }
-        return rc;
-    }
-    if lake_batch > 0 {
-        let rc = run_mods(&gen_mods);
-        if rc != 0 {
-            if let Some(lp) = log_path.as_deref() {
-                let _ = write_bytes(lp, &all_logs);
+    } else {
+        let mut run_mods = |mods: &[String]| -> i32 {
+            if mods.is_empty() {
+                return 0;
             }
+            if lake_batch == 0 {
+                let mut args = vec!["build".to_string()];
+                args.extend(mods.iter().cloned());
+                let (rc, chunk) = run_lake_logged(&args, None);
+                all_logs.extend_from_slice(&chunk);
+                if rc != 0 {
+                    if let Some(lp) = log_path.as_deref() {
+                        let _ = write_bytes(lp, &all_logs);
+                    }
+                }
+                return rc;
+            }
+            let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
+            let take = kmem::grant_jobs(limit).max(1) as usize;
+            for chunk in partition_lake_batches(mods, take) {
+                let mut args = vec!["build".to_string()];
+                args.extend(chunk);
+                let (rc, part) = run_lake_logged(&args, None);
+                all_logs.extend_from_slice(&part);
+                if rc != 0 {
+                    if let Some(lp) = log_path.as_deref() {
+                        let _ = write_bytes(lp, &all_logs);
+                    }
+                    return rc;
+                }
+            }
+            0
+        };
+        let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
+        let rc = run_mods(&kernel_mods);
+        if rc != 0 {
             return rc;
         }
+        if lake_batch > 0 {
+            let km = max_kernel_olean_mtime(lean_dir, &kernel_mods);
+            let stale_gen = filter_stale_lake_modules(lean_dir, &gen_mods, km);
+            let rc = run_mods(&stale_gen);
+            if rc != 0 {
+                return rc;
+            }
+        }
+        let (final_rc, final_chunk) = run_lake_logged(&["build".to_string()], None);
+        all_logs.extend_from_slice(&final_chunk);
+        if let Some(lp) = log_path.as_deref() {
+            let _ = write_bytes(lp, &all_logs);
+        }
+        if final_rc != 0 {
+            return final_rc;
+        }
+        if let Err(reason) = verify_lake_log_and_shards(lean_dir, &all_logs) {
+            eprintln!("FAIL({}): {reason}", lean_dir.display());
+            return 1;
+        }
     }
-    let (rc, final_chunk) = run_lake_logged(&["build".to_string()], None);
-    all_logs.extend_from_slice(&final_chunk);
-    if let Some(lp) = log_path.as_deref() {
-        let _ = write_bytes(lp, &all_logs);
-    }
-    if rc != 0 {
-        return rc;
-    }
-    if let Err(reason) = verify_lake_log_and_shards(lean_dir, &all_logs) {
-        eprintln!("FAIL({}): {reason}", lean_dir.display());
-        return 1;
-    }
+
     if replay {
         let mods = collect_replay_modules(lean_dir, "KLawC");
         if mods.is_empty() {
@@ -5298,6 +5913,13 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
             return 1;
         }
     }
+    if !cache_hit && cache_enabled {
+        if let Some(post_hash) = compute_lean_manifest_hash(lean_dir) {
+            let _ = fs::create_dir_all(&cache_dir);
+            let _ = fs::write(&manifest_file, format!("{post_hash}\n"));
+            let _ = write_bytes(&cached_log_file, &all_logs);
+        }
+    }
     0
 }
 
@@ -5306,6 +5928,7 @@ struct DagTask {
     deps: Vec<String>,
     heavy: bool,
     lake: bool,
+    uses_gpu: bool,
     run: Box<dyn FnOnce(i64) -> i32 + Send>,
 }
 
@@ -5314,6 +5937,7 @@ struct DagState {
     running: HashSet<String>,
     running_heavy: usize,
     running_lake: usize,
+    running_gpu: usize,
     failed: bool,
     first_err: i32,
 }
@@ -5490,6 +6114,7 @@ where
             running: HashSet::new(),
             running_heavy: 0,
             running_lake: 0,
+            running_gpu: 0,
             failed: false,
             first_err: 0,
         }),
@@ -5531,7 +6156,10 @@ where
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
+                    let gpu_lake_disjoint =
+                        (!t.lake || st.running_gpu == 0) && (!t.uses_gpu || st.running_lake == 0);
                     let slot_ok = (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap)
+                        && gpu_lake_disjoint
                         && (t.heavy || st.running.len() < light_cap);
                     let mem_gated = t.heavy || t.lake;
                     let mem_ok = if !mem_gated {
@@ -5545,13 +6173,18 @@ where
                             None => true,
                         }
                     };
-                    if deps_ok && slot_ok && mem_ok {
+                    if deps_ok && gpu_lake_disjoint && slot_ok && mem_ok {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
                         }
                         if t.lake {
+                            let _ = reclaim_gpu_before_lake(None);
                             st.running_lake += 1;
+                        }
+                        if t.uses_gpu {
+                            st.running_gpu += 1;
+                            kmem::enter_gpu_staging();
                         }
                         if mem_gated {
                             let reserve = dag_mem_req(t.lake, 0, dag_mem_cap);
@@ -5615,6 +6248,13 @@ where
                     }
                     if task.lake && st.running_lake > 0 {
                         st.running_lake -= 1;
+                    }
+                    if task.uses_gpu && st.running_gpu > 0 {
+                        st.running_gpu -= 1;
+                        kmem::leave_gpu_staging();
+                        if st.running_gpu == 0 {
+                            let _ = reclaim_gpu_before_lake(None);
+                        }
                     }
                     if rc != 0 && !st.failed {
                         st.failed = true;
@@ -5722,6 +6362,14 @@ fn run_full(argv: &[String]) -> i32 {
     let mut cache_dir: Option<String> = std::env::var("KLAW_CACHE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let mut store_dir: Option<String> = None;
+    let mut gpu_mode = match GpuMode::from_env() {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("klaw-build full: {msg}");
+            return 2;
+        }
+    };
     let mut jobs_n: i64 = 0;
     let mut lake = false;
     let mut replay = false;
@@ -5734,6 +6382,7 @@ fn run_full(argv: &[String]) -> i32 {
     let mut no_docs = false;
     let mut no_bulk = false;
     let mut docs_filter: Option<Vec<String>> = None;
+    let mut nts_prec: Option<String> = None;
     let mut no_sem = false;
     let mut no_lean = false;
     let mut date = String::new();
@@ -5835,6 +6484,31 @@ fn run_full(argv: &[String]) -> i32 {
                 }
                 cache_dir = Some(v);
             }
+            "--ext-docs" => { flag!(); }
+            "--nts-prec" => {
+                let v = val!();
+                if v.trim().is_empty() {
+                    eprintln!("klaw-build full: --nts-prec 빈 값은 허용되지 않습니다");
+                    return 2;
+                }
+                nts_prec = Some(v);
+            }
+            "--store" => {
+                let v = val!();
+                if v.trim().is_empty() {
+                    eprintln!("klaw-build full: --store 빈 값은 허용되지 않습니다");
+                    return 2;
+                }
+                store_dir = Some(v);
+            }
+            "--gpu" => {
+                let v = val!();
+                let Some(m) = GpuMode::parse(&v) else {
+                    eprintln!("klaw-build full: 잘못된 --gpu 값 '{v}' (off|local|cuda|rocm|wgpu|remote|auto)");
+                    return 2;
+                };
+                gpu_mode = m;
+            }
             other => {
                 eprintln!("klaw-build full: 알 수 없는 인자: {other}");
                 return 2;
@@ -5900,6 +6574,7 @@ fn run_full(argv: &[String]) -> i32 {
     let snap_status = snap.clone();
     let status_shard_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let status_shard_names_c = Arc::clone(&status_shard_names);
+    let gpu_str_status = gpu_mode.as_str();
     let save_status: Arc<dyn Fn(&[Value], &str) -> R<()> + Send + Sync> = Arc::new(move |steps: &[Value], result: &str| {
         let _g = status_lock.lock().unwrap();
         let shard_names_now = status_shard_names_c.lock().unwrap().clone();
@@ -5908,6 +6583,7 @@ fn run_full(argv: &[String]) -> i32 {
             "src_hash": BUILD_SRC_HASH,
             "git_head": BUILD_GIT_HEAD,
             "snap": snap_status,
+            "gpu_mode": gpu_str_status,
             "steps": steps,
             "result": result,
         });
@@ -6032,6 +6708,9 @@ fn run_full(argv: &[String]) -> i32 {
     let law_cache_dir = cache_dir
         .as_ref()
         .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
+    let law_store_dir = store_dir
+        .as_ref()
+        .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
     let law_default_pc = if cache_dir.is_none() && !law_only && !no_docs {
         Some(law_out.join("_parse_cache.pkl").to_string_lossy().into_owned())
     } else {
@@ -6047,6 +6726,9 @@ fn run_full(argv: &[String]) -> i32 {
     } else {
         None
     };
+    let task_uses_gpu = gpu_mode.is_active() && !no_sem;
+    let gpu_arg_s = gpu_mode.as_str().to_string();
+    let gpu_law = gpu_arg_s.clone();
     let trty_dir_opt = if !no_trty {
         let p = snap_p.join("trty").join("body");
         match has_xml_files(&p) {
@@ -6063,12 +6745,14 @@ fn run_full(argv: &[String]) -> i32 {
         deps: vec![],
         heavy: true,
         lake: false,
+        uses_gpu: task_uses_gpu,
         run: Box::new(move |per_jobs| {
             let mut args: Vec<String> = vec![
                 "all".into(),
                 "--raw".into(), raw_joined,
                 "--out".into(), law_out_s,
                 "--jobs".into(), per_jobs.to_string(),
+                "--gpu".into(), gpu_law,
                 "--incremental".into(),
                 "--latest-mst".into(),
             ];
@@ -6079,6 +6763,9 @@ fn run_full(argv: &[String]) -> i32 {
                 args.extend(["--cache-dir".into(), cd]);
             } else if let Some(pc) = law_default_pc {
                 args.extend(["--parse-cache".into(), pc]);
+            }
+            if let Some(sd) = law_store_dir {
+                args.extend(["--store".into(), sd]);
             }
             if no_sem { args.push("--no-sem".into()); }
             if no_lean { args.push("--no-lean".into()); }
@@ -6098,6 +6785,7 @@ fn run_full(argv: &[String]) -> i32 {
             deps: vec!["law".into()],
             heavy: true,
             lake: true,
+            uses_gpu: false,
             run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
         });
     }
@@ -6119,6 +6807,7 @@ fn run_full(argv: &[String]) -> i32 {
                 deps: vec![],
                 heavy: false,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |per_jobs| {
                     prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, &date_d, per_jobs.max(1) as usize)
                 }),
@@ -6148,11 +6837,16 @@ fn run_full(argv: &[String]) -> i32 {
             let ord_cache_dir = cache_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
+            let ord_store_dir = store_dir
+                .as_ref()
+                .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
+            let gpu_ord = gpu_arg_s.clone();
             tasks.push(DagTask {
                 name: "ordin".into(),
                 deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
                 heavy: true,
                 lake: false,
+                uses_gpu: task_uses_gpu,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -6160,6 +6854,7 @@ fn run_full(argv: &[String]) -> i32 {
                         "--context".into(), ctx0,
                         "--out".into(), ord_out_s,
                         "--jobs".into(), per_jobs.to_string(),
+                        "--gpu".into(), gpu_ord,
                         "--incremental".into(),
                         "--latest-mst".into(),
                     ];
@@ -6175,6 +6870,9 @@ fn run_full(argv: &[String]) -> i32 {
                     if let Some(cd) = ord_cache_dir {
                         args.extend(["--cache-dir".into(), cd]);
                     }
+                    if let Some(sd) = ord_store_dir {
+                        args.extend(["--store".into(), sd]);
+                    }
                     if no_sem { args.push("--no-sem".into()); }
                     if no_lean { args.push("--no-lean".into()); }
                     Command::new(&exe_o).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
@@ -6187,6 +6885,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: vec!["ordin".into()],
                     heavy: true,
                     lake: true,
+                    uses_gpu: false,
                     run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                 });
             }
@@ -6237,15 +6936,25 @@ fn run_full(argv: &[String]) -> i32 {
                         .to_string_lossy()
                         .into_owned()
                 });
+                let shard_store_dir = store_dir.as_ref().map(|d| {
+                    PathBuf::from(d)
+                        .join("ordin")
+                        .join(&sname)
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                let sname_tag = sname.clone();
                 let is_p00 = idx == 0;
                 let mut deps = Vec::new();
                 if !is_p00 { deps.push("ordin_p00".into()); }
                 if ord_deleg_s.is_some() { deps.push("ord_deleg".into()); }
+                let gpu_shard = gpu_arg_s.clone();
                 tasks.push(DagTask {
                     name: tname.clone(),
                     deps,
                     heavy: true,
                     lake: false,
+                    uses_gpu: task_uses_gpu,
                     run: Box::new(move |per_jobs| {
                         let mut args: Vec<String> = vec![
                             "all".into(),
@@ -6253,6 +6962,7 @@ fn run_full(argv: &[String]) -> i32 {
                             "--context".into(), sctx,
                             "--out".into(), sout,
                             "--jobs".into(), per_jobs.to_string(),
+                            "--gpu".into(), gpu_shard,
                             "--incremental".into(),
                             "--latest-mst".into(),
                             "--parse-cache".into(), pc_c,
@@ -6265,6 +6975,9 @@ fn run_full(argv: &[String]) -> i32 {
                         }
                         if let Some(cd) = shard_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
+                        }
+                        if let Some(sd) = shard_store_dir {
+                            args.extend(["--store".into(), sd, "--ordin-shard".into(), sname_tag]);
                         }
                         if !is_p00 {
                             args.push("--parse-cache-readonly".into());
@@ -6285,6 +6998,7 @@ fn run_full(argv: &[String]) -> i32 {
                         deps: vec![tname],
                         heavy: true,
                         lake: true,
+                        uses_gpu: false,
                         run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                     });
                 }
@@ -6296,6 +7010,7 @@ fn run_full(argv: &[String]) -> i32 {
                 deps: shard_task_names,
                 heavy: false,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| match merge_ordin_summaries(&ord_out_m, &snames_m) {
                     Ok(()) => 0,
                     Err(msg) => {
@@ -6307,7 +7022,8 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
-    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#486)
+    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#459/#486/#388)
+    let mut doc_store_subdirs: Vec<PathBuf> = Vec::new();
     if !law_only && !no_docs {
         let ctx_joined = raw_dirs.join(",");
         let ctx_with_ordin = if !shard_dirs.is_empty() {
@@ -6337,15 +7053,24 @@ fn run_full(argv: &[String]) -> i32 {
                     continue;
                 }
             }
-            let (doc_raw, is_list_fallback) = match resolve_doc_source(&snap_p, &raw_dirs, kind) {
+            let (mut doc_raw, is_list_fallback) = match resolve_doc_source(&snap_p, &raw_dirs, kind) {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(msg) => fail_full!("{msg}"),
             };
+            if kind == "prec" && !is_list_fallback {
+                if let Some(np) = &nts_prec {
+                    if Path::new(np).is_dir() {
+                        doc_raw = format!("{doc_raw},{np}");
+                    }
+                }
+            }
             let doc_out = out_p.join(kind);
+            let gpu_doc = gpu_arg_s.clone();
             let task_no_sem = no_sem || is_list_fallback || klaw_xml::kdocs::default_no_sem(kind);
             // 신규 스냅샷·보조 코퍼스·목록 폴백 코퍼스도 모두 Lean 검증·공리 감사에 참여시킨다 (#486).
-            let task_no_lean = no_lean || klaw_xml::kdocs::default_no_lean(kind);
+            let task_no_lean = no_lean || is_list_fallback || klaw_xml::kdocs::default_no_lean(kind);
+            let doc_uses_gpu = gpu_mode.is_active() && !task_no_sem;
             let needs_ctx = klaw_xml::kdocs::needs_law_context(kind);
             let is_ordinbyl = kind == "ordinbyl" && ord_body.is_dir();
             let ctx_for_kind = if is_ordinbyl { ctx_with_ordin.clone() } else { ctx_joined.clone() };
@@ -6415,7 +7140,12 @@ fn run_full(argv: &[String]) -> i32 {
                 let kind_s = kind.to_string();
                 let doc_cache_dir = cache_dir
                     .as_ref()
-                    .map(|d| PathBuf::from(d).join(kind).to_string_lossy().into_owned());
+                    .map(|d| PathBuf::from(d).join("docs").join(kind).to_string_lossy().into_owned());
+                let doc_store_dir = store_dir.as_ref().map(|d| {
+                    let p = PathBuf::from(d).join("docs").join(kind);
+                    doc_store_subdirs.push(p.clone());
+                    p.to_string_lossy().into_owned()
+                });
                 let pc_c = pc_for_kind;
                 let state_c = state_for_kind;
                 tasks.push(DagTask {
@@ -6423,6 +7153,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps,
                     heavy: true,
                     lake: false,
+                    uses_gpu: doc_uses_gpu,
                     run: Box::new(move |per_jobs| {
                         let mut args: Vec<String> = vec![
                             "all".into(),
@@ -6430,6 +7161,7 @@ fn run_full(argv: &[String]) -> i32 {
                             "--doc".into(), kind_s,
                             "--out".into(), doc_out_s,
                             "--jobs".into(), per_jobs.to_string(),
+                            "--gpu".into(), gpu_doc,
                             "--incremental".into(),
                         ];
                         if needs_ctx {
@@ -6464,6 +7196,9 @@ fn run_full(argv: &[String]) -> i32 {
                         if let Some(cd) = doc_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
                         }
+                        if let Some(sd) = doc_store_dir {
+                            args.extend(["--store".into(), sd]);
+                        }
                         if task_no_sem { args.push("--no-sem".into()); }
                         if task_no_lean { args.push("--no-lean".into()); }
                         Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
@@ -6476,6 +7211,7 @@ fn run_full(argv: &[String]) -> i32 {
                         deps: vec![kind.to_string()],
                         heavy: true,
                         lake: true,
+                        uses_gpu: false,
                         run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                     });
                 }
@@ -6491,12 +7227,19 @@ fn run_full(argv: &[String]) -> i32 {
                     let ctx_d = ctx_for_kind.clone();
                     let date_d = date.clone();
                     let kind_s = kind.to_string();
+                    let gpu_shard = gpu_doc.clone();
                     let shard_cache_dir = cache_dir.as_ref().map(|d| {
                         PathBuf::from(d)
+                            .join("docs")
                             .join(kind)
                             .join(&sname)
                             .to_string_lossy()
                             .into_owned()
+                    });
+                    let shard_store_dir = store_dir.as_ref().map(|d| {
+                        let p = PathBuf::from(d).join("docs").join(kind).join(&sname);
+                        doc_store_subdirs.push(p.clone());
+                        p.to_string_lossy().into_owned()
                     });
                     let pc_c = pc_for_kind.clone();
                     let state_c = state_for_kind.clone();
@@ -6505,6 +7248,7 @@ fn run_full(argv: &[String]) -> i32 {
                         deps: deps.clone(),
                         heavy: true,
                         lake: false,
+                        uses_gpu: doc_uses_gpu,
                         run: Box::new(move |per_jobs| {
                             let mut args: Vec<String> = vec![
                                 "all".into(),
@@ -6512,6 +7256,7 @@ fn run_full(argv: &[String]) -> i32 {
                                 "--doc".into(), kind_s,
                                 "--out".into(), sout,
                                 "--jobs".into(), per_jobs.to_string(),
+                                "--gpu".into(), gpu_shard,
                                 "--incremental".into(),
                             ];
                             if needs_ctx {
@@ -6546,6 +7291,9 @@ fn run_full(argv: &[String]) -> i32 {
                             if let Some(cd) = shard_cache_dir {
                                 args.extend(["--cache-dir".into(), cd]);
                             }
+                            if let Some(sd) = shard_store_dir {
+                                args.extend(["--store".into(), sd]);
+                            }
                             if task_no_sem { args.push("--no-sem".into()); }
                             if task_no_lean { args.push("--no-lean".into()); }
                             Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
@@ -6558,6 +7306,7 @@ fn run_full(argv: &[String]) -> i32 {
                             deps: vec![tname],
                             heavy: true,
                             lake: true,
+                            uses_gpu: false,
                             run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                         });
                     }
@@ -6570,6 +7319,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: shard_task_names,
                     heavy: false,
                     lake: false,
+                    uses_gpu: false,
                     run: Box::new(move |_| match merge_shard_summaries(&doc_out_m, &snames_m, false) {
                         Ok(()) => 0,
                         Err(msg) => {
@@ -6588,6 +7338,69 @@ fn run_full(argv: &[String]) -> i32 {
             eprintln!("klaw-build full: build_status.json 진행 상태 기록 실패: {e}");
         }
     });
+    if rc == 0 {
+        if let Some(sd) = &store_dir {
+            let sroot = PathBuf::from(sd);
+            let mut sub_dirs = vec![sroot.join("law")];
+            if has_ordin {
+                if shard_names.is_empty() {
+                    sub_dirs.push(sroot.join("ordin"));
+                } else {
+                    for sh in &shard_names {
+                        sub_dirs.push(sroot.join("ordin").join(sh));
+                    }
+                }
+            }
+            sub_dirs.extend(doc_store_subdirs);
+            let abrv_src = snap_p.join("lsAbrv").join("catalog.jsonl");
+            if abrv_src.is_file() {
+                let _ = fs::create_dir_all(&sroot);
+                let _ = fs::copy(&abrv_src, sroot.join("_ls_abrv.jsonl"));
+            }
+            if let Err(msg) = slice::merge_store_manifests(&sroot, &sub_dirs) {
+                eprintln!("klaw-build full: store laws_manifest 병합 실패: {msg}");
+                if let Err(e) = save_status(&steps, "failed") { eprintln!("klaw-build full: build_status.json 실패 상태 기록 실패: {e}"); }
+                return 1;
+            }
+            let active_subs: Vec<String> = sub_dirs
+                .iter()
+                .filter(|d| d.join("CURRENT").is_file())
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            if !active_subs.is_empty() {
+                let rust_root = Path::new(&exe)
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .unwrap_or_else(|| Path::new("rust"));
+                if let Some(sbin) = find_klaw_store_bin(rust_root) {
+                    let mut mcmd: Vec<String> = vec![
+                        "merge".into(),
+                        "--sub-stores".into(),
+                        active_subs.join(","),
+                        "--store".into(),
+                        sd.clone(),
+                    ];
+                    if date.len() == 8 && date.is_ascii() {
+                        mcmd.extend([
+                            "--snap-date".into(),
+                            format!("{}-{}-{}", &date[0..4], &date[4..6], &date[6..8]),
+                        ]);
+                    }
+                    let rc_m = Command::new(&sbin)
+                        .args(&mcmd)
+                        .status()
+                        .map(|s| s.code().unwrap_or(1))
+                        .unwrap_or(1);
+                    if rc_m != 0 {
+                        eprintln!("klaw-build full: klaw-store merge 실패 (exit {rc_m})");
+                        if let Err(e) = save_status(&steps, "failed") { eprintln!("klaw-build full: build_status.json 실패 상태 기록 실패: {e}"); }
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     if let Err(e) = save_status(&steps, if rc == 0 { "ok" } else { "failed" }) {
         eprintln!("klaw-build full: build_status.json 기록 실패: {e}");
         if rc == 0 {
@@ -7025,6 +7838,9 @@ fn main() {
     if argv.first().map(|x| x.as_str()) == Some("full") {
         std::process::exit(run_full(&argv[1..]));
     }
+    if argv.first().map(|x| x.as_str()) == Some("slice") {
+        std::process::exit(slice::run_slice(&argv[1..]));
+    }
     if argv.first().map(|x| x.as_str()) == Some("summary") {
         std::process::exit(run_summary(&argv[1..]));
     }
@@ -7115,6 +7931,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     b1.wait();
                     0
@@ -7125,6 +7942,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     b2.wait();
                     0
@@ -7159,6 +7977,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(|_| 7),
             },
             DagTask {
@@ -7166,6 +7985,7 @@ mod tests {
                 deps: vec!["a".into()],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     *ran_c2.lock().unwrap() = true;
                     0
@@ -7191,6 +8011,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -7222,6 +8043,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: true,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -7562,6 +8384,98 @@ mod tests {
     }
 
     #[test]
+    fn upward_slice_includes_hierarchy_name_parents_constitution_and_down() {
+        let mut meta = BTreeMap::new();
+        let ins = |m: &mut BTreeMap<String, slice::SliceLawMeta>, id: &str, name: &str, kind: &str| {
+            m.insert(
+                id.to_string(),
+                slice::SliceLawMeta {
+                    name: name.to_string(),
+                    kind: kind.to_string(),
+                    level: slice::level_of(kind, name),
+                    file: format!("/snap/{id}.xml"),
+                },
+            );
+        };
+        ins(&mut meta, "000001", "대한민국헌법", "헌법");
+        ins(&mut meta, "001000", "개인정보 보호법", "법률");
+        ins(&mut meta, "001001", "개인정보 보호법 시행령", "대통령령");
+        ins(&mut meta, "001002", "개인정보 보호법 시행규칙", "부령");
+        ins(&mut meta, "002000", "행정절차법", "법률");
+        ins(&mut meta, "003000", "하위고시", "고시");
+        ins(&mut meta, "004000", "피인용조례", "조례");
+
+        let edges = vec![
+            // 시행령이 다른 상위 법률(행정절차법)을 인용 -> upward_slice 포함 대상
+            ("001001".to_string(), "002000".to_string()),
+            // 시행령이 더 낮은 위계(조례)를 인용 -> 묶음에는 빠지고 ctx 로만 분류
+            ("001001".to_string(), "004000".to_string()),
+            // 하위고시가 시행규칙을 인용 -> --down 일 때만 포함
+            ("003000".to_string(), "001002".to_string()),
+        ];
+
+        let targets = slice::find_targets("개인정보보호법시행규칙", &meta).unwrap();
+        assert_eq!(targets, vec!["001002".to_string()]);
+
+        let (sl_up, ctx_up) = slice::upward_slice(&targets, &edges, &meta, false);
+        let want_up: BTreeSet<String> = ["000001", "001000", "001001", "001002", "002000"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let want_ctx: BTreeSet<String> = ["004000"].into_iter().map(String::from).collect();
+        assert_eq!(sl_up, want_up);
+        assert_eq!(ctx_up, want_ctx);
+
+        let (sl_down, _) = slice::upward_slice(&targets, &edges, &meta, true);
+        assert!(sl_down.contains("003000"));
+    }
+
+    #[test]
+    fn manifest_row_from_law_and_write_laws_manifest_is_deterministic() {
+        let dir = mk_temp_dir("laws_manifest");
+        let active = json!({
+            "id": "001234",
+            "kind": "법률",
+            "effective": "2026-01-01",
+            "eff_clause": {"prom": [2025, 12, 1]},
+            "sha256": "sha_new"
+        });
+        let old = json!({
+            "id": "001234",
+            "kind": "법률",
+            "effective": "20240101",
+            "eff_clause": {"prom": [2023, 12, 1]},
+            "sha256": "sha_old"
+        });
+        let ord = json!({
+            "id": "900001",
+            "kind": "조례",
+            "effective": "20260201",
+            "sha256": "sha_ord"
+        });
+        let r_new = slice::manifest_row_from_law(&active, "/snap/law/200002.xml", None, false).unwrap();
+        let r_old = slice::manifest_row_from_law(&old, "/snap/law/100001.xml", None, true).unwrap();
+        let r_ord = slice::manifest_row_from_law(&ord, "/snap/ordin/300003.xml", Some("p01"), false).unwrap();
+
+        let p = slice::write_laws_manifest(&dir, vec![r_ord, r_new, r_old]).unwrap();
+        let lines: Vec<slice::LawManifestRow> = fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].law_id, "법률:001234");
+        assert_eq!(lines[0].mst, "법률:100001");
+        assert!(lines[0].superseded);
+        assert_eq!(lines[1].mst, "법률:200002");
+        assert!(!lines[1].superseded);
+        assert_eq!(lines[1].promulgated, "20251201");
+        assert_eq!(lines[2].law_id, "조례:900001");
+        assert_eq!(lines[2].ordin_shard.as_deref(), Some("p01"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn edition_rank_prefers_raw_and_in_effect_edition() {
         // raw 가 context 보다 우선해야 함
         let r_raw = edition_rank_parts(true, "20250101", None, "100.xml", "20261214");
@@ -7614,6 +8528,17 @@ mod tests {
         assert_eq!(c["units"], 20);
         assert_eq!(c["parsed"], 14);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_cache_dir_partitions_stage_paths_only_when_configured() {
+        assert_eq!(sub_cache_dir(None, "resolve"), None);
+        assert_eq!(sub_cache_dir(Some("   "), "check"), None);
+        let p = sub_cache_dir(Some("/var/cache/klaw"), "norm").unwrap();
+        assert!(p.ends_with("norm"));
+        let p_jy = sub_cache_dir(Some("/var/cache/klaw"), "junyong").unwrap();
+        assert!(p_jy.ends_with("junyong"));
+        assert_ne!(p, p_jy);
     }
 
     #[test]
@@ -7709,6 +8634,106 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_accepts_gpu_modes_without_changing_state_sig() {
+        for (flag, expected, be) in [
+            ("off", GpuMode::Off, None),
+            ("local", GpuMode::Local, Some("auto")),
+            ("cuda", GpuMode::Cuda, Some("cuda")),
+            ("rocm", GpuMode::Rocm, Some("rocm")),
+            ("hip", GpuMode::Rocm, Some("rocm")),
+            ("wgpu", GpuMode::Wgpu, Some("wgpu")),
+            ("vulkan", GpuMode::Wgpu, Some("wgpu")),
+            ("remote", GpuMode::Remote, Some("auto")),
+            ("auto", GpuMode::Auto, Some("auto")),
+        ] {
+            let argv: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(),
+                "raw_d".into(),
+                "--out".into(),
+                "out_d".into(),
+                "--gpu".into(),
+                flag.into(),
+            ];
+            let parsed = parse_args(&argv);
+            assert_eq!(parsed.gpu, expected);
+            assert_eq!(parsed.gpu.backend_env(), be);
+        }
+        assert!(GpuMode::parse("invalid_backend").is_none());
+    }
+
+    #[test]
+    fn dag_prevents_gpu_and_lake_overlap_and_reclaims_staging_before_lake() {
+        let _guard = kmem::TEST_GPU_STAGING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        kmem::reset_gpu_staging();
+        let active_gpu = Arc::new(Mutex::new(0usize));
+        let active_lake = Arc::new(Mutex::new(0usize));
+        let overlap_detected = Arc::new(Mutex::new(false));
+        let lake_saw_reclaimed = Arc::new(Mutex::new(false));
+
+        let ag1 = Arc::clone(&active_gpu);
+        let al1 = Arc::clone(&active_lake);
+        let ov1 = Arc::clone(&overlap_detected);
+
+        let ag2 = Arc::clone(&active_gpu);
+        let al2 = Arc::clone(&active_lake);
+        let ov2 = Arc::clone(&overlap_detected);
+        let rec2 = Arc::clone(&lake_saw_reclaimed);
+
+        let tasks = vec![
+            DagTask {
+                name: "ordin_p00".into(),
+                deps: vec![],
+                heavy: true,
+                lake: false,
+                uses_gpu: true,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = ag1.lock().unwrap();
+                        *g += 1;
+                        if *al1.lock().unwrap() > 0 {
+                            *ov1.lock().unwrap() = true;
+                        }
+                    }
+                    assert!(kmem::is_gpu_staging_active());
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    *ag1.lock().unwrap() -= 1;
+                    0
+                }),
+            },
+            DagTask {
+                name: "lake_law".into(),
+                deps: vec![],
+                heavy: true,
+                lake: true,
+                uses_gpu: false,
+                run: Box::new(move |_| {
+                    {
+                        let mut l = al2.lock().unwrap();
+                        *l += 1;
+                        if *ag2.lock().unwrap() > 0 {
+                            *ov2.lock().unwrap() = true;
+                        }
+                    }
+                    if !kmem::is_gpu_staging_active() {
+                        *rec2.lock().unwrap() = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *al2.lock().unwrap() -= 1;
+                    0
+                }),
+            },
+        ];
+
+        let (steps, rc) = run_dag(tasks, 8, 4, |_| {});
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 2);
+        assert!(!*overlap_detected.lock().unwrap(), "GPU task and lake_* task overlapped");
+        assert!(*lake_saw_reclaimed.lock().unwrap(), "lake_* saw un-reclaimed GPU staging budget");
+        assert!(!kmem::is_gpu_staging_active());
+    }
+
+    #[test]
     fn resolve_doc_source_handles_body_list_fallback_and_annexes() {
         let dir = mk_temp_dir("resolve_doc_src");
         fs::create_dir_all(dir.join("law/body")).unwrap();
@@ -7773,6 +8798,33 @@ mod tests {
     }
 
     #[test]
+    fn lake_manifest_hash_tracks_lean_and_olean_changes() {
+        let dir = mk_temp_dir("lake_manifest_hash");
+        fs::create_dir_all(dir.join("KLawC/Checks")).unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("KLawC/Checks/T00.lean"), "theorem t0 : True := trivial\n").unwrap();
+
+        assert!(compute_lean_manifest_hash(&dir).is_none(), "no oleans -> None");
+
+        let olean_p = dir.join(".lake/build/lib/lean/KLawC/Checks/T00.olean");
+        fs::create_dir_all(olean_p.parent().unwrap()).unwrap();
+        fs::write(&olean_p, b"olean-v1").unwrap();
+
+        let h1 = compute_lean_manifest_hash(&dir).expect("hash with olean");
+        let h2 = compute_lean_manifest_hash(&dir).expect("deterministic hash");
+        assert_eq!(h1, h2);
+
+        fs::write(dir.join("KLawC/Checks/T00.lean"), "theorem t0 : 1 = 1 := rfl\n").unwrap();
+        let h3 = compute_lean_manifest_hash(&dir).expect("hash after lean edit");
+        assert_ne!(h1, h3);
+
+        fs::write(&olean_p, b"olean-v2").unwrap();
+        let h4 = compute_lean_manifest_hash(&dir).expect("hash after olean edit");
+        assert_ne!(h3, h4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn verify_lake_log_and_shards_catches_missing_audit_and_backtick_sorry() {
         let dir = std::env::temp_dir().join(format!("klaw_lake_gate_rs_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -7832,6 +8884,173 @@ mod tests {
         assert!(verify_lake_log_and_shards(&dir, err_log).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partition_lake_batches_splits_and_preserves_order() {
+        let mods: Vec<String> = (0..10).map(|i| format!("KLawC.Checks.T{i:02}")).collect();
+        let batches = partition_lake_batches(&mods, 4);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 4);
+        assert_eq!(batches[1].len(), 4);
+        assert_eq!(batches[2], vec!["KLawC.Checks.T08", "KLawC.Checks.T09"]);
+        assert!(partition_lake_batches(&[], 4).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_lake_batched_skips_when_manifest_cache_hits() {
+        use std::os::unix::fs::PermissionsExt;
+        static LAKE_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _g = LAKE_ENV_LOCK.lock().unwrap();
+        let root = mk_temp_dir("lake_cache_hit");
+        let lean_dir = root.join("lean");
+        fs::create_dir_all(lean_dir.join("KLawC/Checks")).unwrap();
+        fs::write(lean_dir.join("KLawC/Checks/T00.lean"), "theorem t0 : True := trivial\n").unwrap();
+        let olean_p = lean_dir.join(".lake/build/lib/lean/KLawC/Checks/T00.olean");
+        fs::create_dir_all(olean_p.parent().unwrap()).unwrap();
+        fs::write(&olean_p, b"olean-ok").unwrap();
+
+        let hash = compute_lean_manifest_hash(&lean_dir).unwrap();
+        fs::write(lean_dir.join(".lake/klaw_lake_manifest.sha256"), format!("{hash}\n")).unwrap();
+        fs::write(lean_dir.join(".lake/klaw_lake_ok.log"), b"Build completed successfully (cached)\n").unwrap();
+
+        let marker = root.join("lake_invoked");
+        let fake_lake = root.join("fake_lake.sh");
+        fs::write(
+            &fake_lake,
+            format!("#!/usr/bin/env bash\ntouch \"{}\"\nexit 42\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_lake).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_lake, perms).unwrap();
+
+        let prev_lake = std::env::var_os("LAKE");
+        std::env::set_var("LAKE", &fake_lake);
+        let rc = run_lake_batched(&lean_dir, 4, 2, false);
+        assert_eq!(rc, 0, "cache hit must skip fake_lake");
+        assert!(!marker.exists(), "fake_lake should not be called on cache hit");
+        assert_eq!(
+            fs::read_to_string(root.join("lake.log")).unwrap(),
+            "Build completed successfully (cached)\n"
+        );
+
+        // Mutating .lean invalidates cache and triggers fake_lake (rc=42)
+        fs::write(lean_dir.join("KLawC/Checks/T00.lean"), "theorem t0 : 2 = 2 := rfl\n").unwrap();
+        let rc_miss = run_lake_batched(&lean_dir, 4, 2, false);
+        assert_eq!(rc_miss, 42);
+        assert!(marker.exists(), "fake_lake must be called on cache miss");
+
+        if let Some(v) = prev_lake {
+            std::env::set_var("LAKE", v);
+        } else {
+            std::env::remove_var("LAKE");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_stale_lake_modules_transitive_diamond() {
+        let lean_dir = mk_temp_dir("lake_dag_diamond");
+        fs::create_dir_all(lean_dir.join("KLawC/Gen")).unwrap();
+        let mods = vec![
+            "KLawC.Gen.A".to_string(),
+            "KLawC.Gen.B".to_string(),
+            "KLawC.Gen.C".to_string(),
+            "KLawC.Gen.D".to_string(),
+            "KLawC.Gen.E".to_string(),
+        ];
+
+        // Write .lean files: B->A, C->A, D->B & C, E independent
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "def a := 1\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/B.lean"), "import KLawC.Gen.A\ndef b := a\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/C.lean"), "import KLawC.Gen.A\ndef c := a\n").unwrap();
+        fs::write(
+            lean_dir.join("KLawC/Gen/D.lean"),
+            "import KLawC.Gen.B\nimport KLawC.Gen.C\ndef d := b + c\n",
+        )
+        .unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/E.lean"), "def e := 2\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for m in &mods {
+            let ol = mod_olean_path(&lean_dir, m);
+            fs::create_dir_all(ol.parent().unwrap()).unwrap();
+            fs::write(&ol, b"olean").unwrap();
+        }
+        // All fresh initially
+        assert!(filter_stale_lake_modules(&lean_dir, &mods, None).is_empty());
+
+        // Touch A.lean -> A, B, C, D become stale; E stays fresh
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "def a := 99\n").unwrap();
+
+        let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
+        assert_eq!(
+            stale,
+            vec!["KLawC.Gen.A", "KLawC.Gen.B", "KLawC.Gen.C", "KLawC.Gen.D"]
+        );
+        let _ = fs::remove_dir_all(&lean_dir);
+    }
+
+    #[test]
+    fn filter_stale_lake_modules_cyclic_imports_terminates() {
+        let lean_dir = mk_temp_dir("lake_dag_cycle");
+        fs::create_dir_all(lean_dir.join("KLawC/Gen")).unwrap();
+        let mods = vec![
+            "KLawC.Gen.A".to_string(),
+            "KLawC.Gen.B".to_string(),
+            "KLawC.Gen.C".to_string(),
+        ];
+
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "import KLawC.Gen.B\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/B.lean"), "import KLawC.Gen.A\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/C.lean"), "import KLawC.Gen.B\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for m in &mods {
+            let ol = mod_olean_path(&lean_dir, m);
+            fs::create_dir_all(ol.parent().unwrap()).unwrap();
+            fs::write(&ol, b"olean").unwrap();
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "import KLawC.Gen.B\ndef a := 2\n").unwrap();
+
+        let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
+        assert_eq!(stale, vec!["KLawC.Gen.A", "KLawC.Gen.B", "KLawC.Gen.C"]);
+        let _ = fs::remove_dir_all(&lean_dir);
+    }
+
+    #[test]
+    fn filter_stale_lake_modules_newer_imported_olean_invalidates_downstream() {
+        let lean_dir = mk_temp_dir("lake_dag_olean");
+        fs::create_dir_all(lean_dir.join("KLawC/Gen")).unwrap();
+        let mods = vec![
+            "KLawC.Gen.A".to_string(),
+            "KLawC.Gen.B".to_string(),
+            "KLawC.Gen.C".to_string(),
+        ];
+
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "def a := 1\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/B.lean"), "import KLawC.Gen.A\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/C.lean"), "import KLawC.Gen.B\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for m in &mods {
+            let ol = mod_olean_path(&lean_dir, m);
+            fs::create_dir_all(ol.parent().unwrap()).unwrap();
+            fs::write(&ol, b"olean").unwrap();
+        }
+
+        // A.olean rebuilt newer than B.olean, while A.olean > A.lean (so A itself is fresh)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(mod_olean_path(&lean_dir, "KLawC.Gen.A"), b"olean-new").unwrap();
+
+        let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
+        assert_eq!(stale, vec!["KLawC.Gen.B", "KLawC.Gen.C"]);
+        let _ = fs::remove_dir_all(&lean_dir);
     }
 
     #[test]
@@ -8137,6 +9356,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -8181,6 +9401,7 @@ mod tests {
             deps: vec![],
             heavy: true,
             lake: false,
+            uses_gpu: false,
             run: Box::new(move |_| {
                 {
                     let mut g = a_t1.lock().unwrap();
@@ -8201,6 +9422,7 @@ mod tests {
             deps: vec![],
             heavy: true,
             lake: false,
+            uses_gpu: false,
             run: Box::new(move |_| {
                 let _ = rx_started.recv_timeout(std::time::Duration::from_secs(2));
                 {
@@ -8239,6 +9461,7 @@ mod tests {
                 deps: vec![],
                 heavy,
                 lake,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -8279,6 +9502,7 @@ mod tests {
                     deps: vec![],
                     heavy,
                     lake,
+                    uses_gpu: false,
                     run: Box::new(move |_| {
                         {
                             let mut g = a.lock().unwrap();
@@ -8539,7 +9763,8 @@ mod tests {
     #[test]
     fn issue_768_dag_panic_dup_cycle() {
         let mk = |name: &str, deps: Vec<String>, run: Box<dyn Fn(i64) -> i32 + Send + Sync>| DagTask {
-            name: name.into(), deps, heavy: false, lake: false, run,
+            name: name.into(), deps, heavy: false, lake: false, uses_gpu: false,
+            run: Box::new(move |j| run(j)),
         };
         let (_s, rc) = run_dag(vec![mk("boom", vec![], Box::new(|_| panic!("x")))], 2, 2, |_| {});
         assert_eq!(rc, 1, "패닉이 정지가 아니라 실패로 전파");
@@ -8567,6 +9792,7 @@ mod tests {
                 deps: vec![],
                 heavy,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();

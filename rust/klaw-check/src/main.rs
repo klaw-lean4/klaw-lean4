@@ -1,8 +1,8 @@
 //! klaw-check CLI. 입력·출력은 모두 JSONL(한 줄에 dict 하나, 파이썬 json.dumps(ensure_ascii=False) 형식).
 //!
 //! klaw-check check --laws F [--laws-wrapped] --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F]
-//!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] --faults-out F [--refs-out F] [--ok-out F]
-//!     [--stats-out F] [--jobs N]
+//!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] [--cache-dir DIR] --faults-out F [--refs-out F]
+//!     [--ok-out F] [--stats-out F] [--jobs N]
 //!
 //! 경계 규칙 (#766):
 //! - 출력 경로가 입력 경로와 같거나 출력끼리 같으면 실행하지 않는다(입력 절삭·서로 덮어쓰기 방지).
@@ -13,19 +13,24 @@
 use klaw_check::py::{dumps, Code};
 use klaw_check::serde_json::{self, Map, Value};
 use klaw_check::{
-    compact_law, detc_file, dup_key, glob_xml, jun_nodes, parse_basis_date, parse_date_arg, Checker,
-    LawIn, Wrapped,
+    compact_law, detc_bytes_tracked, detc_file, dup_key, glob_xml, jun_nodes, parse_basis_date,
+    parse_date_arg, CachedLaw, Checker, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
 };
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
 type Obj = Map<String, Value>;
 type R<T> = Result<T, String>;
+const CHECK_SRC_HASH: &str = env!("KLAW_CHECK_SRC_HASH");
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// --jobs 상한. 이보다 크면 스레드 풀을 만들다 실패하거나 사실상 멈춘다 (#766).
 const MAX_JOBS: usize = 1024;
@@ -69,10 +74,11 @@ struct Args {
     refs_out: Option<PathBuf>,
     ok_out: Option<PathBuf>,
     stats_out: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     jobs: usize,
 }
 
-const USAGE: &str = "사용법: klaw-check check --laws F --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F] [--date D] [--detc DIRS --snapshot D] --faults-out F [--refs-out F] [--ok-out F] [--stats-out F] [--jobs N]";
+const USAGE: &str = "사용법: klaw-check check --laws F --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F] [--date D] [--detc DIRS --snapshot D] [--cache-dir DIR] --faults-out F [--refs-out F] [--ok-out F] [--stats-out F] [--jobs N]";
 
 fn read_opt(
     it: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
@@ -129,6 +135,7 @@ fn parse_args() -> R<Args> {
     let mut refs_out: Option<PathBuf> = None;
     let mut ok_out: Option<PathBuf> = None;
     let mut stats_out: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut jobs = 0usize;
     let mut jobs_seen = false;
     let mut seen: HashSet<&'static str> = HashSet::new();
@@ -209,6 +216,10 @@ fn parse_args() -> R<Args> {
                 once("--stats-out", &mut seen)?;
                 stats_out = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
             }
+            "--cache-dir" => {
+                once("--cache-dir", &mut seen)?;
+                cache_dir = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
             "--jobs" => {
                 once("--jobs", &mut seen)?;
                 let v = read_opt(&mut it, &k, inline)?;
@@ -257,6 +268,11 @@ fn parse_args() -> R<Args> {
     if jobs_seen && (jobs == 0 || jobs > MAX_JOBS) {
         return Err(format!("--jobs 는 1 이상 {MAX_JOBS} 이하: {jobs}"));
     }
+    if cache_dir.is_none() {
+        cache_dir = std::env::var_os("KLAW_CHECK_CACHE_DIR")
+            .filter(|s| !s.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from);
+    }
     Ok(Args {
         laws,
         laws_wrapped,
@@ -272,6 +288,7 @@ fn parse_args() -> R<Args> {
         refs_out,
         ok_out,
         stats_out,
+        cache_dir,
         jobs,
     })
 }
@@ -557,6 +574,84 @@ impl Interner {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedDetcEntry {
+    witness: DetcWitness,
+    read: bool,
+    /// 읽지 못한 까닭 (#766). 옛 캐시 항목에는 없어 기본값 None.
+    #[serde(default)]
+    skip: Option<String>,
+    faults: Vec<Obj>,
+}
+
+fn hex_sha256(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+        h.update([0xff]);
+    }
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(cache_root) else { return };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("check_v_") {
+            continue;
+        }
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((mtime, name, ent.path()));
+    }
+    entries.sort_by(|a, b| {
+        let a_cur = a.1 == current_name;
+        let b_cur = b.1 == current_name;
+        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+    });
+    for (_, _, path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
+    if dst.exists() {
+        return;
+    }
+    let Some(parent) = dst.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CheckCacheStats {
+    pub compact_hits: usize,
+    pub compact_misses: usize,
+    pub detc_hits: usize,
+    pub detc_misses: usize,
+}
+
+
 // ------------------------------------------------------------ 경로 겹침
 
 fn canon_input(p: &Path, what: &str) -> R<PathBuf> {
@@ -589,8 +684,19 @@ fn run() -> R<()> {
             .build_global()
             .map_err(|e| format!("--jobs {} 로 스레드 풀을 만들지 못했다: {e}", a.jobs))?;
     }
+    run_check(&a).map(|_| ())
+}
+
+/// 3단계 구조·헌재결정례 검사 실행기.
+/// `a.cache_dir` 지정 시 법령별 `compact_law`(문언 신호·시행일·유효기간·부칙 파싱 포함)와
+/// 헌재결정례(`DetcWitness` 비국소 증인 포함)를 내용주소 캐시에서 복원하고,
+/// 11개 결함 출력 섹션 순서와 `deleg_fault` 시행령 역 1-hop(`received`), `junyong_idx` 순환 검사를
+/// 클린 실행과 **바이트 단위 0-Diff**로 유지한다 (`#388` Part 3 비국소 계약 3).
+/// 출력·입력 겹침과 원자적 확정은 #766 경계 규칙을 그대로 따른다.
+fn run_check(a: &Args) -> R<CheckCacheStats> {
     let date = parse_basis_date(&a.date)?;
     let snapshot = parse_date_arg(&a.snapshot, "--snapshot")?;
+    let mut cstats = CheckCacheStats::default();
 
     // 0. 출력이 입력을 건드리지 않는지 먼저 본다 (#766).
     let mut inputs: Vec<(String, PathBuf)> = Vec::new();
@@ -683,13 +789,41 @@ fn run() -> R<()> {
             }
         }
     }
+    if let Some(cache) = &a.cache_dir {
+        let cache_c = canon_output(cache, "--cache-dir")?;
+        for d in &detc_dirs {
+            if cache_c.starts_with(d) || d.starts_with(&cache_c) {
+                return Err(format!(
+                    "--cache-dir 가 --detc 디렉터리와 겹친다(캐시 정리가 입력 디렉터리를 건드리지 않게 멈춘다): {}",
+                    cache_c.display()
+                ));
+            }
+        }
+        for (ol, op) in &outputs {
+            if op.starts_with(&cache_c) {
+                return Err(format!(
+                    "출력 {ol} 가 --cache-dir 안이다: {}",
+                    op.display()
+                ));
+            }
+        }
+    }
     let want_amend = !detc_dirs.is_empty();
+    let bucket_dir = a.cache_dir.as_deref().and_then(|root| {
+        let vname = format!("check_v_{CHECK_SRC_HASH}");
+        let bdir = root.join(&vname);
+        fs::create_dir_all(bdir.join("compact")).ok()?;
+        fs::create_dir_all(bdir.join("detc")).ok()?;
+        gc_check_cache_versions(root, &vname, 2);
+        Some(bdir)
+    });
 
     // 1. 법령: 검사에 쓰는 뼈대만 남긴다 (본문은 버린다)
     let mut laws = Vec::new();
     let mut detail_err: Option<String> = None;
+    let compact_cache = bucket_dir.as_ref().map(|b| b.join("compact"));
     windows(&a.laws, 256, |buf| {
-        let got: Vec<R<Option<klaw_check::Law>>> = buf
+        let got: Vec<R<(Option<Law>, bool, Option<(PathBuf, Vec<u8>)>)>> = buf
             .par_iter()
             .map(|line| {
                 check_dup_keys(line, "laws")?;
@@ -706,37 +840,69 @@ fn run() -> R<()> {
                             .to_string()
                     })?,
                 };
-                if wrapped {
-                    let err = o.get("err").cloned();
-                    let law = match o.get("law") {
-                        None | Some(Value::Null) => None,
-                        Some(v) => Some(
-                            serde_json::from_value::<LawIn>(v.clone())
-                                .map_err(|e| format!("laws: law 칸: {e}"))?,
-                        ),
-                    };
-                    let w = Wrapped { law, err };
+                // wrapped err·빈 줄 검증은 캐시 히트보다 먼저 한다: 캐시가 #766 오류를 가리지 않는다.
+                let law_obj: &Obj = if wrapped {
+                    let w = Wrapped { law: None, err: o.get("err").cloned() };
                     if let Some(msg) = w.err_message() {
                         return Err(format!("wrapped law error: {msg}"));
                     }
-                    match w.law {
-                        None => Err(
-                            "laws: wrapped 줄에 err 도 law 도 없다(상류가 빈 줄을 만든 것으로 본다)"
-                                .to_string(),
-                        ),
-                        Some(l) => Ok(Some(compact_law(l, &date, want_amend)?)),
+                    match o.get("law") {
+                        None | Some(Value::Null) => {
+                            return Err(
+                                "laws: wrapped 줄에 err 도 law 도 없다(상류가 빈 줄을 만든 것으로 본다)"
+                                    .to_string(),
+                            )
+                        }
+                        Some(Value::Object(lo)) => lo,
+                        Some(v) => {
+                            return Err(format!("laws: law 칸: dict 가 아니다: {v}"))
+                        }
                     }
                 } else {
-                    let l: LawIn = serde_json::from_value(Value::Object(o))
-                        .map_err(|e| format!("laws: {e}"))?;
-                    Ok(Some(compact_law(l, &date, want_amend)?))
+                    &o
+                };
+                let parse_law = |law_obj: &Obj| -> R<LawIn> {
+                    serde_json::from_value::<LawIn>(Value::Object(law_obj.clone())).map_err(|e| {
+                        if wrapped {
+                            format!("laws: law 칸: {e}")
+                        } else {
+                            format!("laws: {e}")
+                        }
+                    })
+                };
+                if let Some(cdir) = compact_cache.as_deref() {
+                    let flags = [wrapped as u8, want_amend as u8];
+                    let key = hex_sha256(&[date.as_bytes(), &flags, line.as_bytes()]);
+                    let cpath = cdir.join(&key[0..2]).join(format!("{key}.json"));
+                    if let Ok(cbytes) = fs::read(&cpath) {
+                        if let Ok(Some(cached)) = serde_json::from_slice::<Option<CachedLaw>>(&cbytes) {
+                            return Ok((Some(Law::from_cached(cached)), true, None));
+                        }
+                    }
+                    let built = compact_law(parse_law(law_obj)?, &date, want_amend)?;
+                    let to_store = serde_json::to_vec(&Some(built.to_cached()))
+                        .ok()
+                        .map(|bytes| (cpath, bytes));
+                    return Ok((Some(built), false, to_store));
                 }
+                Ok((Some(compact_law(parse_law(law_obj)?, &date, want_amend)?), false, None))
             })
             .collect();
         for g in got {
             match g {
-                Ok(Some(l)) => laws.push(l),
-                Ok(None) => {}
+                Ok((opt_l, hit, store_job)) => {
+                    if let Some((dst, bytes)) = store_job {
+                        write_cache_bytes(&dst, &bytes);
+                    }
+                    if hit {
+                        cstats.compact_hits += 1;
+                    } else {
+                        cstats.compact_misses += 1;
+                    }
+                    if let Some(l) = opt_l {
+                        laws.push(l);
+                    }
+                }
                 Err(e) => {
                     if detail_err.is_none() {
                         detail_err = Some(e);
@@ -897,7 +1063,7 @@ fn run() -> R<()> {
         nrefs += buf.len();
         Ok(())
     })?;
-    // 5. 위임 미이행 후보
+    // 5. 위임 미이행 후보 (시행령 -> 상위법 역 1-hop received 반영)
     windows(&a.deleg, 4096, |buf| {
         let is_recv = |s: &str, d: &str, art: &Code| match (ids.get(s), ids.get(d)) {
             (Some(x), Some(y)) => received.contains(&(x, y, art.clone())),
@@ -950,6 +1116,7 @@ fn run() -> R<()> {
     let mut unreadable = 0usize;
     let mut skipped = 0usize;
     let mut skip_samples: Vec<String> = Vec::new();
+    let detc_cache = bucket_dir.as_ref().map(|b| b.join("detc"));
     for d in &detc_dirs {
         let ds = d
             .to_str()
@@ -962,12 +1129,66 @@ fn run() -> R<()> {
             }
         }
         for chunk in g.files.chunks(256) {
-            let got: Vec<R<klaw_check::DetcFileOut>> = chunk
+            let got: Vec<R<(DetcFileOut, bool, Option<(PathBuf, Vec<u8>)>)>> = chunk
                 .par_iter()
-                .map(|f| detc_file(&ck, f, &snapshot))
+                .map(|f| {
+                    if let Some(cdir) = detc_cache.as_deref() {
+                        // FIFO 등을 읽으면 무기한 멈출 수 있다: detc_file 과 같은 가드를 먼저 건다 (#766).
+                        let skip_out = |skip: String| {
+                            Ok((DetcFileOut { seen: false, skip: Some(skip), faults: vec![] }, false, None))
+                        };
+                        match fs::metadata(f) {
+                            Ok(m) if m.is_file() => {}
+                            Ok(_) => return skip_out("일반 파일이 아님".into()),
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                        }
+                        let raw = match fs::read(f) {
+                            Ok(r) => r,
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                        };
+                        let base_nm = Path::new(f)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(f.as_str());
+                        let key = hex_sha256(&[snapshot.as_bytes(), base_nm.as_bytes(), &raw]);
+                        let cpath = cdir.join(&key[0..2]).join(format!("{key}.json"));
+                        if let Ok(cbytes) = fs::read(&cpath) {
+                            if let Ok(entry) = serde_json::from_slice::<CachedDetcEntry>(&cbytes) {
+                                if entry.witness.is_valid(&ck) {
+                                    return Ok((
+                                        DetcFileOut { seen: entry.read, skip: entry.skip, faults: entry.faults },
+                                        true,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        let (out, wit_opt) = detc_bytes_tracked(&ck, f, &raw, &snapshot)?;
+                        let store_job = wit_opt.and_then(|witness| {
+                            serde_json::to_vec(&CachedDetcEntry {
+                                witness,
+                                read: out.seen,
+                                skip: out.skip.clone(),
+                                faults: out.faults.clone(),
+                            })
+                            .ok()
+                            .map(|bytes| (cpath, bytes))
+                        });
+                        return Ok((out, false, store_job));
+                    }
+                    Ok((detc_file(&ck, f, &snapshot)?, false, None))
+                })
                 .collect();
             for (g, f) in got.into_iter().zip(chunk) {
-                let o = g.map_err(|e| format!("{f}: {e}"))?;
+                let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
+                if let Some((dst, bytes)) = store_job {
+                    write_cache_bytes(&dst, &bytes);
+                }
+                if hit {
+                    cstats.detc_hits += 1;
+                } else {
+                    cstats.detc_misses += 1;
+                }
                 if o.seen {
                     seen += 1;
                 } else {
@@ -1014,7 +1235,111 @@ fn run() -> R<()> {
         sinks.push(s);
     }
     commit_all(sinks)?;
-    Ok(())
+    Ok(cstats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_check_cache_preserves_11_section_order_deleg_1hop_and_detc_witness_zero_diff() {
+        let root = std::env::temp_dir().join(format!("klaw_check_incr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let detc_dir = root.join("detc");
+        fs::create_dir_all(&detc_dir).unwrap();
+
+        let detc_xml1 = r#"<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>"#;
+        let detc_xml2 = r#"<결정례><사건번호>2024헌가2</사건번호><종국일자>20250201</종국일자><주문>독립법 제1조는 헌법에 위반된다.</주문></결정례>"#;
+        fs::write(detc_dir.join("d1.xml"), detc_xml1).unwrap();
+        fs::write(detc_dir.join("d2.xml"), detc_xml2).unwrap();
+
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+
+        let law_base = r#"{"id":"000100","name":"기본법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 본문이다.","paras":[]},{"code":2000,"deleted":false,"text":"제2조 대통령령으로 정한다.","paras":[]}],"annexes":[],"addendum":"이 법은 공포한 날부터 시행한다. 제99조의 개정규정은 2025년 1월 1일부터 시행한다.","addendum_date":"20240101"}"#;
+        let law_decree_unrecv = r#"{"id":"000200","name":"기본법 시행령","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let law_indep = r#"{"id":"000300","name":"독립법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 독립 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+
+        fs::write(&laws_p, format!("{law_base}\n{law_decree_unrecv}\n{law_indep}\n")).unwrap();
+        // refs: 0번은 없는 조 인용(fault), 시행령이 기본법 제2조를 아직 인용하지 않음 -> delegationUnreceived 발생
+        fs::write(
+            &refs_p,
+            "{\"src\":\"000200\",\"src_name\":\"기본법 시행령\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":9000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"기본법 제9조\",\"dst\":\"000100\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &deleg_p,
+            "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":2000,\"para\":0,\"to\":\"대통령령\",\"quote\":\"대통령령으로 정한다\"}\n",
+        )
+        .unwrap();
+        fs::write(&jidx_p, "").unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc: vec![detc_dir.clone()],
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(|p| p.to_path_buf()),
+                jobs: 2,
+            };
+            (d, a)
+        };
+
+        let (d_c1, a_c1) = mk_args("clean1", None);
+        run_check(&a_c1).unwrap();
+        let (_, a_w1) = mk_args("warm1", Some(&cache_dir));
+        let st_w1 = run_check(&a_w1).unwrap();
+        assert_eq!((st_w1.compact_hits, st_w1.compact_misses), (0, 3));
+        assert_eq!((st_w1.detc_hits, st_w1.detc_misses), (0, 2));
+
+        let (d_h1, a_h1) = mk_args("hit1", Some(&cache_dir));
+        let st_h1 = run_check(&a_h1).unwrap();
+        assert_eq!((st_h1.compact_hits, st_h1.compact_misses), (3, 0));
+        assert_eq!((st_h1.detc_hits, st_h1.detc_misses), (2, 0));
+        for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+            assert_eq!(fs::read(d_c1.join(f)).unwrap(), fs::read(d_h1.join(f)).unwrap(), "mismatch on {f}");
+        }
+
+        // 변이: 기본법 제1조에 개정 표지 추가(<개정 2026. 1. 1.>) + 시행령이 기본법 제2조를 인용하도록 refs 갱신
+        // -> 기본법만 compact 재계산(시행령·독립법 2건 compact 히트), d1.xml 은 증인 무효화로 재계산·d2.xml 은 증인 유효로 히트,
+        // -> delegationUnreceived 해소 및 unconstitutionalAmendedAfter 전환까지 클린 실행과 바이트 0-Diff!
+        let law_base_v2 = r#"{"id":"000100","name":"기본법","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 개정 본문이다. <개정 2026. 1. 1.>","paras":[]},{"code":2000,"deleted":false,"text":"제2조 대통령령으로 정한다.","paras":[]}],"annexes":[],"addendum":"이 법은 공포한 날부터 시행한다. 제99조의 개정규정은 2025년 1월 1일부터 시행한다.","addendum_date":"20240101"}"#;
+        fs::write(&laws_p, format!("{law_base_v2}\n{law_decree_unrecv}\n{law_indep}\n")).unwrap();
+        fs::write(
+            &refs_p,
+            "{\"src\":\"000200\",\"src_name\":\"기본법 시행령\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":2000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"법 제2조\",\"dst\":\"000100\"}\n",
+        )
+        .unwrap();
+
+        let (d_c2, a_c2) = mk_args("clean2", None);
+        run_check(&a_c2).unwrap();
+        let (d_i2, a_i2) = mk_args("inc2", Some(&cache_dir));
+        let st_i2 = run_check(&a_i2).unwrap();
+        assert_eq!((st_i2.compact_hits, st_i2.compact_misses), (2, 1));
+        assert_eq!((st_i2.detc_hits, st_i2.detc_misses), (1, 1));
+        for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+            assert_eq!(fs::read(d_c2.join(f)).unwrap(), fs::read(d_i2.join(f)).unwrap(), "0-Diff violated on {f}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 
 fn main() {

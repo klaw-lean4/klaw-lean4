@@ -1,11 +1,11 @@
 //! 원격 빌드 워커 전체 장애 시나리오 시험 (#281: #276, #277, #278, #279, #280).
 
 use klaw_remote::cas::{
-    ContentStore, MAX_ARCHIVE_COMPRESSED_BYTES, ResultBuffer, pack_result_dir, sha256_hex,
-    unpack_result_bytes, unpack_result_bytes_with_limits, verify_archive_bytes,
-    verify_archive_bytes_with_limits,
+    ArchiveCompression, ContentStore, MAX_ARCHIVE_COMPRESSED_BYTES, ResultBuffer, detect_archive_compression,
+    pack_result_dir, pack_result_dir_with_compression, sha256_hex, unpack_result_bytes,
+    unpack_result_bytes_with_limits, verify_archive_bytes, verify_archive_bytes_with_limits,
 };
-use klaw_remote::coordinator::{Coordinator, JobSpec};
+use klaw_remote::coordinator::{Coordinator, JobSpec, WorkerInfo, WorkerSummaryRow};
 use klaw_remote::dispatch::{dispatch_sem_shards, reconcile_late_shard_result};
 use klaw_remote::pinning::{
     InputPin, SYNCING_MARKER, is_syncing, snapshot_manifest, sync_snapshot, toolchain_hash, verify_pin,
@@ -519,6 +519,909 @@ fn test_433_archive_size_and_entry_limits() {
     assert!(fake_len_err.unwrap_err().contains("exceeds compressed archive limit"));
 }
 
+#[test]
+fn test_528_phase5c_deterministic_archive_invariants_and_format_guards() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    use std::time::{Duration, SystemTime};
+
+    let td = TempDir::new("528_5c");
+    let dir_a = td.path().join("a");
+    let dir_b = td.path().join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let files: Vec<(&str, &[u8])> = vec![
+        ("b/second.json", b"{\"second\":true}\n"),
+        ("a/first.json", b"{\"first\":true}\n"),
+        ("z/last.bin", b"\x00\x01\x02binary\n"),
+        ("m/mid/nested.json", b"{\"nested\":1}\n"),
+    ];
+
+    // dir_a: 역순 생성 + 서로 다른 mtime + 0600 권한
+    for (i, (rel, body)) in files.iter().enumerate().rev() {
+        let p = dir_a.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + i as u64 * 37)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    // dir_b: 정순 생성 + 다른 mtime + 0640 권한
+    for (i, (rel, body)) in files.iter().enumerate() {
+        let p = dir_b.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(9_000 + i as u64 * 7)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            // 실행 비트는 아카이브에 남으므로(#711-5) 여기서는 읽기·쓰기 비트만 다르게 둔다.
+            perms.set_mode(0o640);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+
+    let (data_a, sha_a) = pack_result_dir(&dir_a).unwrap();
+    let (data_b, sha_b) = pack_result_dir(&dir_b).unwrap();
+    assert_eq!(data_a, data_b, "파일 생성 순서·mtime·읽기/쓰기 권한이 달라도 아카이브 바이트가 같아야 한다");
+    assert_eq!(sha_a, sha_b);
+    let (data_a2, sha_a2) = pack_result_dir(&dir_a).unwrap();
+    assert_eq!(data_a, data_a2);
+    assert_eq!(sha_a, sha_a2);
+
+    // tar 헤더 불변식: 경로 정렬 · 고정 mtime/uid/gid/mode · regular 엔트리
+    let mut names = Vec::new();
+    let mut gz = GzDecoder::new(&data_a[..]);
+    let mut tar_bytes = Vec::new();
+    gz.read_to_end(&mut tar_bytes).unwrap();
+    let mut ar = tar::Archive::new(&tar_bytes[..]);
+    for entry in ar.entries().unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path().unwrap().into_owned();
+        names.push(path.to_string_lossy().replace('\\', "/"));
+        let hdr = entry.header();
+        assert_eq!(hdr.mtime().unwrap(), 0);
+        assert_eq!(hdr.uid().unwrap(), 0);
+        assert_eq!(hdr.gid().unwrap(), 0);
+        assert_eq!(hdr.mode().unwrap(), 0o644);
+        assert_eq!(hdr.entry_type(), tar::EntryType::Regular);
+    }
+    let mut expected: Vec<String> = files.iter().map(|(rel, _)| rel.to_string()).collect();
+    expected.sort();
+    assert_eq!(names, expected, "아카이브 엔트리는 상대 경로 사전순 정렬이어야 한다");
+
+    // 매직 바이트 판별: gzip vs zstd(.tar.zst) vs 알 수 없음
+    assert_eq!(detect_archive_compression(&data_a), ArchiveCompression::Gzip);
+    let zstd_magic = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(detect_archive_compression(&zstd_magic), ArchiveCompression::Zstd);
+    assert_eq!(detect_archive_compression(&[]), ArchiveCompression::Unknown);
+    assert_eq!(detect_archive_compression(b"\x1f"), ArchiveCompression::Unknown);
+    assert_eq!(detect_archive_compression(b"not-gzip"), ArchiveCompression::Unknown);
+
+    // zstd 매직은 이중 읽기 전환 전까지 명시적으로 거부 (패닉 없음)
+    let zstd_sha = sha256_hex(&zstd_magic);
+    let (ok_z, reason_z) = verify_archive_bytes(&zstd_magic, &zstd_sha);
+    assert!(!ok_z);
+    assert!(reason_z.contains("zstd") && reason_z.contains("지원하지 않"), "{reason_z}");
+    let err_z = unpack_result_bytes(&zstd_magic, &td.path().join("zstd_out")).unwrap_err();
+    assert!(err_z.contains("zstd"), "{err_z}");
+
+    // 손상·절단 gzip 입력: 대표 절단 지점마다 패닉 없이 false/Err
+    let cuts = [0usize, 1, 2, 4, 8, data_a.len() / 2, data_a.len() - 1];
+    for cut in cuts {
+        let part = &data_a[..cut];
+        let part_sha = sha256_hex(part);
+        let (ok, _reason) = verify_archive_bytes(part, &part_sha);
+        assert!(!ok, "truncated gzip at {cut} must be rejected");
+        let dst = td.path().join(format!("trunc_out_{cut}"));
+        assert!(unpack_result_bytes(part, &dst).is_err(), "truncated unpack at {cut}");
+    }
+    // 정상 아카이브 1바이트 변조 + 변조본 sha로도 거부
+    let mut flipped = data_a.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    let flipped_sha = sha256_hex(&flipped);
+    let (ok_f, _) = verify_archive_bytes(&flipped, &flipped_sha);
+    assert!(!ok_f);
+
+    // Phase 5C 천장 측정용 레벨 파라미터 경로: fast는 기본 경로와 동일, best도 결정적
+    let (fast_data, fast_sha) =
+        pack_result_dir_with_compression(&dir_a, flate2::Compression::fast()).unwrap();
+    let (best_data, best_sha) =
+        pack_result_dir_with_compression(&dir_a, flate2::Compression::best()).unwrap();
+    assert_eq!(fast_data, data_a);
+    assert_eq!(fast_sha, sha_a);
+    assert!(best_data.len() <= fast_data.len());
+    let (best_data2, best_sha2) =
+        pack_result_dir_with_compression(&dir_a, flate2::Compression::best()).unwrap();
+    assert_eq!(best_data, best_data2);
+    assert_eq!(best_sha, best_sha2);
+}
+
+#[test]
+fn test_456_gpu_e_offload_busy_vram_gate_1pct_audit_and_deadline_fallback() {
+    use klaw_remote::dispatch::{GpuBatchTask, dispatch_gpu_batches};
+    use klaw_remote::gpu_batch::{
+        DEFAULT_AUDIT_SAMPLE_BPS, GpuBatchKind, GpuWorkerTelemetry, pack_gpu_batch_archive,
+        select_audit_indices, unpack_gpu_batch_archive,
+    };
+
+    let td = TempDir::new("456_gpu_e");
+    let pin = InputPin::new("", "commit_gpu_e", "snap_gpu_e", "tc_gpu_e");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+
+    // 미지원 batch_kind 등록 거부
+    let bad_kind = coord.enqueue_job(
+        "j_bad",
+        "b_bad",
+        pin.clone(),
+        JobSpec {
+            req_gpu: true,
+            batch_kind: Some("unknown_gpu_batch".into()),
+            ..Default::default()
+        },
+        Some(1000.0),
+    );
+    assert!(bad_kind.is_err());
+
+    // 3종 GPU 배치 등록: earley(정상), cyk(원격 변조 주입 -> 감사 차단·로컬 재계산), norm_sat(네트워크 지연 -> 마감 폴백)
+    for (jid, bid, kind, vram_mb) in [
+        ("j_earley", "b_earley", GpuBatchKind::GpuEarleyBatch, 1536u64),
+        ("j_cyk", "b_cyk", GpuBatchKind::GpuCykBatch, 1024u64),
+        ("j_sat", "b_sat", GpuBatchKind::GpuNormSatBatch, 2048u64),
+    ] {
+        coord
+            .enqueue_job(
+                jid,
+                bid,
+                pin.clone(),
+                JobSpec {
+                    req_cpu: 2.0,
+                    req_mem_mb: 2048,
+                    req_gpu: true,
+                    req_vram_mb: vram_mb,
+                    batch_kind: Some(kind.as_str().into()),
+                    ..Default::default()
+                },
+                Some(1000.0),
+            )
+            .unwrap();
+    }
+
+    // 1) 공용 GPU 바쁜 슬롯(gpu_busy == true)일 때 임대 거부(양보) 확인
+    let r_busy = coord
+        .request_lease_with_gpu(
+            "worker-rtx",
+            &pin,
+            8.0,
+            16384,
+            GpuWorkerTelemetry::busy_gpu(8192),
+            0,
+            Some(1001.0),
+        )
+        .unwrap();
+    assert!(!r_busy.ok);
+    assert!(r_busy.rejections.iter().all(|r| r.reason == "gpu_busy"));
+
+    // 2) GPU 가 유휴여도 가용 VRAM(512MB) < 요구 VRAM(1024~2048MB) 이면 임대 거부 확인
+    let r_low_vram = coord
+        .request_lease_with_gpu(
+            "worker-6g",
+            &pin,
+            8.0,
+            16384,
+            GpuWorkerTelemetry::idle_gpu(512),
+            0,
+            Some(1002.0),
+        )
+        .unwrap();
+    assert!(!r_low_vram.ok);
+    assert!(r_low_vram.rejections.iter().all(|r| r.reason == "insufficient_vram"));
+
+    let snap_d = td.path().join("snap");
+    fs::create_dir_all(&snap_d).unwrap();
+    let gpu_worker = RemoteWorker::new(
+        "worker-16g",
+        8.0,
+        16384,
+        true,
+        &snap_d,
+        td.path().join("wbuf"),
+        pin.clone(),
+        AdmissionPolicy {
+            min_vram_mb: 1024,
+            yield_when_gpu_busy: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 워커 에이전트 자체 AdmissionPolicy 도 busy GPU 에서 선점 없이 gpu_yielded 반환
+    let yielded = gpu_worker
+        .step_gpu_batch(
+            Some(&coord),
+            GpuWorkerTelemetry::busy_gpu(12288),
+            |_, _| unreachable!(),
+            12,
+            15.0,
+            Some(50.0),
+            Some(1003.0),
+            true,
+        )
+        .unwrap();
+    assert_eq!(yielded.status, "gpu_yielded");
+
+    // 결정적 참조 페이로드 생성기: 항목 i(0..200) 마다 4바이트 리틀 엔디안 (tag ^ i*31)
+    let make_expected_payload = |kind: GpuBatchKind, count: usize| -> Vec<u8> {
+        let tag: u32 = match kind {
+            GpuBatchKind::GpuEarleyBatch => 0xEA11_0000,
+            GpuBatchKind::GpuCykBatch => 0xC1C0_0000,
+            GpuBatchKind::GpuNormSatBatch => 0x5A70_0000,
+        };
+        let mut out = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let v = tag ^ ((i as u32).wrapping_mul(31));
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // 3) 유휴 16GB GPU 워커가 j_cyk 와 j_earley 2건을 처리 (j_cyk 는 의도적으로 모든 항목 비트를 뒤집어 변조 제출, j_sat 은 미처리 지연 상태로 남김)
+    for step_t in [1005.0, 1006.0] {
+        let out = gpu_worker
+            .step_gpu_batch(
+                Some(&coord),
+                GpuWorkerTelemetry::idle_gpu(12288),
+                |job, kind| {
+                    let mut bytes = make_expected_payload(kind, 200);
+                    if job.shard_id == "b_cyk" {
+                        // 원격 계산 오류/변조 주입: 1% 표본 감사가 어떤 인덱스를 뽑더라도 100% 적발됨
+                        for b in &mut bytes {
+                            *b ^= 0xFF;
+                        }
+                    }
+                    Ok((200, bytes))
+                },
+                12,
+                15.0,
+                Some(50.0),
+                Some(step_t),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out.status, "submitted");
+    }
+
+    // 1% 표본 인덱스 개수 확인: 200개 중 정확히 2개(1%), 50개 중 최소 1개
+    assert_eq!(select_audit_indices(200, DEFAULT_AUDIT_SAMPLE_BPS, 42).len(), 2);
+    assert_eq!(select_audit_indices(50, DEFAULT_AUDIT_SAMPLE_BPS, 42).len(), 1);
+
+    // 아카이브 내부 페이로드 변조 시 unpack_gpu_batch_archive 가 차단하는지 별도 확인
+    let (valid_ar, _valid_sha) =
+        pack_gpu_batch_archive(GpuBatchKind::GpuEarleyBatch, 2, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert!(unpack_gpu_batch_archive(&valid_ar, &"0".repeat(64)).is_err());
+
+    // 4) 호스트 디스패처: 정상 수용(b_earley) + 1% 감사 적발 및 로컬 재계산(b_cyk) + 마감 초과 로컬 폴백(b_sat)
+    let tasks = vec![
+        GpuBatchTask {
+            batch_id: "b_earley".into(),
+            kind: GpuBatchKind::GpuEarleyBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_cyk".into(),
+            kind: GpuBatchKind::GpuCykBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_sat".into(),
+            kind: GpuBatchKind::GpuNormSatBatch,
+            item_count: 200,
+        },
+    ];
+    let job_by_batch: HashMap<&str, &str> = HashMap::from([
+        ("b_earley", "j_earley"),
+        ("b_cyk", "j_cyk"),
+        ("b_sat", "j_sat"),
+    ]);
+
+    let now_cell = std::cell::Cell::new(1010.0_f64);
+    let dispatched = dispatch_gpu_batches(
+        &tasks,
+        DEFAULT_AUDIT_SAMPLE_BPS,
+        Some(0x2026_1215_0456u64),
+        |task| make_expected_payload(task.kind, task.item_count),
+        Some(|bid: &str| {
+            let jid = *job_by_batch.get(bid)?;
+            let job = coord.get_job(jid).ok().flatten()?;
+            if job.state != "done" {
+                return None;
+            }
+            let sha = job.result_sha?;
+            let bytes = coord.store.read_blob(&sha).ok()?;
+            Some((bytes, sha))
+        }),
+        |task, payload, idx| {
+            let expected = make_expected_payload(task.kind, task.item_count);
+            let s = idx * 4;
+            payload.get(s..s + 4) == expected.get(s..s + 4)
+        },
+        |bid, _reason| {
+            if let Some(&jid) = job_by_batch.get(bid) {
+                let _ = coord.mark_determinism_failed(jid, Some(1011.0));
+            }
+        },
+        1.0,
+        2.0,
+        0.5,
+        || now_cell.get(),
+        |dt| now_cell.set(now_cell.get() + dt),
+    );
+
+    // b_earley: 원격 GPU 결과 수용 + 1% 표본(200건 중 2건) 감사 통과
+    assert_eq!(dispatched["b_earley"].source, "remote_gpu");
+    assert_eq!(dispatched["b_earley"].audited_items, 2);
+    assert_eq!(
+        dispatched["b_earley"].payload,
+        make_expected_payload(GpuBatchKind::GpuEarleyBatch, 200)
+    );
+
+    // b_cyk: 1% 표본 감사에서 변조 적발 -> 코디네이터 작업 상태가 determinism_failed 로 격리되고 로컬 재계산으로 정상 복원
+    assert_eq!(dispatched["b_cyk"].source, "local_audit_fallback");
+    assert!(
+        dispatched["b_cyk"]
+            .audit_failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("sample_determinism_mismatch")
+    );
+    assert_eq!(
+        dispatched["b_cyk"].payload,
+        make_expected_payload(GpuBatchKind::GpuCykBatch, 200)
+    );
+    assert_eq!(
+        coord.get_job("j_cyk").unwrap().unwrap().state,
+        "determinism_failed"
+    );
+
+    // b_sat: 마감 초과 시 즉시 로컬 폴백 실행
+    assert_eq!(dispatched["b_sat"].source, "local_deadline_fallback");
+    assert_eq!(
+        dispatched["b_sat"].payload,
+        make_expected_payload(GpuBatchKind::GpuNormSatBatch, 200)
+    );
+
+    // 5) NVIDIA CUDA(nvidia-smi) 및 AMD ROCm(sysfs) 텔레메트리 파서 검증
+    let cuda_idle = GpuWorkerTelemetry::parse_nvidia_smi_csv("4, 5812\n", 15).unwrap();
+    assert!(cuda_idle.gpu && !cuda_idle.gpu_busy && cuda_idle.vram_free_mb == 5812);
+    let cuda_busy = GpuWorkerTelemetry::parse_nvidia_smi_csv("42, 5812\n", 15).unwrap();
+    assert!(cuda_busy.gpu && cuda_busy.gpu_busy);
+
+    let rocm_idle = GpuWorkerTelemetry::from_rocm_sysfs_values(
+        16 * 1024 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+        3,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_idle.gpu && !rocm_idle.gpu_busy && rocm_idle.vram_free_mb == 14 * 1024);
+    let rocm_busy = GpuWorkerTelemetry::from_rocm_sysfs_values(
+        16 * 1024 * 1024 * 1024,
+        12 * 1024 * 1024 * 1024,
+        85,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_busy.gpu && rocm_busy.gpu_busy && rocm_busy.vram_free_mb == 4 * 1024);
+}
+
+#[test]
+fn test_cross_platform_sys_lock_rng_disk_sync_and_gpu_probe() {
+    use klaw_remote::gpu_batch::{
+        AuditVerdict, DEFAULT_AUDIT_SAMPLE_BPS, GpuWorkerTelemetry, audit_gpu_batch_items,
+    };
+    use klaw_remote::sys::ExclusiveFileLock;
+    use klaw_remote::worker::disk_free_gb;
+
+    let td = TempDir::new("xplat_sys");
+    assert!(disk_free_gb(td.path()) > 0.0);
+    // 존재하지 않는 상대 경로 및 파일 경로에서도 disk_free_gb 가 정상 동작해야 한다.
+    assert!(disk_free_gb(std::path::Path::new("nonexistent_rel_probe_dir/file.bin")) > 0.0);
+    let sample_file = td.path().join("sample.bin");
+    fs::write(&sample_file, b"ok").unwrap();
+    assert!(disk_free_gb(&sample_file) > 0.0);
+
+    let lock_path = td.path().join("coord.lock");
+    let g1 = ExclusiveFileLock::acquire(&lock_path).unwrap();
+    assert!(ExclusiveFileLock::try_acquire_nonblocking(&lock_path).unwrap().is_none());
+    drop(g1);
+    assert!(ExclusiveFileLock::try_acquire_nonblocking(&lock_path).unwrap().is_some());
+
+    let verdict = audit_gpu_batch_items(200, DEFAULT_AUDIT_SAMPLE_BPS, None, |_| true).unwrap();
+    assert!(matches!(verdict, AuditVerdict::Passed { ref checked_indices } if checked_indices.len() == 2));
+
+    let src = td.path().join("src_snap");
+    let dst = td.path().join("dst_snap");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.xml"), "<law>A</law>").unwrap();
+    let (ok_sync, sh, dh) = sync_snapshot(&src, &dst, true);
+    assert!(ok_sync && sh == dh);
+
+    let tel = GpuWorkerTelemetry::probe_local(15);
+    eprintln!("probe_local telemetry: {:?}", tel);
+    // GPU가 있어도 여유 VRAM을 못 읽으면 미상(vram_known=false, 하한 0)으로
+    // 보고돼야 한다. 측정된 0과 미상이 섞이면 안 된다(#741).
+    assert!(!tel.gpu || tel.vram_known || tel.vram_free_mb == 0);
+    assert!(tel.vram_known || tel.vram_free_mb == 0);
+
+    // 6) CUDA / ROCm(rocm-smi, amd-smi) / wgpu-OS / CPU 프로브 파서 단위 테스트
+    let cuda_det = GpuWorkerTelemetry::parse_nvidia_smi_detailed_csv(
+        "NVIDIA GeForce RTX 4090, 21450, 7\n",
+        15,
+    )
+    .unwrap();
+    assert_eq!(cuda_det.gpu_backend, "cuda");
+    assert_eq!(cuda_det.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    assert!(cuda_det.telemetry.gpu && !cuda_det.telemetry.gpu_busy);
+    assert_eq!(cuda_det.telemetry.vram_free_mb, 21450);
+
+    let cuda_det_busy = GpuWorkerTelemetry::parse_nvidia_smi_detailed_csv(
+        "NVIDIA RTX 4060 Laptop GPU, 6100, 68\n",
+        15,
+    )
+    .unwrap();
+    assert_eq!(cuda_det_busy.gpu_backend, "cuda");
+    assert!(cuda_det_busy.telemetry.gpu_busy);
+
+    let rocm_json = r#"{
+        "card0": {
+            "Card Series": "AMD Radeon RX 7900 XTX",
+            "VRAM Total Memory (B)": "25753026560",
+            "VRAM Total Used Memory (B)": "2147483648",
+            "GPU use (%)": "4"
+        }
+    }"#;
+    let rocm_det = GpuWorkerTelemetry::parse_rocm_smi_json(rocm_json, 15).unwrap();
+    assert_eq!(rocm_det.gpu_backend, "rocm");
+    assert_eq!(rocm_det.gpu_name.as_deref(), Some("AMD Radeon RX 7900 XTX"));
+    assert!(rocm_det.telemetry.gpu && !rocm_det.telemetry.gpu_busy);
+    assert_eq!(rocm_det.telemetry.vram_free_mb, 22512);
+
+    let amd_smi_json = r#"[{
+        "gpu": 0,
+        "asic": { "market_name": "AMD Radeon RX 9070 XT" },
+        "usage": { "gfx_activity": { "value": 45, "unit": "%" } },
+        "mem_usage": { "free_vram": { "value": 15200, "unit": "MB" } }
+    }]"#;
+    let amd_det = GpuWorkerTelemetry::parse_amd_smi_json(amd_smi_json, 15).unwrap();
+    assert_eq!(amd_det.gpu_backend, "rocm");
+    assert_eq!(amd_det.gpu_name.as_deref(), Some("AMD Radeon RX 9070 XT"));
+    assert!(amd_det.telemetry.gpu && amd_det.telemetry.gpu_busy);
+    assert_eq!(amd_det.telemetry.vram_free_mb, 15200);
+
+    let win_vc = "\
+SudoMaker Virtual Display Adapter|0
+AMD Radeon(TM) Graphics|536870912
+AMD Radeon RX 9070 XT|4293918720
+";
+    let (win_name, win_mb) =
+        klaw_remote::sys::parse_windows_video_controller_lines(win_vc).unwrap();
+    assert_eq!(win_name, "AMD Radeon RX 9070 XT");
+    assert!(win_mb.expect("adapter RAM known") >= 4095);
+    // RAM을 읽지 못한 어댑터만 있으면 미상(None)이다. 측정된 0이 아니다.
+    let (_, unknown_mb) = klaw_remote::sys::parse_windows_video_controller_lines(
+        "AMD Radeon RX 9070 XT|0\n",
+    )
+    .unwrap();
+    assert_eq!(unknown_mb, None);
+
+    let lspci_out = "\
+00:02.0 Host bridge: Advanced Micro Devices, Inc. [AMD] Device 14d8
+00:08.0 VGA compatible controller: Microsoft Corporation Hyper-V virtual VGA
+03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT] (rev c0)
+";
+    assert_eq!(
+        klaw_remote::sys::parse_lspci_gpu_name(lspci_out).as_deref(),
+        Some("Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT]")
+    );
+    assert!(klaw_remote::sys::parse_lspci_gpu_name(
+        "00:08.0 VGA compatible controller: Microsoft Corporation Hyper-V virtual VGA\n"
+    )
+    .is_none());
+
+    let (tot_j, idle_j) =
+        klaw_remote::sys::parse_proc_stat_cpu_line("cpu  1000 50 300 8000 100 0 20 0 0 0").unwrap();
+    assert_eq!(tot_j, 9470);
+    assert_eq!(idle_j, 8100);
+
+    // 7) Vulkan (vulkaninfo --summary / JSON) 파싱 및 명시적 백엔드 선택 테스트
+    let vk_summary = r#"
+Devices:
+========
+GPU0:
+	apiVersion         = 1.4.359
+	driverVersion      = 2.0.416
+	vendorID           = 0x1002
+	deviceID           = 0x7550
+	deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName         = AMD Radeon(TM) Graphics
+GPU1:
+	apiVersion         = 1.4.359
+	driverVersion      = 2.0.416
+	vendorID           = 0x1002
+	deviceID           = 0x7550
+	deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+	deviceName         = AMD Radeon RX 9070 XT
+	size               = 17179869184
+GPU2:
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 17.0.6, 256 bits)
+"#;
+    let vk_det = GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_summary).unwrap();
+    assert_eq!(vk_det.gpu_backend, "vulkan");
+    assert_eq!(vk_det.gpu_name.as_deref(), Some("AMD Radeon RX 9070 XT"));
+    assert!(vk_det.telemetry.gpu && !vk_det.telemetry.gpu_busy);
+    // 힙 크기(size)가 있어도 용량일 뿐 여유가 아니므로 미상이다.
+    assert!(!vk_det.telemetry.vram_known);
+    assert_eq!(vk_det.telemetry.vram_free_mb, 0);
+
+    let vk_cpu_only = r#"
+GPU0:
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 17.0.6, 256 bits)
+"#;
+    assert!(GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_cpu_only).is_none());
+
+    let vk_json = r#"{
+        "VkPhysicalDeviceProperties": {
+            "deviceType": "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+            "deviceName": "NVIDIA GeForce RTX 4090"
+        },
+        "VkPhysicalDeviceMemoryProperties": {
+            "memoryHeaps": [
+                { "size": 25757220864, "flags": ["VK_MEMORY_HEAP_DEVICE_LOCAL_BIT"] }
+            ]
+        }
+    }"#;
+    let vk_json_det = GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_json).unwrap();
+    assert_eq!(vk_json_det.gpu_backend, "vulkan");
+    assert_eq!(vk_json_det.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    // 힙 크기는 용량이지 여유가 아니므로 미상(하한 0)으로 보고된다.
+    assert_eq!(vk_json_det.telemetry.vram_free_mb, 0);
+    assert!(!vk_json_det.telemetry.vram_known);
+
+    // #741 회귀: 이름·사용률만 있는 입력은 gpu=true여도 VRAM 미상으로 표시되고,
+    // 측정된 여유 0은 vram_known=true로 구분된다.
+    let rocm_name_only = GpuWorkerTelemetry::parse_rocm_smi_json(
+        r#"{"card0": {"Card Series": "AMD Radeon RX 9070 XT", "GPU use (%)": "4"}}"#,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_name_only.telemetry.gpu);
+    assert!(!rocm_name_only.telemetry.vram_known);
+    assert_eq!(rocm_name_only.telemetry.vram_free_mb, 0);
+
+    let amd_name_only = GpuWorkerTelemetry::parse_amd_smi_json(
+        r#"[{"asic": {"market_name": "AMD Radeon RX 9070 XT"}}]"#,
+        15,
+    )
+    .unwrap();
+    assert!(amd_name_only.telemetry.gpu);
+    assert!(!amd_name_only.telemetry.vram_known);
+
+    let cuda_full = GpuWorkerTelemetry::parse_nvidia_smi_csv("99, 0\n", 15).unwrap();
+    assert!(cuda_full.gpu && cuda_full.gpu_busy);
+    assert!(cuda_full.vram_known);
+    assert_eq!(cuda_full.vram_free_mb, 0);
+
+    // 총량만 있고 사용량이 없으면 여유 미상이다. 총량 전체를 여유로
+    // 보고하면서 측정값으로 표시하면 안 된다.
+    let rocm_total_only = GpuWorkerTelemetry::parse_rocm_smi_json(
+        r#"{"card0": {"Card Series": "AMD Radeon RX 9070 XT", "VRAM Total Memory (B)": "17179869184", "GPU use (%)": "4"}}"#,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_total_only.telemetry.gpu);
+    assert!(!rocm_total_only.telemetry.vram_known);
+    assert_eq!(rocm_total_only.telemetry.vram_free_mb, 0);
+
+    let rocm_total_mb_only = GpuWorkerTelemetry::parse_rocm_smi_json(
+        r#"{"card0": {"Card Series": "AMD Radeon RX 9070 XT", "VRAM Total Memory (MB)": "16384", "GPU use (%)": "4"}}"#,
+        15,
+    )
+    .unwrap();
+    assert!(!rocm_total_mb_only.telemetry.vram_known);
+    assert_eq!(rocm_total_mb_only.telemetry.vram_free_mb, 0);
+
+    let amd_total_only = GpuWorkerTelemetry::parse_amd_smi_json(
+        r#"[{"asic": {"market_name": "AMD Radeon RX 9070 XT"}, "mem_usage": {"total_vram": {"value": 16384, "unit": "MB"}}}]"#,
+        15,
+    )
+    .unwrap();
+    assert!(amd_total_only.telemetry.gpu);
+    assert!(!amd_total_only.telemetry.vram_known);
+    assert_eq!(amd_total_only.telemetry.vram_free_mb, 0);
+
+    // 옛 JSON(vram_known 키 없음): 0은 미상, 양수는 옛 프로브가 측정한
+    // 값이라 측정값으로 인정한다(롤링 업그레이드 거부 방지).
+    let legacy: GpuWorkerTelemetry =
+        serde_json::from_str(r#"{"gpu":true,"gpu_busy":false,"vram_free_mb":0}"#).unwrap();
+    assert!(legacy.gpu);
+    assert!(!legacy.vram_known);
+    assert_eq!(legacy.vram_free_mb, 0);
+
+    let legacy_positive: GpuWorkerTelemetry =
+        serde_json::from_str(r#"{"gpu":true,"gpu_busy":false,"vram_free_mb":8192}"#).unwrap();
+    assert!(legacy_positive.vram_known);
+    assert_eq!(legacy_positive.vram_free_mb, 8192);
+
+    // 명시된 vram_known=false에 양수가 실려 있어도 "미상이면 하한 0"
+    // 불변식으로 정규화된다.
+    let explicit_unknown: GpuWorkerTelemetry = serde_json::from_str(
+        r#"{"gpu":true,"gpu_busy":false,"vram_free_mb":8192,"vram_known":false}"#,
+    )
+    .unwrap();
+    assert!(!explicit_unknown.vram_known);
+    assert_eq!(explicit_unknown.vram_free_mb, 0);
+
+    // 코디네이터 상태·요약 행도 같은 정규화를 탄다.
+    let legacy_worker: WorkerInfo = serde_json::from_str(
+        r#"{"alias":"w1","cpu":1.0,"mem_mb":1024,"gpu":true,"vram_free_mb":8192,"pin":null,"idle_reason":"","buffered":0,"last_seen":1.0}"#,
+    )
+    .unwrap();
+    assert!(legacy_worker.vram_known);
+    assert_eq!(legacy_worker.vram_free_mb, 8192);
+    let unknown_worker: WorkerInfo = serde_json::from_str(
+        r#"{"alias":"w1","cpu":1.0,"mem_mb":1024,"gpu":true,"vram_free_mb":8192,"vram_known":false,"pin":null,"idle_reason":"","buffered":0,"last_seen":1.0}"#,
+    )
+    .unwrap();
+    assert!(!unknown_worker.vram_known);
+    assert_eq!(unknown_worker.vram_free_mb, 0);
+    let legacy_row: WorkerSummaryRow = serde_json::from_str(
+        r#"{"alias":"w1","online":true,"last_seen":1.0,"leases":0,"buffered":0,"idle_reason":"","gpu":true,"vram_free_mb":8192}"#,
+    )
+    .unwrap();
+    assert!(legacy_row.vram_known);
+    assert_eq!(legacy_row.vram_free_mb, 8192);
+
+    // 명시된 측정값 0은 그대로 구분된다.
+    let explicit_zero: GpuWorkerTelemetry = serde_json::from_str(
+        r#"{"gpu":true,"gpu_busy":true,"vram_free_mb":0,"vram_known":true}"#,
+    )
+    .unwrap();
+    assert!(explicit_zero.vram_known);
+    assert_eq!(explicit_zero.vram_free_mb, 0);
+
+    let cpu_probe = GpuWorkerTelemetry::probe_local_with_backend(15, Some("cpu"));
+    assert_eq!(cpu_probe.gpu_backend, "cpu");
+    assert!(!cpu_probe.telemetry.gpu);
+    assert_eq!(cpu_probe.telemetry.vram_free_mb, 0);
+    assert!(!cpu_probe.telemetry.vram_known);
+
+    for backend in ["auto", "cuda", "rocm", "vulkan", "wgpu"] {
+        let p = GpuWorkerTelemetry::probe_local_with_backend(15, Some(backend));
+        if p.telemetry.gpu && backend != "auto" {
+            assert_eq!(p.gpu_backend, backend);
+        } else if !p.telemetry.gpu {
+            assert_eq!(p.gpu_backend, "cpu");
+        }
+        // 어느 백엔드든 미상이면 하한 0으로만 보고된다.
+        assert!(p.telemetry.vram_known || p.telemetry.vram_free_mb == 0);
+    }
+}
+
+#[test]
+fn test_phase3_bucket_packing_and_sat_limits() {
+    use klaw_remote::gpu_batch::{
+        GPU_WARP_ALIGN, LengthBucket, pack_length_buckets, pack_norm_sat_batches,
+    };
+
+    // 1) Earley/CYK 길이 버킷 패킹: <=5 및 >63 은 CPU 패스트패스, 6..=16 / 17..=32 / 33..=63 은 버킷별 정렬 패킹
+    let lengths = vec![3, 16, 8, 64, 33, 20, 6, 45, 5, 17, 63];
+    let plan = pack_length_buckets(&lengths, 3);
+    assert_eq!(plan.cpu_fast_path_indices, vec![0, 3, 8]);
+    assert_eq!(plan.batches.len(), 3);
+
+    assert_eq!(plan.batches[0].bucket, LengthBucket::B16);
+    assert_eq!(plan.batches[0].indices, vec![6, 2, 1]); // len 6, 8, 16
+    assert_eq!(plan.batches[0].warp_aligned_slots, GPU_WARP_ALIGN);
+
+    assert_eq!(plan.batches[1].bucket, LengthBucket::B32);
+    assert_eq!(plan.batches[1].indices, vec![9, 5]); // len 17, 20
+
+    assert_eq!(plan.batches[2].bucket, LengthBucket::B63);
+    assert_eq!(plan.batches[2].indices, vec![4, 7, 10]); // len 33, 45, 63
+
+    // 2) 64-원자 SAT 배치 상한 및 절 수 상한 패킹
+    let atoms = vec![16, 64, 65, 32, 8];
+    let clauses = vec![100, 40, 20, 10, 80];
+    let sat_plan = pack_norm_sat_batches(&atoms, &clauses, 4, 100);
+    assert_eq!(sat_plan.cpu_fallback_indices, vec![2]); // 65 atoms > 64
+    assert_eq!(sat_plan.batches.len(), 3);
+    // 절 수 오름차순: idx 3(10), idx 1(40), idx 4(80), idx 0(100)
+    assert_eq!(sat_plan.batches[0].indices, vec![3, 1]);
+    assert_eq!(sat_plan.batches[0].total_clauses, 50);
+    assert_eq!(sat_plan.batches[1].indices, vec![4]);
+    assert_eq!(sat_plan.batches[1].total_clauses, 80);
+    assert_eq!(sat_plan.batches[2].indices, vec![0]);
+    assert_eq!(sat_plan.batches[2].total_clauses, 100);
+
+    let sat_plan2 = pack_norm_sat_batches(&atoms, &clauses, 4, 130);
+    assert_eq!(sat_plan2.batches.len(), 2);
+    assert_eq!(sat_plan2.batches[0].indices, vec![3, 1, 4]); // 10 + 40 + 80 = 130
+    assert_eq!(sat_plan2.batches[0].total_clauses, 130);
+    assert_eq!(sat_plan2.batches[1].indices, vec![0]); // 100
+}
+
+#[test]
+fn test_phase3_vram_gate_hysteresis_and_cooldown() {
+    use klaw_remote::gpu_batch::{IdleVramGate, VramGateConfig};
+
+    let mut gate = IdleVramGate::new(VramGateConfig {
+        min_idle_vram_mb: 1024,
+        vram_hysteresis_mb: 256,   // 해제 기준: >= 1280 MB
+        busy_threshold_pct: 15,
+        busy_hysteresis_pct: 5,    // 해제 기준: < 10%
+        cooldown_sec: 10.0,
+        trip_confirm_samples: 1,
+    });
+
+    // 정상 유휴 상태
+    let d0 = gate.evaluate(true, 3, 4096, 100.0);
+    assert!(d0.allowed && !gate.is_gated());
+
+    // 스파이크 발생 -> 즉시 게이트 + 10초 쿨다운 진입
+    let d1 = gate.evaluate(true, 45, 4096, 105.0);
+    assert!(!d1.allowed && gate.is_gated());
+    assert_eq!(d1.reason, "gpu_busy");
+    assert!((d1.cooldown_remaining_sec - 10.0).abs() < 1e-6);
+
+    // 2초 후 사용률이 2%로 떨어져도 쿨다운 동안은 계속 차단 (플립플롭 방지)
+    let d2 = gate.evaluate(true, 2, 4096, 107.0);
+    assert!(!d2.allowed && gate.is_gated());
+    assert_eq!(d2.reason, "cooldown_active");
+
+    // 쿨다운 만료 후에도 히스테리시스 구간(12% >= 10%)이면 차단 유지
+    let d3 = gate.evaluate(true, 12, 4096, 116.0);
+    assert!(!d3.allowed && gate.is_gated());
+    assert_eq!(d3.reason, "hysteresis_busy");
+
+    // 쿨다운 만료 + 히스테리시스 임계값 미만(< 10%) + VRAM 충분(>= 1280MB) 시 복구
+    let d4 = gate.evaluate(true, 5, 4096, 117.0);
+    assert!(d4.allowed && !gate.is_gated());
+    assert_eq!(d4.reason, "ok");
+
+    // VRAM 부족 스파이크 및 히스테리시스 확인
+    let d5 = gate.evaluate(true, 2, 900, 120.0);
+    assert!(!d5.allowed && d5.reason == "insufficient_vram");
+    // 쿨다운(130.0) 이후 1100MB (< 1280MB) 이면 hysteresis_vram 유지
+    let d6 = gate.evaluate(true, 2, 1100, 131.0);
+    assert!(!d6.allowed && d6.reason == "hysteresis_vram");
+    // 1300MB (>= 1280MB) 시 해제
+    let d7 = gate.evaluate(true, 2, 1300, 132.0);
+    assert!(d7.allowed && !gate.is_gated());
+
+    // trip_confirm_samples = 2 설정 시 단일 일시 스파이크 무시
+    let mut spike_filter = IdleVramGate::new(VramGateConfig {
+        trip_confirm_samples: 2,
+        ..Default::default()
+    });
+    assert!(spike_filter.evaluate(true, 90, 4096, 1.0).allowed);
+    assert!(!spike_filter.is_gated());
+    assert!(spike_filter.evaluate(true, 2, 4096, 2.0).allowed);
+    assert!(!spike_filter.evaluate(true, 90, 4096, 3.0).allowed || !spike_filter.is_gated());
+    // 2회 연속 스파이크 시 게이트 트립
+    assert!(!spike_filter.evaluate(true, 90, 4096, 4.0).allowed);
+    assert!(spike_filter.is_gated());
+}
+
+#[test]
+fn test_phase3_async_audit_pipelining_fail_closed() {
+    use klaw_remote::dispatch::{GpuBatchTask, dispatch_gpu_batches_pipelined};
+    use klaw_remote::gpu_batch::{DEFAULT_AUDIT_SAMPLE_BPS, GpuBatchKind, pack_gpu_batch_archive};
+    use std::sync::{Arc, Mutex};
+
+    let make_expected = |kind: GpuBatchKind, count: usize| -> Vec<u8> {
+        let tag: u32 = match kind {
+            GpuBatchKind::GpuEarleyBatch => 0xEA11_0000,
+            GpuBatchKind::GpuCykBatch => 0xC1C0_0000,
+            GpuBatchKind::GpuNormSatBatch => 0x5A70_0000,
+        };
+        let mut out = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            out.extend_from_slice(&(tag ^ ((i as u32).wrapping_mul(31))).to_le_bytes());
+        }
+        out
+    };
+
+    let (ok_bytes, ok_sha) = pack_gpu_batch_archive(
+        GpuBatchKind::GpuEarleyBatch,
+        200,
+        &make_expected(GpuBatchKind::GpuEarleyBatch, 200),
+    )
+    .unwrap();
+
+    let mut bad_payload = make_expected(GpuBatchKind::GpuCykBatch, 200);
+    for b in &mut bad_payload {
+        *b ^= 0xFF;
+    }
+    let (bad_bytes, bad_sha) =
+        pack_gpu_batch_archive(GpuBatchKind::GpuCykBatch, 200, &bad_payload).unwrap();
+
+    let tasks = vec![
+        GpuBatchTask {
+            batch_id: "b_ok".into(),
+            kind: GpuBatchKind::GpuEarleyBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_bad".into(),
+            kind: GpuBatchKind::GpuCykBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_late".into(),
+            kind: GpuBatchKind::GpuNormSatBatch,
+            item_count: 100,
+        },
+    ];
+
+    let rejects: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rejects_ref = Arc::clone(&rejects);
+    let now_cell = std::cell::Cell::new(0.0_f64);
+
+    let out = dispatch_gpu_batches_pipelined(
+        &tasks,
+        DEFAULT_AUDIT_SAMPLE_BPS,
+        Some(0x517_0003u64),
+        |task| make_expected(task.kind, task.item_count),
+        Some(|bid: &str| match bid {
+            "b_ok" => Some((ok_bytes.clone(), ok_sha.clone())),
+            "b_bad" => Some((bad_bytes.clone(), bad_sha.clone())),
+            _ => None,
+        }),
+        |task, payload, idx| {
+            let expected = make_expected(task.kind, task.item_count);
+            let s = idx * 4;
+            payload.get(s..s + 4) == expected.get(s..s + 4)
+        },
+        |bid, _reason| {
+            rejects_ref.lock().unwrap().push(bid.to_string());
+        },
+        1.0,
+        2.0,
+        0.5,
+        || now_cell.get(),
+        |dt| now_cell.set(now_cell.get() + dt),
+    );
+
+    assert_eq!(out["b_ok"].source, "remote_gpu");
+    assert_eq!(out["b_ok"].audited_items, 2);
+    assert_eq!(out["b_bad"].source, "local_audit_fallback");
+    assert_eq!(
+        out["b_bad"].payload,
+        make_expected(GpuBatchKind::GpuCykBatch, 200)
+    );
+    assert_eq!(out["b_late"].source, "local_deadline_fallback");
+    assert_eq!(rejects.lock().unwrap().as_slice(), &["b_bad"]);
+}
 #[test]
 fn test_622_worker_isolated_workdir_and_unsafe_shard_id() {
     let td = TempDir::new("622_workdir");
