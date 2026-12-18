@@ -12,7 +12,10 @@ name: server-check
 # 끄기: 저장소 변수 KLAW_SERVER_CHECK 를 'false' 로. push·PR 계기만 꺼지고 손 실행(workflow_dispatch)은 돈다 (#951).
 # runner 가 없으면(KLAW_CORPUS_RUNNER != 'true') 손 실행도 돌지 않는다.
 # 손 실행: gh workflow run server-check.yml --ref develop -f ref=<이 저장소 브랜치>
-#   입력 ref 는 이 저장소의 브랜치 이름만 받는다(포크 PR 의 refs/pull/* 는 받지 않음). 비우면 --ref 의 브랜치를 검사한다.
+#   입력 ref 는 이 저장소의 브랜치 이름만 받는다(refs/heads/ 접두어·포크 PR 의 refs/pull/* 는 받지 않음).
+#   비우면 --ref 의 브랜치를 검사한다.
+# 이 작업은 GitHub Actions 캐시를 쓰지 않는다. cache-mode: none 으로 캐시 복원·저장을 모두 꺼서,
+# 손 실행으로 고른 브랜치의 코드가 기본 브랜치 캐시 범위에 닿지 않게 한다.
 # 서버 경로·계정은 여기 쓰지 않는다. runner 쪽 환경변수 KLAW_QUEUE(없으면 PATH 의 klaw-queue)로 받는다.
 on:
   push:
@@ -30,7 +33,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: server-check-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  # 손 실행은 입력 ref 와 --ref 브랜치(ref_name)가 같은 브랜치면 같은 무리가 되게 브랜치 이름으로 맞춘다.
+  group: server-check-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
   check:
@@ -40,6 +44,7 @@ jobs:
       (github.event_name != 'pull_request' ||
        (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
     runs-on: [self-hosted, linux, klaw-corpus]
+    cache-mode: none
     timeout-minutes: 180
     steps:
       - name: 손 실행 브랜치 확인
@@ -50,9 +55,15 @@ jobs:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -eu
-          name="${REF_INPUT#refs/heads/}"
+          name="$REF_INPUT"
+          case "$name" in
+            refs/*) echo "브랜치 이름만 받음(refs/ 접두어 없음): $REF_INPUT" >&2; exit 1 ;;
+          esac
           git check-ref-format --branch "$name" >/dev/null || { echo "브랜치 이름이 아님: $REF_INPUT" >&2; exit 1; }
-          git ls-remote --exit-code --heads "$REPO_URL" "refs/heads/$name" >/dev/null \
+          # ls-remote 패턴은 꼬리 일치라 x/refs/heads/<이름> 같은 다른 브랜치에도 맞을 수 있다.
+          # 출력에서 정확히 refs/heads/<이름> 줄이 있는지 확인한다.
+          found="$(git ls-remote --heads "$REPO_URL" "refs/heads/$name" | cut -f2)"
+          printf '%s\n' "$found" | grep -Fxq "refs/heads/$name" \
             || { echo "이 저장소에 없는 브랜치: $name" >&2; exit 1; }
           echo "ref=refs/heads/$name" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
