@@ -394,42 +394,75 @@ ops_skip_msg=$(run_ops_checks 1 "$ops_archive_dir") || { echo "archive/image ski
 [ "$fail" -eq 0 ] || { echo "archive/image skip unexpectedly set fail"; exit 1; }
 printf '%s\n' "$ops_skip_msg" | grep -q "건너뜀" || { echo "missing explicit skip message: $ops_skip_msg"; exit 1; }
 
-if [ -e "$root/.git" ] && command -v git >/dev/null 2>&1; then
-  for ignored_path in \
-    "rust/target/" \
-    "ops/remote/target/" \
-    "ops/server/klaw-ops-rs/target/" \
-    "ops/server/klaw-queue-rs/target/" \
-    "ops/server/klaw-queue-rs/Cargo.lock" \
-    ".env" \
-    ".env.local" \
-    "rust/.env.local"; do
-    git -C "$root" check-ignore -q "$ignored_path" \
-      || { echo "expected $ignored_path to be gitignored"; exit 1; }
-  done
-  for kept_path in ".env.example" "rust/.env.example"; do
-    if git -C "$root" check-ignore -q "$kept_path"; then
-      echo "expected $kept_path NOT to be gitignored"; exit 1
-    fi
-  done
-  git -C "$root" check-attr export-ignore -- ops/ | grep -q 'export-ignore: set$' \
-    || { echo "ops/ must have export-ignore set"; exit 1; }
-  for bundle_path in \
-    "scripts/check.sh" \
-    "rust/Cargo.toml" \
-    "lean/KLawC.lean" \
-    ".claude/skills/README.md" \
-    "THIRD_PARTY_NOTICES.md"; do
-    if git -C "$root" check-attr export-ignore -- "$bundle_path" | grep -q 'export-ignore: set$'; then
-      echo "$bundle_path must not be export-ignored"; exit 1
-    fi
-  done
-  git -C "$root" check-attr eol -- scripts/check.sh | grep -q 'eol: lf$' \
-    || { echo "scripts/check.sh must enforce eol=lf"; exit 1; }
-  git -C "$root" check-attr eol -- assets/logo.svg | grep -q 'eol: lf$' \
-    || { echo "assets/logo.svg must enforce eol=lf"; exit 1; }
-  git -C "$root" check-attr binary -- site/assets/img/og.png | grep -q 'binary: set$' \
-    || { echo "site/assets/img/og.png must be marked binary"; exit 1; }
-fi
+# 10. 최상위 설정 가드(.gitignore·.gitattributes·.dockerignore·.gemini) — #786, #898
+reset_state
+check_top_config "$root" > /dev/null 2>&1 || { echo "top config guard returned nonzero"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "top config guard failed on repo: ${failures[*]}"; exit 1; }
+
+top_fixture() {
+  local d=$1
+  mkdir -p "$d/.gemini"
+  cp "$root/.gemini/styleguide.md" "$d/.gemini/styleguide.md"
+  cp "$root/.gemini/config.yaml" "$d/.gemini/config.yaml"
+  cp "$root/.dockerignore" "$d/.dockerignore"
+  cp "$root/.gitignore" "$d/.gitignore"
+  cp "$root/.gitattributes" "$d/.gitattributes"
+}
+top_dir="$tmp_root/top_ok"
+top_fixture "$top_dir"
+reset_state
+top_log=$(check_top_config "$top_dir")
+[ "$fail" -eq 0 ] || { echo "top config fixture failed: ${failures[*]}"; exit 1; }
+printf '%s\n' "$top_log" | grep -q "건너뜀" || { echo "top config fixture must print explicit skip: $top_log"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_no_guide"
+top_fixture "$top_dir"
+rm "$top_dir/.gemini/styleguide.md"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing styleguide was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_drafts"
+top_fixture "$top_dir"
+sed -i 's/include_drafts: false/include_drafts: true/' "$top_dir/.gemini/config.yaml"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "include_drafts: true was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_assets"
+top_fixture "$top_dir"
+printf '  - "assets/**"\n' >> "$top_dir/.gemini/config.yaml"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "assets/** ignore pattern was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_ops"
+top_fixture "$top_dir"
+grep -vx 'ops' "$root/.dockerignore" > "$top_dir/.dockerignore"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing ops line in .dockerignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_scope"
+top_fixture "$top_dir"
+grep -v 'scripts/check_runner.sh' "$root/.gemini/styleguide.md" > "$top_dir/.gemini/styleguide.md"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "styleguide without check_runner.sh scope was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_gitignore"
+top_fixture "$top_dir"
+grep -vx '\*\*/target/' "$root/.gitignore" > "$top_dir/.gitignore"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing **/target/ in .gitignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_gitattributes"
+top_fixture "$top_dir"
+grep -vx 'ops/ export-ignore' "$root/.gitattributes" > "$top_dir/.gitattributes"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing ops/ export-ignore in .gitattributes was not caught"; exit 1; }
+reset_state
 
 echo "check runner mutations ok"

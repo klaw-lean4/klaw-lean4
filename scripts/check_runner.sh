@@ -312,6 +312,105 @@ check_axiom_audit_log() {
   return 0
 }
 
+check_top_config() {
+  # 최상위 설정 가드 (#786, #898). git 없이도 확인되는 정적 규칙과, checkout 에서만
+  # 하는 git 동작 검사를 나눈다. git 검사를 건너뛰어도 이유를 메시지로 남긴다.
+  local root=${1:-.} styleguide config dockerignore gitignore gitattributes line pat ignored_path kept_path bundle_path
+  styleguide="$root/.gemini/styleguide.md"
+  if [ ! -s "$styleguide" ]; then
+    record_failure ".gemini/styleguide.md 가 없거나 비어 있음"
+  else
+    for token in 'scripts/check.sh' 'scripts/check_runner.sh' '.dockerignore' '.gitignore' '.gitattributes' '.gemini/'; do
+      if ! grep -qF -- "$token" "$styleguide"; then
+        record_failure ".gemini/styleguide.md 에 사람 승인 범위 '$token' 누락"
+      fi
+    done
+  fi
+  config="$root/.gemini/config.yaml"
+  if [ ! -s "$config" ]; then
+    record_failure ".gemini/config.yaml 가 없거나 비어 있음"
+  else
+    if ! grep -Eq '^[[:space:]]*include_drafts:[[:space:]]*false([[:space:]]*(#.*)?)?$' "$config"; then
+      record_failure ".gemini/config.yaml 에 include_drafts: false 가 없음"
+    fi
+    if grep -Eq '^[[:space:]]*include_drafts:[[:space:]]*true' "$config"; then
+      record_failure ".gemini/config.yaml 의 include_drafts 가 true 임"
+    fi
+    if grep -Eq '^[[:space:]]*-[[:space:]]*"?assets/\*\*"?' "$config"; then
+      record_failure ".gemini/config.yaml ignore_patterns 가 assets/** 를 제외함"
+    fi
+  fi
+  dockerignore="$root/.dockerignore"
+  if [ ! -s "$dockerignore" ]; then
+    record_failure ".dockerignore 가 없거나 비어 있음"
+  else
+    for line in ops site; do
+      if ! grep -Eq "^${line}[[:space:]]*$" "$dockerignore"; then
+        record_failure ".dockerignore 에 '$line' 제외 줄이 없음"
+      fi
+    done
+  fi
+  gitignore="$root/.gitignore"
+  if [ ! -s "$gitignore" ]; then
+    record_failure ".gitignore 가 없거나 비어 있음"
+  else
+    for pat in '**/target/' '.env.*' '!.env.example'; do
+      if ! grep -Fqx -- "$pat" "$gitignore"; then
+        record_failure ".gitignore 에 '$pat' 규칙이 없음"
+      fi
+    done
+  fi
+  gitattributes="$root/.gitattributes"
+  if [ ! -s "$gitattributes" ]; then
+    record_failure ".gitattributes 가 없거나 비어 있음"
+  else
+    for pat in 'ops/ export-ignore' '* text=auto eol=lf'; do
+      if ! grep -Fqx -- "$pat" "$gitattributes"; then
+        record_failure ".gitattributes 에 '$pat' 규칙이 없음"
+      fi
+    done
+  fi
+  if [ -e "$root/.git" ] && command -v git >/dev/null 2>&1; then
+    for ignored_path in \
+      "rust/target/" \
+      "ops/remote/target/" \
+      "ops/server/klaw-ops-rs/target/" \
+      "ops/server/klaw-queue-rs/target/" \
+      "ops/server/klaw-queue-rs/Cargo.lock" \
+      ".env" \
+      ".env.local" \
+      "rust/.env.local"; do
+      git -C "$root" check-ignore -q "$ignored_path" \
+        || record_failure "최상위 .gitignore: $ignored_path 가 무시되지 않음"
+    done
+    for kept_path in ".env.example" "rust/.env.example"; do
+      if git -C "$root" check-ignore -q "$kept_path"; then
+        record_failure "최상위 .gitignore: $kept_path 가 무시됨"
+      fi
+    done
+    git -C "$root" check-attr export-ignore -- ops/ | grep -q 'export-ignore: set$' \
+      || record_failure "최상위 .gitattributes: ops/ 에 export-ignore 가 없음"
+    for bundle_path in \
+      "scripts/check.sh" \
+      "rust/Cargo.toml" \
+      "lean/KLawC.lean" \
+      ".claude/skills/README.md" \
+      "THIRD_PARTY_NOTICES.md"; do
+      if git -C "$root" check-attr export-ignore -- "$bundle_path" | grep -q 'export-ignore: set$'; then
+        record_failure "최상위 .gitattributes: $bundle_path 가 export-ignore 됨"
+      fi
+    done
+    git -C "$root" check-attr eol -- scripts/check.sh | grep -q 'eol: lf$' \
+      || record_failure "최상위 .gitattributes: scripts/check.sh 에 eol=lf 가 없음"
+    git -C "$root" check-attr eol -- assets/logo.svg | grep -q 'eol: lf$' \
+      || record_failure "최상위 .gitattributes: assets/logo.svg 에 eol=lf 가 없음"
+    git -C "$root" check-attr binary -- site/assets/img/og.png | grep -q 'binary: set$' \
+      || record_failure "최상위 .gitattributes: site/assets/img/og.png 에 binary 표시가 없음"
+  else
+    echo "최상위 설정 git 검증(.gitignore·.gitattributes 동작)을 건너뜀: .git 또는 git 없음 (소스 묶음·이미지 환경)"
+  fi
+}
+
 run_ops_checks() {
   local jobs=${1:-${check_jobs:-2}} base_dir=${2:-.}
   if [ -d "$base_dir/ops" ]; then
