@@ -1162,8 +1162,8 @@ fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>
     if in_w(&wb0, &wb1, &t) {
         return Err(format!("ValueError: win.t {} 가 wb 구간 안이다 (금지 구간 밖이어야 한다)", t));
     }
-    let wa1_lit = wa1.as_ref().map_or_else(|| "none".to_string(), |h| format!("some {}", h));
-    let wb1_lit = wb1.as_ref().map_or_else(|| "none".to_string(), |h| format!("some {}", h));
+    let wa1_lit = wa1.as_ref().map_or_else(|| "none".to_string(), |h| format!("(some {})", h));
+    let wb1_lit = wb1.as_ref().map_or_else(|| "none".to_string(), |h| format!("(some {})", h));
     let lines = vec![
         format!(
             "/-- [공존·구간] 「{}」 {}: {}\n  「{}」 {}: {}\n  {} 의 구간 안이면서 {} 의 구간 밖인 값 {} ({})으로 이행하면 둘 다 지킨다. -/",

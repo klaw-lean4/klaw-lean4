@@ -1432,6 +1432,18 @@ fn law_chunk(l: &V, numeric: &str) -> R<String> {
 }
 
 /// 법령 하나의 `Refs/R??.lean` 조각(줄 목록을 "\n" 으로 이은 것).
+/// 법령 이름 대조 키: 생산자(klaw-resolve)가 쓰는 `name_key` 와 같게 공백을 지우고
+/// 가운뎃점 표기(·・‧)를 ㆍ 로 접는다(`norm(s).translate(_DOTS_FOLD)`).
+fn law_name_key(s: &str) -> String {
+    klaw_xml::py::norm(s)
+        .chars()
+        .map(|c| match c {
+            '\u{00B7}' | '\u{30FB}' | '\u{2027}' => '\u{318D}',
+            c => c,
+        })
+        .collect()
+}
+
 fn ref_chunk(
     refs_path: &Path,
     faults_path: &Path,
@@ -1481,13 +1493,16 @@ fn ref_chunk(
                     ));
                 }
             };
-            let mut names: Vec<String> = Vec::new();
+            let actual_key = law_name_key(actual);
+            let mut has_name = false;
             for r in group.iter() {
                 // 이름이 없는 행(누락·null)은 건너뛰고 다른 행의 이름을 쓴다(어느 한 행에만 있어도 된다).
                 match r.dst_name.as_ref() {
                     None | Some(V::Null) => {}
                     Some(V::Str(s)) => {
-                        if s != actual {
+                        // 생산자는 인용문 표기를 그대로 싣기에 공백·가운뎃점 표기가 법령 이름과
+                        // 다를 수 있다. 해소기가 쓰는 이름 키로 대조하고, 정말 다른 이름은 거부한다.
+                        if law_name_key(s) != actual_key {
                             return Err(format!(
                                 "{}:{}: ValueError: 인용 대상 이름이 실제 법령 이름과 다르다: dst_name={:?}, 실제={:?}",
                                 refs_path.display(),
@@ -1496,10 +1511,7 @@ fn ref_chunk(
                                 actual
                             ));
                         }
-                        let n = lean_doc_text(s);
-                        if !names.contains(&n) {
-                            names.push(n);
-                        }
+                        has_name = true;
                     }
                     Some(o) => {
                         return Err(format!(
@@ -1511,7 +1523,7 @@ fn ref_chunk(
                     }
                 }
             }
-            if names.is_empty() {
+            if !has_name {
                 let first_phys = group.first().map(|r| r.phys).unwrap_or(1);
                 return Err(format!(
                     "{}:{}: 인용 대상 법령 {} 의 이름(dst_name)이 어느 행에도 없다",
@@ -1523,7 +1535,7 @@ fn ref_chunk(
             lines.push(format!(
                 "/-- 「{}」이 「{}」를 가리키는 인용 {}개가 모두 존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다) -/",
                 name,
-                names.join("·"),
+                lean_doc_text(actual),
                 uniq.len()
             ));
             lines.push(format!(
@@ -2722,7 +2734,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 at(format!("ValueError: 기간 결함의 law {} 가 법령 표에 없다", law_v.to_py_str()))
             })?;
             if let Some(V::Str(raw)) = f.get("law_name") {
-                if raw != actual_name {
+                if law_name_key(raw) != law_name_key(actual_name) {
                     return Err(at(format!(
                         "ValueError: 기간 결함의 law_name {:?} 이 실제 법령 이름 {:?} 과 다르다",
                         raw, actual_name

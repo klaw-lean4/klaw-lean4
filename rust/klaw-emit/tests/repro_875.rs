@@ -186,6 +186,17 @@ fn checks_reject_reversed_window_and_missing_deleg_atoms_and_null_acts() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(stderr(&out).contains("역전"), "{}", stderr(&out));
 
+    // 정상 창은 Lean 이 받는 `(some 상한)` 꼴로 생성된다(#875 CI 회귀).
+    let tmp_ok = TmpDir::new("window-ok");
+    let ok_row = format!(
+        r#"{{"why":"{WIN_WHY}","win":{{"kind":"기간","pos":"a","neg":"b","wa":[0,10],"wb":[20,null],"t":5}},"a":{{"law":"갑법","art":"제1조","text":"A"}},"b":{{"law":"을법","art":"제2조","text":"B"}}}}"#
+    );
+    let out = run_checks_files(&tmp_ok, &[("res_pairs", &format!("{ok_row}\n"))], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let i_lean = fs::read_to_string(tmp_ok.path().join("out/lean/KLawC/Checks/I0000.lean")).unwrap();
+    assert!(i_lean.contains("inW 0 (some 10) 5 = true"), "{i_lean}");
+    assert!(i_lean.contains("inW 20 none 5 = false"), "{i_lean}");
+
     let fit_row = |deleg: &str, conds: &str| {
         format!(
             r#"{{"why":"적합 해소","act":"행위A","a_full":{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":{conds},"excs":[],"deleg":{deleg}}},"b_full":{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}}}"#
@@ -493,6 +504,27 @@ fn emit_periods_reject_invalid_dates_bad_mark_and_unknown_or_misnamed_laws() {
     let out = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{}\n", pe("null")));
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(all_lean(tmp.path()).contains("theorem p_"));
+
+    // 생산자 인용문 표기(공백 제거)가 실제 이름과 같은 키면 통과한다.
+    let tmp = TmpDir::new("period-ws-name");
+    let ws_law = law_with("000001", "시험 법", "법률", "false", one_art());
+    let ws = eff("[2026,1,1]", "[2026,1,2]");
+    let out = run_emit(tmp.path(), &format!("{ws_law}\n"), "", &format!("{ws}\n"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // 인용 dst_name 도 공백 표기 차이는 해소기 이름 키로 같은 이름으로 보고,
+    // 주석에는 실제 법령 이름을 쓴다.
+    let tmp = TmpDir::new("ref-ws-name");
+    let ws_laws = format!(
+        "{}\n{}\n",
+        law_with("000001", "시험 법", "법률", "false", one_art()),
+        law_with("000002", "시험 법", "법률", "false", one_art())
+    );
+    let ws_rows = r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"시험법","dst_art":1000,"dst_para":0,"dst_item":0}"#;
+    let out = run_emit(tmp.path(), &ws_laws, &format!("{ws_rows}\n"), "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let ws_all = all_lean(tmp.path());
+    assert!(ws_all.contains("「시험 법」"), "실제 법령 이름이 쓰이지 않았다: {ws_all}");
 }
 
 #[test]
