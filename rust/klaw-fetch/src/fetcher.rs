@@ -26,6 +26,8 @@ use url::Url;
 const DISPLAY: usize = 100;
 const MAX_RETRIES: usize = 6;
 const MAX_BACKOFF_SECS: f64 = 30.0;
+/// 목록 페이지 상한 (#910). klaw-kb 목록 수집기와 같은 10,000장(항목 1,000,000건)이다.
+const MAX_LIST_PAGES: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct FetchConfig {
@@ -630,6 +632,26 @@ fn load_or_reuse_page(list_dir: &Path, reuse_list_dir: Option<&Path>, page: usiz
     None
 }
 
+/// `totalCnt` 와 `limit` 으로 받을 페이지 수를 정한다 (#910).
+///
+/// - `usize::MAX` 근처의 `totalCnt` 에서 덧셈이 넘치지 않도록 `div_ceil` 을 쓴다.
+/// - 무제한(`limit == 0`)이라도 페이지 수에 상한을 둔다. 상한을 넘기면 페이지 파일을 무한히 쓰거나
+///   항목을 메모리에 쌓지 않고 명시적 오류로 멈춘다.
+fn list_page_count(total_cnt: usize, limit: usize) -> Result<usize> {
+    let raw = total_cnt.div_ceil(DISPLAY).max(1);
+    let pages = if limit > 0 {
+        raw.min(limit.div_ceil(DISPLAY).max(1))
+    } else {
+        raw
+    };
+    if pages > MAX_LIST_PAGES {
+        return Err(anyhow!(
+            "list needs {pages} pages (totalCnt={total_cnt}, display={DISPLAY}), exceeding limit {MAX_LIST_PAGES} pages"
+        ));
+    }
+    Ok(pages)
+}
+
 async fn fetch_list_pages(
     client: &Client,
     limiter: &Arc<RateLimiter>,
@@ -734,11 +756,7 @@ async fn fetch_list_pages(
             parse_list_page_checked(&data, spec, 1)?
         };
 
-    let mut pages = ((total_cnt + DISPLAY - 1) / DISPLAY).max(1);
-    if cfg.limit > 0 {
-        let needed = ((cfg.limit + DISPLAY - 1) / DISPLAY).max(1);
-        pages = pages.min(needed);
-    }
+    let pages = list_page_count(total_cnt, cfg.limit)?;
 
     println!(
         "[list] target={} totalCnt={} pages={} (display={})",
@@ -2546,6 +2564,42 @@ mod tests {
                 law_prec_url: "http://127.0.0.1:1/unused".into(),
             },
         }
+    }
+
+    #[test]
+    fn list_page_count_caps_huge_total_and_avoids_overflow() {
+        assert_eq!(list_page_count(0, 0).unwrap(), 1);
+        assert_eq!(list_page_count(100, 0).unwrap(), 1);
+        assert_eq!(list_page_count(101, 0).unwrap(), 2);
+        assert_eq!(list_page_count(usize::MAX, 150).unwrap(), 2);
+        let err = list_page_count(usize::MAX, 0).unwrap_err().to_string();
+        assert!(err.contains("exceeding limit"), "{err}");
+        assert_eq!(list_page_count(MAX_LIST_PAGES * DISPLAY, 0).unwrap(), MAX_LIST_PAGES);
+        assert!(list_page_count(MAX_LIST_PAGES * DISPLAY + 1, 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_total_cnt_near_usize_max_instead_of_overflowing() {
+        let huge = usize::MAX;
+        let page1 = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LawSearch><target>law</target><totalCnt>{huge}</totalCnt>{}</LawSearch>",
+            law_item(1)
+        );
+        let (base, srv) = spawn_list_server(vec![page1]).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_910_huge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg = fetch_cfg(base, tmp.join("snap"));
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(&client, &limiter, &status, &cfg, find_target("law").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeding limit"), "{err}");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

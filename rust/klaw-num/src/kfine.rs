@@ -271,6 +271,10 @@ fn amount_of(m: &crate::pyre::Caps, text: &str) -> Option<BigInt> {
 /// #817: 한 일치 전체가 읽히지 않으면(`1억2억 3만원`) 공백으로 갈라진 조각을 따로 읽어,
 /// 깨진 금액이 뒤의 정상 금액을 삼키지 않게 한다.
 fn money_hits(text: &str) -> Vec<(BigInt, usize, usize)> {
+    // 금액 꼴은 끝에 `원` 이 있어야 맞는다. `원` 이 없으면 긴 입력에서도 일찍 비운다 (#910).
+    if !text.contains('원') {
+        return Vec::new();
+    }
     let is_sp = |c: char| klaw_xml::py::is_space(c);
     let mut out = Vec::new();
     for m in money().finditer(text) {

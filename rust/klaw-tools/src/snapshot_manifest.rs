@@ -29,6 +29,10 @@ use std::path::{Path, PathBuf};
 const SCHEMA: u64 = 1;
 const SOURCE: &str = "law.go.kr Open API (klaw-fetch)";
 const MAX_JOBS: usize = 256;
+/// `--files` 목록 압축 해제·줄·항목 상한 (#910).
+const MAX_FILES_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
+const MAX_FILES_LINE: usize = 1024 * 1024;
+const MAX_FILES_ITEMS: usize = 2_000_000;
 const ROOT_FIELDS: &[&str] = &["bodies", "bytes", "date", "schema", "sha256", "source", "targets"];
 const TARGET_FIELDS: &[&str] = &["bodies", "bytes", "catalog", "catalog_sha256", "sha256"];
 
@@ -405,19 +409,90 @@ pub fn write_files(path: &Path, rows: &BTreeMap<String, Vec<Row>>) -> std::io::R
 }
 
 pub fn read_files(path: &Path) -> std::io::Result<BTreeMap<(String, String), (u64, String)>> {
+    read_files_limited(path, MAX_FILES_UNCOMPRESSED, MAX_FILES_LINE, MAX_FILES_ITEMS)
+}
+
+fn read_line_limited<R: BufRead>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max_line: usize,
+    total: &mut u64,
+    max_total: u64,
+) -> std::io::Result<usize> {
+    let mut n = 0usize;
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(n);
+        }
+        let pos = avail.iter().position(|&b| b == b'\n');
+        let take_len = pos.map(|i| i + 1).unwrap_or(avail.len());
+        if buf.len() + take_len > max_line {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("files 목록 한 줄이 상한({max_line}바이트)을 넘습니다"),
+            ));
+        }
+        if *total + take_len as u64 > max_total {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("files 목록 압축 해제 크기가 상한({max_total}바이트)을 넘습니다"),
+            ));
+        }
+        buf.extend_from_slice(&avail[..take_len]);
+        r.consume(take_len);
+        *total += take_len as u64;
+        n += take_len;
+        if pos.is_some() {
+            return Ok(n);
+        }
+    }
+}
+
+fn read_files_limited(
+    path: &Path,
+    max_total: u64,
+    max_line: usize,
+    max_items: usize,
+) -> std::io::Result<BTreeMap<(String, String), (u64, String)>> {
     let file = File::open(path)?;
     let mut br = BufReader::new(file);
     let mut out = BTreeMap::new();
     {
         let mut dec = flate2::bufread::GzDecoder::new(&mut br);
-        let reader = BufReader::new(&mut dec);
-        for (idx, line) in reader.lines().enumerate() {
-            let ln = line?;
+        let mut reader = BufReader::new(&mut dec);
+        let mut line: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        let mut lineno = 0usize;
+        loop {
+            line.clear();
+            let n = read_line_limited(&mut reader, &mut line, max_line, &mut total, max_total)?;
+            if n == 0 {
+                break;
+            }
+            lineno += 1;
+            if line.last() == Some(&b'\n') {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+            }
+            let ln = std::str::from_utf8(&line).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("files 목록 {lineno}행: UTF-8 오류: {e}"),
+                )
+            })?;
             if ln.trim().is_empty() {
                 continue;
             }
-            let lineno = idx + 1;
-            let v: Value = serde_json::from_str(&ln).map_err(std::io::Error::other)?;
+            if out.len() >= max_items {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("files 목록 항목 수가 상한({max_items})을 넘습니다"),
+                ));
+            }
+            let v: Value = serde_json::from_str(ln).map_err(std::io::Error::other)?;
             let Some(target) = v.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -459,12 +534,12 @@ pub fn read_files(path: &Path) -> std::io::Result<BTreeMap<(String, String), (u6
         }
     }
     // 압축 스트림 뒤에 남은 바이트(두 번째 멤버·잉여 데이터)는 조용히 버리지 않는다.
-    let mut rest = Vec::new();
-    br.read_to_end(&mut rest)?;
-    if !rest.is_empty() {
+    // #910: 잉여 데이터 전체를 메모리에 모으지 않고 한 바이트만 확인한다.
+    let mut one = [0u8; 1];
+    if br.read(&mut one)? > 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("files 목록 압축 스트림 뒤에 잉여 데이터 {}바이트", rest.len()),
+            "files 목록 압축 스트림 뒤에 잉여 데이터가 있습니다".to_string(),
         ));
     }
     Ok(out)
@@ -1151,6 +1226,46 @@ mod tests {
         bytes.extend_from_slice(b"junk");
         fs::write(&trailing, bytes).unwrap();
         assert!(read_files(&trailing).is_err(), "압축 스트림 뒤 잉여 데이터를 무시했다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 이슈 910: 압축 목록의 줄 길이·해제 크기·항목 수·잉여 데이터 상한.
+    #[test]
+    fn read_files_enforces_line_size_item_and_trailing_limits() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_910_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let write_gz = |name: &str, body: &str| {
+            let p = root.join(name);
+            let raw = File::create(&p).unwrap();
+            let mut gz = GzBuilder::new().mtime(0).write(raw, Compression::default());
+            gz.write_all(body.as_bytes()).unwrap();
+            gz.finish().unwrap();
+            p
+        };
+        let sha = "a".repeat(64);
+        let good = format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
+        let good2 = format!("{{\"target\":\"law\",\"serial\":\"2\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
+        // 한 줄 상한: 유효한 JSON 이지만 상한(120바이트)보다 긴 줄
+        let long_line = format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\",\"pad\":\"{}\"}}\n", "x".repeat(200));
+        let p_long = write_gz("long.jsonl.gz", &long_line);
+        let err = read_files_limited(&p_long, 100_000, 120, 100).unwrap_err().to_string();
+        assert!(err.contains("한 줄"), "{err}");
+        // 해제 크기 상한
+        let p = write_gz("total.jsonl.gz", &format!("{good}{good2}"));
+        let err = read_files_limited(&p, 20, 1024, 100).unwrap_err().to_string();
+        assert!(err.contains("상한"), "{err}");
+        // 항목 수 상한
+        let err = read_files_limited(&p, 100_000, 1024, 1).unwrap_err().to_string();
+        assert!(err.contains("항목 수"), "{err}");
+        // 정상 레코드는 통과
+        assert_eq!(read_files_limited(&p, 100_000, 1024, 2).unwrap().len(), 2);
+        // 잉여 데이터는 한 바이트만 확인하고 거부
+        let trailing = root.join("trail.jsonl.gz");
+        let mut bytes = fs::read(&p).unwrap();
+        bytes.extend_from_slice(&[0u8; 10024]);
+        fs::write(&trailing, bytes).unwrap();
+        assert!(read_files(&trailing).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
