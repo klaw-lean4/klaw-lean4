@@ -1338,6 +1338,74 @@ fn review874_mok_scope_alias_does_not_leak_to_sibling_mok() {
 }
 
 #[test]
+fn carbon874_blocking_boundaries() {
+    let ctx = std_ctx();
+    // 차단 1: 호 본문 인용 뒤 목의 상대 인용·범위 끝점이 호 그룹 안에서 이어진다.
+    let mut it = item(1000, "1. 「갑법」 제3조제1항에 따른 사항");
+    it.subs = vec![sub("가. 같은 조 제2항에 따른다.")];
+    let l = law("T", "시험법", vec![art(1000, "제1조(목적) 다음 각 호에 따른다.", vec![para_items(1, "① 다음 각 호에 따른다.", vec![it])])]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("G"), 3000, 1, 0, 0), (Some("G"), 3000, 2, 0, 0)], "{:?}", triples(&out));
+
+    let mut it = item(1000, "1. 「갑법」 제3조부터");
+    it.subs = vec![sub("가. 제6조까지의 사항")];
+    let l = law("T", "시험법", vec![art(1000, "제1조(목적) 다음 각 호에 따른다.", vec![para_items(1, "① 다음 각 호에 따른다.", vec![it])])]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(
+        triples(&out),
+        vec![(Some("G"), 3000, 0, 0, 0), (Some("G"), 5000, 0, 0, 0), (Some("G"), 6000, 0, 0, 0)],
+        "{:?}",
+        triples(&out)
+    );
+
+    // 간격이 사슬이 아니면 목 인용은 자기 법령으로 남고, 다른 호로는 이어지지 않는다.
+    let mut it = item(1000, "1. 「갑법」 제3조에 따른 사항");
+    it.subs = vec![sub("가. 제5조에 따른다.")];
+    let l = law("T", "시험법", vec![art(1000, "제1조(목적) 다음 각 호에 따른다.", vec![para_items(1, "① 다음 각 호에 따른다.", vec![it])])]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("G"), 3000, 0, 0, 0), (Some("T"), 5000, 0, 0, 0)], "{:?}", triples(&out));
+
+    // 차단 2: 질의요지 전역 약칭이 첫 단위 맨 앞 인용에도 적용된다.
+    let mut l = law(
+        "T",
+        "시험법",
+        vec![art(1000, "제1조(회답) 기준법 제3조에 따른다.", vec![para(1, "① 기준법 제5조에도 따른다.")])],
+    );
+    l.alias_text = "「갑법」(이하 \"기준법\"이라 한다) 제3조와 관련하여 문의한다.".into();
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("G"), 3000, 0, 0, 0), (Some("G"), 5000, 0, 0, 0)], "{:?}", triples(&out));
+
+    // 차단 3: 법으로 끝나는 약칭·등록 법령 뒤 하위법령 인용이 합성 해소된다.
+    let ctx3 = ctx_of(&[
+        ("G", "법률", "갑법", &[1000, 3000, 5000]),
+        ("G2", "대통령령", "갑법 시행령", &[1000, 3000, 5000]),
+        ("G3", "부령", "갑법 시행규칙", &[1000, 3000, 5000]),
+    ]);
+    let out = resolve_one(&one("「갑법」(이하 \"기준법\"이라 한다) 기준법 시행령 제5조에 따른다."), &ctx3);
+    assert!(triples(&out).contains(&(Some("G2"), 5000, 0, 0, 0)), "{:?}", triples(&out));
+    let out = resolve_one(&one("기준법 시행령 제5조에 따른다."), &ctx3);
+    assert_eq!(triples(&out), Vec::<(Option<&str>, i64, i64, i64, i64)>::new(), "미등록 약칭은 합성하지 않는다: {:?}", triples(&out));
+    let out = resolve_one(&one("갑법 시행규칙 제5조에 따른다."), &ctx3);
+    assert_eq!(triples(&out), vec![(Some("G3"), 5000, 0, 0, 0)], "{:?}", triples(&out));
+    let out = resolve_one(&one("미등록법 시행령 제5조에 따른다."), &ctx3);
+    assert_eq!(triples(&out), Vec::<(Option<&str>, i64, i64, i64, i64)>::new(), "{:?}", triples(&out));
+
+    // 차단 4: 괄호 병렬 뒤 목 꼬리가 호 병렬에 분배되고 복합 단위도 읽는다.
+    let out = resolve_one(&one("「갑법」 제3조제1항(제1호·제2호)가목에 따른다."), &ctx);
+    let t = triples(&out);
+    assert!(t.contains(&(Some("G"), 3000, 1, 1000, 1)) && t.contains(&(Some("G"), 3000, 1, 2000, 1)), "{t:?}");
+    let out = resolve_one(&one("「갑법」 제3조(제1항제1호·제2호)가목에 따른다."), &ctx);
+    let t = triples(&out);
+    assert!(t.contains(&(Some("G"), 3000, 1, 1000, 1)) && t.contains(&(Some("G"), 3000, 1, 2000, 1)), "{t:?}");
+    // 대조군: 호 꼬리가 있으면 목은 주 레코드에만 남는다.
+    let out = resolve_one(&one("「갑법」 제3조(제1항·제2항)제1항제2호가목에 따른다."), &ctx);
+    let t = triples(&out);
+    assert!(t.contains(&(Some("G"), 3000, 1, 2000, 1)), "{t:?}");
+    assert!(!t.contains(&(Some("G"), 3000, 2, 2000, 1)), "{t:?}");
+
+}
+
+#[test]
 fn review874_form_branch_josa_antecedent_scoped_parent_junyong_and_relpi_chain() {
     let ctx = ctx_of(&[
         ("G", "법률", "갑법", &[1000, 3000, 5000, 6000]),
