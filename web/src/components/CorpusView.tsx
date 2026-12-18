@@ -157,7 +157,7 @@ export function CorpusView() {
             <div className="text-sm font-semibold text-card-foreground truncate">
               {f.law_name ?? f.law_id}
             </div>
-            <p className="text-xs text-muted-foreground leading-relaxed">{f.summary}</p>
+            <p className="text-xs text-muted-foreground leading-relaxed">{f.summary}{(f.merged_count ?? 1) > 1 ? ` · 동일 발견 ${f.merged_count}건 합침` : ""}</p>
             <div className="pt-1 text-[11px] font-mono text-muted-foreground flex items-center justify-between gap-2 min-w-0">
               <span className="truncate">{f.lean_theorem}</span>
               <span className="shrink-0 tabular-nums">{f.snap_date}</span>

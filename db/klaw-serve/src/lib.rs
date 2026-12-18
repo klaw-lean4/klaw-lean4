@@ -93,6 +93,50 @@ pub struct VerifyFinding {
     /// 충돌 상대 조항 표기. 스토어 `StoredConflict.art_b` 보존 (#918).
     #[serde(default)]
     pub art_b: String,
+    /// 표시 동일 발견이 몇 건 합쳐졌는지 (#930). 1이면 중복 없음.
+    #[serde(default = "default_merged_count")]
+    pub merged_count: u64,
+}
+
+fn default_merged_count() -> u64 {
+    1
+}
+
+/// 표시·상세가 완전히 같은 발견을 하나로 합친다 (#930).
+///
+/// 스토어 충돌 레코드는 규범 쌍 witness 단위라, 같은 조항 쌍 충돌이
+/// witness 번호만 달라 수십 건 반복될 수 있다(예: 방위산업기술 보호지침
+/// 제28조 제1항↔제2항 28건). 법령·상대·종류·등급·요약·조항 쌍이 모두
+/// 같으면 첫 건만 남기고 `merged_count`에 원본 건수를 누적한다.
+/// 합친 뒤 id는 1부터 다시 매긴다(상세 조회는 이 id 기준).
+pub fn dedup_findings(findings: Vec<VerifyFinding>) -> Vec<VerifyFinding> {
+    let mut out: Vec<VerifyFinding> = Vec::with_capacity(findings.len());
+    let mut index: std::collections::HashMap<
+        (String, Option<String>, String, String, String, String, String),
+        usize,
+    > = std::collections::HashMap::new();
+    for f in findings {
+        let key = (
+            f.law_id.clone(),
+            f.peer_law_id.clone(),
+            f.finding_kind.clone(),
+            f.grade.clone(),
+            f.summary.clone(),
+            f.art_a.clone(),
+            f.art_b.clone(),
+        );
+        match index.get(&key) {
+            Some(&i) => out[i].merged_count += f.merged_count.max(1),
+            None => {
+                index.insert(key, out.len());
+                out.push(f);
+            }
+        }
+    }
+    for (i, f) in out.iter_mut().enumerate() {
+        f.id = (i + 1) as u64;
+    }
+    out
 }
 
 /// 발견 상세의 충돌 한쪽 위치와 조문 원문 (#918).
@@ -2930,6 +2974,7 @@ impl ServeState {
                 summary: c.summary,
                 art_a: c.art_a,
                 art_b: c.art_b,
+                merged_count: 1,
             });
         }
         if let Some(Plane2Backend::Snapshot(snap)) = &plane2 {
@@ -2937,6 +2982,8 @@ impl ServeState {
                 findings = snap.findings.clone();
             }
         }
+        // 표시 동일 발견 중복 합치기 (#930)
+        let findings = dedup_findings(findings);
 
         let mut abrv_to_law_id = BTreeMap::new();
         for a in load_abbreviations_if_present(store_dir, &manifest) {
@@ -12065,5 +12112,32 @@ done
             .any(|n| n["worker_id"] == "live-node-01"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dedup_findings_merges_identical_display_rows_930() {
+        let mk = |id: u64, theorem: &str, art_b: &str| VerifyFinding {
+            id,
+            snap_date: "2026-12-14".into(),
+            law_id: "방위산업기술 보호지침".into(),
+            peer_law_id: Some("방위산업기술 보호지침".into()),
+            finding_kind: "conflict".into(),
+            grade: "C".into(),
+            lean_theorem: theorem.into(),
+            summary: "허용-금지".into(),
+            art_a: "제28조 제1항".into(),
+            art_b: art_b.into(),
+            merged_count: 1,
+        };
+        let out = dedup_findings(vec![
+            mk(46, "KLawC.Checks.C0000.c45_witness", "제28조 제2항"),
+            mk(47, "KLawC.Checks.C0000.c46_witness", "제28조 제2항"),
+            mk(48, "KLawC.Checks.C0000.c47_witness", "제28조 제3항"),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, 1);
+        assert_eq!(out[0].merged_count, 2);
+        assert_eq!(out[1].id, 2);
+        assert_eq!(out[1].merged_count, 1);
     }
 }

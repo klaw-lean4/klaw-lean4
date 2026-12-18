@@ -43,6 +43,7 @@ export interface VerifyFinding {
   summary: string;
   art_a?: string;
   art_b?: string;
+  merged_count?: number;
   places?: Array<{ law: string; law_id: string; art: string; quote: string }>;
   verdict?: string;
 }

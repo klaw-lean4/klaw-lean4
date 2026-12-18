@@ -310,6 +310,9 @@ components:
         art_b:
           type: string
           description: 충돌 상대 조항 표기
+        merged_count:
+          type: integer
+          description: 표시 동일 발견이 합쳐진 건수 (1이면 중복 없음)
     FindingPlace:
       type: object
       required: [law, resolved_law_id, art, quote]
