@@ -6,8 +6,8 @@
 //! 내려 둔 유닛을 다시 띄운다.
 
 use klaw_ops::{
-    install_stop_handlers, json_escape, now_unix, run_limited, stop_requested, tail_chars,
-    write_atomic,
+    install_stop_handlers, json_escape, now_unix, read_env_file, run_limited, stop_requested,
+    tail_chars, watchdog_ping, write_atomic,
 };
 use std::collections::BTreeSet;
 use std::env;
@@ -347,7 +347,7 @@ fn fire_notify(cmd: &str, payload: &str, dry: bool, timeout: Duration) -> Result
     }
 }
 
-pub const USAGE: &str = "쓰기: klaw-psi-guard [--freeze <cgroup>]... [--stop <unit>]... [--interval 초] [--calm-secs 초] [--action-timeout 초] [--status <경로>] [--notify-cmd <명령>] [--pressure <경로>] [--meminfo <경로>] [--once] [--release] [--dry-run] | --help";
+pub const USAGE: &str = "쓰기: klaw-psi-guard [--config <설정 파일>] [--freeze <cgroup>]... [--stop <unit>]... [--interval 초] [--calm-secs 초] [--action-timeout 초] [--status <경로>] [--notify-cmd <명령>] [--pressure <경로>] [--meminfo <경로>] [--allow-no-targets] [--once] [--release] [--dry-run] | --help";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -360,6 +360,8 @@ pub struct Config {
     pub notify_cmd: String,
     pub pressure: PathBuf,
     pub meminfo: PathBuf,
+    pub config_file: Option<PathBuf>,
+    pub allow_no_targets: bool,
     pub once: bool,
     pub release: bool,
     pub dry_run: bool,
@@ -377,6 +379,8 @@ impl Default for Config {
             notify_cmd: String::new(),
             pressure: PathBuf::from("/proc/pressure/memory"),
             meminfo: PathBuf::from("/proc/meminfo"),
+            config_file: None,
+            allow_no_targets: false,
             once: false,
             release: false,
             dry_run: false,
@@ -411,6 +415,156 @@ fn positive_secs(flag: &str, raw: &str) -> Result<f64, ArgError> {
     }
 }
 
+/// 설정 값 하나를 셸 없이 인자 여러 개로 나눈다.
+///
+/// systemd 의 `$PSI_ARGS` 는 공백으로만 쪼개므로 `--freeze "app.slice/my build.service"` 의
+/// 따옴표가 대상 이름에 섞여 들어갔다 (#805). 여기서는 따옴표·백슬래시를 해석한다.
+pub fn tokenize_args(raw: &str) -> Result<Vec<String>, String> {
+    let (out, err) = tokenize_args_partial(raw);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
+/// 오류가 나도 그 앞까지 완성된 토큰은 돌려준다. `--release` 가 깨진 설정에서도
+/// 읽힌 대상만큼은 풀 수 있게 하기 위해서다 (#805 리뷰).
+fn tokenize_args_partial(raw: &str) -> (Vec<String>, Option<String>) {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                has_token = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => cur.push(ch),
+                        None => return (out, Some("PSI_ARGS 의 따옴표(')가 닫히지 않았습니다".to_string())),
+                    }
+                }
+            }
+            '"' => {
+                has_token = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some('"') => cur.push('"'),
+                            Some('\\') => cur.push('\\'),
+                            Some(other) => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                            None => {
+                                return (out, Some("PSI_ARGS 의 따옴표(\")가 닫히지 않았습니다".to_string()))
+                            }
+                        },
+                        Some(ch) => cur.push(ch),
+                        None => return (out, Some("PSI_ARGS 의 따옴표(\")가 닫히지 않았습니다".to_string())),
+                    }
+                }
+            }
+            '\\' => {
+                has_token = true;
+                match chars.next() {
+                    Some(ch) => cur.push(ch),
+                    None => return (out, Some("PSI_ARGS 가 백슬래시로 끝납니다".to_string())),
+                }
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                has_token = true;
+                cur.push(c);
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    (out, None)
+}
+
+/// 설정 파일에서 멈출 대상을 읽는다. 값은 `PSI_ARGS=--freeze "<cgroup>" --stop <unit>` 꼴이다.
+///
+/// 이 파일의 다른 키(`MENTION`·`DCARD_DIR`·`CHANNEL`)는 알림기가 직접 읽으므로 건드리지 않는다.
+pub fn config_targets(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let (freeze, stop, err) = config_targets_partial(path);
+    match err {
+        Some(e) => Err(e),
+        None => Ok((freeze, stop)),
+    }
+}
+
+/// 설정이 깨져도 오류 앞까지 읽힌 대상은 돌려준다(`--release` 전용, #805 리뷰).
+/// 평소 실행은 [`config_targets`] 로 엄격하게 거부한다 — 일부만 멈추는 방어는
+/// 전부 멈추는 것처럼 보이기 때문이다. 반대로 해제는 읽힌 만큼 푸는 편이 낫다:
+/// 설정이 깨졌다고 얼려 둔 cgroup 을 그대로 두면 빌드가 영원히 멈춘다.
+pub fn config_targets_partial(path: &Path) -> (Vec<String>, Vec<String>, Option<String>) {
+    if let Err(e) = fs::read_to_string(path) {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Some(format!("설정 파일 {} 를 읽지 못했습니다: {e}", path.display())),
+        );
+    }
+    let map = read_env_file(path);
+    let raw = map.get("PSI_ARGS").cloned().unwrap_or_default();
+    let (tokens, tok_err) = tokenize_args_partial(&raw);
+    let mut freeze = Vec::new();
+    let mut stop = Vec::new();
+    let mut first_err: Option<String> = None;
+    let mut it = tokens.into_iter();
+    while let Some(tok) = it.next() {
+        let (flag, inline) = match tok.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (tok.clone(), None),
+        };
+        match flag.as_str() {
+            "--freeze" | "--stop" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => match it.next() {
+                        Some(v) => v,
+                        None => {
+                            if first_err.is_none() {
+                                first_err = Some(format!("PSI_ARGS 의 {flag} 다음에 값이 없습니다"));
+                            }
+                            break;
+                        }
+                    },
+                };
+                if value.is_empty() {
+                    if first_err.is_none() {
+                        first_err = Some(format!("PSI_ARGS 의 {flag} 값이 비어 있습니다"));
+                    }
+                    continue;
+                }
+                if flag == "--freeze" {
+                    freeze.push(value);
+                } else {
+                    stop.push(value);
+                }
+            }
+            other => {
+                if first_err.is_none() {
+                    first_err = Some(format!(
+                        "PSI_ARGS 에 쓸 수 없는 항목입니다: {other} (--freeze·--stop 만 읽습니다; 다른 옵션은 유닛의 ExecStart 에 적으세요)"
+                    ));
+                }
+            }
+        }
+    }
+    (freeze, stop, first_err.or(tok_err))
+}
+
 /// 인자를 해석한다. 모르는 플래그·값 없는 플래그·잘못된 숫자를 침묵 속에 넘기지 않는다(#657).
 pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
     let mut cfg = Config::default();
@@ -442,6 +596,10 @@ pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
             "--notify-cmd" => cfg.notify_cmd = take_value(args, &mut i, "--notify-cmd")?,
             "--pressure" => cfg.pressure = PathBuf::from(take_value(args, &mut i, "--pressure")?),
             "--meminfo" => cfg.meminfo = PathBuf::from(take_value(args, &mut i, "--meminfo")?),
+            "--config" => {
+                cfg.config_file = Some(PathBuf::from(take_value(args, &mut i, "--config")?))
+            }
+            "--allow-no-targets" => cfg.allow_no_targets = true,
             "--once" => cfg.once = true,
             "--release" => cfg.release = true,
             "--dry-run" => cfg.dry_run = true,
@@ -454,7 +612,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let cfg = match parse_args(&args) {
+    let mut cfg = match parse_args(&args) {
         Ok(c) => c,
         Err(ArgError::Help) => {
             eprintln!("{USAGE}");
@@ -466,6 +624,46 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // 설정 파일의 대상은 여기서 직접 읽는다. systemd 의 `$PSI_ARGS` 단어 분리는 공백이 든
+    // cgroup·유닛 이름의 따옴표를 살리지 못한다 (#805).
+    // `--release`(ExecStopPost)는 설정이 실행 중 깨지거나 지워져도 읽힌 대상만큼은
+    // 풀어야 한다. 설정 오류로 대상을 읽기 전에 끝나면 얼려 둔 cgroup 이 남는다
+    // (#805 리뷰). 평소 실행은 그대로 엄격하게 거부한다.
+    let mut config_error: Option<String> = None;
+    if let Some(path) = cfg.config_file.clone() {
+        if cfg.release {
+            let (freeze, stop, err) = config_targets_partial(&path);
+            cfg.freeze_targets.extend(freeze);
+            cfg.stop_targets.extend(stop);
+            if let Some(e) = err {
+                eprintln!("klaw-psi-guard: {e} — 읽힌 대상만 풉니다");
+                config_error = Some(e);
+            }
+        } else {
+            match config_targets(&path) {
+                Ok((freeze, stop)) => {
+                    cfg.freeze_targets.extend(freeze);
+                    cfg.stop_targets.extend(stop);
+                }
+                Err(e) => {
+                    eprintln!("klaw-psi-guard: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
+    // 멈출 대상이 없으면 메모리 압력 방어는 꺼져 있는데 유닛만 active 로 뜬다 (#805).
+    if !cfg.release && !cfg.allow_no_targets && cfg.freeze_targets.is_empty() && cfg.stop_targets.is_empty() {
+        eprintln!(
+            "klaw-psi-guard: 멈출 대상이 없습니다 — {} 의 PSI_ARGS(또는 --freeze·--stop)를 채우거나, \
+             알림만 원하면 --allow-no-targets 를 주세요",
+            cfg.config_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "설정 파일".to_string())
+        );
+        std::process::exit(2);
+    }
     let Config {
         freeze_targets,
         stop_targets,
@@ -476,6 +674,8 @@ fn main() {
         notify_cmd,
         pressure,
         meminfo,
+        config_file: _,
+        allow_no_targets: _,
         once,
         release,
         dry_run,
@@ -484,6 +684,9 @@ fn main() {
 
     let root = cgroup_root();
     if release {
+        if freeze_targets.is_empty() {
+            eprintln!("klaw-psi-guard: 풀 대상이 없습니다(--config 의 PSI_ARGS 를 확인하세요) — 아무것도 풀지 않고 끝납니다");
+        }
         let mut failed = 0;
         for t in &freeze_targets {
             match set_freeze(&root, t, false, dry_run) {
@@ -493,6 +696,11 @@ fn main() {
                     failed += 1;
                 }
             }
+        }
+        if config_error.is_some() {
+            // 설정을 다 읽지 못했으므로 풀지 못한 대상이 남았을 수 있다.
+            eprintln!("klaw-psi-guard: 설정을 다 읽지 못해 풀지 못한 대상이 남았을 수 있습니다");
+            failed += 1;
         }
         if failed > 0 {
             std::process::exit(1);
@@ -533,6 +741,8 @@ fn main() {
     let mut first = true;
 
     while !stop_requested() {
+        // 유닛이 WatchdogSec 을 켜 두었으면 '루프가 살아 있다'를 알린다 (#805).
+        watchdog_ping();
         let now = start.elapsed().as_secs_f64();
         match read_sample(&pressure, &meminfo) {
             Ok(s) => {
@@ -912,6 +1122,120 @@ mod tests {
         );
         assert_eq!(split_command("   "), None);
         assert_eq!(split_command(""), None);
+    }
+
+    #[test]
+    fn test_issue_805_tokenize_env_value_keeps_quoted_spaces() {
+        // systemd 의 `$PSI_ARGS` 단어 분리는 `--freeze "app.slice/my build.service"` 를 쪼갠다.
+        // 설정 파일은 여기서 직접 읽으므로 따옴표 안의 공백이 대상 이름의 일부로 남는다.
+        assert_eq!(
+            tokenize_args("--freeze \"app.slice/my build.service\" --stop x.service").unwrap(),
+            vec![
+                "--freeze".to_string(),
+                "app.slice/my build.service".to_string(),
+                "--stop".to_string(),
+                "x.service".to_string(),
+            ]
+        );
+        assert_eq!(
+            tokenize_args("  --freeze   a.slice/b.service  ").unwrap(),
+            vec!["--freeze".to_string(), "a.slice/b.service".to_string()]
+        );
+        // 백슬시·단일 따옴표·빈 값도 해석한다.
+        assert_eq!(
+            tokenize_args("--freeze 'a slice/b.service'").unwrap(),
+            vec!["--freeze".to_string(), "a slice/b.service".to_string()]
+        );
+        assert_eq!(
+            tokenize_args("--freeze a\\ b.service").unwrap(),
+            vec!["--freeze".to_string(), "a b.service".to_string()]
+        );
+        assert!(tokenize_args("--freeze \"closed").is_err());
+        assert!(tokenize_args("--freeze 'closed").is_err());
+        assert_eq!(tokenize_args("").unwrap(), Vec::<String>::new());
+    }
+
+    fn write_cfg(tag: &str, body: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("klaw_psi_cfg_{tag}_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("psi-guard.env");
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_issue_805_config_targets_reads_psi_args_only() {
+        let p = write_cfg(
+            "ok",
+            "MENTION=someone\nPSI_ARGS=--freeze \"app.slice/my build.service\" --stop search.service\n",
+        );
+        assert_eq!(
+            config_targets(&p).unwrap(),
+            (
+                vec!["app.slice/my build.service".to_string()],
+                vec!["search.service".to_string()]
+            )
+        );
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn test_issue_805_config_targets_rejects_unknown_and_broken_values() {
+        let cases = [
+            ("bad", "PSI_ARGS=--frezze a.slice/b.service\n"),
+            ("noval", "PSI_ARGS=--freeze\n"),
+            ("empty", "PSI_ARGS=--freeze \"\"\n"),
+        ];
+        for (tag, body) in cases {
+            let p = write_cfg(tag, body);
+            assert!(
+                config_targets(&p).is_err(),
+                "{tag}: {body:?} 를 조용히 받아들였다"
+            );
+            let _ = fs::remove_dir_all(p.parent().unwrap());
+        }
+        let missing = env::temp_dir().join("klaw_psi_cfg_missing/psi-guard.env");
+        assert!(config_targets(&missing).is_err(), "없는 설정 파일은 오류여야 한다");
+    }
+
+    #[test]
+    fn test_issue_805_release_partial_targets_survive_broken_config() {
+        // --release 는 설정이 깨져도 오류 앞까지 읽힌 대상을 돌려받아야 한다.
+        let p = write_cfg(
+            "partial",
+            "PSI_ARGS=--freeze app.slice/a.service --frezze app.slice/b.service\n",
+        );
+        let (freeze, stop, err) = config_targets_partial(&p);
+        assert_eq!(freeze, vec!["app.slice/a.service".to_string()]);
+        assert!(stop.is_empty());
+        assert!(err.is_some(), "깨진 항목은 오류로 남아야 한다");
+        assert!(config_targets(&p).is_err(), "평소 실행은 엄격하게 거부한다");
+
+        // 깨진 토큰 뒤에 오는 정상 --freeze 대상도 함께 회수한다.
+        let p = write_cfg(
+            "partial_after_typo",
+            "PSI_ARGS=--frezze app.slice/a.service --freeze app.slice/b.service\n",
+        );
+        let (freeze, stop, err) = config_targets_partial(&p);
+        assert_eq!(freeze, vec!["app.slice/b.service".to_string()]);
+        assert!(stop.is_empty());
+        assert!(err.is_some());
+        assert!(config_targets(&p).is_err());
+
+        // 닫히지 않은 따옴표 뒤 대상은 버리되 앞 대상은 남는다.
+        let p = write_cfg(
+            "partial_quote",
+            "PSI_ARGS=--freeze app.slice/a.service --freeze \"app.slice/b.service\n",
+        );
+        let (freeze, _, err) = config_targets_partial(&p);
+        assert_eq!(freeze, vec!["app.slice/a.service".to_string()]);
+        assert!(err.is_some());
+
+        // 설정 파일 자체가 없으면 대상 없이 오류만 돌려준다(호출부가 CLI 대상은 푼다).
+        let missing = env::temp_dir().join("klaw_psi_cfg_missing_partial_805.env");
+        let _ = fs::remove_file(&missing);
+        let (freeze, stop, err) = config_targets_partial(&missing);
+        assert!(freeze.is_empty() && stop.is_empty() && err.is_some());
     }
 
     #[test]

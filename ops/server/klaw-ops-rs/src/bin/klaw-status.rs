@@ -369,9 +369,30 @@ fn label(k: &str, v: f64) -> String {
     }
 }
 
-fn queue_status() -> String {
-    let s = run_cmd_stdout("klaw-queue", &["--status"]);
-    if s.is_empty() { "?".to_string() } else { s }
+/// 빌드 줄 상태. `klaw-queue` 를 찾지 못하거나 실패하면 `?` 만 남겨 왔다 (#805).
+/// 실패 사유를 함께 돌려주어 하루 요약과 상태 변화 알림에 쓰게 한다.
+fn queue_status() -> (String, Option<String>) {
+    match run_cmd("klaw-queue", &["--status"]) {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                ("?".to_string(), Some("klaw-queue --status 가 아무것도 내지 않음".to_string()))
+            } else {
+                (s, None)
+            }
+        }
+        Ok(o) => (
+            "?".to_string(),
+            Some(format!(
+                "klaw-queue --status 실패(종료 코드 {})",
+                o.status.code().unwrap_or(-1)
+            )),
+        ),
+        Err(e) => (
+            "?".to_string(),
+            Some(format!("klaw-queue 실행 실패: {e}")),
+        ),
+    }
 }
 
 /// 실패한 `klaw-*` 유닛 목록 줄을 이름으로 바꾼다.
@@ -821,7 +842,7 @@ fn main() {
         prune_stale_keys(&mut st, &vals, &measured.expected);
     }
 
-    let head = queue_status();
+    let (head, queue_err) = queue_status();
     let (fails, _fails_ok) = match failed_units() {
         Ok(v) => (v, true),
         Err(e) => {
@@ -830,6 +851,35 @@ fn main() {
             (vec![format!("조회 실패({e})")], false)
         }
     };
+    // 빌드 줄을 읽지 못한 사실이 하루 요약까지 숨는 것을 막는다 (#805). 타이머 주기(2분)마다
+    // 유닛을 failed 로 만들면 실패 알림이 쏟아지므로, 상태가 바뀔 때 한 번만 알린다.
+    if mode == StatusMode::Check {
+        let prev_q = st
+            .get("queue")
+            .and_then(JVal::as_str)
+            .unwrap_or("ok")
+            .to_string();
+        match (&queue_err, prev_q.as_str()) {
+            (Some(_), "fail") => {}
+            (Some(e), _) => {
+                let lines = [format!("빌드 줄: {e} (PATH 에 ~/.local/bin 이 있는지 보세요)")];
+                if notify(&cfg, "🟡 빌드 줄 상태를 읽지 못함", YELLOW, &lines) {
+                    st.insert("queue".to_string(), JVal::Str("fail".to_string()));
+                } else {
+                    exit_code = 1;
+                }
+            }
+            (None, "fail") => {
+                let lines = [format!("빌드 줄: {head}")];
+                if notify(&cfg, "🟢 빌드 줄 상태 복구됨", GREEN, &lines) {
+                    st.insert("queue".to_string(), JVal::Str("ok".to_string()));
+                } else {
+                    exit_code = 1;
+                }
+            }
+            (None, _) => {}
+        }
+    }
     let mut metrics: Vec<String> = vals.iter().map(|(k, (v, _))| label(k, *v)).collect();
     for e in &measured.errors {
         metrics.push(format!("측정 실패({e})"));
@@ -840,14 +890,19 @@ fn main() {
     } else {
         fails.join(", ")
     };
+    let queue_text = match &queue_err {
+        Some(e) => format!("{head} ({e})"),
+        None => head.clone(),
+    };
     let line = format!(
-        "{} · 빌드 줄: {head} · 실패한 klaw 유닛: {fails_text}",
+        "{} · 빌드 줄: {queue_text} · 실패한 klaw 유닛: {fails_text}",
         metrics.join(" · ")
     );
     if mode == StatusMode::Daily {
         let bad = vals.values().any(|(_, lv)| *lv != "ok")
             || !fails.is_empty()
-            || !measured.errors.is_empty();
+            || !measured.errors.is_empty()
+            || queue_err.is_some();
         if !notify(
             &cfg,
             "📋 서버 하루 요약",
