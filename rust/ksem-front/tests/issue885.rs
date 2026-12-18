@@ -1,4 +1,8 @@
 //! 이슈 #885: 환경 표 스냅샷·인코딩 오류·유효하지 않은 규칙 필터.
+//!
+//! 제약 (#893): 이 파일은 전역 `TABLE`(`LazyLock`)과 `KLAW_KB_TERMS` 환경 변수를
+//! 직접 초기화하므로 테스트를 **하나만** 둔다. 테스트를 더하려면 같은 전역 상태를
+//! 건드리지 않게 자식 프로세스로 격리하거나 별도 파일로 나눈다.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -92,5 +96,7 @@ fn env_table_snapshot_encoding_and_invalid_entries() {
         assert!(err.contains("UTF-8"), "오류 메시지에 원인이 없음: {err}");
     }
 
+    // 전역 상태 제약(파일 머리말 참고): 환경 변수를 남기지 않는다.
+    std::env::remove_var("KLAW_KB_TERMS");
     let _ = std::fs::remove_dir_all(&dir);
 }

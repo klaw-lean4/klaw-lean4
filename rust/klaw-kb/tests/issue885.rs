@@ -1,6 +1,6 @@
 //! 이슈 #885 재현 테스트: 게이트 활용형·조사·품사 검사, 표준 용어 출처, 조문 인용 단위.
 use klaw_kb::gate::{run_gate, validate_noun, validate_sub};
-use klaw_kb::model::{FailureRecord, TermRelation, REL_SYNONYM};
+use klaw_kb::model::{FailureRecord, TermRelation, REL_ANTONYM, REL_SYNONYM};
 
 fn rel(daily: &str, legal: &str) -> TermRelation {
     TermRelation {
@@ -81,6 +81,10 @@ fn noun_candidates_reject_conjugations_josa_conditions_and_adverbs() {
         "위원회로도",
         "사업자가",
         "사업자의",
+        // 조사 `의` 누수 (#893): 법령명·`사업주`·`연합회` 뒤 `의`.
+        "건축법의",
+        "사업주의",
+        "연합회의",
         "근로자가",
         "신청인도",
         "법무부의",
@@ -308,5 +312,45 @@ fn relation_legal_terms_count_as_standard_terms_and_self_mapping_is_ambiguous() 
             !t4.substitutions.is_empty(),
             "단일 부정 비고가 동음이의어로 오판됨: {note} {vs4:?}"
         );
+    }
+}
+
+#[test]
+fn spaced_non_synonym_record_merges_with_synonym_candidate() {
+    // 공백 포함 비동의어 레코드가 동의어 후보와 trim 기준으로 병합되어
+    // 충돌이 드러나야 한다 (#893). 순서가 바뀌어도 같다.
+    for relations in [
+        vec![
+            rel("쪼개거나", "분할"),
+            {
+                let mut r = rel(" 쪼개거나 ", " 분할 ");
+                r.rel_cd = REL_ANTONYM.into();
+                r.rel_name = "반의어".into();
+                r
+            },
+        ],
+        vec![
+            {
+                let mut r = rel(" 쪼개거나 ", " 분할 ");
+                r.rel_cd = REL_ANTONYM.into();
+                r.rel_name = "반의어".into();
+                r
+            },
+            rel("쪼개거나", "분할"),
+        ],
+    ] {
+        let (table, verdicts) = run_gate(
+            &[],
+            &relations,
+            &[fail("주식의 쪼개거나 또는 병합")],
+            1,
+        );
+        assert!(
+            table.substitutions.is_empty(),
+            "공백 비동의어 충돌이 병합되지 않음: {table:?} {verdicts:?}"
+        );
+        assert_eq!(verdicts.len(), 1, "병합되지 않은 판정: {verdicts:?}");
+        assert_eq!(verdicts[0].rule, "S:쪼개거나->분할");
+        assert!(!verdicts[0].ok);
     }
 }

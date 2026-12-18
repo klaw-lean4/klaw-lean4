@@ -656,7 +656,9 @@ fn has_josa_ending(phrase: &str) -> bool {
         "휘도", "채도", "감도", "반도", "군도", "열도",
         // -의
         "회의", "심의", "합의", "동의", "협의", "결의", "발의", "질의", "건의", "토의", "논의",
-        "이의", "주의", "명의", "혐의", "정의", "전의", "수의", "한의", "법의",
+        "이의", "주의", "명의", "혐의", "정의", "전의", "수의", "한의",
+        // `법의`는 명사 머리로 굳은 꼴이 드물어 넣지 않는다. `건축법의`처럼
+        // 법령명+조사 `의`가 통과하는 누수를 막는다 (#893).
         // -만
         "항만", "불만", "태만", "미만",
     ];
@@ -664,6 +666,9 @@ fn has_josa_ending(phrase: &str) -> bool {
         "위원회의", "위원회로", "위원회로도", "심의회의", "심의회로", "심의회로도", "이사회의",
         "이사회로", "이사회로도", "협의회의", "협의회로", "협의회로도", "읍면동의", "행정동의",
         "법정동의",
+        // `사업주`·`연합회`에 조사 `의`가 붙은 꼴이 `주의`·`회의` 명사 머리로
+        // 통과하지 않게 한다 (#893). `죄형법정주의`·`국무회의`는 그대로 허용한다.
+        "사업주의", "연합회의",
     ];
     fn is_exempt_noun_head(w: &str, cs_len: usize) -> bool {
         if EXACT_E2_NOUNS.contains(&w) {
@@ -1233,16 +1238,24 @@ pub fn run_gate(
     // 동일 (find, to) 중복 제거 — 동음이의어·비동의어 충돌을 순서와 무관하게 보수적으로 병합
     let mut sub_cands_map: BTreeMap<(String, String), AggSubCand> = BTreeMap::new();
     for rel in relations {
-        if !sub_fails.iter().any(|r| r.text.contains(&rel.daily_term)) {
+        // `targets_by_find`와 같은 trim 기준으로 사전 필터·병합 키를 맞춘다.
+        // 공백 포함 비동의어 레코드가 동의어 후보와 병합되지 않아 충돌이
+        // 누락되는 것을 막는다 (#893).
+        let daily = rel.daily_term.trim();
+        let legal = rel.legal_term.trim();
+        if daily.is_empty() || legal.is_empty() {
+            continue;
+        }
+        if !sub_fails.iter().any(|r| r.text.contains(daily)) {
             continue;
         }
         let rel_cd = effective_rel_cd(rel);
         let is_hom = rel.homonym
             || note_marks_homonym(&rel.note)
-            || homonym_daily_names.contains(rel.daily_term.trim())
-            || homonym_legal_names.contains(rel.legal_term.trim());
+            || homonym_daily_names.contains(daily)
+            || homonym_legal_names.contains(legal);
         sub_cands_map
-            .entry((rel.daily_term.clone(), rel.legal_term.clone()))
+            .entry((daily.to_string(), legal.to_string()))
             .and_modify(|e| {
                 e.homonym |= is_hom;
                 if rel_cd != REL_SYNONYM && (e.rel_cd == REL_SYNONYM || rel_cd < e.rel_cd) {
@@ -1256,8 +1269,8 @@ pub fn run_gate(
                 }
             })
             .or_insert_with(|| AggSubCand {
-                find: rel.daily_term.clone(),
-                to: rel.legal_term.clone(),
+                find: daily.to_string(),
+                to: legal.to_string(),
                 rel_id: rel.rel_id.clone(),
                 rel_cd,
                 source: rel.source.clone(),
