@@ -10,6 +10,41 @@ use klaw_gpu::{
 };
 use klaw_norm::cert::solve_norm_sat_batch_cpu;
 
+/// `KLAW_ASSERT_BACKEND` 요구 백엔드. 빈 값은 미설정으로 본다.
+fn assert_backend_req() -> Option<String> {
+    std::env::var("KLAW_ASSERT_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 실행 백엔드별 개수를 출력한다. 요구 백엔드가 있으면 CPU 폴백 결과와
+/// GPU 커널 미실행을 실패로 처리하고, 현재 컨텍스트 종류까지 대조한다.
+fn assert_gpu_parity(gpu: usize, cpu_fallback: usize) {
+    eprintln!("klaw-gpu parity[norm-sat]: gpu={gpu} cpu_fallback={cpu_fallback}");
+    if gpu == 0 {
+        eprintln!("klaw-gpu parity[norm-sat]: GPU kernel was NOT exercised; CPU fallback parity only");
+    }
+    if let Some(req_be) = assert_backend_req() {
+        assert_eq!(
+            cpu_fallback, 0,
+            "GPU parity required[norm-sat]: {cpu_fallback} outcomes used CpuFallback"
+        );
+        assert!(
+            gpu > 0,
+            "GPU parity required[norm-sat]: GPU kernel was NOT exercised (gpu=0)"
+        );
+        let ctx = global_gpu_context()
+            .expect("expected active GPU backend, but no GPU adapter was initialized");
+        assert_eq!(
+            ctx.backend_kind().as_str(),
+            req_be,
+            "expected active GPU backend {req_be}, got {}",
+            ctx.backend_kind().as_str()
+        );
+    }
+}
+
 fn xorshift64(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x << 13;
@@ -140,22 +175,7 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
         }
     }
     assert!(sat_cnt > 50 && unsat_cnt > 100);
-    eprintln!("klaw-gpu parity: gpu={gpu_count} cpu_fallback={cpu_fallback_count}");
-    if gpu_count == 0 {
-        eprintln!("klaw-gpu parity: GPU kernel was NOT exercised; CPU fallback parity only");
-    }
-    if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
-        assert_eq!(
-            cpu_fallback_count, 0,
-            "GPU parity required: {cpu_fallback_count} outcomes used CpuFallback"
-        );
-        assert!(
-            gpu_count > 0,
-            "GPU parity required: GPU kernel was NOT exercised (gpu=0)"
-        );
-        let ctx = global_gpu_context().expect("expected hardware GPU context");
-        assert_eq!(ctx.backend_kind().as_str(), req_be.trim());
-    }
+    assert_gpu_parity(gpu_count, cpu_fallback_count);
 }
 
 #[test]

@@ -11,13 +11,50 @@ use klaw_gpu::{
     cyk_parse_batch, decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
     earley_parse_wire_req_with_backends, global_gpu_context, grammar_sha256,
     lattice_to_pos_masks, release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen,
-    EarleyBackend, EarleyJobPayload, EarleyPayloadError,
+    CykBackend, EarleyBackend, EarleyJobPayload, EarleyPayloadError,
 };
 use klaw_knp::np::{gram_only, K};
 use ksem_earley::{extract_dag, recognize_with};
 use ksem_front::grammar::{compute_tags, TABLES};
 use ksem_front::lexer::{clean, clauses, lex_pred, lex_refs, sentences};
 use ksem_front::py::split_ws;
+
+/// `KLAW_ASSERT_BACKEND` 요구 백엔드. 빈 값은 미설정으로 본다.
+fn assert_backend_req() -> Option<String> {
+    std::env::var("KLAW_ASSERT_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 실행 백엔드별 개수를 출력한다. 요구 백엔드가 있으면 CPU 폴백 결과와
+/// GPU 커널 미실행을 실패로 처리하고, 현재 컨텍스트 종류까지 대조한다.
+fn assert_gpu_parity(label: &str, gpu: usize, cpu_fastpath: usize, cpu_fallback: usize) {
+    eprintln!(
+        "klaw-gpu parity[{label}]: gpu={gpu} cpu_fastpath={cpu_fastpath} cpu_fallback={cpu_fallback}"
+    );
+    if gpu == 0 {
+        eprintln!("klaw-gpu parity[{label}]: GPU kernel was NOT exercised; CPU fallback parity only");
+    }
+    if let Some(req_be) = assert_backend_req() {
+        assert_eq!(
+            cpu_fallback, 0,
+            "GPU parity required[{label}]: {cpu_fallback} outcomes used CpuFallback"
+        );
+        assert!(
+            gpu > 0,
+            "GPU parity required[{label}]: GPU kernel was NOT exercised (gpu=0)"
+        );
+        let ctx = global_gpu_context()
+            .expect("expected active GPU backend, but no GPU adapter was initialized");
+        assert_eq!(
+            ctx.backend_kind().as_str(),
+            req_be,
+            "expected active GPU backend {req_be}, got {}",
+            ctx.backend_kind().as_str()
+        );
+    }
+}
 
 fn sentence_to_tag_lattices(raw: &str) -> Vec<(Vec<Vec<usize>>, &'static str)> {
     let cleaned = clean(raw, false);
@@ -216,6 +253,15 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
     let (resp, backends) =
         earley_parse_wire_req_with_backends(&decoded.grammar, &decoded.request).expect("KEB2 실행");
     assert_eq!(backends.len(), sents.len());
+    let (mut gpu_count, mut cpu_fastpath_count, mut cpu_fallback_count) = (0usize, 0usize, 0usize);
+    for backend in &backends {
+        match backend {
+            EarleyBackend::Gpu => gpu_count += 1,
+            EarleyBackend::CpuFastPath => cpu_fastpath_count += 1,
+            EarleyBackend::CpuFallback => cpu_fallback_count += 1,
+        }
+    }
+    assert_gpu_parity("earley-wire", gpu_count, cpu_fastpath_count, cpu_fallback_count);
     assert_eq!(resp, earley_parse_wire_req(g, &req).expect("KEB1 직접 실행"));
 
     // CPU 참조 구현(ksem-earley)과 parsed/best_prefix/DAG 노드 번호까지 일치해야 한다.
@@ -248,8 +294,8 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
     let pairs = collect_corpus_lattices();
     assert!(pairs.len() >= 100);
 
-    let ctx = global_gpu_context();
-    if let Some(ctx) = &ctx {
+    // 컨텍스트를 쥐고 있으면 뒤의 release·재초기화가 실제로 회수되지 않으므로 바로 놓는다.
+    if let Some(ctx) = global_gpu_context() {
         eprintln!(
             "klaw-gpu active adapter: {} (backend={}, {:?}, {:?})",
             ctx.adapter_info.name,
@@ -308,29 +354,7 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
             EarleyBackend::CpuFallback => cpu_fallback_count += 1,
         }
     }
-    eprintln!(
-        "klaw-gpu parity: gpu={gpu_count} cpu_fastpath={cpu_fastpath_count} cpu_fallback={cpu_fallback_count}"
-    );
-    if gpu_count == 0 {
-        eprintln!("klaw-gpu parity: GPU kernel was NOT exercised; CPU fallback parity only");
-    }
-    if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
-        assert_eq!(
-            cpu_fallback_count, 0,
-            "GPU parity required: {cpu_fallback_count} outcomes used CpuFallback"
-        );
-        assert!(
-            gpu_count > 0,
-            "GPU parity required: GPU kernel was NOT exercised (gpu=0)"
-        );
-        let ctx = ctx.expect("expected active GPU backend, but no GPU adapter was initialized");
-        assert_eq!(
-            ctx.backend_kind().as_str(),
-            req_be.trim(),
-            "expected active GPU backend {req_be}, got {}",
-            ctx.backend_kind().as_str()
-        );
-    }
+    assert_gpu_parity("earley", gpu_count, cpu_fastpath_count, cpu_fallback_count);
 }
 
 #[test]
@@ -373,7 +397,13 @@ fn cyk_batch_matches_klaw_knp_gram_only_100_percent() {
 
     let got = cyk_parse_batch(&samples);
     assert_eq!(got.len(), samples.len());
-    for (i, (us, (res, _backend))) in samples.iter().zip(got.iter()).enumerate() {
+    let (mut gpu_count, mut cpu_fastpath_count, mut cpu_fallback_count) = (0usize, 0usize, 0usize);
+    for (i, (us, (res, backend))) in samples.iter().zip(got.iter()).enumerate() {
+        match backend {
+            CykBackend::Gpu => gpu_count += 1,
+            CykBackend::CpuFastPath => cpu_fastpath_count += 1,
+            CykBackend::CpuFallback => cpu_fallback_count += 1,
+        }
         let cpu = gram_only(us);
         assert_eq!(res.ok, cpu.ok, "cyk ok mismatch at {i}");
         assert_eq!(res.why, cpu.why, "cyk why mismatch at {i}");
@@ -381,6 +411,7 @@ fn cyk_batch_matches_klaw_knp_gram_only_100_percent() {
         assert_eq!(res.readings, cpu.readings, "cyk readings mismatch at {i}");
         assert_eq!(res.heads, cpu.heads, "cyk heads mismatch at {i}");
     }
+    assert_gpu_parity("cyk", gpu_count, cpu_fastpath_count, cpu_fallback_count);
 }
 
 /// GPU 러너에서는 `KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> cargo test --release --manifest-path rust/klaw-gpu/Cargo.toml -- --ignored`로 실제 GPU 패리티를 검증한다.
@@ -432,24 +463,7 @@ fn earley_100k_sentences_gpu_streaming_zero_diff() {
             EarleyBackend::CpuFallback => cpu_fallback_count += 1,
         }
     }
-    eprintln!(
-        "klaw-gpu parity: gpu={gpu_count} cpu_fastpath={cpu_fastpath_count} cpu_fallback={cpu_fallback_count}"
-    );
-    if gpu_count == 0 {
-        eprintln!("klaw-gpu parity: GPU kernel was NOT exercised; CPU fallback parity only");
-    }
-    if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
-        assert_eq!(
-            cpu_fallback_count, 0,
-            "GPU parity required: {cpu_fallback_count} outcomes used CpuFallback"
-        );
-        assert!(
-            gpu_count > 0,
-            "GPU parity required: GPU kernel was NOT exercised (gpu=0)"
-        );
-        let ctx = global_gpu_context().expect("expected hardware GPU context");
-        assert_eq!(ctx.backend_kind().as_str(), req_be.trim());
-    }
+    assert_gpu_parity("earley-100k", gpu_count, cpu_fastpath_count, cpu_fallback_count);
     eprintln!(
         "klaw-gpu 100k sentences zero-diff OK in {:.2}s (gpu_executed={}/{})",
         elapsed.as_secs_f64(),
