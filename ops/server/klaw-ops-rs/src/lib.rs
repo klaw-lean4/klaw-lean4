@@ -1568,9 +1568,12 @@ impl DiscordClient {
             timeout,
         ) {
             Ok(v) => v,
-            // 명시적 숫자 채널 ID 가 주어졌고 길드 채널 목록 조회가 권한·경로 등 비일시 오류로 실패하면
-            // 숫자 채널 ID 로 직접 전송을 시도할 수 있게 폴백한다(429·5xx 일시 오류는 상위 재시도로 넘긴다).
-            Err(e) if pure_digits && !e.retryable => return Ok(chan_name.to_string()),
+            // 명시적 숫자 채널 ID 가 주어졌으면 길드 채널 목록 조회가 어떤 오류로 실패하든
+            // (권한·경로 등 비일시 오류는 물론 429·5xx·네트워크 일시 오류까지) 숫자 채널 ID 로
+            // 직접 전송을 시도할 수 있게 폴백한다. 조회 성공 시에는 숫자 채널명 우선 규칙을
+            // 그대로 따르되, 조회 실패만으로 알림을 소실시키지 않는다. 전송 자체가 일시 오류로
+            // 실패하면 상위 재시도가 그 오류를 보고 다시 보낸다.
+            Err(_) if pure_digits => return Ok(chan_name.to_string()),
             Err(e) => return Err(e),
         };
         if let Some(arr) = chans.as_arr() {
@@ -2183,6 +2186,42 @@ mod lib_tests {
         assert_eq!(numeric_name, "777", "숫자 채널명은 ID 가 아니라 이름으로 먼저 찾아야 한다");
         assert_eq!(numeric_missing, "999");
         assert!(voice.contains("찾을 수 없"), "voice={voice}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_find_channel_numeric_id_falls_back_on_retryable_error_887() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("chan429");
+        // 길드 채널 목록 조회가 429(재시도 가능)·503 으로 실패해도 숫자 채널 ID 는 폴백한다.
+        for (tag, code) in [("429", "429"), ("503", "503")] {
+            let fake = dir.join(format!("curl-{tag}"));
+            fs::write(
+                &fake,
+                format!(
+                    "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' '{{\"message\":\"busy\"}}'\nprintf '%s\\n' '{code}'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let prev = env::var_os("KLAW_CURL_BIN");
+            env::set_var("KLAW_CURL_BIN", &fake);
+            let client = DiscordClient { token: "t".into(), guild: "1".into(), channel: None };
+            let numeric = client.find_channel_id("1234567890");
+            let named = client.find_channel_id("notice");
+            match prev {
+                Some(v) => env::set_var("KLAW_CURL_BIN", v),
+                None => env::remove_var("KLAW_CURL_BIN"),
+            }
+            assert_eq!(
+                numeric.unwrap(),
+                "1234567890",
+                "HTTP {code} 에서도 숫자 채널 ID 로 폴백해야 한다"
+            );
+            assert!(named.is_err(), "이름 채널은 조회 실패를 그대로 드러내야 한다");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

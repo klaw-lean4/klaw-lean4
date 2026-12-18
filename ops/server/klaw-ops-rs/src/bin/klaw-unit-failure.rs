@@ -791,13 +791,15 @@ fn props_match_observed(props: &BTreeMap<String, String>, obs: &Observed) -> boo
 
 /// 상태 설정 파일을 읽는다. 읽기 실패는 '설정 없음'과 구분해 경고로 돌려준다(#887).
 ///
-/// `status.env` 의 값이 `health.env` 를 덮지 않도록 health.env 를 나중에 얹고, 빈 값은 기존 값을 지우지 않는다.
+/// 우선순위는 `unit-failure.env` > `health.env` > `status.env` 다. 뒤에 얹은 파일이 앞 파일을
+/// 덮고, 빈 값은 기존 값을 지우지 않는다. 전용 파일(`unit-failure.env`)에만 설정을 둬도
+/// 경고 없이 무시되지 않도록 반드시 읽는다.
 fn load_config(home: &Path) -> (BTreeMap<String, String>, Vec<String>, bool) {
     let mut cfg: BTreeMap<String, String> = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut read_error = false;
     let cfg_dir = home.join(".config/klaw");
-    for name in ["status.env", "health.env"] {
+    for name in ["status.env", "health.env", "unit-failure.env"] {
         let path = cfg_dir.join(name);
         match read_env_file_bounded(&path, CONFIG_MAX_BYTES) {
             Ok(Some(m)) => {

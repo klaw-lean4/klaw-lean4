@@ -872,6 +872,57 @@ fn config_merge_and_channel_resolution_follow_health_and_env_887() {
         fx.curl_urls()
     );
 
+    // 전용 unit-failure.env 가 health.env·status.env 보다 우선한다.
+    fx.reset_curl_log();
+    fs::write(
+        fx.home.join(".config/klaw/unit-failure.env"),
+        "CHANNEL=555\n",
+    )
+    .unwrap();
+    let out = fx.run(
+        &["klaw-test.service"],
+        &[
+            ("DISCORD_BOT_TOKEN", "test-token"),
+            ("DISCORD_GUILD_ID", "1"),
+            ("KLAW_CURL_BIN", fx.curl.to_str().unwrap()),
+            ("KLAW_UNIT_FAILURE_MIN_GAP_SEC", "0"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        fx.curl_urls()
+            .iter()
+            .any(|u| u.contains("/channels/555/messages")),
+        "urls={:?}",
+        fx.curl_urls()
+    );
+
+    // unit-failure.env 의 빈 CHANNEL 은 health.env 값을 지우지 않는다.
+    fx.reset_curl_log();
+    fs::write(
+        fx.home.join(".config/klaw/unit-failure.env"),
+        "CHANNEL=\n",
+    )
+    .unwrap();
+    let out = fx.run(
+        &["klaw-test.service"],
+        &[
+            ("DISCORD_BOT_TOKEN", "test-token"),
+            ("DISCORD_GUILD_ID", "1"),
+            ("KLAW_CURL_BIN", fx.curl.to_str().unwrap()),
+            ("KLAW_UNIT_FAILURE_MIN_GAP_SEC", "0"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        fx.curl_urls()
+            .iter()
+            .any(|u| u.contains("/channels/111/messages")),
+        "urls={:?}",
+        fx.curl_urls()
+    );
+    fs::remove_file(fx.home.join(".config/klaw/unit-failure.env")).unwrap();
+
     // 환경 변수 CHANNEL 이 설정 파일보다 우선한다.
     fx.reset_curl_log();
     let out = fx.run(

@@ -35,7 +35,8 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려�
 설정 파일은 `~/.config/klaw/` 에 있습니다.
 
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
-- `health.env`: `SKIP`(뺄 유닛), `CHANNEL`(실패 알림기는 `unit-failure.env`·`health.env` 를 `status.env` 보다 우선하고, 빈 값은 기존 값을 지우지 않으며, 환경 변수 `CHANNEL`·`discord.env` 의 `CHANNEL` 도 읽습니다, #887)
+- `health.env`: `SKIP`(뺄 유닛), `CHANNEL`(실패 알림기는 `unit-failure.env` > `health.env` > `status.env` 순으로 우선하고, 빈 값은 기존 값을 지우지 않으며, 환경 변수 `CHANNEL`·`discord.env` 의 `CHANNEL` 도 읽습니다, #887)
+- `unit-failure.env`: 실패 알림기 전용 설정(`CHANNEL` 등). `health.env`·`status.env` 보다 우선합니다.
 - Discord 보고는 `~/.config/klaw/discord.env`의 `DISCORD_BOT_TOKEN`·`DISCORD_GUILD_ID`(또는 같은 이름 환경변수)가 있을 때 켜집니다. 없으면 로그만 남깁니다(#903: 안내만 있고 읽는 코드가 없던 `DCARD_DIR`·`MENTION` 은 지웠습니다).
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_DYNAMIC`(기본 켜짐, `0`·`false`·`off`·`no`·`disabled` 로 끔), `QUEUE_LOG_CAPTURE`(기본 켜짐, 같은 거짓 값으로 실시간 로그 캡처 끔), `QUEUE_NOTIFY_WEBHOOK` 또는 `KLAW_NOTIFY_WEBHOOK`(종료 알림 웹훅 주소, 프로세스 환경변수에서도 읽음)
 - `queue-board.env`: `CHANNEL`, `REPO`(owner/repo 형식만 이슈 링크로 씀), `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김, 최대 `50`), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`, `20`~`200`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`·`false`·`off`·`disabled`이면 끔. 해석할 수 없는 값은 경고 후 기본값), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, `15`~`3600`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`). 상태는 `queue-board.json` 에 두고 고칠 때마다 `.bak` 사본을 함께 남깁니다(손상되면 사본으로 복구). `--print` 는 Discord 에 게시하지 않고 한 번만 렌더링하며, 스냅샷을 얻지 못하면 종료 코드 `1` 로 끝납니다.
