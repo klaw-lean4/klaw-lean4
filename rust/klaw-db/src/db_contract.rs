@@ -532,16 +532,23 @@ fn schema_rejects_empty_ranges_negative_numbers_and_unlogged_failures() {
     }
 }
 
-/// 함수 정의부터 다음 함수 정의 전까지의 본문을 잘라낸다.
+/// 함수 정의부터 달러 인용 본문 끝(`$fn$;`)까지를 잘라낸다. 뒤에 끼어든
+/// 다른 문장이나 문자열 리터럴 안의 계약 문장으로 통과하지 않게 한다.
 fn function_body<'a>(sql: &'a str, header: &str) -> &'a str {
-    let start_pos = sql
-        .find(header)
-        .unwrap_or_else(|| panic!("{header} 함수가 없음"));
-    let after_start = start_pos + 1;
-    let end_pos = sql[after_start..]
-        .find("CREATE OR REPLACE FUNCTION")
-        .map(|rel| after_start + rel)
-        .unwrap_or(sql.len());
+    assert_eq!(
+        sql.matches(header).count(),
+        1,
+        "{header} 정의가 정확히 하나여야 함"
+    );
+    let start_pos = sql.find(header).unwrap();
+    let body_start = sql[start_pos..]
+        .find("$fn$")
+        .map(|rel| start_pos + rel + "$fn$".len())
+        .unwrap_or_else(|| panic!("{header} 본문 시작이 없음"));
+    let end_pos = sql[body_start..]
+        .find("$fn$;")
+        .map(|rel| body_start + rel + "$fn$;".len())
+        .unwrap_or_else(|| panic!("{header} 본문 끝이 없음"));
     &sql[start_pos..end_pos]
 }
 
@@ -586,6 +593,17 @@ fn outbox_contract_is_serialized_monotonic_and_prunable() {
     assert!(
         prune_body.contains("v_up_to := LEAST(keep_seq, v_up_to);"),
         "keep_seq 가 min(last_seq) 상한을 넘지 못하게 캡하지 않음"
+    );
+    // 순서도 계약이다: 잠금 뒤 max(seq), min·캡 뒤 DELETE.
+    let lock_pos = start_seq_body.find("pg_advisory_xact_lock").unwrap();
+    let max_pos = start_seq_body.find("max(seq)").unwrap();
+    assert!(lock_pos < max_pos, "start_seq 가 잠금 전에 max(seq) 를 읽음");
+    let min_pos = prune_body.find("min(last_seq)").unwrap();
+    let cap_pos = prune_body.find("LEAST(keep_seq").unwrap();
+    let delete_pos = prune_body.find("DELETE FROM public.es_outbox").unwrap();
+    assert!(
+        min_pos < cap_pos && cap_pos < delete_pos,
+        "prune 상한 계산 순서가 DELETE 뒤에 있음"
     );
 }
 

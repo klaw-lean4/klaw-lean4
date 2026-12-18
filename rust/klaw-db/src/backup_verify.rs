@@ -69,12 +69,12 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
         let law_id = t.get("law_id").and_then(Value::as_str).unwrap_or("");
         let eff = t.get("eff").and_then(Value::as_str).unwrap_or("");
         // 시행일 이후 유예 조문(valid 하한이 시행일 뒤)도 대조에 넣기 위해
-        // valid 구간으로 거르지 않고 해당 법령의 조문 전체를 해시한다.
+        // valid 구간으로 거르지 않고 해당 판본(mst)의 조문 전체를 해시한다.
         let _ = eff;
         let rows = pg.query_json(&format!(
             "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5, valid::text AS valid FROM public.article \
-             WHERE law_id = {} ORDER BY mst, part, jo, jo_br, ord",
-            sql_quote_str(law_id)
+             WHERE mst::text = {} ORDER BY mst, part, jo, jo_br, ord",
+            sql_quote_str(mst)
         ))?;
         let payload = serde_json::to_string(&rows)?;
         digests.insert(
@@ -90,9 +90,10 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
 /// 거짓 실패나 우연한 통과가 날 수 있어, `REPEATABLE READ READ ONLY`
 /// 트랜잭션 안의 한 질의로 함께 받는다.
 struct InstanceSnapshot {
-    db_identity: Option<(String, String)>,
+    db_identity: (String, String),
     counts: BTreeMap<String, i64>,
-    hash_rows: Vec<(String, String)>,
+    // (hash, kind, computed)
+    hash_rows: Vec<(String, String, String)>,
     hash_total: i64,
     pit: BTreeMap<String, String>,
     pit_total: i64,
@@ -112,8 +113,8 @@ fn snapshot_sql(hash_sample: usize, pit_sample: usize) -> String {
          ),\n\
          hash_total AS (SELECT count(*)::bigint AS n FROM public.raw_doc),\n\
          hash_rows AS (\n\
-           SELECT COALESCE(json_agg(json_build_object('hash', s.hash, 'computed', encode(sha256(s.xml), 'hex'))), '[]'::json) AS v\n\
-           FROM (SELECT hash, xml FROM public.raw_doc ORDER BY hash, kind LIMIT {hash_sample}) s\n\
+           SELECT COALESCE(json_agg(json_build_object('hash', s.hash, 'kind', s.kind, 'computed', encode(sha256(s.xml), 'hex'))), '[]'::json) AS v\n\
+           FROM (SELECT hash, kind, xml FROM public.raw_doc ORDER BY hash, kind LIMIT {hash_sample}) s\n\
          ),\n\
          pit_total AS (SELECT count(*)::bigint AS n FROM public.law_version WHERE effective IS NOT NULL),\n\
          pit_targets AS (\n\
@@ -130,7 +131,7 @@ fn snapshot_sql(hash_sample: usize, pit_sample: usize) -> String {
                SELECT json_agg(r)\n\
                FROM (SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5, valid::text AS valid\n\
                      FROM public.article\n\
-                     WHERE law_id = t.law_id\n\
+                     WHERE mst::text = t.mst\n\
                      ORDER BY mst, part, jo, jo_br, ord) r\n\
              ), '[]'::json)\n\
            )), '[]'::json) AS v\n\
@@ -182,9 +183,25 @@ fn parse_snapshot_json(v: &Value) -> Result<InstanceSnapshot> {
         .ok_or_else(|| anyhow::anyhow!("스냅샷 결과에 hash_rows 배열이 없습니다"))?;
     let mut hash_rows = Vec::with_capacity(hash_rows_val.len());
     for row in hash_rows_val {
-        let h = row.get("hash").and_then(Value::as_str).unwrap_or("");
-        let c = row.get("computed").and_then(Value::as_str).unwrap_or("");
-        hash_rows.push((h.to_string(), c.to_string()));
+        let h = row
+            .get("hash")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("스냅샷 hash_rows 항목에 hash 가 없습니다"))?;
+        let kind = row
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("스냅샷 hash_rows 항목에 kind 가 없습니다"))?;
+        let c = row
+            .get("computed")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("스냅샷 hash_rows 항목에 computed 가 없습니다"))?;
+        hash_rows.push((h.to_string(), kind.to_string(), c.to_string()));
+    }
+    if hash_rows.len() as i64 > hash_total || hash_total != counts["raw_doc"] {
+        bail!("스냅샷 hash_rows·hash_total·counts.raw_doc 가 서로 어긋납니다");
     }
     let pit_total = obj
         .get("pit_total")
@@ -210,26 +227,28 @@ fn parse_snapshot_json(v: &Value) -> Result<InstanceSnapshot> {
             hex::encode(Sha256::digest(payload.as_bytes())),
         );
     }
-    let db_identity = match obj.get("db_identity") {
-        None | Some(Value::Null) => None,
-        Some(id_val) => {
-            let id_obj = id_val
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("스냅샷 db_identity 가 객체가 아닙니다: {id_val}"))?;
-            let datname = id_obj
-                .get("datname")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let started = id_obj
-                .get("postmaster_started_at")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            match (datname, started) {
-                (Some(d), Some(s)) => Some((d.to_string(), s.to_string())),
-                _ => None,
-            }
-        }
-    };
+    // 스냅샷 SQL 이 항상 내보내는 값이므로 누락·빈 값은 손상으로 보고
+    // 오류로 올린다. None 으로 접으면 같은 DB 동일성 검사를 우회한다.
+    if pit.len() as i64 > pit_total {
+        bail!("스냅샷 pit_rows 가 pit_total 보다 많습니다");
+    }
+    let id_obj = obj
+        .get("db_identity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 db_identity 객체가 없습니다"))?;
+    let datname = id_obj
+        .get("datname")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("스냅샷 db_identity.datname 이 비어 있습니다"))?;
+    let started = id_obj
+        .get("postmaster_started_at")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("스냅샷 db_identity.postmaster_started_at 이 비어 있습니다")
+        })?;
+    let db_identity = (datname.to_string(), started.to_string());
     Ok(InstanceSnapshot {
         db_identity,
         counts,
@@ -252,28 +271,35 @@ fn fetch_instance_snapshot(
 /// 인스턴스 간 해시 집합 대조. 정렬된 다중집합이 같은지와, 한쪽에만 있는
 /// 해시 예시를 돌려준다.
 fn compare_hash_sets(
-    live_rows: &[(String, String)],
-    restored_rows: &[(String, String)],
+    live_rows: &[(String, String, String)],
+    restored_rows: &[(String, String, String)],
 ) -> (bool, Vec<String>, Vec<String>) {
-    let mut live_set: Vec<&str> = live_rows.iter().map(|(h, _)| h.as_str()).collect();
-    let mut restored_set: Vec<&str> = restored_rows.iter().map(|(h, _)| h.as_str()).collect();
-    live_set.sort_unstable();
-    restored_set.sort_unstable();
-    let matched = live_set == restored_set;
-    let live_lookup: std::collections::BTreeSet<&str> = live_set.iter().copied().collect();
-    let restored_lookup: std::collections::BTreeSet<&str> =
-        restored_set.iter().copied().collect();
-    let only_live = live_lookup
-        .difference(&restored_lookup)
-        .take(10)
-        .map(|h| h.to_string())
-        .collect();
-    let only_restored = restored_lookup
-        .difference(&live_lookup)
-        .take(10)
-        .map(|h| h.to_string())
-        .collect();
-    (matched, only_live, only_restored)
+    // raw_doc 키가 (hash, kind) 이므로 쌍으로 대조하고, 중복 개수 차이도
+    // 진단에 드러나게 개수 맵으로 차집합을 구한다.
+    fn counts<'a>(
+        rows: &'a [(String, String, String)],
+    ) -> BTreeMap<(&'a str, &'a str), usize> {
+        let mut map: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (h, kind, _) in rows {
+            *map.entry((h.as_str(), kind.as_str())).or_default() += 1;
+        }
+        map
+    };
+    let live_counts = counts(live_rows);
+    let restored_counts = counts(restored_rows);
+    let matched = live_counts == restored_counts;
+    let only = |a: &BTreeMap<(&str, &str), usize>, b: &BTreeMap<(&str, &str), usize>| {
+        a.iter()
+            .filter(|(key, n)| b.get(key).copied().unwrap_or(0) < **n)
+            .take(10)
+            .map(|((h, kind), _)| format!("{h}:{kind}"))
+            .collect::<Vec<_>>()
+    };
+    (
+        matched,
+        only(&live_counts, &restored_counts),
+        only(&restored_counts, &live_counts),
+    )
 }
 
 fn evaluate_pit_digests(
@@ -324,13 +350,11 @@ pub fn compare_instances_with_options(
     }
     let live = fetch_instance_snapshot(live_pg, hash_sample, pit_sample)?;
     let restored = fetch_instance_snapshot(restored_pg, hash_sample, pit_sample)?;
-    if let (Some(live_id), Some(restored_id)) = (&live.db_identity, &restored.db_identity) {
-        if live_id == restored_id {
-            bail!(
-                "live 와 restored 가 같은 실행 중 PostgreSQL 데이터베이스({})를 가리킵니다. 서로 다른 인스턴스를 지정하세요",
-                live_id.0
-            );
-        }
+    if live.db_identity == restored.db_identity {
+        bail!(
+            "live 와 restored 가 같은 실행 중 PostgreSQL 데이터베이스({})를 가리킵니다. 서로 다른 인스턴스를 지정하세요",
+            live.db_identity.0
+        );
     }
     let live_counts = live.counts;
     let restored_counts = restored.counts;
@@ -343,14 +367,14 @@ pub fn compare_instances_with_options(
     let bad: Vec<String> = restored
         .hash_rows
         .iter()
-        .filter(|(h, c)| h != c)
-        .map(|(h, _)| h.clone())
+        .filter(|(h, _, c)| h != c)
+        .map(|(h, _, _)| h.clone())
         .collect();
     let live_bad: Vec<String> = live
         .hash_rows
         .iter()
-        .filter(|(h, c)| h != c)
-        .map(|(h, _)| h.clone())
+        .filter(|(h, _, c)| h != c)
+        .map(|(h, _, _)| h.clone())
         .collect();
     let hash_checked = restored.hash_rows.len();
     // 각 DB 내부 자기 해시 일치만으로는 내용이 다른 복원을 잡지 못하므로,
@@ -363,6 +387,8 @@ pub fn compare_instances_with_options(
     let hash_scope = if hash_sampled { "sample" } else { "full" };
     let hash_res = json!({
         "checked": hash_checked,
+        "checked_live": live.hash_rows.len(),
+        "checked_restored": restored.hash_rows.len(),
         "live_checked": live.hash_rows.len(),
         "mismatches": bad.len(),
         "live_mismatches": live_bad.len(),
@@ -386,6 +412,8 @@ pub fn compare_instances_with_options(
     let pit_scope = if pit_sampled { "sample" } else { "full" };
     let pit_res = json!({
         "checked": pit_checked,
+        "checked_live": live_pit.len(),
+        "checked_restored": restored_pit.len(),
         "total_live": live.pit_total,
         "total_restored": restored.pit_total,
         "sampled": pit_sampled,
@@ -419,6 +447,7 @@ pub fn compare_instances_with_options(
         "pit_total_live": live.pit_total,
         "pit_total_restored": restored.pit_total,
         "full_verification": full_verification,
+        "full_scope": full_verification,
         "sample_only": !full_verification,
         "sampled": !full_verification,
         "verification_scope": if full_verification { "full" } else { "sample" },
@@ -690,26 +719,41 @@ mod tests {
     #[test]
     fn hash_sets_are_compared_across_instances_884() {
         let live = vec![
-            ("a".to_string(), "a".to_string()),
-            ("b".to_string(), "b".to_string()),
+            ("a".to_string(), "law".to_string(), "a".to_string()),
+            ("b".to_string(), "law".to_string(), "b".to_string()),
         ];
         // 행 수가 같고 각자 자기 해시가 성립해도 집합이 다르면 실패다.
         let restored = vec![
-            ("a".to_string(), "a".to_string()),
-            ("c".to_string(), "c".to_string()),
+            ("a".to_string(), "law".to_string(), "a".to_string()),
+            ("c".to_string(), "law".to_string(), "c".to_string()),
         ];
         let (matched, only_live, only_restored) = compare_hash_sets(&live, &restored);
         assert!(!matched);
-        assert_eq!(only_live, vec!["b"]);
-        assert_eq!(only_restored, vec!["c"]);
+        assert_eq!(only_live, vec!["b:law"]);
+        assert_eq!(only_restored, vec!["c:law"]);
 
         let (matched, _, _) = compare_hash_sets(&live, &live);
         assert!(matched);
+
+        // kind 만 다르거나 중복 개수만 달라도 집합 불일치다.
+        let kind_diff = vec![
+            ("a".to_string(), "law".to_string(), "a".to_string()),
+            ("b".to_string(), "admrul".to_string(), "b".to_string()),
+        ];
+        assert!(!compare_hash_sets(&live, &kind_diff).0);
+        let dup = vec![
+            ("a".to_string(), "law".to_string(), "a".to_string()),
+            ("a".to_string(), "law".to_string(), "a".to_string()),
+        ];
+        let (matched, only_live, _) = compare_hash_sets(&dup, &live[..1]);
+        assert!(!matched);
+        assert_eq!(only_live, vec!["a:law"]);
 
         // PIT 질의는 시행일 이후 유예 조문을 놓치지 않게 valid 로 거르지 않고,
         // db_identity 는 시간대에 의존하지 않는 epoch 로 대조한다.
         let sql = snapshot_sql(10, 2);
         assert!(!sql.contains("valid @>"), "{sql}");
+        assert!(sql.contains("mst::text = t.mst"), "{sql}");
         assert!(sql.contains("extract(epoch from pg_postmaster_start_time())"), "{sql}");
 
         // 빈 psql 명령은 기본 로컬 psql 로 조용히 폴백하지 않는다.
@@ -725,8 +769,9 @@ mod tests {
     #[test]
     fn snapshot_parsing_reports_sample_scope_and_rejects_malformed_879() {
         let v = json!({
-            "counts": {"raw_doc": 1, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0},
-            "hash_rows": [{"hash": "h1", "computed": "h1"}],
+            "db_identity": {"datname": "klaw", "postmaster_started_at": "1700000000.5"},
+            "counts": {"raw_doc": 5, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0},
+            "hash_rows": [{"hash": "h1", "kind": "law", "computed": "h1"}],
             "hash_total": 5,
             "pit_rows": [{"mst": "M1", "law_id": "L1", "eff": "2025-01-01", "rows": []}],
             "pit_total": 5
@@ -741,9 +786,12 @@ mod tests {
         assert_eq!(snap.pit.len(), 1);
         assert_eq!(snap.pit_total, 5);
         assert_eq!(snap.counts["article"], 1);
+        assert_eq!(snap.db_identity.0, "klaw");
 
         for bad in [
             json!([]),
+            // db_identity 누락은 동일성 검사 우회라 거부한다.
+            json!({"counts": {"raw_doc": 0, "law": 0, "law_version": 0, "article": 0, "es_outbox": 0}, "hash_rows": [], "hash_total": 0, "pit_rows": [], "pit_total": 0}),
             json!({"counts": {"raw_doc": 1}}),
             json!({"counts": {"raw_doc": -1, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0}, "hash_rows": [], "hash_total": 0, "pit_rows": [], "pit_total": 0}),
             json!({"counts": {"raw_doc": 1, "law": 1, "law_version": 1, "article": 1, "es_outbox": 0}, "hash_rows": {}, "hash_total": 0, "pit_rows": [], "pit_total": 0}),

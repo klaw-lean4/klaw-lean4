@@ -148,7 +148,7 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
         .unwrap()
     });
     let mut terms = BTreeSet::new();
-    for rx in [def_rx, abbr_rx] {
+    for (is_abbr, rx) in [(false, def_rx), (true, abbr_rx)] {
         // 역전 매칭을 버릴 때 그 안에 소비된 실제 정의어를 다시 찾을 수 있게
         // 수동으로 스캔 위치를 옮긴다. captures_iter 로 버리기만 하면 실제
         // 정의어가 함께 소실된다.
@@ -163,17 +163,24 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
                 pos = whole.end().max(pos + 1);
                 continue;
             };
-            // 캡처 앞뒤 공백은 역전 매칭(닫는 부호~다음 여는 부호)의 흔적이다.
             // 곧은 따옴표 대안(1·3)은 여는 부호 자리인지 짝·홀수로 확인한다.
+            // 약칭은 `이하` 앵커가 있어 역전 매칭이 사실상 불가능하므로 제외하고,
+            // 역전 부호는 앞 인용의 닫는 부호라 바로 앞 글자가 용어 문자라는
+            // 점으로 인치 부호 뒤 정상 여는 부호와 가른다. 캡처 앞뒤 공백만으로는
+            // 역전으로 보지 않는다(공백 든 정상 정의를 정규화 단계로 보낸다).
             let straight_quote = match group {
                 1 => Some('"'),
                 3 => Some('\''),
                 _ => None,
             };
-            let reversed = m.as_str().trim() != m.as_str()
-                || straight_quote.is_some_and(|quote| {
-                    m.start() == 0
-                        || !straight_quote_is_opening(&normalized, m.start() - 1, quote)
+            let reversed = !is_abbr
+                && straight_quote.is_some_and(|quote| {
+                    m.start() > 0
+                        && !straight_quote_is_opening(&normalized, m.start() - 1, quote)
+                        && normalized[..m.start() - 1]
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_alphanumeric() || c == ')')
                 });
             if reversed {
                 // 닫는 부호 다음 글자부터 다시 찾아 실제 여는 부호를 잡는다.
@@ -384,7 +391,17 @@ fn extract_terms_from_xml_files(
         // `--levels` 로 제외한 비대상 법종 문서는 본칙 조문이 없어도 전체
         // 사전 생성을 중단시키지 않는다. 종류가 비어 제외 여부를 알 수 없는
         // 문서는 아래 무결성 검사로 넘긴다.
-        if !parsed.kind.trim().is_empty() && !level_allowed(allowed_levels, &parsed.kind) {
+        if allowed_levels.is_some() && parsed.kind.trim().is_empty() {
+            stats.files_failed += 1;
+            if examples.len() < 5 {
+                examples.push(format!(
+                    "{}: 법종구분이 비어 --levels 판정 불가",
+                    p.display()
+                ));
+            }
+            continue;
+        }
+        if !level_allowed(allowed_levels, &parsed.kind) {
             continue;
         }
         // 일부만 읽힌 XML(이름만 있거나 조문만 있음)은 성공으로 세지 않는다 (#879).
@@ -421,7 +438,7 @@ fn extract_terms_from_xml_files(
             }
             terms.extend(extract_terms_from_text(&chunks.join("\n")));
         }
-        if addendum_only {
+        if !parsed.addendum.trim().is_empty() {
             terms.extend(extract_terms_from_text(&parsed.addendum));
         }
     }
@@ -857,6 +874,14 @@ mod tests {
         let terms = extract_terms_from_text("'제1항'에 따른 '이란'이란 이란을 말한다.");
         assert!(terms.contains("이란"), "{terms:?}");
         assert_eq!(terms.len(), 1, "{terms:?}");
+
+        // 공백 든 정상 정의와 인치 부호 뒤 정의, 닫히지 않은 인용 뒤 약칭은 살린다.
+        let terms = extract_terms_from_text("\" 사업자 \"란 영업을 하는 자를 말한다.");
+        assert!(terms.contains("사업자"), "{terms:?}");
+        let terms = extract_terms_from_text("5\" 화면에서 \"사업자\"란 영업을 하는 자를 말한다.");
+        assert!(terms.contains("사업자"), "{terms:?}");
+        let terms = extract_terms_from_text("\"닫히지 않은 인용 뒤의 자(이하 \"처리자\"라 한다)");
+        assert!(terms.contains("처리자"), "{terms:?}");
 
         // 닫히지 않은 굽은 인용이 뒤 정의어를 삼키지 않는다.
         let terms = extract_terms_from_text("“인용이 닫히지 않은 채 “사업자”란 영업을 하는 자를 말한다.");
