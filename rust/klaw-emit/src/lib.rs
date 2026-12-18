@@ -1989,12 +1989,27 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         fs::remove_file(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     }
     // stale 정리: Laws·Refs뿐 아니라 커널 복사본 자리(KLawC 직속·Core·Theories)까지(#769).
-    // PenaltyTargets.lean 은 penalty 단계 소유라 남긴다.
+    // PenaltyTargets.lean 은 penalty 단계, Caps.lean 은 klaw-num, Delegs·Surcharges·
+    // Mirrors·AmendImpact·Quorums·Limitations·HoursChecks.lean 은 klaw-tables 소유라
+    // 남긴다. emit 가 그 단계들 뒤에 돌면 지워져 샤드 import 가 깨진다(#852).
     let keep_l: HashSet<String> = law_files.iter().map(|(n, _)| format!("{}.lean", n)).collect();
     prune_stale_lean(&laws_dir, &keep_l)?;
     let keep_r: HashSet<String> = ref_files.iter().map(|(n, _)| format!("{}.lean", n)).collect();
     prune_stale_lean(&refs_dir, &keep_r)?;
-    let mut keep_root: HashSet<String> = ["Core.lean", "Theories.lean", "AuditCmd.lean", "PenaltyTargets.lean"]
+    let mut keep_root: HashSet<String> = [
+        "Core.lean",
+        "Theories.lean",
+        "AuditCmd.lean",
+        "PenaltyTargets.lean",
+        "Caps.lean",
+        "Delegs.lean",
+        "Surcharges.lean",
+        "Mirrors.lean",
+        "AmendImpact.lean",
+        "Quorums.lean",
+        "Limitations.lean",
+        "HoursChecks.lean",
+    ]
         .iter()
         .map(|s| s.to_string())
         .collect();

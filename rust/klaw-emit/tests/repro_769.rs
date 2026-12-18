@@ -166,11 +166,28 @@ fn stale_kernel_and_root_files_are_pruned_and_input_inside_out_rejected() {
     fs::write(klawc.join("Core/Old.lean"), "-- stale\n").unwrap();
     fs::write(klawc.join("OldRoot.lean"), "-- stale\n").unwrap();
     fs::write(klawc.join("PenaltyTargets.lean"), "-- penalty 소유\n").unwrap();
+    // klaw-num·klaw-tables 소유 직속 모듈: emit 가 뒤에 돌아도 지우면 안 된다(#852).
+    let other_stage = [
+        "Caps.lean",
+        "Delegs.lean",
+        "Surcharges.lean",
+        "Mirrors.lean",
+        "AmendImpact.lean",
+        "Quorums.lean",
+        "Limitations.lean",
+        "HoursChecks.lean",
+    ];
+    for name in other_stage {
+        fs::write(klawc.join(name), "-- 타 단계 소유\n").unwrap();
+    }
     let out = run_emit(tmp.path(), &format!("{LAW}\n"), "", "");
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
     assert!(!klawc.join("Core/Old.lean").exists(), "커널 stale 잔류");
     assert!(!klawc.join("OldRoot.lean").exists(), "직속 stale 잔류");
     assert!(klawc.join("PenaltyTargets.lean").exists(), "penalty 소유 파일을 지웠다");
+    for name in other_stage {
+        assert!(klawc.join(name).exists(), "타 단계 소유 파일을 지웠다: {name}");
+    }
 
     // 입력이 출력 Laws 안에 있으면 거부하고 입력을 지우지 않는다.
     let input = klawc.join("Laws/input.lean");
