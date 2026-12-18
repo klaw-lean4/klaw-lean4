@@ -569,11 +569,108 @@ fn non_grade_a_fault_dst_does_not_force_a_context_law_definition() {
 #[test]
 fn duplicate_ref_rows_are_counted_once() {
     let row = r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"갑법","dst_art":1000,"dst_para":0,"dst_item":0}"#;
+    // 선행 0 문자열이나 dst_name 누락이 섞인 동일 5-튜플도 한 번만 세되, 다른 행의 dst_name 은 보존해야 한다.
+    let row_no_name_leading_zero =
+        r#"{"status":"ok","src":"000001","src_art":"01000","dst":"000002","dst_art":"1000","dst_para":0,"dst_item":0}"#;
     let laws = format!("{}\n{}\n", good_law(), law("000002", "갑법", "법률", false, ONE_ART));
     let tmp = TmpDir::new("ref-dup");
-    let out = run_emit(tmp.path(), &laws, &format!("{row}\n{row}\n"), "");
+    let out = run_emit(tmp.path(), &laws, &format!("{row_no_name_leading_zero}\n{row}\n"), "");
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
     let all = all_lean(tmp.path());
     assert!(all.contains("인용 1개가"), "중복 행이 개수에 두 번 들어갔다: {all}");
+    assert!(all.contains("갑법"), "뒤 행의 dst_name 이 빠졌다: {all}");
     assert_eq!(all.matches("(cR5 ").count(), 1, "중복 행이 목록에 두 번 들어갔다: {all}");
+}
+
+/// 삭제 항·조문 번호에 문자열·정수 혼합이나 다자리 문자열("10000" vs "2000")이 섞여도
+/// TypeError 없이 수치 오름차순(ATree 이진 탐색 불변식)으로 정렬·병합된다.
+#[test]
+fn mixed_deleted_paras_and_string_article_codes_sort_numerically_and_preserve_atree_bst() {
+    let arts = concat!(
+        r#"{"code":"10000","deleted":false,"paras":[{"no":"10","deleted":true,"items":[]},{"no":2,"deleted":true}]},"#,
+        r#"{"code":2000,"deleted":false,"paras":[]},"#,
+        r#"{"code":"02000","deleted":true,"paras":[]}"#
+    );
+    let tmp = TmpDir::new("mixed-codes-dps");
+    let out = run_emit(tmp.path(), &format!("{}\n", law("000001", "시험법", "법률", false, arts)), "", "");
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let all = all_lean(tmp.path());
+    // delParas: 2 가 "10" 보다 앞에 와야 하고, 삭제 항에 items 가 없어도 통과해야 한다.
+    assert!(
+        all.contains("(cN (nat_lit 2) (cN (nat_lit 10) nilN))"),
+        "delParas 수치 정렬이 깨졌다: {all}"
+    );
+    // ATree: 2000 과 "02000" 은 대표(live=true) 1개 + dups(live=false) 1개로 분리되고,
+    // 트리 순서상 2000 이 10000 보다 앞에 와야 ATree.find? 가 성립한다.
+    let pos_2000 = all.find("(Art.mk (nat_lit 2000) true").expect("대표 2000 없음");
+    let pos_10000 = all.find("(Art.mk (nat_lit 10000) true").expect("10000 없음");
+    let pos_dup = all.find("(cA\n    (Art.mk (nat_lit 02000) false").expect("중복 02000 이 dups 로 분리되지 않음");
+    assert!(pos_2000 < pos_10000 && pos_10000 < pos_dup, "ATree 수치 순서 또는 중복 분리가 깨졌다:\n{all}");
+}
+
+/// `--mods` 심볼릭 링크 대상이 이미 출력 내용과 같거나 비UTF-8 바이너리여도
+/// 링크를 그대로 두거나 UnicodeDecodeError 로 죽지 않고 새 일반 파일로 교체하며,
+/// 현재 디렉터리 기준 상대 파일명(`mods.json`)도 부모 경로 오류 없이 기록한다.
+#[test]
+fn mods_symlink_with_matching_or_binary_target_and_bare_filename_are_replaced_cleanly() {
+    let tmp = TmpDir::new("mods-link-same");
+    fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+
+    // 1) 먼저 상대 파일명 `mods.json` 으로 정상 출력 내용을 얻는다(빈 parent 경로 회귀 겸용).
+    let first = Command::new(bin())
+        .current_dir(tmp.path())
+        .args(["--laws", "laws.jsonl", "--refs", "refs.jsonl", "--faults", "faults.jsonl", "--out", "out", "--jobs", "1", "--mods", "mods.json"])
+        .arg("--kernel")
+        .arg(kernel())
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(0), "상대 파일명 --mods 실패: {}", stderr(&first));
+    let expected = fs::read_to_string(tmp.path().join("mods.json")).unwrap();
+    fs::remove_file(tmp.path().join("mods.json")).unwrap();
+
+    // 2) 링크 대상이 이미 expected 와 똑같은 내용을 담고 있어도 링크가 일반 파일로 교체되어야 한다.
+    let same_target = tmp.path().join("same_target.json");
+    fs::write(&same_target, &expected).unwrap();
+    std::os::unix::fs::symlink(&same_target, tmp.path().join("mods.json")).unwrap();
+    let second = emit_args(tmp.path()).arg("--mods").arg(tmp.path().join("mods.json")).output().unwrap();
+    assert_eq!(second.status.code(), Some(0), "stderr={}", stderr(&second));
+    assert!(
+        fs::symlink_metadata(tmp.path().join("mods.json")).unwrap().file_type().is_file(),
+        "대상 내용이 같을 때 --mods 심볼릭 링크가 교체되지 않고 남았다"
+    );
+
+    // 3) 링크 대상이 비UTF-8 바이트여도 따라가 읽지 않고 새 일반 파일로 교체되어야 한다.
+    fs::remove_file(tmp.path().join("mods.json")).unwrap();
+    let bin_target = tmp.path().join("target.bin");
+    fs::write(&bin_target, [0xffu8, 0xfe, 0x00]).unwrap();
+    std::os::unix::fs::symlink(&bin_target, tmp.path().join("mods.json")).unwrap();
+    let third = emit_args(tmp.path()).arg("--mods").arg(tmp.path().join("mods.json")).output().unwrap();
+    assert_eq!(third.status.code(), Some(0), "비UTF-8 링크 대상에서 실패: {}", stderr(&third));
+    assert_eq!(fs::read(&bin_target).unwrap(), vec![0xffu8, 0xfe, 0x00]);
+    assert!(fs::symlink_metadata(tmp.path().join("mods.json")).unwrap().file_type().is_file());
+}
+
+/// 결함의 불리언 `art: false`·`null` 과 문자열 플래그(`kernel: "false"`, `first_day_counted: "false"`)도 거부한다.
+#[test]
+fn fault_false_boolean_art_and_string_flags_are_rejected() {
+    for art in ["false", "null", r#""""#] {
+        let f = format!(
+            r#"{{"grade":"A","kind":"danglingArticle","law":"000001","art":{art},"dst":"000001","dst_art":9999,"msg":"없는 조","quote":"제1조"}}"#
+        );
+        let tmp = TmpDir::new("artlabel-falsy");
+        let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+        assert_eq!(out.status.code(), Some(1), "결함 art {art} 가 부칙으로 침묵 변환됐다: stderr={}", stderr(&out));
+    }
+
+    let bad_kernel = r#"{"grade":"M","kernel":"false","kind":"danglingArticle","law":"000001","art":1000,"dst":"000001","dst_art":9999,"msg":"m"}"#;
+    let tmp_k = TmpDir::new("str-kernel");
+    let out_k = run_emit(tmp_k.path(), &format!("{}\n", good_law()), "", &format!("{bad_kernel}\n"));
+    assert_eq!(out_k.status.code(), Some(1), "문자열 kernel 플래그를 받아들였다: {}", stderr(&out_k));
+
+    let bad_fdc = r#"{"grade":"M","kind":"effectiveDate","form":"elapsed","first_day_counted":"false","law":"000001","law_name":"시험법","msg":"m","prom":[2020,1,1],"eff":[2020,1,2],"n":30,"unit":"days"}"#;
+    let tmp_f = TmpDir::new("str-fdc");
+    let out_f = run_emit(tmp_f.path(), &format!("{}\n", good_law()), "", &format!("{bad_fdc}\n"));
+    assert_eq!(out_f.status.code(), Some(1), "문자열 first_day_counted 플래그를 받아들였다: {}", stderr(&out_f));
 }

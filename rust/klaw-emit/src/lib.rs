@@ -68,21 +68,25 @@ pub fn write_if_changed(path: &Path, text: &str) -> R<bool> {
 /// **이미 있던 임시 파일은 지우지 않는다**(다른 실행·남은 파일일 수 있다).
 fn write_if_changed_from(path: &Path, text: &str, first_seq: usize) -> R<bool> {
     let ctx = |e: std::io::Error| format!("{}: {}", path.display(), e);
-    match fs::read(path) {
-        Ok(b) => {
+    // 심볼릭 링크는 따라가 읽거나 대상 권한을 이어받지 않고 새 일반 파일로 교체한다(#823).
+    let mode = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => None,
+        Ok(m) => {
+            let b = fs::read(path).map_err(ctx)?;
             let s = std::str::from_utf8(&b).map_err(|e| format!("{}: UnicodeDecodeError: {}", path.display(), e))?;
             if universal_newlines(s) == text {
                 return Ok(false);
             }
+            Some(m.permissions())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(ctx(e)),
-    }
+    };
     if let Some(d) = path.parent() {
-        fs::create_dir_all(d).map_err(ctx)?;
+        if !d.as_os_str().is_empty() {
+            fs::create_dir_all(d).map_err(ctx)?;
+        }
     }
-    // 이미 있던 파일의 권한을 이어받는다(새 임시 파일은 umask 기본값으로 만들어진다).
-    let mode = fs::metadata(path).ok().map(|m| m.permissions());
     // 예측 가능한 고정 임시 이름은 미리 심어 둔 링크를 따라갈 수 있다.
     // 유일한 이름을 create_new 로 만들어 링크·기존 파일을 따라가지 않는다.
     use std::io::Write as _;
@@ -384,6 +388,7 @@ fn emit_list_p3(xs: &[(&V, &V, &V)]) -> R<String> {
 struct Ref {
     dst: V,
     dst_name: Option<V>,
+    canon_key: String,
     r5: String,
 }
 
@@ -439,8 +444,8 @@ fn art_lit(a: &V) -> R<String> {
             }
         }
     }
-    // dps: 그 번호의 항이 모두 삭제된 번호 (첫 자리 순서 → 번호 정렬)
-    let mut dps: Vec<&V> = Vec::new();
+    // dps: 그 번호의 항이 모두 삭제된 번호 (첫 자리 순서 → 수치 오름차순 정렬)
+    let mut dps_pairs: Vec<(&str, &V)> = Vec::new();
     let mut dps_key: HashSet<String> = HashSet::new();
     for (pk, pno, _, _) in &plist {
         if pk == "0" {
@@ -448,10 +453,11 @@ fn art_lit(a: &V) -> R<String> {
         }
         let all = plist.iter().filter(|(k, _, _, _)| k == pk).all(|(_, _, _, d)| *d);
         if all && dps_key.insert(pk.clone()) {
-            dps.push(*pno);
+            dps_pairs.push((pk.as_str(), *pno));
         }
     }
-    sort_by_py(&mut dps, |x| *x)?;
+    dps_pairs.sort_by(|a, b| nat_cmp(a.0, b.0));
+    let dps: Vec<&V> = dps_pairs.into_iter().map(|(_, v)| v).collect();
     let mut mks: Vec<(&V, &V, &V)> = Vec::new();
     let mut mks_key: HashSet<(String, String, String)> = HashSet::new();
     for (pk, pno, p, pd) in &plist {
@@ -586,14 +592,28 @@ fn check_law(l: &V) -> R<()> {
         flag(a.get("deleted"), "deleted")?;
         for p in a.at("paras")?.as_list()? {
             nat_canon(p.at("no")?, "para.no")?;
-            flag(p.get("deleted"), "deleted")?;
-            for i in p.at("items")?.as_list()? {
-                nat_canon(i.at("no")?, "item.no")?;
-                flag(i.get("deleted"), "deleted")?;
+            let p_del = flag(p.get("deleted"), "deleted")?;
+            let items = match (p_del, p.get("items")) {
+                (true, None) => &[][..],
+                _ => p.at("items")?.as_list()?,
+            };
+            for i in items {
+                let i_del = flag(i.get("deleted"), "deleted")?;
+                match (i_del, i.get("no")) {
+                    (true, None) => {}
+                    _ => {
+                        nat_canon(i.at("no")?, "item.no")?;
+                    }
+                }
                 if let Some(subs) = i.get("subs") {
                     for sb in subs.as_list()? {
-                        nat_canon(sb.at("no")?, "mok.no")?;
-                        flag(sb.get("deleted"), "deleted")?;
+                        let s_del = flag(sb.get("deleted"), "deleted")?;
+                        match (s_del, sb.get("no")) {
+                            (true, None) => {}
+                            _ => {
+                                nat_canon(sb.at("no")?, "mok.no")?;
+                            }
+                        }
                     }
                 }
             }
@@ -654,22 +674,23 @@ fn tree_lit(xs: &[&V]) -> R<String> {
 fn law_chunk(l: &V, numeric: &str) -> R<String> {
     let id = l.at("id")?;
     let i_ = lean_ident(id);
-    // by_code: 번호별 사본 (번호 처음 나온 순서) → 번호 정렬
-    let mut codes: Vec<&V> = Vec::new();
+    // by_code: 정규형 조 번호별 사본 (번호 처음 나온 순서) → 수치 오름차순 정렬(#823)
+    // 문자열·앞자리 0 변형("10000", "01000")이 섞여도 ATree 이진 탐색 순서(code 오름차순)를 지킨다.
+    let mut codes: Vec<String> = Vec::new();
     let mut by_code: HashMap<String, Vec<&V>> = HashMap::new();
     for a in l.at("articles")?.as_list()? {
         let c = a.at("code")?;
-        let k = c.key()?;
-        let e = by_code.entry(k).or_default();
+        let k = nat_canon(c, "article.code")?;
+        let e = by_code.entry(k.clone()).or_default();
         if e.is_empty() {
-            codes.push(c);
+            codes.push(k);
         }
         e.push(a);
     }
-    sort_by_py(&mut codes, |x| *x)?;
+    codes.sort_by(|a, b| nat_cmp(a, b));
     let (mut primary, mut dups): (Vec<&V>, Vec<&V>) = (Vec::new(), Vec::new());
-    for c in codes {
-        let mut cs = by_code.remove(&c.key()?).unwrap();
+    for k in codes {
+        let mut cs = by_code.remove(&k).unwrap();
         // key=(deleted, -len(paras)), 안정 정렬
         let mut keyed: Vec<(bool, usize, &V)> = Vec::with_capacity(cs.len());
         for a in cs.drain(..) {
@@ -727,12 +748,11 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         for d in order {
             let group = &by_dst[&d.key()?];
             let dn = lean_ident(d);
-            // 같은 인용 행이 여러 번 와도 목록과 개수는 한 번만 센다(#823).
+            // 같은 인용 5-튜플이 여러 번 와도(수 표기·dst_name 유무와 무관하게) 목록과 개수는 한 번만 센다(#823).
             let mut uniq: Vec<&Ref> = Vec::new();
-            let mut seen_rows: HashSet<(String, String)> = HashSet::new();
+            let mut seen_rows: HashSet<&str> = HashSet::new();
             for r in group.iter() {
-                let key = (r.r5.clone(), r.dst_name.as_ref().map(|v| v.to_py_str()).unwrap_or_default());
-                if seen_rows.insert(key) {
+                if seen_rows.insert(r.canon_key.as_str()) {
                     uniq.push(*r);
                 }
             }
@@ -776,7 +796,10 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         };
         let q = lean_doc(Some(f.get("quote").unwrap_or(&V::Str(String::new()))))?;
         let art = f.at("art")?;
-        let al = if art.truthy() { artlabel(art)? } else { "부칙".to_string() };
+        let al = match art {
+            V::Int(s) if s == "0" => "부칙".to_string(),
+            _ => artlabel(art)?,
+        };
         let doc = format!("[{}] {}: {}\n  원문: …{}… -/", lean_doc_text(&f.at("kind")?.to_py_str()), al, lean_doc(f.get("msg"))?, q);
         let g = |k: &str| -> R<String> { nat_text(f.at(k)?, k) };
         // 수 리터럴 자리 검증은 그대로 하고, 참·거짓 판정은 파이썬과 같이 원래 값의 truthiness 로 한다
@@ -1157,14 +1180,27 @@ fn law_fingerprint(l: &V) -> R<String> {
         feed(&mut h, if flag(a.get("deleted"), "deleted")? { "1" } else { "0" });
         for p in a.at("paras")?.as_list()? {
             feed_nat(&mut h, p.at("no")?, "para.no")?;
-            feed(&mut h, if flag(p.get("deleted"), "deleted")? { "1" } else { "0" });
-            for i in p.at("items")?.as_list()? {
-                feed_nat(&mut h, i.at("no")?, "item.no")?;
-                feed(&mut h, if flag(i.get("deleted"), "deleted")? { "1" } else { "0" });
+            let p_del = flag(p.get("deleted"), "deleted")?;
+            feed(&mut h, if p_del { "1" } else { "0" });
+            let items = match (p_del, p.get("items")) {
+                (true, None) => &[][..],
+                _ => p.at("items")?.as_list()?,
+            };
+            for i in items {
+                let i_del = flag(i.get("deleted"), "deleted")?;
+                match (i_del, i.get("no")) {
+                    (true, None) => feed(&mut h, ""),
+                    _ => feed_nat(&mut h, i.at("no")?, "item.no")?,
+                }
+                feed(&mut h, if i_del { "1" } else { "0" });
                 if let Some(subs) = i.get("subs") {
                     for sb in subs.as_list()? {
-                        feed_nat(&mut h, sb.at("no")?, "mok.no")?;
-                        feed(&mut h, if flag(sb.get("deleted"), "deleted")? { "1" } else { "0" });
+                        let s_del = flag(sb.get("deleted"), "deleted")?;
+                        match (s_del, sb.get("no")) {
+                            (true, None) => feed(&mut h, ""),
+                            _ => feed_nat(&mut h, sb.at("no")?, "mok.no")?,
+                        }
+                        feed(&mut h, if s_del { "1" } else { "0" });
                     }
                 }
             }
@@ -1256,13 +1292,16 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         let dst = r.at("dst")?.clone();
         let zero = V::Int("0".into());
         let mut r5 = String::new();
+        let mut canon_key = String::new();
         for (i, v) in [r.at("src_art")?, r.at("dst_art")?, r.at("dst_para")?, r.at("dst_item")?, r.get("dst_mok").unwrap_or(&zero)].into_iter().enumerate() {
             if i > 0 {
                 r5.push(' ');
+                canon_key.push(':');
             }
             nat(&mut r5, v)?;
+            canon_key.push_str(&nat_canon(v, "nat")?);
         }
-        Ok(Some((r.at("src")?.key()?, Ref { dst, dst_name: r.get("dst_name").cloned(), r5 })))
+        Ok(Some((r.at("src")?.key()?, Ref { dst, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
     };
     let mut rwin: Vec<String> = Vec::with_capacity(WINDOW * 16);
     let mut flush_refs = |rwin: &mut Vec<String>, needed: &mut HashSet<String>| -> R<()> {
@@ -1303,7 +1342,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         {
             pfs.push(f.clone());
         }
-        let generated = matches!(f.at("grade")?, V::Str(s) if s == "A") || f.get("kernel").map_or(false, |v| v.truthy());
+        let generated = matches!(f.at("grade")?, V::Str(s) if s == "A") || flag(f.get("kernel"), "kernel")?;
         // 생성하지 않는 결함의 dst 까지 `needed` 에 넣으면 쓰지 않는 법령 정의가 늘어난다(#823).
         if generated {
             if let Some(d) = f.get("dst") {
@@ -1669,7 +1708,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     span_unit_text(f.at("unit")?)?,
                     day(f.at("eff")?)?
                 );
-                if f.get("first_day_counted").map_or(false, |v| v.truthy()) {
+                if flag(f.get("first_day_counted"), "first_day_counted")? {
                     p.push_str(&format!(
                         " ∧ succ (expiry {} {} .{}) = {}",
                         day(f.at("prom")?)?,
