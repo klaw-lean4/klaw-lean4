@@ -659,9 +659,9 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
     let report = scan_roots(&roots, &keep_patterns, cutoff, uid, &used);
     let found = report.candidates;
 
-    let mut extra: Vec<String> = Vec::new();
+    let mut root_error_lines: Vec<String> = Vec::new();
     for re in &report.root_errors {
-        extra.push(format!(
+        root_error_lines.push(format!(
             "- 루트를 읽지 못함: `{}`: {}",
             re.root.display(),
             re.reason
@@ -672,7 +672,8 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         .iter()
         .map(|(p, why)| format!("- 안전 조건으로 건너뜀({why}): `{}`", p.display()))
         .collect();
-    push_capped(&mut extra, &excluded_lines, 5);
+    let mut excluded_capped: Vec<String> = Vec::new();
+    push_capped(&mut excluded_capped, &excluded_lines, 5);
 
     // 알림이 설정됐는데 보내지 못하면 종료 코드 1로 드러낸다. 설정 자체가 없으면
     // 알림 없는 실행이 정상이라 실패로 세지 않는다(다른 바이너리와 같은 계약).
@@ -692,7 +693,8 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
     };
 
     if found.is_empty() {
-        let lines = extra.clone();
+        let mut lines = root_error_lines.clone();
+        lines.extend(excluded_capped.clone());
         let title = if report.root_errors.is_empty() {
             "klaw-janitor: 정리 대상 없음".to_string()
         } else {
@@ -715,9 +717,10 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
             .iter()
             .map(|c| format!("- `{}` ({:.2} GB)", c.path.display(), fmt_gb(c.size)))
             .collect();
-        let mut lines: Vec<String> = Vec::new();
+        // 루트 오류를 목록보다 먼저 둔다. 후보 목록이 본문 상한을 채워도 읽지 못한 루트가 남는다 (#912).
+        let mut lines: Vec<String> = root_error_lines.clone();
         push_capped(&mut lines, &items, 20);
-        lines.extend(extra.clone());
+        lines.extend(excluded_capped.clone());
         let title = if delete_setting && dry {
             format!(
                 "🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=1, --dry-run)",
@@ -758,11 +761,13 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         .map(|(p, err)| format!("- 실패: `{}`: {err}", p.display()))
         .collect();
 
+    // 삭제 실패·루트 오류를 삭제·보류 목록보다 먼저 둔다 (#912).
     let mut lines: Vec<String> = Vec::new();
+    push_capped(&mut lines, &failed_items, 10);
+    lines.extend(root_error_lines.clone());
     push_capped(&mut lines, &removed_items, 20);
     push_capped(&mut lines, &skipped_items, 5);
-    push_capped(&mut lines, &failed_items, 10);
-    lines.extend(extra.clone());
+    lines.extend(excluded_capped.clone());
 
     let (title, color, code) = summarize_delete(
         found.len(),

@@ -146,24 +146,53 @@ fn metrics_line(v: &JVal) -> String {
     )
 }
 
-fn action_lines(v: &JVal) -> Vec<String> {
-    let Some(arr) = v.get("actions").and_then(JVal::as_arr) else {
-        return Vec::new();
-    };
-    let actions: Vec<String> = arr
+fn capped_line(label: &str, v: &JVal, key: &str) -> Option<String> {
+    let arr = v.get(key).and_then(JVal::as_arr)?;
+    let items: Vec<String> = arr
         .iter()
         .map(|a| one_line(&raw_text(Some(a)), ACTION_CHARS))
         .filter(|a| !a.is_empty())
         .collect();
-    if actions.is_empty() {
-        return Vec::new();
+    if items.is_empty() {
+        return None;
     }
-    let shown = actions.len().min(MAX_ACTIONS);
-    let mut line = format!("조치: {}", actions[..shown].join(", "));
-    if actions.len() > shown {
-        line.push_str(&format!(" 외 {}건", actions.len() - shown));
+    let shown = items.len().min(MAX_ACTIONS);
+    let mut line = format!("{label}: {}", items[..shown].join(", "));
+    if items.len() > shown {
+        line.push_str(&format!(" 외 {}건", items.len() - shown));
     }
-    vec![line]
+    Some(line)
+}
+
+fn action_lines(v: &JVal) -> Vec<String> {
+    capped_line("조치", v, "actions").into_iter().collect()
+}
+
+/// 동결·중지 실패 이유. 성공한 조치만 보이고 실패가 사라지지 않게 한다 (#912).
+fn error_lines(v: &JVal) -> Vec<String> {
+    capped_line("오류", v, "errors").into_iter().collect()
+}
+
+/// 지금 동결·중지된 대상. 실패가 섞여도 현재 상태를 읽을 수 있게 한다 (#912).
+fn state_lines(v: &JVal) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, label) in [("frozen", "동결 중"), ("stopped", "중지 중")] {
+        if let Some(l) = capped_line(label, v, key) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// 표본 상태가 정상(`ok`)이 아니면 그 사실을 밝힌다 (#912).
+fn sample_note(v: &JVal) -> Option<String> {
+    let raw = raw_text(v.get("sample"));
+    let t = raw.trim();
+    if t.is_empty() || t == "ok" {
+        None
+    } else {
+        Some(one_line(t, LEVEL_CHARS))
+    }
 }
 
 fn payload_failure(cfg: &BTreeMap<String, String>, title: &str, line: String) -> ! {
@@ -220,6 +249,7 @@ fn main() {
     }
 
     let raw_level = raw_text(v.get("level"));
+    let sample = sample_note(&v);
     let Some(level) = normalize_level(&raw_level) else {
         let shown = if raw_level.trim().is_empty() {
             "없음".to_string()
@@ -229,15 +259,40 @@ fn main() {
         let title = format!("❔ 메모리 압력 알 수 없는 수준: {shown}");
         let mut lines = vec![
             format!("klaw-psi-notify: level 값을 해석하지 못했습니다: {shown}"),
-            metrics_line(&v),
         ];
+        if let Some(s) = &sample {
+            lines.push(format!("표본: `{s}`"));
+        }
+        lines.push(metrics_line(&v));
         lines.extend(action_lines(&v));
+        lines.extend(error_lines(&v));
+        lines.extend(state_lines(&v));
         eprintln!("klaw-psi-notify: 알 수 없는 level: {shown}");
         emit(&cfg, &title, YELLOW, &lines);
         process::exit(2);
     };
 
-    let (title, color) = level.label();
+    // 표본을 읽지 못했거나(sample != ok) 복귀 중 동결 해제·재시작 실패(errors)가 남은 경우를
+    // 녹색 "정상 복귀"로 보내지 않는다 (#912).
+    let errs = error_lines(&v);
+    let (title, color) = match sample.as_deref() {
+        Some("unreadable") => match level {
+            Level::Ok => (
+                "⚠️ 메모리 압력 표본 읽기 실패 (판정 불가)".to_string(),
+                YELLOW,
+            ),
+            _ => (format!("{} · 표본 읽기 실패", level.label().0), level.label().1),
+        },
+        Some(s) => match level {
+            Level::Ok => (format!("⚠️ 메모리 압력 비정상 표본 ({s})"), YELLOW),
+            _ => (format!("{} · 표본 {s}", level.label().0), level.label().1),
+        },
+        None if level == Level::Ok && !errs.is_empty() => (
+            "⚠️ 메모리 압력 정상 복귀 중 조치 실패 (PSI ok)".to_string(),
+            YELLOW,
+        ),
+        None => (level.label().0.to_string(), level.label().1),
+    };
     let prev = match v.get("prev").and_then(JVal::as_str) {
         Some(p) => match normalize_level(p) {
             Some(l) => l.key().to_string(),
@@ -250,7 +305,12 @@ fn main() {
         level.key(),
         metrics_line(&v)
     )];
+    if let Some(s) = &sample {
+        lines.push(format!("표본: `{s}`"));
+    }
     lines.extend(action_lines(&v));
+    lines.extend(errs);
+    lines.extend(state_lines(&v));
     if !emit(&cfg, &title, color, &lines) {
         // psi-guard 는 자식 종료 코드로 알림 성공을 판정한다. 전송 실패를 0 으로 숨기면
         // 전이 알림이 사라져도 성공으로 기록되고 다시 보내지 않는다(#904).

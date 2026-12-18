@@ -1930,18 +1930,36 @@ pub fn update_readme_en_corpus(
     }
 }
 
+/// CommonMark 코드 펜스 열기: 들여쓰기 0~3칸, 백틱/틸드 3개 이상.
+/// 백틱 펜스의 정보 문자열에는 백틱이 올 수 없고, 4칸 이상 들여쓴 줄은 펜스가 아니다 (#912).
 fn fence_marker(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let trimmed = &line[leading..];
     let ch = trimmed.chars().next()?;
     if ch != '`' && ch != '~' {
         return None;
     }
     let count = trimmed.chars().take_while(|&c| c == ch).count();
-    if count >= 3 {
-        Some((ch, count))
-    } else {
-        None
+    if count < 3 {
+        return None;
     }
+    if ch == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((ch, count))
+}
+
+fn is_fence_close(line: &str, fch: char, fcnt: usize) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let trimmed = line[leading..].trim_end();
+    let count = trimmed.chars().take_while(|&c| c == fch).count();
+    count >= fcnt && count == trimmed.len()
 }
 
 /// 펜스 코드 블록(백틱·물결)과 HTML 주석을 뺀 글. 해당 줄은 빈 줄로 남긴다.
@@ -1951,18 +1969,18 @@ fn without_fences_and_comments(text: &str) -> String {
     let mut in_comment = false;
     for line in text.lines() {
         if let Some((fch, fcnt)) = fence {
-            if let Some((ch, cnt)) = fence_marker(line) {
-                if ch == fch && cnt >= fcnt && line.trim().chars().all(|c| c == ch) {
-                    fence = None;
-                }
+            if is_fence_close(line, fch, fcnt) {
+                fence = None;
             }
             out.push(String::new());
             continue;
         }
-        if let Some(d) = fence_marker(line) {
-            fence = Some(d);
-            out.push(String::new());
-            continue;
+        if !in_comment {
+            if let Some(d) = fence_marker(line) {
+                fence = Some(d);
+                out.push(String::new());
+                continue;
+            }
         }
         let mut rest = line;
         let mut cleaned = String::with_capacity(line.len());
@@ -3693,6 +3711,14 @@ mod tests {
         );
         // 펜스 안의 `# 제목` 은 제목이 아니다.
         assert!(heading_slugs("```\n# 제목\n```\n").is_empty());
+        // 들여쓰기 4칸과 info string 안 백틱은 펜스가 아니므로 뒤쪽 제목이 코드로 숨지 않는다 (#912).
+        assert!(without_fences_and_comments("    ```\n# 제목\n").contains("# 제목"));
+        assert!(without_fences_and_comments("```rust `x`\n# 제목\n").contains("# 제목"));
+        assert!(!without_fences_and_comments("```rust\n# 제목\n```\n").contains("# 제목"));
+        assert!(
+            without_fences_and_comments("<!--\n```\n-->\n# 제목\n").contains("# 제목"),
+            "HTML 주석 안의 ``` 가 닫히지 않은 펜스를 열면 안 된다"
+        );
     }
 
     #[test]
