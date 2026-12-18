@@ -1793,9 +1793,6 @@ pub fn merge_sub_stores(
                 sd.display()
             ));
         }
-        if snap_date.is_empty() && !sm.snap_date.is_empty() {
-            snap_date = sm.snap_date.clone();
-        }
         read_jsonl_for_each(&sd.join(&sm.laws_manifest_file), |v| {
             let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
             let key = (row.law_id.clone(), row.mst.clone(), row.superseded);
@@ -2271,6 +2268,57 @@ mod tests {
         assert_eq!(cases[0].decided_on, "20190411");
         assert_eq!(cases[0].holding, "주·정차된 차만 손괴한 경우\n제외된다");
         assert_eq!(cases[0].cited_cases, "");
+    }
+
+    #[test]
+    fn collect_case_meta_parallel_keeps_sorted_order_and_first_duplicate() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_par_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("prec");
+        fs::create_dir_all(&dir).unwrap();
+        // 기본 작업 수(8)보다 많은 파일이라 여러 청크로 나뉜다.
+        for i in 1..=20 {
+            let (serial, case_no) = match i {
+                4 => ("900".to_string(), "먼저".to_string()),
+                18 => ("900".to_string(), "나중".to_string()),
+                _ => (format!("{i:03}"), format!("사건{i}")),
+            };
+            fs::write(
+                dir.join(format!("{i:04}.xml")),
+                format!(
+                    "<PrecService><판례정보일련번호>{serial}</판례정보일련번호><사건번호>{case_no}</사건번호></PrecService>"
+                ),
+            )
+            .unwrap();
+        }
+        let first = collect_case_meta(&dir).unwrap();
+        assert_eq!(first.len(), 19, "중복 일련번호는 한 건으로 합쳐져야 한다");
+        let ids: Vec<&str> = first.iter().map(|c| c.law_id.as_str()).collect();
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        assert_eq!(ids, sorted_ids, "결과는 law_id 오름차순이어야 한다");
+        let dup = first.iter().find(|c| c.law_id == "PREC900").unwrap();
+        assert_eq!(
+            dup.case_no, "먼저",
+            "같은 law_id는 파일 정렬 순서로 먼저 읽은 것을 유지한다"
+        );
+        let again = collect_case_meta(&dir).unwrap();
+        assert_eq!(first, again, "청크 병렬 수집 결과는 결정적이어야 한다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_case_meta_reports_unreadable_xml_error() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("prec");
+        fs::create_dir_all(dir.join("bad.xml")).unwrap();
+        let err = collect_case_meta(&dir).unwrap_err();
+        assert!(
+            err.contains("bad.xml"),
+            "읽기 실패는 조용히 건너뛰지 않고 오류로 전파한다: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
         fn write_shard_fixture(root: &Path) {
