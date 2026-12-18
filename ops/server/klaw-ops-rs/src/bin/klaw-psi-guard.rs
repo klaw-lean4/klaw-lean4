@@ -975,12 +975,13 @@ fn main() {
                     if errors_changed || notify_pending {
                         match fire_notify(&notify_cmd, &payload, dry_run, timeout) {
                             Ok(()) => {
+                                // 오류 알림 자체는 확정해 unreadable 지속 중 매 주기
+                                // 중복 발송하지 않는다. 미알림 전이는 정상 표본 주기의
+                                // notified_level != nxt 조건으로 계측치와 함께 다시 보낸다.
+                                notify_pending = false;
                                 if notified_level == level {
-                                    notify_pending = false;
                                     pending_actions.clear();
                                 }
-                                // notified_level != level 이면 전이 알림은 정상 표본
-                                // 주기에서 계측치와 함께 다시 보낸다.
                             }
                             Err(e) => {
                                 eprintln!("psi_guard: {e}");
