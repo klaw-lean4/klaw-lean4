@@ -21,7 +21,7 @@
 - 해설서(`docs/guide/`, 한국어·영어, PDF는 CI 산출물).
 - CI: `check.sh`, `leanchecker` 재검사, CodeQL, 해설서 PDF, develop 머지 시 이슈 닫기, Discussions 다리.
 - 릴리스 절차: `VERSION`, 이 변경 기록, Rust `klaw-tools release-check`, `Dockerfile`, `scripts/install.sh`, 릴리스 워크플로(#155).
-- 법령 원문 수집기 `rust/klaw-fetch`와 `scripts/fetch/` 래퍼. 릴리스에는 원문 대신 스냅샷 목록이 들어감(#155).
+- 법령 원문 수집기 `rust/klaw-fetch`와 `scripts/fetch/` 래퍼, 스냅샷 목록 도구 `klaw-tools snapshot-manifest`. 릴리스에는 원문 대신 스냅샷 목록이 들어감(#155).
 
 ### 바뀜
 - `lean/KLawC/Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장(#499).
@@ -29,6 +29,7 @@
 - 기여 규칙: 이슈 먼저, `dev/<카테고리>-<작업명>` 브랜치, 리뷰를 끝내는 조건, develop 자동 머지.
 
 ### 고침
+- `klaw-tools readme-sync`가 `--context` 상위 법령 수를 자치법규 건수에 중복 합산하지 않고 `Axioms_Audited_law%2Badmrul` 배지와 비파이썬 빌드 표를 유지하며, `readme-sync check`에서 코퍼스 합계·카탈로그 상한·처리 범위 정합을 검증하도록 보강(#785).
 - `klaw-sem` 의 실행 경계에서 침묵으로 넘어가던 실패(미지정·중복 옵션, 오류 법령 줄, id 경로 탈출·충돌, 절단 캐시 수용, 준용·penalty 대상 소실·확대, coverage 열쇠 충돌)를 명시 오류·집계로 바꿈(#760). 해설서 `06-pipeline` 은 코드와 대조만 다시 함.
 - 인용 링커, 별표 과태료, 정규화(HTML·Office 태그), 준용 순환, 헌재결정 대조의 오탐 다수(이슈 #3–#8, #28, #39, #53–#74 등).
 - 부칙이 정한 효력 기한("제X조제Y항의 개정규정은 …까지 효력을 가진다")이 기준일 전에 지난 조항을 신호 `provisionExpired`(M)로 내고, 그 조항의 규범을 충돌·수치·정의·기한 검사의 짝에서 뺌(#214).

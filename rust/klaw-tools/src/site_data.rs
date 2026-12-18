@@ -1117,7 +1117,7 @@ mod tests {
             "설명 두 문단이 한 문단으로 합쳐짐: {}",
             corpus.note
         );
-        assert_eq!(corpus.totals[0].1, 29_512 + 167_988);
+        assert_eq!(corpus.totals[0].1, 29_512 + 162_348);
     }
 
     #[test]

@@ -308,6 +308,19 @@ fn shard_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(found.into_iter().map(|(_, path)| path).collect())
 }
 
+fn target_laws_from_summary(summary: &Map<String, Value>, summary_path: &Path) -> Result<u64, String> {
+    let raw = val_u64(summary, "laws", summary_path)?;
+    if let Some(ctx) = summary.get("context_laws").and_then(Value::as_u64) {
+        return Ok(raw.saturating_sub(ctx));
+    }
+    if let Some(la) = summary.get("law_articles").and_then(Value::as_object) {
+        if !la.is_empty() && (la.len() as u64) < raw {
+            return Ok(la.len() as u64);
+        }
+    }
+    Ok(raw)
+}
+
 pub fn load_corpus_metrics(out: &Path, name: &str) -> Result<Option<CorpusMetrics>, String> {
     load_metrics_in(&metric_dir(out, name), 0)
 }
@@ -352,8 +365,8 @@ fn load_metrics_in(dir: &Path, depth: usize) -> Result<Option<CorpusMetrics>, St
             combined.audit_declarations += r.audit_declarations;
         }
         if let Some(merged_s) = summary.as_ref() {
-            if let Some(v) = merged_s.get("laws").and_then(Value::as_u64) {
-                combined.laws = v;
+            if merged_s.contains_key("laws") {
+                combined.laws = target_laws_from_summary(merged_s, &summary_path)?;
             }
             if let Some(v) = merged_s.get("roundtrip_checked").and_then(Value::as_u64) {
                 combined.roundtrip_checked = v;
@@ -392,7 +405,7 @@ fn load_metrics_in(dir: &Path, depth: usize) -> Result<Option<CorpusMetrics>, St
     }
 
     Ok(Some(CorpusMetrics {
-        laws: val_u64(&summary, "laws", &summary_path)?,
+        laws: target_laws_from_summary(&summary, &summary_path)?,
         refs: val_u64(&summary, "refs", &summary_path)?,
         refs_ok: val_u64(&summary, "refs_ok", &summary_path)?,
         roundtrip_checked: val_u64(&summary, "roundtrip_checked", &summary_path)?,
@@ -1279,6 +1292,14 @@ fn plan_ko_build(
         )
     };
 
+    let pass_row = if result.passed_tests > 0 {
+        format!(
+            "| 독립 보조 시험 | 성공한 `PASS:` 항목 {}개 |\n",
+            result.passed_tests
+        )
+    } else {
+        String::new()
+    };
     let mut block = format!(
         "{heading}\n\n\
          전체 코드 검증 실행일: **{current_date}**. \
@@ -1288,7 +1309,7 @@ fn plan_ko_build(
          |---|---|\n\
          | 결과 | {outcome} |\n\
          | 실행 시간 | 전체 {total}초 |\n\
-         | 독립 Python/분석 시험 | 성공한 `PASS:` 항목 {}개 |\n\
+         {pass_row}\
          | Lean 공리 감사 | {audit_text} |\n\
          | Lean 경고 | {warning_text} |\n\
          | 인용 구조 | 없는 조·항·호·목·별표, 삭제 항목, 항 없는 조의 호, 준용 순환과 지배자 위임 사슬 검사 |\n\
@@ -1296,7 +1317,7 @@ fn plan_ko_build(
          | 수치 모순 | 수치 구간과 기한 차이를 Farkas/수치 검사로 재검사하고 세법 견본 경계를 확인 |\n\
          | 위임 범위 | 세법 견본의 위임 한도와 국세·지방세 위치 대응 검사 |\n\
          | 단계 결과 | 아래 단계별 실행 시간을 이 실행의 로그에서 자동 추출 |\n",
-        result.status, result.passed_tests
+        result.status
     );
     if !result.phases.is_empty() {
         block.push_str("\n완료 단계:\n\n");
@@ -1379,14 +1400,22 @@ fn plan_en_build(
         ("not marked as passed on failed run".to_string(), w)
     };
 
+    let pass_line = if result.passed_tests > 0 {
+        format!(
+            "- **Auxiliary Suites:** {} independent `PASS:` suites\n",
+            result.passed_tests
+        )
+    } else {
+        String::new()
+    };
     let block = format!(
         "<!-- AUTO_BUILD_REPORT_START -->\n\
          ### Latest Full Code Verification (`scripts/check.sh`)\n\n\
          - **Run Date:** {current_date} (`{}`, total **{total}s**)\n\
-         - **Python / Analysis Suites:** {} independent `PASS:` suites\n\
+         {pass_line}\
          - **Lean Axiom Audit:** {audit_text} ({warning_text})\n\
          <!-- AUTO_BUILD_REPORT_END -->",
-        result.status, result.passed_tests
+        result.status
     );
     let block_rx =
         Regex::new(r"(?s)<!-- AUTO_BUILD_REPORT_START -->.*?<!-- AUTO_BUILD_REPORT_END -->")
@@ -1526,7 +1555,8 @@ fn plan_ko_corpus(
         r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역)",
     )
     .expect("valid regex");
-    let badge_rx = Regex::new(r"Axioms_Audited-[^)]*").expect("valid regex");
+    let badge_rx =
+        Regex::new(r"(Axioms_Audited(?:_law%2Badmrul)?)-[^)]*").expect("valid regex");
 
     // 자동 갱신 자리가 하나라도 없으면 일부만 바꾸고 성공하지 않는다.
     let has_report_slot = report_rx.is_match(&text) || text.contains("\n| 검증 대상 코퍼스 |");
@@ -1601,10 +1631,10 @@ fn plan_ko_corpus(
     }
 
     let badge_rep = format!(
-        "Axioms_Audited-{}-blueviolet.svg",
+        "$1-{}-blueviolet.svg",
         fmt_comma(law.audit_declarations).replace(',', "%2C")
     );
-    text = badge_rx.replace_all(&text, NoExpand(&badge_rep)).into_owned();
+    text = badge_rx.replace_all(&text, badge_rep.as_str()).into_owned();
 
     let en_combined_rx = Regex::new(
         r"Across \*\*[\d,]+\*\* statutes, administrative rules, and local ordinances, it verified \*\*[\d,]+\*\* cross-references and audited \*\*[\d,]+\*\* Lean 4 declarations",
@@ -1764,7 +1794,8 @@ fn plan_en_corpus(
         r"<details>\n<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules",
     )
     .expect("valid regex");
-    let badge_rx = Regex::new(r"Axioms_Audited-[^)]*").expect("valid regex");
+    let badge_rx =
+        Regex::new(r"(Axioms_Audited(?:_law%2Badmrul)?)-[^)]*").expect("valid regex");
 
     let mut missing: Vec<&str> = Vec::new();
     if !report_rx.is_match(&text) {
@@ -1826,10 +1857,10 @@ fn plan_en_corpus(
     }
 
     let badge_rep = format!(
-        "Axioms_Audited-{}-blueviolet.svg",
+        "$1-{}-blueviolet.svg",
         fmt_comma(law.audit_declarations).replace(',', "%2C")
     );
-    text = badge_rx.replace_all(&text, NoExpand(&badge_rep)).into_owned();
+    text = badge_rx.replace_all(&text, badge_rep.as_str()).into_owned();
 
     let ko_sum_rx = Regex::new(
         r"통합 코퍼스 \*\*[\d,]+건\*\*에서 유효 인용 \*\*[\d,]+건\*\*과 Lean 선언 \*\*[\d,]+건\*\*\(실행 합계\)",
@@ -2118,6 +2149,231 @@ fn first_date(inner: &str, pattern: &str) -> Option<String> {
     Some(rx.captures(inner)?.get(1)?.as_str().to_string())
 }
 
+fn parse_comma_u64(s: &str) -> Option<u64> {
+    let cleaned = s.trim().replace("%2C", "").replace(',', "");
+    if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<u64>().ok()
+}
+
+fn parse_ratio_pair(s: &str) -> Option<(u64, u64)> {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| Regex::new(r"([\d,]+)\s*/\s*([\d,]+)").expect("valid ratio rx"));
+    let cap = rx.captures(s)?;
+    Some((parse_comma_u64(&cap[1])?, parse_comma_u64(&cap[2])?))
+}
+
+fn split_md_cells(line: &str) -> Option<Vec<&str>> {
+    let t = line.trim();
+    if !t.starts_with('|') || !t.ends_with('|') || t.len() < 3 {
+        return None;
+    }
+    let cells: Vec<&str> = t[1..t.len() - 1].split('|').map(str::trim).collect();
+    if cells
+        .iter()
+        .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+    {
+        return None;
+    }
+    Some(cells)
+}
+
+fn check_corpus_consistency(
+    name: &str,
+    txt: &str,
+    kpi: Option<&str>,
+    corpus: Option<&str>,
+    errs: &mut Vec<String>,
+) {
+    let is_ko = name == "README.md";
+    let kpi_laws = kpi.and_then(|k| {
+        let pat = if is_ko {
+            r"<h3>([\d,]+)건</h3>\s*<strong>규범 분석 완료 법령</strong><br />\s*<sub>법령·행정규칙 ([\d,]+) \+ 자치법규 ([\d,]+)</sub>"
+        } else {
+            r"<h3>([\d,]+)</h3>\s*<strong>Norm-Analyzed Laws</strong><br />\s*<sub>Statutes &amp; Rules ([\d,]+) \+ Ordinances ([\d,]+)</sub>"
+        };
+        let cap = Regex::new(pat).ok()?.captures(k)?;
+        Some((
+            parse_comma_u64(&cap[1])?,
+            parse_comma_u64(&cap[2])?,
+            parse_comma_u64(&cap[3])?,
+        ))
+    });
+    if let Some((tot, law_k, ord_k)) = kpi_laws {
+        if law_k + ord_k != tot {
+            errs.push(format!(
+                "{name}: KPI 법령 합계 불일치 ({law_k} + {ord_k} != {tot})"
+            ));
+        }
+    }
+    let kpi_audited = kpi.and_then(|k| {
+        let pat = if is_ko {
+            r"<h3>([\d,]+)선언</h3>\s*<strong>Lean 4 공리 감사 통과</strong>"
+        } else {
+            r"<h3>([\d,]+)</h3>\s*<strong>Lean 4 Axiom Audits Passed</strong>"
+        };
+        let cap = Regex::new(pat).ok()?.captures(k)?;
+        parse_comma_u64(&cap[1])
+    });
+    let kpi_source_totals = kpi.and_then(|k| {
+        let pat = if is_ko {
+            r"전체 원문 \d+개 유형 \*\*([\d,]+)건\*\*, 총 \*\*([\d,]+)자"
+        } else {
+            r"\*\*Full \d+-Category Source Audit:\*\* \*\*([\d,]+)\*\* catalog items, totaling \*\*([\d,]+)\*\* XML text characters"
+        };
+        let cap = Regex::new(pat).ok()?.captures(k)?;
+        Some((parse_comma_u64(&cap[1])?, parse_comma_u64(&cap[2])?))
+    });
+    let badge_audited = Regex::new(r"Axioms_Audited(?:_law%2Badmrul)?-([\d%2C,]+)-blueviolet\.svg")
+        .ok()
+        .and_then(|rx| rx.captures(txt))
+        .and_then(|c| parse_comma_u64(&c[1]));
+
+    let Some(corp) = corpus else {
+        return;
+    };
+    let mut law_row: Option<(u64, u64)> = None;
+    let mut ord_row: Option<(u64, u64)> = None;
+    let mut law_cat: Option<(u64, u64)> = None;
+    let mut admrul_cat: Option<(u64, u64)> = None;
+    let mut ordin_cat: Option<(u64, u64, String)> = None;
+    let mut cat_sum = 0u64;
+    let mut chars_sum = 0u64;
+    let mut audit_rows = 0usize;
+
+    for line in corp.lines() {
+        let Some(cells) = split_md_cells(line) else {
+            continue;
+        };
+        if cells.len() == 13 {
+            if cells[0] == "코퍼스" || cells[0] == "Corpus" {
+                continue;
+            }
+            let Some(laws) = parse_comma_u64(cells[1]) else {
+                continue;
+            };
+            let Some(audited) = parse_comma_u64(cells[12]) else {
+                continue;
+            };
+            for (label, cell) in [("유효 인용", cells[2]), ("원문 왕복", cells[3]), ("IR 파싱", cells[4])] {
+                if let Some((num, den)) = parse_ratio_pair(cell) {
+                    if num > den {
+                        errs.push(format!(
+                            "{name}: {} 행의 {label} 분자({num})가 분모({den})보다 큼",
+                            cells[0]
+                        ));
+                    }
+                }
+            }
+            if cells[0] == "법령·행정규칙" || cells[0] == "Statutes &amp; Admin. Rules" {
+                law_row = Some((laws, audited));
+            } else if cells[0] == "자치법규" || cells[0] == "Local Ordinances" {
+                ord_row = Some((laws, audited));
+            }
+        } else if cells.len() == 7 {
+            if cells[0] == "원문 유형" || cells[0] == "Source Category" {
+                continue;
+            }
+            let Some(cat) = parse_comma_u64(cells[1]) else {
+                continue;
+            };
+            let Some((body_ok, body_tot)) = parse_ratio_pair(cells[2]) else {
+                continue;
+            };
+            let Some((list_ok, list_tot)) = parse_ratio_pair(cells[3]) else {
+                continue;
+            };
+            let Some(chars) = parse_comma_u64(cells[5]) else {
+                continue;
+            };
+            if body_ok > body_tot || list_ok > list_tot {
+                errs.push(format!(
+                    "{name}: 원문 분류 '{}' XML 정상 수가 전체 파일 수보다 큼",
+                    cells[0]
+                ));
+            }
+            if body_tot > cat {
+                errs.push(format!(
+                    "{name}: 원문 분류 '{}' 본문 XML 수({body_tot})가 카탈로그({cat})보다 큼",
+                    cells[0]
+                ));
+            }
+            cat_sum += cat;
+            chars_sum += chars;
+            audit_rows += 1;
+            match cells[0] {
+                "법령" | "Statutes (Acts &amp; Decrees)" => law_cat = Some((cat, body_ok)),
+                "행정규칙" | "Administrative Rules" => admrul_cat = Some((cat, body_ok)),
+                "자치법규" | "Local Ordinances" => {
+                    ordin_cat = Some((cat, body_ok, cells[6].to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let (Some((tot, law_k, ord_k)), Some((law_c, _)), Some((ord_c, _))) =
+        (kpi_laws, law_row, ord_row)
+    {
+        if law_c != law_k || ord_c != ord_k || law_c + ord_c != tot {
+            errs.push(format!(
+                "{name}: KPI 법령 수({law_k}+{ord_k}={tot})와 코퍼스 표({law_c}+{ord_c})가 다름"
+            ));
+        }
+    }
+    if let (Some(kpi_a), Some((_, law_a)), Some((_, ord_a))) = (kpi_audited, law_row, ord_row) {
+        if law_a + ord_a != kpi_a {
+            errs.push(format!(
+                "{name}: KPI 공리 감사 합계({kpi_a})와 코퍼스 표 합계({law_a}+{ord_a})가 다름"
+            ));
+        }
+    }
+    if let (Some(badge_a), Some((_, law_a))) = (badge_audited, law_row) {
+        if badge_a != law_a {
+            errs.push(format!(
+                "{name}: 상단 공리 감사 배지({badge_a})가 법령·행정규칙 감사 수({law_a})와 다름"
+            ));
+        }
+    }
+    if let (Some((law_c, _)), Some((lc, lb)), Some((ac, ab))) = (law_row, law_cat, admrul_cat) {
+        if law_c > lb + ab || law_c > lc + ac {
+            errs.push(format!(
+                "{name}: 법령·행정규칙 분석 건수({law_c})가 정상 본문 XML({}) 또는 카탈로그({}) 합계를 넘음",
+                lb + ab,
+                lc + ac
+            ));
+        }
+    }
+    if let (Some((ord_c, _)), Some((oc, ob, scope))) = (ord_row, ordin_cat) {
+        if ord_c > ob || ord_c > oc {
+            errs.push(format!(
+                "{name}: 자치법규 분석 건수({ord_c})가 정상 본문 XML({ob}) 또는 카탈로그({oc})를 넘음"
+            ));
+        }
+        let expected_scope = if is_ko { "규범 분석" } else { "Normative analysis" };
+        if ord_c > 0 && !scope.contains(expected_scope) {
+            errs.push(format!(
+                "{name}: 자치법규 규범 분석 건수({ord_c})가 있는데 원문 분류 처리 범위가 '{scope}'임('{expected_scope}' 필요)"
+            ));
+        }
+    }
+    if audit_rows > 0 {
+        if let Some((kpi_cats, kpi_chars)) = kpi_source_totals {
+            if cat_sum != kpi_cats {
+                errs.push(format!(
+                    "{name}: KPI 카탈로그 합계({kpi_cats})와 원문 분류 표 합계({cat_sum})가 다름"
+                ));
+            }
+            if chars_sum != kpi_chars {
+                errs.push(format!(
+                    "{name}: KPI XML 문자 합계({kpi_chars})와 원문 분류 표 합계({chars_sum})가 다름"
+                ));
+            }
+        }
+    }
+}
+
 pub fn check_repo(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     let warn_adj_rx =
@@ -2242,6 +2498,8 @@ pub fn check_repo(root: &Path) -> Vec<String> {
                 ));
             }
         }
+
+        check_corpus_consistency(name, &txt, kpi.as_deref(), corpus.as_deref(), &mut errs);
 
         if name == "README.md" {
             if let Some(block) = corpus.as_deref() {
@@ -2761,14 +3019,20 @@ mod tests {
         }
         let mut cats = Map::new();
         for code in ["law", "admrul", "ordin", "detc", "decc", "expc", "licbyl", "prec", "trty"] {
-            let body_files = if code == "licbyl" { 0 } else { 1 };
+            let body_files = match code {
+                "law" => 10,
+                "admrul" | "ordin" => 5,
+                "licbyl" => 0,
+                _ => 1,
+            };
+            let catalog_records = if code == "licbyl" { 1 } else { body_files };
             let list_files = if code == "licbyl" { 1 } else { 0 };
             let missing = if code == "licbyl" { Value::Null } else { Value::from(0) };
             let mode = if code == "licbyl" { "list-only" } else { "body" };
             cats.insert(
                 code.to_string(),
                 serde_json::json!({
-                    "catalog_records": 1,
+                    "catalog_records": catalog_records,
                     "body_missing_records": missing,
                     "mode": mode,
                     "body": {"files": body_files, "xml_valid": body_files, "xml_invalid": 0, "text_characters": 10},
@@ -3480,6 +3744,8 @@ mod tests {
         assert!(ko_after.contains("<h3>20건</h3>"));
         assert!(ko_after.contains("<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->"));
         assert!(ko_after.contains("837개 선언 통과"));
+        assert!(ko_after.contains("Axioms_Audited_law%2Badmrul-12-blueviolet.svg"));
+        assert!(!ko_after.contains("독립 Python/분석 시험"));
         assert!(ko_after.contains("<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!WARNING]"));
         assert!(ko_after.contains("\n### 한계\n"));
 
@@ -3487,7 +3753,82 @@ mod tests {
         assert!(en_after.contains("<h3>20</h3>"));
         assert!(en_after.contains("<!-- AUTO_BUILD_DATE -->2026-12-14<!-- /AUTO_BUILD_DATE -->"));
         assert!(en_after.contains("837 declarations passed (0 Lean warnings)"));
+        assert!(en_after.contains("Axioms_Audited_law%2Badmrul-12-blueviolet.svg"));
+        assert!(!en_after.contains("Python / Analysis Suites"));
+
+        let mut post_errs = Vec::new();
+        for (name, body) in [("README.md", &ko_after), ("README.en.md", &en_after)] {
+            let kpi = marker_region(
+                body,
+                name,
+                "AUTO_KPI",
+                "<!-- AUTO_KPI_START -->",
+                "<!-- AUTO_KPI_END -->",
+                &mut post_errs,
+            );
+            let corp = marker_region(
+                body,
+                name,
+                "AUTO_CORPUS_REPORT",
+                "<!-- AUTO_CORPUS_REPORT_START -->",
+                "<!-- AUTO_CORPUS_REPORT_END -->",
+                &mut post_errs,
+            );
+            check_corpus_consistency(name, body, kpi.as_deref(), corp.as_deref(), &mut post_errs);
+        }
+        assert!(post_errs.is_empty(), "post-roundtrip consistency errors: {post_errs:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_rejects_context_inflated_ordinances_and_scope_mismatch_785() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = fs::read_to_string(repo.join("README.md")).unwrap();
+        let inflated = ko
+            .replace("| 자치법규 | 162,348 |", "| 자치법규 | 167,988 |")
+            .replace("자치법규 162,348</sub>", "자치법규 167,988</sub>")
+            .replace("<h3>191,860건</h3>", "<h3>197,500건</h3>")
+            .replace("| 779,521,388 | 규범 분석 |", "| 779,521,388 | XML 구조·본문 점검 |");
+        let mut errs = Vec::new();
+        let kpi = marker_region(
+            &inflated,
+            "README.md",
+            "AUTO_KPI",
+            "<!-- AUTO_KPI_START -->",
+            "<!-- AUTO_KPI_END -->",
+            &mut errs,
+        );
+        let corp = marker_region(
+            &inflated,
+            "README.md",
+            "AUTO_CORPUS_REPORT",
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            "<!-- AUTO_CORPUS_REPORT_END -->",
+            &mut errs,
+        );
+        check_corpus_consistency("README.md", &inflated, kpi.as_deref(), corp.as_deref(), &mut errs);
+        assert!(
+            errs.iter().any(|e| e.contains("자치법규 분석 건수(167988)가 정상 본문 XML(162348)")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("원문 분류 처리 범위가 'XML 구조·본문 점검'")),
+            "{errs:?}"
+        );
+
+        // ordin summary.json 에 context_laws 또는 law_articles 가 있으면 문맥 법령 수를 뺀다.
+        let dir = temp_dir("ctx-laws-785");
+        let ord = dir.join("ordin");
+        fs::create_dir_all(&ord).unwrap();
+        fs::write(
+            ord.join("summary.json"),
+            r#"{"laws":167988,"context_laws":5640,"refs":10,"refs_ok":9,"roundtrip_checked":5,"roundtrip_ok":5,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(ord.join("coverage.json"), r#"{"units":10,"parsed":9}"#).unwrap();
+        let m = load_corpus_metrics(&dir, "ordin").unwrap().unwrap();
+        assert_eq!(m.laws, 162_348);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
