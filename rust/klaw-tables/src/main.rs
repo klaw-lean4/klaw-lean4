@@ -145,17 +145,31 @@ impl Stage {
     }
 }
 
-/// 두 파일의 바이트가 같은지 조각 단위로 비교한다. 통째로 읽으면 큰 산출물만큼 메모리를 쓴다.
+fn read_chunk(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// 두 일반 파일의 바이트가 같은지 조각 단위로 비교한다. 통째로 읽으면 큰 산출물만큼 메모리를 쓴다.
+/// 대상이 심볼릭 링크이면 따라가서 열지 않고 `false` 를 돌려 `rename` 으로 링크 자체를 교체하게 한다.
 fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
-    let (ma, mb) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    let (ma, mb) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
     if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
         return Ok(false);
     }
     let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
     let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
     loop {
-        let na = fa.read(&mut ba)?;
-        let nb = fb.read(&mut bb)?;
+        let na = read_chunk(&mut fa, &mut ba)?;
+        let nb = read_chunk(&mut fb, &mut bb)?;
         if na != nb || ba[..na] != bb[..nb] {
             return Ok(false);
         }
@@ -1351,6 +1365,30 @@ mod tests {
         assert!(e.contains("b.txt 교체 실패"), "{e}");
         assert!(e.contains("이미 교체된 파일 1건: a.txt"), "{e}");
         assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "새것");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_tree_replaces_symlink_even_when_target_bytes_match() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-tables-commit-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (stage, out) = (root.join("stage"), root.join("out"));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let external = root.join("external.txt");
+        std::fs::write(&external, "동일 바이트").unwrap();
+        std::os::unix::fs::symlink(&external, out.join("a.txt")).unwrap();
+        std::fs::write(stage.join("a.txt"), "동일 바이트").unwrap();
+
+        commit_tree(&stage, &out).unwrap();
+        let meta = std::fs::symlink_metadata(out.join("a.txt")).unwrap();
+        assert!(meta.is_file(), "심볼릭 링크가 일반 파일로 교체되어야 함");
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "동일 바이트");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

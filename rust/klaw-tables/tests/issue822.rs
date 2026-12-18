@@ -407,6 +407,55 @@ fn stray_err_key_on_a_law_dict_is_not_ignored() {
             "{what}: 래퍼 키 사유를 남겨야 함: {e}"
         );
     }
+
+    // `klaw-xml` 이 내보내는 정상 래퍼(`{"file","law":{..."context":true...},"err":null}`)는
+    // `all` 의 compact 빠른 경로에서 바깥 `law`·`err: null` 때문에 거절되면 안 된다.
+    // 반면 직접 문맥 골격 dict 에 `err: null`·`law: null` 이 붙거나 바깥 래퍼에 중복 키가 있으면 거절해야 한다.
+    let ok_wrapped_ctx = d.write(
+        "ok_wrapped_ctx.jsonl",
+        concat!(
+            r#"{"file":"ctx1.xml","law":{"id":"10","name":"문맥법1","kind":"법률","context":true,"articles":[]},"err":null}"#,
+            "\n",
+            r#"{"file":"ctx2.xml","law":{"id":"11","name":"문맥법2","kind":"법률","context":true,"articles":[{"code":1000,"text":"","deleted":false,"paras":[]}]}}"#,
+            "\n",
+        ),
+    );
+    let o = cmd(&[
+        "all",
+        "--laws",
+        &ok_wrapped_ctx,
+        "--out",
+        &d.s("out_ctx"),
+        "--no-lean",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "정상 래퍼 문맥 골격 실패: {}", err(&o));
+    let s = summary(&o);
+    assert_eq!(s["run"]["input"]["laws"], 2, "summary: {s}");
+    assert_eq!(s["run"]["input"]["context"], 2, "summary: {s}");
+    assert_eq!(s["run"]["input"]["err"], 0, "summary: {s}");
+
+    for (what, line) in [
+        (
+            "직접 문맥 골격 err null",
+            r#"{"id":"10","name":"문맥법","kind":"법률","context":true,"articles":[],"err":null}"#,
+        ),
+        (
+            "직접 문맥 골격 law null",
+            r#"{"id":"10","name":"문맥법","kind":"법률","context":true,"articles":[],"law":null}"#,
+        ),
+        (
+            "바깥 래퍼 중복 err",
+            r#"{"file":"ctx.xml","law":{"id":"10","name":"문맥법","kind":"법률","context":true,"articles":[]},"err":null,"err":"중복"}"#,
+        ),
+    ] {
+        let bad = d.write("bad_ctx_wrap.jsonl", &format!("{line}\n"));
+        let o = cmd(&["all", "--laws", &bad, "--out", &d.s("out_bad"), "--no-lean"]);
+        let e = assert_explicit_error(&o, what);
+        assert!(
+            e.contains("래퍼") || e.contains("duplicate field"),
+            "{what}: {e}"
+        );
+    }
 }
 
 #[test]

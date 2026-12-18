@@ -571,12 +571,17 @@ impl Law {
             && line_marks_context(line)
             && !has_non_empty_text_field(line)
         {
-            let h = match serde_json::from_str::<LawHead>(line) {
-                Ok(h) => h,
+            let (h, is_direct) = match serde_json::from_str::<LawHead>(line) {
+                Ok(h) => (h, true),
                 Err(e_law) => {
                     let shape = match serde_json::from_str::<WrappedShape>(line) {
                         Ok(s) => s,
-                        Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
+                        Err(e_wrap) => {
+                            if e_wrap.to_string().contains("duplicate field") {
+                                return Err(format!("래퍼 JSON 스키마 위반: {e_wrap}"));
+                            }
+                            return Err(format!("법령 JSON 을 읽지 못함: {e_law}"));
+                        }
                     };
                     let err = err_message(&shape.err).map_err(|e| add_file(&e, &shape.file))?;
                     if let Some(err) = err {
@@ -587,7 +592,7 @@ impl Law {
                     }
                     match serde_json::from_str::<WrappedHead>(line) {
                         Ok(w) => match w.law {
-                            Some(h) => h,
+                            Some(h) => (h, false),
                             None => {
                                 return Err(format!(
                                     "래퍼의 law 가 null 인데 err 가 없습니다{}",
@@ -613,9 +618,12 @@ impl Law {
                 }
             };
             if truthy(&h.context) {
-                // 골격 빠른 경로에서도 래퍼 키가 남은 줄을 정상 법령으로 넘기지 않는다 (#822).
-                if let Some(err) = stray_wrapper_err(line, &h.file)? {
-                    return Ok(Line::ErrLine { file: h.file, err });
+                // 직접 법령 dict 골격 빠른 경로에서도 래퍼 키가 남은 줄을 정상 법령으로 넘기지 않는다 (#822).
+                // 이미 정상 래퍼(`{"file","law","err":null}`)로 풀린 줄(`!is_direct`)은 바깥 `law`·`err` 검사를 끝냈다.
+                if is_direct {
+                    if let Some(err) = stray_wrapper_err(line, &h.file)? {
+                        return Ok(Line::ErrLine { file: h.file, err });
+                    }
                 }
                 let l = Law {
                     id: h.id,
@@ -668,7 +676,12 @@ impl Law {
                 // `law` 키가 있어야 래퍼다. 없으면 법령 dict 로 읽다 실패한 줄이다(예전에는 이것도 래퍼로 읽혀 `law: null` 이 됰다).
                 let shape = match serde_json::from_str::<WrappedShape>(line) {
                     Ok(s) => s,
-                    Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
+                    Err(e_wrap) => {
+                        if e_wrap.to_string().contains("duplicate field") {
+                            return Err(format!("래퍼 JSON 스키마 위반: {e_wrap}"));
+                        }
+                        return Err(format!("법령 JSON 을 읽지 못함: {e_law}"));
+                    }
                 };
                 let err = err_message(&shape.err).map_err(|e| add_file(&e, &shape.file))?;
                 if let Some(err) = err {
