@@ -59,15 +59,46 @@ def AgeIv.inter (i j : AgeIv) : AgeIv :=
     | none, some b => some b
     | none, none => none⟩
 
-/-- 구간 목록의 합집합이 `i` 를 덮는가. 제외 구간이 여럿이어도 부분 제외를 합쳐 본다 (#771).
-첫 제외 구간으로 `i` 를 왼쪽·오른쪽 조각으로 나눠 나머지로 재귀한다. -/
-def AgeIv.covers : List AgeIv → AgeIv → Bool
-  | [], i => i.isEmpty
-  | e :: es, i =>
-    AgeIv.covers es ⟨i.lo, match i.hi with | some h => some (min h e.lo) | none => some e.lo⟩ &&
-    AgeIv.covers es (match e.hi with
-      | some h => ⟨max i.lo h, i.hi⟩
-      | none => ⟨0, some 0⟩)
+/-- `cur`를 덮는 첫 구간. -/
+def AgeIv.findCover : List AgeIv → Nat → Option AgeIv
+  | [], _ => none
+  | e :: es, cur => match e.mem cur with
+    | true => some e
+    | false => AgeIv.findCover es cur
+
+theorem AgeIv.findCover_spec {es : List AgeIv} {cur : Nat} {e : AgeIv}
+    (h : AgeIv.findCover es cur = some e) : e ∈ es ∧ e.mem cur = true := by
+  induction es with
+  | nil => simp [AgeIv.findCover] at h
+  | cons f fs ih =>
+    simp only [AgeIv.findCover] at h
+    cases hf : f.mem cur with
+    | true =>
+      rw [hf] at h
+      injection h with h
+      subst h
+      exact ⟨by simp, hf⟩
+    | false =>
+      rw [hf] at h
+      obtain ⟨hm, hmem⟩ := ih h
+      exact ⟨List.mem_cons_of_mem f hm, hmem⟩
+
+/-- frontier sweep 본체: `cur`를 덮는 구간을 찾아 그 끝으로 점프한다.
+점프마다 끝이 `cur`보다 큰 서로 다른 구간을 소모하므로 `fuel = es.length + 1`이면 충분하고,
+호출 수는 제외 구간 수에 대해 지수가 아니라 최대 제곱이다. -/
+def AgeIv.coversGo : Nat → List AgeIv → Nat → Option Nat → Bool
+  | 0, _, cur, hi => match hi with | some h => decide (h ≤ cur) | none => false
+  | fuel + 1, es, cur, hi =>
+    if (match hi with | some h => decide (h ≤ cur) | none => false) then true
+    else match AgeIv.findCover es cur with
+      | none => false
+      | some e => match e.hi with
+        | none => true
+        | some eh => AgeIv.coversGo fuel es eh hi
+
+/-- 구간 목록의 합집합이 `i` 를 덮는가. 제외 구간이 여럿이어도 부분 제외를 합쳐 본다 (#771). -/
+def AgeIv.covers (es : List AgeIv) (i : AgeIv) : Bool :=
+  AgeIv.coversGo (es.length + 1) es i.lo i.hi
 
 theorem AgeIv.sub_mem (i j : AgeIv) (h : i.sub j = true) (a : Nat) (ha : i.mem a = true) : j.mem a = true := by
   cases hi : i.hi <;> cases hj : j.hi <;>
@@ -82,39 +113,56 @@ theorem AgeIv.inter_mem (i j : AgeIv) (a : Nat) :
   cases hi : i.hi <;> cases hj : j.hi <;>
     simp [AgeIv.inter, AgeIv.mem, hi, hj] <;> omega
 
-/-- 덮는 구간 목록에 들면 그중 하나에 든다. -/
-theorem AgeIv.covers_sound : ∀ (es : List AgeIv) (i : AgeIv) (a : Nat),
-    AgeIv.covers es i = true → i.mem a = true → ∃ e ∈ es, e.mem a = true
-  | [], i, a, h, ha => by
-    cases hi : i.hi <;> simp_all [AgeIv.covers, AgeIv.isEmpty, AgeIv.mem] <;> omega
-  | e :: es, i, a, h, ha => by
-    simp only [AgeIv.covers, Bool.and_eq_true] at h
-    by_cases he : e.mem a = true
-    · exact ⟨e, by simp, he⟩
-    · have ha' := ha
-      simp only [AgeIv.mem, Bool.and_eq_true, decide_eq_true_eq] at ha'
-      by_cases hleft : a < e.lo
-      · obtain ⟨f, hf, hfm⟩ := AgeIv.covers_sound es _ a h.1 (by
-          cases hhi : i.hi <;> simp_all [AgeIv.mem] <;> omega)
-        exact ⟨f, List.mem_cons_of_mem e hf, hfm⟩
-      · -- e.lo ≤ a 인데 e 에 들지 않으므로 e.hi 가 있고 e.hi ≤ a 다.
+/-- sweep이 `[cur, hi)`를 덮으면 그 안의 나이는 구간 중 하나에 든다. -/
+theorem AgeIv.coversGo_sound : ∀ (fuel : Nat) (es : List AgeIv) (cur : Nat) (hi : Option Nat) (a : Nat),
+    AgeIv.coversGo fuel es cur hi = true → cur ≤ a →
+    (match hi with | some h => a < h | none => True) →
+    ∃ e ∈ es, e.mem a = true
+  | 0, es, cur, hi, a, h, hcur, hhi => by
+    cases hi with
+    | none => simp [AgeIv.coversGo] at h
+    | some hh =>
+      simp only [AgeIv.coversGo, decide_eq_true_eq] at h
+      omega
+  | fuel + 1, es, cur, hi, a, h, hcur, hhi => by
+    simp only [AgeIv.coversGo] at h
+    cases hdone : (match hi with | some hh => decide (hh ≤ cur) | none => false) with
+    | true =>
+      cases hi with
+      | none => simp at hdone
+      | some hh =>
+        simp only [decide_eq_true_eq] at hdone
+        omega
+    | false =>
+      simp only [hdone, Bool.false_eq_true, ite_false] at h
+      cases hfind : AgeIv.findCover es cur with
+      | none => rw [hfind] at h; simp at h
+      | some e =>
+        rw [hfind] at h
+        obtain ⟨he_mem, he_cur⟩ := AgeIv.findCover_spec hfind
+        have he_lo : e.lo ≤ cur := by
+          simp only [AgeIv.mem, Bool.and_eq_true, decide_eq_true_eq] at he_cur
+          exact he_cur.1
         cases heh : e.hi with
         | none =>
-          exfalso; apply he
+          simp only [heh] at h
+          refine ⟨e, he_mem, ?_⟩
           simp only [AgeIv.mem, heh, Bool.and_eq_true, decide_eq_true_eq]
           exact ⟨by omega, trivial⟩
         | some eh =>
-          have he' : ¬ (e.lo ≤ a ∧ a < eh) := by
-            intro ⟨h1, h2⟩
-            apply he
+          simp only [heh] at h
+          by_cases ha_eh : a < eh
+          · refine ⟨e, he_mem, ?_⟩
             simp only [AgeIv.mem, heh, Bool.and_eq_true, decide_eq_true_eq]
-            exact ⟨h1, h2⟩
-          have hright : eh ≤ a := by omega
-          rw [heh] at h
-          obtain ⟨f, hf, hfm⟩ := AgeIv.covers_sound es _ a h.2 (by
-            simp only [AgeIv.mem, Bool.and_eq_true, decide_eq_true_eq]
-            exact ⟨by omega, ha'.2⟩)
-          exact ⟨f, List.mem_cons_of_mem e hf, hfm⟩
+            exact ⟨by omega, ha_eh⟩
+          · exact AgeIv.coversGo_sound fuel es eh hi a h (by omega) hhi
+
+/-- 덮는 구간 목록에 들면 그중 하나에 든다. -/
+theorem AgeIv.covers_sound (es : List AgeIv) (i : AgeIv) (a : Nat)
+    (h : AgeIv.covers es i = true) (ha : i.mem a = true) : ∃ e ∈ es, e.mem a = true := by
+  simp only [AgeIv.mem, Bool.and_eq_true, decide_eq_true_eq] at ha
+  exact AgeIv.coversGo_sound (es.length + 1) es i.lo i.hi a h ha.1
+    (by cases hhi : i.hi <;> simp_all)
 
 structure Person where
   age : Nat
@@ -332,5 +380,12 @@ example :
 example :
     let a : Allow := ⟨⟨⟨0, none⟩, [], [], []⟩, .week, .over, 100, [some 12]⟩
     a.wf = false ∧ a.permits ⟨20, []⟩ 112 = false := by decide
+-- 제외 구간이 많아도 sweep으로 덮음·틈을 가린다 (역순 30개 구간이 [0, 30)을 덮음).
+example :
+    AgeIv.covers ((List.range 30).reverse.map (fun k => (⟨k, some (k + 1)⟩ : AgeIv)))
+      ⟨0, some 30⟩ = true := by decide
+example :
+    AgeIv.covers ((List.range 30).reverse.map (fun k => (⟨k, some (k + 1)⟩ : AgeIv)))
+      ⟨0, some 31⟩ = false := by decide
 
 end KLawC.Hours

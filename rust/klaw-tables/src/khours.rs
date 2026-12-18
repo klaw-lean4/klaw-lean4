@@ -239,18 +239,21 @@ fn iv_inter(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> (i64, Option<i64>) 
 }
 
 /// Lean `AgeIv.covers` 와 동일: 제외 구간 합집합이 구간을 덮는가 (#771).
+/// frontier sweep: 현재 지점을 덮는 구간의 끝으로 점프한다. 점프마다 서로 다른
+/// 구간을 소모하므로 최대 `es.len() + 1`회 돌고, 호출 수는 지수가 아니다.
 fn iv_covers(es: &[(i64, Option<i64>)], i: (i64, Option<i64>)) -> bool {
-    match es.split_first() {
-        None => iv_is_empty(i),
-        Some((&e, rest)) => {
-            let left = (i.0, Some(i.1.map_or(e.0, |h| h.min(e.0))));
-            let right = match e.1 {
-                Some(h) => (i.0.max(h), i.1),
-                None => (0, Some(0)),
-            };
-            iv_covers(rest, left) && iv_covers(rest, right)
+    let mut cur = i.0;
+    for _ in 0..=es.len() {
+        if i.1.map_or(false, |h| h <= cur) {
+            return true;
+        }
+        match es.iter().find(|&&e| age_mem(e, cur)) {
+            None => return false,
+            Some(&(_, None)) => return true,
+            Some(&(_, Some(eh))) => cur = eh,
         }
     }
+    i.1.map_or(false, |h| h <= cur)
 }
 
 fn scope_is_empty(s: &Scope) -> bool {
@@ -2233,5 +2236,12 @@ mod tests {
         };
         assert!(scope_disj(&a_disj, &b_disj));
         assert!(iv_sub((10, Some(10)), (0, Some(5))));
+        // 제외 구간이 많아도 sweep으로 덮음·틈을 가린다 (역순 30개 구간, Lean 예와 같은 값)
+        let many: Vec<(i64, Option<i64>)> =
+            (0..30).rev().map(|k| (k, Some(k + 1))).collect();
+        assert!(iv_covers(&many, (0, Some(30))));
+        assert!(!iv_covers(&many, (0, Some(31))));
+        assert!(iv_covers(&[], (10, Some(10))));
+        assert!(!iv_covers(&[], (0, None)));
     }
 }
