@@ -227,16 +227,13 @@ fn string_injection_in_numeric_date_unit_fields_is_rejected() {
 #[test]
 fn single_law_over_shard_cap_warns_instead_of_passing_silently() {
     // 한 법령 조각 자체가 2MiB 상한을 넘으면 더 쪼갤 수 없다. 경고를 stderr 에 내야 한다.
+    // 같은 호 번호는 하나로 접히므로(#823) 조각을 키우려면 번호가 서로 다른 호가 필요하다.
     let mut items = String::new();
     for i in 0..100_000 {
         if i > 0 {
             items.push(',');
         }
-        if i % 2 == 0 {
-            items.push_str(r#"{"no":1000}"#);
-        } else {
-            items.push_str(r#"{"no":2000}"#);
-        }
+        items.push_str(&format!(r#"{{"no":{i}}}"#));
     }
     let law = format!(
         r#"{{"id":"000001","name":"큰법","kind":"법률","sha256":"1111222233334444","effective":"20260101","context":false,"articles":[{{"code":1000,"deleted":false,"paras":[{{"no":1,"deleted":false,"items":[{items}]}}]}}],"annexes":[]}}"#

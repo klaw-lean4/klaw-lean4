@@ -44,10 +44,11 @@ target/release/klaw-num call  [--jobs N]  < calls.jsonl
 - `caps`: `kcap.run(laws, OUT, write_if_changed)` 와 같습니다. `OUT/caps.jsonl` 을 쓰고, `--no-lean` 이 아니고 짝이 있으면
   `OUT/lean/KLawC/Caps.lean` 을 내용이 바뀔 때만 씁니다. 표준출력 한 줄:
   `{"pairs": 짝 수, "violations": 한도 위반 수, "why": 짝짓지 못한 사유 집계(Counter 삽입 순서), "mods": ["KLawC.Caps"] 또는 []}`.
-- `call`: `{"fn": 이름, "args": [...]}` 한 줄마다 `{"ok": 값}` 또는 `{"err": 문구}`. 이름은 `src/calls.rs` 에 있습니다
+- `call`: `{"fn": 이름, "args": [...]}` 한 줄마다 `{"ok": 값}` 또는 `{"err": 문구}`. 빈 줄을 포함해 입력 줄마다 한 줄을 냅니다(#817). 이름과 인자 개수는 `src/calls.rs` 에 있습니다
   (`karith.parse_expr`, `ksem.arith_of`, `kfine.won`, `kcap.caps_for` …). 값의 꼴: 튜플 → 배열, `Fraction` → `[분자, 분모]`,
   `frozenset` → 정렬한 배열. 위치 인자·결과(`amounts`, `table_fine_hits`, `table_context`, `row_text`, `_paras_at`)는 파이썬처럼 글자 단위입니다.
   `err` 는 파이썬이 예외를 내는 경우이고, 문구는 파이썬과 같지 않을 수 있습니다.
+- `fines`·`caps` 는 법령이 하나도 없으면(빈 파일이나 전 줄이 건너뛰어짐) 종료 코드 1 입니다(#817). `caps --out` 의 `caps.jsonl`·`lean/KLawC/Caps.lean` 이 `--laws` 입력과 같으면 종료 코드 2 입니다.
 
 ### 파이썬 쪽에서 쓰려면
 
@@ -85,19 +86,17 @@ python3 rust/klaw-num/compare.py files --list L [--ctx C] [--tag T]    # XML 목
   - `re.match(s, pos)` 는 `&s[pos..]` 에 `^(?:…)` 를 겁니다(그 패턴들에는 뒤보기가 없습니다). `kcap.definitions` 의
     `LAWREF`·`OTHER` 는 파이썬처럼 잘라 낸 `before` 에 걸어서, 뒤보기가 잘린 앞을 보지 않습니다.
   - `re.split(r"(?=[│├])", box)` 처럼 폭 0 으로 자르는 곳은 손으로 자릅니다. 잡는 그룹이 있는 `re.split`(`karith.SPLIT`)은 구분자를 사이에 끼웁니다.
-  - 역추적 상한을 없앴습니다(파이썬 `re` 에는 상한이 없습니다).
+  - 역추적 상한은 1,000만 단계입니다(#817). 예전에는 상한을 없애(`usize::MAX`) 병적인 입력에서 사실상 끝나지 않았고, 상한을 넘으면 fancy-regex 오류로 멈춥니다.
 - **위치**: 파이썬 위치는 글자 단위입니다. 안에서는 바이트로 다루고, `s[max(0, i-20):i]`, `s[i:i+12]`, `s[:200]`, `len(before) - end > 60` 같은
   글자 수 계산은 글자로 셉니다. 밖으로 나가는 위치(`amounts`, `table_fine_hits`)만 글자 위치로 바꿉니다.
 - **유리수**: `fractions.Fraction` 을 큰 정수 유리수(`frac.rs`)로 옮겼습니다. `Fraction(str)` 의 문법(부호, `1.`, `.5`, 밑줄, 지수, `a/b`,
   `"."`·`"1.2.3"` 은 ValueError), 유니코드 숫자(`'٣'` 은 3), 기약분수 정규화.
-  - `kfine.won` 의 `int(round(Fraction))` 은 짝수 쪽 반올림(`won("0.5")` = 0, `won("1.5")` = 2, `won("2.5")` = 2).
-  - `int(Fraction)` 은 0 쪽 버림. `ktax.krw` 는 정수가 아니면 ValueError(`karith.number` 는 None 으로 받음).
+  - `kfine.won` 은 정수가 아닌 금액(`2.5`, `0.4`)을 반올림하지 않고 오류로 돌려줍니다(`krw` 와 같습니다, #817). `int(Fraction)` 은 0 쪽 버림. `ktax.krw` 는 정수가 아니면 ValueError(`karith.number` 는 None 으로 받음).
   - `ktax._small` 은 `str.isdigit()`(`'²'` 도 참)으로 모으고 `Fraction()` 이 거르므로, isdigit 이지만 10진이 아닌 글자는 ValueError 입니다.
 - **float**: `kcap.fmt`·`karith.show` 의 `f"{float(q * 100):g}"`. `float(Fraction)` 은 정수 나눗셈의 정확한 반올림(짝수 쪽)이고,
   `:g` 는 유효 6자리를 float 의 정확한 2진 값에서 짝수 쪽으로 반올림합니다(`1234565.0` → `1.23457e+06` 이 아니라 `1.23456e+06`).
   지수는 두 자리 이상(`1e-05`). 둘 다 유리수로 직접 계산합니다.
-- **정수**: 금액(`amount`, `cap`, 분자·분모)은 크기 제한 없는 정수입니다(`"9007199254740993"`). 조·항·호 번호는 i64 로 포화시킵니다:
-  원문 번호는 입력 법령의 실제 번호(i64 안)와 같음·대소로만 견주므로 결과가 같습니다. 입력 법령의 번호가 i64 밖이면 멈춥니다.
+- **정수**: 금액(`amount`, `cap`, 분자·분모)은 크기 제한 없는 정수입니다(`"9007199254740993"`). 조·항·호 번호는 i64 로 읽고 숫자가 아닌 글자·i64 밖 번호는 조용히 건너뛰지 않고 그 자리를 `INVALID_CODE`(-1)·지정 실패로 표시합니다(#817). 입력 법령의 번호가 i64 밖이면 멈춥니다.
 - **`f"{n:,}"`**: 세 자리마다 쉼표(`label`, `kcap.fmt`).
 - **순서**: `max(auths, key=…)` 는 같은 값이면 앞의 것(지방자치법이 이김). `sorted(set(…))` 는 정수·문자열(UTF-8 바이트 순 = 코드포인트 순).
   `Counter` 사유 집계는 처음 센 순서. `phrases` 는 나온 자리로 안정 정렬. `level_of` 의 긴 이름 우선은 `sorted(key=len, reverse=True)`
@@ -113,6 +112,29 @@ python3 rust/klaw-num/compare.py files --list L [--ctx C] [--tag T]    # XML 목
   `karith::krw` 를 쓰며, 단위 사례(`karith.krw`·`number`)와 말뭉치 대조에서 파이썬과 같습니다. 합칠 때 한쪽으로 모으면 됩니다.
 - **JSON**: `json.dumps(ensure_ascii=False)` 처럼 `\b`·`\f` 는 짧은 이스케이프, 나머지 0x20 미만은 `\u00XX`, 구분자는 `", "`·`": "`.
   (`klaw-xml` 의 `json_str` 은 `\b`·`\f` 를 `\u0008`·`\u000c` 로 씁니다. 말뭉치에 그 글자가 없으면 차이가 드러나지 않습니다.)
+
+## #817 에서 바뀐 것 (침묵 실패를 오류·표시로)
+
+이슈 #817 이 지적한 잔류 경계를 고쳤습니다. 재현 시험은 `tests/issue817.rs` 와 모듈 안 시험에 있습니다.
+
+- **위치 인코딩**: 갈래가 0~999 밖이거나 음수·i64 밖 번호면 기본 위치(0)로 접지 않고 `INVALID_CODE`(-1)로 표시하며 짝지우지 않습니다.
+  `int_sat` 은 숫자가 아닌 글자·빈 문자열·i64 넘침에 `None` 을 냅니다. `locstr`·`artlabel` 은 음수 코드를 `알 수 없는 위치`로 씁니다.
+- **역전 구간**: `이상…이하` 경로(`caps_for`·`caps_named`)와 `item_caps` 도 하한>상한 구간을 한도로 받지 않습니다.
+- **금액**: `won_checked`·금액 정규식이 `조` 단위를 읽고, 정수가 아닌 금액은 반올림하지 않고 오류로 돌려줍니다.
+  부호와 금액 사이 공백(`- 100원`)도 음수로 보고, 깨진 금액이 한 일치로 뒤의 금액을 삼키지 않게 합니다(`1억2억 3만원` → `3만원`, `amounts`·문장·상한·표 경로 모두).
+  표 단위 칸의 쉼표를 검사하고(`1,2,3` 거부), 표 금액은 문서 순서로 내며, 헤더가 열의 성격을 정하면 첫 열 휴리스틱보다 헤더를 먼저 믿습니다.
+- **법령 입력**: 문맥 법령이 중간에 끼어도 비문맥 같은 이름 중복을 알립니다. 래퍼의 `err` 는 null 또는 문자열만 받고 빈 문자열도 오류로 건너뜁니다.
+  `law: null` 줄은 사유를 남기며, 빈 법령 입력은 `fines`·`caps` 모두 종료 코드 1 입니다. `Law::from_value` 는 없는 `name`·`articles`·`annexes`·빈 `id`·참거짓 `code`를 받지 않고,
+  실제 원문에 존재하는 같은 조 코드·항 번호·별표 번호 중복은 패닉하지 않고 표준오류에 경고한 뒤 `kfine`(`ambiguous`·`duplicate-target`·`annex-duplicate-number`)과 `kcap`(`ambiguousCap`·`assign:ambiguousCap`)에 모호성으로 남깁니다. 삭제된 조의 코드는 `codes_sorted` 에 포함하지 않습니다.
+- **`fine_text`**: 조 본문이 있어도 `fine_text` 를 함께 쓰고, 삭제된 항의 `fine_text.paras` 본문은 되살리지 않습니다(`Article.deleted_paras`).
+- **실행 경계**: `call` 은 함수마다 받는 인자 개수를 확인하고 형 오류(`kfine.local_fines` 제목, `kcap.caps_for` 인자, `level_of` 종류·이름, `exprs` 이유, `karith.show` null)를 오류로 돌려줍니다.
+  빈 줄도 한 줄로 답하며, 표준출력의 마지막 flush 실패는 종료 코드 1 입니다. `caps --out` 이 입력 법령 파일과 겹치면 거절합니다.
+  정규식 이름 캐시는 각각 1,024개에서 비우고, `Re::count` 는 역추적 오류 항목을 세지 않으며, `definitions` 의 `prev` 는 실패한 정의 뒤에 옛 참조를 버립니다.
+- **계산식·값 읽기·짝짓기**: 범례만 있는 상자·빈 상자는 `reason: "noFormula"`, `비고` 와 그 연속 줄은 `reason: "remark"` 로 나옵니다.
+  `values` 의 rate_of 경로는 기준 이름이 비면 `baseMismatch` 이고, `scan_dec` 은 모법이 없으면 `noParent`, 조·항에 겹친 같은 한도는 한 번으로 셉니다.
+  별표 행이 인용한 상한이 없으면 `para_fallback` 과 `amb_reason: ["row-caps-missing"]` 을 남깁니다. `label(0)` 은 `0원`, 억 단위에도 쉼표를 붙입니다.
+  `E::from_j` 는 음수 분모·약분되지 않은 분수·빈 변수 이름을 받지 않고, `Frac::parse` 는 정수부·소수부·분모 자릿수와 지수 몸통을 제한합니다(10만 자리).
+  `write_if_changed` 는 기존 파일 권한을 유지하고, 디렉터리를 동기화하며, 남은 임시 파일 이름은 다음 번호로 다시 시도합니다.
 
 ## #754 에서 바뀐 것 (침묵 실패를 오류·표시로)
 
