@@ -109,9 +109,12 @@ pub fn truthy(v: Option<&Value>) -> bool {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => {
+            // 파이썬 float 로 읽은 값 기준: 1e-999 는 0.0 이라 거짓, 1e999 는 inf 라 참 (#758)
             let s = n.to_string();
-            let mant = s.split(['e', 'E']).next().unwrap_or("");
-            mant.chars().any(|c| ('1'..='9').contains(&c))
+            match s.parse::<f64>() {
+                Ok(f) => f != 0.0,
+                Err(_) => s.chars().any(|c| ('1'..='9').contains(&c)),
+            }
         }
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
@@ -183,7 +186,15 @@ pub fn py_float(f: f64) -> String {
 pub fn dump_num(out: &mut String, n: &serde_json::Number) {
     let s = n.to_string();
     if s.contains(['.', 'e', 'E']) {
-        out.push_str(&py_float(s.parse::<f64>().unwrap()));
+        let f: f64 = s.parse().unwrap();
+        // f64 범위를 벗어나거나 유효숫자가 길면 원문 숫자를 그대로 낸다.
+        // Infinity 같은 읽을 수 없는 JSON 이나 긴 소수의 침묵 절삭을 막는다 (#758).
+        let sig = s.chars().filter(|c| c.is_ascii_digit()).count();
+        if f.is_finite() && sig <= 17 {
+            out.push_str(&py_float(f));
+        } else {
+            out.push_str(&s);
+        }
     } else {
         out.push_str(&s);
     }
