@@ -81,7 +81,10 @@ struct SyncState {
 
 /// `sync_state` 행을 해석한다. 행이 없는 것만 정상 초기 상태(0·빈 이름)이고,
 /// 행은 있는데 `last_seq` 가 null·비정수·음수이거나 `index_name` 이 문자열이
-/// 아니면 손상으로 보고 오류를 낸다 (#740, #879).
+/// 아니면 손상으로 보고 오류를 낸다 (#740, #879). 스키마에서 `index_name` 은
+/// `text NOT NULL DEFAULT ''` 라 null 은 레거시 초기 상태가 아니라 손상이며,
+/// 빈 이름으로 접으면 어느 색인에 적용됐는지 모르는 워터마크를 대상 색인의
+/// 것으로 확정하게 된다. 칸 자체가 없는 옛 모양만 빈 이름으로 받는다.
 fn parse_sync_state_row(row: Option<&Value>) -> Result<SyncState> {
     let Some(row) = row else {
         return Ok(SyncState {
@@ -525,7 +528,9 @@ fn sync_outbox_inner(
 
         // 다른 프로세스가 이 색인에 넣었지만 아직 refresh 하지 않은 문서는
         // _delete_by_query 가 보지 못해 유령으로 남을 수 있으므로, 배치마다
-        // 삭제 전에 refresh 해 최신 문서를 조회 대상에 넣는다 (#879).
+        // 삭제 전에 refresh 해 최신 문서를 조회 대상에 넣는다 (#879). 기본
+        // 배치 크기는 200 이고 `--batch-size` 로 조절할 수 있어, refresh 를
+        // 건너뛰어 얻는 처리량보다 삭제 가시성을 우선한다.
         if !coalesced.is_empty() {
             es.refresh(target_index)?;
             dirty_since_refresh = false;

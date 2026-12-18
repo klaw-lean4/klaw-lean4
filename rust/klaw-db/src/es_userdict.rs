@@ -173,13 +173,20 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
                 3 => Some('\''),
                 _ => None,
             };
+            // 캡처는 여는 ASCII 따옴표 바로 뒤에서 시작하므로, 따옴표 위치는
+            // 앞 글자가 한글이어도 항상 문자 경계다. 캡처 시작 위치를 그대로
+            // 넘기면 여는 부호까지 세어 짝·홀수 판정이 뒤집히고, 앞 글자도
+            // 따옴표 자체가 되어 역전 검사가 무력해진다.
             let reversed = !is_abbr
                 && straight_quote.is_some_and(|quote| {
-                    m.start() > 0
-                        && !straight_quote_is_opening(&normalized, m.start() - 1, quote)
-                        && normalized[..m.start() - 1]
+                    let Some(quote_pos) = m.start().checked_sub(quote.len_utf8()) else {
+                        return false;
+                    };
+                    debug_assert!(normalized[quote_pos..].starts_with(quote));
+                    !straight_quote_is_opening(&normalized, quote_pos, quote)
+                        && normalized[..quote_pos]
                             .chars()
-                            .last()
+                            .next_back()
                             .is_some_and(|c| c.is_alphanumeric() || c == ')')
                 });
             if reversed {
