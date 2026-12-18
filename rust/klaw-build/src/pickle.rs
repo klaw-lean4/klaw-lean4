@@ -327,6 +327,67 @@ impl Drop for PV {
     }
 }
 
+/// 값 안에 자기참조 고리가 있는지 본다. 공유 DAG 는 고리가 아니다 (#876).
+fn contains_cycle(o: &Obj, active: &mut Vec<usize>, budget: &mut usize) -> io::Result<bool> {
+    if *budget == 0 {
+        return bad("snapshot too deep or too large");
+    }
+    *budget -= 1;
+    Ok(match o {
+        Obj::Tuple(t) => {
+            let mut found = false;
+            for x in t {
+                if contains_cycle(x, active, budget)? {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+        Obj::List(rc) => {
+            let id = Rc::as_ptr(rc) as *const () as usize;
+            if active.contains(&id) {
+                return Ok(true);
+            }
+            active.push(id);
+            let mut found = false;
+            for x in rc.borrow().iter() {
+                if contains_cycle(x, active, budget)? {
+                    found = true;
+                    break;
+                }
+            }
+            active.pop();
+            found
+        }
+        Obj::Dict(rc) => {
+            let id = Rc::as_ptr(rc) as *const () as usize;
+            if active.contains(&id) {
+                return Ok(true);
+            }
+            active.push(id);
+            let mut found = false;
+            for (k, v) in rc.borrow().iter() {
+                if contains_cycle(k, active, budget)? || contains_cycle(v, active, budget)? {
+                    found = true;
+                    break;
+                }
+            }
+            active.pop();
+            found
+        }
+        _ => false,
+    })
+}
+
+fn same_container(a: &Obj, b: &Obj) -> bool {
+    match (a, b) {
+        (Obj::List(x), Obj::List(y)) => Rc::ptr_eq(x, y),
+        (Obj::Dict(x), Obj::Dict(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
     Ok(match (a, b) {
         (Obj::Str(x), Obj::Str(y)) => x == y,
@@ -335,8 +396,54 @@ fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
         (Obj::BigInt(x), Obj::BigInt(y)) => x == y,
         (Obj::Float(x), Obj::Float(y)) => x == y,
         (Obj::None, Obj::None) => true,
-        _ => snap(a)? == snap(b)?,
+        _ => {
+            if same_container(a, b) {
+                return Ok(true);
+            }
+            // snap 은 고리를 빈 컨테이너로 끊으므로, 고리 모양과 우연히 같은
+            // 별개 컨테이너를 동일 키로 오판할 수 있다. 고리가 있으면 같은
+            // 객체일 때만 같다 (#876).
+            let mut budget = MAX_SNAP_NODES;
+            if contains_cycle(a, &mut Vec::new(), &mut budget)?
+                || contains_cycle(b, &mut Vec::new(), &mut budget)?
+            {
+                return Ok(false);
+            }
+            snap(a)? == snap(b)?
+        }
     })
+}
+
+/// 읽기가 끝난 뒤 도달 가능한 컨테이너 내용을 비워 자기참조 고리를 끊는다 (#876).
+/// 고리가 남으면 Rc 참조 수가 0 이 되지 않아 반복 읽기마다 메모리가 샌다.
+fn break_cycles(roots: Vec<Obj>) {
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut work = roots;
+    while let Some(mut o) = work.pop() {
+        match &mut o {
+            Obj::Tuple(t) => work.append(t),
+            Obj::List(rc) => {
+                let id = Rc::as_ptr(rc) as *const () as usize;
+                if seen.insert(id) {
+                    if let Ok(mut v) = rc.try_borrow_mut() {
+                        work.append(&mut v);
+                    }
+                }
+            }
+            Obj::Dict(rc) => {
+                let id = Rc::as_ptr(rc) as *const () as usize;
+                if seen.insert(id) {
+                    if let Ok(mut v) = rc.try_borrow_mut() {
+                        for (k, val) in v.drain(..) {
+                            work.push(k);
+                            work.push(val);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 두 번째 훑기: `(판, dict)` 를 읽으며 dict 항목을 차례로 `f(열쇠, 값)` 에 넘긴다. 판 글을 돌려준다.
@@ -359,6 +466,7 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
     let mut memo_len: u64 = 0;
     let mut ver: Option<String> = None;
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let result = (|| -> io::Result<Option<String>> {
     let put = |st: &Vec<Slot>, memo: &mut HashMap<u64, Obj>, idx: u64| -> io::Result<()> {
         if refs.contains(&idx) {
             match st.last() {
@@ -568,6 +676,15 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
         return bad("missing version dict");
     }
     Ok(ver)
+    })();
+    let mut roots: Vec<Obj> = memo.values().cloned().collect();
+    for slot in st {
+        if let Slot::V(x) = slot {
+            roots.push(x);
+        }
+    }
+    break_cycles(roots);
+    result
 }
 
 fn long_to_obj(b: Vec<u8>) -> Obj {
@@ -938,6 +1055,52 @@ mod tests {
                 (PV::Dict(vec![]), PV::Int(3)),
             ])
         );
+    }
+
+    #[test]
+    fn cyclic_key_does_not_equal_empty_nested_list_key() {
+        // a = []; a.append(a) 인 키와 [[]] 키는 snap 모양이 같아도 별개 키다 (#876)
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}'); // Top
+        b.push(b'}'); // inner dict
+        b.push(b'q');
+        b.push(1); // memo 1 = inner
+        b.push(b']'); // cyclic list
+        b.push(b'q');
+        b.push(0);
+        b.push(b'h');
+        b.push(0);
+        b.push(b'a');
+        enc(&mut b, &PV::Int(1));
+        b.push(b's'); // inner[cyclic] = 1
+        b.push(b']');
+        b.push(b']');
+        b.push(b'a'); // [[]]
+        enc(&mut b, &PV::Int(2));
+        b.push(b's'); // inner[[[]]] = 2
+        b.push(b'0'); // POP inner (메모 1 에 남음)
+        enc(&mut b, &PV::Str("k".into()));
+        b.push(b'h');
+        b.push(1);
+        b.push(b's'); // Top["k"] = inner
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("cyckey", &b);
+        let got = collect(&p).unwrap();
+        assert_eq!(got.len(), 1);
+        match &got[0].1 {
+            PV::Dict(items) => assert_eq!(items.len(), 2, "고리 키와 [[]] 키가 합쳐지면 안 됨: {items:?}"),
+            other => panic!("dict 여야 함: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn break_cycles_releases_self_referential_containers() {
+        let rc = Rc::new(RefCell::new(Vec::new()));
+        let weak = Rc::downgrade(&rc);
+        rc.borrow_mut().push(Obj::List(rc.clone()));
+        break_cycles(vec![Obj::List(rc)]);
+        assert!(weak.upgrade().is_none(), "고리를 끊으면 Rc 가 해제되어야 함");
     }
 
     #[test]

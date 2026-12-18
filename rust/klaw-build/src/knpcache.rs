@@ -535,9 +535,38 @@ struct AddLock {
     _file: File,
 }
 
+/// 경로 뒤에 접미사를 비UTF-8 치환 없이 붙인다 (#876).
+fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+/// 경로의 존재하는 가장 긴 앞부분을 실경로로 해소하고 나머지를 붙인다 (#876).
+fn resolve_existing_prefix(path: &Path) -> std::path::PathBuf {
+    let mut cur = path.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.parent().map(Path::to_path_buf), cur.file_name().map(|x| x.to_os_string())) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                rest.push(name);
+                cur = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 impl AddLock {
     fn acquire(cache: &Path) -> io::Result<Self> {
-        let lock_p = std::path::PathBuf::from(format!("{}.lock", cache.display()));
+        let lock_p = append_suffix(cache, ".lock");
         let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_p)?;
         f.lock()?;
         Ok(AddLock { _file: f })
@@ -569,20 +598,15 @@ fn canonical_cache(cache: &Path) -> io::Result<std::path::PathBuf> {
             cur = if target.is_absolute() {
                 target
             } else {
-                match cur.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p.join(target),
-                    _ => target,
-                }
+                // 상대 대상은 링크가 있는 폴더의 실경로 기준으로 붙인다.
+                // 부모가 별칭이면 표기만 다른 같은 대상의 잠금이 갈라진다 (#876).
+                let parent = cur.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                resolve_existing_prefix(parent).join(target)
             };
             continue;
         }
-        // 아직 없는 캐시: 부모 디렉터리 별칭만이라도 해소한다.
-        return Ok(match (cur.parent(), cur.file_name()) {
-            (Some(p), Some(n)) if !p.as_os_str().is_empty() => {
-                std::fs::canonicalize(p).map(|p| p.join(n)).unwrap_or_else(|_| cur.clone())
-            }
-            _ => cur,
-        });
+        // 아직 없는 캐시: 존재하는 앞부분(부모 별칭 포함)만이라도 해소한다.
+        return Ok(resolve_existing_prefix(&cur));
     }
     Err(bad("cache symlink loop"))
 }
@@ -606,7 +630,7 @@ pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)
     let mut tmp = None;
     for n in 0..100u32 {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let cand = std::path::PathBuf::from(format!("{}.{}.{n}.{t}.tmp", cache.display(), std::process::id()));
+        let cand = append_suffix(cache, &format!(".{}.{n}.{t}.tmp", std::process::id()));
         match std::fs::OpenOptions::new().create_new(true).write(true).open(&cand) {
             Ok(_) => {
                 tmp = Some(cand);
@@ -855,6 +879,33 @@ mod tests {
         let before = std::fs::read(&target).unwrap();
         assert!(add(&hard, &tpl, &ver).is_err(), "하드링크 별칭은 오류여야 한다");
         assert_eq!(std::fs::read(&target).unwrap(), before, "오류 시 원본이 바뀌면 안 된다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_non_utf8_cache_path_and_broken_link_parent_alias() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("klaw_knpcache_nonutf8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tpl = dir.join("t1.jsonl");
+        std::fs::write(&tpl, "{\"key\": [\"첫째\"], \"res\": [1]}\n").unwrap();
+        let ver = vec!["0.25.1".to_string(), "mh1".to_string()];
+        // 비UTF-8 캐시 이름도 잠금·임시 경로 치환 없이 동작한다
+        let cache = dir.join(std::ffi::OsStr::from_bytes(b"cache_\xff.pkl"));
+        assert_eq!(add(&cache, &tpl, &ver).unwrap(), (1, false));
+        assert!(cache.is_file());
+        assert!(append_suffix(&cache, ".lock").is_file(), "잠금 파일이 실제 이름으로 생겨야 함");
+        // 깨진 링크의 상대 대상은 링크 폴더의 실경로 기준으로 해소된다
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias_dir = dir.join("aliasdir");
+        std::os::unix::fs::symlink(&real, &alias_dir).unwrap();
+        let link = alias_dir.join("link.pkl");
+        std::os::unix::fs::symlink("sub/cache.pkl", &link).unwrap();
+        let resolved = canonical_cache(&link).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&real).unwrap().join("sub/cache.pkl"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
