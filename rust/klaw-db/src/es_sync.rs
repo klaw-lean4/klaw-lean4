@@ -64,6 +64,7 @@ fn parse_nonnegative_i64(value: &Value, what: &str) -> Result<i64> {
 
 /// `sync_state` 조회 결과를 해석한다. 행이 없는 것만 정상 초기 상태(0)이고,
 /// 행은 있는데 `last_seq` 가 null·비정수·음수이면 손상으로 보고 오류를 낸다 (#740).
+#[cfg(test)]
 fn parse_last_seq_value(val: Option<&Value>) -> Result<i64> {
     match val {
         None => Ok(0),
@@ -115,6 +116,7 @@ fn get_sync_state(pg: &PgClient, consumer: &str) -> Result<SyncState> {
     parse_sync_state_row(rows.first())
 }
 
+#[allow(dead_code)]
 pub fn get_last_seq(pg: &PgClient, consumer: &str) -> Result<i64> {
     Ok(get_sync_state(pg, consumer)?.last_seq)
 }
@@ -153,6 +155,51 @@ pub fn set_sync_state(
         check_index_name("index_name", index_name)?;
     }
     pg.execute_script(&set_sync_state_sql(consumer, last_seq, index_name))
+}
+
+/// 전체 재색인 별칭 전환 직후나 보조 consumer 초기화처럼 대상 색인과 기준 워터마크를
+/// 권위 있게 확정해야 할 때 쓰는 SQL. `es-sync prune` 으로 `es_outbox` 가 비워진 뒤
+/// 재색인하거나 기존 보조 행이 남아 있어도 새 색인 이름과 워터마크가 정확히 기록된다 (#879).
+fn overwrite_sync_state_sql(consumer: &str, last_seq: i64, index_name: &str) -> String {
+    format!(
+        "INSERT INTO public.sync_state (consumer, last_seq, index_name, updated_at) VALUES ({}, {last_seq}, {}, now()) \
+         ON CONFLICT (consumer) DO UPDATE SET last_seq = EXCLUDED.last_seq, \
+         index_name = EXCLUDED.index_name, \
+         updated_at = now();",
+        sql_quote_str(consumer),
+        sql_quote_str(index_name)
+    )
+}
+
+fn overwrite_sync_state(
+    pg: &PgClient,
+    consumer: &str,
+    last_seq: i64,
+    index_name: &str,
+) -> Result<()> {
+    check_consumer(consumer)?;
+    if last_seq < 0 {
+        bail!("last_seq 가 음수입니다: {last_seq}");
+    }
+    if !index_name.is_empty() {
+        check_index_name("index_name", index_name)?;
+    }
+    pg.execute_script(&overwrite_sync_state_sql(consumer, last_seq, index_name))
+}
+
+/// 동기화 대상이 별칭이면 실제 단일 대상 색인으로 풀어낸다 (#879).
+/// `reindex --new-index articles_v1 --alias articles` 뒤 `sync --target articles` 가
+/// 워터마크 색인(`articles_v1`)과 어긋나 실패하거나, 별칭 이름을 워터마크에 적어
+/// 재색인 없는 별칭 전환을 놓치는 문제를 함께 막는다.
+fn resolve_sync_target_index(es: &EsClient, target_index: &str) -> Result<String> {
+    let alias_targets = es.get_alias_targets(target_index)?;
+    match alias_targets.as_slice() {
+        [] => Ok(target_index.to_string()),
+        [only] => Ok(only.clone()),
+        many => bail!(
+            "대상 별칭 ({target_index}) 이 여러 색인({many:?})을 가리켜 동기화 대상을 하나로 특정할 수 없습니다"
+        ),
+    }
 }
 
 /// 재색인 따라잡기용 보조 consumer 행을 정리한다.
@@ -303,14 +350,27 @@ fn sync_outbox_inner(
         bail!("batch_size는 1 이상이어야 함");
     }
     let state = get_sync_state(pg, consumer)?;
+    let resolved_target = resolve_sync_target_index(es, target_index)?;
     // 워터마크가 다른 색인을 기준으로 기록돼 있으면, 이 색인은 그 뒤 변경을 받지
-    // 못한 채 events: 0 으로 성공 보고하게 된다. 색인이 다르면 명시적으로 거부한다 (#879).
-    if !state.index_name.is_empty() && state.index_name != target_index {
-        bail!(
-            "동기화 워터마크({consumer})가 가리키는 색인({})과 대상 색인({target_index})이 다릅니다. 새 색인을 만들었다면 먼저 해당 색인을 동기화하거나 재색인하세요",
-            state.index_name
-        );
+    // 못한 채 events: 0 으로 성공 보고하게 된다. 별칭이면 실제 대상 색인으로 풀어
+    // 비교하고, 기존 행이 옛 별칭 이름을 담고 있던 경우에는 같은 단일 색인을 가리킬
+    // 때만 구체 색인 이름으로 고정한다 (#879).
+    if !state.index_name.is_empty() && state.index_name != resolved_target {
+        let legacy_alias_matches = check_index_name("sync_state.index_name", &state.index_name)
+            .is_ok()
+            && es
+                .get_alias_targets(&state.index_name)
+                .map(|ts| ts.as_slice() == [resolved_target.as_str()])
+                .unwrap_or(false);
+        if !legacy_alias_matches {
+            bail!(
+                "동기화 워터마크({consumer})가 가리키는 색인({})과 대상 색인({resolved_target})이 다릅니다. 새 색인을 만들었다면 먼저 해당 색인을 동기화하거나 재색인하세요",
+                state.index_name
+            );
+        }
+        set_sync_state(pg, consumer, state.last_seq, &resolved_target)?;
     }
+    let target_index = resolved_target.as_str();
     let mut last_seq = state.last_seq;
     let mut events_processed = 0usize;
     let mut docs_upserted = 0usize;
@@ -496,58 +556,63 @@ pub fn full_reindex(
         bail!("--new-index ({new_index}) 가 활성 별칭 ({alias}) 대상이므로 선삭제할 수 없습니다");
     }
     let initial_alias_targets = active_targets.clone();
+    // `es-sync prune` 으로 outbox 가 비워진 뒤에도 기존 consumer 가 이미 도달한 워터마크보다
+    // 낮은 값(0)으로 되돌아가지 않게 쓰기 잠금 획득 전에 기존 상태를 먼저 읽는다 (#879).
+    let prior_state = get_sync_state(pg, consumer)?;
     let start_seq_value = pg.query_scalar(start_seq_sql())?;
-    let start_seq = parse_start_seq_value(start_seq_value.as_ref())?;
-    // 재실행 시 잔류 문서가 남지 않도록 기존 대상 색인을 비우고 새로 만든다 (#536).
-    if es.index_exists(new_index)? {
-        es.delete_index(new_index)?;
-    }
-    es.create_index(new_index, user_dictionary, "-1")?;
-    let mut cur_mst = String::new();
-    let mut cur_part = String::new();
-    let mut cur_jo = -1i64;
-    let mut cur_jo_br = -1i64;
-    let mut cur_ord = -1i64;
-    let mut total_docs = 0usize;
-
-    loop {
-        let rows = pg.query_json(&all_articles_page_sql(
-            &cur_mst, &cur_part, cur_jo, cur_jo_br, cur_ord, page_size,
-        ))?;
-        if rows.is_empty() {
-            break;
-        }
-        let mut docs = Vec::with_capacity(rows.len());
-        for r in &rows {
-            docs.push(article_row_to_es_doc(r, start_seq)?);
-        }
-        total_docs += es.bulk_upsert(new_index, &docs)?;
-        let last = rows.last().unwrap();
-        cur_mst = last
-            .get("mst")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        cur_part = last
-            .get("part")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        cur_jo = last.get("jo").and_then(Value::as_i64).unwrap_or(0);
-        cur_jo_br = last.get("jo_br").and_then(Value::as_i64).unwrap_or(0);
-        cur_ord = last.get("ord").and_then(Value::as_i64).unwrap_or(0);
-        if rows.len() < page_size {
-            break;
-        }
-    }
-    // refresh_interval=-1 상태에서 벌크 색인한 문서가 sync_outbox의 _delete_by_query에 보이도록 선행 refresh (#536)
-    es.refresh(new_index)?;
-    // 따라잡기는 별도 consumer 로 진행하고, 별칭 전환이 확인된 뒤에만 본 consumer 의
-    // 워터마크를 새 색인으로 옮긴다. 중간에 실패하면 본 consumer 는 옛 색인과 그
-    // 워터마크를 그대로 유지해, 옛 색인 동기화가 따라잡기 이벤트를 건너뛰지 않는다 (#879).
+    let start_seq = parse_start_seq_value(start_seq_value.as_ref())?.max(prior_state.last_seq);
+    // 본문 적재 중에 다른 과정이 `es-sync prune` 을 돌려도 `start_seq` 이후 이벤트가
+    // 지워지지 않도록 보조 consumer 를 재색인 시작 시점에 곧바로 등록한다 (#879).
     let catchup_consumer = format!("{consumer}#reindex:{new_index}");
+    overwrite_sync_state(pg, &catchup_consumer, start_seq, new_index)?;
     let result = (|| -> Result<Value> {
-        set_sync_state(pg, &catchup_consumer, start_seq, new_index)?;
+        // 재실행 시 잔류 문서가 남지 않도록 기존 대상 색인을 비우고 새로 만든다 (#536).
+        if es.index_exists(new_index)? {
+            es.delete_index(new_index)?;
+        }
+        es.create_index(new_index, user_dictionary, "-1")?;
+        let mut cur_mst = String::new();
+        let mut cur_part = String::new();
+        let mut cur_jo = -1i64;
+        let mut cur_jo_br = -1i64;
+        let mut cur_ord = -1i64;
+        let mut total_docs = 0usize;
+
+        loop {
+            let rows = pg.query_json(&all_articles_page_sql(
+                &cur_mst, &cur_part, cur_jo, cur_jo_br, cur_ord, page_size,
+            ))?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut docs = Vec::with_capacity(rows.len());
+            for r in &rows {
+                docs.push(article_row_to_es_doc(r, start_seq)?);
+            }
+            total_docs += es.bulk_upsert(new_index, &docs)?;
+            let last = rows.last().unwrap();
+            cur_mst = last
+                .get("mst")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            cur_part = last
+                .get("part")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            cur_jo = last.get("jo").and_then(Value::as_i64).unwrap_or(0);
+            cur_jo_br = last.get("jo_br").and_then(Value::as_i64).unwrap_or(0);
+            cur_ord = last.get("ord").and_then(Value::as_i64).unwrap_or(0);
+            if rows.len() < page_size {
+                break;
+            }
+        }
+        // refresh_interval=-1 상태에서 벌크 색인한 문서가 sync_outbox의 _delete_by_query에 보이도록 선행 refresh (#536)
+        es.refresh(new_index)?;
+        // 따라잡기는 별도 consumer 로 진행하고, 별칭 전환이 확인된 뒤에만 본 consumer 의
+        // 워터마크를 새 색인으로 옮긴다. 중간에 실패하면 본 consumer 는 옛 색인과 그
+        // 워터마크를 그대로 유지해, 옛 색인 동기화가 따라잡기 이벤트를 건너뛰지 않는다 (#879).
         let catchup_outcome = sync_outbox_inner(pg, es, new_index, &catchup_consumer, 200, 500)?;
         let catchup_last_seq = catchup_outcome.last_seq;
         let catchup = catchup_outcome.report;
@@ -569,8 +634,8 @@ pub fn full_reindex(
         let switch_result = es.switch_alias(alias, new_index, drop_old);
         match switch_result {
             Ok(switched) => {
-                // 따라잡기 이벤트가 없어도 최종 워터마크와 같은 값으로 새 색인 이름을 확정한다.
-                set_sync_state(pg, consumer, catchup_last_seq, new_index)?;
+                // 별칭 전환이 완료됐으므로 새 색인과 그 최종 워터마크로 확정한다.
+                overwrite_sync_state(pg, consumer, catchup_last_seq, new_index)?;
                 Ok(json!({
                     "new_index": new_index,
                     "alias": alias,
@@ -588,16 +653,23 @@ pub fn full_reindex(
                     .map(|targets| targets.iter().any(|t| t == new_index))
                     .unwrap_or(false);
                 if switched_now {
-                    let _ = set_sync_state(pg, consumer, catchup_last_seq, new_index);
+                    let _ = overwrite_sync_state(pg, consumer, catchup_last_seq, new_index);
                 }
                 Err(e)
             }
         }
     })();
     // 보조 consumer 행은 성공·실패와 무관하게 남기지 않는다. 남으면 prune 의
-    // min(last_seq) 계산에 끼어들어 정리 지점을 막을 수 있다.
-    let _ = delete_sync_state(pg, &catchup_consumer);
-    result
+    // min(last_seq) 계산에 끼어들어 정리 지점을 막을 수 있으므로 성공 경로에서는
+    // 정리 실패도 오류로 드러낸다.
+    let cleanup = delete_sync_state(pg, &catchup_consumer);
+    match result {
+        Ok(val) => {
+            cleanup?;
+            Ok(val)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 struct GlobalArgs {
@@ -1855,6 +1927,92 @@ mod tests {
             err.contains("articles_v1") && err.contains("articles_v2"),
             "색인 불일치 오류여야 함: {err}"
         );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reindex_then_alias_sync_and_post_prune_reindex_work_879() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_es_sync_879_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_json = dir.join("sync_state.json");
+        fs::write(
+            &state_json,
+            r#"{"es-articles": {"last_seq": 500, "index_name": "articles_v1"}}"#,
+        )
+        .unwrap();
+        let outbox_json = dir.join("outbox.json");
+        // prune 직후 outbox 가 비어 klaw_outbox_start_seq() 가 0 을 돌려주는 상태.
+        fs::write(&outbox_json, "[]").unwrap();
+        let script = dir.join("mock_psql.py");
+        let row = r#"[{"mst":"M1","law_id":"L1","kind":"law","level":"법률","law_name":"시험법","part":"본칙","jo":1,"jo_br":0,"ord":0,"promulgated":"2025-01-01","effective":"2025-01-01","valid":"[2025-01-01,)","title":"목적","body":{"paras":[]},"text":"본문"}]"#;
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsjf = pathlib.Path({:?})\nobf = pathlib.Path({:?})\nst = json.loads(sjf.read_text())\nevs = json.loads(obf.read_text())\nif 'klaw_outbox_start_seq' in sql:\n    mx = max([e['seq'] for e in evs], default=0)\n    print(json.dumps([{{'start_seq': mx}}]))\n    sys.exit(0)\nif 'INSERT INTO public.sync_state' in sql:\n    m = re.search(r\"VALUES \\('([^']+)', (\\d+), '([^']*)'\", sql)\n    if m:\n        c, seq, idx = m.group(1), int(m.group(2)), m.group(3)\n        if 'GREATEST' in sql and c in st:\n            old_seq = st[c]['last_seq']\n            new_seq = max(old_seq, seq)\n            new_idx = idx if (idx and seq >= old_seq) else st[c]['index_name']\n            st[c] = {{'last_seq': new_seq, 'index_name': new_idx}}\n        else:\n            st[c] = {{'last_seq': seq, 'index_name': idx}}\n        sjf.write_text(json.dumps(st))\n    sys.exit(0)\nif 'DELETE FROM public.sync_state' in sql:\n    m = re.search(r\"consumer = '([^']+)'\", sql)\n    if m and m.group(1) in st:\n        del st[m.group(1)]\n        sjf.write_text(json.dumps(st))\n    sys.exit(0)\nif 'FROM public.sync_state WHERE consumer' in sql:\n    m = re.search(r\"consumer = '([^']+)'\", sql)\n    c = m.group(1) if m else ''\n    print(json.dumps([st[c]] if c in st else []))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+)', sql)\n    gt = int(m.group(1))\n    print(json.dumps([e for e in evs if e['seq'] > gt]))\n    sys.exit(0)\nif 'WHERE (a.mst, a.part, a.jo, a.jo_br, a.ord) >' in sql or \"WHERE a.mst = 'M1'\" in sql:\n    print({row:?})\n    sys.exit(0)\nprint('[]')\n",
+                state_json.to_string_lossy(),
+                outbox_json.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let es_state = Arc::new(Mutex::new(MockEsState::default()));
+        {
+            let mut st = es_state.lock().unwrap();
+            st.indices
+                .insert("articles_v1".into(), (BTreeMap::new(), BTreeMap::new()));
+            st.aliases
+                .insert("articles".into(), vec!["articles_v1".into()]);
+        }
+        let (es_url, stop, handle) = spawn_mock_es(Arc::clone(&es_state));
+        let es = EsClient::new(&es_url, 5).unwrap();
+        let pg = PgClient::new("", &script.to_string_lossy());
+
+        // 1) prune 직후 outbox 가 비어 있어도 재색인은 기존 워터마크(500)와 새 색인(articles_v2)을 기록한다.
+        full_reindex(
+            &pg,
+            &es,
+            "articles_v2",
+            "articles",
+            "es-articles",
+            None,
+            100,
+            true,
+        )
+        .unwrap();
+        let st_after: Value = serde_json::from_str(&fs::read_to_string(&state_json).unwrap()).unwrap();
+        assert_eq!(st_after["es-articles"]["last_seq"], 500);
+        assert_eq!(st_after["es-articles"]["index_name"], "articles_v2");
+
+        // 2) 문서화된 기본 경로(`sync --target articles`)로 별칭을 넘겨도 실제 대상 색인(articles_v2)으로 풀어 동기화된다.
+        fs::write(
+            &outbox_json,
+            r#"[{"seq": 501, "mst": "M1", "op": "upsert"}]"#,
+        )
+        .unwrap();
+        let sync_res = sync_outbox(&pg, &es, "articles", "es-articles", 200, 500).unwrap();
+        assert_eq!(sync_res["events"], 1);
+        assert_eq!(sync_res["last_seq"], 501);
+        let st_after: Value = serde_json::from_str(&fs::read_to_string(&state_json).unwrap()).unwrap();
+        assert_eq!(st_after["es-articles"]["index_name"], "articles_v2");
+
+        // 3) 재색인 없이 별칭만 새 빈 색인(articles_v3)으로 돌린 뒤 `sync --target articles` 를 실행하면 거부된다.
+        es.create_index("articles_v3", None, "30s").unwrap();
+        es.switch_alias("articles", "articles_v3", false).unwrap();
+        let err = sync_outbox(&pg, &es, "articles", "es-articles", 200, 500)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("articles_v2") && err.contains("articles_v3"),
+            "재색인 없는 별칭 전환을 잡아내야 함: {err}"
+        );
+
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);

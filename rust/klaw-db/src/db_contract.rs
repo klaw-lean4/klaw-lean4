@@ -31,6 +31,29 @@ fn template_json() -> Value {
     .expect("db/es_index_template.json 파싱 실패")
 }
 
+fn parse_sql_dollar_tag(b: &[u8], start: usize) -> Option<usize> {
+    if b.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < b.len() {
+        match b[j] {
+            b'$' => return Some(j),
+            c if c.is_ascii_alphabetic() || c == b'_' || (j > start + 1 && c.is_ascii_digit()) => {
+                j += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_escaped_string_prefix(b: &[u8], quote_idx: usize) -> bool {
+    quote_idx > 0
+        && matches!(b[quote_idx - 1], b'e' | b'E')
+        && (quote_idx == 1 || !(b[quote_idx - 2].is_ascii_alphanumeric() || b[quote_idx - 2] == b'_'))
+}
+
 /// SQL 주석(`-- ...`, `/* ... */`)을 뺀 SQL. 문자열 리터럴 안의 주석 기호는 건드리지 않는다.
 fn strip_sql_comments(sql: &str) -> String {
     let b = sql.as_bytes();
@@ -63,10 +86,11 @@ fn strip_sql_comments(sql: &str) -> String {
                 out.push(' ');
             }
             b'\'' => {
+                let escaped_str = is_escaped_string_prefix(b, i);
                 out.push('\'');
                 i += 1;
                 while i < len {
-                    if b[i] == b'\\' && i + 1 < len {
+                    if escaped_str && b[i] == b'\\' && i + 1 < len {
                         out.push('\\');
                         let ch_len = sql[i + 1..].chars().next().map_or(1, char::len_utf8);
                         out.push_str(&sql[i + 1..i + 1 + ch_len]);
@@ -108,27 +132,12 @@ fn strip_sql_comments(sql: &str) -> String {
                 }
             }
             b'$' => {
-                // 달러 인용 태그 찾기
-                let mut j = i + 1;
-                let mut ok = false;
-                if j < len && b[j] == b'$' {
-                    ok = true;
-                    j += 1;
-                } else {
-                    while j < len && ((b[j] as char).is_ascii_alphanumeric() || b[j] == b'_') {
-                        j += 1;
-                    }
-                    if j < len && b[j] == b'$' && j > i + 1 {
-                        ok = true;
-                        j += 1;
-                    }
-                }
-                if ok {
-                    let tag = &b[i..j];
-                    out.push_str(&sql[i..j]);
-                    i = j;
+                if let Some(tag_end) = parse_sql_dollar_tag(b, i) {
+                    let tag = &b[i..=tag_end];
+                    out.push_str(&sql[i..=tag_end]);
+                    i = tag_end + 1;
                     while i < len {
-                        if i + tag.len() <= len && &b[i..i + tag.len()] == tag {
+                        if b[i..].starts_with(tag) {
                             out.push_str(&sql[i..i + tag.len()]);
                             i += tag.len();
                             break;
@@ -153,54 +162,162 @@ fn strip_sql_comments(sql: &str) -> String {
 }
 
 /// 주석을 뺀 뒤 달러 인용 본문(함수·DO 블록)을 공백으로 바꾼 SQL.
-/// 표·제약·색인 같은 최상위 DDL 만 검사할 때 쓴다.
+/// 문자열 리터럴 안의 `$` 는 건드리지 않는다.
 fn strip_dollar_quoted_bodies(sql: &str) -> String {
     let b = sql.as_bytes();
     let len = b.len();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0usize;
     while i < len {
-        if b[i] == b'$' {
-            let mut j = i + 1;
-            let mut ok = false;
-            if j < len && b[j] == b'$' {
-                ok = true;
-                j += 1;
-            } else {
-                while j < len && ((b[j] as char).is_ascii_alphanumeric() || b[j] == b'_') {
-                    j += 1;
-                }
-                if j < len && b[j] == b'$' && j > i + 1 {
-                    ok = true;
-                    j += 1;
+        match b[i] {
+            b'\'' => {
+                let escaped_str = is_escaped_string_prefix(b, i);
+                out.push('\'');
+                i += 1;
+                while i < len {
+                    if escaped_str && b[i] == b'\\' && i + 1 < len {
+                        out.push('\\');
+                        let ch_len = sql[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&sql[i + 1..i + 1 + ch_len]);
+                        i += 1 + ch_len;
+                    } else if b[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                        if i < len && b[i] == b'\'' {
+                            out.push('\'');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&sql[i..i + ch_len]);
+                        i += ch_len;
+                    }
                 }
             }
-            if ok {
-                let tag = &b[i..j];
-                out.push_str(&sql[i..j]);
-                out.push(' ');
-                i = j;
+            b'"' => {
+                out.push('"');
+                i += 1;
                 while i < len {
-                    if i + tag.len() <= len && &b[i..i + tag.len()] == tag {
-                        out.push(' ');
-                        out.push_str(&sql[i..i + tag.len()]);
-                        i += tag.len();
-                        break;
+                    if b[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                        if i < len && b[i] == b'"' {
+                            out.push('"');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        out.push_str(&sql[i..i + ch_len]);
+                        i += ch_len;
                     }
+                }
+            }
+            b'$' => {
+                if let Some(tag_end) = parse_sql_dollar_tag(b, i) {
+                    let tag = &b[i..=tag_end];
+                    out.push_str(&sql[i..=tag_end]);
+                    out.push(' ');
+                    i = tag_end + 1;
+                    while i < len {
+                        if b[i..].starts_with(tag) {
+                            out.push(' ');
+                            out.push_str(&sql[i..i + tag.len()]);
+                            i += tag.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    out.push('$');
                     i += 1;
                 }
-                continue;
+            }
+            _ => {
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&sql[i..i + ch_len]);
+                i += ch_len;
             }
         }
-        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&sql[i..i + ch_len]);
-        i += ch_len;
     }
     out
 }
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 문자열 리터럴을 건너뛰며 괄호 깊이를 추적해 닫는 위치를 찾는다.
+fn scan_sql_item_end(sql: &str, stop_at_top_comma: bool) -> Option<usize> {
+    let b = sql.as_bytes();
+    let len = b.len();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        match b[i] {
+            b'\'' => {
+                let escaped_str = is_escaped_string_prefix(b, i);
+                i += 1;
+                while i < len {
+                    if escaped_str && b[i] == b'\\' && i + 1 < len {
+                        let ch_len = sql[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        i += 1 + ch_len;
+                    } else if b[i] == b'\'' {
+                        i += 1;
+                        if i < len && b[i] == b'\'' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if b[i] == b'"' {
+                        i += 1;
+                        if i < len && b[i] == b'"' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b',' if stop_at_top_comma && depth == 0 => {
+                return Some(i);
+            }
+            b';' if depth == 0 => {
+                return Some(i);
+            }
+            _ => {
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    None
 }
 
 /// `CREATE TABLE ... public.name ( ... );` 본문을 추출한다.
@@ -212,66 +329,34 @@ fn table_definition(sql: &str, table: &str) -> Option<String> {
     .unwrap();
     let m = re.find(sql)?;
     let rest = &sql[m.end()..];
-    // 괄호 짇 맞추기
-    let mut depth = 1usize;
-    let mut end = None;
-    for (idx, ch) in rest.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(idx);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let end = end?;
+    let end = scan_sql_item_end(rest, false)?;
     Some(rest[..end].to_string())
 }
 
 fn constraint_clause<'a>(top_level: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("CONSTRAINT {name}");
-    let mut start_search = 0usize;
-    while let Some(rel) = top_level[start_search..].find(&needle) {
-        let idx = start_search + rel;
-        let after = idx + needle.len();
-        // 이름이 접두어로만 겹치는 경우(예: foo 와 foo_bar)를 거른다.
-        let next_ok = top_level[after..]
-            .chars()
-            .next()
-            .map_or(true, |c| c.is_whitespace() || c == '(');
-        if !next_ok {
-            start_search = after;
-            continue;
-        }
-        let rest = &top_level[after..];
-        let end = rest
-            .find(", CONSTRAINT ")
-            .into_iter()
-            .chain(rest.find("\n);"))
-            .chain(rest.find(");"))
-            .min()
-            .unwrap_or(rest.len().min(2000))
-            .min(rest.len());
-        return Some(&rest[..end]);
-    }
-    None
+    let re = Regex::new(&format!(r"(?i)\bconstraint\s+{}\b", regex::escape(name))).unwrap();
+    let m = re.find(top_level)?;
+    let rest = &top_level[m.end()..];
+    let end = scan_sql_item_end(rest, true).unwrap_or(rest.len());
+    Some(rest[..end].trim())
 }
 
 fn readme_paths(readme: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for token in readme.split(|c: char| {
-        c.is_whitespace() || matches!(c, '`' | '|' | ',' | ';' | '"' | '\'' | '<' | '>')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '|' | ',' | ';' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'
+            )
     }) {
         let idx = [token.find("db/"), token.find("rust/")]
             .into_iter()
             .flatten()
             .min();
         let Some(idx) = idx else { continue };
-        let p = token[idx..].trim_end_matches(|c: char| {
+        let without_anchor = token[idx..].split('#').next().unwrap_or("");
+        let p = without_anchor.trim_end_matches(|c: char| {
             matches!(
                 c,
                 ')' | ']' | '}' | '.' | ':' | ',' | ';' | '`' | '"' | '\''
@@ -569,10 +654,55 @@ fn template_keyword_limit_matches_schema_and_loader_constant() {
             );
         }
     }
-    for required in ["law_id", "level", "mst", "part"] {
+    for (table, required) in [
+        ("law", "law_id"),
+        ("law", "level"),
+        ("law_version", "mst"),
+        ("law_version", "law_id"),
+        ("article", "part"),
+        ("es_outbox", "mst"),
+    ] {
+        let def = collapse_ws(
+            &table_definition(&top, table)
+                .unwrap_or_else(|| panic!("{table} 표 정의를 찾지 못함")),
+        );
+        let found = re.captures_iter(&def).any(|cap| {
+            cap.get(1).unwrap().as_str().eq_ignore_ascii_case(required)
+                && cap.get(2).unwrap().as_str().parse::<u64>().ok()
+                    == Some(ES_KEYWORD_MAX_BYTES as u64)
+        });
         assert!(
-            upper_by_col.contains_key(required),
-            "keyword 열 {required} 의 octet_length CHECK 가 없음"
+            found,
+            "{table}.{required} 에 상한 {ES_KEYWORD_MAX_BYTES} 인 octet_length CHECK 가 없음"
         );
     }
+}
+
+#[test]
+fn contract_helpers_do_not_leak_across_tables_or_strings_879() {
+    // 1) 마지막 제약이 CHECK (true) 이고 다음 표에 조건 문자열이 있어도 통과하면 안 된다.
+    let fake_sql = "\
+        CREATE TABLE IF NOT EXISTS public.sync_state (\n\
+          consumer text PRIMARY KEY,\n\
+          last_seq bigint NOT NULL DEFAULT 0,\n\
+          CONSTRAINT sync_state_last_seq_nonneg CHECK (true)\n\
+        );\n\
+        CREATE TABLE IF NOT EXISTS public.other_tbl (\n\
+          last_seq bigint CHECK (last_seq >= 0)\n\
+        );\n";
+    let collapsed = collapse_ws(&strip_dollar_quoted_bodies(&strip_sql_comments(fake_sql)));
+    let clause = constraint_clause(&collapsed, "sync_state_last_seq_nonneg").unwrap();
+    assert!(
+        !clause.contains("last_seq >= 0"),
+        "제약 절이 다음 표까지 새어 나감: {clause}"
+    );
+    // 2) 표준 문자열 리터럴 '\\' 뒤 주석은 주석으로 제거되어야 하고, 문자열 안 $$ 는 달러 본문이 아니다.
+    let tricky = "SELECT '\\' -- CREATE TABLE public.bad (x int);\n, 'a$$b', 1 FROM public.ok; DO $$ BEGIN PERFORM 1; END $$; SELECT '$$';";
+    let stripped = strip_dollar_quoted_bodies(&strip_sql_comments(tricky));
+    assert!(!stripped.contains("public.bad"), "{stripped}");
+    assert!(stripped.contains("'a$$b'") && stripped.contains("'$$'"), "{stripped}");
+    assert!(!stripped.contains("PERFORM 1"), "{stripped}");
+    // 3) 백틱 없는 마크다운 링크 [db/a](db/b#절) 도 두 경로를 각각 분리해 검사한다.
+    let paths = readme_paths("[db/schema.sql](db/README.md#구성)");
+    assert!(paths.contains("db/schema.sql") && paths.contains("db/README.md"), "{paths:?}");
 }

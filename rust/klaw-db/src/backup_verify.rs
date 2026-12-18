@@ -10,6 +10,7 @@ use crate::pg_client::{sql_quote_str, PgClient};
 const TABLES: &[&str] = &["raw_doc", "law", "law_version", "article", "es_outbox"];
 const CORE_TABLES: &[&str] = &["raw_doc", "law", "law_version"];
 
+#[allow(dead_code)]
 pub fn table_counts(pg: &PgClient) -> Result<BTreeMap<String, i64>> {
     let mut out = BTreeMap::new();
     for t in TABLES {
@@ -22,6 +23,7 @@ pub fn table_counts(pg: &PgClient) -> Result<BTreeMap<String, i64>> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn verify_raw_doc_hashes(pg: &PgClient, sample_size: usize) -> Result<Value> {
     if sample_size == 0 {
         bail!("hash_sample must be >= 1");
@@ -49,6 +51,7 @@ fn pit_digest_key(law_id: &str, eff: &str, mst: &str) -> String {
     format!("{law_id}@{eff}#{mst}")
 }
 
+#[allow(dead_code)]
 pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMap<String, String>> {
     if sample_laws == 0 {
         bail!("pit_sample must be >= 1");
@@ -85,6 +88,7 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
 /// 거짓 실패나 우연한 통과가 날 수 있어, `REPEATABLE READ READ ONLY`
 /// 트랜잭션 안의 한 질의로 함께 받는다.
 struct InstanceSnapshot {
+    db_identity: Option<(String, String)>,
     counts: BTreeMap<String, i64>,
     hash_rows: Vec<(String, String)>,
     hash_total: i64,
@@ -131,6 +135,10 @@ fn snapshot_sql(hash_sample: usize, pit_sample: usize) -> String {
            FROM pit_targets t\n\
          )\n\
          SELECT json_build_object(\n\
+           'db_identity', json_build_object(\n\
+             'datname', current_database(),\n\
+             'postmaster_started_at', to_char(pg_postmaster_start_time(), 'YYYY-MM-DD HH24:MI:SS.USOF')\n\
+           ),\n\
            'counts', counts.v,\n\
            'hash_rows', hash_rows.v,\n\
            'hash_total', hash_total.n,\n\
@@ -200,7 +208,28 @@ fn parse_snapshot_json(v: &Value) -> Result<InstanceSnapshot> {
             hex::encode(Sha256::digest(payload.as_bytes())),
         );
     }
+    let db_identity = match obj.get("db_identity") {
+        None | Some(Value::Null) => None,
+        Some(id_val) => {
+            let id_obj = id_val
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("스냅샷 db_identity 가 객체가 아닙니다: {id_val}"))?;
+            let datname = id_obj
+                .get("datname")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let started = id_obj
+                .get("postmaster_started_at")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            match (datname, started) {
+                (Some(d), Some(s)) => Some((d.to_string(), s.to_string())),
+                _ => None,
+            }
+        }
+    };
     Ok(InstanceSnapshot {
+        db_identity,
         counts,
         hash_rows,
         hash_total,
@@ -266,6 +295,14 @@ pub fn compare_instances_with_options(
     }
     let live = fetch_instance_snapshot(live_pg, hash_sample, pit_sample)?;
     let restored = fetch_instance_snapshot(restored_pg, hash_sample, pit_sample)?;
+    if let (Some(live_id), Some(restored_id)) = (&live.db_identity, &restored.db_identity) {
+        if live_id == restored_id {
+            bail!(
+                "live 와 restored 가 같은 실행 중 PostgreSQL 데이터베이스({})를 가리킵니다. 서로 다른 인스턴스를 지정하세요",
+                live_id.0
+            );
+        }
+    }
     let live_counts = live.counts;
     let restored_counts = restored.counts;
     let counts_match = live_counts == restored_counts;
@@ -280,15 +317,26 @@ pub fn compare_instances_with_options(
         .filter(|(h, c)| h != c)
         .map(|(h, _)| h.clone())
         .collect();
+    let live_bad: Vec<String> = live
+        .hash_rows
+        .iter()
+        .filter(|(h, c)| h != c)
+        .map(|(h, _)| h.clone())
+        .collect();
     let hash_checked = restored.hash_rows.len();
-    let hashes_ok = bad.is_empty();
-    let hash_sampled = (hash_checked as i64) < restored.hash_total;
+    let hashes_ok = bad.is_empty() && live_bad.is_empty();
+    let hash_sampled =
+        (hash_checked as i64) < restored.hash_total || (live.hash_rows.len() as i64) < live.hash_total;
     let hash_scope = if hash_sampled { "sample" } else { "full" };
     let hash_res = json!({
         "checked": hash_checked,
+        "live_checked": live.hash_rows.len(),
         "mismatches": bad.len(),
+        "live_mismatches": live_bad.len(),
         "bad_hashes": &bad[..bad.len().min(10)],
+        "live_bad_hashes": &live_bad[..live_bad.len().min(10)],
         "total": restored.hash_total,
+        "total_live": live.hash_total,
         "sampled": hash_sampled,
         "scope": hash_scope,
     });
@@ -334,15 +382,6 @@ pub fn compare_instances_with_options(
         "sampled": !full_verification,
         "verification_scope": if full_verification { "full" } else { "sample" },
     }))
-}
-
-fn parse_positive_usize(flag: &str, raw: &str) -> std::result::Result<usize, String> {
-    match raw.parse::<usize>() {
-        Ok(v) if v >= 1 => Ok(v),
-        _ => Err(format!(
-            "backup-verify: {flag} 는 1 이상의 정수여야 합니다: {raw}"
-        )),
-    }
 }
 
 /// 옵션 값을 꺼낸다. 값이 없거나 다음 토큰이 옵션이면 흡수하지 않고 오류를 낸다 (#879).
@@ -417,9 +456,19 @@ pub fn run(args: &[String]) -> i32 {
             Err(e) => return fail(e),
         };
         match opt {
-            "--live-dsn" => live_dsn = value,
+            "--live-dsn" => {
+                if value.trim().is_empty() {
+                    return fail("--live-dsn 이 비어 있습니다".to_string());
+                }
+                live_dsn = value;
+            }
             "--live-psql" => live_psql = value,
-            "--restored-dsn" => restored_dsn = value,
+            "--restored-dsn" => {
+                if value.trim().is_empty() {
+                    return fail("--restored-dsn 이 비어 있습니다".to_string());
+                }
+                restored_dsn = value;
+            }
             "--restored-psql" => restored_psql = value,
             "--hash-sample" => match super::parse_positive_usize("--hash-sample", &value) {
                 Ok(v) => hash_sample = v,
@@ -432,6 +481,12 @@ pub fn run(args: &[String]) -> i32 {
             _ => unreachable!(),
         }
         i += 2;
+    }
+    if seen.contains(&"--live-dsn") && seen.contains(&"--live-psql") {
+        return fail("--live-dsn 과 --live-psql 은 함께 쓸 수 없습니다".to_string());
+    }
+    if seen.contains(&"--restored-dsn") && seen.contains(&"--restored-psql") {
+        return fail("--restored-dsn 과 --restored-psql 은 함께 쓸 수 없습니다".to_string());
     }
     let live_pg = PgClient::new(&live_dsn, &live_psql);
     let restored_pg = PgClient::new(&restored_dsn, &restored_psql);
@@ -551,12 +606,33 @@ mod tests {
         // --help 뒤 인자를 무시하지 않는다.
         assert_eq!(run(&["--help".into(), "bogus".into()]), 2);
         assert_eq!(run(&["--help".into()]), 0);
+        // 공백뿐인 DSN 이나 --live-dsn + --live-psql 동시 지정도 거부한다.
+        assert_eq!(
+            run(&[
+                "--live-dsn".into(),
+                "   ".into(),
+                "--restored-dsn".into(),
+                "dbname=restored".into()
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "--live-dsn".into(),
+                "dbname=live".into(),
+                "--live-psql".into(),
+                "psql dbname=live".into(),
+                "--restored-dsn".into(),
+                "dbname=restored".into()
+            ]),
+            2
+        );
         // 서로 다른 접속이면 인자 검사를 통과한다(접속은 하지 않는다).
         let live = PgClient::new("dbname=live", "");
         let restored = PgClient::new("dbname=restored", "");
         assert!(!live.same_connection(&restored));
         let empty = PgClient::new("", "");
-        let empty2 = PgClient::new("", "");
+        let empty2 = PgClient::new("   ", "");
         assert!(empty.same_connection(&empty2));
     }
 

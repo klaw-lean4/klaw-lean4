@@ -43,13 +43,27 @@ fn normalize_unicode(input: &str) -> String {
             let v = mapped[i + 1] as u32 - 0x1161;
             let mut t = 0u32;
             let mut consumed = 2usize;
-            if i + 2 < mapped.len() && ('\u{11A7}'..='\u{11C2}').contains(&mapped[i + 2]) {
+            // 현대 한글 종성은 U+11A8..=U+11C2(27자)이며 0x11A7 은 오프셋 기준(TBase, 옛 중성 ᆧ)이다.
+            if i + 2 < mapped.len() && ('\u{11A8}'..='\u{11C2}').contains(&mapped[i + 2]) {
                 t = mapped[i + 2] as u32 - 0x11A7;
                 consumed = 3;
             }
             if let Some(syllable) = char::from_u32(0xAC00 + (l * 21 + v) * 28 + t) {
                 out.push(syllable);
                 i += consumed;
+                continue;
+            }
+        }
+        // 부분 분해된 LV 완성형 음절(종성 없음) + 종성 자모(U+11A8..=U+11C2)도 LVT 로 합친다.
+        if ('\u{AC00}'..='\u{D7A3}').contains(&c)
+            && (c as u32 - 0xAC00) % 28 == 0
+            && i + 1 < mapped.len()
+            && ('\u{11A8}'..='\u{11C2}').contains(&mapped[i + 1])
+        {
+            let t = mapped[i + 1] as u32 - 0x11A7;
+            if let Some(syllable) = char::from_u32(c as u32 + t) {
+                out.push(syllable);
+                i += 2;
                 continue;
             }
         }
@@ -64,7 +78,9 @@ pub fn normalize_dict_term(term: &str) -> Option<String> {
     let cleaned: String = normalized
         .trim()
         .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '·' | 'ㆍ' | '‧' | '・'))
+        .filter(|c| {
+            !c.is_whitespace() && !matches!(c, '·' | 'ㆍ' | '‧' | '・' | '\u{FEFF}')
+        })
         .collect();
     let len = cleaned.chars().count();
     if !(2..=30).contains(&len) {
@@ -95,7 +111,9 @@ pub fn normalize_dict_term(term: &str) -> Option<String> {
 /// 이하가 되는 정의나 괄호가 든 정의가 정규화 단계에 닿기 전에 빠지지 않게 한다 (#879).
 fn quoted_term_pattern() -> String {
     const RAW: &str = "{1,120}";
-    format!(r#"(?:["]([^"]{RAW})["]|“([^”]{RAW})”|[']([^']{RAW})[']|‘([^’]{RAW})’)"#)
+    format!(
+        r#"(?:["]([^"\r\n]{RAW})["]|“([^”\r\n]{RAW})”|[']([^'\r\n]{RAW})[']|‘([^’\r\n]{RAW})’)"#
+    )
 }
 
 pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
@@ -244,10 +262,10 @@ fn is_xml_path(path: &Path) -> bool {
 }
 
 /// 디렉터리 아래 XML 파일을 재귀적으로 모은다. 대문자 `.XML`과 하위
-/// 디렉터리 XML도 포함한다. `exclude_list_dir`가 참이면 최상위 `list`
-/// 디렉터리(목록 페이지 XML이 모이는 자리, 본문이 아님)는 제외한다.
+/// 디렉터리 XML도 포함하되, 목록 페이지 XML이 모이는 `list` 디렉터리는
+/// 위치·대소문자와 관계없이 본문에서 제외한다 (#879).
 /// 디렉터리를 읽지 못하거나 링크가 끊긴 항목이 있으면 오류로 돌려준다.
-fn collect_xml_files(dir: &Path, _exclude_list_dir: bool) -> Result<Vec<PathBuf>, String> {
+fn collect_xml_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
@@ -369,12 +387,13 @@ fn extract_terms_from_xml_files(
 /// 디렉터리 아래 XML(하위 디렉터리·대문자 확장자 포함)에서 용어를 뽑는다.
 /// 파일 단위 파싱 실패가 하나라도 있으면 읽은 수·실패 수를 담아 전체
 /// 오류로 돌려준다.
+#[allow(dead_code)]
 pub fn extract_terms_from_xml_dir(
     xml_dir: &Path,
     allowed_levels: Option<&HashSet<String>>,
     limit: usize,
 ) -> Result<(BTreeSet<String>, XmlExtractStats), String> {
-    let files = collect_xml_files(xml_dir, false)?;
+    let files = collect_xml_files(xml_dir)?;
     extract_terms_from_xml_files(files, allowed_levels, limit)
 }
 
@@ -636,15 +655,15 @@ pub fn run(args: &[String]) -> i32 {
         }
         // 본문 디렉터리가 있으면 그 아래를, 없으면 kind 디렉터리 아래를
         // 재귀적으로 읽되 목록 페이지가 모이는 list는 제외한다.
-        let (xml_dir, exclude_list_dir) = if body.is_dir() {
-            (body, false)
+        let xml_dir = if body.is_dir() {
+            body
         } else {
-            (kind_dir.clone(), true)
+            kind_dir.clone()
         };
         let xml_files = if no_xml {
             Vec::new()
         } else {
-            match collect_xml_files(&xml_dir, exclude_list_dir) {
+            match collect_xml_files(&xml_dir) {
                 Ok(files) => files,
                 Err(e) => {
                     eprintln!("es-userdict: {e}");
@@ -1207,11 +1226,22 @@ mod tests {
 
     #[test]
     fn normalizes_nfd_and_fullwidth_and_accepts_spaces_tabs_parens_879() {
-        // NFD 로 분해된 한글 법령명이 완성형으로 합쳐져야 한다.
+        // NFD 로 분해된 한글 법령명과 LV+T 부분 분해, BOM 이 섞인 법령명이 완성형으로 합쳐져야 한다.
         assert_eq!(
             normalize_dict_term(&nfd("개인정보보호법")).as_deref(),
             Some("개인정보보호법")
         );
+        assert_eq!(
+            normalize_dict_term("\u{FEFF}가\u{11A8}법").as_deref(),
+            Some("각법")
+        );
+        // 옛 중성 U+11A7 은 종성으로 잘못 삼켜져 사라지면 안 된다.
+        assert_eq!(normalize_unicode("\u{1100}\u{1161}\u{11A7}"), "가\u{11A7}");
+        // 앞선 항·호에 닫히지 않은 따옴표가 있어도 줄바꿈을 넘어 다음 호와 합쳐지지 않는다.
+        let cross_line = "1. '닫히지않은인용\n2. 다른문장'란 정의가 아니다. \"정상용어\"란 정의다.";
+        let cross_terms = extract_terms_from_text(cross_line);
+        assert!(cross_terms.contains("정상용어"), "{cross_terms:?}");
+        assert_eq!(cross_terms.len(), 1, "{cross_terms:?}");
         // 전각 영숫자는 ASCII 로 접힌다.
         assert_eq!(
             normalize_dict_term("ＡＩ기본법").as_deref(),

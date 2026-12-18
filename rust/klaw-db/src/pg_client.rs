@@ -42,9 +42,15 @@ pub fn sql_quote_str(s: &str) -> String {
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
             c if c.is_control() => {
-                // 3자리 8진수로 적어 뒤의 16진수 문자가 흡수되지 않게 한다.
                 let code = c as u32;
-                out.push_str(&format!("\\{:03o}", code & 0xff));
+                if code < 0x80 {
+                    // ASCII 제어문자는 3자리 8진수로 적어 뒤의 문자가 흡수되지 않게 한다.
+                    out.push_str(&format!("\\{:03o}", code));
+                } else {
+                    // C1 제어문자(U+0080..U+009F)는 단일 바이트 8진수(\200..)로 적으면
+                    // UTF-8 인코딩 오류가 나므로 4자리 유니코드 이스케이프로 적는다.
+                    out.push_str(&format!("\\u{:04x}", code));
+                }
             }
             c => out.push(c),
         }
@@ -60,20 +66,19 @@ fn script_has_transaction_control(sql: &str) -> bool {
     let len = b.len();
     let mut i = 0usize;
     let mut word_start: Option<usize> = None;
-    let flush = |start: Option<usize>, end: usize| -> bool {
-        if let Some(s) = start {
-            let w = &b[s..end];
-            w.eq_ignore_ascii_case(b"BEGIN")
-                || w.eq_ignore_ascii_case(b"COMMIT")
-                || w.eq_ignore_ascii_case(b"ROLLBACK")
-                || w.eq_ignore_ascii_case(b"ABORT")
-        } else {
-            false
-        }
-    };
+    let mut prev_was_start = false;
+    fn flush_word(w: &[u8], prev_was_start: &mut bool) -> bool {
+        let is_tx = w.eq_ignore_ascii_case(b"BEGIN")
+            || w.eq_ignore_ascii_case(b"COMMIT")
+            || w.eq_ignore_ascii_case(b"ROLLBACK")
+            || w.eq_ignore_ascii_case(b"ABORT")
+            || (*prev_was_start && w.eq_ignore_ascii_case(b"TRANSACTION"));
+        *prev_was_start = w.eq_ignore_ascii_case(b"START");
+        is_tx
+    }
     while i < len {
         let c = b[i];
-        if c.is_ascii_alphabetic() || c == b'_' {
+        if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 {
             if word_start.is_none() {
                 word_start = Some(i);
             }
@@ -81,9 +86,14 @@ fn script_has_transaction_control(sql: &str) -> bool {
             continue;
         }
         if let Some(s) = word_start.take() {
-            if flush(Some(s), i) {
+            if flush_word(&b[s..i], &mut prev_was_start) {
                 return true;
             }
+        }
+        let is_comment = (c == b'-' && i + 1 < len && b[i + 1] == b'-')
+            || (c == b'/' && i + 1 < len && b[i + 1] == b'*');
+        if !c.is_ascii_whitespace() && !is_comment {
+            prev_was_start = false;
         }
         match c {
             b'-' if i + 1 < len && b[i + 1] == b'-' => {
@@ -168,7 +178,7 @@ fn script_has_transaction_control(sql: &str) -> bool {
         }
     }
     if let Some(s) = word_start {
-        if flush(Some(s), len) {
+        if flush_word(&b[s..len], &mut prev_was_start) {
             return true;
         }
     }
@@ -317,8 +327,9 @@ impl PgClient {
                     config_error: Some(format!("--psql-cmd 해석 실패: {e}")),
                 },
             }
-        } else if !dsn.is_empty() {
+        } else if !dsn.trim().is_empty() {
             // DSN은 셸 단어 분할을 거치지 않고 직접 인자로 전달해 작은따옴표/공백 손상을 막는다 (#536).
+            // 공백뿐인 DSN은 psql 기본 로컬 접속과 같으므로 빈 DSN과 동일하게 정규화한다 (#879).
             Self {
                 argv: vec!["psql".to_string(), dsn.to_string()],
                 display_cmd: "psql <dsn>".to_string(),
@@ -858,7 +869,17 @@ mod tests {
         assert!(q.contains("\\n"), "{q}");
         let q2 = sql_quote_str("\\set ON_ERROR_STOP off");
         assert!(!q2.contains("\\set"), "{q2}");
+        // C1 제어문자(U+0085 등)는 잘못된 단일 바이트 8진수(\205)가 아니라 유니코드 이스케이프여야 한다.
+        let q_c1 = sql_quote_str("가\u{0085}나\u{001b}다");
+        assert!(q_c1.contains("\\u0085"), "{q_c1}");
+        assert!(q_c1.contains("\\033"), "{q_c1}");
+        assert!(!q_c1.contains("\\205"), "{q_c1}");
         assert_eq!(sql_quote_str("plain"), "'plain'");
+        // 숫자·유니코드가 붙은 식별자는 트랜잭션 제어어로 오인하지 않고 START TRANSACTION 은 인식한다.
+        assert!(!script_has_transaction_control(
+            "SELECT commit2, a1begin, 한글begin FROM t;"
+        ));
+        assert!(script_has_transaction_control("START TRANSACTION; SELECT 1; COMMIT;"));
     }
 
     #[cfg(unix)]

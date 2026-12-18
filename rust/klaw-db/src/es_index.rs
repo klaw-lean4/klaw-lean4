@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -224,7 +225,14 @@ fn escape_doc_id_part(part: &str) -> String {
 }
 
 pub fn make_doc_id(mst: &str, part: &str, jo: i64, jo_br: i64, ord_idx: i64) -> String {
-    format!("{mst}:{}:{jo}:{jo_br}:{ord_idx}", escape_doc_id_part(part))
+    let raw = format!("{mst}:{}:{jo}:{jo_br}:{ord_idx}", escape_doc_id_part(part));
+    if raw.len() <= ES_KEYWORD_MAX_BYTES {
+        raw
+    } else {
+        // Elasticsearch _id 상한(512바이트)을 넘는 경우에는 콜론이 없는 해시 식별자로
+        // 접어 짧은 정상 id(항상 콜론 4개 이상 포함)와 절대 충돌하지 않게 한다 (#879).
+        format!("sha256#{}", hex::encode(Sha256::digest(raw.as_bytes())))
+    }
 }
 
 /// 항·호·목 본문이 삭제 표시만 남긴 것인지 판별한다 (#637).
@@ -1401,6 +1409,15 @@ mod tests {
         );
         // 기존 모양(mst 의 콜론은 그대로)은 유지된다.
         assert_eq!(make_doc_id("law:1", "본칙", 1, 2, 0), "law:1:본칙:1:2:0");
+        // mst·part 각각이 512바이트 이하라도 결합 id 가 512바이트를 넘으면 해시로 접히고 서로 충돌하지 않는다.
+        let long_mst = "m".repeat(300);
+        let long_part_a = format!("{}:a", "p".repeat(298));
+        let long_part_b = format!("{}:b", "p".repeat(298));
+        let id_a = make_doc_id(&long_mst, &long_part_a, 1, 0, 0);
+        let id_b = make_doc_id(&long_mst, &long_part_b, 1, 0, 0);
+        assert!(id_a.len() <= ES_KEYWORD_MAX_BYTES, "{id_a}");
+        assert!(id_a.starts_with("sha256#"), "{id_a}");
+        assert_ne!(id_a, id_b);
 
         // 목 번호 29번은 가나다…허 뒤의 "고" 로 이어지고, 84번은 "히",
         // 85번부터만 숫자 표기로 돌아간다.
