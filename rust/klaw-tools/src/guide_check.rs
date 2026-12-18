@@ -87,6 +87,25 @@ fn scalar_str(val: &FmVal) -> Option<String> {
         FmVal::List(_) => None,
     }
 }
+/// 자식의 표준 입력에 `payload`를 전부 쓰면서 동시에 표준 출력을 읽는다.
+/// 한쪽을 다 쓴 뒤 다른 쪽을 읽으면 파이프 버퍼(64KiB)를 넘는 순간 서로를 기다려 막힌다 (#911).
+fn feed_stdin_while_waiting(
+    mut child: std::process::Child,
+    payload: Vec<u8>,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        })
+    });
+    let waited = child.wait_with_output();
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    waited
+}
+
 fn parse_front_matter(text: &str) -> Result<Option<(HashMap<String, FmVal>, String)>, String> {
     if !text.starts_with("---") {
         return Ok(None);
@@ -812,7 +831,6 @@ fn staleness(root: &Path, chapters: &BTreeMap<String, Vec<Chapter>>) -> Vec<(Str
     let mut commit_info: HashMap<String, (String, BTreeSet<String>)> = HashMap::new();
     let mut info_error: Option<String> = None;
     if !all_commits_order.is_empty() {
-        use std::io::Write;
         use std::process::Stdio;
         // `-z` 로 파일 이름의 따옴표·공백 문제를 없애고, `-m` 으로 병합 커밋 변경도 받는다. (#712)
         let spawned = Command::new("git")
@@ -837,12 +855,9 @@ fn staleness(root: &Path, chapters: &BTreeMap<String, Vec<Chapter>>) -> Vec<(Str
             .stderr(Stdio::null())
             .spawn();
         match spawned {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let payload = format!("{}\n", all_commits_order.join("\n"));
-                    let _ = stdin.write_all(payload.as_bytes());
-                }
-                match child.wait_with_output() {
+            Ok(child) => {
+                let payload = format!("{}\n", all_commits_order.join("\n"));
+                match feed_stdin_while_waiting(child, payload.into_bytes()) {
                     Ok(out) if out.status.success() => {
                         let mut cur_hash: Option<String> = None;
                         let mut after_header = false;
@@ -2066,5 +2081,21 @@ mod tests {
         );
         assert_eq!(run(&args(&root, &["--bogus"])), 2, "알 수 없는 인자");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn feed_stdin_while_waiting_does_not_deadlock_on_large_pipes() {
+        // `cat` 은 입력을 받는 대로 같은 양을 표준 출력에 되돌린다. 200KiB 는 양쪽 파이프
+        // 버퍼(보통 64KiB)를 넘으므로 쓰기→읽기 순서로 하면 교착한다 (#911).
+        let payload = vec![b'x'; 200 * 1024];
+        let child = std::process::Command::new("sh")
+            .args(["-c", "cat"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = feed_stdin_while_waiting(child, payload.clone()).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), payload.len());
     }
 }

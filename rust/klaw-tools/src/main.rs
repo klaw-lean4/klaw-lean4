@@ -18,6 +18,7 @@ mod auto_build;
 mod commit_authors;
 mod compare_build;
 mod corpus_summary;
+mod filelock;
 mod guide_build;
 mod guide_check;
 mod ir_findings;
