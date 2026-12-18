@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--kind KIND] [--abrv CATALOG.jsonl]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
     );
 }
 
