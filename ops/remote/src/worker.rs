@@ -3,7 +3,7 @@
 use crate::cas::{PutResponse, ResultBuffer, is_transient_reject_reason, pack_result_dir};
 use crate::coordinator::{Coordinator, Job};
 use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry, pack_gpu_batch_archive};
-use crate::pinning::{InputPin, is_syncing};
+use crate::pinning::{is_syncing, lock_snapshot_read, snapshot_manifest, InputPin};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -163,6 +163,23 @@ impl RemoteWorker {
         self.policy.check(hour, cpu_pct, free, is_syncing(&self.snap_dir))
     }
 
+    /// 실제 해시 핀(64 hex)이면 현재 스냅샷을 다시 해시해 대조한다 (#911).
+    fn verify_snapshot_hash(&self) -> Result<(), String> {
+        if self.pin.snapshot_hash.len() != 64
+            || !self.pin.snapshot_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(());
+        }
+        let (_, actual) = snapshot_manifest(&self.snap_dir)?;
+        if !actual.eq_ignore_ascii_case(&self.pin.snapshot_hash) {
+            return Err(format!(
+                "snapshot hash mismatch: pin={} actual={actual}",
+                self.pin.snapshot_hash
+            ));
+        }
+        Ok(())
+    }
+
     pub fn flush_buffer(&self, coordinator: &Coordinator, now: Option<f64>) -> (usize, usize) {
         self.buffer.flush(|rec, data| {
             let resp = coordinator.submit_result(
@@ -231,6 +248,12 @@ impl RemoteWorker {
             }
         }
 
+        // 이전 실행에서 쌓아 둔 결과 버퍼 전송을 마친 뒤, 새 작업 입장 검사부터
+        // 리스·실행·제출까지 스냅샷 공유 잠금을 잡고 있으면 그 사이에 sync_snapshot(배타 잠금)이
+        // 디렉터리를 바꿀 수 없고, 스냅샷이 갱신된 뒤에도 옛 버퍼 결과가 막히지 않는다 (#911).
+        let _snap_guard = lock_snapshot_read(&self.snap_dir)?;
+        self.verify_snapshot_hash()?;
+
         let (ok_admit, reason) = self.can_request_work(hour, cpu_pct, free_disk_gb);
         if !ok_admit {
             coord.report_worker(
@@ -283,6 +306,8 @@ impl RemoteWorker {
             let _ = coord.release_lease(&job.job_id, &self.alias, &lease.token, &err, now);
             return Err(err);
         }
+        // 해시 재대조는 리스 전과 실행 뒤 제출 전 두 번이면 된다. 리스 직후 재대조는
+        // 공유 잠금 아래라 중복이라 뺐다(3회 → 2회).
 
         // 매 실행마다 격리된 빈 임시 디렉터리를 사용해 과거 잔류 파일 혼입을 막는다 (#622).
         static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -305,6 +330,10 @@ impl RemoteWorker {
                 return Err(e);
             }
         };
+        if let Err(e) = self.verify_snapshot_hash() {
+            let _ = coord.release_lease(&job.job_id, &self.alias, &lease.token, &e, now);
+            return Err(e);
+        }
 
         match coord.submit_result(&job.job_id, &self.alias, &lease.token, &self.pin, &data, &sha, now) {
             Ok(resp)

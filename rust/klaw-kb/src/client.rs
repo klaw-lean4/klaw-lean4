@@ -408,16 +408,9 @@ fn is_homonym_flag(val: &str) -> bool {
 }
 
 /// 비고 문자열이 동음이의어를 뜻하는지 판정한다. `동음이의어 아님`·`비동음` 은 거짓이다.
+/// 게이트와 같은 판단을 쓰도록 `gate::note_marks_homonym` 에 맡긴다 (#885).
 fn note_is_homonym(note: &str) -> bool {
-    let n = note.trim();
-    if !n.contains("동음이의") {
-        return false;
-    }
-    !(n.contains("아님")
-        || n.contains("아니")
-        || n.contains("없음")
-        || n.contains("없다")
-        || n.contains("비동음"))
+    crate::gate::note_marks_homonym(note)
 }
 
 fn map_str(map: &BTreeMap<String, String>, keys: &[&str]) -> String {

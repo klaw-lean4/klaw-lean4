@@ -307,7 +307,9 @@ impl Coordinator {
     where
         F: FnOnce(&mut CoordState) -> Result<T, String>,
     {
-        // 잠금은 크로스플랫폼 래퍼(#482)로 잡고, 상태 검증·원자적 교체는 develop 쪽 규칙을 따른다 (#710).
+        // 잠금은 선행 크로스플랫폼 가드(#890)로 잡고, 상태 교체는 develop #911 의
+        // 원자적 쓰기(고유 임시 파일·권한 승계·fsync)를 쓴다. 고정 `.tmp` 자리는
+        // 심은 링크를 따라 절삭할 수 있어 쓰지 않는다.
         let _guard = crate::sys::ExclusiveFileLock::acquire(&self.lock_path)?;
         let mut st: CoordState = if self.state_path.is_file() {
             let txt = fs::read_to_string(&self.state_path).map_err(|e| e.to_string())?;
@@ -317,10 +319,8 @@ impl Coordinator {
         };
         let out = f(&mut st)?;
         st.validate_finite()?;
-        let tmp = self.state_path.with_extension("tmp");
         let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
-        fs::write(&tmp, txt).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &self.state_path).map_err(|e| e.to_string())?;
+        crate::fsatom::write_atomic_str(&self.state_path, &txt)?;
         Ok(out)
     }
 
@@ -354,9 +354,10 @@ impl Coordinator {
                 "updated_at": now,
                 "workers": rows,
             });
-            let tmp = self.workers_summary_path.with_extension("tmp");
             if let Ok(txt) = serde_json::to_string(&payload) {
-                let _ = fs::write(&tmp, txt).and_then(|_| fs::rename(&tmp, &self.workers_summary_path));
+                if let Err(e) = crate::fsatom::write_atomic_str(&self.workers_summary_path, &txt) {
+                    eprintln!("coordinator: workers summary write failed: {e}");
+                }
             }
         }
         rows
