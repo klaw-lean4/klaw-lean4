@@ -40,20 +40,20 @@ pub fn read_laws(path: &str) -> Vec<laws::Law> {
         // `articles` 키의 유무로 가르면 `articles` 가 없는 법령 dict 를 래퍼로 오인하고,
         // `file` 키로 가르면 법령 dict 자신의 `file`(원문 파일 이름) 때문에 법령을 래퍼로 오인한다(#754).
         let wrapped = v.get("id").is_none() && (v.get("law").is_some() || v.get("err").is_some());
-        // #817: `err` 는 null 또는 문자열이어야 한다. 문자열이면 빈 문자열·공백뿐이어도 오류다(성공은 null 뿐).
-        // 예전에는 빈 문자열을 성공으로 보고 0/false 를 형과 무관하게 문자열로 바꿔 오류로 건너뛰었다.
-        let err_msg: Option<String> = match v.get("err") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(other) => panic!("{}: 래퍼 err 가 문자열 또는 null 이 아니다: {}", at, other),
-        };
-        if let Some(msg) = err_msg {
-            let file = v.get("file").and_then(|f| f.as_str()).unwrap_or("");
-            let shown = if msg.trim().is_empty() { "(빈 메시지)".to_string() } else { msg.trim().to_string() };
-            eprintln!("{}: err 가 있는 줄을 건너뜀: {} {}", at, file, shown);
-            continue;
-        }
         let law_v = if wrapped {
+            // #817: `err` 는 null 또는 문자열이어야 한다. 문자열이면 빈 문자열·공백뿐이어도 오류다(성공은 null 뿐).
+            // #867: `err` 는 래퍼일 때만 오류로 본다. 법령 dict(`id` 있음)의 `err` 는 부가 메타데이터다.
+            let err_msg: Option<String> = match v.get("err") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(other) => panic!("{}: 래퍼 err 가 문자열 또는 null 이 아니다: {}", at, other),
+            };
+            if let Some(msg) = err_msg {
+                let file = v.get("file").and_then(|f| f.as_str()).unwrap_or("");
+                let shown = if msg.trim().is_empty() { "(빈 메시지)".to_string() } else { msg.trim().to_string() };
+                eprintln!("{}: err 가 있는 줄을 건너뜀: {} {}", at, file, shown);
+                continue;
+            }
             match v.get("law") {
                 Some(x) => x,
                 None => {
