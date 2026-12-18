@@ -1,0 +1,18 @@
+name: "spec-rfc"
+description: "Report or track a spec-rfc item"
+labels: ["spec-rfc"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear description of the spec-rfc.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details / Reproduction
+      description: Context, steps, or references.
+    validations:
+      required: false

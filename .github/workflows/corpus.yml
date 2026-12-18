@@ -1,0 +1,29 @@
+name: Corpus Verification
+
+on:
+  schedule:
+    - cron: "0 18 * * 6" # Sun 03:00 KST (Sat 18:00 UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  corpus:
+    runs-on: [self-hosted, klaw-corpus]
+    env:
+      KLAW_SNAP_ROOT: ${{ vars.KLAW_SNAP_ROOT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned feature binaries
+        run: |
+          bash scripts/install-deps.sh
+          echo "$PWD/.klaw-bin/bin" >> "$GITHUB_PATH"
+      - name: Verify corpus snapshot
+        run: |
+          if [ -z "${KLAW_SNAP_ROOT:-}" ]; then
+            echo "KLAW_SNAP_ROOT is not configured; skipping corpus run."
+            exit 0
+          fi
+          cargo build --locked --release --bin klaw-build
+          ./target/release/klaw-build --help

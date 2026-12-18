@@ -11,7 +11,7 @@
 
 ## 1. 포털 서버 한 번에 실행하기
 
-저장소가 아직 없다면 `--sample` 옵션으로 `tests/samples/sample` 견본 데이터를 자동 빌드(`klaw-build`) 및 적재(`klaw-store ingest`)한 뒤 백엔드(`127.0.0.1:18088`)와 프론트엔드(`http://127.0.0.1:5173`)를 동시에 기동합니다.
+저장소가 아직 없다면 `--sample` 옵션으로 `tests/samples/sample` 견본 데이터를 자동 빌드(`klaw-build`) 및 적재(`klaw-store ingest`)한 뒤 백엔드(`127.0.0.1:8080`)와 프론트엔드(`http://127.0.0.1:5173`)를 동시에 기동합니다.
 
 ### Linux / macOS
 
@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-portal-server.ps1 --sampl
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
 | `--store <DIR>` | `./.klaw-portal-store` | Plane 1 `klaw-store` 디렉터리 경로 |
-| `--bind <HOST:PORT>` | `127.0.0.1:18088` | `klaw-serve` 바인딩 주소 (외부 워커 접속 시 `0.0.0.0:18088`) |
+| `--bind <HOST:PORT>` | `127.0.0.1:8080` | `klaw-serve` 바인딩 주소 (외부 워커 접속 시 `0.0.0.0:8080`) |
 | `--web-port <PORT>` | `5173` | Vite 개발 서버 포트 |
 | `--sample` | 꺼짐 | `--store`가 없을 때 `tests/samples/sample` 자동 빌드·적재 |
 | `--backend-only` | 꺼짐 | `klaw-serve`만 실행 |
@@ -46,13 +46,13 @@ powershell -ExecutionPolicy Bypass -File scripts\start-portal-server.ps1 --sampl
 ### Linux / macOS
 
 ```bash
-bash scripts/connect-worker.sh --server http://<SERVER_HOST>:18088
+bash scripts/connect-worker.sh --server http://<SERVER_HOST>:8080
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\connect-worker.ps1 --server http://<SERVER_HOST>:18088
+powershell -ExecutionPolicy Bypass -File scripts\connect-worker.ps1 --server http://<SERVER_HOST>:8080
 ```
 
 ### 포털 UI에서 받은 `worker.toml` 사용하기
@@ -73,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File scripts\connect-worker.ps1 --config .\w
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `--server <URL>` | `http://127.0.0.1:18088` | 코디네이터(`klaw-serve`) 서버 URL |
+| `--server <URL>` | `http://127.0.0.1:8080` | 코디네이터(`klaw-serve`) 서버 URL |
 | `--worker-id <ID>` | 머신 호스트명 | 포털에 표시될 워커 식별자 |
 | `--gpu-backend <BACKEND>` | `auto` | `auto`, `cuda`, `rocm`, `vulkan`, `wgpu`, `cpu` 중 선택 |
 | `--config <worker.toml>` | 없음 | `worker.toml` 설정 파일 사용 |

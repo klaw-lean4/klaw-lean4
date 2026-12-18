@@ -1,0 +1,25 @@
+name: Weekly Roadmap Digest
+
+on:
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create weekly digest issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          WEEK="$(date -u +%Y-W%V)"
+          OPEN_ISSUES="$(gh issue list --state open --limit 30 --json number,title,labels --jq '.[] | "- #\(.number) \(.title)"')"
+          OPEN_PRS="$(gh pr list --state open --limit 30 --json number,title --jq '.[] | "- #\(.number) \(.title)"')"
+          BODY="$(printf "## Weekly Digest (%s)\n\n### Open Issues\n%s\n\n### Open PRs\n%s\n" "$WEEK" "${OPEN_ISSUES:-_None_}" "${OPEN_PRS:-_None_}")"
+          gh issue create --title "Weekly Roadmap Digest: $WEEK" --body "$BODY"

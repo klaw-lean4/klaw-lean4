@@ -9,7 +9,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/rust/target/release/klaw-tools\" ] || \"$CLAUDE_PROJECT_DIR/rust/target/release/klaw-tools\" sensitive-guard",
+            "command": "klaw-gov sensitive-guard",
             "timeout": 20
           }
         ]

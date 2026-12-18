@@ -1,22 +1,18 @@
-name: 오탐 신고
-description: 도구가 모순이나 결함이라고 했지만 원문을 보면 아닌 경우
-title: "[오탐] "
-labels: [false-positive]
+name: "false-positive"
+description: "Report or track a false-positive item"
+labels: ["false-positive"]
 body:
-  - type: input
-    id: kind
+  - type: textarea
+    id: summary
     attributes:
-      label: 검사 종류
-      description: 예) danglingArticle, definitionConflict
+      label: Summary
+      description: Clear description of the false-positive.
     validations:
       required: true
   - type: textarea
-    id: text
+    id: details
     attributes:
-      label: 원문 발췌와 링크
+      label: Details / Reproduction
+      description: Context, steps, or references.
     validations:
-      required: true
-  - type: textarea
-    id: why
-    attributes:
-      label: 왜 오탐인지
+      required: false

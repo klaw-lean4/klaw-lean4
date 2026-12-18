@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 344" width="1200" height="344" role="img" aria-label="klaw-lean4 4대 법령 검증 영역">
+  <rect x="0.5" y="0.5" width="1199" height="343" rx="14" fill="#0D1117" stroke="#30363D"/>
+  <g transform="translate(22, 22)">
+    <rect x="0" y="0" width="568" height="142" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="18" y="16" width="92" height="22" rx="11" fill="#12263A"/>
+    <text x="64" y="31" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#58A6FF">MISSION 01</text>
+    <text x="122" y="32" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="16" font-weight="700" fill="#F0F6FC">현행 법령 간 상충과 끊어진 인용</text>
+    <text x="20" y="66" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">법률·시행령·시행규칙·행정규칙·자치법규 위계 전체에서</text>
+    <text x="20" y="86" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">없는 조·항·호·목 인용, 의무와 금지 충돌, 과태료·세율 구간 모순을 검출합니다.</text>
+    <line x1="20" y1="104" x2="548" y2="104" stroke="#30363D" stroke-width="1"/>
+    <text x="20" y="125" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#7D8590">29,512 법령·규칙 + 162,348 자치법규</text>
+  </g>
+  <g transform="translate(610, 22)">
+    <rect x="0" y="0" width="568" height="142" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="18" y="16" width="92" height="22" rx="11" fill="#2B210B"/>
+    <text x="64" y="31" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#D29922">MISSION 02</text>
+    <text x="122" y="32" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="16" font-weight="700" fill="#F0F6FC">판결·헌재결정과 현행 조문의 괴리</text>
+    <text x="20" y="66" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">헌법재판소 결정례·대법원 판례·법령해석례를 조문과 교차 대조해</text>
+    <text x="20" y="86" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">위헌·헌법불합치 결정 이후 잔존 조문과 해석 분기를 추적합니다.</text>
+    <line x1="20" y1="104" x2="548" y2="104" stroke="#30363D" stroke-width="1"/>
+    <text x="20" y="125" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#7D8590">헌재 38,760건 · 판례 175,765건 · 해석례 8,979건</text>
+  </g>
+  <g transform="translate(22, 180)">
+    <rect x="0" y="0" width="568" height="142" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="18" y="16" width="92" height="22" rx="11" fill="#102819"/>
+    <text x="64" y="31" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#3FB950">MISSION 03</text>
+    <text x="122" y="32" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="16" font-weight="700" fill="#F0F6FC">공포 후 시행 예정 입법의 시점 충돌</text>
+    <text x="20" y="66" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">시행 예정 법령과 부칙 타법개정·경과조치를 특정 기준일(as-of)</text>
+    <text x="20" y="86" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">가상 스냅샷에 투영해 시행일 당일 발생할 인용 단절을 사전 확인합니다.</text>
+    <line x1="20" y1="104" x2="548" y2="104" stroke="#30363D" stroke-width="1"/>
+    <text x="20" y="125" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#7D8590">203,375 법령 · 3,263,132 조문 · 다중 판본 3,151건</text>
+  </g>
+  <g transform="translate(610, 180)">
+    <rect x="0" y="0" width="568" height="142" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="18" y="16" width="92" height="22" rx="11" fill="#12263A"/>
+    <text x="64" y="31" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#58A6FF">MISSION 04</text>
+    <text x="122" y="32" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="16" font-weight="700" fill="#F0F6FC">국회 신규 발의 법률안 사전 영향 시뮬레이션</text>
+    <text x="20" y="66" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">발의 의안의 개정지시문과 신·구조문대비표를 현행 그래프에 가상 적용해</text>
+    <text x="20" y="86" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="12.5" fill="#9BA7B4">통과 시 연쇄적으로 깨지는 타법 인용과 위임 공백을 입법 단계에서 점검합니다.</text>
+    <line x1="20" y1="104" x2="548" y2="104" stroke="#30363D" stroke-width="1"/>
+    <text x="20" y="125" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#7D8590">열린국회정보 22대 의안 연동 · klaw.bill_patch.v1</text>
+  </g>
+</svg>

@@ -2,103 +2,28 @@ name: CodeQL
 
 on:
   push:
-    branches: [main, develop]
+    branches: [develop, main]
   pull_request:
-    branches: [main, develop]
+    branches: [develop, main]
   schedule:
-    # 매주 일요일 18:23 UTC (월요일 03:23 KST)
-    - cron: '23 18 * * 0'
-  workflow_dispatch:
+    - cron: "30 2 * * 1"
 
 permissions:
+  actions: read
   contents: read
-
-concurrency:
-  group: codeql-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  security-events: write
 
 jobs:
   analyze:
-    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      security-events: write
-      actions: read
-      contents: read
-
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: rust
-            build-mode: none
-          - language: javascript-typescript
-            build-mode: none
-          - language: actions
-            build-mode: none
-
+        language: [rust, actions]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        if: matrix.language == 'rust'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v4
-        with:
-          category: "/language:${{ matrix.language }}"
-
-  prune-stale:
-    name: Prune stale CodeQL categories
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: [analyze]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      security-events: write
-      contents: read
-    steps:
-      - name: Remove retired language categories on target branch
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const active = new Set([
-              '/language:rust',
-              '/language:javascript-typescript',
-              '/language:actions',
-            ]);
-            const ref = context.ref;
-            const { owner, repo } = context.repo;
-            while (true) {
-              const analyses = await github.paginate(
-                github.rest.codeScanning.listRecentAnalyses,
-                { owner, repo, ref, per_page: 100 }
-              );
-              const targets = analyses.filter(
-                (a) => a.tool?.name === 'CodeQL' && !active.has(a.category) && a.deletable
-              );
-              if (targets.length === 0) break;
-              for (const t of targets) {
-                let id = t.id;
-                while (id) {
-                  const { data } = await github.rest.codeScanning.deleteAnalysis({
-                    owner,
-                    repo,
-                    analysis_id: id,
-                    confirm_delete: 'true',
-                  });
-                  const nextUrl = data.confirm_delete_url;
-                  const m = nextUrl && nextUrl.match(/\/analyses\/(\d+)/);
-                  id = m ? Number(m[1]) : null;
-                }
-              }
-            }
+      - uses: github/codeql-action/autobuild@v3
+      - uses: github/codeql-action/analyze@v3
