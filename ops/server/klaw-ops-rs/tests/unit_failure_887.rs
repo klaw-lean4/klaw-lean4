@@ -1223,3 +1223,315 @@ esac
     assert_eq!(gets, 1, "재시도마다 채널 목록을 다시 조회하면 안 된다: {urls:?}");
     assert_eq!(posts, 2, "{urls:?}");
 }
+
+#[test]
+fn user_invocation_id_and_large_journal_stderr_do_not_deadlock_887() {
+    // systemd --user 매니저 자체 실패 줄(OOM·시간 초과·실행 실패)은 INVOCATION_ID 가 아니라
+    // USER_INVOCATION_ID 에 기록된다. 또한 journalctl 이 stderr 에 64KiB 넘게 경고를 써도
+    // stdout/stderr 동시 읽기로 교착되지 않아야 한다.
+    let fx = Fixture::new("user_inv_stderr");
+    let inv = "d90b395bad8f4e38a7c289e7d7fd7cc3";
+    fx.systemctl(&format!(
+        "LoadState=loaded\nResult=oom-kill\nExecMainCode=2\nExecMainStatus=9\nNRestarts=0\nActiveState=failed\nInvocationID={inv}"
+    ));
+    fx.journal_script(&format!(
+        r#"#!/usr/bin/env bash
+for a in "$@"; do printf '%s\n' "$a" >> '{args}'; done
+head -c 131072 /dev/zero | tr '\0' 'W' >&2
+printf '\n' >&2
+if printf '%s\n' "$@" | grep -qx 'USER_INVOCATION_ID={inv}'; then
+  printf 'klaw-oom.service: A process of this unit has been killed by the OOM killer.\n'
+  printf 'klaw-oom.service: Failed with result '\''oom-kill'\''.\n'
+fi
+"#,
+        args = fx.jargs.display()
+    ));
+    let t0 = Instant::now();
+    let out = fx.run_configured(
+        &["klaw-oom.service"],
+        &[
+            ("MONITOR_SERVICE_RESULT", "oom-kill"),
+            ("MONITOR_EXIT_CODE", "killed"),
+            ("MONITOR_EXIT_STATUS", "KILL"),
+            ("MONITOR_INVOCATION_ID", inv),
+            ("KLAW_UNIT_FAILURE_BUDGET_SEC", "6"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "stderr 대량 출력에 파이프가 교착되면 안 된다: {:?}",
+        t0.elapsed()
+    );
+    let s = stdout_of(&out);
+    assert!(
+        s.contains("killed by the OOM killer"),
+        "USER_INVOCATION_ID 줄이 조회되어야 한다: {s}"
+    );
+    let jargs = fs::read_to_string(&fx.jargs).unwrap_or_default();
+    assert!(jargs.contains(&format!("USER_INVOCATION_ID={inv}")), "{jargs}");
+    assert!(
+        jargs.contains(&format!("OBJECT_SYSTEMD_INVOCATION_ID={inv}")),
+        "{jargs}"
+    );
+}
+
+#[test]
+fn slow_send_crossing_second_boundary_and_zero_gap_preserve_sibling_state_887() {
+    // 1) 느린 전송(1.3초) 동안 초 경계가 넘어간 뒤 빠른 다른 유닛이 t+1 시각을 기록해도,
+    //    2단계 저장이 최신 벽시계를 다시 읽어 형제 기록을 '미래 시각'으로 지우지 않아야 한다.
+    let fx = Fixture::new("cross_sec_merge");
+    fx.systemctl(OK_PROPS);
+    fx.journal_lines("boom");
+    let slow_curl = fx.td.path().join("slow-curl");
+    write_exec(
+        &slow_curl,
+        r#"#!/usr/bin/env bash
+cat > /dev/null
+sleep 1.3
+printf '%s\n' '{"id":"1"}'
+printf '%s\n' '200'
+"#,
+    );
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fx.mock.display(), orig_path);
+    let slow_child = Command::new(bin())
+        .arg("klaw-slow.service")
+        .env("HOME", &fx.home)
+        .env("PATH", &path_env)
+        .env("DISCORD_BOT_TOKEN", "test-token")
+        .env("DISCORD_GUILD_ID", "1")
+        .env("CHANNEL", "123")
+        .env("KLAW_CURL_BIN", &slow_curl)
+        .env("KLAW_UNIT_FAILURE_BUDGET_SEC", "8")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn slow");
+    std::thread::sleep(Duration::from_millis(1050));
+    let fast_out = fx.run_configured(&["klaw-fast.service"], &[]);
+    assert_eq!(fast_out.status.code(), Some(0), "{}", text(&fast_out));
+    let slow_out = slow_child.wait_with_output().unwrap();
+    assert_eq!(slow_out.status.code(), Some(0), "{}", text(&slow_out));
+    assert!(
+        !stderr_of(&slow_out).contains("미래"),
+        "느린 전송 뒤 저장에서 동시 기록을 미래 시각으로 오판하면 안 된다: {}",
+        text(&slow_out)
+    );
+    let merged = fs::read_to_string(fx.state_file()).expect("state file");
+    assert!(merged.contains("klaw-fast.service"), "fast 유실: {merged}");
+    assert!(merged.contains("klaw-slow.service"), "slow 유실: {merged}");
+
+    // 2) KLAW_UNIT_FAILURE_MIN_GAP_SEC=0(또는 짧은 개별 간격)으로 한 유닛을 실행해도
+    //    공용 unit-failure.json 에 있는 다른 유닛들의 30분 억제 기록을 날리지 않아야 한다.
+    let out_zero = fx.run_configured(
+        &["klaw-burst.service"],
+        &[("KLAW_UNIT_FAILURE_MIN_GAP_SEC", "0")],
+    );
+    assert_eq!(out_zero.status.code(), Some(0), "{}", text(&out_zero));
+    let after_zero = fs::read_to_string(fx.state_file()).expect("state file after gap=0");
+    assert!(
+        after_zero.contains("klaw-fast.service") && after_zero.contains("klaw-slow.service"),
+        "gap=0 실행이 다른 유닛의 기록을 지우면 안 된다: {after_zero}"
+    );
+    let out_short = fx.run_configured(
+        &["klaw-burst2.service"],
+        &[("KLAW_UNIT_FAILURE_MIN_GAP_SEC", "1")],
+    );
+    assert_eq!(out_short.status.code(), Some(0), "{}", text(&out_short));
+    let after_short = fs::read_to_string(fx.state_file()).expect("state file after gap=1");
+    assert!(
+        after_short.contains("klaw-fast.service") && after_short.contains("klaw-slow.service"),
+        "짧은 개별 gap 실행이 다른 유닛의 30분 기록을 지우면 안 된다: {after_short}"
+    );
+}
+
+#[test]
+fn numeric_channel_id_survives_guild_403_and_beats_same_number_name_887() {
+    let fx = Fixture::new("num_chan_fallback");
+    fx.systemctl(OK_PROPS);
+    fx.journal_lines("boom");
+    let fake_curl = fx.mock.join("curl");
+    write_exec(
+        &fake_curl,
+        &format!(
+            r#"#!/usr/bin/env bash
+url=""
+for a in "$@"; do url="$a"; done
+cat > /dev/null
+printf '%s\n' "$url" >> '{log}'
+case "$url" in
+  */guilds/*/channels)
+    printf '%s\n' '{{"message":"Missing Access"}}'
+    printf '%s\n' '403'
+    ;;
+  *)
+    printf '%s\n' '{{"id":"1"}}'
+    printf '%s\n' '200'
+    ;;
+esac
+"#,
+            log = fx.curl_log.display()
+        ),
+    );
+    let out = fx.run(
+        &["klaw-test.service"],
+        &[
+            ("DISCORD_BOT_TOKEN", "test-token"),
+            ("DISCORD_GUILD_ID", "1"),
+            ("CHANNEL", "987654321098765432"),
+            ("KLAW_CURL_BIN", fake_curl.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        fx.curl_urls()
+            .iter()
+            .any(|u| u.contains("/channels/987654321098765432/messages")),
+        "길드 목록 403 이어도 명시적 숫자 채널 ID 전송은 성공해야 한다: {:?}",
+        fx.curl_urls()
+    );
+
+    // 길드 목록에 실제 ID="555" 채널과 name="555"(ID="999") 채널이 함께 있으면 실제 ID="555" 가 우선한다.
+    fx.reset_curl_log();
+    write_exec(
+        &fake_curl,
+        &format!(
+            r#"#!/usr/bin/env bash
+url=""
+for a in "$@"; do url="$a"; done
+cat > /dev/null
+printf '%s\n' "$url" >> '{log}'
+case "$url" in
+  */guilds/*/channels)
+    printf '%s\n' '[{{"id":"555","type":0,"name":"alerts"}},{{"id":"999","type":0,"name":"555"}}]'
+    printf '%s\n' '200'
+    ;;
+  *)
+    printf '%s\n' '{{"id":"1"}}'
+    printf '%s\n' '200'
+    ;;
+esac
+"#,
+            log = fx.curl_log.display()
+        ),
+    );
+    let out2 = fx.run(
+        &["klaw-test.service"],
+        &[
+            ("DISCORD_BOT_TOKEN", "test-token"),
+            ("DISCORD_GUILD_ID", "1"),
+            ("CHANNEL", "555"),
+            ("KLAW_CURL_BIN", fake_curl.to_str().unwrap()),
+            ("KLAW_UNIT_FAILURE_MIN_GAP_SEC", "0"),
+        ],
+    );
+    assert_eq!(out2.status.code(), Some(0), "{}", text(&out2));
+    assert!(
+        fx.curl_urls()
+            .iter()
+            .any(|u| u.contains("/channels/555/messages")),
+        "실제 채널 ID=555 가 동명 채널보다 우선해야 한다: {:?}",
+        fx.curl_urls()
+    );
+}
+
+#[test]
+fn health_unconfigured_problem_stays_exit_2_and_notifies_once_discord_enabled_887() {
+    let fx = Fixture::new("health_late_discord");
+    fs::create_dir_all(fx.home.join(".config/systemd/user/default.target.wants")).unwrap();
+    fs::write(fx.home.join(".config/klaw/health.env"), "CHANNEL=123\n").unwrap();
+    fx.systemctl("Type=simple");
+    let health_bin = PathBuf::from(env!("CARGO_BIN_EXE_klaw-health"));
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fx.mock.display(), orig_path);
+
+    // 1) Discord 미설정 상태에서 점검 대상 0건: 알림이 안 나갔으므로 첫 실행·두 번째 실행 모두 종료 코드 2 여야 한다.
+    for round in 1..=2 {
+        let out = Command::new(&health_bin)
+            .env("HOME", &fx.home)
+            .env("PATH", &path_env)
+            .env_remove("DISCORD_BOT_TOKEN")
+            .env_remove("DISCORD_GUILD_ID")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "round={round}: Discord 미전송 이상이 종료 코드 1(자체 보고)로 바뀌면 안 된다: {}",
+            text(&out)
+        );
+    }
+    assert!(fx.curl_urls().is_empty());
+
+    // 2) Discord 를 켠 뒤 첫 실행은 이전 로컬 기록에 막히지 않고 즉시 알림을 보내며 종료 코드 1 로 끝난다.
+    let out_on = Command::new(&health_bin)
+        .env("HOME", &fx.home)
+        .env("PATH", &path_env)
+        .env("DISCORD_BOT_TOKEN", "test-token")
+        .env("DISCORD_GUILD_ID", "1")
+        .env("KLAW_CURL_BIN", &fx.curl)
+        .output()
+        .unwrap();
+    assert_eq!(out_on.status.code(), Some(1), "{}", text(&out_on));
+    assert!(
+        fx.curl_urls()
+            .iter()
+            .any(|u| u.contains("/channels/123/messages")),
+        "Discord 활성화 뒤 첫 점검 알림이 억제되면 안 된다: {:?}",
+        fx.curl_urls()
+    );
+}
+
+#[test]
+fn monitor_env_isolation_exit_only_window_invisible_arg_and_1s_budget_887() {
+    let fx = Fixture::new("misc_edges");
+    // 1) 보이지 않는 제로폭 문자만 든 유닛 이름은 거부한다.
+    let bad = fx.run(&["\u{200b}"], &[]);
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad));
+
+    // 2) MONITOR_SERVICE_RESULT=protocol 일 때 무관한 EXIT_CODE/EXIT_STATUS 가 섞이지 않고,
+    //    일시 유닛이 이미 소멸해 LoadState=not-found 여도 OnFailure 전달 결과를 보존한다.
+    fx.systemctl("LoadState=not-found\nResult=success\nExecMainCode=0\nExecMainStatus=0\nNRestarts=0\nActiveState=inactive");
+    fx.journal_lines("transient unit failed");
+    let out = fx.run(
+        &["klaw-transient.service"],
+        &[
+            ("MONITOR_SERVICE_RESULT", "protocol"),
+            ("EXIT_CODE", "exited"),
+            ("EXIT_STATUS", "0"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let s = stdout_of(&out);
+    assert!(
+        s.contains("실패 결과(OnFailure 전달): protocol (종료 상태 없음)"),
+        "{s}"
+    );
+    assert!(s.contains("LoadState=not-found"), "{s}");
+
+    // 3) MONITOR_UNIT 이 다른 유닛을 가리키면 해당 MONITOR_* 를 섞어 쓰지 않는다.
+    let out_mismatch = fx.run(
+        &["klaw-transient.service"],
+        &[
+            ("MONITOR_UNIT", "other.service"),
+            ("MONITOR_SERVICE_RESULT", "watchdog"),
+        ],
+    );
+    assert_eq!(out_mismatch.status.code(), Some(0), "{}", text(&out_mismatch));
+    assert!(!stdout_of(&out_mismatch).contains("watchdog"));
+
+    // 4) ExecMainStartTimestamp 없이 ExecMainExitTimestamp 만 있을 때도 --since 1시간 하한이 걸린다.
+    let fx2 = Fixture::new("exit_only_window");
+    fx2.systemctl("LoadState=loaded\nResult=resources\nExecMainCode=0\nExecMainStatus=0\nNRestarts=0\nActiveState=failed\nExecMainStartTimestamp=\nExecMainExitTimestamp=@1700003600");
+    fx2.journal_lines("spawn failed");
+    let out2 = fx2.run_configured(
+        &["klaw-test.service"],
+        &[("KLAW_UNIT_FAILURE_BUDGET_SEC", "1")],
+    );
+    assert_eq!(out2.status.code(), Some(0), "{}", text(&out2));
+    let jargs = fs::read_to_string(&fx2.jargs).unwrap_or_default();
+    assert!(jargs.contains("--since\n@1700000000\n"), "jargs={jargs}");
+    assert!(jargs.contains("--until\n@1700003601\n"), "jargs={jargs}");
+    assert!(stdout_of(&out2).contains("최근 1시간 저널만"));
+}

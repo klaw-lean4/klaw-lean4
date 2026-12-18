@@ -17,7 +17,7 @@
 //! - 전송이 429·5xx·네트워크 오류로 실패하면 `Retry-After` 를 지켜 프로세스 안에서 다시 보낸다.
 
 use klaw_ops::{
-    home_dir, notify_discord_until, now_unix_secs_checked, one_line, parse_json,
+    home_dir, is_invisible_char, notify_discord_until, now_unix_secs_checked, one_line, parse_json,
     read_env_file_bounded, read_file_bounded, run_cmd_capped, try_flock_exclusive, write_atomic,
     JVal, NotifyResult, RED,
 };
@@ -218,7 +218,9 @@ fn is_valid_unit_token(s: &str) -> bool {
         && !s.starts_with('-')
         && !s.starts_with('.')
         && !s.contains('/')
-        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
 }
 
 /// `klaw-health` 처럼 접미사 없는 이름은 `.service` 를 붙여 `%n` 이 주는 이름과 맞춘다(#887).
@@ -247,7 +249,10 @@ fn parse_unit_arg(args: &[OsString]) -> Result<String, String> {
                     one_line(s, 80)
                 ));
             }
-            if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if s
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
+            {
                 return Err(format!(
                     "유닛 이름에 공백·제어문자가 있습니다: {}\n{USAGE}",
                     one_line(s, 80)
@@ -305,11 +310,35 @@ fn valid_state_timestamp(v: &JVal, now: i64) -> Result<i64, String> {
     Ok(ts)
 }
 
+/// 공용 상태 파일에서 다른 유닛 기록을 만료 정리할 최소 보존 기간.
+///
+/// 한 번의 실행이 `KLAW_UNIT_FAILURE_MIN_GAP_SEC=0`(또는 30분 미만)으로 불리더라도
+/// 공용 `unit-failure.json` 에 적힌 다른 유닛들의 기본 30분 억제 기록을 지우지 않는다(#887).
+fn state_retention_secs(gap: i64) -> i64 {
+    gap.max(DEFAULT_GAP_SECS)
+}
+
+fn is_unit_recent(state: &BTreeMap<String, JVal>, unit: &str, now: i64, gap: i64) -> bool {
+    gap > 0
+        && state
+            .get(unit)
+            .and_then(JVal::as_i64)
+            .is_some_and(|ts| now >= ts && now.saturating_sub(ts) < gap)
+}
+
+fn monotonic_wall_now(prev: Option<i64>) -> Option<i64> {
+    match (now_unix_secs_checked(), prev) {
+        (Some(cur), Some(p)) => Some(cur.max(p)),
+        (Some(cur), None) => Some(cur),
+        (None, p) => p,
+    }
+}
+
 /// 상태 맵에서 만료된 항목·비정상 항목을 정리한다. 반환: (정리된 맵, 경고 목록).
 fn sanitize_state(
     raw: BTreeMap<String, JVal>,
     now: i64,
-    gap: i64,
+    retention_gap: i64,
 ) -> (BTreeMap<String, JVal>, Vec<String>) {
     let mut out: BTreeMap<String, JVal> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -332,7 +361,7 @@ fn sanitize_state(
                 continue;
             }
         };
-        if gap <= 0 || now.saturating_sub(ts) >= gap {
+        if retention_gap <= 0 || now.saturating_sub(ts) >= retention_gap {
             continue; // 만료된 기록은 지운다(#887).
         }
         match out.get(&canon).and_then(JVal::as_i64) {
@@ -596,13 +625,31 @@ fn describe_env_exit(code: Option<&str>, status: Option<&str>) -> String {
     }
 }
 
-fn observed_failure(props: Option<&BTreeMap<String, String>>) -> Observed {
+fn observed_failure_for(unit: &str, props: Option<&BTreeMap<String, String>>) -> Observed {
     // systemd 251+ 는 OnFailure= 유닛에 MONITOR_* 를 넘기고, ExecStop* 에는 SERVICE_RESULT 등을 넘긴다.
-    let env_result =
-        env_nonempty("MONITOR_SERVICE_RESULT").or_else(|| env_nonempty("SERVICE_RESULT"));
-    let env_code = env_nonempty("MONITOR_EXIT_CODE").or_else(|| env_nonempty("EXIT_CODE"));
-    let env_status = env_nonempty("MONITOR_EXIT_STATUS").or_else(|| env_nonempty("EXIT_STATUS"));
-    let env_inv = env_nonempty("MONITOR_INVOCATION_ID").and_then(|s| valid_invocation_id(&s));
+    // MONITOR_UNIT 이 다른 유닛을 가리키면 수동 재호출 등으로 섞인 환경 변수이므로 무시하고,
+    // MONITOR_* 가 하나라도 있으면 SERVICE_RESULT 계열과 섞지 않는다.
+    let monitor_unit_matches = env_nonempty("MONITOR_UNIT")
+        .map(|u| normalize_unit_name(&u) == unit)
+        .unwrap_or(true);
+    let mon_result = env_nonempty("MONITOR_SERVICE_RESULT").filter(|_| monitor_unit_matches);
+    let mon_code = env_nonempty("MONITOR_EXIT_CODE").filter(|_| monitor_unit_matches);
+    let mon_status = env_nonempty("MONITOR_EXIT_STATUS").filter(|_| monitor_unit_matches);
+    let mon_inv = env_nonempty("MONITOR_INVOCATION_ID")
+        .filter(|_| monitor_unit_matches)
+        .and_then(|s| valid_invocation_id(&s));
+    let has_mon =
+        mon_result.is_some() || mon_code.is_some() || mon_status.is_some() || mon_inv.is_some();
+    let (env_result, env_code, env_status, env_inv) = if has_mon {
+        (mon_result, mon_code, mon_status, mon_inv)
+    } else {
+        (
+            env_nonempty("SERVICE_RESULT"),
+            env_nonempty("EXIT_CODE"),
+            env_nonempty("EXIT_STATUS"),
+            None,
+        )
+    };
     let props_same_inv = match (&env_inv, props) {
         (Some(inv), Some(p)) => {
             p.get("InvocationID")
@@ -681,6 +728,11 @@ fn observed_failure(props: Option<&BTreeMap<String, String>>) -> Observed {
             from_env: false,
         }
     }
+}
+
+#[cfg(test)]
+fn observed_failure(props: Option<&BTreeMap<String, String>>) -> Observed {
+    observed_failure_for("klaw-health.service", props)
 }
 
 /// `klaw-health` 가 이상을 찾아 스스로 알리고 종료 코드 1 로 끝난 경우인가.
@@ -797,7 +849,8 @@ fn journal_window(
     }
     let mut args: Vec<String> = Vec::new();
     let use_props = if obs.from_env { matches } else { true };
-    let mut used = false;
+    let mut has_start = false;
+    let mut valid_exit: Option<i64> = None;
     if use_props {
         if let Some(p) = props {
             let start = p
@@ -811,27 +864,34 @@ fn journal_window(
             if let Some(s) = start {
                 args.push("--since".to_string());
                 args.push(format!("@{s}"));
-                used = true;
+                has_start = true;
             }
             if let Some(e) = exit {
                 if start.is_none_or(|s| e >= s) {
-                    args.push("--until".to_string());
-                    args.push(format!("@{}", e.saturating_add(1)));
-                    used = true;
+                    valid_exit = Some(e);
                 }
             }
         }
     }
-    if !used {
-        if let Some(n) = now {
-            let from = n.saturating_sub(3600).max(1);
-            args.push("--since".to_string());
-            args.push(format!("@{from}"));
-            return (
-                args,
-                Some("(실패한 실행 경계를 확인하지 못해 최근 1시간 저널만 읽습니다)".to_string()),
-            );
+    if has_start {
+        if let Some(e) = valid_exit {
+            args.push("--until".to_string());
+            args.push(format!("@{}", e.saturating_add(1)));
         }
+        return (args, None);
+    }
+    if let Some(anchor) = valid_exit.or(now) {
+        let from = anchor.saturating_sub(3600).max(1);
+        args.push("--since".to_string());
+        args.push(format!("@{from}"));
+        if let Some(e) = valid_exit {
+            args.push("--until".to_string());
+            args.push(format!("@{}", e.saturating_add(1)));
+        }
+        return (
+            args,
+            Some("(실패한 실행 경계를 확인하지 못해 최근 1시간 저널만 읽습니다)".to_string()),
+        );
     }
     (args, None)
 }
@@ -864,7 +924,9 @@ fn journal_tail(
     };
     let mut cmd = Command::new("journalctl");
     if let Some(inv) = invocation_id {
-        // 프로세스 출력(_SYSTEMD_INVOCATION_ID)과 systemd 자체 실패 줄(INVOCATION_ID)을 함께 고른다.
+        // 사용자 매니저 자체 실패 줄(USER_INVOCATION_ID — OOM·시간 초과·실행 실패),
+        // 시스템 매니저 줄(INVOCATION_ID), 프로세스 출력(_SYSTEMD_INVOCATION_ID),
+        // 코어덤프·oomd 대상 줄(OBJECT_SYSTEMD_INVOCATION_ID)을 함께 고른다.
         cmd.args([
             "--user",
             "-n",
@@ -873,9 +935,13 @@ fn journal_tail(
             "-o",
             "cat",
         ]);
+        cmd.arg(format!("USER_INVOCATION_ID={inv}"));
+        cmd.arg("+");
         cmd.arg(format!("INVOCATION_ID={inv}"));
         cmd.arg("+");
         cmd.arg(format!("_SYSTEMD_INVOCATION_ID={inv}"));
+        cmd.arg("+");
+        cmd.arg(format!("OBJECT_SYSTEMD_INVOCATION_ID={inv}"));
     } else {
         cmd.args([
             "--user",
@@ -898,7 +964,7 @@ fn journal_tail(
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel::<JournalStream>();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<Vec<u8>>>();
     thread::spawn(move || {
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let mut cur: Vec<u8> = Vec::new();
@@ -921,6 +987,7 @@ fn journal_tail(
                             }
                         }
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -928,25 +995,29 @@ fn journal_tail(
                 push_journal_line(&mut lines, &cur, overflow, JOURNAL_FETCH_LINES);
             }
         }
-        let mut err = String::new();
+        let _ = out_tx.send(lines);
+    });
+    // stdout 과 stderr 를 별도 스레드에서 동시에 비워, stderr 경고가 파이프 버퍼(64KiB)를 넘겨도 교착되지 않게 한다.
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut err_bytes: Vec<u8> = Vec::new();
         if let Some(mut e) = stderr {
             let mut buf = [0u8; 1024];
-            let mut total = 0usize;
             loop {
                 match e.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if total < JOURNAL_STDERR_CAP {
-                            let take = (JOURNAL_STDERR_CAP - total).min(n);
-                            err.push_str(&String::from_utf8_lossy(&buf[..take]));
-                            total += take;
+                        if err_bytes.len() < JOURNAL_STDERR_CAP {
+                            let take = (JOURNAL_STDERR_CAP - err_bytes.len()).min(n);
+                            err_bytes.extend_from_slice(&buf[..take]);
                         }
                     }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
         }
-        let _ = tx.send(JournalStream { lines, stderr: err });
+        let _ = err_tx.send(String::from_utf8_lossy(&err_bytes).into_owned());
     });
 
     let local_deadline = Instant::now() + timeout;
@@ -978,9 +1049,14 @@ fn journal_tail(
         let secs = ((timeout.as_millis() + 500) / 1000).max(1);
         return vec![format!("저널 조회 시간 초과 ({secs}초)")];
     }
-    let stream = rx
-        .recv_timeout(Duration::from_millis(300))
-        .unwrap_or_default();
+    let stream = JournalStream {
+        lines: out_rx
+            .recv_timeout(Duration::from_millis(300))
+            .unwrap_or_default(),
+        stderr: err_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default(),
+    };
     if let Some(st) = status {
         if !st.success() {
             let err = stderr_snippet(&stream.stderr, LINE_CHARS);
@@ -1083,17 +1159,18 @@ fn main() {
     let mut notes: Vec<String> = Vec::new();
     let gap = gap_secs(&mut notes);
     let budget = budget_secs(&mut notes);
-    let deadline = start + Duration::from_secs(budget);
-    // Discord 전송을 위해 예산의 절반(최대 45초)을 남긴다. 조회·잠금은 그 앞까지 쓴다.
-    let reserve_secs = (budget / 2).min(45);
-    let query_deadline = start + Duration::from_secs(budget.saturating_sub(reserve_secs));
+    let budget_dur = Duration::from_secs(budget);
+    let deadline = start + budget_dur;
+    // Discord 전송을 위해 예산의 절반(최대 45초)을 남긴다. budget=1 초여도 500ms 를 남긴다.
+    let reserve = (budget_dur / 2).min(Duration::from_secs(45));
+    let query_deadline = start + budget_dur.saturating_sub(reserve);
 
     let state_path = state_path();
     let mut degraded = false;
 
     let state_res = unit_state(&unit, query_deadline);
     let props = state_res.as_ref().ok().cloned();
-    let obs = observed_failure(props.as_ref());
+    let obs = observed_failure_for(&unit, props.as_ref());
     let not_found = props
         .as_ref()
         .and_then(|p| p.get("LoadState"))
@@ -1107,6 +1184,13 @@ fn main() {
 
     let mut lines: Vec<String> = vec![format!("유닛: {}", one_line(&unit, 120))];
     if not_found {
+        if obs.from_env {
+            lines.push(format!(
+                "실패 결과(OnFailure 전달): {} ({})",
+                one_line(&obs.result, 60),
+                one_line(&obs.exit_desc, 80)
+            ));
+        }
         lines.push(
             "유닛을 찾지 못했습니다 (LoadState=not-found — 이름이 틀렸거나 지워진 유닛일 수 있습니다)"
                 .to_string(),
@@ -1233,13 +1317,14 @@ fn main() {
         return;
     }
 
-    let now_opt = now_unix_secs_checked();
+    let mut now_opt = now_unix_secs_checked();
     if now_opt.is_none() {
         eprintln!(
             "klaw-unit-failure: 시계가 epoch 이전으로 읽혀 간격 판정과 기록을 할 수 없습니다"
         );
         degraded = true;
     }
+    let retention = state_retention_secs(gap);
 
     // 1단계: 로컬 상태 파일 확인만 잠금 안에서 마치고, Discord 네트워크 호출 전에 잠금을 푼다(#887).
     // 잠금을 쥔 채 HTTP 요청·재시도를 기다리면 동시에 실패한 다른 유닛들이 잠금 대기 중 예산을 소진한다.
@@ -1251,6 +1336,7 @@ fn main() {
     let mut recent = false;
     match lock_state_until(&state_path, check_lock_deadline) {
         Ok(lock_file) => {
+            now_opt = monotonic_wall_now(now_opt);
             let raw_state = match load_state(&state_path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1268,13 +1354,13 @@ fn main() {
                 }
             };
             let (state, state_warnings) = match now_opt {
-                Some(now) => sanitize_state(raw_state, now, gap),
+                Some(now) => sanitize_state(raw_state, now, retention),
                 None => (raw_state, Vec::new()),
             };
             for w in &state_warnings {
                 eprintln!("klaw-unit-failure: 경고: {w}");
             }
-            recent = now_opt.is_some() && gap > 0 && state.contains_key(&unit);
+            recent = now_opt.is_some_and(|now| is_unit_recent(&state, &unit, now, gap));
             if recent && now_opt.is_some() {
                 if let Err(e) = write_atomic(&state_path, &JVal::Obj(state).to_json()) {
                     eprintln!("klaw-unit-failure: 상태 파일을 저장하지 못했습니다: {e}");
@@ -1287,12 +1373,13 @@ fn main() {
             eprintln!("klaw-unit-failure: {e} — 잠금 없이 알림 전송만 계속합니다");
             degraded = true;
             lock_timed_out = true;
+            now_opt = monotonic_wall_now(now_opt);
             if let (Some(now), Ok(raw_state)) = (now_opt, load_state(&state_path)) {
-                let (state, state_warnings) = sanitize_state(raw_state, now, gap);
+                let (state, state_warnings) = sanitize_state(raw_state, now, retention);
                 for w in &state_warnings {
                     eprintln!("klaw-unit-failure: 경고: {w}");
                 }
-                recent = gap > 0 && state.contains_key(&unit);
+                recent = is_unit_recent(&state, &unit, now, gap);
             }
         }
     }
@@ -1309,58 +1396,63 @@ fn main() {
                 if attempts > 1 {
                     println!("(Discord 알림을 {attempts}번째 시도에 보냈습니다)");
                 }
-                match now_opt {
-                    Some(now) => {
-                        // 2단계: 전송이 끝난 뒤 짧게 다시 잠금을 잡고 최신 상태를 다시 읽어 병합·저장한다.
-                        // 잠금을 못 얻으면 잠금 보유자의 기록을 덮어쓰지 않고 오류로 남긴다(#887).
-                        let save_wait = if lock_timed_out {
-                            Duration::from_millis(200)
-                        } else {
-                            Duration::from_secs(5)
-                        };
-                        let save_deadline = (Instant::now() + save_wait).min(deadline);
-                        match lock_state_until(&state_path, save_deadline) {
-                            Ok(_save_lock) => {
-                                let latest_raw = match load_state(&state_path) {
-                                    Ok(m) => m,
-                                    Err(e) => {
-                                        if !state_corrupt_handled {
-                                            eprintln!(
-                                                "klaw-unit-failure: 상태 파일이 손상되었습니다: {e}"
-                                            );
-                                            degraded = true;
-                                            match backup_corrupt_state(&state_path) {
-                                                Ok(b) => eprintln!(
-                                                    "klaw-unit-failure: 손상 상태 파일을 {} 로 옮겼습니다",
-                                                    b.display()
-                                                ),
-                                                Err(be) => eprintln!("klaw-unit-failure: {be}"),
-                                            }
+                // 전송·재시도 동안 시간이 흐르므로 잠금 획득 뒤 최신 시각을 다시 읽는다.
+                // 전송 전의 낡은 시각으로 sanitize_state 를 부르면 그사이에 끝난 다른 유닛 기록을
+                // 미래 시각으로 오판해 지워 버린다.
+                let save_wait = if lock_timed_out {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_secs(5)
+                };
+                let save_deadline = (Instant::now() + save_wait).min(deadline);
+                match lock_state_until(&state_path, save_deadline) {
+                    Ok(_save_lock) => match monotonic_wall_now(now_opt) {
+                        Some(save_now) => {
+                            let latest_raw = match load_state(&state_path) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    if !state_corrupt_handled {
+                                        eprintln!(
+                                            "klaw-unit-failure: 상태 파일이 손상되었습니다: {e}"
+                                        );
+                                        degraded = true;
+                                        match backup_corrupt_state(&state_path) {
+                                            Ok(b) => eprintln!(
+                                                "klaw-unit-failure: 손상 상태 파일을 {} 로 옮겼습니다",
+                                                b.display()
+                                            ),
+                                            Err(be) => eprintln!("klaw-unit-failure: {be}"),
                                         }
-                                        BTreeMap::new()
                                     }
-                                };
-                                let (mut latest_state, _) = sanitize_state(latest_raw, now, gap);
-                                latest_state.insert(unit.clone(), JVal::Num(now as f64));
-                                if let Err(e) =
-                                    write_atomic(&state_path, &JVal::Obj(latest_state).to_json())
-                                {
-                                    eprintln!(
-                                        "klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}"
-                                    );
-                                    degraded = true;
+                                    BTreeMap::new()
                                 }
+                            };
+                            let (mut latest_state, save_warnings) =
+                                sanitize_state(latest_raw, save_now, retention);
+                            for w in &save_warnings {
+                                eprintln!("klaw-unit-failure: 경고: {w}");
                             }
-                            Err(e) => {
+                            latest_state.insert(unit.clone(), JVal::Num(save_now as f64));
+                            if let Err(e) =
+                                write_atomic(&state_path, &JVal::Obj(latest_state).to_json())
+                            {
                                 eprintln!(
                                     "klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}"
                                 );
                                 degraded = true;
                             }
                         }
-                    }
-                    None => {
-                        eprintln!("klaw-unit-failure: 시계가 유효하지 않아 알림 시각을 기록하지 못했습니다");
+                        None => {
+                            eprintln!(
+                                "klaw-unit-failure: 시계가 유효하지 않아 알림 시각을 기록하지 못했습니다"
+                            );
+                            degraded = true;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!(
+                            "klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}"
+                        );
                         degraded = true;
                     }
                 }
@@ -1398,6 +1490,7 @@ mod tests {
         "MONITOR_EXIT_CODE",
         "MONITOR_EXIT_STATUS",
         "MONITOR_INVOCATION_ID",
+        "MONITOR_UNIT",
         "SERVICE_RESULT",
         "EXIT_CODE",
         "EXIT_STATUS",

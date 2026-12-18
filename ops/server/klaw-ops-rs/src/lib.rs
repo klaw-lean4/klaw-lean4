@@ -662,7 +662,7 @@ pub fn page_size() -> u64 {
 }
 
 /// 보이지 않는 방향·제로폭 문자인가 (#733).
-fn is_invisible_char(c: char) -> bool {
+pub fn is_invisible_char(c: char) -> bool {
     matches!(c,
         '\u{00ad}' | '\u{061c}'
         | '\u{200b}'..='\u{200f}'
@@ -1141,8 +1141,6 @@ struct CurlHeaders {
 
 impl CurlHeaders {
     fn new() -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::PermissionsExt;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1153,10 +1151,15 @@ impl CurlHeaders {
                 "klaw-curl-{}-{seq}-{nanos}",
                 std::process::id()
             ));
-            match fs::create_dir(&dir) {
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&dir);
+            match created {
                 Ok(()) => {
-                    #[cfg(unix)]
-                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
                     let file = dir.join("headers");
                     return Some(Self { dir, file });
                 }
@@ -1275,13 +1278,30 @@ pub struct DiscordClient {
 impl DiscordClient {
     pub fn from_cfg(cfg: &BTreeMap<String, String>) -> Option<Self> {
         let mut token = non_empty_trimmed(env::var("DISCORD_BOT_TOKEN").ok())
-            .or_else(|| non_empty_trimmed(cfg.get("DISCORD_BOT_TOKEN").cloned()))
+            .or_else(|| {
+                non_empty_trimmed(
+                    cfg.get("DISCORD_BOT_TOKEN")
+                        .or_else(|| cfg.get("BOT_TOKEN"))
+                        .cloned(),
+                )
+            })
             .unwrap_or_default();
         let mut guild = non_empty_trimmed(env::var("DISCORD_GUILD_ID").ok())
-            .or_else(|| non_empty_trimmed(cfg.get("DISCORD_GUILD_ID").cloned()))
+            .or_else(|| {
+                non_empty_trimmed(
+                    cfg.get("DISCORD_GUILD_ID")
+                        .or_else(|| cfg.get("GUILD"))
+                        .cloned(),
+                )
+            })
             .unwrap_or_default();
-        let mut channel = non_empty_trimmed(env::var("CHANNEL").ok())
-            .or_else(|| non_empty_trimmed(cfg.get("CHANNEL").cloned()));
+        let mut channel = non_empty_trimmed(env::var("CHANNEL").ok()).or_else(|| {
+            non_empty_trimmed(
+                cfg.get("CHANNEL")
+                    .or_else(|| cfg.get("DISCORD_CHANNEL"))
+                    .cloned(),
+            )
+        });
         if token.is_empty() || guild.is_empty() || channel.is_none() {
             for p in [
                 home_dir().join(".config/klaw/discord.env"),
@@ -1538,13 +1558,29 @@ impl DiscordClient {
                 None,
             ));
         };
-        let chans = self.call_detailed(
+        let chans = match self.call_detailed(
             "GET",
             &format!("/guilds/{guild}/channels"),
             None,
             timeout,
-        )?;
+        ) {
+            Ok(v) => v,
+            // 명시적 숫자 채널 ID 가 주어졌고 길드 채널 목록 조회가 권한·경로 등 비일시 오류로 실패하면
+            // 숫자 채널 ID 로 직접 전송을 시도할 수 있게 폴백한다(429·5xx 일시 오류는 상위 재시도로 넘긴다).
+            Err(e) if pure_digits && !e.retryable => return Ok(chan_name.to_string()),
+            Err(e) => return Err(e),
+        };
         if let Some(arr) = chans.as_arr() {
+            // 숫자 입력이 길드 내 텍스트(0)·공지(5) 채널의 실제 ID 와 정확히 일치하면 동명 채널보다 우선한다.
+            if pure_digits {
+                for c in arr {
+                    let ty = c.get("type").and_then(JVal::as_i64);
+                    let is_text = ty == Some(0) || ty == Some(5);
+                    if is_text && c.get("id").and_then(JVal::as_str) == Some(chan_name) {
+                        return Ok(chan_name.to_string());
+                    }
+                }
+            }
             // 글자 채널(0)과 공지 채널(5)을 모두 찾는다. 동명 채널이 여럿이면 조용히 고르지 않는다.
             let mut matches: Vec<String> = Vec::new();
             for c in arr {
