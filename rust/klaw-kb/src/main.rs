@@ -308,22 +308,35 @@ where
     Ok(written)
 }
 
+fn resolve_oc_value(
+    cli: Option<&str>,
+    klaw_oc: Option<&str>,
+    law_oc: Option<&str>,
+) -> Option<String> {
+    // klaw-fetch 와 같은 계약(#903): 앞뒤 공백을 다듬고, 빈 값·공백뿐인 값은 다음 출처로 넘어간다.
+    for v in [cli, klaw_oc, law_oc] {
+        if let Some(t) = v.map(str::trim).filter(|t| !t.is_empty()) {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
 fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Result<(), String> {
     let cache_dir = opts
         .get("cache")
         .ok_or_else(|| "--cache <DIR>가 필요합니다.".to_string())?;
-    let oc = opts
-        .get("oc")
-        .cloned()
-        .or_else(|| std::env::var("KLAW_OC").ok())
-        .or_else(|| std::env::var("LAW_OC").ok())
-        .unwrap_or_default();
-    if oc.trim().is_empty() {
-        return Err(
-            "인증키(OC)가 없습니다. --oc 인자 또는 KLAW_OC/LAW_OC 환경변수를 설정하세요."
-                .to_string(),
-        );
-    }
+    let klaw_oc = std::env::var("KLAW_OC").ok();
+    let law_oc = std::env::var("LAW_OC").ok();
+    let oc = resolve_oc_value(
+        opts.get("oc").map(String::as_str),
+        klaw_oc.as_deref(),
+        law_oc.as_deref(),
+    )
+    .ok_or_else(|| {
+        "인증키(OC)가 없습니다. --oc 인자 또는 KLAW_OC/LAW_OC 환경변수를 설정하세요."
+            .to_string()
+    })?;
     let base_url = opts
         .get("base-url")
         .map(String::as_str)
@@ -676,6 +689,31 @@ mod tests {
         assert_eq!(written, 0);
         assert_eq!(calls, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_903_resolve_oc_trims_and_skips_blank_sources() {
+        // 빈 KLAW_OC 가 LAW_OC 를 가리지 않는다.
+        assert_eq!(
+            resolve_oc_value(None, Some(""), Some(" law123 ")),
+            Some("law123".to_string())
+        );
+        assert_eq!(
+            resolve_oc_value(None, Some("   "), Some("law123")),
+            Some("law123".to_string())
+        );
+        // 앞뒤 공백을 다듬는다.
+        assert_eq!(
+            resolve_oc_value(Some("  k  "), None, None),
+            Some("k".to_string())
+        );
+        // 빈 --oc 는 다음 출처로 넘어간다(klaw-fetch 와 같음).
+        assert_eq!(
+            resolve_oc_value(Some(" "), Some("klaw"), Some("law")),
+            Some("klaw".to_string())
+        );
+        assert_eq!(resolve_oc_value(None, None, None), None);
+        assert_eq!(resolve_oc_value(None, Some(""), Some("  ")), None);
     }
 
     /// 항목이 있는 같은 페이지 반복은 여전히 오류다.

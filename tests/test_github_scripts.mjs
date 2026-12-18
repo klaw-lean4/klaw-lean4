@@ -557,13 +557,20 @@ test('release.yml: 실제 게시 상태 확인 단계가 부분 완료를 감지
   }
 });
 
-test('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, 사례·영문 표·링크 검증 (#783)', () => {
+test('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, 사례·영문 표·링크 검증 (#783)', (t) => {
   const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/pages.yml'), 'utf8');
   // bash set -e 는 `! cmd` 실패를 무시하므로 워크플로 안에 단독 `! grep` 이 없어야 한다.
   assert.doesNotMatch(wf, /^\s*!\s+grep\b/m);
 
   const stepMatch = wf.match(/- name: 빌드 결과 확인\n\s+run: \|\n([\s\S]*?)(?=\n      - name: )/);
   assert.ok(stepMatch, 'pages.yml 에 빌드 결과 확인 단계가 있어야 함');
+  if (!fs.existsSync(path.join(ROOT, 'site'))) {
+    if (fs.existsSync(path.join(ROOT, '.git'))) {
+      assert.fail('저장소 체크아웃(.git 있음)에 site/ 디렉터리가 없음');
+    }
+    t.skip('site/ 없음: 배포 이미지 컨텍스트(.dockerignore)로 보고 pages.yml 사이트 원본 대조를 건너뜀');
+    return;
+  }
   const lines = stepMatch[1].split('\n');
   const indent = lines.find((l) => l.trim().length > 0).match(/^(\s*)/)[1].length;
   const checkScript = lines.map((l) => l.slice(indent)).join('\n');
@@ -697,6 +704,44 @@ test('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, �
       '<a href="https://github.com/klaw-lean4/klaw-lean4/blob/main/docs/NO_SUCH_DOC.md">x</a>',
     );
     assert.throws(runCheck);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('pages.yml: .git·site/ 없는 배포 이미지 컨텍스트에서는 ENOENT 없이 건너뛰고 체크아웃 누락은 실패 (#786)', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'klaw-docker-ctx-'));
+  try {
+    for (const rel of [
+      'tests/test_github_scripts.mjs',
+      '.github/scripts/close_fixed_issues.js',
+      '.github/scripts/discussions_bridge.js',
+      '.github/workflows/corpus-build.yml',
+      '.github/workflows/release.yml',
+      '.github/workflows/pages.yml',
+    ]) {
+      const dst = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, rel), dst);
+    }
+    const childEnv = { ...process.env };
+    delete childEnv.NODE_TEST_CONTEXT;
+    // 1) .git 도 없고 site/ 도 없는 배포 이미지 컨텍스트: ENOENT 없이 통과(skip 1건)해야 함
+    const skipOut = execFileSync(
+      process.execPath,
+      ['--test', '--test-reporter=tap', '--test-name-pattern=부정 검사', path.join(tmp, 'tests/test_github_scripts.mjs')],
+      { cwd: tmp, env: childEnv, encoding: 'utf8', stdio: 'pipe' },
+    );
+    assert.match(skipOut, /# skipped 1\b/);
+    // 2) .git 이 있는데 site/ 가 빠진 체크아웃: 침묵 건너뜀이 아니라 실패해야 함
+    fs.writeFileSync(path.join(tmp, '.git'), 'gitdir: /tmp/fake\n');
+    assert.throws(() =>
+      execFileSync(
+        process.execPath,
+        ['--test', '--test-reporter=tap', '--test-name-pattern=부정 검사', path.join(tmp, 'tests/test_github_scripts.mjs')],
+        { cwd: tmp, env: childEnv, stdio: 'pipe' },
+      ),
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

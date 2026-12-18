@@ -17,9 +17,9 @@
 //! - 전송이 429·5xx·네트워크 오류로 실패하면 `Retry-After` 를 지켜 프로세스 안에서 다시 보낸다.
 
 use klaw_ops::{
-    home_dir, is_invisible_char, notify_discord_until, now_unix_secs_checked, one_line, parse_json,
-    read_env_file_bounded, read_file_bounded, run_cmd_capped, try_flock_exclusive, write_atomic,
-    JVal, NotifyResult, RED,
+    env_contract, home_dir, is_invisible_char, notify_discord_until, now_unix_secs_checked,
+    one_line, parse_json, read_env_file_bounded, read_file_bounded, run_cmd_capped,
+    try_flock_exclusive, write_atomic, JVal, NotifyResult, RED,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -159,11 +159,7 @@ fn budget_secs(notes: &mut Vec<String>) -> u64 {
 }
 
 fn cmd_timeout_cap() -> Duration {
-    let secs = env::var("KLAW_CMD_TIMEOUT_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(120);
+    let secs = env_contract::env_u64_positive("KLAW_CMD_TIMEOUT_SEC", 120);
     Duration::from_secs(secs)
 }
 

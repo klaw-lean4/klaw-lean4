@@ -273,8 +273,8 @@ case "$base_url" in
 esac
 
 # 인증키 출처는 하나로 확정한다. 자식에게는 고른 출처 하나만 보인다.
-# 앞뒤 공백은 다듬고, 내부 공백은 거부한다. 공백뿐인 환경변수는 다른
-# 출처로 조용히 넘어가지 않고 오류로 드러낸다(빈 값은 미설정으로 본다).
+# 앞뒤 공백은 다듬고, 내부 공백은 거부한다. 빈 값·공백뿐인 환경변수는 미설정으로 보고
+# 다음 출처(KLAW_OC → LAW_OC)로 넘어간다 — klaw-fetch·klaw-kb 와 같은 계약(#903).
 trim_ws() {
   local v="$1"
   v="${v#"${v%%[![:space:]]*}"}"
@@ -330,11 +330,11 @@ elif [ "$oc_seen" = "true" ]; then
   # 인자 대신 환경변수로 넘겨 ps 에 키가 노출되지 않게 한다.
   export KLAW_OC="$oc_trimmed"
   unset LAW_OC
-elif [ -n "${KLAW_OC:-}" ]; then
+elif [ -n "$(trim_ws "${KLAW_OC:-}")" ]; then
   validate_oc_value "KLAW_OC" "$KLAW_OC"
   export KLAW_OC="$oc_trimmed"
   unset LAW_OC
-elif [ -n "${LAW_OC:-}" ]; then
+elif [ -n "$(trim_ws "${LAW_OC:-}")" ]; then
   validate_oc_value "LAW_OC" "$LAW_OC"
   export KLAW_OC="$oc_trimmed"
   unset LAW_OC

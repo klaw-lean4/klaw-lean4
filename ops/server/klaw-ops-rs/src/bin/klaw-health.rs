@@ -5,8 +5,8 @@
 //! Remote Control 실행 실패를 기록하며, 미리보기(`--dry-run`) 종료 코드에 발견한 이상을 싣는다 (#733).
 
 use klaw_ops::{
-    discord_configured, home_dir, notify_discord, one_line, parse_json, read_env_file_bounded,
-    read_file_bounded, run_cmd, write_atomic, JVal, GREEN, YELLOW,
+    discord_configured, env_contract, home_dir, notify_discord, one_line, parse_json,
+    read_env_file_bounded, read_file_bounded, run_cmd, write_atomic, JVal, GREEN, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -206,11 +206,7 @@ fn is_starting_state(state: &str) -> bool {
 /// 시작 중 유예 시간(초). `KLAW_HEALTH_STARTING_GRACE_SEC` 는 시험·디버깅용이며,
 /// 값이 없거나 숫자가 아니면 기본 5분을 쓴다.
 fn starting_grace_secs() -> f64 {
-    env::var("KLAW_HEALTH_STARTING_GRACE_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(DEFAULT_STARTING_GRACE_SECS)
+    env_contract::env_f64_nonneg("KLAW_HEALTH_STARTING_GRACE_SEC", DEFAULT_STARTING_GRACE_SECS)
 }
 
 /// 내려갔거나 멈춘 유닛을 다시 띄우고, 결과를 고침/실패로 나눈다.

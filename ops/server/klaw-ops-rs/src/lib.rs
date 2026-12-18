@@ -2,6 +2,7 @@
 //! env 설정 읽기, 최소 JSON 파서/직렬화, 시그널/flock 래퍼, Discord 알림(curl) 지원.
 
 pub mod actions;
+pub mod env_contract;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -219,11 +220,7 @@ pub fn read_env_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<O
 const CMD_TIMEOUT_DEFAULT_SECS: u64 = 120;
 
 fn cmd_timeout() -> Duration {
-    let secs = env::var("KLAW_CMD_TIMEOUT_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(CMD_TIMEOUT_DEFAULT_SECS);
+    let secs = env_contract::env_u64_positive("KLAW_CMD_TIMEOUT_SEC", CMD_TIMEOUT_DEFAULT_SECS);
     Duration::from_secs(secs)
 }
 
@@ -1107,11 +1104,8 @@ impl std::fmt::Display for DiscordError {
 }
 
 fn discord_timeout() -> Duration {
-    let timeout_ms: u64 = env::var("KLAW_DISCORD_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DISCORD_DEFAULT_TIMEOUT_MS);
+    let timeout_ms: u64 =
+        env_contract::env_u64_positive("KLAW_DISCORD_TIMEOUT_MS", DISCORD_DEFAULT_TIMEOUT_MS);
     Duration::from_millis(timeout_ms)
 }
 
