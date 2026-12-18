@@ -310,12 +310,41 @@ fn shard_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn target_laws_from_summary(summary: &Map<String, Value>, summary_path: &Path) -> Result<u64, String> {
     let raw = val_u64(summary, "laws", summary_path)?;
-    if let Some(ctx) = summary.get("context_laws").and_then(Value::as_u64) {
-        return Ok(raw.saturating_sub(ctx));
+    match summary.get("context_laws") {
+        Some(Value::Null) | None => {}
+        Some(v) => {
+            let ctx = v.as_u64().ok_or_else(|| {
+                format!(
+                    "{}: 'context_laws' 가 0 이상의 정수가 아님: {v}",
+                    file_label(summary_path)
+                )
+            })?;
+            if ctx > raw {
+                return Err(format!(
+                    "{}: context_laws({ctx})가 laws({raw})보다 큼",
+                    file_label(summary_path)
+                ));
+            }
+            return Ok(raw - ctx);
+        }
     }
-    if let Some(la) = summary.get("law_articles").and_then(Value::as_object) {
-        if !la.is_empty() && (la.len() as u64) < raw {
-            return Ok(la.len() as u64);
+    match summary.get("law_articles") {
+        Some(Value::Null) | None => {}
+        Some(v) => {
+            let la = v.as_object().ok_or_else(|| {
+                format!(
+                    "{}: 'law_articles' 가 JSON 객체가 아님",
+                    file_label(summary_path)
+                )
+            })?;
+            let la_len = la.len() as u64;
+            if la_len > raw {
+                return Err(format!(
+                    "{}: law_articles 개수({la_len})가 laws({raw})보다 큼",
+                    file_label(summary_path)
+                ));
+            }
+            return Ok(la_len);
         }
     }
     Ok(raw)
@@ -2200,11 +2229,20 @@ fn check_corpus_consistency(
             parse_comma_u64(&cap[3])?,
         ))
     });
+    if kpi.is_some() && kpi_laws.is_none() {
+        errs.push(format!(
+            "{name}: AUTO_KPI 에서 규범 분석 법령 수(합계·세부)를 읽지 못함"
+        ));
+    }
     if let Some((tot, law_k, ord_k)) = kpi_laws {
-        if law_k + ord_k != tot {
-            errs.push(format!(
+        match law_k.checked_add(ord_k) {
+            Some(sum) if sum != tot => errs.push(format!(
                 "{name}: KPI 법령 합계 불일치 ({law_k} + {ord_k} != {tot})"
-            ));
+            )),
+            None => errs.push(format!(
+                "{name}: KPI 법령 합계가 u64 범위를 초과함 ({law_k} + {ord_k})"
+            )),
+            _ => {}
         }
     }
     let kpi_audited = kpi.and_then(|k| {
@@ -2216,6 +2254,14 @@ fn check_corpus_consistency(
         let cap = Regex::new(pat).ok()?.captures(k)?;
         parse_comma_u64(&cap[1])
     });
+    if kpi.is_some() && kpi_audited.is_none() {
+        errs.push(format!(
+            "{name}: AUTO_KPI 에서 Lean 공리 감사 선언 수를 읽지 못함"
+        ));
+    }
+    let kpi_has_source_line = kpi
+        .map(|k| k.contains("전체 원문") || k.contains("Source Audit"))
+        .unwrap_or(false);
     let kpi_source_totals = kpi.and_then(|k| {
         let pat = if is_ko {
             r"전체 원문 \d+개 유형 \*\*([\d,]+)건\*\*, 총 \*\*([\d,]+)자"
@@ -2225,6 +2271,11 @@ fn check_corpus_consistency(
         let cap = Regex::new(pat).ok()?.captures(k)?;
         Some((parse_comma_u64(&cap[1])?, parse_comma_u64(&cap[2])?))
     });
+    if kpi_has_source_line && kpi_source_totals.is_none() {
+        errs.push(format!(
+            "{name}: AUTO_KPI 에서 전체 원문 분류 합계(카탈로그·문자 수)를 읽지 못함"
+        ));
+    }
     let badge_audited = Regex::new(r"Axioms_Audited(?:_law%2Badmrul)?-([\d%2C,]+)-blueviolet\.svg")
         .ok()
         .and_then(|rx| rx.captures(txt))
@@ -2233,14 +2284,18 @@ fn check_corpus_consistency(
     let Some(corp) = corpus else {
         return;
     };
+    if badge_audited.is_none() {
+        errs.push(format!("{name}: 상단 Axioms_Audited 배지 수치를 읽지 못함"));
+    }
     let mut law_row: Option<(u64, u64)> = None;
     let mut ord_row: Option<(u64, u64)> = None;
     let mut law_cat: Option<(u64, u64)> = None;
     let mut admrul_cat: Option<(u64, u64)> = None;
     let mut ordin_cat: Option<(u64, u64, String)> = None;
-    let mut cat_sum = 0u64;
-    let mut chars_sum = 0u64;
+    let mut cat_sum: Option<u64> = Some(0);
+    let mut chars_sum: Option<u64> = Some(0);
     let mut audit_rows = 0usize;
+    let mut saw_7_header = false;
 
     for line in corp.lines() {
         let Some(cells) = split_md_cells(line) else {
@@ -2250,20 +2305,27 @@ fn check_corpus_consistency(
             if cells[0] == "코퍼스" || cells[0] == "Corpus" {
                 continue;
             }
-            let Some(laws) = parse_comma_u64(cells[1]) else {
-                continue;
-            };
-            let Some(audited) = parse_comma_u64(cells[12]) else {
+            let (Some(laws), Some(audited)) = (parse_comma_u64(cells[1]), parse_comma_u64(cells[12])) else {
+                errs.push(format!(
+                    "{name}: 코퍼스 표 '{}' 행의 법령 수 또는 공리 감사 수 형식이 올바르지 않음",
+                    cells[0]
+                ));
                 continue;
             };
             for (label, cell) in [("유효 인용", cells[2]), ("원문 왕복", cells[3]), ("IR 파싱", cells[4])] {
-                if let Some((num, den)) = parse_ratio_pair(cell) {
-                    if num > den {
-                        errs.push(format!(
-                            "{name}: {} 행의 {label} 분자({num})가 분모({den})보다 큼",
-                            cells[0]
-                        ));
+                match parse_ratio_pair(cell) {
+                    Some((num, den)) => {
+                        if num > den {
+                            errs.push(format!(
+                                "{name}: {} 행의 {label} 분자({num})가 분모({den})보다 큼",
+                                cells[0]
+                            ));
+                        }
                     }
+                    None => errs.push(format!(
+                        "{name}: 코퍼스 표 '{}' 행의 {label} 비율 형식이 올바르지 않음",
+                        cells[0]
+                    )),
                 }
             }
             if cells[0] == "법령·행정규칙" || cells[0] == "Statutes &amp; Admin. Rules" {
@@ -2273,18 +2335,19 @@ fn check_corpus_consistency(
             }
         } else if cells.len() == 7 {
             if cells[0] == "원문 유형" || cells[0] == "Source Category" {
+                saw_7_header = true;
                 continue;
             }
-            let Some(cat) = parse_comma_u64(cells[1]) else {
-                continue;
-            };
-            let Some((body_ok, body_tot)) = parse_ratio_pair(cells[2]) else {
-                continue;
-            };
-            let Some((list_ok, list_tot)) = parse_ratio_pair(cells[3]) else {
-                continue;
-            };
-            let Some(chars) = parse_comma_u64(cells[5]) else {
+            let (Some(cat), Some((body_ok, body_tot)), Some((list_ok, list_tot)), Some(chars)) = (
+                parse_comma_u64(cells[1]),
+                parse_ratio_pair(cells[2]),
+                parse_ratio_pair(cells[3]),
+                parse_comma_u64(cells[5]),
+            ) else {
+                errs.push(format!(
+                    "{name}: 원문 분류 표 '{}' 행의 수치 형식이 올바르지 않음",
+                    cells[0]
+                ));
                 continue;
             };
             if body_ok > body_tot || list_ok > list_tot {
@@ -2299,8 +2362,8 @@ fn check_corpus_consistency(
                     cells[0]
                 ));
             }
-            cat_sum += cat;
-            chars_sum += chars;
+            cat_sum = cat_sum.and_then(|acc| acc.checked_add(cat));
+            chars_sum = chars_sum.and_then(|acc| acc.checked_add(chars));
             audit_rows += 1;
             match cells[0] {
                 "법령" | "Statutes (Acts &amp; Decrees)" => law_cat = Some((cat, body_ok)),
@@ -2313,20 +2376,44 @@ fn check_corpus_consistency(
         }
     }
 
+    if law_row.is_none() || ord_row.is_none() {
+        errs.push(format!(
+            "{name}: AUTO_CORPUS_REPORT 에 법령·행정규칙 또는 자치법규 집계 행이 없음"
+        ));
+    }
+    if (saw_7_header || audit_rows > 0 || kpi_has_source_line)
+        && (law_cat.is_none() || admrul_cat.is_none() || ordin_cat.is_none())
+    {
+        errs.push(format!(
+            "{name}: 원문 분류 표에 필수 행(법령·행정규칙·자치법규)이 빠짐"
+        ));
+    }
+
     if let (Some((tot, law_k, ord_k)), Some((law_c, _)), Some((ord_c, _))) =
         (kpi_laws, law_row, ord_row)
     {
-        if law_c != law_k || ord_c != ord_k || law_c + ord_c != tot {
-            errs.push(format!(
-                "{name}: KPI 법령 수({law_k}+{ord_k}={tot})와 코퍼스 표({law_c}+{ord_c})가 다름"
-            ));
+        match law_c.checked_add(ord_c) {
+            Some(sum) => {
+                if law_c != law_k || ord_c != ord_k || sum != tot {
+                    errs.push(format!(
+                        "{name}: KPI 법령 수({law_k}+{ord_k}={tot})와 코퍼스 표({law_c}+{ord_c})가 다름"
+                    ));
+                }
+            }
+            None => errs.push(format!(
+                "{name}: 코퍼스 표 법령 합계가 u64 범위를 초과함 ({law_c}+{ord_c})"
+            )),
         }
     }
     if let (Some(kpi_a), Some((_, law_a)), Some((_, ord_a))) = (kpi_audited, law_row, ord_row) {
-        if law_a + ord_a != kpi_a {
-            errs.push(format!(
+        match law_a.checked_add(ord_a) {
+            Some(sum) if sum != kpi_a => errs.push(format!(
                 "{name}: KPI 공리 감사 합계({kpi_a})와 코퍼스 표 합계({law_a}+{ord_a})가 다름"
-            ));
+            )),
+            None => errs.push(format!(
+                "{name}: 코퍼스 표 공리 감사 합계가 u64 범위를 초과함 ({law_a}+{ord_a})"
+            )),
+            _ => {}
         }
     }
     if let (Some(badge_a), Some((_, law_a))) = (badge_audited, law_row) {
@@ -2337,12 +2424,17 @@ fn check_corpus_consistency(
         }
     }
     if let (Some((law_c, _)), Some((lc, lb)), Some((ac, ab))) = (law_row, law_cat, admrul_cat) {
-        if law_c > lb + ab || law_c > lc + ac {
-            errs.push(format!(
-                "{name}: 법령·행정규칙 분석 건수({law_c})가 정상 본문 XML({}) 또는 카탈로그({}) 합계를 넘음",
-                lb + ab,
-                lc + ac
-            ));
+        match (lb.checked_add(ab), lc.checked_add(ac)) {
+            (Some(body_sum), Some(cat_bound)) => {
+                if law_c > body_sum || law_c > cat_bound {
+                    errs.push(format!(
+                        "{name}: 법령·행정규칙 분석 건수({law_c})가 정상 본문 XML({body_sum}) 또는 카탈로그({cat_bound}) 합계를 넘음"
+                    ));
+                }
+            }
+            _ => errs.push(format!(
+                "{name}: 법령·행정규칙 원문 분류 합계가 u64 범위를 초과함"
+            )),
         }
     }
     if let (Some((ord_c, _)), Some((oc, ob, scope))) = (ord_row, ordin_cat) {
@@ -2359,17 +2451,24 @@ fn check_corpus_consistency(
         }
     }
     if audit_rows > 0 {
-        if let Some((kpi_cats, kpi_chars)) = kpi_source_totals {
-            if cat_sum != kpi_cats {
-                errs.push(format!(
-                    "{name}: KPI 카탈로그 합계({kpi_cats})와 원문 분류 표 합계({cat_sum})가 다름"
-                ));
+        match (cat_sum, chars_sum) {
+            (Some(cs), Some(chs)) => {
+                if let Some((kpi_cats, kpi_chars)) = kpi_source_totals {
+                    if cs != kpi_cats {
+                        errs.push(format!(
+                            "{name}: KPI 카탈로그 합계({kpi_cats})와 원문 분류 표 합계({cs})가 다름"
+                        ));
+                    }
+                    if chs != kpi_chars {
+                        errs.push(format!(
+                            "{name}: KPI XML 문자 합계({kpi_chars})와 원문 분류 표 합계({chs})가 다름"
+                        ));
+                    }
+                }
             }
-            if chars_sum != kpi_chars {
-                errs.push(format!(
-                    "{name}: KPI XML 문자 합계({kpi_chars})와 원문 분류 표 합계({chars_sum})가 다름"
-                ));
-            }
+            _ => errs.push(format!(
+                "{name}: 원문 분류 표 카탈로그 또는 문자 합계가 u64 범위를 초과함"
+            )),
         }
     }
 }
@@ -3891,6 +3990,96 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_and_target_laws_reject_silent_parse_skips_overflow_and_invalid_context() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = fs::read_to_string(repo.join("README.md")).unwrap();
+
+        // 1) 코퍼스 행 삭제 또는 수치 손상 시 침묵 통과하지 않고 오류를 내야 한다.
+        let missing_row = ko.replace("| 자치법규 | 162,348 |", "| 기타코퍼스 | 깨진값 |");
+        let mut errs = Vec::new();
+        let kpi = marker_region(
+            &missing_row,
+            "README.md",
+            "AUTO_KPI",
+            "<!-- AUTO_KPI_START -->",
+            "<!-- AUTO_KPI_END -->",
+            &mut errs,
+        );
+        let corp = marker_region(
+            &missing_row,
+            "README.md",
+            "AUTO_CORPUS_REPORT",
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            "<!-- AUTO_CORPUS_REPORT_END -->",
+            &mut errs,
+        );
+        check_corpus_consistency("README.md", &missing_row, kpi.as_deref(), corp.as_deref(), &mut errs);
+        assert!(
+            errs.iter().any(|e| e.contains("형식이 올바르지 않음")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("집계 행이 없음")),
+            "{errs:?}"
+        );
+
+        // 2) u64::MAX 근처 덧셈 오버플로 시 패닉이나 랩어라운드 통과 없이 명시 오류를 내야 한다.
+        let overflow_kpi = ko
+            .replace("법령·행정규칙 29,512 + 자치법규 162,348", "법령·행정규칙 18,446,744,073,709,551,615 + 자치법규 10");
+        let mut ov_errs = Vec::new();
+        let ov_k = marker_region(
+            &overflow_kpi,
+            "README.md",
+            "AUTO_KPI",
+            "<!-- AUTO_KPI_START -->",
+            "<!-- AUTO_KPI_END -->",
+            &mut ov_errs,
+        );
+        let ov_c = marker_region(
+            &overflow_kpi,
+            "README.md",
+            "AUTO_CORPUS_REPORT",
+            "<!-- AUTO_CORPUS_REPORT_START -->",
+            "<!-- AUTO_CORPUS_REPORT_END -->",
+            &mut ov_errs,
+        );
+        check_corpus_consistency("README.md", &overflow_kpi, ov_k.as_deref(), ov_c.as_deref(), &mut ov_errs);
+        assert!(
+            ov_errs.iter().any(|e| e.contains("u64 범위를 초과함")),
+            "{ov_errs:?}"
+        );
+
+        // 3) context_laws > laws, 잘못된 타입의 context_laws / law_articles 는 침묵 변환 대신 오류여야 한다.
+        let dir = temp_dir("ctx-bounds-785");
+        let ord = dir.join("ordin");
+        fs::create_dir_all(&ord).unwrap();
+        fs::write(ord.join("coverage.json"), r#"{"units":10,"parsed":9}"#).unwrap();
+
+        fs::write(
+            ord.join("summary.json"),
+            r#"{"laws":10,"context_laws":20,"refs":1,"refs_ok":1,"roundtrip_checked":1,"roundtrip_ok":1,"faults":{}}"#,
+        )
+        .unwrap();
+        assert!(load_corpus_metrics(&dir, "ordin").unwrap_err().contains("context_laws(20)가 laws(10)보다 큼"));
+
+        fs::write(
+            ord.join("summary.json"),
+            r#"{"laws":10,"context_laws":"bad","refs":1,"refs_ok":1,"roundtrip_checked":1,"roundtrip_ok":1,"faults":{}}"#,
+        )
+        .unwrap();
+        assert!(load_corpus_metrics(&dir, "ordin").unwrap_err().contains("'context_laws' 가 0 이상의 정수가 아님"));
+
+        fs::write(
+            ord.join("summary.json"),
+            r#"{"laws":1,"law_articles":{"A":1,"B":2},"refs":1,"refs_ok":1,"roundtrip_checked":1,"roundtrip_ok":1,"faults":{}}"#,
+        )
+        .unwrap();
+        assert!(load_corpus_metrics(&dir, "ordin").unwrap_err().contains("law_articles 개수(2)가 laws(1)보다 큼"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
