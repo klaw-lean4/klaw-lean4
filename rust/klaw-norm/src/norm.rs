@@ -881,12 +881,19 @@ fn exception_of(general: &Norm, spec: &Norm) -> bool {
         // 같은 조: 예외는 본칙 바로 다음 항
         return general.para_num > 0 && spec.para_num == general.para_num + 1;
     }
-    // 인접 조: 제N조 -> 제N+1조 (코드 +1000) 또는 제N조의M -> 제N조의M+1 (코드 +1)
-    spec.art == general.art + 1000 || spec.art == general.art + 1
+    // 인접 조: 제N조 -> 제N+1조 (코드 +1000) 또는 제N조의M -> 제N조의M+1 (코드 +1).
+    // 가지번호 있는 조(제N조의M)에 +1000 을 적용하면 제N+1조의M 이 되어 인접 조가 아니다.
+    if general.art % 1000 == 0 {
+        spec.art == general.art + 1000
+    } else {
+        spec.art == general.art + 1 && spec.art % 1000 != 0
+    }
 }
 
 /// 그룹 안 규범들 사이의 예외 관계 그래프를 만든다 (#933).
 /// 간선은 (예외 규범 인덱스, 본칙 규범 인덱스) 쌍으로 기록한다.
+/// 해소 판정은 쌍마다 exception_of 를 직접 부르므로 이 함수는 시험에서만 쓴다.
+#[cfg(test)]
 fn exception_graph(ns: &[Norm]) -> HashSet<(usize, usize)> {
     let mut edges = HashSet::new();
     for (si, spec) in ns.iter().enumerate() {
@@ -917,16 +924,6 @@ fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
                 kind: ResolvedKind::Proviso { spec_is_a: true },
             });
         }
-    }
-    // 예외 관계 그래프 (#933): 인접 항·인접 조 조건부 반대 양상은 본칙의 예외로 해소한다.
-    // 양방향 모두 간선이면 임의로 한쪽을 예외로 고르지 않는다.
-    let a_exc = exception_of(b, a);
-    let b_exc = exception_of(a, b);
-    if a_exc ^ b_exc {
-        return Some(Resolved {
-            why: EXCEPTION_WHY.into(),
-            kind: ResolvedKind::Exception { spec_is_a: a_exc },
-        });
     }
     // 특칙('불구하고'·'제외하고'): 특칙 문구 자체가 가리키는 상대 조문 대조 (#533, #584)
     let a_ov_same = if a.law == b.law && a.art != b.art {
@@ -1023,6 +1020,18 @@ fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
                 kind: ResolvedKind::Specialis { spec_is_a: true },
             });
         }
+    }
+    // 예외 관계 그래프 (#933): 인접 항·인접 조 조건부 반대 양상은 본칙의 예외로 해소한다.
+    // 명시 특칙·적합 조건·위임·묵시적 특별규정이 먼저다. 이들은 근거가 더 분명하거나 커널이
+    // 확인하는 관계이고, 예외를 앞에 두면 인접 조라는 이유만으로 명시 특칙의 우선 방향을 뒤집는다.
+    // 양방향 모두 성립하면 임의로 한쪽을 예외로 고르지 않는다.
+    let a_exc = exception_of(b, a);
+    let b_exc = exception_of(a, b);
+    if a_exc ^ b_exc {
+        return Some(Resolved {
+            why: EXCEPTION_WHY.into(),
+            kind: ResolvedKind::Exception { spec_is_a: a_exc },
+        });
     }
     None
 }
@@ -1262,8 +1271,6 @@ pub fn check_norm_shard<W: Write>(path: &str, st: &mut Stats, out: &mut NormOut<
 }
 
 fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
-    // 예외 관계 그래프 (#933): 쌍 판정 전에 간선을 기록해 둔다.
-    let _exception_edges = exception_graph(ns);
     // 서명별 묶음 (처음 나온 순서)
     let mut pos: Vec<Vec<usize>> = Vec::new();
     let mut neg: Vec<Vec<usize>> = Vec::new();
@@ -1773,6 +1780,49 @@ mod tests {
         s.law = "\"L1\"".into();
         s.text = "할 수 없다".into();
         assert!(!exception_of(&g, &s));
+    }
+
+    #[test]
+    fn exception_graph_adjacent_article_codes_933() {
+        let mk = |art: i128, modal: &str| {
+            let mut n = mk_norm(modal, &[("조건", false)], &[]);
+            n.law = "\"L1\"".into();
+            n.art = art;
+            n.text = "다음 각 호의 경우에는 할 수 없다".into();
+            n
+        };
+        let g = mk(5000, "OBL");
+        // 제5조 -> 제6조: 인접 조
+        assert!(exception_of(&g, &mk(6000, "PROH")));
+        // 제5조의2 -> 제5조의3: 같은 조의 다음 가지조
+        let g2 = mk(5002, "OBL");
+        assert!(exception_of(&g2, &mk(5003, "PROH")));
+        // 제5조의2 -> 제6조의2: 제6조가 사이에 있어 인접 조가 아니다
+        assert!(!exception_of(&g2, &mk(6002, "PROH")));
+        // 떨어진 조는 간선이 아니다
+        assert!(!exception_of(&g, &mk(7000, "PROH")));
+    }
+
+    #[test]
+    fn exception_does_not_override_explicit_specialis_rule_933() {
+        // a(제5조 OBL)가 "제6조에도 불구하고"로 b(제6조 PROH 조건부)를 명시 특칙으로 덮는다.
+        // 인접 조 예외 규칙이 앞서면 우선 방향이 반대로 뒤집히므로, 명시 특칙이 먼저여야 한다.
+        let mut a = mk_norm("OBL", &[("신청", false)], &[]);
+        a.law = "\"L1\"".into();
+        a.art = 5000;
+        a.para_num = 1;
+        a.text = "제6조에도 불구하고 허가해야 한다".into();
+        a.overrides = vec!["제6조에도 불구하고".into()];
+        let mut b = mk_norm("PROH", &[("사유", false)], &[]);
+        b.law = "\"L1\"".into();
+        b.art = 6000;
+        b.para_num = 1;
+        b.text = "다음 각 호의 경우에는 허가할 수 없다".into();
+        assert!(exception_of(&a, &b));
+        assert_eq!(
+            resolved_detail(&a, &b).map(|r| r.kind),
+            Some(ResolvedKind::Override { spec_is_a: true })
+        );
     }
 
     #[test]
