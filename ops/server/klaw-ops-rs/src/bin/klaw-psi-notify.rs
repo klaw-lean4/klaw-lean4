@@ -20,11 +20,15 @@ enum ArgError {
 /// 인자를 엄격하게 읽는다(#904). 예전에는 인자를 아예 보지 않아 `--help`·오타 플래그도
 /// 표준 입력을 읽어 Discord 로 실제 발송하고 종료 코드 0 이었다.
 fn parse_args(args: &[String]) -> Result<(), ArgError> {
+    let mut want_help = false;
     for a in args {
         match a.as_str() {
-            "--help" | "-h" => return Err(ArgError::Help),
+            "--help" | "-h" => want_help = true,
             other => return Err(ArgError::Invalid(format!("알 수 없는 인자: {other}"))),
         }
+    }
+    if want_help {
+        return Err(ArgError::Help);
     }
     Ok(())
 }

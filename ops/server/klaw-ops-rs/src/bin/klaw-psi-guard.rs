@@ -572,10 +572,11 @@ pub fn config_targets_partial(path: &Path) -> (Vec<String>, Vec<String>, Option<
 /// 인자를 해석한다. 모르는 플래그·값 없는 플래그·잘못된 숫자를 침묵 속에 넘기지 않는다(#657).
 pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
     let mut cfg = Config::default();
+    let mut want_help = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--help" | "-h" => return Err(ArgError::Help),
+            "--help" | "-h" => want_help = true,
             "--freeze" => {
                 let v = take_value(args, &mut i, "--freeze")?;
                 cfg.freeze_targets.push(v);
@@ -610,6 +611,9 @@ pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
             other => return Err(ArgError::Invalid(format!("알 수 없는 인자: {other}"))),
         }
         i += 1;
+    }
+    if want_help {
+        return Err(ArgError::Help);
     }
     Ok(cfg)
 }
@@ -757,8 +761,9 @@ fn main() {
     // 성공하면 다시 0/성공으로 본다.
     let mut state_failed = false;
     let mut cleanup_failed = false;
-    // 알림을 확정하지 못한 상태. 다음 반복에서 같은 전이를 다시 보낸다.
+    // 알림을 확정하지 못한 상태. 다음 반복에서 같은 전이와 조치를 다시 보낸다.
     let mut notify_pending = false;
+    let mut pending_actions: Vec<String> = Vec::new();
     // 마지막으로 알림을 실제로 보낸 데까지의 수준.
     let mut notified_level: &'static str = "ok";
     let start = Instant::now();
@@ -874,12 +879,31 @@ fn main() {
                 }
                 let errors_changed = errors != last_errors;
                 let transition = nxt != level;
-                if first || transition || !actions.is_empty() || errors_changed || notify_pending || once {
+                for a in &actions {
+                    if !pending_actions.contains(a) {
+                        pending_actions.push(a.clone());
+                    }
+                }
+                let should_notify =
+                    transition || errors_changed || notify_pending || notified_level != nxt;
+                if first
+                    || transition
+                    || !actions.is_empty()
+                    || errors_changed
+                    || notify_pending
+                    || state_failed
+                    || once
+                {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
                     let prev = if notified_level != nxt { notified_level } else { level };
+                    let shown_actions: &[String] = if should_notify {
+                        &pending_actions
+                    } else {
+                        &actions
+                    };
                     let payload =
-                        status_payload(nxt, prev, "ok", Some(s), &actions, &fv, &sv, &errors);
+                        status_payload(nxt, prev, "ok", Some(s), shown_actions, &fv, &sv, &errors);
                     // 상태 파일을 먼저 저장하고 알림을 보낸 뒤에 인쇄한다(#904).
                     // stdout 이 닫혀 있어도 쓰기·알림은 끝나 있다.
                     if !status_file.is_empty() && !dry_run {
@@ -891,18 +915,21 @@ fn main() {
                             }
                         }
                     }
-                    if transition || errors_changed || notify_pending || notified_level != nxt {
+                    if should_notify {
                         match fire_notify(&notify_cmd, &payload, dry_run, timeout) {
                             Ok(()) => {
                                 notify_pending = false;
+                                pending_actions.clear();
                                 notified_level = nxt;
                             }
                             Err(e) => {
-                                // 전이를 확정하지 않는다: 다음 반복에서 같은 알림을 다시 보낸다.
+                                // 전이를 확정하지 않는다: 다음 반복에서 같은 알림과 조치를 다시 보낸다.
                                 eprintln!("psi_guard: {e}");
                                 notify_pending = true;
                             }
                         }
+                    } else {
+                        pending_actions.clear();
                     }
                     print_lines_safe(&[payload]);
                     level = nxt;
@@ -921,7 +948,7 @@ fn main() {
                     cur_errors.push(msg.clone());
                 }
                 let errors_changed = cur_errors != last_errors;
-                if once || errors_changed || notify_pending {
+                if once || errors_changed || notify_pending || state_failed {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
                     let payload = status_payload(
@@ -929,7 +956,7 @@ fn main() {
                         level,
                         "unreadable",
                         None,
-                        &[],
+                        &pending_actions,
                         &fv,
                         &sv,
                         &cur_errors,
@@ -947,6 +974,7 @@ fn main() {
                         match fire_notify(&notify_cmd, &payload, dry_run, timeout) {
                             Ok(()) => {
                                 notify_pending = false;
+                                pending_actions.clear();
                                 notified_level = level;
                             }
                             Err(e) => {

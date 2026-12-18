@@ -407,12 +407,24 @@ fn main() {
         None | Some("-") => None,
         Some(p) => {
             let final_path = PathBuf::from(p);
+            if let Ok(meta) = std::fs::metadata(&final_path) {
+                if meta.is_dir() {
+                    die(&format!("out {p}: 폴더입니다"));
+                }
+            }
+            let existing_perms = std::fs::symlink_metadata(&final_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.permissions());
             let tmp = tmp_out_path(&final_path);
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
                 .unwrap_or_else(|e| die(&format!("out {p}: {e}")));
+            if let Some(perms) = existing_perms {
+                let _ = f.set_permissions(perms);
+            }
             if let Ok(mut g) = TMP_OUT_PATH.lock() {
                 *g = Some(tmp.clone());
             }
@@ -562,15 +574,6 @@ fn main() {
     if let Err(e) = out.flush() {
         die(&format!("out flush: {e}"));
     }
-    if let Some((tmp, final_path)) = out_commit.take() {
-        drop(out);
-        if let Err(e) = std::fs::rename(&tmp, &final_path) {
-            die(&format!("out {}: 이름 바꾸기 실패: {e}", final_path.display()));
-        }
-        if let Ok(mut g) = TMP_OUT_PATH.lock() {
-            *g = None;
-        }
-    }
     if let (Some(f), Some(k)) = (templates_file, knp.as_ref()) {
         f.set_len(0).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
         let mut w = BufWriter::new(f);
@@ -602,9 +605,25 @@ fn main() {
     }
     // 산출물이 하나도 없는 실행은 성공이 아니다: 부르는 쪽이 종료 코드만 보고 빈 결과를 받지 않게 한다(#742).
     // 빈 파일·공백 줄만 있는 입력(`n_laws == 0`, 건너뛴 줄도 없음)도 마찬가지다(#751).
+    // 실패로 끝날 때는 임시 파일을 지우고 기존 `--out` 산출물을 덮어쓰지 않는다(#904).
     if n_laws == 0 || n_err == n_laws {
+        drop(out);
+        if let Ok(mut g) = TMP_OUT_PATH.lock() {
+            if let Some(p) = g.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         eprintln!("klaw-rec: 쓸 수 있는 법령이 하나도 없습니다");
         std::process::exit(1);
+    }
+    if let Some((tmp, final_path)) = out_commit.take() {
+        drop(out);
+        if let Err(e) = std::fs::rename(&tmp, &final_path) {
+            die(&format!("out {}: 이름 바꾸기 실패: {e}", final_path.display()));
+        }
+        if let Ok(mut g) = TMP_OUT_PATH.lock() {
+            *g = None;
+        }
     }
 }
 

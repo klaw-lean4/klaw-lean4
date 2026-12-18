@@ -169,3 +169,41 @@ fn responses_are_flushed_per_window_for_interactive_callers_904() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn multiline_burst_on_open_pipe_flushes_all_responses_904() {
+    let mut child = Command::new(BIN)
+        .args(["run", "--jobs", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    for tag in ["가. 신고할 것", "나. 제출할 것", "다. 보존할 것"] {
+        writeln!(stdin, "{{\"op\":\"clean\",\"text\":\"{tag}\"}}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut r = BufReader::new(stdout);
+        let mut outs = Vec::new();
+        for _ in 0..3 {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            outs.push(line);
+        }
+        let _ = tx.send(outs);
+    });
+    let outs = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("열린 파이프에서 한 번에 보낸 여러 줄 응답이 모두 flush 돼야 한다");
+    assert_eq!(outs.len(), 3);
+    assert!(outs[0].contains("신고할 것"), "{outs:?}");
+    assert!(outs[1].contains("제출할 것"), "{outs:?}");
+    assert!(outs[2].contains("보존할 것"), "{outs:?}");
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}

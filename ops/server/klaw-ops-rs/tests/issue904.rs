@@ -201,6 +201,10 @@ fn psi_notify_help_and_unknown_args_do_not_post_904() {
     let typo = run_notify(&fx, &["--dry-run"], crit);
     assert_eq!(typo.status.code(), Some(2), "오타 플래그는 거부한다");
     assert_eq!(fx.embeds(), 0, "오타 플래그로 알림을 보내지 않는다");
+
+    let help_then_typo = run_notify(&fx, &["--help", "--dry-run"], crit);
+    assert_eq!(help_then_typo.status.code(), Some(2), "--help 뒤의 오타도 거부한다");
+    assert_eq!(fx.embeds(), 0);
 }
 
 #[test]
@@ -469,27 +473,31 @@ fn psi_guard_closed_stdout_still_saves_and_notifies_904() {
 fn psi_guard_retries_failed_notification_on_next_tick_904() {
     let fx = Fx::new("guard-retry");
     let (pressure, meminfo) = crit_sample(&fx);
+    write_exec(&fx.mock_bin().join("systemctl"), "#!/usr/bin/env bash\nexit 0\n");
     let attempts = fx.path().join("attempts");
+    let ok_payload = fx.path().join("ok_payload.json");
     let notify = fx.path().join("notify.sh");
     write_exec(
         &notify,
         &format!(
             r#"#!/usr/bin/env bash
-cat > /dev/null
+payload=$(cat)
 f='{attempts}'
 n=$(cat "$f" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$f"
 if [ "$n" -lt 2 ]; then exit 1; fi
+printf '%s\n' "$payload" > '{ok_payload}'
 exit 0
 "#,
-            attempts = attempts.display()
+            attempts = attempts.display(),
+            ok_payload = ok_payload.display()
         ),
     );
     let status = fx.path().join("status.json");
     let mut child = fx
         .cmd(env!("CARGO_BIN_EXE_klaw-psi-guard"))
-        .args(["--allow-no-targets", "--interval", "0.05", "--action-timeout", "2", "--pressure"])
+        .args(["--stop", "demo.service", "--interval", "0.05", "--action-timeout", "2", "--pressure"])
         .arg(&pressure)
         .arg("--meminfo")
         .arg(&meminfo)
@@ -535,12 +543,35 @@ exit 0
     assert!(ok, "알림 실패 뒤 다음 주기에 다시 시도해야 한다 (시도 {n}회): stderr={}",
         String::from_utf8_lossy(&out.stderr));
     assert!(n >= 2, "시도 {n}회");
+    let delivered = fs::read_to_string(&ok_payload).unwrap_or_default();
+    assert!(
+        delivered.contains("demo.service 내림"),
+        "재시도 알림에서도 전이 시점의 조치(actions)가 유실되면 안 된다: {delivered}"
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
         "두 번째 시도에서 알림이 나갔으면 종료 코드가 래치되지 않아야 한다: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn janitor_and_psi_guard_help_do_not_hide_unknown_args_904() {
+    let fx = Fx::new("help-order-all");
+    for (bin, bad_args) in [
+        (env!("CARGO_BIN_EXE_klaw-janitor"), vec!["--help", "--bogus"]),
+        (env!("CARGO_BIN_EXE_klaw-psi-guard"), vec!["--help", "--bogus"]),
+        (env!("CARGO_BIN_EXE_klaw-psi-guard"), vec!["--help", "--freeze"]),
+    ] {
+        let out = fx.cmd(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{bin} {bad_args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 // ───────────────────────── klaw-ir-report ─────────────────────────

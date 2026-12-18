@@ -16,6 +16,10 @@ fn usage_error(msg: &str) -> ! {
 /// 대화형 호출자가 한 줄을 보내고 응답을 기다릴 때 다음 줄을 기다리며 멈추지 않게 한다(#904).
 #[cfg(unix)]
 fn stdin_ready_now() -> bool {
+    #[cfg(target_vendor = "apple")]
+    type Nfds = u32;
+    #[cfg(not(target_vendor = "apple"))]
+    type Nfds = std::ffi::c_ulong;
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -23,7 +27,7 @@ fn stdin_ready_now() -> bool {
         revents: i16,
     }
     extern "C" {
-        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
     }
     const POLLIN: i16 = 0x001;
     let mut p = PollFd { fd: 0, events: POLLIN, revents: 0 };
@@ -89,9 +93,18 @@ fn main() {
         .num_threads(jobs)
         .build()
         .unwrap_or_else(|e| usage_error(&format!("스레드 풀을 만들 수 없다: {e}")));
-    let stdin = std::io::stdin();
     let mut out = BufWriter::new(std::io::stdout().lock());
-    let mut reader = stdin.lock();
+    #[cfg(unix)]
+    let stdin_raw = {
+        use std::os::unix::io::FromRawFd;
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) })
+    };
+    #[cfg(unix)]
+    let mut reader = std::io::BufReader::new(&*stdin_raw);
+    #[cfg(not(unix))]
+    let stdin = std::io::stdin();
+    #[cfg(not(unix))]
+    let mut reader = std::io::BufReader::new(stdin.lock());
     const WIN: usize = 2048; // 창 단위로 읽고 내보내 전체를 들고 있지 않는다
     loop {
         let mut buf: Vec<Result<String, String>> = Vec::with_capacity(WIN);
@@ -99,9 +112,9 @@ fn main() {
         // `lines()` 의 `expect` 패닉 대신 줄마다 바이트로 읽는다. 비UTF-8 줄 하나가
         // 같은 창의 정상 요청 출력까지 날리지 않고 `err` 한 줄로 개수 대응을 지킨다(#904).
         while buf.len() < WIN {
-            // 최소 한 줄은 기다리되, 이미 받은 줄이 있고 다음 줄이 바로 준비되지 않았으면
-            // 기다리지 않고 이 창을 처리·flush 한다(#904).
-            if !buf.is_empty() && !stdin_ready_now() {
+            // 최소 한 줄은 기다리되, 사용자 공간 BufReader 버퍼와 커널 fd 0 둘 다에
+            // 바로 읽을 다음 데이터가 없을 때만 이 창을 처리·flush 한다(#904).
+            if !buf.is_empty() && reader.buffer().is_empty() && !stdin_ready_now() {
                 break;
             }
             let mut raw: Vec<u8> = Vec::new();

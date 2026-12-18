@@ -291,7 +291,7 @@ fn main() {
     };
     let opts = match parse_args(&args) {
         Ok(o) if o.help => {
-            println!("{USAGE}");
+            print_safe(USAGE, &[]);
             return;
         }
         Ok(o) => o,

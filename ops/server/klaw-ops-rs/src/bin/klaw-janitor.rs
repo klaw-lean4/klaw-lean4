@@ -800,13 +800,17 @@ pub enum ArgError {
 /// 인자를 해석한다. 모르는 플래그를 모의 실행으로 오해하거나 무시하지 않는다(#657).
 pub fn parse_args(args: &[String]) -> Result<Args, ArgError> {
     let mut out = Args::default();
+    let mut want_help = false;
     for a in args {
         match a.as_str() {
-            "--help" | "-h" => return Err(ArgError::Help),
+            "--help" | "-h" => want_help = true,
             "--dry-run" => out.dry = true,
             "--quiet" => out.quiet = true,
             other => return Err(ArgError::Invalid(format!("알 수 없는 인자: {other}"))),
         }
+    }
+    if want_help {
+        return Err(ArgError::Help);
     }
     Ok(out)
 }

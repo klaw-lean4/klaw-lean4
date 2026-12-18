@@ -517,3 +517,39 @@ fn successful_run_commits_output_via_rename_904() {
     assert!(leftovers.is_empty(), "임시 파일이 남았다: {leftovers:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn empty_or_all_failing_laws_and_dir_out_preserve_existing_out_904() {
+    let d = tmp("out_preserve_on_exit1_904");
+    write_sem(&d, "L1", "abc", "v1");
+    let out = d.join("recs.jsonl");
+    std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
+
+    // 빈 입력·err 래퍼만 있는 입력·전건 실패 입력(exit 1) 모두 옛 `--out` 을 덮어쓰지 않고 임시 파일을 남기지 않는다.
+    let empty_laws = d.join("empty.jsonl");
+    std::fs::write(&empty_laws, "\n").unwrap();
+    let err_laws = d.join("err_only.jsonl");
+    std::fs::write(&err_laws, "{\"file\":\"bad.xml\",\"law\":null,\"err\":\"boom\"}\n").unwrap();
+    let fail_laws = write_laws(&d, &[law("NOPE")]);
+
+    for p in [&empty_laws, &err_laws, &fail_laws] {
+        let o = run(&d, p, &["--out", out.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(1), "{}: {}", p.display(), stderr(&o));
+        assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n", "{}", p.display());
+        let leftovers: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    // `--out` 이 디렉터리면 법령을 처리하기 전에 즉시 거부한다.
+    let out_dir = d.join("out_is_dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let ok_laws = write_laws(&d, &[law("L1")]);
+    let o = run(&d, &ok_laws, &["--out", out_dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&d);
+}
