@@ -1671,6 +1671,7 @@ fn flush_lines(ctx: &mut Ctx, prefix: &'static str, path: &Path, lines: impl Fn(
     ch.close(ctx)
 }
 
+#[derive(Debug)]
 pub struct ChecksOut {
     pub mods: Vec<String>,
     /// 무모순 인증서 개수. 이름에 `cert`·`pass`를 넣으면 개수 로그가
@@ -1679,6 +1680,12 @@ pub struct ChecksOut {
     pub total_count: usize,
     /// 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수
     pub res_skipped: usize,
+    /// 원자 상한(ATOM_CAP) 초과로 건너뛴 해소 쌍 수
+    pub over_cap_count: usize,
+    /// `from_norm_pair` 변환 실패로 건너뛴 해소 쌍 수
+    pub convert_failed_count: usize,
+    /// SAT 판정(배타 아님)은 오류로 끝나므로 성공 반환에서는 늘 0 (#954)
+    pub sat_count: usize,
     pub written: usize,
     pub unchanged: usize,
 }
@@ -1793,6 +1800,8 @@ fn emit_checks_inner(
     }
     let mut verified_entries: Vec<VerifiedEntry> = Vec::new();
     let mut pending_sat: Vec<PendingSat> = Vec::new();
+    let mut over_cap_count = 0usize;
+    let mut convert_failed_count = 0usize;
     let total_count = each(&p("certs"), |i, cert| {
         let (a, b, extra_opt) = unpack_cert(&cert)?;
         let fp = cert_fp(&cert);
@@ -1852,43 +1861,75 @@ fn emit_checks_inner(
             }
         }
         if atoms.len() <= ATOM_CAP {
-            if let Ok(prob) = NormSatProblem::from_norm_pair(&a_conds, &a_excs, &b_conds, &b_excs, &extra_clauses) {
-                pending_sat.push(PendingSat {
-                    line: i,
-                    extra: extra_clauses,
-                    atoms,
-                    prob,
-                    fp,
-                });
-                return Ok(());
-            }
-            if extra_clauses.is_empty() && atoms.len() <= ENUM_FALLBACK_CAP {
-                verified_entries.push(VerifiedEntry {
-                    line: i,
-                    proof: CertProof::SubsetCheck(atoms),
-                    fp,
-                });
+            match NormSatProblem::from_norm_pair(&a_conds, &a_excs, &b_conds, &b_excs, &extra_clauses) {
+                Ok(prob) => {
+                    pending_sat.push(PendingSat {
+                        line: i,
+                        extra: extra_clauses,
+                        atoms,
+                        prob,
+                        fp,
+                    });
+                    return Ok(());
+                }
+                Err(_) => {
+                    // 작은 쌍은 열거 검증(SubsetCheck)으로 계속 확인한다. 그마저 못 하면
+                    // 변환 실패로 따로 센다(#954).
+                    if extra_clauses.is_empty() && atoms.len() <= ENUM_FALLBACK_CAP {
+                        verified_entries.push(VerifiedEntry {
+                            line: i,
+                            proof: CertProof::SubsetCheck(atoms),
+                            fp,
+                        });
+                        return Ok(());
+                    }
+                    convert_failed_count += 1;
+                    return Ok(());
+                }
             }
         }
+        // 배타 쌍(contra)은 위에서 이미 검증됐으므로 여기 오는 줄은 원자 상한 초과로 빠진다.
+        over_cap_count += 1;
         Ok(())
     })?;
     if !pending_sat.is_empty() {
         let probs: Vec<NormSatProblem> = pending_sat.iter().map(|p| p.prob.clone()).collect();
         let (solved, _gpu_n, _be) = solve_norm_sat_batch_auto(&probs);
+        let mut sat_lines: Vec<(usize, usize)> = Vec::new();
         for (item, cert) in pending_sat.into_iter().zip(solved) {
-            if let NormSatCert::Unsat(unsat) = cert {
-                verified_entries.push(VerifiedEntry {
+            match cert {
+                NormSatCert::Unsat(unsat) => verified_entries.push(VerifiedEntry {
                     line: item.line,
                     proof: CertProof::Resolution {
                         extra: item.extra,
                         steps: unsat.steps,
                     },
                     fp: item.fp,
-                });
+                }),
+                // 두 규범이 동시에 성립할 수 있는 쌍은 해소 인증서가 아니다. 조용히 빠지지
+                // 않도록 줄 번호와 함께 오류로 끝낸다(#954).
+                NormSatCert::Sat(_) => sat_lines.push((item.line, item.atoms.len())),
             }
-            let _ = item.atoms;
+        }
+        if !sat_lines.is_empty() {
+            sat_lines.sort_by_key(|(line, _)| *line);
+            let list: Vec<String> = sat_lines.iter().map(|(line, n)| format!("행 {line}(원자 {n}개)")).collect();
+            return Err(format!(
+                "certs.jsonl: SAT 판정(두 규범이 동시에 성립할 수 있어 해소 인증서를 만들 수 없다) {}건 — {}",
+                sat_lines.len(),
+                list.join(", ")
+            ));
         }
         verified_entries.sort_by_key(|c| c.line);
+    }
+    if total_count - verified_entries.len() != over_cap_count + convert_failed_count {
+        return Err(format!(
+            "certs.jsonl: 인증서 {}건 중 무모순 {}건과 사유별 건너뜀(상한 초과 {}, 변환 실패 {})의 합이 다르다",
+            total_count,
+            verified_entries.len(),
+            over_cap_count,
+            convert_failed_count
+        ));
     }
     lap("certs");
     // 상한 이내 과태료: 덩어리마다 한 진술
@@ -2049,6 +2090,9 @@ fn emit_checks_inner(
         verified_count: verified_entries.len(),
         total_count,
         res_skipped,
+        over_cap_count,
+        convert_failed_count,
+        sat_count: 0,
         written: ctx.written,
         unchanged: ctx.unchanged,
     })
@@ -2258,16 +2302,71 @@ mod tests {
             "[{{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"c0\",false]],\"excs\":[]}},{{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[],\"excs\":[\"c23\"]}},[{}]]\n",
             extra.join(",")
         );
-        let sat_line = "[{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":3000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":4000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
-        fs::write(in_dir.join("certs.jsonl"), format!("{cert_line}{sat_line}")).unwrap();
+        fs::write(in_dir.join("certs.jsonl"), cert_line).unwrap();
 
         let r = emit_checks(&in_dir, &out_dir, None).unwrap();
-        assert_eq!(r.total_count, 2);
-        assert_eq!(r.verified_count, 1, "satisfiable norm pair must not fall back to SubsetCheck");
+        assert_eq!(r.total_count, 1);
+        assert_eq!(r.verified_count, 1, "resolution cert must be verified");
+        assert_eq!(r.over_cap_count, 0);
+        assert_eq!(r.convert_failed_count, 0);
         let k0 = fs::read_to_string(out_dir.join("lean/KLawC/Checks/K0000.lean")).unwrap();
         assert!(k0.contains("KLawC.ResolutionCert.consistent_of_res_extra"));
         assert!(k0.contains("by decide +kernel"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sat_norm_pair_fails_checks_with_its_line_number() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_sat_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+        // 0번 줄은 배타(contra)로 검증되고, 1번 줄은 두 조건이 함께 성립하는 SAT 쌍이다.
+        let contra = "[{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"x\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"x\",true]],\"excs\":[]}]\n";
+        let sat = "[{\"law_name\":\"시험법A\",\"art\":3000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":4000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
+        fs::write(in_dir.join("certs.jsonl"), format!("{contra}{sat}")).unwrap();
+
+        let err = emit_checks(&in_dir, &out_dir, None).expect_err("SAT 쌍은 조용히 빠지지 않고 실패해야 한다");
+        assert!(err.contains("SAT"), "{err}");
+        assert!(err.contains("행 1"), "SAT 줄 번호가 오류에 있어야 한다: {err}");
+        assert!(!err.contains("행 0"), "검증된 0번 줄은 SAT 로 보고하지 않는다: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_skip_reasons_are_counted_separately() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_skip_reasons_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+        // 원자 상한(64)을 넘는 쌍: 같은 방향 조건만 65개라 contra 가 아니다.
+        let a_conds: Vec<String> = (0..33).map(|k| format!("[\"c{k}\",false]")).collect();
+        let b_conds: Vec<String> = (33..65).map(|k| format!("[\"c{k}\",false]")).collect();
+        let over_cap = format!(
+            "[{{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[{}],\"excs\":[]}},{{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[{}],\"excs\":[]}}]\n",
+            a_conds.join(","),
+            b_conds.join(",")
+        );
+        let contra = "[{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"x\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"x\",true]],\"excs\":[]}]\n";
+        fs::write(in_dir.join("certs.jsonl"), format!("{over_cap}{contra}")).unwrap();
+
+        let r = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r.total_count, 2);
+        assert_eq!(r.verified_count, 1);
+        assert_eq!(r.over_cap_count, 1, "원자 상한 초과는 따로 센다");
+        assert_eq!(r.convert_failed_count, 0, "변환 실패와 상한 초과를 섞으면 안 된다");
+        assert_eq!(r.total_count - r.verified_count, r.over_cap_count + r.convert_failed_count);
         let _ = fs::remove_dir_all(&dir);
     }
 
