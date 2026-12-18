@@ -3914,6 +3914,10 @@ fn handle_request_inner(
             } else {
                 0
             };
+            let payload_b64 = payload
+                .get("payload_b64")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let mut jobs = state.portal_jobs.write().unwrap();
             let next_num = jobs
                 .iter()
@@ -3942,7 +3946,8 @@ fn handle_request_inner(
                 "attempts": 0,
                 "audit_sampled": false,
                 "updated_at": now,
-                "created_at": now
+                "created_at": now,
+                "payload_b64": payload_b64
             });
             jobs.push_front(job.clone());
             drop(jobs);
@@ -4088,6 +4093,14 @@ fn handle_request_inner(
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let duration_ms = payload.get("duration_ms").and_then(|v| v.as_u64());
+                let result_b64 = payload
+                    .get("result_b64")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let backend = payload
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
 
                 let mut jobs = state.portal_jobs.write().unwrap();
                 let now = chrono_like_now();
@@ -4128,6 +4141,12 @@ fn handle_request_inner(
                                 }
                                 if let Some(d) = duration_ms {
                                     obj.insert("duration_ms".into(), json!(d));
+                                }
+                                if let Some(ref r) = result_b64 {
+                                    obj.insert("result_b64".into(), json!(r));
+                                }
+                                if let Some(ref b) = backend {
+                                    obj.insert("backend".into(), json!(b));
                                 }
                             }
                         }
@@ -9942,9 +9961,11 @@ done
             &st,
             "POST",
             "/v1/workers/jobs",
-            br#"{"kind":"gpu_earley_batch","shard_id":"law_p01","req_vram_mb":1024}"#,
+            br#"{"kind":"gpu_earley_batch","shard_id":"law_p01","req_vram_mb":1024,"payload_b64":"QUJD"}"#,
         );
         assert_eq!(r_j1.status, 201);
+        let j1_val: serde_json::Value = serde_json::from_slice(&r_j1.body).unwrap();
+        assert_eq!(j1_val["payload_b64"], "QUJD");
         let r_j2 = handle_request_with_body(
             &st,
             "POST",
@@ -9975,6 +9996,7 @@ done
         assert_eq!(claim_res["job"]["status"], "running");
         assert_eq!(claim_res["job"]["worker"], "gpu-loop-01");
         assert_eq!(claim_res["job"]["attempts"], 1);
+        assert_eq!(claim_res["job"]["payload_b64"], "QUJD");
 
         // Verify active_leases incremented to 1
         {
@@ -9995,7 +10017,9 @@ done
             "worker_id": "gpu-loop-01",
             "status": "completed",
             "summary": "processed law_p01",
-            "duration_ms": 42
+            "duration_ms": 42,
+            "result_b64": "S05SMQ==",
+            "backend": "gpu"
         }"#;
         let r_res = handle_request_with_body(&st, "POST", "/v1/workers/jobs/job-0001/result", res_body);
         assert_eq!(r_res.status, 200);
@@ -10004,6 +10028,8 @@ done
         assert_eq!(res_val["job"]["status"], "completed");
         assert_eq!(res_val["job"]["summary"], "processed law_p01");
         assert_eq!(res_val["job"]["duration_ms"], 42);
+        assert_eq!(res_val["job"]["result_b64"], "S05SMQ==");
+        assert_eq!(res_val["job"]["backend"], "gpu");
 
         // Verify active_leases decremented to 0 and completed_jobs incremented to 3
         let r_workers = handle_request(&st, "GET", "/v1/workers");
