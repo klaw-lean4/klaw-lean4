@@ -1,7 +1,7 @@
 //! check_qty_shard, check_def_shard, check_dl_shard 포팅.
 use crate::difflib::Sm;
 use crate::py::{arr, dumps, pyre, Obj};
-use crate::rec::{bool_field, dumps_get, field, get_truthy, i, int_of, ksem_label, s};
+use crate::rec::{bool_field, dumps_get, field, i, int_of, item_of, ksem_label, s};
 use crate::shard::{Grouped, Kind};
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -27,12 +27,12 @@ fn rx() -> &'static Rx {
 }
 
 fn big(v: &Value) -> BigInt {
+    // 참거짓을 정수로 접지 않는다 (#886).
     match v {
         Value::Number(n) => n
             .to_string()
             .parse::<BigInt>()
             .unwrap_or_else(|_| panic!("정수가 아니다: {n}")),
-        Value::Bool(b) => BigInt::from(*b as i32),
         x => panic!("정수가 아니다: {x}"),
     }
 }
@@ -55,8 +55,8 @@ struct Q {
     v: Value,
     full: String,
     law: String,
-    art: String,
-    para: String,
+    art_num: i128,
+    para_num: i128,
     conds: String,
     modal: Option<String>,
     subj: String,
@@ -71,18 +71,26 @@ struct Q {
     lo_o: bool,
     hi_o: bool,
     ext: bool,
-    art_num: i128,
 }
 
 impl Q {
     fn new(v: Value) -> Q {
         let r = rx();
+        let _ = item_of(&v);
         Q {
             full: dumps(&v),
-            law: dumps(field(&v, "law")),
-            art: dumps(field(&v, "art")),
-            art_num: i(&v, "art"),
-            para: dumps(field(&v, "para")),
+            // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
+            law: s(&v, "law").to_string(),
+            art_num: {
+                let a = i(&v, "art");
+                assert!(a >= 0, "art 가 음수다: {a}");
+                a
+            },
+            para_num: {
+                let p = i(&v, "para");
+                assert!(p >= 0, "para 가 음수다: {p}");
+                p
+            },
             conds: dumps_get(&v, "conds", "[]"),
             modal: match field(&v, "mod") {
                 Value::Null => None,
@@ -136,24 +144,25 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         // 같은 구간이라도 법령·조건·한정어·양상·문맥 플래그가 다르면 별도 대표로 유지한다 (#552)
         // 대표 중복 제거 열쇠는 구조화 튜플이며 조·항을 포함한다 (#758).
         // 같은 구간의 다른 조가 먼저 나온 조의 대표에 흡수되지 않는다.
-        let mut seen: HashSet<Vec<String>> = HashSet::new();
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
         let mut reps: Vec<Q> = Vec::new();
         for v in vs {
-            let hi = if get_truthy(&v, "hi") {
-                dumps(&v["hi"])
-            } else {
-                "None".into()
-            };
-            let lo_s = dumps(field(&v, "lo"));
             let q = Q::new(v);
-            let k = vec![
-                lo_s,
-                hi,
-                q.lo_o.to_string(),
-                q.hi_o.to_string(),
+            // 구간 끝은 약분한 유리수 값으로 정규화한다: [2,2] 와 [1,1] 은 같은 끝이다.
+            // 상한이 없을 때는 열림 표지가 의미 없으므로 열쇠에서 뺀다 (#886).
+            let lo_s = format!("{}/{}", q.lo.numer(), q.lo.denom());
+            let hi_s = match &q.hi {
+                Some(h) => format!("{}/{}", h.numer(), h.denom()),
+                None => "None".into(),
+            };
+            let mut k = vec![lo_s, hi_s, q.lo_o.to_string()];
+            if q.hi.is_some() {
+                k.push(q.hi_o.to_string());
+            }
+            k.extend([
                 q.law.clone(),
-                q.art.clone(),
-                q.para.clone(),
+                q.art_num.to_string(),
+                q.para_num.to_string(),
                 q.conds.clone(),
                 q.qqual.clone(),
                 q.modal.clone().unwrap_or_default(),
@@ -162,9 +171,18 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 q.defin.to_string(),
                 q.ext.to_string(),
                 q.readings_one.to_string(),
-            ];
-            if seen.insert(k) {
-                reps.push(q);
+            ]);
+            match seen.get(&k).copied() {
+                None => {
+                    seen.insert(k, reps.len());
+                    reps.push(q);
+                }
+                Some(idx) => {
+                    // 같은 대표 열쇠로 묶이는 중복 레코드 사이에서도 내용 기준 정규 대표를 유지한다 (#886).
+                    if q.full < reps[idx].full {
+                        reps[idx] = q;
+                    }
+                }
             }
         }
         for i in 0..reps.len() {
@@ -173,7 +191,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 if a.ext && b.ext {
                     continue;
                 }
-                if a.law == b.law && a.art == b.art && a.para == b.para {
+                if a.law == b.law && a.art_num == b.art_num && a.para_num == b.para_num {
                     continue;
                 }
                 if a.conds != b.conds {
@@ -185,7 +203,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 }
                 // 쌍 검사는 순서와 무관하게 대칭으로 적용한다 (#758)
                 if (a.subj.contains("다음각호") || b.subj.contains("다음각호"))
-                    && !(a.law == b.law && a.art == b.art)
+                    && !(a.law == b.law && a.art_num == b.art_num)
                 {
                     continue;
                 }
@@ -195,7 +213,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 if hangul_count(last_seg(&a.subj)) < 2 || hangul_count(last_seg(&b.subj)) < 2 {
                     continue;
                 }
-                let same_art = a.law == b.law && a.art == b.art && a.art_num < 600_000_000;
+                let same_art = a.law == b.law && a.art_num == b.art_num && a.art_num < 600_000_000;
                 if !same_art && (a.anaph || b.anaph || a.subj.starts_with("?/")) {
                     continue;
                 }
@@ -262,13 +280,17 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     let r = rx();
     let mut n_out = 0;
     for gi in 0..g.groups.len() {
-        if g.groups[gi].len() < 2 {
-            continue;
-        }
+        // 그룹이 1건이어도 모든 레코드의 필수 필드를 검증해 깨진 레코드가 침묵 통과하지 않게 한다 (#886).
         let ds = g.read(gi);
         for d in &ds {
             bool_field(d, "ext");
             s(d, "text");
+            s(d, "body");
+            s(d, "law_name");
+            let _ = ksem_label(d);
+        }
+        if ds.len() < 2 {
+            continue;
         }
         // bodies: 정규화 본문 → 정의 목록 (처음 나온 순서). 군집마다 구성원 본문을 모두 쥐고 비교한다 (#758).
         let mut keys: Vec<(String, Vec<Vec<char>>, Vec<usize>)> = Vec::new();
@@ -319,8 +341,47 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         }
         // 외부 정의가 섞인 변형이 있어도 비외부 정의가 있으면 충돌을 억제하지 않는다 (#758)
         if keys.len() > 1 && !ds.iter().all(|d| bool_field(d, "ext")) {
-            let variants = arr(keys.iter().take(6).map(|(_, _, v)| {
-                let d0 = &ds[v[0]];
+            let def_rep_key = |d: &Value| {
+                (
+                    bool_field(d, "ext"),
+                    dumps(field(d, "law")),
+                    dumps(field(d, "law_name")),
+                    ksem_label(d),
+                    dumps(field(d, "text")),
+                    dumps(field(d, "body")),
+                )
+            };
+            let reps: Vec<&Value> = keys
+                .iter()
+                .map(|(_, _, v)| {
+                    v.iter()
+                        .map(|&di| &ds[di])
+                        .min_by_key(|d| def_rep_key(d))
+                        .unwrap()
+                })
+                .collect();
+            // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고르고(같으면 정규화 본문·대표 출처 순),
+            // 변형 안의 대표 출처도 비외부 우선 내용 기준으로 골라 입력 순서에 의존하지 않게 한다 (#886).
+            // 동률 비교는 군집 첫 등장 본문이 아니라 정규 대표 본문 기준이다. 입력 순서가
+            // 바뀌어도 변형 순서와 6개 절단 탈락이 달라지지 않는다 (#886).
+            let rep_nb: Vec<String> = reps
+                .iter()
+                .map(|d| r.norm_def.replace_all(s(d, "body"), "").into_owned())
+                .collect();
+            // 정렬 비교마다 대표 키 문자열을 다시 만들지 않게 미리 계산한다.
+            let rep_keys: Vec<_> = reps.iter().map(|d| def_rep_key(d)).collect();
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            order.sort_by(|&ia, &ib| {
+                keys[ib]
+                    .2
+                    .len()
+                    .cmp(&keys[ia].2.len())
+                    .then_with(|| rep_nb[ia].cmp(&rep_nb[ib]))
+                    .then_with(|| rep_keys[ia].cmp(&rep_keys[ib]))
+            });
+            let variants = arr(order.iter().take(6).map(|&ki| {
+                let v = &keys[ki].2;
+                let d0 = reps[ki];
                 Obj::new()
                     .raw("law", &dumps(field(d0, "law_name")))
                     .s("art", &ksem_label(d0))
@@ -335,8 +396,11 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 .raw("family", &dumps(field(&ds[0], "fam")))
                 .raw("variants", &variants);
             if keys.len() > 6 {
-                // 변형 절단을 표시 없이 버리지 않는다 (#758)
-                o = o.n("variants_omitted", keys.len() - 6);
+                // 변형 절단을 표시 없이 버리지 않는다 (#758). 빠진 변형의 건수 합도 남긴다 (#886).
+                let omitted_members: usize = order.iter().skip(6).map(|&ki| keys[ki].2.len()).sum();
+                o = o
+                    .n("variants_omitted", keys.len() - 6)
+                    .n("variants_omitted_members", omitted_members);
             }
             let o = o.end();
             writeln!(out, "{o}").unwrap();
@@ -391,6 +455,26 @@ fn negative_cycle_active(
     Some(cyc)
 }
 
+fn dl_event(d: &Value, k: &str) -> String {
+    // 사건 이름 앞뒤의 공백은 같은 사건을 다른 노드로 갈라 놓으므로 다듬고, 빈 이름은 거부한다 (#886).
+    let ev = crate::py::py_strip(s(d, k));
+    assert!(!ev.is_empty(), "{k} 사건 이름이 비어 있다");
+    ev.to_string()
+}
+
+fn dl_source_key(d: &Value) -> (String, String, String, i128, i128, String, bool) {
+    // 같은 간선의 출처 대표와 sources 순서를 입력 순서와 무관하게 정한다 (#886).
+    (
+        dumps(field(d, "law")),
+        dumps(field(d, "law_name")),
+        ksem_label(d),
+        i(d, "para"),
+        item_of(d),
+        dumps(field(d, "text")),
+        bool_field(d, "ext"),
+    )
+}
+
 /// (방출 행 수, 탐색 상한에 닿아 절단된 그룹 수). 상한 도달은 패닉이 아니라 절단으로 표시한다.
 pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
     let g = Grouped::open(path, Kind::Dl);
@@ -401,17 +485,21 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
         let mut ev: HashMap<String, usize> = HashMap::new();
         let mut edges: Vec<(usize, usize, i128)> = Vec::new();
         let mut eidx: HashMap<(usize, usize, i128), usize> = HashMap::new();
-        // 같은 간선의 출처를 모두 남긴다. 사건 이름은 문자열이어야 한다 (#758).
+        // 같은 간선의 출처를 모두 남긴다. 사건 이름은 문자열이어야 하고 말미 공백을 다듬는다.
+        // 버려지는 자기 간선(가중치 0 이상) 레코드도 법령 이름·조 등을 검증한다 (#886).
         let mut srcs: Vec<Vec<&Value>> = Vec::new();
         for d in &ds {
             bool_field(d, "ext");
             s(d, "text");
-            let f = crate::py::js(s(d, "e_from"));
+            s(d, "law");
+            s(d, "law_name");
+            let _ = ksem_label(d);
+            let f = dl_event(d, "e_from");
             let u = {
                 let l = ev.len();
                 *ev.entry(f).or_insert(l)
             };
-            let t = crate::py::js(s(d, "e_to"));
+            let t = dl_event(d, "e_to");
             let v = {
                 let l = ev.len();
                 *ev.entry(t).or_insert(l)
@@ -428,7 +516,13 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
                 }
             }
         }
-        // 간선 대표 출처: 비외부 출처가 있으면 그 첫 번째, 없으면 첫 출처
+        if edges.is_empty() {
+            continue;
+        }
+        for v in srcs.iter_mut() {
+            v.sort_by_cached_key(|d| dl_source_key(d));
+        }
+        // 간선 대표 출처: 내용 기준 정렬에서 첫 번째 비외부 출처, 없으면 첫 출처
         let rep_src: Vec<&Value> = srcs
             .iter()
             .map(|v| {
@@ -442,9 +536,6 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
             .iter()
             .map(|v| v.iter().all(|d| bool_field(d, "ext")))
             .collect();
-        if edges.is_empty() {
-            continue;
-        }
         let n = ev.len();
         let lin: Vec<(Vec<i128>, i128)> = edges
             .iter()
@@ -464,15 +555,16 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
         let mut rounds = 0usize;
         let mut truncated = false;
         while let Some(active) = stack.pop() {
-            rounds += 1;
-            if rounds > 8192 {
-                // 전수 탐색 상한 도달: 찾은 순환까지만 내고 절단을 통계에 표시한다
-                truncated = true;
-                break;
-            }
+            // 이미 본 활성 집합은 라운드로 세지 않는다. 상한은 실제로 남은 미탐색 갈래에만 적용한다 (#886).
             if !seen_active.insert(active.clone()) {
                 continue;
             }
+            if rounds >= 8192 {
+                // 전수 탐색 상한 도달: 이 활성 집합은 아직 탐색하지 않았으므로 절단을 통계에 표시한다
+                truncated = true;
+                break;
+            }
+            rounds += 1;
             let Some(cyc) = negative_cycle_active(n, &edges, &active) else {
                 continue;
             };
@@ -512,15 +604,15 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
                     dumps(field(sa, "law_name")),
                     ksem_label(sa),
                     edges[ka].2,
-                    dumps(field(sa, "e_from")),
-                    dumps(field(sa, "e_to")),
+                    dl_event(sa, "e_from"),
+                    dl_event(sa, "e_to"),
                 );
                 let key_b = (
                     dumps(field(sb, "law_name")),
                     ksem_label(sb),
                     edges[kb].2,
-                    dumps(field(sb, "e_from")),
-                    dumps(field(sb, "e_to")),
+                    dl_event(sb, "e_from"),
+                    dl_event(sb, "e_to"),
                 );
                 key_a.cmp(&key_b)
             });
@@ -545,8 +637,8 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
                 let s = rep_src[k];
                 let law_j = dumps(field(s, "law_name"));
                 let art_j = ksem_label(s);
-                let from_j = dumps(field(s, "e_from"));
-                let to_j = dumps(field(s, "e_to"));
+                let from_j = crate::py::js(&dl_event(s, "e_from"));
+                let to_j = crate::py::js(&dl_event(s, "e_to"));
                 cons_keys.push(format!("{law_j}|{art_j}|{}|{from_j}|{to_j}", edges[k].2));
                 let mut co = Obj::new()
                     .raw("law", &law_j)
@@ -556,7 +648,7 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
                     .raw("to", &to_j)
                     .raw("text", &dumps(field(s, "text")));
                 if srcs[k].len() > 1 {
-                    // 같은 간선의 다른 법령 출처도 함께 낸다 (#758)
+                    // 같은 간선의 다른 법령 출처도 함께 낸다 (#758). 순서는 내용 기준 정렬을 따른다 (#886).
                     let all = arr(srcs[k].iter().map(|d| {
                         Obj::new()
                             .raw("law", &dumps(field(d, "law_name")))

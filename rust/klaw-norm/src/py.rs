@@ -236,14 +236,27 @@ pub fn py_float(f: f64) -> String {
     s
 }
 
+/// 숫자 토큰의 유효숫자 개수: 지수부와 부호·소수점, 앞뒤 0 패딩을 제외한다 (#886).
+fn significant_digits(s: &str) -> usize {
+    let mant = s.split(['e', 'E']).next().unwrap_or(s);
+    let ds: Vec<char> = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    let start = ds.iter().position(|&c| c != '0');
+    let end = ds.iter().rposition(|&c| c != '0');
+    match (start, end) {
+        (Some(a), Some(b)) => b - a + 1,
+        _ => 0,
+    }
+}
+
 pub fn dump_num(out: &mut String, n: &serde_json::Number) {
     let s = n.to_string();
     if s.contains(['.', 'e', 'E']) {
         let f: f64 = s.parse().unwrap();
         // f64 범위를 벗어나거나 유효숫자가 길면 원문 숫자를 그대로 낸다.
-        // Infinity 같은 읽을 수 없는 JSON 이나 긴 소수의 침묵 절삭을 막는다 (#758).
-        let sig = s.chars().filter(|c| c.is_ascii_digit()).count();
-        if f.is_finite() && sig <= 17 {
+        // Infinity 같은 읽을 수 없는 JSON 이나 긴 소수의 침묵 절삭을 막는다 (#758, #886).
+        let sig = significant_digits(&s);
+        // 언더플로(0 이 아닌 토큰이 f64 에서 0.0)로 값이 변조되면 원문을 보존한다 (#886).
+        if f.is_finite() && sig <= 17 && !(sig >= 1 && f == 0.0) {
             out.push_str(&py_float(f));
         } else {
             out.push_str(&s);
@@ -347,6 +360,28 @@ mod tests {
         assert_eq!(py_float(0.0001), "0.0001");
         assert_eq!(py_float(123456789012345.0), "123456789012345.0");
         assert_eq!(py_float(2.5e-7), "2.5e-07");
+    }
+    #[test]
+    fn number_serialization_ignores_zero_padding_and_exponent_digits() {
+        let d = |tok: &str| dumps(&serde_json::from_str::<Value>(tok).unwrap());
+        assert_eq!(d("1.000000000000000000"), "1.0");
+        assert_eq!(d("1.00000000000000e100"), "1e+100");
+        assert_eq!(d("0.000000000000000001"), "1e-18");
+        assert_eq!(d("1.2345678901234567890"), "1.2345678901234567890");
+        // 파이썬 json 왕복과 동일하게 유효숫자 17자리까지는 f64 repr, 18자리 이상과 비유한 범위는 원문 보존
+        assert_eq!(d("12345678901234567.0"), "1.2345678901234568e+16");
+        assert_eq!(d("123456789012345678.0"), "123456789012345678.0");
+        assert_eq!(d("1e400"), "1e+400");
+        // f64 언더플로로 0.0 이 되는 0 아닌 토큰은 원문 보존 (#886)
+        assert_eq!(d("1e-400"), "1e-400");
+        assert_eq!(d("-1e-400"), "-1e-400");
+        assert_eq!(
+            d(&format!("0.{}1", "0".repeat(330))),
+            format!("0.{}1", "0".repeat(330))
+        );
+        assert_eq!(d("0.0"), "0.0");
+        assert_eq!(significant_digits("1.2300e5"), 3);
+        assert_eq!(significant_digits("0.000"), 0);
     }
     #[test]
     fn digits() {

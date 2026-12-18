@@ -2,7 +2,8 @@
 use crate::py::{arr, dumps, js, py_strip, pyre, strip_all_ws, truthy, Obj};
 use crate::qty::{iv_intersect, iv_sub, iv_witness_nat, qual_template, quantities_ex, Iv, Win};
 use crate::rec::{
-    bool_field, dumps_get, field, get_truthy, head_chars, i, int_of, ksem_label, s, str_list,
+    bool_field, dumps_get, field, get_truthy, head_chars, i, int_of, item_of, ksem_label, s,
+    str_list,
 };
 use crate::shard::{Grouped, Kind};
 use num_bigint::BigInt;
@@ -505,6 +506,8 @@ impl Norm {
         let text = s(&v, "text").to_string();
         let modal = s(&v, "mod").to_string();
         check_modal(&modal);
+        // 법령 ID 는 문자열이어야 한다. 타입 혼동이 같은 위치 비교를 우회하지 않게 한다 (#886).
+        let _ = s(&v, "law");
         let law_name = s(&v, "law_name").to_string();
         let deleg: Vec<String> = match v.get("deleg") {
             None => Vec::new(),
@@ -558,8 +561,19 @@ impl Norm {
         };
         let qual_info = std::cell::OnceCell::new();
         let para = v.get("para").map_or(0, |p| int_of(p, "para"));
-        let item = v.get("item").map_or(0, |p| int_of(p, "item"));
-        let sent = v.get("sent").map(|p| int_of(p, "sent"));
+        assert!(para >= 0, "para 가 음수다: {para}");
+        let item = item_of(&v);
+        // idx·sent 음수는 art·para·item 과 같은 경계로 거부한다 (#886).
+        let idx_n = i(&v, "idx");
+        assert!(idx_n >= 0, "idx 가 음수다: {idx_n}");
+        let sent = match v.get("sent") {
+            None | Some(Value::Null) => None,
+            Some(p) => {
+                let s = int_of(p, "sent");
+                assert!(s >= 0, "sent 가 음수다: {s}");
+                Some(s)
+            }
+        };
         Norm {
             side: format!(
                 "{}, {}, {}, {}",
@@ -580,7 +594,7 @@ impl Norm {
             para_num: para,
             item,
             sent,
-            idx: dumps(field(&v, "idx")),
+            idx: idx_n.to_string(),
             role: s(&v, "role").to_string(),
             subj: dumps(field(&v, "subj")),
             act: dumps(field(&v, "act")),
@@ -889,14 +903,11 @@ fn same_art_override_targets(spec: &Norm, target: &Norm) -> bool {
 /// 예외 표지 문구를 가지며, 위치가 본칙 바로 뒤 인접 항이거나 인접 조다.
 /// 진짜 충돌을 숨기지 않기 위해 무조건 반대 양상이나 떨어진 조문은 간선으로 만들지 않는다.
 fn exception_of(general: &Norm, spec: &Norm) -> bool {
-    if general.law != spec.law
-        || general.art <= 0
-        || is_pos(&general.modal) == is_pos(&spec.modal)
+    if general.law != spec.law || general.art <= 0 || is_pos(&general.modal) == is_pos(&spec.modal)
     {
         return false;
     }
-    let conditional =
-        !spec.conds.is_empty() || !spec.excs.is_empty() || spec.role == "proviso";
+    let conditional = !spec.conds.is_empty() || !spec.excs.is_empty() || spec.role == "proviso";
     if !conditional {
         return false;
     }
@@ -937,8 +948,7 @@ fn exception_of(general: &Norm, spec: &Norm) -> bool {
     }
     if general.art == spec.art {
         // 같은 조: 예외는 본칙 바로 다음 항
-        return general.para_num > 0
-            && general.para_num.checked_add(1) == Some(spec.para_num);
+        return general.para_num > 0 && general.para_num.checked_add(1) == Some(spec.para_num);
     }
     // 인접 조: 뒤 조의 첫 항(또는 항 없음)만 본칙 바로 뒤로 본다.
     if spec.para_num > 1 {
@@ -1323,7 +1333,13 @@ pub fn check_norm_shard<W: Write>(path: &str, st: &mut Stats, out: &mut NormOut<
         check_group(&ns, st, out);
     }
     if env_flag("KLAW_NORM_TIME", false) {
-        eprintln!("{path}: key {:?} read {:?} new {:?} total {:?}", t1, tread, tnew, t0.elapsed());
+        eprintln!(
+            "{path}: key {:?} read {:?} new {:?} total {:?}",
+            t1,
+            tread,
+            tnew,
+            t0.elapsed()
+        );
     }
 }
 

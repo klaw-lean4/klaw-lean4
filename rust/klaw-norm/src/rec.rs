@@ -18,18 +18,28 @@ pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 pub fn int_of(v: &Value, what: &str) -> i128 {
+    // 참거짓을 정수 1/0 으로 접지 않는다. 타입 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
     match v {
         Value::Number(n) => n
             .to_string()
             .parse::<i128>()
             .unwrap_or_else(|_| panic!("{what} 가 정수가 아니다: {n}")),
-        Value::Bool(b) => *b as i128, // 파이썬 True == 1
         _ => panic!("{what} 가 정수가 아니다: {v}"),
     }
 }
 
 pub fn i(v: &Value, k: &str) -> i128 {
     int_of(field(v, k), k)
+}
+
+/// 호 없음: 키 누락과 null 을 모두 0 으로 본다 (파이썬 원본 계약, #886).
+pub fn item_of(v: &Value) -> i128 {
+    let item = match v.get("item") {
+        None | Some(Value::Null) => 0,
+        Some(it) => int_of(it, "item"),
+    };
+    assert!(item >= 0, "item 이 음수다: {item}");
+    item
 }
 
 /// n.get(k, []) 의 문자열 목록
@@ -54,6 +64,11 @@ pub fn get_truthy(v: &Value, k: &str) -> bool {
 /// ksem_label(r): r['art'], r.get('para'), r.get('item')
 pub fn ksem_label(v: &Value) -> String {
     let art = i(v, "art");
+    assert!(art >= 0, "art 가 음수다: {art}");
+    // 키가 존재하면 거짓값이나 섹션 분기라도 정수 타입과 음수 여부를 검증한다 (#886).
+    let para = v.get("para").map_or(0, |p| int_of(p, "para"));
+    assert!(para >= 0, "para 가 음수다: {para}");
+    let item = item_of(v);
     if art >= 100_000_000 {
         let k = art / 100_000_000;
         let sec = match k {
@@ -79,9 +94,7 @@ pub fn ksem_label(v: &Value) -> String {
             } else {
                 sec.to_string()
             };
-            if truthy(v.get("para")) {
-                let para = int_of(&v["para"], "para");
-                assert!(para > 0, "para 가 양수가 아니다: {para}");
+            if para > 0 {
                 out.push_str(&format!(" 문단 {para}"));
             }
             return out;
@@ -92,14 +105,10 @@ pub fn ksem_label(v: &Value) -> String {
     if r != 0 {
         out.push_str(&format!("의{r}"));
     }
-    if truthy(v.get("para")) {
-        let para = int_of(&v["para"], "para");
-        assert!(para > 0, "para 가 양수가 아니다: {para}");
+    if para > 0 {
         out.push_str(&format!(" 제{para}항"));
     }
-    if truthy(v.get("item")) {
-        let item = int_of(&v["item"], "item");
-        assert!(item > 0, "item 이 양수가 아니다: {item}");
+    if item > 0 {
         let (q, r) = item.div_mod_floor(&1000);
         if r != 0 {
             out.push_str(&format!(" 제{q}호의{r}"));
@@ -111,6 +120,7 @@ pub fn ksem_label(v: &Value) -> String {
 }
 
 pub fn label_art(art: i128) -> String {
+    assert!(art >= 0, "art 가 음수다: {art}");
     // 별표·서식 등 큰 조 코드는 ksem_label 과 같은 표기를 쓴다 (#758)
     if art >= 100_000_000 {
         let sec = match art / 100_000_000 {
