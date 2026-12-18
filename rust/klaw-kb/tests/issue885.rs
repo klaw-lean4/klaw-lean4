@@ -61,6 +61,29 @@ fn noun_candidates_reject_conjugations_josa_conditions_and_adverbs() {
         "경우이면",
         "설계도의",
         "학교에",
+        // 축약 활용형과 2음절 명사 머리 충돌 조사 결합 (#893).
+        "신고했다",
+        "신고됐다",
+        "신고돼야",
+        "옳지않다",
+        "사실입니까",
+        "신고의",
+        "신고도",
+        "규정의",
+        "토지가",
+        "사항만",
+        "제도로",
+        "금융제도로",
+        "설계도로",
+        "국무회의의",
+        "위원회의",
+        "위원회로",
+        "위원회로도",
+        "사업자가",
+        "사업자의",
+        "근로자가",
+        "신청인도",
+        "법무부의",
     ] {
         assert!(validate_noun(w, false).is_some(), "거부되어야 함: {w}");
     }
@@ -118,6 +141,8 @@ fn noun_candidates_reject_conjugations_josa_conditions_and_adverbs() {
         "강원특별자치도",
         "산누에",
         "이면",
+        "고속도로",
+        "의의",
     ] {
         assert_eq!(validate_noun(w, false), None, "허용되어야 함: {w}");
     }

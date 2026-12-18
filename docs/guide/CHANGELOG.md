@@ -5,8 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-18
 
-- [문장을 읽는 법(한·영) / sentence-layer] `knorm` 의 `…외에` 띄어쓰기 폐포가 `외에`·`이외에`의 조사 꼬리(`는`·`도`·`만`·`까지`·`라도`·`조차`·`마저` 등)와 관형격 `외의`·`이외의`까지 결정적으로 닫아 적용하고, 빈 `find`와 `find == to` 규칙을 로드 시점에 버리는 동작을 반영했습니다. (#885)
-- [sentence-layer] Documented that `knorm` deterministically closes `…외에` spacing rules across productive particle tails after `외에`/`이외에` as well as adnominal `외의`/`이외의`, and drops empty `find` or `find == to` rules at load time. (#885)
+- [문장을 읽는 법(한·영) / sentence-layer] `knorm` 의 `…외에` 띄어쓰기 폐포가 `외에`·`이외에`의 조사 꼬리(`는`·`도`·`만`·`까지`·`라도`·`조차`·`마저` 등)와 관형격 `외의`·`이외의`까지 결정적으로 닫아 적용하고, 빈 `find`, `find == to`, 앞뒤 공백 포함 규칙과 공백·쉼표 포함 명사를 로드 시점에 버리는 동작을 반영했습니다. (#885)
+- [sentence-layer] Documented that `knorm` deterministically closes `…외에` spacing rules across productive particle tails after `외에`/`이외에` as well as adnominal `외의`/`이외의`, and drops empty `find`, `find == to`, or leading/trailing-whitespace rules and whitespace/comma nouns at load time. (#885)
 
 - [수치 검사(한·영) / numeric-checks] `klaw-num` #867 수정(한도 하한 유지·빈 엄격 구간 비한도·`obj_rx` 하한·`같은 호칭` 경계·복수 조 인용·`동법`·약칭 정의 인용·assign 소수점/단서·호의N·기준 이름 낱말 경계·기준금액 상한 제외·`이내의 과태료`·`까지의 과태료`·`천억원` 단위·글머리/범위 하이픈·`원금`·과태료 절 합치기·조례 폴백 모호성·표 단위 억원과 빈 줄·`5배의 과태료`·깨진 토큰/상자 비│ 줄·입력 위치 검증·중복 호·문맥 전용 입력·`call` UTF-8·비정규수 `to_f64`)을 코드와 대조해 반영했습니다. (#867)
 - [numeric-checks] Documented the klaw-num #867 rules: lower bounds (including `obj_rx`), empty strict intervals, citation boundaries, parallel articles, `동법`, alias definitions, assign decimals/provisos, item branches, base-name word boundaries, threshold exclusion, `이내`/`까지` fine ceilings, `천억원` units, bullet/range hyphens, `원금`, joined ordinance clauses, fallback ambiguity, table units and blank lines, `5배` evasion forms, broken tokens and box lines, input location validation, duplicate items, context-only input, `call` UTF-8 lines, and subnormal `to_f64`. (#867)

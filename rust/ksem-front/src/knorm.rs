@@ -25,7 +25,12 @@ impl Table {
         if let Some(arr) = v.get("nouns").and_then(|x| x.as_array()) {
             for item in arr {
                 if let Some(n) = item.get("noun").and_then(|x| x.as_str()) {
-                    if !n.trim().is_empty() && !n.chars().any(|c| c.is_whitespace() || c == ',') {
+                    if !n.trim().is_empty()
+                        && !py::strip(n).is_empty()
+                        && !n
+                            .chars()
+                            .any(|c| c.is_whitespace() || py::is_space(c) || c == ',')
+                    {
                         nouns.insert(n.to_string());
                     }
                 }
@@ -42,7 +47,14 @@ impl Table {
                     // 공백 정규화까지 유발한다. 앞뒤 공백 포함 find·to 도 항등 치환·경계
                     // 검사 누락으로 같은 오작동을 하므로 `kterm`과 같은 조건으로 거른다
                     // (#885, #893).
-                    if f.is_empty() || t.is_empty() || f != f.trim() || t != t.trim() || f == t {
+                    if f.is_empty()
+                        || t.is_empty()
+                        || f != f.trim()
+                        || t != t.trim()
+                        || f != py::strip(f)
+                        || t != py::strip(t)
+                        || f == t
+                    {
                         continue;
                     }
                     to.insert(f.to_string(), t.to_string());

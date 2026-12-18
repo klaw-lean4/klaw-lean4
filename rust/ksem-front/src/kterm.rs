@@ -308,12 +308,22 @@ impl TermTable {
 /// 명사 규칙은 어절 단위 `match_nouns` 가 실제로 적중할 수 있는 형태만 남긴다 (#885).
 /// 공백·쉼표를 품은 명사는 어절로 쪼개지므로 영원히 적중하지 않고 활성 규칙으로만 잡힌다.
 fn is_valid_noun(n: &str) -> bool {
-    !n.trim().is_empty() && !n.chars().any(|c| c.is_whitespace() || c == ',')
+    !n.trim().is_empty()
+        && !py::strip(n).is_empty()
+        && !n
+            .chars()
+            .any(|c| c.is_whitespace() || py::is_space(c) || c == ',')
 }
 
 /// 치환 규칙은 빈/앞뒤 공백 포함 find·to 와 같은 말의 치환을 거르지 않으면 오작동한다 (#885).
 fn is_valid_sub(f: &str, t: &str) -> bool {
-    !f.is_empty() && !t.is_empty() && f == f.trim() && t == t.trim() && f != t
+    !f.is_empty()
+        && !t.is_empty()
+        && f == f.trim()
+        && t == t.trim()
+        && f == py::strip(f)
+        && t == py::strip(t)
+        && f != t
 }
 
 /// 기본 내장 `data/kb_term_rules.json`에 활성 규칙이 있는지 확인한다.
