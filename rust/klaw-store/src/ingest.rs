@@ -47,6 +47,142 @@ pub struct StoredConflict {
     pub lean_theorem: String,
 }
 
+/// 판례 메타데이터 1건 (`cases.v{N}.jsonl`, #922).
+///
+/// 원본 스냅샷 판례 XML(`PrecService`)에서 읽은 값만 담는다. 원본에 없는 칸은 빈 문자열이며
+/// 지어내지 않는다. `decided_on`은 선고일자(`YYYYMMDD` 원문 그대로), `holding`은 판시사항이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCaseMeta {
+    pub law_id: String,
+    #[serde(default)]
+    pub case_no: String,
+    #[serde(default)]
+    pub case_name: String,
+    #[serde(default)]
+    pub court: String,
+    #[serde(default)]
+    pub decided_on: String,
+    #[serde(default)]
+    pub judgment_type: String,
+    #[serde(default)]
+    pub case_type: String,
+    #[serde(default)]
+    pub holding: String,
+    #[serde(default)]
+    pub cited_statutes: String,
+    #[serde(default)]
+    pub cited_cases: String,
+}
+
+/// XML 태그 본문을 꺼낸다(CDATA 해제·`<br/>` 줄바꿈·기본 엔티티 해제).
+fn xml_tag_text(xml: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = xml.find(&open) else {
+        return String::new();
+    };
+    let rest = &xml[start + open.len()..];
+    let Some(end) = rest.find(&close) else {
+        return String::new();
+    };
+    let mut body = rest[..end].trim().to_string();
+    if let Some(inner) = body
+        .strip_prefix("<![CDATA[")
+        .and_then(|b| b.strip_suffix("]]>"))
+    {
+        body = inner.trim().to_string();
+    }
+    body = body
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    body.trim().to_string()
+}
+
+/// 스냅샷 판례 디렉터리(`body/*.xml` 또는 `*.xml`)에서 판례 메타데이터를 수집한다(#922).
+///
+/// 판례 XML이 아닌 파일은 건너뛴다. 같은 `law_id`가 겹치면 먼저 읽은 것을 유지하고,
+/// 결과는 `law_id` 오름차순으로 결정적이다.
+pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String> {
+    let body_dir = meta_dir.join("body");
+    let scan_dir = if body_dir.is_dir() { body_dir } else { meta_dir.to_path_buf() };
+    let mut files: Vec<PathBuf> = fs::read_dir(&scan_dir)
+        .map_err(|e| format!("판례 메타 디렉터리 읽기 실패 {}: {e}", scan_dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
+        .collect();
+    files.sort();
+    let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
+    for f in files {
+        let xml = fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        if !xml.contains("PrecService") && !xml.contains("판례정보일련번호") {
+            continue;
+        }
+        let serial = {
+            let tag_serial = xml_tag_text(&xml, "판례정보일련번호");
+            if !tag_serial.is_empty() {
+                tag_serial
+            } else {
+                f.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            }
+        };
+        if serial.is_empty() {
+            continue;
+        }
+        let law_id = format!("PREC{serial}");
+        by_id.entry(law_id.clone()).or_insert_with(|| StoredCaseMeta {
+            law_id,
+            case_no: xml_tag_text(&xml, "사건번호"),
+            case_name: xml_tag_text(&xml, "사건명"),
+            court: xml_tag_text(&xml, "법원명"),
+            decided_on: xml_tag_text(&xml, "선고일자"),
+            judgment_type: xml_tag_text(&xml, "판결유형"),
+            case_type: xml_tag_text(&xml, "사건종류명"),
+            holding: xml_tag_text(&xml, "판시사항"),
+            cited_statutes: xml_tag_text(&xml, "참조조문"),
+            cited_cases: xml_tag_text(&xml, "참조판례"),
+        });
+    }
+    Ok(by_id.into_values().collect())
+}
+
+/// 판례 메타데이터 입력 지문: 목록 파일 해시(없으면 빈 해시).
+fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"case_meta\0");
+    for rel in ["manifest.jsonl", "catalog.jsonl"] {
+        let p = meta_dir.join(rel);
+        if p.is_file() {
+            hash_file_into(&mut h, &format!("case_meta:{rel}"), &p)?;
+        }
+    }
+    let d = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    for c in cases {
+        serde_json::to_writer(&mut buf, c).map_err(|e| e.to_string())?;
+        buf.push(b'\n');
+    }
+    Ok(buf)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredUnitSurface {
     pub idx: u32,
@@ -256,6 +392,7 @@ fn compute_ingest_fingerprint(
     build_out: &Path,
     store_dir: &Path,
     snap_date: &str,
+    case_meta_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
     h.update(b"KLW_INGEST_FP_V1\0");
@@ -356,6 +493,17 @@ fn compute_ingest_fingerprint(
         for sp in sem_files {
             let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
             hash_file_into(&mut h, &format!("sem:{fname}"), &sp)?;
+        }
+    }
+
+    // 판례 메타 입력이 바뀌면(또는 새로 붙으면) 재적재해야 한다(#922).
+    if let Some(meta_dir) = case_meta_dir {
+        h.update(b"case_meta\0");
+        for rel in ["manifest.jsonl", "catalog.jsonl"] {
+            let p = meta_dir.join(rel);
+            if p.is_file() {
+                hash_file_into(&mut h, &format!("case_meta:{rel}"), &p)?;
+            }
         }
     }
 
@@ -524,7 +672,17 @@ pub fn ingest_build_dir(
     store_dir: &Path,
     snap_date_override: Option<&str>,
 ) -> Result<StoreManifest, String> {
-    ingest_build_dir_with_kind(build_out, store_dir, snap_date_override, None)
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, None, None)
+}
+
+/// 판례 메타데이터(스냅샷 판례 디렉터리)까지 함께 적재하는 진입점(#922).
+pub fn ingest_build_dir_with_case_meta(
+    build_out: &Path,
+    store_dir: &Path,
+    snap_date_override: Option<&str>,
+    case_meta_dir: Option<&Path>,
+) -> Result<StoreManifest, String> {
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, None, case_meta_dir)
 }
 
 /// 종류(`kind_override`, 예: `admrul`·`ordin`)를 지정해 적재한다. 종류가 비어 있는 법령 중
@@ -535,6 +693,17 @@ pub fn ingest_build_dir_with_kind(
     store_dir: &Path,
     snap_date_override: Option<&str>,
     kind_override: Option<&str>,
+) -> Result<StoreManifest, String> {
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, kind_override, None)
+}
+
+/// 종류 지정(#925)과 판례 메타데이터(#922)를 함께 받는 적재 진입점.
+pub fn ingest_build_dir_with_options(
+    build_out: &Path,
+    store_dir: &Path,
+    snap_date_override: Option<&str>,
+    kind_override: Option<&str>,
+    case_meta_dir: Option<&Path>,
 ) -> Result<StoreManifest, String> {
     if !build_out.is_dir() {
         return Err(format!("빌드 출력 디렉터리가 없습니다: {}", build_out.display()));
@@ -552,11 +721,16 @@ pub fn ingest_build_dir_with_kind(
         .unwrap_or_else(|| "2026-12-14".into());
 
     // 샤드 빌드이거나 종류 지정이 있으면 새 지문 방식을 쓰고, 그 외에는 기존 방식을 유지해
-    // 기존 하위 스토어가 불필요하게 재적재되지 않게 한다.
+    // 기존 하위 스토어가 불필요하게 재적재되지 않게 한다. 판례 메타데이터가 붙으면
+    // 기존 지문에 메타데이터 목록 해시를 섞어 재적재를 강제한다(#922).
     let ingest_fp = if roots.len() > 1 || kind_override.is_some() {
-        compute_ingest_fingerprint_roots(&roots, &snap_date, kind_override)?
+        let base = compute_ingest_fingerprint_roots(&roots, &snap_date, kind_override)?;
+        match case_meta_dir {
+            Some(dir) => format!("{base}:case_meta:{}", case_meta_fingerprint(dir)?),
+            None => base,
+        }
     } else {
-        compute_ingest_fingerprint(build_out, store_dir, &snap_date)?
+        compute_ingest_fingerprint(build_out, store_dir, &snap_date, case_meta_dir)?
     };
     if let Ok(prev) = load_current_manifest(store_dir) {
         if prev.laws_count > 0
@@ -1289,6 +1463,15 @@ pub fn ingest_build_dir_with_kind(
     abrv_cands.push(store_dir.join("_ls_abrv.jsonl"));
     let abrv_set =
         collect_abbreviations_from_sources(&abrv_cands, &bare_to_law_id, &law_map)?;
+    let cases_vec: Vec<StoredCaseMeta> = match case_meta_dir {
+        Some(dir) => collect_case_meta(dir)?,
+        None => Vec::new(),
+    };
+    let cases_bytes_opt = if cases_vec.is_empty() {
+        None
+    } else {
+        Some(case_meta_bytes(&cases_vec)?)
+    };
     let abrv_bytes_opt = if abrv_set.is_empty() {
         None
     } else {
@@ -1350,6 +1533,9 @@ pub fn ingest_build_dir_with_kind(
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
             abbreviations_bytes: abrv_bytes_opt.as_deref(),
+            cases_bytes: cases_bytes_opt
+                .as_deref()
+                .map(|b| (cases_vec.len(), b)),
             ingest_fingerprint: Some(ingest_fp),
             ..Default::default()
         },
@@ -1665,6 +1851,24 @@ pub fn merge_sub_stores(
             merged_abrvs.insert(a);
         }
     }
+    // 판례 메타데이터 병합(#922): 하위 스토어 cases 파일을 law_id 기준 중복 제거해 합친다.
+    let mut merged_cases: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
+    for (sd, sm) in &sub_loaded {
+        if let Some(cf) = &sm.cases_file {
+            read_jsonl_for_each(&sd.join(cf), |v| {
+                let row: StoredCaseMeta = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                merged_cases.entry(row.law_id.clone()).or_insert(row);
+                Ok(())
+            })?;
+        }
+    }
+    let merged_cases_vec: Vec<StoredCaseMeta> = merged_cases.into_values().collect();
+    let merged_cases_bytes = if merged_cases_vec.is_empty() {
+        None
+    } else {
+        Some(case_meta_bytes(&merged_cases_vec)?)
+    };
+
     let merged_abrv_bytes = if merged_abrvs.is_empty() {
         None
     } else {
@@ -1724,6 +1928,9 @@ pub fn merge_sub_stores(
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
             abbreviations_bytes: merged_abrv_bytes.as_deref(),
+            cases_bytes: merged_cases_bytes
+                .as_deref()
+                .map(|b| (merged_cases_vec.len(), b)),
             ..Default::default()
         },
     )
@@ -1832,7 +2039,29 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
-    fn write_shard_fixture(root: &Path) {
+    #[test]
+    fn collect_case_meta_reads_prec_xml_and_skips_others() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let body = root.join("prec/body");
+        fs::create_dir_all(&body).unwrap();
+        fs::write(
+            body.join("207120.xml"),
+            "<PrecService><판례정보일련번호>207120</판례정보일련번호><사건명><![CDATA[도로교통법위반]]></사건명><사건번호>2019도1503</사건번호><선고일자>20190411</선고일자><법원명>대법원</법원명><사건종류명>형사</사건종류명><판결유형>판결</판결유형><판시사항><![CDATA[주·정차된 차만 손괴한 경우<br/>제외된다]]></판시사항><참조조문><![CDATA[도로교통법 제148조]]></참조조문><참조판례><![CDATA[]]></참조판례></PrecService>",
+        )
+        .unwrap();
+        fs::write(body.join("1.xml"), "<LawService><법령명>시험법</법령명></LawService>").unwrap();
+        let cases = collect_case_meta(&root.join("prec")).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].law_id, "PREC207120");
+        assert_eq!(cases[0].case_no, "2019도1503");
+        assert_eq!(cases[0].court, "대법원");
+        assert_eq!(cases[0].decided_on, "20190411");
+        assert_eq!(cases[0].holding, "주·정차된 차만 손괴한 경우\n제외된다");
+        assert_eq!(cases[0].cited_cases, "");
+    }
+
+        fn write_shard_fixture(root: &Path) {
         // 자치법규 샤드 빌드 축소판: 샤드마다 자기 법령 1건 + 문맥 법령(000001) 공통.
         for (shard, own, name) in [
             ("p00", "2000001", "가시 안전 조례"),

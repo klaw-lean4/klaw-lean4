@@ -1,4 +1,4 @@
-export type TabId = "law-focus" | "workers" | "pipeline" | "corpus" | "metrics";
+export type TabId = "law-focus" | "cases" | "workers" | "pipeline" | "corpus" | "metrics";
 
 export type GpuBackendOption = "auto" | "cuda" | "rocm" | "vulkan" | "wgpu" | "cpu";
 
@@ -192,4 +192,48 @@ export interface MetricsSummary {
     queued_jobs: number;
     running_jobs: number;
   };
+}
+
+export interface CaseSummary {
+  law_id: string;
+  case_no: string;
+  case_name: string;
+  court: string;
+  decided_on: string | null;
+  judgment_type: string;
+  case_type: string;
+  holding_excerpt: string;
+}
+
+export interface CaseListResponse {
+  total: number;
+  items: CaseSummary[];
+}
+
+export interface CaseSection {
+  title: string;
+  text: string;
+}
+
+export interface CaseCitedLaw {
+  law_id: string;
+  name: string;
+  kind: string;
+  level: string;
+}
+
+export interface CaseDetail {
+  law_id: string;
+  case_no: string;
+  case_name: string;
+  court: string;
+  decided_on: string | null;
+  judgment_type: string;
+  case_type: string;
+  holding: string;
+  cited_statutes: string;
+  cited_cases: string;
+  sections: CaseSection[];
+  cited_laws: CaseCitedLaw[];
+  findings: VerifyFinding[];
 }

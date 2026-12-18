@@ -183,6 +183,7 @@ export function LawFocusView() {
               <option value="law">법령 (법률·시행령·부령)</option>
               <option value="admrul">행정규칙</option>
               <option value="ordin">자치법규</option>
+              <option value="prec">판례</option>
             </select>
             <label className="flex items-center gap-1.5 rounded-xl border border-input bg-secondary/70 px-2.5 py-1.5">
               <Clock className="w-3.5 h-3.5 text-muted-foreground shrink-0" />

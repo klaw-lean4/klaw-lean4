@@ -9,6 +9,8 @@ import {
 } from "../data/snapshot";
 import type {
   ArticleItem,
+  CaseDetail,
+  CaseListResponse,
   FindingDetail,
   ImpactClosureResponse,
   LawVersion,
@@ -321,6 +323,22 @@ export async function submitReview(
     id: `rev-${Date.now().toString(36)}`,
     created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
   };
+}
+
+export async function searchCases(
+  query: string,
+  limit: number,
+  offset: number
+): Promise<CaseListResponse | null> {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set("q", query.trim());
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  return fetchJson<CaseListResponse>(`/v1/cases?${params.toString()}`);
+}
+
+export async function getCaseDetail(lawId: string): Promise<CaseDetail | null> {
+  return fetchJson<CaseDetail>(`/v1/cases/${encodeURIComponent(lawId)}`);
 }
 
 export interface DeleteWorkerResult {
