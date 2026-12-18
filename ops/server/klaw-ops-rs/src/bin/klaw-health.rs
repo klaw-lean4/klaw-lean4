@@ -5,14 +5,13 @@
 //! Remote Control 실행 실패를 기록하며, 미리보기(`--dry-run`) 종료 코드에 발견한 이상을 싣는다 (#733).
 
 use klaw_ops::{
-    discord_configured, env_contract, home_dir, notify_discord, one_line, parse_json, read_env_file,
-    run_cmd,
-    write_atomic, JVal, GREEN, YELLOW,
+    discord_configured, env_contract, home_dir, notify_discord, one_line, parse_json,
+    read_env_file_bounded, read_file_bounded, run_cmd, write_atomic, JVal, GREEN, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process;
 use std::thread;
 use std::time::Duration;
@@ -22,6 +21,31 @@ const DEFAULT_STARTING_GRACE_SECS: f64 = 300.0;
 /// 알림 본문에 이름을 나열하는 상한. 넘치면 "외 N개".
 const LIST_NAMES: usize = 12;
 const DETAIL_CHARS: usize = 200;
+const CONFIG_MAX_BYTES: usize = 64 * 1024;
+const STATE_MAX_BYTES: usize = 256 * 1024;
+
+fn load_health_config(home: &Path) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut cfg = BTreeMap::new();
+    let mut errors = Vec::new();
+    let cfg_dir = home.join(".config/klaw");
+    match read_env_file_bounded(&cfg_dir.join("health.env"), CONFIG_MAX_BYTES) {
+        Ok(Some(m)) => cfg = m,
+        Ok(None) => {}
+        Err(e) => errors.push(format!(
+            "health.env 를 읽지 못함: {}",
+            one_line(&e.to_string(), DETAIL_CHARS)
+        )),
+    }
+    for name in ["discord.env", "discord-bot.env", "dcard.env"] {
+        if let Err(e) = read_env_file_bounded(&cfg_dir.join(name), CONFIG_MAX_BYTES) {
+            errors.push(format!(
+                "{name} 를 읽지 못함: {}",
+                one_line(&e.to_string(), DETAIL_CHARS)
+            ));
+        }
+    }
+    (cfg, errors)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HealthOpts {
@@ -254,7 +278,7 @@ fn rc_entry(path: &Path) -> RcEntry {
 
 /// Remote Control 점검. `rc_start` 는 `klaw-rc-start --dry-run` 을 부른다.
 fn check_remote_control(
-    rc_start: &PathBuf,
+    rc_start: &Path,
     dry: bool,
     fine: &mut Vec<String>,
     fixed: &mut Vec<String>,
@@ -336,13 +360,21 @@ impl Watch {
     }
 }
 
-/// 종료 코드 계약: 이상을 찾아 스스로 알렸으면 1(`klaw-unit-failure` 가 중복이라
-/// 건너뜀), 이상이 있는데 알림이 나가지 못했으면 2(핸들러가 대신 알림), 이상이
-/// 없으면 0. 상태 저장 실패만으로는 1 이다(#809 리뷰).
+/// 종료 코드 계약 (#809 리뷰, #887):
+///
+/// - 0: 이상 없음(상태 저장 정상)
+/// - 1: 이상을 찾아 **실제로** 스스로 알렸다. `klaw-unit-failure` 는 이 경우만 중복이라 건너뛴다.
+/// - 2: 이상이 있는데 알림이 나가지 못했다 → 핸들러가 대신 알린다.
+/// - 3: 상태 저장 실패 → 알렸다고 볼 수 없으므로 핸들러가 알린다.
+///
+/// 예전에는 상태 저장 실패도 1 이라, 알린 내용이 없는데도 핸들러가 자체 보고로 오인해
+/// 억제했다(#887).
 fn exit_code(problems: bool, state_failed: bool, notify_failed: bool) -> i32 {
     if problems && notify_failed {
         2
-    } else if problems || state_failed {
+    } else if state_failed {
+        3
+    } else if problems {
         1
     } else {
         0
@@ -391,7 +423,7 @@ fn main() {
     let dry = opts.dry;
     let quiet = opts.quiet;
     let home = home_dir();
-    let cfg = read_env_file(&home.join(".config/klaw/health.env"));
+    let (cfg, cfg_errors) = load_health_config(&home);
     let state_path = home.join(".local/state/klaw/health.json");
     let rc_start = home.join(".local/bin/klaw-rc-start");
 
@@ -401,7 +433,9 @@ fn main() {
         .unwrap_or_default();
 
     let grace = starting_grace_secs();
-    let scan = resident_units(&skip);
+    let mut scan = resident_units(&skip);
+    let cfg_read_failed = !cfg_errors.is_empty();
+    scan.errors.extend(cfg_errors);
     let (mut fixed, mut broken, mut fine, mut starting) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
@@ -456,7 +490,7 @@ fn main() {
     let scan_failed = !scan.errors.is_empty();
     let problems = !broken.is_empty() || scan_failed || watch != Watch::Ok;
 
-    let mut st: BTreeMap<String, JVal> = fs::read_to_string(&state_path)
+    let mut st: BTreeMap<String, JVal> = read_file_bounded(&state_path, STATE_MAX_BYTES)
         .ok()
         .and_then(|s| parse_json(&s))
         .and_then(|v| v.as_obj().cloned())
@@ -465,12 +499,23 @@ fn main() {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let first = st.get("boot").and_then(JVal::as_str) != Some(bid.as_str());
+    let discord_on = discord_configured(&cfg);
+    let first_local = st.get("boot").and_then(JVal::as_str) != Some(bid.as_str());
+    let first_discord =
+        discord_on && st.get("discord_boot").and_then(JVal::as_str) != Some(bid.as_str());
+    let first = first_local || first_discord;
     let watch_before = st
         .get("watch")
         .and_then(JVal::as_str)
         .map(Watch::from_str)
         .unwrap_or(Watch::Ok);
+    let discord_watch_matches = st.get("discord_boot").and_then(JVal::as_str)
+        == Some(bid.as_str())
+        && st
+            .get("discord_watch")
+            .and_then(JVal::as_str)
+            .map(Watch::from_str)
+            == Some(watch);
 
     for e in &scan.errors {
         println!("klaw-health: {e}");
@@ -505,11 +550,14 @@ fn main() {
 
     let notify_needed = first
         || watch != watch_before
+        || (discord_on && !discord_watch_matches)
         || !fixed.is_empty()
         || !broken.is_empty()
         || scan_failed;
     let mut state_failed = false;
-    let mut notify_failed = false;
+    // Discord 가 꺼져 있거나 이전 실행에서 보내지 못한 이상 상태가 이어지면
+    // 스스로 Discord 로 알린 적이 없으므로 종료 코드 1(자체 보고 완료)로 끝내지 않는다(#887).
+    let mut notify_failed = problems && !discord_watch_matches;
     if notify_needed {
         let ok = !problems;
         let title = report_title(first, watch, ok, fixed.is_empty(), starting.is_empty());
@@ -530,10 +578,18 @@ fn main() {
         let posted = notify_discord(&cfg, &title, if ok { GREEN } else { YELLOW }, &lines);
         // 알림이 실제로 나가지 못하면(전송 실패든 이 설정에 Discord 가 없든)
         // 스스로 알린 것이 아니므로 종료 코드 2 로 갈라 핸들러가 대신 알린다.
+        // 상태 저장 실패는 exit_code 가 3 으로 갈라 자체 보고(1)와 구분한다(#887).
         notify_failed = !posted;
-        if posted || !discord_configured(&cfg) {
-            st.insert("boot".to_string(), JVal::Str(bid));
+        if posted || (!discord_on && !cfg_read_failed) {
+            st.insert("boot".to_string(), JVal::Str(bid.clone()));
             st.insert("watch".to_string(), JVal::Str(watch.as_str().to_string()));
+            if posted {
+                st.insert("discord_boot".to_string(), JVal::Str(bid));
+                st.insert(
+                    "discord_watch".to_string(),
+                    JVal::Str(watch.as_str().to_string()),
+                );
+            }
             if let Err(e) = write_atomic(&state_path, &JVal::Obj(st).to_json()) {
                 eprintln!(
                     "klaw-health: 상태 저장 실패: {} — 다음 실행이 같은 점검을 되풀이합니다",
@@ -613,8 +669,11 @@ mod tests {
         // 이상 없음: 알림(부팅 보고 등) 실패만으로는 실패로 치지 않는다.
         assert_eq!(exit_code(false, false, true), 0);
         assert_eq!(exit_code(false, false, false), 0);
-        // 상태 저장 실패는 기존대로 1.
-        assert_eq!(exit_code(false, true, false), 1);
+        // 상태 저장 실패는 자체 보고(1)와 구분되는 3 이다 (#887).
+        assert_eq!(exit_code(false, true, false), 3);
+        assert_eq!(exit_code(false, true, true), 3);
+        assert_eq!(exit_code(true, true, false), 3);
+        assert_eq!(exit_code(true, true, true), 2);
     }
 
     #[test]

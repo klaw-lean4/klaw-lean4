@@ -743,20 +743,10 @@ fn main() {
     let relief_enabled = parse_flag(cfg.get("RELIEF").map(String::as_str)).unwrap_or(true);
     let state_path = home.join(".local/state/klaw/status.json");
     let mut exit_code = 0;
-    let mut st: BTreeMap<String, JVal> = match load_state(&state_path) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("klaw-status: {e}");
-            if mode == StatusMode::Check {
-                // 얼린 유닛 목록을 잃은 채로 덮어쓰면 다시는 녹일 수 없다.
-                eprintln!("klaw-status: 상태 파일을 고치기 전에는 --check 를 돌리지 않습니다");
-                std::process::exit(1);
-            }
-            BTreeMap::new()
-        }
-    };
 
     // `--check` 가 겹쳐 돌면 상태 파일을 서로 덮어쓰고 알림이 중복된다(#735).
+    // 상태 읽기는 반드시 잠금 뒤에 해야 한다: 잠금 전에 읽은 낡은 사본으로 판정·덮어쓰면
+    // 전이·알림 시각과 얼린 유닛 목록이 유실된다 (#911).
     let _lock = if mode == StatusMode::Check {
         let lock_path = home.join(".local/state/klaw/status.lock");
         if let Some(dir) = lock_path.parent() {
@@ -777,6 +767,19 @@ fn main() {
         }
     } else {
         None
+    };
+
+    let mut st: BTreeMap<String, JVal> = match load_state(&state_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("klaw-status: {e}");
+            if mode == StatusMode::Check {
+                // 얼린 유닛 목록을 잃은 채로 덮어쓰면 다시는 녹일 수 없다.
+                eprintln!("klaw-status: 상태 파일을 고치기 전에는 --check 를 돌리지 않습니다");
+                std::process::exit(1);
+            }
+            BTreeMap::new()
+        }
     };
 
     let now = now_unix();
