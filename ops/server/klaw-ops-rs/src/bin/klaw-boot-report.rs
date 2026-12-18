@@ -5,7 +5,6 @@
 //! 키워드는 낱말 경계로 보고, 가장 최근 줄을 남긴다 (#733).
 
 use klaw_ops::{home_dir, notify_discord, one_line, read_env_file, run_cmd, GREEN, YELLOW};
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::process;
@@ -51,6 +50,30 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(opts)
+}
+
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 알림·종료 코드를 해치지 않는다(#904).
+fn print_safe(title: &str, lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(w, "{title}");
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -258,7 +281,14 @@ fn boot_id() -> String {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("{USAGE}");
+            process::exit(2);
+        }
+    };
     let opts = match parse_args(&args) {
         Ok(o) if o.help => {
             println!("{USAGE}");
@@ -281,15 +311,23 @@ fn main() {
     lines.extend(prev_lines);
     let title = title_for(&prev);
 
-    println!("{title}");
-    for l in &lines {
-        println!("{l}");
-    }
-    if !opts.dry {
-        notify_discord(&cfg, &title, if problem { YELLOW } else { GREEN }, &lines);
-    }
-    if problem {
-        process::exit(1);
+    // 알림을 먼저 보낸다. 예전에는 인쇄가 먼저라 stdout 이 닫혀 있으면 알림이 나가지 않고,
+    // 전송 실패를 받지 않아 종료 코드 0 이 되었다(#904).
+    // 종료 코드: 0 정상, 1 지난 부팅 오류, 2 인자 오류, 3 알림 전송 실패, 4 오류+전송 실패.
+    let notify_failed = if opts.dry {
+        false
+    } else {
+        !notify_discord(&cfg, &title, if problem { YELLOW } else { GREEN }, &lines)
+    };
+    print_safe(&title, &lines);
+    let code = match (problem, notify_failed) {
+        (true, true) => 4,
+        (false, true) => 3,
+        (true, false) => 1,
+        (false, false) => 0,
+    };
+    if code != 0 {
+        process::exit(code);
     }
 }
 

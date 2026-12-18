@@ -346,11 +346,6 @@ struct Head {
     context: Value,
 }
 
-#[derive(Deserialize)]
-struct WrappedHead {
-    law: Option<Head>,
-}
-
 pub fn is_kept_law(l: &Law) -> bool {
     if l.is_context() {
         return false;
@@ -359,33 +354,35 @@ pub fn is_kept_law(l: &Law) -> bool {
     is_national(&ln) || LOCAL.contains(&ln.as_str())
 }
 
+/// 한 줄을 읽은 결과. 깨진 줄·`err` 래퍼를 비대상 법령과 구분 없이 버리지 않는다(#904).
+enum Kept {
+    Law(Law),
+    Skip,
+    ErrLine { file: String, err: String },
+}
+
 /// 법령 이름과 context 만 먼저 읽어 국세·지방세 법령만 다 읽는다.
-fn read_kept(line: &str) -> Option<Law> {
-    let head = match serde_json::from_str::<Head>(line) {
-        Ok(h) => Some(h),
-        Err(_) => serde_json::from_str::<WrappedHead>(line).ok().and_then(|w| w.law),
-    };
-    let head = head?;
-    if truthy(&head.context) {
-        return None;
-    }
-    let ln: String = head.name.chars().filter(|&c| !is_space(c)).collect();
-    if !(is_national(&ln) || LOCAL.contains(&ln.as_str())) {
-        return None;
-    }
-    match Law::read_line(line, false).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2)
-    }) {
-        crate::law::Line::Law(l) => Some(*l),
-        crate::law::Line::ErrLine { file, err } => {
-            if file.is_empty() {
-                eprintln!("klaw-xml 이 남긴 err: {err}");
-            } else {
-                eprintln!("klaw-xml 이 남긴 err ({file}): {err}");
-            }
-            std::process::exit(2)
+/// 그 밖의 모양(래퍼 `err` 줄·깨진 JSON)은 `Law::read_line` 으로 보내 다른 하위 명령과
+/// 같은 규칙으로 분류한다.
+fn read_kept(line: &str, linen: usize) -> Result<Kept, String> {
+    if let Ok(head) = serde_json::from_str::<Head>(line) {
+        if truthy(&head.context) {
+            return Ok(Kept::Skip);
         }
+        let ln: String = head.name.chars().filter(|&c| !is_space(c)).collect();
+        if !(is_national(&ln) || LOCAL.contains(&ln.as_str())) {
+            return Ok(Kept::Skip);
+        }
+    }
+    match Law::read_line(line, false).map_err(|e| format!("입력 {linen}번째 줄: {e}"))? {
+        crate::law::Line::Law(l) => {
+            if is_kept_law(&l) {
+                Ok(Kept::Law(*l))
+            } else {
+                Ok(Kept::Skip)
+            }
+        }
+        crate::law::Line::ErrLine { file, err } => Ok(Kept::ErrLine { file, err }),
     }
 }
 
@@ -477,14 +474,20 @@ pub fn main(args: &[String]) {
     // 국세·지방세 법령만 입력 순서대로 남긴다
     let mut kept: Vec<Law> = Vec::new();
     let mut lines = input.lines();
+    let mut lineno = 0usize;
+    let mut total_lines = 0usize;
+    let mut err_lines = 0usize;
+    let mut err_printed = 0usize;
+    const ERR_PRINT_LIMIT: usize = 20;
     loop {
-        let mut win = Vec::with_capacity(WINDOW);
+        let mut win: Vec<(usize, String)> = Vec::with_capacity(WINDOW);
         for l in lines.by_ref() {
             let l = l.unwrap_or_else(|e| crate::die_msg(&format!("--laws {laws_path} 를 읽지 못했습니다: {e}")));
             if l.trim().is_empty() {
                 continue;
             }
-            win.push(l);
+            lineno += 1;
+            win.push((lineno, l));
             if win.len() == WINDOW {
                 break;
             }
@@ -492,8 +495,42 @@ pub fn main(args: &[String]) {
         if win.is_empty() {
             break;
         }
-        let res: Vec<Option<Law>> = win.par_iter().map(|l| read_kept(l)).collect();
-        kept.extend(res.into_iter().flatten());
+        let res: Vec<Result<Kept, String>> =
+            win.par_iter().map(|(n, l)| read_kept(l, *n)).collect();
+        // 병렬 처리 중에 프로세스를 죽이지 않고 입력 차례대로 첫 실패에서 멈춘다.
+        for r in res {
+            match r {
+                Err(e) => crate::die_msg(&e),
+                Ok(Kept::Law(l)) => {
+                    total_lines += 1;
+                    kept.push(l);
+                }
+                Ok(Kept::Skip) => total_lines += 1,
+                Ok(Kept::ErrLine { file, err }) => {
+                    total_lines += 1;
+                    err_lines += 1;
+                    err_printed += 1;
+                    if err_printed <= ERR_PRINT_LIMIT {
+                        let where_ = if file.is_empty() {
+                            format!("klaw-xml 이 남긴 err: {err}")
+                        } else {
+                            format!("klaw-xml 이 남긴 err ({file}): {err}")
+                        };
+                        eprintln!("경고: {where_} (이 법령은 개정 영향에서 빠집니다)");
+                    }
+                }
+            }
+        }
+    }
+    if err_printed > ERR_PRINT_LIMIT {
+        eprintln!(
+            "경고: klaw-xml 이 남긴 err 가 더 있습니다 (앞 {ERR_PRINT_LIMIT}개만 알렸습니다, 모두 {err_lines}건)"
+        );
+    }
+    if kept.is_empty() {
+        crate::die_msg(&format!(
+            "입력에 국세·지방세 대상 법령이 없습니다: {laws_path} (줄 {total_lines}건 가운데 err {err_lines}건, 읽은 법령 0건)"
+        ));
     }
     let summary = run_with_kept(&kept, &out, no_lean).unwrap_or_else(|e| crate::die(e));
     crate::print_summary(&summary);

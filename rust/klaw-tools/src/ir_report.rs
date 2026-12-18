@@ -2337,7 +2337,14 @@ pub fn run(args: &[String]) -> i32 {
                         i += 2;
                     }
                     "--days" if i + 1 < args.len() => {
-                        days = args[i + 1].parse().unwrap_or(7);
+                        // 숫자 오타를 조용히 7 로 바꾸지 않는다(#904).
+                        days = match args[i + 1].parse::<i64>() {
+                            Ok(d) if (1..=36_500).contains(&d) => d,
+                            _ => {
+                                eprintln!("--days 오류: {:?} (1~36500 정수)", args[i + 1]);
+                                return 2;
+                            }
+                        };
                         i += 2;
                     }
                     "--github" if i + 1 < args.len() => { github_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
@@ -2346,9 +2353,40 @@ pub fn run(args: &[String]) -> i32 {
                     other => { eprintln!("ir-report render: 알 수 없는 인자: {other}"); return 2; }
                 }
             }
-            let gh = github_path.and_then(|p| fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok());
-            let findings = ir_findings::load(&findings_path).unwrap_or_default();
-            let comment = comment_file.and_then(|p| fs::read_to_string(p).ok()).map(|s| s.trim_matches('\n').to_string());
+            // 명시한 입력을 읽지 못했으면 빈 값으로 보고서를 내지 않고 오류로 멈춘다(#904).
+            let gh = match github_path {
+                Some(p) => match fs::read_to_string(&p) {
+                    Ok(s) => match serde_json::from_str::<Value>(&s) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            eprintln!("ir-report render: --github {}: JSON 오류: {e}", p.display());
+                            return 1;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("ir-report render: --github {}: {e}", p.display());
+                        return 1;
+                    }
+                },
+                None => None,
+            };
+            let findings = match ir_findings::load(&findings_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ir-report render: findings: {e}");
+                    return 1;
+                }
+            };
+            let comment = match comment_file {
+                Some(p) => match fs::read_to_string(&p) {
+                    Ok(s) => Some(s.trim_matches('\n').to_string()),
+                    Err(e) => {
+                        eprintln!("ir-report render: --comment-file {}: {e}", p.display());
+                        return 1;
+                    }
+                },
+                None => None,
+            };
             match render(&dir, day, gh, &findings, days, comment) {
                 Ok(_) => { println!("reports/{day}.md"); 0 }
                 Err(e) => { eprintln!("ir-report: {e}"); 1 }
@@ -2645,5 +2683,31 @@ mod tests {
         assert!(!out_old.contains("### 확장 문서 종류별 검출 후보 사례"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #904: `--days`·`--github`·`findings`·`--comment-file` 오류를 빈 값으로 숨기지 않는다.
+    #[test]
+    fn render_cli_rejects_bad_days_and_unreadable_inputs_904() {
+        let d = std::env::temp_dir().join(format!("klaw_ir_904_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        let missing = d.join("missing.json").to_string_lossy().into_owned();
+
+        assert_eq!(run(&["render".into(), dir.clone(), "--days".into(), "abc".into()]), 2);
+        assert_eq!(run(&["render".into(), dir.clone(), "--days".into(), "0".into()]), 2);
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--github".into(), missing.clone()]),
+            1
+        );
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--findings".into(), missing.clone()]),
+            1
+        );
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--comment-file".into(), missing.clone()]),
+            1
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 }

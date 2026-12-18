@@ -701,13 +701,11 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
                 report.root_errors.len()
             )
         };
-        println!("{title}");
-        for l in &lines {
-            println!("{l}");
-        }
+        // 알림을 먼저 보낸 뒤 인쇄한다. 인쇄가 EPIPE 로 패닉해도 알림이 빠지지 않는다(#904).
         if !report.root_errors.is_empty() && !dry && !quiet {
             notify(&title, RED, &lines);
         }
+        print_safe(&title, &lines);
         return code_for(ExitCode::SUCCESS);
     }
 
@@ -728,13 +726,10 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         } else {
             format!("🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=0)", found.len())
         };
-        println!("{title}");
-        for l in &lines {
-            println!("{l}");
-        }
         if !dry && !quiet {
             notify(&title, YELLOW, &lines);
         }
+        print_safe(&title, &lines);
         return code_for(ExitCode::SUCCESS);
     }
 
@@ -777,13 +772,10 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         outcome.skipped_changed.len(),
     );
 
-    println!("{title}");
-    for l in &lines {
-        println!("{l}");
-    }
     if !dry && !quiet {
         notify(&title, color, &lines);
     }
+    print_safe(&title, &lines);
     code_for(code)
 }
 
@@ -834,8 +826,39 @@ pub fn parse_keep_days(raw: Option<&str>) -> Result<f64, String> {
     }
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 알림·종료 코드를 해치지 않는다(#904).
+fn print_safe(title: &str, lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(w, "{title}");
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("klaw-janitor: {msg}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let parsed = match parse_args(&args) {
         Ok(a) => a,
         Err(ArgError::Help) => {

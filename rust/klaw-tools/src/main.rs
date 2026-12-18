@@ -67,7 +67,18 @@ fn usage() {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| match a.into_string() {
+            Ok(s) => s,
+            Err(os) => {
+                eprintln!("klaw-tools: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy());
+                usage();
+                std::process::exit(2);
+            }
+        })
+        .collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         usage();
         return ExitCode::from(2);

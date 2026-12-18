@@ -286,13 +286,18 @@ where
             written += p.items.len();
         }
         fetched_rows += p.raw_rows;
-        if p.raw_rows == 0 {
-            break;
-        }
         if p.total > 0 && fetched_rows >= p.total {
             break;
         }
-        if p.raw_rows < PAGE_DISPLAY as u64 {
+        if p.raw_rows == 0 || p.raw_rows < PAGE_DISPLAY as u64 {
+            // 짧은 페이지라고 끝내지 않는다: 응답이 밝힌 총건수에 못 미치면 오류다(#904).
+            // 예전에는 이걸 성공으로 반환해 완료 기록이 남고 나머지를 영영 다시 받지 못했다.
+            if p.total > 0 && fetched_rows < p.total {
+                return Err(format!(
+                    "응답 총건수({})에 못 미치는 {}행만 받았습니다(page={page}). 수집을 중단합니다",
+                    p.total, fetched_rows
+                ));
+            }
             break;
         }
         if page >= MAX_PAGES {
@@ -473,7 +478,9 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
         }
     }
     // 전건 실패해도 manifest 를 갱신해 옛 counts 가 남지 않게 한다.
-    if let Err(e) = store.write_manifest() {
+    // 갱신 실패를 경고만 찍고 종료 코드 0 으로 끝내면 게이트가 낡은 manifest 를 읽는다(#904).
+    let manifest_result = store.write_manifest();
+    if let Err(e) = &manifest_result {
         eprintln!("[klaw-kb] 경고: manifest 갱신 실패: {e}");
     }
     println!(
@@ -485,6 +492,9 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Resul
         return Err(format!(
             "수집 중 실패 {fail_calls}건 발생 (성공 {ok_calls}, 건너뜀 {skip_calls})"
         ));
+    }
+    if let Err(e) = manifest_result {
+        return Err(format!("manifest 갱신 실패: {e}"));
     }
     Ok(())
 }
@@ -605,8 +615,26 @@ fn cmd_inspect(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Res
     Ok(())
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[klaw-kb] 오류: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let Some(cmd) = args.first().map(String::as_str) else {
         usage();
         return ExitCode::from(2);
@@ -693,6 +721,30 @@ mod tests {
         .err()
         .expect("반복 페이지는 오류여야 한다");
         assert!(err.contains("같은 페이지가 반복"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #904: 응답 총건수(250)보다 적은 짧은 페이지(50+20행)가 오면 성공으로 끝내지 않는다.
+    /// 예전에는 짧은 페이지라는 이유로 break 해 완료 기록이 남고 나머지를 영영 다시 받지 못했다.
+    #[test]
+    fn collect_pages_rejects_short_page_before_total_904() {
+        let (dir, store) = temp_store("short-total");
+        let mut calls = 0u32;
+        let err = collect_pages(&store, "out.jsonl", "lstrmAI", "질의", |page| {
+            calls += 1;
+            let rows = if page == 1 { PAGE_DISPLAY as usize } else { 20 };
+            Ok(PageOutcome::<String> {
+                items: (0..rows).map(|i| format!("항목 {page}-{i}")).collect(),
+                total: 250,
+                raw_rows: rows as u64,
+                skipped: BTreeMap::new(),
+            })
+        })
+        .err()
+        .expect("총건수에 못 미치는 짧은 페이지는 오류여야 한다");
+        assert!(err.contains("총건수(250)"), "{err}");
+        assert!(err.contains("70"), "받은 행 수를 밝힌다: {err}");
+        assert_eq!(calls, 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

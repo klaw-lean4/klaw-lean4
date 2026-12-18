@@ -29,6 +29,10 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: klaw-sem run|ord-deleg|chains|penalty|version ... (src/main.rs 머리말 참고)";
+/// 스레드 수·창 크기 상한. 없는 상한은 거대한 `--jobs` 로 스레드 생성이 멈추거나
+/// `threads * 4` 곱셈이 넘치고, 거대한 `--window` 는 배치를 메모리에 쌓는다(#904).
+const MAX_JOBS: usize = 1024;
+const MAX_WINDOW: usize = 1_048_576;
 
 /// 명령별 옵션표: (이름, 값이 필요한가)
 const RUN_OPTS: &[(&str, bool)] = &[
@@ -133,8 +137,8 @@ fn parse_window(o: &Opts, default: usize) -> Result<usize, String> {
         None => Ok(default),
         Some(x) => match x.parse::<usize>() {
             Ok(0) => Err("--window 는 1 이상이어야 합니다".into()),
-            Ok(n) if n <= i64::MAX as usize => Ok(n),
-            Ok(_) => Err(format!("--window 가 너무 큽니다: {x}")),
+            Ok(n) if n <= MAX_WINDOW => Ok(n),
+            Ok(_) => Err(format!("--window 상한({MAX_WINDOW})을 넘었습니다: {x}")),
             Err(e) => Err(format!("--window N: {e}")),
         },
     }
@@ -305,6 +309,9 @@ fn threads(o: &Opts) -> Result<usize, String> {
         None => 0,
         Some(x) => x.parse().map_err(|e| format!("--jobs N: {e}"))?,
     };
+    if jobs > MAX_JOBS {
+        return Err(format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {jobs}"));
+    }
     Ok(if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) })
 }
 
@@ -1004,7 +1011,14 @@ fn cmd_run(o: Opts) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| match a.into_string() {
+            Ok(s) => s,
+            Err(os) => die(&format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        })
+        .collect();
     let cmd = args.first().cloned().unwrap_or_else(|| die(USAGE));
     let opts_of = |spec: &[(&str, bool)]| opts(&args[1..], spec).unwrap_or_else(|e| die(&e));
     match cmd.as_str() {

@@ -477,3 +477,28 @@ fn issue_760_option_signature_rejects_fifo() {
     assert!(r.is_err(), "FIFO는 서명 오류여야 함: {r:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #904: `--jobs`·`--window` 에 상한이 없어 스레드 생성 정지·메모리 축적·곱셈 넘침이 가능했다.
+#[test]
+fn issue_904_jobs_and_window_have_upper_bounds() {
+    let huge_jobs = opts(&args(&["--laws", "a", "--out", "o", "--jobs", "1025"]), run_spec()).unwrap();
+    let err = threads(&huge_jobs).expect_err("--jobs 상한 초과는 오류여야 함");
+    assert!(err.contains("상한"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    let ok_jobs = opts(&args(&["--laws", "a", "--out", "o", "--jobs", "1024"]), run_spec()).unwrap();
+    assert_eq!(threads(&ok_jobs), Ok(1024));
+
+    let huge_window = opts(
+        &args(&["--laws", "a", "--out", "o", "--window", "1048577"]),
+        run_spec(),
+    )
+    .unwrap();
+    let err = parse_window(&huge_window, 4).expect_err("--window 상한 초과는 오류여야 함");
+    assert!(err.contains("상한"), "{err}");
+    let ok_window = opts(
+        &args(&["--laws", "a", "--out", "o", "--window", "1048576"]),
+        run_spec(),
+    )
+    .unwrap();
+    assert_eq!(parse_window(&ok_window, 4), Ok(1048576));
+}
