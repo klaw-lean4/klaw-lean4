@@ -454,10 +454,25 @@ fn classify_kind_and_level(raw_kind: &str, name: &str, law_id: &str) -> (String,
     ("law".into(), lvl.into())
 }
 
+/// 기계적 신호 종류인지 본다. 결함 단정이 아니라 원문 표기·인용 방식에서
+/// 기계적으로 뽑은 검토 신호라, 발견 목록에서 분리해 볼 수 있어야 한다.
+/// 삭제하거나 등급을 내리지 않고 `signal` 조회 인자로만 나눈다.
+pub fn is_mechanical_signal_kind(kind: &str) -> bool {
+    matches!(kind, "paraJump" | "itemJump" | "delegationUnreceived")
+}
+
 fn normalize_finding_kind(raw: &str) -> String {
     match raw {
         "conflict" | "qty_conflict" | "def_conflict" | "typing" | "deleg" | "cap" | "bracket"
         | "fault" => raw.to_string(),
+        // 결함 종류를 뭉개지 않고 그대로 보존한다. 종류가 사라지면
+        // 기계적 신호(paraJump 등)를 발견과 분리할 수 없다.
+        "danglingArticle" | "danglingPara" | "danglingItem" | "danglingMok" | "danglingAnnex"
+        | "deletedArticle" | "deletedPara" | "deletedItem" | "deletedMok"
+        | "duplicateArticle" | "addendumDangling" | "addendumDateClash" | "paraJump"
+        | "itemJump" | "delegationUnreceived" | "citeOrder" | "invalidDate" | "repeatedWord"
+        | "junyongCycle" | "unconstitutionalAmendedAfter" | "unconstitutionalInForce"
+        | "provisionExpired" | "effectiveDate" => raw.to_string(),
         other if other.contains("Deleg") || other.contains("deleg") => "deleg".into(),
         other if other.contains("cap") || other.contains("Cap") => "cap".into(),
         other if other.contains("bracket") || other.contains("Bracket") => "bracket".into(),
@@ -5085,6 +5100,19 @@ fn handle_request_inner(
             }
             None => None,
         };
+        // 기계적 신호(paraJump·itemJump·delegationUnreceived) 분리 조회.
+        // 기본값은 전체이며, 신호를 지우지 않고 나눠 보기만 한다.
+        let signal_filter = match query.get("signal").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(s @ ("only" | "exclude")) => Some(s.to_string()),
+            Some(other) => {
+                return HttpResponse::err(
+                    400,
+                    "invalid_signal",
+                    format!("signal은 only|exclude 중 하나여야 합니다: {other}"),
+                )
+            }
+            None => None,
+        };
         let limit = match query.get("limit").map(|s| s.trim()).filter(|s| !s.is_empty()) {
             Some(raw_l) => match raw_l.parse::<usize>() {
                 Ok(v) if (1..=500).contains(&v) => v,
@@ -5110,6 +5138,12 @@ fn handle_request_inner(
             .filter(|f| {
                 if let Some(gf) = &grade_filter {
                     if &f.grade != gf {
+                        return false;
+                    }
+                }
+                if let Some(sf) = &signal_filter {
+                    let is_signal = is_mechanical_signal_kind(&f.finding_kind);
+                    if (sf == "only") != is_signal {
                         return false;
                     }
                 }
@@ -12521,5 +12555,19 @@ done
             .any(|n| n["worker_id"] == "live-node-01"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mechanical_signal_kinds_are_preserved_and_separable() {
+        // 결함 종류가 fault로 뭉개지지 않아야 신호를 분리할 수 있다.
+        assert_eq!(normalize_finding_kind("paraJump"), "paraJump");
+        assert_eq!(normalize_finding_kind("itemJump"), "itemJump");
+        assert_eq!(normalize_finding_kind("delegationUnreceived"), "delegationUnreceived");
+        assert_eq!(normalize_finding_kind("danglingPara"), "danglingPara");
+        assert!(is_mechanical_signal_kind("paraJump"));
+        assert!(is_mechanical_signal_kind("itemJump"));
+        assert!(is_mechanical_signal_kind("delegationUnreceived"));
+        assert!(!is_mechanical_signal_kind("danglingPara"));
+        assert!(!is_mechanical_signal_kind("conflict"));
     }
 }

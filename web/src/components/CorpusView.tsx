@@ -7,6 +7,9 @@ import { FindingDetailModal } from "./FindingDetailModal";
 
 const GRADES = ["ALL", "A", "B", "C", "M"] as const;
 
+// 결함 단정이 아닌 기계적 검토 신호. 삭제하지 않고 배지로 분리 표시한다.
+const SIGNAL_KINDS = new Set(["paraJump", "itemJump", "delegationUnreceived"]);
+
 const GRADE_META: Record<
   "A" | "B" | "C" | "M",
   { label: string; color: string; badge: string }
@@ -149,6 +152,7 @@ export function CorpusView() {
                 }`}
               >
                 등급 {f.grade} · {f.finding_kind}
+                {SIGNAL_KINDS.has(f.finding_kind) ? " · 기계적 신호" : ""}
               </span>
               <span className="text-[11px] font-mono text-muted-foreground shrink-0">
                 {f.law_id}
