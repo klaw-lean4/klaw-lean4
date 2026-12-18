@@ -31,7 +31,7 @@ fn main() -> ExitCode {
             match verify_store(Path::new(sdir)) {
                 Ok((m, _)) => {
                     println!(
-                        "klaw-store verify OK (v{}, snap={}, laws={}, arts={}, edges={}, ext={}, units_uniq={}, norms={}, conflicts={})",
+                        "klaw-store verify OK (v{}, snap={}, laws={}, arts={}, edges={}, ext={}, units_uniq={}, norms={}, conflicts={}, cases={})",
                         m.version,
                         m.snap_date,
                         m.laws_count,
