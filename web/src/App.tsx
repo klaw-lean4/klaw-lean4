@@ -3,6 +3,7 @@ import {
   BarChart3,
   Cpu,
   Database,
+  Gavel,
   Moon,
   Scale,
   Server,
@@ -10,6 +11,7 @@ import {
   Sun,
 } from "lucide-react";
 import { checkBackendHealth } from "./api/client";
+import { CasesView } from "./components/CasesView";
 import { CorpusView } from "./components/CorpusView";
 import { LawFocusView } from "./components/LawFocusView";
 import { MetricsView } from "./components/MetricsView";
@@ -20,6 +22,7 @@ import type { TabId } from "./types";
 
 const TABS: Array<{ id: TabId; label: string; shortLabel: string; icon: typeof Scale }> = [
   { id: "law-focus", label: "특정 법률 중점 검토", shortLabel: "법률 검토", icon: Scale },
+  { id: "cases", label: "판례 검토", shortLabel: "판례", icon: Gavel },
   { id: "workers", label: "원격 워커 · GPU 배치", shortLabel: "워커·GPU", icon: Server },
   { id: "pipeline", label: "2-Plane · Lean 4 인증서", shortLabel: "파이프라인", icon: Cpu },
   { id: "corpus", label: "코퍼스 · 발견 탐색", shortLabel: "코퍼스", icon: ShieldAlert },
@@ -98,6 +101,7 @@ function PortalShell() {
       {/* Main Content with bottom clearance for Liquid Glass Dock */}
       <main className="relative z-10 max-w-[1300px] mx-auto px-4 sm:px-6 pt-2 pb-28">
         {tab === "law-focus" && <LawFocusView />}
+        {tab === "cases" && <CasesView />}
         {tab === "workers" && <WorkersView />}
         {tab === "pipeline" && <PipelineView />}
         {tab === "corpus" && <CorpusView />}

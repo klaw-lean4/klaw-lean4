@@ -9,6 +9,8 @@ import {
 } from "../data/snapshot";
 import type {
   ArticleItem,
+  CaseDetail,
+  CaseListResponse,
   FindingDetail,
   ImpactClosureResponse,
   LawVersion,
@@ -321,4 +323,42 @@ export async function submitReview(
     id: `rev-${Date.now().toString(36)}`,
     created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
   };
+}
+
+export async function searchCases(
+  query: string,
+  limit: number,
+  offset: number
+): Promise<CaseListResponse | null> {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set("q", query.trim());
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  return fetchJson<CaseListResponse>(`/v1/cases?${params.toString()}`);
+}
+
+export async function getCaseDetail(lawId: string): Promise<CaseDetail | null> {
+  return fetchJson<CaseDetail>(`/v1/cases/${encodeURIComponent(lawId)}`);
+}
+
+export interface DeleteWorkerResult {
+  deleted: boolean;
+  worker_id: string;
+  removed_from_registry: boolean;
+  removed_from_state_file: boolean;
+  active_leases: number;
+  note?: string;
+}
+
+/** 워커 등록 기록 실제 삭제. 살아 있는 워커는 다음 heartbeat에서 재등록된다. */
+export async function deleteWorkerNode(workerId: string): Promise<DeleteWorkerResult> {
+  const res = await fetch(`/v1/workers/${encodeURIComponent(workerId)}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  });
+  if (!res.ok) {
+    throw new Error(`워커 삭제 실패 (HTTP ${res.status})`);
+  }
+  return (await res.json()) as DeleteWorkerResult;
 }

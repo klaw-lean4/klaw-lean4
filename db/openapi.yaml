@@ -128,6 +128,53 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/VerifyFinding"
+  /v1/cases:
+    get:
+      operationId: searchCases
+      summary: 판례 검색 (사건번호·사건명·법원·판시사항, 선고일 내림차순)
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: 판례 목록과 전체 건수
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaseListResponse"
+  /v1/cases/{law_id}:
+    get:
+      operationId: getCaseDetail
+      summary: 판례 상세 (메타데이터·본문 절·인용 법령·발견)
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+      responses:
+        "200":
+          description: 판례 상세
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaseDetail"
+        "404":
+          description: 해당 판례 없음
   /v1/findings/{finding_id}:
     get:
       operationId: getVerifyFinding
@@ -150,6 +197,40 @@ paths:
           description: 발견 id 형식 오류
         "404":
           description: 발견 없음
+  /v1/workers/{worker_id}:
+    delete:
+      operationId: deleteWorkerNode
+      summary: 워커 등록 기록 삭제 (레지스트리·코디네이터 상태 파일에서 제거)
+      description: >
+        본문 `{"confirm": true}` 확인이 필요하다. 살아 있는 워커는 다음
+        heartbeat에서 재등록되며, 진행 중 임대 작업 기록은 건드리지 않는다.
+      parameters:
+        - name: worker_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+      responses:
+        "200":
+          description: 삭제 결과
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: confirm 확인 없음
+        "404":
+          description: 해당 워커 없음
 components:
   parameters:
     LawIdParam:
@@ -248,6 +329,67 @@ components:
         via_kind:
           type: string
           enum: [cite, delegate, junyong, amend]
+    CaseSummary:
+      type: object
+      required: [law_id, case_no, case_name, court, judgment_type, case_type, holding_excerpt]
+      properties:
+        law_id: { type: string }
+        case_no: { type: string }
+        case_name: { type: string }
+        court: { type: string }
+        decided_on: { type: [string, "null"], format: date }
+        judgment_type: { type: string }
+        case_type: { type: string }
+        holding_excerpt: { type: string }
+    CaseListResponse:
+      type: object
+      required: [total, items]
+      properties:
+        total: { type: integer }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseSummary"
+    CaseSection:
+      type: object
+      required: [title, text]
+      properties:
+        title: { type: string }
+        text: { type: string }
+    CaseCitedLaw:
+      type: object
+      required: [law_id, name, kind, level]
+      properties:
+        law_id: { type: string }
+        name: { type: string }
+        kind: { type: string }
+        level: { type: string }
+    CaseDetail:
+      type: object
+      required: [law_id, case_no, case_name, court, judgment_type, case_type, holding, cited_statutes, cited_cases, sections, cited_laws, findings]
+      properties:
+        law_id: { type: string }
+        case_no: { type: string }
+        case_name: { type: string }
+        court: { type: string }
+        decided_on: { type: [string, "null"], format: date }
+        judgment_type: { type: string }
+        case_type: { type: string }
+        holding: { type: string }
+        cited_statutes: { type: string }
+        cited_cases: { type: string }
+        sections:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseSection"
+        cited_laws:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseCitedLaw"
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/VerifyFinding"
     VerifyFinding:
       type: object
       required: [id, snap_date, law_id, finding_kind, grade, lean_theorem, summary]
