@@ -1,6 +1,6 @@
 //! 샤드 파일을 그룹 단위로 읽는다. 한 번 훑어 그룹 열쇠별 줄 자리(오프셋)만 모으고, 그룹마다 그 줄만 다시 읽는다.
 //! 메모리는 (줄 수 × 자리) + 가장 큰 그룹 하나다. 그룹 순서는 파이썬 defaultdict 처럼 처음 나온 순서다.
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -24,17 +24,24 @@ pub enum Kind {
     Dl,
 }
 
-fn is_key_field(k: &str) -> bool {
-    matches!(
-        k,
-        "fam" | "subj" | "act" | "kind" | "term" | "scope_key" | "scope" | "law" | "art" | "para"
-    )
+fn is_key_field(kind: Kind, k: &str) -> bool {
+    if matches!(k, "law" | "art" | "para" | "fam") {
+        return true;
+    }
+    match kind {
+        Kind::Norm => matches!(k, "subj" | "act"),
+        Kind::Qty => matches!(k, "subj" | "act" | "kind"),
+        Kind::Def => matches!(k, "term" | "scope" | "scope_key"),
+        Kind::Dl => false,
+    }
 }
 
-/// 줄 전체를 훑어 중복 키를 드러내고, 그룹 열쇠에 필요한 칸만 남긴다 (#886).
+/// 줄 전체를 훑어 중복 키를 드러내고, 해당 샤드 종류의 그룹 열쇠에 필요한 스칼라 칸만 남긴다 (#886).
 struct LineFields {
     fields: HashMap<String, Value>,
 }
+
+struct LineFieldsSeed(Kind);
 
 struct SkipDup;
 
@@ -97,9 +104,10 @@ impl<'de> Visitor<'de> for SkipDupVisitor {
     }
 }
 
-impl<'de> Deserialize<'de> for LineFields {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
+impl<'de> DeserializeSeed<'de> for LineFieldsSeed {
+    type Value = LineFields;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V(Kind);
         impl<'de> Visitor<'de> for V {
             type Value = LineFields;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -112,7 +120,7 @@ impl<'de> Deserialize<'de> for LineFields {
                     if !seen.insert(k.clone()) {
                         return Err(de::Error::custom(format!("샤드 줄에 중복 키가 있다: {k:?}")));
                     }
-                    if is_key_field(&k) {
+                    if is_key_field(self.0, &k) {
                         fields.insert(k, map.next_value::<Value>()?);
                     } else {
                         map.next_value::<SkipDup>()?;
@@ -121,7 +129,7 @@ impl<'de> Deserialize<'de> for LineFields {
                 Ok(LineFields { fields })
             }
         }
-        d.deserialize_map(V)
+        d.deserialize_map(V(self.0))
     }
 }
 
@@ -182,9 +190,11 @@ fn check_loc_fields(fields: &HashMap<String, Value>) {
         None => panic!("레코드에 키 \"law\" 가 없다"),
     }
     let art = fields.get("art").unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다"));
-    crate::rec::int_of(art, "art");
+    let art_n = crate::rec::int_of(art, "art");
+    assert!(art_n >= 0, "art 가 음수다: {art_n}");
     let para = fields.get("para").unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다"));
-    crate::rec::int_of(para, "para");
+    let para_n = crate::rec::int_of(para, "para");
+    assert!(para_n >= 0, "para 가 음수다: {para_n}");
 }
 
 /// 그룹 열쇠: 열쇠 값들을 정규화한 구조화 튜플 (#758, #886)
@@ -192,8 +202,11 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
     if line.iter().all(|b| b.is_ascii_whitespace()) {
         panic!("샤드 빈 줄");
     }
-    let parsed: LineFields = serde_json::from_slice(line)
+    let mut de = serde_json::Deserializer::from_slice(line);
+    let parsed: LineFields = LineFieldsSeed(kind)
+        .deserialize(&mut de)
         .unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"));
+    de.end().unwrap_or_else(|e| panic!("샤드 줄 뒤에 여분 토큰이 있다: {e}"));
     let fields = &parsed.fields;
     check_loc_fields(fields);
     let mut parts: Vec<String> = Vec::new();
@@ -263,7 +276,12 @@ impl Grouped {
             groups[g].push((off, line_len));
             off += n as u64;
         }
-        Grouped { file, groups, len: len0, modified, ctime }
+        let out = Grouped { file, groups, len: len0, modified, ctime };
+        if off != len0 {
+            panic!("샤드 파일이 스캔 중에 바뀌었다");
+        }
+        out.check_unchanged();
+        out
     }
 
     fn check_unchanged(&self) {

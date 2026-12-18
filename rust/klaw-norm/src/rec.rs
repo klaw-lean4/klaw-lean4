@@ -49,6 +49,7 @@ pub fn get_truthy(v: &Value, k: &str) -> bool {
 /// ksem_label(r): r['art'], r.get('para'), r.get('item')
 pub fn ksem_label(v: &Value) -> String {
     let art = i(v, "art");
+    assert!(art >= 0, "art 가 음수다: {art}");
     // 키가 존재하면 거짓값이나 섹션 분기라도 정수 타입과 음수 여부를 검증한다 (#886).
     let para = v.get("para").map_or(0, |p| int_of(p, "para"));
     assert!(para >= 0, "para 가 음수다: {para}");
@@ -101,6 +102,7 @@ pub fn ksem_label(v: &Value) -> String {
 }
 
 pub fn label_art(art: i128) -> String {
+    assert!(art >= 0, "art 가 음수다: {art}");
     // 별표·서식 등 큰 조 코드는 ksem_label 과 같은 표기를 쓴다 (#758)
     if art >= 100_000_000 {
         let sec = match art / 100_000_000 {

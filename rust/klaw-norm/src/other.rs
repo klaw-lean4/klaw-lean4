@@ -81,8 +81,16 @@ impl Q {
             full: dumps(&v),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
             law: s(&v, "law").to_string(),
-            art_num: i(&v, "art"),
-            para_num: i(&v, "para"),
+            art_num: {
+                let a = i(&v, "art");
+                assert!(a >= 0, "art 가 음수다: {a}");
+                a
+            },
+            para_num: {
+                let p = i(&v, "para");
+                assert!(p >= 0, "para 가 음수다: {p}");
+                p
+            },
             conds: dumps_get(&v, "conds", "[]"),
             modal: match field(&v, "mod") {
                 Value::Null => None,
@@ -326,6 +334,7 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                     dumps(field(d, "law_name")),
                     ksem_label(d),
                     dumps(field(d, "text")),
+                    dumps(field(d, "body")),
                 )
             };
             let reps: Vec<&Value> = keys

@@ -416,16 +416,27 @@ fn non_utf8_arg_is_usage_error_and_probe_reports_flush_and_input_errors() {
 #[cfg(unix)]
 #[test]
 fn many_norm_shards_do_not_keep_all_side_files_open() {
-    // 옆 기록 파일을 샤드 수만큼 열어 두면 열린 파일 제한에서 실패한다
+    // 옆 기록 파일을 샤드 수만큼 열어 두면 열린 파일 제한에서 실패하며,
+    // 캐시에서 밀려난 초기 샤드의 첫 후보(00)와 마지막 샤드의 B등급 대표(47)도 정확히 다시 읽어야 한다.
     let root = tmpdir("fd");
     let shards = root.join("shards");
     fs::create_dir_all(&shards).unwrap();
     for i in 0..48 {
         let p = shards.join(format!("norm-{i:02}.jsonl"));
-        let lines = [
-            norm_rec("000001", "가법", "OBL", 1000 + i as i64 * 1000, 1),
-            norm_rec("000002", "나법", "PROH", 2000 + i as i64 * 1000, 2),
-        ];
+        let mut a: serde_json::Value =
+            serde_json::from_str(&norm_rec("000001", "가법", "OBL", 1000, i + 1)).unwrap();
+        let mut b: serde_json::Value =
+            serde_json::from_str(&norm_rec("000002", "나법", "PROH", 2000, 100 + i)).unwrap();
+        if i < 47 {
+            // 0..46 은 읽기 의존(C 등급), 47 은 엄격 B 등급 대표
+            a["readings"] = serde_json::json!(2);
+            a["text"] = serde_json::json!(format!("초기 후보 본문 {i}"));
+            b["text"] = serde_json::json!(format!("상대 후보 본문 {i}"));
+        } else {
+            a["text"] = serde_json::json!("최종 B등급 대표 가법 본문");
+            b["text"] = serde_json::json!("최종 B등급 대표 나법 본문");
+        }
+        let lines = [a.to_string(), b.to_string()];
         fs::write(&p, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
     }
     for pre in ["qty", "def", "dl"] {
@@ -443,6 +454,15 @@ fn many_norm_shards_do_not_keep_all_side_files_open() {
     assert!(r.status.success(), "옆 기록 파일을 모두 열어 두면 안 된다: {}", String::from_utf8_lossy(&r.stderr));
     let stats: serde_json::Value = serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
     assert_eq!(stats["conflicts"], 48);
+    assert_eq!(stats["conflict_groups"], 1);
+    let grp: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(out.join("conflict_groups.jsonl")).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(grp["x"]["law"], "가법");
+    assert_eq!(grp["y"]["law"], "나법");
+    assert_eq!(grp["grade"], "B");
+    assert_eq!(grp["members"], 48);
+    assert_eq!(grp["rep"]["a"]["text"], "최종 B등급 대표 가법 본문");
+    assert_eq!(grp["rep"]["b"]["text"], "최종 B등급 대표 나법 본문");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -588,6 +608,36 @@ fn more_edge_cases_nested_dup_escaped_key_scopes_idx_argv0_and_probe_ratio() {
     write_shards(&shards, &[], &[nested_dup.to_string()], &[], &[]);
     assert!(!run(&shards, &out, &[]).status.success(), "중첩 객체 중복 키도 거부돼야 한다");
 
+    // 다른 샤드 종류의 열쇠 이름(norm 의 term, def 의 subj) 아래 중첩된 중복 키도 우회되지 않아야 한다
+    let cross_kind_norm_dup = r#"{"fam":"시험법","subj":"장관","act":"허가","law":"000001","law_name":"시험법","art":1000,"para":1,"item":0,"idx":1,"level":1,"role":"주체","mod":"OBL","conds":[],"excs":[],"qual":[],"text":"장관은 허가해야 한다.","obj_raw":"허가","readings":1,"ext":false,"term":{"a":1,"a":2}}"#;
+    write_shards(&shards, &[cross_kind_norm_dup.to_string()], &[], &[], &[]);
+    let r_ck1 = run(&shards, &out, &[]);
+    assert!(!r_ck1.status.success(), "norm 레코드의 term 중첩 중복 키도 거부돼야 한다");
+    assert!(String::from_utf8_lossy(&r_ck1.stderr).contains("중복 키"));
+
+    let cross_kind_def_dup = r#"{"fam":"시험법","term":"공직자","scope":"법","scope_key":"","law":"000001","law_name":"시험법","art":2000,"para":1,"item":0,"body":"본문","text":"정의","ext":false,"subj":[{"x":1,"x":2}]}"#;
+    write_shards(&shards, &[], &[], &[cross_kind_def_dup.to_string()], &[]);
+    let r_ck2 = run(&shards, &out, &[]);
+    assert!(!r_ck2.status.success(), "def 레코드의 subj 배열 안 중첩 중복 키도 거부돼야 한다");
+    assert!(String::from_utf8_lossy(&r_ck2.stderr).contains("중복 키"));
+
+    // 음수 art·para 거부
+    for (k, v) in [("art", -1000i64), ("para", -1i64)] {
+        let mut neg_q: serde_json::Value = serde_json::from_str(&qty_rec(
+            "위원회의 위원",
+            "000001",
+            1000,
+            serde_json::json!([1, 1]),
+            serde_json::Value::Null,
+            false,
+            "값",
+        ))
+        .unwrap();
+        neg_q[k] = serde_json::json!(v);
+        write_shards(&shards, &[], &[neg_q.to_string()], &[], &[]);
+        assert!(!run(&shards, &out, &[]).status.success(), "음수 {k}={v} 는 거부돼야 한다");
+    }
+
     let big_qty = qty_rec(
         "위원회의 위원",
         "000001",
@@ -691,5 +741,50 @@ fn more_edge_cases_nested_dup_escaped_key_scopes_idx_argv0_and_probe_ratio() {
     let stats: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
     assert_eq!(stats["conflicts"], 1);
+
+    // 6. 실행 중 입력 세대 변경 탐지: 처리 도중 새 샤드가 생기면 교체 직전 세대 검사로 거부하고 기존 산출물을 보존한다
+    let mut heavy = Vec::new();
+    for i in 0..800i64 {
+        heavy.push(norm_rec("000001", "가법", if i % 2 == 0 { "OBL" } else { "PROH" }, 1000 + i * 1000, i + 1));
+    }
+    let gen_shards = root.join("gen_shards");
+    write_shards(&gen_shards, &heavy, &[], &[], &[]);
+    let child = Command::new(bin())
+        .args(["check", "--shards", gen_shards.to_str().unwrap(), "--out", out.to_str().unwrap(), "--jobs", "1"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // 임시 디렉터리가 생성될 때까지(= 초기 스냅샷 확정 직후) 기다린 뒤 새 샤드를 추가한다
+    let mut mutated = false;
+    for _ in 0..2000 {
+        let has_tmp = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".klaw-norm-tmp-"));
+        if has_tmp {
+            fs::write(gen_shards.join("dl-01.jsonl"), "").unwrap();
+            mutated = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+    let gen_res = child.wait_with_output().unwrap();
+    assert!(mutated, "실행 중 임시 디렉터리 포착 실패");
+    assert!(!gen_res.status.success(), "실행 중 샤드 추가는 입력 세대 불일치로 실패해야 한다");
+    assert!(
+        String::from_utf8_lossy(&gen_res.stderr).contains("샤드 입력 세대가 실행 중에 바뀌었다"),
+        "{}",
+        String::from_utf8_lossy(&gen_res.stderr)
+    );
+    // 기존 out 의 check_stats.json(충돌 1건)은 덮어쓰이지 않고 그대로 남아야 하며 임시 디렉터리도 없어야 한다
+    let kept: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
+    assert_eq!(kept["conflicts"], 1);
+    let leftovers: Vec<String> = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".klaw-norm-tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "세대 불일치 실패 뒤 임시 디렉터리가 남으면 안 된다: {leftovers:?}");
     let _ = fs::remove_dir_all(&root);
 }
