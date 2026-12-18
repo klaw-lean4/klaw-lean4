@@ -3914,6 +3914,10 @@ fn handle_request_inner(
             } else {
                 0
             };
+            let payload_b64 = payload
+                .get("payload_b64")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let mut jobs = state.portal_jobs.write().unwrap();
             let next_num = jobs
                 .iter()
@@ -3942,7 +3946,8 @@ fn handle_request_inner(
                 "attempts": 0,
                 "audit_sampled": false,
                 "updated_at": now,
-                "created_at": now
+                "created_at": now,
+                "payload_b64": payload_b64
             });
             jobs.push_front(job.clone());
             drop(jobs);
@@ -4088,6 +4093,14 @@ fn handle_request_inner(
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let duration_ms = payload.get("duration_ms").and_then(|v| v.as_u64());
+                let result_b64 = payload
+                    .get("result_b64")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let backend = payload
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
 
                 let mut jobs = state.portal_jobs.write().unwrap();
                 let now = chrono_like_now();
@@ -4128,6 +4141,12 @@ fn handle_request_inner(
                                 }
                                 if let Some(d) = duration_ms {
                                     obj.insert("duration_ms".into(), json!(d));
+                                }
+                                if let Some(ref r) = result_b64 {
+                                    obj.insert("result_b64".into(), json!(r));
+                                }
+                                if let Some(ref b) = backend {
+                                    obj.insert("backend".into(), json!(b));
                                 }
                             }
                         }

@@ -57,7 +57,7 @@ impl Default for WorkerConnectConfig {
             cpu_pct: None,
             free_disk_gb: None,
             allowed_job_kinds: vec![
-                "gpu_earley_batch".to_string(),
+                "gpu_norm_sat_batch".to_string(),
                 "gpu_cyk_batch".to_string(),
             ],
             active_leases: 0,
@@ -570,6 +570,141 @@ pub fn claim_job_once(
     }
 }
 
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(text.len());
+    for ch in text.bytes() {
+        if ch == b'=' { break; }
+        let v = B64.iter().position(|&c| c == ch)
+            .ok_or_else(|| format!("잘못된 base64 문자: {}", ch as char))? as u32;
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 { return Err("잘못된 base64 길이".into()); }
+        let n = (chunk[0] << 18) | (chunk[1] << 12)
+            | (*chunk.get(2).unwrap_or(&0) << 6) | *chunk.get(3).unwrap_or(&0);
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 { out.push(n as u8); }
+    }
+    Ok(out)
+}
+
+pub struct JobExecution {
+    pub summary: String,
+    pub result_b64: String,
+    pub backend: String,
+}
+
+/// 클레임한 작업을 `klaw-gpu`로 실제 실행한다 (#894).
+/// 페이로드 없음·미지원 종류·연산 실패는 오류로 반환해 `failed`로 보고하게 한다.
+pub fn execute_job(job: &serde_json::Value) -> Result<JobExecution, String> {
+    let kind = job.get("kind").or_else(|| job.get("batch_kind"))
+        .and_then(|v| v.as_str()).unwrap_or("");
+    let payload_b64 = job.get("payload_b64").and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("작업 페이로드(payload_b64)가 없음: {kind}"))?;
+    let payload = b64_decode(payload_b64)?;
+    match kind {
+        "gpu_norm_sat_batch" => {
+            let req = klaw_gpu::BatchNormSatReq::decode(&payload)
+                .map_err(|e| format!("norm_sat 와이어 요청 디코딩 실패: {e:?}"))?;
+            let mut probs = Vec::with_capacity(req.problems.len());
+            for clauses in &req.problems {
+                probs.push(klaw_gpu::NormSatProblem::from_cnf(clauses.clone())
+                    .map_err(|e| format!("norm_sat 문제 변환 실패: {e:?}"))?);
+            }
+            let outs = klaw_gpu::norm_sat_solve_batch(&probs);
+            let gpu_count = outs.iter()
+                .filter(|(_, b)| *b == klaw_gpu::NormSatBackend::Gpu).count();
+            let backend = if gpu_count == outs.len() && !outs.is_empty() {
+                "gpu".to_string()
+            } else if gpu_count == 0 {
+                "cpu-fallback".to_string()
+            } else {
+                format!("gpu({gpu_count}/{})", outs.len())
+            };
+            let resp = klaw_gpu::BatchNormSatResp {
+                certs: outs.into_iter().map(|(c, _)| c).collect(),
+            };
+            Ok(JobExecution {
+                summary: format!("norm_sat {} problems via {backend}", resp.certs.len()),
+                result_b64: b64_encode(&resp.encode()),
+                backend,
+            })
+        }
+        "gpu_cyk_batch" => {
+            let doc: serde_json::Value = serde_json::from_slice(&payload)
+                .map_err(|e| format!("cyk 페이로드 JSON 파싱 실패: {e}"))?;
+            let items_json = doc.get("items").and_then(|v| v.as_array())
+                .ok_or_else(|| "cyk 페이로드에 items 배열이 없음".to_string())?;
+            let mut items: Vec<Vec<(klaw_knp::np::K, String)>> = Vec::with_capacity(items_json.len());
+            for item in items_json {
+                let units = item.as_array()
+                    .ok_or_else(|| "cyk item이 배열이 아님".to_string())?;
+                let mut us = Vec::with_capacity(units.len());
+                for u in units {
+                    let pair = u.as_array()
+                        .ok_or_else(|| "cyk unit이 [code, text] 쌍이 아님".to_string())?;
+                    let code = pair.first().and_then(|v| v.as_u64())
+                        .ok_or_else(|| "cyk unit code가 없음".to_string())?;
+                    let text = pair.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let k = match code {
+                        0 => klaw_knp::np::K::N, 1 => klaw_knp::np::K::Gen,
+                        2 => klaw_knp::np::K::Cj, 3 => klaw_knp::np::K::V,
+                        4 => klaw_knp::np::K::Vetm, 5 => klaw_knp::np::K::Cv,
+                        6 => klaw_knp::np::K::Case, 7 => klaw_knp::np::K::Adv,
+                        8 => klaw_knp::np::K::Det,
+                        other => return Err(format!("알 수 없는 cyk unit code: {other}")),
+                    };
+                    us.push((k, text));
+                }
+                items.push(us);
+            }
+            let outs = klaw_gpu::cyk_parse_batch(&items);
+            let gpu_count = outs.iter()
+                .filter(|(_, b)| *b == klaw_gpu::CykBackend::Gpu).count();
+            let backend = if gpu_count == outs.len() && !outs.is_empty() {
+                "gpu".to_string()
+            } else if gpu_count == 0 {
+                "cpu-fallback".to_string()
+            } else {
+                format!("gpu({gpu_count}/{})", outs.len())
+            };
+            let results: Vec<serde_json::Value> = outs.iter().map(|(r, _)| {
+                serde_json::json!({"ok": r.ok, "why": r.why, "truncated": r.truncated,
+                    "heads": r.heads})
+            }).collect();
+            let body = serde_json::to_vec(&serde_json::json!({"results": results}))
+                .map_err(|e| e.to_string())?;
+            Ok(JobExecution {
+                summary: format!("cyk {} items via {backend}", outs.len()),
+                result_b64: b64_encode(&body),
+                backend,
+            })
+        }
+        "gpu_earley_batch" => Err(
+            "gpu_earley_batch는 문법이 와이어 요청에 없어 워커 실행 미연결 (#894)".into()),
+        other => Err(format!("지원하지 않는 작업 종류: {other}")),
+    }
+}
+
 pub fn report_job_result(
     cfg: &WorkerConnectConfig,
     job_id: &str,
@@ -577,12 +712,31 @@ pub fn report_job_result(
     summary: &str,
     duration_ms: u64,
 ) -> Result<serde_json::Value, String> {
-    let payload = serde_json::json!({
+    report_job_execution(cfg, job_id, status_str, summary, duration_ms, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn report_job_execution(
+    cfg: &WorkerConnectConfig,
+    job_id: &str,
+    status_str: &str,
+    summary: &str,
+    duration_ms: u64,
+    result_b64: Option<&str>,
+    backend: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut payload = serde_json::json!({
         "worker_id": cfg.worker_id,
         "status": status_str,
         "summary": summary,
         "duration_ms": duration_ms,
     });
+    if let Some(r) = result_b64 {
+        payload["result_b64"] = serde_json::Value::String(r.to_string());
+    }
+    if let Some(b) = backend {
+        payload["backend"] = serde_json::Value::String(b.to_string());
+    }
     let endpoint = format!("/v1/workers/jobs/{job_id}/result");
     let (status, resp) = post_json(&cfg.server_url, &endpoint, &payload)?;
     if status >= 400 {
@@ -655,19 +809,18 @@ pub fn run_worker_cycle(
             .and_then(|v| v.as_str())
             .ok_or_else(|| "클레임된 작업에 job_id가 없습니다".to_string())?
             .to_string();
-        let kind = job
-            .get("kind")
-            .or_else(|| job.get("batch_kind"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let shard_id = job
-            .get("shard_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let (status_str, summary, result_b64, backend) = match execute_job(&job) {
+            Ok(exec) => ("completed", exec.summary, Some(exec.result_b64), Some(exec.backend)),
+            Err(e) => ("failed", e, None, None),
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
-        let summary = format!("acknowledged {kind} on {shard_id}");
-        let result_resp = report_job_result(cfg, &job_id, "completed", &summary, duration_ms)?;
-        cfg.completed_jobs = cfg.completed_jobs.saturating_add(1);
+        let result_resp = report_job_execution(
+            cfg, &job_id, status_str, &summary, duration_ms,
+            result_b64.as_deref(), backend.as_deref(),
+        )?;
+        if status_str == "completed" {
+            cfg.completed_jobs = cfg.completed_jobs.saturating_add(1);
+        }
         return Ok(serde_json::json!({
             "heartbeat": hb_resp,
             "gate_allowed": decision.allowed,
@@ -686,6 +839,10 @@ pub fn run_worker_cycle(
 }
 
 pub fn run_worker_connect(cfg: &WorkerConnectConfig, once: bool) -> Result<(), String> {
+    if let Some(backend) = cfg.gpu_backend.as_deref() {
+        // klaw-gpu 백엔드 선택은 환경 변수로 이뤄진다. 프로브 백엔드와 연산 백엔드를 일치시킨다.
+        std::env::set_var("KLAW_GPU_BACKEND", backend);
+    }
     let mut local_cfg = cfg.clone();
     let mut gate = build_idle_vram_gate(&local_cfg);
     if once {
@@ -1052,6 +1209,23 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
     }
 
     #[test]
+    fn execute_job_rejects_missing_payload_and_unknown_kind() {
+        let no_payload = serde_json::json!({"kind": "gpu_norm_sat_batch"});
+        assert!(execute_job(&no_payload).is_err());
+        let unknown = serde_json::json!({"kind": "nope", "payload_b64": b64_encode(b"x")});
+        assert!(execute_job(&unknown).is_err());
+        let earley = serde_json::json!({"kind": "gpu_earley_batch", "payload_b64": b64_encode(b"x")});
+        assert!(execute_job(&earley).is_err());
+    }
+
+    #[test]
+    fn b64_roundtrip() {
+        for data in [&b""[..], b"a", b"ab", b"abc", b"hello world"] {
+            assert_eq!(b64_decode(&b64_encode(data)).unwrap(), data);
+        }
+    }
+
+    #[test]
     fn claim_payload_carries_vram_known() {
         let cfg = WorkerConnectConfig {
             worker_id: "claim-worker".to_string(),
@@ -1164,7 +1338,15 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
                     "/v1/workers/jobs/claim" => {
                         assert_eq!(parsed["worker_id"], "loop-worker");
                         assert_eq!(parsed["vram_free_mb"], 4096);
-                        r#"{"ok":true,"job":{"job_id":"job-0001","kind":"gpu_earley_batch","shard_id":"law_p01","status":"running"}}"#.to_string()
+                        {
+                            let req = klaw_gpu::BatchNormSatReq {
+                                problems: vec![vec![vec![(0, false)], vec![(0, true)]]],
+                            };
+                            format!(
+                                "{{\"ok\":true,\"job\":{{\"job_id\":\"job-0001\",\"kind\":\"gpu_norm_sat_batch\",\"shard_id\":\"law_p01\",\"status\":\"running\",\"payload_b64\":\"{}\"}}}}",
+                                b64_encode(&req.encode())
+                            )
+                        }
                     }
                     "/v1/workers/jobs/job-0001/result" => {
                         assert_eq!(parsed["worker_id"], "loop-worker");
@@ -1194,7 +1376,7 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
             vram_free_mb: Some(512),
             cpu_pct: Some(5.0),
             free_disk_gb: Some(100.0),
-            allowed_job_kinds: vec!["gpu_earley_batch".to_string()],
+            allowed_job_kinds: vec!["gpu_norm_sat_batch".to_string()],
             claim_jobs: true,
             ..Default::default()
         };
