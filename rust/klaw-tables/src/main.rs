@@ -1100,10 +1100,9 @@ fn run_all(args: &[String]) {
 
     // 아래 단계가 실패하면 여기서 끝나고 `out` 은 이전 실행 그대로 남는다 (#822).
     let surch = ksurch::run(&laws, &stage.dir, no_lean).unwrap_or_else(|e| die_msg(&e));
-    // `ksurch` 이후 단계(`amend`, `deleg`, `limit`, `quorum`, `hours`)는 `annexes`·`plain_text` 를 읽지 않으므로 즉시 해제한다.
+    // `ksurch` 이후 단계(`amend`, `deleg`, `limit`, `quorum`, `hours`)는 `annexes` 를 읽지 않으므로 즉시 해제한다.
     for l in &mut laws {
         l.annexes = Vec::new();
-        l.plain_text = None;
     }
 
     let amend =

@@ -2683,6 +2683,8 @@ struct LawDedupMeta {
     #[serde(default)]
     effective: Option<String>,
     #[serde(default)]
+    prom_date: Option<String>,
+    #[serde(default)]
     eff_clause: Option<EffClauseMeta>,
 }
 
@@ -3039,11 +3041,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             );
             surviving_kinds.entry(raw_id).or_default().insert(kind);
             if b.a.latest_mst {
-                let prom = meta.eff_clause.and_then(|ec| ec.prom);
-                let rank = edition_rank_parts(
+                let prom = prom8_from_parts(
+                    meta.prom_date.as_deref(),
+                    meta.eff_clause.as_ref().and_then(|ec| ec.prom.as_deref()),
+                );
+                let rank = edition_rank_parts_prom(
                     i < raw_len,
                     meta.effective.as_deref().unwrap_or(""),
-                    prom.as_deref(),
+                    &prom,
                     f,
                     &date,
                 );
@@ -3142,34 +3147,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         }
                     }
                 }
-                // mark_expired(#214): 부칙이 정한 효력 기한이 기준일 전에 지난 조항 표시
-                if date.len() == 8 {
-                    if let (Ok(by), Ok(bm), Ok(bd)) = (date[0..4].parse::<i64>(), date[4..6].parse::<i64>(), date[6..8].parse::<i64>()) {
-                        let basis = (by, bm, bd);
-                        let mut rows: Vec<Value> = Vec::new();
-                        let mut any_passed = false;
-                        if let Some(targets) = law.get("expiry").and_then(|x| x.get("targets")).and_then(|x| x.as_array()) {
-                            for t in targets {
-                                let Some(ea) = t.get("expires").and_then(|x| x.as_array()) else { continue };
-                                if ea.len() != 3 { continue; }
-                                let (Some(ey), Some(em), Some(ed)) = (ea[0].as_i64(), ea[1].as_i64(), ea[2].as_i64()) else { continue };
-                                let passed = (ey, em, ed) < basis;
-                                if passed { any_passed = true; }
-                                rows.push(json!([
-                                    t.get("art").cloned().unwrap_or(json!(0)),
-                                    t.get("para").cloned().unwrap_or(json!(0)),
-                                    t.get("item").cloned().unwrap_or(json!(0)),
-                                    [ey, em, ed],
-                                    passed
-                                ]));
-                            }
-                        }
-                        if any_passed {
-                            law.as_object_mut().unwrap().insert("expired".into(), Value::Array(rows));
-                        }
-                    }
-                }
             }
+            // mark_expired(#214): 부칙이 정한 효력 기한이 기준일 전에 지난 조항 표시.
+            // 모양이 어긋난 expiry 는 기준일 유무와 관계없이 조용히 건너뛰지 않고 명시 오류로 드러낸다 (#843).
+            mark_expired(&mut law, &date).map_err(e("expiry"))?;
             let ctx = truthy(law.get("context"));
             if !ctx {
                 if let Some(ds) = law.get("doc_stats").and_then(|v| v.as_object()) {
@@ -5214,6 +5195,28 @@ fn edition_rank_parts(
     file: &str,
     basis_date: &str,
 ) -> EditionRank {
+    let prom8 = prom.map(prom8_from_array).unwrap_or_default();
+    edition_rank_parts_prom(is_raw, eff_raw, &prom8, file, basis_date)
+}
+
+/// 판본 공포일 [연, 월, 일]을 달력 검증해 `YYYYMMDD` 로. 무효면 빈 문자열 (#865/#843).
+fn prom8_from_array(a: &[i64]) -> String {
+    if a.len() == 3 && (0..=9999).contains(&a[0]) && (1..=12).contains(&a[1]) && (1..=31).contains(&a[2]) {
+        let s = format!("{:04}{:02}{:02}", a[0], a[1], a[2]);
+        if valid_ymd(&s) {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn edition_rank_parts_prom(
+    is_raw: bool,
+    eff_raw: &str,
+    prom: &str,
+    file: &str,
+    basis_date: &str,
+) -> EditionRank {
     let eff_digits = ascii_digits(eff_raw);
     let eff_valid = eff_digits.len() == 8 && valid_ymd(&eff_digits);
     // 부분·무효 시행일은 시행 중으로 단정하지 않고 순위 키도 비워, 정상 판본보다 앞서지 못하게 한다 (#865).
@@ -5221,16 +5224,9 @@ fn edition_rank_parts(
     let basis_ok = basis_date.len() == 8 && valid_ymd(basis_date);
     // 무효 기준일은 전부 시행 중으로 단정하지 않는다. 빈 기준일만 기준 없음으로 본다 (#876).
     let in_effect = eff_valid && (basis_date.is_empty() || (basis_ok && eff.as_str() <= basis_date));
-    let prom_s = prom
-        .and_then(|a| {
-            if a.len() == 3 && (0..=9999).contains(&a[0]) && (1..=12).contains(&a[1]) && (1..=31).contains(&a[2]) {
-                let s = format!("{:04}{:02}{:02}", a[0], a[1], a[2]);
-                valid_ymd(&s).then_some(s)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
+    // 공포일은 기본정보에서 따로 온 `prom_date`(YYYYMMDD)를 먼저 쓴다. 옛 데이터는 `eff_clause.prom` 으로 되돌아간다 (#843).
+    let pd = ascii_digits(prom);
+    let prom_s = if pd.len() == 8 && valid_ymd(&pd) { pd } else { String::new() };
     let mst = Path::new(file)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -5240,14 +5236,88 @@ fn edition_rank_parts(
     (is_raw, in_effect, eff, prom_s, mst, file.to_string())
 }
 
+/// 판본 공포일 문자열(YYYYMMDD). `prom_date` 가 없으면 옛 데이터의 `eff_clause.prom` [연, 월, 일]을 쓴다 (#843).
+fn prom8_from_parts(prom_date: Option<&str>, prom: Option<&[i64]>) -> String {
+    if let Some(s) = prom_date {
+        let d = ascii_digits(s);
+        if d.len() == 8 && valid_ymd(&d) {
+            return d;
+        }
+    }
+    prom.map(prom8_from_array).unwrap_or_default()
+}
+
 fn edition_rank(law: &Value, file: &str, is_raw: bool, basis_date: &str) -> EditionRank {
     let eff_raw = law.get("effective").and_then(|x| x.as_str()).unwrap_or("");
+    let prom_date = law.get("prom_date").and_then(|x| x.as_str());
     let prom: Option<Vec<i64>> = law
         .get("eff_clause")
         .and_then(|ec| ec.get("prom"))
         .and_then(|p| p.as_array())
         .and_then(|a| a.iter().map(|v| v.as_i64()).collect());
-    edition_rank_parts(is_raw, eff_raw, prom.as_deref(), file, basis_date)
+    let prom8 = prom8_from_parts(prom_date, prom.as_deref());
+    edition_rank_parts_prom(is_raw, eff_raw, &prom8, file, basis_date)
+}
+
+/// `expiry.targets` 모양을 검사하고, 기준일(`YYYYMMDD`)이 있으면 기한이 지난 대상을 `expired` 로 표시한다 (#214, #843).
+/// 리스트 모양은 기준일 유무와 상관없이 검증한다: 배열 아님·원소 비객체·`expires` 없음/비배열을 조용히 빈 결과로 접지 않는다.
+fn mark_expired(law: &mut Value, date: &str) -> R<()> {
+    let Some(exp) = law.get("expiry") else { return Ok(()) };
+    if exp.is_null() {
+        return Ok(());
+    }
+    let eobj = exp.as_object().ok_or_else(|| format!("expiry 가 객체가 아니다: {exp}"))?;
+    let targets = match eobj.get("targets") {
+        Some(Value::Array(a)) => a,
+        None => return Err("expiry.targets 가 없다".into()),
+        Some(Value::Null) => return Err("expiry.targets 가 null 이다(목록이어야 한다)".into()),
+        Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
+    };
+    let basis = if date.len() == 8 {
+        match (date[0..4].parse::<i64>(), date[4..6].parse::<i64>(), date[6..8].parse::<i64>()) {
+            (Ok(y), Ok(m), Ok(d)) => Some((y, m, d)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut rows: Vec<Value> = Vec::new();
+    let mut any_passed = false;
+    for t in targets {
+        let tobj = t.as_object().ok_or_else(|| format!("expiry.targets 항목이 객체가 아니다: {t}"))?;
+        let ea = tobj.get("expires").and_then(|x| x.as_array()).ok_or("expiry.expires 가 없다")?;
+        if ea.len() != 3 {
+            return Err("expiry.expires 길이는 3 이어야 한다".into());
+        }
+        let (Some(ey), Some(em), Some(ed)) = (ea[0].as_i64(), ea[1].as_i64(), ea[2].as_i64()) else {
+            return Err("expiry.expires 가 정수 날짜가 아니다".into());
+        };
+        // 정수 모양만이 아니라 실제 달력 날짜인지도 본다([2024, 2, 30] 등 거부).
+        if !(1..=9999).contains(&ey)
+            || !(1..=12).contains(&em)
+            || !(1..=31).contains(&ed)
+            || !valid_ymd(&format!("{ey:04}{em:02}{ed:02}"))
+        {
+            return Err(format!("expiry.expires 가 실제 날짜가 아니다: [{ey}, {em}, {ed}]"));
+        }
+        if let Some(basis) = basis {
+            let passed = (ey, em, ed) < basis;
+            if passed {
+                any_passed = true;
+            }
+            rows.push(json!([
+                t.get("art").cloned().unwrap_or(json!(0)),
+                t.get("para").cloned().unwrap_or(json!(0)),
+                t.get("item").cloned().unwrap_or(json!(0)),
+                [ey, em, ed],
+                passed
+            ]));
+        }
+    }
+    if any_passed {
+        law.as_object_mut().unwrap().insert("expired".into(), Value::Array(rows));
+    }
+    Ok(())
 }
 
 fn round4_val(x: f64) -> Value {
@@ -7810,8 +7880,11 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
                 let dkey = dedup_key_parts(&raw_id, &kind);
                 surviving_kinds.entry(raw_id).or_default().insert(kind);
                 let eff_raw = meta.effective.as_deref().unwrap_or("");
-                let prom = meta.eff_clause.as_ref().and_then(|ec| ec.prom.as_deref());
-                let rank = edition_rank_parts(true, eff_raw, prom, &file, basis_date);
+                let prom = prom8_from_parts(
+                    meta.prom_date.as_deref(),
+                    meta.eff_clause.as_ref().and_then(|ec| ec.prom.as_deref()),
+                );
+                let rank = edition_rank_parts_prom(true, eff_raw, &prom, &file, basis_date);
                 match best_by_key.get(&dkey) {
                     Some((prev_rank, _, _)) if prev_rank >= &rank => {}
                     _ => {
@@ -8708,6 +8781,68 @@ mod tests {
         // 모두 기준일 이하이면 시행일·공포일·mst 최신본 우선
         let r_old = edition_rank_parts(true, "20240101", None, "100.xml", "20261214");
         assert!(r_cur > r_old);
+    }
+
+    #[test]
+    fn edition_rank_uses_prom_date_even_when_eff_clause_is_null_843() {
+        // 시행일은 같고 공포일만 다르다. 공포일이 새 판본은 eff_clause 가 없어도(예: 시행일 9999,
+        // 부칙 공포번호 어긋남, 문맥 전용) 더 최신으로 골라야 한다.
+        let old = json!({
+            "id": "001234", "kind": "법률", "effective": "20250101",
+            "prom_date": "20230101",
+            "eff_clause": {"prom": [2023, 1, 1], "eff": [2025, 1, 1], "form": "date"}
+        });
+        let new = json!({
+            "id": "001234", "kind": "법률", "effective": "20250101",
+            "prom_date": "20240601",
+            "eff_clause": null
+        });
+        assert!(edition_rank(&new, "/a/200001.xml", true, "") > edition_rank(&old, "/a/300001.xml", true, ""));
+
+        // prom_date 가 없는 옛 데이터는 eff_clause.prom 으로 되돌아간다.
+        let legacy = json!({
+            "id": "001234", "kind": "법률", "effective": "20250101",
+            "eff_clause": {"prom": [2025, 2, 3]}
+        });
+        assert_eq!(edition_rank(&legacy, "/a/1.xml", true, "").3, "20250203");
+        assert_eq!(prom8_from_parts(Some("20240601"), Some(&[2023, 1, 1])), "20240601");
+        assert_eq!(prom8_from_parts(Some(""), Some(&[2023, 1, 1])), "20230101");
+    }
+
+    #[test]
+    fn mark_expired_is_strict_on_expiry_shape_and_marks_passed_targets_843() {
+        let mut ok = json!({
+            "expiry": {"targets": [
+                {"art": 1000, "para": 3, "item": 0, "expires": [2024, 12, 31], "prom": [2020, 1, 1], "mark": null},
+                {"art": 2000, "para": 0, "item": 0, "expires": [2030, 12, 31], "prom": [2020, 1, 1], "mark": null}
+            ], "skipped": []}
+        });
+        mark_expired(&mut ok, "20250101").unwrap();
+        let rows = ok["expired"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][4], json!(true));
+        assert_eq!(rows[1][4], json!(false));
+
+        // 기준일이 없어도 모양은 검증한다.
+        for bad in [
+            json!({"expiry": {}}),
+            json!({"expiry": {"targets": null}}),
+            json!({"expiry": {"targets": {}}}),
+            json!({"expiry": {"targets": [1]}}),
+            json!({"expiry": {"targets": [{"art": 1}]}}),
+            json!({"expiry": {"targets": [{"expires": [2024, 1]}]}}),
+            // 정수 모양이어도 실제 달력 날짜가 아니면 거부한다.
+            json!({"expiry": {"targets": [{"expires": [2024, 2, 30]}]}}),
+            json!({"expiry": {"targets": [{"expires": [2023, 2, 29]}]}}),
+            json!({"expiry": {"targets": [{"expires": [2024, 13, 1]}]}}),
+            json!({"expiry": {"targets": [{"expires": [0, 1, 1]}]}}),
+            json!({"expiry": "false"}),
+        ] {
+            let mut v = bad.clone();
+            assert!(mark_expired(&mut v, "20250101").is_err(), "{}", bad);
+            let mut v = bad.clone();
+            assert!(mark_expired(&mut v, "").is_err(), "기준일 없음: {bad}");
+        }
     }
 
     #[test]

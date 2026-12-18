@@ -3,7 +3,7 @@
 use crate::frac::{fraction_str, q_int, Q};
 use crate::json::J;
 use crate::ktax::{krw, NUMK};
-use crate::law::{units, Law};
+use crate::law::{truthy, units, Law};
 use crate::lean::{artlabel, lean_doc, write_if_changed};
 use crate::py::is_space;
 use crate::re::rx;
@@ -497,25 +497,67 @@ fn decree_clamp(t: &str, cap: Option<&CapSpec>) -> Option<String> {
     None
 }
 
-fn gosi_plain_or_units(gosi: &Law, limit_chars: Option<usize>) -> String {
-    let raw = if let Some(pt) = &gosi.plain_text {
-        if !pt.is_empty() {
-            pt.clone()
-        } else {
-            let joined: String = units(gosi).into_iter().map(|u| u.3).collect::<Vec<_>>().join(" ");
-            match limit_chars {
-                Some(n) => joined.chars().take(n).collect(),
-                None => joined,
+/// 고시 본문 검사에 쓰는 글. 생산자가 없는 `plain_text` 에 기대지 않고 조문(제목 포함)·항·호·목과 별표 본문을
+/// 모두 모은다. `limit_chars` 는 어느 경로에서든 같게 적용한다 (#843).
+fn gosi_text(gosi: &Law, limit_chars: Option<usize>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for a in &gosi.articles {
+        if truthy(&a.deleted) {
+            continue;
+        }
+        parts.push(&a.text);
+        for p in &a.paras {
+            if truthy(&p.deleted) {
+                continue;
+            }
+            parts.push(&p.text);
+            for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
+                parts.push(&it.text);
+                for sb in &it.subs {
+                    if !truthy(&sb.deleted) {
+                        parts.push(&sb.text);
+                    }
+                }
             }
         }
-    } else {
-        let joined: String = units(gosi).into_iter().map(|u| u.3).collect::<Vec<_>>().join(" ");
-        match limit_chars {
-            Some(n) => joined.chars().take(n).collect(),
-            None => joined,
+    }
+    for ax in &gosi.annexes {
+        parts.push(&ax.title);
+        parts.push(&ax.text);
+    }
+    match limit_chars {
+        // 상한이 있으면 전체를 join·정규화하지 않고, 공백 접기를 흘려보내며
+        // 상한에 닿는 즉시 멈춘다. 결과는 정규화한 전체의 앞 n글자와 같다.
+        Some(n) => {
+            let mut out = String::new();
+            let mut count = 0usize;
+            let mut prev_ws = false;
+            'outer: for (i, part) in parts.iter().enumerate() {
+                let sep = if i == 0 { "" } else { " " };
+                for c in sep.chars().chain(part.chars()) {
+                    if count >= n {
+                        break 'outer;
+                    }
+                    if c.is_whitespace() {
+                        if !prev_ws {
+                            out.push(' ');
+                            count += 1;
+                        }
+                        prev_ws = true;
+                    } else {
+                        out.push(c);
+                        count += 1;
+                        prev_ws = false;
+                    }
+                }
+            }
+            out
         }
-    };
-    r_ws().replace_all(&raw, " ").into_owned()
+        None => r_ws().replace_all(&parts.join(" "), " ").into_owned(),
+    }
 }
 
 fn gosi_link(gosi: &Law, by_name: &HashMap<String, &Law>) -> Option<(String, i64)> {
@@ -523,7 +565,7 @@ fn gosi_link(gosi: &Law, by_name: &HashMap<String, &Law>) -> Option<(String, i64
     let r_link = R_LINK.get_or_init(|| {
         rx(r"「([^」(]+)(?:\([^)]*\))?」[^.]{0,120}?같은\s*법\s*시행령[^.]{0,120}?\[?별표\s*(\d+)(?:의(\d+))?")
     });
-    let t = gosi_plain_or_units(gosi, Some(4000));
+    let t = gosi_text(gosi, Some(4000));
     let m = r_link.captures(&t)?;
     let name = format!("{} 시행령", fold_dots(&m[1]).trim());
     if by_name.contains_key(&name) {
@@ -536,7 +578,7 @@ fn gosi_link(gosi: &Law, by_name: &HashMap<String, &Law>) -> Option<(String, i64
 }
 
 fn gosi_clamp(gosi: &Law) -> (Option<&'static str>, Option<String>) {
-    let t = gosi_plain_or_units(gosi, None);
+    let t = gosi_text(gosi, None);
     if let Some(m) = r_gosi_clamp().find(&t) {
         return (Some("all"), Some(m.as_str().to_string()));
     }
@@ -1209,5 +1251,33 @@ mod tests {
         let (rate, amt) = per.get(&(10000, 1)).expect("제10조제1항 행");
         assert_eq!(*rate, frac("100", "5"));
         assert_eq!(*amt, won("3억"));
+    }
+
+    #[test]
+    fn gosi_text_includes_annex_and_applies_limit_consistently_843() {
+        let line = r#"{"id":"G1","name":"시험고시","kind":"고시","effective":"20260101","articles":[{"code":1000,"title":"목적","text":"제1조(목적) 시험한다.","paras":[]}],"annexes":[{"kind":1,"code":1000,"title":"별표 1","text":"「시험법」 같은 법 시행령 별표 1을 따른다."}]}"#;
+        let g = crate::law::law_of(line, false);
+        let full = gosi_text(&g, None);
+        assert!(full.contains("별표 1을 따른다"), "별표 본문이 빠졌다: {full}");
+        assert!(full.contains("제1조(목적)"), "조 제목이 빠졌다: {full}");
+
+        // limit_chars 는 어느 입력에서도 앞 n글자만 남긴다.
+        let long = r#"{"id":"G2","name":"긴고시","kind":"고시","articles":[{"code":1000,"text":"","paras":[{"no":1,"text":"가","items":[]}]}],"annexes":[]}"#;
+        let mut g2 = crate::law::law_of(long, false);
+        g2.articles[0].paras[0].text = format!("{}끝표지", "가".repeat(4500));
+        let cut = gosi_text(&g2, Some(4000));
+        assert_eq!(cut.chars().count(), 4000);
+        assert!(!cut.contains("끝표지"));
+        assert!(gosi_text(&g2, None).contains("끝표지"));
+
+        // 상한 경로는 공백 접기를 흘려보내며 자르므로, 공백이 많은 입력에서도
+        // 정규화한 전체의 앞 n글자와 모든 n에서 같아야 한다.
+        g2.articles[0].text = "  앞\t 공백\n\n여러   칸  ".into();
+        g2.articles[0].paras[0].text = "\r\n뒤  공백과\t탭  ".into();
+        let full = gosi_text(&g2, None);
+        for n in 0..=full.chars().count() + 2 {
+            let expect: String = full.chars().take(n).collect();
+            assert_eq!(gosi_text(&g2, Some(n)), expect, "n={n}");
+        }
     }
 }

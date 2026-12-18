@@ -952,6 +952,7 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
         name: String::new(),
         kind: String::new(),
         effective: String::new(),
+        prom_date: String::new(),
         org: String::new(),
         articles: vec![],
         amendment: String::new(),
@@ -980,6 +981,8 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
         ratified: None,
         doc_stats: None,
         alias_text: None,
+        // 비법령 문서에는 법령 부칙이 없어 add_signals·eff_clause·expiry 검사가 빠진다. 조용히 빠지지 않게 표시를 남긴다 (#843).
+        skipped_checks: vec!["add_signals", "eff_clause", "expiry"],
     }
 }
 
@@ -2582,6 +2585,8 @@ mod tests {
                 .unwrap()
                 .expect("should parse");
             assert_eq!(law.doc.as_deref(), Some(*kind));
+            // 비법령 문서에서 빠지는 검사(부칙 신호·시행/유효기간·효력 기한)를 표시로 남긴다 (#843).
+            assert_eq!(law.skipped_checks, vec!["add_signals", "eff_clause", "expiry"], "{kind}");
             assert!(!law.articles.is_empty(), "{kind} should have articles");
             if *kind == "licbyl" {
                 assert!(law.articles[0].no_sem);
