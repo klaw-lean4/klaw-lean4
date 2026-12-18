@@ -877,6 +877,12 @@ fn cmd_run(o: Opts) {
     if let Some(mut f) = typing_out {
         f.flush().unwrap();
     }
+    // 샤드 쓰기가 끝났다. 뒤따르는 준용 전파가 out/shards 를 직접 읽고 고치므로 여기서
+    // 원자적으로 바꿔 끼운다 (#915). 완료 표식은 모든 후처리와 오류 검사가 끝난 뒤에만 남긴다.
+    if let Err(e) = publish_shards(&out, &sd_final, &sd) {
+        let _ = std::fs::remove_dir_all(&sd);
+        die(&e);
+    }
     let t_sem = t0.elapsed().as_secs_f64();
     // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣고, 실패한 법령의 구버전 레코드 캐시·색인은 즉시 제거한다 (#490).
     // 입력에서 사라진 법령의 색인 항목과 레코드 파일도 함께 정리한다 (#760).
@@ -999,13 +1005,6 @@ fn cmd_run(o: Opts) {
         write_file(p, pyjson::std_string(&report).as_bytes());
     }
     eprintln!("klaw-sem: {}", pyjson::std_string(&report));
-    // 처리 루프를 끝까지 마쳤으므로 이번 실행의 샤드는 완성 상태다(법령 오류가 있으면 빌드 자체가 실패한다).
-    // 임시 디렉터리를 out/shards 로 원자적으로 바꿔 끼우고, 법령 오류가 없을 때만 완료 표식을 남긴다 (#915).
-    let shard_complete = errors.is_empty();
-    if let Err(e) = publish_shards(&out, &sd_final, &sd, n_laws, n_shard_files, shard_complete) {
-        let _ = std::fs::remove_dir_all(&sd);
-        die(&e);
-    }
     if !errors.is_empty() {
         let sample: Vec<String> = errors
             .iter()
@@ -1020,31 +1019,16 @@ fn cmd_run(o: Opts) {
         );
         std::process::exit(1);
     }
+    // 모든 후처리와 오류 검사가 끝났다. 완료 표식을 남긴다: klaw-build outputs_ready 가
+    // 부분 샤드를 완성으로 보지 않게 한다 (#915).
+    if let Err(e) = write_shards_complete(&sd_final, n_laws, n_shard_files) {
+        die(&e);
+    }
 }
 
-/// 완성된 임시 샤드 디렉터리를 out/shards 로 바꿔 끼운다 (#915).
-/// `complete` 일 때만 완료 표식(`.complete`)을 만든다: klaw-build outputs_ready 가 부분 샤드를
-/// 완성으로 보지 않게 한다.
-fn publish_shards(
-    out: &Path,
-    final_dir: &Path,
-    tmp_dir: &Path,
-    n_laws: u64,
-    n_shard_files: usize,
-    complete: bool,
-) -> Result<(), String> {
-    use std::io::Write;
-    if complete {
-        let marker = tmp_dir.join(".complete");
-        let body = format!(
-            "{{\"laws\": {n_laws}, \"files\": {n_shard_files}}}\n"
-        );
-        let mut f = File::create(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
-        f.write_all(body.as_bytes())
-            .and_then(|_| f.sync_data())
-            .map_err(|e| format!("{}: {e}", marker.display()))?;
-        drop(f);
-    }
+/// 완료된 임시 샤드 디렉터리를 out/shards 로 바꿔 끼운다 (#915).
+/// 호출 전에 샤드 쓰기가 모두 끝나 있어야 한다(준용 전파는 out/shards 를 직접 읽고 고친다).
+fn publish_shards(out: &Path, final_dir: &Path, tmp_dir: &Path) -> Result<(), String> {
     let backup = out.join(format!(".shards.old.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&backup);
     let had_old = final_dir.exists();
@@ -1061,6 +1045,18 @@ fn publish_shards(
     if had_old {
         let _ = std::fs::remove_dir_all(&backup);
     }
+    Ok(())
+}
+
+/// 샤드 디렉터리에 완료 표식을 남긴다 (#915).
+fn write_shards_complete(dir: &Path, n_laws: u64, n_shard_files: usize) -> Result<(), String> {
+    use std::io::Write;
+    let marker = dir.join(".complete");
+    let body = format!("{{\"laws\": {n_laws}, \"files\": {n_shard_files}}}\n");
+    let mut f = File::create(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+    f.write_all(body.as_bytes())
+        .and_then(|_| f.sync_data())
+        .map_err(|e| format!("{}: {e}", marker.display()))?;
     Ok(())
 }
 

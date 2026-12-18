@@ -490,20 +490,22 @@ fn issue_915_publish_shards_is_atomic_and_marks_only_complete() {
     let tmp = out.join(".shards.tmp.1");
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(tmp.join("law-00.jsonl"), "new\n").unwrap();
-    publish_shards(&out, &final_dir, &tmp, 3, 1, true).unwrap();
+    publish_shards(&out, &final_dir, &tmp).unwrap();
     assert!(final_dir.join("law-00.jsonl").is_file(), "새 샤드가 게시돼야 한다");
     assert!(!final_dir.join("old-00.jsonl").exists(), "옛 샤드는 남지 않아야 한다");
+    assert!(!final_dir.join(".complete").exists(), "완료 표식은 후처리·오류 검사 뒤에만 남긴다");
+    assert!(!tmp.exists(), "임시 디렉터리는 남지 않아야 한다");
+    write_shards_complete(&final_dir, 3, 1).unwrap();
     let marker = std::fs::read_to_string(final_dir.join(".complete")).expect("완료 표식");
     let v: serde_json::Value = serde_json::from_str(&marker).unwrap();
     assert_eq!(v["laws"], json!(3));
     assert_eq!(v["files"], json!(1));
-    assert!(!tmp.exists(), "임시 디렉터리는 남지 않아야 한다");
 
     // 법령 오류가 있는 실행은 샤드를 게시하되 완료 표식을 남기지 않는다.
     let tmp2 = out.join(".shards.tmp.2");
     std::fs::create_dir_all(&tmp2).unwrap();
     std::fs::write(tmp2.join("law-00.jsonl"), "partial\n").unwrap();
-    publish_shards(&out, &final_dir, &tmp2, 3, 1, false).unwrap();
+    publish_shards(&out, &final_dir, &tmp2).unwrap();
     assert!(!final_dir.join(".complete").exists(), "오류 실행의 샤드는 완료로 표시하면 안 된다");
     assert!(final_dir.join("law-00.jsonl").is_file());
 
