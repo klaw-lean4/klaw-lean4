@@ -17,6 +17,9 @@ pub const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 �
 pub const EXPIRED_WHY: &str = "부칙이 정한 효력 기한이 기준일 전에 지난 조항의 규범이다 (faults.jsonl provisionExpired, 날짜 비교는 Lean Periods.lean)";
 pub const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)";
 const PROVISO_WHY: &str = "같은 항의 단서(다만)";
+/// 판단 보류(#952): 충돌로 보고하지 않고 abstained.jsonl 에만 남긴다. 해소(증명)가 아니다.
+pub const ABSTAIN_COND_WHY: &str = "판단 보류: 두 규범의 조건이 서로 다르고 어느 쪽도 다른 쪽을 포함하지 않아, 충돌의 증인이 해석하지 않은 두 조건의 동시 성립에 기댄다";
+pub const ABSTAIN_RESERVE_WHY: &str = "판단 보류: 금지·무권한 쪽 예외가 '법령·지침에 따른 경우'뿐이라 상대 규정이 그 예외에 드는지 원자 수준에서 가를 수 없다";
 
 /// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 는 끔, 모르는 값은 경고 후 기본값.
 fn env_flag(key: &str, default: bool) -> bool {
@@ -802,6 +805,16 @@ fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
             return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: true } });
         }
     }
+    // 단서가 "다음 각 호"로 펼쳐지면 단서 규범은 그 항의 호에 놓인다. 본문(호 0)과 같은 항의
+    // 단서 호는 같은 단서 관계다 (#952). 다른 호 본문과 단서는 여전히 묶지 않는다 (#558).
+    if a.law == b.law && a.art == b.art && a.para == b.para && a.item != b.item {
+        if a.role == "main" && a.item == 0 && b.role == "proviso" && b.item > 0 {
+            return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: false } });
+        }
+        if b.role == "main" && b.item == 0 && a.role == "proviso" && a.item > 0 {
+            return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: true } });
+        }
+    }
     // 특칙('불구하고'·'제외하고'): 특칙 문구 자체가 가리키는 상대 조문 대조 (#533, #584)
     let a_ov_same = if a.law == b.law && a.art != b.art { override_targets_other(a, b, true) } else { None };
     let b_ov_same = if b.law == a.law && a.art != b.art { override_targets_other(b, a, true) } else { None };
@@ -945,6 +958,48 @@ fn covers_detail(a: &Norm, b: &Norm, amb: &mut u64) -> (bool, Option<Witness>) {
     (covered, if covered { None } else { witness })
 }
 
+/// 조건 원자를 판단 보류 비교용으로 정규화한다. "다음 각 호" 조건은 그 항의 각 호 목록을
+/// 가리키므로 소속 법령·조·항을 붙여, 다른 항의 "다음 각 호"와 같은 원자로 보지 않는다 (#952).
+fn cond_key(n: &Norm, c: &(String, bool)) -> (String, bool) {
+    if strip_all_ws(&c.0).contains("다음각호") {
+        (format!("{}@{}:{}:{}", c.0, n.law, n.art, n.para), c.1)
+    } else {
+        (c.0.clone(), c.1)
+    }
+}
+
+/// 두 규범의 조건 집합이 모두 비어 있지 않고 어느 쪽도 다른 쪽을 포함하지 않으면 참.
+/// 이때 충돌의 증인은 해석하지 않은 서로 다른 조건 원자가 동시에 성립하는 상황뿐이라,
+/// 원자를 해석하지 않는 한 그 상황이 실제로 있는지 알 수 없다. 충돌로 보고하지 않는다 (#952).
+fn independent_conds(a: &Norm, b: &Norm) -> bool {
+    if a.conds.is_empty() || b.conds.is_empty() {
+        return false;
+    }
+    let ka: HashSet<(String, bool)> = a.conds.iter().map(|c| cond_key(a, c)).collect();
+    let kb: HashSet<(String, bool)> = b.conds.iter().map(|c| cond_key(b, c)).collect();
+    !(ka.is_subset(&kb) || kb.is_subset(&ka))
+}
+
+/// 예외 원자가 "법령·법률·지침·규정에 따른 경우"라는 일반 유보뿐인지 본다 (#952).
+/// 조·항 번호나 구체 요건이 들어 있으면 일반 유보가 아니다.
+fn general_reservation(exc: &str) -> bool {
+    let t = strip_all_ws(exc);
+    if t.is_empty() || t.chars().count() > 24 || t.contains('제') && t.contains('조') {
+        return false;
+    }
+    let core: String = t.chars().filter(|c| ('가'..='힣').contains(c)).collect();
+    let mut rest = core.clone();
+    for w in ["관계법령", "다른법령", "다른법률", "법령", "법률", "지침", "규정", "이법", "이영", "이규칙"] {
+        rest = rest.replace(w, "");
+    }
+    rest.len() < core.len() && rest.chars().all(|c| "및또는등에의따른하는한경우".contains(c))
+}
+
+/// 부정(금지·무권한) 쪽의 예외가 모두 일반 유보이고, 상대가 같은 법령의 규정이면 참 (#952).
+fn reserved_by_law(pos: &Norm, neg: &Norm) -> bool {
+    !neg.excs.is_empty() && neg.excs.iter().all(|e| general_reservation(e)) && pos.law == neg.law
+}
+
 fn compatible_sig(a: &Norm, b: &Norm) -> bool {
     let pos: HashSet<&str> = a.conds.iter().chain(b.conds.iter()).filter(|c| !c.1).map(|c| c.0.as_str()).collect();
     let mut neg: HashSet<&str> = a.conds.iter().chain(b.conds.iter()).filter(|c| c.1).map(|c| c.0.as_str()).collect();
@@ -969,6 +1024,7 @@ pub struct Stats {
     pub amb: u64,
     pub conflicts: u64,
     pub resolved: u64,
+    pub abstained: u64,
     pub certs: u64,
     pub max_group: usize,
 }
@@ -989,6 +1045,8 @@ pub struct NormOut<W: Write> {
     pub res_strip: W,
     pub res_full: Option<W>,
     pub certs: Option<W>,
+    /// 판단 보류 (#952): 충돌도 해소도 아닌 쌍
+    pub abstain: W,
 }
 
 /// 해소 쌍 하나: 줄인 판(dump 가 *_full 을 뺀 것)과 전체 판을 함께 쓴다
@@ -1153,6 +1211,19 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                             .both("a_expires", a.expired.as_deref().unwrap_or("null"))
                             .both("b_expires", b.expired.as_deref().unwrap_or("null"));
                         out.res(d, st);
+                        continue;
+                    }
+                    let abstain = if independent_conds(a, b) {
+                        Some(ABSTAIN_COND_WHY)
+                    } else if reserved_by_law(a, b) || reserved_by_law(b, a) {
+                        Some(ABSTAIN_RESERVE_WHY)
+                    } else {
+                        None
+                    };
+                    if let Some(why) = abstain {
+                        let line = Obj::new().s("why", why).raw("subj", &a.subj).raw("act", &a.act).raw("a", &a.brief).raw("b", &b.brief).end();
+                        writeln!(out.abstain, "{line}").unwrap();
+                        st.abstained += 1;
                         continue;
                     }
                     let uncond = a.conds.is_empty() && b.conds.is_empty() && a.excs.is_empty() && b.excs.is_empty()
@@ -1389,6 +1460,77 @@ mod tests {
 
         b.sent = Some(1);
         assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: false }));
+    }
+
+    #[test]
+    fn proviso_expanded_into_items_resolves_main_of_same_para() {
+        // #952: 청원경찰법 제10조의5 제1항 꼴. 본문(호 0)과 "다만, 다음 각 호 …" 단서의 호
+        let mut a = mk_norm("PERM", &[("감축필요", false)], &[]);
+        a.sent = Some(0);
+        let mut b = mk_norm("NOPOWER", &[("특수경비원배치", false)], &[]);
+        b.role = "proviso".into();
+        b.item = 1000;
+        b.sent = None;
+        assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: false }));
+        assert_eq!(resolved_detail(&b, &a).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: true }));
+        // 다른 항의 단서 호는 묶지 않는다
+        b.para = "2".into();
+        b.para_num = 2;
+        assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), None);
+    }
+
+    #[test]
+    fn independent_conditions_abstain_but_equal_or_nested_do_not() {
+        // #952: 조건 X 의 허용과 조건 Y 의 금지는 X·Y 동시 성립을 가정해야 충돌이다
+        let a = mk_norm("PERM", &[("공무상방문", false)], &[]);
+        let b = mk_norm("PROH", &[("견학목적방문", false)], &[]);
+        assert!(independent_conds(&a, &b));
+        // 조건이 같으면 충돌 후보로 남는다
+        let b2 = mk_norm("PROH", &[("공무상방문", false)], &[]);
+        assert!(!independent_conds(&a, &b2));
+        // 포함 관계(더 구체적인 쪽)도 남는다
+        let b3 = mk_norm("PROH", &[("공무상방문", false), ("야간", false)], &[]);
+        assert!(!independent_conds(&a, &b3));
+        // 한쪽이 무조건이면 남는다
+        let b4 = mk_norm("PROH", &[], &[]);
+        assert!(!independent_conds(&a, &b4));
+        // 극성이 다르면 다른 원자다
+        let b5 = mk_norm("PROH", &[("공무상방문", true)], &[]);
+        assert!(independent_conds(&a, &b5));
+    }
+
+    #[test]
+    fn next_items_condition_is_local_to_its_paragraph() {
+        // #952: 제1항 "다음 각 호의 어느 하나에 해당"과 제2항의 같은 문구는 다른 목록이다
+        let a = mk_norm("PERM", &[("다음각호의어느하나에해당", false)], &[]);
+        let mut b = mk_norm("NOPOWER", &[("다음각호의어느하나에해당", false)], &[]);
+        assert!(!independent_conds(&a, &b));
+        b.para = "2".into();
+        b.para_num = 2;
+        assert!(independent_conds(&a, &b));
+        // 명시한 항의 각 호는 지역 원자가 아니다
+        let c = mk_norm("PERM", &[("제1항각호의어느하나에해당", false)], &[]);
+        let mut d = mk_norm("NOPOWER", &[("제1항각호의어느하나에해당", false)], &[]);
+        d.para = "2".into();
+        assert!(!independent_conds(&c, &d));
+    }
+
+    #[test]
+    fn general_reservation_exception_abstains_only_for_bare_law_reference() {
+        // #952: "법령 및 지침에 의하지 아니하고는 … 제한할 수 없다"
+        assert!(general_reservation("및((법령,지침)에의)"));
+        assert!(general_reservation("법령에 따른 경우"));
+        assert!(!general_reservation("제14조에 따른 경우"));
+        assert!(!general_reservation("공표된통계"));
+        assert!(!general_reservation(""));
+        let pos = mk_norm("PERM", &[("각호해당", false)], &[]);
+        let neg = mk_norm("NOPOWER", &[], &["및((법령,지침)에의)"]);
+        assert!(reserved_by_law(&pos, &neg));
+        let mut other = mk_norm("PERM", &[], &[]);
+        other.law = "ORD2".into();
+        assert!(!reserved_by_law(&other, &neg));
+        let neg2 = mk_norm("NOPOWER", &[], &["공표된통계"]);
+        assert!(!reserved_by_law(&pos, &neg2));
     }
 
     #[test]

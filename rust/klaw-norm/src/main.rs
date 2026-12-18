@@ -98,6 +98,7 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
                 res_strip: bw(&f("rs")),
                 res_full: full.then(|| bw(&f("rf"))),
                 certs: full.then(|| bw(&f("ce"))),
+                abstain: bw(&f("ab")),
             };
             norm::check_norm_shard(p, &mut st, &mut o);
             // drop 의 flush 실패를 침묵하지 않는다 (#758)
@@ -113,6 +114,7 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
             if let Some(w) = o.certs.as_mut() {
                 flush(w, "certs 임시 파일");
             }
+            flush(&mut o.abstain, "abstained 임시 파일");
             0
         }
         T::Qty => {
@@ -315,6 +317,7 @@ fn main() {
                 st.amb += r.stats.amb;
                 st.conflicts += r.stats.conflicts;
                 st.resolved += r.stats.resolved;
+                st.abstained += r.stats.abstained;
                 st.certs += r.stats.certs;
                 st.max_group = st.max_group.max(r.stats.max_group);
             }
@@ -398,6 +401,7 @@ fn main() {
         flush(&mut w, name);
     };
     cat("rs", "resolved.jsonl", &norm_ks);
+    cat("ab", "abstained.jsonl", &norm_ks);
     if full {
         cat("rf", "resolved.full.jsonl", &norm_ks);
         cat("ce", "certs.jsonl", &norm_ks);
@@ -413,6 +417,7 @@ fn main() {
     let stats = Obj::new()
         .n("conflicts", st.conflicts)
         .n("resolved", st.resolved)
+        .n("abstained", st.abstained)
         .n("certs", st.certs)
         .n("quantity_conflicts", nq)
         .n("definition_conflicts", nd)
