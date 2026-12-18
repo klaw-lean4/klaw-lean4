@@ -34,9 +34,19 @@ def Iv.meet (a b : Iv) : Iv :=
     | none, none => (none, false)
   ⟨lo, hi, loOpen, hiOpen⟩
 
-def Iv.isEmpty (i : Iv) : Bool := match i.hi with
+/-- 유리수 구간이 비었는가. 열린 인접 구간 `(0, 1)` 은 유리수로는 비어 있지 않다. -/
+def Iv.isEmptyQ (i : Iv) : Bool := match i.hi with
   | some h => decide (h < i.lo) || (decide (h == i.lo) && (i.loOpen || i.hiOpen))
   | none => false
+
+/-- 자연수 구간이 비었는가. 양쪽이 열린 인접 구간 `(0, 1)`·`(5, 6)` 도 자연수가 없어 비어 있다 (#771). -/
+def Iv.isEmptyNat (i : Iv) : Bool := match i.hi with
+  | some h => decide (h < i.lo) || (decide (h == i.lo) && (i.loOpen || i.hiOpen)) ||
+      (decide (h == i.lo + 1) && i.loOpen && i.hiOpen)
+  | none => false
+
+/-- 자연수 구간 공집합 판정. 유리수 판정은 `isEmptyQ` 를 쓴다 (#771). -/
+def Iv.isEmpty (i : Iv) : Bool := i.isEmptyNat
 
 /-- 교집합에 든 자연수 하나 = 두 조문을 함께 만족하는 증인. -/
 theorem meet_mem (a b : Iv) (x : Nat) (ha : a.mem x) (hb : b.mem x) : (a.meet b).mem x := by
@@ -118,24 +128,24 @@ theorem meet_memQ (a b : Iv) (p q : Nat) (ha : a.memQ p q) (hb : b.memQ p q) : (
             have ha' := ha x0 rfl; have hb' := hb y0 rfl
             cases ahiO <;> cases bhiO <;> simp_all <;> omega
 
-theorem isEmpty_not_mem (i : Iv) (h : i.isEmpty = true) : ∀ x, ¬ i.mem x := by
+theorem isEmptyNat_not_mem (i : Iv) (h : i.isEmptyNat = true) : ∀ x, ¬ i.mem x := by
   rcases i with ⟨lo, hi, loO, hiO⟩
   intro x ⟨hl, hh⟩
   cases hi with
-  | none => simp [Iv.isEmpty] at h
+  | none => simp [Iv.isEmptyNat] at h
   | some u =>
     have hhi := hh u rfl
-    simp only [Iv.isEmpty, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    simp only [Iv.isEmptyNat, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
     cases loO <;> cases hiO <;> simp_all <;> omega
 
-theorem isEmpty_not_memQ (i : Iv) (h : i.isEmpty = true) : ∀ p q, ¬ i.memQ p q := by
+theorem isEmptyQ_not_memQ (i : Iv) (h : i.isEmptyQ = true) : ∀ p q, ¬ i.memQ p q := by
   rcases i with ⟨lo, hi, loO, hiO⟩
   intro p q ⟨hq, hl, hh⟩
   cases hi with
-  | none => simp [Iv.isEmpty] at h
+  | none => simp [Iv.isEmptyQ] at h
   | some u =>
     have hhi := hh u rfl
-    simp only [Iv.isEmpty, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    simp only [Iv.isEmptyQ, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
     have hlt : ∀ a b : Nat, a < b → a * q + q ≤ b * q := by
       intro a b hab; simpa [Nat.succ_mul] using Nat.mul_le_mul_right q hab
     rcases h with hlt' | ⟨rfl, ho⟩
@@ -144,13 +154,20 @@ theorem isEmpty_not_memQ (i : Iv) (h : i.isEmpty = true) : ∀ p q, ¬ i.memQ p 
     · cases loO <;> cases hiO <;> simp at hl hhi ho <;> omega
 
 /-- 교집합이 비면, 두 조문을 함께 만족하는 자연수는 없다 (수치 모순). -/
-theorem disjoint_sound (a b : Iv) (h : (a.meet b).isEmpty = true) : ∀ x, ¬ (a.mem x ∧ b.mem x) :=
-  fun x ⟨ha, hb⟩ => isEmpty_not_mem (a.meet b) h x (meet_mem a b x ha hb)
+theorem disjoint_sound (a b : Iv) (h : (a.meet b).isEmptyNat = true) : ∀ x, ¬ (a.mem x ∧ b.mem x) :=
+  fun x ⟨ha, hb⟩ => isEmptyNat_not_mem (a.meet b) h x (meet_mem a b x ha hb)
 
 /-- 교집합이 비면, 두 조문을 함께 만족하는 유리수 p/q (q > 0) 도 없다 (유리수 수치 모순). -/
-theorem disjointQ_sound (a b : Iv) (h : (a.meet b).isEmpty = true) :
+theorem disjointQ_sound (a b : Iv) (h : (a.meet b).isEmptyQ = true) :
     ∀ p q : Nat, ¬ (a.memQ p q ∧ b.memQ p q) :=
-  fun p q ⟨ha, hb⟩ => isEmpty_not_memQ (a.meet b) h p q (meet_memQ a b p q ha hb)
+  fun p q ⟨ha, hb⟩ => isEmptyQ_not_memQ (a.meet b) h p q (meet_memQ a b p q ha hb)
+
+-- 열린 인접 구간은 자연수로는 비고 유리수로는 비지 않는다 (#771).
+example : (⟨0, some 1, true, true⟩ : Iv).isEmptyNat = true ∧
+    (⟨0, some 1, true, true⟩ : Iv).isEmptyQ = false ∧
+    (⟨5, some 6, true, true⟩ : Iv).isEmptyNat = true ∧
+    (⟨0, some 1, true, false⟩ : Iv).isEmptyNat = false ∧
+    (⟨0, some 2, true, true⟩ : Iv).isEmptyNat = false := by decide
 
 end KLawC.Arith
 
@@ -167,6 +184,11 @@ structure Clause where
 
 /-- 법률유보: 법률보다 아래 위계가 의무를 지우거나 금지하려면 위임 근거가 있어야 한다. -/
 def wellTyped (c : Clause) : Bool :=
-  decide (c.level ≤ 1) || c.basis || !(c.mod == .obl || c.mod == .proh || c.mod == .nopower)
+  decide (c.level ≤ 6) &&
+    (decide (c.level ≤ 1) || c.basis || !(c.mod == .obl || c.mod == .proh || c.mod == .nopower))
+
+-- 존재하지 않는 위계(7 이상)는 근거·양상과 무관하게 통과하지 못한다 (#771).
+example : wellTyped ⟨99, .obl, true⟩ = false ∧ wellTyped ⟨99, .perm, false⟩ = false ∧
+    wellTyped ⟨6, .perm, false⟩ = true := by decide
 
 end KLawC.Typing

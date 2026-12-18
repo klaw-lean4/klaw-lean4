@@ -19,7 +19,12 @@ def good : List FineA :=
 theorem good_ok : good.all FineA.ok = true := by decide +kernel
 
 /-- 정상 견본의 모든 금액마다 그 금액을 덮는 근거 상한이 있다. -/
-theorem good_within : ∀ f ∈ good, ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within good good_ok
+theorem good_within : ∀ f ∈ good, ∃ c ∈ f.auths, f.amount ≤ c := by
+  intro f hf
+  rcases FineA.all_within good good_ok f hf with h0 | hx
+  · simp [good] at hf
+    rcases hf with rfl | rfl | rfl <;> simp at h0
+  · exact hx
 
 def bad : FineA := ⟨15000000, [Local.ordinanceCap], 3⟩
 

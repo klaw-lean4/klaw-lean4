@@ -35,24 +35,86 @@ structure AgeIv where
 def AgeIv.mem (i : AgeIv) (a : Nat) : Bool :=
   decide (i.lo ≤ a) && (match i.hi with | some h => decide (a < h) | none => true)
 
-/-- `i ⊆ j`. -/
-def AgeIv.sub (i j : AgeIv) : Bool :=
-  decide (j.lo ≤ i.lo) && (match j.hi with
-    | none => true
-    | some hj => match i.hi with | some hi => decide (hi ≤ hj) | none => false)
+/-- 빈 나이 구간: `hi ≤ lo` 이면 드는 나이가 없다. -/
+def AgeIv.isEmpty (i : AgeIv) : Bool :=
+  match i.hi with | some h => decide (h ≤ i.lo) | none => false
 
-/-- 겹치지 않는다. -/
+/-- `i ⊆ j`. 빈 구간은 어떤 구간에도 포함된다 (#771). -/
+def AgeIv.sub (i j : AgeIv) : Bool :=
+  i.isEmpty || (decide (j.lo ≤ i.lo) && (match j.hi with
+    | none => true
+    | some hj => match i.hi with | some hi => decide (hi ≤ hj) | none => false))
+
+/-- 겹치지 않는다. 빈 구간은 어떤 구간과도 겹치지 않는다 (#771). -/
 def AgeIv.disj (i j : AgeIv) : Bool :=
+  i.isEmpty || j.isEmpty ||
   (match i.hi with | some h => decide (h ≤ j.lo) | none => false) ||
   (match j.hi with | some h => decide (h ≤ i.lo) | none => false)
 
+/-- 두 나이 구간의 교집합. -/
+def AgeIv.inter (i j : AgeIv) : AgeIv :=
+  ⟨max i.lo j.lo, match i.hi, j.hi with
+    | some a, some b => some (min a b)
+    | some a, none => some a
+    | none, some b => some b
+    | none, none => none⟩
+
+/-- 구간 목록의 합집합이 `i` 를 덮는가. 제외 구간이 여럿이어도 부분 제외를 합쳐 본다 (#771).
+첫 제외 구간으로 `i` 를 왼쪽·오른쪽 조각으로 나눠 나머지로 재귀한다. -/
+def AgeIv.covers : List AgeIv → AgeIv → Bool
+  | [], i => i.isEmpty
+  | e :: es, i =>
+    AgeIv.covers es ⟨i.lo, match i.hi with | some h => some (min h e.lo) | none => some e.lo⟩ &&
+    AgeIv.covers es (match e.hi with
+      | some h => ⟨max i.lo h, i.hi⟩
+      | none => ⟨0, some 0⟩)
+
 theorem AgeIv.sub_mem (i j : AgeIv) (h : i.sub j = true) (a : Nat) (ha : i.mem a = true) : j.mem a = true := by
   cases hi : i.hi <;> cases hj : j.hi <;>
-    simp_all [AgeIv.sub, AgeIv.mem] <;> omega
+    simp_all [AgeIv.sub, AgeIv.isEmpty, AgeIv.mem] <;> omega
 
 theorem AgeIv.disj_mem (i j : AgeIv) (h : i.disj j = true) (a : Nat) : ¬ (i.mem a = true ∧ j.mem a = true) := by
   intro ⟨h1, h2⟩
-  cases hi : i.hi <;> cases hj : j.hi <;> simp_all [AgeIv.disj, AgeIv.mem] <;> omega
+  cases hi : i.hi <;> cases hj : j.hi <;> simp_all [AgeIv.disj, AgeIv.isEmpty, AgeIv.mem] <;> omega
+
+theorem AgeIv.inter_mem (i j : AgeIv) (a : Nat) :
+    (i.inter j).mem a = true ↔ i.mem a = true ∧ j.mem a = true := by
+  cases hi : i.hi <;> cases hj : j.hi <;>
+    simp [AgeIv.inter, AgeIv.mem, hi, hj] <;> omega
+
+/-- 덮는 구간 목록에 들면 그중 하나에 든다. -/
+theorem AgeIv.covers_sound : ∀ (es : List AgeIv) (i : AgeIv) (a : Nat),
+    AgeIv.covers es i = true → i.mem a = true → ∃ e ∈ es, e.mem a = true
+  | [], i, a, h, ha => by
+    cases hi : i.hi <;> simp_all [AgeIv.covers, AgeIv.isEmpty, AgeIv.mem] <;> omega
+  | e :: es, i, a, h, ha => by
+    simp only [AgeIv.covers, Bool.and_eq_true] at h
+    by_cases he : e.mem a = true
+    · exact ⟨e, by simp, he⟩
+    · have ha' := ha
+      simp only [AgeIv.mem, Bool.and_eq_true, decide_eq_true_eq] at ha'
+      by_cases hleft : a < e.lo
+      · obtain ⟨f, hf, hfm⟩ := AgeIv.covers_sound es _ a h.1 (by
+          cases hhi : i.hi <;> simp_all [AgeIv.mem] <;> omega)
+        exact ⟨f, List.mem_cons_of_mem e hf, hfm⟩
+      · -- e.lo ≤ a 인데 e 에 들지 않으므로 e.hi 가 있고 e.hi ≤ a 다.
+        cases heh : e.hi with
+        | none =>
+          exfalso; apply he
+          simp only [AgeIv.mem, heh, Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨by omega, trivial⟩
+        | some eh =>
+          have he' : ¬ (e.lo ≤ a ∧ a < eh) := by
+            intro ⟨h1, h2⟩
+            apply he
+            simp only [AgeIv.mem, heh, Bool.and_eq_true, decide_eq_true_eq]
+            exact ⟨h1, h2⟩
+          have hright : eh ≤ a := by omega
+          rw [heh] at h
+          obtain ⟨f, hf, hfm⟩ := AgeIv.covers_sound es _ a h.2 (by
+            simp only [AgeIv.mem, Bool.and_eq_true, decide_eq_true_eq]
+            exact ⟨by omega, ha'.2⟩)
+          exact ⟨f, List.mem_cons_of_mem e hf, hfm⟩
 
 structure Person where
   age : Nat
@@ -73,57 +135,99 @@ def Scope.mem (s : Scope) (p : Person) : Bool :=
   s.age.mem p.age && s.atoms.all (fun x => p.atoms.contains x) &&
     !(s.exAges.any (fun e => e.mem p.age)) && !(s.exAtoms.any (fun x => p.atoms.contains x))
 
-/-- `s ⊆ g`: 나이 구간 포함, `g`가 요구하는 원자를 `s`도 요구, `g`의 제외는 `s`도 제외하거나 `s`의 나이 구간과 겹치지 않는다. -/
+/-- 대상이 비었는가: 나이 구간이 제외 구간들의 합집합에 덮이거나, 요구 원자를 스스로 제외한다. -/
+def Scope.isEmpty (s : Scope) : Bool :=
+  AgeIv.covers s.exAges s.age || s.atoms.any (fun x => s.exAtoms.contains x)
+
+theorem Scope.not_mem_of_isEmpty (s : Scope) (h : s.isEmpty = true) :
+    ∀ p, s.mem p = false := by
+  intro p
+  cases hm : s.mem p with
+  | false => rfl
+  | true =>
+    exfalso
+    simp only [Scope.mem, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+      List.any_eq_false, List.contains_iff_mem] at hm
+    obtain ⟨⟨⟨pa, pat⟩, pea⟩, pex⟩ := hm
+    simp only [Scope.isEmpty, Bool.or_eq_true, List.any_eq_true, List.contains_iff_mem] at h
+    rcases h with hcov | ⟨x, hx, hxe⟩
+    · obtain ⟨e, he, hem⟩ := AgeIv.covers_sound s.exAges s.age p.age hcov pa
+      exact pea e he hem
+    · exact pex x hxe (pat x hx)
+
+/-- `s ⊆ g`: `s`가 비었거나, 나이 구간 포함, `g`가 요구하는 원자를 `s`도 요구,
+`g`의 제외 나이와 `s` 나이의 교집합이 `s` 제외 구간들의 합집합에 덮임, `g`의 제외 원자를 `s`도 제외 (#771).
+거짓은 포함이 아니라는 뜻이 아니라 이 판정으로 확정하지 못했다는 뜻일 수 있다. -/
 def Scope.sub (s g : Scope) : Bool :=
-  s.age.sub g.age && g.atoms.all (fun x => s.atoms.contains x) &&
-    g.exAges.all (fun e => s.exAges.contains e || s.age.disj e) &&
-    g.exAtoms.all (fun x => s.exAtoms.contains x)
+  s.isEmpty || (s.age.sub g.age && g.atoms.all (fun x => s.atoms.contains x) &&
+    g.exAges.all (fun e => AgeIv.covers s.exAges (s.age.inter e)) &&
+    g.exAtoms.all (fun x => s.exAtoms.contains x))
 
 theorem sub_sound (s g : Scope) (h : s.sub g = true) : ∀ p, s.mem p = true → g.mem p = true := by
   intro p hp
-  simp only [Scope.sub, Scope.mem, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
-    List.any_eq_false, Bool.or_eq_true, List.contains_iff_mem] at h hp ⊢
-  obtain ⟨⟨⟨ha, hat⟩, hea⟩, hex⟩ := h
-  obtain ⟨⟨⟨pa, pat⟩, pea⟩, pex⟩ := hp
-  refine ⟨⟨⟨AgeIv.sub_mem _ _ ha _ pa, fun x hx => pat x (hat x hx)⟩, ?_⟩, ?_⟩
-  · intro e he
-    rcases hea e he with hc | hd
-    · exact pea e hc
-    · intro hm
-      exact AgeIv.disj_mem _ _ hd _ ⟨pa, hm⟩
-  · intro x hx
-    exact pex x (hex x hx)
+  simp only [Scope.sub, Bool.or_eq_true] at h
+  rcases h with hempty | h
+  · rw [Scope.not_mem_of_isEmpty s hempty p] at hp; exact absurd hp (by decide)
+  · simp only [Scope.mem, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+      List.any_eq_false, List.contains_iff_mem] at h hp ⊢
+    obtain ⟨⟨⟨ha, hat⟩, hea⟩, hex⟩ := h
+    obtain ⟨⟨⟨pa, pat⟩, pea⟩, pex⟩ := hp
+    refine ⟨⟨⟨AgeIv.sub_mem _ _ ha _ pa, fun x hx => pat x (hat x hx)⟩, ?_⟩, ?_⟩
+    · intro e he hm
+      have hinter : (s.age.inter e).mem p.age = true :=
+        (AgeIv.inter_mem s.age e p.age).mpr ⟨pa, hm⟩
+      obtain ⟨f, hf, hfm⟩ := AgeIv.covers_sound s.exAges _ p.age (hea e he) hinter
+      exact pea f hf hfm
+    · intro x hx
+      exact pex x (hex x hx)
 
-/-- 적극 요건의 포함: 나이 구간 포함과 `g`가 요구하는 원자를 `s`도 요구 (`g`의 제외는 보지 않는다).
+/-- 적극 요건의 포함: `s`가 비었거나, 나이 구간 포함과 `g`가 요구하는 원자를 `s`도 요구 (`g`의 제외는 보지 않는다).
 제외는 `g`의 대상을 줄일 뿐이므로, 두 범위에 함께 드는 사람에게는 `s`가 더 좁은 요건을 정한 규정이다. -/
 def Scope.psub (s g : Scope) : Bool :=
-  s.age.sub g.age && g.atoms.all (fun x => s.atoms.contains x)
+  s.isEmpty || (s.age.sub g.age && g.atoms.all (fun x => s.atoms.contains x))
 
 /-- `sub`이면 `psub`. -/
 theorem psub_of_sub (s g : Scope) (h : s.sub g = true) : s.psub g = true := by
-  simp only [Scope.sub, Scope.psub, Bool.and_eq_true] at h ⊢
-  exact h.1.1
+  simp only [Scope.sub, Scope.psub, Bool.or_eq_true, Bool.and_eq_true] at h ⊢
+  rcases h with hempty | h
+  · exact Or.inl hempty
+  · exact Or.inr h.1.1
 
-/-- 서로소: 나이 구간이 겹치지 않거나, 한쪽 나이 구간 전체가 다른 쪽의 제외 나이에 들거나, 한쪽이 요구하는 원자를
-다른 쪽이 제외한다. -/
+/-- 서로소: 한쪽이 비었거나, 나이 교집합이 양쪽 제외 구간 합집합에 덮이거나,
+요구 원자 합집합과 제외 원자 합집합이 겹친다 (#771).
+거짓은 서로소가 아니라는 뜻이 아니라 이 판정으로 확정하지 못했다는 뜻일 수 있다. -/
 def Scope.disj (a b : Scope) : Bool :=
-  a.age.disj b.age ||
-  b.exAges.any (fun e => a.age.sub e) || a.exAges.any (fun e => b.age.sub e) ||
-  b.exAtoms.any (fun x => a.atoms.contains x) || a.exAtoms.any (fun x => b.atoms.contains x)
+  a.isEmpty || b.isEmpty ||
+  AgeIv.covers (a.exAges ++ b.exAges) (a.age.inter b.age) ||
+  (a.atoms ++ b.atoms).any (fun x => (a.exAtoms ++ b.exAtoms).contains x)
 
 theorem disj_sound (a b : Scope) (h : a.disj b = true) : ∀ p, ¬ (a.mem p = true ∧ b.mem p = true) := by
   intro p ⟨ha, hb⟩
-  simp only [Scope.mem, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
-    List.any_eq_false, List.contains_iff_mem] at ha hb
-  obtain ⟨⟨⟨aa, aat⟩, aea⟩, aex⟩ := ha
-  obtain ⟨⟨⟨ba, bat⟩, bea⟩, bex⟩ := hb
-  simp only [Scope.disj, Bool.or_eq_true, List.any_eq_true, List.contains_iff_mem] at h
-  rcases h with (((h | ⟨e, he, hs⟩) | ⟨e, he, hs⟩) | ⟨x, hx, hm⟩) | ⟨x, hx, hm⟩
-  · exact AgeIv.disj_mem _ _ h _ ⟨aa, ba⟩
-  · have := bea e he; rw [AgeIv.sub_mem _ _ hs _ aa] at this; exact absurd this (by decide)
-  · have := aea e he; rw [AgeIv.sub_mem _ _ hs _ ba] at this; exact absurd this (by decide)
-  · exact bex x hx (aat x hm)
-  · exact aex x hx (bat x hm)
+  simp only [Scope.disj, Bool.or_eq_true, List.any_eq_true, List.contains_iff_mem,
+    List.mem_append] at h
+  rcases h with ((hempty | hempty) | hcov) | ⟨x, hx, hxe⟩
+  · rw [Scope.not_mem_of_isEmpty a hempty p] at ha; exact absurd ha (by decide)
+  · rw [Scope.not_mem_of_isEmpty b hempty p] at hb; exact absurd hb (by decide)
+  · simp only [Scope.mem, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+      List.any_eq_false] at ha hb
+    obtain ⟨⟨⟨aa, _⟩, aea⟩, _⟩ := ha
+    obtain ⟨⟨⟨ba, _⟩, bea⟩, _⟩ := hb
+    have hinter : (a.age.inter b.age).mem p.age = true :=
+      (AgeIv.inter_mem a.age b.age p.age).mpr ⟨aa, ba⟩
+    obtain ⟨e, he, hem⟩ := AgeIv.covers_sound (a.exAges ++ b.exAges) _ p.age hcov hinter
+    rw [List.mem_append] at he
+    rcases he with he | he
+    · exact aea e he hem
+    · exact bea e he hem
+  · simp only [Scope.mem, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+      List.any_eq_false, List.contains_iff_mem] at ha hb
+    obtain ⟨⟨⟨_, aat⟩, _⟩, aex⟩ := ha
+    obtain ⟨⟨⟨_, bat⟩, _⟩, bex⟩ := hb
+    rcases hx with hx | hx <;> rcases hxe with hxe | hxe
+    · exact aex x hxe (aat x hx)
+    · exact bex x hxe (aat x hx)
+    · exact aex x hxe (bat x hx)
+    · exact bex x hxe (bat x hx)
 
 inductive Period where
   | day | week | year
@@ -153,8 +257,11 @@ structure Allow where
 
 def Allow.limit (a : Allow) : Option Nat := (extSum a.exts).map (a.base + ·)
 
+/-- 인코딩이 바른가: `qty = over`이면 `base`는 0이어야 한다 (#771). -/
+def Allow.wf (a : Allow) : Bool := !(a.qty == .over) || decide (a.base == 0)
+
 def Allow.permits (a : Allow) (p : Person) (h : Nat) : Bool :=
-  a.scope.mem p && (match a.limit with | some l => decide (h ≤ l) | none => true)
+  a.wf && a.scope.mem p && (match a.limit with | some l => decide (h ≤ l) | none => true)
 
 /-- 금지: `scope`에게 `period` 동안 `limit`를 넘는 양을 금지. -/
 structure Cap where
@@ -176,7 +283,7 @@ theorem no_clash_of_disj (a : Allow) (c : Cap) (h : a.scope.disj c.scope = true)
   cases hc : clashAt a c p n
   · rfl
   · simp only [clashAt, Allow.permits, Cap.forbids, Bool.and_eq_true] at hc
-    exact absurd ⟨hc.1.2.1, hc.2.1⟩ (disj_sound _ _ h p)
+    exact absurd ⟨hc.1.2.1.2, hc.2.1⟩ (disj_sound _ _ h p)
 
 theorem no_clash_of_le (a : Allow) (c : Cap) (l : Nat) (hl : a.limit = some l) (hle : l ≤ c.limit) :
     ∀ p n, clashAt a c p n = false := by
@@ -188,13 +295,13 @@ theorem no_clash_of_le (a : Allow) (c : Cap) (l : Nat) (hl : a.limit = some l) (
 
 /-- 금지 쪽 대상이 허용 쪽 대상에 포함되고, 기간·양이 같고, 허용 최대가 금지 한도보다 크면(또는 위로 열리면),
 금지 쪽 대상의 모든 사람에게 한도 바로 위 양에서 충돌한다. -/
-theorem sub_clash_all (a : Allow) (c : Cap) (hs : c.scope.sub a.scope = true)
+theorem sub_clash_all (a : Allow) (c : Cap) (hwf : a.wf = true) (hs : c.scope.sub a.scope = true)
     (hp : a.period = c.period) (hq : a.qty = c.qty)
     (hl : match a.limit with | some l => c.limit < l | none => True) :
     ∀ p, c.scope.mem p = true → clashAt a c p (c.limit + 1) = true := by
   intro p hm
   have ha := sub_sound _ _ hs p hm
-  simp only [clashAt, Allow.permits, Cap.forbids, hp, hq, ha, hm, decide_true, Bool.true_and,
+  simp only [clashAt, Allow.permits, Cap.forbids, hp, hq, hwf, ha, hm, decide_true, Bool.true_and,
     Nat.lt_succ_self, Bool.and_true]
   cases h : a.limit with
   | none => rfl
@@ -202,14 +309,28 @@ theorem sub_clash_all (a : Allow) (c : Cap) (hs : c.scope.sub a.scope = true)
 
 /-- 두 범위에 함께 드는 사람이면, 기간·양이 같고 허용 최대가 금지 한도보다 클 때 한도 바로 위 양에서 충돌한다.
 `psub c.scope a.scope`(금지 쪽 요건이 더 좁음)와 함께 쓰면 특별 규정 우선 읽기의 전제가 된다. -/
-theorem clash_on_meet (a : Allow) (c : Cap) (hp : a.period = c.period) (hq : a.qty = c.qty)
+theorem clash_on_meet (a : Allow) (c : Cap) (hwf : a.wf = true) (hp : a.period = c.period) (hq : a.qty = c.qty)
     (hl : match a.limit with | some l => c.limit < l | none => True) :
     ∀ p, a.scope.mem p = true → c.scope.mem p = true → clashAt a c p (c.limit + 1) = true := by
   intro p ha hm
-  simp only [clashAt, Allow.permits, Cap.forbids, hp, hq, ha, hm, decide_true, Bool.true_and,
+  simp only [clashAt, Allow.permits, Cap.forbids, hp, hq, hwf, ha, hm, decide_true, Bool.true_and,
     Nat.lt_succ_self, Bool.and_true]
   cases h : a.limit with
   | none => rfl
   | some l => rw [h] at hl; simp only [decide_eq_true_eq]; omega
+
+-- 빈 나이 구간·부분 제외 포함/서로소·`over` 인코딩 (#771).
+example : AgeIv.sub ⟨10, some 10⟩ ⟨0, some 5⟩ = true := by decide
+example :
+    let s : Scope := ⟨⟨0, some 15⟩, [], [⟨10, some 15⟩], []⟩
+    let g : Scope := ⟨⟨0, some 15⟩, [], [⟨10, some 20⟩], []⟩
+    Scope.sub s g = true := by decide
+example :
+    let a : Scope := ⟨⟨0, some 20⟩, [], [⟨10, some 20⟩], []⟩
+    let b : Scope := ⟨⟨10, some 30⟩, [], [], []⟩
+    Scope.disj a b = true := by decide
+example :
+    let a : Allow := ⟨⟨⟨0, none⟩, [], [], []⟩, .week, .over, 100, [some 12]⟩
+    a.wf = false ∧ a.permits ⟨20, []⟩ 112 = false := by decide
 
 end KLawC.Hours

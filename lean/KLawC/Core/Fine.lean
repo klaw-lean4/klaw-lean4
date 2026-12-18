@@ -56,15 +56,17 @@ structure FineA where
   id : Nat
   deriving DecidableEq, Repr
 
-/-- 어떤 근거 상한 이하다. -/
-def FineA.ok (f : FineA) : Bool := f.auths.any (fun c => decide (f.amount ≤ c))
+/-- 금액이 0이거나 어떤 근거 상한 이하다. 근거가 없어도 금액 0은 초과가 아니다 (#771). -/
+def FineA.ok (f : FineA) : Bool :=
+  decide (f.amount == 0) || f.auths.any (fun c => decide (f.amount ≤ c))
 
 /-- 목록의 최댓값 (빈 목록은 0). 구조적 재귀. -/
 def maxCap : List Nat → Nat
   | [] => 0
   | c :: cs => max c (maxCap cs)
 
-theorem FineA.ok_iff (f : FineA) : f.ok = true ↔ ∃ c ∈ f.auths, f.amount ≤ c := by
+theorem FineA.ok_iff (f : FineA) :
+    f.ok = true ↔ f.amount = 0 ∨ ∃ c ∈ f.auths, f.amount ≤ c := by
   simp [FineA.ok]
 
 theorem le_maxCap_iff (a : Nat) : ∀ (l : List Nat), l ≠ [] → ((∃ c ∈ l, a ≤ c) ↔ a ≤ maxCap l)
@@ -78,19 +80,30 @@ theorem le_maxCap_iff (a : Nat) : ∀ (l : List Nat), l ≠ [] → ((∃ c ∈ l
 
 /-- 근거가 하나라도 있으면, 이내 판정은 최댓값 비교와 같다. -/
 theorem FineA.ok_iff_max (f : FineA) (h : f.auths ≠ []) : f.ok = true ↔ f.amount ≤ maxCap f.auths := by
-  rw [FineA.ok_iff]; exact le_maxCap_iff _ _ h
+  rw [FineA.ok_iff]
+  constructor
+  · rintro (h0 | hx)
+    · rw [h0]; exact Nat.zero_le _
+    · exact (le_maxCap_iff _ _ h).mp hx
+  · intro hx
+    exact Or.inr ((le_maxCap_iff _ _ h).mpr hx)
 
 /-- 반례 건전성: 이내가 아니면 금액은 모든 근거 상한 각각보다 크다. -/
 theorem FineA.over (f : FineA) (h : f.ok = false) : ∀ c ∈ f.auths, c < f.amount := by
   intro c hc
   have : ¬ ∃ c ∈ f.auths, f.amount ≤ c := by
-    intro hx; rw [← FineA.ok_iff] at hx; simp [hx] at h
+    intro hx
+    have : f.ok = true := (FineA.ok_iff f).mpr (Or.inr hx)
+    simp [this] at h
   exact Nat.lt_of_not_le (fun hle => this ⟨c, hc, hle⟩)
 
 /-- 목록 전체가 이내라는 Bool 판정에서, 각 금액마다 그것을 덮는 근거 상한이 있다는 명제를 얻는다. -/
 theorem FineA.all_within (fs : List FineA) (h : fs.all FineA.ok = true) :
-    ∀ f ∈ fs, ∃ c ∈ f.auths, f.amount ≤ c := by
+    ∀ f ∈ fs, f.amount = 0 ∨ ∃ c ∈ f.auths, f.amount ≤ c := by
   intro f hf
   exact (FineA.ok_iff f).mp (List.all_eq_true.mp h f hf)
+
+-- 근거 상한이 없어도 금액 0은 이내이고, 양의 금액은 초과다 (#771).
+example : FineA.ok ⟨0, [], 0⟩ = true ∧ FineA.ok ⟨1, [], 0⟩ = false := by decide
 
 end KLawC

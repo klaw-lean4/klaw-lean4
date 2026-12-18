@@ -215,37 +215,77 @@ fn scope_mem(s: &Scope, age: i64, atoms: &[String]) -> bool {
         && !s.ex_atoms.iter().any(|x| atoms.contains(x))
 }
 
-fn iv_sub(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> bool {
-    j.0 <= i.0
-        && match j.1 {
-            None => true,
-            Some(jh) => i.1.map_or(false, |ih| ih <= jh),
-        }
+fn iv_is_empty(i: (i64, Option<i64>)) -> bool {
+    i.1.map_or(false, |h| h <= i.0)
 }
 
-fn iv_disj(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> bool {
-    i.1.map_or(false, |ih| ih <= j.0) || j.1.map_or(false, |jh| jh <= i.0)
+fn iv_sub(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> bool {
+    iv_is_empty(i)
+        || (j.0 <= i.0
+            && match j.1 {
+                None => true,
+                Some(jh) => i.1.map_or(false, |ih| ih <= jh),
+            })
+}
+
+fn iv_inter(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> (i64, Option<i64>) {
+    let hi = match (i.1, j.1) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    (i.0.max(j.0), hi)
+}
+
+/// Lean `AgeIv.covers` 와 동일: 제외 구간 합집합이 구간을 덮는가 (#771).
+fn iv_covers(es: &[(i64, Option<i64>)], i: (i64, Option<i64>)) -> bool {
+    match es.split_first() {
+        None => iv_is_empty(i),
+        Some((&e, rest)) => {
+            let left = (i.0, Some(i.1.map_or(e.0, |h| h.min(e.0))));
+            let right = match e.1 {
+                Some(h) => (i.0.max(h), i.1),
+                None => (0, Some(0)),
+            };
+            iv_covers(rest, left) && iv_covers(rest, right)
+        }
+    }
+}
+
+fn scope_is_empty(s: &Scope) -> bool {
+    iv_covers(&s.ex_ages, s.age) || s.atoms.iter().any(|x| s.ex_atoms.contains(x))
 }
 
 fn scope_psub(s: &Scope, g: &Scope) -> bool {
-    iv_sub(s.age, g.age) && g.atoms.iter().all(|x| s.atoms.contains(x))
+    scope_is_empty(s)
+        || (iv_sub(s.age, g.age) && g.atoms.iter().all(|x| s.atoms.contains(x)))
 }
 
-/// Lean `KLawC.Hours.Scope.sub` 과 동일한 포함 판정: 적극 요건 + 제외 대상까지 모두 포함.
+/// Lean `KLawC.Hours.Scope.sub` 과 동일한 포함 판정 (#771).
 fn scope_sub(s: &Scope, g: &Scope) -> bool {
-    scope_psub(s, g)
-        && g.ex_ages
-            .iter()
-            .all(|&e| s.ex_ages.contains(&e) || iv_disj(s.age, e))
-        && g.ex_atoms.iter().all(|x| s.ex_atoms.contains(x))
+    scope_is_empty(s)
+        || (scope_psub(s, g)
+            && g.ex_ages
+                .iter()
+                .all(|&e| iv_covers(&s.ex_ages, iv_inter(s.age, e)))
+            && g.ex_atoms.iter().all(|x| s.ex_atoms.contains(x)))
 }
 
+/// Lean `KLawC.Hours.Scope.disj` 와 동일한 서로소 판정 (#771).
 fn scope_disj(a: &Scope, b: &Scope) -> bool {
-    iv_disj(a.age, b.age)
-        || b.ex_ages.iter().any(|&e| iv_sub(a.age, e))
-        || a.ex_ages.iter().any(|&e| iv_sub(b.age, e))
-        || b.ex_atoms.iter().any(|x| a.atoms.contains(x))
-        || a.ex_atoms.iter().any(|x| b.atoms.contains(x))
+    if scope_is_empty(a) || scope_is_empty(b) {
+        return true;
+    }
+    let ex_ages: Vec<(i64, Option<i64>)> =
+        a.ex_ages.iter().chain(b.ex_ages.iter()).copied().collect();
+    if iv_covers(&ex_ages, iv_inter(a.age, b.age)) {
+        return true;
+    }
+    a.atoms
+        .iter()
+        .chain(b.atoms.iter())
+        .any(|x| a.ex_atoms.contains(x) || b.ex_atoms.contains(x))
 }
 
 #[derive(Clone, Debug)]
@@ -2164,5 +2204,34 @@ mod tests {
             ex_atoms: vec!["임신".into()],
         };
         assert!(scope_sub(&s_ok, &g));
+
+        // 부분 제외 포함·서로소와 빈 나이 구간 (#771, Lean 예와 같은 값)
+        let s_partial = Scope {
+            age: (0, Some(15)),
+            atoms: vec![],
+            ex_ages: vec![(10, Some(15))],
+            ex_atoms: vec![],
+        };
+        let g_partial = Scope {
+            age: (0, Some(15)),
+            atoms: vec![],
+            ex_ages: vec![(10, Some(20))],
+            ex_atoms: vec![],
+        };
+        assert!(scope_sub(&s_partial, &g_partial));
+        let a_disj = Scope {
+            age: (0, Some(20)),
+            atoms: vec![],
+            ex_ages: vec![(10, Some(20))],
+            ex_atoms: vec![],
+        };
+        let b_disj = Scope {
+            age: (10, Some(30)),
+            atoms: vec![],
+            ex_ages: vec![],
+            ex_atoms: vec![],
+        };
+        assert!(scope_disj(&a_disj, &b_disj));
+        assert!(iv_sub((10, Some(10)), (0, Some(5))));
     }
 }

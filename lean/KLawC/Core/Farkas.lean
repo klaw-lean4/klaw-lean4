@@ -38,8 +38,9 @@ def comb : List Nat → List Lin → List Int × Int
   | _, _ => ([], 0)
 
 def check (ks : List Nat) (cs : List Lin) : Bool :=
-  let r := comb ks cs
-  r.1.all (· == 0) && decide (r.2 < 0)
+  decide (ks.length == cs.length) &&
+    let r := comb ks cs
+    r.1.all (· == 0) && decide (r.2 < 0)
 
 theorem dot_addv : ∀ (u v : List Int) (x : Nat → Int), dot (addv u v) x = dot u x + dot v x
   | [], v, x => by simp [addv, dot]
@@ -76,8 +77,12 @@ theorem check_sound (ks : List Nat) (cs : List Lin) (x : Nat → Int) (h : check
   intro hall
   simp only [check, Bool.and_eq_true, decide_eq_true_eq] at h
   have := comb_le x ks cs hall
-  rw [dot_zero _ x h.1] at this
+  rw [dot_zero _ x h.2.1] at this
   omega
+
+-- 승수 길이가 제약 수와 어긋나면 인증서는 통과하지 못한다 (#771).
+example : check [1] [⟨[-1, 1], -10⟩, ⟨[1, -1], 5⟩] = false ∧
+    check [1, 1, 1] [⟨[-1, 1], -10⟩, ⟨[1, -1], 5⟩] = false := by decide
 
 /-- 합성 예시 (실제 조문 아님): 통지일 t₁ 은 시행일 t₀ 보다 10일 이상 앞서야 하고(t₁ - t₀ ≤ -10),
 시행일은 통지 뒤 5일 이내여야 한다(t₀ - t₁ ≤ 5). 음의 순환 = 승수 [1, 1]. -/

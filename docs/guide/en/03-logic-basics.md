@@ -104,7 +104,7 @@ Background relationships between atoms—such as "`conforms to this Act` cannot 
 
 Numeric rules ("within 30 days", "at least 2 years", "exceeding 3 years") are modeled as intervals `Iv` (`lean/KLawC/Core/Arith.lean`) with `lo`, optional `hi`, and `loOpen`/`hiOpen` flags for strict bounds (`<`, `>`).
 
-When two intervals for the same subject/act/unit have an empty intersection (`(a.meet b).isEmpty = true`), no number—natural (`disjoint_sound`) or rational `p/q` (`disjointQ_sound`)—can satisfy both at once. Using rationals via cross-multiplication avoids integer rounding errors on mixed units or strict inequalities.
+When two intervals for the same subject/act/unit have an empty intersection over the rationals (`(a.meet b).isEmptyQ = true`), no rational `p/q` can satisfy both at once (`disjointQ_sound`); over the naturals the corresponding check is `isEmptyNat`/`disjoint_sound`, which also treats open adjacent intervals such as `(0, 1)` as empty. Using rationals via cross-multiplication avoids integer rounding errors on mixed units or strict inequalities.
 
 ## 9. Linear Inequalities and Farkas Certificates
 

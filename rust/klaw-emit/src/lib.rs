@@ -585,8 +585,8 @@ fn date_valid(y: &str, m: &str, d: &str) -> bool {
     if days == 0 {
         return false;
     }
-    // 1 ≤ d ≤ days
-    !nat_lt(d, "1") && !nat_lt(&days.to_string(), d)
+    // 1 ≤ y, 1 ≤ d ≤ days (연도 0은 없음, #771)
+    !nat_lt(y, "1") && !nat_lt(d, "1") && !nat_lt(&days.to_string(), d)
 }
 
 /// 생성하지 않는(문맥 전용 등) 법령도 emit 이 읽는 자리의 꼴은 검사한다(#823).
@@ -1918,6 +1918,7 @@ mod tests {
             ("2026", "4", "31"),
             ("2026", "1", "0"),
             ("2026", "1", "32"),
+            ("0", "2", "29"),
         ] {
             assert!(!date_valid(y, m, d), "{y}-{m}-{d} 는 달력에 없어야 함");
         }

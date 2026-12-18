@@ -4,8 +4,8 @@ order: 11
 lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
-updated: 2026-12-16
-basis_commit: 04dfd237a62a
+updated: 2026-12-18
+basis_commit: 6f9ccb1471b4
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -158,9 +158,9 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | `Iv.mem i x` | 자연수 x가 구간에 드는가 |
 | `Iv.memQ i p q` | 분수 p/q(q > 0)가 구간에 드는가. 나눗셈 없이 곱셈으로 비교 |
 | `Iv.meet a b` | 두 구간의 교집합 |
-| `Iv.isEmpty i` | 구간이 비었는가 |
+| `Iv.isEmptyNat i` / `Iv.isEmptyQ i` | 자연수/유리수 구간이 비었는가. 열린 인접 구간 `(0, 1)`은 자연수로는 비고 유리수로는 비지 않는다 |
 | `meet_mem`, `meet_memQ` | 두 구간에 다 드는 수는 교집합에 든다 (= 두 조문을 함께 만족하는 증인) |
-| `isEmpty_not_mem`, `isEmpty_not_memQ` | 빈 구간에는 어떤 수도 들지 않는다 |
+| `isEmptyNat_not_mem`, `isEmptyQ_not_memQ` | 빈 구간에는 어떤 수도 들지 않는다 |
 | `disjoint_sound` | **교집합이 비면 두 구간을 함께 만족하는 자연수는 없다** |
 | `disjointQ_sound` | **교집합이 비면 두 구간을 함께 만족하는 분수도 없다** |
 
@@ -169,7 +169,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | 이름 | 뜻 |
 |---|---|
 | `Clause` | 위계 번호, 양상, 위임 근거 인용 여부 |
-| `wellTyped c` | 법률 이상이거나, 근거가 있거나, 의무·금지·권한 없음이 아니면 참 |
+| `wellTyped c` | 위계가 0~6이고, 법률 이상이거나, 근거가 있거나, 의무·금지·권한 없음이 아니면 참 |
 
 ## Core/Farkas.lean — 선형 제약 인증서
 
@@ -211,7 +211,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 
 ## Core/Period.lean — 기간 계산 (민법 제157조~제160조)
 
-7장의 `effectiveDate`·`validityExpired`·`provisionExpired`에 씁니다. `Day`(연, 월, 일), `succ`(다음 날), `pred`(전날), `addDays`, `shiftMonths`(n개월 뒤 해당한 날, 그 달에 없을 수 있음), `monthEnd`(제160조②③), `expiry`(기간의 말일), `elapsedDay`("공포 후 n 단위가 경과한 날" = 초일을 빼고 센 기간의 말일 다음 날), `lastDay`(초일 산입 여부 `zeroHour`를 읽기로 받음), `before`(날짜 순서).
+7장의 `effectiveDate`·`validityExpired`·`provisionExpired`에 씁니다. `Day`(연, 월, 일), `succ`(다음 날), `pred`(전날), 무효 날짜와 연도 0은 `⟨0, 0, 0⟩`으로 거부하고, `addDays`, `shiftMonths`(n개월 뒤 해당한 날, 그 달에 없을 수 있음), `monthEnd`(제160조②③), `expiry`(기간의 말일), `elapsedDay`("공포 후 n 단위가 경과한 날" = 초일을 빼고 센 기간의 말일 다음 날), `lastDay`(초일 산입 여부 `zeroHour`를 읽기로 받음), `before`(날짜 순서).
 
 | 정리 | 뜻 |
 |---|---|

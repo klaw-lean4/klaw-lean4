@@ -572,8 +572,8 @@
     },
     {
       "basis_commit": {
-        "en": "04dfd237a62a",
-        "ko": "04dfd237a62a"
+        "en": "6f9ccb1471b4",
+        "ko": "6f9ccb1471b4"
       },
       "files": {
         "en": "docs/guide/en/11-lean-kernel.md",
@@ -634,8 +634,8 @@
         "ko": "Lean 커널 정리 해설"
       },
       "updated": {
-        "en": "2026-12-16",
-        "ko": "2026-12-16"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
