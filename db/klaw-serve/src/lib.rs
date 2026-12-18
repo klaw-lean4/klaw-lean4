@@ -3512,10 +3512,10 @@ impl ServeState {
     /// 법령 식별자는 ID일 수도, 법령명일 수도 있다(충돌 레코드는 이름). 이름은
     /// 그래프 노드 이름 정확 일치로만 해석하고, 못 찾으면 빈 원문으로 명시한다.
     fn finding_detail(&self, finding: &VerifyFinding) -> Result<FindingDetail, String> {
-        let mut sides: Vec<(&str, &str)> = vec![(finding.law_id.as_str(), finding.art_a.as_str())];
+        let mut sides: Vec<(&str, &str)> = vec![(&finding.law_id, &finding.art_a)];
         if let Some(peer) = finding.peer_law_id.as_deref() {
             if !peer.trim().is_empty() {
-                sides.push((peer, finding.art_b.as_str()));
+                sides.push((peer, &finding.art_b));
             }
         }
         let mut places = Vec::with_capacity(sides.len());
