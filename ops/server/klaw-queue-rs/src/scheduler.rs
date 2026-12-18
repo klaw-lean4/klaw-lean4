@@ -741,6 +741,70 @@ pub fn estimate(
     (d.max(5.0), mem, cpu)
 }
 
+/// 현황판 표시용 예상 소요·총 CPU 시간 (#854). 스케줄러의 보수적 p75(`estimate`)와 달리
+/// 최근 표본에 가중치를 둔 강건 EWMA를 쓴다. 실측 이력 백테스트에서 p75(최근 10개)보다
+/// 중앙 절대오차가 작았다. 이미 예상치를 넘겨 도는 작업은 `floor`(경과·누적 CPU)보다
+/// 오래 걸린 과거 표본들의 평균으로 조건부 예상치를 다시 잡아, 진행률이 99%에
+/// 오래 붙어 있지 않게 한다. 표본이 없으면 `None`.
+pub fn display_estimate(hist: &[HistEntry], dur_floor: f64, cpu_floor: f64) -> Option<(f64, f64, usize)> {
+    let ok: Vec<&HistEntry> = hist
+        .iter()
+        .filter(|h| h.rc == 0 && h.measured && h.dur > 0.0 && h.cpu > 0.0)
+        .collect();
+    if ok.is_empty() {
+        return None;
+    }
+    let recent = &ok[ok.len().saturating_sub(15)..];
+    let durs: Vec<f64> = recent.iter().map(|h| h.dur).collect();
+    let cpus: Vec<f64> = recent.iter().map(|h| h.cpu).collect();
+    Some((
+        conditional_estimate(&durs, dur_floor),
+        conditional_estimate(&cpus, cpu_floor),
+        ok.len(),
+    ))
+}
+
+fn median(vals: &[f64]) -> f64 {
+    let mut v: Vec<f64> = vals.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// 이상치를 중앙값 3배로 눌러 둔 EWMA(최근 표본 가중 α=0.5, 최대 10개).
+fn robust_ewma(vals: &[f64]) -> f64 {
+    let cap = median(vals) * 3.0;
+    let tail = &vals[vals.len().saturating_sub(10)..];
+    let mut e = tail[0].min(cap);
+    for &v in &tail[1..] {
+        e = 0.5 * v.min(cap) + 0.5 * e;
+    }
+    e
+}
+
+fn conditional_estimate(vals: &[f64], floor: f64) -> f64 {
+    let base = robust_ewma(vals);
+    if floor <= base {
+        return base;
+    }
+    let cap = (median(vals) * 3.0).max(floor * 1.25);
+    let excess: Vec<f64> = vals
+        .iter()
+        .map(|&v| v.min(cap))
+        .filter(|&v| v > floor)
+        .collect();
+    if excess.is_empty() {
+        // 과거 최장보다 오래 도는 중: 전형적 소요의 1/4만큼 더 걸린다고 본다.
+        floor + 0.25 * base
+    } else {
+        (excess.iter().sum::<f64>() / excess.len() as f64).max(floor * 1.05)
+    }
+}
+
 pub fn start_mem(
     min_mem: Option<u64>,
     exclusive: bool,
@@ -1285,6 +1349,26 @@ mod tests {
         assert_eq!(parse_size("512M").unwrap(), G / 2);
         assert_eq!(parse_size("44GiB").unwrap(), 44 * G);
         assert!(parse_size("많이").is_err());
+    }
+
+    #[test]
+    fn test_display_estimate_conditional_and_outlier() {
+        let hist: Vec<HistEntry> = [100.0, 110.0, 90.0, 100.0, 10000.0]
+            .iter()
+            .map(|&d| HistEntry { dur: d, cpu: d * 2.0, anon: 0, rc: 0, measured: true })
+            .collect();
+        // 이상치(10000)는 중앙값 3배로 눌려 예상치가 폭주하지 않는다.
+        let (d, c, n) = display_estimate(&hist, 0.0, 0.0).unwrap();
+        assert_eq!(n, 5);
+        assert!(d > 90.0 && d < 200.0, "dur {d}");
+        assert!(c > 180.0 && c < 400.0, "cpu {c}");
+        // 이미 예상치를 넘겨 도는 중이면 조건부 예상치가 경과보다 커진다.
+        let (d2, _, _) = display_estimate(&hist, 250.0, 0.0).unwrap();
+        assert!(d2 > 250.0, "conditional dur {d2}");
+        // 과거 최장보다 오래 도는 중이어도 예상치는 경과보다 앞에 있다.
+        let (d3, _, _) = display_estimate(&hist, 20000.0, 0.0).unwrap();
+        assert!(d3 > 20000.0, "overrun dur {d3}");
+        assert!(display_estimate(&[], 0.0, 0.0).is_none());
     }
 
     #[test]

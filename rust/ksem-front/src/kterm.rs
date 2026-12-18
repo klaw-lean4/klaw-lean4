@@ -221,6 +221,36 @@ impl TermTable {
         }
         hit
     }
+
+    /// 출처 문장이 두 어절 이상이고, `ksem-front` 재시도 경로(`clean`·문장/절 분리·`knorm`)에서
+    /// `match_nouns`가 후보 명사를 조사 없는 독립 어절로 실제 적중하는지 확인한다 (#835).
+    pub fn source_hits_noun(text: &str, noun: &str) -> bool {
+        if noun.is_empty() {
+            return false;
+        }
+        let cleaned = crate::clean(text, false);
+        if py::split_ws(&cleaned.replace(',', " ")).len() < 2 {
+            return false;
+        }
+        let single = Self::from_entries(vec![noun.to_string()], Vec::new());
+        let (t_item, _) = crate::knorm::TABLE.apply(&cleaned);
+        if single.match_nouns(&t_item).contains(noun) {
+            return true;
+        }
+        for sent in crate::lexer::sentences(&cleaned) {
+            let mut s = sent.as_str();
+            if let Some(m) = crate::lexer::PROVISO.find(s).expect("정규식 실행") {
+                s = &s[m.end()..];
+            }
+            for cl in crate::lexer::clauses(s) {
+                let (t_cl, _) = crate::knorm::TABLE.apply(&cl);
+                if single.match_nouns(&t_cl).contains(noun) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// 기본 내장 `data/kb_term_rules.json`에 활성 규칙이 있는지 확인한다.
@@ -315,6 +345,48 @@ mod tests {
     }
 
     #[test]
+    fn default_table_has_no_adverbs_or_substring_sources() {
+        // #835: 부사성 어절·독립 어절 미적중 출처·표준 용어/품사 변경 치환이
+        // 기본 표에 다시 들어오지 않게 데이터 자체를 감사한다.
+        let v: serde_json::Value = serde_json::from_str(KB_TERM_RULES_JSON).unwrap();
+        let adverbs = [
+            "각각", "계속", "다시", "매년", "매월", "매일", "모두", "미리", "즉시",
+            "지체없이", "최대한", "서로",
+        ];
+        for item in v["nouns"].as_array().unwrap() {
+            let noun = item["noun"].as_str().unwrap();
+            assert!(!adverbs.contains(&noun), "부사성 명사 후보: {noun}");
+            let text = item["src"]["text"].as_str().unwrap();
+            assert!(
+                TermTable::source_hits_noun(text, noun),
+                "출처에서 match_nouns 가 독립 어절로 적중하지 않음: {noun} <- {text}"
+            );
+        }
+        for item in v["substitutions"].as_array().unwrap() {
+            let find = item["find"].as_str().unwrap();
+            assert!(
+                !["새로운", "징계", "지급"].contains(&find),
+                "표준 용어·품사 변경 치환: {find}"
+            );
+        }
+        // 부정 경계: 부분 문자열·조사 결합·단일 어절 출처는 거부해야 한다.
+        assert!(!TermTable::source_hits_noun(
+            "내용을 읽어준 후 공익신고자와 연명으로 서명 또는 날인하여 신고서로 접수한다",
+            "서로"
+        ));
+        assert!(!TermTable::source_hits_noun(
+            "적극행정 보호관은 지원 신청을 받은 즉시 대장에 이를 기록한다",
+            "적극"
+        ));
+        assert!(!TermTable::source_hits_noun(
+            "적격분할 또는 적격물적분할에 의하여 신설된 법인",
+            "적격물적분할"
+        ));
+        assert!(!TermTable::source_hits_noun("토지분할", "토지분할"));
+        assert!(!TermTable::source_hits_noun("1. 토지분할", "토지분할"));
+    }
+
+    #[test]
     fn empty_table_is_noop() {
         let t = TermTable::empty();
         assert!(t.is_empty());
@@ -397,19 +469,23 @@ mod tests {
     #[test]
     fn builtin_rules_match_attached_particles_and_endings() {
         let t = TermTable::from_json(KB_TERM_RULES_JSON).unwrap();
-        // 내장 치환 `지급 -> 지불`의 출처 문장: `지급한`이 걸려야 한다.
-        let src = "이 경우 미리 정산하여 지급한 후의 퇴직금 산정을 위한 계속 근로기간은 정산시점부터 새로이 기산한다";
-        let (out, used) = t.apply(src);
-        assert_eq!(out, src.replace("지급한", "지불한"));
-        assert_eq!(used, vec!["S:지급->지불"]);
+        // #835: 표준 법령 용어(`징계`·`지급`)와 관형형(`새로운`)은 내장 표에서 치환하지 않는다.
+        for s in ["지급한다", "지급한 후의 퇴직금", "징계를 한다", "새로운 기준시가"] {
+            let (out, used) = t.apply(s);
+            assert_eq!(out, s, "표준 용어·관형형이 변형됨: {s}");
+            assert!(used.is_empty(), "치환 규칙이 걸리면 안 됨: {s} -> {used:?}");
+        }
 
-        assert_eq!(t.apply("지급한다").0, "지불한다");
-        assert_eq!(t.apply("징계를 한다").0, "징벌를 한다");
-        assert_eq!(t.apply("징계를 한다").1, vec!["S:징계->징벌"]);
-        assert_eq!(t.apply("새로운 기준시가").0, "신규 기준시가");
-
-        // 내장 치환 모두가 자기 출처 문장에서 실제로 걸려야 한다.
+        // 내장 명사·치환 모두가 자기 출처 문장에서 실제로 걸려야 한다.
         let v: serde_json::Value = serde_json::from_str(KB_TERM_RULES_JSON).unwrap();
+        for item in v["nouns"].as_array().unwrap() {
+            let n = item["noun"].as_str().unwrap();
+            let src = item["src"]["text"].as_str().unwrap();
+            assert!(
+                TermTable::source_hits_noun(src, n),
+                "출처 문장에서 match_nouns 가 걸리지 않음: {n} <- {src}"
+            );
+        }
         for item in v["substitutions"].as_array().unwrap() {
             let f = item["find"].as_str().unwrap();
             let to = item["to"].as_str().unwrap();

@@ -1688,7 +1688,7 @@ fn emit_checks_inner(
                 format!("namespace KLawC.Checks.{}\n", name),
                 format!("def fs : List FineA := [{}]", items.join(",\n  ")),
                 "theorem all_ok : fs.all FineA.ok = true := by decide +kernel".to_string(),
-                "theorem within : ∀ f ∈ fs, ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n".to_string(),
+                "theorem within : ∀ f ∈ fs, f.amount = 0 ∨ ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n".to_string(),
                 format!("end KLawC.Checks.{}\n", name),
             ]
             .join("\n");
@@ -1863,7 +1863,7 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
         shards.push(format!("KLawC.Shards.{}", name));
         i += SHARD_MODS;
     }
-    prune_stale_lean(&dir, &keep);
+    prune_stale_lean(&dir, &keep)?;
     let top: Vec<String> = core.iter().map(|m| m.to_string()).chain(shards.iter().cloned()).map(|m| format!("import {}", m)).collect();
     if write_if_changed(&out.join("lean").join("KLawC.lean"), &(top.join("\n") + "\n"))? {
         written += 1;

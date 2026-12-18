@@ -6,15 +6,18 @@ build*/
 snap/
 *.tgz
 .env
+.env.*
+!.env.example
 .venv/
 docs/guide/pdf/
-# 사이트 생성 파일 (scripts/site_data.py, #216)
+# 사이트 생성 파일 (klaw-tools site-data, #216)
 site/_data/generated/
 site/_includes/generated/
 site/_site/
 site/.jekyll-cache/
 site/assets/img/logo.svg
 site/assets/img/banner-*.svg
-ops/server/klaw-queue-rs/target/
+# Rust 빌드 산출물 및 미추적 잠금 파일: 워크스페이스·ops 크레이트 어디서 빌드해도 무시 (#786)
+**/target/
+ops/server/klaw-queue-rs/Cargo.lock
 .klaw-portal-store/
-/target/
