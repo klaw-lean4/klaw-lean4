@@ -26,9 +26,8 @@ fn usz(a: &[J], i: usize) -> Result<usize, String> {
 fn i64_(a: &[J], i: usize) -> Result<i64, String> {
     num_traits::ToPrimitive::to_i64(&int(a, i)?).ok_or_else(|| "i64 밖".to_string())
 }
-fn boolean(a: &[J], i: usize, d: bool) -> Result<bool, String> {
+fn boolean(a: &[J], i: usize) -> Result<bool, String> {
     match a.get(i) {
-        None => Ok(d),
         Some(J::Bool(b)) => Ok(*b),
         x => Err(format!("인자 {} 는 참거짓이어야 한다: {:?}", i, x)),
     }
@@ -48,7 +47,9 @@ fn exprs(a: &[J], i: usize) -> Result<Vec<Parsed>, String> {
                 let e = if p[0] == J::Null { None } else { Some(E::from_j(&p[0]).ok_or("식 트리")?) };
                 let r = match &p[1] {
                     J::Str(s) => Some(s.clone()),
-                    _ => None,
+                    J::Null => None,
+                    // #817: 이유가 문자열도 null 도 아니면 `None` 으로 접지 않고 오류로 돌려준다.
+                    other => return Err(format!("exprs 이유는 문자열이어야 한다: {:?}", other)),
                 };
                 Ok((e, r))
             }
@@ -78,7 +79,36 @@ fn loc_j(l: &Option<kcap::Loc>) -> J {
     }
 }
 
+/// 함수 이름 → 받는 인자 개수.
+fn arity(name: &str) -> Option<usize> {
+    Some(match name {
+        "karith.number" | "karith.tokens" | "karith.sane" | "karith.unwrap" | "karith.is_arith" => 1,
+        "karith.box_lines" | "karith.formulas" | "karith.has_table" | "karith.krw" => 1,
+        "karith.parse_expr" => 3,
+        "karith.phrases" => 2,
+        "karith.show" => 1,
+        "ksem.arith_of" => 3,
+        "kfine.won" | "kfine.amounts" | "kfine.law_caps" | "kfine.fine_caps" => 1,
+        "kfine.table_fines" | "kfine.table_fine_hits" | "kfine.sentence_fines" => 1,
+        "kfine.fine_clauses" | "kfine.label" => 1,
+        "kfine.table_context" => 3,
+        "kfine.row_span" | "kfine.row_text" | "kfine.paras_at" => 2,
+        "kfine.parent_cites" => 3,
+        "kfine.local_fines" => 2,
+        "kcap.value" | "kcap.definitions" | "kcap.loc" => 1,
+        "kcap.caps_for" | "kcap.fmt" => 2,
+        "kcap.values" | "kcap.locstr" => 3,
+        "level_of" => 2,
+        _ => return None,
+    })
+}
+
 pub fn call(name: &str, a: &[J]) -> Result<J, String> {
+    // #817: 여분 인자를 조용히 버리지 않고, 받는 인자 개수를 맞추게 한다.
+    let need = arity(name).ok_or_else(|| format!("모르는 함수: {}", name))?;
+    if a.len() != need {
+        return Err(format!("{} 는 인자 {}개가 필요하다: {}개 받음", name, need, a.len()));
+    }
     Ok(match name {
         "karith.number" => opt_e(&karith::number(s(a, 0)?)),
         "karith.tokens" => match karith::tokens(s(a, 0)?) {
@@ -86,7 +116,7 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
             Some(t) => J::Arr(t.iter().map(karith::tok_j).collect()),
         },
         "karith.parse_expr" => {
-            let (e, r) = karith::parse_expr(s(a, 0)?, &exprs(a, 1)?, boolean(a, 2, true)?);
+            let (e, r) = karith::parse_expr(s(a, 0)?, &exprs(a, 1)?, boolean(a, 2)?);
             J::Arr(vec![opt_e(&e), J::opt_s(r.as_deref())])
         }
         "karith.sane" => J::Bool(karith::sane(s(a, 0)?)),
@@ -100,10 +130,8 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
         "karith.has_table" => J::Bool(karith::has_table(s(a, 0)?)),
         "karith.phrases" => J::Arr(karith::phrases(s(a, 0)?, &exprs(a, 1)?).iter().map(|c| c.to_j()).collect()),
         "karith.show" => {
-            let e = match a.first() {
-                None | Some(J::Null) => None,
-                Some(j) => Some(E::from_j(j).ok_or("식 트리")?),
-            };
+            // #817: 인자가 없거나 null 이면 `?` 를 성공으로 내지 않는다(개수는 위에서, null 은 from_j 가 거른다).
+            let e = Some(E::from_j(&a[0]).ok_or("식 트리")?);
             J::Str(karith::show(e.as_ref()))
         }
         "karith.krw" => J::Int(karith::krw(s(a, 0)?).map_err(|_| "ValueError".to_string())?),
@@ -117,7 +145,7 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                 .collect::<Result<_, _>>()?;
             karith::arith_of(s(a, 0)?, s(a, 1)?, &ar)
         }
-        "kfine.won" => J::Int(kfine::won(s(a, 0)?)),
+        "kfine.won" => J::Int(kfine::won_checked(s(a, 0)?).map_err(|e| e.to_string())?),
         "kfine.amounts" => J::Arr(
             kfine::amounts(s(a, 0)?)
                 .into_iter()
@@ -164,7 +192,7 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                 })
                 .collect::<Result<_, _>>()?;
             let r = kfine::parent_cites(s(a, 0)?, &codes);
-            if boolean(a, 2, false)? {
+            if boolean(a, 2)? {
                 J::Arr(r.iter().map(|(c, p)| J::Arr(vec![J::i(*c), paras_j(p)])).collect())
             } else {
                 J::Arr(r.iter().map(|(c, _)| J::i(*c)).collect())
@@ -173,7 +201,7 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
         "kfine.sentence_fines" => ints(kfine::sentence_fines(s(a, 0)?)),
         "kfine.fine_clauses" => J::Arr(kfine::fine_clauses(s(a, 0)?).into_iter().map(J::s).collect()),
         "kfine.local_fines" => J::Arr(
-            kfine::local_fines(s(a, 0)?, s(a, 1).unwrap_or(""))
+            kfine::local_fines(s(a, 0)?, s(a, 1)?)
                 .into_iter()
                 .map(|(v, k)| J::Arr(vec![J::Int(v), J::s(k.name())]))
                 .collect(),
@@ -186,16 +214,20 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
             thread_local! {
                 static CC: std::cell::RefCell<kcap::CapsCache> = std::cell::RefCell::new(kcap::CapsCache::default());
             }
-            let r = CC.with(|c| kcap::caps_for(s(a, 0).unwrap_or(""), s(a, 1).unwrap_or(""), &mut c.borrow_mut()));
+            let r = {
+                let t0 = s(a, 0)?;
+                let t1 = s(a, 1)?;
+                CC.with(|c| kcap::caps_for(t0, t1, &mut c.borrow_mut()))
+            };
             J::Arr(
                 r
                     .into_iter()
-                    .map(|(k, bs, t, pre)| {
+                    .map(|c| {
                         J::Arr(vec![
-                            J::s(k),
-                            J::Arr(bs.iter().map(|(u, st, q)| J::Arr(vec![J::Bool(*u), J::Bool(*st), frac(q)])).collect()),
-                            J::Str(t),
-                            J::Str(pre),
+                            J::s(c.kind),
+                            J::Arr(c.bounds.iter().map(|(u, st, q)| J::Arr(vec![J::Bool(*u), J::Bool(*st), frac(q)])).collect()),
+                            J::Str(c.ctext),
+                            J::Str(c.pre),
                         ])
                     })
                     .collect(),
@@ -233,11 +265,13 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
             J::Str(kcap::fmt(s(a, 0)?, &q))
         }
         "level_of" => {
-            let k = match a.first() {
-                Some(J::Str(s)) => Some(s.as_str()),
-                _ => None,
+            // #817: 종류·이름의 형 오류를 빈 문자열로 접지 않는다. 종류는 문자열 또는 null 이다.
+            let k = match &a[0] {
+                J::Str(s) => Some(s.as_str()),
+                J::Null => None,
+                other => return Err(format!("인자 0 는 종류 문자열이어야 한다: {:?}", other)),
             };
-            J::i(laws::level_of(k, s(a, 1).unwrap_or("")))
+            J::i(laws::level_of(k, s(a, 1)?))
         }
         _ => return Err(format!("모르는 함수: {}", name)),
     })

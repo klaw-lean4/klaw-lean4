@@ -10,9 +10,9 @@ mod scan;
 
 use json::J;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// 파일 하나의 결과: 파이썬 `_scan_xml` 의 (root_tag, elements, text_characters, error).
@@ -79,7 +79,9 @@ fn is_valid_ncname(s: &str) -> bool {
 fn is_valid_qname(s: &str) -> bool {
     match s.split_once(':') {
         None => is_valid_ncname(s),
-        Some((pfx, local)) => !local.contains(':') && is_valid_ncname(pfx) && is_valid_ncname(local),
+        Some((pfx, local)) => {
+            !local.contains(':') && is_valid_ncname(pfx) && is_valid_ncname(local)
+        }
     }
 }
 
@@ -176,7 +178,9 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
         }
         *idx += 1;
         skip_ws(idx);
-        let q = *bytes.get(*idx).ok_or_else(|| "unclosed XML declaration".to_string())?;
+        let q = *bytes
+            .get(*idx)
+            .ok_or_else(|| "unclosed XML declaration".to_string())?;
         if q != b'"' && q != b'\'' {
             return Err("expected quote in XML declaration".into());
         }
@@ -197,7 +201,7 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
     }
     i += 7;
     let ver = read_eq_quoted(&mut i)?;
-    if ver != "1.0" {
+    if ver != "1.0" && ver != "1.1" {
         return Err(format!("invalid XML version `{ver}`"));
     }
     let mut seen_enc = false;
@@ -217,10 +221,16 @@ fn validate_xml_decl_and_encoding(text: &str, bom: BomKind) -> Result<usize, Str
             if !is_valid_enc_name(enc) {
                 return Err(format!("invalid encoding name `{enc}`"));
             }
+            // expat이 받는 별칭(utf8 등)까지 정규화해 견준다. utf_8도 expat이 받는다.
+            let norm: String = enc
+                .chars()
+                .filter(|c| *c != '-' && *c != '_')
+                .collect::<String>()
+                .to_ascii_lowercase();
             let ok_enc = match bom {
-                BomKind::Utf16Be => enc.eq_ignore_ascii_case("UTF-16") || enc.eq_ignore_ascii_case("UTF-16BE"),
-                BomKind::Utf16Le => enc.eq_ignore_ascii_case("UTF-16") || enc.eq_ignore_ascii_case("UTF-16LE"),
-                BomKind::Utf8 | BomKind::None => enc.eq_ignore_ascii_case("UTF-8"),
+                BomKind::Utf16Be => norm == "utf16" || norm == "utf16be",
+                BomKind::Utf16Le => norm == "utf16" || norm == "utf16le",
+                BomKind::Utf8 | BomKind::None => norm == "utf8",
             };
             if !ok_enc {
                 return Err(format!("encoding mismatch for `{enc}`"));
@@ -511,7 +521,9 @@ fn validate_strict_xml_tokens(text: &str, start_offset: usize) -> Result<(), Str
                     return Err("illegal `xmlns:xmlns` declaration".into());
                 }
                 if uri.is_empty() {
-                    return Err(format!("prefix undeclaring `xmlns:{prefix}=\"\"` forbidden in XML 1.0"));
+                    return Err(format!(
+                        "prefix undeclaring `xmlns:{prefix}=\"\"` forbidden in XML 1.0"
+                    ));
                 }
                 if uri == "http://www.w3.org/2000/xmlns/" {
                     return Err("reserved xmlns namespace URI".into());
@@ -539,33 +551,19 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
             return Err("double BOM".into());
         }
         (BomKind::Utf8, std::borrow::Cow::Borrowed(s))
-    } else if data.starts_with(&[0xFE, 0xFF]) || data.starts_with(&[0xFF, 0xFE]) {
-        let be = data[0] == 0xFE;
-        let body = &data[2..];
-        if body.len() % 2 != 0 {
-            return Err("utf16: odd byte length".into());
-        }
-        let u16s = body.chunks_exact(2).map(|c| {
-            if be {
-                u16::from_be_bytes([c[0], c[1]])
-            } else {
-                u16::from_le_bytes([c[0], c[1]])
-            }
-        });
-        let mut out = String::with_capacity(body.len());
-        for r in char::decode_utf16(u16s) {
-            out.push(r.map_err(|e| format!("utf16: {e}"))?);
-        }
-        if out.starts_with('\u{FEFF}') {
-            return Err("double BOM".into());
-        }
+    } else if let Some((be, out)) = scan::decode_utf16(data) {
+        // BOM 있는 UTF-16과, 선언·첫 코드 단위 패턴으로 식별되는 BOM 없는 UTF-16.
         (
-            if be { BomKind::Utf16Be } else { BomKind::Utf16Le },
+            if be {
+                BomKind::Utf16Be
+            } else {
+                BomKind::Utf16Le
+            },
             std::borrow::Cow::Owned(out),
         )
     } else {
         if data.len() >= 2 && (data[0] == 0 || data[1] == 0) {
-            return Err("utf16 without BOM".into());
+            return Err("utf16: odd byte length, unpaired surrogate, or double BOM".into());
         }
         let s = std::str::from_utf8(data).map_err(|e| format!("utf8: {e}"))?;
         (BomKind::None, std::borrow::Cow::Borrowed(s))
@@ -575,58 +573,71 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     Ok(text)
 }
 
-fn count_roxml_dom(node: roxmltree::Node<'_, '_>, elements: &mut u64, chars: &mut u64) {
-    *elements += 1;
-    let mut seg_len = 0u64;
-    let mut nonspace = false;
-    for ch in node.children() {
-        if ch.is_text() {
-            if let Some(t) = ch.text() {
-                for c in t.chars() {
-                    seg_len += 1;
-                    if !scan::py_isspace(c) {
-                        nonspace = true;
-                    }
-                }
-            }
-        } else if ch.is_element() {
-            if nonspace {
-                *chars += seg_len;
-            }
-            seg_len = 0;
-            nonspace = false;
-            count_roxml_dom(ch, elements, chars);
-        }
-    }
-    if nonspace {
-        *chars += seg_len;
-    }
+fn parse_fallback(text: &str) -> Result<(String, u64, u64), String> {
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(text, opts).map_err(|e| e.to_string())?;
+    let root_el = doc.root_element();
+    let root = match root_el.tag_name().namespace() {
+        Some(ns) if !ns.is_empty() => format!("{{{ns}}}{}", root_el.tag_name().name()),
+        _ => root_el.tag_name().name().to_string(),
+    };
+    let (mut elements, mut chars) = (0u64, 0u64);
+    scan::count_roxml_dom(root_el, &mut elements, &mut chars);
+    Ok((root, elements, chars))
 }
 
 fn audit_xml_bytes(data: &[u8]) -> FileRes {
-    match scan::scan_bytes(data) {
-        scan::Verdict::Valid { root, elements, chars } => {
-            FileRes { root, elements, chars, error: String::new() }
-        }
+    let (verdict, partial) = scan::scan_bytes_with_partial(data);
+    match verdict {
+        scan::Verdict::Valid {
+            root,
+            elements,
+            chars,
+        } => FileRes {
+            root,
+            elements,
+            chars,
+            error: String::new(),
+        },
         scan::Verdict::Defer(reason) => {
+            // 실패가 확정되면 오류 앞까지의 부분 집계를 합계에 남긴다(파이썬 동작과 같음).
+            let fail = |e: String| FileRes {
+                root: partial.root.clone().unwrap_or_default(),
+                elements: partial.elements,
+                chars: partial.chars,
+                error: format!("xml-invalid: {reason} ({e})"),
+            };
             let text = match decode_xml_text(data) {
                 Ok(t) => t,
-                Err(e) => return FileRes { error: format!("xml-invalid: {reason} ({e})"), ..Default::default() },
+                Err(e) => return fail(e),
             };
-            let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-            match roxmltree::Document::parse_with_options(&text, opts) {
-                Ok(doc) => {
-                    let root_el = doc.root_element();
-                    let root = match root_el.tag_name().namespace() {
-                        Some(ns) if !ns.is_empty() => format!("{{{ns}}}{}", root_el.tag_name().name()),
-                        _ => root_el.tag_name().name().to_string(),
-                    };
-                    let mut elements = 0u64;
-                    let mut chars = 0u64;
-                    count_roxml_dom(root_el, &mut elements, &mut chars);
-                    FileRes { root, elements, chars, error: String::new() }
+            // roxmltree 파싱 자체가 재귀라 깊게 중첩된 문서는 큰 스택 스레드에서 읽는다.
+            let rough_depth = text.matches('<').count();
+            let parsed = if rough_depth > 500 {
+                let owned = text.into_owned();
+                match std::thread::Builder::new()
+                    .stack_size(512 << 20)
+                    .spawn(move || parse_fallback(&owned))
+                {
+                    Ok(h) => h
+                        .join()
+                        .unwrap_or_else(|_| Err("fallback parser panicked".into())),
+                    Err(e) => Err(e.to_string()),
                 }
-                Err(e) => FileRes { error: format!("xml-invalid: {reason} ({e})"), ..Default::default() },
+            } else {
+                parse_fallback(&text)
+            };
+            match parsed {
+                Ok((root, elements, chars)) => FileRes {
+                    root,
+                    elements,
+                    chars,
+                    error: String::new(),
+                },
+                Err(e) => fail(e),
             }
         }
     }
@@ -654,7 +665,37 @@ fn is_dir(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
 
-/// 파이썬 `sorted(p for p in d.rglob("*.xml") if p.is_file())` 기반 XML 경로 수집 (#608).
+/// 일반 파일만 연다. FIFO·장치 파일은 O_NONBLOCK으로 열어 막히지 않고 거부한다.
+/// 연 뒤 열린 파일 자체의 유형을 확인해 검사-열기 사이 교체를 막는다.
+fn open_regular(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(f)
+}
+
+fn read_regular(p: &Path) -> std::io::Result<Vec<u8>> {
+    let mut f = open_regular(p)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// 표준 출력 한 줄. 파이프가 닫혀도(EPIPE) 패닉하지 않는다. 계속 쓸 수 있으면 true.
+fn write_line(w: &mut impl Write, line: &str) -> bool {
+    writeln!(w, "{line}").is_ok()
+}
+
+/// XML 경로 수집. 비일반 파일(FIFO 등)인 `.xml`은 열지 않고 구조 오류로 남긴다.
+/// UTF-8이 아닌 이름의 하위 디렉터리도 순회한다(그 아래 XML을 버리지 않음).
 fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut out = Vec::new();
     let mut errs = Vec::new();
@@ -696,10 +737,6 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
                 }
             };
             let name = e.file_name();
-            if name.to_str().is_none() {
-                errs.push(format!("UTF-8 이 아닌 파일명: {}", e.path().display()));
-                continue;
-            }
             let p = e.path();
             let ft = match e.file_type() {
                 Ok(ft) => ft,
@@ -711,7 +748,16 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
             if ft.is_dir() {
                 stack.push(p);
             } else if name.as_bytes().ends_with(b".xml") {
-                out.push(p);
+                if name.to_str().is_none() {
+                    errs.push(format!("UTF-8 이 아닌 파일명: {}", p.display()));
+                    continue;
+                }
+                // 심볼릭 링크는 대상이 일반 파일일 때만, 그 외 비일반 파일은 거부.
+                match std::fs::metadata(&p) {
+                    Ok(md) if md.is_file() => out.push(p),
+                    Ok(_) => errs.push(format!("일반 파일이 아닌 XML: {}", p.display())),
+                    Err(er) => errs.push(format!("깨진 심볼릭 링크 {}: {er}", p.display())),
+                }
             } else if ft.is_symlink() && std::fs::metadata(&p).is_err() {
                 errs.push(format!("깨진 심볼릭 링크: {}", p.display()));
             }
@@ -725,14 +771,170 @@ fn xml_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
     (out, errs)
 }
 
-/// JSONL 레코드 수 집계 및 형식 검증(빈 줄·비UTF-8·비JSON 객체·비일반 파일 거부) (#608).
-fn audit_jsonl_records(p: &Path, required: bool) -> Result<u64, String> {
+struct JsonlIds {
+    count: u64,
+    /// serial(없으면 id) 값 -> 등장 횟수
+    ids: BTreeMap<String, u64>,
+    /// serial/id 문자열 칸이 없는 레코드 수
+    missing_id: u64,
+}
+
+/// JSON 문자열 하나를 읽어 이스케이프를 푼 값을 돌려준다. `i`는 여는 따옴표 위치.
+fn read_json_string(s: &str, i: &mut usize) -> Option<String> {
+    let b = s.as_bytes();
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    let mut seg_start = *i;
+    while *i < b.len() {
+        match b[*i] {
+            b'"' => {
+                out.push_str(&s[seg_start..*i]);
+                *i += 1;
+                return Some(out);
+            }
+            b'\\' => {
+                out.push_str(&s[seg_start..*i]);
+                *i += 1;
+                let e = *b.get(*i)?;
+                *i += 1;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = |b: &[u8], i: &mut usize| -> Option<u32> {
+                            let mut v = 0u32;
+                            for _ in 0..4 {
+                                let d = (*b.get(*i)? as char).to_digit(16)?;
+                                v = v * 16 + d;
+                                *i += 1;
+                            }
+                            Some(v)
+                        };
+                        let hi = hex(b, i)?;
+                        if (0xD800..0xDC00).contains(&hi) {
+                            if b.get(*i) == Some(&b'\\') && b.get(*i + 1) == Some(&b'u') {
+                                *i += 2;
+                                let lo = hex(b, i)?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return None;
+                                }
+                                let c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(char::from_u32(c)?);
+                            } else {
+                                return None;
+                            }
+                        } else if (0xDC00..0xE000).contains(&hi) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(hi)?);
+                        }
+                    }
+                    _ => return None,
+                }
+                seg_start = *i;
+            }
+            _ => {
+                // `"`와 `\`는 ASCII라 멀티바이트 UTF-8 내부에 나타나지 않으므로 경계가 유지된다.
+                *i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// 최상위 객체에서 serial(없으면 id) 문자열 칸을 뽑는다.
+fn record_id(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let (mut serial, mut id) = (None, None);
+    loop {
+        skip_ws(&mut i);
+        if b.get(i) == Some(&b'}') {
+            break;
+        }
+        let key = read_json_string(line, &mut i)?;
+        skip_ws(&mut i);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if (key == "serial" || key == "id") && b.get(i) == Some(&b'"') {
+            let v = read_json_string(line, &mut i)?;
+            if key == "serial" {
+                serial = Some(v);
+            } else {
+                id = Some(v);
+            }
+        } else {
+            // 값 하나를 건너뛴다(문자열·숫자·리터럴·중첩 구조).
+            let mut depth = 0i32;
+            loop {
+                match b.get(i) {
+                    None => return None,
+                    Some(b'"') => {
+                        read_json_string(line, &mut i)?;
+                    }
+                    Some(b'{') | Some(b'[') => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    Some(b'}') | Some(b']') => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    Some(b',') if depth == 0 => break,
+                    Some(_) => i += 1,
+                }
+            }
+        }
+        skip_ws(&mut i);
+        match b.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return None,
+        }
+    }
+    serial.or(id).filter(|v| !v.is_empty())
+}
+
+/// JSONL 레코드 집계와 serial 집합(빈 줄·비UTF-8·비JSON 객체·비일반 파일 거부).
+fn audit_jsonl_records(p: &Path, required: bool) -> Result<JsonlIds, String> {
     match std::fs::symlink_metadata(p) {
         Err(_) => {
             if required {
                 return Err(format!("필수 파일 없음: {}", file_name(p)));
             }
-            return Ok(0);
+            return Ok(JsonlIds {
+                count: 0,
+                ids: BTreeMap::new(),
+                missing_id: 0,
+            });
         }
         Ok(_) => {
             if !is_file(p) {
@@ -740,9 +942,13 @@ fn audit_jsonl_records(p: &Path, required: bool) -> Result<u64, String> {
             }
         }
     }
-    let f = std::fs::File::open(p).map_err(|e| format!("열기 실패 {}: {e}", file_name(p)))?;
+    let f = open_regular(p).map_err(|e| format!("열기 실패 {}: {e}", file_name(p)))?;
     let mut r = BufReader::with_capacity(1 << 20, f);
-    let mut n = 0u64;
+    let mut out = JsonlIds {
+        count: 0,
+        ids: BTreeMap::new(),
+        missing_id: 0,
+    };
     let mut line_no = 0u64;
     let mut buf = Vec::new();
     loop {
@@ -767,22 +973,29 @@ fn audit_jsonl_records(p: &Path, required: bool) -> Result<u64, String> {
                 return Err(format!("{} {line_no}행 빈 줄", file_name(p)));
             }
             if !json::is_valid_json_object_line(s) {
-                return Err(format!("{} {line_no}행 유효하지 않은 JSON 객체", file_name(p)));
+                return Err(format!(
+                    "{} {line_no}행 유효하지 않은 JSON 객체",
+                    file_name(p)
+                ));
             }
-            n += 1;
+            match record_id(s) {
+                Some(v) => *out.ids.entry(v).or_insert(0) += 1,
+                None => out.missing_id += 1,
+            }
+            out.count += 1;
         }
     }
-    if required && n == 0 {
+    if required && out.count == 0 {
         return Err(format!("필수 파일 레코드 0건: {}", file_name(p)));
     }
-    Ok(n)
+    Ok(out)
 }
 
 /// 파일들에 미리 읽기(posix_fadvise WILLNEED)를 건다. 결과에는 영향이 없다(커널 페이지 캐시만 채움).
 fn advise(paths: &[&Path]) {
     use std::os::unix::io::AsRawFd;
     for p in paths {
-        if let Ok(f) = std::fs::File::open(p) {
+        if let Ok(f) = open_regular(p) {
             unsafe {
                 libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
             }
@@ -791,11 +1004,14 @@ fn advise(paths: &[&Path]) {
 }
 
 fn file_name(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
-/// 파일 스캔 집계.
-fn summarize(paths: &[PathBuf], res: &[FileRes]) -> J {
+/// 파일 스캔 집계. 오류 예시는 카테고리 기준 상대 경로로 적어 동명 파일을 구분하고,
+/// 20건 상한을 넘겨 생략한 건수를 함께 남긴다.
+fn summarize(base: &Path, paths: &[PathBuf], res: &[FileRes]) -> J {
     let mut roots: BTreeMap<String, u64> = BTreeMap::new();
     let (mut valid, mut invalid, mut elements, mut chars) = (0u64, 0u64, 0u64, 0u64);
     let mut errors = Vec::new();
@@ -805,8 +1021,12 @@ fn summarize(paths: &[PathBuf], res: &[FileRes]) -> J {
         if !r.error.is_empty() {
             invalid += 1;
             if errors.len() < 20 {
+                let rel = p
+                    .strip_prefix(base)
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| file_name(p));
                 errors.push(J::obj(vec![
-                    ("file", J::Str(file_name(p))),
+                    ("file", J::Str(rel)),
                     ("error", J::Str(r.error.clone())),
                 ]));
             }
@@ -815,21 +1035,28 @@ fn summarize(paths: &[PathBuf], res: &[FileRes]) -> J {
             *roots.entry(r.root.clone()).or_insert(0) += 1;
         }
     }
+    let omitted = invalid.saturating_sub(errors.len() as u64);
     J::obj(vec![
         ("files", J::Int(paths.len() as i64)),
         ("xml_valid", J::Int(valid as i64)),
         ("xml_invalid", J::Int(invalid as i64)),
         (
             "root_tags",
-            J::Obj(roots.into_iter().map(|(k, v)| (k, J::Int(v as i64))).collect()),
+            J::Obj(
+                roots
+                    .into_iter()
+                    .map(|(k, v)| (k, J::Int(v as i64)))
+                    .collect(),
+            ),
         ),
         ("elements", J::Int(elements as i64)),
         ("text_characters", J::Int(chars as i64)),
         ("error_examples", J::Arr(errors)),
+        ("error_examples_omitted", J::Int(omitted as i64)),
     ])
 }
 
-fn cmd_scan(files: &[String]) -> i32 {
+fn cmd_scan(files: &[PathBuf]) -> i32 {
     if files.is_empty() {
         eprintln!("klaw-audit: scan 대상 파일 인자가 필요합니다");
         return 2;
@@ -837,39 +1064,122 @@ fn cmd_scan(files: &[String]) -> i32 {
     let out = std::io::stdout();
     let mut out = out.lock();
     let mut exit_code = 0;
-    for f in files {
-        let p = Path::new(f);
-        if !is_file(p) {
-            exit_code = 1;
-            let msg = match std::fs::metadata(p) {
-                Ok(md) if md.is_dir() => "io: Is a directory".to_string(),
-                Ok(_) => "io: not a regular file".to_string(),
-                Err(e) => format!("io: {e}"),
-            };
-            let line = J::obj(vec![("file", J::Str(f.clone())), ("defer", J::Str(msg))]);
-            writeln!(out, "{}", line.compact()).unwrap();
-            continue;
-        }
-        let line = match std::fs::read(p) {
+    for p in files {
+        let shown = p.to_string_lossy().into_owned();
+        let line = match read_regular(p) {
             Err(e) => {
                 exit_code = 1;
-                J::obj(vec![("file", J::Str(f.clone())), ("defer", J::Str(format!("io: {e}")))])
+                let msg = match std::fs::metadata(p) {
+                    Ok(md) if md.is_dir() => "io: Is a directory".to_string(),
+                    Ok(md) if !md.is_file() => "io: not a regular file".to_string(),
+                    _ => format!("io: {e}"),
+                };
+                J::obj(vec![("file", J::Str(shown)), ("defer", J::Str(msg))])
             }
             Ok(data) => match scan::scan_bytes(&data) {
-                scan::Verdict::Valid { root, elements, chars } => J::obj(vec![
-                    ("file", J::Str(f.clone())),
+                scan::Verdict::Valid {
+                    root,
+                    elements,
+                    chars,
+                } => J::obj(vec![
+                    ("file", J::Str(shown)),
                     ("root", J::Str(root)),
                     ("elements", J::Int(elements as i64)),
                     ("chars", J::Int(chars as i64)),
                 ]),
-                scan::Verdict::Defer(why) => {
-                    J::obj(vec![("file", J::Str(f.clone())), ("defer", J::Str(why.to_string()))])
-                }
+                scan::Verdict::Defer(why) => J::obj(vec![
+                    ("file", J::Str(shown)),
+                    ("defer", J::Str(why.to_string())),
+                ]),
             },
         };
-        writeln!(out, "{}", line.compact()).unwrap();
+        if !write_line(&mut out, &line.compact()) {
+            break; // EPIPE: 더 쓰지 않고 종료 코드만 유지
+        }
     }
     exit_code
+}
+
+/// 출력 디렉터리의 절대 경로(없으면 부모를 정규화해 붙인다). 스냅샷 안 출력 제외용.
+fn absolute_normalized(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 유일한 임시 파일(create_new + O_NOFOLLOW)에 쓰고 동기화한 뒤 rename한다.
+/// 미리 심은 심볼릭 링크를 따라가지 않고, 동시 실행끼리 임시 파일을 다투지 않는다.
+fn write_atomic(out: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let output = out.join("source_audit.json");
+    let mut last_err = String::new();
+    for attempt in 0..100u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = out.join(format!(
+            ".source_audit.json.tmp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let mut f = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let r = f
+            .write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| e.to_string());
+        drop(f);
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, &output) {
+            Ok(()) => {
+                if let Ok(d) = std::fs::File::open(out) {
+                    let _ = d.sync_all();
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    }
+    Err(format!("임시 파일 생성 실패: {last_err}"))
+}
+
+fn sample_ids<'a>(ids: impl Iterator<Item = &'a String>) -> String {
+    let v: Vec<&str> = ids.take(5).map(|s| s.as_str()).collect();
+    v.join(", ")
 }
 
 fn run_snapshot_audit(
@@ -879,45 +1189,136 @@ fn run_snapshot_audit(
     scope: &[String],
     prefetch: usize,
 ) -> Result<i32, (i32, String)> {
-    for marker in ["catalog.jsonl", "manifest.jsonl", "unavailable.jsonl", "body", "list"] {
-        if std::fs::symlink_metadata(snapshot.join(marker)).is_ok() {
-            return Err((
-                1,
-                format!(
-                    "스냅샷 루트가 아닌 카테고리 디렉터리가 지정되었습니다 ({marker} 존재): {}",
-                    snapshot.display()
-                ),
-            ));
+    let out_abs = absolute_normalized(out);
+    // 하위 디렉터리 중 카테고리 모양(catalog.jsonl 또는 body/list 보유)이 있으면 스냅샷 루트로 본다.
+    // 그래야 body·list·catalog.jsonl이라는 이름의 카테고리도 오거부하지 않는다.
+    let mut has_category_shape = false;
+    if let Ok(rd) = std::fs::read_dir(snapshot) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if is_dir(&p)
+                && (p.join("catalog.jsonl").exists()
+                    || p.join("body").exists()
+                    || p.join("list").exists())
+            {
+                has_category_shape = true;
+                break;
+            }
+        }
+    }
+    if !has_category_shape {
+        for marker in [
+            "catalog.jsonl",
+            "manifest.jsonl",
+            "unavailable.jsonl",
+            "body",
+            "list",
+        ] {
+            if std::fs::symlink_metadata(snapshot.join(marker)).is_ok() {
+                return Err((
+                    1,
+                    format!(
+                        "스냅샷 루트가 아닌 카테고리 디렉터리가 지정되었습니다 ({marker} 존재): {}",
+                        snapshot.display()
+                    ),
+                ));
+            }
         }
     }
 
     let mut categories: Vec<(String, PathBuf)> = Vec::new();
     let mut structural_errors: Vec<String> = Vec::new();
+    let mut seen_canonical: BTreeMap<PathBuf, String> = BTreeMap::new();
     let rd = std::fs::read_dir(snapshot).map_err(|e| (2, format!("{e}")))?;
+    let mut root_entries = Vec::new();
     for ent_res in rd {
         let e = ent_res.map_err(|er| (2, format!("{er}")))?;
         let os_name = e.file_name();
+        let p = e.path();
+        let ft = e.file_type();
+        let is_symlink = ft.as_ref().map(|f| f.is_symlink()).unwrap_or(false);
+        root_entries.push((is_symlink, os_name, p, ft));
+    }
+    // 실제 디렉터리가 심볼릭 링크보다 먼저 처리되고, 같은 종류 안에서는 이름순으로 결정적이어야 한다.
+    root_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_bytes().cmp(b.1.as_bytes())));
+    for (_, os_name, p, ft_res) in root_entries {
         let Some(name_str) = os_name.to_str() else {
-            return Err((2, format!("UTF-8 이 아닌 카테고리명: {}", e.path().display())));
+            return Err((
+                2,
+                format!("UTF-8 이 아닌 카테고리명: {}", p.display()),
+            ));
         };
+        if absolute_normalized(&p) == out_abs {
+            continue; // 스냅샷 안 출력 디렉터리는 카테고리가 아니다
+        }
         if name_str.starts_with('.') {
+            structural_errors.push(format!("숨김 항목이 스냅샷 루트에 있음: {name_str}"));
             continue;
         }
-        let p = e.path();
-        if let Ok(ft) = e.file_type() {
-            if ft.is_symlink() && std::fs::metadata(&p).is_err() {
+        match ft_res {
+            Ok(ft) if ft.is_symlink() && std::fs::metadata(&p).is_err() => {
                 structural_errors.push(format!("깨진 카테고리 심볼릭 링크: {name_str}"));
+                continue;
+            }
+            Ok(_) => {}
+            Err(er) => {
+                structural_errors.push(format!("항목 유형 조회 실패 {name_str}: {er}"));
                 continue;
             }
         }
         if is_dir(&p) {
+            // 같은 실제 디렉터리를 가리키는 카테고리(심볼릭 링크 등)는 이중 계수하지 않는다.
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                if canon == snapshot || snapshot.starts_with(&canon) {
+                    structural_errors
+                        .push(format!("카테고리가 스냅샷 자신·조상을 가리킴: {name_str}"));
+                    continue;
+                }
+                if let Some(prev) = seen_canonical.get(&canon) {
+                    structural_errors.push(format!(
+                        "카테고리 {name_str}가 {prev}와 같은 디렉터리를 가리켜 제외함"
+                    ));
+                    continue;
+                }
+                seen_canonical.insert(canon, name_str.to_string());
+            }
             categories.push((name_str.to_string(), p));
+        } else {
+            structural_errors.push(format!("스냅샷 루트에 카테고리가 아닌 항목: {name_str}"));
         }
     }
     categories.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
+    // 의미 범위: 빈 값·중복·없는 카테고리(복합 범위는 +로 나눠 각각)를 구조 오류로 드러낸다.
+    {
+        let cat_names: BTreeSet<&str> = categories.iter().map(|(n, _)| n.as_str()).collect();
+        let mut seen_scope: BTreeSet<&str> = BTreeSet::new();
+        for sc in scope {
+            if sc.trim().is_empty() {
+                structural_errors.push("semantic-scope 빈 값".to_string());
+            } else if !seen_scope.insert(sc.as_str()) {
+                structural_errors.push(format!("semantic-scope 중복: {sc}"));
+            } else {
+                for part in sc.split('+') {
+                    if !cat_names.contains(part) {
+                        structural_errors.push(format!(
+                            "semantic-scope {sc}의 {part} 카테고리가 스냅샷에 없음"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     let mut lists: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = Vec::with_capacity(categories.len());
     for (cname, cpath) in &categories {
+        // list는 모든 카테고리, body는 list-only인 licbyl을 빼고 있어야 한다.
+        if std::fs::symlink_metadata(cpath.join("list")).is_err() {
+            structural_errors.push(format!("{cname}: list 폴더 없음"));
+        }
+        if cname != "licbyl" && std::fs::symlink_metadata(cpath.join("body")).is_err() {
+            structural_errors.push(format!("{cname}: body 폴더 없음"));
+        }
         let (bf, b_errs) = xml_files(&cpath.join("body"));
         let (lf, l_errs) = xml_files(&cpath.join("list"));
         for er in b_errs.into_iter().chain(l_errs) {
@@ -931,7 +1332,11 @@ fn run_snapshot_audit(
         .flat_map(|(b, l)| b.iter().chain(l.iter()))
         .map(|p| p.as_path())
         .collect();
-    let window = if prefetch > 0 { prefetch } else { all.len().max(1) };
+    let window = if prefetch > 0 {
+        prefetch
+    } else {
+        all.len().max(1)
+    };
     let mut verdicts: Vec<FileRes> = Vec::with_capacity(all.len());
     let chunks: Vec<&[&Path]> = all.chunks(window).collect();
     let mut pending: Option<std::thread::JoinHandle<()>> = None;
@@ -940,7 +1345,7 @@ fn run_snapshot_audit(
     }
     for (ci, chunk) in chunks.iter().enumerate() {
         if let Some(h) = pending.take() {
-            h.join().unwrap();
+            let _ = h.join();
         }
         if prefetch > 0 {
             if let Some(next) = chunks.get(ci + 1) {
@@ -954,28 +1359,18 @@ fn run_snapshot_audit(
         let part: Vec<FileRes> = chunk
             .par_iter()
             .with_min_len(8)
-            .map(|p| match std::fs::metadata(p) {
-                Ok(md) if !md.is_file() => FileRes {
-                    error: "io: not a regular file".into(),
-                    ..Default::default()
-                },
+            .map(|p| match read_regular(p) {
                 Err(e) => FileRes {
                     error: format!("io: {e}"),
                     ..Default::default()
                 },
-                Ok(_) => match std::fs::read(p) {
-                    Err(e) => FileRes {
-                        error: format!("io: {e}"),
-                        ..Default::default()
-                    },
-                    Ok(data) => audit_xml_bytes(&data),
-                },
+                Ok(data) => audit_xml_bytes(&data),
             })
             .collect();
         verdicts.extend(part);
     }
     if let Some(h) = pending.take() {
-        h.join().unwrap();
+        let _ = h.join();
     }
     let results = verdicts;
     let deferred = results.iter().filter(|r| !r.error.is_empty()).count();
@@ -985,40 +1380,128 @@ fn run_snapshot_audit(
     let mut invalid_total = 0i64;
     let mut off = 0usize;
     for ((name, c), (bf, lf)) in categories.iter().zip(&lists) {
-        let body = summarize(bf, &results[off..off + bf.len()]);
+        let body = summarize(c, bf, &results[off..off + bf.len()]);
         off += bf.len();
-        let listing = summarize(lf, &results[off..off + lf.len()]);
+        let listing = summarize(c, lf, &results[off..off + lf.len()]);
         off += lf.len();
 
-        let catalog = match audit_jsonl_records(&c.join("catalog.jsonl"), true) {
-            Ok(n) => n,
-            Err(e) => {
-                structural_errors.push(format!("{name}: {e}"));
-                0
+        let mut load = |file: &str, required: bool| -> Option<JsonlIds> {
+            match audit_jsonl_records(&c.join(file), required) {
+                Ok(v) => {
+                    if v.missing_id > 0 {
+                        structural_errors.push(format!(
+                            "{name}: {file}에 serial/id 없는 레코드 {}건",
+                            v.missing_id
+                        ));
+                    }
+                    let dups: Vec<&String> = v
+                        .ids
+                        .iter()
+                        .filter(|(_, n)| **n > 1)
+                        .map(|(k, _)| k)
+                        .collect();
+                    if !dups.is_empty() {
+                        structural_errors.push(format!(
+                            "{name}: {file} 중복 serial {}건 (예: {})",
+                            dups.len(),
+                            sample_ids(dups.into_iter())
+                        ));
+                    }
+                    Some(v)
+                }
+                Err(e) => {
+                    structural_errors.push(format!("{name}: {e}"));
+                    None
+                }
             }
         };
-        let unavailable = match audit_jsonl_records(&c.join("unavailable.jsonl"), false) {
-            Ok(n) => n,
-            Err(e) => {
-                structural_errors.push(format!("{name}: {e}"));
-                0
-            }
-        };
-        let manifest = match audit_jsonl_records(&c.join("manifest.jsonl"), false) {
-            Ok(n) => n,
-            Err(e) => {
-                structural_errors.push(format!("{name}: {e}"));
-                0
-            }
-        };
+        let catalog = load("catalog.jsonl", true);
+        let unavailable = load("unavailable.jsonl", false);
+        let manifest = load("manifest.jsonl", false);
+        let catalog_n = catalog.as_ref().map(|v| v.count).unwrap_or(0);
+        let unavailable_n = unavailable.as_ref().map(|v| v.count).unwrap_or(0);
+        let manifest_n = manifest.as_ref().map(|v| v.count).unwrap_or(0);
 
-        let body_diff = catalog as i64 - bf.len() as i64 - unavailable as i64;
+        // 본문 파일 줄기(serial) 집합
+        let mut body_ids: BTreeMap<String, u64> = BTreeMap::new();
+        for p in bf {
+            if let Some(stem) = p.file_stem().and_then(|x| x.to_str()) {
+                *body_ids.entry(stem.to_string()).or_insert(0) += 1;
+            }
+        }
+        let body_dups: Vec<&String> = body_ids
+            .iter()
+            .filter(|(_, n)| **n > 1)
+            .map(|(k, _)| k)
+            .collect();
+        if !body_dups.is_empty() {
+            structural_errors.push(format!(
+                "{name}: 본문 파일 serial 중복 {}건 (예: {})",
+                body_dups.len(),
+                sample_ids(body_dups.into_iter())
+            ));
+        }
+
+        if let (Some(cat), Some(unav)) = (&catalog, &unavailable) {
+            let cat_set: BTreeSet<&String> = cat.ids.keys().collect();
+            let unav_set: BTreeSet<&String> = unav.ids.keys().collect();
+            let body_set: BTreeSet<&String> = body_ids.keys().collect();
+            let overlap: Vec<&String> = body_set.intersection(&unav_set).copied().collect();
+            if !overlap.is_empty() {
+                structural_errors.push(format!(
+                    "{name}: 본문과 unavailable에 모두 있는 serial {}건 (예: {})",
+                    overlap.len(),
+                    sample_ids(overlap.into_iter())
+                ));
+            }
+            let unav_outside: Vec<&String> = unav_set.difference(&cat_set).copied().collect();
+            if !unav_outside.is_empty() {
+                structural_errors.push(format!(
+                    "{name}: catalog에 없는 unavailable serial {}건 (예: {})",
+                    unav_outside.len(),
+                    sample_ids(unav_outside.into_iter())
+                ));
+            }
+            let body_outside: Vec<&String> = body_set.difference(&cat_set).copied().collect();
+            if !body_outside.is_empty() {
+                structural_errors.push(format!(
+                    "{name}: catalog에 없는 본문 serial {}건 (예: {})",
+                    body_outside.len(),
+                    sample_ids(body_outside.into_iter())
+                ));
+            }
+            // licbyl은 list-only라 본문 전건 보유를 요구하지 않는다. 그 밖은 catalog = 본문 ∪ unavailable.
+            if name != "licbyl" || !bf.is_empty() {
+                let covered: BTreeSet<&String> = body_set.union(&unav_set).copied().collect();
+                let missing: Vec<&String> = cat_set.difference(&covered).copied().collect();
+                if !missing.is_empty() {
+                    structural_errors.push(format!(
+                        "{name}: 본문도 unavailable도 없는 catalog serial {}건 (예: {})",
+                        missing.len(),
+                        sample_ids(missing.into_iter())
+                    ));
+                }
+            }
+            if let Some(man) = &manifest {
+                let man_set: BTreeSet<&String> = man.ids.keys().collect();
+                let man_outside: Vec<&String> = man_set.difference(&body_set).copied().collect();
+                if !man_outside.is_empty() {
+                    structural_errors.push(format!(
+                        "{name}: 본문 파일이 없는 manifest serial {}건 (예: {})",
+                        man_outside.len(),
+                        sample_ids(man_outside.into_iter())
+                    ));
+                }
+            }
+        }
+
+        let body_diff = catalog_n as i64 - bf.len() as i64 - unavailable_n as i64;
         let body_missing = if name == "licbyl" {
             J::Null
         } else {
             if body_diff != 0 {
                 structural_errors.push(format!(
-                    "{name}: catalog({catalog}) != body({}) + unavailable({unavailable})",
+                    "{name}: catalog({catalog_n}) != body({}) + unavailable({unavailable_n})",
                     bf.len()
                 ));
             }
@@ -1036,9 +1519,9 @@ fn run_snapshot_audit(
         cats.push((
             name.clone(),
             J::obj(vec![
-                ("catalog_records", J::Int(catalog as i64)),
-                ("manifest_records", J::Int(manifest as i64)),
-                ("unavailable_records", J::Int(unavailable as i64)),
+                ("catalog_records", J::Int(catalog_n as i64)),
+                ("manifest_records", J::Int(manifest_n as i64)),
+                ("unavailable_records", J::Int(unavailable_n as i64)),
                 ("body", body),
                 ("list", listing),
                 ("body_missing_records", body_missing),
@@ -1057,61 +1540,80 @@ fn run_snapshot_audit(
     let result = J::obj(vec![
         ("snapshot", J::Str(snap_str)),
         ("jobs", J::Int(max_workers as i64)),
-        ("semantic_scope", J::Arr(scope.iter().map(|s| J::Str(s.clone())).collect())),
+        (
+            "semantic_scope",
+            J::Arr(scope.iter().map(|s| J::Str(s.clone())).collect()),
+        ),
         ("category_count", J::Int(ncat as i64)),
         ("invalid_xml_files", J::Int(invalid_total)),
         ("categories", J::Obj(cats)),
     ]);
 
-    std::fs::create_dir_all(out).map_err(|e| (2, format!("{e}")))?;
-    let output = out.join("source_audit.json");
-    let tmp = out.join("source_audit.json.tmp");
     let mut text = result.pretty();
     text.push('\n');
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| (2, format!("{e}")))?;
-    std::fs::rename(&tmp, &output).map_err(|e| (2, format!("{e}")))?;
+    write_atomic(out, &text).map_err(|e| (2, e))?;
 
     let stdout = std::io::stdout();
     let mut so = stdout.lock();
+    let mut writable = true;
     if let J::Obj(cs) = &result.get("categories") {
         for (name, m) in cs {
+            if !writable {
+                break;
+            }
             let body = m.get("body");
             let listing = m.get("list");
-            writeln!(
-                so,
-                "[source-audit] {}: catalog={}, body XML={}/{}, list XML={}/{}, invalid={}",
-                name,
-                m.get_int("catalog_records"),
-                body.get_int("xml_valid"),
-                body.get_int("files"),
-                listing.get_int("xml_valid"),
-                listing.get_int("files"),
-                body.get_int("xml_invalid") + listing.get_int("xml_invalid")
-            )
-            .unwrap();
+            writable = write_line(
+                &mut so,
+                &format!(
+                    "[source-audit] {}: catalog={}, body XML={}/{}, list XML={}/{}, invalid={}",
+                    name,
+                    m.get_int("catalog_records"),
+                    body.get_int("xml_valid"),
+                    body.get_int("files"),
+                    listing.get_int("xml_valid"),
+                    listing.get_int("files"),
+                    body.get_int("xml_invalid") + listing.get_int("xml_invalid")
+                ),
+            );
             for coll in [body, listing] {
                 if let J::Arr(errs) = coll.get("error_examples") {
                     for e in errs {
-                        let (J::Str(f), J::Str(er)) = (e.get("file"), e.get("error")) else {
-                            unreachable!()
-                        };
-                        writeln!(so, "[source-audit] XML 오류 {name}/{f}: {er}").unwrap();
+                        if let (J::Str(f), J::Str(er)) = (e.get("file"), e.get("error")) {
+                            writable = write_line(
+                                &mut so,
+                                &format!("[source-audit] XML 오류 {name}/{f}: {er}"),
+                            ) && writable;
+                        }
                     }
                 }
+                let omitted = coll.get_int("error_examples_omitted");
+                if omitted > 0 {
+                    writable = write_line(
+                        &mut so,
+                        &format!("[source-audit] XML 오류 {name}: 외 {omitted}건 생략"),
+                    ) && writable;
+                }
             }
-            so.flush().unwrap();
+            let _ = so.flush();
         }
     }
     for se in &structural_errors {
-        writeln!(so, "[source-audit] 구조 오류: {se}").unwrap();
+        if !write_line(&mut so, &format!("[source-audit] 구조 오류: {se}")) {
+            writable = false;
+            break;
+        }
     }
-    writeln!(
-        so,
-        "[source-audit] 유형 {ncat}개, 유효하지 않은 XML {invalid_total}개, 구조 오류 {}건",
-        structural_errors.len()
-    )
-    .unwrap();
-    so.flush().unwrap();
+    if writable {
+        write_line(
+            &mut so,
+            &format!(
+                "[source-audit] 유형 {ncat}개, 유효하지 않은 XML {invalid_total}개, 구조 오류 {}건",
+                structural_errors.len()
+            ),
+        );
+    }
+    let _ = so.flush();
     drop(so);
     Ok(if invalid_total != 0 || !structural_errors.is_empty() {
         1
@@ -1121,39 +1623,109 @@ fn run_snapshot_audit(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(|s| s.as_str()) == Some("scan") {
-        std::process::exit(cmd_scan(&args[1..]));
+    // 비UTF-8 경로 인자에서 패닉하지 않도록 OsString으로 받는다.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().map(|s| s.as_bytes()) == Some(b"scan".as_slice()) {
+        let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+        std::process::exit(cmd_scan(&files));
     }
     let mut snap: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
-    let mut jobs: i64 = cpu_count() as i64;
+    let mut jobs: Option<i64> = None;
     let mut scope: Vec<String> = Vec::new();
-    let mut prefetch: usize = 512;
-    let mut it = args.into_iter();
+    let mut prefetch: Option<usize> = None;
+    let mut it = args.into_iter().peekable();
     while let Some(a) = it.next() {
-        let (k, inline) = match a.split_once('=') {
-            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
-            _ => (a.clone(), None),
+        let a_bytes = a.as_bytes().to_vec();
+        let (k, inline): (Vec<u8>, Option<std::ffi::OsString>) =
+            match a_bytes.iter().position(|&c| c == b'=') {
+                Some(pos) if a_bytes.starts_with(b"--") => (
+                    a_bytes[..pos].to_vec(),
+                    Some(std::ffi::OsString::from_vec(a_bytes[pos + 1..].to_vec())),
+                ),
+                _ => (a_bytes.clone(), None),
+            };
+        let k_str = String::from_utf8_lossy(&k).into_owned();
+        let val = |it: &mut std::iter::Peekable<std::vec::IntoIter<std::ffi::OsString>>| {
+            if let Some(v) = inline.clone() {
+                if v.is_empty() {
+                    die(&format!("{k_str} 값이 비어 있습니다"));
+                }
+                return v;
+            }
+            match it.peek() {
+                None => die(&format!("{k_str} 값이 없습니다")),
+                Some(next) if next.as_bytes().starts_with(b"--") => {
+                    die(&format!("{k_str} 값이 없습니다(다음 옵션 흡수 방지)"))
+                }
+                Some(_) => it.next().unwrap(),
+            }
         };
-        let mut val = || inline.clone().or_else(|| it.next()).unwrap_or_else(|| die(&format!("{k} 값이 없습니다")));
-        match k.as_str() {
-            "--snap" => snap = Some(PathBuf::from(val())),
-            "--out" => out = Some(PathBuf::from(val())),
-            "--jobs" => jobs = val().trim().parse().unwrap_or_else(|_| die("--jobs 는 정수")),
-            "--semantic-scope" => scope.push(val()),
-            "--python" | "--ksem" => { let _ = val(); }
-            "--prefetch" => prefetch = val().trim().parse().unwrap_or_else(|_| die("--prefetch 는 정수")),
-            _ => die(&format!("알 수 없는 인자: {a}")),
+        let val_str = |v: std::ffi::OsString| -> String {
+            v.into_string()
+                .unwrap_or_else(|_| die(&format!("{k_str} 값은 UTF-8이어야 합니다")))
+        };
+        match k.as_slice() {
+            b"--snap" => {
+                if snap.is_some() {
+                    die("--snap 중복");
+                }
+                snap = Some(PathBuf::from(val(&mut it)));
+            }
+            b"--out" => {
+                if out.is_some() {
+                    die("--out 중복");
+                }
+                out = Some(PathBuf::from(val(&mut it)));
+            }
+            b"--jobs" => {
+                if jobs.is_some() {
+                    die("--jobs 중복");
+                }
+                jobs = Some(
+                    val_str(val(&mut it))
+                        .trim()
+                        .parse()
+                        .unwrap_or_else(|_| die("--jobs 는 정수")),
+                );
+            }
+            b"--semantic-scope" => scope.push(val_str(val(&mut it))),
+            b"--python" | b"--ksem" => {
+                // 옛 호출자 호환용 사문 옵션: 조용히 버리지 않고 값 검증 + 경고를 남긴다.
+                let v = val(&mut it);
+                if k.as_slice() == b"--ksem" && !Path::new(&v).exists() {
+                    die("--ksem 경로가 없습니다");
+                }
+                eprintln!(
+                    "klaw-audit: 경고: {k_str}은(는) 더 이상 쓰이지 않는 옵션이라 무시합니다"
+                );
+            }
+            b"--prefetch" => {
+                if prefetch.is_some() {
+                    die("--prefetch 중복");
+                }
+                prefetch = Some(
+                    val_str(val(&mut it))
+                        .trim()
+                        .parse()
+                        .unwrap_or_else(|_| die("--prefetch 는 정수")),
+                );
+            }
+            _ => die(&format!("알 수 없는 인자: {}", a.to_string_lossy())),
         }
     }
     let snap = snap.unwrap_or_else(|| die("--snap 이 필요합니다"));
     let out = out.unwrap_or_else(|| die("--out 이 필요합니다"));
+    let jobs = jobs.unwrap_or(cpu_count() as i64);
+    let prefetch = prefetch.unwrap_or(512);
 
     let snapshot = match std::fs::canonicalize(&snap) {
         Ok(p) if p.is_dir() => p,
         _ => {
-            eprintln!("FileNotFoundError: 스냅샷 디렉터리가 없습니다: {}", snap.display());
+            eprintln!(
+                "FileNotFoundError: 스냅샷 디렉터리가 없습니다: {}",
+                snap.display()
+            );
             std::process::exit(1);
         }
     };
@@ -1162,7 +1734,9 @@ fn main() {
         std::process::exit(1);
     }
     let max_workers = (jobs as usize).min(cpu_count());
-    let _ = rayon::ThreadPoolBuilder::new().num_threads(max_workers).build_global();
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(max_workers)
+        .build_global();
     match run_snapshot_audit(&snapshot, &out, max_workers, &scope, prefetch) {
         Ok(code) => std::process::exit(code),
         Err((code, msg)) => {
@@ -1184,8 +1758,12 @@ mod tests {
 <!DOCTYPE 법령>
 <ns:법령 xmlns:ns="https://law.go.kr/ns">
   <ns:기본정보><ns:법령명>시험법</ns:법령명></ns:기본정보>
-</ns:법령>"#.as_bytes();
-        assert!(matches!(scan::scan_bytes(valid_pi_ns), scan::Verdict::Defer(_)));
+</ns:법령>"#
+            .as_bytes();
+        assert!(matches!(
+            scan::scan_bytes(valid_pi_ns),
+            scan::Verdict::Defer(_)
+        ));
         let r = audit_xml_bytes(valid_pi_ns);
         assert!(r.error.is_empty(), "유효 XML 이 실패 처리됨: {:?}", r);
         assert_eq!(r.root, "{https://law.go.kr/ns}법령");
@@ -1198,7 +1776,10 @@ mod tests {
         let with_pi = "<?mso-application progid=\"Word.Document\"?><법령><조문>제1조<!--주석--> 본문</조문></법령>".as_bytes();
         let fb = audit_xml_bytes(with_pi);
         assert!(fast.error.is_empty() && fb.error.is_empty());
-        assert_eq!((fast.root, fast.elements, fast.chars), (fb.root, fb.elements, fb.chars));
+        assert_eq!(
+            (fast.root, fast.elements, fast.chars),
+            (fb.root, fb.elements, fb.chars)
+        );
 
         // 3) 실제 손상된 XML(닫는 태그 불일치·비허용 C0 제어문자)은 xml-invalid 를 반환해야 한다.
         let broken_tag = "<?pi x?><법령><조문>본문</법령>".as_bytes();
@@ -1216,7 +1797,10 @@ mod tests {
         }
         let r_u16 = audit_xml_bytes(&utf16_le);
         assert!(r_u16.error.is_empty(), "{r_u16:?}");
-        assert_eq!((r_u16.root.as_str(), r_u16.elements, r_u16.chars), ("법령", 2, 5));
+        assert_eq!(
+            (r_u16.root.as_str(), r_u16.elements, r_u16.chars),
+            ("법령", 2, 5)
+        );
     }
 
     #[test]
@@ -1231,9 +1815,21 @@ mod tests {
         utf8_bom_u16_decl.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>");
         assert!(!audit_xml_bytes(&utf8_bom_u16_decl).error.is_empty());
 
-        assert!(!audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>").error.is_empty());
-        assert!(!audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"euc-kr\"?><a/>").error.is_empty());
-        assert!(!audit_xml_bytes("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><법령/>".as_bytes()).error.is_empty());
+        assert!(
+            !audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>")
+                .error
+                .is_empty()
+        );
+        assert!(
+            !audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"euc-kr\"?><a/>")
+                .error
+                .is_empty()
+        );
+        assert!(!audit_xml_bytes(
+            "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><법령/>".as_bytes()
+        )
+        .error
+        .is_empty());
 
         let mut double_bom = vec![0xEFu8, 0xBBu8, 0xBFu8, 0xEFu8, 0xBBu8, 0xBFu8];
         double_bom.extend_from_slice(b"<a/>");
@@ -1252,7 +1848,10 @@ mod tests {
             "<a \u{FEFF}b=\"1\"/>",
         ] {
             let res = audit_xml_bytes(bad.as_bytes());
-            assert!(!res.error.is_empty(), "유효하지 않은 XML 이 통과함: {bad} -> {res:?}");
+            assert!(
+                !res.error.is_empty(),
+                "유효하지 않은 XML 이 통과함: {bad} -> {res:?}"
+            );
         }
     }
 
@@ -1267,8 +1866,8 @@ mod tests {
         let out_dir = base.join("out");
 
         assert_ne!(cmd_scan(&[]), 0);
-        assert_ne!(cmd_scan(&[base.join("missing.xml").to_string_lossy().into_owned()]), 0);
-        assert_ne!(cmd_scan(&[base.to_string_lossy().into_owned()]), 0);
+        assert_ne!(cmd_scan(&[base.join("missing.xml")]), 0);
+        assert_ne!(cmd_scan(std::slice::from_ref(&base)), 0);
 
         let empty_snap = base.join("empty_snap");
         std::fs::create_dir_all(&empty_snap).unwrap();
@@ -1279,16 +1878,32 @@ mod tests {
         std::fs::write(man_only.join("law/manifest.jsonl"), "{\"id\":\"1\"}\n").unwrap();
         assert_eq!(run_snapshot_audit(&man_only, &out_dir, 1, &[], 64), Ok(1));
 
-        assert!(matches!(run_snapshot_audit(&man_only.join("law"), &out_dir, 1, &[], 64), Err((1, _))));
+        assert!(matches!(
+            run_snapshot_audit(&man_only.join("law"), &out_dir, 1, &[], 64),
+            Err((1, _))
+        ));
 
         let snap = base.join("valid_snap");
         std::fs::create_dir_all(snap.join("law/body")).unwrap();
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
         std::fs::write(snap.join("law/catalog.jsonl"), "{\"id\":\"1\"}\n").unwrap();
-        std::fs::write(snap.join("law/body/1.xml"), "<법령><조문>본문</조문></법령>").unwrap();
+        std::fs::write(
+            snap.join("law/body/1.xml"),
+            "<법령><조문>본문</조문></법령>",
+        )
+        .unwrap();
         assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(0));
 
-        symlink(snap.join("law/body/nonexistent.xml"), snap.join("law/body/gone.xml")).unwrap();
-        std::fs::write(snap.join("law/catalog.jsonl"), "{\"id\":\"1\"}\n{\"id\":\"2\"}\n").unwrap();
+        symlink(
+            snap.join("law/body/nonexistent.xml"),
+            snap.join("law/body/gone.xml"),
+        )
+        .unwrap();
+        std::fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"id\":\"1\"}\n{\"id\":\"2\"}\n",
+        )
+        .unwrap();
         assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
         std::fs::remove_file(snap.join("law/body/gone.xml")).unwrap();
 
@@ -1310,13 +1925,16 @@ mod tests {
             "<LawSearch><totalCnt>1</totalCnt></LawSearch>",
         )
         .unwrap();
-        assert_eq!(run_snapshot_audit(&list_empty_cat, &out_dir, 1, &[], 64), Ok(1));
+        assert_eq!(
+            run_snapshot_audit(&list_empty_cat, &out_dir, 1, &[], 64),
+            Ok(1)
+        );
 
-        // 깊은 중첩 JSON 객체는 스택 오버플로 없이 깊이 상한(128)에서 거부되어야 함
-        let ok_128 = format!("{}\"v\"{}", "{\"a\":".repeat(128), "}".repeat(128));
-        assert!(json::is_valid_json_object_line(&ok_128));
-        let too_deep = format!("{}\"v\"{}", "{\"a\":".repeat(129), "}".repeat(129));
-        assert!(!json::is_valid_json_object_line(&too_deep));
+        // 깊은 중첩 JSON 객체도 스택 오버플로 없이 유효로 읽혀야 함 (#748)
+        let deep = format!("{}\"v\"{}", "{\"a\":".repeat(1000), "}".repeat(1000));
+        assert!(json::is_valid_json_object_line(&deep));
+        assert!(!json::is_valid_json_object_line("{\"a\":1,\"a\":2}"));
+        assert!(!json::is_valid_json_object_line("{\"a\":\"\\ud800\"}"));
 
         // body 가 일반 파일인 경우 거부
         let file_body = base.join("file_body_snap");
@@ -1329,9 +1947,196 @@ mod tests {
         std::fs::create_dir_all(&non_utf8_snap).unwrap();
         let bad_cat = non_utf8_snap.join(OsStr::from_bytes(b"cat_\x80"));
         if std::fs::create_dir_all(&bad_cat).is_ok() {
-            assert!(matches!(run_snapshot_audit(&non_utf8_snap, &out_dir, 1, &[], 64), Err((2, _))));
+            assert!(matches!(
+                run_snapshot_audit(&non_utf8_snap, &out_dir, 1, &[], 64),
+                Err((2, _))
+            ));
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_748_boundaries() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+
+        // XML 1.1·인코딩 별칭·BOM 없는 UTF-16(PI 있어 폴백 경로)·깊은 중첩·부분 집계
+        assert!(audit_xml_bytes(b"<?xml version=\"1.1\"?><a/>")
+            .error
+            .is_empty());
+        assert!(
+            audit_xml_bytes(b"<?xml version=\"1.0\" encoding=\"utf8\"?><a/>")
+                .error
+                .is_empty()
+        );
+        let mut u16_no_bom = Vec::new();
+        for u in "<?pi x?><법령><조문>본문</조문></법령>".encode_utf16() {
+            u16_no_bom.extend_from_slice(&u.to_le_bytes());
+        }
+        let r = audit_xml_bytes(&u16_no_bom);
+        assert!(r.error.is_empty(), "{r:?}");
+        let deep = format!("{}x{}", "<a>".repeat(3000), "</a>".repeat(3000));
+        let r = audit_xml_bytes(format!("<?pi x?>{deep}").as_bytes());
+        assert!(r.error.is_empty() && r.elements == 3000, "{r:?}");
+        let r = audit_xml_bytes(b"<a><b>x</b>tail<c>y</a>");
+        assert!(
+            !r.error.is_empty() && r.elements >= 1 && r.chars >= 6,
+            "{r:?}"
+        );
+
+        let base = std::env::temp_dir().join(format!("klaw_audit_748_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let out_dir = base.join("out");
+        let mk = |snap: &Path, cat: &str, catalog: &str, bodies: &[&str]| {
+            std::fs::create_dir_all(snap.join(cat).join("body")).unwrap();
+            std::fs::create_dir_all(snap.join(cat).join("list")).unwrap();
+            std::fs::write(snap.join(cat).join("catalog.jsonl"), catalog).unwrap();
+            for b in bodies {
+                std::fs::write(snap.join(cat).join("body").join(b), "<법령/>").unwrap();
+            }
+        };
+
+        // 개수만 맞고 serial이 다르면 구조 오류
+        let snap = base.join("id_mismatch");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["2.xml"]);
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        // 중복 serial·빈 객체
+        let snap = base.join("dup");
+        mk(
+            &snap,
+            "law",
+            "{\"serial\":\"1\"}\n{\"serial\":\"1\"}\n",
+            &["1.xml"],
+        );
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        let snap = base.join("empty_rec");
+        mk(&snap, "law", "{}\n", &["1.xml"]);
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        // unavailable이 본문과 겹침 / catalog 밖
+        let snap = base.join("unav_overlap");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        std::fs::write(snap.join("law/unavailable.jsonl"), "{\"serial\":\"1\"}\n").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        // manifest serial에 본문 없음
+        let snap = base.join("man_outside");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        std::fs::write(snap.join("law/manifest.jsonl"), "{\"serial\":\"9\"}\n").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        // licbyl: 본문 폴더 없어도 되고, unavailable은 catalog 안이어야 함
+        let snap = base.join("licbyl_ok");
+        std::fs::create_dir_all(snap.join("licbyl/list")).unwrap();
+        std::fs::write(snap.join("licbyl/catalog.jsonl"), "{\"serial\":\"1\"}\n").unwrap();
+        std::fs::write(snap.join("licbyl/list/page.xml"), "<LawSearch/>").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(0));
+        std::fs::write(
+            snap.join("licbyl/unavailable.jsonl"),
+            "{\"serial\":\"9\"}\n",
+        )
+        .unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+
+        // body라는 이름의 카테고리 허용, 숨김·루트 파일은 구조 오류
+        let snap = base.join("cat_named_body");
+        mk(&snap, "body", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(0));
+        std::fs::write(snap.join("stray.txt"), "x").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        std::fs::remove_file(snap.join("stray.txt")).unwrap();
+        std::fs::create_dir_all(snap.join(".hidden")).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+
+        // 같은 디렉터리를 가리키는 카테고리 링크는 이중 계수하지 않고, 이름순과 무관하게 실제 디렉터리를 유지함
+        let snap = base.join("dup_cat");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        symlink(snap.join("law"), snap.join("a_law_alias")).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        let dup_text = std::fs::read_to_string(out_dir.join("source_audit.json")).unwrap();
+        assert!(dup_text.contains("\"law\":"), "{dup_text}");
+        assert!(!dup_text.contains("\"a_law_alias\":"), "{dup_text}");
+
+        // FIFO인 .xml은 멈추지 않고 구조 오류
+        let snap = base.join("fifo");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        let fifo = snap.join("law/body/2.xml");
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o644) }, 0);
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 512), Ok(1));
+
+        // 비UTF-8 하위 디렉터리 안 XML도 수집
+        let snap = base.join("nonutf8_sub");
+        mk(
+            &snap,
+            "law",
+            "{\"serial\":\"1\"}\n{\"serial\":\"2\"}\n",
+            &["1.xml"],
+        );
+        let sub = snap.join("law/body").join(OsStr::from_bytes(b"sub_\x80"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("2.xml"), "<법령/>").unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(0));
+
+        // 의미 범위 검증
+        let snap = base.join("scope");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        assert_eq!(
+            run_snapshot_audit(&snap, &out_dir, 1, &["law".to_string()], 64),
+            Ok(0)
+        );
+        assert_eq!(
+            run_snapshot_audit(&snap, &out_dir, 1, &["ordin".to_string()], 64),
+            Ok(1)
+        );
+        assert_eq!(
+            run_snapshot_audit(&snap, &out_dir, 1, &["law".into(), "law".into()], 64),
+            Ok(1)
+        );
+
+        // 출력 디렉터리가 스냅샷 안에 있어도 두 번 실행 결과가 같음
+        let snap = base.join("out_inside");
+        mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
+        let inside = snap.join("audit-out");
+        assert_eq!(run_snapshot_audit(&snap, &inside, 1, &[], 64), Ok(0));
+        assert_eq!(run_snapshot_audit(&snap, &inside, 1, &[], 64), Ok(0));
+
+        std::fs::remove_dir_all(&inside).unwrap();
+        // 미리 심은 임시 파일 링크 대상을 절삭하지 않음
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let _ = std::fs::remove_file(out_dir.join("source_audit.json.tmp"));
+        symlink(&victim, out_dir.join("source_audit.json.tmp")).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(0));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+
+        // 오류 예시 생략 건수와 상대 경로
+        let snap = base.join("many_errors");
+        std::fs::create_dir_all(snap.join("law/body/sub")).unwrap();
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
+        let mut catalog = String::new();
+        for i in 0..25 {
+            catalog.push_str(&format!("{{\"serial\":\"{i}\"}}\n"));
+            std::fs::write(snap.join(format!("law/body/sub/{i}.xml")), "<법령>").unwrap();
+        }
+        std::fs::write(snap.join("law/catalog.jsonl"), catalog).unwrap();
+        assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        let text = std::fs::read_to_string(out_dir.join("source_audit.json")).unwrap();
+        assert!(text.contains("\"error_examples_omitted\": 5"), "{text}");
+        assert!(text.contains("body/sub/"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn record_id_handles_multibyte_strings_and_surrogate_bounds() {
+        let long_title = "법령본문".repeat(4000);
+        let line = format!(r#"{{"title":"{long_title}","serial":"한글-\ud83d\ude00-01"}}"#);
+        assert_eq!(record_id(&line).as_deref(), Some("한글-😀-01"));
+
+        let bad_low = r#"{"serial":"\ud800\u0041"}"#;
+        assert_eq!(record_id(bad_low), None);
+        let lone_low = r#"{"serial":"\udc00"}"#;
+        assert_eq!(record_id(lone_low), None);
     }
 }

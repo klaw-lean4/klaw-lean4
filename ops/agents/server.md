@@ -15,12 +15,13 @@
 1. 시작 전에 남은 메모리와 다른 무거운 작업을 봅니다.
    ```bash
    free -m
-   pgrep -af 'check.sh|lake|klawc|kbuild|postgres|elasticsearch'
+   pgrep -af 'check.sh|lake|cargo|klaw-build|klaw-sem|ksem-front|klaw-tools|postgres|elasticsearch'
    ```
-2. 메모리 상한을 걸고 돌립니다.
+2. 공용 빌드 줄 `klaw-queue`로 돌립니다(TEAM.md "빌드"와 같은 규칙). 메모리 상한은 `--mem`으로 줍니다.
    ```bash
-   systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -- bash scripts/check.sh
+   klaw-queue --name "check.sh" --mem 12G -- scripts/check.sh
    ```
+   빌드 줄을 쓸 수 없는 경우에만 `systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -- bash scripts/check.sh`처럼 직접 상한을 걸고, 그 사유를 남깁니다.
    전체 코퍼스 빌드는 `--jobs`를 줄여 상한 안에 들게 합니다.
 3. 전체 코퍼스 빌드와 DB·검색엔진 측정을 동시에 돌리지 않습니다. Elasticsearch는 PostgreSQL 측정이 끝난 뒤에 띄웁니다(#147).
 4. 측정용으로 띄운 컨테이너와 데이터는 끝나면 지우고, 다시 돌릴 스크립트만 남깁니다.
@@ -28,7 +29,7 @@
 ## 언제 서버에서 직접 빌드하나
 
 - `main`이 바뀌면 서버가 자동으로 다시 빌드합니다. 검증할 때는 이 결과를 캐시로 씁니다.
-- 파싱(`ksem/ksem.py`, `ksem/klawc.py` 등)이나 Lean(`lean/`)을 건드린 PR은 서버에서 전체 빌드와 `scripts/check.sh`를 직접 돌리고, 명령, 마지막 줄, 공리 감사 수를 PR에 붙입니다.
+- 파싱(`rust/` 크레이트)이나 Lean(`lean/`)을 건드린 PR은 서버에서 전체 빌드와 `scripts/check.sh`를 직접 돌리고, 명령, 마지막 줄, 공리 감사 수를 PR에 붙입니다.
 - 원문 스냅샷으로 숫자를 낼 때는 어느 스냅샷 날짜인지 함께 적습니다. law.go.kr에 직접 요청하지 않습니다. 원문 수집은 사람이 맡습니다.
 
 ## 오래 걸리는 일

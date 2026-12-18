@@ -162,7 +162,7 @@ pub fn import_snapshot_to_cache(
     let lstrm_rlt_jo_files = collect_settled_xmls(&snap_dir.join("lstrmRltJo/body"), limit);
 
     let mut legal_terms: BTreeSet<LegalTerm> = par_parse_files(&lstrm_ai_files, jobs, |_, xml| {
-        parse_lstrm_ai(xml).map(|(v, _)| v).unwrap_or_default()
+        parse_lstrm_ai(xml).map(|o| o.items).unwrap_or_default()
     });
     let dict_terms: BTreeSet<LegalTerm> = par_parse_files(&lstrm_body_files, jobs, |_, xml| {
         parse_lstrm_dict_body(xml).into_iter().collect()
@@ -176,22 +176,22 @@ pub fn import_snapshot_to_cache(
     }
 
     let daily_terms: BTreeSet<DailyTerm> = par_parse_files(&dlytrm_files, jobs, |_, xml| {
-        parse_dlytrm(xml).map(|(v, _)| v).unwrap_or_default()
+        parse_dlytrm(xml).map(|o| o.items).unwrap_or_default()
     });
 
     let lstrm_relations: BTreeSet<TermRelation> =
         par_parse_files(&lstrm_rlt_files, jobs, |_, xml| {
-            parse_term_relations(xml, "lstrmRlt", "").unwrap_or_default()
+            parse_term_relations(xml, "lstrmRlt", "").map(|o| o.items).unwrap_or_default()
         });
 
     let dlytrm_relations: BTreeSet<TermRelation> =
         par_parse_files(&dlytrm_rlt_files, jobs, |_, xml| {
-            parse_term_relations(xml, "dlytrmRlt", "").unwrap_or_default()
+            parse_term_relations(xml, "dlytrmRlt", "").map(|o| o.items).unwrap_or_default()
         });
 
     let article_relations: BTreeSet<ArticleRelation> =
         par_parse_files(&lstrm_rlt_jo_files, jobs, |_, xml| {
-            let mut rels = parse_article_relations(xml, "lstrmRltJo", "").unwrap_or_default();
+            let mut rels = parse_article_relations(xml, "lstrmRltJo", "").map(|o| o.items).unwrap_or_default();
             for ar in &mut rels {
                 if ar.content.chars().count() > 240 {
                     ar.content = ar.content.chars().take(240).collect();
@@ -272,10 +272,10 @@ mod tests {
         assert_eq!(rep.article_relations, 1);
 
         let st = KbStore::open(&cache).unwrap();
-        let rels = st.read_lstrm_rlt();
+        let rels = st.read_lstrm_rlt().unwrap();
         assert_eq!(rels[0].legal_term, "침습적시술");
         assert_eq!(rels[0].daily_term, "약물투여");
-        let arels = st.read_article_rlt();
+        let arels = st.read_article_rlt().unwrap();
         assert_eq!(arels[0].term, "출자타당성");
         assert_eq!(arels[0].law_name, "지방공기업법 시행령");
         assert_eq!(arels[0].article_no, "0047-02");

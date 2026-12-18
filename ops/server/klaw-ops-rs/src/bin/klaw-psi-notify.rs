@@ -1,42 +1,213 @@
 //! klaw-psi-guard가 수준이 바뀔 때 stdin JSON을 받아 Discord에 알린다 (#150).
 //! Python `ops/server/bin/klaw-psi-notify`의 Rust 포팅.
+//!
+//! 알 수 없는 수준·빈 입력·깨진 JSON을 "정상 복귀"나 침묵으로 흘리지 않고,
+//! 넘어온 값을 한 줄로 정리해 넣는다 (#733).
 
-use klaw_ops::{home_dir, notify_discord, parse_json, read_env_file, JVal, GREEN, RED, YELLOW};
+use klaw_ops::{home_dir, notify_discord, one_line, parse_json, read_env_file, JVal, GREEN, RED, YELLOW};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::process;
 
-fn main() {
-    let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
-        return;
+/// 한 번에 보이는 조치 수와 한 조치의 길이 상한 (embed 설명 상한을 넘기지 않게).
+const MAX_ACTIONS: usize = 5;
+const ACTION_CHARS: usize = 120;
+const LEVEL_CHARS: usize = 40;
+const PREV_CHARS: usize = 40;
+const SNIPPET_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Ok,
+    Warn,
+    Crit,
+}
+
+impl Level {
+    fn key(self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Warn => "warn",
+            Level::Crit => "crit",
+        }
     }
-    let Some(v) = parse_json(&input) else {
-        return;
-    };
+
+    fn label(self) -> (&'static str, u32) {
+        match self {
+            Level::Crit => ("🔴 메모리 압력 위험 (PSI crit)", RED),
+            Level::Warn => ("🟡 메모리 압력 주의 (PSI warn)", YELLOW),
+            Level::Ok => ("🟢 메모리 압력 정상 복귀 (PSI ok)", GREEN),
+        }
+    }
+}
+
+/// `level` 문자열을 읽는다. 표기 차이(`critical`, `warning`)는 같은 수준으로 보고,
+/// 모르는 값은 `None` 으로 돌려 정상 복귀로 해석하지 않는다 (#733).
+fn normalize_level(raw: &str) -> Option<Level> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ok" => Some(Level::Ok),
+        "warn" | "warning" => Some(Level::Warn),
+        "crit" | "critical" => Some(Level::Crit),
+        _ => None,
+    }
+}
+
+fn load_config() -> BTreeMap<String, String> {
     let mut cfg = read_env_file(&home_dir().join(".config/klaw/health.env"));
     cfg.extend(read_env_file(&home_dir().join(".config/klaw/psi-guard.env")));
+    cfg
+}
 
-    let level = v.get("level").and_then(JVal::as_str).unwrap_or("ok");
-    let prev = v.get("prev").and_then(JVal::as_str).unwrap_or("ok");
-    let some = v.get("some_avg10").and_then(JVal::as_f64).unwrap_or(0.0);
-    let full = v.get("full_avg10").and_then(JVal::as_f64).unwrap_or(0.0);
-    let avail = v.get("avail_mb").and_then(JVal::as_i64).unwrap_or(0);
-    let actions: Vec<String> = v
-        .get("actions")
-        .and_then(JVal::as_arr)
-        .map(|a| a.iter().filter_map(JVal::as_str).map(String::from).collect())
-        .unwrap_or_default();
+fn emit(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[String]) {
+    println!("{title}\n{}", lines.join("\n"));
+    let _ = notify_discord(cfg, title, color, lines);
+}
 
-    let (title, color) = match level {
-        "crit" => ("🔴 메모리 압력 위험 (PSI crit)", RED),
-        "warn" => ("🟡 메모리 압력 주의 (PSI warn)", YELLOW),
-        _ => ("🟢 메모리 압력 정상 복귀 (PSI ok)", GREEN),
+/// 값이 문자열이면 그대로, 아니면 JSON 표기로 보여 준다.
+fn raw_text(v: Option<&JVal>) -> String {
+    match v {
+        Some(JVal::Str(s)) => s.clone(),
+        Some(other) => other.to_json(),
+        None => String::new(),
+    }
+}
+
+/// 퍼센트 값. 범위(0~100)를 벗어나거나 숫자가 아니면 그대로 쓰지 않고 밝힌다 (#733).
+fn pct_text(v: Option<&JVal>) -> String {
+    match v.and_then(JVal::as_f64) {
+        Some(n) if n.is_finite() && (0.0..=100.0).contains(&n) => format!("{n:.1}%"),
+        Some(n) if n.is_finite() => format!("범위 밖({n:.1})"),
+        Some(_) => "범위 밖(NaN)".to_string(),
+        None => "없음".to_string(),
+    }
+}
+
+fn mb_text(v: Option<&JVal>) -> String {
+    match v.and_then(JVal::as_i64) {
+        Some(n) if n >= 0 => format!("{n} MB"),
+        Some(n) => format!("범위 밖({n})"),
+        None => "없음".to_string(),
+    }
+}
+
+fn metrics_line(v: &JVal) -> String {
+    format!(
+        "PSI(10s) some {} / full {} · 가용 {}",
+        pct_text(v.get("some_avg10")),
+        pct_text(v.get("full_avg10")),
+        mb_text(v.get("avail_mb"))
+    )
+}
+
+fn action_lines(v: &JVal) -> Vec<String> {
+    let Some(arr) = v.get("actions").and_then(JVal::as_arr) else {
+        return Vec::new();
+    };
+    let actions: Vec<String> = arr
+        .iter()
+        .map(|a| one_line(&raw_text(Some(a)), ACTION_CHARS))
+        .filter(|a| !a.is_empty())
+        .collect();
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    let shown = actions.len().min(MAX_ACTIONS);
+    let mut line = format!("조치: {}", actions[..shown].join(", "));
+    if actions.len() > shown {
+        line.push_str(&format!(" 외 {}건", actions.len() - shown));
+    }
+    vec![line]
+}
+
+fn payload_failure(cfg: &BTreeMap<String, String>, title: &str, line: String) -> ! {
+    eprintln!("klaw-psi-notify: {line}");
+    emit(cfg, title, YELLOW, &[line]);
+    process::exit(2);
+}
+
+fn main() {
+    let cfg = load_config();
+    let mut input = String::new();
+    let read = io::stdin().read_to_string(&mut input);
+    if read.is_err() || input.trim().is_empty() {
+        payload_failure(
+            &cfg,
+            "⚠️ PSI 알림 페이로드 없음",
+            "klaw-psi-notify: 표준 입력이 비어 있어 수준 전이를 알릴 수 없습니다.".to_string(),
+        );
+    }
+    let snippet = one_line(&input, SNIPPET_CHARS);
+    let Some(v) = parse_json(&input) else {
+        payload_failure(
+            &cfg,
+            "⚠️ PSI 알림 페이로드 해석 실패",
+            format!("klaw-psi-notify: 표준 입력이 JSON 이 아닙니다: {snippet}"),
+        );
+    };
+    if v.as_obj().is_none() {
+        payload_failure(
+            &cfg,
+            "⚠️ PSI 알림 페이로드 형식 오류",
+            format!("klaw-psi-notify: 페이로드가 JSON 객체가 아닙니다: {snippet}"),
+        );
+    }
+
+    let raw_level = raw_text(v.get("level"));
+    let Some(level) = normalize_level(&raw_level) else {
+        let shown = if raw_level.trim().is_empty() {
+            "없음".to_string()
+        } else {
+            one_line(&raw_level, LEVEL_CHARS)
+        };
+        let title = format!("❔ 메모리 압력 알 수 없는 수준: {shown}");
+        let mut lines = vec![
+            format!("klaw-psi-notify: level 값을 해석하지 못했습니다: {shown}"),
+            metrics_line(&v),
+        ];
+        lines.extend(action_lines(&v));
+        eprintln!("klaw-psi-notify: 알 수 없는 level: {shown}");
+        emit(&cfg, &title, YELLOW, &lines);
+        process::exit(2);
+    };
+
+    let (title, color) = level.label();
+    let prev = match v.get("prev").and_then(JVal::as_str) {
+        Some(p) => match normalize_level(p) {
+            Some(l) => l.key().to_string(),
+            None => format!("{}?", one_line(p, PREV_CHARS)),
+        },
+        None => "?".to_string(),
     };
     let mut lines = vec![format!(
-        "단계: `{prev}` → `{level}` · PSI(10s) some `{some:.1}%` / full `{full:.1}%` · 가용 `{avail} MB`"
+        "단계: `{prev}` → `{}` · {}",
+        level.key(),
+        metrics_line(&v)
     )];
-    if !actions.is_empty() {
-        lines.push(format!("조치: {}", actions.join(", ")));
+    lines.extend(action_lines(&v));
+    emit(&cfg, &title, color, &lines);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_level_aliases_and_unknown_733() {
+        assert_eq!(normalize_level("crit"), Some(Level::Crit));
+        assert_eq!(normalize_level(" CRITICAL "), Some(Level::Crit));
+        assert_eq!(normalize_level("warning"), Some(Level::Warn));
+        assert_eq!(normalize_level("ok"), Some(Level::Ok));
+        assert_eq!(normalize_level("broken"), None);
+        assert_eq!(normalize_level(""), None);
     }
-    println!("{title}\n{}", lines.join("\n"));
-    notify_discord(&cfg, title, color, &lines);
+
+    #[test]
+    fn test_number_text_rejects_out_of_range_733() {
+        assert_eq!(pct_text(Some(&JVal::Num(12.34))), "12.3%");
+        assert_eq!(pct_text(Some(&JVal::Num(-1.0))), "범위 밖(-1.0)");
+        assert_eq!(pct_text(Some(&JVal::Num(101.0))), "범위 밖(101.0)");
+        assert_eq!(pct_text(Some(&JVal::Str("x".into()))), "없음");
+        assert_eq!(mb_text(Some(&JVal::Num(512.0))), "512 MB");
+        assert_eq!(mb_text(Some(&JVal::Num(-1.0))), "범위 밖(-1)");
+    }
 }

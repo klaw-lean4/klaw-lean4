@@ -47,7 +47,8 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 입력(모두 한 줄에 dict 하나, 파이썬 `json.dumps(..., ensure_ascii=False)` 로 쓴 것):
 
 - `--laws`: 1단계가 만든 법령 dict(`b.laws`, 문맥 전용 뼈대 포함, 차례 그대로). `klaw-xml parse` 출력
-  (`{"file","law","err"}`, `law` 가 null 인 줄은 건너뜀)도 받습니다(첫 줄로 알아보고, `--laws-wrapped`/`--laws-plain` 으로 고정).
+  (`{"file","law","err"}`)도 받습니다. 꼴은 **줄마다** 가립니다(`id` 가 있으면 plain, `law`·`err` 가 있으면 wrapped).
+  한 줄에서 가릴 수 없으면(둘 다 있거나 둘 다 없음) `--laws-wrapped`/`--laws-plain` 으로 고정해야 하고, 그렇지 않으면 오류입니다.
 - `--refs`, `--deleg`: `resolve(laws)` 가 돌려준 `refs`, `deleg` 차례 그대로.
 - `--junyong-idx`: 준용 목록의 각 항목이 `refs` 의 몇 번째 dict 인지 한 줄에 정수 하나(`{id(r): i}` 로 만든다).
   같은 객체가 아닌 준용 dict 를 따로 줄 때는 `--junyong JUNYONG.jsonl`(이때는 `alts` 로 바뀐 `dst` 가 그래프에 들어가지 않는다).
@@ -59,8 +60,27 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 - `--faults-out`: `stage_check` 가 쓰는 `faults.jsonl` 과 같은 줄들(검사 결함 뒤에 헌재결정례 결함).
 - `--refs-out`: `check` 가 고친 뒤의 `refs`(뒤 단계 `emit` 등이 `status` 를 본다).
 - `--ok-out`: `ok` 목록(= `status == "ok"` 인 refs, 차례 그대로).
-- `--stats-out`: `{"laws","refs","refs_external","refs_ok","junyong","check_faults","detc_seen","detc_faults"}`.
-  `detc_seen` 이 `detc_check` 의 두 번째 반환값입니다.
+- `--stats-out`: `{"laws","refs","refs_external","refs_ok","junyong","check_faults","detc_seen","detc_faults",
+  "detc_unreadable","detc_skipped","junyong_idx_dups","detc_dup_dirs","laws_duplicate_ids"}`.
+  `detc_seen` 이 `detc_check` 의 두 번째 반환값이고, `detc_unreadable`(읽지 못한 파일)·`detc_skipped`(숨김·대문자 확장자 등)은
+  침묵으로 사라지지 않도록 따로 셉니다 (#766).
+
+### 경계 규칙 (#766)
+
+- **출력이 입력을 건드리지 않는다.** `--faults-out`·`--refs-out`·`--ok-out`·`--stats-out` 이 입력(`--laws`·`--refs`·`--deleg`·
+  `--annex`·`--junyong-idx`·`--junyong`·`--detc` 디렉터리 안)과 같은 파일이거나 출력끼리 같으면 실행하지 않고 종료 코드 2 로 멈춥니다.
+- **실패하면 이전 산출물이 남는다.** 산출물은 같은 디렉터리의 임시 파일에 쓰고, 전부를 만든 뒤 한 번에 rename 합니다. 확정 중
+  실패하면 옛 산출물 백업을 되돌리므로 이전 실행의 결함 파일·통계가 새 산출물과 섞이지 않습니다(강제 종료 시 백업이 남을 수 있음).
+- **빈 입력은 성공이 아니다.** 법령이 0건이면 오류로 멈춥니다. 없는 `--detc` 디렉터리, 읽지 못한 결정례 파일은 오류 또는
+  `detc_unreadable`·`detc_skipped` 로 드러내고, 같은 `--detc` 디렉터리나 부모·자식 디렉터리를 함께 주면 한 번만 봅니다.
+  `.xml` 이름의 FIFO 등 일반 파일이 아닌 항목은 읽지 않고 건너뜁니다. `--detc` 의 빈 항목과 `--detc` 없는 `--snapshot`,
+  빈 `--snapshot`, 달력 날짜가 아닌 `--snapshot`/`--date` 는 거부합니다. 모든 입력 줄에서 같은 객체의 중복 키를 거부합니다.
+- **인자**: 같은 옵션을 두 번 주거나 `--laws-wrapped` 와 `--laws-plain` 을 함께 주면 거부하고, 옵션 값이 `--` 로 시작하면 값이
+  없는 것으로 봅니다(다음 옵션을 먹지 않음). `--jobs` 는 1 이상 1024 이하만 받고, 비UTF-8 인자는 패닉이 아니라 오류(종료 코드 2)입니다.
+- **타입**: 참거짓 칸(`context`·`deleted`·`annex_unsure`·`old_version`·`same_law`·`bare`·`explicit`·`proviso`)은 참거짓만,
+  번호 칸(`src_art`·`dst_art`·`art`·`para`·`item` 등)은 0 이상 정수만 받습니다(외부 인용 `dst: null` 포함). `src` 및 별표·위임의 `to` 는 문자열,
+  법령 `articles` 는 필수입니다. `addendum_date` 목록이나 큰 음수 번호처럼 옮기지 못하는 값은 패닉(101) 대신 명시 오류(2)입니다.
+  건너뛰는 행(대통령령 위임이 아닌 위임 행, 하위법령으로 위임된 별표 행)은 `to` 말고 다른 칸을 요구하지 않습니다.
 
 메모리: 법령은 한 줄씩 읽어 검사에 쓰는 뼈대(조·항·호·목 번호, 삭제 표시, 시행일, 별표 번호, 부칙에서 뽑은 조 번호)만
 남기고 본문은 버립니다. 인용·위임·별표 인용은 8192줄씩 읽어 rayon 으로 처리하고 바로 씁니다. 끝까지 들고 있는 것은
@@ -122,7 +142,8 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
 - **detc_check**: lxml `root.iter()` 의 요소마다 `.text`(첫 자식 노드 앞의 글, 주석이 첫 자식이면 없음)를
   `strip()` 해서 태그별로 `"\n"` 과 함께 잇습니다. 이름공간이 있는 태그는 `{ns}이름` 이라 어떤 필드와도 같지 않습니다.
   파일 목록은 `sorted(glob(d/**/*.xml, recursive=True))`: 점으로 시작하는 파일·폴더는 건너뛰고 경로 문자열로 정렬.
-  읽지 못한 파일(XML 오류)은 세지 않습니다.
+  없는 디렉터리와 읽지 못한 하위 디렉터리는 오류로 멈추고, 심볼릭 링크 디렉터리는 따라가지 않습니다(깊이 상한 64).
+  읽지 못한 파일(XML 오류·비UTF-8)과 숨김·대문자 확장자 항목은 `detc_unreadable`·`detc_skipped` 로 셉니다 (#766).
 
 ## 견준 결과 (2026-12-09 스냅샷)
 

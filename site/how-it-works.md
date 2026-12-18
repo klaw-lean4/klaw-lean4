@@ -56,15 +56,14 @@ flowchart LR
 
 ## 신뢰 경계
 
-Lean 커널이 확인하는 것은 "생성된 표와 규범에서 이 결론이 따라 나온다"는 부분입니다. 원문을 표와 규범으로 옮기는 앞단(파이썬)이 충실한지는 증명하지 않고 측정합니다.
+Lean 커널이 확인하는 것은 "생성된 표와 규범에서 이 결론이 따라 나온다"는 부분입니다. 원문을 표와 규범으로 옮기는 Rust 앞단(`rust/` 워크스페이스)이 충실한지는 증명하지 않고 측정합니다.
 
 - 회귀 테스트와 손으로 쓴 견본, 결함 종류별 합성 벤치마크
-- 따로 짠 두 번째 앞단(`compiler/`)과의 N-버전 교차검증
 - 원문 왕복, 규범 레코드와 원문 절의 대조(양상·부정·주체·수치)
 
 근거로는 법령 원문, 판례, 헌재결정례, 법령해석례만 씁니다. 학설과 논문은 쓰지 않습니다. 기법 하나하나의 코드와 시험 위치는 [RIGOR.md]({{ site.repo_url }}/blob/main/docs/RIGOR.md)에 있습니다.
 
 <section class="en-summary" lang="en">
 <h2>English summary</h2>
-<p>The pipeline works like a compiler: parse statute XML into an article tree, link citations, run structural checks, parse sentences with a context-free grammar and an Earley parser that keeps every reading in a shared packed parse forest, check the resulting norm IR, and emit Lean 4 theorems that the kernel re-checks under an axiom audit. Ambiguity is never resolved by guessing: claims are stated for all readings or for some reading. Grades: A (structural defect checked by the kernel), B (conflict in every situation), C (conflict with a witness or under some reading), M (mechanical signal). The Python front end is measured with regression tests, benchmarks and N-version cross-checks, not proved.</p>
+<p>The pipeline works like a compiler: parse statute XML into an article tree, link citations, run structural checks, parse sentences with a context-free grammar and an Earley parser that keeps every reading in a shared packed parse forest, check the resulting norm IR, and emit Lean 4 theorems that the kernel re-checks under an axiom audit. Ambiguity is never resolved by guessing: claims are stated for all readings or for some reading. Grades: A (structural defect checked by the kernel), B (conflict in every situation), C (conflict with a witness or under some reading), M (mechanical signal). The Rust front end is measured with regression tests, benchmarks and round-trip checks, not proved.</p>
 </section>

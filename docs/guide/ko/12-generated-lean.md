@@ -4,8 +4,8 @@ order: 12
 lang: ko
 title: 생성되는 Lean 코드 읽는 법
 summary: klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.
-updated: 2026-12-16
-basis_commit: 55930bd8ac31
+updated: 2026-12-18
+basis_commit: 6169bc8bbdd0
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
@@ -55,6 +55,7 @@ keywords:
 
 - **`Laws/B000.lean` ~ `B127.lean` (128개 해시 버킷 + 2 MiB 보조 분할)**: 법령 하나마다 Lean 파일 하나를 만들면 파일 수가 너무 많아집니다. 그래서 법령 키의 MD5 상위 64비트 해시를 128로 나눈 나머지로 기본 버킷을 배정합니다(`LAW_BUCKETS = 128`). 시행일(`...01`)로 끝나는 연혁 법령 ID에서도 특정 버킷 편향이 생기지 않으며, 비어 있는 버킷은 파일을 만들지 않습니다. 한 버킷의 누적 크기가 2 MiB(`MAX_LAW_BUCKET_BYTES`)를 넘으면 해시 지역성을 유지한 채 `B005_01.lean`처럼 `_{part:02}` 보조 모듈로 나눕니다. 각 법령은 `ATree`(균형 이진 탐색 트리)와 `dups`(중복 사본), `annexes`(별표·서식)로 정의됩니다.
 - **`Refs/R000.lean` ~ `R127.lean` (128개 해시 버킷 + 2 MiB 보조 분할)**: 인용과 구조 결함도 같은 해시 규칙의 128개 기본 버킷으로 묶고(`REF_BUCKETS = 128`), 단일 버킷이 2 MiB(`MAX_REF_BUCKET_BYTES`)를 넘으면 `R005_01.lean`처럼 보조 모듈로 분할합니다. 각 `Refs` 모듈은 자신이 실제로 참조하는 `KLawC.Laws.<모듈>`만 정밀하게 import하며, 생성 루트에 `lake-manifest.json`을 함께 기록해 매 샤드의 Lake 매니페스트 재초기화를 막습니다.
+- **정의 이름 `L…`**: 법령 id 를 그대로 쓸 수 없으므로 `[0-9A-Za-z_]` 밖의 글자를 `_` 로 바꾸고, 바꾼 경우에는 `_h` 와 SHA-256 앞 16자리를 붙입니다. 그 이름을 그대로 적은 id(`a_b_h…`)도 같은 표지를 붙여, 서로 다른 두 법령이 한 이름으로 만나 정의를 가리지 않게 합니다. 그래도 이름이 겹치면 emit 이 중복 정의를 만들지 않고 멈춥니다 (#823).
 - **`Shards/S0000.lean`, `S0001.lean` … (400모듈 샤드)**: 수천 개의 모듈을 `Audit.lean` 하나가 한꺼번에 import하면 Lean의 메모리와 감사 시간이 커집니다. 그래서 `SHARD_MODS = 400`개씩 샤드로 묶고, 각 샤드 파일 끝에서 `#audit_axioms`를 실행합니다. README의 통합 코퍼스 결과(생성 모듈 311개, 샤드 1개)처럼 규모에 따라 샤드 수가 정해집니다.
 
 ## 3. `Refs/R*.lean` 읽기
@@ -125,7 +126,7 @@ theorem L001234_refs_ok_L000001 :
 
 ## 6. `write_if_changed`와 증분 빌드
 
-`klawc.py`는 Lean 파일을 쓸 때 `write_if_changed`를 씁니다. 새 내용이 디스크의 기존 파일과 같으면 파일을 덮어쓰지 않고 수정 시각을 그대로 둡니다. 더 이상 필요 없는 옛 버킷·체크 파일은 `_prune_stale_lean`이 지웁니다. 덕분에 몇몇 법령만 고쳐 다시 돌려도 `lake build`는 바뀐 버킷과 샤드만 다시 컴파일합니다.
+`klawc.py`는 Lean 파일을 쓸 때 `write_if_changed`를 씁니다. 새 내용이 디스크의 기존 파일과 같으면 파일을 덮어쓰지 않고 수정 시각을 그대로 둡니다. 더 이상 필요 없는 옛 버킷·체크 파일은 `_prune_stale_lean`이 지웁니다. 덕분에 몇몇 법령만 고쳐 다시 돌려도 `lake build`는 바뀐 버킷과 샤드만 다시 컴파일합니다. 내용이 다를 때는 옆에 고유한 임시 이름으로 쓰고 디스크에 내린(`fsync`) 뒤 기존 파일의 권한을 이어받아 이름을 바꾸며, 이미 있던 임시 파일은 지우지 않습니다. `Dates.lean`·`Periods.lean`·`PenaltyTargets.lean`이 더 이상 필요 없으면 깨진 심볼릭 링크까지 확인해 지웁니다 (#823).
 
 ## 정리
 

@@ -373,18 +373,24 @@ fn read_kept(line: &str) -> Option<Law> {
     if !(is_national(&ln) || LOCAL.contains(&ln.as_str())) {
         return None;
     }
-    Law::from_line(line).unwrap_or_else(|e| {
+    match Law::read_line(line, false).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2)
-    })
+    }) {
+        crate::law::Line::Law(l) => Some(*l),
+        crate::law::Line::ErrLine { file, err } => {
+            if file.is_empty() {
+                eprintln!("klaw-xml 이 남긴 err: {err}");
+            } else {
+                eprintln!("klaw-xml 이 남긴 err ({file}): {err}");
+            }
+            std::process::exit(2)
+        }
+    }
 }
 
 fn id_json(l: &Law) -> J {
-    match &l.id {
-        Value::String(s) => J::Str(s.clone()),
-        Value::Number(n) => J::I(n.as_i64().expect("법령 id")),
-        v => panic!("법령 id: {v}"),
-    }
+    l.id_json()
 }
 
 /// 파이썬 dict 열쇠로서의 id (1 과 "1" 은 다르다)
@@ -431,40 +437,42 @@ struct LeanBad {
 }
 
 pub fn main(args: &[String]) {
-    let (mut laws_path, mut out, mut no_lean, mut jobs) = (None, None, false, 0usize);
+    use crate::cli;
+    let (mut laws_path, mut out, mut jobs) =
+        (None::<String>, None::<std::path::PathBuf>, None::<usize>);
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--laws" => {
-                laws_path = Some(args[i + 1].clone());
-                i += 1
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
             }
             "--out" => {
-                out = Some(std::path::PathBuf::from(&args[i + 1]));
-                i += 1
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", std::path::PathBuf::from(v));
             }
             "--jobs" => {
-                jobs = args[i + 1].parse().unwrap();
-                i += 1
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
             }
-            "--no-lean" => no_lean = true,
-            a => {
-                eprintln!("모르는 인자 {a}");
-                std::process::exit(2)
-            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            a => cli::usage(&format!("모르는 인자 {a}")),
         }
         i += 1;
     }
-    let out = out.expect("--out");
-    let laws_path = laws_path.expect("--laws");
-    if jobs > 0 {
-        rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global().unwrap();
-    }
-    std::fs::create_dir_all(&out).unwrap();
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
     let input: Box<dyn BufRead> = if laws_path == "-" {
         Box::new(BufReader::new(std::io::stdin()))
     } else {
-        Box::new(BufReader::with_capacity(1 << 20, File::open(&laws_path).expect("법령 JSONL 을 열지 못함")))
+        let f = File::open(&laws_path)
+            .unwrap_or_else(|e| crate::die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}")));
+        Box::new(BufReader::with_capacity(1 << 20, f))
     };
     // 국세·지방세 법령만 입력 순서대로 남긴다
     let mut kept: Vec<Law> = Vec::new();
@@ -472,7 +480,7 @@ pub fn main(args: &[String]) {
     loop {
         let mut win = Vec::with_capacity(WINDOW);
         for l in lines.by_ref() {
-            let l = l.expect("입력을 읽지 못함");
+            let l = l.unwrap_or_else(|e| crate::die_msg(&format!("--laws {laws_path} 를 읽지 못했습니다: {e}")));
             if l.trim().is_empty() {
                 continue;
             }
@@ -487,11 +495,8 @@ pub fn main(args: &[String]) {
         let res: Vec<Option<Law>> = win.par_iter().map(|l| read_kept(l)).collect();
         kept.extend(res.into_iter().flatten());
     }
-    let summary = run_with_kept(&kept, &out, no_lean).unwrap_or_else(|e| {
-        eprintln!("ValueError: {}", e.0);
-        std::process::exit(2)
-    });
-    println!("{}", summary.dumps());
+    let summary = run_with_kept(&kept, &out, no_lean).unwrap_or_else(|e| crate::die(e));
+    crate::print_summary(&summary);
 }
 
 pub fn run_with_kept(kept: &[Law], out: &Path, no_lean: bool) -> Result<J, ValueError> {

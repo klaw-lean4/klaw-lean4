@@ -97,7 +97,14 @@ fn frac_of(s: &str) -> BigRational {
     }
 }
 
-fn put(out: &mut Vec<(&'static str, Iv)>, kind: &'static str, lo: BigRational, hi: Option<BigRational>, lo_o: bool, hi_o: bool) {
+fn put(
+    out: &mut Vec<(&'static str, Iv)>,
+    kind: &'static str,
+    lo: BigRational,
+    hi: Option<BigRational>,
+    lo_o: bool,
+    hi_o: bool,
+) {
     let (mut lo, mut hi, mut lo_o, mut hi_o) = (lo, hi, lo_o, hi_o);
     if let Some(pos) = out.iter().position(|(k, _)| *k == kind) {
         let (plo, phi, plo_o, phi_o) = out[pos].1.clone();
@@ -110,11 +117,15 @@ fn put(out: &mut Vec<(&'static str, Iv)>, kind: &'static str, lo: BigRational, h
         }
         match (&phi, &hi) {
             (None, _) => {}
-            (Some(_), None) => { hi = phi; hi_o = phi_o; }
+            (Some(_), None) => {
+                hi = phi;
+                hi_o = phi_o;
+            }
             (Some(p), Some(h)) => {
                 if h < p {
                 } else if p < h {
-                    hi = phi; hi_o = phi_o;
+                    hi = phi;
+                    hi_o = phi_o;
                 } else {
                     hi_o = hi_o || phi_o;
                 }
@@ -172,7 +183,10 @@ fn parse_small_krw(t: &str) -> Option<BigRational> {
 }
 
 fn parse_krw_amount(raw: &str) -> Option<BigInt> {
-    let mut s: String = raw.chars().filter(|&c| !(klaw_xml::py::is_space(c) || c == ',')).collect();
+    let mut s: String = raw
+        .chars()
+        .filter(|&c| !(klaw_xml::py::is_space(c) || c == ','))
+        .collect();
     if s.is_empty() {
         return None;
     }
@@ -185,7 +199,11 @@ fn parse_krw_amount(raw: &str) -> Option<BigInt> {
             if rest.contains(u) {
                 return None;
             }
-            let h = if head.is_empty() { BigRational::one() } else { parse_small_krw(head)? };
+            let h = if head.is_empty() {
+                BigRational::one()
+            } else {
+                parse_small_krw(head)?
+            };
             if had_higher && h >= BigRational::from_integer(BigInt::from(10_000)) {
                 return None;
             }
@@ -211,19 +229,30 @@ fn parse_krw_amount(raw: &str) -> Option<BigInt> {
 
 pub fn normalize_compound_units(text: &str) -> String {
     let r = rx();
-    let t = r.ym.replace_all(text, |c: &regex::Captures| format!("{}개월", py_int(&c[1]) * 12 + py_int(&c[2]))).into_owned();
-    let t = r.hm.replace_all(&t, |c: &regex::Captures| format!("{}분", py_int(&c[1]) * 60 + py_int(&c[2]))).into_owned();
+    let t =
+        r.ym.replace_all(text, |c: &regex::Captures| {
+            format!("{}개월", py_int(&c[1]) * 12 + py_int(&c[2]))
+        })
+        .into_owned();
+    let t =
+        r.hm.replace_all(&t, |c: &regex::Captures| {
+            format!("{}분", py_int(&c[1]) * 60 + py_int(&c[2]))
+        })
+        .into_owned();
     let mut out = String::with_capacity(t.len());
     let mut last = 0usize;
     for m in r.comp_krw.captures_iter(&t) {
         let m0 = m.get(0).unwrap();
         out.push_str(&t[last..m0.start()]);
         let amt = &m[1];
-        let preceded_by_je = t[..m0.start()].trim_end_matches(klaw_xml::py::is_space).ends_with('제');
+        let preceded_by_je = t[..m0.start()]
+            .trim_end_matches(klaw_xml::py::is_space)
+            .ends_with('제');
         let replaced = if preceded_by_je && amt.contains('조') {
             if let Some(jpos) = amt.find('조') {
                 let after_jo = &amt[jpos + '조'.len_utf8()..];
-                let ws_len = after_jo.len() - after_jo.trim_start_matches(klaw_xml::py::is_space).len();
+                let ws_len =
+                    after_jo.len() - after_jo.trim_start_matches(klaw_xml::py::is_space).len();
                 let keep_prefix = &amt[..jpos + '조'.len_utf8() + ws_len];
                 let rem = &after_jo[ws_len..];
                 parse_krw_amount(rem).map(|w| format!("{keep_prefix}{w}원"))
@@ -260,7 +289,10 @@ fn norm_rel(rel: Option<&str>) -> Option<&'static str> {
 
 pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
     let r = rx();
-    let text = r.ratio.replace_all(text, |c: &regex::Captures| c[0].replace("분의", "⁄")).into_owned();
+    let text = r
+        .ratio
+        .replace_all(text, |c: &regex::Captures| c[0].replace("분의", "⁄"))
+        .into_owned();
     let text = mask_nonbounds(&text);
     let text = normalize_compound_units(&text);
     let mut out: Vec<(&'static str, Iv)> = Vec::new();
@@ -270,10 +302,16 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
         let all = m.get(0).unwrap();
         let u_match = m.get(2).unwrap();
         let u = strip_all_ws(u_match.as_str());
-        if u == "인" && text[u_match.end()..].trim_start_matches(klaw_xml::py::is_space).starts_with('당') {
+        if u == "인"
+            && text[u_match.end()..]
+                .trim_start_matches(klaw_xml::py::is_space)
+                .starts_with('당')
+        {
             continue;
         }
-        if r.period_after.is_match(&text[all.end()..]) || r.period_before.is_match(&text[..all.start()]) {
+        if r.period_after.is_match(&text[all.end()..])
+            || r.period_before.is_match(&text[..all.start()])
+        {
             continue;
         }
         let mut v = frac_of(&m[1].replace(',', ""));
@@ -289,7 +327,8 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
             _ => (zero(), Some(v.clone())),
         };
         let (mut lo_o, mut hi_o) = (rel == Some("초과"), rel == Some("미만"));
-        if matches!(rel, Some("미만") | Some("초과")) && kind == "person" && v.denom().is_one() {
+        if matches!(rel, Some("미만") | Some("초과")) && kind == "person" && v.denom().is_one()
+        {
             if rel == Some("미만") {
                 if v.is_positive() {
                     hi = hi.map(|h| h - BigRational::one());
@@ -322,15 +361,23 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
             Some("이상") | Some("초과") | Some("부터") => (v.clone(), None),
             _ => (zero(), Some(v.clone())),
         };
-        put(&mut out, "ratio", lo, hi, rel == Some("초과"), rel == Some("미만"));
+        put(
+            &mut out,
+            "ratio",
+            lo,
+            hi,
+            rel == Some("초과"),
+            rel == Some("미만"),
+        );
     }
     out.into_iter()
         .filter(|(k, (lo, hi, lo_o, hi_o))| {
             let ex = exact.iter().find(|(e, _)| e == k).map_or(0, |e| e.1);
-            ex < 2 && match hi {
-                None => true,
-                Some(h) => lo < h || (lo == h && !lo_o && !hi_o),
-            }
+            ex < 2
+                && match hi {
+                    None => true,
+                    Some(h) => lo < h || (lo == h && !lo_o && !hi_o),
+                }
         })
         .collect()
 }
@@ -353,7 +400,8 @@ pub type Win = (BigInt, Option<BigInt>);
 
 pub fn iv_is_empty(iv: &Iv) -> bool {
     let (lo, hi, lo_o, hi_o) = iv;
-    hi.as_ref().is_some_and(|h| lo > h || (lo == h && (*lo_o || *hi_o)))
+    hi.as_ref()
+        .is_some_and(|h| lo > h || (lo == h && (*lo_o || *hi_o)))
 }
 
 pub fn iv_intersect(a: &Iv, b: &Iv) -> Iv {
@@ -405,14 +453,22 @@ pub fn iv_witness_nat(a: &Iv, b: &Iv) -> Option<(BigInt, Win, Win)> {
     }
     let int_bounds = |(lo, hi, lo_o, hi_o): &Iv| -> (BigInt, Option<BigInt>) {
         let ilo = if lo.is_integer() {
-            if *lo_o { lo.to_integer() + 1 } else { lo.to_integer() }
+            if *lo_o {
+                lo.to_integer() + 1
+            } else {
+                lo.to_integer()
+            }
         } else {
             lo.ceil().to_integer()
         }
         .max(BigInt::zero());
         let ihi = hi.as_ref().map(|h| {
             if h.is_integer() {
-                if *hi_o { h.to_integer() - 1 } else { h.to_integer() }
+                if *hi_o {
+                    h.to_integer() - 1
+                } else {
+                    h.to_integer()
+                }
             } else {
                 h.floor().to_integer()
             }
@@ -455,7 +511,11 @@ pub fn window_witness(wa: &Win, wb: &Win) -> Option<BigInt> {
     if let Some(hb) = hb {
         if ha.as_ref().is_none_or(|ha| ha > hb) {
             let t = std::cmp::max(la.clone(), hb + 1);
-            return if ha.as_ref().is_none_or(|ha| &t <= ha) { Some(t) } else { None };
+            return if ha.as_ref().is_none_or(|ha| &t <= ha) {
+                Some(t)
+            } else {
+                None
+            };
         }
     }
     None
@@ -474,7 +534,10 @@ mod tests {
         assert_eq!(qs.len(), 1);
         assert_eq!(qs[0].0, "person");
         assert_eq!((qs[0].1).0, BigRational::zero());
-        assert_eq!((qs[0].1).1, Some(BigRational::from_integer(BigInt::from(4))));
+        assert_eq!(
+            (qs[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(4)))
+        );
     }
 
     #[test]
@@ -483,18 +546,27 @@ mod tests {
         assert_eq!(hm.len(), 1);
         assert_eq!(hm[0].0, "minute");
         assert_eq!((hm[0].1).0, BigRational::zero());
-        assert_eq!((hm[0].1).1, Some(BigRational::from_integer(BigInt::from(90))));
+        assert_eq!(
+            (hm[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(90)))
+        );
 
         let ps = quantities_ex("위원은 15인 이내로 한다");
         assert_eq!(ps.len(), 1);
         assert_eq!(ps[0].0, "person");
         assert_eq!((ps[0].1).0, BigRational::zero());
-        assert_eq!((ps[0].1).1, Some(BigRational::from_integer(BigInt::from(15))));
+        assert_eq!(
+            (ps[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(15)))
+        );
 
         let rng = quantities_ex("15일부터25일까지");
         assert_eq!(rng.len(), 1);
         assert_eq!((rng[0].1).0, BigRational::from_integer(BigInt::from(15)));
-        assert_eq!((rng[0].1).1, Some(BigRational::from_integer(BigInt::from(25))));
+        assert_eq!(
+            (rng[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(25)))
+        );
         assert!(!(rng[0].1).2 && !(rng[0].1).3);
 
         let exc = quantities_ex("30일을초과하여");
@@ -514,7 +586,11 @@ mod tests {
             let qs = quantities_ex(txt);
             assert_eq!(qs.len(), 1, "{txt}");
             assert_eq!(qs[0].0, "won", "{txt}");
-            assert_eq!((qs[0].1).0, BigRational::from_integer(BigInt::from(expected)), "{txt}");
+            assert_eq!(
+                (qs[0].1).0,
+                BigRational::from_integer(BigInt::from(expected)),
+                "{txt}"
+            );
             assert_eq!(qual_template(txt), "#으로", "{txt}");
         }
     }

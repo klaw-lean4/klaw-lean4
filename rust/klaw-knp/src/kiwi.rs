@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 
 pub const KIWI_LIB_VERSION: &str = "0.25.0";
 
+/// 한 번에 받는 토큰 수 상한. `kiwi_res_word_num` 이 돌려준 수를 그대로 `Vec::with_capacity` 에
+/// 넣으면, 큰 값 하나가 할당으로 프로세스를 죽인다. 한 줄이 이만큼의 토큰을 낼 수는 없다(#815).
+pub const MAX_TOKENS: c_int = 1 << 20;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AnalyzeOption {
@@ -56,7 +60,8 @@ type FnVersion = unsafe extern "C" fn() -> *const c_char;
 type FnError = unsafe extern "C" fn() -> *const c_char;
 type FnInit = unsafe extern "C" fn(*const c_char, c_int, c_int, c_int) -> *mut c_void;
 type FnSetConfig = unsafe extern "C" fn(*mut c_void, Config);
-type FnAnalyzeW = unsafe extern "C" fn(*mut c_void, *const u16, c_int, AnalyzeOption, *mut c_void) -> *mut c_void;
+type FnAnalyzeW =
+    unsafe extern "C" fn(*mut c_void, *const u16, c_int, AnalyzeOption, *mut c_void) -> *mut c_void;
 type FnResWordNum = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnResStr = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *const c_char;
 type FnResInt = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
@@ -91,45 +96,88 @@ unsafe impl Send for Kiwi {}
 unsafe impl Sync for Kiwi {}
 
 /// libkiwi 경로: 인자 → 환경변수 KLAW_KIWI_LIB → 시스템 탐색("libkiwi.so")
+/// 빈 인자는 없는 것으로 본다(환경변수도 빈 값을 건너뛰는 것과 같게).
 pub fn lib_path(arg: Option<&str>) -> PathBuf {
-    if let Some(a) = arg {
+    if let Some(a) = arg.filter(|a| !a.trim().is_empty()) {
         return PathBuf::from(a);
     }
-    if let Ok(v) = std::env::var("KLAW_KIWI_LIB") {
+    // 환경변수 값은 UTF-8 이 아니어도 그대로 경로로 받는다(없는 것으로 보면 시스템 탐색으로
+    // 조용히 폴백해 다른 라이브러리를 불러온다).
+    if let Some(v) = std::env::var_os("KLAW_KIWI_LIB") {
         if !v.is_empty() {
             return PathBuf::from(v);
         }
     }
-    PathBuf::from(if cfg!(target_os = "macos") { "libkiwi.dylib" } else { "libkiwi.so" })
+    PathBuf::from(if cfg!(target_os = "macos") {
+        "libkiwi.dylib"
+    } else {
+        "libkiwi.so"
+    })
 }
 
-/// 모델 폴더: 인자 → 환경변수 KLAW_KIWI_MODEL
+/// 모델 폴더: 인자 → 환경변수 KLAW_KIWI_MODEL. 빈 인자는 없는 것으로 본다.
 pub fn model_path(arg: Option<&str>) -> Option<PathBuf> {
-    arg.map(PathBuf::from).or_else(|| std::env::var("KLAW_KIWI_MODEL").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
+    arg.filter(|a| !a.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("KLAW_KIWI_MODEL")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
-    lib.get::<T>(name).map(|s| *s).map_err(|e| format!("libkiwi: {} 없음: {e}", String::from_utf8_lossy(name)))
+    lib.get::<T>(name)
+        .map(|s| *s)
+        .map_err(|e| format!("libkiwi: {} 없음: {e}", String::from_utf8_lossy(name)))
 }
 
 impl Kiwi {
     /// libkiwi 를 불러오고 모델을 적재한다. 판이 0.25.0 이 아니면 실패한다(분석 결과가 판에 따라 다르다).
     pub fn load(lib: &Path, model: &Path) -> Result<Kiwi, String> {
         unsafe {
-            let l = Library::new(lib).map_err(|e| format!("libkiwi 를 불러오지 못함 ({}): {e}", lib.display()))?;
+            let l = Library::new(lib)
+                .map_err(|e| format!("libkiwi 를 불러오지 못함 ({}): {e}", lib.display()))?;
             let version: FnVersion = sym(&l, b"kiwi_version\0")?;
-            let v = CStr::from_ptr(version()).to_string_lossy().into_owned();
-            if v != KIWI_LIB_VERSION {
-                return Err(format!("libkiwi {KIWI_LIB_VERSION} 이 필요합니다 (지금 {v})"));
+            // 반환 포인터를 널 검사 없이 `CStr::from_ptr` 에 넘기면 라이브러리 오류 하나로 프로세스가 죽는다(#815).
+            let vp = version();
+            if vp.is_null() {
+                return Err("libkiwi: kiwi_version() 이 널 포인터를 돌려줬습니다".into());
             }
+            let v = CStr::from_ptr(vp).to_string_lossy().into_owned();
+            if v != KIWI_LIB_VERSION {
+                return Err(format!(
+                    "libkiwi {KIWI_LIB_VERSION} 이 필요합니다 (지금 {v})"
+                ));
+            }
+            // 심볼을 모두 먼저 찾는다. `kiwi_init` 뒤에 찾다 실패하면 핸들을 닫지 않은 채 함수를 빠져나가
+            // 라이브러리가 적재된 채 남는다(#815).
             let init: FnInit = sym(&l, b"kiwi_init\0")?;
             let set_config: FnSetConfig = sym(&l, b"kiwi_set_global_config\0")?;
             let error: FnError = sym(&l, b"kiwi_error\0")?;
-            let mp = CString::new(model.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+            let analyze_w: FnAnalyzeW = sym(&l, b"kiwi_analyze_w\0")?;
+            let res_word_num: FnResWordNum = sym(&l, b"kiwi_res_word_num\0")?;
+            let res_form: FnResStr = sym(&l, b"kiwi_res_form\0")?;
+            let res_tag: FnResStr = sym(&l, b"kiwi_res_tag\0")?;
+            let res_position: FnResInt = sym(&l, b"kiwi_res_position\0")?;
+            let res_length: FnResInt = sym(&l, b"kiwi_res_length\0")?;
+            let res_close: FnResClose = sym(&l, b"kiwi_res_close\0")?;
+            let close: FnClose = sym(&l, b"kiwi_close\0")?;
+            #[cfg(unix)]
+            let mp_bytes = std::os::unix::ffi::OsStrExt::as_bytes(model.as_os_str());
+            #[cfg(not(unix))]
+            let mp_lossy = model.to_string_lossy();
+            #[cfg(not(unix))]
+            let mp_bytes = mp_lossy.as_bytes();
+            let mp = CString::new(mp_bytes).map_err(|e| e.to_string())?;
             let h = init(mp.as_ptr(), 0, BUILD_DEFAULT, 0);
             if h.is_null() {
                 let e = error();
-                let msg = if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() };
+                let msg = if e.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(e).to_string_lossy().into_owned()
+                };
                 return Err(format!("kiwi_init 실패 ({}): {msg}", model.display()));
             }
             // kiwipiepy KiwiConfig 데이터클래스 기본값 + C++ KiwiConfig 기본값(데이터클래스에 없는 칸)
@@ -155,14 +203,14 @@ impl Kiwi {
             );
             Ok(Kiwi {
                 handle: h,
-                analyze_w: sym(&l, b"kiwi_analyze_w\0")?,
-                res_word_num: sym(&l, b"kiwi_res_word_num\0")?,
-                res_form: sym(&l, b"kiwi_res_form\0")?,
-                res_tag: sym(&l, b"kiwi_res_tag\0")?,
-                res_position: sym(&l, b"kiwi_res_position\0")?,
-                res_length: sym(&l, b"kiwi_res_length\0")?,
-                res_close: sym(&l, b"kiwi_res_close\0")?,
-                close: sym(&l, b"kiwi_close\0")?,
+                analyze_w,
+                res_word_num,
+                res_form,
+                res_tag,
+                res_position,
+                res_length,
+                res_close,
+                close,
                 error,
                 _lib: l,
             })
@@ -171,6 +219,11 @@ impl Kiwi {
 
     /// `kiwi.tokenize(text)` (top 1). 위치는 코드 포인트 단위.
     pub fn tokenize(&self, text: &str) -> Result<Vec<Token>, String> {
+        // kiwi_analyze_w 는 길이를 받지 않고 NUL 종단 UTF-16 을 받는다. 본문에 NUL 이 있으면
+        // 그 뒤가 조용히 분석에서 빠지므로, 넘기기 전에 거절한다(#755).
+        if text.contains('\0') {
+            return Err("본문에 NUL(U+0000) 문자가 있어 분석할 수 없습니다".into());
+        }
         let mut u16s: Vec<u16> = Vec::with_capacity(text.len() + 1);
         // UTF-16 위치 → 코드 포인트 위치. cp_at[i] = UTF-16 위치 i 앞의 코드 포인트 수 (i 가 서로게이트 쌍 가운데면 그 쌍 앞)
         let mut cp_floor: Vec<usize> = Vec::with_capacity(text.len() + 1);
@@ -201,11 +254,25 @@ impl Kiwi {
             let res = (self.analyze_w)(self.handle, u16s.as_ptr(), 1, opt, std::ptr::null_mut());
             if res.is_null() {
                 let e = (self.error)();
-                let msg = if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() };
+                let msg = if e.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(e).to_string_lossy().into_owned()
+                };
                 return Err(format!("kiwi_analyze_w 실패: {msg}"));
             }
             let n = (self.res_word_num)(res, 0);
-            let mut out = Vec::with_capacity(n.max(0) as usize);
+            // 음수는 오류다. 예전에는 빈 토큰 목록으로 성공 처리해 빈 단위 열이 되었다.
+            if n < 0 {
+                (self.res_close)(res);
+                return Err(format!("kiwi_res_word_num 이 음수를 돌려줌: {n}"));
+            }
+            // 상한을 넘는 수를 그대로 `Vec::with_capacity` 에 넣지 않는다(#815).
+            if n > MAX_TOKENS {
+                (self.res_close)(res);
+                return Err(format!("kiwi 토큰 수가 상한({MAX_TOKENS})을 넘습니다: {n}"));
+            }
+            let mut out = Vec::with_capacity(n as usize);
             for i in 0..n {
                 let f = (self.res_form)(res, 0, i);
                 let t = (self.res_tag)(res, 0, i);
@@ -217,10 +284,38 @@ impl Kiwi {
                 }
                 let (p, l) = (p as usize, l as usize);
                 let max = cp_floor.len() - 1;
-                let b = cp_floor[p.min(max)];
-                let e = cp_ceil[(p + l).min(max)];
-                let form = CStr::from_ptr(f).to_string_lossy().into_owned();
-                let tag = py_tag(CStr::from_ptr(t).to_string_lossy().into_owned(), &form);
+                // 범위 밖 위치는 오류다. 예전에는 끝으로 clamp 해 길이 0 토큰을 만들었다.
+                if p > max || l > max - p {
+                    (self.res_close)(res);
+                    return Err(format!("kiwi_res_* 위치가 본문 범위 밖: start={p}, len={l}, 본문 UTF-16 길이={max}"));
+                }
+                // 손실 변환(`to_string_lossy`)은 읽지 못한 표기를 U+FFFD 로 바꿔, 본문과 다른 표기가
+                // 조용히 단위가 되게 한다. 읽지 못하면 오류로 알린다(#815).
+                let form = match CStr::from_ptr(f).to_str() {
+                    Ok(x) => x.to_string(),
+                    Err(_) => {
+                        (self.res_close)(res);
+                        return Err(format!(
+                            "kiwi 토큰 표기를 UTF-8 로 읽지 못했습니다(위치 {p})"
+                        ));
+                    }
+                };
+                let tag = match CStr::from_ptr(t).to_str() {
+                    Ok(x) => py_tag(x.to_string(), &form),
+                    Err(_) => {
+                        (self.res_close)(res);
+                        return Err(format!(
+                            "kiwi 토큰 태그를 UTF-8 로 읽지 못했습니다(위치 {p})"
+                        ));
+                    }
+                };
+                // 빈 표기는 뒤에서 조용히 버려져 본문 글자 하나가 단위 열에서 사라진다(#815).
+                if form.is_empty() {
+                    (self.res_close)(res);
+                    return Err(format!("kiwi 토큰의 표기가 비었습니다(위치 {p})"));
+                }
+                let b = cp_floor[p];
+                let e = cp_ceil[p + l];
                 out.push(Token {
                     form,
                     tag,

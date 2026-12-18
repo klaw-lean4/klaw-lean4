@@ -739,10 +739,16 @@ fn quorum_units(law: &Law) -> Vec<(i64, i64, i64, i64, String)> {
                 out.push((a.code, p.no, 0, 0, p.text.clone()));
             }
             for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
                 if !it.text.is_empty() {
                     out.push((a.code, p.no, it.no, 0, it.text.clone()));
                 }
                 for sb in &it.subs {
+                    if truthy(&sb.deleted) {
+                        continue;
+                    }
                     if !sb.text.is_empty() {
                         out.push((a.code, p.no, it.no, sb.no, sb.text.clone()));
                     }
@@ -1052,9 +1058,7 @@ fn lean_pair(k: usize, p: &Pair) -> String {
 fn emit(pairs: &[Pair], out: &Path) -> Vec<&'static str> {
     let qpath = out.join("lean").join("KLawC").join("Quorums.lean");
     if pairs.is_empty() {
-        if qpath.exists() {
-            let _ = std::fs::remove_file(&qpath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&qpath);
         return vec![];
     }
     let var_desc: Vec<String> = VAR_NAMES.iter().enumerate().map(|(i, n)| format!("{i} {n}")).collect();
@@ -1168,30 +1172,40 @@ fn summary(pairs: &[Pair], why: &BTreeMap<String, i64>) -> String {
 }
 
 pub fn main(args: &[String]) {
-    let (mut laws_path, mut out, mut no_lean, mut jobs) = (None, None, false, 0usize);
+    use crate::cli;
+    let (mut laws_path, mut out, mut jobs) =
+        (None::<String>, None::<PathBuf>, None::<usize>);
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--laws" => { laws_path = Some(args[i + 1].clone()); i += 1; }
-            "--out" => { out = Some(PathBuf::from(&args[i + 1])); i += 1; }
-            "--jobs" => { jobs = args[i + 1].parse().unwrap(); i += 1; }
-            "--no-lean" => no_lean = true,
-            a => { eprintln!("모르는 인자 {a}"); std::process::exit(2); }
+            "--laws" => {
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
+            }
+            "--out" => {
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", PathBuf::from(v));
+            }
+            "--jobs" => {
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
+            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            a => cli::usage(&format!("모르는 인자 {a}")),
         }
         i += 1;
     }
-    let out = out.expect("--out");
-    let laws_path = laws_path.expect("--laws");
-    if jobs > 0 {
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global();
-    }
-    std::fs::create_dir_all(&out).unwrap();
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
+        .unwrap_or_else(|e| crate::die_msg(&e));
     let out_j = run(&laws, &out, no_lean);
-    println!("{}", out_j.dumps());
+    crate::print_summary(&out_j);
 }
 
 pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
@@ -1210,7 +1224,7 @@ mod tests {
     use super::*;
 
     fn law(raw: &str) -> Law {
-        Law::from_line(raw).unwrap().unwrap()
+        crate::law::law_of(raw, false)
     }
 
     #[test]
