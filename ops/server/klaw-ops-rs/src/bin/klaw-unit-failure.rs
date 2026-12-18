@@ -604,11 +604,12 @@ fn observed_failure(props: Option<&BTreeMap<String, String>>) -> Observed {
     let env_status = env_nonempty("MONITOR_EXIT_STATUS").or_else(|| env_nonempty("EXIT_STATUS"));
     let env_inv = env_nonempty("MONITOR_INVOCATION_ID").and_then(|s| valid_invocation_id(&s));
     let props_same_inv = match (&env_inv, props) {
-        (Some(inv), Some(p)) => p
-            .get("InvocationID")
-            .and_then(|s| valid_invocation_id(s))
-            .as_deref()
-            == Some(inv.as_str()),
+        (Some(inv), Some(p)) => {
+            p.get("InvocationID")
+                .and_then(|s| valid_invocation_id(s))
+                .as_deref()
+                == Some(inv.as_str())
+        }
         _ => false,
     };
     if env_result.is_some() || env_code.is_some() || env_status.is_some() {
@@ -695,7 +696,11 @@ fn self_reported_health_failure(unit: &str, obs: &Observed) -> bool {
 
 fn props_match_observed(props: &BTreeMap<String, String>, obs: &Observed) -> bool {
     if let Some(inv) = obs.invocation_id.as_deref() {
-        if let Some(p_inv) = props.get("InvocationID").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(p_inv) = props
+            .get("InvocationID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             if !p_inv.eq_ignore_ascii_case(inv) {
                 return false;
             }
@@ -1340,12 +1345,16 @@ fn main() {
                                 if let Err(e) =
                                     write_atomic(&state_path, &JVal::Obj(latest_state).to_json())
                                 {
-                                    eprintln!("klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}");
+                                    eprintln!(
+                                        "klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}"
+                                    );
                                     degraded = true;
                                 }
                             }
                             Err(e) => {
-                                eprintln!("klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}");
+                                eprintln!(
+                                    "klaw-unit-failure: 알림 시각을 저장하지 못했습니다: {e}"
+                                );
                                 degraded = true;
                             }
                         }
@@ -1380,6 +1389,49 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const TEST_ENV_KEYS: &[&str] = &[
+        "MONITOR_SERVICE_RESULT",
+        "MONITOR_EXIT_CODE",
+        "MONITOR_EXIT_STATUS",
+        "MONITOR_INVOCATION_ID",
+        "SERVICE_RESULT",
+        "EXIT_CODE",
+        "EXIT_STATUS",
+        "KLAW_UNIT_FAILURE_MIN_GAP_SEC",
+        "KLAW_UNIT_FAILURE_BUDGET_SEC",
+    ];
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn lock_clean() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(TEST_ENV_KEYS.len());
+            for &k in TEST_ENV_KEYS {
+                saved.push((k, env::var_os(k)));
+                env::remove_var(k);
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..) {
+                match prev {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
 
     fn props(result: &str, code: Option<&str>, status: &str) -> BTreeMap<String, String> {
         let mut m = BTreeMap::new();
@@ -1393,6 +1445,7 @@ mod tests {
 
     #[test]
     fn health_self_reported_failure_is_not_notified_twice() {
+        let _env = EnvGuard::lock_clean();
         let obs = observed_failure(Some(&props("exit-code", Some("1"), "1")));
         assert!(self_reported_health_failure("klaw-health.service", &obs));
         for p in [
@@ -1415,8 +1468,10 @@ mod tests {
 
     #[test]
     fn gap_env_warns_instead_of_silently_defaulting() {
-        let _ = gap_secs(&mut Vec::new());
-        // 단위 시험이 환경을 바꾸는 동안 다른 시험과 겹치지 않게 한 곳에서만 다룬다.
+        let _env = EnvGuard::lock_clean();
+        let mut empty_notes = Vec::new();
+        assert_eq!(gap_secs(&mut empty_notes), DEFAULT_GAP_SECS);
+        assert!(empty_notes.is_empty());
         let cases = [
             ("30m", true),
             ("-1", true),
@@ -1466,7 +1521,15 @@ mod tests {
         );
         let ok = vec![OsString::from("klaw-health")];
         assert_eq!(parse_unit_arg(&ok).unwrap(), "klaw-health.service");
-        for bad in ["a\nb", "a b", "a\tb", "-x", "", ".service", "sub/unit.service"] {
+        for bad in [
+            "a\nb",
+            "a b",
+            "a\tb",
+            "-x",
+            "",
+            ".service",
+            "sub/unit.service",
+        ] {
             let v = vec![OsString::from(bad)];
             assert!(parse_unit_arg(&v).is_err(), "bad={bad:?}");
         }
@@ -1537,6 +1600,7 @@ mod tests {
 
     #[test]
     fn env_failure_facts_override_query_time_state() {
+        let _env = EnvGuard::lock_clean();
         env::set_var("SERVICE_RESULT", "timeout");
         env::set_var("EXIT_CODE", "killed");
         env::set_var("EXIT_STATUS", "15");
@@ -1548,5 +1612,19 @@ mod tests {
         assert_eq!(obs.result, "timeout");
         assert_eq!(obs.exit_desc, "신호 15 (SIGTERM)");
         assert!(!self_reported_health_failure("klaw-health.service", &obs));
+
+        // systemd OnFailure= 표준 MONITOR_* 와 신호 이름("TERM")이 SERVICE_RESULT 보다 우선한다.
+        env::set_var("MONITOR_SERVICE_RESULT", "watchdog");
+        env::set_var("MONITOR_EXIT_CODE", "killed");
+        env::set_var("MONITOR_EXIT_STATUS", "TERM");
+        env::set_var("SERVICE_RESULT", "exit-code");
+        let mon_obs = observed_failure(Some(&props("success", Some("1"), "0")));
+        assert!(mon_obs.from_env);
+        assert_eq!(mon_obs.result, "watchdog");
+        assert_eq!(mon_obs.exit_desc, "신호 15 (SIGTERM)");
+        assert!(!self_reported_health_failure(
+            "klaw-health.service",
+            &mon_obs
+        ));
     }
 }
