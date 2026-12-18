@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -11,10 +12,22 @@ use std::time::Duration;
 
 use crate::ES_KEYWORD_MAX_BYTES;
 
-const GANADA: &[char] = &[
-    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하', '거', '너',
-    '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
-];
+/// 목 번호를 한글 순서(가·나·다… 허·고·노… 히)로 바꿀 때 쓰는 초성·중성 순서다.
+/// 가나다…허 28자 뒤에도 숫자가 아니라 한글 순서(고·노·도…)를 이어 간다 (#879).
+fn hangul_mok_label(sno: i64) -> Option<char> {
+    if sno < 1 {
+        return None;
+    }
+    let idx = usize::try_from(sno - 1).ok()?;
+    // 초성 14자(ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ) × 중성 6자(ㅏㅓㅗㅜㅡㅣ) = 84자.
+    const INITIALS: [u32; 14] = [0, 2, 3, 5, 6, 7, 9, 11, 12, 14, 15, 16, 17, 18];
+    const VOWELS: [u32; 6] = [0, 4, 8, 13, 18, 20];
+    let vowel = idx / INITIALS.len();
+    let initial = idx % INITIALS.len();
+    let v = *VOWELS.get(vowel)?;
+    let l = INITIALS[initial];
+    char::from_u32(0xAC00 + (l * 21 + v) * 28)
+}
 const DEFAULT_TEMPLATE: &str = include_str!("../../../db/es_index_template.json");
 
 pub fn load_index_template(
@@ -194,8 +207,32 @@ pub fn pg_daterange_to_es(pg_range: &str) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
+/// 문서 id 에 들어가는 `part` 를 이스케이프한다. `%` 와 `:` 를 각각 `%25`,
+/// `%3A` 로 바꿔 두어, `mst="a:b", part="c"` 와 `mst="a", part="b:c"` 처럼
+/// 경계가 다른 두 조문이 같은 id 로 합쳐지지 않게 한다 (#879).
+/// `mst` 는 콜론을 포함할 수 있지만 `part` 쪽에 원래 콜론이 없고 뒤의 정수
+/// 세 칸도 콜론을 갖지 않으므로, 오른쪽부터 읽으면 경계가 유일하게 정해진다.
+fn escape_doc_id_part(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for c in part.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn make_doc_id(mst: &str, part: &str, jo: i64, jo_br: i64, ord_idx: i64) -> String {
-    format!("{mst}:{part}:{jo}:{jo_br}:{ord_idx}")
+    let raw = format!("{mst}:{}:{jo}:{jo_br}:{ord_idx}", escape_doc_id_part(part));
+    if raw.len() <= ES_KEYWORD_MAX_BYTES {
+        raw
+    } else {
+        // Elasticsearch _id 상한(512바이트)을 넘는 경우에는 콜론이 없는 해시 식별자로
+        // 접어 짧은 정상 id(항상 콜론 4개 이상 포함)와 절대 충돌하지 않게 한다 (#879).
+        format!("sha256#{}", hex::encode(Sha256::digest(raw.as_bytes())))
+    }
 }
 
 /// 항·호·목 본문이 삭제 표시만 남긴 것인지 판별한다 (#637).
@@ -309,10 +346,7 @@ pub fn extract_paras_and_items(body: &Value) -> Result<(Vec<i64>, Vec<String>)> 
                             else {
                                 continue;
                             };
-                            if let Some(ch) = usize::try_from(sno - 1)
-                                .ok()
-                                .and_then(|idx| GANADA.get(idx))
-                            {
+                            if let Some(ch) = hangul_mok_label(sno) {
                                 items.push(format!("{path}.{ch}"));
                             } else {
                                 items.push(format!("{path}.{sno}"));
@@ -1360,5 +1394,48 @@ mod tests {
         assert!(msg.contains("articles_v1"), "{msg}");
         assert!(msg.contains("articles_v0"), "{msg}");
         assert!(msg.contains("수동으로 삭제"), "{msg}");
+    }
+
+    #[test]
+    fn doc_id_escapes_part_and_mok_extends_to_hangul_order_879() {
+        // 콜론 경계가 다른 두 조문이 같은 id 로 합쳐지지 않는다.
+        let a = make_doc_id("a:b", "c", 1, 0, 0);
+        let b = make_doc_id("a", "b:c", 1, 0, 0);
+        assert_ne!(a, b, "문서 id 콜론 결합 충돌: {a}");
+        // 이스케이프 문자 자체가 섞여도 충돌하지 않는다.
+        assert_ne!(
+            make_doc_id("m", "a:b", 1, 0, 0),
+            make_doc_id("m", "a%3Ab", 1, 0, 0)
+        );
+        // 기존 모양(mst 의 콜론은 그대로)은 유지된다.
+        assert_eq!(make_doc_id("law:1", "본칙", 1, 2, 0), "law:1:본칙:1:2:0");
+        // mst·part 각각이 512바이트 이하라도 결합 id 가 512바이트를 넘으면 해시로 접히고 서로 충돌하지 않는다.
+        let long_mst = "m".repeat(300);
+        let long_part_a = format!("{}:a", "p".repeat(298));
+        let long_part_b = format!("{}:b", "p".repeat(298));
+        let id_a = make_doc_id(&long_mst, &long_part_a, 1, 0, 0);
+        let id_b = make_doc_id(&long_mst, &long_part_b, 1, 0, 0);
+        assert!(id_a.len() <= ES_KEYWORD_MAX_BYTES, "{id_a}");
+        assert!(id_a.starts_with("sha256#"), "{id_a}");
+        assert_ne!(id_a, id_b);
+
+        // 목 번호 29번은 가나다…허 뒤의 "고" 로 이어지고, 84번은 "히",
+        // 85번부터만 숫자 표기로 돌아간다.
+        let body = json!({
+            "paras": [{
+                "no": 1,
+                "items": [{"no": 1000, "subs": [
+                    {"no": 1}, {"no": 28}, {"no": 29}, {"no": 84}, {"no": 85}
+                ]}]
+            }]
+        });
+        let (_, items) = extract_paras_and_items(&body).unwrap();
+        assert_eq!(
+            items,
+            vec!["1.1", "1.1.가", "1.1.허", "1.1.고", "1.1.히", "1.1.85"]
+        );
+        assert_eq!(hangul_mok_label(29), Some('고'));
+        assert_eq!(hangul_mok_label(84), Some('히'));
+        assert_eq!(hangul_mok_label(85), None);
     }
 }
