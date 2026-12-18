@@ -4,6 +4,7 @@
 //! 위치 계산은 파이썬처럼 글자(코드포인트) 단위로 한다. 정규식의 `\s`, `\d` 는 파이썬 표(klaw-xml `py`)로 바꿔 넣고,
 //! 뒤보기·앞보기는 손으로 옮겼다(README "함정").
 
+pub mod cache;
 pub mod relpi;
 
 use klaw_xml::py::{decimal_class, is_space, norm, space_class, strip, Int};
