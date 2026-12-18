@@ -760,11 +760,41 @@ fn notify(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[Stri
     !discord_configured(cfg)
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("klaw-status: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 알림·상태 저장을 해치지 않는다(#904).
+fn print_lines_safe(lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
+}
+
 fn main() {
-    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let cli_args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("{STATUS_USAGE}");
+            std::process::exit(2);
+        }
+    };
     let mode = match parse_mode(&cli_args) {
         Ok(StatusMode::Help) => {
-            println!("{STATUS_USAGE}");
+            print_lines_safe(&[STATUS_USAGE.to_string()]);
             return;
         }
         Ok(m) => m,
@@ -773,6 +803,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let mut out_lines: Vec<String> = Vec::new();
     let home = home_dir();
     let mut cfg = read_env_file(&home.join(".config/klaw/health.env"));
     cfg.extend(read_env_file(&home.join(".config/klaw/status.env")));
@@ -795,7 +826,7 @@ fn main() {
         match OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
             Ok(f) => {
                 if !try_flock_exclusive(&f) {
-                    println!("klaw-status: 다른 상태 점검이 돌고 있음");
+                    print_lines_safe(&["klaw-status: 다른 상태 점검이 돌고 있음".to_string()]);
                     return;
                 }
                 Some(f)
@@ -859,8 +890,9 @@ fn main() {
             exit_code = 1;
         }
         // Discord 를 쓰지 않는 곳에서도 무엇을 했고 무엇을 못 했는지 보이게 한다.
+        // 인쇄는 알림·상태 저장 뒤로 모은다(#904).
         if !did.is_empty() {
-            println!("한 일: {}", did.join("; "));
+            out_lines.push(format!("한 일: {}", did.join("; ")));
         }
         if !did.is_empty() && changed.is_empty() {
             if !notify(&cfg, "🛠️ 서버 자원 덜어 냄", YELLOW, &did) {
@@ -969,13 +1001,16 @@ fn main() {
             exit_code = 1;
         }
     }
-    println!("{line}");
+    // 상태 저장을 먼저 끝낸 뒤 인쇄한다. stdout 이 닫혀 인쇄가 패닉해도
+    // 녹일 유닛 목록이 상태 파일에 남는다(#904).
     if mode == StatusMode::Check {
         if let Err(e) = write_atomic(&state_path, &JVal::Obj(st).to_json()) {
             eprintln!("klaw-status: 상태 파일을 쓰지 못했습니다: {}: {e}", state_path.display());
             exit_code = 1;
         }
     }
+    out_lines.push(line);
+    print_lines_safe(&out_lines);
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

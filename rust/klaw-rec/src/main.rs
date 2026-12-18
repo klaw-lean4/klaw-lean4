@@ -21,10 +21,38 @@ const OPTIONS: &[&str] = &[
     "knp-templates", "knp-keep", "rec-dir", "rec-ver", "rec-ids", "shards", "out", "jobs", "window",
 ];
 
+/// `--out` 임시 파일. 실패로 끝날 때(process::exit 는 Drop 을 부르지 않는다) 남기지 않도록 지운다.
+static TMP_OUT_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 fn die(msg: &str) -> ! {
+    if let Ok(mut g) = TMP_OUT_PATH.lock() {
+        if let Some(p) = g.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
     eprintln!("klaw-rec: {msg}");
     std::process::exit(2)
 }
+
+/// 같은 폴더 안의 임시 파일 경로. 같은 디스크에 있어야 rename 이 원자적이다.
+fn tmp_out_path(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".to_string());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{name}.tmp.{}.{seq}", std::process::id());
+    match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// 스레드 수·창 크기 상한(#904).
+const MAX_JOBS: usize = 1024;
+const MAX_WINDOW: usize = 1_048_576;
 
 /// 인자를 닫힌 목록으로 읽는다. `laws FILE`(대시 없음), `--job 4`(오타), `--laws --sem-dir D`(값 삼킴),
 /// `--laws a --laws b`(중복)는 모두 오류다.
@@ -99,10 +127,16 @@ impl Config {
             None => return Err(format!("--sem-version 이 필요합니다 (sem 캐시 버전 대조) — {USAGE}")),
         };
         let jobs = num(&opt, "jobs", 0)?;
+        if jobs > MAX_JOBS {
+            return Err(format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {jobs}"));
+        }
         let threads = if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) };
         let window = num(&opt, "window", threads * 4)?;
         if window == 0 {
             return Err("--window 는 1 이상이어야 합니다 (0 은 한 건씩 처리하는 뜻으로 조용히 바뀌었습니다)".into());
+        }
+        if window > MAX_WINDOW {
+            return Err(format!("--window 상한({MAX_WINDOW})을 넘었습니다: {window}"));
         }
         // 짝이 맞아야 뜻이 있는 옵션: 없으면 조용히 무시되던 것들이다(#742).
         if opt.contains_key("rec-dir") && !opt.contains_key("rec-ver") {
@@ -254,7 +288,14 @@ fn inside_dir(p: &Path, dir: &Path) -> bool {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꿔 끼운다 (#904).
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| match a.into_string() {
+            Ok(s) => s,
+            Err(os) => die(&format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        })
+        .collect();
     let cfg = Config::parse(&argv).unwrap_or_else(|e| die(&e));
 
     // 입력을 모두 먼저 연다: 여기서 실패하면 `--out` 도 `--shards` 도 아직 손대지 않았다.
@@ -358,18 +399,60 @@ fn main() {
         _ => None,
     };
     let collect_file = cfg.knp_collect.as_deref().map(|p| open_out("knp-collect", p));
+    // `--out` 은 임시 파일에 쓰고 전부 성공한 뒤 rename 한다(#904). 예전에는 먼저 자르고
+    // 직접 썼다: 중간 오류에 옛 산출물이 사라지고 부분 JSONL만 남았으며, process::exit 가
+    // BufWriter 꼬리를 버렸다.
+    let mut out_commit: Option<(PathBuf, PathBuf)> = None;
     let out_file = match cfg.out.as_deref() {
         None | Some("-") => None,
-        Some(p) => Some(open_out("out", p)),
+        Some(p) => {
+            // 심볼릭 링크면 링크 자체를 끊어 덮지 않고 대상 파일을 교체한다.
+            // 깨진 링크는 대상 경로를 어휘적으로 풀어 그 자리에 쓴다 (#904).
+            let final_path = {
+                let raw = PathBuf::from(p);
+                match std::fs::symlink_metadata(&raw) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&raw)
+                            .unwrap_or_else(|e| die(&format!("out {p}: {e}")));
+                        if target.is_absolute() {
+                            target
+                        } else {
+                            raw.parent().map(|d| d.join(&target)).unwrap_or(target)
+                        }
+                    }
+                    _ => raw,
+                }
+            };
+            if let Ok(meta) = std::fs::metadata(&final_path) {
+                if meta.is_dir() {
+                    die(&format!("out {p}: 폴더입니다"));
+                }
+            }
+            let existing_perms = std::fs::metadata(&final_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.permissions());
+            let tmp = tmp_out_path(&final_path);
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .unwrap_or_else(|e| die(&format!("out {p}: {e}")));
+            if let Some(perms) = existing_perms {
+                let _ = f.set_permissions(perms);
+            }
+            if let Ok(mut g) = TMP_OUT_PATH.lock() {
+                *g = Some(tmp.clone());
+            }
+            out_commit = Some((tmp, final_path));
+            Some(f)
+        }
     };
     if let Some(d) = &cfg.shards {
         clean_shards(d);
     }
     let mut out: Box<dyn Write> = match out_file {
-        Some(f) => {
-            f.set_len(0).unwrap_or_else(|e| die(&format!("out: {e}")));
-            Box::new(BufWriter::new(f))
-        }
+        Some(f) => Box::new(BufWriter::new(f)),
         None => Box::new(BufWriter::new(std::io::stdout().lock())),
     };
     if cfg.jobs > 0 {
@@ -538,9 +621,25 @@ fn main() {
     }
     // 산출물이 하나도 없는 실행은 성공이 아니다: 부르는 쪽이 종료 코드만 보고 빈 결과를 받지 않게 한다(#742).
     // 빈 파일·공백 줄만 있는 입력(`n_laws == 0`, 건너뛴 줄도 없음)도 마찬가지다(#751).
+    // 실패로 끝날 때는 임시 파일을 지우고 기존 `--out` 산출물을 덮어쓰지 않는다(#904).
     if n_laws == 0 || n_err == n_laws {
+        drop(out);
+        if let Ok(mut g) = TMP_OUT_PATH.lock() {
+            if let Some(p) = g.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         eprintln!("klaw-rec: 쓸 수 있는 법령이 하나도 없습니다");
         std::process::exit(1);
+    }
+    if let Some((tmp, final_path)) = out_commit.take() {
+        drop(out);
+        if let Err(e) = std::fs::rename(&tmp, &final_path) {
+            die(&format!("out {}: 이름 바꾸기 실패: {e}", final_path.display()));
+        }
+        if let Ok(mut g) = TMP_OUT_PATH.lock() {
+            *g = None;
+        }
     }
 }
 

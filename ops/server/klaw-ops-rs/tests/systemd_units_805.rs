@@ -1042,6 +1042,15 @@ fn unit_failure_concurrent_units_keep_all_state() {
     let td = TempDir::new("notify_concurrent");
     let home = td.path().join("home");
     fs::create_dir_all(home.join(".config/klaw")).unwrap();
+    fs::write(home.join(".config/klaw/health.env"), "CHANNEL=123\n").unwrap();
+    // #887: Discord 가 설정되지 않은 실행은 알림 시각을 기록하지 않는다. 동시 기록 시험은
+    // 실제 전송이 성공하는 상황을 만든다.
+    let fake_curl = td.path().join("curl");
+    fs::write(&fake_curl, "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' '{\"id\":\"1\"}'\nprintf '%s\\n' '200'\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let bin = bin_path("klaw-unit-failure");
     let units: Vec<String> = (0..8).map(|i| format!("klaw-test-{i}.service")).collect();
     let mut children = Vec::new();
@@ -1049,7 +1058,9 @@ fn unit_failure_concurrent_units_keep_all_state() {
         let child = Command::new(&bin)
             .arg(u)
             .env("HOME", &home)
-            .env_remove("DISCORD_BOT_TOKEN")
+            .env("DISCORD_BOT_TOKEN", "test-token")
+            .env("DISCORD_GUILD_ID", "1")
+            .env("KLAW_CURL_BIN", &fake_curl)
             .env("KLAW_CMD_TIMEOUT_SEC", "4")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

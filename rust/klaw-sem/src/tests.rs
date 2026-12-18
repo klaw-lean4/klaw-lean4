@@ -540,6 +540,29 @@ fn issue_915_cleanup_restores_orphan_backup_and_skips_live_pid() {
     assert!(!stale.exists());
     let _ = std::fs::remove_dir_all(&d);
 }
+/// #904: `--jobs`·`--window` 에 상한이 없어 스레드 생성 정지·메모리 축적·곱셈 넘침이 가능했다.
+#[test]
+fn issue_904_jobs_and_window_have_upper_bounds() {
+    let huge_jobs = opts(&args(&["--laws", "a", "--out", "o", "--jobs", "1025"]), run_spec()).unwrap();
+    let err = threads(&huge_jobs).expect_err("--jobs 상한 초과는 오류여야 함");
+    assert!(err.contains("상한"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    let ok_jobs = opts(&args(&["--laws", "a", "--out", "o", "--jobs", "1024"]), run_spec()).unwrap();
+    assert_eq!(threads(&ok_jobs), Ok(1024));
+
+    let huge_window = opts(
+        &args(&["--laws", "a", "--out", "o", "--window", "1048577"]),
+        run_spec(),
+    )
+    .unwrap();
+    let err = parse_window(&huge_window, 4).expect_err("--window 상한 초과는 오류여야 함");
+    assert!(err.contains("상한"), "{err}");
+    let ok_window = opts(
+        &args(&["--laws", "a", "--out", "o", "--window", "1048576"]),
+        run_spec(),
+    )
+    .unwrap();
+    assert_eq!(parse_window(&ok_window, 4), Ok(1048576));}
 
 /// #911: 색인이 맞고 파일이 있어도 내용이 다른 입력의 레코드면 캐시 히트로 보면 안 된다.
 #[test]
@@ -586,5 +609,4 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     ]);
     std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
     assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
-    let _ = std::fs::remove_dir_all(&d);
-}
+    let _ = std::fs::remove_dir_all(&d);}

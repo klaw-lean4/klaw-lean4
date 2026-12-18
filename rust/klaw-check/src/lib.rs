@@ -2167,24 +2167,11 @@ impl Checker {
         scc_list.sort_by(|a, b| a.iter().min().cmp(&b.iter().min()));
         for scc in scc_list {
             if scc.len() > 1 || g.get(&scc[0]).is_some_and(|vs| vs.contains(&scc[0])) {
-                // 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 준용 간선(정렬된 인접 노드)을 따라 결정적 순서로 출력 (#206)
+                // 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 간선만 따라 출발점으로 돌아오는 고리를 출력한다 (#206, #912).
+                // 예전에는 DFS 방문 순서를 화살표로 이어, 사이에 간선이 없는 짝까지 경로처럼 보였다.
                 let rep = scc.iter().min().unwrap().clone();
                 let scc_set: HashSet<&Node> = scc.iter().collect();
-                let mut order: Vec<Node> = Vec::with_capacity(scc.len());
-                let mut seen: HashSet<Node> = HashSet::new();
-                seen.insert(rep.clone());
-                let mut stack: Vec<Node> = vec![rep.clone()];
-                while let Some(u) = stack.pop() {
-                    order.push(u.clone());
-                    if let Some(vs) = g.get(&u) {
-                        let mut nbrs: Vec<&Node> = vs.iter().filter(|x| scc_set.contains(*x) && !seen.contains(*x)).collect();
-                        nbrs.sort();
-                        for v in nbrs.into_iter().rev() {
-                            seen.insert(v.clone());
-                            stack.push(v.clone());
-                        }
-                    }
-                }
+                let order = cycle_order(&rep, &scc_set, &g);
                 let parts: Vec<String> = order
                     .iter()
                     .map(|x| {
@@ -2204,6 +2191,76 @@ impl Checker {
         }
         out
     }
+}
+
+/// SCC 안에서 `rep` 에서 출발해 실제 간선만 따라 `rep` 으로 돌아오는 결정적 고리를 돌려준다.
+/// 마지막 노드는 출발점 `rep` 의 반복이다(제 고리면 `[rep, rep]`). BFS 로 최단 고리를 찾고
+/// 인접 노드는 정렬해 순서를 고정한다 (#912).
+fn cycle_order(
+    rep: &Node,
+    scc_set: &HashSet<&Node>,
+    g: &IndexMap<Node, IndexSet<Node>>,
+) -> Vec<Node> {
+    if g.get(rep).is_some_and(|vs| vs.contains(rep)) {
+        return vec![rep.clone(), rep.clone()];
+    }
+    let sorted_in = |u: &Node| -> Vec<Node> {
+        let mut v: Vec<Node> = g
+            .get(u)
+            .map(|vs| vs.iter().filter(|x| scc_set.contains(*x)).cloned().collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    let mut parent: HashMap<Node, Node> = HashMap::new();
+    let mut visited: HashSet<Node> = HashSet::new();
+    let mut q: std::collections::VecDeque<Node> = std::collections::VecDeque::new();
+    visited.insert(rep.clone());
+    let mut closing: Option<Node> = None;
+    for v in sorted_in(rep) {
+        if v == *rep {
+            closing = Some(rep.clone());
+            break;
+        }
+        if visited.insert(v.clone()) {
+            parent.insert(v.clone(), rep.clone());
+            q.push_back(v);
+        }
+    }
+    while closing.is_none() {
+        let Some(u) = q.pop_front() else { break };
+        for v in sorted_in(&u) {
+            if v == *rep {
+                closing = Some(u.clone());
+                break;
+            }
+            if visited.insert(v.clone()) {
+                parent.insert(v.clone(), u.clone());
+                q.push_back(v);
+            }
+        }
+    }
+    let Some(end) = closing else {
+        return vec![rep.clone()];
+    };
+    let mut chain: Vec<Node> = Vec::new();
+    let mut cur = end;
+    for _ in 0..=scc_set.len() {
+        chain.push(cur.clone());
+        if cur == *rep {
+            break;
+        }
+        match parent.get(&cur) {
+            Some(p) => cur = p.clone(),
+            None => break,
+        }
+    }
+    chain.reverse();
+    if chain.first() != Some(rep) {
+        chain.insert(0, rep.clone());
+    }
+    chain.push(rep.clone());
+    chain
 }
 
 /// `analysis.sccs(g)`: 반복형 Tarjan. 역위상 순서(싱크 쪽 먼저).
@@ -3242,6 +3299,37 @@ mod tests {
         assert_eq!(&m[1], "3");
         assert_eq!(m.get(2).unwrap().as_str(), "2");
         assert!(detc_rulings().iter().any(|(k, r)| *k == "위헌" && r.is_match("헌법에 위반된다.").unwrap()));
+    }
+
+    #[test]
+    fn junyong_cycle_message_follows_real_edges_912() {
+        // A -> B, A -> C, B -> A, C -> B (SCC {A,B,C}). 예전 DFS 순서는 A -> B -> C 처럼
+        // B -> C 간선이 없는 짝을 보여 줄 수 있었다.
+        let n = |l: &str, a: i64| (Some(l.to_string()), Code::S(a), Code::ZERO);
+        let (a, b, c) = (n("L", 1), n("L", 2), n("L", 3));
+        let mut g: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
+        g.entry(a.clone()).or_default().insert(b.clone());
+        g.entry(a.clone()).or_default().insert(c.clone());
+        g.entry(b.clone()).or_default().insert(a.clone());
+        g.entry(c.clone()).or_default().insert(b.clone());
+        let scc = vec![a.clone(), b.clone(), c.clone()];
+        let scc_set: HashSet<&Node> = scc.iter().collect();
+        let order = cycle_order(&a, &scc_set, &g);
+        assert!(order.len() >= 3, "고리가 너무 짧다: {order:?}");
+        assert_eq!(order.first(), Some(&a));
+        assert_eq!(order.last(), Some(&a));
+        for pair in order.windows(2) {
+            assert!(
+                g.get(&pair[0]).is_some_and(|vs| vs.contains(&pair[1])),
+                "실제 간선이 없는 짝: {pair:?} (전체 {order:?})"
+            );
+        }
+        // 제 고리 노드는 [rep, rep] 로 닫는다.
+        let mut g2: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
+        g2.entry(a.clone()).or_default().insert(a.clone());
+        let one = vec![a.clone()];
+        let one_set: HashSet<&Node> = one.iter().collect();
+        assert_eq!(cycle_order(&a, &one_set, &g2), vec![a.clone(), a.clone()]);
     }
 
     #[test]
