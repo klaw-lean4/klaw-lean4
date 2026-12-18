@@ -21,6 +21,8 @@ pub const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 �
 pub const EXPIRED_WHY: &str = "부칙이 정한 효력 기한이 기준일 전에 지난 조항의 규범이다 (faults.jsonl provisionExpired, 날짜 비교는 Lean Periods.lean)";
 pub const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)";
 const PROVISO_WHY: &str = "같은 항의 단서(다만)";
+pub const EXCEPTION_WHY: &str =
+    "예외 관계(exception_of): 같은 법령 인접 항·인접 조의 조건부 반대 양상이 본칙의 예외로 기록돼 우선한다 (Lean Specialis.yieldTo)";
 const PAIR_CAP: usize = 20;
 
 struct Rx {
@@ -349,6 +351,7 @@ pub struct Norm {
     doc: String,
     expired: Option<String>,
     sig: String,
+    text: String,
 }
 
 fn is_case_doc(doc: &str) -> bool {
@@ -583,6 +586,7 @@ impl Norm {
             },
             expired: check_expired(&v),
             sig,
+            text,
         }
     }
 
@@ -665,6 +669,7 @@ enum ResolvedKind {
     Fit { pos_is_a: bool },
     Deleg { pos_is_a: bool, atom: String },
     Specialis { spec_is_a: bool },
+    Exception { spec_is_a: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -852,6 +857,48 @@ fn same_art_override_targets(spec: &Norm, target: &Norm) -> bool {
     false
 }
 
+/// 예외 관계 그래프의 간선 판정 (#933).
+/// `spec` 이 `general` 의 예외(`exception_of`)인지 좁은 조건으로만 인정한다:
+/// 같은 법령, 반대 양상, 예외 쪽이 조건부(조건·예외 원자 또는 단서 역할)이고
+/// 예외 표지 문구를 가지며, 위치가 본칙 바로 뒤 인접 항이거나 인접 조다.
+/// 진짜 충돌을 숨기지 않기 위해 무조건 반대 양상이나 떨어진 조문은 간선으로 만들지 않는다.
+fn exception_of(general: &Norm, spec: &Norm) -> bool {
+    if general.law != spec.law || is_pos(&general.modal) == is_pos(&spec.modal) {
+        return false;
+    }
+    let conditional =
+        !spec.conds.is_empty() || !spec.excs.is_empty() || spec.role == "proviso";
+    if !conditional {
+        return false;
+    }
+    let marker = ["다음 각 호", "경우에는", "때에는", "다만", "예외", "제외하고", "불구하고"]
+        .iter()
+        .any(|m| spec.text.contains(m));
+    if !marker {
+        return false;
+    }
+    if general.art == spec.art {
+        // 같은 조: 예외는 본칙 바로 다음 항
+        return general.para_num > 0 && spec.para_num == general.para_num + 1;
+    }
+    // 인접 조: 제N조 -> 제N+1조 (코드 +1000) 또는 제N조의M -> 제N조의M+1 (코드 +1)
+    spec.art == general.art + 1000 || spec.art == general.art + 1
+}
+
+/// 그룹 안 규범들 사이의 예외 관계 그래프를 만든다 (#933).
+/// 간선은 (예외 규범 인덱스, 본칙 규범 인덱스) 쌍으로 기록한다.
+fn exception_graph(ns: &[Norm]) -> HashSet<(usize, usize)> {
+    let mut edges = HashSet::new();
+    for (si, spec) in ns.iter().enumerate() {
+        for (gi, general) in ns.iter().enumerate() {
+            if si != gi && exception_of(general, spec) {
+                edges.insert((si, gi));
+            }
+        }
+    }
+    edges
+}
+
 fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
     if a.law == b.law && a.art == b.art && a.para == b.para && a.item == b.item {
         let adj = |main: &Norm, prov: &Norm| match (main.sent, prov.sent) {
@@ -870,6 +917,16 @@ fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
                 kind: ResolvedKind::Proviso { spec_is_a: true },
             });
         }
+    }
+    // 예외 관계 그래프 (#933): 인접 항·인접 조 조건부 반대 양상은 본칙의 예외로 해소한다.
+    // 양방향 모두 간선이면 임의로 한쪽을 예외로 고르지 않는다.
+    let a_exc = exception_of(b, a);
+    let b_exc = exception_of(a, b);
+    if a_exc ^ b_exc {
+        return Some(Resolved {
+            why: EXCEPTION_WHY.into(),
+            kind: ResolvedKind::Exception { spec_is_a: a_exc },
+        });
     }
     // 특칙('불구하고'·'제외하고'): 특칙 문구 자체가 가리키는 상대 조문 대조 (#533, #584)
     let a_ov_same = if a.law == b.law && a.art != b.art {
@@ -1205,6 +1262,8 @@ pub fn check_norm_shard<W: Write>(path: &str, st: &mut Stats, out: &mut NormOut<
 }
 
 fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
+    // 예외 관계 그래프 (#933): 쌍 판정 전에 간선을 기록해 둔다.
+    let _exception_edges = exception_graph(ns);
     // 서명별 묶음 (처음 나온 순서)
     let mut pos: Vec<Vec<usize>> = Vec::new();
     let mut neg: Vec<Vec<usize>> = Vec::new();
@@ -1287,7 +1346,8 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                                     .both("act", &a.act);
                             }
                             ResolvedKind::Proviso { spec_is_a }
-                            | ResolvedKind::Override { spec_is_a } => {
+                            | ResolvedKind::Override { spec_is_a }
+                            | ResolvedKind::Exception { spec_is_a } => {
                                 let (g, sp) = if spec_is_a { (b, a) } else { (a, b) };
                                 d = d
                                     .full_only("g_full", &g.full)
@@ -1479,6 +1539,7 @@ mod tests {
             doc: String::new(),
             expired: None,
             sig: String::new(),
+            text: String::new(),
         }
     }
 
@@ -1662,6 +1723,56 @@ mod tests {
             resolved_detail(&a, &b).map(|r| r.kind),
             Some(ResolvedKind::Proviso { spec_is_a: false })
         );
+    }
+
+    #[test]
+    fn exception_graph_resolves_adjacent_para_conditional_opposite_933() {
+        // #933: 제5조 제1항 본칙, 제2항 "다음 각 호의 경우 요청할 수 없다" 예외
+        let mut g = mk_norm("OBL", &[("필요하다고인정", false)], &[]);
+        g.law = "\"L1\"".into();
+        g.art = 5000;
+        g.para_num = 1;
+        g.text = "필요하다고 인정하는 경우에는 요청해야 한다".into();
+        let mut s = mk_norm("PROH", &[("다음각호의어느하나에해당", false)], &[]);
+        s.law = "\"L1\"".into();
+        s.art = 5000;
+        s.para_num = 2;
+        s.text = "다음 각 호의 어느 하나에 해당하는 경우에는 요청할 수 없다".into();
+        assert!(exception_of(&g, &s));
+        assert!(!exception_of(&s, &g));
+        assert_eq!(
+            resolved_detail(&g, &s).map(|r| r.kind),
+            Some(ResolvedKind::Exception { spec_is_a: false })
+        );
+        let edges = exception_graph(&[g, s]);
+        assert!(edges.contains(&(1, 0)));
+    }
+
+    #[test]
+    fn exception_graph_rejects_unconditional_or_distant_933() {
+        let mut g = mk_norm("OBL", &[], &[]);
+        g.law = "\"L1\"".into();
+        g.art = 5000;
+        g.para_num = 1;
+        // 무조건 반대 양상은 예외로 숨기지 않는다
+        let mut s = mk_norm("PROH", &[], &[]);
+        s.law = "\"L1\"".into();
+        s.art = 5000;
+        s.para_num = 2;
+        s.text = "다음 각 호의 경우에는 할 수 없다".into();
+        assert!(!exception_of(&g, &s));
+        // 떨어진 항은 간선이 아니다
+        s.conds = vec![("경우".into(), false)];
+        s.para_num = 4;
+        assert!(!exception_of(&g, &s));
+        // 다른 법령은 간선이 아니다
+        s.para_num = 2;
+        s.law = "\"L2\"".into();
+        assert!(!exception_of(&g, &s));
+        // 표지 문구가 없으면 간선이 아니다
+        s.law = "\"L1\"".into();
+        s.text = "할 수 없다".into();
+        assert!(!exception_of(&g, &s));
     }
 
     #[test]
