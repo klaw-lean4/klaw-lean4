@@ -1940,21 +1940,48 @@ fn cfg_u64(cfg: &BTreeMap<String, String>, key: &str, default: u64, min: u64, ma
     }
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("klaw-queue-board: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
 fn main() {
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let mut print_only = false;
-    for a in env::args().skip(1) {
+    let mut want_help = false;
+    for a in &args {
         match a.as_str() {
             "--print" => print_only = true,
-            "--help" | "-h" => {
-                print!("{USAGE}");
-                return;
-            }
+            "--help" | "-h" => want_help = true,
             other => {
                 // 오타로 쓴 인자가 데몬 실행으로 이어지지 않게 한다 (#727).
+                // `--help` 가 먼저 와도 뒤의 오타를 보지 않고 지나치지 않는다(#904).
                 eprintln!("klaw-queue-board: 알 수 없는 인자 {other:?}\n{USAGE}");
                 std::process::exit(2);
             }
         }
+    }
+    if want_help {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut w = stdout.lock();
+        let _ = w.write_all(USAGE.as_bytes());
+        let _ = w.flush();
+        return;
     }
 
     let cfg_dir = home_dir().join(".config/klaw");

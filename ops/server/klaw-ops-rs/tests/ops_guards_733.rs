@@ -90,6 +90,16 @@ impl Fixture {
         fs::write(p, body).unwrap();
     }
 
+    /// 전송이 실패하는 모의 curl (exit 7).
+    fn write_failing_curl(&self) -> PathBuf {
+        let path = self.mock_bin().join("curl");
+        write_exec(
+            &path,
+            "#!/usr/bin/env bash\ncat > /dev/null\necho 'mock curl failed' >&2\nexit 7\n",
+        );
+        path
+    }
+
     /// Discord 로 나가는 POST 본문을 `curl.log` 에 남기는 모의 curl.
     fn write_mock_curl(&self) -> PathBuf {
         let log = self.curl_log();
@@ -330,7 +340,8 @@ fn boot_report_error_lines_without_keywords_are_flagged_733() {
 
     let out = run_boot(&fx, &[]);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    assert_eq!(out.status.code(), Some(1), "커널 오류는 실패로 끝난다: {stdout}");
+    // 진단·보고를 마쳤으면(boot-report 자체는 성공) 종료 코드 0 이다 (#912).
+    assert_eq!(out.status.code(), Some(0), "진단 성공은 0 으로 끝난다: {stdout}");
     let embeds = fx.embeds();
     assert_eq!(embeds.len(), 1);
     assert!(
@@ -617,6 +628,194 @@ fn psi_notify_ok_level_is_still_recovery_733() {
 }
 
 // ---------------------------------------------------------------------------
+// #912 진단·오류 보고 경계
+// ---------------------------------------------------------------------------
+
+#[test]
+fn psi_notify_unreadable_sample_is_not_recovery_912() {
+    let fx = Fixture::new("psi-912-unreadable");
+    fx.write_mock_curl();
+    let out = run_notify(
+        &fx,
+        r#"{"level":"ok","prev":"ok","sample":"unreadable","some_avg10":null,"full_avg10":null,"avail_mb":null,"errors":["표본 읽기 실패: 압력 파일이 비어 있음"],"frozen":[],"stopped":[]}"#,
+    );
+    assert_eq!(out.status.code(), Some(0), "{} ", String::from_utf8_lossy(&out.stderr));
+    let embeds = fx.embeds();
+    assert_eq!(embeds.len(), 1);
+    let title = embed_attr(&embeds[0], "title");
+    assert!(!title.contains("정상 복귀"), "읽기 실패를 정상 복귀로 보내면 안 된다: {title}");
+    assert!(title.contains("읽기 실패"), "{title}");
+    assert_eq!(embed_color(&embeds[0]), YELLOW);
+    let desc = embed_desc(&embeds[0]);
+    assert!(desc.contains("unreadable"), "표본 상태를 보여 준다: {desc}");
+    assert!(desc.contains("표본 읽기 실패: 압력 파일이 비어 있음"), "오류 사유를 남긴다: {desc}");
+}
+
+#[test]
+fn psi_notify_shows_errors_and_held_targets_when_actions_failed_912() {
+    let fx = Fixture::new("psi-912-errors");
+    fx.write_mock_curl();
+    let out = run_notify(
+        &fx,
+        r#"{"level":"crit","prev":"ok","sample":"ok","some_avg10":40.0,"full_avg10":10.0,"avail_mb":100,"actions":[],"errors":["app.slice/my 동결 실패: denied","search.service 중지 실패: timeout"],"frozen":[],"stopped":["klaw-queue.service"]}"#,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let desc = embed_desc(&fx.embeds()[0]);
+    assert!(desc.contains("오류: app.slice/my 동결 실패: denied, search.service 중지 실패: timeout"), "실패 대상·이유를 보여 준다: {desc}");
+    assert!(desc.contains("중지 중: klaw-queue.service"), "현재 중지 상태를 보여 준다: {desc}");
+    assert!(!desc.lines().any(|l| l.starts_with("조치:")), "성공한 조치가 없으면 조치 줄을 만들지 않는다: {desc}");
+}
+
+#[test]
+fn psi_notify_recovery_with_action_errors_is_not_green_recovery_912() {
+    let fx = Fixture::new("psi-912-recovery-err");
+    fx.write_mock_curl();
+    let out = run_notify(
+        &fx,
+        r#"{"level":"ok","prev":"crit","sample":"ok","some_avg10":0.5,"full_avg10":0.0,"avail_mb":32000,"actions":["app.slice/build 풀림"],"errors":["search.service 다시 띄우기 실패: timeout"],"frozen":[],"stopped":["search.service"]}"#,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let embed = &fx.embeds()[0];
+    let title = embed_attr(embed, "title");
+    assert!(
+        title.contains("조치 실패") && !title.starts_with("🟢"),
+        "동결 해제·재시작 실패가 남은 복귀를 녹색 정상 복귀로 보내면 안 된다: {title}"
+    );
+    assert_eq!(embed_color(embed), YELLOW);
+    let desc = embed_desc(embed);
+    assert!(desc.contains("오류: search.service 다시 띄우기 실패: timeout"), "{desc}");
+    assert!(desc.contains("중지 중: search.service"), "{desc}");
+}
+
+#[test]
+fn boot_report_success_is_exit_zero_and_notify_failure_is_nonzero_912() {
+    let fx = Fixture::new("boot-912-exit");
+    fx.write_mock_curl();
+    fx.write_mock_journalctl(
+        "Dec 17 08:59:12 host kernel: EXT4-fs error (device sda1): deleted inode referenced\n",
+        "",
+        0,
+        &["-1 aaa", " 0 bbb"],
+    );
+    let out = run_boot(&fx, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "진단·보고 성공은 0: {stdout}");
+    assert!(stdout.contains("커널 오류 1줄"), "{stdout}");
+
+    let fx2 = Fixture::new("boot-912-notifyfail");
+    fx2.write_failing_curl();
+    fx2.write_mock_journalctl("", "", 0, &["-1 aaa", " 0 bbb"]);
+    let out2 = run_boot(&fx2, &[]);
+    assert_ne!(out2.status.code(), Some(0), "알림 전송 실패를 0 으로 숨기면 안 된다");
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("보내지 못했습니다"));
+}
+
+#[test]
+fn boot_report_capped_count_is_marked_912() {
+    let fx = Fixture::new("boot-912-cap");
+    fx.write_mock_curl();
+    let lines: Vec<String> = (1..=16)
+        .map(|i| format!("Dec 17 08:00:{i:02} host kernel: kmsg-line-{i:02}"))
+        .collect();
+    fx.write_mock_journalctl(&(lines.join("\n") + "\n"), "", 0, &["-1 aaa", " 0 bbb"]);
+    let out = run_boot(&fx, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let embed = &fx.embeds()[0];
+    let title = embed_attr(embed, "title");
+    assert!(title.contains("16줄 이상"), "상한에서 잘린 건수를 단정하지 않는다: {title}");
+    let desc = embed_desc(embed);
+    assert!(desc.contains("16줄 이상"), "{desc}");
+    assert!(desc.contains("이상 생략") && desc.contains("최근 16줄만 조회"), "{desc}");
+}
+
+#[test]
+fn janitor_failure_and_root_errors_come_before_lists_912() {
+    let fx = Fixture::new("janitor-912-order");
+    fx.write_mock_curl();
+    let root = fx.path().join("root");
+    let old = root.join("old-00");
+    fs::create_dir_all(&old).unwrap();
+    let _ = Command::new("touch")
+        .args(["-h", "-m", "-t", "202001010000"])
+        .arg(&old)
+        .status();
+    let missing = fx.path().join("missing-root");
+    fx.write_env(
+        "janitor.env",
+        &format!("ROOTS={},{}\nKEEP_DAYS=7\nCHANNEL=123\n", missing.display(), root.display()),
+    );
+    let out = fx.cmd(env!("CARGO_BIN_EXE_klaw-janitor")).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let desc = embed_desc(&fx.embeds()[0]);
+    let root_err = desc.find("루트를 읽지 못함").expect("루트 오류가 본문에 있어야 한다");
+    let cand = desc.find("old-00").expect("후보 목록이 있어야 한다");
+    assert!(root_err < cand, "루트 오류가 후보 목록보다 먼저 와야 한다: {desc}");
+}
+
+#[test]
+fn health_restart_failure_keeps_systemctl_stderr_912() {
+    let fx = Fixture::new("health-912-stderr");
+    fx.write_mock_curl();
+    fx.write_wants(&["klaw-bad.service"]);
+    let log = fx.path().join("systemctl.log");
+    write_exec(
+        &fx.mock_bin().join("systemctl"),
+        &format!(
+            r#"#!/usr/bin/env bash
+echo "$*" >> '{log}'
+if [ "${{2:-}}" = "show" ]; then
+  if [ "${{5:-}}" = "Type" ]; then echo 'simple'; exit 0; fi
+  echo '0'
+  exit 0
+fi
+if [ "${{2:-}}" = "is-active" ]; then echo 'failed'; exit 3; fi
+if [ "${{2:-}}" = "start" ]; then echo 'Failed to start klaw-bad.service: Unit not found' >&2; exit 1; fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    );
+    let out = run_health(&fx, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("systemctl start 종료 코드 1"), "종료 코드를 남긴다: {stdout}");
+    assert!(stdout.contains("Failed to start klaw-bad.service"), "stderr 를 남긴다: {stdout}");
+    let desc = embed_desc(&fx.embeds()[0]);
+    assert!(desc.contains("Failed to start klaw-bad.service"), "알림에도 이유가 있어야 한다: {desc}");
+}
+
+#[test]
+fn health_counts_include_remote_control_and_put_failures_first_912() {
+    let fx = Fixture::new("health-912-count");
+    fx.write_mock_curl();
+    fx.write_mock_systemctl("simple", "active", "0", None);
+    fx.write_wants(&["klaw-ok.service"]);
+    let rc = fx.home().join(".local/bin/klaw-rc-start");
+    fs::create_dir_all(rc.parent().unwrap()).unwrap();
+    write_exec(&rc, "#!/usr/bin/env bash\nexit 0\n");
+    let out = run_health(&fx, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("점검 2건 (상주 유닛 1, Remote Control 1)"), "{stdout}");
+    assert!(stdout.contains("정상 2"), "{stdout}");
+    let desc = embed_desc(&fx.embeds()[0]);
+    assert!(desc.contains("점검 대상 2건 (상주 유닛 1, Remote Control 1)"), "{desc}");
+
+    // 실패 항목이 있으면 정상 목록보다 먼저 나와야 한다.
+    let fx2 = Fixture::new("health-912-order");
+    fx2.write_mock_curl();
+    fx2.write_mock_systemctl("simple", "active", "0", None);
+    fx2.write_wants(&["klaw-ok.service", "klaw-bad.service"]);
+    let rc2 = fx2.home().join(".local/bin/klaw-rc-start");
+    fs::create_dir_all(rc2.parent().unwrap()).unwrap();
+    write_exec(&rc2, "#!/usr/bin/env bash\nexit 3\n");
+    let _ = run_health(&fx2, &[]);
+    let desc2 = embed_desc(&fx2.embeds()[0]);
+    let fail_at = desc2.find("실패:").expect("실패 줄");
+    let fine_at = desc2.find("정상:").expect("정상 줄");
+    assert!(fail_at < fine_at, "실패가 정상보다 먼저 와야 한다: {desc2}");
+}
+
+// ---------------------------------------------------------------------------
 // klaw-health
 // ---------------------------------------------------------------------------
 
@@ -811,7 +1010,8 @@ fn health_state_write_failure_is_surfaced_733() {
 
     let out = run_health(&fx, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert_eq!(out.status.code(), Some(1), "상태 저장 실패는 정상 종료가 아니다");
+    // 상태 저장 실패는 자체 보고(1)와 구분되는 종료 코드 3 이다 (#887).
+    assert_eq!(out.status.code(), Some(3), "상태 저장 실패는 정상 종료가 아니며 자체 보고로 오인되면 안 된다");
     assert!(stderr.contains("상태"), "표준 오류에 이유를 남긴다: {stderr}");
 }
 

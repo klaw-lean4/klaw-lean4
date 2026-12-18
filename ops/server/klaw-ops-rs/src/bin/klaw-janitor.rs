@@ -659,9 +659,9 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
     let report = scan_roots(&roots, &keep_patterns, cutoff, uid, &used);
     let found = report.candidates;
 
-    let mut extra: Vec<String> = Vec::new();
+    let mut root_error_lines: Vec<String> = Vec::new();
     for re in &report.root_errors {
-        extra.push(format!(
+        root_error_lines.push(format!(
             "- 루트를 읽지 못함: `{}`: {}",
             re.root.display(),
             re.reason
@@ -672,7 +672,8 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         .iter()
         .map(|(p, why)| format!("- 안전 조건으로 건너뜀({why}): `{}`", p.display()))
         .collect();
-    push_capped(&mut extra, &excluded_lines, 5);
+    let mut excluded_capped: Vec<String> = Vec::new();
+    push_capped(&mut excluded_capped, &excluded_lines, 5);
 
     // 알림이 설정됐는데 보내지 못하면 종료 코드 1로 드러낸다. 설정 자체가 없으면
     // 알림 없는 실행이 정상이라 실패로 세지 않는다(다른 바이너리와 같은 계약).
@@ -692,7 +693,8 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
     };
 
     if found.is_empty() {
-        let lines = extra.clone();
+        let mut lines = root_error_lines.clone();
+        lines.extend(excluded_capped.clone());
         let title = if report.root_errors.is_empty() {
             "klaw-janitor: 정리 대상 없음".to_string()
         } else {
@@ -701,13 +703,11 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
                 report.root_errors.len()
             )
         };
-        println!("{title}");
-        for l in &lines {
-            println!("{l}");
-        }
+        // 알림을 먼저 보낸 뒤 인쇄한다. 인쇄가 EPIPE 로 패닉해도 알림이 빠지지 않는다(#904).
         if !report.root_errors.is_empty() && !dry && !quiet {
             notify(&title, RED, &lines);
         }
+        print_safe(&title, &lines);
         return code_for(ExitCode::SUCCESS);
     }
 
@@ -717,9 +717,10 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
             .iter()
             .map(|c| format!("- `{}` ({:.2} GB)", c.path.display(), fmt_gb(c.size)))
             .collect();
-        let mut lines: Vec<String> = Vec::new();
+        // 루트 오류를 목록보다 먼저 둔다. 후보 목록이 본문 상한을 채워도 읽지 못한 루트가 남는다 (#912).
+        let mut lines: Vec<String> = root_error_lines.clone();
         push_capped(&mut lines, &items, 20);
-        lines.extend(extra.clone());
+        lines.extend(excluded_capped.clone());
         let title = if delete_setting && dry {
             format!(
                 "🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=1, --dry-run)",
@@ -728,13 +729,10 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         } else {
             format!("🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=0)", found.len())
         };
-        println!("{title}");
-        for l in &lines {
-            println!("{l}");
-        }
         if !dry && !quiet {
             notify(&title, YELLOW, &lines);
         }
+        print_safe(&title, &lines);
         return code_for(ExitCode::SUCCESS);
     }
 
@@ -763,11 +761,13 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         .map(|(p, err)| format!("- 실패: `{}`: {err}", p.display()))
         .collect();
 
+    // 삭제 실패·루트 오류를 삭제·보류 목록보다 먼저 둔다 (#912).
     let mut lines: Vec<String> = Vec::new();
+    push_capped(&mut lines, &failed_items, 10);
+    lines.extend(root_error_lines.clone());
     push_capped(&mut lines, &removed_items, 20);
     push_capped(&mut lines, &skipped_items, 5);
-    push_capped(&mut lines, &failed_items, 10);
-    lines.extend(extra.clone());
+    lines.extend(excluded_capped.clone());
 
     let (title, color, code) = summarize_delete(
         found.len(),
@@ -777,13 +777,10 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         outcome.skipped_changed.len(),
     );
 
-    println!("{title}");
-    for l in &lines {
-        println!("{l}");
-    }
     if !dry && !quiet {
         notify(&title, color, &lines);
     }
+    print_safe(&title, &lines);
     code_for(code)
 }
 
@@ -808,13 +805,17 @@ pub enum ArgError {
 /// 인자를 해석한다. 모르는 플래그를 모의 실행으로 오해하거나 무시하지 않는다(#657).
 pub fn parse_args(args: &[String]) -> Result<Args, ArgError> {
     let mut out = Args::default();
+    let mut want_help = false;
     for a in args {
         match a.as_str() {
-            "--help" | "-h" => return Err(ArgError::Help),
+            "--help" | "-h" => want_help = true,
             "--dry-run" => out.dry = true,
             "--quiet" => out.quiet = true,
             other => return Err(ArgError::Invalid(format!("알 수 없는 인자: {other}"))),
         }
+    }
+    if want_help {
+        return Err(ArgError::Help);
     }
     Ok(out)
 }
@@ -834,8 +835,39 @@ pub fn parse_keep_days(raw: Option<&str>) -> Result<f64, String> {
     }
 }
 
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 알림·종료 코드를 해치지 않는다(#904).
+fn print_safe(title: &str, lines: &[String]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(w, "{title}");
+    for l in lines {
+        let _ = writeln!(w, "{l}");
+    }
+    let _ = w.flush();
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("klaw-janitor: {msg}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let parsed = match parse_args(&args) {
         Ok(a) => a,
         Err(ArgError::Help) => {
