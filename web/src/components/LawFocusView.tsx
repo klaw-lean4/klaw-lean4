@@ -563,7 +563,7 @@ export function LawFocusView() {
                             {f.lean_theorem}
                           </span>
                         </div>
-                        <p className="text-xs text-card-foreground leading-relaxed">{f.summary}</p>
+                        <p className="text-xs text-card-foreground leading-relaxed">{f.summary}{(f.merged_count ?? 1) > 1 ? ` · 동일 발견 ${f.merged_count}건 합침` : ""}</p>
                       </button>
                     );
                   })}

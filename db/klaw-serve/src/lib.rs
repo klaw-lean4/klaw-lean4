@@ -93,6 +93,65 @@ pub struct VerifyFinding {
     /// 충돌 상대 조항 표기. 스토어 `StoredConflict.art_b` 보존 (#918).
     #[serde(default)]
     pub art_b: String,
+    /// 표시 동일 발견이 몇 건 합쳐졌는지 (#930). 1이면 중복 없음.
+    #[serde(default = "default_merged_count")]
+    pub merged_count: u64,
+}
+
+fn default_merged_count() -> u64 {
+    1
+}
+
+/// 표시·상세가 완전히 같은 발견을 하나로 합친다 (#930).
+///
+/// 스토어 충돌 레코드는 규범 쌍 witness 단위라, 같은 조항 쌍 충돌이
+/// witness 번호만 달라 수십 건 반복될 수 있다(예: 방위산업기술 보호지침
+/// 제28조 제1항↔제2항 28건). 스냅샷 날짜·법령·상대·종류·등급·요약·
+/// 조항 쌍이 모두 같으면 첫 건만 남기고 `merged_count`에 원본 건수를
+/// 누적한다. 입력 `merged_count`는 0일 수 있어(스냅샷 JSON) 건마다
+/// 최소 1로 정규화하고, 누적은 포화 덧셈으로 거대값 랩·패닉을 막는다.
+/// 합친 뒤 id는 1부터 다시 매긴다(상세 조회는 이 id 기준).
+pub fn dedup_findings(findings: Vec<VerifyFinding>) -> Vec<VerifyFinding> {
+    let mut out: Vec<VerifyFinding> = Vec::with_capacity(findings.len());
+    let mut index: std::collections::HashMap<
+        (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+        usize,
+    > = std::collections::HashMap::new();
+    for mut f in findings {
+        f.merged_count = f.merged_count.max(1);
+        let key = (
+            f.snap_date.clone(),
+            f.law_id.clone(),
+            f.peer_law_id.clone(),
+            f.finding_kind.clone(),
+            f.grade.clone(),
+            f.summary.clone(),
+            f.art_a.clone(),
+            f.art_b.clone(),
+        );
+        match index.get(&key) {
+            Some(&i) => {
+                out[i].merged_count = out[i].merged_count.saturating_add(f.merged_count);
+            }
+            None => {
+                index.insert(key, out.len());
+                out.push(f);
+            }
+        }
+    }
+    for (i, f) in out.iter_mut().enumerate() {
+        f.id = (i + 1) as u64;
+    }
+    out
 }
 
 /// 발견 상세의 충돌 한쪽 위치와 조문 원문 (#918).
@@ -3062,6 +3121,7 @@ impl ServeState {
                 summary: c.summary,
                 art_a: c.art_a,
                 art_b: c.art_b,
+                merged_count: 1,
             });
         }
         if let Some(Plane2Backend::Snapshot(snap)) = &plane2 {
@@ -3069,6 +3129,8 @@ impl ServeState {
                 findings = snap.findings.clone();
             }
         }
+        // 표시 동일 발견 중복 합치기 (#930)
+        let findings = dedup_findings(findings);
 
         let mut abrv_to_law_id = BTreeMap::new();
         for a in load_abbreviations_if_present(store_dir, &manifest) {
@@ -12801,5 +12863,63 @@ done
         assert!(is_mechanical_signal_kind("delegationUnreceived"));
         assert!(!is_mechanical_signal_kind("danglingPara"));
         assert!(!is_mechanical_signal_kind("conflict"));
+    }
+
+    #[test]
+    fn dedup_findings_merges_identical_display_rows_930() {
+        let mk = |id: u64, theorem: &str, art_b: &str| VerifyFinding {
+            id,
+            snap_date: "2026-12-14".into(),
+            law_id: "방위산업기술 보호지침".into(),
+            peer_law_id: Some("방위산업기술 보호지침".into()),
+            finding_kind: "conflict".into(),
+            grade: "C".into(),
+            lean_theorem: theorem.into(),
+            summary: "허용-금지".into(),
+            art_a: "제28조 제1항".into(),
+            art_b: art_b.into(),
+            merged_count: 1,
+        };
+        let out = dedup_findings(vec![
+            mk(46, "KLawC.Checks.C0000.c45_witness", "제28조 제2항"),
+            mk(47, "KLawC.Checks.C0000.c46_witness", "제28조 제2항"),
+            mk(48, "KLawC.Checks.C0000.c47_witness", "제28조 제3항"),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, 1);
+        assert_eq!(out[0].merged_count, 2);
+        assert_eq!(out[1].id, 2);
+        assert_eq!(out[1].merged_count, 1);
+    }
+
+    #[test]
+    fn dedup_findings_normalizes_zero_and_saturates_huge_counts_930() {
+        let mk = |id: u64, merged_count: u64, snap_date: &str| VerifyFinding {
+            id,
+            snap_date: snap_date.into(),
+            law_id: "법".into(),
+            peer_law_id: None,
+            finding_kind: "conflict".into(),
+            grade: "C".into(),
+            lean_theorem: "T".into(),
+            summary: "허용-금지".into(),
+            art_a: "제1조".into(),
+            art_b: "제2조".into(),
+            merged_count,
+        };
+        // 0은 단독이어도 1로 정규화되고, 0+0 합침도 2로 센다.
+        let out = dedup_findings(vec![mk(1, 0, "2026-12-14")]);
+        assert_eq!(out[0].merged_count, 1);
+        let out = dedup_findings(vec![mk(1, 0, "2026-12-14"), mk(2, 0, "2026-12-14")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].merged_count, 2);
+        // 거대값 누적은 랩·패닉 없이 포화한다.
+        let out = dedup_findings(vec![mk(1, u64::MAX, "2026-12-14"), mk(2, 1, "2026-12-14")]);
+        assert_eq!(out[0].merged_count, u64::MAX);
+        // 스냅샷 날짜가 다르면 표시가 같아도 합치지 않는다.
+        let out = dedup_findings(vec![mk(1, 1, "2026-12-14"), mk(2, 1, "2026-12-15")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].snap_date, "2026-12-14");
+        assert_eq!(out[1].snap_date, "2026-12-15");
     }
 }
