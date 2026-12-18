@@ -185,6 +185,25 @@ fn main() {
                     );
                     std::process::exit(2);
                 }
+                // #867: 경로가 달라도 하드링크(같은 inode)면 입력과 산출물이 이어진 것이다.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let same_inode = |a: &std::path::Path, b: &std::path::Path| -> bool {
+                        match (std::fs::metadata(a), std::fs::metadata(b)) {
+                            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+                            _ => false,
+                        }
+                    };
+                    if same_inode(&lp, &caps_p) || same_inode(&lp, &lean_p) {
+                        eprintln!(
+                            "--out {} 의 산출물이 입력 법령 파일 {} 과 같은 파일(하드링크)이다: 입력을 덮어쓰지 않는다",
+                            dir.display(),
+                            laws
+                        );
+                        std::process::exit(2);
+                    }
+                }
             }
         }
     }
@@ -201,24 +220,48 @@ fn main() {
         "call" => {
             std::panic::set_hook(Box::new(|_| {}));
             // #817: 빈 줄도 한 줄로 답한다(입력 줄 수와 출력 줄 수가 어긋나지 않게).
-            let lines: Vec<String> = std::io::stdin()
-                .lock()
-                .lines()
-                .map(|l| l.unwrap())
-                .collect();
+            // #867: UTF-8 이 아닌 줄이 있어도 패닉으로 배치 전체를 무너뜨리지 않고 그 줄만 오류로 답한다.
+            let mut reader = std::io::stdin().lock();
+            let mut lines: Vec<Result<String, String>> = Vec::new();
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if buf.last() == Some(&b'\n') {
+                            buf.pop();
+                            if buf.last() == Some(&b'\r') {
+                                buf.pop();
+                            }
+                        }
+                        match std::str::from_utf8(&buf) {
+                            Ok(s) => lines.push(Ok(s.to_string())),
+                            Err(e) => lines.push(Err(format!("UTF-8: {}", e))),
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("표준입력 읽기 실패: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
             for win in lines.chunks(4096) {
                 let res: Vec<String> = pool.install(|| {
                     win.par_iter()
-                        .map(|line| {
-                            // #754: 한 줄의 깨진 JSON·실수 인자가 나머지 줄 결과까지 날리지 않게 줄마다 가둔다.
-                            std::panic::catch_unwind(|| call_one(line)).unwrap_or_else(|p| {
-                                let m = p
-                                    .downcast_ref::<String>()
-                                    .cloned()
-                                    .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                                    .unwrap_or_default();
-                                err_json(&format!("panic: {}", m))
-                            })
+                        .map(|line| match line {
+                            Ok(line) => {
+                                // #754: 한 줄의 깨진 JSON·실수 인자가 나머지 줄 결과까지 날리지 않게 줄마다 가둔다.
+                                std::panic::catch_unwind(|| call_one(line)).unwrap_or_else(|p| {
+                                    let m = p
+                                        .downcast_ref::<String>()
+                                        .cloned()
+                                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                                        .unwrap_or_default();
+                                    err_json(&format!("panic: {}", m))
+                                })
+                            }
+                            Err(e) => err_json(e),
                         })
                         .collect()
                 });
@@ -232,6 +275,11 @@ fn main() {
             // #817: 빈 입력을 "과태료 없음" 성공으로 내지 않는다.
             if ls.is_empty() {
                 eprintln!("{}: 법령이 하나도 없다", o.laws.as_deref().unwrap());
+                std::process::exit(1);
+            }
+            // #867: 문맥 골격(context)만 있으면 대상 법령이 없는 것이다.
+            if !ls.iter().any(|l| !l.context) {
+                eprintln!("{}: 문맥 골격이 아닌 대상 법령이 하나도 없다", o.laws.as_deref().unwrap());
                 std::process::exit(1);
             }
             let ctx = kfine::Ctx::new(&ls);
@@ -257,6 +305,11 @@ fn main() {
                 eprintln!("{}: 법령이 하나도 없다", o.laws.as_deref().unwrap());
                 std::process::exit(1);
             }
+            // #867: 문맥 골격만 있는 입력도 대상 법령이 없는 것이다.
+            if !ls.iter().any(|l| !l.context) {
+                eprintln!("{}: 문맥 골격이 아닌 대상 법령이 하나도 없다", o.laws.as_deref().unwrap());
+                std::process::exit(1);
+            }
             let dir = std::path::PathBuf::from(o.out.unwrap());
             let (pairs, why) = match kcap::scan(&ls, o.jobs) {
                 Ok(x) => x,
@@ -268,40 +321,22 @@ fn main() {
             if std::env::var("KN_TIME").is_ok() {
                 eprintln!("scan {:.2}s", t0.elapsed().as_secs_f64());
             }
-            std::fs::create_dir_all(&dir).unwrap();
-            // #754: Lean 을 먼저 쓴다. 예전에는 caps.jsonl 을 먼저 잘라 쓰고 Lean 을 썼으므로,
-            // Lean 쓰기가 실패하면 새 caps.jsonl 만 남고 요약은 나가지 않았다.
+            // #867: Lean 과 caps.jsonl 을 함께 바꾼다. 하나의 쓰기가 실패해도 둘이 어긋나지 않는다.
             let mut mods = vec![];
             let cpath = dir.join("lean").join("KLawC").join("Caps.lean");
             // #754: `--no-lean` 이거나 짝이 없으면 낡은 Caps.lean 이 새 결과와 함께 남지 않게 지운다.
-            match if o.no_lean { None } else { kcap::lean_text(&pairs) } {
-                Some(t) => {
-                    kcap::write_if_changed(&cpath, &t).unwrap_or_else(|e| {
-                        eprintln!("{}: {}", cpath.display(), e);
-                        std::process::exit(1);
-                    });
-                    mods.push(J::s("KLawC.Caps"));
-                }
-                None => {
-                    if cpath.exists() {
-                        std::fs::remove_file(&cpath).unwrap_or_else(|e| {
-                            eprintln!("{}: {}", cpath.display(), e);
-                            std::process::exit(1);
-                        });
-                    }
-                }
+            let lean_text = if o.no_lean { None } else { kcap::lean_text(&pairs) };
+            if lean_text.is_some() {
+                mods.push(J::s("KLawC.Caps"));
             }
-            // caps.jsonl 도 임시 파일에 쓰고 교체한다(#754 재리뷰). 예전에는
-            // File::create 로 바로 열어, 쓰기 도중 실패하면 새 Caps.lean 과
-            // 불완전한 caps.jsonl 이 함께 남았다.
             let mut caps_text = String::new();
             for p in &pairs {
                 caps_text.push_str(&p.j.dump());
                 caps_text.push('\n');
             }
             let caps_path = dir.join("caps.jsonl");
-            kcap::write_if_changed(&caps_path, &caps_text).unwrap_or_else(|e| {
-                eprintln!("{}: {}", caps_path.display(), e);
+            kcap::write_outputs(&cpath, lean_text.as_deref(), &caps_path, &caps_text).unwrap_or_else(|e| {
+                eprintln!("{}: {}", dir.display(), e);
                 std::process::exit(1);
             });
             let summary = J::obj(vec![

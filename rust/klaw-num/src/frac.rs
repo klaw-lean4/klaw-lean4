@@ -106,22 +106,41 @@ impl Frac {
         if up {
             m += 1;
         }
-        let e = extra - k;
-        // 지수가 float 범위를 벗어나면 파이썬 float 과 같은 방향으로 포화한다(0 또는 무한대).
-        // 예전에는 `is_normal` 을 요구해 비정규(subnormal)·0 으로 떨어지는 작은 비율에서 멈췄다(#754).
-        if e > 1023 {
-            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        let mut e = extra - k;
+        // 반올림으로 가수가 54비트가 되면 한 칸 접고 지수를 올린다.
+        if m.bits() > 53 {
+            m >>= 1;
+            e += 1;
         }
-        if e < -1200 {
+        // #867: 정규수는 비트를 직접 만들고, 비정규 구간은 최소 비정규 단위(2^-1074)로 반올림해
+        // `가수 × 2^e` 의 밑수 거듭제곱이 0 으로 떨어지는 것을 피한다.
+        if e >= -1074 {
+            let exp = e + 1075;
+            if exp >= 2047 {
+                return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            let frac = (&m - (BigInt::one() << 52usize)).to_u64().unwrap();
+            let v = f64::from_bits(((exp as u64) << 52) | frac);
+            return if neg { -v } else { v };
+        }
+        // e < -1074: 비정규 구간. e < -1127 이면 최소 비정규수의 절반보다 작아 0 이다.
+        if e < -1127 {
             return if neg { -0.0 } else { 0.0 };
         }
-        let mf = m.to_f64().unwrap();
-        let v = mf * 2f64.powi(e as i32);
-        // 가수가 53비트라 e 가 1023 이하라도 곱이 넘칠 수 있다(대략 e>971).
-        // 그 구간도 위와 같이 부호 있는 무한대로 포화한다(#754 재리뷰).
-        if !v.is_finite() {
-            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        let shift = (-e - 1074) as usize;
+        let q2: BigInt = &m >> shift;
+        let rem: BigInt = &m - (&q2 << shift);
+        let half2: BigInt = BigInt::one() << (shift - 1);
+        let up2 = match rem.cmp(&half2) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => q2.is_odd(),
+        };
+        let kint = if up2 { q2 + 1 } else { q2 };
+        if kint.is_zero() {
+            return if neg { -0.0 } else { 0.0 };
         }
+        let v = f64::from_bits(kint.to_u64().unwrap());
         if neg {
             -v
         } else {

@@ -200,7 +200,8 @@ pub type Parsed = (Option<E>, Option<String>);
 
 pub const RATE_TOK: &str = r"(?:\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
 fn num_tok() -> String {
-    format!(r"(?:{}|{}\s*원|\d+(?:\.\d+)?(?![\d,.]))", RATE_TOK, NUMK)
+    // #867: `만원` 처럼 숫자 없이 단위만 붙은 금액도 숫자 토큰으로 읽는다(number("만원")=10000원).
+    format!(r"(?:{}|[십백천만조억]+\s*원|{}\s*원|\d+(?:\.\d+)?(?![\d,.]))", RATE_TOK, NUMK)
 }
 
 re!(split_rx, r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)");
@@ -329,6 +330,11 @@ pub fn tokens_ex(s: &str, exprs: Option<&[Parsed]>) -> Result<Vec<Tok>, &'static
         } else if num_tok_rx().is_full(t) {
             out.push(Tok::Val(number(t).ok_or("token")?));
         } else if eq_sign().is_search(t) {
+            return Err("token");
+        } else if t.chars().any(|c| c.is_ascii_digit())
+            && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '_' | '%'))
+        {
+            // #867: `1.2.3`·`1,2,3` 같은 깨진 숫자 토큰을 변수명으로 승격하지 않는다.
             return Err("token");
         } else if eref().is_search(t) {
             let mut last = 0;
@@ -476,7 +482,11 @@ pub fn parse_expr(s: &str, exprs: &[Parsed], wrap: bool) -> Parsed {
 
 pub fn sane(v: &str) -> bool {
     let w = split_ws(v);
-    if "※○:：─".chars().any(|ch| v.contains(ch)) {
+    // #867: 절단된 식 참조의 괄호 문자와 숫자 꼴 전체를 변수 이름으로 받지 않는다.
+    if "※○:：─⟦⟧".chars().any(|ch| v.contains(ch)) {
+        return false;
+    }
+    if numish().is_full(v) {
         return false;
     }
     if w.len() > 1 && w.iter().any(|x| cap_letter().is_full(x)) {
@@ -526,20 +536,39 @@ pub fn box_lines(bx: &str) -> Option<Vec<String>> {
     let _ = box_split; // 문서용: 위 손 자르기가 이 패턴이다
     for ln in parts {
         let ln = strip(ln);
+        if ln.is_empty() {
+            continue;
+        }
         if ln.starts_with('├') {
             lines.push("├".to_string());
             continue;
         }
-        if !ln.starts_with('│') {
-            continue;
+        if !ln.starts_with('│') && !ln.starts_with('┃') {
+            // #867: 상자 테두리 줄이 아닌데 `│` 로 시작하지 않는 내용 줄(`- D`)은
+            // 조용히 건너뛰지 않고 칸이 갈린 상자처럼 다룬다(이유 `table`).
+            // #871 재리뷰: 공백이 섞인 구분선과 굵은 선 `┃` 도 테두리로 본다.
+            if ln.chars().all(|c| {
+                c.is_whitespace()
+                    || matches!(c, '─' | '━' | '┐' | '┘' | '┌' | '└' | '├' | '┤' | '┬' | '┴' | '┼' | '│' | '┃' | '┠' | '┨')
+            }) {
+                continue;
+            }
+            return None;
         }
         let inner0 = corner_tail().sub(ln, "");
-        let inner = strip(&inner0).trim_matches('│');
+        let inner = strip(&inner0).trim_matches(['│', '┃']);
+        // #871 재리뷰: 굵은 구분선(`┃━━━┃`)은 식 본문이 아니라 절 구분자다.
+        if inner.chars().filter(|c| matches!(c, '━' | '─')).count() >= 3
+            && inner.chars().all(|c| matches!(c, '━' | '─') || c.is_whitespace())
+        {
+            lines.push(if inner.contains('━') { "├".to_string() } else { "─".to_string() });
+            continue;
+        }
         if frac_line().is_full(inner) {
             lines.push("─".to_string());
             continue;
         }
-        if inner.contains('│') {
+        if inner.contains('│') || inner.contains('┃') {
             return None;
         }
         lines.push(strip(inner).to_string());
@@ -792,7 +821,7 @@ fn phrase_rxs() -> &'static Vec<(&'static str, Re)> {
             (
                 "mul",
                 Re::new(&format!(
-                    r"(?P<x>[^\s의]+?)의\s*(?P<n>{})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))",
+                    r"(?P<x>[^\s의,.;:()\n]+(?:\s+[^\s의,.;:()\n]+){{0,2}})의\s*(?P<n>{})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))",
                     RATE_TOK
                 )),
             ),
@@ -839,7 +868,13 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
                 if x.contains('⟦') {
                     continue;
                 }
-                E::Var(name_of(x))
+                let nm = name_of(x);
+                // #867: `100원에 2를 곱한 금액` 의 왼쪽 숫자 리터럴을 변수로 승격하지 않는다.
+                if let Some(num) = number(&nm) {
+                    num
+                } else {
+                    E::Var(nm)
+                }
             };
             if left == E::Var(String::new()) {
                 continue;
