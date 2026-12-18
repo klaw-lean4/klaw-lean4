@@ -384,7 +384,8 @@ pub struct CappedOutput {
 /// `run_limited` 와 달리 파이프를 `max_stdout`·`max_stderr` 바이트까지만 읽는다 (#887).
 ///
 /// 거대한 한 줄을 남긴 유닛의 저널을 상한 없이 버퍼링하면 `MemoryMax=64M` 의 알림기가
-/// 자르기 전에 OOM 으로 죽는다. 상한을 넘으면 읽기를 멈추고 파이프를 닫아 자식이 빠져나오게 한다.
+/// 자르기 전에 OOM 으로 죽는다. 상한을 넘으면 나머지를 버리며 읽어 자식이 SIGPIPE 로
+/// 죽지 않게 한다.
 pub fn run_limited_capped(
     mut cmd: std::process::Command,
     timeout: Duration,
@@ -409,6 +410,10 @@ pub fn run_limited_capped(
             if b.len() > max_stdout {
                 b.truncate(max_stdout);
                 truncated = true;
+                // 파이프를 바로 닫으면 자식이 SIGPIPE 로 죽어 잘림 안내에 닿지 못할 수
+                // 있다. 나머지는 버리며 끝까지 읽는다(메모리 상한 유지, #887).
+                let mut sink = [0u8; 8192];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
             }
             drop(s);
             let _ = out_tx.send((b, truncated));
@@ -426,6 +431,10 @@ pub fn run_limited_capped(
             if b.len() > max_stderr {
                 b.truncate(max_stderr);
                 truncated = true;
+                // 파이프를 바로 닫으면 자식이 SIGPIPE 로 죽어 잘림 안내에 닿지 못할 수
+                // 있다. 나머지는 버리며 끝까지 읽는다(메모리 상한 유지, #887).
+                let mut sink = [0u8; 8192];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
             }
             drop(s);
             let _ = err_tx.send((b, truncated));

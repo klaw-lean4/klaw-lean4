@@ -1366,7 +1366,7 @@ fn main() {
             drop(lock_file);
         }
         Err(e) => {
-            eprintln!("klaw-unit-failure: {e} — 잠금 없이 알림 전송만 계속합니다");
+            eprintln!("klaw-unit-failure: {e} — 잠금 없이 상태 확인을 계속합니다");
             degraded = true;
             lock_timed_out = true;
             now_opt = monotonic_wall_now(now_opt);
@@ -1386,7 +1386,15 @@ fn main() {
             format_gap(gap)
         );
     } else {
-        let outcome = notify_discord_until(&cfg, &title, RED, &lines, deadline, NOTIFY_ATTEMPTS);
+        // 전송 뒤 상태 저장 잠금 대기가 전체 deadline 에 묶여 여유가 0 이 되지 않게
+        // 저장 몫을 전송 예산에서 떼어 둔다 (#887).
+        let save_reserve = if budget_dur > Duration::from_secs(2) {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(200)
+        };
+        let notify_deadline = deadline.checked_sub(save_reserve).unwrap_or(deadline);
+        let outcome = notify_discord_until(&cfg, &title, RED, &lines, notify_deadline, NOTIFY_ATTEMPTS);
         match outcome {
             NotifyResult::Posted { attempts } => {
                 if attempts > 1 {
