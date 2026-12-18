@@ -1,0 +1,786 @@
+//! #875 재현: checks 렌더러 경계, 확정·샤드·스테이징, Periods·조 코드·구조 중복,
+//! NaN·표기 정규화, 입력·출력 겹침, 권한·FIFO·트랜잭션.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TmpDir(PathBuf);
+
+impl TmpDir {
+    fn new(tag: &str) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!("klaw_emit_875_{}_{}_{}", tag, std::process::id(), n));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        TmpDir(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bin() -> &'static str {
+    static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("CARGO_BIN_EXE_klaw-emit").unwrap())
+}
+
+fn kernel() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC")
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn one_art() -> &'static str {
+    r#"{"code":1000,"deleted":false,"paras":[]}"#
+}
+
+fn law_with(id: &str, name: &str, kind: &str, context: &str, articles: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","kind":"{kind}","sha256":"1111222233334444","effective":"20260101","context":{context},"articles":[{articles}],"annexes":[]}}"#
+    )
+}
+
+fn good_law() -> String {
+    law_with("000001", "시험법", "법률", "false", one_art())
+}
+
+fn run_emit(dir: &Path, laws: &str, refs: &str, faults: &str) -> Output {
+    fs::write(dir.join("laws.jsonl"), laws).unwrap();
+    fs::write(dir.join("refs.jsonl"), refs).unwrap();
+    fs::write(dir.join("faults.jsonl"), faults).unwrap();
+    Command::new(bin())
+        .arg("--laws")
+        .arg(dir.join("laws.jsonl"))
+        .arg("--refs")
+        .arg(dir.join("refs.jsonl"))
+        .arg("--faults")
+        .arg(dir.join("faults.jsonl"))
+        .arg("--out")
+        .arg(dir.join("out"))
+        .arg("--kernel")
+        .arg(kernel())
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap()
+}
+
+fn run_checks_files(tmp: &TmpDir, files: &[(&str, &str)], mutations: Option<&Path>) -> Output {
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+    for name in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+        let mut text = String::new();
+        for (k, v) in files {
+            if *k == name {
+                text.push_str(v);
+            }
+        }
+        fs::write(input.join(format!("{name}.jsonl")), text).unwrap();
+    }
+    let mut c = Command::new(bin());
+    c.arg("checks")
+        .arg("--in")
+        .arg(&input)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--jobs")
+        .arg("1");
+    if let Some(m) = mutations {
+        c.arg("--mutations").arg(m);
+    }
+    c.output().unwrap()
+}
+
+fn run_shards(dir: &Path, mods_json: &str) -> Output {
+    let mods = dir.join("mods.json");
+    fs::write(&mods, mods_json).unwrap();
+    Command::new(bin())
+        .arg("shards")
+        .arg("--mods")
+        .arg(&mods)
+        .arg("--out")
+        .arg(dir.join("out"))
+        .output()
+        .unwrap()
+}
+
+fn all_lean(dir: &Path) -> String {
+    fn walk(p: &Path, out: &mut String) {
+        if p.is_dir() {
+            for e in fs::read_dir(p).unwrap().flatten() {
+                walk(&e.path(), out);
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+            if let Ok(t) = fs::read_to_string(p) {
+                out.push_str(&t);
+                out.push('\n');
+            }
+        }
+    }
+    let mut s = String::new();
+    walk(&dir.join("out/lean/KLawC/Laws"), &mut s);
+    walk(&dir.join("out/lean/KLawC/Refs"), &mut s);
+    for name in ["Dates.lean", "Periods.lean"] {
+        let p = dir.join("out/lean/KLawC").join(name);
+        if let Ok(t) = fs::read_to_string(&p) {
+            s.push_str(&t);
+            s.push('\n');
+        }
+    }
+    s
+}
+
+const WIN_WHY: &str = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)";
+
+// ------------------------------------------------------------ checks 렌더러
+
+#[test]
+fn checks_reject_nonboolean_condition_flags_and_empty_or_missing_bounds() {
+    let tmp = TmpDir::new("flag-cond");
+    let conflict = r#"{"grade":"C","kind":"의무-금지","scope":"같은 위계","subj":"위원","act":"행위A","a_full":{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[["x","false"]],"excs":[]},"b_full":{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}"#;
+    let out = run_checks_files(&tmp, &[("conflicts", &format!("{conflict}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    let tmp = TmpDir::new("flag-cert");
+    let cert = r#"[{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[["x",2]],"excs":[]},{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}]"#;
+    let out = run_checks_files(&tmp, &[("certs", &format!("{cert}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 역전 구간·열린 점 구간·lo_open 누락
+    let base = |a_extra: &str| {
+        format!(
+            r#"{{"grade":"B","unit":"person","subj":"위원","a":{{"law_name":"갑법","art":1000,"para":1,"text":"A",{a_extra}}},"b":{{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[1,1],"hi":[2,1],"lo_open":false,"hi_open":false}}}}"#
+        )
+    };
+    for (tag, extra) in [
+        ("reversed", r#""lo":[5,1],"hi":[3,1],"lo_open":false,"hi_open":false"#),
+        ("open-point", r#""lo":[3,1],"hi":[3,1],"lo_open":true,"hi_open":false"#),
+        ("missing-open", r#""lo":[0,1],"hi":[2,1]"#),
+    ] {
+        let tmp = TmpDir::new(tag);
+        let row = base(extra);
+        let out = run_checks_files(&tmp, &[("qconf", &format!("{row}\n"))], None);
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn checks_reject_reversed_window_and_missing_deleg_atoms_and_null_acts() {
+    let tmp = TmpDir::new("window-rev");
+    let row = format!(
+        r#"{{"why":"{WIN_WHY}","win":{{"kind":"기간","pos":"a","neg":"b","wa":[0,10],"wb":[20,10],"t":5}},"a":{{"law":"갑법","art":"제1조","text":"A"}},"b":{{"law":"을법","art":"제2조","text":"B"}}}}"#
+    );
+    let out = run_checks_files(&tmp, &[("res_pairs", &format!("{row}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("역전"), "{}", stderr(&out));
+
+    let fit_row = |deleg: &str, conds: &str| {
+        format!(
+            r#"{{"why":"적합 해소","act":"행위A","a_full":{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":{conds},"excs":[],"deleg":{deleg}}},"b_full":{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}}}"#
+        )
+    };
+    for (tag, deleg, conds) in [
+        ("empty-deleg", "[]", "[]"),
+        ("null-deleg", "null", "[]"),
+        ("not-in-conds", r#"["D"]"#, "[]"),
+    ] {
+        let tmp = TmpDir::new(tag);
+        let row = fit_row(deleg, conds);
+        let out = run_checks_files(&tmp, &[("res_pairs", &format!("{row}\n"))], None);
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+    let tmp = TmpDir::new("deleg-ok");
+    let row = fit_row(r#"["D"]"#, r#"[["D",false]]"#);
+    let out = run_checks_files(&tmp, &[("res_pairs", &format!("{row}\n"))], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // act null + 규범 act 누락
+    let tmp = TmpDir::new("act-null");
+    let conflict = r#"{"grade":"C","kind":"의무-금지","scope":"같은 위계","subj":"위원","act":null,"a_full":{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","conds":[],"excs":[]},"b_full":{"law_name":"을법","art":2000,"text":"B","mod":"PROH","conds":[],"excs":[]}}"#;
+    let out = run_checks_files(&tmp, &[("conflicts", &format!("{conflict}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 조건 원자 null
+    let tmp = TmpDir::new("atom-null");
+    let conflict = r#"{"grade":"C","kind":"의무-금지","scope":"같은 위계","subj":"위원","act":"행위A","a_full":{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[null,false]],"excs":[]},"b_full":{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}"#;
+    let out = run_checks_files(&tmp, &[("conflicts", &format!("{conflict}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn checks_reject_missing_law_delegates_and_farkas_without_constraints_and_bad_labels() {
+    let tmp = TmpDir::new("local-deleg");
+    let typing = r#"{"level":5,"mod":"OBL","law_name":"조례","art":1000,"text":"T","local":{"addr":"resident","art_basis":false,"purpose_basis":false,"hortatory":false,"all_readings":true}}"#;
+    let out = run_checks_files(&tmp, &[("typing", &format!("{typing}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    let tmp = TmpDir::new("farkas-cons");
+    let fk = r#"{"lin":[[[1,0],0]],"lam":["1"],"constraints":[]}"#;
+    let out = run_checks_files(&tmp, &[("farkas", &format!("{fk}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    for (tag, art, item) in [("art-1", "1", "0"), ("art-bool", "true", "0"), ("item-1", "1000", "1")] {
+        let tmp = TmpDir::new(tag);
+        let conflict = format!(
+            r#"{{"grade":"C","kind":"의무-금지","scope":"같은 위계","subj":"위원","act":"행위A","a_full":{{"law_name":"갑법","art":{art},"item":{item},"text":"A","mod":"OBL","act":"행위A","conds":[],"excs":[]}},"b_full":{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}}}"#
+        );
+        let out = run_checks_files(&tmp, &[("conflicts", &format!("{conflict}\n"))], None);
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+}
+
+// ------------------------------------------------------------ checks 확정·샤드·스테이징
+
+#[test]
+#[cfg(unix)]
+fn checks_does_not_swallow_checks_dir_read_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TmpDir::new("checks-readdir-perm");
+    let checks = tmp.path().join("out/lean/KLawC/Checks");
+    fs::create_dir_all(&checks).unwrap();
+    fs::set_permissions(&checks, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&checks).is_ok();
+    let out = run_checks_files(&tmp, &[], None);
+    fs::set_permissions(&checks, fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn checks_certs_second_read_mismatch_is_an_error_not_a_silent_skip() {
+    let cert_line = |text: &str| {
+        format!(
+            r#"[{{"law_name":"갑법","art":1000,"text":"{text}","mod":"OBL","act":"행위A","conds":[],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}]"#
+        )
+    };
+    // 첫 읽기와 둘째 읽기 사이에 certs.jsonl 이 절단되거나 내용이 바뀌는 경우를
+    // FIFO 의 두 번 여는 쓰기로 결정적으로 만든다.
+    for (tag, second) in [("truncated", "".to_string()), ("changed", cert_line("A2"))] {
+        let tmp = TmpDir::new(tag);
+        let input = tmp.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        for name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(input.join(format!("{name}.jsonl")), "").unwrap();
+        }
+        let fifo = input.join("certs.jsonl");
+        let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(st.success());
+        let first_file = tmp.path().join("first.txt");
+        let second_file = tmp.path().join("second.txt");
+        fs::write(&first_file, format!("{}\n", cert_line("A"))).unwrap();
+        fs::write(&second_file, &second).unwrap();
+        // 첫 읽기가 닫힌 뒤에야 둘째 열기를 하도록 잠깐 쉰다(열린 읽기 끝이 있으면
+        // 둘째 쓰기 열기가 막히지 않고 먼저 지나갈 수 있다).
+        let mut writer = Command::new("sh")
+            .arg("-c")
+            .arg(r#"cat "$1" > "$3"; sleep 0.2; cat "$2" > "$3""#)
+            .arg("sh")
+            .arg(&first_file)
+            .arg(&second_file)
+            .arg(&fifo)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = Command::new(bin())
+            .arg("checks")
+            .arg("--in")
+            .arg(&input)
+            .arg("--out")
+            .arg(tmp.path().join("out"))
+            .arg("--jobs")
+            .arg("1")
+            .output()
+            .unwrap();
+        let _ = writer.kill();
+        let _ = writer.wait();
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+        assert!(stderr(&out).contains("certs.jsonl"), "{tag}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn checks_replaces_symlink_modules_and_symbols_and_keeps_live_legacy_stage() {
+    let tmp = TmpDir::new("checks-symlink");
+    let qconf = r#"{"grade":"B","unit":"person","subj":"위원","a":{"law_name":"갑법","art":1000,"para":1,"text":"A","lo":[0,1],"hi":[1,1],"lo_open":false,"hi_open":false},"b":{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[2,1],"hi":[3,1],"lo_open":false,"hi_open":false}}"#;
+    let out = run_checks_files(&tmp, &[("qconf", &format!("{qconf}\n"))], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let q = tmp.path().join("out/lean/KLawC/Checks/Q0000.lean");
+    let sym = tmp.path().join("out/check_symbols.json");
+    assert!(q.is_file() && sym.is_file());
+    let q_text = fs::read_to_string(&q).unwrap();
+    let sym_text = fs::read_to_string(&sym).unwrap();
+
+    let q_target = tmp.path().join("q_target.lean");
+    fs::write(&q_target, &q_text).unwrap();
+    fs::remove_file(&q).unwrap();
+    std::os::unix::fs::symlink(&q_target, &q).unwrap();
+    let sym_target = tmp.path().join("sym_target.json");
+    fs::write(&sym_target, &sym_text).unwrap();
+    fs::remove_file(&sym).unwrap();
+    std::os::unix::fs::symlink(&sym_target, &sym).unwrap();
+
+    // 살아 있는 pid 만 있는 옛 형식 스테이징은 지우지 않는다.
+    let live = tmp.path().join(format!("out/lean/KLawC/Checks.stage-{}", std::process::id()));
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join("A0000.lean"), "진행 중\n").unwrap();
+    let out = run_checks_files(&tmp, &[("qconf", &format!("{qconf}\n"))], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fs::symlink_metadata(&q).unwrap().file_type().is_file(), "모듈 심볼릭 링크가 남았다");
+    assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_file(), "심볼 심볼릭 링크가 남았다");
+    assert_eq!(fs::read_to_string(&q_target).unwrap(), q_text);
+    assert_eq!(fs::read_to_string(&sym_target).unwrap(), sym_text);
+    assert!(live.join("A0000.lean").exists(), "살아 있는 pid 의 옛 형식 스테이징을 지웠다");
+
+    // 비UTF-8 이름의 낡은 .lean 도 정리한다.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = tmp
+            .path()
+            .join("out/lean/KLawC/Checks")
+            .join(std::ffi::OsString::from_vec(b"X\xff.lean".to_vec()));
+        fs::write(&bad, "stale\n").unwrap();
+        let out = run_checks_files(&tmp, &[("qconf", &format!("{qconf}\n"))], None);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(fs::symlink_metadata(&bad).is_err(), "비UTF-8 낡은 모듈이 남았다");
+    }
+}
+
+#[test]
+fn checks_reject_mutations_overlapping_inputs_symbols_and_modules_and_restore_legacy_bak() {
+    let tmp = TmpDir::new("mut-overlap");
+    let qconf = r#"{"grade":"B","unit":"person","subj":"위원","a":{"law_name":"갑법","art":1000,"para":1,"text":"A","lo":[0,1],"hi":[1,1],"lo_open":false,"hi_open":false},"b":{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[2,1],"hi":[3,1],"lo_open":false,"hi_open":false}}"#;
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+    for name in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+        fs::write(input.join(format!("{name}.jsonl")), "").unwrap();
+    }
+    let qconf_row = format!("{qconf}\n");
+    fs::write(input.join("qconf.jsonl"), &qconf_row).unwrap();
+    let conflicts_before = fs::read_to_string(input.join("conflicts.jsonl")).unwrap();
+
+    // 변이 출력이 입력 파일과 같다
+    let out = run_checks_files(&tmp, &[("qconf", &qconf_row)], Some(&input.join("conflicts.jsonl")));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(input.join("conflicts.jsonl")).unwrap(), conflicts_before);
+
+    // 변이 출력이 심볼·모듈 자리와 같다
+    let out = run_checks_files(&tmp, &[("qconf", &qconf_row)], Some(&tmp.path().join("out/check_symbols.json")));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let out = run_checks_files(&tmp, &[("qconf", &qconf_row)], Some(&tmp.path().join("out/lean/KLawC/Checks/Q0000.lean")));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 예전 확정이 남긴 `.bak-*` 는 다음 실행이 되돌리고 새 확정 내용으로 바꾼다.
+    let checks = tmp.path().join("out/lean/KLawC/Checks");
+    fs::create_dir_all(&checks).unwrap();
+    let bak = checks.join("Q0000.lean.bak-999999-123-0-0");
+    fs::write(&bak, "old-bak\n").unwrap();
+    let out = run_checks_files(&tmp, &[("qconf", &qconf_row)], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!bak.exists(), "백업이 남았다");
+    let all_bak = fs::read_dir(&checks)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".bak-"));
+    assert!(!all_bak, "Checks 에 .bak 파일이 남았다");
+}
+
+#[test]
+fn shards_validate_inputs_guard_overlap_and_do_not_apply_partially() {
+    let tmp = TmpDir::new("shards");
+    let shards_dir = tmp.path().join("out/lean/KLawC/Shards");
+    fs::create_dir_all(&shards_dir).unwrap();
+    fs::write(shards_dir.join("S000.lean"), "old-shard\n").unwrap();
+    let top = tmp.path().join("out/lean/KLawC.lean");
+    fs::write(&top, "import old\n").unwrap();
+
+    for bad in [
+        r#"["KLawC.Core","KLawC.Theories","KLawC.Shards.S000"]"#,
+        r#"["KLawC.Core","KLawC.Theories","KLawC.AuditCmd"]"#,
+        r#"["KLawC.Core"]"#,
+        r#"[]"#,
+    ] {
+        let out = run_shards(tmp.path(), bad);
+        assert_eq!(out.status.code(), Some(1), "{bad}: {}", stderr(&out));
+        assert_eq!(fs::read_to_string(&top).unwrap(), "import old\n");
+        assert_eq!(fs::read_to_string(shards_dir.join("S000.lean")).unwrap(), "old-shard\n");
+    }
+
+    // 모듈 목록 파일이 출력 트리 안(최상위 KLawC.lean)이면 읽은 뒤 덮어쓰지 않는다.
+    let overlap = tmp.path().join("out/lean/KLawC.lean");
+    fs::write(&overlap, r#"["KLawC.Core","KLawC.Theories"]"#).unwrap();
+    let out = Command::new(bin())
+        .arg("shards")
+        .arg("--mods")
+        .arg(&overlap)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(&overlap).unwrap(),
+        r#"["KLawC.Core","KLawC.Theories"]"#
+    );
+
+    // 최상위 출력 자리가 디렉터리면 샤드를 먼저 바꾸지 않고 실패한다.
+    fs::write(&top, "import old\n").unwrap();
+    fs::remove_file(&top).unwrap();
+    fs::create_dir_all(&top).unwrap();
+    let out = run_shards(tmp.path(), r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(shards_dir.join("S000.lean")).unwrap(), "old-shard\n");
+    fs::remove_dir_all(&top).unwrap();
+
+    // 성공하면 새 샤드·최상위를 쓰고 낡은 샤드를 지운다.
+    let out = run_shards(tmp.path(), r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let top_text = fs::read_to_string(&top).unwrap();
+    assert!(top_text.contains("import KLawC.Core") && top_text.contains("import KLawC.Shards.S000"), "{top_text}");
+    let s_text = fs::read_to_string(shards_dir.join("S000.lean")).unwrap();
+    assert!(s_text.contains("import KLawC.AuditCmd") && s_text.contains("import KLawC.Laws.B000"), "{s_text}");
+    assert!(!shards_dir.join("S999.lean").exists());
+}
+
+// ------------------------------------------------------------ Periods·조 코드·구조·플래그
+
+#[test]
+fn emit_periods_reject_invalid_dates_bad_mark_and_unknown_or_misnamed_laws() {
+    let law = good_law();
+    let eff = |prom: &str, eff: &str| {
+        format!(
+            r#"{{"grade":"M","kind":"effectiveDate","form":"elapsed","law":"000001","law_name":"시험법","msg":"m","prom":{prom},"eff":{eff},"n":30,"unit":"days"}}"#
+        )
+    };
+    for (tag, f) in [
+        ("bad-prom", eff("[2026,13,40]", "[2026,3,1]")),
+        ("bad-eff", eff("[2026,1,1]", "[2026,2,30]")),
+        ("missing-law", eff("[2026,1,1]", "[2026,1,2]").replace("\"law\":\"000001\"", "\"law\":\"999999\"")),
+        ("wrong-name", eff("[2026,1,1]", "[2026,1,2]").replace("\"law_name\":\"시험법\"", "\"law_name\":\"다른법\"")),
+    ] {
+        let tmp = TmpDir::new(tag);
+        let out = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{f}\n"));
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+
+    let pe = |mark: &str| {
+        format!(
+            r#"{{"grade":"M","kind":"provisionExpired","law":"000001","law_name":"시험법","expires":[2020,1,1],"basis":[2026,1,1],"prom":[2019,1,1],"mark":{mark},"msg":"m"}}"#
+        )
+    };
+    for (tag, m) in [("mark-zero", "0"), ("mark-false", "false"), ("mark-empty-list", "[]"), ("mark-empty-str", "\"\"")] {
+        let tmp = TmpDir::new(tag);
+        let out = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{}\n", pe(m)));
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+    let tmp = TmpDir::new("mark-null-ok");
+    let out = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{}\n", pe("null")));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(all_lean(tmp.path()).contains("theorem p_"));
+}
+
+#[test]
+fn emit_rejects_out_of_range_article_codes_unvalidated_coordinates_and_duplicate_children() {
+    // 법령 조 코드 999
+    let tmp = TmpDir::new("law-art-999");
+    let l = law_with("000001", "시험법", "법률", "false", r#"{"code":999,"deleted":false,"paras":[]}"#);
+    let out = run_emit(tmp.path(), &format!("{l}\n"), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 인용 src_art 0 / dst_art 999
+    for (tag, src_art, dst_art) in [("src0", "0", "1000"), ("dst999", "1000", "999")] {
+        let tmp = TmpDir::new(tag);
+        let r = format!(
+            r#"{{"status":"ok","src":"000001","src_art":{src_art},"dst":"000001","dst_name":"시험법","dst_art":{dst_art},"dst_para":0,"dst_item":0}}"#
+        );
+        let out = run_emit(tmp.path(), &format!("{}\n", good_law()), &format!("{r}\n"), "");
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+
+    // 결함 dst_art 0 / 999
+    for (tag, dst_art) in [("fault-dst0", "0"), ("fault-dst999", "999")] {
+        let tmp = TmpDir::new(tag);
+        let f = format!(
+            r#"{{"grade":"A","kind":"danglingArticle","law":"000001","art":1000,"dst":"000001","dst_art":{dst_art},"msg":"x","quote":"y"}}"#
+        );
+        let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+
+    // 결함의 안 쓰는 좌표 필드도 형식 검사
+    for (tag, extra) in [
+        ("f-para-x", r#""para":"x""#),
+        ("f-dstpara-list", r#""dst_para":[]"#),
+        ("f-dstitem-dict", r#""dst_item":{}"#),
+    ] {
+        let tmp = TmpDir::new(tag);
+        let f = format!(
+            r#"{{"grade":"A","kind":"danglingArticle","law":"000001","art":1000,"dst":"000001","dst_art":1000,{extra},"msg":"x","quote":"y"}}"#
+        );
+        let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+    let tmp = TmpDir::new("dup-dstart-x");
+    let f = r#"{"grade":"A","kind":"duplicateArticle","law":"000001","art":1000,"dst_art":"x","msg":"x"}"#;
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 문자열 "0" dst_para 는 정수 0 과 같은 항 무관 명제다
+    let tmp = TmpDir::new("dstpara-str0");
+    let f = r#"{"grade":"A","kind":"danglingItem","law":"000001","art":1000,"dst":"000001","dst_art":1000,"dst_para":"0","dst_item":1000,"msg":"x","quote":"y"}"#;
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = all_lean(tmp.path());
+    assert!(all.contains(".hasItemAny 1000 1000"), "{all}");
+    assert!(!all.contains(".livePara"), "{all}");
+
+    // 같은 번호 항·호가 서로 다른 구조를 합치지 않는다
+    let dup_para = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]},{"no":1,"deleted":false,"items":[{"no":2}]}]}"#;
+    let tmp = TmpDir::new("dup-para-conflict");
+    let l = law_with("000001", "시험법", "법률", "false", dup_para);
+    let out = run_emit(tmp.path(), &format!("{l}\n"), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    let dup_item = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]},{"no":1,"subs":[{"no":2}]}]}]}"#;
+    let tmp = TmpDir::new("dup-item-conflict");
+    let l = law_with("000001", "시험법", "법률", "false", dup_item);
+    let out = run_emit(tmp.path(), &format!("{l}\n"), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn emit_rejects_all_context_empty_meta_numbers_for_flags_huge_nats_and_bad_kernel_tree() {
+    // 전부 문맥 전용
+    let tmp = TmpDir::new("all-context");
+    let ctx_law = law_with("000001", "문맥법", "법률", "true", one_art());
+    let out = run_emit(tmp.path(), &format!("{ctx_law}\n"), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!tmp.path().join("out/lean/lakefile.toml").exists());
+
+    // 빈 이름·법종·시행일·조문 목록
+    let bad_laws = [
+        ("empty-name", good_law().replace("\"name\":\"시험법\"", "\"name\":\"\"")),
+        ("empty-kind", good_law().replace("\"kind\":\"법률\"", "\"kind\":\"\"")),
+        ("empty-eff", good_law().replace("\"effective\":\"20260101\"", "\"effective\":\"\"")),
+        ("empty-articles", law_with("000001", "시험법", "법률", "false", "")),
+        ("context-num", good_law().replace("\"context\":false", "\"context\":2")),
+        (
+            "deleted-float",
+            law_with(
+                "000001",
+                "시험법",
+                "법률",
+                "false",
+                r#"{"code":1000,"deleted":0.5,"paras":[]}"#,
+            ),
+        ),
+        (
+            "huge-code",
+            law_with(
+                "000001",
+                "시험법",
+                "법률",
+                "false",
+                &format!(r#"{{"code":"{}","deleted":false,"paras":[]}}"#, "1".repeat(70)),
+            ),
+        ),
+    ];
+    for (tag, law) in bad_laws {
+        let tmp = TmpDir::new(tag);
+        let out = run_emit(tmp.path(), &format!("{law}\n"), "", "");
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", stderr(&out));
+    }
+
+    // 결함 kernel 숫자
+    let tmp = TmpDir::new("kernel-num");
+    let f = r#"{"grade":"M","kernel":-1,"kind":"danglingArticle","law":"000001","art":1000,"dst":"000001","dst_art":9999,"msg":"x","quote":"y"}"#;
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 기간 n 거대 Nat
+    let tmp = TmpDir::new("huge-period-n");
+    let f = format!(
+        r#"{{"grade":"M","kind":"effectiveDate","form":"elapsed","law":"000001","law_name":"시험법","msg":"m","prom":[2020,1,1],"eff":[2020,1,2],"n":"{}","unit":"days"}}"#,
+        "9".repeat(70)
+    );
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 커널 루트 추가 .lean 과 하위 심볼릭 링크 디렉터리
+    let mk_kernel = |tag: &str| {
+        let tmp = TmpDir::new(tag);
+        let k = tmp.path().join("kernel");
+        fs::create_dir_all(k.join("Core")).unwrap();
+        fs::create_dir_all(k.join("Theories")).unwrap();
+        for f in ["Core.lean", "Theories.lean", "AuditCmd.lean"] {
+            fs::write(k.join(f), "-- 시험\n").unwrap();
+        }
+        fs::write(k.join("Core/Refs.lean"), "-- 시험\n").unwrap();
+        fs::write(k.join("Theories/Fit.lean"), "-- 시험\n").unwrap();
+        fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+        fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+        fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+        (tmp, k)
+    };
+    let (tmp, k) = mk_kernel("kernel-extra-root");
+    fs::write(k.join("Extra.lean"), "-- 추가\n").unwrap();
+    let out = Command::new(bin())
+        .arg("--laws").arg(tmp.path().join("laws.jsonl"))
+        .arg("--refs").arg(tmp.path().join("refs.jsonl"))
+        .arg("--faults").arg(tmp.path().join("faults.jsonl"))
+        .arg("--out").arg(tmp.path().join("out"))
+        .arg("--kernel").arg(&k)
+        .arg("--jobs").arg("1")
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    fs::remove_file(k.join("Extra.lean")).unwrap();
+    #[cfg(unix)]
+    {
+        let real = tmp.path().join("linked-dir");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, k.join("Core/Linked")).unwrap();
+        let out = Command::new(bin())
+            .arg("--laws").arg(tmp.path().join("laws.jsonl"))
+            .arg("--refs").arg(tmp.path().join("refs.jsonl"))
+            .arg("--faults").arg(tmp.path().join("faults.jsonl"))
+            .arg("--out").arg(tmp.path().join("out"))
+            .arg("--kernel").arg(&k)
+            .arg("--jobs").arg("1")
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    }
+}
+
+// ------------------------------------------------------------ NaN·표기 정규화·겹침·권한
+
+#[test]
+fn nan_is_rejected_as_any_key_and_float_symbol_is_canonical() {
+    // 인용 대상 NaN
+    let tmp = TmpDir::new("ref-nan");
+    let r = r#"{"status":"ok","src":"000001","src_art":1000,"dst":NaN,"dst_name":"시험법","dst_art":1000,"dst_para":0,"dst_item":0}"#;
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), &format!("{r}\n"), "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 결함 대상 NaN
+    let tmp = TmpDir::new("fault-nan");
+    let f = r#"{"grade":"A","kind":"danglingArticle","law":"000001","art":1000,"dst":NaN,"dst_art":1000,"msg":"x","quote":"y"}"#;
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 원자 NaN
+    let tmp = TmpDir::new("atom-nan");
+    let conflict = r#"{"grade":"C","kind":"의무-금지","scope":"같은 위계","subj":"위원","act":"행위A","a_full":{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[NaN,false]],"excs":[]},"b_full":{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}"#;
+    let out = run_checks_files(&tmp, &[("conflicts", &format!("{conflict}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // 심볼 JSON 은 1.50 과 1.5 를 한 원자·정규 표기로 합친다.
+    let tmp = TmpDir::new("sym-float");
+    let cert = |a_val: &str| {
+        format!(
+            r#"[{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[{a_val},false]],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}]"#
+        )
+    };
+    let rows = format!("{}\n{}\n", cert("1.50"), cert("1.5"));
+    let out = run_checks_files(&tmp, &[("certs", &rows)], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let sym = fs::read_to_string(tmp.path().join("out/check_symbols.json")).unwrap();
+    assert!(sym.contains("\"0\": 1.5"), "{sym}");
+    assert!(!sym.contains("1.50"), "{sym}");
+    assert!(!sym.contains("\"1\": "), "같은 원자가 번호 둘로 갈렸다: {sym}");
+}
+
+#[test]
+fn emit_rejects_mods_inside_output_and_dates_removal_directory_before_writing() {
+    let tmp = TmpDir::new("emit-mods-overlap");
+    let mods = tmp.path().join("out/lean/KLawC.lean");
+    fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+    let out = Command::new(bin())
+        .arg("--laws").arg(tmp.path().join("laws.jsonl"))
+        .arg("--refs").arg(tmp.path().join("refs.jsonl"))
+        .arg("--faults").arg(tmp.path().join("faults.jsonl"))
+        .arg("--out").arg(tmp.path().join("out"))
+        .arg("--mods").arg(&mods)
+        .arg("--kernel").arg(kernel())
+        .arg("--jobs").arg("1")
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!mods.exists(), "출력 트리 안 --mods 경로를 막지 않았다");
+
+    // Dates.lean 제거 대상이 디렉터리이면 다른 출력을 쓰기 전에 멈춘다.
+    let tmp = TmpDir::new("dates-dir");
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let lake_before = fs::read_to_string(tmp.path().join("out/lean/lakefile.toml")).unwrap();
+    let dates_dir = tmp.path().join("out/lean/KLawC/Dates.lean");
+    fs::create_dir_all(&dates_dir).unwrap();
+    fs::write(dates_dir.join("keep.txt"), "x").unwrap();
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(dates_dir.is_dir());
+    assert_eq!(fs::read_to_string(tmp.path().join("out/lean/lakefile.toml")).unwrap(), lake_before);
+}
+
+#[test]
+#[cfg(unix)]
+fn output_permissions_drop_special_bits_and_non_regular_outputs_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TmpDir::new("perm-special");
+    let f1 = r#"{"grade":"M","kind":"invalidDate","law":"000001","date":[2026,2,30]}"#;
+    let f2 = r#"{"grade":"M","kind":"invalidDate","law":"000001","date":[2026,2,31]}"#;
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f1}\n"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let dates = tmp.path().join("out/lean/KLawC/Dates.lean");
+    fs::set_permissions(&dates, fs::Permissions::from_mode(0o4600)).unwrap();
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f2}\n"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let mode = fs::metadata(&dates).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    assert_eq!(mode & 0o7000, 0, "특수 비트가 새 파일에 이어졌다: {mode:o}");
+
+    // 출력 자리가 FIFO 면 읽기에서 멈추지 않고 오류다.
+    let tmp = TmpDir::new("fifo-out");
+    let lean = tmp.path().join("out/lean");
+    fs::create_dir_all(&lean).unwrap();
+    let fifo = lean.join("lakefile.toml");
+    let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(st.success());
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // --mods 자리가 FIFO 면 읽기에서 멈추지 않고 오류다.
+    let tmp = TmpDir::new("fifo-mods");
+    let mods_fifo = tmp.path().join("mods.json");
+    let st = Command::new("mkfifo").arg(&mods_fifo).status().unwrap();
+    assert!(st.success());
+    fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+    let out = Command::new(bin())
+        .arg("--laws").arg(tmp.path().join("laws.jsonl"))
+        .arg("--refs").arg(tmp.path().join("refs.jsonl"))
+        .arg("--faults").arg(tmp.path().join("faults.jsonl"))
+        .arg("--out").arg(tmp.path().join("out"))
+        .arg("--mods").arg(&mods_fifo)
+        .arg("--kernel").arg(kernel())
+        .arg("--jobs").arg("1")
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}

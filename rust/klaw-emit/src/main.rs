@@ -126,6 +126,10 @@ fn main_shards(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
         }
     }
     let (Some(mods), Some(out)) = (mods, out) else { usage() };
+    // 모듈 목록 파일이 출력 트리 안이면 읽은 뒤 최상위 파일 등으로 덮어쓰거나 정리된다. 막는다(#875).
+    if klaw_emit::path_is_within(&mods, &out.join("lean")) {
+        die(format!("--mods 경로가 출력 디렉터리 안에 있다: {}", mods.display()));
+    }
     let text = std::fs::read_to_string(&mods).unwrap_or_else(|e| die(format!("{}: {}", mods.display(), e)));
     let v = klaw_emit::pyval::parse_json(text.trim()).unwrap_or_else(|e| die(e));
     // 모듈 목록 원소는 문자열만 받는다. 숫자·null 을 파이썬 문자열 변환으로 바꾸지 않는다.
@@ -216,11 +220,15 @@ fn main() {
     }
     let (Some(laws), Some(refs), Some(faults), Some(out)) = (laws, refs, faults, out) else { usage() };
     // --mods 가 입력 파일과 같은 경로면 그 입력을 덮어쓴다. 막는다(#823).
+    // 출력 나무 안이면 생성 모듈·커널 복사본을 덮어쓰므로 그 자리도 막는다(#875).
     if let Some(p) = &mods_out {
         for (name, input) in [("--laws", &laws), ("--refs", &refs), ("--faults", &faults)] {
             if same_file(p, input) {
                 die(format!("--mods 경로가 {} 입력과 같다: {}", name, p.display()));
             }
+        }
+        if klaw_emit::path_is_within(p, &out.join("lean")) {
+            die(format!("--mods 경로가 출력 디렉터리 안에 있다: {}", p.display()));
         }
     }
     let pool = pool(jobs);
