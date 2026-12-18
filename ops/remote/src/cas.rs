@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -674,23 +674,67 @@ impl ContentStore {
         fs::metadata(self.part_path(upload_id)).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// 잠근 파일이 아직 경로에 붙어 있는지 본다. finalize 가 지운 뒤 잠금을 잡으면
+    /// 링크 해제된 inode 에 쓰게 되므로, 경로의 (dev, ino) 와 대조한다.
+    fn still_linked(p: &Path, f: &fs::File) -> bool {
+        let Ok(fm) = f.metadata() else { return false };
+        match fs::metadata(p) {
+            Ok(pm) => pm.dev() == fm.dev() && pm.ino() == fm.ino(),
+            Err(_) => false,
+        }
+    }
+
     pub fn append_chunk(&self, upload_id: &str, offset: u64, chunk: &[u8]) -> Result<u64, String> {
         let p = self.part_path(upload_id);
-        let cur = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        if offset != cur {
-            return Err(format!("offset mismatch: expected={cur} got={offset}"));
+        // offset 검사와 append 사이를 잠금으로 묶는다 (#911). finalize 도 같은 잠금을 잡는다.
+        // 완료된 upload_id 에 늦은 청크(offset > 0)가 오면 빈 .part 를 만들지 않는다.
+        for _ in 0..4 {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).custom_flags(libc::O_NOFOLLOW);
+            if offset == 0 {
+                opts.create(true);
+            }
+            let mut f = match opts.open(&p) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && offset > 0 => {
+                    return Err(format!("offset mismatch: expected=0 got={offset}"));
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            crate::fsatom::flock_exclusive(&f).map_err(|e| e.to_string())?;
+            if !Self::still_linked(&p, &f) {
+                // finalize 가 지운 파일이다. offset 0 이면 새 업로드로 다시 열고,
+                // 아니면 늦은 청크이므로 오류로 돌려준다(유실된 채 Ok 를 내지 않는다).
+                if offset == 0 {
+                    continue;
+                }
+                return Err("upload already finalized".into());
+            }
+            let cur = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset != cur {
+                // offset 0 재시작이 아닌데 방금 만든 빈 파일이면 남기지 않는다.
+                if cur == 0 && offset > 0 {
+                    let _ = fs::remove_file(&p);
+                }
+                return Err(format!("offset mismatch: expected={cur} got={offset}"));
+            }
+            let next_len = cur
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "upload size overflow".to_string())?;
+            if next_len > MAX_ARCHIVE_COMPRESSED_BYTES {
+                return Err(format!(
+                    "upload exceeds compressed archive limit: {next_len} > {MAX_ARCHIVE_COMPRESSED_BYTES}"
+                ));
+            }
+            {
+                use std::io::{Seek, SeekFrom};
+                f.seek(SeekFrom::Start(cur)).map_err(|e| e.to_string())?;
+            }
+            f.write_all(chunk).map_err(|e| e.to_string())?;
+            f.sync_data().map_err(|e| e.to_string())?;
+            return Ok(next_len);
         }
-        let next_len = cur
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| "upload size overflow".to_string())?;
-        if next_len > MAX_ARCHIVE_COMPRESSED_BYTES {
-            return Err(format!(
-                "upload exceeds compressed archive limit: {next_len} > {MAX_ARCHIVE_COMPRESSED_BYTES}"
-            ));
-        }
-        let mut f = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
-        f.write_all(chunk).map_err(|e| e.to_string())?;
-        Ok(next_len)
+        Err("upload file kept being replaced".into())
     }
 
     pub fn finalize_upload(
@@ -701,25 +745,57 @@ impl ContentStore {
         worker: &str,
     ) -> PutResponse {
         let p = self.part_path(upload_id);
-        let data = match fs::read(&p) {
-            Ok(d) => d,
-            Err(_) => {
-                let mut ex = BTreeMap::new();
-                ex.insert("reason", "missing upload".into());
-                self.log_audit("reject", shard_id, worker, ex);
-                return PutResponse {
-                    ok: false,
-                    status: "rejected".into(),
-                    sha256: None,
-                    shas: vec![],
-                    reason: Some("missing upload".into()),
-                };
+        // append_chunk 와 같은 배타 잠금 아래에서 읽고 지운다. 잠금 없이 읽으면
+        // 쓰는 중인 반쪽 파일을 읽어 영구 거절하거나, 지운 뒤 append 가
+        // 링크 해제된 inode 에 쓰고 Ok 를 받는 경합이 생긴다.
+        let mut locked: Option<fs::File> = None;
+        let mut data: Option<Vec<u8>> = None;
+        for _ in 0..4 {
+            let mut f = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&p)
+            {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            if crate::fsatom::flock_exclusive(&f).is_err() {
+                break;
             }
+            if !Self::still_linked(&p, &f) {
+                continue;
+            }
+            use std::io::{Seek, SeekFrom};
+            let mut buf = Vec::new();
+            let read_ok = f.seek(SeekFrom::Start(0)).is_ok() && f.read_to_end(&mut buf).is_ok();
+            if read_ok {
+                data = Some(buf);
+                locked = Some(f);
+            }
+            break;
+        }
+        let Some(data) = data else {
+            let mut ex = BTreeMap::new();
+            ex.insert("reason", "missing upload".into());
+            self.log_audit("reject", shard_id, worker, ex);
+            return PutResponse {
+                ok: false,
+                status: "rejected".into(),
+                sha256: None,
+                shas: vec![],
+                reason: Some("missing upload".into()),
+            };
         };
         // 영구 거절(rejected)이나 일시 저장소 I/O 오류(io_error) 시에는 스테이징 파일을 유지한다 (#539, #622).
         let res = self.put_result(shard_id, &data, expected_sha256, worker);
         if res.status != "rejected" && res.status != "io_error" {
-            let _ = fs::remove_file(&p);
+            // 잠금을 쥔 채 지운다. 대기 중인 append 는 잠금을 잡은 뒤 링크 해제를 보고 오류를 낸다.
+            if let Some(f) = &locked {
+                if Self::still_linked(&p, f) {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         }
         res
     }
@@ -768,8 +844,7 @@ impl ContentStore {
             .and_then(|_| fs::read(&bp).ok())
             .is_some_and(|b| verify_archive_bytes(&b, &expected_norm).0);
         if !existing_valid {
-            let tmp = bp.with_extension("tmp");
-            if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &bp)) {
+            if let Err(e) = crate::fsatom::write_atomic(&bp, data) {
                 let reason = format!("write blob failed: {e}");
                 let mut ex = BTreeMap::new();
                 ex.insert("reason", reason.clone());
@@ -858,12 +933,10 @@ impl ContentStore {
             "determinism_failed"
         };
 
-        let tmp_m = mp.with_extension("tmp");
         let meta_res = serde_json::to_string(&meta)
             .map_err(|e| format!("serialize shard meta failed: {e}"))
             .and_then(|text| {
-                fs::write(&tmp_m, text)
-                    .and_then(|_| fs::rename(&tmp_m, &mp))
+                crate::fsatom::write_atomic_str(&mp, &text)
                     .map_err(|e| format!("write shard meta failed: {e}"))
             });
         if let Err(reason) = meta_res {
@@ -944,11 +1017,15 @@ impl ResultBuffer {
         data: &[u8],
         sha256: &str,
     ) -> Result<PathBuf, String> {
+        // flush 의 삭제와 겹쳐 새로 넣은 항목을 지우는 일이 없도록 버퍼 전체를 직렬화한다 (#911).
+        let _g = self.lock_buffer()?;
         let key = &sha256_hex(format!("{job_id}:{shard_id}:{sha256}").as_bytes())[..24];
         let blob_name = format!("{key}.tar.gz");
         let blob = self.root.join(&blob_name);
         let meta = self.root.join(format!("{key}.json"));
-        fs::write(&blob, data).map_err(|e| e.to_string())?;
+        // 키가 결정적이므로 재enqueue 가 이미 meta 가 참조하는 blob 을 제자리에서 절삭하지 않도록
+        // 고유 임시 파일에 fsync 하고 rename 으로 통째로 바꾼다 (#911).
+        crate::fsatom::write_atomic(&blob, data)?;
         let item = BufferedItem {
             job_id: job_id.to_string(),
             shard_id: shard_id.to_string(),
@@ -958,11 +1035,22 @@ impl ResultBuffer {
             blob: blob_name,
             created_at: now_secs(),
         };
-        let tmp = meta.with_extension("tmp");
         let text = serde_json::to_string(&item).map_err(|e| e.to_string())?;
-        fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &meta).map_err(|e| e.to_string())?;
+        crate::fsatom::write_atomic_str(&meta, &text)?;
         Ok(meta)
+    }
+
+    fn lock_buffer(&self) -> Result<fs::File, String> {
+        let p = self.root.join(".buffer.lock");
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+            .map_err(|e| format!("open {}: {e}", p.display()))?;
+        crate::fsatom::flock_exclusive(&f).map_err(|e| format!("flock {}: {e}", p.display()))?;
+        Ok(f)
     }
 
     fn list_meta_files(&self) -> Vec<PathBuf> {
@@ -1066,6 +1154,13 @@ impl ResultBuffer {
     where
         F: FnMut(&BufferedItem, &[u8]) -> Result<PutResponse, String>,
     {
+        let _g = match self.lock_buffer() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("result buffer: flush lock failed: {e}");
+                return (0, self.count());
+            }
+        };
         let mut sent = 0;
         for mp in self.list_meta_files() {
             let (bp, item) = match self.inspect_entry(&mp) {

@@ -879,6 +879,18 @@ fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) 
     }
 }
 
+fn acquire_cache_dir_lock(cache_dir: Option<&str>) -> R<Option<DirLock>> {
+    let Some(cd) = cache_dir.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(cd);
+    fs::create_dir_all(&dir).map_err(e("cache_dir"))?;
+    let lock = DirLock::try_acquire(&dir).map_err(|m| {
+        format!("다른 빌드가 같은 영속 캐시를 쓰고 있습니다 ({}): {m}", dir.display())
+    })?;
+    Ok(Some(lock))
+}
+
 /// `--cache-dir` / `KLAW_CACHE_DIR` 가 지정된 경우 `$out` 밖의 영속 캐시로 `parse_cache` 와 `sem/` 을 분리한다 (#387).
 /// 쓰는 동안의 사용 잠금을 돌려주며, 빌드가 끝날 때까지 들고 있어야 다른 빌드의 GC 가 지우지 않는다 (#865).
 fn prepare_persistent_cache(
@@ -1350,20 +1362,7 @@ fn write_bytes(p: &Path, b: &[u8]) -> R<()> {
 /// 산출물을 임시 파일에 쓰고 이름을 바꿔 원자적으로 갱신한다.
 /// 실패해도 기존 산출물은 보존한다 (#876).
 fn write_atomic(path: &Path, data: &[u8]) -> R<()> {
-    let tmp = unique_tmp_path(path);
-    let res: R<()> = (|| {
-        let mut f = create_new_file(&tmp)?;
-        f.write_all(data).map_err(e("write"))?;
-        f.flush().map_err(e("flush"))?;
-        drop(f);
-        fs::rename(&tmp, path).map_err(e("rename"))?;
-        Ok(())
-    })();
-    if let Err(msg) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("{}: {msg}", path.display()));
-    }
-    Ok(())
+    write_bytes_atomic(path, data)
 }
 
 /// 상태 파일용: 실패하면 이전 성공 상태가 남지 않도록 기존 상태 파일을 무효화한다 (#865).
@@ -1386,6 +1385,48 @@ fn invalidate_status_file(path: &Path) {
     }
     let _ = fs::remove_file(path);
     let _ = fs::OpenOptions::new().create_new(true).write(true).open(path);
+}
+
+/// 같은 디렉터리 고유 임시 파일에 쓰고 fsync 한 뒤 rename 한다 (#911).
+fn write_bytes_atomic(p: &Path, b: &[u8]) -> R<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = STATUS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = p.as_os_str().to_owned();
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        let mut f = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(format!("{}: {e}", tmp.display()));
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        };
+        let res = (|| -> R<()> {
+            f.write_all(b).map_err(|x| format!("{}: {x}", tmp.display()))?;
+            f.sync_all().map_err(|x| format!("{}: {x}", tmp.display()))?;
+            drop(f);
+            fs::rename(&tmp, p).map_err(|x| format!("{}: {x}", p.display()))?;
+            if let Some(parent) = p.parent() {
+                if let Ok(df) = fs::File::open(parent) {
+                    let _ = df.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return res;
+    }
+    Err(last_err.unwrap_or_else(|| format!("{}: 임시 파일 경로 확보 실패", p.display())))
 }
 
 fn lines(p: &Path) -> R<BufReader<File>> {
@@ -5778,6 +5819,14 @@ fn run_full(argv: &[String]) -> i32 {
             return 1;
         }
     };
+    // 같은 영속 캐시를 공유하는 다른 out 빌드와의 GC·레코드 삭제 경합을 막는다 (#911).
+    let _cache_lock = match acquire_cache_dir_lock(cache_dir.as_deref()) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("klaw-build full: {msg}");
+            return 1;
+        }
+    };
     if date.is_empty() {
         if let Some(name) = snap_p.file_name().and_then(|s| s.to_str()) {
             date = path_date(name);
@@ -6963,6 +7012,17 @@ fn main() {
             std::process::exit(1)
         }
     };
+    let cache_dir_opt = a
+        .cache_dir
+        .clone()
+        .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
+    let _cache_lock = match acquire_cache_dir_lock(cache_dir_opt.as_deref()) {
+        Ok(l) => l,
+        Err(m) => {
+            eprintln!("klaw-build: {m}");
+            std::process::exit(1);
+        }
+    };
     let mut b = match Build::new(a, env) {
         Ok(x) => x,
         Err(m) => {
@@ -7509,6 +7569,20 @@ mod tests {
         assert!(DirLock::try_acquire(&dir).is_err());
         drop(l1);
         let _l2 = DirLock::try_acquire(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #911: out 이 달라도 같은 영속 캐시를 공유하는 두 빌드는 동시에 돌면 GC·레코드 삭제가 겹친다.
+    #[test]
+    fn issue_911_shared_cache_dir_lock_excludes_second_build() {
+        let dir = mk_temp_dir("cache_lock");
+        let cache = dir.join("cache");
+        let cache_s = cache.to_string_lossy().into_owned();
+        let l1 = acquire_cache_dir_lock(Some(&cache_s)).unwrap();
+        #[cfg(unix)]
+        assert!(acquire_cache_dir_lock(Some(&cache_s)).is_err());
+        drop(l1);
+        let _l2 = acquire_cache_dir_lock(Some(&cache_s)).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

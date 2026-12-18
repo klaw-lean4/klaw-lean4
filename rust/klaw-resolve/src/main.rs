@@ -420,6 +420,8 @@ fn file_shapes(paths: &[PathBuf]) -> Result<Vec<Option<bool>>, Failure> {
 // ------------------------------------------------------------ 산출물 쓰기
 
 /// 출력 하나. 임시 파일에 쓰고, 모두 성공한 뒤에야 제자리로 옮긴다 (#762).
+/// `remove_only` 는 `--annex` 없이 재실행할 때 남는 옛 `annex.jsonl` 처럼 지워야 할 자리를 뜻한다 (#861):
+/// 다른 산출물과 같은 백업·되돌리기 절차로 옮겼다가 지우므로, 도중에 실패하면 옛 파일이 되살아난다.
 struct OutFile {
     target: PathBuf,
     tmp: PathBuf,
@@ -427,9 +429,14 @@ struct OutFile {
     backup: Option<PathBuf>,
     w: Option<BufWriter<std::fs::File>>,
     committed: bool,
+    remove_only: bool,
 }
 
 impl OutFile {
+    fn stale(target: PathBuf) -> OutFile {
+        OutFile { target, tmp: PathBuf::new(), backup: None, w: None, committed: false, remove_only: true }
+    }
+
     fn create(dir: &Path, name: &str) -> Result<OutFile, Failure> {
         use std::os::unix::fs::OpenOptionsExt;
         let target = dir.join(name);
@@ -453,6 +460,7 @@ impl OutFile {
                         backup: None,
                         w: Some(BufWriter::with_capacity(1 << 20, f)),
                         committed: false,
+                        remove_only: false,
                     })
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -477,6 +485,9 @@ impl OutFile {
     /// `sync_all` 은 하지 않는다: 보장하려는 것은 "깨진 산출물을 남기지 않는다"이고,
     /// 그것은 rename 의 원자성으로 족하다. 수십 MB 산출물을 shard 마다 fsync 하면 빌드가 몇 배 느려진다.
     fn finish(&mut self) -> Result<(), Failure> {
+        if self.remove_only {
+            return Ok(());
+        }
         let mut w = self.w.take().expect("한 번만 마감");
         w.flush().map_err(|e| fail(format!("{}: {}", self.target.display(), e)))
     }
@@ -531,6 +542,9 @@ fn commit_all(files: &mut [OutFile]) -> Result<(), Failure> {
     let rollback = |files: &mut [OutFile], placed: usize| -> Vec<String> {
         let mut notes = Vec::new();
         for f in files.iter_mut().take(placed) {
+            if f.remove_only {
+                continue;
+            }
             if let Err(e) = std::fs::remove_file(&f.target) {
                 notes.push(format!(
                     "{}: 새 산출물 제거 실패: {}",
@@ -571,8 +585,11 @@ fn commit_all(files: &mut [OutFile]) -> Result<(), Failure> {
             files[i].backup = Some(bak);
         }
     }
-    // 2) 새 산출물을 제자리로 옮긴다.
+    // 2) 새 산출물을 제자리로 옮긴다. 지우기 전용 자리(`--annex` 없는 옛 annex.jsonl)는 옮기지 않는다.
     for i in 0..files.len() {
+        if files[i].remove_only {
+            continue;
+        }
         if let Err(e) = std::fs::rename(&files[i].tmp, &files[i].target) {
             let msg = format!("{}: {}", files[i].target.display(), e);
             let notes = rollback(files, i);
@@ -608,7 +625,7 @@ fn rollback_note(notes: &[String]) -> String {
 
 impl Drop for OutFile {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.committed && !self.remove_only {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
@@ -714,14 +731,35 @@ fn active_at(active: &[bool], idx: usize, path: &Path) -> Result<bool, Failure> 
 
 fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
     let t_start = std::time::Instant::now();
-    let inputs = prepare_inputs(&opts.inputs)?;
     let out = opts.out.clone().expect("parse_args 가 확인");
     let names: Vec<&str> = if opts.annex {
         vec!["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"]
     } else {
         vec!["refs.jsonl", "deleg.jsonl", "junyong.jsonl"]
     };
-    check_targets(&out, &names, &inputs.paths)?;
+    check_targets(&out, &names, &opts.inputs)?;
+    // #861: `--annex` 없이 다시 돌면 옛 `annex.jsonl` 이 새 인용 결과 옆에 조용히 남아,
+    // 읽는 쪽이 다른 세대의 결과를 섞어 볼 수 있다. 남아 있으면 다른 산출물과 같이 옮겼다가 지운다.
+    let mut stale_annex: Option<PathBuf> = None;
+    if !opts.annex {
+        let p = out.join("annex.jsonl");
+        if std::fs::symlink_metadata(&p).is_ok() {
+            if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                return Err(fail(format!("{}: 출력 자리가 디렉터리입니다", p.display())));
+            }
+            for input in &opts.inputs {
+                if same_file(&p, input) {
+                    return Err(fail(format!(
+                        "{}: --annex 없이 실행할 때 치울 옛 산출물 자리가 입력 {} 과 같은 파일입니다(입력을 지우지 않도록 멈춥니다)",
+                        p.display(),
+                        input.display()
+                    )));
+                }
+            }
+            stale_annex = Some(p);
+        }
+    }
+    let inputs = prepare_inputs(&opts.inputs)?;
     std::fs::create_dir_all(&out).map_err(|e| fail(format!("{}: {}", out.display(), e)))?;
     let shapes = file_shapes(&inputs.paths)?;
     let jobs = opts.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
@@ -772,6 +810,9 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
     let mut files: Vec<OutFile> = Vec::new();
     for name in &names {
         files.push(OutFile::create(&out, name)?);
+    }
+    if let Some(p) = stale_annex {
+        files.push(OutFile::stale(p));
     }
     let (mut nr, mut nd, mut nj, mut na) = (0usize, 0usize, 0usize, 0usize);
     let mut base = 0usize;
@@ -879,7 +920,8 @@ fn probe() -> Result<(), Failure> {
     for (k, line) in stdin.lock().lines().enumerate() {
         let line = line.map_err(|e| fail(format!("{}번째 줄: {}", k + 1, e)))?;
         if line.trim().is_empty() {
-            continue;
+            // #861: 빈 줄을 조용히 건너뛰면 입력·출력 줄 대응이 어긋난다. JSON 문자열이 아닌 줄로 알린다.
+            return Err(fail(format!("{}번째 줄: 빈 줄입니다(JSON 문자열이어야 합니다)", k + 1)));
         }
         let s: String = serde_json::from_str(&line)
             .map_err(|e| fail(format!("{}번째 줄: JSON 문자열이 아닙니다: {}", k + 1, e)))?;
@@ -1185,6 +1227,62 @@ mod tests {
             "임시·백업 파일이 남았다: {:?}",
             leftovers
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_annex_slot_is_removed_on_success_and_restored_when_commit_fails() {
+        // #861: `--annex` 없이 다시 돌 때 옛 annex.jsonl 은 다른 산출물과 같은 백업·되돌리기로 치운다.
+        let dir = std::env::temp_dir().join(format!("klaw_resolve_861_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("refs.jsonl"), "옛 refs\n").unwrap();
+        std::fs::write(dir.join("deleg.jsonl"), "옛 deleg\n").unwrap();
+        std::fs::write(dir.join("annex.jsonl"), "옛 annex\n").unwrap();
+
+        // 확정 중 실패: 새 deleg 를 놓기 전에 멈춘다. annex 는 백업에서 되살아나야 한다.
+        let mut files = vec![
+            OutFile::create(&dir, "refs.jsonl").unwrap(),
+            OutFile::create(&dir, "deleg.jsonl").unwrap(),
+            OutFile::stale(dir.join("annex.jsonl")),
+        ];
+        files[0].write(b"new refs\n").unwrap();
+        files[1].write(b"new deleg\n").unwrap();
+        for f in files.iter_mut() {
+            f.finish().unwrap();
+        }
+        std::fs::remove_file(&files[1].tmp).unwrap();
+        let e = commit_all(&mut files).unwrap_err();
+        assert!(e.msg.contains("되돌렸습니다"), "{}", e.msg);
+        assert_eq!(std::fs::read_to_string(dir.join("annex.jsonl")).unwrap(), "옛 annex\n", "실패하면 옛 annex 가 살아나야 한다");
+        assert_eq!(std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(), "옛 refs\n");
+        drop(files);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "임시·백업 파일이 남았다: {:?}", leftovers);
+
+        // 성공: refs 는 새것으로 바뀌고 옛 annex 는 사라지며 백업도 남지 않는다.
+        let mut files = vec![OutFile::create(&dir, "refs.jsonl").unwrap(), OutFile::stale(dir.join("annex.jsonl"))];
+        files[0].write(b"new refs\n").unwrap();
+        for f in files.iter_mut() {
+            f.finish().unwrap();
+        }
+        commit_all(&mut files).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(), "new refs\n");
+        assert!(!dir.join("annex.jsonl").exists(), "옛 annex.jsonl 이 남았다");
+        assert_eq!(std::fs::read_to_string(dir.join("deleg.jsonl")).unwrap(), "옛 deleg\n");
+        drop(files);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "임시·백업 파일이 남았다: {:?}", leftovers);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
