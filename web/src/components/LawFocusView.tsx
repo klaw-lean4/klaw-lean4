@@ -183,6 +183,7 @@ export function LawFocusView() {
               <option value="law">법령 (법률·시행령·부령)</option>
               <option value="admrul">행정규칙</option>
               <option value="ordin">자치법규</option>
+              <option value="prec">판례</option>
             </select>
             <label className="flex items-center gap-1.5 rounded-xl border border-input bg-secondary/70 px-2.5 py-1.5">
               <Clock className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
@@ -529,13 +530,15 @@ export function LawFocusView() {
                     const fid = String(f.id);
                     const isTarget = selectedFindingId === fid;
                     return (
-                      <div
+                      <button
                         key={fid}
+                        type="button"
                         onClick={() => {
                           setSelectedFindingId(fid);
                           setDetailFinding(f);
                         }}
-                        className={`rounded-xl border p-3.5 space-y-1.5 cursor-pointer transition-colors ${
+                        aria-label={`${f.law_name ?? f.law_id} 발견 상세 보기`}
+                        className={`block w-full text-left rounded-xl border p-3.5 space-y-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-primary ${
                           isTarget
                             ? "border-primary/60 bg-primary/8"
                             : "border-border bg-secondary/45 hover:border-primary/35"
@@ -561,7 +564,7 @@ export function LawFocusView() {
                           </span>
                         </div>
                         <p className="text-xs text-card-foreground leading-relaxed">{f.summary}{(f.merged_count ?? 1) > 1 ? ` · 동일 발견 ${f.merged_count}건 합침` : ""}</p>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>

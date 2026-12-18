@@ -47,6 +47,142 @@ pub struct StoredConflict {
     pub lean_theorem: String,
 }
 
+/// 판례 메타데이터 1건 (`cases.v{N}.jsonl`, #922).
+///
+/// 원본 스냅샷 판례 XML(`PrecService`)에서 읽은 값만 담는다. 원본에 없는 칸은 빈 문자열이며
+/// 지어내지 않는다. `decided_on`은 선고일자(`YYYYMMDD` 원문 그대로), `holding`은 판시사항이다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCaseMeta {
+    pub law_id: String,
+    #[serde(default)]
+    pub case_no: String,
+    #[serde(default)]
+    pub case_name: String,
+    #[serde(default)]
+    pub court: String,
+    #[serde(default)]
+    pub decided_on: String,
+    #[serde(default)]
+    pub judgment_type: String,
+    #[serde(default)]
+    pub case_type: String,
+    #[serde(default)]
+    pub holding: String,
+    #[serde(default)]
+    pub cited_statutes: String,
+    #[serde(default)]
+    pub cited_cases: String,
+}
+
+/// XML 태그 본문을 꺼낸다(CDATA 해제·`<br/>` 줄바꿈·기본 엔티티 해제).
+fn xml_tag_text(xml: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = xml.find(&open) else {
+        return String::new();
+    };
+    let rest = &xml[start + open.len()..];
+    let Some(end) = rest.find(&close) else {
+        return String::new();
+    };
+    let mut body = rest[..end].trim().to_string();
+    if let Some(inner) = body
+        .strip_prefix("<![CDATA[")
+        .and_then(|b| b.strip_suffix("]]>"))
+    {
+        body = inner.trim().to_string();
+    }
+    body = body
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    body.trim().to_string()
+}
+
+/// 스냅샷 판례 디렉터리(`body/*.xml` 또는 `*.xml`)에서 판례 메타데이터를 수집한다(#922).
+///
+/// 판례 XML이 아닌 파일은 건너뛴다. 같은 `law_id`가 겹치면 먼저 읽은 것을 유지하고,
+/// 결과는 `law_id` 오름차순으로 결정적이다.
+pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String> {
+    let body_dir = meta_dir.join("body");
+    let scan_dir = if body_dir.is_dir() { body_dir } else { meta_dir.to_path_buf() };
+    let mut files: Vec<PathBuf> = fs::read_dir(&scan_dir)
+        .map_err(|e| format!("판례 메타 디렉터리 읽기 실패 {}: {e}", scan_dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
+        .collect();
+    files.sort();
+    let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
+    for f in files {
+        let xml = fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        if !xml.contains("PrecService") && !xml.contains("판례정보일련번호") {
+            continue;
+        }
+        let serial = {
+            let tag_serial = xml_tag_text(&xml, "판례정보일련번호");
+            if !tag_serial.is_empty() {
+                tag_serial
+            } else {
+                f.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            }
+        };
+        if serial.is_empty() {
+            continue;
+        }
+        let law_id = format!("PREC{serial}");
+        by_id.entry(law_id.clone()).or_insert_with(|| StoredCaseMeta {
+            law_id,
+            case_no: xml_tag_text(&xml, "사건번호"),
+            case_name: xml_tag_text(&xml, "사건명"),
+            court: xml_tag_text(&xml, "법원명"),
+            decided_on: xml_tag_text(&xml, "선고일자"),
+            judgment_type: xml_tag_text(&xml, "판결유형"),
+            case_type: xml_tag_text(&xml, "사건종류명"),
+            holding: xml_tag_text(&xml, "판시사항"),
+            cited_statutes: xml_tag_text(&xml, "참조조문"),
+            cited_cases: xml_tag_text(&xml, "참조판례"),
+        });
+    }
+    Ok(by_id.into_values().collect())
+}
+
+/// 판례 메타데이터 입력 지문: 목록 파일 해시(없으면 빈 해시).
+fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"case_meta\0");
+    for rel in ["manifest.jsonl", "catalog.jsonl"] {
+        let p = meta_dir.join(rel);
+        if p.is_file() {
+            hash_file_into(&mut h, &format!("case_meta:{rel}"), &p)?;
+        }
+    }
+    let d = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    for c in cases {
+        serde_json::to_writer(&mut buf, c).map_err(|e| e.to_string())?;
+        buf.push(b'\n');
+    }
+    Ok(buf)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredUnitSurface {
     pub idx: u32,
@@ -256,6 +392,7 @@ fn compute_ingest_fingerprint(
     build_out: &Path,
     store_dir: &Path,
     snap_date: &str,
+    case_meta_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
     h.update(b"KLW_INGEST_FP_V1\0");
@@ -359,6 +496,17 @@ fn compute_ingest_fingerprint(
         }
     }
 
+    // 판례 메타 입력이 바뀌면(또는 새로 붙으면) 재적재해야 한다(#922).
+    if let Some(meta_dir) = case_meta_dir {
+        h.update(b"case_meta\0");
+        for rel in ["manifest.jsonl", "catalog.jsonl"] {
+            let p = meta_dir.join(rel);
+            if p.is_file() {
+                hash_file_into(&mut h, &format!("case_meta:{rel}"), &p)?;
+            }
+        }
+    }
+
     let d = h.finalize();
     let mut s = String::with_capacity(64);
     for b in d {
@@ -368,24 +516,225 @@ fn compute_ingest_fingerprint(
     Ok(s)
 }
 
+
+/// 빌드 출력 루트 목록. 루트에 `state.json`/`laws_manifest.jsonl`이 있으면 그 자체가 루트이고,
+/// 없으면 자치법규처럼 `pNN` 샤드 하위 디렉터리 각각이 루트다 (#925).
+fn build_roots(build_out: &Path) -> Vec<PathBuf> {
+    if build_out.join("state.json").is_file() || build_out.join("laws_manifest.jsonl").is_file() {
+        return vec![build_out.to_path_buf()];
+    }
+    let mut shards: Vec<PathBuf> = fs::read_dir(build_out)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.len() > 1
+                                    && n.starts_with('p')
+                                    && n[1..].chars().all(|c| c.is_ascii_digit())
+                            })
+                        && (p.join("state.json").is_file()
+                            || p.join("laws_manifest.jsonl").is_file())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    shards.sort();
+    if shards.is_empty() {
+        vec![build_out.to_path_buf()]
+    } else {
+        shards
+    }
+}
+
+/// 빌드 루트의 자기 법령 ID 집합. 요약(`summary.json`의 `law_articles` 키)이 1차 근거이고,
+/// 없으면 `sem/*.jsonl` 파일명을 쓴다. 문맥으로 함께 들어간 타 코퍼스 법령은 여기에 없다.
+/// 둘 다 없으면 빈 집합(알 수 없음)을 돌려준다.
+fn own_law_ids(root: &Path) -> HashSet<String> {
+    let summary_p = root.join("summary.json");
+    if let Ok(raw) = fs::read_to_string(&summary_p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arts) = v.get("law_articles").and_then(|a| a.as_object()) {
+                if !arts.is_empty() {
+                    return arts.keys().cloned().collect();
+                }
+            }
+        }
+    }
+    let sem_dir = root.join("sem");
+    if sem_dir.is_dir() {
+        let ids: HashSet<String> = fs::read_dir(&sem_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        name.strip_suffix(".jsonl")
+                            .filter(|stem| !stem.starts_with('_'))
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    HashSet::new()
+}
+
+/// 병합 시 종류 우선순위. 행정규칙·자치법규처럼 구체적인 종류가 법령·기타 코퍼스 종류보다
+/// 우선하고, 빈 종류는 가장 낮다. 문맥 법령에 칠해진 종류가 자기 코퍼스 종류를 덮지 않게 한다.
+fn kind_rank(kind: &str) -> u8 {
+    match kind.trim() {
+        "" => 0,
+        "admrul" | "ordin" => 3,
+        "law" => 2,
+        _ => 1,
+    }
+}
+
+/// 샤드 빌드이거나 종류를 지정한 적재의 지문. 샤드마다 `sem` 파일이 수만 개라 내용 해시 대신
+/// 법령별 해시를 담은 `state.json`·요약 내용과 입력 파일 목록(이름·크기)으로 결정한다.
+fn compute_ingest_fingerprint_roots(
+    roots: &[PathBuf],
+    snap_date: &str,
+    kind_override: Option<&str>,
+) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"KLW_INGEST_FP_V2\0");
+    h.update(snap_date.as_bytes());
+    h.update(b"\0");
+    h.update(kind_override.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    for root in roots {
+        let rname = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        for rel in [
+            "state.json",
+            "summary.json",
+            "laws_manifest.jsonl",
+            "typing.jsonl",
+            "conflicts.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "faults.jsonl",
+            "junyong.jsonl",
+            "refs.jsonl",
+            "ok.jsonl",
+            "ls_abrv.jsonl",
+        ] {
+            let p = root.join(rel);
+            if p.is_file() {
+                if rel == "state.json" || rel == "summary.json" || rel == "laws_manifest.jsonl" {
+                    hash_file_into(&mut h, &format!("{rname}:{rel}"), &p)?;
+                } else {
+                    let len = fs::metadata(&p).map_err(|e| e.to_string())?.len();
+                    h.update(format!("{rname}:{rel}:{len}\0").as_bytes());
+                }
+            }
+        }
+        for sub in ["shards", "sem"] {
+            let dir = root.join(sub);
+            if dir.is_dir() {
+                let mut entries: Vec<(String, u64)> = fs::read_dir(&dir)
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if !name.ends_with(".jsonl") {
+                            return None;
+                        }
+                        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        Some((name, len))
+                    })
+                    .collect();
+                entries.sort();
+                for (name, len) in entries {
+                    h.update(format!("{rname}:{sub}:{name}:{len}\0").as_bytes());
+                }
+            }
+        }
+    }
+    let d = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 /// `klaw-build` 산출물 디렉터리에서 법령·간선·Unit IR·프로비넌스·규범·충돌을 수집해 새 세대를 커밋한다.
 pub fn ingest_build_dir(
     build_out: &Path,
     store_dir: &Path,
     snap_date_override: Option<&str>,
 ) -> Result<StoreManifest, String> {
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, None, None)
+}
+
+/// 판례 메타데이터(스냅샷 판례 디렉터리)까지 함께 적재하는 진입점(#922).
+pub fn ingest_build_dir_with_case_meta(
+    build_out: &Path,
+    store_dir: &Path,
+    snap_date_override: Option<&str>,
+    case_meta_dir: Option<&Path>,
+) -> Result<StoreManifest, String> {
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, None, case_meta_dir)
+}
+
+/// 종류(`kind_override`, 예: `admrul`·`ordin`)를 지정해 적재한다. 종류가 비어 있는 법령 중
+/// 빌드 요약의 자기 법령 목록에 있는 법령에만 채우고, 문맥으로 들어간 타 코퍼스 법령은
+/// 비워 둔다 (#925). 자기 법령 목록을 알 수 없으면 비어 있는 종류를 모두 채운다.
+pub fn ingest_build_dir_with_kind(
+    build_out: &Path,
+    store_dir: &Path,
+    snap_date_override: Option<&str>,
+    kind_override: Option<&str>,
+) -> Result<StoreManifest, String> {
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, kind_override, None)
+}
+
+/// 종류 지정(#925)과 판례 메타데이터(#922)를 함께 받는 적재 진입점.
+pub fn ingest_build_dir_with_options(
+    build_out: &Path,
+    store_dir: &Path,
+    snap_date_override: Option<&str>,
+    kind_override: Option<&str>,
+    case_meta_dir: Option<&Path>,
+) -> Result<StoreManifest, String> {
     if !build_out.is_dir() {
         return Err(format!("빌드 출력 디렉터리가 없습니다: {}", build_out.display()));
     }
+    let kind_override = kind_override.map(str::trim).filter(|k| !k.is_empty());
+    let roots = build_roots(build_out);
+    let own_ids: HashSet<String> = roots.iter().flat_map(|r| own_law_ids(r)).collect();
+    let fill_kind = |id: &str| -> Option<&str> {
+        kind_override.filter(|_| own_ids.is_empty() || own_ids.contains(id))
+    };
 
     let snap_date = snap_date_override
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
         .unwrap_or_else(|| "2026-12-14".into());
 
-    let ingest_fp = compute_ingest_fingerprint(build_out, store_dir, &snap_date)?;
+    // 샤드 빌드이거나 종류 지정이 있으면 새 지문 방식을 쓰고, 그 외에는 기존 방식을 유지해
+    // 기존 하위 스토어가 불필요하게 재적재되지 않게 한다. 판례 메타데이터가 붙으면
+    // 기존 지문에 메타데이터 목록 해시를 섞어 재적재를 강제한다(#922).
+    let ingest_fp = if roots.len() > 1 || kind_override.is_some() {
+        let base = compute_ingest_fingerprint_roots(&roots, &snap_date, kind_override)?;
+        match case_meta_dir {
+            Some(dir) => format!("{base}:case_meta:{}", case_meta_fingerprint(dir)?),
+            None => base,
+        }
+    } else {
+        compute_ingest_fingerprint(build_out, store_dir, &snap_date, case_meta_dir)?
+    };
     if let Ok(prev) = load_current_manifest(store_dir) {
-        if prev.ingest_fingerprint.as_deref() == Some(ingest_fp.as_str())
+        if prev.laws_count > 0
+            && prev.ingest_fingerprint.as_deref() == Some(ingest_fp.as_str())
             && prev.snap_date == snap_date
             && store_dir.join(&prev.graph_file).is_file()
             && store_dir.join(&prev.laws_manifest_file).is_file()
@@ -394,20 +743,32 @@ pub fn ingest_build_dir(
         }
     }
 
-    // 1. 법령 메타 수집: laws_manifest.jsonl 우선, 없으면 state.json + 참조/샤드에서 복원
+    // 1. 법령 메타 수집: laws_manifest.jsonl 우선, 없으면 state.json + 참조/샤드에서 복원.
+    // 샤드 빌드는 루트마다 수집해 합친다 (같은 법령 행은 한 번만).
     let mut manifest_rows: Vec<LawManifestRow> = Vec::new();
-    for cand in [
-        build_out.join("laws_manifest.jsonl"),
-        store_dir.join("laws_manifest.jsonl"),
-    ] {
-        if cand.is_file() {
-            read_jsonl_for_each(&cand, |v| {
-                let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let mut seen_manifest: HashSet<(String, String, bool)> = HashSet::new();
+    let mut manifest_cands: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| r.join("laws_manifest.jsonl"))
+        .filter(|p| p.is_file())
+        .collect();
+    if manifest_cands.is_empty() && store_dir.join("laws_manifest.jsonl").is_file() {
+        manifest_cands.push(store_dir.join("laws_manifest.jsonl"));
+    }
+    for cand in &manifest_cands {
+        read_jsonl_for_each(cand, |v| {
+            let mut row: LawManifestRow =
+                serde_json::from_value(v).map_err(|e| e.to_string())?;
+            if row.kind.trim().is_empty() {
+                if let Some(k) = fill_kind(&row.bare_id).or_else(|| fill_kind(&row.law_id)) {
+                    row.kind = k.to_string();
+                }
+            }
+            if seen_manifest.insert((row.law_id.clone(), row.mst.clone(), row.superseded)) {
                 manifest_rows.push(row);
-                Ok(())
-            })?;
-            break;
-        }
+            }
+            Ok(())
+        })?;
     }
 
     let mut bare_to_law_id: HashMap<String, String> = HashMap::new();
@@ -434,26 +795,33 @@ pub fn ingest_build_dir(
     }
 
     if law_map.is_empty() {
-        let state_p = build_out.join("state.json");
-        if state_p.is_file() {
+        for root in &roots {
+            let state_p = root.join("state.json");
+            if !state_p.is_file() {
+                continue;
+            }
             let raw = fs::read_to_string(&state_p).map_err(|e| e.to_string())?;
             let st: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
             if let Some(shas) = st.get("sha256").and_then(|v| v.as_object()) {
                 for (bare, sha_v) in shas {
+                    if law_map.contains_key(bare) {
+                        continue;
+                    }
                     let sha = val_str(Some(sha_v));
+                    let kind = fill_kind(bare).unwrap_or("").to_string();
                     bare_to_law_id.insert(bare.clone(), bare.clone());
                     law_map.insert(
                         bare.clone(),
                         LawNode {
                             law_id: bare.clone(),
                             name: bare.clone(),
-                            kind: String::new(),
+                            kind: kind.clone(),
                             mst: bare.clone(),
                             effective: String::new(),
                         },
                     );
                     manifest_rows.push(LawManifestRow {
-                        kind: String::new(),
+                        kind,
                         bare_id: bare.clone(),
                         law_id: bare.clone(),
                         mst: bare.clone(),
@@ -468,17 +836,39 @@ pub fn ingest_build_dir(
         }
     }
 
+    // 법령 메타를 하나도 찾지 못하면 빈 스토어를 조용히 만들지 않고 오류로 드러낸다 (#925).
+    // 참조 파일이 있으면 그쪽에서 법령 노드가 보충될 수 있어 뒤에서 다시 검사한다.
+    let has_ref_inputs = roots.iter().any(|r| {
+        ["refs.jsonl", "ok.jsonl", "resolve/refs.jsonl"]
+            .iter()
+            .any(|rel| r.join(rel).is_file())
+    }) || store_dir.join("_refs_checked.jsonl").is_file();
+    if law_map.is_empty() && !has_ref_inputs {
+        return Err(format!(
+            "적재할 법령이 0건입니다: {} (루트 {}개에서 laws_manifest.jsonl/state.json을 찾지 못했거나 비어 있음)",
+            build_out.display(),
+            roots.len()
+        ));
+    }
+
     let resolve_id = |raw_id: &str, map: &HashMap<String, String>| -> String {
         map.get(raw_id).cloned().unwrap_or_else(|| raw_id.to_string())
     };
 
     // 2. 인용·준용 간선 및 조문 노드 수집 (SUPERIOR_TO 전 쌍 실체화 금지 준수)
     let mut junyong_keys: HashSet<(String, String, u32, u32)> = HashSet::new();
-    for jp in [
-        build_out.join("junyong.jsonl"),
-        build_out.join("resolve/junyong.jsonl"),
-        store_dir.join("_junyong.jsonl"),
-    ] {
+    let mut junyong_cands: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| {
+            [r.join("junyong.jsonl"), r.join("resolve/junyong.jsonl")]
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+        .collect();
+    if junyong_cands.is_empty() && store_dir.join("_junyong.jsonl").is_file() {
+        junyong_cands.push(store_dir.join("_junyong.jsonl"));
+    }
+    for jp in &junyong_cands {
         if jp.is_file() {
             read_jsonl_for_each(&jp, |v| {
                 let src = resolve_id(&val_str(v.get("src")), &bare_to_law_id);
@@ -490,19 +880,28 @@ pub fn ingest_build_dir(
                 }
                 Ok(())
             })?;
-            break;
         }
     }
 
     let mut edges: Vec<EdgeInput> = Vec::new();
     let mut art_tuples: BTreeSet<(String, u32, u16)> = BTreeSet::new();
 
-    for rp in [
-        build_out.join("refs.jsonl"),
-        build_out.join("ok.jsonl"),
-        build_out.join("resolve/refs.jsonl"),
-        store_dir.join("_refs_checked.jsonl"),
-    ] {
+    let mut refs_cands: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| {
+            [
+                r.join("refs.jsonl"),
+                r.join("ok.jsonl"),
+                r.join("resolve/refs.jsonl"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+        })
+        .collect();
+    if refs_cands.is_empty() && store_dir.join("_refs_checked.jsonl").is_file() {
+        refs_cands.push(store_dir.join("_refs_checked.jsonl"));
+    }
+    for rp in &refs_cands {
         if rp.is_file() {
             read_jsonl_for_each(&rp, |v| {
                 let raw_src = val_str(v.get("src"));
@@ -563,8 +962,21 @@ pub fn ingest_build_dir(
                 }
                 Ok(())
             })?;
-            break;
         }
+    }
+    // 샤드마다 같은 인용이 반복될 수 있어 간선을 중복 제거한다.
+    {
+        let mut seen_edges: HashSet<(String, String, u8, u32, u32, bool)> = HashSet::new();
+        edges.retain(|e| {
+            seen_edges.insert((
+                e.src_law.clone(),
+                e.dst_law.clone(),
+                e.kind as u8,
+                e.src_art_jo,
+                e.dst_art_jo,
+                e.is_external,
+            ))
+        });
     }
 
     // 3. 규범 샤드(shards/{norm,qty,def,dl}-*.jsonl) 및 typing.jsonl 스트리밍 직렬화 + KLWS 역색인 구축
@@ -604,14 +1016,20 @@ pub fn ingest_build_dir(
         Ok(())
     }
 
-    let shards_dir = build_out.join("shards");
-    if shards_dir.is_dir() {
-        let mut sfiles: Vec<PathBuf> = fs::read_dir(&shards_dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-            .collect();
+    {
+        let mut sfiles: Vec<PathBuf> = Vec::new();
+        for root in &roots {
+            let shards_dir = root.join("shards");
+            if shards_dir.is_dir() {
+                sfiles.extend(
+                    fs::read_dir(&shards_dir)
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl")),
+                );
+            }
+        }
         sfiles.sort();
         for sf in sfiles {
             let fname = sf.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -682,8 +1100,11 @@ pub fn ingest_build_dir(
         }
     }
 
-    let typing_p = build_out.join("typing.jsonl");
-    if typing_p.is_file() {
+    for typing_p in roots
+        .iter()
+        .map(|r| r.join("typing.jsonl"))
+        .filter(|p| p.is_file())
+    {
         read_jsonl_for_each(&typing_p, |v| {
             let raw_lid = val_str(v.get("law"));
             let law_id = resolve_id(&raw_lid, &bare_to_law_id);
@@ -756,7 +1177,8 @@ pub fn ingest_build_dir(
         ("def_conflict", "definition_conflicts.jsonl"),
         ("fault", "faults.jsonl"),
     ] {
-        let fp = build_out.join(fname);
+      for root in &roots {
+        let fp = root.join(fname);
         if !fp.is_file() {
             continue;
         }
@@ -821,6 +1243,7 @@ pub fn ingest_build_dir(
             conflicts_count += 1;
             Ok(())
         })?;
+      }
     }
     let (mut conf_bw, conflicts_sha256) = conflicts_hw.finish();
     conf_bw.flush().map_err(|e| e.to_string())?;
@@ -848,23 +1271,32 @@ pub fn ingest_build_dir(
     let surfaces_raw_f = File::create(store_dir.join(&surfaces_fname)).map_err(|e| e.to_string())?;
     let mut surfaces_hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, surfaces_raw_f));
 
-    let sem_dir = build_out.join("sem");
-    if sem_dir.is_dir() {
-        let mut sem_files: Vec<PathBuf> = fs::read_dir(&sem_dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
-                let is_jsonl = p.extension().and_then(|s| s.to_str()) == Some("jsonl");
-                let not_underscore = !e.file_name().to_str().unwrap_or("").starts_with('_');
-                if is_file && is_jsonl && not_underscore {
-                    Some(p)
-                } else {
-                    None
-                }
-            })
-            .collect();
+    {
+        let mut sem_files: Vec<PathBuf> = Vec::new();
+        for root in &roots {
+            let sem_dir = root.join("sem");
+            if sem_dir.is_dir() {
+                sem_files.extend(
+                    fs::read_dir(&sem_dir)
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            // sem 디렉터리는 캐시 디렉터리를 가리키는 심볼릭 링크일 수 있다.
+                            let is_file = p.is_file();
+                            let is_jsonl =
+                                p.extension().and_then(|s| s.to_str()) == Some("jsonl");
+                            let not_underscore =
+                                !e.file_name().to_str().unwrap_or("").starts_with('_');
+                            if is_file && is_jsonl && not_underscore {
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        }),
+                );
+            }
+        }
         sem_files.sort();
         for sp in sem_files {
             let mut sem_ver = String::from("v1");
@@ -999,10 +1431,16 @@ pub fn ingest_build_dir(
             .or_insert_with(|| LawNode {
                 law_id: lid.clone(),
                 name: nm.clone(),
-                kind: String::new(),
+                kind: fill_kind(lid).unwrap_or("").to_string(),
                 mst: lid.clone(),
                 effective: String::new(),
             });
+    }
+    if law_map.is_empty() {
+        return Err(format!(
+            "적재할 법령이 0건입니다: {} (법령 메타·참조에서 법령 노드를 찾지 못함)",
+            build_out.display()
+        ));
     }
     if manifest_rows.is_empty() {
         for l in law_map.values() {
@@ -1020,14 +1458,20 @@ pub fn ingest_build_dir(
         }
     }
 
-    let abrv_set = collect_abbreviations_from_sources(
-        &[
-            build_out.join("ls_abrv.jsonl"),
-            store_dir.join("_ls_abrv.jsonl"),
-        ],
-        &bare_to_law_id,
-        &law_map,
-    )?;
+    let mut abrv_cands: Vec<PathBuf> =
+        roots.iter().map(|r| r.join("ls_abrv.jsonl")).collect();
+    abrv_cands.push(store_dir.join("_ls_abrv.jsonl"));
+    let abrv_set =
+        collect_abbreviations_from_sources(&abrv_cands, &bare_to_law_id, &law_map)?;
+    let cases_vec: Vec<StoredCaseMeta> = match case_meta_dir {
+        Some(dir) => collect_case_meta(dir)?,
+        None => Vec::new(),
+    };
+    let cases_bytes_opt = if cases_vec.is_empty() {
+        None
+    } else {
+        Some(case_meta_bytes(&cases_vec)?)
+    };
     let abrv_bytes_opt = if abrv_set.is_empty() {
         None
     } else {
@@ -1089,6 +1533,9 @@ pub fn ingest_build_dir(
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
             abbreviations_bytes: abrv_bytes_opt.as_deref(),
+            cases_bytes: cases_bytes_opt
+                .as_deref()
+                .map(|b| (cases_vec.len(), b)),
             ingest_fingerprint: Some(ingest_fp),
             ..Default::default()
         },
@@ -1125,12 +1572,25 @@ pub fn merge_sub_stores(
 
     for sd in valid_subs {
         let (sm, sg) = open_store_fast(&sd)?;
+        if sm.laws_count == 0 {
+            return Err(format!(
+                "병합할 하위 스토어의 법령이 0건입니다: {} (빈 스토어를 조용히 병합하지 않음)",
+                sd.display()
+            ));
+        }
         if snap_date.is_empty() && !sm.snap_date.is_empty() {
             snap_date = sm.snap_date.clone();
         }
         read_jsonl_for_each(&sd.join(&sm.laws_manifest_file), |v| {
             let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
-            manifest_map.insert((row.law_id.clone(), row.mst.clone(), row.superseded), row);
+            let key = (row.law_id.clone(), row.mst.clone(), row.superseded);
+            match manifest_map.get(&key) {
+                // 종류 우선순위가 더 높은 행을 남긴다 (문맥 종류가 자기 종류를 덮지 않게).
+                Some(cur) if kind_rank(&cur.kind) >= kind_rank(&row.kind) => {}
+                _ => {
+                    manifest_map.insert(key, row);
+                }
+            }
             Ok(())
         })?;
 
@@ -1141,7 +1601,7 @@ pub fn merge_sub_stores(
                     if cur.name == cur.law_id && l.name != l.law_id {
                         cur.name = l.name.clone();
                     }
-                    if cur.kind.is_empty() && !l.kind.is_empty() {
+                    if kind_rank(&l.kind) > kind_rank(&cur.kind) {
                         cur.kind = l.kind.clone();
                     }
                     if cur.effective.is_empty() && !l.effective.is_empty() {
@@ -1220,6 +1680,9 @@ pub fn merge_sub_stores(
     let mut sidx_builder = NormSearchIndexBuilder::new();
     let mut nidx_builder = NormIndexBuilder::new();
     let mut seen_norms: HashSet<(String, String)> = HashSet::new();
+    // 같은 규범이 종류만 다르게 칠해져 두 하위 스토어에 들어간 경우(법령 빌드 안의
+    // 행정규칙과 행정규칙 전용 빌드) norm_key가 달라지므로 내용으로도 중복을 거른다.
+    let mut seen_norm_contents: HashSet<[u8; 16]> = HashSet::new();
     let mut norms_count = 0usize;
     let mut line_buf = Vec::with_capacity(1024);
 
@@ -1251,7 +1714,31 @@ pub fn merge_sub_stores(
                     continue;
                 }
                 let sn: StoredNorm = serde_json::from_str(t).map_err(|e| e.to_string())?;
-                if seen_norms.insert((sn.norm_key.clone(), sn.rec_kind.clone())) {
+                let content_key = {
+                    let mut h = Sha256::new();
+                    h.update(b"klaw.norm_content.v1\0");
+                    for part in [
+                        sn.law_id.as_str(),
+                        sn.rec_kind.as_str(),
+                        sn.modality.as_str(),
+                        sn.subj.as_str(),
+                        sn.act.as_str(),
+                        sn.text.as_str(),
+                    ] {
+                        h.update((part.len() as u32).to_le_bytes());
+                        h.update(part.as_bytes());
+                    }
+                    for n in [sn.jo, sn.jo_br as u32, sn.para as u32, sn.item as u32] {
+                        h.update(n.to_le_bytes());
+                    }
+                    let d = h.finalize();
+                    let mut k = [0u8; 16];
+                    k.copy_from_slice(&d[..16]);
+                    k
+                };
+                if seen_norms.insert((sn.norm_key.clone(), sn.rec_kind.clone()))
+                    && seen_norm_contents.insert(content_key)
+                {
                     line_buf.clear();
                     serde_json::to_writer(&mut line_buf, &sn).map_err(|e| e.to_string())?;
                     line_buf.push(b'\n');
@@ -1364,6 +1851,24 @@ pub fn merge_sub_stores(
             merged_abrvs.insert(a);
         }
     }
+    // 판례 메타데이터 병합(#922): 하위 스토어 cases 파일을 law_id 기준 중복 제거해 합친다.
+    let mut merged_cases: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
+    for (sd, sm) in &sub_loaded {
+        if let Some(cf) = &sm.cases_file {
+            read_jsonl_for_each(&sd.join(cf), |v| {
+                let row: StoredCaseMeta = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                merged_cases.entry(row.law_id.clone()).or_insert(row);
+                Ok(())
+            })?;
+        }
+    }
+    let merged_cases_vec: Vec<StoredCaseMeta> = merged_cases.into_values().collect();
+    let merged_cases_bytes = if merged_cases_vec.is_empty() {
+        None
+    } else {
+        Some(case_meta_bytes(&merged_cases_vec)?)
+    };
+
     let merged_abrv_bytes = if merged_abrvs.is_empty() {
         None
     } else {
@@ -1423,6 +1928,9 @@ pub fn merge_sub_stores(
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
             abbreviations_bytes: merged_abrv_bytes.as_deref(),
+            cases_bytes: merged_cases_bytes
+                .as_deref()
+                .map(|b| (merged_cases_vec.len(), b)),
             ..Default::default()
         },
     )
@@ -1531,4 +2039,194 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn collect_case_meta_reads_prec_xml_and_skips_others() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let body = root.join("prec/body");
+        fs::create_dir_all(&body).unwrap();
+        fs::write(
+            body.join("207120.xml"),
+            "<PrecService><판례정보일련번호>207120</판례정보일련번호><사건명><![CDATA[도로교통법위반]]></사건명><사건번호>2019도1503</사건번호><선고일자>20190411</선고일자><법원명>대법원</법원명><사건종류명>형사</사건종류명><판결유형>판결</판결유형><판시사항><![CDATA[주·정차된 차만 손괴한 경우<br/>제외된다]]></판시사항><참조조문><![CDATA[도로교통법 제148조]]></참조조문><참조판례><![CDATA[]]></참조판례></PrecService>",
+        )
+        .unwrap();
+        fs::write(body.join("1.xml"), "<LawService><법령명>시험법</법령명></LawService>").unwrap();
+        let cases = collect_case_meta(&root.join("prec")).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].law_id, "PREC207120");
+        assert_eq!(cases[0].case_no, "2019도1503");
+        assert_eq!(cases[0].court, "대법원");
+        assert_eq!(cases[0].decided_on, "20190411");
+        assert_eq!(cases[0].holding, "주·정차된 차만 손괴한 경우\n제외된다");
+        assert_eq!(cases[0].cited_cases, "");
+    }
+
+        fn write_shard_fixture(root: &Path) {
+        // 자치법규 샤드 빌드 축소판: 샤드마다 자기 법령 1건 + 문맥 법령(000001) 공통.
+        for (shard, own, name) in [
+            ("p00", "2000001", "가시 안전 조례"),
+            ("p01", "2000002", "나시 안전 조례"),
+        ] {
+            let dir = root.join(shard);
+            fs::create_dir_all(dir.join("shards")).unwrap();
+            fs::create_dir_all(dir.join("sem")).unwrap();
+            fs::write(
+                dir.join("state.json"),
+                format!(
+                    "{{\"sha256\":{{\"000001\":\"aa\",\"{own}\":\"bb\"}},\"files_sha256\":{{}},\"args_sig\":\"x\",\"edges\":[]}}"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("summary.json"),
+                format!("{{\"laws\":3,\"law_articles\":{{\"{own}\":2}}}}"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("shards/norm-00.jsonl"),
+                format!(
+                    "{{\"law\":\"{own}\",\"law_name\":\"{name}\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"시장\",\"act\":\"점검\",\"text\":\"점검하여야 한다.\"}}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join(format!("sem/{own}.jsonl")),
+                format!(
+                    "{{\"law\":\"{own}\",\"art\":1000,\"unit\":\"text\",\"text\":\"점검하여야 한다.\",\"ok\":true,\"mod\":\"OBL\"}}\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn shard_build_ingest_merges_shards_and_fills_kind_for_own_laws_only() {
+        let root = std::env::temp_dir().join(format!("klaw_ingest_shard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("ordin");
+        let store_dir = root.join("store-ordin");
+        write_shard_fixture(&build_out);
+
+        let m = ingest_build_dir_with_kind(
+            &build_out,
+            &store_dir,
+            Some("2026-12-14"),
+            Some("ordin"),
+        )
+        .unwrap();
+        // 문맥 법령 1건 + 샤드 자기 법령 2건. 샤드마다 반복되는 문맥은 한 번만 센다.
+        assert_eq!(m.laws_count, 3);
+        assert_eq!(m.norms_count, 2);
+
+        let (_sm, graph) = open_store_fast(&store_dir).unwrap();
+        let kind_of = |id: &str| {
+            graph
+                .laws
+                .iter()
+                .find(|l| l.law_id == id)
+                .map(|l| l.kind.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(kind_of("2000001"), "ordin");
+        assert_eq!(kind_of("2000002"), "ordin");
+        // 문맥 법령은 자치법규로 칠하지 않는다.
+        assert_eq!(kind_of("000001"), "");
+
+        // 같은 입력 재실행은 세대 증가 없이 fast-path로 돌아온다.
+        let m2 = ingest_build_dir_with_kind(
+            &build_out,
+            &store_dir,
+            Some("2026-12-14"),
+            Some("ordin"),
+        )
+        .unwrap();
+        assert_eq!(m2.version, m.version);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ingest_with_zero_laws_is_an_error_not_an_empty_store() {
+        let root = std::env::temp_dir().join(format!("klaw_ingest_zero_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("empty_build");
+        fs::create_dir_all(&build_out).unwrap();
+        fs::write(build_out.join("summary.json"), "{\"laws\":0}").unwrap();
+        let store_dir = root.join("store");
+        let err = ingest_build_dir_with_kind(
+            &build_out,
+            &store_dir,
+            Some("2026-12-14"),
+            Some("ordin"),
+        )
+        .unwrap_err();
+        assert!(err.contains("0건"), "오류 메시지가 0건을 드러내야 한다: {err}");
+        assert!(!store_dir.join("CURRENT").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_prefers_specific_kind_and_dedups_norms_by_content() {
+        let root = std::env::temp_dir().join(format!("klaw_merge_kind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // 법령 빌드 안에 행정규칙 90001이 종류 없이 들어간 상태와,
+        // 행정규칙 전용 빌드에서 같은 법령·같은 규범이 admrul로 칠해진 상태를 흉내 낸다.
+        let mk = |name: &str, own: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("shards")).unwrap();
+            fs::create_dir_all(dir.join("sem")).unwrap();
+            fs::write(
+                dir.join("state.json"),
+                "{\"sha256\":{\"000001\":\"aa\",\"90001\":\"bb\"}}",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("summary.json"),
+                format!("{{\"laws\":2,\"law_articles\":{{\"{own}\":1}}}}"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("shards/norm-00.jsonl"),
+                "{\"law\":\"90001\",\"law_name\":\"시험 훈령\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"기관장\",\"act\":\"기록\",\"text\":\"기록하여야 한다.\"}\n",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("sem/90001.jsonl"),
+                "{\"law\":\"90001\",\"art\":1000,\"unit\":\"text\",\"text\":\"기록하여야 한다.\",\"ok\":true,\"mod\":\"OBL\"}\n",
+            )
+            .unwrap();
+            dir
+        };
+        let law_build = mk("law_build", "000001");
+        let adm_build = mk("adm_build", "90001");
+        let law_store = root.join("store-law");
+        let adm_store = root.join("store-admrul");
+        ingest_build_dir(&law_build, &law_store, Some("2026-12-14")).unwrap();
+        ingest_build_dir_with_kind(&adm_build, &adm_store, Some("2026-12-14"), Some("admrul"))
+            .unwrap();
+
+        let merged_store = root.join("store");
+        let merged = merge_sub_stores(
+            &[law_store, adm_store],
+            &merged_store,
+            Some("2026-12-14"),
+        )
+        .unwrap();
+        assert_eq!(merged.laws_count, 2);
+        // 종류만 다르게 칠해진 같은 규범은 내용 기준으로 한 번만 남는다.
+        assert_eq!(merged.norms_count, 1);
+        let (_sm, graph) = open_store_fast(&merged_store).unwrap();
+        let kind_of = |id: &str| {
+            graph
+                .laws
+                .iter()
+                .find(|l| l.law_id == id)
+                .map(|l| l.kind.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(kind_of("90001"), "admrul");
+        assert_eq!(kind_of("000001"), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }
