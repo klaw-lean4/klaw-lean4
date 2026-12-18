@@ -2150,7 +2150,7 @@ fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClau
                 let mo: i64 = m.get(2).unwrap().as_str().parse().unwrap_or(0);
                 let d: i64 = m.get(3).unwrap().as_str().parse().unwrap_or(0);
                 try_p = false;
-                if 1 <= d && d <= signals::days_in(y, mo) {
+                if 1 <= y && 1 <= d && d <= signals::days_in(y, mo) {
                     out.form = Some("date");
                     out.date = Some([y, mo, d]);
                     matched = Some((g0.start(), g0.end()));
@@ -2866,5 +2866,26 @@ mod json_tests {
         // 4) 빈 루트 XML은 유령 법령을 만들지 않고 오류 반환
         assert!(super::parse_law_bytes("ghost.xml", b"<root/>", false, None, false).is_err());
         assert!(super::parse_law_bytes("ghost.xml", "<법령/>".as_bytes(), false, None, false).is_err());
+
+        // 5) 연도 0 시행일자는 유효 날짜로 채택하지 않음 (#771)
+        let y0_xml = r#"<법령>
+            <기본정보>
+                <법령ID>001235</법령ID>
+                <법령명_한글>연도영시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20250101</시행일자>
+                <공포일자>20250101</공포일자>
+                <공포번호>1</공포번호>
+            </기본정보>
+            <부칙>
+                <부칙단위>
+                    <부칙공포일자>20250101</부칙공포일자>
+                    <부칙공포번호>1</부칙공포번호>
+                    <부칙내용>부칙 &lt;제1호, 2025.1.1.&gt; 이 법은 0000년 2월 29일부터 시행한다.</부칙내용>
+                </부칙단위>
+            </부칙>
+        </법령>"#;
+        let y0 = super::parse_law_bytes("001235.xml", y0_xml.as_bytes(), false, None, false).unwrap();
+        assert!(y0.eff_clause.is_none());
     }
 }

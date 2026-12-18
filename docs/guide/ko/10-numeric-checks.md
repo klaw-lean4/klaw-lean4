@@ -87,7 +87,7 @@ def q0b : Iv := ⟨3, some 3, false, false⟩
 theorem q0_disjoint : ∀ p q : Nat, ¬ (q0a.memQ p q ∧ q0b.memQ p q) := disjointQ_sound _ _ (by decide)
 ```
 
-"어떤 분수 p/q도 두 구간에 함께 들지 않는다." 커널은 두 구간의 교집합이 비었다는 것(`(a.meet b).isEmpty = true`)만 계산하고, 나머지는 한 번 증명해 둔 `disjointQ_sound`가 처리합니다.
+"어떤 분수 p/q도 두 구간에 함께 들지 않는다." 커널은 두 구간의 교집합이 유리수에서 비었다는 것(`(a.meet b).isEmptyQ = true`)만 계산하고, 나머지는 한 번 증명해 둔 `disjointQ_sound`가 처리합니다.
 
 ### 무엇을 비교하지 않나: 오탐 줄이기
 

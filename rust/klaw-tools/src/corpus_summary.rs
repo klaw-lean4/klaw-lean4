@@ -1132,16 +1132,42 @@ mod tests {
         .unwrap();
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = Command::new("bash")
+        let clean_fetch_env = |cmd: &mut Command| {
+            for k in [
+                "KLAW_FETCH_TARGETS",
+                "KLAW_OC",
+                "LAW_OC",
+                "CARGO",
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_TARGET",
+                "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS",
+                "CARGO_BUILD_RUSTFLAGS",
+                "RUSTC",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+            ] {
+                cmd.env_remove(k);
+            }
+            for (k, _) in std::env::vars() {
+                if k.starts_with("CARGO_PROFILE_RELEASE_")
+                    || (k.starts_with("CARGO_TARGET_")
+                        && (k.ends_with("_RUSTFLAGS") || k.ends_with("_LINKER")))
+                {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.env("CARGO_HOME", tmp.join("cargo-home-empty"));
+        };
+
+        let mut cmd_targets = Command::new("bash");
+        clean_fetch_env(&mut cmd_targets);
+        let out = cmd_targets
             .arg(fetch_dir.join("fetch_all.sh"))
             .args(["snap/2026-12-15", "3.5", "2"])
             .env("KLAW_OC", "test_secret_key")
             .env("KLAW_FETCH_TARGETS", "law  admrul, ordin ")
-            .env_remove("LAW_OC")
-            .env_remove("CARGO_TARGET_DIR")
-            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -1152,16 +1178,11 @@ mod tests {
         assert!(stdout.contains("ARG:--include-nts\n"), "default should enable --include-nts: {stdout}");
         assert!(!stdout.contains("ARG:test_secret_key"), "OC leaked in argv: {stdout}");
 
-        let out_default = Command::new("bash")
+        let mut cmd_default = Command::new("bash");
+        clean_fetch_env(&mut cmd_default);
+        let out_default = cmd_default
             .arg(fetch_dir.join("fetch_all.sh"))
             .args(["--oc", "test_secret_key", "snap/2026-12-15"])
-            .env_remove("KLAW_FETCH_TARGETS")
-            .env_remove("KLAW_OC")
-            .env_remove("LAW_OC")
-            .env_remove("CARGO_TARGET_DIR")
-            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(out_default.status.success());
@@ -1170,16 +1191,11 @@ mod tests {
         assert!(stdout_def.contains("ARG:--include-nts\n"), "{stdout_def}");
         assert!(!stdout_def.contains("ARG:test_secret_key"), "OC leaked in argv: {stdout_def}");
 
-        let out_no_nts = Command::new("bash")
+        let mut cmd_no_nts = Command::new("bash");
+        clean_fetch_env(&mut cmd_no_nts);
+        let out_no_nts = cmd_no_nts
             .arg(fetch_dir.join("fetch_all.sh"))
             .args(["--oc", "test_secret_key", "--no-nts", "snap/2026-12-15"])
-            .env_remove("KLAW_FETCH_TARGETS")
-            .env_remove("KLAW_OC")
-            .env_remove("LAW_OC")
-            .env_remove("CARGO_TARGET_DIR")
-            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(out_no_nts.status.success());
@@ -1189,15 +1205,8 @@ mod tests {
         // #773: 잘못된 인자는 수집 시작 전에 사용법 오류(2)로 거부하고 스텁을 실행하지 않는다.
         let run = |script: &Path, args: &[&str], envs: &[(&str, Option<&str>)]| {
             let mut cmd = Command::new("bash");
-            cmd.arg(script)
-                .args(args)
-                .env_remove("KLAW_FETCH_TARGETS")
-                .env_remove("KLAW_OC")
-                .env_remove("LAW_OC")
-                .env_remove("CARGO_TARGET_DIR")
-                .env("CARGO_HOME", tmp.join("cargo-home-empty"))
-                .env_remove("RUSTFLAGS")
-                .env_remove("CARGO_ENCODED_RUSTFLAGS");
+            clean_fetch_env(&mut cmd);
+            cmd.arg(script).args(args);
             for (key, value) in envs {
                 match value {
                     Some(v) => {
@@ -1393,15 +1402,12 @@ mod tests {
         fs::create_dir_all(&parent_cfg).unwrap();
         fs::create_dir_all(tmp.join("parent/child")).unwrap();
         fs::write(parent_cfg.join("config"), "[build]\ntarget-dir = \"elsewhere\"\n").unwrap();
-        let out = Command::new("bash")
+        let mut cmd_parent = Command::new("bash");
+        clean_fetch_env(&mut cmd_parent);
+        let out = cmd_parent
             .arg(&fetch_all)
             .args(["--oc", "k", "snap"])
             .current_dir(tmp.join("parent/child"))
-            .env_remove("KLAW_FETCH_TARGETS")
-            .env_remove("CARGO_TARGET_DIR")
-            .env("CARGO_HOME", tmp.join("cargo-home-empty"))
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap();
         assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
@@ -1447,6 +1453,7 @@ mod tests {
         assert!(touch.success());
         let src_dir = tmp.join("rust/klaw-fetch/src");
         fs::create_dir_all(&src_dir).unwrap();
+        fs::write(tmp.join("rust/Cargo.toml"), "[workspace]\n").unwrap();
         fs::write(src_dir.join("main.rs"), "// newer\n").unwrap();
         let fakebin = tmp.join("fakebin");
         fs::create_dir_all(&fakebin).unwrap();
@@ -1490,5 +1497,23 @@ mod tests {
         assert!(!stdout.contains("STALE-STUB"), "{stdout}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_wrappers_shell_suite_passes() {
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let out = Command::new("bash")
+            .arg(repo_root.join("tests/test_fetch_wrappers.sh"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
