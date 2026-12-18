@@ -69,6 +69,41 @@ jobs:
             _site/index.html _site/en/index.html _site/results/index.html _site/releases/index.html
           ! grep -Eq '<div class="stat"><b>\??</b>' _site/index.html _site/en/index.html
           ! grep -rl '{% raw %}\|{{ ' _site --include='*.html'
+          # 안내 명령·경로가 현행 Rust 스택인지, 사례 카드와 영어 탐색이 빠지지 않았는지 확인 (#783)
+          ! grep -RInE 'ksem/klawc\.py|ksem/kbuild\.py|scripts/render_review\.py|snapshot_manifest\.py|scripts/release_check\.py|scripts/site_data\.py|requirements\.lock|compiler/' \
+            _site/install/index.html _site/releases/index.html _site/how-it-works/index.html
+          grep -q 'klaw-build all' _site/install/index.html
+          grep -q 'klaw-build full' _site/install/index.html
+          grep -q 'klaw-tools render-review' _site/install/index.html
+          grep -q 'klaw-tools snapshot-manifest verify' _site/releases/index.html
+          grep -q 'klaw-tools release-check bump' _site/releases/index.html
+          for name in '주류제조관리사에 관한 규칙' '국제상표등록출원 심사사무취급규정' '과학기술기본법 시행규칙' '군수가 인정할 때 선정된 사람'; do
+            grep -q "$name" _site/cases/index.html || { echo "사례 카드 없음: $name"; exit 1; }
+            grep -q "$name" README.md || { echo "README 사례 없음: $name"; exit 1; }
+          done
+          grep -q '>How it works<' _site/en/index.html
+          grep -q 'hreflang="x-default"' _site/index.html
+          grep -q 'mermaid@11.17.2' _site/how-it-works/index.html
+          # 내부 링크 대상이 빌드 결과에 있는지 확인 (baseurl /klaw-lean4 접두사 제거)
+          python3 - <<'PYEOF'
+          import pathlib, re, sys
+          root = pathlib.Path("_site")
+          missing = []
+          for html in root.rglob("*.html"):
+              for href in re.findall(r'href="([^"]+)"', html.read_text(errors="replace")):
+                  if not href.startswith("/klaw-lean4/"):
+                      continue
+                  rel = href[len("/klaw-lean4/"):].split("#")[0].split("?")[0]
+                  if not rel:
+                      continue
+                  target = root / rel
+                  if rel.endswith("/"):
+                      target = target / "index.html"
+                  if not target.exists():
+                      missing.append(f"{html}: {href}")
+          if missing:
+              print("없는 내부 링크:"); print("\n".join(missing)); sys.exit(1)
+          PYEOF
       - name: 산출물 올리기
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
