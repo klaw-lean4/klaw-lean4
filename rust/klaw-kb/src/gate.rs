@@ -26,22 +26,47 @@ fn is_han(c: char) -> bool {
 /// (`아님을 확인할 수 없음`)은 보수적으로 동음이의어로 본다. `해당하지 않음`·`무관`은
 /// 동음이의어가 아니다.
 pub(crate) fn note_marks_homonym(note: &str) -> bool {
-    let n: String = note.chars().filter(|c| !c.is_whitespace()).collect();
+    let n: String = note
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '·' | 'ㆍ' | '∙' | '•' | '-'))
+        .collect();
     if !n.contains("동음이의") {
         return false;
     }
-    // 부정문을 부정하거나 확인할 수 없다고 말하면 아님으로 접지 않는다.
-    if n.contains("없음이아님")
+    // 명시 긍정(`동음이의어 있음`·`동음이의어 해당`)이나 이중 부정(`없음이 아님`·`없지 않음`·`아님은 아님`),
+    // 미확인 표현(`알 수 없음`·`판단할 수 없음`·`아니라고 할 수 없음`)은 아님으로 접지 않는다.
+    if n.contains("동음이의어있")
+        || n.contains("동음이의어임")
+        || n.contains("동음이의어이다")
+        || n.contains("동음이의어존재")
+        || n.contains("동음이의어해당")
+        || n.contains("없음이아님")
         || n.contains("없음이아니")
         || n.contains("없음을아니")
+        || n.contains("없음은아님")
+        || n.contains("없음은아니")
         || n.contains("아님이아님")
-        || n.contains("아님을확인할수없")
-        || n.contains("아님을알수없")
-        || n.contains("아님을판단할수없")
-        || n.contains("아님을확인하지못")
-        || n.contains("아니라는것을확인할수없")
+        || n.contains("아님이아니")
+        || n.contains("아님은아님")
+        || n.contains("아님은아니")
+        || n.contains("아닌것은아님")
+        || n.contains("아닌것은아니")
+        || n.contains("아닌게아님")
+        || n.contains("아닌게아니")
+        || n.contains("없지않")
+        || n.contains("아니지않")
+        || n.contains("해당하지않는것은아")
+        || n.contains("해당되지않는것은아")
         || n.contains("확인할수없")
         || n.contains("확인하지못")
+        || n.contains("알수없")
+        || n.contains("판단할수없")
+        || n.contains("단정할수없")
+        || n.contains("할수없")
+        || n.contains("볼수없")
+        || n.contains("보기어렵")
+        || n.contains("단정어렵")
+        || n.contains("미확인")
     {
         return true;
     }
@@ -157,7 +182,7 @@ fn contains_token(s: &str, token: &str) -> bool {
 const VERB_CONDITION_ENDINGS: &[&str] = &[
     // 하다 활용
     "하십시오", "하였습니다", "하였다", "하였고", "하였으며", "하였으나", "하였지만", "하여야",
-    "하여서", "하도록", "하거나", "하므로", "하면서", "하겠", "하되", "하자", "하라", "합니다",
+    "하여서", "하도록", "하거나", "하므로", "하면서", "하겠", "하되", "하라", "합니다",
     "합니까", "한다면", "한다고", "한다는", "한다", "하다", "하고", "하며", "하면", "하여", "해야",
     "하지", "하게", "하던", "하는", "하기에", "하기로", "하기",
     // 되다 활용
@@ -186,8 +211,13 @@ const VERB_CONDITION_ENDINGS: &[&str] = &[
 
 /// 종결·서술형 활용(동사→명사, 명사→동사로 품사가 어긋나는 치환 검사용).
 /// `-거나`·`-어`·`-해` 같은 연결형은 일상용어 동의어 표에 실제로 쓰이므로 막지 않는다.
+/// `하자`(瑕疵)처럼 명사와 겹치는 꼴은 넣지 않는다.
 const FINITE_PREDICATE_ENDINGS: &[&str] = &[
     "한다", "된다", "받는다", "는다", "있는다", "없는다", "않는다", "이다", "있다", "없다", "않다",
+    "합니다", "됩니다", "받습니다", "습니다", "있습니다", "없습니다", "않습니다", "입니다",
+    "합니까", "됩니까", "입니까", "하였다", "되었다", "받았다", "했다", "됐다", "있었다", "없었다",
+    "않았다", "하였습니다", "되었습니다", "받았습니다", "했습니다", "됐습니다", "있었습니다",
+    "없었습니다", "않았습니다", "하십시오",
 ];
 
 fn has_verb_ending_any(s: &str) -> bool {
@@ -444,12 +474,20 @@ fn is_closed_class(w: &str) -> bool {
     CLOSED.contains(&w)
 }
 
-/// 어절 끝이 이미 조사·어미로 굳었는지 판정한다 (#885).
+/// 어절(다어절이면 마지막 어절) 끝이 이미 조사·어미로 굳었는지 판정한다 (#885).
 ///
-/// 두 글자 이상의 조사는 형태를 가리지 않고 거부하되, 한 글자 조사(`를`·`가`·`도`·`의` 등)는
-/// 어간 2자 이상과 받침 호응을 따지고 `제도`·`활주로`처럼 명사로 굳은 꼬리는 예외로 둔다.
+/// 두 글자 이상의 조사는 형태를 가리지 않고 거부하되, 한 글자 조사(`를`·`가`·`도`·`의`·`만` 등)는
+/// 어간 2자 이상(길이 상한 없음)과 받침 호응을 따지고 `국무회의`·`건축허가`·`심의결과`·`회계연도`·
+/// `원자로`·`무역항만`처럼 한자어·고유어 명사로 굳은 꼬리는 예외로 둔다.
 /// `세미나`·`어린이`처럼 명사인 `나`·`이` 꼬리는 목록에 넣지 않는다.
-fn has_josa_ending(w: &str) -> bool {
+fn has_josa_ending(phrase: &str) -> bool {
+    let Some(w) = phrase.split_whitespace().next_back() else {
+        return false;
+    };
+    let cs: Vec<char> = w.chars().collect();
+    if cs.len() < 2 {
+        return false;
+    }
     const MULTI: &[&str] = &[
         "에게서", "에게는", "에게도", "에서는", "에서도", "에서만", "으로서", "으로써", "으로는",
         "으로도", "으로부터", "으로부터는", "으로부터도", "로부터는", "로부터도", "부터는",
@@ -458,56 +496,84 @@ fn has_josa_ending(w: &str) -> bool {
         "에도", "에만", "로서", "로써", "로는", "로도", "보다는", "보다도", "보다", "처럼",
         "마다", "조차", "마저", "밖에", "이나", "이며", "이고", "이다", "입니다", "이면",
         "이든", "든지", "든가", "까지의", "부터의", "에서의", "으로의", "로의", "과의",
-        "와의", "에까지", "에서부터", "아서", "어서", "에",
+        "와의", "에까지", "에서부터", "아서", "어서",
+    ];
+    const GA_NOUN_HEADS: &[&str] = &[
+        "허가", "휴가", "시가", "지가", "대가", "단가", "원가", "호가", "유가", "평가", "국가",
+        "자가", "부가", "추가", "증가", "투자가", "정치가", "외교가",
+    ];
+    const GWA_NOUN_HEADS: &[&str] = &[
+        "결과", "경과", "통과", "성과", "전과", "일과", "학과", "부인과", "치과", "내과", "외과",
+        "분과",
+    ];
+    const RO_NOUN_HEADS: &[&str] = &[
+        "활주로", "배수로", "유도로", "수로", "도로", "원자로", "가열로", "전기로", "교차로",
+        "회로", "항로", "경로", "진로", "통로", "근로", "피로", "과로",
+    ];
+    const DO_NOUN_HEADS: &[&str] = &[
+        "제도", "용도", "정도", "한도", "태도", "강도", "각도", "농도", "온도", "밀도", "빈도",
+        "속도", "고도", "연도", "년도", "지도", "철도", "국도", "지방도", "수도", "궤도", "차도",
+        "보도", "인도", "양도", "매도", "명도", "절도", "부도", "선도", "유도", "시도", "의도",
+        "구도", "위도", "경도", "적도", "중도", "방도", "교도", "별도", "척도", "진도", "심도",
+        "점도", "순도", "습도", "조도", "휘도", "채도", "감도", "정밀도", "정확도", "신뢰도",
+        "기여도", "위험도", "중요도", "완성도", "만족도", "투명도", "의존도", "집중도", "성실도",
+        "활용도", "적합도", "유사도", "인지도", "해상도", "전도도", "포화도", "신선도", "청정도",
+        "오염도", "건조도", "경사도", "평탄도", "노후도", "진척도", "달성도", "충족도", "난이도",
+        "복잡도", "민감도", "취약도", "심각도", "긴급도", "우선도", "충실도", "공헌도", "참여도",
+        "숙련도", "자립도", "설계도", "배치도", "구조도", "지적도", "임야도", "조감도", "단면도",
+        "평면도", "계통도", "공정도", "조직도", "분포도", "흐름도", "반도", "군도", "열도",
+        "무인도",
+    ];
+    const UI_NOUN_HEADS: &[&str] = &[
+        "회의", "심의", "합의", "동의", "협의", "결의", "발의", "질의", "건의", "부의", "품의",
+        "토의", "논의", "상의", "이의", "주의", "명의", "혐의", "고의", "선의", "악의", "정의",
+        "의의", "임의", "자의", "실의", "성의", "경의", "전의", "전문의", "주치의", "치과의",
+        "수의", "한의", "법의", "구명의", "방화의",
+    ];
+    const MAN_NOUN_HEADS: &[&str] = &[
+        "항만", "비만", "불만", "태만", "자만", "기만", "충만", "원만", "미만",
     ];
     if MULTI.iter().any(|e| w.ends_with(e)) {
         return true;
     }
-    let cs: Vec<char> = w.chars().collect();
+    if w.ends_with('에') && !matches!(w, "누에" | "멍에") {
+        return true;
+    }
     if cs.len() < 3 {
         return false;
     }
     let b = batchim(cs[cs.len() - 2]);
+    if b < 0 {
+        return false;
+    }
     match cs[cs.len() - 1] {
         '를' => b == 0,
         '을' => b > 0,
         '는' => b == 0,
         '은' => b > 0,
-        '가' => b == 0,
-        '와' => b == 0,
-        '과' => b > 0,
-        '로' => {
-            (b == 0 || b == 8)
-                && !["활주로", "배수로", "유도로", "수로", "도로"]
-                    .iter()
-                    .any(|e| w.ends_with(e))
-        }
-        '도' => {
-            (2..=3).contains(&(cs.len() - 1))
-                && ![
-                    "제도", "용도", "정도", "한도", "태도", "강도", "각도", "농도", "온도", "밀도",
-                    "빈도", "속도", "고도",
-                ]
-                .iter()
-                .any(|e| w.ends_with(e))
-        }
-        '의' => true,
-        '만' => (2..=3).contains(&(cs.len() - 1)),
+        '가' => b == 0 && !GA_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '와' => b == 0 && !w.ends_with("기와"),
+        '과' => b > 0 && !GWA_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '로' => (b == 0 || b == 8) && !RO_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '도' => !DO_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '의' => !UI_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '만' => !MAN_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
         _ => false,
     }
 }
 
-/// 부사 꼬리(`-히`, `-적으로`)나 폐쇄류 부사·접속으로만 보이는 어절인지 (#885).
+/// 부사 꼬리(`-히`, `-적으로`, `-하게`)나 폐쇄류 부사·접속으로만 보이는 어절인지 (#885).
 /// `적극`·`지체`·`상호`처럼 명사·부사 겸용인 어휘는 부사로 보지 않는다.
 fn is_adverb_only_word(w: &str) -> bool {
-    if w.is_empty() {
+    let Some(last) = w.split_whitespace().next_back() else {
         return false;
-    }
-    w.ends_with("히")
-        || w.ends_with("적으로")
-        || w.ends_with("스럽게")
-        || w.ends_with("롭게")
-        || matches!(w, "곧바로" | "하지만" | "따라서")
+    };
+    last.ends_with("히")
+        || last.ends_with("적으로")
+        || last.ends_with("스럽게")
+        || last.ends_with("롭게")
+        || (last.chars().count() >= 3 && last.ends_with("하게"))
+        || matches!(last, "곧바로" | "하지만" | "따라서")
 }
 
 /// 법령용어 명사 보강(`nouns`) 후보의 정적 안전성을 검사한다.
@@ -645,11 +711,20 @@ fn is_adnominal_word(word: &str) -> bool {
 }
 
 /// 관형사·형용사 관형형을 비관형형 어절로 바꾸거나 그 반대로 품사를 바꾸는 치환인지 판정한다.
-/// 다어절 find·to 도 어절마다 검사하고, 양쪽 다 관형형이면 허용한다 (#835, #885).
+/// 다어절 find·to 도 어절별 관형형 유무와 머리(마지막 어절) 관형형 여부를 함께 맞추고,
+/// 양쪽 다 관형형이면 허용한다 (#835, #885).
 fn is_adnominal_to_noun_sub(find: &str, to: &str) -> bool {
-    let f = find.split_whitespace().any(is_adnominal_word);
-    let t = to.split_whitespace().any(is_adnominal_word);
-    f != t
+    let f_any = find.split_whitespace().any(is_adnominal_word);
+    let t_any = to.split_whitespace().any(is_adnominal_word);
+    let f_last = find
+        .split_whitespace()
+        .next_back()
+        .is_some_and(is_adnominal_word);
+    let t_last = to
+        .split_whitespace()
+        .next_back()
+        .is_some_and(is_adnominal_word);
+    f_any != t_any || f_last != t_last
 }
 
 /// 출처 문장이 두 어절 이상이고 `ksem-front`의 `TermTable::match_nouns`가 후보 명사를
@@ -896,6 +971,9 @@ pub fn run_gate(
                         if let Some(idxs) = idx_ref.get(name.as_str()) {
                             for &i in idxs {
                                 let rec = active_ref[i];
+                                if rec.count == 0 {
+                                    continue;
+                                }
                                 let (ok, mods) = parse_with_table(rec, &cand_table);
                                 if ok {
                                     if !modality_ok(&mods) {
@@ -978,15 +1056,19 @@ pub fn run_gate(
     let mut targets_by_find: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut homonym_daily_names: BTreeSet<String> = BTreeSet::new();
     for rel in relations {
+        let daily = rel.daily_term.trim();
+        let legal = rel.legal_term.trim();
         if rel.homonym || note_marks_homonym(&rel.note) {
-            homonym_daily_names.insert(rel.daily_term.clone());
+            homonym_daily_names.insert(daily.to_string());
         }
         // 같은 용어로의 관계(`지체 -> 지체`)도 대상 집합에 넣어야 그 용어의 다른 매핑이
         // 함께 있을 때 1:N 모호성으로 드러난다 (#885).
-        targets_by_find
-            .entry(rel.daily_term.clone())
-            .or_default()
-            .insert(rel.legal_term.clone());
+        if !daily.is_empty() && !legal.is_empty() {
+            targets_by_find
+                .entry(daily.to_string())
+                .or_default()
+                .insert(legal.to_string());
+        }
     }
 
     // 동일 (find, to) 중복 제거 — 동음이의어·비동의어 충돌을 순서와 무관하게 보수적으로 병합
@@ -998,8 +1080,8 @@ pub fn run_gate(
         let rel_cd = effective_rel_cd(rel);
         let is_hom = rel.homonym
             || note_marks_homonym(&rel.note)
-            || homonym_daily_names.contains(&rel.daily_term)
-            || homonym_legal_names.contains(&rel.legal_term);
+            || homonym_daily_names.contains(rel.daily_term.trim())
+            || homonym_legal_names.contains(rel.legal_term.trim());
         sub_cands_map
             .entry((rel.daily_term.clone(), rel.legal_term.clone()))
             .and_modify(|e| {
@@ -1027,8 +1109,9 @@ pub fn run_gate(
     // 관계의 `legal_term` 쪽 용어는 등록 법령용어이므로 역치환을 막아야 한다 (#885).
     let legal_term_names: BTreeSet<&str> = legal_terms
         .iter()
-        .map(|t| t.name.as_str())
-        .chain(relations.iter().map(|r| r.legal_term.as_str()))
+        .map(|t| t.name.trim())
+        .chain(relations.iter().map(|r| r.legal_term.trim()))
+        .filter(|s| !s.is_empty())
         .collect();
     let sub_cands: Vec<AggSubCand> = sub_cands_map.into_values().collect();
     let sub_workers = 4usize.min(sub_cands.len().max(1));
@@ -1085,6 +1168,9 @@ pub fn run_gate(
                         let mut examples = Vec::new();
                         let mut rescued_src: Option<(bool, u64, RuleSource)> = None;
                         for rec in sub_fails_ref {
+                            if rec.count == 0 {
+                                continue;
+                            }
                             if sub_only_table.apply(&rec.text).1.is_empty() {
                                 continue;
                             }
