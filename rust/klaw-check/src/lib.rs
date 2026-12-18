@@ -1115,10 +1115,21 @@ fn p_expiry(s: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
     if n <= 0 || !p_valid(s) {
         return (0, 0, 0);
     }
-    if unit == "days" {
-        p_add_days(n - 1, s)
+    // 알 수 없는 단위를 연 단위로 접지 않는다. 호출부는 단위를 먼저 명시 오류로 거부하고,
+    // 여기서도 (0, 0, 0) 거부 표지로 돌려 오타가 12배 기간이 되지 않게 한다.
+    match unit {
+        "days" => p_add_days(n - 1, s),
+        "months" => p_month_end(s, n),
+        "years" => p_month_end(s, 12 * n),
+        _ => (0, 0, 0),
+    }
+}
+
+fn check_unit(unit: &str, what: &str) -> R<()> {
+    if matches!(unit, "days" | "months" | "years") {
+        Ok(())
     } else {
-        p_month_end(s, if unit == "months" { n } else { 12 * n })
+        Err(format!("{what} 단위를 알 수 없다: '{unit}' (days/months/years 필요)"))
     }
 }
 
@@ -1203,6 +1214,17 @@ fn ymd_from_val(v: &Value) -> R<(i64, i64, i64)> {
     ))
 }
 
+/// 날짜 칸을 읽고 달력 유효성까지 한곳에서 검사한다. 무효 날짜를 거짓 결함으로 내거나
+/// 침묵으로 건너뛰지 않고, 어느 칸이 왜 무효인지 명시 오류로 드러낸다.
+fn ymd_valid_from_val(v: &Value, what: &str) -> R<(i64, i64, i64)> {
+    let ymd = ymd_from_val(v).map_err(|e| format!("{what}: {e}"))?;
+    if p_valid(ymd) {
+        Ok(ymd)
+    } else {
+        Err(format!("{what}가 유효한 달력 날짜가 아니다: [{}, {}, {}]", ymd.0, ymd.1, ymd.2))
+    }
+}
+
 fn ymd_val((y, m, d): (i64, i64, i64)) -> Value {
     serde_json::json!([y, m, d])
 }
@@ -1214,26 +1236,36 @@ fn fmt_ymd((y, m, d): (i64, i64, i64)) -> String {
 fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) -> R<Vec<Obj>> {
     let mut out = Vec::new();
     let basis = d8_tuple(date);
-    let prom = ymd_from_val(c.get("prom").ok_or("eff_clause.prom")?)?;
-    let eff = ymd_from_val(c.get("eff").ok_or("eff_clause.eff")?)?;
-    if let Some(form) = c.get("form").and_then(|v| v.as_str()) {
+    let prom = ymd_valid_from_val(c.get("prom").ok_or("eff_clause.prom")?, "eff_clause.prom")?;
+    let eff = ymd_valid_from_val(c.get("eff").ok_or("eff_clause.eff")?, "eff_clause.eff")?;
+    let form = match c.get("form") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(other) => return Err(format!("eff_clause.form 이 문자열이 아니다: {other}")),
+    };
+    if let Some(form) = form {
         let (exp, how) = if form == "elapsed" {
             let n = c.get("n").and_then(|v| v.as_i64()).ok_or("eff_clause.n")?;
-            if !(0..=100_000).contains(&n) {
+            if !(1..=100_000).contains(&n) {
                 return Err(format!("eff_clause.n 범위 밖: {n}"));
             }
             let unit = c.get("unit").and_then(|v| v.as_str()).ok_or("eff_clause.unit")?;
+            check_unit(unit, "eff_clause.unit")?;
             (p_elapsed_day(prom, n, unit), "elapsed")
         } else if form == "date" {
-            (ymd_from_val(c.get("date").ok_or("eff_clause.date")?)?, "date")
-        } else {
+            (ymd_valid_from_val(c.get("date").ok_or("eff_clause.date")?, "eff_clause.date")?, "date")
+        } else if form == "prom" {
             (prom, "prom")
+        } else {
+            return Err(format!("eff_clause.form 을 알 수 없다: '{form}' (elapsed/date/prom 필요)"));
         };
         let proviso = match c.get("proviso") {
             None => false,
             Some(v) => flag(v, "eff_clause.proviso")?,
         };
-        if !(how == "elapsed" && exp == (0, 0, 0)) && exp != eff {
+        // prom·eff·date·n·unit 을 위에서 모두 검증했으므로 exp 가 (0, 0, 0) 거부 표지로
+        // 접히는 경우는 없고, 불일치는 그대로 결함으로 나간다.
+        if exp != eff {
             let txt = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let mut msg = format!(
                 "부칙 '{}'에 따른 시행일은 {}{}인데 법령정보 시행일자는 {}이다",
@@ -1278,14 +1310,27 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
             out.push(obj(fields));
         }
     }
-    if let (Some(v), Some(b)) = (c.get("valid").filter(|v| v.is_object()), basis) {
-        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("");
-        let n = v.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
-        if n <= 0 || n > 10_000 {
-            return Ok(out);
+    // valid 칸이 있으면 기준일이 없어도 먼저 검증한다. 없는 칸·범위 밖 n·알 수 없는
+    // 단위/시작점을 기본값으로 접어 침묵 통과시키지 않는다.
+    let valid = match c.get("valid") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let v = v.as_object().ok_or_else(|| format!("eff_clause.valid 가 객체가 아니다: {v}"))?;
+            let from = v.get("from").and_then(|x| x.as_str()).ok_or("eff_clause.valid.from")?;
+            if !matches!(from, "공포" | "발령" | "시행") {
+                return Err(format!("eff_clause.valid.from 을 알 수 없다: '{from}' (공포/발령/시행 필요)"));
+            }
+            let n = v.get("n").and_then(|x| x.as_i64()).ok_or("eff_clause.valid.n")?;
+            if !(1..=10_000).contains(&n) {
+                return Err(format!("eff_clause.valid.n 범위 밖: {n}"));
+            }
+            let unit = v.get("unit").and_then(|x| x.as_str()).ok_or("eff_clause.valid.unit")?;
+            check_unit(unit, "eff_clause.valid.unit")?;
+            let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            Some((from, n, unit, txt))
         }
-        let unit = v.get("unit").and_then(|x| x.as_str()).unwrap_or("days");
-        let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    };
+    if let (Some((from, n, unit, txt)), Some(b)) = (valid, basis) {
         let start = if from == "시행" { eff } else { prom };
         let e0 = p_last_day(start, n, unit, false);
         let e1 = p_last_day(start, n, unit, true);
@@ -1324,20 +1369,28 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
         Some(Value::Array(a)) => a,
         Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
     };
-    let Some(basis) = d8_tuple(date) else { return Ok(out) };
+    // 기준일이 없어도 대상 칸은 먼저 검증한다. 무효 expires·prom·mark 를 만료 아님/
+    // 개정 표시 없음으로 접어 침묵 통과시키지 않는다.
+    let mut checked = Vec::with_capacity(targets.len());
     for t in targets {
-        let Some(tobj) = t.as_object() else { continue };
-        let expires = ymd_from_val(tobj.get("expires").ok_or("expiry.expires")?)?;
-        if !p_before(expires, basis) {
-            continue;
-        }
-        let prom = ymd_from_val(tobj.get("prom").ok_or("expiry.prom")?)?;
+        let tobj = t.as_object().ok_or_else(|| format!("expiry.targets 항목이 객체가 아니다: {t}"))?;
+        let expires = ymd_valid_from_val(tobj.get("expires").ok_or("expiry.expires")?, "expiry.expires")?;
+        let prom = ymd_valid_from_val(tobj.get("prom").ok_or("expiry.prom")?, "expiry.prom")?;
+        // mark 는 생산자에서 Option<[연, 월, 일]> 이다. 없음 표지(null·false·빈 목록·빈
+        // 문자열)만 개정 표시 없음으로 보고, 그 밖의 값은 유효 날짜여야 한다.
         let mark_ok = match tobj.get("mark") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => true,
             Some(Value::Array(a)) if a.is_empty() => true,
             Some(Value::String(s)) if s.is_empty() => true,
-            Some(mv) => !p_before(prom, ymd_from_val(mv)?),
+            Some(mv) => !p_before(prom, ymd_valid_from_val(mv, "expiry.mark")?),
         };
+        checked.push((tobj, expires, prom, mark_ok));
+    }
+    let Some(basis) = d8_tuple(date) else { return Ok(out) };
+    for (tobj, expires, prom, mark_ok) in checked {
+        if !p_before(expires, basis) {
+            continue;
+        }
         if !mark_ok {
             continue;
         }
@@ -4261,7 +4314,7 @@ mod tests {
         assert!(!p_before((0, 0, 0), (2026, 12, 18)));
         assert!(!p_before((0, 2, 29), (2026, 12, 18)));
 
-        // 무효한 공포일·시행일·만료일이 정규화되어 Lean Periods.lean 에서 깨지는 결함으로 나가지 않아야 한다
+        // 무효한 공포일·시행일·만료일은 거짓 결함으로도, 침묵 통과로도 나가지 않고 명시 오류다
         let bad_eff = serde_json::json!({
             "prom": [0, 0, 0],
             "eff": [0, 0, 0],
@@ -4271,7 +4324,7 @@ mod tests {
             "text": "공포 후 6개월이 경과한 날부터 시행한다",
             "valid": {"from": "시행", "n": 2, "unit": "years", "text": "시행일부터 2년간 효력을 가진다"}
         });
-        assert!(period_faults_for_law("000001", "시험법", &bad_eff, "20261218").unwrap().is_empty());
+        assert!(period_faults_for_law("000001", "시험법", &bad_eff, "20261218").is_err());
 
         let bad_prom = serde_json::json!({
             "prom": [2023, 2, 30],
@@ -4281,7 +4334,7 @@ mod tests {
             "unit": "months",
             "text": "공포 후 1개월이 경과한 날부터 시행한다"
         });
-        assert!(period_faults_for_law("000002", "시험법", &bad_prom, "20261218").unwrap().is_empty());
+        assert!(period_faults_for_law("000002", "시험법", &bad_prom, "20261218").is_err());
 
         let bad_exp = serde_json::json!({
             "targets": [{
@@ -4294,6 +4347,58 @@ mod tests {
                 "quote": "0000년 2월 29일까지 효력을 가진다."
             }]
         });
-        assert!(expiry_faults_for_law("000003", "시험법", &bad_exp, "20261218").unwrap().is_empty());
+        assert!(expiry_faults_for_law("000003", "시험법", &bad_exp, "20261218").is_err());
+    }
+
+    #[test]
+    fn period_and_expiry_faults_reject_invalid_inputs_explicitly_862() {
+        // 알 수 없는 단위는 연 단위로 접히지 않는다
+        assert_eq!(p_expiry((2024, 1, 1), 1, "month"), (0, 0, 0));
+        assert_eq!(p_elapsed_day((2024, 1, 1), 1, "month"), (0, 0, 0));
+        assert_eq!(p_last_day((2024, 1, 1), 1, "year", false), (0, 0, 0));
+
+        let base = serde_json::json!({
+            "prom": [2024, 1, 1], "eff": [2024, 2, 1],
+            "form": "elapsed", "n": 1, "unit": "months", "text": "공포 후 1개월이 경과한 날부터 시행한다"
+        });
+        // 정상 입력의 불일치는 그대로 결함 1건이다
+        assert_eq!(period_faults_for_law("000001", "시험법", &base, "20261218").unwrap().len(), 1);
+        for (what, mut c) in [
+            ("date 무효", serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "date", "date": [0,2,29]})),
+            ("eff 무효", serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,30], "form": "date", "date": [2024,2,1]})),
+            ("n 0", serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "elapsed", "n": 0, "unit": "months"})),
+            ("unit 오타", serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "elapsed", "n": 1, "unit": "month"})),
+            ("form 오타", serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "elasped", "n": 1, "unit": "months"})),
+            ("valid unit 오타", serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom",
+                "valid": {"from": "시행", "n": 1, "unit": "year", "text": "1년간 효력을 가진다"}})),
+            ("valid n 0", serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom",
+                "valid": {"from": "시행", "n": 0, "unit": "years", "text": "0년간 효력을 가진다"}})),
+            ("valid from 오타", serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom",
+                "valid": {"from": "시헹", "n": 1, "unit": "years", "text": "1년간 효력을 가진다"}})),
+            ("valid 비객체", serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom", "valid": "1년"})),
+        ] {
+            let _ = &mut c;
+            assert!(period_faults_for_law("000001", "시험법", &c, "20261218").is_err(), "{what}");
+            // 기준일이 없어도 검증은 건너뛰지 않는다
+            assert!(period_faults_for_law("000001", "시험법", &c, "").is_err(), "{what} (기준일 없음)");
+        }
+
+        let target = |mark: Value| serde_json::json!({"targets": [{
+            "art": 1000, "para": 0, "item": 0,
+            "expires": [2020, 12, 31], "prom": [2020, 1, 1], "mark": mark,
+            "quote": "2020년 12월 31일까지 효력을 가진다."
+        }]});
+        // mark 없음·공포일 이전 표시는 만료 결함, 공포일 뒤 표시는 개정으로 보고 억제한다
+        assert_eq!(expiry_faults_for_law("000003", "시험법", &target(Value::Null), "20261218").unwrap().len(), 1);
+        assert_eq!(expiry_faults_for_law("000003", "시험법", &target(serde_json::json!([2019, 1, 1])), "20261218").unwrap().len(), 1);
+        assert!(expiry_faults_for_law("000003", "시험법", &target(serde_json::json!([2021, 1, 1])), "20261218").unwrap().is_empty());
+        for (what, mark) in [
+            ("mark 무효 날짜", serde_json::json!([0, 2, 29])),
+            ("mark true", Value::Bool(true)),
+            ("mark 문자열", Value::String("개정".into())),
+        ] {
+            assert!(expiry_faults_for_law("000003", "시험법", &target(mark.clone()), "20261218").is_err(), "{what}");
+            assert!(expiry_faults_for_law("000003", "시험법", &target(mark), "").is_err(), "{what} (기준일 없음)");
+        }
     }
 }
