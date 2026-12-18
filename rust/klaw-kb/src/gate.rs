@@ -11,6 +11,7 @@ use crate::model::{
     FailureRecord, GateVerdict, LegalTerm, NounRule, RuleSource, RuleTable, SubRule, TermRelation,
     REL_SYNONYM,
 };
+use ksem_front::grammar::compute_tags;
 use ksem_front::kterm::TermTable;
 use ksem_front::{analyze_item_with_table, analyze_text_with_table, V};
 use std::collections::{BTreeMap, BTreeSet};
@@ -286,10 +287,12 @@ fn is_closed_class(w: &str) -> bool {
         "받은",
         "있는",
         "없는",
-        // 시간·정도 부사와 부사성 어절 (#835): 명사 후보로 들어가면 격자에
+        // 시간·정도·양태 부사와 부사성 어절 (#835): 명사 후보로 들어가면 격자에
         // `N` 태그가 강제 추가돼 명사로 읽히는 경로가 열린다.
+        // (`상호`·`지체`·`적극`·`월할`·`일할`처럼 명사·부사 겸용인 어휘는 제외)
         "각각",
         "계속",
+        "계속하여",
         "다시",
         "매년",
         "매월",
@@ -300,6 +303,36 @@ fn is_closed_class(w: &str) -> bool {
         "지체없이",
         "최대한",
         "서로",
+        "함께",
+        "더불어",
+        "아울러",
+        "나란히",
+        "달리",
+        "별도로",
+        "따로",
+        "같이",
+        "반드시",
+        "성실히",
+        "공정하게",
+        "신속히",
+        "신속하게",
+        "이미",
+        "특히",
+        "항상",
+        "수시로",
+        "정기적으로",
+        "적극적으로",
+        "언제나",
+        "그러나",
+        "그러므로",
+        "누구에게나",
+        "어디서나",
+        "어디에나",
+        "어디까지나",
+        "어느때나",
+        "얼마나",
+        "너무나",
+        "더구나",
     ];
     CLOSED.contains(&w)
 }
@@ -391,44 +424,60 @@ pub fn validate_sub(
     if is_closed_class(find) || is_closed_class(to) {
         return Some("폐쇄류 품사 어절");
     }
-    // 관형사·형용사 활용형(`새로운`·`…스러운`·`…다운`)을 명사로 바꾸면 품사가
-    // 달라져 서술·부사 위치에서 문법이 깨진 채 치환된다 (#835).
-    const ADNOMINAL_ENDINGS: &[&str] = &["로운", "스러운", "다운"];
-    if ADNOMINAL_ENDINGS.iter().any(|e| find.ends_with(e)) {
+    // 관형사·형용사 활용형(`새로운`·`…스러운`·`…다운`, 또는 격자에서 `ADNW` 전용인 어절)을
+    // 명사로 바꾸면 품사가 달라져 서술·부사 위치에서 문법이 깨진 채 치환된다 (#835).
+    if is_adnominal_to_noun_sub(find, to) {
         return Some("관형사·형용사 활용형 치환");
     }
     // 현행 법령의 표준 용어는 동의어 관계만으로 다른 용어로 바꾸지 않는다 (#835).
-    // 품사·표준 용어 데이터가 게이트에 없어 확인된 표준 용어를 명시 목록으로 막는다.
-    const STANDARD_TERMS: &[&str] = &["징계"];
+    const STANDARD_TERMS: &[&str] = &["징계", "지급"];
     if STANDARD_TERMS.contains(&find) {
         return Some("표준 법령 용어 치환");
     }
     None
 }
 
-/// 출처 문장이 후보 명사를 독립 어절(또는 명사+조사 어절)로 보여 주는지 (#835).
+/// 관형사·형용사 관형형(`새로운`·`자연스러운`·`사람다운`, 또는 격자에서 `ADNW`로만 태깅되는 어절)을
+/// 비관형형 명사로 치환하는지 판정한다 (#835).
 ///
-/// `신고서로` 안의 `서로`, `적극행정` 안의 `적극`처럼 부분 문자열로만 나타나는
-/// 출처는 규칙의 효과를 보여 주지 못하므로 출처로 고르지 않는다. 출처가
-/// 후보 한 단어뿐인 경우도 어느 문장에서 구제됐는지 검증할 수 없어 제외한다.
-fn source_shows_noun(text: &str, noun: &str) -> bool {
-    const JOSA: &[&str] = &[
-        "에게서", "에게는", "에게도", "에서는", "에서도", "에서만", "으로서", "으로써",
-        "으로는", "으로도", "으로부터", "부터는", "까지는", "까지도", "이라는", "이라고",
-        "에게", "에서", "으로", "부터", "까지", "이나", "에는", "에도", "로서", "로써",
-        "보다", "처럼", "마다", "의", "은", "는", "이", "가", "을", "를", "에", "로", "와",
-        "과", "도", "만", "나",
+/// `다운` 단독이나 `카운트다운`·`셧다운` 같은 외래어 복합명사는 관형형이 아니므로 허용한다.
+fn is_adnominal_to_noun_sub(find: &str, to: &str) -> bool {
+    const LOANWORD_DAUN_STEMS: &[&str] = &[
+        "카운트", "셧", "록", "락", "브레이크", "멜트", "터치", "드롭", "마크", "스텝", "쿨", "쇼",
+        "런", "턴", "톱", "탑",
     ];
-    let eojeols: Vec<&str> = text.split_whitespace().collect();
-    if eojeols.len() < 2 {
-        return false;
+    if !find.contains(' ') && !to.contains(' ') {
+        let f_tags = compute_tags(find);
+        let t_tags = compute_tags(to);
+        if !f_tags.is_empty()
+            && f_tags.iter().all(|(tag, _)| *tag == "ADNW")
+            && !t_tags.iter().any(|(tag, _)| *tag == "ADNW")
+        {
+            return true;
+        }
     }
-    eojeols.iter().any(|raw| {
-        let t = raw.trim_matches(|c: char| !is_han(c));
-        t == noun
-            || t.strip_prefix(noun)
-                .is_some_and(|tail| JOSA.contains(&tail))
-    })
+    if find
+        .strip_suffix("스러운")
+        .or_else(|| find.strip_suffix("로운"))
+        .is_some_and(|stem| !stem.is_empty())
+    {
+        return true;
+    }
+    if let Some(stem) = find.strip_suffix("다운") {
+        if !stem.is_empty() && !LOANWORD_DAUN_STEMS.contains(&stem) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 출처 문장이 두 어절 이상이고 `ksem-front`의 `TermTable::match_nouns`가 후보 명사를
+/// 조사 없는 독립 어절로 실제 적중하는지 확인한다 (#835).
+///
+/// `신고서로` 안의 `서로`, `적극행정` 안의 `적극`, `적격물적분할에` 안의 `적격물적분할`처럼
+/// `match_nouns`(조사 없는 어절 정확 일치)가 적중하지 않는 문장이나 한 단어뿐인 단편은 제외한다.
+fn source_shows_noun(text: &str, noun: &str) -> bool {
+    TermTable::source_hits_noun(text, noun)
 }
 
 fn check_baseline_ok(rec: &FailureRecord, empty: &TermTable) -> bool {
@@ -672,10 +721,12 @@ pub fn run_gate(
                                         bad_mod = true;
                                         break;
                                     }
-                                    gain = gain.saturating_add(rec.count);
-                                    pick_better_rescued_src(&mut rescued_src, rec, Some(name));
-                                    if examples.len() < 3 && !examples.contains(&rec.text) {
-                                        examples.push(rec.text.clone());
+                                    if source_shows_noun(&rec.text, name) {
+                                        gain = gain.saturating_add(rec.count);
+                                        pick_better_rescued_src(&mut rescued_src, rec, Some(name));
+                                        if examples.len() < 3 && !examples.contains(&rec.text) {
+                                            examples.push(rec.text.clone());
+                                        }
                                     }
                                 }
                             }
@@ -789,6 +840,7 @@ pub fn run_gate(
                 homonym: is_hom,
             });
     }
+    let legal_term_names: BTreeSet<&str> = legal_terms.iter().map(|t| t.name.as_str()).collect();
     let sub_cands: Vec<AggSubCand> = sub_cands_map.into_values().collect();
     let sub_workers = 4usize.min(sub_cands.len().max(1));
     let sub_chunk = (sub_cands.len() + sub_workers - 1) / sub_workers;
@@ -802,6 +854,7 @@ pub fn run_gate(
                 let sub_fails_ref = &sub_fails;
                 let syn_ref = &targets_by_find;
                 let noun_names_ref = &after_noun_names;
+                let legal_names_ref = &legal_term_names;
                 handles.push(s.spawn(move || {
                     let mut rules = Vec::new();
                     let mut vs = Vec::new();
@@ -810,9 +863,15 @@ pub fn run_gate(
                         let to = &rel.to;
                         let label = format!("S:{find}->{to}");
                         let distinct_targets = syn_ref.get(find).map_or(0, |st| st.len());
-                        if let Some(why) =
+                        let reject_why =
                             validate_sub(find, to, &rel.rel_cd, rel.homonym, distinct_targets)
-                        {
+                                .or_else(|| {
+                                    // 이미 법령용어(`lstrmAI`)로 등록된 표준 용어는 다른 어휘로 역치환하지 않는다 (#835).
+                                    legal_names_ref
+                                        .contains(find.as_str())
+                                        .then_some("표준 법령 용어 치환")
+                                });
+                        if let Some(why) = reject_why {
                             vs.push(GateVerdict {
                                 rule: label,
                                 to: Some(to.clone()),
