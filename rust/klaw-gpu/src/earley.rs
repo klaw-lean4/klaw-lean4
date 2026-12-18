@@ -690,6 +690,16 @@ pub fn earley_parse_wire_req(
     g: &Grammar,
     req: &BatchEarleyReq,
 ) -> Result<BatchEarleyResp, String> {
+    earley_parse_wire_req_with_backends(g, req).map(|(resp, _)| resp)
+}
+
+/// `KEB1` 요청을 실행하고 문장별 결과와 실제 실행 백엔드 목록을 함께 돌려준다 (#899).
+/// 검증·실행 경로는 `earley_parse_wire_req`와 같으며, 원격 워커가 보고 라벨(`gpu`/`cpu-fallback` 등)을
+/// 계산할 수 있도록 문장별 `EarleyBackend`를 노출한다.
+pub fn earley_parse_wire_req_with_backends(
+    g: &Grammar,
+    req: &BatchEarleyReq,
+) -> Result<(BatchEarleyResp, Vec<EarleyBackend>), String> {
     if grammar_sha256(g) != req.grammar_sha256 {
         return Err("grammar_sha256 mismatch".into());
     }
@@ -703,6 +713,7 @@ pub fn earley_parse_wire_req(
         .collect();
     let outs = earley_parse_batch(g, &lattices, req.start_sym as usize, true)
         .map_err(|e| format!("earley error: {e:?}"))?;
+    let backends: Vec<EarleyBackend> = outs.iter().map(|o| o.backend).collect();
     let items = outs
         .into_iter()
         .map(|o| EarleyItemResp {
@@ -711,5 +722,5 @@ pub fn earley_parse_wire_req(
             dag: o.dag,
         })
         .collect();
-    Ok(BatchEarleyResp { items })
+    Ok((BatchEarleyResp { items }, backends))
 }
