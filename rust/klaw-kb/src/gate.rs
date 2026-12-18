@@ -11,7 +11,7 @@ use crate::model::{
     FailureRecord, GateVerdict, LegalTerm, NounRule, RuleSource, RuleTable, SubRule, TermRelation,
     REL_SYNONYM,
 };
-use ksem_front::grammar::compute_tags;
+use ksem_front::grammar::{batchim, compute_tags};
 use ksem_front::kterm::TermTable;
 use ksem_front::{analyze_item_with_table, analyze_text_with_table, V};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,16 +20,41 @@ fn is_han(c: char) -> bool {
     ('가'..='힣').contains(&c)
 }
 
-/// 비고가 동음이의어를 뜻하는지. `동음이의어 아님`·`비동음` 은 거짓이다 (#756).
-fn note_marks_homonym(note: &str) -> bool {
-    let n = note.trim();
+/// 비고가 동음이의어를 뜻하는지. `동음이의어 아님`·`비동음` 은 거짓이다 (#756, #885).
+///
+/// 공백을 없애 `동음 이의어` 도 잡고, 이중 부정(`없음이 아님`)이나 미확인 표현
+/// (`아님을 확인할 수 없음`)은 보수적으로 동음이의어로 본다. `해당하지 않음`·`무관`은
+/// 동음이의어가 아니다.
+pub(crate) fn note_marks_homonym(note: &str) -> bool {
+    let n: String = note.chars().filter(|c| !c.is_whitespace()).collect();
     if !n.contains("동음이의") {
         return false;
+    }
+    // 부정문을 부정하거나 확인할 수 없다고 말하면 아님으로 접지 않는다.
+    if n.contains("없음이아님")
+        || n.contains("없음이아니")
+        || n.contains("없음을아니")
+        || n.contains("아님이아님")
+        || n.contains("아님을확인할수없")
+        || n.contains("아님을알수없")
+        || n.contains("아님을판단할수없")
+        || n.contains("아님을확인하지못")
+        || n.contains("아니라는것을확인할수없")
+        || n.contains("확인할수없")
+        || n.contains("확인하지못")
+    {
+        return true;
     }
     !(n.contains("아님")
         || n.contains("아니")
         || n.contains("없음")
         || n.contains("없다")
+        || n.contains("않음")
+        || n.contains("않는다")
+        || n.contains("해당하지않")
+        || n.contains("해당되지않")
+        || n.contains("해당없")
+        || n.contains("무관")
         || n.contains("비동음"))
 }
 
@@ -126,6 +151,71 @@ fn contains_token(s: &str, token: &str) -> bool {
     false
 }
 
+/// 활용·조건 꼴의 어절 끝(명사 후보·치환 양쪽의 품사 검사에 쓴다).
+/// `월할`·`일할`처럼 명사로도 쓰는 `할` 꼬리와, `어린이`·`세미나`처럼 명사로 굳은
+/// `이`·`나` 꼬리는 넣지 않는다 (#885).
+const VERB_CONDITION_ENDINGS: &[&str] = &[
+    // 하다 활용
+    "하십시오", "하였습니다", "하였다", "하였고", "하였으며", "하였으나", "하였지만", "하여야",
+    "하여서", "하도록", "하거나", "하므로", "하면서", "하겠", "하되", "하자", "하라", "합니다",
+    "합니까", "한다면", "한다고", "한다는", "한다", "하다", "하고", "하며", "하면", "하여", "해야",
+    "하지", "하게", "하던", "하는", "하기에", "하기로", "하기",
+    // 되다 활용
+    "되었습니다", "되었다", "되었고", "되었으며", "되었으나", "되었지만", "됩니다", "됩니까",
+    "된다면", "된다는", "된다", "되고", "되며", "되면", "되어야", "되어서", "되어", "되도록",
+    "되거나", "되지", "되게", "되던", "되는", "되기",
+    // 있다/없다/않다
+    "있습니다", "있었다", "있었습니다", "있다면", "있다는", "있다", "있도록", "있거나",
+    "있으면", "있으며", "있고", "있어야", "있어서", "있어", "있지", "있기", "있게", "있던",
+    "있는", "있음을", "있음", "있을", "있었",
+    "없습니다", "없었다", "없었습니다", "없다면", "없다는", "없다", "없도록", "없거나",
+    "없으면", "없으며", "없고", "없어야", "없어서", "없어", "없지", "없기", "없게", "없던",
+    "없는", "없음을", "없음", "없을", "없었",
+    "않습니다", "않았다", "않았습니다", "않는다면", "않는다는", "않는다", "않도록", "않거나",
+    "않으면", "않으며", "않고", "않아야", "않아서", "않아", "않지", "않기", "않게", "않는",
+    "않은", "않음",
+    // 받다 활용
+    "받습니다", "받았습니다", "받았다", "받았고", "받았으며", "받았으나", "받았지만", "받는다",
+    "받도록", "받거나", "받으면", "받으며", "받고", "받아야", "받아서", "받아", "받지",
+    "받기", "받게", "받던", "받는", "받은", "받을", "받았",
+    // 조건·일반 활용 어미
+    "아니한다", "아니하고", "아니하며", "아니하여", "아니하는", "아니한", "아니면", "아니다",
+    "아니함", "아니라", "으려면", "하려면", "되려면", "려면", "으면서", "면서", "으므로",
+    "므로", "은데", "는데", "지만", "습니다", "는다면", "는다고", "는다는", "는다", "으면",
+];
+
+/// 종결·서술형 활용(동사→명사, 명사→동사로 품사가 어긋나는 치환 검사용).
+/// `-거나`·`-어`·`-해` 같은 연결형은 일상용어 동의어 표에 실제로 쓰이므로 막지 않는다.
+const FINITE_PREDICATE_ENDINGS: &[&str] = &[
+    "한다", "된다", "받는다", "는다", "있는다", "없는다", "않는다", "이다", "있다", "없다", "않다",
+];
+
+fn has_verb_ending_any(s: &str) -> bool {
+    VERB_CONDITION_ENDINGS.iter().any(|e| s.ends_with(e))
+}
+
+fn has_finite_predicate_ending(s: &str) -> bool {
+    FINITE_PREDICATE_ENDINGS.iter().any(|e| s.ends_with(e))
+}
+
+/// 낱말 앞 경계가 한글이 아닌 자리에서 `token` 이 나오고, 그 자리부터의 꼬리가
+/// 동사 활용형이면 표지로 본다. `금지한다`·`못하고` 는 표지, `금지행위`·`못자리` 는 아니다 (#885).
+fn contains_marker_or_verb(s: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = s[start..].find(token) {
+        let i = start + pos;
+        let before_ok = s[..i].chars().next_back().map_or(true, |c| !is_han(c));
+        if before_ok && (contains_token(&s[i..], token) || has_verb_ending_any(&s[i..])) {
+            return true;
+        }
+        start = i + token.len();
+    }
+    false
+}
+
 /// 부정·금지 표지. 짧은 표지는 낱말 경계에서만 본다.
 fn has_negation(s: &str) -> bool {
     const PLAIN: &[&str] = &[
@@ -140,19 +230,30 @@ fn has_negation(s: &str) -> bool {
         "못함",
         "할 수",
         "할수",
-        "불가",
+        "불가능",
         "그러하지",
         "말아야",
+        "안된다",
+        "안되고",
+        "안되며",
+        "안되어",
+        "안될",
+        "안되면",
     ];
-    const BOUNDED: &[&str] = &["금지", "못", "마라"];
-    PLAIN.iter().any(|t| s.contains(t)) || BOUNDED.iter().any(|t| contains_token(s, t))
+    const BOUNDED: &[&str] = &["금지", "못", "마라", "불가"];
+    PLAIN.iter().any(|t| s.contains(t))
+        || BOUNDED
+            .iter()
+            .any(|t| contains_marker_or_verb(s, t))
 }
 
-/// 의무 표지. 공백 없는 `하여야한다`, `의무가 있다` 도 본다 (#756).
+/// 의무 표지. 공백 없는 `하여야한다`, `의무가 있다`, `하여야함`·`의무이다` 도 본다 (#756, #885).
 fn has_obligation(s: &str) -> bool {
     const OBL: &[&str] = &[
         "하여야 한다",
         "하여야한다",
+        "하여야 함",
+        "하여야함",
         "해야 한다",
         "해야한다",
         "의무가 있다",
@@ -160,6 +261,8 @@ fn has_obligation(s: &str) -> bool {
         "의무를 진다",
         "의무를진다",
         "의무가 발생",
+        "의무이다",
+        "의무입니다",
     ];
     OBL.iter().any(|t| s.contains(t))
 }
@@ -172,7 +275,7 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
     const NUMS: &[char] = &[
         '일', '이', '삼', '사', '오', '육', '칠', '팔', '구', '십', '백', '천',
     ];
-    const UNITS: &[char] = &['조', '항', '호', '목', '편', '장', '절'];
+    const UNITS: &[char] = &['편', '장', '절', '관', '조', '항', '호', '목'];
     let cs: Vec<char> = s.chars().collect();
     let n = cs.len();
     for i in 0..n {
@@ -209,7 +312,7 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
                     const ALLOWED_AFTER: &[&str] = &[
                         "의", "에서", "에게", "으로", "부터", "까지", "이나", "에는", "에도", "에",
                         "은", "는", "이", "가", "을", "를", "와", "과", "로", "및", "도", "만",
-                        "나",
+                        "나", "항", "문",
                     ];
                     ALLOWED_AFTER.iter().any(|p| tail.starts_with(p))
                 };
@@ -333,8 +436,78 @@ fn is_closed_class(w: &str) -> bool {
         "얼마나",
         "너무나",
         "더구나",
+        "하지만",
+        "따라서",
+        "조속히",
+        "곧바로",
     ];
     CLOSED.contains(&w)
+}
+
+/// 어절 끝이 이미 조사·어미로 굳었는지 판정한다 (#885).
+///
+/// 두 글자 이상의 조사는 형태를 가리지 않고 거부하되, 한 글자 조사(`를`·`가`·`도`·`의` 등)는
+/// 어간 2자 이상과 받침 호응을 따지고 `제도`·`활주로`처럼 명사로 굳은 꼬리는 예외로 둔다.
+/// `세미나`·`어린이`처럼 명사인 `나`·`이` 꼬리는 목록에 넣지 않는다.
+fn has_josa_ending(w: &str) -> bool {
+    const MULTI: &[&str] = &[
+        "에게서", "에게는", "에게도", "에서는", "에서도", "에서만", "으로서", "으로써", "으로는",
+        "으로도", "으로부터", "으로부터는", "으로부터도", "로부터는", "로부터도", "부터는",
+        "부터도", "까지는", "까지도", "까지만", "이라는", "이라고", "이지만", "이므로",
+        "이든지", "이라도", "이나마", "에게", "에서", "으로", "부터", "까지", "에는",
+        "에도", "에만", "로서", "로써", "로는", "로도", "보다는", "보다도", "보다", "처럼",
+        "마다", "조차", "마저", "밖에", "이나", "이며", "이고", "이다", "입니다", "이면",
+        "이든", "든지", "든가", "까지의", "부터의", "에서의", "으로의", "로의", "과의",
+        "와의", "에까지", "에서부터", "아서", "어서", "에",
+    ];
+    if MULTI.iter().any(|e| w.ends_with(e)) {
+        return true;
+    }
+    let cs: Vec<char> = w.chars().collect();
+    if cs.len() < 3 {
+        return false;
+    }
+    let b = batchim(cs[cs.len() - 2]);
+    match cs[cs.len() - 1] {
+        '를' => b == 0,
+        '을' => b > 0,
+        '는' => b == 0,
+        '은' => b > 0,
+        '가' => b == 0,
+        '와' => b == 0,
+        '과' => b > 0,
+        '로' => {
+            (b == 0 || b == 8)
+                && !["활주로", "배수로", "유도로", "수로", "도로"]
+                    .iter()
+                    .any(|e| w.ends_with(e))
+        }
+        '도' => {
+            (2..=3).contains(&(cs.len() - 1))
+                && ![
+                    "제도", "용도", "정도", "한도", "태도", "강도", "각도", "농도", "온도", "밀도",
+                    "빈도", "속도", "고도",
+                ]
+                .iter()
+                .any(|e| w.ends_with(e))
+        }
+        '의' => true,
+        '만' => (2..=3).contains(&(cs.len() - 1)),
+        _ => false,
+    }
+}
+
+/// 부사 꼬리(`-히`, `-적으로`)나 폐쇄류 부사·접속으로만 보이는 어절인지 (#885).
+/// `적극`·`지체`·`상호`처럼 명사·부사 겸용인 어휘는 부사로 보지 않는다.
+fn is_adverb_only_word(w: &str) -> bool {
+    if w.is_empty() {
+        return false;
+    }
+    w.ends_with("히")
+        || w.ends_with("적으로")
+        || w.ends_with("스럽게")
+        || w.ends_with("롭게")
+        || matches!(w, "곧바로" | "하지만" | "따라서")
 }
 
 /// 법령용어 명사 보강(`nouns`) 후보의 정적 안전성을 검사한다.
@@ -349,30 +522,16 @@ pub fn validate_noun(noun: &str, homonym: bool) -> Option<&'static str> {
     if is_closed_class(noun) {
         return Some("폐쇄류 품사 어절");
     }
-    const BAD_ENDINGS: &[&str] = &[
-        "하는",
-        "되는",
-        "있는",
-        "없는",
-        "않는",
-        "받는",
-        "아니한",
-        "않은",
-        "하여",
-        "되어",
-        "하면",
-        "되면",
-        "경우",
-        "때",
-    ];
-    if BAD_ENDINGS.iter().any(|e| noun.ends_with(e)) {
+    if is_adverb_only_word(noun) {
+        return Some("부사·접속 어절");
+    }
+    if VERB_CONDITION_ENDINGS.iter().any(|e| noun.ends_with(e))
+        || noun.ends_with("경우")
+        || noun.ends_with("때")
+    {
         return Some("활용형이나 조건 꼴");
     }
-    const JOSA_ENDINGS: &[&str] = &[
-        "에게", "에서", "부터", "까지", "으로", "로서", "로써", "마다", "에도", "아서", "어서",
-        "에",
-    ];
-    if JOSA_ENDINGS.iter().any(|e| noun.ends_with(e)) {
+    if has_josa_ending(noun) {
         return Some("조사가 이미 붙음");
     }
     None
@@ -424,8 +583,19 @@ pub fn validate_sub(
     if is_closed_class(find) || is_closed_class(to) {
         return Some("폐쇄류 품사 어절");
     }
+    if has_josa_ending(find) || has_josa_ending(to) {
+        return Some("조사가 이미 붙음");
+    }
+    // 종결·서술형 활용(`신고한다`, `통지한다`)과 부사가 한쪽에만 있으면 품사가 어긋난다 (#885).
+    // `쪼개거나`·`만들어`·`배합해` 같은 연결형 일상용어는 동의어 표에 쓰이므로 막지 않는다.
+    if has_finite_predicate_ending(find) != has_finite_predicate_ending(to) {
+        return Some("품사가 어긋난 치환");
+    }
+    if is_adverb_only_word(find) != is_adverb_only_word(to) {
+        return Some("품사가 어긋난 치환");
+    }
     // 관형사·형용사 활용형(`새로운`·`…스러운`·`…다운`, 또는 격자에서 `ADNW` 전용인 어절)을
-    // 명사로 바꾸면 품사가 달라져 서술·부사 위치에서 문법이 깨진 채 치환된다 (#835).
+    // 명사로 바꾸면 품사가 달라져 서술·부사 위치에서 문법이 깨진 채 치환된다 (#835, #885).
     if is_adnominal_to_noun_sub(find, to) {
         return Some("관형사·형용사 활용형 치환");
     }
@@ -437,38 +607,49 @@ pub fn validate_sub(
     None
 }
 
-/// 관형사·형용사 관형형(`새로운`·`자연스러운`·`사람다운`, 또는 격자에서 `ADNW`로만 태깅되는 어절)을
-/// 비관형형 명사로 치환하는지 판정한다 (#835).
-///
-/// `다운` 단독이나 `카운트다운`·`셧다운` 같은 외래어 복합명사는 관형형이 아니므로 허용한다.
-fn is_adnominal_to_noun_sub(find: &str, to: &str) -> bool {
+/// 어절 하나가 관형사·형용사 관형형인지 (#835, #885).
+/// `다운` 단독이나 `카운트다운`·`업다운`·`슬로다운` 같은 외래어 복합명사는 관형형이 아니다.
+fn is_adnominal_word(word: &str) -> bool {
     const LOANWORD_DAUN_STEMS: &[&str] = &[
         "카운트", "셧", "록", "락", "브레이크", "멜트", "터치", "드롭", "마크", "스텝", "쿨", "쇼",
-        "런", "턴", "톱", "탑",
+        "런", "턴", "톱", "탑", "업", "슬로",
     ];
-    if !find.contains(' ') && !to.contains(' ') {
-        let f_tags = compute_tags(find);
-        let t_tags = compute_tags(to);
-        if !f_tags.is_empty()
-            && f_tags.iter().all(|(tag, _)| *tag == "ADNW")
-            && !t_tags.iter().any(|(tag, _)| *tag == "ADNW")
-        {
-            return true;
-        }
+    const ADNOMINALS: &[&str] = &["어떤", "무슨", "어느", "이런", "그런", "저런", "어떠한"];
+    const ADJ_FORMS: &[&str] = &[
+        "즐거운", "차가운", "가벼운", "무거운", "쉬운", "어려운", "기쁜", "슬픈", "아픈", "높은",
+        "낮은", "좋은", "나쁜", "옳은", "그른",
+    ];
+    if word.is_empty() {
+        return false;
     }
-    if find
+    let tags = compute_tags(word);
+    if !tags.is_empty() && tags.iter().all(|(tag, _)| *tag == "ADNW") {
+        return true;
+    }
+    if ADNOMINALS.contains(&word) || ADJ_FORMS.contains(&word) {
+        return true;
+    }
+    if word
         .strip_suffix("스러운")
-        .or_else(|| find.strip_suffix("로운"))
+        .or_else(|| word.strip_suffix("로운"))
         .is_some_and(|stem| !stem.is_empty())
     {
         return true;
     }
-    if let Some(stem) = find.strip_suffix("다운") {
+    if let Some(stem) = word.strip_suffix("다운") {
         if !stem.is_empty() && !LOANWORD_DAUN_STEMS.contains(&stem) {
             return true;
         }
     }
     false
+}
+
+/// 관형사·형용사 관형형을 비관형형 어절로 바꾸거나 그 반대로 품사를 바꾸는 치환인지 판정한다.
+/// 다어절 find·to 도 어절마다 검사하고, 양쪽 다 관형형이면 허용한다 (#835, #885).
+fn is_adnominal_to_noun_sub(find: &str, to: &str) -> bool {
+    let f = find.split_whitespace().any(is_adnominal_word);
+    let t = to.split_whitespace().any(is_adnominal_word);
+    f != t
 }
 
 /// 출처 문장이 두 어절 이상이고 `ksem-front`의 `TermTable::match_nouns`가 후보 명사를
@@ -733,6 +914,8 @@ pub fn run_gate(
                         }
                         let (ok, why) = if bad_mod {
                             (false, Some("양상 충실도 불일치".to_string()))
+                        } else if gain == 0 {
+                            (false, Some("새로 읽힌 문장 없음".to_string()))
                         } else if gain < min_gain {
                             (
                                 false,
@@ -798,12 +981,12 @@ pub fn run_gate(
         if rel.homonym || note_marks_homonym(&rel.note) {
             homonym_daily_names.insert(rel.daily_term.clone());
         }
-        if rel.daily_term != rel.legal_term {
-            targets_by_find
-                .entry(rel.daily_term.clone())
-                .or_default()
-                .insert(rel.legal_term.clone());
-        }
+        // 같은 용어로의 관계(`지체 -> 지체`)도 대상 집합에 넣어야 그 용어의 다른 매핑이
+        // 함께 있을 때 1:N 모호성으로 드러난다 (#885).
+        targets_by_find
+            .entry(rel.daily_term.clone())
+            .or_default()
+            .insert(rel.legal_term.clone());
     }
 
     // 동일 (find, to) 중복 제거 — 동음이의어·비동의어 충돌을 순서와 무관하게 보수적으로 병합
@@ -840,7 +1023,13 @@ pub fn run_gate(
                 homonym: is_hom,
             });
     }
-    let legal_term_names: BTreeSet<&str> = legal_terms.iter().map(|t| t.name.as_str()).collect();
+    // 관계 데이터의 법령용어도 표준 용어 집합에 포함한다: `lstrmAI` 목록이 비어 있어도
+    // 관계의 `legal_term` 쪽 용어는 등록 법령용어이므로 역치환을 막아야 한다 (#885).
+    let legal_term_names: BTreeSet<&str> = legal_terms
+        .iter()
+        .map(|t| t.name.as_str())
+        .chain(relations.iter().map(|r| r.legal_term.as_str()))
+        .collect();
     let sub_cands: Vec<AggSubCand> = sub_cands_map.into_values().collect();
     let sub_workers = 4usize.min(sub_cands.len().max(1));
     let sub_chunk = (sub_cands.len() + sub_workers - 1) / sub_workers;
@@ -914,6 +1103,8 @@ pub fn run_gate(
                         }
                         let (ok, why) = if bad_mod {
                             (false, Some("양상 충실도 불일치".to_string()))
+                        } else if gain == 0 {
+                            (false, Some("새로 읽힌 문장 없음".to_string()))
                         } else if gain < min_gain {
                             (
                                 false,
@@ -963,4 +1154,43 @@ pub fn run_gate(
     table.nouns.sort_by(|a, b| a.noun.cmp(&b.noun));
     table.substitutions.sort_by(|a, b| a.find.cmp(&b.find));
     (table, verdicts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn homonym_note_handles_double_negation_uncertainty_and_spacing() {
+        for note in [
+            "동음이의어",
+            "동음 이의어",
+            "동음이의어 없음이 아님",
+            "동음이의어 아님을 확인할 수 없음",
+            "동음이의어 아님 여부를 확인할 수 없다",
+        ] {
+            assert!(note_marks_homonym(note), "동음이의어로 보아야 함: {note}");
+        }
+        for note in [
+            "동음이의어 아님",
+            "비동음",
+            "동음이의어에 해당하지 않음",
+            "동음이의어와 무관",
+        ] {
+            assert!(!note_marks_homonym(note), "동음이의어가 아님: {note}");
+        }
+    }
+
+    #[test]
+    fn modality_markers_cover_conjugated_forms_without_noun_false_positives() {
+        for s in ["금지한다", "금지하고", "금지된다", "못하고", "못하며", "안된다"] {
+            assert!(has_negation(s), "부정 표지 누락: {s}");
+        }
+        for s in ["불가분", "불가결", "못자리", "금지행위"] {
+            assert!(!has_negation(s), "명사를 부정 표지로 오판: {s}");
+        }
+        for s in ["하여야함", "의무이다"] {
+            assert!(has_obligation(s), "의무 표지 누락: {s}");
+        }
+    }
 }

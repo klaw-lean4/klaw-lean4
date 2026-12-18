@@ -7,7 +7,7 @@
 use crate::py::{self, re};
 use fancy_regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// 기본 내장 지식베이스 용어·동의어 규칙 표.
 pub const KB_TERM_RULES_JSON: &str = include_str!("../data/kb_term_rules.json");
@@ -16,9 +16,15 @@ fn is_han(c: char) -> bool {
     ('가'..='힣').contains(&c)
 }
 
+/// 한글·라틴 문자·숫자·밑줄을 한 토큰의 일부로 본다 (#885).
+/// `21차`·`XAIY`·`임대A`·`임대1` 안의 동의어는 치환하지 않고, 문장부호·공백은 경계로 본다.
+fn is_word_char(c: char) -> bool {
+    is_han(c) || c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// 동의어 뒤에 붙어도 되는 조사·어미의 닫힌 목록.
 ///
-/// 꼬리 전체가 이 목록의 한 항목과 같고 그 뒤가 한글 경계일 때만 치환한다.
+/// 꼬리 전체가 이 목록의 한 항목과 같고 그 뒤가 토큰 경계(공백·문장부호·끝)일 때만 치환한다.
 /// `전대임대인`·`임대인`·`임대료`·`지급한도` 처럼 더 큰 단어의 일부로 보이는 꼬리는
 /// 목록에 없어 앞뒤 경계에 막힌다.
 const KB_SUFFIXES: &[&str] = &[
@@ -32,6 +38,12 @@ const KB_SUFFIXES: &[&str] = &[
     "이라는", "라는", "이며", "이고", "이다", "입니다", "이지만", "이면", "이므로", "이든",
     "이든지", "든지", "든가", "이라도", "라도", "이나마", "이라고", "라고", "까지의", "부터의",
     "에서의", "으로의", "로의", "과의", "와의", "에까지", "에서부터",
+    // 합성 꼬리: 조사+조사·어미+조사 형태 (#885)
+    "에게만", "에서까지", "으로만", "로만", "만은", "만도", "만으로", "만으로는",
+    "만으로도", "과도", "와도", "으로부터의", "로부터의", "에의", "조차도", "마저도",
+    "께서", "께서는", "께서도", "께", "한테", "한테서", "한테는", "한테도", "뿐", "뿐이다",
+    "뿐입니다", "뿐이고", "뿐이며", "뿐만", "더라도", "이더라도", "하였다", "하기에는",
+    "해야만", "하고도", "하면서도",
     // 활용 어미: 하다
     "하", "한", "할", "함", "합", "해", "해서", "해서는", "해야", "해도", "해요", "하여",
     "하여서", "하여야", "하여도", "하고", "하고서", "하지", "하지는", "하면", "하며", "하므로",
@@ -69,12 +81,15 @@ const KB_SUFFIXES: &[&str] = &[
     "으려면", "으려고", "으러", "으려", "려",
 ];
 
-/// 한글 동의어 뒤에 붙는 조사·어미 허용 꼬리(뒤보기).
+/// 동의어 뒤에 붙는 조사·어미 허용 꼬리(뒤보기).
+/// 합성 꼬리(`하고도`, `에게만`, `하였다`)는 목록에 직접 닫아 두고, 꼬리 전체가 한 항목과
+/// 같고 그 뒤가 토큰 경계일 때만 치환한다. 경계 문자는 한글만이 아니라 라틴 문자·숫자·밑줄도
+/// 보호한다 (#885).
 static SUFFIX_LOOKAHEAD: LazyLock<String> = LazyLock::new(|| {
     let mut alts: Vec<&str> = KB_SUFFIXES.to_vec();
     alts.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
     let alt = alts.iter().map(|s| fancy_regex::escape(s)).collect::<Vec<_>>().join("|");
-    format!(r"(?=$|[^가-힣]|(?:{alt})(?![가-힣]))")
+    format!(r"(?=$|[^가-힣A-Za-z0-9_]|(?:{alt})(?![가-힣A-Za-z0-9_]))")
 });
 
 /// 지식베이스 용어 명사 보강 및 동의어 치환 표.
@@ -109,7 +124,7 @@ impl TermTable {
         if let Some(arr) = v.get("nouns").and_then(|x| x.as_array()) {
             for item in arr {
                 if let Some(n) = item.get("noun").and_then(|x| x.as_str()) {
-                    if !n.is_empty() {
+                    if is_valid_noun(n) {
                         nouns.push(n.to_string());
                     }
                 }
@@ -122,7 +137,7 @@ impl TermTable {
                     item.get("find").and_then(|x| x.as_str()),
                     item.get("to").and_then(|x| x.as_str()),
                 ) {
-                    if !f.is_empty() && !t.is_empty() && f != t {
+                    if is_valid_sub(f, t) {
                         subs.push((f.to_string(), t.to_string()));
                     }
                 }
@@ -133,11 +148,11 @@ impl TermTable {
 
     /// 인메모리 엔트리 목록에서 `TermTable`을 생성한다(단위 테스트 및 `klaw-kb` 게이트용).
     pub fn from_entries(nouns: Vec<String>, subs: Vec<(String, String)>) -> Self {
-        let noun_set: HashSet<String> = nouns.into_iter().filter(|n| !n.is_empty()).collect();
+        let noun_set: HashSet<String> = nouns.into_iter().filter(|n| is_valid_noun(n)).collect();
         let mut to = HashMap::new();
         let mut meta = HashMap::new();
         for (f, t) in subs {
-            if f.is_empty() || t.is_empty() || f == t {
+            if !is_valid_sub(&f, &t) {
                 continue;
             }
             meta.insert(f.clone(), format!("S:{f}->{t}"));
@@ -152,12 +167,12 @@ impl TermTable {
             let pats: Vec<String> = keys
                 .iter()
                 .map(|f| {
-                    let prefix = if f.chars().next().is_some_and(is_han) {
-                        "(?<![가-힣])"
+                    let prefix = if f.chars().next().is_some_and(is_word_char) {
+                        "(?<![가-힣A-Za-z0-9_])"
                     } else {
                         ""
                     };
-                    let suffix = if f.chars().last().is_some_and(is_han) {
+                    let suffix = if f.chars().last().is_some_and(is_word_char) {
                         SUFFIX_LOOKAHEAD.as_str()
                     } else {
                         ""
@@ -253,20 +268,23 @@ impl TermTable {
     }
 }
 
+/// 명사 규칙은 어절 단위 `match_nouns` 가 실제로 적중할 수 있는 형태만 남긴다 (#885).
+/// 공백·쉼표를 품은 명사는 어절로 쪼개지므로 영원히 적중하지 않고 활성 규칙으로만 잡힌다.
+fn is_valid_noun(n: &str) -> bool {
+    !n.trim().is_empty() && !n.chars().any(|c| c.is_whitespace() || c == ',')
+}
+
+/// 치환 규칙은 빈/공백뿐인 find·to 와 같은 말의 치환을 거르지 않으면 오작동한다 (#885).
+fn is_valid_sub(f: &str, t: &str) -> bool {
+    !f.trim().is_empty() && !t.trim().is_empty() && f != t
+}
+
 /// 기본 내장 `data/kb_term_rules.json`에 활성 규칙이 있는지 확인한다.
+/// 배열이 비어 있지 않은지가 아니라 실제 표에 남은 유효 규칙이 있는지로 판단한다 (#885).
 pub fn has_default_entries() -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(KB_TERM_RULES_JSON) else {
-        return false;
-    };
-    let n = v
-        .get("nouns")
-        .and_then(|x| x.as_array())
-        .is_some_and(|a| !a.is_empty());
-    let s = v
-        .get("substitutions")
-        .and_then(|x| x.as_array())
-        .is_some_and(|a| !a.is_empty());
-    n || s
+    TermTable::from_json(KB_TERM_RULES_JSON)
+        .map(|t| !t.is_empty())
+        .unwrap_or(false)
 }
 
 /// 환경 변수 `KLAW_KB_TERMS` 를 해석한다.
@@ -274,6 +292,7 @@ pub fn has_default_entries() -> bool {
 /// `0|off|false` 는 표를 끄고(`EnvRules::Off`), 빈 값은 설정하지 않은 것으로 본다.
 /// 파일 경로는 읽기·해석 실패를 숨기지 않고 같은 메시지로 실패한다 — 캐시 버전 해시
 /// (`active_rules_bytes`)와 전역 표(`TABLE`)가 서로 다른 판단을 하지 않게 한다 (#638).
+/// 비UTF-8 경로나 비UTF-8 JSON 은 손실 변환하지 않고 실패한다 (#885).
 enum EnvRules {
     Unset,
     Off,
@@ -281,9 +300,12 @@ enum EnvRules {
 }
 
 fn env_rules() -> EnvRules {
-    let Ok(val) = std::env::var("KLAW_KB_TERMS") else {
+    let Some(os) = std::env::var_os("KLAW_KB_TERMS") else {
         return EnvRules::Unset;
     };
+    let val = os
+        .into_string()
+        .unwrap_or_else(|_| panic!("KLAW_KB_TERMS 값이 UTF-8 이 아닙니다"));
     let trimmed = val.trim();
     if matches!(trimmed, "0" | "off" | "false") {
         return EnvRules::Off;
@@ -293,39 +315,53 @@ fn env_rules() -> EnvRules {
     }
     let bytes = std::fs::read(trimmed)
         .unwrap_or_else(|e| panic!("KLAW_KB_TERMS 파일 읽기 실패 ({trimmed}): {e}"));
-    let table = TermTable::from_json(&String::from_utf8_lossy(&bytes))
+    let text = std::str::from_utf8(&bytes)
+        .unwrap_or_else(|e| panic!("KLAW_KB_TERMS 파일이 UTF-8 이 아닙니다 ({trimmed}): {e}"));
+    let table = TermTable::from_json(text)
         .unwrap_or_else(|e| panic!("KLAW_KB_TERMS JSON 오류 ({trimmed}): {e}"));
     EnvRules::Loaded(bytes, table)
 }
 
-/// 현재 활성화된 지식베이스 규칙 표의 원문 바이트를 돌려준다(캐시 버전 해시용).
-/// 비어 있으면 `None`을 돌려주어 기존 Python↔Rust 캐시 동치를 유지한다.
-pub fn active_rules_bytes() -> Option<Vec<u8>> {
+/// 전역 표와 함께 한 번 읽은 원문 바이트. 표와 해시가 같은 스냅샷을 쓰게 한다 (#885).
+static TABLE_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn load_rules() -> (Option<Vec<u8>>, TermTable) {
     match env_rules() {
-        EnvRules::Off => None,
+        EnvRules::Off => (None, TermTable::empty()),
         EnvRules::Loaded(bytes, t) => {
             if t.is_empty() {
-                None
+                (None, t)
             } else {
-                Some(bytes)
+                (Some(bytes), t)
             }
         }
         EnvRules::Unset => {
-            if has_default_entries() {
-                Some(KB_TERM_RULES_JSON.as_bytes().to_vec())
+            let t = TermTable::from_json(KB_TERM_RULES_JSON)
+                .unwrap_or_else(|e| panic!("기본 kb_term_rules.json 로드 실패: {e}"));
+            if t.is_empty() {
+                (None, t)
             } else {
-                None
+                (Some(KB_TERM_RULES_JSON.as_bytes().to_vec()), t)
             }
         }
     }
 }
 
+/// 현재 활성화된 지식베이스 규칙 표의 원문 바이트를 돌려준다(캐시 버전 해시용).
+/// 비어 있으면 `None`을 돌려주어 기존 Python↔Rust 캐시 동치를 유지한다.
+/// `TABLE` 과 같은 단일 스냅샷에서 나오므로 중간에 파일이 바뀌거나 지워져도 갈리지 않는다.
+pub fn active_rules_bytes() -> Option<Vec<u8>> {
+    LazyLock::force(&TABLE);
+    TABLE_BYTES.get().cloned().flatten()
+}
+
 /// 전역 지식베이스 용어·동의어 표.
 /// `KLAW_KB_TERMS=0|off|false`로 끄거나, 파일 경로로 덮어쓸 수 있다.
-pub static TABLE: LazyLock<TermTable> = LazyLock::new(|| match env_rules() {
-    EnvRules::Off => TermTable::empty(),
-    EnvRules::Loaded(_, t) => t,
-    EnvRules::Unset => TermTable::from_json(KB_TERM_RULES_JSON).expect("기본 kb_term_rules.json 로드 실패"),
+/// 표와 해시 바이트는 처음 초기화할 때 한 번만 읽은 같은 스냅샷이다 (#885).
+pub static TABLE: LazyLock<TermTable> = LazyLock::new(|| {
+    let (bytes, table) = load_rules();
+    let _ = TABLE_BYTES.set(bytes);
+    table
 });
 
 #[cfg(test)]
@@ -543,5 +579,78 @@ mod tests {
             assert_eq!(out, input, "보호해야 함: {input}");
             assert!(used.is_empty(), "치환되면 안 됨: {input}");
         }
+    }
+
+    #[test]
+    fn compound_suffixes_are_allowed_and_token_boundaries_protect_mixed_words() {
+        let t = TermTable::from_entries(vec![], vec![("지급".into(), "지불".into())]);
+        for (input, expected) in [
+            ("지급하였다", "지불하였다"),
+            ("지급하기에는", "지불하기에는"),
+            ("지급해야만", "지불해야만"),
+            ("지급하고도", "지불하고도"),
+            ("지급하면서도", "지불하면서도"),
+            ("지급하였습니다", "지불하였습니다"),
+            ("지급에게만", "지불에게만"),
+            ("지급에서까지", "지불에서까지"),
+            ("지급으로만", "지불으로만"),
+            ("지급만은", "지불만은"),
+            ("지급만으로", "지불만으로"),
+            ("지급과도", "지불과도"),
+            ("지급으로부터의", "지불으로부터의"),
+            ("지급에의", "지불에의"),
+            ("지급조차도", "지불조차도"),
+            ("지급마저도", "지불마저도"),
+            ("지급께서", "지불께서"),
+            ("지급한테", "지불한테"),
+            ("지급뿐이다", "지불뿐이다"),
+            ("지급이더라도", "지불이더라도"),
+        ] {
+            let (out, used) = t.apply(input);
+            assert_eq!(out, expected, "입력: {input}");
+            assert_eq!(used, vec!["S:지급->지불".to_string()], "입력: {input}");
+        }
+
+        let t = TermTable::from_entries(
+            vec![],
+            vec![
+                ("1차".into(), "일차".into()),
+                ("AI".into(), "인공지능".into()),
+                ("임대".into(), "임차".into()),
+            ],
+        );
+        for input in ["21차", "XAIY", "AIY", "임대A", "A임대", "임대1", "1차A"] {
+            let (out, used) = t.apply(input);
+            assert_eq!(out, input, "보호해야 함: {input}");
+            assert!(used.is_empty(), "치환되면 안 됨: {input}");
+        }
+        assert_eq!(t.apply("1차").0, "일차");
+        assert_eq!(t.apply("AI 기술").0, "인공지능 기술");
+        assert_eq!(t.apply("임대 계약").0, "임차 계약");
+    }
+
+    #[test]
+    fn invalid_entries_are_filtered_and_empty_tables_stay_empty() {
+        let t = TermTable::from_json(
+            r#"{
+              "nouns": [{"noun":""},{"noun":" "},{"noun":"토지 분할"},{"noun":"분할,병합"},{"noun":" 분할"},{}],
+              "substitutions": [
+                {"find":" ","to":"X"},{"find":"분할","to":"   "},{"find":"같다","to":"같다"},{}
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert!(t.is_empty(), "유효하지 않은 항목만 있는 표가 비어 있지 않음");
+        assert!(t.match_nouns("토지 분할,병합").is_empty());
+        let s = "분할 토지 분할";
+        assert_eq!(t.apply(s), (s.to_string(), vec![]));
+
+        let t2 = TermTable::from_entries(
+            vec!["토지 분할".into(), "세미나".into()],
+            vec![(" ".into(), "X".into()), ("세미나".into(), "세미나".into())],
+        );
+        assert!(t2.apply("회의 세미나").1.is_empty(), "find == to 가 적용됨");
+        assert!(t2.match_nouns("토지 분할 세미나") == ["세미나".to_string()].into_iter().collect());
+        assert!(has_default_entries(), "기본 표의 유효 규칙이 있는데 비어 있다고 판정");
     }
 }

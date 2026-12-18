@@ -2,14 +2,14 @@
 //! 문장층이 읽지 못한 문장에만 적용하는 표기 바로잡기 규칙 표.
 use crate::py::{self, re};
 use fancy_regex::Regex;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 const NORM_RULES_JSON: &str = include_str!("../norm_rules.json");
 
 pub struct Table {
     pub nouns: HashSet<String>,
-    to: HashMap<String, String>,
+    to: BTreeMap<String, String>,
     rx: Option<Regex>,
 }
 
@@ -28,34 +28,48 @@ impl Table {
                 }
             }
         }
-        let mut to = HashMap::new();
+        let mut to: BTreeMap<String, String> = BTreeMap::new();
         if let Some(arr) = v.get("rules").and_then(|x| x.as_array()) {
             for item in arr {
                 if let (Some(f), Some(t)) = (
                     item.get("find").and_then(|x| x.as_str()),
                     item.get("to").and_then(|x| x.as_str()),
                 ) {
+                    // 빈 find 는 전 위치 빈 매치를 만들고, find == to 는 쓴 규칙으로 기록되며
+                    // 공백 정규화까지 유발한다 (#885).
+                    if f.trim().is_empty() || t.trim().is_empty() || f == t {
+                        continue;
+                    }
                     to.insert(f.to_string(), t.to_string());
                 }
             }
         }
         // `…외에` 띄어쓰기 규칙은 어간마다 코퍼스에서 본 꼬리(`는`/`도`)만 열거돼 있어
-        // 같은 어간의 다른 꼬리 조합이 샌다 (#835). 표에 있는 어간에 한해
-        // `외에`/`이외에` × (없음/`는`/`도`) 여섯 형태를 모두 닫아 넣는다.
+        // 같은 어간의 다른 꼬리 조합이 샌다 (#835, #885). 표에 있는 어간에 한해
+        // `외에`/`이외에`/`외의`/`이외의` × 생산적 조사 꼬리를 모두 닫아 넣는다.
         // 어간을 일반화하지 않으므로 `해외에` 같은 다른 낱말은 건드리지 않는다.
-        const TAILS: &[&str] = &["외에", "외에는", "외에도", "이외에", "이외에는", "이외에도"];
-        let stems: Vec<String> = to
+        const OE_BASES: &[&str] = &["외에", "이외에", "외의", "이외의"];
+        const OE_PARTICLES: &[&str] = &[
+            "", "는", "도", "만", "까지", "라도", "조차", "의", "만은", "만도", "까지는",
+            "까지도", "까지만", "조차도", "라도는",
+        ];
+        let tails: Vec<String> = OE_BASES
             .iter()
-            .filter_map(|(f, t)| {
-                TAILS.iter().find_map(|tail| {
-                    let stem = f.strip_suffix(tail)?;
-                    (t == &format!("{stem} {tail}") && !stem.is_empty())
-                        .then(|| stem.to_string())
-                })
-            })
+            .flat_map(|b| OE_PARTICLES.iter().map(move |p| format!("{b}{p}")))
             .collect();
+        // 해시맵 순회 순서에 따라 먼저 들어간 값이 이기지 않도록 정렬된 집합으로 모은다.
+        let mut stems: BTreeSet<String> = BTreeSet::new();
+        for (f, t) in to.iter() {
+            for tail in &tails {
+                if let Some(stem) = f.strip_suffix(tail.as_str()) {
+                    if !stem.is_empty() && t == &format!("{stem} {tail}") {
+                        stems.insert(stem.to_string());
+                    }
+                }
+            }
+        }
         for stem in stems {
-            for tail in TAILS {
+            for tail in &tails {
                 to.entry(format!("{stem}{tail}"))
                     .or_insert_with(|| format!("{stem} {tail}"));
             }
@@ -135,5 +149,41 @@ mod tests {
             assert_eq!(out, input, "{input}");
             assert!(used.is_empty(), "{input}");
         }
+    }
+
+    #[test]
+    fn oe_closure_closes_productive_particle_tails() {
+        for (input, want) in [
+            ("경우외에만", "경우 외에만"),
+            ("경우외에까지", "경우 외에까지"),
+            ("경우외에라도", "경우 외에라도"),
+            ("경우외의", "경우 외의"),
+            ("사항외에조차", "사항 외에조차"),
+            ("사항이외에만", "사항 이외에만"),
+            ("규정이외의", "규정 이외의"),
+        ] {
+            let (out, used) = TABLE.apply(input);
+            assert_eq!(out, want, "{input}");
+            assert_eq!(used, vec![input.to_string()], "{input}");
+        }
+    }
+
+    #[test]
+    fn loader_filters_empty_and_identity_rules_and_closure_is_deterministic() {
+        let raw = r#"{"nouns":[],"rules":[
+            {"find":"사항외에","to":"사항 외에"},
+            {"find":"사항이외에","to":"사항 이외에"},
+            {"find":"","to":"빈"},
+            {"find":"같다","to":"같다"}
+        ]}"#;
+        let t = Table::from_json(raw);
+        for _ in 0..10 {
+            assert_eq!(t.apply("사항이외에는").0, "사항 이외에는");
+            assert_eq!(t.apply("사항외에는").0, "사항 외에는");
+            assert_eq!(t.apply("사항이외에조차").0, "사항 이외에조차");
+        }
+        // 빈 find 와 find == to 는 로드에서 빠져 매치·사용 기록·공백 정규화를 일으키지 않는다.
+        assert_eq!(t.apply("같다"), ("같다".to_string(), vec![]));
+        assert_eq!(t.apply("화 학"), ("화 학".to_string(), vec![]));
     }
 }
