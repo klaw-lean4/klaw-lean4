@@ -222,8 +222,11 @@ pub fn pack_result_dir_with_limits_and_compression(
                         .map_err(|e| e.to_string())?;
                 }
                 CollectedKind::File => {
-                    let file = crate::sys::open_no_follow(p, OpenOptions::new().read(true))
-                        .map_err(|e| format!("open {}: {e}", p.display()))?;
+                    let file = crate::sys::open_no_follow(
+                        p,
+                        crate::sys::NoFollowOpenOptions::new().read(true),
+                    )
+                    .map_err(|e| format!("open {}: {e}", p.display()))?;
                     let actual = file
                         .metadata()
                         .map_err(|e| format!("stat {}: {e}", p.display()))?
@@ -567,7 +570,7 @@ fn extract_into(
                 let dir = prepare_target(dst_dir, &key, true, false, created)?;
                 let mode = entry.header().mode().unwrap_or(0) & 0o777;
                 if mode != 0 {
-                    crate::sys::set_file_mode(&dir, mode)
+                    crate::sys::set_file_mode_no_follow(&dir, mode)
                         .map_err(|e| format!("set mode on {}: {e}", dir.display()))?;
                 }
                 continue;
@@ -576,9 +579,12 @@ fn extract_into(
             let target = prepare_target(dst_dir, &key, false, false, created)?;
             let mut out = crate::sys::open_no_follow(
                 &target,
-                OpenOptions::new().write(true).create(true).truncate(true),
+                crate::sys::NoFollowOpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true),
             )
-                .map_err(|e| format!("create {}: {e}", target.display()))?;
+            .map_err(|e| format!("create {}: {e}", target.display()))?;
             written.push(target.clone());
             let mut entry_read = 0u64;
             loop {
@@ -597,11 +603,12 @@ fn extract_into(
                 }
                 out.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
             }
-            drop(out);
             let mode = entry.header().mode().unwrap_or(0) & 0o777;
             let mode = if mode == 0 { 0o644 } else { mode };
-            crate::sys::set_file_mode(&target, mode)
+            // 연 핸들에 그대로 적용해 경로가 링크로 바뀌어도 대상을 건드리지 않는다 (#890).
+            crate::sys::set_file_mode_handle(&out, mode)
                 .map_err(|e| format!("set mode on {}: {e}", target.display()))?;
+            drop(out);
         }
     }
     let mut gz = ar.into_inner();
