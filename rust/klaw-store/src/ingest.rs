@@ -387,6 +387,12 @@ fn hash_file_into(outer: &mut Sha256, label: &str, path: &Path) -> Result<(), St
     Ok(())
 }
 
+/// 별표 문서의 자기 대상 인용 결함인지 (#935). 별표 제목의 조문 번호는 모법령을 가리킨다.
+fn is_annex_doc_self_fault(v: &Value) -> bool {
+    val_str(v.get("law")) == val_str(v.get("dst"))
+        && val_str(v.get("law_name")).ends_with("별표·서식")
+}
+
 /// `ingest_build_dir` 입력 파일들의 내용 해시(`sha256`)와 기준일(`snap_date`)을 결합해 결정적 지문을 계산한다.
 fn compute_ingest_fingerprint(
     build_out: &Path,
@@ -395,7 +401,7 @@ fn compute_ingest_fingerprint(
     case_meta_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V1\0");
+    h.update(b"KLW_INGEST_FP_V2\0"); // V2: #935 별표 문서 자기 인용 결함 제외
     h.update(snap_date.as_bytes());
     h.update(b"\0");
 
@@ -1183,6 +1189,11 @@ pub fn ingest_build_dir_with_options(
             continue;
         }
         read_jsonl_for_each(&fp, |v| {
+            // #935: 별표 문서의 자기 대상 인용은 모법령 조문을 가리키는 것이라
+            // 결함이 아니다. 생산자(klaw-check) 수정 전 빌드 산출물에서도 거른다.
+            if ckind == "fault" && is_annex_doc_self_fault(&v) {
+                return Ok(());
+            }
             let grade = val_str(v.get("grade"));
             let lean_theorem = val_str(v.get("lean"));
             let sc = if ckind == "fault" {
@@ -2229,4 +2240,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn annex_doc_self_fault_is_filtered() {
+        let v: Value = serde_json::json!({"law":"BYL1","dst":"BYL1","law_name":"시험법 시행령 별표·서식"});
+        assert!(is_annex_doc_self_fault(&v));
+        let v: Value = serde_json::json!({"law":"BYL1","dst":"001","law_name":"시험법 시행령 별표·서식"});
+        assert!(!is_annex_doc_self_fault(&v));
+        let v: Value = serde_json::json!({"law":"001","dst":"001","law_name":"시험법"});
+        assert!(!is_annex_doc_self_fault(&v));
+    }
 }
