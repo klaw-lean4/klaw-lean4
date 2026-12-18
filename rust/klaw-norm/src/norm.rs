@@ -542,14 +542,28 @@ impl Norm {
             .raw("exempt", &dumps(field(&v, "excs")))
             .s("text", head_chars(&text, 240))
             .end();
+        let law_json = dumps(field(&v, "law"));
+        let art_n = i(&v, "art");
+        let para = v.get("para").map_or(0, |p| int_of(p, "para"));
+        assert!(para >= 0, "para 가 음수다: {para}");
+        let para_json = dumps(field(&v, "para"));
+        let item = item_of(&v);
         // 서명은 조건·예외 집합으로 만든다. 순서·중복 표기 차이로 같은 서명이 갈라지지 않게 한다 (#758).
+        // "다음 각 호"·"다음 각 목" 원자는 compatible_sig 와 같이 소속 항·호까지 붙여 묶어야
+        // 서로 다른 항·호의 규범이 같은 서명 버킷에 섞여 대표 쌍(a0, b0) 판정에 덮이지 않는다 (#952).
         let mut cond_set: Vec<String> = conds
             .iter()
-            .map(|(c, ng)| format!("{}{}", if *ng { "¬" } else { "" }, js(c)))
+            .map(|(c, ng)| {
+                let k = atom_key_at(&law_json, art_n, &para_json, item, c);
+                format!("{}{}", if *ng { "¬" } else { "" }, js(&k))
+            })
             .collect();
         cond_set.sort();
         cond_set.dedup();
-        let mut exc_set: Vec<String> = excs.iter().map(|e| js(e)).collect();
+        let mut exc_set: Vec<String> = excs
+            .iter()
+            .map(|e| js(&atom_key_at(&law_json, art_n, &para_json, item, e)))
+            .collect();
         exc_set.sort();
         exc_set.dedup();
         let sig = format!(
@@ -565,9 +579,6 @@ impl Norm {
             Some(x) => panic!("obj_raw 가 문자열이 아니다: {x}"),
         };
         let qual_info = std::cell::OnceCell::new();
-        let para = v.get("para").map_or(0, |p| int_of(p, "para"));
-        assert!(para >= 0, "para 가 음수다: {para}");
-        let item = item_of(&v);
         // idx·sent 음수는 art·para·item 과 같은 경계로 거부한다 (#886).
         let idx_n = i(&v, "idx");
         assert!(idx_n >= 0, "idx 가 음수다: {idx_n}");
@@ -582,20 +593,20 @@ impl Norm {
         Norm {
             side: format!(
                 "{}, {}, {}, {}",
-                dumps(field(&v, "law")),
-                i(&v, "art"),
+                law_json,
+                art_n,
                 dumps(field(&v, "law_name")),
                 para
             ),
             overrides_truthy: get_truthy(&v, "overrides"),
             full: dumps(&v),
             brief,
-            law: dumps(field(&v, "law")),
+            law: law_json,
             law_name,
             level,
             fam: dumps(field(&v, "fam")),
-            art: i(&v, "art"),
-            para: dumps(field(&v, "para")),
+            art: art_n,
+            para: para_json,
             para_num: para,
             item,
             sent,
@@ -1245,15 +1256,19 @@ fn covers_detail(a: &Norm, b: &Norm, amb: &mut u64) -> (bool, Option<Witness>) {
 /// 원자를 비교용으로 정규화한다. "다음 각 호"는 그 항의 각 호 목록을, "다음 각 목"은
 /// 그 호의 각 목 목록을 가리키므로 소속 법령·조·항(목은 호까지)을 붙여, 다른 항·호의
 /// 같은 문구와 같은 원자로 보지 않는다 (#952).
-fn atom_key(n: &Norm, atom: &str) -> String {
+fn atom_key_at(law: &str, art: i128, para: &str, item: i128, atom: &str) -> String {
     let t = strip_all_ws(atom);
     if t.contains("다음각목") {
-        format!("{atom}@{}:{}:{}:{}", n.law, n.art, n.para, n.item)
+        format!("{atom}\0{law}\0{art}\0{para}\0{item}")
     } else if t.contains("다음각호") {
-        format!("{atom}@{}:{}:{}", n.law, n.art, n.para)
+        format!("{atom}\0{law}\0{art}\0{para}")
     } else {
         atom.to_string()
     }
+}
+
+fn atom_key(n: &Norm, atom: &str) -> String {
+    atom_key_at(&n.law, n.art, &n.para, n.item, atom)
 }
 
 fn cond_key(n: &Norm, c: &(String, bool)) -> (String, bool) {
@@ -1276,7 +1291,11 @@ fn independent_conds(a: &Norm, b: &Norm) -> bool {
 /// 조·항 번호나 구체 요건이 들어 있으면 일반 유보가 아니다.
 fn general_reservation(exc: &str) -> bool {
     let t = strip_all_ws(exc);
-    if t.is_empty() || t.chars().count() > 24 || t.contains('제') && t.contains('조') {
+    if t.is_empty()
+        || t.chars().count() > 24
+        || t.chars().any(|c| c.is_ascii_digit())
+        || (t.contains('제') && t.contains('조'))
+    {
         return false;
     }
     let core: String = t.chars().filter(|c| ('가'..='힣').contains(c)).collect();
@@ -2186,11 +2205,85 @@ mod tests {
     }
 
     #[test]
+    fn sig_bucket_localizes_next_items_and_moks_order_independently() {
+        let tmp = std::env::temp_dir().join(format!("klaw_norm_sig_952_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let rec = |idx: usize, para: i64, item: i64, modal: &str, conds: &str, excs: &str| {
+            format!(
+                "{{\"law\":\"L1\",\"law_name\":\"시험지침\",\"level\":4,\"fam\":\"시험지침\",\"art\":5000,\"para\":{para},\"item\":{item},\"sent\":0,\"role\":\"main\",\"subj\":\"청장\",\"act\":\"공탁\",\"obj_raw\":\"보상금\",\"qual\":[],\"text\":\"청장은 보상금을 공탁한다.\",\"reading\":0,\"readings\":1,\"truncated\":false,\"anaph_res\":false,\"folded\":false,\"idx\":{idx},\"mod\":\"{modal}\",\"conds\":{conds},\"deleg\":[],\"overrides\":[],\"excs\":{excs},\"refs\":[],\"art_refs\":[],\"para_refs\":[]}}\n"
+            )
+        };
+        let run_shard = |name: &str, body: &str| -> (Stats, String, String, String, String) {
+            let p = tmp.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut st = Stats::default();
+            let mut cs = Vec::new();
+            let mut cf = Vec::new();
+            let mut side = Vec::new();
+            let mut rs = Vec::new();
+            let mut rf = Vec::new();
+            let mut ce = Vec::new();
+            let mut ab = Vec::new();
+            {
+                let mut out = NormOut {
+                    conf_strip: &mut cs,
+                    conf_full: Some(&mut cf),
+                    side: &mut side,
+                    res_strip: &mut rs,
+                    res_full: Some(&mut rf),
+                    certs: Some(&mut ce),
+                    abstain: &mut ab,
+                };
+                check_norm_shard(p.to_str().unwrap(), &mut st, &mut out);
+            }
+            (
+                st,
+                String::from_utf8(cs).unwrap(),
+                String::from_utf8(rs).unwrap(),
+                String::from_utf8(ce).unwrap(),
+                String::from_utf8(ab).unwrap(),
+            )
+        };
+
+        // 1) "다음 각 호": 제1항 PERM 과 제2항 PERM 이 같은 원문 조건을 가져도 서명 버킷이 분리되어야 한다.
+        let p1 = rec(0, 1, 0, "PERM", "[[\"다음각호의어느하나에해당\",false]]", "[]");
+        let p2 = rec(1, 2, 0, "PERM", "[[\"다음각호의어느하나에해당\",false]]", "[]");
+        let n1 = rec(2, 1, 0, "PROH", "[]", "[\"다음각호의어느하나에해당\"]");
+        let (st_fwd, cs_fwd, rs_fwd, ce_fwd, ab_fwd) =
+            run_shard("ho_fwd.jsonl", &format!("{p1}{p2}{n1}"));
+        let (st_rev, cs_rev, rs_rev, ce_rev, ab_rev) =
+            run_shard("ho_rev.jsonl", &format!("{p2}{p1}{n1}"));
+        assert_eq!(st_fwd.resolved, 1, "제1항 쌍만 배타 해소되어야 한다: {rs_fwd}");
+        assert_eq!(st_fwd.certs, 1, "제1항 배타 인증서 1건이어야 한다: {ce_fwd}");
+        assert_eq!(st_fwd.conflicts, 1, "제2항 쌍은 제1항 배타 버킷에 묻히면 안 된다: {cs_fwd}");
+        assert_eq!(st_fwd.abstained, 0, "{ab_fwd}");
+        assert!(rs_fwd.contains("\"pairs\": 1"), "버킷 크기가 2로 합쳐지면 안 된다: {rs_fwd}");
+        assert_eq!((st_rev.resolved, st_rev.certs, st_rev.conflicts, st_rev.abstained), (1, 1, 1, 0));
+        assert_eq!((cs_fwd, rs_fwd, ce_fwd, ab_fwd), (cs_rev, rs_rev, ce_rev, ab_rev));
+
+        // 2) "다음 각 목": 같은 항 안에서도 제1호와 제2호 서명 버킷이 분리되어야 한다.
+        let m1 = rec(10, 1, 1000, "PERM", "[[\"다음각목의어느하나에해당\",false]]", "[]");
+        let m2 = rec(11, 1, 2000, "PERM", "[[\"다음각목의어느하나에해당\",false]]", "[]");
+        let mn1 = rec(12, 1, 1000, "PROH", "[]", "[\"다음각목의어느하나에해당\"]");
+        let (mst_fwd, mcs_fwd, mrs_fwd, mce_fwd, _) =
+            run_shard("mok_fwd.jsonl", &format!("{m1}{m2}{mn1}"));
+        let (mst_rev, mcs_rev, mrs_rev, mce_rev, _) =
+            run_shard("mok_rev.jsonl", &format!("{m2}{m1}{mn1}"));
+        assert_eq!((mst_fwd.resolved, mst_fwd.certs, mst_fwd.conflicts), (1, 1, 1));
+        assert_eq!((mst_rev.resolved, mst_rev.certs, mst_rev.conflicts), (1, 1, 1));
+        assert_eq!((mcs_fwd, mrs_fwd, mce_fwd), (mcs_rev, mrs_rev, mce_rev));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn general_reservation_exception_abstains_only_for_bare_law_reference() {
         // #952: "법령 및 지침에 의하지 아니하고는 … 제한할 수 없다"
         assert!(general_reservation("및((법령,지침)에의)"));
         assert!(general_reservation("법령에 따른 경우"));
         assert!(!general_reservation("제14조에 따른 경우"));
+        assert!(!general_reservation("규정(2)에 따른 경우"));
         assert!(!general_reservation("공표된통계"));
         assert!(!general_reservation(""));
         let pos = mk_norm("PERM", &[("각호해당", false)], &[]);

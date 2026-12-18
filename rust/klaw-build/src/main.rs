@@ -2454,12 +2454,15 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 return false;
             }
         }
-        // 판단 보류도 기록 건수와 정확히 대조한다. 기록이 있는데 음수·타입 오류면 거부한다.
-        if let Some(exp_ab) = cov.get("abstained") {
-            match exp_ab.as_i64().filter(|&n| n >= 0) {
+        // 판단 보류도 기록 건수와 정확히 대조한다. 기록이 있는데 음수·타입 오류거나,
+        // 비어 있지 않은 abstained.jsonl 인데 coverage.json 에 키가 빠졌으면 거부한다.
+        match cov.get("abstained") {
+            Some(exp_ab) => match exp_ab.as_i64().filter(|&n| n >= 0) {
                 Some(n) if abstained_n as i64 == n => {}
                 _ => return false,
-            }
+            },
+            None if abstained_n > 0 => return false,
+            None => {}
         }
         if let Some(cm) = cov.get("conflicts").and_then(Value::as_object) {
             let mut csum = 0i64;
@@ -9934,6 +9937,15 @@ mod tests {
         assert!(!outputs_ready(&dir, false, false, false), "abstained 음수 기록은 거부");
         cov_ab(json!("1"));
         assert!(!outputs_ready(&dir, false, false, false), "abstained 타입 오류 기록은 거부");
+        fs::write(
+            dir.join("coverage.json"),
+            serde_json::to_vec(&json!({
+                "units": 3, "parsed": 3, "typing_candidates": 1,
+                "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
+                "resolved": 1, "conflicts": {"A/x": 1}, "conflict_groups": 1
+            })).unwrap(),
+        ).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "abstained.jsonl 비어 있지 않은데 coverage.json 키가 빠지면 거부");
         cov_ab(json!(1));
         assert!(outputs_ready(&dir, false, false, false), "abstained 기록 건수와 줄 수가 맞으면 통과");
         cov(1, json!({"A/x": i64::MAX, "B/y": 1}), json!(1));
