@@ -5,8 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-18
 
-- [파이프라인(한·영) / pipeline] `klaw-emit` #769 수정(검증 뒤 쓰기, 빈 입력·미지 status/kind·빈 dst·메타 거부, numeric 유일 배정, stale 정리 범위, penalty 양상 검사)을 반영했습니다. (#769)
-- [pipeline] Documented the klaw-emit #769 rules: validate-before-write, rejection of empty input, unknown status/kind, empty dst and bad metadata, unique numeric assignment, wider stale cleanup, and penalty modality checks. (#769)
+- [파이프라인·생성되는 Lean 코드(한·영) / pipeline, generated-lean] `klaw-emit` #769 수정(검증 뒤 쓰기, 빈 입력·비문자열 id·미지 status/kind·빈 dst·메타·모호한 법종 분리 귀속 거부, numeric 유일 배정, 타 단계 직속 모듈을 보존하는 stale 정리 범위, penalty 양상 검사)을 반영했습니다. (#769)
+- [pipeline, generated-lean] Documented the klaw-emit #769 rules: validate-before-write, rejection of empty input, non-string ids, unknown status/kind, empty dst, bad metadata, and ambiguous same-id kind-split attribution, unique numeric assignment, wider stale cleanup preserving sibling-stage root modules, and penalty modality checks. (#769)
 - [수치 검사(한·영) / numeric-checks] `klaw-num` #817 수정(조 단위·정수가 아닌 금액 거부·부호 공백·깨진 금액이 뒤 금액을 삼키지 않음·표 단위 칸 쉼표 검사와 헤더 우선·표 금액 문서 순서·역전 구간 비한도·같은 한도 중복 제거·모법 없음 사유·별표 행 인용 한도 누락 표시·표현할 수 없는 위치 표시)을 코드와 대조해 반영했습니다. (#817)
 - [numeric-checks] Documented the klaw-num #817 rules: `조` unit, rejection of non-integer amounts, spaced negative signs, no swallowing of following amounts, comma-checked table unit cells and header-first column check, document-order table amounts, reversed ranges not treated as ceilings, de-duplicated identical ceilings, missing-parent reason, annex row cap fallback flag, and unrepresentable locations. (#817)
 - [법령의 기초·생성되는 Lean 코드(한·영) / law-basics, generated-lean] `klaw-num` 소스 변경에 따라 내용을 대조하고 기준 커밋을 올렸습니다. (#817)

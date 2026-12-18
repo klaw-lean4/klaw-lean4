@@ -299,8 +299,8 @@
     },
     {
       "basis_commit": {
-        "en": "9e97b8e9da09",
-        "ko": "9e97b8e9da09"
+        "en": "8d57f4d3c6cb",
+        "ko": "8d57f4d3c6cb"
       },
       "files": {
         "en": "docs/guide/en/06-pipeline.md",
@@ -640,8 +640,8 @@
     },
     {
       "basis_commit": {
-        "en": "9e97b8e9da09",
-        "ko": "9e97b8e9da09"
+        "en": "8d57f4d3c6cb",
+        "ko": "8d57f4d3c6cb"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",

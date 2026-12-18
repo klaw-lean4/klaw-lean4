@@ -149,7 +149,11 @@ pub(crate) fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) -> R<()> {
                 }
                 walk(&path, base, keep)?;
             } else if rel.ends_with(".lean") && !keep.contains(&rel) {
-                fs::remove_file(&path).map_err(|e| format!("{}: stale 파일 삭제 실패: {}", path.display(), e))?;
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{}: stale 파일 삭제 실패: {}", path.display(), e)),
+                }
             }
         }
         Ok(())
@@ -482,6 +486,7 @@ fn emit_list_p3(xs: &[(&V, &V, &V)]) -> R<String> {
 /// 인용 하나. r5 는 `(nat_lit src_art) (nat_lit dst_art) (nat_lit dst_para) (nat_lit dst_item) (nat_lit dst_mok)` 을
 /// 미리 만든 글자(값 다섯 개를 따로 들고 있지 않아 메모리를 아낀다).
 struct Ref {
+    phys: usize,
     dst: V,
     dst_name: Option<V>,
     canon_key: String,
@@ -825,7 +830,7 @@ fn law_chunk(l: &V, numeric: &str) -> R<String> {
 }
 
 /// 법령 하나의 `Refs/R??.lean` 조각(줄 목록을 "\n" 으로 이은 것).
-fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
+fn ref_chunk(refs_path: &Path, faults_path: &Path, l: &V, rs: &[Ref], fs: &[(usize, V)]) -> R<String> {
     let i_ = lean_ident(l.at("id")?);
     let name = lean_doc_strict(l.get("name"), "name")?;
     let mut lines: Vec<String> = Vec::new();
@@ -852,19 +857,34 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
                 }
             }
             // 그룹 문서 주석은 행마다 다른 이름을 버리지 않는다. 어느 행에도 이름이 없으면 오류다.
+            // 숫자·불리언 같은 비문자열은 빈 문자열로 접지 않고 오류로 드러낸다(#769).
             let mut names: Vec<String> = Vec::new();
             for r in group.iter() {
-                // 이름이 없는 행은 오류가 아니라 건너뛴다(어느 한 행에만 있어도 그 이름을 쓴다).
+                // 이름이 없는 행(누락·null)은 오류가 아니라 건너뛴다(어느 한 행에만 있어도 그 이름을 쓴다).
                 let n = match r.dst_name.as_ref() {
-                    None => String::new(),
-                    Some(v) => lean_doc(Some(v))?,
+                    None | Some(V::Null) => String::new(),
+                    Some(V::Str(s)) => lean_doc_text(s),
+                    Some(o) => {
+                        return Err(format!(
+                            "{}:{}: TypeError: dst_name 은 문자열이어야 한다 ({})",
+                            refs_path.display(),
+                            r.phys,
+                            o.type_name()
+                        ))
+                    }
                 };
                 if !n.is_empty() && !names.contains(&n) {
                     names.push(n);
                 }
             }
             if names.is_empty() {
-                return Err(format!("인용 대상 법령 {} 의 이름(dst_name)이 어느 행에도 없다", d.to_py_str()));
+                let first_phys = group.first().map(|r| r.phys).unwrap_or(1);
+                return Err(format!(
+                    "{}:{}: 인용 대상 법령 {} 의 이름(dst_name)이 어느 행에도 없다",
+                    refs_path.display(),
+                    first_phys,
+                    d.to_py_str()
+                ));
             }
             lines.push(format!(
                 "/-- 「{}」이 「{}」를 가리키는 인용 {}개가 모두 존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다) -/",
@@ -883,28 +903,43 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         }
     }
     let mut seen: HashMap<String, u32> = HashMap::new();
-    for f in fs {
+    for (phys, f) in fs {
+        let at = |e: String| format!("{}:{}: {}", faults_path.display(), phys, e);
         // dst 칸이 있는데 거짓값(0·빈 문자열·null)이면 원본 법령 자신으로 바꾸지 않는다(#769).
         let d_ = match f.get("dst") {
             None => i_.clone(),
             Some(d) if d.truthy() => lean_ident(d),
-            Some(d) => return Err(format!("ValueError: 결함 dst 가 비어 있다: {}", d.to_py_str())),
+            Some(d) => return Err(at(format!("ValueError: 결함 dst 가 비어 있다: {}", d.to_py_str()))),
         };
-        let q = lean_doc(Some(f.get("quote").unwrap_or(&V::Str(String::new()))))?;
-        let art = f.at("art")?;
+        let q = match f.get("quote") {
+            None => String::new(),
+            Some(V::Str(s)) => lean_doc_text(s),
+            Some(o) => return Err(at(format!("TypeError: quote 는 문자열이어야 한다 ({})", o.type_name()))),
+        };
+        let art = f.at("art").map_err(&at)?;
         let al = match art {
             V::Int(s) if s == "0" => "부칙".to_string(),
-            _ => artlabel(art)?,
+            _ => artlabel(art).map_err(&at)?,
         };
-        let doc = format!("[{}] {}: {}\n  원문: …{}… -/", lean_doc_text(&f.at("kind")?.to_py_str()), al, lean_doc(f.get("msg"))?, q);
-        let g = |k: &str| -> R<String> { nat_text(f.at(k)?, k) };
+        let doc = format!(
+            "[{}] {}: {}\n  원문: …{}… -/",
+            lean_doc_text(&f.at("kind").map_err(&at)?.to_py_str()),
+            al,
+            lean_doc_strict(f.get("msg"), "msg").map_err(&at)?,
+            q
+        );
+        let g = |k: &str| -> R<String> { nat_text(f.at(k).map_err(&at)?, k).map_err(&at) };
         // 수 리터럴 자리 검증은 그대로 하고, 참·거짓 판정은 파이썬과 같이 원래 값의 truthiness 로 한다
         // (문자열 `"0"` 은 파이썬에서 참이다).
-        let t = |k: &str| -> R<bool> { nat_text(f.at(k)?, k)?; Ok(f.at(k)?.truthy()) };
-        let kind = fault_kind(f.at("kind")?)?;
+        let t = |k: &str| -> R<bool> {
+            let v = f.at(k).map_err(&at)?;
+            nat_text(v, k).map_err(&at)?;
+            Ok(v.truthy())
+        };
+        let kind = fault_kind(f.at("kind").map_err(&at)?).map_err(&at)?;
         if !FAULT_KINDS.contains(&kind) {
             // 등급 A인 미지 kind 가 주석으로만 남아 커널 검증에서 빠지는 것을 막는다(#769).
-            return Err(format!("ValueError: 알 수 없는 결함 kind: {:?}", kind));
+            return Err(at(format!("ValueError: 알 수 없는 결함 kind: {:?}", kind)));
         }
         let prop: Option<String> = match kind {
             "danglingArticle" | "addendumDangling" => Some(format!("{}.has {} = false", d_, g("dst_art")?)),
@@ -1352,6 +1387,9 @@ fn law_sig(l: &V) -> String {
 impl ParsedLaw {
     fn read(line: &str, numerics: &HashMap<String, String>) -> R<ParsedLaw> {
         let l = pyval::parse_json_skip(line, LAW_SKIP)?;
+        if !matches!(l, V::Dict(_)) {
+            return Err(format!("TypeError: 법령 줄이 객체가 아니다 ({})", l.type_name()));
+        }
         let id = l.at("id")?;
         let key = id.key()?;
         let id_str = id.to_py_str();
@@ -1361,11 +1399,11 @@ impl ParsedLaw {
             None => String::new(),
             Some(o) => return Err(format!("TypeError: 법령 kind 는 문자열이어야 한다 ({})", o.type_name())),
         };
-        // numeric 충돌은 미리 배정한 유일값으로 갈라 쓴다(#769).
-        let num = numerics.get(&key).cloned().unwrap_or_else(|| numeric_of(id).unwrap_or_default());
-        if num.is_empty() {
-            return Err(format!("법령 id 의 numeric 을 만들 수 없다: {}", id_str));
-        }
+        // numeric 충돌은 미리 배정한 유일값으로 갈라 쓴다(#769). 비문자열·범위 초과 오류는 삼키지 않는다.
+        let num = match numerics.get(&key) {
+            Some(n) => n.clone(),
+            None => numeric_of(id)?,
+        };
         // `context: "false"` 문자열이 참으로 읽혀 문맥 전용 법령이 되는 것을 막는다(#823).
         let is_ctx = flag(l.get("context"), "context")?;
         let fp = law_fingerprint(&l)?;
@@ -1395,23 +1433,28 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut numerics: HashMap<String, String> = HashMap::new();
     let mut used_numeric: HashSet<String> = HashSet::new();
     {
-        let mut ids: BTreeMap<String, String> = BTreeMap::new();
+        let mut ids: BTreeMap<String, (String, String)> = BTreeMap::new();
         const ID_SKIP: &[&str] = &[
             "text", "title", "fine_text", "addendum", "addendum_date", "file", "org",
             "articles", "annexes", "name", "kind", "effective", "sha256", "context",
         ];
         for_lines(laws, |phys, line| {
-            let l = pyval::parse_json_skip(&line, ID_SKIP)
-                .map_err(|e| format!("{}:{}: {}", laws.display(), phys, e))?;
-            let id = l.at("id").map_err(|e| format!("{}:{}: {}", laws.display(), phys, e))?;
-            ids.entry(id.key()?).or_insert_with(|| id.to_py_str());
+            let at = |e: String| format!("{}:{}: {}", laws.display(), phys, e);
+            let l = pyval::parse_json_skip(&line, ID_SKIP).map_err(&at)?;
+            if !matches!(l, V::Dict(_)) {
+                return Err(at(format!("TypeError: 법령 줄이 객체가 아니다 ({})", l.type_name())));
+            }
+            let id = l.at("id").map_err(&at)?;
+            // id 를 문자열로 강제 변환하지 않고 원본 타입으로 바로 검증한다(#769).
+            let base = numeric_of(id).map_err(&at)?;
+            let key = id.key().map_err(&at)?;
+            ids.entry(key).or_insert_with(|| (id.to_py_str(), base));
             Ok(())
         })?;
         if ids.is_empty() {
             return Err(format!("{}: 법령 입력이 비어 있다 (빈 성공으로 내지 않는다)", laws.display()));
         }
-        for (key, id_str) in &ids {
-            let base = numeric_of(&V::Str(id_str.clone()))?;
+        for (key, (id_str, base)) in &ids {
             let mut cand = base.clone();
             let mut n = 1u32;
             while used_numeric.contains(&cand) {
@@ -1419,7 +1462,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 cand = u32::from_be_bytes([h[0], h[1], h[2], h[3]]).to_string();
                 n += 1;
             }
-            if cand != base {
+            if &cand != base {
                 warnings.push(format!("법령 {} 의 numeric {} 이 다른 법령과 겹쳐 {} 로 갈랐다", id_str, base, cand));
             }
             used_numeric.insert(cand.clone());
@@ -1442,15 +1485,15 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut by_src: HashMap<String, Vec<Ref>> = HashMap::new();
     let parse_ref = |(phys, line): &(usize, String)| -> R<Option<(String, Ref)>> {
         let at = |e: String| format!("{}:{}: {}", refs.display(), phys, e);
-        let r = pyval::parse_json_skip(line, REF_SKIP).map_err(at)?;
+        let r = pyval::parse_json_skip(line, REF_SKIP).map_err(&at)?;
         // 객체가 아닌 줄은 `status` 가 없다는 이유로 조용히 빠지지 않는다(#823).
         if !matches!(r, V::Dict(_)) {
-            return Err(format!("TypeError: 인용 줄이 객체가 아니다 ({})", r.type_name()));
+            return Err(at(format!("TypeError: 인용 줄이 객체가 아니다 ({})", r.type_name())));
         }
         let status = match r.get("status") {
             Some(V::Str(s)) => s.as_str(),
-            Some(o) => return Err(format!("TypeError: 인용 status 는 문자열이어야 한다 ({})", o.type_name())),
-            None => return Err("KeyError: 인용 줄에 status 가 없다".into()),
+            Some(o) => return Err(at(format!("TypeError: 인용 status 는 문자열이어야 한다 ({})", o.type_name()))),
+            None => return Err(at("KeyError: 인용 줄에 status 가 없다".into())),
         };
         // 생산자가 내는 status 만 받는다. 표기 변형("OK"·"ok ")이 침묵 소실되지 않게(#769).
         match status {
@@ -1458,22 +1501,31 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             "fault" | "unverifiable" | "external" => return Ok(None),
             other => return Err(at(format!("ValueError: 알 수 없는 인용 status: {:?}", other))),
         }
-        let dst = r.at("dst")?.clone();
+        let dst = r.at("dst").map_err(&at)?.clone();
         if !dst.truthy() {
             return Err(at(format!("ValueError: 인용 dst 가 비어 있다: {}", dst.to_py_str())));
         }
+        dst.key().map_err(&at)?;
         let zero = V::Int("0".into());
+        let fields = [
+            r.at("src_art").map_err(&at)?,
+            r.at("dst_art").map_err(&at)?,
+            r.at("dst_para").map_err(&at)?,
+            r.at("dst_item").map_err(&at)?,
+            r.get("dst_mok").unwrap_or(&zero),
+        ];
         let mut r5 = String::new();
         let mut canon_key = String::new();
-        for (i, v) in [r.at("src_art")?, r.at("dst_art")?, r.at("dst_para")?, r.at("dst_item")?, r.get("dst_mok").unwrap_or(&zero)].into_iter().enumerate() {
+        for (i, v) in fields.into_iter().enumerate() {
             if i > 0 {
                 r5.push(' ');
                 canon_key.push(':');
             }
-            nat(&mut r5, v)?;
-            canon_key.push_str(&nat_canon(v, "nat")?);
+            nat(&mut r5, v).map_err(&at)?;
+            canon_key.push_str(&nat_canon(v, "nat").map_err(&at)?);
         }
-        Ok(Some((r.at("src")?.key()?, Ref { dst, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
+        let src_key = r.at("src").map_err(&at)?.key().map_err(&at)?;
+        Ok(Some((src_key, Ref { phys: *phys, dst, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
     };
     let mut rwin: Vec<(usize, String)> = Vec::with_capacity(WINDOW * 16);
     let mut flush_refs = |rwin: &mut Vec<(usize, String)>, needed: &mut HashSet<String>| -> R<()> {
@@ -1495,34 +1547,38 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         Ok(())
     })?;
     flush_refs(&mut rwin, &mut needed)?;
-    let mut fault_by_src: HashMap<String, Vec<V>> = HashMap::new();
+    let mut fault_by_src: HashMap<String, Vec<(usize, V)>> = HashMap::new();
     // 달력에 없는 날짜(#142): {tuple(f["date"]) for f in faults if f["kind"] == "invalidDate"}
-    let mut dates: Vec<V> = Vec::new();
+    let mut dates: Vec<(usize, V)> = Vec::new();
     // 시행일·유효기간(#221)
-    let mut pfs: Vec<V> = Vec::new();
+    let mut pfs: Vec<(usize, V)> = Vec::new();
     for_lines(faults, |phys, line| {
         let at = |e: String| format!("{}:{}: {}", faults.display(), phys, e);
-        let f = pyval::parse_json(&line).map_err(at)?;
-        let kind_s = fault_kind(f.at("kind")?)?;
-        if kind_s == "invalidDate" {
-            let d = f.at("date")?;
-            d.as_list()?;
-            dates.push(d.clone());
+        let f = pyval::parse_json(&line).map_err(&at)?;
+        if !matches!(f, V::Dict(_)) {
+            return Err(at(format!("TypeError: 결함 줄이 객체가 아니다 ({})", f.type_name())));
         }
-        if kind_s == "validityExpired"
-            || kind_s == "provisionExpired"
-            || (kind_s == "effectiveDate" && matches!(f.get("form"), Some(V::Str(fm)) if fm == "elapsed"))
-        {
-            pfs.push(f.clone());
+        let kind_s = fault_kind(f.at("kind").map_err(&at)?).map_err(&at)?;
+        if kind_s == "invalidDate" {
+            let d = f.at("date").map_err(&at)?;
+            d.as_list().map_err(&at)?;
+            dates.push((phys, d.clone()));
+        }
+        let is_elapsed_eff = kind_s == "effectiveDate" && matches!(f.get("form"), Some(V::Str(fm)) if fm == "elapsed");
+        if kind_s == "validityExpired" || kind_s == "provisionExpired" || is_elapsed_eff {
+            pfs.push((phys, f.clone()));
         }
         // 등급 표기 변형(`"a"` 등)이 조용히 생성에서 빠지지 않게 허용 집합으로 검사한다(#823).
-        let grade_a = match f.at("grade")? {
+        let grade_a = match f.at("grade").map_err(&at)? {
             V::Str(s) if matches!(s.as_str(), "A" | "B" | "C" | "M") => s == "A",
-            o => return Err(format!("ValueError: 결함 grade 는 A·B·C·M 중 하나여야 한다: {}", o.to_py_str())),
+            o => return Err(at(format!("ValueError: 결함 grade 는 A·B·C·M 중 하나여야 한다: {}", o.to_py_str()))),
         };
-        let generated = grade_a || flag(f.get("kernel"), "kernel")?;
+        let generated = grade_a || flag(f.get("kernel"), "kernel").map_err(&at)?;
         if generated && !FAULT_KINDS.contains(&kind_s) {
             return Err(at(format!("ValueError: 알 수 없는 결함 kind: {:?}", kind_s)));
+        }
+        if generated && kind_s == "effectiveDate" && !is_elapsed_eff {
+            return Err(at("ValueError: form 이 elapsed 가 아닌 effectiveDate 는 커널 정리 대상이 아니다".into()));
         }
         // 생성하지 않는 결함의 dst 까지 `needed` 에 넣으면 쓰지 않는 법령 정의가 늘어난다(#823).
         if generated {
@@ -1530,9 +1586,10 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 if !d.truthy() {
                     return Err(at(format!("ValueError: 결함 dst 가 비어 있다: {}", d.to_py_str())));
                 }
-                needed.insert(d.key()?);
+                needed.insert(d.key().map_err(&at)?);
             }
-            fault_by_src.entry(f.at("law")?.key()?).or_default().push(f);
+            let law_key = f.at("law").map_err(&at)?.key().map_err(&at)?;
+            fault_by_src.entry(law_key).or_default().push((phys, f));
         }
         Ok(())
     })?;
@@ -1541,7 +1598,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut outs: Vec<LawOut> = Vec::new();
     let mut win: Vec<(usize, String)> = Vec::with_capacity(WINDOW);
     let empty_r: Vec<Ref> = Vec::new();
-    let empty_f: Vec<V> = Vec::new();
+    let empty_f: Vec<(usize, V)> = Vec::new();
     let process = |win: &mut Vec<(usize, String)>, needed: &mut HashSet<String>, outs: &mut Vec<LawOut>| -> R<()> {
         // 이 창에서 문맥 전용이 아닌 법령은 먼저 needed 에 넣을 수 없다(파싱 전) → 창 안에서는 파싱 뒤 판단
         let parsed: Vec<R<ParsedLaw>> = win
@@ -1568,14 +1625,14 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     for r in rs {
                         deps.push(r.dst.key()?);
                     }
-                    for f in fs {
+                    for (_, f) in fs {
                         if let Some(d) = f.get("dst") {
                             if d.truthy() {
                                 deps.push(d.key()?);
                             }
                         }
                     }
-                    Some((ref_chunk(&l, rs, fs)?, deps))
+                    Some((ref_chunk(refs, faults, &l, rs, fs)?, deps))
                 } else {
                     None
                 };
@@ -1693,12 +1750,16 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 rewrite_law_id(&mut l, new_id);
                 let new_v = V::Str(new_id.clone());
                 let new_key = new_v.key()?;
-                let mut num = numeric_of(&new_v)?;
+                let base_num = numeric_of(&new_v)?;
+                let mut num = base_num.clone();
                 let mut salt = 1u32;
                 while used_numeric.contains(&num) {
                     let h = Md5::digest(format!("{}#{}", new_id, salt).as_bytes());
                     num = u32::from_be_bytes([h[0], h[1], h[2], h[3]]).to_string();
                     salt += 1;
+                }
+                if num != base_num {
+                    warnings.push(format!("법령 {} 의 numeric {} 이 다른 법령과 겹쳐 {} 로 갈랐다", new_id, base_num, num));
                 }
                 used_numeric.insert(num.clone());
                 o.id_str = new_id.clone();
@@ -1715,14 +1776,14 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     for r in rs {
                         deps.push(r.dst.key()?);
                     }
-                    for f in fs {
+                    for (_, f) in fs {
                         if let Some(d) = f.get("dst") {
                             if d.truthy() {
                                 deps.push(d.key()?);
                             }
                         }
                     }
-                    Some((ref_chunk(&l, rs, fs)?, deps))
+                    Some((ref_chunk(refs, faults, &l, rs, fs)?, deps))
                 } else {
                     None
                 };
@@ -1738,7 +1799,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     }
     if !remap.is_empty() {
         // 분리된 id 를 가리키는 인용·결함은 어느 법종 것인지 입력만으로 가를 수 없다.
-        // 승자(원본 id 유지) 레코드에 귀속하되 침묵하지 않고 경고로 남긴다(#769).
+        // 승자 레코드에 임의 귀속하면 잘못된 법령에 대한 Lean 정리가 생성되므로 오류로 거부한다(#769).
         let raw_keys: HashSet<&str> = remap.keys().map(|(k, _)| k.as_str()).collect();
         let mut ambiguous = 0usize;
         for (src, rs) in &by_src {
@@ -1755,10 +1816,17 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             if raw_keys.contains(src.as_str()) {
                 ambiguous += fs.len();
             }
+            for (_, f) in fs {
+                if let Some(d) = f.get("dst") {
+                    if d.truthy() && raw_keys.contains(d.key().unwrap_or_default().as_str()) {
+                        ambiguous += 1;
+                    }
+                }
+            }
         }
         if ambiguous > 0 {
-            warnings.push(format!(
-                "같은 id 다른 법종 분리 대상을 가리키는 인용·결함 {}건은 원본 id 를 유지한 레코드에 귀속했다 (분리본에는 없음)",
+            return Err(format!(
+                "ValueError: 같은 id 를 공유하는 서로 다른 법종 분리 대상을 가리키는 인용·결함 {}건의 귀속이 모호하다 (상류에서 id 를 먼저 분리해야 함)",
                 ambiguous
             ));
         }
@@ -1857,21 +1925,31 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut removals: Vec<PathBuf> = Vec::new();
     // KLawC/Dates.lean: 날짜마다 Calendar.Date.valid 가 false 임을 decide 로 닫는다
     // 날짜는 수로 정규화해 중복을 없애고, 달력에 있는 날짜는 여기서 거절한다(#823).
-    let mut ymd: Vec<(String, String, String)> = Vec::with_capacity(dates.len());
-    for d in &dates {
-        ymd.push(date_parts(d)?);
+    let mut ymd: Vec<((String, String, String), usize)> = Vec::with_capacity(dates.len());
+    for (phys, d) in &dates {
+        let parts = date_parts(d).map_err(|e| format!("{}:{}: {}", faults.display(), phys, e))?;
+        ymd.push((parts, *phys));
     }
-    ymd.sort_by(|a, b| nat_cmp(&a.0, &b.0).then_with(|| nat_cmp(&a.1, &b.1)).then_with(|| nat_cmp(&a.2, &b.2)));
-    ymd.dedup();
+    ymd.sort_by(|a, b| {
+        nat_cmp(&(a.0).0, &(b.0).0)
+            .then_with(|| nat_cmp(&(a.0).1, &(b.0).1))
+            .then_with(|| nat_cmp(&(a.0).2, &(b.0).2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    ymd.dedup_by(|a, b| a.0 == b.0);
     let dpath = klawc_dir.join("Dates.lean");
     if !ymd.is_empty() {
         let mut s = String::from("import KLawC.Core.Calendar\nset_option linter.all false\n\n/-! 원문에 나온, 달력에 없는 날짜. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 faults.jsonl 의 invalidDate. -/\nnamespace KLawC.Dates\nopen KLawC.Calendar\n");
-        for (y, m, dd) in &ymd {
+        for ((y, m, dd), phys) in &ymd {
             // 유효한 날짜를 invalidDate 로 넘기면 정리가 빌드에서야 실패한다. 여기서 멈춘다.
             if date_valid(y, m, dd) {
                 return Err(format!(
-                    "ValueError: invalidDate 결함의 날짜가 달력에 있다: {}-{}-{} (Date.valid 가 참)",
-                    y, m, dd
+                    "{}:{}: ValueError: invalidDate 결함의 날짜가 달력에 있다: {}-{}-{} (Date.valid 가 참)",
+                    faults.display(),
+                    phys,
+                    y,
+                    m,
+                    dd
                 ));
             }
             s.push_str(&format!("\ntheorem invalid_{y}_{m}_{dd} : Date.valid {y} {m} {dd} = false := by decide\n"));
@@ -1901,45 +1979,46 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             "import KLawC.Core.Period\nset_option linter.all false\n\n/-! 부칙 시행일 조항·유효기간 조항의 날짜 계산(민법 제157조·제159조·제160조). 생성됨: 손으로 고치지 말 것.\n    어느 법령인지는 faults.jsonl 의 effectiveDate·validityExpired·provisionExpired. -/\nnamespace KLawC.Periods\nopen KLawC.Period\n",
         );
         let mut seen: HashMap<String, u32> = HashMap::new();
-        for f in &pfs {
-            let lname = lean_doc_strict(f.get("law_name"), "law_name")?;
-            let msg = lean_doc_strict(f.get("msg"), "msg")?;
+        for (phys, f) in &pfs {
+            let at = |e: String| format!("{}:{}: {}", faults.display(), phys, e);
+            let lname = lean_doc_strict(f.get("law_name"), "law_name").map_err(&at)?;
+            let msg = lean_doc_strict(f.get("msg"), "msg").map_err(&at)?;
             s.push_str(&format!("\n/-- {}: {} -/", lname, msg));
-            let kind_s = match f.at("kind")? {
+            let kind_s = match f.at("kind").map_err(&at)? {
                 V::Str(k) => k.as_str(),
                 _ => "",
             };
             let prop = if kind_s == "effectiveDate" {
                 let mut p = format!(
                     "elapsedDay {} {} .{} ≠ {}",
-                    day(f.at("prom")?)?,
-                    nat_text(f.at("n")?, "n")?,
-                    span_unit_text(f.at("unit")?)?,
-                    day(f.at("eff")?)?
+                    day(f.at("prom").map_err(&at)?).map_err(&at)?,
+                    nat_text(f.at("n").map_err(&at)?, "n").map_err(&at)?,
+                    span_unit_text(f.at("unit").map_err(&at)?).map_err(&at)?,
+                    day(f.at("eff").map_err(&at)?).map_err(&at)?
                 );
-                if flag(f.get("first_day_counted"), "first_day_counted")? {
+                if flag(f.get("first_day_counted"), "first_day_counted").map_err(&at)? {
                     p.push_str(&format!(
                         " ∧ succ (expiry {} {} .{}) = {}",
-                        day(f.at("prom")?)?,
-                        nat_text(f.at("n")?, "n")?,
-                        span_unit_text(f.at("unit")?)?,
-                        day(f.at("eff")?)?
+                        day(f.at("prom").map_err(&at)?).map_err(&at)?,
+                        nat_text(f.at("n").map_err(&at)?, "n").map_err(&at)?,
+                        span_unit_text(f.at("unit").map_err(&at)?).map_err(&at)?,
+                        day(f.at("eff").map_err(&at)?).map_err(&at)?
                     ));
                 }
                 p
             } else if kind_s == "provisionExpired" {
                 let mut p = format!(
                     "Day.valid {} = true ∧ before {} {} = true",
-                    day(f.at("expires")?)?,
-                    day(f.at("expires")?)?,
-                    day(f.at("basis")?)?
+                    day(f.at("expires").map_err(&at)?).map_err(&at)?,
+                    day(f.at("expires").map_err(&at)?).map_err(&at)?,
+                    day(f.at("basis").map_err(&at)?).map_err(&at)?
                 );
                 if let Some(m) = f.get("mark") {
                     if m.truthy() {
                         p.push_str(&format!(
                             " ∧ before {} {} = false",
-                            day(f.at("prom")?)?,
-                            day(m)?
+                            day(f.at("prom").map_err(&at)?).map_err(&at)?,
+                            day(m).map_err(&at)?
                         ));
                     }
                 }
@@ -1947,13 +2026,13 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             } else {
                 format!(
                     "∀ z : Bool, before (lastDay {} {} .{} z) {} = true",
-                    day(f.at("start")?)?,
-                    nat_text(f.at("n")?, "n")?,
-                    span_unit_text(f.at("unit")?)?,
-                    day(f.at("basis")?)?
+                    day(f.at("start").map_err(&at)?).map_err(&at)?,
+                    nat_text(f.at("n").map_err(&at)?, "n").map_err(&at)?,
+                    span_unit_text(f.at("unit").map_err(&at)?).map_err(&at)?,
+                    day(f.at("basis").map_err(&at)?).map_err(&at)?
                 )
             };
-            let law_ident = lean_ident(f.at("law")?);
+            let law_ident = lean_ident(f.at("law").map_err(&at)?);
             let law_suf = law_ident
                 .strip_prefix('L')
                 .filter(|x| !x.is_empty())
@@ -1986,7 +2065,11 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         }
     }
     for path in &removals {
-        fs::remove_file(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
+        }
     }
     // stale 정리: Laws·Refs뿐 아니라 커널 복사본 자리(KLawC 직속·Core·Theories)까지(#769).
     // PenaltyTargets.lean 은 penalty 단계, Caps.lean 은 klaw-num, Delegs·Surcharges·
@@ -2030,7 +2113,11 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 if e.file_type().map_err(|e| format!("{}: {}", path.display(), e))?.is_dir() {
                     return Err(format!("{}: .lean 이름의 디렉터리가 stale 정리를 막는다", path.display()));
                 }
-                fs::remove_file(&path).map_err(|e| format!("{}: stale 파일 삭제 실패: {}", path.display(), e))?;
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{}: stale 파일 삭제 실패: {}", path.display(), e)),
+                }
             }
         }
     }
@@ -2108,17 +2195,20 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
     let mut n = 0usize;
     for_lines(rows, |phys, line| {
         let at = |e: String| format!("{}:{}: {}", rows.display(), phys, e);
-        let r = pyval::parse_json(&line).map_err(at)?;
-        let mods = r.at("target_mods").map_err(at)?.as_list().map_err(at)?;
+        let r = pyval::parse_json(&line).map_err(&at)?;
+        if !matches!(r, V::Dict(_)) {
+            return Err(at(format!("TypeError: penalty 줄이 객체가 아니다 ({})", r.type_name())));
+        }
+        let mods = r.at("target_mods").map_err(&at)?.as_list().map_err(&at)?;
         if mods.is_empty() {
             return Err(at("ValueError: target_mods 가 비어 있다 (대상 없는 행)".into()));
         }
-        let ms: Vec<&str> = mods.iter().map(lean_mod).collect::<R<_>>().map_err(at)?;
+        let ms: Vec<&str> = mods.iter().map(lean_mod).collect::<R<_>>().map_err(&at)?;
         s.push_str(&format!(
             "\n/-- 「{}」 {}: {} -/\ntheorem target_{} : noDuty ([{}] : List (Option Mod)) = true := by decide\n",
-            lean_doc_strict(r.get("law_name"), "law_name").map_err(at)?,
-            artlabel(r.at("art").map_err(at)?).map_err(at)?,
-            lean_doc_strict(r.get("msg"), "msg").map_err(at)?,
+            lean_doc_strict(r.get("law_name"), "law_name").map_err(&at)?,
+            artlabel(r.at("art").map_err(&at)?).map_err(&at)?,
+            lean_doc_strict(r.get("msg"), "msg").map_err(&at)?,
             n,
             ms.join(", ")
         ));

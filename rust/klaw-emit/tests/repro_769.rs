@@ -189,6 +189,12 @@ fn stale_kernel_and_root_files_are_pruned_and_input_inside_out_rejected() {
         assert!(klawc.join(name).exists(), "타 단계 소유 파일을 지웠다: {name}");
     }
 
+    // .lean 이름의 디렉터리는 stale 정리 실패로 드러나야 한다.
+    fs::create_dir_all(klawc.join("Laws/StaleDir.lean")).unwrap();
+    let out = run_emit(tmp.path(), &format!("{LAW}\n"), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    fs::remove_dir_all(klawc.join("Laws/StaleDir.lean")).unwrap();
+
     // 입력이 출력 Laws 안에 있으면 거부하고 입력을 지우지 않는다.
     let input = klawc.join("Laws/input.lean");
     fs::write(&input, &format!("{LAW}\n")).unwrap();
@@ -218,4 +224,96 @@ fn numeric_collision_is_split_and_zero_units_are_placeholders() {
     assert!(found.contains("(cP2 (nat_lit 0) (nat_lit 1)"), "0번 항의 호 소실: {found}");
     assert!(!found.contains("(cP2 (nat_lit 0) (nat_lit 0)"), "0번 호가 목록에 남음: {found}");
     assert!(found.contains("(cP3 (nat_lit 0) (nat_lit 0) (nat_lit 1)"), "0번 호의 목 소실: {found}");
+}
+
+#[test]
+fn non_string_law_id_ambiguous_kind_split_attribution_and_kernel_tree_edges_are_rejected() {
+    // 1. 비문자열 id(정수·null·불리언)가 numeric 선배정에서 문자열로 침묵 변환되면 안 된다.
+    for (tag, bad_id) in [("id-int", "123"), ("id-null", "null"), ("id-bool", "true")] {
+        let tmp = TmpDir::new(tag);
+        let law = LAW.replace("\"id\":\"000001\"", &format!("\"id\":{bad_id}"));
+        let out = run_emit(tmp.path(), &format!("{law}\n"), "", "");
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", err(&out));
+        assert!(err(&out).contains("laws.jsonl:1"), "{tag} 줄 번호 누락: {}", err(&out));
+    }
+
+    // 2. 같은 id 다른 법종 분리 대상을 가리키는 인용(src/dst)이나 결함(law/dst)은
+    //    잘못된 법령에 대한 Lean 정리를 만들지 않고 오류로 거부한다(이순위·동순위 모두).
+    let law_a = LAW;
+    let law_b = LAW.replace("\"법률\"", "\"대통령령\"").replace("시험법", "시험법 시행령");
+    let law_other = LAW.replace("\"000001\"", "\"999999\"").replace("시험법", "다른법");
+    for (tag, laws, refs, faults) in [
+        (
+            "split-ref-dst",
+            format!("{law_a}\n{law_b}\n{law_other}\n"),
+            "{\"status\":\"ok\",\"src\":\"999999\",\"src_art\":1000,\"dst\":\"000001\",\"dst_name\":\"시험법 시행령\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0}\n",
+            "",
+        ),
+        (
+            "split-fault-dst",
+            format!("{law_a}\n{law_b}\n{law_other}\n"),
+            "",
+            "{\"kind\":\"danglingArticle\",\"grade\":\"A\",\"law\":\"999999\",\"dst\":\"000001\",\"art\":1000,\"dst_art\":2000,\"msg\":\"x\",\"quote\":\"y\"}\n",
+        ),
+        (
+            "split-tie-src",
+            format!(
+                "{}\n{}\n",
+                LAW.replace("\"법률\"", "\"훈령\"").replace("시험법", "갑훈령"),
+                LAW.replace("\"법률\"", "\"고시\"").replace("시험법", "갑고시")
+            ),
+            "",
+            "{\"kind\":\"duplicateArticle\",\"grade\":\"A\",\"law\":\"000001\",\"art\":1000,\"msg\":\"중복\"}\n",
+        ),
+    ] {
+        let tmp = TmpDir::new(tag);
+        let out = run_emit(tmp.path(), &laws, refs, faults);
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", err(&out));
+        assert!(err(&out).contains("귀속이 모호"), "{tag}: {}", err(&out));
+    }
+
+    // 3. kernel_tree 는 Core/·Theories/ 아래 중첩 디렉터리나 대소문자 다른 .LEAN 확장자를 침묵 제외하지 않는다.
+    for (tag, make_nested) in [("kernel-nested", true), ("kernel-upper", false)] {
+        let tmp = TmpDir::new(tag);
+        let k = tmp.path().join("kernel");
+        fs::create_dir_all(k.join("Core")).unwrap();
+        fs::create_dir_all(k.join("Theories")).unwrap();
+        for f in ["Core.lean", "Theories.lean", "AuditCmd.lean"] {
+            fs::write(k.join(f), "-- 시험\n").unwrap();
+        }
+        fs::write(k.join("Core/Refs.lean"), "-- 시험\n").unwrap();
+        fs::write(k.join("Theories/Fit.lean"), "-- 시험\n").unwrap();
+        if make_nested {
+            fs::create_dir_all(k.join("Core/Sub")).unwrap();
+            fs::write(k.join("Core/Sub/Deep.lean"), "-- 중첩\n").unwrap();
+        } else {
+            fs::write(k.join("Core/UPPER.LEAN"), "-- 대문자\n").unwrap();
+        }
+        fs::write(tmp.path().join("laws.jsonl"), format!("{LAW}\n")).unwrap();
+        fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+        fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+            .arg("--laws").arg(tmp.path().join("laws.jsonl"))
+            .arg("--refs").arg(tmp.path().join("refs.jsonl"))
+            .arg("--faults").arg(tmp.path().join("faults.jsonl"))
+            .arg("--out").arg(tmp.path().join("out"))
+            .arg("--kernel").arg(&k)
+            .arg("--jobs").arg("1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{tag}: {}", err(&out));
+    }
+
+    // 4. refs·faults 의 2번째 줄 오류에도 물리 줄 번호가 포함된다.
+    let tmp = TmpDir::new("line-no");
+    let refs = "\n{\"src\":\"000001\"}\n";
+    let out = run_emit(tmp.path(), &format!("{LAW}\n"), refs, "");
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains("refs.jsonl:2"), "인용 줄 번호 누락: {}", err(&out));
+
+    let tmp = TmpDir::new("fault-line-no");
+    let faults = "\n\n{\"kind\":\"danglingArticle\",\"grade\":\"a\",\"law\":\"000001\"}\n";
+    let out = run_emit(tmp.path(), &format!("{LAW}\n"), "", faults);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains("faults.jsonl:3"), "결함 줄 번호 누락: {}", err(&out));
 }
