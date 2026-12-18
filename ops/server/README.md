@@ -226,6 +226,7 @@ corpus-build(runner) ── corpus-<스냅샷> ──▶ KLAW_OUT_ROOT ── co
 
 - 이 도구들은 자기 계정의 사용자 유닛과 tmux 세션만 건드립니다. 다른 사람의 프로세스와 빌드는 멈추거나 죽이지 않습니다.
 - 떠 있는 Remote Control 은 다시 띄우지 않습니다. 없을 때만 새로 띄웁니다.
+- `bin/klaw-rc-start`·`root/apply_oom_server.sh`·`root/harden_runner.sh` 경계 시험: `bash ops/server/tests/test_root_scripts.sh` (root·systemd 를 건드리지 않음)
 - 빌드처럼 한 번 도는 유닛은 `klaw-health` 대상이 아닙니다. 끊긴 빌드를 자동으로 다시 돌리면 여러 개가 한꺼번에 떠 메모리가 다시 모자랄 수 있습니다.
 
 ## Copilot 전용 러너 (#292, #698)
