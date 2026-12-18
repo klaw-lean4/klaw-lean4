@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use crate::json::{obj, Value};
 use crate::queue::{
     acquire, acquire_bypass, build_job_spec, execute, load_conf, print_status, run_rebalance,
-    wait_for_target, AcquireResult, BypassResult, PreemptGuard, Queue,
+    send_notify, wait_for_target, AcquireResult, BypassResult, PreemptGuard, Queue,
 };
 use crate::scheduler::{parse_size, Lane, PRIO_MAX, PRIO_MIN};
 use crate::sysfs::{install_signal_handlers, set_umask};
@@ -403,7 +403,9 @@ fn run(mut argv: Vec<String>) -> i32 {
                 notify_url.as_deref(),
                 capture_log,
             ),
-            BypassResult::DedupHit(cached) => report_cached_hit(&cached),
+            BypassResult::DedupHit(cached) => {
+                report_cached_hit(&q, &cached, notify, notify_url.as_deref())
+            }
             BypassResult::DedupJoin(dk) => wait_for_target(&q, &dk, None, false),
             BypassResult::NoRoom => {
                 eprintln!("klaw-queue: 지금 돌릴 자리가 없어 그만둠. klaw-queue --status 로 확인");
@@ -425,7 +427,9 @@ fn run(mut argv: Vec<String>) -> i32 {
             notify_url.as_deref(),
             capture_log,
         ),
-        AcquireResult::DedupHit(cached) => report_cached_hit(&cached),
+        AcquireResult::DedupHit(cached) => {
+            report_cached_hit(&q, &cached, notify, notify_url.as_deref())
+        }
         AcquireResult::DedupJoin(dk) => wait_for_target(&q, &dk, None, false),
         AcquireResult::NoRoom => {
             eprintln!("klaw-queue: 지금 돌릴 자리가 없어 그만둠. klaw-queue --status 로 확인");
@@ -435,9 +439,25 @@ fn run(mut argv: Vec<String>) -> i32 {
     }
 }
 
-fn report_cached_hit(cached: &Value) -> i32 {
+fn report_cached_hit(q: &Queue, cached: &Value, notify: bool, notify_url: Option<&str>) -> i32 {
     let rc = cached.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
     let key = cached.get("key").and_then(|x| x.as_str()).unwrap_or("");
+    // 이전 실행의 알림이 실패로 남아 있으면 캐시 히트 때 다시 보낸다 (#915).
+    // 그대로 두면 웹훅이 복구된 뒤 같은 명령을 재실행해도 TTL 동안 알림이 유실된다.
+    if notify && cached.get("notify").and_then(|x| x.as_str()) == Some("failed") {
+        let dur = cached.get("dur").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        match send_notify(q, cached, rc, dur, notify_url) {
+            Ok(true) => {
+                q.record_notify_status(cached, "ok");
+                eprintln!("klaw-queue: 실패했던 알림을 다시 보냈습니다 (key={})", key);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("klaw-queue: 캐시된 결과의 알림 재전송 실패: {e}");
+                q.record_notify_status(cached, "failed");
+            }
+        }
+    }
     let log_part = cached
         .get("log")
         .and_then(|x| x.as_str())

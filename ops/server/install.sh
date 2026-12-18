@@ -82,35 +82,89 @@ install -m 755 \
   "$HERE/klaw-ops-rs/target/release/klaw-unit-failure" \
   "$BIN/"
 # klaw-queue 는 모든 계정이 같은 잠금을 쓰도록 팀 공용 폴더의 사본(옆에 queue.env)을 가리키는 링크일 수 있다.
-# 링크면 덮어쓰지 않는다(덮어쓰면 queue.env 를 못 찾아 잠금 없이 끝난다).
+# 살아 있는 링크면 덮어쓰지 않는다(덮어쓰면 queue.env 를 못 찾아 잠금 없이 끝난다).
+# 끊긴 링크(대상이 사라짐)는 그대로 두면 설치가 성공한 척하면서 깨진 klaw-queue 가 남으므로 새로 설치한다 (#915).
 (cd "$HERE/klaw-queue-rs" && cargo build --release --quiet)
 install -m 755 "$HERE/klaw-queue-rs/target/release/klaw-queue" "$BIN/klaw-queue-rs"
-[ -L "$BIN/klaw-queue" ] || install -m 755 "$HERE/klaw-queue-rs/target/release/klaw-queue" "$BIN/klaw-queue"
+if [ -L "$BIN/klaw-queue" ] && [ -e "$BIN/klaw-queue" ]; then
+  :
+else
+  if [ -L "$BIN/klaw-queue" ]; then
+    echo "끊긴 링크를 새 klaw-queue 로 바꿉니다: $BIN/klaw-queue"
+    rm -f "$BIN/klaw-queue"
+  fi
+  install -m 755 "$HERE/klaw-queue-rs/target/release/klaw-queue" "$BIN/klaw-queue"
+fi
 # IR 보고서 생성기(klaw-ir-report)가 호출하는 klaw-tools 빌드·설치
 if [ -f "$REPO/rust/Cargo.toml" ]; then
   cargo build --manifest-path "$REPO/rust/Cargo.toml" --release --quiet -p klaw-tools
   install -m 755 "$REPO/rust/target/release/klaw-tools" "$BIN/klaw-tools"
 fi
-if [ ! -e "$CFG/rc.env" ]; then
-  printf 'RC_DIR=%s\nRC_TMUX=klaw-rc\nRC_ARGS=\n' "${RC_DIR:-$PWD}" > "$CFG/rc.env"
-  echo "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)"
-fi
-if [ ! -e "$CFG/health.env" ]; then
-  printf '# SKIP=klaw-foo.service\n# DCARD_DIR=\nCHANNEL=builds\n' > "$CFG/health.env"
-  echo "만듦: $CFG/health.env (Discord 보고는 DCARD_DIR 을 채우면 켜짐)"
-fi
-if [ ! -e "$CFG/psi-guard.env" ]; then
-  printf '# PSI_ARGS=--freeze "app.slice/<빌드 서비스>.service" --stop <검색엔진>.service\n# (따옴표 안의 공백도 그대로 대상 이름이 됩니다)\nPSI_ARGS=\n# MENTION=<GitHub 로그인>,<GitHub 로그인>\n' > "$CFG/psi-guard.env"
-  echo "만듦: $CFG/psi-guard.env (멈출 빌드·멘션할 사람)"
-fi
-if [ ! -e "$CFG/queue-board.env" ]; then
-  printf '# DCARD_DIR= (비우면 health.env 값)\nCHANNEL=build-queue\n# 번호를 이슈 링크로: REPO=<owner>/<repo>\n' > "$CFG/queue-board.env"
-  echo "만듦: $CFG/queue-board.env (빌드 줄 현황판 채널)"
-fi
-if [ ! -e "$CFG/janitor.env" ]; then
-  printf '# ROOTS=<빌드 출력 폴더>,<폴더>\nROOTS=\nKEEP_DAYS=7\nKEEP=\n# 1 이면 지움(기본은 보고만)\nDELETE=0\n' > "$CFG/janitor.env"
-  echo "만듦: $CFG/janitor.env (ROOTS 를 채우면 정리 후보를 알림)"
-fi
+
+# 설정 파일을 임시 파일에 쓴 뒤 rename 으로 바꿔 끼운다: 중단으로 빈·반쪽 파일이 남지 않게 한다 (#915).
+write_cfg_atomic() {
+  local dst="$1" tmp
+  tmp="$dst.tmp.$$"
+  if cat > "$tmp" && mv -f "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+# 설정 파일이 없거나 비었으면 기본값으로 새로 쓰고, 있으면 빠진 키만 기본값으로 채운다 (#915).
+# 같은 파일의 기존 값은 건드리지 않는다.
+ensure_cfg() {
+  local f="$1" template="$2" created_msg="$3"
+  shift 3
+  local missing="" kv key
+  for kv in "$@"; do
+    key="${kv%%=*}"
+    if [ ! -s "$f" ] || ! grep -q "^${key}=" "$f" 2>/dev/null; then
+      missing="$missing$kv
+"
+    fi
+  done
+  if [ ! -s "$f" ]; then
+    if ! printf '%b' "$template" | write_cfg_atomic "$f"; then
+      echo "오류: $f 를 쓰지 못했습니다" >&2
+      exit 1
+    fi
+    echo "$created_msg"
+    return 0
+  fi
+  if [ -n "$missing" ]; then
+    local tmp="$f.tmp.$$"
+    if cp "$f" "$tmp" && { [ "$(tail -c1 "$f" 2>/dev/null | wc -l)" -eq 1 ] || printf '\n' >> "$tmp"; } \
+      && printf '%s' "$missing" >> "$tmp" && mv -f "$tmp" "$f"; then
+      echo "채움: $f 에 빠진 키 추가"
+    else
+      rm -f "$tmp"
+      echo "오류: $f 에 빠진 키를 쓰지 못했습니다" >&2
+      exit 1
+    fi
+  fi
+}
+
+ensure_cfg "$CFG/rc.env" \
+  "RC_DIR=${RC_DIR:-$PWD}\nRC_TMUX=klaw-rc\nRC_ARGS=\n" \
+  "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)" \
+  "RC_DIR=${RC_DIR:-$PWD}" "RC_TMUX=klaw-rc" "RC_ARGS="
+ensure_cfg "$CFG/health.env" \
+  "# SKIP=klaw-foo.service\n# DCARD_DIR=\nCHANNEL=builds\n" \
+  "만듦: $CFG/health.env (Discord 보고는 DCARD_DIR 을 채우면 켜짐)" \
+  "CHANNEL=builds"
+ensure_cfg "$CFG/psi-guard.env" \
+  "# PSI_ARGS=--freeze \"app.slice/<빌드 서비스>.service\" --stop <검색엔진>.service\n# (따옴표 안의 공백도 그대로 대상 이름이 됩니다)\nPSI_ARGS=\n# MENTION=<GitHub 로그인>,<GitHub 로그인>\n" \
+  "만듦: $CFG/psi-guard.env (멈출 빌드·멘션할 사람)" \
+  "PSI_ARGS="
+ensure_cfg "$CFG/queue-board.env" \
+  "# DCARD_DIR= (비우면 health.env 값)\nCHANNEL=build-queue\n# 번호를 이슈 링크로: REPO=<owner>/<repo>\n" \
+  "만듦: $CFG/queue-board.env (빌드 줄 현황판 채널)" \
+  "CHANNEL=build-queue"
+ensure_cfg "$CFG/janitor.env" \
+  "# ROOTS=<빌드 출력 폴더>,<폴더>\nROOTS=\nKEEP_DAYS=7\nKEEP=\n# 1 이면 지움(기본은 보고만)\nDELETE=0\n" \
+  "만듦: $CFG/janitor.env (ROOTS 를 채우면 정리 후보를 알림)" \
+  "ROOTS=" "KEEP_DAYS=7" "KEEP=" "DELETE=0"
 systemctl --user daemon-reload
 # 시작 상한(StartLimitBurst)에 걸려 failed 로 남은 유닛은 reset-failed 없이는 다시 뜨지 않는다(#805).
 systemctl --user reset-failed "klaw-psi-guard.service" "klaw-queue-board.service" 2>/dev/null || true

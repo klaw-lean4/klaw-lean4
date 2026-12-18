@@ -769,10 +769,21 @@ fn cmd_run(o: Opts) {
     }
 
     // 2. run_sem: 법령마다 sem 캐시·분석·레코드, 부모는 법령 순서로 합친다
-    let sd = out.join("shards");
+    // 샤드는 임시 디렉터리에 쓰고 끝까지 성공했을 때만 out/shards 로 원자적으로 바꿔 끼운다 (#915).
+    // 곧바로 out/shards 에 배치마다 쓰면 중간 종료 시 부분 샤드가 완성처럼 남는다.
+    let sd_final = out.join("shards");
+    if let Ok(rd) = std::fs::read_dir(&out) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".shards.tmp.") || name.starts_with(".shards.old.") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let sd = out.join(format!(".shards.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sd);
     std::fs::create_dir_all(&sem_dir).unwrap_or_else(|e| die(&format!("{}: {e}", sem_dir.display())));
     std::fs::create_dir_all(&sd).unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
-    cleanup_shards(&sd).unwrap_or_else(|e| die(&e));
     let rec_out = match &rec_ver {
         Some(ver) if !o.contains_key("knp-collect") => Some(sem::RecOut { dir: &rec_dir, ver, todo: &rec_todo }),
         _ => None,
@@ -859,6 +870,7 @@ fn cmd_run(o: Opts) {
     for (lid, msg) in &ord_err_map {
         errors.entry(lid.clone()).or_insert_with(|| msg.clone());
     }
+    let n_shard_files = files.len();
     for (_, mut f) in files {
         f.flush().unwrap();
     }
@@ -987,6 +999,13 @@ fn cmd_run(o: Opts) {
         write_file(p, pyjson::std_string(&report).as_bytes());
     }
     eprintln!("klaw-sem: {}", pyjson::std_string(&report));
+    // 처리 루프를 끝까지 마쳤으므로 이번 실행의 샤드는 완성 상태다(법령 오류가 있으면 빌드 자체가 실패한다).
+    // 임시 디렉터리를 out/shards 로 원자적으로 바꿔 끼우고, 법령 오류가 없을 때만 완료 표식을 남긴다 (#915).
+    let shard_complete = errors.is_empty();
+    if let Err(e) = publish_shards(&out, &sd_final, &sd, n_laws, n_shard_files, shard_complete) {
+        let _ = std::fs::remove_dir_all(&sd);
+        die(&e);
+    }
     if !errors.is_empty() {
         let sample: Vec<String> = errors
             .iter()
@@ -1001,6 +1020,48 @@ fn cmd_run(o: Opts) {
         );
         std::process::exit(1);
     }
+}
+
+/// 완성된 임시 샤드 디렉터리를 out/shards 로 바꿔 끼운다 (#915).
+/// `complete` 일 때만 완료 표식(`.complete`)을 만든다: klaw-build outputs_ready 가 부분 샤드를
+/// 완성으로 보지 않게 한다.
+fn publish_shards(
+    out: &Path,
+    final_dir: &Path,
+    tmp_dir: &Path,
+    n_laws: u64,
+    n_shard_files: usize,
+    complete: bool,
+) -> Result<(), String> {
+    use std::io::Write;
+    if complete {
+        let marker = tmp_dir.join(".complete");
+        let body = format!(
+            "{{\"laws\": {n_laws}, \"files\": {n_shard_files}}}\n"
+        );
+        let mut f = File::create(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+        f.write_all(body.as_bytes())
+            .and_then(|_| f.sync_data())
+            .map_err(|e| format!("{}: {e}", marker.display()))?;
+        drop(f);
+    }
+    let backup = out.join(format!(".shards.old.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup);
+    let had_old = final_dir.exists();
+    if had_old {
+        std::fs::rename(final_dir, &backup)
+            .map_err(|e| format!("{} → {}: {e}", final_dir.display(), backup.display()))?;
+    }
+    if let Err(e) = std::fs::rename(tmp_dir, final_dir) {
+        if had_old {
+            let _ = std::fs::rename(&backup, final_dir);
+        }
+        return Err(format!("{} → {}: {e}", tmp_dir.display(), final_dir.display()));
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    Ok(())
 }
 
 fn main() {

@@ -166,8 +166,13 @@ async function run({github, context, core}) {
       continue;
     }
     if (issue.pull_request) { core.info(`#${n}: PR 이라 건너뜀`); continue; }
-    if (issue.state === 'closed') { core.info(`#${n}: 이미 닫힘`); continue; }
+    const alreadyClosed = issue.state === 'closed';
+    const remainingLabels = STATUS_LABELS.filter((name) =>
+      (issue.labels || []).some((l) => (l.name || l) === name));
 
+    // 안내 댓글: 실패하면 이번 실행에서 닫지 않는다 (#915). 먼저 닫아 버리면
+    // 재실행이 "이미 닫힘"으로 건너뛰어 댓글이 영원히 달리지 않는다.
+    let commentOk = true;
     try {
       const already = await hasCloseComment(github, owner, repo, n, pr.number);
       if (!already) {
@@ -181,14 +186,34 @@ async function run({github, context, core}) {
         core.info(`#${n}: PR #${pr.number} 안내 댓글이 이미 있어 중복 작성 생략`);
       }
     } catch (e) {
+      commentOk = false;
       core.warning(`#${n}: 댓글 작성 실패 (${e.status || e.message})`);
       failures.push(`#${n} 댓글 작성 실패: ${e.message || e}`);
     }
 
-    for (const name of STATUS_LABELS) {
-      if ((issue.labels || []).some((l) => (l.name || l) === name)) {
-        await github.rest.issues.removeLabel({owner, repo, issue_number: n, name}).catch(() => {});
+    if (alreadyClosed && remainingLabels.length === 0) { core.info(`#${n}: 이미 닫힘`); continue; }
+
+    // 상태 라벨 제거: 실패를 삼키지 않는다 (#915). 닫는 것보다 먼저 성공해야 한다.
+    // 이미 닫힌 이슈라도 남은 상태 라벨은 재실행에서 지운다.
+    let labelsOk = true;
+    for (const name of remainingLabels) {
+      try {
+        await github.rest.issues.removeLabel({owner, repo, issue_number: n, name});
+      } catch (e) {
+        if (e && e.status === 404) continue;
+        labelsOk = false;
+        core.warning(`#${n}: 라벨 '${name}' 제거 실패 (${e.status || e.message})`);
+        failures.push(`#${n} 라벨 '${name}' 제거 실패: ${e.message || e}`);
       }
+    }
+
+    if (alreadyClosed) {
+      core.info(`#${n}: 이미 닫힘${remainingLabels.length > 0 ? (labelsOk ? ' — 남은 상태 라벨 제거함' : ' — 상태 라벨 제거 실패') : ''}`);
+      continue;
+    }
+    if (!commentOk || !labelsOk) {
+      core.info(`#${n}: 미완료 단계가 있어 닫지 않음(재실행이 다시 시도)`);
+      continue;
     }
 
     try {

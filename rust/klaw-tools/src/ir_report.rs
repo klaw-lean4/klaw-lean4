@@ -1051,7 +1051,45 @@ pub fn read_comment(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(inner.trim_matches('\n').to_string()))
 }
 
+/// apply 가 받아들이는 항목인지 검사한다. 형식 오류 항목 하나가 배치 전체를 막고
+/// 앞 항목만 부분 적용되던 문제를 막기 위해 반영 전에 모든 항목을 검사한다 (#915).
+pub fn apply_item_problem(it: &Value) -> Option<String> {
+    let Some(obj) = it.as_object() else {
+        return Some("JSON 객체가 아님".into());
+    };
+    let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match typ {
+        "build" => match obj.get("row") {
+            Some(row) => {
+                let errs = M::check_row(row);
+                if errs.is_empty() {
+                    None
+                } else {
+                    Some(format!("build 항목 row 형식 오류: {}", errs.join("; ")))
+                }
+            }
+            None => Some("build 항목에 row 없음".into()),
+        },
+        "failure" => {
+            let commit = obj.get("commit").and_then(Value::as_str).unwrap_or("");
+            if M::is_sha40(commit) {
+                None
+            } else {
+                Some("failure 항목의 commit 이 40자리 SHA 가 아님".into())
+            }
+        }
+        "" => Some("type 없음".into()),
+        other => Some(format!("알 수 없는 type: {other}")),
+    }
+}
+
 pub fn apply(dir: &Path, items: &[Value]) -> Result<(), String> {
+    // 형식 오류 항목이 하나라도 있으면 아무것도 반영하지 않는다 (#915).
+    for (i, it) in items.iter().enumerate() {
+        if let Some(why) = apply_item_problem(it) {
+            return Err(format!("{}번째 항목: {why}", i + 1));
+        }
+    }
     let data = dir.join("data");
     for it in items {
         let typ = it.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1075,7 +1113,7 @@ pub fn apply(dir: &Path, items: &[Value]) -> Result<(), String> {
                     M::write_atomic(&data.join("build.json"), &txt)?;
                 }
             }
-        } else if typ == "failure" && M::is_sha40(it.get("commit").and_then(Value::as_str).unwrap_or("")) {
+        } else if typ == "failure" {
             let mut old = M::records(&data.join("failures.jsonl")).unwrap_or_default();
             let f = json!({
                 "at": it.get("at").cloned().unwrap_or(Value::Null),
@@ -2295,23 +2333,61 @@ pub fn run(args: &[String]) -> i32 {
         }
         "apply" => {
             if args.len() < 3 {
-                eprintln!("usage: klaw-tools ir-report apply DIR FILE.json...");
+                eprintln!("usage: klaw-tools ir-report apply DIR [--reject-file FILE] FILE.json...");
                 return 2;
             }
             let dir = Path::new(&args[1]);
+            let mut reject_path: Option<&str> = None;
+            let mut files: Vec<&String> = Vec::new();
+            let mut j = 2;
+            while j < args.len() {
+                if args[j] == "--reject-file" {
+                    if j + 1 >= args.len() {
+                        eprintln!("--reject-file 뒤에 경로가 필요합니다");
+                        return 2;
+                    }
+                    reject_path = Some(&args[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                files.push(&args[j]);
+                j += 1;
+            }
             let mut items = Vec::new();
-            for p in &args[2..] {
-                match fs::read_to_string(p).and_then(|s| {
+            let mut rejected: Vec<Value> = Vec::new();
+            for p in files {
+                let parsed = fs::read_to_string(p).and_then(|s| {
                     serde_json::from_str::<Value>(&s)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(v) => items.push(v),
-                    Err(e) => { eprintln!("ir-report: {p}: {e}"); return 1; }
+                });
+                let reason = match &parsed {
+                    Err(e) => Some(format!("JSON 오류: {e}")),
+                    Ok(v) => apply_item_problem(v),
+                };
+                match (parsed, reason) {
+                    (Ok(v), None) => items.push(v),
+                    (_, Some(why)) => {
+                        // 형식 오류 항목은 격리 대상으로 알리고 나머지 정상 항목은 계속 반영한다 (#915).
+                        eprintln!("ir-report: {p}: {why}");
+                        rejected.push(json!({"path": p, "reason": why}));
+                    }
+                    (Err(_), None) => unreachable!(),
                 }
             }
-            if let Err(e) = apply(dir, &items) {
-                eprintln!("ir-report: {e}");
-                return 1;
+            if !items.is_empty() {
+                if let Err(e) = apply(dir, &items) {
+                    eprintln!("ir-report: {e}");
+                    return 1;
+                }
+            }
+            if let Some(rp) = reject_path {
+                let body = serde_json::to_string_pretty(&json!({"rejected": rejected}))
+                    .unwrap_or_default()
+                    + "\n";
+                if let Err(e) = fs::write(rp, body) {
+                    eprintln!("ir-report: 격리 목록 쓰기 실패 ({rp}): {e}");
+                    return 1;
+                }
             }
             0
         }
@@ -2646,4 +2722,79 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// #915: 형식 오류 항목 하나가 앞의 정상 항목을 부분 적용시키고 배치 전체를 막지 않아야 한다.
+    #[test]
+    fn issue_915_apply_validates_all_items_before_writing() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_915_apply_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let good = json!({
+            "type": "build",
+            "row": {
+                "schema": 1,
+                "finished": "2026-12-14T12:00:00+09:00",
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "snapshot": {"date": "2026-12-09", "sha256": null},
+                "corpora": {"law": {"laws": 1}},
+                "build": {}
+            }
+        });
+        let bad = json!({"type": "unknown"});
+        assert!(apply_item_problem(&good).is_none());
+        assert!(apply_item_problem(&bad).unwrap().contains("unknown"));
+        assert!(apply_item_problem(&json!({"row": {}})).unwrap().contains("type"));
+        assert!(apply_item_problem(&json!({"type": "failure", "commit": "short"})).is_some());
+        assert!(apply_item_problem(&json!({"type": "failure", "commit": "0123456789abcdef0123456789abcdef01234567"})).is_none());
+
+        // 뒤에 형식 오류 항목이 있으면 앞의 정상 항목도 반영하지 않는다(부분 적용 방지).
+        let err = apply(&dir, &[good.clone(), bad]).unwrap_err();
+        assert!(err.contains("2번째"), "{err}");
+        assert!(!dir.join("data/metrics.jsonl").exists(), "형식 오류가 있으면 아무것도 쓰면 안 된다");
+
+        // 전부 정상이면 반영된다.
+        apply(&dir, &[good]).unwrap();
+        assert!(dir.join("data/metrics.jsonl").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #915: CLI apply 는 형식 오류 파일을 --reject-file 로 알리고 정상 파일만 반영한다.
+    #[test]
+    fn issue_915_cli_apply_reports_rejected_file_and_applies_valid() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_915_cli_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let good_p = dir.join("good.json");
+        let bad_p = dir.join("bad.json");
+        fs::write(&good_p, json!({
+            "type": "build",
+            "row": {
+                "schema": 1,
+                "finished": "2026-12-14T12:00:00+09:00",
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "snapshot": {"date": "2026-12-09", "sha256": null},
+                "corpora": {"law": {"laws": 1}},
+                "build": {}
+            }
+        }).to_string()).unwrap();
+        fs::write(&bad_p, r#"{"type":"unknown"}"#).unwrap();
+        let rep_p = dir.join("rejected.json");
+        let rc = run(&[
+            "apply".into(),
+            dir.to_string_lossy().into_owned(),
+            "--reject-file".into(),
+            rep_p.to_string_lossy().into_owned(),
+            good_p.to_string_lossy().into_owned(),
+            bad_p.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0, "형식 오류 파일이 있어도 나머지는 반영하고 0 으로 끝나야 한다");
+        assert!(dir.join("data/metrics.jsonl").is_file(), "정상 항목이 반영되지 않았다");
+        let rep: Value = serde_json::from_str(&fs::read_to_string(&rep_p).unwrap()).unwrap();
+        let rej = rep["rejected"].as_array().unwrap();
+        assert_eq!(rej.len(), 1);
+        assert!(rej[0]["path"].as_str().unwrap().ends_with("bad.json"));
+        assert!(rej[0]["reason"].as_str().unwrap().contains("unknown"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
