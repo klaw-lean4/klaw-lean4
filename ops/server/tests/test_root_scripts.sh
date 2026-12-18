@@ -54,6 +54,7 @@ expect_rc "apply-oom dry-run" 0 bash "$OOM" --dry-run
 expect_grep "apply-oom dry-run 계획 출력" '(dry-run) 적용할 내용' "$TMP/out"
 expect_rc "apply-oom 알 수 없는 인자" 2 bash "$OOM" --bogus
 expect_rc "apply-oom dry-run+알 수 없는 인자" 2 bash "$OOM" --dry-run --bogus
+expect_rc "apply-oom 도움말+알 수 없는 인자" 2 bash "$OOM" --help --bogus
 expect_grep "oomctl 부재 처리" 'oomctl 이 없어' "$OOM"
 expect_grep "check.sh 상대 경로 빌드 판정" 'check\.sh' "$OOM"
 
@@ -61,11 +62,30 @@ expect_grep "check.sh 상대 경로 빌드 판정" 'check\.sh' "$OOM"
 expect_rc "harden 도움말" 0 bash "$HARDEN" --help
 expect_rc "harden --mem 값 없음" 2 bash "$HARDEN" --mem
 expect_rc "harden --mem 형식 오류" 2 bash "$HARDEN" --mem abc --dry-run
+expect_rc "harden --mem 선행 0 거부" 2 bash "$HARDEN" --mem 08G --dry-run
+expect_rc "harden --mem 0 거부" 2 bash "$HARDEN" --mem 0 --dry-run
+expect_rc "harden --mem 0G 거부" 2 bash "$HARDEN" --mem 0G --dry-run
 expect_rc "harden 알 수 없는 인자" 2 bash "$HARDEN" --bogus
+expect_rc "harden 도움말+알 수 없는 인자" 2 bash "$HARDEN" --help --bogus
 expect_grep "ProtectControlGroups=no 포함" 'ProtectControlGroups=no' "$HARDEN"
 expect_grep "root 계정 경고" 'runner 계정이 root' "$HARDEN"
 expect_grep "pgrep 부재 시 재시작 안 함" 'pgrep 이 없어 작업 중인지' "$HARDEN"
 expect_grep "꺼진 유닛 재시작 안 함" '떠 있지 않아 다시 띄우지' "$HARDEN"
+
+# write_conf 는 중간 단계가 실패하면 임시 파일을 남기지 않는다(chmod 를 가짜로 실패시킨다)
+printf '#!/bin/sh\nexit 1\n' > "$TMP/bin/chmod"; chmod +x "$TMP/bin/chmod"
+for src in "$OOM" "$HARDEN"; do
+  name=$(basename "$src")
+  mkdir -p "$TMP/wc-$name"
+  sed -n '/^write_conf() {/,/^}/p' "$src" > "$TMP/wc-$name/fn.sh"
+  if PATH="$TMP/bin:$PATH" bash -c '. "$1"; printf "x\n" | write_conf "$2"' _ "$TMP/wc-$name/fn.sh" "$TMP/wc-$name/out.conf"; then
+    echo "FAIL: $name write_conf 실패가 성공으로 끝남"; fail=1
+  elif [ -e "$TMP/wc-$name/out.conf" ] || compgen -G "$TMP/wc-$name/*.tmp.*" >/dev/null; then
+    echo "FAIL: $name write_conf 실패 뒤 파일 잔류"; ls -a "$TMP/wc-$name"; fail=1
+  else
+    echo "ok: $name write_conf 실패 시 임시 파일 정리"
+  fi
+done
 
 if [ "$fail" = 0 ]; then echo "root scripts tests ok"; else echo "root scripts tests FAILED"; fi
 exit "$fail"

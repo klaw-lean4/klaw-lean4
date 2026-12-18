@@ -6,17 +6,19 @@
 #  3. 멈춘 뒤 복구: softdog + systemd RuntimeWatchdogSec=60s, 커널 패닉·소프트 락업 10초 뒤 재부팅
 set -euo pipefail
 DRY=0
+HELP=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=1 ;;
-    -h|--help)
-      echo "사용법: apply_oom_server.sh [--dry-run] [--help]"
-      echo "--dry-run 이면 적용할 내용만 출력하고 아무것도 바꾸지 않는다(root 불필요)."
-      exit 0
-      ;;
+    -h|--help) HELP=1 ;;
     *) echo "apply_oom_server.sh: 알 수 없는 인자: $arg" >&2; exit 2 ;;
   esac
 done
+if [ "$HELP" = 1 ]; then
+  echo "사용법: apply_oom_server.sh [--dry-run] [--help]"
+  echo "--dry-run 이면 적용할 내용만 출력하고 아무것도 바꾸지 않는다(root 불필요)."
+  exit 0
+fi
 if [ "$DRY" = 1 ]; then
   cat <<'PLAN'
 (dry-run) 적용할 내용:
@@ -53,10 +55,11 @@ done
 # drop-in 은 같은 폴더 임시 파일에 다 쓴 뒤 바꿔 부분 파일이 남지 않게 한다.
 write_conf() {
   local dest=$1 tmp
-  tmp=$(mktemp "$dest.tmp.XXXXXX")
-  cat > "$tmp"
-  chmod 644 "$tmp"
-  mv "$tmp" "$dest"
+  tmp=$(mktemp "$dest.tmp.XXXXXX") || return 1
+  if ! cat > "$tmp" || ! chmod 644 "$tmp" || ! mv "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 install -d /etc/systemd/system/user-.slice.d /etc/systemd/system/user@.service.d /etc/systemd/oomd.conf.d \

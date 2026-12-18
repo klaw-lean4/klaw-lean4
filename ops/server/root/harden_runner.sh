@@ -19,6 +19,7 @@ MEM=8G
 DRY=0
 UNINSTALL=0
 RESTART=1
+HELP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --mem)
@@ -28,11 +29,13 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --no-restart) RESTART=0; shift ;;
-    -h|--help) sed -n 2,14p "$0"; exit 0 ;;
+    -h|--help) HELP=1; shift ;;
     *) echo "모르는 인자: $1" >&2; exit 2 ;;
   esac
 done
-if ! [[ "$MEM" =~ ^[0-9]+[KMGT]?$ ]]; then
+if [ "$HELP" = 1 ]; then sed -n 2,14p "$0"; exit 0; fi
+# 선행 0(08G)은 뒤쪽 산술 확장이 8진수로 읽어 오류를 내고, 0 은 상한으로 뜻이 없으므로 거부한다.
+if ! [[ "$MEM" =~ ^[1-9][0-9]*[KMGT]?$ ]]; then
   echo "--mem 형식이 아닙니다: $MEM (예: 8G, 512M)" >&2; exit 2
 fi
 [ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || { echo "root 로 돌려 주세요 (미리 보기는 --dry-run)"; exit 1; }
@@ -40,10 +43,11 @@ fi
 # drop-in 은 같은 폴더 임시 파일에 다 쓴 뒤 바꿔 부분 파일이 남지 않게 한다.
 write_conf() {
   local dest=$1 tmp
-  tmp=$(mktemp "$dest.tmp.XXXXXX")
-  cat > "$tmp"
-  chmod 644 "$tmp"
-  mv "$tmp" "$dest"
+  tmp=$(mktemp "$dest.tmp.XXXXXX") || return 1
+  if ! cat > "$tmp" || ! chmod 644 "$tmp" || ! mv "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 shopt -s nullglob
