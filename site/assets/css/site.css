@@ -8,7 +8,7 @@
   --accent-soft: #e8eefb;
   --a: #7a3cc2;
   --b: #c23c3c;
-  --c: #b06a00;
+  --c: #9a5b00;
   --m: #4b6178;
   --code: #f1f3f6;
   color-scheme: light dark;
@@ -69,7 +69,7 @@ main { padding-bottom: 48px; }
 .en-summary { background: var(--accent-soft); border-radius: 8px; padding: 14px 18px; margin: 2.2rem 0 0; }
 .en-summary h2 { border: 0; margin-top: 0; padding-top: 0; font-size: 1.05rem; }
 
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin: 1.4rem 0; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px; margin: 1.4rem 0; }
 .stat { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
 .stat b { display: block; font-size: 1.5rem; letter-spacing: -.02em; }
 .stat span { color: var(--muted); font-size: .9rem; }
@@ -88,7 +88,7 @@ td { font-variant-numeric: tabular-nums; }
 .metrics td { text-align: right; white-space: nowrap; }
 .metrics tbody th { background: none; font-weight: 500; white-space: normal; }
 
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin: 1.2rem 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 14px; margin: 1.2rem 0; }
 .card { border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 6px; }
 .card h3 { margin: 0; font-size: 1.02rem; }
 .card .where { color: var(--muted); font-size: .88rem; margin: 0; }
@@ -107,3 +107,19 @@ td { font-variant-numeric: tabular-nums; }
 .bottom p { margin: .3rem 0; }
 .mermaid { background: var(--panel); border-radius: 8px; padding: 12px; overflow-x: auto; }
 .mermaid-fallback { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: .85rem; }
+
+/* 고정 머리말 아래로 앵커 대상이 가려지지 않게 */
+main, section[id], h1[id], h2[id], h3[id], [id] { scroll-margin-top: 72px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.top nav a:hover, .top nav a:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+@media (forced-colors: active) {
+  .grade, .steps > li::before, .btn.primary { forced-color-adjust: none; }
+  .grade { border: 1px solid CanvasText; }
+  a { text-decoration: underline; }
+}
+@media print {
+  :root { --bg: #ffffff; --fg: #1d2433; --muted: #444c5c; --line: #c9ced8; --panel: #ffffff; --accent: #2456c9; --accent-soft: #ffffff; --a: #7a3cc2; --b: #c23c3c; --c: #9a5b00; --m: #4b6178; --code: #f1f3f6; color-scheme: light; }
+  body { background: #ffffff; color: #1d2433; }
+  .top, .skip, .cta { display: none; }
+  a { color: #1d2433; }
+}
