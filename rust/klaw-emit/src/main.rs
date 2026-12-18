@@ -234,7 +234,7 @@ fn main() {
                 }
                 None => println!("{}", j),
             }
-            eprintln!("[4 emit] 구조 Lean 모듈 {}개 (법령 {}, 쓴 파일 {}, 그대로 둔 파일 {})", st.mods.len(), st.laws, st.written, st.unchanged);
+            eprintln!("[4 emit] 구조 Lean 모듈 {}개 (법령 {}, 쓴 파일 {}, 그대로 둔 파일 {}, 경고 {}건)", st.mods.len(), st.laws, st.written, st.unchanged, st.warnings.len());
         }
         Err(e) => {
             eprintln!("klaw-emit: {}", e);

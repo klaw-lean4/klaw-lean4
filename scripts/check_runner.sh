@@ -8,7 +8,16 @@ pending_count=0
 record_pipeline_errors() {
   local label=$1 status
   shift
+  # 상태가 없거나 숫자가 아니면 파이프라인 판정 자체가 깨진 것이므로 침묵 통과시키지 않는다 (#776).
+  if [ "$#" -eq 0 ]; then
+    record_failure "$label (파이프라인 상태 없음)"
+    return 0
+  fi
   for status in "$@"; do
+    if ! [[ "$status" =~ ^[0-9]+$ ]]; then
+      record_failure "$label (파이프라인 상태가 숫자가 아님: $status)"
+      return 0
+    fi
     if [ "$status" -ge 2 ]; then
       record_failure "$label (exit $status)"
       return 0
@@ -301,4 +310,19 @@ check_axiom_audit_log() {
   fi
   axiom_audit_line=$line
   return 0
+}
+
+run_ops_checks() {
+  local jobs=${1:-${check_jobs:-2}} base_dir=${2:-.}
+  if [ -d "$base_dir/ops" ]; then
+    cargo test --manifest-path "$base_dir/ops/server/klaw-queue-rs/Cargo.toml" -j "$jobs" || record_failure "Rust 큐(klaw-queue-rs) 단위 시험"
+    cargo test --manifest-path "$base_dir/ops/server/klaw-ops-rs/Cargo.toml" -j "$jobs" || record_failure "Rust 서버 운영(klaw-ops-rs) 단위 시험"
+    cargo test --manifest-path "$base_dir/ops/remote/Cargo.toml" -j "$jobs" || record_failure "Rust 원격 워커(klaw-remote) 단위 시험"
+    bash "$base_dir/ops/server/tests/test_copilot_runner.sh" || record_failure "copilot-runner 셸 회귀 시험"
+  elif [ -e "$base_dir/.git" ]; then
+    record_failure "ops/ 가 저장소 체크아웃에 없음 (운영 도구 시험 불가)"
+    return 1
+  else
+    echo "ops/ 없음: 소스 묶음·이미지 환경으로 보고 운영 도구 시험 4건을 건너뜀"
+  fi
 }

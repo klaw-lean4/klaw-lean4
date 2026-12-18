@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-tmp_root=$(mktemp -d)
+tmp_root=$(mktemp -d) || { echo "mktemp 실패"; exit 1; }
+[ -n "$tmp_root" ] && [ -d "$tmp_root" ] || { echo "mktemp 가 빈 경로를 냄"; exit 1; }
 trap 'rm -rf "$tmp_root"' EXIT
 check_jobs=2
 fail=0
@@ -57,6 +58,22 @@ if record_pipeline_errors "no-match grep pipeline" "${pipeline_status[@]}"; then
   exit 1
 fi
 
+# 상태가 없거나 숫자가 아니면 판정 자체가 깨진 것으로 기록해야 한다 (#776)
+fail=0
+failures=()
+record_pipeline_errors "empty pipeline status" \
+  || { echo "empty pipeline status was hidden"; exit 1; }
+[ "$fail" -eq 1 ] || { echo "empty pipeline status did not set fail"; exit 1; }
+fail=0
+failures=()
+record_pipeline_errors "non-numeric pipeline status" 0 abc 1 \
+  || { echo "non-numeric pipeline status was hidden"; exit 1; }
+[ "$fail" -eq 1 ] || { echo "non-numeric pipeline status did not set fail"; exit 1; }
+printf '%s\n' "${failures[@]}" | grep -q "숫자가 아님" \
+  || { echo "unexpected non-numeric failure: ${failures[*]}"; exit 1; }
+fail=0
+failures=()
+
 {
   queue_check "runner success before failure" bash -c 'printf "first ran\n"'
   queue_check "runner injected failure" bash -c 'printf "injected output\n"; exit 7'
@@ -95,12 +112,25 @@ check_jobs=2
 [ "$fail" -eq 1 ] || { echo "non-numeric check_jobs was not rejected"; exit 1; }
 printf '%s\n' "${failures[@]}" | grep -q "양의 정수" || { echo "unexpected check_jobs failure: ${failures[*]}"; exit 1; }
 
+# 이름이 빈 queue_check 도 실패로 기록해야 한다.
+reset_state
+if queue_check "" bash -c 'true'; then
+  echo "empty-name queue_check unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "empty name was not recorded as failure"; exit 1; }
+
 # 폴백 TMPDIR에 예측 가능 이름 심볼릭 링크를 심어도 절삭되지 않아야 한다.
+# 서브셸은 check_runner.sh 를 다시 source 해 카운터가 0에서 시작하므로, 첫 로그의
+# 예측 가능 이름은 check-$$-1.log 이다. 부모 카운터 값으로 심으면 이름이 어긋나
+# 시험이 공허하게 통과한다 (#776). 가능한 카운터 값 전체에 링크를 심는다.
 sym_dir="$tmp_root/sym_fallback"
 mkdir -p "$sym_dir"
 victim="$tmp_root/victim.txt"
 printf 'keep-me\n' > "$victim"
-ln -s "$victim" "$sym_dir/check-$$-$check_counter.log"
+for n in 0 1 2 3 4 5 6 7 8; do
+  ln -s "$victim" "$sym_dir/check-$$-$n.log"
+done
+[ -e "$sym_dir/check-$$-$check_counter.log" ] || ln -s "$victim" "$sym_dir/check-$$-$check_counter.log"
 (
   unset tmp_root check_jobs
   export TMPDIR="$sym_dir"
@@ -109,6 +139,55 @@ ln -s "$victim" "$sym_dir/check-$$-$check_counter.log"
   wait_checks
 ) > /dev/null 2>&1
 [ "$(cat "$victim")" = "keep-me" ] || { echo "symlink target was truncated"; exit 1; }
+
+# 동시성 상한(check_jobs)이 실제로 지켜지는지 본다 (#776).
+# 각 작업이 flock 으로 현재 동시 실행 수를 세어 최대값을 남긴다.
+conc_dir="$tmp_root/conc"
+mkdir -p "$conc_dir"
+printf '0\n' > "$conc_dir/cur"
+printf '0\n' > "$conc_dir/max"
+conc_task() {
+  local cur max
+  (
+    flock -x 9
+    cur=$(cat "$conc_dir/cur"); cur=$((cur + 1)); printf '%s\n' "$cur" > "$conc_dir/cur"
+    max=$(cat "$conc_dir/max"); [ "$cur" -le "$max" ] || printf '%s\n' "$cur" > "$conc_dir/max"
+  ) 9> "$conc_dir/lock"
+  sleep 0.3
+  (
+    flock -x 9
+    cur=$(cat "$conc_dir/cur"); printf '%s\n' "$((cur - 1))" > "$conc_dir/cur"
+  ) 9> "$conc_dir/lock"
+}
+reset_state
+check_jobs=2
+{
+  queue_check "conc 1" conc_task
+  queue_check "conc 2" conc_task
+  queue_check "conc 3" conc_task
+  queue_check "conc 4" conc_task
+  wait_checks
+} > /dev/null 2>&1
+[ "$fail" -eq 0 ] || { echo "concurrency tasks failed: ${failures[*]}"; exit 1; }
+conc_max=$(cat "$conc_dir/max")
+[ "$conc_max" -le 2 ] || { echo "check_jobs limit exceeded: max concurrency $conc_max"; exit 1; }
+[ "$conc_max" -eq 2 ] || { echo "checks did not run in parallel: max concurrency $conc_max"; exit 1; }
+
+# 상태 파일이 손상되면 성공으로 보지 않고 실패로 기록해야 한다 (#776).
+reset_state
+printf 'garbage\n' > "$tmp_root/bad_status"
+printf 'log\n' > "$tmp_root/bad_status.log"
+true &
+pending_names=("corrupted status")
+pending_pids=("$!")
+pending_logs=("$tmp_root/bad_status.log")
+pending_statuses=("$tmp_root/bad_status")
+pending_count=1
+wait_checks > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "corrupted status file was treated as success"; exit 1; }
+printf '%s\n' "${failures[@]}" | grep -q "corrupted status (exit 125)" \
+  || { echo "unexpected corrupted-status failure: ${failures[*]}"; exit 1; }
+reset_state
 
 # 2. 문장 회귀 출력: 행 수 누락·중복 복제·id 불일치 거부
 sent_dir="$tmp_root/sent"
@@ -289,5 +368,68 @@ done
 rc=0
 PATH="$inst_dir/mock_bin:$PATH" bash "$inst_dir/scripts/install.sh" --deps-only > /dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || { echo "install.sh --deps-only with missing lean-toolchain unexpectedly succeeded"; exit 1; }
+
+# 9. ops/ 제외 분기(체크아웃 누락 실패 vs 아카이브·이미지 건너뜀) 및 최상위 설정(.gitignore·.gitattributes) 검증 (#786)
+ops_missing_git_dir="$tmp_root/ops_missing_git_dir"
+mkdir -p "$ops_missing_git_dir/.git"
+reset_state
+if run_ops_checks 1 "$ops_missing_git_dir" > /dev/null 2>&1; then
+  echo "missing ops/ in .git directory checkout unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops/ in .git directory checkout did not set fail"; exit 1; }
+
+ops_missing_git_file="$tmp_root/ops_missing_git_file"
+mkdir -p "$ops_missing_git_file"
+printf 'gitdir: /tmp/fake-wt\n' > "$ops_missing_git_file/.git"
+reset_state
+if run_ops_checks 1 "$ops_missing_git_file" > /dev/null 2>&1; then
+  echo "missing ops/ in worktree .git file checkout unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops/ in worktree .git file checkout did not set fail"; exit 1; }
+
+ops_archive_dir="$tmp_root/ops_archive_dir"
+mkdir -p "$ops_archive_dir"
+reset_state
+ops_skip_msg=$(run_ops_checks 1 "$ops_archive_dir") || { echo "archive/image skip returned nonzero"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "archive/image skip unexpectedly set fail"; exit 1; }
+printf '%s\n' "$ops_skip_msg" | grep -q "건너뜀" || { echo "missing explicit skip message: $ops_skip_msg"; exit 1; }
+
+if [ -e "$root/.git" ] && command -v git >/dev/null 2>&1; then
+  for ignored_path in \
+    "rust/target/" \
+    "ops/remote/target/" \
+    "ops/server/klaw-ops-rs/target/" \
+    "ops/server/klaw-queue-rs/target/" \
+    "ops/server/klaw-queue-rs/Cargo.lock" \
+    ".env" \
+    ".env.local" \
+    "rust/.env.local"; do
+    git -C "$root" check-ignore -q "$ignored_path" \
+      || { echo "expected $ignored_path to be gitignored"; exit 1; }
+  done
+  for kept_path in ".env.example" "rust/.env.example"; do
+    if git -C "$root" check-ignore -q "$kept_path"; then
+      echo "expected $kept_path NOT to be gitignored"; exit 1
+    fi
+  done
+  git -C "$root" check-attr export-ignore -- ops/ | grep -q 'export-ignore: set$' \
+    || { echo "ops/ must have export-ignore set"; exit 1; }
+  for bundle_path in \
+    "scripts/check.sh" \
+    "rust/Cargo.toml" \
+    "lean/KLawC.lean" \
+    ".claude/skills/README.md" \
+    "THIRD_PARTY_NOTICES.md"; do
+    if git -C "$root" check-attr export-ignore -- "$bundle_path" | grep -q 'export-ignore: set$'; then
+      echo "$bundle_path must not be export-ignored"; exit 1
+    fi
+  done
+  git -C "$root" check-attr eol -- scripts/check.sh | grep -q 'eol: lf$' \
+    || { echo "scripts/check.sh must enforce eol=lf"; exit 1; }
+  git -C "$root" check-attr eol -- assets/logo.svg | grep -q 'eol: lf$' \
+    || { echo "assets/logo.svg must enforce eol=lf"; exit 1; }
+  git -C "$root" check-attr binary -- site/assets/img/og.png | grep -q 'binary: set$' \
+    || { echo "site/assets/img/og.png must be marked binary"; exit 1; }
+fi
 
 echo "check runner mutations ok"

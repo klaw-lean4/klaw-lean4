@@ -699,8 +699,8 @@ fn missing_article_or_para_deleted_is_rejected_but_item_mok_may_omit() {
 #[test]
 fn duplicate_fingerprint_distinguishes_nul_shift_and_structure_shift() {
     // effective/sha256 경계를 \0 으로 민 쌍 (구분자만 쓰면 같은 수열)
-    let a = r#"{"id":"000001","name":"갑법","kind":"법률","sha256":"1111222233334444","effective":"20260101\u0000x","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
-    let b = r#"{"id":"000001","name":"갑법","kind":"법률","sha256":"x\u00001111222233334444","effective":"20260101","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
+    let a = r#"{"id":"000001","name":"갑법\u0000x","kind":"법률","sha256":"1111222233334444","effective":"20260101","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
+    let b = r#"{"id":"000001","name":"갑법","kind":"법률","sha256":"1111222233334444","effective":"\u0000x20260101","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
     let tmp = TmpDir::new("fp-nul");
     let out = run_emit(tmp.path(), &format!("{a}\n{b}\n"), "", "");
     let err = stderr(&out);

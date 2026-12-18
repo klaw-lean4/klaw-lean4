@@ -8,27 +8,68 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 gate="$root/scripts/lake_gate.sh"
+# 인자는 정확히 둘이다 (#776: 여분 인자를 침묵 무시하면 잘못 준 경로로 시험이 도는 줄 모른다)
+if [ "$#" -ne 2 ]; then
+  echo "사용법: tests/test_check_gate.sh <빌드된 커널 디렉터리(lean)> <빌드된 생성 프로젝트(…/lean)>" >&2
+  exit 2
+fi
 kernel=$1; gen=$2
-tmp=$(mktemp -d)
+for d in "$kernel" "$gen"; do
+  [ -d "$d" ] || { echo "FAIL 입력 디렉터리가 없음: $d" >&2; exit 1; }
+done
+tmp=$(mktemp -d) || { echo "FAIL mktemp 실패" >&2; exit 1; }
+[ -n "$tmp" ] && [ -d "$tmp" ] || { echo "FAIL mktemp 가 빈 경로를 냄" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT
 fail=0
+
+# 사본의 소스 파일(.lake 제외) 내용 해시. 변이가 실제로 적용됐는지 대조하는 데 쓴다 (#776).
+# sed 패턴이 어긋나 아무것도 바꾸지 않으면 해시가 같아, 게이트가 다른 이유로 실패해도
+# 변이 사례가 통과로 기록되는 일을 막는다.
+tree_hash() {
+  (cd "$1" && find . -path ./.lake -prune -o -type f -print0 | LC_ALL=C sort -z \
+    | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1)
+}
 
 # $1=이름 $2=원본 디렉터리 $3=기대(pass|fail) $4..=게이트 추가 인자, 변이는 stdin 의 셸 코드로(사본 디렉터리에서 실행)
 run() {
   local name=$1 src=$2 want=$3; shift 3
-  local d="$tmp/$name"
-  cp -a "$src" "$d"
-  (cd "$d" && bash -s)
+  local d="$tmp/$name" mut before after got
+  mut=$(cat)
+  if ! cp -a "$src" "$d"; then
+    echo "FAIL $name: 사본 복사 실패 ($src)"; fail=1; rm -rf "$d"; return
+  fi
+  before=$(tree_hash "$d")
+  if ! (cd "$d" && bash -s <<< "$mut"); then
+    echo "FAIL $name: 변이 스크립트 실행 실패"; fail=1; rm -rf "$d"; return
+  fi
+  after=$(tree_hash "$d")
+  # ':' 같은 무변이 대조군만 해시가 같아야 하고, 그 밖의 변이는 실제로 파일을 바꿔야 한다.
+  if [ "$(printf '%s' "$mut" | tr -d '[:space:]')" = ":" ]; then
+    if [ "$before" != "$after" ]; then
+      echo "FAIL $name: 무변이 대조군인데 사본이 바뀜"; fail=1; rm -rf "$d"; return
+    fi
+  elif [ "$before" = "$after" ]; then
+    echo "FAIL $name: 변이가 적용되지 않음 (패턴 어긋남?)"; fail=1; rm -rf "$d"; return
+  fi
   if bash "$gate" "$d" "$d.log" "$@" > "$d.out" 2>&1; then got=pass; else got=fail; fi
-  if [ "$got" = "$want" ]; then
-    echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
-  else
+  if [ "$got" != "$want" ]; then
     echo "FAIL $name: 기대 $want, 실제 $got"; cat "$d.out"; fail=1
+  elif [ "$want" = fail ] && ! grep -q '^FAIL(' "$d.out"; then
+    # 게이트가 사유(FAIL(...)) 없이 죽은 경우를 변이 검출로 세지 않는다.
+    echo "FAIL $name: 게이트가 FAIL 사유 없이 실패함"; cat "$d.out"; fail=1
+  else
+    echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
   fi
   rm -rf "$d"
 }
 
 leaf=KLawC/Theories/GraphCheck.lean
-shard=$(cd "$gen" && ls KLawC/Shards/*.lean | head -1)
+[ -f "$kernel/$leaf" ] || { echo "FAIL 커널에 $leaf 가 없음" >&2; exit 1; }
+shard=$(cd "$gen" && ls KLawC/Shards/*.lean 2>/dev/null | head -1)
+if [ -z "$shard" ] || [ ! -f "$gen/$shard" ]; then
+  echo "FAIL 생성 프로젝트에 KLawC/Shards/*.lean 샤드가 없음: $gen" >&2
+  exit 1
+fi
 
 # 커널
 run kernel_clean "$kernel" pass <<< ':'
@@ -39,7 +80,9 @@ run kernel_underscore_sorry "$kernel" fail <<< "printf '\ntheorem _gate_mut_sorr
 # 공리 감사 없이 sorry 만 남았을 때도 lake_gate.sh 의 백틱/따옴표 sorry 로그 패턴이 단독으로 차단하는지 검증
 (
   d="$tmp/sorry_log_only"
-  cp -a "$kernel" "$d"
+  cp -a "$kernel" "$d" || { echo "FAIL sorry_log_only: 사본 복사 실패"; exit 1; }
+  grep -q '^#audit_axioms' "$d/KLawC/Audit.lean" \
+    || { echo "FAIL sorry_log_only: Audit.lean 에 #audit_axioms 줄이 없어 변이가 적용되지 않음"; exit 1; }
   sed -i '/^#audit_axioms/s/^/-- /' "$d/KLawC/Audit.lean"
   printf '\ntheorem _gate_only_sorry : False := sorry\n#eval IO.println "axiom audit ok: 1 declarations"\n' >> "$d/KLawC/Audit.lean"
   if bash "$gate" "$d" "$d.log" > "$d.out" 2>&1; then
@@ -123,8 +166,21 @@ argerr argerr_extra_positional "위치 인자가 너무 많음" "" extra
 # 예전에는 `leanchecker --fresh KLawC` 만 돌려, 미임포트 모듈의 skipKernelTC 를 놓쳤다.
 fresh_case() {
   local name=$1 want=$2 d="$tmp/$1"; shift 2
-  cp -a "$kernel" "$d"
-  (cd "$d" && bash -s)
+  local mut before after
+  mut=$(cat)
+  if ! cp -a "$kernel" "$d"; then
+    echo "FAIL $name: 사본 복사 실패"; fail=1; rm -rf "$d"; return
+  fi
+  before=$(tree_hash "$d")
+  if ! (cd "$d" && bash -s <<< "$mut"); then
+    echo "FAIL $name: 변이 스크립트 실행 실패"; fail=1; rm -rf "$d"; return
+  fi
+  after=$(tree_hash "$d")
+  if [ "$(printf '%s' "$mut" | tr -d '[:space:]')" = ":" ]; then
+    [ "$before" = "$after" ] || { echo "FAIL $name: 무변이 대조군인데 사본이 바뀜"; fail=1; rm -rf "$d"; return; }
+  elif [ "$before" = "$after" ]; then
+    echo "FAIL $name: 변이가 적용되지 않음 (패턴 어긋남?)"; fail=1; rm -rf "$d"; return
+  fi
   # 루트가 import 하지 않는 모듈은 `lake build` 가 짓지 않는다. 올레인이 있는 "빌됐지만 미임포트" 상태를
   # 만들어 둔여야 게이트가 그 모듈을 커널에 넣는지(올레인이 없어서가 아니라)를 시험할 수 있다.
   if [ -f "$d/KLawC/GateMutFresh.lean" ]; then
@@ -133,10 +189,12 @@ fresh_case() {
     fi
   fi
   if LAKE_GATE_FRESH=1 bash "$gate" "$d" "$d.log" "" --replay KLawC > "$d.out" 2>&1; then got=pass; else got=fail; fi
-  if [ "$got" = "$want" ]; then
-    echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
-  else
+  if [ "$got" != "$want" ]; then
     echo "FAIL $name: 기대 $want, 실제 $got"; cat "$d.out"; fail=1
+  elif [ "$want" = fail ] && ! grep -q '^FAIL(' "$d.out"; then
+    echo "FAIL $name: 게이트가 FAIL 사유 없이 실패함"; cat "$d.out"; fail=1
+  else
+    echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
   fi
   rm -rf "$d"
 }

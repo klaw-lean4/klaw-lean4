@@ -16,7 +16,7 @@
 | `humanizer` | 영어 글의 AI 글투를 걷어낼 때 | [blader/humanizer](https://github.com/blader/humanizer) `SKILL.md` v4.0.0 | `a32f24407364c74c812b43c15926d638bee1e072` | MIT (`humanizer/LICENSE`) |
 | `humanizer-ko` | 한국어 글의 AI 글투(번역투, 쉼표 과다 등)를 걷어낼 때 | [DaleSeo/korean-skills](https://github.com/DaleSeo/korean-skills) `skills/humanizer/` v1.6.0 | `ae12ba27982ebeff03b46dc738365aaa34260d9a` | MIT (`humanizer-ko/LICENSE`) |
 
-밖에서 가져온 스킬에서 바꾼 것: `humanizer-ko`는 영어판과 이름이 겹치지 않게 머리말 `name`만 `humanizer-ko`로 바꿨습니다. `humanizer-ko/references/structure-patterns.md`가 가리키는 `style-guide` 스킬은 가져오지 않아 그 링크는 열리지 않습니다.
+밖에서 가져온 스킬에서 바꾼 것: `humanizer`는 원문·대화에 없는 사실·수치·인용·기전·동기·반응을 더하지 못하게 고치고(Voice 및 §3·§4·§6·§12·§13·§14·§15·§17·§23·§25 규칙·예시·메타 지시 분리 정정), 패턴별 작동 기준(§8·## E·§26 포함)·인용 예외 우선순위(`When not to act` 정렬)·File/Embedded mode 기본값을 명시했습니다(#812). `humanizer-ko`는 영어판과 이름이 겹치지 않게 머리말 `name`을 `humanizer-ko`로 바꾸고, 카테고리 단위 AUC 표기 정정·패턴 6 경험적 등급 조정·중복 계수 금지 규칙 명시·패턴 14 심각도(S2)와 원문 수치·주장 강도 보존(패턴 14·38) 정정·패턴 16(`~를 통해`를 패턴 26으로 분리)·패턴 24 깨진 `style-guide` 링크 제거·패턴 27·34 명사화 상호참조(패턴 11) 정정·예시(`after-1`~`after-3`) 격식체 통일 및 검출 요약·건수 정정을 반영했습니다(#810).
 
 ## 이 저장소 문서에 쓸 때 적용하지 않는 것
 

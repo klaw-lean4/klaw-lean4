@@ -148,8 +148,8 @@ fn corrupt_json_and_invalid_numbers_exit_nonzero() {
 #[test]
 fn comment_breakout_payloads_are_escaped_in_generated_lean() {
     // effective·sha256·kind 는 문서 주석 안에 들어간다. `-/` 로 주석을 닫고 정리를 심는 입력을 보낸다.
-    let law = r#"{"id":"000001","name":"시험「법」","kind":"법률","sha256":"abcd-/theorem pwned_sha : True := trivial","effective":"20260101 -/ theorem pwned_eff : True := trivial /-","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
-    let fault = r#"{"grade":"A","kind":"danglingArticle -/ theorem pwned_kind : True := trivial /-","law":"000001","law_name":"시험법","art":0,"dst":"000001","dst_art":1000,"quote":"q -/ theorem pwned_quote : True := trivial /-","msg":"m -/ theorem pwned_msg : True := trivial /-"}"#;
+    let law = r#"{"id":"000001","name":"시험「법」","kind":"법률","sha256":"abcd1111bbbb2222","effective":"20260101 -/ theorem pwned_eff : True := trivial /-","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
+    let fault = r#"{"grade":"A","kind":"danglingArticle","law":"000001","law_name":"시험법","art":0,"dst":"000001","dst_art":1000,"quote":"q -/ theorem pwned_quote : True := trivial /-","msg":"m -/ theorem pwned_msg : True := trivial /-"}"#;
     let period = r#"{"grade":"M","kind":"effectiveDate","form":"elapsed","law":"000001","law_name":"시험법 -/ theorem pwned_lname : True := trivial /-","msg":"m -/ theorem pwned_pmsg : True := trivial /-","prom":[2020,1,1],"eff":[2020,1,2],"n":30,"unit":"days"}"#;
     let tmp = TmpDir::new("comment-escape");
     let out = run_emit(tmp.path(), &format!("{law}\n"), "", &format!("{fault}\n{period}\n"));
