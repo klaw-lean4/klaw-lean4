@@ -575,7 +575,9 @@ fn resolve_existing_prefix(path: &Path) -> std::path::PathBuf {
         }
     }
     cur
-}impl AddLock {
+}
+
+impl AddLock {
     fn acquire(cache: &Path) -> io::Result<Self> {
         let lock_p = append_suffix(cache, ".lock");
         let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_p)?;
