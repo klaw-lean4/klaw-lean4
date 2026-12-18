@@ -389,12 +389,58 @@ impl Publisher {
         }
 
         let ws = self.work.to_string_lossy().to_string();
+        let reject_path = self.state.join("apply-rejected.json");
+        let reject_s = reject_path.to_string_lossy().to_string();
         if !tmp_args.is_empty() {
-            let mut apply_args: Vec<&str> = vec!["apply", &ws];
+            let _ = fs::remove_file(&reject_path);
+            let mut apply_args: Vec<&str> = vec!["apply", &ws, "--reject-file", &reject_s];
             for a in &tmp_args {
                 apply_args.push(a);
             }
             self.tool(&apply_args, "빌드 기록 넣기")?;
+            // 형식 오류로 격리된 항목을 받아 원본 inbox 파일을 .bad 로 옮긴다 (#915).
+            let rejected: BTreeMap<String, String> = fs::read_to_string(&reject_path)
+                .ok()
+                .and_then(|s| parse_json(&s))
+                .and_then(|v| {
+                    v.get("rejected").and_then(JVal::as_arr).map(|a| {
+                        a.iter()
+                            .filter_map(|x| {
+                                let p = x.get("path").and_then(JVal::as_str)?;
+                                let name = Path::new(p).file_name()?.to_string_lossy().into_owned();
+                                let why = x.get("reason").and_then(JVal::as_str).unwrap_or("형식 오류").to_string();
+                                Some((name, why))
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            if !rejected.is_empty() {
+                let mut keep_valid = Vec::new();
+                let mut keep_completed = Vec::new();
+                for (f, name) in valid_files.iter().zip(completed.iter()) {
+                    let key = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if let Some(why) = rejected.get(&key) {
+                        let bad = unique_bad_path(f);
+                        if let Err(e) = fs::rename(f, &bad) {
+                            self.errors.push(format!(
+                                "형식 오류 기록을 옮기지 못함: {}: {e}",
+                                f.display()
+                            ));
+                        }
+                        self.errors.push(format!(
+                            "빌드 기록 형식 오류: {} → {} ({why})",
+                            f.display(),
+                            bad.display()
+                        ));
+                    } else {
+                        keep_valid.push(f.clone());
+                        keep_completed.push(name.clone());
+                    }
+                }
+                valid_files = keep_valid;
+                completed = keep_completed;
+            }
         }
         let (y, mo, d, _, _, _) = kst_date_hms(now_unix_secs());
         let date_str = format!("{y:04}-{mo:02}-{d:02}");

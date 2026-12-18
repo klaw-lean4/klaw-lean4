@@ -253,7 +253,7 @@ fi
     // 기존 유효 github.json 보존, render에 캐시 전달, errors 기록 및 exit 1.
     let cached_gh = r#"{"at":"2026-12-16T00:00:00+09:00","open_issues":7}"#;
     fs::write(state_dir.join("github.json"), cached_gh).unwrap();
-    fs::write(inbox_dir.join("build1.json"), r#"{"date":"2026-12-16","ok":true}"#).unwrap();
+    fs::write(inbox_dir.join("build1.json"), r#"{"type":"build","row":{},"date":"2026-12-16","ok":true}"#).unwrap();
 
     let run_b = Command::new(bin)
         .env("KLAW_IR_CONF", &conf)

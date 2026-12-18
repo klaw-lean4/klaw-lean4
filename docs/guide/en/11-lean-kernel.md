@@ -48,7 +48,7 @@ keywords:
 ## `Core/` — Vocabulary and Decision Procedures
 
 - **`Core/Level.lean`**: `Level` (`constitution` 0 … `localRule` 6), `Level.above`, `above_irrefl`, `above_trans`.
-- **`Core/Refs.lean`**: `Art`, `ATree`, `Law`, `Ref`, `Art.matches` (supporting `mok`, paragraph-less items, deleted paragraphs, source survival), `Ref.spec`, `Ref.ok`, `Ref.ok_sound`, and monomorphic constructors (`mkP2`, `cA`, `appA`, etc.) to skip typeclass overhead in large generated files.
+- **`Core/Refs.lean`**: `Art`, `ATree`, `Law`, `Ref`, `Art.matches` (supporting `mok`, paragraph-less items, deleted paragraphs, source survival), `Ref.spec`, `Ref.ok`, `Ref.ok_sound`, sorted-merge single-pass citation verification (`mergeTree`, `checkRefsSorted_sound`, `RefGroup`, `checkRefChunk_sound`), and monomorphic constructors (`mkP2`, `cA`, `appA`, etc.) to skip typeclass overhead in large generated files.
 - **`Core/Deontic.lean`**: `Mod`, `opposed`, `Norm`, `Val`, `Norm.applies`, `clash`, `ofList`, `subsets`. General theorems: `clash_all`, `clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`, `applies_congr`, and `consistent_of_check` (finite `2^|A|` enumeration).
 - **`Core/Arith.lean`**: `Iv` (intervals with `loOpen`/`hiOpen`), `Iv.mem`, `Iv.memQ`, `Iv.meet`, `Iv.isEmptyNat`/`Iv.isEmptyQ` (the open adjacent interval `(0, 1)` is empty over naturals, not rationals), `disjoint_sound`, `disjointQ_sound`; plus `KLawC.Typing.Clause` and `wellTyped`.
 - **`Core/Farkas.lean`**: `Lin`, `comb`, `check` (requiring multiplier length to match constraint count), `check_sound`, and `example_deadline_clash`.
@@ -70,6 +70,7 @@ keywords:
 - **`Theories/Consistency.lean`**: `conflicting_pair_exists`, `conflict_not_explosive` (proves conflicts do not introduce `False`).
 - **`Theories/GraphCheck.lean`**: fuel-bounded structural recursion `step`, `reachFrom`, `reachOf`, `reachPairs`, `isolated`, `sameSet`, `edge_sub_reach` (cross-checked against `analysis.datalog` in `check.sh` 7c).
 - **`Theories/Cover.lean`**: `Unit` (`parsed | opaque`), `Interp`, `Verdict` (`clashAll | clashSome | free | undetermined`), `classifyNorms`, `classify`, `Means`, `classify_sound`, `sat_iff_consistent`, `free_sound`, `some_sound`, `all_sound`.
+- **`Theories/ResolutionCert.lean`**: structural-recursion linear Resolution checker `checkRes` and soundness theorems `checkRes_sound`, `consistent_of_res`, and `consistent_of_res_extra` lifting the consistency certificate atom cap to 64+.
 
 ## `AuditCmd.lean`, `Audit.lean`, and `Examples/Yaksa.lean`
 

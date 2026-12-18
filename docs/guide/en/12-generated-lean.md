@@ -33,14 +33,14 @@ Running `python3 ksem/klawc.py all --raw … --out <out>` produces a complete Le
 - **`Refs/R000.lean`–`R127.lean` (plus `R{b:03}_{part:02}.lean` above 2 MiB)**: up to 128 MD5-hash buckets (`REF_BUCKETS = 128`, `MAX_REF_BUCKET_BYTES = 2 MiB`) proving `(mkRefs …).all Ref.ok = true` for valid citations and exact negations for each Grade A fault, importing only the exact `KLawC.Laws.<module>` submodules referenced by that file.
 - **`Checks/`**: semantic check modules chunked by 400 items, identified by single-letter prefixes:
   - `C`: conflict candidates (`c{k}_all` / `c{k}_witness` + `c{k}_cover`)
-  - `K`: consistency certificates (`clash_false_of_*` or `consistent_of_check`)
+  - `K`: consistency certificates (`clash_false_of_*`, `ResolutionCert.consistent_of_res`, or `consistent_of_check`)
   - `F`: `fit_resolves` (fitness / delegation scope)
   - `R`: `Restrict.coexist` (act restrictors)
   - `I`: `Restrict.inW` (numeric window witness)
   - `S`: `Specialis.subsumes` + `resolves` (implicit *lex specialis*)
   - `V`: `Specialis.resolves` (textual marker override)
   - `Q`: `disjointQ_sound` (numeric mismatch)
-  - `T`: `Typing.wellTyped` (statutory reservation candidate)
+  - `T`: `Typing.wellTyped` / `LocalReserve.*` (statutory reservation candidates hash-partitioned into 64 buckets `T00..T63`)
   - `P`: `Fine.over` (fine ceiling exceeded)
   - `W`: `Fine.all_within` (400-item compliant fine batch)
   - `Z`: `Farkas.check_sound` (deadline contradiction)

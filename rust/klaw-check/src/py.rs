@@ -3,6 +3,7 @@
 //! 공백·숫자 판정(`str.isspace`, `\d` = isdecimal, `int()`)은 klaw-xml 의 `py` 모듈(파이썬이 만든 표)을 쓴다.
 
 use crate::nonprint::NONPRINT;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -12,7 +13,7 @@ pub use klaw_xml::py::{decimal_class, decimal_value, is_decimal, is_space, norm,
 
 /// 파이썬 int. 조문·항·호 번호는 원문 자릿수만큼 커질 수 있으므로 i64 를 넘으면 10진 문자열로 든다.
 /// 늘 정규형(i64 에 들면 S, 앞자리 0 없음)이라 같음·해시가 파이썬 int 의 같음과 같다.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Code {
     S(i64),
     B(Box<str>),

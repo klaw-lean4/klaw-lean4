@@ -296,6 +296,55 @@ fn issue_747_unclassified_res_pair_errors_and_preserves_mutations() {
 }
 
 #[test]
+fn issue_954_sat_cert_fails_and_skip_reasons_are_reported() {
+    let run_certs = |tag: &str, certs: &str| {
+        let tmp = TmpDir::new(tag);
+        let input = tmp.path().join("in");
+        fs::create_dir_all(&input).unwrap();
+        for name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(input.join(format!("{name}.jsonl")), "").unwrap();
+        }
+        fs::write(input.join("certs.jsonl"), certs).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+            .arg("checks")
+            .arg("--in")
+            .arg(&input)
+            .arg("--out")
+            .arg(tmp.path().join("out"))
+            .arg("--jobs")
+            .arg("1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stdout, stderr)
+    };
+    let contra = "[{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"x\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"x\",true]],\"excs\":[]}]\n";
+    let sat = "[{\"law_name\":\"시험법A\",\"art\":3000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":4000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
+    let a_conds: Vec<String> = (0..33).map(|k| format!("[\"c{k}\",false]")).collect();
+    let b_conds: Vec<String> = (33..65).map(|k| format!("[\"c{k}\",false]")).collect();
+    let over_cap = format!(
+        "[{{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[{}],\"excs\":[]}},{{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[{}],\"excs\":[]}}]\n",
+        a_conds.join(","),
+        b_conds.join(",")
+    );
+
+    // 상한 초과로 건너뛴 쌍과 contra 로 검증된 쌍은 성공하고, 사유별 카운터가 stdout 에 드러난다.
+    let (code, stdout, stderr) = run_certs("certs-reasons", &format!("{over_cap}{contra}"));
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(stdout.contains("\"certs_ok\": 1"), "{stdout}");
+    assert!(stdout.contains("\"certs_skipped\": 1"), "{stdout}");
+    assert!(stdout.contains("\"certs_over_cap\": 1"), "{stdout}");
+    assert!(stdout.contains("\"certs_convert_failed\": 0"), "{stdout}");
+    assert!(stdout.contains("\"certs_sat\": 0"), "{stdout}");
+
+    // 배타가 아닌 SAT 쌍은 줄 번호와 함께 실패한다.
+    let (code, _stdout, stderr) = run_certs("certs-sat", &format!("{contra}{sat}"));
+    assert_eq!(code, Some(1), "stderr={stderr}");
+    assert!(stderr.contains("SAT") && stderr.contains("행 1"), "{stderr}");
+}
+
+#[test]
 fn issue_747_shards_and_cli_reject_injection_duplicates_and_huge_jobs() {
     let tmp = TmpDir::new("shards-cli");
     let mods = tmp.path().join("mods.json");

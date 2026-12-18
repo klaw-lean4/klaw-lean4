@@ -24,7 +24,7 @@ fn grade_order(g: &str) -> u8 {
 pub type Loc = (u32, u64, u32);
 
 struct G {
-    sk: u32, // (scope, kind) 이름표 번호
+    sk: u32,       // (scope, kind) 이름표 번호
     x_first: bool, // 첫 후보에서 x 가 a 쪽인가
     first_loc: Loc,
     members: u64,
@@ -54,7 +54,10 @@ pub struct Grouper {
 }
 
 fn int(v: &Value) -> i128 {
-    v.as_number().map(|n| n.to_string()).and_then(|s| s.parse().ok()).expect("정수")
+    v.as_number()
+        .map(|n| n.to_string())
+        .and_then(|s| s.parse().ok())
+        .expect("정수")
 }
 
 pub fn parse_side(line: &[u8]) -> Vec<Value> {
@@ -73,7 +76,11 @@ impl Grouper {
         match self.law_names.entry(id.to_string()) {
             Entry::Occupied(e) => {
                 if e.get() != name {
-                    panic!("같은 법령 ID {id:?} 에 서로 다른 이름이 나온다: {:?} 대 {:?}", e.get(), name);
+                    panic!(
+                        "같은 법령 ID {id:?} 에 서로 다른 이름이 나온다: {:?} 대 {:?}",
+                        e.get(),
+                        name
+                    );
                 }
             }
             Entry::Vacant(e) => {
@@ -104,9 +111,24 @@ impl Grouper {
             None => self.counts.push((ck, 1)),
         }
         let o = (la, aa).cmp(&(lb, ab)) as i8;
-        let ((xl, xa), (yl, ya)) = if o <= 0 { ((la, aa), (lb, ab)) } else { ((lb, ab), (la, aa)) };
-        let (x_name, y_name) = if o <= 0 { (name_a, name_b) } else { (name_b, name_a) };
-        let key = (xl.to_string(), xa, yl.to_string(), ya, kind.to_string(), scope.to_string());
+        let ((xl, xa), (yl, ya)) = if o <= 0 {
+            ((la, aa), (lb, ab))
+        } else {
+            ((lb, ab), (la, aa))
+        };
+        let (x_name, y_name) = if o <= 0 {
+            (name_a, name_b)
+        } else {
+            (name_b, name_a)
+        };
+        let key = (
+            xl.to_string(),
+            xa,
+            yl.to_string(),
+            ya,
+            kind.to_string(),
+            scope.to_string(),
+        );
         let gi = match self.index.get(&key) {
             Some(&g) => g as usize,
             None => {
@@ -141,11 +163,20 @@ impl Grouper {
                 self.groups.len() - 1
             }
         };
-        let pp = if o < 0 { (pa, pb) } else if o > 0 { (pb, pa) } else { (pa.min(pb), pa.max(pb)) };
+        let pp = if o < 0 {
+            (pa, pb)
+        } else if o > 0 {
+            (pb, pa)
+        } else {
+            (pa.min(pb), pa.max(pb))
+        };
         let g = &mut self.groups[gi];
         // 같은 법령 ID 의 이름이 후보마다 다르면 첫 후보 이름으로 침묵하지 않고 드러낸다 (#758)
         if g.members > 0 && (g.x_name != x_name || g.y_name != y_name) {
-            panic!("같은 법령 ID 의 이름이 후보마다 다르다: {:?}/{:?} 대 {:?}/{:?}", g.x_name, g.y_name, x_name, y_name);
+            panic!(
+                "같은 법령 ID 의 이름이 후보마다 다르다: {:?}/{:?} 대 {:?}/{:?}",
+                g.x_name, g.y_name, x_name, y_name
+            );
         }
         let go = grade_order(grade);
         let rank = (go, rd, rt);
@@ -187,17 +218,29 @@ impl Grouper {
                     .s("art", &label_art(int(&first[o + 1])))
                     .end()
             };
-            let (x, y) = if g.x_first { (side_obj(0), side_obj(4)) } else { (side_obj(4), side_obj(0)) };
+            let (x, y) = if g.x_first {
+                (side_obj(0), side_obj(4))
+            } else {
+                (side_obj(4), side_obj(0))
+            };
             let rep_side = parse_side(&read(g.rep_loc));
             let mut grade_list = g.grades.clone();
             grade_list.sort_by_key(|e| e.0);
             let grades = format!(
                 "{{{}}}",
-                grade_list.iter().map(|(k, v)| format!("{}: {}", js(GRADES[*k as usize]), v)).collect::<Vec<_>>().join(", ")
+                grade_list
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", js(GRADES[*k as usize]), v))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
             let paras = arr(g.paras.iter().map(|(a, b)| format!("[{a}, {b}]")));
             // rep.a 는 x 쪽, rep.b 는 y 쪽 요약이다. 대표 후보 순서가 뒤집혔으면 맞바꾼다 (#758)
-            let (rep_a, rep_b) = if g.rep_flip { (&rep_side[14], &rep_side[13]) } else { (&rep_side[13], &rep_side[14]) };
+            let (rep_a, rep_b) = if g.rep_flip {
+                (&rep_side[14], &rep_side[13])
+            } else {
+                (&rep_side[13], &rep_side[14])
+            };
             let rep = Obj::new()
                 .raw("a", &dumps(rep_a))
                 .raw("b", &dumps(rep_b))
@@ -221,7 +264,10 @@ impl Grouper {
                 .end();
             writeln!(w, "{line}").unwrap();
         }
-        (self.groups.len(), self.group_of.iter().map(|&g| num[g as usize]).collect())
+        (
+            self.groups.len(),
+            self.group_of.iter().map(|&g| num[g as usize]).collect(),
+        )
     }
 
     pub fn counts_json(&self) -> String {
@@ -231,7 +277,11 @@ impl Grouper {
             "{{{}}}",
             self.counts
                 .iter()
-                .map(|((g, k, s), v)| format!("{}: {}", js(&format!("{g}/{}/{}", esc(k), esc(s))), v))
+                .map(|((g, k, s), v)| format!(
+                    "{}: {}",
+                    js(&format!("{g}/{}/{}", esc(k), esc(s))),
+                    v
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -245,8 +295,21 @@ mod tests {
     #[test]
     fn side_record_must_have_exactly_fifteen_fields() {
         let ok = serde_json::to_vec(&serde_json::json!([
-            "L1", 1000, "가법", 1, "L2", 2000, "나법", 1, "의무-금지", "같은 위계", "C",
-            false, false, {}, {}
+            "L1",
+            1000,
+            "가법",
+            1,
+            "L2",
+            2000,
+            "나법",
+            1,
+            "의무-금지",
+            "같은 위계",
+            "C",
+            false,
+            false,
+            {},
+            {}
         ]))
         .unwrap();
         assert_eq!(parse_side(&ok).len(), 15);

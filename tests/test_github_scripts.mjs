@@ -359,6 +359,142 @@ test('discussions_bridge.run: issues 방향 인용 표지 무시 + 선행 댓글
   assert.match(addedDiscComments[0], /^<!-- bridge source:issue_comment:901 -->/);
 });
 
+test('close_fixed_issues.run: 라벨 제거 실패로 닫지 않고 재실행이 마저 닫는다 (#915)', async () => {
+  let issue = {
+    number: 20,
+    state: 'open',
+    labels: [{ name: 'status: todo' }, { name: 'bug' }],
+  };
+  const comments = [];
+  const closed = [];
+  let failLabel = true;
+  const github = {
+    paginate,
+    rest: {
+      issues: {
+        get: async ({ issue_number }) => ({ data: { ...issue, number: issue_number } }),
+        listComments: ({ issue_number, page, per_page }) => pagedEndpoint(comments)({ page, per_page }),
+        createComment: async ({ body }) => { comments.push({ body }); },
+        removeLabel: async ({ name }) => {
+          if (failLabel && name === 'status: todo') {
+            const err = new Error('label remove failed');
+            err.status = 500;
+            throw err;
+          }
+          issue = { ...issue, labels: issue.labels.filter((l) => l.name !== name) };
+        },
+        update: async ({ state }) => { issue = { ...issue, state }; closed.push(state); },
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'klaw-lean4', repo: 'klaw-lean4' },
+    payload: {
+      pull_request: { number: 88, merged: true, base: { ref: 'develop' }, merge_commit_sha: 'abcdef1234567', body: 'Fixes #20' },
+    },
+  };
+  const core1 = makeCore();
+  await closeFixed({ github, context, core: core1 });
+  assert.deepEqual(closed, [], '라벨 제거가 실패하면 이슈를 닫으면 안 된다');
+  assert.equal(issue.state, 'open');
+  assert.equal(core1.logs.failed.length, 1);
+
+  // 재실행: 댓글은 중복하지 않고 라벨을 지운 뒤 닫는다.
+  failLabel = false;
+  const core2 = makeCore();
+  await closeFixed({ github, context, core: core2 });
+  assert.deepEqual(closed, ['closed']);
+  assert.equal(comments.length, 1, '안내 댓글은 한 번만');
+  assert.deepEqual(issue.labels.map((l) => l.name), ['bug']);
+  assert.equal(core2.logs.failed.length, 0);
+});
+
+test('close_fixed_issues.run: 이미 닫힌 이슈에 남은 상태 라벨도 마저 지운다 (#915)', async () => {
+  let issue = { number: 21, state: 'closed', labels: [{ name: 'status: in-progress' }] };
+  const removed = [];
+  const github = {
+    paginate,
+    rest: {
+      issues: {
+        get: async () => ({ data: { ...issue } }),
+        listComments: pagedEndpoint([]),
+        createComment: async () => {},
+        removeLabel: async ({ name }) => { removed.push(name); issue = { ...issue, labels: issue.labels.filter((l) => l.name !== name) }; },
+        update: async () => { throw new Error('이미 닫힌 이슈를 다시 닫음'); },
+      },
+    },
+  };
+  const core = makeCore();
+  await closeFixed({
+    github,
+    core,
+    context: {
+      repo: { owner: 'klaw-lean4', repo: 'klaw-lean4' },
+      payload: { pull_request: { number: 89, merged: true, base: { ref: 'develop' }, merge_commit_sha: 'abcdef1', body: 'Fixes #21' } },
+    },
+  });
+  assert.deepEqual(removed, ['status: in-progress']);
+  assert.equal(core.logs.failed.length, 0);
+});
+
+test('discussions_bridge.run: 짝 생성 뒤 중단된 이슈→Discussion 재실행이 표지·안내 댓글을 마저 붙인다 (#915)', async () => {
+  const updates = [];
+  const createdComments = [];
+  const issue = {
+    number: 300,
+    title: '이슈 아이디어',
+    body: '본문',
+    html_url: 'https://example/i/300',
+    user: { login: 'dave' },
+    labels: [{ name: 'idea' }],
+  };
+  const issueComments = [];
+  const github = {
+    paginate,
+    graphql: async (q) => {
+      if (q.includes('discussions(first:100')) {
+        return { repository: { discussions: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [
+          { number: 70, body: '<!-- bridge issue:300 -->\n이슈 #300 에서 옮겼습니다.' },
+        ] } } };
+      }
+      if (q.includes('comments(first:100')) {
+        return { repository: { discussion: { comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } };
+      }
+      if (q.includes('discussion(number:$n){id number body}')) {
+        return { repository: { discussion: { number: 70, id: 'D_70', body: '<!-- bridge issue:300 -->' } } };
+      }
+      if (q.includes('discussion(number:$n){id}')) {
+        return { repository: { discussion: { id: 'D_70' } } };
+      }
+      throw new Error(`unexpected graphql: ${q}`);
+    },
+    rest: {
+      issues: {
+        update: async ({ body }) => { updates.push(body); issue.body = body; },
+        listComments: ({ page, per_page }) => pagedEndpoint(issueComments)({ page, per_page }),
+        createComment: async ({ body }) => { createdComments.push(body); issueComments.push({ body }); },
+        listForRepo: pagedEndpoint([]),
+      },
+    },
+  };
+  const context = {
+    repo: { owner: 'klaw-lean4', repo: 'klaw-lean4' },
+    eventName: 'issues',
+    payload: { issue },
+  };
+  const core = makeCore();
+  await bridge({ github, context, core });
+  assert.equal(updates.length, 1, '본문에 짝 표지를 붙여야 한다');
+  assert.match(updates[0], /<!-- bridge discussion:70 -->$/);
+  assert.equal(createdComments.length, 1, '안내 댓글을 달아야 한다');
+  assert.match(createdComments[0], /Discussion #70 을 만들었습니다/);
+
+  // 재실행: 표지·안내 댓글이 이미 있으면 다시 쓰지 않는다.
+  await bridge({ github, context, core });
+  assert.equal(updates.length, 1);
+  assert.equal(createdComments.length, 1);
+});
+
 test('corpus-build.yml: 실제 스냅샷 고르기 단계가 WANT 경로 탈출·개행 주입·링크 탈출을 차단', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/corpus-build.yml'), 'utf8');
   assert.match(wf, /group: corpus-build-\$\{\{ github\.event_name \}\}-/);

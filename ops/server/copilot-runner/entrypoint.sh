@@ -52,9 +52,12 @@ register)
   RUNNER_TOKEN=""
   IFS= read -r RUNNER_TOKEN || true
   [ -n "$RUNNER_TOKEN" ] || die "등록 토큰이 표준 입력으로 오지 않았습니다(호스트에서 runner.sh register <토큰>)" 2
-  rm -rf "$CREDS_DIR"/.stage.* 2>/dev/null || true
-  stage="$CREDS_DIR/.stage.$$"
-  install -d -m 700 "$stage"
+  # 컨테이너 안에서 $$ 는 항상 1 이라 pid 로 임시 이름을 정하면 이전 중단이 남긴
+  # .current.new.1 이 영구 장애가 되고, 같은 초 두 번 등록이 같은 버전 이름으로 부딪힌다 (#915).
+  # mktemp 가 원자적으로 고르는 고유 접미사를 쓰고, 중단 잔재는 시작할 때 모두 치운다.
+  rm -rf "$CREDS_DIR"/.stage.* "$CREDS_DIR"/.current.new.* 2>/dev/null || true
+  stage="$(mktemp -d "$CREDS_DIR/.stage.XXXXXX")"
+  chmod 700 "$stage"
   ./config.sh --unattended --url "$RUNNER_URL" --token "$RUNNER_TOKEN" \
     --name "$RUNNER_NAME" --labels "$RUNNER_LABELS" --no-default-labels \
     --runnergroup "${RUNNER_GROUP:-Default}" --work _work --replace
@@ -66,10 +69,15 @@ register)
   printf '%s\n' "$RUNNER_NAME $RUNNER_LABELS ${RUNNER_GROUP:-Default}" > "$stage/registered"
   # 다 모은 버전 디렉터리를 만든 뒤 current 심볼릭 링크를 rename 으로 바꿔 끼운다.
   # 중간에 끊기면 옛 버전이 그대로 current 로 남아, 새 .runner 와 옛 자격증명이 섞인 쌍을 쓰지 않는다 (#698).
-  ver="$CREDS_DIR/$(date -u +%Y%m%dT%H%M%SZ).$$"
-  mv "$stage" "$ver"
-  ln -s "$(basename "$ver")" "$CREDS_DIR/.current.new.$$"
-  mv -Tf "$CREDS_DIR/.current.new.$$" "$CREDS_DIR/current"
+  suffix="${stage##*.}"
+  ver="$CREDS_DIR/$(date -u +%Y%m%dT%H%M%SZ).$suffix"
+  mv -T "$stage" "$ver"
+  tmp_link="$CREDS_DIR/.current.new.$suffix"
+  ln -s "$(basename "$ver")" "$tmp_link"
+  if ! mv -Tf "$tmp_link" "$CREDS_DIR/current"; then
+    rm -f "$tmp_link"
+    die "current 심볼릭 링크를 바꾸지 못했습니다 ($ver 는 남아 있습니다)"
+  fi
   prune_versions
   exit 0
   ;;

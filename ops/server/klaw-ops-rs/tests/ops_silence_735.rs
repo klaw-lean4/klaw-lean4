@@ -754,6 +754,75 @@ fn status_thaw_failure_keeps_frozen_list_735() {
     );
 }
 
+/// #915: 얼린 scope 목록을 메인 끝이 아니라 freeze 직후에 저장해야, 알림 중 종료·전원 상실 뒤
+/// 재실행이 메모리 회복 시점에도 그 scope 를 녹일 수 있다.
+#[test]
+fn status_freeze_persists_before_notify_and_thaws_on_rerun_915() {
+    let fx = status_fx("freeze-persist", &[], &[], false);
+    fx.write_env("health.env", "CHANNEL=123\n");
+    let scope = "klaw-queue:1.scope";
+    write_exec(
+        &fx.mock_bin().join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *list-units*type=scope*) echo '{scope} loaded active running klaw-queue' ; exit 0;;\nesac\nexit 0\n",
+            fx.path().join("systemctl.log").display()
+        ),
+    );
+    let state_path = fx.home().join(".local/state/klaw/status.json");
+    fs::write(
+        &state_path,
+        r#"{"disk /":"ok","mem avail":"ok","_vm":{"pswpin":1,"t":1}}"#,
+    )
+    .unwrap();
+    fx.write_env("status.env", "DISKS=/\nMEM_CRIT=100\n");
+    // 알림(curl)이 전달되는 도중 프로세스를 죽여 main 끝의 상태 저장에 도달하지 못하게 한다.
+    write_exec(
+        &fx.mock_bin().join("curl"),
+        "#!/usr/bin/env bash\nkill -9 \"$PPID\" 2>/dev/null\nexit 0\n",
+    );
+    let out = run_status(&fx, &["--check"]);
+    assert!(
+        !out.status.success(),
+        "알림 중 프로세스가 종료되는 시험이어야 한다: {:?}",
+        out.status
+    );
+    let st = parse_json(&fs::read_to_string(&state_path).unwrap()).expect("state json");
+    let frozen: Vec<String> = st
+        .get("frozen")
+        .and_then(JVal::as_arr)
+        .map(|a| a.iter().filter_map(JVal::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        frozen,
+        vec![scope.to_string()],
+        "freeze 직후 상태 파일에 얼린 목록이 저장돼야 한다 (#915)"
+    );
+
+    // 메모리가 회복된 뒤 재실행하면 상태 파일의 목록으로 그 scope 를 녹여야 한다.
+    fx.write_env("status.env", "DISKS=/\n");
+    fx.mock_curl(false);
+    let out = run_status(&fx, &["--check"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={} stdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        fx.systemctl_log().contains(&format!("thaw {scope}")),
+        "얼린 목록이 저장돼 있으면 재실행이 녹여야 한다: {}",
+        fx.systemctl_log()
+    );
+    let st = parse_json(&fs::read_to_string(&state_path).unwrap()).expect("state json");
+    let frozen: Vec<String> = st
+        .get("frozen")
+        .and_then(JVal::as_arr)
+        .map(|a| a.iter().filter_map(JVal::as_str).map(String::from).collect())
+        .unwrap_or_default();
+    assert!(frozen.is_empty(), "녹인 뒤 목록이 비어야 한다: {frozen:?}");
+}
+
 #[test]
 fn status_failed_unit_query_failure_is_not_reported_as_none_735() {
     let fx = status_fx("units-fail", &[], &["list-units"], false);
@@ -857,6 +926,21 @@ case "$sub" in
     done
     printf '{{"at":"2026-12-17T00:00:00+09:00","open_issues":3}}\n' > "$out"
     exit 0 ;;
+  apply)
+    shift 2
+    ws=""
+    if [ $# -gt 0 ]; then ws="$1"; shift; fi
+    rp=""
+    if [ "${{1:-}}" = "--reject-file" ] && [ $# -ge 2 ]; then rp="$2"; shift 2; fi
+    rej=""
+    for f in "$@"; do
+      if grep -q '"type"[[:space:]]*:[[:space:]]*"unknown"' "$f" 2>/dev/null || ! grep -q '"type"' "$f" 2>/dev/null; then
+        rej="$rej{{\"path\":\"$f\",\"reason\":\"알 수 없는 type\"}},"
+      fi
+    done
+    rej="${{rej%,}}"
+    if [ -n "$rp" ]; then printf '{{"rejected":[%s]}}\n' "$rej" > "$rp"; fi
+    exit 0 ;;
   render)
     ws="$3"
     date=""
@@ -942,7 +1026,7 @@ fn ir_report_build_publish_before_daily_hour_does_not_mark_daily_735() {
     let fx = IrFx::new("daily-vs-posted", &format!("DAILY_HOUR={}", h + 1));
     fs::write(
         fx.inbox.join("build1.json"),
-        r#"{"date":"2026-12-17","ok":true}"#,
+        r#"{"type":"build","row":{},"date":"2026-12-17","ok":true}"#,
     )
     .unwrap();
     let out = fx.run(&[]);
@@ -966,7 +1050,7 @@ fn ir_report_build_publish_before_daily_hour_does_not_mark_daily_735() {
 #[test]
 fn ir_report_done_copy_failure_keeps_source_735() {
     let fx = IrFx::new("done-fail", "DAILY_HOUR=23");
-    fs::write(fx.inbox.join("build1.json"), r#"{"date":"2026-12-17"}"#).unwrap();
+    fs::write(fx.inbox.join("build1.json"), r#"{"type":"build","row":{},"date":"2026-12-17"}"#).unwrap();
     let done = fx.state.join("done");
     fs::create_dir_all(done.join("build1.json")).unwrap();
     let out = fx.run(&[]);
@@ -1115,7 +1199,7 @@ fn ir_report_multibyte_commit_boundary_does_not_crash_735() {
     fs::write(&fx.conf, format!("{base}QUEUE_HIST={}\n", hist.display())).unwrap();
     fs::write(
         fx.inbox.join("build1.json"),
-        "{\"row\":{\"commit\":\"abcdefghijk가나다\",\"build\":{}}}",
+        "{\"type\":\"build\",\"row\":{\"commit\":\"abcdefghijk가나다\",\"build\":{}}}",
     )
     .unwrap();
     let out = fx.run(&[]);
@@ -1132,6 +1216,43 @@ fn ir_report_multibyte_commit_boundary_does_not_crash_735() {
     );
     assert!(fx.state.join("status.json").is_file(), "상태 기록 없이 죽으면 안 된다");
     assert!(fx.state.join("done/build1.json").is_file());
+}
+
+/// #915: 알 수 없는 type 항목 하나가 정상 기록까지 묶어 보고 파이프라인을 영원히 막지 않는다.
+/// 형식 오류 항목은 .bad 로 격리하고 정상 항목은 apply·render·done 이동까지 진행한다.
+#[test]
+fn ir_report_shape_invalid_item_is_quarantined_and_pipeline_continues_915() {
+    let fx = IrFx::new("shape-bad", "DAILY_HOUR=23");
+    fs::write(
+        fx.inbox.join("good.json"),
+        r#"{"type":"build","row":{"commit":"abc"}}"#,
+    )
+    .unwrap();
+    fs::write(fx.inbox.join("bad.json"), r#"{"type":"unknown"}"#).unwrap();
+    let out = fx.run(&[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "격리 사실은 오류로 남아야 한다: stderr={stderr}"
+    );
+    assert!(
+        fx.inbox.join("bad.json.bad").is_file(),
+        "형식 오류 기록이 .bad 로 격리되지 않았다: {:?}",
+        fs::read_dir(&fx.inbox).map(|r| r.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
+    assert!(!fx.inbox.join("bad.json").exists());
+    assert!(
+        fx.state.join("done/good.json").is_file(),
+        "정상 기록은 done 으로 옮겨져야 한다"
+    );
+    assert!(
+        !fx.state.join("done/bad.json").exists(),
+        "격리한 기록을 완료로 옮기면 안 된다"
+    );
+    let log = fs::read_to_string(fx.fx.path().join("render.log")).unwrap_or_default();
+    assert!(log.contains("render"), "정상 항목은 render 단계까지 진행해야 한다: {log}");
+    assert!(fx.state.join("status.json").is_file());
 }
 
 #[test]

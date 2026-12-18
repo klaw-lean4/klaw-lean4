@@ -224,7 +224,8 @@ fn followed_by_bare_deung(words: &[&str], i: usize) -> bool {
 }
 
 fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
-    words
+    let t0 = std::time::Instant::now();
+    let out = words
         .iter()
         .enumerate()
         .map(|(i, w)| {
@@ -260,7 +261,12 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
             }
             tags
         })
-        .collect()
+        .collect();
+    crate::grammar::TAGGING_NS.fetch_add(
+        t0.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
 }
 
 fn ir_contains_text(ir: &Ir, needle: &str) -> bool {
@@ -677,9 +683,9 @@ fn retry_knorm(cl: &str, si: usize, role: &str) -> Option<Vec<V>> {
     for sent in sentences(&t) {
         let mut r = role;
         let mut s = sent.as_str();
-        if let Some(m) = lexer::PROVISO.find(s).expect("정규식 실행") {
+        if let Some(rest) = lexer::strip_proviso(s) {
             r = "proviso";
-            s = &s[m.end()..];
+            s = rest;
         }
         for c in clauses(s) {
             let (ok, mut res) = analyze_clause_with(&c, &nouns);
@@ -717,9 +723,9 @@ fn retry_kterm(cl: &str, si: usize, role: &str, table: &kterm::TermTable) -> Opt
     for sent in sentences(&t2) {
         let mut r = role;
         let mut s = sent.as_str();
-        if let Some(m) = lexer::PROVISO.find(s).expect("정규식 실행") {
+        if let Some(rest) = lexer::strip_proviso(s) {
             r = "proviso";
-            s = &s[m.end()..];
+            s = rest;
         }
         for c in clauses(s) {
             let (ok, mut res) = analyze_clause_with(&c, &merged_nouns);
@@ -753,14 +759,23 @@ pub fn analyze_item(text: &str) -> (bool, V) {
 }
 
 /// 지정한 `kterm::TermTable`로 호·목을 분석한다(게이트 및 단위 테스트용).
+/// 이미 `clean(text, false)` 를 거친 정규화 호·목 문자열을 중복 `clean` 없이 분석한다.
+pub fn analyze_cleaned_item(cleaned: &str) -> (bool, V) {
+    analyze_cleaned_item_with_table(cleaned, &kterm::TABLE)
+}
+
 pub fn analyze_item_with_table(text: &str, table: &kterm::TermTable) -> (bool, V) {
-    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
     let s = clean(text, false);
-    let (ok, res) = analyze_item_inner(&s, &EMPTY);
+    analyze_cleaned_item_with_table(&s, table)
+}
+
+fn analyze_cleaned_item_with_table(s: &str, table: &kterm::TermTable) -> (bool, V) {
+    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    let (ok, res) = analyze_item_inner(s, &EMPTY);
     if ok {
         return (ok, res);
     }
-    let (t, used, mut merged_nouns) = fixed(&s);
+    let (t, used, mut merged_nouns) = fixed(s);
     if !used.is_empty() {
         let (ok2, mut res2) = analyze_item_inner(&t, &merged_nouns);
         if ok2 {
@@ -1117,22 +1132,95 @@ fn retry_long_clause_inner(cl: &str, si: usize, role: &str, table: &kterm::TermT
     None
 }
 
+/// 이미 `clean(text, article)` 를 거친 정규화 문장 문자열을 중복 `clean` 없이 분석한다.
+pub fn analyze_cleaned_text(cleaned: &str) -> Vec<V> {
+    analyze_cleaned_text_with_table(cleaned, &kterm::TABLE)
+}
+
+/// GPU 배치 선행 워밍용: 정규화된 조문/항 문자열에서 1차 절 품사 격자 `(start_sym, tags)` 를 추출한다.
+pub(crate) fn collect_primary_lattices_from_cleaned_text(t: &str, out: &mut Vec<(usize, Vec<Vec<usize>>)>) {
+    if t.is_empty() || py::is_match(&DELETED_ONLY_RX, t) {
+        return;
+    }
+    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    let tab = &*crate::grammar::TABLES;
+    let s_sid = tab.sym_id["S"];
+    for sent in sentences(t) {
+        if py::is_match(&FORMULA_ONLY, &sent) {
+            continue;
+        }
+        let mut s = sent.as_str();
+        if let Some(rest) = lexer::strip_proviso(s) {
+            s = rest;
+        }
+        for cl in clauses(s) {
+            let lx = lex_refs(&cl, None);
+            let Some(p) = lex_pred(&lx.s) else {
+                continue;
+            };
+            if ["ENUM", "EFFECTIVE", "EXEMPT", "PURPOSE"].contains(&p.mode) && strip(&p.pre).is_empty() {
+                continue;
+            }
+            let (words, _) = pred_coord(split_ws(&p.pre), &p.verb);
+            if words.len() < 6 || words.len() > 63 {
+                continue;
+            }
+            let lat = lattice(&words, &EMPTY);
+            let tags = lat
+                .iter()
+                .map(|c| c.iter().map(|(tg, _)| tab.sym_id[*tg]).collect())
+                .collect();
+            out.push((s_sid, tags));
+        }
+    }
+}
+
+/// GPU 배치 선행 워밍용: 정규화된 호/목 문자열에서 1차 `ITEM` 품사 격자를 추출한다.
+pub(crate) fn collect_primary_lattices_from_cleaned_item(s: &str, out: &mut Vec<(usize, Vec<Vec<usize>>)>) {
+    if s.is_empty() {
+        return;
+    }
+    if py::is_match(&ITEM_END_RX, s) && lex_pred(&lex_refs(s, None).s).is_some() {
+        collect_primary_lattices_from_cleaned_text(s.trim_end_matches('.'), out);
+        return;
+    }
+    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    let s_clean = py::sub(&ITEM_TRAIL_CONJ_RX, s.trim_end_matches(['.', ';', ',', ' ']), "", 1);
+    let lx = lex_refs(&s_clean, None);
+    let words = split_ws(&lx.s);
+    if words.len() < 6 || words.len() > 63 {
+        return;
+    }
+    let tab = &*crate::grammar::TABLES;
+    let item_sid = tab.sym_id["ITEM"];
+    let lat = lattice(&words, &EMPTY);
+    let tags = lat
+        .iter()
+        .map(|c| c.iter().map(|(tg, _)| tab.sym_id[*tg]).collect())
+        .collect();
+    out.push((item_sid, tags));
+}
+
 /// 지정한 `kterm::TermTable`로 문장 목록을 분석한다(게이트 및 단위 테스트용).
 pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTable) -> Vec<V> {
-    let mut out = Vec::new();
     let t = clean(text, article);
-    if t.is_empty() || py::is_match(&DELETED_ONLY_RX, &t) {
+    analyze_cleaned_text_with_table(&t, table)
+}
+
+fn analyze_cleaned_text_with_table(t: &str, table: &kterm::TermTable) -> Vec<V> {
+    let mut out = Vec::new();
+    if t.is_empty() || py::is_match(&DELETED_ONLY_RX, t) {
         return out;
     }
-    for (si, sent) in sentences(&t).into_iter().enumerate() {
+    for (si, sent) in sentences(t).into_iter().enumerate() {
         if py::is_match(&FORMULA_ONLY, &sent) {
             continue;
         }
         let mut role = "main";
         let mut sent = sent.as_str();
-        if let Some(m) = lexer::PROVISO.find(sent).expect("정규식 실행") {
+        if let Some(rest) = lexer::strip_proviso(sent) {
             role = "proviso";
-            sent = &sent[m.end()..];
+            sent = rest;
         }
         for (ci, cl) in clauses(sent).into_iter().enumerate() {
             let (ok, mut res) = analyze_clause(&cl);

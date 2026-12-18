@@ -1293,7 +1293,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let role = as_s(&role_v)?;
             let conds_raw = gl(ir, "conds")?;
             if ri == 0 {
-                let defin = x.defin_qty.is_match(text) && !x.nondef_qty.is_match(text) && !truthy(ir.get("conds")) && role == "main";
+                let defin = crate::text::is_defin_qty(text) && !x.nondef_qty.is_match(text) && !truthy(ir.get("conds")) && role == "main";
                 let mut qsubj = subj.clone();
                 if !x.body.is_match(&subj) && x.qsubj_word.is_match(&subj) {
                     let b = art_body.get(&art).cloned().flatten().unwrap_or_else(|| "?".into());

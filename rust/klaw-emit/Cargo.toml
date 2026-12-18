@@ -14,6 +14,7 @@ name = "klaw-emit"
 path = "src/main.rs"
 
 [dependencies]
+klaw-norm = { path = "../klaw-norm" }
 klaw-xml = { path = "../klaw-xml" }
 rayon = "1"
 sha2 = "0.10"
