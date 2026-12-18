@@ -78,8 +78,14 @@ for src in "$OOM" "$HARDEN"; do
   name=$(basename "$src")
   mkdir -p "$TMP/wc-$name"
   sed -n '/^write_conf() {/,/^}/p' "$src" > "$TMP/wc-$name/fn.sh"
-  if PATH="$TMP/bin:$PATH" bash -c '. "$1"; printf "x\n" | write_conf "$2"' _ "$TMP/wc-$name/fn.sh" "$TMP/wc-$name/out.conf"; then
+  if [ ! -s "$TMP/wc-$name/fn.sh" ]; then
+    echo "FAIL: $name write_conf 추출 결과가 비어 있음"; fail=1; continue
+  fi
+  PATH="$TMP/bin:$PATH" bash -c '. "$1"; printf "x\n" | write_conf "$2"' _ "$TMP/wc-$name/fn.sh" "$TMP/wc-$name/out.conf"; rc=$?
+  if [ "$rc" = 0 ]; then
     echo "FAIL: $name write_conf 실패가 성공으로 끝남"; fail=1
+  elif [ "$rc" != 1 ]; then
+    echo "FAIL: $name write_conf 종료 코드 $rc (기대 1)"; fail=1
   elif [ -e "$TMP/wc-$name/out.conf" ] || compgen -G "$TMP/wc-$name/*.tmp.*" >/dev/null; then
     echo "FAIL: $name write_conf 실패 뒤 파일 잔류"; ls -a "$TMP/wc-$name"; fail=1
   else
