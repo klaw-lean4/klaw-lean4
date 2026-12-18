@@ -149,11 +149,6 @@ impl Law {
         let mut dup_paras: HashSet<(i64, i64)> = HashSet::new();
         for a in raw_articles {
             let code = i_of(a.get("code"), "조 번호");
-            // #817: 실제 원문(행정규칙·자치법규·시행일 다른 공존 조문)에도 같은 조 코드가 존재하므로
-            // 전체 빌드를 패닉으로 멈추지 않고 경고를 남기며 `dup_articles` 에 기록해 모호한 상한/한도로 처리한다.
-            if !seen_codes.insert(code) && dup_articles.insert(code) {
-                eprintln!("경고: 법령 {} ({:?}) 의 조 코드가 중복된다: {}", id, name, code);
-            }
             let deleted = truthy(a.get("deleted"));
             // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다.
             if !deleted {
@@ -181,14 +176,31 @@ impl Law {
                 Some(other) => panic!("조 text 이(가) 문자열이 아니다: {}", other),
             };
             let raw_paras = arr(a.get("paras"), "조 paras");
+            // 문맥 골격에서 본문이 비고 `fine_text` 도 없으면 아래에서 적재 자체가 생략된다.
+            let skeleton_skip = context
+                && text.as_deref().unwrap_or("").is_empty()
+                && !para_array_has_text(raw_paras)
+                && fine_text.is_none();
+            // #817: 실제 원문에도 같은 조 코드가 존재하므로 패닉으로 멈추지 않고 경고를 남기며
+            // `dup_articles` 에 기록해 모호한 상한/한도로 처리한다.
+            // #828 재리뷰: 삭제된 사본·적재가 생략되는 조는 상한 계산에 들어가지 않으므로 중복으로 세지 않는다.
+            if !deleted && !skeleton_skip && !seen_codes.insert(code) && dup_articles.insert(code) {
+                eprintln!("경고: 법령 {} ({:?}) 의 조 코드가 중복된다: {}", id, name, code);
+            }
             // #817: 실제 법령 XML 에도 원문자 중복으로 같은 항 번호가 있으므로 패닉 대신 경고하고
             // `dup_paras` 에 기록하며, 삭제되지 않은 사본이 하나라도 있으면 삭제된 항으로 치지 않는다.
+            // #828 재리뷰: 중복 판정은 삭제되지 않은 항 사본끼리만 센다(삭제+현행 공존은 모호하지 않다).
             let mut seen_paras: HashSet<i64> = HashSet::new();
             let mut non_deleted_paras: HashSet<i64> = HashSet::new();
             let mut cand_deleted_paras: Vec<i64> = Vec::new();
             for p in raw_paras {
                 let no = i_of(p.get("no"), "항 번호");
-                if !seen_paras.insert(no) && dup_paras.insert((code, no)) {
+                if !deleted
+                    && !skeleton_skip
+                    && !truthy(p.get("deleted"))
+                    && !seen_paras.insert(no)
+                    && dup_paras.insert((code, no))
+                {
                     eprintln!("경고: 법령 {} ({:?}) 조 {} 의 항 번호가 중복된다: {}", id, name, code, no);
                 }
                 if truthy(p.get("deleted")) {

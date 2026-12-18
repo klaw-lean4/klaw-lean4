@@ -89,24 +89,74 @@ fn write_line(w: &mut impl Write, s: &str) {
 }
 
 /// 존재하지 않는 경로는 있는 조상까지 정규화한 뒤 남은 조각을 붙인다(심볼릭 링크·상대 경로를 풀어 비교).
+/// #828 재리뷰: 조각을 하나씩 밟으며 심볼릭 링크를 그 자리에서 풀어야, 링크를 거친 뒤의 `..` 가
+/// 링크가 가리키는 쪽 부모로 올라간다(어휘로 접으면 입력과 같은 자리여도 겹침 검사를 통과한다).
 fn canon_ish(p: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return c;
-    }
+    use std::collections::VecDeque;
+    use std::path::{Component, PathBuf};
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
         std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
     };
-    let mut out = std::path::PathBuf::new();
-    for comp in abs.components() {
-        use std::path::Component::*;
-        match comp {
-            CurDir => {}
-            ParentDir => {
-                out.pop();
+    // 남은 조각 큐: 링크를 풀면 그 대상 조각을 앞에 다시 넣는다.
+    let mut queue: VecDeque<std::ffi::OsString> = abs
+        .components()
+        .map(|c| match c {
+            Component::RootDir => std::ffi::OsString::from("/"),
+            Component::CurDir => std::ffi::OsString::from("."),
+            Component::ParentDir => std::ffi::OsString::from(".."),
+            Component::Normal(s) => s.to_os_string(),
+            Component::Prefix(pr) => pr.as_os_str().to_os_string(),
+        })
+        .collect();
+    let mut out = PathBuf::new();
+    let mut links = 0usize;
+    while let Some(comp) = queue.pop_front() {
+        if comp == "/" {
+            out = PathBuf::from("/");
+        } else if comp == "." {
+            // 그대로 둔다.
+        } else if comp == ".." {
+            out.pop();
+        } else {
+            let cand = out.join(&comp);
+            match std::fs::symlink_metadata(&cand) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    links += 1;
+                    if links > 40 {
+                        // 링크 순환: 더 풀지 않고 어휘 경로로 비교한다(실제 쓰기도 같은 자리에서 실패한다).
+                        out = cand;
+                        for rest in queue {
+                            if rest == ".." {
+                                out.pop();
+                            } else if rest != "." && rest != "/" {
+                                out.push(rest);
+                            }
+                        }
+                        return out;
+                    }
+                    match std::fs::read_link(&cand) {
+                        Ok(target) => {
+                            let mut front: VecDeque<std::ffi::OsString> = target
+                                .components()
+                                .map(|c| match c {
+                                    Component::RootDir => std::ffi::OsString::from("/"),
+                                    Component::CurDir => std::ffi::OsString::from("."),
+                                    Component::ParentDir => std::ffi::OsString::from(".."),
+                                    Component::Normal(s) => s.to_os_string(),
+                                    Component::Prefix(pr) => pr.as_os_str().to_os_string(),
+                                })
+                                .collect();
+                            front.extend(queue);
+                            queue = front;
+                            // 상대 대상은 링크가 있는 디렉터리(out) 기준으로 푼다: out 은 그대로 둔다.
+                        }
+                        Err(_) => out = cand,
+                    }
+                }
+                _ => out = cand,
             }
-            c => out.push(c.as_os_str()),
         }
     }
     out

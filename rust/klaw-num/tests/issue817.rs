@@ -832,3 +832,86 @@ fn issue817_backtrack_limit_and_count() {
     let n = r.count(&s);
     assert_eq!(n, 0, "역추적 상한 오류 항목을 일치로 셈");
 }
+
+/// #828 재리뷰 비차단 1: `definitions` 의 호 갈래 번호가 i64 밖이면 기본 갈래로 접지 않는다.
+#[test]
+fn issue828_definitions_huge_item_branch_is_invalid() {
+    let defs = kcap::definitions(
+        "법 제2조제1항제1호에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다. \
+         같은 조 제1항제1호의99999999999999999999에서 “대통령령으로 정하는 비율”이란 100분의 5를 말한다.",
+    );
+    assert_eq!(defs.len(), 2, "{defs:?}");
+    assert_eq!(defs[0].1, Some((2000, 1, 1000)));
+    assert_eq!(defs[1].1, Some((2000, 1, laws::INVALID_CODE)), "i64 밖 갈래가 기본 갈래로 접힘: {:?}", defs[1].1);
+}
+
+/// #828 재리뷰 비차단 4: 삭제 사본+현행 사본 공존은 중복이 아니고, 적재 생략 조도 중복으로 세지 않는다.
+#[test]
+fn issue828_deleted_copy_is_not_duplicate() {
+    let l = Law::from_value(&json!({
+        "id": "P_DL2", "name": "삭제공존법", "kind": "법률", "context": false,
+        "articles": [
+            {"code": 8000, "title": "과태료", "deleted": true, "text": "제8조(과태료) 삭제", "paras": [
+                {"no": 1, "text": "① 삭제", "deleted": true, "items": []},
+                {"no": 1, "text": "① 삭제", "deleted": false, "items": []}
+            ]},
+            {"code": 8000, "title": "과태료", "deleted": false, "text": "제8조(과태료)", "paras": [
+                {"no": 1, "text": "① 삭제", "deleted": true, "items": []},
+                {"no": 1, "text": "① 300만원 이하의 과태료를 부과한다.", "deleted": false, "items": []}
+            ]}
+        ],
+        "annexes": []
+    }));
+    assert!(l.dup_articles.is_empty(), "삭제+현행 조 공존이 중복으로 기록됨: {:?}", l.dup_articles);
+    assert!(l.dup_paras.is_empty(), "삭제+현행 항 공존이 중복으로 기록됨: {:?}", l.dup_paras);
+
+    // 문맥 골격에서 적재가 생략되는 조(본문·fine_text 없음)는 현행 조와 코드가 같아도 중복이 아니다.
+    let ctx = Law::from_value(&json!({
+        "id": "P_SK", "name": "골격법", "kind": "법률", "context": true,
+        "articles": [
+            {"code": 8000, "title": "", "deleted": false, "text": "", "paras": [
+                {"no": 1, "text": "", "deleted": false, "items": []},
+                {"no": 1, "text": "", "deleted": false, "items": []}
+            ]},
+            {"code": 8000, "title": "과태료", "deleted": false, "text": "제8조(과태료) 300만원 이하의 과태료를 부과한다.", "paras": []}
+        ],
+        "annexes": []
+    }));
+    assert_eq!(ctx.articles.len(), 1, "골격 조가 적재됨");
+    assert!(ctx.dup_articles.is_empty(), "적재 생략 조가 중복으로 기록됨: {:?}", ctx.dup_articles);
+    assert!(ctx.dup_paras.is_empty(), "적재 생략 조의 항이 중복으로 기록됨: {:?}", ctx.dup_paras);
+}
+
+/// #828 재리뷰 비차단 2: 심볼릭 링크를 거친 `--out` 이 입력과 같은 자리면 거절한다.
+#[cfg(unix)]
+#[test]
+fn issue828_caps_rejects_out_through_symlink() {
+    let d = tmpdir("overlap-link");
+    let real = d.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let laws_p = real.join("caps.jsonl");
+    write(&laws_p, &sample_laws());
+    // link -> real/sub 이므로 link/../caps.jsonl 은 입력 파일 자체다.
+    // 어휘로 접으면 d/caps.jsonl 로 보여 겹침 검사를 통과한다.
+    let sub = real.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let link = d.join("link");
+    std::os::unix::fs::symlink(&sub, &link).unwrap();
+    let out = link.join("..");
+    let o = run(
+        &["caps", "--laws", laws_p.to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        "",
+    );
+    assert_eq!(o.code, Some(2), "링크 경유 겹침을 받아들임: stdout={} stderr={:?}", o.stdout, o.stderr);
+    assert_eq!(std::fs::read_to_string(&laws_p).unwrap(), sample_laws(), "입력 법령 파일이 덮어써짐");
+
+    // 링크 자체가 산출 디렉터리인 경우도 거절한다.
+    let link2 = d.join("link2");
+    std::os::unix::fs::symlink(&real, &link2).unwrap();
+    let o = run(
+        &["caps", "--laws", laws_p.to_str().unwrap(), "--out", link2.to_str().unwrap(), "--no-lean"],
+        "",
+    );
+    assert_eq!(o.code, Some(2), "링크 디렉터리 겹침을 받아들임: {:?}", o.stderr);
+    assert_eq!(std::fs::read_to_string(&laws_p).unwrap(), sample_laws());
+}

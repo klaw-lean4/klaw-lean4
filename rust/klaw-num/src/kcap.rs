@@ -621,10 +621,20 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     // #611: 같은 조·항 참조에서 호 갈래(제N호의M)는 N*1000+M 으로 인코딩하고, 같은 호 참조는 기존 호 갈래를 보존한다.
                     let item_of = |r: &crate::pyre::Caps| -> i64 {
                         match r.g(3) {
-                            Some(x) => encode_item(
-                                int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
-                                r.g(4).and_then(int_sat).unwrap_or(0),
-                            ),
+                            // #828 재리뷰: 갈래 번호가 있는데 i64 밖이면 기본 갈래(0)로 접지 않는다.
+                            Some(x) => match r.g(4) {
+                                None => encode_item(
+                                    int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
+                                    0,
+                                ),
+                                Some(sub) => match int_sat(sub) {
+                                    Some(sv) => encode_item(
+                                        int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
+                                        sv,
+                                    ),
+                                    None => crate::laws::INVALID_CODE,
+                                },
+                            },
                             None => 0,
                         }
                     };
@@ -1305,7 +1315,15 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 고를 수 없다")
     })?;
     if let Some(p) = perm {
-        let _ = f.set_permissions(p);
+        // #828 재리뷰: 권한 복원 실패를 침묵으로 버리지 않는다(교체 전이라 원본은 그대로다).
+        if let Err(e) = f.set_permissions(p) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("기존 파일 권한을 임시 파일에 옮기지 못했다: {e}"),
+            ));
+        }
     }
     let r = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
     drop(f);
@@ -1318,11 +1336,18 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
         return Err(e);
     }
     // 바꾼 이름이 디렉터리 항목에 남도록 디렉터리도 동기화한다.
-    let d = std::fs::File::open(dir)?;
+    // #828 재리뷰: 이 지점 실패는 파일이 이미 교체된 뒤이므로 그 사실을 구분해 알린다.
+    let replaced = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("파일은 이미 교체됐으나 디렉터리 동기화에 실패했다: {e}"),
+        )
+    };
+    let d = std::fs::File::open(dir).map_err(replaced)?;
     match d.sync_all() {
         Ok(()) => {}
         Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported) => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(replaced(e)),
     }
     Ok(true)
 }
