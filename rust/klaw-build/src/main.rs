@@ -2244,14 +2244,44 @@ fn parse_valid_summary_json(path: &Path) -> Option<Map<String, Value>> {
             }
         }
     }
+    for k in [
+        "refs_external",
+        "refs_fault",
+        "refs_unverifiable",
+        "refs_ambig",
+        "junyong",
+        "check_faults",
+        "treaty_faults",
+        "faults_total",
+        "detc_seen",
+        "detc_faults",
+        "detc_unreadable",
+        "detc_skipped",
+    ] {
+        if let Some(v) = obj.get(k) {
+            if !v.is_null() {
+                v.as_i64().filter(|&n| n >= 0)?;
+            }
+        }
+    }
     if laws > 0 {
         // 실제 빌드된 summary.json 은 laws > 0 일 때 아래 핵심 집계 필드를 반드시 갖는다.
+        // refs_ok 가 null·누락이면 인용 검사 통계가 없는 부분 산출물이므로 통과시키지 않는다 (#846).
         if !obj.get("law_articles").is_some_and(Value::is_object)
             || !obj.get("refs").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+            || !obj.get("refs_ok").and_then(Value::as_i64).is_some_and(|n| n >= 0)
             || !obj.get("faults").is_some_and(Value::is_object)
             || !obj.get("expiry").is_some_and(Value::is_object)
         {
             return None;
+        }
+        if let (Some(ok), Some(rf)) = (
+            obj.get("refs_ok").and_then(Value::as_i64),
+            obj.get("refs").and_then(Value::as_i64),
+        ) {
+            if ok > rf {
+                return None;
+            }
         }
     }
     Some(obj)
@@ -2279,6 +2309,7 @@ fn parse_valid_coverage_json(path: &Path) -> Option<Map<String, Value>> {
     for k in [
         "ambiguous",
         "resolved",
+        "abstained",
         "quantity_conflicts",
         "definition_conflicts",
         "farkas_conflicts",
@@ -2409,6 +2440,7 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         };
         let Some(conflicts_n) = jsonl_object_count(&out.join("conflicts.jsonl")) else { return false };
         let Some(resolved_n) = jsonl_object_count(&out.join("resolved.jsonl")) else { return false };
+        let Some(abstained_n) = jsonl_object_count(&out.join("abstained.jsonl")) else { return false };
         let Some(qconf_n) = jsonl_object_count(&out.join("quantity_conflicts.jsonl")) else { return false };
         let Some(dconf_n) = jsonl_object_count(&out.join("definition_conflicts.jsonl")) else { return false };
         let Some(typing_n) = jsonl_object_count(&out.join("typing.jsonl")) else { return false };
@@ -2451,6 +2483,16 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
             if resolved_n as i64 != exp_res {
                 return false;
             }
+        }
+        // 판단 보류도 기록 건수와 정확히 대조한다. 기록이 있는데 음수·타입 오류거나,
+        // 비어 있지 않은 abstained.jsonl 인데 coverage.json 에 키가 빠졌으면 거부한다.
+        match cov.get("abstained") {
+            Some(exp_ab) => match exp_ab.as_i64().filter(|&n| n >= 0) {
+                Some(n) if abstained_n as i64 == n => {}
+                _ => return false,
+            },
+            None if abstained_n > 0 => return false,
+            None => {}
         }
         if let Some(cm) = cov.get("conflicts").and_then(Value::as_object) {
             let mut csum = 0i64;
@@ -3398,6 +3440,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
     let mut trty_stats: Option<Value> = None;
+    let mut trty_faults = 0usize;
     if !b.trty_dirs.is_empty() {
         let trty_joined = b.trty_dirs.join(",");
         let laws_s = b.laws_p();
@@ -3413,6 +3456,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
             }
         }
         if let Some(efs) = xout.get("faults").and_then(|x| x.as_array()) {
+            trty_faults = efs.len();
             if !efs.is_empty() {
                 let mut fh = fs::OpenOptions::new().create(true).append(true).open(&faults_p).map_err(e("append faults"))?;
                 for ef in efs {
@@ -3490,6 +3534,28 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("roundtrip_ok".into(), json!(b.roundtrip_ok));
     summary.insert("refs_ok".into(), st.get("refs_ok").cloned().unwrap_or(Value::Null));
     summary.insert("faults".into(), Value::Object(fm));
+    // 인용 검사 통계와 위임·준용·헌재결정례 건수를 요약만으로도 읽을 수 있게 옮긴다 (#846).
+    for k in [
+        "refs_external",
+        "refs_fault",
+        "refs_unverifiable",
+        "refs_ambig",
+        "junyong",
+        "check_faults",
+        "detc_seen",
+        "detc_faults",
+        "detc_unreadable",
+        "detc_skipped",
+    ] {
+        if let Some(v) = st.get(k) {
+            summary.insert(k.into(), v.clone());
+        }
+    }
+    if let Some(d) = st.get("deleg") {
+        summary.insert("deleg".into(), d.clone());
+    }
+    summary.insert("treaty_faults".into(), json!(trty_faults));
+    summary.insert("faults_total".into(), json!(nf));
     if let Some(ts) = trty_stats {
         summary.insert("treaties".into(), ts);
     }
@@ -3731,6 +3797,7 @@ fn cleanup_sem_outputs(out: &Path) {
         "typing.jsonl",
         "conflicts.jsonl",
         "resolved.jsonl",
+        "abstained.jsonl",
         "quantity_conflicts.jsonl",
         "definition_conflicts.jsonl",
         "farkas_conflicts.jsonl",
@@ -3999,8 +4066,8 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     println!("[7 penalty] 벌칙이 인용한 같은 법 조·항 {}개, 의무·금지 양상 없음 {npens} (형식화 실패로 보류 {}, 다른 법령 등 범위 밖 {}, 대상 없음 {})",
              g0("penalty_refs"), g0("held_failed"), g0("out_of_scope"), g0("no_target"));
     println!("[7 fine] 과태료 금액 {nfines}개 대조, 상한 초과 {nover}");
-    println!("[7 check] 규범 충돌 후보 {} (상한 초과로 개수만 센 쌍 {}), 기본 논리·배타 조건으로 해소 {}, 수치 불일치 {}, 정의 불일치 {}, 법률유보 후보 {ntyping}, 기한 모순 {}  ({:.0}초)",
-             s(&st, "conflicts"), s(&st, "capped_pairs"), s(&st, "resolved"), s(&st, "quantity_conflicts"), s(&st, "definition_conflicts"),
+    println!("[7 check] 규범 충돌 후보 {} (상한 초과로 개수만 센 쌍 {}), 기본 논리·배타 조건으로 해소 {}, 판단 보류 {}, 수치 불일치 {}, 정의 불일치 {}, 법률유보 후보 {ntyping}, 기한 모순 {}  ({:.0}초)",
+             s(&st, "conflicts"), s(&st, "capped_pairs"), s(&st, "resolved"), s(&st, "abstained"), s(&st, "quantity_conflicts"), s(&st, "definition_conflicts"),
              s(&st, "farkas_conflicts"), t0.elapsed().as_secs_f64());
     let mut cg: Vec<(Vec<String>, String)> = st["conflict_counts"].as_object().map(|m| m.iter().map(|(k, v)| (k.split('/').map(String::from).collect(), py_str(v))).collect()).unwrap_or_default();
     cg.sort();
@@ -4082,7 +4149,8 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         println!("        [7 check] Rust(klaw-norm)로 검사");
     }
     for (name, fname) in [("conflicts", "conflicts.jsonl"), ("res_pairs", "resolved.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
-                          ("farkas", "farkas_conflicts.jsonl"), ("", "definition_conflicts.jsonl"), ("", "conflict_groups.jsonl")] {
+                          ("farkas", "farkas_conflicts.jsonl"), ("", "definition_conflicts.jsonl"), ("", "conflict_groups.jsonl"),
+                          ("", "abstained.jsonl")] {
         match muts.get(name).filter(|m| !m.is_empty()) {
             None => {
                 fs::rename(nd.join(fname), p(b, fname)).map_err(e("rename"))?;
@@ -4114,6 +4182,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         let o = rep.as_object_mut().ok_or("coverage")?;
         o.insert("conflicts".into(), st["conflict_counts"].clone());
         o.insert("resolved".into(), st["resolved"].clone());
+        o.insert("abstained".into(), st["abstained"].clone());
         o.insert("quantity_conflicts".into(), st["quantity_conflicts"].clone());
         o.insert("definition_conflicts".into(), st["definition_conflicts"].clone());
         o.insert("farkas_conflicts".into(), st["farkas_conflicts"].clone());
@@ -4125,6 +4194,18 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("conflict_group_schema".into(), b.env.pv("group_schema").clone());
     }
     write_bytes(&p(b, "coverage.json"), &indent1(&rep))?;
+    // 준용 전파에서 버린 간선 수를 요약에도 남긴다 (#846). 샤드 요약은 merge_summary_object 가 합산한다.
+    if let Some(je) = rep.get("junyong_edges") {
+        let sp = p(b, "summary.json");
+        // 요약이 아예 없으면(부분 단계 실행) coverage.json 만으로 충분하지만,
+        // 있는데 읽지 못하거나 객체가 아니면 침묵 소실 대신 오류로 드러낸다 (#846 리뷰).
+        if sp.exists() {
+            let mut s = read_json(&sp)?;
+            let so = s.as_object_mut().ok_or("summary.json 이 JSON 객체가 아님")?;
+            so.insert("junyong_edges".into(), je.clone());
+            write_bytes(&sp, &indent1(&s))?;
+        }
+    }
     b.rep = Some(rep);
     if truthy(st.get("qual_order_ambiguous")) {
         println!("        [주의] 한정어 순서가 갈리는 해소 쌍 {}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)", s(&st, "qual_order_ambiguous"));
@@ -9404,6 +9485,7 @@ mod tests {
         for f in [
             "conflicts.jsonl",
             "resolved.jsonl",
+            "abstained.jsonl",
             "quantity_conflicts.jsonl",
             "definition_conflicts.jsonl",
             "typing.jsonl",
@@ -9419,6 +9501,9 @@ mod tests {
         assert!(outputs_ready(&dir, false, true, false));
         fs::remove_file(dir.join("penalty_targets.jsonl")).unwrap();
         assert!(!outputs_ready(&dir, false, true, false), "penalty_targets.jsonl 삭제 시 false 여야 함");
+        fs::write(dir.join("penalty_targets.jsonl"), "").unwrap();
+        fs::remove_file(dir.join("abstained.jsonl")).unwrap();
+        assert!(!outputs_ready(&dir, false, true, false), "abstained.jsonl 삭제 시 false 여야 함");
 
         for missing in ["deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl"] {
             let p = dir.join(missing);
@@ -9883,14 +9968,14 @@ mod tests {
     #[test]
     fn issue_915_no_sem_cleanup_removes_stale_sem_outputs() {
         let dir = mk_temp_dir("915_no_sem_cleanup");
-        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "penalty_targets.jsonl"] {
+        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "abstained.jsonl", "penalty_targets.jsonl"] {
             fs::write(dir.join(f), "stale").unwrap();
         }
         fs::create_dir_all(dir.join("shards")).unwrap();
         fs::write(dir.join("shards/law-00.jsonl"), "stale").unwrap();
         fs::write(dir.join("summary.json"), "{}").unwrap();
         cleanup_sem_outputs(&dir);
-        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "penalty_targets.jsonl"] {
+        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "abstained.jsonl", "penalty_targets.jsonl"] {
             assert!(!dir.join(f).exists(), "{f} 가 남았다");
         }
         assert!(!dir.join("shards").exists(), "shards 디렉터리가 남았다");
@@ -9936,7 +10021,7 @@ mod tests {
             "limitation.jsonl", "hours.jsonl", "expiry.jsonl",
         ];
         let sem_jsonls = [
-            "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl",
+            "conflicts.jsonl", "resolved.jsonl", "abstained.jsonl", "quantity_conflicts.jsonl",
             "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl",
             "farkas_conflicts.jsonl", "conflict_groups.jsonl", "penalty_targets.jsonl",
         ];
@@ -9971,6 +10056,7 @@ mod tests {
                 "definition_conflicts": 0,
                 "farkas_conflicts": 0,
                 "resolved": 0,
+                "abstained": 0,
                 "conflict_groups": 0,
                 "conflicts": {}
             })).unwrap(),
@@ -9980,6 +10066,38 @@ mod tests {
         fs::write(dir.join("shards/.complete"), b"{\"laws\":3,\"files\":1}\n").unwrap();
         assert!(outputs_ready(&dir, false, false, false), "무결함·법률유보 0건 정상 빌드는 증분 준비 상태여야 함");
 
+        // 1b) refs_ok 가 null 이거나 빠진 요약은 인용 검사 통계가 없는 부분 산출물이다 (#846).
+        for bad in [
+            // refs_ok 가 refs 보다 크거나 새 통계 키가 음수면 손상된 요약이다 (#846 리뷰).
+            json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 3,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+            json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 2, "refs_fault": -1,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+            json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": null,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+            json!({"laws": 3, "context_laws": 0, "refs": 2,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+        ] {
+            fs::write(dir.join("summary.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(!outputs_ready(&dir, false, false, false), "refs_ok 가 null/누락이면 거부해야 함: {bad}");
+        }
+        fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&json!({
+                "laws": 3,
+                "context_laws": 0,
+                "refs": 2,
+                "refs_ok": 2,
+                "law_articles": {"001": 1, "002": 1, "003": 1},
+                "faults": {},
+                "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}
+            })).unwrap(),
+        ).unwrap();
+
         // 2) summary.json 에 결함 1건이 기록되어 있는데 faults.jsonl 이 빈 파일로 절단된 경우(다른 JSONL 이 비어 있지 않아도) false
         fs::write(dir.join("deleg.jsonl"), b"{\"ok\":true}\n").unwrap();
         fs::write(
@@ -9988,6 +10106,7 @@ mod tests {
                 "laws": 3,
                 "context_laws": 0,
                 "refs": 2,
+                "refs_ok": 2,
                 "law_articles": {"001": 1, "002": 1, "003": 1},
                 "faults": {"A/danglingArticle": 1},
                 "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}
@@ -10019,7 +10138,7 @@ mod tests {
                 serde_json::to_vec(&json!({
                     "units": 3, "parsed": 3, "typing_candidates": 1,
                     "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
-                    "resolved": resolved, "conflicts": conflicts, "conflict_groups": groups
+                    "resolved": resolved, "abstained": 0, "conflicts": conflicts, "conflict_groups": groups
                 })).unwrap(),
             ).unwrap();
         };
@@ -10033,12 +10152,42 @@ mod tests {
         assert!(!outputs_ready(&dir, false, false, false), "conflict_groups 타입 오류 기록은 거부");
         cov(1, json!({"A/x": 1}), json!(1));
         assert!(outputs_ready(&dir, false, false, false), "기록 건수와 줄 수가 맞으면 통과");
+
+        // 5) abstained 부분 절단·음수·타입 오류 기록도 거부 (#952)
+        fs::write(dir.join("abstained.jsonl"), b"{\"ok\":true}\n").unwrap();
+        let cov_ab = |abstained: Value| {
+            fs::write(
+                dir.join("coverage.json"),
+                serde_json::to_vec(&json!({
+                    "units": 3, "parsed": 3, "typing_candidates": 1,
+                    "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
+                    "resolved": 1, "abstained": abstained, "conflicts": {"A/x": 1}, "conflict_groups": 1
+                })).unwrap(),
+            ).unwrap();
+        };
+        cov_ab(json!(2));
+        assert!(!outputs_ready(&dir, false, false, false), "abstained 2건 기록에 1줄만 있으면 부분 절단 거부");
+        cov_ab(json!(-1));
+        assert!(!outputs_ready(&dir, false, false, false), "abstained 음수 기록은 거부");
+        cov_ab(json!("1"));
+        assert!(!outputs_ready(&dir, false, false, false), "abstained 타입 오류 기록은 거부");
+        fs::write(
+            dir.join("coverage.json"),
+            serde_json::to_vec(&json!({
+                "units": 3, "parsed": 3, "typing_candidates": 1,
+                "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
+                "resolved": 1, "conflicts": {"A/x": 1}, "conflict_groups": 1
+            })).unwrap(),
+        ).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "abstained.jsonl 비어 있지 않은데 coverage.json 키가 빠지면 거부");
+        cov_ab(json!(1));
+        assert!(outputs_ready(&dir, false, false, false), "abstained 기록 건수와 줄 수가 맞으면 통과");
         cov(1, json!({"A/x": i64::MAX, "B/y": 1}), json!(1));
         assert!(!outputs_ready(&dir, false, false, false), "conflicts 합산 오버플로는 패닉·랩 없이 거부");
         fs::write(
             dir.join("summary.json"),
             serde_json::to_vec(&json!({
-                "laws": 3, "context_laws": 0, "refs": 2,
+                "laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 2,
                 "law_articles": {"001": 1, "002": 1, "003": 1},
                 "faults": {"A/x": i64::MAX, "B/y": 1},
                 "expiry": {"targets": i64::MAX, "unmarked": 0, "skipped": {"s": 1}}
