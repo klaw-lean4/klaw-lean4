@@ -934,6 +934,11 @@ fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_d
             "\n",
             r#"{"id":"D1","name":"가시험법 시행령","effective":"20260101","articles":["#,
             r#"{"code":1000,"text":"제1조(목적) 목적이다."}]}"#,
+            "\n",
+            r#"{"id":"L2","name":"문맥시험법","effective":"20260101","articles":["#,
+            r#"{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}"#,
+            "\n",
+            r#"{"id":"D2","name":"문맥시험법 시행령","effective":"20260101","context":true,"articles":[]}"#,
             "\n"
         ),
     );
@@ -944,7 +949,17 @@ fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_d
         "<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
     )
     .unwrap();
-    let refs = c.write("refs.jsonl", REF);
+    // refs: ok 1 + amb 모호 ok 1 + fault 1 + external 1 + 시행령의 수신 인용(D1->L1 제1조) 1
+    let refs = c.write(
+        "refs.jsonl",
+        concat!(
+            r#"{"src":"L1","src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":"L1","dst_art":1000,"dst_para":0,"dst_item":0,"quote":"제1조"}"#, "\n",
+            r#"{"src":"L1","src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":"L1","dst_art":1000,"dst_para":0,"dst_item":0,"quote":"제1조","amb":"paren_list","alts":["가시험법"]}"#, "\n",
+            r#"{"src":"L1","src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":"L1","dst_art":9000,"dst_para":0,"dst_item":0,"quote":"제9조"}"#, "\n",
+            r#"{"src":"L1","src_name":"가시험법","src_art":2000,"src_para":0,"src_item":0,"dst":null,"dst_art":1000,"dst_para":0,"dst_item":0,"quote":"외부 제1조"}"#, "\n",
+            r#"{"src":"D1","src_name":"가시험법 시행령","src_art":1000,"src_para":0,"src_item":0,"dst":"L1","dst_art":1000,"dst_para":0,"dst_item":0,"quote":"법 제1조"}"#, "\n"
+        ),
+    );
     let deleg = c.write(
         "deleg.jsonl",
         concat!(
@@ -953,6 +968,15 @@ fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_d
             r#"{"law":"L1","law_name":"가시험법","art":2000,"para":0,"to":"대통령령","quote":"대통령령으로 정한다"}"#,
             "\n",
             r#"{"to":"고시"}"#,
+            "\n",
+            // 수신 완료: 시행령이 법 제1조를 인용한다
+            r#"{"law":"L1","law_name":"가시험법","art":1000,"para":0,"to":"대통령령","quote":"대통령령으로 정한다"}"#,
+            "\n",
+            // 시행령이 문맥 전용
+            r#"{"law":"L2","law_name":"문맥시험법","art":2000,"para":0,"to":"대통령령","quote":"대통령령으로 정한다"}"#,
+            "\n",
+            // 시행령이 코퍼스에 없음
+            r#"{"law":"L9","law_name":"없는시험법","art":2000,"para":0,"to":"대통령령","quote":"대통령령으로 정한다"}"#,
             "\n"
         ),
     );
@@ -985,11 +1009,20 @@ fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_d
     assert_eq!(annex_n, 1, "중복 별표 인용은 결함 1건으로 접힌다: {faults}");
     assert_eq!(detc_n, 1, "{faults}");
     let st = stats(&c);
-    assert!(st.contains("\"check_faults\": 3"), "check_faults 는 detc 결함까지 센 결함 파일 줄 수여야 함: {st}");
+    // 결함 줄: 위임 1(중복 접음) + 별표 1(중복 접음) + detc 1 + 인용 fault 1
+    assert!(st.contains("\"check_faults\": 4"), "check_faults 는 detc 결함까지 센 결함 파일 줄 수여야 함: {st}");
     assert!(st.contains("\"detc_faults\": 1"), "{st}");
-    assert!(st.contains("\"rows\": 3"), "deleg 통계: {st}");
-    assert!(st.contains("\"decree\": 2"), "deleg 통계: {st}");
-    assert!(st.contains("\"unreceived\": 1"), "deleg 통계: {st}");
+    assert!(st.contains("\"refs_ok\": 3"), "{st}");
+    assert!(st.contains("\"refs_ambig\": 1"), "{st}");
+    assert!(st.contains("\"refs_fault\": 1"), "{st}");
+    assert!(st.contains("\"refs_unverifiable\": 0"), "{st}");
+    assert!(st.contains("\"refs_external\": 1"), "{st}");
+    // deleg 통계는 행 수 기준: decree(5) == received(1) + unreceived(2, 중복 행 포함) + no_child(2)
+    assert!(st.contains("\"rows\": 6"), "deleg 통계: {st}");
+    assert!(st.contains("\"decree\": 5"), "deleg 통계: {st}");
+    assert!(st.contains("\"received\": 1"), "deleg 통계: {st}");
+    assert!(st.contains("\"unreceived\": 2"), "deleg 통계: {st}");
+    assert!(st.contains("\"no_child\": 2"), "deleg 통계: {st}");
+    assert!(st.contains("\"child_context\": 1"), "deleg 통계: {st}");
     assert!(st.contains("\"other\": 1"), "deleg 통계: {st}");
-    assert!(st.contains("\"refs_ok\": 1"), "{st}");
 }

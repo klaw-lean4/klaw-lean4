@@ -1114,9 +1114,11 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 }
                 DelegOutcome::Unreceived(f) => {
                     deleg_decree += 1;
+                    // 통계는 행 수 기준이다: decree == received + unreceived + no_child
+                    // (child_context 는 no_child 의 부분집합). 결함만 중복을 접는다 (#846 리뷰).
+                    deleg_unreceived += 1;
                     let key = format!("{:?}|{:?}|{:?}", f.get("law"), f.get("art"), f.get("para"));
                     if deleg_seen.insert(key) {
-                        deleg_unreceived += 1;
                         fo.obj(&f, "--faults-out")?;
                         nfaults += 1;
                     }

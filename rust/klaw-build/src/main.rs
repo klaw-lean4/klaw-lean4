@@ -4182,11 +4182,13 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     // 준용 전파에서 버린 간선 수를 요약에도 남긴다 (#846). 샤드 요약은 merge_summary_object 가 합산한다.
     if let Some(je) = rep.get("junyong_edges") {
         let sp = p(b, "summary.json");
-        if let Ok(mut s) = read_json(&sp) {
-            if let Some(so) = s.as_object_mut() {
-                so.insert("junyong_edges".into(), je.clone());
-                write_bytes(&sp, &indent1(&s))?;
-            }
+        // 요약이 아예 없으면(부분 단계 실행) coverage.json 만으로 충분하지만,
+        // 있는데 읽지 못하거나 객체가 아니면 침묵 소실 대신 오류로 드러낸다 (#846 리뷰).
+        if sp.exists() {
+            let mut s = read_json(&sp)?;
+            let so = s.as_object_mut().ok_or("summary.json 이 JSON 객체가 아님")?;
+            so.insert("junyong_edges".into(), je.clone());
+            write_bytes(&sp, &indent1(&s))?;
         }
     }
     b.rep = Some(rep);
@@ -10046,6 +10048,13 @@ mod tests {
 
         // 1b) refs_ok 가 null 이거나 빠진 요약은 인용 검사 통계가 없는 부분 산출물이다 (#846).
         for bad in [
+            // refs_ok 가 refs 보다 크거나 새 통계 키가 음수면 손상된 요약이다 (#846 리뷰).
+            json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 3,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+            json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 2, "refs_fault": -1,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
             json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": null,
                    "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
                    "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
