@@ -208,9 +208,18 @@ fn pop_v(st: &mut Vec<Slot>) -> io::Result<Obj> {
     }
 }
 
+/// 스냅샷 깊이·노드 상한. 공유 DAG 의 지수 전개와 깊은 중첩의 스택 넘침을 오류로 끊는다 (#876).
+const MAX_SNAP_DEPTH: usize = 512;
+const MAX_SNAP_NODES: usize = 1 << 20;
+
 /// 공유 객체(리스트·dict)의 현재 내용을 PV 나무로 뜬다. 스스로를 참조하는 고리는 빈 컨테이너로 끊는다.
-fn snap_obj(o: &Obj, active: &mut Vec<usize>) -> PV {
-    match o {
+/// 깊이·노드 상한을 넘으면 패닉·스택 넘침 대신 오류를 돌려준다.
+fn snap_obj(o: &Obj, active: &mut Vec<usize>, depth: usize, budget: &mut usize) -> io::Result<PV> {
+    if depth > MAX_SNAP_DEPTH || *budget == 0 {
+        return bad("snapshot too deep or too large");
+    }
+    *budget -= 1;
+    Ok(match o {
         Obj::None => PV::None,
         Obj::Bool(b) => PV::Bool(*b),
         Obj::Int(x) => PV::Int(*x),
@@ -218,48 +227,58 @@ fn snap_obj(o: &Obj, active: &mut Vec<usize>) -> PV {
         Obj::Float(f) => PV::Float(*f),
         Obj::Str(s) => PV::Str(s.clone()),
         Obj::Bytes(b) => PV::Bytes(b.clone()),
-        Obj::Tuple(t) => PV::Tuple(t.iter().map(|x| snap_obj(x, active)).collect()),
+        Obj::Tuple(t) => PV::Tuple(
+            t.iter().map(|x| snap_obj(x, active, depth + 1, budget)).collect::<io::Result<_>>()?,
+        ),
         Obj::List(rc) => {
             let id = Rc::as_ptr(rc) as *const () as usize;
             if active.contains(&id) {
-                return PV::List(Vec::new());
+                return Ok(PV::List(Vec::new()));
             }
             active.push(id);
-            let items = rc.borrow().iter().map(|x| snap_obj(x, active)).collect();
+            let items = rc.borrow().iter().map(|x| snap_obj(x, active, depth + 1, budget)).collect::<io::Result<_>>();
             active.pop();
-            PV::List(items)
+            PV::List(items?)
         }
         Obj::Dict(rc) => {
             let id = Rc::as_ptr(rc) as *const () as usize;
             if active.contains(&id) {
-                return PV::Dict(Vec::new());
+                return Ok(PV::Dict(Vec::new()));
             }
             active.push(id);
-            let items = rc.borrow().iter().map(|(k, v)| (snap_obj(k, active), snap_obj(v, active))).collect();
+            let items = rc
+                .borrow()
+                .iter()
+                .map(|(k, v)| Ok((snap_obj(k, active, depth + 1, budget)?, snap_obj(v, active, depth + 1, budget)?)))
+                .collect::<io::Result<_>>();
             active.pop();
-            PV::Dict(items)
+            PV::Dict(items?)
         }
-    }
+    })
 }
 
-fn snap(o: &Obj) -> PV {
-    snap_obj(o, &mut Vec::new())
+fn snap(o: &Obj) -> io::Result<PV> {
+    let mut budget = MAX_SNAP_NODES;
+    snap_obj(o, &mut Vec::new(), 0, &mut budget)
 }
 
-fn key_eq(a: &Obj, b: &Obj) -> bool {
-    match (a, b) {
+fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
+    Ok(match (a, b) {
         (Obj::Str(x), Obj::Str(y)) => x == y,
         (Obj::Int(x), Obj::Int(y)) => x == y,
         (Obj::Bool(x), Obj::Bool(y)) => x == y,
         (Obj::BigInt(x), Obj::BigInt(y)) => x == y,
         (Obj::Float(x), Obj::Float(y)) => x == y,
         (Obj::None, Obj::None) => true,
-        _ => snap(a) == snap(b),
-    }
+        _ => snap(a)? == snap(b)?,
+    })
 }
 
 /// 두 번째 훑기: `(판, dict)` 를 읽으며 dict 항목을 차례로 `f(열쇠, 값)` 에 넘긴다. 판 글을 돌려준다.
 /// `ver_ok(판)` 이 거짓이면 항목을 넘기지 않고 `Ok(None)`.
+/// 값은 바깥 dict 에 삽입되는 시점의 스냅샷이다. 묶음마다 넘기고 버리는 스트리밍이라,
+/// 삽입 뒤 메모 별칭으로 같은 객체를 더 채우는 손으로 만든 피클은 그 뒤 변경이 반영되지 않는다 (#876).
+/// 실제 피클러는 값을 완성한 뒤에야 바깥 dict 에 넣으므로 최종값과 같다.
 pub fn stream_entries(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                       f: &mut dyn FnMut(PV, PV) -> io::Result<()>) -> io::Result<Option<String>> {
     let mut at = (0u64, 0u8);
@@ -426,17 +445,26 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                                 return bad("duplicate top-level key");
                             }
                             let ks = ks.clone();
-                            f(PV::Str(ks), snap(&x))?;
+                            f(PV::Str(ks), snap(&x)?)?;
                         }
                     }
                     Some(Slot::V(Obj::Dict(rc))) => {
-                        let mut d = rc.borrow_mut();
+                        let rc = rc.clone();
                         let mut it = v.into_iter();
                         while let (Some(k), Some(x)) = (it.next(), it.next()) {
-                            if let Some(e) = d.iter_mut().find(|(a, _)| key_eq(a, &k)) {
-                                e.1 = x;
-                            } else {
-                                d.push((k, x));
+                            // 키가 대상 dict 자신이거나 대상을 품으면 key_eq 의 snap 이 같은
+                            // RefCell 을 다시 빌리므로, 위치 탐색은 borrow_mut 밖에서 한다 (#876).
+                            let mut pos = None;
+                            for (i, (a, _)) in rc.borrow().iter().enumerate() {
+                                if key_eq(a, &k)? {
+                                    pos = Some(i);
+                                    break;
+                                }
+                            }
+                            let mut d = rc.borrow_mut();
+                            match pos {
+                                Some(i) => d[i].1 = x,
+                                None => d.push((k, x)),
                             }
                         }
                     }
@@ -805,5 +833,91 @@ mod tests {
         let got = collect(&p).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, PV::List(vec![PV::List(vec![])]));
+    }
+
+    #[test]
+    fn self_referential_dict_key_does_not_panic() {
+        // inner dict 를 자기 자신을 키로 두 번 넣는다. 기존 항목이 있어야 키 비교 경로를 탄다 (#876).
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}'); // Top
+        b.push(b'}'); // inner dict
+        b.push(b'q');
+        b.push(0);
+        b.push(b'(');
+        enc(&mut b, &PV::Str("a".into()));
+        enc(&mut b, &PV::Int(1));
+        b.push(b'u'); // inner["a"] = 1
+        b.push(b'h');
+        b.push(0);
+        enc(&mut b, &PV::Int(2));
+        b.push(b's'); // inner[inner] = 2
+        b.push(b'(');
+        b.push(b'h');
+        b.push(0);
+        enc(&mut b, &PV::Int(3));
+        b.push(b'u'); // inner[inner] = 3 (기존 자기 키와 비교)
+        b.push(b'0'); // POP inner
+        enc(&mut b, &PV::Str("k".into()));
+        b.push(b'h');
+        b.push(0);
+        b.push(b's'); // Top["k"] = inner
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("selfkey", &b);
+        let got = collect(&p).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].1,
+            PV::Dict(vec![
+                (PV::Str("a".into()), PV::Int(1)),
+                (PV::Dict(vec![]), PV::Int(3)),
+            ])
+        );
+    }
+
+    #[test]
+    fn snapshot_depth_and_dag_limits_error_instead_of_overflow() {
+        // 깊은 튜플 중첩: 상한에서 오류로 끊긴다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        enc(&mut b, &PV::Str("k".into()));
+        enc(&mut b, &PV::Int(1));
+        for _ in 0..600 {
+            b.push(0x85); // TUPLE1
+        }
+        b.extend_from_slice(&[b's', 0x86, b'.']);
+        let p = tmp_pickle("deep", &b);
+        assert!(collect(&p).is_err(), "깊은 중첩은 스택 넘침이 아니라 오류여야 함");
+
+        // 공유 DAG: a_{i+1} = [a_i, a_i] 를 메모로 쌓으면 전개 노드가 지수로 는다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        b.push(b']');
+        b.push(b'q');
+        b.push(0);
+        enc(&mut b, &PV::Int(1));
+        b.push(b'a'); // a0 = [1]
+        b.push(b'0');
+        for i in 1..22u8 {
+            b.push(b']');
+            b.push(b'q');
+            b.push(i);
+            b.push(b'(');
+            b.push(b'h');
+            b.push(i - 1);
+            b.push(b'h');
+            b.push(i - 1);
+            b.push(b'e'); // a_i = [a_{i-1}, a_{i-1}]
+            b.push(b'0');
+        }
+        enc(&mut b, &PV::Str("k".into()));
+        b.push(b'h');
+        b.push(21);
+        b.push(b's');
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("dag", &b);
+        assert!(collect(&p).is_err(), "공유 DAG 전개는 노드 상한에서 오류여야 함");
     }
 }

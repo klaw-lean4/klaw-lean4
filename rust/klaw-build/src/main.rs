@@ -379,6 +379,7 @@ fn hash_tag(parts: &[&[u8]]) -> String {
 fn kb_terms_salt(kb_terms_env: Option<&std::ffi::OsStr>) -> Vec<u8> {
     let Some(os) = kb_terms_env else { return Vec::new() };
     let Some(p) = os.to_str() else {
+        eprintln!("[주의] KLAW_KB_TERMS 값이 UTF-8 이 아닙니다 — 하위 런타임은 미지정으로 봅니다");
         let mut s = b"err:notutf8:".to_vec();
         #[cfg(unix)]
         {
@@ -393,8 +394,9 @@ fn kb_terms_salt(kb_terms_env: Option<&std::ffi::OsStr>) -> Vec<u8> {
     if p.is_empty() {
         return Vec::new();
     }
-    let low = p.to_ascii_lowercase();
-    if matches!(low.as_str(), "0" | "off" | "false") {
+    // 끄기 표기는 하위 런타임(kterm env_rules)과 똑같이 소문자 정확 일치만 받는다.
+    // "OFF" 등은 런타임이 파일 경로로 읽다 실패하므로 여기서도 끄기로 보지 않는다 (#876).
+    if matches!(p, "0" | "off" | "false") {
         return b"__kb_terms_off__".to_vec();
     }
     match fs::read(p) {
@@ -404,6 +406,7 @@ fn kb_terms_salt(kb_terms_env: Option<&std::ffi::OsStr>) -> Vec<u8> {
             s
         }
         Err(err) => {
+            eprintln!("[주의] KLAW_KB_TERMS 파일을 읽지 못했습니다 ({p}: {err}) — 하위 런타임도 같은 이유로 실패합니다");
             let mut s = format!("err:{:?}:", err.kind()).into_bytes();
             s.extend_from_slice(p.as_bytes());
             s
@@ -513,26 +516,12 @@ fn native_probe(rust_root: &Path) -> R<Value> {
 }
 
 /// 영속 캐시 항목을 쓰는 동안 잡아 두는 잠금(#865). 잠긴 버전은 GC 가 지우지 않는다.
+/// 표준 라이브러리 파일 잠금(Rust 1.89+)을 써서 플랫폼마다 다른 센티넬·공유 모드
+/// 의미 차이와 비유닉스 stale 잠금 파일 문제를 없앤다 (#876).
 #[derive(Default)]
 struct CacheLease {
-    #[cfg(any(unix, windows))]
     files: Vec<File>,
-    #[cfg(not(any(unix, windows)))]
-    paths: Vec<PathBuf>,
 }
-
-#[cfg(unix)]
-fn flock_nonblock(f: &File, op: i32) -> bool {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    unsafe { flock(f.as_raw_fd(), op) == 0 }
-}
-
-const LOCK_SH: i32 = 1;
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
 
 fn cache_lock_path(cache_dir: &Path, item_name: &str) -> R<PathBuf> {
     let d = cache_dir.join(".locks");
@@ -540,120 +529,106 @@ fn cache_lock_path(cache_dir: &Path, item_name: &str) -> R<PathBuf> {
     Ok(d.join(format!("{item_name}.lock")))
 }
 
+/// 사용 잠금 대기 상한. 배타 잠금 보유자는 GC 삭제뿐이고 GC 는 기다리지 않으므로
+/// 교착은 없고, 큰 sem 캐시 삭제(수 분) 동안 기다리는 쪽이 맞다 (#876).
+const CACHE_USE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// 이 빌드가 쓰는 캐시 버전에 공유 사용 잠금을 잡는다. GC 는 이 잠금이 잡힌 항목을 건너뛴다.
 fn acquire_cache_use_lock(cache_dir: &Path, item_name: &str) -> R<CacheLease> {
+    acquire_cache_use_lock_timeout(cache_dir, item_name, CACHE_USE_LOCK_TIMEOUT)
+}
+
+fn acquire_cache_use_lock_timeout(
+    cache_dir: &Path,
+    item_name: &str,
+    timeout: std::time::Duration,
+) -> R<CacheLease> {
     let lock_p = cache_lock_path(cache_dir, item_name)?;
-    #[cfg(unix)]
-    {
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_p)
-            .map_err(|x| format!("캐시 사용 잠금 {}: {x}", lock_p.display()))?;
-        for _ in 0..200 {
-            if flock_nonblock(&f, LOCK_SH | LOCK_NB) {
-                return Ok(CacheLease { files: vec![f] });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        Err(format!("캐시 사용 잠금을 얻지 못했습니다: {}", lock_p.display()))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        for _ in 0..200 {
-            match fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .share_mode(1 | 2)
-                .open(&lock_p)
-            {
-                Ok(f) => return Ok(CacheLease { files: vec![f] }),
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            }
-        }
-        Err(format!("캐시 사용 잠금을 얻지 못했습니다: {}", lock_p.display()))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        for _ in 0..200 {
-            match fs::OpenOptions::new().create_new(true).write(true).open(&lock_p) {
-                Ok(f) => {
-                    drop(f);
-                    return Ok(CacheLease { paths: vec![lock_p] });
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_p)
+        .map_err(|x| format!("캐시 사용 잠금 {}: {x}", lock_p.display()))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut warned = false;
+    loop {
+        match f.try_lock_shared() {
+            Ok(()) => return Ok(CacheLease { files: vec![f] }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "캐시 사용 잠금을 얻지 못했습니다 ({}초 대기): {}",
+                        timeout.as_secs(),
+                        lock_p.display()
+                    ));
                 }
-                Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                if !warned && timeout > std::time::Duration::from_secs(5) {
+                    warned = true;
+                    eprintln!("[주의] 다른 빌드의 캐시 정리가 끝나기를 기다립니다: {}", lock_p.display());
                 }
-                Err(x) => return Err(format!("캐시 사용 잠금 {}: {x}", lock_p.display())),
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(x)) => {
+                return Err(format!("캐시 사용 잠금 {}: {x}", lock_p.display()));
             }
         }
-        Err(format!("캐시 사용 잠금을 얻지 못했습니다: {}", lock_p.display()))
     }
 }
 
 impl CacheLease {
     fn merge(&mut self, mut other: CacheLease) {
-        #[cfg(any(unix, windows))]
         self.files.append(&mut other.files);
-        #[cfg(not(any(unix, windows)))]
-        self.paths.append(&mut other.paths);
-    }
-}
-
-impl Drop for CacheLease {
-    fn drop(&mut self) {
-        #[cfg(not(any(unix, windows)))]
-        for p in &self.paths {
-            let _ = fs::remove_file(p);
-        }
     }
 }
 
 /// GC 가 후보 항목을 지우기 전에 배타 잠금을 잡아 본다. 다른 빌드가 쓰는 중이면 None.
+/// 사용 중이 아닌 오류(권한 등)는 None 으로 접지 않고 오류로 올려 GC 가 조용히
+/// 영원히 건너뛰지 않게 한다 (#876).
 fn try_lock_cache_for_delete(cache_dir: &Path, item_name: &str) -> R<Option<CacheLease>> {
     let lock_p = cache_lock_path(cache_dir, item_name)?;
-    #[cfg(unix)]
-    {
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_p)
-            .map_err(|x| format!("캐시 잠금 {}: {x}", lock_p.display()))?;
-        if flock_nonblock(&f, LOCK_EX | LOCK_NB) {
-            Ok(Some(CacheLease { files: vec![f] }))
-        } else {
-            Ok(None)
-        }
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_p)
+        .map_err(|x| format!("캐시 잠금 {}: {x}", lock_p.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(CacheLease { files: vec![f] })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(x)) => Err(format!("캐시 잠금 {}: {x}", lock_p.display())),
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        match fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&lock_p)
-        {
-            Ok(f) => Ok(Some(CacheLease { files: vec![f] })),
-            Err(_) => Ok(None),
+}
+
+/// 명시 `--parse-cache` 항목을 영속 캐시 준비(GC 포함)보다 먼저 잠근다 (#876).
+/// 준비가 끝날 때까지 잠그지 않으면 그 사이 다른 빌드의 GC 가 옛 버전을 지울 수 있다.
+/// 잠금 실패는 읽기 전용 캐시 보호를 잃을 뿐 오답이 아니므로 경고하고 계속한다
+/// (읽기 전용 파일시스템의 캐시처럼 `.locks` 를 만들 수 없는 정상 사용을 막지 않는다).
+fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool) -> CacheLease {
+    let mut lease = CacheLease::default();
+    let mut seen: HashSet<(PathBuf, String)> = HashSet::new();
+    for item in parse_cache.into_iter().flat_map(|pc| pc.split(',')).map(str::trim).filter(|x| !x.is_empty()) {
+        let path = Path::new(item);
+        let (Some(parent), Some(name)) = (
+            path.parent().filter(|x| !x.as_os_str().is_empty()),
+            path.file_name().and_then(|x| x.to_str()),
+        ) else {
+            continue;
+        };
+        if !(has_cache_dir || name.starts_with("parse_v_")) || !parent.is_dir() {
+            continue;
         }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        match fs::OpenOptions::new().create_new(true).write(true).open(&lock_p) {
-            Ok(f) => {
-                drop(f);
-                Ok(Some(CacheLease { paths: vec![lock_p] }))
+        if !seen.insert((parent.to_path_buf(), name.to_string())) {
+            continue;
+        }
+        match acquire_cache_use_lock(parent, name) {
+            Ok(l) => lease.merge(l),
+            Err(x) => {
+                eprintln!("[주의] 파싱 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({item}): {x}");
             }
-            Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(x) => Err(format!("캐시 잠금 {}: {x}", lock_p.display())),
         }
     }
+    lease
 }
 
 /// 영속 캐시 디렉터리에서 `prefix` 로 시작하는 버전별 항목 중 최신 `keep` 개만 남기고 정리한다 (#387).
@@ -1006,6 +981,17 @@ fn detc_basis_date(raw: &str) -> R<String> {
     }
 }
 
+/// 기준일 확정 지점 가드 (#876). `--date`·경로 날짜는 이미 검증되지만,
+/// 무효 기준일이 새어 들어오면 전부 시행 중으로 해석되지 않게 확정 지점에서 막는다.
+/// 빈 기준일의 기존 의미(기준 없음)는 유지한다.
+fn check_basis_date(s: &str) -> R<()> {
+    if s.is_empty() || valid_ymd(s) {
+        Ok(())
+    } else {
+        Err(format!("기준일이 실제 날짜(YYYYMMDD)가 아닙니다: '{s}'"))
+    }
+}
+
 fn normpath(p: &str) -> Vec<String> {
     let abs = p.starts_with('/');
     let mut parts: Vec<String> = Vec::new();
@@ -1156,9 +1142,9 @@ fn write_bytes(p: &Path, b: &[u8]) -> R<()> {
     fs::write(p, b).map_err(|x| format!("{}: {x}", p.display()))
 }
 
-/// 상태 파일을 임시 파일에 쓰고 이름을 바꿔 원자적으로 갱신한다. 실패하면 임시 파일을 지우고,
-/// 이전 성공 상태가 남지 않도록 기존 상태 파일도 지운 뒤 오류를 돌려준다 (#865).
-fn write_status_atomic(path: &Path, data: &[u8]) -> R<()> {
+/// 산출물을 임시 파일에 쓰고 이름을 바꿔 원자적으로 갱신한다.
+/// 실패해도 기존 산출물은 보존한다 (#876).
+fn write_atomic(path: &Path, data: &[u8]) -> R<()> {
     let tmp = unique_tmp_path(path);
     let res: R<()> = (|| {
         let mut f = create_new_file(&tmp)?;
@@ -1170,10 +1156,18 @@ fn write_status_atomic(path: &Path, data: &[u8]) -> R<()> {
     })();
     if let Err(msg) = res {
         let _ = fs::remove_file(&tmp);
-        let _ = fs::remove_file(path);
         return Err(format!("{}: {msg}", path.display()));
     }
     Ok(())
+}
+
+/// 상태 파일용: 실패하면 이전 성공 상태가 남지 않도록 기존 상태 파일도 지운다 (#865).
+/// 동시 실행에서 다른 쪽이 방금 쓴 상태까지 지울 수 있으나 상태 파일은 마지막
+/// 기록이 이기는 값이라 산출물과 달리 무효화가 보존보다 안전하다.
+fn write_status_atomic(path: &Path, data: &[u8]) -> R<()> {
+    write_atomic(path, data).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
 }
 
 fn lines(p: &Path) -> R<BufReader<File>> {
@@ -1328,9 +1322,10 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
                 eprintln!("[주의] --files-sha 해시 꼴이 달라 대조표를 쓰지 않습니다 ({part}: {k})");
                 return None;
             };
-            // 대조표 파일보다 나중에 수정된 원문 XML 은 옛 해시를 쓰지 않고 다시 해시하게 한다 (#865).
+            // 대조표 파일과 같거나 나중에 수정된 원문 XML 은 옛 해시를 쓰지 않고 다시 해시하게 한다 (#865).
+            // 같은 틱에 다시 쓰였거나 시각이 보존된 파일도 낡은 해시를 재사용하지 않는다 (#876).
             if let (Some(tm), Ok(fm)) = (table_mtime, fs::metadata(orig).and_then(|m| m.modified())) {
-                if fm > tm {
+                if fm >= tm {
                     continue;
                 }
             }
@@ -1426,37 +1421,22 @@ impl Build {
             .cache_dir
             .clone()
             .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
-        let mut cache_lease = CacheLease::default();
+        // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876).
+        let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some());
         if let Some(cd) = &cache_dir_str {
             if cd.contains(',') {
                 return Err("--cache-dir / KLAW_CACHE_DIR 경로에는 쉼표(,)를 쓸 수 없습니다".into());
             }
             let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
-            cache_lease = prepare_persistent_cache(
+            cache_lease.merge(prepare_persistent_cache(
                 Path::new(cd),
                 Path::new(&a.out),
                 &mut a.parse_cache,
                 &pver,
                 &sver,
                 2,
-            )?;
-        }
-        // 다른 빌드가 넘긴 영속 파싱 캐시(`parse_v_*.pkl`)는 `--cache-dir` 지정 여부와 무관하게 쓰는 동안 잠가 GC 대상에서 뺀다 (#865).
-        if let Some(pc) = &a.parse_cache {
-            for item in pc.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-                let path = Path::new(item);
-                if let (Some(parent), Some(name)) = (
-                    path.parent().filter(|x| !x.as_os_str().is_empty()),
-                    path.file_name().and_then(|x| x.to_str()),
-                ) {
-                    if (cache_dir_str.is_some() || name.starts_with("parse_v_")) && parent.is_dir() {
-                        if let Ok(l) = acquire_cache_use_lock(parent, name) {
-                            cache_lease.merge(l);
-                        }
-                    }
-                }
-            }
+            )?);
         }
         let files = xml_files(&a.raw)?;
         let ctx_files = xml_files(&a.context)?;
@@ -1473,6 +1453,7 @@ impl Build {
         if !detc_dirs.is_empty() && eff_date.is_empty() {
             eff_date = detc_basis_date(&a.raw)?;
         }
+        check_basis_date(&eff_date)?;
         let np_layer = if a.no_sem { None } else { Some(env.pv("np_avail").as_bool().unwrap_or(false)) };
         let opt_s = |s: &str| Value::String(s.to_string());
         let mut sig_v = vec![
@@ -3757,6 +3738,8 @@ fn lake_task_enabled(lake: bool, no_lean_kind: bool) -> bool {
 }
 
 const DEFAULT_ORDIN_SHARD_MAX: usize = 45_000;
+/// 일반 kdocs 문서군 샤드 상한 하한. 경고 문구와 조건이 이 값을 공유한다 (#876).
+const DOC_SHARD_FLOOR: usize = 25_000;
 
 /// 비법령(`kdocs`) 문서군별 `klaw-build full` 자동 샤딩 상한 (#549).
 /// - `ordin_shard_max == 0` 이면 샤딩 비활성(`0`).
@@ -3771,7 +3754,7 @@ fn doc_shard_max_for(kind: &str, ordin_shard_max: usize) -> usize {
     match kind {
         "eflaw_history" => ordin_shard_max.min(10_000),
         "ttSpecialDecc" | "ordinbyl" | "nlrc" | "prec" => ordin_shard_max.min(15_000),
-        _ => ordin_shard_max.max(25_000),
+        _ => ordin_shard_max.max(DOC_SHARD_FLOOR),
     }
 }
 
@@ -3865,7 +3848,8 @@ fn extract_region(path: &str) -> String {
     let mut window: Vec<u8> = Vec::new();
     let mut content: Vec<u8> = Vec::new();
     // 0: 여는 태그 찾기, 1: 여는 태그 끝 '>' 찾기, 2: 닫는 태그까지 내용 모으기,
-    // 3: 바깥 XML 주석('-->') 건너뛰기, 4: 바깥 CDATA(']]>') 건너뛰기, 5: 안쪽 CDATA(']]>') 모으기
+    // 3: 바깥 XML 주석('-->') 건너뛰기, 4: 바깥 CDATA(']]>') 건너뛰기, 5: 안쪽 CDATA(']]>') 모으기,
+    // 6: 안쪽 XML 주석('-->') 모으기 (주석이 닫는 태그를 품어도 본문이 잘리지 않게, #876)
     let mut state: u8 = 0;
     let mut quote: Option<u8> = None;
     let mut last_non_ws: Option<u8> = None;
@@ -4033,9 +4017,41 @@ fn extract_region(path: &str) -> String {
                     }
                     break;
                 }
+                6 => {
+                    if let Some(rel) = find_sub(&window, b"-->") {
+                        content.extend_from_slice(&window[..rel + 3]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..rel + 3);
+                        state = 2;
+                        continue;
+                    }
+                    if window.len() > 2 {
+                        let cut = window.len() - 2;
+                        content.extend_from_slice(&window[..cut]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..cut);
+                    }
+                    break;
+                }
                 _ => {
                     let p_cdata = find_sub(&window, b"<![CDATA[");
+                    let p_comment = find_sub(&window, b"<!--");
                     let p_close = find_sub(&window, close);
+                    if let Some(c_pos) = p_comment.filter(|&cp| {
+                        p_close.map_or(true, |cl| cp < cl) && p_cdata.map_or(true, |cd| cp < cd)
+                    }) {
+                        content.extend_from_slice(&window[..c_pos + 4]);
+                        if content.len() > (1 << 20) {
+                            return "_other".into();
+                        }
+                        window.drain(..c_pos + 4);
+                        state = 6;
+                        continue;
+                    }
                     if let Some(c_pos) = p_cdata.filter(|&cp| p_close.map_or(true, |cl| cp < cl)) {
                         content.extend_from_slice(&window[..c_pos + 9]);
                         if content.len() > (1 << 20) {
@@ -4099,7 +4115,8 @@ fn extract_region(path: &str) -> String {
 
 /// 자치법규 XML 목록을 지자체(<지자체기관명>) 단위로 묶어 크기가 고른 샤드 묶음들로 나눈다.
 /// 단일 지자체(또는 `_other`)가 `max_files` 를 초과하면 `max_files` 크기의 청크로 분할해 균형 배치한다.
-/// 어떤 그룹을 넣어도 상한 `max_files` 를 넘지 않는 가장 작은 빈에 넣고, 없으면 새 빈을 만든다 (#865).
+/// 상한 `max_files` 를 넘지 않으면서 남는 공간이 가장 작은 빈(best-fit)에 넣고,
+/// 없으면 새 빈을 만든다 (#865, #876).
 fn pack_region_shards(files_with_region: Vec<(String, String)>, max_files: usize) -> Vec<Vec<String>> {
     if files_with_region.is_empty() {
         return Vec::new();
@@ -4131,7 +4148,7 @@ fn pack_region_shards(files_with_region: Vec<(String, String)>, max_files: usize
         let mut best: Option<usize> = None;
         for (idx, b) in bins.iter().enumerate() {
             if b.len() + files.len() <= max_files {
-                if best.map_or(true, |bi| b.len() < bins[bi].len()) {
+                if best.map_or(true, |bi| b.len() > bins[bi].len()) {
                     best = Some(idx);
                 }
             }
@@ -4372,7 +4389,8 @@ fn edition_rank_parts(
     // 부분·무효 시행일은 시행 중으로 단정하지 않고 순위 키도 비워, 정상 판본보다 앞서지 못하게 한다 (#865).
     let eff = if eff_valid { eff_digits } else { String::new() };
     let basis_ok = basis_date.len() == 8 && valid_ymd(basis_date);
-    let in_effect = eff_valid && (basis_date.is_empty() || !basis_ok || eff.as_str() <= basis_date);
+    // 무효 기준일은 전부 시행 중으로 단정하지 않는다. 빈 기준일만 기준 없음으로 본다 (#876).
+    let in_effect = eff_valid && (basis_date.is_empty() || (basis_ok && eff.as_str() <= basis_date));
     let prom_s = prom
         .and_then(|a| {
             if a.len() == 3 && (0..=9999).contains(&a[0]) && (1..=12).contains(&a[1]) && (1..=31).contains(&a[2]) {
@@ -5510,6 +5528,10 @@ fn run_full(argv: &[String]) -> i32 {
             date = path_date(name);
         }
     }
+    if let Err(msg) = check_basis_date(&date) {
+        eprintln!("klaw-build full: {msg}");
+        return 2;
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => { eprintln!("klaw-build full: current_exe: {e}"); return 1; }
@@ -5984,8 +6006,8 @@ fn run_full(argv: &[String]) -> i32 {
                     && dfiles.len() > ordin_shard_max
                 {
                     eprintln!(
-                        "[주의] {kind} 샤드 상한은 {} (지정한 --ordin-shard-max {} 는 하한 25,000 보다 작아 그대로 쓰지 않습니다)",
-                        doc_shard_max, ordin_shard_max
+                        "[주의] {kind} 샤드 상한은 {} (지정한 --ordin-shard-max {} 는 하한 {} 보다 작아 그대로 쓰지 않습니다)",
+                        doc_shard_max, ordin_shard_max, DOC_SHARD_FLOOR
                     );
                 }
                 if dfiles.len() > doc_shard_max {
@@ -6336,7 +6358,8 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
     match prepare_ordinance_delegations_impl(exe, law_dir, out_jsonl, basis_date, jobs) {
         Ok(()) => 0,
         Err(msg) => {
-            let _ = fs::remove_file(out_jsonl);
+            // 실패해도 기존 산출물은 보존한다. 후속 ordin 작업은 이 작업에 의존하므로
+            // 실패 시 막히고, 오래된 파일이 조용히 쓰이지 않는다 (#876).
             eprintln!("ord_deleg: {msg}");
             1
         }
@@ -6346,6 +6369,7 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
 /// 자치법규 위임 준비 (#865): 출력 부모 디렉터리를 먼저 만들고, 쓰기·flush·자식 출력 파싱 오류를
 /// 조용히 넘기지 않고 실패로 낸다. 결과 파일은 임시 파일에 써서 원자적으로 바꾼다.
 fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Path, basis_date: &str, jobs: usize) -> R<()> {
+    check_basis_date(basis_date)?;
     let parent = match out_jsonl.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -6353,7 +6377,7 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     fs::create_dir_all(parent).map_err(|x| format!("create_dir_all {}: {x}", parent.display()))?;
     let files = xml_files(law_dir)?;
     if files.is_empty() {
-        write_status_atomic(out_jsonl, b"")?;
+        write_atomic(out_jsonl, b"")?;
         return Ok(());
     }
     let tmp = make_unique_dir(parent, "_ord_deleg_tmp-")?;
@@ -6503,14 +6527,14 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
         return Err(format!("klaw-sem exit {st_sem}"));
     }
     let produced = tmp.join("ordinance_delegations.jsonl");
-    if produced.exists() {
-        if let Err(rename_err) = fs::rename(&produced, out_jsonl) {
-            // 다른 파일 시스템 등으로 rename 이 안 되면 내용을 읽어 원자적으로 다시 쓴다.
-            let bytes = fs::read(&produced).map_err(|x| format!("ordinance_delegations 읽기: {x}"))?;
-            write_status_atomic(out_jsonl, &bytes).map_err(|x| format!("{rename_err}: {x}"))?;
-        }
-    } else {
-        write_status_atomic(out_jsonl, b"")?;
+    // 종료 코드 0 인데 산출이 없으면 "위임 없음"(빈 파일)과 구분해 실패로 낸다 (#876).
+    if !produced.is_file() {
+        return Err(format!("klaw-sem exit 0 인데 산출 파일이 없습니다: {}", produced.display()));
+    }
+    if let Err(rename_err) = fs::rename(&produced, out_jsonl) {
+        // 다른 파일 시스템 등으로 rename 이 안 되면 내용을 읽어 원자적으로 다시 쓴다.
+        let bytes = fs::read(&produced).map_err(|x| format!("ordinance_delegations 읽기: {x}"))?;
+        write_atomic(out_jsonl, &bytes).map_err(|x| format!("{rename_err}: {x}"))?;
     }
     Ok(())
 }
@@ -7594,6 +7618,8 @@ mod tests {
         }
         assert_eq!(doc_shard_max_for("lstrmRltJo", DEFAULT_ORDIN_SHARD_MAX), DEFAULT_ORDIN_SHARD_MAX);
         assert_eq!(doc_shard_max_for("lstrmAI", 20_000), 25_000);
+        // 30,000 지정 시 상한이 그대로라 하한 경고 조건(doc > ordin)이 성립하지 않는다 (#876)
+        assert_eq!(doc_shard_max_for("lstrmAI", 30_000), 30_000);
 
         // 사용자가 더 작은 --ordin-shard-max 를 지정하면 중량 코퍼스도 그 상한을 존중한다
         assert_eq!(doc_shard_max_for("eflaw_history", 4_000), 4_000);
@@ -8187,6 +8213,16 @@ mod tests {
         assert!(!r.1, "숫자 시행일·비정수 공포일은 시행 중으로 보지 않는다");
         assert_eq!(r.2, "");
         assert_eq!(r.3, "");
+        // 무효 기준일은 전부 시행 중으로 해석하지 않는다. 빈 기준일은 기존 의미 유지 (#876)
+        let bad_basis = edition_rank_parts(true, "20990101", None, "999.xml", "20261301");
+        assert!(!bad_basis.1, "무효 기준일에서 미래 판본이 시행 중이면 안 됨");
+        let no_basis = edition_rank_parts(true, "20990101", None, "999.xml", "");
+        assert!(no_basis.1, "빈 기준일은 기준 없음으로 본다");
+        assert!(check_basis_date("20261301").is_err());
+        assert!(check_basis_date("").is_ok());
+        assert!(check_basis_date("20261218").is_ok());
+        assert!(parse_ymd("20261301").is_err());
+        assert!(detc_basis_date("/snap/20261301/law").is_err());
     }
 
     #[test]
@@ -8238,9 +8274,14 @@ mod tests {
         let (_, s_content, _, _, _) = compute_cache_versions(false, None, Some(same_text.as_os_str()));
         assert_ne!(s_missing, s_content, "읽기 실패 소금과 같은 내용의 파일 소금이 충돌하면 안 됨");
         let (_, s_off, _, _, _) = compute_cache_versions(false, None, Some(OsStr::new("off")));
-        for v in ["OFF", "Off", "FALSE", "False", "0"] {
+        for v in ["0", "false"] {
             let (_, sx, _, _, _) = compute_cache_versions(false, None, Some(OsStr::new(v)));
-            assert_eq!(sx, s_off, "대문자/혼합 표기도 끄기로 인식: {v}");
+            assert_eq!(sx, s_off, "소문자 끄기 표기: {v}");
+        }
+        // 하위 런타임(kterm)은 대문자 표기를 파일 경로로 읽으므로 끄기로 보지 않는다 (#876)
+        for v in ["OFF", "Off", "FALSE", "False"] {
+            let (_, sx, _, _, _) = compute_cache_versions(false, None, Some(OsStr::new(v)));
+            assert_ne!(sx, s_off, "대문자 표기는 끄기가 아님: {v}");
         }
         assert_ne!(s_off, s_unset);
         let _ = fs::remove_dir_all(&dir);
@@ -8329,6 +8370,16 @@ mod tests {
         let bins2 = pack_region_shards(items2, 10);
         assert!(bins2.iter().all(|b| !b.is_empty() && b.len() <= 10));
         assert_eq!(bins2.iter().map(|b| b.len()).sum::<usize>(), total2);
+        // best-fit: 5·4·3·2·2 상한 8 은 빈 2개(8·8)여야 한다. worst-fit 은 3개였다 (#876)
+        let mut items3 = Vec::new();
+        for (gi, sz) in [5usize, 4, 3, 2, 2].iter().enumerate() {
+            for i in 0..*sz {
+                items3.push((format!("k{gi}_{i}.xml"), format!("q{gi}")));
+            }
+        }
+        let bins3 = pack_region_shards(items3, 8);
+        assert_eq!(bins3.len(), 2, "best-fit 이면 빈 2개: {:?}", bins3.iter().map(|b| b.len()).collect::<Vec<_>>());
+        assert!(bins3.iter().all(|b| b.len() == 8));
     }
 
     #[test]
@@ -8400,6 +8451,49 @@ mod tests {
         assert_eq!(parse_names.len(), 2, "{parse_names:?}");
         assert!(parse_names.contains(&"parse_v_curp.pkl".to_string()));
         assert!(parse_names.contains(&"parse_v_0000000000000003.pkl".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_876_cache_use_lock_waits_for_gc_and_times_out() {
+        let dir = mk_temp_dir("876_cache_lock");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        // GC 배타 잠금이 1초 넘게 잡혀 있어도 사용 잠금은 기다렸다 얻는다 (#876)
+        let guard = try_lock_cache_for_delete(&cache, "sem_v_0000000000000009").unwrap().unwrap();
+        let cache2 = cache.clone();
+        let h = std::thread::spawn(move || {
+            acquire_cache_use_lock_timeout(&cache2, "sem_v_0000000000000009", std::time::Duration::from_secs(10))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        drop(guard);
+        assert!(h.join().unwrap().is_ok(), "GC 삭제가 끝난 뒤 사용 잠금을 얻어야 함");
+        // 상한을 넘기면 경로를 담은 오류
+        let _guard2 = try_lock_cache_for_delete(&cache, "sem_v_0000000000000008").unwrap().unwrap();
+        let err = match acquire_cache_use_lock_timeout(
+            &cache,
+            "sem_v_0000000000000008",
+            std::time::Duration::from_millis(100),
+        ) {
+            Ok(_) => panic!("배타 잠금이 잡힌 동안 사용 잠금이 성공하면 안 됨"),
+            Err(x) => x,
+        };
+        assert!(err.contains("sem_v_0000000000000008"), "{err}");
+        // 명시 파싱 캐시 잠금: 같은 항목 중복은 한 번만, 잠긴 옛 버전은 GC 에서 남는다
+        for v in ["0000000000000001", "0000000000000003"] {
+            fs::write(cache.join(format!("parse_v_{v}.pkl")), v).unwrap();
+        }
+        let pc = format!(
+            "{0},{0}",
+            cache.join("parse_v_0000000000000003.pkl").to_string_lossy()
+        );
+        let lease = lock_explicit_parse_caches(Some(&pc), false);
+        assert_eq!(lease.files.len(), 1, "같은 항목은 한 번만 잠근다");
+        fs::write(cache.join("parse_v_curp.pkl"), b"cur").unwrap();
+        gc_cache_versions(&cache, "parse_v_", "parse_v_curp.pkl", 1);
+        assert!(cache.join("parse_v_0000000000000003.pkl").is_file(), "잠긴 옛 버전은 남아야 함");
+        assert!(!cache.join("parse_v_0000000000000001.pkl").exists(), "잠기지 않은 옛 버전은 지워져야 함");
+        drop(lease);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8537,10 +8631,26 @@ mod tests {
 
         write_exec_script(&bin.join("klaw-xml"), "#!/bin/sh\nexit 3\n");
         assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
-        assert!(!out.exists(), "실패한 ord_deleg 뒤에 이전 결과 파일이 남으면 안 됨");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap().trim(),
+            "{\"ok\":true}",
+            "실패한 ord_deleg 뒤에도 이전 산출물은 보존되어야 함 (#876)"
+        );
         mock_xml("good");
         write_exec_script(&bin.join("klaw-sem"), "#!/bin/sh\nexit 4\n");
         assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "{\"ok\":true}");
+        // klaw-sem 종료 0 인데 산출 파일이 없으면 빈 성공이 아니라 실패 (#876)
+        write_exec_script(&bin.join("klaw-sem"), "#!/bin/sh\nexit 0\n");
+        assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "{\"ok\":true}");
+        // 빈 산출 파일을 만들면 위임 없음으로 성공하고 기존 파일이 교체된다
+        write_exec_script(
+            &bin.join("klaw-sem"),
+            "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift; fi; shift; done\n: > \"$out/ordinance_delegations.jsonl\"\nexit 0\n",
+        );
+        assert_eq!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "");
         // 행 수가 입력 XML 수와 다르면(조용히 잘린 출력) 종료 코드 0 이어도 실패해야 한다
         write_exec_script(&bin.join("klaw-xml"), "#!/bin/sh\nexit 0\n");
         write_exec_script(&bin.join("klaw-sem"), mock_sem_good);
@@ -8584,6 +8694,22 @@ mod tests {
         fs::write(&reg_self, "<x><!-- <지자체기관명>가짜</지자체기관명> --><지자체기관명 코드=\"00\"/><메모>본문</메모></x>").unwrap();
         assert_eq!(extract_region(&reg_self.to_string_lossy()), "_other");
 
+        // 본문 안 주석이 닫는 태그를 품어도 본문이 잘리지 않는다 (#876)
+        let reg_inner_comment = dir.join("inner_comment.xml");
+        fs::write(
+            &reg_inner_comment,
+            "<x><지자체기관명><!-- </지자체기관명> -->서울특별시</지자체기관명></x>",
+        )
+        .unwrap();
+        assert_eq!(extract_region(&reg_inner_comment.to_string_lossy()), "서울특별시");
+        let reg_inner_comment2 = dir.join("inner_comment2.xml");
+        fs::write(
+            &reg_inner_comment2,
+            "<x><지자체기관명>서울<!-- </지자체기관명> -->특별시</지자체기관명></x>",
+        )
+        .unwrap();
+        assert_eq!(extract_region(&reg_inner_comment2.to_string_lossy()), "서울특별시");
+
         let reg_after_self = dir.join("after_self_close.xml");
         fs::write(
             &reg_after_self,
@@ -8615,6 +8741,13 @@ mod tests {
         fs::write(&xml_p, b"<updated/>").unwrap();
         let wanted = vec![xml_p.to_string_lossy().into_owned()];
         assert!(load_files_sha(&tbl_p.to_string_lossy(), &wanted).is_none(), "수정된 파일의 옛 해시는 버려야 함");
+        // 대조표와 수정 시각이 같은 파일의 옛 해시도 버린다 (#876)
+        let tbl_mtime = fs::metadata(&tbl_p).unwrap().modified().unwrap();
+        File::options().write(true).open(&xml_p).unwrap().set_modified(tbl_mtime).unwrap();
+        assert!(
+            load_files_sha(&tbl_p.to_string_lossy(), &wanted).is_none(),
+            "대조표와 수정 시각이 같은 파일의 옛 해시도 버려야 함"
+        );
 
         // 5) 상태 무효화·미완료 build_stages 감지·병렬 형제 오류 합산·summary 검증
         let st_out = dir.join("st_out");

@@ -529,60 +529,40 @@ fn append_new<W: Write>(tpl: &Path, old: &HashSet<String>, out: &mut W) -> io::R
 }
 
 /// 같은 캐시에 동시에 덧붙이지 않도록 읽기부터 이름 바꾸기까지 잠그는 파일 잠금 (#865).
+/// 표준 라이브러리 파일 잠금(Rust 1.89+)이라 비유닉스에서도 stale 잠금 파일이 남지 않는다 (#876).
 struct AddLock {
     _file: File,
-    #[cfg(not(unix))]
-    lock_p: std::path::PathBuf,
 }
 
 impl AddLock {
     fn acquire(cache: &Path) -> io::Result<Self> {
         let lock_p = std::path::PathBuf::from(format!("{}.lock", cache.display()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            const LOCK_EX: i32 = 2;
-            let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_p)?;
-            loop {
-                let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
-                if rc == 0 {
-                    return Ok(AddLock { _file: f });
-                }
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            for _ in 0..6000 {
-                match std::fs::OpenOptions::new().create_new(true).write(true).open(&lock_p) {
-                    Ok(f) => return Ok(AddLock { _file: f, lock_p }),
-                    Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(x) => return Err(x),
-                }
-            }
-            Err(io::Error::new(io::ErrorKind::WouldBlock, format!("knpcache 잠금 대기 시간 초과: {}", lock_p.display())))
-        }
+        let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_p)?;
+        f.lock()?;
+        Ok(AddLock { _file: f })
     }
 }
 
-#[cfg(not(unix))]
-impl Drop for AddLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_p);
+/// 캐시 경로의 별칭(심볼릭 링크·디렉터리 링크·상대 경로)을 실경로로 해소한다 (#876).
+/// 잠금·임시 파일·rename 이 모두 같은 실경로를 써야 직렬화가 우회되지 않고,
+/// rename 이 링크 자체를 일반 파일로 교체해 원본이 안 바뀌는 일도 없다.
+fn canonical_cache(cache: &Path) -> std::path::PathBuf {
+    if let Ok(c) = std::fs::canonicalize(cache) {
+        return c;
+    }
+    // 아직 없는 캐시: 부모 디렉터리 별칭만이라도 해소한다.
+    match (cache.parent(), cache.file_name()) {
+        (Some(p), Some(n)) if !p.as_os_str().is_empty() => {
+            std::fs::canonicalize(p).map(|p| p.join(n)).unwrap_or_else(|_| cache.to_path_buf())
+        }
+        _ => cache.to_path_buf(),
     }
 }
 
 /// `knp_cache_add(out, tpl)` 의 Rust 판. ver 는 `[KIWI_VERSION, _KNP_HASH]`. (더한 수, 옛 캐시를 이어 썼는지)
 pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)> {
+    let cache_buf = canonical_cache(cache);
+    let cache = &cache_buf;
     if !tpl.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("templates: {}", tpl.display())));
     }
@@ -793,6 +773,32 @@ mod tests {
         let mut kept_flags = [r1.1, r2.1];
         kept_flags.sort();
         assert_eq!(kept_flags, [false, true], "두 번째 추가는 첫 번째 결과를 이어 써야 한다 (잠금으로 직렬화)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_via_symlink_alias_updates_target_and_keeps_link() {
+        // 링크 별칭으로 써도 원본이 갱신되고 링크가 일반 파일로 교체되지 않는다 (#876).
+        let dir = std::env::temp_dir().join(format!("klaw_knpcache_alias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("_knp_cache.pkl");
+        let t1 = dir.join("t1.jsonl");
+        let t2 = dir.join("t2.jsonl");
+        std::fs::write(&t1, "{\"key\": [\"첫째\"], \"res\": [1]}\n").unwrap();
+        std::fs::write(&t2, "{\"key\": [\"둘째\"], \"res\": [2]}\n").unwrap();
+        let ver = vec!["0.25.1".to_string(), "mh1".to_string()];
+        assert_eq!(add(&cache, &t1, &ver).unwrap(), (1, false));
+        let alias = dir.join("alias.pkl");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        // 남은 빈 .lock 파일(stale 센티넬)이 있어도 막히지 않는다
+        std::fs::write(dir.join("_knp_cache.pkl.lock"), b"").unwrap();
+        assert_eq!(add(&alias, &t2, &ver).unwrap(), (1, true), "별칭 추가는 원본을 이어 써야 한다");
+        assert!(
+            std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink(),
+            "링크가 일반 파일로 교체되면 안 된다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
