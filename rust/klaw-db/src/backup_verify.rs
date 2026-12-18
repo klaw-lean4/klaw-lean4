@@ -68,11 +68,13 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
         let mst = t.get("mst").and_then(Value::as_str).unwrap_or("");
         let law_id = t.get("law_id").and_then(Value::as_str).unwrap_or("");
         let eff = t.get("eff").and_then(Value::as_str).unwrap_or("");
+        // 시행일 이후 유예 조문(valid 하한이 시행일 뒤)도 대조에 넣기 위해
+        // valid 구간으로 거르지 않고 해당 법령의 조문 전체를 해시한다.
+        let _ = eff;
         let rows = pg.query_json(&format!(
-            "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5 FROM public.article \
-             WHERE law_id = {} AND valid @> date {} ORDER BY mst, part, jo, jo_br, ord",
-            sql_quote_str(law_id),
-            sql_quote_str(eff)
+            "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5, valid::text AS valid FROM public.article \
+             WHERE law_id = {} ORDER BY mst, part, jo, jo_br, ord",
+            sql_quote_str(law_id)
         ))?;
         let payload = serde_json::to_string(&rows)?;
         digests.insert(
@@ -126,9 +128,9 @@ fn snapshot_sql(hash_sample: usize, pit_sample: usize) -> String {
              'mst', t.mst, 'law_id', t.law_id, 'eff', t.eff,\n\
              'rows', COALESCE((\n\
                SELECT json_agg(r)\n\
-               FROM (SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5\n\
+               FROM (SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5, valid::text AS valid\n\
                      FROM public.article\n\
-                     WHERE law_id = t.law_id AND valid @> t.eff::date\n\
+                     WHERE law_id = t.law_id\n\
                      ORDER BY mst, part, jo, jo_br, ord) r\n\
              ), '[]'::json)\n\
            )), '[]'::json) AS v\n\
@@ -137,7 +139,7 @@ fn snapshot_sql(hash_sample: usize, pit_sample: usize) -> String {
          SELECT json_build_object(\n\
            'db_identity', json_build_object(\n\
              'datname', current_database(),\n\
-             'postmaster_started_at', to_char(pg_postmaster_start_time(), 'YYYY-MM-DD HH24:MI:SS.USOF')\n\
+             'postmaster_started_at', extract(epoch from pg_postmaster_start_time())::text\n\
            ),\n\
            'counts', counts.v,\n\
            'hash_rows', hash_rows.v,\n\
@@ -247,6 +249,33 @@ fn fetch_instance_snapshot(
     parse_snapshot_json(&v)
 }
 
+/// 인스턴스 간 해시 집합 대조. 정렬된 다중집합이 같은지와, 한쪽에만 있는
+/// 해시 예시를 돌려준다.
+fn compare_hash_sets(
+    live_rows: &[(String, String)],
+    restored_rows: &[(String, String)],
+) -> (bool, Vec<String>, Vec<String>) {
+    let mut live_set: Vec<&str> = live_rows.iter().map(|(h, _)| h.as_str()).collect();
+    let mut restored_set: Vec<&str> = restored_rows.iter().map(|(h, _)| h.as_str()).collect();
+    live_set.sort_unstable();
+    restored_set.sort_unstable();
+    let matched = live_set == restored_set;
+    let live_lookup: std::collections::BTreeSet<&str> = live_set.iter().copied().collect();
+    let restored_lookup: std::collections::BTreeSet<&str> =
+        restored_set.iter().copied().collect();
+    let only_live = live_lookup
+        .difference(&restored_lookup)
+        .take(10)
+        .map(|h| h.to_string())
+        .collect();
+    let only_restored = restored_lookup
+        .difference(&live_lookup)
+        .take(10)
+        .map(|h| h.to_string())
+        .collect();
+    (matched, only_live, only_restored)
+}
+
 fn evaluate_pit_digests(
     live_pit: &BTreeMap<String, String>,
     restored_pit: &BTreeMap<String, String>,
@@ -324,7 +353,11 @@ pub fn compare_instances_with_options(
         .map(|(h, _)| h.clone())
         .collect();
     let hash_checked = restored.hash_rows.len();
-    let hashes_ok = bad.is_empty() && live_bad.is_empty();
+    // 각 DB 내부 자기 해시 일치만으로는 내용이 다른 복원을 잡지 못하므로,
+    // 같은 정렬·상한으로 뽑은 해시 집합 자체를 인스턴스 간 대조한다.
+    let (hash_set_match, hash_set_only_live, hash_set_only_restored) =
+        compare_hash_sets(&live.hash_rows, &restored.hash_rows);
+    let hashes_ok = bad.is_empty() && live_bad.is_empty() && hash_set_match;
     let hash_sampled =
         (hash_checked as i64) < restored.hash_total || (live.hash_rows.len() as i64) < live.hash_total;
     let hash_scope = if hash_sampled { "sample" } else { "full" };
@@ -335,8 +368,12 @@ pub fn compare_instances_with_options(
         "live_mismatches": live_bad.len(),
         "bad_hashes": &bad[..bad.len().min(10)],
         "live_bad_hashes": &live_bad[..live_bad.len().min(10)],
+        "set_match": hash_set_match,
+        "only_live": hash_set_only_live,
+        "only_restored": hash_set_only_restored,
         "total": restored.hash_total,
         "total_live": live.hash_total,
+        "total_restored": restored.hash_total,
         "sampled": hash_sampled,
         "scope": hash_scope,
     });
@@ -372,11 +409,15 @@ pub fn compare_instances_with_options(
         "hash_scope": hash_scope,
         "hash_checked": hash_checked,
         "hash_total": restored.hash_total,
+        "hash_total_live": live.hash_total,
+        "hash_total_restored": restored.hash_total,
         "pit_ok": pit_ok,
         "pit_checked": pit_checked,
         "pit_check": pit_res,
         "pit_scope": pit_scope,
         "pit_total": live.pit_total,
+        "pit_total_live": live.pit_total,
+        "pit_total_restored": restored.pit_total,
         "full_verification": full_verification,
         "sample_only": !full_verification,
         "sampled": !full_verification,
@@ -462,14 +503,24 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 live_dsn = value;
             }
-            "--live-psql" => live_psql = value,
+            "--live-psql" => {
+                if value.trim().is_empty() {
+                    return fail("--live-psql 이 비어 있습니다".to_string());
+                }
+                live_psql = value;
+            }
             "--restored-dsn" => {
                 if value.trim().is_empty() {
                     return fail("--restored-dsn 이 비어 있습니다".to_string());
                 }
                 restored_dsn = value;
             }
-            "--restored-psql" => restored_psql = value,
+            "--restored-psql" => {
+                if value.trim().is_empty() {
+                    return fail("--restored-psql 이 비어 있습니다".to_string());
+                }
+                restored_psql = value;
+            }
             "--hash-sample" => match super::parse_positive_usize("--hash-sample", &value) {
                 Ok(v) => hash_sample = v,
                 Err(e) => return fail(e.to_string()),
@@ -634,6 +685,41 @@ mod tests {
         let empty = PgClient::new("", "");
         let empty2 = PgClient::new("   ", "");
         assert!(empty.same_connection(&empty2));
+    }
+
+    #[test]
+    fn hash_sets_are_compared_across_instances_884() {
+        let live = vec![
+            ("a".to_string(), "a".to_string()),
+            ("b".to_string(), "b".to_string()),
+        ];
+        // 행 수가 같고 각자 자기 해시가 성립해도 집합이 다르면 실패다.
+        let restored = vec![
+            ("a".to_string(), "a".to_string()),
+            ("c".to_string(), "c".to_string()),
+        ];
+        let (matched, only_live, only_restored) = compare_hash_sets(&live, &restored);
+        assert!(!matched);
+        assert_eq!(only_live, vec!["b"]);
+        assert_eq!(only_restored, vec!["c"]);
+
+        let (matched, _, _) = compare_hash_sets(&live, &live);
+        assert!(matched);
+
+        // PIT 질의는 시행일 이후 유예 조문을 놓치지 않게 valid 로 거르지 않고,
+        // db_identity 는 시간대에 의존하지 않는 epoch 로 대조한다.
+        let sql = snapshot_sql(10, 2);
+        assert!(!sql.contains("valid @>"), "{sql}");
+        assert!(sql.contains("extract(epoch from pg_postmaster_start_time())"), "{sql}");
+
+        // 빈 psql 명령은 기본 로컬 psql 로 조용히 폴백하지 않는다.
+        for flag in ["--live-psql", "--restored-psql"] {
+            assert_eq!(
+                run(&[flag.into(), "   ".into(), "--restored-dsn".into(), "dbname=x".into()]),
+                2,
+                "{flag} 공백 값을 받아들임"
+            );
+        }
     }
 
     #[test]

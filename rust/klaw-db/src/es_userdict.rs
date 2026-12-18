@@ -111,9 +111,26 @@ pub fn normalize_dict_term(term: &str) -> Option<String> {
 /// 이하가 되는 정의나 괄호가 든 정의가 정규화 단계에 닿기 전에 빠지지 않게 한다 (#879).
 fn quoted_term_pattern() -> String {
     const RAW: &str = "{1,120}";
+    // 굽은 따옴표는 캡처 안에 여는 부호를 허용하지 않는다. 닫히지 않은 선행
+    // 인용이 뒤 정의어를 삼켜 하나의 용어로 만드는 것을 막기 위함이다.
     format!(
-        r#"(?:["]([^"\r\n]{RAW})["]|“([^”\r\n]{RAW})”|[']([^'\r\n]{RAW})[']|‘([^’\r\n]{RAW})’)"#
+        r#"(?:["]([^"\r\n]{RAW})["]|“([^“”\r\n]{RAW})”|[']([^'\r\n]{RAW})[']|‘([^‘’\r\n]{RAW})’)"#
     )
+}
+
+/// 곧은 따옴표(`"`·`'`)는 여는 부호와 닫는 부호가 같아, 앞 인용의 닫는
+/// 부호부터 다음 인용의 여는 부호까지가 정의 패턴에 맞는 역전 매칭이 생길
+/// 수 있다(예: `"제1항"에 따른 "이란"이란`에서 `에 따른 `이 용어로 잡힘).
+/// 같은 줄에서 이 부호 앞에 같은 부호가 홀수 개 있으면 이 부호는 닫는
+/// 부호이므로 여는 부호로 보지 않는다.
+fn straight_quote_is_opening(text: &str, quote_pos: usize, quote: char) -> bool {
+    let line_start = text[..quote_pos].rfind('\n').map_or(0, |i| i + 1);
+    text[line_start..quote_pos]
+        .chars()
+        .filter(|&c| c == quote)
+        .count()
+        % 2
+        == 0
 }
 
 pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
@@ -132,14 +149,41 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
     });
     let mut terms = BTreeSet::new();
     for rx in [def_rx, abbr_rx] {
-        for c in rx.captures_iter(&normalized) {
+        // 역전 매칭을 버릴 때 그 안에 소비된 실제 정의어를 다시 찾을 수 있게
+        // 수동으로 스캔 위치를 옮긴다. captures_iter 로 버리기만 하면 실제
+        // 정의어가 함께 소실된다.
+        let mut pos = 0usize;
+        while pos < normalized.len() {
+            let Some(c) = rx.captures_at(&normalized, pos) else {
+                break;
+            };
+            let whole = c.get(0).unwrap();
             // 따옴표 대안 넷 중 실제로 맞은 캡처 하나만 값이 있다.
-            let Some(m) = (1..=4).find_map(|i| c.get(i)) else {
+            let Some((group, m)) = (1..=4).find_map(|i| c.get(i).map(|m| (i, m))) else {
+                pos = whole.end().max(pos + 1);
                 continue;
             };
+            // 캡처 앞뒤 공백은 역전 매칭(닫는 부호~다음 여는 부호)의 흔적이다.
+            // 곧은 따옴표 대안(1·3)은 여는 부호 자리인지 짝·홀수로 확인한다.
+            let straight_quote = match group {
+                1 => Some('"'),
+                3 => Some('\''),
+                _ => None,
+            };
+            let reversed = m.as_str().trim() != m.as_str()
+                || straight_quote.is_some_and(|quote| {
+                    m.start() == 0
+                        || !straight_quote_is_opening(&normalized, m.start() - 1, quote)
+                });
+            if reversed {
+                // 닫는 부호 다음 글자부터 다시 찾아 실제 여는 부호를 잡는다.
+                pos = m.start().max(pos + 1);
+                continue;
+            }
             if let Some(t) = normalize_dict_term(m.as_str()) {
                 terms.insert(t);
             }
+            pos = whole.end().max(pos + 1);
         }
     }
     terms
@@ -337,9 +381,17 @@ fn extract_terms_from_xml_files(
                 continue;
             }
         };
-        // 일부만 읽힌 XML(이름만 있거나 조문만 있음)은 성공으로 세지 않는다.
-        // 둘 다 있어야 법령 문서로 보고 실패로 집계한다 (#879).
-        if parsed.name.trim().is_empty() || parsed.articles.is_empty() {
+        // `--levels` 로 제외한 비대상 법종 문서는 본칙 조문이 없어도 전체
+        // 사전 생성을 중단시키지 않는다. 종류가 비어 제외 여부를 알 수 없는
+        // 문서는 아래 무결성 검사로 넘긴다.
+        if !parsed.kind.trim().is_empty() && !level_allowed(allowed_levels, &parsed.kind) {
+            continue;
+        }
+        // 일부만 읽힌 XML(이름만 있거나 조문만 있음)은 성공으로 세지 않는다 (#879).
+        // 다만 부칙만 있는 문서는 적재 자체가 정상이므로 법령명과 부칙 정의만
+        // 뽑고 실패로 세지 않는다.
+        let addendum_only = parsed.articles.is_empty() && !parsed.addendum.trim().is_empty();
+        if parsed.name.trim().is_empty() || (parsed.articles.is_empty() && !addendum_only) {
             stats.files_failed += 1;
             if examples.len() < 5 {
                 let why = if parsed.name.trim().is_empty() && parsed.articles.is_empty() {
@@ -351,9 +403,6 @@ fn extract_terms_from_xml_files(
                 };
                 examples.push(format!("{}: {why}", p.display()));
             }
-            continue;
-        }
-        if !level_allowed(allowed_levels, &parsed.kind) {
             continue;
         }
         if let Some(t) = normalize_dict_term(&parsed.name) {
@@ -371,6 +420,9 @@ fn extract_terms_from_xml_files(
                 }
             }
             terms.extend(extract_terms_from_text(&chunks.join("\n")));
+        }
+        if addendum_only {
+            terms.extend(extract_terms_from_text(&parsed.addendum));
         }
     }
     if stats.files_failed > 0 {
@@ -787,6 +839,53 @@ mod tests {
             !terms.contains("대리인"),
             "따옴표 불일치는 거부해야 함: {terms:?}"
         );
+    }
+
+    #[test]
+    fn reversed_quote_match_does_not_swallow_defined_term_884() {
+        // 앞 인용의 닫는 부호부터 다음 여는 부호까지가 용어로 잡히면 안 되고,
+        // 그 안에 소비됐던 실제 정의어는 다시 찾아야 한다.
+        let terms = extract_terms_from_text(
+            "\"제1항\"에 따른(제2항 포함) \"이란\"이란 이란을 말한다. \"대한민국\"과 교역국인 \"이란\"에 대하여도 같다.",
+        );
+        assert!(terms.contains("이란"), "{terms:?}");
+        assert!(
+            !terms.iter().any(|t| t.contains("따른") || t.contains("교역국인")),
+            "역전 매칭 용어가 남음: {terms:?}"
+        );
+
+        let terms = extract_terms_from_text("'제1항'에 따른 '이란'이란 이란을 말한다.");
+        assert!(terms.contains("이란"), "{terms:?}");
+        assert_eq!(terms.len(), 1, "{terms:?}");
+
+        // 닫히지 않은 굽은 인용이 뒤 정의어를 삼키지 않는다.
+        let terms = extract_terms_from_text("“인용이 닫히지 않은 채 “사업자”란 영업을 하는 자를 말한다.");
+        assert!(terms.contains("사업자"), "{terms:?}");
+        assert_eq!(terms.len(), 1, "{terms:?}");
+    }
+
+    #[test]
+    fn addendum_only_and_level_excluded_xml_do_not_abort_884() {
+        let tmp = test_dir("addendum_only");
+        // 본칙 없이 부칙만 있는 문서: 법령명과 부칙 정의를 뽑고 실패로 세지 않는다.
+        fs::write(
+            tmp.join("addendum.xml"),
+            "<법령><기본정보><법령ID>001</법령ID><법령명_한글>부칙시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자></기본정보><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자><부칙내용>\"경과조치\"란 종전 규정을 말한다.</부칙내용></부칙단위></부칙></법령>",
+        )
+        .unwrap();
+        // `--levels` 제외 대상인데 조문이 없는 문서도 전체를 중단시키지 않는다.
+        fs::write(
+            tmp.join("excluded.xml"),
+            "<법령><기본정보><법령ID>002</법령ID><법령명_한글>제외시험령</법령명_한글><법종구분>대통령령</법종구분><시행일자>20250101</시행일자></기본정보></법령>",
+        )
+        .unwrap();
+        let allowed: HashSet<String> = ["법률".to_string()].into_iter().collect();
+        let (terms, stats) = extract_terms_from_xml_dir(&tmp, Some(&allowed), 0).unwrap();
+        assert_eq!(stats.files_failed, 0);
+        assert!(terms.contains("부칙시험법"), "{terms:?}");
+        assert!(terms.contains("경과조치"), "{terms:?}");
+        assert!(!terms.contains("제외시험령"), "{terms:?}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

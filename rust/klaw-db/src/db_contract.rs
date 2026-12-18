@@ -532,27 +532,49 @@ fn schema_rejects_empty_ranges_negative_numbers_and_unlogged_failures() {
     }
 }
 
-#[test]
-fn outbox_contract_is_serialized_monotonic_and_prunable() {
-    let sql = strip_sql_comments(&schema_sql());
-    assert!(
-        sql.contains("CREATE OR REPLACE FUNCTION public.klaw_outbox_write_lock()"),
-        "outbox 쓰기 직렬화 잠금 함수가 없음"
-    );
-    assert!(
-        sql.contains("CREATE OR REPLACE FUNCTION public.klaw_outbox_start_seq()"),
-        "재색인 시작 워터마크 함수가 없음"
-    );
-    // 함수 이름이 아니라 실제 본문에 계약 문장이 있어야 한다.
+/// 함수 정의부터 다음 함수 정의 전까지의 본문을 잘라낸다.
+fn function_body<'a>(sql: &'a str, header: &str) -> &'a str {
     let start_pos = sql
-        .find("CREATE OR REPLACE FUNCTION public.klaw_outbox_prune")
-        .expect("klaw_outbox_prune 함수가 없음");
+        .find(header)
+        .unwrap_or_else(|| panic!("{header} 함수가 없음"));
     let after_start = start_pos + 1;
     let end_pos = sql[after_start..]
         .find("CREATE OR REPLACE FUNCTION")
         .map(|rel| after_start + rel)
         .unwrap_or(sql.len());
-    let prune_body = &sql[start_pos..end_pos];
+    &sql[start_pos..end_pos]
+}
+
+#[test]
+fn outbox_contract_is_serialized_monotonic_and_prunable() {
+    let sql = strip_sql_comments(&schema_sql());
+    // 함수 이름이 아니라 실제 본문에 계약 문장이 있어야 한다. 세 함수 모두
+    // 같은 기준으로 본문을 검사한다.
+    let write_lock_body = function_body(
+        &sql,
+        "CREATE OR REPLACE FUNCTION public.klaw_outbox_write_lock()",
+    );
+    assert!(
+        write_lock_body.contains("SELECT pg_advisory_xact_lock(6950001);"),
+        "outbox 쓰기 직렬화 잠금이 함수 본문에 없음"
+    );
+    let start_seq_body = function_body(
+        &sql,
+        "CREATE OR REPLACE FUNCTION public.klaw_outbox_start_seq()",
+    );
+    assert!(
+        start_seq_body.contains("PERFORM pg_advisory_xact_lock(6950001);"),
+        "재색인 시작 워터마크가 쓰기 잠금을 먼저 잡지 않음"
+    );
+    assert!(
+        start_seq_body
+            .contains("SELECT COALESCE(max(seq), 0) INTO v FROM public.es_outbox;"),
+        "재색인 시작 워터마크 본문에 max(seq) 조회가 없음"
+    );
+    let prune_body = function_body(
+        &sql,
+        "CREATE OR REPLACE FUNCTION public.klaw_outbox_prune",
+    );
     assert!(
         prune_body.contains("DELETE FROM public.es_outbox WHERE seq <= v_up_to;"),
         "처리된 outbox 정리 경로가 함수 본문에 없음"
@@ -560,6 +582,10 @@ fn outbox_contract_is_serialized_monotonic_and_prunable() {
     assert!(
         prune_body.contains("SELECT min(last_seq) INTO v_up_to FROM public.sync_state;"),
         "여러 consumer 를 고려한 정리 지점 계산이 함수 본문에 없음"
+    );
+    assert!(
+        prune_body.contains("v_up_to := LEAST(keep_seq, v_up_to);"),
+        "keep_seq 가 min(last_seq) 상한을 넘지 못하게 캡하지 않음"
     );
 }
 
