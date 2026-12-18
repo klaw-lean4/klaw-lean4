@@ -22,3 +22,4 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 fancy-regex = "0.14"
 rayon = "1"
 roxmltree = "0.20"
+sha2 = "0.10"

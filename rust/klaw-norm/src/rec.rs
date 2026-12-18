@@ -4,11 +4,13 @@ use num_integer::Integer;
 use serde_json::Value;
 
 pub fn field<'a>(v: &'a Value, k: &str) -> &'a Value {
-    v.get(k).unwrap_or_else(|| panic!("레코드에 키 {k:?} 가 없다 (파이썬 KeyError)"))
+    v.get(k)
+        .unwrap_or_else(|| panic!("레코드에 키 {k:?} 가 없다 (파이썬 KeyError)"))
 }
 
 pub fn as_str<'a>(v: &'a Value, what: &str) -> &'a str {
-    v.as_str().unwrap_or_else(|| panic!("{what} 가 문자열이 아니다: {v}"))
+    v.as_str()
+        .unwrap_or_else(|| panic!("{what} 가 문자열이 아니다: {v}"))
 }
 
 pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -18,7 +20,10 @@ pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 pub fn int_of(v: &Value, what: &str) -> i128 {
     // 참거짓을 정수 1/0 으로 접지 않는다. 타입 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
     match v {
-        Value::Number(n) => n.to_string().parse::<i128>().unwrap_or_else(|_| panic!("{what} 가 정수가 아니다: {n}")),
+        Value::Number(n) => n
+            .to_string()
+            .parse::<i128>()
+            .unwrap_or_else(|_| panic!("{what} 가 정수가 아니다: {n}")),
         _ => panic!("{what} 가 정수가 아니다: {v}"),
     }
 }
@@ -81,7 +86,11 @@ pub fn ksem_label(v: &Value) -> String {
             let n = art % 100_000_000;
             let mut out = if n != 0 {
                 let (q, r) = n.div_mod_floor(&1000);
-                if r != 0 { format!("{sec} {q}의{r}") } else { format!("{sec} {q}") }
+                if r != 0 {
+                    format!("{sec} {q}의{r}")
+                } else {
+                    format!("{sec} {q}")
+                }
             } else {
                 sec.to_string()
             };
@@ -131,11 +140,19 @@ pub fn label_art(art: i128) -> String {
                 return sec.to_string();
             }
             let (q, r) = n.div_mod_floor(&1000);
-            return if r != 0 { format!("{sec} {q}의{r}") } else { format!("{sec} {q}") };
+            return if r != 0 {
+                format!("{sec} {q}의{r}")
+            } else {
+                format!("{sec} {q}")
+            };
         }
     }
     let (q, r) = art.div_mod_floor(&1000);
-    if r != 0 { format!("제{q}조의{r}") } else { format!("제{q}조") }
+    if r != 0 {
+        format!("제{q}조의{r}")
+    } else {
+        format!("제{q}조")
+    }
 }
 
 /// 참거짓 칸은 bool 이어야 한다. 문자열 "false" 같은 값이 참으로 접히지 않게 한다 (#758).

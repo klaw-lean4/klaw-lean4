@@ -29,7 +29,10 @@ fn rx() -> &'static Rx {
 fn big(v: &Value) -> BigInt {
     // 참거짓을 정수로 접지 않는다 (#886).
     match v {
-        Value::Number(n) => n.to_string().parse::<BigInt>().unwrap_or_else(|_| panic!("정수가 아니다: {n}")),
+        Value::Number(n) => n
+            .to_string()
+            .parse::<BigInt>()
+            .unwrap_or_else(|_| panic!("정수가 아니다: {n}")),
         x => panic!("정수가 아니다: {x}"),
     }
 }
@@ -132,7 +135,12 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     let mut n_out = 0;
     for gi in 0..g.groups.len() {
         let vs = g.read(gi);
-        let key = (dumps(field(&vs[0], "fam")), dumps(field(&vs[0], "subj")), dumps(field(&vs[0], "act")), dumps(field(&vs[0], "kind")));
+        let key = (
+            dumps(field(&vs[0], "fam")),
+            dumps(field(&vs[0], "subj")),
+            dumps(field(&vs[0], "act")),
+            dumps(field(&vs[0], "kind")),
+        );
         // 같은 구간이라도 법령·조건·한정어·양상·문맥 플래그가 다르면 별도 대표로 유지한다 (#552)
         // 대표 중복 제거 열쇠는 구조화 튜플이며 조·항을 포함한다 (#758).
         // 같은 구간의 다른 조가 먼저 나온 조의 대표에 흡수되지 않는다.
@@ -147,11 +155,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 Some(h) => format!("{}/{}", h.numer(), h.denom()),
                 None => "None".into(),
             };
-            let mut k = vec![
-                lo_s,
-                hi_s,
-                q.lo_o.to_string(),
-            ];
+            let mut k = vec![lo_s, hi_s, q.lo_o.to_string()];
             if q.hi.is_some() {
                 k.push(q.hi_o.to_string());
             }
@@ -198,7 +202,9 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                     continue;
                 }
                 // 쌍 검사는 순서와 무관하게 대칭으로 적용한다 (#758)
-                if (a.subj.contains("다음각호") || b.subj.contains("다음각호")) && !(a.law == b.law && a.art_num == b.art_num) {
+                if (a.subj.contains("다음각호") || b.subj.contains("다음각호"))
+                    && !(a.law == b.law && a.art_num == b.art_num)
+                {
                     continue;
                 }
                 if a.scoped || b.scoped {
@@ -239,9 +245,16 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 };
                 if let Some(hi) = hi {
                     if hi < lo || (hi == lo && (lo_o || hi_o)) {
-                        let strict = a.defin && b.defin && a.readings_one && b.readings_one && a.subj == b.subj
+                        let strict = a.defin
+                            && b.defin
+                            && a.readings_one
+                            && b.readings_one
+                            && a.subj == b.subj
                             && last_seg(&a.subj).contains('의')
-                            && (same_art || (!a.subj.starts_with("?/") && r.body.is_match(&a.subj) && !a.subj.contains('⟦')));
+                            && (same_art
+                                || (!a.subj.starts_with("?/")
+                                    && r.body.is_match(&a.subj)
+                                    && !a.subj.contains('⟦')));
                         let o = Obj::new()
                             .s("grade", if strict { "B" } else { "C" })
                             .s("kind", "수치 불일치")
@@ -286,7 +299,11 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
             let body = s(d, "body");
             let nb = r.norm_def.replace_all(body, "").into_owned();
             // 정규화하면 비는 본문끼리는 원문이 같을 때만 같은 변형으로 본다 (#758)
-            let key_nb = if nb.is_empty() { format!("\u{0}empty:{body}") } else { nb.clone() };
+            let key_nb = if nb.is_empty() {
+                format!("\u{0}empty:{body}")
+            } else {
+                nb.clone()
+            };
             if let Some(&k) = kidx.get(&key_nb) {
                 keys[k].2.push(di);
                 continue;
@@ -394,7 +411,11 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
 }
 
 /// analysis.negative_cycle (Bellman–Ford, 활성 간선 집합 안에서 음수 순환 1개 탐지)
-fn negative_cycle_active(n: usize, edges: &[(usize, usize, i128)], active: &[bool]) -> Option<Vec<usize>> {
+fn negative_cycle_active(
+    n: usize,
+    edges: &[(usize, usize, i128)],
+    active: &[bool],
+) -> Option<Vec<usize>> {
     let mut dist = vec![0i128; n];
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut x: Option<usize> = None;
@@ -474,9 +495,15 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
             s(d, "law_name");
             let _ = ksem_label(d);
             let f = dl_event(d, "e_from");
-            let u = { let l = ev.len(); *ev.entry(f).or_insert(l) };
+            let u = {
+                let l = ev.len();
+                *ev.entry(f).or_insert(l)
+            };
             let t = dl_event(d, "e_to");
-            let v = { let l = ev.len(); *ev.entry(t).or_insert(l) };
+            let v = {
+                let l = ev.len();
+                *ev.entry(t).or_insert(l)
+            };
             let w = i(d, "w");
             if u != v || w < 0 {
                 if let Some(&idx) = eidx.get(&(u, v, w)) {
@@ -498,9 +525,17 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
         // 간선 대표 출처: 내용 기준 정렬에서 첫 번째 비외부 출처, 없으면 첫 출처
         let rep_src: Vec<&Value> = srcs
             .iter()
-            .map(|v| v.iter().copied().find(|d| !bool_field(d, "ext")).unwrap_or(v[0]))
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .find(|d| !bool_field(d, "ext"))
+                    .unwrap_or(v[0])
+            })
             .collect();
-        let edge_ext: Vec<bool> = srcs.iter().map(|v| v.iter().all(|d| bool_field(d, "ext"))).collect();
+        let edge_ext: Vec<bool> = srcs
+            .iter()
+            .map(|v| v.iter().all(|d| bool_field(d, "ext")))
+            .collect();
         let n = ev.len();
         let lin: Vec<(Vec<i128>, i128)> = edges
             .iter()
@@ -530,7 +565,9 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
                 break;
             }
             rounds += 1;
-            let Some(cyc) = negative_cycle_active(n, &edges, &active) else { continue };
+            let Some(cyc) = negative_cycle_active(n, &edges, &active) else {
+                continue;
+            };
             if cyc.is_empty() {
                 continue;
             }
@@ -549,7 +586,13 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
                 continue;
             }
             let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
-            let comb_zero = (0..n).all(|j| lin.iter().zip(&lam).map(|((a, _), l)| l * a[j]).sum::<i128>() == 0);
+            let comb_zero = (0..n).all(|j| {
+                lin.iter()
+                    .zip(&lam)
+                    .map(|((a, _), l)| l * a[j])
+                    .sum::<i128>()
+                    == 0
+            });
             let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
             if !(comb_zero && rhs < 0) {
                 continue;
@@ -783,7 +826,10 @@ mod tests {
         .unwrap();
         let mut buf = Vec::new();
         let n = check_qty_shard(&shard_p.to_string_lossy(), &mut buf);
-        assert!(n >= 1, "시행령 무조건 10일 이내 규범이 법률 조건부 규범에 가려 탈락하지 않아야 한다");
+        assert!(
+            n >= 1,
+            "시행령 무조건 10일 이내 규범이 법률 조건부 규범에 가려 탈락하지 않아야 한다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -792,7 +838,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "klaw_norm_dl_multi_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let c1_a = serde_json::json!({
@@ -836,14 +885,31 @@ mod tests {
         let p_rev = dir.join("dl-rev.jsonl");
         let fwd = [&c1_a, &c1_b, &c2_a, &c2_b, &ext_a, &ext_b];
         let rev = [&ext_b, &c2_b, &c2_a, &ext_a, &c1_b, &c1_a];
-        std::fs::write(&p_fwd, fwd.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
-        std::fs::write(&p_rev, rev.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p_fwd,
+            fwd.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        std::fs::write(
+            &p_rev,
+            rev.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
 
         let mut buf_fwd = Vec::new();
         let mut buf_rev = Vec::new();
-        assert_eq!(check_dl_shard(&p_fwd.to_string_lossy(), &mut buf_fwd), (2, 0));
-        assert_eq!(check_dl_shard(&p_rev.to_string_lossy(), &mut buf_rev), (2, 0));
-        assert_eq!(String::from_utf8(buf_fwd).unwrap(), String::from_utf8(buf_rev).unwrap());
+        assert_eq!(
+            check_dl_shard(&p_fwd.to_string_lossy(), &mut buf_fwd),
+            (2, 0)
+        );
+        assert_eq!(
+            check_dl_shard(&p_rev.to_string_lossy(), &mut buf_rev),
+            (2, 0)
+        );
+        assert_eq!(
+            String::from_utf8(buf_fwd).unwrap(),
+            String::from_utf8(buf_rev).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

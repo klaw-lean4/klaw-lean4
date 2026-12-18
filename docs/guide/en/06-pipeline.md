@@ -61,7 +61,7 @@ This chapter walks through every stage printed in the console log.
 ## Incremental Runs and Common Flags
 
 - `--incremental` compares `state.json` via `analysis.remembered_set` to identify changed statutes and statutes citing them, skipping work if nothing changed. `write_if_changed` avoids touching unchanged `.lean` files so `lake build` only rebuilds modified modules.
-- Common flags: `--raw`, `--out`, `--context` (parent statutes for ordinances), `--no-sem`, `--no-lean`, `--jobs`, `--part N/K`, `--detc`, `--date`, `--doc KIND` (source type other than statutes), `--norms-from OUT` (reuse the norms of a finished statute build).
+- Common flags: `--raw`, `--out`, `--context` (parent statutes for ordinances), `--no-sem`, `--no-lean`, `--jobs`, `--part N/K`, `--detc`, `--date`, `--doc KIND` (source type other than statutes), `--norms-from OUT` (reuse the norms of a finished statute build), `--cache-dir DIR` (`KLAW_CACHE_DIR` persistent stage cache), `--store DIR` (Plane 1 canonical store ingestion), and `--gpu off|local|cuda|rocm|wgpu|remote|auto` (`KLAW_GPU` / `KLAW_GPU_BACKEND`, default `off`, capping host staging buffers at 512 MiB and reclaiming them before `lake` tasks).
 
 ## Full Snapshot Builds and Slices
 

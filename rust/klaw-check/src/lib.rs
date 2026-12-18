@@ -12,9 +12,10 @@ pub mod signals;
 use indexmap::{IndexMap, IndexSet};
 use py::*;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use serde_json;
 use std::sync::OnceLock;
@@ -310,6 +311,8 @@ pub struct LawIn {
     #[serde(default = "false_v")]
     annex_unsure: Value,
     #[serde(default = "null")]
+    annex_known: Value,
+    #[serde(default = "null")]
     addendum: Value,
     #[serde(default = "empty_str")]
     addendum_date: Value,
@@ -596,20 +599,24 @@ fn scan_json_value<'a>(b: &'a [u8], i: &mut usize, dup: &mut Option<String>) -> 
 
 // ------------------------------------------------------------ 압축한 법령
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sub {
     no: Code,
     deleted: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     no: Code,
     subs: Vec<Sub>,
     deleted: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Para {
     no: Code,
     deleted: bool,
     items: Vec<Item>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Art {
     deleted: bool,
     /// `_after(a.get("effective"))` (기준일이 없으면 "")
@@ -623,6 +630,7 @@ pub struct Art {
     note_detc_cases: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Addendum {
     /// `l.get('addendum_date', '')` 의 str()
     date_str: String,
@@ -630,6 +638,43 @@ struct Addendum {
     refs: Vec<(Code, u32)>,
     quotes: Vec<String>,
     dates: IndexMap<(Code, String, String, String), BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAddendum {
+    date_str: String,
+    refs: Vec<(Code, u32)>,
+    quotes: Vec<String>,
+    dates: Vec<((Code, String, String, String), Vec<String>)>,
+}
+
+/// JSON 직렬화 안전 `Law` 스냅샷 (비문자열 맵 키 충돌 없이 `IndexMap` 삽입 순서를 보존, `#388` Part 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLaw {
+    id: String,
+    name: String,
+    context: bool,
+    leff: String,
+    have: Vec<(Code, Code)>,
+    arts: Vec<(Code, Vec<Art>)>,
+    add: Option<CachedAddendum>,
+    pub signals: Vec<Obj>,
+    pub periods: Vec<Obj>,
+    pub expiries: Vec<Obj>,
+    base_date: String,
+    doc: Option<String>,
+    #[serde(default)]
+    doc_date: String,
+    #[serde(default)]
+    annex_unsure: bool,
+    #[serde(default)]
+    annex_known: bool,
+    #[serde(default)]
+    reg_date: String,
+    #[serde(default)]
+    old_version: bool,
+    #[serde(default)]
+    eff_digits: String,
 }
 
 pub struct Law {
@@ -640,6 +685,7 @@ pub struct Law {
     leff: String,
     have: HashSet<(Code, Code)>,
     annex_unsure: bool,
+    annex_known: bool,
     /// `index(laws)[id]`: 조 번호 → 같은 번호의 사본들 (처음 나온 차례)
     arts: IndexMap<Code, Vec<Art>>,
     add: Option<Addendum>,
@@ -655,6 +701,79 @@ pub struct Law {
     reg_date: String,
     old_version: bool,
     eff_digits: String,
+}
+
+impl Law {
+    pub fn to_cached(&self) -> CachedLaw {
+        let mut have: Vec<(Code, Code)> = self.have.iter().cloned().collect();
+        have.sort();
+        let arts: Vec<(Code, Vec<Art>)> = self.arts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let add = self.add.as_ref().map(|a| CachedAddendum {
+            date_str: a.date_str.clone(),
+            refs: a.refs.clone(),
+            quotes: a.quotes.clone(),
+            dates: a
+                .dates
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+        });
+        CachedLaw {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            context: self.context,
+            leff: self.leff.clone(),
+            have,
+            arts,
+            add,
+            signals: self.signals.clone(),
+            periods: self.periods.clone(),
+            expiries: self.expiries.clone(),
+            base_date: self.base_date.clone(),
+            doc: self.doc.clone(),
+            doc_date: self.doc_date.clone(),
+            annex_unsure: self.annex_unsure,
+            annex_known: self.annex_known,
+            reg_date: self.reg_date.clone(),
+            old_version: self.old_version,
+            eff_digits: self.eff_digits.clone(),
+        }
+    }
+
+    pub fn from_cached(c: CachedLaw) -> Self {
+        let have: HashSet<(Code, Code)> = c.have.into_iter().collect();
+        let arts: IndexMap<Code, Vec<Art>> = c.arts.into_iter().collect();
+        let add = c.add.map(|a| Addendum {
+            date_str: a.date_str,
+            refs: a.refs,
+            quotes: a.quotes,
+            dates: a
+                .dates
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+        });
+        Self {
+            id: c.id,
+            name: c.name,
+            context: c.context,
+            leff: c.leff,
+            have,
+            arts,
+            add,
+            signals: c.signals,
+            periods: c.periods,
+            expiries: c.expiries,
+            base_date: c.base_date,
+            doc: c.doc,
+            doc_date: c.doc_date,
+            annex_unsure: c.annex_unsure,
+            annex_known: c.annex_known,
+            reg_date: c.reg_date,
+            old_version: c.old_version,
+            eff_digits: c.eff_digits,
+        }
+    }
 }
 
 /// 참거짓 칸. 참거짓만 받고, 문자열 `"false"`·숫자 0/1 은 명시 오류로 거부한다 (#766).
@@ -759,6 +878,7 @@ fn extract_note_detc_cases(v: &Value) -> Vec<String> {
 pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     let context = flag(&l.context, "context")?;
     let annex_unsure = flag(&l.annex_unsure, "annex_unsure")?;
+    let annex_known = flag(&l.annex_known, "annex_known")?;
     let old_version = flag(&l.old_version, "old_version")?;
     let mut arts: IndexMap<Code, Vec<Art>> = IndexMap::new();
     for a in &l.articles {
@@ -1043,6 +1163,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         leff: after(&l.effective, date)?,
         have,
         annex_unsure,
+        annex_known,
         arts,
         add,
     })
@@ -1684,7 +1805,8 @@ impl Checker {
             if lo != 0 { format!("의{lo}") } else { String::new() },
             if k1 { "" } else { "호서식" }
         );
-        let unsure = self.laws[li].annex_unsure;
+        // 별표 목록 자체가 원문에 없으면(annex_known=false) 목록에 없다는 단정을 할 수 없다 (#935).
+        let unsure = self.laws[li].annex_unsure || !self.laws[li].annex_known;
         let mut f = obj(vec![
             ("grade", s(if unsure { "M" } else { "A" })),
             ("kind", s("danglingAnnex")),
@@ -1746,7 +1868,9 @@ impl Checker {
                 return Ok(Some(d.into()));
             }
         }
-        if klaw_xml::kdocs::is_annex_kind(k) && bare {
+        // 별표 문서의 조문 번호는 모법령 조문을 가리킨다. 자기 자신으로 해소된 인용은
+        // 별표 문서에 그 조가 없다는 뜻이 아니므로 검증 불가다 (#935).
+        if klaw_xml::kdocs::is_annex_kind(k) && (bare || dst.id == src.id) {
             return Ok(Some("bareArticle".into()));
         }
         if k == "eflaw_history" && src.old_version {
@@ -2546,7 +2670,100 @@ fn detc_split_sents(jumun: &str) -> Vec<&str> {
     out
 }
 
-fn detc_law_before(ck: &Checker, ms: &str, mb: &[usize], pos_c: usize) -> (Option<usize>, bool, usize) {
+/// 헌재결정례(`detc_file`) 1건이 전역 `Checker` 에서 조회한 비국소 증인 (`#388` Part 3).
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DetcWitness {
+    /// `norm_name -> Option<(law_id, law_name, base_date)>`
+    pub byname_probes: Vec<(String, Option<(String, String, String)>)>,
+    /// `(law_id, code, Option<Vec<Art>>)`
+    pub art_probes: Vec<(String, Code, Option<Vec<Art>>)>,
+}
+
+impl DetcWitness {
+    pub fn is_valid(&self, ck: &Checker) -> bool {
+        for (nm, exp) in &self.byname_probes {
+            let cur = ck.byname.get(nm).and_then(|&li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    return None;
+                }
+                Some((l.id.clone(), l.name.clone(), l.base_date.clone()))
+            });
+            if ck.byname.contains_key(nm) && cur.is_none() {
+                return false;
+            }
+            if &cur != exp {
+                return false;
+            }
+        }
+        for (lid, code, exp_arts) in &self.art_probes {
+            let cur_arts = ck.idx(lid).and_then(|m| m.get(code));
+            if cur_arts != exp_arts.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct DetcWitnessAcc {
+    byname_probes: BTreeMap<String, Option<(String, String, String)>>,
+    art_probes: BTreeMap<(String, Code), Option<Vec<Art>>>,
+    ambiguous_dup_id: bool,
+}
+
+impl DetcWitnessAcc {
+    fn probe_byname(&mut self, ck: &Checker, nm: &str) -> Option<usize> {
+        let res = ck.byname.get(nm).copied();
+        if !self.byname_probes.contains_key(nm) {
+            let val = res.map(|li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    self.ambiguous_dup_id = true;
+                }
+                (l.id.clone(), l.name.clone(), l.base_date.clone())
+            });
+            self.byname_probes.insert(nm.to_string(), val);
+        }
+        res
+    }
+
+    fn probe_arts<'a>(&mut self, ck: &'a Checker, lid: &str, code: &Code) -> Option<&'a Vec<Art>> {
+        let res = ck.idx(lid).and_then(|m| m.get(code));
+        let key = (lid.to_string(), code.clone());
+        self.art_probes.entry(key).or_insert_with(|| res.cloned());
+        res
+    }
+
+    fn finish(self) -> Option<DetcWitness> {
+        if self.ambiguous_dup_id {
+            return None;
+        }
+        Some(DetcWitness {
+            byname_probes: self.byname_probes.into_iter().collect(),
+            art_probes: self
+                .art_probes
+                .into_iter()
+                .map(|((lid, c), a)| (lid, c, a))
+                .collect(),
+        })
+    }
+}
+
+fn detc_law_before(
+    ck: &Checker,
+    ms: &str,
+    mb: &[usize],
+    pos_c: usize,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> (Option<usize>, bool, usize) {
+    let mut lookup = |nm: &str| -> Option<usize> {
+        match acc.as_deref_mut() {
+            Some(a) => a.probe_byname(ck, nm),
+            None => ck.byname.get(nm).copied(),
+        }
+    };
     let base_c = pos_c.saturating_sub(90);
     let slice = &ms[mb[base_c]..mb[pos_c]];
     let head = slice.trim_end();
@@ -2555,7 +2772,7 @@ fn detc_law_before(ck: &Checker, ms: &str, mb: &[usize], pos_c: usize) -> (Optio
     if head.ends_with('」') {
         if let Some(i) = head.rfind('「') {
             let inner = &head[i + '「'.len_utf8()..head.len() - '」'.len_utf8()];
-            if let Some(&li) = ck.byname.get(&norm(inner)) {
+            if let Some(li) = lookup(&norm(inner)) {
                 let gu = detc_gu_rx().is_match(&head[..i]).unwrap_or(false);
                 return (Some(li), gu, name_end_c);
             }
@@ -2575,13 +2792,13 @@ fn detc_law_before(ck: &Checker, ms: &str, mb: &[usize], pos_c: usize) -> (Optio
     for st in starts {
         let nm = norm(&head[st..]);
         if let Some(rest) = nm.strip_prefix('구') {
-            if !ck.byname.contains_key(&nm) {
-                if let Some(&li) = ck.byname.get(rest) {
+            if lookup(&nm).is_none() {
+                if let Some(li) = lookup(rest) {
                     return (Some(li), true, name_end_c);
                 }
             }
         }
-        if let Some(&li) = ck.byname.get(&nm) {
+        if let Some(li) = lookup(&nm) {
             let gu = detc_gu_rx().is_match(&head[..st]).unwrap_or(false);
             return (Some(li), gu, name_end_c);
         }
@@ -2799,7 +3016,11 @@ fn detc_elem_text(el: roxmltree::Node) -> String {
     out
 }
 
-fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarget>)>> {
+fn detc_targets(
+    jumun: &str,
+    ck: &Checker,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> R<Vec<(&'static str, Vec<DetcTarget>)>> {
     let mut out: Vec<(&'static str, Vec<DetcTarget>)> = Vec::new();
     let mut last_hbh: Option<usize> = None;
     let mut last_law: Option<(usize, bool)> = None;
@@ -2953,7 +3174,7 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
                 for ci in 0..caps.len() {
                     let (am_s_c, am_e_c, ref code) = caps[ci];
                     let next_s_c = if ci + 1 < caps.len() { caps[ci + 1].0 } else { u1 };
-                    let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c);
+                    let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
                     if let Some(li) = li_opt {
                         let between = &sent[sb[name_end_c]..sb[am_s_c]];
                         cur = Some(li);
@@ -3042,7 +3263,7 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
             let (ms, mb) = detc_mask(sent, &sb);
             for am in detc_art_rx().captures_iter(&ms) {
                 let am_s_c = ci_of(&mb, am.get(0).unwrap().start());
-                let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c);
+                let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
                 if let Some(li) = li_opt {
                     let between = &sent[sb[name_end_c]..sb[am_s_c]];
                     last_law = Some((li, old || detc_old_rx().is_match(between)));
@@ -3095,7 +3316,6 @@ fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
     true
 }
 
-/// 결정례 파일 하나: (읽었는가, 결함들)
 /// 헌재결정례 XML 파일 하나를 읽은 결과 (#766). 읽지 못한 파일을 침묵으로 건너뛰지 않도록
 /// `seen`(읽음)과 `skip`(건너뛴 까닭)을 구분해 돌려준다.
 pub struct DetcFileOut {
@@ -3105,7 +3325,6 @@ pub struct DetcFileOut {
 }
 
 pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
-    const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
     // FIFO 등을 읽으면 무기한 멈출 수 있다: 일반 파일이 아니면 읽지 않는다.
     match std::fs::metadata(f) {
         Ok(m) if m.is_file() => {}
@@ -3128,7 +3347,33 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
         Ok(r) => r,
         Err(e) => return Ok(DetcFileOut { seen: false, skip: Some(format!("읽기 실패: {e}")), faults: vec![] }),
     };
-    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    detc_bytes_inner(ck, f, &raw, snapshot, None)
+}
+
+/// 결정례 바이트 + 비국소 `DetcWitness` 동시 추출 (`#388` Part 3).
+/// 읽지 못한 까닭(`DetcFileOut::skip`)은 `detc_file` 과 같은 규칙으로 돌려준다 (#766).
+pub fn detc_bytes_tracked(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    snapshot: &str,
+) -> R<(DetcFileOut, Option<DetcWitness>)> {
+    let acc_cell = RefCell::new(DetcWitnessAcc::default());
+    let mut acc_guard = acc_cell.borrow_mut();
+    let out = detc_bytes_inner(ck, f, raw, snapshot, Some(&mut *acc_guard))?;
+    drop(acc_guard);
+    Ok((out, acc_cell.into_inner().finish()))
+}
+
+fn detc_bytes_inner(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    snapshot: &str,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> R<DetcFileOut> {
+    const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
     let text = match std::str::from_utf8(raw) {
         Ok(t) => t,
         Err(_) => return Ok(DetcFileOut { seen: false, skip: Some("비UTF-8 파일".into()), faults: vec![] }),
@@ -3165,7 +3410,7 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
     let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut out = vec![];
-    for (ruling, targets) in detc_targets(&jumun, ck)? {
+    for (ruling, targets) in detc_targets(&jumun, ck, acc.as_deref_mut())? {
         for t in targets {
             let l = &ck.laws[t.law_idx];
             let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
@@ -3174,9 +3419,11 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
                 continue;
             }
             done.insert(key.clone());
-            let arts: Vec<&Art> = ck
-                .idx(&l.id)
-                .and_then(|m| m.get(&t.code))
+            let arts_vec = match acc.as_deref_mut() {
+                Some(a) => a.probe_arts(ck, &l.id, &t.code),
+                None => ck.idx(&l.id).and_then(|m| m.get(&t.code)),
+            };
+            let arts: Vec<&Art> = arts_vec
                 .map(|v| v.iter().filter(|a| !a.deleted).collect())
                 .unwrap_or_default();
             if arts.is_empty() || detc_sub_gone(&arts, t.para, &t.item) {
@@ -3341,6 +3588,7 @@ mod tests {
             leff: String::new(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -3395,6 +3643,9 @@ mod tests {
         assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("auxDoc"));
 
         r.insert("src".into(), Value::String("BYL1".into()));
+        // #935: 별표 문서 자기 대상 인용은 bare 표시가 없어도 검증 불가다.
+        r.insert("bare".into(), Value::Bool(false));
+        assert_eq!(ck.doc_unverifiable(&r, 6, &w).unwrap().as_deref(), Some("bareArticle"));
         r.insert("bare".into(), Value::Bool(true));
         assert_eq!(ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(), Some("bareArticle"));
         r.insert("bare".into(), Value::String("false".into()));
@@ -3410,6 +3661,7 @@ mod tests {
             leff: String::new(),
             have: HashSet::new(),
             annex_unsure: unsure,
+            annex_known: true,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -3422,9 +3674,13 @@ mod tests {
             old_version: false,
             eff_digits: String::new(),
         };
+        let mut unknown = mk_law("ORD_UNKNOWN", false);
+        unknown.annex_known = false;
         let ck = Checker {
-            laws: vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true)],
-            byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1)].into_iter().collect(),
+            laws: vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true), unknown],
+            byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1), ("ORD_UNKNOWN".into(), 2)]
+                .into_iter()
+                .collect(),
             byname: HashMap::new(),
             date: String::new(),
             dup_ids: vec![],
@@ -3445,6 +3701,9 @@ mod tests {
         assert_eq!(f_sure.get("grade").and_then(|v| v.as_str()), Some("A"));
         let f_unsure = ck.annex_fault(&mk_ref("ORD_UNSURE")).unwrap().unwrap();
         assert_eq!(f_unsure.get("grade").and_then(|v| v.as_str()), Some("M"));
+        // #935: 별표 목록 자체가 없으면(annex_known=false) 등급 A로 단정하지 않는다.
+        let f_unknown = ck.annex_fault(&mk_ref("ORD_UNKNOWN")).unwrap().unwrap();
+        assert_eq!(f_unknown.get("grade").and_then(|v| v.as_str()), Some("M"));
 
         // #579: 하위법령 별표 위임(to: "대통령령")은 자기 법령의 별표 누락 결함이 아니다.
         let mut sub_ref = mk_ref("ORD_SURE");
@@ -3484,6 +3743,7 @@ mod tests {
             leff: String::new(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -3568,6 +3828,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -3628,6 +3889,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: parent_arts,
             add: None,
             signals: vec![],
@@ -3647,6 +3909,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: dec_arts,
             add: None,
             signals: vec![],
@@ -3745,6 +4008,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -3800,6 +4064,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -3943,6 +4208,7 @@ mod tests {
             leff: "20260101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts: a,
             add: None,
             signals: vec![],
@@ -4062,6 +4328,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -4119,6 +4386,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -4247,6 +4515,7 @@ mod tests {
             leff: "20200101".into(),
             have: HashSet::new(),
             annex_unsure: false,
+            annex_known: true,
             arts,
             add: None,
             signals: vec![],
@@ -4268,7 +4537,7 @@ mod tests {
             "5. 시험법 제6조제1항제1호가목은 헌법에 위반된다.\n",
             "6. 시험법 제6조제1항제2호가목 및 나목은 헌법에 위반된다."
         );
-        let parsed = detc_targets(jumun, &ck).unwrap();
+        let parsed = detc_targets(jumun, &ck, None).unwrap();
         let flat: Vec<(Code, i64, Code, bool)> = parsed
             .into_iter()
             .flat_map(|(_, ts)| ts.into_iter().map(|t| (t.code, t.para, t.item, t.partial)))

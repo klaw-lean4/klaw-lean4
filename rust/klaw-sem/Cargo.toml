@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 ksem-front = { path = "../ksem-front" }
+klaw-knp = { path = "../klaw-knp" }
 klaw-rec = { path = "../klaw-rec" }
 klaw-xml = { path = "../klaw-xml" }
 serde_json = { version = "1", features = ["preserve_order"] }
