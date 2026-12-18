@@ -1178,7 +1178,7 @@ pub fn main(args: &[String]) {
     let laws_path = laws_path.expect("--laws 필요");
     let out = out.expect("--out 필요");
     std::fs::create_dir_all(&out).unwrap();
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });

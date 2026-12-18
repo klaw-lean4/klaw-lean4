@@ -156,10 +156,17 @@ impl V {
             V::Int(s) => format!("i{}", s),
             V::Float(s) => {
                 let f = float_of(s);
-                if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
-                    format!("i{}", f as i64)
+                if f.is_finite() && f.fract() == 0.0 {
+                    // 정수형 실수는 크기와 무관하게 같은 값의 정수와 같은 키다.
+                    // {:.0} 은 f64 가 실제로 나타내는 정수를 정확히 찍는다(-0.0 은 0 으로).
+                    if f == 0.0 {
+                        "i0".into()
+                    } else {
+                        format!("i{:.0}", f)
+                    }
                 } else {
-                    format!("f{}", s)
+                    // 1.50 과 1.5, 1e999 와 Infinity 처럼 표기가 달라도 같은 값이면 같은 키다.
+                    format!("f{:016x}", f.to_bits())
                 }
             }
             V::Str(s) => format!("s{}", s),
@@ -238,18 +245,52 @@ fn num_text(v: &V) -> Option<&str> {
     }
 }
 
-/// 파이썬 `<` 비교 (sorted 가 쓰는 것). 비교할 수 없는 형이면 TypeError.
+/// 정수 글자와 실수의 정확한 비교. 둘 다 f64 로 바꾸면 2^53+1 이 9007199254740992.0 과 같아진다.
+fn int_float_cmp(x: &str, f: f64) -> R<Ordering> {
+    if f.is_nan() {
+        return Err("ValueError: NaN 은 순서 비교를 할 수 없다".into());
+    }
+    if f.is_infinite() {
+        return Ok(if f > 0.0 { Ordering::Less } else { Ordering::Greater });
+    }
+    if f.fract() == 0.0 {
+        let t = if f == 0.0 { "0".to_string() } else { format!("{:.0}", f) };
+        return Ok(int_cmp(x, &t));
+    }
+    // 비정수 실수는 |f| < 2^52 라 버림이 i128 에 정확히 들어간다.
+    let t = f.trunc() as i128;
+    Ok(match int_cmp(x, &t.to_string()) {
+        Ordering::Equal => {
+            if f > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        o => o,
+    })
+}
+
+/// 파이썬 `<` 비교 (sorted 가 쓰는 것). 비교할 수 없는 형이면 TypeError, NaN 이 끼면 ValueError.
 pub fn py_cmp(a: &V, b: &V) -> R<Ordering> {
     if let (Some(x), Some(y)) = (num_text(a), num_text(b)) {
         return Ok(int_cmp(x, y));
     }
-    let fnum = |v: &V| match v {
-        V::Float(s) => Some(float_of(s)),
-        _ => num_text(v).map(|t| t.parse::<f64>().unwrap_or(f64::NAN)),
-    };
-    if let (Some(x), Some(y)) = (fnum(a), fnum(b)) {
-        // NaN 은 무엇과도 작지 않다: sorted 에서 같은 것으로 본다
-        return Ok(x.partial_cmp(&y).unwrap_or(Ordering::Equal));
+    match (a, b) {
+        (V::Float(s), V::Float(t)) => {
+            let (x, y) = (float_of(s), float_of(t));
+            if x.is_nan() || y.is_nan() {
+                return Err("ValueError: NaN 은 순서 비교를 할 수 없다".into());
+            }
+            return Ok(x.partial_cmp(&y).unwrap());
+        }
+        (V::Float(s), _) if num_text(b).is_some() => {
+            return Ok(int_float_cmp(num_text(b).unwrap(), float_of(s))?.reverse());
+        }
+        (_, V::Float(t)) if num_text(a).is_some() => {
+            return int_float_cmp(num_text(a).unwrap(), float_of(t));
+        }
+        _ => {}
     }
     match (a, b) {
         (V::Str(x), V::Str(y)) => Ok(x.as_bytes().cmp(y.as_bytes())),
@@ -737,6 +778,23 @@ mod tests {
         assert_eq!(int_cmp("-5", "3"), Ordering::Less);
         assert_eq!(int_cmp("-5", "-30"), Ordering::Greater);
         assert_eq!(int_cmp("100000000000000000000", "99"), Ordering::Greater);
+    }
+    #[test]
+    fn float_key_and_cmp_use_python_numeric_equality() {
+        let k = |s: &str| parse_json(s).unwrap().key().unwrap();
+        assert_eq!(k("1000000000000000"), k("1000000000000000.0"));
+        assert_eq!(k("1.50"), k("1.5"));
+        assert_eq!(k("1e999"), k("Infinity"));
+        assert_eq!(k("-0.0"), k("0"));
+        assert_ne!(k("9007199254740993"), k("9007199254740992.0"));
+        let c = |a: &str, b: &str| py_cmp(&parse_json(a).unwrap(), &parse_json(b).unwrap());
+        assert_eq!(c("9007199254740993", "9007199254740992.0").unwrap(), Ordering::Greater);
+        assert_eq!(c("1", "1.5").unwrap(), Ordering::Less);
+        assert_eq!(c("-1", "-1.5").unwrap(), Ordering::Greater);
+        assert_eq!(c("-2", "-1.5").unwrap(), Ordering::Less);
+        assert!(c("1", "NaN").is_err(), "NaN 상한이 같다고 판정되면 안 된다");
+        assert!(c("NaN", "NaN").is_err());
+        assert!(!py_eq(&parse_json("NaN").unwrap(), &parse_json("NaN").unwrap()));
     }
     #[test]
     fn rejects_malformed_numbers_and_strings() {

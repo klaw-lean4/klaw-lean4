@@ -373,18 +373,24 @@ fn read_kept(line: &str) -> Option<Law> {
     if !(is_national(&ln) || LOCAL.contains(&ln.as_str())) {
         return None;
     }
-    Law::from_line(line).unwrap_or_else(|e| {
+    match Law::read_line(line, false).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2)
-    })
+    }) {
+        crate::law::Line::Law(l) => Some(*l),
+        crate::law::Line::ErrLine { file, err } => {
+            if file.is_empty() {
+                eprintln!("klaw-xml 이 남긴 err: {err}");
+            } else {
+                eprintln!("klaw-xml 이 남긴 err ({file}): {err}");
+            }
+            std::process::exit(2)
+        }
+    }
 }
 
 fn id_json(l: &Law) -> J {
-    match &l.id {
-        Value::String(s) => J::Str(s.clone()),
-        Value::Number(n) => J::I(n.as_i64().expect("법령 id")),
-        v => panic!("법령 id: {v}"),
-    }
+    l.id_json()
 }
 
 /// 파이썬 dict 열쇠로서의 id (1 과 "1" 은 다르다)

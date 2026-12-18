@@ -148,10 +148,15 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
     let rx = ord_deleg_rx();
     let lid = py_str(req(l, "id")?);
     let mut out = Vec::new();
-    let Some(arts) = l.get("articles").and_then(|v| v.as_array()) else {
-        return Ok(out);
-    };
-    for art in arts {
+    // `articles` 가 없거나 빈 목록인 법령은 뽑을 조문이 없는 정상 입력이지만,
+    // 있는데 목록이 아니면 모양 오류라 빈 결과로 접지 않는다 (#774).
+    for art in ga(l, "articles")? {
+        if !art.is_object() {
+            return Err(format!(
+                "TypeError: 'articles' element expected object, got {}",
+                type_name(art)
+            ));
+        }
         if truthy(art.get("deleted")) || truthy(art.get("future")) {
             continue;
         }
@@ -165,42 +170,62 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                 json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": 0, "snippet": ord_snippet(t0)}),
             ));
         }
-        if let Some(paras) = art.get("paras").and_then(|v| v.as_array()) {
-            for p in paras {
-                if truthy(p.get("deleted")) {
-                    continue;
+        for p in ga(art, "paras")? {
+            if !p.is_object() {
+                return Err(format!(
+                    "TypeError: 'paras' element expected object, got {}",
+                    type_name(p)
+                ));
+            }
+            if truthy(p.get("deleted")) {
+                continue;
+            }
+            // 모양 검증은 적중 판정보다 먼저 한다: 항·호 본문이 위임 표현에 맞아도
+            // 그 아래 items·subs 가 목록이 아니면 오류로 돌린다 (도달 순서 무관).
+            for it in ga(p, "items")? {
+                if !it.is_object() {
+                    return Err(format!(
+                        "TypeError: 'items' element expected object, got {}",
+                        type_name(it)
+                    ));
                 }
-                let mut hit: Option<&str> = None;
-                let pt = gs_or(p, "text")?;
-                if rx.is_match(pt).unwrap_or(false) {
-                    hit = Some(pt);
-                } else if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
-                    'outer: for it in items {
-                        let itt = gs_or(it, "text")?;
-                        if rx.is_match(itt).unwrap_or(false) {
-                            hit = Some(itt);
+                for sub in ga(it, "subs")? {
+                    if !sub.is_object() {
+                        return Err(format!(
+                            "TypeError: 'subs' element expected object, got {}",
+                            type_name(sub)
+                        ));
+                    }
+                }
+            }
+            let mut hit: Option<&str> = None;
+            let pt = gs_or(p, "text")?;
+            if rx.is_match(pt).unwrap_or(false) {
+                hit = Some(pt);
+            } else {
+                'outer: for it in ga(p, "items")? {
+                    let itt = gs_or(it, "text")?;
+                    if rx.is_match(itt).unwrap_or(false) {
+                        hit = Some(itt);
+                        break 'outer;
+                    }
+                    for sub in ga(it, "subs")? {
+                        let st = gs_or(sub, "text")?;
+                        if rx.is_match(st).unwrap_or(false) {
+                            hit = Some(st);
                             break 'outer;
-                        }
-                        if let Some(subs) = it.get("subs").and_then(|v| v.as_array()) {
-                            for sub in subs {
-                                let st = gs_or(sub, "text")?;
-                                if rx.is_match(st).unwrap_or(false) {
-                                    hit = Some(st);
-                                    break 'outer;
-                                }
-                            }
                         }
                     }
                 }
-                if let Some(h) = hit {
-                    let pno = gi(p, "no")?;
-                    out.push((
-                        lid.clone(),
-                        code,
-                        pno,
-                        json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet(h)}),
-                    ));
-                }
+            }
+            if let Some(h) = hit {
+                let pno = gi(p, "no")?;
+                out.push((
+                    lid.clone(),
+                    code,
+                    pno,
+                    json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet(h)}),
+                ));
             }
         }
     }
@@ -412,10 +437,14 @@ impl KnpTable {
         Ok(Cow::Owned(Knp { ok: r.ok, truncated: Value::Bool(r.truncated), heads: r.heads, keys: r.keys }))
     }
 
-    /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"})
+    /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"}).
     pub fn write_templates(&self, path: &std::path::Path) -> R<()> {
-        use std::io::Write;
         let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+        self.write_templates_to(&mut w)
+    }
+
+    /// 이미 열어 둔 파일에 쓴다. 처리 전에 열어 경로 오류를 먼저 드러내는 쪽이 쓴다(#751).
+    pub fn write_templates_to(&self, w: &mut dyn std::io::Write) -> R<()> {
         if let Some(lv) = &self.live {
             for l in lv.seen.lock().unwrap().values() {
                 w.write_all(l.as_bytes()).map_err(|e| e.to_string())?;
@@ -1659,6 +1688,56 @@ mod tests {
             *a
         }).collect();
         assert_eq!(arts, vec![2000, 3000, 4000, 5000]);
+    }
+
+    #[test]
+    fn ord_deleg_rejects_non_list_articles_and_nested_lists() {
+        // #774: 목록이 아닌 `articles` 를 빈 결과로 접으면 위임 문구가 보고 없이 사라진다.
+        for bad in [
+            json!({"id": "000001", "name": "시험법", "kind": "법률", "articles": "not_a_list"}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률", "articles": null}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "", "paras": "not_a_list"}]}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "", "items": "not_a_list"}]}]}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "",
+                                            "items": [{"text": "", "subs": "not_a_list"}]}]}]}),
+            // 항 본문이 위임 표현에 맞아도 아래 items 모양 오류를 건너뛰지 않는다.
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "조례로 정한다", "items": "not_a_list"}]}]}),
+            // 호 본문이 맞아도 subs 모양 오류를, 적중 뒤 항목의 오류도 건너뛰지 않는다.
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "",
+                                            "items": [{"text": "조례로 정한다", "subs": "not_a_list"}]}]}]}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "",
+                                            "items": [{"text": "조례로 정한다", "subs": []},
+                                                      {"text": "", "subs": "not_a_list"}]}]}]}),
+            // 목록 원소가 객체가 아니면 침묵으로 건너뛰지 않는다.
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "", "paras": [123]}]}),
+        ] {
+            let err = extract_ord_deleg_law(&bad).unwrap_err();
+            assert!(err.contains("expected"), "모양 오류가 오류로 나와야 함: {err}");
+        }
+        // 오류 메시지는 값 전체가 아니라 타입 이름만 담는다 (거대한 객체로 로그가 부풀지 않음).
+        let huge = json!({"id": "000001", "name": "시험법", "kind": "법률",
+                          "articles": {"blob": "x".repeat(100_000)}});
+        let err = extract_ord_deleg_law(&huge).unwrap_err();
+        assert!(err.contains("got object") && err.len() < 100, "타입 이름만: {err}");
+        // `articles` 가 없거나 빈 목록인 법령은 뽑을 조문이 없는 정상 입력이다.
+        for ok in [
+            json!({"id": "000001", "name": "시험법", "kind": "법률"}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률", "articles": []}),
+        ] {
+            assert!(extract_ord_deleg_law(&ok).unwrap().is_empty());
+        }
     }
 
     #[test]

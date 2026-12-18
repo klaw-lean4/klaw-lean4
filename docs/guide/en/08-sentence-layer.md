@@ -4,8 +4,8 @@ order: 8
 lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-15
-basis_commit: 624477f93a0c
+updated: 2026-12-18
+basis_commit: 2794f58cc2bb
 sources:
   - rust/ksem-front/src/lib.rs
   - rust/ksem-earley/src/lib.rs
@@ -57,7 +57,7 @@ Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` �
 
 A sentence read this way records the rules it used in `norm`, and each rule records its source sentence in `src`.
 
-`klaw-tools propose-norm-rules` collects candidates (`propose`) and filters them (`gate`). Candidates may come from an LLM, from word frequencies alone (`--no-llm`), or from a person. All pass the same gate, and the build reads only the accepted table.
+`klaw-tools propose-norm-rules` collects candidates (`propose`) and filters them (`gate`). `propose` derives candidates from the word frequencies of sentences that already parse; the LLM options (`--model`, `--jobs`, …) are rejected rather than ignored. A person's candidates go through the same gate with `--proposals`. The gate records accepted/rejected, the reason and the gain in `verdict.jsonl`, and `--accept` appends the accepted candidates to `ksem/norm_rules.json`. The build reads only the accepted table.
 
 For spacing rules, code (`knorm.basis`) determines which article the rule follows and stores it in `basis`. A rule with no matching article, or one that contradicts an article, is rejected. The sources are the [Hangeul orthography](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001) (a Ministry of Culture notice, published by the National Institute of Korean Language) and the Ministry of Government Legislation's [drafting standard for statutes](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd).
 

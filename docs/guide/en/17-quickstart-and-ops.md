@@ -4,8 +4,8 @@ order: 17
 lang: en
 title: Running It Yourself
 summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), full builds with all-source XML audits, targeted builds, check.sh, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance.
-updated: 2026-12-15
-basis_commit: 624477f93a0c
+updated: 2026-12-17
+basis_commit: d1bdcaf
 sources:
   - README.md
   - scripts/check.sh
