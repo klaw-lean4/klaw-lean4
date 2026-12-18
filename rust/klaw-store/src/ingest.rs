@@ -369,6 +369,210 @@ fn compute_ingest_fingerprint(
 }
 
 
+
+/// 적재 병렬도. 샤드·sem 파일이 수만 개라 단일 스레드 읽기는 디스크 지연에 묶인다.
+/// `KLAW_INGEST_JOBS`로 조절하고 기본값은 8이다. 출력 순서는 파일 순서로 고정한다.
+fn ingest_jobs() -> usize {
+    std::env::var("KLAW_INGEST_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8)
+        .min(32)
+}
+
+fn parse_norm_shard_file(
+    sf: &Path,
+    rec_kind: &str,
+    bare_to_law_id: &HashMap<String, String>,
+    law_map: &BTreeMap<String, LawNode>,
+) -> Result<
+    (
+        Vec<StoredNorm>,
+        Vec<(String, String)>,
+        Vec<(String, u32, u16)>,
+    ),
+    String,
+> {
+    let mut norms = Vec::new();
+    let mut names = Vec::new();
+    let mut arts = Vec::new();
+    read_jsonl_for_each(sf, |v| {
+        let raw_lid = val_str(v.get("law"));
+        let law_id = bare_to_law_id
+            .get(&raw_lid)
+            .cloned()
+            .unwrap_or_else(|| raw_lid.clone());
+        let law_name = val_str(v.get("law_name"));
+        if !law_id.is_empty() && !law_name.is_empty() {
+            names.push((law_id.clone(), law_name.clone()));
+        }
+        let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
+        if jo > 0 && !law_id.is_empty() {
+            arts.push((law_id.clone(), jo, jo_br));
+        }
+        let para = val_i64(v.get("para")).max(0) as u16;
+        let (item_no, _) = decode_art_code(val_i64(v.get("item")));
+        let item = (item_no as u16).max(val_i64(v.get("item")).clamp(0, 999) as u16);
+        let sent = val_i64(v.get("sent")).max(0) as u16;
+        let ckey = CanonKey {
+            kind: law_map
+                .get(&law_id)
+                .map(|l| l.kind.clone())
+                .unwrap_or_default(),
+            law_id: law_id.clone(),
+            mst: law_map
+                .get(&law_id)
+                .map(|l| l.mst.clone())
+                .unwrap_or_default(),
+            part: 0,
+            jo,
+            jo_br,
+            ord: 0,
+            para,
+            item,
+            mok: 0,
+            unit: if item > 0 {
+                2
+            } else if para > 0 {
+                1
+            } else {
+                0
+            },
+            sent,
+            clause: val_i64(v.get("idx")).max(0) as u16,
+        };
+        norms.push(StoredNorm {
+            norm_key: ckey.norm_key().hex(),
+            law_id,
+            law_name,
+            jo,
+            jo_br,
+            para,
+            item,
+            rec_kind: rec_kind.into(),
+            modality: val_str(v.get("mod")),
+            subj: val_str(v.get("subj").or_else(|| v.get("term"))),
+            act: val_str(v.get("act").or_else(|| v.get("kind"))),
+            text: val_str(v.get("text").or_else(|| v.get("body"))),
+        });
+        Ok(())
+    })?;
+    Ok((norms, names, arts))
+}
+
+struct SemUnit {
+    law_id: String,
+    jo: u32,
+    jo_br: u16,
+    mode_bit: u8,
+    digest: [u8; 16],
+    text: String,
+    prov: Provenance12,
+    payload: Vec<u8>,
+}
+
+fn parse_sem_file(
+    sp: &Path,
+    bare_to_law_id: &HashMap<String, String>,
+) -> Result<Vec<SemUnit>, String> {
+    let mut units = Vec::new();
+    let mut sem_ver = String::from("v1");
+    let fh = File::open(sp).map_err(|e| e.to_string())?;
+    for ln in BufReader::new(fh).lines() {
+        let ln = ln.map_err(|e| e.to_string())?;
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(t) else {
+            continue;
+        };
+        if v.get("_meta").and_then(|b| b.as_bool()) == Some(true) {
+            if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+                sem_ver = ver.to_string();
+            }
+            continue;
+        }
+        let unit_s = val_str(v.get("unit"));
+        let is_item = matches!(unit_s.as_str(), "item" | "mok");
+        let mode_bit = if is_item {
+            UnitIrKey::MODE_ITEM
+        } else {
+            UnitIrKey::MODE_TEXT
+        };
+        let text = val_str(v.get("text"));
+        let ukey = UnitIrKey::compute(mode_bit, &text, &sem_ver);
+        let raw_lid = val_str(v.get("law"));
+        let law_id = bare_to_law_id
+            .get(&raw_lid)
+            .cloned()
+            .unwrap_or(raw_lid);
+        let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
+        let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+        let used_norm = v
+            .get("norm")
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let used_kb = v
+            .get("kb_term")
+            .and_then(|a| a.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let fail_code = if ok {
+            0
+        } else {
+            fail_reason_code(&val_str(v.get("reason")))
+        };
+        let rule_s = val_str(v.get("rule"));
+        let pred_id = if rule_s.is_empty() {
+            0
+        } else {
+            (fnv1a32_nonzero(&rule_s) & 0x0fff) as u16
+        };
+        let mut m_str = val_str(v.get("mod"));
+        if m_str.is_empty() {
+            if let Some(first_ir) = v
+                .get("ir")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+            {
+                m_str = val_str(first_ir.get("mod"));
+            }
+        }
+        let tail_tok = {
+            let tl = val_str(v.get("tail"));
+            if !tl.is_empty() {
+                tl
+            } else {
+                val_str(v.get("at"))
+            }
+        };
+        let tail_id = if ok { 0 } else { fnv1a32_nonzero(&tail_tok) };
+        let prov = Provenance12::pack(
+            quick_term_mask(&text),
+            ok,
+            is_item,
+            used_norm,
+            used_kb,
+            fail_code,
+            pred_id,
+            mod_code(&m_str),
+            tail_id,
+        );
+        units.push(SemUnit {
+            law_id,
+            jo,
+            jo_br,
+            mode_bit,
+            digest: ukey.digest,
+            text,
+            prov,
+            payload: t.as_bytes().to_vec(),
+        });
+    }
+    Ok(units)
+}
+
 /// 빌드 출력 루트 목록. 루트에 `state.json`/`laws_manifest.jsonl`이 있으면 그 자체가 루트이고,
 /// 없으면 자치법규처럼 `pNN` 샤드 하위 디렉터리 각각이 루트다 (#925).
 fn build_roots(build_out: &Path) -> Vec<PathBuf> {
@@ -857,72 +1061,59 @@ pub fn ingest_build_dir_with_kind(
             }
         }
         sfiles.sort();
-        for sf in sfiles {
-            let fname = sf.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let rec_kind = if fname.starts_with("norm-") {
-                "norm"
-            } else if fname.starts_with("qty-") {
-                "qty"
-            } else if fname.starts_with("def-") {
-                "def"
-            } else if fname.starts_with("dl-") {
-                "dl"
-            } else {
-                continue;
-            };
-            read_jsonl_for_each(&sf, |v| {
-                let raw_lid = val_str(v.get("law"));
-                let law_id = resolve_id(&raw_lid, &bare_to_law_id);
-                let law_name = val_str(v.get("law_name"));
-                if !law_id.is_empty() && !law_name.is_empty() {
-                    law_names.insert(law_id.clone(), law_name.clone());
-                }
-                let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
-                if jo > 0 && !law_id.is_empty() {
-                    art_tuples.insert((law_id.clone(), jo, jo_br));
-                }
-                let para = val_i64(v.get("para")).max(0) as u16;
-                let (item_no, _) = decode_art_code(val_i64(v.get("item")));
-                let item = (item_no as u16).max(val_i64(v.get("item")).clamp(0, 999) as u16);
-                let sent = val_i64(v.get("sent")).max(0) as u16;
-                let ckey = CanonKey {
-                    kind: law_map.get(&law_id).map(|l| l.kind.clone()).unwrap_or_default(),
-                    law_id: law_id.clone(),
-                    mst: law_map.get(&law_id).map(|l| l.mst.clone()).unwrap_or_default(),
-                    part: 0,
-                    jo,
-                    jo_br,
-                    ord: 0,
-                    para,
-                    item,
-                    mok: 0,
-                    unit: if item > 0 { 2 } else if para > 0 { 1 } else { 0 },
-                    sent,
-                    clause: val_i64(v.get("idx")).max(0) as u16,
+        let shard_files: Vec<(PathBuf, &'static str)> = sfiles
+            .into_iter()
+            .filter_map(|sf| {
+                let fname = sf.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let rec_kind = if fname.starts_with("norm-") {
+                    "norm"
+                } else if fname.starts_with("qty-") {
+                    "qty"
+                } else if fname.starts_with("def-") {
+                    "def"
+                } else if fname.starts_with("dl-") {
+                    "dl"
+                } else {
+                    return None;
                 };
-                let sn = StoredNorm {
-                    norm_key: ckey.norm_key().hex(),
-                    law_id,
-                    law_name,
-                    jo,
-                    jo_br,
-                    para,
-                    item,
-                    rec_kind: rec_kind.into(),
-                    modality: val_str(v.get("mod")),
-                    subj: val_str(v.get("subj").or_else(|| v.get("term"))),
-                    act: val_str(v.get("act").or_else(|| v.get("kind"))),
-                    text: val_str(v.get("text").or_else(|| v.get("body"))),
-                };
-                emit_norm_record(
-                    &sn,
-                    &mut line_buf,
-                    &mut norms_hw,
-                    &mut sidx_builder,
-                    &mut nidx_builder,
-                    &mut norms_count,
-                )
-            })?;
+                Some((sf, rec_kind))
+            })
+            .collect();
+        // 파일 읽기와 JSON 파싱은 병렬로 하고, 기록 순서는 파일 순서로 고정한다.
+        for batch in shard_files.chunks(ingest_jobs()) {
+            let parsed: Vec<Result<_, String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(sf, rec_kind)| {
+                        scope.spawn(|| {
+                            parse_norm_shard_file(sf, rec_kind, &bare_to_law_id, &law_map)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("규범 샤드 스레드 패닉".into())))
+                    .collect()
+            });
+            for part in parsed {
+                let (norms, names, arts) = part?;
+                for (lid, nm) in names {
+                    law_names.insert(lid, nm);
+                }
+                for a in arts {
+                    art_tuples.insert(a);
+                }
+                for sn in &norms {
+                    emit_norm_record(
+                        sn,
+                        &mut line_buf,
+                        &mut norms_hw,
+                        &mut sidx_builder,
+                        &mut nidx_builder,
+                        &mut norms_count,
+                    )?;
+                }
+            }
         }
     }
 
@@ -1124,114 +1315,68 @@ pub fn ingest_build_dir_with_kind(
             }
         }
         sem_files.sort();
-        for sp in sem_files {
-            let mut sem_ver = String::from("v1");
-            let fh = File::open(&sp).map_err(|e| e.to_string())?;
-            for ln in BufReader::new(fh).lines() {
-                let ln = ln.map_err(|e| e.to_string())?;
-                let t = ln.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(t) else {
-                    continue;
-                };
-                if v.get("_meta").and_then(|b| b.as_bool()) == Some(true) {
-                    if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
-                        sem_ver = ver.to_string();
-                    }
-                    continue;
-                }
-                let unit_s = val_str(v.get("unit"));
-                let is_item = matches!(unit_s.as_str(), "item" | "mok");
-                let mode_bit = if is_item {
-                    UnitIrKey::MODE_ITEM
-                } else {
-                    UnitIrKey::MODE_TEXT
-                };
-                let text = val_str(v.get("text"));
-                let ukey = UnitIrKey::compute(mode_bit, &text, &sem_ver);
-                let law_id = resolve_id(&val_str(v.get("law")), &bare_to_law_id);
-                let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
-                if jo > 0 && !law_id.is_empty() {
-                    art_tuples.insert((law_id.clone(), jo, jo_br));
-                }
-                let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                let used_norm = v
-                    .get("norm")
-                    .and_then(|a| a.as_array())
-                    .is_some_and(|a| !a.is_empty());
-                let used_kb = v
-                    .get("kb_term")
-                    .and_then(|a| a.as_array())
-                    .is_some_and(|a| !a.is_empty());
-                let fail_code = if ok {
-                    0
-                } else {
-                    fail_reason_code(&val_str(v.get("reason")))
-                };
-                let rule_s = val_str(v.get("rule"));
-                let pred_id = if rule_s.is_empty() {
-                    0
-                } else {
-                    (fnv1a32_nonzero(&rule_s) & 0x0fff) as u16
-                };
-                let mut m_str = val_str(v.get("mod"));
-                if m_str.is_empty() {
-                    if let Some(first_ir) = v
-                        .get("ir")
-                        .and_then(|a| a.as_array())
-                        .and_then(|a| a.first())
-                    {
-                        m_str = val_str(first_ir.get("mod"));
-                    }
-                }
-                let tail_tok = {
-                    let tl = val_str(v.get("tail"));
-                    if !tl.is_empty() {
-                        tl
-                    } else {
-                        val_str(v.get("at"))
-                    }
-                };
-                let tail_id = if ok { 0 } else { fnv1a32_nonzero(&tail_tok) };
-                let prov = Provenance12::pack(
-                    quick_term_mask(&text),
-                    ok,
-                    is_item,
-                    used_norm,
-                    used_kb,
-                    fail_code,
-                    pred_id,
-                    mod_code(&m_str),
-                    tail_id,
-                );
-                let idx = prov_list.len() as u32;
-                prov_list.push(prov);
-
-                let sf_row = StoredUnitSurface {
-                    idx,
-                    law_id,
-                    mode_bit,
-                    digest_hex: ukey.hex(),
-                    text,
-                };
-                line_buf.clear();
-                serde_json::to_writer(&mut line_buf, &sf_row).map_err(|e| e.to_string())?;
-                line_buf.push(b'\n');
-                surfaces_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
-
-                total_units_submitted += 1;
-                let pair_key = (ukey.mode_bit, ukey.digest);
-                if !reused_unit_keys.contains(&pair_key) && !new_unit_payloads.contains_key(&pair_key)
-                {
-                    if prev_pack_rd
-                        .as_ref()
-                        .is_some_and(|rd| rd.contains_raw(ukey.mode_bit, &ukey.digest))
-                    {
-                        reused_unit_keys.insert(pair_key);
-                    } else {
-                        new_unit_payloads.insert(pair_key, t.as_bytes().to_vec());
+        // 파일이 수만 개라 읽기와 파싱을 병렬로 하고, 기록 순서는 파일 순서로 고정한다.
+        let sem_jobs = (ingest_jobs() * 4).min(32);
+        for batch in sem_files.chunks(sem_jobs * 32) {
+            let chunk_len = batch.len().div_ceil(sem_jobs).max(1);
+            let parsed: Vec<Result<Vec<Vec<SemUnit>>, String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        scope.spawn(|| {
+                            chunk
+                                .iter()
+                                .map(|sp| parse_sem_file(sp, &bare_to_law_id))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("sem 스레드 패닉".into())))
+                    .collect()
+            });
+            for part in parsed {
+                for units in part? {
+                    for unit in units {
+                        if unit.jo > 0 && !unit.law_id.is_empty() {
+                            art_tuples.insert((unit.law_id.clone(), unit.jo, unit.jo_br));
+                        }
+                        let idx = prov_list.len() as u32;
+                        prov_list.push(unit.prov);
+                        let sf_row = StoredUnitSurface {
+                            idx,
+                            law_id: unit.law_id,
+                            mode_bit: unit.mode_bit,
+                            digest_hex: UnitIrKey {
+                                mode_bit: unit.mode_bit,
+                                digest: unit.digest,
+                                ksem_ver: String::new(),
+                            }
+                            .hex(),
+                            text: unit.text,
+                        };
+                        line_buf.clear();
+                        serde_json::to_writer(&mut line_buf, &sf_row)
+                            .map_err(|e| e.to_string())?;
+                        line_buf.push(b'\n');
+                        surfaces_hw
+                            .write_all(&line_buf)
+                            .map_err(|e| e.to_string())?;
+                        total_units_submitted += 1;
+                        let pair_key = (unit.mode_bit, unit.digest);
+                        if !reused_unit_keys.contains(&pair_key)
+                            && !new_unit_payloads.contains_key(&pair_key)
+                        {
+                            if prev_pack_rd
+                                .as_ref()
+                                .is_some_and(|rd| rd.contains_raw(unit.mode_bit, &unit.digest))
+                            {
+                                reused_unit_keys.insert(pair_key);
+                            } else {
+                                new_unit_payloads.insert(pair_key, unit.payload);
+                            }
+                        }
                     }
                 }
             }
