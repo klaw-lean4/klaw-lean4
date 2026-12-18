@@ -127,6 +127,7 @@ name = "klaw-resolve"
 version = "0.1.0"
 dependencies = [
  "klaw-xml",
+ "libc",
  "rayon",
  "regex",
  "serde",

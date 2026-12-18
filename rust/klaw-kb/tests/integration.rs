@@ -85,32 +85,33 @@ fn spawn_mock_server(max_requests: usize) -> (String, thread::JoinHandle<()>) {
 fn client_parses_single_object_array_and_xml_with_retry_and_redaction() {
     // lstrmAI(1) + dlytrm(1) + dlytrmRlt(429 + 200 = 2) + lstrmRlt(1) = 5 요청
     let (base_url, handle) = spawn_mock_server(5);
-    let mut client = KbClient::new(&base_url, "SECRET_TEST_KEY".to_string(), 100.0, 5);
+    let mut client =
+        KbClient::new(&base_url, "SECRET_TEST_KEY".to_string(), 100.0, 5).unwrap();
 
     assert_eq!(
         client.redact("err OC=SECRET_TEST_KEY failed"),
         "err OC=<REDACTED> failed"
     );
 
-    let (terms, total) = client.fetch_lstrm_ai("분할", 1, 10).expect("lstrmAI 실패");
-    assert_eq!(total, 1);
-    assert_eq!(terms.len(), 1);
-    assert_eq!(terms[0].name, "분할");
-    assert!(!terms[0].homonym);
+    let page = client.fetch_lstrm_ai("분할", 1, 10).expect("lstrmAI 실패");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].name, "분할");
+    assert!(!page.items[0].homonym);
 
-    let (dailies, dtotal) = client.fetch_dlytrm("쪼개어", 1, 10).expect("dlytrm XML 실패");
-    assert_eq!(dtotal, 1);
-    assert_eq!(dailies[0].name, "쪼개어");
+    let dpage = client.fetch_dlytrm("쪼개어", 1, 10).expect("dlytrm XML 실패");
+    assert_eq!(dpage.total, 1);
+    assert_eq!(dpage.items[0].name, "쪼개어");
 
     // 1회 429 후 자동 재시도 성공
     let drels = client.fetch_dlytrm_rlt("쪼개어").expect("dlytrmRlt 재시도 실패");
-    assert_eq!(drels.len(), 2);
-    assert_eq!(drels[0].rel_cd, REL_SYNONYM);
-    assert_eq!(drels[1].rel_cd, REL_ANTONYM);
+    assert_eq!(drels.items.len(), 2);
+    assert_eq!(drels.items[0].rel_cd, REL_SYNONYM);
+    assert_eq!(drels.items[1].rel_cd, REL_ANTONYM);
 
     let lrels = client.fetch_lstrm_rlt("분할").expect("lstrmRlt 실패");
-    assert_eq!(lrels.len(), 1);
-    assert_eq!(lrels[0].daily_term, "쪼개어");
+    assert_eq!(lrels.items.len(), 1);
+    assert_eq!(lrels.items[0].daily_term, "쪼개어");
 
     handle.join().unwrap();
 }
@@ -361,30 +362,32 @@ fn store_persists_and_resumes_sorted() {
     let dir = std::env::temp_dir().join(format!("klaw-kb-store-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = KbStore::open(&dir).unwrap();
-    let (terms, _) = parse_lstrm_ai(
+    let terms_page = parse_lstrm_ai(
         r#"{"검색결과개수":2,"법령용어":[{"법령용어 id":"2","법령용어명":"상호","동음이의어 존재여부":"N"},{"법령용어 id":"1","법령용어명":"분할","동음이의어 존재여부":"N"}]}"#,
     )
     .unwrap();
-    store.append_jsonl("lstrm_ai.jsonl", &terms).unwrap();
+    store
+        .append_jsonl("lstrm_ai.jsonl", &terms_page.items)
+        .unwrap();
     store.mark_done("lstrmAI", "분할", 2).unwrap();
     store.write_manifest().unwrap();
 
     let done = store.load_done();
     assert!(done.contains(&("lstrmAI".into(), "분할".into())));
-    let loaded = store.read_lstrm_ai();
+    let loaded = store.read_lstrm_ai().unwrap();
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].term_id, "1");
     assert_eq!(loaded[1].term_id, "2");
 
-    let (d, _) = parse_dlytrm(r#"{"일상용어":{"일상용어명":"민원","출처":"표준국어대사전"}}"#).unwrap();
-    assert_eq!(d[0].name, "민원");
+    let d = parse_dlytrm(r#"{"일상용어":{"일상용어명":"민원","출처":"표준국어대사전"}}"#).unwrap();
+    assert_eq!(d.items[0].name, "민원");
     let r = parse_term_relations(
         r#"{"일상용어명":"민원","연계용어":{"연계용어 id":"10","법령용어명":"민원사무","용어관계코드":"140301","용어관계":"동의어"}}"#,
         "dlytrmRlt",
         "민원",
     )
     .unwrap();
-    assert_eq!(r[0].legal_term, "민원사무");
+    assert_eq!(r.items[0].legal_term, "민원사무");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -593,12 +596,15 @@ fn xml_cdata_nested_tags_truncated_errors_and_corrupt_store_lines_regressions() 
         <비고>법률 <span>동음이의어</span> 주의</비고>
       </법령용어>
     </LsTrmSearch>"#;
-    let (terms, total) = parse_lstrm_ai(xml).unwrap();
-    assert_eq!(total, 1);
-    assert_eq!(terms.len(), 1);
-    assert_eq!(terms[0].name, "선의");
-    assert_eq!(terms[0].note, "법률 동음이의어 주의");
-    assert!(terms[0].homonym, "비고의 동음이의어 표시가 반영되어야 함");
+    let xml_page = parse_lstrm_ai(xml).unwrap();
+    assert_eq!(xml_page.total, 1);
+    assert_eq!(xml_page.items.len(), 1);
+    assert_eq!(xml_page.items[0].name, "선의");
+    assert_eq!(xml_page.items[0].note, "법률 동음이의어 주의");
+    assert!(
+        xml_page.items[0].homonym,
+        "비고의 동음이의어 표시가 반영되어야 함"
+    );
 
     // 2) 절단 XML / 오류 응답 / 미인식 응답은 Err 반환 (#613)
     let truncated = "<LsTrmSearch><검색결과개수>2</검색결과개수><법령용어><법령용어명>선의</법령용어명></법령용어><법령용어><법령용어명>악";
@@ -659,7 +665,7 @@ fn xml_cdata_nested_tags_truncated_errors_and_corrupt_store_lines_regressions() 
     raw.extend_from_slice(&serde_json::to_vec(&t_b).unwrap());
     raw.push(b'\n');
     std::fs::write(store.path("lstrm_ai.jsonl"), &raw).unwrap();
-    let loaded = store.read_lstrm_ai();
+    let loaded = store.read_lstrm_ai().unwrap();
     assert_eq!(loaded.len(), 2, "손상 줄 뒤의 레코드가 절단되면 안 됨");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -705,7 +711,7 @@ fn synonym_antonym_conflict_rejects_regardless_of_rel_id_order() {
         },
     ];
     store.append_jsonl("dlytrm_rlt.jsonl", &rels_syn_first).unwrap();
-    let loaded1 = store.read_dlytrm_rlt();
+    let loaded1 = store.read_dlytrm_rlt().unwrap();
     let (t1, v1) = run_gate(&[], &loaded1, &fails, 2);
     assert!(
         t1.substitutions.is_empty(),
@@ -737,7 +743,7 @@ fn synonym_antonym_conflict_rejects_regardless_of_rel_id_order() {
         },
     ];
     store.append_jsonl("dlytrm_rlt.jsonl", &rels_ant_first).unwrap();
-    let loaded2 = store.read_dlytrm_rlt();
+    let loaded2 = store.read_dlytrm_rlt().unwrap();
     let (t2, _) = run_gate(&[], &loaded2, &fails, 2);
     assert_eq!(t1, t2, "rel_id 사전순과 무관하게 동일한 판정이어야 함");
 

@@ -75,6 +75,30 @@ pub fn gl<'a>(d: &'a Value, k: &str) -> R<Vec<&'a str>> {
     }
 }
 
+/// 값의 타입 이름만 (오류 메시지에 거대한 값을 통째로 넣지 않는다)
+pub fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "object",
+    }
+}
+
+/// `d.get(k, [])` 목록 (없으면 빈 목록, 있는데 목록이 아니면 오류)
+pub fn ga<'a>(d: &'a Value, k: &str) -> R<&'a [Value]> {
+    match d.get(k) {
+        None => Ok(&[]),
+        Some(Value::Array(a)) => Ok(a),
+        Some(v) => Err(format!(
+            "TypeError: '{k}' expected list, got {}",
+            type_name(v)
+        )),
+    }
+}
+
 /// `d.get(k, [])` 를 값 그대로
 pub fn gv_list(d: &Value, k: &str) -> Value {
     d.get(k).cloned().unwrap_or(Value::Array(vec![]))

@@ -4,12 +4,20 @@
 use crate::pyre::Re;
 use crate::re;
 use serde_json::Value;
+use std::collections::HashSet;
+
+#[derive(Debug, Default)]
+pub struct Sub {
+    pub text: String,
+    pub deleted: bool,
+}
 
 #[derive(Debug, Default)]
 pub struct Item {
     pub no: i64,
     pub text: String,
-    pub subs: Vec<String>,
+    pub deleted: bool,
+    pub subs: Vec<Sub>,
 }
 
 #[derive(Debug, Default)]
@@ -30,6 +38,9 @@ pub struct Article {
     pub paras: Vec<Para>,
     /// skeleton 이 남긴 과태료 조 본문: (all, [(항, 본문)])
     pub fine_text: Option<(String, Vec<(i64, String)>)>,
+    /// 삭제된 항 번호. 문맥 골격에서 빈 항 트리를 버릴 때도 `fine_text.paras` 로
+    /// 삭제된 항의 본문이 되살아나지 않게 남겨 둔다(#817).
+    pub deleted_paras: Vec<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -48,14 +59,21 @@ pub struct Law {
     pub context: bool,
     pub articles: Vec<Article>,
     pub annexes: Vec<Annex>,
-    /// sorted({a["code"] for a in articles})
+    /// sorted({a["code"] for a in articles if not a["deleted"]})
     pub codes_sorted: Vec<i64>,
+    /// 같은 번호로 두 번 이상 나온 조 코드 (법령 전체 실행을 멈추지 않고 인용 모호성으로 남긴다, #817).
+    pub dup_articles: HashSet<i64>,
+    /// 같은 번호로 두 번 이상 나온 (조 코드, 항 번호) (#817).
+    pub dup_paras: HashSet<(i64, i64)>,
 }
 
-fn s_of(v: Option<&Value>) -> String {
+/// 문자열 칸. 없거나 null 이면 빈 문자열, 그 밖의 형이면 멈춘다(#754).
+/// 손상된 입력을 빈 문자열로 바꾸면 빈 법령·빈 조가 성공 처리되어 과태료·한도 검사가 통째로 빠진다.
+fn s_of(v: Option<&Value>, what: &str) -> String {
     match v {
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
+        Some(other) => panic!("{} 이(가) 문자열이 아니다: {}", what, other),
     }
 }
 
@@ -65,36 +83,39 @@ fn i_of(v: Option<&Value>, what: &str) -> i64 {
             .to_string()
             .parse::<i64>()
             .unwrap_or_else(|_| panic!("{} 이(가) i64 밖: {}", what, n)),
-        Some(Value::Bool(b)) => *b as i64,
-        _ => panic!("{} 이(가) 정수가 아니다: {:?}", what, v),
+        // #817: 참거짓을 1/0 으로 읽지 않는다(조 코드 `true` 가 1 이 되던 자리).
+        other => panic!("{} 이(가) 정수가 아니다: {:?}", what, other),
     }
 }
 
-/// 파이썬 truthiness
+/// 파이썬 truthiness. 숫자는 0 만 거짓이다(#754).
+/// 예전에는 글자에서 `-`·`0`·`.` 만 지워 참거짓을 봐서 `0e10`·`0.0e5` 가 참이 됐다.
 fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.to_string().trim_start_matches('-').trim_matches(|c| c == '0' || c == '.') != "",
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(o)) => !o.is_empty(),
     }
 }
 
-fn arr(v: Option<&Value>) -> &[Value] {
+/// 배열 칸. 없거나 null 이면 빈 목록, 배열이 아니면 멈춘다(#754).
+fn arr<'a>(v: Option<&'a Value>, what: &str) -> &'a [Value] {
     match v {
+        None | Some(Value::Null) => &[],
         Some(Value::Array(a)) => a,
-        _ => &[],
+        Some(other) => panic!("{} 이(가) 배열이 아니다: {}", what, other),
     }
 }
 
 fn para_array_has_text(ps: &[Value]) -> bool {
     ps.iter().any(|p| {
         p.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
-            || arr(p.get("items")).iter().any(|it| {
+            || arr(p.get("items"), "항 items").iter().any(|it| {
                 it.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
-                    || arr(it.get("subs"))
+                    || arr(it.get("subs"), "호 subs")
                         .iter()
                         .any(|s| s.get("text").and_then(|x| x.as_str()).is_some_and(|t| !t.is_empty()))
             })
@@ -103,36 +124,97 @@ fn para_array_has_text(ps: &[Value]) -> bool {
 
 impl Law {
     pub fn from_value(v: &Value) -> Law {
+        // #817: 없는 id·name·articles·annexes 를 빈 값으로 받아 빈 법령을 성공 처리하지 않는다.
         let id = match v.get("id") {
-            Some(Value::String(s)) => s.clone(),
-            other => panic!("id 가 문자열이 아니다: {:?}", other),
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            other => panic!("id 가 비어 있거나 문자열이 아니다: {:?}", other),
+        };
+        let name = match v.get("name") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            other => panic!("법령 name 이 없거나 비었거나 문자열이 아니다: {:?}", other),
         };
         let context = truthy(v.get("context"));
+        let raw_articles: &[Value] = match v.get("articles") {
+            Some(Value::Array(a)) => a,
+            other => panic!("articles 가 없거나 배열이 아니다: {:?}", other),
+        };
+        let raw_annexes: &[Value] = match v.get("annexes") {
+            Some(Value::Array(a)) => a,
+            other => panic!("annexes 가 없거나 배열이 아니다: {:?}", other),
+        };
         let mut articles = Vec::new();
         let mut codes_sorted = Vec::new();
-        for a in arr(v.get("articles")) {
+        let mut seen_codes: HashSet<i64> = HashSet::new();
+        let mut dup_articles: HashSet<i64> = HashSet::new();
+        let mut dup_paras: HashSet<(i64, i64)> = HashSet::new();
+        for a in raw_articles {
             let code = i_of(a.get("code"), "조 번호");
-            codes_sorted.push(code);
+            let deleted = truthy(a.get("deleted"));
+            // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다.
+            if !deleted {
+                codes_sorted.push(code);
+            }
             let fine_text = match a.get("fine_text") {
                 Some(Value::Object(ft)) if !ft.is_empty() => {
-                    let all = s_of(ft.get("all"));
-                    let ps = arr(ft.get("paras"))
+                    let all = s_of(ft.get("all"), "fine_text.all");
+                    let ps = arr(ft.get("paras"), "fine_text.paras")
                         .iter()
                         .map(|p| {
                             let p = p.as_array().expect("fine_text.paras 는 [항, 본문]");
-                            (i_of(p.first(), "fine_text 항"), s_of(p.get(1)))
+                            (i_of(p.first(), "fine_text 항"), s_of(p.get(1), "fine_text 본문"))
                         })
                         .collect();
                     Some((all, ps))
                 }
-                _ => None,
+                None | Some(Value::Null) => None,
+                Some(Value::Object(_)) => None,
+                Some(other) => panic!("fine_text 이(가) 객체가 아니다: {}", other),
             };
             let text = match a.get("text") {
+                None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
-                _ => None,
+                Some(other) => panic!("조 text 이(가) 문자열이 아니다: {}", other),
             };
-            let deleted = truthy(a.get("deleted"));
-            let raw_paras = arr(a.get("paras"));
+            let raw_paras = arr(a.get("paras"), "조 paras");
+            // 문맥 골격에서 본문이 비고 `fine_text` 도 없으면 아래에서 적재 자체가 생략된다.
+            let skeleton_skip = context
+                && text.as_deref().unwrap_or("").is_empty()
+                && !para_array_has_text(raw_paras)
+                && fine_text.is_none();
+            // #817: 실제 원문에도 같은 조 코드가 존재하므로 패닉으로 멈추지 않고 경고를 남기며
+            // `dup_articles` 에 기록해 모호한 상한/한도로 처리한다.
+            // #828 재리뷰: 삭제된 사본·적재가 생략되는 조는 상한 계산에 들어가지 않으므로 중복으로 세지 않는다.
+            if !deleted && !skeleton_skip && !seen_codes.insert(code) && dup_articles.insert(code) {
+                eprintln!("경고: 법령 {} ({:?}) 의 조 코드가 중복된다: {}", id, name, code);
+            }
+            // #817: 실제 법령 XML 에도 원문자 중복으로 같은 항 번호가 있으므로 패닉 대신 경고하고
+            // `dup_paras` 에 기록하며, 삭제되지 않은 사본이 하나라도 있으면 삭제된 항으로 치지 않는다.
+            // #828 재리뷰: 중복 판정은 삭제되지 않은 항 사본끼리만 센다(삭제+현행 공존은 모호하지 않다).
+            let mut seen_paras: HashSet<i64> = HashSet::new();
+            let mut non_deleted_paras: HashSet<i64> = HashSet::new();
+            let mut cand_deleted_paras: Vec<i64> = Vec::new();
+            for p in raw_paras {
+                let no = i_of(p.get("no"), "항 번호");
+                if !deleted
+                    && !skeleton_skip
+                    && !truthy(p.get("deleted"))
+                    && !seen_paras.insert(no)
+                    && dup_paras.insert((code, no))
+                {
+                    eprintln!("경고: 법령 {} ({:?}) 조 {} 의 항 번호가 중복된다: {}", id, name, code, no);
+                }
+                if truthy(p.get("deleted")) {
+                    if !cand_deleted_paras.contains(&no) {
+                        cand_deleted_paras.push(no);
+                    }
+                } else {
+                    non_deleted_paras.insert(no);
+                }
+            }
+            let deleted_paras: Vec<i64> = cand_deleted_paras
+                .into_iter()
+                .filter(|no| !non_deleted_paras.contains(no))
+                .collect();
             // 문맥 골격(`context: true`)에서 조·항·호·목 본문이 모두 비어 있으면
             // `codes_sorted` 와 `fine_text` 만 보존하고 빈 `Para`/`Item` 트리는 적재하지 않는다 (#576).
             if context && text.as_deref().unwrap_or("").is_empty() && !para_array_has_text(raw_paras) {
@@ -144,6 +226,7 @@ impl Law {
                         deleted,
                         paras: Vec::new(),
                         fine_text,
+                        deleted_paras,
                     });
                 }
                 continue;
@@ -152,59 +235,104 @@ impl Law {
                 .iter()
                 .map(|p| Para {
                     no: i_of(p.get("no"), "항 번호"),
-                    text: s_of(p.get("text")),
+                    text: s_of(p.get("text"), "항 text"),
                     deleted: truthy(p.get("deleted")),
-                    items: arr(p.get("items"))
+                    items: arr(p.get("items"), "항 items")
                         .iter()
                         .map(|it| Item {
                             no: i_of(it.get("no"), "호 번호"),
-                            text: s_of(it.get("text")),
-                            subs: arr(it.get("subs")).iter().map(|s| s_of(s.get("text"))).collect(),
+                            text: s_of(it.get("text"), "호 text"),
+                            deleted: truthy(it.get("deleted")),
+                            subs: arr(it.get("subs"), "호 subs")
+                                .iter()
+                                .map(|s| Sub {
+                                    text: s_of(s.get("text"), "목 text"),
+                                    deleted: truthy(s.get("deleted")),
+                                })
+                                .collect(),
                         })
                         .collect(),
                 })
                 .collect();
             articles.push(Article {
                 code,
-                title: s_of(a.get("title")),
+                title: s_of(a.get("title"), "조 title"),
                 text,
                 deleted,
                 paras,
                 fine_text,
+                deleted_paras,
             });
         }
         // `kcap` 은 별표를 읽지 않고 `kfine::law_fines` 는 `l.context` 이면 즉시 반환하므로 문맥 법령의 빈 별표는 생략한다 (#576).
         let annexes = if context {
             Vec::new()
         } else {
-            arr(v.get("annexes"))
+            let mut seen_annex: HashSet<(i64, i64)> = HashSet::new();
+            let mut warned_annex: HashSet<(i64, i64)> = HashSet::new();
+            raw_annexes
                 .iter()
-                .map(|x| Annex {
-                    kind: i_of(x.get("kind"), "별표 구분"),
-                    code: i_of(x.get("code"), "별표 번호"),
-                    title: s_of(x.get("title")),
-                    text: s_of(x.get("text")),
+                .map(|x| {
+                    let kind = i_of(x.get("kind"), "별표 구분");
+                    let code = i_of(x.get("code"), "별표 번호");
+                    // #817: 실제 자치법규·행정규칙에는 같은 번호의 별표·별지 서식이 여럿 공존하므로 패닉하지 않고
+                    // 경고를 남기며, `kfine` 의 `annex-duplicate-number` 모호성 표지로 이어지게 한다.
+                    if !seen_annex.insert((kind, code)) && warned_annex.insert((kind, code)) {
+                        eprintln!("경고: 법령 {} ({:?}) 의 별표 번호가 중복된다: kind {} code {}", id, name, kind, code);
+                    }
+                    Annex {
+                        kind,
+                        code,
+                        title: s_of(x.get("title"), "별표 title"),
+                        text: s_of(x.get("text"), "별표 text"),
+                    }
                 })
                 .collect()
         };
+        // 모든 사본이 삭제된 조 번호만 제외하고, 현행 사본이 하나라도 있으면 `codes_sorted` 에 남긴다.
         codes_sorted.sort();
         codes_sorted.dedup();
         Law {
             id,
-            name: s_of(v.get("name")),
+            name,
             kind: match v.get("kind") {
                 Some(Value::String(s)) => Some(s.clone()),
-                _ => None,
+                None | Some(Value::Null) => None,
+                Some(other) => panic!("법령 kind 가 문자열이 아니다: {}", other),
             },
             context,
             articles,
             annexes,
             codes_sorted,
+            dup_articles,
+            dup_paras,
         }
     }
 }
 
+
 re!(heading, r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
+
+/// 조·호·별표의 갈래(`제N조의M`, `제N호의M`, `별표 N의M`)는 `N*1000 + M` 으로 인코딩한다.
+/// 1000 이상의 갈래를 그대로 더하면 `제1조의1000` 이 `제2조` 와 같은 코드가 되어 없는 위치가 생기므로,
+/// 호 갈래(#611)와 같은 상한을 조·별표에도 둔다(#754).
+pub const BRANCH_MAX: i64 = 999;
+
+/// 표현할 수 없는 위치(갈래가 0~999 밖이거나 번호가 i64 밖)에 쓰는 코드.
+/// 0(기본 위치)으로 접으면 `제1조의1000` 이 `제1조` 와 짝지어지므로 어떤 실제 코드(0 이상)와도
+/// 겹치지 않는 음수를 쓴다(#817).
+pub const INVALID_CODE: i64 = -1;
+
+pub fn encode_branch(no: i64, sub: i64) -> i64 {
+    // #817: 표현할 수 없는 갈래를 기본 위치(0)로 접으면 엉뚱한 조와 짝지어진다.
+    if no < 0 || !(0..=BRANCH_MAX).contains(&sub) {
+        return INVALID_CODE;
+    }
+    match no.checked_mul(1000).and_then(|x| x.checked_add(sub)) {
+        Some(v) => v,
+        None => INVALID_CODE,
+    }
+}
 
 /// klawc.units: (조, 항, 호, 본문)
 pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
@@ -220,7 +348,11 @@ pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
-                out.push((a.code, p.no, it.no, format!("{} {}", it.text, it.subs.join(" "))));
+                if it.deleted {
+                    continue;
+                }
+                let subs: Vec<&str> = it.subs.iter().filter(|s| !s.deleted).map(|s| s.text.as_str()).collect();
+                out.push((a.code, p.no, it.no, format!("{} {}", it.text, subs.join(" "))));
             }
         }
     }

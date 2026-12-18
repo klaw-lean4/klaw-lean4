@@ -7,6 +7,12 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
+/// `Fraction("1e10000000")` 이 만들 수 있는 지수의 상한(#754). 십진 10만 자리는 넉넉하다.
+const MAX_EXP: usize = 100_000;
+/// 정수부·소수부·분모의 자릿수 상한(#817). 예전에는 지수만 막아 `9` 가 100만 자리인 소수·정수가
+/// 크기 제한 없이 거듭제곱과 큰 정수를 만들었다.
+const MAX_DIGITS: usize = 100_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Frac {
     pub n: BigInt,
@@ -101,9 +107,21 @@ impl Frac {
             m += 1;
         }
         let e = extra - k;
+        // 지수가 float 범위를 벗어나면 파이썬 float 과 같은 방향으로 포화한다(0 또는 무한대).
+        // 예전에는 `is_normal` 을 요구해 비정규(subnormal)·0 으로 떨어지는 작은 비율에서 멈췄다(#754).
+        if e > 1023 {
+            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
+        if e < -1200 {
+            return if neg { -0.0 } else { 0.0 };
+        }
         let mf = m.to_f64().unwrap();
         let v = mf * 2f64.powi(e as i32);
-        assert!(v.is_finite() && v.is_normal(), "범위 밖의 float");
+        // 가수가 53비트라 e 가 1023 이하라도 곱이 넘칠 수 있다(대략 e>971).
+        // 그 구간도 위와 같이 부호 있는 무한대로 포화한다(#754 재리뷰).
+        if !v.is_finite() {
+            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
         if neg {
             -v
         } else {
@@ -111,6 +129,8 @@ impl Frac {
         }
     }
     pub fn from_f64(x: f64) -> Frac {
+        // 무한대·NaN 을 거대한 유한 분수로 바꾸면 그 값이 그대로 결과에 나간다(#754).
+        assert!(x.is_finite(), "유한한 수가 아니다: {}", x);
         if x == 0.0 {
             return Frac::zero();
         }
@@ -140,6 +160,13 @@ impl Frac {
             )
         });
         let m = r.fullmatch(s)?;
+        let digit_count = |t: &str| t.chars().filter(|&c| c != '_').count();
+        // #817: 자릿수 상한을 넘는 정수부·소수부·분모는 받지 않는다.
+        for g in ["num", "denom", "decimal"] {
+            if digit_count(m.g(r.idx(g)).unwrap_or("")) > MAX_DIGITS {
+                return None;
+            }
+        }
         let mut num = dec_int(m.g(r.idx("num")).unwrap_or(""));
         let mut den = BigInt::one();
         if let Some(dn) = m.g(r.idx("denom")).filter(|x| !x.is_empty()) {
@@ -160,7 +187,15 @@ impl Frac {
                     Some('+') => (false, &ex[1..]),
                     _ => (false, ex),
                 };
+                // 지수 몸통이 지나치게 길면 큰 정수를 만들기 전에 거절한다.
+                if digit_count(body) > 7 {
+                    return None;
+                }
                 let e = dec_int(body).to_usize()?;
+                // 지수에 상한이 없으면 `1e10000000` 이 기가바이트짜리 거듭제곱을 만든다(#754).
+                if e > MAX_EXP {
+                    return None;
+                }
                 let p = num_traits::pow(BigInt::from(10), e);
                 if neg {
                     den *= p;
