@@ -274,8 +274,10 @@ fn checks_does_not_swallow_checks_dir_read_error() {
 #[cfg(unix)]
 fn checks_certs_second_read_mismatch_is_an_error_not_a_silent_skip() {
     let cert_line = |text: &str| {
+        // x 를 조건으로 요구하는 a, y 를 조건으로 요구하는 b, 그리고 (¬x ∨ ¬y) 절을 더해
+        // contra 로는 잡히지 않는 UNSAT 해소 쌍을 만든다(둘째 읽기까지 진행해야 한다, #954).
         format!(
-            r#"[{{"law_name":"갑법","art":1000,"text":"{text}","mod":"OBL","act":"행위A","conds":[],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}]"#
+            r#"[{{"law_name":"갑법","art":1000,"text":"{text}","mod":"OBL","act":"행위A","conds":[["x",false]],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[["y",false]],"excs":[]}},[["x",true],["y",true]]]"#
         )
     };
     // 첫 읽기와 둘째 읽기 사이에 certs.jsonl 이 절단되거나 내용이 바뀌는 경우를
@@ -721,11 +723,11 @@ fn nan_is_rejected_as_any_key_and_float_symbol_is_canonical() {
     let out = run_checks_files(&tmp, &[("conflicts", &format!("{conflict}\n"))], None);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 
-    // 심볼 JSON 은 1.50 과 1.5 를 한 원자·정규 표기로 합친다.
+    // 심볼 JSON 은 1.50 과 1.5 를 한 원자·정규 표기로 합친다(같은 원자의 반대 조건이라 contra 로 검증된다).
     let tmp = TmpDir::new("sym-float");
     let cert = |a_val: &str| {
         format!(
-            r#"[{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[{a_val},false]],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}]"#
+            r#"[{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[{a_val},false]],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[[1.5,true]],"excs":[]}}]"#
         )
     };
     let rows = format!("{}\n{}\n", cert("1.50"), cert("1.5"));

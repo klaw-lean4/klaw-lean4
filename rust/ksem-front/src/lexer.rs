@@ -207,6 +207,15 @@ pub fn sentences(text: &str) -> Vec<String> {
 
 pub static PROVISO: LazyLock<Regex> = LazyLock::new(|| re(r"^다만\s*,?\s*"));
 
+/// `PROVISO`(`^다만\s*,?\s*`)와 100% 동치인 무정규식 접두사 제거기.
+#[inline]
+pub fn strip_proviso(sent: &str) -> Option<&str> {
+    let rest = sent.strip_prefix("다만")?;
+    let rest = rest.trim_start_matches(is_space);
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    Some(rest.trim_start_matches(is_space))
+}
+
 static CLAUSE_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(하며|되며|있으며|없으며|이며|하고|되고|하되|되되|으나|하나|되나|지만|며",
     r"|하므로|되므로|있으므로|없으므로|이므로|였으므로|았으므로|었으므로|으므로|므로",
@@ -272,6 +281,9 @@ fn clause_end_fix(p: &str) -> String {
 
 /// `ksem.clauses(sent)`.
 pub fn clauses(sent: &str) -> Vec<String> {
+    if !sent.contains(',') {
+        return vec![strip(sent).trim_end_matches('.').to_string()];
+    }
     let mut parts = Vec::new();
     let mut last = 0;
     for c in CLAUSE_SPLIT.captures_iter(sent) {

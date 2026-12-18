@@ -5,10 +5,176 @@ use klaw_rec::rec::KnpTable;
 use klaw_rec::util::{truthy, R};
 use ksem_front::V;
 use num_traits::ToPrimitive;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// 문장층 캐시·직렬화 I/O 누적 타이머(나노초) 및 샤드 내 정규화 문장 캐시 히트·미스 카운터.
+pub static CACHE_IO_NS: AtomicU64 = AtomicU64::new(0);
+pub static NORM_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static NORM_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// 문장층 6개 세부 구간 누적 시간(나노초) 및 정규화 문장 캐시 집계 (`#456` Track `GPU-A`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemPhaseStats {
+    pub tagging_ns: u64,
+    pub libkiwi_ns: u64,
+    pub np_cyk_ns: u64,
+    pub sent_earley_ns: u64,
+    pub kbest_eval_ns: u64,
+    pub cache_io_ns: u64,
+    pub norm_cache_hits: u64,
+    pub norm_cache_misses: u64,
+}
+
+impl SemPhaseStats {
+    pub fn to_json_ms(&self) -> Value {
+        let ms = |ns: u64| ((ns as f64 / 1_000_000.0) * 100.0).round() / 100.0;
+        json!({
+            "tagging_ms": ms(self.tagging_ns),
+            "libkiwi_ms": ms(self.libkiwi_ns),
+            "np_cyk_ms": ms(self.np_cyk_ns),
+            "sent_earley_ms": ms(self.sent_earley_ns),
+            "kbest_eval_ms": ms(self.kbest_eval_ns),
+            "cache_io_ms": ms(self.cache_io_ns),
+        })
+    }
+}
+
+pub fn phase_stats() -> SemPhaseStats {
+    SemPhaseStats {
+        tagging_ns: ksem_front::grammar::TAGGING_NS.load(Ordering::Relaxed),
+        libkiwi_ns: klaw_knp::LIBKIWI_NS.load(Ordering::Relaxed),
+        np_cyk_ns: klaw_knp::NP_CYK_NS.load(Ordering::Relaxed),
+        sent_earley_ns: ksem_front::grammar::SENT_EARLEY_NS.load(Ordering::Relaxed),
+        kbest_eval_ns: ksem_front::grammar::KBEST_EVAL_NS.load(Ordering::Relaxed),
+        cache_io_ns: CACHE_IO_NS.load(Ordering::Relaxed),
+        norm_cache_hits: NORM_CACHE_HITS.load(Ordering::Relaxed),
+        norm_cache_misses: NORM_CACHE_MISSES.load(Ordering::Relaxed),
+    }
+}
+
+pub fn reset_phase_stats() {
+    ksem_front::grammar::TAGGING_NS.store(0, Ordering::Relaxed);
+    klaw_knp::LIBKIWI_NS.store(0, Ordering::Relaxed);
+    klaw_knp::NP_CYK_NS.store(0, Ordering::Relaxed);
+    ksem_front::grammar::SENT_EARLEY_NS.store(0, Ordering::Relaxed);
+    ksem_front::grammar::KBEST_EVAL_NS.store(0, Ordering::Relaxed);
+    CACHE_IO_NS.store(0, Ordering::Relaxed);
+    NORM_CACHE_HITS.store(0, Ordering::Relaxed);
+    NORM_CACHE_MISSES.store(0, Ordering::Relaxed);
+}
+
+const NORM_SHARDS: usize = 64;
+const NORM_SHARD_CAP: usize = 1024;
+
+struct BoundedMap<V> {
+    map: HashMap<String, Arc<V>>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedMap<V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, k: &str) -> Option<Arc<V>> {
+        self.map.get(k).cloned()
+    }
+
+    fn insert(&mut self, k: String, v: Arc<V>) -> Arc<V> {
+        if let Some(existing) = self.map.get(&k) {
+            return existing.clone();
+        }
+        if self.map.len() >= NORM_SHARD_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(k.clone());
+        self.map.insert(k, v.clone());
+        v
+    }
+}
+
+struct ShardedNormCache<V> {
+    shards: [Mutex<BoundedMap<V>>; NORM_SHARDS],
+}
+
+impl<V> ShardedNormCache<V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(BoundedMap::new())),
+        }
+    }
+
+    fn shard_idx(k: &str) -> usize {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        (h.finish() as usize) & (NORM_SHARDS - 1)
+    }
+
+    fn get(&self, k: &str) -> Option<Arc<V>> {
+        self.shards[Self::shard_idx(k)].lock().unwrap().get(k)
+    }
+
+    fn insert(&self, k: String, v: Arc<V>) -> Arc<V> {
+        self.shards[Self::shard_idx(&k)].lock().unwrap().insert(k, v)
+    }
+}
+
+static NORM_TEXT_CACHE: LazyLock<ShardedNormCache<Vec<Value>>> = LazyLock::new(ShardedNormCache::new);
+static NORM_ITEM_CACHE: LazyLock<ShardedNormCache<(bool, Value)>> = LazyLock::new(ShardedNormCache::new);
+
+#[inline]
+fn norm_unit_cache_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("KLAW_SEM_UNIT_CACHE").ok().as_deref() != Some("0")
+    });
+    *ENABLED
+}
+
+fn analyze_text_cached(cleaned: &str) -> R<Arc<Vec<Value>>> {
+    if !norm_unit_cache_enabled() {
+        let vals = ksem_front::analyze_cleaned_text(cleaned)
+            .into_iter()
+            .map(v_to_json)
+            .collect::<R<Vec<_>>>()?;
+        return Ok(Arc::new(vals));
+    }
+    if let Some(hit) = NORM_TEXT_CACHE.get(cleaned) {
+        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let vals = ksem_front::analyze_cleaned_text(cleaned)
+        .into_iter()
+        .map(v_to_json)
+        .collect::<R<Vec<_>>>()?;
+    Ok(NORM_TEXT_CACHE.insert(cleaned.to_string(), Arc::new(vals)))
+}
+
+fn analyze_item_cached(cleaned: &str) -> R<Arc<(bool, Value)>> {
+    if !norm_unit_cache_enabled() {
+        let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+        return Ok(Arc::new((ok, v_to_json(r)?)));
+    }
+    if let Some(hit) = NORM_ITEM_CACHE.get(cleaned) {
+        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+    Ok(NORM_ITEM_CACHE.insert(cleaned.to_string(), Arc::new((ok, v_to_json(r)?))))
+}
 
 /// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300)
 pub fn law_input_sig(law: &Value) -> String {
@@ -91,6 +257,7 @@ fn list_of<'a>(d: &'a Value, k: &str) -> R<&'a Vec<Value>> {
     key(d, k)?.as_array().ok_or_else(|| format!("TypeError: {k} is not a list"))
 }
 
+#[cfg(test)]
 /// `put(res, a, p, i, m, unit)`: `res.update({"law", "art", "para", "item", "mok", "unit"})`
 fn put(out: &mut Vec<Value>, res: V, law_id: &Value, a: &Value, p: &Value, i: &Value, m: &Value, unit: &str) -> R<()> {
     let mut r = v_to_json(res)?;
@@ -105,61 +272,125 @@ fn put(out: &mut Vec<Value>, res: V, law_id: &Value, a: &Value, p: &Value, i: &V
     Ok(())
 }
 
-/// `sem_law(law)`: 조·항·호·목을 파이썬과 같은 순서·조건으로 ksem 에 보낸다.
-pub fn sem_law(law: &Value) -> R<Vec<Value>> {
+/// 조문 단위의 미래 시행 여부(`art.get("future")`).
+pub fn art_future(art: &Value) -> bool {
+    flag_on(art.get("future"))
+}
+
+fn sha256_hex16(bytes: &[u8]) -> String {
+    let d = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(16);
+    for byte in &d[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// 조문 내용 서명: `(law_id, art)` 의 정규 정렬 JSON 바이트 sha256 앞 16자.
+/// `code`(`PInt`), `deleted`, `future`, `no_sem`, `text`, `paras` 가 모두 포함되므로
+/// 조문 삽입·삭제·순서 이동이 일어나도 내용이 같은 조문은 슬라이스를 0-Diff 로 재사용할 수 있다.
+pub fn art_content_sig(law_id: &Value, art: &Value) -> String {
+    let b = pyjson::sorted_std_bytes(&json!([law_id, art]));
+    sha256_hex16(&b)
+}
+
+/// 조문 슬롯 서명 (`#388` Part 3: `art_pos` 및 조문 `code` 포함).
+pub fn art_input_sig(law_id: &Value, art_pos: usize, art: &Value) -> String {
+    let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
+    let b = pyjson::sorted_std_bytes(&json!([law_id, art_pos, code, art]));
+    sha256_hex16(&b)
+}
+
+fn put_json(
+    out: &mut Vec<Value>,
+    mut r: Value,
+    law_id: &Value,
+    a: &Value,
+    p: &Value,
+    i: &Value,
+    m: &Value,
+    unit: &str,
+) -> R<()> {
+    let o = r.as_object_mut().ok_or("analyze 결과가 dict 가 아님")?;
+    o.insert("law".into(), law_id.clone());
+    o.insert("art".into(), a.clone());
+    o.insert("para".into(), p.clone());
+    o.insert("item".into(), i.clone());
+    o.insert("mok".into(), m.clone());
+    o.insert("unit".into(), Value::String(unit.into()));
+    out.push(r);
+    Ok(())
+}
+
+/// 단일 조문(`art`)을 분석해 `sem_law` 와 바이트 단위로 동일한 IR 행 목록을 만든다.
+/// 삭제·미래 판정은 develop 의 `flag_on`(`"false"` 문자열 거부, #760)을 쓰고,
+/// 분석 자체는 정규화 문장 캐시(`analyze_*_cached`)를 거친다.
+pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
     let mut out = vec![];
-    let id = key(law, "id")?;
+    if flag_on(art.get("deleted")) || art_future(art) {
+        return Ok(out);
+    }
     let zero = Value::from(0);
-    for art in list_of(law, "articles")? {
-        if flag_on(art.get("deleted")) || flag_on(art.get("future")) {
+    let a = key(art, "code")?;
+    let at = text_of(art)?;
+    if !truthy(art.get("no_sem")) {
+        let ct = ksem_front::clean(at, true);
+        if !ct.is_empty() {
+            let rows = analyze_text_cached(&ct)?;
+            for r in rows.iter() {
+                put_json(&mut out, r.clone(), id, a, &zero, &zero, &zero, "article")?;
+            }
+        }
+    }
+    for para in list_of(art, "paras")? {
+        if flag_on(para.get("deleted")) {
             continue;
         }
-        let a = key(art, "code")?;
-        let at = text_of(art)?;
-        if !truthy(art.get("no_sem")) && !ksem_front::clean(at, true).is_empty() {
-            for r in ksem_front::analyze_text(at, true) {
-                put(&mut out, r, id, a, &zero, &zero, &zero, "article")?;
+        let pt = text_of(para)?;
+        let pno = key(para, "no")?;
+        if !pt.is_empty() {
+            let ct = ksem_front::clean(pt, false);
+            if !ct.is_empty() {
+                let rows = analyze_text_cached(&ct)?;
+                for r in rows.iter() {
+                    put_json(&mut out, r.clone(), id, a, pno, &zero, &zero, "para")?;
+                }
             }
         }
-        for para in list_of(art, "paras")? {
-            if flag_on(para.get("deleted")) {
+        for it in list_of(para, "items")? {
+            let itext = text_of(it)?;
+            let t = ksem_front::clean(itext, false);
+            // 삭제된 호는 그 목도 보내지 않는다(본문이 `삭제` 인 경우 포함, #760)
+            let ideleted = flag_on(it.get("deleted")) || t == "삭제";
+            if !ideleted && !t.is_empty() {
+                let cached = analyze_item_cached(&t)?;
+                let mut r = cached.1.clone();
+                if let Some(o) = r.as_object_mut() {
+                    o.insert("ok".into(), Value::Bool(cached.0));
+                    o.insert("text".into(), Value::String(t));
+                }
+                put_json(&mut out, r, id, a, pno, key(it, "no")?, &zero, "item")?;
+            }
+            if ideleted {
                 continue;
             }
-            let pt = text_of(para)?;
-            let pno = key(para, "no")?;
-            if !pt.is_empty() {
-                for r in ksem_front::analyze_text(pt, false) {
-                    put(&mut out, r, id, a, pno, &zero, &zero, "para")?;
-                }
-            }
-            for it in list_of(para, "items")? {
-                let itext = text_of(it)?;
-                let t = ksem_front::clean(itext, false);
-                // 삭제된 호는 그 목도 보내지 않는다(본문이 `삭제` 인 경우 포함, #760)
-                let ideleted = flag_on(it.get("deleted")) || t == "삭제";
-                if !ideleted && !t.is_empty() {
-                    let (ok, mut r) = ksem_front::analyze_item(itext);
-                    r.set("ok", V::Bool(ok));
-                    r.set("text", V::Str(t));
-                    put(&mut out, r, id, a, pno, key(it, "no")?, &zero, "item")?;
-                }
-                if ideleted {
-                    continue;
-                }
-                let subs = match it.get("subs") {
-                    None => continue,
-                    Some(Value::Array(s)) => s,
-                    Some(_) => return Err("TypeError: subs is not a list".into()),
-                };
-                for sub in subs {
-                    let stext = text_of(sub)?;
-                    let t = ksem_front::clean(stext, false);
-                    if !flag_on(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
-                        let (ok, mut r) = ksem_front::analyze_item(stext);
-                        r.set("ok", V::Bool(ok));
-                        r.set("text", V::Str(t));
-                        put(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
+            let subs = match it.get("subs") {
+                None => continue,
+                Some(Value::Array(s)) => s,
+                Some(_) => return Err("TypeError: subs is not a list".into()),
+            };
+            for sub in subs {
+                let stext = text_of(sub)?;
+                let t = ksem_front::clean(stext, false);
+                if !flag_on(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
+                    let cached = analyze_item_cached(&t)?;
+                    let mut r = cached.1.clone();
+                    if let Some(o) = r.as_object_mut() {
+                        o.insert("ok".into(), Value::Bool(cached.0));
+                        o.insert("text".into(), Value::String(t));
                     }
+                    put_json(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
                 }
             }
         }
@@ -176,50 +407,99 @@ pub fn flag_on(v: Option<&Value>) -> bool {
     }
 }
 
-/// `volatile = any(x.get("future") for x in law["articles"])`
-pub fn volatile(law: &Value) -> bool {
-    law.get("articles").and_then(|a| a.as_array()).map(|a| a.iter().any(|x| flag_on(x.get("future")))).unwrap_or(false)
+/// `sem_law(law)`: 조·항·호·목을 기존 파이프라인과 같은 순서·조건으로 ksem 에 보낸다.
+pub fn sem_law(law: &Value) -> R<Vec<Value>> {
+    let (rows, _, _, _) = sem_law_incremental(law, None)?;
+    Ok(rows)
 }
 
-/// 캐시 읽기. `Ok(None)` 은 파이썬의 `FileNotFoundError`/`ValueError`(다시 분석), `Err` 는 그 밖의 예외(법령 오류).
+/// 이전 `sem/<id>.jsonl` 의 조문별 캐시 슬라이스(`prev_arts`)가 있으면 미변경 조문을 재사용하고
+/// 변경·신규·`future` 해제 조문만 재파싱한다 (`#388` Part 3).
+pub fn sem_law_incremental(
+    law: &Value,
+    prev_arts: Option<&HashMap<String, Vec<Value>>>,
+) -> R<(Vec<Value>, Vec<Value>, usize, usize)> {
+    let mut out = vec![];
+    let id = key(law, "id")?;
+    let arts = list_of(law, "articles")?;
+    let mut arts_meta = Vec::with_capacity(arts.len());
+    let mut reused_arts = 0usize;
+    let mut parsed_arts = 0usize;
+
+    for (pos, art) in arts.iter().enumerate() {
+        let csig = art_content_sig(id, art);
+        let ssig = art_input_sig(id, pos, art);
+        let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
+        let fut = art_future(art);
+        let n_rows = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
+            reused_arts += 1;
+            out.extend(cached_rows.iter().cloned());
+            cached_rows.len()
+        } else {
+            parsed_arts += 1;
+            let rows = sem_article(id, art)?;
+            let len = rows.len();
+            out.extend(rows);
+            len
+        };
+        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows]));
+    }
+    Ok((out, arts_meta, reused_arts, parsed_arts))
+}
+
+/// `volatile = any(x.get("future") for x in law["articles"])`
+pub fn volatile(law: &Value) -> bool {
+    law.get("articles")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().any(art_future))
+        .unwrap_or(false)
+}
+
+enum SemCacheState {
+    Exact(Vec<Value>),
+    Partial(HashMap<String, Vec<Value>>),
+    Miss,
+}
+
+/// 법령 단위 완전 일치(`Exact`) 또는 조문 단위 슬라이스(`Partial`) 캐시를 읽는다.
+/// `ast`(`law_input_sig`)가 각 조문의 `future` 플래그를 포함하므로 `future` 조문이 있는 법령도
+/// 동일 `--date` 재실행에서는 `Exact` 히트하고, `--date` 변경이나 일부 조문 수정 시에는 미변경 조문을 `Partial` 로 재사용한다.
 ///
 /// `_meta` 는 참 거짓이 아니라 **리터럴 `true`** 여야 하고(`"false"` 문자열 거부), 쓰인 행 수(`rows`)와
-/// 마지막 줄바꿈으로 절단을 가른다 (#760).
-fn read_cache(path: &Path, law: &Value, version: &str, sig: &str) -> R<Option<Vec<Value>>> {
+/// 마지막 줄바꿈으로 절단을 가른다 (#760). 조문 색인(`arts`)이 없는 옛 `volatile` 캐시는 받지 않는다.
+fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<SemCacheState> {
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SemCacheState::Miss),
         Err(e) => return Err(format!("OSError: {e}")),
     };
     let mut rd = BufReader::new(f);
     let mut line = Vec::new();
     rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
     if line.last() != Some(&b'\n') {
-        return Ok(None); // 메타 줄도 끝나지 않은 잘린 파일
+        return Ok(SemCacheState::Miss); // 메타 줄도 끝나지 않은 잘린 파일
     }
     let meta: Value = match serde_json::from_slice(&line) {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(SemCacheState::Miss),
     };
-    let mo = match &meta {
-        Value::Object(o) => o,
-        _ => return Ok(None),
+    let Some(mo) = meta.as_object() else {
+        return Ok(SemCacheState::Miss);
     };
-    if mo.get("_meta") != Some(&Value::Bool(true)) || flag_on(mo.get("volatile")) {
-        return Ok(None);
-    }
-    let sha = key(law, "sha256")?;
-    if mo.get("sha256") != Some(sha)
+    if mo.get("_meta") != Some(&Value::Bool(true))
         || mo.get("version").and_then(|v| v.as_str()) != Some(version)
-        || mo.get("ast").and_then(|v| v.as_str()) != Some(sig)
     {
-        return Ok(None);
+        return Ok(SemCacheState::Miss);
+    }
+    let has_arts_index = mo.get("arts").and_then(|v| v.as_array()).is_some();
+    if !has_arts_index && flag_on(mo.get("volatile")) {
+        return Ok(SemCacheState::Miss);
     }
     // `rows` 가 없거나 정수가 아니면(구버전·손상 메타) 행 수 대조를 건너뛰지 않고 다시 분석한다 (#760 리뷰)
     let Some(expect_rows) = mo.get("rows").and_then(|v| v.as_u64()) else {
-        return Ok(None);
+        return Ok(SemCacheState::Miss);
     };
-    let mut res = vec![];
+    let mut rows = vec![];
     let mut truncated = false;
     loop {
         line.clear();
@@ -232,18 +512,59 @@ fn read_cache(path: &Path, law: &Value, version: &str, sig: &str) -> R<Option<Ve
             break;
         }
         match serde_json::from_slice::<Value>(&line) {
-            Ok(v) => res.push(v),
-            Err(_) => return Ok(None),
+            Ok(v) => rows.push(v),
+            Err(_) => return Ok(SemCacheState::Miss),
         }
     }
     // 줄 경계에서 잘린 캐시는 행 수가 메타와 다르다(메타만 남은 경우 포함, #760)
-    if truncated {
-        return Ok(None);
+    if truncated || expect_rows != rows.len() as u64 {
+        return Ok(SemCacheState::Miss);
     }
-    if expect_rows != res.len() as u64 {
-        return Ok(None);
+    let sha = key(law, "sha256")?;
+    if mo.get("sha256") == Some(sha) && mo.get("ast").and_then(|v| v.as_str()) == Some(sig) {
+        return Ok(SemCacheState::Exact(rows));
     }
-    Ok(Some(res))
+
+    if let Some(arts_arr) = mo.get("arts").and_then(|v| v.as_array()) {
+        let mut cursor = 0usize;
+        let mut slices: Vec<(String, usize, usize)> = Vec::with_capacity(arts_arr.len());
+        let mut valid_index = true;
+        for entry in arts_arr {
+            let Some(arr) = entry.as_array() else {
+                valid_index = false;
+                break;
+            };
+            if arr.len() < 6 {
+                valid_index = false;
+                break;
+            }
+            let Some(csig) = arr[2].as_str() else {
+                valid_index = false;
+                break;
+            };
+            let Some(cnt) = arr[5].as_u64() else {
+                valid_index = false;
+                break;
+            };
+            let cnt = cnt as usize;
+            if cursor + cnt > rows.len() {
+                valid_index = false;
+                break;
+            }
+            slices.push((csig.to_string(), cursor, cnt));
+            cursor += cnt;
+        }
+        if valid_index && cursor == rows.len() {
+            let mut by_csig = HashMap::with_capacity(slices.len());
+            for (csig, start, cnt) in slices {
+                by_csig
+                    .entry(csig)
+                    .or_insert_with(|| rows[start..start + cnt].to_vec());
+            }
+            return Ok(SemCacheState::Partial(by_csig));
+        }
+    }
+    Ok(SemCacheState::Miss)
 }
 
 /// 작업자 하나의 결과 (`_worker` 가 돌려주는 것에서 부모가 쓰는 것)
@@ -319,9 +640,12 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     if !vol {
         if let Some(r) = &env.rec {
             if !r.todo.contains(&id) {
+                let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
                 if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
                     let (lines, exp) = shard_lines(&recs, env.style)?;
+                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
                     let active_typing = recs
                         .typing
                         .into_iter()
@@ -336,48 +660,56 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                         err: None,
                     });
                 }
+                CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
     }
+    let t_rd = std::time::Instant::now();
     let sig = law_input_sig(law);
+    let cache_state = read_cache_state(&path, law, env.version, &sig)?;
+    CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
-    if !vol {
-        match read_cache(&path, law, env.version, &sig)? {
-            Some(cached_res) => {
-                match klaw_rec::process_rows(law, &cached_res, env.chains, env.knp, env.ord_deleg) {
-                    Ok(pair) => {
-                        cached = true;
-                        processed = Some(pair);
-                    }
-                    Err(_) => {
-                        // 검증 전에 잘못 기록된 오염 캐시는 폐기하고 재분석한다 (#490).
-                        let _ = std::fs::remove_file(&path);
-                    }
+    match &cache_state {
+        SemCacheState::Exact(res) => {
+            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
+            // 폐기하고 다시 분석한다 (#490).
+            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
+                Ok(pair) => {
+                    cached = true;
+                    processed = Some(pair);
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
                 }
             }
-            None => {
-                // 버전·해시 불일치 또는 손상된 기존 캐시 파일이 재분석 실패 뒤에도 남지 않도록 미리 제거한다 (#490).
-                let _ = std::fs::remove_file(&path);
-            }
+        }
+        SemCacheState::Partial(_) => {}
+        SemCacheState::Miss => {
+            // 버전·해시 불일치 또는 손상된 기존 캐시 파일이 재분석 실패 뒤에도 남지 않도록 미리 제거한다 (#490).
+            let _ = std::fs::remove_file(&path);
         }
     }
     let (st, recs) = match processed {
         Some(pair) => pair,
         None => {
-            let sha = key(law, "sha256")?.clone();
-            let res = sem_law(law)?;
-            let pair = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
+            let prev_map = match &cache_state {
+                SemCacheState::Partial(m) => Some(m),
+                _ => None,
+            };
+            let (res, arts_meta, _, _) = sem_law_incremental(law, prev_map)?;
+            let t_wr = std::time::Instant::now();
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
-            meta.insert("sha256".into(), sha);
+            meta.insert("sha256".into(), key(law, "sha256")?.clone());
             meta.insert("version".into(), Value::String(env.version.into()));
             meta.insert("ast".into(), Value::String(sig));
             // 행 수를 적어 두면 줄 경계에서 잘린 캐시를 다음 실행이 알아챈다 (#760)
             meta.insert("rows".into(), Value::from(res.len() as u64));
             if vol {
-                meta.insert("volatile".into(), Value::Bool(true));
+                meta.insert("has_future".into(), Value::Bool(true));
             }
+            meta.insert("arts".into(), Value::Array(arts_meta));
             // 임시 파일 이름은 실행·호출마다 고유하다(같은 id 동시 실행 경합과 미리 놓은 심볼릭 링크 회피, #760)
             let mut tmp = path.clone().into_os_string();
             tmp.push(format!(".tmp-{}-{}", std::process::id(), next_tmp_seq()));
@@ -407,9 +739,11 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
-            pair
+            CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
     };
+    let t_out = std::time::Instant::now();
     if let Some(r) = &env.rec {
         if r.todo.contains(&id) {
             let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
@@ -417,6 +751,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         }
     }
     let (lines, exp) = shard_lines(&recs, env.style)?;
+    CACHE_IO_NS.fetch_add(t_out.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let active_typing = recs
         .typing
         .into_iter()
@@ -782,6 +1117,231 @@ mod tests {
         assert_eq!(by_term.get("무인용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
     }
 
+    fn sample_law(sha: &str, art2_text: &str, art3_future: bool) -> Value {
+        json!({
+            "id": "007777",
+            "sha256": sha,
+            "name": "시험증분법",
+            "kind": "법률",
+            "effective": "20260101",
+            "org": "행정안전부",
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "목적",
+                    "text": "제1조(목적) 이 법은 안전 관리에 필요한 사항을 규정함을 목적으로 한다.",
+                    "deleted": false,
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "title": "의무",
+                    "text": "",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": art2_text,
+                            "deleted": false,
+                            "items": [
+                                {"no": 1, "text": "안전점검 기록부", "subs": []}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "code": 3000,
+                    "title": "보고",
+                    "text": "제3조(보고) 관리자는 매년 실적을 장관에게 보고하여야 한다.",
+                    "deleted": false,
+                    "future": art3_future,
+                    "paras": []
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn partial_article_cache_reuses_unchanged_articles_with_zero_diff() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_art_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let env = Env {
+            sem_dir: &dir,
+            version: "v-art-test",
+            style: Style::Orjson,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+        };
+
+        let l1 = sample_law("sha_v1", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
+        let w1 = worker(&l1, &env);
+        assert!(w1.err.is_none());
+        assert!(!w1.cached);
+
+        // 동일 법령 재실행: 완전 일치 히트
+        let w1_hit = worker(&l1, &env);
+        assert!(w1_hit.cached);
+        assert_eq!(w1.shard_lines, w1_hit.shard_lines);
+
+        // 제2조만 수정: 제1조·제3조는 캐시 슬라이스 재사용, 제2조만 재분석 → 클린 sem_law 와 바이트 0-Diff
+        let l2 = sample_law("sha_v2", "① 관리자는 다음 각 호의 서류를 5년간 보존하여야 한다.", false);
+        let sig2 = law_input_sig(&l2);
+        let state = read_cache_state(&dir.join("007777.jsonl"), &l2, "v-art-test", &sig2).unwrap();
+        let SemCacheState::Partial(ref pmap) = state else {
+            panic!("expected Partial article cache hit");
+        };
+        let (_, _, reused, parsed) = sem_law_incremental(&l2, Some(pmap)).unwrap();
+        assert_eq!(reused, 2);
+        assert_eq!(parsed, 1);
+
+        let w2 = worker(&l2, &env);
+        assert!(w2.err.is_none());
+        let clean_rows = sem_law(&l2).unwrap();
+        let disk_rows = klaw_rec::read_sem(&dir.join("007777.jsonl"), &l2, "v-art-test").unwrap();
+        assert_eq!(disk_rows, clean_rows);
+
+        // 중간 조문 삽입·삭제 시에도 art_content_sig 기반으로 미변경 조문 재사용 및 0-Diff 보장
+        let mut l3 = l2.clone();
+        l3["sha256"] = json!("sha_v3");
+        let arts = l3["articles"].as_array_mut().unwrap();
+        arts.insert(
+            1,
+            json!({
+                "code": 1002,
+                "title": "정의",
+                "text": "제1조의2(정의) 관리자란 시설 운영자를 말한다.",
+                "deleted": false,
+                "paras": []
+            }),
+        );
+        arts.pop(); // 제3조 삭제
+        let w3 = worker(&l3, &env);
+        assert!(w3.err.is_none());
+        let disk_rows3 = klaw_rec::read_sem(&dir.join("007777.jsonl"), &l3, "v-art-test").unwrap();
+        assert_eq!(disk_rows3, sem_law(&l3).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_article_law_hits_exact_cache_and_parses_only_flipped_article_on_date_advance() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_future_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let env = Env {
+            sem_dir: &dir,
+            version: "v-fut-test",
+            style: Style::Orjson,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+        };
+
+        // 제3조가 future=true 인 volatile 법령
+        let l_before = sample_law("sha_same", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", true);
+        assert!(volatile(&l_before));
+        let w_first = worker(&l_before, &env);
+        assert!(!w_first.cached);
+
+        // 동일 기준일 재실행 시 기존에는 volatile 이라 전수 재파싱했으나 이제 Exact 캐시 히트한다
+        let w_second = worker(&l_before, &env);
+        assert!(w_second.cached);
+        assert_eq!(w_first.shard_lines, w_second.shard_lines);
+
+        // 기준일(--date) 경과로 sha256 은 그대로인 채 제3조 future 만 false 로 전환
+        let l_after = sample_law("sha_same", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
+        let sig_after = law_input_sig(&l_after);
+        let st = read_cache_state(&dir.join("007777.jsonl"), &l_after, "v-fut-test", &sig_after).unwrap();
+        let SemCacheState::Partial(ref pmap) = st else {
+            panic!("expected Partial cache hit when future flag flips");
+        };
+        let (inc_rows, _, reused, parsed) = sem_law_incremental(&l_after, Some(pmap)).unwrap();
+        assert_eq!(reused, 2); // 제1조·제2조 재사용
+        assert_eq!(parsed, 1); // 시행 도래한 제3조 1개만 파싱
+        assert_eq!(inc_rows, sem_law(&l_after).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_unit_cache_and_six_phase_timers_preserve_zero_diff() {
+        reset_phase_stats();
+        let law_a = json!({
+            "id": "009001",
+            "sha256": "sha_a",
+            "name": "가자치구 조례",
+            "kind": "조례",
+            "effective": "20260101",
+            "org": "가자치구",
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "시행규칙",
+                    "text": "제10조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.",
+                            "deleted": false,
+                            "items": [
+                                {"no": 1, "text": "1. 2. 안전점검 기록부", "subs": []}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        let mut law_b = law_a.clone();
+        law_b["id"] = json!("009002");
+        law_b["sha256"] = json!("sha_b");
+        law_b["articles"][0]["code"] = json!(1500);
+        law_b["articles"][0]["text"] = json!("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.");
+
+        let rows_a = sem_law(&law_a).unwrap();
+        let hits_before = NORM_CACHE_HITS.load(Ordering::Relaxed);
+        let rows_b = sem_law(&law_b).unwrap();
+        let hits_after = NORM_CACHE_HITS.load(Ordering::Relaxed);
+        assert!(hits_after >= hits_before + 3, "상용 구문 캐시 히트 누락: {hits_before} -> {hits_after}");
+
+        // 비캐시 직접 ksem_front 호출과 바이트(Value) 100% 동치 확인 (특히 "1. 2. ..." 비멱등 clean 포함)
+        let mut direct_b = Vec::new();
+        let zero = Value::from(0);
+        for r in ksem_front::analyze_text("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.", true) {
+            put(&mut direct_b, r, &json!("009002"), &json!(1500), &zero, &zero, &zero, "article").unwrap();
+        }
+        for r in ksem_front::analyze_text("① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.", false) {
+            put(&mut direct_b, r, &json!("009002"), &json!(1500), &json!(1), &zero, &zero, "para").unwrap();
+        }
+        let it_raw = "1. 2. 안전점검 기록부";
+        let it_clean = ksem_front::clean(it_raw, false);
+        let (ok, mut ir) = ksem_front::analyze_item(it_raw);
+        ir.set("ok", V::Bool(ok));
+        ir.set("text", V::Str(it_clean));
+        put(&mut direct_b, ir, &json!("009002"), &json!(1500), &json!(1), &json!(1), &zero, "item").unwrap();
+
+        assert_eq!(rows_b, direct_b);
+        assert_eq!(rows_a.len(), rows_b.len());
+
+        let ps = phase_stats();
+        assert!(ps.tagging_ns > 0);
+        assert!(ps.sent_earley_ns > 0);
+        assert!(ps.kbest_eval_ns > 0);
+        let j = ps.to_json_ms();
+        assert!(j.get("tagging_ms").is_some());
+        assert!(j.get("libkiwi_ms").is_some());
+        assert!(j.get("np_cyk_ms").is_some());
+        assert!(j.get("sent_earley_ms").is_some());
+        assert!(j.get("kbest_eval_ms").is_some());
+        assert!(j.get("cache_io_ms").is_some());
+    }
+
     /// #760 리뷰: 캐시 메타 `rows` 가 없거나 비정수면 행 수 대조를 건너뛰어 절단 캐시가 수용됐다.
     #[test]
     fn issue_760_cache_rows_must_be_integer() {
@@ -823,3 +1383,4 @@ mod tests {
         assert!(!volatile(&law));
     }
 }
+

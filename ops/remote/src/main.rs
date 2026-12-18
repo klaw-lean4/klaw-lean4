@@ -3,6 +3,7 @@
 use klaw_remote::cas::{MAX_ARCHIVE_COMPRESSED_BYTES, pack_result_dir, verify_archive_bytes};
 use klaw_remote::coordinator::{Coordinator, DEFAULT_LEASE_TTL, DEFAULT_OFFLINE_SEC};
 use klaw_remote::pinning::{snapshot_manifest, sync_snapshot, toolchain_hash_checked};
+use klaw_remote::serve_client::{parse_worker_connect_args, run_worker_connect};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -97,8 +98,26 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("worker") if args.get(1).map(|s| s.as_str()) == Some("connect") => {
+            match parse_worker_connect_args(&args[2..]).and_then(|(cfg, once)| run_worker_connect(&cfg, once)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("heartbeat") => {
+            match parse_worker_connect_args(&args[1..]).and_then(|(cfg, once)| run_worker_connect(&cfg, once)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: klaw-remote <manifest DIR | toolchain [REPO] | sync SRC DST | pack DIR OUT.tar.gz | verify FILE SHA256 | workers COORD_DIR>");
+            eprintln!("usage: klaw-remote <manifest DIR | toolchain [REPO] | sync SRC DST | pack DIR OUT.tar.gz | verify FILE SHA256 | workers COORD_DIR | worker connect [--config worker.toml] [--server URL] [--worker-id ID] [--gpu-backend auto|cuda|rocm|vulkan|wgpu|cpu] [--once]>");
             ExitCode::from(2)
         }
     }

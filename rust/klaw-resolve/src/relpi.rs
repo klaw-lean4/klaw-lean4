@@ -85,11 +85,58 @@ pub(crate) fn is_mok_boundary(t: &[char], after_mok: usize) -> bool {
     // 긴 조사부터 본다. `으로의`·`에서는`·`으로부터`·`에게서` 같은 연쇄도 조사 하나씩 걷어낸다.
     const PARTICLES: &[&str] = &[
         // #874: 서술격 조사 연쇄(`가 목이다`·`가 목이거나`·`3년이다`)도 경계다. 한 글자 `이`보다 먼저 본다.
-        "이거나", "이다", "이며", "이고", "이라",
-        "으로부터", "으로서", "으로써", "에서는", "에서도", "에서만", "에서의", "까지의", "까지는", "까지를",
-        "까지에", "까지와", "까지과", "까지도", "까지만", "에게서", "으로", "에서", "부터", "까지", "이나",
-        "또는", "에는", "에도", "에만", "과의", "와의", "보다", "에게", "로서", "로써", "의", "에", "을",
-        "를", "은", "는", "이", "가", "와", "과", "도", "만", "로", "나", "및", "인",
+        "이거나",
+        "이다",
+        "이며",
+        "이고",
+        "이라",
+        "으로부터",
+        "으로서",
+        "으로써",
+        "에서는",
+        "에서도",
+        "에서만",
+        "에서의",
+        "까지의",
+        "까지는",
+        "까지를",
+        "까지에",
+        "까지와",
+        "까지과",
+        "까지도",
+        "까지만",
+        "에게서",
+        "으로",
+        "에서",
+        "부터",
+        "까지",
+        "이나",
+        "또는",
+        "에는",
+        "에도",
+        "에만",
+        "과의",
+        "와의",
+        "보다",
+        "에게",
+        "로서",
+        "로써",
+        "의",
+        "에",
+        "을",
+        "를",
+        "은",
+        "는",
+        "이",
+        "가",
+        "와",
+        "과",
+        "도",
+        "만",
+        "로",
+        "나",
+        "및",
+        "인",
     ];
     let mut k = after_mok;
     loop {
@@ -117,9 +164,44 @@ pub(crate) fn is_mok_boundary(t: &[char], after_mok: usize) -> bool {
 pub(crate) fn is_branch_unit(t: &[char], after_digits: usize) -> bool {
     let k = skip_ws(t, after_digits);
     const UNITS: &[&str] = &[
-        "킬로미터", "밀리미터", "센티미터", "킬로그램", "분의", "개월", "시간", "퍼센트", "호실", "세대", "가구", "리터",
-        "배수", "이상", "이하", "초과", "미만", "이내", "미터", "그램", "년", "월", "일", "분", "초", "주", "명",
-        "인", "원", "회", "차", "배", "개", "%", "층", "평", "㎡", "톤",
+        "킬로미터",
+        "밀리미터",
+        "센티미터",
+        "킬로그램",
+        "분의",
+        "개월",
+        "시간",
+        "퍼센트",
+        "호실",
+        "세대",
+        "가구",
+        "리터",
+        "배수",
+        "이상",
+        "이하",
+        "초과",
+        "미만",
+        "이내",
+        "미터",
+        "그램",
+        "년",
+        "월",
+        "일",
+        "분",
+        "초",
+        "주",
+        "명",
+        "인",
+        "원",
+        "회",
+        "차",
+        "배",
+        "개",
+        "%",
+        "층",
+        "평",
+        "㎡",
+        "톤",
     ];
     // 단위 뒤에 조사가 붙을 수 있다(`300만원에`, `3년은`). 글자 경계이거나 조사 연쇄이면 단위로 본다.
     let word_end = |j: usize| is_mok_boundary(t, j);
@@ -134,7 +216,12 @@ pub(crate) fn is_branch_unit(t: &[char], after_digits: usize) -> bool {
     // 앞자리가 이미 `의 N` 의 숫자이므로 첫 글자는 자릿수 단위(`십`~`조`)로 시작해야 하며,
     // 한글 숫자(`일`~`구`)는 뒤에 자릿수 단위가 바로 따라올 때만 먹어 `사원`·`일원`·`조사원` 오인을 막는다 (#874).
     let is_mag = |c: char| matches!(c, '십' | '백' | '천' | '만' | '억' | '조');
-    let is_kor_digit = |c: char| matches!(c, '일' | '이' | '삼' | '사' | '오' | '육' | '칠' | '팔' | '구');
+    let is_kor_digit = |c: char| {
+        matches!(
+            c,
+            '일' | '이' | '삼' | '사' | '오' | '육' | '칠' | '팔' | '구'
+        )
+    };
     let mut j = k;
     while at(t, j).is_some_and(is_mag) {
         j += 1;
@@ -303,11 +390,26 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
         let g = skip_ws(t, e0);
         for (e, num, ib, mk) in ho_cands(t, g) {
             if !la(t, e) {
-                return Some(RelPi { start: s, end: e, same, p, i: Some(num), ib, m1: mk, ..Default::default() });
+                return Some(RelPi {
+                    start: s,
+                    end: e,
+                    same,
+                    p,
+                    i: Some(num),
+                    ib,
+                    m1: mk,
+                    ..Default::default()
+                });
             }
         }
         if !la(t, e0) {
-            return Some(RelPi { start: s, end: e0, same, p, ..Default::default() });
+            return Some(RelPi {
+                start: s,
+                end: e0,
+                same,
+                p,
+                ..Default::default()
+            });
         }
     }
     // 갈래 2: (?<![\d항])제\s*I\s*호...
@@ -315,7 +417,15 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
     if lb_ok {
         for (e, num, ib, mk) in ho_cands(t, q) {
             if !la(t, e) {
-                return Some(RelPi { start: s, end: e, same, i2: Some(num), ib2: ib, m2: mk, ..Default::default() });
+                return Some(RelPi {
+                    start: s,
+                    end: e,
+                    same,
+                    i2: Some(num),
+                    ib2: ib,
+                    m2: mk,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -401,9 +511,13 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
     if !is_mok_boundary(t, mok_ch + 1) {
         return None;
     }
-    Some(MokPi { start: s, end: mok_ch + 1, same, m })
+    Some(MokPi {
+        start: s,
+        end: mok_ch + 1,
+        same,
+        m,
+    })
 }
-
 
 /// 목 단독 참조 전체(글자 순서).
 pub fn find_mok_iter(t: &[char]) -> Vec<MokPi> {

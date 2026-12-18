@@ -16,6 +16,7 @@ use crate::{
     scan_stale_lean,
     unique_suffix, universal_newlines, TxnOp,
 };
+use klaw_norm::cert::{solve_norm_sat_batch_auto, NormSatCert, NormSatProblem};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -50,8 +51,13 @@ fn env_flag(key: &str, default: bool) -> bool {
         }
     }
 }
-const ATOM_CAP: usize = 12;
+
+/// `ResolutionCert.lean`(`checkRes_sound`) 도입으로 해제된 무모순 인증서 원자 수 상한 (`12` → `64`, `#456` Track `GPU-D`).
+pub const ATOM_CAP: usize = 64;
+const ENUM_FALLBACK_CAP: usize = 12;
 pub const SHARD_MODS: usize = 400;
+/// `Checks/T*.lean` 법령 해시 버킷 수 (`#388` Part 5-M4: 단일 법령 수정 시 재컴파일 `.olean` < 5%).
+pub const TYPING_BUCKETS: usize = 64;
 
 const SPECIALIS_WHY: &str = "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선, Lean Specialis.subsumes·resolves)";
 const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)";
@@ -738,7 +744,7 @@ fn r_conflict(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<Strin
     }
     let v = cover_verdict(ctx, a, b)?;
     l.push(format!("/-- 덮개 판정({}): 원자 수와 무관한 선형 검사, 뜻은 Cover.classify_sound. -/", v));
-    l.push(format!("theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide\n"));
+    l.push(format!("theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide +kernel\n"));
     ctx.mutate("conflicts", i, &[("lean", &lean), ("cover", v)])?;
     Ok(l)
 }
@@ -807,12 +813,54 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
     Ok(None)
 }
 
+enum CertProof {
+    UnitContra(&'static str, usize, bool),
+    Resolution {
+        extra: Vec<Vec<(u32, bool)>>,
+        steps: Vec<(u32, u32, u32)>,
+    },
+    SubsetCheck(Vec<usize>),
+}
+
 struct VerifiedEntry {
     line: usize,
-    atoms: Vec<usize>,
-    pair: Option<(&'static str, usize, bool)>,
+    proof: CertProof,
     /// 1차 읽기 내용의 지문. 2차 읽기 사이 파일이 바뀌면 행 번호가 같아도 드러낸다(#875).
     fp: Vec<u8>,
+}
+
+fn unpack_cert(v: &V) -> R<(&V, &V, Option<&[V]>)> {
+    match v {
+        V::List(xs) if xs.len() == 2 => Ok((&xs[0], &xs[1], None)),
+        V::List(xs) if xs.len() == 3 => Ok((&xs[0], &xs[1], Some(xs[2].as_list()?))),
+        V::List(xs) => Err(format!("ValueError: expected 2 or 3 values to unpack, got {}", xs.len())),
+        _ => Err(format!("TypeError: cannot unpack non-iterable {} object", v.type_name())),
+    }
+}
+
+fn fmt_res_steps(steps: &[(u32, u32, u32)]) -> String {
+    if steps.is_empty() {
+        return "[]".into();
+    }
+    let items: Vec<String> = steps
+        .iter()
+        .map(|&(l, r, p)| format!("({l}, {r}, {p})"))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn fmt_res_clauses(clauses: &[Vec<(u32, bool)>]) -> String {
+    let items: Vec<String> = clauses
+        .iter()
+        .map(|c| {
+            let lits: Vec<String> = c
+                .iter()
+                .map(|&(a, neg)| format!("({a}, {})", tf(neg)))
+                .collect();
+            format!("[{}]", lits.join(", "))
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
 }
 
 fn cert_fp(cert: &V) -> Vec<u8> {
@@ -822,7 +870,7 @@ fn cert_fp(cert: &V) -> Vec<u8> {
 }
 
 fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &VerifiedEntry) -> R<Vec<String>> {
-    let (a, b) = pair(cert)?;
+    let (a, b, _) = unpack_cert(cert)?;
     let act = a.at("act")?;
     check_act(b, act)?;
     let mut head = vec![
@@ -833,16 +881,37 @@ fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &VerifiedEntry) -> R<Vec<String>
         format!("def k{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
         format!("def k{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
     ];
-    let thm = match t.pair {
-        Some((kind, x, sv)) => match kind {
-            "contra" => format!("  clash_false_of_contra _ _ {} {} (by decide) (by decide)\n", x, tf(sv)),
-            "cond_exc" => format!("  clash_false_of_cond_exc _ _ {} (by decide) (by decide)\n", x),
-            "exc_cond" => format!("  clash_false_of_exc_cond _ _ {} (by decide) (by decide)\n", x),
-            _ => format!("  clash_false_of_self_contra _ _ {} (by decide)\n", x),
-        },
-        None => format!("  consistent_of_check _ _ {} (by decide) (by decide) (by decide +kernel)\n", list_repr(t.atoms.iter())),
-    };
-    head.push(format!("theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n{thm}"));
+    match &t.proof {
+        CertProof::UnitContra(kind, x, sv) => {
+            let thm = match *kind {
+                "contra" => format!("  clash_false_of_contra _ _ {} {} (by decide +kernel) (by decide +kernel)\n", x, tf(*sv)),
+                "cond_exc" => format!("  clash_false_of_cond_exc _ _ {} (by decide +kernel) (by decide +kernel)\n", x),
+                "exc_cond" => format!("  clash_false_of_exc_cond _ _ {} (by decide +kernel) (by decide +kernel)\n", x),
+                _ => format!("  clash_false_of_self_contra _ _ {} (by decide +kernel)\n", x),
+            };
+            head.push(format!("theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n{thm}"));
+        }
+        CertProof::Resolution { extra, steps } => {
+            let steps_s = fmt_res_steps(steps);
+            if extra.is_empty() {
+                head.push(format!(
+                    "theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n  KLawC.ResolutionCert.consistent_of_res _ _ {steps_s} (by decide +kernel)\n"
+                ));
+            } else {
+                let extra_s = fmt_res_clauses(extra);
+                head.push(format!("def k{k}_extra : List KLawC.ResolutionCert.Clause := {extra_s}"));
+                head.push(format!(
+                    "theorem k{k}_consistent : ∀ v, KLawC.ResolutionCert.evalCnf v k{k}_extra = true → clash k{k}a k{k}b v = false :=\n  KLawC.ResolutionCert.consistent_of_res_extra _ _ k{k}_extra {steps_s} (by decide +kernel)\n"
+                ));
+            }
+        }
+        CertProof::SubsetCheck(atoms) => {
+            head.push(format!(
+                "theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n  consistent_of_check _ _ {} (by decide +kernel) (by decide +kernel) (by decide +kernel)\n",
+                list_repr(atoms.iter())
+            ));
+        }
+    }
     Ok(head)
 }
 
@@ -982,13 +1051,44 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
         ),
         format!("def q{}a : Iv := {}", k, fmt(alo_u, ahi_u, a_lo_o, a_hi_o)?),
         format!("def q{}b : Iv := {}", k, fmt(blo_u, bhi_u, b_lo_o, b_hi_o)?),
-        format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide)\n"),
+        format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide +kernel)\n"),
     ];
     ctx.mutate("qconf", i, &[("lean", &format!("KLawC.Checks.{}.q{}_disjoint", md, k))])?;
     Ok(lines)
 }
 
+/// `law_id` 문자열을 `0..TYPING_BUCKETS` 범위의 결정적 해시 버킷으로 매핑한다 (`#388` Part 5-M4).
+pub fn typing_bucket(law_key: &str) -> usize {
+    let d = Sha256::digest(law_key.as_bytes());
+    let h = u64::from_le_bytes(d[..8].try_into().unwrap());
+    (h as usize) % TYPING_BUCKETS
+}
+
+/// 법령 식별자에서 충돌 없는 Lean 식별자 접두 태그를 생성한다.
+/// - 순수 ASCII 영숫자이면 `l<id>` (밑줄 미포함)
+/// - 그 외(`kind:id`, 한글, 밑줄 포함 등)이면 `h<sha256 앞 20자>` (80-bit, `'l'` 과 첫 글자 분리)
+pub fn typing_law_tag(law_key: &str) -> String {
+    if !law_key.is_empty() && law_key.chars().all(|c| c.is_ascii_alphanumeric()) {
+        format!("l{law_key}")
+    } else {
+        let d = Sha256::digest(law_key.as_bytes());
+        let mut hex = String::with_capacity(21);
+        hex.push('h');
+        for b in &d[..10] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+/// 테스트용 얇은 래퍼: 순번 이름(`t{k}`)으로 `r_typing_named` 를 부른다.
+#[cfg(test)]
 fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>> {
+    r_typing_named(ctx, &format!("t{k}"), t, md, i)
+}
+
+fn r_typing_named(ctx: &mut Ctx, ident: &str, t: &V, md: &str, i: usize) -> R<Vec<String>> {
     let lv = nat_text(t.at("level")?, "level")?;
     let local = match t.get("local") {
         None | Some(V::Null) | Some(V::Bool(false)) => None,
@@ -1020,18 +1120,18 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
             if hort { ", 훈시 꼴" } else { "" },
             doc_cut(t, "text", 200)?
         );
-        let mut l = vec![head, format!("def t{} : KLawC.LocalReserve.Clause := {}", k, cl)];
+        let mut l = vec![head, format!("def {ident} : KLawC.LocalReserve.Clause := {cl}")];
         let lean = if all_r {
             l.push(format!(
-                "theorem t{k}_unreserved : ∀ r, KLawC.LocalReserve.reserved r t{k} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide)\n"
+                "theorem {ident}_unreserved : ∀ r, KLawC.LocalReserve.reserved r {ident} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide +kernel)\n"
             ));
-            format!("KLawC.Checks.{}.t{}_unreserved", md, k)
+            format!("KLawC.Checks.{md}.{ident}_unreserved")
         } else {
-            l.push(format!("theorem t{k}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict t{k} = false := by decide"));
+            l.push(format!("theorem {ident}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict {ident} = false := by decide +kernel"));
             l.push(format!(
-                "theorem t{k}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r t{k} = true :=\n  KLawC.exists_reading _ _ (by decide)\n"
+                "theorem {ident}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r {ident} = true :=\n  KLawC.exists_reading _ _ (by decide +kernel)\n"
             ));
-            format!("KLawC.Checks.{}.t{}_strict", md, k)
+            format!("KLawC.Checks.{md}.{ident}_strict")
         };
         ctx.mutate("typing", i, &[("lean", &lean)])?;
         return Ok(l);
@@ -1045,11 +1145,100 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
             lean_doc_text(&s(t.at("mod")?)),
             doc_cut(t, "text", 200)?
         ),
-        format!("def t{} : Clause := ⟨{}, {}, false⟩", k, lv, mod_lit(t)?),
-        format!("theorem t{k}_illtyped : wellTyped t{k} = false := by decide\n"),
+        format!("def {ident} : Clause := ⟨{lv}, {}, false⟩", mod_lit(t)?),
+        format!("theorem {ident}_illtyped : wellTyped {ident} = false := by decide +kernel\n"),
     ];
-    ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_illtyped", md, k))])?;
+    ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{md}.{ident}_illtyped"))])?;
     Ok(lines)
+}
+
+struct TypingBucketChunker {
+    bucket: usize,
+    k: usize,
+    cur: Option<(String, Vec<String>)>,
+    mods: Vec<String>,
+}
+
+impl TypingBucketChunker {
+    fn new(bucket: usize) -> Self {
+        Self {
+            bucket,
+            k: 0,
+            cur: None,
+            mods: Vec::new(),
+        }
+    }
+
+    fn name_of(&self, k: usize) -> String {
+        let ch = k / CHUNK;
+        if ch < 100 {
+            format!("T{:02}{:02}", self.bucket, ch)
+        } else {
+            format!("T{:02}{:03}", self.bucket, ch)
+        }
+    }
+
+    fn next(&mut self, ctx: &mut Ctx) -> R<String> {
+        if self.k % CHUNK == 0 {
+            self.close(ctx)?;
+            let name = self.name_of(self.k);
+            ctx.keep.insert(format!("{name}.lean"));
+            let l = vec![
+                HEAD.to_string(),
+                GEN.to_string(),
+                format!("namespace KLawC.Checks.{name}"),
+                "open KLawC.Deontic KLawC.Arith KLawC.Typing\n".to_string(),
+            ];
+            self.cur = Some((name, l));
+        }
+        self.k += 1;
+        Ok(self.cur.as_ref().unwrap().0.clone())
+    }
+
+    fn add(&mut self, lines: Vec<String>) {
+        self.cur.as_mut().unwrap().1.extend(lines);
+    }
+
+    fn close(&mut self, ctx: &mut Ctx) -> R<()> {
+        if let Some((name, mut l)) = self.cur.take() {
+            l.push(format!("end KLawC.Checks.{name}\n"));
+            ctx.write(&name, &l.join("\n"))?;
+            self.mods.push(format!("KLawC.Checks.{name}"));
+        }
+        Ok(())
+    }
+}
+
+/// `typing.jsonl` 을 `hash(law_id) % TYPING_BUCKETS` 버킷과 법령별 결정적 정리명(`t_<law_tag>_<seq>`)으로 분할 출력한다.
+fn flush_typing_buckets(ctx: &mut Ctx, path: &Path) -> R<()> {
+    let mut buckets: Vec<TypingBucketChunker> = (0..TYPING_BUCKETS).map(TypingBucketChunker::new).collect();
+    let mut law_seq: HashMap<String, usize> = HashMap::new();
+
+    each_where(
+        path,
+        |_| true,
+        |i, v| {
+            let law_key = v.get("law").map(s).unwrap_or_default();
+            let b = typing_bucket(&law_key);
+            let seq = {
+                let entry = law_seq.entry(law_key.clone()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let ident = format!("t_{}_{}", typing_law_tag(&law_key), seq);
+            let md = buckets[b].next(ctx)?;
+            let lines = r_typing_named(ctx, &ident, &v, &md, i)?;
+            buckets[b].add(lines);
+            Ok(())
+        },
+    )?;
+
+    for mut bch in buckets {
+        bch.close(ctx)?;
+        ctx.mods.extend(bch.mods);
+    }
+    Ok(())
 }
 
 fn fit_atom<'a>(ctx: &Ctx, n: &'a V) -> R<Option<&'a V>> {
@@ -1169,7 +1358,7 @@ fn r_fit(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
         ),
         format!("def f{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
         format!("def f{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
-        format!("theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"),
+        format!("theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n  fun v h => fit_resolves _ _ {fa} (by decide +kernel) v h\n"),
     ];
     ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.f{}_resolved", md, k))])?;
     Ok(lines)
@@ -1198,7 +1387,7 @@ fn r_restrict(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Strin
             lean_doc_text(&s(b.at("art")?)),
             doc_cut(b, "text", 200)?
         ),
-        format!("theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n  KLawC.Restrict.coexist _ _ (by decide)\n"),
+        format!("theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n  KLawC.Restrict.coexist _ _ (by decide +kernel)\n"),
     ];
     ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.r{}_coexist", md, k))])?;
     Ok(lines)
@@ -1262,7 +1451,7 @@ fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>
             lean_doc_text(&s(w.at("kind")?))
         ),
         format!(
-            "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide\n",
+            "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide +kernel\n",
             wa0, wa1_lit, wb0, wb1_lit
         ),
     ];
@@ -1282,7 +1471,7 @@ fn r_specialis(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Stri
         ),
         format!("def s{}g : Norm := {}", k, ctx.norm_lit(g, act)?),
         format!("def s{}s : Norm := {}", k, ctx.norm_lit(sp, act)?),
-        format!("theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide"),
+        format!("theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide +kernel"),
         format!("theorem s{k}_resolved : ∀ v, KLawC.Specialis.effClash s{k}g s{k}s v = false := KLawC.Specialis.resolves _ _\n"),
     ];
     ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.s{}_special", md, k))])?;
@@ -1454,7 +1643,7 @@ fn r_farkas(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>
     }
     let docs = format!("[C·기한 모순] 같은 법령 가족의 기한 제약이 함께 성립할 수 없다 (Farkas 인증서)\n{}", lines.join("\n"));
     let lines = vec![format!(
-        "/-- {} -/\ntheorem z{} : ∀ x : Nat → Int, ¬ ∀ c ∈ ([{}] : List KLawC.Farkas.Lin), KLawC.Farkas.sat x c :=\n  fun x => KLawC.Farkas.check_sound [{}] _ x (by decide)\n",
+        "/-- {} -/\ntheorem z{} : ∀ x : Nat → Int, ¬ ∀ c ∈ ([{}] : List KLawC.Farkas.Lin), KLawC.Farkas.sat x c :=\n  fun x => KLawC.Farkas.check_sound [{}] _ x (by decide +kernel)\n",
         docs, k, cs.join(", "), ls.join(", ")
     )];
     ctx.mutate("farkas", i, &[("lean", &format!("KLawC.Checks.{}.z{}", md, k))])?;
@@ -1482,6 +1671,7 @@ fn flush_lines(ctx: &mut Ctx, prefix: &'static str, path: &Path, lines: impl Fn(
     ch.close(ctx)
 }
 
+#[derive(Debug)]
 pub struct ChecksOut {
     pub mods: Vec<String>,
     /// 무모순 인증서 개수. 이름에 `cert`·`pass`를 넣으면 개수 로그가
@@ -1490,6 +1680,12 @@ pub struct ChecksOut {
     pub total_count: usize,
     /// 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수
     pub res_skipped: usize,
+    /// 원자 상한(ATOM_CAP) 초과로 건너뛴 해소 쌍 수
+    pub over_cap_count: usize,
+    /// `from_norm_pair` 변환 실패로 건너뛴 해소 쌍 수
+    pub convert_failed_count: usize,
+    /// SAT 판정(배타 아님)은 오류로 끝나므로 성공 반환에서는 늘 0 (#954)
+    pub sat_count: usize,
     pub written: usize,
     pub unchanged: usize,
 }
@@ -1595,30 +1791,146 @@ fn emit_checks_inner(
     lap: &dyn Fn(&str),
 ) -> R<ChecksOut> {
     // 무모순 인증서 고르기 (원자 번호가 여기서 먼저 매겨진다)
+    struct PendingSat {
+        line: usize,
+        extra: Vec<Vec<(u32, bool)>>,
+        atoms: Vec<usize>,
+        prob: NormSatProblem,
+        fp: Vec<u8>,
+    }
     let mut verified_entries: Vec<VerifiedEntry> = Vec::new();
+    let mut pending_sat: Vec<PendingSat> = Vec::new();
+    let mut over_cap_count = 0usize;
+    let mut convert_failed_count = 0usize;
     let total_count = each(&p("certs"), |i, cert| {
-        let (a, b) = pair(&cert)?;
+        let (a, b, extra_opt) = unpack_cert(&cert)?;
         let fp = cert_fp(&cert);
         let mut set = BTreeSet::new();
-        for n in [a, b] {
-            for c in n.at("conds")?.as_list()? {
-                set.insert(ctx.atoms.get(pair(c)?.0)?);
+        let mut a_conds: Vec<(u32, bool)> = Vec::new();
+        let mut a_excs: Vec<u32> = Vec::new();
+        let mut b_conds: Vec<(u32, bool)> = Vec::new();
+        let mut b_excs: Vec<u32> = Vec::new();
+
+        for c in a.at("conds")?.as_list()? {
+            let (x, ng) = pair(c)?;
+            let id = ctx.atoms.get(x)?;
+            set.insert(id);
+            a_conds.push((id as u32, cond_neg(ng)?));
+        }
+        for c in b.at("conds")?.as_list()? {
+            let (x, ng) = pair(c)?;
+            let id = ctx.atoms.get(x)?;
+            set.insert(id);
+            b_conds.push((id as u32, cond_neg(ng)?));
+        }
+        for e in a.at("excs")?.as_list()? {
+            let id = ctx.atoms.get(e)?;
+            set.insert(id);
+            a_excs.push(id as u32);
+        }
+        for e in b.at("excs")?.as_list()? {
+            let id = ctx.atoms.get(e)?;
+            set.insert(id);
+            b_excs.push(id as u32);
+        }
+
+        let mut extra_clauses: Vec<Vec<(u32, bool)>> = Vec::new();
+        if let Some(ex_list) = extra_opt {
+            for cl in ex_list {
+                let mut lits = Vec::new();
+                for lit_v in cl.as_list()? {
+                    let (x, ng) = pair(lit_v)?;
+                    let id = ctx.atoms.get(x)?;
+                    set.insert(id);
+                    lits.push((id as u32, cond_neg(ng)?));
+                }
+                extra_clauses.push(lits);
             }
         }
-        for n in [a, b] {
-            for e in n.at("excs")?.as_list()? {
-                set.insert(ctx.atoms.get(e)?);
-            }
-        }
+
         let atoms: Vec<usize> = set.into_iter().collect();
-        if let Some((kind, x, sv)) = contra(a, b)? {
-            let xa = ctx.atoms.get(x)?;
-            verified_entries.push(VerifiedEntry { line: i, atoms, pair: Some((kind, xa, sv)), fp });
-        } else if atoms.len() <= ATOM_CAP {
-            verified_entries.push(VerifiedEntry { line: i, atoms, pair: None, fp });
+        if extra_clauses.is_empty() {
+            if let Some((kind, x, sv)) = contra(a, b)? {
+                let xa = ctx.atoms.get(x)?;
+                verified_entries.push(VerifiedEntry {
+                    line: i,
+                    proof: CertProof::UnitContra(kind, xa, sv),
+                    fp,
+                });
+                return Ok(());
+            }
         }
+        if atoms.len() <= ATOM_CAP {
+            match NormSatProblem::from_norm_pair(&a_conds, &a_excs, &b_conds, &b_excs, &extra_clauses) {
+                Ok(prob) => {
+                    pending_sat.push(PendingSat {
+                        line: i,
+                        extra: extra_clauses,
+                        atoms,
+                        prob,
+                        fp,
+                    });
+                    return Ok(());
+                }
+                Err(_) => {
+                    // 작은 쌍은 열거 검증(SubsetCheck)으로 계속 확인한다. 그마저 못 하면
+                    // 변환 실패로 따로 센다(#954).
+                    if extra_clauses.is_empty() && atoms.len() <= ENUM_FALLBACK_CAP {
+                        verified_entries.push(VerifiedEntry {
+                            line: i,
+                            proof: CertProof::SubsetCheck(atoms),
+                            fp,
+                        });
+                        return Ok(());
+                    }
+                    convert_failed_count += 1;
+                    return Ok(());
+                }
+            }
+        }
+        // 배타 쌍(contra)은 위에서 이미 검증됐으므로 여기 오는 줄은 원자 상한 초과로 빠진다.
+        over_cap_count += 1;
         Ok(())
     })?;
+    if !pending_sat.is_empty() {
+        let probs: Vec<NormSatProblem> = pending_sat.iter().map(|p| p.prob.clone()).collect();
+        let (solved, _gpu_n, _be) = solve_norm_sat_batch_auto(&probs);
+        let mut sat_lines: Vec<(usize, usize)> = Vec::new();
+        for (item, cert) in pending_sat.into_iter().zip(solved) {
+            match cert {
+                NormSatCert::Unsat(unsat) => verified_entries.push(VerifiedEntry {
+                    line: item.line,
+                    proof: CertProof::Resolution {
+                        extra: item.extra,
+                        steps: unsat.steps,
+                    },
+                    fp: item.fp,
+                }),
+                // 두 규범이 동시에 성립할 수 있는 쌍은 해소 인증서가 아니다. 조용히 빠지지
+                // 않도록 줄 번호와 함께 오류로 끝낸다(#954).
+                NormSatCert::Sat(_) => sat_lines.push((item.line, item.atoms.len())),
+            }
+        }
+        if !sat_lines.is_empty() {
+            sat_lines.sort_by_key(|(line, _)| *line);
+            let list: Vec<String> = sat_lines.iter().map(|(line, n)| format!("행 {line}(원자 {n}개)")).collect();
+            return Err(format!(
+                "certs.jsonl: SAT 판정(두 규범이 동시에 성립할 수 있어 해소 인증서를 만들 수 없다) {}건 — {}",
+                sat_lines.len(),
+                list.join(", ")
+            ));
+        }
+        verified_entries.sort_by_key(|c| c.line);
+    }
+    if total_count - verified_entries.len() != over_cap_count + convert_failed_count {
+        return Err(format!(
+            "certs.jsonl: 인증서 {}건 중 무모순 {}건과 사유별 건너뜀(상한 초과 {}, 변환 실패 {})의 합이 다르다",
+            total_count,
+            verified_entries.len(),
+            over_cap_count,
+            convert_failed_count
+        ));
+    }
     lap("certs");
     // 상한 이내 과태료: 덩어리마다 한 진술
     let over_pick = |f: &V| -> R<bool> { Ok(py_cmp(f.at("amount")?, f.at("cap")?)? == Ordering::Greater) };
@@ -1761,7 +2073,7 @@ fn emit_checks_inner(
     }
     lap("K");
     flush_file(ctx, "Q", &p("qconf"), |_| Ok(true), r_qty)?;
-    flush_file(ctx, "T", &p("typing"), |_| Ok(true), r_typing)?;
+    flush_typing_buckets(ctx, &p("typing"))?;
     lap("Q,T");
     let sym = format!("{{\"atoms\": {}, \"acts\": {}}}", ctx.atoms.json(), ctx.acts.json());
     let sp = out.join("check_symbols.json");
@@ -1778,6 +2090,9 @@ fn emit_checks_inner(
         verified_count: verified_entries.len(),
         total_count,
         res_skipped,
+        over_cap_count,
+        convert_failed_count,
+        sat_count: 0,
         written: ctx.written,
         unchanged: ctx.unchanged,
     })
@@ -1912,6 +2227,150 @@ mod tests {
         assert_eq!(scale1(1, -2, 4).unwrap(), -2);
     }
     #[test]
+    fn typing_buckets_isolate_single_law_edit_and_preserve_filename_pattern() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_tbuckets_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        for empty_name in ["conflicts", "certs", "qconf", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+
+        let mut lines = Vec::new();
+        for idx in 1..=20 {
+            let lid = format!("{idx:06}");
+            lines.push(format!(
+                "{{\"law\":\"{lid}\",\"law_name\":\"시험시행령{idx}\",\"level\":2,\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"text\":\"의무를 부과한다.\"}}"
+            ));
+        }
+        lines.push(
+            "{\"law\":\"조례:9001\",\"law_name\":\"시험시 조례\",\"level\":5,\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"text\":\"주민은 신고하여야 한다.\",\"local\":{\"addr\":\"resident\",\"art_basis\":false,\"purpose_basis\":false,\"hortatory\":false,\"law_delegates\":false,\"all_readings\":true}}".to_string()
+        );
+        fs::write(in_dir.join("typing.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let mut_p = dir.join("mut1.jsonl");
+        let r1 = emit_checks(&in_dir, &out_dir, Some(&mut_p)).unwrap();
+        let checks_dir = out_dir.join("lean/KLawC/Checks");
+        let name_rx = Regex::new(r"^T[0-9]+\.lean$").unwrap();
+        let mut t_files = Vec::new();
+        for ent in fs::read_dir(&checks_dir).unwrap().flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            assert!(name_rx.is_match(&fname), "unexpected filename: {fname}");
+            let body = fs::read_to_string(ent.path()).unwrap();
+            assert!(body.lines().any(|l| l.starts_with("theorem t_")), "missing theorem in {fname}");
+            t_files.push(fname);
+        }
+        assert!(t_files.len() >= 10, "expected items distributed across >=10 buckets, got {}", t_files.len());
+        assert_eq!(r1.written, t_files.len());
+
+        // 단일 법령("000001")에 항목 1개를 추가해 재실행할 때 해당 법령의 버킷 파일 1개만 다시 쓰여야 한다.
+        lines.insert(
+            1,
+            "{\"law\":\"000001\",\"law_name\":\"시험시행령1\",\"level\":2,\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"text\":\"금지한다.\"}".to_string(),
+        );
+        fs::write(in_dir.join("typing.jsonl"), lines.join("\n") + "\n").unwrap();
+        let r2 = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r2.written, 1, "only 1 bucket file should be rewritten, got {}", r2.written);
+        assert_eq!(r2.unchanged, t_files.len() - 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_checks_generates_resolution_cert_above_12_atoms_with_decide_kernel() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_rescert_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+
+        // 원자 24개(> 12) 함의 사슬 모순: a 는 c0=true 요구, b 는 c23 을 예외(false)로 두고,
+        // extra CNF 절들이 c0 -> c1 -> ... -> c23 을 강제한다.
+        let mut extra = Vec::new();
+        for idx in 0..23 {
+            extra.push(format!("[[\"c{idx}\", true], [\"c{}\", false]]", idx + 1));
+        }
+        let cert_line = format!(
+            "[{{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"c0\",false]],\"excs\":[]}},{{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[],\"excs\":[\"c23\"]}},[{}]]\n",
+            extra.join(",")
+        );
+        fs::write(in_dir.join("certs.jsonl"), cert_line).unwrap();
+
+        let r = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r.total_count, 1);
+        assert_eq!(r.verified_count, 1, "resolution cert must be verified");
+        assert_eq!(r.over_cap_count, 0);
+        assert_eq!(r.convert_failed_count, 0);
+        let k0 = fs::read_to_string(out_dir.join("lean/KLawC/Checks/K0000.lean")).unwrap();
+        assert!(k0.contains("KLawC.ResolutionCert.consistent_of_res_extra"));
+        assert!(k0.contains("by decide +kernel"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sat_norm_pair_fails_checks_with_its_line_number() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_sat_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+        // 0번 줄은 배타(contra)로 검증되고, 1번 줄은 두 조건이 함께 성립하는 SAT 쌍이다.
+        let contra = "[{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"x\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"x\",true]],\"excs\":[]}]\n";
+        let sat = "[{\"law_name\":\"시험법A\",\"art\":3000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":4000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
+        fs::write(in_dir.join("certs.jsonl"), format!("{contra}{sat}")).unwrap();
+
+        let err = emit_checks(&in_dir, &out_dir, None).expect_err("SAT 쌍은 조용히 빠지지 않고 실패해야 한다");
+        assert!(err.contains("SAT"), "{err}");
+        assert!(err.contains("행 1"), "SAT 줄 번호가 오류에 있어야 한다: {err}");
+        assert!(!err.contains("행 0"), "검증된 0번 줄은 SAT 로 보고하지 않는다: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_skip_reasons_are_counted_separately() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_skip_reasons_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+        // 원자 상한(64)을 넘는 쌍: 같은 방향 조건만 65개라 contra 가 아니다.
+        let a_conds: Vec<String> = (0..33).map(|k| format!("[\"c{k}\",false]")).collect();
+        let b_conds: Vec<String> = (33..65).map(|k| format!("[\"c{k}\",false]")).collect();
+        let over_cap = format!(
+            "[{{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[{}],\"excs\":[]}},{{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[{}],\"excs\":[]}}]\n",
+            a_conds.join(","),
+            b_conds.join(",")
+        );
+        let contra = "[{\"law_name\":\"시험법A\",\"art\":1000,\"text\":\"A\",\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"x\",false]],\"excs\":[]},{\"law_name\":\"시험법B\",\"art\":2000,\"text\":\"B\",\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"x\",true]],\"excs\":[]}]\n";
+        fs::write(in_dir.join("certs.jsonl"), format!("{over_cap}{contra}")).unwrap();
+
+        let r = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r.total_count, 2);
+        assert_eq!(r.verified_count, 1);
+        assert_eq!(r.over_cap_count, 1, "원자 상한 초과는 따로 센다");
+        assert_eq!(r.convert_failed_count, 0, "변환 실패와 상한 초과를 섞으면 안 된다");
+        assert_eq!(r.total_count - r.verified_count, r.over_cap_count + r.convert_failed_count);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn deleg_atom_prefers_matched_cond_entry() {
         let v = crate::pyval::parse_json(r#"{"deleg":["D1:대통령령","D2:부령"],"conds":[["C0",false],["D2:부령",false]]}"#).unwrap();
         assert_eq!(deleg_atom(&v).unwrap().as_str(), Some("D2:부령"));
@@ -1950,7 +2409,7 @@ mod tests {
             r#"{"level":"1 ∨ True","mod":"OBL","law_name":"시험법","art":1000,"text":"T"}"#,
         )
         .unwrap();
-        assert!(r_typing(&mut ctx, 0, &typing, "T00", 0).is_err());
+        assert!(r_typing_named(&mut ctx, "t0", &typing, "T00", 0).is_err());
 
         let window = crate::pyval::parse_json(
             r#"{"win":{"wa":[0,null],"wb":[10,20],"t":"5 ∨ True","pos":"a","neg":"b","kind":"k"},"a":{"law":"가","art":"제1조","text":"A"},"b":{"law":"나","art":"제2조","text":"B"}}"#,

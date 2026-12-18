@@ -13,7 +13,7 @@ pub mod total;
 use sha2::{Digest, Sha256};
 
 /// `ksemcheck.VERSION`: sha256(ksem.py + _ksem_fast.c(있으면) + SEM_FORMAT) 앞 16자리
-pub const SEM_FORMAT: &[u8] = b"sem-format-2";
+pub const SEM_FORMAT: &[u8] = b"sem-format-3";
 
 /// 법령 id 는 출력 디렉터리의 파일 이름(`sem/<id>.jsonl`, `sem/_rec/<id>.pkl`)이 된다.
 /// 경로를 벗어나는 id 는 오류로 막는다 (#760).

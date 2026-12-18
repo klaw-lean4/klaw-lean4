@@ -790,8 +790,8 @@
     },
     {
       "basis_commit": {
-        "en": "949dafa07aee",
-        "ko": "949dafa07aee"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/15-trust-and-limits.md",
@@ -836,8 +836,8 @@
         "ko": "신뢰 경계와 한계"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -943,8 +943,8 @@
     },
     {
       "basis_commit": {
-        "en": "a43b421102dd",
-        "ko": "a43b421102dd"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/18-compiler-techniques.md",
@@ -987,14 +987,14 @@
         "ko": "컴파일러 분석 기법 해설"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "08aab403ff3c",
-        "ko": "08aab403ff3c"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/90-glossary.md",
@@ -1029,8 +1029,8 @@
         "ko": "용어집"
       },
       "updated": {
-        "en": "2026-12-11",
-        "ko": "2026-12-11"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {

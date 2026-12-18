@@ -62,6 +62,10 @@ pub fn is_valid_doc(kind: &str) -> bool {
     KINDS.contains(&kind)
 }
 
+pub fn is_case_doc(kind: &str) -> bool {
+    is_case_kind(kind)
+}
+
 pub fn category_of(kind: &str) -> Option<DocCategory> {
     match kind {
         "detc" | "prec" | "expc" | "decc" => Some(DocCategory::Case),
@@ -303,7 +307,7 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             decc_clean: false,
         }),
         "prec" => Some(CaseSpec {
-            id_tags: &["판례정보일련번호"],
+            id_tags: &["판례정보일련번호", "판례일련번호"],
             no_tags: &["사건번호"],
             date_tags: &["선고일자"],
             org_tag: None,
@@ -325,7 +329,7 @@ fn case_spec(kind: &str) -> Option<CaseSpec> {
             decc_clean: false,
         }),
         "decc" => Some(CaseSpec {
-            id_tags: &["행정심판례일련번호"],
+            id_tags: &["행정심판례일련번호", "행정심판재결례일련번호"],
             no_tags: &["사건번호"],
             date_tags: &["의결일자"],
             org_tag: None,
@@ -979,6 +983,17 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
     }
 }
 
+fn first_nonempty_joined(root: Node, tags: &[&str]) -> String {
+    for &t in tags {
+        let v = tag_text_joined(root, t);
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
 /// 판결·결정·재결 블록에서 비규범 사건표/당사자 인적사항 헤더를 제거한다.
 fn has_pred_end(s: &str) -> bool {
     let t = s.trim_end_matches([' ', '.', '"', '\'', '”', '’', '」', '』']);
@@ -1119,6 +1134,7 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let mut arts = Vec::new();
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen_texts: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_sec_codes: BTreeSet<i64> = BTreeSet::new();
 
     for &(tags, sec_name) in spec.secs {
         let mut chosen_blks = Vec::new();
@@ -1137,20 +1153,23 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
         if !chosen_blks.is_empty() {
             let sig = chosen_blks.join("\n");
             if seen_texts.insert(sig) {
+                emitted_sec_codes.insert(sec_code(sec_name));
                 arts.push(make_section(sec_name, chosen_blks, 0, String::new(), false));
             }
         }
     }
     if let Some(whole_tag) = spec.whole {
-        let full = plain(&tag_text_joined(root, whole_tag));
-        let j = jumun(&full);
-        if !j.is_empty() {
-            let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
-            if !jblks.is_empty() {
-                arts.push(make_section("주문", jblks, 0, String::new(), false));
+        if !emitted_sec_codes.contains(&sec_code("주문")) {
+            let full = plain(&tag_text_joined(root, whole_tag));
+            let j = jumun(&full);
+            if !j.is_empty() {
+                let jblks = clean_case_blocks(kind, spec.decc_clean, blocks(&j));
+                if !jblks.is_empty() {
+                    arts.push(make_section("주문", jblks, 0, String::new(), false));
+                }
+            } else if !full.trim().is_empty() {
+                *st.entry("noOrder".to_string()).or_insert(0) += 1;
             }
-        } else if !full.trim().is_empty() {
-            *st.entry("noOrder".to_string()).or_insert(0) += 1;
         }
     }
     for &tag in spec.skip {
@@ -2573,6 +2592,30 @@ mod tests {
             }
         }
 
+        // 확장 93종 스냅샷 비법령 4대 계열(SpecialDecc, CgmExpc, 위원회, 감사원 사전컨설팅) 검증
+        let ext_samples: &[(&str, &str)] = &[
+            ("ttSpecialDecc", "<SpecialDeccService><특별행정심판재결례일련번호>2040</특별행정심판재결례일련번호><청구번호>조심2024지1</청구번호><의결일자>2025.02.24</의결일자><재결요지>처분청은 과세처분을 취소하여야 합니다.</재결요지><주문>심판청구를 기각한다.</주문><관련법령>「지방세법」 제10조</관련법령></SpecialDeccService>"),
+            ("moelCgmExpc", "<CgmExpcService><법령해석일련번호>30970</법령해석일련번호><안건번호>산안-990</안건번호><해석일자>20211022</해석일자><회답>사업주는 안전모를 지급하여야 합니다.</회답><관련법령>「산업안전보건법」 제38조</관련법령></CgmExpcService>"),
+            ("nlrc", "<NlrcService><결정문일련번호>39265</결정문일련번호><사건번호>2024부해10</사건번호><등록일>20241101</등록일><판정요지>사용자는 근로자를 복직시켜야 한다.</판정요지><판정결과>구제신청을 인용한다.</판정결과></NlrcService>"),
+            ("baiPvcs", "<BaiPvcsService><감사원사전컨설팅의견서일련번호>80</감사원사전컨설팅의견서일련번호><접수번호>23-56</접수번호><회답일자>20240108</회답일자><요지>교육청은 보조금을 지급할 수 있습니다.</요지><검토결과>「평생교육법」 제31조에 따라 지급하여야 한다.</검토결과></BaiPvcsService>"),
+        ];
+        for (kind, xml) in ext_samples {
+            let p = dir.join(format!("{kind}.xml"));
+            std::fs::write(&p, xml).unwrap();
+            let law = parse_doc_xml(p.to_str().unwrap(), kind)
+                .unwrap()
+                .expect("ext doc should parse");
+            assert_eq!(law.doc.as_deref(), Some(*kind));
+            assert!(!law.articles.is_empty(), "{kind} should produce articles");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_xml_sanitize_fallback_relation_own_name_and_annex_titles() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_sanitize_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         // XML 보정 폴백 (C0 제어문자 + CDATA 밖 bare `&`) 및 Relation/Term own_name 테스트
         let broken_xml = format!(
             "<ExpcService><법령해석례일련번호>999</법령해석례일련번호><안건번호>26-1</안건번호><해석일자>20260101</해석일자><회답>A & B{} 처리하여야 한다.</회답></ExpcService>",

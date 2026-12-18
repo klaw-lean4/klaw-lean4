@@ -2,8 +2,8 @@
 
 use crate::cas::{PutResponse, ResultBuffer, is_transient_reject_reason, pack_result_dir};
 use crate::coordinator::{Coordinator, Job};
-use crate::pinning::{lock_snapshot_read, snapshot_manifest, InputPin, is_syncing};
-use std::ffi::CString;
+use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry, pack_gpu_batch_archive};
+use crate::pinning::{is_syncing, lock_snapshot_read, snapshot_manifest, InputPin};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,11 +12,19 @@ pub struct AdmissionPolicy {
     pub allowed_hours: Option<Vec<u8>>,
     pub max_cpu_pct: f64,
     pub min_disk_gb: f64,
+    pub min_vram_mb: u64,
+    pub yield_when_gpu_busy: bool,
 }
 
 impl Default for AdmissionPolicy {
     fn default() -> Self {
-        Self { allowed_hours: None, max_cpu_pct: 80.0, min_disk_gb: 10.0 }
+        Self {
+            allowed_hours: None,
+            max_cpu_pct: 80.0,
+            min_disk_gb: 10.0,
+            min_vram_mb: 0,
+            yield_when_gpu_busy: true,
+        }
     }
 }
 
@@ -55,19 +63,31 @@ impl AdmissionPolicy {
         }
         (true, String::new())
     }
+
+    /// 공용 GPU 워커가 GPU 배치 임대를 요청하기 전에 바쁜 활성 슬롯과 최소 여유 VRAM 조건을 확인한다.
+    pub fn check_gpu_slot(&self, tel: GpuWorkerTelemetry) -> (bool, String) {
+        if !tel.gpu {
+            return (false, "GPU 미탑재".into());
+        }
+        if self.yield_when_gpu_busy && tel.gpu_busy {
+            return (false, "GPU 슬롯 사용 중".into());
+        }
+        if self.min_vram_mb > 0 && (!tel.vram_known || tel.vram_free_mb < self.min_vram_mb) {
+            return (
+                false,
+                if tel.vram_known {
+                    format!("남은 VRAM 부족({}MB < {}MB)", tel.vram_free_mb, self.min_vram_mb)
+                } else {
+                    format!("여유 VRAM 미상({}MB 필요)", self.min_vram_mb)
+                },
+            );
+        }
+        (true, String::new())
+    }
 }
 
 pub fn disk_free_gb(path: &Path) -> f64 {
-    let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return 0.0;
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return 0.0;
-    }
-    let avail = (stat.f_bavail as f64) * (stat.f_frsize as f64);
-    avail / (1024.0 * 1024.0 * 1024.0)
+    crate::sys::disk_free_gb(path)
 }
 
 #[derive(Clone, Debug)]
@@ -383,6 +403,168 @@ impl RemoteWorker {
             }
         }
     }
+
+    /// 압축 이진 GPU 배치(`gpu_earley_batch`, `gpu_cyk_batch`, `gpu_norm_sat_batch`) 전용 실행 스텝.
+    /// 공용 GPU 의 활성 슬롯이 바쁘거나(`gpu_busy == true`) 가용 VRAM 이 부족하면 선점 없이 즉시 양보한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_gpu_batch<F>(
+        &self,
+        coordinator: Option<&Coordinator>,
+        gpu_telemetry: GpuWorkerTelemetry,
+        mut run_batch_fn: F,
+        hour: u8,
+        cpu_pct: f64,
+        free_disk_gb: Option<f64>,
+        now: Option<f64>,
+        coordinator_online: bool,
+    ) -> Result<StepOutcome, String>
+    where
+        F: FnMut(&Job, GpuBatchKind) -> Result<(u32, Vec<u8>), String>,
+    {
+        let Some(coord) = coordinator.filter(|_| coordinator_online) else {
+            return Ok(StepOutcome {
+                status: "coordinator_offline".into(),
+                reason: None,
+                job_id: None,
+                buffered: self.buffer.count(),
+                result: None,
+            });
+        };
+
+        if self.buffer.count() > 0 {
+            let (_sent, rem) = self.flush_buffer(coord, now);
+            if rem > 0 {
+                return Ok(StepOutcome {
+                    status: "buffer_pending".into(),
+                    reason: None,
+                    job_id: None,
+                    buffered: rem,
+                    result: None,
+                });
+            }
+        }
+
+        let (ok_admit, reason) = self.can_request_work(hour, cpu_pct, free_disk_gb);
+        if !ok_admit {
+            coord.report_worker_with_gpu(
+                &self.alias,
+                self.cpu,
+                self.mem_mb,
+                gpu_telemetry,
+                Some(self.pin.clone()),
+                &reason,
+                self.buffer.count(),
+                now,
+            )?;
+            return Ok(StepOutcome {
+                status: "idle".into(),
+                reason: Some(reason),
+                job_id: None,
+                buffered: self.buffer.count(),
+                result: None,
+            });
+        }
+
+        let (ok_gpu, gpu_reason) = self.policy.check_gpu_slot(gpu_telemetry);
+        if !ok_gpu {
+            coord.report_worker_with_gpu(
+                &self.alias,
+                self.cpu,
+                self.mem_mb,
+                gpu_telemetry,
+                Some(self.pin.clone()),
+                &gpu_reason,
+                self.buffer.count(),
+                now,
+            )?;
+            return Ok(StepOutcome {
+                status: "gpu_yielded".into(),
+                reason: Some(gpu_reason),
+                job_id: None,
+                buffered: self.buffer.count(),
+                result: None,
+            });
+        }
+
+        let lease_resp = coord.request_lease_with_gpu(
+            &self.alias,
+            &self.pin,
+            self.cpu,
+            self.mem_mb,
+            gpu_telemetry,
+            self.buffer.count(),
+            now,
+        )?;
+        let (Some(job), Some(lease)) = (
+            lease_resp.job.filter(|_| lease_resp.ok),
+            lease_resp.lease.filter(|_| lease_resp.ok),
+        ) else {
+            let yield_reason = lease_resp
+                .rejections
+                .iter()
+                .find(|r| r.reason == "gpu_busy" || r.reason == "insufficient_vram")
+                .map(|r| r.reason.clone());
+            let status = if yield_reason.is_some() {
+                "gpu_yielded"
+            } else {
+                "no_work"
+            };
+            return Ok(StepOutcome {
+                status: status.into(),
+                reason: yield_reason,
+                job_id: None,
+                buffered: self.buffer.count(),
+                result: None,
+            });
+        };
+
+        let kind = job
+            .batch_kind
+            .as_deref()
+            .and_then(GpuBatchKind::from_name)
+            .unwrap_or(GpuBatchKind::GpuEarleyBatch);
+        let (item_count, payload_bytes) = run_batch_fn(&job, kind)?;
+        let (data, sha) = pack_gpu_batch_archive(kind, item_count, &payload_bytes)?;
+
+        match coord.submit_result(
+            &job.job_id,
+            &self.alias,
+            &lease.token,
+            &self.pin,
+            &data,
+            &sha,
+            now,
+        ) {
+            Ok(resp) => {
+                let status = if resp.ok { "submitted" } else { "rejected" };
+                let reason = resp.reason.clone();
+                Ok(StepOutcome {
+                    status: status.into(),
+                    reason,
+                    job_id: Some(job.job_id),
+                    buffered: self.buffer.count(),
+                    result: Some(resp),
+                })
+            }
+            Err(_) => {
+                self.buffer.enqueue(
+                    &job.job_id,
+                    &job.shard_id,
+                    &lease.token,
+                    self.pin.clone(),
+                    &data,
+                    &sha,
+                )?;
+                Ok(StepOutcome {
+                    status: "buffered".into(),
+                    reason: None,
+                    job_id: Some(job.job_id),
+                    buffered: self.buffer.count(),
+                    result: None,
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -407,7 +589,7 @@ mod tests {
             base.join("snap"),
             base.join("buf"),
             pin,
-            AdmissionPolicy { allowed_hours: None, max_cpu_pct: 99.0, min_disk_gb: 0.0 },
+            AdmissionPolicy { allowed_hours: None, max_cpu_pct: 99.0, min_disk_gb: 0.0, ..Default::default() },
         )
         .unwrap();
         let res = worker.step(

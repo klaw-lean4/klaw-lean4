@@ -136,6 +136,8 @@ fn main() {
     for extra in [
         rust_root.join("ksem-front/data/kb_term_rules.json"),
         rust_root.join("ksem-front/norm_rules.json"),
+        rust_root.join("klaw-sem/src/lib.rs"),
+        rust_root.join("klaw-sem/src/sem.rs"),
     ] {
         if !extra.is_file() {
             panic!("규칙 표가 없습니다: {}", extra.display());

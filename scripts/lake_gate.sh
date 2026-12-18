@@ -18,6 +18,8 @@
 # 인자는 이름이 붙은 것(`--replay`, `--replay=<모듈>`)과 위치 인자(디렉터리·로그·샤드)를 가리지 않고 받는다.
 # 모르는 플래그, 값 없는 `--replay`, 네 번째 위치 인자는 침묵 무시하지 않고 즉시 exit 2 로 거부한다.
 # 실패 사유는 표준 출력에 "FAIL(...)" 로 적는다.
+# 게이트 캐시 상태는 표준 출력에 `GATE_CACHE hit|miss|off <해시12자> (<프로젝트>)` 한 줄로 남긴다.
+# CI 로그에서 이 줄을 세면 적중률이 나온다(`scripts/ci_timing.py`, 로드맵 N4).
 set -uo pipefail
 
 usage() {
@@ -60,6 +62,121 @@ say() { echo "FAIL($dir): $*"; bad=1; }
 
 # 정규식 메타문자를 이스케이프하고, 경로 구분자 `/` 를 `/`·`\` 둘 다 받아들이게 만든다(Windows 로그 대비).
 path_re() { printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g; s#/#[/\\\\]#g'; }
+jobs=${LAKE_GATE_JOBS:-${CHECK_JOBS:-1}}
+case "$jobs" in
+  ''|*[!0-9]*) jobs=1 ;;
+esac
+[ "$jobs" -ge 1 ] || jobs=1
+export LEAN_NUM_THREADS="$jobs"
+
+compute_gate_manifest() {
+  local d=$1
+  {
+    printf 'mode|shards=%s|replay=%s|fresh=%s\n' "$shards" "$replay" "${LAKE_GATE_FRESH:-0}"
+    for cfg in lakefile.toml lakefile.lean lake-manifest.json lean-toolchain; do
+      if [ -f "$d/$cfg" ]; then
+        sha256sum "$d/$cfg"
+      fi
+    done
+    (
+      cd "$d" || exit 1
+      find . -path './.lake' -prune -o -type f -name '*.lean' -print | LC_ALL=C sort | xargs -r sha256sum
+      if [ -d .lake/build ]; then
+        find .lake/build -type f -name '*.olean' -print | LC_ALL=C sort | xargs -r sha256sum
+      fi
+    )
+  } | sha256sum | awk '{print $1}'
+}
+
+cache_enabled=${LAKE_GATE_CACHE:-1}
+cache_dir="$dir/.lake/gate_cache"
+cache_max_mb=${LAKE_GATE_CACHE_MAX_MB:-512}
+cache_ttl_days=${LAKE_GATE_CACHE_TTL_DAYS:-14}
+case "$cache_max_mb" in
+  ''|*[!0-9]*) cache_max_mb=512 ;;
+esac
+case "$cache_ttl_days" in
+  ''|*[!0-9]*) cache_ttl_days=14 ;;
+esac
+
+prune_gate_cache() {
+  local cdir=$1
+  local keep_hash=${2:-}
+  [ -d "$cdir" ] || return 0
+
+  # 1. TTL 기반 만료 엔트리 정리
+  if [ "$cache_ttl_days" -gt 0 ]; then
+    find "$cdir" -maxdepth 1 -type f -name '*.ok' -mtime "+$cache_ttl_days" 2>/dev/null | while IFS= read -r old_ok; do
+      [ -n "$old_ok" ] || continue
+      local stem=${old_ok%.ok}
+      if [ -n "$keep_hash" ] && [ "$(basename "$stem")" = "$keep_hash" ]; then
+        continue
+      fi
+      rm -f "$stem.ok" "$stem.log" "$stem.replay"
+    done
+  fi
+
+  # 2. 프로젝트당 최근 4개 엔트리 유지
+  ls -1t "$cdir"/*.ok 2>/dev/null | tail -n +5 | while IFS= read -r old_ok; do
+    [ -n "$old_ok" ] || continue
+    local stem=${old_ok%.ok}
+    if [ -n "$keep_hash" ] && [ "$(basename "$stem")" = "$keep_hash" ]; then
+      continue
+    fi
+    rm -f "$stem.ok" "$stem.log" "$stem.replay"
+  done
+
+  # 3. 용량 상한(LAKE_GATE_CACHE_MAX_MB) 초과 시 가장 오래된 엔트리부터 정리
+  if [ "$cache_max_mb" -gt 0 ]; then
+    local max_kb=$((cache_max_mb * 1024))
+    local cur_kb
+    cur_kb=$(du -sk "$cdir" 2>/dev/null | awk '{print $1}')
+    case "$cur_kb" in
+      ''|*[!0-9]*) cur_kb=0 ;;
+    esac
+    if [ "$cur_kb" -gt "$max_kb" ]; then
+      ls -1tr "$cdir"/*.ok 2>/dev/null | while IFS= read -r old_ok; do
+        [ -n "$old_ok" ] || continue
+        local stem=${old_ok%.ok}
+        if [ -n "$keep_hash" ] && [ "$(basename "$stem")" = "$keep_hash" ]; then
+          continue
+        fi
+        rm -f "$stem.ok" "$stem.log" "$stem.replay"
+        cur_kb=$(du -sk "$cdir" 2>/dev/null | awk '{print $1}')
+        case "$cur_kb" in
+          ''|*[!0-9]*) cur_kb=0 ;;
+        esac
+        [ "$cur_kb" -le "$max_kb" ] && break
+      done
+    fi
+  fi
+}
+# 게이트 캐시 적중/미스를 표준 출력에 한 줄로 남긴다. CI 로그에서 이 줄을 세면 적중률이 나온다
+# (`scripts/ci_timing.py` 가 읽는다). 해시 앞 12자는 어느 매니페스트였는지 가리는 데 쓴다.
+gate_cache_note() {
+  local state=$1 hash=${2:-}
+  if [ -n "$hash" ]; then
+    echo "GATE_CACHE $state ${hash:0:12} ($dir)"
+  else
+    echo "GATE_CACHE $state ($dir)"
+  fi
+}
+
+if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
+  pre_hash=$(compute_gate_manifest "$dir")
+  if [ -n "$pre_hash" ] && [ -f "$cache_dir/$pre_hash.ok" ] && [ -f "$cache_dir/$pre_hash.log" ]; then
+    cp "$cache_dir/$pre_hash.log" "$log"
+    if [ -f "$cache_dir/$pre_hash.replay" ]; then
+      cp "$cache_dir/$pre_hash.replay" "$log.replay"
+    fi
+    gate_cache_note hit "$pre_hash"
+    exit 0
+  fi
+  gate_cache_note miss "$pre_hash"
+else
+  # 캐시를 끈 실행(LAKE_GATE_CACHE=0)과 빌드 산출물이 없는 첫 빌드는 적중률 분모에서 뺀다.
+  gate_cache_note off
+fi
 
 (cd "$dir" && lake build 2>&1) > "$log"
 rc=$?
@@ -118,14 +235,75 @@ if [ -n "$replay" ]; then
     [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker 모듈 ${#replay_all[@]}개 종료 코드 $rc"; }
   fi
   if [ "${LAKE_GATE_FRESH:-0}" = 1 ]; then
-    (cd "$dir" && lake env leanchecker --fresh "$replay" 2>&1) > "$log.replay.fresh"
+    replay_args=(--fresh "$replay")
+    (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay.fresh"
     rc=$?
     [ "$rc" -eq 0 ] || { tail -5 "$log.replay.fresh"; say "leanchecker --fresh $replay 종료 코드 $rc"; }
+  fi
+  # 루트 모듈과, 루트 이름 디렉터리 아래 모든 .lean 모듈(KLawC/Core/Arith.lean → KLawC.Core.Arith)
+  mapfile -t replay_mods < <(cd "$dir" && find "${replay//.//}" -name '*.lean' 2>/dev/null | sed 's/\.lean$//; s#/#.#g' | LC_ALL=C sort)
+  replay_args=("$replay" "${replay_mods[@]}")
+  [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
+  if [ "$jobs" -gt 1 ] && [ "${#replay_args[@]}" -gt "$jobs" ] && \
+     lc_env=$(cd "$dir" && lake env sh -c 'printf "LC_BIN:%s\nLC_PATH:%s\nLC_LD:%s\nLC_DYLD:%s\n" "$(command -v leanchecker)" "$LEAN_PATH" "$LD_LIBRARY_PATH" "$DYLD_LIBRARY_PATH"' 2>/dev/null); then
+    lc_bin=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_BIN://p' | head -n 1)
+    lc_path=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_PATH://p' | head -n 1)
+    lc_ld=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_LD://p' | head -n 1)
+    lc_dyld=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_DYLD://p' | head -n 1)
+    if [ -n "$lc_bin" ] && [ -x "$lc_bin" ] && [ -n "$lc_path" ]; then
+      total=${#replay_args[@]}
+      batch_sz=$(( (total + jobs - 1) / jobs ))
+      : > "$log.replay"
+      pids=()
+      b_logs=()
+      idx=0
+      b_idx=0
+      while [ "$idx" -lt "$total" ]; do
+        b_log="$log.replay.b$b_idx"
+        b_logs+=("$b_log")
+        (
+          cd "$dir" && LEAN_PATH="$lc_path" LD_LIBRARY_PATH="$lc_ld" DYLD_LIBRARY_PATH="$lc_dyld" "$lc_bin" "${replay_args[@]:$idx:$batch_sz}" 2>&1
+        ) > "$b_log" &
+        pids+=($!)
+        idx=$((idx + batch_sz))
+        b_idx=$((b_idx + 1))
+      done
+      rc=0
+      for i in "${!pids[@]}"; do
+        if ! wait "${pids[$i]}"; then
+          rc=1
+        fi
+        cat "${b_logs[$i]}" >> "$log.replay"
+        rm -f "${b_logs[$i]}"
+      done
+      [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개, ${b_idx}배치)"; }
+    else
+      (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
+      rc=$?
+      [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
+    fi
+  else
+    (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
+    rc=$?
+    [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
   fi
 fi
 
 if [ "$bad" -ne 0 ]; then
   grep -E "^error|: error:|warning" -A4 "$log" | head -40
   exit 1
+fi
+
+if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
+  post_hash=$(compute_gate_manifest "$dir")
+  if [ -n "$post_hash" ]; then
+    mkdir -p "$cache_dir"
+    cp "$log" "$cache_dir/$post_hash.log"
+    if [ -f "$log.replay" ]; then
+      cp "$log.replay" "$cache_dir/$post_hash.replay"
+    fi
+    printf 'ok\n' > "$cache_dir/$post_hash.ok"
+    prune_gate_cache "$cache_dir" "$post_hash"
+  fi
 fi
 exit 0

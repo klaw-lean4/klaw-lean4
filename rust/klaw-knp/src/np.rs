@@ -19,8 +19,23 @@ mod klaw_py {
     //! 파이썬 str.isspace / 정규식 \d (유니코드 Nd)
     pub fn is_space(c: char) -> bool {
         // str.isspace: 양방향 범주 WS·B·S 이거나 범주 Zs. U+001C..U+001F 가 들어간다
-        matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c' | '\x1d' | '\x1e' | '\x1f' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}'
-            | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
+        matches!(
+            c,
+            '\t' | '\n'
+                | '\x0b'
+                | '\x0c'
+                | '\r'
+                | '\x1c'
+                | '\x1d'
+                | '\x1e'
+                | '\x1f'
+                | ' '
+                | '\u{85}'
+                | '\u{a0}'
+                | '\u{1680}'
+                | '\u{2000}'
+                ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        )
     }
     pub fn is_decimal(c: char) -> bool {
         decimal_value(c).is_some()
@@ -28,17 +43,22 @@ mod klaw_py {
     /// unicodedata.decimal: Nd 블록은 0..9 가 연속한다
     pub fn decimal_value(c: char) -> Option<u32> {
         let u = c as u32;
-        super::ND_STARTS.iter().find(|&&s| u >= s && u < s + 10).map(|&s| u - s)
+        super::ND_STARTS
+            .iter()
+            .find(|&&s| u >= s && u < s + 10)
+            .map(|&s| u - s)
     }
 }
 
 // 유니코드 15 의 Nd 블록 시작점 (python3: sorted(c for c in range(0x110000) if chr(c).isdecimal() and unicodedata.decimal(chr(c))==0))
 pub(crate) const ND_STARTS: &[u32] = &[
-    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040,
-    0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-    0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0,
-    0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
-    0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+    0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+    0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+    0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650,
+    0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0,
+    0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950,
+    0x1fbf0,
 ];
 
 /// 명사구 IR. 딕셔너리는 넣은 차례를 지키되 같음은 차례와 무관하게 본다(파이썬 dict).
@@ -101,7 +121,9 @@ impl Ir {
         match self {
             Ir::S(s) => serde_json::Value::String(s.clone()),
             Ir::L(v) => serde_json::Value::Array(v.iter().map(|x| x.to_json()).collect()),
-            Ir::D(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
+            Ir::D(m) => {
+                serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect())
+            }
         }
     }
     pub fn from_json(v: &serde_json::Value) -> Option<Ir> {
@@ -223,10 +245,45 @@ fn has_valid_gak_right_boundary(cs: &[char], e: usize) -> bool {
         return true;
     }
     const JOSAS: &[&str] = &[
-        "에서부터", "으로부터", "에서는", "에서도", "에서만", "에게는", "에게는", "으로만",
-        "에서의", "으로의", "로부터", "에서", "에게", "에도", "에는", "에만", "으로", "로서",
-        "로써", "부터", "까지", "마다", "별로", "이나", "의", "에", "로", "와", "과", "은",
-        "는", "이", "가", "을", "를", "도", "만", "별", "나",
+        "에서부터",
+        "으로부터",
+        "에서는",
+        "에서도",
+        "에서만",
+        "에게는",
+        "에게는",
+        "으로만",
+        "에서의",
+        "으로의",
+        "로부터",
+        "에서",
+        "에게",
+        "에도",
+        "에는",
+        "에만",
+        "으로",
+        "로서",
+        "로써",
+        "부터",
+        "까지",
+        "마다",
+        "별로",
+        "이나",
+        "의",
+        "에",
+        "로",
+        "와",
+        "과",
+        "은",
+        "는",
+        "이",
+        "가",
+        "을",
+        "를",
+        "도",
+        "만",
+        "별",
+        "나",
     ];
     let tail: String = cs[e..n.min(e + 6)].iter().collect();
     for josa in JOSAS {
@@ -267,7 +324,8 @@ fn ref_match_at(cs: &[char], i: usize) -> Option<usize> {
         // 각\s*(?:호|목)
         if j < n && cs[j] == '각' {
             let k = skip_ws(j + 1);
-            if k < n && (cs[k] == '호' || cs[k] == '목') && has_valid_gak_right_boundary(cs, k + 1) {
+            if k < n && (cs[k] == '호' || cs[k] == '목') && has_valid_gak_right_boundary(cs, k + 1)
+            {
                 return Some(k + 1);
             }
         }
@@ -335,8 +393,23 @@ pub fn template_of(text: &str) -> (String, Vec<String>, String) {
 /// 만들어 내는 토큰이다. 이 태그들을 빼면 본문에 이메일·URL·해시태그·멘션·이모지가 있을 때 그 토큰이
 /// 어느 갈래에도 닿지 못해 본문 전체가 형태소 실패가 된다(#815).
 const NOUN: &[&str] = &[
-    "NNG", "NNP", "NNB", "NR", "NP", "SN", "SL", "SH", "XPN", "XSN", "XR", "W_SERIAL", "W_URL", "W_EMAIL",
-    "W_HASHTAG", "W_MENTION", "W_EMOJI",
+    "NNG",
+    "NNP",
+    "NNB",
+    "NR",
+    "NP",
+    "SN",
+    "SL",
+    "SH",
+    "XPN",
+    "XSN",
+    "XR",
+    "W_SERIAL",
+    "W_URL",
+    "W_EMAIL",
+    "W_HASHTAG",
+    "W_MENTION",
+    "W_EMOJI",
 ];
 const CASE: &[&str] = &["JKS", "JKC", "JKO", "JKB", "JKV", "JKQ", "JX"];
 const VERB: &[&str] = &["VV", "VA", "VX", "VCP", "VCN", "XSV", "XSA", "EP"];
@@ -387,7 +460,12 @@ impl K {
 }
 
 /// `_units_from_body(body, refs, pfx)`. 읽을 수 없는 형태소가 있으면 None.
-pub fn units_from_body(kiwi: &Kiwi, body: &str, refs: &[String], pfx: &str) -> Result<Option<Vec<(K, String)>>, String> {
+pub fn units_from_body(
+    kiwi: &Kiwi,
+    body: &str,
+    refs: &[String],
+    pfx: &str,
+) -> Result<Option<Vec<(K, String)>>, String> {
     let blen = body.chars().count();
     let toks: Vec<(String, String, usize, usize)> = kiwi
         .tokenize(&format!("{body}{CONTEXT}"))?
@@ -456,19 +534,28 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
         }
         if let Some(p) = prev_start {
             if *start < p {
-                return Err(format!("kiwi 토큰의 시작 위치가 뒤로 갑니다(앞 {p}, 이번 {start})"));
+                return Err(format!(
+                    "kiwi 토큰의 시작 위치가 뒤로 갑니다(앞 {p}, 이번 {start})"
+                ));
             }
         }
         prev_start = Some(*start);
         if form.is_empty() {
             return Err(format!("kiwi 토큰의 표기가 비어 있습니다(시작 {start})"));
         }
-        for c in covered.iter_mut().take(start.saturating_add(*len).min(blen)).skip(*start) {
+        for c in covered
+            .iter_mut()
+            .take(start.saturating_add(*len).min(blen))
+            .skip(*start)
+        {
             *c = true;
         }
     }
     if let Some(i) = (0..blen).find(|&i| !covered[i] && is_word_char(cs[i])) {
-        return Err(format!("kiwi 토큰이 본문 {i}번째 글자({:?})를 덮지 않습니다", cs[i]));
+        return Err(format!(
+            "kiwi 토큰이 본문 {i}번째 글자({:?})를 덮지 않습니다",
+            cs[i]
+        ));
     }
     Ok(())
 }
@@ -515,7 +602,12 @@ pub fn units_from_tokens(
         if tag == "SL" && !refs.is_empty() && form.chars().count() > plen && form.starts_with(pfx) {
             let tail = &form[pfx.len()..];
             if tail.chars().all(|c| ('a'..='j').contains(&c)) {
-                let ridx: usize = tail.chars().map(|c| ((c as u8 - b'a') + b'0') as char).collect::<String>().parse().unwrap_or(usize::MAX);
+                let ridx: usize = tail
+                    .chars()
+                    .map(|c| ((c as u8 - b'a') + b'0') as char)
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(usize::MAX);
                 if ridx < refs.len() {
                     toks.push((refs[ridx].clone(), "NNP".into()));
                     k += 1;
@@ -529,9 +621,14 @@ pub fn units_from_tokens(
             && tag == "MM"
             && k + 2 < n_raw
             && raw[k + 1].0 == "밖"
-            && ((raw[k + 2].1 == "JKG" && raw[k + 2].0 == "의") || (raw[k + 2].1 == "JKB" && raw[k + 2].0 == "에"))
+            && ((raw[k + 2].1 == "JKG" && raw[k + 2].0 == "의")
+                || (raw[k + 2].1 == "JKB" && raw[k + 2].0 == "에"))
         {
-            toks.push(if raw[k + 2].1 == "JKG" { ("그 밖의".into(), "CJ".into()) } else { ("그 밖에".into(), "MAG".into()) });
+            toks.push(if raw[k + 2].1 == "JKG" {
+                ("그 밖의".into(), "CJ".into())
+            } else {
+                ("그 밖에".into(), "MAG".into())
+            });
             k += 3;
             continue;
         }
@@ -558,11 +655,19 @@ pub fn units_from_tokens(
                 push_composed(&mut u, form);
                 out.push((K::N, u));
             }
-        } else if (form == "·" || form == "ㆍ") && prev == Some(K::N) && i + 1 < n_toks && NOUN.contains(&toks[i + 1].1.as_str()) {
+        } else if (form == "·" || form == "ㆍ")
+            && prev == Some(K::N)
+            && i + 1 < n_toks
+            && NOUN.contains(&toks[i + 1].1.as_str())
+        {
             push_composed(&mut out.last_mut().unwrap().1, form);
         } else if tag == "JKG" {
             out.push((K::Gen, form.clone()));
-        } else if tag == "JC" || tag == "CJ" || (tag == "MAG" && CONJ_WORDS.contains(&form.as_str())) || (tag == "SP" && form == ",") {
+        } else if tag == "JC"
+            || tag == "CJ"
+            || (tag == "MAG" && CONJ_WORDS.contains(&form.as_str()))
+            || (tag == "SP" && form == ",")
+        {
             out.push((K::Cj, form.clone()));
         } else if ["XSV", "XSA", "VCP"].contains(&tag) && prev == Some(K::N) {
             let l = out.last_mut().unwrap();
@@ -596,7 +701,10 @@ pub fn units_from_tokens(
             out.push((K::Adv, form.clone()));
         } else if tag == "MM" {
             out.push((K::Det, form.clone()));
-        } else if tag.get(..2).is_some_and(|p| ["SS", "SP", "SO", "SE", "SF", "SW"].contains(&p)) {
+        } else if tag
+            .get(..2)
+            .is_some_and(|p| ["SS", "SP", "SO", "SE", "SF", "SW"].contains(&p))
+        {
             // 태그 앞 두 글자를 바이트로 잘라 내면 다중 바이트 문자로 시작하는 태그에서 문자 경계가
             // 아니어서 패닉한다(#815).
             split = true;
@@ -615,7 +723,9 @@ pub fn units_from_tokens(
 /// 자리표시자 표지. 본문에 없는 제어 문자를 고른다. 본문에 원래 있던 `\x01<숫자>\x01` 같은 표기를
 /// `finish` 가 인용으로 바꿔 넣지 않게, 템플릿이 만든 자리표시자만 골라 되돌리기 위해서다.
 pub fn marker_for(body: &str) -> Option<char> {
-    ['\x01', '\x02', '\x03', '\x04', '\x05', '\x06', '\x07'].into_iter().find(|c| !body.contains(*c))
+    ['\x01', '\x02', '\x03', '\x04', '\x05', '\x06', '\x07']
+        .into_iter()
+        .find(|c| !body.contains(*c))
 }
 
 /// 자리표시자 한 개의 표기: `<marker><번호><marker>`
@@ -813,7 +923,12 @@ fn parse(us: &[(K, String)], ar: &mut Arena) -> (Vec<usize>, bool) {
             ch[i].push(cell);
         }
     }
-    (cell_get(&ch[0][n - 1], Sym::Np).cloned().unwrap_or_default(), truncated)
+    (
+        cell_get(&ch[0][n - 1], Sym::Np)
+            .cloned()
+            .unwrap_or_default(),
+        truncated,
+    )
 }
 
 fn leaf_str(ar: &Arena, t: usize) -> String {
@@ -858,10 +973,19 @@ fn to_ir(ar: &Arena, t: usize) -> Ir {
                 Node::Bin(Tag::C, np, cj) => (to_ir(ar, *np), leaf_str(ar, *cj)),
                 _ => panic!("C"),
             };
-            Ir::D(vec![("conj".into(), Ir::S(op)), ("items".into(), Ir::L(vec![left, to_ir(ar, *r)]))])
+            Ir::D(vec![
+                ("conj".into(), Ir::S(op)),
+                ("items".into(), Ir::L(vec![left, to_ir(ar, *r)])),
+            ])
         }
-        Node::Un(Tag::Rc0, x) => Ir::D(vec![("verb".into(), to_ir(ar, *x)), ("args".into(), Ir::L(vec![]))]),
-        Node::Bin(Tag::Rc, a, v) => Ir::D(vec![("verb".into(), to_ir(ar, *v)), ("args".into(), to_ir(ar, *a))]),
+        Node::Un(Tag::Rc0, x) => Ir::D(vec![
+            ("verb".into(), to_ir(ar, *x)),
+            ("args".into(), Ir::L(vec![])),
+        ]),
+        Node::Bin(Tag::Rc, a, v) => Ir::D(vec![
+            ("verb".into(), to_ir(ar, *v)),
+            ("args".into(), to_ir(ar, *a)),
+        ]),
         Node::Bin(Tag::Args, a, b) => {
             let mut l = match to_ir(ar, *a) {
                 Ir::L(l) => l,
@@ -871,8 +995,14 @@ fn to_ir(ar: &Arena, t: usize) -> Ir {
             Ir::L(l)
         }
         Node::Un(Tag::A1, x) => Ir::L(vec![to_ir(ar, *x)]),
-        Node::Bin(Tag::Arg, np, c) => Ir::D(vec![("np".into(), to_ir(ar, *np)), ("case".into(), Ir::S(leaf_str(ar, *c)))]),
-        Node::Bin(Tag::Advcl, a, cv) => Ir::D(vec![("adv".into(), to_ir(ar, *cv)), ("args".into(), to_ir(ar, *a))]),
+        Node::Bin(Tag::Arg, np, c) => Ir::D(vec![
+            ("np".into(), to_ir(ar, *np)),
+            ("case".into(), Ir::S(leaf_str(ar, *c))),
+        ]),
+        Node::Bin(Tag::Advcl, a, cv) => Ir::D(vec![
+            ("adv".into(), to_ir(ar, *cv)),
+            ("args".into(), to_ir(ar, *a)),
+        ]),
         Node::Un(Tag::Adv, x) => Ir::D(vec![("adv".into(), to_ir(ar, *x))]),
         Node::Bin(Tag::G | Tag::C, x, _) => to_ir(ar, *x),
         n => panic!("모르는 나무 {n:?}"),
@@ -946,11 +1076,15 @@ pub fn flat(ir: &Ir) -> Ir {
                 ops.push(o);
             }
             let real: Vec<&String> = ops.iter().filter(|o| o.as_str() != ",").collect();
-            let op = real.last().map(|s| s.to_string()).unwrap_or_else(|| ",".into());
+            let op = real
+                .last()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| ",".into());
             // 접속 dict 에 붙은 수식 칸(gen·det·rel)은 버리지 않고 그대로 옮긴다. 버리면
             // `위원장의 (승인 및 지명)` 이 `승인 및 지명` 이 되어, 수식어 없는 다른 명사구로 변질되고
             // 그 읽기와 구분되지 않는다.
-            let mut out: Vec<(String, Ir)> = vec![("conj".into(), Ir::S(op)), ("items".into(), Ir::L(items))];
+            let mut out: Vec<(String, Ir)> =
+                vec![("conj".into(), Ir::S(op)), ("items".into(), Ir::L(items))];
             out.extend(extras);
             Ir::D(out)
         }
@@ -994,7 +1128,10 @@ impl Res {
         if let Some(w) = self.why {
             m.insert("why".into(), w.into());
         }
-        m.insert("readings".into(), serde_json::Value::Array(self.readings.iter().map(|x| x.to_json()).collect()));
+        m.insert(
+            "readings".into(),
+            serde_json::Value::Array(self.readings.iter().map(|x| x.to_json()).collect()),
+        );
         m.insert("heads".into(), serde_json::json!(self.heads));
         m.insert("truncated".into(), self.truncated.into());
         serde_json::Value::Object(m)
@@ -1040,7 +1177,11 @@ impl Res {
                     return None;
                 }
             }
-        } else if why.is_none() || !readings.is_empty() || !heads_out.is_empty() || (truncated && why != Some("grammar")) {
+        } else if why.is_none()
+            || !readings.is_empty()
+            || !heads_out.is_empty()
+            || (truncated && why != Some("grammar"))
+        {
             return None;
         }
         // `gram_only` 는 상한(`MAX_READINGS`)까지만 읽기를 남기고, 같은 읽기를 두 번 넣지 않는다.
@@ -1053,7 +1194,13 @@ impl Res {
                 return None;
             }
         }
-        Some(Res { ok, why, readings, heads: heads_out, truncated })
+        Some(Res {
+            ok,
+            why,
+            readings,
+            heads: heads_out,
+            truncated,
+        })
     }
 }
 
@@ -1061,13 +1208,25 @@ impl Res {
 pub fn gram_only(us: &[(K, String)]) -> Res {
     // 단위 수 상한을 넘으면 CYK 를 돌리지 않는다. 읽기를 다 버린 것이므로 truncated 로 알린다.
     if us.len() > MAX_UNITS {
-        return Res { ok: false, why: Some("grammar"), readings: vec![], heads: vec![], truncated: true };
+        return Res {
+            ok: false,
+            why: Some("grammar"),
+            readings: vec![],
+            heads: vec![],
+            truncated: true,
+        };
     }
     let mut ar = Arena::default();
     let (trees, trunc) = parse(us, &mut ar);
     if trees.is_empty() {
         // 중간 칸에서 상한에 걸려 나무를 버렸다면 나무가 없는 결과도 절단된 결과다(#815).
-        return Res { ok: false, why: Some("grammar"), readings: vec![], heads: vec![], truncated: trunc };
+        return Res {
+            ok: false,
+            why: Some("grammar"),
+            readings: vec![],
+            heads: vec![],
+            truncated: trunc,
+        };
     }
     let mut irs: Vec<Ir> = vec![];
     for t in trees {
@@ -1077,7 +1236,13 @@ pub fn gram_only(us: &[(K, String)]) -> Res {
         }
     }
     let hs = irs.iter().map(heads).collect();
-    Res { ok: true, why: None, readings: irs, heads: hs, truncated: trunc }
+    Res {
+        ok: true,
+        why: None,
+        readings: irs,
+        heads: hs,
+        truncated: trunc,
+    }
 }
 
 // ── 캐시 대조 ──────────────────────────────────────────────────
@@ -1124,7 +1289,11 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
         .filter(|(k, _)| !matches!(k, K::Gen | K::Cj))
         .map(|(_, s)| s.as_str())
         .collect();
-    let cj: Vec<&str> = units.iter().filter(|(k, _)| matches!(k, K::Cj)).map(|(_, s)| s.as_str()).collect();
+    let cj: Vec<&str> = units
+        .iter()
+        .filter(|(k, _)| matches!(k, K::Cj))
+        .map(|(_, s)| s.as_str())
+        .collect();
     let non_comma_cj: Vec<&str> = cj.iter().copied().filter(|s| *s != ",").collect();
     for r in readings {
         let mut ss: Vec<&str> = Vec::new();
@@ -1192,8 +1361,14 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
     // 인용이 없으면 제어 문자는 본문에 원래 있던 글자일 수 없다. 그런 글자가 든 단위는 이 층이 만들
     // 수 없으므로 거부한다(본문에 같은 글자가 있으면 본문 표기의 일부라 받아들인다).
     if n_refs == 0 {
-        let in_body: Vec<char> = body.chars().filter(|c| ('\u{1}'..='\u{7}').contains(c)).collect();
-        if units.iter().any(|(_, s)| s.chars().any(|c| ('\u{1}'..='\u{7}').contains(&c) && !in_body.contains(&c))) {
+        let in_body: Vec<char> = body
+            .chars()
+            .filter(|c| ('\u{1}'..='\u{7}').contains(c))
+            .collect();
+        if units.iter().any(|(_, s)| {
+            s.chars()
+                .any(|c| ('\u{1}'..='\u{7}').contains(&c) && !in_body.contains(&c))
+        }) {
             return false;
         }
     }
@@ -1214,7 +1389,10 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
                 // `Qrefa`→0, `Qrefb`→1, `Qrefab`→10 처럼 tag_of 가 숫자를 a..j 로 적는다
                 let mut idx = 0usize;
                 for c in &cs[i + pfx_cs.len()..j] {
-                    let Some(next) = idx.checked_mul(10).and_then(|x| x.checked_add((*c as u8 - b'a') as usize)) else {
+                    let Some(next) = idx
+                        .checked_mul(10)
+                        .and_then(|x| x.checked_add((*c as u8 - b'a') as usize))
+                    else {
                         return false;
                     };
                     idx = next;
@@ -1240,7 +1418,9 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
             Some(m) => strip_placeholder_text(m, s, n_refs),
             None => Some((s.clone(), Vec::new())),
         };
-        let Some((text, counts)) = stripped else { return false };
+        let Some((text, counts)) = stripped else {
+            return false;
+        };
         for (i, c) in counts.iter().enumerate() {
             got_ph[i] += c;
         }
@@ -1295,7 +1475,15 @@ pub fn analyze_body(kiwi: &Kiwi, body: &str, n_refs: usize, pfx: &str) -> Result
     let (_marker, phs) = placeholders(body, n_refs)?;
     let us = units_from_body(kiwi, body, &phs, pfx)?;
     let us = match us {
-        None => return Ok(Res { ok: false, why: Some("morph"), readings: vec![], heads: vec![], truncated: false }),
+        None => {
+            return Ok(Res {
+                ok: false,
+                why: Some("morph"),
+                readings: vec![],
+                heads: vec![],
+                truncated: false,
+            })
+        }
         Some(u) => u,
     };
     Ok(gram_only(&us))
@@ -1317,7 +1505,10 @@ fn sub_str(s: &str, refs: &[String], marker: char) -> String {
                 j += 1;
             }
             if j > i + 1 && j < cs.len() && cs[j] == marker {
-                let digits: String = cs[i + 1..j].iter().map(|&c| char::from_digit(decimal_value(c).unwrap(), 10).unwrap()).collect();
+                let digits: String = cs[i + 1..j]
+                    .iter()
+                    .map(|&c| char::from_digit(decimal_value(c).unwrap(), 10).unwrap())
+                    .collect();
                 if let Ok(k) = digits.parse::<usize>() {
                     if k < refs.len() {
                         out.push_str(&refs[k]);
@@ -1337,7 +1528,11 @@ fn sub_ir(x: &Ir, refs: &[String], marker: char) -> Ir {
     match x {
         Ir::S(s) => Ir::S(sub_str(s, refs, marker)),
         Ir::L(v) => Ir::L(v.iter().map(|y| sub_ir(y, refs, marker)).collect()),
-        Ir::D(m) => Ir::D(m.iter().map(|(k, v)| (k.clone(), sub_ir(v, refs, marker))).collect()),
+        Ir::D(m) => Ir::D(
+            m.iter()
+                .map(|(k, v)| (k.clone(), sub_ir(v, refs, marker)))
+                .collect(),
+        ),
     }
 }
 
@@ -1367,8 +1562,16 @@ pub fn finish(tres: &Res, refs: &[String], marker: char) -> Res {
     Res {
         ok: true,
         why: None,
-        readings: tres.readings.iter().map(|x| sub_ir(x, refs, marker)).collect(),
-        heads: tres.heads.iter().map(|h| h.iter().map(|s| sub_str(s, refs, marker)).collect()).collect(),
+        readings: tres
+            .readings
+            .iter()
+            .map(|x| sub_ir(x, refs, marker))
+            .collect(),
+        heads: tres
+            .heads
+            .iter()
+            .map(|h| h.iter().map(|s| sub_str(s, refs, marker)).collect())
+            .collect(),
         truncated: tres.truncated,
     }
 }
@@ -1396,19 +1599,38 @@ mod tests {
                     d(vec![("head", Ir::S("지명".into()))]),
                 ]),
             ),
-            ("gen", Ir::L(vec![d(vec![("head", Ir::S("위원장".into()))])])),
+            (
+                "gen",
+                Ir::L(vec![d(vec![("head", Ir::S("위원장".into()))])]),
+            ),
         ]);
         let f = flat(&conj);
-        assert!(f.has("gen"), "flat 이 접속 dict 의 gen 칸을 버렸습니다: {}", np_key(&f));
-        assert_eq!(np_key(&f), "{conj=및,gen=[{head=위원장}],items={head=승인},{head=지명}}");
+        assert!(
+            f.has("gen"),
+            "flat 이 접속 dict 의 gen 칸을 버렸습니다: {}",
+            np_key(&f)
+        );
+        assert_eq!(
+            np_key(&f),
+            "{conj=및,gen=[{head=위원장}],items={head=승인},{head=지명}}"
+        );
         assert_eq!(heads(&f), vec!["승인".to_string(), "지명".to_string()]);
 
         let det = d(vec![
             ("conj", Ir::S("및".into())),
-            ("items", Ir::L(vec![d(vec![("head", Ir::S("승인".into()))]), d(vec![("head", Ir::S("지명".into()))])])),
+            (
+                "items",
+                Ir::L(vec![
+                    d(vec![("head", Ir::S("승인".into()))]),
+                    d(vec![("head", Ir::S("지명".into()))]),
+                ]),
+            ),
             ("det", Ir::L(vec![Ir::S("그".into())])),
         ]);
-        assert_eq!(np_key(&flat(&det)), "{conj=및,det=[그],items={head=승인},{head=지명}}");
+        assert_eq!(
+            np_key(&flat(&det)),
+            "{conj=및,det=[그],items={head=승인},{head=지명}}"
+        );
     }
 
     #[test]
@@ -1441,7 +1663,10 @@ mod tests {
         ];
         let res2 = gram_only(&us2);
         let keys2: Vec<String> = res2.readings.iter().map(np_key).collect();
-        assert!(res2.readings.iter().any(|r| r.has("det")), "수식이 붙은 접속 읽기가 사라졌습니다: {keys2:?}");
+        assert!(
+            res2.readings.iter().any(|r| r.has("det")),
+            "수식이 붙은 접속 읽기가 사라졌습니다: {keys2:?}"
+        );
     }
 
     #[test]
@@ -1460,23 +1685,47 @@ mod tests {
     fn units_clip_tokens_crossing_body_boundary() {
         // 본문 "승인" 뒤에 붙인 문맥(`에 관한 규정`)까지 걸친 토큰은 본문 부분만 쓴다.
         let toks = vec![tok("승인에 관한", "NNG", 0, 6)];
-        assert_eq!(units_from_tokens(&toks, 2, &[], "Qref"), Some(vec![(K::N, "승인".to_string())]));
+        assert_eq!(
+            units_from_tokens(&toks, 2, &[], "Qref"),
+            Some(vec![(K::N, "승인".to_string())])
+        );
 
         // 본문 밖에서 시작하는 토큰은 버린다.
         let toks2 = vec![tok("승인", "NNG", 0, 2), tok("관한", "ETM", 3, 2)];
-        assert_eq!(units_from_tokens(&toks2, 2, &[], "Qref"), Some(vec![(K::N, "승인".to_string())]));
+        assert_eq!(
+            units_from_tokens(&toks2, 2, &[], "Qref"),
+            Some(vec![(K::N, "승인".to_string())])
+        );
     }
 
     #[test]
     fn geu_bakk_folds_only_with_exact_josa() {
-        let toks = vec![tok("그", "MM", 0, 1), tok("밖", "NNG", 2, 1), tok("에", "JKB", 3, 1)];
-        assert_eq!(units_from_tokens(&toks, 4, &[], "Qref"), Some(vec![(K::Adv, "그 밖에".to_string())]));
+        let toks = vec![
+            tok("그", "MM", 0, 1),
+            tok("밖", "NNG", 2, 1),
+            tok("에", "JKB", 3, 1),
+        ];
+        assert_eq!(
+            units_from_tokens(&toks, 4, &[], "Qref"),
+            Some(vec![(K::Adv, "그 밖에".to_string())])
+        );
 
-        let toks2 = vec![tok("그", "MM", 0, 1), tok("밖", "NNG", 2, 1), tok("의", "JKG", 3, 1)];
-        assert_eq!(units_from_tokens(&toks2, 4, &[], "Qref"), Some(vec![(K::Cj, "그 밖의".to_string())]));
+        let toks2 = vec![
+            tok("그", "MM", 0, 1),
+            tok("밖", "NNG", 2, 1),
+            tok("의", "JKG", 3, 1),
+        ];
+        assert_eq!(
+            units_from_tokens(&toks2, 4, &[], "Qref"),
+            Some(vec![(K::Cj, "그 밖의".to_string())])
+        );
 
         // `그 밖으로부터` 는 `그 밖에` 로 접지 않는다.
-        let toks3 = vec![tok("그", "MM", 0, 1), tok("밖", "NNG", 2, 1), tok("으로부터", "JKB", 3, 4)];
+        let toks3 = vec![
+            tok("그", "MM", 0, 1),
+            tok("밖", "NNG", 2, 1),
+            tok("으로부터", "JKB", 3, 4),
+        ];
         let us = units_from_tokens(&toks3, 7, &[], "Qref").unwrap();
         assert!(
             us.iter().all(|(_, s)| s != "그 밖에"),
@@ -1489,14 +1738,23 @@ mod tests {
         let (body, refs, _pfx) = template_of("원문\u{1}0\u{1}표기 각 호");
         assert_eq!(refs, vec!["각 호".to_string()]);
         let marker = marker_for(&body).expect("자리표시자 표지");
-        assert_ne!(marker, '\u{1}', "본문에 있던 제어 문자를 자리표시자로 고르면 안 됩니다");
+        assert_ne!(
+            marker, '\u{1}',
+            "본문에 있던 제어 문자를 자리표시자로 고르면 안 됩니다"
+        );
 
         // 자리표시자 표지가 다르면 본문에 원래 있던 표기는 그대로 둔다.
-        assert_eq!(sub_str("원문\u{1}0\u{1}표기", &["각 호".to_string()], marker), "원문\u{1}0\u{1}표기");
+        assert_eq!(
+            sub_str("원문\u{1}0\u{1}표기", &["각 호".to_string()], marker),
+            "원문\u{1}0\u{1}표기"
+        );
         // 템플릿이 만든 자리표시자는 되돌린다.
         let ph = placeholder(marker, 0);
         let tmpl = format!("원문\u{1}0\u{1}표기 {ph}");
-        assert_eq!(sub_str(&tmpl, &["각 호".to_string()], marker), "원문\u{1}0\u{1}표기 각 호");
+        assert_eq!(
+            sub_str(&tmpl, &["각 호".to_string()], marker),
+            "원문\u{1}0\u{1}표기 각 호"
+        );
 
         let tres = Res {
             ok: true,
@@ -1506,7 +1764,10 @@ mod tests {
             truncated: false,
         };
         let out = finish(&tres, &["각 호".to_string()], marker);
-        assert_eq!(out.readings[0], Ir::S("원문\u{1}0\u{1}표기 각 호".to_string()));
+        assert_eq!(
+            out.readings[0],
+            Ir::S("원문\u{1}0\u{1}표기 각 호".to_string())
+        );
     }
 
     #[test]
@@ -1517,10 +1778,19 @@ mod tests {
             (K::N, "승인".to_string()),
         ];
         assert!(units_match_body(&units, "국세청장의 승인", 0, "Qref"));
-        assert!(!units_match_body(&vec![(K::N, "위원장".to_string())], "국세청장의 승인", 0, "Qref"));
+        assert!(!units_match_body(
+            &vec![(K::N, "위원장".to_string())],
+            "국세청장의 승인",
+            0,
+            "Qref"
+        ));
         // 순서가 뒤바뀐 값도 받아들이지 않는다.
         assert!(!units_match_body(
-            &vec![(K::N, "승인".to_string()), (K::Gen, "의".to_string()), (K::N, "국세청장".to_string())],
+            &vec![
+                (K::N, "승인".to_string()),
+                (K::Gen, "의".to_string()),
+                (K::N, "국세청장".to_string())
+            ],
             "국세청장의 승인",
             0,
             "Qref"
@@ -1553,13 +1823,22 @@ mod tests {
         ];
         let good = vec![d(vec![
             ("head", Ir::S("승인".into())),
-            ("gen", Ir::L(vec![d(vec![("head", Ir::S("위원장".into()))])])),
+            (
+                "gen",
+                Ir::L(vec![d(vec![("head", Ir::S("위원장".into()))])]),
+            ),
         ])];
         assert!(readings_match_units(&units, &good));
         // 다른 단어(단위에 없는 표기)가 결과에 들어 있으면 무효
-        assert!(!readings_match_units(&units, &vec![d(vec![("head", Ir::S("지명".into()))])]));
+        assert!(!readings_match_units(
+            &units,
+            &vec![d(vec![("head", Ir::S("지명".into()))])]
+        ));
         // 단위 표기가 결과에서 빠져도 무효 (GEN 은 남지 않으므로 제외)
-        assert!(!readings_match_units(&units, &vec![d(vec![("head", Ir::S("위원장".into()))])]));
+        assert!(!readings_match_units(
+            &units,
+            &vec![d(vec![("head", Ir::S("위원장".into()))])]
+        ));
 
         // 접속 표지가 빠진 읽기는 무효다. 쉼표는 `flat` 이 버리므로 요구하지 않는다.
         let conj_units = vec![
@@ -1580,7 +1859,10 @@ mod tests {
                 ]),
             ),
         ])];
-        assert!(readings_match_units(&conj_units, &with_op), "쉼표 없는 정상 읽기를 거부합니다");
+        assert!(
+            readings_match_units(&conj_units, &with_op),
+            "쉼표 없는 정상 읽기를 거부합니다"
+        );
         let without_op = vec![d(vec![(
             "items",
             Ir::L(vec![
@@ -1589,15 +1871,28 @@ mod tests {
                 d(vec![("head", Ir::S("다".into()))]),
             ]),
         )])];
-        assert!(!readings_match_units(&conj_units, &without_op), "접속 표지가 빠진 읽기를 받아들입니다");
+        assert!(
+            !readings_match_units(&conj_units, &without_op),
+            "접속 표지가 빠진 읽기를 받아들입니다"
+        );
 
         // 쉼표뿐인 접속은 쉼표가 표지로 남으므로 요구한다.
-        let comma_units = vec![(K::N, "가".to_string()), (K::Cj, ",".to_string()), (K::N, "나".to_string())];
+        let comma_units = vec![
+            (K::N, "가".to_string()),
+            (K::Cj, ",".to_string()),
+            (K::N, "나".to_string()),
+        ];
         let comma_without_op = vec![d(vec![(
             "items",
-            Ir::L(vec![d(vec![("head", Ir::S("가".into()))]), d(vec![("head", Ir::S("나".into()))])]),
+            Ir::L(vec![
+                d(vec![("head", Ir::S("가".into()))]),
+                d(vec![("head", Ir::S("나".into()))]),
+            ]),
         )])];
-        assert!(!readings_match_units(&comma_units, &comma_without_op), "쉼표 표지가 빠진 읽기를 받아들입니다");
+        assert!(
+            !readings_match_units(&comma_units, &comma_without_op),
+            "쉼표 표지가 빠진 읽기를 받아들입니다"
+        );
 
         // 혼합 접속 `가 및 나 또는 다`: 한 표지가 빠지고 다른 표지만 두 번 든 읽기는 무효다.
         // 표지마다 단위 열에 든 개수(각 1개)까지만 허용한다.
@@ -1624,23 +1919,39 @@ mod tests {
                 ),
             ])]
         };
-        assert!(readings_match_units(&mixed_units, &nested("또는", "및")), "혼합 접속 정상 읽기를 거부합니다");
-        assert!(!readings_match_units(&mixed_units, &nested("및", "및")), "한 표지가 빠지고 다른 표지만 두 번 든 읽기를 받아들입니다");
-        assert!(!readings_match_units(&mixed_units, &nested("가", "및")), "명사 표기가 접속 표지로 앉은 읽기를 받아들입니다");
+        assert!(
+            readings_match_units(&mixed_units, &nested("또는", "및")),
+            "혼합 접속 정상 읽기를 거부합니다"
+        );
+        assert!(
+            !readings_match_units(&mixed_units, &nested("및", "및")),
+            "한 표지가 빠지고 다른 표지만 두 번 든 읽기를 받아들입니다"
+        );
+        assert!(
+            !readings_match_units(&mixed_units, &nested("가", "및")),
+            "명사 표기가 접속 표지로 앉은 읽기를 받아들입니다"
+        );
         // CJ 단위가 없는데 접속 마디가 있는 읽기도 무효다.
         let no_cj = vec![(K::N, "가".to_string()), (K::N, "나".to_string())];
         let conj_reading = vec![d(vec![
             ("conj", Ir::S("가".into())),
             ("items", Ir::L(vec![item("가"), item("나")])),
         ])];
-        assert!(!readings_match_units(&no_cj, &conj_reading), "CJ 단위 없는 접속 읽기를 받아들입니다");
+        assert!(
+            !readings_match_units(&no_cj, &conj_reading),
+            "CJ 단위 없는 접속 읽기를 받아들입니다"
+        );
     }
 
     #[test]
     fn gram_cache_accepts_its_own_results() {
         // 정상 결과를 캐시 대조가 거부하면 캐시가 늘 빗나간다(정확성은 지키지만 느려진다).
         let cases: Vec<Vec<(K, String)>> = vec![
-            vec![(K::N, "국세청장".into()), (K::Gen, "의".into()), (K::N, "승인".into())],
+            vec![
+                (K::N, "국세청장".into()),
+                (K::Gen, "의".into()),
+                (K::N, "승인".into()),
+            ],
             vec![
                 (K::N, "위원장".into()),
                 (K::Gen, "의".into()),
@@ -1655,8 +1966,17 @@ mod tests {
                 (K::Cj, "및".into()),
                 (K::N, "다".into()),
             ],
-            vec![(K::Det, "그".into()), (K::N, "승인".into()), (K::Cj, "및".into()), (K::N, "지명".into())],
-            vec![(K::N, "가".into()), (K::Cj, ",".into()), (K::N, "나".into())],
+            vec![
+                (K::Det, "그".into()),
+                (K::N, "승인".into()),
+                (K::Cj, "및".into()),
+                (K::N, "지명".into()),
+            ],
+            vec![
+                (K::N, "가".into()),
+                (K::Cj, ",".into()),
+                (K::N, "나".into()),
+            ],
             vec![
                 (K::N, "건축허가".into()),
                 (K::Case, "를".into()),
@@ -1684,7 +2004,10 @@ mod tests {
         }
         let heads = vec![vec!["승인"]; readings.len()];
         let v = serde_json::json!({"ok": true, "readings": readings, "heads": heads, "truncated": false});
-        assert!(Res::from_json(&v).is_none(), "상한을 넘는 readings 캐시는 거부되어야 함");
+        assert!(
+            Res::from_json(&v).is_none(),
+            "상한을 넘는 readings 캐시는 거부되어야 함"
+        );
 
         let dup = serde_json::json!({
             "ok": true,
@@ -1692,7 +2015,10 @@ mod tests {
             "heads": [["승인"], ["승인"]],
             "truncated": false
         });
-        assert!(Res::from_json(&dup).is_none(), "중복 readings 캐시는 거부되어야 함");
+        assert!(
+            Res::from_json(&dup).is_none(),
+            "중복 readings 캐시는 거부되어야 함"
+        );
     }
 }
 
@@ -1707,7 +2033,11 @@ mod fix815_tests {
     #[test]
     fn ending_tag_keeps_its_form() {
         // 어미(ETM)가 단위 종류만 바꾸고 표기를 버리면 단위 표기에서 어미가 사라진다(#815).
-        let toks = vec![tok("승인", "NNG", 0, 2), tok("되", "XSV", 2, 1), tok("는", "ETM", 3, 1)];
+        let toks = vec![
+            tok("승인", "NNG", 0, 2),
+            tok("되", "XSV", 2, 1),
+            tok("는", "ETM", 3, 1),
+        ];
         let us = units_from_tokens(&toks, 4, &[], "Qref").unwrap();
         assert_eq!(us, vec![(K::Vetm, "승인되는".to_string())]);
     }
@@ -1715,16 +2045,29 @@ mod fix815_tests {
     #[test]
     fn symbol_token_splits_nouns() {
         // 기호를 버리기만 하면 `승인/지명` 이 한 명사 단위로 합쳐진다(#815).
-        let toks = vec![tok("승인", "NNG", 0, 2), tok("/", "SS", 2, 1), tok("지명", "NNG", 3, 2)];
+        let toks = vec![
+            tok("승인", "NNG", 0, 2),
+            tok("/", "SS", 2, 1),
+            tok("지명", "NNG", 3, 2),
+        ];
         let us = units_from_tokens(&toks, 5, &[], "Qref").unwrap();
-        assert_eq!(us, vec![(K::N, "승인".to_string()), (K::N, "지명".to_string())]);
+        assert_eq!(
+            us,
+            vec![(K::N, "승인".to_string()), (K::N, "지명".to_string())]
+        );
         assert!(units_match_body(&us, "승인/지명", 0, "Qref"));
     }
 
     #[test]
     fn web_and_emoji_tokens_are_nouns() {
         // 매칭 옵션이 켠 토큰 태그를 빠뜨리면 본문 전체가 형태소 실패가 된다(#815).
-        for (tag, form) in [("W_EMAIL", "a@b.kr"), ("W_URL", "https://x.kr"), ("W_HASHTAG", "#태그"), ("W_MENTION", "@사람"), ("W_EMOJI", "🙂")] {
+        for (tag, form) in [
+            ("W_EMAIL", "a@b.kr"),
+            ("W_URL", "https://x.kr"),
+            ("W_HASHTAG", "#태그"),
+            ("W_MENTION", "@사람"),
+            ("W_EMOJI", "🙂"),
+        ] {
             let toks = vec![tok(form, tag, 0, form.chars().count())];
             assert_eq!(
                 units_from_tokens(&toks, form.chars().count(), &[], "Qref"),
@@ -1745,28 +2088,45 @@ mod fix815_tests {
     fn token_layout_gaps_are_reported() {
         let body = "승인 지명";
         let toks = vec![tok("승인", "NNG", 0, 2), tok("지명", "NNG", 3, 2)];
-        assert!(check_token_layout(&toks, body).is_ok(), "공백만 비어 있는 것은 정상이다");
+        assert!(
+            check_token_layout(&toks, body).is_ok(),
+            "공백만 비어 있는 것은 정상이다"
+        );
         // 공백이 아닌 글자를 덮지 않는 토큰(빠진 토큰)은 오류다.
         let skipped = vec![tok("승인", "NNG", 0, 2), tok("명", "NNG", 3, 1)];
-        assert!(check_token_layout(&skipped, "승인지명").is_err(), "덮지 않은 글자를 놓쳤습니다");
+        assert!(
+            check_token_layout(&skipped, "승인지명").is_err(),
+            "덮지 않은 글자를 놓쳤습니다"
+        );
         // 끝 글자가 빠져도 오류다.
         let toks2 = vec![tok("승인", "NNG", 0, 2)];
-        assert!(check_token_layout(&toks2, body).is_err(), "끝 글자가 빠진 것을 놓쳤습니다");
+        assert!(
+            check_token_layout(&toks2, body).is_err(),
+            "끝 글자가 빠진 것을 놓쳤습니다"
+        );
         // 받침을 가른 토큰처럼 같은 자리를 다시 쓰는 것은 허용한다.
         let toks3 = vec![tok("값", "NNG", 0, 1), tok("ㅅ", "NNG", 0, 1)];
         assert!(check_token_layout(&toks3, "값").is_ok());
         // 시작 위치가 뒤로 가면 오류다.
         let toks4 = vec![tok("명", "NNG", 1, 1), tok("지", "NNG", 0, 1)];
-        assert!(check_token_layout(&toks4, "지명").is_err(), "순서가 뒤바뀐 토큰을 놓쳤습니다");
+        assert!(
+            check_token_layout(&toks4, "지명").is_err(),
+            "순서가 뒤바뀐 토큰을 놓쳤습니다"
+        );
     }
 
     #[test]
     fn unit_cap_stops_before_cyk() {
         // 단위 수 상한을 넘으면 CYK 를 돌리지 않고 바로 끝난다(세제곱 시간·재귀 깊이 방지, #815).
-        let us: Vec<(K, String)> = (0..(MAX_UNITS + 1)).map(|i| (K::N, format!("명{i}"))).collect();
+        let us: Vec<(K, String)> = (0..(MAX_UNITS + 1))
+            .map(|i| (K::N, format!("명{i}")))
+            .collect();
         let res = gram_only(&us);
         assert!(!res.ok);
-        assert!(res.truncated, "상한을 넘어 읽기를 버린 것을 truncated 로 알려야 합니다");
+        assert!(
+            res.truncated,
+            "상한을 넘어 읽기를 버린 것을 truncated 로 알려야 합니다"
+        );
     }
 
     #[test]
@@ -1782,7 +2142,10 @@ mod fix815_tests {
         cell_entry(&mut cell, Sym::U(K::N)).push(leaf);
         let mut truncated = false;
         close(&mut cell, &mut ar, &mut truncated);
-        assert!(truncated, "상한에 찬 칸에서 단항 읽기를 버렸는데 truncated 가 꺼졌습니다");
+        assert!(
+            truncated,
+            "상한에 찬 칸에서 단항 읽기를 버렸는데 truncated 가 꺼졌습니다"
+        );
     }
 
     #[test]
@@ -1797,7 +2160,10 @@ mod fix815_tests {
         us.push((K::Case, "를".to_string()));
         let res = gram_only(&us);
         assert!(!res.ok);
-        assert!(res.truncated, "중간 칸에서 읽기를 버렸는데 결과가 truncated: false 입니다");
+        assert!(
+            res.truncated,
+            "중간 칸에서 읽기를 버렸는데 결과가 truncated: false 입니다"
+        );
     }
 
     #[test]
@@ -1807,17 +2173,31 @@ mod fix815_tests {
         let (_, phs) = placeholders(body, 0).unwrap();
         assert!(phs.is_empty());
         // 자리표시자가 없으면 캐시 대조도 표지를 요구하지 않는다.
-        assert!(units_match_body(&[(K::N, "가나다라마바사아".to_string())], body, 0, "Qref"));
+        assert!(units_match_body(
+            &[(K::N, "가나다라마바사아".to_string())],
+            body,
+            0,
+            "Qref"
+        ));
         // 상한을 넘는 인용 개수는 문자열을 만들기 전에 거절한다.
         assert!(placeholders("본문", MAX_REFS + 1).is_err());
     }
 
     #[test]
     fn unit_kind_and_boundary_rules() {
-        let units = vec![(K::N, "국세청장".to_string()), (K::Gen, "의".to_string()), (K::N, "승인".to_string())];
+        let units = vec![
+            (K::N, "국세청장".to_string()),
+            (K::Gen, "의".to_string()),
+            (K::N, "승인".to_string()),
+        ];
         assert!(units_match_body(&units, "국세청장의 승인", 0, "Qref"));
         // 이 층은 동사 단위를 남기지 않는다.
-        assert!(!units_match_body(&[(K::V, "승인하다".to_string())], "승인하다", 0, "Qref"));
+        assert!(!units_match_body(
+            &[(K::V, "승인하다".to_string())],
+            "승인하다",
+            0,
+            "Qref"
+        ));
         // 빈 표기 단위도 만들지 않는다.
         assert!(!units_match_body(&[(K::N, String::new())], "", 0, "Qref"));
     }
@@ -1825,7 +2205,10 @@ mod fix815_tests {
     #[test]
     fn np_key_escapes_separators() {
         let d1 = Ir::D(vec![("a".into(), Ir::S("x,b=y".into()))]);
-        let d2 = Ir::D(vec![("a".into(), Ir::S("x".into())), ("b".into(), Ir::S("y".into()))]);
+        let d2 = Ir::D(vec![
+            ("a".into(), Ir::S("x".into())),
+            ("b".into(), Ir::S("y".into())),
+        ]);
         assert_ne!(np_key(&d1), np_key(&d2));
         let d3 = Ir::D(vec![("a\\b".into(), Ir::S("[a]".into()))]);
         assert_eq!(np_key(&d3), "{a\\\\b=\\[a\\]}");
@@ -1843,10 +2226,20 @@ mod fix815_tests {
             tok("사항", "NNG", 4, 2),
         ];
         let us = units_from_tokens(&toks, 6, &[], "Qref").unwrap();
-        assert_eq!(us, vec![(K::Vetm, "승인된".to_string()), (K::N, "사항".to_string())]);
-        assert!(units_match_body(&us, "승인된 사항", 0, "Qref"), "결합 종성이 든 정상 단위 열을 캐시 대조가 거부했습니다");
+        assert_eq!(
+            us,
+            vec![(K::Vetm, "승인된".to_string()), (K::N, "사항".to_string())]
+        );
+        assert!(
+            units_match_body(&us, "승인된 사항", 0, "Qref"),
+            "결합 종성이 든 정상 단위 열을 캐시 대조가 거부했습니다"
+        );
 
-        let etn = vec![tok("위원장", "NNG", 0, 3), tok("이", "VCP", 3, 1), tok("\u{11b7}", "ETN", 3, 1)];
+        let etn = vec![
+            tok("위원장", "NNG", 0, 3),
+            tok("이", "VCP", 3, 1),
+            tok("\u{11b7}", "ETN", 3, 1),
+        ];
         let us_etn = units_from_tokens(&etn, 4, &[], "Qref").unwrap();
         assert_eq!(us_etn, vec![(K::N, "위원장임".to_string())]);
         assert!(units_match_body(&us_etn, "위원장임", 0, "Qref"));
@@ -1869,7 +2262,12 @@ mod fix815_tests {
         let us = units_from_tokens(&toks, 11, &refs, "Qref").unwrap();
         assert_eq!(us, vec![(K::N, "Qrefapprove".to_string())]);
         assert!(units_match_body(&us, "Qrefapprove", 1, "Qref"));
-        assert!(!units_match_body(&[(K::N, "\u{1}0\u{1}pprove".to_string())], "Qrefapprove", 1, "Qref"));
+        assert!(!units_match_body(
+            &[(K::N, "\u{1}0\u{1}pprove".to_string())],
+            "Qrefapprove",
+            1,
+            "Qref"
+        ));
     }
 
     #[test]
@@ -1884,17 +2282,29 @@ mod fix815_tests {
         let res = gram_only(&units);
         assert!(res.ok);
         assert_eq!(res.readings.len(), 2);
-        assert!(readings_match_units(&units, &res.readings), "혼합 접속 정상 읽기를 문법 캐시 대조가 거부했습니다");
+        assert!(
+            readings_match_units(&units, &res.readings),
+            "혼합 접속 정상 읽기를 문법 캐시 대조가 거부했습니다"
+        );
     }
 
     #[test]
     fn truncated_grammar_failure_roundtrips_json() {
-        let us: Vec<(K, String)> = (0..(MAX_UNITS + 1)).map(|i| (K::N, format!("명{i}"))).collect();
+        let us: Vec<(K, String)> = (0..(MAX_UNITS + 1))
+            .map(|i| (K::N, format!("명{i}")))
+            .collect();
         let res = gram_only(&us);
         assert!(!res.ok && res.truncated);
-        assert_eq!(Res::from_json(&res.to_json()), Some(res), "절단된 문법 실패 결과가 JSON 왕복에서 버려졌습니다");
+        assert_eq!(
+            Res::from_json(&res.to_json()),
+            Some(res),
+            "절단된 문법 실패 결과가 JSON 왕복에서 버려졌습니다"
+        );
 
         let bad_morph = serde_json::json!({"ok": false, "why": "morph", "readings": [], "heads": [], "truncated": true});
-        assert!(Res::from_json(&bad_morph).is_none(), "형태소 실패는 truncated 일 수 없습니다");
+        assert!(
+            Res::from_json(&bad_morph).is_none(),
+            "형태소 실패는 truncated 일 수 없습니다"
+        );
     }
 }
