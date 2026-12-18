@@ -12,6 +12,7 @@ snap
 docs/guide/pdf
 # 팀 서버 운영 도구(ops/)는 배포 이미지에 넣지 않음(AGENTS.md). check.sh 는
 # ops/ 가 없는 이미지에서 운영 도구 시험만 명시적으로 건너뛴다 (#786).
-# site/ 도 넣지 않음: 검사(check.sh)는 site/ 를 읽지 않는다(생성물 시험은 임시 폴더 사용).
+# site/ 도 넣지 않음: klaw-tools 생성물 시험은 임시 폴더를 쓰고, check.sh 0b 의
+# pages.yml 원본 대조는 .git 없는 이미지에서 site/ 가 없으면 명시적으로 건너뛴다 (#786).
 ops
 site

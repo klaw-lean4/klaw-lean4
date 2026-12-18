@@ -8,8 +8,8 @@
 | `.claude/skills/humanizer-ko/` | https://github.com/DaleSeo/korean-skills (`skills/humanizer/`) | v1.6.0 (`ae12ba27982ebeff03b46dc738365aaa34260d9a`) | MIT · Copyright (c) 2026 Dale Seo | `SKILL.md` 머리말 `name`을 `humanizer`에서 `humanizer-ko`로 |
 | `.claude/skills/brainstorming/`, `docs/BRAINSTORMING.md` | https://github.com/obra/superpowers (`brainstorming` 스킬) | 자체 작성이라 고정 커밋 없음(원본 복사본 아님) | MIT · Copyright (c) 2025 Jesse Vincent (`.claude/skills/brainstorming/LICENSE-superpowers`) | 원본의 생각을 이 저장소에 맞게 새로 고쳐 씀(복사본 아님) |
 
-새 제3자 저작물을 넣는 절차는 `.claude/skills/README.md` "스킬 더하기"에 있습니다. 이 표도 같은 PR에서 고칩니다. `klaw-tools skill-check`가 가져온 스킬의 고정 커밋·LICENSE와 이 표의 일치를, LICENSE 파일이 있는 스킬 폴더가 이 표에 있는지를 검사합니다.
+새 제3자 저작물을 넣는 절차는 `.claude/skills/README.md` "스킬 더하기"에 있습니다. 이 표도 같은 PR에서 고칩니다. `klaw-tools skill-check`가 가져온 스킬의 고정 커밋·LICENSE와 이 표의 일치, LICENSE·COPYING·NOTICE 파일이 있는 스킬 폴더의 고지 표 기재 여부, 고지 표 칸의 빈값·자리표시자(`—`) 유무와 경로 실재를 함께 검사합니다.
 
 ## Rust 의존성
 
-소스 묶음은 Rust 의존성 소스를 다시 배포하지 않습니다(빌드 때 crates.io에서 받습니다). 바이너리·이미지를 배포할 때는 배포하는 바이너리가 링크한 크레이트의 라이선스 고지를 함께 넣어야 합니다. 고지는 빌드할 때 생성되는 각 워크스페이스(`rust/`, `ops/server/klaw-queue-rs`, `ops/server/klaw-ops-rs`, `ops/remote`)의 `Cargo.lock`을 기준으로 `cargo-about`이나 `cargo-license`로 생성하고, 생성 결과를 배포물에 포함합니다. 이 `Cargo.lock`들은 저장소에 추적되지 않으므로(빌드 산출물), 의존성 매니페스트(`Cargo.toml`)가 바뀌었거나 배포 빌드에서 새로 해석된 의존성 집합이 이전 배포와 다르면 배포 전에 고지를 다시 생성합니다.
+소스 묶음은 Rust 의존성 소스를 다시 배포하지 않습니다(빌드 때 crates.io에서 받습니다). 바이너리·이미지를 배포할 때는 배포하는 바이너리가 링크한 크레이트의 라이선스 고지를 함께 넣어야 합니다. 고지는 배포 대상 바이너리를 빌드한 워크스페이스(`rust/` — 운영 도구를 함께 배포할 때는 `ops/server/klaw-queue-rs`, `ops/server/klaw-ops-rs`, `ops/remote` 포함)에서 빌드 시 확정된 `Cargo.lock`(`ops/remote/Cargo.lock`은 저장소 추적, `rust/`·`klaw-ops-rs`·`klaw-queue-rs` 워크스페이스는 빌드 시 생성)을 기준으로 `cargo-about`이나 `cargo-license`로 생성하고, 생성 결과를 배포물에 포함합니다. 의존성 매니페스트(`Cargo.toml`)나 `Cargo.lock`이 바뀌었거나 배포 빌드에서 새로 해석된 의존성 집합이 이전 배포와 다르면 배포 전에 고지를 다시 생성합니다.

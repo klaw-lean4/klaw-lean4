@@ -5,6 +5,7 @@
 
 ## 리뷰 판정
 
+- 리뷰 요약과 인라인 코멘트는 한국어로 씁니다(식별자·파일 경로·코드 인용 제외).
 - 지적마다 **차단**(고치기 전에는 머지하면 안 됨)과 **비차단**(질문·제안·후속 확인)을 표시합니다.
 - 차단이 하나라도 있으면 Request changes, 없으면 Approve로 끝냅니다. 지적이 있는 리뷰를 Comment로 끝내지 않습니다.
 - 비차단은 답을 요구하지 않습니다. 비차단을 이유로 다시 리뷰하지 않습니다.
@@ -32,7 +33,7 @@
 
 - Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`)
 - CI 설정(`.github/workflows/`), `scripts/check.sh`
-- 에이전트 스킬 저장소(`.claude/skills/`, `THIRD_PARTY_NOTICES.md`)
+- 에이전트 스킬 저장소(`.claude/skills/`, `rust/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`)
 - `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`
 
 ## 침묵 통과를 특히 본다

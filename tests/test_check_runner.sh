@@ -369,4 +369,67 @@ rc=0
 PATH="$inst_dir/mock_bin:$PATH" bash "$inst_dir/scripts/install.sh" --deps-only > /dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || { echo "install.sh --deps-only with missing lean-toolchain unexpectedly succeeded"; exit 1; }
 
+# 9. ops/ 제외 분기(체크아웃 누락 실패 vs 아카이브·이미지 건너뜀) 및 최상위 설정(.gitignore·.gitattributes) 검증 (#786)
+ops_missing_git_dir="$tmp_root/ops_missing_git_dir"
+mkdir -p "$ops_missing_git_dir/.git"
+reset_state
+if run_ops_checks 1 "$ops_missing_git_dir" > /dev/null 2>&1; then
+  echo "missing ops/ in .git directory checkout unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops/ in .git directory checkout did not set fail"; exit 1; }
+
+ops_missing_git_file="$tmp_root/ops_missing_git_file"
+mkdir -p "$ops_missing_git_file"
+printf 'gitdir: /tmp/fake-wt\n' > "$ops_missing_git_file/.git"
+reset_state
+if run_ops_checks 1 "$ops_missing_git_file" > /dev/null 2>&1; then
+  echo "missing ops/ in worktree .git file checkout unexpectedly succeeded"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "missing ops/ in worktree .git file checkout did not set fail"; exit 1; }
+
+ops_archive_dir="$tmp_root/ops_archive_dir"
+mkdir -p "$ops_archive_dir"
+reset_state
+ops_skip_msg=$(run_ops_checks 1 "$ops_archive_dir") || { echo "archive/image skip returned nonzero"; exit 1; }
+[ "$fail" -eq 0 ] || { echo "archive/image skip unexpectedly set fail"; exit 1; }
+printf '%s\n' "$ops_skip_msg" | grep -q "건너뜀" || { echo "missing explicit skip message: $ops_skip_msg"; exit 1; }
+
+if [ -e "$root/.git" ] && command -v git >/dev/null 2>&1; then
+  for ignored_path in \
+    "rust/target/" \
+    "ops/remote/target/" \
+    "ops/server/klaw-ops-rs/target/" \
+    "ops/server/klaw-queue-rs/target/" \
+    "ops/server/klaw-queue-rs/Cargo.lock" \
+    ".env" \
+    ".env.local" \
+    "rust/.env.local"; do
+    git -C "$root" check-ignore -q "$ignored_path" \
+      || { echo "expected $ignored_path to be gitignored"; exit 1; }
+  done
+  for kept_path in ".env.example" "rust/.env.example"; do
+    if git -C "$root" check-ignore -q "$kept_path"; then
+      echo "expected $kept_path NOT to be gitignored"; exit 1
+    fi
+  done
+  git -C "$root" check-attr export-ignore -- ops/ | grep -q 'export-ignore: set$' \
+    || { echo "ops/ must have export-ignore set"; exit 1; }
+  for bundle_path in \
+    "scripts/check.sh" \
+    "rust/Cargo.toml" \
+    "lean/KLawC.lean" \
+    ".claude/skills/README.md" \
+    "THIRD_PARTY_NOTICES.md"; do
+    if git -C "$root" check-attr export-ignore -- "$bundle_path" | grep -q 'export-ignore: set$'; then
+      echo "$bundle_path must not be export-ignored"; exit 1
+    fi
+  done
+  git -C "$root" check-attr eol -- scripts/check.sh | grep -q 'eol: lf$' \
+    || { echo "scripts/check.sh must enforce eol=lf"; exit 1; }
+  git -C "$root" check-attr eol -- assets/logo.svg | grep -q 'eol: lf$' \
+    || { echo "assets/logo.svg must enforce eol=lf"; exit 1; }
+  git -C "$root" check-attr binary -- site/assets/img/og.png | grep -q 'binary: set$' \
+    || { echo "site/assets/img/og.png must be marked binary"; exit 1; }
+fi
+
 echo "check runner mutations ok"
