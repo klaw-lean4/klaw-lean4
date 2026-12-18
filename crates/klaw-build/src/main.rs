@@ -3556,20 +3556,285 @@ fn stage_check(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
+fn is_valid_emit_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 8 || !b.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let y: u32 = s[0..4].parse().unwrap_or(0);
+    let m: u32 = s[4..6].parse().unwrap_or(0);
+    let d: u32 = s[6..8].parse().unwrap_or(0);
+    if y == 0 || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    d <= max_d
+}
+
+fn json_u64(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn prepare_emit_inputs(
+    emit_dir: &Path,
+    laws_in: &Path,
+    refs_in: &Path,
+    faults_in: &Path,
+) -> R<Option<(PathBuf, PathBuf, PathBuf, usize)>> {
+    fs::create_dir_all(emit_dir).map_err(e("mkdir emit_in"))?;
+    let laws_out = emit_dir.join("laws.emit.jsonl");
+    let refs_out = emit_dir.join("refs.emit.jsonl");
+    let faults_out = emit_dir.join("faults.emit.jsonl");
+
+    let mut kept_ids: HashSet<String> = HashSet::new();
+    let mut has_non_ctx = false;
+    let mut skipped_laws = 0usize;
+
+    {
+        let mut w = BufWriter::new(File::create(&laws_out).map_err(e("laws.emit.jsonl"))?);
+        for ln in lines(laws_in)?.lines() {
+            let ln = ln.map_err(e("laws.jsonl"))?;
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let Ok(mut law) = serde_json::from_str::<Value>(&ln) else {
+                skipped_laws += 1;
+                continue;
+            };
+            let Some(obj) = law.as_object_mut() else {
+                skipped_laws += 1;
+                continue;
+            };
+            let id_s = obj.get("id").map(id_str).unwrap_or_default();
+            let name_ok = obj.get("name").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+            let kind_ok = obj.get("kind").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+            let sha_ok = obj.get("sha256").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+            let eff_ok = obj.get("effective").and_then(|v| v.as_str()).is_some_and(|s| is_valid_emit_ymd(s.trim()));
+            if id_s.is_empty() || !name_ok || !kind_ok || !sha_ok || !eff_ok {
+                skipped_laws += 1;
+                continue;
+            }
+            if let Some(Value::Array(arts)) = obj.get_mut("articles") {
+                let mut clean_arts = Vec::with_capacity(arts.len());
+                for mut art in arts.drain(..) {
+                    if json_u64(art.get("code")).is_none_or(|c| c < 1000) {
+                        continue;
+                    }
+                    if let Some(Value::Array(paras)) = art.get_mut("paras") {
+                        let mut seen_live_para: HashSet<u64> = HashSet::new();
+                        let mut clean_paras = Vec::with_capacity(paras.len());
+                        for mut para in paras.drain(..) {
+                            let Some(pno) = json_u64(para.get("no")) else {
+                                continue;
+                            };
+                            let pdel = para.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if !pdel && !seen_live_para.insert(pno) {
+                                continue;
+                            }
+                            if let Some(Value::Array(items)) = para.get_mut("items") {
+                                let mut seen_live_item: HashSet<u64> = HashSet::new();
+                                let mut clean_items = Vec::with_capacity(items.len());
+                                for item in items.drain(..) {
+                                    let idel = item.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    if let Some(ino) = json_u64(item.get("no")) {
+                                        if !idel && !seen_live_item.insert(ino) {
+                                            continue;
+                                        }
+                                        clean_items.push(item);
+                                    } else if idel {
+                                        clean_items.push(item);
+                                    }
+                                }
+                                *items = clean_items;
+                            }
+                            clean_paras.push(para);
+                        }
+                        *paras = clean_paras;
+                    }
+                    clean_arts.push(art);
+                }
+                *arts = clean_arts;
+            }
+            if let Some(Value::Array(annexes)) = obj.get_mut("annexes") {
+                annexes.retain(|x| {
+                    json_u64(x.get("kind")).is_some_and(|k| (1..=2).contains(&k))
+                        && json_u64(x.get("code")).is_some_and(|c| c >= 1000)
+                });
+            }
+            let art_n = obj.get("articles").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+            if art_n == 0 {
+                skipped_laws += 1;
+                continue;
+            }
+            if !truthy(obj.get("context")) {
+                has_non_ctx = true;
+            }
+            kept_ids.insert(id_s);
+            w.write_all(&std_line(&law)).map_err(e("write laws.emit"))?;
+        }
+        w.flush().map_err(e("flush laws.emit"))?;
+    }
+
+    if !has_non_ctx {
+        return Ok(None);
+    }
+
+    {
+        let mut w = BufWriter::new(File::create(&refs_out).map_err(e("refs.emit.jsonl"))?);
+        for ln in lines(refs_in)?.lines() {
+            let ln = ln.map_err(e("refs"))?;
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let Ok(r) = serde_json::from_str::<Value>(&ln) else {
+                continue;
+            };
+            if r.get("status").and_then(|v| v.as_str()) != Some("ok") {
+                continue;
+            }
+            let src = r.get("src").map(id_str).unwrap_or_default();
+            let dst = r.get("dst").map(id_str).unwrap_or_default();
+            if !kept_ids.contains(&src) || !kept_ids.contains(&dst) {
+                continue;
+            }
+            if json_u64(r.get("src_art")).is_none_or(|c| c < 1000)
+                || json_u64(r.get("dst_art")).is_none_or(|c| c < 1000)
+            {
+                continue;
+            }
+            w.write_all(ln.as_bytes()).map_err(e("write refs.emit"))?;
+            w.write_all(b"\n").map_err(e("write refs.emit"))?;
+        }
+        w.flush().map_err(e("flush refs.emit"))?;
+    }
+
+    {
+        let mut w = BufWriter::new(File::create(&faults_out).map_err(e("faults.emit.jsonl"))?);
+        for ln in lines(faults_in)?.lines() {
+            let ln = ln.map_err(e("faults"))?;
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let Ok(f) = serde_json::from_str::<Value>(&ln) else {
+                continue;
+            };
+            let kind = f.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let grade_a = f.get("grade").and_then(|v| v.as_str()) == Some("A");
+            let kernel = truthy(f.get("kernel"));
+            let generated = grade_a || kernel;
+            if generated {
+                let law_id = f.get("law").map(id_str).unwrap_or_default();
+                if !kept_ids.contains(&law_id) {
+                    continue;
+                }
+                if let Some(d) = f.get("dst") {
+                    let ds = id_str(d);
+                    if ds.is_empty() || !kept_ids.contains(&ds) {
+                        continue;
+                    }
+                }
+                if matches!(
+                    kind,
+                    "danglingArticle"
+                        | "deletedArticle"
+                        | "duplicateArticle"
+                        | "danglingPara"
+                        | "deletedPara"
+                        | "danglingItem"
+                        | "deletedItem"
+                        | "danglingMok"
+                        | "deletedMok"
+                ) {
+                    if json_u64(f.get("dst_art")).is_none_or(|c| c < 1000)
+                        || json_u64(f.get("art")).is_none_or(|c| c < 1000)
+                    {
+                        continue;
+                    }
+                } else if kind == "addendumDangling" {
+                    if json_u64(f.get("dst_art")).is_none_or(|c| c < 1000) {
+                        continue;
+                    }
+                } else if kind == "danglingAnnex" {
+                    if json_u64(f.get("annex_kind")).is_none_or(|k| !(1..=2).contains(&k))
+                        || json_u64(f.get("annex_code")).is_none_or(|c| c < 1000)
+                    {
+                        continue;
+                    }
+                }
+            }
+            w.write_all(ln.as_bytes()).map_err(e("write faults.emit"))?;
+            w.write_all(b"\n").map_err(e("write faults.emit"))?;
+        }
+        w.flush().map_err(e("flush faults.emit"))?;
+    }
+
+    Ok(Some((laws_out, refs_out, faults_out, skipped_laws)))
+}
+
 fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     if b.a.no_lean {
         return Ok((Vec::new(), Vec::new()));
     }
-    let refs = b.refs_checked.clone().unwrap().to_string_lossy().into_owned();
-    let faults = p(b, "faults.jsonl").to_string_lossy().into_owned();
+    let refs = b.refs_checked.clone().unwrap();
+    let faults = p(b, "faults.jsonl");
+    let emit_dir = unique_tmp_path(&b.out.join(".emit_in"));
+    let prepared = prepare_emit_inputs(&emit_dir, Path::new(&b.laws_p()), &refs, &faults);
+    let Some((laws_e, refs_e, faults_e, skipped)) = (match prepared {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = remove_dir_all_safe(&emit_dir);
+            return Err(err);
+        }
+    }) else {
+        let _ = remove_dir_all_safe(&emit_dir);
+        return Ok((
+            Vec::new(),
+            vec!["[4 emit] 구조 Lean 생성 대상 조문 법령 0개 (건너뜀)".to_string()],
+        ));
+    };
     let lean_src = py_str(b.env.pv("lean_src"));
-    let out = run(&[b.env.bin("klaw-emit"), "--laws", &b.laws_p(), "--refs", &refs, "--faults", &faults,
-                    "--out", &b.a.out, "--kernel", &lean_src, "--jobs", &b.jobs_s()])?;
+    let res = run(&[
+        b.env.bin("klaw-emit"),
+        "--laws",
+        &laws_e.to_string_lossy(),
+        "--refs",
+        &refs_e.to_string_lossy(),
+        "--faults",
+        &faults_e.to_string_lossy(),
+        "--out",
+        &b.a.out,
+        "--kernel",
+        &lean_src,
+        "--jobs",
+        &b.jobs_s(),
+    ]);
+    let _ = remove_dir_all_safe(&emit_dir);
+    let out = res?;
     let mods: Vec<Value> = serde_json::from_str(out.trim()).map_err(e("klaw-emit"))?;
-    let logs = vec![
-        "[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀".to_string(),
-        format!("[4 emit] 구조 Lean 모듈 {}개", mods.len()),
-    ];
+    let mut logs = vec!["[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀".to_string()];
+    if skipped > 0 {
+        logs.push(format!(
+            "[4 emit] 무조문 단문·비표준 법령 {skipped}건 제외 후 구조 Lean 모듈 {}개",
+            mods.len()
+        ));
+    } else {
+        logs.push(format!("[4 emit] 구조 Lean 모듈 {}개", mods.len()));
+    }
     Ok((mods, logs))
 }
 
