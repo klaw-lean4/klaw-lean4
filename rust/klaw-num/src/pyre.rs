@@ -359,7 +359,9 @@ impl LbRe {
         LbRe {
             neg,
             class: regex::Regex::new(&format!("^(?:{})$", c)).unwrap(),
-            body: regex::Regex::new(&format!("^(?:{})", b)).unwrap_or_else(|e| panic!("{}: {}", b, e)),
+            // #910: 자리마다 `^(?:BODY)` 로 맞추면 맞지 않을 때마다 접미사 전체를 다시 훑어 이차가 된다.
+            // 앞에 고정하지 않은 검색으로 다음 후보 자리를 한 번에 찾고, 그 자리에서만 뒤보기를 본다.
+            body: regex::Regex::new(&format!("(?:{})", b)).unwrap_or_else(|e| panic!("{}: {}", b, e)),
         }
     }
     fn lb_ok(&self, s: &str, p: usize) -> bool {
@@ -369,43 +371,46 @@ impl LbRe {
         };
         hit != self.neg
     }
-    fn at<'t>(&self, s: &'t str, p: usize) -> Option<Caps<'t>> {
-        if !self.lb_ok(s, p) {
-            return None;
-        }
-        let c = self.body.captures(&s[p..])?;
-        let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + p, m.end() + p))).collect();
-        Some(Caps { text: s, pos })
+    fn caps_at<'t>(&self, c: regex::Captures<'t>, s: &'t str, base: usize) -> Caps<'t> {
+        let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base))).collect();
+        Caps { text: s, pos }
     }
     pub fn finditer<'t>(&self, s: &'t str) -> Vec<Caps<'t>> {
         let mut out = Vec::new();
-        let mut p = 0;
-        loop {
-            if let Some(c) = self.at(s, p) {
-                let e = c.end();
-                out.push(c);
+        let mut p = 0usize;
+        while p <= s.len() {
+            let Some(c) = self.body.captures(&s[p..]) else { break };
+            let m0 = c.get(0).unwrap();
+            let start = p + m0.start();
+            if self.lb_ok(s, start) {
+                let caps = self.caps_at(c, s, p);
+                let e = caps.end();
+                out.push(caps);
                 if e > p {
                     p = e;
                     continue;
                 }
             }
-            if p >= s.len() {
+            if start >= s.len() {
                 break;
             }
-            p = fwd(s, p, 1);
+            p = fwd(s, start, 1);
         }
         out
     }
     pub fn search<'t>(&self, s: &'t str) -> Option<Caps<'t>> {
-        let mut p = 0;
-        loop {
-            if let Some(c) = self.at(s, p) {
-                return Some(c);
+        let mut p = 0usize;
+        while p <= s.len() {
+            let c = self.body.captures(&s[p..])?;
+            let start = p + c.get(0).unwrap().start();
+            if self.lb_ok(s, start) {
+                return Some(self.caps_at(c, s, p));
             }
-            if p >= s.len() {
+            if start >= s.len() {
                 return None;
             }
-            p = fwd(s, p, 1);
+            p = fwd(s, start, 1);
         }
+        None
     }
 }

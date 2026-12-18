@@ -191,6 +191,17 @@ impl E {
 
 const OPNAMES: [&str; 6] = ["add", "sub", "mul", "div", "min", "max"];
 
+/// 식 트리 깊이 상한 (#910). 괄호·단항 부호·연산 사슬이 만드는 나무의 재귀(Drop·직렬화·변수 훑기)가
+/// 스택을 넘지 않도록 파싱 단계에서 거부한다.
+const MAX_EXPR_DEPTH: usize = 256;
+
+fn e_depth(e: &E) -> usize {
+    match e {
+        E::Num(..) | E::Var(_) => 1,
+        E::Bin(_, a, b) => 1 + e_depth(a).max(e_depth(b)),
+    }
+}
+
 fn num(q: Frac, unit: &'static str) -> E {
     E::Num(q.n, q.d, unit)
 }
@@ -388,6 +399,7 @@ struct P<'a> {
     ts: &'a [Tok],
     pos: usize,
     exprs: &'a [Parsed],
+    nest: usize,
 }
 
 impl<'a> P<'a> {
@@ -400,21 +412,27 @@ impl<'a> P<'a> {
             _ => None,
         }
     }
-    fn atom(&mut self) -> Result<E, &'static str> {
+    fn atom(&mut self) -> Result<(E, usize), &'static str> {
         match self.peek() {
             Some(Tok::Lp(v)) => {
                 self.pos += 1;
-                let e = self.add()?;
+                if self.nest >= MAX_EXPR_DEPTH {
+                    return Err("depth");
+                }
+                self.nest += 1;
+                let r = self.add();
+                self.nest -= 1;
+                let (e, d) = r?;
                 match self.peek() {
                     Some(Tok::Rp(v2)) if pair(v) == pair(v2) => {}
                     _ => return Err("paren"),
                 }
                 self.pos += 1;
-                Ok(e)
+                Ok((e, d))
             }
             Some(Tok::Val(v)) => {
                 self.pos += 1;
-                Ok(v.clone())
+                Ok((v.clone(), 1))
             }
             Some(Tok::Ref(v)) => {
                 self.pos += 1;
@@ -422,33 +440,57 @@ impl<'a> P<'a> {
                 if k >= self.exprs.len() || self.exprs[k].0.is_none() {
                     return Err("ref");
                 }
-                Ok(self.exprs[k].0.clone().unwrap())
+                let e = self.exprs[k].0.clone().unwrap();
+                let d = e_depth(&e);
+                if d > MAX_EXPR_DEPTH {
+                    return Err("depth");
+                }
+                Ok((e, d))
             }
             Some(Tok::Op("-")) => {
                 self.pos += 1;
-                let a = self.atom()?;
-                Ok(E::Bin("sub", Box::new(E::Num(BigInt::zero(), BigInt::one(), "")), Box::new(a)))
+                if self.nest >= MAX_EXPR_DEPTH {
+                    return Err("depth");
+                }
+                self.nest += 1;
+                let r = self.atom();
+                self.nest -= 1;
+                let (a, da) = r?;
+                if da + 1 > MAX_EXPR_DEPTH {
+                    return Err("depth");
+                }
+                Ok((E::Bin("sub", Box::new(E::Num(BigInt::zero(), BigInt::one(), "")), Box::new(a)), da + 1))
             }
             _ => Err("operand"),
         }
     }
-    fn mul(&mut self) -> Result<E, &'static str> {
-        let mut e = self.atom()?;
+    fn mul(&mut self) -> Result<(E, usize), &'static str> {
+        let (mut e, mut d) = self.atom()?;
         while let Some(op @ ("*" | "/")) = self.peek_op() {
             self.pos += 1;
-            let b = self.atom()?;
+            let (b, db) = self.atom()?;
+            let nd = d.max(db) + 1;
+            if nd > MAX_EXPR_DEPTH {
+                return Err("depth");
+            }
             e = E::Bin(if op == "*" { "mul" } else { "div" }, Box::new(e), Box::new(b));
+            d = nd;
         }
-        Ok(e)
+        Ok((e, d))
     }
-    fn add(&mut self) -> Result<E, &'static str> {
-        let mut e = self.mul()?;
+    fn add(&mut self) -> Result<(E, usize), &'static str> {
+        let (mut e, mut d) = self.mul()?;
         while let Some(op @ ("+" | "-")) = self.peek_op() {
             self.pos += 1;
-            let b = self.mul()?;
+            let (b, db) = self.mul()?;
+            let nd = d.max(db) + 1;
+            if nd > MAX_EXPR_DEPTH {
+                return Err("depth");
+            }
             e = E::Bin(if op == "+" { "add" } else { "sub" }, Box::new(e), Box::new(b));
+            d = nd;
         }
-        Ok(e)
+        Ok((e, d))
     }
 }
 
@@ -466,9 +508,9 @@ pub fn parse_expr(s: &str, exprs: &[Parsed], wrap: bool) -> Parsed {
     if !ts.iter().any(|t| matches!(t, Tok::Op(_))) && !ts.iter().any(|t| matches!(t, Tok::Ref(_))) {
         return fail("noOperator");
     }
-    let mut p = P { ts: &ts, pos: 0, exprs };
+    let mut p = P { ts: &ts, pos: 0, exprs, nest: 0 };
     let e = match p.add() {
-        Ok(e) => e,
+        Ok((e, _)) => e,
         Err(w) => return fail(w),
     };
     if p.pos != ts.len() {
@@ -841,10 +883,28 @@ impl Calc {
     }
 }
 
+/// 말로 된 식마다 일치에 꼭 들어가는 글자(갈래마다 하나 이상) (#910). ksem-front 쪽과 같은 거르기다.
+const PHRASE_NEED: [&[&[&str]]; 7] = [
+    &[&["에"], &["곱한"]],
+    &[&["에서"], &["뺀", "차감한", "공제한"]],
+    &[&["에"], &["더한", "가산한"]],
+    &[&["을", "를"], &["나눈"]],
+    &[&["와", "과", "또는"], &["중"], &["큰", "많은", "높은"]],
+    &[&["와", "과", "또는"], &["중"], &["적은", "작은", "낮은"]],
+    &[&["의"], &["분", "퍼센트", "%", "％"]],
+];
+
 pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
     let mut out: Vec<(usize, Calc)> = Vec::new();
     let mut taken: Vec<(usize, usize)> = Vec::new();
-    for (op, rx) in phrase_rxs() {
+    // 어느 식이든 숫자가 있어야 맞는다. 없으면 역추적 정규식을 돌리지 않는다.
+    if !s.chars().any(|c| klaw_xml::py::decimal_value(c).is_some()) {
+        return Vec::new();
+    }
+    for (pi, (op, rx)) in phrase_rxs().iter().enumerate() {
+        if !PHRASE_NEED[pi].iter().all(|alts| alts.iter().any(|a| s.contains(a))) {
+            continue;
+        }
         let (ni, xi) = (rx.idx("n"), rx.idx("x"));
         for m in rx.finditer(s) {
             let (ms, me) = (m.start(), m.end());

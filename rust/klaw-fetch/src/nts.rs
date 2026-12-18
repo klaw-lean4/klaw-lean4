@@ -477,6 +477,36 @@ fn looks_like_error_html(body: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// NTS 응답 본문 상한 (#910). 다른 XML 경로의 64MB 상한과 같은 값이다.
+const MAX_NTS_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 응답 본문을 상한까지만 읽는다 (#910). 압축 응답은 reqwest 가 풀어 주므로 이 상한은 풀린 바이트에 건다.
+async fn read_capped_text_with_limit(mut resp: reqwest::Response, limit: usize) -> Result<String> {
+    if let Some(len) = resp.content_length() {
+        if len as u64 > limit as u64 {
+            return Err(anyhow!("response declares {len} bytes (limit {limit})"));
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > limit {
+                    return Err(anyhow!("response exceeds {limit} bytes"));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(anyhow!("response read failed: {e}")),
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn read_capped_text(resp: reqwest::Response) -> Result<String> {
+    read_capped_text_with_limit(resp, MAX_NTS_BODY_BYTES).await
+}
+
 pub async fn resolve_dcm_id(
     client: &Client,
     law_prec_url: &str,
@@ -501,7 +531,7 @@ pub async fn resolve_dcm_id(
     if let Some(id) = extract_dcm_id(&final_url) {
         return Ok(Some(id));
     }
-    let body = resp.text().await?;
+    let body = read_capped_text(resp).await?;
     if let Some(id) = extract_dcm_id(&body) {
         return Ok(Some(id));
     }
@@ -530,7 +560,7 @@ pub async fn fetch_detail(
     if !status.is_success() {
         return Err(anyhow!("HTTP {status} from {action_url}"));
     }
-    let text = resp.text().await?;
+    let text = read_capped_text(resp).await?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -1131,5 +1161,35 @@ mod tests {
             resolve_dcm_id(&client, &url_ok, "100", &limiter).await.unwrap().as_deref(),
             Some("010000000000053861")
         );
+    }
+
+    #[tokio::test]
+    async fn read_capped_text_rejects_body_over_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        async fn spawn_body(body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/action.do")
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let u1 = spawn_body("{\"ok\":true}").await;
+        let resp = client.get(&u1).send().await.unwrap();
+        assert_eq!(read_capped_text_with_limit(resp, 100).await.unwrap(), "{\"ok\":true}");
+        let u2 = spawn_body("{\"ok\":true,\"pad\":\"012345678901234567890123456789012345678901234567890123456789\"}").await;
+        let resp = client.get(&u2).send().await.unwrap();
+        let err = read_capped_text_with_limit(resp, 40).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 40"), "{err}");
     }
 }

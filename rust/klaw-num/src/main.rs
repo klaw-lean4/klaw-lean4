@@ -221,8 +221,10 @@ fn main() {
             std::panic::set_hook(Box::new(|_| {}));
             // #817: 빈 줄도 한 줄로 답한다(입력 줄 수와 출력 줄 수가 어긋나지 않게).
             // #867: UTF-8 이 아닌 줄이 있어도 패닉으로 배치 전체를 무너뜨리지 않고 그 줄만 오류로 답한다.
+            // #910: 전 줄을 다 받은 뒤에야 처리하던 것을 4096줄마다 처리·출력·flush 하도록 바꾼다.
+            // 끝나지 않는 스트림에서도 출력 없이 입력만 메모리에 쌓이지 않는다.
             let mut reader = std::io::stdin().lock();
-            let mut lines: Vec<Result<String, String>> = Vec::new();
+            let mut batch: Vec<Result<String, String>> = Vec::with_capacity(4096);
             let mut buf: Vec<u8> = Vec::new();
             loop {
                 buf.clear();
@@ -236,8 +238,12 @@ fn main() {
                             }
                         }
                         match std::str::from_utf8(&buf) {
-                            Ok(s) => lines.push(Ok(s.to_string())),
-                            Err(e) => lines.push(Err(format!("UTF-8: {}", e))),
+                            Ok(s) => batch.push(Ok(s.to_string())),
+                            Err(e) => batch.push(Err(format!("UTF-8: {}", e))),
+                        }
+                        if batch.len() >= 4096 {
+                            process_call_batch(&pool, &batch, &mut w);
+                            batch.clear();
                         }
                     }
                     Err(e) => {
@@ -246,28 +252,8 @@ fn main() {
                     }
                 }
             }
-            for win in lines.chunks(4096) {
-                let res: Vec<String> = pool.install(|| {
-                    win.par_iter()
-                        .map(|line| match line {
-                            Ok(line) => {
-                                // #754: 한 줄의 깨진 JSON·실수 인자가 나머지 줄 결과까지 날리지 않게 줄마다 가둔다.
-                                std::panic::catch_unwind(|| call_one(line)).unwrap_or_else(|p| {
-                                    let m = p
-                                        .downcast_ref::<String>()
-                                        .cloned()
-                                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-                                        .unwrap_or_default();
-                                    err_json(&format!("panic: {}", m))
-                                })
-                            }
-                            Err(e) => err_json(e),
-                        })
-                        .collect()
-                });
-                for r in res {
-                    write_line(&mut w, &r);
-                }
+            if !batch.is_empty() {
+                process_call_batch(&pool, &batch, &mut w);
             }
         }
         "fines" => {
@@ -352,6 +338,35 @@ fn main() {
     // #817: BufWriter 의 마지막 flush 실패를 버리지 않는다(쓰기 실패인데 종료 코드 0 으로 끝나던 자리).
     if let Err(e) = w.flush() {
         eprintln!("표준출력 flush 실패: {}", e);
+        std::process::exit(1);
+    }
+}
+
+/// `call` 한 묶음을 병렬로 처리해 차례로 쓴다 (#910).
+fn process_call_batch(pool: &rayon::ThreadPool, win: &[Result<String, String>], w: &mut impl Write) {
+    let res: Vec<String> = pool.install(|| {
+        win.par_iter()
+            .map(|line| match line {
+                Ok(line) => {
+                    // #754: 한 줄의 깨진 JSON·실수 인자가 나머지 줄 결과까지 날리지 않게 줄마다 가둔다.
+                    std::panic::catch_unwind(|| call_one(line)).unwrap_or_else(|p| {
+                        let m = p
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        err_json(&format!("panic: {}", m))
+                    })
+                }
+                Err(e) => err_json(e),
+            })
+            .collect()
+    });
+    for r in res {
+        write_line(w, &r);
+    }
+    if let Err(e) = w.flush() {
+        eprintln!("표준출력 쓰기 실패: {}", e);
         std::process::exit(1);
     }
 }

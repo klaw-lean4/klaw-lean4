@@ -14,8 +14,10 @@ use crate::rec::{law_ctx, Records};
 use crate::util::R;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 
 pub const COUNTER_STATS: &[&str] = &["unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "expired"];
@@ -403,7 +405,7 @@ pub fn write_rec(dir: &Path, ver: &P, law: &Value, csig: P, st: &Value, recs: &R
 pub fn read_rec(dir: &Path, ver: &P, law: &Value, csig: &P) -> R<Option<(Value, Records)>> {
     let lid = crate::text::py_str(law.get("id").unwrap_or(&Value::Null));
     let path = rec_path(dir, &lid);
-    let Ok(data) = std::fs::read(&path) else {
+    let Ok(data) = read_capped(&path) else {
         return Ok(None);
     };
     let Ok(P::Tuple(t)) = loads(&data) else {
@@ -427,15 +429,201 @@ pub fn read_rec(dir: &Path, ver: &P, law: &Value, csig: &P) -> R<Option<(Value, 
 
 // ---------------------------------------------------------------- 색인 읽기
 
+/// 캐시 파일 상한(#910). 레코드 캐시·색인은 법령 하나 또는 요약이라 수 MB 를 넘지 않는다.
+/// 넘치면 읽지 않고 오류로 돌려 부르는 쪽이 `Ok(None)` 폴백을 타게 한다.
+const MAX_PKL_BYTES: usize = 64 << 20;
+
+fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > MAX_PKL_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pickle file declares {len} bytes (limit {MAX_PKL_BYTES})"),
+        ));
+    }
+    let mut out = Vec::with_capacity(len.min(MAX_PKL_BYTES as u64) as usize);
+    use std::io::Read;
+    f.take(MAX_PKL_BYTES as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > MAX_PKL_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pickle file exceeds {MAX_PKL_BYTES} bytes"),
+        ));
+    }
+    Ok(out)
+}
+
+/// 읽는 동안의 값(#910). 리스트·딕셔너리·튜플은 피클 메모와 스택이 같은 객체를 가리키도록 공유 참조로 둔다.
+/// 여기서 `clone()` 은 깊은 복제가 아니라 참조 세기만 올린다. 최종 `P` 나무는 `snap_obj` 가 상한 안에서 만든다.
+#[derive(Clone)]
+enum Obj {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Rc<str>),
+    List(Rc<RefCell<Vec<Obj>>>),
+    Tuple(Rc<Vec<Obj>>),
+    Dict(Rc<RefCell<Vec<(Obj, Obj)>>>),
+    Counter(Rc<RefCell<Vec<(Obj, Obj)>>>),
+}
+
+/// 스냅샷 깊이·노드·바이트 상한 (#910). 공유 DAG 의 지수 전개와 깊은 중첩의 스택 넘침을 오류로 끊는다.
+const MAX_SNAP_DEPTH: usize = 512;
+const MAX_SNAP_NODES: usize = 2 << 20;
+const MAX_SNAP_BYTES: usize = 128 << 20;
+/// 읽는 동안 만드는 값·저장 항목의 총량과 메모 항목 수 상한 (#910). 정상 레코드·색인은 이보다 작다.
+const MAX_OBJ_ALLOC: usize = 4 << 20;
+const MAX_MEMO_ENTRIES: usize = 1 << 20;
+
+/// 공유 객체의 현재 내용을 PV 나무로 뜬다. 스스로를 참조하는 고리는 빈 컨테이너로 끊는다.
+fn snap_obj(o: &Obj, active: &mut Vec<usize>, depth: usize, budget: &mut (usize, usize)) -> R<P> {
+    if depth > MAX_SNAP_DEPTH || budget.0 == 0 {
+        return Err("pickle: snapshot too deep or too large".into());
+    }
+    budget.0 -= 1;
+    let leaf_bytes = match o {
+        Obj::Str(s) => s.len(),
+        _ => 0,
+    };
+    if leaf_bytes > budget.1 {
+        return Err("pickle: snapshot too deep or too large".into());
+    }
+    budget.1 -= leaf_bytes;
+    Ok(match o {
+        Obj::None => P::None,
+        Obj::Bool(b) => P::Bool(*b),
+        Obj::Int(i) => P::Int(*i),
+        Obj::Float(f) => P::Float(*f),
+        Obj::Str(s) => P::Str(s.to_string()),
+        Obj::Tuple(rc) => {
+            let id = Rc::as_ptr(rc) as *const () as usize;
+            if active.contains(&id) {
+                return Ok(P::Tuple(Vec::new()));
+            }
+            active.push(id);
+            let items = rc
+                .iter()
+                .map(|x| snap_obj(x, active, depth + 1, budget))
+                .collect::<R<Vec<P>>>();
+            active.pop();
+            P::Tuple(items?)
+        }
+        Obj::List(rc) => {
+            let id = Rc::as_ptr(rc) as *const () as usize;
+            if active.contains(&id) {
+                return Ok(P::List(Vec::new()));
+            }
+            active.push(id);
+            let items = rc
+                .borrow()
+                .iter()
+                .map(|x| snap_obj(x, active, depth + 1, budget))
+                .collect::<R<Vec<P>>>();
+            active.pop();
+            P::List(items?)
+        }
+        Obj::Dict(rc) => snap_pairs(rc, false, active, depth, budget)?,
+        Obj::Counter(rc) => snap_pairs(rc, true, active, depth, budget)?,
+    })
+}
+
+fn snap_pairs(
+    rc: &Rc<RefCell<Vec<(Obj, Obj)>>>,
+    counter: bool,
+    active: &mut Vec<usize>,
+    depth: usize,
+    budget: &mut (usize, usize),
+) -> R<P> {
+    let id = Rc::as_ptr(rc) as *const () as usize;
+    if active.contains(&id) {
+        return Ok(if counter { P::Counter(Vec::new()) } else { P::Dict(Vec::new()) });
+    }
+    active.push(id);
+    let items = rc.borrow().iter().map(|(k, v)| {
+        Ok((
+            snap_obj(k, active, depth + 1, budget)?,
+            snap_obj(v, active, depth + 1, budget)?,
+        ))
+    }).collect::<R<Vec<(P, P)>>>();
+    active.pop();
+    Ok(if counter { P::Counter(items?) } else { P::Dict(items?) })
+}
+
+fn snap(o: &Obj) -> R<P> {
+    let mut budget = (MAX_SNAP_NODES, MAX_SNAP_BYTES);
+    snap_obj(o, &mut Vec::new(), 0, &mut budget)
+}
+
+/// 깊은 중첩 값의 drop 재귀가 스택을 넘기지 않도록 자식을 작업 목록으로 풀어 버린다 (#910).
+impl Drop for Obj {
+    fn drop(&mut self) {
+        fn drain(o: &mut Obj, work: &mut Vec<Obj>) {
+            match o {
+                Obj::Tuple(rc) if Rc::strong_count(rc) == 1 => {
+                    if let Some(v) = Rc::get_mut(rc) {
+                        work.append(v);
+                    }
+                }
+                Obj::List(rc) if Rc::strong_count(rc) == 1 => {
+                    if let Some(cell) = Rc::get_mut(rc) {
+                        if let Ok(mut v) = cell.try_borrow_mut() {
+                            work.append(&mut v);
+                        }
+                    }
+                }
+                Obj::Dict(rc) | Obj::Counter(rc) if Rc::strong_count(rc) == 1 => {
+                    if let Some(cell) = Rc::get_mut(rc) {
+                        if let Ok(mut v) = cell.try_borrow_mut() {
+                            for (k, val) in v.drain(..) {
+                                work.push(k);
+                                work.push(val);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut work: Vec<Obj> = Vec::new();
+        drain(self, &mut work);
+        while let Some(mut o) = work.pop() {
+            drain(&mut o, &mut work);
+        }
+    }
+}
+
 /// 파이썬 pickle 의 부분집합을 읽는다(색인처럼 None·bool·int·float·str·tuple·list·dict 만 든 것).
 /// 모르는 op 를 만나면 오류(부르는 쪽은 빈 색인으로 본다: 파이썬도 읽지 못하면 빈 색인).
+///
+/// #910: 메모와 스택은 공유 참조(`Rc`)를 든다. 예전처럼 MEMOIZE·BINPUT·BINGET 마다 값을 깊이 복제하면
+/// 빈 목록 하나를 40번 복제하는 수백 바이트짜리 피클이 2^40 개 잎을 할당하려다 OOM 으로 죽었다.
+/// 여기서는 값·항목 수를 예산으로 세어 넘치면 오류를 돌려주고, 최종 `P` 나무는 깊이·노드·바이트 상한
+/// 안에서만 만든다. 깊은 사슬과 순환 참조의 해제는 반복 작업 목록으로 처리한다.
 pub fn loads(data: &[u8]) -> R<P> {
     enum S {
-        V(P),
+        V(Obj),
         Mark,
     }
     let mut st: Vec<S> = vec![];
-    let mut memo: HashMap<u32, P> = HashMap::new();
+    let mut memo: HashMap<u32, Obj> = HashMap::new();
+    // 만든 값·저장 항목의 수. 스택·용기가 들고 있는 참조를 모두 센다.
+    let mut alloc: usize = 0;
+    let mut charge = |n: usize| -> R<()> {
+        alloc = alloc.checked_add(n).ok_or_else(|| "pickle: too many objects".to_string())?;
+        if alloc > MAX_OBJ_ALLOC {
+            return Err("pickle: too many objects".into());
+        }
+        Ok(())
+    };
+    let memo_put = |memo: &mut HashMap<u32, Obj>, k: u32, v: Obj| -> R<()> {
+        if !memo.contains_key(&k) && memo.len() >= MAX_MEMO_ENTRIES {
+            return Err("pickle: too many memo entries".into());
+        }
+        memo.insert(k, v);
+        Ok(())
+    };
     let mut i = 0usize;
     let take = |i: &mut usize, n: usize| -> R<&[u8]> {
         if *i + n > data.len() {
@@ -445,7 +633,7 @@ pub fn loads(data: &[u8]) -> R<P> {
         *i += n;
         Ok(s)
     };
-    fn pop_mark(st: &mut Vec<S>) -> R<Vec<P>> {
+    fn pop_mark(st: &mut Vec<S>) -> R<Vec<Obj>> {
         let mut out = vec![];
         loop {
             match st.pop() {
@@ -457,7 +645,7 @@ pub fn loads(data: &[u8]) -> R<P> {
         out.reverse();
         Ok(out)
     }
-    fn pop_v(st: &mut Vec<S>) -> R<P> {
+    fn pop_v(st: &mut Vec<S>) -> R<Obj> {
         match st.pop() {
             Some(S::V(v)) => Ok(v),
             _ => Err("pickle: value expected".into()),
@@ -472,21 +660,36 @@ pub fn loads(data: &[u8]) -> R<P> {
             0x95 => {
                 take(&mut i, 8)?;
             } // FRAME
-            b'.' => return pop_v(&mut st),
-            b'N' => st.push(S::V(P::None)),
-            0x88 => st.push(S::V(P::Bool(true))),
-            0x89 => st.push(S::V(P::Bool(false))),
+            b'.' => {
+                let root = pop_v(&mut st)?;
+                return snap(&root);
+            }
+            b'N' => {
+                charge(1)?;
+                st.push(S::V(Obj::None))
+            }
+            0x88 => {
+                charge(1)?;
+                st.push(S::V(Obj::Bool(true)))
+            }
+            0x89 => {
+                charge(1)?;
+                st.push(S::V(Obj::Bool(false)))
+            }
             b'K' => {
                 let v = take(&mut i, 1)?[0];
-                st.push(S::V(P::Int(v as i64)))
+                charge(1)?;
+                st.push(S::V(Obj::Int(v as i64)))
             }
             b'M' => {
                 let v = take(&mut i, 2)?;
-                st.push(S::V(P::Int(u16::from_le_bytes([v[0], v[1]]) as i64)))
+                charge(1)?;
+                st.push(S::V(Obj::Int(u16::from_le_bytes([v[0], v[1]]) as i64)))
             }
             b'J' => {
                 let v = take(&mut i, 4)?;
-                st.push(S::V(P::Int(i32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64)))
+                charge(1)?;
+                st.push(S::V(Obj::Int(i32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64)))
             }
             0x8a => {
                 let n = take(&mut i, 1)?[0] as usize;
@@ -501,11 +704,13 @@ pub fn loads(data: &[u8]) -> R<P> {
                 if n > 0 && n < 8 && v[n - 1] & 0x80 != 0 {
                     x -= 1i64 << (8 * n);
                 }
-                st.push(S::V(P::Int(x)))
+                charge(1)?;
+                st.push(S::V(Obj::Int(x)))
             }
             b'G' => {
                 let v = take(&mut i, 8)?;
-                st.push(S::V(P::Float(f64::from_be_bytes(v.try_into().unwrap()))))
+                charge(1)?;
+                st.push(S::V(Obj::Float(f64::from_be_bytes(v.try_into().unwrap()))))
             }
             0x8c | b'X' | 0x8d => {
                 let n = match op {
@@ -514,9 +719,13 @@ pub fn loads(data: &[u8]) -> R<P> {
                     _ => u64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap()) as usize,
                 };
                 let s = std::str::from_utf8(take(&mut i, n)?).map_err(|e| e.to_string())?;
-                st.push(S::V(P::Str(s.to_string())))
+                charge(1)?;
+                st.push(S::V(Obj::Str(Rc::from(s))))
             }
-            b')' => st.push(S::V(P::Tuple(vec![]))),
+            b')' => {
+                charge(1)?;
+                st.push(S::V(Obj::Tuple(Rc::new(vec![]))))
+            }
             0x85 | 0x86 | 0x87 => {
                 let n = (op - 0x84) as usize;
                 let mut v = vec![];
@@ -524,44 +733,56 @@ pub fn loads(data: &[u8]) -> R<P> {
                     v.push(pop_v(&mut st)?);
                 }
                 v.reverse();
-                st.push(S::V(P::Tuple(v)))
+                charge(n + 1)?;
+                st.push(S::V(Obj::Tuple(Rc::new(v))))
             }
             b'(' => st.push(S::Mark),
             b't' => {
                 let v = pop_mark(&mut st)?;
-                st.push(S::V(P::Tuple(v)))
+                charge(v.len() + 1)?;
+                st.push(S::V(Obj::Tuple(Rc::new(v))))
             }
-            b']' => st.push(S::V(P::List(vec![]))),
-            b'}' => st.push(S::V(P::Dict(vec![]))),
+            b']' => {
+                charge(1)?;
+                st.push(S::V(Obj::List(Rc::new(RefCell::new(vec![])))))
+            }
+            b'}' => {
+                charge(1)?;
+                st.push(S::V(Obj::Dict(Rc::new(RefCell::new(vec![])))))
+            }
             b'a' => {
                 let x = pop_v(&mut st)?;
+                charge(1)?;
                 match st.last_mut() {
-                    Some(S::V(P::List(l))) => l.push(x),
+                    Some(S::V(Obj::List(l))) => l.borrow_mut().push(x),
                     _ => return Err("pickle: append".into()),
                 }
             }
             b'e' => {
                 let xs = pop_mark(&mut st)?;
+                charge(xs.len())?;
                 match st.last_mut() {
-                    Some(S::V(P::List(l))) => l.extend(xs),
+                    Some(S::V(Obj::List(l))) => l.borrow_mut().extend(xs),
                     _ => return Err("pickle: appends".into()),
                 }
             }
             b's' => {
                 let v = pop_v(&mut st)?;
                 let k = pop_v(&mut st)?;
+                charge(2)?;
                 match st.last_mut() {
-                    Some(S::V(P::Dict(d))) => d.push((k, v)),
+                    Some(S::V(Obj::Dict(d))) => d.borrow_mut().push((k, v)),
                     _ => return Err("pickle: setitem".into()),
                 }
             }
             b'u' => {
                 let xs = pop_mark(&mut st)?;
+                charge(xs.len())?;
                 match st.last_mut() {
-                    Some(S::V(P::Dict(d))) => {
+                    Some(S::V(Obj::Dict(d))) => {
                         let mut it = xs.into_iter();
                         while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                            d.push((k, v));
+                            d.borrow_mut().push((k, v));
                         }
                     }
                     _ => return Err("pickle: setitems".into()),
@@ -573,7 +794,8 @@ pub fn loads(data: &[u8]) -> R<P> {
                     Some(S::V(v)) => v.clone(),
                     _ => return Err("pickle: memoize".into()),
                 };
-                memo.insert(memo.len() as u32, v);
+                let k = memo.len() as u32;
+                memo_put(&mut memo, k, v)?;
             }
             b'q' => {
                 let k = take(&mut i, 1)?[0] as u32;
@@ -581,7 +803,7 @@ pub fn loads(data: &[u8]) -> R<P> {
                     Some(S::V(v)) => v.clone(),
                     _ => return Err("pickle: put".into()),
                 };
-                memo.insert(k, v);
+                memo_put(&mut memo, k, v)?;
             }
             b'r' => {
                 let k = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
@@ -589,40 +811,50 @@ pub fn loads(data: &[u8]) -> R<P> {
                     Some(S::V(v)) => v.clone(),
                     _ => return Err("pickle: put".into()),
                 };
-                memo.insert(k, v);
+                memo_put(&mut memo, k, v)?;
             }
             b'h' => {
                 let k = take(&mut i, 1)?[0] as u32;
-                st.push(S::V(memo.get(&k).cloned().ok_or("pickle: memo")?))
+                let v = memo.get(&k).cloned().ok_or("pickle: memo")?;
+                charge(1)?;
+                st.push(S::V(v))
             }
             b'j' => {
                 let k = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
-                st.push(S::V(memo.get(&k).cloned().ok_or("pickle: memo")?))
+                let v = memo.get(&k).cloned().ok_or("pickle: memo")?;
+                charge(1)?;
+                st.push(S::V(v))
             }
             0x93 => {
                 // STACK_GLOBAL: module, name
                 let name = pop_v(&mut st)?;
                 let module = pop_v(&mut st)?;
-                st.push(S::V(P::Tuple(vec![P::Str("__global__".into()), module, name])));
+                charge(3)?;
+                st.push(S::V(Obj::Tuple(Rc::new(vec![Obj::Str(Rc::from("__global__")), module, name]))));
             }
             b'R' => {
                 // REDUCE: callable, args_tuple
                 let args = pop_v(&mut st)?;
                 let func = pop_v(&mut st)?;
-                match (&func, args) {
-                    (P::Tuple(g), P::Tuple(mut a))
-                        if g.len() == 3
-                            && g[0] == P::Str("__global__".into())
-                            && g[1] == P::Str("collections".into())
-                            && g[2] == P::Str("Counter".into())
-                            && a.len() == 1 =>
-                    {
-                        match a.pop().unwrap() {
-                            P::Dict(items) => st.push(S::V(P::Counter(items))),
-                            _ => return Err("pickle: Counter arg is not dict".into()),
-                        }
+                let is_counter = match (&func, &args) {
+                    (Obj::Tuple(g), Obj::Tuple(a)) if g.len() == 3 && a.len() == 1 => {
+                        matches!((&g[0], &g[1], &g[2]),
+                            (Obj::Str(s0), Obj::Str(s1), Obj::Str(s2))
+                            if &**s0 == "__global__" && &**s1 == "collections" && &**s2 == "Counter")
                     }
-                    _ => return Err("pickle: unsupported REDUCE".into()),
+                    _ => false,
+                };
+                if !is_counter {
+                    return Err("pickle: unsupported REDUCE".into());
+                }
+                let Obj::Tuple(a) = &args else { unreachable!() };
+                match &a[0] {
+                    Obj::Dict(items) => {
+                        let cloned = items.borrow().clone();
+                        charge(cloned.len() * 2 + 1)?;
+                        st.push(S::V(Obj::Counter(Rc::new(RefCell::new(cloned)))));
+                    }
+                    _ => return Err("pickle: Counter arg is not dict".into()),
                 }
             }
             _ => return Err(format!("pickle: unsupported op 0x{op:02x}")),
@@ -640,7 +872,7 @@ pub struct Index {
 impl Index {
     pub fn load(path: &Path, ver: &P) -> Index {
         let mut map = indexmap::IndexMap::new();
-        if let Ok(data) = std::fs::read(path) {
+        if let Ok(data) = read_capped(path) {
             if let Ok(P::Tuple(t)) = loads(&data) {
                 if t.len() == 2 && &t[0] == ver {
                     if let P::Dict(d) = &t[1] {
