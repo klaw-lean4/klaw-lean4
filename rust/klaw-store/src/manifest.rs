@@ -83,6 +83,13 @@ pub struct StoreManifest {
     pub abbreviations_file: Option<String>,
     #[serde(default)]
     pub abbreviations_sha256: Option<String>,
+    /// 판례 메타데이터(`cases.v{N}.jsonl`, #922). 없는 세대(구 세대·메타 미적재)는 `None`.
+    #[serde(default)]
+    pub cases_file: Option<String>,
+    #[serde(default)]
+    pub cases_sha256: Option<String>,
+    #[serde(default)]
+    pub cases_count: usize,
     #[serde(default)]
     pub ingest_fingerprint: Option<String>,
 }
@@ -106,6 +113,7 @@ pub struct ExtraStoreFiles<'a> {
     pub unit_surfaces_bytes: Option<&'a [u8]>,
     pub unit_surfaces_prewritten: Option<(String, String)>,
     pub abbreviations_bytes: Option<&'a [u8]>,
+    pub cases_bytes: Option<(usize, &'a [u8])>,
     pub ingest_fingerprint: Option<String>,
 }
 
@@ -292,6 +300,16 @@ pub fn commit_generation_full(
         None => (None, None),
     };
 
+    let (cases_file, cases_sha256, cases_count) = match extra.cases_bytes {
+        Some((cnt, bytes)) => {
+            let cf = format!("cases.{gen_prefix}.jsonl");
+            let csha = sha256_bytes(bytes);
+            write_fsync(&store_dir.join(&cf), bytes)?;
+            (Some(cf), Some(csha), cnt)
+        }
+        None => (None, None, 0),
+    };
+
     let manifest = StoreManifest {
         version,
         snap_date: graph.snap_date.clone(),
@@ -325,6 +343,9 @@ pub fn commit_generation_full(
         unit_surfaces_sha256,
         abbreviations_file,
         abbreviations_sha256,
+        cases_file,
+        cases_sha256,
+        cases_count,
         ingest_fingerprint: extra.ingest_fingerprint,
     };
 
@@ -429,6 +450,7 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
         &m.conflicts_file,
         &m.unit_surfaces_file,
         &m.abbreviations_file,
+        &m.cases_file,
     ]
     .into_iter()
     .flatten()
@@ -470,6 +492,7 @@ pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView
         &m.conflicts_file,
         &m.unit_surfaces_file,
         &m.abbreviations_file,
+        &m.cases_file,
     ]
     .into_iter()
     .flatten()
@@ -542,6 +565,7 @@ fn precheck_store_files(store_dir: &Path, m: &StoreManifest) -> Result<(), Strin
         &m.conflicts_file,
         &m.unit_surfaces_file,
         &m.abbreviations_file,
+        &m.cases_file,
     ]
     .into_iter()
     .flatten()
@@ -1038,6 +1062,7 @@ fn verify_store_artifacts(store_dir: &Path, m: &StoreManifest) -> Result<(), Str
         &m.abbreviations_file,
         &m.abbreviations_sha256,
     )?;
+    check_optional_pair(store_dir, "cases", &m.cases_file, &m.cases_sha256)?;
 
     Ok(())
 }

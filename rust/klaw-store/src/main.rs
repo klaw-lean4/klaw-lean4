@@ -2,14 +2,14 @@
 //! - `klaw-store verify [--store] <STORE_DIR>`
 //! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]`
 
-use klaw_store::ingest::{ingest_build_dir, merge_sub_stores};
+use klaw_store::ingest::{ingest_build_dir_with_case_meta, merge_sub_stores};
 use klaw_store::manifest::verify_store;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
     );
 }
 
@@ -40,7 +40,8 @@ fn main() -> ExitCode {
                         m.ext_sentinels_count,
                         m.unique_units_count,
                         m.norms_count,
-                        m.conflicts_count
+                        m.conflicts_count,
+                        m.cases_count
                     );
                     ExitCode::SUCCESS
                 }
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
             let mut store_dir: Option<String> = None;
             let mut snap_date: Option<String> = None;
             let mut abrv_file: Option<String> = None;
+            let mut case_meta_dir: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -74,6 +76,10 @@ fn main() -> ExitCode {
                         abrv_file = Some(args[i + 1].clone());
                         i += 2;
                     }
+                    "--case-meta-dir" if i + 1 < args.len() => {
+                        case_meta_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
                     other => {
                         eprintln!("알 수 없는 인자: {other}");
                         usage();
@@ -89,10 +95,15 @@ fn main() -> ExitCode {
                 let _ = std::fs::create_dir_all(&sdir);
                 let _ = std::fs::copy(af, Path::new(&sdir).join("_ls_abrv.jsonl"));
             }
-            match ingest_build_dir(Path::new(&bout), Path::new(&sdir), snap_date.as_deref()) {
+            match ingest_build_dir_with_case_meta(
+                Path::new(&bout),
+                Path::new(&sdir),
+                snap_date.as_deref(),
+                case_meta_dir.as_deref().map(Path::new),
+            ) {
                 Ok(m) => {
                     println!(
-                        "klaw-store ingest OK (v{}, laws={}, arts={}, edges={}, units={}/{}, norms={}, conflicts={})",
+                        "klaw-store ingest OK (v{}, laws={}, arts={}, edges={}, units={}/{}, norms={}, conflicts={}, cases={})",
                         m.version,
                         m.laws_count,
                         m.arts_count,
@@ -100,7 +111,8 @@ fn main() -> ExitCode {
                         m.unique_units_count,
                         m.total_units_count,
                         m.norms_count,
-                        m.conflicts_count
+                        m.conflicts_count,
+                        m.cases_count
                     );
                     ExitCode::SUCCESS
                 }
@@ -158,7 +170,7 @@ fn main() -> ExitCode {
             match merge_sub_stores(&subs, Path::new(&sdir), snap_date.as_deref()) {
                 Ok(m) => {
                     println!(
-                        "klaw-store merge OK (v{}, laws={}, arts={}, edges={}, ext={}, units={}/{}, norms={}, conflicts={})",
+                        "klaw-store merge OK (v{}, laws={}, arts={}, edges={}, ext={}, units={}/{}, norms={}, conflicts={}, cases={})",
                         m.version,
                         m.laws_count,
                         m.arts_count,
@@ -167,7 +179,8 @@ fn main() -> ExitCode {
                         m.unique_units_count,
                         m.total_units_count,
                         m.norms_count,
-                        m.conflicts_count
+                        m.conflicts_count,
+                        m.cases_count
                     );
                     ExitCode::SUCCESS
                 }
