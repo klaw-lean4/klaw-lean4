@@ -1140,14 +1140,46 @@ pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
 }
 
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
     if let Some(p) = path.parent() {
-        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
     }
+    // 임시 파일은 고유 이름으로 O_EXCL 로 연다. 고정 이름이면 미리 심은 심볼릭 링크를
+    // 따라가 대상을 절삭하거나, 같은 프로세스의 다른 스레드와 겹친다.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
-    fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let mut created = false;
+    let res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        // create_new(O_EXCL)는 심볼릭 링크가 이미 있어도 실패하므로 링크를 따라가지 않는다.
+        opts.write(true).create_new(true);
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        created = true;
+        #[cfg(unix)]
+        if let Ok(m) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o7777))
+                .map_err(|e| e.to_string())?;
+        }
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        if let Some(p) = path.parent() {
+            if let Ok(df) = fs::File::open(p) {
+                let _ = df.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() && created {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn upsert(path: &Path, row: &Value) -> Result<(), String> {

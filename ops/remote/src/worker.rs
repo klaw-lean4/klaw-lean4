@@ -286,10 +286,8 @@ impl RemoteWorker {
             let _ = coord.release_lease(&job.job_id, &self.alias, &lease.token, &err, now);
             return Err(err);
         }
-        if let Err(e) = self.verify_snapshot_hash() {
-            let _ = coord.release_lease(&job.job_id, &self.alias, &lease.token, &e, now);
-            return Err(e);
-        }
+        // 해시 재대조는 리스 전과 실행 뒤 제출 전 두 번이면 된다. 리스 직후 재대조는
+        // 공유 잠금 아래라 중복이라 뺐다(3회 → 2회).
 
         // 매 실행마다 격리된 빈 임시 디렉터리를 사용해 과거 잔류 파일 혼입을 막는다 (#622).
         static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

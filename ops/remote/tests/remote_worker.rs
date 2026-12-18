@@ -144,6 +144,12 @@ fn test_277_cas_resume_buffer_and_determinism() {
     let fin = store.finalize_upload("up1", "p00", &sha_a, "worker-a");
     assert!(fin.ok && fin.status == "stored" && store.has_blob(&sha_a));
 
+    // 완료된 upload_id 에 늦은 청크가 오면 오류이고 빈 .part 가 남지 않는다.
+    assert!(store.append_chunk("up1", data_a.len() as u64, b"late").is_err());
+    assert_eq!(store.upload_offset("up1"), 0);
+    let parts: Vec<_> = fs::read_dir(td.path().join("cas/uploads")).unwrap().flatten().collect();
+    assert!(parts.is_empty(), "late chunk left part files: {parts:?}");
+
     let dup = store.put_result("p00", &data_a, &sha_a, "worker-b");
     assert!(dup.ok && dup.status == "deduplicated" && dup.shas.len() == 1);
 

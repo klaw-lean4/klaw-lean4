@@ -201,12 +201,6 @@ fn load_cgm_items(
                 catalog.display()
             ));
         }
-        // 같은 serial 이 다른 메타데이터로 두 번 있으면 두 태스크가 같은 staging 파일을
-        // rename 으로 경합해 결과가 비결정적이고 OK 가 두 번 세어진다 (#911).
-        if !seen.insert(serial.clone()) {
-            dup += 1;
-            continue;
-        }
         let dst = staging_xml_path(staging, &serial)?;
         if is_valid_nts_xml(&dst, "CgmExpcService") {
             continue;
@@ -217,8 +211,16 @@ fn load_cgm_items(
             .map(str::to_string)
             .or_else(|| link_map.get(&serial).cloned());
         let Some(dcm_id) = link_opt.as_deref().and_then(extract_dcm_id) else {
+            // 채택이 확정되기 전에는 serial 을 등록하지 않는다. 링크 없는 첫 행이
+            // 뒤의 정상 행까지 스킵시켜 본문이 조용히 누락되면 안 된다.
             continue;
         };
+        // 같은 serial 이 다른 메타데이터로 두 번 있으면 두 태스크가 같은 staging 파일을
+        // rename 으로 경합해 결과가 비결정적이고 OK 가 두 번 세어진다 (#911).
+        if !seen.insert(serial.clone()) {
+            dup += 1;
+            continue;
+        }
         let meta = CgmMeta {
             org_code: d
                 .get("org_code")

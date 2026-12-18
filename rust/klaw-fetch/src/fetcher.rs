@@ -1177,8 +1177,34 @@ pub async fn run_target(
     std::fs::create_dir_all(&out_dir)?;
     // 같은 스냅샷에 두 수집 과정이 겹치면 status·catalog·본문 캐시 삭제가 서로를 덮어쓴다.
     // 스냅샷 디렉터리 단위 배타 잠금으로 전체 실행을 직렬화한다 (#911).
-    let _snapshot_lock =
-        crate::fsutil::lock_exclusive_file_async(cfg.snapshot.join(".fetch.lock")).await?;
+    // 잠금 대기는 종료 신호를 보며 블로킹 풀에서 한다: 동기 flock 으로 기다리면
+    // SIGINT/SIGTERM 을 받아도 앞 프로세스가 끝날 때까지 종료하지 못하고,
+    // 같은 스냅샷 동시 태스크에서는 Tokio 워커가 막힌다.
+    let lock_path = cfg.snapshot.join(".fetch.lock");
+    let shutdown_wait = shutdown.clone();
+    let snapshot_lock = tokio::task::spawn_blocking(move || {
+        crate::fsutil::lock_exclusive_file_cancellable(&lock_path, &shutdown_wait)
+    })
+    .await
+    .map_err(|e| anyhow!("snapshot lock task: {e}"))??;
+    let Some(_snapshot_lock) = snapshot_lock else {
+        let msg = format!("target {} interrupted while waiting for snapshot lock", spec.dir_name);
+        let _ = status
+            .update(
+                spec.dir_name,
+                serde_json::json!({
+                    "phase": "interrupted",
+                    "interrupted": true,
+                    "error": &msg,
+                }),
+            )
+            .await;
+        return Err(anyhow::Error::new(TargetRunError {
+            message: msg,
+            pure_interrupt: true,
+            status_recorded: true,
+        }));
+    };
 
     if shutdown.load(Ordering::Relaxed) {
         let msg = format!("target {} interrupted before start", spec.dir_name);

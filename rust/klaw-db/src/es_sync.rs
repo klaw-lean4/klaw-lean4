@@ -72,7 +72,15 @@ fn consumer_lock_path_in(dir: &std::path::Path, consumer: &str) -> std::path::Pa
     for b in h.iter().take(12) {
         hex.push_str(&format!("{b:02x}"));
     }
-    dir.join(format!("klaw-es-sync-{hex}.lock"))
+    // 기본 임시 디렉터리는 다중 UID 가 공유한다. 파일 이름에 UID 를 넣지 않으면
+    // 먼저 만든 다른 UID 의 파일 때문에 fs.protected_regular 로 영구 EACCES 가 된다.
+    // UID 가 다르면 잠금도 갈리므로, 계정을 넘나드는 직렬화가 필요하면
+    // KLAW_ES_SYNC_LOCK_DIR 을 공유 디렉터리로 지정해야 한다(네임스페이스 간도 마찬가지).
+    #[cfg(unix)]
+    let uid = unsafe { libc_getuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    dir.join(format!("klaw-es-sync-{uid}-{hex}.lock"))
 }
 
 fn consumer_lock_path(consumer: &str) -> Result<std::path::PathBuf> {
@@ -126,6 +134,15 @@ fn open_lock_file_no_follow(path: &std::path::Path) -> Result<std::fs::File> {
     bail!("잠금 파일 {} 를 안전하게 열지 못했습니다", path.display())
 }
 
+#[cfg(unix)]
+fn libc_getuid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(test)]
 fn try_acquire_consumer_lock(consumer: &str) -> Result<Option<SyncRunLock>> {
     check_consumer(consumer)?;
     let path = consumer_lock_path(consumer)?;
