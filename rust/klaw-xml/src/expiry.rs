@@ -483,7 +483,10 @@ pub fn expiry_clauses(root: El, info: Option<El>, articles: &[Art], units: &[El]
                     };
                     let replace = match best.get(&t) {
                         None => true,
-                        Some(cur) => (cur.expires, cur.prom) < (row.expires, row.prom),
+                        // 같은 조항을 가리키는 기한이 여럿이면 나중에 공포된 개정이 이긴다.
+                        // 기한이 긴 쪽을 남기면 기한을 앞당기는 개정(단축)이 사라진다 (#843).
+                        // 같은 부칙 안에서 겹치면 짧은 기한을 택한다.
+                        Some(cur) => row.prom > cur.prom || (row.prom == cur.prom && row.expires < cur.expires),
                     };
                     if replace {
                         best.insert(t, row);
@@ -589,6 +592,54 @@ mod tests {
         let law = parse_law_bytes("test_771.xml", xml.as_bytes(), false, None, false).expect("law parsed");
         assert!(law.expiry.targets.is_empty());
         assert!(law.expiry.skipped.iter().any(|s| s.why == "noDate"));
+    }
+
+    #[test]
+    fn expiry_keeps_shortening_amendment_from_latest_promulgation_843() {
+        let xml = |first: &str, second: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999843</법령ID>
+    <법령명_한글>단축기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>10</조문번호>
+      <조문내용>제10조(시험) 사용자는 기준을 지켜야 한다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20200101</부칙공포일자>
+      <부칙내용>부칙 &lt;제1호, 2020. 1. 1.&gt; 제2조(유효기간) 제10조의 개정규정은 {first}까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+    <부칙단위>
+      <부칙공포일자>20240101</부칙공포일자>
+      <부칙내용>부칙 &lt;제2호, 2024. 1. 1.&gt; 제2조(유효기간) 제10조의 개정규정은 {second}까지 효력을 가진다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#
+            )
+        };
+        // 뒤에 공포된 개정이 기한을 앞당긴 경우(단축)는 단축된 기한을 남긴다.
+        let shortened = xml("2030년 12월 31일", "2025년 6월 30일");
+        let law = parse_law_bytes("test_843.xml", shortened.as_bytes(), false, None, false).expect("law parsed");
+        assert_eq!(law.expiry.targets.len(), 1);
+        let t = &law.expiry.targets[0];
+        assert_eq!(t.expires, [2025, 6, 30], "늦게 공포된 단축 개정이 이겨야 한다");
+        assert_eq!(t.prom, [2024, 1, 1]);
+
+        // 반대 방향(뒤의 개정이 기한을 늘림)도 최신 공포일을 따른다.
+        let lengthened = xml("2025년 6월 30일", "2030년 12월 31일");
+        let law2 = parse_law_bytes("test_843b.xml", lengthened.as_bytes(), false, None, false).expect("law parsed");
+        assert_eq!(law2.expiry.targets.len(), 1);
+        assert_eq!(law2.expiry.targets[0].expires, [2030, 12, 31]);
+        assert_eq!(law2.expiry.targets[0].prom, [2024, 1, 1]);
     }
 }
 

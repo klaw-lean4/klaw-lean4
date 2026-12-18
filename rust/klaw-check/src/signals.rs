@@ -309,16 +309,37 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                 let t = x.as_array().filter(|t| t.len() == 4).ok_or("add_signals 항목이 4짝이 아니다")?;
                 let kind = t[1].as_str().ok_or("add_signals 종류")?;
                 let info = t[2].as_object().ok_or("add_signals 내용")?;
+                // 부칙공포일자는 달력에 있는 YYYYMMDD 문자열이거나, 모르면 null 이다.
+                // 빈 문자열·부분 날짜를 조용히 addendum_date 로 내보내지 않는다 (#843).
+                let add_date = match &t[0] {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => {
+                        return Err("add_signals 의 부칙공포일자가 빈 문자열이다(모르면 null 이어야 한다)".into())
+                    }
+                    Value::String(s) => {
+                        let ok = s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit());
+                        let ymd = ok.then(|| (s[0..4].parse::<i64>().unwrap_or(0), s[4..6].parse::<i64>().unwrap_or(0), s[6..8].parse::<i64>().unwrap_or(0)));
+                        match ymd {
+                            Some((y, m, d)) if y >= 1 && (1..=12).contains(&m) && (1..=days_in(y, m)).contains(&d) => Some(s.clone()),
+                            _ => return Err(format!("add_signals 의 부칙공포일자가 달력 날짜가 아니다: '{s}'")),
+                        }
+                    }
+                    other => return Err(format!("add_signals 의 부칙공포일자가 문자열도 null 도 아니다: {other}")),
+                };
                 let mut o = base(kind);
                 o.insert("art".into(), 0.into());
                 o.insert("para".into(), 0.into());
                 o.insert("item".into(), 0.into());
-                o.insert("addendum_date".into(), t[0].clone());
+                o.insert("addendum_date".into(), add_date.clone().map(Value::String).unwrap_or(Value::Null));
                 for (k, v) in info {
                     o.insert(k.clone(), v.clone());
                 }
                 o.insert("quote".into(), t[3].clone());
-                o.insert("msg".into(), s(&format!("부칙({}): {}", py_str(&t[0])?, sig_msg(kind, info)?)));
+                let day = match &add_date {
+                    Some(d) => d.clone(),
+                    None => "공포일자 미상".to_string(),
+                };
+                o.insert("msg".into(), s(&format!("부칙({day}): {}", sig_msg(kind, info)?)));
                 out.push(o);
             }
         }
@@ -393,5 +414,23 @@ mod tests {
         assert_eq!(k, ["citeOrder", "invalidDate", "invalidDate", "repeatedWord", "repeatedWord"]);
         assert_eq!(days_in(1900, 2), 28);
         assert_eq!(days_in(2000, 2), 29);
+    }
+
+    #[test]
+    fn add_signal_unknown_date_is_null_and_bad_dates_are_rejected_843() {
+        let sig = |date: Value| {
+            serde_json::json!([date, "repeatedWord", {"word": "및"}, "및 및"])
+        };
+        let out = signal_faults("1", "시험법", &[], &serde_json::json!([sig(Value::Null)])).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["addendum_date"], Value::Null);
+        assert!(out[0]["msg"].as_str().unwrap().contains("공포일자 미상"), "{out:?}");
+
+        let ok = signal_faults("1", "시험법", &[], &serde_json::json!([sig(serde_json::json!("20240229"))])).unwrap();
+        assert_eq!(ok[0]["addendum_date"], serde_json::json!("20240229"));
+        for bad in [serde_json::json!(""), serde_json::json!("2024"), serde_json::json!("20240230"), serde_json::json!(20240101)] {
+            let v = serde_json::json!([sig(bad.clone())]);
+            assert!(signal_faults("1", "시험법", &[], &v).is_err(), "{bad:?}");
+        }
     }
 }
