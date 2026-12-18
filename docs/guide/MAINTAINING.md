@@ -59,7 +59,7 @@ keywords:
 ## 5. PDF 만들기
 
 - 필요: pandoc 3.x, XeLaTeX(TeX Live, MiKTeX 또는 TinyTeX). 추가 LaTeX 패키지 없이 기본 묶음에 있는 `fontspec`, `fancyvrb`, `xcolor`, `etoolbox`만 씁니다. `xelatex`이 PATH에 없으면 빌드 스크립트가 흔한 TinyTeX 위치를 찾아 봅니다.
-- 글꼴 기본값: Windows는 맑은 고딕(본문)·Consolas(코드)·굴림체(코드 속 한글)·Segoe UI Symbol(기호), macOS는 Apple SD 산돌고딕 Neo·Menlo, Linux는 Noto Sans CJK KR·DejaVu Sans Mono·Noto Sans Mono CJK KR. 바꾸려면 `--main-font`, `--mono-font`, `--hanmono-font`, `--sym-font` 또는 같은 뜻의 환경변수(`GUIDE_MAIN_FONT` 등)를 씁니다.
+- 글꼴 기본값: Windows는 맑은 고딕(본문)·Consolas(코드)·굴림체(코드 속 한글)·Segoe UI Symbol(기호), macOS는 Apple SD 산돌고딕 Neo·Menlo, Linux는 Noto Sans CJK KR·DejaVu Sans Mono·Noto Sans Mono CJK KR. 바꾸려면 `--main-font`, `--mono-font`, `--hanmono-font`, `--sym-font` 또는 같은 뜻의 환경변수(`GUIDE_MAIN_FONT` 등)를 씁니다. 명령줄 인자가 환경변수보다 먼저이며, 글꼴을 쓰지 않는 `--md-only` 는 글꼴 환경변수를 검사하지 않습니다(#903).
 - 한국어 판은 어절(띄어쓰기) 단위로만 줄을 나눕니다. 코드 블록의 긴 줄은 92칸(한글 2칸)에서 접힙니다.
 - `pdf/manifest.json`에는 원문 해시가 남습니다. 원문을 고치고 PDF를 다시 만들지 않으면 `guide_check`가 경고합니다.
 

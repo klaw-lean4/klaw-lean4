@@ -9,6 +9,82 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CONF="${HOME}/.config/klaw/copilot-runner.env"
 if [ -r "$CONF" ]; then . "$CONF"; fi
 
+# queue.env 의 값을 klaw-queue 와 같은 규칙으로 읽는다(#903):
+# 인용부호 밖 '#'부터 주석, 공백으로 여러 대입 분리, 따옴표 제거, $VAR·${VAR} 환경변수 확장, 뒤 줄 덮어쓰기.
+qenv_expand() {
+  local s="$1" out="" i=0 len=${#1} ch rest name
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:i:1}"
+    if [ "$ch" = '$' ]; then
+      rest="${s:i+1}"
+      if [[ "$rest" =~ ^\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; then
+        name="${BASH_REMATCH[1]}"
+        i=$((i + 1 + ${#BASH_REMATCH[0]}))
+        if [ -n "${!name+x}" ]; then out+="${!name}"; fi
+        continue
+      elif [[ "$rest" =~ ^([A-Za-z_][A-Za-z0-9_]*) ]]; then
+        name="${BASH_REMATCH[1]}"
+        i=$((i + 1 + ${#BASH_REMATCH[0]}))
+        if [ -n "${!name+x}" ]; then out+="${!name}"; fi
+        continue
+      fi
+      i=$((i + 1))
+      continue
+    fi
+    out+="$ch"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+queue_env_get() {
+  local key="$1" f line i ch quote tok k v found_set=0 found="" qbin qreal
+  local -a files=() tokens=()
+  # klaw-queue 와 같은 순서: 실행 파일(심링크는 실제 경로) 옆 queue.env → 사용자 queue.env.
+  qbin="$(command -v klaw-queue 2>/dev/null || true)"
+  if [ -n "$qbin" ]; then
+    qreal="$(readlink -f "$qbin" 2>/dev/null || printf '%s' "$qbin")"
+    files+=("$(dirname "$qreal")/queue.env")
+  fi
+  if [ -n "${KLAW_QUEUE_ENV:-}" ]; then files+=("$KLAW_QUEUE_ENV"); else files+=("$HOME/.config/klaw/queue.env"); fi
+  for f in "${files[@]}"; do
+    [ -r "$f" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      tokens=(); tok=""; quote=""
+      for ((i = 0; i < ${#line}; i++)); do
+        ch="${line:i:1}"
+        if [ -n "$quote" ]; then
+          if [ "$ch" = "$quote" ]; then quote=""; else tok+="$ch"; fi
+        elif [ "$ch" = "'" ] || [ "$ch" = '"' ]; then
+          quote="$ch"
+        elif [ "$ch" = '#' ]; then
+          break
+        elif [[ "$ch" =~ [[:space:]] ]]; then
+          if [ -n "$tok" ]; then tokens+=("$tok"); tok=""; fi
+        else
+          tok+="$ch"
+        fi
+      done
+      if [ -n "$tok" ]; then tokens+=("$tok"); fi
+      for tok in "${tokens[@]}"; do
+        case "$tok" in
+          *=*)
+            k="${tok%%=*}"; v="${tok#*=}"
+            k="${k#"${k%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
+            if [ "$k" = "$key" ]; then found="$(qenv_expand "$v")"; found_set=1; fi
+            ;;
+        esac
+      done
+    done < "$f"
+  done
+  [ "$found_set" -eq 1 ] || return 1
+  printf '%s' "$found"
+}
+
+# copilot-runner.env 에 QUEUE_LOCK 이 없으면 queue.env 의 값을 읽는다(#903).
+if [ -z "${QUEUE_LOCK:-}" ]; then
+  QUEUE_LOCK="$(queue_env_get QUEUE_LOCK || true)"
+fi
+
 abspath() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s\n' "$PWD/$1" ;; esac; }
 
 IMAGE="${IMAGE:-klaw-copilot-runner:latest}"
