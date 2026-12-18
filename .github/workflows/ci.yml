@@ -75,7 +75,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: |
+            rust
+            ops/remote
       - name: klaw-tools (sensitive-guard, skill-check, commit-authors)
         run: |
           cargo test --manifest-path rust/Cargo.toml -p klaw-tools -j 2
@@ -86,6 +88,7 @@ jobs:
           cargo build --manifest-path ops/server/klaw-queue-rs/Cargo.toml --release -j 2
           cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j 2
           cargo build --manifest-path ops/server/klaw-ops-rs/Cargo.toml --release -j 2
+          cargo test --manifest-path ops/remote/Cargo.toml -j 2
       - name: copilot-runner 셸 시험 (가짜 docker·curl)
         run: bash ops/server/tests/test_copilot_runner.sh
   db:

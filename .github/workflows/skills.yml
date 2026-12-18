@@ -38,12 +38,33 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        # 세 점(merge-base 기준): PR이 갈라진 뒤 develop에 들어온 다른 스킬 변경은 세지 않는다 (#171)
+        # 세 점(merge-base 기준): PR이 갈라진 뒤 develop에 들어온 다른 스킬 변경은 세지 않는다 (#171).
+        # 선행·스택 브랜치로 origin/develop 기병합 스킬을 단방향 동기화할 때도 이미 origin/develop 에
+        # 그대로 들어 있는 파일은 제외하고, 이 PR이 새로 바꾸거나 변조한 스킬만 센다 (#730, #902).
         run: |
-          n=$(git diff --name-only "$BASE...$HEAD" -- .claude/skills | awk -F/ 'NF>3 {print $3}' | sort -u | wc -l)
+          dev_ref="${DEVELOP_REF:-refs/remotes/origin/develop}"
+          if git rev-parse --verify --quiet "${dev_ref}^{commit}" >/dev/null && \
+             dev_mb=$(git merge-base "$dev_ref" "$HEAD" 2>/dev/null) && [ -n "$dev_mb" ]; then
+            skills=$( {
+              git diff --name-only "$BASE...$HEAD" -- .claude/skills | LC_ALL=C sort -u
+              echo "---SPLIT---"
+              git diff --name-only "$dev_mb" "$HEAD" -- .claude/skills | LC_ALL=C sort -u
+            } | awk -F/ '
+              $0 == "---SPLIT---" { phase = 1; next }
+              !phase { base[$0] = 1; next }
+              ($0 in base) && NF > 3 { print $3 }
+            ' | LC_ALL=C sort -u )
+          else
+            skills=$(git diff --name-only "$BASE...$HEAD" -- .claude/skills | awk -F/ 'NF>3 {print $3}' | LC_ALL=C sort -u)
+          fi
+          if [ -z "$skills" ]; then
+            n=0
+          else
+            n=$(printf '%s\n' "$skills" | wc -l | tr -d ' ')
+          fi
           echo "바뀐 스킬 폴더: $n"
           if [ "$n" -gt 1 ]; then
             echo "스킬 PR은 하나에 스킬 하나입니다 (.claude/skills/README.md). 색인·고지만 고치는 PR은 사람이 'skills: bulk' 라벨을 붙입니다."
-            git diff --name-only "$BASE...$HEAD" -- .claude/skills | awk -F/ 'NF>3 {print $3}' | sort -u
+            printf '%s\n' "$skills"
             exit 1
           fi

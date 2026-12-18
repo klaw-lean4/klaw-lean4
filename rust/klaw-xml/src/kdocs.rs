@@ -983,17 +983,6 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
     }
 }
 
-fn first_nonempty_joined(root: Node, tags: &[&str]) -> String {
-    for &t in tags {
-        let v = tag_text_joined(root, t);
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    String::new()
-}
-
 /// 판결·결정·재결 블록에서 비규범 사건표/당사자 인적사항 헤더를 제거한다.
 fn has_pred_end(s: &str) -> bool {
     let t = s.trim_end_matches([' ', '.', '"', '\'', '”', '’', '」', '』']);

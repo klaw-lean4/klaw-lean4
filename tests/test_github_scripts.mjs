@@ -746,3 +746,92 @@ test('pages.yml: .git·site/ 없는 배포 이미지 컨텍스트에서는 ENOEN
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('skills.yml: PR 하나에 스킬 하나 단계가 origin/develop 기병합 스킬 동기화는 허용하고 신규 다중 스킬·변조는 차단 (#902)', () => {
+  const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/skills.yml'), 'utf8');
+  const oneSkillScript = extractStepRun(wf, 'PR 하나에 스킬 하나');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'klaw-skills-wf-test-'));
+  try {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo);
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+          GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+        },
+        stdio: 'pipe',
+      }).toString().trim();
+
+    const writeSkill = (name, body) => {
+      const p = path.join(repo, '.claude/skills', name, 'SKILL.md');
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, body);
+    };
+    const runGate = (base, head, devRef = 'refs/remotes/origin/develop') =>
+      execFileSync('bash', ['-ec', oneSkillScript], {
+        cwd: repo,
+        env: { ...process.env, BASE: base, HEAD: head, DEVELOP_REF: devRef },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+
+    git(['init', '-q', '-b', 'develop']);
+    writeSkill('alpha', '---\nname: alpha\n---\nv1\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'init']);
+    const forkBase = git(['rev-parse', 'HEAD']);
+
+    // 선행 브랜치(dev/feat-predecessor)가 forkBase 에서 갈라짐
+    git(['checkout', '-qb', 'dev/feat-predecessor', forkBase]);
+    fs.writeFileSync(path.join(repo, 'predecessor.txt'), 'feature\n');
+    git(['add', 'predecessor.txt']);
+    git(['commit', '-qm', 'predecessor work']);
+    const predBase = git(['rev-parse', 'HEAD']);
+
+    // develop 에 개별 PR 로 스킬 3개(alpha 수정, beta, gamma 추가)가 차례로 머지됨
+    git(['checkout', '-q', 'develop']);
+    writeSkill('alpha', '---\nname: alpha\n---\nv2\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'skill alpha v2']);
+    writeSkill('beta', '---\nname: beta\n---\nv1\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'skill beta']);
+    writeSkill('gamma', '---\nname: gamma\n---\nv1\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'skill gamma']);
+    const devHead = git(['rev-parse', 'HEAD']);
+    git(['update-ref', 'refs/remotes/origin/develop', devHead]);
+
+    // 1) 일반 스킬 PR: develop 위에서 스킬 1개만 추가하면 통과 (n=1)
+    git(['checkout', '-qb', 'dev/docs-skill-one', devHead]);
+    writeSkill('delta', '---\nname: delta\n---\nv1\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'one skill']);
+    assert.match(runGate(devHead, git(['rev-parse', 'HEAD'])), /바뀐 스킬 폴더: 1\b/);
+
+    // 2) 일반 스킬 PR: develop 위에서 스킬 2개를 한꺼번에 바꾸면 차단 (n=2)
+    writeSkill('epsilon', '---\nname: epsilon\n---\nv1\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'two skills']);
+    assert.throws(() => runGate(devHead, git(['rev-parse', 'HEAD'])));
+
+    // 3) 선행 브랜치 단방향 동기화 PR: origin/develop 의 스킬 3개를 그대로 병합하면 통과 (n=0)
+    git(['checkout', '-qb', 'dev/chore-sync-develop', predBase]);
+    git(['merge', '--no-ff', '-qm', 'sync develop', devHead]);
+    const syncHead = git(['rev-parse', 'HEAD']);
+    assert.match(runGate(predBase, syncHead), /바뀐 스킬 폴더: 0\b/);
+
+    // 4) 동기화 브랜치에서 origin/develop 과 다르게 스킬 2개를 새로 변조하면 차단 (n=2)
+    writeSkill('beta', '---\nname: beta\n---\ntampered\n');
+    writeSkill('gamma', '---\nname: gamma\n---\ntampered\n');
+    git(['add', '.']);
+    git(['commit', '-qm', 'tamper two skills']);
+    assert.throws(() => runGate(predBase, git(['rev-parse', 'HEAD'])));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
