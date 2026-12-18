@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 pub const LAW_BUCKETS: u64 = 128;
 pub const REF_BUCKETS: u64 = 128;
+/// 한 정리가 한꺼번에 닫는 인용 묶음(`RefGroup`) 수 (`#456` GPU-D).
+pub const REF_CHUNK_GROUPS: usize = 256;
 pub const MAX_LAW_BUCKET_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_REF_BUCKET_BYTES: usize = 2 * 1024 * 1024;
 const LEAN_LIST_LEAF: usize = 32;
@@ -1278,12 +1280,22 @@ fn emit_list_p3(xs: &[(&V, &V, &V)]) -> R<String> {
 
 /// 인용 하나. r5 는 `(nat_lit src_art) (nat_lit dst_art) (nat_lit dst_para) (nat_lit dst_item) (nat_lit dst_mok)` 을
 /// 미리 만든 글자(값 다섯 개를 따로 들고 있지 않아 메모리를 아낀다).
+/// `sort_key` 는 `(dst_art, src_art, dst_para, dst_item, dst_mok)` 의 정밀 자연수 정렬 키로,
+/// `Core/Refs.lean` 의 `mergeTree`(`checkRefsSorted`) 단일 패스 검증을 위해 수신 조문 오름차순으로 정렬하는 데 쓴다.
 struct Ref {
     phys: usize,
     dst: V,
+    sort_key: [(usize, String); 5],
     dst_name: Option<V>,
     canon_key: String,
     r5: String,
+}
+
+fn nat_sort_key(v: &V) -> (usize, String) {
+    let mut raw = String::new();
+    v.py_str(&mut raw);
+    let trimmed = raw.trim_start_matches('0');
+    (trimmed.len(), trimmed.to_string())
 }
 
 fn emit_list_r5(rs: &[&Ref]) -> R<String> {
@@ -1299,6 +1311,27 @@ fn emit_list_r5(rs: &[&Ref]) -> R<String> {
     }
     let m = rs.len() / 2;
     Ok(format!("(appR5\n    {}\n    {})", emit_list_r5(&rs[..m])?, emit_list_r5(&rs[m..])?))
+}
+
+fn emit_list_rg(gs: &[&str]) -> String {
+    if gs.is_empty() {
+        return "nilRG".into();
+    }
+    if gs.len() <= LEAN_LIST_LEAF {
+        let mut s = String::new();
+        for g in gs {
+            s.push_str("(cRG ");
+            s.push_str(g);
+            s.push_str("\n    ");
+        }
+        s.push_str("nilRG");
+        for _ in 0..gs.len() {
+            s.push(')');
+        }
+        return s;
+    }
+    let m = gs.len() / 2;
+    format!("(appRG\n    {}\n    {})", emit_list_rg(&gs[..m]), emit_list_rg(&gs[m..]))
 }
 
 // ------------------------------------------------------------ 조 리터럴
@@ -1715,7 +1748,6 @@ fn law_chunk(l: &V, numeric: &str) -> R<String> {
     ))
 }
 
-/// 법령 하나의 `Refs/R??.lean` 조각(줄 목록을 "\n" 으로 이은 것).
 /// 법령 이름 대조 키: 생산자(klaw-resolve)가 쓰는 `name_key` 와 같게 공백을 지우고
 /// 가운뎃점 표기(·・‧)를 ㆍ 로 접는다(`norm(s).translate(_DOTS_FOLD)`).
 fn law_name_key(s: &str) -> String {
@@ -1728,6 +1760,10 @@ fn law_name_key(s: &str) -> String {
         .collect()
 }
 
+/// 법령 하나의 `Refs/R??.lean` 구성 요소:
+/// - `ref_groups`: `(cRG <src> <dst> <sorted_r5> ...)` 에 들어갈 정렬된 `(발신, 수신)` 인용 그룹 조각과 인용 건수 목록
+/// - `fault_text`: A 등급 구조 결함 개별 정리(`theorem <law>_fault_<hash>`) 줄 묶음
+/// 대상 법령 이름(dst_name)은 최종 법령 표(`law_names`)와 대조한다(#875).
 fn ref_chunk(
     refs_path: &Path,
     faults_path: &Path,
@@ -1736,10 +1772,10 @@ fn ref_chunk(
     law_names: &HashMap<String, String>,
     rs: &[Ref],
     fs: &[(usize, V)],
-) -> R<String> {
+) -> R<(String, Vec<(String, usize, String)>, String)> {
     let i_ = lean_ident(&V::Str(id_str.to_string()));
     let name = lean_doc_text(name_raw);
-    let mut lines: Vec<String> = Vec::new();
+    let mut ref_groups: Vec<(String, usize, String)> = Vec::new();
     if !rs.is_empty() {
         let mut order: Vec<&V> = Vec::new();
         let mut by_dst: HashMap<String, Vec<&Ref>> = HashMap::new();
@@ -1753,7 +1789,8 @@ fn ref_chunk(
         sort_by_py(&mut order, |x| *x)?;
         for d in order {
             let dkey = d.key()?;
-            let group = &by_dst[&dkey];
+            let mut group = by_dst.remove(&dkey).unwrap();
+            group.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
             let dn = lean_ident(d);
             // 같은 인용 5-튜플이 여러 번 와도(수 표기·dst_name 유무와 무관하게) 목록과 개수는 한 번만 센다(#823).
             let mut uniq: Vec<&Ref> = Vec::new();
@@ -1816,22 +1853,20 @@ fn ref_chunk(
                     d.to_py_str()
                 ));
             }
-            lines.push(format!(
-                "/-- 「{}」이 「{}」를 가리키는 인용 {}개가 모두 존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다) -/",
+            // 인용 묶음 하나를 `cRG <src> <dst> <정렬된 r5 목록>` 식으로 만든다.
+            // 파일 단위에서는 `REF_CHUNK_GROUPS` 묶음마다 `checkRefChunk_sound` 한 정리로 일괄 증명하고,
+            // 그룹별 문서 주석(발신·수신 이름과 중복 제거한 인용 수)은 청크 주석에 함께 싣는다.
+            let doc = format!(
+                "「{}」이 「{}」를 가리키는 인용 {}개가 모두 존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다)",
                 name,
                 lean_doc_text(actual),
                 uniq.len()
-            ));
-            lines.push(format!(
-                "theorem {}_refs_ok_{} : (mkRefs {} {} {}).all Ref.ok = true := by decide +kernel\n",
-                i_,
-                dn,
-                i_,
-                dn,
-                emit_list_r5(&uniq)?
-            ));
+            );
+            let expr = format!("{i_} {dn}\n      {}", emit_list_r5(&uniq)?);
+            ref_groups.push((expr, uniq.len(), doc));
         }
     }
+    let mut lines: Vec<String> = Vec::new();
     let mut seen: HashMap<String, u32> = HashMap::new();
     for (phys, f) in fs {
         let at = |e: String| format!("{}:{}: {}", faults_path.display(), phys, e);
@@ -1961,7 +1996,7 @@ fn ref_chunk(
             }
         }
     }
-    Ok(lines.join("\n"))
+    Ok((i_, ref_groups, lines.join("\n")))
 }
 
 // ------------------------------------------------------------ emit
@@ -2055,6 +2090,14 @@ pub struct Stats {
     pub warnings: Vec<String>,
 }
 
+struct RefBucketItem {
+    /// 법령 하나의 Lean 식별자 접두(`l<id>` 또는 `h<sha>`). 묶음 정의·정리 이름에 쓴다.
+    ident: String,
+    groups: Vec<(String, usize, String)>,
+    fault_text: String,
+    deps: Vec<String>,
+}
+
 /// 법령 하나의 결과(입력 순서대로 모은다).
 struct LawOut {
     key: String,
@@ -2068,7 +2111,7 @@ struct LawOut {
     chunk: Option<String>,
     pending: Option<V>,
     ref_bucket: u64,
-    ref_chunk: Option<(String, Vec<String>)>,
+    ref_chunk: Option<RefBucketItem>,
     /// emit 이 읽는 값의 지문과 사람이 읽는 요약(#823)
     fp: String,
     sig: String,
@@ -2189,7 +2232,7 @@ fn flush_ref_part(
     b: u64,
     part: usize,
     deps: &BTreeSet<&str>,
-    chunks: &[&str],
+    chunks: &[String],
 ) -> (String, String) {
     let mod_name = bucket_mod_name('R', b, part);
     let mut s = String::from(REF_HEAD_PRE);
@@ -2206,8 +2249,34 @@ fn flush_ref_part(
     (mod_name, s)
 }
 
+/// 법령 하나의 `Refs` 조각을 Lean 문장으로 만든다.
+/// 인용 묶음은 `REF_CHUNK_GROUPS` 개씩 묶어 `checkRefChunk_sound` 한 정리로 닫고(`#456` GPU-D),
+/// 구조 결함은 개별 정리로 남긴다.
+fn render_ref_item(item: &RefBucketItem) -> String {
+    let mut s = String::new();
+    if !item.groups.is_empty() {
+        for (ci, chunk) in item.groups.chunks(REF_CHUNK_GROUPS).enumerate() {
+            let exprs: Vec<&str> = chunk.iter().map(|(g, _, _)| g.as_str()).collect();
+            let total_refs: usize = chunk.iter().map(|(_, cnt, _)| *cnt).sum();
+            let group_docs: Vec<&str> = chunk.iter().map(|(_, _, d)| d.as_str()).collect();
+            s.push_str(&format!(
+                "\n/-- 유효 인용 묶음 {ident}#{ci} (법령 쌍 {}개, 인용 {total_refs}건): 정렬-병합 단일 패스(`checkRefChunk_sound`)로 전체 목록 명세(`Ref.spec`)를 일괄 증명한다.\n{} -/\nnoncomputable def {ident}_rg_{ci} : List RefGroup :=\n  {}\ntheorem {ident}_refs_chunk_{ci}_ok : ∀ g ∈ {ident}_rg_{ci}, ∀ r ∈ mkRefs g.src g.dst g.rs, r.spec = true :=\n  checkRefChunk_sound {ident}_rg_{ci} (by decide +kernel)\n",
+                chunk.len(),
+                group_docs.join("\n"),
+                emit_list_rg(&exprs),
+                ident = item.ident
+            ));
+        }
+    }
+    if !item.fault_text.is_empty() {
+        s.push('\n');
+        s.push_str(&item.fault_text);
+    }
+    s
+}
+
 fn pack_ref_files<'a>(
-    rbk: &BTreeMap<u64, Vec<&'a (String, Vec<String>)>>,
+    rbk: &BTreeMap<u64, Vec<&'a RefBucketItem>>,
     law_mods_of: &'a HashMap<&'a str, Vec<String>>,
     max_bytes: usize,
 ) -> (Vec<(String, String)>, Vec<String>) {
@@ -2218,12 +2287,12 @@ fn pack_ref_files<'a>(
     for (&b, items) in rbk {
         let mut part = 0usize;
         let mut cur_deps: BTreeSet<&'a str> = BTreeSet::new();
-        let mut cur_chunks: Vec<&'a str> = Vec::new();
+        let mut cur_chunks: Vec<String> = Vec::new();
         let mut cur_bytes = base_bytes;
 
-        for (chunk, dep_keys) in items {
+        for item in items {
             let mut item_mods: Vec<&'a str> = Vec::new();
-            for k in dep_keys {
+            for k in &item.deps {
                 if let Some(ms) = law_mods_of.get(k.as_str()) {
                     for m in ms {
                         if !item_mods.contains(&m.as_str()) {
@@ -2237,6 +2306,7 @@ fn pack_ref_files<'a>(
                 .filter(|&&m| !cur_deps.contains(m))
                 .map(|m| import_prefix_len + m.len())
                 .sum();
+            let chunk = render_ref_item(item);
             let added_chunk_bytes = 1 + chunk.len();
 
             if !cur_chunks.is_empty() && cur_bytes + added_import_bytes + added_chunk_bytes > max_bytes {
@@ -2254,14 +2324,14 @@ fn pack_ref_files<'a>(
                 for m in item_mods {
                     cur_deps.insert(m);
                 }
-                cur_chunks.push(chunk.as_str());
                 cur_bytes += fresh_import_bytes + added_chunk_bytes;
+                cur_chunks.push(chunk);
             } else {
                 for m in item_mods {
                     cur_deps.insert(m);
                 }
-                cur_chunks.push(chunk.as_str());
                 cur_bytes += added_import_bytes + added_chunk_bytes;
+                cur_chunks.push(chunk);
             }
             if cur_chunks.len() == 1 && cur_bytes > max_bytes {
                 warnings.push(format!(
@@ -2535,16 +2605,14 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         }
         dst.key().map_err(&at)?;
         let zero = V::Int("0".into());
-        let fields = [
-            r.at("src_art").map_err(&at)?,
-            r.at("dst_art").map_err(&at)?,
-            r.at("dst_para").map_err(&at)?,
-            r.at("dst_item").map_err(&at)?,
-            r.get("dst_mok").unwrap_or(&zero),
-        ];
+        let s_art = r.at("src_art").map_err(&at)?;
+        let d_art = r.at("dst_art").map_err(&at)?;
+        let d_para = r.at("dst_para").map_err(&at)?;
+        let d_item = r.at("dst_item").map_err(&at)?;
+        let d_mok = r.get("dst_mok").unwrap_or(&zero);
         let mut r5 = String::new();
         let mut canon_key = String::new();
-        for (i, v) in fields.into_iter().enumerate() {
+        for (i, v) in [s_art, d_art, d_para, d_item, d_mok].into_iter().enumerate() {
             if i > 0 {
                 r5.push(' ');
                 canon_key.push(':');
@@ -2556,8 +2624,15 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             nat(&mut r5, v).map_err(&at)?;
             canon_key.push_str(&nat_canon(v, "nat").map_err(&at)?);
         }
+        let sort_key = [
+            nat_sort_key(d_art),
+            nat_sort_key(s_art),
+            nat_sort_key(d_para),
+            nat_sort_key(d_item),
+            nat_sort_key(d_mok),
+        ];
         let src_key = r.at("src").map_err(&at)?.key().map_err(&at)?;
-        Ok(Some((src_key, Ref { phys: *phys, dst, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
+        Ok(Some((src_key, Ref { phys: *phys, dst, sort_key, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
     };
     let mut rwin: Vec<(usize, String)> = Vec::with_capacity(WINDOW * 16);
     let mut flush_refs = |rwin: &mut Vec<(usize, String)>, needed: &mut HashSet<String>| -> R<()> {
@@ -2915,7 +2990,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     }
                 }
             }
-            o.ref_chunk = Some((ref_chunk(refs, faults, &o.id_str, &o.name, &law_names, rs, fs)?, deps));
+            let (ident, groups, fault_text) = ref_chunk(refs, faults, &o.id_str, &o.name, &law_names, rs, fs)?;
+            o.ref_chunk = Some(RefBucketItem { ident, groups, fault_text, deps });
         }
     }
     let n_laws = outs.len();
@@ -2936,8 +3012,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         return Err("ValueError: 생성할 법령 정의가 0개다 (모든 법령이 문맥 전용이거나 정의가 없다)".into());
     }
     for o in &outs {
-        if let Some((_, dep_keys)) = &o.ref_chunk {
-            for k in dep_keys {
+        if let Some(rc) = &o.ref_chunk {
+            for k in &rc.deps {
                 if !law_mods_of.contains_key(k.as_str()) {
                     return Err(format!("참조 대상 법령 정의가 laws 에 없음: {k}"));
                 }
@@ -2945,8 +3021,9 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         }
     }
 
-    // Refs/R*.lean (실제 참조하는 Laws 하위 모듈만 정밀 import, #549)
-    let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
+    // Refs/R*.lean: 정렬-병합 단일 패스 청크 묶음 정리(`checkRefChunk_sound`, #456 GPU-D)
+    // + 실제 참조하는 Laws 하위 모듈만 정밀 import 하고 2 MiB 상한으로 보조 분할한다 (#549).
+    let mut rbk: BTreeMap<u64, Vec<&RefBucketItem>> = BTreeMap::new();
     for o in &outs {
         if let Some(rc) = &o.ref_chunk {
             rbk.entry(o.ref_bucket).or_default().push(rc);
@@ -2992,7 +3069,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     dd
                 ));
             }
-            s.push_str(&format!("\ntheorem invalid_{y}_{m}_{dd} : Date.valid {y} {m} {dd} = false := by decide\n"));
+            s.push_str(&format!("\ntheorem invalid_{y}_{m}_{dd} : Date.valid {y} {m} {dd} = false := by decide +kernel\n"));
         }
         s.push_str("\nend KLawC.Dates\n");
         outputs.push((dpath.clone(), s));
@@ -3314,7 +3391,7 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         }
         let ms: Vec<&str> = mods.iter().map(lean_mod).collect::<R<_>>().map_err(&at)?;
         s.push_str(&format!(
-            "\n/-- 「{}」 {}: {} -/\ntheorem target_{} : noDuty ([{}] : List (Option Mod)) = true := by decide\n",
+            "\n/-- 「{}」 {}: {} -/\ntheorem target_{} : noDuty ([{}] : List (Option Mod)) = true := by decide +kernel\n",
             lean_doc_strict(r.get("law_name"), "law_name").map_err(&at)?,
             artlabel(r.at("art").map_err(&at)?).map_err(&at)?,
             lean_doc_strict(r.get("msg"), "msg").map_err(&at)?,
@@ -3500,12 +3577,22 @@ mod tests {
         assert_eq!(law_mods_of.get("s2").unwrap(), &vec!["B005".to_string()]);
         assert_eq!(law_mods_of.get("s3").unwrap(), &vec!["B005_01".to_string()]);
 
-        let r_item1 = ("theorem r1 : True := trivial\n".repeat(10), vec!["s1".to_string()]);
-        let r_item2 = ("theorem r3 : True := trivial\n".repeat(10), vec!["s3".to_string()]);
-        let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
+        let r_item1 = RefBucketItem {
+            ident: "l1".into(),
+            groups: Vec::new(),
+            fault_text: "theorem r1 : True := trivial\n".repeat(10),
+            deps: vec!["s1".to_string()],
+        };
+        let r_item2 = RefBucketItem {
+            ident: "l3".into(),
+            groups: Vec::new(),
+            fault_text: "theorem r3 : True := trivial\n".repeat(10),
+            deps: vec!["s3".to_string()],
+        };
+        let mut rbk: BTreeMap<u64, Vec<&RefBucketItem>> = BTreeMap::new();
         rbk.insert(9, vec![&r_item1, &r_item2]);
 
-        let cap_ref = REF_HEAD_PRE.len() + REF_HEAD_SUF.len() + REF_TAIL.len() + 30 + r_item1.0.len();
+        let cap_ref = REF_HEAD_PRE.len() + REF_HEAD_SUF.len() + REF_TAIL.len() + 30 + render_ref_item(&r_item1).len();
         let (ref_files, ref_warnings) = pack_ref_files(&rbk, &law_mods_of, cap_ref);
         assert!(ref_warnings.is_empty(), "정상 분할에서는 경고가 없어야 함: {:?}", ref_warnings);
         assert_eq!(ref_files.len(), 2);
@@ -3530,8 +3617,13 @@ mod tests {
         assert!(law_files[0].1.len() > cap, "분할 불가한 조각은 상한을 넘는다");
         assert_eq!(law_files.len(), 2, "다음 법령은 새 조각으로 간다");
 
-        let big_ref = ("theorem r1 : True := trivial\n".repeat(10), Vec::new());
-        let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
+        let big_ref = RefBucketItem {
+            ident: "lbig".into(),
+            groups: Vec::new(),
+            fault_text: "theorem r1 : True := trivial\n".repeat(10),
+            deps: Vec::new(),
+        };
+        let mut rbk: BTreeMap<u64, Vec<&RefBucketItem>> = BTreeMap::new();
         rbk.insert(3, vec![&big_ref]);
         let (ref_files, warnings) = pack_ref_files(&rbk, &HashMap::new(), 64);
         assert_eq!(ref_files.len(), 1);

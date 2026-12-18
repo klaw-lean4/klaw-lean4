@@ -33,7 +33,7 @@ keywords:
 
 Every resolved pair is saved in `resolved.jsonl` and backed by a Lean theorem:
 
-1. **Mutually exclusive conditions (`Checks/K*.lean`)**: If conditions/exceptions contradict (`clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`—no atom cap) or ≤ 12 atoms pass exhaustive `consistent_of_check`, the pair is proved conflict-free for all `v`.
+1. **Mutually exclusive conditions (`Checks/K*.lean`)**: If conditions/exceptions contradict (`clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`—no atom cap), or up to 64 atoms (`ATOM_CAP = 64`) are refuted by a linear Resolution chain (`ResolutionCert.consistent_of_res` / `consistent_of_res_extra`, with `consistent_of_check` retained as a ≤ 12-atom fallback), the pair is proved conflict-free for all `v`.
 2. **Textual overrides (`Checks/V*.lean`)**: Same-paragraph proviso (`다만`) or `불구하고`/`제외하고` marker pointing to the other norm → `Specialis.resolves` (priority by textual marker is the premise).
 3. **"Conforms to this Act" & delegation scope (`Checks/F*.lean`)**: Obligation/permission conditioned on `fit` or delegation scope + same-family prohibition → `fit_resolves`.
 4. **Implicit *lex specialis* (`Checks/S*.lean`)**: Same tier where one norm's condition and exception sets strictly subsume the other's → `Specialis.subsumes` + `resolves`.

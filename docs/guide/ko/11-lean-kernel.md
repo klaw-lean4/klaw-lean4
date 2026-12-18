@@ -111,6 +111,8 @@ lean/KLawC/
 | `ATree.find_mem`, `find_code` | 트리에서 찾은 것은 트리 목록에 있고 번호가 맞다 |
 | `Ref.ok_sound` | **빠른 길이 참이면 명세도 참** |
 | `mkRefs` | 생성 코드가 인용 목록을 한꺼번에 만드는 보조 함수 |
+| `mergeTree`, `checkRefsSorted_sound` | 수신 조문 번호 순으로 정렬된 인용 목록을 `ATree` 위에서 단일 패스로 검증 |
+| `RefGroup`, `checkRefChunk_sound` | 여러 법령 쌍 인용 묶음을 청크 단위의 단일 `decide +kernel` 정리로 일괄 검증 |
 
 `mkP2`, `cA`, `appA` 같은 짧은 이름들은 **단형 생성 보조자**입니다. 생성 코드가 수십만 개의 튜플과 리스트를 쓸 때, Lean이 타입을 추론하느라 시간을 쓰지 않도록 타입을 고정해 둔 약어입니다. 뜻은 그냥 짝 만들기, 리스트에 붙이기입니다.
 

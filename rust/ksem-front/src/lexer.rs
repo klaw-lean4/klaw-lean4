@@ -1,6 +1,6 @@
 //! ksem.py 1~4단계: clean, sentences·clauses, lex_refs(인용·괄호), lex_pred(문형 규칙표).
 use crate::karith;
-use crate::py::{self, is_space, join_ws, re, strip};
+use crate::py::{self, decimal_value, is_space, join_ws, re, strip};
 use fancy_regex::Regex;
 use std::sync::LazyLock;
 
@@ -22,9 +22,6 @@ static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del",
     r"|(?:[ovw]|st1):[A-Za-z]+)\b(?:\s[^<>]*)?/?>")));
 static FORMULA_PAREN: LazyLock<Regex> = LazyLock::new(|| re(r"\[수식\]\s+\((?![0-9]{1,3}\)|[가-힣ⅰ-ⅻⅠ-Ⅻ]\))"));
-// 파이썬은 `<(style|script)\b[^>]*>.*?</\1\s*>` (re.I | re.S). 역참조가 대소문자를 무시하므로 두 갈래와 같다.
-static STYLE_TAG: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?is)<style\b[^>]*>.*?</style\s*>|<script\b[^>]*>.*?</script\s*>"));
 pub static FORMULA_ONLY: LazyLock<Regex> = LazyLock::new(|| py::re_full(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*"));
 static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"[\[\〔][ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|본[ \t]*조[ \t]*신[ \t]*설|본[ \t]*항[ \t]*신[ \t]*설|본[ \t]*호[ \t]*신[ \t]*설|본[ \t]*목[ \t]*신[ \t]*설",
@@ -35,15 +32,15 @@ static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:
 static ART_CITATION_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+(?:제\s*\d+\s*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:\s|$))")
 });
-static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
-static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*"));
 
 fn skip_spaces(s: &str) -> &str {
     s.trim_start_matches(is_space)
 }
 
 fn take_digits(s: &str) -> Option<(&str, &str)> {
-    let end = s.find(|c: char| !c.is_numeric()).unwrap_or(s.len());
+    // 파이썬 `\d`(유니코드 10진 숫자)와 같게 본다 (#910). `is_numeric()` 은 ① 같은 수 글자까지
+    // 숫자로 보아, ①이 수천 개 붙은 입력에서 선두 번호 제거 루프가 매번 끝까지 훑어 이차가 됐다.
+    let end = s.find(|c: char| decimal_value(c).is_none()).unwrap_or(s.len());
     if end == 0 {
         None
     } else {
@@ -144,6 +141,273 @@ fn clean_trans(s: &str) -> String {
     out
 }
 
+/// `^\s*[①-⑳㉑-㉟㊱-㊿]\s*` 를 벗긴다. 맞지 않으면 원래 조각 그대로.
+fn strip_para_no(s: &str) -> &str {
+    let t = skip_spaces(s);
+    let mut it = t.chars();
+    match it.next() {
+        Some(c)
+            if ('①'..='⑳').contains(&c)
+                || ('㉑'..='㉟').contains(&c)
+                || ('㊱'..='㊿').contains(&c) =>
+        {
+            skip_spaces(it.as_str())
+        }
+        _ => s,
+    }
+}
+
+/// `^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*` 를 벗긴다.
+fn strip_mok_no(s: &str) -> &str {
+    let t = skip_spaces(s);
+    let mut it = t.chars();
+    if let Some(c) = it.next() {
+        if "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허".contains(c) {
+            if let Some(rest) = it.as_str().strip_prefix('.') {
+                return skip_spaces(rest);
+            }
+        }
+    }
+    s
+}
+
+/// 괄호 안쪽부터 한 겹씩 벗기던 반복 치환(#910)을 괄호 나무 한 번의 훑기로 옮긴다.
+///
+/// 원래는 `\([^()]*\)` 를 바뀌지 않을 때까지 전역 치환해서, 패스마다 가장 안쪽 괄호 한 겹만
+/// 처리하고 문자열 전체를 다시 만들었다(깊이 k 에서 O(k·n)). 여기서는 짝지어진 괄호를 나무로
+/// 세우고, 패스에서 처리되던 순서(안쪽 높이 1 부터, 같은 높이면 왼쪽부터)대로 한 번씩 평가한다.
+/// 결과 문자열·`excl`/`incl`/산술 식의 순서는 예전 반복 치환과 같다.
+fn strip_paren_groups(
+    s: &str,
+    excl: &mut Vec<String>,
+    incl: &mut Vec<String>,
+    mut arith: Option<&mut Vec<String>>,
+) -> String {
+    struct Node {
+        start: usize,
+        end: usize,
+        parent_open: Option<usize>,
+        children: Vec<usize>,
+        height: usize,
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut stack: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'(' {
+            stack.push((i, Vec::new()));
+        } else if b == b')' {
+            if let Some((open, children)) = stack.pop() {
+                let height = 1 + children.iter().map(|c| nodes[*c].height).max().unwrap_or(0);
+                let parent_open = stack.last().map(|f| f.0);
+                let id = nodes.len();
+                nodes.push(Node { start: open, end: i + 1, parent_open, children, height });
+                if let Some(frame) = stack.last_mut() {
+                    frame.1.push(id);
+                }
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return s.to_string();
+    }
+    // 짝이 맞은 괄호의 시작 위치. 이 안에 든 조각은 바깥 조각으로 접힌다.
+    let matched_opens: std::collections::HashSet<usize> = nodes.iter().map(|n| n.start).collect();
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|&id| (nodes[id].height, nodes[id].start));
+    let mut repl: Vec<String> = vec![String::new(); nodes.len()];
+    for id in order {
+        let node = &nodes[id];
+        let mut body = String::new();
+        let mut last = node.start + 1;
+        for &ch in &node.children {
+            let cn = &nodes[ch];
+            body.push_str(&s[last..cn.start]);
+            body.push_str(&repl[ch]);
+            last = cn.end;
+        }
+        body.push_str(&s[last..node.end - 1]);
+        let body = strip(&body);
+        let mut rep = String::new();
+        if py::is_match(&EXCL_RX, body) {
+            excl.push(strip(&py::sub(&EXCL_RX, body, "", 0)).to_string());
+        } else if py::is_match(&INCL_RX, body) {
+            incl.push(strip(&py::sub(&INCL_RX, body, "", 0)).to_string());
+        } else if let Some(a) = arith.as_deref_mut() {
+            if karith::is_arith(body) {
+                a.push(body.to_string());
+                rep = format!("⟦E{}⟧", a.len() - 1);
+            }
+        }
+        repl[id] = rep;
+    }
+    // 가장 바깥(짝 없는 괄호 안의 조각 포함)부터 원문 구간을 치환한다.
+    let mut outer: Vec<usize> = (0..nodes.len())
+        .filter(|&id| nodes[id].parent_open.map_or(true, |p| !matched_opens.contains(&p)))
+        .collect();
+    outer.sort_by_key(|&id| nodes[id].start);
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    for id in outer {
+        let n = &nodes[id];
+        out.push_str(&s[last..n.start]);
+        out.push_str(&repl[id]);
+        last = n.end;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn ascii_tag_at(hay: &str, pat: &str) -> bool {
+    hay.len() >= pat.len() && hay.as_bytes()[..pat.len()].eq_ignore_ascii_case(pat.as_bytes())
+}
+
+/// `(?is)<style\b[^>]*>.*?</style\s*>|<script\b[^>]*>.*?</script\s*>` 의 전역 치환을 선형으로 옮긴다 (#910).
+/// 닫힘 없는 `<style>` 반복에서 시작 자리마다 끝까지 훑던 이차 시간을 없앤다.
+fn strip_style_script_tags(s: &str) -> String {
+    let bytes = s.as_bytes();
+    // 미리 모든 닫힘 태그의 (시작, 끝)을 종류별로 모은다. 종류 0=style, 1=script.
+    // 왼쪽부터 훑으므로 종류별 목록은 시작 위치 순으로 정렬돼 있어 이진 탐색으로 찾는다.
+    // 열림마다 닫힘 전체를 순회하면 쌍이 많을 때 이차 시간이 된다.
+    let mut closings: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let mut consumed = false;
+            for (kind, name) in [(0u8, "</style"), (1u8, "</script")] {
+                if !ascii_tag_at(&s[i..], name) {
+                    continue;
+                }
+                let mut j = i + name.len();
+                while j < bytes.len() {
+                    let c = s[j..].chars().next().unwrap();
+                    if !is_space(c) {
+                        break;
+                    }
+                    j += c.len_utf8();
+                }
+                if j < bytes.len() && bytes[j] == b'>' {
+                    closings[kind as usize].push((i, j + 1));
+                    i = j + 1;
+                    consumed = true;
+                    break;
+                }
+            }
+            if consumed {
+                continue;
+            }
+        }
+        i += s[i..].chars().next().unwrap().len_utf8();
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    let mut gt_cache: Option<usize> = None;
+    let mut no_more_gt = false;
+    while pos < bytes.len() {
+        if no_more_gt {
+            break;
+        }
+        if bytes[pos] != b'<' {
+            pos += s[pos..].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        let mut matched = false;
+        for (kind, name) in [(0u8, "<style"), (1u8, "<script")] {
+            if !ascii_tag_at(&s[pos..], name) {
+                continue;
+            }
+            // \b: 태그 이름 뒤 첫 글자가 단어 글자가 아니어야 한다.
+            let after = &s[pos + name.len()..];
+            let boundary = match after.chars().next() {
+                None => false,
+                Some(c) => !(c.is_alphanumeric() || c == '_'),
+            };
+            if !boundary {
+                continue;
+            }
+            let search_from = pos + name.len();
+            if gt_cache.map_or(true, |g| g < search_from) {
+                match s[search_from..].find('>') {
+                    Some(k) => gt_cache = Some(search_from + k),
+                    None => {
+                        no_more_gt = true;
+                        continue;
+                    }
+                }
+            }
+            let gt = gt_cache.unwrap();
+            let open_end = gt + 1;
+            let kind_closings = &closings[kind as usize];
+            let idx = kind_closings.partition_point(|c| c.0 < open_end);
+            if let Some(&(_, close_end)) = kind_closings.get(idx) {
+                out.push_str(&s[last..pos]);
+                out.push(' ');
+                last = close_end;
+                pos = close_end;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            pos += 1; // '<' 는 1바이트
+        }
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+
+/// `IMG_TAG`/`HTML_TAG` 정규식이 일치할 수 있는 태그 이름이 있는지 선형으로 먼저 본다.
+/// 일치 가능성이 없으면 정규식 치환을 건너뛴다: 태그가 수만 개 몰린 입력에서
+/// fancy-regex 탐색이 자리마다 되돌아가며 느려지는 것을 막는다 (#910).
+/// 이름 토큰이 목록에 정확히 있을 때만 후보로 치므로, 건너뛰어도 결과는 같다.
+fn has_tag_candidate(s: &str, img_only: bool) -> bool {
+    const NAMES: &[&str] = &[
+        "br", "p", "div", "span", "table", "thead", "tbody", "tr", "td", "th", "sup", "sub",
+        "font", "b", "i", "u", "a", "strong", "em", "center", "hr", "col", "colgroup", "caption",
+        "li", "ul", "ol", "blockquote", "pre", "nobr", "small", "s", "strike", "ins", "del",
+    ];
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if j < b.len() && b[j] == b'/' {
+            j += 1;
+        }
+        let start = j;
+        while j < b.len() && b[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j > start {
+            let name = &s[start..j];
+            if img_only {
+                if name.eq_ignore_ascii_case("img") {
+                    return true;
+                }
+            } else if NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+                || (name.len() == 2
+                    && (name.as_bytes()[0] == b'h' || name.as_bytes()[0] == b'H')
+                    && (b'1'..=b'6').contains(&name.as_bytes()[1]))
+                || ((name.eq_ignore_ascii_case("o")
+                    || name.eq_ignore_ascii_case("v")
+                    || name.eq_ignore_ascii_case("w")
+                    || name.eq_ignore_ascii_case("st1"))
+                    && j < b.len()
+                    && b[j] == b':')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `ksem.clean(s, article)`.
 pub fn clean(s: &str, article: bool) -> String {
     if s.is_empty() {
@@ -151,10 +415,16 @@ pub fn clean(s: &str, article: bool) -> String {
     }
     let mut s = s.to_string();
     if s.contains('<') {
-        s = py::sub(&STYLE_TAG, &s, " ", 0);
-        s = py::sub(&IMG_TAG, &s, " [수식] ", 0);
-        s = py::sub(&HTML_TAG, &s, " ", 0);
-        s = py::sub(&FORMULA_PAREN, &s, "[수식](", 0);
+        s = strip_style_script_tags(&s);
+        if has_tag_candidate(&s, true) {
+            s = py::sub(&IMG_TAG, &s, " [수식] ", 0);
+        }
+        if has_tag_candidate(&s, false) {
+            s = py::sub(&HTML_TAG, &s, " ", 0);
+        }
+        if s.contains("[수식]") {
+            s = py::sub(&FORMULA_PAREN, &s, "[수식](", 0);
+        }
     }
     if s.contains('&') {
         s = s.replace("&quot;", "\"").replace("&nbsp;", " ");
@@ -171,16 +441,19 @@ pub fn clean(s: &str, article: bool) -> String {
         s = py::sub(&HEAD_BARE, &s, "", 1);
     }
     // 항(①)·호(1.)·목(가.) 번호는 어느 순서로 붙어 있어도 선두 묶음 전체를 벗긴다.
+    // #910: 번호 하나를 벗길 때마다 문자열 전체를 새로 만들던 이차 루프를, 남은 조각을 잘라 내기만 하는
+    // 선형 루프로 바꾼다.
+    let mut cur: &str = &s;
     loop {
-        let before = s.len();
-        s = py::sub(&PARA_NO, &s, "", 1);
-        s = strip_item_no(&s).to_string();
-        s = py::sub(&MOK_NO, &s, "", 1);
-        if s.len() == before {
+        let before = cur;
+        cur = strip_para_no(cur);
+        cur = strip_item_no(cur);
+        cur = strip_mok_no(cur);
+        if cur.len() == before.len() {
             break;
         }
     }
-    join_ws(&s)
+    join_ws(cur)
 }
 
 // ================================================================ 2. split
@@ -206,6 +479,15 @@ pub fn sentences(text: &str) -> Vec<String> {
 }
 
 pub static PROVISO: LazyLock<Regex> = LazyLock::new(|| re(r"^다만\s*,?\s*"));
+
+/// `PROVISO`(`^다만\s*,?\s*`)와 100% 동치인 무정규식 접두사 제거기.
+#[inline]
+pub fn strip_proviso(sent: &str) -> Option<&str> {
+    let rest = sent.strip_prefix("다만")?;
+    let rest = rest.trim_start_matches(is_space);
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    Some(rest.trim_start_matches(is_space))
+}
 
 static CLAUSE_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(하며|되며|있으며|없으며|이며|하고|되고|하되|되되|으나|하나|되나|지만|며",
@@ -272,6 +554,9 @@ fn clause_end_fix(p: &str) -> String {
 
 /// `ksem.clauses(sent)`.
 pub fn clauses(sent: &str) -> Vec<String> {
+    if !sent.contains(',') {
+        return vec![strip(sent).trim_end_matches('.').to_string()];
+    }
     let mut parts = Vec::new();
     let mut last = 0;
     for c in CLAUSE_SPLIT.captures_iter(sent) {
@@ -371,7 +656,6 @@ static CITE_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|「[^」]{1,80}」")));
 static ALIAS_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\(\s*이하\s*(?:이\s*(?:조|항|장|절)에서\s*)?"?([^"()]{1,30})"?\s*(?:이)?라\s*한다\s*\)"#));
-static PAREN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"\(([^()]*)\)"));
 static EXCL_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:은|는|을|를)?\s*제외(?:한다|하며|한)\s*$"));
 static INCL_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:을|를)?\s*포함(?:한다|하며|한)\s*$"));
 static REF_JOSA_RX: LazyLock<Regex> = LazyLock::new(|| re(r"⟧\s+(?=[에의을를은는이가와과로으도만부까])"));
@@ -385,7 +669,7 @@ pub struct Lexed {
 }
 
 /// `ksem.lex_refs(s, arith)`. `arith` 가 Some 이면 산술 괄호를 ⟦Ek⟧ 로 남기고 본문을 쌓는다.
-pub fn lex_refs(s: &str, mut arith: Option<&mut Vec<String>>) -> Lexed {
+pub fn lex_refs(s: &str, arith: Option<&mut Vec<String>>) -> Lexed {
     let mut s = s.to_string();
     let mut aliases = Vec::new();
     if s.contains("이하") && s.contains('(') {
@@ -399,31 +683,7 @@ pub fn lex_refs(s: &str, mut arith: Option<&mut Vec<String>>) -> Lexed {
     }
     let (mut excl, mut incl) = (Vec::new(), Vec::new());
     if s.contains('(') {
-        // 가장 안쪽 괄호부터 한 겹씩 벗기되, 더 바뀌지 않을 때까지 반복해 중첩 깊이에 상한을 두지 않는다.
-        loop {
-            let s2 = py::sub_fn(&PAREN_RX, &s, 0, |m| {
-                let body = strip(m.get(1).unwrap().as_str());
-                if py::is_match(&EXCL_RX, body) {
-                    excl.push(strip(&py::sub(&EXCL_RX, body, "", 0)).to_string());
-                    return String::new();
-                }
-                if py::is_match(&INCL_RX, body) {
-                    incl.push(strip(&py::sub(&INCL_RX, body, "", 0)).to_string());
-                    return String::new();
-                }
-                if let Some(a) = arith.as_deref_mut() {
-                    if karith::is_arith(body) {
-                        a.push(body.to_string());
-                        return format!("⟦E{}⟧", a.len() - 1);
-                    }
-                }
-                String::new()
-            });
-            if s2 == s {
-                break;
-            }
-            s = s2;
-        }
+        s = strip_paren_groups(&s, &mut excl, &mut incl, arith);
     }
     let mut refs: Vec<String> = Vec::new();
     s = py::sub_m(&CITE_RX, &s, 0, |m| {
@@ -587,6 +847,34 @@ mod tests {
 #[cfg(test)]
 mod clean_tests {
     use super::clean;
+
+    #[test]
+    fn style_script_stripper_matches_original_regex() {
+        let rx = crate::py::re(r"(?is)<style\b[^>]*>.*?</style\s*>|<script\b[^>]*>.*?</script\s*>");
+        for s in [
+            "<style>a</style>",
+            "<script>x</script>",
+            "<STYLE>x</STYLE >",
+            "<style type='a'>x</style>y",
+            "<style>a<style>b</style>c",
+            "<style>no close",
+            "<style><script>x</script></style>",
+            "a<b>c</b>",
+            "<style ></style >",
+            "<styl>",
+            "<style-x>y</style-x>",
+            "</style><style>x</style>",
+            "<script>a</script >b<script>c</script>",
+            "<style data=\"a>b\">x</style>z",
+            "앞<style>가\n나</style>뒤<script type=x>s</script>끝",
+        ] {
+            assert_eq!(
+                super::strip_style_script_tags(s),
+                crate::py::sub(&rx, s, " ", 0),
+                "input: {s:?}"
+            );
+        }
+    }
 
     #[test]
     fn clean_preserves_leading_article_citation_after_titled_head() {

@@ -81,7 +81,7 @@ klaw는 이것을 Lean에서 원자 수와 무관한 일반 정리로 닫습니�
 | `clash_false_of_exc_cond` | 한쪽 예외에 x, 다른 쪽 조건에 x | 모든 상황에서 충돌 없음 |
 | `clash_false_of_self_contra` | 한 규범 안의 조건끼리 또는 조건과 예외가 모순 | 모든 상황에서 충돌 없음 |
 
-이런 짝을 찾지 못했지만 원자가 12개(`ATOM_CAP`) 이하이면, 2^n개 상황을 모두 계산하는 `consistent_of_check`를 씁니다. 생성 코드(`Checks/K*.lean`)는 이렇게 생겼습니다.
+이런 짝을 찾지 못했을 때는 원자 64개(`ATOM_CAP = 64`)까지 선형 Resolution 반박 사슬을 합성해 `Theories/ResolutionCert.lean`의 `consistent_of_res`(추가 도메인 절이 있으면 `consistent_of_res_extra`)로 선형 시간에 닫고, 12개 이하의 단순 열거 폴백에는 `consistent_of_check`를 씁니다. 생성 코드(`Checks/K*.lean`)는 이렇게 생겼습니다.
 
 ```lean
 /-- 무모순: 「…」 제N조 와 「…」 제M조 는

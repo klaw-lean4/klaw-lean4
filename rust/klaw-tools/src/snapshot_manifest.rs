@@ -29,6 +29,10 @@ use std::path::{Path, PathBuf};
 const SCHEMA: u64 = 1;
 const SOURCE: &str = "law.go.kr Open API (klaw-fetch)";
 const MAX_JOBS: usize = 256;
+/// `--files` 목록 압축 해제·줄·항목 상한 (#910).
+const MAX_FILES_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
+const MAX_FILES_LINE: usize = 1024 * 1024;
+const MAX_FILES_ITEMS: usize = 2_000_000;
 const ROOT_FIELDS: &[&str] = &["bodies", "bytes", "date", "schema", "sha256", "source", "targets"];
 const TARGET_FIELDS: &[&str] = &["bodies", "bytes", "catalog", "catalog_sha256", "sha256"];
 
@@ -374,50 +378,168 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
+fn files_gz_bytes(rows: &BTreeMap<String, Vec<Row>>) -> std::io::Result<Vec<u8>> {
+    // mtime=0 으로 gzip 헤더를 고정해 같은 입력이면 같은 바이트가 나오게 한다.
+    let mut gz: GzEncoder<Vec<u8>> = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::default());
+    for (t, rs) in rows {
+        for (serial, size, sha) in rs {
+            let mut obj = Map::new();
+            obj.insert("bytes".into(), json!(size));
+            obj.insert("serial".into(), json!(serial));
+            obj.insert("sha256".into(), json!(sha));
+            obj.insert("target".into(), json!(t));
+            let line =
+                serde_json::to_string(&Value::Object(obj)).map_err(std::io::Error::other)?;
+            gz.write_all(line.as_bytes())?;
+            gz.write_all(b"\n")?;
+        }
+    }
+    gz.finish()
+}
+
 pub fn write_files(path: &Path, rows: &BTreeMap<String, Vec<Row>>) -> std::io::Result<()> {
+    let raw = files_gz_bytes(rows)?;
+    write_bytes_atomic(path, &raw)
+}
+
+/// 두 출력 경로가 같은 파일을 가리키는지 본다. 심볼릭 링크·상대 경로·하드링크도 포함한다 (#915).
+fn same_output_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|c| c.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        if let Ok(c) = fs::canonicalize(&abs) {
+            return c;
+        }
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(cp) = fs::canonicalize(parent) {
+                return cp.join(name);
+            }
+        }
+        abs
+    };
+    if norm(a) == norm(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 최종 경로 옆의 임시 파일에 먼저 쓴다. 최종 경로는 아직 건드리지 않는다 (#915).
+fn write_staged(path: &Path, bytes: &[u8], tag: &str) -> std::io::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let raw: Vec<u8>;
-    {
-        // mtime=0 으로 gzip 헤더를 고정해 같은 입력이면 같은 바이트가 나오게 한다.
-        let mut gz: GzEncoder<Vec<u8>> = GzBuilder::new()
-            .mtime(0)
-            .write(Vec::new(), Compression::default());
-        for (t, rs) in rows {
-            for (serial, size, sha) in rs {
-                let mut obj = Map::new();
-                obj.insert("bytes".into(), json!(size));
-                obj.insert("serial".into(), json!(serial));
-                obj.insert("sha256".into(), json!(sha));
-                obj.insert("target".into(), json!(t));
-                let line =
-                    serde_json::to_string(&Value::Object(obj)).map_err(std::io::Error::other)?;
-                gz.write_all(line.as_bytes())?;
-                gz.write_all(b"\n")?;
-            }
-        }
-        raw = gz.finish()?;
-    }
-    write_bytes_atomic(path, &raw)
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".into());
+    let tmp = path.with_file_name(format!(".{name}.{tag}{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    Ok(tmp)
 }
 
 pub fn read_files(path: &Path) -> std::io::Result<BTreeMap<(String, String), (u64, String)>> {
+    read_files_limited(path, MAX_FILES_UNCOMPRESSED, MAX_FILES_LINE, MAX_FILES_ITEMS)
+}
+
+fn read_line_limited<R: BufRead>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max_line: usize,
+    total: &mut u64,
+    max_total: u64,
+) -> std::io::Result<usize> {
+    let mut n = 0usize;
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(n);
+        }
+        let pos = avail.iter().position(|&b| b == b'\n');
+        let take_len = pos.map(|i| i + 1).unwrap_or(avail.len());
+        if buf.len() + take_len > max_line {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("files 목록 한 줄이 상한({max_line}바이트)을 넘습니다"),
+            ));
+        }
+        if *total + take_len as u64 > max_total {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("files 목록 압축 해제 크기가 상한({max_total}바이트)을 넘습니다"),
+            ));
+        }
+        buf.extend_from_slice(&avail[..take_len]);
+        r.consume(take_len);
+        *total += take_len as u64;
+        n += take_len;
+        if pos.is_some() {
+            return Ok(n);
+        }
+    }
+}
+
+fn read_files_limited(
+    path: &Path,
+    max_total: u64,
+    max_line: usize,
+    max_items: usize,
+) -> std::io::Result<BTreeMap<(String, String), (u64, String)>> {
     let file = File::open(path)?;
     let mut br = BufReader::new(file);
     let mut out = BTreeMap::new();
     {
         let mut dec = flate2::bufread::GzDecoder::new(&mut br);
-        let reader = BufReader::new(&mut dec);
-        for (idx, line) in reader.lines().enumerate() {
-            let ln = line?;
+        let mut reader = BufReader::new(&mut dec);
+        let mut line: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        let mut lineno = 0usize;
+        loop {
+            line.clear();
+            let n = read_line_limited(&mut reader, &mut line, max_line, &mut total, max_total)?;
+            if n == 0 {
+                break;
+            }
+            lineno += 1;
+            if line.last() == Some(&b'\n') {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+            }
+            let ln = std::str::from_utf8(&line).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("files 목록 {lineno}행: UTF-8 오류: {e}"),
+                )
+            })?;
             if ln.trim().is_empty() {
                 continue;
             }
-            let lineno = idx + 1;
-            let v: Value = serde_json::from_str(&ln).map_err(std::io::Error::other)?;
+            if out.len() >= max_items {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("files 목록 항목 수가 상한({max_items})을 넘습니다"),
+                ));
+            }
+            let v: Value = serde_json::from_str(ln).map_err(std::io::Error::other)?;
             let Some(target) = v.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -459,12 +581,12 @@ pub fn read_files(path: &Path) -> std::io::Result<BTreeMap<(String, String), (u6
         }
     }
     // 압축 스트림 뒤에 남은 바이트(두 번째 멤버·잉여 데이터)는 조용히 버리지 않는다.
-    let mut rest = Vec::new();
-    br.read_to_end(&mut rest)?;
-    if !rest.is_empty() {
+    // #910: 잉여 데이터 전체를 메모리에 모으지 않고 한 바이트만 확인한다.
+    let mut one = [0u8; 1];
+    if br.read(&mut one)? > 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("files 목록 압축 스트림 뒤에 잉여 데이터 {}바이트", rest.len()),
+            "files 목록 압축 스트림 뒤에 잉여 데이터가 있습니다".to_string(),
         ));
     }
     Ok(out)
@@ -809,6 +931,14 @@ fn run_build(args: &[String]) -> i32 {
             eprintln!("--files 가 스냅샷 body/list 아래에 있습니다: {}", fp.display());
             return 2;
         }
+        // --out 과 --files 가 같은 파일이면 요약을 쓴 뒤 같은 파일을 gzip 목록으로 덮어 요약이 사라진다 (#915).
+        if same_output_path(&out, fp) {
+            eprintln!(
+                "--out 과 --files 가 같은 파일을 가리킵니다: {}",
+                out.display()
+            );
+            return 2;
+        }
     }
     let rows = match scan(&snap, jobs) {
         Ok(r) => r,
@@ -831,15 +961,78 @@ fn run_build(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = write_bytes_atomic(&out, text.as_bytes()) {
+    // 두 출력을 모두 임시 파일에 먼저 쓰고, 성공한 뒤에만 최종 경로로 옮긴다 (#915).
+    // 파일 목록 쓰기가 실패하면 새 요약과 옛 목록이 섞이지 않게 기존 요약을 되돌린다.
+    let tmp_out = match write_staged(&out, text.as_bytes(), "tmp") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("출력 쓰기 실패: {e}");
+            return 1;
+        }
+    };
+    let tmp_files = match &files {
+        Some(fp) => match files_gz_bytes(&rows).and_then(|b| write_staged(fp, &b, "tmp")) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                eprintln!("파일 목록 쓰기 실패: {e}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let backup_out = if files.is_some() && out.exists() {
+        let b = out.with_file_name(format!(
+            ".{}.bak{}",
+            out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into()),
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&b);
+        match fs::rename(&out, &b) {
+            Ok(()) => Some(b),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                if let Some(tf) = &tmp_files {
+                    let _ = fs::remove_file(tf);
+                }
+                eprintln!("출력 교체 준비 실패: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&tmp_out, &out) {
+        if let Some(b) = &backup_out {
+            if let Err(re) = fs::rename(b, &out) {
+                eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+            }
+        }
+        let _ = fs::remove_file(&tmp_out);
+        if let Some(tf) = &tmp_files {
+            let _ = fs::remove_file(tf);
+        }
         eprintln!("출력 쓰기 실패: {e}");
         return 1;
     }
-    if let Some(fp) = &files {
-        if let Err(e) = write_files(fp, &rows) {
+    if let (Some(fp), Some(tf)) = (&files, &tmp_files) {
+        if let Err(e) = fs::rename(tf, fp) {
+            // 방금 놓은 새 요약을 지우고 기존 요약을 되돌린다.
+            if let Err(re) = fs::remove_file(&out) {
+                eprintln!("새 요약 제거 실패({}: {re})", out.display());
+            }
+            if let Some(b) = &backup_out {
+                if let Err(re) = fs::rename(b, &out) {
+                    eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+                }
+            }
+            let _ = fs::remove_file(tf);
             eprintln!("파일 목록 쓰기 실패: {e}");
             return 1;
         }
+    }
+    if let Some(b) = &backup_out {
+        let _ = fs::remove_file(b);
     }
     let sha = s["sha256"].as_str().unwrap_or("");
     let prefix = &sha[..sha.len().min(16)];
@@ -1154,6 +1347,46 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 이슈 910: 압축 목록의 줄 길이·해제 크기·항목 수·잉여 데이터 상한.
+    #[test]
+    fn read_files_enforces_line_size_item_and_trailing_limits() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_910_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let write_gz = |name: &str, body: &str| {
+            let p = root.join(name);
+            let raw = File::create(&p).unwrap();
+            let mut gz = GzBuilder::new().mtime(0).write(raw, Compression::default());
+            gz.write_all(body.as_bytes()).unwrap();
+            gz.finish().unwrap();
+            p
+        };
+        let sha = "a".repeat(64);
+        let good = format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
+        let good2 = format!("{{\"target\":\"law\",\"serial\":\"2\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
+        // 한 줄 상한: 유효한 JSON 이지만 상한(120바이트)보다 긴 줄
+        let long_line = format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\",\"pad\":\"{}\"}}\n", "x".repeat(200));
+        let p_long = write_gz("long.jsonl.gz", &long_line);
+        let err = read_files_limited(&p_long, 100_000, 120, 100).unwrap_err().to_string();
+        assert!(err.contains("한 줄"), "{err}");
+        // 해제 크기 상한
+        let p = write_gz("total.jsonl.gz", &format!("{good}{good2}"));
+        let err = read_files_limited(&p, 20, 1024, 100).unwrap_err().to_string();
+        assert!(err.contains("상한"), "{err}");
+        // 항목 수 상한
+        let err = read_files_limited(&p, 100_000, 1024, 1).unwrap_err().to_string();
+        assert!(err.contains("항목 수"), "{err}");
+        // 정상 레코드는 통과
+        assert_eq!(read_files_limited(&p, 100_000, 1024, 2).unwrap().len(), 2);
+        // 잉여 데이터는 한 바이트만 확인하고 거부
+        let trailing = root.join("trail.jsonl.gz");
+        let mut bytes = fs::read(&p).unwrap();
+        bytes.extend_from_slice(&[0u8; 10024]);
+        fs::write(&trailing, bytes).unwrap();
+        assert!(read_files(&trailing).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 이슈 737: 옵션 값 누락·중복·거대한 jobs·스냅샷 본문 안 출력 경로를 거부한다.
     #[test]
     fn run_rejects_option_abuse() {
@@ -1356,4 +1589,83 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// #915: `--out` 과 `--files` 가 같은 파일이면 요약을 gzip 목록으로 덮지 않고 거부한다.
+    #[test]
+    fn issue_915_build_rejects_same_out_and_files_path() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_915_same_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        let same = root.join("same.json");
+        let s = snap.to_string_lossy().into_owned();
+        let p = same.to_string_lossy().into_owned();
+        let rc = run(&[
+            "build".into(), s.clone(), "--date".into(), "2026-12-15".into(),
+            "--out".into(), p.clone(), "--files".into(), p.clone(),
+        ]);
+        assert_eq!(rc, 2, "같은 경로는 사용법 오류로 거부해야 한다");
+        assert!(!same.exists(), "같은 경로에 아무것도 쓰면 안 된다");
+        // 심볼릭 링크로 같은 파일을 가리켜도 거부한다.
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let real = sub.join("x.json");
+        fs::write(&real, "old").unwrap();
+        let link = root.join("link.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let rc = run(&[
+            "build".into(), s.clone(), "--date".into(), "2026-12-15".into(),
+            "--out".into(), real.to_string_lossy().into_owned(),
+            "--files".into(), link.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "심볼릭 링크로 같은 파일을 가리켜도 거부해야 한다");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old");
+        // ./ 가 섞인 경로도 같은 파일로 본다.
+        let dot = format!("{}/./x.json", sub.display());
+        let rc = run(&[
+            "build".into(), s, "--date".into(), "2026-12-15".into(),
+            "--out".into(), real.to_string_lossy().into_owned(),
+            "--files".into(), dot,
+        ]);
+        assert_eq!(rc, 2, "./ 가 섞인 같은 파일도 거부해야 한다");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #915: 파일 목록을 쓸 수 없으면 요약도 새로 쓰지 않아 새 요약+옛 목록 쌍을 남기지 않는다.
+    #[test]
+    fn issue_915_build_unwritable_files_keeps_previous_summary() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_915_partial_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        let out = root.join("summary.json");
+        fs::write(&out, "이전 요약").unwrap();
+        // --files 부모 자리에 파일을 두어 쓰기를 실패시킨다.
+        let blocker = root.join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let bad_files = blocker.join("files.jsonl.gz");
+        let rc = run(&[
+            "build".into(), snap.to_string_lossy().into_owned(),
+            "--date".into(), "2026-12-15".into(),
+            "--out".into(), out.to_string_lossy().into_owned(),
+            "--files".into(), bad_files.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(rc, 0, "파일 목록을 쓰지 못했는데 성공하면 안 된다");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "이전 요약",
+            "파일 목록 실패 시 기존 요약을 그대로 보존해야 한다"
+        );
+        // 쓰지 못한 경로에 새 요약 조각(.summary.json.tmp*)도 남지 않는다.
+        let leftovers: Vec<_> = fs::read_dir(&root).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".summary.json.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

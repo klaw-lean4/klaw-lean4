@@ -2,5 +2,6 @@
 pub mod client;
 pub mod extract;
 pub mod gate;
+pub mod import_snap;
 pub mod model;
 pub mod store;

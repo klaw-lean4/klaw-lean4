@@ -8,7 +8,11 @@ pub struct Sm<'a> {
 }
 
 fn calc(matches: usize, length: usize) -> f64 {
-    if length > 0 { 2.0 * matches as f64 / length as f64 } else { 1.0 }
+    if length > 0 {
+        2.0 * matches as f64 / length as f64
+    } else {
+        1.0
+    }
 }
 
 impl<'a> Sm<'a> {
@@ -54,7 +58,13 @@ impl<'a> Sm<'a> {
         self.b2j = Some(b2j);
     }
 
-    fn find_longest_match(&self, alo: usize, ahi: usize, blo: usize, bhi: usize) -> (usize, usize, usize) {
+    fn find_longest_match(
+        &self,
+        alo: usize,
+        ahi: usize,
+        blo: usize,
+        bhi: usize,
+    ) -> (usize, usize, usize) {
         let (a, b) = (self.a, self.b);
         let b2j = self.b2j.as_ref().unwrap();
         let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0usize);
@@ -69,7 +79,11 @@ impl<'a> Sm<'a> {
                     if j >= bhi {
                         break;
                     }
-                    let k = (if j > 0 { j2len.get(&(j - 1)).copied().unwrap_or(0) } else { 0 }) + 1;
+                    let k = (if j > 0 {
+                        j2len.get(&(j - 1)).copied().unwrap_or(0)
+                    } else {
+                        0
+                    }) + 1;
                     newj2len.insert(j, k);
                     if k > bestsize {
                         besti = i + 1 - k;
@@ -86,7 +100,10 @@ impl<'a> Sm<'a> {
             bestj -= 1;
             bestsize += 1;
         }
-        while besti + bestsize < ahi && bestj + bestsize < bhi && a[besti + bestsize] == b[bestj + bestsize] {
+        while besti + bestsize < ahi
+            && bestj + bestsize < bhi
+            && a[besti + bestsize] == b[bestj + bestsize]
+        {
             bestsize += 1;
         }
         (besti, bestj, bestsize)

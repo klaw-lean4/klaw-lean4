@@ -88,7 +88,6 @@ fn head_chars(s: &str, n: usize) -> String {
 }
 
 struct RxSet {
-    paren: Regex,
     tag: Regex,
     months_re: Regex,
     table_lead: Regex,
@@ -146,7 +145,6 @@ fn rxs() -> &'static RxSet {
         let term_kind = r"(?:유기\s*)?(?:징역|금고)(?:\s*(?:이나|또는|ㆍ|·)\s*(?:징역|금고))?";
         let unit = r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?|제\d+항(?:\s*제\d+호(?:의\d+)?)?|제\d+호(?:의\d+)?";
         RxSet {
-            paren: rx(r"\([^()]*\)"),
             tag: rx(r"<[^>]*>"),
             months_re: rx(r"^(?:(\d+)년)?(?:(\d+)개월)?$"),
             table_lead: rx(r"공소시효는\s*다음\s*(?:각\s*호의\s*)?기간"),
@@ -211,15 +209,44 @@ fn months(s: &str) -> i64 {
     y * 12 + mo
 }
 
-fn strip_paren(t: &str) -> String {
-    let mut cur = t.to_string();
-    loop {
-        let next = rxs().paren.replace_all(&cur, "").into_owned();
-        if next == cur {
-            return cur;
+/// `\([^()]*\)` 를 변화 없을 때까지 빈 문자열로 바꾸는 것과 같은 결과를 한 번의 선형 훑기로 낸다 (#910).
+/// 가장 바깥의 짝지어진 괄호 덩어리가 지워지고, 짝이 없는 괄호는 남는다.
+fn strip_nested_parens(text: &str) -> String {
+    use std::collections::HashSet;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut matched: HashSet<usize> = HashSet::new();
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'(' {
+            stack.push(i);
+        } else if b == b')' {
+            if let Some(open) = stack.pop() {
+                pairs.push((open, i + 1, stack.last().copied()));
+                matched.insert(open);
+            }
         }
-        cur = next;
     }
+    let mut spans: Vec<(usize, usize)> = pairs
+        .into_iter()
+        .filter(|(_, _, parent)| parent.map_or(true, |p| !matched.contains(&p)))
+        .map(|(a, b, _)| (a, b))
+        .collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (a, e) in spans {
+        out.push_str(&text[last..a]);
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn strip_paren(t: &str) -> String {
+    strip_nested_parens(t)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2019,5 +2046,17 @@ mod tests {
         assert!(jsonl.contains(r#""kind": "crime""#), "표가 없어도 범죄 스캔 결과는 남겨야 함");
         assert!(jsonl.contains(r#""kind": "override""#), "표가 없어도 특례 스캔 결과는 남겨야 함");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_paren_handles_deep_and_unmatched_parens_linearly() {
+        assert_eq!(strip_paren("a(b(c)d)e"), "ae");
+        assert_eq!(strip_paren("a(b)c(d)"), "ac");
+        assert_eq!(strip_paren("(a"), "(a");
+        assert_eq!(strip_paren("((a)"), "(");
+        let deep = format!("{}가{}나", "(".repeat(40_000), ")".repeat(40_000));
+        let t = std::time::Instant::now();
+        assert_eq!(strip_paren(&deep), "나");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "strip_paren too slow: {:?}", t.elapsed());
     }
 }

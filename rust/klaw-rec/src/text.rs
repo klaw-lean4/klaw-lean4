@@ -175,6 +175,17 @@ pub fn rx() -> &'static Rx {
     })
 }
 
+/// `defin_qty` 판정 (#910).
+///
+/// 패턴이 끝에 `$` 를 쓰는데 텍스트가 줄바꿈으로 끝나면 `pyre` 가 `(?=\n?\z)` 앞보기 판(역추적 엔진)을
+/// 고른다. 이 패턴은 `(?:은|는)\s.*\d…` 처럼 겹친 반복이라 긴 숫자 줄에서 이차로 늦어졌다.
+/// 마지막 글자가 `한다`/`이다` 라서 `$` 는 끝 또는 마지막 줄바꿈 바로 앞에서만 맞을 수 있으므로,
+/// 끝 줄바꿈 하나를 떼고 선형 엔진(`\z` 판)으로 보는 것과 결과가 같다.
+pub fn is_defin_qty(text: &str) -> bool {
+    let t = text.strip_suffix('\n').unwrap_or(text);
+    rx().defin_qty.is_match_plain(t)
+}
+
 /// `unref(s, refs)`: ⟦Rn⟧ → 공백을 지운 인용문
 pub fn unref(s_: &str, refs: &[&str]) -> String {
     if s_.is_empty() {

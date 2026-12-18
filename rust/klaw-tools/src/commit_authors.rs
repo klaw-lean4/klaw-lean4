@@ -6,6 +6,7 @@
 
 use regex::Regex;
 use std::io::Write;
+use std::sync::LazyLock;
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,10 +76,24 @@ fn normalize_email(email: &str) -> String {
     trimmed.trim().to_lowercase()
 }
 
+/// 이메일 형식 정규식. 커밋마다 다시 컴파일하지 않고 한 번만 만든다 (#910).
+static EMAIL_FORM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z0-9._%+\-\[\]]+@[a-z0-9.\-]+\.[a-z]{2,}$").expect("valid email form regex")
+});
+static BLOCKED_RXS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    BLOCKED_RULES
+        .iter()
+        .map(|(reason, pat)| (*reason, Regex::new(pat).expect("valid blocked email regex")))
+        .collect()
+});
+static TRAILER_EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\s<>@,;()]+@[^\s<>@,;()]+").expect("valid trailer email regex"));
+static HEADER_EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([^>]*)>").expect("valid header email regex"));
+
 /// 이메일 형식인지 본다 (#719). `not-an-email`·`@anthropic.com` 같은 값은 형식 오류다.
 fn is_email_form(norm: &str) -> bool {
-    let rx = Regex::new(r"^[a-z0-9._%+\-\[\]]+@[a-z0-9.\-]+\.[a-z]{2,}$").expect("valid email form regex");
-    rx.is_match(norm)
+    EMAIL_FORM.is_match(norm)
 }
 
 pub fn check_email(email: &str) -> Option<&'static str> {
@@ -89,8 +104,7 @@ pub fn check_email(email: &str) -> Option<&'static str> {
     if !is_email_form(&norm) {
         return Some("이메일 형식이 아님");
     }
-    for (reason, pat) in BLOCKED_RULES {
-        let rx = Regex::new(pat).expect("valid blocked email regex");
+    for (reason, rx) in BLOCKED_RXS.iter() {
         if rx.is_match(&norm) {
             return Some(*reason);
         }
@@ -113,8 +127,7 @@ pub fn check_committer_email(email: &str) -> Option<&'static str> {
 /// 트레일러에 이메일이 아예 없으면 그 줄 전체를 값으로 돌려 형식 검사에 걸리게 한다.
 fn extract_trailers(body: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    let email_re =
-        Regex::new(r"[^\s<>@,;()]+@[^\s<>@,;()]+").expect("valid trailer email regex");
+    let email_re = &*TRAILER_EMAIL;
     for raw in body.lines() {
         let line = raw.trim_end_matches('\r').trim_start();
         for (key, field) in TRAILERS {
@@ -288,8 +301,7 @@ fn iter_git_commits(
 }
 
 fn email_of_header(line: &str) -> String {
-    let rx = Regex::new(r"<([^>]*)>").expect("valid header email regex");
-    rx.captures_iter(line)
+    HEADER_EMAIL.captures_iter(line)
         .last()
         .map(|c| c[1].to_string())
         .unwrap_or_default()

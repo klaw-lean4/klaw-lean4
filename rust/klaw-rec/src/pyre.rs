@@ -115,9 +115,13 @@ pub struct PyRe {
     nl: Option<Regex>,
 }
 
+/// 역추적 상한(#910). 다른 크레이트처럼 유한으로 둔다. 넘으면 fancy-regex 가 오류를 내고
+/// 부르는 쪽이 멈춘다(조용히 다른 값으로 접지 않는다).
+const BACKTRACK_LIMIT: usize = 10_000_000;
+
 fn build(p: &str) -> Regex {
     RegexBuilder::new(p)
-        .backtrack_limit(usize::MAX)
+        .backtrack_limit(BACKTRACK_LIMIT)
         .build()
         .unwrap_or_else(|e| panic!("bad regex {p:?}: {e}"))
 }
@@ -148,6 +152,11 @@ impl PyRe {
     }
     pub fn is_match(&self, h: &str) -> bool {
         self.pick(h).is_match(h).expect("regex")
+    }
+    /// 줄바꿈 꼬리 판(`(?=\n?\z)`)을 고르지 않고 `\z` 판으로만 본다 (#910).
+    /// 끝의 `$` 를 줄바꿈 직전에 맞추려면 부르는 쪽이 끝 줄바꿈 하나를 떼고 이 판을 쓴다.
+    pub fn is_match_plain(&self, h: &str) -> bool {
+        self.plain.is_match(h).expect("regex")
     }
     pub fn captures<'h>(&self, h: &'h str) -> Option<Captures<'h>> {
         self.pick(h).captures(h).expect("regex")

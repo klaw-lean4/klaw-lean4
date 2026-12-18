@@ -1,17 +1,22 @@
 # db — 법령 데이터베이스(PostgreSQL 원본 + Elasticsearch 검색)
 
-이슈 #147(Discussions #127)의 설계 확정안을 구현한 디렉터리입니다.
+이슈 #147(Discussions #127)의 설계 확정안과 `#388` Part 5(`#366` 트랙 4 연계)의 Plane 2 시점 이력·웹 서빙 계층입니다.
 원본 XML과 개정 이력은 PostgreSQL이 유일한 원본이고, Elasticsearch 색인은 이 DB에서 언제든 다시 만드는 사본입니다.
+검증 파이프라인(`scripts/check.sh`, Lean 4 커널 감사)은 외부 DB 서버 없이 오프라인으로 동작하며, Plane 2는 시점 범위 질의(`valid daterange`)·의존성 피보팅·전문 검색 서빙을 담당합니다.
 Rust 검증 파이프라인(`rust/`)은 지금처럼 원문 파일을 직접 읽으며, 이 DB는 조회·검색·개정 이력 보관 전용입니다.
 
 ## 구성
 
 이 디렉터리에는 **데이터가 아니라 계약 파일**만 있습니다. 표를 만들고 적재·동기화하는 실행 코드는
-Rust 워크스페이스의 `rust/klaw-db`(`klaw-db` 바이너리의 하위 명령)에 있습니다.
+Rust 워크스페이스의 `rust/klaw-db`(`klaw-db` 바이너리의 하위 명령)와 독립 크레이트 `db/klaw-db-load`·`db/klaw-serve` 에 있습니다.
 
 | 파일 | 역할 |
 |---|---|
 | `db/schema.sql` | PostgreSQL 17+ 스키마 (`raw_doc`, `law`, `law_version`, `article`, `load_log`, `es_outbox`, `sync_state`, `schema_meta`, `btree_gist` + `EXCLUDE`, 계약 함수·트리거) |
+| `db/migrations/001_core.sql` | 코어 스키마 (`raw_doc` LZ4, `law`, `law_version`, `article` 중복 조문 `ord`, `load_log`, `es_outbox`, `sync_state`, `btree_gist` + `EXCLUDE`) |
+| `db/migrations/002_deps.sql` | 의존성 간선(`law_dep_edge`), 지수 경로 폭발을 막는 1-컬럼 `UNION` 재귀 CTE(`impact_law_closure`), 최단 역영향 경로 전용 PL/pgSQL BFS(`shortest_impact_path`) |
+| `db/migrations/003_ir_verify.sql` | 13-축 정규 키 기반 IR 레코드(`norm_ir`) 및 Lean 4 검증 발견(`verify_finding`, 등급 A/B/C/M) |
+| `db/openapi.yaml` | Plane 1(최신 CSR) / Plane 2(과거 시점 PG `daterange`) 라우팅 읽기 전용 쿼리 API OpenAPI 3.1 명세 |
 | `db/es_index_template.json` | Elasticsearch 8.x + nori 색인 설정·매핑 (`dynamic: strict`, `dot_fold`, `decompound_mode: mixed`, `date_range`, keyword `ignore_above: 512`) |
 | `db/pgbackrest.conf.tmpl` | pgBackRest 백업 설정 템플릿 (`--data-checksums`, `lz4`, 전체 백업 2벌 보존) |
 
@@ -23,6 +28,11 @@ Rust 워크스페이스의 `rust/klaw-db`(`klaw-db` 바이너리의 하위 명�
 | `es-userdict` | 법령명·약칭·정의어에서 nori 사용자 사전을 결정적으로 생성 |
 | `backup-verify` | 주 1회 자동 복원 검증(표별 행 수, `raw_doc` sha256 표본, 시점 질의 결과 해시 비교) |
 
+| Plane 2 크레이트 | 역할 |
+|---|---|
+| `db/klaw-db-load/` | 독립 Rust 크레이트(`klaw-xml` 직결): PostgreSQL `COPY BINARY` 스트리밍 인코더·멱등 SQL 적재기·`REPEATABLE READ` ES 동기화 스냅샷 생성, 002_deps(3종)·003_ir_verify(2종) `.pgbin` 동시 생성 |
+| `db/klaw-serve/` | 읽기 전용 서빙(`/laws`, `/impact`, `/laws` 검색·종류 목록, SSE 진행) |
+
 ## 사용 예
 
 ```bash
@@ -32,6 +42,23 @@ psql "$PG_DSN" -v ON_ERROR_STOP=1 -f db/schema.sql
 # 1. 스냅샷 적재 (법령·행정규칙·자치법규)
 cargo run --release --manifest-path rust/Cargo.toml -p klaw-db -- \
   load --raw <SNAP_DIR> --kinds law,admrul,ordin --dsn "$PG_DSN"
+
+# 1'. 모듈형 마이그레이션 순서 적용 (Plane 2: 의존성 간선·IR 검증 표까지)
+for f in \
+  db/migrations/001_core.sql \
+  db/migrations/002_deps.sql \
+  db/migrations/003_ir_verify.sql \
+  db/migrations/004_snapshot_ext.sql
+do
+  psql "$PG_DSN" -v ON_ERROR_STOP=1 -f "$f"
+done
+
+# 1''. Rust klaw-db-load 로 COPY BINARY 스트림 디렉터리 또는 멱등 트랜잭션 SQL 생성
+cargo run --manifest-path db/klaw-db-load/Cargo.toml --release -- \
+  --raw tests/samples/sample --kinds law --date 2026-12-14 --copy-dir /tmp/klaw_pg_copy
+
+cargo run --manifest-path db/klaw-db-load/Cargo.toml --release -- \
+  --raw <SNAP_DIR> --kinds law,admrul,ordin --psql-cmd "psql $PG_DSN -v ON_ERROR_STOP=1"
 
 # 2. nori 사용자 사전 생성 (법률·대통령령만 필터링 가능)
 cargo run --release --manifest-path rust/Cargo.toml -p klaw-db -- \

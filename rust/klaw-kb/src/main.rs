@@ -8,6 +8,7 @@ use klaw_kb::client::{
 };
 use klaw_kb::extract::{extract_query_terms, load_or_extract_failures};
 use klaw_kb::gate::run_gate;
+use klaw_kb::import_snap::import_snapshot_to_cache;
 use klaw_kb::store::KbStore;
 use ksem_front::kterm::TermTable;
 use ksem_front::{analyze_item_with_table, analyze_text_with_table};
@@ -36,10 +37,11 @@ fn usage() {
         "사용법: klaw-kb <명령> [인자...]\n\
          \n\
          명령:\n\
-           fetch   --cache <DIR> [--from-build <OUT>] [--queries <FILE>] [--targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt]\n\
-                   [--max-queries N] [--rps 4] [--oc <KEY>] [--base-url <URL>] [--refresh]\n\
-           gate    --cache <DIR> --build <OUT> --work <DIR> [--min-gain 2] [--accept <OUT_JSON>]\n\
-           inspect --rules <JSON> --text <문장> [--item]\n\
+           fetch        --cache <DIR> [--from-build <OUT>] [--queries <FILE>] [--targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt]\n\
+                        [--max-queries N] [--rps 4] [--oc <KEY>] [--base-url <URL>] [--refresh]\n\
+           import-snap  --snap <SNAP_DIR> --cache <DIR> [--jobs N] [--limit N]\n\
+           gate         --cache <DIR> --build <OUT> --work <DIR> [--min-gain 2] [--accept <OUT_JSON>]\n\
+           inspect      --rules <JSON> --text <문장> [--item]\n\
          \n\
          숫자 옵션:\n\
            --max-queries  최대 질의 수(1 이상, 기본 300). 0 은 허용하지 않는다.\n\
@@ -271,6 +273,9 @@ where
     let mut written = 0usize;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
+    // 페이지를 받을 때마다 append 하면 뒷페이지 실패 뒤 재실행이 앞페이지를 다시 append 해
+    // 중복·구버전 행이 쌓인다 (#915). 전 페이지가 끝난 뒤 한 번에 쓴다.
+    let mut pending: Vec<T> = Vec::new();
     loop {
         let p = fetch(page)?;
         for (why, n) in &p.skipped {
@@ -285,8 +290,8 @@ where
             }
         }
         if !p.items.is_empty() {
-            store.append_jsonl(file, &p.items)?;
             written += p.items.len();
+            pending.extend(p.items);
         }
         fetched_rows += p.raw_rows;
         known_total = known_total.max(p.total);
@@ -310,6 +315,9 @@ where
             ));
         }
         page += 1;
+    }
+    if !pending.is_empty() {
+        store.append_jsonl(file, &pending)?;
     }
     if !skipped.is_empty() {
         eprintln!("[klaw-kb] 경고: {target} '{query}' 응답 {fetched_rows}행 중 제외 {skipped:?}");
@@ -632,6 +640,30 @@ fn cmd_inspect(opts: &BTreeMap<String, String>, flags: &BTreeSet<String>) -> Res
     Ok(())
 }
 
+fn cmd_import_snap(opts: &BTreeMap<String, String>) -> Result<(), String> {
+    let snap_dir = opts
+        .get("snap")
+        .ok_or_else(|| "--snap <SNAP_DIR>가 필요합니다.".to_string())?;
+    let cache_dir = opts
+        .get("cache")
+        .ok_or_else(|| "--cache <DIR>가 필요합니다.".to_string())?;
+    let jobs: usize = opts
+        .get("jobs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4)
+        });
+    let limit: usize = opts.get("limit").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let rep = import_snapshot_to_cache(Path::new(snap_dir), Path::new(cache_dir), jobs, limit)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 /// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다 (#904).
 fn args_utf8() -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -673,6 +705,7 @@ fn main() -> ExitCode {
     }
     let res = match cmd {
         "fetch" => cmd_fetch(&opts, &flags),
+        "import-snap" => cmd_import_snap(&opts),
         "gate" => cmd_gate(&opts),
         "inspect" => cmd_inspect(&opts, &flags),
         other => Err(format!("알 수 없는 명령: {other}")),
@@ -763,6 +796,54 @@ mod tests {
         .err()
         .expect("반복 페이지는 오류여야 한다");
         assert!(err.contains("같은 페이지가 반복"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #915: 뒷페이지 조회가 실패하면 앞페이지 행을 파일에 남기지 않아, 재실행이 같은 페이지를
+    /// 다시 받아 중복·구버전 행을 쌓지 않는다.
+    #[test]
+    fn issue_915_collect_pages_does_not_append_partial_pages_on_failure() {
+        let (dir, store) = temp_store("partial-pages");
+        let file = "partial.jsonl";
+        let err = collect_pages(&store, file, "lstrmAI", "질의", |page| match page {
+            1 => Ok(PageOutcome::<String> {
+                items: vec!["첫 페이지 A".to_string(), "첫 페이지 B".to_string()],
+                total: 100,
+                raw_rows: u64::from(PAGE_DISPLAY),
+                skipped: BTreeMap::new(),
+            }),
+            _ => Err("뒷페이지 조회 실패".to_string()),
+        })
+        .err()
+        .expect("뒷페이지 실패는 오류여야 한다");
+        assert!(err.contains("뒷페이지"), "{err}");
+        let p = store.path(file);
+        let body = fs::read_to_string(&p).unwrap_or_default();
+        assert!(body.trim().is_empty(), "실패한 수집의 앞페이지가 파일에 남았다: {body:?}");
+
+        // 재실행이 성공하면 이번 실행의 행만 한 번 씩 들어간다.
+        // 총건수는 실제로 받는 행 수(PAGE_DISPLAY+1)와 같아야 한다 (#904 짧은 페이지 거부).
+        let written = collect_pages(&store, file, "lstrmAI", "질의", |page| match page {
+            1 => Ok(PageOutcome::<String> {
+                items: vec!["첫 페이지 A2".to_string(), "첫 페이지 B2".to_string()],
+                total: u64::from(PAGE_DISPLAY) + 1,
+                raw_rows: u64::from(PAGE_DISPLAY),
+                skipped: BTreeMap::new(),
+            }),
+            _ => Ok(PageOutcome::<String> {
+                items: vec!["둘째 페이지 C".to_string()],
+                total: u64::from(PAGE_DISPLAY) + 1,
+                raw_rows: 1,
+                skipped: BTreeMap::new(),
+            }),
+        })
+        .expect("재실행은 성공해야 한다");
+        assert_eq!(written, 3);
+        let body = fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 3, "중복 없이 3행이어야 한다: {body}");
+        assert!(!body.contains("첫 페이지 A\""), "구버전 행이 남았다: {body}");
+        assert!(body.contains("첫 페이지 A2") && body.contains("둘째 페이지 C"), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 

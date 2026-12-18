@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,13 +100,51 @@ fn collect_entries(
     Ok(())
 }
 
+/// #528 Phase 5C: 아카이브 컨테이너 매직. 현재 쓰기·읽기는 gzip(`1f 8b`)만 지원하고,
+/// `.tar.zst`(`28 b5 2f fd`)는 이중 읽기 전환 전까지 명시적으로 거부한다.
+pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveCompression {
+    Gzip,
+    Zstd,
+    Unknown,
+}
+
+/// 선두 매직 바이트로 아카이브 압축 포맷을 판별한다(손상·절단 입력에서 패닉 없음).
+pub fn detect_archive_compression(data: &[u8]) -> ArchiveCompression {
+    if data.starts_with(&ZSTD_MAGIC) {
+        ArchiveCompression::Zstd
+    } else if data.starts_with(&GZIP_MAGIC) {
+        ArchiveCompression::Gzip
+    } else {
+        ArchiveCompression::Unknown
+    }
+}
+
+fn unsupported_zstd_msg() -> String {
+    "unsupported archive compression: zstd(.tar.zst)는 아직 지원하지 않음 (gzip만 읽기 지원)".to_string()
+}
+
 /// 디렉터리 내용을 결정적 tar.gz 바이트와 sha256 해시로 묶는다.
 pub fn pack_result_dir(src_dir: &Path) -> Result<(Vec<u8>, String), String> {
-    pack_result_dir_with_limits(
+    // 기본 경로는 `Compression::fast()` 로 고정한다(Phase 5C 천장 측정의 기저선, #528).
+    pack_result_dir_with_compression(src_dir, Compression::fast())
+}
+
+/// 결정적 tar.gz 묶기. 압축 레벨은 호출자가 고정해 같은 입력·같은 레벨에서 항상 같은 바이트를 낸다.
+/// (Phase 5C 천장 측정에서 `Compression::best()`를 주입할 수 있도록 분리, #528)
+pub fn pack_result_dir_with_compression(
+    src_dir: &Path,
+    compression: Compression,
+) -> Result<(Vec<u8>, String), String> {
+    pack_result_dir_with_limits_and_compression(
         src_dir,
         MAX_ARCHIVE_ENTRY_BYTES,
         MAX_ARCHIVE_TOTAL_BYTES,
         MAX_ARCHIVE_ENTRIES,
+        compression,
     )
 }
 
@@ -119,6 +156,23 @@ pub fn pack_result_dir_with_limits(
     max_entry_bytes: u64,
     max_total_bytes: u64,
     max_entries: usize,
+) -> Result<(Vec<u8>, String), String> {
+    pack_result_dir_with_limits_and_compression(
+        src_dir,
+        max_entry_bytes,
+        max_total_bytes,
+        max_entries,
+        Compression::default(),
+    )
+}
+
+/// [`pack_result_dir_with_limits`] 의 압축 레벨 지정판.
+pub fn pack_result_dir_with_limits_and_compression(
+    src_dir: &Path,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+    compression: Compression,
 ) -> Result<(Vec<u8>, String), String> {
     let mut items = Vec::new();
     collect_entries(src_dir, &mut items)?;
@@ -145,12 +199,12 @@ pub fn pack_result_dir_with_limits(
         if total > max_total_bytes {
             return Err(format!("result directory exceeds size limit: > {max_total_bytes}"));
         }
-        sizes.push((size, md.permissions().mode() & 0o777));
+        sizes.push((size, crate::sys::file_mode(&md)));
     }
 
     let mut raw = Vec::new();
     {
-        let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, Compression::default());
+        let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, compression);
         let mut tar = tar::Builder::new(gz);
         for ((p, kind), (size, mode)) in items.iter().zip(sizes) {
             let rel = posix_rel(p.strip_prefix(src_dir).map_err(|e| e.to_string())?)?;
@@ -168,11 +222,11 @@ pub fn pack_result_dir_with_limits(
                         .map_err(|e| e.to_string())?;
                 }
                 CollectedKind::File => {
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(p)
-                        .map_err(|e| format!("open {}: {e}", p.display()))?;
+                    let file = crate::sys::open_no_follow(
+                        p,
+                        crate::sys::NoFollowOpenOptions::new().read(true),
+                    )
+                    .map_err(|e| format!("open {}: {e}", p.display()))?;
                     let actual = file
                         .metadata()
                         .map_err(|e| format!("stat {}: {e}", p.display()))?
@@ -184,7 +238,9 @@ pub fn pack_result_dir_with_limits(
                         ));
                     }
                     header.set_size(size);
-                    header.set_mode(if mode == 0 { 0o644 } else { mode });
+                    // 결과 아카이브는 내용 주소(CAS)의 단위이므로 읽기·쓰기 권한 비트 차이가 바이트를 바꾸면
+                    // 안 된다. 실행 비트만 의미가 있어(#711-5) 정규화한 값으로 싣는다 (#528 Phase 5C).
+                    header.set_mode(if mode & 0o111 != 0 { 0o755 } else { 0o644 });
                     header.set_entry_type(tar::EntryType::Regular);
                     header.set_cksum();
                     tar.append_data(&mut header, &rel, file).map_err(|e| e.to_string())?;
@@ -311,6 +367,9 @@ pub fn verify_archive_bytes_with_limits(
             format!("compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}", data.len()),
         );
     }
+    if detect_archive_compression(data) == ArchiveCompression::Zstd {
+        return (false, unsupported_zstd_msg());
+    }
     let actual = sha256_hex(data);
     if actual != expected_sha256 {
         return (false, format!("sha256 mismatch: expected={expected_sha256} actual={actual}"));
@@ -414,7 +473,7 @@ pub fn unpack_result_bytes(data: &[u8], dst_dir: &Path) -> Result<(), String> {
 ///
 /// - 항목 경로는 매니페스트와 같은 POSIX 키로 정규화해 중복·파일/디렉터리 충돌을 거부한다 (#711).
 /// - 대상에 이미 있는 심볼릭 링크를 따라 쓰지 않는다. 성분마다 링크가 아닌 디렉터리인지 확인하고,
-///   파일은 `O_NOFOLLOW`로 연다 (#711).
+///   파일은 링크를 따라가지 않고 연다(`sys::open_no_follow`, #711·#890).
 /// - 실행 비트를 포함한 권한 비트를 적용한다 (#711).
 /// - 도중에 실패하면 이번 호출이 쓴 파일과 만든 디렉터리를 되돌린다 (#711).
 pub fn unpack_result_bytes_with_limits(
@@ -426,6 +485,9 @@ pub fn unpack_result_bytes_with_limits(
 ) -> Result<(), String> {
     if data.len() as u64 > MAX_ARCHIVE_COMPRESSED_BYTES {
         return Err(format!("compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}", data.len()));
+    }
+    if detect_archive_compression(data) == ArchiveCompression::Zstd {
+        return Err(unsupported_zstd_msg());
     }
     fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
     let mut written: Vec<PathBuf> = Vec::new();
@@ -508,20 +570,21 @@ fn extract_into(
                 let dir = prepare_target(dst_dir, &key, true, false, created)?;
                 let mode = entry.header().mode().unwrap_or(0) & 0o777;
                 if mode != 0 {
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
+                    crate::sys::set_file_mode_no_follow(&dir, mode)
                         .map_err(|e| format!("set mode on {}: {e}", dir.display()))?;
                 }
                 continue;
             }
             files.insert(key.clone());
             let target = prepare_target(dst_dir, &key, false, false, created)?;
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&target)
-                .map_err(|e| format!("create {}: {e}", target.display()))?;
+            let mut out = crate::sys::open_no_follow(
+                &target,
+                crate::sys::NoFollowOpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true),
+            )
+            .map_err(|e| format!("create {}: {e}", target.display()))?;
             written.push(target.clone());
             let mut entry_read = 0u64;
             loop {
@@ -540,11 +603,12 @@ fn extract_into(
                 }
                 out.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
             }
-            drop(out);
             let mode = entry.header().mode().unwrap_or(0) & 0o777;
             let mode = if mode == 0 { 0o644 } else { mode };
-            fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+            // 연 핸들에 그대로 적용해 경로가 링크로 바뀌어도 대상을 건드리지 않는다 (#890).
+            crate::sys::set_file_mode_handle(&out, mode)
                 .map_err(|e| format!("set mode on {}: {e}", target.display()))?;
+            drop(out);
         }
     }
     let mut gz = ar.into_inner();
@@ -678,9 +742,28 @@ impl ContentStore {
     /// 링크 해제된 inode 에 쓰게 되므로, 경로의 (dev, ino) 와 대조한다.
     fn still_linked(p: &Path, f: &fs::File) -> bool {
         let Ok(fm) = f.metadata() else { return false };
-        match fs::metadata(p) {
-            Ok(pm) => pm.dev() == fm.dev() && pm.ino() == fm.ino(),
-            Err(_) => false,
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match fs::metadata(p) {
+                Ok(pm) => pm.dev() == fm.dev() && pm.ino() == fm.ino(),
+                Err(_) => false,
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Windows에는 (dev, ino) 가 없어 길이·생성·수정 시각 대조로 근사한다.
+            // finalize 가 지운 뒤면 경로 조회가 실패해 거짓이 되고, 새 파일로 교체된
+            // 경우에도 생성 시각이 달라 대부분 걸러진다 (#890).
+            match fs::metadata(p) {
+                Ok(pm) => {
+                    pm.is_file()
+                        && pm.len() == fm.len()
+                        && pm.created().ok() == fm.created().ok()
+                        && pm.modified().ok() == fm.modified().ok()
+                }
+                Err(_) => false,
+            }
         }
     }
 
@@ -689,12 +772,13 @@ impl ContentStore {
         // offset 검사와 append 사이를 잠금으로 묶는다 (#911). finalize 도 같은 잠금을 잡는다.
         // 완료된 upload_id 에 늦은 청크(offset > 0)가 오면 빈 .part 를 만들지 않는다.
         for _ in 0..4 {
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).custom_flags(libc::O_NOFOLLOW);
-            if offset == 0 {
-                opts.create(true);
-            }
-            let mut f = match opts.open(&p) {
+            let mut f = match crate::sys::open_no_follow(
+                &p,
+                crate::sys::NoFollowOpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(offset == 0),
+            ) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && offset > 0 => {
                     return Err(format!("offset mismatch: expected=0 got={offset}"));
@@ -751,12 +835,10 @@ impl ContentStore {
         let mut locked: Option<fs::File> = None;
         let mut data: Option<Vec<u8>> = None;
         for _ in 0..4 {
-            let mut f = match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&p)
-            {
+            let mut f = match crate::sys::open_no_follow(
+                &p,
+                crate::sys::NoFollowOpenOptions::new().read(true).write(true),
+            ) {
                 Ok(f) => f,
                 Err(_) => break,
             };
@@ -1042,13 +1124,14 @@ impl ResultBuffer {
 
     fn lock_buffer(&self) -> Result<fs::File, String> {
         let p = self.root.join(".buffer.lock");
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&p)
-            .map_err(|e| format!("open {}: {e}", p.display()))?;
+        let f = crate::sys::open_no_follow_replacing_link(
+            &p,
+            crate::sys::NoFollowOpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true),
+        )
+        .map_err(|e| format!("open {}: {e}", p.display()))?;
         crate::fsatom::flock_exclusive(&f).map_err(|e| format!("flock {}: {e}", p.display()))?;
         Ok(f)
     }

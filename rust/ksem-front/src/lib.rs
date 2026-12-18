@@ -5,6 +5,7 @@
 //! `ksem-earley` 를 씁니다. 같은 입력에서 파이썬과 같은 결과(dict 의 키 순서까지)를 냅니다.
 pub mod analyze;
 pub mod eval;
+pub mod gpu_client;
 pub mod grammar;
 pub mod karith;
 pub mod knorm;
@@ -12,10 +13,19 @@ pub mod kterm;
 pub mod lexer;
 #[macro_use]
 pub mod py;
+pub mod prov;
 mod pytables;
 
-pub use analyze::{analyze_clause, analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table};
+pub use analyze::{
+    analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item, analyze_item_with_table,
+    analyze_text, analyze_text_with_table,
+};
+pub use gpu_client::{
+    gpu_earley_stats, gpu_earley_stats_json, gpu_mode_active, prewarm_earley_for_cleaned_units,
+    shutdown_gpu_worker,
+};
 pub use lexer::clean;
+pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
 pub use py::V;
 
 /// 오류 응답 한 줄(`{"err": ...}`).
@@ -59,6 +69,20 @@ pub fn handle(line: &str) -> String {
         "item" => {
             let (ok, r) = analyze_item(text);
             dict! {"ok" => V::Bool(ok), "res" => r}
+        }
+        "prov_text" => {
+            let pairs = analyze_text_with_prov(text, article);
+            let mut outs = Vec::with_capacity(pairs.len());
+            let mut provs = Vec::with_capacity(pairs.len());
+            for (r, p) in pairs {
+                outs.push(r);
+                provs.push(p.to_v());
+            }
+            dict! {"out" => V::List(outs), "prov" => V::List(provs)}
+        }
+        "prov_item" => {
+            let (ok, r, p) = analyze_item_with_prov(text);
+            dict! {"ok" => V::Bool(ok), "res" => r, "prov" => p.to_v()}
         }
         "clean" => dict! {"out" => V::s(&clean(text, article))},
         "karith" => {

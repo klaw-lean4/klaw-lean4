@@ -1545,6 +1545,11 @@ pub fn acquire_bypass(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> Bypass
         .ok()
         .filter(|f| try_flock(f, LOCK_SH));
 
+    // 새 실행이 시작되므로 같은 키의 이전 완료 기록(실패 rc·TTL 지난 성공)을 지운다 (#915).
+    // 남겨 두면 이 실행이 도는 동안 합류한 대기자가 낡은 rc 를 즉시 받는다.
+    if let Some(ref dk) = dedup_key {
+        q.invalidate_done_key(dk);
+    }
     let mut info = me.clone();
     if let Some(m) = info.as_obj_mut() {
         m.insert("id".into(), Value::Str(id.clone()));
@@ -1571,6 +1576,53 @@ impl Queue {
     pub fn job_done_file(&self, id: &str) -> PathBuf {
         self.doned
             .join(format!("id-{}.json", fnv1a_hex(id.as_bytes())))
+    }
+
+    /// 새 실행이 같은 키로 시작될 때 이전 실행의 완료 기록을 지운다 (#915).
+    /// 지울 수 없으면 조용히 넘기지 않고 알린다.
+    pub fn invalidate_done_key(&self, key: &str) {
+        let p = self.dedup_key_file(key);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!(
+                "klaw-queue: 이전 실행의 완료 기록을 지우지 못함 ({}): {e}",
+                p.display()
+            ),
+        }
+    }
+
+    /// 완료 기록에 알림 전달 결과를 남긴다("ok"·"failed"). 다음 재실행의 캐시 히트가
+    /// 실패한 알림만 다시 보낼 수 있게 한다 (#915).
+    pub fn record_notify_status(&self, info: &Value, status: &str) {
+        let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let key = info
+            .get("dedup_key")
+            .or_else(|| info.get("key"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if !id.is_empty() {
+            paths.push(self.job_done_file(id));
+        }
+        if !key.is_empty() {
+            paths.push(self.dedup_key_file(key));
+        }
+        for p in paths {
+            let Ok(text) = fs::read_to_string(&p) else { continue };
+            let Ok(mut v) = json::parse(&text) else { continue };
+            let Some(m) = v.as_obj_mut() else { continue };
+            m.insert("notify".into(), Value::Str(status.into()));
+            let body = v.to_json_string();
+            let tmp = p.with_extension(format!("{}.tmp", current_pid()));
+            match fs::write(&tmp, &body).and_then(|()| fs::rename(&tmp, &p)) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    eprintln!("klaw-queue: 알림 상태 기록 실패({}: {e})", p.display());
+                }
+            }
+        }
     }
 
     pub fn read_cached_key(&self, key: &str, ttl: f64) -> Option<Value> {
@@ -1702,9 +1754,15 @@ fn resolve_notify_webhook(
         .or_else(|| non_empty(conf.get("KLAW_NOTIFY_WEBHOOK").map(String::as_str)))
 }
 
-pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Option<&str>) {
+/// 완료 알림을 보낸다. 반환값 Ok(true)=전달, Ok(false)=보낼 대상이 없어 표준 오류에만 출력,
+/// Err=명령·HTTP 실패. 실패를 버리지 않고 완료 기록에 남겨 재실행이 다시 보내게 한다 (#915).
+pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Option<&str>) -> Result<bool, String> {
     let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("job");
-    let key = info.get("dedup_key").and_then(|x| x.as_str()).unwrap_or("");
+    let key = info
+        .get("dedup_key")
+        .or_else(|| info.get("key"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     let key_part = if key.is_empty() {
         String::new()
     } else {
@@ -1726,15 +1784,22 @@ pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Optio
                 .map(String::from)
         })
     {
-        let _ = Command::new("sh")
+        let status = Command::new("sh")
             .args(["-c", &cmd])
             .env("KLAW_NOTIFY_MSG", &msg)
             .env("KLAW_NOTIFY_NAME", name)
             .env("KLAW_NOTIFY_RC", rc.to_string())
             .env("KLAW_NOTIFY_DUR", format!("{:.1}", dur))
             .env("KLAW_NOTIFY_KEY", key)
-            .status();
-        return;
+            .status()
+            .map_err(|e| format!("알림 명령 실행 실패: {e}"))?;
+        if status.success() {
+            return Ok(true);
+        }
+        return Err(format!(
+            "알림 명령이 종료 코드 {} 로 끝났습니다",
+            status.code().unwrap_or(-1)
+        ));
     }
 
     let env_klaw = std::env::var("KLAW_NOTIFY_WEBHOOK").ok();
@@ -1748,9 +1813,11 @@ pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Optio
 
     if let Some(u) = url {
         let payload = obj(vec![("content", Value::Str(msg.clone()))]).to_json_string();
-        let _ = Command::new("curl")
+        // --fail: HTTP 4xx·5xx 를 curl 종료 코드 0(성공)으로 취급하지 않는다 (#915).
+        let out = Command::new("curl")
             .args([
                 "-sS",
+                "--fail",
                 "--max-time",
                 "10",
                 "-X",
@@ -1762,10 +1829,22 @@ pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Optio
                 &u,
             ])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| format!("curl 실행 실패: {e}"))?;
+        if out.status.success() {
+            Ok(true)
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!(
+                "웹훅 전송 실패 (curl 종료 코드 {}{})",
+                out.status.code().unwrap_or(-1),
+                if err.is_empty() { String::new() } else { format!(": {err}") }
+            ))
+        }
     } else {
         eprintln!("{}", msg);
+        Ok(false)
     }
 }
 
@@ -1784,9 +1863,14 @@ pub fn wait_for_target(
         if let Some(sig) = received_signal() {
             return 128 + sig;
         }
-        let done = {
+        // 활성 작업 확인과 완료 기록 읽기를 같은 잠금 안에서 한다 (#915).
+        // 완료 기록을 먼저 보면, 같은 키로 새 실행이 도는 중인데도 이전 실행이 남긴
+        // 낡은 rc(실패 결과·TTL 지난 성공)를 즉시 반환해 버린다.
+        let (done, active) = {
             let _g = q.mutex();
-            q.read_done_target(target)
+            let active = q.find_active_by_target(target);
+            let done = if active { None } else { q.read_done_target(target) };
+            (done, active)
         };
         if let Some(v) = done {
             let rc = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
@@ -1811,12 +1895,9 @@ pub fn wait_for_target(
                 return 124;
             }
         }
-        let active = {
-            let _g = q.mutex();
-            q.find_active_by_target(target)
-        };
         if !active {
-            // 방금 끝났을 수 있으므로 한 번 더 확인
+            // 방금 끝났거나 대기표→실행 전환 중일 수 있으므로 잠금 안에서 한 번 더 확인
+            let _g = q.mutex();
             if let Some(v) = q.read_done_target(target) {
                 let rc = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
                 if print_json {
@@ -1824,8 +1905,12 @@ pub fn wait_for_target(
                 }
                 return rc;
             }
-            eprintln!("klaw-queue: 대상 '{}' 을(를) 찾을 수 없음", target);
-            return 2;
+            if q.find_active_by_target(target) {
+                drop(_g);
+            } else {
+                eprintln!("klaw-queue: 대상 '{}' 을(를) 찾을 수 없음", target);
+                return 2;
+            }
         }
         if let Some(ref w) = watcher {
             w.wait_ms(500);
@@ -1881,6 +1966,8 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                     AcquireResult::NoRoom
                 };
             }
+            // 새 실행(대기표)이 시작됐으므로 이전 실행의 완료 기록은 낡았다 (#915).
+            q.invalidate_done_key(dk);
         }
         write_locked(&tpath, &head, me).expect("대기표 쓰기 실패")
     };
@@ -2597,7 +2684,14 @@ pub fn execute(
     drop(lockf);
 
     if notify {
-        send_notify(q, &info, rc, dur_wall, notify_url);
+        match send_notify(q, &info, rc, dur_wall, notify_url) {
+            Ok(true) => q.record_notify_status(&info, "ok"),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("klaw-queue: 알림 전송 실패: {e}");
+                q.record_notify_status(&info, "failed");
+            }
+        }
     }
     rc
 }
@@ -3161,6 +3255,136 @@ mod tests {
             "WARM_SEC 경과 후 미지 작업의 res_mem({}) 이 start_mem(8G) 아래로 줄어야 함 (#690)",
             new_res
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_915_wait_does_not_return_stale_done_while_new_run_is_active() {
+        let base = std::env::temp_dir().join(format!("klaw_q_915_wait_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+
+        // 1) 실패한 이전 실행이 rc=1 완료 기록을 남겼다.
+        let old = obj(vec![
+            ("id", Value::Str("old-id".into())),
+            ("name", Value::Str("job".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-stale".into())),
+            ("start", Value::Num(now_secs() - 10.0)),
+        ]);
+        q.write_done(&old, 1, 1.0, None);
+        assert!(q.dedup_key_file("k-stale").exists());
+        // 2) 같은 키로 새 실행이 시작돼 도는 중이다.
+        let running = obj(vec![
+            ("id", Value::Str("new-id".into())),
+            ("name", Value::Str("job".into())),
+            ("user", Value::Str("u".into())),
+            ("pid", Value::Int(current_pid() as i64)),
+            ("dedup_key", Value::Str("k-stale".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        let _runf = write_locked(&q.rund.join("run-new-915.json"), "u job", &running).unwrap();
+        // 3) 합류한 대기자는 새 실행이 도는 중인데 낡은 rc=1 을 즉시 받으면 안 된다(제한 시간 초과 124).
+        let rc = wait_for_target(&q, "k-stale", Some(0.3), false);
+        assert_eq!(rc, 124, "새 실행 중인데 낡은 완료 기록을 반환함: rc={rc}");
+        drop(_runf);
+
+        // 새 실행이 끝나 새 기록을 남기면 그 결과를 반환한다.
+        let fresh = obj(vec![
+            ("id", Value::Str("new-id".into())),
+            ("name", Value::Str("job".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-stale".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&fresh, 0, 2.0, None);
+        assert_eq!(wait_for_target(&q, "k-stale", Some(1.0), false), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_915_new_run_invalidates_previous_done_for_key() {
+        let base = std::env::temp_dir().join(format!("klaw_q_915_inv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        let old = obj(vec![
+            ("id", Value::Str("old-id".into())),
+            ("name", Value::Str("job".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-retry".into())),
+            ("start", Value::Num(now_secs() - 10.0)),
+        ]);
+        q.write_done(&old, 1, 1.0, None);
+        let me = obj(vec![
+            ("user", Value::Str("u".into())),
+            ("name", Value::Str("job".into())),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-retry".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        match acquire_bypass(&q, &me, true, 300.0) {
+            BypassResult::Acquired(_lockf, runf, info, _preempt) => {
+                assert!(
+                    !q.dedup_key_file("k-retry").exists(),
+                    "새 실행이 시작되면 같은 키의 낡은 완료 기록을 지워야 한다 (#915)"
+                );
+                drop(runf);
+                let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let _ = fs::remove_file(q.rund.join(format!("{id}.json")));
+            }
+            _ => panic!("TTL 이 지난 실패 기록이 새 실행을 막았다"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_915_notify_failure_is_recorded_and_can_be_retried() {
+        let base = std::env::temp_dir().join(format!("klaw_q_915_notify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        conf.insert("QUEUE_NOTIFY_CMD".into(), "exit 1".into());
+        let mut q = Queue::new(conf).unwrap();
+        q.setup();
+        let info = obj(vec![
+            ("id", Value::Str("j-915".into())),
+            ("name", Value::Str("job".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-915-notify".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&info, 0, 1.0, None);
+        assert!(
+            send_notify(&q, &info, 0, 1.0, None).is_err(),
+            "알림 명령의 실패 종료 코드를 성공으로 보면 안 된다 (#915)"
+        );
+        q.record_notify_status(&info, "failed");
+        let done = q.read_done_target("k-915-notify").expect("done record");
+        assert_eq!(done.get("notify").and_then(|x| x.as_str()), Some("failed"));
+
+        // 웹훅/명령이 복구되면 같은 기록으로 다시 보내고 상태를 갱신한다.
+        q.conf.insert("QUEUE_NOTIFY_CMD".into(), "true".into());
+        assert_eq!(send_notify(&q, &done, 0, 1.0, None), Ok(true));
+        q.record_notify_status(&done, "ok");
+        let done = q.read_done_target("k-915-notify").expect("done record");
+        assert_eq!(done.get("notify").and_then(|x| x.as_str()), Some("ok"));
         let _ = fs::remove_dir_all(&base);
     }
 }
