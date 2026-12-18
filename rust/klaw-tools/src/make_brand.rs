@@ -2,6 +2,11 @@
 //!
 //! 상징: 저울(법) + 기둥 자리의 §(조문). 수치는 넣지 않는다.
 //! 사용: `klaw-tools make-brand <out-dir>`
+//!
+//! 저장소의 `assets/*.svg`는 이 생성기 출력의 글자를 패스로 외곽선화한
+//! 배포본이다(글꼴 의존 제거). 생성기를 다시 돌린 출력(`<text>` 포함)을
+//! 그대로 `assets/`에 덮지 말고, 외곽선화한 뒤 접근성 이름(aria-label·title)과
+//! 색이 생성기와 같은지 시험(`assets_match_generator_labels_and_colors`)으로 확인한다 (#786).
 
 use std::fs;
 use std::path::Path;
@@ -23,7 +28,7 @@ fn mark(ink: &str, line: &str, accent: &str) -> String {
 pub fn logo_svg() -> String {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="klaw-lean4 logo">
-<title>klaw-lean4</title>
+<title>klaw-lean4 logo</title>
 {}
 </svg>
 "##,
@@ -37,19 +42,22 @@ pub fn banner_svg(dark: bool) -> String {
     let border = if dark { "#30363D" } else { "#D0D7DE" };
     let fg = if dark { "#E6EDF3" } else { "#1B2536" };
     let sub = if dark { "#9198A1" } else { "#59636E" };
+    // 어두운 타일 안 상징은 금색 #C9A227, 흰 배경 위 강조 막대는 대비
+    // 4.9:1(WCAG AA 4.5:1 이상)인 어두운 금색을 쓴다 (#786).
     let acc = "#C9A227";
+    let acc_bar = if dark { "#C9A227" } else { "#8A6D1B" };
     let inktile = if dark { "#1F2A3C" } else { "#1B2536" };
-    let x0 = 200.0;
+    let x0 = 247.89;
     let ty = 55.0;
     let tx = x0 + 150.0 + 44.0;
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier">
-<title>klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier</title>
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="klaw-lean4 — 대한민국 법령 컴파일러 및 Lean 4 형식 검증기 (Korean Law Compiler &amp; Lean 4 Formal Verifier)">
+<title>klaw-lean4 — 대한민국 법령 컴파일러 및 Lean 4 형식 검증기 (Korean Law Compiler &amp; Lean 4 Formal Verifier)</title>
 <rect x="0.5" y="0.5" width="{}" height="{}" rx="16" fill="{bg}" stroke="{border}"/>
 <g transform="translate({x0:.2} {ty:.2}) scale(1.5)">
 {}
 </g>
-<rect x="{tx:.2}" y="{}" width="40" height="4" rx="2" fill="{acc}"/>
+<rect x="{tx:.2}" y="{}" width="40" height="4" rx="2" fill="{acc_bar}"/>
 <text x="{tx:.2}" y="{}" fill="{fg}" font-family="Inter, system-ui, sans-serif" font-size="76" font-weight="600">klaw-lean4</text>
 <text x="{tx:.2}" y="{}" fill="{sub}" font-family="Inter, system-ui, sans-serif" font-size="27">Korean Law Compiler &amp; Lean 4 Formal Verifier</text>
 </svg>
@@ -222,6 +230,110 @@ mod tests {
         let bl = banner_svg(false);
         let bd = banner_svg(true);
         assert!(bl.contains("#FFFFFF") && bd.contains("#0D1117"));
+    }
+
+    fn extract_attr<'a>(svg: &'a str, attr: &str) -> &'a str {
+        let key = format!("{attr}=\"");
+        svg.split(&key)
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("")
+    }
+
+    fn extract_title(svg: &str) -> &str {
+        svg.split("<title>")
+            .nth(1)
+            .and_then(|s| s.split("</title>").next())
+            .unwrap_or("")
+    }
+
+    fn extract_hex_colors(svg: &str, attr: &str) -> std::collections::BTreeSet<String> {
+        let key = format!("{attr}=\"#");
+        let mut out = std::collections::BTreeSet::new();
+        for part in svg.split(&key).skip(1) {
+            if let Some(hex) = part.split('"').next() {
+                out.insert(format!("#{}", hex.to_uppercase()));
+            }
+        }
+        out
+    }
+
+    fn relative_luminance(hex: &str) -> f64 {
+        let h = hex.trim_start_matches('#');
+        assert_eq!(h.len(), 6, "6자리 16진수 색이어야 함: {hex}");
+        let chan = |i: usize| -> f64 {
+            let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
+    }
+
+    fn contrast_ratio(a: &str, b: &str) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn assets_match_generator_labels_and_colors() {
+        // #786: assets/*.svg 는 외곽선화한 배포본이라 생성기 출력과 글자 단위로는
+        // 다르지만, 접근성 이름·크기·배치 좌표·전체 색상 팔레트·명암비는 생성기와 같아야 한다.
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let logo = fs::read_to_string(assets.join("logo.svg")).unwrap();
+        let gen_logo = logo_svg();
+        for attr in ["viewBox", "width", "height", "aria-label"] {
+            assert_eq!(extract_attr(&logo, attr), extract_attr(&gen_logo, attr), "logo.svg {attr}");
+        }
+        assert_eq!(extract_title(&logo), extract_title(&gen_logo), "logo.svg title");
+        assert_eq!(extract_title(&logo), extract_attr(&logo, "aria-label"), "logo.svg title/aria-label");
+        assert_eq!(extract_hex_colors(&logo, "fill"), extract_hex_colors(&gen_logo, "fill"), "logo.svg fills");
+        assert_eq!(extract_hex_colors(&logo, "stroke"), extract_hex_colors(&gen_logo, "stroke"), "logo.svg strokes");
+        assert!(!logo.contains("<text"), "배포본은 외곽선화돼 있어야 함");
+
+        for (name, dark) in [("banner-light.svg", false), ("banner-dark.svg", true)] {
+            let asset = fs::read_to_string(assets.join(name)).unwrap();
+            let generated = banner_svg(dark);
+            for attr in ["viewBox", "width", "height", "aria-label"] {
+                assert_eq!(extract_attr(&asset, attr), extract_attr(&generated, attr), "{name} {attr}");
+            }
+            assert_eq!(extract_title(&asset), extract_title(&generated), "{name} title");
+            assert_eq!(extract_title(&asset), extract_attr(&asset, "aria-label"), "{name} title/aria-label");
+            assert!(
+                !asset.contains("<text"),
+                "{name}: 배포본은 외곽선화돼 있어야 함"
+            );
+            assert_eq!(
+                extract_attr(&asset, "transform"),
+                extract_attr(&generated, "transform"),
+                "{name} transform"
+            );
+            assert_eq!(
+                extract_hex_colors(&asset, "fill"),
+                extract_hex_colors(&generated, "fill"),
+                "{name} fills"
+            );
+            assert_eq!(
+                extract_hex_colors(&asset, "stroke"),
+                extract_hex_colors(&generated, "stroke"),
+                "{name} strokes"
+            );
+            // 강조 막대 위치·색과 배경 대비(WCAG AA >= 4.5:1) 확인.
+            let bar = if dark { "#C9A227" } else { "#8A6D1B" };
+            let bg = if dark { "#0D1117" } else { "#FFFFFF" };
+            assert!(
+                generated.contains(&format!("x=\"441.89\" y=\"56\" width=\"40\" height=\"4\" rx=\"2\" fill=\"{bar}\"")),
+                "{name} generated bar"
+            );
+            assert!(
+                asset.contains(&format!("x=\"441.89\"")) && asset.contains(&format!("rx=\"2\" fill=\"{bar}\"")),
+                "{name} asset bar"
+            );
+            let ratio = contrast_ratio(bg, bar);
+            assert!(ratio >= 4.5, "{name}: 강조 막대 대비 부족 ({ratio:.2}:1 < 4.5:1)");
+        }
     }
 
     #[test]

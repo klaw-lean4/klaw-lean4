@@ -183,12 +183,85 @@ fn is_vendored(row: &str) -> bool {
     cells.len() > 2 && looks_remote(cells[1])
 }
 
+/// 라이선스·고지 파일 이름인지 본다. 대소문자를 가리지 않고 `LICENSE*`·`COPYING*`·`NOTICE*`를
+/// 받는다 (#869 리뷰: 소문자 `license*`·`COPYING`·`NOTICE*` 누락).
+fn is_license_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("license") || lower.starts_with("copying") || lower.starts_with("notice")
+}
+
+/// 스킬 폴더 아래 어디에든(하위 폴더 포함) 라이선스·고지 파일이 있는지 본다.
+/// 읽기 오류와 0바이트 빈 라이선스 파일도 놓치지 않고 `errs`에 기록하며, 심볼릭 링크 폴더는 따라가지 않는다.
+fn has_license_file(base: &Path, d: &str, errs: &mut Vec<String>) -> bool {
+    let mut stack = vec![base.to_path_buf()];
+    let mut found = false;
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                errs.push(format!("{d}: 폴더를 읽을 수 없음 ({e})"));
+                continue;
+            }
+        };
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    errs.push(format!("{d}: 폴더 항목을 읽을 수 없음 ({e})"));
+                    continue;
+                }
+            };
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    errs.push(format!("{d}: {fname} 파일 유형 확인 실패 ({e})"));
+                    continue;
+                }
+            };
+            if is_license_name(&fname) {
+                found = true;
+                if ft.is_dir() {
+                    errs.push(format!("{d}: {fname} 가 파일이 아니라 디렉터리임"));
+                } else if !ft.is_symlink() {
+                    match entry.metadata() {
+                        Ok(md) if md.len() == 0 => {
+                            errs.push(format!("{d}: {fname} 파일이 비어 있음"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            errs.push(format!("{d}: {fname} 메타데이터 읽기 실패 ({e})"));
+                        }
+                    }
+                }
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+fn strip_html_comments(text: &str) -> String {
+    static COMMENT_RX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let rx = COMMENT_RX
+        .get_or_init(|| Regex::new(r"(?s)<!--.*?-->").expect("valid html comment regex"));
+    rx.replace_all(text, "").into_owned()
+}
+
+fn is_placeholder_cell(cell: &str) -> bool {
+    let trimmed = cell.trim().trim_matches('`').trim();
+    trimmed.is_empty() || matches!(trimmed, "-" | "--" | "–" | "—")
+}
+
 /// THIRD_PARTY_NOTICES.md 안에서 특정 스킬 경로가 적힌 표 행(또는 해당 구역)에만
-/// 커밋 해시가 일치하는지 확인해 다른 스킬의 SHA 로 교차 통과하는 우회를 막는다 (#656).
+/// 커밋 해시가 일치하는지 확인해 다른 스킬의 SHA 로 교차 통과하는 우회를 막는다 (#656, #786).
 fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool, bool) {
+    let clean = strip_html_comments(notices_text);
     let needle = format!(".claude/skills/{skill}/");
     let mut table_rows = Vec::new();
-    for ln in notices_text.lines() {
+    for ln in clean.lines() {
         if ln.trim_start().starts_with('|') && ln.contains(&needle) {
             table_rows.push(ln);
         }
@@ -198,10 +271,12 @@ fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool,
         let shas_ok = shas.iter().all(|s| joined.contains(s));
         return (true, shas_ok);
     }
-    // 표 형식이 아닌 섹션 형식이라면 해당 스킬을 다루는 단일 섹션 범위에서만 검사한다.
+    // 표 형식이 아닌 섹션 형식이라면 제목에 스킬 경로가 적힌 섹션 범위에서만
+    // 검사한다. 산문이나 다른 항목 비고의 경로 언급만으로는 통과하지 않는다
+    // (#869 리뷰).
     let mut sections: Vec<String> = Vec::new();
     let mut cur = String::new();
-    for ln in notices_text.lines() {
+    for ln in clean.lines() {
         if ln.starts_with('#') && !cur.is_empty() {
             sections.push(std::mem::take(&mut cur));
         }
@@ -213,7 +288,11 @@ fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool,
     }
     let matched: Vec<&String> = sections
         .iter()
-        .filter(|sec| sec.contains(&needle))
+        .filter(|sec| {
+            sec.lines()
+                .next()
+                .is_some_and(|head| head.starts_with('#') && head.contains(&needle))
+        })
         .collect();
     if matched.is_empty() {
         return (false, false);
@@ -222,6 +301,52 @@ fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool,
         .iter()
         .any(|sec| shas.iter().all(|s| sec.contains(s)));
     (true, shas_ok)
+}
+
+/// THIRD_PARTY_NOTICES.md 의 스킬 고지 표 행에서 빈 칸·자리표시자(`—`)와 없는 스킬 경로를 잡는다 (#786).
+fn check_notices_table(root: &Path, notices_text: &str, errs: &mut Vec<String>) {
+    if notices_text.is_empty() {
+        return;
+    }
+    let clean = strip_html_comments(notices_text);
+    let skill_path_re =
+        Regex::new(r"`(\.claude/skills/[A-Za-z0-9_.-]+/?)`").expect("valid skill path regex");
+    for (idx, ln) in clean.lines().enumerate() {
+        let trimmed = ln.trim();
+        if !trimmed.starts_with('|') || !trimmed.contains(".claude/skills/") {
+            continue;
+        }
+        let inner = trimmed.trim_start_matches('|').trim_end_matches('|');
+        let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+        if cells.len() < 5 {
+            errs.push(format!(
+                "THIRD_PARTY_NOTICES.md:{}: 고지 표 행의 칸 수가 부족함 ({} < 5)",
+                idx + 1,
+                cells.len()
+            ));
+            continue;
+        }
+        let col_names = ["경로", "원본", "판(커밋)", "라이선스 · 저작권자", "바꾼 것"];
+        for (col_idx, col_name) in col_names.iter().enumerate() {
+            if is_placeholder_cell(cells[col_idx]) {
+                errs.push(format!(
+                    "THIRD_PARTY_NOTICES.md:{}: '{}' 칸이 비어 있거나 자리표시자(—)임",
+                    idx + 1,
+                    col_name
+                ));
+            }
+        }
+        for cap in skill_path_re.captures_iter(cells[0]) {
+            let rel = cap[1].trim_end_matches('/');
+            if !root.join(rel).is_dir() {
+                errs.push(format!(
+                    "THIRD_PARTY_NOTICES.md:{}: 고지 표 경로 '{}' 가 저장소에 없음",
+                    idx + 1,
+                    &cap[1]
+                ));
+            }
+        }
+    }
 }
 
 /// 파이프·`&&` 로 끝나는 줄은 다음 줄과 이어 붙인다 (#719).
@@ -474,15 +599,7 @@ pub fn check(root: &Path) -> Vec<String> {
                 if shas.is_empty() {
                     errs.push(format!("{d}: 가져온 스킬인데 목록 표에 40자 고정 커밋 없음"));
                 }
-                let has_license = match fs::read_dir(&base) {
-                    Ok(rd) => rd.filter_map(|e| e.ok()).any(|e| {
-                        e.file_name().to_string_lossy().starts_with("LICENSE")
-                    }),
-                    Err(e) => {
-                        errs.push(format!("{d}: 폴더를 읽을 수 없음 ({e})"));
-                        false
-                    }
-                };
+                let has_license = has_license_file(&base, d, &mut errs);
                 if !has_license {
                     errs.push(format!("{d}: 가져온 스킬인데 LICENSE 파일 없음"));
                 }
@@ -492,10 +609,22 @@ pub fn check(root: &Path) -> Vec<String> {
                 } else if !shas.is_empty() && !shas_match {
                     errs.push(format!("{d}: THIRD_PARTY_NOTICES.md 의 커밋이 목록 표와 다름"));
                 }
+            } else {
+                // 자체 스킬이라도 LICENSE·COPYING·NOTICE 파일이 있으면(원본 생각을 빌린 경우 등)
+                // 고지 표에 있어야 한다. 가져온 스킬 검사는 위에서 이미 본다 (#786).
+                let has_license = has_license_file(&base, d, &mut errs);
+                // 산문·HTML 주석·다른 항목 비고에 경로 문자열만 있어도 통과하지 않게
+                // 가져온 스킬과 같은 표 행·섹션 단위 대조를 쓴다 (#869 리뷰).
+                if has_license && !notices_skill_match(&notices_text, d, &[]).0 {
+                    errs.push(format!(
+                        "{d}: LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음"
+                    ));
+                }
             }
         }
     }
 
+    check_notices_table(root, &notices_text, &mut errs);
     errs.extend(scan_files(&sk, root));
     errs
 }
@@ -542,7 +671,8 @@ fn scan_files(sk: &Path, root: &Path) -> Vec<String> {
             .and_then(|s| s.to_str())
             .map(|s| format!(".{}", s.to_lowercase()))
             .unwrap_or_default();
-        let is_license = fname.starts_with("LICENSE") || fname.starts_with("NOTICE");
+        let is_license = is_license_name(fname)
+            || fname.to_ascii_lowercase().starts_with("notice");
         if !TEXT_EXT.contains(&ext.as_str()) && !is_license {
             errs.push(format!("{rel}: 텍스트 지침이 아닌 파일 확장자({ext})"));
         }
@@ -774,6 +904,76 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn catches_license_skill_missing_from_notices() {
+        // #786: 자체 스킬이라도 LICENSE 파일이 있으면 고지 표에 있어야 한다.
+        let dir = temp_root("license_notices");
+        write_index(&dir, &["| `alpha` | t | 자체 | — | MIT (`LICENSE-upstream`) |"]);
+        write_skill(&dir, "alpha", &skill_doc("alpha", "test", "본문"));
+        fs::write(dir.join(".claude/skills/alpha/LICENSE-upstream"), "MIT").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
+            "{errs:?}"
+        );
+        // 표 바깥 산문이나 HTML 주석에 경로 문자열만 있어도 통과하지 않는다 (#869 리뷰).
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            "<!-- | `.claude/skills/alpha/` | 자체 | 고정 커밋 없음 | MIT | 새로 씀 | -->\n이 문서는 `.claude/skills/alpha/` 를 언급만 한다.\n",
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
+            "{errs:?}"
+        );
+        // 판(커밋) 칸이 `—` 자리표시자이거나 없는 스킬 경로가 있으면 거부한다 (#786).
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            "| `.claude/skills/alpha/` | https://github.com/org/up | — | MIT | 새로 씀 |\n\
+             | `.claude/skills/ghost/` | https://github.com/org/g | 자체 작성 | MIT | 새로 씀 |\n",
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter().any(|e| e.contains("'판(커밋)' 칸이 비어 있거나 자리표시자(—)임")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("'.claude/skills/ghost/' 가 저장소에 없음")),
+            "{errs:?}"
+        );
+        // 고지 표에 적으면 통과한다.
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            "| `.claude/skills/alpha/` | 자체 작성 | 고정 커밋 없음 | MIT | 새로 씀 |\n",
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(errs.is_empty(), "{errs:?}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 하위 폴더의 소문자 copying·NOTICE 파일도 고지 대상으로 보고, 0바이트 빈 파일은 거부한다 (#869 리뷰).
+        let dir = temp_root("license_notices_nested");
+        write_index(&dir, &["| `alpha` | t | 자체 | — | MIT |"]);
+        write_skill(&dir, "alpha", &skill_doc("alpha", "test", "본문"));
+        fs::create_dir_all(dir.join(".claude/skills/alpha/vendor")).unwrap();
+        fs::write(dir.join(".claude/skills/alpha/vendor/NOTICE-upstream"), "").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("NOTICE-upstream 파일이 비어 있음")),
+            "{errs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
