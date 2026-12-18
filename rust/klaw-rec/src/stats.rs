@@ -2,7 +2,10 @@
 //!
 //! JSON 형: new_stats() 의 키 순서 그대로. Counter 는 `[[열쇠, 수], …]`(처음 센 순서, 튜플 열쇠는 배열),
 //! examples 는 `{사유: [예, …]}` (처음 쓴 순서). compare.py 의 `st_json` 이 파이썬 쪽을 같은 형으로 바꾼다.
+//!
+//! 열쇠의 같음은 파이썬 dict 를 따른다: `1`·`1.0`·`true` 는 같은 열쇠다(#742).
 
+use crate::rec::Records;
 use crate::text::{ksem_label, rx};
 use crate::util::*;
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -10,14 +13,41 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+/// 파이썬 dict 열쇠의 같음: `True`·`1`·`1.0` 은 서로 같다(hash 가 같다). JSON 문자열로 세면 셋이 다른 열쇠가 된다.
+/// 목록(튜플) 열쇠는 원소마다 같은 규칙을 쓴다.
+fn norm_key(v: &Value) -> Value {
+    match v {
+        Value::Bool(b) => json!(*b as i64),
+        Value::Number(n) => {
+            if n.as_i64().is_some() || n.as_u64().is_some() {
+                return v.clone();
+            }
+            match n.as_f64() {
+                Some(f) if f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64 => json!(f as i64),
+                _ => v.clone(),
+            }
+        }
+        Value::Array(a) => Value::Array(a.iter().map(norm_key).collect()),
+        _ => v.clone(),
+    }
+}
+
 #[derive(Default)]
 pub struct Counter {
     m: IndexMap<String, (Value, i64)>,
 }
 impl Counter {
     pub fn add(&mut self, k: Value) {
+        self.add_n(k, 1)
+    }
+    /// n 이 0 이면 아무것도 세지 않는다(처음 나온 순서를 지키면서 빈 칸을 만들지 않는다).
+    pub fn add_n(&mut self, k: Value, n: i64) {
+        if n == 0 {
+            return;
+        }
+        let k = norm_key(&k);
         let key = k.to_string();
-        self.m.entry(key).or_insert((k, 0)).1 += 1;
+        self.m.entry(key).or_insert((k, 0)).1 += n;
     }
     pub fn to_json(&self) -> Value {
         Value::Array(self.m.values().map(|(k, n)| json!([k, n])).collect())
@@ -101,18 +131,48 @@ pub fn def_flow(res: &[Value]) -> R<(i64, i64)> {
     Ok((unused, early))
 }
 
-/// json.dumps 가 dict 열쇠로 바꾸는 글
+/// json.dumps 가 dict 열쇠로 바꾸는 글. 숫자·참거짓은 파이썬 dict 처럼 같은 값이면 같은 글이다.
 fn key_str(v: &Value) -> String {
-    match v {
-        Value::String(s_) => s_.clone(),
+    match norm_key(v) {
+        Value::String(s_) => s_,
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
         other => other.to_string(),
     }
 }
 
-/// `_stats(law, res, lv)` (qty_drop 은 부르는 쪽이 넣는다)
-pub fn stats(law: &Value, res: &[Value], lv: i64, qty_drop: i64, local_reserve: &indexmap::IndexMap<String, i64>) -> R<Value> {
+/// `r["readings"]` (기본 1). 정수나 정수값 실수만 받고, 1 미만이면 오류다.
+/// 예전에는 `2.0` 이면 법령 전체가 오류가 되고(`as_i`), `0`·음수는 모호성 집계에서 조용히 빠졌다(#742).
+fn readings_of(r: &Value) -> R<i64> {
+    let v = match r.get("readings") {
+        None => return Ok(1),
+        Some(v) => v,
+    };
+    let n = match v {
+        Value::Number(x) => {
+            if let Some(i) = x.as_i64() {
+                i
+            } else if let Some(f) = x.as_f64() {
+                if f.fract() != 0.0 || !(i64::MIN as f64..=(i64::MAX as f64)).contains(&f) {
+                    return Err(format!("readings 가 정수가 아닙니다: {v}"));
+                }
+                f as i64
+            } else {
+                return Err(format!("readings 가 정수가 아닙니다: {v}"));
+            }
+        }
+        _ => return Err(format!("readings 가 정수가 아닙니다: {v}")),
+    };
+    if n < 1 {
+        return Err(format!("readings 가 1 미만입니다: {n}"));
+    }
+    Ok(n)
+}
+
+/// `_stats(law, res, lv)`. 만료 통계(`expired`)는 레코드에서 센다(예전에는 늘 빈 배열이었다, #742).
+pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
+    let qty_drop = recs.qty_dropped;
+    let local_reserve = &recs.local_reserve;
     let mut unit = Counter::default();
     let mut level = Counter::default();
     let mut md = Counter::default();
@@ -133,13 +193,13 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, qty_drop: i64, local_reserve: 
         if ok {
             let m = match r.get("ir") {
                 Some(Value::Array(a)) if !a.is_empty() => a[0].get("mod").cloned().unwrap_or(json!("?")),
-                Some(v) if truthy(Some(v)) => v.get(0).and_then(|x| x.get("mod")).cloned().unwrap_or(json!("?")),
-                _ => json!("?"),
+                Some(Value::Array(_)) | Some(Value::Null) | None => json!("?"),
+                Some(v) => return Err(format!("ir is not a list: {v}")),
             };
             md.add(m);
             rule.add(r.get("rule").cloned().unwrap_or(json!("?")));
             trunc += truthy(r.get("readings_truncated")) as i64;
-            if gi_or(r, "readings", 1)? > 1 {
+            if readings_of(r)? > 1 {
                 ambiguous += 1;
                 let ex = examples.entry("ambiguous".into()).or_default();
                 if ex.len() < 2 {
@@ -183,7 +243,94 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, qty_drop: i64, local_reserve: 
     o.insert("use_before_def".into(), json!(early));
     o.insert("qty_drop".into(), json!(qty_drop));
     o.insert("local_reserve".into(), Value::Object(local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
-    o.insert("expired".into(), Value::Array(vec![]));
+    // 만료 표지가 붙은 레코드(규범·수치·정의·기한·법률유보). klaw-sem `shard_lines` 의 만료 집계와 같은 이름을 쓴다.
+    let mut expired = Counter::default();
+    let count = |rows: &[Value]| rows.iter().filter(|x| truthy(x.get("expired"))).count() as i64;
+    for (k, n) in [
+        ("norm", count(&recs.norms)),
+        ("qty", count(&recs.qtys)),
+        ("def", count(&recs.defs)),
+        ("deadline", count(&recs.dls)),
+        ("typing", count(&recs.typing)),
+    ] {
+        expired.add_n(json!(k), n);
+    }
+    o.insert("expired".into(), expired.to_json());
     o.insert("examples".into(), Value::Object(examples.into_iter().map(|(k, v)| (k, Value::Array(v))).collect()));
     Ok(Value::Object(o))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn law() -> Value {
+        json!({"id": "L1", "name": "시험법", "kind": "법률"})
+    }
+
+    fn recs() -> Records {
+        Records {
+            norms: vec![json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
+            qtys: vec![json!({"fam": "f", "subj": "s", "act": "a", "kind": "day"})],
+            defs: vec![],
+            typing: vec![json!({"expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
+            dls: vec![],
+            qty_dropped: 2,
+            local_reserve: indexmap::IndexMap::new(),
+        }
+    }
+
+    fn row(readings: Value) -> Value {
+        json!({"ok": true, "unit": "para", "art": 1000, "para": 1, "item": 0, "sent": 0, "role": "main",
+               "text": "신청인은 신청해야 한다.", "refs": [], "readings": readings,
+               "ir": [{"mod": "OBL", "subj": "신청인", "act": "신청"}]})
+    }
+
+    #[test]
+    fn counter_merges_python_equal_keys() {
+        // 파이썬 dict 에서 1·1.0·True 는 같은 열쇠다. JSON 문자열로 세면 셋으로 갈라졌다.
+        let mut c = Counter::default();
+        c.add(json!(1));
+        c.add(json!(1.0));
+        c.add(json!(true));
+        c.add(json!([1, "ok"]));
+        c.add(json!([1.0, "ok"]));
+        assert_eq!(c.to_json(), json!([[1, 3], [[1, "ok"], 2]]));
+    }
+
+    #[test]
+    fn readings_accepts_integral_float_and_rejects_one_or_less() {
+        let st = stats(&law(), &[row(json!(2.0))], 1, &recs()).unwrap();
+        assert_eq!(st["ambiguous"], json!(1));
+        assert_eq!(st["qty_drop"], json!(2));
+        // 예전에는 `as_i` 가 실수를 거부해 법령 전체가 오류가 됐다
+        assert!(stats(&law(), &[row(json!("2"))], 1, &recs()).is_err());
+        // 예전에는 0·음수가 모호성 집계에서 조용히 빠졌다
+        assert!(stats(&law(), &[row(json!(0))], 1, &recs()).is_err());
+        assert!(stats(&law(), &[row(json!(-1))], 1, &recs()).is_err());
+        assert!(stats(&law(), &[row(json!(2.5))], 1, &recs()).is_err());
+    }
+
+    #[test]
+    fn ir_must_be_a_list() {
+        // 목록이 아닌 ir 은 `?` 로 세어지며 성공으로 통과했다
+        let mut r = row(json!(1));
+        r["ir"] = json!({"mod": "OBL"});
+        assert!(stats(&law(), &[r], 1, &recs()).is_err());
+        // 빈 목록은 규범이 없는 줄이라 그대로 둔다
+        let mut r = row(json!(1));
+        r["ir"] = json!([]);
+        let st = stats(&law(), &[r], 1, &recs()).unwrap();
+        assert_eq!(st["mod"], json!([["?", 1]]));
+    }
+
+    #[test]
+    fn expired_counts_come_from_records() {
+        // 예전에는 늘 빈 배열이라 만료 조항이 통계에 나타나지 않았다
+        let st = stats(&law(), &[row(json!(1))], 1, &recs()).unwrap();
+        assert_eq!(st["expired"], json!([["norm", 1], ["typing", 1]]));
+        let none = Records { norms: vec![], qtys: vec![], defs: vec![], typing: vec![], dls: vec![], qty_dropped: 0, local_reserve: indexmap::IndexMap::new() };
+        assert_eq!(stats(&law(), &[row(json!(1))], 1, &none).unwrap()["expired"], json!([]));
+    }
 }

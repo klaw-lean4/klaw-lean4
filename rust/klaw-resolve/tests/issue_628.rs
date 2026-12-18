@@ -270,8 +270,8 @@ fn previous_and_this_article_relative_references_make_refs() {
             text: "제2항 본문이다.".into(),
             deleted: false,
             items: vec![
-                Item { no: p(1000), text: "제1호다. 전호에 따른다.".into(), subs: vec![] },
-                Item { no: p(2000), text: "전항 및 전조, 전호, 본조에 따른다.".into(), subs: vec![Sub { text: "가목이다.".into() }] },
+                Item { no: p(1000), text: "제1호다. 전호에 따른다.".into(), deleted: false, subs: vec![] },
+                Item { no: p(2000), text: "전항 및 전조, 전호, 본조에 따른다.".into(), deleted: false, subs: vec![Sub { text: "가목이다.".into(), deleted: false }] },
             ],
         },
     ];

@@ -1,6 +1,6 @@
 //! ksem/kmirror.py 포팅: 지방세특례제한법 제3장 ↔ 소득세법·조세특례제한법 숫자 대응, 숫자 위치·역할 IR.
 
-use crate::frac::{commas, dec_int, f64_g, fraction_str, int, q_f64, q_int, ValueError, Q};
+use crate::frac::{commas, dec_int, f64_g, fraction_str, int, q_f64, q_int, q_str, ValueError, Q};
 use crate::json::J;
 use crate::ktax::{krw, rate, rxs};
 use crate::law::{truthy, units, Law};
@@ -261,8 +261,14 @@ pub fn law_numbers(law: &Law, with_ckey: bool) -> Result<Vec<Num>, ValueError> {
             }
             out.extend(extract_numbers(a.code, p.no, 0, 0, &p.text, with_ckey)?);
             for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
                 out.extend(extract_numbers(a.code, p.no, it.no, 0, &it.text, with_ckey)?);
                 for sb in &it.subs {
+                    if truthy(&sb.deleted) {
+                        continue;
+                    }
                     out.extend(extract_numbers(a.code, p.no, it.no, sb.no, &sb.text, with_ckey)?);
                 }
             }
@@ -665,7 +671,12 @@ fn fmt(kind: &str, q: &Q) -> String {
         let n = q.numer() / q.denom();
         format!("{}원", commas(&n))
     } else {
-        format!("{}%", f64_g(q_f64(&(q * q_int(int(100))))))
+        let p = q * q_int(int(100));
+        // 아주 큰 비는 2진 부동소수로 나타낼 수 없다. 예전에는 `inf` 로 침묵 변형됐다 (#822).
+        match q_f64(&p) {
+            Some(v) => format!("{}%", f64_g(v)),
+            None => format!("{}%", q_str(&p)),
+        }
     }
 }
 
@@ -687,9 +698,7 @@ fn lean_item(i: &Item2) -> String {
 pub fn emit(items: &[Item2], out: &Path) -> Vec<String> {
     let mpath = out.join("lean/KLawC/Mirrors.lean");
     if items.is_empty() {
-        if mpath.exists() {
-            let _ = std::fs::remove_file(&mpath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&mpath);
         return vec![];
     }
     let mut l: Vec<String> = vec![

@@ -1,7 +1,13 @@
 [Unit]
 Description=klaw: 서버 하루 한 줄 요약
+OnFailure=klaw-unit-failure@%n.service
 
 [Service]
 Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/klaw-status --daily
 MemoryMax=64M
+MemoryHigh=48M
+MemorySwapMax=0
+TimeoutStartSec=2min
+TimeoutStopSec=20s

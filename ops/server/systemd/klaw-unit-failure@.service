@@ -1,0 +1,13 @@
+[Unit]
+Description=klaw: 실패한 유닛을 알림 (%i)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/klaw-unit-failure %i
+MemoryMax=64M
+MemoryHigh=48M
+MemorySwapMax=0
+# 알림이 멈춰도 유닛이 activating 에 남지 않게 한다. 이 유닛에는 OnFailure 를 달지 않는다
+# (자신이 실패해 알림이 무한히 이어지는 것을 막는다, #805).
+TimeoutStartSec=2min
+TimeoutStopSec=20s

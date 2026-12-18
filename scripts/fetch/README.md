@@ -28,6 +28,8 @@ KLAW_OC=<인증키> rust/target/release/klaw-fetch --targets law --snapshot snap
 
 기본 속도는 초당 4건, 동시 요청 4개입니다(`fetch_all.sh <스냅샷> <rps> <workers>`). 공용 API이므로 올리지 않는 것을 권합니다.
 
+옵션은 스냅샷 디렉터리 앞에 둡니다. 모르는 옵션, 여분 위치 인자, 중복 옵션, 빈 값, 서로 충돌하는 조합(`--tier`와 `--targets`, `--no-nts`와 `--nts-*`, `--oc`와 `--oc-file`)은 수집 시작 전에 사용법 오류(종료 코드 2)로 거부합니다. `KLAW_FETCH_TARGETS`가 설정돼 있는데 비어 있으면 전체 수집으로 넓히지 않고 거부하므로, 전체 수집을 원하면 환경변수를 지우세요. 래퍼는 소스보다 낡은 `klaw-fetch` 바이너리를 그대로 실행하지 않고 다시 빌드하며, 빌드 산출물 위치는 `CARGO_TARGET_DIR`를 따릅니다. cargo가 읽는 설정(현재 디렉터리와 매니페스트 디렉터리의 모든 상위 `.cargo/config.toml`·`.cargo/config`, `$CARGO_HOME` 아래 두 파일)의 `build.target-dir`는 래퍼가 해석하지 않으므로, 그 설정을 쓰면 `CARGO_TARGET_DIR`도 같은 위치로 지정해야 합니다(지정하지 않으면 시작 전에 거부하고, 설정을 읽을 수 없어도 거부합니다). `RUSTFLAGS`가 설정돼 있으면 파일 수정 시각으로 판정하지 않고 `cargo`의 지문 판정에 맡겨 빌드 단계를 거칩니다.
+
 | 유형 | 내용 | 대략 건수(2026-12) |
 |---|---|---:|
 | `law` | 법령 | 5,600 |
@@ -42,11 +44,14 @@ KLAW_OC=<인증키> rust/target/release/klaw-fetch --targets law --snapshot snap
 
 ## 국세법령정보시스템 판례·해석례 본문 (#349, #445)
 
-기본 `law.go.kr` 본문 응답이 비어 있는 국세법령정보시스템 출처 본문(판례 `prec` 약 5만 건 등)은 `klaw-fetch --include-nts` 또는 전용 `klaw-fetch-nts` 바이너리로 수집합니다(OC 인증키 불필요).
+기본 `law.go.kr` 본문 응답이 비어 있는 국세법령정보시스템 출처 본문(판례 `prec` 약 5만 건 등)은 래퍼(`fetch_all.sh`·`fetch_all_rs.sh`)가 기본으로 함께 받습니다(OC 인증키 불필요). 빼려면 `--no-nts`를 주세요. `klaw-fetch` 바이너리를 직접 실행할 때는 `--include-nts`를 붙여야 합니다. 전용 `klaw-fetch-nts` 바이너리로 따로 받을 수도 있습니다.
 
 ```bash
-# 전체 스냅샷 수집 시 국세법령정보시스템 본문 함께 받기
-KLAW_OC=<인증키> bash scripts/fetch/fetch_all.sh --include-nts snap/$(date +%F)
+# 전체 스냅샷 수집 (국세법령정보시스템 본문 기본 포함)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all.sh snap/$(date +%F)
+
+# 국세법령정보시스템 본문 빼고 받기
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all.sh --no-nts snap/$(date +%F)
 
 # 스냅샷의 prec 카탈로그에서 국세법령정보시스템 항목만 단독 수집
 rust/target/release/klaw-fetch-nts \
@@ -85,8 +90,8 @@ snap/<날짜>/
 # 전체 93개 타깃 (기본 속도: 초당 4건, 동시 작업자 4개)
 KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh snap/$(date +%F)
 
-# 이전 스냅샷의 무변경 본문을 하드링크로 재사용 (+ 국세법령정보시스템 본문 포함)
-KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 --include-nts snap/$(date +%F)
+# 이전 스냅샷의 무변경 본문을 하드링크로 재사용 (국세법령정보시스템 본문 기본 포함)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 snap/$(date +%F)
 
 # 단계별 선택 (existing | core | bulk | all)
 KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --tier core snap/$(date +%F) 4 4
