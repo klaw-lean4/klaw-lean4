@@ -1336,3 +1336,119 @@ fn review874_mok_scope_alias_does_not_leak_to_sibling_mok() {
     let out2 = resolve_one(&l2, &ctx);
     assert_eq!(triples(&out2), vec![(Some("G"), 5000, 0, 0, 0)], "{:?}", triples(&out2));
 }
+
+#[test]
+fn review874_form_branch_josa_antecedent_scoped_parent_junyong_and_relpi_chain() {
+    let ctx = ctx_of(&[
+        ("G", "법률", "갑법", &[1000, 3000, 5000, 6000]),
+        ("GD", "대통령령", "갑법 시행령", &[5000]),
+        ("E", "법률", "을법", &[1000, 3000, 5000, 6000]),
+        ("LC", "법률", "국가공무원법", &[46000]),
+        ("LL", "법률", "지방공무원법", &[46000]),
+        ("GA", "법률", "건축법", &[5000]),
+        ("GA2", "대통령령", "건축법 시행령", &[5000]),
+        ("GA3", "부령", "건축법 시행규칙", &[5000]),
+    ]);
+
+    // 1) 서식 제1호의2(단건·범위)와 전각 숫자 1000 이상 가지번호 차단
+    assert_eq!(annex_vals(&one("서식 제1호의2에 따른다.")), vec![(2, 1002)]);
+    assert_eq!(annex_vals(&one("서식 제1의2호에 따른다.")), vec![(2, 1002)]);
+    assert_eq!(
+        annex_vals(&one("서식 제1호의2~제1호의4에 따른다.")),
+        vec![(2, 1002), (2, 1003), (2, 1004)]
+    );
+    assert_eq!(
+        annex_vals(&one("별지 제1호의2~제1호의4서식에 따른다.")),
+        vec![(2, 1002), (2, 1003), (2, 1004)]
+    );
+    assert!(annex_vals(&one("서식 제1호의１０００에 따른다.")).is_empty());
+
+    // 2) `같은 법 별표` 앞 조사 붙은 타법·자기법 선행사 및 자기 이름 뒤 괄호 주석
+    assert!(annex_vals(&one("을법의 제5조 및 같은 법 별표 1에 따른다.")).is_empty());
+    assert!(annex_vals(&one("제3조는 을법에 따른다. 같은 법 별표 1에 따른다.")).is_empty());
+    assert_eq!(
+        annex_vals(&one("「갑법」 제3조에도 불구하고 시험법의 제5조 및 같은 법 별표 1에 따른다.")),
+        vec![(1, 1000)]
+    );
+    assert_eq!(
+        annex_vals(&one("이 법에 따른 기준 및 같은 법 별표 1에 따른다.")),
+        vec![(1, 1000)]
+    );
+    assert_eq!(
+        annex_vals(&one("「시험법」(이하 \"법\"이라 한다) 별표 1에 따른다.")),
+        vec![(1, 1000)]
+    );
+
+    // 3) `이 법률에서` 약칭 수집·홑따옴표 무괄호 단일 정의 + 비정형 하위법령의 조 한정 약칭 전역 오염 방지
+    let out_law_scope = resolve_one(
+        &one("「갑법」(이하 이 법률에서 \"기준법\"이라 한다) 기준법 제5조와 「을법」을 이하 '특례법'이라 한다. 특례법 제6조에 따른다."),
+        &ctx,
+    );
+    assert_eq!(
+        triples(&out_law_scope),
+        vec![(Some("G"), 5000, 0, 0, 0), (Some("E"), 6000, 0, 0, 0)]
+    );
+    let pay_reg = law(
+        "D_PAY",
+        "공무원보수규정",
+        vec![
+            art(1000, "제1조(목적) 이 영은 「국가공무원법」에서 위임된 보수를 규정한다.", vec![]),
+            art(2000, "제2조(보수) 이 법 제46조에 따른다.", vec![]),
+            art(
+                3000,
+                "제3조(특례) 「지방공무원법」(이하 이 조에서 \"법\"이라 한다) 법 제46조에 따른다.",
+                vec![],
+            ),
+        ],
+    );
+    assert_eq!(
+        triples(&resolve_one(&pay_reg, &ctx)),
+        vec![(Some("LC"), 46000, 0, 0, 0), (Some("LL"), 46000, 0, 0, 0)]
+    );
+
+    // 4) 준용 사슬 꼬리의 공백 표기(`나 목`, `제 5조`), `같은 법률`, 전각·중첩 괄호 및 전각 `qparen_end`
+    let jun1 = resolve_one(&one("「갑법」 제1조제1항제1호 가목 및 나 목을 준용한다."), &ctx);
+    assert_eq!(jun1.junyong, vec![0, 1]);
+    let jun2 = resolve_one(&one("「갑법」 제3조 및 같은 법률 제 5조를 준용한다."), &ctx);
+    assert_eq!(jun2.junyong, vec![0, 1]);
+    let jun3 = resolve_one(&one("「갑법」 제3조 및 제5조（제1항·제2항）을 준용한다."), &ctx);
+    assert_eq!(jun3.junyong.len(), 4);
+    let fw_qp = resolve_one(&one("「갑법」（제5조 및 제6조）에 따른다."), &ctx);
+    assert_eq!(triples(&fw_qp), vec![(Some("G"), 5000, 0, 0, 0), (Some("G"), 6000, 0, 0, 0)]);
+    assert!(fw_qp.refs[1].extra.iter().any(|e| matches!(e, Extra::Amb("paren_list"))));
+
+    // 5) 하위 단위 범위 탈락 뒤 상대 인용 사슬 유지, 괄호 약칭 뒤 소유격 `의 시행령`, `전조`류 조사 연쇄 경계
+    let rel1 = resolve_one(&one("「갑법」 제5조제101항 및 제2항에 따른다."), &ctx);
+    assert_eq!(triples(&rel1), vec![(Some("G"), 5000, 2, 0, 0)]);
+    let rel2 = resolve_one(&one("「갑법」 제5조제1항제1호의1000 및 제2호에 따른다."), &ctx);
+    assert_eq!(triples(&rel2), vec![(Some("G"), 5000, 1, 2000, 0)]);
+    let rule = law(
+        "GA3",
+        "건축법 시행규칙",
+        vec![art(1000, "제1조(목적) 「갑법」(이하 \"법\"이라 한다)의 시행령 제5조에 따른다.", vec![])],
+    );
+    assert_eq!(triples(&resolve_one(&rule, &ctx)), vec![(Some("GD"), 5000, 0, 0, 0)]);
+    let prev_guard = law(
+        "T",
+        "시험법",
+        vec![
+            art(1000, "제1조(목적) 목적이다.", vec![]),
+            art(
+                2000,
+                "제2조(적용) 기준이다.",
+                vec![para_items(
+                    1,
+                    "① 본문이다.",
+                    vec![
+                        item(1000, "1. 첫째 호"),
+                        item(2000, "2. 전호나 전조부터 적용하되 전호이동과 전조의무는 제외한다."),
+                    ],
+                )],
+            ),
+        ],
+    );
+    assert_eq!(
+        triples(&resolve_one(&prev_guard, &ctx)),
+        vec![(Some("T"), 2000, 1, 1000, 0), (Some("T"), 1000, 0, 0, 0)]
+    );
+}
