@@ -105,6 +105,8 @@ struct CachedTaskMeta {
     amb: u64,
     conflicts: u64,
     resolved: u64,
+    #[serde(default)]
+    abstained: u64,
     certs: u64,
     max_group: usize,
     n: u64,
@@ -114,8 +116,8 @@ struct CachedTaskMeta {
 
 fn task_exts(t: T, full: bool) -> &'static [&'static str] {
     match (t, full) {
-        (T::Norm, true) => &["cs", "cf", "side", "rs", "rf", "ce"],
-        (T::Norm, false) => &["cs", "side", "rs"],
+        (T::Norm, true) => &["cs", "cf", "side", "rs", "rf", "ce", "ab"],
+        (T::Norm, false) => &["cs", "side", "rs", "ab"],
         _ => &["o"],
     }
 }
@@ -237,6 +239,7 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
                 res_strip: bw(&f("rs")),
                 res_full: full.then(|| bw(&f("rf"))),
                 certs: full.then(|| bw(&f("ce"))),
+                abstain: bw(&f("ab")),
             };
             norm::check_norm_shard(p, &mut st, &mut o);
             // drop 의 flush 실패를 침묵하지 않는다 (#758)
@@ -252,6 +255,7 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
             if let Some(w) = o.certs.as_mut() {
                 flush(w, "certs 임시 파일");
             }
+            flush(&mut o.abstain, "abstained 임시 파일");
             0
         }
         T::Qty => {
@@ -320,6 +324,7 @@ fn run_task_cached(
                             amb: cm.amb,
                             conflicts: cm.conflicts,
                             resolved: cm.resolved,
+                            abstained: cm.abstained,
                             certs: cm.certs,
                             max_group: cm.max_group,
                         },
@@ -350,6 +355,7 @@ fn run_task_cached(
             amb: out.stats.amb,
             conflicts: out.stats.conflicts,
             resolved: out.stats.resolved,
+            abstained: out.stats.abstained,
             certs: out.stats.certs,
             max_group: out.stats.max_group,
             n: out.n,
@@ -615,6 +621,7 @@ pub fn run_checks_dir(
                 st.amb += r.stats.amb;
                 st.conflicts += r.stats.conflicts;
                 st.resolved += r.stats.resolved;
+                st.abstained += r.stats.abstained;
                 st.certs += r.stats.certs;
                 st.max_group = st.max_group.max(r.stats.max_group);
             }
@@ -718,6 +725,7 @@ pub fn run_checks_dir(
         flush(&mut w, name);
     };
     cat("rs", "resolved.jsonl", &norm_ks);
+    cat("ab", "abstained.jsonl", &norm_ks);
     if full {
         cat("rf", "resolved.full.jsonl", &norm_ks);
         cat("ce", "certs.jsonl", &norm_ks);
@@ -746,6 +754,7 @@ pub fn run_checks_dir(
     let stats = Obj::new()
         .n("conflicts", st.conflicts)
         .n("resolved", st.resolved)
+        .n("abstained", st.abstained)
         .n("certs", st.certs)
         .n("quantity_conflicts", nq)
         .n("definition_conflicts", nd)
@@ -1227,6 +1236,7 @@ mod tests {
             "resolved.jsonl",
             "resolved.full.jsonl",
             "certs.jsonl",
+            "abstained.jsonl",
             "quantity_conflicts.jsonl",
             "definition_conflicts.jsonl",
             "farkas_conflicts.jsonl",
