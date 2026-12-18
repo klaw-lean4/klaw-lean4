@@ -4,6 +4,7 @@
 //! 경로를 넘겨주므로, `cargo build` 를 먼저 돌리지 않은 `cargo test` 에서도 늘 실행된다.
 
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -317,6 +318,7 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
 }
 
 /// #904: 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다.
+#[cfg(unix)]
 #[test]
 fn non_utf8_argument_is_usage_error_904() {
     let out = Command::new(env!("CARGO_BIN_EXE_klaw-sem"))

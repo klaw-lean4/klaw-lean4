@@ -265,6 +265,9 @@ where
 {
     let mut page: u32 = 1;
     let mut fetched_rows: u64 = 0;
+    // 앞 페이지가 밝힌 총건수를 누적 보존한다. 후속 페이지가 total 을 누락(0)해도
+    // 짧은 페이지로 정상 종료해 완료 기록이 남지 않게 한다 (#904).
+    let mut known_total: u64 = 0;
     let mut written = 0usize;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
@@ -286,16 +289,17 @@ where
             written += p.items.len();
         }
         fetched_rows += p.raw_rows;
-        if p.total > 0 && fetched_rows >= p.total {
+        known_total = known_total.max(p.total);
+        if known_total > 0 && fetched_rows >= known_total {
             break;
         }
         if p.raw_rows == 0 || p.raw_rows < PAGE_DISPLAY as u64 {
             // 짧은 페이지라고 끝내지 않는다: 응답이 밝힌 총건수에 못 미치면 오류다(#904).
             // 예전에는 이걸 성공으로 반환해 완료 기록이 남고 나머지를 영영 다시 받지 못했다.
-            if p.total > 0 && fetched_rows < p.total {
+            if known_total > 0 && fetched_rows < known_total {
                 return Err(format!(
                     "응답 총건수({})에 못 미치는 {}행만 받았습니다(page={page}). 수집을 중단합니다",
-                    p.total, fetched_rows
+                    known_total, fetched_rows
                 ));
             }
             break;
@@ -745,6 +749,25 @@ mod tests {
         assert!(err.contains("총건수(250)"), "{err}");
         assert!(err.contains("70"), "받은 행 수를 밝힌다: {err}");
         assert_eq!(calls, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #904: 2페이지가 total 을 누락(0)해도 1페이지 총건수(250)로 짧은 페이지를 거부한다.
+    #[test]
+    fn collect_pages_rejects_missing_total_on_later_page_904() {
+        let (dir, store) = temp_store("missing-total");
+        let err = collect_pages(&store, "out.jsonl", "lstrmAI", "질의", |page| {
+            let rows = if page == 1 { PAGE_DISPLAY as usize } else { 20 };
+            Ok(PageOutcome::<String> {
+                items: (0..rows).map(|i| format!("항목 {page}-{i}")).collect(),
+                total: if page == 1 { 250 } else { 0 },
+                raw_rows: rows as u64,
+                skipped: BTreeMap::new(),
+            })
+        })
+        .err()
+        .expect("후속 페이지 total 누락이 총건수 검사를 우회하면 안 된다");
+        assert!(err.contains("총건수(250)"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

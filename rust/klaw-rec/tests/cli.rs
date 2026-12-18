@@ -453,6 +453,7 @@ fn jobs_and_window_bounds_are_enforced_904() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[cfg(unix)]
 #[test]
 fn non_utf8_arg_is_usage_error_904() {
     use std::ffi::OsString;

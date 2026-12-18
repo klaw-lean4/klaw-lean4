@@ -1,5 +1,6 @@
 //! `#904` 회귀 테스트: ops 바이너리의 비UTF-8 인자, 인자 무시, 숫자 상한,
 //! 알림 실패 종료 코드, 상태 저장·알림보다 앞선 인쇄(EPIPE), 알림 재시도.
+#![cfg(unix)]
 
 use std::ffi::OsString;
 use std::fs;

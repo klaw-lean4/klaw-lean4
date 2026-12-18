@@ -951,9 +951,11 @@ fn main() {
                 if once || errors_changed || notify_pending || state_failed {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
+                    // prev 는 마지막으로 알린 수준 기준이다. 계측치 없는 오류 페이로드로
+                    // 미알림 전이를 확정하지 않는다 (#904).
                     let payload = status_payload(
                         level,
-                        level,
+                        notified_level,
                         "unreadable",
                         None,
                         &pending_actions,
@@ -973,9 +975,12 @@ fn main() {
                     if errors_changed || notify_pending {
                         match fire_notify(&notify_cmd, &payload, dry_run, timeout) {
                             Ok(()) => {
-                                notify_pending = false;
-                                pending_actions.clear();
-                                notified_level = level;
+                                if notified_level == level {
+                                    notify_pending = false;
+                                    pending_actions.clear();
+                                }
+                                // notified_level != level 이면 전이 알림은 정상 표본
+                                // 주기에서 계측치와 함께 다시 보낸다.
                             }
                             Err(e) => {
                                 eprintln!("psi_guard: {e}");

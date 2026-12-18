@@ -1,5 +1,6 @@
 //! `ksem-front` 바이너리 인자·JSONL 입출력 경계 시험.
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -99,6 +100,7 @@ fn missing_duplicate_run_and_jobs_and_huge_jobs_are_rejected_904() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn non_utf8_arg_is_usage_error_904() {
     let out = Command::new(BIN)

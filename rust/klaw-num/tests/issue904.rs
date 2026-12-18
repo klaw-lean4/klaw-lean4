@@ -1,4 +1,5 @@
 //! `#904`: 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다.
+#![cfg(unix)]
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;

@@ -521,6 +521,15 @@ pub fn main(args: &[String]) {
     let stage = crate::Stage::new(&out);
     let summary = run_with_kept(&kept, &stage.dir, no_lean).unwrap_or_else(|e| crate::die(e));
     stage.commit(&out);
+    if no_lean {
+        // --no-lean 재실행에서 옛 AmendImpact 모듈이 낡은 채 남지 않게 치운다 (#904).
+        let stale = out.join("lean").join("KLawC").join("AmendImpact.lean");
+        match std::fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::die_msg(&format!("{} 를 지우지 못했습니다: {e}", stale.display())),
+        }
+    }
     crate::print_summary(&summary);
 }
 

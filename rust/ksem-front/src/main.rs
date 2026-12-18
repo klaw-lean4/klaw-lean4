@@ -36,7 +36,9 @@ fn stdin_ready_now() -> bool {
 
 #[cfg(not(unix))]
 fn stdin_ready_now() -> bool {
-    true
+    // 비Unix 에서는 준비 여부를 알 수 없으므로 버퍼가 비었으면 창을 flush 한다.
+    // true 상수는 대화형 flush 를 무력화한다 (#904).
+    false
 }
 
 /// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다(#904).

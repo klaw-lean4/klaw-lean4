@@ -406,13 +406,29 @@ fn main() {
     let out_file = match cfg.out.as_deref() {
         None | Some("-") => None,
         Some(p) => {
-            let final_path = PathBuf::from(p);
+            // 심볼릭 링크면 링크 자체를 끊어 덮지 않고 대상 파일을 교체한다.
+            // 깨진 링크는 대상 경로를 어휘적으로 풀어 그 자리에 쓴다 (#904).
+            let final_path = {
+                let raw = PathBuf::from(p);
+                match std::fs::symlink_metadata(&raw) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&raw)
+                            .unwrap_or_else(|e| die(&format!("out {p}: {e}")));
+                        if target.is_absolute() {
+                            target
+                        } else {
+                            raw.parent().map(|d| d.join(&target)).unwrap_or(target)
+                        }
+                    }
+                    _ => raw,
+                }
+            };
             if let Ok(meta) = std::fs::metadata(&final_path) {
                 if meta.is_dir() {
                     die(&format!("out {p}: 폴더입니다"));
                 }
             }
-            let existing_perms = std::fs::symlink_metadata(&final_path)
+            let existing_perms = std::fs::metadata(&final_path)
                 .ok()
                 .filter(|m| m.is_file())
                 .map(|m| m.permissions());
