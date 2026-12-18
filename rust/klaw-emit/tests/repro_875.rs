@@ -1126,3 +1126,35 @@ fn mods_output_must_not_overwrite_check_symbols() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert_eq!(fs::read_to_string(&sym).unwrap(), "{\"atoms\": {}}\n");
 }
+
+#[test]
+fn mods_output_must_not_overwrite_kernel_tree() {
+    let tmp = TmpDir::new("mods-kernel-tree");
+    fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+    // 임시 커널 트리: 원본 파일이 모듈 목록으로 덮이면 안 된다.
+    let kern = tmp.path().join("kernel");
+    fs::create_dir_all(&kern).unwrap();
+    let core = kern.join("Core.lean");
+    fs::write(&core, "-- kernel original\n").unwrap();
+    let out = Command::new(bin())
+        .arg("--laws")
+        .arg(tmp.path().join("laws.jsonl"))
+        .arg("--refs")
+        .arg(tmp.path().join("refs.jsonl"))
+        .arg("--faults")
+        .arg(tmp.path().join("faults.jsonl"))
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--kernel")
+        .arg(&kern)
+        .arg("--mods")
+        .arg(&core)
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(&core).unwrap(), "-- kernel original\n");
+}
