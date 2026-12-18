@@ -169,20 +169,43 @@ impl Law {
             if !deleted {
                 codes_sorted.push(code);
             }
+            let raw_paras = arr(a.get("paras"), "조 paras");
             let fine_text = match a.get("fine_text") {
-                Some(Value::Object(ft)) if !ft.is_empty() => {
-                    let all = s_of(ft.get("all"), "fine_text.all");
+                Some(Value::Object(ft)) => {
+                    // #897: `all` 이 없으면 조 단위 조회에서 본문이 사라지고 항 지정 조회에서만 잡힌다.
+                    // 빈 객체(`{}`)도 `all` 이 없는 fine_text 이므로 같은 검사를 거친다.
+                    let all = match ft.get("all") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                        other => panic!("fine_text.all 이 없거나 빈 문자열이 아니다: {:?}", other),
+                    };
+                    // klaw-xml 의 의사 항(no 0)이 있는 조에서만 항 번호 0 을 허용한다.
+                    let has_pseudo = raw_paras.iter().any(|p| {
+                        i_of(p.get("no"), "항 번호") == 0
+                            && s_of(p.get("text"), "항 text").is_empty()
+                            && !arr(p.get("items"), "항 items").is_empty()
+                    });
+                    let mut seen_ft: HashSet<i64> = HashSet::new();
                     let ps = arr(ft.get("paras"), "fine_text.paras")
                         .iter()
                         .map(|p| {
                             let p = p.as_array().expect("fine_text.paras 는 [항, 본문]");
-                            (i_of(p.first(), "fine_text 항"), s_of(p.get(1), "fine_text 본문"))
+                            // #897: 여분 원소를 조용히 버리지 않는다.
+                            if p.len() != 2 {
+                                panic!("fine_text.paras 항목은 [항, 본문] 두 원소여야 한다: {}", Value::Array(p.clone()));
+                            }
+                            let no = i_of(p.first(), "fine_text 항");
+                            if no < 0 || (no == 0 && !has_pseudo) {
+                                panic!("fine_text 항 번호가 표현할 수 없는 위치다: {}", no);
+                            }
+                            if !seen_ft.insert(no) {
+                                eprintln!("경고: 법령 {} ({:?}) 조 {} 의 fine_text 항 번호가 중복된다: {}", id, name, code, no);
+                            }
+                            (no, s_of(p.get(1), "fine_text 본문"))
                         })
                         .collect();
                     Some((all, ps))
                 }
                 None | Some(Value::Null) => None,
-                Some(Value::Object(_)) => None,
                 Some(other) => panic!("fine_text 이(가) 객체가 아니다: {}", other),
             };
             let text = match a.get("text") {
@@ -190,7 +213,6 @@ impl Law {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(other) => panic!("조 text 이(가) 문자열이 아니다: {}", other),
             };
-            let raw_paras = arr(a.get("paras"), "조 paras");
             // 문맥 골격에서 본문이 비고 `fine_text` 도 없으면 아래에서 적재 자체가 생략된다.
             let skeleton_skip = context
                 && text.as_deref().unwrap_or("").is_empty()
@@ -262,6 +284,7 @@ impl Law {
                     let idel = truthy(it.get("deleted"));
                     if !deleted
                         && !skeleton_skip
+                        && !pdel
                         && !idel
                         && !seen_items.insert(ino)
                         && dup_items.insert((code, pno, ino))
@@ -312,6 +335,13 @@ impl Law {
                 .map(|x| {
                     let kind = i_of(x.get("kind"), "별표 구분");
                     let code = i_of(x.get("code"), "별표 번호");
+                    // #897: 별표 구분(1 별표, 2 별지·서식)과 번호(N*1000+M, N>=1)의 범위를 검사한다.
+                    if !(1..=2).contains(&kind) {
+                        panic!("별표 구분(kind)이 표현할 수 없는 값이다: {}", kind);
+                    }
+                    if code < 1000 {
+                        panic!("별표 번호(code)가 표현할 수 없는 위치다: {}", code);
+                    }
                     // #817: 실제 자치법규·행정규칙에는 같은 번호의 별표·별지 서식이 여럿 공존하므로 패닉하지 않고
                     // 경고를 남기며, `kfine` 의 `annex-duplicate-number` 모호성 표지로 이어지게 한다.
                     if !seen_annex.insert((kind, code)) && warned_annex.insert((kind, code)) {
@@ -418,14 +448,26 @@ const LEVEL: [(&str, i64); 17] = [
     ("규칙", 6),
 ];
 
-re!(kind_code, r"C\d{4}");
+/// `C` + 10진 숫자 4자리 종류 코드. #897: 파이썬 `\d` 가 받는 유니코드 숫자를 ASCII 로 옮겨 `C0001`(조례)과 견준다.
+fn kind_code_level(kt: &str) -> Option<i64> {
+    let cs: Vec<char> = kt.chars().collect();
+    if cs.len() != 5 || cs[0] != 'C' {
+        return None;
+    }
+    let mut digits = String::with_capacity(4);
+    for &c in &cs[1..] {
+        let d = klaw_xml::py::decimal_value(c)?;
+        digits.push(char::from_digit(d, 10)?);
+    }
+    Some(if digits == "0001" { 5 } else { 6 })
+}
 
 /// ksemcheck.level_of
 pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
     let k = kind.unwrap_or("");
     let kt = k.trim();
-    if kind_code().is_full(kt) {
-        return if kt == "C0001" { 5 } else { 6 };
+    if let Some(v) = kind_code_level(kt) {
+        return v;
     }
     if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
         || kt.starts_with("학교")
@@ -434,19 +476,19 @@ pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
     {
         return 4;
     }
-    if let Some(kind) = kind {
-        if let Some((_, v)) = LEVEL.iter().find(|(n, _)| *n == kind) {
-            return *v;
-        }
+    if let Some((_, v)) = LEVEL.iter().find(|(n, _)| *n == kt) {
+        return *v;
     }
     // 긴 이름부터 (sorted(key=len, reverse=True) 는 안정 정렬: 같은 길이는 표 순서)
     let mut keys: Vec<(&str, i64)> = LEVEL.to_vec();
     keys.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
     for (n, v) in keys {
-        if k.contains(n) {
+        if kt.contains(n) {
             return v;
         }
     }
+    // #897: 이름 끝의 공백·줄바꿈을 접미사 판정에 넣지 않는다.
+    let name = name.trim();
     if name.ends_with("시행령") {
         return 2;
     }

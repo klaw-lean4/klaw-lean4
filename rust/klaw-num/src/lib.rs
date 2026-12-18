@@ -39,7 +39,10 @@ pub fn read_laws(path: &str) -> Vec<laws::Law> {
         // 래퍼인지는 `id` 의 유무로 가른다(법령 dict 에는 늘 `id` 가 있다).
         // `articles` 키의 유무로 가르면 `articles` 가 없는 법령 dict 를 래퍼로 오인하고,
         // `file` 키로 가르면 법령 dict 자신의 `file`(원문 파일 이름) 때문에 법령을 래퍼로 오인한다(#754).
-        let wrapped = v.get("id").is_none() && (v.get("law").is_some() || v.get("err").is_some());
+        // #897: `id` 도 `law` 도 없고 `err` 가 null 인 법령 dict 를 래퍼로 오인해 건너뛰지 않는다.
+        // 래퍼는 `id` 가 없으면서 `law` 키가 있거나 문자열 `err` 를 가진 줄이다.
+        let wrapped = v.get("id").is_none()
+            && (v.get("law").is_some() || matches!(v.get("err"), Some(serde_json::Value::String(_))));
         let law_v = if wrapped {
             // #817: `err` 는 null 또는 문자열이어야 한다. 문자열이면 빈 문자열·공백뿐이어도 오류다(성공은 null 뿐).
             // #867: `err` 는 래퍼일 때만 오류로 본다. 법령 dict(`id` 있음)의 `err` 는 부가 메타데이터다.
