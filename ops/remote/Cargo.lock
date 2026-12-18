@@ -689,6 +689,7 @@ dependencies = [
  "flate2",
  "klaw-gpu",
  "klaw-knp",
+ "ksem-earley",
  "libc",
  "serde",
  "serde_json",

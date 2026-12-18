@@ -59,6 +59,7 @@ impl Default for WorkerConnectConfig {
             allowed_job_kinds: vec![
                 "gpu_norm_sat_batch".to_string(),
                 "gpu_cyk_batch".to_string(),
+                "gpu_earley_batch".to_string(),
             ],
             active_leases: 0,
             completed_jobs: 0,
@@ -703,8 +704,56 @@ pub fn execute_job(job: &serde_json::Value) -> Result<JobExecution, String> {
                 backend,
             })
         }
-        "gpu_earley_batch" => Err(
-            "gpu_earley_batch는 문법이 와이어 요청에 없어 워커 실행 미연결 (#894)".into()),
+        "gpu_earley_batch" => {
+            // KEB2(문법 본문 포함)만 실행한다. KEB1은 해시만 실어 워커가
+            // 문법을 복원할 수 없으므로 명시 실패한다 (#899).
+            if payload.starts_with(&klaw_gpu::KEB1_MAGIC) {
+                return Err(
+                    "gpu_earley_batch KEB1 페이로드에는 문법 본문이 없음 (KEB2 필요)".into(),
+                );
+            }
+            let req = klaw_gpu::BatchEarleyReq2::decode(&payload)
+                .map_err(|e| format!("earley 와이어 요청 디코딩 실패: {e:?}"))?;
+            let grammar = req.grammar()?;
+            let lattices: Vec<Vec<Vec<usize>>> = req
+                .sentences
+                .iter()
+                .map(|masks| klaw_gpu::earley::pos_masks_to_lattice(masks))
+                .collect();
+            let outs = klaw_gpu::earley_parse_batch(
+                &grammar,
+                &lattices,
+                req.start_sym as usize,
+                true,
+            )
+            .map_err(|e| format!("earley 실행 실패: {e:?}"))?;
+            let gpu_count = outs
+                .iter()
+                .filter(|o| o.backend == klaw_gpu::EarleyBackend::Gpu)
+                .count();
+            let backend = if gpu_count == outs.len() && !outs.is_empty() {
+                "gpu".to_string()
+            } else if gpu_count == 0 {
+                "cpu-fallback".to_string()
+            } else {
+                format!("gpu({gpu_count}/{})", outs.len())
+            };
+            let resp = klaw_gpu::BatchEarleyResp {
+                items: outs
+                    .into_iter()
+                    .map(|o| klaw_gpu::EarleyItemResp {
+                        parsed: o.parsed,
+                        best_prefix: o.best_prefix as u8,
+                        dag: o.dag,
+                    })
+                    .collect(),
+            };
+            Ok(JobExecution {
+                summary: format!("earley {} sentences via {backend}", resp.items.len()),
+                result_b64: b64_encode(&resp.encode()),
+                backend,
+            })
+        }
         other => Err(format!("지원하지 않는 작업 종류: {other}")),
     }
 }
@@ -1220,6 +1269,59 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert!(execute_job(&unknown).is_err());
         let earley = serde_json::json!({"kind": "gpu_earley_batch", "payload_b64": b64_encode(b"x")});
         assert!(execute_job(&earley).is_err());
+    }
+
+    #[test]
+    fn execute_job_earley_keb2_runs_and_keb1_rejected() {
+        // S(0) -> a(1) b(2) | a(1)
+        let g = ksem_earley::Grammar::new(
+            3,
+            0b001,
+            0,
+            vec![
+                ksem_earley::Rule { lhs: 0, rhs: vec![1, 2], req: 0 },
+                ksem_earley::Rule { lhs: 0, rhs: vec![1], req: 0 },
+            ],
+            None,
+            None,
+            ksem_earley::Limits::default(),
+        )
+        .unwrap();
+        let req = klaw_gpu::BatchEarleyReq2::from_grammar(
+            &g,
+            16,
+            0,
+            vec![vec![0b010, 0b100], vec![0b100]],
+        );
+        let job = serde_json::json!({
+            "kind": "gpu_earley_batch",
+            "payload_b64": b64_encode(&req.encode().unwrap()),
+        });
+        let out = execute_job(&job).expect("earley keb2 실행");
+        let resp = klaw_gpu::BatchEarleyResp::decode(&b64_decode(&out.result_b64).unwrap())
+            .expect("결과 디코딩");
+        assert_eq!(resp.items.len(), 2);
+        assert!(resp.items[0].parsed);
+        assert!(!resp.items[1].parsed);
+        // 문법 본문 없는 KEB1은 명시 실패한다.
+        let keb1 = klaw_gpu::BatchEarleyReq {
+            bucket_max_len: 16,
+            start_sym: 0,
+            grammar_sha256: klaw_gpu::grammar_sha256(&g),
+            sentences: vec![vec![0b010]],
+        }
+        .encode()
+        .unwrap();
+        let job1 = serde_json::json!({
+            "kind": "gpu_earley_batch",
+            "payload_b64": b64_encode(&keb1),
+        });
+        assert!(execute_job(&job1).is_err());
+        // 기본 허용 종류에 earley가 포함된다.
+        assert!(WorkerConnectConfig::default()
+            .allowed_job_kinds
+            .iter()
+            .any(|k| k == "gpu_earley_batch"));
     }
 
     #[test]

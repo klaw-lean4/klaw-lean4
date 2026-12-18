@@ -28,6 +28,6 @@ pub use klaw_norm::cert::{
 };
 pub use norm_sat::{norm_sat_solve_batch, norm_sat_solve_wire_req, NormSatBackend};
 pub use wire::{
-    grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp, WireError,
-    KEB1_MAGIC, KER1_MAGIC,
+    grammar_sha256, BatchEarleyReq, BatchEarleyReq2, BatchEarleyResp, BucketLen, EarleyItemResp,
+    WireError, KEB1_MAGIC, KEB2_MAGIC, KER1_MAGIC,
 };

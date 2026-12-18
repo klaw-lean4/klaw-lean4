@@ -11,7 +11,7 @@ pub mod text;
 pub const MAX_SYMS: usize = 64;
 
 /// C판 상한. 기본값은 C판과 같고, 바꿔 쓸 수 있습니다.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_rules: usize,
     pub max_rhs: usize,
@@ -40,7 +40,7 @@ pub enum Error {
     TagId(usize),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub lhs: usize,
     pub rhs: Vec<usize>,
