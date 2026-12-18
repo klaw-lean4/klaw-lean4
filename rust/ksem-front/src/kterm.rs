@@ -280,12 +280,21 @@ enum EnvRules {
     Loaded(Vec<u8>, TermTable),
 }
 
+/// 끄는 값 철자는 대소문자를 가리지 않는다(#903: 대문자 표기가 경로로 취급됐다).
+/// klaw-build `compute_cache_versions` 의 끄기 규칙과 같은 목록이다.
+fn is_terms_off_token(trimmed: &str) -> bool {
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no" | "n" | "f" | "disabled" | "disable"
+    )
+}
+
 fn env_rules() -> EnvRules {
     let Ok(val) = std::env::var("KLAW_KB_TERMS") else {
         return EnvRules::Unset;
     };
     let trimmed = val.trim();
-    if matches!(trimmed, "0" | "off" | "false") {
+    if is_terms_off_token(trimmed) {
         return EnvRules::Off;
     }
     if trimmed.is_empty() {
@@ -342,6 +351,16 @@ mod tests {
     fn dump_vs(vs: &[py::V]) -> String {
         let parts: Vec<String> = vs.iter().map(dump_v).collect();
         format!("[{}]", parts.join(","))
+    }
+
+    #[test]
+    fn issue_903_terms_off_token_is_case_insensitive() {
+        for t in ["0", "off", "OFF", "False", " FALSE ", "no", "disabled", "disable"] {
+            assert!(is_terms_off_token(t.trim()), "{t:?}");
+        }
+        assert!(!is_terms_off_token("0x"));
+        assert!(!is_terms_off_token("rules.json"));
+        assert!(!is_terms_off_token(""));
     }
 
     #[test]

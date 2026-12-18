@@ -25,6 +25,31 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const CHUNK: usize = 400;
+
+/// 참·거짓 환경변수(#903): 없거나 비면 기본값, `0`·`false`·`off` 는 끔, 모르는 값은 경고 후 기본값.
+fn env_flag(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                return default;
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "y" | "t" => true,
+                "0" | "false" | "no" | "off" | "n" | "f" | "disabled" | "disable" => false,
+                _ => {
+                    eprintln!("klaw-emit: {key}={t:?} 를 참·거짓으로 해석할 수 없어 기본값({default})을 씁니다");
+                    default
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("klaw-emit: {key} 값이 UTF-8 이 아니어서 기본값({default})을 씁니다");
+            default
+        }
+    }
+}
 const ATOM_CAP: usize = 12;
 pub const SHARD_MODS: usize = 400;
 
@@ -1473,7 +1498,7 @@ pub struct ChecksOut {
 /// `input` 에 `{conflicts,certs,qconf,typing,res_pairs,fines,farkas}.jsonl`. `mutations` 가 있으면 결과 dict 변경을 거기에.
 pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<ChecksOut> {
     let t0 = std::time::Instant::now();
-    let timing = std::env::var_os("KLAW_EMIT_TIMING").is_some();
+    let timing = env_flag("KLAW_EMIT_TIMING", false);
     let lap = |what: &str| {
         if timing {
             eprintln!("  {:>8.3}s {}", t0.elapsed().as_secs_f64(), what);
@@ -2158,5 +2183,22 @@ mod tests {
         assert!(ctx.commit_all(&symbols, "third-symbols").unwrap_err().contains("스테이징"));
         assert_eq!(fs::read_to_string(&symbols).unwrap(), "new-symbols");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_903 {
+    use super::*;
+
+    #[test]
+    fn issue_903_emit_timing_flag_tokens() {
+        let key = "KLAW_EMIT_TIMING_TEST_903";
+        for off in ["0", "false", "off", "disabled", ""] {
+            std::env::set_var(key, off);
+            assert!(!env_flag(key, true) || off.is_empty(), "{off}");
+        }
+        std::env::set_var(key, "yes");
+        assert!(env_flag(key, false));
+        std::env::remove_var(key);
     }
 }
