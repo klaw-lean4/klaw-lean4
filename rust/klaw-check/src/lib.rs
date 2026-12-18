@@ -1364,6 +1364,7 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
         Some(Value::String(s)) => Some(s.as_str()),
         Some(other) => return Err(format!("eff_clause.form 이 문자열이 아니다: {other}")),
     };
+    let mut computed_eff: Option<(i64, i64, i64)> = None;
     if let Some(form) = form {
         let (exp, how) = if form == "elapsed" {
             let n = c.get("n").and_then(|v| v.as_i64()).ok_or("eff_clause.n")?;
@@ -1380,6 +1381,7 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
         } else {
             return Err(format!("eff_clause.form 을 알 수 없다: '{form}' (elapsed/date/prom 필요)"));
         };
+        computed_eff = Some(exp);
         let proviso = match c.get("proviso") {
             None => false,
             Some(v) => flag(v, "eff_clause.proviso")?,
@@ -1452,7 +1454,10 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
         }
     };
     if let (Some((from, n, unit, txt)), Some(b)) = (valid, basis) {
-        let start = if from == "시행" { eff } else { prom };
+        // "시행한 날부터"의 시작점은 부칙이 정한 시행일이다. 법령정보의 시행일자와 어긋나면
+        // (effectiveDate 결함이 나는 경우) 메타데이터 쪽으로 기울지 않고 부칙 계산값을 쓴다 (#843).
+        // form 이 없으면 부칙이 계산한 시행일이 없으므로 메타데이터 시행일자를 쓴다.
+        let start = if from == "시행" { computed_eff.unwrap_or(eff) } else { prom };
         let e0 = p_last_day(start, n, unit, false);
         let e1 = p_last_day(start, n, unit, true);
         if p_before(e0, b) && p_before(e1, b) {
@@ -1486,8 +1491,9 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
         .as_object()
         .ok_or_else(|| format!("expiry 가 객체가 아니다: {exp}"))?;
     let targets = match eobj.get("targets") {
-        None | Some(Value::Null) => return Ok(out),
         Some(Value::Array(a)) => a,
+        None => return Err("expiry.targets 가 없다".into()),
+        Some(Value::Null) => return Err("expiry.targets 가 null 이다(목록이어야 한다)".into()),
         Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
     };
     // 기준일이 없어도 대상 칸은 먼저 검증한다. 무효 expires·prom·mark 를 만료 아님/
@@ -4757,5 +4763,39 @@ mod tests {
             assert!(expiry_faults_for_law("000003", "시험법", &target(mark.clone()), "20261218").is_err(), "{what}");
             assert!(expiry_faults_for_law("000003", "시험법", &target(mark), "").is_err(), "{what} (기준일 없음)");
         }
+    }
+
+    #[test]
+    fn valid_period_from_effective_day_uses_computed_effective_date_843() {
+        // 부칙 시행일(공포 후 1개월이 경과한 날 = 2024-02-02)이 메타데이터 시행일자(2025-01-01)와
+        // 다르다. "시행한 날부터 1년간 효력을 가진다"의 종료는 부칙 시행일에서 계산해야 한다.
+        let c = serde_json::json!({
+            "prom": [2024, 1, 1],
+            "eff": [2025, 1, 1],
+            "form": "elapsed",
+            "n": 1,
+            "unit": "months",
+            "text": "공포 후 1개월이 경과한 날부터 시행한다",
+            "valid": {"from": "시행", "n": 1, "unit": "years", "text": "시행한 날부터 1년간 효력을 가진다"}
+        });
+        let out = period_faults_for_law("000001", "시험법", &c, "20250601").unwrap();
+        let kinds: Vec<&str> = out.iter().map(|f| f["kind"].as_str().unwrap()).collect();
+        assert!(kinds.contains(&"effectiveDate"), "{out:?}");
+        let v = out.iter().find(|f| f["kind"] == "validityExpired").expect("validityExpired");
+        assert_eq!(v["start"], serde_json::json!([2024, 2, 2]), "{v:?}");
+        // 두 읽기 모두 기준일 전에 끝나야 만료다
+        assert_eq!(v["ends"], serde_json::json!([[2025, 2, 2], [2025, 2, 1]]), "{v:?}");
+    }
+
+    #[test]
+    fn expiry_shape_is_strict_in_check_843() {
+        // targets 가 없거나 null 이거나 배열이 아니면 조용히 빈 결과가 아니라 명시 오류다.
+        let d = "20261218";
+        assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({}), d).is_err());
+        assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": null}), d).is_err());
+        assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": {}}), d).is_err());
+        assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [{"art": 1}]}), d).is_err());
+        assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [1]}), d).is_err());
+        assert_eq!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": []}), d).unwrap().len(), 0);
     }
 }

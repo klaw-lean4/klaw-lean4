@@ -331,9 +331,12 @@ pub struct Law {
     pub name: String,
     pub kind: String,
     pub effective: String,
+    /// 기본정보의 공포일자·발령일자 (YYYYMMDD). 없거나 달력에 없는 날짜면 "" (#843).
+    /// `eff_clause` 가 서지 않는 판본(시행일 모름·부칙 불일치·문맥 전용)에도 판본 공포일을 소비자에게 넘긴다.
+    pub prom_date: String,
     pub org: String,
     pub articles: Vec<Art>,
-    /// 마지막 비지 않은 `<개정문내용>` 글(strip). 없으면 "" (kamend_impact, #196)
+    /// 비지 않은 `<개정문내용>` 글(strip)을 문서 순서대로 이은 것. 없으면 "" (kamend_impact, #196/#843)
     pub amendment: String,
     pub roundtrip_checked: i64,
     pub roundtrip_ok: i64,
@@ -343,8 +346,9 @@ pub struct Law {
     pub addendum_date: String,
     /// 마지막 제정·전부개정 뒤 가장 이른 부칙 공포일 (#208)
     pub base_date: String,
-    /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 문맥 전용이면 키가 없다 (#142)
-    pub add_signals: Option<Vec<(String, signals::Signal)>>,
+    /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 날짜가 없거나 달력에 없으면 날짜 자리는 None(JSON null)이다.
+    /// 같은 부칙이 중복으로 실린 경우는 한 번만 싣는다 (#142/#843). 문맥 전용이면 키가 없다.
+    pub add_signals: Option<Vec<(Option<String>, signals::Signal)>>,
     pub annex_known: bool,
     pub annex_unsure: bool,
     pub annexes: Vec<Annex>,
@@ -365,6 +369,8 @@ pub struct Law {
     pub ratified: Option<String>,
     pub doc_stats: Option<BTreeMap<String, i64>>,
     pub alias_text: Option<String>,
+    /// 비법령 문서처럼 검사 대상이 아닌 칸을 일부러 건너뛰었다는 표시 (#843). 보통은 비어 있다.
+    pub skipped_checks: Vec<&'static str>,
 }
 
 type R<T> = Result<T, String>;
@@ -1549,11 +1555,17 @@ fn parse_law_bytes_inner(
         name: or_root(NAME_TAGS),
         kind: or_root(KIND_TAGS),
         effective: or_root(EFF_TAGS),
+        prom_date: prom_date_of(info),
         org,
         articles: vec![],
-        // amendments = [(x.text or "").strip() for x in root.iter("개정문내용") if …]; 마지막 것
-        amendment: iter_tag(root, "개정문내용").filter_map(|x| text(x).map(strip)).filter(|t| !t.is_empty()).last()
-            .unwrap_or("").to_string(),
+        // 여러 개정문이 실린 문서에서 앞의 개정 내용을 잃지 않는다. 하위 요소 뒤의 글(tail)도 읽는다 (#843).
+        amendment: {
+            let parts: Vec<String> = iter_tag(root, "개정문내용")
+                .map(|x| strip(&x.full_text()).to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            parts.join("\n")
+        },
         roundtrip_checked: 0,
         roundtrip_ok: 0,
         structure: "",
@@ -1579,6 +1591,7 @@ fn parse_law_bytes_inner(
         ratified: None,
         doc_stats: None,
         alias_text: None,
+        skipped_checks: Vec::new(),
     };
 
     let jm = find(root, "조문");
@@ -1734,14 +1747,22 @@ fn parse_law_bytes_inner(
     if !make_skel {
         let mut best: Option<(String, String)> = None;
         // 부칙의 문언 신호(#142)는 모든 부칙에서 뽑는다 (옛 부칙 포함)
-        let mut sigs = Vec::new();
+        let mut sigs: Vec<(Option<String>, signals::Signal)> = Vec::new();
+        let mut seen_addenda: std::collections::HashSet<(Option<String>, String)> = std::collections::HashSet::new();
         for u in iter_tag(root, "부칙단위") {
             let d = ascii_digits(&txt(u, "부칙공포일자"));
             let parts: Vec<String> = iter_tag(u, "부칙내용").filter_map(|x| text(x).map(|t| t.to_string())).collect();
             let body = parts.join("\n");
             if !body.is_empty() {
-                for g in signals::text_signals(&body) {
-                    sigs.push((d.clone(), g));
+                // 공포일자가 없거나 깨진 부칙은 날짜 모름(None)으로 구분한다. 빈 문자열로 뭉개지 않는다 (#843).
+                let d_opt = d8(&txt(u, "부칙공포일자"))
+                    .filter(|z| valid_ymd(*z))
+                    .map(|z| format!("{:04}{:02}{:02}", z[0], z[1], z[2]));
+                // 같은 부칙이 중복으로 실리면 신호도 한 번만 싣는다 (#843).
+                if seen_addenda.insert((d_opt.clone(), body.clone())) {
+                    for g in signals::text_signals(&body) {
+                        sigs.push((d_opt.clone(), g));
+                    }
                 }
                 let cand = (d, body);
                 if best.as_ref().map_or(true, |b| cand > *b) {
@@ -2007,6 +2028,19 @@ fn d8(s: &str) -> Option<[i64; 3]> {
     }
 }
 
+/// 달력에 있는 날짜인가 (연도 1 이상, 그 달의 일수 이하).
+fn valid_ymd(z: [i64; 3]) -> bool {
+    z[0] >= 1 && (1..=12).contains(&z[1]) && (1..=signals::days_in(z[0], z[1])).contains(&z[2])
+}
+
+/// 기본정보의 공포일자·발령일자를 `YYYYMMDD` 로. 없거나 달력에 없으면 빈 문자열 (#843).
+fn prom_date_of(info: Option<El>) -> String {
+    match d8(&first(info, &["공포일자", "발령일자"], true)).filter(|z| valid_ymd(*z)) {
+        Some(z) => format!("{:04}{:02}{:02}", z[0], z[1], z[2]),
+        None => String::new(),
+    }
+}
+
 fn eff_unit(u: &str) -> &'static str {
     match u {
         "일" => "days",
@@ -2198,6 +2232,7 @@ pub fn write_law(out: &mut String, l: &Law) {
     o.s("name", &l.name);
     o.s("kind", &l.kind);
     o.s("effective", &l.effective);
+    o.s("prom_date", &l.prom_date);
     o.s("org", &l.org);
     list(o.key("articles"), &l.articles, write_art);
     o.s("amendment", &l.amendment);
@@ -2245,7 +2280,10 @@ pub fn write_law(out: &mut String, l: &Law) {
     if let Some(sg) = &l.add_signals {
         list(o.key("add_signals"), sg, |out, (d, g)| {
             out.push('[');
-            json_str(out, d);
+            match d {
+                Some(d) => json_str(out, d),
+                None => out.push_str("null"),
+            }
             out.push_str(", ");
             json_str(out, g.kind);
             out.push_str(", ");
@@ -2354,6 +2392,9 @@ pub fn write_law(out: &mut String, l: &Law) {
         if !at.is_empty() {
             o.s("alias_text", at);
         }
+    }
+    if !l.skipped_checks.is_empty() {
+        list(o.key("skipped_checks"), &l.skipped_checks, |out, x| json_str(out, x));
     }
     o.end();
 }
@@ -2887,5 +2928,96 @@ mod json_tests {
         </법령>"#;
         let y0 = super::parse_law_bytes("001235.xml", y0_xml.as_bytes(), false, None, false).unwrap();
         assert!(y0.eff_clause.is_none());
+    }
+
+    #[test]
+    fn prom_date_is_emitted_independently_of_eff_clause_843() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>000843</법령ID>
+                <법령명_한글>공포일시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>99991231</시행일자>
+                <공포일자>20240101</공포일자>
+            </기본정보>
+        </법령>"#;
+        let law = super::parse_law_bytes("000843.xml", xml.as_bytes(), false, None, false).unwrap();
+        assert!(law.eff_clause.is_none(), "시행일 9999 자리표시면 eff_clause 가 없다");
+        assert_eq!(law.prom_date, "20240101", "eff_clause 와 무관하게 공포일을 내보낸다");
+        let mut out = String::new();
+        super::write_law(&mut out, &law);
+        assert!(out.contains("\"prom_date\": \"20240101\""), "{out}");
+
+        // 문맥 전용 파싱도 기본정보의 공포일은 그대로 싣는다.
+        let ctx = super::parse_law_bytes("000843.xml", xml.as_bytes(), true, None, false).unwrap();
+        assert!(ctx.eff_clause.is_none());
+        assert_eq!(ctx.prom_date, "20240101");
+
+        // 달력에 없는 날짜는 공포일로 채택하지 않는다.
+        let bad = xml.replace("20240101", "20240230");
+        let law_bad = super::parse_law_bytes("000843b.xml", bad.as_bytes(), false, None, false).unwrap();
+        assert_eq!(law_bad.prom_date, "");
+    }
+
+    #[test]
+    fn add_signals_validate_date_and_dedupe_addenda_843() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>000844</법령ID>
+                <법령명_한글>부칙신호시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20260101</시행일자>
+            </기본정보>
+            <부칙>
+                <부칙단위>
+                    <부칙공포일자>20240101</부칙공포일자>
+                    <부칙내용>부칙 시험한다. 및 및 시험한다.</부칙내용>
+                </부칙단위>
+                <부칙단위>
+                    <부칙공포일자>20240101</부칙공포일자>
+                    <부칙내용>부칙 시험한다. 및 및 시험한다.</부칙내용>
+                </부칙단위>
+                <부칙단위>
+                    <부칙내용>부칙 시험한다. 그 그 시험한다.</부칙내용>
+                </부칙단위>
+                <부칙단위>
+                    <부칙공포일자>20240230</부칙공포일자>
+                    <부칙내용>부칙 시험한다. 이 이 시험한다.</부칙내용>
+                </부칙단위>
+            </부칙>
+        </법령>"#;
+        let law = super::parse_law_bytes("000844.xml", xml.as_bytes(), false, None, false).unwrap();
+        let sigs = law.add_signals.as_ref().unwrap();
+        // 중복 부칙은 한 번만 실리고, 없는 날짜·달력 밖 날짜는 날짜 모름(None)으로 남는다.
+        assert_eq!(sigs.len(), 3, "{:?}", sigs.iter().map(|(d, g)| (d, g.kind)).collect::<Vec<_>>());
+        assert!(sigs.iter().all(|(_, g)| g.kind == "repeatedWord"));
+        assert_eq!(sigs[0].0.as_deref(), Some("20240101"));
+        assert_eq!(sigs[1].0, None);
+        assert_eq!(sigs[2].0, None);
+        let mut out = String::new();
+        super::write_law(&mut out, &law);
+        assert!(out.contains("[\"20240101\", \"repeatedWord\""), "{out}");
+        assert!(out.contains("[null, \"repeatedWord\""), "{out}");
+    }
+
+    #[test]
+    fn amendment_keeps_all_texts_and_child_tails_843() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>000845</법령ID>
+                <법령명_한글>개정문시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20260101</시행일자>
+            </기본정보>
+            <개정문>
+                <개정문내용>제1조 중 "10"을 "20"으로 한다.</개정문내용>
+                <개정문내용>제2조 중 "<b>가</b>"를 "<i>나</i>"로 한다.</개정문내용>
+            </개정문>
+        </법령>"#;
+        let law = super::parse_law_bytes("000845.xml", xml.as_bytes(), false, None, false).unwrap();
+        assert_eq!(
+            law.amendment,
+            "제1조 중 \"10\"을 \"20\"으로 한다.\n제2조 중 \"가\"를 \"나\"로 한다."
+        );
     }
 }

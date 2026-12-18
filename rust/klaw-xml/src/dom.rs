@@ -2,7 +2,9 @@
 //!
 //! 노드는 문서 순서로 한 배열에 들어가므로 자손은 `i+1..end` 구간이다.
 //! 노드 종류는 요소, 글(Text 와 CDATA 를 이어 붙인 것), 그 밖(주석·처리명령)이다.
-//! 글은 요소의 첫 자식 자리에 있는 것(lxml `.text`)만 남긴다. tail 은 쓰지 않는다.
+//! 요소의 첫 자식 자리에 있는 글(lxml `.text`)은 `El::text()` 가 읽는다.
+//! 요소 뒤에 이어지는 글(tail)은 별개의 글 노드로 남기고 `El::full_text()` 가 자손 글과 함께 읽는다(#843).
+//! 기존 소비자는 자식 중 요소만 보므로(`children()`·`descendants()`+`is_tag`) 글 노드가 하나 더 있어도 결과가 같다.
 //! lxml 의 `.text` 는 첫 자식 노드(요소·주석·처리명령) 앞의 글이므로 "그 밖" 노드도 남긴다.
 //!
 //! 기본은 quick-xml 로 읽는다(빠름). DOCTYPE 이 있으면(내부 엔티티 정의가 있을 수 있다)
@@ -87,6 +89,18 @@ impl<'d, 'a> El<'d, 'a> {
             None
         }
     }
+    /// 요소 자신과 자손의 모든 글 노드를 문서 순서대로 이어 붙인다. 요소 안 하위 요소 뒤의 글(tail)도
+    /// 포함한다 (lxml `itertext()`). 하위 요소 경계 뒤의 숫자 치환 같은 글을 잃지 않기 위한 것이다(#843).
+    pub fn full_text(self) -> String {
+        let mut out = String::new();
+        for i in self.i..self.n().end {
+            let n = &self.dom.nodes[i as usize];
+            if n.kind == Kind::Text {
+                out.push_str(&n.text);
+            }
+        }
+        out
+    }
 }
 
 struct Builder<'a> {
@@ -158,14 +172,13 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         let l = *self.last.last().unwrap();
-        if l != NONE {
-            if self.nodes[l as usize].kind == Kind::Text {
-                let prev = &mut self.nodes[l as usize].text;
-                prev.to_mut().push_str(&t);
-            }
-            // 앞에 요소·주석이 있으면 이 글은 그 노드의 tail 이다. parse_law_xml 은 tail 을 읽지 않으므로 버린다.
+        if l != NONE && self.nodes[l as usize].kind == Kind::Text {
+            let prev = &mut self.nodes[l as usize].text;
+            prev.to_mut().push_str(&t);
             return Ok(());
         }
+        // 앞에 요소·주석이 있으면 이 글은 그 노드의 tail 이다. 별개의 글 노드로 남겨 `El::full_text()` 가 읽게 한다(#843).
+        // `El::text()` 는 첫 자식만 보므로 다른 소비자의 결과는 바뀌지 않는다.
         self.push(Kind::Text, 0, false, t);
         Ok(())
     }

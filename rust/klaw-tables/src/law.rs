@@ -210,14 +210,12 @@ pub struct Law {
     #[serde(default)]
     pub sha256: String,
     #[serde(default)]
-    pub plain_text: Option<String>,
-    #[serde(default)]
     pub annexes: Vec<Annex>,
     #[serde(default, deserialize_with = "de_context")]
     pub context: Flag,
     #[serde(default)]
     pub effective: Value,
-    /// 마지막 개정문 (kamend_impact 만 읽는다)
+    /// 개정문 (kamend_impact 만 읽는다)
     #[serde(default)]
     pub amendment: String,
     pub articles: Vec<Article>,
@@ -400,13 +398,11 @@ const AMEND_TAX_BASE: [&str; 5] = [
 ];
 
 fn is_amend_tax_name(lname: &str) -> bool {
-    if lname == "지방세법" || lname == "지방세특례제한법" || AMEND_TAX_BASE.contains(&lname)
-    {
-        return true;
-    }
-    lname
-        .strip_suffix("시행령")
-        .is_some_and(|b| AMEND_TAX_BASE.contains(&b))
+    // kamend 는 국세 법령(5종과 시행령)의 amendment 만 읽는다. 지방세 개정문까지 보존하지 않는다 (#843).
+    AMEND_TAX_BASE.contains(&lname)
+        || lname
+            .strip_suffix("시행령")
+            .is_some_and(|b| AMEND_TAX_BASE.contains(&b))
 }
 
 fn is_unescaped_quote(bytes: &[u8], idx: usize) -> bool {
@@ -419,12 +415,13 @@ fn is_unescaped_quote(bytes: &[u8], idx: usize) -> bool {
     backslashes % 2 == 0
 }
 
-/// JSON 줄 안에 비어 있지 않은 `"text": "..."` 값이나 `"plain_text": "..."` 값이 있는지 빠르게 검사한다.
+/// JSON 줄 안에 비어 있지 않은 `"text": "..."` 값이 있는지 빠르게 검사한다.
 /// `skeleton()` 이 만든 문맥 전용 골격(`context: true`)은 모든 조·항·호·목·별표의 `"text"` 가 `""` 이므로
 /// 수백만 개의 빈 `Article`/`Para`/`Item`/`Sub` 구조체를 역직렬화하지 않고 헤더만 남길 수 있다 (#576).
+/// 생산자가 없는 `plain_text` 는 글의 출처로 치지 않는다 (#843).
 fn has_non_empty_text_field(line: &str) -> bool {
     let b = line.as_bytes();
-    for needle in ["\"text\"", "\"plain_text\""] {
+    for needle in ["\"text\""] {
         let mut pos = 0usize;
         while pos + needle.len() < b.len() {
             let Some(rel) = line[pos..].find(needle) else {
@@ -623,7 +620,6 @@ impl Law {
                     kind: h.kind,
                     file: h.file,
                     sha256: h.sha256,
-                    plain_text: None,
                     annexes: Vec::new(),
                     context: h.context,
                     effective: h.effective,
@@ -641,7 +637,6 @@ impl Law {
                         l.articles = Vec::new();
                         l.annexes = Vec::new();
                         l.amendment = String::new();
-                        l.plain_text = None;
                     } else if !is_amend_tax_name(&l.lname()) {
                         l.amendment = String::new();
                     }
@@ -748,9 +743,6 @@ impl Law {
     }
 
     pub fn has_any_text(&self) -> bool {
-        if self.plain_text.as_deref().is_some_and(|s| !s.is_empty()) {
-            return true;
-        }
         if self.annexes.iter().any(|ax| !ax.text.is_empty()) {
             return true;
         }
@@ -942,12 +934,11 @@ pub fn read_laws_compact(laws_path: &str) -> Result<(Vec<Law>, InputStats), Stri
 
 /// 이 단계가 읽는 키. 한 글자 차이(자리바꿈 포함)로 다른 키가 오면 오타로 보고 경고한다 (#765).
 /// `no`·`id` 처럼 두 글자 키는 다른 낱말과 너무 가까와 뺐다.
-const READ_KEYS: [&str; 18] = [
+const READ_KEYS: [&str; 17] = [
     "name",
     "kind",
     "file",
     "sha256",
-    "plain_text",
     "annexes",
     "context",
     "effective",
@@ -964,7 +955,7 @@ const READ_KEYS: [&str; 18] = [
 ];
 
 /// klaw-xml 이 실제로 내는 키. 오타 판정에서 제외한다(이 단계가 안 읽는 칸은 정상이다).
-const UPSTREAM_KEYS: [&str; 78] = [
+const UPSTREAM_KEYS: [&str; 79] = [
     "add_signals",
     "addendum",
     "addendum_date",
@@ -1014,8 +1005,8 @@ const UPSTREAM_KEYS: [&str; 78] = [
     "own_name",
     "para",
     "paras",
-    "plain_text",
     "prom",
+    "prom_date",
     "proviso",
     "quote",
     "ratified",
@@ -1024,6 +1015,7 @@ const UPSTREAM_KEYS: [&str; 78] = [
     "roundtrip_ok",
     "sha256",
     "skipped",
+    "skipped_checks",
     "structure",
     "subs",
     "targets",
@@ -1268,6 +1260,24 @@ mod tests {
         let tl = law_of(tax, true);
         assert!(gl.amendment.is_empty());
         assert!(!tl.amendment.is_empty());
+    }
+
+    #[test]
+    fn compact_drops_local_tax_amendment_and_plain_text_is_not_text_843() {
+        // kamend 는 국세 법령의 개정문만 읽는다. 지방세 개정문은 보존하지 않는다.
+        for name in ["지방세법", "지방세특례제한법"] {
+            let line = format!(
+                r#"{{"id":"L2","name":"{name}","kind":"법률","context":false,"amendment":"제10조 중 100분의 10을 100분의 20으로 한다.","articles":[]}}"#
+            );
+            assert!(law_of(&line, true).amendment.is_empty(), "{name}");
+        }
+        // 생산자가 없는 plain_text 를 본문으로 치지 않는다: 본문이 빈 골격 모순은 거부된다.
+        let e = Law::read_line(
+            r#"{"id":"P1","name":"수제법","kind":"법률","plain_text":"제1조 제1항 시험.","articles":[{"code":1000,"text":"","paras":[]}]}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.contains("본문이 모두 비어 있는데"), "{e}");
     }
 
     #[test]
