@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_pstore_summary_read_failure_is_not_no_dumps_912() {
-        let dir = env::temp_dir().join(format!("klaw-boot-pstore-file-{}", process::id()));
+        let dir = std::env::temp_dir().join(format!("klaw-boot-pstore-file-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::write(&dir, b"not a dir").unwrap();
         let (lines, failed) = pstore_summary(&dir);
