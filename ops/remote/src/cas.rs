@@ -681,6 +681,7 @@ impl ContentStore {
             .create(true)
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&p)
             .map_err(|e| e.to_string())?;
         crate::fsatom::flock_exclusive(&f).map_err(|e| e.to_string())?;

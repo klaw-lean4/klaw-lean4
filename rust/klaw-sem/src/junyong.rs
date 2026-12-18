@@ -654,22 +654,29 @@ pub fn propagate_reported(
     let write_all = |undo: &mut Vec<(std::path::PathBuf, Option<u64>)>| -> R<()> {
         for (sk, body) in &shard_buf {
             let p = env.out.join("shards").join(format!("norm-{sk:02}.jsonl"));
-            let prev = match std::fs::metadata(&p) {
-                Ok(m) => Some(m.len()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            let existed = match std::fs::metadata(&p) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(format!("{}: {e}", p.display())),
             };
-            undo.push((p.clone(), prev));
             // 중단 뒤 다시 실행해도 같은 규범이 중복되지 않게, 기존 줄과 같은 내용은 다시 쓰지 않는다.
-            // 마지막 줄이 잘려 있으면 그 조각을 버리고 완전한 줄 경계에서만 이어 쓴다 (#911).
+            // 마지막 줄이 잘려 있으면 그 조각을 먼저 버리고 완전한 줄 경계 길이만 롤백 기준에 기록한다.
+            // 잘리기 전 길이를 롤백 기준으로 두면 이후 실패 시 set_len 이 NUL 바이트로 꼬리를 늘린다 (#911).
             let mut f = OpenOptions::new().create(true).read(true).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut existing = Vec::new();
-            f.read_to_end(&mut existing).map_err(|e| e.to_string())?;
-            let cut = existing.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
-            if cut != existing.len() {
-                f.set_len(cut as u64).map_err(|e| e.to_string())?;
-                existing.truncate(cut);
+            if !existed {
+                undo.push((p.clone(), None));
+            } else if let Err(e) = f.read_to_end(&mut existing) {
+                return Err(e.to_string());
+            } else {
+                let cut = existing.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
+                if cut != existing.len() {
+                    f.set_len(cut as u64).map_err(|e| e.to_string())?;
+                    existing.truncate(cut);
+                }
+                undo.push((p.clone(), Some(cut as u64)));
             }
+            let cut = existing.len();
             let have: HashSet<&[u8]> = existing
                 .split(|&b| b == b'\n')
                 .filter(|l| !l.is_empty())
@@ -713,7 +720,7 @@ pub fn propagate_reported(
                     Err(e2) => format!("{e}; 임시 파일 {} 삭제 실패: {e2}", tmp.display()),
                 });
             }
-        } else if audit_path.exists() {
+        } else if std::fs::symlink_metadata(&audit_path).is_ok() {
             std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -970,6 +977,17 @@ mod tests {
         let first = std::fs::read_to_string(&shard).unwrap();
         assert_eq!(first.lines().count(), 1);
         // 중단으로 마지막 줄 일부가 잘린 상황을 만든다
+        std::fs::OpenOptions::new().append(true).open(&shard).unwrap().write_all(b"{\"partial\":").unwrap();
+        // 감사 파일 자리에 디렉터리를 두어 후반부 단계 실패·롤백을 유도해도 NUL 바이트가 남지 않아야 한다
+        let audit_blocker = dir.join("junyong_audit.jsonl");
+        let _ = std::fs::remove_file(&audit_blocker);
+        std::fs::create_dir_all(&audit_blocker).unwrap();
+        let e_with_sub = edge(json!({"subs": [["위원장", "청장"]]}));
+        assert!(propagate(&[e_with_sub], &src_laws, &HashMap::new(), &env).is_err());
+        let after_rollback = std::fs::read(&shard).unwrap();
+        assert!(!after_rollback.contains(&0), "롤백이 잘린 꼬리 길이로 NUL 패딩을 만들면 안 됨");
+        std::fs::remove_dir_all(&audit_blocker).unwrap();
+
         std::fs::OpenOptions::new().append(true).open(&shard).unwrap().write_all(b"{\"partial\":").unwrap();
         assert_eq!(propagate(&[e], &src_laws, &HashMap::new(), &env).unwrap(), 1);
         let second = std::fs::read_to_string(&shard).unwrap();

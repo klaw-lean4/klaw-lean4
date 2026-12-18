@@ -8,38 +8,45 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const SYNCING_MARKER: &str = ".syncing";
 pub const SYNC_LOCK_FILE: &str = ".sync.lock";
 
-struct SyncLockGuard(fs::File);
-impl Drop for SyncLockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
+struct SyncLockGuard(#[allow(dead_code)] fs::File);
 
 /// 스냅샷 읽기(워커 실행·제출) 동안 배타적 동기화를 막는 공유 잠금 (#911).
 /// 잡지 않은 채 입장 검사를 통과하면 실행 중에 별도 프로세스가 스냅샷을 바꿔
 /// 옛 파일과 새 파일이 섞인 입력으로 결과가 만들어지고 옛 핀으로 제출이 통과한다.
-pub struct SnapshotReadGuard(fs::File);
-impl Drop for SnapshotReadGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
+/// 내부 `fs::File` 이 닫힐 때 커널이 `flock` 잠금을 자동 해제한다.
+pub struct SnapshotReadGuard(#[allow(dead_code)] fs::File);
 
 pub fn lock_snapshot_read(snap_dir: &Path) -> Result<SnapshotReadGuard, String> {
     let lock_path = snap_dir.join(SYNC_LOCK_FILE);
-    let f = open_no_follow(&lock_path, false)
-        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    let f = match open_no_follow(&lock_path, false) {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            // 읽기 전용으로 마운트·권한 고정된 스냅샷에서도 공유 flock 을 잡을 수 있게 한다.
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .or_else(|_| {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(snap_dir)
+                })
+                .map_err(|e2| format!("open {}: {e} (readonly fallback: {e2})", lock_path.display()))?
+        }
+        Err(e) => return Err(format!("open {}: {e}", lock_path.display())),
+    };
     crate::fsatom::flock_shared(&f).map_err(|e| format!("flock {}: {e}", lock_path.display()))?;
     Ok(SnapshotReadGuard(f))
 }
@@ -399,7 +406,7 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
     let Ok(lock_file) = open_no_follow(&lock_path, false) else {
         return (false, String::new(), String::new());
     };
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if crate::fsatom::flock_exclusive(&lock_file).is_err() {
         return (false, String::new(), String::new());
     }
     let _lock_guard = SyncLockGuard(lock_file);

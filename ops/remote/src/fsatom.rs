@@ -37,38 +37,50 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         _ => None,
     };
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp: PathBuf = parent.join(format!(
-        ".{fname}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
+    let mut last_open_err = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp: PathBuf = parent.join(format!(
+            ".{fname}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
-            .map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
-        if let Some(mode) = existing_mode {
-            let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_open_err = Some(format!("create temp {}: {e}", tmp.display()));
+                continue;
+            }
+            Err(e) => return Err(format!("create temp {}: {e}", tmp.display())),
+        };
+        let res = (|| -> Result<(), String> {
+            if let Some(mode) = existing_mode {
+                f.set_permissions(fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("chmod temp {}: {e}", tmp.display()))?;
+            }
+            f.write_all(data)
+                .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("fsync temp {}: {e}", tmp.display()))?;
+            drop(f);
+            fs::rename(&tmp, path)
+                .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+            // 디렉터리 엔트리도 fsync 해야 전원 중단 뒤 rename 이 남는다.
+            if let Ok(df) = fs::File::open(parent) {
+                let _ = df.sync_all();
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        f.write_all(data)
-            .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync temp {}: {e}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
-        // 디렉터리 엔트리도 fsync 해야 전원 중단 뒤 rename 이 남는다.
-        if let Ok(df) = fs::File::open(parent) {
-            let _ = df.sync_all();
-        }
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        return res;
     }
-    res
+    Err(last_open_err.unwrap_or_else(|| format!("exhausted temp paths for {}", path.display())))
 }
 
 pub fn write_atomic_str(path: &Path, text: &str) -> Result<(), String> {

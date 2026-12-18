@@ -950,4 +950,82 @@ fn issue_911_worker_rehashes_snapshot_and_rejects_changed_input() {
     assert!(job.lease.is_none());
 }
 
+/// #911: 스냅샷이 새 버전으로 갱신된 뒤에도 이전 스냅샷에서 이미 마친 로컬 버퍼 결과는
+/// 먼저 코디네이터로 비워지고, 그 뒤 새 작업 요청만 해시 불일치로 차단되어야 하며,
+/// 읽기 전용으로 조여 둔 스냅샷 디렉터리에서도 공유 잠금이 동작해야 한다.
+#[test]
+fn issue_911_worker_flushes_prior_buffer_after_snapshot_advance_and_supports_readonly_snap() {
+    use klaw_remote::pinning::lock_snapshot_read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = TempDir::new("911_buf_advance");
+    let src = td.path().join("src");
+    let snap = td.path().join("snap");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("law.jsonl"), "v1\n").unwrap();
+    let (ok, _, hash1) = sync_snapshot(&src, &snap, false);
+    assert!(ok);
+    let pin1 = InputPin::new("p00", "c1", &hash1, "t1");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+    coord.enqueue_job("j1", "p00", pin1.clone(), JobSpec::default(), Some(100.0)).unwrap();
+    let lease = coord
+        .request_lease("worker-a", &pin1, 4.0, 4096, false, 0, Some(101.0))
+        .unwrap()
+        .lease
+        .unwrap();
+
+    let out_tmp = td.path().join("packed");
+    fs::create_dir_all(&out_tmp).unwrap();
+    fs::write(out_tmp.join("r.jsonl"), "{}\n").unwrap();
+    let (archive, sha) = klaw_remote::cas::pack_result_dir(&out_tmp).unwrap();
+
+    let worker = RemoteWorker::new(
+        "worker-a",
+        4.0,
+        4096,
+        false,
+        &snap,
+        td.path().join("buf"),
+        pin1,
+        AdmissionPolicy::default(),
+    )
+    .unwrap();
+    worker
+        .buffer
+        .enqueue("j1", "p00", &lease.token, worker.pin.clone(), &archive, &sha)
+        .unwrap();
+    assert_eq!(worker.buffer.count(), 1);
+
+    // 오프라인 사이 스냅샷이 v2 로 갱신됨
+    fs::write(src.join("law.jsonl"), "v2\n").unwrap();
+    let (ok2, _, _hash2) = sync_snapshot(&src, &snap, false);
+    assert!(ok2);
+
+    let err = worker
+        .step(
+            Some(&coord),
+            |_job, _out| Ok(()),
+            &td.path().join("work"),
+            12,
+            10.0,
+            Some(50.0),
+            Some(102.0),
+            true,
+        )
+        .unwrap_err();
+    assert!(err.contains("snapshot hash mismatch"), "{err}");
+    assert_eq!(worker.buffer.count(), 0, "이전 스냅샷에서 완료된 버퍼 결과는 먼저 전송되어야 함");
+    let job = coord.get_job("j1").unwrap().unwrap();
+    assert_eq!(job.state, "done");
+
+    // 읽기 전용(0555) 스냅샷 디렉터리(잠금 파일 없는 상태 포함)에서도 lock_snapshot_read 가 성공해야 함
+    let ro_snap = td.path().join("ro_snap");
+    fs::create_dir_all(&ro_snap).unwrap();
+    fs::write(ro_snap.join("law.jsonl"), "ro\n").unwrap();
+    fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o555)).unwrap();
+    let g = lock_snapshot_read(&ro_snap);
+    fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(g.is_ok(), "읽기 전용 스냅샷 공유 잠금 실패: {:?}", g.err());
+}
+
 

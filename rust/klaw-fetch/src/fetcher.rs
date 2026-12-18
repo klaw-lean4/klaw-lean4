@@ -15,7 +15,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -101,7 +100,7 @@ impl StatusStore {
             .parent()
             .map(|p| p.join(".status.lock"))
             .unwrap_or_else(|| std::path::PathBuf::from(".status.lock"));
-        let _flock = crate::fsutil::lock_exclusive_file(&lock_path)?;
+        let _flock = crate::fsutil::lock_exclusive_file_async(lock_path).await?;
         let mut root: serde_json::Map<String, serde_json::Value> = match std::fs::read(&self.path) {
             Ok(raw) => match serde_json::from_slice::<serde_json::Value>(&raw) {
                 Ok(serde_json::Value::Object(m)) => m,
@@ -1178,7 +1177,8 @@ pub async fn run_target(
     std::fs::create_dir_all(&out_dir)?;
     // 같은 스냅샷에 두 수집 과정이 겹치면 status·catalog·본문 캐시 삭제가 서로를 덮어쓴다.
     // 스냅샷 디렉터리 단위 배타 잠금으로 전체 실행을 직렬화한다 (#911).
-    let _snapshot_lock = crate::fsutil::lock_exclusive_file(&cfg.snapshot.join(".fetch.lock"))?;
+    let _snapshot_lock =
+        crate::fsutil::lock_exclusive_file_async(cfg.snapshot.join(".fetch.lock")).await?;
 
     if shutdown.load(Ordering::Relaxed) {
         let msg = format!("target {} interrupted before start", spec.dir_name);

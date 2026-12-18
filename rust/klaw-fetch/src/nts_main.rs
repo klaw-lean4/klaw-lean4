@@ -346,6 +346,7 @@ async fn main() -> Result<()> {
             check_workers("--workers", workers)?;
             check_rps("--rps", rps)?;
             fs::create_dir_all(&staging)?;
+            let _staging_lock = fsutil::lock_exclusive_file_async(staging.join(".nts.lock")).await?;
             let done_path = staging.join("nts_batch.DONE");
             let _ = fs::remove_file(&done_path);
 
@@ -432,7 +433,7 @@ async fn main() -> Result<()> {
             }
             log_line(&format!("todo={} workers={} rps={}", serials.len(), workers, rps));
             if serials.is_empty() {
-                fs::write(&done_path, b"")?;
+                fsutil::atomic_write(&done_path, b"")?;
                 return Ok(());
             }
 
@@ -532,6 +533,7 @@ async fn main() -> Result<()> {
             check_workers("--workers", workers)?;
             check_rps("--rps", rps)?;
             fs::create_dir_all(&staging)?;
+            let _staging_lock = fsutil::lock_exclusive_file_async(staging.join(".nts.lock")).await?;
             let done_path = staging.join("nts_batch.DONE");
             let _ = fs::remove_file(&done_path);
 
@@ -541,7 +543,7 @@ async fn main() -> Result<()> {
             }
             log_line(&format!("todo={} workers={} rps={}", items.len(), workers, rps));
             if items.is_empty() {
-                fs::write(&done_path, b"")?;
+                fsutil::atomic_write(&done_path, b"")?;
                 return Ok(());
             }
 
@@ -665,7 +667,7 @@ fn finalize_batch_done(done_path: &Path, stopped: bool, failed: usize) -> Result
         log_line(&format!("INCOMPLETE fail={failed}; skip writing {}", done_path.display()));
         return Ok(Err(1));
     }
-    fs::write(done_path, b"")?;
+    fsutil::atomic_write(done_path, b"")?;
     Ok(Ok(()))
 }
 

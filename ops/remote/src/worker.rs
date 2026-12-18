@@ -211,11 +211,6 @@ impl RemoteWorker {
             });
         };
 
-        // 입장 검사부터 리스·실행·제출까지 스냅샷 공유 잠금을 잡고 있으면 그 사이에
-        // sync_snapshot(배타 잠금)이 디렉터리를 바꿀 수 없다 (#911).
-        let _snap_guard = lock_snapshot_read(&self.snap_dir)?;
-        self.verify_snapshot_hash()?;
-
         self.buffer.validate()?;
 
         let mut flushed_sent = 0usize;
@@ -232,6 +227,12 @@ impl RemoteWorker {
                 });
             }
         }
+
+        // 이전 실행에서 쌓아 둔 결과 버퍼 전송을 마친 뒤, 새 작업 입장 검사부터
+        // 리스·실행·제출까지 스냅샷 공유 잠금을 잡고 있으면 그 사이에 sync_snapshot(배타 잠금)이
+        // 디렉터리를 바꿀 수 없고, 스냅샷이 갱신된 뒤에도 옛 버퍼 결과가 막히지 않는다 (#911).
+        let _snap_guard = lock_snapshot_read(&self.snap_dir)?;
+        self.verify_snapshot_hash()?;
 
         let (ok_admit, reason) = self.can_request_work(hour, cpu_pct, free_disk_gb);
         if !ok_admit {

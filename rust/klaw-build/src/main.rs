@@ -883,31 +883,42 @@ fn write_bytes(p: &Path, b: &[u8]) -> R<()> {
 fn write_bytes_atomic(p: &Path, b: &[u8]) -> R<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = STATUS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = p.as_os_str().to_owned();
-    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp_os);
-    let res = (|| -> R<()> {
-        let mut f = fs::OpenOptions::new()
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = STATUS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = p.as_os_str().to_owned();
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        let mut f = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .map_err(|x| format!("{}: {x}", tmp.display()))?;
-        f.write_all(b).map_err(|x| format!("{}: {x}", tmp.display()))?;
-        f.sync_all().map_err(|x| format!("{}: {x}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, p).map_err(|x| format!("{}: {x}", p.display()))?;
-        if let Some(parent) = p.parent() {
-            if let Ok(df) = fs::File::open(parent) {
-                let _ = df.sync_all();
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(format!("{}: {e}", tmp.display()));
+                continue;
             }
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        };
+        let res = (|| -> R<()> {
+            f.write_all(b).map_err(|x| format!("{}: {x}", tmp.display()))?;
+            f.sync_all().map_err(|x| format!("{}: {x}", tmp.display()))?;
+            drop(f);
+            fs::rename(&tmp, p).map_err(|x| format!("{}: {x}", p.display()))?;
+            if let Some(parent) = p.parent() {
+                if let Ok(df) = fs::File::open(parent) {
+                    let _ = df.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+        return res;
     }
-    res
+    Err(last_err.unwrap_or_else(|| format!("{}: 임시 파일 경로 확보 실패", p.display())))
 }
 
 fn lines(p: &Path) -> R<BufReader<File>> {

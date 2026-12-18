@@ -487,30 +487,41 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     std::fs::create_dir_all(&rec_dir).unwrap();
     std::fs::create_dir_all(&sem_dir).unwrap();
     std::fs::write(sem_dir.join("L1.jsonl"), "{}\n").unwrap();
+    let ver: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ver".into());
     let sha: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("sha-current".into());
     let cs: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ctx".into());
     let sig: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("sig".into());
-    let mut idx = klaw_rec::recpkl::Index { ver: klaw_rec::recpkl::P::None, map: Default::default() };
+    let mut idx = klaw_rec::recpkl::Index { ver: ver.clone(), map: Default::default() };
     idx.map.insert("L1".into(), klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]));
-    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &sha, &cs, &sig), "파일이 없으면 히트가 아니다");
-    // 다른 세대의 레코드 파일이 놓여 있다
+    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig), "파일이 없으면 히트가 아니다");
+    // 다른 sha 의 레코드 파일이 놓여 있다
     let stale = klaw_rec::recpkl::P::Tuple(vec![
-        klaw_rec::recpkl::P::Str("other-ver".into()),
+        ver.clone(),
         klaw_rec::recpkl::P::Str("sha-other".into()),
         cs.clone(),
         klaw_rec::recpkl::P::Tuple(vec![]),
         klaw_rec::recpkl::P::Tuple(vec![]),
     ]);
     std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&stale)).unwrap();
-    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &sha, &cs, &sig), "내용이 다른 레코드 파일을 히트로 읽었다");
+    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig), "sha 가 다른 레코드 파일을 히트로 읽었다");
+    // sha·cs 는 같지만 ver 가 다른 레코드 파일도 미스여야 한다(read_rec 와 조건 일치)
+    let wrong_ver = klaw_rec::recpkl::P::Tuple(vec![
+        klaw_rec::recpkl::P::Str("other-ver".into()),
+        sha.clone(),
+        cs.clone(),
+        klaw_rec::recpkl::P::Tuple(vec![]),
+        klaw_rec::recpkl::P::Tuple(vec![]),
+    ]);
+    std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&wrong_ver)).unwrap();
+    assert!(!rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig), "ver 가 다른 레코드 파일을 히트로 읽었다");
     let good = klaw_rec::recpkl::P::Tuple(vec![
-        klaw_rec::recpkl::P::Str("ver".into()),
+        ver.clone(),
         sha.clone(),
         cs.clone(),
         klaw_rec::recpkl::P::Tuple(vec![]),
         klaw_rec::recpkl::P::Tuple(vec![]),
     ]);
     std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
-    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &sha, &cs, &sig));
+    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
     let _ = std::fs::remove_dir_all(&d);
 }

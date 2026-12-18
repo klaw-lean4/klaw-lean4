@@ -600,32 +600,41 @@ fn cleanup_shards(dir: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
-/// 레코드 캐시 파일이 실제로 현재 입력의 sha·csig 와 맞는 내용인지 읽어서 확인한다 (#911).
-/// 색인과 파일 존재만 보면 다른 빌드가 덮어쓴 파일을 자기 해시의 캐시로 읽는다.
-fn rec_file_matches(path: &Path, sha: &klaw_rec::recpkl::P, csig: &klaw_rec::recpkl::P) -> bool {
+/// 레코드 캐시 파일이 실제로 현재 입력의 ver·sha·csig 와 맞는 내용인지 읽어서 확인한다 (#911).
+/// 색인과 파일 존재만 보면 다른 빌드가 덮어쓴 파일이나 버전이 다른 파일을 자기 해시의 캐시로 읽고,
+/// 워커의 `read_rec` 는 `ver` 불일치로 `None` 을 돌려주어 다시 계산하면서도 `rec_todo` 에 없어
+/// 새 캐시를 영영 쓰지 못하는 반복 미스가 생긴다.
+fn rec_file_matches(
+    path: &Path,
+    ver: &klaw_rec::recpkl::P,
+    sha: &klaw_rec::recpkl::P,
+    csig: &klaw_rec::recpkl::P,
+) -> bool {
     let Ok(data) = std::fs::read(path) else {
         return false;
     };
     let Ok(klaw_rec::recpkl::P::Tuple(t)) = klaw_rec::recpkl::loads(&data) else {
         return false;
     };
-    t.len() == 5 && &t[1] == sha && &t[2] == csig
+    t.len() == 5 && &t[0] == ver && &t[1] == sha && &t[2] == csig
 }
 
 /// 다시 분석해야 하는지: 색인이 맞고 레코드 파일과 sem 캐시가 모두 있어야 재사용한다 (#760).
+#[allow(clippy::too_many_arguments)]
 fn rec_hit(
     vol: bool,
     idx: &klaw_rec::recpkl::Index,
     rec_dir: &Path,
     sem_dir: &Path,
     lid: &str,
+    ver: &klaw_rec::recpkl::P,
     sha: &klaw_rec::recpkl::P,
     cs: &klaw_rec::recpkl::P,
     sig: &klaw_rec::recpkl::P,
 ) -> bool {
     !vol
         && idx.map.get(lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]))
-        && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), sha, cs)
+        && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), ver, sha, cs)
         && sem_dir.join(format!("{lid}.jsonl")).exists()
 }
 
@@ -740,7 +749,7 @@ fn cmd_run(o: Opts) {
                 }
             };
             let sig = klaw_rec::recpkl::P::Str(format!("{}{}", sem::law_input_sig(&l), opt_sig_text(&rec_sig)));
-            let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, &sha, &cs, &sig);
+            let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, ver, &sha, &cs, &sig);
             let is_todo = match &given {
                 Some(g) => g.contains(&lid) || !hit,
                 None => !hit,

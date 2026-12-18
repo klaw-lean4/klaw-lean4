@@ -69,43 +69,64 @@ pub fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
     res
 }
 
-/// 파일 잠금(flock). 핸들이 drop 될 때 풀린다. `EINTR` 은 재시도한다 (#911).
-pub struct FileLock(std::fs::File);
+/// 파일 잠금(flock). 내부 `File` 이 drop 되어 닫힐 때 커널이 잠금을 자동 해제한다 (#911).
+pub struct FileLock(#[allow(dead_code)] std::fs::File);
 
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            unsafe {
-                let _ = flock(self.0.as_raw_fd(), 8);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn flock_lock(path: &Path, operation: i32) -> Result<FileLock> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
+fn open_lock_file_no_follow(path: &Path) -> Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
         }
     }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("open lock {}", path.display()))?;
+    for _ in 0..8 {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let sm = match std::fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => return Err(e2).with_context(|| format!("stat lock {}", path.display())),
+                };
+                if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+                    return Err(anyhow!("refusing non-regular lock file {}", path.display()));
+                }
+                let f = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+                    Ok(f) => f,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => return Err(e2).with_context(|| format!("open lock {}", path.display())),
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fm = f
+                        .metadata()
+                        .with_context(|| format!("fstat lock {}", path.display()))?;
+                    if !fm.file_type().is_file() || fm.dev() != sm.dev() || fm.ino() != sm.ino() {
+                        continue;
+                    }
+                }
+                return Ok(f);
+            }
+            Err(e) => return Err(e).with_context(|| format!("open lock {}", path.display())),
+        }
+    }
+    Err(anyhow!("exhausted retries opening lock {}", path.display()))
+}
+
+#[cfg(unix)]
+pub fn lock_exclusive_file(path: &Path) -> Result<FileLock> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let f = open_lock_file_no_follow(path)?;
     loop {
-        if unsafe { flock(f.as_raw_fd(), operation) } == 0 {
+        if unsafe { flock(f.as_raw_fd(), 2) } == 0 {
             return Ok(FileLock(f));
         }
         let e = std::io::Error::last_os_error();
@@ -116,30 +137,17 @@ fn flock_lock(path: &Path, operation: i32) -> Result<FileLock> {
     }
 }
 
-#[cfg(unix)]
-pub fn lock_exclusive_file(path: &Path) -> Result<FileLock> {
-    flock_lock(path, 2)
-}
-
-#[cfg(unix)]
-pub fn lock_shared_file(path: &Path) -> Result<FileLock> {
-    flock_lock(path, 1)
-}
-
 #[cfg(not(unix))]
 pub fn lock_exclusive_file(path: &Path) -> Result<FileLock> {
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("open lock {}", path.display()))?;
+    let f = open_lock_file_no_follow(path)?;
     Ok(FileLock(f))
 }
 
-#[cfg(not(unix))]
-pub fn lock_shared_file(path: &Path) -> Result<FileLock> {
-    lock_exclusive_file(path)
+/// 비동기 컨텍스트에서 Tokio 워커 스레드를 블로킹하지 않고 배타적 파일 잠금을 획득한다 (#911).
+pub async fn lock_exclusive_file_async(path: PathBuf) -> Result<FileLock> {
+    tokio::task::spawn_blocking(move || lock_exclusive_file(&path))
+        .await
+        .map_err(|e| anyhow!("lock task join error: {e}"))?
 }
 
 /// 본문 파일명(`<serial>.xml`)으로 안전하게 쓸 수 있는 단일 경로 컴포넌트인지 검사한다 (#635).
