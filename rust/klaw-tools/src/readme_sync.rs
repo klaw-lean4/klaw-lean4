@@ -1975,10 +1975,12 @@ fn without_fences_and_comments(text: &str) -> String {
             out.push(String::new());
             continue;
         }
-        if let Some(d) = fence_marker(line) {
-            fence = Some(d);
-            out.push(String::new());
-            continue;
+        if !in_comment {
+            if let Some(d) = fence_marker(line) {
+                fence = Some(d);
+                out.push(String::new());
+                continue;
+            }
         }
         let mut rest = line;
         let mut cleaned = String::with_capacity(line.len());
@@ -3713,6 +3715,10 @@ mod tests {
         assert!(without_fences_and_comments("    ```\n# 제목\n").contains("# 제목"));
         assert!(without_fences_and_comments("```rust `x`\n# 제목\n").contains("# 제목"));
         assert!(!without_fences_and_comments("```rust\n# 제목\n```\n").contains("# 제목"));
+        assert!(
+            without_fences_and_comments("<!--\n```\n-->\n# 제목\n").contains("# 제목"),
+            "HTML 주석 안의 ``` 가 닫히지 않은 펜스를 열면 안 된다"
+        );
     }
 
     #[test]

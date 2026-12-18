@@ -694,4 +694,23 @@ mod tests {
         assert!(s.contains("외 8개"));
         assert_eq!(join_capped(&[], 3), "없음");
     }
+
+    #[test]
+    fn test_restart_failure_note_preserves_action_and_stderr_912() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(3 << 8),
+            stdout: Vec::new(),
+            stderr: b"Job for klaw-rc.service failed\n".to_vec(),
+        };
+        assert_eq!(
+            restart_failure_note("restart", &Ok(out)).as_deref(),
+            Some("systemctl restart 종료 코드 3: Job for klaw-rc.service failed")
+        );
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no systemctl");
+        assert_eq!(
+            restart_failure_note("start", &Err(err)).as_deref(),
+            Some("systemctl start 실행 실패: no systemctl")
+        );
+    }
 }

@@ -643,8 +643,9 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
     let quote = val_str(f, "quote");
     let q_norm = mnorm(&quote);
     // 후보가 여럿이면 최대 MAX_ENTRIES_PER_SIDE 개를 순회해 하나라도 인용문이 일치하면 인정한다 (#912).
+    // 인용문이 일치한 출처 후보 목록은 자체 구조 주장(`duplicateArticle`)의 대상 좁히기에도 쓴다.
     let mut src_ok = false;
-    let mut quote_ok = false;
+    let mut matched_src: Vec<CatEntry> = Vec::new();
     for e in src.entries.iter().take(MAX_ENTRIES_PER_SIDE) {
         let Some(law) = parse_cached(cache, &e.path) else { continue };
         src_ok = true;
@@ -655,17 +656,21 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
             vec![("law", law_text(law))]
         };
         if !q_norm.is_empty() && match_text(&quote, &texts).0 == "exact" {
-            quote_ok = true;
-            break;
+            matched_src.push(e.clone());
         }
     }
+    let quote_ok = !matched_src.is_empty();
 
     let dst = val_str(f, "dst");
     let dst_art = art_code_value(f.get("dst_art"));
     let t_entries = if !dst.is_empty() {
         resolve_entries(cat, &json!({"law": dst, "law_name": val_str(f, "dst_name")})).entries
     } else if kind == "duplicateArticle" {
-        src.entries.clone()
+        if !matched_src.is_empty() {
+            matched_src
+        } else {
+            src.entries.clone()
+        }
     } else {
         Vec::new()
     };
@@ -685,11 +690,16 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
 
     // 대상 법령 후보가 여럿이면 첫 항목만으로 확정·반증하지 않고 같은 이름의 후보를 함께 본다 (#912).
     // 후보들이 서로 다른 결론을 내면 어느 쪽이 실제 대상인지 이름만으로 가릴 수 없으므로 확정하지 않는다.
+    // 읽지 못한 동명 후보가 섞여 있어도 나머지 후보만으로 성급히 확정·반증하지 않는다.
     let claim_res: Option<bool> = if !t_entries.is_empty() {
         let mut parsed_any = false;
+        let mut unreadable_any = false;
         let (mut saw_true, mut saw_false) = (false, false);
         for te in t_entries.iter().take(MAX_ENTRIES_PER_SIDE) {
-            let Some(tlaw) = parse_cached(cache, &te.path) else { continue };
+            let Some(tlaw) = parse_cached(cache, &te.path) else {
+                unreadable_any = true;
+                continue;
+            };
             parsed_any = true;
             let r = match kind.as_str() {
                 "danglingArticle" | "addendumDangling" => {
@@ -713,6 +723,9 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
         }
         if saw_true && saw_false {
             return base("unverifiable");
+        }
+        if unreadable_any && (saw_true || saw_false) {
+            return base("target_law_unreadable");
         }
         if saw_true {
             Some(true)
@@ -1353,6 +1366,34 @@ mod tests {
             &json!({"kind": "otherKind", "grade": "C", "law_name": "시험법", "art": 4000, "quote": "특례를 정하는 바에 따른다"}),
         );
         assert_eq!(v["status"], "source_confirmed", "두 번째 후보의 인용문을 인정해야 한다: {v}");
+
+        // duplicateArticle 은 인용문이 정확히 일치한 출처 후보로 대상을 좁혀 판정한다.
+        let dup_xml = LAW_A.replace(
+            "</조문>",
+            "<조문단위 조문키=\"0004002\"><조문번호>4</조문번호><조문여부>조문</조문여부><조문제목>중복</조문제목><조문내용>제4조(중복) 중복 조문이다.</조문내용></조문단위>\n</조문>",
+        );
+        fs::write(snap.join("law/body/1.xml"), dup_xml).unwrap();
+        cache.clear();
+        let v_dup = verify_fault(
+            &cat,
+            &mut cache,
+            &json!({"kind": "duplicateArticle", "grade": "A", "law_name": "시험법", "art": 4000, "quote": "특례를 정하는 바에 따른다"}),
+        );
+        assert_eq!(v_dup["status"], "confirmed", "인용문이 일치한 출처 후보에서 중복 조문을 확정해야 한다: {v_dup}");
+
+        // 동명 대상 후보 가운데 하나가 깨진 XML 이면 읽힌 후보만으로 확정·반증하지 않는다.
+        fs::write(snap.join("law/body/1.xml"), "<법령><조문>깨진").unwrap();
+        cache.clear();
+        let v_unread = verify_fault(
+            &cat,
+            &mut cache,
+            &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 1000, "dst": "시험법", "dst_name": "시험법", "dst_art": 99000, "quote": "다른 내용만 적혀 있다"}),
+        );
+        assert_eq!(
+            v_unread["status"], "target_law_unreadable",
+            "읽지 못한 동명 후보가 있으면 나머지 후보만으로 확정하면 안 된다: {v_unread}"
+        );
+        let _ = fs::remove_dir_all(&snap);
     }
 
     #[test]

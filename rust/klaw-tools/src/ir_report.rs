@@ -273,6 +273,7 @@ struct CorpusDet {
     b: Option<i64>,
     c: Option<i64>,
     m: Option<i64>,
+    has_sem_metrics: bool,
     conflicts: i64,
     qty_conflicts: i64,
     def_conflicts: i64,
@@ -282,9 +283,14 @@ struct CorpusDet {
 }
 
 impl CorpusDet {
-    /// 등급 지표가 하나라도 실제로 측정됐는가. 지표가 없거나 등급 값이 모두 null 이면 미측정이다 (#912).
+    /// 등급 지표나 충돌·불일치 지표가 하나라도 실제로 측정됐는가.
+    /// 지표가 없거나 값이 모두 null 이면 미측정이다 (#912).
     fn detection_measured(&self) -> bool {
-        self.a.is_some() || self.b.is_some() || self.c.is_some() || self.m.is_some()
+        self.a.is_some()
+            || self.b.is_some()
+            || self.c.is_some()
+            || self.m.is_some()
+            || self.has_sem_metrics
     }
 
     fn total_signals(&self) -> i64 {
@@ -354,6 +360,14 @@ fn corpus_detection(
         .and_then(Value::as_i64)
         .or_else(|| fm.map(|_| fault_m));
 
+    let has_sem_metrics = [
+        "conflicts",
+        "quantity_conflicts",
+        "definition_conflicts",
+        "farkas_conflicts",
+    ]
+    .iter()
+    .any(|k| m.and_then(|o| o.get(*k)).and_then(Value::as_i64).is_some());
     let conflicts = m
         .and_then(|o| o.get("conflicts"))
         .and_then(Value::as_i64)
@@ -396,6 +410,7 @@ fn corpus_detection(
         b,
         c: c_gr,
         m: m_gr,
+        has_sem_metrics,
         conflicts,
         qty_conflicts,
         def_conflicts,
@@ -2567,6 +2582,19 @@ mod tests {
         assert!(det.contains("미측정 확장 코퍼스"), "{det}");
         let clean_line = det.lines().find(|l| l.starts_with("검출 0건 확장 코퍼스")).unwrap_or("");
         assert!(!clean_line.contains("감사원 사전컨설팅"), "미측정을 검출 0건으로 넣었다: {det}");
+
+        // 등급이 null 이어도 충돌·불일치 숫자가 측정되어 있으면 미측정으로 빠지지 않는다.
+        let corps_sem_only = json!({
+            "ftc": {"grade_a": null, "grade_b": null, "grade_c": null, "grade_m": null, "farkas_conflicts": 2}
+        });
+        let det_sem = render_expanded_detections(
+            &["ftc".to_string()],
+            corps_sem_only.as_object(),
+            None,
+        )
+        .unwrap();
+        assert!(det_sem.contains("기한 모순(2)"), "충돌 지표가 있는 코퍼스가 누락됨: {det_sem}");
+        assert!(!det_sem.contains("미측정 확장 코퍼스"), "측정된 충돌 지표를 미측정으로 분류함: {det_sem}");
     }
 
     #[test]

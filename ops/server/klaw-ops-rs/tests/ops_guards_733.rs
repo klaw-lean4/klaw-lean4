@@ -667,6 +667,27 @@ fn psi_notify_shows_errors_and_held_targets_when_actions_failed_912() {
 }
 
 #[test]
+fn psi_notify_recovery_with_action_errors_is_not_green_recovery_912() {
+    let fx = Fixture::new("psi-912-recovery-err");
+    fx.write_mock_curl();
+    let out = run_notify(
+        &fx,
+        r#"{"level":"ok","prev":"crit","sample":"ok","some_avg10":0.5,"full_avg10":0.0,"avail_mb":32000,"actions":["app.slice/build 풀림"],"errors":["search.service 다시 띄우기 실패: timeout"],"frozen":[],"stopped":["search.service"]}"#,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let embed = &fx.embeds()[0];
+    let title = embed_attr(embed, "title");
+    assert!(
+        title.contains("조치 실패") && !title.starts_with("🟢"),
+        "동결 해제·재시작 실패가 남은 복귀를 녹색 정상 복귀로 보내면 안 된다: {title}"
+    );
+    assert_eq!(embed_color(embed), YELLOW);
+    let desc = embed_desc(embed);
+    assert!(desc.contains("오류: search.service 다시 띄우기 실패: timeout"), "{desc}");
+    assert!(desc.contains("중지 중: search.service"), "{desc}");
+}
+
+#[test]
 fn boot_report_success_is_exit_zero_and_notify_failure_is_nonzero_912() {
     let fx = Fixture::new("boot-912-exit");
     fx.write_mock_curl();

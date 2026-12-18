@@ -1310,15 +1310,22 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         };
         // read_rows 는 upsert 때문에 없는 파일을 빈 목록으로 돌려주므로, check 에서는
-        // 경로 오타를 "0줄 통과"로 숨기지 않고 파일이 없으면 오류로 끝낸다 (#912).
+        // 경로 오타·권한 오류·디렉터리를 "0줄 통과"나 거짓 "파일이 없음"으로 숨기지 않는다 (#912).
         let path = Path::new(f);
-        if !path.exists() {
-            eprintln!("ir-metrics check: 파일이 없음: {f}");
-            return 1;
-        }
-        if !path.is_file() {
-            eprintln!("ir-metrics check: 파일이 아님: {f}");
-            return 1;
+        match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("ir-metrics check: 파일이 없음: {f}");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("ir-metrics check: 파일을 확인하지 못함: {f}: {e}");
+                return 1;
+            }
+            Ok(md) if !md.is_file() => {
+                eprintln!("ir-metrics check: 파일이 아님: {f}");
+                return 1;
+            }
+            Ok(_) => {}
         }
         return match read_rows(path) {
             Ok(rows) => {
@@ -1783,6 +1790,11 @@ mod tests {
             run(&["check".into(), missing.display().to_string()]),
             1,
             "없는 파일을 0줄 통과로 보고하면 안 됨"
+        );
+        assert_eq!(
+            run(&["check".into(), dir.display().to_string()]),
+            1,
+            "디렉터리 경로도 통과하면 안 됨"
         );
         let empty = dir.join("empty.jsonl");
         fs::write(&empty, "").unwrap();

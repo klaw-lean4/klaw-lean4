@@ -205,17 +205,26 @@ fn main() {
         process::exit(2);
     };
 
-    // 표본을 읽지 못한 경우(level=ok, sample=unreadable·errors=…)를 "정상 복귀"로 보내지 않는다.
-    let (title, color) = if sample.as_deref() == Some("unreadable") {
-        match level {
+    // 표본을 읽지 못했거나(sample != ok) 복귀 중 동결 해제·재시작 실패(errors)가 남은 경우를
+    // 녹색 "정상 복귀"로 보내지 않는다 (#912).
+    let errs = error_lines(&v);
+    let (title, color) = match sample.as_deref() {
+        Some("unreadable") => match level {
             Level::Ok => (
                 "⚠️ 메모리 압력 표본 읽기 실패 (판정 불가)".to_string(),
                 YELLOW,
             ),
             _ => (format!("{} · 표본 읽기 실패", level.label().0), level.label().1),
-        }
-    } else {
-        (level.label().0.to_string(), level.label().1)
+        },
+        Some(s) => match level {
+            Level::Ok => (format!("⚠️ 메모리 압력 비정상 표본 ({s})"), YELLOW),
+            _ => (format!("{} · 표본 {s}", level.label().0), level.label().1),
+        },
+        None if level == Level::Ok && !errs.is_empty() => (
+            "⚠️ 메모리 압력 정상 복귀 중 조치 실패 (PSI ok)".to_string(),
+            YELLOW,
+        ),
+        None => (level.label().0.to_string(), level.label().1),
     };
     let prev = match v.get("prev").and_then(JVal::as_str) {
         Some(p) => match normalize_level(p) {
@@ -233,7 +242,7 @@ fn main() {
         lines.push(format!("표본: `{s}`"));
     }
     lines.extend(action_lines(&v));
-    lines.extend(error_lines(&v));
+    lines.extend(errs);
     lines.extend(state_lines(&v));
     emit(&cfg, &title, color, &lines);
 }
