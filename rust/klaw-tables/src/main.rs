@@ -40,7 +40,7 @@ use law::{InputStats, Law, Line};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -145,33 +145,91 @@ impl Stage {
     }
 }
 
+/// 두 파일의 바이트가 같은지 조각 단위로 비교한다. 통째로 읽으면 큰 산출물만큼 메모리를 쓴다.
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (ma, mb) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
 /// 임시 디렉터리의 파일을 `out` 의 같은 자리로 옮긴다. 바이트가 같으면 옮기지 않고 지운다
 /// (증분 실행이 바뀌지 않은 산출물의 시각을 그대로 쓰도록).
+///
+/// 파일별 `rename` 이라 교체 단계 자체가 중간에 실패하면 이미 옮긴 파일은 되돌아가지 않는다.
+/// 그 경우 오류에 실패 지점과 이미 교체된 파일 목록을 드러내, 섞인 상태를 침묵으로 넘기지 않는다.
 fn commit_tree(stage: &Path, out: &Path) -> std::io::Result<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut stack = vec![stage.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d)? {
             let e = e?;
-            let p = e.path();
-            let rel = match p.strip_prefix(stage) {
-                Ok(r) => r.to_path_buf(),
-                Err(_) => return Err(std::io::Error::other("임시 디렉터리 밖의 경로")),
-            };
             if e.file_type()?.is_dir() {
-                stack.push(p);
-                continue;
+                stack.push(e.path());
+            } else {
+                files.push(e.path());
             }
-            let target = out.join(&rel);
-            if let (Ok(old), Ok(new)) = (std::fs::read(&target), std::fs::read(&p)) {
-                if old == new {
-                    let _ = std::fs::remove_file(&p);
-                    continue;
+        }
+    }
+    files.sort();
+    let mut replaced: Vec<String> = Vec::new();
+    for p in &files {
+        let rel = match p.strip_prefix(stage) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => return Err(std::io::Error::other("임시 디렉터리 밖의 경로")),
+        };
+        let target = out.join(&rel);
+        let step = (|| -> std::io::Result<bool> {
+            match files_equal(&target, p) {
+                Ok(true) => {
+                    let _ = std::fs::remove_file(p);
+                    Ok(false)
                 }
+                Ok(false) => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(p, &target)?;
+                    Ok(true)
+                }
+                // 대상이 아직 없으면 교체로 진행하고, 그 밖의 읽기 실패는 드러낸다.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(p, &target)?;
+                    Ok(true)
+                }
+                Err(e) => Err(e),
             }
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
+        })();
+        match step {
+            Ok(true) => replaced.push(rel.display().to_string()),
+            Ok(false) => {}
+            Err(e) => {
+                return Err(std::io::Error::other(format!(
+                    "{} 교체 실패: {e} (이미 교체된 파일 {}건: {})",
+                    rel.display(),
+                    replaced.len(),
+                    if replaced.is_empty() {
+                        "없음".to_string()
+                    } else {
+                        replaced.join(", ")
+                    }
+                )));
             }
-            std::fs::rename(&p, &target)?;
         }
     }
     Ok(())
@@ -1272,6 +1330,27 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(victim.join("keep.txt")).unwrap(), "원본");
         assert!(!victim.join("brackets.jsonl").exists(), "심볼릭 링크 대상 디렉터리에 파일이 쓰이면 안 됨");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_tree_partial_failure_names_replaced_files() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-tables-commit-partial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (stage, out) = (root.join("stage"), root.join("out"));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(out.join("b.txt")).unwrap();
+        std::fs::write(out.join("b.txt/keep"), "x").unwrap();
+        std::fs::write(stage.join("a.txt"), "새것").unwrap();
+        std::fs::write(stage.join("b.txt"), "새것").unwrap();
+        std::fs::write(out.join("a.txt"), "옛것").unwrap();
+        let e = commit_tree(&stage, &out).unwrap_err().to_string();
+        assert!(e.contains("b.txt 교체 실패"), "{e}");
+        assert!(e.contains("이미 교체된 파일 1건: a.txt"), "{e}");
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "새것");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

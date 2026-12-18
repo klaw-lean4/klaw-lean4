@@ -388,6 +388,25 @@ fn stray_err_key_on_a_law_dict_is_not_ignored() {
     let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
     let e = assert_explicit_error(&o, "err 0");
     assert!(e.contains("err 는 문자열이어야 합니다"), "{e}");
+
+    // 중복된 `err`·`law` 키와 `err: null`·`law: null` 도 침묵으로 지나가지 않는다.
+    for (what, tail) in [
+        ("중복 err", r#","err":"하나","err":"둘""#),
+        ("중복 law", r#","law":null,"law":null"#),
+        ("err null", r#","err":null"#),
+        ("law null", r#","law":null"#),
+    ] {
+        let line = format!(
+            r#"{{"id":"1","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 시험.","deleted":false,"paras":[]}}]{tail}}}"#
+        );
+        let laws = d.write("laws3.jsonl", &line);
+        let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
+        let e = assert_explicit_error(&o, what);
+        assert!(
+            e.contains("래퍼 키"),
+            "{what}: 래퍼 키 사유를 남겨야 함: {e}"
+        );
+    }
 }
 
 #[test]

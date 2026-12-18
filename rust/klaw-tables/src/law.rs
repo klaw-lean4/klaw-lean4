@@ -506,12 +506,47 @@ fn err_message(v: &Option<Value>) -> Result<Option<String>, String> {
 }
 
 /// 법령 dict 로 읽힌 줄에 래퍼 키(`err`·`law`)가 남아 있는지 보는 최소 골격 (#822).
+/// 칸이 없는 것과 `null` 인 것을 가르려고 이중 `Option` 으로 받는다.
 #[derive(Deserialize)]
 struct StrayWrapperKeys {
-    #[serde(default)]
-    err: Option<Value>,
-    #[serde(default, rename = "law")]
-    law: Option<Value>,
+    #[serde(default, deserialize_with = "de_present")]
+    err: Option<Option<Value>>,
+    #[serde(default, rename = "law", deserialize_with = "de_present")]
+    law: Option<Option<Value>>,
+}
+
+fn de_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Value>>, D::Error> {
+    Option::<Value>::deserialize(d).map(Some)
+}
+
+/// 법령 dict 에 남은 래퍼 키를 드러낸다. `err` 문자열이면 오류 줄 사유를 돌려준다.
+///
+/// 확인 파싱이 실패하면(같은 `err`·`law` 키 중복 등) 건너뛰지 않고 오류로 낸다.
+/// `err: null`·`law: null` 도 래퍼 키가 남은 것이므로 없음으로 접지 않는다.
+fn stray_wrapper_err(line: &str, file: &str) -> Result<Option<String>, String> {
+    if !(line.contains("\"err\"") || line.contains("\"law\"") || line.contains("\\u")) {
+        return Ok(None);
+    }
+    let s: StrayWrapperKeys = serde_json::from_str(line).map_err(|e| {
+        add_file(
+            &format!("법령 dict 의 래퍼 키(err·law) 확인 실패: {e}"),
+            file,
+        )
+    })?;
+    if s.law.is_some() {
+        return Err(add_file(
+            "법령 dict 에 래퍼 키 law 가 함께 있습니다 (한 줄에 법령 하나)",
+            file,
+        ));
+    }
+    match s.err {
+        None => Ok(None),
+        Some(None) => Err(add_file(
+            "법령 dict 에 래퍼 키 err 가 null 로 함께 있습니다",
+            file,
+        )),
+        Some(v) => err_message(&v).map_err(|e| add_file(&e, file)),
+    }
 }
 
 fn add_file(msg: &str, file: &str) -> String {
@@ -579,19 +614,8 @@ impl Law {
             };
             if truthy(&h.context) {
                 // 골격 빠른 경로에서도 래퍼 키가 남은 줄을 정상 법령으로 넘기지 않는다 (#822).
-                if line.contains("\"err\"") || line.contains("\"law\"") || line.contains("\\u") {
-                    if let Ok(s) = serde_json::from_str::<StrayWrapperKeys>(line) {
-                        if s.law.is_some() {
-                            return Err(add_file(
-                                "법령 dict 에 래퍼 키 law 가 함께 있습니다 (한 줄에 법령 하나)",
-                                &h.file,
-                            ));
-                        }
-                        let err = err_message(&s.err).map_err(|e| add_file(&e, &h.file))?;
-                        if let Some(err) = err {
-                            return Ok(Line::ErrLine { file: h.file, err });
-                        }
-                    }
+                if let Some(err) = stray_wrapper_err(line, &h.file)? {
+                    return Ok(Line::ErrLine { file: h.file, err });
                 }
                 let l = Law {
                     id: h.id,
@@ -635,19 +659,8 @@ impl Law {
             Ok(l) => {
                 // 법령 dict 로 읽혔는데 래퍼 키(`err`·`law`)가 함께 있으면 그 표시를 버리지 않는다 (#822).
                 // 예전에는 serde 가 모르는 키로 보고 넘어가, 실패 표시가 붙은 줄을 정상 법령으로 처리했다.
-                if line.contains("\"err\"") || line.contains("\"law\"") || line.contains("\\u") {
-                    if let Ok(s) = serde_json::from_str::<StrayWrapperKeys>(line) {
-                        if s.law.is_some() {
-                            return Err(add_file(
-                                "법령 dict 에 래퍼 키 law 가 함께 있습니다 (한 줄에 법령 하나)",
-                                &l.file,
-                            ));
-                        }
-                        let err = err_message(&s.err).map_err(|e| add_file(&e, &l.file))?;
-                        if let Some(err) = err {
-                            return Ok(Parsed::ErrLine { file: l.file, err });
-                        }
-                    }
+                if let Some(err) = stray_wrapper_err(line, &l.file)? {
+                    return Ok(Parsed::ErrLine { file: l.file, err });
                 }
                 Ok(Parsed::Law(l))
             }
@@ -734,7 +747,8 @@ impl Law {
         }
     }
 
-    pub fn has_any_text(&self) -> bool {        if self.plain_text.as_deref().is_some_and(|s| !s.is_empty()) {
+    pub fn has_any_text(&self) -> bool {
+        if self.plain_text.as_deref().is_some_and(|s| !s.is_empty()) {
             return true;
         }
         if self.annexes.iter().any(|ax| !ax.text.is_empty()) {
