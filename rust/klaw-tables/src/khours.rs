@@ -1823,9 +1823,7 @@ fn scope_lean(s: &Scope, atom_id: &BTreeMap<String, usize>) -> String {
 fn emit(recs: &[Rec], allows: &[Allow], caps: &[usize], pairs: &[Pair], out: &Path) -> Result<Vec<String>, String> {
     let hpath = out.join("lean").join("KLawC").join("HoursChecks.lean");
     if pairs.is_empty() {
-        if hpath.exists() {
-            let _ = fs::remove_file(&hpath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&hpath);
         return Ok(vec![]);
     }
     let mut atom_set = BTreeSet::new();
@@ -2012,60 +2010,59 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool, date: &str, files: &[String]
 }
 
 pub fn main(args: &[String]) {
-    let (mut laws_path, mut out, mut date, mut files_list, mut no_lean) =
-        (None::<String>, None::<std::path::PathBuf>, String::new(), String::new(), false);
+    use crate::cli;
+    let (mut laws_path, mut out, mut date, mut files_list, mut jobs) = (
+        None::<String>,
+        None::<std::path::PathBuf>,
+        None::<String>,
+        None::<String>,
+        None::<usize>,
+    );
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--laws" => {
-                laws_path = Some(args[i + 1].clone());
-                i += 1;
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
             }
             "--out" => {
-                out = Some(std::path::PathBuf::from(&args[i + 1]));
-                i += 1;
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", std::path::PathBuf::from(v));
             }
             "--date" => {
-                date = args[i + 1].clone();
-                i += 1;
+                let v = cli::value(args, &mut i, "--date");
+                cli::set_once(&mut date, "--date", cli::date(&v, "--date"));
             }
             "--files-list" => {
-                files_list = args[i + 1].clone();
-                i += 1;
+                let v = cli::value(args, &mut i, "--files-list");
+                cli::set_once(&mut files_list, "--files-list", v);
             }
             "--jobs" => {
-                i += 1;
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
             }
-            "--no-lean" => no_lean = true,
-            x => {
-                eprintln!("알 수 없는 인자: {x}");
-                std::process::exit(2);
-            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            x => cli::usage(&format!("모르는 인자 {x}")),
         }
         i += 1;
     }
-    let laws_path = laws_path.expect("--laws 필요");
-    let out = out.expect("--out 필요");
-    std::fs::create_dir_all(&out).unwrap();
-    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
-    // 목록 파일이 없거나 읽히지 않으면 조용히 빈 목록으로 돌지 않는다 (#765).
-    let files = if files_list.is_empty() {
-        Vec::new()
-    } else {
-        crate::cli::read_files_list(&files_list).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        })
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let date = date.unwrap_or_default();
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    let files = match files_list.as_deref() {
+        Some(p) => cli::read_files_list(p).unwrap_or_else(|e| crate::die_msg(&e)),
+        None => Vec::new(),
     };
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
+        .unwrap_or_else(|e| crate::die_msg(&e));
     match run(&laws, &out, no_lean, &date, &files) {
-        Ok(res) => println!("{}", res.dumps()),
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
+        Ok(res) => crate::print_summary(&res),
+        Err(e) => crate::die_msg(&e),
     }
 }
 

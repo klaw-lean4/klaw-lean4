@@ -3,7 +3,7 @@
 use crate::frac::{commas, f64_commas_2f, fraction_str, int, q_f64, q_int, q_str, ValueError, Q};
 use crate::json::J;
 use crate::law::{truthy, units, Item, Law};
-use crate::lean::{artlabel, lean_doc, lean_ident, prune_stale_lean, write_if_changed};
+use crate::lean::{artlabel, lean_doc, lean_ident, prune_stale_lean_checked, write_if_changed};
 use crate::py::{is_decimal, is_space, is_word, strip};
 use crate::re::{rx, sub, Lb};
 use num_bigint::BigInt;
@@ -11,9 +11,14 @@ use num_traits::{One, Signed, Zero};
 use regex::{Captures, Regex};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 pub const NUMK: &str = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*";
+
+/// 상자 그림 표에서 잃은 조각(닫히지 않은 `┌`, 겹친 상자) 수 (#822).
+static BOX_PROBLEMS: AtomicUsize = AtomicUsize::new(0);
+const BOX_PRINT_LIMIT: usize = 10;
 
 fn deny_num(c: char) -> bool {
     is_decimal(c) || c == ',' || c == '.'
@@ -117,16 +122,27 @@ pub fn rxs() -> &'static Rx {
 fn small(t: &str) -> Result<Q, ValueError> {
     let mut v = Q::zero();
     let mut num = String::new();
+    // 단위는 숫자 뒤에만 오고, 천 > 백 > 십 순서로 한 번씩만 온다.
+    // 예전에는 더하기만 해서 `십십` 이 20, `1천1천` 이 2,000, `1만백` 이 10,100 으로 읽혔다 (#822).
+    // 수 없이 홀로 쓴 단위 하나(`백`, `천` 등)는 `krw` 입구에서 따로 처리한다.
+    let mut last_rank = 4u32;
     for ch in t.chars() {
         if is_decimal(ch) || ch == '.' {
             num.push(ch);
-        } else if let Some(m) = match ch {
-            '천' => Some(1000),
-            '백' => Some(100),
-            '십' => Some(10),
+        } else if let Some((m, rank)) = match ch {
+            '천' => Some((1000, 3)),
+            '백' => Some((100, 2)),
+            '십' => Some((10, 1)),
             _ => None,
         } {
-            let f = if num.is_empty() { Q::one() } else { fraction_str(&num)? };
+            if rank >= last_rank {
+                return Err(ValueError(format!("금액 단위가 겹치거나 순서가 뒤집힘: {t:?}")));
+            }
+            if num.is_empty() {
+                return Err(ValueError(format!("단위 앞에 수가 없는 금액: {t:?}")));
+            }
+            last_rank = rank;
+            let f = fraction_str(&num)?;
             v += f * q_int(int(m));
             num.clear();
         } else {
@@ -139,20 +155,81 @@ fn small(t: &str) -> Result<Q, ValueError> {
     Ok(v)
 }
 
+/// 쉼표는 정수부의 세 자리마다, 첫 묶음은 1~3자리여야 한다(소수점 뒤에는 쉼표 불가).
+/// 예전에는 쉼표를 지우기만 해서 `1,0,0만` 이 100만원으로 읽혔고, 소수점을 한 덩어리로 묶으면
+/// `1,000.5만` 같은 유효한 소수 금액이 잘못 거절된다 (#822).
+fn check_comma_groups(s: &str) -> Result<(), ValueError> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if !(is_decimal(cs[i]) || cs[i] == ',' || cs[i] == '.') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < cs.len() && (is_decimal(cs[i]) || cs[i] == ',' || cs[i] == '.') {
+            i += 1;
+        }
+        let run: String = cs[start..i].iter().collect();
+        if !run.contains(',') {
+            continue;
+        }
+        let (int_part, frac_part) = match run.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (run.as_str(), None),
+        };
+        if frac_part.is_some_and(|f| f.contains(',')) {
+            return Err(ValueError(format!("금액의 쉼표 위치가 올바르지 않습니다: {run:?}")));
+        }
+        let parts: Vec<&str> = int_part.split(',').collect();
+        let bad = parts[0].is_empty()
+            || parts[0].chars().count() > 3
+            || !parts[0].chars().all(is_decimal)
+            || parts[1..]
+                .iter()
+                .any(|p| p.chars().count() != 3 || !p.chars().all(is_decimal));
+        if bad {
+            return Err(ValueError(format!("금액의 쉼표 위치가 올바르지 않습니다: {run:?}")));
+        }
+    }
+    Ok(())
+}
+
 /// 한국어 금액 → 원(정수).
 pub fn krw(s: &str) -> Result<BigInt, ValueError> {
-    let mut s: String = s.chars().filter(|&c| !(is_space(c) || c == ',')).collect();
+    let compact: String = s.chars().filter(|&c| !is_space(c)).collect();
+    check_comma_groups(&compact)?;
+    if !compact.contains(',') {
+        // `백분의 20`·`만분의 2` 같은 비율 표기의 분모처럼 수 없이 홀로 쓰인 단위 하나만 1×그 단위로 읽는다 (#822).
+        match compact.as_str() {
+            "십" => return Ok(BigInt::from(10)),
+            "백" => return Ok(BigInt::from(100)),
+            "천" => return Ok(BigInt::from(1_000)),
+            "만" => return Ok(BigInt::from(10_000)),
+            "억" => return Ok(BigInt::from(100_000_000i64)),
+            "조" => return Ok(BigInt::from(1_000_000_000_000i64)),
+            _ => {}
+        }
+    }
+    let mut rest: String = compact.chars().filter(|&c| c != ',').collect();
+    if rest.is_empty() {
+        return Err(ValueError(format!("빈 금액: {s:?}")));
+    }
     let mut total = Q::zero();
     for (unit, mul) in [("조", 12u32), ("억", 8), ("만", 4)] {
-        if let Some(i) = s.find(unit) {
-            let head = s[..i].to_string();
-            s = s[i + unit.len()..].to_string();
-            let h = if head.is_empty() { Q::one() } else { small(&head)? };
+        if let Some(i) = rest.find(unit) {
+            let head = rest[..i].to_string();
+            rest = rest[i + unit.len()..].to_string();
+            // `조억만`·`1조억`·`1억만` 처럼 단위 앞에 수가 없는 표기는 금액이 아니다 (#822).
+            if head.is_empty() {
+                return Err(ValueError(format!("단위 앞에 수가 없는 금액: {s:?}")));
+            }
+            let h = small(&head)?;
             total += h * q_int(num_traits::pow(BigInt::from(10), mul as usize));
         }
     }
-    if !s.is_empty() {
-        total += small(&s)?;
+    if !rest.is_empty() {
+        total += small(&rest)?;
     }
     if !total.denom().is_one() {
         return Err(ValueError(format!("krw({s:?})")));
@@ -204,6 +281,18 @@ pub fn parse_range(cell: &str) -> Result<Option<Range>, ValueError> {
             }
             out.hi = Some(v);
             out.hi_kind = kind.to_string();
+        }
+    }
+    // 상한만 있는 셀은 0원부터의 구간이다. 빈 `lo_kind` 는 "하한 없음"이 아니라 "0원 이상"이므로
+    // 그 뜻을 값으로 남긴다(빈 문자열이면 `lo_in` 이 참인 이유가 JSON 에 드러나지 않는다, #822).
+    if out.lo_kind.is_empty() {
+        out.lo_kind = "이상".into();
+    }
+    // 역전·빈 구간(`100만원 초과 50만원 이하`, `0원 이하`)은 구간이 아니다. 그대로 두면
+    // 상한보다 큰 하한이 표에 실려 `Table.ok` 가 거짓인 정리를 내게 된다 (#822).
+    if let Some(hi) = &out.hi {
+        if &out.lo >= hi {
+            return Ok(None);
         }
     }
     let rest = r.bound.sub(cell, |_| String::new());
@@ -302,22 +391,68 @@ pub fn parse_formula(cell: &str, header: &str, lo: &BigInt) -> Result<Result<For
     Ok(Err("noRate"))
 }
 
-/// 본문 안의 상자 그림 표 (┌ … ┘)
+/// 본문 안의 상자 그림 표 (┌ … ┘).
+///
+/// `┌`·`┘` 깊이를 맞춰 짝지으므로 중첩 상자가 있어도 첫 `┘` 에서 잘려 바깥 상자의 뒤쪽이 소실되지 않고,
+/// 닫히지 않은 `┌` 가 앞쪽에 있어도 뒤따르는 정상 상자를 삼키거나 버리지 않는다 (#822).
 pub fn boxes(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(i) = text[pos..].find('┌') {
         let s = pos + i;
-        match text[s..].find('┘') {
-            Some(j) => {
-                let e = s + j + '┘'.len_utf8();
+        let rest = &text[s + '┌'.len_utf8()..];
+        let mut depth = 1usize;
+        let mut nested = false;
+        let mut matched_end: Option<usize> = None;
+        for (rel, ch) in rest.char_indices() {
+            if ch == '┌' {
+                depth += 1;
+                nested = true;
+            } else if ch == '┘' {
+                depth -= 1;
+                if depth == 0 {
+                    matched_end = Some(s + '┌'.len_utf8() + rel + '┘'.len_utf8());
+                    break;
+                }
+            }
+        }
+        match matched_end {
+            Some(e) => {
+                if nested {
+                    note_box_problem(
+                        "표 상자가 겹쳐 있다 (바깥 ┘ 앞에 ┌ 가 또 온다): 바깥 상자 전체를 읽는다",
+                    );
+                }
                 out.push(&text[s..e]);
                 pos = e;
             }
-            None => break,
+            None => {
+                // 닫히지 않은 상자를 경고와 통계로 남기고, 이 `┌` 만 건너뛰어 뒤쪽의 정상 상자는 살린다 (#822).
+                note_box_problem("표 상자가 닫히지 않았다 (┘ 가 없다): 닫히지 않은 상자를 건너뛴다");
+                pos = s + '┌'.len_utf8();
+            }
         }
     }
     out
+}
+
+/// 상자 문제(닫히지 않은 `┌`, 겹친 상자) 수. 요약 JSON 의 `tax.box_problems` 로 나간다.
+pub fn box_problem_count() -> i64 {
+    BOX_PROBLEMS.load(Ordering::Relaxed) as i64
+}
+
+fn note_box_problem(what: &str) {
+    let n = BOX_PROBLEMS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= BOX_PRINT_LIMIT {
+        eprintln!("경고: {what}");
+    } else if n == BOX_PRINT_LIMIT + 1 {
+        eprintln!("경고: 표 상자 문제가 더 있습니다 (앞 {BOX_PRINT_LIMIT}개만 알렸습니다)");
+    }
+}
+
+/// 구간 칸이 금액과 경계 낱말을 함께 가진 꼴인가 (구간으로 읽히는데 `parse_range` 가 거절한 칸).
+fn range_like(cell: &str) -> bool {
+    !rxs().bound.finditer(cell).is_empty()
 }
 
 fn bound_kinds(cell: &str) -> Vec<String> {
@@ -344,7 +479,11 @@ pub fn rows_of(bx: &str) -> Vec<Vec<String>> {
         if !s.starts_with('│') {
             continue;
         }
-        let cells: Vec<String> = s.trim_matches('│').split('│').map(|c| strip(c).to_string()).collect();
+        // 양끝 `│` 는 **하나씩만** 걷어낸다. 예전에는 `trim_matches` 로 모두 걷어내, 첫·끝 칸이
+        // 비어 있는 행(`││x│y│`)에서 칸이 하나씩 밀려 열이 어긋났다 (#822).
+        let inner = s.strip_prefix('│').unwrap_or(s);
+        let inner = inner.strip_suffix('│').unwrap_or(inner);
+        let cells: Vec<String> = inner.split('│').map(|c| strip(c).to_string()).collect();
         if !cells.iter().any(|c| !c.is_empty()) {
             if !cur.is_empty() {
                 groups.push(std::mem::take(&mut cur));
@@ -456,13 +595,17 @@ pub fn read_table(bx: &str) -> Result<Option<(String, Vec<Row>, Vec<Failed>)>, V
     for r in &rs {
         let c2 = &r[r.len() - 2];
         let rg = if !c2.is_empty() { parse_range(c2)? } else { None };
-        if rg.is_none() && data.is_empty() {
+        // 구간으로 읽힐 만한 칸(`1,0,0만원 이하` 처럼 금액과 경계 낱말을 가졌는데 거절된 칸)을
+        // 머리 행으로 접으면 그 행이 조용히 사라진다. 데이터 행으로 두어 `failed` 에 남긴다 (#822).
+        if rg.is_none() && data.is_empty() && !range_like(c2) {
             head.push(r);
             continue;
         }
         data.push((r, rg));
     }
-    if data.len() < 2 {
+    // 구간표가 한 행뿐인 경우도 남긴다. 예전에는 `data.len() < 2` 로 잘라 표를 통째로 버렸고,
+    // 첫 행의 구간 파싱이 실패한 표는 기록조차 남기지 않았다 (#822).
+    if data.is_empty() {
         return Ok(None);
     }
     let last = |r: &Vec<String>| r[r.len() - 1].clone();
@@ -532,12 +675,58 @@ pub fn fmt(q: &Q) -> String {
     if q.denom().is_one() {
         commas(q.numer())
     } else {
-        f64_commas_2f(q_f64(q))
+        // 아주 큰 분수를 `inf` 로 내보내지 않는다. 파이썬 `float(Fraction)` 은 같은 자리에서
+        // OverflowError 였다 (#822).
+        match q_f64(q) {
+            Some(v) => f64_commas_2f(v),
+            None => format!("{}", q_str(q)),
+        }
     }
 }
 
-pub fn check(rows: &[Row], step: bool) -> Vec<Fault> {
+/// 행 사이의 이음과 표 전체의 경계를 본다. `n_data` 는 표가 원래 가진 데이터 행 수(읽지 못한 행 포함)다.
+/// 중간 행이 파싱 실패로 빠진 표에서는 경계가 문서의 결함이 아니므로(빠진 행 탓) 첫·끝 행 검사를 건너뛴다.
+pub fn check(rows: &[Row], step: bool, n_data: usize) -> Vec<Fault> {
     let mut faults = Vec::new();
+    // 구간표가 0원부터 상한 없이 이어지는지는 `Table.ok`(lean/KLawC/Core/Bracket.lean)가 요구한다.
+    // 예전에는 이웃 행 쌍만 보아 첫 행 하한·마지막 행 상한이 비어도 fault 0건이었고, 그 표에는
+    // 참이 아닌 `Table.ok … = true` 정리가 나가 Lean 빌드가 깨졌다 (#822).
+    // 계단표(`step`)는 생성 정리가 쌍과 `Row.wf` 만 보므로 경계를 요구하지 않는다.
+    if !step && rows.len() == n_data {
+        if let Some(first) = rows.first() {
+            if !(first.rg.lo.is_zero() && first.lo_in) {
+                faults.push(Fault {
+                    kind: "bracketOpen",
+                    row: 0,
+                    jump: None,
+                    msg: format!(
+                        "첫 행이 0원 이상에서 시작하지 않는다 (하한 {}원 '{}'): 그 아래 구간이 빈 채로 남는다",
+                        commas(&first.rg.lo),
+                        if first.rg.lo_kind.is_empty() {
+                            "없음"
+                        } else {
+                            first.rg.lo_kind.as_str()
+                        }
+                    ),
+                    grade: None,
+                });
+            }
+        }
+        if let Some(last) = rows.last() {
+            if let Some(hi) = &last.rg.hi {
+                faults.push(Fault {
+                    kind: "bracketOpen",
+                    row: rows.len() - 1,
+                    jump: None,
+                    msg: format!(
+                        "마지막 행 상한이 {}원에서 끊긴다 (그 위 구간이 빈 채로 남는다)",
+                        commas(hi)
+                    ),
+                    grade: None,
+                });
+            }
+        }
+    }
     for k in 0..rows.len().saturating_sub(1) {
         let (a, c) = (&rows[k], &rows[k + 1]);
         // 중간 행이 파싱 실패로 빠진 표에서는 원래 인접하던 유효 행 쌍만 비교한다.
@@ -599,6 +788,8 @@ pub fn check(rows: &[Row], step: bool) -> Vec<Fault> {
 fn grade(kind: &str) -> &'static str {
     match kind {
         "bracketGap" => "A",
+        // 0원 아래·마지막 상한 위가 빈 구간은 `Table.ok = false` 로 커널이 확인한다(계단표는 대상 아님).
+        "bracketOpen" => "A",
         _ => "M",
     }
 }
@@ -805,7 +996,10 @@ fn item_formula(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigIn
 
 pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)>, ValueError> {
     let r = rxs();
-    let active: Vec<&Item> = items.iter().filter(|it| !r.item_del.is_match(&it.text)).collect();
+    let active: Vec<&Item> = items
+        .iter()
+        .filter(|it| !truthy(&it.deleted) && !r.item_del.is_match(&it.text))
+        .collect();
     let mut cases: Vec<(&Item, Option<Range>, String)> = Vec::with_capacity(active.len());
     for it in active {
         let (rg, after) = item_case(&it.text)?;
@@ -890,12 +1084,19 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         failed.push(Failed { row: -1, reason: "mixedRate".into(), text: String::new() });
     }
     if rows.len() > 1 {
-        let is_desc = rows.windows(2).all(|w| w[0].rg.lo >= w[1].rg.lo);
+        // 모든 행의 하한이 같을 때(`>=` 만 본 예전 조건)는 내림차순이 아니므로 원래 호 순서를 뒤집지 않는다 (#822).
+        let is_desc = rows.windows(2).all(|w| w[0].rg.lo >= w[1].rg.lo)
+            && rows.windows(2).any(|w| w[0].rg.lo > w[1].rg.lo);
         if is_desc {
             rows.reverse();
         }
     }
-    if rows.len() > 1 && rows.iter().all(|row| row.rg.hi.is_none()) {
+    // 누적 문턱(`cumulativeThreshold`)은 하한이 단조 증가(`lo_0 < lo_1 < …`)할 때만 해당한다.
+    // 같은 하한이 중복된 열린 구간(`1천만원 초과` 두 번 등)은 `check` 로 내려보내 `bracketGap` 결함으로 드러낸다 (#822).
+    if rows.len() > 1
+        && rows.iter().all(|row| row.rg.hi.is_none())
+        && rows.windows(2).all(|w| w[0].rg.lo < w[1].rg.lo)
+    {
         failed.push(Failed { row: -1, reason: "cumulativeThreshold".into(), text: String::new() });
     } else if !rows.windows(2).all(|w| w[0].rg.lo <= w[1].rg.lo) {
         failed.push(Failed { row: -1, reason: "order".into(), text: String::new() });
@@ -932,7 +1133,8 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
                 faults: vec![],
             };
             if !t.rows.is_empty() && !t.failed.iter().any(|f| f.row < 0) {
-                t.faults = check(&t.rows, false);
+                let n_data = t.rows.len() + t.failed.iter().filter(|f| f.row >= 0).count();
+                t.faults = check(&t.rows, false, n_data);
                 for f in &mut t.faults {
                     f.grade = Some(grade(f.kind));
                 }
@@ -967,7 +1169,8 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
                 faults: vec![],
             };
             if !t.rows.is_empty() && !t.failed.iter().any(|f| f.row < 0) {
-                t.faults = check(&t.rows, t.step);
+                let n_data = t.rows.len() + t.failed.iter().filter(|f| f.row >= 0).count();
+                t.faults = check(&t.rows, t.step, n_data);
                 for f in &mut t.faults {
                     f.grade = Some(grade(f.kind));
                 }
@@ -1109,11 +1312,18 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
                 l.push(format!("theorem {n}_ok : Table.ok {n} = true := by decide +kernel\n"));
                 continue;
             }
-            for f in &t.faults {
+            for (fi, f) in t.faults.iter().enumerate() {
                 let k = f.row;
+                l.push(format!("/-- [{}] {} -/", f.kind, lean_doc(&f.msg)));
+                // 첫 행 아래·마지막 행 위가 빈 구간은 이웃 쌍이 없어 `adjacent` 로 적을 수 없다.
+                // 표 전체가 완전하지 않다는 것을 `Table.ok = false` 로 낸다 (#822).
+                // 정리 이름은 표 안의 순번을 쓴다(한 표에 두 경계 결함이 설 수 있다).
+                if f.kind == "bracketOpen" {
+                    l.push(format!("theorem {n}_open_{fi} : Table.ok {n} = false := by decide +kernel\n"));
+                    continue;
+                }
                 let a = format!("({n}[{k}]'(by decide))");
                 let c = format!("({n}[{}]'(by decide))", k + 1);
-                l.push(format!("/-- [{}] {} -/", f.kind, lean_doc(&f.msg)));
                 match f.kind {
                     "bracketGap" => l.push(format!("theorem {n}_gap_{k} : adjacent {a} {c} = false := by decide +kernel\n")),
                     "bracketJump" => l.push(format!(
@@ -1128,7 +1338,7 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
         mods.push(format!("KLawC.Brackets.{i}"));
     }
     let keep: HashSet<String> = mods.iter().map(|m| format!("{}.lean", m.rsplit('.').next().unwrap())).collect();
-    prune_stale_lean(&out.join("lean/KLawC/Brackets"), &keep);
+    prune_stale_lean_checked(&out.join("lean/KLawC/Brackets"), &keep);
     mods
 }
 
@@ -1166,10 +1376,26 @@ mod tests {
             row(2, 200, Some(300), 30, 200, 20, 100),
             row(3, 350, None, 50, 350, 30, 100),
         ];
-        let faults = check(&rows, false);
+        let faults = check(&rows, false, 4);
         assert_eq!(faults.len(), 1, "0-2 비인접 쌍은 오탐 없이 건너뛰고 2-3 인접 불일치만 탐지해야 함: {faults:?}");
         assert_eq!(faults[0].kind, "bracketGap");
         assert_eq!(faults[0].row, 1);
+    }
+
+    #[test]
+    fn boundary_gaps_are_reported_for_complete_tables_only() {
+        // 0원 아래가 빈 표(첫 행이 100만원 초과)와 위가 끊긴 표(마지막 행이 200만원 이하).
+        let bottom = vec![row(0, 1_000_000, Some(2_000_000), 0, 0, 10, 100), row(1, 2_000_000, None, 0, 0, 10, 100)];
+        let f = check(&bottom, false, 2);
+        assert!(f.iter().any(|x| x.kind == "bracketOpen" && x.row == 0), "첫 행 하한 0원 미만 구간을 드러내야 함: {f:?}");
+        let top = vec![row(0, 0, Some(2_000_000), 0, 0, 10, 100)];
+        let f = check(&top, false, 1);
+        assert!(f.iter().any(|x| x.kind == "bracketOpen" && x.row == 0), "마지막 행 상한 위 빈 구간을 드러내야 함: {f:?}");
+        // 계단표는 생성 정리가 경계를 요구하지 않음
+        assert!(check(&top, true, 1).is_empty(), "계단표에는 경계 fault 를 붙이지 않음");
+        // 중간 행이 빠진 부분 표는 경계를 판단하지 않는다.
+        let partial = vec![row(0, 0, Some(2_000_000), 0, 0, 10, 100)];
+        assert!(check(&partial, false, 3).is_empty(), "빠진 행 뒭의 꼬리 구간은 표의 결함으로 단정하지 않음");
     }
 
     #[test]
@@ -1187,17 +1413,15 @@ mod tests {
     #[test]
     fn partial_failed_table_still_sets_mixed_rate_and_avoids_false_bracket_jump_708() {
         let items = vec![
-            Item { no: 1, text: "1. 과세표준이 1,000만원 이하인 경우: 100분의 10".into(), subs: vec![] },
-            Item {
-                no: 2,
-                text: "2. 과세표준이 1,000만원 초과 2,000만원 이하인 경우: 과세표준에 100분의 20을 곱한 금액에 50만원을 더한 금액".into(),
-                subs: vec![],
-            },
-            Item {
-                no: 3,
-                text: "3. 과세표준이 2,000만원 초과 3,000만원 이하인 경우: 다만, 100분의 30으로 한다".into(),
-                subs: vec![],
-            },
+            Item::live(1, "1. 과세표준이 1,000만원 이하인 경우: 100분의 10"),
+            Item::live(
+                2,
+                "2. 과세표준이 1,000만원 초과 2,000만원 이하인 경우: 과세표준에 100분의 20을 곱한 금액에 50만원을 더한 금액",
+            ),
+            Item::live(
+                3,
+                "3. 과세표준이 2,000만원 초과 3,000만원 이하인 경우: 다만, 100분의 30으로 한다",
+            ),
         ];
         let (rows, failed, step) = read_items(&items).unwrap().expect("table items");
         assert!(!step);
@@ -1207,7 +1431,7 @@ mod tests {
             "부분 실패 표에서도 비율 행과 선형 행이 섞이면 mixedRate 가드가 서야 함: {failed:?}"
         );
         assert!(
-            check(&rows, step).is_empty(),
+            check(&rows, step, rows.len() + failed.iter().filter(|f| f.row >= 0).count()).is_empty(),
             "비율 자리표시자 행에 대해 거짓 bracketJump가 방출되면 안 됨"
         );
     }

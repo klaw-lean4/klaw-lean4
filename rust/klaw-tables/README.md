@@ -28,10 +28,10 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
   `-` 이면 표준 입력.
 - `OUT` 에 쓰는 것: `brackets.jsonl`, `equiv.jsonl`, `number_roles.jsonl`, `mirrors.jsonl`, 그리고 `--no-lean` 이 아니면
   `lean/KLawC/Brackets/L*.lean`, `lean/KLawC/Equivs/P*.lean`, `lean/KLawC/Mirrors.lean` (내용이 같으면 건드리지 않고,
-  `Brackets/`·`Equivs/` 의 낡은 `.lean` 은 지운다. `Mirrors.lean` 은 항목이 없을 때 파이썬처럼 그대로 둔다).
-- 표준 출력 한 줄 JSON: `tax`(tables, read, rows, row_failed, faults), `tax_grades`([["A/bracketGap", n], ...] 정렬),
+  `Brackets/`·`Equivs/`·`Mirrors.lean` 의 낡은 `.lean` 은 지운다).
+- 표준 출력 한 줄 JSON: `tax`(tables, read, rows, row_failed, faults, box_problems), `tax_grades`([["A/bracketGap", n], ...] 정렬),
   `equiv`(pairs, ok, counterexample, hold), `mirror`(kmirror 의 st 전부와 numberRoles), `tmods`, `emods`, `mmods`,
-  `input`(lines, laws, err, context, dup_name, dup_id, empty, unknown_keys), `lean_stale`(이번 `--no-lean` 실행에서 갱신되지 않고 남은 Lean 모듈 수).
+  `input`(lines, laws, err, context, dup_name, dup_id, unknown_keys, code_problems, empty_law), `lean_stale`(이번 `--no-lean` 실행에서 갱신되지 않고 남은 Lean 모듈 수).
 - 파이썬이라면 처리되지 않은 `ValueError` 로 빌드가 멈출 자리(예: 구간 칸의 `1.5원 이하`)에서는 `ValueError: …` 를 찍고 2 로 끝난다.
 
 ### 입력·인자·산출물 경계 (#765)
@@ -48,11 +48,32 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
 - 인자 값 누락(`--out` 으로 끝남), 옵션이 값으로 흡수됨(`--out --no-lean`), 중복 옵션, `--jobs` 의 정수 아님·범위 밖(0=자동, 1..=1024),
   잘못된 `--date`·`--hours-date`(빈 값 또는 실제 달력의 `YYYYMMDD`), 없거나 디렉터리이거나 읽히지 않는 `--files-list` 는 쓰임을 찍고 2 로 끝난다.
   목록 파일의 BOM·빈 줄·`\r` 은 걷어낸다.
-- 산출물은 `.이름.<pid>.tmp` 에 쓰고 끝에서 한 번에 바꿔 단다. 중간에 실패하면 임시 파일을 지우고 이전 산출물은 그대로 둔다(예전 산출물과 섞이지 않음).
-  `--laws` 가 `OUT` 의 산출물과 같은 파일이면(입력을 절삭하므로) 실행 전에 멈춘다.
-- `--no-lean` 으로 다시 돌면 지워지지 않고 남는 이전 Lean 모듈 수를 `lean_stale` 과 표준오류 경고로 알린다.
-- `probe` 는 여분 인자를 거부하고, 줄 단위 실패(모르는 함수·깨진 JSON·빈 줄·인자 누락·타입 오류·분모 0·계산 중 패닉)는
-  그 줄만 `"ValueError"` 로 돌려주고 다음 줄로 넘어간다.
+- 산출물은 `out` 안 고유 임시 디렉터리(`.klaw-tables-stage.<pid>.<n>`, `create_dir` 로 원자 생성해 기존 파일·링크를 지우거나 따라가지 않음)에 모으고, **모든 단계가 성공한 뒤에만** 내용이 달라진 파일을 `out` 으로 옮기고 이번에 0건이 된 단일 Lean 모듈(`Mirrors.lean`·`Delegs.lean` 등)도 함께 정리한다.
+  계산 단계가 실패하면 임시 디렉터리를 지우고 이전 산출물은 그대로 둔다. 교체 단계 자체가 파일별 `rename` 중간에 실패하면 이미 교체된 파일은 되돌아가지 않으므로, 오류에 실패 지점과 이미 교체된 파일 목록을 드러낸다(전체 교체가 원자적이지는 않음). 동일 여부 판정은 통째로 읽지 않고 조각 단위로 비교한다. `--laws` 가 `OUT` 의 산출물, 또는 생성기가 쓰고 지우는
+  `lean/KLawC/Brackets`·`lean/KLawC/Equivs` 안의 파일이면(입력을 절삭하므로) 실행 전에 멈춘다.
+- `--no-lean` 으로 다시 돌면 지워지지 않고 남는 이전 Lean 모듈 수를 `lean_stale` 과 표준오류 경고로 알린다. 낡은 모듈을 지우지 못하면 종료 코드 2다.
+- `probe` 는 여분 인자·여분 칸을 거부하고, 줄 단위 실패(모르는 함수·깨진 JSON·빈 줄·인자 수·타입 오류·분모 0·계산 중 패닉)는
+  그 줄만 `"ValueError"` 로 돌려주고 다음 줄로 넘어간다. 표준 입력이 UTF-8 이 아니거나 표준 출력 쓰기·flush 가 실패하면 2 로 끝난다.
+
+### 구간표·금액 표기·코드 (#822)
+
+- **역전·빈 구간은 구간이 아니다.** `100만원 초과 50만원 이하`, `0원 이하` 는 `parse_range` 가 `None` 을 돌려주고 그 행은 `failed` 의 `range` 가 된다.
+  상한만 있는 칸(`200만원 이하`)은 하한 0원·`이상` 으로 읽어 `lo_kind` 를 `"이상"` 으로 남긴다(빈 문자열이면 `lo_in` 이 참인 이유가 JSON 에 드러나지 않는다).
+- **첫 행 하한과 마지막 행 상한을 본다.** Lean `Table.ok`(`lean/KLawC/Core/Bracket.lean`)는 `first.lo = 0`·`first.loIn`·`last.hi = none` 을 요구한다.
+  Rust `check` 가 같은 것을 보지 않아 그런 표에 참이 아닌 `Table.ok … = true` 정리가 나가던 것을 고쳤다: 새 fault `bracketOpen`(A) + `Table.ok … = false` 정리를 낸다.
+  중간 행이 파싱 실패로 빠진 부분 표는(빠진 행 탓이므로) 경계를 단정하지 않는다. 계단표(`step`)는 생성 정리가 쌍과 `Row.wf` 만 보므로 경계를 요구하지 않는다.
+- **행 하나짜리 표도 버리지 않는다.** 예전에는 `data.len() < 2` 로 표를 통째로 버려 기록조차 없었고, 첫 데이터 행의 구간이 안 읽히면 머리 행으로 접혀 사라졌다.
+  이제 그 행은 `failed` 의 `range` 로 남고, 한 행짜리 표는 경계 결함과 함께 남는다.
+- 닫히지 않은 `┌`·겹친 상자는 경고와 `tax.box_problems` 로 센다. 표 행의 양끝 `│` 는 하나씩만 걷어내 첫·끝 칸이 빈 행에서 열이 밀리지 않는다.
+- **금액 표기의 빈 값·단위 중복·쉼표 위치는 거부한다.** `krw("")`·`",,"`·`십십`(20)·`1천1천`(2,000)·`천백십`(1,110)·`1,0,0만`(100만)·`조억만` 은 모두 `ValueError` 다.
+  수 없이 홀로 쓴 단위 하나(`백분의 20` 의 분모 `백`, `만분의 2` 의 `만`)만 1×그 단위로 읽는다. 쉼표는 세 자리마다, 첫 묶음은 1~3자리여야 한다.
+- 아주 큰 분수는 `inf` 로 바꾸지 않는다. `float(Fraction)` 이 범위를 넘던 자리는 `None` 이 되어 `fmt` 는 분수 문자열을, `fmt_g`·`probe` 는 `"ValueError"` 를 낸다.
+- 법령 dict 에 래퍼 키 `err`·`law` 가 함께 오면 조용히 무시하지 않는다. `err` 는 문자열만 받고(빈 문자열도 `(빈 문자열)` 로 드러냄), `err: 0`·`false` 는 스키마 오류다.
+  빈 이름·빈 문자열 `id` 는 멈추고, 삭제된 호·목(`items[].deleted: true`, `subs[].deleted: true`)의 본문은 표·대응 검사에 들어가지 않는다. 음수·중복 코드·번호와 조문 0건 비문맥 법령은
+  경고와 `input.code_problems`·`input.empty_law` 로 센다. `input.unknown_keys` 는 서로 다른 오타 키 수가 아니라 **발생 건수**이고, `\u0063ontext` 처럼
+  이스케이프된 키도 오타 스캔에 넣는다.
+- `--date` 의 연도 0(`00000229`)은 달력에 없으므로 거부한다. `--files-list` 는 경로 앞뒤 공백을 그대로 두고, 정규 파일이 아닌 입력(FIFO·장치)은 받지 않는다(읽다 멈출 수 있다).
+- `lean_ident` 는 순수 영숫자 id 만 그대로 쓰고, 그 밖의 글자(`_` 포함)가 있으면 정제한 id 뒤에 64비트 해시를 붙인다(`a-b` 와 `a_b_h…` 가 같은 이름이 되지 않는다).
 
 ### 파이썬 쪽에서 부르는 법 (통합용)
 

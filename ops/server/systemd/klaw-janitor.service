@@ -1,5 +1,6 @@
 [Unit]
 Description=klaw: 오래된 빌드 출력 정리 (기본은 보고만)
+OnFailure=klaw-unit-failure@%n.service
 
 [Service]
 # 종료 코드 1: 읽지 못한 루트가 있거나, 지우지 못한 폴더가 있거나, 후보를 모두 보류함(#735).
@@ -9,3 +10,7 @@ Nice=19
 IOSchedulingClass=idle
 ExecStart=%h/.local/bin/klaw-janitor
 MemoryMax=256M
+MemoryHigh=192M
+MemorySwapMax=0
+TimeoutStartSec=15min
+TimeoutStopSec=30s
