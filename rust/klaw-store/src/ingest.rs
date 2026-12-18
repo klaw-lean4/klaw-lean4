@@ -210,7 +210,7 @@ fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
+pub fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     for c in cases {
         serde_json::to_writer(&mut buf, c).map_err(|e| e.to_string())?;
@@ -1793,6 +1793,9 @@ pub fn merge_sub_stores(
                 sd.display()
             ));
         }
+        if snap_date.is_empty() && !sm.snap_date.is_empty() {
+            snap_date = sm.snap_date.clone();
+        }
         read_jsonl_for_each(&sd.join(&sm.laws_manifest_file), |v| {
             let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
             let key = (row.law_id.clone(), row.mst.clone(), row.superseded);
@@ -2248,6 +2251,42 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn attach_cases_generation_bumps_version_and_keeps_artifacts() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_cases_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m1.cases_count, 0);
+        let cases = vec![StoredCaseMeta {
+            law_id: "PREC207120".into(),
+            case_no: "2019도1503".into(),
+            court: "대법원".into(),
+            decided_on: "20190411".into(),
+            ..Default::default()
+        }];
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let m2 = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
+        assert_eq!(m2.version, m1.version + 1);
+        assert_eq!(m2.cases_count, 1);
+        assert_eq!(m2.laws_count, m1.laws_count);
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.cases_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn collect_case_meta_reads_prec_xml_and_skips_others() {
         let root = std::env::temp_dir().join(format!("klaw_case_meta_{}", std::process::id()));
