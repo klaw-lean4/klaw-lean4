@@ -17,8 +17,8 @@ def daysIn (y m : Nat) : Nat :=
   | 5 => 31 | 6 => 30 | 7 => 31 | 8 => 31 | 9 => 30
   | 10 => 31 | 11 => 30 | 12 => 31 | _ => 0
 
-/-- 달력에 있는 날짜. -/
-def Date.valid (y m d : Nat) : Bool := 1 ≤ d && d ≤ daysIn y m
+/-- 달력에 있는 날짜. 연도 0은 없다(서기 1년부터, #771). -/
+def Date.valid (y m d : Nat) : Bool := 1 ≤ y && 1 ≤ d && d ≤ daysIn y m
 
 /-- 달 밖이면 어떤 날도 없다. -/
 theorem valid_false_of_month (y m d : Nat) (h : daysIn y m = 0) : Date.valid y m d = false := by
@@ -33,5 +33,6 @@ example : Date.valid 2023 2 29 = false := by decide
 example : Date.valid 1900 2 29 = false := by decide
 example : Date.valid 2000 2 29 = true := by decide
 example : Date.valid 2008 6 31 = false := by decide
+example : Date.valid 0 2 29 = false := by decide
 
 end KLawC.Calendar

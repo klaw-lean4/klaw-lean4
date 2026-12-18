@@ -220,10 +220,11 @@ Lean에서는 결정 가능한 함수 하나로 씁니다(`lean/KLawC/Core/Arith
 
 ```lean
 def wellTyped (c : Clause) : Bool :=
-  decide (c.level ≤ 1) || c.basis || !(c.mod == .obl || c.mod == .proh || c.mod == .nopower)
+  decide (c.level ≤ 6) &&
+    (decide (c.level ≤ 1) || c.basis || !(c.mod == .obl || c.mod == .proh || c.mod == .nopower))
 ```
 
-"법률 이상이거나, 위임 근거가 있거나, 의무·금지·권한 없음이 아니면 타입이 맞다." 생성된 `Checks/T*.lean`은 후보마다 `wellTyped t = false`를 계산으로 확인합니다.
+"위계가 0~6이고, 법률 이상이거나, 위임 근거가 있거나, 의무·금지·권한 없음이 아니면 타입이 맞다." 생성된 `Checks/T*.lean`은 후보마다 `wellTyped t = false`를 계산으로 확인합니다.
 
 ### 전제
 
