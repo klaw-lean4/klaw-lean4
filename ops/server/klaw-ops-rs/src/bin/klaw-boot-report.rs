@@ -303,13 +303,15 @@ fn main() {
     let mut lines = Vec::new();
     let boot = boot_id();
     lines.push(format!("부팅 ID: {}", &boot[..boot.len().min(8)]));
-    let (pstore_lines, pstore_failed) = pstore_summary(Path::new(PSTORE_DIR));
+    let (pstore_lines, _pstore_failed) = pstore_summary(Path::new(PSTORE_DIR));
     lines.extend(pstore_lines);
     let prev = prev_boot_summary();
     let (prev_lines, problem) = prev_boot_lines(&prev);
     lines.extend(prev_lines);
     let title = title_for(&prev);
-    let warn = problem || pstore_failed;
+    // pstore 판독 실패는 본문에만 남긴다. 호스트마다 /sys/fs/pstore 권한이 달라 색을 바꾸면
+    // 정상 부팅 보고가 환경 탓에 경고로 보일 수 있다 (#912).
+    let warn = problem;
 
     println!("{title}");
     for l in &lines {
