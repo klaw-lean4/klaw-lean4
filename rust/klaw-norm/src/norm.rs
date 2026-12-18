@@ -24,7 +24,7 @@ pub const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안�
 const PROVISO_WHY: &str = "같은 항의 단서(다만)";
 /// 판단 보류(#952): 충돌로 보고하지 않고 abstained.jsonl 에만 남긴다. 해소(증명)가 아니다.
 pub const ABSTAIN_COND_WHY: &str = "판단 보류: 두 규범의 조건이 서로 다르고 어느 쪽도 다른 쪽을 포함하지 않아, 충돌의 증인이 해석하지 않은 두 조건의 동시 성립에 기댄다";
-pub const ABSTAIN_RESERVE_WHY: &str = "판단 보류: 금지·무권한 쪽 예외가 '법령·지침에 따른 경우'뿐이라 상대 규정이 그 예외에 드는지 원자 수준에서 가를 수 없다";
+pub const ABSTAIN_RESERVE_WHY: &str = "판단 보류: 금지·무권한 쪽 예외가 '법령·지침에 따른 경우'나 '다른 법령에 따른 경우' 같은 일반 유보뿐이라 상대 규정이 그 예외에 드는지 원자 수준에서 가를 수 없다";
 pub const EXCEPTION_WHY: &str =
     "예외 관계(exception_of): 같은 법령 인접 항·인접 조의 조건부 반대 양상이 본칙의 예외로 기록돼 우선한다 (Lean Specialis.yieldTo)";
 
@@ -366,6 +366,8 @@ pub struct Norm {
     qual_json: String,
     readings: i128,
     truncated: bool,
+    /// "다음 각 호"가 각 호로 펼쳐져 만들어진 레코드인지 (생산자 `fold_items` 표지)
+    folded: bool,
     anaph: bool,
     pub modal: String,
     conds: Vec<(String, bool)>,
@@ -611,6 +613,7 @@ impl Norm {
                 r
             },
             truncated: bool_field(&v, "truncated"),
+            folded: bool_field(&v, "folded"),
             anaph,
             modal,
             conds,
@@ -687,22 +690,19 @@ fn deleg_level(k: &str) -> Option<i128> {
 /// `g.conds ⊆ s.conds` 이고 `g.excs ⊆ s.excs` 이며 고유 조건·예외 집합이 엄격히 크면
 /// `s.applies v → g.applies v` 이고 Lean `Specialis.subsumes g s = true` 도 성립한다.
 fn is_specialis(g: &Norm, s: &Norm) -> bool {
-    let g_conds_sub = g
-        .conds
-        .iter()
-        .all(|(gc, gng)| s.conds.iter().any(|(sc, sng)| gc == sc && gng == sng));
-    if !g_conds_sub {
+    // "다음 각 호"·"다음 각 목" 원자는 소속 항·호까지 붙여 비교한다. 다른 항의 같은
+    // 문구는 다른 목록이라 포함 관계의 근거가 되지 않는다 (#952).
+    let g_conds: Vec<(String, bool)> = g.conds.iter().map(|c| cond_key(g, c)).collect();
+    let s_conds: Vec<(String, bool)> = s.conds.iter().map(|c| cond_key(s, c)).collect();
+    if !g_conds.iter().all(|gc| s_conds.contains(gc)) {
         return false;
     }
-    let g_excs_sub = g.excs.iter().all(|ge| s.excs.iter().any(|se| ge == se));
-    if !g_excs_sub {
+    let g_excs: Vec<String> = g.excs.iter().map(|e| atom_key(g, e)).collect();
+    let s_excs: Vec<String> = s.excs.iter().map(|e| atom_key(s, e)).collect();
+    if !g_excs.iter().all(|ge| s_excs.contains(ge)) {
         return false;
     }
-    let s_has_extra_cond = s
-        .conds
-        .iter()
-        .any(|(sc, sng)| !g.conds.iter().any(|(gc, gng)| gc == sc && gng == sng));
-    s_has_extra_cond || s.excs.iter().any(|se| !g.excs.iter().any(|ge| ge == se))
+    s_conds.iter().any(|sc| !g_conds.contains(sc)) || s_excs.iter().any(|se| !g_excs.contains(se))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -983,11 +983,11 @@ fn exception_graph(ns: &[Norm]) -> HashSet<(usize, usize)> {
 }
 
 fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
+    let adj = |main: &Norm, prov: &Norm| match (main.sent, prov.sent) {
+        (Some(ms), Some(ps)) => ps == ms || ps == ms + 1,
+        _ => true,
+    };
     if a.law == b.law && a.art == b.art && a.para == b.para && a.item == b.item {
-        let adj = |main: &Norm, prov: &Norm| match (main.sent, prov.sent) {
-            (Some(ms), Some(ps)) => ps == ms || ps == ms + 1,
-            _ => true,
-        };
         if a.role == "main" && b.role == "proviso" && adj(a, b) {
             return Some(Resolved {
                 why: PROVISO_WHY.into(),
@@ -1002,13 +1002,38 @@ fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
         }
     }
     // 단서가 "다음 각 호"로 펼쳐지면 단서 규범은 그 항의 호에 놓인다. 본문(호 0)과 같은 항의
-    // 단서 호는 같은 단서 관계다 (#952). 다른 호 본문과 단서는 여전히 묶지 않는다 (#558).
+    // 단서 호는 같은 단서 관계다 (#952). 다만 호에 놓인 단서가 모두 펼쳐진 단서는 아니다:
+    // 호 자체의 내부 단서나 비인접 문장의 단서까지 항 본문에 양보하면 #558 회귀다.
+    // 펼쳐진 레코드 표지(`folded`)가 있고 본문 문장과 인접할 때만 해소한다. 문장 번호를
+    // 모르면 인접을 확인할 수 없으므로 이 분기에서는 해소하지 않는다.
     if a.law == b.law && a.art == b.art && a.para == b.para && a.item != b.item {
-        if a.role == "main" && a.item == 0 && b.role == "proviso" && b.item > 0 {
-            return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: false } });
+        let adj_known = |main: &Norm, prov: &Norm| match (main.sent, prov.sent) {
+            (Some(ms), Some(ps)) => ps == ms || ps == ms + 1,
+            _ => false,
+        };
+        if a.role == "main"
+            && a.item == 0
+            && b.role == "proviso"
+            && b.item > 0
+            && b.folded
+            && adj_known(a, b)
+        {
+            return Some(Resolved {
+                why: PROVISO_WHY.into(),
+                kind: ResolvedKind::Proviso { spec_is_a: false },
+            });
         }
-        if b.role == "main" && b.item == 0 && a.role == "proviso" && a.item > 0 {
-            return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: true } });
+        if b.role == "main"
+            && b.item == 0
+            && a.role == "proviso"
+            && a.item > 0
+            && a.folded
+            && adj_known(b, a)
+        {
+            return Some(Resolved {
+                why: PROVISO_WHY.into(),
+                kind: ResolvedKind::Proviso { spec_is_a: true },
+            });
         }
     }
     // 특칙('불구하고'·'제외하고'): 특칙 문구 자체가 가리키는 상대 조문 대조 (#533, #584)
@@ -1217,14 +1242,22 @@ fn covers_detail(a: &Norm, b: &Norm, amb: &mut u64) -> (bool, Option<Witness>) {
     (covered, if covered { None } else { witness })
 }
 
-/// 조건 원자를 판단 보류 비교용으로 정규화한다. "다음 각 호" 조건은 그 항의 각 호 목록을
-/// 가리키므로 소속 법령·조·항을 붙여, 다른 항의 "다음 각 호"와 같은 원자로 보지 않는다 (#952).
-fn cond_key(n: &Norm, c: &(String, bool)) -> (String, bool) {
-    if strip_all_ws(&c.0).contains("다음각호") {
-        (format!("{}@{}:{}:{}", c.0, n.law, n.art, n.para), c.1)
+/// 원자를 비교용으로 정규화한다. "다음 각 호"는 그 항의 각 호 목록을, "다음 각 목"은
+/// 그 호의 각 목 목록을 가리키므로 소속 법령·조·항(목은 호까지)을 붙여, 다른 항·호의
+/// 같은 문구와 같은 원자로 보지 않는다 (#952).
+fn atom_key(n: &Norm, atom: &str) -> String {
+    let t = strip_all_ws(atom);
+    if t.contains("다음각목") {
+        format!("{atom}@{}:{}:{}:{}", n.law, n.art, n.para, n.item)
+    } else if t.contains("다음각호") {
+        format!("{atom}@{}:{}:{}", n.law, n.art, n.para)
     } else {
-        (c.0.clone(), c.1)
+        atom.to_string()
     }
+}
+
+fn cond_key(n: &Norm, c: &(String, bool)) -> (String, bool) {
+    (atom_key(n, &c.0), c.1)
 }
 
 /// 두 규범의 조건 집합이 모두 비어 있지 않고 어느 쪽도 다른 쪽을 포함하지 않으면 참.
@@ -1254,33 +1287,51 @@ fn general_reservation(exc: &str) -> bool {
     rest.len() < core.len() && rest.chars().all(|c| "및또는등에의따른하는한경우".contains(c))
 }
 
-/// 부정(금지·무권한) 쪽의 예외가 모두 일반 유보이고, 상대가 같은 법령의 규정이면 참 (#952).
+/// 일반 유보 예외 하나가 상대 규범을 가리킬 수 있는지 본다. "다른 법령·관계 법령"은
+/// 다른 법령의 규정을, "다른 법률"은 다른 법률(위계 1 이하)의 규정을 가리키고, 그 밖의
+/// "법령·지침에 따른 경우"는 같은 법령의 규정을 가리킨다.
+fn reservation_covers(pos: &Norm, neg: &Norm, exc: &str) -> bool {
+    let t = strip_all_ws(exc);
+    let other_statute = t.contains("다른법률");
+    let other_law = t.contains("다른법령") || t.contains("관계법령");
+    let rest = t
+        .replace("다른법률", "")
+        .replace("다른법령", "")
+        .replace("관계법령", "");
+    let same_law_word = ["법령", "법률", "지침", "규정", "이법", "이영", "이규칙"]
+        .iter()
+        .any(|w| rest.contains(w));
+    (same_law_word && pos.law == neg.law)
+        || (other_law && pos.law != neg.law)
+        || (other_statute && pos.law != neg.law && pos.level <= 1)
+}
+
+/// 부정(금지·무권한) 쪽의 예외가 모두 일반 유보이고, 그중 하나라도 상대 규범을
+/// 가리킬 수 있으면 참 (#952).
 /// 양상을 함께 검사한다: 허용·의무 쪽에만 일반 유보 예외가 있는 쌍은 보류하지 않는다.
 fn reserved_by_law(pos: &Norm, neg: &Norm) -> bool {
     is_pos(&pos.modal)
         && !is_pos(&neg.modal)
         && !neg.excs.is_empty()
         && neg.excs.iter().all(|e| general_reservation(e))
-        && pos.law == neg.law
+        && neg.excs.iter().any(|e| reservation_covers(pos, neg, e))
 }
 
 fn compatible_sig(a: &Norm, b: &Norm) -> bool {
-    let pos: HashSet<&str> = a
-        .conds
-        .iter()
-        .chain(b.conds.iter())
-        .filter(|c| !c.1)
-        .map(|c| c.0.as_str())
-        .collect();
-    let mut neg: HashSet<&str> = a
-        .conds
-        .iter()
-        .chain(b.conds.iter())
-        .filter(|c| c.1)
-        .map(|c| c.0.as_str())
-        .collect();
-    neg.extend(a.excs.iter().map(|x| x.as_str()));
-    neg.extend(b.excs.iter().map(|x| x.as_str()));
+    // "다음 각 호"·"다음 각 목" 원자는 소속 항·호까지 붙여 비교한다. 다른 항의 목록을
+    // 가리키는 같은 문구가 조건과 예외에 각각 있어도 배타로 보지 않는다 (#952).
+    let mut pos: HashSet<String> = HashSet::new();
+    let mut neg: HashSet<String> = HashSet::new();
+    for n in [a, b] {
+        for c in &n.conds {
+            if c.1 {
+                neg.insert(atom_key(n, &c.0));
+            } else {
+                pos.insert(atom_key(n, &c.0));
+            }
+        }
+        neg.extend(n.excs.iter().map(|x| atom_key(n, x)));
+    }
     pos.is_disjoint(&neg)
 }
 
@@ -1681,6 +1732,7 @@ mod tests {
             qual_json: "[]".into(),
             readings: 1,
             truncated: false,
+            folded: false,
             anaph: false,
             modal: modal.into(),
             conds: conds.iter().map(|(c, n)| ((*c).into(), *n)).collect(),
@@ -2055,10 +2107,22 @@ mod tests {
         let mut b = mk_norm("NOPOWER", &[("특수경비원배치", false)], &[]);
         b.role = "proviso".into();
         b.item = 1000;
-        b.sent = None;
+        b.sent = Some(1);
+        b.folded = true;
         assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: false }));
         assert_eq!(resolved_detail(&b, &a).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: true }));
+        // 펼쳐진 단서가 아닌 호 내부 단서는 항 본문을 해소하지 않는다 (#558)
+        b.folded = false;
+        assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), None);
+        // 펼쳐졌어도 본문과 비인접한 문장이면 해소하지 않는다
+        b.folded = true;
+        b.sent = Some(3);
+        assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), None);
+        // 문장 번호를 모르면 인접을 확인할 수 없어 해소하지 않는다
+        b.sent = None;
+        assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), None);
         // 다른 항의 단서 호는 묶지 않는다
+        b.sent = Some(1);
         b.para = "2".into();
         b.para_num = 2;
         assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), None);
@@ -2098,6 +2162,27 @@ mod tests {
         let mut d = mk_norm("NOPOWER", &[("제1항각호의어느하나에해당", false)], &[]);
         d.para = "2".into();
         assert!(!independent_conds(&c, &d));
+        // "다음 각 목"은 호 단위 목록이다: 같은 항이라도 다른 호면 다른 원자다
+        let mut e = mk_norm("PERM", &[("다음각목의어느하나에해당", false)], &[]);
+        e.item = 1000;
+        let mut f = mk_norm("NOPOWER", &[("다음각목의어느하나에해당", false)], &[]);
+        f.item = 1000;
+        assert!(!independent_conds(&e, &f));
+        f.item = 2000;
+        assert!(independent_conds(&e, &f));
+        // 국소화는 특별규정 포함 검사와 배타 조건 검사에도 적용된다
+        let g = mk_norm("PERM", &[("다음각호의어느하나에해당", false)], &[]);
+        let mut s = mk_norm("NOPOWER", &[("다음각호의어느하나에해당", false), ("야간", false)], &[]);
+        assert!(is_specialis(&g, &s));
+        s.para = "2".into();
+        s.para_num = 2;
+        assert!(!is_specialis(&g, &s));
+        let p = mk_norm("PERM", &[("다음각호의어느하나에해당", false)], &[]);
+        let mut q = mk_norm("PROH", &[], &["다음각호의어느하나에해당"]);
+        assert!(!compatible_sig(&p, &q));
+        q.para = "2".into();
+        q.para_num = 2;
+        assert!(compatible_sig(&p, &q));
     }
 
     #[test]
@@ -2121,6 +2206,18 @@ mod tests {
         let neg_plain = mk_norm("PROH", &[], &[]);
         assert!(!reserved_by_law(&pos_exc, &neg_plain));
         assert!(!reserved_by_law(&neg_plain, &pos_exc));
+        // "다른 법령" 유보는 다른 법령 상대만 보류하고 같은 법령 상대는 보류하지 않는다
+        let neg_other = mk_norm("NOPOWER", &[], &["다른법령에 따른 경우"]);
+        assert!(reserved_by_law(&other, &neg_other));
+        assert!(!reserved_by_law(&pos, &neg_other));
+        // "다른 법률" 유보는 다른 법률(위계 1 이하) 상대만 보류한다
+        let neg_statute = mk_norm("NOPOWER", &[], &["다른법률에 따른 경우"]);
+        let mut other_statute = mk_norm("PERM", &[], &[]);
+        other_statute.law = "ORD2".into();
+        other_statute.level = 1;
+        assert!(reserved_by_law(&other_statute, &neg_statute));
+        assert!(!reserved_by_law(&other, &neg_statute));
+        assert!(!reserved_by_law(&pos, &neg_statute));
     }
 
     #[test]
