@@ -12,25 +12,25 @@
       "url": "https://github.com/klaw-lean4/klaw-ingest.git",
       "tag": "v0.1.0",
       "rev": "d97f26cc2f6849d2defad3a63bb6b5824ff64af8",
-      "bins": ["klaw-xml", "klaw-fetch", "klaw-fetch-all"]
+      "bins": ["klaw-xml", "klaw-fetch", "klaw-fetch-nts", "klaw-audit"]
     },
     "klaw-parser": {
       "url": "https://github.com/klaw-lean4/klaw-parser.git",
       "tag": "v0.1.0",
       "rev": "a2818041627e51182cbdbbfa7b401688bc403d9e",
-      "bins": ["klaw-sem", "klaw-knp", "klaw-rec"]
+      "bins": ["klaw-kb", "klaw-knp", "ksem-front"]
     },
     "klaw-verify": {
       "url": "https://github.com/klaw-lean4/klaw-verify.git",
       "tag": "v0.1.0",
       "rev": "fd8237ff112c64dfeaaec3d1cd7c4236bf8dc825",
-      "bins": ["klaw-check", "klaw-resolve", "klaw-audit"]
+      "bins": ["klaw-check", "klaw-resolve", "klaw-sem", "klaw-rec", "klaw-norm", "klaw-num", "klaw-tables", "klaw-g1-gate"]
     },
     "klaw-store": {
       "url": "https://github.com/klaw-lean4/klaw-store.git",
       "tag": "v0.1.0",
       "rev": "afa52a225de036b3fe19c438079544fdacc5236c",
-      "bins": ["klaw-db"]
+      "bins": ["klaw-db", "klaw-db-load", "kq", "klaw-serve"]
     },
     "klaw-web": {
       "url": "https://github.com/klaw-lean4/klaw-web.git",
