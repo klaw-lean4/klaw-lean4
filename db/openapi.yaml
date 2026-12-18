@@ -128,6 +128,28 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/VerifyFinding"
+  /v1/findings/{finding_id}:
+    get:
+      operationId: getVerifyFinding
+      summary: 검증 발견 상세(충돌 쌍 조항·조문 원문·등급 표기)
+      parameters:
+        - name: finding_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: 검증 발견 상세
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FindingDetail"
+        "400":
+          description: 발견 id 형식 오류
+        "404":
+          description: 발견 없음
 components:
   parameters:
     LawIdParam:
@@ -248,3 +270,34 @@ components:
           type: string
         summary:
           type: string
+        art_a:
+          type: string
+          description: 충돌 한쪽 조항 표기 (예 `제5조 제1항`)
+        art_b:
+          type: string
+          description: 충돌 상대 조항 표기
+    FindingPlace:
+      type: object
+      required: [law, resolved_law_id, art, quote]
+      properties:
+        law:
+          type: string
+        resolved_law_id:
+          type: string
+        art:
+          type: string
+        quote:
+          type: string
+          description: 해당 조 규범 원문. 찾지 못하면 빈 문자열
+    FindingDetail:
+      allOf:
+        - $ref: "#/components/schemas/VerifyFinding"
+        - type: object
+          required: [grade_label, places]
+          properties:
+            grade_label:
+              type: string
+            places:
+              type: array
+              items:
+                $ref: "#/components/schemas/FindingPlace"

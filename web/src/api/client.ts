@@ -9,6 +9,7 @@ import {
 } from "../data/snapshot";
 import type {
   ArticleItem,
+  FindingDetail,
   ImpactClosureResponse,
   LawVersion,
   MetricsSummary,
@@ -94,6 +95,17 @@ export async function listFindings(lawId?: string, grade?: string): Promise<Veri
     const gradeOk = !grade || grade === "ALL" || f.grade === grade;
     return lawOk && gradeOk;
   });
+}
+
+/** 발견 상세 조회. 실패 시 예외를 던져 모달이 오류 상태를 표시하게 한다 (#918). */
+export async function getFindingDetail(id: string | number): Promise<FindingDetail> {
+  const res = await fetch(`/v1/findings/${encodeURIComponent(String(id))}`, {
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!res.ok) {
+    throw new Error(`상세 조회 실패 (HTTP ${res.status})`);
+  }
+  return (await res.json()) as FindingDetail;
 }
 
 export async function getPipelineStatus(): Promise<PipelineStatus> {

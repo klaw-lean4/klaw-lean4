@@ -41,8 +41,22 @@ export interface VerifyFinding {
   grade: "A" | "B" | "C" | "M";
   lean_theorem: string;
   summary: string;
+  art_a?: string;
+  art_b?: string;
   places?: Array<{ law: string; law_id: string; art: string; quote: string }>;
   verdict?: string;
+}
+
+export interface FindingPlace {
+  law: string;
+  resolved_law_id: string;
+  art: string;
+  quote: string;
+}
+
+export interface FindingDetail extends Omit<VerifyFinding, "places"> {
+  grade_label: string;
+  places: FindingPlace[];
 }
 
 export interface ImpactClosureResponse {

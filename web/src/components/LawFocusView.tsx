@@ -25,6 +25,7 @@ import type {
   VerifyFinding,
 } from "../types";
 import { HelpHint } from "./HelpHint";
+import { FindingDetailModal } from "./FindingDetailModal";
 
 const GRADE_STYLE: Record<string, string> = {
   A: "bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/30",
@@ -50,6 +51,7 @@ export function LawFocusView() {
   const [findings, setFindings] = useState<VerifyFinding[]>([]);
   const [reviews, setReviews] = useState<ReviewDecision[]>([]);
   const [selectedFindingId, setSelectedFindingId] = useState<string>("");
+  const [detailFinding, setDetailFinding] = useState<VerifyFinding | null>(null);
   const [verdict, setVerdict] = useState<ReviewDecision["verdict"]>("confirmed");
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -529,7 +531,10 @@ export function LawFocusView() {
                     return (
                       <div
                         key={fid}
-                        onClick={() => setSelectedFindingId(fid)}
+                        onClick={() => {
+                          setSelectedFindingId(fid);
+                          setDetailFinding(f);
+                        }}
                         className={`rounded-xl border p-3.5 space-y-1.5 cursor-pointer transition-colors ${
                           isTarget
                             ? "border-primary/60 bg-primary/8"
@@ -685,6 +690,12 @@ export function LawFocusView() {
           </>
         )}
       </div>
+      {detailFinding && (
+        <FindingDetailModal
+          finding={detailFinding}
+          onClose={() => setDetailFinding(null)}
+        />
+      )}
     </div>
   );
 }
