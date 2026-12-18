@@ -27,12 +27,13 @@ fn is_word_char(c: char) -> bool {
         || ('\u{F900}'..='\u{FAFF}').contains(&c)
 }
 
-/// 동의어 뒤에 붙어도 되는 조사·어미의 닫힌 목록.
+/// 동의어 뒤에 붙어도 되는 조사의 닫힌 목록.
 ///
-/// 꼬리 전체가 이 목록의 한 항목과 같고 그 뒤가 토큰 경계(공백·문장부호·끝)일 때만 치환한다.
+/// 꼬리 전체가 이 목록(한글로 끝나는 `find`는 아래 활용 어미 목록 포함)의 한 항목과 같고
+/// 그 뒤가 토큰 경계(공백·문장부호·끝)일 때만 치환한다.
 /// `전대임대인`·`임대인`·`임대료`·`지급한도` 처럼 더 큰 단어의 일부로 보이는 꼬리는
 /// 목록에 없어 앞뒤 경계에 막힌다.
-const KB_SUFFIXES: &[&str] = &[
+const KB_PARTICLE_SUFFIXES: &[&str] = &[
     // 조사
     "은", "는", "이", "가", "을", "를", "의", "에", "에게", "에게서", "에게는", "에게도",
     "에서", "에서도", "에서는", "에서만", "에도", "에는", "에만", "으로", "로", "으로서",
@@ -48,9 +49,15 @@ const KB_SUFFIXES: &[&str] = &[
     "만으로", "만으로는", "만으로도", "과도", "와도", "과는", "와는", "으로부터의", "로부터의",
     "에의", "조차도", "마저도", "께서", "께서는", "께서도", "께만", "께", "한테", "한테서",
     "한테는", "한테도", "한테만", "뿐", "뿐이다", "뿐입니다", "뿐이고", "뿐이며", "뿐만",
-    "더라도", "이더라도", "하였다", "했다", "했습니다", "하였음", "하였음을", "했음", "함을",
+    "더라도", "이더라도",
+];
+
+/// 동의어 뒤에 붙어도 되는 활용 어미의 닫힌 목록. 비한글로 끝나는 `find` 뒤에는
+/// 붙이지 않는다(`1할`·`AI한` 치환 방지, #893).
+const KB_ENDING_SUFFIXES: &[&str] = &[
+    "하였다", "했다", "했습니다", "하였음", "하였음을", "했음", "했음을", "함을",
     "하기에는", "하기에도", "하기로만", "하기까지는", "해야만", "하여야만", "하고도", "하고는",
-    "하면서도", "하면서는", "됐다", "됐습니다", "되었음", "되었음을", "됐음", "됨을",
+    "하면서도", "하면서는", "됐다", "됐습니다", "되었음", "되었음을", "됐음", "됐음을", "됨을",
     "되기에는", "되기에도", "되어야만", "돼야만", "되고도", "되고는", "되면서", "되면서도",
     "받았음", "받았음을", "받기에는", "받기에도", "받아야만", "받고도", "받고는", "받고서",
     "받으면서", "받으면서도",
@@ -95,14 +102,31 @@ const KB_SUFFIXES: &[&str] = &[
 /// 합성 꼬리(`하고도`, `에게만`, `하였다`)는 목록에 직접 닫아 두고, 꼬리 전체가 한 항목과
 /// 같고 그 뒤가 토큰 경계일 때만 치환한다. 경계 문자는 한글만이 아니라 라틴 문자·숫자·밑줄도
 /// 보호한다 (#885).
-static SUFFIX_LOOKAHEAD: LazyLock<String> = LazyLock::new(|| {
-    let mut alts: Vec<&str> = KB_SUFFIXES.to_vec();
+fn suffix_lookahead(alts: &[&str]) -> String {
+    let mut alts: Vec<&str> = alts.to_vec();
     alts.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
-    let alt = alts.iter().map(|s| fancy_regex::escape(s)).collect::<Vec<_>>().join("|");
+    let alt = alts
+        .iter()
+        .map(|s| fancy_regex::escape(s))
+        .collect::<Vec<_>>()
+        .join("|");
     format!(
         r"(?=$|[^가-힣A-Za-z0-9_\u{{4E00}}-\u{{9FFF}}\u{{3400}}-\u{{4DBF}}\u{{F900}}-\u{{FAFF}}]|(?:{alt})(?![가-힣A-Za-z0-9_\u{{4E00}}-\u{{9FFF}}\u{{3400}}-\u{{4DBF}}\u{{F900}}-\u{{FAFF}}]))"
     )
+}
+
+static SUFFIX_LOOKAHEAD: LazyLock<String> = LazyLock::new(|| {
+    let all: Vec<&str> = KB_PARTICLE_SUFFIXES
+        .iter()
+        .chain(KB_ENDING_SUFFIXES.iter())
+        .copied()
+        .collect();
+    suffix_lookahead(&all)
 });
+
+/// 비한글로 끝나는 `find` 뒤에는 조사만 허용한다 (#893).
+static PARTICLE_LOOKAHEAD: LazyLock<String> =
+    LazyLock::new(|| suffix_lookahead(KB_PARTICLE_SUFFIXES));
 
 /// 지식베이스 용어 명사 보강 및 동의어 치환 표.
 #[derive(Default)]
@@ -185,10 +209,10 @@ impl TermTable {
                     } else {
                         ""
                     };
-                    let suffix = if f.chars().last().is_some_and(is_word_char) {
-                        SUFFIX_LOOKAHEAD.as_str()
-                    } else {
-                        ""
+                    let suffix = match f.chars().last() {
+                        Some(c) if is_han(c) => SUFFIX_LOOKAHEAD.as_str(),
+                        Some(c) if is_word_char(c) => PARTICLE_LOOKAHEAD.as_str(),
+                        _ => "",
                     };
                     format!("{prefix}{}{suffix}", fancy_regex::escape(f))
                 })
@@ -623,7 +647,9 @@ mod tests {
             ("지급했다", "지불했다"),
             ("지급했습니다", "지불했습니다"),
             ("지급하였음", "지불하였음"),
+            ("지급했음을", "지불했음을"),
             ("지급되었음", "지불되었음"),
+            ("지급됐음을", "지불됐음을"),
             ("지급되고도", "지불되고도"),
             ("지급받고도", "지불받고도"),
             ("지급되면서도", "지불되면서도"),
@@ -652,6 +678,20 @@ mod tests {
         assert_eq!(t.apply("1차").0, "일차");
         assert_eq!(t.apply("AI 기술").0, "인공지능 기술");
         assert_eq!(t.apply("임대 계약").0, "임차 계약");
+
+        // 비한글로 끝나는 find 뒤에는 조사만 허용하고 활용 어미는 막는다 (#893).
+        let t = TermTable::from_entries(
+            vec![],
+            vec![("1".into(), "일".into()), ("AI".into(), "인공지능".into())],
+        );
+        for input in ["1할", "1한", "AI한", "AI할"] {
+            let (out, used) = t.apply(input);
+            assert_eq!(out, input, "활용 어미 뒤 치환되면 안 됨: {input}");
+            assert!(used.is_empty(), "활용 어미 뒤 치환되면 안 됨: {input}");
+        }
+        assert_eq!(t.apply("1을").0, "일을");
+        assert_eq!(t.apply("AI를").0, "인공지능를");
+        assert_eq!(t.apply("AI이면").0, "인공지능이면");
     }
 
     #[test]

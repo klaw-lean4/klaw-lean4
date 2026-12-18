@@ -53,6 +53,14 @@ fn noun_candidates_reject_conjugations_josa_conditions_and_adverbs() {
         "신고하는",
         "신고하여",
         "신고하면",
+        // 어절 전체가 조사·어미이거나 어간 있는 조건 꼴 (#893).
+        "처럼",
+        "마다",
+        "입니다",
+        "이므로",
+        "경우이면",
+        "설계도의",
+        "학교에",
     ] {
         assert!(validate_noun(w, false).is_some(), "거부되어야 함: {w}");
     }
@@ -101,6 +109,15 @@ fn noun_candidates_reject_conjugations_josa_conditions_and_adverbs() {
         "누에",
         "하자",
         "절차하자",
+        // 두 글자 조사와 겹치는 명사 머리와 닫힌 목록 밖 정상 명사 (#893).
+        "치과의",
+        "내과의",
+        "회로도",
+        "농어가",
+        "제주특별자치도",
+        "강원특별자치도",
+        "산누에",
+        "이면",
     ] {
         assert_eq!(validate_noun(w, false), None, "허용되어야 함: {w}");
     }
@@ -139,6 +156,13 @@ fn substitution_rejects_pos_mismatch_josa_negation_and_article_units() {
         ("안된다", "분할"),
         ("신고", "하여야함"),
         ("신고", "의무이다"),
+        // 어절 단위 부정 표지와 복합형 (#893).
+        ("금지하는 규정", "분할"),
+        ("사용불가", "분할"),
+        ("금지한", "분할"),
+        // 다어절 마지막 어절이 조사인 경우 (#893).
+        ("변경 에서", "변경"),
+        ("신고 처럼", "통지"),
     ] {
         assert!(
             validate_sub(f, t, REL_SYNONYM, false, 1).is_some(),
@@ -240,11 +264,24 @@ fn relation_legal_terms_count_as_standard_terms_and_self_mapping_is_ambiguous() 
         "동음이의어가 아닌 것은 아님",
         "동음이의어가 없지 않음",
         "동음이의어 있음(특이사항 없음)",
+        "동음이의어가 있음(특이사항 없음)",
+        "동음이의어에 해당함, 예외 없음",
     ] {
         let mut r = rel("쪼개거나", "분할");
         r.note = note.into();
         let (t3, vs3) = run_gate(&[], &[r], &[fail("주식의 쪼개거나 또는 병합")], 1);
         assert!(t3.substitutions.is_empty(), "동음이의어 비고 우회됨: {note}");
         assert_eq!(vs3[0].why.as_deref(), Some("동음이의어 제외"), "비고: {note}");
+    }
+
+    // 단일 부정 비고(`로 볼 수 없음`·`해당 없음`)는 동음이의어로 막지 않는다 (#893).
+    for note in ["동음이의어로 볼 수 없음", "동음이의어 해당 없음"] {
+        let mut r = rel("쪼개거나", "분할");
+        r.note = note.into();
+        let (t4, vs4) = run_gate(&[], &[r], &[fail("주식의 쪼개거나 또는 병합")], 1);
+        assert!(
+            !t4.substitutions.is_empty(),
+            "단일 부정 비고가 동음이의어로 오판됨: {note} {vs4:?}"
+        );
     }
 }

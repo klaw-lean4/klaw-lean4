@@ -39,8 +39,10 @@ impl Table {
                     item.get("to").and_then(|x| x.as_str()),
                 ) {
                     // 빈 find 는 전 위치 빈 매치를 만들고, find == to 는 쓴 규칙으로 기록되며
-                    // 공백 정규화까지 유발한다 (#885).
-                    if f.trim().is_empty() || t.trim().is_empty() || f == t {
+                    // 공백 정규화까지 유발한다. 앞뒤 공백 포함 find·to 도 항등 치환·경계
+                    // 검사 누락으로 같은 오작동을 하므로 `kterm`과 같은 조건으로 거른다
+                    // (#885, #893).
+                    if f.is_empty() || t.is_empty() || f != f.trim() || t != t.trim() || f == t {
                         continue;
                     }
                     to.insert(f.to_string(), t.to_string());
@@ -186,7 +188,11 @@ mod tests {
             {\"find\":\"어리외에\",\"to\":\"어리 외에\"},\
             {\"find\":\"어린이외에\",\"to\":\"어린이 외에\"},\
             {\"find\":\"\",\"to\":\"빈\"},\
-            {\"find\":\"같다\",\"to\":\"같다\"}\
+            {\"find\":\"같다\",\"to\":\"같다\"},\
+            {\"find\":\" 신고\",\"to\":\"신고\"},\
+            {\"find\":\"신고 \",\"to\":\"신고\"},\
+            {\"find\":\"신고\",\"to\":\" 통지\"},\
+            {\"find\":\" 신고\",\"to\":\"통지\"}\
         ]}";
         let t = Table::from_json(raw);
         assert!(t.nouns.is_empty(), "공백·다어절 명사가 필터링되어야 함");
@@ -199,5 +205,13 @@ mod tests {
         // 빈 find 와 find == to 는 로드에서 빠져 매치·사용 기록·공백 정규화를 일으키지 않는다.
         assert_eq!(t.apply("같다"), ("같다".to_string(), vec![]));
         assert_eq!(t.apply("화 학"), ("화 학".to_string(), vec![]));
+        // 앞뒤 공백 포함 규칙도 매치·사용 기록·공백 정규화를 일으키지 않는다 (#893).
+        for input in [" 신고 ", "신고 ", " 신고한다"] {
+            assert_eq!(
+                t.apply(input),
+                (input.to_string(), vec![]),
+                "앞뒤 공백 규칙이 살아 있음: {input}"
+            );
+        }
     }
 }

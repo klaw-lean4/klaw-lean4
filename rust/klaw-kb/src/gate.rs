@@ -33,54 +33,70 @@ pub(crate) fn note_marks_homonym(note: &str) -> bool {
     if !n.contains("동음이의") {
         return false;
     }
-    // 명시 긍정(`동음이의어 있음`·`동음이의어 해당`)이나 이중 부정(`없음이 아님`·`없지 않음`·`아님은 아님`),
-    // 미확인 표현(`알 수 없음`·`판단할 수 없음`·`아니라고 할 수 없음`)은 아님으로 접지 않는다.
-    if n.contains("동음이의어있")
-        || n.contains("동음이의어임")
-        || n.contains("동음이의어이다")
-        || n.contains("동음이의어존재")
-        || n.contains("동음이의어해당")
-        || n.contains("없음이아님")
-        || n.contains("없음이아니")
-        || n.contains("없음을아니")
-        || n.contains("없음은아님")
-        || n.contains("없음은아니")
-        || n.contains("아님이아님")
-        || n.contains("아님이아니")
-        || n.contains("아님은아님")
-        || n.contains("아님은아니")
-        || n.contains("아닌것은아님")
-        || n.contains("아닌것은아니")
-        || n.contains("아닌게아님")
-        || n.contains("아닌게아니")
-        || n.contains("없지않")
-        || n.contains("아니지않")
-        || n.contains("해당하지않는것은아")
-        || n.contains("해당되지않는것은아")
-        || n.contains("확인할수없")
-        || n.contains("확인하지못")
-        || n.contains("알수없")
-        || n.contains("판단할수없")
-        || n.contains("단정할수없")
-        || n.contains("할수없")
-        || n.contains("볼수없")
-        || n.contains("보기어렵")
-        || n.contains("단정어렵")
-        || n.contains("미확인")
-    {
+    // 출현 위치마다 바로 뒤 술어만 본다. 뒷절·괄호 안의 무관한 부정
+    // (`있음(특이사항 없음)`)이 전체를 뒤집지 않고, 상충하는 비고는 보수적으로
+    // 동음이의어로 본다 (#893).
+    let mut start = 0usize;
+    while let Some(pos) = n[start..].find("동음이의") {
+        let i = start + pos;
+        let j = i + "동음이의".len();
+        // `비동음이의어`는 부정 출현으로 건너뛴다.
+        if !n[..i].ends_with('비') {
+            let tail = n[j..].strip_prefix('어').unwrap_or(&n[j..]);
+            if homonym_tail_marks(tail) {
+                return true;
+            }
+        }
+        start = j;
+    }
+    false
+}
+
+/// `동음이의어` 바로 뒤 술어만으로 판정한다 (#893).
+fn homonym_tail_marks(tail: &str) -> bool {
+    let mut t = tail;
+    for josa in ["에는", "에도", "와는", "과는", "가", "은", "는", "도", "에", "와", "과"] {
+        if let Some(r) = t.strip_prefix(josa) {
+            t = r;
+            break;
+        }
+    }
+    // 이중 부정·미확인: 부정 명제를 확인할 수 없거나 뒤집은 경우.
+    const DOUBLE_OR_UNKNOWN: &[&str] = &[
+        "없음이아", "없음은아", "없음을아니", "아님은아", "아님이아", "아닌것은아", "아닌게아",
+        "없는것은아", "없는게아", "없지않", "아니지않", "해당하지않는것은아",
+        "해당되지않는것은아", "무관하지않", "무관하다고할수없", "아니라고할수없",
+        "없다고볼수없", "없다고할수없", "있지않다고할수없", "해당없다고할수없",
+        "아님을확인할수없", "아님여부를확인할수없", "아님을알수없", "인지알수없",
+        "인지확인할수없", "인지판단할수없", "인지미확인", "여부판단할수없", "여부확인할수없",
+        "여부알수없", "여부미확인", "라고단정할수없", "이라고단정할수없", "임을확인할수없",
+        "미확인", "로볼수없다고", "라고볼수없다고", "로볼수없는것은아", "라고볼수없는것은아",
+        "로보기어려운것은아", "로보기어렵다고할수없",
+    ];
+    if DOUBLE_OR_UNKNOWN.iter().any(|p| t.starts_with(p)) {
         return true;
     }
-    !(n.contains("아님")
-        || n.contains("아니")
-        || n.contains("없음")
-        || n.contains("없다")
-        || n.contains("않음")
-        || n.contains("않는다")
-        || n.contains("해당하지않")
-        || n.contains("해당되지않")
-        || n.contains("해당없")
-        || n.contains("무관")
-        || n.contains("비동음"))
+    // 긍정 명제에 붙은 `볼 수 없음`·`보기 어려움`은 부정 판정이다. `라고 할 수 없음`은
+    // 미확정으로 보고 아래 기본값(보수적 참)을 유지한다.
+    const NOT_AS: &[&str] = &[
+        "로볼수없", "으로볼수없", "로는볼수없", "으로는볼수없", "라고볼수없", "이라고볼수없",
+        "로보기어렵", "로보기어려", "으로보기어렵", "으로보기어려", "라고보기어렵",
+        "라고보기어려", "이라고보기어렵", "이라고보기어려",
+    ];
+    if NOT_AS.iter().any(|p| t.starts_with(p)) {
+        return false;
+    }
+    // 단일 부정 술어. `해당없음`이 긍정 `해당`보다 먼저 걸리도록 앵커로 본다.
+    const NEGATIVE: &[&str] = &[
+        "아님", "아니", "없음", "없다", "없는", "없어", "없을", "있지않", "해당없",
+        "해당사항없", "해당사항이없", "해당하지않", "해당되지않", "해당안", "무관",
+        "임이아님", "임은아님", "이다는아님", "관련없", "관련이없",
+    ];
+    if NEGATIVE.iter().any(|p| t.starts_with(p)) {
+        return false;
+    }
+    // 명시 긍정(`있음`·`임`·`해당`·`이나`)과 판정 없는 언급은 보수적으로 동음이의어로 본다.
+    true
 }
 
 /// 후보 명사를 실패 문장 어절과 맞추기 위한 토큰 키.
@@ -160,22 +176,6 @@ fn is_hangul_or_space(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| is_han(c) || c == ' ')
 }
 
-/// 한글이 아닌 문자를 경계로 하는 낱말 검사. `못자리`의 `못`, `금지행위`의 `금지` 처럼
-/// 더 큰 단어의 일부인 글자는 표지로 보지 않는다 (#756).
-fn contains_token(s: &str, token: &str) -> bool {
-    let mut start = 0usize;
-    while let Some(pos) = s[start..].find(token) {
-        let i = start + pos;
-        let before = s[..i].chars().next_back();
-        let after = s[i + token.len()..].chars().next();
-        if before.map_or(true, |c| !is_han(c)) && after.map_or(true, |c| !is_han(c)) {
-            return true;
-        }
-        start = i + token.len();
-    }
-    false
-}
-
 /// 활용·조건 꼴의 어절 끝(명사 후보·치환 양쪽의 품사 검사에 쓴다).
 /// `월할`·`일할`처럼 명사로도 쓰는 `할` 꼬리와, `어린이`·`세미나`처럼 명사로 굳은
 /// `이`·`나` 꼬리는 넣지 않는다 (#885).
@@ -220,16 +220,13 @@ const FINITE_PREDICATE_ENDINGS: &[&str] = &[
     "없었습니다", "않았습니다", "하십시오",
 ];
 
-fn has_verb_ending_any(s: &str) -> bool {
-    VERB_CONDITION_ENDINGS.iter().any(|e| s.ends_with(e))
-}
-
 fn has_finite_predicate_ending(s: &str) -> bool {
     FINITE_PREDICATE_ENDINGS.iter().any(|e| s.ends_with(e))
 }
 
-/// 낱말 앞 경계가 한글이 아닌 자리에서 `token` 이 나오고, 그 자리부터의 꼬리가
-/// 동사 활용형이면 표지로 본다. `금지한다`·`못하고` 는 표지, `금지행위`·`못자리` 는 아니다 (#885).
+/// 표지 `token`이 속한 어절 안에서만 활용형을 본다. 뒤 어절의 어미로 판정하지
+/// 않으므로 `금지하는 규정`은 표지, `못자리를 설치한다`·`금지행위에 해당한다`는
+/// 표지가 아니다 (#885, #893).
 fn contains_marker_or_verb(s: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
@@ -237,13 +234,60 @@ fn contains_marker_or_verb(s: &str, token: &str) -> bool {
     let mut start = 0usize;
     while let Some(pos) = s[start..].find(token) {
         let i = start + pos;
-        let before_ok = s[..i].chars().next_back().map_or(true, |c| !is_han(c));
-        if before_ok && (contains_token(&s[i..], token) || has_verb_ending_any(&s[i..])) {
+        let j = i + token.len();
+        // token을 포함하는 한글 연속 구간(어절)의 경계
+        let word_start = s[..i]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_han(*c))
+            .last()
+            .map_or(i, |(p, _)| p);
+        let word_end = s[j..]
+            .char_indices()
+            .take_while(|(_, c)| is_han(*c))
+            .last()
+            .map_or(j, |(p, c)| j + p + c.len_utf8());
+        if marker_tail_ok(token, &s[word_start..i], &s[j..word_end]) {
             return true;
         }
-        start = i + token.len();
+        start = j;
     }
     false
+}
+
+fn marker_tail_ok(token: &str, prefix: &str, rest: &str) -> bool {
+    // 어절 끝의 표지: 단독형(`금지`)과 서술성 복합형(`사용불가`·`출입금지`·`하지마라`).
+    // `연못`처럼 `못`이 명사 일부인 경우는 제외한다.
+    if rest.is_empty() {
+        return prefix.is_empty() || matches!(token, "금지" | "불가" | "마라");
+    }
+    // 접두 복합형은 `금지`·`불가`만 허용한다(`사용불가한`·`출입금지를`).
+    if !prefix.is_empty() && !matches!(token, "금지" | "불가") {
+        return false;
+    }
+    // 관형형·명사형·과거형 꼬리. 앵커 일치라 `금지한계`·`불가결한`은 걸리지 않는다.
+    // `한`·`된`을 `VERB_CONDITION_ENDINGS`에 전역으로 넣으면 `기한`·`권한` 같은
+    // 명사가 오탐되므로 표지 뒤 꼬리로만 본다.
+    const TAILS: &[&str] = &[
+        "한", "할", "함", "해", "했", "했다", "했음", "해요", "된", "될", "됨", "돼", "됐다",
+        "됐음", "돼요", "요",
+    ];
+    if TAILS.contains(&rest) || VERB_CONDITION_ENDINGS.contains(&rest) {
+        return true;
+    }
+    // `금지`·`불가`·`못` 뒤에 `하`/`되`로 시작하는 명사 복합어는 없고 하다/되다
+    // 활용형뿐이다(`금지행위`의 `행`, `불가항력`의 `항`은 `하`와 다른 글자다).
+    if rest.starts_with('하') || rest.starts_with('되') {
+        return true;
+    }
+    // 조사 결합 명사형(`금지를`·`사용불가로`). `못`은 못(釘)과 겹쳐 제외한다.
+    matches!(token, "금지" | "불가")
+        && matches!(
+            rest,
+            "를" | "을" | "가" | "이" | "는" | "은" | "의" | "에" | "로" | "으로" | "도" | "만"
+                | "와" | "과" | "에서" | "에게" | "부터" | "까지" | "이나" | "라도" | "조차"
+                | "마저"
+        )
 }
 
 /// 부정·금지 표지. 짧은 표지는 낱말 경계에서만 본다.
@@ -500,7 +544,7 @@ fn has_josa_ending(phrase: &str) -> bool {
     ];
     const GA_NOUN_HEADS: &[&str] = &[
         "허가", "휴가", "시가", "지가", "대가", "단가", "원가", "호가", "유가", "평가", "국가",
-        "자가", "부가", "추가", "증가", "투자가", "정치가", "외교가",
+        "자가", "부가", "추가", "증가", "투자가", "정치가", "외교가", "농어가",
     ];
     const GWA_NOUN_HEADS: &[&str] = &[
         "결과", "경과", "통과", "성과", "전과", "일과", "학과", "부인과", "치과", "내과", "외과",
@@ -522,21 +566,45 @@ fn has_josa_ending(phrase: &str) -> bool {
         "복잡도", "민감도", "취약도", "심각도", "긴급도", "우선도", "충실도", "공헌도", "참여도",
         "숙련도", "자립도", "설계도", "배치도", "구조도", "지적도", "임야도", "조감도", "단면도",
         "평면도", "계통도", "공정도", "조직도", "분포도", "흐름도", "반도", "군도", "열도",
-        "무인도",
+        "무인도", "자치도", "회로도",
     ];
     const UI_NOUN_HEADS: &[&str] = &[
         "회의", "심의", "합의", "동의", "협의", "결의", "발의", "질의", "건의", "부의", "품의",
         "토의", "논의", "상의", "이의", "주의", "명의", "혐의", "고의", "선의", "악의", "정의",
         "의의", "임의", "자의", "실의", "성의", "경의", "전의", "전문의", "주치의", "치과의",
-        "수의", "한의", "법의", "구명의", "방화의",
+        "수의", "한의", "법의", "구명의", "방화의", "내과의", "외과의",
     ];
     const MAN_NOUN_HEADS: &[&str] = &[
         "항만", "비만", "불만", "태만", "자만", "기만", "충만", "원만", "미만",
     ];
-    if MULTI.iter().any(|e| w.ends_with(e)) {
+    // 명사 머리 예외를 먼저 본다. 뒤에 두면 `치과의`(`과의`)·`회로도`(`로도`)처럼
+    // 두 글자 조사와 겹치는 머리에 도달할 수 없다 (#893).
+    const E_NOUN_HEADS: &[&str] = &["누에", "멍에", "지게", "가게"];
+    const NOUN_HEADS: &[&[&str]] = &[
+        GA_NOUN_HEADS,
+        GWA_NOUN_HEADS,
+        RO_NOUN_HEADS,
+        DO_NOUN_HEADS,
+        UI_NOUN_HEADS,
+        MAN_NOUN_HEADS,
+        E_NOUN_HEADS,
+    ];
+    if NOUN_HEADS
+        .iter()
+        .flat_map(|heads| heads.iter())
+        .any(|e| w.ends_with(e))
+    {
+        return false;
+    }
+    // 어절 전체가 조사·어미인 경우(`에서`·`처럼`)는 거부하되, 명사 `이면`(裏面)은
+    // 어간 없는 `MULTI` 일치만으로 거부하지 않는다. 어간이 있는 `경우이면`은 거부한다.
+    if MULTI.contains(&w) && w != "이면" {
         return true;
     }
-    if w.ends_with('에') && !matches!(w, "누에" | "멍에") {
+    if MULTI.iter().any(|e| w.len() > e.len() && w.ends_with(e)) {
+        return true;
+    }
+    if w.ends_with('에') {
         return true;
     }
     if cs.len() < 3 {
@@ -551,13 +619,11 @@ fn has_josa_ending(phrase: &str) -> bool {
         '을' => b > 0,
         '는' => b == 0,
         '은' => b > 0,
-        '가' => b == 0 && !GA_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '가' => b == 0,
         '와' => b == 0 && !w.ends_with("기와"),
-        '과' => b > 0 && !GWA_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
-        '로' => (b == 0 || b == 8) && !RO_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
-        '도' => !DO_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
-        '의' => !UI_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
-        '만' => !MAN_NOUN_HEADS.iter().any(|e| w.ends_with(e)),
+        '과' => b > 0,
+        '로' => b == 0 || b == 8,
+        '도' | '의' | '만' => true,
         _ => false,
     }
 }
@@ -1254,6 +1320,14 @@ mod tests {
             "동음이의어 없음이 아님",
             "동음이의어 아님을 확인할 수 없음",
             "동음이의어 아님 여부를 확인할 수 없다",
+            // 조사 낀 명시 긍정과 뒷절·괄호 안 무관한 부정은 뒤집지 않는다 (#893).
+            "동음이의어가 있음(특이사항 없음)",
+            "동음이의어에 해당함, 예외 없음",
+            "동음이의어이나 특이사항 없음",
+            "동음이의어가 없는 것은 아님",
+            "동음이의어와 무관하지 않음",
+            "동음이의어라고 단정할 수 없음",
+            "동음이의어 여부 미확인",
         ] {
             assert!(note_marks_homonym(note), "동음이의어로 보아야 함: {note}");
         }
@@ -1262,6 +1336,15 @@ mod tests {
             "비동음",
             "동음이의어에 해당하지 않음",
             "동음이의어와 무관",
+            // 긍정 명제에 붙은 단일 부정과 해당 없음은 동음이의어가 아니다 (#893).
+            "동음이의어로 볼 수 없음",
+            "동음이의어로 보기 어려움",
+            "동음이의어 해당 없음",
+            "동음이의어 해당사항 없음",
+            "동음이의어임이 아님",
+            "동음이의어 아님(특이사항 있음)",
+            "비동음이의어",
+            "동음이의어가 있지 않음",
         ] {
             assert!(!note_marks_homonym(note), "동음이의어가 아님: {note}");
         }
@@ -1269,10 +1352,42 @@ mod tests {
 
     #[test]
     fn modality_markers_cover_conjugated_forms_without_noun_false_positives() {
-        for s in ["금지한다", "금지하고", "금지된다", "못하고", "못하며", "안된다"] {
+        for s in [
+            "금지한다",
+            "금지하고",
+            "금지된다",
+            "못하고",
+            "못하며",
+            "안된다",
+            // 어절 단위 판정: 뒤 어절이 있어도 표지 어절 자체로 잡는다 (#893).
+            "금지하는 규정",
+            "못하는 사유",
+            "사용불가",
+            "사용불가한",
+            "불가한",
+            "금지한",
+            "금지된",
+            "금지했다",
+            "출입금지",
+            "하지마라",
+            "못한",
+        ] {
             assert!(has_negation(s), "부정 표지 누락: {s}");
         }
-        for s in ["불가분", "불가결", "못자리", "금지행위"] {
+        for s in [
+            "불가분",
+            "불가결",
+            "못자리",
+            "금지행위",
+            // 뒤 어절의 어미로 앞 명사를 표지로 오판하지 않는다 (#893).
+            "못자리를 설치한다",
+            "금지행위에 해당한다",
+            "불가피한",
+            "불가항력",
+            "금지한계",
+            "연못",
+            "못을 박는다",
+        ] {
             assert!(!has_negation(s), "명사를 부정 표지로 오판: {s}");
         }
         for s in ["하여야함", "의무이다"] {
