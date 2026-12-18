@@ -8,7 +8,7 @@
 //! 파이썬과 같게 맞춘 것:
 //! - 읽지 못하거나 판 `(KIWI_VERSION, _KNP_HASH)` 이 다르면 옛 캐시는 없는 것으로 보고, 새 템플릿만으로 새 파일을 씁니다.
 //! - 새 템플릿은 `--knp-templates` 줄 차례로, 옛 캐시와 앞 줄에 없는 열쇠만(`_knp_templates`). 더할 것이 없으면 파일을 건드리지 않습니다.
-//! - 임시 파일 `{path}.{pid}.tmp` 에 쓰고 이름을 바꿉니다.
+//! - 고유 임시 파일에 쓰고 이름을 바꿉니다.
 
 use crate::conv::json_to_pv;
 use crate::pickle::{enc, PV};
@@ -24,6 +24,9 @@ enum K {
     Str(String),
     Int(i64),
     Bool(bool),
+    Float(f64),
+    BigInt(String),
+    Bytes(Vec<u8>),
     None,
     Tuple(Vec<K>),
     Opaque,
@@ -60,15 +63,117 @@ enum S {
     Top,
 }
 
+fn canon_f64(f: f64) -> Option<Value> {
+    if !f.is_finite() {
+        return None;
+    }
+    if f == 0.0 {
+        return Some(Value::from(0i64));
+    }
+    // 주의: i64::MAX as f64 는 2^63(9223372036854775808.0)으로 반올림되므로 strict '<' 로 검사해야 포화(2^63-1) 충돌이 없다.
+    const TWO63: f64 = 9223372036854775808.0;
+    const TWO127: f64 = 170141183460469231731687303715884105728.0;
+    if f.fract() == 0.0 {
+        if f >= (i64::MIN as f64) && f < TWO63 {
+            return Some(Value::from(f as i64));
+        }
+        if f >= (i128::MIN as f64) && f < TWO127 {
+            return serde_json::from_str::<Value>(&(f as i128).to_string()).ok();
+        }
+    }
+    serde_json::Number::from_f64(f).map(Value::Number)
+}
+
 fn key_json(k: &K) -> Option<Value> {
+    // 파이썬 dict 동등성: True == 1, 1.0 == 1, -0.0 == 0 (#768).
+    // 종류 태그를 붙인 배열로 직렬화해 bytes 열쇠가 같은 꼴의 문자열·튜플 열쇠와 충돌하지 않게 한다 (#826 재리뷰).
     Some(match k {
-        K::Str(s) => Value::String(s.clone()),
-        K::Int(i) => Value::from(*i),
-        K::Bool(b) => Value::Bool(*b),
-        K::None => Value::Null,
-        K::Tuple(t) => Value::Array(t.iter().map(key_json).collect::<Option<_>>()?),
+        K::Str(s) => Value::Array(vec![Value::String("s".into()), Value::String(s.clone())]),
+        K::Int(i) => Value::Array(vec![Value::String("n".into()), Value::from(*i)]),
+        K::Bool(b) => Value::Array(vec![Value::String("n".into()), Value::from(*b as i64)]),
+        K::Float(f) => Value::Array(vec![Value::String("n".into()), canon_f64(*f)?]),
+        K::BigInt(d) => Value::Array(vec![
+            Value::String("n".into()),
+            serde_json::from_str::<Value>(d).ok()?,
+        ]),
+        K::Bytes(b) => Value::Array(vec![
+            Value::String("b".into()),
+            Value::String(b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        ]),
+        K::None => Value::Array(vec![Value::String("z".into())]),
+        K::Tuple(t) => Value::Array(vec![
+            Value::String("t".into()),
+            Value::Array(t.iter().map(key_json).collect::<Option<_>>()?),
+        ]),
         K::Opaque | K::Fresh | K::Ref(_) => return None,
     })
+}
+
+/// 새 템플릿 JSON 열쇠도 같은 동등성·태그로 정규화한다.
+fn canon_json_key(v: &Value) -> Value {
+    match v {
+        Value::Bool(b) => Value::Array(vec![Value::String("n".into()), Value::from(*b as i64)]),
+        Value::Number(n) => {
+            let s = n.to_string();
+            // arbitrary_precision 에서 정수 토큰(2^53 초과·2^63 이상 큰 정수 포함)은 f64 로 내리지 않고 그대로 보존한다.
+            let num = if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                if s == "-0" {
+                    Value::from(0i64)
+                } else {
+                    v.clone()
+                }
+            } else if let Some(c) = n.as_f64().and_then(canon_f64) {
+                c
+            } else {
+                v.clone()
+            };
+            Value::Array(vec![Value::String("n".into()), num])
+        }
+        Value::String(s) => Value::Array(vec![Value::String("s".into()), Value::String(s.clone())]),
+        Value::Null => Value::Array(vec![Value::String("z".into())]),
+        Value::Array(a) => Value::Array(vec![
+            Value::String("t".into()),
+            Value::Array(a.iter().map(canon_json_key).collect()),
+        ]),
+        // dict 는 해시 불가라 열쇠 원소가 될 수 없지만, 태그를 붙여 다른 종류와 겹치지 않게 둔다.
+        Value::Object(_) => Value::Array(vec![Value::String("o".into()), v.clone()]),
+    }
+}
+
+fn long_decimal(b: &[u8]) -> String {
+    if b.is_empty() {
+        return "0".into();
+    }
+    let neg = b[b.len() - 1] & 0x80 != 0;
+    let mut mag: Vec<u8> = b.to_vec();
+    if neg {
+        // 2의 보수 절댓값
+        let mut carry = 1i32;
+        for x in mag.iter_mut() {
+            let v = (!*x) as i32 + carry;
+            *x = (v & 0xff) as u8;
+            carry = v >> 8;
+        }
+    }
+    // 작은 끝 바이트 → 십진 문자열
+    let mut digits: Vec<u8> = vec![0];
+    for &byte in mag.iter().rev() {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            let v = (*d as u32) * 256 + carry;
+            *d = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            digits.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+    }
+    let body: String = digits.iter().rev().map(|d| char::from(b'0' + d)).collect();
+    if neg && body != "0" { format!("-{body}") } else { body }
 }
 
 fn bad(m: &str) -> io::Error {
@@ -120,8 +225,15 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
         buf.clear();
         buf.push(op);
         let mut arg = |n: usize, buf: &mut Vec<u8>| -> io::Result<Vec<u8>> {
-            let mut a = vec![0u8; n];
-            rd.read_exact(&mut a)?;
+            // 길이 접두사를 믿고 선할당하지 않는다 (#768).
+            if n > (1 << 30) {
+                return Err(bad("length too large"));
+            }
+            let mut a = Vec::new();
+            let got = (&mut *rd).take(n as u64).read_to_end(&mut a)?;
+            if got != n {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
             buf.extend_from_slice(&a);
             Ok(a)
         };
@@ -136,11 +248,15 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
             }
             b'.' => return Err(bad("STOP before the top tuple closed")),
             0x8c | b'X' | 0x8d => {
-                let n = match op {
-                    0x8c => arg(1, &mut buf)?[0] as usize,
-                    b'X' => u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) as usize,
-                    _ => u64::from_le_bytes(arg(8, &mut buf)?.try_into().unwrap()) as usize,
+                let raw_n = match op {
+                    0x8c => arg(1, &mut buf)?[0] as u64,
+                    b'X' => u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) as u64,
+                    _ => u64::from_le_bytes(arg(8, &mut buf)?.try_into().unwrap()),
                 };
+                if raw_n > (1 << 30) {
+                    return Err(bad("length too large"));
+                }
+                let n = usize::try_from(raw_n).map_err(|_| bad("length too large"))?;
                 let a = arg(n, &mut buf)?;
                 if scan {
                     st.push(S::V(K::Fresh));
@@ -160,14 +276,35 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                 let a = arg(4, &mut buf)?;
                 st.push(S::V(K::Int(i32::from_le_bytes(a.try_into().unwrap()) as i64)));
             }
-            0x8a => {
-                let n = arg(1, &mut buf)?[0] as usize;
-                arg(n, &mut buf)?;
-                st.push(S::V(K::Opaque));
+            0x8a | 0x8b => {
+                let n = if op == 0x8a { arg(1, &mut buf)?[0] as usize }
+                    else { u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) as usize };
+                if n > 4096 {
+                    return Err(bad("bigint too large"));
+                }
+                let a = arg(n, &mut buf)?;
+                let d = long_decimal(&a);
+                match d.parse::<i64>() {
+                    Ok(i) => st.push(S::V(K::Int(i))),
+                    Err(_) => st.push(S::V(K::BigInt(d))),
+                }
             }
             b'G' => {
-                arg(8, &mut buf)?;
-                st.push(S::V(K::Opaque));
+                let a = arg(8, &mut buf)?;
+                st.push(S::V(K::Float(f64::from_be_bytes(a.try_into().unwrap()))));
+            }
+            b'B' | b'C' | 0x8e => {
+                let raw_n = match op {
+                    b'C' => arg(1, &mut buf)?[0] as u64,
+                    b'B' => u32::from_le_bytes(arg(4, &mut buf)?.try_into().unwrap()) as u64,
+                    _ => u64::from_le_bytes(arg(8, &mut buf)?.try_into().unwrap()),
+                };
+                if raw_n > (1 << 30) {
+                    return Err(bad("length too large"));
+                }
+                let n = usize::try_from(raw_n).map_err(|_| bad("length too large"))?;
+                let a = arg(n, &mut buf)?;
+                st.push(S::V(if scan { K::Fresh } else { K::Bytes(a) }));
             }
             b'N' => st.push(S::V(K::None)),
             0x88 => st.push(S::V(K::Bool(true))),
@@ -198,6 +335,32 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                         eprintln!("knp-add {}: memo {} of {}, needed {}, keys {}, max stack {}", if scan { "scan" } else { "copy" },
                                   memo.len(), memo_n, needed.len(), keys.len(), maxst);
                     }
+                    // 파이썬 pickle.dump 는 바깥 TUPLE2(0x86) 뒤에 MEMOIZE(0x94) 또는 BINPUT(q/r) 을 찍은 뒤 STOP('.')을 쓴다.
+                    loop {
+                        let mut tail = [0u8; 1];
+                        rd.read_exact(&mut tail)?;
+                        match tail[0] {
+                            0x94 => continue,
+                            b'q' => {
+                                rd.read_exact(&mut [0u8; 1])?;
+                                continue;
+                            }
+                            b'r' => {
+                                rd.read_exact(&mut [0u8; 4])?;
+                                continue;
+                            }
+                            0x95 => {
+                                rd.read_exact(&mut [0u8; 8])?;
+                                continue;
+                            }
+                            b'.' => break,
+                            _ => return Err(bad("missing STOP")),
+                        }
+                    }
+                    let mut extra = [0u8; 1];
+                    if rd.read(&mut extra)? != 0 {
+                        return Err(bad("trailing bytes after STOP"));
+                    }
                     if scan {
                         return Ok(Got::Needed(needed));
                     }
@@ -216,9 +379,15 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
             }
             b'a' => {
                 st.pop().ok_or_else(|| bad("append"))?;
+                if !matches!(st.last(), Some(S::V(_))) {
+                    return Err(bad("append target"));
+                }
             }
             b'e' => {
                 pop_mark(&mut st)?;
+                if !matches!(st.last(), Some(S::V(_))) {
+                    return Err(bad("appends target"));
+                }
             }
             b's' | b'u' => {
                 let items = if op == b's' {
@@ -229,6 +398,9 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                 } else {
                     pop_mark(&mut st)?
                 };
+                if items.len() % 2 != 0 {
+                    return Err(bad("setitems odd"));
+                }
                 if matches!(st.last(), Some(S::Top)) {
                     let mut it = items.into_iter();
                     while let (Some(k), Some(_)) = (it.next(), it.next()) {
@@ -284,11 +456,16 @@ fn walk<R: Read, W: Write>(rd: &mut R, out: &mut W, want_ver: &K, plan: Plan) ->
                         let mut d = vec![];
                         refs_of(&v, &mut d);
                         deps.insert(i, d);
+                    } else {
+                        deps.remove(&i);
                     }
                 } else if matches!(v, K::Opaque) || !keep(i) {
                     memo.remove(&i);
                 } else {
                     memo.insert(i, v);
+                }
+                if i >= memo_n {
+                    memo_n = i + 1;
                 }
             }
             b'h' | b'j' => {
@@ -321,7 +498,7 @@ fn append_new<W: Write>(tpl: &Path, old: &HashSet<String>, out: &mut W) -> io::R
         }
         let r: Value = serde_json::from_str(&ln).map_err(|e| bad(&format!("template json: {e}")))?;
         let key = r.get("key").ok_or_else(|| bad("template key"))?;
-        let ks = serde_json::to_string(key).unwrap();
+        let ks = serde_json::to_string(&canon_json_key(key)).unwrap();
         if old.contains(&ks) || seen.contains(&ks) {
             continue;
         }
@@ -353,10 +530,31 @@ fn append_new<W: Write>(tpl: &Path, old: &HashSet<String>, out: &mut W) -> io::R
 
 /// `knp_cache_add(out, tpl)` 의 Rust 판. ver 는 `[KIWI_VERSION, _KNP_HASH]`. (더한 수, 옛 캐시를 이어 썼는지)
 pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)> {
-    if !tpl.exists() {
-        return Ok((0, false));
+    if !tpl.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("templates: {}", tpl.display())));
     }
-    let tmp = std::path::PathBuf::from(format!("{}.{}.tmp", cache.display(), std::process::id()));
+    let same = cache == tpl || match (std::fs::canonicalize(cache), std::fs::canonicalize(tpl)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same {
+        return Err(bad("cache and templates are the same file"));
+    }
+    // 예측 가능한 이름·심볼릭 링크를 따라가지 않는 고유 임시 파일 (#768).
+    let mut tmp = None;
+    for n in 0..100u32 {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let cand = std::path::PathBuf::from(format!("{}.{}.{n}.{t}.tmp", cache.display(), std::process::id()));
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&cand) {
+            Ok(_) => {
+                tmp = Some(cand);
+                break;
+            }
+            Err(x) if x.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(x) => return Err(x),
+        }
+    }
+    let tmp = tmp.ok_or_else(|| bad("tmp"))?;
     let r = add_inner(cache, tpl, ver, &tmp);
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -366,7 +564,8 @@ pub fn add(cache: &Path, tpl: &Path, ver: &[String]) -> io::Result<(usize, bool)
 
 fn add_inner(cache: &Path, tpl: &Path, ver: &[String], tmp: &Path) -> io::Result<(usize, bool)> {
     let want = K::Tuple(ver.iter().map(|s| K::Str(s.clone())).collect());
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+    let mut w = BufWriter::with_capacity(1 << 20,
+        std::fs::OpenOptions::new().write(true).truncate(true).open(tmp)?);
     // 1. 옛 캐시를 두 번 훑는다: 열쇠 자리에 쓰이는 메모 번호를 고르고, 옮기며 열쇠만 모은다.
     //    끝이 잘린 파일(파이썬 pickle.load 가 실패)은 없는 것으로, 이 판독기가 모르는 꼴은 오류로 멈춘다(조용히 지우지 않음)
     let mut kept = None;
@@ -392,7 +591,8 @@ fn add_inner(cache: &Path, tpl: &Path, ver: &[String], tmp: &Path) -> io::Result
     // 2. 옛 캐시를 못 쓰면 새로 시작: (ver, {
     if kept.is_none() {
         drop(w);
-        w = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+        w = BufWriter::with_capacity(1 << 20,
+            std::fs::OpenOptions::new().write(true).truncate(true).open(tmp)?);
         let mut b = vec![0x80, 4];
         enc(&mut b, &PV::Tuple(ver.iter().map(|s| PV::Str(s.clone())).collect()));
         b.push(b'}');
@@ -410,4 +610,99 @@ fn add_inner(cache: &Path, tpl: &Path, ver: &[String], tmp: &Path) -> io::Result
     drop(w);
     std::fs::rename(tmp, cache)?;
     Ok((n, kept.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_proto4_and_binput_tail_memo_and_key_equiv() {
+        let dir = std::env::temp_dir().join(format!("klaw_knpcache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) 실제 Python protocol 4 꼴: TUPLE2(0x86) 뒤에 MEMOIZE(0x94) + STOP('.')
+        //    바깥 dict 열쇠: ("가", True, 1.5, 9223372036854775808)
+        let cache = dir.join("_knp_cache.pkl");
+        let mut pkl = vec![0x80, 4];
+        enc(&mut pkl, &PV::Str("0.25.1".into()));
+        pkl.push(0x94);
+        enc(&mut pkl, &PV::Str("mh1".into()));
+        pkl.push(0x94);
+        pkl.extend_from_slice(&[0x86, 0x94, b'}', 0x94]);
+        // BINPUT(q 10) 으로 비보존 목록 값을 메모에 넣고 BINGET(h 10) 으로 재참조 (memo_n 갱신 검증)
+        pkl.push(b'('); // SETITEMS 용 바깥 MARK
+        pkl.push(b'('); // 4-튜플 열쇠(t) 용 안쪽 MARK
+        enc(&mut pkl, &PV::Str("가".into()));
+        pkl.push(0x88); // True
+        enc(&mut pkl, &PV::Float(1.5));
+        // 2^63 (LONG1: 9바이트 2의 보수: [0,0,0,0,0,0,0,0x80,0])
+        pkl.extend_from_slice(&[0x8a, 9, 0, 0, 0, 0, 0, 0, 0, 0x80, 0]);
+        pkl.push(b't');
+        pkl.extend_from_slice(&[b']', b'q', 10, b'K', 7, b'a', b'u']);
+        // 두 번째 항목: 열쇠 ("나", -0.0), 값은 h 10 (비열쇠 BINGET)
+        pkl.push(b'(');
+        enc(&mut pkl, &PV::Str("나".into()));
+        enc(&mut pkl, &PV::Float(-0.0));
+        pkl.extend_from_slice(&[0x86, b'q', 11, b'h', 10, b'u']);
+        // 바깥 튜플 닫기 + Python 의 MEMOIZE(0x94) + STOP('.')
+        pkl.extend_from_slice(&[0x86, 0x94, b'.']);
+        std::fs::write(&cache, &pkl).unwrap();
+
+        let tpl = dir.join("tpl.jsonl");
+        // - 첫 줄: ("가", 1, 1.50, 9223372036854775808) -> True==1, 1.50==1.5, 2^63 일치하므로 중복 건너뜀
+        // - 둘째 줄: ("가", 1, 1.5, 9223372036854775807) -> 2^63-1 은 2^63 과 구분되어야 함 (추가됨!)
+        // - 셋째 줄: ("나", 0) -> -0.0 == 0 일치하므로 중복 건너뜀
+        let lines = concat!(
+            r#"{"key": ["가", 1, 1.50, 9223372036854775808], "res": [1]}"#, "\n",
+            r#"{"key": ["가", 1, 1.5, 9223372036854775807], "res": [2]}"#, "\n",
+            r#"{"key": ["나", 0], "res": [3]}"#, "\n",
+        );
+        std::fs::write(&tpl, lines).unwrap();
+
+        let ver = vec!["0.25.1".to_string(), "mh1".to_string()];
+        let (added, kept) = add(&cache, &tpl, &ver).unwrap();
+        assert!(kept, "Python TUPLE2+MEMOIZE+STOP 캐시를 정상 이어 써야 함");
+        assert_eq!(added, 1, "동등 키 2건은 건너뛰고 2^63-1 1건만 추가되어야 함");
+
+        // 다시 같은 템플릿을 넣으면 0건 추가
+        let (added2, kept2) = add(&cache, &tpl, &ver).unwrap();
+        assert!(kept2);
+        assert_eq!(added2, 0);
+
+        // 2) STOP 뒤 쓰레기 바이트는 오류로 거부
+        let mut bad_pkl = std::fs::read(&cache).unwrap();
+        bad_pkl.push(b'X');
+        std::fs::write(&cache, &bad_pkl).unwrap();
+        assert!(add(&cache, &tpl, &ver).is_err());
+
+        // 3) 없는 템플릿 및 동일 경로 거부
+        assert!(add(&cache, &dir.join("missing.jsonl"), &ver).is_err());
+        std::fs::write(&cache, &pkl).unwrap();
+        assert!(add(&cache, &cache, &ver).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bytes_key_does_not_collide_with_string_or_tuple_key() {
+        // 옛 직렬화 "\0bytes:<hex>" 와 같은 꼴의 문자열 열쇠, 태그 꼴 튜플 열쇠와 모두 구분되어야 한다 (#826 재리뷰).
+        let bytes = key_json(&K::Bytes(vec![0xab, 0xcd])).unwrap();
+        let string = key_json(&K::Str("\u{0}bytes:abcd".into())).unwrap();
+        let tuple = key_json(&K::Tuple(vec![K::Str("b".into()), K::Str("abcd".into())])).unwrap();
+        assert_ne!(bytes, string);
+        assert_ne!(bytes, tuple);
+        assert_ne!(bytes, canon_json_key(&Value::String("\u{0}bytes:abcd".into())));
+        assert_ne!(
+            bytes,
+            canon_json_key(&Value::Array(vec![Value::String("b".into()), Value::String("abcd".into())]))
+        );
+        // 같은 값은 종류가 같을 때만 같다: 문자열·튜플·None·숫자 동등성은 유지된다.
+        assert_eq!(key_json(&K::Str("가".into())).unwrap(), canon_json_key(&Value::String("가".into())));
+        assert_eq!(
+            key_json(&K::Tuple(vec![K::Bool(true), K::None])).unwrap(),
+            canon_json_key(&Value::Array(vec![Value::from(1), Value::Null]))
+        );
+    }
 }
