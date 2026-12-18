@@ -13,9 +13,10 @@
 use indexmap::IndexMap;
 use klaw_check::py::{dumps as check_dumps, Code};
 use klaw_check::{compact_law, CachedLaw, Checker, Law as CheckLaw, LawIn, Node};
+use klaw_resolve::cache::{cache_key_hex, version_dir_name, write_cache_entry, CachedResolveLaw};
 use klaw_resolve::{
     annex_one, resolve_one, resolve_one_tracked, write_annex, write_deleg, write_ref,
-    Ctx as ResolveCtx, Law as ResolveLaw, LawHead, ResolveWitness,
+    Ctx as ResolveCtx, Law as ResolveLaw, LawHead,
 };
 use klaw_sem::chains::{delegation_chains, LawBrief};
 use klaw_sem::junyong::{self, JunyongEnv};
@@ -87,15 +88,6 @@ pub fn speedup_milli(clean_elapsed_us: u64, incremental_elapsed_us: u64) -> u64 
     }
     let milli = (clean_elapsed_us as u128 * 1000) / incremental_elapsed_us as u128;
     milli.min(u64::MAX as u128) as u64
-}
-
-#[derive(Serialize, Deserialize)]
-struct CachedResolveEntry {
-    witness: ResolveWitness,
-    r: String,
-    d: String,
-    j: String,
-    a: String,
 }
 
 fn sha256_hex(parts: &[&[u8]]) -> String {
@@ -196,6 +188,16 @@ pub fn run_pipeline_snapshot(
     out_dir: &Path,
     cache_dir: Option<&Path>,
 ) -> Result<(BTreeMap<String, Vec<u8>>, StageCacheCounters), String> {
+    run_pipeline_snapshot_with_options(raw_laws, date, out_dir, cache_dir, true)
+}
+
+fn run_pipeline_snapshot_with_options(
+    raw_laws: &[Value],
+    date: &str,
+    out_dir: &Path,
+    cache_dir: Option<&Path>,
+    validate_resolve_witness: bool,
+) -> Result<(BTreeMap<String, Vec<u8>>, StageCacheCounters), String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut counters = StageCacheCounters::default();
     let laws = apply_date_marks(raw_laws.to_vec(), date)?;
@@ -211,7 +213,7 @@ pub fn run_pipeline_snapshot(
     }
     rctx.finish();
 
-    let res_cache_dir = cache_dir.map(|c| c.join("resolve"));
+    let res_cache_dir = cache_dir.map(|c| c.join("resolve").join(version_dir_name()));
     if let Some(d) = &res_cache_dir {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -224,11 +226,12 @@ pub fn run_pipeline_snapshot(
             continue;
         }
         if let Some(rcd) = &res_cache_dir {
-            let key = sha256_hex(&[b"res.v1", line.as_bytes()]);
-            let cp = rcd.join(format!("{key}.json"));
+            // klaw-build 는 plain JSONL 과 --annex 로 klaw-resolve 를 실행한다.
+            let key = cache_key_hex(false, true, line);
+            let cp = rcd.join(&key[0..2]).join(format!("{key}.json"));
             if let Ok(cb) = fs::read(&cp) {
-                if let Ok(ent) = serde_json::from_slice::<CachedResolveEntry>(&cb) {
-                    if ent.witness.is_valid(&rctx) {
+                if let Ok(ent) = serde_json::from_slice::<CachedResolveLaw>(&cb) {
+                    if !validate_resolve_witness || ent.witness.is_valid(&rctx) {
                         counters.resolve_hits += 1;
                         refs_buf.push_str(&ent.r);
                         deleg_buf.push_str(&ent.d);
@@ -251,18 +254,19 @@ pub fn run_pipeline_snapshot(
             for &x in &o.junyong {
                 write_ref(&mut j, &rlaw.id, &rlaw.name, &o.refs[x]);
             }
-            for x in &annex_one(&rlaw)? {
+            let annexes = annex_one(&rlaw)?;
+            for x in &annexes {
                 write_annex(&mut a, &rlaw.id, &rlaw.name, x);
             }
-            let ent = CachedResolveEntry {
+            let ent = CachedResolveLaw {
                 witness: wit,
                 r: r.clone(),
                 d: d.clone(),
                 j: j.clone(),
                 a: a.clone(),
+                counts: [o.refs.len(), o.deleg.len(), o.junyong.len(), annexes.len()],
             };
-            let eb = serde_json::to_vec(&ent).map_err(|e| format!("resolve cache encode: {e}"))?;
-            fs::write(&cp, eb).map_err(|e| format!("resolve cache write: {e}"))?;
+            write_cache_entry(&cp, &ent);
             refs_buf.push_str(&r);
             deleg_buf.push_str(&d);
             jun_buf.push_str(&j);
@@ -719,9 +723,10 @@ fn timed_pipeline_snapshot(
     date: &str,
     out_dir: &Path,
     cache_dir: Option<&Path>,
+    validate_resolve_witness: bool,
 ) -> Result<(BTreeMap<String, Vec<u8>>, StageCacheCounters, u64), String> {
     let start = Instant::now();
-    let (map, hits) = run_pipeline_snapshot(laws, date, out_dir, cache_dir)?;
+    let (map, hits) = run_pipeline_snapshot_with_options(laws, date, out_dir, cache_dir, validate_resolve_witness)?;
     let elapsed_us = u64::try_from(start.elapsed().as_micros())
         .unwrap_or(u64::MAX)
         .max(1);
@@ -736,6 +741,7 @@ fn verify_scenario(
     base_date: &str,
     mutated_laws: &[Value],
     mutated_date: &str,
+    validate_resolve_witness: bool,
 ) -> Result<ScenarioVerdict, String> {
     let sc_dir = work_root.join(id);
     let cache_dir = sc_dir.join("cache");
@@ -753,11 +759,11 @@ fn verify_scenario(
     // 배수가 된다. 실코퍼스 게이트 판정에 쓰기 전에는 순서 교차·반복
     // 측정의 중앙값으로 다시 재야 한다(반복 옵션은 이 계측기 범위 밖).
     let (incr_map, hits, incremental_elapsed_us) =
-        timed_pipeline_snapshot(mutated_laws, mutated_date, &incr_out, Some(&cache_dir))?;
+        timed_pipeline_snapshot(mutated_laws, mutated_date, &incr_out, Some(&cache_dir), validate_resolve_witness)?;
 
     // 3. 변이 스냅샷을 캐시 없는 클린 디렉터리에서 전수 실행
     let (clean_map, _, clean_elapsed_us) =
-        timed_pipeline_snapshot(mutated_laws, mutated_date, &clean_out, None)?;
+        timed_pipeline_snapshot(mutated_laws, mutated_date, &clean_out, None, true)?;
 
     let (zero_diff, first_mismatch, files_compared) = compare_artifact_maps(&clean_map, &incr_map);
     Ok(ScenarioVerdict {
@@ -775,6 +781,10 @@ fn verify_scenario(
 
 /// `#388` Part 3 게이트 G1 의 8종 변이 시나리오 전체를 실행하고 바이트 0-Diff 를 검증한다.
 pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
+    run_g1_suite_with_options(work_root, true)
+}
+
+fn run_g1_suite_with_options(work_root: &Path, validate_resolve_witness: bool) -> Result<G1SuiteReport, String> {
     let _ = fs::remove_dir_all(work_root);
     fs::create_dir_all(work_root).map_err(|e| e.to_string())?;
 
@@ -802,7 +812,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "20250101",
             vec![
                 art(1000, "범위", "제1조(범위) 「안전기본법」 제1조부터 제3조까지 및 「미편입외부법」 제2조에 따른다."),
-                art(2000, "준용", "제2조(준용) 「안전기본법」 제2조는 시설운영자에 관하여 준용한다. 이 경우 \"관리자\"는 \"시설운영자\"로 본다."),
+                art(2000, "준용", "제2조(준용) 「안전기본법」 제2조를 준용한다. 이 경우 \"관리자\"는 \"시설운영자\"로 본다."),
             ],
             false,
         ),
@@ -823,7 +833,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "조례",
             "서울특별시",
             "20250101",
-            vec![art(1000, "신고", "제1조(신고) 「초·중등안전규정」 제1조에 따라 시장은 실적을 공고하여야 한다.")],
+            vec![art(1000, "준용", "제1조(준용) 「초·중등안전규정」 제1조를 준용한다. 이 경우 \"학교장\"은 \"시장\"으로 본다.")],
             false,
         ),
         make_law(
@@ -864,6 +874,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s1,
         "20260601",
+        validate_resolve_witness,
     )?);
 
     // S2: 조문 추가 및 삭제 (범위 인용 live_labels 변동 포함)
@@ -890,6 +901,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s2,
         "20260601",
+        validate_resolve_witness,
     )?);
 
     // S3: 개명 / org 변경 / 가운뎃점 fold_id 충돌
@@ -916,6 +928,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s3,
         "20260601",
+        validate_resolve_witness,
     )?);
 
     // S4: 준용 대상 수정 + 선두 준용 간선 신설로 serial 재번호 부여
@@ -934,7 +947,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             vec![art(
                 1000,
                 "준용",
-                "제1조(준용) 「초ㆍ중등안전규정」 제1조는 원장에 관하여 준용한다. 이 경우 \"학교장\"은 \"원장\"으로 본다.",
+                "제1조(준용) 「초ㆍ중등안전규정」 제1조를 준용한다. 이 경우 \"학교장\"은 \"원장\"으로 본다.",
             )],
             false,
         ),
@@ -947,6 +960,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s4,
         "20260601",
+        validate_resolve_witness,
     )?);
 
     // S5: 피준용 만료 기한(expiry) 및 호출 법령 메타 수정
@@ -966,6 +980,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s5,
         "20260601",
+        validate_resolve_witness,
     )?);
 
     // S6: --date 기준일 변경 (future 조문 시행 도래 + date_adjust 등급 전환)
@@ -987,6 +1002,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s6_base,
         "20261201",
+        validate_resolve_witness,
     )?);
 
     // S7: external -> ok 신규 법령 편입 및 시행령 delegationUnreceived 해소
@@ -1015,6 +1031,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "20260601",
         &s7,
         "20260601",
+        validate_resolve_witness,
     )?);
 
     // S8: ordin 다중 샤드(p00, p01) 교차 문맥 인용 및 병합 0-Diff
@@ -1082,13 +1099,13 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         let p01_v2 = vec![ord_b_v2.clone(), law_ctx, as_ctx(ord_a_v2)];
 
         let (inc0, h0, inc0_us) =
-            timed_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("i0"), Some(&p00_cache))?;
+            timed_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("i0"), Some(&p00_cache), validate_resolve_witness)?;
         let (inc1, h1, inc1_us) =
-            timed_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("i1"), Some(&p01_cache))?;
+            timed_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("i1"), Some(&p01_cache), validate_resolve_witness)?;
         let (cln0, _, cln0_us) =
-            timed_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("c0"), None)?;
+            timed_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("c0"), None, true)?;
         let (cln1, _, cln1_us) =
-            timed_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("c1"), None)?;
+            timed_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("c1"), None, true)?;
         // 다중 샤드는 샤드별 실행 시간의 합으로 배수를 낸다(순차 실행 기준).
         let incremental_elapsed_us = inc0_us.saturating_add(inc1_us);
         let clean_elapsed_us = cln0_us.saturating_add(cln1_us);
@@ -1161,7 +1178,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(rep.total_scenarios, 8);
-        let mut total_cache_hits = 0usize;
         for sc in &rep.scenarios {
             assert!(
                 sc.zero_diff,
@@ -1169,12 +1185,20 @@ mod tests {
                 sc.id, sc.first_mismatch
             );
             assert!(sc.files_compared >= 10);
-            total_cache_hits += sc.cache_hits.resolve_hits
-                + sc.cache_hits.check_compact_hits
-                + sc.cache_hits.sem_law_hits
-                + sc.cache_hits.junyong_edge_hits;
+            let h = &sc.cache_hits;
+            // S8 은 두 활성 법령을 모두 수정하며 미변경 법령은 문맥 전용이다.
+            if sc.id != "S8_ordin_multishard_merge" {
+                assert!(h.resolve_hits > 0, "{}: resolve cache was not exercised", sc.id);
+                assert!(h.sem_law_hits > 0, "{}: sem cache was not exercised", sc.id);
+            }
+            // S6 은 날짜가 바뀌어 check 골격 캐시가 무효화된다.
+            if sc.id != "S6_date_advance_future_flip" {
+                assert!(h.check_compact_hits > 0, "{}: check cache was not exercised", sc.id);
+            }
+            if sc.id == "S4_junyong_target_edit" || sc.id == "S5_junyong_dst_expiry_meta" {
+                assert!(h.junyong_edge_hits > 0, "{}: unchanged junyong edge was not reused", sc.id);
+            }
         }
-        assert!(total_cache_hits > 0, "expected incremental cache hits across G1 suite");
         assert!(rep.all_zero_diff);
 
         // 증분 배수 리포트: 측정값이 있고 배수가 시간 비율과 일치해야 한다.
@@ -1198,6 +1222,17 @@ mod tests {
         assert_eq!(
             rep.overall_speedup_milli,
             speedup_milli(sum_clean, sum_incr)
+        );
+    }
+
+    #[test]
+    fn gate_g1_detects_stale_resolve_cache_without_witness_validation() {
+        let dir = std::env::temp_dir().join(format!("klaw_g1_stale_{}", std::process::id()));
+        let rep = run_g1_suite_with_options(&dir, false).expect("G1 stale-cache suite failed");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            rep.scenarios.iter().any(|sc| !sc.zero_diff),
+            "disabled resolve witness validation produced no byte difference"
         );
     }
 
