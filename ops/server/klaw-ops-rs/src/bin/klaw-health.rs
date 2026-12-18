@@ -11,7 +11,7 @@ use klaw_ops::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process;
 use std::thread;
 use std::time::Duration;
@@ -257,7 +257,7 @@ fn rc_entry(path: &Path) -> RcEntry {
 
 /// Remote Control 점검. `rc_start` 는 `klaw-rc-start --dry-run` 을 부른다.
 fn check_remote_control(
-    rc_start: &PathBuf,
+    rc_start: &Path,
     dry: bool,
     fine: &mut Vec<String>,
     fixed: &mut Vec<String>,
@@ -339,13 +339,21 @@ impl Watch {
     }
 }
 
-/// 종료 코드 계약: 이상을 찾아 스스로 알렸으면 1(`klaw-unit-failure` 가 중복이라
-/// 건너뜀), 이상이 있는데 알림이 나가지 못했으면 2(핸들러가 대신 알림), 이상이
-/// 없으면 0. 상태 저장 실패만으로는 1 이다(#809 리뷰).
+/// 종료 코드 계약 (#809 리뷰, #887):
+///
+/// - 0: 이상 없음(상태 저장 정상)
+/// - 1: 이상을 찾아 **실제로** 스스로 알렸다. `klaw-unit-failure` 는 이 경우만 중복이라 건너뛴다.
+/// - 2: 이상이 있는데 알림이 나가지 못했다 → 핸들러가 대신 알린다.
+/// - 3: 상태 저장 실패 → 알렸다고 볼 수 없으므로 핸들러가 알린다.
+///
+/// 예전에는 상태 저장 실패도 1 이라, 알린 내용이 없는데도 핸들러가 자체 보고로 오인해
+/// 억제했다(#887).
 fn exit_code(problems: bool, state_failed: bool, notify_failed: bool) -> i32 {
     if problems && notify_failed {
         2
-    } else if problems || state_failed {
+    } else if state_failed {
+        3
+    } else if problems {
         1
     } else {
         0
@@ -533,6 +541,7 @@ fn main() {
         let posted = notify_discord(&cfg, &title, if ok { GREEN } else { YELLOW }, &lines);
         // 알림이 실제로 나가지 못하면(전송 실패든 이 설정에 Discord 가 없든)
         // 스스로 알린 것이 아니므로 종료 코드 2 로 갈라 핸들러가 대신 알린다.
+        // 상태 저장 실패는 exit_code 가 3 으로 갈라 자체 보고(1)와 구분한다(#887).
         notify_failed = !posted;
         if posted || !discord_configured(&cfg) {
             st.insert("boot".to_string(), JVal::Str(bid));
@@ -616,8 +625,11 @@ mod tests {
         // 이상 없음: 알림(부팅 보고 등) 실패만으로는 실패로 치지 않는다.
         assert_eq!(exit_code(false, false, true), 0);
         assert_eq!(exit_code(false, false, false), 0);
-        // 상태 저장 실패는 기존대로 1.
-        assert_eq!(exit_code(false, true, false), 1);
+        // 상태 저장 실패는 자체 보고(1)와 구분되는 3 이다 (#887).
+        assert_eq!(exit_code(false, true, false), 3);
+        assert_eq!(exit_code(false, true, true), 3);
+        assert_eq!(exit_code(true, true, false), 3);
+        assert_eq!(exit_code(true, true, true), 2);
     }
 
     #[test]

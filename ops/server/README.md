@@ -22,19 +22,20 @@
 | `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1`(또는 `true`·`yes`·`on`)로 켜야 지웁니다. git 저장소·워크트리(하위 폴더의 중첩 저장소 포함), 프로세스가 쓰는 폴더(심볼릭 링크 별칭 포함), 다른 계정 파일이 섞인 폴더, `KEEP` 패턴(이름·경로)은 건드리지 않고 건너뛴 이유를 보고에 남깁니다. `ROOTS` 가 비었거나 `DELETE`·`KEEP_DAYS` 를 알아볼 수 없으면 종료 코드 `2`, 읽지 못한 루트나 지우지 못한 폴더가 있으면 종료 코드 `1` 입니다(#735). |
 | `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 10분마다(벽시계 기준, 앞 실행이 아직 돌면 그 회차는 건너뜀) 새 빌드 기록이 있는지 보고, 하루 한 번은 반드시 만듭니다. 설정은 아래 "IR 보고서" 절에 있습니다. `DAILY_HOUR`(0~23)·`CMD_TIMEOUT_SECS`(외부 명령 시간 상한, 기본 900초)를 검증하고, 빌드 보고서를 올린 날에도 일간 시각 전이면 일간 완료로 기록하지 않습니다. 완료 기록 복사에 실패하면 원본을 남기고, 받은편지함·기록 형식 오류와 시간 초과는 종료 코드 `1` 로 보고합니다. vault `Reports/`는 심볼릭 링크를 따라가지 않고 보고서에서 지워진 파일을 함께 지웁니다(#735, #805). |
 | `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. 이미 도는 상주 데몬은 새 바이너리로 다시 띄우고(`try-restart`), `HOME` 이 계정 홈과 다르면 아무것도 설치하지 않고 멈춥니다. `--uninstall` 은 실행 중인 oneshot 을 멈춘 뒤 바이너리·유닛을 지웁니다(#805). |
-| `systemd/klaw-unit-failure@.service` | `OnFailure=klaw-unit-failure@%n.service` 로 붙어, 실패한 유닛의 결과·최근 저널을 Discord 로 알립니다(#805). 같은 유닛은 30분에 한 번만 알립니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). |
+| `systemd/klaw-unit-failure@.service` | `OnFailure=klaw-unit-failure@%n.service` 로 붙어, 실패한 유닛의 결과·최근 저널을 Discord 로 알립니다(#805). 같은 유닛은 30분에 한 번만 알립니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`, 0이면 억제 끔; 잘못된 값은 경고 후 기본값). 전체 시간 예산 `KLAW_UNIT_FAILURE_BUDGET_SEC`(기본 90초) 안에서 조회·잠금·전송을 마치고, 429·5xx·네트워크 오류는 `Retry-After` 를 지켜 다시 보냅니다(#887). |
 
 ## 설치
 
 ```bash
 RC_DIR=<Remote Control 폴더> ops/server/install.sh
 klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려간 유닛 등 이상이 있으면 종료 코드 1)
+# klaw-health 종료 코드: 0 정상, 1 이상을 찾아 스스로 알림, 2 이상이지만 알림 실패, 3 상태 저장 실패 (#887)
 ```
 
 설정 파일은 `~/.config/klaw/` 에 있습니다.
 
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
-- `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
+- `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`(실패 알림기는 `health.env` 를 `status.env` 보다 우선하고, 빈 값은 기존 값을 지우지 않으며, 환경 변수 `CHANNEL`·`discord.env` 의 `CHANNEL` 도 읽습니다, #887)
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_LOG_CAPTURE`(기본 `1`, `0`이면 실시간 로그 캡처 끔)
 - `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`(owner/repo 형식만 이슈 링크로 씀), `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김, 최대 `50`), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`, `20`~`200`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`·`false`·`off`·`disabled`이면 끔. 해석할 수 없는 값은 경고 후 기본값), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, `15`~`3600`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`). 상태는 `queue-board.json` 에 두고 고칠 때마다 `.bak` 사본을 함께 남깁니다(손상되면 사본으로 복구). `--print` 는 Discord 에 게시하지 않고 한 번만 렌더링하며, 스냅샷을 얻지 못하면 종료 코드 `1` 로 끝납니다.
 - `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`/`MEM_FATAL`(남은 %), `PSI_WARN`/`PSI_CRIT`/`PSI_FATAL`, `PSI_GATE_AVAIL_GB`/`PSI_GATE_PCT`, `SWAPIN_WARN`/`SWAPIN_CRIT`(MB/s), `HOLD_MIN`, `NOTIFY_MIN`, `RELIEF`(완화 기능, 기본 `1`), `QUEUE_LOCK`(일시정지 파일 위치)
@@ -61,7 +62,7 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려�
 
 - `Restart=` 재시작도 `StartLimitIntervalSec`·`StartLimitBurst` 에 걸립니다. 상한에 닿은 유닛은 `failed` 로 남고, `klaw-health` 가 5분마다 `reset-failed` 뒤 다시 띄웁니다. 그래서 재시작 폭주 대신 5분 간격 재시도가 됩니다.
 - `klaw-ir-report.timer` 는 `OnCalendar=*:0/10`(벽시계 10분)입니다. 앞 실행이 아직 돌고 있으면 systemd 는 그 회차를 다시 띄우지 않고 그대로 둡니다.
-- 실패 알림은 같은 유닛을 30분에 한 번만 Discord 로 보냅니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). 표준 출력에는 매번 남습니다.
+- 실패 알림은 같은 유닛을 30분에 한 번만 Discord 로 보냅니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). 표준 출력에는 매번 남습니다. Discord 가 설정되지 않았거나 전송에 실패하면 알림 시각을 기록하지 않으며, 실패한 실행의 결과는 systemd 가 넘긴 `SERVICE_RESULT`·`EXIT_CODE`·`EXIT_STATUS` 를 우선 씁니다. 손상·미래 시각 상태 기록은 경고하고 버립니다(#887).
 - `klaw-janitor`·`klaw-ir-report`·`klaw-status-*` 같은 oneshot 은 자기 주기 안에 끝나도록 `TimeoutStartSec` 을 주기보다 짧게 두었습니다(2분 주기 → 90초, 5분 주기 → 4분).
 
 ## 빌드 줄 (`klaw-queue`)
