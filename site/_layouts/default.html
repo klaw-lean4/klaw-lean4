@@ -50,7 +50,8 @@
       <p>
         {% if lang == 'en' %}Code{% else %}코드{% endif %} <code>v{{ g.version | default: "?" }}</code>
         · {% if lang == 'en' %}data snapshot{% else %}데이터 스냅샷{% endif %} <code>{{ g.snapshot | default: "?" }}</code>
-        · {% if lang == 'en' %}site built from{% else %}사이트 빌드 커밋{% endif %} {% if g.commit %}<a href="{{ site.repo_url }}/commit/{{ g.commit }}"><code>{{ g.commit | slice: 0, 7 }}</code></a>{% else %}<code>?</code>{% endif %}
+        {% assign commit_sha = g.commit | default: "" | strip -%}
+        · {% if lang == 'en' %}site built from{% else %}사이트 빌드 커밋{% endif %} {% if commit_sha != "" %}<a href="{{ site.repo_url }}/commit/{{ commit_sha }}"><code>{{ commit_sha | slice: 0, 7 }}</code></a>{% else %}<code>?</code>{% endif %}
       </p>
       <p>
         <a href="{{ site.repo_url }}/blob/main/LICENSE">Apache License 2.0</a>
@@ -61,11 +62,15 @@
   {%- if page.mermaid %}
   <script type="module">
     const blocks = document.querySelectorAll("pre.mermaid");
-    const sources = [...blocks].map((b) => b.textContent);
+    const sources = [...blocks].map((b) => {
+      const clone = b.cloneNode(true);
+      clone.querySelectorAll("br").forEach((br) => br.replaceWith("<br/>"));
+      return clone.textContent;
+    });
     const showFallback = () => {
       blocks.forEach((b, i) => {
         b.removeAttribute("data-processed");
-        b.textContent = sources[i];
+        b.textContent = sources[i].replace(/<br\s*\/?>/gi, " / ");
         b.classList.add("mermaid-fallback");
       });
     };

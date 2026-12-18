@@ -105,23 +105,26 @@ td { font-variant-numeric: tabular-nums; }
 
 .bottom { border-top: 1px solid var(--line); color: var(--muted); font-size: .88rem; padding: 18px 0 28px; }
 .bottom p { margin: .3rem 0; }
+figure { margin: 1.2rem 0; }
 .mermaid { background: var(--panel); border-radius: 8px; padding: 12px; overflow-x: auto; }
 .mermaid-fallback { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: .85rem; }
 
 /* 고정 머리말 아래로 앵커 대상이 가려지지 않게 */
 main, section[id], h1[id], h2[id], h3[id], [id] { scroll-margin-top: 72px; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-.top nav a:hover, .top nav a:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.top nav a:hover, .top nav a:focus-visible, .top nav a[aria-current="page"] { text-decoration: underline; text-underline-offset: 3px; }
 @media (forced-colors: active) {
   /* 강제 팔레트를 존중한다. 등급은 글자로도 구분되므로 색을 보존하지 않는다. */
   .grade { border: 1px solid CanvasText; color: CanvasText; }
   .steps > li::before { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
-  .btn.primary { border: 1px solid ButtonText; background: ButtonFace; color: ButtonText; }
+  .btn.primary { border: 2px solid ButtonText; background: ButtonFace; color: ButtonText; }
   a { text-decoration: underline; }
 }
 @media print {
   :root { --bg: #ffffff; --fg: #1d2433; --muted: #444c5c; --line: #c9ced8; --panel: #ffffff; --accent: #2456c9; --accent-soft: #ffffff; --a: #7a3cc2; --b: #c23c3c; --c: #9a5b00; --m: #4b6178; --code: #f1f3f6; color-scheme: light; }
   body { background: #ffffff; color: #1d2433; }
   .top, .skip, .cta { display: none; }
+  .table-wrap, pre, .mermaid { overflow: visible; }
+  pre { white-space: pre-wrap; }
   a { color: #1d2433; }
 }
