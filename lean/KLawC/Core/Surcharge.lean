@@ -20,8 +20,10 @@ structure Frac where
   d : Nat
   deriving DecidableEq, Repr, Inhabited
 
-/-- 가중 상한 u 를 지키는 한 걸음: v' ≤ v × (1 + u/d), 곧 v' × d ≤ v × (d + n). -/
-def step (u : Frac) (v v' : Nat) : Bool := decide (v' * u.d ≤ v * (u.d + u.n))
+/-- 가중 상한 u 를 지키는 한 걸음: v' ≤ v × (1 + u/d), 곧 v' × d ≤ v × (d + n).
+분모가 0인 단계는 무제한 걸음이 아니라 무효로 거부한다 (#771). -/
+def step (u : Frac) (v v' : Nat) : Bool :=
+  decide (0 < u.d) && decide (v' * u.d ≤ v * (u.d + u.n))
 
 /-- 단계 목록의 곱 Π(1 + uᵢ) 를 (분자, 분모)로. 구조적 재귀. -/
 def grow : List Frac → Nat × Nat
@@ -59,7 +61,7 @@ theorem path_bound : ∀ (us : List Frac) (v : Nat) (vs : List Nat),
     rw [h1, ← h3]
     calc u.d * (last v' vs * (grow us).2) ≤ u.d * (v' * (grow us).1) := Nat.mul_le_mul_left _ ih
       _ = (v' * u.d) * (grow us).1 := h2
-      _ ≤ v * (u.d + u.n) * (grow us).1 := Nat.mul_le_mul_right _ h.1
+      _ ≤ v * (u.d + u.n) * (grow us).1 := Nat.mul_le_mul_right _ h.1.2
 
 /-- 모든 단계 분모가 양수면 곱의 분모도 양수다. -/
 theorem grow_pos : ∀ (us : List Frac), us.all (fun u => decide (0 < u.d)) = true → 0 < (grow us).2
@@ -114,12 +116,26 @@ def Item.ok (i : Item) : Bool :=
     i.ups.all (fun u => decide (0 < u.d)) &&
     (i.clamp || closedByStages i)
 
-/-- 자르는 문장이 있으면 최종 금액 min(x, 상한) 은 언제나 상한 안이다(상한이 분모로 나누어떨어지게
-생성기가 금액 상한은 분모 1 로 낸다). -/
-theorem clamp_within (i : Item) (b x : Nat) (hd : i.cap.d = 1) :
-    within i b (min x (scale i.capRel b * i.cap.n)) = true := by
-  simp only [within, hd, Nat.mul_one, Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨by decide, Nat.min_le_right _ _⟩
+/-- 자르는 문장이 적용한 최종 금액: 상한 `scale × cap.n / cap.d` 로 자른다.
+비율 상한(분모 ≠ 1)에서도 절단값이 상한을 넘지 않게 나눗셈까지 포함한다 (#771). -/
+def clampAmount (i : Item) (b x : Nat) : Nat :=
+  min x (scale i.capRel b * i.cap.n / i.cap.d)
+
+/-- 자르는 문장이 있으면 절단한 최종 금액은 언제나 상한 안이다. -/
+theorem clamp_within (i : Item) (b x : Nat) (hd : 0 < i.cap.d) :
+    within i b (clampAmount i b x) = true := by
+  simp only [within, clampAmount, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨hd, decide_eq_true_eq.mpr ?_⟩
+  calc min x (scale i.capRel b * i.cap.n / i.cap.d) * i.cap.d
+      ≤ (scale i.capRel b * i.cap.n / i.cap.d) * i.cap.d :=
+        Nat.mul_le_mul_right _ (Nat.min_le_right _ _)
+    _ ≤ scale i.capRel b * i.cap.n := Nat.div_mul_le_self _ _
+
+/-- `Item.ok` 인 사슬에 자르는 문장이 있으면 절단값이 상한 안이다 (`ok` 가 분모 양수를 보장). -/
+theorem Item.ok_clamp_within (i : Item) (h : i.ok = true) (_hc : i.clamp = true) (b x : Nat) :
+    within i b (clampAmount i b x) = true := by
+  simp only [Item.ok, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact clamp_within i b x h.1.1.1
 
 /-- 단계 곱으로 닫히면, 모든 기준액 b 와 기본 단계·가중 단계를 지킨 모든 궤적에서 최종 금액이 법률 상한 안이다. -/
 theorem stages_within (i : Item) (h : closedByStages i = true) (b v₀ : Nat) (vs : List Nat)
@@ -163,7 +179,8 @@ structure Wit where
 
 /-- 증인이 기본 단계와 모든 가중 단계를 지키면서 법률 상한을 넘는다. 자르는 문장이 없는 읽기에서만 의미가 있다. -/
 def Wit.breaks (i : Item) (w : Wit) : Bool :=
-  !i.clamp && decide (0 < i.cap.d) && basicOk i w.b w.v₀ && path i.ups w.v₀ w.vs && !within i w.b (last w.v₀ w.vs)
+  !i.clamp && decide (0 < i.cap.d) && i.ups.all (fun u => decide (0 < u.d)) &&
+    basicOk i w.b w.v₀ && path i.ups w.v₀ w.vs && !within i w.b (last w.v₀ w.vs)
 
 /-- 반례: 증인이 확인되면 시행령(과 고시)의 단계만으로는 그 기준액에서 최종 금액이 법률 상한을 넘을 수 있다. -/
 theorem Wit.exceeds (i : Item) (w : Wit) (h : w.breaks i = true) :
@@ -171,7 +188,7 @@ theorem Wit.exceeds (i : Item) (w : Wit) (h : w.breaks i = true) :
       scale i.capRel w.b * i.cap.n < last w.v₀ w.vs * i.cap.d := by
   simp only [Wit.breaks, Bool.and_eq_true, Bool.not_eq_true', within, Bool.and_eq_false_imp,
     decide_eq_true_eq, decide_eq_false_iff_not, Nat.not_le] at h
-  exact ⟨h.1.1.1.1, h.1.1.2, h.1.2, h.2 h.1.1.1.2⟩
+  exact ⟨h.1.1.1.1.1, h.1.1.2, h.1.2, h.2 h.1.1.1.1.2⟩
 
 /-- 증인이 있으면 단계 곱만으로는 닫히지 않는다(두 판정이 서로 어긋나지 않는다). -/
 theorem Wit.not_closed (i : Item) (w : Wit) (h : w.breaks i = true) : closedByStages i = false := by
@@ -190,5 +207,14 @@ example :
 example :
     let badClamp : Item := ⟨none, true, ⟨1, 0⟩, true, [], true⟩
     badClamp.ok = false ∧ within badClamp 100 10 = false := by decide
+
+-- 분모 0 가중 단계는 증인을 통과시키지 못하고, 비율 상한 절단값은 상한 안이다 (#771).
+example : step ⟨1, 0⟩ 1 1000000000 = false := by decide
+example :
+    let i : Item := ⟨some ⟨1, 1⟩, false, ⟨1, 1⟩, false, [⟨1, 0⟩], false⟩
+    Wit.breaks i ⟨0, 1, [1000000]⟩ = false := by decide
+example :
+    let i : Item := ⟨none, true, ⟨1, 2⟩, true, [], true⟩
+    i.ok = true ∧ clampAmount i 100 80 = 50 ∧ within i 100 (clampAmount i 100 80) = true := by decide
 
 end KLawC.Surcharge

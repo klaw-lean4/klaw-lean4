@@ -25,7 +25,7 @@ alternate: /
   <a class="btn" href="{{ site.repo_url }}">GitHub</a>
 </div>
 
-<div class="stats" aria-label="Latest full corpus build">
+<div class="stats" role="group" aria-label="Latest full corpus build">
   <div class="stat"><b>{{ t.laws }}</b><span>statutes, rules and ordinances checked</span></div>
   <div class="stat"><b>{{ t.valid_refs }}</b><span>citations resolved to an existing article</span></div>
   <div class="stat"><b>{{ t.audited }}</b><span>Lean declarations passing the axiom audit (sum over runs)</span></div>

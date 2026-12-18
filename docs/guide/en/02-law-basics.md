@@ -5,7 +5,7 @@ lang: en
 title: Statutory Basics
 summary: Korean legal hierarchy, the article-paragraph-subparagraph-item tree, citations, mutatis mutandis (junyong), delegation, definitions, provisos (danseo), and statutory reservation explained for non-lawyers.
 updated: 2026-12-18
-basis_commit: 6169bc8bbdd0
+basis_commit: 238337ad7d01
 sources:
   - lean/KLawC/Core/Level.lean
   - rust/klaw-build/src/main.rs
@@ -102,6 +102,7 @@ Four quirks of Korean statutes shape klaw's design:
 ## 3. How Statutes Point to One Another
 
 - **Citations**: Cross-references take many forms—named statutes ("「민법」 제3조"), self-references ("이 법 제10조", "this Act"), nearest prior statute ("같은 법 제7조", "the same Act"), relative units ("제2항제3호"), aliases ("「X」(이하 '법'이라 한다)"), and ranges ("제1조부터 제3조까지"). Resolving these to `(statute, article, para, item, mok)` is the **linker's** job (Chapter 7).
+An alias definition attached to the first citation ("「타법」(이하 '법'이라 한다) 제10조") makes that citation and a later "법 제12조" refer to the defined statute rather than the parent Act, and "동법 제10조" is also read as a citation to the parent Act. Words such as "같은 호칭", "같은 조항" and "같은 항목" are not read as relative same-item/article/paragraph references, and parallel citations such as "법 제5조 및 제6조" resolve to each cited article.
 - **Mutatis mutandis (*junyong*, 준용)**: Applying another provision to a new situation with necessary modifications, often paired with substitutions ("in such cases, 'permit' shall be read as 'report'"). klaw models *junyong* as a **call graph**; a loop in this graph is a *junyong* cycle (Grade M).
 - **Delegation (위임)**: "prescribed by Presidential Decree" (`대통령령으로 정한다`). klaw models this as an **external declaration**; if the Presidential Decree never cites "Act Art. N", that is an unreceived delegation candidate (Grade M). When a statute delegates within a numeric cap ("a ratio prescribed by Presidential Decree within 30/100"), `kcap.py` pairs and checks the cap (Chapter 10).
 - **Definitions**: "In this Act, 'X' means Y." Definitions carry a scope ("in this Act", "in this Article"). Two differing definitions reaching the same term are flagged as a definition conflict candidate (Grade M).
