@@ -425,7 +425,7 @@ check_top_config "$top_dir" > /dev/null 2>&1
 reset_state
 top_dir="$tmp_root/top_drafts"
 top_fixture "$top_dir"
-sed -i 's/include_drafts: false/include_drafts: true/' "$top_dir/.gemini/config.yaml"
+sed 's/include_drafts: false/include_drafts: true/' "$top_dir/.gemini/config.yaml" > "$top_dir/.gemini/config.yaml.tmp" && mv "$top_dir/.gemini/config.yaml.tmp" "$top_dir/.gemini/config.yaml"
 check_top_config "$top_dir" > /dev/null 2>&1
 [ "$fail" -eq 1 ] || { echo "include_drafts: true was not caught"; exit 1; }
 

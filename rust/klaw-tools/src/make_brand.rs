@@ -287,23 +287,27 @@ fn parse_svg(svg: &str) -> Result<Vec<SvgElem>, String> {
     Ok(elems)
 }
 
-fn relative_luminance(hex: &str) -> f64 {
+fn relative_luminance(hex: &str) -> Result<f64, String> {
     let h = hex.trim_start_matches('#');
-    assert_eq!(h.len(), 6, "6자리 16진수 색이어야 함: {hex}");
-    let chan = |i: usize| -> f64 {
-        let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0;
-        if v <= 0.04045 {
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("6자리 16진수 색이어야 함: {hex}"));
+    }
+    let chan = |i: usize| -> Result<f64, String> {
+        let v = u8::from_str_radix(&h[i..i + 2], 16)
+            .map_err(|_| format!("16진수 색을 읽을 수 없음: {hex}"))? as f64
+            / 255.0;
+        Ok(if v <= 0.04045 {
             v / 12.92
         } else {
             ((v + 0.055) / 1.055).powf(2.4)
-        }
+        })
     };
-    0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
+    Ok(0.2126 * chan(0)? + 0.7152 * chan(2)? + 0.0722 * chan(4)?)
 }
 
-fn contrast_ratio(a: &str, b: &str) -> f64 {
-    let (la, lb) = (relative_luminance(a), relative_luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+fn contrast_ratio(a: &str, b: &str) -> Result<f64, String> {
+    let (la, lb) = (relative_luminance(a)?, relative_luminance(b)?);
+    Ok((la.max(lb) + 0.05) / (la.min(lb) + 0.05))
 }
 
 const NUMERIC_ATTRS: &[&str] = &[
@@ -395,7 +399,8 @@ fn validate_glyph_path(d: &str) -> Result<(), String> {
     }) {
         return Err("글자 패스에 허용하지 않는 문자가 있음".to_string());
     }
-    let num_re = regex::Regex::new(r"-?\d+(?:\.\d+)?").expect("valid number regex");
+    static NUM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let num_re = NUM_RE.get_or_init(|| regex::Regex::new(r"-?\d+(?:\.\d+)?").expect("valid number regex"));
     let mut count = 0usize;
     for m in num_re.find_iter(d) {
         let n: f64 = m.as_str().parse().map_err(|_| "글자 패스의 숫자가 아님")?;
@@ -505,7 +510,7 @@ fn validate_asset(kind: &str, asset: &str, generated: &str) -> Result<(), String
         .find(|f| *f != "none")
         .ok_or("자산에 강조색 g 가 없음")?;
     let check = |fg: &str, bg: &str, label: &str| -> Result<(), String> {
-        let ratio = contrast_ratio(fg, bg);
+        let ratio = contrast_ratio(fg, bg)?;
         if ratio < 4.5 {
             Err(format!(
                 "{kind}: {label} 대비 부족 ({fg} on {bg}, {ratio:.2}:1 < 4.5:1)"
