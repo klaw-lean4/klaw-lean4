@@ -1059,8 +1059,9 @@ fn kernel_broken_non_lean_link_is_ignored_but_broken_lean_link_fails() {
 
 #[test]
 fn deleted_article_dup_residue_and_null_fault_coords_are_tolerated() {
-    // 삭제된 조 안의 중복 구조 잔재는 문맥 법령 검사를 막지 않는다.
+    // 삭제된 조 안의 중복 구조 잔재는 비참조·참조 문맥 법령과 일반 법령 생성 모두 막지 않는다.
     let dup_deleted = r#"{"code":1000,"deleted":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]},{"no":1,"deleted":false,"items":[{"no":2}]}]}"#;
+    let live_art_2 = r#"{"code":2000,"deleted":false,"paras":[]}"#;
     let tmp = TmpDir::new("ctx-deleted-dup");
     let out = run_emit(
         tmp.path(),
@@ -1073,6 +1074,36 @@ fn deleted_article_dup_residue_and_null_fault_coords_are_tolerated() {
         "",
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // 인용되어 실제로 Law.mk 정의(art_lit)를 생성하는 문맥 법령에서도 삭제된 조 잔재는 허용된다.
+    let tmp = TmpDir::new("ctx-referenced-deleted-dup");
+    let ref_to_ctx = r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000099","dst_name":"문맥법","dst_art":2000,"dst_para":0,"dst_item":0,"dst_mok":0}"#;
+    let out = run_emit(
+        tmp.path(),
+        &format!(
+            "{}\n{}\n",
+            good_law(),
+            law_with("000099", "문맥법", "법률", "true", &format!("{dup_deleted},{live_art_2}"))
+        ),
+        &format!("{ref_to_ctx}\n"),
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // 살아 있는 조(deleted: false)의 서로 다른 호 구조 중복은 여전히 거부한다.
+    let dup_live = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]},{"no":1,"deleted":false,"items":[{"no":2}]}]}"#;
+    let tmp = TmpDir::new("ctx-referenced-live-dup");
+    let out = run_emit(
+        tmp.path(),
+        &format!(
+            "{}\n{}\n",
+            good_law(),
+            law_with("000099", "문맥법", "법률", "true", &format!("{dup_live},{live_art_2}"))
+        ),
+        &format!("{ref_to_ctx}\n"),
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 
     // 안 쓰는 결함 좌표의 null 은 없는 좌표와 같다.
     let tmp = TmpDir::new("fault-null-coords");
@@ -1157,4 +1188,85 @@ fn mods_output_must_not_overwrite_kernel_tree() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert_eq!(fs::read_to_string(&core).unwrap(), "-- kernel original\n");
+}
+
+#[test]
+fn mods_nonexistent_check_symbols_relative_and_mutations_input_backup_are_safe() {
+    // check_symbols.json 이 아직 없을 때도 `./`·`..` 경유 --mods 겹침을 거부한다.
+    let tmp = TmpDir::new("mods-uncreated-check-symbols");
+    let laws_text = format!("{}\n", good_law());
+    fs::write(tmp.path().join("laws.jsonl"), &laws_text).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+    let out = Command::new(bin())
+        .current_dir(tmp.path())
+        .arg("--laws")
+        .arg("laws.jsonl")
+        .arg("--refs")
+        .arg("refs.jsonl")
+        .arg("--faults")
+        .arg("faults.jsonl")
+        .arg("--out")
+        .arg("./out")
+        .arg("--kernel")
+        .arg(kernel())
+        .arg("--mods")
+        .arg("out/missing_sub/../check_symbols.json")
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!tmp.path().join("out/check_symbols.json").exists());
+
+    // 없는 중간 디렉터리를 거친 입력 파일 덮어쓰기(`missing/../laws.jsonl`)도 막는다.
+    let out_in = Command::new(bin())
+        .current_dir(tmp.path())
+        .arg("--laws")
+        .arg("laws.jsonl")
+        .arg("--refs")
+        .arg("refs.jsonl")
+        .arg("--faults")
+        .arg("faults.jsonl")
+        .arg("--out")
+        .arg("out")
+        .arg("--kernel")
+        .arg(kernel())
+        .arg("--mods")
+        .arg("missing_sub/../laws.jsonl")
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(out_in.status.code(), Some(1), "{}", stderr(&out_in));
+    assert_eq!(fs::read_to_string(tmp.path().join("laws.jsonl")).unwrap(), laws_text);
+
+    // --mutations 가 입력 파일과 같을 때 옆에 `.bak` 이 있어도 입력을 건드리지 않고 거부한다.
+    let tmp_chk = TmpDir::new("mutations-input-bak-untouched");
+    let in_dir = tmp_chk.path().join("in");
+    fs::create_dir_all(&in_dir).unwrap();
+    for name in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+        fs::write(in_dir.join(format!("{name}.jsonl")), "").unwrap();
+    }
+    fs::write(in_dir.join("conflicts.jsonl"), "current-input\n").unwrap();
+    fs::write(in_dir.join("conflicts.jsonl.bak"), "stale-user-backup\n").unwrap();
+    let chk = Command::new(bin())
+        .arg("checks")
+        .arg("--in")
+        .arg(&in_dir)
+        .arg("--out")
+        .arg(tmp_chk.path().join("out"))
+        .arg("--mutations")
+        .arg(in_dir.join("conflicts.jsonl"))
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(1), "{}", stderr(&chk));
+    assert_eq!(
+        fs::read_to_string(in_dir.join("conflicts.jsonl")).unwrap(),
+        "current-input\n",
+        "잘못된 --mutations 거부 전에 입력 파일을 .bak 으로 덮어썼다"
+    );
+    assert!(in_dir.join("conflicts.jsonl.bak").exists());
 }

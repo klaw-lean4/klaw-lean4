@@ -170,12 +170,9 @@ fn main_penalty(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
     }
 }
 
-/// 두 경로가 같은 파일인가(있는 파일은 링크를 풀어 비교한다).
+/// 두 경로가 같은 자리인가(없는 출력 경로도 부모 링크·`..`·`.` 를 풀어 비교한다).
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
+    klaw_emit::same_path(a, b)
 }
 
 fn main() {

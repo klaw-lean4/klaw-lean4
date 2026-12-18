@@ -677,7 +677,12 @@ pub(crate) fn commit_txn(ops: &[TxnOp], marker_dir: &Path) -> R<()> {
                 if let Err(re) = rolled {
                     return Err(format!("배치 동기화 실패: {}; 되돌리기 실패: {}", se, re));
                 }
-                let _ = remove_any(&jp);
+                if let Err(re) = remove_any(&jp)
+                    .map_err(|er| format!("{}: 저널 삭제 실패: {}", jp.display(), er))
+                    .and_then(|_| sync_dir(marker_dir))
+                {
+                    return Err(format!("배치 동기화 실패, 앞 상태로 되돌렸으나 {}", re));
+                }
                 return Err(format!("배치 동기화 실패, 앞 상태로 되돌렸다: {}", se));
             }
         }
@@ -689,8 +694,9 @@ pub(crate) fn commit_txn(ops: &[TxnOp], marker_dir: &Path) -> R<()> {
         if let Err(re) = rolled {
             return Err(format!("완료 표지 실패: {}; 되돌리기 실패: {}", de, re));
         }
-        if let Err(re) =
-            remove_any(&jp).map_err(|er| format!("{}: 저널 삭제 실패: {}", jp.display(), er))
+        if let Err(re) = remove_any(&jp)
+            .map_err(|er| format!("{}: 저널 삭제 실패: {}", jp.display(), er))
+            .and_then(|_| sync_dir(marker_dir))
         {
             return Err(format!("완료 표지 실패, 앞 상태로 되돌렸으나 {}", re));
         }
@@ -899,6 +905,11 @@ pub(crate) fn abs_path(path: &Path) -> PathBuf {
 
 pub(crate) fn path_within(path: &Path, dir: &Path) -> bool {
     abs_path(path).starts_with(abs_path(dir))
+}
+
+/// 두 경로가 같은 자리를 가리키는지(없는 파일이라도 부모 링크·`..`·`.` 를 풀어 비교한다).
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    abs_path(a) == abs_path(b)
 }
 
 /// 경로가 디렉터리 안(같은 경로 포함)인지. 링크·`..` 를 푼다.
@@ -1337,7 +1348,9 @@ fn art_lit(a: &V) -> R<String> {
         let no = p.at("no")?;
         let k = nat_canon(no, "para.no")?;
         let d = flag_req(p.get("deleted"), "deleted")?;
-        if !d {
+        // 삭제된 조(live == false)는 Lean 커널(Refs.lean)의 항·호·목 술어가 모두 x.live 를
+        // 전제로 하므로 check_law 와 같게 삭제된 조 안의 중복 구조 잔재는 거부하지 않는다.
+        if live && !d {
             let sig = live_items_sig(p)?;
             if let Some(prev) = para_sig.get(&k) {
                 if prev != &sig {
@@ -1368,15 +1381,17 @@ fn art_lit(a: &V) -> R<String> {
             // 0번은 항·호·목 모두 "없음" 자리표시다: 목록에는 넣지 않되 그 아래 단위는 남긴다(#769).
             let ik = nat_canon(ino, "item.no")?;
             let s = live_subs_sig(i)?;
-            if let Some(prev) = item_sig.get(&ik) {
-                if prev != &s {
-                    return Err(format!(
-                        "ValueError: 제{}항의 같은 호 번호 {} 가 서로 다른 목 구조로 중복됐다",
-                        pk, ik
-                    ));
+            if live {
+                if let Some(prev) = item_sig.get(&ik) {
+                    if prev != &s {
+                        return Err(format!(
+                            "ValueError: 제{}항의 같은 호 번호 {} 가 서로 다른 목 구조로 중복됐다",
+                            pk, ik
+                        ));
+                    }
+                } else {
+                    item_sig.insert(ik.clone(), s);
                 }
-            } else {
-                item_sig.insert(ik.clone(), s);
             }
             if ik != "0" && its_key.insert((pk.clone(), ik)) {
                 its.push((*pno, ino));

@@ -1486,6 +1486,21 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     // 출력 하위 디렉터리가 링크면 stale 수집·확정 쓰기가 트리 밖을 지우고 덮는다.
     reject_symlink_dir(&klawc_dir)?;
     reject_symlink_dir(&checks_dir)?;
+    // 변이 출력이 입력·심볼·모듈 자리를 덮으면 그 파일이 사라진다. 레거시 백업 복구보다
+    // 먼저 막아야 잘못 넘긴 입력 경로 옆의 `.bak` 이 입력 원본을 덮어쓰지 않는다(#875).
+    if let Some(m) = mutations {
+        for n in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            if crate::abs_path(m) == crate::abs_path(&p(n)) {
+                return Err(format!("{}: --mutations 경로가 {} 입력과 같다", m.display(), n));
+            }
+        }
+        if crate::abs_path(m) == crate::abs_path(&out.join("check_symbols.json")) {
+            return Err(format!("{}: --mutations 경로가 심볼 파일과 같다", m.display()));
+        }
+        if path_within(m, &lean_root) {
+            return Err(format!("{}: --mutations 경로가 출력 lean 디렉터리 안에 있다", m.display()));
+        }
+    }
     // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
     // 레거시 복구를 먼저 해야 완료 표지가 지워지기 전에 확정 완료분 백업을 가릴 수 있다.
     recover_legacy_backups(&checks_dir, None, &lean_root)?;
@@ -1500,20 +1515,6 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     // 스테이징은 유일 이름이라 pid 재사용·고아와 부딪히지 않고, 남은 고아는 시작 때 치운다.
     clean_stale_stages(&klawc_dir)?;
     let stage_dir = klawc_dir.join(format!("Checks.stage-{}", unique_suffix()));
-    // 변이 출력이 입력·심볼·모듈 자리를 덮으면 그 파일이 사라진다. 쓰기 전에 막는다(#875).
-    if let Some(m) = mutations {
-        for n in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
-            if crate::abs_path(m) == crate::abs_path(&p(n)) {
-                return Err(format!("{}: --mutations 경로가 {} 입력과 같다", m.display(), n));
-            }
-        }
-        if crate::abs_path(m) == crate::abs_path(&out.join("check_symbols.json")) {
-            return Err(format!("{}: --mutations 경로가 심볼 파일과 같다", m.display()));
-        }
-        if path_within(m, &lean_root) {
-            return Err(format!("{}: --mutations 경로가 출력 lean 디렉터리 안에 있다", m.display()));
-        }
-    }
     // 변이는 임시 파일에 쌓고 전체 성공 후에만 제자리로 옮긴다.
     // 실패한 실행이 앞 실행의 변이 기록을 지우지 않는다.
     let (mutw, mut_tmp) = match mutations {
