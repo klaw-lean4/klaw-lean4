@@ -1654,8 +1654,9 @@ fn s(x: &str) -> Value {
     Value::String(x.to_string())
 }
 
-/// 준용 그래프의 꼭짓점 (법, 조, 항). 법이 None 이면 None.
-pub type Node = (Option<String>, Code, Code);
+/// 준용 그래프의 꼭짓점 (법, 조, 항, 호). 법이 None 이면 None.
+/// klaw-sem 전파의 간선 노드 `(law, art, para, item)` 와 같은 단위다 (#846).
+pub type Node = (Option<String>, Code, Code, Code);
 
 /// 인용 하나를 처리한 결과
 pub struct RefOut {
@@ -1676,9 +1677,23 @@ pub fn jun_nodes(r: &Obj) -> R<(Node, Node)> {
         })
     };
     Ok((
-        (law("src")?, get_code(r, "src_art")?, get_code(r, "src_para")?),
-        (law("dst")?, get_code(r, "dst_art")?, get_code(r, "dst_para")?),
+        (law("src")?, get_code(r, "src_art")?, get_code(r, "src_para")?, get_code(r, "src_item")?),
+        (law("dst")?, get_code(r, "dst_art")?, get_code(r, "dst_para")?, get_code(r, "dst_item")?),
     ))
+}
+
+/// `deleg` 한 줄을 검사한 결과 (#846)
+pub enum DelegOutcome {
+    /// 대통령령 위임이 아닌 행(총리령·부령·조례·규칙·고시 등) — 검사하지 않는다.
+    NonDecree,
+    /// 「법령명 시행령」이 코퍼스에 없다.
+    NoChildLaw,
+    /// 「법령명 시행령」이 문맥 전용 법령으로만 있다.
+    ChildContext,
+    /// 시행령이 위임 조문을 인용한다(수신 완료).
+    Received,
+    /// 시행령이 위임 조문을 인용하지 않는다(결함 포함).
+    Unreceived(Obj),
 }
 
 impl Checker {
@@ -1971,6 +1986,12 @@ impl Checker {
         let _ = opt_flag(r, "bare")?;
         let _ = opt_flag(r, "explicit")?;
         let doubt_opt = opt_str(r, "doubt")?.map(str::to_string);
+        // 생산자가 남긴 모호 표시(#846). 값을 읽지 않으면 모호한 인용이 확실한 인용과 구분되지 않는다.
+        let amb_opt = match r.get("amb") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(x)) => Some(x.clone()),
+            Some(v) => return Err(format!("amb 가 문자열이 아니다: {v}")),
+        };
         let dst0 = match get(r, "dst")? {
             Value::Null => {
                 r.insert("status".into(), s("external"));
@@ -1980,6 +2001,7 @@ impl Checker {
             v => return Err(format!("dst 가 문자열이 아니다: {v}")),
         };
         let mut dst = dst0;
+        let mut alt_switched = false;
         if r.get("alts").is_some_and(truthy) && !self.ref_resolves(&dst, &w, &dst_art) {
             let alts = match r.get("alts") {
                 Some(Value::Array(a)) => a.clone(),
@@ -1995,6 +2017,7 @@ impl Checker {
                         r.insert("dst_name".into(), s(nm));
                         r.insert("status_note".into(), s("ok_ambig"));
                         dst = aid;
+                        alt_switched = true;
                         break;
                     }
                 }
@@ -2116,6 +2139,10 @@ impl Checker {
         match f {
             None => {
                 r.insert("status".into(), s("ok"));
+                // 대안 법령으로 바꾸지 않았더라도 `amb` 표시가 있으면 모호함을 드러낸다 (#846).
+                if !alt_switched && amb_opt.as_deref().is_some_and(|x| !x.is_empty()) && !r.contains_key("status_note") {
+                    r.insert("status_note".into(), s("ok_ambig"));
+                }
                 out.ok = true;
             }
             Some(mut f) => {
@@ -2160,12 +2187,12 @@ impl Checker {
         finish(r, out)
     }
 
-    /// 위임 미이행 후보 (deleg 한 줄)
-    pub fn deleg_fault(&self, d: &Obj, received: impl Fn(&str, &str, &Code) -> bool) -> R<Option<Obj>> {
+    /// 위임 검사 결과 (#846). 시행령 부재(문맥 전용 포함)와 수신 완료를 구분한다.
+    pub fn deleg_check(&self, d: &Obj, received: impl Fn(&str, &str, &Code) -> bool) -> R<DelegOutcome> {
         let to = get_str(d, "to")?;
         // 대통령령 위임이 아닌 행은 건너뛰므로 나머지 칸을 요구하지 않는다 (#766 리뷰).
         if to != "대통령령" {
-            return Ok(None);
+            return Ok(DelegOutcome::NonDecree);
         }
         let law = get_str(d, "law")?;
         let law_name = get_str(d, "law_name")?;
@@ -2173,16 +2200,16 @@ impl Checker {
         let _ = get_code(d, "para")?;
         let _ = get_str(d, "quote")?;
         let key = norm(law_name) + "시행령";
-        let Some(&di) = self.byname.get(&key) else { return Ok(None) };
+        let Some(&di) = self.byname.get(&key) else { return Ok(DelegOutcome::NoChildLaw) };
         let dec = &self.laws[di];
         if dec.context {
-            return Ok(None);
+            return Ok(DelegOutcome::ChildContext);
         }
         if received(&dec.id, law, &art) {
-            return Ok(None);
+            return Ok(DelegOutcome::Received);
         }
         let al = artlabel(&art);
-        Ok(Some(obj(vec![
+        Ok(DelegOutcome::Unreceived(obj(vec![
             ("grade", s("M")),
             ("kind", s("delegationUnreceived")),
             ("law", get(d, "law")?.clone()),
@@ -2192,6 +2219,14 @@ impl Checker {
             ("quote", get(d, "quote")?.clone()),
             ("msg", s(&format!("{al}의 대통령령 위임을 「{}」이 '법 {al}'로 인용하지 않는다", dec.name))),
         ])))
+    }
+
+    /// 위임 미이행 후보 (deleg 한 줄)
+    pub fn deleg_fault(&self, d: &Obj, received: impl Fn(&str, &str, &Code) -> bool) -> R<Option<Obj>> {
+        match self.deleg_check(d, received)? {
+            DelegOutcome::Unreceived(f) => Ok(Some(f)),
+            _ => Ok(None),
+        }
     }
 
     /// 부칙: 없는 조의 개정규정(A), 같은 조에 시행일 둘 이상(M)
@@ -2268,23 +2303,11 @@ impl Checker {
     /// 문자열 해시(PYTHONHASHSEED)에 따라 실행마다 바뀐다. 여기서는 집합을 넣은 차례로 돈다(결정적).
     /// 어떤 꼭짓점 모임이 순환인지는 차례와 상관없이 같다.
     pub fn junyong_faults(&self, edges: &[(Node, Node)]) -> Vec<Obj> {
+        // klaw-sem 전파의 순환 판정과 같은 단위·같은 간선 집합을 쓴다 (#846):
+        // 꼭짓점은 (법, 조, 항, 호) 이고, 자기 자신으로 돌아오는 간선도 결함으로 남긴다.
         let mut g: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
-        let mut paras_of: IndexMap<(Option<String>, Code), IndexSet<Code>> = IndexMap::new();
         for (a, b) in edges {
-            if a == b {
-                continue;
-            }
             g.entry(a.clone()).or_default().insert(b.clone());
-            paras_of.entry((a.0.clone(), a.1.clone())).or_default().insert(a.2.clone());
-        }
-        for ((lid, art), ps) in &paras_of {
-            for p in ps {
-                let zero: Node = (lid.clone(), art.clone(), Code::ZERO);
-                let me: Node = (lid.clone(), art.clone(), p.clone());
-                if p.nz() && !g.entry(me.clone()).or_default().contains(&zero) {
-                    g.entry(zero).or_default().insert(me);
-                }
-            }
         }
         let mut out = Vec::new();
         let mut scc_list = sccs(&g);
@@ -2299,7 +2322,9 @@ impl Checker {
                 let parts: Vec<String> = order
                     .iter()
                     .map(|x| {
-                        let pl = artlabel(&x.1) + &(if x.2.nz() { format!("제{}항", x.2) } else { String::new() });
+                        let pl = artlabel(&x.1)
+                            + &(if x.2.nz() { format!("제{}항", x.2) } else { String::new() })
+                            + &(if x.3.nz() { itemlabel(&x.3) } else { String::new() });
                         format!("{} {pl}", self.name_or(&x.0, "?"))
                     })
                     .collect();
@@ -2308,6 +2333,7 @@ impl Checker {
                     ("kind", s("junyongCycle")),
                     ("law", rep.0.as_ref().map_or(Value::Null, |x| s(x))),
                     ("art", rep.1.to_value()),
+                    ("item", rep.3.to_value()),
                     ("law_name", s(&self.name_or(&rep.0, ""))),
                     ("msg", s(&format!("준용 순환: {}", parts.join(" → ")))),
                 ]));
@@ -3552,7 +3578,7 @@ mod tests {
     fn junyong_cycle_message_follows_real_edges_912() {
         // A -> B, A -> C, B -> A, C -> B (SCC {A,B,C}). 예전 DFS 순서는 A -> B -> C 처럼
         // B -> C 간선이 없는 짝을 보여 줄 수 있었다.
-        let n = |l: &str, a: i64| (Some(l.to_string()), Code::S(a), Code::ZERO);
+        let n = |l: &str, a: i64| (Some(l.to_string()), Code::S(a), Code::ZERO, Code::ZERO);
         let (a, b, c) = (n("L", 1), n("L", 2), n("L", 3));
         let mut g: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
         g.entry(a.clone()).or_default().insert(b.clone());
@@ -4758,4 +4784,159 @@ mod tests {
             assert!(expiry_faults_for_law("000003", "시험법", &target(mark), "").is_err(), "{what} (기준일 없음)");
         }
     }
+
+    // ------------------------------------------------------------ #846 계약 시험
+
+    fn issue846_law(v: serde_json::Value) -> Law {
+        let li: LawIn = serde_json::from_value(v).unwrap();
+        compact_law(li, "20260101", false).unwrap()
+    }
+
+    fn issue846_ref(dst: &str, dst_art: i64, extra: Vec<(&str, Value)>) -> Obj {
+        let mut r = obj(vec![
+            ("src", s("SELF")),
+            ("src_name", s("시험법")),
+            ("src_art", Value::from(1000)),
+            ("src_para", Value::from(0)),
+            ("src_item", Value::from(0)),
+            ("dst", s(dst)),
+            ("dst_name", s(dst)),
+            ("dst_art", Value::from(dst_art)),
+            ("dst_para", Value::from(0)),
+            ("dst_item", Value::from(0)),
+            ("dst_mok", Value::from(0)),
+            ("quote", s("제9조")),
+        ]);
+        for (k, v) in extra {
+            r.insert(k.into(), v);
+        }
+        r
+    }
+
+    #[test]
+    fn issue846_amb_paren_list_marks_status_note_even_when_primary_resolves() {
+        let laws = vec![
+            issue846_law(serde_json::json!({"id":"G","name":"갑법","effective":"20260101",
+                "articles":[{"code":2000,"text":"제2조(적용) 목적이다."}]})),
+            issue846_law(serde_json::json!({"id":"SELF","name":"시험법","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]})),
+        ];
+        let ck = Checker::new(laws, String::new());
+        // 괄호 안 사슬 인용: 기본 대상(갑법 제2조)이 해소되고 alts=[자기 법령] 도 함께 남은 경우.
+        let mut r = issue846_ref("G", 2000, vec![
+            ("alts", serde_json::json!(["시험법"])),
+            ("amb", Value::String("paren_list".into())),
+        ]);
+        let out = ck.check_ref(&mut r, false).unwrap();
+        assert!(out.ok);
+        assert_eq!(r.get("status").and_then(Value::as_str), Some("ok"));
+        assert_eq!(
+            r.get("status_note").and_then(Value::as_str),
+            Some("ok_ambig"),
+            "모호 표시가 있는 인용은 status_note 로 드러나야 한다: {r:?}"
+        );
+
+        // amb 가 문자열이 아니면 침묵 통과하지 않는다.
+        let mut bad = issue846_ref("G", 2000, vec![("amb", Value::from(1))]);
+        assert!(ck.check_ref(&mut bad, false).is_err());
+    }
+
+    #[test]
+    fn issue846_alts_tries_past_fifth_candidate() {
+        let mut laws = vec![issue846_law(serde_json::json!({"id":"SELF","name":"시험법","effective":"20260101",
+            "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]}))];
+        let names = ["일법", "이법", "삼법", "사법", "오법"];
+        for (i, nm) in names.iter().enumerate() {
+            let arts = if i == 4 {
+                serde_json::json!([{"code":9000,"text":"제9조(적용) 목적이다."}])
+            } else {
+                serde_json::json!([{"code":1000,"text":"제1조(목적) 목적이다."}])
+            };
+            laws.push(issue846_law(serde_json::json!({
+                "id": format!("L{i}"), "name": nm, "effective": "20260101", "articles": arts
+            })));
+        }
+        let ck = Checker::new(laws, String::new());
+        // 다섯 후보를 모두 준다: 앞 넷은 대상 조가 없고 다섯째(오법)에만 제9조가 있다.
+        let mut r = issue846_ref("SELF", 9000, vec![
+            ("alts", serde_json::json!(["일법", "이법", "삼법", "사법", "오법"])),
+        ]);
+        let out = ck.check_ref(&mut r, false).unwrap();
+        assert!(out.ok, "다섯 번째 후보가 시도되어야 한다: {r:?}");
+        assert_eq!(r.get("dst").and_then(Value::as_str), Some("L4"));
+        assert_eq!(r.get("dst_name").and_then(Value::as_str), Some("오법"));
+        assert_eq!(r.get("status_note").and_then(Value::as_str), Some("ok_ambig"));
+    }
+
+    #[test]
+    fn issue846_deleg_check_distinguishes_missing_child_and_received() {
+        let laws = vec![
+            issue846_law(serde_json::json!({"id":"A","name":"위임시험법","effective":"20260101",
+                "articles":[{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]})),
+            issue846_law(serde_json::json!({"id":"D","name":"위임시험법 시행령","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]})),
+            issue846_law(serde_json::json!({"id":"A2","name":"문맥시험법","effective":"20260101",
+                "articles":[{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]})),
+            issue846_law(serde_json::json!({"id":"D2","name":"문맥시험법 시행령","effective":"20260101",
+                "context": true, "articles":[]})),
+        ];
+        let ck = Checker::new(laws, String::new());
+        let row = |law_name: &str| obj(vec![
+            ("to", s("대통령령")), ("law", s("A")), ("law_name", s(law_name)),
+            ("art", Value::from(2000)), ("para", Value::from(0)), ("quote", s("대통령령으로 정한다")),
+        ]);
+        let d = row("위임시험법");
+        assert!(matches!(ck.deleg_check(&d, |_, _, _| true).unwrap(), DelegOutcome::Received));
+        match ck.deleg_check(&d, |_, _, _| false).unwrap() {
+            DelegOutcome::Unreceived(f) => assert_eq!(f.get("kind").and_then(Value::as_str), Some("delegationUnreceived")),
+            _ => panic!("미수신이어야 함"),
+        }
+        assert!(matches!(ck.deleg_check(&row("없는법"), |_, _, _| false).unwrap(), DelegOutcome::NoChildLaw));
+        assert!(matches!(ck.deleg_check(&row("문맥시험법"), |_, _, _| false).unwrap(), DelegOutcome::ChildContext));
+        let other = obj(vec![("to", s("고시"))]);
+        assert!(matches!(ck.deleg_check(&other, |_, _, _| false).unwrap(), DelegOutcome::NonDecree));
+        // deleg_fault 호환: 대통령령 아닌 행은 나머지 칸이 없어도 건너뛴다.
+        assert!(ck.deleg_fault(&other, |_, _, _| false).unwrap().is_none());
+    }
+
+    #[test]
+    fn issue846_junyong_cycle_uses_item_node_and_keeps_self_edge() {
+        let laws = vec![
+            issue846_law(serde_json::json!({"id":"A","name":"가법","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(적용) 목적이다.","paras":[
+                    {"no":1,"text":"① 목적이다.","items":[
+                        {"no":1000,"text":"1. 목적이다."},{"no":2000,"text":"2. 목적이다."}]}]}]})),
+            issue846_law(serde_json::json!({"id":"B","name":"나법","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]})),
+        ];
+        let ck = Checker::new(laws, String::new());
+        let n = |l: &str, a: i64, p: i64, i: i64| {
+            (Some(l.to_string()), Code::S(a), Code::S(p), Code::S(i))
+        };
+        // 호 단위로는 순환이 아닌 간선 쌍: A 제1조제1항제1호 -> B, B -> A 제1조제1항제2호
+        let edges = vec![
+            (n("A", 1000, 1, 1000), n("B", 1000, 0, 0)),
+            (n("B", 1000, 0, 0), n("A", 1000, 1, 2000)),
+        ];
+        assert!(ck.junyong_faults(&edges).is_empty(), "호 단위로는 순환이 아니다");
+
+        // 같은 호로 돌아오는 자기 간선은 결함으로 남는다.
+        let self_edge = vec![(n("A", 1000, 1, 1000), n("A", 1000, 1, 1000))];
+        let fs = ck.junyong_faults(&self_edge);
+        assert_eq!(fs.len(), 1, "{fs:?}");
+        assert_eq!(fs[0].get("kind").and_then(Value::as_str), Some("junyongCycle"));
+        assert_eq!(fs[0].get("item").and_then(Value::as_i64), Some(1000));
+        let msg = fs[0].get("msg").and_then(Value::as_str).unwrap();
+        assert!(msg.contains("제1항제1호"), "호 표시가 메시지에 있어야 함: {msg}");
+
+        // jun_nodes 가 src_item·dst_item 을 노드에 싣는다.
+        let r = issue846_ref("B", 1000, vec![
+            ("src_item", Value::from(1000)),
+            ("dst_item", Value::from(2000)),
+        ]);
+        let (s_node, d_node) = jun_nodes(&r).unwrap();
+        assert_eq!(s_node.3, Code::S(1000));
+        assert_eq!(d_node.3, Code::S(2000));
+    }
+
 }

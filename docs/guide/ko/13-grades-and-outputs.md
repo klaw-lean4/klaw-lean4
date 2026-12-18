@@ -5,7 +5,7 @@ lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
 updated: 2026-12-18
-basis_commit: 6169bc8
+basis_commit: 75e000beaa1b
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
@@ -47,14 +47,14 @@ keywords:
 
 | 파일 | 내용 |
 |---|---|
-| `summary.json` | 전체 통계: 법령 수, 인용 수, 진단 건수, `roundtrip_checked` / `roundtrip_ok`, 실행 시간 등 |
+| `summary.json` | 전체 통계: 법령 수, 인용 수와 상태별 수(`refs_ok`·`refs_external`·`refs_fault`·`refs_unverifiable`·`refs_ambig`), 준용·`deleg`·`detc_*` 집계, `check_faults`(검사 단계 결함 수)와 `treaty_faults`, `faults_total`, 진단 종류별 `faults`, `roundtrip_checked` / `roundtrip_ok` 등 |
 | `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
 | `expiry.jsonl` | 부칙이 정한 조항별 효력 기한 문장(#214): 조항에 이은 것(`linked: true`, 기한·부칙 공포일·개정 표지)과 잇지 않은 것(이유 `why`). 집계는 `summary.json`의 `expiry`, 기한이 지난 것의 신호 `provisionExpired`(M)는 `faults.jsonl`에 |
 | `case_cites.jsonl` | 판례·법령해석례·행정심판례가 인용한 조문과 이음 상태(#188). 신호 `caseCiteMissing`(M)은 `faults.jsonl`에 |
 | `treaty_cites.jsonl` | 법령이 인용한 조약의 조와 조약 원문에 이은 상태(#188). 신호 `treatyCiteMissing`(M)은 `faults.jsonl`에 |
 | `treaty_norms.jsonl` | 조약 조문을 문장 문법으로 형식화한 결과(#190). 조약 안의 충돌 검사는 `trty/` 빌드가 함 |
 | `detc/`·`prec/`·`expc/`·`decc/`·`trty/`·`licbyl/` | `kbuild full`이 만드는 유형별 빌드(#258). 이 표와 같은 파일이 들어 있고, `summary.json`에 `doc`과 `doc_stats`(읽은 문서 수, 읽지 않은 칸, 단정하지 않은 인용)가 더해짐. 판례류가 낀 충돌은 `scope`가 `같은 문서`·`문서 사이`·`문서와 법령`이고 C까지만 감 |
-| `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수 등 |
+| `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수, 준용 전파 간선(`junyong_edges`: 전체·유지·치환쌍 없음·대상 밖·순환) 등 |
 | `conflicts.jsonl` | 규범 충돌 후보 (B·C 등급). 각각 `lean` 정리 이름, `cover` 판정, `pair_group` 번호 포함 |
 | `conflict_groups.jsonl` | `conflicts.jsonl`을 조문 쌍 단위로 묶은 표. n번째 줄이 `pair_group` n |
 | `resolved.jsonl` | 해소 규칙(단서·특칙·적합·위임·특별법·한정어·구간)이나 지난 효력 기한으로 걸러진 쌍과 해소 근거 |

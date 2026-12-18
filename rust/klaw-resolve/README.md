@@ -125,7 +125,9 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
   (법·영·조례) 확인 세 곳만 바뀌었고 `bare_law_before`, `dup_names`, `dst_name` 은 그대로 정확한 이름을 씁니다.
   `compare.py --fold-stats` 는 `lookup_law` 를 옛 동작(`byname_id.get`)으로 바꿔 파이썬을 한 번 더 돌리고 달라진 줄 수를 적습니다.
 - **dict 순서**: 같은 이름이면 `byname_id` 는 나중 법령, `alias` 는 나중 정의를 씁니다. 키 순서는 기본 12칸 뒤에
-  `alts`(+`amb`) 또는 `relative`, `range` 다음 `subs` 입니다.
+  `alts`(+`amb`) 또는 `relative`, `range` 다음 `subs` 입니다. 기본 대상 인용의 `alts` 후보는 개수 상한 없이 모두 싣고,
+  후보가 없으면 빈 `alts: []` 를 직렬화하지 않습니다(#846). 괄호 안 사슬 인용의 모호함은 `amb: "paren_list"` 와
+  `alts: [자기 법령]` 으로 남습니다. `relative`·`range` 는 위치·범위에서 파생한 인용임을 나타내는 표시로 소비자는 이를 해석하지 않습니다.
 - **`analysis.art_range`**: 조 라벨 `제n조의b` 의 순서 `(n, b)` 는 `code = n*1000+b` 의 순서와 같아 코드로 비교합니다.
   `lo > hi` 면 ValueError → 빈 목록입니다.
 - **큰 정수**: 법령 dict 의 번호(`code`, 항·호 `no`)는 i64 를 넘으면 자릿수 그대로 들고 출력합니다. 판정에는 포화한 값을

@@ -136,6 +136,51 @@ fn issue_760_ref_pairs_reject_non_string_endpoints() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #846: 검사 뒤 refs 의 `fault`·`unverifiable`·`external` 인용은 사슬 간선에서 빠진다.
+#[test]
+fn issue_846_ref_pairs_honor_ref_status() {
+    let d = tmp_dir("refs_status");
+    let p = d.join("refs.jsonl");
+    let body = [
+        json!({"src": "000002", "dst": "000001", "status": "ok"}),
+        json!({"src": "000003", "dst": "000001", "status": "fault"}),
+        json!({"src": "000004", "dst": "000001", "status": "unverifiable"}),
+        json!({"src": "000005", "dst": null, "status": "external"}),
+        json!({"src": "000006", "dst": "000001"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&p, format!("{body}\n")).unwrap();
+    let pairs = ref_pairs(&p.to_string_lossy()).unwrap();
+    let srcs: Vec<&str> = pairs.iter().filter_map(|(s, _)| s.as_deref()).collect();
+    assert_eq!(srcs, vec!["000002", "000006"], "ok 와 status 없는 원시 인용만 남아야 함");
+
+    std::fs::write(&p, format!("{}\n", json!({"src": "000002", "dst": "000001", "status": "OK"}))).unwrap();
+    assert!(ref_pairs(&p.to_string_lossy()).is_err(), "알 수 없는 status 는 침묵 통과하지 않는다");
+    std::fs::write(&p, format!("{}\n", json!({"src": "000002", "dst": "000001", "status": 1}))).unwrap();
+    assert!(ref_pairs(&p.to_string_lossy()).is_err(), "비문자 status 는 오류여야 함");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #846: 치환쌍이 없어 전파에서 버린 준용 간선 수가 보고에 남는다.
+#[test]
+fn issue_846_junyong_edge_report_counts_no_subs_rows() {
+    use klaw_sem::junyong::edges_reported;
+    let jy = vec![
+        json!({"src":"000001","src_art":1000,"src_para":0,"src_item":0,
+               "dst":"000002","dst_art":1000,"dst_para":0,"dst_item":0,"subs":[]}),
+        json!({"src":"000001","src_art":1000,"src_para":0,"src_item":0,
+               "dst":"000002","dst_art":1000,"dst_para":0,"dst_item":0,"subs":[["갑","을"]]}),
+    ];
+    let byid: HashSet<String> = ["000001".to_string(), "000002".to_string()].into_iter().collect();
+    let (edges, rep) = edges_reported(&jy, &byid).unwrap();
+    assert_eq!(edges.len(), 1, "치환쌍이 있는 간선만 남는다");
+    assert_eq!(rep.no_subs, 1, "치환쌍 없는 행이 보고에 세어져야 한다");
+    assert_eq!((rep.outside, rep.cyclic), (0, 0));
+}
+
 /// #760: 법령 id 가 `py_str` 로 바뀌어 `1` 과 `"1"` 이 같은 법령으로 충돌했다.
 #[test]
 fn issue_760_duplicate_law_ids_are_rejected() {

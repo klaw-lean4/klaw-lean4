@@ -14,7 +14,7 @@ use klaw_check::py::{dumps, Code};
 use klaw_check::serde_json::{self, Map, Value};
 use klaw_check::{
     compact_law, detc_bytes_tracked, detc_file, dup_key, glob_xml, jun_nodes, parse_basis_date,
-    parse_date_arg, CachedLaw, Checker, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
+    parse_date_arg, CachedLaw, Checker, DelegOutcome, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -934,7 +934,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut fo = Sink::create(&a.faults_out, "--faults-out")?;
     let mut nfaults = 0usize;
 
-    // 2. 없는 별표·별지
+    // 2. 없는 별표·별지 — 같은 위치·같은 별표를 가리키는 중복 행은 한 결함으로 접는다 (#846).
+    let mut annex_seen: HashSet<String> = HashSet::new();
     if let Some(p) = &a.annex {
         windows(p, 4096, |buf| {
             let got: Vec<R<Option<Obj>>> = buf
@@ -946,8 +947,15 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 .collect();
             for g in got {
                 if let Some(f) = g? {
-                    fo.obj(&f, "--faults-out")?;
-                    nfaults += 1;
+                    let key = format!(
+                        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                        f.get("law"), f.get("art"), f.get("para"), f.get("item"),
+                        f.get("annex_kind"), f.get("annex_code")
+                    );
+                    if annex_seen.insert(key) {
+                        fo.obj(&f, "--faults-out")?;
+                        nfaults += 1;
+                    }
                 }
             }
             Ok(())
@@ -1022,9 +1030,10 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         None => None,
     };
     let (mut nrefs, mut nok, mut next) = (0usize, 0usize, 0usize);
+    let (mut nref_fault, mut nref_unver, mut nref_ambig) = (0usize, 0usize, 0usize);
     windows(&a.refs, 8192, |buf| {
         let base = nrefs;
-        let got: Vec<R<(String, Option<String>, klaw_check::RefOut, bool)>> = buf
+        let got: Vec<R<(String, Option<String>, klaw_check::RefOut, bool, String)>> = buf
             .par_iter()
             .enumerate()
             .map(|(i, line)| {
@@ -1033,19 +1042,30 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 let ext = matches!(r.get("dst"), Some(Value::Null));
                 let out = ck.check_ref(&mut r, need.contains(&(base + i)))?;
                 let fl = out.fault.as_ref().map(line_of);
-                Ok((line_of(&r), fl, out, ext))
+                let st = r.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ambig = r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
+                let st = if ambig && st == "ok" { format!("{st}:ambig") } else { st };
+                Ok((line_of(&r), fl, out, ext, st))
             })
             .collect();
         for (i, g) in got.into_iter().enumerate() {
-            let (rl, fl, out, ext) = g.map_err(|e| format!("refs[{}]: {e}", base + i))?;
+            let (rl, fl, out, ext, st) = g.map_err(|e| format!("refs[{}]: {e}", base + i))?;
             if let Some(w) = ro.as_mut() {
                 w.bytes(rl.as_bytes(), "--refs-out")?;
             }
             if out.ok {
                 nok += 1;
+                if st == "ok:ambig" {
+                    nref_ambig += 1;
+                }
                 if let Some(w) = oo.as_mut() {
                     w.bytes(rl.as_bytes(), "--ok-out")?;
                 }
+            }
+            if st == "fault" {
+                nref_fault += 1;
+            } else if st == "unverifiable" {
+                nref_unver += 1;
             }
             next += ext as usize;
             if let Some(fl) = fl {
@@ -1064,6 +1084,10 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         Ok(())
     })?;
     // 5. 위임 미이행 후보 (시행령 -> 상위법 역 1-hop received 반영)
+    // 시행령 부재·문맥 전용·수신 완료·미수신을 통계로 나눠 남기고, 같은 조·항의 중복 위임은 한 결함으로 접는다 (#846).
+    let (mut deleg_rows, mut deleg_decree, mut deleg_received, mut deleg_unreceived) = (0usize, 0usize, 0usize, 0usize);
+    let (mut deleg_no_child, mut deleg_child_ctx, mut deleg_other) = (0usize, 0usize, 0usize);
+    let mut deleg_seen: HashSet<String> = HashSet::new();
     windows(&a.deleg, 4096, |buf| {
         let is_recv = |s: &str, d: &str, art: &Code| match (ids.get(s), ids.get(d)) {
             (Some(x), Some(y)) => received.contains(&(x, y, art.clone())),
@@ -1071,9 +1095,32 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         };
         for l in buf {
             check_dup_keys(&l, "deleg")?;
-            if let Some(f) = ck.deleg_fault(&parse_obj(&l, "deleg")?, is_recv)? {
-                fo.obj(&f, "--faults-out")?;
-                nfaults += 1;
+            let row = parse_obj(&l, "deleg")?;
+            deleg_rows += 1;
+            match ck.deleg_check(&row, is_recv)? {
+                DelegOutcome::NonDecree => deleg_other += 1,
+                DelegOutcome::NoChildLaw => {
+                    deleg_decree += 1;
+                    deleg_no_child += 1;
+                }
+                DelegOutcome::ChildContext => {
+                    deleg_decree += 1;
+                    deleg_no_child += 1;
+                    deleg_child_ctx += 1;
+                }
+                DelegOutcome::Received => {
+                    deleg_decree += 1;
+                    deleg_received += 1;
+                }
+                DelegOutcome::Unreceived(f) => {
+                    deleg_decree += 1;
+                    let key = format!("{:?}|{:?}|{:?}", f.get("law"), f.get("art"), f.get("para"));
+                    if deleg_seen.insert(key) {
+                        deleg_unreceived += 1;
+                        fo.obj(&f, "--faults-out")?;
+                        nfaults += 1;
+                    }
+                }
             }
         }
         Ok(())
@@ -1109,7 +1156,6 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         fo.obj(&f, "--faults-out")?;
         nfaults += 1;
     }
-    let ncheck = nfaults;
     // 8. 헌재결정례 (stage_check 처럼 결함 목록 뒤에 붙인다)
     let mut seen = 0usize;
     let mut ndetc = 0usize;
@@ -1204,6 +1250,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 for x in o.faults {
                     fo.obj(&x, "--faults-out")?;
                     ndetc += 1;
+                    nfaults += 1;
                 }
             }
         }
@@ -1216,8 +1263,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             skip_samples.join(" / ")
         );
     }
+    // check_faults 는 klaw-check 가 결함 파일에 쓴 모든 줄(헌재결정례 결함 포함)이다 (#846).
+    let ncheck = nfaults;
+    let deleg_stats = format!(
+        "{{\"rows\": {deleg_rows}, \"decree\": {deleg_decree}, \"received\": {deleg_received}, \"unreceived\": {deleg_unreceived}, \"no_child\": {deleg_no_child}, \"child_context\": {deleg_child_ctx}, \"other\": {deleg_other}}}"
+    );
     let stats = format!(
-        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"laws_duplicate_ids\": {}}}\n",
+        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"laws_duplicate_ids\": {}, \"deleg\": {deleg_stats}}}\n",
         ck.dup_ids.len()
     );
     // 산출물은 모두 성공한 뒤에야 제자리로 옮긴다 (실패하면 이전 산출물이 그대로 남는다).

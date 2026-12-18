@@ -76,7 +76,8 @@ target/release/klaw-sem version --ksem-dir ksem
 - `--laws`: `b.laws` 전체(문맥 전용 법령 포함, 순서 그대로) 한 줄에 하나. `klaw-xml parse` 의 `{"file","law","err"}` 줄도 받습니다.
   세 번 훑습니다: 요약(id·name·kind·context), run_sem(문맥 전용이 아닌 법령을 창 단위로), 준용 간선의 src 법령만 다시 읽기.
 - `--refs`, `--junyong`: `klaw-resolve` 출력(`refs.jsonl`, `junyong.jsonl`). `--refs` 대신 `--chains`(미리 계산한 사슬 JSON)도 됩니다.
-  `--junyong` 이 없으면 준용 옮기기를 하지 않습니다.
+  `--refs` 줄에 `status` 가 있으면(`klaw-check` 검사 뒤 `refs.checked.jsonl`) `ok` 인 인용만 위임 사슬 간선으로 읽고 `fault`·`unverifiable`·`external` 은 건너뜁니다(#846). 알 수 없는 `status` 는 오류입니다.
+  `--junyong` 이 없으면 준용 옮기기를 하지 않습니다. 치환쌍이 없어 전파에서 버린 준용 간선 수는 `coverage.json` 의 `junyong_edges`(`rows`·`kept`·`no_subs`·`outside`·`cyclic`)에 남습니다.
 - `--version`: `ksemcheck.VERSION`(파이썬 쪽이 넘김). 또는 `--ksem-dir ksem` 으로 같은 식(sha256(ksem.py + _ksem_fast.c + `sem-format-2`) 앞 16자리)을 계산.
 - `--knp`: 명사구 층 표(klaw-rec 의 꼴: 줄마다 `{"text","ok","truncated","heads","keys"}`). 주면 `knp.available()` 이 True 인 것과 같고
   (`coverage.np_layer` = true), 없으면 False 인 것과 같습니다. 표에는 run_sem 의 IR 주어와 **준용 치환 뒤의 주어**가 모두 있어야 합니다.

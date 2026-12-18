@@ -2244,14 +2244,44 @@ fn parse_valid_summary_json(path: &Path) -> Option<Map<String, Value>> {
             }
         }
     }
+    for k in [
+        "refs_external",
+        "refs_fault",
+        "refs_unverifiable",
+        "refs_ambig",
+        "junyong",
+        "check_faults",
+        "treaty_faults",
+        "faults_total",
+        "detc_seen",
+        "detc_faults",
+        "detc_unreadable",
+        "detc_skipped",
+    ] {
+        if let Some(v) = obj.get(k) {
+            if !v.is_null() {
+                v.as_i64().filter(|&n| n >= 0)?;
+            }
+        }
+    }
     if laws > 0 {
         // 실제 빌드된 summary.json 은 laws > 0 일 때 아래 핵심 집계 필드를 반드시 갖는다.
+        // refs_ok 가 null·누락이면 인용 검사 통계가 없는 부분 산출물이므로 통과시키지 않는다 (#846).
         if !obj.get("law_articles").is_some_and(Value::is_object)
             || !obj.get("refs").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+            || !obj.get("refs_ok").and_then(Value::as_i64).is_some_and(|n| n >= 0)
             || !obj.get("faults").is_some_and(Value::is_object)
             || !obj.get("expiry").is_some_and(Value::is_object)
         {
             return None;
+        }
+        if let (Some(ok), Some(rf)) = (
+            obj.get("refs_ok").and_then(Value::as_i64),
+            obj.get("refs").and_then(Value::as_i64),
+        ) {
+            if ok > rf {
+                return None;
+            }
         }
     }
     Some(obj)
@@ -3417,6 +3447,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
     let mut trty_stats: Option<Value> = None;
+    let mut trty_faults = 0usize;
     if !b.trty_dirs.is_empty() {
         let trty_joined = b.trty_dirs.join(",");
         let laws_s = b.laws_p();
@@ -3432,6 +3463,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
             }
         }
         if let Some(efs) = xout.get("faults").and_then(|x| x.as_array()) {
+            trty_faults = efs.len();
             if !efs.is_empty() {
                 let mut fh = fs::OpenOptions::new().create(true).append(true).open(&faults_p).map_err(e("append faults"))?;
                 for ef in efs {
@@ -3509,6 +3541,28 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("roundtrip_ok".into(), json!(b.roundtrip_ok));
     summary.insert("refs_ok".into(), st.get("refs_ok").cloned().unwrap_or(Value::Null));
     summary.insert("faults".into(), Value::Object(fm));
+    // 인용 검사 통계와 위임·준용·헌재결정례 건수를 요약만으로도 읽을 수 있게 옮긴다 (#846).
+    for k in [
+        "refs_external",
+        "refs_fault",
+        "refs_unverifiable",
+        "refs_ambig",
+        "junyong",
+        "check_faults",
+        "detc_seen",
+        "detc_faults",
+        "detc_unreadable",
+        "detc_skipped",
+    ] {
+        if let Some(v) = st.get(k) {
+            summary.insert(k.into(), v.clone());
+        }
+    }
+    if let Some(d) = st.get("deleg") {
+        summary.insert("deleg".into(), d.clone());
+    }
+    summary.insert("treaty_faults".into(), json!(trty_faults));
+    summary.insert("faults_total".into(), json!(nf));
     if let Some(ts) = trty_stats {
         summary.insert("treaties".into(), ts);
     }
@@ -4144,6 +4198,16 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("conflict_group_schema".into(), b.env.pv("group_schema").clone());
     }
     write_bytes(&p(b, "coverage.json"), &indent1(&rep))?;
+    // 준용 전파에서 버린 간선 수를 요약에도 남긴다 (#846). 샤드 요약은 merge_summary_object 가 합산한다.
+    if let Some(je) = rep.get("junyong_edges") {
+        let sp = p(b, "summary.json");
+        if let Ok(mut s) = read_json(&sp) {
+            if let Some(so) = s.as_object_mut() {
+                so.insert("junyong_edges".into(), je.clone());
+                write_bytes(&sp, &indent1(&s))?;
+            }
+        }
+    }
     b.rep = Some(rep);
     if truthy(st.get("qual_order_ambiguous")) {
         println!("        [주의] 한정어 순서가 갈리는 해소 쌍 {}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)", s(&st, "qual_order_ambiguous"));
@@ -9845,6 +9909,31 @@ mod tests {
         fs::write(dir.join("shards/.complete"), b"{\"laws\":3,\"files\":1}\n").unwrap();
         assert!(outputs_ready(&dir, false, false, false), "무결함·법률유보 0건 정상 빌드는 증분 준비 상태여야 함");
 
+        // 1b) refs_ok 가 null 이거나 빠진 요약은 인용 검사 통계가 없는 부분 산출물이다 (#846).
+        for bad in [
+            json!({"laws": 3, "context_laws": 0, "refs": 2, "refs_ok": null,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+            json!({"laws": 3, "context_laws": 0, "refs": 2,
+                   "law_articles": {"001": 1, "002": 1, "003": 1}, "faults": {},
+                   "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}}),
+        ] {
+            fs::write(dir.join("summary.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(!outputs_ready(&dir, false, false, false), "refs_ok 가 null/누락이면 거부해야 함: {bad}");
+        }
+        fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&json!({
+                "laws": 3,
+                "context_laws": 0,
+                "refs": 2,
+                "refs_ok": 2,
+                "law_articles": {"001": 1, "002": 1, "003": 1},
+                "faults": {},
+                "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}
+            })).unwrap(),
+        ).unwrap();
+
         // 2) summary.json 에 결함 1건이 기록되어 있는데 faults.jsonl 이 빈 파일로 절단된 경우(다른 JSONL 이 비어 있지 않아도) false
         fs::write(dir.join("deleg.jsonl"), b"{\"ok\":true}\n").unwrap();
         fs::write(
@@ -9853,6 +9942,7 @@ mod tests {
                 "laws": 3,
                 "context_laws": 0,
                 "refs": 2,
+                "refs_ok": 2,
                 "law_articles": {"001": 1, "002": 1, "003": 1},
                 "faults": {"A/danglingArticle": 1},
                 "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}
@@ -9903,7 +9993,7 @@ mod tests {
         fs::write(
             dir.join("summary.json"),
             serde_json::to_vec(&json!({
-                "laws": 3, "context_laws": 0, "refs": 2,
+                "laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 2,
                 "law_articles": {"001": 1, "002": 1, "003": 1},
                 "faults": {"A/x": i64::MAX, "B/y": 1},
                 "expiry": {"targets": i64::MAX, "unmarked": 0, "skipped": {"s": 1}}

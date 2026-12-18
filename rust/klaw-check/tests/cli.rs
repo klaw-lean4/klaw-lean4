@@ -918,3 +918,78 @@ fn detc_broken_symlink_xml_is_counted_unreadable() {
     assert!(s.contains("\"detc_seen\": 1"), "{s}");
     assert!(s.contains("\"detc_unreadable\": 1"), "{s}");
 }
+
+
+// ------------------------------------------------------------ #846 계약 회귀
+
+#[test]
+fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_detc() {
+    let c = Case::new("issue846_dedup");
+    let laws = c.write(
+        "laws.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","effective":"20260101","articles":["#,
+            r#"{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다."},"#,
+            r#"{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}"#,
+            "\n",
+            r#"{"id":"D1","name":"가시험법 시행령","effective":"20260101","articles":["#,
+            r#"{"code":1000,"text":"제1조(목적) 목적이다."}]}"#,
+            "\n"
+        ),
+    );
+    // detc: 가시험법 제1조가 위헌이라는 결정례 1건 -> detc_faults 1
+    let ddir = c.mkdir("detc");
+    std::fs::write(
+        Path::new(&ddir).join("case.xml"),
+        "<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    let refs = c.write("refs.jsonl", REF);
+    let deleg = c.write(
+        "deleg.jsonl",
+        concat!(
+            r#"{"law":"L1","law_name":"가시험법","art":2000,"para":0,"to":"대통령령","quote":"대통령령으로 정한다"}"#,
+            "\n",
+            r#"{"law":"L1","law_name":"가시험법","art":2000,"para":0,"to":"대통령령","quote":"대통령령으로 정한다"}"#,
+            "\n",
+            r#"{"to":"고시"}"#,
+            "\n"
+        ),
+    );
+    let annex = c.write(
+        "annex.jsonl",
+        concat!(
+            r#"{"law":"L1","law_name":"가시험법","art":1000,"para":0,"item":0,"kind":1,"annex":1000,"quote":"별표 1"}"#,
+            "\n",
+            r#"{"law":"L1","law_name":"가시험법","art":1000,"para":0,"item":0,"kind":1,"annex":1000,"quote":"별표 1"}"#,
+            "\n"
+        ),
+    );
+    let jidx = c.write("jidx.txt", "");
+    let mut args = vec!["--laws".to_string(), laws];
+    arg(&mut args, "--refs", &refs);
+    arg(&mut args, "--deleg", &deleg);
+    arg(&mut args, "--junyong-idx", &jidx);
+    arg(&mut args, "--annex", &annex);
+    arg(&mut args, "--detc", &ddir);
+    arg(&mut args, "--snapshot", "20260101");
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    arg(&mut args, "--stats-out", &c.s("s.json"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let faults = c.read("faults.jsonl");
+    let deleg_n = faults.lines().filter(|l| l.contains("delegationUnreceived")).count();
+    let annex_n = faults.lines().filter(|l| l.contains("danglingAnnex")).count();
+    let detc_n = faults.lines().filter(|l| l.contains("unconstitutional")).count();
+    assert_eq!(deleg_n, 1, "중복 위임 행은 결함 1건으로 접힌다: {faults}");
+    assert_eq!(annex_n, 1, "중복 별표 인용은 결함 1건으로 접힌다: {faults}");
+    assert_eq!(detc_n, 1, "{faults}");
+    let st = stats(&c);
+    assert!(st.contains("\"check_faults\": 3"), "check_faults 는 detc 결함까지 센 결함 파일 줄 수여야 함: {st}");
+    assert!(st.contains("\"detc_faults\": 1"), "{st}");
+    assert!(st.contains("\"rows\": 3"), "deleg 통계: {st}");
+    assert!(st.contains("\"decree\": 2"), "deleg 통계: {st}");
+    assert!(st.contains("\"unreceived\": 1"), "deleg 통계: {st}");
+    assert!(st.contains("\"other\": 1"), "deleg 통계: {st}");
+    assert!(st.contains("\"refs_ok\": 1"), "{st}");
+}
