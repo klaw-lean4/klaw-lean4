@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn test_pstore_summary_caps_names_733() {
-        let dir = env::temp_dir().join(format!("klaw-boot-pstore-{}", process::id()));
+        let dir = std::env::temp_dir().join(format!("klaw-boot-pstore-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for i in 0..8 {
