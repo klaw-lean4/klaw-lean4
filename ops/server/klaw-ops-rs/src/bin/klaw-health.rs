@@ -189,6 +189,32 @@ fn starting_grace_secs() -> f64 {
 }
 
 /// 내려갔거나 멈춘 유닛을 다시 띄우고, 결과를 고침/실패로 나눈다.
+fn first_stderr_line(out: &std::process::Output) -> Option<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| one_line(l, DETAIL_CHARS))
+}
+
+/// `systemctl --user start` 의 실패 이유를 한 줄로 만든다 (종료 코드·stderr를 버리지 않는다, #912).
+fn restart_failure_note(res: &std::io::Result<std::process::Output>) -> Option<String> {
+    match res {
+        Err(e) => Some(format!(
+            "systemctl start 실행 실패: {}",
+            one_line(&e.to_string(), DETAIL_CHARS)
+        )),
+        Ok(o) if !o.status.success() => {
+            let code = o.status.code().unwrap_or(-1);
+            Some(match first_stderr_line(o) {
+                Some(s) => format!("systemctl start 종료 코드 {code}: {s}"),
+                None => format!("systemctl start 종료 코드 {code} (stderr 없음)"),
+            })
+        }
+        Ok(_) => None,
+    }
+}
+
 fn restart_and_classify(
     unit: &str,
     before: &str,
@@ -197,11 +223,19 @@ fn restart_and_classify(
 ) {
     let ts_before = enter_timestamp(unit);
     let _ = run_cmd("systemctl", &["--user", "reset-failed", unit]);
-    let _ = run_cmd("systemctl", &["--user", "start", unit]);
+    let start_res = run_cmd("systemctl", &["--user", "start", unit]);
+    let note = restart_failure_note(&start_res);
+    let describe = |state: &str| match &note {
+        Some(n) => format!("{unit}: {before} → {state} ({n})"),
+        None => format!("{unit}: {before} → {state}"),
+    };
     let after = match state_of(unit) {
         Ok(s) => s,
         Err(e) => {
-            broken.push(format!("{unit}: {before} → {e}"));
+            broken.push(match &note {
+                Some(n) => format!("{unit}: {before} → {e} ({n})"),
+                None => format!("{unit}: {before} → {e}"),
+            });
             return;
         }
     };
@@ -215,11 +249,11 @@ fn restart_and_classify(
         if ts_after.is_some() && ts_after != ts_before {
             fixed.push(format!("{unit}: {before} → {after}(다시 시작함)"));
         } else {
-            broken.push(format!("{unit}: {before} → {after} 에 머묾"));
+            broken.push(describe(&format!("{after} 에 머묾")));
         }
         return;
     }
-    broken.push(format!("{unit}: {before} → {after}"));
+    broken.push(describe(&after));
 }
 
 /// `klaw-rc-start` 자리의 상태.
@@ -256,18 +290,22 @@ fn rc_entry(path: &Path) -> RcEntry {
 }
 
 /// Remote Control 점검. `rc_start` 는 `klaw-rc-start --dry-run` 을 부른다.
+/// 점검 대상으로 셌으면 `true` 를 돌려준다.
 fn check_remote_control(
     rc_start: &PathBuf,
     dry: bool,
     fine: &mut Vec<String>,
     fixed: &mut Vec<String>,
     broken: &mut Vec<String>,
-) {
+) -> bool {
     match rc_entry(rc_start) {
-        RcEntry::Missing => {}
-        RcEntry::Dangling(target) => broken.push(format!(
-            "Remote Control: klaw-rc-start 링크가 깨짐 → {target}"
-        )),
+        RcEntry::Missing => false,
+        RcEntry::Dangling(target) => {
+            broken.push(format!(
+                "Remote Control: klaw-rc-start 링크가 깨짐 → {target}"
+            ));
+            true
+        }
         RcEntry::Present => {
             let rc_str = rc_start.to_string_lossy().to_string();
             let run = match run_cmd(&rc_str, &["--dry-run"]) {
@@ -277,7 +315,7 @@ fn check_remote_control(
                         "Remote Control: klaw-rc-start 실행 실패: {}",
                         one_line(&e.to_string(), DETAIL_CHARS)
                     ));
-                    return;
+                    return true;
                 }
             };
             let code = run.status.code().unwrap_or(1);
@@ -287,16 +325,27 @@ fn check_remote_control(
                 fixed.push("Remote Control: 내려가 있음 → (dry-run) klaw-rc.service 다시 시작".to_string());
             } else if code == 10 {
                 let _ = run_cmd("systemctl", &["--user", "reset-failed", "klaw-rc.service"]);
-                let _ = run_cmd("systemctl", &["--user", "restart", "klaw-rc.service"]);
+                let restart_res = run_cmd("systemctl", &["--user", "restart", "klaw-rc.service"]);
                 thread::sleep(Duration::from_secs(5));
                 if run_cmd(&rc_str, &["--dry-run"]).map(|o| o.status.success()).unwrap_or(false) {
                     fixed.push("Remote Control: 내려가 있어 tmux 에 다시 띄움".to_string());
                 } else {
-                    broken.push("Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임".to_string());
+                    let note = restart_failure_note(&restart_res);
+                    broken.push(match note {
+                        Some(n) => format!(
+                            "Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임 ({n})"
+                        ),
+                        None => "Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임".to_string(),
+                    });
                 }
             } else {
-                broken.push(format!("Remote Control: 종료 코드 {code}"));
+                let reason = first_stderr_line(&run);
+                broken.push(match reason {
+                    Some(s) => format!("Remote Control: 종료 코드 {code}: {s}"),
+                    None => format!("Remote Control: 종료 코드 {code}"),
+                });
             }
+            true
         }
     }
 }
@@ -447,11 +496,13 @@ fn main() {
         restart_and_classify(u, &state, &mut fixed, &mut broken);
     }
 
-    check_remote_control(&rc_start, dry, &mut fine, &mut fixed, &mut broken);
+    let rc_checked = check_remote_control(&rc_start, dry, &mut fine, &mut fixed, &mut broken);
+    // 점검 대상 수와 정상·시작 중·고침·실패 집계가 같은 대상을 기준으로 하도록 Remote Control 을 포함한다 (#912).
+    let target_total = scan.units.len() + usize::from(rc_checked);
 
     let watch = if scan.read_failed {
         Watch::ReadFailed
-    } else if scan.units.is_empty() {
+    } else if target_total == 0 {
         Watch::NoTargets
     } else {
         Watch::Ok
@@ -491,14 +542,26 @@ fn main() {
             }
             Watch::Ok => {}
         }
-        println!(
-            "klaw-health: 점검 {}건, 정상 {}, 시작 중 {}, 고침 {}, 실패 {}",
-            scan.units.len(),
-            fine.len(),
-            starting.len(),
-            fixed.len(),
-            broken.len()
-        );
+        if rc_checked {
+            println!(
+                "klaw-health: 점검 {}건 (상주 유닛 {}, Remote Control 1), 정상 {}, 시작 중 {}, 고침 {}, 실패 {}",
+                target_total,
+                scan.units.len(),
+                fine.len(),
+                starting.len(),
+                fixed.len(),
+                broken.len()
+            );
+        } else {
+            println!(
+                "klaw-health: 점검 {}건, 정상 {}, 시작 중 {}, 고침 {}, 실패 {}",
+                target_total,
+                fine.len(),
+                starting.len(),
+                fixed.len(),
+                broken.len()
+            );
+        }
     }
     if dry {
         // 미리보기도 발견한 이상을 종료 코드로 알린다 (#733).
@@ -516,20 +579,25 @@ fn main() {
     if notify_needed {
         let ok = !problems;
         let title = report_title(first, watch, ok, fixed.is_empty(), starting.is_empty());
-        let mut lines = vec![format!("점검 대상 {}건", scan.units.len())];
-        lines.push(format!("정상: {}", join_capped(&fine, LIST_NAMES)));
-        if !starting.is_empty() {
-            lines.push(format!("시작 중: {}", join_capped(&starting, LIST_NAMES)));
-        }
-        for l in &fixed {
-            lines.push(format!("고침: {l}"));
-        }
+        // 실패·점검 오류를 앞에 둔다. 정상 목록이 길어 본문 상한에 걸려도 진단 핵심이 먼저 남는다 (#912).
+        let mut lines = vec![if rc_checked {
+            format!("점검 대상 {}건 (상주 유닛 {}, Remote Control 1)", target_total, scan.units.len())
+        } else {
+            format!("점검 대상 {}건", target_total)
+        }];
         for l in &broken {
             lines.push(format!("실패: {l}"));
         }
         for e in &scan.errors {
             lines.push(format!("점검 오류: {e}"));
         }
+        for l in &fixed {
+            lines.push(format!("고침: {l}"));
+        }
+        if !starting.is_empty() {
+            lines.push(format!("시작 중: {}", join_capped(&starting, LIST_NAMES)));
+        }
+        lines.push(format!("정상: {}", join_capped(&fine, LIST_NAMES)));
         let posted = notify_discord(&cfg, &title, if ok { GREEN } else { YELLOW }, &lines);
         // 알림이 실제로 나가지 못하면(전송 실패든 이 설정에 Discord 가 없든)
         // 스스로 알린 것이 아니므로 종료 코드 2 로 갈라 핸들러가 대신 알린다.

@@ -146,6 +146,8 @@ struct Catalog {
     /// 숫자형 ID 의 앞자리 0 을 지운 색인. 문자열 ID 와 숫자 ID 를 같은 값으로 맞춘다.
     by_id_num: HashMap<String, Vec<CatEntry>>,
     skipped: usize,
+    /// (파일, 종류)별로 건너뛴 카탈로그 항목 수. 경고 상한을 파일·종류마다 따로 두고 최종 집계에도 남긴다 (#912).
+    skipped_by: BTreeMap<(String, &'static str), usize>,
 }
 
 fn looking_numeric(s: &str) -> bool {
@@ -169,6 +171,16 @@ fn safe_serial(s: &str) -> bool {
         && !s.starts_with('-')
 }
 
+/// 카탈로그 경고는 (파일, 종류)마다 3건까지 위치를 찍고 총수는 따로 남긴다 (#912).
+fn note_catalog_skip(cat: &mut Catalog, file: &str, kind: &'static str, msg: impl FnOnce() -> String) {
+    let n = cat.skipped_by.entry((file.to_string(), kind)).or_insert(0);
+    *n += 1;
+    if *n <= 3 {
+        eprintln!("{}", msg());
+    }
+    cat.skipped += 1;
+}
+
 fn load_catalog(snap: &Path) -> Result<Catalog, String> {
     let mut cat = Catalog::default();
     let mut errors: Vec<String> = Vec::new();
@@ -186,6 +198,7 @@ fn load_catalog(snap: &Path) -> Result<Catalog, String> {
                 continue;
             }
         };
+        let file = p.display().to_string();
         for (i, ln) in txt.lines().enumerate() {
             let t = ln.trim();
             if t.is_empty() {
@@ -194,10 +207,9 @@ fn load_catalog(snap: &Path) -> Result<Catalog, String> {
             let v = match serde_json::from_str::<Value>(t) {
                 Ok(v @ Value::Object(_)) => v,
                 _ => {
-                    cat.skipped += 1;
-                    if cat.skipped <= 3 {
-                        eprintln!("[audit] 경고: {} {}번째 줄이 객체가 아님", p.display(), i + 1);
-                    }
+                    note_catalog_skip(&mut cat, &file, "비객체", || {
+                        format!("[audit] 경고: {} {}번째 줄이 객체가 아님", file, i + 1)
+                    });
                     continue;
                 }
             };
@@ -209,8 +221,9 @@ fn load_catalog(snap: &Path) -> Result<Catalog, String> {
                 })
                 .unwrap_or_default();
             if !safe_serial(&serial) {
-                cat.skipped += 1;
-                eprintln!("[audit] 경고: 카탈로그 serial 이 파일 이름으로 쓸 수 없음: {serial:?} ({})", p.display());
+                note_catalog_skip(&mut cat, &file, "serial", || {
+                    format!("[audit] 경고: 카탈로그 serial 이 파일 이름으로 쓸 수 없음: {serial:?} ({file})")
+                });
                 continue;
             }
             let law_id = v
@@ -243,6 +256,13 @@ fn load_catalog(snap: &Path) -> Result<Catalog, String> {
     }
     if !errors.is_empty() {
         return Err(format!("카탈로그를 읽지 못함: {}", errors.join(" / ")));
+    }
+    for ((file, kind), n) in &cat.skipped_by {
+        if *n > 0 {
+            eprintln!(
+                "[audit] 경고: {file}: {kind} 항목 {n}건을 건너뜀 (위치는 앞 3건까지)"
+            );
+        }
     }
     Ok(cat)
 }
@@ -620,22 +640,25 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
     if src.entries.is_empty() {
         return base(if src.known { "law_body_missing" } else { "law_not_found" });
     }
-    let src_path = src.entries[0].path.clone();
     let quote = val_str(f, "quote");
     let q_norm = mnorm(&quote);
-    let quote_ok = match parse_cached(cache, &src_path) {
-        Some(law) => {
-            let texts = if art_ok && !art.trim().is_empty() && label_is_article(&art) {
-                let scoped = scope_texts(law, &art);
-                if scoped.is_empty() { vec![("law", law_text(law))] } else { scoped }
-            } else {
-                vec![("law", law_text(law))]
-            };
-            !q_norm.is_empty() && match_text(&quote, &texts).0 == "exact"
+    // 후보가 여럿이면 최대 MAX_ENTRIES_PER_SIDE 개를 순회해 하나라도 인용문이 일치하면 인정한다 (#912).
+    let mut src_ok = false;
+    let mut quote_ok = false;
+    for e in src.entries.iter().take(MAX_ENTRIES_PER_SIDE) {
+        let Some(law) = parse_cached(cache, &e.path) else { continue };
+        src_ok = true;
+        let texts = if art_ok && !art.trim().is_empty() && label_is_article(&art) {
+            let scoped = scope_texts(law, &art);
+            if scoped.is_empty() { vec![("law", law_text(law))] } else { scoped }
+        } else {
+            vec![("law", law_text(law))]
+        };
+        if !q_norm.is_empty() && match_text(&quote, &texts).0 == "exact" {
+            quote_ok = true;
+            break;
         }
-        None => false,
-    };
-    let src_ok = cache.get(&src_path).map(|o| o.is_some()).unwrap_or(false);
+    }
 
     let dst = val_str(f, "dst");
     let dst_art = art_code_value(f.get("dst_art"));
@@ -660,10 +683,15 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
         return base("unverifiable");
     }
 
-    let claim_res: Option<bool> = if let Some(te) = t_entries.first() {
-        match parse_cached(cache, &te.path) {
-            None => return base("target_law_unreadable"),
-            Some(tlaw) => match kind.as_str() {
+    // 대상 법령 후보가 여럿이면 첫 항목만으로 확정·반증하지 않고 같은 이름의 후보를 함께 본다 (#912).
+    // 후보들이 서로 다른 결론을 내면 어느 쪽이 실제 대상인지 이름만으로 가릴 수 없으므로 확정하지 않는다.
+    let claim_res: Option<bool> = if !t_entries.is_empty() {
+        let mut parsed_any = false;
+        let (mut saw_true, mut saw_false) = (false, false);
+        for te in t_entries.iter().take(MAX_ENTRIES_PER_SIDE) {
+            let Some(tlaw) = parse_cached(cache, &te.path) else { continue };
+            parsed_any = true;
+            let r = match kind.as_str() {
                 "danglingArticle" | "addendumDangling" => {
                     dst_art.map(|c| find_article(tlaw, c).is_none())
                 }
@@ -673,7 +701,25 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
                     code.map(|c| tlaw.articles.iter().filter(|a| int_to_i64(&a.code) == c).count() > 1)
                 }
                 _ => None,
-            },
+            };
+            match r {
+                Some(true) => saw_true = true,
+                Some(false) => saw_false = true,
+                None => {}
+            }
+        }
+        if !parsed_any {
+            return base("target_law_unreadable");
+        }
+        if saw_true && saw_false {
+            return base("unverifiable");
+        }
+        if saw_true {
+            Some(true)
+        } else if saw_false {
+            Some(false)
+        } else {
+            None
         }
     } else {
         None
@@ -909,10 +955,22 @@ pub fn run(args: &[String]) -> i32 {
         .iter()
         .map(|((s, g, k, st), n)| (format!("{s}|{g}|{k}|{st}"), *n))
         .collect();
+    let mut skipped_by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for ((_, kind), n) in &cat.skipped_by {
+        *skipped_by_kind.entry(*kind).or_insert(0) += *n;
+    }
+    let skipped_detail: Vec<String> = cat
+        .skipped_by
+        .iter()
+        .filter(|((_, _), n)| **n > 0)
+        .map(|((file, kind), n)| format!("{file}: {kind} {n}건"))
+        .collect();
     let summary = json!({
         "total": rows.len(),
         "by_kind": by_kind,
         "skipped_catalog_entries": cat.skipped,
+        "skipped_catalog_by_kind": skipped_by_kind,
+        "skipped_catalog_by_file": skipped_detail,
         "unreadable_files": unreadable,
         "malformed_rows": malformed,
     });
@@ -927,10 +985,23 @@ pub fn run(args: &[String]) -> i32 {
         "# 문제 후보 원문 대조".to_string(),
         String::new(),
         format!("- 후보: {}건", rows.len()),
+    ];
+    if cat.skipped > 0 {
+        let kinds: Vec<String> = skipped_by_kind
+            .iter()
+            .map(|(k, n)| format!("{k} {n}건"))
+            .collect();
+        md.push(format!(
+            "- 카탈로그에서 건너뜀: {}건 ({})",
+            cat.skipped,
+            kinds.join(", ")
+        ));
+    }
+    md.extend([
         String::new(),
         "| 코퍼스 | 등급 | 종류 | 상태 | 건수 |".into(),
         "|---|---|---|---|---:".into(),
-    ];
+    ]);
     for ((s, g, k, st), n) in &stats {
         md.push(format!("| {s} | {g} | {k} | {st} | {n} |"));
     }
@@ -1239,6 +1310,16 @@ mod tests {
         let cat = load_catalog(&snap).unwrap();
         assert!(cat.by_name.is_empty() && cat.by_id.is_empty(), "쓸 수 없는 항목은 세지 않는다");
         assert_eq!(cat.skipped, 3);
+        // 경고 상한은 파일·종류마다 따로 센다 (#912).
+        let law_file = snap.join("law/catalog.jsonl").display().to_string();
+        assert_eq!(cat.skipped_by.get(&(law_file.clone(), "비객체")), Some(&2));
+        assert_eq!(cat.skipped_by.get(&(law_file, "serial")), Some(&1));
+        // 뒤 파일의 경고도 앞 파일과 상한을 나누지 않는다.
+        fs::create_dir_all(snap.join("admrul")).unwrap();
+        fs::write(snap.join("admrul/catalog.jsonl"), "x\ny\nz\nw\n").unwrap();
+        let cat2 = load_catalog(&snap).unwrap();
+        let adm_file = snap.join("admrul/catalog.jsonl").display().to_string();
+        assert_eq!(cat2.skipped_by.get(&(adm_file, "비객체")), Some(&4));
         // 이런 스냅샷은 빈 스냅샷으로 거부한다.
         let dir = tmp("traversal_run");
         fs::write(dir.join("faults.jsonl"), "{\"kind\":\"x\"}\n").unwrap();
@@ -1251,6 +1332,27 @@ mod tests {
             dir.join("out").to_string_lossy().into_owned(),
         ]);
         assert_eq!(rc, 2);
+    }
+
+    #[test]
+    fn verify_fault_scans_all_same_name_candidates_912() {
+        // 같은 이름의 법령이 두 분류에 있다. admrul 이 정렬상 먼저 오지만 인용문은 law 에만 있다.
+        let snap = tmp("dupname");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::create_dir_all(snap.join("admrul/body")).unwrap();
+        fs::write(snap.join("law/catalog.jsonl"), "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n").unwrap();
+        fs::write(snap.join("admrul/catalog.jsonl"), "{\"law_id\":\"000009\",\"serial\":\"1\",\"name\":\"시험법\"}\n").unwrap();
+        fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
+        let other = LAW_A.replace("특례를 정하는 바에 따른다", "다른 내용만 적혀 있다");
+        fs::write(snap.join("admrul/body/1.xml"), other).unwrap();
+        let cat = load_catalog(&snap).unwrap();
+        let mut cache = HashMap::new();
+        let v = verify_fault(
+            &cat,
+            &mut cache,
+            &json!({"kind": "otherKind", "grade": "C", "law_name": "시험법", "art": 4000, "quote": "특례를 정하는 바에 따른다"}),
+        );
+        assert_eq!(v["status"], "source_confirmed", "두 번째 후보의 인용문을 인정해야 한다: {v}");
     }
 
     #[test]

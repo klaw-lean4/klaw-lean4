@@ -1309,7 +1309,18 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("ir-metrics check <metrics.jsonl>");
             return 2;
         };
-        return match read_rows(Path::new(f)) {
+        // read_rows 는 upsert 때문에 없는 파일을 빈 목록으로 돌려주므로, check 에서는
+        // 경로 오타를 "0줄 통과"로 숨기지 않고 파일이 없으면 오류로 끝낸다 (#912).
+        let path = Path::new(f);
+        if !path.exists() {
+            eprintln!("ir-metrics check: 파일이 없음: {f}");
+            return 1;
+        }
+        if !path.is_file() {
+            eprintln!("ir-metrics check: 파일이 아님: {f}");
+            return 1;
+        }
+        return match read_rows(path) {
             Ok(rows) => {
                 println!("{}줄, 스키마 검사 통과", rows.len());
                 0
@@ -1759,6 +1770,27 @@ mod tests {
         assert_eq!(row["corpora"]["ordin"]["roundtrip_checked"], 10);
         assert_eq!(row["corpora"]["ordin"]["roundtrip_ok"], 9);
         assert_eq!(row["corpora"]["ordin"]["audit_declarations"], 77);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_missing_file_is_not_zero_rows_pass_912() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_check_missing_912_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nope.jsonl");
+        assert_eq!(
+            run(&["check".into(), missing.display().to_string()]),
+            1,
+            "없는 파일을 0줄 통과로 보고하면 안 됨"
+        );
+        let empty = dir.join("empty.jsonl");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(
+            run(&["check".into(), empty.display().to_string()]),
+            0,
+            "실제로 빈 파일은 통과"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

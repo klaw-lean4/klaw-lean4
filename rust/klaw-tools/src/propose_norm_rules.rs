@@ -22,10 +22,34 @@ const JOSA: &[&str] = &["을", "를"];
 #[derive(Debug, Clone)]
 struct FailRec {
     text: String,
+    /// 같은 실패 문장의 전역 건수.
     count: usize,
+    /// 대표 출처(첫 발생)의 법령·조. 전부가 이 조에서 발생한 것은 아니다 (#912).
     law: String,
     art: Value,
     unit: String,
+    reason: Value,
+    /// 발생한 서로 다른 reason 목록.
+    reasons: Vec<Value>,
+    /// 출처별 (법령, 조, 사유) 건수.
+    by_source: Vec<Value>,
+}
+
+fn source_breakdown(f: &FailRec) -> Value {
+    let by = if f.by_source.is_empty() {
+        vec![json!({"law": f.law, "art": f.art, "reason": f.reason, "count": f.count})]
+    } else {
+        f.by_source.clone()
+    };
+    json!({
+        "law": f.law,
+        "art": f.art,
+        "representative": true,
+        "count_total": f.count,
+        "reasons": f.reasons,
+        "by_source": by,
+        "text": f.text,
+    })
 }
 
 fn sem_files(build: &Path) -> Result<Vec<PathBuf>, String> {
@@ -100,6 +124,7 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
     }
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut first: HashMap<String, Value> = HashMap::new();
+    let mut sources: HashMap<String, BTreeMap<(String, String, String), usize>> = HashMap::new();
     let mut malformed = 0usize;
     for f in &files {
         let txt = fs::read_to_string(f)
@@ -118,8 +143,17 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
             let Some(t) = r.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            *counts.entry(t.to_string()).or_insert(0) += 1;
-            first.entry(t.to_string()).or_insert(r);
+            let key = t.to_string();
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            let law_s = r.get("law").and_then(Value::as_str).unwrap_or("").to_string();
+            let art_s = r.get("art").map(Value::to_string).unwrap_or_else(|| "null".into());
+            let reason_s = r.get("reason").map(Value::to_string).unwrap_or_else(|| "null".into());
+            *sources
+                .entry(key.clone())
+                .or_default()
+                .entry((law_s, art_s, reason_s))
+                .or_insert(0) += 1;
+            first.entry(key).or_insert(r);
         }
     }
     if malformed > 0 {
@@ -130,6 +164,28 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
     let mut out = String::new();
     for (t, k) in sorted {
         let r = first.get(&t).cloned().unwrap_or(Value::Null);
+        let by: Vec<Value> = sources
+            .get(&t)
+            .map(|m| {
+                m.iter()
+                    .map(|((law, art_s, reason_s), n)| {
+                        json!({
+                            "law": law,
+                            "art": serde_json::from_str::<Value>(art_s).unwrap_or(Value::Null),
+                            "reason": serde_json::from_str::<Value>(reason_s).unwrap_or(Value::Null),
+                            "count": n,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut reasons: Vec<Value> = Vec::new();
+        for e in &by {
+            let rr = e.get("reason").cloned().unwrap_or(Value::Null);
+            if !reasons.contains(&rr) {
+                reasons.push(rr);
+            }
+        }
         out.push_str(
             &json!({
                 "text": t,
@@ -138,6 +194,10 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
                 "law": r.get("law").cloned().unwrap_or(Value::Null),
                 "art": r.get("art").cloned().unwrap_or(Value::Null),
                 "unit": r.get("unit").cloned().unwrap_or(Value::Null),
+                // law·art·reason 은 대표(첫 발생)일 뿐 전부가 그 출처인 것은 아니다 (#912).
+                "representative": true,
+                "reasons": reasons,
+                "by_source": by,
             })
             .to_string(),
         );
@@ -154,12 +214,20 @@ fn parse_failures(body: &str) -> Vec<FailRec> {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(ln) else { continue };
+        let reason = v.get("reason").cloned().unwrap_or(Value::Null);
+        let by_source = v.get("by_source").and_then(Value::as_array).cloned().unwrap_or_default();
+        let reasons = v.get("reasons").and_then(Value::as_array).cloned().unwrap_or_else(|| {
+            if reason.is_null() { Vec::new() } else { vec![reason.clone()] }
+        });
         out.push(FailRec {
             text: v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
             count: v.get("count").and_then(Value::as_u64).unwrap_or(1) as usize,
             law: v.get("law").and_then(Value::as_str).unwrap_or("").to_string(),
             art: v.get("art").cloned().unwrap_or(Value::Null),
             unit: v.get("unit").and_then(Value::as_str).unwrap_or("").to_string(),
+            reason,
+            reasons,
+            by_source,
         });
     }
     out
@@ -277,7 +345,7 @@ fn run_propose(build: &Path, work: &Path, min_noun: usize, limit: usize, force: 
         for w in &ws {
             if is_hangul_word(w) && noun_uses(&vocab, w) >= min_noun {
                 hints.entry(format!("N:{w}")).or_insert_with(|| {
-                    json!({"noun": w, "by": "vocab", "src": {"law": f.law, "art": f.art, "text": f.text}})
+                    json!({"noun": w, "by": "vocab", "src": source_breakdown(f)})
                 });
             }
             if w.chars().count() >= 4 && *vocab.get(*w).unwrap_or(&0) < 3 && is_hangul_word(w) {
@@ -299,7 +367,7 @@ fn run_propose(build: &Path, work: &Path, min_noun: usize, limit: usize, force: 
                     );
                     if why_not_rule(w, &to).is_none() {
                         hints.entry((*w).to_string()).or_insert_with(|| {
-                            json!({"find": w, "to": to, "by": "vocab", "src": {"law": f.law, "art": f.art, "text": f.text}})
+                            json!({"find": w, "to": to, "by": "vocab", "src": source_breakdown(f)})
                         });
                     }
                 }
@@ -705,6 +773,35 @@ mod tests {
         let texts: Vec<&str> = fails.iter().map(|f| f.text.as_str()).collect();
         assert!(texts.contains(&"실패 문장 둘"));
         assert!(!texts.contains(&"읽힌 문장 하나"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failure_sources_are_not_collapsed_to_first_law_and_reason_912() {
+        let root = tmp("sources912");
+        let text = "가나다라마바사아자차 한다";
+        let body = format!(
+            concat!(
+                "{{\"ok\":false,\"text\":\"{t}\",\"law\":\"첫법\",\"art\":1000,\"reason\":\"모르는 술어\",\"unit\":\"para\"}}\n",
+                "{{\"ok\":false,\"text\":\"{t}\",\"law\":\"둘째법\",\"art\":2000,\"reason\":\"격자 없음\",\"unit\":\"item\"}}\n",
+                "{{\"ok\":false,\"text\":\"{t}\",\"law\":\"둘째법\",\"art\":2000,\"reason\":\"격자 없음\",\"unit\":\"item\"}}\n"
+            ),
+            t = text
+        );
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let fails = collect_failures(&build, &work).unwrap();
+        assert_eq!(fails.len(), 1);
+        let f = &fails[0];
+        assert_eq!(f.count, 3, "전역 건수는 유지");
+        assert_eq!(f.reasons.len(), 2, "모든 사유를 남긴다: {:?}", f.reasons);
+        let by = &f.by_source;
+        assert_eq!(by.len(), 2, "출처별로 나눠 남긴다: {by:?}");
+        assert!(by.iter().any(|s| s["law"] == "첫법" && s["count"] == 1));
+        assert!(by.iter().any(|s| s["law"] == "둘째법" && s["count"] == 2));
+        let raw = fs::read_to_string(work.join("failures.jsonl")).unwrap();
+        assert!(raw.contains("\"representative\":true"), "대표 출처 표시: {raw}");
         let _ = fs::remove_dir_all(&root);
     }
 
