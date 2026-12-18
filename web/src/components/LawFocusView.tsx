@@ -8,14 +8,21 @@ import {
   Scale,
   Search,
   ShieldAlert,
+  Trash2,
+  Undo2,
+  X,
 } from "lucide-react";
 import {
+  deleteLawNode,
   getLawArticles,
   getLawImpact,
   listFindings,
   listReviews,
+  listTombstones,
+  restoreLawNode,
   searchLaws,
   submitReview,
+  type TombstoneRow,
 } from "../api/client";
 import type {
   ArticleItem,
@@ -54,6 +61,65 @@ export function LawFocusView() {
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RelationNode | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [lastDeleted, setLastDeleted] = useState<{ id: string; label: string } | null>(null);
+  const [tombstones, setTombstones] = useState<TombstoneRow[]>([]);
+
+  useEffect(() => {
+    void listTombstones().then(setTombstones);
+  }, []);
+
+  async function handleDeleteNode() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      const res = await deleteLawNode(deleteTarget.id);
+      const deletedId = res.law_id;
+      setLastDeleted({ id: deletedId, label: res.name || deleteTarget.label });
+      setTombstones((prev) =>
+        prev.some((t) => t.law_id === deletedId)
+          ? prev
+          : [...prev, { law_id: deletedId, name: res.name }],
+      );
+      setLaws((prev) => prev.filter((l) => l.law_id !== deletedId));
+      setFindings((prev) =>
+        prev.filter((f) => f.law_id !== deletedId && f.peer_law_id !== deletedId),
+      );
+      setImpact((prev) =>
+        prev
+          ? {
+              ...prev,
+              impacted_law_ids: prev.impacted_law_ids.filter((id) => id !== deletedId),
+            }
+          : prev,
+      );
+      if (selected?.law_id === deletedId) {
+        const next = laws.find((l) => l.law_id !== deletedId) ?? null;
+        setSelected(next);
+      }
+      setDeleteTarget(null);
+    } catch (e) {
+      setDeleteError(e instanceof Error ? e.message : "노드 삭제에 실패했습니다.");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function handleRestoreNode(id: string) {
+    setDeleteError("");
+    try {
+      await restoreLawNode(id);
+      setTombstones((prev) => prev.filter((t) => t.law_id !== id));
+      if (lastDeleted?.id === id) setLastDeleted(null);
+      const rows = await searchLaws(query, kind);
+      setLaws(rows);
+    } catch (e) {
+      setDeleteError(e instanceof Error ? e.message : "노드 복원에 실패했습니다.");
+    }
+  }
 
   useEffect(() => {
     void searchLaws(query, kind).then((rows) => {
@@ -263,6 +329,20 @@ export function LawFocusView() {
                     {selected.effective} · 유효구간 {selected.valid}
                   </p>
                 </div>
+                <div className="flex items-start gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeleteTarget({
+                        id: selected.law_id,
+                        label: selected.name,
+                        role: "현재 법령",
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/20"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> 이 노드 삭제
+                  </button>
                 {impact && (
                   <div className="rounded-xl border border-oled-border bg-oled-elevated px-3.5 py-2 text-right shrink-0">
                     <div className="text-[11px] text-oled-muted flex items-center justify-end gap-1">
@@ -274,6 +354,7 @@ export function LawFocusView() {
                     </div>
                   </div>
                 )}
+                </div>
               </div>
 
               {/* Interactive SVG Law Reference & Impact Diagram */}
@@ -287,9 +368,42 @@ export function LawFocusView() {
                     />
                   </div>
                   <span className="text-[11px] text-oled-muted">
-                    노드를 클릭해 인접 법령으로 이동
+                    노드를 클릭해 인접 법령으로 이동 · × 로 노드 삭제
                   </span>
                 </div>
+                {(lastDeleted || tombstones.length > 0 || deleteError) && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    {lastDeleted && (
+                      <span className="inline-flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-rose-200">
+                        삭제됨: {lastDeleted.label}
+                        <button
+                          type="button"
+                          onClick={() => void handleRestoreNode(lastDeleted.id)}
+                          className="inline-flex items-center gap-1 font-semibold underline underline-offset-2"
+                        >
+                          <Undo2 className="w-3 h-3" /> 되돌리기
+                        </button>
+                      </span>
+                    )}
+                    {tombstones.length > 0 && (
+                      <span className="text-oled-muted">
+                        삭제 기록 {tombstones.length}건
+                        {tombstones.slice(0, 3).map((t) => (
+                          <button
+                            key={t.law_id}
+                            type="button"
+                            onClick={() => void handleRestoreNode(t.law_id)}
+                            className="ml-2 underline underline-offset-2 hover:text-oled-foreground"
+                            title={`${t.law_id} 복원`}
+                          >
+                            {t.name ?? t.law_id} 복원
+                          </button>
+                        ))}
+                      </span>
+                    )}
+                    {deleteError && <span className="text-rose-300">{deleteError}</span>}
+                  </div>
+                )}
 
                 <div className="w-full overflow-x-auto">
                   <svg
@@ -395,6 +509,20 @@ export function LawFocusView() {
                             <text x="28" y={y + 12} fill="#f5f7f6" fontSize="11">
                               {node.label.length > 16 ? `${node.label.slice(0, 15)}…` : node.label}
                             </text>
+                            <g
+                              role="button"
+                              aria-label={`${node.label} 노드 삭제`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDeleteTarget(node);
+                              }}
+                            >
+                              <title>{node.label} 노드 삭제</title>
+                              <circle cx="180" cy={y - 12} r="8" fill="#2a1416" stroke="rgba(244,63,94,0.7)" />
+                              <text x="180" y={y - 8} textAnchor="middle" fill="#fda4af" fontSize="11">
+                                ×
+                              </text>
+                            </g>
                           </g>
                         );
                       })
@@ -500,6 +628,20 @@ export function LawFocusView() {
                             <text x="580" y={y + 12} fill="#f5f7f6" fontSize="11">
                               {node.label.length > 16 ? `${node.label.slice(0, 15)}…` : node.label}
                             </text>
+                            <g
+                              role="button"
+                              aria-label={`${node.label} 노드 삭제`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDeleteTarget(node);
+                              }}
+                            >
+                              <title>{node.label} 노드 삭제</title>
+                              <circle cx="732" cy={y - 12} r="8" fill="#2a1416" stroke="rgba(244,63,94,0.7)" />
+                              <text x="732" y={y - 8} textAnchor="middle" fill="#fda4af" fontSize="11">
+                                ×
+                              </text>
+                            </g>
                           </g>
                         );
                       })
@@ -685,6 +827,62 @@ export function LawFocusView() {
           </>
         )}
       </div>
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="노드 삭제 확인"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-border bg-card p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-sm font-semibold text-card-foreground flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-500" /> 노드를 삭제할까요?
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                aria-label="닫기"
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs text-card-foreground space-y-2 leading-relaxed">
+              <p>
+                <span className="font-semibold">{deleteTarget.label}</span>{" "}
+                <span className="font-mono text-muted-foreground">{deleteTarget.id}</span>
+              </p>
+              <p className="text-muted-foreground">
+                화면에서만 숨기는 게 아닙니다. 스토어 데이터에서 이 노드의 본문·조문·규범과
+                연결 간선, 관련 발견이 삭제 범위에 들어가고, 삭제 기록(tombstone)이 남아
+                다음 코퍼스 동기화에서도 되살아나지 않습니다. 실제 세대 데이터 제외는 다음
+                동기화 때 반영되며, 그 전까지는 조회에서 제외됩니다. 되돌리기로 복원할 수
+                있습니다.
+              </p>
+              {deleteError && <p className="text-rose-500">{deleteError}</p>}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-xl border border-border bg-secondary/60 px-4 py-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDeleteNode()}
+                className="rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 px-4 py-2 text-xs font-semibold text-white"
+              >
+                {deleting ? "삭제 중..." : "삭제"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

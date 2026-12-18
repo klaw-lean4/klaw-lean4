@@ -6,7 +6,7 @@
 
 use klaw_query::{dot_fold, load_abbreviations_if_present, load_jsonl_vec};
 use klaw_store::graph::{EdgeKind, GraphStore, LawRef};
-use klaw_store::ingest::{StoredConflict, StoredNorm};
+use klaw_store::ingest::{load_tombstones, StoredConflict, StoredNorm, TOMBSTONE_FILE};
 use klaw_store::norms::{NormCacheLimits, NormIndexSource, NormLoadMode, NormStore};
 use klaw_store::manifest::{
     open_store_backing_with_verify, GraphBackingMode, LawManifestRow, StoreManifest,
@@ -14,7 +14,7 @@ use klaw_store::manifest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -2695,6 +2695,9 @@ pub struct ServeState {
     pub plane2: Option<Plane2Backend>,
     pub openapi_yaml: Option<String>,
     pub metrics: ServeMetrics,
+    /// 포털에서 삭제한 노드 기록(tombstone). 파일은 스토어 루트의
+    /// `portal_tombstones.jsonl` 이고, ingest/merge 가 다음 세대에서 제외한다.
+    pub tombstones: RwLock<BTreeMap<String, serde_json::Value>>,
     pub portal_jobs: RwLock<VecDeque<serde_json::Value>>,
     pub portal_reviews: RwLock<VecDeque<serde_json::Value>>,
     pub reviews_file: Option<PathBuf>,
@@ -2912,6 +2915,31 @@ impl ServeState {
             .max(1);
         let sse_keepalive = resolve_sse_keepalive(std::env::var("KLAW_SSE_KEEPALIVE_SEC").ok().as_deref())?;
 
+        let tombstone_ids = load_tombstones(store_dir)?;
+        let mut tombstone_rows: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let tomb_path = store_dir.join(TOMBSTONE_FILE);
+        if tomb_path.is_file() {
+            for line in fs::read_to_string(&tomb_path)
+                .map_err(|e| e.to_string())?
+                .lines()
+            {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+                    if let Some(id) = v.get("law_id").and_then(|x| x.as_str()) {
+                        tombstone_rows.insert(id.to_string(), v);
+                    }
+                }
+            }
+        }
+        for id in tombstone_ids {
+            tombstone_rows
+                .entry(id.clone())
+                .or_insert_with(|| json!({"law_id": id}));
+        }
+
         let state = Self {
             manifest,
             graph,
@@ -2926,6 +2954,7 @@ impl ServeState {
                 "off".to_string()
             }),
             findings,
+            tombstones: RwLock::new(tombstone_rows),
             plane2,
             openapi_yaml,
             metrics: ServeMetrics::default(),
@@ -3337,14 +3366,130 @@ impl ServeState {
     /// 역색인으로 좁힌 후보만 `contains` 로 확인하고, 2바이트 이하 질의는 종전 선형 스캔으로 처리한다.
     pub fn search_laws(&self, q: &str, kind: &str, limit: usize) -> Result<Vec<&LawVersion>, String> {
         let derived = self.law_derived()?;
-        Ok(search_law_entries(
+        let hidden = self.tombstones.read().map(|t| t.len()).unwrap_or(0);
+        let mut out = search_law_entries(
             &derived.law_search_index,
             &derived.law_trigrams,
             &derived.law_kinds,
             q,
             kind,
-            limit,
-        ))
+            limit.saturating_add(hidden),
+        );
+        if hidden > 0 {
+            let tomb = self.tombstones.read().unwrap();
+            out.retain(|v| !tomb.contains_key(&v.law_id));
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+
+    /// 삭제 기록(tombstone)에 있는 노드인지. 원본 id와 해소된 id를 모두 본다.
+    pub fn is_tombstoned(&self, raw_id: &str) -> bool {
+        let tomb = self.tombstones.read().unwrap();
+        if tomb.contains_key(raw_id) {
+            return true;
+        }
+        match self.resolve_plane1_law_id(raw_id) {
+            Ok(resolved) => tomb.contains_key(&resolved),
+            Err(_) => false,
+        }
+    }
+
+    fn tombstone_path(&self) -> PathBuf {
+        self.store_dir.join(TOMBSTONE_FILE)
+    }
+
+    /// 노드를 삭제한다: tombstone 을 파일에 남기고 메모리 상태에 반영한다.
+    /// 실제 세대 데이터 제외는 다음 동기화(ingest/merge)가 수행하며,
+    /// 그 전까지 모든 조회 경로가 이 기록으로 걸러 낸다.
+    pub fn delete_law_node(&self, raw_id: &str) -> Result<serde_json::Value, (u16, String)> {
+        let resolved = self
+            .resolve_plane1_law_id(raw_id)
+            .map_err(|e| (500, e))?;
+        let version = self
+            .plane1_law_version(&resolved)
+            .map_err(|e| (500, e))?;
+        let Some(version) = version else {
+            return Err((404, "Plane 1 저장소에 해당 법령 없음".into()));
+        };
+        let law_id = version.law_id.clone();
+        {
+            let tomb = self.tombstones.read().unwrap();
+            if tomb.contains_key(&law_id) {
+                return Ok(json!({
+                    "deleted": true, "already_deleted": true,
+                    "law_id": law_id, "name": version.name,
+                }));
+            }
+        }
+        let findings_affected = self
+            .findings
+            .iter()
+            .filter(|f| f.law_id == law_id || f.peer_law_id.as_deref() == Some(law_id.as_str()))
+            .count();
+        let impacted = self.plane1_impact_closure_resolved(&law_id, &law_id).len();
+        let row = json!({
+            "law_id": law_id,
+            "name": version.name,
+            "deleted_at": chrono_like_now(),
+            "scope": ["node", "articles", "norms", "edges", "findings"],
+        });
+        append_review_jsonl(&self.tombstone_path(), &row)
+            .map_err(|e| (500, format!("tombstone 저장 실패: {e}")))?;
+        self.tombstones
+            .write()
+            .unwrap()
+            .insert(law_id.clone(), row);
+        Ok(json!({
+            "deleted": true,
+            "already_deleted": false,
+            "law_id": law_id,
+            "name": version.name,
+            "findings_affected": findings_affected,
+            "impacted_law_count": impacted,
+            "tombstone": true,
+            "physical_removal": "next_sync_generation",
+        }))
+    }
+
+    /// 삭제 기록을 지워 노드를 복원한다. 세대 재생성 뒤였다면 다음 동기화에서
+    /// 데이터가 다시 들어오고, 재생성 전이면 즉시 조회된다.
+    pub fn restore_law_node(&self, raw_id: &str) -> Result<serde_json::Value, (u16, String)> {
+        let resolved = self
+            .resolve_plane1_law_id(raw_id)
+            .unwrap_or_else(|_| raw_id.to_string());
+        let mut tomb = self.tombstones.write().unwrap();
+        let removed = tomb.remove(&resolved).or_else(|| tomb.remove(raw_id));
+        let Some(row) = removed else {
+            return Err((404, "삭제 기록이 없는 노드입니다".into()));
+        };
+        let path = self.tombstone_path();
+        let mut buf = String::new();
+        for v in tomb.values() {
+            buf.push_str(&v.to_string());
+            buf.push('\n');
+        }
+        let write_res = if buf.is_empty() {
+            if path.is_file() {
+                fs::remove_file(&path).map_err(|e| e.to_string())
+            } else {
+                Ok(())
+            }
+        } else {
+            fs::write(&path, buf).map_err(|e| e.to_string())
+        };
+        if let Err(e) = write_res {
+            // 파일 반영에 실패하면 메모리 상태도 되돌린다.
+            if let Some(id) = row.get("law_id").and_then(|x| x.as_str()) {
+                tomb.insert(id.to_string(), row);
+            }
+            return Err((500, format!("tombstone 복원 저장 실패: {e}")));
+        }
+        Ok(json!({
+            "restored": true,
+            "law_id": row.get("law_id").cloned().unwrap_or_else(|| json!(resolved)),
+            "name": row.get("name").cloned().unwrap_or(serde_json::Value::Null),
+        }))
     }
 
     fn plane1_law_version(&self, raw_id: &str) -> Result<Option<LawVersion>, String> {
@@ -3854,7 +3999,7 @@ pub fn handle_request_with_body_and_headers(
         && (norm_path.starts_with("/v1/") || norm_path == "/openapi.yaml")
     {
         if let Ok(query) = parse_query_map(raw_query) {
-            let etag = compute_v1_etag(state.manifest.version, norm_path, &query);
+            let etag = compute_v1_etag(state.manifest.version.wrapping_add(state.tombstones.read().map(|t| t.len() as u64).unwrap_or(0).wrapping_mul(1_000_003)), norm_path, &query);
             if if_none_match.is_some_and(|hdr| etag_matches(hdr, &etag)) {
                 resp = HttpResponse {
                     status: 304,
@@ -4383,6 +4528,24 @@ fn handle_request_inner(
                 }),
             );
         }
+        if let Some(rest) = norm_path.strip_prefix("/v1/laws/") {
+            if let Some(id_part) = rest.strip_suffix("/restore") {
+                let law_id = match percent_decode(id_part, false) {
+                    Ok(s) if !s.trim().is_empty() && !s.contains('/') => s,
+                    _ => {
+                        return HttpResponse::err(
+                            400,
+                            "invalid_law_id",
+                            "law_id가 비어 있거나 잘못됐습니다",
+                        )
+                    }
+                };
+                return match state.restore_law_node(&law_id) {
+                    Ok(v) => HttpResponse::json(200, &v),
+                    Err((status, msg)) => HttpResponse::err(status, "restore_failed", msg),
+                };
+            }
+        }
         if norm_path == "/v1/reviews" {
             let payload: serde_json::Value = match serde_json::from_slice(body) {
                 Ok(v) => v,
@@ -4440,6 +4603,37 @@ fn handle_request_inner(
             return HttpResponse::json(201, &review);
         }
         return HttpResponse::err(405, "method_not_allowed", "읽기 전용 엔드포인트는 GET/HEAD만 허용합니다");
+    }
+
+    if method == "DELETE" {
+        if let Some(rest) = norm_path.strip_prefix("/v1/laws/") {
+            let law_id = match percent_decode(rest, false) {
+                Ok(s) if !s.trim().is_empty() && !s.contains('/') => s,
+                _ => return HttpResponse::err(400, "invalid_law_id", "law_id가 비어 있거나 잘못됐습니다"),
+            };
+            let payload: serde_json::Value = if body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}"))
+                    }
+                }
+            };
+            if payload.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return HttpResponse::err(
+                    400,
+                    "confirm_required",
+                    "노드 삭제는 confirm=true 확인이 필요합니다 (본문·조문·규범·연결 간선·관련 발견이 삭제 범위)",
+                );
+            }
+            return match state.delete_law_node(&law_id) {
+                Ok(v) => HttpResponse::json(200, &v),
+                Err((status, msg)) => HttpResponse::err(status, "delete_failed", msg),
+            };
+        }
+        return HttpResponse::err(405, "method_not_allowed", "삭제는 /v1/laws/{law_id} 만 허용합니다");
     }
 
     if method != "GET" && method != "HEAD" {
@@ -4533,10 +4727,18 @@ fn handle_request_inner(
             Some(Err(e)) => return HttpResponse::err(500, "law_derived_error", e),
             None => None,
         };
+        let tomb = state.tombstones.read().unwrap();
         let out: Vec<&VerifyFinding> = state
             .findings
             .iter()
             .filter(|f| {
+                if tomb.contains_key(&f.law_id)
+                    || f.peer_law_id
+                        .as_deref()
+                        .is_some_and(|p| tomb.contains_key(p))
+                {
+                    return false;
+                }
                 if let Some(gf) = &grade_filter {
                     if &f.grade != gf {
                         return false;
@@ -4572,6 +4774,9 @@ fn handle_request_inner(
             Err(e) => return HttpResponse::err(400, "invalid_law_id", e),
         };
 
+        if state.is_tombstoned(&law_id) {
+            return HttpResponse::err(404, "deleted", "삭제된 노드입니다 (tombstone)");
+        }
         match segs.as_slice() {
             [_] => {
                 if let Some(d) = &as_of {
@@ -4641,7 +4846,12 @@ fn handle_request_inner(
                     Ok(v) => v,
                     Err(e) => return HttpResponse::err(500, "law_derived_error", e),
                 };
-                let ids = state.plane1_impact_closure_resolved(&resolved_target, &law_id);
+                let tomb = state.tombstones.read().unwrap();
+                let ids: Vec<String> = state
+                    .plane1_impact_closure_resolved(&resolved_target, &law_id)
+                    .into_iter()
+                    .filter(|id| !tomb.contains_key(id))
+                    .collect();
                 return HttpResponse::json(
                     200,
                     &ImpactClosureResponse {
@@ -4716,6 +4926,12 @@ fn handle_request_inner(
             Err(e) => return HttpResponse::err(500, "law_derived_error", e),
         };
         return HttpResponse::json(200, &out);
+    }
+
+    if norm_path == "/v1/tombstones" {
+        let tomb = state.tombstones.read().unwrap();
+        let rows: Vec<serde_json::Value> = tomb.values().cloned().collect();
+        return HttpResponse::json(200, &json!({"tombstones": rows, "count": rows.len()}));
     }
 
     if norm_path == "/v1/pipeline/status" {
@@ -11708,5 +11924,56 @@ done
 
         drop(sse);
         stop_server(addr, &stop, handle);
+    }
+
+    #[test]
+    fn delete_law_node_requires_confirm_tombstones_and_restores() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_tombstone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&root);
+        let st = ServeState::load(&store_dir, None, None).unwrap();
+
+        // 확인 없는 삭제는 거부된다.
+        let r = handle_request_with_body(&st, "DELETE", "/v1/laws/law%3A002", b"{}");
+        assert_eq!(r.status, 400);
+
+        let r = handle_request_with_body(
+            &st,
+            "DELETE",
+            "/v1/laws/law%3A002",
+            br#"{"confirm":true}"#,
+        );
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["deleted"], true);
+        assert_eq!(v["law_id"], "law:002");
+        assert!(store_dir.join(TOMBSTONE_FILE).is_file());
+
+        // 상세·조문·검색·발견에서 사라진다.
+        assert_eq!(handle_request(&st, "GET", "/v1/laws/law%3A002").status, 404);
+        assert_eq!(
+            handle_request(&st, "GET", "/v1/laws/law%3A002/articles").status,
+            404
+        );
+        let hits = st.search_laws("안전시행령", "", 20).unwrap();
+        assert!(hits.iter().all(|h| h.law_id != "law:002"));
+        let r = handle_request(&st, "GET", "/v1/findings?law_id=law%3A001");
+        let findings: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(findings.as_array().unwrap().len(), 0);
+        let r = handle_request(&st, "GET", "/v1/tombstones");
+        let tombs: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(tombs["count"], 1);
+
+        // 재기동해도 tombstone 이 유지된다.
+        let st2 = ServeState::load(&store_dir, None, None).unwrap();
+        assert!(st2.is_tombstoned("law:002"));
+
+        // 복원하면 다시 조회되고 파일도 사라진다.
+        let r = handle_request_with_body(&st, "POST", "/v1/laws/law%3A002/restore", b"{}");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(handle_request(&st, "GET", "/v1/laws/law%3A002").status, 200);
+        assert!(!store_dir.join(TOMBSTONE_FILE).is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

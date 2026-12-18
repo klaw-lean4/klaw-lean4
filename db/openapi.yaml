@@ -36,6 +36,61 @@ paths:
                 $ref: "#/components/schemas/LawVersion"
         "404":
           description: 해당 기준일에 유효한 법령 없음
+    delete:
+      operationId: deleteLawNode
+      summary: 노드 삭제 (tombstone 기록, 다음 동기화 세대에서 데이터 제외)
+      description: >
+        본문 `{"confirm": true}` 확인이 필요하다. 삭제 범위는 노드 본문·조문·규범·
+        연결 간선·관련 발견이며, 삭제 기록이 남아 코퍼스 동기화로 되살아나지 않는다.
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+      responses:
+        "200":
+          description: 삭제 결과
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: confirm 확인 없음
+        "404":
+          description: 해당 법령 없음
+  /v1/laws/{law_id}/restore:
+    post:
+      operationId: restoreLawNode
+      summary: 삭제 기록(tombstone) 제거로 노드 복원
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+      responses:
+        "200":
+          description: 복원 결과
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: 삭제 기록 없음
+  /v1/tombstones:
+    get:
+      operationId: listTombstones
+      summary: 삭제된 노드 기록 목록 조회
+      responses:
+        "200":
+          description: tombstone 목록
+          content:
+            application/json:
+              schema:
+                type: object
   /v1/laws/{law_id}/articles:
     get:
       operationId: listLawArticles

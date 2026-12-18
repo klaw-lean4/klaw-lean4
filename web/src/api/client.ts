@@ -310,3 +310,50 @@ export async function submitReview(
     created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
   };
 }
+
+export interface DeleteLawNodeResult {
+  deleted: boolean;
+  already_deleted?: boolean;
+  law_id: string;
+  name: string;
+  findings_affected?: number;
+  impacted_law_count?: number;
+  tombstone?: boolean;
+  physical_removal?: string;
+}
+
+export interface TombstoneRow {
+  law_id: string;
+  name?: string;
+  deleted_at?: string;
+}
+
+/** 노드 실제 삭제: 서버에 tombstone 을 남기고 다음 동기화 세대에서 데이터를 제외한다. */
+export async function deleteLawNode(lawId: string): Promise<DeleteLawNodeResult> {
+  const res = await fetch(`/v1/laws/${encodeURIComponent(lawId)}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  });
+  if (!res.ok) {
+    throw new Error(`노드 삭제 실패 (HTTP ${res.status})`);
+  }
+  return (await res.json()) as DeleteLawNodeResult;
+}
+
+export async function restoreLawNode(lawId: string): Promise<{ restored: boolean; law_id: string }> {
+  const res = await fetch(`/v1/laws/${encodeURIComponent(lawId)}/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  if (!res.ok) {
+    throw new Error(`노드 복원 실패 (HTTP ${res.status})`);
+  }
+  return (await res.json()) as { restored: boolean; law_id: string };
+}
+
+export async function listTombstones(): Promise<TombstoneRow[]> {
+  const live = await fetchJson<{ tombstones: TombstoneRow[]; count: number }>("/v1/tombstones");
+  return live?.tombstones ?? [];
+}

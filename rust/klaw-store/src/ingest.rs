@@ -80,6 +80,47 @@ pub fn load_store_abbreviations(
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// 포털에서 삭제한 노드 기록 파일. 스토어 루트에 세대 파일과 분리해 둔다.
+/// serve 가 삭제 시 한 줄씩 덧붙이고, ingest/merge 가 새 세대를 만들 때
+/// 이 목록의 법령을 데이터에서 제외해 동기화로 되살아나지 않게 한다.
+pub const TOMBSTONE_FILE: &str = "portal_tombstones.jsonl";
+
+/// tombstone 파일에서 삭제된 law_id 집합을 읽는다. 파일이 없으면 빈 집합.
+pub fn load_tombstones(store_dir: &Path) -> Result<HashSet<String>, String> {
+    let mut out = HashSet::new();
+    let path = store_dir.join(TOMBSTONE_FILE);
+    if !path.is_file() {
+        return Ok(out);
+    }
+    read_jsonl_for_each(&path, |v| {
+        let id = val_str(v.get("law_id"));
+        if !id.is_empty() {
+            out.insert(id);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// tombstone 집합을 스토어 디렉터리에 그대로 써서 전파한다(빈 집합이면 파일 제거).
+fn write_tombstones(store_dir: &Path, tombstones: &HashSet<String>) -> Result<(), String> {
+    let path = store_dir.join(TOMBSTONE_FILE);
+    if tombstones.is_empty() {
+        if path.is_file() {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let mut ids: Vec<&String> = tombstones.iter().collect();
+    ids.sort();
+    let mut buf = String::new();
+    for id in ids {
+        buf.push_str(&serde_json::json!({"law_id": id}).to_string());
+        buf.push('\n');
+    }
+    fs::write(&path, buf).map_err(|e| e.to_string())
+}
+
 fn collect_abbreviations_from_sources(
     candidates: &[PathBuf],
     bare_to_law_id: &HashMap<String, String>,
@@ -314,6 +355,12 @@ fn compute_ingest_fingerprint(
         }
     }
 
+    // tombstone 이 바뀌면 입력이 같아도 세대를 다시 만들어 삭제·복원을 반영한다.
+    let tomb_p = store_dir.join(TOMBSTONE_FILE);
+    if tomb_p.is_file() {
+        hash_file_into(&mut h, "tombstones", &tomb_p)?;
+    }
+
     let shards_dir = build_out.join("shards");
     if shards_dir.is_dir() {
         let mut sfiles: Vec<PathBuf> = fs::read_dir(&shards_dir)
@@ -383,6 +430,7 @@ pub fn ingest_build_dir(
         .map(String::from)
         .unwrap_or_else(|| "2026-12-14".into());
 
+    let tombstones = load_tombstones(store_dir)?;
     let ingest_fp = compute_ingest_fingerprint(build_out, store_dir, &snap_date)?;
     if let Ok(prev) = load_current_manifest(store_dir) {
         if prev.ingest_fingerprint.as_deref() == Some(ingest_fp.as_str())
@@ -415,7 +463,7 @@ pub fn ingest_build_dir(
     let mut law_map: BTreeMap<String, LawNode> = BTreeMap::new();
 
     for r in &manifest_rows {
-        if r.superseded {
+        if r.superseded || tombstones.contains(&r.law_id) {
             continue;
         }
         bare_to_law_id
@@ -442,6 +490,9 @@ pub fn ingest_build_dir(
                 for (bare, sha_v) in shas {
                     let sha = val_str(Some(sha_v));
                     bare_to_law_id.insert(bare.clone(), bare.clone());
+                    if tombstones.contains(bare) {
+                        continue;
+                    }
                     law_map.insert(
                         bare.clone(),
                         LawNode {
@@ -510,6 +561,9 @@ pub fn ingest_build_dir(
                     return Ok(());
                 }
                 let src_id = resolve_id(&raw_src, &bare_to_law_id);
+                if tombstones.contains(&src_id) {
+                    return Ok(());
+                }
                 let src_nm = val_str(v.get("src_name"));
                 if !src_nm.is_empty() {
                     law_names.insert(src_id.clone(), src_nm);
@@ -524,6 +578,9 @@ pub fn ingest_build_dir(
                 match v.get("dst") {
                     Some(Value::String(d)) if !d.is_empty() => {
                         let dst_id = resolve_id(d, &bare_to_law_id);
+                        if tombstones.contains(&dst_id) {
+                            return Ok(());
+                        }
                         if !dst_nm.is_empty() {
                             law_names.entry(dst_id.clone()).or_insert(dst_nm);
                         }
@@ -629,6 +686,9 @@ pub fn ingest_build_dir(
             read_jsonl_for_each(&sf, |v| {
                 let raw_lid = val_str(v.get("law"));
                 let law_id = resolve_id(&raw_lid, &bare_to_law_id);
+                if tombstones.contains(&law_id) {
+                    return Ok(());
+                }
                 let law_name = val_str(v.get("law_name"));
                 if !law_id.is_empty() && !law_name.is_empty() {
                     law_names.insert(law_id.clone(), law_name.clone());
@@ -687,6 +747,9 @@ pub fn ingest_build_dir(
         read_jsonl_for_each(&typing_p, |v| {
             let raw_lid = val_str(v.get("law"));
             let law_id = resolve_id(&raw_lid, &bare_to_law_id);
+            if tombstones.contains(&law_id) {
+                return Ok(());
+            }
             let law_name = val_str(v.get("law_name"));
             if !law_id.is_empty() && !law_name.is_empty() {
                 law_names.insert(law_id.clone(), law_name.clone());
@@ -814,6 +877,11 @@ pub fn ingest_build_dir(
                     lean_theorem,
                 }
             };
+            if tombstones.contains(&resolve_id(&sc.law_a, &bare_to_law_id))
+                || tombstones.contains(&resolve_id(&sc.law_b, &bare_to_law_id))
+            {
+                return Ok(());
+            }
             line_buf.clear();
             serde_json::to_writer(&mut line_buf, &sc).map_err(|e| e.to_string())?;
             line_buf.push(b'\n');
@@ -894,6 +962,9 @@ pub fn ingest_build_dir(
                 let text = val_str(v.get("text"));
                 let ukey = UnitIrKey::compute(mode_bit, &text, &sem_ver);
                 let law_id = resolve_id(&val_str(v.get("law")), &bare_to_law_id);
+                if tombstones.contains(&law_id) {
+                    continue;
+                }
                 let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
                 if jo > 0 && !law_id.is_empty() {
                     art_tuples.insert((law_id.clone(), jo, jo_br));
@@ -989,6 +1060,9 @@ pub fn ingest_build_dir(
 
     // 수집된 법령명 보강 및 미등록 법령 노드 보충
     for (lid, nm) in &law_names {
+        if tombstones.contains(lid) {
+            continue;
+        }
         law_map
             .entry(lid.clone())
             .and_modify(|l| {
@@ -1020,7 +1094,8 @@ pub fn ingest_build_dir(
         }
     }
 
-    let abrv_set = collect_abbreviations_from_sources(
+    manifest_rows.retain(|r| !tombstones.contains(&r.law_id));
+    let mut abrv_set = collect_abbreviations_from_sources(
         &[
             build_out.join("ls_abrv.jsonl"),
             store_dir.join("_ls_abrv.jsonl"),
@@ -1028,6 +1103,7 @@ pub fn ingest_build_dir(
         &bare_to_law_id,
         &law_map,
     )?;
+    abrv_set.retain(|a| !tombstones.contains(&a.law_id));
     let abrv_bytes_opt = if abrv_set.is_empty() {
         None
     } else {
@@ -1111,6 +1187,12 @@ pub fn merge_sub_stores(
         return Err("병합할 유효한 하위 스토어(CURRENT 파일 포함)가 없습니다".into());
     }
     fs::create_dir_all(out_store).map_err(|e| e.to_string())?;
+    // 삭제 기록은 병합 대상 스토어에 있고, 하위 스토어에도 전파해 다음
+    // ingest 세대에서도 제외되게 한다. 복원(tombstone 제거)도 같은 경로로 전파된다.
+    let tombstones = load_tombstones(out_store)?;
+    for sd in &valid_subs {
+        write_tombstones(sd, &tombstones)?;
+    }
 
     let mut snap_date = snap_date_override
         .filter(|s| !s.trim().is_empty())
@@ -1130,11 +1212,17 @@ pub fn merge_sub_stores(
         }
         read_jsonl_for_each(&sd.join(&sm.laws_manifest_file), |v| {
             let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            if tombstones.contains(&row.law_id) {
+                return Ok(());
+            }
             manifest_map.insert((row.law_id.clone(), row.mst.clone(), row.superseded), row);
             Ok(())
         })?;
 
         for l in &sg.laws {
+            if tombstones.contains(&l.law_id) {
+                continue;
+            }
             law_map
                 .entry(l.law_id.clone())
                 .and_modify(|cur| {
@@ -1152,13 +1240,22 @@ pub fn merge_sub_stores(
         }
         for a in &sg.arts {
             if let Some(l) = sg.laws.get(a.law_idx as usize) {
+                if tombstones.contains(&l.law_id) {
+                    continue;
+                }
                 art_tuples.insert((l.law_id.clone(), a.jo, a.jo_br, a.ord));
             }
         }
         for (u_idx, src_law) in sg.laws.iter().enumerate() {
+            if tombstones.contains(&src_law.law_id) {
+                continue;
+            }
             for (v_idx, meta) in sg.cites(u_idx as u32) {
                 let vi = v_idx as usize;
                 if vi < sg.laws.len() {
+                    if tombstones.contains(&sg.laws[vi].law_id) {
+                        continue;
+                    }
                     raw_edges.push(EdgeInput {
                         src_law: src_law.law_id.clone(),
                         dst_law: sg.laws[vi].law_id.clone(),
@@ -1251,6 +1348,9 @@ pub fn merge_sub_stores(
                     continue;
                 }
                 let sn: StoredNorm = serde_json::from_str(t).map_err(|e| e.to_string())?;
+                if tombstones.contains(&sn.law_id) {
+                    continue;
+                }
                 if seen_norms.insert((sn.norm_key.clone(), sn.rec_kind.clone())) {
                     line_buf.clear();
                     serde_json::to_writer(&mut line_buf, &sn).map_err(|e| e.to_string())?;
@@ -1272,6 +1372,10 @@ pub fn merge_sub_stores(
                 if t.is_empty() {
                     continue;
                 }
+                let sc: StoredConflict = serde_json::from_str(t).map_err(|e| e.to_string())?;
+                if tombstones.contains(&sc.law_a) || tombstones.contains(&sc.law_b) {
+                    continue;
+                }
                 if seen_conflicts.insert(t.to_string()) {
                     conflicts_hw.write_all(t.as_bytes()).map_err(|e| e.to_string())?;
                     conflicts_hw.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -1284,6 +1388,7 @@ pub fn merge_sub_stores(
             let sub_prov = decode_provenance_auto(&pbytes)?;
             let base_idx = merged_prov.len() as u32;
             let mut surf_cnt = 0usize;
+            let mut kept_cnt = 0usize;
             let fh = File::open(sd.join(uf)).map_err(|e| e.to_string())?;
             for ln in BufReader::new(fh).lines() {
                 let ln = ln.map_err(|e| e.to_string())?;
@@ -1293,8 +1398,16 @@ pub fn merge_sub_stores(
                 }
                 let mut sf: StoredUnitSurface =
                     serde_json::from_str(t).map_err(|e| e.to_string())?;
-                sf.idx = base_idx + (surf_cnt as u32);
+                let prov_i = surf_cnt;
                 surf_cnt += 1;
+                if tombstones.contains(&sf.law_id) {
+                    continue;
+                }
+                sf.idx = base_idx + (kept_cnt as u32);
+                kept_cnt += 1;
+                if let Some(prov) = sub_prov.get(prov_i) {
+                    merged_prov.push(*prov);
+                }
                 line_buf.clear();
                 serde_json::to_writer(&mut line_buf, &sf).map_err(|e| e.to_string())?;
                 line_buf.push(b'\n');
@@ -1308,7 +1421,6 @@ pub fn merge_sub_stores(
                     sub_prov.len()
                 ));
             }
-            merged_prov.extend(sub_prov);
         }
         if let (Some(pk), Some(ix)) = (&sm.units_pack_file, &sm.units_idx_file) {
             pack_readers.push(UnitPackReader::open(&sd.join(pk), &sd.join(ix))?);
@@ -1364,6 +1476,7 @@ pub fn merge_sub_stores(
             merged_abrvs.insert(a);
         }
     }
+    merged_abrvs.retain(|a| !tombstones.contains(&a.law_id));
     let merged_abrv_bytes = if merged_abrvs.is_empty() {
         None
     } else {
@@ -1528,6 +1641,67 @@ mod tests {
             assert_eq!(stale.index_source(), crate::norms::NormIndexSource::Scan);
             assert_eq!(stale.total_count(), cur.norms_count);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tombstone_excludes_law_from_new_generation_and_restore_reincludes() {
+        let root = std::env::temp_dir().join(format!("klaw_tombstone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::create_dir_all(build_out.join("sem")).unwrap();
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::write(
+            build_out.join("laws_manifest.jsonl"),
+            "{\"kind\":\"law\",\"bare_id\":\"001\",\"law_id\":\"law:001\",\"mst\":\"1\",\"effective\":\"20260101\",\"promulgated\":\"20250101\",\"sha256\":\"aa\",\"ordin_shard\":null,\"superseded\":false}\n{\"kind\":\"law\",\"bare_id\":\"002\",\"law_id\":\"law:002\",\"mst\":\"2\",\"effective\":\"20260101\",\"promulgated\":\"20250101\",\"sha256\":\"bb\",\"ordin_shard\":null,\"superseded\":false}\n",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("refs.jsonl"),
+            "{\"src\":\"law:002\",\"src_name\":\"B법\",\"src_art\":1000,\"dst\":\"law:001\",\"dst_name\":\"A법\",\"dst_art\":1000}\n",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"law:001\",\"law_name\":\"A법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"관리자\",\"act\":\"기록\",\"text\":\"기록하여야 한다.\"}\n{\"law\":\"law:002\",\"law_name\":\"B법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"관리자\",\"act\":\"보존\",\"text\":\"보존하여야 한다.\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("sem/00.jsonl"),
+            "{\"law\":\"law:001\",\"art\":1000,\"unit\":\"text\",\"text\":\"기록하여야 한다.\",\"ok\":true,\"mod\":\"OBL\"}\n{\"law\":\"law:002\",\"art\":1000,\"unit\":\"text\",\"text\":\"보존하여야 한다.\",\"ok\":true,\"mod\":\"OBL\"}\n",
+        )
+        .unwrap();
+
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m1.laws_count, 2);
+        assert_eq!(m1.norms_count, 2);
+        assert_eq!(m1.edges_count, 1);
+
+        // 삭제 기록을 남기면 같은 입력이어도 새 세대에서 노드·간선·규범이 빠진다.
+        fs::write(
+            store_dir.join(TOMBSTONE_FILE),
+            "{\"law_id\":\"law:001\",\"deleted_at\":\"2026-12-18T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let m2 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m2.version, 2);
+        assert_eq!(m2.laws_count, 1);
+        assert_eq!(m2.norms_count, 1);
+        assert_eq!(m2.edges_count, 0);
+        let (_, graph) =
+            crate::manifest::open_store_backing(&store_dir, crate::manifest::GraphBackingMode::Owned)
+                .unwrap();
+        assert_eq!(graph.laws_len(), 1);
+
+        // 복원(tombstone 제거)하면 다음 세대에 다시 들어온다.
+        fs::remove_file(store_dir.join(TOMBSTONE_FILE)).unwrap();
+        let m3 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m3.laws_count, 2);
+        assert_eq!(m3.norms_count, 2);
+        assert_eq!(m3.edges_count, 1);
 
         let _ = fs::remove_dir_all(&root);
     }
