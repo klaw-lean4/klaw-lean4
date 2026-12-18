@@ -13,6 +13,15 @@ fn usage() {
     );
 }
 
+/// `--abrv` 카탈로그를 스토어의 `_ls_abrv.jsonl`로 복사한다. 실패를 버리면 옛 파일
+/// 기준으로 지문이 맞아 적재·병합을 건너뛰므로, 실패는 오류로 드러낸다.
+fn copy_abrv_catalog(src: &str, store_dir: &str) -> Result<(), String> {
+    std::fs::create_dir_all(store_dir).map_err(|e| format!("스토어 디렉터리 생성 실패: {e}"))?;
+    std::fs::copy(src, Path::new(store_dir).join("_ls_abrv.jsonl"))
+        .map_err(|e| format!("--abrv 복사 실패: {e}"))?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -97,8 +106,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             if let Some(af) = &abrv_file {
-                let _ = std::fs::create_dir_all(&sdir);
-                let _ = std::fs::copy(af, Path::new(&sdir).join("_ls_abrv.jsonl"));
+                if let Err(e) = copy_abrv_catalog(af, &sdir) {
+                    eprintln!("klaw-store: {e}");
+                    return ExitCode::from(1);
+                }
             }
             match ingest_build_dir_with_options(
                 Path::new(&bout),
@@ -164,8 +175,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             if let Some(af) = &abrv_file {
-                let _ = std::fs::create_dir_all(&sdir);
-                let _ = std::fs::copy(af, Path::new(&sdir).join("_ls_abrv.jsonl"));
+                if let Err(e) = copy_abrv_catalog(af, &sdir) {
+                    eprintln!("klaw-store: {e}");
+                    return ExitCode::from(1);
+                }
             }
             let subs: Vec<PathBuf> = subs_raw
                 .split(',')

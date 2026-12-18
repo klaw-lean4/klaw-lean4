@@ -1546,6 +1546,8 @@ pub fn ingest_build_dir_with_options(
 /// 병합 입력 지문: 버전 표지 + `snap_date` + 순서 있는 하위 스토어 manifest 바이트 해시 +
 /// 출력 스토어 `_ls_abrv.jsonl` 해시/부재 표시. 하위 manifest가 그 세대의 모든 산출물
 /// 참조·해시를 담으므로, manifest 바이트 동일성이 병합 입력 동일성을 대표한다.
+/// 병합 로직 자체가 바뀌면 입력이 같아도 옛 세대를 돌려주므로, 그때는 버전 표지
+/// (`KLW_MERGE_FP_V1`)를 올려야 한다(하위 적재 지문과 같은 수동 관례).
 fn compute_merge_fingerprint(
     sub_manifest_bytes: &[Vec<u8>],
     out_store: &Path,
@@ -1559,7 +1561,8 @@ fn compute_merge_fingerprint(
     for (i, bytes) in sub_manifest_bytes.iter().enumerate() {
         let mut inner = Sha256::new();
         inner.update(bytes);
-        h.update(format!("sub:{i}").as_bytes());
+        h.update(b"sub:");
+        h.update((i as u64).to_le_bytes());
         h.update(b"\0");
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(inner.finalize());
@@ -1567,6 +1570,10 @@ fn compute_merge_fingerprint(
     let abrv = out_store.join("_ls_abrv.jsonl");
     if abrv.is_file() {
         hash_file_into(&mut h, "ls_abrv", &abrv)?;
+    } else if abrv.symlink_metadata().is_ok() {
+        // 디렉터리·깨진 심볼릭 링크 등을 부재와 같게 취급하면 잘못 놓인 입력이
+        // 오류 없이 건너뛰기로 통과하므로 드러낸다.
+        return Err(format!("_ls_abrv.jsonl이 파일이 아닙니다: {}", abrv.display()));
     } else {
         h.update(b"ls_abrv\0absent\0");
     }
@@ -1596,9 +1603,9 @@ fn manifest_artifacts_exist(store_dir: &Path, m: &StoreManifest) -> bool {
         &m.cases_file,
     ];
     required
-        .into_iter()
-        .map(Some)
-        .chain(optional.into_iter().map(|f| f.as_ref()))
+        .iter()
+        .map(|f| Some(f.as_str()))
+        .chain(optional.iter().map(|f| f.as_deref()))
         .flatten()
         .all(|f| validate_rel_filename(f).is_ok() && store_dir.join(f).is_file())
 }
@@ -1639,7 +1646,7 @@ pub fn merge_sub_stores(
     let merge_fp = compute_merge_fingerprint(&sub_manifest_bytes, out_store, &snap_date)?;
     drop(sub_manifest_bytes);
     if let Ok(prev) = load_current_manifest(out_store) {
-        if prev.ingest_fingerprint.as_deref() == Some(merge_fp.as_str())
+        if prev.ingest_fingerprint.as_ref() == Some(&merge_fp)
             && prev.snap_date == snap_date
             && manifest_artifacts_exist(out_store, &prev)
         {
@@ -2387,6 +2394,45 @@ mod tests {
             4
         );
         assert!(!out.join("manifest.v5.json").exists());
+
+        // _ls_abrv.jsonl 추가: 지문이 달라져 재병합하고, 이후 다시 건너뛴다
+        fs::write(
+            out.join("_ls_abrv.jsonl"),
+            "{\"law_id\":\"law:001\",\"abrv\":\"가법\",\"name\":\"a법\"}\n",
+        )
+        .unwrap();
+        let m5 = merge_sub_stores(&subs, &out, Some("2026-12-15")).unwrap();
+        assert_eq!(m5.version, 5);
+        assert_ne!(m5.ingest_fingerprint, m4.ingest_fingerprint);
+        assert_eq!(
+            merge_sub_stores(&subs, &out, Some("2026-12-15"))
+                .unwrap()
+                .version,
+            5
+        );
+
+        // 하위 순서 변경: 순서가 지문에 들어가므로 재병합한다
+        let reversed = vec![s2.clone(), s1.clone()];
+        let m6 = merge_sub_stores(&reversed, &out, Some("2026-12-15")).unwrap();
+        assert_eq!(m6.version, 6);
+        assert_ne!(m6.ingest_fingerprint, m5.ingest_fingerprint);
+
+        // CURRENT 손상: 건너뛰지 않고 재병합해 복구한다
+        fs::write(out.join("CURRENT"), "manifest.v999.json\n").unwrap();
+        let m7 = merge_sub_stores(&reversed, &out, Some("2026-12-15")).unwrap();
+        assert_eq!(m7.version, 7);
+        assert_eq!(m7.ingest_fingerprint, m6.ingest_fingerprint);
+        assert_eq!(
+            merge_sub_stores(&reversed, &out, Some("2026-12-15"))
+                .unwrap()
+                .version,
+            7
+        );
+
+        // _ls_abrv.jsonl 자리에 디렉터리: 부재로 취급하지 않고 오류
+        fs::remove_file(out.join("_ls_abrv.jsonl")).unwrap();
+        fs::create_dir(out.join("_ls_abrv.jsonl")).unwrap();
+        assert!(merge_sub_stores(&reversed, &out, Some("2026-12-15")).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
