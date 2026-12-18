@@ -40,6 +40,15 @@ pub fn set_once<T>(slot: &mut Option<T>, flag: &str, v: T) {
     *slot = Some(v);
 }
 
+/// 값을 받지 않는 참거짓 옵션(`--no-lean`). 두 번 나오면 명시 오류다 (#822).
+pub fn flag_once(seen: &mut bool, flag: &str, slot: &mut bool) {
+    if *seen {
+        usage(&format!("중복된 옵션입니다: {flag}"));
+    }
+    *seen = true;
+    *slot = true;
+}
+
 /// `--jobs`: 0 은 자동(스레드 풀을 만들지 않음), 1..=`MAX_JOBS` 는 그 수, 그 밖은 명시 오류.
 pub fn jobs(v: &str) -> usize {
     match v.parse::<usize>() {
@@ -85,6 +94,10 @@ pub fn check_date(v: &str) -> Result<(), String> {
     }
     let num = |r: std::ops::Range<usize>| v[r].parse::<u32>().unwrap_or(0);
     let (y, m, d) = (num(0..4), num(4..6), num(6..8));
+    // `00000229` 같은 연도 0 은 달력에 없다. 예전에는 윤년 계산이 0 을 윤년으로 보아 통과했다 (#822).
+    if y == 0 {
+        return Err("연도가 0 입니다 (0000 은 달력에 없습니다)".to_string());
+    }
     if !(1..=12).contains(&m) {
         return Err("달이 1..12 밖입니다".to_string());
     }
@@ -107,7 +120,8 @@ pub fn check_date(v: &str) -> Result<(), String> {
 }
 
 /// `--files-list` 목록 파일. 없거나 디렉터리이거나 읽지 못하면 명시 오류다(예전에는 빈 목록으로 성공했다).
-/// BOM·빈 줄·`\r` 은 걷어낸다(예전에는 그대로 경로가 됐다).
+/// BOM·`\r`·빈 줄은 걷어내지만 **경로 앞뒤 공백은 그대로 둔다**(공백으로 시작·끝나는 실제 경로를 바꿨다, #822).
+/// FIFO·소켓 같은 정규 파일이 아닌 입력은 읽다 멈추므로 받지 않는다 (#822).
 pub fn read_files_list(path: &str) -> Result<Vec<String>, String> {
     let p = Path::new(path);
     let meta =
@@ -117,6 +131,11 @@ pub fn read_files_list(path: &str) -> Result<Vec<String>, String> {
             "--files-list {path} 는 디렉터리입니다 (파일 목록이어야 합니다)"
         ));
     }
+    if !meta.is_file() {
+        return Err(format!(
+            "--files-list {path} 는 정규 파일이 아닙니다 (FIFO·장치 파일은 읽다 멈출 수 있습니다)"
+        ));
+    }
     let s = std::fs::read_to_string(p)
         .map_err(|e| format!("--files-list {path} 를 읽지 못했습니다: {e}"))?;
     Ok(parse_files_list(&s))
@@ -124,12 +143,10 @@ pub fn read_files_list(path: &str) -> Result<Vec<String>, String> {
 
 pub fn parse_files_list(s: &str) -> Vec<String> {
     s.lines()
-        .map(|ln| {
-            ln.trim_end_matches('\r')
-                .trim_start_matches('\u{feff}')
-                .trim()
-        })
-        .filter(|ln| !ln.is_empty())
+        .map(|ln| ln.strip_suffix('\r').unwrap_or(ln))
+        .map(|ln| ln.strip_prefix('\u{feff}').unwrap_or(ln))
+        // 빈 줄만 건진다. 공백만 있는 줄은 경로가 아니므로 버리고, 그 밖의 앞뒤 공백은 경로의 일부다.
+        .filter(|ln| !ln.trim().is_empty())
         .map(str::to_string)
         .collect()
 }
@@ -162,7 +179,7 @@ mod tests {
         let s = "\u{feff}a.xml\r\n\n   \n  b.xml  \n";
         assert_eq!(
             parse_files_list(s),
-            vec!["a.xml".to_string(), "b.xml".to_string()]
+            vec!["a.xml".to_string(), "  b.xml  ".to_string()]
         );
     }
 

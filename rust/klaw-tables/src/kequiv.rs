@@ -3,7 +3,7 @@
 use crate::frac::{Q, q_int};
 use crate::json::J;
 use crate::ktax::{lean_row, Row, Table};
-use crate::lean::{lean_doc, prune_stale_lean, write_if_changed};
+use crate::lean::{lean_doc, prune_stale_lean_checked, write_if_changed};
 use crate::py::split_ws;
 use crate::re::{rx, sub};
 use crate::specs::{Key, PAIR_SPECS};
@@ -253,7 +253,7 @@ pub fn emit(results: &[Result1], tables: &[Table], out: &Path) -> Vec<String> {
         mods.push(format!("KLawC.Equivs.{m}"));
     }
     let keep: HashSet<String> = mods.iter().map(|m| format!("{}.lean", m.rsplit('.').next().unwrap())).collect();
-    prune_stale_lean(&out.join("lean/KLawC/Equivs"), &keep);
+    prune_stale_lean_checked(&out.join("lean/KLawC/Equivs"), &keep);
     mods
 }
 

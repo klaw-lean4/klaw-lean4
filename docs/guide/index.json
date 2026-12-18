@@ -299,8 +299,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8b",
-        "ko": "6169bc8b"
+        "en": "6169bc8bbdd0",
+        "ko": "6169bc8bbdd0"
       },
       "files": {
         "en": "docs/guide/en/06-pipeline.md",
@@ -691,8 +691,8 @@
     },
     {
       "basis_commit": {
-        "en": "d1bdcaf",
-        "ko": "d1bdcaf"
+        "en": "6169bc8",
+        "ko": "6169bc8"
       },
       "files": {
         "en": "docs/guide/en/13-grades-and-outputs.md",
@@ -733,8 +733,8 @@
         "ko": "등급과 출력 파일 읽는 법"
       },
       "updated": {
-        "en": "2026-12-17",
-        "ko": "2026-12-17"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {

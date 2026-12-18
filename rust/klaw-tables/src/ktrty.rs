@@ -543,37 +543,44 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
 }
 
 pub fn main(args: &[String]) {
-    let (mut trty_arg, mut laws_p, mut refs_p, mut out_dir) = (String::new(), String::new(), String::new(), PathBuf::new());
+    use crate::cli;
+    let (mut trty_arg, mut laws_p, mut refs_p, mut out_dir) = (
+        None::<String>,
+        None::<String>,
+        None::<String>,
+        None::<PathBuf>,
+    );
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--trty" => {
-                trty_arg = args[i + 1].clone();
-                i += 1;
+                let v = cli::value(args, &mut i, "--trty");
+                cli::set_once(&mut trty_arg, "--trty", v);
             }
             "--laws" => {
-                laws_p = args[i + 1].clone();
-                i += 1;
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_p, "--laws", v);
             }
             "--refs" => {
-                refs_p = args[i + 1].clone();
-                i += 1;
+                let v = cli::value(args, &mut i, "--refs");
+                cli::set_once(&mut refs_p, "--refs", v);
             }
             "--out" => {
-                out_dir = PathBuf::from(&args[i + 1]);
-                i += 1;
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out_dir, "--out", PathBuf::from(v));
             }
-            a => {
-                eprintln!("모르는 인자: {a}");
-                std::process::exit(2);
-            }
+            a => cli::usage(&format!("모르는 인자 {a}")),
         }
         i += 1;
     }
+    let trty_arg = trty_arg.unwrap_or_default();
+    let laws_p = laws_p.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    let refs_p = refs_p.unwrap_or_else(|| cli::usage("--refs 가 없습니다"));
+    let out_dir = out_dir.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
 
     let dirs: Vec<String> = trty_arg.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
     match run_trty(&dirs, &laws_p, &refs_p, &out_dir) {
-        Ok(out) => println!("{}", out.dumps()),
+        Ok(out) => crate::print_summary(&out),
         Err(e) => {
             eprintln!("klaw-tables trty 오류: {e}");
             std::process::exit(1);

@@ -39,7 +39,7 @@ pub fn dec_int(s: &str) -> Result<BigInt, ValueError> {
 }
 
 /// `Fraction(s)` 중 이 파이프라인에 들어오는 꼴: 부호·공백·지수·밑줄·'/' 없는 `\d*(\.\d*)?` (앞에 `\d` 또는 `.\d`).
-/// 다른 글자가 있으면 파이썬처럼 ValueError.
+/// 다른 글자가 있으면 파이썬처럼 ValueError. 음수 금액(`-1.5`)은 이 단계의 입력 꼴이 아니다(구간은 0 이상의 금액이다).
 pub fn fraction_str(s: &str) -> Result<Q, ValueError> {
     let err = || ValueError(format!("Invalid literal for Fraction: {s:?}"));
     let (num, dec) = match s.find('.') {
@@ -76,11 +76,15 @@ pub fn q_str(q: &Q) -> String {
 }
 
 /// `float(Fraction)` = `n / d` (파이썬 int 나눗셈, 올바른 반올림).
-pub fn q_f64(q: &Q) -> f64 {
+///
+/// 파이썬 `float(Fraction)` 은 `|x| > 1.8e308` 에서 `OverflowError` 다. 여기서는 그 자리를 `None` 으로
+/// 돌려준다. 예전에는 `inf` 를 돌려주어 `fmt`·`fmt_g` 출력이 침묵으로 `inf` 가 됐다 (#822).
+pub fn q_f64(q: &Q) -> Option<f64> {
     let (n, d) = (q.numer(), q.denom());
     let lim = BigInt::from(1u64 << 53);
     if n.abs() <= lim && d <= &lim {
-        return n.to_f64().unwrap() / d.to_f64().unwrap();
+        let v = n.to_f64()? / d.to_f64()?;
+        return v.is_finite().then_some(v);
     }
     let neg = n.sign() == Sign::Minus;
     let a = n.abs();
@@ -104,13 +108,12 @@ pub fn q_f64(q: &Q) -> f64 {
             qq += 1u32;
         }
     }
-    let m = qq.to_f64().unwrap();
+    let m = qq.to_f64()?;
     let v = m * 2f64.powi(e as i32);
-    if neg {
-        -v
-    } else {
-        v
+    if !v.is_finite() {
+        return None;
     }
+    Some(if neg { -v } else { v })
 }
 
 /// 정수에 천 단위 쉼표 (`f"{n:,}"`).

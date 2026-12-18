@@ -1062,9 +1062,7 @@ fn emit(chains: &[ChainRec], out: &Path) -> Vec<String> {
         .flat_map(|(k, c)| c.readings.iter().enumerate().map(move |(j, r)| (k, j, r)))
         .collect();
     if items.is_empty() {
-        if spath.exists() {
-            let _ = std::fs::remove_file(&spath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&spath);
         return vec![];
     }
     let mut lines: Vec<String> = vec![
@@ -1152,42 +1150,41 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> Result<J, String> {
 }
 
 pub fn main(args: &[String]) {
-    let (mut laws_path, mut out, mut no_lean) = (None::<String>, None::<std::path::PathBuf>, false);
+    use crate::cli;
+    let (mut laws_path, mut out, mut jobs) =
+        (None::<String>, None::<std::path::PathBuf>, None::<usize>);
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--laws" => {
-                laws_path = Some(args[i + 1].clone());
-                i += 1;
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
             }
             "--out" => {
-                out = Some(std::path::PathBuf::from(&args[i + 1]));
-                i += 1;
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", std::path::PathBuf::from(v));
             }
             "--jobs" => {
-                i += 1;
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
             }
-            "--no-lean" => no_lean = true,
-            x => {
-                eprintln!("알 수 없는 인자: {x}");
-                std::process::exit(2);
-            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            x => cli::usage(&format!("모르는 인자 {x}")),
         }
         i += 1;
     }
-    let laws_path = laws_path.expect("--laws 필요");
-    let out = out.expect("--out 필요");
-    std::fs::create_dir_all(&out).unwrap();
-    let (laws, _input) = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
+        .unwrap_or_else(|e| crate::die_msg(&e));
     match run(&laws, &out, no_lean) {
-        Ok(res) => println!("{}", res.dumps()),
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
+        Ok(res) => crate::print_summary(&res),
+        Err(e) => crate::die_msg(&e),
     }
 }
 
