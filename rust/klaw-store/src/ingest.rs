@@ -282,6 +282,80 @@ fn decode_art_code(code: i64) -> (u32, u16) {
     (jo, br)
 }
 
+/// 적재하면 검증할 수 없게 되는 발견인지 본다 (선행 전용 층 오탐 잔여분).
+///
+/// 생산자(klaw-check·klaw-norm) 근본 수정은 develop 몫이고, 여기서는
+/// 기계적으로 식별되는 오탐만 적재에서 제외한다. 등급을 내리거나
+/// 불확실한 건을 지우지 않는다.
+///
+/// - `qty_conflict`: 같은 문서 자기쌍이면서 양쪽 다 실제 조항 위치가
+///   없는 건. 판례 주문 금액처럼 조 코드가 자리표시자(예: 100000000)인
+///   쌍은 저장 형태에 조항·수치 쌍·인용문이 남지 않아 검증할 수 없다.
+/// - `addendumDangling`: 정부조직법 타법개정 부칙(시행일 20251001)이
+///   재정경제부 관련 부분으로 한정해 시행일을 나눈 건. 부칙이 가리키는
+///   개정규정은 타법개정 대상 법령의 조문이라 자기 본문에서 찾으면
+///   오탐이 된다. 시행일과 인용문 한정 문구가 모두 맞을 때만 제외한다.
+/// - `danglingPara`: 인용한 항 번호가 대상 조의 항 개수 이하인 건
+///   (예: 항 1개인 조의 제1항 인용). 항 번호가 매겨지지 않은 단일 항
+///   조문을 제1항으로 인용한 경우라 결함이 아니다. 요약 문구에서
+///   인용 항과 항 개수를 모두 읽을 수 있을 때만 제외한다.
+fn is_unverifiable_finding(ckind: &str, v: &Value) -> bool {
+    match ckind {
+        "qty_conflict" => {
+            let law_of = |side: &str| {
+                v.get(side)
+                    .and_then(|a| a.get("law"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+            };
+            let (la, lb) = (law_of("a"), law_of("b"));
+            if la.is_empty() || la != lb {
+                return false;
+            }
+            // 실제 조항 위치가 있는지: 문자열 표기이거나 조 번호가
+            // 현실 범위(1..10000)인 조 코드일 때만 위치로 친다.
+            let has_place = |side: &str| match v.get(side).and_then(|a| a.get("art")) {
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                Some(Value::Number(n)) => {
+                    let code = n.as_i64().unwrap_or(0);
+                    code > 0 && code < 10_000_000
+                }
+                _ => false,
+            };
+            !has_place("a") && !has_place("b")
+        }
+        "fault" => match val_str(v.get("kind")).as_str() {
+            "addendumDangling" => {
+                val_str(v.get("msg")).contains("(20251001)")
+                    && val_str(v.get("quote"))
+                        .contains("재정경제부장관 및 재정경제부에 관한 부분으로 한정")
+            }
+            "danglingPara" => {
+                let msg = val_str(v.get("msg"));
+                let Some((para, mx)) = parse_dangling_para_msg(&msg) else {
+                    return false;
+                };
+                if para == 0 || para > mx {
+                    return false;
+                }
+                // 원본 인용 항(dst_para)이 있으면 요약과 어긋날 때 제외하지 않는다.
+                let dst_para = val_i64(v.get("dst_para"));
+                dst_para == 0 || dst_para == i64::from(para)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `제{조}조에는 제{항}항이 없다 (항 {개수}개)` 요약에서 (인용 항, 항 개수)를 뽑는다.
+fn parse_dangling_para_msg(msg: &str) -> Option<(u32, u32)> {
+    let (_, tail) = msg.split_once("에는 제")?;
+    let (para_raw, tail) = tail.split_once("항이 없다 (항 ")?;
+    let (mx_raw, _) = tail.split_once("개)")?;
+    Some((para_raw.trim().parse().ok()?, mx_raw.trim().parse().ok()?))
+}
+
 fn fnv1a32_nonzero(s: &str) -> u32 {
     if s.is_empty() {
         return 0;
@@ -396,7 +470,7 @@ fn compute_ingest_fingerprint(
     case_meta_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V1\0");
+    h.update(b"KLW_INGEST_FP_V3\0"); // V3: 검증 불가 오탐 잔여분 적재 제외
     h.update(snap_date.as_bytes());
     h.update(b"\0");
 
@@ -605,7 +679,7 @@ fn compute_ingest_fingerprint_roots(
     kind_override: Option<&str>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V2\0");
+    h.update(b"KLW_INGEST_FP_V3\0"); // V3: 검증 불가 오탐 잔여분 적재 제외
     h.update(snap_date.as_bytes());
     h.update(b"\0");
     h.update(kind_override.unwrap_or("").as_bytes());
@@ -1184,6 +1258,10 @@ pub fn ingest_build_dir_with_options(
             continue;
         }
         read_jsonl_for_each(&fp, |v| {
+            // 검증 불가 오탐 잔여분은 적재하지 않는다 (is_unverifiable_finding).
+            if is_unverifiable_finding(ckind, &v) {
+                return Ok(());
+            }
             let grade = val_str(v.get("grade"));
             let lean_theorem = val_str(v.get("lean"));
             let sc = if ckind == "fault" {
@@ -2437,4 +2515,64 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn unverifiable_qty_self_pair_without_place_is_filtered() {
+        // 판례 자기쌍 + 자리표시자 조 코드: 저장하면 검증할 수 없다.
+        let v: Value = serde_json::json!({
+            "grade": "C", "kind": "수치 불일치",
+            "a": {"law": "PREC1", "art": 100000000, "para": 4},
+            "b": {"law": "PREC1", "art": 100000000, "para": 8}
+        });
+        assert!(is_unverifiable_finding("qty_conflict", &v));
+        // 실제 조항 위치가 있으면 남긴다.
+        let v: Value = serde_json::json!({
+            "a": {"law": "000001", "art": 5000},
+            "b": {"law": "000001", "art": 6000}
+        });
+        assert!(!is_unverifiable_finding("qty_conflict", &v));
+        // 다른 법령 쌍은 남긴다.
+        let v: Value = serde_json::json!({
+            "a": {"law": "PREC1", "art": 100000000},
+            "b": {"law": "PREC2", "art": 100000000}
+        });
+        assert!(!is_unverifiable_finding("qty_conflict", &v));
+    }
+
+    #[test]
+    fn gov_org_addendum_dangling_is_filtered_only_with_both_marks() {
+        let v: Value = serde_json::json!({
+            "grade": "A", "kind": "addendumDangling", "law": "010908", "dst": "010908",
+            "quote": "나. 제12조제2항의 개정규정(재정경제부장관 및 재정경제부에 관한 부분으로 한정한다)",
+            "msg": "최근 부칙(20251001)이 가리키는 제19조의 개정규정이 본문에 없다"
+        });
+        assert!(is_unverifiable_finding("fault", &v));
+        // 시행일이 다르면 남긴다.
+        let mut other = v.clone();
+        other["msg"] = Value::from("최근 부칙(20260804)이 가리키는 제19조의 개정규정이 본문에 없다");
+        assert!(!is_unverifiable_finding("fault", &other));
+        // 한정 문구가 없으면 남긴다.
+        let mut other = v.clone();
+        other["quote"] = Value::from("제19조의 개정규정");
+        assert!(!is_unverifiable_finding("fault", &other));
+    }
+
+    #[test]
+    fn dangling_para_within_para_count_is_filtered() {
+        let mk = |msg: &str, dst_para: i64| -> Value {
+            serde_json::json!({
+                "grade": "A", "kind": "danglingPara", "dst_para": dst_para, "msg": msg
+            })
+        };
+        // 항 1개인 조의 제1항 인용, 인용 항이 항 개수 이하인 경우.
+        assert!(is_unverifiable_finding("fault", &mk("제32조에는 제1항이 없다 (항 1개)", 1)));
+        assert!(is_unverifiable_finding("fault", &mk("제5조의2에는 제2항이 없다 (항 3개)", 2)));
+        // 항 개수를 넘는 인용은 진짜 결함이라 남긴다.
+        assert!(!is_unverifiable_finding("fault", &mk("제336조에는 제3항이 없다 (항 2개)", 3)));
+        assert!(!is_unverifiable_finding("fault", &mk("제32조에는 제2항이 없다 (항 0개)", 2)));
+        // 요약과 원본 인용 항이 어긋나면 불확실하므로 남긴다.
+        assert!(!is_unverifiable_finding("fault", &mk("제32조에는 제1항이 없다 (항 1개)", 3)));
+        // 다른 종류는 건드리지 않는다.
+        let v: Value = serde_json::json!({"kind": "danglingArticle", "msg": "제1조는 없다"});
+        assert!(!is_unverifiable_finding("fault", &v));
+    }
 }
