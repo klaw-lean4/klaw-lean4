@@ -9,6 +9,107 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CONF="${HOME}/.config/klaw/copilot-runner.env"
 if [ -r "$CONF" ]; then . "$CONF"; fi
 
+# queue.env 의 값을 klaw-queue 와 같은 규칙으로 읽는다(#903):
+# 인용부호 밖 '#'부터 주석, 공백으로 여러 대입 분리, 바깥 따옴표만 제거, $VAR·${VAR} 환경변수 확장, 뒤 줄 덮어쓰기.
+trim_ws() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+qenv_expand() {
+  local s="$1" out="" i=0 len=${#1} ch rest name
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:i:1}"
+    if [ "$ch" = '$' ]; then
+      rest="${s:i+1}"
+      if [[ "$rest" =~ ^\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; then
+        name="${BASH_REMATCH[1]}"
+        i=$((i + 1 + ${#BASH_REMATCH[0]}))
+        if [ -n "${!name+x}" ]; then out+="${!name}"; fi
+        continue
+      elif [[ "$rest" =~ ^([A-Za-z_][A-Za-z0-9_]*) ]]; then
+        name="${BASH_REMATCH[1]}"
+        i=$((i + 1 + ${#BASH_REMATCH[0]}))
+        if [ -n "${!name+x}" ]; then out+="${!name}"; fi
+        continue
+      fi
+      out+="$ch"
+      i=$((i + 1))
+      continue
+    fi
+    out+="$ch"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+queue_env_get() {
+  local key="$1" f line i ch quote tok k v found_set=0 found="" qbin qreal qenv_user
+  local -a files=() tokens=()
+  # klaw-queue 와 같은 순서: 실행 파일(심링크는 실제 경로) 옆 queue.env → 사용자 queue.env.
+  # systemd 사용자 유닛의 기본 PATH 에 ~/.local/bin 이 없어도 KLAW_QUEUE·~/.local/bin/klaw-queue 를 찾는다.
+  qbin="$(trim_ws "${KLAW_QUEUE:-}")"
+  if [ -n "$qbin" ] && [[ "$qbin" != */* ]]; then
+    qbin="$(command -v "$qbin" 2>/dev/null || printf '%s' "$qbin")"
+  elif [ -z "$qbin" ]; then
+    qbin="$(command -v klaw-queue 2>/dev/null || true)"
+    if [ -z "$qbin" ] && [ -e "$HOME/.local/bin/klaw-queue" ]; then
+      qbin="$HOME/.local/bin/klaw-queue"
+    fi
+  fi
+  if [ -n "$qbin" ]; then
+    qreal="$(readlink -f "$qbin" 2>/dev/null || printf '%s' "$qbin")"
+    files+=("$(dirname "$qreal")/queue.env")
+  fi
+  qenv_user="$(trim_ws "${KLAW_QUEUE_ENV:-}")"
+  if [ -n "$qenv_user" ]; then files+=("$qenv_user"); else files+=("$HOME/.config/klaw/queue.env"); fi
+  for f in "${files[@]}"; do
+    [ -r "$f" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      tokens=(); tok=""; quote=""
+      for ((i = 0; i < ${#line}; i++)); do
+        ch="${line:i:1}"
+        if [ -n "$quote" ]; then
+          if [ "$ch" = "$quote" ]; then quote=""; else tok+="$ch"; fi
+        elif [ "$ch" = "'" ] || [ "$ch" = '"' ]; then
+          quote="$ch"
+        elif [ "$ch" = '#' ]; then
+          break
+        elif [[ "$ch" =~ [[:space:]] ]]; then
+          if [ -n "$tok" ]; then tokens+=("$tok"); tok=""; fi
+        else
+          tok+="$ch"
+        fi
+      done
+      if [ -n "$tok" ]; then tokens+=("$tok"); fi
+      for tok in "${tokens[@]}"; do
+        case "$tok" in
+          *=*)
+            k="${tok%%=*}"; v="${tok#*=}"
+            k="$(trim_ws "$k")"
+            if [ "$k" = "$key" ]; then found="$(qenv_expand "$v")"; found_set=1; fi
+            ;;
+        esac
+      done
+    done < "$f"
+  done
+  [ "$found_set" -eq 1 ] || return 1
+  printf '%s' "$found"
+}
+
+# copilot-runner.env 에 유효한 QUEUE_LOCK 이 없으면 KLAW_BUILD_LOCK·queue.env 의 값을 읽는다(#903).
+QUEUE_LOCK="$(trim_ws "${QUEUE_LOCK:-}")"
+if [ -z "$QUEUE_LOCK" ]; then
+  QUEUE_LOCK="$(trim_ws "${KLAW_BUILD_LOCK:-}")"
+fi
+if [ -z "$QUEUE_LOCK" ]; then
+  QUEUE_LOCK="$(trim_ws "$(queue_env_get QUEUE_LOCK || true)")"
+fi
+if [ -z "$QUEUE_LOCK" ]; then
+  QUEUE_LOCK="$(trim_ws "$(queue_env_get KLAW_BUILD_LOCK || true)")"
+fi
+
 abspath() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s\n' "$PWD/$1" ;; esac; }
 
 IMAGE="${IMAGE:-klaw-copilot-runner:latest}"

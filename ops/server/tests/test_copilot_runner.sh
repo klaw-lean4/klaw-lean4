@@ -235,6 +235,31 @@ kill -TERM "$LOOP" 2>/dev/null
 wait "$LOOP" 2>/dev/null
 grep -q "일시정지 표시를 봤습니다" "$CASE/err" || bad "일시정지 처리 기록이 없음"
 
+# ---- loop: QUEUE_LOCK 이 copilot-runner.env 에 없어도 queue.env 의 값을 klaw-queue 와 같은 규칙으로 읽는다 (#903)
+newcase l4q
+seed_creds "$CASE/creds" ok
+mkdir -p "$CASE/shared" "$HOME_DIR/.local/bin"
+printf '#!/bin/sh\nexit 0\n' > "$CASE/shared/klaw-queue"
+chmod 755 "$CASE/shared/klaw-queue"
+ln -sf "$CASE/shared/klaw-queue" "$HOME_DIR/.local/bin/klaw-queue"
+rm -f "$HOME_DIR/.config/klaw/queue.env"
+printf '# 공용 queue 설정(PATH 에 ~/.local/bin 이 없어도 심링크로 찾고 리터럴 $ 보존)\nQUEUE_LOCK=$HOME/queue$.lock # 줄 끝 주석\r\n' > "$CASE/shared/queue.env"
+PAUSE_FILE="$HOME_DIR/queue$.lock.pause"
+conf "CREDS=$CASE/creds" "IMAGE=img:test" "QUEUE_LOCK=   " \
+     "COPILOT_POLL_SEC=0.2" "COPILOT_PAUSE_SEC=0.2" "COPILOT_RETRY_SEC=0.2" "COPILOT_FAIL_MAX=3"
+HOME="$HOME_DIR" KLAW_QUEUE_ENV="   " FAKE_DIR="$FAKE_DIR" FAKE_CREDS="" FAKE_RUN_SLEEP=600 \
+  "$R/ops/server/copilot-runner/runner.sh" loop > "$CASE/out" 2> "$CASE/err" &
+LOOP=$!
+for _ in $(seq 200); do [ -s "$FAKE_DIR/starts" ] && break; sleep 0.1; done
+[ -s "$FAKE_DIR/starts" ] || bad "queue.env pause 시험: 컨테이너가 뜨지 않음"
+: > "$PAUSE_FILE"
+for _ in $(seq 200); do [ -s "$FAKE_DIR/stops" ] && break; sleep 0.1; done
+[ -s "$FAKE_DIR/stops" ] || bad "공용 queue.env 의 QUEUE_LOCK 을 읽지 않아 일시정지 표시에 멈추지 않음"
+grep -Fq 'queue$.lock.pause' "$CASE/err" || bad "queue.env 리터럴 $ 보존 및 pause 처리 기록이 없음"
+kill -TERM "$LOOP" 2>/dev/null
+wait "$LOOP" 2>/dev/null
+rm -f "$HOME_DIR/.local/bin/klaw-queue"
+
 # ---- loop: 이미 작업을 실행 중인 컨테이너(Runner.Worker)는 pause 가 생겨도 중간에 끊지 않고 끝난 뒤 멈춘다
 newcase l4b
 seed_creds "$CASE/creds" ok
