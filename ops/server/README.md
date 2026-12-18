@@ -201,6 +201,19 @@ GitHub 는 공개 저장소에 self-hosted runner 를 쓰면 포크 PR 이 runne
 
 새로 등록할 때(관리자): 저장소나 조직 설정의 Actions → Runners → New self-hosted runner 에서 받은 등록 토큰으로 runner 계정에서 `config.sh --unattended --url <저장소 주소> --token <토큰> --name <이름> --labels klaw-corpus` 를 하고, root 로 `./svc.sh install <계정>` 과 `root/harden_runner.sh` 를 돌립니다.
 
+## 코퍼스 빌드 게시 (#936)
+
+```
+corpus-build(runner) ── corpus-<스냅샷> ──▶ KLAW_OUT_ROOT ── corpus-publish.sh ──▶ 동기화가 읽는 빌드 폴더 ──▶ store 동기화
+```
+
+- corpus-build 출력 폴더와 store 동기화가 읽는 빌드 폴더는 서로 다르다. 게시 단계가 없으면 동기화 입력이 옛 빌드에 고정된다.
+- `corpus-publish.sh` 는 `build_status.json` 의 `result` 가 `ok` 인 가장 최근 빌드만 골라, 목적지 안 스테이징 폴더에 복사한 뒤 rename 으로 교체한다. 빌드 중 부분 상태나 부분 복사가 `corpus-*` 이름으로 보이지 않는다.
+- 목적지의 `build_status.json` 해시가 원본과 같으면 건너뛰고, 복사 도중 원본이 바뀌면 게시를 포기한다. 다음 타이머 실행이 다시 시도한다.
+- 경로는 환경변수로 준다: `KLAW_CORPUS_SRC_ROOT`(corpus-build 출력), `KLAW_CORPUS_DEST_ROOT`(동기화 빌드 폴더), `KLAW_SYNC_LOCK`(선택, 동기화 잠금 파일). 서버 경로는 저장소에 적지 않는다.
+- 동기화 타이머보다 자주(예: 15분) 사용자 타이머로 돌린다. 할 일이 없으면 바로 끝난다. 복사는 빌드 한 번에 한 번만 일어나고, 디스크 부하를 줄이려면 유닛에 `Nice`·`IOSchedulingClass=idle` 을 건다.
+- 시험: `bash ops/server/tests/test_corpus_publish.sh`
+
 ## 코퍼스 빌드가 돌지 않을 때
 
 1. `corpus-build` 실행이 `queued`로 오래 남으면 runner 에 배정되지 않은 것입니다. runner 서비스가 떠 있고 라벨이 맞으면 위의 runner group 설정(공개 저장소 허용)을 봅니다.
