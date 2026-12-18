@@ -73,6 +73,10 @@ struct Q {
 impl Q {
     fn new(v: Value) -> Q {
         let r = rx();
+        if let Some(it) = v.get("item") {
+            let item_num = int_of(it, "item");
+            assert!(item_num >= 0, "item 이 음수다: {item_num}");
+        }
         Q {
             full: dumps(&v),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
@@ -127,7 +131,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         // 같은 구간이라도 법령·조건·한정어·양상·문맥 플래그가 다르면 별도 대표로 유지한다 (#552)
         // 대표 중복 제거 열쇠는 구조화 튜플이며 조·항을 포함한다 (#758).
         // 같은 구간의 다른 조가 먼저 나온 조의 대표에 흡수되지 않는다.
-        let mut seen: HashSet<Vec<String>> = HashSet::new();
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
         let mut reps: Vec<Q> = Vec::new();
         for v in vs {
             let q = Q::new(v);
@@ -159,8 +163,17 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 q.ext.to_string(),
                 q.readings_one.to_string(),
             ]);
-            if seen.insert(k) {
-                reps.push(q);
+            match seen.get(&k).copied() {
+                None => {
+                    seen.insert(k, reps.len());
+                    reps.push(q);
+                }
+                Some(idx) => {
+                    // 같은 대표 열쇠로 묶이는 중복 레코드 사이에서도 내용 기준 정규 대표를 유지한다 (#886).
+                    if q.full < reps[idx].full {
+                        reps[idx] = q;
+                    }
+                }
             }
         }
         for i in 0..reps.len() {
@@ -249,13 +262,17 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     let r = rx();
     let mut n_out = 0;
     for gi in 0..g.groups.len() {
-        if g.groups[gi].len() < 2 {
-            continue;
-        }
+        // 그룹이 1건이어도 모든 레코드의 필수 필드를 검증해 깨진 레코드가 침묵 통과하지 않게 한다 (#886).
         let ds = g.read(gi);
         for d in &ds {
             bool_field(d, "ext");
             s(d, "text");
+            s(d, "body");
+            s(d, "law_name");
+            let _ = ksem_label(d);
+        }
+        if ds.len() < 2 {
+            continue;
         }
         // bodies: 정규화 본문 → 정의 목록 (처음 나온 순서). 군집마다 구성원 본문을 모두 쥐고 비교한다 (#758).
         let mut keys: Vec<(String, Vec<Vec<char>>, Vec<usize>)> = Vec::new();
@@ -302,15 +319,38 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         }
         // 외부 정의가 섞인 변형이 있어도 비외부 정의가 있으면 충돌을 억제하지 않는다 (#758)
         if keys.len() > 1 && !ds.iter().all(|d| bool_field(d, "ext")) {
-            // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고른다(같으면 정규화 본문 순).
-            // 최대 변형이 절단으로 침묵 소실되지 않게 한다 (#886).
+            let def_rep_key = |d: &Value| {
+                (
+                    bool_field(d, "ext"),
+                    dumps(field(d, "law")),
+                    dumps(field(d, "law_name")),
+                    ksem_label(d),
+                    dumps(field(d, "text")),
+                )
+            };
+            let reps: Vec<&Value> = keys
+                .iter()
+                .map(|(_, _, v)| {
+                    v.iter()
+                        .map(|&di| &ds[di])
+                        .min_by_key(|d| def_rep_key(d))
+                        .unwrap()
+                })
+                .collect();
+            // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고르고(같으면 정규화 본문·대표 출처 순),
+            // 변형 안의 대표 출처도 비외부 우선 내용 기준으로 골라 입력 순서에 의존하지 않게 한다 (#886).
             let mut order: Vec<usize> = (0..keys.len()).collect();
             order.sort_by(|&ia, &ib| {
-                keys[ib].2.len().cmp(&keys[ia].2.len()).then_with(|| keys[ia].0.cmp(&keys[ib].0))
+                keys[ib]
+                    .2
+                    .len()
+                    .cmp(&keys[ia].2.len())
+                    .then_with(|| keys[ia].0.cmp(&keys[ib].0))
+                    .then_with(|| def_rep_key(reps[ia]).cmp(&def_rep_key(reps[ib])))
             });
             let variants = arr(order.iter().take(6).map(|&ki| {
                 let v = &keys[ki].2;
-                let d0 = &ds[v[0]];
+                let d0 = reps[ki];
                 Obj::new()
                     .raw("law", &dumps(field(d0, "law_name")))
                     .s("art", &ksem_label(d0))
@@ -381,20 +421,22 @@ fn negative_cycle_active(n: usize, edges: &[(usize, usize, i128)], active: &[boo
 }
 
 fn dl_event(d: &Value, k: &str) -> String {
-    // 사건 이름 말미의 공백은 같은 사건을 다른 노드로 갈라 놓으므로 다듬는다 (#886).
-    crate::py::py_strip(s(d, k)).to_string()
+    // 사건 이름 앞뒤의 공백은 같은 사건을 다른 노드로 갈라 놓으므로 다듬고, 빈 이름은 거부한다 (#886).
+    let ev = crate::py::py_strip(s(d, k));
+    assert!(!ev.is_empty(), "{k} 사건 이름이 비어 있다");
+    ev.to_string()
 }
 
-fn dl_source_key(d: &Value) -> (String, String, String, String, String, String, String) {
+fn dl_source_key(d: &Value) -> (String, String, String, i128, i128, String, bool) {
     // 같은 간선의 출처 대표와 sources 순서를 입력 순서와 무관하게 정한다 (#886).
     (
         dumps(field(d, "law")),
         dumps(field(d, "law_name")),
         ksem_label(d),
-        dumps(field(d, "para")),
-        dumps(field(d, "item")),
+        i(d, "para"),
+        d.get("item").map_or(0, |x| int_of(x, "item")),
         dumps(field(d, "text")),
-        bool_field(d, "ext").to_string(),
+        bool_field(d, "ext"),
     )
 }
 

@@ -479,7 +479,7 @@ impl Norm {
             para_num: para,
             item,
             sent,
-            idx: dumps(field(&v, "idx")),
+            idx: i(&v, "idx").to_string(),
             role: s(&v, "role").to_string(),
             subj: dumps(field(&v, "subj")),
             act: dumps(field(&v, "act")),

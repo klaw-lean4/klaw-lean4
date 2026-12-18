@@ -145,10 +145,16 @@ fn append(dst: &mut impl Write, src: &Path) {
 }
 
 fn main() {
-    // 비UTF-8 인자는 패닉이 아니라 명시적 사용법 오류(종료 코드 2)로 처리한다 (#886).
-    let args: Vec<String> = std::env::args_os()
-        .map(|a| a.into_string().unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")))
-        .collect();
+    // 비UTF-8 명령행 인자는 패닉이 아니라 명시적 사용법 오류(종료 코드 2)로 처리한다.
+    // 실행 파일 경로(argv[0])는 검사 대상이 아니므로 비UTF-8 이름이어도 거부하지 않는다 (#886).
+    let mut args_os = std::env::args_os();
+    let mut args: Vec<String> = Vec::new();
+    if let Some(prog) = args_os.next() {
+        args.push(prog.to_string_lossy().into_owned());
+    }
+    for a in args_os {
+        args.push(a.into_string().unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")));
+    }
     if args.len() == 2 && args[1] == "probe-ratio" {
         probe_ratio();
         return;
@@ -213,8 +219,8 @@ fn main() {
         panic!("샤드 경로가 디렉터리가 아니다: {}", sd.display());
     }
     // 겹침 검사는 출력 디렉터리를 만들기 전에 한다. 거부하면서 입력 안에 빈 디렉터리를 남기지 않는다.
-    // 아직 없는 경로는 존재하는 가장 긴 접두사를 정규화하고 나머지를 붙여 판정한다.
-    let od_resolved = resolve_lexical(&od);
+    // 아직 없는 중간 구성 요소가 입력 안에 놓였다가 `..` 로 빠져나가는 경로도 생성 전에 막는다 (#886).
+    let od_resolved = resolve_lexical(&od, Some(&sd_canon));
     if od_resolved == sd_canon || od_resolved.starts_with(&sd_canon) || sd_canon.starts_with(&od_resolved) {
         panic!("--shards 와 --out 이 겹친다");
     }
@@ -236,6 +242,7 @@ fn main() {
     let mut tasks: Vec<(T, PathBuf)> = Vec::new();
     let mut seen_files: HashSet<(u64, u64)> = HashSet::new();
     let mut missing_kinds: Vec<&str> = Vec::new();
+    let mut input_snap: Vec<InputSnap> = Vec::new();
     for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
         let files = shard_files(&sd, pre);
         if files.is_empty() {
@@ -243,15 +250,15 @@ fn main() {
         }
         for p in files {
             // 정규화 경로가 아니라 파일 정체성(dev, ino)으로 중복을 잡는다. 하드링크로 같은 inode 를
-            // 가리키는 두 이름도 중복이다 (#886).
+            // 가리키는 두 이름도 중복이다. 같은 메타데이터로 입력 세대 스냅샷을 즉시 기록한다 (#886).
             let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             if !seen_files.insert((md.dev(), md.ino())) {
                 panic!("같은 샤드 파일이 두 이름으로 들어왔다: {}", p.display());
             }
+            input_snap.push(snap_from_md(t, p.clone(), &md));
             tasks.push((t, p));
         }
     }
-    let input_snap = snapshot_tasks(&tasks);
     if tasks.is_empty() {
         eprintln!("경고: 샤드가 하나도 없다 (norm/qty/def/dl 모두 없음, 레코드 0건으로 처리): {}", sd.display());
     }
@@ -435,7 +442,7 @@ fn main() {
     if snapshot_inputs(&sd) != input_snap {
         panic!("샤드 입력 세대가 실행 중에 바뀌었다: {}", sd.display());
     }
-    commit_all(&od, &stage, &tmp, &names, &stale);
+    commit_all(&od, &stage, &tmp, &names, &stale, &mut tmp_guard);
     if dl_truncated > 0 {
         eprintln!("경고: 기한 순환 탐색 상한에 닿아 절단된 그룹 {dl_truncated}건 (check_stats.json 의 dl_cycle_truncated_groups)");
     }
@@ -465,10 +472,10 @@ struct InputSnap {
     ino: u64,
     len: u64,
     mtime: Option<std::time::SystemTime>,
+    ctime: (i64, i64),
 }
 
-fn snap_one(t: T, p: PathBuf) -> InputSnap {
-    let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+fn snap_from_md(t: T, p: PathBuf, md: &fs::Metadata) -> InputSnap {
     InputSnap {
         kind: t as u8,
         path: p,
@@ -476,11 +483,13 @@ fn snap_one(t: T, p: PathBuf) -> InputSnap {
         ino: md.ino(),
         len: md.len(),
         mtime: md.modified().ok(),
+        ctime: (md.ctime(), md.ctime_nsec()),
     }
 }
 
-fn snapshot_tasks(tasks: &[(T, PathBuf)]) -> Vec<InputSnap> {
-    tasks.iter().map(|(t, p)| snap_one(*t, p.clone())).collect()
+fn snap_one(t: T, p: PathBuf) -> InputSnap {
+    let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    snap_from_md(t, p, &md)
 }
 
 /// 교체 직전에 입력 디렉터리를 다시 훑어 시작 때와 같은 세대인지 비교한다.
@@ -531,7 +540,7 @@ impl SideReader {
 /// 심볼릭 링크는 대상이 아직 없어도(깨진 링크) 따라 풀고, `..` 는 그렇게 풀린 실제
 /// 경로에서 한 단계 올라간다. 깨진 링크를 어휘 경로로만 두면 입력 안을 가리키는
 /// 출력 경로가 사전 겹침 검사를 통과해 입력 안에 빈 디렉터리를 만든 뒤에야 거부된다 (#886).
-fn resolve_lexical(p: &Path) -> PathBuf {
+fn resolve_lexical(p: &Path, forbid_missing_under: Option<&Path>) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -541,14 +550,14 @@ fn resolve_lexical(p: &Path) -> PathBuf {
     };
     let mut out = PathBuf::new();
     let mut links = 0usize;
-    resolve_components(&mut out, &abs, &mut links);
+    resolve_components(&mut out, &abs, &mut links, forbid_missing_under);
     if out.as_os_str().is_empty() {
         out.push("/");
     }
     out
 }
 
-fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize) {
+fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize, forbid_missing_under: Option<&Path>) {
     use std::path::Component::*;
     for c in p.components() {
         match c {
@@ -559,9 +568,8 @@ fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize) {
             }
             Normal(name) => {
                 out.push(name);
-                let is_link = fs::symlink_metadata(&*out)
-                    .map(|md| md.file_type().is_symlink())
-                    .unwrap_or(false);
+                let meta = fs::symlink_metadata(&*out);
+                let is_link = meta.as_ref().map(|md| md.file_type().is_symlink()).unwrap_or(false);
                 if is_link {
                     *links += 1;
                     if *links > 40 {
@@ -569,9 +577,15 @@ fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize) {
                     }
                     let target = fs::read_link(&*out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
                     out.pop();
-                    resolve_components(out, &target, links);
-                } else if let Ok(canon) = fs::canonicalize(&*out) {
-                    *out = canon;
+                    resolve_components(out, &target, links, forbid_missing_under);
+                } else if meta.is_ok() {
+                    if let Ok(canon) = fs::canonicalize(&*out) {
+                        *out = canon;
+                    }
+                } else if let Some(sd) = forbid_missing_under {
+                    if *out == sd || out.starts_with(sd) {
+                        panic!("--shards 와 --out 이 겹친다");
+                    }
                 }
             }
             Prefix(_) => {}
@@ -600,7 +614,7 @@ fn lock_dir(dir: &Path) -> File {
 
 /// staging 산출물을 옛 산출물 백업 후 일괄 교체한다. 중간 실패 시 놓인 새 파일을 지우고 백업을 되돌린다.
 /// stale 은 새 산출물 없이 치울 옛 파일 이름이다(백업 경유라 실패 시 함께 복원된다).
-fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&str]) {
+fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&str], tmp_guard: &mut TempGuard) {
     // 호출자가 실행 시작부터 출력 디렉터리 잠금을 쥐고 있다 (#886).
     // 목적지가 디렉터리면 옮기기 전에 거부한다
     for name in names.iter().map(|n| n.as_str()).chain(stale.iter().copied()) {
@@ -615,27 +629,41 @@ fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&s
     fs::create_dir(&backup).unwrap_or_else(|e| panic!("{}: {e}", backup.display()));
     let mut backed: Vec<String> = Vec::new();
     let mut placed: Vec<String> = Vec::new();
-    let rollback = |backed: &[String], placed: &[String]| {
+    let rollback = |backed: &[String], placed: &[String], guard: &mut TempGuard| -> Option<String> {
+        let mut restore_err = None;
         for name in placed {
             let _ = fs::remove_file(od.join(name));
         }
         for name in backed {
-            let _ = fs::rename(backup.join(name), od.join(name));
+            if let Err(e) = fs::rename(backup.join(name), od.join(name)) {
+                if restore_err.is_none() {
+                    restore_err = Some(format!("{name} 복원 실패({e})"));
+                }
+            }
         }
+        if restore_err.is_some() {
+            // 되돌리기에 실패했으면 백업이 든 임시 디렉터리를 지우지 않고 보존한다 (#886).
+            guard.armed = false;
+        }
+        restore_err
     };
     for name in names.iter().map(|n| n.clone()).chain(stale.iter().map(|n| n.to_string())) {
         match fs::rename(od.join(&name), backup.join(&name)) {
             Ok(()) => backed.push(name),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                rollback(&backed, &placed);
+                if let Some(re) = rollback(&backed, &placed, tmp_guard) {
+                    panic!("옛 {name} 백업 실패: {e} ({re}; 백업 보존: {})", backup.display());
+                }
                 panic!("옛 {name} 백업 실패: {e}");
             }
         }
     }
     for name in names {
         if let Err(e) = fs::rename(stage.join(name), od.join(name)) {
-            rollback(&backed, &placed);
+            if let Some(re) = rollback(&backed, &placed, tmp_guard) {
+                panic!("{name} 교체 실패: {e} ({re}; 백업 보존: {})", backup.display());
+            }
             panic!("{name} 교체 실패: {e}");
         }
         placed.push(name.clone());
@@ -661,7 +689,11 @@ fn probe_finish<W: Write>(w: &mut BufWriter<W>) {
 
 /// 입력 오류로 끝내기 전에 버퍼에 든 앞부분 정상 출력을 비운다 (#886).
 fn probe_die<W: Write>(w: &mut BufWriter<W>, msg: &str) -> ! {
-    let _ = w.flush();
+    if let Err(e) = w.flush() {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            die(&format!("{msg} (표준 출력 쓰기 실패: {e})"));
+        }
+    }
     die(msg);
 }
 

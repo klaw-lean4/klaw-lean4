@@ -445,3 +445,251 @@ fn many_norm_shards_do_not_keep_all_side_files_open() {
     assert_eq!(stats["conflicts"], 48);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn out_traversing_missing_subdir_inside_shards_via_dotdot_rejected_without_polluting_shards() {
+    use std::os::unix::fs::symlink;
+    let root = tmpdir("dotdot_shards");
+    let shards = root.join("shards");
+    write_shards(&shards, &[], &[], &[], &[]);
+    // 직접 `<shards>/ghost/../../outside_out` 로 지정하면 최종 경로는 밖이지만 create_dir_all 이 shards/ghost 를 만들 수 있다
+    let tricky = shards.join("ghost").join("..").join("..").join("outside_out");
+    let r = run(&shards, &tricky, &[]);
+    assert!(!r.status.success(), "입력 안 미존재 하위 경로를 거치는 --out 은 거부돼야 한다");
+    assert!(!shards.join("ghost").exists(), "입력 디렉터리 안에 빈 폴더가 생기면 안 된다");
+
+    // 심볼릭 링크 경유 `<link_to_shards>/ghost2/../../outside_out2` 도 마찬가지다
+    let link = root.join("slink");
+    symlink(&shards, &link).unwrap();
+    let tricky_link = link.join("ghost2").join("..").join("..").join("outside_out2");
+    let r2 = run(&shards, &tricky_link, &[]);
+    assert!(!r2.status.success(), "링크 경유 입력 내부 미존재 경로 우회도 거부돼야 한다");
+    assert!(!shards.join("ghost2").exists(), "링크 경유에서도 입력 안에 폴더가 생기면 안 된다");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dl_duplicate_active_sets_do_not_trigger_false_truncation() {
+    // 분리된 음수 2-순환 8개: 고유 활성 집합은 3^8 = 6,561 (<= 8,192)개이지만
+    // 스택 pop 횟수는 1 + 2*(3^8 - 2^8) = 12,611 (> 8,192)회다.
+    // 중복 활성 집합을 라운드로 세지 않으므로 절단 없이 8건 모두 방출돼야 한다.
+    let root = tmpdir("dl_notrunc");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    let mut lines = Vec::new();
+    for c in 0..8i64 {
+        let u = format!("사건가{c}");
+        let v = format!("사건나{c}");
+        lines.push(dl_record(&u, &v, -10, "기한시험법", (c + 1) * 1000, "10일 전").to_string());
+        lines.push(dl_record(&v, &u, 5, "기한시험법", (c + 1) * 1000 + 1, "5일 내").to_string());
+    }
+    write_shards(&shards, &[], &[], &[], &lines);
+    let r = run(&shards, &out, &[]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let stats: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
+    assert_eq!(stats["farkas_conflicts"], 8);
+    assert_eq!(stats["dl_cycle_truncated_groups"], 0, "중복 활성 집합 때문에 거짓 절단되면 안 된다: {stats}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_single_group_validation_and_order_independent_representatives() {
+    let root = tmpdir("def_rep_single");
+    let shards = root.join("shards");
+    let out = root.join("out");
+
+    // 1건짜리 정의 그룹이어도 깨진 필드(law_name 누락, ext 타입 오류, 섹션 비정수 item)는 거부된다
+    for bad in [
+        serde_json::json!({
+            "fam": "시험법", "term": "단독용어", "scope": "법", "scope_key": "",
+            "law": "000001", "art": 2000, "para": 1, "item": 0,
+            "body": "본문", "text": "정의", "ext": false
+        }),
+        serde_json::json!({
+            "fam": "시험법", "term": "단독용어", "scope": "법", "scope_key": "",
+            "law": "000001", "law_name": "시험법", "art": 600_001_000i64, "para": 1, "item": "깨진호",
+            "body": "본문", "text": "정의", "ext": false
+        }),
+        serde_json::json!({
+            "fam": "시험법", "term": "단독용어", "scope": "법", "scope_key": "",
+            "law": "000001", "law_name": "시험법", "art": 2000, "para": 1, "item": false,
+            "body": "본문", "text": "정의", "ext": false
+        }),
+    ] {
+        write_shards(&shards, &[], &[], &[bad.to_string()], &[]);
+        assert!(!run(&shards, &out, &[]).status.success(), "깨진 1건 정의 레코드는 거부돼야 한다: {bad}");
+    }
+
+    // 같은 변형 안에 ext 와 비ext·여러 법령이 섞여도 입력 순서와 무관하게 비외부 정규 대표를 고르며,
+    // 전역 범위(법 대 영)는 같은 (fam, term, "") 그룹으로 묶인다.
+    let d_ext = serde_json::json!({
+        "fam": "시험법", "term": "공직자", "scope": "법", "scope_key": "",
+        "law": "000000", "law_name": "외부법", "art": 1000, "para": 1, "item": 0,
+        "body": "중앙 행정 기관 소속 공무원 전원을 말한다", "text": "외부 정의", "ext": true
+    });
+    let d_nonext = serde_json::json!({
+        "fam": "시험법", "term": "공직자", "scope": "영", "scope_key": "",
+        "law": "000002", "law_name": "시험법 시행령", "art": 2000, "para": 1, "item": 0,
+        "body": "중앙 행정 기관 소속 공무원 전원을 말한다", "text": "시행령 정의", "ext": false
+    });
+    let d_other = serde_json::json!({
+        "fam": "시험법", "term": "공직자", "scope": "법", "scope_key": "",
+        "law": "000001", "law_name": "시험법", "art": 2000, "para": 1, "item": 0,
+        "body": "선출직 정무직 위원만을 말한다", "text": "법률 정의", "ext": false
+    });
+    let out1 = root.join("out1");
+    let out2 = root.join("out2");
+    write_shards(&shards, &[], &[], &[d_ext.to_string(), d_nonext.to_string(), d_other.to_string()], &[]);
+    assert!(run(&shards, &out1, &[]).status.success());
+    write_shards(&shards, &[], &[], &[d_other.to_string(), d_nonext.to_string(), d_ext.to_string()], &[]);
+    assert!(run(&shards, &out2, &[]).status.success());
+    let s1 = fs::read_to_string(out1.join("definition_conflicts.jsonl")).unwrap();
+    let s2 = fs::read_to_string(out2.join("definition_conflicts.jsonl")).unwrap();
+    assert_eq!(s1, s2, "정의 변형 대표는 입력 순서와 무관해야 한다");
+    assert!(s1.contains("시행령 정의") && !s1.contains("외부 정의"), "비외부 정의가 대표여야 한다: {s1}");
+
+    // 수량 대표도 [2,2] 와 [1,1] 입력 순서가 바뀌어도 같은 출력을 낸다
+    let q_a = qty_rec("위원회의 위원", "000001", 1000, serde_json::json!([2, 2]), serde_json::json!([2, 2]), false, "1년");
+    let q_b = qty_rec("위원회의 위원", "000001", 1000, serde_json::json!([1, 1]), serde_json::json!([1, 1]), false, "1년");
+    let q_c = qty_rec("위원회의 위원", "000002", 2000, serde_json::json!([2, 1]), serde_json::json!([2, 1]), false, "2년");
+    let qout1 = root.join("qout1");
+    let qout2 = root.join("qout2");
+    write_shards(&shards, &[], &[q_a.clone(), q_b.clone(), q_c.clone()], &[], &[]);
+    assert!(run(&shards, &qout1, &[]).status.success());
+    write_shards(&shards, &[], &[q_b, q_a, q_c], &[], &[]);
+    assert!(run(&shards, &qout2, &[]).status.success());
+    assert_eq!(
+        fs::read_to_string(qout1.join("quantity_conflicts.jsonl")).unwrap(),
+        fs::read_to_string(qout2.join("quantity_conflicts.jsonl")).unwrap(),
+        "수량 대표도 중복 표현 순서와 무관해야 한다"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn more_edge_cases_nested_dup_escaped_key_scopes_idx_argv0_and_probe_ratio() {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let root = tmpdir("edges_more");
+    let shards = root.join("shards");
+    let out = root.join("out");
+
+    // 1. 유니코드 이스케이프 중복 키("lo" 대 "\u006co") 및 중첩 객체 안 중복 키 거부, 큰 정수(> u64::MAX) 허용
+    let esc_dup = r#"{"fam":"시험법","subj":"위원회의 위원","act":"|정하다","kind":"명","law":"000001","law_name":"시험법","art":1000,"para":1,"item":0,"lo":[1,1],"\u006co":[2,1],"hi":null,"lo_open":false,"hi_open":false,"mod":"OBL","conds":[],"qqual":null,"anaph":false,"defin":true,"ext":false,"readings":1,"text":"값"}"#;
+    write_shards(&shards, &[], &[esc_dup.to_string()], &[], &[]);
+    assert!(!run(&shards, &out, &[]).status.success(), "유니코드 이스케이프 중복 키는 거부돼야 한다");
+
+    let nested_dup = r#"{"fam":"시험법","subj":"위원회의 위원","act":"|정하다","kind":"명","law":"000001","law_name":"시험법","art":1000,"para":1,"item":0,"lo":[1,1],"hi":null,"lo_open":false,"hi_open":false,"mod":"OBL","conds":[],"qqual":null,"anaph":false,"defin":true,"ext":false,"readings":1,"text":"값","extra":{"a":1,"a":2}}"#;
+    write_shards(&shards, &[], &[nested_dup.to_string()], &[], &[]);
+    assert!(!run(&shards, &out, &[]).status.success(), "중첩 객체 중복 키도 거부돼야 한다");
+
+    let big_qty = qty_rec(
+        "위원회의 위원",
+        "000001",
+        1000,
+        serde_json::json!([100_000_000_000_000_000_000_000i128, 1]),
+        serde_json::Value::Null,
+        false,
+        "큰 수",
+    );
+    write_shards(&shards, &[], &[big_qty], &[], &[]);
+    assert!(run(&shards, &out, &[]).status.success(), "u64 를 넘는 큰 유리수 구간도 통과해야 한다");
+
+    // 2. scope 조·장·절 정합과 scope 누락 + 비어 있지 않은 scope_key 거부, Norm 비정수 idx, 빈 사건 이름 거부
+    for sc in ["조", "장", "절"] {
+        let ok_def = serde_json::json!({
+            "fam": "시험법", "term": "용어", "scope": sc, "scope_key": "000001:2000:0",
+            "law": "000001", "law_name": "시험법", "art": 2000, "para": 3, "item": 0,
+            "body": "뜻을 말한다", "text": "정의", "ext": false
+        });
+        write_shards(&shards, &[], &[], &[ok_def.to_string()], &[]);
+        assert!(run(&shards, &out, &[]).status.success(), "{sc} 지역 범위는 {sc} 키로 통과해야 한다");
+    }
+    let no_scope_with_key = serde_json::json!({
+        "fam": "시험법", "term": "용어", "scope_key": "000001:2000:0",
+        "law": "000001", "law_name": "시험법", "art": 2000, "para": 1, "item": 0,
+        "body": "뜻을 말한다", "text": "정의", "ext": false
+    });
+    write_shards(&shards, &[], &[], &[no_scope_with_key.to_string()], &[]);
+    assert!(!run(&shards, &out, &[]).status.success(), "scope 없이 scope_key 만 있으면 거부");
+
+    let mut bad_idx: serde_json::Value = serde_json::from_str(&norm_rec("000001", "시험법", "OBL", 1000, 1)).unwrap();
+    bad_idx["idx"] = serde_json::json!("1");
+    write_shards(&shards, &[bad_idx.to_string()], &[], &[], &[]);
+    assert!(!run(&shards, &out, &[]).status.success(), "문자열 idx 는 거부");
+
+    let blank_ev = dl_record("   ", "통보", -5, "기한시험법", 1000, "공백 사건");
+    write_shards(&shards, &[], &[], &[], &[blank_ev.to_string()]);
+    assert!(!run(&shards, &out, &[]).status.success(), "공백뿐인 사건 이름은 거부");
+
+    // 3. 비UTF-8 실행 파일 이름(argv[0])은 정상 인자와 함께 실행 가능해야 한다
+    write_shards(&shards, &[], &[], &[], &[]);
+    let non_utf8_bin = root.join(std::ffi::OsString::from_vec(vec![b'k', b'n', 0xfe]));
+    symlink(bin(), &non_utf8_bin).unwrap();
+    let r = Command::new(&non_utf8_bin)
+        .arg("check")
+        .arg("--shards")
+        .arg(&shards)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "비UTF-8 argv[0] 만으로 실패하면 안 된다: {}", String::from_utf8_lossy(&r.stderr));
+
+    // 4. probe-ratio 닫힌 파이프 종료 코드 0 및 flush 오류 비영 종료
+    if Path::new("/dev/full").exists() {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let mut child = Command::new(bin())
+            .arg("probe-ratio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(full))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"[\"a\", \"b\"]\n").unwrap();
+        assert!(!child.wait_with_output().unwrap().status.success());
+    }
+    let mut child = Command::new(bin())
+        .arg("probe-ratio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    {
+        let mut si = child.stdin.take().unwrap();
+        for _ in 0..5000 {
+            if si.write_all(b"[\"abc\", \"abd\"]\n").is_err() {
+                break;
+            }
+        }
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    // 5. 같은 출력 디렉터리 동시 실행 직렬화: 두 프로세스가 함께 돌아도 모두 정상 종료되고 산출물이 온전하다
+    let nlines = vec![
+        norm_rec("000001", "가법", "OBL", 1000, 1),
+        norm_rec("000002", "나법", "PROH", 2000, 2),
+    ];
+    write_shards(&shards, &nlines, &[], &[], &[]);
+    let c1 = Command::new(bin())
+        .args(["check", "--shards", shards.to_str().unwrap(), "--out", out.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let c2 = Command::new(bin())
+        .args(["check", "--shards", shards.to_str().unwrap(), "--out", out.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    assert!(c1.wait_with_output().unwrap().status.success());
+    assert!(c2.wait_with_output().unwrap().status.success());
+    let stats: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
+    assert_eq!(stats["conflicts"], 1);
+    let _ = fs::remove_dir_all(&root);
+}

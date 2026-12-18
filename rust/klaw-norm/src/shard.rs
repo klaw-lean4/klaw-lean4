@@ -6,13 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 pub struct Grouped {
     file: File,
     pub groups: Vec<Vec<(u64, u32)>>,
     len: u64,
     modified: Option<std::time::SystemTime>,
+    ctime: (i64, i64),
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +72,12 @@ impl<'de> Visitor<'de> for SkipDupVisitor {
         Ok(SkipDup)
     }
     fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E> {
         Ok(SkipDup)
     }
     fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
@@ -211,6 +218,8 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
                 Some(x) => panic!("키 \"scope\" 가 문자열이 아니다: {x}"),
             };
             // scope_key 누락과 null 은 같은 범위 없음으로 본다. 있으면 문자열이어야 한다.
+            // 전역 범위(법·영·규칙·조례)는 모두 빈 scope_key 를 써 같은 (fam, term) 그룹에서 위계 간
+            // 정의 충돌을 견주고, 지역 범위는 "{law}:{art}:{para|0}" 로 갈라 묶는다 (#886).
             let sk = match fields.get("scope_key") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
@@ -232,7 +241,7 @@ impl Grouped {
         if !md.is_file() {
             panic!("{path}: 일반 파일이 아니다");
         }
-        let (len0, modified) = (md.len(), md.modified().ok());
+        let (len0, modified, ctime) = (md.len(), md.modified().ok(), (md.ctime(), md.ctime_nsec()));
         let mut rd = BufReader::with_capacity(1 << 20, file.try_clone().unwrap());
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut groups: Vec<Vec<(u64, u32)>> = Vec::new();
@@ -254,13 +263,13 @@ impl Grouped {
             groups[g].push((off, line_len));
             off += n as u64;
         }
-        Grouped { file, groups, len: len0, modified }
+        Grouped { file, groups, len: len0, modified, ctime }
     }
 
     fn check_unchanged(&self) {
-        // 스캔 뒤 파일이 바뀌면 오프셋이 어긋난 줄을 읽게 되므로 드러낸다 (#758).
-        // 메타데이터를 읽지 못하면 검사를 건너뛰지 않고 명시 오류로 끝낸다.
-        // 한계: 길이가 같고 수정 시각 해상도 안에서 바뀐 내용은 이 검사로 잡지 못한다.
+        // 스캔 뒤 파일이 바뀌면 오프셋이 어긋난 줄을 읽게 되므로 드러낸다 (#758, #886).
+        // 메타데이터를 읽지 못하면 검사를 건너뛰지 않고 명시 오류로 끝내며, ctime 도 함께 비교해
+        // 같은 길이로 덮어쓰고 mtime 을 복원한 제자리 변경도 탐지한다.
         let md = self
             .file
             .metadata()
@@ -269,7 +278,8 @@ impl Grouped {
             (Some(_), Err(e)) => panic!("샤드 수정 시각을 읽지 못해 변경 검사를 할 수 없다: {e}"),
             (_, m) => m.ok(),
         };
-        if md.len() != self.len || (self.modified.is_some() && modified != self.modified) {
+        let ctime = (md.ctime(), md.ctime_nsec());
+        if md.len() != self.len || (self.modified.is_some() && modified != self.modified) || ctime != self.ctime {
             panic!("샤드 파일이 스캔 뒤 바뀌었다");
         }
     }
@@ -298,5 +308,35 @@ impl Grouped {
                 serde_json::from_slice::<Value>(&buf).unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_unchanged_detects_in_place_overwrite_even_when_len_and_mtime_restored() {
+        let p = std::env::temp_dir().join(format!(
+            "klaw_norm_shard_ctime_{}_{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let line1 = r#"{"fam":"가","subj":"갑","act":"허가","law":"000001","art":1000,"para":1}"#;
+        let line2 = r#"{"fam":"가","subj":"갑","act":"허가","law":"000002","art":1000,"para":1}"#;
+        assert_eq!(line1.len(), line2.len());
+        std::fs::write(&p, format!("{line1}\n")).unwrap();
+        let orig_mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        let g = Grouped::open(p.to_str().unwrap(), Kind::Norm);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.write_all(format!("{line2}\n").as_bytes()).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.read(0)));
+        let _ = std::fs::remove_file(&p);
+        assert!(r.is_err(), "같은 길이·복원된 mtime 의 제자리 덮어쓰기도 ctime 으로 탐지해야 한다");
     }
 }

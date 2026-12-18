@@ -49,6 +49,11 @@ pub fn get_truthy(v: &Value, k: &str) -> bool {
 /// ksem_label(r): r['art'], r.get('para'), r.get('item')
 pub fn ksem_label(v: &Value) -> String {
     let art = i(v, "art");
+    // 키가 존재하면 거짓값이나 섹션 분기라도 정수 타입과 음수 여부를 검증한다 (#886).
+    let para = v.get("para").map_or(0, |p| int_of(p, "para"));
+    assert!(para >= 0, "para 가 음수다: {para}");
+    let item = v.get("item").map_or(0, |it| int_of(it, "item"));
+    assert!(item >= 0, "item 이 음수다: {item}");
     if art >= 100_000_000 {
         let k = art / 100_000_000;
         let sec = match k {
@@ -70,9 +75,7 @@ pub fn ksem_label(v: &Value) -> String {
             } else {
                 sec.to_string()
             };
-            if truthy(v.get("para")) {
-                let para = int_of(&v["para"], "para");
-                assert!(para > 0, "para 가 양수가 아니다: {para}");
+            if para > 0 {
                 out.push_str(&format!(" 문단 {para}"));
             }
             return out;
@@ -83,14 +86,10 @@ pub fn ksem_label(v: &Value) -> String {
     if r != 0 {
         out.push_str(&format!("의{r}"));
     }
-    if truthy(v.get("para")) {
-        let para = int_of(&v["para"], "para");
-        assert!(para > 0, "para 가 양수가 아니다: {para}");
+    if para > 0 {
         out.push_str(&format!(" 제{para}항"));
     }
-    if truthy(v.get("item")) {
-        let item = int_of(&v["item"], "item");
-        assert!(item > 0, "item 이 양수가 아니다: {item}");
+    if item > 0 {
         let (q, r) = item.div_mod_floor(&1000);
         if r != 0 {
             out.push_str(&format!(" 제{q}호의{r}"));
