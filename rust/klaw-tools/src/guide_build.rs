@@ -7,7 +7,7 @@
 
 use crate::guide_check::{git, load_chapters, source_hash, Chapter, LANGS};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,10 @@ fn default_fonts() -> Result<Fonts, String> {
         bold: font_value(&env_or("GUIDE_BOLD_FONT", bold), "GUIDE_BOLD_FONT")?,
         mono: font_value(&env_or("GUIDE_MONO_FONT", mono), "GUIDE_MONO_FONT")?,
         hanmono: font_value(&env_or("GUIDE_HANMONO_FONT", hanmono), "GUIDE_HANMONO_FONT")?,
-        hanscale: scale_value(&env_or("GUIDE_HANMONO_SCALE", hanscale), "GUIDE_HANMONO_SCALE")?,
+        hanscale: scale_value(
+            &env_or("GUIDE_HANMONO_SCALE", hanscale),
+            "GUIDE_HANMONO_SCALE",
+        )?,
         sym: font_value(&env_or("GUIDE_SYM_FONT", sym), "GUIDE_SYM_FONT")?,
     })
 }
@@ -117,11 +120,15 @@ fn font_value(raw: &str, source: &str) -> Result<String, String> {
     if v.is_empty() {
         return Err(format!("{source} 값이 비어 있습니다"));
     }
-    if let Some(c) = v
-        .chars()
-        .find(|c| matches!(c, '{' | '}' | '\\' | '%' | '#' | '$' | '&' | '_' | '^' | '~') || c.is_control())
-    {
-        return Err(format!("{source} 값에 TeX 머리말에서 쓸 수 없는 글자 {c:?} 가 있습니다: {v:?}"));
+    if let Some(c) = v.chars().find(|c| {
+        matches!(
+            c,
+            '{' | '}' | '\\' | '%' | '#' | '$' | '&' | '_' | '^' | '~'
+        ) || c.is_control()
+    }) {
+        return Err(format!(
+            "{source} 값에 TeX 머리말에서 쓸 수 없는 글자 {c:?} 가 있습니다: {v:?}"
+        ));
     }
     Ok(v.to_string())
 }
@@ -176,17 +183,47 @@ pub(crate) fn verify_pdf_output(pdf: &Path) -> Result<(), String> {
     if meta.file_type().is_symlink() {
         return Err(format!("PDF 출력이 심볼릭 링크임: {}", pdf.display()));
     }
-    if !meta.file_type().is_file() || meta.len() < 5 {
-        return Err(format!("PDF 출력이 너무 작거나 비어 있음: {}", pdf.display()));
+    if !meta.file_type().is_file() || meta.len() < 20 {
+        return Err(format!(
+            "PDF 출력이 너무 작거나 비어 있음: {}",
+            pdf.display()
+        ));
     }
-    let mut header = [0u8; 5];
+    use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(pdf)
         .map_err(|e| format!("PDF 출력을 열지 못함 ({}): {e}", pdf.display()))?;
-    use std::io::Read;
+    let mut header = [0u8; 8];
     file.read_exact(&mut header)
         .map_err(|e| format!("PDF 출력 헤더를 읽지 못함 ({}): {e}", pdf.display()))?;
-    if &header != b"%PDF-" {
+    // `%PDF-x` 만 맞추지 않고 `%PDF-D.D` 버전까지 본다.
+    if &header[..5] != b"%PDF-"
+        || !header[5].is_ascii_digit()
+        || header[6] != b'.'
+        || !header[7].is_ascii_digit()
+    {
         return Err(format!("PDF 출력 헤더가 올바르지 않음: {}", pdf.display()));
+    }
+    // 최소 구조: 끝부분에 startxref 와 %%EOF 트레일러가 있어야 한다.
+    let tail_len = meta.len().min(2048) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(|e| format!("PDF 출력 끝부분을 찾지 못함 ({}): {e}", pdf.display()))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("PDF 출력 끝부분을 읽지 못함 ({}): {e}", pdf.display()))?;
+    let text = String::from_utf8_lossy(&tail);
+    let trimmed = text.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    if !trimmed.ends_with("%%EOF") {
+        return Err(format!(
+            "PDF 출력 끝에 %%EOF 트레일러가 없음(잘린 파일): {}",
+            pdf.display()
+        ));
+    }
+    let before_eof = &trimmed[..trimmed.len() - 5];
+    if !before_eof.contains("startxref") {
+        return Err(format!(
+            "PDF 출력에 startxref 가 없음(잘린 파일): {}",
+            pdf.display()
+        ));
     }
     Ok(())
 }
@@ -255,9 +292,9 @@ fn which_exists(name: &str) -> bool {
     find_in_path(name, std::env::var_os("PATH").as_deref()).is_some()
 }
 
-/// 만든 날은 `date` 외부 명령 대신 로컬 시간에서 구한다 (#722).
+/// 만든 날은 실행 환경 시간대와 무관하게 UTC 날짜로 정한다 (#878).
 fn today_iso() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -498,12 +535,45 @@ fn parse_inline_link(s: &str, bracket_open: usize) -> Option<(usize, &str, Strin
 }
 
 fn encode_spaces(s: &str) -> String {
-    s.replace(' ', "%20")
+    // 맨 목적지로 다시 쓸 때 목적지를 조기 종료하거나 깨뜨리는 글자를 퍼센트 인코딩한다 (#878).
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '"' => out.push_str("%22"),
+            '\'' => out.push_str("%27"),
+            '\\' => out.push_str("%5C"),
+            c if c.is_control() => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).as_bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 절대 파일 시스템 경로인지 본다(`/…`, `C:\…`, `C:/…`).
+fn is_absolute_local_path(t: &str) -> bool {
+    if t.starts_with('/') || t.starts_with('\\') {
+        return true;
+    }
+    let b = t.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 /// 저장소 기준 상대 경로를 정규화한다. 루트 밖으로 나가는 `..` 는 `None` (#722).
 /// `/` 로 시작하는 경로는 저장소 루트 기준으로 본다.
 fn normalize_rel(base: &str, target: &str) -> Option<String> {
+    if target.is_empty() {
+        return None;
+    }
     let trailing = target.ends_with('/');
     let mut parts: Vec<String> = if target.starts_with('/') {
         Vec::new()
@@ -550,111 +620,672 @@ fn chapter_target(norm: &str, lang: &str, ids: &HashSet<String>) -> Option<Strin
     }
 }
 
-/// 링크 대상을 바꾼다. `None` 이면 원문 그대로 둔다.
+/// 링크 대상을 바꾼다. `Ok(None)` 이면 원문 그대로 둔다. `Err` 는 빌드를 멈춰야 하는 입력
+/// (저장소 밖을 가리키거나 절대 경로인 이미지처럼 로컬 파일이 PDF 에 박힐 수 있는 대상)다.
 fn rewrite_target(
     is_image: bool,
     target: &str,
     base: &str,
     ids: &HashSet<String>,
     lang: &str,
-) -> Option<String> {
+    cur_chapter: Option<&str>,
+) -> Result<Option<String>, String> {
     let t = target.trim();
-    if t.is_empty() || t.starts_with('#') || t.starts_with("//") || has_uri_scheme(t) {
-        return None;
+    if t.is_empty() || t.starts_with("//") {
+        return Ok(None);
     }
-    // 이미지는 pandoc 의 `--resource-path` 가 찾으므로 원문 경로를 그대로 둔다 (#722).
-    if is_image {
-        return None;
+    if let Some(frag) = t.strip_prefix('#') {
+        // 같은 문서의 절 조각도 장별로 고유한 앵커로 맞춘다 (#878).
+        if let Some(cid) = cur_chapter {
+            if !frag.is_empty() {
+                return Ok(Some(encode_spaces(&format!("#chap-{cid}-{frag}"))));
+            }
+        }
+        return Ok(None);
+    }
+    if is_image && is_absolute_local_path(t) {
+        return Err(format!("절대 경로 이미지는 허용되지 않습니다: {target}"));
+    }
+    if has_uri_scheme(t) {
+        let scheme = t
+            .split_once(':')
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if is_image && scheme == "file" {
+            return Err(format!(
+                "이미지에 file: 절대 경로를 쓸 수 없습니다: {target}"
+            ));
+        }
+        return Ok(None);
     }
     let split_pos = t.find(['?', '#']).unwrap_or(t.len());
     let (path_part, suffix) = t.split_at(split_pos);
-    let norm = normalize_rel(base, path_part)?;
+    if path_part.is_empty() {
+        // 쿼리 전용 링크(`?page=2`)는 현재 문서 기준 그대로 둔다.
+        return Ok(None);
+    }
+    if is_image {
+        // 이미지는 pandoc 의 --resource-path 가 찾는다. 다만 절대 경로·저장소 밖 경로는
+        // 로컬 파일을 PDF 에 박을 수 있으므로 거부한다.
+        if is_absolute_local_path(path_part) {
+            return Err(format!("절대 경로 이미지는 허용되지 않습니다: {target}"));
+        }
+        if normalize_rel(base, path_part).is_none() {
+            return Err(format!(
+                "저장소 밖을 가리키는 이미지 경로는 허용되지 않습니다: {target}"
+            ));
+        }
+        return Ok(None);
+    }
+    let Some(norm) = normalize_rel(base, path_part) else {
+        return Ok(None);
+    };
     if let Some(id) = chapter_target(&norm, lang, ids) {
         if suffix.is_empty() {
-            return Some(format!("#chap-{id}"));
+            return Ok(Some(format!("#chap-{id}")));
         }
-        // 절 조각은 책 안에서 그대로 쓸 수 있는 주소이므로 장 앵커 대신 조각을 남긴다.
+        // 장 조각 링크는 장 id 를 붙여 다른 장의 같은 제목 앵커와 섞이지 않게 한다 (#878).
         if let Some(frag) = suffix.strip_prefix('#') {
-            return Some(if frag.is_empty() {
+            return Ok(Some(if frag.is_empty() {
                 format!("#chap-{id}")
             } else {
-                format!("#{frag}")
-            });
+                encode_spaces(&format!("#chap-{id}-{frag}"))
+            }));
         }
     }
-    Some(format!(
+    Ok(Some(format!(
         "{REPO_URL}{}{}",
         encode_spaces(&norm),
         encode_spaces(suffix)
-    ))
+    )))
 }
 
-/// 한 줄 안의 인라인 링크·이미지를 재작성한다. 인라인 코드 조각은 건드리지 않는다 (#722).
-fn rewrite_links_line(line: &str, base: &str, ids: &HashSet<String>, lang: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+/// `bytes[i]` 가 ASCII 문장 부호 이스케이프일 때 이스케이프를 풀어 문자열을 만든다.
+fn decode_backslash_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            let tick_len = i - start;
-            if let Some(close) = find_closing_backticks(line, i, tick_len) {
-                out.push_str(&line[start..close]);
-                i = close;
-            } else {
-                out.push_str(&line[start..i]);
-            }
-            continue;
+        if is_escaped_punct(bytes, i) {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        let is_image = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
-        if is_image || bytes[i] == b'[' {
-            let bracket_pos = if is_image { i + 1 } else { i };
-            if let Some((end, label, target, title)) = parse_inline_link(line, bracket_pos) {
-                let rewritten_label = rewrite_links_line(label, base, ids, lang);
-                let prefix = if is_image { "!" } else { "" };
-                if let Some(new_url) = rewrite_target(is_image, &target, base, ids, lang) {
-                    out.push_str(&format!("{prefix}[{rewritten_label}]({new_url}{title})"));
-                } else {
-                    let orig_tail = &line[bracket_pos + 1 + label.len()..end];
-                    out.push_str(&format!("{prefix}[{rewritten_label}{orig_tail}"));
-                }
-                i = end;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
 
-/// 펜스 안 줄은 건드리지 않고 줄마다 인라인 링크를 재작성한다 (#722).
-fn rewrite_links(text: &str, base: &str, ids: &HashSet<String>, lang: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
+struct RefDef {
+    end: usize,
+    dest_start: usize,
+    dest_end: usize,
+    target: String,
+}
+
+/// 링크 참조 정의(`[label]: destination "title"`)를 줄 머리에서 읽는다.
+/// `end` 는 정의가 끝난 줄 끝 위치(개행 직전)다.
+fn parse_ref_def(s: &str, line_start: usize) -> Option<RefDef> {
+    let bytes = s.as_bytes();
+    let mut i = line_start;
+    let mut spaces = 0;
+    while i < bytes.len() && bytes[i] == b' ' && spaces < 4 {
+        i += 1;
+        spaces += 1;
+    }
+    if spaces > 3 || bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    i += 1;
+    let label_start = i;
+    let mut closed = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if is_escaped_punct(bytes, i) => i += 2,
+            b'[' | b'\n' | b'\r' => return None,
+            b']' => {
+                closed = true;
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    if !closed || i == label_start {
+        return None;
+    }
+    i += 1;
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    let mut newlines = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        if bytes[i] == b'\n' {
+            newlines += 1;
+            if newlines > 1 {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let dest_start = i;
+    let target: String;
+    let dest_end: usize;
+    if bytes[i] == b'<' {
+        i += 1;
+        let mut t = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if is_escaped_punct(bytes, i) => {
+                    t.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                b'>' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                b'\n' | b'\r' | b'<' => return None,
+                _ => {
+                    let ch = s[i..].chars().next()?;
+                    t.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if !closed {
+            return None;
+        }
+        target = t;
+        dest_end = i;
+    } else {
+        let mut paren = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if is_escaped_punct(bytes, i) => i += 2,
+                b'(' => {
+                    paren += 1;
+                    i += 1;
+                }
+                b')' => {
+                    if paren == 0 {
+                        break;
+                    }
+                    paren -= 1;
+                    i += 1;
+                }
+                b if b.is_ascii_whitespace() => break,
+                _ => i += 1,
+            }
+        }
+        if i == dest_start {
+            return None;
+        }
+        dest_end = i;
+        target = decode_backslash_escapes(&s[dest_start..dest_end]);
+    }
+    // 선택적 제목과 줄 끝 공백만 남아야 한다.
+    let after_dest = i;
+    let mut j = i;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+        if !matches!(bytes[j], b'"' | b'\'' | b'(') {
+            return None;
+        }
+        if j == after_dest {
+            // 제목 앞에는 공백이 있어야 한다.
+            return None;
+        }
+        let close = if bytes[j] == b'(' { b')' } else { bytes[j] };
+        j += 1;
+        let mut closed = false;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && is_escaped_punct(bytes, j) {
+                j += 2;
+            } else if bytes[j] == close {
+                j += 1;
+                closed = true;
+                break;
+            } else if bytes[j] == b'\n' {
+                return None;
+            } else {
+                j += 1;
+            }
+        }
+        if !closed {
+            return None;
+        }
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] != b'\n' {
+            return None;
+        }
+    }
+    Some(RefDef {
+        end: j,
+        dest_start,
+        dest_end,
+        target,
+    })
+}
+
+/// HTML 시작 태그의 끝(`>` 다음 위치)을 따옴표 안 `>` 를 건너뛰며 찾는다.
+fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let next = *bytes.get(start + 1)?;
+    if !(next.is_ascii_alphabetic() || next == b'/' || next == b'!' || next == b'?') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else {
+            match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b'>' => return Some(i + 1),
+                b'<' | b'\n' => return None,
+                _ => i += 1,
+            }
+        }
+    }
+    None
+}
+
+/// 원시 HTML 태그 안의 `href`(`a`)·`src`(`img`) 속성을 재작성한다.
+fn rewrite_html_tag(
+    tag: &str,
+    base: &str,
+    ids: &HashSet<String>,
+    lang: &str,
+    cur_chapter: Option<&str>,
+) -> Result<String, String> {
+    let bytes = tag.as_bytes();
+    if bytes.first() != Some(&b'<') || bytes.get(1) == Some(&b'/') || bytes.get(1) == Some(&b'!') {
+        return Ok(tag.to_string());
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    let tag_name = tag[1..i].to_ascii_lowercase();
+    let (attr_name, is_image) = match tag_name.as_str() {
+        "a" => ("href", false),
+        "img" => ("src", true),
+        _ => return Ok(tag.to_string()),
+    };
+    let mut out = String::with_capacity(tag.len());
+    out.push_str(&tag[..i]);
+    while i < bytes.len() {
+        let ch = tag[i..].chars().next().unwrap();
+        if ch.is_whitespace() || ch == '/' || ch == '>' {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // 속성 이름
+        let name_start = i;
+        while i < bytes.len()
+            && !matches!(bytes[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        out.push_str(name);
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'=') {
+            continue;
+        }
+        out.push_str(&tag[i..j]);
+        out.push('=');
+        j += 1;
+        let ws_start = j;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        out.push_str(&tag[ws_start..j]);
+        i = j;
+        if i >= bytes.len() {
+            break;
+        }
+        let (quote, val_start, val_end, next_i) = match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let start = i + 1;
+                let mut e = start;
+                while e < bytes.len() && bytes[e] != q {
+                    e += 1;
+                }
+                if e >= bytes.len() {
+                    out.push_str(&tag[i..]);
+                    return Ok(out);
+                }
+                (Some(q), start, e, e + 1)
+            }
+            _ => {
+                let start = i;
+                let mut e = start;
+                while e < bytes.len() && !matches!(bytes[e], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
+                    e += 1;
+                }
+                (None, start, e, e)
+            }
+        };
+        if let Some(q) = quote {
+            out.push(q as char);
+        }
+        let value = &tag[val_start..val_end];
+        if name.eq_ignore_ascii_case(attr_name) {
+            match rewrite_target(is_image, value, base, ids, lang, cur_chapter)? {
+                Some(new_url) => out.push_str(&new_url),
+                None => out.push_str(value),
+            }
+        } else {
+            out.push_str(value);
+        }
+        if let Some(q) = quote {
+            out.push(q as char);
+        }
+        i = next_i;
+    }
+    Ok(out)
+}
+
+/// 문단·블록 하나 안의 링크를 재작성한다. 인라인 코드·HTML 주석·원시 HTML·이스케이프를 지킨다.
+fn rewrite_links_block(
+    s: &str,
+    base: &str,
+    ids: &HashSet<String>,
+    lang: &str,
+    cur_chapter: Option<&str>,
+) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut line_start = true;
+    while i < bytes.len() {
+        if line_start {
+            if let Some(def) = parse_ref_def(s, i) {
+                match rewrite_target(false, &def.target, base, ids, lang, cur_chapter)? {
+                    Some(new_url) => {
+                        out.push_str(&s[i..def.dest_start]);
+                        out.push_str(&new_url);
+                        out.push_str(&s[def.dest_end..def.end]);
+                    }
+                    None => out.push_str(&s[i..def.end]),
+                }
+                i = def.end;
+                line_start = false;
+                continue;
+            }
+        }
+        let b = bytes[i];
+        if b == b'\n' {
+            out.push('\n');
+            i += 1;
+            line_start = true;
+            continue;
+        }
+        if b == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            if let Some(close) = find_closing_backticks(s, i, ticks) {
+                out.push_str(&s[start..close]);
+                i = close;
+            } else {
+                out.push_str(&s[start..i]);
+            }
+            line_start = false;
+            continue;
+        }
+        if s[i..].starts_with("<!--") {
+            if let Some(p) = s[i + 4..].find("-->") {
+                let end = i + 4 + p + 3;
+                out.push_str(&s[i..end]);
+                i = end;
+                line_start = false;
+                continue;
+            } else {
+                out.push_str(&s[i..]);
+                break;
+            }
+        }
+        if b == b'<' {
+            if let Some(end) = find_html_tag_end(s, i) {
+                let rewritten = rewrite_html_tag(&s[i..end], base, ids, lang, cur_chapter)?;
+                out.push_str(&rewritten);
+                i = end;
+                line_start = false;
+                continue;
+            }
+        }
+        if b == b'\\' {
+            if let Some(&nb) = bytes.get(i + 1) {
+                if nb.is_ascii_punctuation() {
+                    out.push('\\');
+                    out.push(nb as char);
+                    i += 2;
+                    line_start = false;
+                    continue;
+                }
+            }
+            out.push('\\');
+            i += 1;
+            line_start = false;
+            continue;
+        }
+        let is_image = b == b'!' && bytes.get(i + 1) == Some(&b'[');
+        if is_image || b == b'[' {
+            let bracket_pos = if is_image { i + 1 } else { i };
+            if let Some((end, label, target, title)) = parse_inline_link(s, bracket_pos) {
+                let rewritten_label = rewrite_links_block(label, base, ids, lang, cur_chapter)?;
+                let prefix = if is_image { "!" } else { "" };
+                match rewrite_target(is_image, &target, base, ids, lang, cur_chapter)? {
+                    Some(new_url) => {
+                        out.push_str(&format!("{prefix}[{rewritten_label}]({new_url}{title})"));
+                    }
+                    None => {
+                        if rewritten_label == label {
+                            out.push_str(&s[i..end]);
+                        } else {
+                            let orig_tail = &s[bracket_pos + 1 + label.len()..end];
+                            out.push_str(&format!("{prefix}[{rewritten_label}{orig_tail}"));
+                        }
+                    }
+                }
+                i = end;
+                line_start = false;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        line_start = false;
+    }
+    Ok(out)
+}
+
+/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용.
+fn strip_blockquote_prefix(mut line: &str) -> &str {
+    loop {
+        let lead = line.bytes().take_while(|&b| b == b' ').count();
+        if lead > 3 {
+            break;
+        }
+        let rest = &line[lead..];
+        if let Some(after) = rest.strip_prefix('>') {
+            line = after.strip_prefix(' ').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+/// 한 줄을 읽고 HTML 주석 상태를 이어간다. 인라인 코드 안의 `<!--`/`-->` 는 세지 않는다.
+fn comment_state_after(line: &str, mut in_comment: bool) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !in_comment && bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            if let Some(close) = find_closing_backticks(line, i, ticks) {
+                i = close;
+            }
+            continue;
+        }
+        if in_comment {
+            if let Some(p) = line[i..].find("-->") {
+                in_comment = false;
+                i += p + 3;
+                continue;
+            } else {
+                return true;
+            }
+        } else if line[i..].starts_with("<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    in_comment
+}
+
+/// 펜스·들여쓰기 코드 블록·인용 블록을 지키며 링크를 재작성한다.
+/// 펜스 밖의 연속된 줄은 문단으로 묶어 다줄 링크·인라인 코드를 한 번에 본다.
+fn rewrite_links(
+    text: &str,
+    base: &str,
+    ids: &HashSet<String>,
+    lang: &str,
+) -> Result<String, String> {
+    rewrite_links_scoped(text, base, ids, lang, None)
+}
+
+fn rewrite_links_scoped(
+    text: &str,
+    base: &str,
+    ids: &HashSet<String>,
+    lang: &str,
+    cur_chapter: Option<&str>,
+) -> Result<String, String> {
+    fn flush(
+        chunk: &mut Vec<String>,
+        out_lines: &mut Vec<String>,
+        base: &str,
+        ids: &HashSet<String>,
+        lang: &str,
+        cur_chapter: Option<&str>,
+    ) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let joined = chunk.join("\n");
+        chunk.clear();
+        let rewritten = rewrite_links_block(&joined, base, ids, lang, cur_chapter)?;
+        out_lines.extend(rewritten.split('\n').map(String::from));
+        Ok(())
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut chunk: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    let mut in_indented = false;
+    let mut prev_blank = true;
+
     for line in text.split('\n') {
-        if let Some((fch, fcnt)) = fence {
-            if is_fence_close(line, fch, fcnt) {
+        let starts_in_comment = in_comment;
+        let bq = strip_blockquote_prefix(line);
+        if let Some((ch, cnt)) = fence {
+            if is_fence_close(bq, ch, cnt) {
                 fence = None;
             }
-            out.push(line.to_string());
+            flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+            out_lines.push(line.to_string());
+            prev_blank = false;
             continue;
         }
-        if let Some(d) = fence_open_delim(line) {
-            fence = Some(d);
-            out.push(line.to_string());
+        if in_indented {
+            if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
+                flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+                out_lines.push(line.to_string());
+                prev_blank = line.trim().is_empty();
+                continue;
+            }
+            in_indented = false;
+        }
+        if !starts_in_comment {
+            if let Some((ch, cnt)) = fence_open_delim(bq) {
+                flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+                out_lines.push(line.to_string());
+                fence = Some((ch, cnt));
+                prev_blank = false;
+                continue;
+            }
+        }
+        if line.trim().is_empty() {
+            if in_comment {
+                chunk.push(String::new());
+                prev_blank = true;
+                continue;
+            }
+            flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+            out_lines.push(String::new());
+            prev_blank = true;
             continue;
         }
-        out.push(rewrite_links_line(line, base, ids, lang));
+        if !starts_in_comment && (line.starts_with("    ") || line.starts_with('\t')) && prev_blank
+        {
+            flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+            in_indented = true;
+            out_lines.push(line.to_string());
+            prev_blank = false;
+            continue;
+        }
+        chunk.push(line.to_string());
+        in_comment = comment_state_after(line, in_comment);
+        prev_blank = false;
     }
-    out.join("\n")
+    flush(&mut chunk, &mut out_lines, base, ids, lang, cur_chapter)?;
+    Ok(out_lines.join("\n"))
 }
 
 /// 제목 줄 끝의 pandoc 속성 블록 `{...}` 를 (앞부분, 안쪽) 으로 가른다.
+/// `{a, b}` 처럼 속성 토큰 모양이 아닌 중괄호는 제목 글자로 남긴다.
 fn split_attr_block(text: &str) -> Option<(&str, &str)> {
     let t = text.trim_end();
     if !t.ends_with('}') {
@@ -677,7 +1308,12 @@ fn split_attr_block(text: &str) -> Option<(&str, &str)> {
             b'}' => return None,
             b'{' => {
                 if i == 0 || bytes[i - 1].is_ascii_whitespace() {
-                    return Some((&t[..i], &t[i + 1..t.len() - 1]));
+                    let inner = &t[i + 1..t.len() - 1];
+                    let toks = tokenize_attrs(inner);
+                    if toks.is_empty() || !toks.iter().all(|tok| is_valid_attr_token(tok)) {
+                        return None;
+                    }
+                    return Some((&t[..i], inner));
                 }
                 return None;
             }
@@ -685,6 +1321,23 @@ fn split_attr_block(text: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+fn is_valid_attr_token(tok: &str) -> bool {
+    if let Some(rest) = tok.strip_prefix('#') {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = tok.strip_prefix('.') {
+        return !rest.is_empty();
+    }
+    match tok.split_once('=') {
+        Some((k, _)) => {
+            !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        None => false,
+    }
 }
 
 fn tokenize_attrs(attrs: &str) -> Vec<String> {
@@ -727,7 +1380,7 @@ fn apply_anchor(line: &str, anchor: &str, unnumbered: bool) -> String {
     };
     let mut tokens: Vec<String> = vec![format!("#{anchor}")];
     for tok in tokenize_attrs(attrs) {
-        if tok.starts_with('#') {
+        if tok.starts_with('#') || tok.split_once('=').is_some_and(|(k, _)| k == "id") {
             continue;
         }
         if tok == ".unnumbered" {
@@ -756,9 +1409,92 @@ fn code_span(s: &str) -> String {
     }
 }
 
-fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> String {
+/// 제목 글자에서 pandoc 기본 식별자와 같은 꼴의 조각 이름을 만든다 (#878).
+fn slugify_heading(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            out.push('-');
+        } else if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    let out = out.trim_start_matches(|c: char| !c.is_alphabetic());
+    let out = out.trim_end_matches('-');
+    if out.is_empty() {
+        "section".to_string()
+    } else {
+        out.to_string()
+    }
+}
+
+/// 2단계 이하 제목에 장별 고유 앵커 `#chap-{장id}-{조각}` 을 붙인다.
+/// 기존 `#id`·`id=` 는 조각 이름으로만 쓰고 속성에서 뺀다.
+fn scope_heading_line(line: &str, chapter_id: &str, seen: &mut HashMap<String, usize>) -> String {
+    let Some((level, after)) = atx_heading(line) else {
+        return line.to_string();
+    };
+    if level <= 1 {
+        return line.to_string();
+    }
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    let indent = &line[..indent_len];
+    let (head, attrs) = match split_attr_block(after) {
+        Some((h, a)) => (h, a),
+        None => (after, ""),
+    };
+    let tokens = tokenize_attrs(attrs);
+    let existing_id = tokens.iter().find_map(|tok| {
+        if let Some(id) = tok.strip_prefix('#') {
+            return Some(id.trim_matches(|c| c == '"' || c == '\'').to_string());
+        }
+        tok.split_once('=').and_then(|(k, v)| {
+            if k == "id" {
+                Some(v.trim_matches('"').trim_matches('\'').to_string())
+            } else {
+                None
+            }
+        })
+    });
+    let base = existing_id.unwrap_or_else(|| slugify_heading(head));
+    let base = if base.is_empty() {
+        "section".to_string()
+    } else {
+        base
+    };
+    let count = seen.entry(base.clone()).or_insert(0);
+    let frag = if *count == 0 {
+        base.clone()
+    } else {
+        format!("{base}-{}", *count)
+    };
+    *count += 1;
+    let mut out_tokens = vec![format!("#chap-{chapter_id}-{frag}")];
+    for tok in tokens {
+        if tok.starts_with('#') || tok.split_once('=').is_some_and(|(k, _)| k == "id") {
+            continue;
+        }
+        out_tokens.push(tok);
+    }
+    format!(
+        "{indent}{}{} {{{}}}",
+        "#".repeat(level),
+        head.trim_end(),
+        out_tokens.join(" ")
+    )
+}
+
+fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, String> {
     let t = lang_text(lang);
-    let body = rewrite_links(&c.body, &format!("docs/guide/{lang}"), ids, lang);
+    let body = rewrite_links_scoped(
+        &c.body,
+        &format!("docs/guide/{lang}"),
+        ids,
+        lang,
+        Some(&c.id),
+    )?;
     let mut lines: Vec<String> = body.lines().map(String::from).collect();
     let mut fence: Option<(char, usize)> = None;
     let mut target: Option<usize> = None;
@@ -778,6 +1514,24 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> String {
             break;
         }
     }
+    // 2단계 이하 제목에도 장별 고유 앵커를 붙여 다른 장의 같은 제목과 섞이지 않게 한다.
+    let mut seen_slugs: HashMap<String, usize> = HashMap::new();
+    let mut fstate: Option<(char, usize)> = None;
+    for idx in 0..lines.len() {
+        if let Some((fch, fcnt)) = fstate {
+            if is_fence_close(&lines[idx], fch, fcnt) {
+                fstate = None;
+            }
+            continue;
+        }
+        if let Some(d) = fence_open_delim(&lines[idx]) {
+            fstate = Some(d);
+            continue;
+        }
+        if Some(idx) != target {
+            lines[idx] = scope_heading_line(&lines[idx], &c.id, &mut seen_slugs);
+        }
+    }
     if let Some(i) = target {
         let unnum = c.order == 0 || c.order >= 90;
         lines[i] = apply_anchor(&lines[i], &format!("chap-{}", c.id), unnum);
@@ -795,16 +1549,22 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> String {
         lines.insert(i + 2, stamp);
         lines.insert(i + 3, String::new());
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// CHANGELOG 를 부록으로 옮긴다. 펜스 안 줄은 그대로 두고, 제목 단계는 하나 내리되 6단계를 넘기지 않는다 (#722).
+/// 문서 제목 H1 은 하나만 빼고, 릴리스 절마다 쓰는 H1 은 H2 로 살린다 (#878).
 fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String, String> {
     let p = root.join("docs/guide/CHANGELOG.md");
-    let text = fs::read_to_string(&p)
-        .map_err(|e| format!("docs/guide/CHANGELOG.md 를 읽지 못했습니다 ({}): {e}", p.display()))?;
+    let text = fs::read_to_string(&p).map_err(|e| {
+        format!(
+            "docs/guide/CHANGELOG.md 를 읽지 못했습니다 ({}): {e}",
+            p.display()
+        )
+    })?;
     let mut out: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let mut dropped_title = false;
     for line in text.split('\n') {
         if let Some((fch, fcnt)) = fence {
             if is_fence_close(line, fch, fcnt) {
@@ -819,16 +1579,19 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
             continue;
         }
         match atx_heading(line) {
-            Some((1, _)) => continue,
+            Some((1, _)) if !dropped_title => {
+                dropped_title = true;
+                continue;
+            }
             Some((level, after)) => {
                 let new_level = (level + 1).min(6);
                 out.push(format!(
                     "{}{}",
                     "#".repeat(new_level),
-                    rewrite_links(after, "docs/guide", ids, lang)
+                    rewrite_links(after, "docs/guide", ids, lang)?
                 ));
             }
-            None => out.push(rewrite_links(line, "docs/guide", ids, lang)),
+            None => out.push(rewrite_links(line, "docs/guide", ids, lang)?),
         }
     }
     let body = out.join("\n");
@@ -843,10 +1606,10 @@ fn assemble(root: &Path, lang: &str, chapters: &[Chapter]) -> Result<String, Str
     let ids: HashSet<String> = chapters.iter().map(|c| c.id.clone()).collect();
     let mut sorted: Vec<&Chapter> = chapters.iter().collect();
     sorted.sort_by_key(|c| c.order);
-    let mut parts: Vec<String> = sorted
-        .into_iter()
-        .map(|c| chapter_md(c, lang, &ids))
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    for c in sorted {
+        parts.push(chapter_md(c, lang, &ids)?);
+    }
     parts.push(changelog_md(root, lang, &ids)?);
     Ok(parts.join("\n\n"))
 }
@@ -920,7 +1683,15 @@ fn read_manifest(path: &Path) -> Result<Map<String, Value>, String> {
         }
     };
     match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(m)) => Ok(m),
+        Ok(Value::Object(m)) => {
+            if let Some(dup) = crate::guide_check::duplicate_json_key(&raw) {
+                return Err(format!(
+                    "manifest.json 에 같은 키 '{dup}' 가 둘 이상 있습니다 ({})",
+                    path.display()
+                ));
+            }
+            Ok(m)
+        }
         Ok(_) => Err(format!(
             "manifest.json 최상위가 JSON 객체가 아닙니다 ({})",
             path.display()
@@ -930,6 +1701,45 @@ fn read_manifest(path: &Path) -> Result<Map<String, Value>, String> {
             path.display()
         )),
     }
+}
+
+/// 같은 출력 디렉터리로 ko·en 빌드를 병렬 실행해도 manifest 읽기-교체가 겹치지 않도록
+/// 디렉터리 생성 원자성으로 잠금을 건다.
+struct OutDirLock {
+    path: PathBuf,
+}
+
+impl Drop for OutDirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+fn acquire_out_lock(out_dir: &Path) -> Result<OutDirLock, String> {
+    let path = out_dir.join(".manifest.lock");
+    for _ in 0..600 {
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(OutDirLock { path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // 오래 남은 잠금(죽은 프로세스)은 풀어 준다.
+                if let Ok(meta) = fs::metadata(&path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified
+                            .elapsed()
+                            .map(|d| d.as_secs() > 300)
+                            .unwrap_or(false)
+                        {
+                            let _ = fs::remove_dir(&path);
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("manifest 잠금 생성 실패: {e}")),
+        }
+    }
+    Err("manifest 잠금을 기다리다 시간 초과".into())
 }
 
 /// 심볼릭 링크를 따라가지 않고 임시 파일에 쓴 뒤 rename 으로 갈아 끼운다 (#722, #630).
@@ -957,7 +1767,11 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             std::process::id(),
             epoch_nanos()
         ));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(mut f) => {
                 use std::io::Write;
                 if let Err(e) = f.write_all(bytes) {
@@ -974,7 +1788,10 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             Err(e) => return Err(format!("임시 파일 생성 실패 ({}): {e}", tmp.display())),
         }
     }
-    Err(format!("고유 임시 파일 이름을 확보하지 못함: {}", dest.display()))
+    Err(format!(
+        "고유 임시 파일 이름을 확보하지 못함: {}",
+        dest.display()
+    ))
 }
 
 fn write_manifest_entry(
@@ -985,6 +1802,8 @@ fn write_manifest_entry(
     built: &str,
     basis: &str,
 ) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("출력 디렉터리 생성 실패: {e}"))?;
+    let _lock = acquire_out_lock(out_dir)?;
     let man_path = out_dir.join("manifest.json");
     let mut man = read_manifest(&man_path)?;
     man.insert(
@@ -1003,6 +1822,61 @@ fn write_manifest_entry(
             .map_err(|e| format!("manifest.json 직렬화 실패: {e}"))?
     );
     write_atomic(&man_path, text.as_bytes())
+}
+
+/// `--md-only` 는 PDF 를 새로 만들지 않는다. 원문이 바뀐 뒤라면 manifest 의 해당 언어 항목을
+/// 지워 낡은 PDF 해시가 유효한 척 남지 않게 한다.
+fn invalidate_manifest_for_md_only(
+    out_dir: &Path,
+    lang: &str,
+    src_hash: &str,
+) -> Result<Option<String>, String> {
+    let man_path = out_dir.join("manifest.json");
+    if !man_path.exists() {
+        return Ok(None);
+    }
+    let _lock = acquire_out_lock(out_dir)?;
+    let mut man = read_manifest(&man_path)?;
+    let remove = man
+        .get(lang)
+        .and_then(|v| v.get("source_sha256"))
+        .and_then(Value::as_str)
+        .is_some_and(|h| h != src_hash);
+    if !remove {
+        return Ok(None);
+    }
+    man.remove(lang);
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(man))
+            .map_err(|e| format!("manifest.json 직렬화 실패: {e}"))?
+    );
+    write_atomic(&man_path, text.as_bytes())?;
+    Ok(Some(format!(
+        "md-only: 원문이 바뀐 {lang} PDF 항목을 manifest 에서 제거했습니다 (klaw-tools guide-build 로 PDF 를 다시 만드세요)"
+    )))
+}
+
+/// docs/guide 아래 커밋되지 않은 변경이 있는지 본다.
+fn guide_worktree_dirty(root: &Path) -> Result<bool, String> {
+    let out = Command::new("git")
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            "docs/guide",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("git status 실행 실패: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status 실패: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(!out.stdout.is_empty())
 }
 
 fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bool) -> i32 {
@@ -1041,9 +1915,7 @@ fn build_one_inner(
     }
     let chs = chapters.get(lang).cloned().unwrap_or_default();
     let md = assemble(root, lang, &chs).map_err(|m| (1, m))?;
-    let unchanged = source_hash(root, lang)
-        .map_err(|e| (1, format!("FAIL: {e}")))?
-        == src_hash;
+    let unchanged = source_hash(root, lang).map_err(|e| (1, format!("FAIL: {e}")))? == src_hash;
     if !unchanged {
         return Err((
             1,
@@ -1056,8 +1928,24 @@ fn build_one_inner(
     if md_only {
         let p = out_dir.join(format!("klaw-guide-{lang}.md"));
         write_atomic(&p, md.as_bytes()).map_err(|e| (1, e))?;
+        if let Some(note) =
+            invalidate_manifest_for_md_only(out_dir, lang, &src_hash).map_err(|e| (1, e))?
+        {
+            eprintln!("{note}");
+        }
         println!("wrote {}", p.display());
         return Ok(());
+    }
+    // 커밋되지 않은 장 수정을 HEAD 로 적으면 PDF·manifest 의 기준 커밋이 틀린다 (#878).
+    match guide_worktree_dirty(root) {
+        Ok(true) => {
+            return Err((
+                1,
+                "docs/guide 아래 커밋되지 않은 변경이 있어 PDF 의 기준 커밋을 HEAD 로 기록할 수 없습니다. 먼저 커밋하세요.".to_string(),
+            ));
+        }
+        Ok(false) => {}
+        Err(e) => return Err((1, format!("작업 트리 상태를 확인할 수 없습니다: {e}"))),
     }
     // 기준 커밋은 manifest 와 PDF 속에 남는다. 확인할 수 없으면 `unknown` 으로 성공시키지 않는다 (#722).
     let basis = git(root, &["rev-parse", "--short=12", "HEAD"])
@@ -1136,10 +2024,16 @@ fn build_one_inner(
     let pdf = out_dir.join(format!("klaw-guide-{lang}.pdf"));
     if let Ok(meta) = fs::symlink_metadata(&pdf) {
         if meta.file_type().is_symlink() {
-            return Err((1, format!("PDF 출력 경로가 심볼릭 링크임: {}", pdf.display())));
+            return Err((
+                1,
+                format!("PDF 출력 경로가 심볼릭 링크임: {}", pdf.display()),
+            ));
         }
         if !meta.file_type().is_file() {
-            return Err((1, format!("PDF 출력 경로가 일반 파일이 아님: {}", pdf.display())));
+            return Err((
+                1,
+                format!("PDF 출력 경로가 일반 파일이 아님: {}", pdf.display()),
+            ));
         }
     }
     let tmp_pdf = prepare_temp_pdf(out_dir, lang).map_err(|e| (1, e))?;
@@ -1157,7 +2051,10 @@ fn build_one_inner(
         .arg(&src)
         .arg("-o")
         .arg(&tmp_pdf)
-        .args(["-f", "markdown-tex_math_dollars-raw_tex-implicit_figures-smart"])
+        .args([
+            "-f",
+            "markdown-tex_math_dollars-raw_tex-implicit_figures-smart",
+        ])
         .arg("--metadata-file")
         .arg(&metafile)
         .arg("--resource-path")
@@ -1192,7 +2089,10 @@ fn build_one_inner(
             // pandoc 의 종료 코드를 그대로 상위로 흘리지 않는다. 2는 사용법 오류 몫으로 남긴다 (#722).
             return Err((
                 1,
-                format!("pandoc 이 종료 코드 {} 로 끝났습니다.", s.code().unwrap_or(-1)),
+                format!(
+                    "pandoc 이 종료 코드 {} 로 끝났습니다.",
+                    s.code().unwrap_or(-1)
+                ),
             ));
         }
         Err(e) => {
@@ -1204,13 +2104,40 @@ fn build_one_inner(
         let _ = fs::remove_file(&tmp_pdf);
         return Err((1, e));
     }
+    // 기존 PDF 를 백업해 두고 교체한다. manifest 쓰기가 실패하면 새 PDF 를 되돌려
+    // 새 PDF + 낡은 manifest 조합이 남지 않게 한다 (#878).
+    let backup_pdf = if pdf.exists() {
+        let seq = TMP_PDF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup = out_dir.join(format!(
+            ".old-{}-{seq}-klaw-guide-{lang}.pdf",
+            std::process::id()
+        ));
+        fs::rename(&pdf, &backup).map_err(|e| (1, format!("기존 PDF 백업 실패: {e}")))?;
+        Some(backup)
+    } else {
+        None
+    };
     if let Err(e) = fs::rename(&tmp_pdf, &pdf) {
         let _ = fs::remove_file(&tmp_pdf);
+        if let Some(backup) = &backup_pdf {
+            let _ = fs::rename(backup, &pdf);
+        }
         return Err((1, format!("PDF 출력 이동 실패: {e}")));
     }
-
-    write_manifest_entry(out_dir, lang, &src_hash, chs.len(), &built, &basis)
-        .map_err(|e| (1, e))
+    if let Err(e) = write_manifest_entry(out_dir, lang, &src_hash, chs.len(), &built, &basis) {
+        let _ = fs::remove_file(&pdf);
+        if let Some(backup) = &backup_pdf {
+            let _ = fs::rename(backup, &pdf);
+        }
+        return Err((
+            1,
+            format!("manifest 갱신 실패로 새 PDF 를 되돌렸습니다: {e}"),
+        ));
+    }
+    if let Some(backup) = backup_pdf {
+        let _ = fs::remove_file(&backup);
+    }
+    Ok(())
 }
 
 struct Config {
@@ -1365,7 +2292,8 @@ mod tests {
 
     #[test]
     fn verify_pdf_output_rejects_missing_and_empty_files() {
-        let dir = std::env::temp_dir().join(format!("klaw_guide_pdf_verify_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_guide_pdf_verify_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("klaw-guide-en.pdf");
@@ -1376,7 +2304,14 @@ mod tests {
         assert!(verify_pdf_output(&pdf).is_err());
         fs::write(&pdf, "1234").unwrap();
         assert!(verify_pdf_output(&pdf).is_err());
-        fs::write(&pdf, "%PDF-fake\n").unwrap();
+        fs::write(&pdf, "%PDF-fake\nstartxref\n0\n%%EOF\n").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err(), "잘못된 PDF 버전이 통과함");
+        fs::write(&pdf, "%PDF-1.7\nbody\n").unwrap();
+        assert!(
+            verify_pdf_output(&pdf).is_err(),
+            "%%EOF 없는 잘린 PDF 가 통과함"
+        );
+        fs::write(&pdf, "%PDF-1.7\nbody\nstartxref\n0\n%%EOF\n").unwrap();
         assert!(verify_pdf_output(&pdf).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1397,7 +2332,8 @@ mod tests {
     #[test]
     fn verify_pdf_output_rejects_symlinks_and_prepare_temp_pdf_creates_regular_file() {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("klaw_guide_symlink_630_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_guide_symlink_630_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -1405,7 +2341,10 @@ mod tests {
         fs::write(&target, b"%PDF-1.7\nok\n").unwrap();
         let link = dir.join("link.pdf");
         symlink(&target, &link).unwrap();
-        assert!(verify_pdf_output(&link).is_err(), "심볼릭 링크 PDF 는 거부되어야 함");
+        assert!(
+            verify_pdf_output(&link).is_err(),
+            "심볼릭 링크 PDF 는 거부되어야 함"
+        );
 
         let dangling = dir.join("dangling.pdf");
         symlink(dir.join("outside.pdf"), &dangling).unwrap();
@@ -1417,7 +2356,8 @@ mod tests {
 
         // manifest 에는 빌드 전 스냅샷 해시가 기록되어 빌드 중 원문 수정 시 stale 로 탐지된다 (#630)
         write_manifest_entry(&dir, "ko", "before_hash", 1, "2026-12-17", "deadbeef").unwrap();
-        let man: Value = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        let man: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(man["ko"]["source_sha256"].as_str(), Some("before_hash"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1434,7 +2374,7 @@ mod tests_722 {
     }
 
     fn ko_body(text: &str) -> String {
-        rewrite_links(text, "docs/guide/ko", &ids(&["intro", "glossary"]), "ko")
+        rewrite_links(text, "docs/guide/ko", &ids(&["intro", "glossary"]), "ko").unwrap()
     }
 
     const BLOB: &str = "https://github.com/klaw-lean4/klaw-lean4/blob/develop/";
@@ -1445,7 +2385,7 @@ mod tests_722 {
         assert_eq!(ko_body("[a](./01-intro.md)"), "[a](#chap-intro)");
         assert_eq!(ko_body("[a](90-glossary.md)"), "[a](#chap-glossary)");
         // 절 조각은 잃지 않는다
-        assert_eq!(ko_body("[a](01-intro.md#sec)"), "[a](#sec)");
+        assert_eq!(ko_body("[a](01-intro.md#sec)"), "[a](#chap-intro-sec)");
         assert_eq!(ko_body("[a](01-intro.md#)"), "[a](#chap-intro)");
     }
 
@@ -1485,10 +2425,7 @@ mod tests_722 {
             ko_body("[a](/docs/guide/ko/01-intro.md)"),
             "[a](#chap-intro)"
         );
-        assert_eq!(
-            ko_body("[a](/README.md)"),
-            format!("[a]({BLOB}README.md)")
-        );
+        assert_eq!(ko_body("[a](/README.md)"), format!("[a]({BLOB}README.md)"));
     }
 
     #[test]
@@ -1511,10 +2448,7 @@ mod tests_722 {
 
     #[test]
     fn inline_code_and_fences_are_preserved() {
-        assert_eq!(
-            ko_body("`[a](../../README.md)`"),
-            "`[a](../../README.md)`"
-        );
+        assert_eq!(ko_body("`[a](../../README.md)`"), "`[a](../../README.md)`");
         let fenced = "```md\n[a](../../README.md)\n```\n";
         assert_eq!(ko_body(fenced), fenced);
     }
@@ -1524,21 +2458,31 @@ mod tests_722 {
         // CommonMark: `\` 는 ASCII 문장 부호만 이스케이프한다. 다중 바이트 문자 뒤에서
         // 2바이트를 건너뛰면 문자 경계가 깨져 패닉이 난다 (선행 리뷰 차단 1, #722).
         assert_eq!(ko_body("[\\가](01-intro.md)"), "[\\가](#chap-intro)");
-        assert!(ko_body("[a](<\\가>)").contains("가"), "{}", ko_body("[a](<\\가>)"));
+        assert!(
+            ko_body("[a](<\\가>)").contains("가"),
+            "{}",
+            ko_body("[a](<\\가>)")
+        );
         assert!(ko_body("[a](\\가)").contains("가"));
         assert!(ko_body("[a](01-intro.md \"\\가\")").contains("가"));
         // ASCII 문장 부호 이스케이프는 종전대로 두 바이트로 본다.
         assert_eq!(ko_body("[a\\]b](01-intro.md)"), "[a\\]b](#chap-intro)");
         assert_eq!(
             ko_body("[a](<a\\>b.md>)"),
-            format!("[a]({BLOB}docs/guide/ko/a>b.md)")
+            format!("[a]({BLOB}docs/guide/ko/a%3Eb.md)")
         );
-        assert_eq!(ko_body("[a](01-intro.md \"제\\\"목\")"), "[a](#chap-intro \"제\\\"목\")");
+        assert_eq!(
+            ko_body("[a](01-intro.md \"제\\\"목\")"),
+            "[a](#chap-intro \"제\\\"목\")"
+        );
     }
 
     #[test]
     fn images_keep_their_relative_target() {
-        assert_eq!(ko_body("![img](img/diagram.png)"), "![img](img/diagram.png)");
+        assert_eq!(
+            ko_body("![img](img/diagram.png)"),
+            "![img](img/diagram.png)"
+        );
     }
 
     fn chapter(id: &str, order: u32, body: &str) -> Chapter {
@@ -1559,14 +2503,22 @@ mod tests_722 {
     #[test]
     fn heading_anchor_skips_fence_and_merges_attributes() {
         let body = "```sh\n# comment\n```\n\n# 진짜 제목 {#custom .cls}\n";
-        let out = chapter_md(&chapter("fenced", 2, body), "ko", &ids(&["fenced"]));
-        assert!(out.contains("# comment\n"), "펜스 안 주석이 바뀌었다\n{out}");
+        let out = chapter_md(&chapter("fenced", 2, body), "ko", &ids(&["fenced"])).unwrap();
+        assert!(
+            out.contains("# comment\n"),
+            "펜스 안 주석이 바뀌었다\n{out}"
+        );
         assert!(out.contains("# 진짜 제목 {#chap-fenced .cls}"), "{out}");
     }
 
     #[test]
     fn heading_anchor_is_added_after_fence_only() {
-        let out = chapter_md(&chapter("intro", 1, "```\n# x\n```\n# 제목\n"), "ko", &ids(&["intro"]));
+        let out = chapter_md(
+            &chapter("intro", 1, "```\n# x\n```\n# 제목\n"),
+            "ko",
+            &ids(&["intro"]),
+        )
+        .unwrap();
         assert!(out.contains("# 제목 {#chap-intro}"), "{out}");
         assert!(out.contains("# x\n"), "{out}");
     }
@@ -1577,8 +2529,12 @@ mod tests_722 {
             &chapter("glossary", 90, "# 용어 {.cls .unnumbered}\n"),
             "ko",
             &ids(&["glossary"]),
+        )
+        .unwrap();
+        assert!(
+            out.contains("# 용어 {#chap-glossary .cls .unnumbered}"),
+            "{out}"
         );
-        assert!(out.contains("# 용어 {#chap-glossary .cls .unnumbered}"), "{out}");
     }
 
     #[test]
@@ -1599,10 +2555,16 @@ mod tests_722 {
         )
         .unwrap();
         let out = changelog_md(&root, "ko", &ids(&["intro"])).unwrap();
-        assert!(out.contains("# shell comment\n"), "펜스 안 줄이 사라졌다\n{out}");
+        assert!(
+            out.contains("# shell comment\n"),
+            "펜스 안 줄이 사라졌다\n{out}"
+        );
         assert!(out.contains("###### 6단계"), "{out}");
         assert!(out.contains("#hashtag"), "해시태그가 제목이 됐다\n{out}");
-        assert!(out.contains("####### 일곱"), "일곱 단계가 더 바뀌었다\n{out}");
+        assert!(
+            out.contains("####### 일곱"),
+            "일곱 단계가 더 바뀌었다\n{out}"
+        );
         assert!(out.contains(&format!("[보기]({BLOB}README.md)")), "{out}");
         assert!(!out.contains("# 기록"), "문서 제목이 남았다\n{out}");
         let _ = fs::remove_dir_all(&root);
@@ -1622,13 +2584,19 @@ mod tests_722 {
 
     #[test]
     fn option_values_must_not_be_missing_or_flags() {
-        let args: Vec<String> = ["--root", "--lang", "ko"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["--root", "--lang", "ko"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert!(parse_args(&args).is_err());
         let args: Vec<String> = ["--out"].iter().map(|s| s.to_string()).collect();
         assert!(parse_args(&args).is_err());
         let args: Vec<String> = ["--lang"].iter().map(|s| s.to_string()).collect();
         assert!(parse_args(&args).is_err());
-        let args: Vec<String> = ["--main-font", "--md-only"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["--main-font", "--md-only"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert!(parse_args(&args).is_err());
     }
 
@@ -1674,7 +2642,10 @@ mod tests_722 {
         fs::write(&bin, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
         let path_var = std::env::join_paths([&dir]).unwrap();
-        assert!(find_in_path("pandoc", Some(&path_var)).is_none(), "실행 권한 없는 파일을 찾았다");
+        assert!(
+            find_in_path("pandoc", Some(&path_var)).is_none(),
+            "실행 권한 없는 파일을 찾았다"
+        );
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             find_in_path("pandoc", Some(&path_var)).as_deref(),
@@ -1706,7 +2677,11 @@ mod tests_722 {
         // PATH 항목이 상대 경로(`.` 아래)여도 절대 경로를 돌려주어야 current_dir 변경에 흔들리지 않는다.
         let path_var = std::env::join_paths([Path::new(&name)]).unwrap();
         let found = find_in_path("pandoc", Some(&path_var)).expect("상대 PATH 항목에서 찾지 못함");
-        assert!(found.is_absolute(), "상대 경로를 돌려줬다: {}", found.display());
+        assert!(
+            found.is_absolute(),
+            "상대 경로를 돌려줬다: {}",
+            found.display()
+        );
         assert_eq!(found, bin);
     }
 
@@ -1723,11 +2698,11 @@ mod tests_722 {
     }
 
     #[test]
-    fn today_is_local_date_not_epoch() {
+    fn today_is_utc_date_not_epoch() {
         let today = today_iso();
         assert_ne!(today, "1970-01-01");
         assert_eq!(today.len(), 10, "{today}");
-        assert_eq!(today, chrono::Local::now().format("%Y-%m-%d").to_string());
+        assert_eq!(today, chrono::Utc::now().format("%Y-%m-%d").to_string());
     }
 
     #[test]
@@ -1851,14 +2826,21 @@ mod repro722 {
         );
         chapter(&root, "ko", "90-glossary.md", "glossary", 90, "# 용어\n");
         chapter(&root, "en", "01-intro.md", "intro", 1, "# Introduction\n");
-        chapter(&root, "en", "90-glossary.md", "glossary", 90, "# Glossary\n");
+        chapter(
+            &root,
+            "en",
+            "90-glossary.md",
+            "glossary",
+            90,
+            "# Glossary\n",
+        );
         changelog(&root, "# 기록\n\n## 2026-12-17\n\n- 한 줄 (#722)\n");
 
         let (rc, md) = build_md(&root, "ko");
         assert_eq!(rc, 0, "md-only 빌드가 실패했다");
         for want in [
             "- dot: [a](#chap-intro)",
-            "- frag: [a](#sec)",
+            "- frag: [a](#chap-intro-sec)",
             &format!("- otherlang: [a]({BLOB}docs/guide/en/01-intro.md)"),
             "- upper: [a](HTTPS://example.com/x)",
             "- tel: [a](tel:+821012345678)",
@@ -1893,7 +2875,10 @@ mod repro722 {
             md.contains("# 진짜 제목 {#chap-attrs .cls}"),
             "제목 속성 병합이 안 됐다\n{md}"
         );
-        assert!(md.contains("# comment inside fence\n"), "펜스 안 주석이 바뀌었다\n{md}");
+        assert!(
+            md.contains("# comment inside fence\n"),
+            "펜스 안 주석이 바뀌었다\n{md}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1907,9 +2892,18 @@ mod repro722 {
         );
         let (rc, md) = build_md(&root, "ko");
         assert_eq!(rc, 0);
-        assert!(md.contains("# shell comment"), "펜스 안 줄이 사라졌다\n{md}");
-        assert!(md.contains("###### 6단계"), "6단계 제목이 7단계가 됐다\n{md}");
-        assert!(md.contains("#hashtag 줄"), "해시태그 줄이 제목으로 취급됐다\n{md}");
+        assert!(
+            md.contains("# shell comment"),
+            "펜스 안 줄이 사라졌다\n{md}"
+        );
+        assert!(
+            md.contains("###### 6단계"),
+            "6단계 제목이 7단계가 됐다\n{md}"
+        );
+        assert!(
+            md.contains("#hashtag 줄"),
+            "해시태그 줄이 제목으로 취급됐다\n{md}"
+        );
         assert!(
             md.contains(&format!("[보기]({BLOB}README.md)")),
             "CHANGELOG 상대 링크가 재작성되지 않았다\n{md}"
@@ -1951,7 +2945,12 @@ mod repro722 {
                 "--out".into(),
                 out_s.clone(),
             ],
-            vec!["--root".into(), root_s.clone(), "--lang".into(), "--md-only".into()],
+            vec![
+                "--root".into(),
+                root_s.clone(),
+                "--lang".into(),
+                "--md-only".into(),
+            ],
         ] {
             let rc = run(&args);
             assert_eq!(rc, 2, "값 없는 옵션이 오류(2)가 아니다: {args:?} (rc={rc})");
@@ -1968,7 +2967,10 @@ mod repro722 {
             "--md-only".into(),
         ]);
         assert_eq!(rc, 2);
-        assert!(!out.join("klaw-guide-ko.md").exists(), "잘못된 언어 목록인데 ko 를 먼저 빌드했다");
+        assert!(
+            !out.join("klaw-guide-ko.md").exists(),
+            "잘못된 언어 목록인데 ko 를 먼저 빌드했다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1979,7 +2981,11 @@ mod repro722 {
         fs::write(&man, "{broken json").unwrap();
         let err = write_manifest_entry(&dir, "ko", "hash", 3, "2026-12-17", "abcdef123456");
         assert!(err.is_err(), "손상된 manifest 를 조용히 덮어썼다");
-        assert_eq!(fs::read_to_string(&man).unwrap(), "{broken json", "손상된 manifest 가 바뀌었다");
+        assert_eq!(
+            fs::read_to_string(&man).unwrap(),
+            "{broken json",
+            "손상된 manifest 가 바뀌었다"
+        );
         fs::write(&man, "[1,2]\n").unwrap();
         assert!(write_manifest_entry(&dir, "ko", "hash", 3, "2026-12-17", "abcdef123456").is_err());
         fs::write(&man, "{\"en\": {\"pdf\": \"klaw-guide-en.pdf\"}}\n").unwrap();
@@ -2003,7 +3009,265 @@ mod repro722 {
         symlink(&outside, out.join("klaw-guide-ko.md")).unwrap();
         let (rc, _md) = build_md(&root, "ko");
         assert_ne!(rc, 0, "심볼릭 링크 너머로 md 를 썼다");
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "original\n", "바깥 파일이 절삭됐다");
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "original\n",
+            "바깥 파일이 절삭됐다"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// ---- #878 회귀 시험: guide-build ----
+#[cfg(test)]
+mod tests_878 {
+    use super::*;
+
+    fn ids(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    const BLOB: &str = "https://github.com/klaw-lean4/klaw-lean4/blob/develop/";
+
+    fn rw(text: &str) -> String {
+        rewrite_links(text, "docs/guide/ko", &ids(&["intro", "glossary"]), "ko").unwrap()
+    }
+
+    fn chapter(id: &str, order: u32, body: &str) -> Chapter {
+        Chapter {
+            id: id.into(),
+            order,
+            title: id.into(),
+            summary: String::new(),
+            updated: "2026-12-17".into(),
+            basis_commit: "abcdef123456".into(),
+            sources: vec!["src/a.rs".into()],
+            keywords: vec!["k".into()],
+            file: format!("docs/guide/ko/{order:02}-{id}.md"),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn reference_and_multiline_links_are_rewritten() {
+        let md = "[소개][intro]\n\n[intro]: 01-intro.md\n";
+        let out = rw(md);
+        assert!(out.contains("[intro]: #chap-intro"), "{out}");
+        assert!(out.contains("[소개][intro]"), "{out}");
+
+        let md2 = "[intro]:\n  <01-intro.md> \"t\"\n";
+        let out2 = rw(md2);
+        assert!(out2.contains("[intro]:\n  #chap-intro \"t\""), "{out2}");
+
+        let multiline = "[소개\n계속](01-intro.md)\n";
+        let out3 = rw(multiline);
+        assert_eq!(out3, "[소개\n계속](#chap-intro)\n");
+
+        let split_dest = "[a](\n01-intro.md\n)\n";
+        let out4 = rw(split_dest);
+        assert!(out4.contains("[a](#chap-intro)"), "{out4}");
+    }
+
+    #[test]
+    fn links_in_indented_code_comments_and_quoted_fences_are_untouched() {
+        let indented = "\n    [a](01-intro.md)\n";
+        assert_eq!(rw(indented), indented, "들여쓴 코드 블록 안 링크가 바뀜");
+
+        let inline = "`[a](01-intro.md)\n계속`\n";
+        assert_eq!(rw(inline), inline, "다줄 인라인 코드 안 링크가 바뀜");
+
+        let comment = "<!-- [a](01-intro.md)\n계속 -->\n[b](01-intro.md)";
+        let out = rw(comment);
+        assert!(out.contains("<!-- [a](01-intro.md)\n계속 -->"), "{out}");
+        assert!(out.contains("[b](#chap-intro)"), "{out}");
+
+        let quoted_fence = "> ```\n> [a](01-intro.md)\n> ```\n[b](01-intro.md)";
+        let out = rw(quoted_fence);
+        assert!(
+            out.contains("> [a](01-intro.md)"),
+            "인용 블록 펜스 안 링크가 바뀜: {out}"
+        );
+        assert!(out.contains("[b](#chap-intro)"), "{out}");
+    }
+
+    #[test]
+    fn section_anchors_are_chapter_scoped_against_global_collisions() {
+        let both = ids(&["a", "b"]);
+        let ch_a = chapter(
+            "a",
+            1,
+            "# A\n\n## 공통\n\n[같은 절](#공통)\n[다른 장 절](02-b.md#공통)\n",
+        );
+        let out_a = chapter_md(&ch_a, "ko", &both).unwrap();
+        assert!(out_a.contains("## 공통 {#chap-a-공통}"), "{out_a}");
+        assert!(out_a.contains("[같은 절](#chap-a-공통)"), "{out_a}");
+        assert!(out_a.contains("[다른 장 절](#chap-b-공통)"), "{out_a}");
+        let ch_b = chapter("b", 2, "# B\n\n## 공통\n");
+        let out_b = chapter_md(&ch_b, "ko", &both).unwrap();
+        assert!(out_b.contains("## 공통 {#chap-b-공통}"), "{out_b}");
+
+        // 기존 명시 id 는 조각 이름으로 보존하고 새 장 앵커로 바꾼다.
+        let custom = chapter("a", 1, "# A\n\n## 절 {#sec .cls}\n");
+        let out_c = chapter_md(&custom, "ko", &both).unwrap();
+        assert!(out_c.contains("## 절 {#chap-a-sec .cls}"), "{out_c}");
+    }
+
+    #[test]
+    fn destination_escaping_query_only_and_escaped_brackets_are_safe() {
+        let out = rw("[a](<foo).md>)");
+        assert_eq!(out, format!("[a]({BLOB}docs/guide/ko/foo%29.md)"), "{out}");
+
+        assert_eq!(rw("[a](?page=2)"), "[a](?page=2)");
+        assert_eq!(rw(r"\[a](01-intro.md)"), r"\[a](01-intro.md)");
+        assert_eq!(rw(r"\\[a](01-intro.md)"), r"\\[a](#chap-intro)");
+    }
+
+    #[test]
+    fn changelog_drops_only_document_title_h1() {
+        let root = std::env::temp_dir().join(format!("klaw878-cl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs/guide")).unwrap();
+        fs::write(
+            root.join("docs/guide/CHANGELOG.md"),
+            "# 기록\n\n# 릴리스 A\n\n- 본문\n\n# 릴리스 B\n\n- [보기](../../README.md)\n",
+        )
+        .unwrap();
+        let out = changelog_md(&root, "ko", &ids(&["intro"])).unwrap();
+        assert!(!out.contains("# 기록"), "문서 제목이 남음: {out}");
+        assert!(out.contains("## 릴리스 A"), "두 번째 H1 이 사라짐: {out}");
+        assert!(out.contains("## 릴리스 B"), "세 번째 H1 이 사라짐: {out}");
+        assert!(out.contains(&format!("[보기]({BLOB}README.md)")), "{out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_html_links_rewrite_and_absolute_images_are_rejected() {
+        let html = "<a href=\"../en/01-intro.md\">other</a>";
+        let out = rw(html);
+        assert!(
+            out.contains(&format!("href=\"{BLOB}docs/guide/en/01-intro.md\"")),
+            "{out}"
+        );
+
+        assert!(rewrite_links("![x](/etc/passwd)", "docs/guide/ko", &ids(&[]), "ko").is_err());
+        assert!(rewrite_links(
+            "![x](C:\\\\temp\\\\x.png)",
+            "docs/guide/ko",
+            &ids(&[]),
+            "ko"
+        )
+        .is_err());
+        assert!(
+            rewrite_links("<img src=\"/etc/x.png\">", "docs/guide/ko", &ids(&[]), "ko").is_err()
+        );
+        assert!(
+            rewrite_links("![x](file:///etc/passwd)", "docs/guide/ko", &ids(&[]), "ko").is_err()
+        );
+        assert_eq!(rw("![img](img/diagram.png)"), "![img](img/diagram.png)");
+    }
+
+    #[test]
+    fn heading_anchor_drops_old_id_and_keeps_literal_braces() {
+        let out = chapter_md(
+            &chapter("intro", 1, "# 제목 {id=old .cls}\n"),
+            "ko",
+            &ids(&["intro"]),
+        )
+        .unwrap();
+        assert!(out.contains("# 제목 {#chap-intro .cls}"), "{out}");
+        assert!(!out.contains("id=old"), "{out}");
+        let out2 = chapter_md(
+            &chapter("intro", 1, "# 제목 {a, b}\n"),
+            "ko",
+            &ids(&["intro"]),
+        )
+        .unwrap();
+        assert!(out2.contains("# 제목 {a, b} {#chap-intro}"), "{out2}");
+    }
+
+    #[test]
+    fn manifest_updates_are_serialized_and_md_only_invalidates_stale_entry() {
+        let dir = std::env::temp_dir().join(format!("klaw878-man-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut handles = Vec::new();
+        for k in 0..8 {
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for n in 0..5 {
+                    let lang = if k % 2 == 0 { "ko" } else { "en" };
+                    write_manifest_entry(
+                        &d,
+                        lang,
+                        &format!("hash-{k}-{n}"),
+                        1,
+                        "2026-12-17",
+                        "abcdef1",
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let man: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(
+            man.get("ko").is_some() && man.get("en").is_some(),
+            "병렬 갱신에서 언어 항목 소실: {man}"
+        );
+
+        let note = invalidate_manifest_for_md_only(&dir, "ko", "new-hash").unwrap();
+        assert!(note.is_some());
+        let man: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert!(man.get("ko").is_none(), "{man}");
+        assert!(man.get("en").is_some(), "{man}");
+        let same: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        let en_hash = same["en"]["source_sha256"].as_str().unwrap().to_string();
+        assert!(invalidate_manifest_for_md_only(&dir, "en", &en_hash)
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_guide_worktree_is_detected() {
+        let root = std::env::temp_dir().join(format!("klaw878-dirty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs/guide/ko")).unwrap();
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        Command::new("git")
+            .args(["config", "user.email", "test@example.invalid"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        fs::write(root.join("docs/guide/ko/01-a.md"), "# a\n").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-qm", "init"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert_eq!(guide_worktree_dirty(&root).unwrap(), false);
+        fs::write(root.join("docs/guide/ko/02-b.md"), "# b\n").unwrap();
+        assert_eq!(guide_worktree_dirty(&root).unwrap(), true);
         let _ = fs::remove_dir_all(&root);
     }
 }

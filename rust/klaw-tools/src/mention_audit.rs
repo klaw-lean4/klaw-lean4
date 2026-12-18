@@ -21,6 +21,8 @@ pub struct Post {
     pub body: String,
     pub kind: String,
     pub url: String,
+    /// 제목처럼 본문과 분리된 조각이 같은 글의 서명을 이어받도록 미리 판정한 에이전트 여부.
+    pub agent_ctx: Option<bool>,
 }
 
 /// 수집 결과. `warnings` 는 감사 결과를 바꾸지 않지만 판정 범위를 좁히는 사실이다.
@@ -70,20 +72,30 @@ fn starts_new_block(trimmed: &str) -> bool {
 /// 인용의 연속 줄로 보고(`> 인용` 다음 줄 `@alice`), 빈 줄 없이 이어지는 들여쓰기는
 /// 코드 블록이 아니라 문단의 연속 줄로 본다.
 pub fn strip_non_mentions(body: &str) -> String {
-    static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"</?[A-Za-z][^<>]*>").expect("valid tag regex"));
     static LINK_RE: OnceLock<Regex> = OnceLock::new();
-    let link_re = LINK_RE.get_or_init(|| Regex::new(r"\]\([^)]*\)|<https?://[^>]*>|https?://\S+").expect("valid link regex"));
+    let link_re = LINK_RE.get_or_init(|| {
+        Regex::new(r"\]\([^)]*\)|<https?://[^>]*>|https?://\S+").expect("valid link regex")
+    });
 
     let mut kept: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut in_comment = false;
+    let mut inline_tick: Option<usize> = None;
     let mut quote_lazy = false;
     let mut code_block = false;
     let mut blank_before = true;
 
     for raw in body.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() {
+            // 문단 경계에서는 인라인 코드 쌍을 이어 붙이지 않는다.
+            inline_tick = None;
+            quote_lazy = false;
+            code_block = false;
+            blank_before = true;
+            kept.push(String::new());
+            continue;
+        }
         if let Some((fch, flen)) = fence {
             if let Some((ch, len)) = fence_marker(line) {
                 if ch == fch && len >= flen && line.trim()[len..].trim().is_empty() {
@@ -92,37 +104,31 @@ pub fn strip_non_mentions(body: &str) -> String {
             }
             continue;
         }
+        // HTML 주석 안에서는 펜스 표시를 펜스로 읽지 않는다.
+        if in_comment {
+            match line.find("-->") {
+                Some(p) => {
+                    in_comment = false;
+                    line = &line[p + 3..];
+                    if line.trim().is_empty() {
+                        inline_tick = None;
+                        quote_lazy = false;
+                        code_block = false;
+                        blank_before = true;
+                        kept.push(String::new());
+                        continue;
+                    }
+                }
+                None => continue,
+            }
+        }
         if let Some((ch, len)) = fence_marker(line) {
             fence = Some((ch, len));
+            inline_tick = None;
             blank_before = false;
             continue;
         }
-        let mut rest = line;
-        let mut cleaned = String::with_capacity(line.len());
-        loop {
-            if in_comment {
-                match rest.find("-->") {
-                    Some(p) => {
-                        in_comment = false;
-                        rest = &rest[p + 3..];
-                    }
-                    None => break,
-                }
-            } else {
-                match rest.find("<!--") {
-                    Some(p) => {
-                        cleaned.push_str(&rest[..p]);
-                        cleaned.push(' ');
-                        in_comment = true;
-                        rest = &rest[p + 4..];
-                    }
-                    None => {
-                        cleaned.push_str(rest);
-                        break;
-                    }
-                }
-            }
-        }
+        let cleaned = scrub_comments_and_code_spans(line, &mut in_comment, &mut inline_tick);
         let line = cleaned.as_str();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -135,6 +141,7 @@ pub fn strip_non_mentions(body: &str) -> String {
         if line.trim_start().starts_with('>') {
             quote_lazy = true;
             blank_before = false;
+            inline_tick = None;
             continue;
         }
         if quote_lazy && !starts_new_block(trimmed) {
@@ -146,6 +153,7 @@ pub fn strip_non_mentions(body: &str) -> String {
             if code_block || blank_before {
                 code_block = true;
                 blank_before = false;
+                inline_tick = None;
                 continue;
             }
             // 빈 줄 없이 문단에 이어지는 들여쓰기는 연속 줄이다.
@@ -159,9 +167,175 @@ pub fn strip_non_mentions(body: &str) -> String {
         blank_before = false;
         kept.push(line.to_string());
     }
-    let text = strip_inline_code(&kept.join("\n"));
-    let text = tag_re.replace_all(&text, " ");
+    let text = kept.join("\n");
+    let text = strip_html_code_pre(&text);
+    let text = strip_inline_code_paragraphs(&text);
+    let text = strip_html_tags(&text);
     link_re.replace_all(&text, " ").into_owned()
+}
+
+/// `<!-- ... -->` 주석을 지우되 인라인 코드 안의 표시는 건드리지 않는다.
+/// 인라인 코드 쌍은 문단 안에서 여러 줄에 걸칠 수 있다.
+fn scrub_comments_and_code_spans(
+    line: &str,
+    in_comment: &mut bool,
+    inline_tick: &mut Option<usize>,
+) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    loop {
+        if *in_comment {
+            match line[i..].find("-->") {
+                Some(p) => {
+                    *in_comment = false;
+                    i += p + 3;
+                    out.push(' ');
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if let Some(ticks) = *inline_tick {
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let run = i - start;
+                out.push_str(&line[start..i]);
+                if run == ticks {
+                    *inline_tick = None;
+                }
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            if let Some(close_rel) = find_closing_ticks(&bytes[i..], ticks) {
+                let end = i + close_rel + ticks;
+                out.push_str(&line[start..end]);
+                i = end;
+            } else {
+                // 다음 줄로 이어질 수 있는 인라인 코드 구간.
+                *inline_tick = Some(ticks);
+                out.push_str(&line[start..]);
+                break;
+            }
+            continue;
+        }
+        if line[i..].starts_with("<!--") {
+            *in_comment = true;
+            i += 4;
+            out.push(' ');
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// `<code>`·`<pre>` 요소의 안쪽 글자(멘션 포함)는 GitHub 이 멘션으로 만들지 않는다.
+fn strip_html_code_pre(s: &str) -> String {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new("(?is)<(?:pre|code)\\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?</(?:pre|code)\\s*>")
+            .expect("valid code/pre regex")
+    });
+    rx.replace_all(s, " ").into_owned()
+}
+
+fn strip_inline_code_paragraphs(s: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut para: Vec<&str> = Vec::new();
+    for line in s.split('\n') {
+        if line.trim().is_empty() {
+            if !para.is_empty() {
+                out.push(strip_inline_code(&para.join("\n")));
+                para.clear();
+            }
+            out.push(String::new());
+        } else {
+            para.push(line);
+        }
+    }
+    if !para.is_empty() {
+        out.push(strip_inline_code(&para.join("\n")));
+    }
+    out.join("\n")
+}
+
+/// 따옴표 안 `>` 를 건너뛰며 HTML 태그를 지운다. 속성값 안의 멘션이 태그 밖으로 새지 않는다.
+fn strip_html_tags(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end) = html_tag_end(s, i) {
+                out.push(' ');
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn html_tag_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    let first = *bytes.get(i)?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    i += 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else {
+            match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b'>' => return Some(i + 1),
+                b'<' => return None,
+                _ => i += 1,
+            }
+        }
+    }
+    None
 }
 
 fn strip_inline_code(s: &str) -> String {
@@ -224,7 +398,17 @@ fn scan_login(chars: &[char], start: usize) -> (String, usize) {
         .collect::<String>()
         .to_ascii_lowercase();
     let mut pos = j;
-    if !login.is_empty() && pos < chars.len() && chars[pos] == '/' && pos + 1 < chars.len() {
+    // 봇 로그인은 `dependabot[bot]` 처럼 `[bot]` 이 붙는다. `[` 앞에서 끊지 않는다.
+    if !login.is_empty()
+        && pos + 5 <= chars.len()
+        && chars[pos..pos + 5]
+            .iter()
+            .collect::<String>()
+            .eq_ignore_ascii_case("[bot]")
+    {
+        login.push_str("[bot]");
+        pos += 5;
+    } else if !login.is_empty() && pos < chars.len() && chars[pos] == '/' && pos + 1 < chars.len() {
         let tstart = pos + 1;
         if chars[tstart].is_ascii_alphanumeric() {
             let mut k = tstart;
@@ -302,20 +486,39 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     });
     static GENERATED_SIG_RX: OnceLock<Regex> = OnceLock::new();
     let generated_rx = GENERATED_SIG_RX.get_or_init(|| {
-        Regex::new(r"^_(?:Generated|Written) by [^_\n]+?[._]*$")
-            .expect("valid generated sig regex")
+        Regex::new(r"^_(?:Generated|Written) by [^_\n]+?[._]*$").expect("valid generated sig regex")
     });
 
     // 서명은 끝자락에 온다. 다만 사람이 서명을 인용하고 자기 글을 이어 쓰는 글은
     // 에이전트 글이 아니므로, 인용된 서명은 그 줄이 마지막 내용 줄일 때만 저자 서명으로 본다.
     let lines: Vec<&str> = body.lines().collect();
+    // 펜스 안에 예시로 적은 서명은 저자 서명이 아니다.
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_fence: Vec<bool> = vec![false; lines.len()];
+    for (k, line) in lines.iter().enumerate() {
+        let probe = line_without_quotes(line);
+        if let Some((fch, flen)) = fence {
+            in_fence[k] = true;
+            if let Some((ch, len)) = fence_marker(probe) {
+                if ch == fch && len >= flen && probe.trim()[len..].trim().is_empty() {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some((ch, len)) = fence_marker(probe) {
+            in_fence[k] = true;
+            fence = Some((ch, len));
+        }
+    }
     let tail_start = lines.len().saturating_sub(20);
     let nonblank: Vec<usize> = (tail_start..lines.len())
-        .filter(|&k| !lines[k].trim().is_empty())
+        .filter(|&k| !in_fence[k] && !lines[k].trim().is_empty())
         .collect();
     let last = nonblank.last().copied();
     for &k in &nonblank {
         let (content, quoted) = signature_body(lines[k]);
+        let content = content.trim_end();
         if !(sig_rx.is_match(content) || generated_rx.is_match(content)) {
             continue;
         }
@@ -327,23 +530,44 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     false
 }
 
+fn line_without_quotes(mut line: &str) -> &str {
+    loop {
+        let lead = line.bytes().take_while(|&b| b == b' ').count();
+        if lead > 3 {
+            break;
+        }
+        let rest = &line[lead..];
+        if let Some(after) = rest.strip_prefix('>') {
+            line = after.strip_prefix(' ').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    line
+}
+
 pub fn audit_posts(posts: &[Post]) -> Value {
     let mut cnt: BTreeMap<(String, String), (u64, u64, Vec<String>)> = BTreeMap::new();
     for p in posts {
-        let agent = is_agent(&p.author, &p.body);
+        let agent = p.agent_ctx.unwrap_or_else(|| is_agent(&p.author, &p.body));
         let author_lc = p.author.to_ascii_lowercase();
         for login in extract_mentions(&p.body) {
             if login == author_lc {
                 continue;
             }
-            let entry = cnt.entry((p.thread.clone(), login)).or_insert((0, 0, Vec::new()));
+            let entry = cnt
+                .entry((p.thread.clone(), login))
+                .or_insert((0, 0, Vec::new()));
             if agent {
                 entry.0 += 1;
             } else {
                 entry.1 += 1;
             }
-            entry.2
-                .push(if p.url.is_empty() { p.kind.clone() } else { p.url.clone() });
+            entry.2.push(if p.url.is_empty() {
+                p.kind.clone()
+            } else {
+                p.url.clone()
+            });
         }
     }
     let mut rows = Vec::new();
@@ -384,7 +608,9 @@ pub fn parse_ts(text: &str) -> Result<i64, String> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Ok(dt.timestamp());
     }
-    Err(format!("ISO8601 날짜나 시각이 아님: {t:?} (YYYY-MM-DD 또는 RFC3339)"))
+    Err(format!(
+        "ISO8601 날짜나 시각이 아님: {t:?} (YYYY-MM-DD 또는 RFC3339)"
+    ))
 }
 
 fn fmt_utc_iso(ts: i64) -> String {
@@ -412,7 +638,9 @@ fn in_window(v: &Value, since: i64) -> bool {
 }
 
 fn issue_number(item: &Value) -> Option<u64> {
-    item.get("number").and_then(Value::as_u64).filter(|n| *n > 0)
+    item.get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
 }
 
 /// 이슈·PR 한 건의 제목과 본문. 제목도 멘션을 만들 수 있으므로 함께 감사한다.
@@ -424,6 +652,9 @@ fn posts_from_issue(item: &Value, since: i64, thread: &str) -> Vec<Post> {
     let author = item["user"]["login"].as_str().unwrap_or("").to_string();
     let url = item["html_url"].as_str().unwrap_or("").to_string();
     let title = item["title"].as_str().unwrap_or("").trim();
+    let body = item["body"].as_str().unwrap_or("");
+    // 제목은 본문과 따로 감사하되, 본문 말미 서명으로 에이전트 글임을 상속한다.
+    let agent_ctx = is_agent(&author, body);
     if !title.is_empty() {
         posts.push(Post {
             thread: thread.to_string(),
@@ -431,9 +662,9 @@ fn posts_from_issue(item: &Value, since: i64, thread: &str) -> Vec<Post> {
             body: title.to_string(),
             kind: "title".into(),
             url: url.clone(),
+            agent_ctx: Some(agent_ctx),
         });
     }
-    let body = item["body"].as_str().unwrap_or("");
     if !body.trim().is_empty() {
         posts.push(Post {
             thread: thread.to_string(),
@@ -441,6 +672,7 @@ fn posts_from_issue(item: &Value, since: i64, thread: &str) -> Vec<Post> {
             body: body.to_string(),
             kind: "body".into(),
             url,
+            agent_ctx: Some(agent_ctx),
         });
     }
     posts
@@ -457,6 +689,7 @@ fn posts_from_comment(comment: &Value, since: i64, thread: &str, kind: &str) -> 
         body: body.to_string(),
         kind: kind.to_string(),
         url: comment["html_url"].as_str().unwrap_or("").to_string(),
+        agent_ctx: None,
     })
 }
 
@@ -482,6 +715,7 @@ fn posts_from_review(review: &Value, since: i64, thread: &str) -> Option<Post> {
         body: body.to_string(),
         kind: "review".into(),
         url: review["html_url"].as_str().unwrap_or("").to_string(),
+        agent_ctx: None,
     })
 }
 
@@ -504,11 +738,18 @@ fn validate_repo(repo: &str) -> Result<(), String> {
     let rx = RX.get_or_init(|| {
         Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").expect("valid repo regex")
     });
-    if rx.is_match(repo) {
-        Ok(())
-    } else {
-        Err(format!("--repo 는 owner/repo 형식이어야 함: {repo:?}"))
+    if !rx.is_match(repo) {
+        return Err(format!("--repo 는 owner/repo 형식이어야 함: {repo:?}"));
     }
+    // `.`·`..` 구성요소는 점이 인코딩되지 않아 API 경로를 조작할 수 있다.
+    if let Some((owner, name)) = repo.split_once('/') {
+        if matches!(owner, "." | "..") || matches!(name, "." | "..") {
+            return Err(format!(
+                "--repo 에 `.` 또는 `..` 경로 구성요소를 쓸 수 없음: {repo:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `gh api` 응답 본문을 목록으로 읽는다. 목록이 아닌 응답(객체·스칼라)을 한 건으로
@@ -551,6 +792,64 @@ fn gh_get_all(path: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+/// GraphQL 리뷰 응답 한 쪽을 검증한다. `pullRequest` 가 null 이거나 `nodes` 가 배열이 아니거나
+/// `hasNextPage` 인데 `endCursor` 가 없으면 빈·부분 목록으로 성공시키지 않고 오류다.
+fn parse_graphql_reviews_page(data: &Value) -> Result<(Vec<Value>, bool, Option<String>), String> {
+    let repo_val = data
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .ok_or_else(|| "GraphQL 응답에 data.repository 가 없음".to_string())?;
+    if !repo_val.is_object() {
+        return Err("GraphQL 응답의 repository 가 객체가 아님".to_string());
+    }
+    let pr = repo_val
+        .get("pullRequest")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "GraphQL 응답의 pullRequest 가 null 이거나 객체가 아님".to_string())?;
+    let conn = pr
+        .get("reviews")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "GraphQL 응답의 reviews 가 객체가 아님".to_string())?;
+    let nodes = conn
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "GraphQL 응답의 reviews.nodes 가 배열이 아님".to_string())?;
+    let page_info = conn
+        .get("pageInfo")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "GraphQL 응답의 reviews.pageInfo 가 객체가 아님".to_string())?;
+    let has_next = page_info
+        .get("hasNextPage")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "GraphQL 응답의 pageInfo.hasNextPage 가 불리언이 아님".to_string())?;
+    let mut out = Vec::new();
+    for node in nodes {
+        if !node.is_object() {
+            return Err("GraphQL 응답의 reviews.nodes 항목이 객체가 아님".to_string());
+        }
+        out.push(json!({
+            "body": node["body"],
+            "html_url": node["url"],
+            "user": {"login": node["author"]["login"]},
+            "submitted_at": node["submittedAt"],
+            "updated_at": node["updatedAt"],
+        }));
+    }
+    let next = if has_next {
+        Some(
+            page_info
+                .get("endCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "hasNextPage 가 true 인데 endCursor 가 없음".to_string())?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    Ok((out, has_next, next))
+}
+
 /// PR 리뷰를 GraphQL 로 읽어 수정 시각(`updatedAt`)까지 받는다. REST 리뷰 응답에는
 /// 수정 시각이 없어서, 기간 안에 고친 리뷰 본문이 빠진다.
 fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>, String> {
@@ -582,27 +881,18 @@ fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>
         }
         let data: Value = serde_json::from_str(&String::from_utf8_lossy(&res.stdout))
             .map_err(|e| format!("JSON 파싱 실패: {e}"))?;
-        if let Some(errors) = data.get("errors").filter(|e| e.as_array().is_none_or(|a| !a.is_empty()))
+        if let Some(errors) = data
+            .get("errors")
+            .filter(|e| e.as_array().is_none_or(|a| !a.is_empty()))
         {
             return Err(format!("GraphQL 오류: {errors}"));
         }
-        let conn = &data["data"]["repository"]["pullRequest"]["reviews"];
-        for node in conn["nodes"].as_array().into_iter().flatten() {
-            out.push(json!({
-                "body": node["body"],
-                "html_url": node["url"],
-                "user": {"login": node["author"]["login"]},
-                "submitted_at": node["submittedAt"],
-                "updated_at": node["updatedAt"],
-            }));
-        }
-        if !conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false) {
+        let (nodes, has_next, next) = parse_graphql_reviews_page(&data)?;
+        out.extend(nodes);
+        if !has_next {
             break;
         }
-        let Some(next) = conn["pageInfo"]["endCursor"].as_str() else {
-            break;
-        };
-        cursor = Some(next.to_string());
+        cursor = next;
     }
     Ok(out)
 }
@@ -617,7 +907,9 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
         .map(pct_encode)
         .collect::<Vec<_>>()
         .join("/");
-    let items = gh_get_all(&format!("repos/{repo_path}/issues?state=all&since={since_q}"))?;
+    let items = gh_get_all(&format!(
+        "repos/{repo_path}/issues?state=all&since={since_q}"
+    ))?;
     for item in items {
         let Some(number) = issue_number(&item) else {
             collected.warnings.push(format!(
@@ -628,17 +920,19 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
         };
         let is_pr = item.get("pull_request").is_some();
         let thread = format!("{} #{number}", if is_pr { "PR" } else { "issue" });
-        collected.posts.extend(posts_from_issue(&item, since, &thread));
-        for comment in
-            gh_get_all(&format!("repos/{repo_path}/issues/{number}/comments?since={since_q}"))?
-        {
+        collected
+            .posts
+            .extend(posts_from_issue(&item, since, &thread));
+        for comment in gh_get_all(&format!(
+            "repos/{repo_path}/issues/{number}/comments?since={since_q}"
+        ))? {
             if let Some(post) = posts_from_comment(&comment, since, &thread, "comment") {
                 collected.posts.push(post);
             }
         }
         if is_pr {
             let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-            let mut reviews = if graphql_ok {
+            let reviews = if graphql_ok {
                 match gh_graphql_reviews(owner, name, number) {
                     Ok(reviews) => reviews,
                     Err(e) => {
@@ -657,9 +951,9 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
                     collected.posts.push(post);
                 }
             }
-            for comment in
-                gh_get_all(&format!("repos/{repo_path}/pulls/{number}/comments?since={since_q}"))?
-            {
+            for comment in gh_get_all(&format!(
+                "repos/{repo_path}/pulls/{number}/comments?since={since_q}"
+            ))? {
                 if let Some(post) = posts_from_comment(&comment, since, &thread, "inline") {
                     collected.posts.push(post);
                 }
@@ -783,7 +1077,10 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     println!("측정 {now}, 저장소 {repo}, since {since_iso}");
-    println!("{:<12} {:<20} {:>6} {:>4} {:>3}", "스레드", "대상", "에이전트", "사람", "계");
+    println!(
+        "{:<12} {:<20} {:>6} {:>4} {:>3}",
+        "스레드", "대상", "에이전트", "사람", "계"
+    );
     if let Some(rows) = res["rows"].as_array() {
         for r in rows {
             println!(
@@ -838,6 +1135,7 @@ mod tests {
                 body: "@Alice 확인".into(),
                 kind: "comment".into(),
                 url: "u1".into(),
+                agent_ctx: None,
             },
             Post {
                 thread: "PR #1".into(),
@@ -845,6 +1143,7 @@ mod tests {
                 body: "@alice 다시 확인".into(),
                 kind: "comment".into(),
                 url: "u2".into(),
+                agent_ctx: None,
             },
         ];
         let res = audit_posts(&posts);
@@ -854,7 +1153,10 @@ mod tests {
     #[test]
     fn korean_particles_and_trailing_hyphen_keep_the_login() {
         // GitHub 은 `@alice님` 처럼 뒤에 한글 조사가 붙어도 멘션으로 만든다.
-        assert_eq!(extract_mentions("@alice님 확인 부탁드립니다"), vec!["alice"]);
+        assert_eq!(
+            extract_mentions("@alice님 확인 부탁드립니다"),
+            vec!["alice"]
+        );
         assert_eq!(extract_mentions("@alice의 의견"), vec!["alice"]);
         assert_eq!(extract_mentions("@alice- 확인"), vec!["alice"]);
         // 하이픈이 로그인 안에 있으면 그대로 둔다.
@@ -904,8 +1206,14 @@ mod tests {
 
     #[test]
     fn is_agent_recognizes_owner_agent_signatures_only_in_tail() {
-        assert!(is_agent("Fnhid", "검토 결과입니다.\n\n_Claude (`Fnhid` agent)_"));
-        assert!(is_agent("srain0626", "수정 완료.\n\n_Codex (`srain0626` agent)_"));
+        assert!(is_agent(
+            "Fnhid",
+            "검토 결과입니다.\n\n_Claude (`Fnhid` agent)_"
+        ));
+        assert!(is_agent(
+            "srain0626",
+            "수정 완료.\n\n_Codex (`srain0626` agent)_"
+        ));
         assert!(is_agent(
             "user",
             "ok\n_Generated by [Claude Code](https://claude.ai/code)_"
@@ -915,7 +1223,10 @@ mod tests {
 
     #[test]
     fn is_agent_recognizes_generated_and_written_signatures() {
-        assert!(is_agent("someuser", "본문입니다.\n\n_Generated by GemBridge_"));
+        assert!(is_agent(
+            "someuser",
+            "본문입니다.\n\n_Generated by GemBridge_"
+        ));
         assert!(is_agent("someuser", "본문입니다.\n\n_Generated by Muse_"));
         assert!(is_agent("someuser", "본문입니다.\n\n_Written by Muse_"));
         assert!(!is_agent(
@@ -953,6 +1264,7 @@ mod tests {
             body: "확인 부탁드립니다 @Alice\n\n_Generated by GemBridge_".into(),
             kind: "comment".into(),
             url: "u1".into(),
+            agent_ctx: None,
         }];
         let res = audit_posts(&posts);
         assert_eq!(res["rows"][0]["agent"], 1);
@@ -968,6 +1280,7 @@ mod tests {
             body: "확인 부탁드립니다 @Alice".into(),
             kind: "comment".into(),
             url: "u1".into(),
+            agent_ctx: None,
         }];
         let res = audit_posts(&posts);
         assert!(res["violations"].as_array().unwrap().is_empty());
@@ -989,7 +1302,8 @@ mod tests {
             "updated_at": "2026-12-10T01:00:00Z",
         });
         assert!(in_window(&item, since));
-        let older = json!({"created_at": "2026-12-09T23:00:00Z", "updated_at": "2026-12-09T23:00:00Z"});
+        let older =
+            json!({"created_at": "2026-12-09T23:00:00Z", "updated_at": "2026-12-09T23:00:00Z"});
         assert!(!in_window(&older, since));
     }
 
@@ -1061,7 +1375,10 @@ mod tests {
     fn repo_and_values_are_validated_and_encoded() {
         assert_eq!(pct_encode("a b&c#d"), "a%20b%26c%23d");
         assert_eq!(pct_encode("../x"), "..%2Fx");
-        assert_eq!(pct_encode("2026-12-10T00:00:00Z"), "2026-12-10T00%3A00%3A00Z");
+        assert_eq!(
+            pct_encode("2026-12-10T00:00:00Z"),
+            "2026-12-10T00%3A00%3A00Z"
+        );
         assert!(validate_repo("owner/repo").is_ok());
         assert!(validate_repo("owner/repo&x=1").is_err());
         assert!(validate_repo("owner/repo/extra").is_err());
@@ -1071,7 +1388,10 @@ mod tests {
     #[test]
     fn option_values_and_format_are_validated() {
         assert_eq!(run(&["--repo".into()]), 2);
-        assert_eq!(run(&["--repo".into(), "owner/repo".into(), "--since".into()]), 2);
+        assert_eq!(
+            run(&["--repo".into(), "owner/repo".into(), "--since".into()]),
+            2
+        );
         assert_eq!(
             run(&[
                 "--repo".into(),
@@ -1091,5 +1411,120 @@ mod tests {
             ]),
             2
         );
+    }
+}
+
+// ---- #878 회귀 시험: mention-audit ----
+#[cfg(test)]
+mod tests_878 {
+    use super::*;
+
+    #[test]
+    fn title_mention_inherits_agent_signature_from_body() {
+        let since = parse_ts("2026-12-10T00:00:00Z").unwrap();
+        let item = json!({
+            "number": 9,
+            "title": "@alice 제목 멘션",
+            "body": "본문입니다.\n\n_Generated by Muse_",
+            "html_url": "u",
+            "user": {"login": "someone"},
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z",
+        });
+        let posts = posts_from_issue(&item, since, "issue #9");
+        let res = audit_posts(&posts);
+        assert_eq!(res["rows"][0]["agent"], 1, "{res}");
+        assert_eq!(res["rows"][0]["human"], 0, "{res}");
+        assert_eq!(res["violations"].as_array().unwrap().len(), 1, "{res}");
+    }
+
+    #[test]
+    fn repo_dot_components_are_rejected() {
+        for bad in ["../..", "a/..", "./repo", "a/.", "owner/..", "../owner"] {
+            assert!(validate_repo(bad).is_err(), "{bad:?} 가 통과함");
+        }
+        assert!(validate_repo("owner/repo.js").is_ok());
+    }
+
+    #[test]
+    fn malformed_graphql_review_pages_are_errors_not_silent_partial() {
+        // pullRequest null
+        let null_pr = json!({"data": {"repository": {"pullRequest": null}}});
+        assert!(parse_graphql_reviews_page(&null_pr).is_err());
+        // nodes 가 배열이 아님
+        let bad_nodes = json!({"data": {"repository": {"pullRequest": {"reviews": {"nodes": {}, "pageInfo": {"hasNextPage": false}}}}}});
+        assert!(parse_graphql_reviews_page(&bad_nodes).is_err());
+        // hasNextPage 인데 endCursor 없음
+        let no_cursor = json!({"data": {"repository": {"pullRequest": {"reviews": {"nodes": [], "pageInfo": {"hasNextPage": true}}}}}});
+        assert!(parse_graphql_reviews_page(&no_cursor).is_err());
+        // 정상 페이지
+        let ok = json!({"data": {"repository": {"pullRequest": {"reviews": {
+            "nodes": [{"body": "hi", "url": "u", "author": {"login": "a"}, "submittedAt": "t", "updatedAt": "t"}],
+            "pageInfo": {"hasNextPage": false}
+        }}}}});
+        let (nodes, has_next, next) = parse_graphql_reviews_page(&ok).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(!has_next);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn bot_target_mentions_keep_bot_suffix_and_self_mentions_are_excluded() {
+        assert_eq!(
+            extract_mentions("@dependabot[bot] 확인"),
+            vec!["dependabot[bot]"]
+        );
+        assert_eq!(
+            extract_mentions("@Dependabot[BOT]님"),
+            vec!["dependabot[bot]"]
+        );
+        assert_eq!(extract_mentions("@renovate[bot]x"), Vec::<String>::new());
+        let posts = vec![Post {
+            thread: "PR #1".into(),
+            author: "dependabot[bot]".into(),
+            body: "@dependabot[bot] 업데이트\n\n_Generated by Muse_".into(),
+            kind: "comment".into(),
+            url: "u".into(),
+            agent_ctx: None,
+        }];
+        let res = audit_posts(&posts);
+        assert!(res["violations"].as_array().unwrap().is_empty(), "{res}");
+    }
+
+    #[test]
+    fn html_quoted_attrs_code_pre_and_inline_code_comments_are_handled() {
+        assert_eq!(
+            extract_mentions("<a title=\"x>@alice\">본문 @bob</a>"),
+            vec!["bob"]
+        );
+        assert_eq!(
+            extract_mentions("<code>@alice</code> <pre>\n@carol\n</pre> @bob"),
+            vec!["bob"]
+        );
+        // 인라인 코드 안의 `<!--` 가 뒤 멘션을 지우면 안 된다.
+        assert_eq!(extract_mentions("`<!--` @bob"), vec!["bob"]);
+        // 빈 줄을 건너 인라인 코드 쌍을 만들면 안 된다.
+        assert_eq!(
+            extract_mentions("`[x]\n\n@bob` @carol"),
+            vec!["bob", "carol"]
+        );
+        // HTML 주석 안 펜스 표시가 펜스를 열면 안 된다.
+        assert_eq!(extract_mentions("<!--\n```\n-->\n@bob"), vec!["bob"]);
+        assert_eq!(
+            extract_mentions("<!--\n```\n@alice\n```\n-->\n@bob"),
+            vec!["bob"]
+        );
+    }
+
+    #[test]
+    fn agent_signature_requires_trimmed_line_and_ignores_fenced_example() {
+        assert!(is_agent("someone", "본문\n\n_Generated by Muse_   "));
+        assert!(is_agent("someone", "본문\n\n_Generated by Muse_\t"));
+        assert!(!is_agent("someone", "```\n_Generated by Muse_\n```\n"));
+        assert!(!is_agent(
+            "someone",
+            "~~~md\n_Claude (`someone` agent)_\n~~~"
+        ));
+        assert!(is_agent("someone", "본문\n\n_Generated by Muse_"));
     }
 }
