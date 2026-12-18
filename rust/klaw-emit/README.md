@@ -178,8 +178,8 @@ klaw-emit shards --mods MODS.json --out OUT
   목록 일곱 개(`farkas` = `fconf`)를 한 줄에 하나씩 `json.dumps(…, ensure_ascii=False)` 한 것(`a_full` 등을 **지우지 않은** 원래 dict).
   `certs` 의 한 줄은 `[a, b]`.
 - `checks` 출력: `OUT/lean/KLawC/Checks/{W,Z,P,C,F,R,I,S,V,K,Q,T}NNNN.lean`(바뀐 것만 씀), 남은 낡은 `Checks/*.lean` 지우기,
-  `OUT/check_symbols.json`(파이썬처럼 늘 다시 씀). stdout: `{"mods": [...], "certs_ok": N, "certs_skipped": M, "res_skipped": R}` (R = 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수)
-  (파이썬 반환값 `(mods, len(certs_ok), len(certs) - len(certs_ok))`).
+  `OUT/check_symbols.json`(파이썬처럼 늘 다시 씀). stdout: `{"mods": [...], "certs_ok": N, "certs_skipped": M, "certs_over_cap": A, "certs_convert_failed": B, "certs_sat": S, "res_skipped": R}` (R = 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수; M = A + B, S 는 성공 반환에서 늘 0)
+  (파이썬 반환값 `(mods, len(certs_ok), len(certs) - len(certs_ok))`). 풀이기가 `NormSatCert::Sat`(배타가 아닌 쌍)를 내면 그 `certs.jsonl` 줄 번호와 함께 오류로 끝나고 `checks` 는 실패합니다(#954). `certs_over_cap` 은 원자 상한(`ATOM_CAP`) 초과, `certs_convert_failed` 는 `from_norm_pair` 변환 실패로 건너뛴 쌍 수입니다.
 - `--mutations FILE`: 파이썬 `emit_checks` 가 받은 dict 를 고치는 일(`c["lean"] = …`, 충돌의 `c["cover"] = …`)을
   `[목록 이름, 줄 번호(0부터), {키: 값}]` JSONL 로, 파이썬이 고치는 순서대로 씁니다. 목록 이름은
   `conflicts`, `qconf`, `typing`, `res_pairs`, `fines`, `farkas`. 해소 쌍이 어느 갈래(F·R·I·S·V)에도 안 들거나
