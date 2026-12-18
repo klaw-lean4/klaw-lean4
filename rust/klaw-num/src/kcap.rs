@@ -48,10 +48,10 @@ re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
 re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
 // 법인용 위치 하나와 그 뒤의 연쇄(`및 제6조`, `및 제2항`, `, 제3호` …).
 const LOC1: &str = r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?";
-const LOC_CHAIN: &str = r"(?:\s*(?:및|,)\s*(?:제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?|제\d+항|제\d+호(?:의\d+)?))*";
+const LOC_CHAIN: &str = r"(?:\s*(?:및|,|[·ㆍ・]|또는|와|과)\s*(?:제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?|제\d+항(?:\s*제\d+호(?:의\d+)?)?|제\d+호(?:의\d+)?))*";
 re!(lawref, format!(r"(?<![가-힣」])(?:동)?법\s*({})({})", LOC1, LOC_CHAIN));
-re!(chain_tok_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?|제(\d+)항|제(\d+)호(?:의(\d+))?");
-re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?(?=$|[^가-힣]|에서|으로|에|의|은|는|이|가|을|를|도|만|와|과|로|부터|까지|및|또는|제)");
+re!(chain_tok_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?|제(\d+)항(?:\s*제(\d+)호(?:의(\d+))?)?|제(\d+)호(?:의(\d+))?");
+re!(same_rx, r"같은\s*(조(?=$|[^가-힣]|에서|에|의|는|가|를|도|만|와|로|부터|까지|및|또는|제)|호(?=$|[^가-힣]|에서|에|의|는|가|를|도|만|와|로|부터|까지|및|또는|제)|항(?=$|[^가-힣]|에서|으로|에|의|은|이|을|도|만|과|부터|까지|및|또는|제))(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?(?=$|[^가-힣]|에서|으로|에|의|은|는|이|가|을|를|도|만|와|과|로|부터|까지|및|또는|제)");
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
 re!(more_para_rx, r"제(\d+)항");
 re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
@@ -63,7 +63,7 @@ re!(v_won, format!("({})원", NUMK));
 // '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
 // #611 후속: '초과하여'·'초과한'·'이상인'·'이상이며' 같은 활용형도 창 끝에서 잡는다.
 // '초과하지 아니하고'는 꼬리 어형이 달라 여기서 잡히지 않는다(하한이 없는 문장이므로 맞다).
-re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|하는|한|으로서|이며|인|이면|이라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
+re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|하는|한|으로서|이며|이고|인|이면|이라도)*(?:\s*의?\s*범위)?(?:\s*(?:에서|에서도|안에서|내에서))*\s*,?\s*$", val()));
 re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
 re!(malhaedoe_rx, r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+");
@@ -130,7 +130,7 @@ pub struct Cap {
 /// 한도 이름 뒤에 올 수 있는 경계. 닫는 따옴표·`인`·`만`·`부터`를 포함한다(#867).
 /// #871 재리뷰: `인`·`만`은 뒤 경계까지 보고 `부`는 `부터` 전체를 봐서
 /// `기준인원`·`기준부분`·`기준만료` 같은 낱말 중간에서 통과하지 않는다.
-const W_END: &str = r##"(?:[을를이가은는의과와으로에도및\s,.)」”"'』》]|인(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|만|와|과|부터|까지|및|또는|경우)|만(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|와|과|부터|까지|및|또는)|부터)"##;
+const W_END: &str = r##"(?:[을를이가은는의과와로에도및\s,.)」”"'』》]|으로|인(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|만|와|과|부터|까지|및|또는|경우)|만(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|와|과|부터|까지|및|또는)|부터)"##;
 
 fn caps_rx(what: &str) -> Re {
     let w = w_pat(what);
@@ -474,9 +474,13 @@ pub fn assignments(text: &str) -> Vec<(String, Loc, String)> {
         for &lc in &locs {
             out.push((w0.clone(), lc, g3.clone()));
         }
+        let last_art = locs.last().copied().unwrap_or(base).0;
         for (idx, para_s) in caps.into_iter().enumerate() {
-            let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()]).unwrap_or(crate::laws::INVALID_CODE);
-            out.push((strip(pieces[idx + 1]).to_string(), (base.0, pn, 0), g3.clone()));
+            let pn = match int_sat(&para_s["제".len()..para_s.len() - "항".len()]) {
+                Some(p) if p > 0 => p,
+                _ => crate::laws::INVALID_CODE,
+            };
+            out.push((strip(pieces[idx + 1]).to_string(), (last_art, pn, 0), g3.clone()));
         }
     }
     out
@@ -689,21 +693,39 @@ pub type Def = (String, Option<Loc>, Option<String>, Option<&'static str>);
 
 /// 법 인용의 뒤 연쇄(`및 제6조`, `및 제2항`, `, 제3호` …)를 위치들로 푼다(#867).
 fn chain_locs(base: Loc, chain: &str) -> Vec<Loc> {
-    let (a, p, _) = base;
+    let (mut cur_a, mut cur_p, _) = base;
     let mut out = Vec::new();
+    let parse_item = |ix: &str, sub_opt: Option<&str>| -> i64 {
+        let Some(iv) = int_sat(ix) else {
+            return crate::laws::INVALID_CODE;
+        };
+        match sub_opt {
+            None => encode_item(iv, 0),
+            Some(s) => match int_sat(s) {
+                Some(sv) => encode_item(iv, sv),
+                None => crate::laws::INVALID_CODE,
+            },
+        }
+    };
     for m in chain_tok_rx().finditer(chain) {
         if m.g(1).is_some() {
-            out.push(loc(m.all()));
+            let l = loc(m.all());
+            cur_a = l.0;
+            cur_p = l.1;
+            out.push(l);
         } else if let Some(x) = m.g(6) {
-            let pn = int_sat(x).unwrap_or(crate::laws::INVALID_CODE);
-            out.push((a, if pn > 0 { pn } else { crate::laws::INVALID_CODE }, 0));
-        } else if let Some(x) = m.g(7) {
-            let iv = int_sat(x).unwrap_or(crate::laws::INVALID_CODE);
-            let sub = match m.g(8) {
-                None => 0,
-                Some(s) => int_sat(s).unwrap_or(crate::laws::INVALID_CODE),
+            let pn = match int_sat(x) {
+                Some(p) if p > 0 => p,
+                _ => crate::laws::INVALID_CODE,
             };
-            out.push((a, p, encode_item(iv, sub)));
+            let it = match m.g(7) {
+                None => 0,
+                Some(ix) => parse_item(ix, m.g(8)),
+            };
+            cur_p = pn;
+            out.push((cur_a, pn, it));
+        } else if let Some(x) = m.g(9) {
+            out.push((cur_a, cur_p, parse_item(x, m.g(10))));
         }
     }
     out
@@ -776,7 +798,10 @@ pub fn definitions(text: &str) -> Vec<Def> {
                         "조" => {
                             let para = match r.g(2) {
                                 None => p,
-                                Some(x) => int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
+                                Some(x) => match int_sat(x) {
+                                    Some(pn) if pn > 0 => pn,
+                                    _ => crate::laws::INVALID_CODE,
+                                },
                             };
                             let item = if r.g(3).is_some() {
                                 item_of(&r)
@@ -887,8 +912,8 @@ fn item_caps(head_text: &str, items: &[(i64, &str)], what: &str) -> ItemCapsResu
         if lo.1 > hi.1 {
             return ItemCapsResult::Bad("itemCapShape");
         }
-        let base = rm_ws(m.gs(1));
-        let pre = if base.is_empty() { String::new() } else { format!("{}의", base) };
+        let base = strip(m.gs(1)).to_string();
+        let pre = if rm_ws(&base).is_empty() { String::new() } else { format!("{}의", base) };
         out.push((code, iv.0, lo.0, vec![(false, false, lo.1), (true, false, hi.1)], iv.1, pre));
     }
     if out.is_empty() {
@@ -1054,7 +1079,18 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
             } else {
                 parent.dup_paras.contains(&(la, lp))
             }
-            || (li != 0 && parent.dup_items.contains(&(la, lp, li)))
+            || (li != 0
+                && if lp == 0 {
+                    parent.dup_items.iter().any(|&(ac, _, ic)| ac == la && ic == li)
+                } else {
+                    parent.dup_items.contains(&(la, lp, li))
+                })
+    };
+    let parent_dup_any_item = |la: i64, lp: i64| -> bool {
+        parent
+            .dup_items
+            .iter()
+            .any(|&(ac, pc, _)| ac == la && (lp == 0 || pc == lp))
     };
     let dunits = units(dec);
     for (art, para, item, text) in &dunits {
@@ -1087,7 +1123,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                         }
                     }
                 }
-                if ic.len() == 1 && !parent_dup_loc(la, lp, li) {
+                if ic.len() == 1 && !parent_dup_loc(la, lp, li) && !parent_dup_any_item(la, lp) {
                     pair_items(
                         ic.pop().unwrap(),
                         dec,
@@ -1589,7 +1625,8 @@ pub fn write_outputs(
         }
         None => None,
     };
-    let lean_remove = lean_text.is_none() && old_lean.is_some();
+    let lean_exists = old_lean.is_some() || std::fs::symlink_metadata(lean_path).is_ok();
+    let lean_remove = lean_text.is_none() && lean_exists;
     let caps_write: Option<&str> = if old_caps.as_deref() == Some(caps_text) {
         None
     } else {
@@ -1648,8 +1685,8 @@ pub fn write_outputs(
             return Err(e);
         }
     }
-    for p in [lean_path, caps_path] {
-        if p.exists() {
+    for (p, touched) in [(lean_path, lean_done), (caps_path, caps_tmp.is_some())] {
+        if touched {
             if let Some(dir) = p.parent() {
                 let dir = if dir.as_os_str().is_empty() {
                     std::path::Path::new(".")

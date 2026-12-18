@@ -205,11 +205,23 @@ impl Law {
             // #817: 실제 법령 XML 에도 원문자 중복으로 같은 항 번호가 있으므로 패닉 대신 경고하고
             // `dup_paras` 에 기록하며, 삭제되지 않은 사본이 하나라도 있으면 삭제된 항으로 치지 않는다.
             // #828 재리뷰: 중복 판정은 삭제되지 않은 항 사본끼리만 센다(삭제+현행 공존은 모호하지 않다).
+            let title = s_of(a.get("title"), "조 title");
             let mut seen_paras: HashSet<i64> = HashSet::new();
             let mut non_deleted_paras: HashSet<i64> = HashSet::new();
             let mut cand_deleted_paras: Vec<i64> = Vec::new();
             for p in raw_paras {
                 let no = i_of(p.get("no"), "항 번호");
+                let ptext_ref = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                let raw_items = arr(p.get("items"), "항 items");
+                for it in raw_items {
+                    let ino = i_of(it.get("no"), "호 번호");
+                    if ino < 1000 {
+                        panic!("호 번호(no)가 표현할 수 없는 위치다: {}", ino);
+                    }
+                }
+                if no < 0 || (no == 0 && !(ptext_ref.is_empty() && !raw_items.is_empty())) {
+                    panic!("항 번호(no)가 표현할 수 없는 위치다: {}", no);
+                }
                 if !deleted
                     && !skeleton_skip
                     && !truthy(p.get("deleted"))
@@ -293,7 +305,7 @@ impl Law {
             }
             articles.push(Article {
                 code,
-                title: s_of(a.get("title"), "조 title"),
+                title,
                 text,
                 deleted,
                 paras,

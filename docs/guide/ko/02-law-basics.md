@@ -5,7 +5,7 @@ lang: ko
 title: 법령의 기초
 summary: 법을 공부한 적이 없는 독자를 위해 법령의 위계, 조·항·호·목 구조, 인용·준용·위임·정의·단서 같은 개념을 klaw가 다루는 범위 안에서 설명합니다.
 updated: 2026-12-18
-basis_commit: 238337ad7d01
+basis_commit: c7389bf8dd31
 sources:
   - lean/KLawC/Core/Level.lean
   - rust/klaw-build/src/main.rs

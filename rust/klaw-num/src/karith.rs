@@ -216,7 +216,7 @@ re!(won_full, r"(.+)원");
 re!(eq_sign, r"[=＝]");
 re!(layout_rx, r"[┌┐└┘├┤│─]");
 re!(cap_letter, r"[A-Z]");
-re!(numish, r"[\d.,%]+");
+re!(numish, r"[\d.,%％]+");
 re!(dot_end, r"\d\.$");
 re!(unwrap1, r"(?<=[가-힣])│\s*│(?=[가-힣])");
 re!(unwrap2, r"\s*│\s*│\s*");
@@ -287,11 +287,47 @@ fn split_keep<'t>(r: &Re, s: &'t str) -> Vec<&'t str> {
     out
 }
 
-/// 이름 조각을 변수 토큰으로. 읽을 것이 없으면 `operand` 오류.
+/// 깨진 숫자 토큰(`1.2.3`, `1,2,3`, `1.2.3％`, `1.2.3퍼센트`, `100분의1.2.3`)이나
+/// 절단된 식 참조 조각(`금액⟦E`, `금액⟧`)인지 본다(#867).
+fn is_broken_num_or_ref(t: &str) -> bool {
+    let t = strip(t);
+    if t.contains('⟦') || t.contains('⟧') {
+        return true;
+    }
+    let is_d = |c: char| klaw_xml::py::decimal_value(c).is_some();
+    let core = t.strip_suffix("퍼센트").unwrap_or(t);
+    if core.chars().any(is_d)
+        && core.chars().all(|c| is_d(c) || c.is_whitespace() || matches!(c, '.' | ',' | '_' | '%' | '％'))
+        && number(t).is_none()
+    {
+        return true;
+    }
+    let compact = rm_ws(t);
+    if let Some((lhs, rhs)) = compact.split_once("분의") {
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs.chars().all(|c| is_d(c) || matches!(c, '.' | ',' | '_' | '십' | '백' | '천' | '만'))
+            && rhs.chars().all(|c| is_d(c) || matches!(c, '.' | ',' | '_'))
+            && number(t).is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 이름 조각을 변수 토큰으로. 읽을 것이 없으면 `operand` 오류, 깨진 숫자·참조 조각은 `token` 오류.
 fn push_name(out: &mut Vec<Tok>, name: &str) -> Result<(), &'static str> {
-    let v = name_of(strip(name));
+    let raw = strip(name);
+    if is_broken_num_or_ref(raw) {
+        return Err("token");
+    }
+    let v = name_of(raw);
     if v.is_empty() {
         return Err("operand");
+    }
+    if is_broken_num_or_ref(&v) {
+        return Err("token");
     }
     out.push(Tok::Val(E::Var(v)));
     Ok(())
@@ -331,11 +367,6 @@ pub fn tokens_ex(s: &str, exprs: Option<&[Parsed]>) -> Result<Vec<Tok>, &'static
             out.push(Tok::Val(number(t).ok_or("token")?));
         } else if eq_sign().is_search(t) {
             return Err("token");
-        } else if t.chars().any(|c| c.is_ascii_digit())
-            && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '_' | '%'))
-        {
-            // #867: `1.2.3`·`1,2,3` 같은 깨진 숫자 토큰을 변수명으로 승격하지 않는다.
-            return Err("token");
         } else if eref().is_search(t) {
             let mut last = 0;
             for r in eref().finditer(t) {
@@ -348,6 +379,8 @@ pub fn tokens_ex(s: &str, exprs: Option<&[Parsed]>) -> Result<Vec<Tok>, &'static
             if !strip(&t[last..]).is_empty() {
                 push_name(&mut out, &t[last..])?;
             }
+        } else if is_broken_num_or_ref(t) {
+            return Err("token");
         } else {
             push_name(&mut out, t)?;
         }
@@ -804,13 +837,15 @@ pub fn variables(e: Option<&E>) -> Vec<String> {
 
 // ------------------------------------------------------------ 말로 된 식
 fn nump() -> String {
-    format!(r"(?P<n>{}|{}\s*원|\d+(?:\.\d+)?)(?![\d.])", RATE_TOK, NUMK)
+    format!(r"(?P<n>{}|(?<![가-힣\d])[십백천만조억]+\s*원|{}\s*원|\d+(?:\.\d+)?)(?![\d.])", RATE_TOK, NUMK)
 }
 
 fn phrase_rxs() -> &'static Vec<(&'static str, Re)> {
     static R: std::sync::OnceLock<Vec<(&'static str, Re)>> = std::sync::OnceLock::new();
     R.get_or_init(|| {
         let n = nump();
+        // 복합 명사 앞 수식 어절: 조사(`수수료는`)·관형절(`산정한`)·조문 인용(`제1항에`)·비숫자+숫자(`해당 100만원`)는 앞 문장 성분이므로 묶지 않는다.
+        let mod_word = r"(?!(?:제\d+(?:조|항|호)|[가-하]목|(?:및|또는|그리고|다만|그러나|각각|이|그|저|각|경우|때)(?=\s)|\S*(?:은|는|을|를|에|할|에서|에게|으로|부터|까지|이다|이며|이고|이나|따라|따른|의하여|의한|관하여|관한|대하여|대한|정하는|정한|산정한|계산한|해당하는|상당하는|규정한|부과한|징수한|납부한|지급한|고시한|공고한|하여야)(?=\s)|(?!\d)\S+\s+\d))[^\s의,.;:()\n]+";
         vec![
             ("mul", Re::new(&format!(r"(?P<x>\S+?)에\s*{}\s*(?:을|를)\s*곱한\s*(?P<w>금액|값|수)", n))),
             ("sub", Re::new(&format!(r"(?P<x>\S+?)에서\s*{}\s*(?:을|를)\s*(?:뺀|차감한|공제한)\s*(?P<w>금액|값|수)", n))),
@@ -821,8 +856,8 @@ fn phrase_rxs() -> &'static Vec<(&'static str, Re)> {
             (
                 "mul",
                 Re::new(&format!(
-                    r"(?P<x>[^\s의,.;:()\n]+(?:\s+[^\s의,.;:()\n]+){{0,2}})의\s*(?P<n>{})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))",
-                    RATE_TOK
+                    r"(?P<x>(?:{}\s+){{0,2}}[^\s의,.;:()\n]+)의\s*(?P<n>{})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))",
+                    mod_word, RATE_TOK
                 )),
             ),
         ]
@@ -865,13 +900,19 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
                     None => continue,
                 }
             } else {
-                if x.contains('⟦') {
+                if x.contains('⟦') || x.contains('⟧') {
                     continue;
                 }
                 let nm = name_of(x);
-                // #867: `100원에 2를 곱한 금액` 의 왼쪽 숫자 리터럴을 변수로 승격하지 않는다.
+                if nm.is_empty() {
+                    continue;
+                }
+                // #867: `100원에 2를 곱한 금액` 의 왼쪽 숫자 리터럴을 변수로 승격하지 않고,
+                // 깨진 숫자(`1.2.3`)·절단된 참조도 변수로 승격하지 않는다.
                 if let Some(num) = number(&nm) {
                     num
+                } else if is_broken_num_or_ref(&nm) || !sane(&nm) {
+                    continue;
                 } else {
                     E::Var(nm)
                 }

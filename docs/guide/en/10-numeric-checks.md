@@ -5,7 +5,7 @@ lang: en
 title: Numeric Checks
 summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
 updated: 2026-12-18
-basis_commit: 238337ad7d01
+basis_commit: c7389bf8dd31
 sources:
   - rust/klaw-norm/src/main.rs
   - rust/klaw-num/src/kfine.rs

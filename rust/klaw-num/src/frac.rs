@@ -91,7 +91,11 @@ impl Frac {
         let n = self.n.abs();
         let d = &self.d;
         let k: i64 = 55 + d.bits() as i64 - n.bits() as i64;
-        let (num, den) = if k >= 0 { (n << (k as usize), d.clone()) } else { (n, d << ((-k) as usize)) };
+        let (num, den) = if k >= 0 {
+            (&n << (k as usize), d.clone())
+        } else {
+            (n.clone(), d << ((-k) as usize))
+        };
         let (q, r) = num.div_rem(&den);
         let extra = q.bits() as i64 - 53;
         assert!(extra >= 1);
@@ -123,15 +127,14 @@ impl Frac {
             let v = f64::from_bits(((exp as u64) << 52) | frac);
             return if neg { -v } else { v };
         }
-        // e < -1074: 비정규 구간. e < -1127 이면 최소 비정규수의 절반보다 작아 0 이다.
-        if e < -1127 {
+        // e < -1074: 비정규 구간. 53비트 가수 m 을 다시 반올림하면 2단계 반올림(double rounding)으로
+        // 절반 경계 근처 값이 어긋나므로, 원 분수 n/d 를 최소 비정규 단위(2^-1074)로 한 번만 반올림한다.
+        if (n.bits() as i64) - (d.bits() as i64) < -1076 {
             return if neg { -0.0 } else { 0.0 };
         }
-        let shift = (-e - 1074) as usize;
-        let q2: BigInt = &m >> shift;
-        let rem: BigInt = &m - (&q2 << shift);
-        let half2: BigInt = BigInt::one() << (shift - 1);
-        let up2 = match rem.cmp(&half2) {
+        let (q2, r2) = (&n << 1074usize).div_rem(d);
+        let two_r2: BigInt = &r2 << 1usize;
+        let up2 = match two_r2.cmp(d) {
             Ordering::Greater => true,
             Ordering::Less => false,
             Ordering::Equal => q2.is_odd(),

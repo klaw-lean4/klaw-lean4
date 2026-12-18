@@ -222,31 +222,39 @@ fn main() {
             // #817: 빈 줄도 한 줄로 답한다(입력 줄 수와 출력 줄 수가 어긋나지 않게).
             // #867: UTF-8 이 아닌 줄이 있어도 패닉으로 배치 전체를 무너뜨리지 않고 그 줄만 오류로 답한다.
             let mut reader = std::io::stdin().lock();
-            let mut lines: Vec<Result<String, String>> = Vec::new();
+            let mut win: Vec<Result<String, String>> = Vec::with_capacity(4096);
             let mut buf: Vec<u8> = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if buf.last() == Some(&b'\n') {
-                            buf.pop();
-                            if buf.last() == Some(&b'\r') {
+            let mut eof = false;
+            while !eof {
+                win.clear();
+                while win.len() < 4096 {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            if buf.last() == Some(&b'\n') {
                                 buf.pop();
+                                if buf.last() == Some(&b'\r') {
+                                    buf.pop();
+                                }
+                            }
+                            match std::str::from_utf8(&buf) {
+                                Ok(s) => win.push(Ok(s.to_string())),
+                                Err(e) => win.push(Err(format!("UTF-8: {}", e))),
                             }
                         }
-                        match std::str::from_utf8(&buf) {
-                            Ok(s) => lines.push(Ok(s.to_string())),
-                            Err(e) => lines.push(Err(format!("UTF-8: {}", e))),
+                        Err(e) => {
+                            eprintln!("표준입력 읽기 실패: {}", e);
+                            std::process::exit(1);
                         }
                     }
-                    Err(e) => {
-                        eprintln!("표준입력 읽기 실패: {}", e);
-                        std::process::exit(1);
-                    }
                 }
-            }
-            for win in lines.chunks(4096) {
+                if win.is_empty() {
+                    break;
+                }
                 let res: Vec<String> = pool.install(|| {
                     win.par_iter()
                         .map(|line| match line {

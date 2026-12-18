@@ -5,7 +5,7 @@ lang: ko
 title: 수치 검사
 summary: 수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 특칙·원칙 비율 요건 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.
 updated: 2026-12-18
-basis_commit: 238337ad7d01
+basis_commit: c7389bf8dd31
 sources:
   - rust/klaw-norm/src/main.rs
   - rust/klaw-num/src/kfine.rs
