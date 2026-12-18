@@ -86,8 +86,8 @@
     },
     {
       "basis_commit": {
-        "en": "2d5c41d4b3e9",
-        "ko": "2d5c41d4b3e9"
+        "en": "6169bc8bbdd0",
+        "ko": "6169bc8bbdd0"
       },
       "files": {
         "en": "docs/guide/en/02-law-basics.md",
@@ -130,8 +130,8 @@
         "ko": "법령의 기초"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
@@ -513,8 +513,8 @@
     },
     {
       "basis_commit": {
-        "en": "2794f58",
-        "ko": "2794f58"
+        "en": "6169bc8bbdd0",
+        "ko": "6169bc8bbdd0"
       },
       "files": {
         "en": "docs/guide/en/10-numeric-checks.md",
@@ -640,8 +640,8 @@
     },
     {
       "basis_commit": {
-        "en": "55930bd8ac31",
-        "ko": "55930bd8ac31"
+        "en": "6169bc8bbdd0",
+        "ko": "6169bc8bbdd0"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
@@ -685,8 +685,8 @@
         "ko": "생성되는 Lean 코드 읽는 법"
       },
       "updated": {
-        "en": "2026-12-16",
-        "ko": "2026-12-16"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
