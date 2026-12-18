@@ -543,21 +543,32 @@ pub fn box_lines(bx: &str) -> Option<Vec<String>> {
             lines.push("├".to_string());
             continue;
         }
-        if !ln.starts_with('│') {
+        if !ln.starts_with('│') && !ln.starts_with('┃') {
             // #867: 상자 테두리 줄이 아닌데 `│` 로 시작하지 않는 내용 줄(`- D`)은
             // 조용히 건너뛰지 않고 칸이 갈린 상자처럼 다룬다(이유 `table`).
-            if ln.chars().all(|c| matches!(c, '─' | '━' | '┐' | '┘' | '┌' | '└' | '├' | '┤' | '┬' | '┴' | '┼' | '│')) {
+            // #871 재리뷰: 공백이 섞인 구분선과 굵은 선 `┃` 도 테두리로 본다.
+            if ln.chars().all(|c| {
+                c.is_whitespace()
+                    || matches!(c, '─' | '━' | '┐' | '┘' | '┌' | '└' | '├' | '┤' | '┬' | '┴' | '┼' | '│' | '┃' | '┠' | '┨')
+            }) {
                 continue;
             }
             return None;
         }
         let inner0 = corner_tail().sub(ln, "");
-        let inner = strip(&inner0).trim_matches('│');
+        let inner = strip(&inner0).trim_matches(['│', '┃']);
+        // #871 재리뷰: 굵은 구분선(`┃━━━┃`)은 식 본문이 아니라 절 구분자다.
+        if inner.chars().filter(|c| matches!(c, '━' | '─')).count() >= 3
+            && inner.chars().all(|c| matches!(c, '━' | '─') || c.is_whitespace())
+        {
+            lines.push(if inner.contains('━') { "├".to_string() } else { "─".to_string() });
+            continue;
+        }
         if frac_line().is_full(inner) {
             lines.push("─".to_string());
             continue;
         }
-        if inner.contains('│') {
+        if inner.contains('│') || inner.contains('┃') {
             return None;
         }
         lines.push(strip(inner).to_string());

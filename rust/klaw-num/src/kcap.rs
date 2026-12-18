@@ -35,6 +35,15 @@ fn phrase_alt() -> String {
     phrases().into_iter().map(|x| x.0).collect::<Vec<_>>().join("|")
 }
 const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
+/// 한도 문구와 위임 문구 사이 구간(#871 재리뷰). 조 번호(`법 제5조에 따라`)처럼
+/// 숫자가 끼는 정상 문구는 받되, 다른 금액·비율 문구는 삼키지 않는다.
+/// 예전 `[^.\d]` 는 숫자 전체를 막아 조 번호가 낀 문구를 통째로 떨어뜨렸다.
+fn cap_gap(n: usize) -> String {
+    format!(
+        r"(?:(?!\d[\d,]*(?:\.\d+)?\s*(?:천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?\s*원|\d[\d,]*\s*[천만]?\s*분\s*의|\d+(?:\.\d+)?\s*(?:퍼센트|%|％))[^.]){{0,{}}}?",
+        n
+    )
+}
 re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
 re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
 // 법인용 위치 하나와 그 뒤의 연쇄(`및 제6조`, `및 제2항`, `, 제3호` …).
@@ -66,8 +75,8 @@ re!(item_no_rx, r"^\d+(?:의\d+)?\.\s*");
 re!(proviso_rx, r"[.,]?\s*다만\s*,");
 re!(paren_rx, r"\([^()]*\)");
 re!(item_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(?:부터|에서)\s*({})\s*까지\s*\.?", val(), val()));
-re!(final_rx, format!(r"({})\s*({})([^.\d]{{0,60}}?)대통령령(?:으로|이)\s*정한다", val(), phrase_alt()));
-re!(obj_rx, format!(r"({})\s*({})([^.\d]{{0,60}}?)대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt()));
+re!(final_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정한다", val(), phrase_alt(), cap_gap(60)));
+re!(obj_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt(), cap_gap(60)));
 re!(subj_rx, r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s");
 re!(art_head_rx, r"^제\d+조(?:의\d+)?\([^)]*\)\s*");
 re!(rate_noun_end_rx, r"(?:요율|비율|금액)$");
@@ -118,15 +127,18 @@ pub struct Cap {
     pub start: usize,
 }
 
-/// 한도 이름 뒤에 올 수 있는 글자. 닫는 따옴표·`인`·`만`·`부터`를 포함한다(#867).
-const W_END: &str = r##"[을를이가은는의과와으로에도및\s,.)」”"'』》인만부]"##;
+/// 한도 이름 뒤에 올 수 있는 경계. 닫는 따옴표·`인`·`만`·`부터`를 포함한다(#867).
+/// #871 재리뷰: `인`·`만`은 뒤 경계까지 보고 `부`는 `부터` 전체를 봐서
+/// `기준인원`·`기준부분`·`기준만료` 같은 낱말 중간에서 통과하지 않는다.
+const W_END: &str = r##"(?:[을를이가은는의과와으로에도및\s,.)」”"'』》]|인(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|만|와|과|부터|까지|및|또는|경우)|만(?=$|[^가-힣]|으로|로|에|은|는|이|가|을|를|도|와|과|부터|까지|및|또는)|부터)"##;
 
 fn caps_rx(what: &str) -> Re {
     let w = w_pat(what);
     Re::new(&format!(
-        r"({})\s*({})[^.\d]{{0,40}}?{}\s*{}(?={}|$)",
+        r"({})\s*({}){}{}\s*{}(?={}|$)",
         val(),
         phrase_alt(),
+        cap_gap(40),
         DELEG,
         w,
         W_END
@@ -136,10 +148,11 @@ fn caps_rx(what: &str) -> Re {
 fn caps_rr_rx(what: &str) -> Re {
     let w = w_pat(what);
     Re::new(&format!(
-        r"({})\s*(?:부터|에서)\s*{}\s*까지의\s*범위{}[^.\d]{{0,40}}?{}\s*{}(?={}|$)",
+        r"({})\s*(?:부터|에서)\s*{}\s*까지의\s*범위{}{}{}\s*{}(?={}|$)",
         val(),
         upto(),
         IN,
+        cap_gap(40),
         DELEG,
         w,
         W_END
@@ -1478,6 +1491,16 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 /// `text` 를 담은 임시 파일을 대상과 같은 디렉터리에 만들어 동기화한다(교체 전 단계).
 fn prepare_temp(path: &std::path::Path, text: &str) -> std::io::Result<std::path::PathBuf> {
+    prepare_temp_with_perm(path, text, None)
+}
+
+/// 권한을 따로 받아 임시 파일을 만든다. 대상이 이미 지워진 뒤 되돌릴 때
+/// 옛 파일 권한을 되살리려고 둔다(#871 재리뷰).
+fn prepare_temp_with_perm(
+    path: &std::path::Path,
+    text: &str,
+    keep_perm: Option<std::fs::Permissions>,
+) -> std::io::Result<std::path::PathBuf> {
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "파일 이름이 없는 경로")
     })?;
@@ -1486,10 +1509,12 @@ fn prepare_temp(path: &std::path::Path, text: &str) -> std::io::Result<std::path
         _ => std::path::Path::new("."),
     };
     std::fs::create_dir_all(dir)?;
-    let perm = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .map(|m| m.permissions());
+    let perm = keep_perm.or_else(|| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.permissions())
+    });
     let mut opened = None;
     for _ in 0..64 {
         let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1548,6 +1573,11 @@ pub fn write_outputs(
         }
     }
     let old_lean = read_old(lean_path)?;
+    // #871 재리뷰: 삭제 경로에서 되돌릴 때 옛 권한을 되살리려고 지우기 전에 보관한다.
+    let old_lean_perm = std::fs::symlink_metadata(lean_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions());
     let old_caps = read_old(caps_path)?;
     let lean_write: Option<&str> = match lean_text {
         Some(t) => {
@@ -1605,7 +1635,7 @@ pub fn write_outputs(
             let _ = std::fs::remove_file(tmp);
             if lean_done {
                 let restore = match &old_lean {
-                    Some(old) => prepare_temp(lean_path, old).and_then(|tp| {
+                    Some(old) => prepare_temp_with_perm(lean_path, old, old_lean_perm.clone()).and_then(|tp| {
                         std::fs::rename(&tp, lean_path).map_err(|e| {
                             let _ = std::fs::remove_file(&tp);
                             e
@@ -1894,6 +1924,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 내용\n");
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "교체 뒤 기존 파일 권한을 잃음");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #871 재리뷰: 대상이 이미 지워진 뒤 되돌릴 때도 보관한 옛 권한을 되살린다.
+    #[test]
+    fn prepare_temp_with_perm_restores_deleted_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("klaw-num-871-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("Caps.lean");
+        std::fs::write(&p, "옛 내용\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let perm = std::fs::metadata(&p).unwrap().permissions();
+        std::fs::remove_file(&p).unwrap();
+        let tmp = prepare_temp_with_perm(&p, "옛 내용\n", Some(perm)).unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o751, "삭제 뒤 되돌리기에서 옛 권한을 잃음");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

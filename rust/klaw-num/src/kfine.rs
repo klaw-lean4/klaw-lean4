@@ -28,7 +28,7 @@ fn won_end_ok(text: &str, end: usize) -> bool {
     }
     for w in [
         "에서", "으로", "이나", "이면", "이고", "이든", "이다", "이지", "이상", "이하", "이내", "미만", "초과", "상당",
-        "정도", "가량", "부터", "까지", "마다", "짜리", "어치",
+        "정도", "가량", "부터", "까지", "마다", "짜리", "어치", "뿐", "밖에", "만큼",
     ] {
         if rest.starts_with(w) {
             return true;
@@ -205,7 +205,13 @@ fn neg_before(text: &str, pos: usize) -> bool {
                     return false;
                 }
                 // 글머리 '-': 뒤 문맥이 감액을 말할 때만 음수 부호로 본다.
-                let ctx = &text[pos..fwd(text, pos, 40)];
+                // #871 재리뷰: 콜론·문장 경계 뒤 다른 절의 `삭제`(`- 100만원 이하: 제1호 규정을
+                // 삭제한 경우`)는 금액 감액이 아니므로 경계 앞까지만 본다.
+                let raw_ctx = &text[pos..fwd(text, pos, 40)];
+                let ctx = match raw_ctx.find([':', '：', ';', '；', '.', '。', '\n']) {
+                    Some(i) => &raw_ctx[..i],
+                    None => raw_ctx,
+                };
                 ["감액", "감소", "차감", "공제", "할인", "줄인", "줄여", "깎", "삭제"]
                     .iter()
                     .any(|w| ctx.contains(w))
