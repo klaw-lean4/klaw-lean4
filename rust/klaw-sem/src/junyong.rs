@@ -1187,7 +1187,7 @@ mod tests {
         )
         .unwrap();
         let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
         let e = edge(json!({}));
         assert_eq!(propagate(&[e.clone()], &src_laws, &HashMap::new(), &env).unwrap(), 1);
         let shard = std::fs::read_dir(dir.join("shards")).unwrap().next().unwrap().unwrap().path();
