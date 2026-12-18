@@ -30,6 +30,52 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: klaw-sem run|ord-deleg|chains|penalty|version ... (src/main.rs 머리말 참고)";
 
+/// 레코드 색인 파일 잠금. 공유 심링크 `out/sem` 환경에서 병렬 실행이 색인을
+/// 통째로 덮어써 서로의 갱신을 잃지 않도록, 저장 직전 최신 색인을 다시 읽어
+/// 내 변경(삽입·삭제)만 합치는 구간을 직렬화한다.
+struct IndexLock(Option<File>);
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(f) = &self.0 {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            unsafe {
+                let _ = flock(f.as_raw_fd(), 8);
+            }
+        }
+    }
+}
+
+fn lock_rec_index(sem_dir: &Path) -> IndexLock {
+    let path = sem_dir.join("_rec_index.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|e| die(&format!("rec index lock {}: {e}", path.display())));
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        loop {
+            if unsafe { flock(f.as_raw_fd(), 2) } == 0 {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                die(&format!("rec index lock {}: {e}", path.display()));
+            }
+        }
+    }
+    IndexLock(Some(f))
+}
+
 /// 명령별 옵션표: (이름, 값이 필요한가)
 const RUN_OPTS: &[(&str, bool)] = &[
     ("laws", true),
@@ -600,20 +646,41 @@ fn cleanup_shards(dir: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
+/// 레코드 캐시 파일이 실제로 현재 입력의 ver·sha·csig 와 맞는 내용인지 읽어서 확인한다 (#911).
+/// 색인과 파일 존재만 보면 다른 빌드가 덮어쓴 파일이나 버전이 다른 파일을 자기 해시의 캐시로 읽고,
+/// 워커의 `read_rec` 는 `ver` 불일치로 `None` 을 돌려주어 다시 계산하면서도 `rec_todo` 에 없어
+/// 새 캐시를 영영 쓰지 못하는 반복 미스가 생긴다.
+fn rec_file_matches(
+    path: &Path,
+    ver: &klaw_rec::recpkl::P,
+    sha: &klaw_rec::recpkl::P,
+    csig: &klaw_rec::recpkl::P,
+) -> bool {
+    let Ok(data) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(klaw_rec::recpkl::P::Tuple(t)) = klaw_rec::recpkl::loads(&data) else {
+        return false;
+    };
+    t.len() == 5 && &t[0] == ver && &t[1] == sha && &t[2] == csig
+}
+
 /// 다시 분석해야 하는지: 색인이 맞고 레코드 파일과 sem 캐시가 모두 있어야 재사용한다 (#760).
+#[allow(clippy::too_many_arguments)]
 fn rec_hit(
     vol: bool,
     idx: &klaw_rec::recpkl::Index,
     rec_dir: &Path,
     sem_dir: &Path,
     lid: &str,
+    ver: &klaw_rec::recpkl::P,
     sha: &klaw_rec::recpkl::P,
     cs: &klaw_rec::recpkl::P,
     sig: &klaw_rec::recpkl::P,
 ) -> bool {
     !vol
         && idx.map.get(lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]))
-        && klaw_rec::recpkl::rec_path(rec_dir, lid).exists()
+        && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), ver, sha, cs)
         && sem_dir.join(format!("{lid}.jsonl")).exists()
 }
 
@@ -728,7 +795,7 @@ fn cmd_run(o: Opts) {
                 }
             };
             let sig = klaw_rec::recpkl::P::Str(format!("{}{}", sem::law_input_sig(&l), opt_sig_text(&rec_sig)));
-            let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, &sha, &cs, &sig);
+            let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, ver, &sha, &cs, &sig);
             let is_todo = match &given {
                 Some(g) => g.contains(&lid) || !hit,
                 None => !hit,
@@ -886,39 +953,59 @@ fn cmd_run(o: Opts) {
     let t_sem = t0.elapsed().as_secs_f64();
     // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣고, 실패한 법령의 구버전 레코드 캐시·색인은 즉시 제거한다 (#490).
     // 입력에서 사라진 법령의 색인 항목과 레코드 파일도 함께 정리한다 (#760).
-    if let (true, Some(mut idx)) = (writing_rec, rec_index.take()) {
-        let mut dirty = false;
+    if let (true, Some(idx0)) = (writing_rec, rec_index.take()) {
+        // 내 변경을 삽입·삭제로 모아 둔다. 저장할 때 잠금 아래에서 최신 색인을
+        // 다시 읽어 합치므로, 병렬 실행이 그 사이 넣은 항목을 덮어쓰지 않는다.
+        let mut drops: Vec<String> = Vec::new();
+        let mut inserts: Vec<(String, klaw_rec::recpkl::P)> = Vec::new();
         for lid in rec_drop.drain(..) {
             let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
-            if idx.map.shift_remove(&lid).is_some() {
-                dirty = true;
-            }
+            drops.push(lid);
         }
         for (lid, (sha, cs, sig)) in rec_meta.drain() {
             if !errors.contains_key(&lid) {
-                idx.map.insert(lid, klaw_rec::recpkl::P::Tuple(vec![sha, cs, sig]));
-                dirty = true;
+                inserts.push((lid, klaw_rec::recpkl::P::Tuple(vec![sha, cs, sig])));
             } else {
                 let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
-                if idx.map.shift_remove(&lid).is_some() {
-                    dirty = true;
-                }
+                drops.push(lid);
             }
         }
         for lid in errors.keys() {
             let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, lid));
-            if idx.map.shift_remove(lid).is_some() {
-                dirty = true;
+            drops.push(lid.clone());
+        }
+        // 영속 캐시를 out/sem 심링크로 공유하는 빌드라면 내 입력에 없는 법령의 레코드를 지우지
+        // 않는다. 부분 입력 빌드가 다른 빌드가 쓰는 공용 캐시를 비워 버리기 때문이다 (#911).
+        let shared_sem = std::fs::symlink_metadata(&sem_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !drops.is_empty() || !inserts.is_empty() || !shared_sem {
+            let _index_lock = lock_rec_index(&sem_dir);
+            let mut idx = klaw_rec::recpkl::Index::load(&rec_index_path, &idx0.ver);
+            let mut dirty = false;
+            for lid in &drops {
+                if idx.map.shift_remove(lid).is_some() {
+                    dirty = true;
+                }
             }
-        }
-        let gone: Vec<String> = idx.map.keys().filter(|k| !all_ids.contains(*k)).cloned().collect();
-        for lid in gone {
-            let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
-            idx.map.shift_remove(&lid);
-            dirty = true;
-        }
-        if dirty {
-            idx.save(&rec_index_path).unwrap_or_else(|e| die(&format!("rec index: {e}")));
+            for (lid, v) in inserts {
+                if idx.map.get(&lid) != Some(&v) {
+                    idx.map.insert(lid, v);
+                    dirty = true;
+                }
+            }
+            if !shared_sem {
+                let gone: Vec<String> =
+                    idx.map.keys().filter(|k| !all_ids.contains(*k)).cloned().collect();
+                for lid in gone {
+                    let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
+                    idx.map.shift_remove(&lid);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                idx.save(&rec_index_path).unwrap_or_else(|e| die(&format!("rec index: {e}")));
+            }
         }
     }
     // 템플릿은 run_sem 이 끝날 때까지 것만(파이썬은 준용 옮기기 전에 _knp_cache.pkl 을 쓴다)

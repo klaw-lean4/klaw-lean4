@@ -5,7 +5,7 @@
 //! 모두 임시 폴더에 두고, `systemctl`·`df`·`git`·`klaw-tools`·`curl` 은 `PATH` 에 둔
 //! 모의 스크립트로 바꾼다.
 
-use klaw_ops::{parse_json, JVal};
+use klaw_ops::{flock_exclusive, parse_json, JVal};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -667,6 +667,34 @@ fn status_nan_threshold_is_config_error_735() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("설정 오류"));
+}
+
+/// #911: 잠금을 얻기 전에 상태 파일을 읽으면, 먼저 잠금을 잡은 쪽이 쓴 새 상태를
+/// 나중 쪽이 자기 낡은 사본으로 덮어쓴다. 잠금 실패 시 상태를 읽지도 쓰지도 않고 물러나야 한다.
+#[test]
+fn status_check_acquires_lock_before_reading_state_911() {
+    let fx = status_fx("lock-before-read", &[], &[], false);
+    fx.write_env("status.env", "DISKS=/\n");
+    let state_path = fx.home().join(".local/state/klaw/status.json");
+    fs::write(&state_path, "{not json").unwrap();
+    let lock_path = fx.home().join(".local/state/klaw/status.lock");
+    let lf = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    flock_exclusive(&lf).unwrap();
+    let out = run_status(&fx, &["--check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "잠금을 얻지 못했으면 상태 파일을 읽기 전에 물러나야 함: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("다른 상태 점검"), "{stdout}");
+    drop(lf);
 }
 
 #[test]

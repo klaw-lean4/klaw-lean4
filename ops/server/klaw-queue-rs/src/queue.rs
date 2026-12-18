@@ -377,7 +377,9 @@ impl Queue {
             .append(true)
             .open(&path)
             .expect("mutex 파일 열기 실패");
-        let _ = flock_blocking(&file, LOCK_EX);
+        // 잠금을 얻지 못한 채 임계구역에 들어가면 입장·dedup·완료 기록이 조용히 경합한다 (#911).
+        flock_blocking(&file, LOCK_EX)
+            .unwrap_or_else(|e| panic!("뮤텍스 잠금 실패 {}: {e}", path));
         MutexGuard { _file: file }
     }
 
@@ -987,11 +989,11 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
 }
 
 fn write_locked(path: &Path, head: &str, data: &Value) -> std::io::Result<File> {
+    // 잠금 전에 절단하지 않는다: 다른 프로세스가 잠금을 잡고 읽는 중일 수 있다 (#911).
     let mut f = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .truncate(true)
         .open(path)?;
     flock_blocking(&f, LOCK_EX)?;
     rewrite_file(&mut f, head, data)?;
