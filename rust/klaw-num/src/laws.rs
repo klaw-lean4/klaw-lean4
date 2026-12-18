@@ -6,10 +6,17 @@ use crate::re;
 use serde_json::Value;
 
 #[derive(Debug, Default)]
+pub struct Sub {
+    pub text: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct Item {
     pub no: i64,
     pub text: String,
-    pub subs: Vec<String>,
+    pub deleted: bool,
+    pub subs: Vec<Sub>,
 }
 
 #[derive(Debug, Default)]
@@ -52,10 +59,13 @@ pub struct Law {
     pub codes_sorted: Vec<i64>,
 }
 
-fn s_of(v: Option<&Value>) -> String {
+/// 문자열 칸. 없거나 null 이면 빈 문자열, 그 밖의 형이면 멈춘다(#754).
+/// 손상된 입력을 빈 문자열로 바꾸면 빈 법령·빈 조가 성공 처리되어 과태료·한도 검사가 통째로 빠진다.
+fn s_of(v: Option<&Value>, what: &str) -> String {
     match v {
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
+        Some(other) => panic!("{} 이(가) 문자열이 아니다: {}", what, other),
     }
 }
 
@@ -70,31 +80,34 @@ fn i_of(v: Option<&Value>, what: &str) -> i64 {
     }
 }
 
-/// 파이썬 truthiness
+/// 파이썬 truthiness. 숫자는 0 만 거짓이다(#754).
+/// 예전에는 글자에서 `-`·`0`·`.` 만 지워 참거짓을 봐서 `0e10`·`0.0e5` 가 참이 됐다.
 fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.to_string().trim_start_matches('-').trim_matches(|c| c == '0' || c == '.') != "",
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(o)) => !o.is_empty(),
     }
 }
 
-fn arr(v: Option<&Value>) -> &[Value] {
+/// 배열 칸. 없거나 null 이면 빈 목록, 배열이 아니면 멈춘다(#754).
+fn arr<'a>(v: Option<&'a Value>, what: &str) -> &'a [Value] {
     match v {
+        None | Some(Value::Null) => &[],
         Some(Value::Array(a)) => a,
-        _ => &[],
+        Some(other) => panic!("{} 이(가) 배열이 아니다: {}", what, other),
     }
 }
 
 fn para_array_has_text(ps: &[Value]) -> bool {
     ps.iter().any(|p| {
         p.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
-            || arr(p.get("items")).iter().any(|it| {
+            || arr(p.get("items"), "항 items").iter().any(|it| {
                 it.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
-                    || arr(it.get("subs"))
+                    || arr(it.get("subs"), "호 subs")
                         .iter()
                         .any(|s| s.get("text").and_then(|x| x.as_str()).is_some_and(|t| !t.is_empty()))
             })
@@ -110,29 +123,32 @@ impl Law {
         let context = truthy(v.get("context"));
         let mut articles = Vec::new();
         let mut codes_sorted = Vec::new();
-        for a in arr(v.get("articles")) {
+        for a in arr(v.get("articles"), "articles") {
             let code = i_of(a.get("code"), "조 번호");
             codes_sorted.push(code);
             let fine_text = match a.get("fine_text") {
                 Some(Value::Object(ft)) if !ft.is_empty() => {
-                    let all = s_of(ft.get("all"));
-                    let ps = arr(ft.get("paras"))
+                    let all = s_of(ft.get("all"), "fine_text.all");
+                    let ps = arr(ft.get("paras"), "fine_text.paras")
                         .iter()
                         .map(|p| {
                             let p = p.as_array().expect("fine_text.paras 는 [항, 본문]");
-                            (i_of(p.first(), "fine_text 항"), s_of(p.get(1)))
+                            (i_of(p.first(), "fine_text 항"), s_of(p.get(1), "fine_text 본문"))
                         })
                         .collect();
                     Some((all, ps))
                 }
-                _ => None,
+                None | Some(Value::Null) => None,
+                Some(Value::Object(_)) => None,
+                Some(other) => panic!("fine_text 이(가) 객체가 아니다: {}", other),
             };
             let text = match a.get("text") {
+                None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
-                _ => None,
+                Some(other) => panic!("조 text 이(가) 문자열이 아니다: {}", other),
             };
             let deleted = truthy(a.get("deleted"));
-            let raw_paras = arr(a.get("paras"));
+            let raw_paras = arr(a.get("paras"), "조 paras");
             // 문맥 골격(`context: true`)에서 조·항·호·목 본문이 모두 비어 있으면
             // `codes_sorted` 와 `fine_text` 만 보존하고 빈 `Para`/`Item` 트리는 적재하지 않는다 (#576).
             if context && text.as_deref().unwrap_or("").is_empty() && !para_array_has_text(raw_paras) {
@@ -152,21 +168,28 @@ impl Law {
                 .iter()
                 .map(|p| Para {
                     no: i_of(p.get("no"), "항 번호"),
-                    text: s_of(p.get("text")),
+                    text: s_of(p.get("text"), "항 text"),
                     deleted: truthy(p.get("deleted")),
-                    items: arr(p.get("items"))
+                    items: arr(p.get("items"), "항 items")
                         .iter()
                         .map(|it| Item {
                             no: i_of(it.get("no"), "호 번호"),
-                            text: s_of(it.get("text")),
-                            subs: arr(it.get("subs")).iter().map(|s| s_of(s.get("text"))).collect(),
+                            text: s_of(it.get("text"), "호 text"),
+                            deleted: truthy(it.get("deleted")),
+                            subs: arr(it.get("subs"), "호 subs")
+                                .iter()
+                                .map(|s| Sub {
+                                    text: s_of(s.get("text"), "목 text"),
+                                    deleted: truthy(s.get("deleted")),
+                                })
+                                .collect(),
                         })
                         .collect(),
                 })
                 .collect();
             articles.push(Article {
                 code,
-                title: s_of(a.get("title")),
+                title: s_of(a.get("title"), "조 title"),
                 text,
                 deleted,
                 paras,
@@ -177,13 +200,13 @@ impl Law {
         let annexes = if context {
             Vec::new()
         } else {
-            arr(v.get("annexes"))
+            arr(v.get("annexes"), "annexes")
                 .iter()
                 .map(|x| Annex {
                     kind: i_of(x.get("kind"), "별표 구분"),
                     code: i_of(x.get("code"), "별표 번호"),
-                    title: s_of(x.get("title")),
-                    text: s_of(x.get("text")),
+                    title: s_of(x.get("title"), "별표 title"),
+                    text: s_of(x.get("text"), "별표 text"),
                 })
                 .collect()
         };
@@ -191,10 +214,11 @@ impl Law {
         codes_sorted.dedup();
         Law {
             id,
-            name: s_of(v.get("name")),
+            name: s_of(v.get("name"), "법령 name"),
             kind: match v.get("kind") {
                 Some(Value::String(s)) => Some(s.clone()),
-                _ => None,
+                None | Some(Value::Null) => None,
+                Some(other) => panic!("법령 kind 가 문자열이 아니다: {}", other),
             },
             context,
             articles,
@@ -204,7 +228,18 @@ impl Law {
     }
 }
 
+
 re!(heading, r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
+
+/// 조·호·별표의 갈래(`제N조의M`, `제N호의M`, `별표 N의M`)는 `N*1000 + M` 으로 인코딩한다.
+/// 1000 이상의 갈래를 그대로 더하면 `제1조의1000` 이 `제2조` 와 같은 코드가 되어 없는 위치가 생기므로,
+/// 호 갈래(#611)와 같은 상한을 조·별표에도 둔다(#754).
+pub const BRANCH_MAX: i64 = 999;
+
+pub fn encode_branch(no: i64, sub: i64) -> i64 {
+    let sub = if (0..=BRANCH_MAX).contains(&sub) { sub } else { 0 };
+    no.saturating_mul(1000).saturating_add(sub)
+}
 
 /// klawc.units: (조, 항, 호, 본문)
 pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
@@ -220,7 +255,11 @@ pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
-                out.push((a.code, p.no, it.no, format!("{} {}", it.text, it.subs.join(" "))));
+                if it.deleted {
+                    continue;
+                }
+                let subs: Vec<&str> = it.subs.iter().filter(|s| !s.deleted).map(|s| s.text.as_str()).collect();
+                out.push((a.code, p.no, it.no, format!("{} {}", it.text, subs.join(" "))));
             }
         }
     }

@@ -4,21 +4,25 @@
 //!                [--junyong JUNYONG.jsonl] [--knp KNP.jsonl] [--json orjson|std] [--jobs N] [--window N]
 //!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE] [--knp-collect FILE]
 //!                [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json]
-//!                [--penalty FILE] [--penalty-stats FILE] [--ord-deleg-only]
+//!                [--penalty FILE] [--penalty-stats FILE] [--ord-deleg-only] [--ord-deleg FILE]
 //!                [--rec-ver JSON [--rec-todo IDS.json] [--rec-todo-out FILE]]
 //!   klaw-sem ord-deleg --laws LAWS.jsonl --out OUT
 //!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
 //!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]
 //!   klaw-sem version --ksem-dir DIR
+//!
+//! 옵션은 명령마다 정해진 표만 받는다(모르는 옵션·중복 옵션·값 자리의 옵션은 오류). 법령 JSONL 의
+//! `{"file","law":null,"err"}` 줄은 오류로 세고, 법령이 하나도 없으면 실패한다 (#760).
 
 use indexmap::IndexMap;
-use klaw_sem::chains::{delegation_chains, LawBrief};
+use klaw_sem::chains::{delegation_chains_with_report, LawBrief};
 use klaw_sem::pyjson::{self, Style};
 use klaw_sem::sem::{self, Env, WorkOut};
 use klaw_sem::total::{coverage, Counter, Total};
 use klaw_sem::{junyong, penalty};
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -26,49 +30,180 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: klaw-sem run|ord-deleg|chains|penalty|version ... (src/main.rs 머리말 참고)";
 
+/// 명령별 옵션표: (이름, 값이 필요한가)
+const RUN_OPTS: &[(&str, bool)] = &[
+    ("laws", true),
+    ("out", true),
+    ("version", true),
+    ("ksem-dir", true),
+    ("refs", true),
+    ("chains", true),
+    ("junyong", true),
+    ("knp", true),
+    ("json", true),
+    ("jobs", true),
+    ("window", true),
+    ("coverage", true),
+    ("typing", true),
+    ("report", true),
+    ("chains-out", true),
+    ("knp-collect", true),
+    ("kiwi-model", true),
+    ("kiwi-lib", true),
+    ("knp-templates", true),
+    ("knp-keep", true),
+    ("penalty", true),
+    ("penalty-stats", true),
+    ("ord-deleg", true),
+    ("ord-deleg-only", false),
+    ("rec-ver", true),
+    ("rec-todo", true),
+    ("rec-todo-out", true),
+];
+const ORD_DELEG_OPTS: &[(&str, bool)] = &[("laws", true), ("out", true)];
+const CHAINS_OPTS: &[(&str, bool)] = &[("laws", true), ("refs", true), ("out", true)];
+const PENALTY_OPTS: &[(&str, bool)] =
+    &[("laws", true), ("sem-dir", true), ("out", true), ("stats", true), ("jobs", true)];
+const VERSION_OPTS: &[(&str, bool)] = &[("ksem-dir", true)];
+
+fn run_spec() -> &'static [(&'static str, bool)] {
+    RUN_OPTS
+}
+fn penalty_spec() -> &'static [(&'static str, bool)] {
+    PENALTY_OPTS
+}
+fn chains_spec() -> &'static [(&'static str, bool)] {
+    CHAINS_OPTS
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("klaw-sem: {msg}");
     std::process::exit(2)
 }
 
-fn opts(args: &[String]) -> HashMap<String, String> {
-    let mut o = HashMap::new();
+type Opts = HashMap<String, String>;
+
+/// `--이름 값` 꼴만 받는다. 표에 없는 옵션·중복 옵션·값 자리에 온 옵션은 오류다 (#760).
+fn opts(args: &[String], spec: &[(&str, bool)]) -> Result<Opts, String> {
+    let mut o = Opts::new();
     let mut i = 0;
     while i < args.len() {
-        let k = args[i].strip_prefix("--").unwrap_or_else(|| die(USAGE)).to_string();
-        if k == "ord-deleg-only" {
-            o.insert(k, String::new());
-            i += 1;
-            continue;
+        let a = &args[i];
+        let k = match a.strip_prefix("--") {
+            Some(k) if !k.is_empty() => k,
+            _ => return Err(format!("옵션은 --이름 꼴이어야 합니다: {a}")),
+        };
+        let takes = match spec.iter().find(|(n, _)| *n == k) {
+            Some((_, t)) => *t,
+            None => return Err(format!("{USAGE} (알 수 없는 옵션: --{k})")),
+        };
+        if o.contains_key(k) {
+            return Err(format!("중복된 옵션: --{k}"));
         }
-        let v = args.get(i + 1).cloned().unwrap_or_else(|| die(USAGE));
-        o.insert(k, v);
-        i += 2;
+        if takes {
+            let v = match args.get(i + 1) {
+                Some(v) if !v.starts_with("--") => v.clone(),
+                Some(v) => return Err(format!("--{k} 의 값이 없습니다(값 자리에 옵션 {v})")),
+                None => return Err(format!("--{k} 의 값이 없습니다")),
+            };
+            o.insert(k.to_string(), v);
+            i += 2;
+        } else {
+            o.insert(k.to_string(), String::new());
+            i += 1;
+        }
     }
-    o
+    Ok(o)
 }
 
-/// 법령 JSONL 의 줄을 하나씩: `klaw-xml parse` 의 `{"file","law","err"}` 줄이면 law 를 꺼낸다(law 가 없으면 건너뜀).
-fn for_each_law(path: &str, mut f: impl FnMut(Value) -> bool) {
-    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("laws {path}: {e}"))));
-    for l in rd.lines() {
-        let l = l.expect("read laws");
+/// `run` 의 배타 옵션: `--version`/`--ksem-dir`, `--chains`/`--refs` (#760).
+fn validate_run(o: &Opts) -> Result<(), String> {
+    if o.contains_key("version") && o.contains_key("ksem-dir") {
+        return Err("--version 과 --ksem-dir 은 함께 쓸 수 없습니다".into());
+    }
+    if o.contains_key("chains") && o.contains_key("refs") {
+        return Err("--chains 와 --refs 는 함께 쓸 수 없습니다".into());
+    }
+    Ok(())
+}
+
+/// `--window`: 파싱 실패는 오류, 거대한 값은 배치 선할당 상한을 넘기지 않는다 (#760).
+fn parse_window(o: &Opts, default: usize) -> Result<usize, String> {
+    match o.get("window") {
+        None => Ok(default),
+        Some(x) => match x.parse::<usize>() {
+            Ok(0) => Err("--window 는 1 이상이어야 합니다".into()),
+            Ok(n) if n <= i64::MAX as usize => Ok(n),
+            Ok(_) => Err(format!("--window 가 너무 큽니다: {x}")),
+            Err(e) => Err(format!("--window N: {e}")),
+        },
+    }
+}
+
+/// `Vec::with_capacity` 로 미리 잡는 배치 크기 상한
+fn batch_capacity(window: usize) -> usize {
+    window.min(4096)
+}
+
+/// 법령 JSONL 훑기 결과: 읽은 법령 수, `law: null` 오류 줄 수, 첫 오류
+#[derive(Debug, Default, Clone)]
+struct LawScan {
+    laws: usize,
+    errs: usize,
+    first_err: Option<String>,
+}
+
+impl LawScan {
+    fn warn(&self, path: &str) {
+        if self.errs > 0 {
+            let first = self.first_err.as_deref().unwrap_or("");
+            eprintln!("klaw-sem: laws {path}: 법령 줄 오류 {}건(첫 오류 {first})", self.errs);
+        }
+    }
+}
+
+/// 법령 JSONL 의 줄을 하나씩: `klaw-xml parse` 의 `{"file","law","err"}` 줄이면 law 를 꺼낸다.
+/// `law` 가 null 이면 오류 줄로 세고, 법령이 하나도 없으면 실패한다 (#760).
+fn for_each_law(path: &str, mut f: impl FnMut(Value) -> bool) -> Result<LawScan, String> {
+    let file = File::open(path).map_err(|e| format!("laws {path}: {e}"))?;
+    let rd = BufReader::new(file);
+    let mut scan = LawScan::default();
+    for (n, l) in rd.lines().enumerate() {
+        let l = l.map_err(|e| format!("laws {path}: {e}"))?;
         if l.trim().is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| die(&format!("law json: {e}")));
-        let law = if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none() {
+        let v: Value =
+            serde_json::from_str(&l).map_err(|e| format!("law json ({}:{}): {e}", path, n + 1))?;
+        let law = if v.get("file").is_some() && v.get("law").is_some() {
             match v.get("law") {
-                Some(Value::Null) | None => continue,
+                Some(Value::Null) | None => {
+                    scan.errs += 1;
+                    if scan.first_err.is_none() {
+                        let f = v.get("file").and_then(|x| x.as_str()).unwrap_or("(file 없음)");
+                        let e = v.get("err").map(pyjson::std_string).unwrap_or_default();
+                        scan.first_err = Some(format!("{f}: {e}"));
+                    }
+                    continue;
+                }
                 Some(x) => x.clone(),
             }
         } else {
             v
         };
+        scan.laws += 1;
         if !f(law) {
             break;
         }
     }
+    if scan.laws == 0 {
+        return Err(format!(
+            "laws {path}: 법령이 하나도 없습니다(오류 줄 {}건{})",
+            scan.errs,
+            scan.first_err.as_ref().map(|e| format!(", 첫 오류 {e}")).unwrap_or_default()
+        ));
+    }
+    Ok(scan)
 }
 
 fn is_ctx(l: &Value) -> bool {
@@ -80,51 +215,110 @@ fn brief(l: &Value) -> LawBrief {
     LawBrief { id: klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)), name: os("name"), kind: os("kind"), context: is_ctx(l) }
 }
 
-fn read_briefs(path: &str) -> Vec<LawBrief> {
-    let mut v = vec![];
-    for_each_law(path, |l| {
-        v.push(brief(&l));
-        true
-    });
-    v
-}
-
-fn ref_pairs(path: &str) -> impl Iterator<Item = (Option<String>, Option<String>)> {
-    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("refs {path}: {e}"))));
-    rd.lines().filter_map(|l| {
-        let l = l.expect("read refs");
-        if l.trim().is_empty() {
-            return None;
+/// 법령 요약. id 가 경로로 쓰이므로 위험한 id 와 중복 id 는 오류다 (#760).
+fn read_briefs(path: &str) -> Result<Vec<LawBrief>, String> {
+    let mut v: Vec<LawBrief> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dup: Vec<String> = vec![];
+    let mut bad: Option<String> = None;
+    let scan = for_each_law(path, |l| {
+        let b = brief(&l);
+        if let Err(e) = klaw_sem::check_law_id(&b.id) {
+            bad = Some(e);
+            return false;
         }
-        let v: Value = serde_json::from_str(&l).expect("ref json");
-        let g = |k: &str| match v.get(k) {
-            Some(Value::String(s)) => Some(s.clone()),
-            _ => None,
-        };
-        Some((g("src"), g("dst")))
-    })
+        if !seen.insert(b.id.clone()) {
+            dup.push(b.id.clone());
+        }
+        v.push(b);
+        true
+    })?;
+    scan.warn(path);
+    if let Some(e) = bad {
+        return Err(e);
+    }
+    if !dup.is_empty() {
+        dup.sort();
+        dup.dedup();
+        return Err(format!(
+            "법령 id 가 중복됩니다({}건): {}",
+            dup.len(),
+            dup.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(v)
 }
 
-fn read_jsonl(path: &str) -> Vec<Value> {
-    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("{path}: {e}"))));
-    rd.lines().filter_map(|l| {
-        let l = l.expect("read");
-        if l.trim().is_empty() { None } else { Some(serde_json::from_str(&l).expect("json")) }
-    }).collect()
+/// refs JSONL → (src, dst). 비문자 값은 오류다(침묵 `None` 변환 금지, #760).
+fn ref_pairs(path: &str) -> Result<Vec<(Option<String>, Option<String>)>, String> {
+    let file = File::open(path).map_err(|e| format!("refs {path}: {e}"))?;
+    let mut out = vec![];
+    for (n, l) in BufReader::new(file).lines().enumerate() {
+        let l = l.map_err(|e| format!("refs {path}: {e}"))?;
+        if l.trim().is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_str(&l).map_err(|e| format!("ref json ({}:{}): {e}", path, n + 1))?;
+        let g = |k: &str| -> Result<Option<String>, String> {
+            match v.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(x) => Err(format!("refs {}:{}: {k} 가 문자열이 아닙니다: {x}", path, n + 1)),
+            }
+        };
+        out.push((g("src")?, g("dst")?));
+    }
+    Ok(out)
+}
+
+fn read_jsonl(path: &str) -> Result<Vec<Value>, String> {
+    let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = vec![];
+    for (n, l) in BufReader::new(file).lines().enumerate() {
+        let l = l.map_err(|e| format!("{path}: {e}"))?;
+        if l.trim().is_empty() {
+            continue;
+        }
+        out.push(serde_json::from_str(&l).map_err(|e| format!("{path}:{}: {e}", n + 1))?);
+    }
+    Ok(out)
+}
+
+fn read_json_object(path: &str, what: &str) -> Result<Map<String, Value>, String> {
+    let v: Value = serde_json::from_reader(BufReader::new(
+        File::open(path).map_err(|e| format!("{what} {path}: {e}"))?,
+    ))
+    .map_err(|e| format!("{what} json {path}: {e}"))?;
+    match v {
+        Value::Object(m) => Ok(m),
+        _ => Err(format!("{what} 는 JSON 객체여야 합니다: {path}")),
+    }
 }
 
 fn write_file(path: &str, b: &[u8]) {
     std::fs::write(path, b).unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }
 
-fn threads(o: &HashMap<String, String>) -> usize {
-    let jobs: usize = o.get("jobs").map(|x| x.parse().unwrap_or_else(|_| die("--jobs N"))).unwrap_or(0);
-    if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) }
+fn threads(o: &Opts) -> Result<usize, String> {
+    let jobs: usize = match o.get("jobs") {
+        None => 0,
+        Some(x) => x.parse().map_err(|e| format!("--jobs N: {e}"))?,
+    };
+    Ok(if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) })
+}
+
+/// 스레드풀 생성 실패를 무시하지 않는다 (#760).
+fn init_pool(nthreads: usize) {
+    if let Err(e) = rayon::ThreadPoolBuilder::new().num_threads(nthreads).build_global() {
+        die(&format!("스레드풀 {nthreads} 개를 만들 수 없습니다: {e}"));
+    }
 }
 
 /// 법령 순서대로 penalty_targets 를 돌려 (행, 집계) 를 쓴다
-fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Option<&str>, stats_out: Option<&str>) -> (usize, Value) {
-    let mut out: Option<BufWriter<File>> = rows_out.map(|p| BufWriter::new(File::create(p).unwrap_or_else(|e| die(&format!("{p}: {e}")))));
+fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Option<&str>, stats_out: Option<&str>) -> Result<(usize, Value), String> {
+    // 검증·계산이 끝나기 전에는 산출물을 건드리지 않는다: 중간 오류 시 부분 행·낡은 stats 조합이 남던 문제 (#760 리뷰)
+    let mut body: Vec<u8> = vec![];
     let mut st = Counter::default();
     let mut n = 0;
     let todo: Vec<&LawBrief> = briefs.iter().filter(|l| !l.context).collect();
@@ -138,56 +332,302 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
             })
             .collect();
         for r in res {
-            let (rows, c) = r.unwrap_or_else(|e| die(&format!("penalty_targets: {e}")));
+            let (rows, c) = r.map_err(|e| format!("penalty_targets: {e}"))?;
             for (k, v) in c.m.values() {
                 st.add(k, *v);
             }
             for row in rows {
                 n += 1;
-                if let Some(f) = out.as_mut() {
-                    f.write_all(&pyjson::line(&row, Style::Std)).unwrap();
-                }
+                body.extend_from_slice(&pyjson::line(&row, Style::Std));
             }
         }
     }
-    if let Some(mut f) = out {
-        f.flush().unwrap();
-    }
     let stats = Value::Object(st.m.values().map(|(k, v)| (klaw_sem::total::key_str(k), json!(v))).collect());
-    if let Some(p) = stats_out {
-        write_file(p, pyjson::std_string(&stats).as_bytes());
+    // 두 산출물 모두 임시 파일에 다 쓴 뒤 이름을 바꾼다
+    let mut tmps: Vec<(PathBuf, &str)> = vec![];
+    let write_tmp = |path: &str, bytes: &[u8]| -> Result<PathBuf, String> {
+        let tmp = PathBuf::from(format!("{path}.tmp-{}", std::process::id()));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut f = BufWriter::new(f);
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        Ok(tmp)
+    };
+    let staged = (|| -> Result<(), String> {
+        if let Some(p) = rows_out {
+            tmps.push((write_tmp(p, &body)?, p));
+        }
+        if let Some(p) = stats_out {
+            tmps.push((write_tmp(p, pyjson::std_string(&stats).as_bytes())?, p));
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        for (tmp, _) in &tmps {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(e);
     }
-    (n, stats)
+    // 교체 도중 실패하면 이미 바꾼 산출물을 옛 내용으로 되돌리고 남은 임시 파일을 지운다:
+    // 새 rows·옛 stats 조합과 임시 파일 잔류가 조용히 남지 않게 한다 (#760 리뷰).
+    // 옛 내용을 읽지 못하면 되돌릴 수 없는 덮어쓰기가 되므로 교체 전에 중단한다 (#760 리뷰).
+    let mut olds: Vec<Option<Vec<u8>>> = Vec::with_capacity(tmps.len());
+    for (_, p) in &tmps {
+        match std::fs::read(p) {
+            Ok(bytes) => olds.push(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => olds.push(None),
+            Err(e) => {
+                let mut notes: Vec<String> = vec![];
+                for (tmp, _) in &tmps {
+                    if let Err(e2) = std::fs::remove_file(tmp) {
+                        if e2.kind() != std::io::ErrorKind::NotFound {
+                            notes.push(format!("임시 파일 {} 삭제 실패: {e2}", tmp.display()));
+                        }
+                    }
+                }
+                if notes.is_empty() {
+                    return Err(format!("{p} 옛 내용 읽기 실패: {e}"));
+                }
+                return Err(format!("{p} 옛 내용 읽기 실패: {e}; {}", notes.join("; ")));
+            }
+        }
+    }
+    for (i, (tmp, p)) in tmps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, p) {
+            let mut notes: Vec<String> = vec![];
+            for (tmp2, _) in &tmps[i..] {
+                if let Err(e2) = std::fs::remove_file(tmp2) {
+                    if e2.kind() != std::io::ErrorKind::NotFound {
+                        notes.push(format!("임시 파일 {} 삭제 실패: {e2}", tmp2.display()));
+                    }
+                }
+            }
+            for ((_, p2), old) in tmps[..i].iter().zip(&olds[..i]).rev() {
+                let restored = match old {
+                    Some(bytes) => std::fs::write(p2, bytes),
+                    None => std::fs::remove_file(p2),
+                };
+                if let Err(e2) = restored {
+                    notes.push(format!("{p2} 롤백 실패: {e2}"));
+                }
+            }
+            if notes.is_empty() {
+                return Err(format!("{p}: {e}"));
+            }
+            return Err(format!("{p}: {e}; {}", notes.join("; ")));
+        }
+    }
+    Ok((n, stats))
 }
 
-fn write_ord_deleg(laws_path: &str, out: &Path) -> PathBuf {
-    std::fs::create_dir_all(out).unwrap_or_else(|e| die(&format!("{}: {e}", out.display())));
+/// 조례 위임 추출. 법령별 추출 오류를 버리지 않는다 (#760).
+/// 오류는 여기서 죽이지 않고 (법령 id, 메시지) 목록으로 돌려준다: `run` 본 처리가
+/// 같은 법령을 오류로 세어 보고서·옛 산출물 정리·종료 코드 1 계약을 지키게 하기
+/// 위해서다 (#816). 목록은 자르지 않는다(표본 절단은 찍을 때만 한다). 성공한
+/// 법령의 행은 오류가 있어도 쓴다. 입출력·주사 자체의 실패만 `Err` 다.
+fn write_ord_deleg(laws_path: &str, out: &Path) -> Result<(PathBuf, Vec<(String, String)>), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut ord_rows: Vec<(String, i64, i64, Value)> = Vec::new();
-    for_each_law(laws_path, |l| {
-        if let Ok(mut rs) = klaw_rec::rec::extract_ord_deleg_law(&l) {
-            ord_rows.append(&mut rs);
+    let mut errs: Vec<(String, String)> = vec![];
+    let scan = for_each_law(laws_path, |l| {
+        match klaw_rec::rec::extract_ord_deleg_law(&l) {
+            Ok(mut rs) => ord_rows.append(&mut rs),
+            Err(e) => {
+                errs.push((klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)), e));
+            }
         }
         true
-    });
+    })?;
+    scan.warn(laws_path);
     ord_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let ord_out = out.join("ordinance_delegations.jsonl");
     {
-        let mut ow = BufWriter::new(File::create(&ord_out).unwrap_or_else(|e| die(&format!("{}: {e}", ord_out.display()))));
+        let mut ow = BufWriter::new(
+            File::create(&ord_out).map_err(|e| format!("{}: {e}", ord_out.display()))?,
+        );
         for (_, _, _, v) in &ord_rows {
-            ow.write_all(&pyjson::line(v, Style::Std)).expect("ord_deleg write");
+            ow.write_all(&pyjson::line(v, Style::Std)).map_err(|e| e.to_string())?;
         }
-        ow.flush().expect("ord_deleg flush");
+        ow.flush().map_err(|e| e.to_string())?;
     }
-    ord_out
+    Ok((ord_out, errs))
 }
 
-fn cmd_run(o: HashMap<String, String>) {
+/// 단독 추출(`ord-deleg`·`--ord-deleg-only`)의 법령별 오류 종료.
+/// 법령 오류는 `run` 과 같은 종료 코드 1 로 끝내고, 사용법·입출력 오류의 2 와 가른다 (#816).
+fn exit_ord_deleg_errors(errs: &[(String, String)]) -> ! {
+    let sample: Vec<String> = errs.iter().take(10).map(|(lid, e)| format!("{lid}: {e}")).collect();
+    eprintln!(
+        "klaw-sem: 조례 위임 추출 실패 {}건 (표본 {}건): {}",
+        errs.len(),
+        sample.len(),
+        sample.join("; ")
+    );
+    std::process::exit(1)
+}
+
+/// 파일 하나(또는 디렉터리 전체)의 내용을 해시에 넣는다. 없는 경로는 이름만 넣되,
+/// 있는 경로를 읽지 못하면 오류다: 읽기 실패를 빼면 내용 교체가 서명에 반영되지 않아
+/// 낡은 레코드 캐시를 재사용한다 (#760 리뷰).
+fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
+    h.update(p.as_bytes());
+    let md = match std::fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 깨진 심볼릭 링크는 "없음"이 아니라 읽을 수 없는 입력이다
+            if std::fs::symlink_metadata(p).is_ok() {
+                return Err(format!("{p}: {e}"));
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(format!("{p}: {e}")),
+    };
+    if md.is_dir() {
+        let mut files: Vec<PathBuf> = vec![];
+        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
+        let mut stack = vec![PathBuf::from(p)];
+        while let Some(d) = stack.pop() {
+            let canon = std::fs::canonicalize(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            if !seen.insert(canon) {
+                continue; // 링크 순환
+            }
+            let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            for e in rd {
+                let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+                let path = e.path();
+                let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if m.is_dir() {
+                    stack.push(path);
+                } else if m.is_file() {
+                    files.push(path);
+                } else {
+                    // FIFO·장치 파일은 fs::read가 막힐 수 있어 읽지 않고 오류로 돌린다 (#760 리뷰)
+                    return Err(format!("{}: 정규 파일이 아닙니다", path.display()));
+                }
+            }
+        }
+        files.sort();
+        for f in files {
+            h.update(f.to_string_lossy().as_bytes());
+            let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+            h.update(Sha256::digest(&bytes));
+        }
+    } else if md.is_file() {
+        let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        h.update(Sha256::digest(&bytes));
+    } else {
+        return Err(format!("{p}: 정규 파일이 아닙니다"));
+    }
+    Ok(())
+}
+
+/// 레코드 캐시 옵션 서명. 경로 문자열만이 아니라 파일 내용까지 해시한다 (#760).
+fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"ver=");
+    h.update(version.as_bytes());
+    h.update(b"\nknp=");
+    if let Some(p) = o.get("knp") {
+        h.update(p.as_bytes());
+        match std::fs::read(p) {
+            Ok(bytes) => {
+                h.update(b":");
+                h.update(Sha256::digest(&bytes));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("knp {p}: {e}")),
+        }
+    }
+    h.update(b"\nkiwi-model=");
+    if let Some(p) = o.get("kiwi-model") {
+        hash_path_into(&mut h, p)?;
+    }
+    h.update(b"\nkiwi-lib=");
+    if let Some(p) = o.get("kiwi-lib") {
+        hash_path_into(&mut h, p)?;
+    }
+    h.update(b"\nknp-collect=");
+    h.update(if o.contains_key("knp-collect") { b"1" } else { b"0" });
+    h.update(b"\nord-deleg=");
+    if let Some(extra) = o.get("ord-deleg") {
+        for p in extra.split(',') {
+            if !p.is_empty() {
+                hash_path_into(&mut h, p)?;
+            }
+        }
+    }
+    let d = h.finalize();
+    Ok(d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string())
+}
+
+/// 이번에 만들지 않은 산출물의 옛 파일을 지운다(소비자가 낡은 결과를 읽지 않게, #760).
+fn clear_stale_outputs(o: &Opts, keys: &[&str]) -> usize {
+    let mut n = 0;
+    for k in keys {
+        if let Some(p) = o.get(*k) {
+            if std::fs::remove_file(p).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// 다음 실행에서 다시 분석할 법령 판정에 쓰는 옵션 서명 글
+fn opt_sig_text(sig: &str) -> String {
+    format!("|opt:{sig}")
+}
+
+/// 샤드 디렉터리에서 지난 실행의 샤드 파일을 지운다(확장자 대소문자 무시, #760).
+fn cleanup_shards(dir: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let is_jsonl = e
+            .path()
+            .extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl"))
+            .unwrap_or(false);
+        if is_jsonl {
+            let p = e.path();
+            std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// 다시 분석해야 하는지: 색인이 맞고 레코드 파일과 sem 캐시가 모두 있어야 재사용한다 (#760).
+fn rec_hit(
+    vol: bool,
+    idx: &klaw_rec::recpkl::Index,
+    rec_dir: &Path,
+    sem_dir: &Path,
+    lid: &str,
+    sha: &klaw_rec::recpkl::P,
+    cs: &klaw_rec::recpkl::P,
+    sig: &klaw_rec::recpkl::P,
+) -> bool {
+    !vol
+        && idx.map.get(lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]))
+        && klaw_rec::recpkl::rec_path(rec_dir, lid).exists()
+        && sem_dir.join(format!("{lid}.jsonl")).exists()
+}
+
+fn cmd_run(o: Opts) {
     let laws_path = o.get("laws").unwrap_or_else(|| die("--laws")).clone();
     let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
     if o.contains_key("ord-deleg-only") {
-        let _ = write_ord_deleg(&laws_path, &out);
+        let (_, ord_errs) = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
+        if !ord_errs.is_empty() {
+            exit_ord_deleg_errors(&ord_errs);
+        }
         return;
     }
+    validate_run(&o).unwrap_or_else(|e| die(&e));
     let version = match (o.get("version"), o.get("ksem-dir")) {
         (Some(v), _) => v.clone(),
         (None, Some(d)) => klaw_sem::version_from_dir(Path::new(d)).unwrap_or_else(|e| die(&format!("ksem-dir: {e}"))),
@@ -198,20 +638,20 @@ fn cmd_run(o: HashMap<String, String>) {
         Some("std") => Style::Std,
         _ => die("--json orjson|std"),
     };
-    let nthreads = threads(&o);
-    rayon::ThreadPoolBuilder::new().num_threads(nthreads).build_global().ok();
-    let window: usize = o.get("window").map(|x| x.parse().unwrap()).unwrap_or(nthreads * 4);
+    let nthreads = threads(&o).unwrap_or_else(|e| die(&e));
+    init_pool(nthreads);
+    let window: usize = parse_window(&o, nthreads * 4).unwrap_or_else(|e| die(&e));
     let t0 = std::time::Instant::now();
 
     // 1. 법령 요약과 위임 사슬 (문맥 전용 법령 포함)
-    let briefs = read_briefs(&laws_path);
+    let briefs = read_briefs(&laws_path).unwrap_or_else(|e| die(&e));
     let chains: Map<String, Value> = if let Some(p) = o.get("chains") {
-        match serde_json::from_reader(BufReader::new(File::open(p).expect("chains"))).expect("chains json") {
-            Value::Object(m) => m,
-            _ => die("chains must be a JSON object"),
-        }
+        read_json_object(p, "chains").unwrap_or_else(|e| die(&e))
     } else if let Some(p) = o.get("refs") {
-        delegation_chains(&briefs, ref_pairs(p))
+        let pairs = ref_pairs(p).unwrap_or_else(|e| die(&e));
+        let (ch, rep) = delegation_chains_with_report(&briefs, pairs);
+        rep.warn();
+        ch
     } else {
         Map::new()
     };
@@ -225,40 +665,18 @@ fn cmd_run(o: HashMap<String, String>) {
     let rec_dir = sem_dir.join("_rec");
     let rec_index_path = sem_dir.join("_rec_index.pkl");
     let rec_ver = o.get("rec-ver").map(|s| klaw_rec::recpkl::ver_of(s).unwrap_or_else(|e| die(&e)));
-    let rec_opt_sig = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(b"ver=");
-        h.update(version.as_bytes());
-        h.update(b"\nknp=");
-        if let Some(p) = o.get("knp") {
-            h.update(p.as_bytes());
-            if let Ok(bytes) = std::fs::read(p) {
-                h.update(b":");
-                h.update(Sha256::digest(&bytes));
-            }
-        }
-        h.update(b"\nkiwi-model=");
-        if let Some(p) = o.get("kiwi-model") {
-            h.update(p.as_bytes());
-        }
-        h.update(b"\nkiwi-lib=");
-        if let Some(p) = o.get("kiwi-lib") {
-            h.update(p.as_bytes());
-        }
-        h.update(b"\nknp-collect=");
-        h.update(if o.contains_key("knp-collect") { b"1" } else { b"0" });
-        h.update(b"\nord-deleg=");
-        if let Some(extra) = o.get("ord-deleg") {
-            h.update(extra.as_bytes());
-        }
-        let d = h.finalize();
-        format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
-    };
+    let rec_sig = rec_opt_sig(&o, &version).unwrap_or_else(|e| die(&e));
     let mut rec_todo: HashSet<String> = HashSet::new();
     let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig, sig)
     let mut rec_drop: Vec<String> = Vec::new();
-    let ord_out = write_ord_deleg(&laws_path, &out);
+    // 추출 오류는 여기서 죽이지 않는다: 아래 법령 오류 집계에 합쳐 보고서·정리·종료 코드 1 로 잇는다 (#816).
+    let (ord_out, ord_errs) = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
+    let mut ord_err_map: IndexMap<String, String> = IndexMap::new();
+    for (lid, e) in ord_errs {
+        ord_err_map
+            .entry(lid)
+            .or_insert_with(|| format!("조례 위임 추출 실패: {e}"));
+    }
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
         _ => ord_out.display().to_string(),
@@ -267,35 +685,53 @@ fn cmd_run(o: HashMap<String, String>) {
         klaw_rec::rec::load_ord_deleg(&ord_csv).unwrap_or_else(|e| die(&e)).map(std::sync::Arc::new);
 
     let mut rec_index = None;
+    let mut all_ids: HashSet<String> = HashSet::new();
     if let Some(ver) = &rec_ver {
-        std::fs::create_dir_all(&rec_dir).expect("rec dir");
+        std::fs::create_dir_all(&rec_dir).unwrap_or_else(|e| die(&format!("{}: {e}", rec_dir.display())));
         let old = sem_dir.join("_rec_cache.pkl"); // 옛 단일 파일은 옮기지 않고 지운다(#186)
         if old.exists() && !o.contains_key("knp-collect") {
             std::fs::remove_file(&old).unwrap_or_else(|e| die(&format!("{}: {e}", old.display())));
         }
         let idx = klaw_rec::recpkl::Index::load(&rec_index_path, ver);
         let given: Option<HashSet<String>> = o.get("rec-todo").map(|p| {
-            serde_json::from_reader(BufReader::new(File::open(p).unwrap_or_else(|e| die(&format!("rec-todo: {e}"))))).expect("rec-todo json")
+            serde_json::from_reader(BufReader::new(
+                File::open(p).unwrap_or_else(|e| die(&format!("rec-todo: {e}"))),
+            ))
+            .unwrap_or_else(|e| die(&format!("rec-todo json: {e}")))
         });
         let mut order: Vec<String> = vec![];
-        for_each_law(&laws_path, |l| {
+        let scan = for_each_law(&laws_path, |l| {
             if is_ctx(&l) {
                 return true;
             }
             let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            all_ids.insert(lid.clone());
+            // 조례 위임 추출이 실패한 법령은 옛 레코드 캐시 히트로 빠지지 않게 재분석·정리 대상으로 둔다 (#816).
+            if ord_err_map.contains_key(&lid) {
+                if idx.map.contains_key(&lid) {
+                    rec_drop.push(lid.clone());
+                }
+                order.push(lid.clone());
+                rec_todo.insert(lid);
+                return true;
+            }
             let vol = sem::volatile(&l);
             let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
-            let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains), ord_deleg.as_ref()).unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
-            let sig = klaw_rec::recpkl::P::Str(format!("{}|opt:{rec_opt_sig}", sem::law_input_sig(&l)));
-            let is_todo = match &given {
-                Some(g) => g.contains(&lid),
-                None => {
-                    let hit = !vol
-                        && idx.map.get(&lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]))
-                        && klaw_rec::recpkl::rec_path(&rec_dir, &lid).exists()
-                        && sem_dir.join(format!("{lid}.jsonl")).exists();
-                    !hit
+            // 문맥 서명을 만들 수 없는 법령은 다시 분석 대상으로 두고, 실제 오류는 아래 worker 가
+            // 법령 오류로 남기게 한다(여기서 죽으면 종료 코드 2 로 갈라진다, #760).
+            let cs = match klaw_rec::recpkl::ctx_sig(&l, Some(&chains), ord_deleg.as_ref()) {
+                Ok(cs) => cs,
+                Err(_) => {
+                    order.push(lid.clone());
+                    rec_todo.insert(lid);
+                    return true;
                 }
+            };
+            let sig = klaw_rec::recpkl::P::Str(format!("{}{}", sem::law_input_sig(&l), opt_sig_text(&rec_sig)));
+            let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, &sha, &cs, &sig);
+            let is_todo = match &given {
+                Some(g) => g.contains(&lid) || !hit,
+                None => !hit,
             };
             if is_todo {
                 if !vol {
@@ -307,7 +743,9 @@ fn cmd_run(o: HashMap<String, String>) {
                 rec_todo.insert(lid);
             }
             true
-        });
+        })
+        .unwrap_or_else(|e| die(&e));
+        scan.warn(&laws_path);
         if let Some(p) = o.get("rec-todo-out") {
             write_file(p, pyjson::std_string(&json!(order)).as_bytes());
         }
@@ -332,13 +770,9 @@ fn cmd_run(o: HashMap<String, String>) {
 
     // 2. run_sem: 법령마다 sem 캐시·분석·레코드, 부모는 법령 순서로 합친다
     let sd = out.join("shards");
-    std::fs::create_dir_all(&sem_dir).expect("sem dir");
-    std::fs::create_dir_all(&sd).expect("shards dir");
-    for e in std::fs::read_dir(&sd).unwrap().flatten() {
-        if e.path().extension().map(|x| x == "jsonl").unwrap_or(false) {
-            std::fs::remove_file(e.path()).unwrap();
-        }
-    }
+    std::fs::create_dir_all(&sem_dir).unwrap_or_else(|e| die(&format!("{}: {e}", sem_dir.display())));
+    std::fs::create_dir_all(&sd).unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
+    cleanup_shards(&sd).unwrap_or_else(|e| die(&e));
     let rec_out = match &rec_ver {
         Some(ver) if !o.contains_key("knp-collect") => Some(sem::RecOut { dir: &rec_dir, ver, todo: &rec_todo }),
         _ => None,
@@ -349,13 +783,34 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut total = Total::default();
     let mut errors: IndexMap<String, String> = IndexMap::new();
     let (mut cached_n, mut n_laws, mut n_typing) = (0u64, 0u64, 0u64);
-    let mut typing_out: Option<BufWriter<File>> = o.get("typing").map(|p| BufWriter::new(File::create(p).expect("typing")));
-    let mut batch: Vec<Value> = Vec::with_capacity(window);
-    let mut flush = |batch: &mut Vec<Value>| {
-        let res: Vec<WorkOut> = batch.par_iter().map(|l| sem::worker(l, &env)).collect();
+    let mut typing_out: Option<BufWriter<File>> =
+        o.get("typing").map(|p| BufWriter::new(File::create(p).unwrap_or_else(|e| die(&format!("{p}: {e}")))));
+    let mut batch: Vec<Value> = Vec::with_capacity(batch_capacity(window));
+    let mut flush = |batch: &mut Vec<Value>, errors: &mut IndexMap<String, String>| {
+        let res: Vec<Option<WorkOut>> = batch
+            .par_iter()
+            .map(|l| {
+                let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                if ord_err_map.contains_key(&lid) {
+                    // 추출만 실패하고 문장 분석은 통과하는 법령이 `sem/<id>.jsonl`·`_rec/<id>.pkl` 캐시를 남기거나
+                    // 샤드·typing·통계에 섞이지 않도록 본 처리를 건너뛰고 옛 캐시를 지운다 (#816).
+                    if klaw_sem::check_law_id(&lid).is_ok() {
+                        let _ = std::fs::remove_file(sem_dir.join(format!("{lid}.jsonl")));
+                        let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
+                    }
+                    None
+                } else {
+                    Some(sem::worker(l, &env))
+                }
+            })
+            .collect();
         for (l, w) in batch.iter().zip(res) {
             n_laws += 1;
             let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            let Some(w) = w else {
+                errors.insert(lid.clone(), ord_err_map[&lid].clone());
+                continue;
+            };
             if let Some(e) = w.err {
                 errors.insert(lid, e);
                 continue;
@@ -380,17 +835,30 @@ fn cmd_run(o: HashMap<String, String>) {
         }
         batch.clear();
     };
-    for_each_law(&laws_path, |l| {
-        if !is_ctx(&l) {
+    let scan = for_each_law(&laws_path, |l| {
+        if is_ctx(&l) {
+            // `--context` 전용 상위 법령도 조례 위임 추출 대상(#534)이므로 추출 실패를 법령 순서대로 남긴다 (#816).
+            let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            if let Some(msg) = ord_err_map.get(&lid) {
+                if !batch.is_empty() {
+                    flush(&mut batch, &mut errors);
+                }
+                errors.insert(lid, msg.clone());
+            }
+        } else {
             batch.push(l);
             if batch.len() >= window {
-                flush(&mut batch);
+                flush(&mut batch, &mut errors);
             }
         }
         true
-    });
-    flush(&mut batch);
-    drop(flush);
+    })
+    .unwrap_or_else(|e| die(&e));
+    scan.warn(&laws_path);
+    flush(&mut batch, &mut errors);
+    for (lid, msg) in &ord_err_map {
+        errors.entry(lid.clone()).or_insert_with(|| msg.clone());
+    }
     for (_, mut f) in files {
         f.flush().unwrap();
     }
@@ -398,7 +866,8 @@ fn cmd_run(o: HashMap<String, String>) {
         f.flush().unwrap();
     }
     let t_sem = t0.elapsed().as_secs_f64();
-    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣고, 실패한 법령의 구버전 레코드 캐시·색인은 즉시 제거한다 (#490)
+    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣고, 실패한 법령의 구버전 레코드 캐시·색인은 즉시 제거한다 (#490).
+    // 입력에서 사라진 법령의 색인 항목과 레코드 파일도 함께 정리한다 (#760).
     if let (true, Some(mut idx)) = (writing_rec, rec_index.take()) {
         let mut dirty = false;
         for lid in rec_drop.drain(..) {
@@ -424,6 +893,12 @@ fn cmd_run(o: HashMap<String, String>) {
                 dirty = true;
             }
         }
+        let gone: Vec<String> = idx.map.keys().filter(|k| !all_ids.contains(*k)).cloned().collect();
+        for lid in gone {
+            let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
+            idx.map.shift_remove(&lid);
+            dirty = true;
+        }
         if dirty {
             idx.save(&rec_index_path).unwrap_or_else(|e| die(&format!("rec index: {e}")));
         }
@@ -437,16 +912,17 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut n_moved = 0u64;
     if errors.is_empty() {
         if let Some(jp) = o.get("junyong") {
-            let jy = read_jsonl(jp);
+            let jy = read_jsonl(jp).unwrap_or_else(|e| die(&format!("junyong: {e}")));
             let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
-            let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
+            let (edges, erep) = junyong::edges_reported(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
+            erep.warn();
             drop(jy);
             let need_src: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
             let need_dst: HashSet<String> = edges.iter().filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
             let mut src_laws: HashMap<String, Value> = HashMap::new();
             let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
             if !need_src.is_empty() || !need_dst.is_empty() {
-                for_each_law(&laws_path, |l| {
+                let scan = for_each_law(&laws_path, |l| {
                     if !is_ctx(&l) {
                         let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
                         if need_dst.contains(&id) {
@@ -460,7 +936,9 @@ fn cmd_run(o: HashMap<String, String>) {
                         }
                     }
                     true
-                });
+                })
+                .unwrap_or_else(|e| die(&e));
+                scan.warn(&laws_path);
             }
             let jenv = junyong::JunyongEnv {
                 out: &out,
@@ -469,7 +947,10 @@ fn cmd_run(o: HashMap<String, String>) {
                 ord_deleg: ord_deleg.as_ref(),
                 knp: knp.as_ref(),
             };
-            n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+            let rep = junyong::propagate_reported(&edges, &src_laws, &dst_expired, &jenv)
+                .unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+            rep.warn();
+            n_moved = rep.moved;
         } else {
             let stale_audit = out.join("junyong_audit.jsonl");
             if stale_audit.exists() {
@@ -485,10 +966,14 @@ fn cmd_run(o: HashMap<String, String>) {
     }
 
     // 5. penalty_targets (norm_checks 단계가 쓰는 것; 법령 단위 오류가 있으면 건너뛰어 잔존 캐시 참조 크래시를 막고 exit(1)로 진단 종료)
+    // 건너뛸 때는 옛 산출물을 지워 소비자가 낡은 결과를 읽지 않게 한다 (#760).
     let mut pen = Value::Null;
     if errors.is_empty() && (o.contains_key("penalty") || o.contains_key("penalty-stats")) {
-        let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()));
+        let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()))
+            .unwrap_or_else(|e| die(&e));
         pen = json!({"rows": n, "stats": st});
+    } else if !errors.is_empty() {
+        clear_stale_outputs(&o, &["penalty", "penalty-stats"]);
     }
     let report = json!({"laws": n_laws, "cached": cached_n, "errors": errors.len(), "typing": n_typing, "junyong_moved": n_moved,
                         "units": rep["units"], "parsed": rep["parsed"], "penalty": pen, "sem_seconds": (t_sem * 1000.0).round() / 1000.0});
@@ -521,17 +1006,24 @@ fn cmd_run(o: HashMap<String, String>) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().cloned().unwrap_or_else(|| die(USAGE));
-    let o = opts(&args[1..]);
+    let opts_of = |spec: &[(&str, bool)]| opts(&args[1..], spec).unwrap_or_else(|e| die(&e));
     match cmd.as_str() {
-        "run" => cmd_run(o),
+        "run" => cmd_run(opts_of(run_spec())),
         "ord-deleg" => {
+            let o = opts_of(ORD_DELEG_OPTS);
             let laws_path = o.get("laws").unwrap_or_else(|| die("--laws"));
             let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
-            let _ = write_ord_deleg(laws_path, &out);
+            let (_, ord_errs) = write_ord_deleg(laws_path, &out).unwrap_or_else(|e| die(&e));
+            if !ord_errs.is_empty() {
+                exit_ord_deleg_errors(&ord_errs);
+            }
         }
         "chains" => {
-            let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws")));
-            let ch = delegation_chains(&briefs, ref_pairs(o.get("refs").unwrap_or_else(|| die("--refs"))));
+            let o = opts_of(chains_spec());
+            let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws"))).unwrap_or_else(|e| die(&e));
+            let pairs = ref_pairs(o.get("refs").unwrap_or_else(|| die("--refs"))).unwrap_or_else(|e| die(&e));
+            let (ch, rep) = delegation_chains_with_report(&briefs, pairs);
+            rep.warn();
             let s = pyjson::std_string(&Value::Object(ch));
             match o.get("out") {
                 Some(p) => write_file(p, s.as_bytes()),
@@ -539,214 +1031,24 @@ fn main() {
             }
         }
         "penalty" => {
-            let nthreads = threads(&o);
-            rayon::ThreadPoolBuilder::new().num_threads(nthreads).build_global().ok();
-            let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws")));
+            let o = opts_of(penalty_spec());
+            let nthreads = threads(&o).unwrap_or_else(|e| die(&e));
+            init_pool(nthreads);
+            let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws"))).unwrap_or_else(|e| die(&e));
             let sem_dir = PathBuf::from(o.get("sem-dir").unwrap_or_else(|| die("--sem-dir")));
-            let (n, st) = run_penalty(&briefs, &sem_dir, nthreads * 8, o.get("out").map(|s| s.as_str()), o.get("stats").map(|s| s.as_str()));
+            let (n, st) = run_penalty(&briefs, &sem_dir, nthreads * 8, o.get("out").map(|s| s.as_str()), o.get("stats").map(|s| s.as_str()))
+                .unwrap_or_else(|e| die(&e));
             eprintln!("klaw-sem penalty: rows={n} stats={}", pyjson::std_string(&st));
         }
         "version" => {
-            println!("{}", klaw_sem::version_from_dir(Path::new(o.get("ksem-dir").unwrap_or_else(|| die("--ksem-dir")))).expect("version"));
+            let o = opts_of(VERSION_OPTS);
+            let v = klaw_sem::version_from_dir(Path::new(o.get("ksem-dir").unwrap_or_else(|| die("--ksem-dir"))))
+                .unwrap_or_else(|e| die(&format!("ksem-dir: {e}")));
+            println!("{v}");
         }
         _ => die(USAGE),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_opts_ord_deleg_only_flag() {
-        let args: Vec<String> = vec![
-            "--laws", "a.jsonl", "--out", "out_dir", "--ord-deleg-only", "--jobs", "4",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let o = opts(&args);
-        assert_eq!(o.get("laws").map(String::as_str), Some("a.jsonl"));
-        assert_eq!(o.get("out").map(String::as_str), Some("out_dir"));
-        assert!(o.contains_key("ord-deleg-only"));
-        assert_eq!(o.get("jobs").map(String::as_str), Some("4"));
-
-        let trailing: Vec<String> = vec!["--laws", "a.jsonl", "--out", "out_dir", "--ord-deleg-only"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let o2 = opts(&trailing);
-        assert!(o2.contains_key("ord-deleg-only"));
-    }
-
-    #[test]
-    fn test_write_ord_deleg_empty_and_match() {
-        let dir = std::env::temp_dir().join(format!("klaw_sem_ord_deleg_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let laws_p = dir.join("laws.jsonl");
-        let law = json!({
-            "id": "000001",
-            "name": "시험법",
-            "kind": "법률",
-            "articles": [{
-                "code": 100,
-                "text": "필요한 사항은 조례로 정한다.",
-                "paras": []
-            }]
-        });
-        std::fs::write(&laws_p, format!("{}\n", law)).unwrap();
-        let out_dir = dir.join("out");
-        let out_file = write_ord_deleg(&laws_p.to_string_lossy(), &out_dir);
-        assert!(out_file.exists());
-        let body = std::fs::read_to_string(&out_file).unwrap();
-        assert!(body.contains("시험법"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_worker_does_not_commit_poisoned_cache_and_heals_existing_poison() {
-        let dir = std::env::temp_dir().join(format!("klaw_sem_cache_guard_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sem_dir = dir.join("sem");
-        std::fs::create_dir_all(&sem_dir).unwrap();
-
-        // 1) articles 필드가 숫자인 불량 법령: process_rows/sem_law 실패 시 sem/<id>.jsonl 이 생성되면 안 된다.
-        let bad_law = json!({
-            "id": "BAD001",
-            "name": "불량시험법",
-            "kind": "법률",
-            "sha256": "deadbeef",
-            "articles": "not_a_list"
-        });
-        let env = Env {
-            sem_dir: &sem_dir,
-            version: "vtest",
-            style: Style::Std,
-            chains: None,
-            knp: None,
-            ord_deleg: None,
-            rec: None,
-        };
-        let w_bad = sem::worker(&bad_law, &env);
-        assert!(w_bad.err.is_some(), "불량 법령은 오류가 반환되어야 함");
-        assert!(
-            !sem_dir.join("BAD001.jsonl").exists(),
-            "검증 실패 법령의 캐시가 디스크에 남으면 안 됨"
-        );
-
-        // 2) 기존에 잘못 기록된 오염 캐시("ir": [[{...}]])가 있을 때 폐기 후 정상 재분석되는지 검증
-        let good_law = json!({
-            "id": "GOOD001",
-            "name": "정상시험법",
-            "kind": "법률",
-            "sha256": "cafebabe",
-            "effective": "20260101",
-            "articles": [{
-                "code": 1000,
-                "title": "목적",
-                "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
-                "deleted": false,
-                "paras": []
-            }]
-        });
-        let sig = sem::law_input_sig(&good_law);
-        let poisoned_path = sem_dir.join("GOOD001.jsonl");
-        let poisoned_body = format!(
-            "{}\n{}\n",
-            json!({"_meta": true, "sha256": "cafebabe", "version": "vtest", "ast": sig}),
-            json!({
-                "law": "GOOD001",
-                "art": 1000,
-                "para": 0,
-                "item": 0,
-                "sub": 0,
-                "clause": 0,
-                "proviso": false,
-                "ok": true,
-                "readings": 1,
-                "ir": [[{"mod": "ITEM", "np": "오염"}]]
-            })
-        );
-        std::fs::write(&poisoned_path, poisoned_body).unwrap();
-
-        let w_healed = sem::worker(&good_law, &env);
-        assert!(w_healed.err.is_none(), "오염 캐시 폐기 후 재분석 성공해야 함: {:?}", w_healed.err);
-        assert!(!w_healed.cached, "오염 캐시는 캐시 히트로 치면 안 됨");
-        let healed_text = std::fs::read_to_string(&poisoned_path).unwrap();
-        assert!(
-            !healed_text.contains("[[{"),
-            "재기록된 캐시에는 이중 리스트가 없어야 함: {healed_text}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_cli_run_exits_nonzero_on_law_error() {
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("klaw-sem")));
-        let dir = std::env::temp_dir().join(format!("klaw_sem_cli_fail_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let laws_p = dir.join("laws.jsonl");
-        let out_dir = dir.join("out");
-        let pen_p = dir.join("penalty.jsonl");
-        let rep_p = dir.join("report.json");
-        std::fs::create_dir_all(out_dir.join("sem").join("_rec")).unwrap();
-        // 손상된 구버전 sem 캐시 및 구버전 _rec 캐시·색인이 남아 있어도 재분석 실패 시 모두 정리되고 rc=1 로 종료해야 한다.
-        std::fs::write(out_dir.join("sem").join("BADCLI.jsonl"), "{corrupt_stale_cache\n").unwrap();
-        let rec_ver_str = "[\"vtest\",\"rhash\",false]";
-        let rec_ver_p = klaw_rec::recpkl::ver_of(rec_ver_str).unwrap();
-        let stale_rec_p = klaw_rec::recpkl::rec_path(&out_dir.join("sem").join("_rec"), "BADCLI");
-        std::fs::write(&stale_rec_p, b"stale_rec_payload").unwrap();
-        let mut stale_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
-        stale_idx.map.insert(
-            "BADCLI".into(),
-            klaw_rec::recpkl::P::Tuple(vec![
-                klaw_rec::recpkl::P::Str("old_sha".into()),
-                klaw_rec::recpkl::P::Str("old_cs".into()),
-                klaw_rec::recpkl::P::Str("old_sig".into()),
-            ]),
-        );
-        stale_idx.save(&out_dir.join("sem").join("_rec_index.pkl")).unwrap();
-        let bad_law = json!({
-            "id": "BADCLI",
-            "name": "실패법",
-            "kind": "법률",
-            "sha256": "1234",
-            "articles": "not_a_list"
-        });
-        std::fs::write(&laws_p, format!("{bad_law}\n")).unwrap();
-        if let Some(bin) = exe.filter(|b| b.is_file()) {
-            let status = std::process::Command::new(bin)
-                .args([
-                    "run",
-                    "--laws",
-                    &laws_p.to_string_lossy(),
-                    "--out",
-                    &out_dir.to_string_lossy(),
-                    "--version",
-                    "vtest",
-                    "--rec-ver",
-                    rec_ver_str,
-                    "--penalty",
-                    &pen_p.to_string_lossy(),
-                    "--report",
-                    &rep_p.to_string_lossy(),
-                    "--jobs",
-                    "1",
-                ])
-                .status()
-                .unwrap();
-            assert_eq!(status.code(), Some(1), "법령 오류 발생 시 klaw-sem run 은 종료 코드 1 이어야 함");
-            assert!(!out_dir.join("sem").join("BADCLI.jsonl").exists());
-            assert!(!stale_rec_p.exists(), "실패 법령의 구버전 _rec 피클이 삭제되어야 함");
-            let reloaded_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
-            assert!(!reloaded_idx.map.contains_key("BADCLI"), "실패 법령이 _rec_index.pkl 에 남으면 안 됨");
-            let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep_p).unwrap()).unwrap();
-            assert_eq!(rep_v["errors"], json!(1));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

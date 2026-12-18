@@ -19,30 +19,158 @@ fn is_han(c: char) -> bool {
     ('가'..='힣').contains(&c)
 }
 
+/// 비고가 동음이의어를 뜻하는지. `동음이의어 아님`·`비동음` 은 거짓이다 (#756).
+fn note_marks_homonym(note: &str) -> bool {
+    let n = note.trim();
+    if !n.contains("동음이의") {
+        return false;
+    }
+    !(n.contains("아님")
+        || n.contains("아니")
+        || n.contains("없음")
+        || n.contains("없다")
+        || n.contains("비동음"))
+}
+
+/// 후보 명사를 실패 문장 어절과 맞추기 위한 토큰 키.
+///
+/// 어절 앞뒤의 문장부호를 떼고, 가운뎃점처럼 어절을 가르는 문자로 나누고,
+/// 흔한 조사 꼬리를 뗀 형태도 함께 넣는다. `(주식분할)`, `주식분할.`, `주식분할의`,
+/// `주식분할·병합` 이 모두 `주식분할` 로 잡힌다 (#756).
+fn token_keys(text: &str) -> Vec<String> {
+    const DELIMS: &[char] = &[
+        ',', '.', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '「', '」', '『', '』', '<',
+        '>', '?', '!', '~', '·', 'ㆍ', '/', '-', '_', '…', '`', '“', '”', '‘', '’', '∙', '•',
+    ];
+    const JOSA: &[&str] = &[
+        "에게서",
+        "에게는",
+        "에게도",
+        "에서는",
+        "에서도",
+        "에서만",
+        "으로서",
+        "으로써",
+        "으로는",
+        "으로도",
+        "으로부터",
+        "부터는",
+        "까지는",
+        "까지도",
+        "이라는",
+        "이라고",
+        "에게",
+        "에서",
+        "으로",
+        "부터",
+        "까지",
+        "이나",
+        "에는",
+        "에도",
+        "로서",
+        "로써",
+        "보다",
+        "처럼",
+        "마다",
+        "의",
+        "은",
+        "는",
+        "이",
+        "가",
+        "을",
+        "를",
+        "에",
+        "로",
+        "와",
+        "과",
+        "도",
+        "만",
+        "나",
+    ];
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for raw in text.split(|c: char| c.is_whitespace() || DELIMS.contains(&c)) {
+        let t = raw.trim_matches(|c: char| !is_han(c));
+        if t.is_empty() {
+            continue;
+        }
+        out.insert(t.to_string());
+        for j in JOSA {
+            if let Some(stem) = t.strip_suffix(j) {
+                if stem.chars().count() >= 2 {
+                    out.insert(stem.to_string());
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn is_hangul_or_space(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| is_han(c) || c == ' ')
 }
 
-fn has_modality_or_negation(s: &str) -> bool {
-    const TOKENS: &[&str] = &[
+/// 한글이 아닌 문자를 경계로 하는 낱말 검사. `못자리`의 `못`, `금지행위`의 `금지` 처럼
+/// 더 큰 단어의 일부인 글자는 표지로 보지 않는다 (#756).
+fn contains_token(s: &str, token: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = s[start..].find(token) {
+        let i = start + pos;
+        let before = s[..i].chars().next_back();
+        let after = s[i + token.len()..].chars().next();
+        if before.map_or(true, |c| !is_han(c)) && after.map_or(true, |c| !is_han(c)) {
+            return true;
+        }
+        start = i + token.len();
+    }
+    false
+}
+
+/// 부정·금지 표지. 짧은 표지는 낱말 경계에서만 본다.
+fn has_negation(s: &str) -> bool {
+    const PLAIN: &[&str] = &[
         "아니",
         "없",
-        "못",
+        "않",
+        "못한다",
+        "못하다",
+        "못하여",
+        "못할",
+        "못하게",
+        "못함",
         "할 수",
-        "하여야",
-        "해야",
-        "금지",
+        "할수",
         "불가",
         "그러하지",
         "말아야",
-        "마라",
-        "않",
     ];
-    TOKENS.iter().any(|t| s.contains(t))
+    const BOUNDED: &[&str] = &["금지", "못", "마라"];
+    PLAIN.iter().any(|t| s.contains(t)) || BOUNDED.iter().any(|t| contains_token(s, t))
+}
+
+/// 의무 표지. 공백 없는 `하여야한다`, `의무가 있다` 도 본다 (#756).
+fn has_obligation(s: &str) -> bool {
+    const OBL: &[&str] = &[
+        "하여야 한다",
+        "하여야한다",
+        "해야 한다",
+        "해야한다",
+        "의무가 있다",
+        "의무가있다",
+        "의무를 진다",
+        "의무를진다",
+        "의무가 발생",
+    ];
+    OBL.iter().any(|t| s.contains(t))
+}
+
+fn has_modality_or_negation(s: &str) -> bool {
+    has_negation(s) || has_obligation(s)
 }
 
 fn has_korean_numeral_article_ref(s: &str) -> bool {
-    const NUMS: &[char] = &['일', '이', '삼', '사', '오', '육', '칠', '팔', '구', '십', '백', '천'];
+    const NUMS: &[char] = &[
+        '일', '이', '삼', '사', '오', '육', '칠', '팔', '구', '십', '백', '천',
+    ];
     const UNITS: &[char] = &['조', '항', '호', '목', '편', '장', '절'];
     let cs: Vec<char> = s.chars().collect();
     let n = cs.len();
@@ -78,8 +206,9 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
                 } else {
                     let tail: String = cs[k..].iter().collect();
                     const ALLOWED_AFTER: &[&str] = &[
-                        "의", "에서", "에게", "으로", "부터", "까지", "이나", "에는", "에도",
-                        "에", "은", "는", "이", "가", "을", "를", "와", "과", "로", "및", "도", "만", "나",
+                        "의", "에서", "에게", "으로", "부터", "까지", "이나", "에는", "에도", "에",
+                        "은", "는", "이", "가", "을", "를", "와", "과", "로", "및", "도", "만",
+                        "나",
                     ];
                     ALLOWED_AFTER.iter().any(|p| tail.starts_with(p))
                 };
@@ -93,18 +222,70 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
 }
 
 fn has_article_ref_or_digit(s: &str) -> bool {
-    s.chars().any(|c| c.is_ascii_digit() || ('0'..='9').contains(&c) || matches!(c, '①'..='㊿'))
+    s.chars()
+        .any(|c| c.is_ascii_digit() || ('0'..='9').contains(&c) || matches!(c, '①'..='㊿'))
         || has_korean_numeral_article_ref(s)
-        || s.chars().any(|c| matches!(c, '(' | ')' | '[' | ']' | '「' | '」' | '"' | '\'' | ',' | '.'))
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '「' | '」' | '"' | '\'' | ',' | '.'
+            )
+        })
 }
 
 fn is_closed_class(w: &str) -> bool {
     const CLOSED: &[&str] = &[
-        "및", "또는", "그리고", "혹은", "내지", "또한", "다만",
-        "그", "이", "각", "해당", "모든", "어느", "다음", "당해", "동", "본", "매", "전", "위", "아래", "같은", "다른", "기타",
-        "높은", "많은", "적은", "작은", "큰",
-        "따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "없이", "외에", "내에", "후에", "전에",
-        "한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는",
+        "및",
+        "또는",
+        "그리고",
+        "혹은",
+        "내지",
+        "또한",
+        "다만",
+        "그",
+        "이",
+        "각",
+        "해당",
+        "모든",
+        "어느",
+        "다음",
+        "당해",
+        "동",
+        "본",
+        "매",
+        "전",
+        "위",
+        "아래",
+        "같은",
+        "다른",
+        "기타",
+        "높은",
+        "많은",
+        "적은",
+        "작은",
+        "큰",
+        "따라",
+        "의하여",
+        "관하여",
+        "대하여",
+        "위하여",
+        "통하여",
+        "거쳐",
+        "없이",
+        "외에",
+        "내에",
+        "후에",
+        "전에",
+        "한",
+        "할",
+        "된",
+        "될",
+        "인",
+        "하는",
+        "되는",
+        "받은",
+        "있는",
+        "없는",
     ];
     CLOSED.contains(&w)
 }
@@ -122,14 +303,27 @@ pub fn validate_noun(noun: &str, homonym: bool) -> Option<&'static str> {
         return Some("폐쇄류 품사 어절");
     }
     const BAD_ENDINGS: &[&str] = &[
-        "하는", "되는", "있는", "없는", "않는", "받는", "아니한", "않은", "하여", "되어",
-        "하면", "되면", "경우", "때",
+        "하는",
+        "되는",
+        "있는",
+        "없는",
+        "않는",
+        "받는",
+        "아니한",
+        "않은",
+        "하여",
+        "되어",
+        "하면",
+        "되면",
+        "경우",
+        "때",
     ];
     if BAD_ENDINGS.iter().any(|e| noun.ends_with(e)) {
         return Some("활용형이나 조건 꼴");
     }
     const JOSA_ENDINGS: &[&str] = &[
-        "에게", "에서", "부터", "까지", "으로", "로서", "로써", "마다", "에도", "아서", "어서", "에",
+        "에게", "에서", "부터", "까지", "으로", "로서", "로써", "마다", "에도", "아서", "어서",
+        "에",
     ];
     if JOSA_ENDINGS.iter().any(|e| noun.ends_with(e)) {
         return Some("조사가 이미 붙음");
@@ -157,6 +351,15 @@ pub fn validate_sub(
     if find == to {
         return Some("원문과 치환 대상이 동일");
     }
+    if find != find.trim() || to != to.trim() {
+        return Some("앞뒤 공백 포함");
+    }
+    if find.contains("  ") || to.contains("  ") {
+        return Some("연속 공백 포함");
+    }
+    if !find.chars().any(is_han) || !to.chars().any(is_han) {
+        return Some("한글 어절 아님");
+    }
     let flen = find.chars().count();
     let tlen = to.chars().count();
     if !(2..=20).contains(&flen) || !(2..=20).contains(&tlen) {
@@ -182,11 +385,14 @@ fn check_baseline_ok(rec: &FailureRecord, empty: &TermTable) -> bool {
         analyze_item_with_table(&rec.text, empty).0
     } else {
         let out = analyze_text_with_table(&rec.text, false, empty);
-        !out.is_empty() && out.iter().all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
+        !out.is_empty()
+            && out
+                .iter()
+                .all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
     }
 }
 
-fn parse_with_table(rec: &FailureRecord, table: &TermTable) -> (bool, Vec<String>) {
+fn parse_with_table(rec: &FailureRecord, table: &TermTable) -> (bool, Vec<(String, String)>) {
     if matches!(rec.unit.as_str(), "item" | "mok") {
         let (ok, v) = analyze_item_with_table(&rec.text, table);
         if !ok {
@@ -194,18 +400,30 @@ fn parse_with_table(rec: &FailureRecord, table: &TermTable) -> (bool, Vec<String
         }
         let mut mods = Vec::new();
         if let Some(V::Str(m)) = v.get("mod") {
-            mods.push(m.clone());
+            let clause = match v.get("text") {
+                Some(V::Str(s)) => s.clone(),
+                _ => rec.text.clone(),
+            };
+            mods.push((clause, m.clone()));
         }
         (true, mods)
     } else {
         let out = analyze_text_with_table(&rec.text, false, table);
-        if out.is_empty() || !out.iter().all(|v| matches!(v.get("ok"), Some(V::Bool(true)))) {
+        if out.is_empty()
+            || !out
+                .iter()
+                .all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
+        {
             return (false, Vec::new());
         }
         let mut mods = Vec::new();
         for v in out {
             if let Some(V::Str(m)) = v.get("mod") {
-                mods.push(m.clone());
+                let clause = match v.get("text") {
+                    Some(V::Str(s)) => s.clone(),
+                    _ => rec.text.clone(),
+                };
+                mods.push((clause, m.clone()));
             }
         }
         (true, mods)
@@ -213,16 +431,17 @@ fn parse_with_table(rec: &FailureRecord, table: &TermTable) -> (bool, Vec<String
 }
 
 /// 원문 부정/의무 표지와 새로 파싱된 양상 사이의 충실도 검사.
-fn modality_ok(text: &str, mods: &[String]) -> bool {
-    let has_neg = ["아니한다", "아니하다", "없다", "없으며", "못한다", "금지한다"]
-        .iter()
-        .any(|t| text.contains(t));
-    if has_neg && mods.iter().any(|m| m == "PERM") {
-        return false;
-    }
-    let has_obl = text.contains("하여야 한다") || text.contains("해야 한다");
-    if has_obl && mods.iter().any(|m| m == "PERM") {
-        return false;
+///
+/// 표지는 **같은 절** 안에서만 대조한다. 한 문장의 `PERM` 과 다른 문장의 의무 표지를
+/// 섞어 거부하지 않는다 (#756).
+fn modality_ok(mods: &[(String, String)]) -> bool {
+    for (clause, m) in mods {
+        if m != "PERM" {
+            continue;
+        }
+        if has_negation(clause) || has_obligation(clause) {
+            return false;
+        }
     }
     true
 }
@@ -312,10 +531,10 @@ pub fn run_gate(
     let mut word_to_fails: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (idx, rec) in active_fails.iter().enumerate() {
-        let mut seen = BTreeSet::new();
-        for w in rec.text.replace(',', " ").split_whitespace() {
-            if seen.insert(w.to_string()) {
-                word_to_fails.entry(w.to_string()).or_default().push(idx);
+        for w in token_keys(&rec.text) {
+            let e = word_to_fails.entry(w).or_default();
+            if e.last() != Some(&idx) {
+                e.push(idx);
             }
         }
     }
@@ -323,7 +542,7 @@ pub fn run_gate(
     // 동음이의어 집합을 입력 순서와 무관하게 먼저 구축한다 (#612).
     let mut homonym_legal_names: BTreeSet<String> = BTreeSet::new();
     for t in legal_terms {
-        if t.homonym || t.note.contains("동음이의") {
+        if t.homonym || note_marks_homonym(&t.note) {
             homonym_legal_names.insert(t.name.clone());
         }
     }
@@ -388,11 +607,11 @@ pub fn run_gate(
                                 let rec = active_ref[i];
                                 let (ok, mods) = parse_with_table(rec, &cand_table);
                                 if ok {
-                                    if !modality_ok(&rec.text, &mods) {
+                                    if !modality_ok(&mods) {
                                         bad_mod = true;
                                         break;
                                     }
-                                    gain += rec.count;
+                                    gain = gain.saturating_add(rec.count);
                                     pick_better_rescued_src(&mut rescued_src, rec);
                                     if examples.len() < 3 && !examples.contains(&rec.text) {
                                         examples.push(rec.text.clone());
@@ -403,7 +622,13 @@ pub fn run_gate(
                         let (ok, why) = if bad_mod {
                             (false, Some("양상 충실도 불일치".to_string()))
                         } else if gain < min_gain {
-                            (false, Some(format!("새로 읽힌 문장 부족 ({gain} < {min_gain})")))
+                            (
+                                false,
+                                Some(format!("새로 읽힌 문장 부족 ({gain} < {min_gain})")),
+                            )
+                        } else if rescued_src.is_none() {
+                            // 이득이 0이거나 구제된 문장이 없으면 빈 출처 규칙을 내보내지 않는다.
+                            (false, Some("구제된 문장 출처 없음".to_string()))
                         } else {
                             (true, None)
                         };
@@ -441,10 +666,8 @@ pub fn run_gate(
     }
 
     // 명사 보강만으로 이미 파싱되는 문장은 불필요한 동의어 치환을 막기 위해 2단계에서 제외한다.
-    let after_nouns = TermTable::from_entries(
-        table.nouns.iter().map(|n| n.noun.clone()).collect(),
-        vec![],
-    );
+    let after_noun_names: Vec<String> = table.nouns.iter().map(|n| n.noun.clone()).collect();
+    let after_nouns = TermTable::from_entries(after_noun_names.clone(), vec![]);
     let sub_fails: Vec<&FailureRecord> = if after_nouns.is_empty() {
         active_fails.clone()
     } else {
@@ -456,15 +679,15 @@ pub fn run_gate(
     };
 
     // 2. 동의어(`140301`) 치환 후보 병렬 평가: find 별 distinct 동의어 대상 수 및 동음이의어 여부를 순서 무관하게 집계 (#612)
-    let mut syn_targets_by_find: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // 같은 일상용어가 다른 법령용어로 매핑되면 관계 종류와 무관하게 모호하다 (#756).
+    let mut targets_by_find: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut homonym_daily_names: BTreeSet<String> = BTreeSet::new();
     for rel in relations {
-        if rel.homonym || rel.note.contains("동음이의") {
+        if rel.homonym || note_marks_homonym(&rel.note) {
             homonym_daily_names.insert(rel.daily_term.clone());
         }
-        let rel_cd = effective_rel_cd(rel);
-        if rel_cd == REL_SYNONYM && rel.daily_term != rel.legal_term {
-            syn_targets_by_find
+        if rel.daily_term != rel.legal_term {
+            targets_by_find
                 .entry(rel.daily_term.clone())
                 .or_default()
                 .insert(rel.legal_term.clone());
@@ -479,7 +702,7 @@ pub fn run_gate(
         }
         let rel_cd = effective_rel_cd(rel);
         let is_hom = rel.homonym
-            || rel.note.contains("동음이의")
+            || note_marks_homonym(&rel.note)
             || homonym_daily_names.contains(&rel.daily_term)
             || homonym_legal_names.contains(&rel.legal_term);
         sub_cands_map
@@ -516,8 +739,8 @@ pub fn run_gate(
             let mut handles = Vec::new();
             for chunk in sub_cands.chunks(sub_chunk) {
                 let sub_fails_ref = &sub_fails;
-                let syn_ref = &syn_targets_by_find;
-                let hom_legal_ref = &homonym_legal_names;
+                let syn_ref = &targets_by_find;
+                let noun_names_ref = &after_noun_names;
                 handles.push(s.spawn(move || {
                     let mut rules = Vec::new();
                     let mut vs = Vec::new();
@@ -539,18 +762,15 @@ pub fn run_gate(
                             });
                             continue;
                         }
-                        let extra_noun = if !hom_legal_ref.contains(to)
-                            && legal_terms.iter().any(|t| t.name == *to)
-                            && validate_noun(to, false).is_none()
-                        {
-                            vec![to.clone()]
-                        } else {
-                            Vec::new()
-                        };
+                        // 평가 표는 실제로 내보낼 표(채택된 명사 + 이 치환)와 같아야 한다.
+                        // 임시 명사를 넣어 이득을 재고 채택 표에서 빼면 게이트와 실제 표가
+                        // 어긋난다 (#756).
                         let sub_only_table =
                             TermTable::from_entries(vec![], vec![(find.clone(), to.clone())]);
-                        let cand_table =
-                            TermTable::from_entries(extra_noun, vec![(find.clone(), to.clone())]);
+                        let cand_table = TermTable::from_entries(
+                            noun_names_ref.clone(),
+                            vec![(find.clone(), to.clone())],
+                        );
                         let mut gain = 0u64;
                         let mut bad_mod = false;
                         let mut examples = Vec::new();
@@ -561,11 +781,11 @@ pub fn run_gate(
                             }
                             let (ok, mods) = parse_with_table(rec, &cand_table);
                             if ok {
-                                if !modality_ok(&rec.text, &mods) {
+                                if !modality_ok(&mods) {
                                     bad_mod = true;
                                     break;
                                 }
-                                gain += rec.count;
+                                gain = gain.saturating_add(rec.count);
                                 pick_better_rescued_src(&mut rescued_src, rec);
                                 if examples.len() < 3 && !examples.contains(&rec.text) {
                                     examples.push(rec.text.clone());
@@ -575,7 +795,13 @@ pub fn run_gate(
                         let (ok, why) = if bad_mod {
                             (false, Some("양상 충실도 불일치".to_string()))
                         } else if gain < min_gain {
-                            (false, Some(format!("새로 읽힌 문장 부족 ({gain} < {min_gain})")))
+                            (
+                                false,
+                                Some(format!("새로 읽힌 문장 부족 ({gain} < {min_gain})")),
+                            )
+                        } else if rescued_src.is_none() {
+                            // 이득이 0이거나 구제된 문장이 없으면 빈 출처 규칙을 내보내지 않는다.
+                            (false, Some("구제된 문장 출처 없음".to_string()))
                         } else {
                             (true, None)
                         };

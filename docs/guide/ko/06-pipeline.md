@@ -4,8 +4,8 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-16
-basis_commit: 55930bd8ac31
+updated: 2026-12-18
+basis_commit: 2794f58cc2bb
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
@@ -139,6 +139,8 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 - `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`ksem/ktax.py`, 출력 `brackets.jsonl`, Lean `Brackets/`)
 - `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
 - `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`ksem/kdeleg.py`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
+
+`klaw-tables`(`[4b tax]`·`[4c equiv]`·`[4d mirror]`)는 입력 경계를 조용히 넘기지 않습니다. 깨진 법령 dict·스키마 위반·`context` 같은 참거짓 칸의 문자열, 인자 값 누락·흡수·중복, 잘못된 `--date`·`--files-list`는 표준오류와 종료 코드 2로 멈추고, 래퍼의 `err`·모르는 키(오타로 보이는 것)·같은 이름 법령은 경고와 `run.input` 통계(`lines`·`laws`·`err`·`dup_name`·`empty`)로 남깁니다. 산출물은 임시 파일에 쓴 뒤 한 번에 바꿔 달아 중간에 실패해도 이전 산출물과 섞이지 않고, `--no-lean` 재실행은 갱신되지 않은 Lean 모듈 수를 `lean_stale`로 알립니다 (#765).
 
 10장에서 다룹니다.
 
