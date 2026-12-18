@@ -3,6 +3,7 @@
 use crate::py::{arr, dumps, js, Obj};
 use crate::rec::label_art;
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 
@@ -48,6 +49,8 @@ pub struct Grouper {
     counts: Vec<((String, String, String), u64)>,
     sk_names: Vec<(String, String)>,
     sk_index: HashMap<(String, String), u32>,
+    // 법령 ID 와 이름의 대응은 그룹을 넘어 전역으로 같아야 한다 (#886).
+    law_names: HashMap<String, String>,
 }
 
 fn int(v: &Value) -> i128 {
@@ -55,18 +58,39 @@ fn int(v: &Value) -> i128 {
 }
 
 pub fn parse_side(line: &[u8]) -> Vec<Value> {
-    match serde_json::from_slice::<Value>(line).expect("옆 기록") {
+    let a = match serde_json::from_slice::<Value>(line).expect("옆 기록") {
         Value::Array(a) => a,
         _ => panic!("옆 기록이 배열이 아니다"),
-    }
+    };
+    // 옆 기록은 [a 네 칸, b 네 칸, kind, scope, grade, rd, rt, brief a, brief b] 의 15 원소다.
+    // 길이를 add 시점에 확인해 통계·그룹 반영 뒤 늦은 패닉이나 초과 원소 침묵 무시를 막는다 (#886).
+    assert_eq!(a.len(), 15, "옆 기록 배열 길이가 15 가 아니다: {}", a.len());
+    a
 }
 
 impl Grouper {
+    fn note_law(&mut self, id: &str, name: &str) {
+        match self.law_names.entry(id.to_string()) {
+            Entry::Occupied(e) => {
+                if e.get() != name {
+                    panic!("같은 법령 ID {id:?} 에 서로 다른 이름이 나온다: {:?} 대 {:?}", e.get(), name);
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(name.to_string());
+            }
+        }
+    }
+
     pub fn add(&mut self, line: &[u8], loc: Loc) {
         let a = parse_side(line);
         let law = |o: usize| a[o].as_str().expect("법령 ID 가 문자열이 아니다");
+        let name = |o: usize| a[o + 2].as_str().expect("법령 이름이 문자열이 아니다");
         let (la, aa, pa) = (law(0), int(&a[1]), int(&a[3]));
         let (lb, ab, pb) = (law(4), int(&a[5]), int(&a[7]));
+        let (name_a, name_b) = (name(0), name(4));
+        self.note_law(la, name_a);
+        self.note_law(lb, name_b);
         let kind = a[8].as_str().unwrap();
         let scope = a[9].as_str().unwrap();
         let grade = a[10].as_str().unwrap();
@@ -81,11 +105,7 @@ impl Grouper {
         }
         let o = (la, aa).cmp(&(lb, ab)) as i8;
         let ((xl, xa), (yl, ya)) = if o <= 0 { ((la, aa), (lb, ab)) } else { ((lb, ab), (la, aa)) };
-        let (x_name, y_name) = if o <= 0 {
-            (a[2].as_str().expect("법령 이름이 문자열이 아니다"), a[6].as_str().expect("법령 이름이 문자열이 아니다"))
-        } else {
-            (a[6].as_str().expect("법령 이름이 문자열이 아니다"), a[2].as_str().expect("법령 이름이 문자열이 아니다"))
-        };
+        let (x_name, y_name) = if o <= 0 { (name_a, name_b) } else { (name_b, name_a) };
         let key = (xl.to_string(), xa, yl.to_string(), ya, kind.to_string(), scope.to_string());
         let gi = match self.index.get(&key) {
             Some(&g) => g as usize,
@@ -215,5 +235,26 @@ impl Grouper {
                 .collect::<Vec<_>>()
                 .join(", ")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_record_must_have_exactly_fifteen_fields() {
+        let ok = serde_json::to_vec(&serde_json::json!([
+            "L1", 1000, "가법", 1, "L2", 2000, "나법", 1, "의무-금지", "같은 위계", "C",
+            false, false, {}, {}
+        ]))
+        .unwrap();
+        assert_eq!(parse_side(&ok).len(), 15);
+        for n in [13usize, 16] {
+            let arr: Vec<serde_json::Value> = (0..n).map(|_| serde_json::json!(0)).collect();
+            let line = serde_json::to_vec(&arr).unwrap();
+            let r = std::panic::catch_unwind(|| parse_side(&line));
+            assert!(r.is_err(), "{n} 원소 옆 기록은 거부돼야 한다");
+        }
     }
 }
