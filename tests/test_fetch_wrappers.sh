@@ -289,7 +289,7 @@ out="$(cd "$work/repo" && env -i PATH="$work/fakebin:$PATH" HOME="$work/home" \
 expect_rc "BSD date 폴백 실행" 0
 expect_contains "BSD date 폴백 시각" "2026-01-01T00:00:00+0900"
 
-# 11. 스냅샷과 --reuse-from 이 같은 디렉터리면 거부.
+# 11. 스냅샷과 --reuse-from 이 같은 디렉터리면(아직 생성 전이어도) 거부.
 make_repo
 mkdir -p "$work/repo/snap"
 out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
@@ -297,6 +297,104 @@ out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
   bash "$rs" --reuse-from snap snap 2>&1)"; rc=$?
 expect_rc "reuse-from 같은 디렉터리 거부" nonzero
 expect_not_contains "reuse-from 같은 디렉터리 미실행" "BIN"
+
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" --reuse-from ./newsnap/ newsnap 2>&1)"; rc=$?
+expect_rc "미생성 같은 디렉터리 reuse-from 거부" nonzero
+expect_not_contains "미생성 같은 디렉터리 미실행" "BIN"
+
+# 12. --targets 개행 포함 값은 잘리지 않고 그대로 전달·이스케이프된다.
+make_repo
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" --targets $'law\nbad' snap 2>&1)"; rc=$?
+expect_rc "개행 포함 targets 전달" 0
+expect_contains "개행 포함 targets 시작 로그 이스케이프" "\\n"
+expect_contains "개행 포함 targets 인자 보존" $'[--targets] [law\nbad]'
+
+# 13. cargo 없을 때 find 가 실패하면 낡은 바이너리를 침묵 실행하지 않는다.
+make_repo
+cat > "$work/fakebin/find" <<'EOS'
+#!/usr/bin/env bash
+echo "find: permission denied" >&2
+exit 1
+EOS
+chmod +x "$work/fakebin/find"
+out="$(cd "$work/repo" && env -i PATH="$work/fakebin:$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "find 실패 시 거부" nonzero
+expect_contains "find 실패 메시지" "신선도를 확인할 수 없습니다"
+expect_not_contains "find 실패 시 바이너리 미실행" "BIN"
+
+# 14. CARGO_BUILD_TARGET_DIR 산출물 위치를 따르고 설정 build.target-dir 도 해소한다.
+make_repo
+mkdir -p "$work/btd/release" "$work/repo/.cargo"
+printf '[build]\ntarget-dir = "%s"\n' "$work/btd" > "$work/repo/.cargo/config.toml"
+touch -t 202001010000 "$work/repo/.cargo/config.toml"
+cat > "$work/btd/release/klaw-fetch" <<'EOS'
+#!/usr/bin/env bash
+printf 'BTD-BIN\n'
+EOS
+chmod +x "$work/btd/release/klaw-fetch"
+touch -t 202101010000 "$work/btd/release/klaw-fetch"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+  CARGO_BUILD_TARGET_DIR="$work/btd" bash "$rs" snap 2>&1)"; rc=$?
+expect_rc "CARGO_BUILD_TARGET_DIR 실행" 0
+expect_contains "CARGO_BUILD_TARGET_DIR 바이너리 선택" "BTD-BIN"
+
+# 15. '=' 포함 따옴표 키(cfg(...))와 중첩 인라인 테이블·[env]·[profile.release] 탐지.
+for cfg in \
+  "target.'cfg(target_os = \"linux\")'.rustflags = [\"-C\", \"target-cpu=native\"]" \
+  'target = { x86_64-unknown-linux-gnu = { rustflags = ["-C", "target-cpu=native"] } }' \
+  '[profile.release]
+lto = true' \
+  '[env]
+RUSTFLAGS = "-C target-cpu=native"'
+do
+  make_repo
+  mkdir -p "$work/repo/.cargo"
+  printf '%s\n' "$cfg" > "$work/repo/.cargo/config.toml"
+  touch -t 202001010000 "$work/repo/.cargo/config.toml"
+  out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+    CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo KLAW_OC=key \
+    bash "$rs" snap 2>&1)"; rc=$?
+  expect_rc "확장 설정 rustflags/profile/env + cargo 없음 거부" nonzero
+  expect_not_contains "확장 설정 바이너리 미실행" "BIN"
+done
+
+# 16. 대시(-)로 시작하는 스냅샷(-- 뒤)·옵션 값(--옵션=-값)과 공백 포함 --oc-file.
+make_repo
+mkdir -p "$work/repo/-prev"
+printf 'dashkey\n' > "$work/repo/-oc.txt"
+chmod 644 "$work/repo/-oc.txt"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo \
+  bash "$rs" --oc-file=-oc.txt --reuse-from=-prev -- -snap 2>&1)"; rc=$?
+expect_rc "대시 시작 스냅샷·옵션 값 전달" 0
+expect_contains "대시 시작 --snapshot=-snap 형태 전달" "[--snapshot=-snap]"
+expect_contains "대시 시작 --reuse-from=-prev 형태 전달" "[--reuse-from=-prev]"
+expect_contains "대시 시작 --oc-file=-oc.txt 형태 전달" "[--oc-file=-oc.txt]"
+expect_contains "대시 시작 644 --oc-file 권한 경고" "WARN"
+
+printf 'two tokens\n' > "$work/oc-bad.txt"
+chmod 600 "$work/oc-bad.txt"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo \
+  bash "$rs" --oc-file "$work/oc-bad.txt" snap 2>&1)"; rc=$?
+expect_rc "내부 공백 --oc-file 거부" nonzero
+expect_not_contains "내부 공백 --oc-file 미실행" "BIN"
+
+ln -sf "$work/oc-good.txt" "$work/oc-link.txt"
+printf 'goodkey\n' > "$work/oc-good.txt"
+chmod 600 "$work/oc-good.txt"
+out="$(cd "$work/repo" && env -i PATH="$PATH" HOME="$work/home" \
+  CARGO_HOME="$work/cargo-home" CARGO=/nonexistent/cargo \
+  bash "$rs" --oc-file "$work/oc-link.txt" snap 2>&1)"; rc=$?
+expect_rc "600 대상 심볼릭 링크 --oc-file 실행" 0
+expect_not_contains "600 대상 심볼릭 링크 오탐 경고 없음" "WARN"
 
 if [ "$failures" -ne 0 ]; then
   printf 'fetch wrapper 시험 실패 %d건\n' "$failures" >&2

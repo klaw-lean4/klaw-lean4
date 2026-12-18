@@ -78,7 +78,7 @@ if [ "$has_scope_flag" = "false" ] && [ "$unknown_flag" = "false" ] && [ "${KLAW
   fi
   deduped_targets=""
   seen_targets=()
-  IFS=',' read -r -a target_items <<< "$norm_targets"
+  IFS=',' read -r -d '' -a target_items < <(printf '%s\0' "$norm_targets") || true
   for item in "${target_items[@]}"; do
     is_dup="false"
     for seen_item in ${seen_targets[@]+"${seen_targets[@]}"}; do

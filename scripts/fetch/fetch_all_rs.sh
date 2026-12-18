@@ -150,8 +150,35 @@ done
 snap="${args[0]}"
 rps="${args[1]:-4.0}"
 workers="${args[2]:-4}"
-if [ -n "$reuse_from" ] && [ -e "$snap" ] && [ "$snap" -ef "$reuse_from" ]; then
-  usage_error "스냅샷 디렉터리와 --reuse-from 이 같은 디렉터리입니다: $(printf '%q' "$snap")"
+norm_dir_path() {
+  local p="$1" d b dp
+  while [ "${p#./}" != "$p" ]; do p="${p#./}"; done
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  [ -n "$p" ] || p="."
+  if [ -d "$p" ]; then
+    (cd -- "$p" 2>/dev/null && pwd -P) || printf '%s' "$p"
+    return
+  fi
+  case "$p" in
+    */*) d="${p%/*}"; [ -n "$d" ] || d="/"; b="${p##*/}" ;;
+    *) d="."; b="$p" ;;
+  esac
+  if [ "$b" = "." ]; then
+    (cd -- "$d" 2>/dev/null && pwd -P) || printf '%s' "$d"
+  elif [ "$b" = ".." ] && [ -d "$d/.." ]; then
+    (cd -- "$d/.." 2>/dev/null && pwd -P) || printf '%s' "$p"
+  elif [ -d "$d" ]; then
+    dp="$(cd -- "$d" 2>/dev/null && pwd -P)" || dp="$d"
+    if [ "$dp" = "/" ]; then printf '/%s' "$b"; else printf '%s/%s' "$dp" "$b"; fi
+  else
+    printf '%s' "$p"
+  fi
+}
+if [ -n "$reuse_from" ]; then
+  if { [ -e "$snap" ] && [ "$snap" -ef "$reuse_from" ]; } \
+    || [ "$(norm_dir_path "$snap")" = "$(norm_dir_path "$reuse_from")" ]; then
+    usage_error "스냅샷 디렉터리와 --reuse-from 이 같은 디렉터리입니다: $(printf '%q' "$snap")"
+  fi
 fi
 
 is_positive_number() {
@@ -201,9 +228,10 @@ if [ "$targets_seen" = "true" ]; then
     usage_error "--targets 목록에 빈 항목이 있습니다: $(printf '%q' "$targets")"
   fi
   # 중복 타깃은 한 번만 돌린다(두 번 돌리면 status 덮어쓰기와 요청 중복).
+  # read 기본 구분자(\n)로 읽으면 개행 뒤 문자열이 잘려 침묵 통과하므로 NUL 구분자를 쓴다.
   deduped_targets=""
   seen_targets=()
-  IFS=',' read -r -a target_items <<< "$targets"
+  IFS=',' read -r -d '' -a target_items < <(printf '%s\0' "$targets") || true
   for item in "${target_items[@]}"; do
     item="${item#"${item%%[![:space:]]*}"}"
     item="${item%"${item##*[![:space:]]}"}"
@@ -272,11 +300,28 @@ if [ "$oc_file_seen" = "true" ]; then
     echo "ERROR: --oc-file 을 읽을 수 있는 일반 파일로 주세요: $(printf '%q' "$oc_file")" >&2
     exit 1
   fi
-  if ! grep -q '[^[:space:]]' "$oc_file"; then
+  if [ "$(tr -d '\000' < "$oc_file" | wc -c)" -ne "$(wc -c < "$oc_file")" ]; then
+    echo "ERROR: --oc-file 에 NUL 바이트가 들어 있습니다: $(printf '%q' "$oc_file")" >&2
+    exit 1
+  fi
+  oc_file_trimmed="$(trim_ws "$(cat -- "$oc_file")")"
+  if [ -z "$oc_file_trimmed" ]; then
     echo "ERROR: --oc-file 이 비어 있습니다(공백뿐): $(printf '%q' "$oc_file")" >&2
     exit 1
   fi
-  if [ -n "$(find "$oc_file" \( -perm -040 -o -perm -004 \) -print 2>/dev/null)" ]; then
+  case "$oc_file_trimmed" in
+    *[[:space:]]*)
+      unset oc_file_trimmed
+      echo "ERROR: --oc-file 값에 공백이나 여러 줄이 들어 있습니다: $(printf '%q' "$oc_file")" >&2
+      exit 1
+      ;;
+  esac
+  unset oc_file_trimmed
+  oc_find_path="$oc_file"
+  case "$oc_find_path" in
+    -*) oc_find_path="./$oc_find_path" ;;
+  esac
+  if [ -n "$(find -L "$oc_find_path" -prune \( -perm -040 -o -perm -004 \) -print 2>/dev/null)" ]; then
     echo "WARN: --oc-file 을 다른 사용자가 읽을 수 있습니다. 권한 600 을 권합니다: $(printf '%q' "$oc_file")" >&2
   fi
   unset KLAW_OC LAW_OC
@@ -365,14 +410,29 @@ scan_cargo_config() {
       for (i = 2; i <= n; i++) out = out "." parts[i]
       return out
     }
-    function check_path(path) {
-      if (path == "build.target-dir") print "target-dir"
-      else if (path == "build.target") print "target"
-      else if (path == "build.rustflags") print "rustflags"
-      else if (path ~ /^target\..*\.rustflags$/) print "rustflags"
+    function find_eq(s,   i, c, sq, dq, depth) {
+      sq = 0; dq = 0; depth = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (dq && c == "\\") { i++; continue }
+        if (c == "\"" && !sq) dq = !dq
+        else if (c == "\047" && !dq) sq = !sq
+        else if (!sq && !dq && (c == "{" || c == "[")) depth++
+        else if (!sq && !dq && (c == "}" || c == "]")) depth--
+        else if (!sq && !dq && depth == 0 && c == "=") return i
+      }
+      return 0
     }
-    # 인라인 테이블 본문에서 최상위 키만 본다.
-    function check_inline(prefix, body,   i, c, sq, dq, depth, part, eq) {
+    function check_path(path) {
+      if (path == "build.target-dir" || path == "env.CARGO_TARGET_DIR" || path == "env.CARGO_BUILD_TARGET_DIR") print "target-dir"
+      else if (path == "build.target" || path == "env.CARGO_BUILD_TARGET") print "target"
+      else if (path == "build.rustflags" || path == "build.rustc" || path == "build.rustc-wrapper" || path == "build.rustc-workspace-wrapper") print "rustflags"
+      else if (path ~ /^target\..*\.(rustflags|linker)$/) print "rustflags"
+      else if (path == "profile.release" || path ~ /^profile\.release\./) print "rustflags"
+      else if (path ~ /^env\.(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_PROFILE_RELEASE_.*|CARGO_TARGET_.*_(RUSTFLAGS|LINKER))$/) print "rustflags"
+    }
+    # 인라인 테이블 본문을 재귀적으로 훑는다.
+    function check_inline(prefix, body,   i, c, sq, dq, depth, part, eq, k, val, subpath) {
       sq = 0; dq = 0; depth = 0; part = ""
       for (i = 1; i <= length(body) + 1; i++) {
         c = (i <= length(body)) ? substr(body, i, 1) : ","
@@ -382,8 +442,16 @@ scan_cargo_config() {
         else if (!sq && !dq && (c == "{" || c == "[")) depth++
         else if (!sq && !dq && (c == "}" || c == "]")) depth--
         if (c == "," && !sq && !dq && depth == 0) {
-          eq = index(part, "=")
-          if (eq > 0) check_path(prefix "." norm_key(substr(part, 1, eq - 1)))
+          eq = find_eq(part)
+          if (eq > 0) {
+            k = norm_key(substr(part, 1, eq - 1))
+            val = trim(substr(part, eq + 1))
+            subpath = prefix "." k
+            check_path(subpath)
+            if (val ~ /^\{.*\}$/) {
+              check_inline(subpath, substr(val, 2, length(val) - 2))
+            }
+          }
           part = ""
         } else {
           part = part c
@@ -395,6 +463,7 @@ scan_cargo_config() {
       line = strip_comment($0)
       if (pending != "") line = pending " " line
       if (balance(line) > 0) { pending = line; next }
+      if (balance(line) < 0) { exit 1 }
       pending = ""
       line = trim(line)
       if (line == "") next
@@ -408,7 +477,7 @@ scan_cargo_config() {
         table = norm_key(inner)
         next
       }
-      eq = index(line, "=")
+      eq = find_eq(line)
       if (eq == 0) next
       key = norm_key(substr(line, 1, eq - 1))
       value = trim(substr(line, eq + 1))
@@ -418,6 +487,7 @@ scan_cargo_config() {
         check_inline(path, substr(value, 2, length(value) - 2))
       }
     }
+    END { if (pending != "") exit 1 }
   ' "$cargo_config")"; then
     echo "ERROR: cargo 설정을 읽을 수 없습니다: $cargo_config" >&2
     exit 1
@@ -466,19 +536,30 @@ if [ -n "$cargo_home" ]; then
   scan_cargo_config "$cargo_home/config"
 fi
 
-if [ -n "$config_target_dir_file" ] && [ "${CARGO_TARGET_DIR+x}" != "x" ]; then
-  echo "ERROR: $config_target_dir_file 에 build.target-dir 가 있습니다. 래퍼가 산출물 위치를 알 수 있게 CARGO_TARGET_DIR 도 같은 위치로 지정하세요." >&2
+has_target_dir_env="false"
+raw_target_dir=""
+if [ "${CARGO_TARGET_DIR+x}" = "x" ]; then
+  [ -n "$CARGO_TARGET_DIR" ] || usage_error "CARGO_TARGET_DIR 가 비어 있습니다"
+  has_target_dir_env="true"
+  raw_target_dir="$CARGO_TARGET_DIR"
+elif [ "${CARGO_BUILD_TARGET_DIR+x}" = "x" ]; then
+  [ -n "$CARGO_BUILD_TARGET_DIR" ] || usage_error "CARGO_BUILD_TARGET_DIR 가 비어 있습니다"
+  has_target_dir_env="true"
+  raw_target_dir="$CARGO_BUILD_TARGET_DIR"
+fi
+
+if [ -n "$config_target_dir_file" ] && [ "$has_target_dir_env" = "false" ]; then
+  echo "ERROR: $config_target_dir_file 에 build.target-dir 가 있습니다. 래퍼가 산출물 위치를 알 수 있게 CARGO_TARGET_DIR(또는 CARGO_BUILD_TARGET_DIR) 도 같은 위치로 지정하세요." >&2
   exit 1
 fi
 if [ -n "$config_target_file" ] && [ "${CARGO_BUILD_TARGET+x}" != "x" ]; then
   echo "ERROR: $config_target_file 에 build.target 이 있습니다. 래퍼가 산출물 위치를 알 수 있게 CARGO_BUILD_TARGET 도 같은 triple 로 지정하세요." >&2
   exit 1
 fi
-if [ "${CARGO_TARGET_DIR+x}" = "x" ]; then
-  [ -n "$CARGO_TARGET_DIR" ] || usage_error "CARGO_TARGET_DIR 가 비어 있습니다"
-  case "$CARGO_TARGET_DIR" in
-    /*) target_dir="$CARGO_TARGET_DIR" ;;
-    *) target_dir="$PWD/$CARGO_TARGET_DIR" ;;
+if [ "$has_target_dir_env" = "true" ]; then
+  case "$raw_target_dir" in
+    /*) target_dir="$raw_target_dir" ;;
+    *) target_dir="$PWD/$raw_target_dir" ;;
   esac
 else
   target_dir="$repo_root/rust/target"
@@ -506,8 +587,10 @@ if [ -z "$build_env_forced" ]; then
   while IFS= read -r env_name; do
     case "$env_name" in
       CARGO_PROFILE_RELEASE_*|CARGO_TARGET_*_RUSTFLAGS|CARGO_TARGET_*_LINKER)
-        build_env_forced="$env_name"
-        break
+        if [ -n "${!env_name:-}" ]; then
+          build_env_forced="$env_name"
+          break
+        fi
         ;;
     esac
   done < <(compgen -e)
@@ -569,17 +652,30 @@ else
     ${config_files[@]+"${config_files[@]}"}
   do
     [ -e "$src_path" ] || continue
-    while IFS= read -r -d '' found_path; do
-      if ! found_mtime="$(stat_mtime "$found_path")" || [ -z "$found_mtime" ]; then
-        echo "ERROR: 소스 신선도를 확인할 수 없습니다: $found_path" >&2
-        exit 1
-      fi
-      if [ "$found_mtime" -ge "$bin_mtime" ]; then
-        stale_path="$found_path"
-        break
-      fi
-    done < <(find "$src_path" -print0)
-    [ -n "$stale_path" ] && break
+    # 프로세스 치환(< <(find ...))은 find 실패 종료 코드를 삼켜 낡은 바이너리를
+    # 침묵 실행할 수 있으므로 pipefail 파이프라인으로 종료 코드를 확인한다.
+    if ! stale_out="$(
+      find "$src_path" -print0 | {
+        while IFS= read -r -d '' found_path; do
+          if ! found_mtime="$(stat_mtime "$found_path")" || [ -z "$found_mtime" ]; then
+            cat >/dev/null
+            exit 2
+          fi
+          if [ "$found_mtime" -ge "$bin_mtime" ]; then
+            printf '%s' "$found_path"
+            cat >/dev/null
+            break
+          fi
+        done
+      }
+    )"; then
+      echo "ERROR: 소스 신선도를 확인할 수 없습니다: $src_path" >&2
+      exit 1
+    fi
+    if [ -n "$stale_out" ]; then
+      stale_path="$stale_out"
+      break
+    fi
   done
   if [ -n "$stale_path" ]; then
     echo "ERROR: 소스가 바이너리보다 새롭거나 같은 시각인데($stale_path) cargo 를 찾을 수 없습니다. 낡은 바이너리를 실행하지 않습니다." >&2
@@ -597,24 +693,36 @@ if [ "$needs_build" = "true" ]; then
   fi
 fi
 
-cmd=("$bin" --snapshot "$snap" --base-url "$base_url" --rps "$rps" --workers "$workers")
+cmd=("$bin")
+# 대시(-)로 시작하는 값(-- 뒤 스냅샷이나 --reuse-from=-x 등)을 공백으로 떼어 넘기면
+# 바이너리 인자 파서(clap)가 플래그로 오인해 거부하므로 --옵션=값 형태로 넘긴다.
+add_opt() {
+  case "$2" in
+    -*) cmd+=("$1=$2") ;;
+    *) cmd+=("$1" "$2") ;;
+  esac
+}
+add_opt --snapshot "$snap"
+add_opt --base-url "$base_url"
+add_opt --rps "$rps"
+add_opt --workers "$workers"
 if [ "$oc_file_seen" = "true" ]; then
-  cmd+=(--oc-file "$oc_file")
+  add_opt --oc-file "$oc_file"
 fi
-[ -n "$reuse_from" ] && cmd+=(--reuse-from "$reuse_from")
+[ -n "$reuse_from" ] && add_opt --reuse-from "$reuse_from"
 if [ "$include_nts" = "true" ]; then
   cmd+=(--include-nts)
-  [ -n "$nts_rps" ] && cmd+=(--nts-rps "$nts_rps")
-  [ -n "$nts_workers" ] && cmd+=(--nts-workers "$nts_workers")
-  [ -n "$nts_staging" ] && cmd+=(--nts-staging "$nts_staging")
-  [ -n "$nts_max_consec" ] && cmd+=(--nts-max-consecutive-fails "$nts_max_consec")
+  [ -n "$nts_rps" ] && add_opt --nts-rps "$nts_rps"
+  [ -n "$nts_workers" ] && add_opt --nts-workers "$nts_workers"
+  [ -n "$nts_staging" ] && add_opt --nts-staging "$nts_staging"
+  [ -n "$nts_max_consec" ] && add_opt --nts-max-consecutive-fails "$nts_max_consec"
 fi
 if [ "$targets_seen" = "true" ]; then
-  cmd+=(--targets "$targets")
+  add_opt --targets "$targets"
   # 개행 등이 든 값으로 가짜 로그 줄을 만들 수 없게 %q 로 찍는다(스냅샷과 같은 방식).
   scope="targets=$(printf '%q' "$targets")"
 else
-  cmd+=(--tier "$tier")
+  add_opt --tier "$tier"
   scope="tier=$(printf '%q' "$tier")"
 fi
 
