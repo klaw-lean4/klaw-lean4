@@ -1380,7 +1380,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         let body: String = idx.iter().map(|&i| format!("{}\n", all_files[i])).collect();
         write_bytes(&lst, body.as_bytes())?;
         let mut cmd = Command::new(b.env.bin("klaw-xml"));
-        cmd.args(["parse", "--jobs", &b.jobs_s(), "--list"]).arg(&lst);
+        // klaw-xml 은 한 건이라도 읽지 못하면 0 이 아닌 코드로 끝난다(#763). 이 단계는 레코드마다 `err` 를
+        // 직접 읽어 Got::Err 로 넘기고 개수도 대조하므로, 오류 줄 때문에 빌드를 멈추지 않도록 --allow-errors 를 준다.
+        cmd.args(["parse", "--jobs", &b.jobs_s(), "--allow-errors", "--list"]).arg(&lst);
         if *is_ctx {
             cmd.arg("--ctx");
         } else if !b.a.doc.is_empty() {

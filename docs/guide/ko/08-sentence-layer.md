@@ -4,8 +4,8 @@ order: 8
 lang: ko
 title: 문장을 읽는 법
 summary: 법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙표, 격자 태거, 문맥 자유 문법, Earley 파서, SPPF, 의미 평가, 읽기)과 명사구 층, 조응어·각 호·준용 처리, 형식화 실패와 충실도 측정을 설명합니다.
-updated: 2026-12-17
-basis_commit: d1bdcaf
+updated: 2026-12-18
+basis_commit: 2794f58cc2bb
 sources:
   - rust/ksem-front/src/lib.rs
   - rust/ksem-earley/src/lib.rs

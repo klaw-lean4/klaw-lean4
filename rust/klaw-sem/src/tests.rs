@@ -90,14 +90,35 @@ fn issue_760_for_each_law_reports_error_lines_and_unwraps() {
 }
 
 /// #760: `write_ord_deleg` 가 법령별 추출 오류를 `if let Ok` 로 버렸다.
+/// #816: 오류는 죽이지 않고 목록으로 돌려줘 `run` 의 법령 오류 계약에 합친다.
 #[test]
 fn issue_760_ord_deleg_extraction_error_is_reported() {
     let d = tmp_dir("ord");
     let p = d.join("laws.jsonl");
     // 이름이 빠진 법령은 `extract_ord_deleg_law` 가 오류를 낸다(조례 위임 추출 실패).
     std::fs::write(&p, format!("{}\n", json!({"id": "000001", "kind": "법률", "articles": []}))).unwrap();
-    let r = write_ord_deleg(&p.to_string_lossy(), &d.join("out"));
-    assert!(r.is_err(), "조례 위임 추출 실패는 오류여야 함: {r:?}");
+    let (out_file, errs) = write_ord_deleg(&p.to_string_lossy(), &d.join("out")).unwrap();
+    assert_eq!(errs.len(), 1, "조례 위임 추출 실패는 목록으로 돌아와야 함: {errs:?}");
+    assert_eq!(errs[0].0, "000001");
+    assert!(out_file.exists(), "오류가 있어도 산출물 파일은 써야 함");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #816: 추출 오류가 10건을 넘어도 목록을 자르지 않는다(보고서 계수와 어긋남 방지).
+#[test]
+fn issue_816_ord_deleg_errors_not_truncated() {
+    let d = tmp_dir("ord_many");
+    let p = d.join("laws.jsonl");
+    let mut body = String::new();
+    for i in 0..12 {
+        body.push_str(&format!(
+            "{}\n",
+            json!({"id": format!("BAD{i:02}"), "name": "실패법", "kind": "법률", "articles": "not_a_list"})
+        ));
+    }
+    std::fs::write(&p, body).unwrap();
+    let (_, errs) = write_ord_deleg(&p.to_string_lossy(), &d.join("out")).unwrap();
+    assert_eq!(errs.len(), 12, "추출 오류 12건이 전부 돌아와야 함: {errs:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -277,7 +298,8 @@ fn test_write_ord_deleg_empty_and_match() {
     });
     std::fs::write(&laws_p, format!("{}\n", law)).unwrap();
     let out_dir = d.join("out");
-    let out_file = write_ord_deleg(&laws_p.to_string_lossy(), &out_dir).unwrap();
+    let (out_file, errs) = write_ord_deleg(&laws_p.to_string_lossy(), &out_dir).unwrap();
+    assert!(errs.is_empty(), "정상 입력에 추출 오류가 없어야 함: {errs:?}");
     assert!(out_file.exists());
     let body = std::fs::read_to_string(&out_file).unwrap();
     assert!(body.contains("시험법"));
