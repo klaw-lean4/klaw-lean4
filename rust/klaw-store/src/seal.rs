@@ -76,7 +76,7 @@ fn add_optional_pair(
 /// 해시가 없는 비대칭은 거부)을 쓴다. 지문 작성·대조가 같은 목록을 쓰므로 한쪽에만 있는
 /// 아티팩트가 생기지 않는다.
 pub fn manifest_artifacts(m: &StoreManifest) -> Result<Vec<ManifestArtifact>, String> {
-    let mut out = Vec::with_capacity(11);
+    let mut out = Vec::with_capacity(12);
     add_artifact(&mut out, "graph", &m.graph_file, &m.graph_sha256)?;
     add_artifact(
         &mut out,
@@ -109,6 +109,7 @@ pub fn manifest_artifacts(m: &StoreManifest) -> Result<Vec<ManifestArtifact>, St
         &m.abbreviations_sha256,
     )?;
     add_optional_pair(&mut out, "cases", &m.cases_file, &m.cases_sha256)?;
+    add_optional_pair(&mut out, "coverage", &m.coverage_file, &m.coverage_sha256)?;
     Ok(out)
 }
 

@@ -6,8 +6,10 @@
 //! - 2-해상도 `klaw.graph` CSR/CSC 바이너리 + Tarjan SCC + Dominators (`graph`)
 //! - 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT` 원자 교체 및 `verify` (`manifest`)
 //! - `klaw-build` 산출물 → Plane 1 세대 적재기 (`ingest`)
+//! - coverage 재료 세대 파일(`coverage`)과 스토어 직접 보고서 번들(`report`, `#950`)
 //! - 규범 세대 파일 지연 적재기와 LRU 캐시 (`norms`), `law_id -> offset` 색인 아티팩트 (`norms_idx`)
 
+pub mod coverage;
 pub mod graph;
 pub mod ingest;
 pub mod key;
@@ -15,6 +17,7 @@ pub mod manifest;
 pub mod norms;
 pub mod norms_idx;
 pub mod pack;
+pub mod report;
 pub mod search_idx;
 pub mod seal;
 

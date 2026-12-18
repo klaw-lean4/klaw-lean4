@@ -1,5 +1,6 @@
 //! 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT.{pid}.tmp` → `rename(CURRENT)` 원자 교체 및 `verify` (`#388` 6절 계약 1, 4).
 
+use crate::coverage::{CoverageArtifact, CoverageSummary};
 use crate::graph::{GraphStore, KlawGraph, KlawGraphView};
 use crate::key::Provenance12;
 use crate::norms_idx::NormIndex;
@@ -26,8 +27,19 @@ pub struct LawManifestRow {
     pub superseded: bool,
 }
 
+fn default_schema_version() -> u64 {
+    1
+}
+
+/// 새 세대가 쓰는 매니페스트 스키마 버전.
+pub const STORE_SCHEMA_VERSION: u64 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreManifest {
+    /// 매니페스트 스키마 버전. 구 세대(필드 없음)는 1, coverage 재료를
+    /// 담는 세대는 2다 (`#950` 구현 단위 2).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u64,
     pub version: u64,
     pub snap_date: String,
     pub laws_count: usize,
@@ -90,6 +102,16 @@ pub struct StoreManifest {
     pub cases_sha256: Option<String>,
     #[serde(default)]
     pub cases_count: usize,
+    /// coverage 재료 세대 파일(`coverage.v{N}.jsonl`, #950). 없는 세대는 `None`.
+    #[serde(default)]
+    pub coverage_file: Option<String>,
+    #[serde(default)]
+    pub coverage_sha256: Option<String>,
+    #[serde(default)]
+    pub coverage_count: usize,
+    /// 절/버킷별 coverage 합계. 보고서 수치는 이 값과 파일 재계산을 대조한다.
+    #[serde(default)]
+    pub coverage_summary: CoverageSummary,
     #[serde(default)]
     pub ingest_fingerprint: Option<String>,
 }
@@ -114,6 +136,7 @@ pub struct ExtraStoreFiles<'a> {
     pub unit_surfaces_prewritten: Option<(String, String)>,
     pub abbreviations_bytes: Option<&'a [u8]>,
     pub cases_bytes: Option<(usize, &'a [u8])>,
+    pub coverage: Option<CoverageArtifact>,
     pub ingest_fingerprint: Option<String>,
 }
 
@@ -310,7 +333,19 @@ pub fn commit_generation_full(
         None => (None, None, 0),
     };
 
+    let (coverage_file, coverage_sha256, coverage_count, coverage_summary) =
+        match extra.coverage {
+            Some(cov) => {
+                let cf = format!("coverage.{gen_prefix}.jsonl");
+                let csha = sha256_bytes(&cov.bytes);
+                write_fsync(&store_dir.join(&cf), &cov.bytes)?;
+                (Some(cf), Some(csha), cov.count, cov.summary)
+            }
+            None => (None, None, 0, CoverageSummary::new()),
+        };
+
     let manifest = StoreManifest {
+        schema_version: STORE_SCHEMA_VERSION,
         version,
         snap_date: graph.snap_date.clone(),
         laws_count: graph.laws.len(),
@@ -346,6 +381,10 @@ pub fn commit_generation_full(
         cases_file,
         cases_sha256,
         cases_count,
+        coverage_file,
+        coverage_sha256,
+        coverage_count,
+        coverage_summary,
         ingest_fingerprint: extra.ingest_fingerprint,
     };
 
@@ -451,6 +490,7 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
         &m.unit_surfaces_file,
         &m.abbreviations_file,
         &m.cases_file,
+        &m.coverage_file,
     ]
     .into_iter()
     .flatten()
@@ -493,6 +533,7 @@ pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView
         &m.unit_surfaces_file,
         &m.abbreviations_file,
         &m.cases_file,
+        &m.coverage_file,
     ]
     .into_iter()
     .flatten()
@@ -566,6 +607,7 @@ fn precheck_store_files(store_dir: &Path, m: &StoreManifest) -> Result<(), Strin
         &m.unit_surfaces_file,
         &m.abbreviations_file,
         &m.cases_file,
+        &m.coverage_file,
     ]
     .into_iter()
     .flatten()
@@ -1063,6 +1105,23 @@ fn verify_store_artifacts(store_dir: &Path, m: &StoreManifest) -> Result<(), Str
         &m.abbreviations_sha256,
     )?;
     check_optional_pair(store_dir, "cases", &m.cases_file, &m.cases_sha256)?;
+    if let Some(cf) =
+        check_optional_pair(store_dir, "coverage", &m.coverage_file, &m.coverage_sha256)?
+    {
+        let bytes = fs::read(store_dir.join(&cf)).map_err(|e| format!("{cf}: {e}"))?;
+        let (n, summary) = crate::coverage::summarize_bytes(&bytes)?;
+        if n != m.coverage_count {
+            return Err(format!(
+                "coverage 레코드 수 불일치: 파일 {n} != 매니페스트 {}",
+                m.coverage_count
+            ));
+        }
+        if !m.coverage_summary.is_empty() && summary != m.coverage_summary {
+            return Err("coverage 합계가 매니페스트 coverage_summary와 불일치".into());
+        }
+    } else if m.coverage_count != 0 {
+        return Err("coverage 파일은 없으나 coverage_count가 0이 아님".into());
+    }
 
     Ok(())
 }

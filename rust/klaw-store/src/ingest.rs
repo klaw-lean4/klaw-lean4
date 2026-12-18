@@ -476,7 +476,7 @@ fn compute_ingest_fingerprint(
     case_meta_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V4\0"); // V4: #935 별표 문서 자기 인용 결함 + #945 검증 불가 오탐 잔여분 적재 제외
+    h.update(b"KLW_INGEST_FP_V5\0"); // V5: #950 coverage 재료(coverage/resolved/farkas/penalty/expiry) 스토어 직접 기록
     h.update(snap_date.as_bytes());
     h.update(b"\0");
 
@@ -525,6 +525,12 @@ fn compute_ingest_fingerprint(
         ("quantity_conflicts", "quantity_conflicts.jsonl"),
         ("definition_conflicts", "definition_conflicts.jsonl"),
         ("faults", "faults.jsonl"),
+        ("coverage", "coverage.json"),
+        ("resolved", "resolved.jsonl"),
+        ("farkas", "farkas_conflicts.jsonl"),
+        ("penalty_targets", "penalty_targets.jsonl"),
+        ("penalty_stats", "penalty_stats.json"),
+        ("expiry", "expiry.jsonl"),
     ] {
         let p = build_out.join(rel);
         if p.is_file() {
@@ -685,7 +691,7 @@ fn compute_ingest_fingerprint_roots(
     kind_override: Option<&str>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V4\0"); // V4: #935 별표 문서 자기 인용 결함 + #945 검증 불가 오탐 잔여분 적재 제외
+    h.update(b"KLW_INGEST_FP_V5\0"); // V5: #950 coverage 재료(coverage/resolved/farkas/penalty/expiry) 스토어 직접 기록
     h.update(snap_date.as_bytes());
     h.update(b"\0");
     h.update(kind_override.unwrap_or("").as_bytes());
@@ -701,6 +707,12 @@ fn compute_ingest_fingerprint_roots(
             "quantity_conflicts.jsonl",
             "definition_conflicts.jsonl",
             "faults.jsonl",
+            "coverage.json",
+            "resolved.jsonl",
+            "farkas_conflicts.jsonl",
+            "penalty_targets.jsonl",
+            "penalty_stats.json",
+            "expiry.jsonl",
             "junyong.jsonl",
             "refs.jsonl",
             "ok.jsonl",
@@ -1597,6 +1609,9 @@ pub fn ingest_build_dir_with_options(
         &reused_unit_keys,
     )?;
 
+    // #950: coverage 재료를 같은 세대에 직접 기록한다(없는 절은 비운다).
+    let coverage_art = crate::coverage::collect_from_build_roots(&roots)?;
+
     commit_generation_full(
         store_dir,
         version,
@@ -1626,6 +1641,7 @@ pub fn ingest_build_dir_with_options(
             cases_bytes: cases_bytes_opt
                 .as_deref()
                 .map(|b| (cases_vec.len(), b)),
+            coverage: coverage_art,
             ingest_fingerprint: Some(ingest_fp),
             ..Default::default()
         },
@@ -1636,14 +1652,14 @@ pub fn ingest_build_dir_with_options(
 /// 출력 스토어 `_ls_abrv.jsonl` 해시/부재 표시. 하위 manifest가 그 세대의 모든 산출물
 /// 참조·해시를 담으므로, manifest 바이트 동일성이 병합 입력 동일성을 대표한다.
 /// 병합 로직 자체가 바뀌면 입력이 같아도 옛 세대를 돌려주므로, 그때는 버전 표지
-/// (`KLW_MERGE_FP_V1`)를 올려야 한다(하위 적재 지문과 같은 수동 관례).
+/// (`KLW_MERGE_FP_V2`)를 올려야 한다(하위 적재 지문과 같은 수동 관례).
 fn compute_merge_fingerprint(
     sub_manifest_bytes: &[Vec<u8>],
     out_store: &Path,
     snap_date: &str,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_MERGE_FP_V1\0");
+    h.update(b"KLW_MERGE_FP_V2\0"); // V2: #950 coverage 재료 병합 기록
     h.update(snap_date.as_bytes());
     h.update(b"\0");
     h.update((sub_manifest_bytes.len() as u64).to_le_bytes());
@@ -2075,6 +2091,13 @@ pub fn merge_sub_stores(
         &mut pack_readers,
     )?;
 
+    // #950: 하위 스토어 coverage 재료를 합쳐 같은 세대에 기록한다.
+    let coverage_paths: Vec<PathBuf> = sub_loaded
+        .iter()
+        .filter_map(|(sd, sm)| sm.coverage_file.as_ref().map(|f| sd.join(f)))
+        .collect();
+    let merged_coverage = crate::coverage::merge_store_files(&coverage_paths)?;
+
     commit_generation_full(
         out_store,
         version,
@@ -2139,9 +2162,26 @@ mod tests {
         )
         .unwrap();
 
+        // #950: coverage 재료가 같은 세대에 기록된다.
+        fs::write(
+            build_out.join("coverage.json"),
+            "{\"units\":4,\"parsed\":3,\"fail_reason\":{\"lex\":1}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("resolved.jsonl"),
+            "{\"law\":\"law:001\",\"art\":\"제1조\",\"kind\":\"cite\"}\n",
+        )
+        .unwrap();
+
         let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
         assert_eq!(m1.version, 1);
         assert!(m1.ingest_fingerprint.is_some());
+        assert_eq!(m1.schema_version, 2);
+        assert!(m1.coverage_file.is_some());
+        assert_eq!(m1.coverage_summary["parse"]["parsed"], 3);
+        assert_eq!(m1.coverage_summary["parse"]["failed"], 1);
+        assert_eq!(m1.coverage_summary["resolved"]["cite"], 1);
 
         // 동일 입력 재실행 시 세대 증가 없이 v1 그대로 fast-path 반환
         let m1_again = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
