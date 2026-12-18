@@ -351,6 +351,8 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 .iter()
                 .map(|d| r.norm_def.replace_all(s(d, "body"), "").into_owned())
                 .collect();
+            // 정렬 비교마다 대표 키 문자열을 다시 만들지 않게 미리 계산한다.
+            let rep_keys: Vec<_> = reps.iter().map(|d| def_rep_key(d)).collect();
             let mut order: Vec<usize> = (0..keys.len()).collect();
             order.sort_by(|&ia, &ib| {
                 keys[ib]
@@ -358,7 +360,7 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                     .len()
                     .cmp(&keys[ia].2.len())
                     .then_with(|| rep_nb[ia].cmp(&rep_nb[ib]))
-                    .then_with(|| def_rep_key(reps[ia]).cmp(&def_rep_key(reps[ib])))
+                    .then_with(|| rep_keys[ia].cmp(&rep_keys[ib]))
             });
             let variants = arr(order.iter().take(6).map(|&ki| {
                 let v = &keys[ki].2;
