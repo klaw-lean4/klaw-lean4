@@ -436,6 +436,7 @@ run_ops_checks() {
     cargo test --manifest-path "$base_dir/ops/server/klaw-ops-rs/Cargo.toml" -j "$jobs" || record_failure "Rust 서버 운영(klaw-ops-rs) 단위 시험"
     cargo test --manifest-path "$base_dir/ops/remote/Cargo.toml" -j "$jobs" || record_failure "Rust 원격 워커(klaw-remote) 단위 시험"
     bash "$base_dir/ops/server/tests/test_copilot_runner.sh" || record_failure "copilot-runner 셸 회귀 시험"
+    bash "$base_dir/ops/server/tests/test_install_915.sh" || record_failure "install.sh 멱등성 셸 회귀 시험"
   elif [ -e "$base_dir/.git" ]; then
     record_failure "ops/ 가 저장소 체크아웃에 없음 (운영 도구 시험 불가)"
     return 1

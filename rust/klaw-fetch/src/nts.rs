@@ -477,6 +477,74 @@ fn looks_like_error_html(body: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// NTS 응답 본문 상한 (#910). 다른 XML 경로의 64MB 상한과 같은 값이다.
+const MAX_NTS_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 응답 본문을 상한까지만 읽는다 (#910). 압축 응답은 reqwest 가 풀어 주므로 이 상한은 풀린 바이트에 건다.
+/// Content-Type 의 charset 라벨. 없거나 읽을 수 없으면 None(UTF-8 로 본다).
+fn charset_label(resp: &reqwest::Response) -> Option<String> {
+    let ct = resp.headers().get(reqwest::header::CONTENT_TYPE)?.to_str().ok()?;
+    for part in ct.split(';').skip(1) {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("charset=").or_else(|| part.strip_prefix("Charset=")) {
+            return Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+async fn read_capped_text_with_limit(mut resp: reqwest::Response, limit: usize) -> Result<String> {
+    // 비-UTF-8 charset(EUC-KR 등) 응답의 한글 패턴 매칭이 깨지지 않도록
+    // 선언된 charset 으로 디코딩한다. 라벨이 없거나 모르는 값이면 UTF-8 손실 변환이다.
+    let encoding = charset_label(&resp)
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    if let Some(len) = resp.content_length() {
+        if len as u64 > limit as u64 {
+            return Err(anyhow!("response declares {len} bytes (limit {limit})"));
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > limit {
+                    return Err(anyhow!("response exceeds {limit} bytes"));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(anyhow!("response read failed: {e}")),
+        }
+    }
+    Ok(decode_body(encoding, out))
+}
+
+/// 본문 바이트를 선언된 charset 으로 디코딩한다 (#910).
+/// UTF-8 이고 유효한 바이트열이면 버퍼를 그대로 재사용해 최대 64MB 본문이
+/// 복사본까지 두 배로 잡히지 않게 한다. BOM 제거와 깨진 바이트열의
+/// 대체 문자 처리는 종전 `encoding_rs` 디코딩과 같게 유지한다.
+fn decode_body(encoding: &'static encoding_rs::Encoding, out: Vec<u8>) -> String {
+    // UTF-16 BOM 이 있으면 encoding_rs 가 인코딩을 바꿔 읽으므로 그 경로는 맡긴다.
+    let utf16_bom = out.starts_with(&[0xFF, 0xFE]) || out.starts_with(&[0xFE, 0xFF]);
+    if encoding == encoding_rs::UTF_8 && !utf16_bom {
+        return match String::from_utf8(out) {
+            Ok(mut s) => {
+                if s.starts_with('\u{feff}') {
+                    s.drain(..'\u{feff}'.len_utf8());
+                }
+                s
+            }
+            Err(e) => encoding.decode(e.as_bytes()).0.into_owned(),
+        };
+    }
+    encoding.decode(&out).0.into_owned()
+}
+
+async fn read_capped_text(resp: reqwest::Response) -> Result<String> {
+    read_capped_text_with_limit(resp, MAX_NTS_BODY_BYTES).await
+}
+
 pub async fn resolve_dcm_id(
     client: &Client,
     law_prec_url: &str,
@@ -501,7 +569,7 @@ pub async fn resolve_dcm_id(
     if let Some(id) = extract_dcm_id(&final_url) {
         return Ok(Some(id));
     }
-    let body = resp.text().await?;
+    let body = read_capped_text(resp).await?;
     if let Some(id) = extract_dcm_id(&body) {
         return Ok(Some(id));
     }
@@ -530,7 +598,7 @@ pub async fn fetch_detail(
     if !status.is_success() {
         return Err(anyhow!("HTTP {status} from {action_url}"));
     }
-    let text = resp.text().await?;
+    let text = read_capped_text(resp).await?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -1131,5 +1199,57 @@ mod tests {
             resolve_dcm_id(&client, &url_ok, "100", &limiter).await.unwrap().as_deref(),
             Some("010000000000053861")
         );
+    }
+
+    #[test]
+    fn decode_body_reuses_utf8_and_keeps_bom_and_lossy_semantics() {
+        assert_eq!(decode_body(encoding_rs::UTF_8, "제1조".as_bytes().to_vec()), "제1조");
+        // UTF-8 유효 입력은 복사 없이 같은 버퍼를 재사용한다(포인터·용량 유지).
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice("제1조 본문".as_bytes());
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        let decoded = decode_body(encoding_rs::UTF_8, buf);
+        assert_eq!(decoded, "제1조 본문");
+        assert_eq!(decoded.as_ptr(), ptr, "decode_body copied the UTF-8 buffer");
+        assert_eq!(decoded.capacity(), cap);
+        // UTF-8 BOM 은 종전 encoding_rs 디코딩처럼 제거된다.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("가".as_bytes());
+        assert_eq!(decode_body(encoding_rs::UTF_8, bom), "가");
+        // 깨진 바이트열은 대체 문자로 떨어진다.
+        assert_eq!(decode_body(encoding_rs::UTF_8, vec![b'a', 0xFF, b'b']), "a\u{fffd}b");
+        // EUC-KR 선언은 그대로 그 인코딩으로 읽는다.
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("가");
+        assert_eq!(decode_body(encoding_rs::EUC_KR, euc.into_owned()), "가");
+    }
+
+    #[tokio::test]
+    async fn read_capped_text_rejects_body_over_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        async fn spawn_body(body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/action.do")
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let u1 = spawn_body("{\"ok\":true}").await;
+        let resp = client.get(&u1).send().await.unwrap();
+        assert_eq!(read_capped_text_with_limit(resp, 100).await.unwrap(), "{\"ok\":true}");
+        let u2 = spawn_body("{\"ok\":true,\"pad\":\"012345678901234567890123456789012345678901234567890123456789\"}").await;
+        let resp = client.get(&u2).send().await.unwrap();
+        let err = read_capped_text_with_limit(resp, 40).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 40"), "{err}");
     }
 }

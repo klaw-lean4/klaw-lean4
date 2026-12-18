@@ -660,6 +660,18 @@ fn native_probe(rust_root: &Path) -> R<Value> {
     let repo_root = rust_root.parent().unwrap_or(rust_root);
     let lean_src = repo_root.join("lean").join("KLawC");
     let lean_src = fs::canonicalize(&lean_src).unwrap_or(lean_src);
+    // 생성 프로젝트의 lean-toolchain 과 같은 값이어야 한다 (klaw-emit 상수와 중복, #942).
+    // 영속 .lake 캐시 버전을 가르는 데만 쓴다.
+    let lean_toolchain = match fs::read_to_string(repo_root.join("lean").join("lean-toolchain")) {
+        Ok(s) => s.trim().to_string(),
+        Err(x) => {
+            // 읽기 실패를 빈 툴체인과 같은 해시로 접으면 서로 다른 툴체인이
+            // 같은 .lake 를 공유할 수 있다. 빈 값으로 두고 호출 쪽이
+            // .lake 캐시 연결을 건너뛰게 한다 (#949 리뷰).
+            eprintln!("[주의] lean/lean-toolchain 읽기 실패, 영속 .lake 캐시를 연결하지 않습니다: {x}");
+            String::new()
+        }
+    };
     let kiwi_lib = detect_kiwi_lib();
     let kiwi_model = detect_kiwi_model();
     let model_ref = kiwi_model.clone().ok().flatten();
@@ -726,6 +738,7 @@ fn native_probe(rust_root: &Path) -> R<Value> {
         "orjson": true,
         "group_schema": 2,
         "lean_src": lean_src.to_string_lossy(),
+        "lean_toolchain": lean_toolchain,
     }))
 }
 
@@ -1017,6 +1030,59 @@ fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) 
     }
 }
 
+/// 영속 캐시 디렉터리 `target` 을 출력 안 `link` 자리에 심볼릭 링크로 연결한다.
+/// 이미 실제 경로가 있으면 덮어쓰지 않고 알린 뒤 false 를 돌려준다 (#768).
+fn link_cache_dir(target: &Path, link: &Path, label: &str) -> R<bool> {
+    if let Ok(meta) = fs::symlink_metadata(link) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(link);
+        } else {
+            eprintln!("[주의] {} 가 실제 경로라 영속 {label} 캐시를 연결하지 않습니다", link.display());
+            return Ok(false);
+        }
+    }
+    fs::create_dir_all(target).map_err(e("cache target"))?;
+    #[cfg(unix)]
+    {
+        let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        std::os::unix::fs::symlink(&abs_target, link).map_err(e("symlink cache dir"))?;
+    }
+    #[cfg(windows)]
+    {
+        let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        if let Err(x) = std::os::windows::fs::symlink_dir(&abs_target, link) {
+            // 폴백 실제 디렉터리는 영속 캐시와 이어지지 않으므로 성공처럼
+            // 보이지 않게 알린다 (#949 리뷰).
+            eprintln!(
+                "[주의] {} 심볼릭 링크 실패({x}), 실제 디렉터리로 폴백해 영속 {label} 캐시가 연결되지 않습니다",
+                link.display()
+            );
+            if !link.exists() {
+                fs::create_dir_all(link).map_err(e("create cache link fallback"))?;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        eprintln!("[주의] 이 플랫폼은 심볼릭 링크를 지원하지 않아 영속 {label} 캐시가 연결되지 않습니다");
+        fs::create_dir_all(link).map_err(e("create cache link fallback"))?;
+    }
+    Ok(true)
+}
+
+/// 파일을 임시 이름으로 복사한 뒤 원자적으로 교체한다. 캐시 보존·복원 전용이라
+/// 실패해도 빌드를 멈추지 않고 경고만 남긴다 (캐시는 최적화이지 산출물이 아니다).
+fn copy_file_atomic_warn(src: &Path, dst: &Path, label: &str) {
+    let tmp = dst.with_extension(format!("tmp-{}", std::process::id()));
+    let done = fs::copy(src, &tmp).and_then(|_| fs::rename(&tmp, dst));
+    if let Err(x) = done {
+        let _ = fs::remove_file(&tmp);
+        eprintln!("[주의] {label} 캐시 복사 실패 ({} -> {}): {x}", src.display(), dst.display());
+    }
+}
+
+/// `--cache-dir` / `KLAW_CACHE_DIR` 가 지정된 경우 같은 영속 캐시를 두 빌드가
+/// 동시에 쓰지 않도록 잠금을 잡는다 (#387, #911).
 fn acquire_cache_dir_lock(cache_dir: Option<&str>) -> R<Option<DirLock>> {
     let Some(cd) = cache_dir.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
@@ -1029,7 +1095,11 @@ fn acquire_cache_dir_lock(cache_dir: Option<&str>) -> R<Option<DirLock>> {
     Ok(Some(lock))
 }
 
-/// `--cache-dir` / `KLAW_CACHE_DIR` 가 지정된 경우 `$out` 밖의 영속 캐시로 `parse_cache` 와 `sem/` 을 분리한다 (#387).
+/// `--cache-dir` / `KLAW_CACHE_DIR` 가 지정된 경우 `$out` 밖의 영속 캐시로
+/// `parse_cache`·`sem/`·`lean/.lake` 를 분리하고 `state.json` 을 보존·복원한다 (#387, #942).
+/// 출력 디렉터리가 매 실행 새로 만들어져도 lake 증분과 증분 상태가 실행 간에 남는다.
+/// 산출물 자체는 복원하지 않으므로 `fast_unchanged` 의 거짓 적중은 생기지 않는다
+/// (`outputs_ok`·`args_sig`·파일 해시 검사가 그대로 적용된다).
 /// 쓰는 동안의 사용 잠금을 돌려주며, 빌드가 끝날 때까지 들고 있어야 다른 빌드의 GC 가 지우지 않는다 (#865).
 fn prepare_persistent_cache(
     cache_dir: &Path,
@@ -1037,6 +1107,8 @@ fn prepare_persistent_cache(
     parse_cache_arg: &mut Option<String>,
     parse_cache_ver: &str,
     sem_version: &str,
+    lake_version: &str,
+    link_lake: bool,
     keep_versions: usize,
 ) -> R<CacheLease> {
     let mut lease = CacheLease::default();
@@ -1052,38 +1124,41 @@ fn prepare_persistent_cache(
         *parse_cache_arg = Some(p_path.to_string_lossy().into_owned());
     }
 
-    let out_sem = out.join("sem");
-    if let Ok(meta) = fs::symlink_metadata(&out_sem) {
-        if meta.file_type().is_symlink() {
-            let _ = fs::remove_file(&out_sem);
-        } else {
-            // 이미 실제 경로가 있으면 덮어쓰지 않고, 영속 캐시 정리도 하지 않은 채 알린다 (#768).
-            eprintln!("[주의] {} 가 실제 경로라 영속 sem 캐시를 연결하지 않습니다", out_sem.display());
-            return Ok(lease);
-        }
-    }
     let s_name = format!("sem_v_{sem_version}");
     let s_target = cache_dir.join(&s_name);
     // 공유 사용 잠금을 먼저 잡은 뒤 디렉터리를 만들어 경쟁 GC 가 그사이 지우지 못하게 한다 (#865).
     lease.merge(acquire_cache_use_lock(cache_dir, std::ffi::OsStr::new(&s_name))?);
-    fs::create_dir_all(&s_target).map_err(e("sem cache_dir"))?;
-    gc_cache_versions(cache_dir, "sem_v_", &s_name, keep_versions);
-    #[cfg(unix)]
-    {
-        let abs_target = fs::canonicalize(&s_target).unwrap_or(s_target);
-        std::os::unix::fs::symlink(&abs_target, &out_sem).map_err(e("symlink out/sem"))?;
+    if link_cache_dir(&s_target, &out.join("sem"), "sem")? {
+        gc_cache_versions(cache_dir, "sem_v_", &s_name, keep_versions);
     }
-    #[cfg(windows)]
-    {
-        let abs_target = fs::canonicalize(&s_target).unwrap_or(s_target);
-        let _ = std::os::windows::fs::symlink_dir(&abs_target, &out_sem);
-        if !out_sem.exists() {
-            fs::create_dir_all(&out_sem).map_err(e("create out/sem fallback"))?;
+
+    if link_lake {
+        // 툴체인이 바뀌면 다른 디렉터리를 써서 옛 olean 을 새 lean 이 읽지 않게 한다.
+        // 소스 내용이 바뀐 모듈은 lake 가 trace 해시로 가려 다시 빌드한다.
+        let l_name = format!("lake_v_{lake_version}");
+        let l_target = cache_dir.join(&l_name);
+        let lean_dir = out.join("lean");
+        fs::create_dir_all(&lean_dir).map_err(e("out/lean"))?;
+        lease.merge(acquire_cache_use_lock(cache_dir, std::ffi::OsStr::new(&l_name))?);
+        if link_cache_dir(&l_target, &lean_dir.join(".lake"), "lake")? {
+            gc_cache_versions(cache_dir, "lake_v_", &l_name, keep_versions);
         }
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        fs::create_dir_all(&out_sem).map_err(e("create out/sem fallback"))?;
+
+    // state.json: 출력에 없고 캐시에 있으면 복원하고, 반대면 캐시에 보존한다.
+    // 양쪽 다 있으면 출력 쪽이 최신이므로 건드리지 않는다 (stage_state 가 끝에서 다시 보존한다).
+    lease.merge(acquire_cache_use_lock(cache_dir, std::ffi::OsStr::new("state.json"))?);
+    let out_state = out.join("state.json");
+    let cache_state = cache_dir.join("state.json");
+    let out_has = fs::symlink_metadata(&out_state).is_ok();
+    let cache_has = cache_state.is_file();
+    if !out_has && cache_has {
+        copy_file_atomic_warn(&cache_state, &out_state, "state.json 복원");
+        if out_state.is_file() {
+            println!("[incremental] 영속 캐시에서 state.json 복원");
+        }
+    } else if out_has && !cache_has && out_state.is_file() {
+        copy_file_atomic_warn(&out_state, &cache_state, "state.json 보존");
     }
     Ok(lease)
 }
@@ -1875,6 +1950,7 @@ struct Build {
     mods: Vec<Value>,
     timings: Vec<(String, f64)>,
     tmp: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     _cache_lease: CacheLease,
 }
 
@@ -1955,9 +2031,15 @@ impl Build {
         };
         // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876).
         let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some(), a.parse_cache_readonly);
+        let mut cache_dir: Option<PathBuf> = None;
         if let Some(cd) = &cache_dir_str {
             let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
+            let toolchain = py_str(&env.probe["lean_toolchain"]);
+            let lake_version = hash_tag(&[toolchain.as_bytes()]);
+            // 툴체인을 못 읽었으면(빈 값) 서로 다른 툴체인이 같은 .lake 를
+            // 공유하지 않도록 연결을 건너뛴다 (#949 리뷰).
+            let link_lake = !a.no_lean && !toolchain.is_empty();
             // 준비가 시작된 뒤 실패하면 OUT/sem 교체·GC 가 이미 일어났을 수
             // 있어 이전 성공 build_stages 를 그대로 두지 않는다 (#876).
             let prepared = prepare_persistent_cache(
@@ -1966,10 +2048,15 @@ impl Build {
                 &mut a.parse_cache,
                 &pver,
                 &sver,
+                &lake_version,
+                link_lake,
                 2,
             );
             match prepared {
-                Ok(lease) => cache_lease.merge(lease),
+                Ok(lease) => {
+                    cache_lease.merge(lease);
+                    cache_dir = Some(PathBuf::from(cd));
+                }
                 Err(x) => {
                     mark_build_stages_failed(Path::new(&a.out), "init");
                     return Err(x);
@@ -2032,7 +2119,7 @@ impl Build {
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
             refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(),
-            timings: Vec::new(), tmp: None, _cache_lease: cache_lease, a, env,
+            timings: Vec::new(), tmp: None, cache_dir, _cache_lease: cache_lease, a, env,
         })
     }
 
@@ -2380,8 +2467,24 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 return false;
             }
         }
-        if non_ctx_laws > 0 && (!out.join("sem").is_dir() || !out.join("shards").is_dir()) {
-            return false;
+        if non_ctx_laws > 0 {
+            let sh = out.join("shards");
+            if !out.join("sem").is_dir() || !sh.is_dir() {
+                return false;
+            }
+            // klaw-sem 이 끝까지 성공했을 때만 남기는 완료 표식을 확인한다 (#915).
+            // 디렉터리 존재만 보면 중간 종료된 부분 샤드를 완성으로 오인한다.
+            let marker_ok = fs::read_to_string(sh.join(".complete"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .map(|v| {
+                    v.get("laws").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+                        && v.get("files").and_then(Value::as_i64).is_some_and(|n| n >= 0)
+                })
+                .unwrap_or(false);
+            if !marker_ok {
+                return false;
+            }
         }
     }
     if !no_lean {
@@ -3341,6 +3444,14 @@ fn stage_check(b: &mut Build) -> R<bool> {
                 trty_stats = Some(v.clone());
             }
         }
+    } else {
+        // 조약 입력이 빠진 빌드: 이전 빌드의 조약 인용 산출물이 새 summary 와 함께 남지 않게 지운다 (#915).
+        let tc = p(b, "treaty_cites.jsonl");
+        match fs::remove_file(&tc) {
+            Ok(()) => println!("[3 check] 조약 입력 없음: 이전 treaty_cites.jsonl 제거"),
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => {}
+            Err(x) => eprintln!("[주의] 이전 treaty_cites.jsonl 을 지우지 못함 ({}): {x}", tc.display()),
+        }
     }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
@@ -3631,8 +3742,39 @@ struct SemOut {
     gpu_report: Option<Value>,
 }
 
+/// `--no-sem` 빌드는 sem 산출물을 만들지 않는다. 이전 빌드의 sem 산출물을 그대로 두면
+/// 새 summary·state 와 옛 입력 기준 coverage·shards 가 섞여 최신 결과처럼 남는다 (#915).
+fn cleanup_sem_outputs(out: &Path) {
+    for f in [
+        "coverage.json",
+        "typing.jsonl",
+        "conflicts.jsonl",
+        "resolved.jsonl",
+        "quantity_conflicts.jsonl",
+        "definition_conflicts.jsonl",
+        "farkas_conflicts.jsonl",
+        "conflict_groups.jsonl",
+        "fines.jsonl",
+        "penalty_targets.jsonl",
+    ] {
+        let p = out.join(f);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => {}
+            Err(x) => eprintln!("[주의] 오래된 sem 산출물을 지우지 못함 ({}): {x}", p.display()),
+        }
+    }
+    let sh = out.join("shards");
+    if sh.exists() {
+        if let Err(x) = remove_dir_all_safe(&sh) {
+            eprintln!("[주의] 오래된 샤드 디렉터리를 지우지 못함 ({}): {x}", sh.display());
+        }
+    }
+}
+
 fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>)> {
     if b.a.no_sem {
+        cleanup_sem_outputs(Path::new(&b.a.out));
         return Ok((None, Vec::new()));
     }
     let _gpu_guard = GpuStageGuard::enter(b.a.gpu, Some(tmp_root));
@@ -4082,6 +4224,10 @@ fn stage_state(b: &mut Build) -> R<bool> {
         w.flush().map_err(e("state.json.tmp"))?;
     }
     fs::rename(&tmp, &dst).map_err(e("state.json"))?;
+    // 출력 디렉터리가 다음 실행에서 지워져도 증분 상태가 남게 영속 캐시에 보존한다 (#942).
+    if let Some(cd) = &b.cache_dir {
+        copy_file_atomic_warn(&dst, &cd.join("state.json"), "state.json 보존");
+    }
     if let Some(sd) = &b.a.store {
         let sdir = Path::new(sd);
         fs::create_dir_all(sdir).map_err(e("mkdir store"))?;
@@ -8310,7 +8456,7 @@ mod tests {
         fs::create_dir_all(cache.join("sem_v_userdata")).unwrap();
         fs::write(cache.join("parse_v_mine.pkl"), b"x").unwrap();
         let mut pc = None;
-        let _lease = prepare_persistent_cache(&cache, &out, &mut pc, "curp", "curs", 2).unwrap();
+        let _lease = prepare_persistent_cache(&cache, &out, &mut pc, "curp", "curs", "curl", true, 2).unwrap();
         assert!(cache.join("sem_v_userdata").is_dir(), "사용자 디렉터리는 gc 대상이 아님");
         assert!(cache.join("parse_v_mine.pkl").is_file(), "사용자 파일은 gc 대상이 아님");
         assert_eq!(pc.as_deref(), Some(cache.join("parse_v_curp.pkl").to_str().unwrap()));
@@ -8325,6 +8471,69 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("sem_v_"))
             .collect();
         assert_eq!(sem_dirs.len(), 3, "최신 2개 버전 + 사용자 디렉터리 유지");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_cache_links_lake_and_restores_state_across_fresh_out() {
+        let dir = mk_temp_dir("persist_lake_state");
+        let cache = dir.join("cache");
+        let out1 = dir.join("out1");
+        let mut pc = None;
+        prepare_persistent_cache(&cache, &out1, &mut pc, "curp", "curs", "0123456789abcdef", true, 2).unwrap();
+        // 첫 실행이 .lake 산출물과 state.json 을 남긴 상황을 흉내 낸다.
+        fs::create_dir_all(out1.join("lean/.lake/build")).unwrap();
+        fs::write(out1.join("lean/.lake/build/KLawC.olean"), b"olean").unwrap();
+        fs::write(out1.join("state.json"), br#"{"sha256": {}, "files_sha256": {}, "args_sig": [], "edges": []}"#).unwrap();
+        copy_file_atomic_warn(&out1.join("state.json"), &cache.join("state.json"), "test");
+
+        // 출력 디렉터리가 지워진 다음 실행: 새 out 에서 .lake 와 state 가 이어져야 한다.
+        let out2 = dir.join("out2");
+        let mut pc2 = None;
+        prepare_persistent_cache(&cache, &out2, &mut pc2, "curp", "curs", "0123456789abcdef", true, 2).unwrap();
+        #[cfg(unix)]
+        assert_eq!(fs::read(out2.join("lean/.lake/build/KLawC.olean")).unwrap(), b"olean");
+        assert_eq!(fs::read(out2.join("state.json")).unwrap(), fs::read(cache.join("state.json")).unwrap());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(out2.join("lean/.lake")).unwrap().file_type().is_symlink());
+
+        // 툴체인 버전이 다르면 다른 .lake 디렉터리를 쓴다.
+        let out3 = dir.join("out3");
+        let mut pc3 = None;
+        prepare_persistent_cache(&cache, &out3, &mut pc3, "curp", "curs", "fedcba9876543210", true, 2).unwrap();
+        assert!(!out3.join("lean/.lake/build/KLawC.olean").exists());
+
+        // --no-lean 이면 lean 디렉터리를 만들지 않는다.
+        let out4 = dir.join("out4");
+        let mut pc4 = None;
+        prepare_persistent_cache(&cache, &out4, &mut pc4, "curp", "curs", "0123456789abcdef", false, 2).unwrap();
+        assert!(!out4.join("lean").exists());
+
+        // 실제 경로인 .lake 는 덮어쓰지 않는다.
+        let out5 = dir.join("out5");
+        fs::create_dir_all(out5.join("lean/.lake")).unwrap();
+        fs::write(out5.join("lean/.lake/mine"), b"mine").unwrap();
+        let mut pc5 = None;
+        prepare_persistent_cache(&cache, &out5, &mut pc5, "curp", "curs", "0123456789abcdef", true, 2).unwrap();
+        assert_eq!(fs::read(out5.join("lean/.lake/mine")).unwrap(), b"mine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_cache_preserves_existing_out_state_into_cache() {
+        let dir = mk_temp_dir("persist_state_save");
+        let cache = dir.join("cache");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("state.json"), b"{}").unwrap();
+        let mut pc = None;
+        prepare_persistent_cache(&cache, &out, &mut pc, "curp", "curs", "0123456789abcdef", true, 2).unwrap();
+        assert_eq!(fs::read(cache.join("state.json")).unwrap(), b"{}");
+        // 양쪽 다 있으면 출력 쪽을 캐시로 덮지 않는다.
+        fs::write(out.join("state.json"), b"{\"new\": 1}").unwrap();
+        let mut pc2 = None;
+        prepare_persistent_cache(&cache, &out, &mut pc2, "curp", "curs", "0123456789abcdef", true, 2).unwrap();
+        assert_eq!(fs::read(cache.join("state.json")).unwrap(), b"{}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9535,6 +9744,25 @@ mod tests {
         assert_ne!(ra, rb);
     }
 
+    /// #915: --no-sem 빌드는 옛 sem 산출물(coverage·shards·JSONL)을 지워 새 summary 와 섞이지 않게 한다.
+    #[test]
+    fn issue_915_no_sem_cleanup_removes_stale_sem_outputs() {
+        let dir = mk_temp_dir("915_no_sem_cleanup");
+        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "penalty_targets.jsonl"] {
+            fs::write(dir.join(f), "stale").unwrap();
+        }
+        fs::create_dir_all(dir.join("shards")).unwrap();
+        fs::write(dir.join("shards/law-00.jsonl"), "stale").unwrap();
+        fs::write(dir.join("summary.json"), "{}").unwrap();
+        cleanup_sem_outputs(&dir);
+        for f in ["coverage.json", "typing.jsonl", "conflicts.jsonl", "resolved.jsonl", "penalty_targets.jsonl"] {
+            assert!(!dir.join(f).exists(), "{f} 가 남았다");
+        }
+        assert!(!dir.join("shards").exists(), "shards 디렉터리가 남았다");
+        assert!(dir.join("summary.json").exists(), "sem 밖 산출물은 건드리면 안 된다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn issue_768_xml_files_errors_and_count_lines() {
         let dir = mk_temp_dir("768_xml");
@@ -9612,6 +9840,9 @@ mod tests {
                 "conflicts": {}
             })).unwrap(),
         ).unwrap();
+        // klaw-sem 완료 표식(.complete)이 없는 샤드는 부분 샤드로 보고 거부해야 한다 (#915).
+        assert!(!outputs_ready(&dir, false, false, false), "완료 표식 없는 샤드 디렉터리는 부분 샤드다");
+        fs::write(dir.join("shards/.complete"), b"{\"laws\":3,\"files\":1}\n").unwrap();
         assert!(outputs_ready(&dir, false, false, false), "무결함·법률유보 0건 정상 빌드는 증분 준비 상태여야 함");
 
         // 2) summary.json 에 결함 1건이 기록되어 있는데 faults.jsonl 이 빈 파일로 절단된 경우(다른 JSONL 이 비어 있지 않아도) false
@@ -10046,7 +10277,7 @@ mod tests {
         // 현재 parse 캐시 파일이 이미 있으면 current 가 최신 우선으로 유지되고 나머지 옛 버전이 GC 후보가 된다
         fs::write(cache.join("parse_v_curp.pkl"), b"cur").unwrap();
         let mut pc = None;
-        let _lease = prepare_persistent_cache(&cache, &out, &mut pc, "curp", "curs", 1).unwrap();
+        let _lease = prepare_persistent_cache(&cache, &out, &mut pc, "curp", "curs", "curl", false, 1).unwrap();
         assert!(cache.join("sem_v_0000000000000003").is_dir(), "다른 빌드가 쓰는 sem 버전은 지우면 안 됨");
         assert!(cache.join("parse_v_0000000000000003.pkl").is_file(), "다른 빌드가 쓰는 parse 버전은 지우면 안 됨");
         let sem_names: Vec<String> = fs::read_dir(&cache)

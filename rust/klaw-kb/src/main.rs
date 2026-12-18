@@ -273,6 +273,9 @@ where
     let mut written = 0usize;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
+    // 페이지를 받을 때마다 append 하면 뒷페이지 실패 뒤 재실행이 앞페이지를 다시 append 해
+    // 중복·구버전 행이 쌓인다 (#915). 전 페이지가 끝난 뒤 한 번에 쓴다.
+    let mut pending: Vec<T> = Vec::new();
     loop {
         let p = fetch(page)?;
         for (why, n) in &p.skipped {
@@ -287,8 +290,8 @@ where
             }
         }
         if !p.items.is_empty() {
-            store.append_jsonl(file, &p.items)?;
             written += p.items.len();
+            pending.extend(p.items);
         }
         fetched_rows += p.raw_rows;
         known_total = known_total.max(p.total);
@@ -312,6 +315,9 @@ where
             ));
         }
         page += 1;
+    }
+    if !pending.is_empty() {
+        store.append_jsonl(file, &pending)?;
     }
     if !skipped.is_empty() {
         eprintln!("[klaw-kb] 경고: {target} '{query}' 응답 {fetched_rows}행 중 제외 {skipped:?}");
@@ -790,6 +796,54 @@ mod tests {
         .err()
         .expect("반복 페이지는 오류여야 한다");
         assert!(err.contains("같은 페이지가 반복"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #915: 뒷페이지 조회가 실패하면 앞페이지 행을 파일에 남기지 않아, 재실행이 같은 페이지를
+    /// 다시 받아 중복·구버전 행을 쌓지 않는다.
+    #[test]
+    fn issue_915_collect_pages_does_not_append_partial_pages_on_failure() {
+        let (dir, store) = temp_store("partial-pages");
+        let file = "partial.jsonl";
+        let err = collect_pages(&store, file, "lstrmAI", "질의", |page| match page {
+            1 => Ok(PageOutcome::<String> {
+                items: vec!["첫 페이지 A".to_string(), "첫 페이지 B".to_string()],
+                total: 100,
+                raw_rows: u64::from(PAGE_DISPLAY),
+                skipped: BTreeMap::new(),
+            }),
+            _ => Err("뒷페이지 조회 실패".to_string()),
+        })
+        .err()
+        .expect("뒷페이지 실패는 오류여야 한다");
+        assert!(err.contains("뒷페이지"), "{err}");
+        let p = store.path(file);
+        let body = fs::read_to_string(&p).unwrap_or_default();
+        assert!(body.trim().is_empty(), "실패한 수집의 앞페이지가 파일에 남았다: {body:?}");
+
+        // 재실행이 성공하면 이번 실행의 행만 한 번 씩 들어간다.
+        // 총건수는 실제로 받는 행 수(PAGE_DISPLAY+1)와 같아야 한다 (#904 짧은 페이지 거부).
+        let written = collect_pages(&store, file, "lstrmAI", "질의", |page| match page {
+            1 => Ok(PageOutcome::<String> {
+                items: vec!["첫 페이지 A2".to_string(), "첫 페이지 B2".to_string()],
+                total: u64::from(PAGE_DISPLAY) + 1,
+                raw_rows: u64::from(PAGE_DISPLAY),
+                skipped: BTreeMap::new(),
+            }),
+            _ => Ok(PageOutcome::<String> {
+                items: vec!["둘째 페이지 C".to_string()],
+                total: u64::from(PAGE_DISPLAY) + 1,
+                raw_rows: 1,
+                skipped: BTreeMap::new(),
+            }),
+        })
+        .expect("재실행은 성공해야 한다");
+        assert_eq!(written, 3);
+        let body = fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 3, "중복 없이 3행이어야 한다: {body}");
+        assert!(!body.contains("첫 페이지 A\""), "구버전 행이 남았다: {body}");
+        assert!(body.contains("첫 페이지 A2") && body.contains("둘째 페이지 C"), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 

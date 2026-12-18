@@ -359,7 +359,9 @@ impl LbRe {
         LbRe {
             neg,
             class: regex::Regex::new(&format!("^(?:{})$", c)).unwrap(),
-            body: regex::Regex::new(&format!("^(?:{})", b)).unwrap_or_else(|e| panic!("{}: {}", b, e)),
+            // #910: 자리마다 `^(?:BODY)` 로 맞추면 맞지 않을 때마다 접미사 전체를 다시 훑어 이차가 된다.
+            // 앞에 고정하지 않은 검색으로 다음 후보 자리를 한 번에 찾고, 그 자리에서만 뒤보기를 본다.
+            body: regex::Regex::new(&format!("(?:{})", b)).unwrap_or_else(|e| panic!("{}: {}", b, e)),
         }
     }
     fn lb_ok(&self, s: &str, p: usize) -> bool {
@@ -369,43 +371,67 @@ impl LbRe {
         };
         hit != self.neg
     }
-    fn at<'t>(&self, s: &'t str, p: usize) -> Option<Caps<'t>> {
-        if !self.lb_ok(s, p) {
-            return None;
+    fn caps_at<'t>(&self, c: regex::Captures<'t>, s: &'t str, base: usize) -> Caps<'t> {
+        let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base))).collect();
+        Caps { text: s, pos }
+    }
+    /// `from` 이상에서 뒤보기를 통과할 수 있는 첫 자리. 뒤보기 판정은 바로 앞 글자만으로
+    /// 정해지므로, 통과할 수 없는 자리는 일치 시작이 될 수 없어 건너뛰어도 결과가 같다.
+    /// 긴 숫자열처럼 통과 불가 자리가 이어지면 한 글자씩 접미사를 다시 훑지 않는다.
+    fn next_candidate(&self, s: &str, from: usize) -> Option<usize> {
+        let mut q = from;
+        loop {
+            if q > s.len() {
+                return None;
+            }
+            if self.lb_ok(s, q) {
+                return Some(q);
+            }
+            if q >= s.len() {
+                return None;
+            }
+            q = fwd(s, q, 1);
         }
-        let c = self.body.captures(&s[p..])?;
-        let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + p, m.end() + p))).collect();
-        Some(Caps { text: s, pos })
     }
     pub fn finditer<'t>(&self, s: &'t str) -> Vec<Caps<'t>> {
         let mut out = Vec::new();
-        let mut p = 0;
-        loop {
-            if let Some(c) = self.at(s, p) {
-                let e = c.end();
-                out.push(c);
-                if e > p {
+        let mut p = 0usize;
+        while p <= s.len() {
+            let Some(c) = self.body.captures(&s[p..]) else { break };
+            let m0 = c.get(0).unwrap();
+            let start = p + m0.start();
+            if self.lb_ok(s, start) {
+                let caps = self.caps_at(c, s, p);
+                let e = caps.end();
+                out.push(caps);
+                // 빈 일치(e == start)는 한 글자 전진해야 같은 자리를 다시 내지 않는다.
+                // p 가 아니라 start 기준이다: 검색이 건너뛴 자리 뒤의 빈 일치도 마찬가지다.
+                if e > start {
                     p = e;
                     continue;
                 }
             }
-            if p >= s.len() {
+            if start >= s.len() {
                 break;
             }
-            p = fwd(s, p, 1);
+            let Some(q) = self.next_candidate(s, fwd(s, start, 1)) else { break };
+            p = q;
         }
         out
     }
     pub fn search<'t>(&self, s: &'t str) -> Option<Caps<'t>> {
-        let mut p = 0;
-        loop {
-            if let Some(c) = self.at(s, p) {
-                return Some(c);
+        let mut p = 0usize;
+        while p <= s.len() {
+            let c = self.body.captures(&s[p..])?;
+            let start = p + c.get(0).unwrap().start();
+            if self.lb_ok(s, start) {
+                return Some(self.caps_at(c, s, p));
             }
-            if p >= s.len() {
+            if start >= s.len() {
                 return None;
             }
-            p = fwd(s, p, 1);
+            p = self.next_candidate(s, fwd(s, start, 1))?;
         }
+        None
     }
 }

@@ -13,7 +13,6 @@ pub struct Rx {
     rate: Regex,
     period_after: Regex,
     period_before: Regex,
-    paren: Regex,
     ym: Regex,
     hm: Regex,
     comp_krw: Regex,
@@ -41,7 +40,6 @@ pub fn rx() -> &'static Rx {
         period_after: pyre(r"^\s*(?:이내|이상|이하)?\s*마다"),
         // PERIOD_BEFORE.search(text, 0, end): '매\s*$' 는 끝(또는 끝 줄바꿈 앞)에서 맞는다. \s 가 줄바꿈을 먹으므로 \z 와 같다
         period_before: pyre(r"매\s*\z"),
-        paren: pyre(r"\([^()]*\)"),
         ym: pyre(r"(\d+)\s*년\s*(\d+)\s*개월"),
         hm: pyre(r"(\d+)\s*시간\s*(\d+)\s*분"),
         comp_krw: pyre(r"(\d[\d,.]*(?:\s*(?:조|억|천만|백만|십만|만|천|백)\s*(?:\d[\d,.]*)?)+)\s*원"),
@@ -49,17 +47,49 @@ pub fn rx() -> &'static Rx {
     })
 }
 
+/// `\([^()]*\)` 를 변화 없을 때까지 " " 로 바꾸는 것과 같은 결과를 한 번의 선형 훑기로 낸다 (#910).
+/// 가장 바깥의 짝지어진 괄호 덩어리(안에 든 것은 통째로)가 바뀌고, 짝이 없는 괄호는 남는다.
+fn strip_nested_parens(text: &str) -> String {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    // 짝지어진 열림 위치 표시. 해시 집합 대신 위치 배열을 써서 괄호가
+    // 몰린 입력에서도 해싱 비용과 항목당 메모리 없이 선형으로 끝난다 (#910).
+    let mut matched = vec![false; text.len()];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'(' {
+            stack.push(i);
+        } else if b == b')' {
+            if let Some(open) = stack.pop() {
+                pairs.push((open, i + 1, stack.last().copied()));
+                matched[open] = true;
+            }
+        }
+    }
+    let mut spans: Vec<(usize, usize)> = pairs
+        .into_iter()
+        .filter(|(_, _, parent)| parent.map_or(true, |p| !matched[p]))
+        .map(|(a, b, _)| (a, b))
+        .collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (a, e) in spans {
+        out.push_str(&text[last..a]);
+        out.push(' ');
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 pub fn mask_nonbounds(text: &str) -> String {
     let r = rx();
     let mut text = r.date.replace_all(text, " ").into_owned();
     text = r.rate.replace_all(&text, " ").into_owned();
-    loop {
-        let next = r.paren.replace_all(&text, " ").into_owned();
-        if next == text {
-            return text;
-        }
-        text = next;
-    }
+    strip_nested_parens(&text)
 }
 
 /// (lo, hi, lo_open, hi_open), hi None = 열림
@@ -593,5 +623,18 @@ mod tests {
             );
             assert_eq!(qual_template(txt), "#으로", "{txt}");
         }
+    }
+
+    #[test]
+    fn mask_nonbounds_handles_deep_and_unmatched_parens_linearly() {
+        assert_eq!(mask_nonbounds("a(b(c)d)e"), "a e");
+        assert_eq!(mask_nonbounds("a(b)c(d)"), "a c ");
+        assert_eq!(mask_nonbounds("(a"), "(a");
+        assert_eq!(mask_nonbounds("((a)"), "( ");
+        let deep = format!("{}가{} 10일 이내", "(".repeat(40_000), ")".repeat(40_000));
+        let t = std::time::Instant::now();
+        let masked = mask_nonbounds(&deep);
+        assert_eq!(masked, "  10일 이내");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "mask_nonbounds too slow: {:?}", t.elapsed());
     }
 }

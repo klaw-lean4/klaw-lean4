@@ -349,64 +349,143 @@ fn pair(c: char) -> u8 {
 
 pub type Expr = (Option<V>, Option<String>);
 
+/// 식 트리 깊이 상한 (#910). 괄호·단항 부호·연산 사슬이 만드는 나무의 재귀(Drop·직렬화·변수 훑기)가
+/// 스택을 넘지 않도록 파싱 단계에서 거부한다.
+const MAX_EXPR_DEPTH: usize = 256;
+
+/// 식 트리 노드 수 상한 (#910). 깊이 상한만으로는 `⟦E(k-1)⟧+⟦E(k-1)⟧` 를 쌓아
+/// 깊이는 얕은 채 노드 수가 지수로 불어나는 복제를 막지 못한다. 참조를 복제하기 전에
+/// (깊이, 노드 수)를 재고, 연산으로 합칠 때 누적 노드 수가 상한을 넘으면 거부한다.
+const MAX_EXPR_NODES: usize = 10_000;
+
+fn is_bin(v: &V) -> bool {
+    matches!(v, V::List(xs) if xs.len() >= 3 && matches!(xs.first(), Some(V::Str(t)) if matches!(t.as_str(), "add" | "sub" | "mul" | "div" | "min" | "max")))
+}
+
+/// (깊이, 노드 수)를 상한에서 끊어 반복으로 잰다. 깊은 외부 트리에서도 재귀하지 않는다.
+fn v_size(v: &V) -> (usize, usize) {
+    let mut depth = 0usize;
+    let mut nodes = 0usize;
+    let mut stack: Vec<(&V, usize)> = vec![(v, 1)];
+    while let Some((cur, d)) = stack.pop() {
+        depth = depth.max(d);
+        nodes += 1;
+        if depth > MAX_EXPR_DEPTH || nodes > MAX_EXPR_NODES {
+            return (depth, nodes);
+        }
+        if is_bin(cur) {
+            if let V::List(xs) = cur {
+                stack.push((&xs[1], d + 1));
+                stack.push((&xs[2], d + 1));
+            }
+        }
+    }
+    (depth, nodes)
+}
+
 struct P<'a> {
     ts: Vec<Tok>,
     pos: usize,
     exprs: &'a [Expr],
+    nest: usize,
+    /// exprs[k] 의 (깊이, 노드 수) 캐시. 같은 참조를 거듭 재지 않는다.
+    sizes: Vec<Option<(usize, usize)>>,
 }
 
 impl P<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.ts.get(self.pos)
     }
-    fn atom(&mut self) -> Result<V, &'static str> {
+    fn atom(&mut self) -> Result<(V, usize, usize), &'static str> {
         match self.peek().cloned() {
             Some(Tok::Lp(v)) => {
                 self.pos += 1;
-                let e = self.add()?;
+                if self.nest >= MAX_EXPR_DEPTH {
+                    return Err("depth");
+                }
+                self.nest += 1;
+                let r = self.add();
+                self.nest -= 1;
+                let (e, d, n) = r?;
                 match self.peek() {
                     Some(Tok::Rp(v2)) if pair(v) == pair(*v2) => {}
                     _ => return Err("paren"),
                 }
                 self.pos += 1;
-                Ok(e)
+                Ok((e, d, n))
             }
             Some(Tok::Val(v)) => {
                 self.pos += 1;
-                Ok(v)
+                Ok((v, 1, 1))
             }
             Some(Tok::Ref(v)) => {
                 self.pos += 1;
                 match self.exprs.get(v) {
-                    Some((Some(e), _)) => Ok(e.clone()),
+                    Some((Some(e), _)) => {
+                        let (d, n) = match self.sizes[v] {
+                            Some(sz) => sz,
+                            None => {
+                                let sz = v_size(e);
+                                self.sizes[v] = Some(sz);
+                                sz
+                            }
+                        };
+                        if d > MAX_EXPR_DEPTH || n > MAX_EXPR_NODES {
+                            return Err("depth");
+                        }
+                        Ok((e.clone(), d, n))
+                    }
                     _ => Err("ref"),
                 }
             }
             Some(Tok::Op('-')) => {
                 self.pos += 1;
-                let a = self.atom()?;
-                Ok(V::List(vec![V::s("sub"), num_v(&BigRational::zero(), ""), a]))
+                if self.nest >= MAX_EXPR_DEPTH {
+                    return Err("depth");
+                }
+                self.nest += 1;
+                let r = self.atom();
+                self.nest -= 1;
+                let (a, da, na) = r?;
+                if da + 1 > MAX_EXPR_DEPTH || na + 2 > MAX_EXPR_NODES {
+                    return Err("depth");
+                }
+                Ok((V::List(vec![V::s("sub"), num_v(&BigRational::zero(), ""), a]), da + 1, na + 2))
             }
             _ => Err("operand"),
         }
     }
-    fn mul(&mut self) -> Result<V, &'static str> {
-        let mut e = self.atom()?;
+    fn mul(&mut self) -> Result<(V, usize, usize), &'static str> {
+        let (mut e, mut d, mut n) = self.atom()?;
         while let Some(Tok::Op(op @ ('*' | '/'))) = self.peek().cloned() {
             self.pos += 1;
-            let b = self.atom()?;
+            let (b, db, nb) = self.atom()?;
+            let nd = d.max(db) + 1;
+            let nn = n + nb + 1;
+            if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
+                return Err("depth");
+            }
             e = V::List(vec![V::s(if op == '*' { "mul" } else { "div" }), e, b]);
+            d = nd;
+            n = nn;
         }
-        Ok(e)
+        Ok((e, d, n))
     }
-    fn add(&mut self) -> Result<V, &'static str> {
-        let mut e = self.mul()?;
+    fn add(&mut self) -> Result<(V, usize, usize), &'static str> {
+        let (mut e, mut d, mut n) = self.mul()?;
         while let Some(Tok::Op(op @ ('+' | '-'))) = self.peek().cloned() {
             self.pos += 1;
-            let b = self.mul()?;
+            let (b, db, nb) = self.mul()?;
+            let nd = d.max(db) + 1;
+            let nn = n + nb + 1;
+            if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
+                return Err("depth");
+            }
             e = V::List(vec![V::s(if op == '+' { "add" } else { "sub" }), e, b]);
+            d = nd;
+            n = nn;
         }
-        Ok(e)
+        Ok((e, d, n))
     }
 }
 
@@ -424,9 +503,9 @@ pub fn parse_expr(s: &str, exprs: &[Expr], wrap: bool) -> Expr {
     if !ts.iter().any(|t| matches!(t, Tok::Op(_))) && !ts.iter().any(|t| matches!(t, Tok::Ref(_))) {
         return err("noOperator");
     }
-    let mut p = P { ts, pos: 0, exprs };
+    let mut p = P { ts, pos: 0, exprs, nest: 0, sizes: vec![None; exprs.len()] };
     let e = match p.add() {
-        Ok(e) => e,
+        Ok((e, _, _)) => e,
         Err(w) => return err(w),
     };
     if p.pos != p.ts.len() {
