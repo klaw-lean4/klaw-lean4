@@ -357,6 +357,57 @@ fn strip_style_script_tags(s: &str) -> String {
     out
 }
 
+
+/// `IMG_TAG`/`HTML_TAG` 정규식이 일치할 수 있는 태그 이름이 있는지 선형으로 먼저 본다.
+/// 일치 가능성이 없으면 정규식 치환을 건너뛴다: 태그가 수만 개 몰린 입력에서
+/// fancy-regex 탐색이 자리마다 되돌아가며 느려지는 것을 막는다 (#910).
+/// 이름 토큰이 목록에 정확히 있을 때만 후보로 치므로, 건너뛰어도 결과는 같다.
+fn has_tag_candidate(s: &str, img_only: bool) -> bool {
+    const NAMES: &[&str] = &[
+        "br", "p", "div", "span", "table", "thead", "tbody", "tr", "td", "th", "sup", "sub",
+        "font", "b", "i", "u", "a", "strong", "em", "center", "hr", "col", "colgroup", "caption",
+        "li", "ul", "ol", "blockquote", "pre", "nobr", "small", "s", "strike", "ins", "del",
+    ];
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if j < b.len() && b[j] == b'/' {
+            j += 1;
+        }
+        let start = j;
+        while j < b.len() && b[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j > start {
+            let name = &s[start..j];
+            if img_only {
+                if name.eq_ignore_ascii_case("img") {
+                    return true;
+                }
+            } else if NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+                || (name.len() == 2
+                    && (name.as_bytes()[0] == b'h' || name.as_bytes()[0] == b'H')
+                    && (b'1'..=b'6').contains(&name.as_bytes()[1]))
+                || ((name.eq_ignore_ascii_case("o")
+                    || name.eq_ignore_ascii_case("v")
+                    || name.eq_ignore_ascii_case("w")
+                    || name.eq_ignore_ascii_case("st1"))
+                    && j < b.len()
+                    && b[j] == b':')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `ksem.clean(s, article)`.
 pub fn clean(s: &str, article: bool) -> String {
     if s.is_empty() {
@@ -365,9 +416,15 @@ pub fn clean(s: &str, article: bool) -> String {
     let mut s = s.to_string();
     if s.contains('<') {
         s = strip_style_script_tags(&s);
-        s = py::sub(&IMG_TAG, &s, " [수식] ", 0);
-        s = py::sub(&HTML_TAG, &s, " ", 0);
-        s = py::sub(&FORMULA_PAREN, &s, "[수식](", 0);
+        if has_tag_candidate(&s, true) {
+            s = py::sub(&IMG_TAG, &s, " [수식] ", 0);
+        }
+        if has_tag_candidate(&s, false) {
+            s = py::sub(&HTML_TAG, &s, " ", 0);
+        }
+        if s.contains("[수식]") {
+            s = py::sub(&FORMULA_PAREN, &s, "[수식](", 0);
+        }
     }
     if s.contains('&') {
         s = s.replace("&quot;", "\"").replace("&nbsp;", " ");
