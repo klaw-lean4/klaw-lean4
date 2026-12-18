@@ -4,18 +4,19 @@ order: 8
 lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-18
+basis_commit: c7389bf8dd31
 sources:
-  - ksem/ksem.py
-  - ksem/_ksem_fast.c
-  - ksem/knp.py
-  - ksem/ksemcheck.py
-  - ksem/fidelity.py
-  - ksem/roundtrip.py
-  - ksem/granularity.py
+  - rust/ksem-front/src/lib.rs
+  - rust/ksem-earley/src/lib.rs
+  - rust/klaw-knp/src/lib.rs
+  - rust/ksem-front/src/knorm.rs
+  - rust/ksem-front/norm_rules.json
+  - rust/klaw-tools/src/propose_norm_rules.rs
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-rec/src/lib.rs
+  - rust/klaw-xml/src/lib.rs
   - tests/sentences.txt
-  - tests/test_perf_equiv.py
 keywords:
   - sentence layer
   - lexer
@@ -41,7 +42,35 @@ To check normative conflicts or numeric caps, klaw must read sentence structure.
 
 Sentence endings determine the norm modality via a finite regex table `PRED_RULES`: `OBL` ("하여야 한다"), `PROH` ("하여서는 아니 된다", "하지 못한다"), `PERM` ("할 수 있다"), `NOPOWER` ("할 수 없다"), `DEF` ("이란 …을 말한다"), `DELEG` ("대통령령으로 정한다"), `EXEMPT` ("그러하지 아니하다"), `APPLY` ("준용한다"), `SANCTION`, `PENALTY`, `DECL`, etc.
 
+If the words right before the predicate are a noun plus "또는" (or) or "및" (and), that noun joins the predicate: in "허가를 취소 또는 정지할 수 있다" the predicate is `취소 또는 정지` and the object is `허가`. The clause is not split in two, because "must revoke or suspend" does not require both.
+
 Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` 이·가, `OBJ` 을·를, `DAT` 에·에게, `INS` 으로·로, `GEN` 의, `CONDW` 경우·때, `CONDV`, `EXCW`, `CONVW`, `ADNW`, `ADVW`, `DET`, `CONJW`). Because particles like `이` or `과` can be ambiguous, each word receives a **set of candidate tags**—a **word lattice**.
+
+### Rule table for sentences that failed to parse
+
+`ksem/norm_rules.json` is a data table used only when a sentence the grammar could not read is tried **a second time** (`ksem/knorm.py`, #273). Sentences that already parse never reach it, so their IR does not change.
+
+| Field | What it does | Example |
+|---|---|---|
+| `rules` | Fixes spacing, periods, and quotation marks only. A rule that changes any letter cannot enter the table | `신고하여야한다` → `신고하여야 한다` |
+| `nouns` | Words that may also be read as nouns. The original tags stay, and every resulting reading is kept | "주식의 **분할** 또는 병합" |
+
+A sentence read this way records the rules it used in `norm`, and each rule records its source sentence in `src`.
+
+Spacing rules for `…외에` apply to every tail form (particles such as `는`·`도`·`만`·`까지`·`라도`·`조차` after `외에`·`이외에`, as well as adnominal `외의`·`이외의`) of each stem in the table; `외에` after a stem that is not in the table is left alone. Rules with an empty `find`, with `find` equal to `to`, or with leading/trailing whitespace, and nouns containing whitespace or commas, are dropped at load time.
+
+`klaw-tools propose-norm-rules` collects candidates (`propose`) and filters them (`gate`). `propose` derives candidates from the word frequencies of sentences that already parse; the LLM options (`--model`, `--jobs`, …) are rejected rather than ignored. A person's candidates go through the same gate with `--proposals`. The gate records accepted/rejected, the reason and the gain in `verdict.jsonl`, and `--accept` appends the accepted candidates to `ksem/norm_rules.json`. The build reads only the accepted table.
+
+For spacing rules, code (`knorm.basis`) determines which article the rule follows and stores it in `basis`. A rule with no matching article, or one that contradicts an article, is rejected. The sources are the [Hangeul orthography](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001) (a Ministry of Culture notice, published by the National Institute of Korean Language) and the Ministry of Government Legislation's [drafting standard for statutes](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd).
+
+| Basis | Corrected | Rejected |
+|---|---|---|
+| Orthography art. 41 (particles) | `사업자 는` → `사업자는` | |
+| Art. 42 (bound nouns) | `할수 있다` → `할 수 있다` | `검토한바`, `되는지`, `법률대로`: the same form may be an ending or a particle |
+| Art. 45 (connectives) | `법인또는` → `법인 또는` | `소유자등`: the attached '등' may belong to a defined abbreviation |
+| Art. 47 (auxiliary verbs) | `신고하여야한다` → `신고하여야 한다` | `해지하면` → `해지 하면`: this would change the predicate |
+| Drafting standard | `기간내에` → `기간 내에`, `아니된다` → `아니 된다` | `국내에`, `시행전후`, `개인전을` |
+| Art. 2 (words) | `발간요령` → `발간 요령`, `허가하 여` → `허가하여` | `경정청구하여야` → `경정 청구하여야` |
 
 ## 3. CFG, Earley, SPPF, and S-Attributed Evaluation
 

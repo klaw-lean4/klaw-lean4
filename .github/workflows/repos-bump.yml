@@ -1,0 +1,62 @@
+name: Repos Lock Bump
+
+on:
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+      - name: Check latest tags for pinned repos
+        id: check
+        run: |
+          python3 - << "PY"
+          import json, subprocess
+          lock = json.load(open("repos.lock.json", encoding="utf-8"))
+          changed = False
+          for name, info in lock.get("repos", {}).items():
+              out = subprocess.check_output(
+                  ["git", "ls-remote", "--tags", "--refs", info["url"]],
+                  text=True,
+              ).strip().splitlines()
+              if not out:
+                  continue
+              rev, ref = out[-1].split("\t")
+              tag = ref.rsplit("/", 1)[-1]
+              if info.get("tag") != tag or info.get("rev") != rev:
+                  info["tag"] = tag
+                  info["rev"] = rev
+                  changed = True
+          if changed:
+              json.dump(lock, open("repos.lock.json", "w", encoding="utf-8"), indent=2)
+              open("repos.lock.json", "a", encoding="utf-8").write("\n")
+          print(f"changed={str(changed).lower()}")
+          PY
+      - name: Open PR if repos.lock.json changed
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet repos.lock.json; then
+            echo "No updates in repos.lock.json"
+            exit 0
+          fi
+          BRANCH="chore/repos-bump-$(date -u +%Y%m%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add repos.lock.json
+          git commit -m "chore(deps): bump repos.lock.json"
+          git push origin "$BRANCH"
+          gh pr create --base develop --head "$BRANCH" \
+            --title "chore(deps): bump repos.lock.json" \
+            --body "Automated weekly check of pinned feature repository tags. Review and merge manually."

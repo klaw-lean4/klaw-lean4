@@ -72,7 +72,7 @@
 Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 행위, 조건 원자*, 예외 원자*, 인용*, 읽기 번호 }
 ```
 
-- **예외는 [Catala] 기본 논리를 따릅니다.** "다만 …은 그러하지 아니하다"와 "…에도 불구하고"는 예외 원자가 됩니다. 우선순위 간선은 단서 > 본문, 특칙 > 일반, 상위법 > 하위법, 신법 > 구법입니다. 해소는 `ksemcheck.resolved`가 맡고, 해소 근거마다 Lean 정리가 하나씩 붙습니다(예: `fit_resolves`).
+- **예외는 [Catala] 기본 논리를 따릅니다.** "다만 …은 그러하지 아니하다"와 "…에도 불구하고"는 예외 원자가 됩니다. 해소는 `ksemcheck.resolved`(Rust `klaw-check`)가 맡으며, 현재 구현하는 해소 근거는 ① 같은 항의 단서(`다만`), ② `불구하고`·`제외하고` 특칙(같은 조·같은 법·상대 법령 조문 인용), ③ "이 법에 적합" 조건(`fit_resolves`), ④ 위임 범위(상위 위임 조와 같은 가족 하위 법령의 근거 인용), ⑤ 같은 위계의 묵시적 특별규정(요건 포함 관계)입니다. 위계가 다른 두 규범(상위법·하위법)은 상위법 우선으로 자동 해소하지 않고 위계 간 충돌 후보로 남기며(`scope`로 구분), 신법 > 구법 간선은 현재 구현에 없습니다. 해소 근거마다 Lean 정리가 하나씩 붙습니다(예: `fit_resolves`).
 - **타입 (타입 합성)**: 규범의 타입은 (위계, 양상, 위임 근거)이고, 검사 규칙은 다음과 같습니다.
   ```
   ℓ ≥ 시행령,  양상 ∈ {의무부과, 권리제한, 벌칙},  상위 위임 간선 없음   ⊢   ill-typed
@@ -106,6 +106,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 - `decide`와 `decide +kernel`만 씁니다. `native_decide`(`decide +native`)는 `Lean.ofReduceBool`로 컴파일러를 신뢰 기반에 넣으므로(`Lean.trustCompiler` 공리) **금지**합니다.
 - **공리 감사**: 모든 선언이 쓰는 공리는 `propext`, `Classical.choice`, `Quot.sound` 가운데 일부여야 합니다. `Audit.lean`의 `#audit_axioms`가 빌드 중에 `KLawC`의 모든 선언을 검사하고, CI는 툴체인에 들어 있는 `leanchecker --fresh`로 `.olean`을 커널에 다시 넣어 확인합니다.
 - **일반 정리 우선**: 사례마다 2^n을 열거하기보다 성질을 한 번 증명하고(`fit_resolves`, `consistent_of_check`, `disjoint_sound`, `check_sound`), 생성 코드는 그 정리를 적용만 합니다. 그래야 Lean이 표 조회보다 많은 일을 합니다.
+- **재귀는 정리로, 계산은 인증서로**: 위임·준용 사슬, 조·항·호 중첩처럼 재귀 구조에 대한 성질은 일반 정리로 한 번만 증명합니다. 법령마다는 Lean 밖 코드(지금은 Python)가 만든 인증서를 커널이 확인합니다(예: `Core/Farkas.lean`의 `check_sound`, `Theories/Fit.lean`의 `fit_resolves`). 사슬 전체를 펼친 항이나 법령 여러 개를 가로지르는 탐색을 커널 `decide`로 계산하지 않습니다. 법령 하나의 인용 목록을 한 번 훑는 `refs_ok`(`klawc.py`, `Ref.ok_sound`가 전체 명세를 보장)는 그 법령 크기에 비례하는 인증서 확인이라 이 원칙 안에 듭니다. AGENTS.md 규칙 7("커널 `decide`나 일반 정리로 닫는다")을 이렇게 좁혀 읽습니다.
 
 ### 7.3 폭발 원리 방지 (상충 허용)
 - 법령은 공리가 아니라 **값**입니다. 생성 코드는 `axiom`이나 `opaque` 없이 `def`만 만듭니다. 규범 사이의 충돌은 `Bool` 계산 결과일 뿐이어서 Lean 논리에 모순을 들여오지 않습니다(`Theories/Consistency.lean`).
@@ -131,7 +132,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 
 표본이 아니라 말뭉치 전체에 대해 성질을 진술합니다. 반례 하나하나가 발견입니다.
 
-- **과태료 상한**: 모든 조례의 과태료 금액은 어떤 근거 상한 이하여야 합니다. 근거는 각각 따로 주어진 권한입니다. ① 지방자치법 제34조제1항(조례 위반 1천만원), 공공시설 부정사용 구절은 같은 법 제156조제2항(50만원), 면탈 구절은 같은 항의 "징수를 면한 금액의 5배"(금액이 아니라 배수로 대조), ② 그 단위가 인용한 법률 조문의 상한, ③ 조례가 근거로 든 법률(제1조가 「」로 든 법률, 약칭 "법")의 과태료 조 가운데 그 단위가 인용한 위반 조를 든 조의 상한(위반 조를 하나도 인용하지 않은 "과태료" 조면 근거 법률의 모든 과태료 조). 근거를 더하면 초과 판정은 줄기만 합니다. 포상금·기금 재원 조의 금액은 과태료로 세지 않습니다. 시행령·시행규칙 별표의 부과기준 금액은 위임한 법률 조문의 상한과 비교합니다. 구현은 `ksem/kfine.py`이고, 금액마다 근거 상한 목록을 붙여 `Core/Fine.lean`의 `FineA`로 넘깁니다. 이내는 `∃ c ∈ f.auths, f.amount ≤ c`(`FineA.all_within`), 초과는 모든 근거 상한 각각보다 크다(`FineA.over`)이고, 두 판정이 최댓값 비교와 같다는 것은 `FineA.ok_iff_max`가 증명합니다. 지방자치법 상한은 `KLawC.Local` 상수로 적습니다.
+- **과태료 상한**: 모든 조례의 과태료 금액은 어떤 근거 상한 이하여야 합니다. 근거는 각각 따로 주어진 권한입니다. ① 지방자치법 제34조제1항(조례 위반 1천만원), 공공시설 부정사용 구절은 같은 법 제156조제2항(50만원), 면탈 구절은 같은 항의 "징수를 면한 금액의 5배"(금액이 아니라 배수로 대조), ② 그 단위가 인용한 법률 조문의 상한, ③ 조례가 근거로 든 법률(제1조가 「」로 든 법률, 약칭 "법")의 과태료 조 가운데 그 단위가 인용한 위반 조를 든 조의 상한(위반 조를 하나도 인용하지 않은 "과태료" 조면 근거 법률의 모든 과태료 조). 근거를 더하면 초과 판정은 줄기만 합니다. 포상금·기금 재원 조의 금액은 과태료로 세지 않습니다. 시행령·시행규칙 별표의 부과기준 금액은 위임한 법률 조문의 상한과 비교합니다. 구현은 `ksem/kfine.py`이고, 금액마다 근거 상한 목록을 붙여 `Core/Fine.lean`의 `FineA`로 넘깁니다. 이내는 금액이 0이거나 `∃ c ∈ f.auths, f.amount ≤ c`(`FineA.all_within`), 초과는 모든 근거 상한 각각보다 크다(`FineA.over`)이고, 두 판정이 최댓값 비교와 같다는 것은 `FineA.ok_iff_max`가 증명합니다. 지방자치법 상한은 `KLawC.Local` 상수로 적습니다.
 - **별표·서식 대 본문**: 본문의 수치(상한, 기한)와 별표 값이 맞는지 봅니다.
 - **개정문 대 통합본**: 개정문("제N조 중 'A'를 'B'로 한다")을 이전 통합본에 적용한 결과가 새 통합본과 조·항·호 단위로 같은지 봅니다. 이력은 legalize-kr의 법률별 커밋을 공포일자·공포번호로 연결해 씁니다.
 
@@ -185,10 +186,14 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 반격자, 단조 프레임워크, MFP | 흐름 분석 공통 | `analysis.mfp` | 위 두 분석이 이것을 씀 | 적용 (`def_flow`가 위 두 분석을 통해 씀) |
 | 상수 전파 격자 (미정/상수/불명) | 금액 | `analysis.const_meet` | `test_analysis.py` | 구현 |
 | 지배자 트리 | 위임 사슬 | `analysis.dominators`, `ksemcheck.delegation_chains` | `test_analysis.py` 법률→시행령 둘→규칙 | 적용 (법률유보 후보에 `chain`·`rooted`를 남김, 등급은 M 그대로) |
+| 읽기 매개변수가 셋인 타입 판정 | 자치법규 법률유보 (지방자치법 제28조제1항 단서, 제29조) | `ksemcheck.local_addr`·`local_basis`·`local_purpose_basis`, `lean/KLawC/Theories/LocalReserve.lean` (`strict_least`, `all_unreserved`) | `test_regressions.py` ok21: 합성 조례 6조의 받는 쪽·근거·읽기, 생성 `Checks/T*.lean` 꼴 | 적용 (받는 쪽은 어휘 표가 정하므로 등급은 M, 분모는 `coverage.json` `local_reserve`, #212) |
 | Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `analysis.datalog`, `lean/KLawC/Theories/GraphCheck.lean` | `test_analysis.py` 이행 폐쇄, 부정 순환·안전성 위반 거부, `check.sh` 7c: 같은 규칙의 파이썬 결과와 Lean 결정 함수의 도달·고립 집합이 같음 | 구현 (작은 그래프에서 두 구현을 대조, 본 파이프라인의 검사 규칙은 아직 코드로 씀) |
 | 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set`, `klawc.py --incremental` | `test_analysis.py`, `test_benchmark.py`: 증분 결과가 처음부터 돌린 결과와 같음 | 적용 (바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뜀. 법령 사이 검사는 캐시된 샤드에서 다시 계산) |
 | Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |
 | 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash`, `test_benchmark.py` | 적용 (`ksemcheck.deadlines`, `check_dl_shard`, 생성 `Checks/Z*.lean`) |
+| 역(曆)에 의한 기간 계산 (민법 제157조·제159조·제160조) | 부칙 시행일·유효기간 | `lean/KLawC/Core/Period.lean` (`elapsed_days`, `elapsed_months_of_exists`, `elapsed_months_of_missing`), `klawc.own_eff_clause`, `klawc.period_faults` | `test_regressions.py` ok20 (`datetime` 독립 참조), `check.sh` 6c: 견본 `Periods.lean` 빌드 | 적용 (effectiveDate·validityExpired, M) |
+| 날짜 순서 (달력의 사전식 순서) | 부칙이 정한 조항별 효력 기한 | `lean/KLawC/Core/Period.lean` `before`, `klawc.expiry_clauses`·`expiry_faults`, `ksemcheck.expiry_of` | `test_regressions.py` ok22 (기준일 다섯 개, 잇지 않는 이유마다 하나 이상), `check.sh` 6c: 견본 `sample_expiry`의 `Periods.lean` 빌드 | 적용 (provisionExpired, M. 실데이터 표본 대조는 아직 하지 않음) |
+| 특칙·원칙 비율 요건 포함 관계 | 결의·보유 비율 | `ksem/kquorum.py`, `lean/KLawC/Core/Quorum.lean` `covers_sound` (Farkas 승수로 함의, 구체적 배정으로 비함의) | `test_kquorum.py`, `check.sh` 6bc 견본(좁음·같음·넓음·비교 불가) | 적용 ("제N조에도 불구하고" 특칙과 인용한 원칙, 생성 `Quorums.lean`) |
 | 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호, `klawc.resolve`의 "제N조부터 제M조까지" 펼침) |
 | 형태소 단위 명사구 문법 (CYK, 모든 파스 보존) | 주체·대상 명사구 | `ksem/knp.py` (Kiwi 0.25.1 고정) | `test_analysis.py`: 범위 모호성 두 읽기, 관형절, 연결형 절, 조각 품사 보정 | 적용 (주체의 범위 모호성은 읽기마다 다른 주체 열쇠로 남김, Kiwi가 없으면 건너뛰고 `np_layer`에 기록) |
 | 서로 반대인 조건 리터럴이면 원자 수와 무관하게 무모순 | 무모순 인증서 | `lean/KLawC/Core/Deontic.lean` `clash_false_of_contra`, `ksemcheck.emit_checks` | 견본 `Checks/K*.lean`이 커널에서 닫힘 | 적용 (열거 인증서의 원자 상한은 이 갈래에는 필요 없음) |
@@ -198,6 +203,8 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 샤드로 나눈 Lean 생성 모듈 | 대규모 빌드 | `klawc.py` `SHARD_MODS`, `KLawC/Shards/S*.lean` | `test_benchmark.py`, `check.sh` 6단계 | 적용 (샤드마다 공리 감사) |
 | 한 구간 정리 대신 한 번 증명한 일반 정리 | 서로 반대인 조건·한정어·적합 | `Fit`, `Restrict`, `clash_false_of_contra` | 생성 `Checks/` 빌드 | 적용 |
 | 행위 한정어의 포함 관계 (이행 = 한정어 원자의 배정) | 의무·허용 대 금지 | `ksemcheck.covers`, `lean/KLawC/Theories/Restrict.lean` (`coexist`, `unavoidable`), 생성 `Checks/R*.lean` | `test_regressions.py` ok4, 생성 R 모듈 빌드 | 적용 |
+| 단계 목록 귀납 + 증인 궤적 인증서 | 과징금 산정 사슬(법률 상한 ↔ 시행령 별표 가중 단계 ↔ 고시) | `ksem/ksurch.py`, `lean/KLawC/Core/Surcharge.lean` (`path_bound`, `stages_within`, `Wit.exceeds`), 생성 `Surcharges.lean` | 자체 시험, `check.sh` 견본(가중 50·30 닫힘, 100·30 증인) | 적용 (#224) |
+| 무한 정의역을 경계에서 자른 유한 검사 | 공소시효 표(모든 법정형), 표끼리 동치, 호 겹침과 가장 좁은 호 | `ksem/klimit.py`, `lean/KLawC/Core/Limitation.lean` (`fits_clip`, `forall_of_all`, `sameAs_all`, `InclRel.sound`), 생성 `KLawC/Limitations.lean` | `tests/test_klimit.py`, `check.sh` 6bc: 견본 동치 정리와 깨진 사본의 반례 정리 | 적용 (#210) |
 | 공리 감사 | Lean 전체 | `lean/KLawC/AuditCmd.lean` `#audit_axioms` | `check.sh` 5, 6단계 | 적용 |
 | 재배치 가능 모듈 + 링킹 | Lean 생성 | `klawc.emit`: 법령마다 한 모듈, 커널(`Core`, `Theories`)만 import | `check.sh` 6단계 | 적용 |
 
@@ -297,10 +304,10 @@ Lean 쪽 규칙 (기법 노트 `lean.md`):
 
 ### 12.5 특별법 우선을 커널로 (해소 근거의 Lean 비율)
 
-해소된 충돌 후보 997건 중 "묵시적 특별규정"(요건이 더 구체적인 쪽 우선) 349건은 파이썬 집합 비교로만 판정했다. 이제 `Theories/Specialis.lean`이 다음을 증명하고, 생성된 `Checks/S*.lean`이 쌍마다 포함 관계를 `decide`로 커널에 확인받는다.
+해소된 충돌 후보 997건 중 "묵시적 특별규정"(요건·예외가 더 구체적인 쪽 우선) 349건은 파이썬 집합 비교로만 판정했다. 이제 `Theories/Specialis.lean`이 다음을 증명하고, 생성된 `Checks/S*.lean`이 쌍마다 조건·예외 포함 관계를 `decide`로 커널에 확인받는다.
 
-- `special_case`: 특별 쪽 요건이 성립하면 일반 쪽 요건도 성립한다.
-- `clash_without_priority`: 그래서 우선순위가 없으면 특별 쪽이 적용되는 모든 상황에서 충돌한다(우선순위가 필요하다).
+- `special_case`·`special_case_applies`: 특별 쪽 요건이 성립하면 일반 쪽 요건도 성립하며, 특별 쪽이 적용되는 모든 상황(`excs`가 모두 거짓인 상황 포함)에서 일반 쪽도 적용된다.
+- `clash_without_priority`: 그래서 우선순위가 없으면(일반 쪽에 예외가 있더라도) 특별 쪽이 적용되는 모든 상황에서 충돌한다(우선순위가 필요하다).
 - `resolves`: 일반이 특별에 양보한다고 읽으면 어떤 상황에서도 충돌이 없다(우선순위로 충분하다).
 
 원문 표지(같은 항의 단서, "불구하고" 특칙)로 정해지는 34건도 같은 `resolves`를 쓴다(`Checks/V*.lean`). 이때 우선순위는 원문 표지가 정한다는 것이 정리의 전제로 드러난다.

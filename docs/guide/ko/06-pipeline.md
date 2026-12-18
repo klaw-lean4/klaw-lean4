@@ -4,17 +4,18 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-18
+basis_commit: 8d57f4d3c6cb
 sources:
-  - ksem/klawc.py
-  - ksem/kbuild.py
-  - ksem/source_audit.py
-  - ksem/ksem.py
-  - ksem/ksemcheck.py
-  - ksem/run_all.sh
-  - ksem/semfill.py
-  - compiler/README.md
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-emit/src/lib.rs
+  - rust/klaw-tables/src/kdeleg.rs
+  - rust/klaw-build/src/conv.rs
+  - rust/klaw-audit/src/main.rs
+  - rust/ksem-front/src/lib.rs
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-sem/src/main.rs
+  - rust/klaw-build/README.md
 keywords:
   - 파이프라인
   - 단계
@@ -128,15 +129,28 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 **하는 일** (`klawc.py`의 `emit`):
 
-- 법령마다 Lean 모듈을 만들어 조문 나무를 Lean 값(`Law`, `ATree`, `Art`)으로 씁니다(`Laws/B*.lean`, 법령을 버킷으로 묶음).
-- 유효하다고 판정한 인용마다 "이 인용은 유효하다"(`Ref.ok r = true`)를, 구조 결함마다 "이 인용은 대상이 없다"를 `decide`로 증명하는 정리를 만듭니다(`Refs/R*.lean`).
-- 손으로 쓴 커널(`lean/KLawC/Core`, `Theories`)을 생성 프로젝트에 그대로 복사합니다(`kernel_tree`). `lean/KLawC`가 커널의 유일한 원본입니다.
+- 법령마다 조문 나무를 Lean 값(`Law`, `ATree`, `Art`)으로 내보냅니다(`Laws/B000..B127.lean`, 법령 키 MD5 해시 128버킷; 버킷이 2 MiB를 넘으면 `_{part:02}` 보조 모듈로 분할하고 빈 버킷은 생략).
+- 유효하다고 판정한 인용마다 "이 인용은 유효하다"(`Ref.ok r = true`)를, 구조 결함마다 "이 인용은 대상이 없다"를 `decide`로 증명하는 정리를 만들고 실제 참조하는 `KLawC.Laws` 하위 모듈만 정밀 import합니다(`Refs/R000..R127.lean`, 2 MiB 초과 시 보조 분할).
+- `lakefile.toml`·`lean-toolchain`·`lake-manifest.json`과 함께 손으로 쓴 커널(`lean/KLawC/Core`, `Theories`)을 생성 프로젝트에 그대로 복사합니다(`kernel_tree`). `lean/KLawC`가 커널의 유일한 원본입니다.
 - 모듈을 400개씩 샤드(`Shards/S*.lean`)로 묶고 샤드마다 공리 감사를 둡니다.
 
 같은 단계에서 문장층과 별도로 도는 검사 두 가지가 있습니다. `--no-sem`을 주어도 돕니다.
 
 - `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`ksem/ktax.py`, 출력 `brackets.jsonl`, Lean `Brackets/`)
 - `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
+- `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`ksem/kdeleg.py`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
+
+`klaw-tables`(`[4b tax]`·`[4c equiv]`·`[4d mirror]`)는 입력 경계를 조용히 넘기지 않습니다. 깨진 법령 dict·스키마 위반·`context` 같은 참거짓 칸의 문자열, 인자 값 누락·흡수·중복, 잘못된 `--date`·`--files-list`는 표준오류와 종료 코드 2로 멈추고, 래퍼의 `err`·모르는 키(오타로 보이는 것)·같은 이름 법령은 경고와 `run.input` 통계(`lines`·`laws`·`err`·`dup_name`·`empty`·`unknown_keys`·`code_problems`·`empty_law`)로 남깁니다. `all`·`run` 은 이번 실행의 산출물을 `out` 안 임시 디렉터리에 모아 **모든 단계가 성공한 뒤에만** `out` 으로 옮기므로, 뒤 단계가 실패해도 이전 산출물이 그대로 남습니다. `--no-lean` 재실행은 갱신되지 않은 Lean 모듈 수를 `lean_stale` 로 알리고, 낡은 모듈을 지우지 못하면 종료 코드 2로 멈춥니다(#765, #822).
+
+누진 구간표에서 역전 구간(`100만원 초과 50만원 이하`)은 구간으로 받지 않고, 첫 행 하한이 0원이 아니거나 마지막 행 상한이 남아 있는 표는 `bracketOpen`(A) 결함으로 드러내 Lean `Table.ok … = false` 정리를 냅니다. 행이 하나뿐인 표도 버리지 않습니다. 금액 표기의 빈 값·단위 중복·쉼표 위치 오류는 `ValueError` 로 거부하고, 아주 큰 분수는 `inf` 로 바꾸지 않습니다(#822).
+
+`[4 emit]`(`klaw-emit`)도 같은 원칙을 따릅니다 (#823, #769).
+
+- **입력**: 인용 줄이 객체가 아니거나 `status` 가 없으면, 법령 `kind` 가 문자열이 아니면, `context`·`deleted` 가 참·거짓이 아닌 문자열이면, 결함 `kind` 의 표기가 정본(`invalidDate` 등)과 글자만 달라도 표준오류와 종료 코드 1로 멈춥니다. `ok` 가 아닌 `status`(결함·검증 불가)만 정상적으로 건너뜁니다.
+- **중복**: 같은 `(id, 법종)` 레코드의 내용이 다르면 어느 쪽을 남기고 어느 쪽을 버렸는지 경고합니다. 두 법령이 같은 Lean 정의 이름을 만들면(`lean_ident`: 정제한 id 에 `_h`+SHA-256 16자리, 그 꼴을 그대로 적은 id 도 함께 탈출) 한쪽이 가려지기 전에 멈춥니다.
+- **날짜**: `Dates.lean` 은 날짜를 수로 정규화해 중복을 없애고, 달력에 있는 날짜를 `invalidDate` 로 넘기면 빌드 전에 거절합니다.
+- **검증 뒤 쓰기**: 모든 입력 검증을 마친 뒤에만 산출물을 쓰므로, 늦게 드러나는 오류가 신구 혼합 트리를 남기지 않습니다. 빈 법령 입력, 문자열이 아닌 법령 `id`, 알 수 없는 인용 `status`·결함 `kind`(등급 A), 빈 결함 `dst`, 문자열이 아닌 이름·시행일, 짧은 `sha256`, 출력 트리 안의 입력, 같은 `id` 를 공유하는 서로 다른 법종 분리 대상을 가리키는 모호한 인용·결함 귀속은 오류입니다. 같은 `numeric` 을 만드는 법령 id 는 결정적으로 갈라 유일하게 만들고 조각 상한 초과와 함께 경고로 남깁니다. stale 정리는 다른 단계(`penalty`·`klaw-num`·`klaw-tables`)가 직속에 쓰는 모듈은 보존하면서 `Laws/`·`Refs/`와 커널 복사본 자리까지 훑고 실패하면 멈춥니다. 벌칙 대상(`penalty`)의 알 수 없는 양상·빈 `target_mods` 도 `none` 으로 접지 않고 거부합니다.
+- **파일**: 생성 파일은 고유한 임시 이름에 쓴 뒤 `fsync` 하고 기존 파일의 권한을 이어받아 이름을 바꿉니다. `--mods` 는 링크를 따라가지 않고 입력 파일과 같은 경로면 거부하며, `--jobs 0`·`--jobs` 값 누락·흡수, UTF-8 이 아닌 인자는 사용법 오류(종료 코드 2)입니다.
 
 10장에서 다룹니다.
 
@@ -252,9 +266,25 @@ Lean이 모든 생성 정리를 커널에서 확인하고, 샤드마다 공리 �
 
 ## 11. 전체 스냅샷과 부분 빌드
 
-`ksem/kbuild.py full`은 먼저 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지, 모든 유형에 대한 법적 분석은 아닙니다.
+`ksem/kbuild.py full`은 먼저 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지 법적 분석은 아닙니다.
 
-규범 분석은 법령·행정규칙·자치법규에 적용하고, 헌재결정례는 기본으로 법령과 대조합니다(`--no-detc`로 생략 가능). 판례·행정심판례·법령해석례·조약은 XML 감사만 하며, `licbyl`은 본문 없이 목록 자료만 점검합니다.
+규범 분석은 모든 원문 유형에 적용합니다(#258). 법령·행정규칙·자치법규를 먼저 빌드하고, 나머지 여섯 유형은 법령을 문맥으로 놓고 같은 단계(인용 해석 → 문장 문법 → 충돌 검사 → Lean)를 탑니다(`--no-docs`로 생략). 헌재결정례의 위헌 조문 대조(`--no-detc`로 생략)는 따로 합니다.
+
+변환은 `ksem/kdocs.py`가 합니다. 유형마다 읽는 칸이 정해져 있습니다.
+
+| 유형 | 규범으로 읽는 칸 | 비교 상대 |
+|---|---|---|
+| 헌재결정례 `detc` | 결정요지, 주문 | 인용한 법령의 규범. 주문은 그 문서 안에서만 |
+| 판례 `prec` | 판결요지, 주문 | 위와 같음 |
+| 법령해석례 `expc` | 회답 | 위와 같음 |
+| 행정심판례 `decc` | 재결요지, 주문 | 위와 같음 |
+| 조약 `trty` | 본칙의 조 | 그 조약 안에서만 (조약의 위계는 #190) |
+| 별표·서식 `licbyl` | 법령 XML 안의 별표 본문. 표 줄과 문장이 아닌 줄은 세기만 함 | 딸린 법령 가족의 규범 |
+
+- 판결이유와 전문은 당사자 주장과 인정 사실이 섞여 있어 규범으로 읽지 않습니다.
+- 요지와 주문은 그 사건에 관한 글입니다. 그래서 규범마다 "사안: 사건번호" 조건을 붙입니다. 이 조건 때문에 판례류가 낀 충돌은 B(모든 상황)가 되지 않고 C(증인 있음)까지만 갑니다.
+- 법령 쪽 규범은 `--norms-from <법령 빌드>`로 받습니다. 법령끼리의 쌍은 법령 빌드가 이미 보았으므로 다시 세지 않습니다.
+- 결과는 `<출력>/<유형>/`에 법령과 같은 파일로 나옵니다. 대규모 비법령 문서군은 단일 태스크 지연과 Lean 메모리 폭증을 막기 위해 유형별 상한(`eflaw_history` 10,000건, 장문 코퍼스 `ttSpecialDecc`·`ordinbyl`·`nlrc`·`prec` 15,000건, 그 외 대형 문서군 `max(--ordin-shard-max, 25,000)`, 더 작은 `--ordin-shard-max` 지정 시 그 값 존중)으로 자동 샤딩한 뒤 `summary.json`을 합칩니다.
 
 ```bash
 python3 ksem/kbuild.py full --snap <스냅샷> --out <출력>
@@ -275,8 +305,13 @@ python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호�
 | `--jobs N` | 병렬 작업 수 |
 | `--part N/K` | 법령 가족 해시로 K 조각 가운데 N번째만 검사 (큰 코퍼스용) |
 | `--detc DIR` | 헌재결정례 XML 디렉터리 |
+| `--doc KIND` | 법령이 아닌 원문의 유형(`detc`·`prec`·`expc`·`decc`·`trty`·`licbyl`). `--context`로 법령을 함께 줌 |
+| `--norms-from OUT` | 이미 끝난 법령 빌드의 규범을 비교 상대로 씀 |
 | `--date YYYYMMDD` | 스냅샷 날짜 (헌법불합치 시한 비교용) |
 | `--incremental` | 바뀐 것만 다시 |
+| `--cache-dir DIR` | 출력 폴더 밖의 영속 증분 캐시 경로 (`KLAW_CACHE_DIR`) |
+| `--store DIR` | Plane 1 정규 저장소 세대 적재 및 `laws_manifest.jsonl` 기록 |
+| `--gpu MODE` | 하이브리드 배치 가속 모드 (`off`, `local`, `cuda`, `rocm`, `wgpu`, `remote`, `auto`, 환경변수 `KLAW_GPU`·`KLAW_GPU_BACKEND`, 기본값 `off`). 호스트 스테이징 버퍼를 512 MiB 이하로 제한하고 `lake` 빌드 진입 전에 명시적으로 회수함 |
 
 직접 돌려 보는 방법은 17장에 있습니다.
 
@@ -290,6 +325,7 @@ python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호�
 [4 emit]    구조 Lean (Laws/, Refs/, Shards/)
 [4b tax]    누진 구간표                                       brackets.jsonl, Brackets/
 [4c cap]    위임 한도                                         caps.jsonl, Caps.lean
+[4c deleg]  위임 근거 대조                                    deleg.jsonl, Delegs.lean
 [5b junyong] 준용 치환
 [5 sem]     모든 문장 → IR (형식화 실패는 따로 셈)            sem/*.jsonl, coverage.json
 [7 fine]    과태료 상한                                       fines.jsonl

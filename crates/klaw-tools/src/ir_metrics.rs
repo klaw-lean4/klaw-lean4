@@ -1,0 +1,1877 @@
+//! IR 보고서의 빌드별 지표 (`scripts/ir_metrics.py` Rust 포팅, #284, #366).
+//!
+//! 사용:
+//!   klaw-tools ir-metrics pack OUT --commit SHA --to DIR [--snap SNAP] [--peak-bytes N] [--findings FILE]
+//!   klaw-tools ir-metrics fail --commit SHA --to DIR [--snap-date YYYY-MM-DD]
+//!   klaw-tools ir-metrics check metrics.jsonl
+
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
+
+use crate::{ir_findings, sensitive_guard};
+use std::io::{BufRead, BufReader};
+
+pub const SCHEMA: i64 = 1;
+pub const CORPUS_KEYS: &[&str] = &[
+    "laws",
+    "refs",
+    "refs_ok",
+    "roundtrip_checked",
+    "roundtrip_ok",
+    "units",
+    "parsed",
+    "grade_a",
+    "grade_b",
+    "grade_c",
+    "grade_m",
+    "conflicts",
+    "resolved",
+    "quantity_conflicts",
+    "definition_conflicts",
+    "farkas_conflicts",
+    "audit_declarations",
+    "audit_runs",
+];
+const NOT_ADDITIVE: &[&str] = &["laws"];
+
+pub fn kst() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).unwrap()
+}
+
+pub fn is_sha40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn iso_date(text: &str) -> Option<String> {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| Regex::new(r"(\d{4})-?(\d{2})-?(\d{2})").unwrap());
+    let caps = rx.captures(text)?;
+    Some(format!("{}-{}-{}", &caps[1], &caps[2], &caps[3]))
+}
+
+pub fn load_obj_checked(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", path.display())),
+    };
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: JSON 파싱 실패: {e}", path.display()))?;
+    v.as_object()
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| format!("{}: JSON 객체가 아님", path.display()))
+}
+
+pub fn records_checked(path: &Path) -> Result<Option<Vec<Value>>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", path.display())),
+    };
+    let mut out = Vec::new();
+    for (idx, ln) in text.lines().enumerate() {
+        if ln.trim().is_empty() {
+            continue;
+        }
+        let v = serde_json::from_str::<Value>(ln)
+            .map_err(|e| format!("{}:{}: JSONL 파싱 실패: {e}", path.display(), idx + 1))?;
+        out.push(v);
+    }
+    Ok(Some(out))
+}
+
+pub fn load_obj(path: &Path) -> Option<Map<String, Value>> {
+    load_obj_checked(path).ok().flatten()
+}
+
+pub fn records(path: &Path) -> Option<Vec<Value>> {
+    records_checked(path).ok().flatten()
+}
+
+pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut found = BTreeMap::new();
+    let Ok(rd) = fs::read_dir(out) else {
+        return found;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for d in dirs {
+        let Some(name) = d.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if name.ends_with("-stage") {
+            continue;
+        }
+        // 병합된 최상위 summary.json 이 있더라도 p00.. 샤드가 있으면 샤드별 conflicts.jsonl·lake.log 를 수집한다.
+        let mut shards = Vec::new();
+        if let Ok(sub) = fs::read_dir(&d) {
+            for e in sub.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if let Some(sn) = p.file_name().and_then(|s| s.to_str()) {
+                        let b = sn.as_bytes();
+                        if b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit) {
+                            shards.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        shards.sort();
+        if !shards.is_empty() {
+            let top_summary = d.join("summary.json");
+            let is_active_sharded = if top_summary.is_file() {
+                match fs::read_to_string(&top_summary)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    Some(Value::Object(obj)) => match obj.get("shards") {
+                        None => false,
+                        Some(Value::Array(a)) => !a.is_empty(),
+                        Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
+                        Some(other) => {
+                            eprintln!(
+                                "[ir-metrics] 경고: 잘못된 shards 필드 타입 ({other}) — 비샤드 summary.json 으로 처리합니다: {}",
+                                top_summary.display()
+                            );
+                            false
+                        }
+                    },
+                    _ => {
+                        eprintln!(
+                            "[ir-metrics] 경고: 최상위 summary.json 파싱 실패 — 하위 샤드(pNN) 기준으로 집계합니다: {}",
+                            top_summary.display()
+                        );
+                        true
+                    }
+                }
+            } else {
+                true
+            };
+            if is_active_sharded {
+                found.insert(name, shards);
+                continue;
+            }
+        }
+        if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
+            found.insert(name, vec![d]);
+        }
+    }
+    found
+}
+
+fn audit_count(d: &Path) -> Option<i64> {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new(r"(?:(\S+\.lean):\d+:\d+:\s*)?axiom audit ok:\s*(\d+)\s*declarations").unwrap()
+    });
+    for rel in [
+        "lake.log",
+        "lean/lake.log",
+        "lean/audit.log",
+        "audit.log",
+        "lean/.lake/check.log",
+    ] {
+        let p = d.join(rel);
+        if let Ok(txt) = fs::read_to_string(&p) {
+            let mut by_file: BTreeMap<String, i64> = BTreeMap::new();
+            let mut fallback: Option<i64> = None;
+            for cap in rx.captures_iter(&txt) {
+                if let Ok(n) = cap[2].parse::<i64>() {
+                    if let Some(m) = cap.get(1) {
+                        by_file.insert(m.as_str().to_string(), n);
+                    } else {
+                        fallback = Some(n);
+                    }
+                }
+            }
+            if !by_file.is_empty() {
+                return Some(by_file.values().sum());
+            }
+            if let Some(n) = fallback {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn one(d: &Path) -> Result<Map<String, Value>, String> {
+    let mut m: Map<String, Value> = CORPUS_KEYS
+        .iter()
+        .map(|k| ((*k).to_string(), Value::Null))
+        .collect();
+    let s = load_obj_checked(&d.join("summary.json"))?;
+    let c = load_obj_checked(&d.join("coverage.json"))?;
+    if let Some(ref so) = s {
+        for k in ["laws", "refs", "refs_ok", "roundtrip_checked", "roundtrip_ok"] {
+            if let Some(v) = so.get(k).and_then(Value::as_i64) {
+                m.insert(k.into(), json!(v));
+            }
+        }
+    }
+    if let Some(ref co) = c {
+        for k in ["units", "parsed"] {
+            if let Some(v) = co.get(k).and_then(Value::as_i64) {
+                m.insert(k.into(), json!(v));
+            }
+        }
+    }
+    let mut recs: HashMap<&str, Option<Vec<Value>>> = HashMap::new();
+    for k in [
+        "conflicts",
+        "quantity_conflicts",
+        "definition_conflicts",
+        "farkas_conflicts",
+        "resolved",
+    ] {
+        recs.insert(k, records_checked(&d.join(format!("{k}.jsonl")))?);
+    }
+    for (k, v) in &recs {
+        if let Some(arr) = v {
+            m.insert((*k).into(), json!(arr.len() as i64));
+        }
+    }
+    let graded_ok = ["conflicts", "quantity_conflicts", "definition_conflicts"]
+        .iter()
+        .all(|k| recs.get(k).and_then(|o| o.as_ref()).is_some());
+    if let Some(faults) = s.as_ref().and_then(|so| so.get("faults")).and_then(Value::as_object) {
+        let mut g: HashMap<String, i64> = HashMap::new();
+        for (k, v) in faults {
+            if let Some(n) = v.as_i64() {
+                let gr = k.split('/').next().unwrap_or("");
+                *g.entry(gr.to_string()).or_insert(0) += n;
+            }
+        }
+        if graded_ok {
+            for k in [
+                "conflicts",
+                "quantity_conflicts",
+                "definition_conflicts",
+                "farkas_conflicts",
+            ] {
+                if let Some(Some(arr)) = recs.get(k) {
+                    for r in arr {
+                        let gr = r
+                            .get("grade")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if k == "farkas_conflicts" { "C" } else { "" });
+                        if !gr.is_empty() {
+                            *g.entry(gr.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            for x in ["A", "B", "C", "M"] {
+                m.insert(format!("grade_{}", x.to_lowercase()), json!(*g.get(x).unwrap_or(&0)));
+            }
+        } else {
+            // --no-sem 등으로 충돌 파일이 없어도 summary.json의 구조 결함 A는 확정된다.
+            // 의미층(coverage.json) 자체를 실행하지 않은 경우 구조 결함 M도 함께 확정한다.
+            m.insert("grade_a".into(), json!(*g.get("A").unwrap_or(&0)));
+            if c.is_none() {
+                m.insert("grade_m".into(), json!(*g.get("M").unwrap_or(&0)));
+            }
+        }
+    }
+    if let Some(ad) = audit_count(d) {
+        m.insert("audit_declarations".into(), json!(ad));
+        m.insert("audit_runs".into(), json!(1));
+    }
+    Ok(m)
+}
+
+fn merge(rows: &[Map<String, Value>]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for &k in CORPUS_KEYS {
+        let vals: Vec<Option<i64>> = rows
+            .iter()
+            .map(|r| r.get(k).and_then(Value::as_i64))
+            .collect();
+        if vals.iter().any(Option::is_none) || vals.is_empty() {
+            out.insert(k.into(), Value::Null);
+        } else if NOT_ADDITIVE.contains(&k) {
+            out.insert(k.into(), json!(vals[0].unwrap()));
+        } else {
+            let sum: i64 = vals.into_iter().flatten().sum();
+            out.insert(k.into(), json!(sum));
+        }
+    }
+    out
+}
+
+const MAX_SAMPLES_PER_CORPUS: usize = 5;
+const SAMPLE_BUCKET_CAP: usize = 8;
+
+#[derive(Debug, Clone)]
+struct SampleItem {
+    grade: String,
+    source: &'static str,
+    kind: String,
+    law: String,
+    art: String,
+    summary: String,
+    quote: String,
+}
+
+impl SampleItem {
+    fn sort_key(&self) -> (&str, &str, &str) {
+        (&self.law, &self.art, &self.summary)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "grade": self.grade,
+            "source": self.source,
+            "kind": self.kind,
+            "law": self.law,
+            "art": self.art,
+            "summary": self.summary,
+            "quote": self.quote,
+        })
+    }
+}
+
+fn grade_rank(g: &str) -> u8 {
+    match g {
+        "A" => 0,
+        "B" => 1,
+        "C" => 2,
+        "M" => 3,
+        _ => 4,
+    }
+}
+
+fn source_rank(s: &str) -> u8 {
+    match s {
+        "conflict" => 0,
+        "quantity_conflict" => 1,
+        "definition_conflict" => 2,
+        "farkas_conflict" => 3,
+        "fault" => 4,
+        _ => 5,
+    }
+}
+
+fn clean_text(s: &str, max_chars: usize) -> String {
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in collapsed.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn fmt_int_comma(v: i64) -> String {
+    let neg = v < 0;
+    let s = v.unsigned_abs().to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    if neg { format!("-{out}") } else { out }
+}
+
+fn format_art_loc(art_val: Option<&Value>, para_val: Option<&Value>, item_val: Option<&Value>) -> String {
+    if let Some(s) = art_val.and_then(Value::as_str) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return clean_text(trimmed, 48);
+        }
+    }
+    let art = art_val.and_then(Value::as_i64).unwrap_or(0);
+    let para = para_val.and_then(Value::as_i64).unwrap_or(0);
+    let item = item_val.and_then(Value::as_i64).unwrap_or(0);
+    if art >= 100_000_000 {
+        let k = art / 100_000_000;
+        let sec = match k {
+            1 => "주문",
+            2 => "판결요지",
+            3 => "결정요지",
+            4 => "재결요지",
+            5 => "회답",
+            6 => "별표",
+            7 => "서식",
+            8 => "부록",
+            9 => "구조문",
+            10 => "신조문",
+            11 => "삼단비교",
+            12 => "위임정보",
+            13 => "관련법령",
+            14 => "체계도",
+            15 => "용어정의",
+            16 => "용어연계",
+            17 => "목록",
+            _ => "본문",
+        };
+        let n = art % 100_000_000;
+        let mut out = if n != 0 {
+            let (q, r) = (n / 1000, n % 1000);
+            if q == 0 {
+                format!("{sec} {r}")
+            } else if r != 0 {
+                format!("{sec} {q}의{r}")
+            } else {
+                format!("{sec} {q}")
+            }
+        } else {
+            sec.to_string()
+        };
+        if para > 0 {
+            out.push_str(&format!(" 문단 {para}"));
+        }
+        return out;
+    }
+    if art > 0 {
+        let (q, r) = (art / 1000, art % 1000);
+        let mut out = if r != 0 {
+            format!("제{q}조의{r}")
+        } else {
+            format!("제{q}조")
+        };
+        if para > 0 {
+            out.push_str(&format!(" 제{para}항"));
+        }
+        if item > 0 {
+            let (iq, ir) = (item / 1000, item % 1000);
+            if iq == 0 {
+                out.push_str(&format!(" 제{item}호"));
+            } else if ir != 0 {
+                out.push_str(&format!(" 제{iq}호의{ir}"));
+            } else {
+                out.push_str(&format!(" 제{iq}호"));
+            }
+        }
+        return out;
+    }
+    if para > 0 {
+        format!("문단 {para}")
+    } else {
+        "본문".into()
+    }
+}
+
+fn mod_ko(m: &str) -> &str {
+    match m {
+        "OBL" => "의무",
+        "PROH" | "PROHIB" => "금지",
+        "PERM" => "허용",
+        "NOPOWER" => "무권한",
+        "POWER" => "권한",
+        "EXEMPT" => "면제",
+        other => other,
+    }
+}
+
+fn unit_ko(u: &str) -> &str {
+    match u {
+        "won" => "원",
+        "pct" => "%",
+        "day" => "일",
+        "month" => "개월",
+        "year" => "년",
+        "hour" => "시간",
+        "min" => "분",
+        "person" => "명",
+        "meter" => "m",
+        "sqm" => "㎡",
+        "km" => "km",
+        other => other,
+    }
+}
+
+fn fmt_rat(v: Option<&Value>, unit: &str) -> Option<String> {
+    let arr = v?.as_array()?;
+    let num = arr.first()?.as_i64()?;
+    let den = arr.get(1).and_then(Value::as_i64).unwrap_or(1);
+    let u = unit_ko(unit);
+    if den == 1 {
+        Some(format!("{}{u}", fmt_int_comma(num)))
+    } else if den != 0 {
+        let f = (num as f64) / (den as f64);
+        Some(format!("{f:.2}{u}"))
+    } else {
+        None
+    }
+}
+
+fn fmt_interval(side: &Value, unit: &str) -> String {
+    let lo = fmt_rat(side.get("lo"), unit);
+    let hi = fmt_rat(side.get("hi"), unit);
+    let lo_open = side.get("lo_open").and_then(Value::as_bool).unwrap_or(false);
+    let hi_open = side.get("hi_open").and_then(Value::as_bool).unwrap_or(false);
+    match (lo, hi) {
+        (Some(a), Some(b)) if a == b => a,
+        (Some(a), Some(b)) => format!(
+            "{}{a}~{b}{}",
+            if lo_open { "(" } else { "[" },
+            if hi_open { ")" } else { "]" }
+        ),
+        (Some(a), None) => format!("{a} {}", if lo_open { "초과" } else { "이상" }),
+        (None, Some(b)) => format!("{b} {}", if hi_open { "미만" } else { "이하" }),
+        (None, None) => "구간".into(),
+    }
+}
+
+fn sample_from_fault(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str)?.to_string();
+    let kind = r.get("kind").and_then(Value::as_str)?.to_string();
+    let law_raw = r
+        .get("law_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| r.get("law").and_then(Value::as_str))
+        .unwrap_or("");
+    let law = clean_text(law_raw, 60);
+    if law.is_empty() {
+        return None;
+    }
+    let art = format_art_loc(r.get("art"), r.get("para"), r.get("item"));
+    let msg = r.get("msg").and_then(Value::as_str).unwrap_or("");
+    let summary = if !msg.is_empty() {
+        clean_text(msg, 120)
+    } else if let Some(cite) = r.get("cite").and_then(Value::as_str) {
+        clean_text(&format!("인용 '{cite}'"), 120)
+    } else {
+        kind.clone()
+    };
+    let quote = r
+        .get("quote")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "fault",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn side_law_name(side: &Value) -> String {
+    let raw = side
+        .get("law_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| side.get("law").and_then(Value::as_str))
+        .unwrap_or("");
+    clean_text(raw, 48)
+}
+
+fn sample_from_conflict(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str)?.to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("규범 충돌")
+        .to_string();
+    let a = r.get("a")?;
+    let b = r.get("b")?;
+    let la = side_law_name(a);
+    let lb = side_law_name(b);
+    if la.is_empty() && lb.is_empty() {
+        return None;
+    }
+    let law = if la == lb || lb.is_empty() {
+        la
+    } else if la.is_empty() {
+        lb
+    } else {
+        format!("{la} ↔ {lb}")
+    };
+    let aa = format_art_loc(a.get("art"), a.get("para"), a.get("item"));
+    let ba = format_art_loc(b.get("art"), b.get("para"), b.get("item"));
+    let art = if aa == ba { aa } else { format!("{aa} ↔ {ba}") };
+    let scope = r.get("scope").and_then(Value::as_str).unwrap_or("");
+    let subj = r.get("subj").and_then(Value::as_str).unwrap_or("");
+    let act = r
+        .get("act")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .replace('|', " ");
+    let ma = mod_ko(a.get("mod").and_then(Value::as_str).unwrap_or(""));
+    let mb = mod_ko(b.get("mod").and_then(Value::as_str).unwrap_or(""));
+    let prefix = if scope.is_empty() {
+        String::new()
+    } else {
+        format!("{scope}: ")
+    };
+    let summary = clean_text(
+        &format!("{prefix}주체 '{subj}', 행위 '{act}' ({ma} vs {mb})"),
+        120,
+    );
+    let quote = a
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn sample_from_quantity(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str)?.to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("수치 불일치")
+        .to_string();
+    let a = r.get("a")?;
+    let b = r.get("b")?;
+    let la = side_law_name(a);
+    let lb = side_law_name(b);
+    if la.is_empty() && lb.is_empty() {
+        return None;
+    }
+    let law = if la == lb || lb.is_empty() {
+        la
+    } else if la.is_empty() {
+        lb
+    } else {
+        format!("{la} ↔ {lb}")
+    };
+    let aa = format_art_loc(a.get("art"), a.get("para"), a.get("item"));
+    let ba = format_art_loc(b.get("art"), b.get("para"), b.get("item"));
+    let art = if aa == ba { aa } else { format!("{aa} ↔ {ba}") };
+    let unit = r.get("unit").and_then(Value::as_str).unwrap_or("");
+    let subj = r.get("subj").and_then(Value::as_str).unwrap_or("");
+    let ia = fmt_interval(a, unit);
+    let ib = fmt_interval(b, unit);
+    let summary = clean_text(
+        &format!("주체 '{subj}' 수치 구간 불일치 ({ia} vs {ib})"),
+        120,
+    );
+    let quote = a
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "quantity_conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn sample_from_definition(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str).unwrap_or("M").to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("정의 불일치")
+        .to_string();
+    let term = r.get("term").and_then(Value::as_str).unwrap_or("");
+    let variants = r.get("variants").and_then(Value::as_array)?;
+    let v0 = variants.first()?;
+    let l0 = side_law_name(v0);
+    let l1 = variants.get(1).map(side_law_name).unwrap_or_default();
+    let law = if l0.is_empty() {
+        clean_text(r.get("family").and_then(Value::as_str).unwrap_or(""), 60)
+    } else if l1.is_empty() || l0 == l1 {
+        l0
+    } else {
+        format!("{l0} ↔ {l1}")
+    };
+    if law.is_empty() {
+        return None;
+    }
+    let a0 = format_art_loc(v0.get("art"), v0.get("para"), v0.get("item"));
+    let a1 = variants
+        .get(1)
+        .map(|v| format_art_loc(v.get("art"), v.get("para"), v.get("item")))
+        .unwrap_or_default();
+    let art = if a1.is_empty() || a0 == a1 {
+        a0
+    } else {
+        format!("{a0} ↔ {a1}")
+    };
+    let summary = clean_text(
+        &format!("용어 '{term}' 정의가 {}곳에서 다름", variants.len()),
+        120,
+    );
+    let quote = v0
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "definition_conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn sample_from_farkas(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str).unwrap_or("C").to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("기한 모순")
+        .to_string();
+    let cons = r.get("constraints").and_then(Value::as_array)?;
+    let c0 = cons.first()?;
+    let l0 = side_law_name(c0);
+    let l1 = cons.get(1).map(side_law_name).unwrap_or_default();
+    let law = if l0.is_empty() {
+        clean_text(r.get("fam").and_then(Value::as_str).unwrap_or(""), 60)
+    } else if l1.is_empty() || l0 == l1 {
+        l0
+    } else {
+        format!("{l0} ↔ {l1}")
+    };
+    if law.is_empty() {
+        return None;
+    }
+    let a0 = format_art_loc(c0.get("art"), c0.get("para"), c0.get("item"));
+    let a1 = cons
+        .get(1)
+        .map(|v| format_art_loc(v.get("art"), v.get("para"), v.get("item")))
+        .unwrap_or_default();
+    let art = if a1.is_empty() || a0 == a1 {
+        a0
+    } else {
+        format!("{a0} ↔ {a1}")
+    };
+    let summary = clean_text(
+        &format!("기한 제약 {}건이 함께 성립할 수 없음", cons.len()),
+        120,
+    );
+    let quote = c0
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "farkas_conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn push_bucket_sample(
+    buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
+    cand: SampleItem,
+) {
+    let key = (grade_rank(&cand.grade), source_rank(cand.source), cand.kind.clone());
+    let vec = buckets.entry(key).or_default();
+    if let Some(pos) = vec.iter().position(|x| x.law == cand.law) {
+        if cand.sort_key() < vec[pos].sort_key() {
+            vec[pos] = cand;
+            vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        }
+        return;
+    }
+    if vec.len() < SAMPLE_BUCKET_CAP {
+        vec.push(cand);
+        vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    } else if let Some(last) = vec.last() {
+        if cand.sort_key() < last.sort_key() {
+            let idx = vec.len() - 1;
+            vec[idx] = cand;
+            vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        }
+    }
+}
+
+fn stream_jsonl_samples<F>(
+    path: &Path,
+    buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
+    mut convert: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Value) -> Option<SampleItem>,
+{
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", path.display())),
+    };
+    let reader = BufReader::new(file);
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("{}:{}: 읽기 실패: {e}", path.display(), idx + 1))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v = serde_json::from_str::<Value>(&line)
+            .map_err(|e| format!("{}:{}: JSONL 파싱 실패: {e}", path.display(), idx + 1))?;
+        if let Some(item) = convert(&v) {
+            push_bucket_sample(buckets, item);
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_sample(mut s: SampleItem) -> Option<SampleItem> {
+    let head = format!("{} {} {}", s.law, s.art, s.summary);
+    if !sensitive_guard::check_text(&head).is_empty() {
+        return None;
+    }
+    if !s.quote.is_empty() && !sensitive_guard::check_text(&s.quote).is_empty() {
+        s.quote.clear();
+    }
+    Some(s)
+}
+
+fn collect_corpus_samples(dirs: &[PathBuf]) -> Result<Vec<Value>, String> {
+    let mut buckets: BTreeMap<(u8, u8, String), Vec<SampleItem>> = BTreeMap::new();
+    for p in dirs {
+        stream_jsonl_samples(&p.join("faults.jsonl"), &mut buckets, sample_from_fault)?;
+        stream_jsonl_samples(&p.join("conflicts.jsonl"), &mut buckets, sample_from_conflict)?;
+        stream_jsonl_samples(
+            &p.join("quantity_conflicts.jsonl"),
+            &mut buckets,
+            sample_from_quantity,
+        )?;
+        stream_jsonl_samples(
+            &p.join("definition_conflicts.jsonl"),
+            &mut buckets,
+            sample_from_definition,
+        )?;
+        stream_jsonl_samples(
+            &p.join("farkas_conflicts.jsonl"),
+            &mut buckets,
+            sample_from_farkas,
+        )?;
+    }
+    if buckets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(MAX_SAMPLES_PER_CORPUS);
+    for round in 0..SAMPLE_BUCKET_CAP {
+        if out.len() >= MAX_SAMPLES_PER_CORPUS {
+            break;
+        }
+        for vec in buckets.values() {
+            if out.len() >= MAX_SAMPLES_PER_CORPUS {
+                break;
+            }
+            if let Some(cand) = vec.get(round) {
+                if let Some(clean) = sanitize_sample(cand.clone()) {
+                    out.push(clean.to_json());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Result<Value, String> {
+    let mut d_levels = Map::new();
+    let mut d_reasons = Map::new();
+    let mut d_tails = Map::new();
+    let mut d_faults = Map::new();
+    let mut d_samples = Map::new();
+    let mut d_sources = Map::new();
+
+    for (name, dirs) in corpora {
+        let mut levels: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut reasons: BTreeMap<String, i64> = BTreeMap::new();
+        let mut tails: HashMap<String, i64> = HashMap::new();
+        let mut faults: BTreeMap<String, i64> = BTreeMap::new();
+        for p in dirs {
+            if let Some(c) = load_obj_checked(&p.join("coverage.json"))? {
+                if let Some(bl) = c.get("by_level").and_then(Value::as_object) {
+                    for (lv, v) in bl {
+                        let ok = v.get("ok").and_then(Value::as_i64).unwrap_or(0);
+                        let fail = v.get("fail").and_then(Value::as_i64).unwrap_or(0);
+                        let e = levels.entry(lv.clone()).or_insert((0, 0));
+                        e.0 += ok;
+                        e.1 += fail;
+                    }
+                }
+                if let Some(fr) = c.get("fail_reason").and_then(Value::as_object) {
+                    for (k, v) in fr {
+                        *reasons.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                    }
+                }
+                if let Some(arr) = c
+                    .get("next_grammar_work")
+                    .and_then(|x| x.get("unknown_predicate_tails"))
+                    .and_then(Value::as_array)
+                {
+                    for pair in arr {
+                        if let Some(pa) = pair.as_array() {
+                            if let (Some(k), Some(n)) =
+                                (pa.first().and_then(Value::as_str), pa.get(1).and_then(Value::as_i64))
+                            {
+                                *tails.entry(k.to_string()).or_insert(0) += n;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(s) = load_obj_checked(&p.join("summary.json"))? {
+                if let Some(fs_map) = s.get("faults").and_then(Value::as_object) {
+                    for (k, v) in fs_map {
+                        *faults.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        let mut lv_obj = Map::new();
+        for (lv, (ok, fail)) in levels {
+            lv_obj.insert(lv, json!({"ok": ok, "fail": fail}));
+        }
+        d_levels.insert(name.clone(), Value::Object(lv_obj));
+        d_reasons.insert(
+            name.clone(),
+            Value::Object(reasons.into_iter().map(|(k, v)| (k, json!(v))).collect()),
+        );
+        let mut top: Vec<(String, i64)> = tails
+            .into_iter()
+            .filter(|(k, _)| k.chars().any(|c| ('가'..='힣').contains(&c)))
+            .collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(5);
+        d_tails.insert(
+            name.clone(),
+            Value::Array(top.into_iter().map(|(k, n)| json!([k, n])).collect()),
+        );
+        d_faults.insert(
+            name.clone(),
+            Value::Object(faults.into_iter().map(|(k, v)| (k, json!(v))).collect()),
+        );
+        let samples = collect_corpus_samples(dirs)?;
+        if !samples.is_empty() {
+            d_samples.insert(name.clone(), Value::Array(samples));
+        }
+    }
+
+    if let Some(sa) = load_obj_checked(&out.join("source_audit.json"))? {
+        if let Some(cats) = sa.get("categories").and_then(Value::as_object) {
+            for (code, e) in cats {
+                let body = e.get("body").unwrap_or(&Value::Null);
+                d_sources.insert(
+                    code.clone(),
+                    json!({
+                        "catalog": e.get("catalog_records").cloned().unwrap_or(Value::Null),
+                        "files": body.get("files").cloned().unwrap_or(Value::Null),
+                        "valid": body.get("xml_valid").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            }
+        }
+    }
+
+    Ok(json!({
+        "levels": d_levels,
+        "fail_reason": d_reasons,
+        "unknown_tails": d_tails,
+        "faults": d_faults,
+        "samples": d_samples,
+        "sources": d_sources,
+    }))
+}
+
+fn snapshot_hash(snap: Option<&Path>) -> Option<String> {
+    let snap = snap?;
+    let mut files = Vec::new();
+    for ent in fs::read_dir(snap).ok()?.flatten() {
+        let mf = ent.path().join("manifest.jsonl");
+        if mf.is_file() {
+            files.push((ent.file_name().to_string_lossy().to_string(), mf));
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha256::new();
+    for (dir_name, mf) in files {
+        let mut rows: Vec<(String, String)> = records(&mf)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let serial = r
+                    .get("serial")
+                    .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_default();
+                let sha = r
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (serial, sha)
+            })
+            .collect();
+        rows.sort();
+        let payload = serde_json::to_string(&json!([dir_name, rows])).unwrap_or_default();
+        h.update(payload.as_bytes());
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
+pub fn check_row(r: &Value) -> Vec<String> {
+    let Some(obj) = r.as_object() else {
+        return vec!["객체가 아님".into()];
+    };
+    let mut errs = Vec::new();
+    if obj.get("schema").and_then(Value::as_i64).is_none() {
+        errs.push("schema 가 정수가 아님".into());
+    }
+    if !is_sha40(obj.get("commit").and_then(Value::as_str).unwrap_or("")) {
+        errs.push("commit 이 40자 해시가 아님".into());
+    }
+    match obj.get("finished").and_then(Value::as_str) {
+        Some(fin) => {
+            if DateTime::parse_from_rfc3339(fin).is_err() {
+                errs.push("finished 가 시간대 포함 시각이 아님".into());
+            }
+        }
+        None => errs.push("finished 가 시각이 아님".into()),
+    }
+    if !obj.get("snapshot").map(Value::is_object).unwrap_or(false) {
+        errs.push("snapshot 이 객체가 아님".into());
+    }
+    match obj.get("corpora").and_then(Value::as_object) {
+        Some(corps) if !corps.is_empty() => {
+            for (n, m) in corps {
+                let bad: Vec<&str> = CORPUS_KEYS
+                    .iter()
+                    .copied()
+                    .filter(|k| {
+                        let v = m.get(*k);
+                        !matches!(v, None | Some(Value::Null))
+                            && !v.and_then(Value::as_i64).map(|x| x >= 0).unwrap_or(false)
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    errs.push(format!("{n}: 0 이상의 정수나 null 이어야 함: {}", bad.join(", ")));
+                }
+            }
+        }
+        _ => errs.push("corpora 가 비어 있음".into()),
+    }
+    errs
+}
+
+pub fn row_key(r: &Value) -> (String, Option<String>) {
+    let commit = r.get("commit").and_then(Value::as_str).unwrap_or("").to_string();
+    let date = r
+        .get("snapshot")
+        .and_then(|s| s.get("date"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    (commit, date)
+}
+
+pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut rows = Vec::new();
+    for (i, ln) in text.lines().enumerate() {
+        if ln.trim().is_empty() {
+            continue;
+        }
+        let mut r: Value = serde_json::from_str(ln)
+            .map_err(|_| format!("{}:{}: JSON 이 아님", path.display(), i + 1))?;
+        let errs = check_row(&r);
+        if !errs.is_empty() {
+            return Err(format!("{}:{}: {}", path.display(), i + 1, errs.join("; ")));
+        }
+        if let Some(corps) = r.get_mut("corpora").and_then(Value::as_object_mut) {
+            for m in corps.values_mut() {
+                if let Some(mo) = m.as_object_mut() {
+                    for &k in CORPUS_KEYS {
+                        mo.entry(k.to_string()).or_insert(Value::Null);
+                    }
+                }
+            }
+        }
+        if let Some(o) = r.as_object_mut() {
+            o.entry("build".to_string()).or_insert_with(|| json!({}));
+        }
+        rows.push(r);
+    }
+    rows.sort_by_key(|r| {
+        r.get("finished")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0)
+    });
+    Ok(rows)
+}
+
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(p) = path.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+    }
+    // 임시 파일은 고유 이름으로 O_EXCL 로 연다. 고정 이름이면 미리 심은 심볼릭 링크를
+    // 따라가 대상을 절삭하거나, 같은 프로세스의 다른 스레드와 겹친다.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let mut created = false;
+    let res = (|| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        // create_new(O_EXCL)는 심볼릭 링크가 이미 있어도 실패하므로 링크를 따라가지 않는다.
+        opts.write(true).create_new(true);
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        created = true;
+        #[cfg(unix)]
+        if let Ok(m) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(m.permissions().mode() & 0o7777))
+                .map_err(|e| e.to_string())?;
+        }
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        if let Some(p) = path.parent() {
+            if let Ok(df) = fs::File::open(p) {
+                let _ = df.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() && created {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+pub fn upsert(path: &Path, row: &Value) -> Result<(), String> {
+    // 읽기·판정·쓰기 사이에 다른 프로세스가 넣은 행을 덮어쓰지 않도록 직렬화한다 (#911).
+    let _lock = crate::filelock::lock_exclusive(&crate::filelock::sibling_lock_path(path))?;
+    let _ = read_rows(path)?;
+    let old = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| e.to_string())?
+    } else {
+        String::new()
+    };
+    let target_k = row_key(row);
+    let mut keep: Vec<String> = old
+        .lines()
+        .filter(|ln| !ln.trim().is_empty())
+        .filter(|ln| {
+            serde_json::from_str::<Value>(ln)
+                .map(|v| row_key(&v) != target_k)
+                .unwrap_or(true)
+        })
+        .map(str::to_string)
+        .collect();
+    keep.push(serde_json::to_string(row).map_err(|e| e.to_string())?);
+    write_atomic(path, &(keep.join("\n") + "\n"))
+}
+
+pub fn collect(
+    out: &Path,
+    commit: &str,
+    snap: Option<&Path>,
+    peak: Option<i64>,
+) -> Result<(Value, Value), String> {
+    let st = load_obj_checked(&out.join("build_status.json"))?.unwrap_or_default();
+    if let Some(res) = st.get("result").and_then(Value::as_str) {
+        if res != "ok" {
+            return Err(format!("성공한 빌드가 아님: {res}"));
+        }
+    }
+    let corpora = parts(out);
+    if corpora.is_empty() {
+        return Err("빌드 출력에 코퍼스 결과가 없음".into());
+    }
+    let want = st
+        .get("ordin_shards")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut metrics = Map::new();
+    for (name, dirs) in &corpora {
+        let mut m = if name == "ordin" && want > dirs.len() {
+            CORPUS_KEYS.iter().map(|k| ((*k).to_string(), Value::Null)).collect()
+        } else {
+            let mut rows = Vec::with_capacity(dirs.len());
+            for d in dirs {
+                rows.push(one(d)?);
+            }
+            merge(&rows)
+        };
+        // 샤드 구조(단일 샤드 p00 포함)에 최상위 summary.json 이 있으면 병합본의 laws·roundtrip 지표를 우선 반영한다.
+        let is_sharded = dirs.iter().any(|d| d != &out.join(name));
+        if is_sharded {
+            if let Some(merged_s) = load_obj_checked(&out.join(name).join("summary.json"))? {
+                for &k in &["laws", "roundtrip_checked", "roundtrip_ok"] {
+                    if let Some(v) = merged_s.get(k).and_then(Value::as_i64) {
+                        m.insert(k.into(), json!(v));
+                    }
+                }
+            }
+            if m.get("audit_declarations").map_or(true, Value::is_null) {
+                if let Some(ad) = audit_count(&out.join(name)) {
+                    m.insert("audit_declarations".into(), json!(ad));
+                    m.insert("audit_runs".into(), json!(1));
+                }
+            }
+        }
+        metrics.insert(name.clone(), Value::Object(m));
+    }
+
+    let when = if let Some(fin) = st.get("finished").and_then(Value::as_str) {
+        DateTime::parse_from_rfc3339(fin)
+            .or_else(|_| DateTime::parse_from_str(fin, "%Y-%m-%dT%H:%M:%S%z"))
+            .map(|dt| dt.with_timezone(&kst()))
+            .ok()
+    } else {
+        None
+    };
+    let when = when.unwrap_or_else(|| {
+        let mut newest = 0i64;
+        for ds in corpora.values() {
+            for d in ds {
+                if let Ok(rd) = fs::read_dir(d) {
+                    for e in rd.flatten() {
+                        if e.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                            if let Ok(md) = e.metadata() {
+                                if let Ok(mt) = md.modified() {
+                                    if let Ok(dur) = mt.duration_since(UNIX_EPOCH) {
+                                        newest = newest.max(dur.as_secs() as i64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        kst().timestamp_opt(newest, 0).single().unwrap_or_else(|| Utc::now().with_timezone(&kst()))
+    });
+
+    let steps_arr = st.get("steps").and_then(Value::as_array);
+    let has_ordin_step = steps_arr
+        .map(|arr| {
+            arr.iter()
+                .any(|s| s.get("name").and_then(Value::as_str).unwrap_or("").starts_with("ordin"))
+        })
+        .unwrap_or(false);
+    let seconds: Option<i64> = if corpora.contains_key("ordin") && !has_ordin_step {
+        None
+    } else {
+        let vals: Vec<f64> = steps_arr
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("seconds").and_then(Value::as_f64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.iter().sum::<f64>().round() as i64)
+        }
+    };
+
+    let snap_date = st
+        .get("date")
+        .and_then(Value::as_str)
+        .and_then(iso_date)
+        .or_else(|| snap.and_then(|p| p.file_name()).and_then(|n| n.to_str()).and_then(iso_date));
+    let row = json!({
+        "schema": SCHEMA,
+        "finished": when.to_rfc3339(),
+        "commit": commit,
+        "snapshot": {"date": snap_date, "sha256": snapshot_hash(snap)},
+        "corpora": metrics,
+        "build": {"seconds": seconds, "peak_bytes": peak},
+    });
+    let errs = check_row(&row);
+    if !errs.is_empty() {
+        return Err(format!("지표 줄이 스키마와 다름: {}", errs.join("; ")));
+    }
+    Ok((row, detail(&corpora, out)?))
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        eprintln!("usage: klaw-tools ir-metrics <pack|fail|check> [options]");
+        return if args.is_empty() { 2 } else { 0 };
+    }
+    let cmd = args[0].as_str();
+    if cmd == "check" {
+        let Some(f) = args.get(1) else {
+            eprintln!("ir-metrics check <metrics.jsonl>");
+            return 2;
+        };
+        // read_rows 는 upsert 때문에 없는 파일을 빈 목록으로 돌려주므로, check 에서는
+        // 경로 오타·권한 오류·디렉터리를 "0줄 통과"나 거짓 "파일이 없음"으로 숨기지 않는다 (#912).
+        let path = Path::new(f);
+        match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("ir-metrics check: 파일이 없음: {f}");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("ir-metrics check: 파일을 확인하지 못함: {f}: {e}");
+                return 1;
+            }
+            Ok(md) if !md.is_file() => {
+                eprintln!("ir-metrics check: 파일이 아님: {f}");
+                return 1;
+            }
+            Ok(_) => {}
+        }
+        return match read_rows(path) {
+            Ok(rows) => {
+                println!("{}줄, 스키마 검사 통과", rows.len());
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
+
+    let mut out_dir: Option<PathBuf> = None;
+    let mut commit = String::new();
+    let mut to_dir: Option<PathBuf> = None;
+    let mut snap: Option<PathBuf> = None;
+    let mut peak: Option<i64> = None;
+    let mut findings = PathBuf::from("docs/ir-report/findings.jsonl");
+    let mut findings_explicit = false;
+    let mut snap_date = String::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--commit" if i + 1 < args.len() => {
+                commit = args[i + 1].clone();
+                i += 2;
+            }
+            "--to" if i + 1 < args.len() => {
+                to_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--snap" if i + 1 < args.len() => {
+                snap = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--peak-bytes" if i + 1 < args.len() => {
+                peak = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--findings" if i + 1 < args.len() => {
+                findings = PathBuf::from(&args[i + 1]);
+                findings_explicit = true;
+                i += 2;
+            }
+            "--snap-date" if i + 1 < args.len() => {
+                snap_date = args[i + 1].clone();
+                i += 2;
+            }
+            arg if !arg.starts_with('-') && out_dir.is_none() => {
+                out_dir = Some(PathBuf::from(arg));
+                i += 1;
+            }
+            other => {
+                eprintln!("ir-metrics: 알 수 없는 인자: {other}");
+                return 2;
+            }
+        }
+    }
+    if !is_sha40(&commit) {
+        eprintln!("--commit 은 줄이지 않은 40자 커밋 해시");
+        return 2;
+    }
+    let Some(to) = to_dir else {
+        eprintln!("--to 폴더가 필요합니다");
+        return 2;
+    };
+
+    let (item, when, kind) = if cmd == "pack" {
+        let Some(od) = out_dir else {
+            eprintln!("pack 에는 빌드 출력 폴더가 필요합니다");
+            return 2;
+        };
+        let (row, det) = match collect(&od, &commit, snap.as_deref(), peak) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let f_items = if findings_explicit || findings.exists() {
+            match ir_findings::load(&findings) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let fib = match ir_findings::in_build_checked(&f_items, &od) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let when = row.get("finished").and_then(Value::as_str).unwrap_or("").to_string();
+        (
+            json!({"type": "build", "row": row, "detail": det, "findings_in_build": fib}),
+            when,
+            "build",
+        )
+    } else if cmd == "fail" {
+        let when = Utc::now().with_timezone(&kst()).format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        (
+            json!({"type": "failure", "at": when, "commit": commit, "snapshot": iso_date(&snap_date)}),
+            when,
+            "failure",
+        )
+    } else {
+        eprintln!("알 수 없는 하위 명령: {cmd}");
+        return 2;
+    };
+
+    let digits: String = when.chars().filter(char::is_ascii_digit).take(14).collect();
+    let short_commit: String = commit.chars().take(12).collect();
+    let dest = to.join(format!("{digits}-{kind}-{short_commit}.json"));
+    let body = serde_json::to_string_pretty(&item).unwrap_or_default() + "\n";
+    if let Err(e) = write_atomic(&dest, &body) {
+        eprintln!("{e}");
+        return 1;
+    }
+    println!("{}", dest.file_name().unwrap().to_string_lossy());
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_911_concurrent_upsert_does_not_lose_rows() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_upsert_911_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut hs = vec![];
+        for t in 0..2u32 {
+            let p = path.clone();
+            let b = barrier.clone();
+            hs.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..15u32 {
+                    let commit = format!("{:040x}", (t as u64) * 1000 + i as u64 + 1);
+                    let row = json!({
+                        "schema": 1,
+                        "finished": "2026-12-14T12:00:00+09:00",
+                        "commit": commit,
+                        "snapshot": {"date": "2026-12-09", "sha256": null},
+                        "corpora": {"law": {"laws": 1}},
+                        "build": {}
+                    });
+                    upsert(&p, &row).unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let rows = read_rows(&path).unwrap();
+        assert_eq!(rows.len(), 30, "겹친 upsert 가 서로의 행을 덮어썼다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_row_validates_schema() {
+        let row = json!({
+            "schema": 1,
+            "finished": "2026-12-14T12:00:00+09:00",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "snapshot": {"date": "2026-12-09", "sha256": null},
+            "corpora": {"law": {"laws": 100, "refs": 200, "refs_ok": 190}},
+            "build": {"seconds": 60, "peak_bytes": null}
+        });
+        assert!(check_row(&row).is_empty());
+    }
+
+    #[test]
+    fn parts_prefers_shards_even_when_merged_summary_exists() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_shards_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p01")).unwrap();
+        fs::write(dir.join("ordin/summary.json"), r#"{"laws":10,"shards":["p00","p01"]}"#).unwrap();
+        for (shard, refs, grade, decls) in [("p00", 3, "B", 10), ("p01", 4, "C", 12)] {
+            let sd = dir.join("ordin").join(shard);
+            fs::write(sd.join("summary.json"), format!(r#"{{"laws":10,"refs":{refs},"refs_ok":{refs},"faults":{{}}}}"#)).unwrap();
+            fs::write(sd.join("conflicts.jsonl"), format!("{{\"grade\":\"{grade}\"}}\n")).unwrap();
+            fs::write(sd.join("quantity_conflicts.jsonl"), "").unwrap();
+            fs::write(sd.join("definition_conflicts.jsonl"), "").unwrap();
+            fs::write(sd.join("lake.log"), format!("info: axiom audit ok: {decls} declarations\n")).unwrap();
+        }
+
+        let p = parts(&dir);
+        let ord_dirs = p.get("ordin").expect("ordin shards detected");
+        assert_eq!(ord_dirs.len(), 2);
+        let rows: Vec<_> = ord_dirs.iter().map(|d| one(d).unwrap()).collect();
+        let m = merge(&rows);
+        assert_eq!(m["conflicts"], 2);
+        assert_eq!(m["grade_b"], 1);
+        assert_eq!(m["grade_c"], 1);
+        assert_eq!(m["audit_declarations"], 22);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_count_sums_distinct_shards_without_double_counting_replays() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_audit_shards_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("lake.log"),
+            "info: KLawC/Shards/S000.lean:405:0: axiom audit ok: 351242 declarations\n\
+             info: KLawC/Shards/S001.lean:11:0: axiom audit ok: 7045 declarations\n\
+             info: KLawC/Shards/S000.lean:405:0: axiom audit ok: 351242 declarations\n",
+        )
+        .unwrap();
+        assert_eq!(audit_count(&dir), Some(358287));
+        fs::write(dir.join("lake.log"), "info: axiom audit ok: 10 declarations\n").unwrap();
+        assert_eq!(audit_count(&dir), Some(10));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_command_handles_short_and_full_commit_without_panic() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_short_commit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rc_short = run(&[
+            "fail".into(),
+            "--commit".into(),
+            "abc1234".into(),
+            "--snap-date".into(),
+            "20261214".into(),
+            "--to".into(),
+            dir.display().to_string(),
+        ]);
+        assert_eq!(rc_short, 2);
+
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        let rc_ok = run(&[
+            "fail".into(),
+            "--commit".into(),
+            full.into(),
+            "--snap-date".into(),
+            "20261214".into(),
+            "--to".into(),
+            dir.display().to_string(),
+        ]);
+        assert_eq!(rc_ok, 0);
+        let found: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("-failure-0123456789ab.json"), "{found:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_preserves_grade_a_and_m_for_no_sem_and_reads_lean_audit_log() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_nosem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lean")).unwrap();
+        fs::write(
+            dir.join("summary.json"),
+            r#"{"laws":12,"refs":20,"refs_ok":18,"faults":{"A/danglingArticle":3,"M/danglingAnnex":2}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("lean/audit.log"),
+            "info: KLawC/Refs/R000.lean:10:0: axiom audit ok: 42 declarations\n",
+        )
+        .unwrap();
+
+        let m = one(&dir).unwrap();
+        assert_eq!(m["grade_a"], 3);
+        assert_eq!(m["grade_m"], 2);
+        assert!(m["grade_b"].is_null());
+        assert!(m["grade_c"].is_null());
+        assert_eq!(m["audit_declarations"], 42);
+        assert_eq!(m["audit_runs"], 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_corpus_samples_is_order_independent_and_scrubs_sensitive_quotes() {
+        let dir1 = std::env::temp_dir().join(format!("klaw_ir_samp1_{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("klaw_ir_samp2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        let synth_ip = format!("{}.{}.{}.{}", 203, 0, 113, 10);
+        let f_lines = vec![
+            r#"{"grade":"M","kind":"invalidDate","law_name":"사건B","art":300000000,"para":2,"msg":"유효하지 않은 날짜: 1975.2.31.","quote":"1975.2.31.자 처분"}"#.to_string(),
+            r#"{"grade":"A","kind":"deletedArticle","law_name":"사건A","art":200000000,"para":1,"msg":"삭제된 조문 인용: 가상법 제10조","quote":"가상법 제10조에 따름"}"#.to_string(),
+            format!(
+                r#"{{"grade":"M","kind":"citeOrder","law_name":"사건C","art":500000000,"para":1,"msg":"인용 순서 역전: 제2호제1항","quote":"접속 주소 {synth_ip} 확인"}}"#
+            ),
+        ];
+        let q_lines = vec![
+            r#"{"grade":"C","kind":"수치 불일치","unit":"day","subj":"사업자","a":{"law_name":"공정위 의결","art":500000000,"para":1,"lo":[30,1],"hi":[30,1]},"b":{"law_name":"가상법","art":5000,"lo":[10,1],"hi":[10,1]}}"#.to_string(),
+        ];
+        let c_lines = vec![
+            r#"{"grade":"B","kind":"규범 충돌","subj":"신청인","act":"신고","a":{"law_name":"해석A","art":500000000,"para":0,"mod":"OBL"},"b":{"law_name":"가상법","art":3000,"mod":"PROH"}}"#.to_string(),
+        ];
+
+        fs::write(dir1.join("faults.jsonl"), f_lines.join("\n") + "\n").unwrap();
+        fs::write(dir1.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
+        fs::write(dir1.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
+
+        let mut f_rev = f_lines.clone();
+        f_rev.reverse();
+        fs::write(dir2.join("faults.jsonl"), f_rev.join("\n") + "\n").unwrap();
+        fs::write(dir2.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
+        fs::write(dir2.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
+
+        let s1 = collect_corpus_samples(&[dir1.clone()]).unwrap();
+        let s2 = collect_corpus_samples(&[dir2.clone()]).unwrap();
+        assert_eq!(s1, s2, "입력 줄 순서에 무관하게 동일 샘플이 나와야 한다");
+        assert_eq!(s1.len(), 5);
+        // 등급 순서 A → B → C → M 유지 확인
+        assert_eq!(s1[0]["grade"], "A");
+        assert_eq!(s1[0]["art"], "판결요지 문단 1");
+        assert_eq!(s1[1]["grade"], "B");
+        assert_eq!(s1[1]["kind"], "규범 충돌");
+        assert_eq!(s1[1]["art"], "회답 ↔ 제3조");
+        let b_summary = s1[1]["summary"].as_str().unwrap_or("");
+        assert!(b_summary.contains("(의무 vs 금지)"), "PROH 양상이 한국어 '금지'로 표시되어야 함: {b_summary}");
+        assert!(!b_summary.contains("PROH"), "원시 영문 양상 코드가 노출되면 안 됨: {b_summary}");
+        assert_eq!(mod_ko("OBL"), "의무");
+        assert_eq!(mod_ko("PROH"), "금지");
+        assert_eq!(mod_ko("PROHIB"), "금지");
+        assert_eq!(mod_ko("PERM"), "허용");
+        assert_eq!(mod_ko("NOPOWER"), "무권한");
+        assert_eq!(mod_ko("POWER"), "권한");
+        assert_eq!(mod_ko("EXEMPT"), "면제");
+        assert_eq!(s1[2]["grade"], "C");
+        assert_eq!(s1[2]["kind"], "수치 불일치");
+        // 민감정보가 들어 있는 quote는 비워지고 항목 자체는 유지되어야 한다.
+        let c_item = s1.iter().find(|v| v["law"] == "사건C").expect("사건C 포함");
+        assert_eq!(c_item["quote"], "", "민감정보가 든 quote가 비워지지 않음: {c_item}");
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn parts_ignores_stale_pnn_dirs_when_top_summary_has_no_shards_field() {
+        let root = std::env::temp_dir().join(format!("klaw_ir_parts_599_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let prec = root.join("prec");
+        fs::create_dir_all(prec.join("p00")).unwrap();
+        fs::write(prec.join("p00").join("summary.json"), r#"{"laws":1,"refs":3}"#).unwrap();
+        fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":0}"#).unwrap();
+
+        let got = parts(&root);
+        assert_eq!(got.get("prec"), Some(&vec![prec.clone()]));
+
+        fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":3,"shards":["p00"]}"#).unwrap();
+        let got_sharded = parts(&root);
+        assert_eq!(got_sharded.get("prec"), Some(&vec![prec.join("p00")]));
+
+        fs::write(prec.join("summary.json"), "{corrupted").unwrap();
+        let got_corrupt = parts(&root);
+        assert_eq!(
+            got_corrupt.get("prec"),
+            Some(&vec![prec.join("p00")]),
+            "최상위 summary.json 손상 시 유효한 하위 샤드로 폴백해야 함"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn farkas_conflicts_included_in_metrics_samples_and_findings_619() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_farkas_619_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let law_dir = dir.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::write(
+            law_dir.join("summary.json"),
+            r#"{"laws":2,"refs":1,"refs_ok":1,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(law_dir.join("conflicts.jsonl"), "").unwrap();
+        fs::write(law_dir.join("quantity_conflicts.jsonl"), "").unwrap();
+        fs::write(law_dir.join("definition_conflicts.jsonl"), "").unwrap();
+        fs::write(
+            law_dir.join("farkas_conflicts.jsonl"),
+            r#"{"grade":"C","kind":"기한 모순","fam":"가상법","lin":[1,1],"constraints":[{"law":"가상법","art":"제5조","w":10,"from":"신청","to":"결정","text":"10일 이내"},{"law":"가상법 시행령","art":"제3조","w":-15,"from":"결정","to":"신청","text":"15일 이후"}]}"#,
+        )
+        .unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (row, det) = collect(&dir, commit, None, None).unwrap();
+        assert_eq!(row["corpora"]["law"]["farkas_conflicts"], 1);
+        assert_eq!(row["corpora"]["law"]["grade_c"], 1);
+        let samps = det["samples"]["law"].as_array().expect("law samples");
+        assert!(
+            samps.iter().any(|s| s["source"] == "farkas_conflict" && s["kind"] == "기한 모순"),
+            "farkas_conflict 샘플이 포함되어야 함: {samps:?}"
+        );
+
+        let items = vec![json!({
+            "id": "F-farkas-1",
+            "kind": "기한 모순",
+            "places": [
+                {"law": "가상법", "art": "제5조"},
+                {"law": "가상법 시행령", "art": "제3조"}
+            ]
+        })];
+        let fib = ir_findings::in_build_checked(&items, &dir).unwrap();
+        assert_eq!(fib.get("F-farkas-1"), Some(&true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_jsonl_and_explicit_findings_fail_instead_of_silent_drop_619() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_corrupt_619_{}", std::process::id()));
+        let out_to = dir.join("pack_out");
+        let _ = fs::remove_dir_all(&dir);
+        let law_dir = dir.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::create_dir_all(&out_to).unwrap();
+        fs::write(law_dir.join("summary.json"), r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#).unwrap();
+        fs::write(law_dir.join("conflicts.jsonl"), "{broken json\n").unwrap();
+        fs::write(law_dir.join("quantity_conflicts.jsonl"), "").unwrap();
+        fs::write(law_dir.join("definition_conflicts.jsonl"), "").unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert!(collect(&dir, commit, None, None).is_err(), "손상된 conflicts.jsonl 은 오류여야 함");
+
+        // conflicts.jsonl 을 복구한 뒤 존재하지 않는 --findings 인자를 넘기면 pack 이 실패해야 함
+        fs::write(law_dir.join("conflicts.jsonl"), "").unwrap();
+        let rc = run(&[
+            "pack".into(),
+            dir.display().to_string(),
+            "--commit".into(),
+            commit.into(),
+            "--to".into(),
+            out_to.display().to_string(),
+            "--findings".into(),
+            dir.join("missing_findings.jsonl").display().to_string(),
+        ]);
+        assert_eq!(rc, 1, "누락된 --findings 는 비0 종료여야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_shard_p00_inherits_top_level_summary_and_audit_619() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_p00_619_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":50,"roundtrip_checked":10,"roundtrip_ok":9,"shards":["p00"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/lake.log"),
+            "info: axiom audit ok: 77 declarations\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":12,"refs":5,"refs_ok":5,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("ordin/p00/conflicts.jsonl"), "").unwrap();
+        fs::write(dir.join("ordin/p00/quantity_conflicts.jsonl"), "").unwrap();
+        fs::write(dir.join("ordin/p00/definition_conflicts.jsonl"), "").unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (row, _) = collect(&dir, commit, None, None).unwrap();
+        assert_eq!(row["corpora"]["ordin"]["laws"], 50);
+        assert_eq!(row["corpora"]["ordin"]["roundtrip_checked"], 10);
+        assert_eq!(row["corpora"]["ordin"]["roundtrip_ok"], 9);
+        assert_eq!(row["corpora"]["ordin"]["audit_declarations"], 77);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_missing_file_is_not_zero_rows_pass_912() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_check_missing_912_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nope.jsonl");
+        assert_eq!(
+            run(&["check".into(), missing.display().to_string()]),
+            1,
+            "없는 파일을 0줄 통과로 보고하면 안 됨"
+        );
+        assert_eq!(
+            run(&["check".into(), dir.display().to_string()]),
+            1,
+            "디렉터리 경로도 통과하면 안 됨"
+        );
+        let empty = dir.join("empty.jsonl");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(
+            run(&["check".into(), empty.display().to_string()]),
+            0,
+            "실제로 빈 파일은 통과"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

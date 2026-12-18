@@ -14,8 +14,8 @@ description: klaw-lean4에서 .claude/skills/ 를 더하거나 바꾸는 PR을 �
 1. **범위.** PR 하나에 스킬 하나인지 봅니다. 여럿이면 나눠 달라고 차단으로 적습니다(색인·고지·검사 스크립트만 바꾸는 PR은 예외).
 2. **기계 검사.** 직접 돌리고 결과를 리뷰에 붙입니다. CI 결과를 옮겨 적지 않습니다.
    ```bash
-   python3 -I scripts/skill_check.py
-   python3 -I tests/test_skill_check.py
+   cargo test --manifest-path rust/Cargo.toml -p klaw-tools skill_check -j 2
+   cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- skill-check
    ```
    `SKILL CHECK OK`가 아니면 그 줄을 모두 차단으로 적습니다.
 3. **출처 대조.** 가져온 스킬이면 PR 본문의 원본 URL과 40자 커밋에서 같은 파일을 직접 받아 PR의 파일과 비교합니다. 다른 곳은 모두 PR의 "바꾼 것"에 적혀 있어야 합니다. 적히지 않은 차이는 차단입니다.

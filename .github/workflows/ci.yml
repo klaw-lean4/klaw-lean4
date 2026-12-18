@@ -1,50 +1,66 @@
-name: check
+name: CI
+
 on:
   push:
-    branches: [main]
+    branches: [develop, main]
   pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
-          python-version: "3.12"
-      - name: python deps (형태소 분석기, 버전 고정)
-        run: pip install -r requirements.txt
-      - name: elan
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install elan & Lean 4
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: lean toolchains
-        run: |
-          elan toolchain install "$(cut -d: -f2 lean/lean-toolchain)"
-          elan toolchain install "$(cut -d: -f2 pilot/lean-toolchain)"
-      - name: scripts/check.sh
+      - name: Run check.sh
         run: bash scripts/check.sh
+
+  governance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Install klaw-gov from klaw-spec@v0.1.0
+        run: cargo install --locked --git https://github.com/klaw-lean4/klaw-spec.git --tag v0.1.0 --bin klaw-gov
+      - name: Verify klaw-gov
+        run: |+
+          echo '{"tool_name":"Bash","tool_input":{"command":"echo ok"}}' | klaw-gov sensitive-guard
   kernel-replay:
-    # 툴체인에 들어 있는 leanchecker 로 모든 선언을 커널에 다시 넣어 확인한다 (--fresh: Init 부터).
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: elan
+      - name: Install elan & Lean 4
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: build kernel
-        run: cd lean && lake build
-      - name: leanchecker --fresh
-        run: cd lean && lake env leanchecker --fresh KLawC
-  ops:
-    # 서버 운영 도구(ops/server)의 시험. 서버 없이 가짜 systemd-run·PSI 입력으로 돈다 (#150, #176)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: psi_guard
-        run: python3 -I ops/server/tests/test_psi_guard.py
-      - name: klaw-queue
-        run: bash ops/server/tests/test_klaw_queue.sh
+      - name: Kernel replay (leanchecker)
+        run: |
+          cd lean
+          lake build
+          lake env leanchecker --fresh KLawC

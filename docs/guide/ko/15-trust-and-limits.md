@@ -4,16 +4,16 @@ order: 15
 lang: ko
 title: 신뢰 경계와 한계
 summary: klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능, check.sh와 CI의 커널 재검사 범위를 설명합니다.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-15
+basis_commit: fd5e02b54125
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
   - scripts/check_runner.sh
-  - tests/test_audit_counterexamples.py
-  - tests/test_benchmark.py
+  - rust/klaw-audit/src/main.rs
+  - rust/klaw-check/src/lib.rs
   - tests/test_check_gate.sh
   - tests/test_check_runner.sh
 keywords:

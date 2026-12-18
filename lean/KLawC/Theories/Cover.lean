@@ -218,7 +218,7 @@ theorem sound_opaque_both (i j : Nat) :
     simp only [Bool.false_eq_true, ite_false, Means]
     let n : Norm := { mod := .obl, act := 0, conds := [], excs := [] }
     refine ⟨⟨fun k => if k = i then some n else some (foil n), fun _ => true, ?_⟩, ⟨fun _ => none, fun v => rfl⟩⟩
-    simp [clashU, Unit.meaning, h, Ne.symm h, n, foil, opp, clash, opposed, Norm.applies]
+    simp [clashU, Unit.meaning, Ne.symm h, n, foil, opp, clash, opposed, Norm.applies]
 
 /-- 덮개 정리: `classify`가 내는 모든 판정은 그 뜻대로 성립한다. 모든 단위 쌍, 모든 해석, 모든 상황에 대해. -/
 theorem classify_sound (u w : Unit) : Means u w (classify u w) := by

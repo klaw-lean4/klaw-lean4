@@ -4,8 +4,8 @@ order: 11
 lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-18
+basis_commit: 6f9ccb1471b4
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -18,6 +18,9 @@ sources:
   - lean/KLawC/Core/Fine.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Deleg.lean
+  - lean/KLawC/Core/Calendar.lean
+  - lean/KLawC/Core/Period.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Theories/Fit.lean
@@ -58,6 +61,9 @@ lean/KLawC/
 │   ├── Fine.lean          과태료 상한
 │   ├── Bracket.lean       누진 구간표
 │   ├── Cap.lean           위임 한도
+│   ├── Deleg.lean         위임 근거 대조
+│   ├── Calendar.lean      그레고리력 날짜
+│   ├── Period.lean        기간 계산 (민법 제157조~제160조)
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
 │   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
 ├── Theories/              한 번 증명해 두는 일반 정리
@@ -105,6 +111,8 @@ lean/KLawC/
 | `ATree.find_mem`, `find_code` | 트리에서 찾은 것은 트리 목록에 있고 번호가 맞다 |
 | `Ref.ok_sound` | **빠른 길이 참이면 명세도 참** |
 | `mkRefs` | 생성 코드가 인용 목록을 한꺼번에 만드는 보조 함수 |
+| `mergeTree`, `checkRefsSorted_sound` | 수신 조문 번호 순으로 정렬된 인용 목록을 `ATree` 위에서 단일 패스로 검증 |
+| `RefGroup`, `checkRefChunk_sound` | 여러 법령 쌍 인용 묶음을 청크 단위의 단일 `decide +kernel` 정리로 일괄 검증 |
 
 `mkP2`, `cA`, `appA` 같은 짧은 이름들은 **단형 생성 보조자**입니다. 생성 코드가 수십만 개의 튜플과 리스트를 쓸 때, Lean이 타입을 추론하느라 시간을 쓰지 않도록 타입을 고정해 둔 약어입니다. 뜻은 그냥 짝 만들기, 리스트에 붙이기입니다.
 
@@ -152,9 +160,9 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | `Iv.mem i x` | 자연수 x가 구간에 드는가 |
 | `Iv.memQ i p q` | 분수 p/q(q > 0)가 구간에 드는가. 나눗셈 없이 곱셈으로 비교 |
 | `Iv.meet a b` | 두 구간의 교집합 |
-| `Iv.isEmpty i` | 구간이 비었는가 |
+| `Iv.isEmptyNat i` / `Iv.isEmptyQ i` | 자연수/유리수 구간이 비었는가. 열린 인접 구간 `(0, 1)`은 자연수로는 비고 유리수로는 비지 않는다 |
 | `meet_mem`, `meet_memQ` | 두 구간에 다 드는 수는 교집합에 든다 (= 두 조문을 함께 만족하는 증인) |
-| `isEmpty_not_mem`, `isEmpty_not_memQ` | 빈 구간에는 어떤 수도 들지 않는다 |
+| `isEmptyNat_not_mem`, `isEmptyQ_not_memQ` | 빈 구간에는 어떤 수도 들지 않는다 |
 | `disjoint_sound` | **교집합이 비면 두 구간을 함께 만족하는 자연수는 없다** |
 | `disjointQ_sound` | **교집합이 비면 두 구간을 함께 만족하는 분수도 없다** |
 
@@ -163,7 +171,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | 이름 | 뜻 |
 |---|---|
 | `Clause` | 위계 번호, 양상, 위임 근거 인용 여부 |
-| `wellTyped c` | 법률 이상이거나, 근거가 있거나, 의무·금지·권한 없음이 아니면 참 |
+| `wellTyped c` | 위계가 0~6이고, 법률 이상이거나, 근거가 있거나, 의무·금지·권한 없음이 아니면 참 |
 
 ## Core/Farkas.lean — 선형 제약 인증서
 
@@ -173,7 +181,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | `dot`, `addv`, `smul` | 내적, 벡터 덧셈, 스칼라 곱 (구조적 재귀) |
 | `sat x c` | 정수 배정 x가 부등식 c를 만족한다 |
 | `comb ks cs` | 승수 ks로 부등식들을 곱해 더한 결합 부등식 |
-| `check ks cs` | 결합의 계수가 모두 0이고 상수가 음수인가 |
+| `check ks cs` | 승수 길이가 제약 수와 같고, 결합의 계수가 모두 0이며 상수가 음수인가 |
 | `dot_addv`, `dot_smul`, `dot_zero`, `comb_le` | 보조 정리 (내적의 선형성, 결합 부등식도 성립) |
 | `check_sound` | **인증서가 통과하면 모든 제약을 함께 만족하는 정수 배정은 없다** |
 | `example_deadline_clash` | 합성 예시: "통지 10일 전까지"와 "통지 뒤 5일 이내 시행"은 함께 성립할 수 없다 (승수 [1, 1]) |
@@ -182,10 +190,10 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 
 | 이름 | 뜻 |
 |---|---|
-| `Fine` | 금액, 상한(원), 출처 행 번호 |
-| `Fine.ok f` | 금액 ≤ 상한 |
-| `Fine.all_within` | 목록 전체가 `ok`이면 모든 f에 대해 금액 ≤ 상한 |
-| `Fine.over` | `ok`가 거짓이면 상한 < 금액 (반례) |
+| `Fine` / `FineA` | 금액, 단일 상한 또는 근거 상한 목록, 출처 행 번호 |
+| `Fine.ok f` / `FineA.ok f` | 단일 상한 이하 / 금액이 0이거나 어느 한 근거 상한 이하 |
+| `Fine.all_within` / `FineA.all_within` | 목록 전체가 `ok`이면 모든 f가 상한 이내(또는 금액 0) |
+| `Fine.over` / `FineA.over` | `ok`가 거짓이면 모든 근거 상한 < 금액 (반례) |
 
 ## Core/Bracket.lean — 누진 구간표
 
@@ -194,6 +202,29 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 ## Core/Cap.lean — 위임 한도
 
 10장 6절에서 설명했습니다. `Item`(시행령 값, 법률 한도, 상한/하한, 엄격 여부), `Item.wf`, `Item.within`, `Item.ok`, 정리 `all_ok`, `over_upper`, `under_lower`.
+
+## Core/Deleg.lean — 위임 근거 대조
+
+하위 법령이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 옮긴 위임 문구가 그 상위 조항에 있는지 봅니다(#205). 원문과 문구는 공백을 지운 코드포인트 목록(`List Nat`)입니다. `isInfix`(연속 부분열, 구조적 재귀)와 명세 정리 `isInfix_iff`(`isInfix p t = true ↔ ∃ s u, t = s ++ p ++ u`), 위계별 위임 표지 `marks`(`대통령령`·`부령`·`총리령` 뒤에 `으로`·`이`·`(`·`또는` 등), `Item`(위계, 문구, 인용 조항 원문, 증인 원문), 판정 `Item.verdict`(`exact`·`misplaced`·`drift`·`noDeleg`)를 둡니다. 정리 `exact_sound`, `misplaced_sound`, `drift_sound`, `noDeleg_sound`는 판정마다 원문에 대해 무엇이 참인지를 모든 입력에서 보입니다. 예를 들어 `noDeleg_sound`는 문구도, 그 위계의 어떤 위임 표지도 인용 조항 원문에 없다는 것입니다. 생성 모듈 `Delegs.lean`은 발견마다 `verdict = …`를 `decide +kernel`로 닫고 이 정리를 적용합니다. 원문을 조·항·호로 잘라 내는 일은 커널 밖(파이썬 추출)입니다.
+
+## Core/Calendar.lean — 그레고리력 날짜
+
+7장 7절의 `invalidDate`에 씁니다. `leap`(윤년), `daysIn`(달마다 날 수, 재귀 없는 match), `Date.valid`, 정리 `valid_false_of_month`, `valid_false_of_gt`. 생성 모듈 `Dates.lean`은 원문에 나온 날짜마다 `Date.valid y m d = false`를 `decide`로 닫습니다.
+
+## Core/Period.lean — 기간 계산 (민법 제157조~제160조)
+
+7장의 `effectiveDate`·`validityExpired`·`provisionExpired`에 씁니다. `Day`(연, 월, 일), `succ`(다음 날), `pred`(전날), 무효 날짜와 연도 0은 `⟨0, 0, 0⟩`으로 거부하고, `addDays`, `shiftMonths`(n개월 뒤 해당한 날, 그 달에 없을 수 있음), `monthEnd`(제160조②③), `expiry`(기간의 말일), `elapsedDay`("공포 후 n 단위가 경과한 날" = 초일을 빼고 센 기간의 말일 다음 날), `lastDay`(초일 산입 여부 `zeroHour`를 읽기로 받음), `before`(날짜 순서).
+
+| 정리 | 뜻 |
+|---|---|
+| `succ_valid` | 달력에 있는 날의 다음 날도 달력에 있다 |
+| `succ_pred` | 전날의 다음 날은 그 날이다(서기 1년 뒤) |
+| `elapsed_days` | "n일이 경과한 날"은 공포일의 n+1일 뒤 |
+| `elapsed_months_of_exists` | 해당일이 있으면 "n개월이 경과한 날"은 기산일의 n개월 뒤 해당일 |
+| `elapsed_months_of_missing` | 해당일이 없으면 그 달 말일의 다음 날(제160조③) |
+| `elapsed_years` | 연은 12n개월 |
+
+제161조(말일이 공휴일이면 다음 날)는 행위 기한의 규정이라 시행일 계산에 넣지 않습니다. 생성 모듈 `Periods.lean`은 어긋난 법령마다, 그리고 효력 기한이 지난 조항마다 정리 하나를 `decide`로 닫습니다.
 
 ## Core/Readings.lean — 읽기는 매개변수
 
@@ -239,9 +270,10 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 
 | 이름 | 뜻 |
 |---|---|
-| `subsumes g s` | g의 요건 리터럴이 모두 s의 요건에 있다 |
+| `subsumes g s` | g의 요건 리터럴과 예외 원자가 모두 s의 요건과 예외에 있다 |
 | `special_case` | s의 요건이 성립하면 g의 요건도 성립한다 |
-| `clash_without_priority` | (g에 예외가 없고 같은 행위·반대 양상이면) 우선순위 없이는 s가 적용되는 모든 상황에서 충돌한다 |
+| `special_case_applies` | s가 적용되면(요건 성립·예외 불성립) g도 적용된다 |
+| `clash_without_priority` | (같은 행위·반대 양상이면 g에 예외가 있더라도) 우선순위 없이는 s가 적용되는 모든 상황에서 충돌한다 |
 | `yieldTo g s v` | g가 s에 양보한 뒤의 적용: g가 적용되고 s는 적용되지 않음 |
 | `effClash g s v` | 양보한 뒤의 충돌 |
 | `resolves` | **양보한 뒤에는 어떤 상황에서도 충돌이 없다** |

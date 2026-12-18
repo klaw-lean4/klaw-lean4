@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 186" width="1200" height="186" role="img" aria-label="klaw-lean4 결정론적 검증 파이프라인">
+  <rect x="0.5" y="0.5" width="1199" height="185" rx="14" fill="#0D1117" stroke="#30363D"/>
+  <text x="24" y="34" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="13" font-weight="700" fill="#F0F6FC">결정론적 검증 파이프라인</text>
+  <text x="1176" y="34" text-anchor="end" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11.5" fill="#7D8590">ZERO RUNTIME LLM  ·  BYTE-IDENTICAL REPRODUCIBILITY</text>
+  <g transform="translate(22, 50)">
+    <rect x="0" y="0" width="212" height="114" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="0" y="0" width="212" height="4" rx="2" fill="#58A6FF"/>
+    <text x="16" y="28" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#58A6FF">STEP 01</text>
+    <text x="16" y="54" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#F0F6FC">공식 원문 수집</text>
+    <text x="16" y="78" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="11.5" fill="#9BA7B4">법제처 · 헌재 · 국회</text>
+    <text x="16" y="97" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#7D8590">무손실 XML 스냅샷</text>
+  </g>
+  <path d="M 238 107 L 252 107 M 247 102 L 252 107 L 247 112" fill="none" stroke="#6E7681" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(257, 50)">
+    <rect x="0" y="0" width="212" height="114" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="0" y="0" width="212" height="4" rx="2" fill="#58A6FF"/>
+    <text x="16" y="28" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#58A6FF">STEP 02</text>
+    <text x="16" y="54" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#F0F6FC">조문 트리 컴파일</text>
+    <text x="16" y="78" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="11.5" fill="#9BA7B4">조·항·호·목·별표 AST</text>
+    <text x="16" y="97" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#7D8590">원문 왕복 일치 100%</text>
+  </g>
+  <path d="M 473 107 L 487 107 M 482 102 L 487 107 L 482 112" fill="none" stroke="#6E7681" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(492, 50)">
+    <rect x="0" y="0" width="212" height="114" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="0" y="0" width="212" height="4" rx="2" fill="#D29922"/>
+    <text x="16" y="28" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#D29922">STEP 03</text>
+    <text x="16" y="54" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#F0F6FC">다중 해석 파싱</text>
+    <text x="16" y="78" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="11.5" fill="#9BA7B4">Earley · SPPF 문법</text>
+    <text x="16" y="97" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#7D8590">모든 읽기(Reading) 보존</text>
+  </g>
+  <path d="M 708 107 L 722 107 M 717 102 L 722 107 L 717 112" fill="none" stroke="#6E7681" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(727, 50)">
+    <rect x="0" y="0" width="212" height="114" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="0" y="0" width="212" height="4" rx="2" fill="#58A6FF"/>
+    <text x="16" y="28" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#58A6FF">STEP 04</text>
+    <text x="16" y="54" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#F0F6FC">규범·영향 분석</text>
+    <text x="16" y="78" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="11.5" fill="#9BA7B4">인용·충돌·수치·개정안</text>
+    <text x="16" y="97" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#7D8590">Farkas · 반사실 시뮬레이션</text>
+  </g>
+  <path d="M 943 107 L 957 107 M 952 102 L 957 107 L 952 112" fill="none" stroke="#6E7681" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(962, 50)">
+    <rect x="0" y="0" width="212" height="114" rx="10" fill="#161B22" stroke="#30363D"/>
+    <rect x="0" y="0" width="212" height="4" rx="2" fill="#3FB950"/>
+    <text x="16" y="28" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" font-weight="700" fill="#3FB950">STEP 05</text>
+    <text x="16" y="54" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="14.5" font-weight="700" fill="#F0F6FC">Lean 4 커널 감사</text>
+    <text x="16" y="78" font-family='Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans KR", Helvetica, Arial, sans-serif' font-size="11.5" fill="#9BA7B4">leanchecker --fresh</text>
+    <text x="16" y="97" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11" fill="#7D8590">sorry 0 · 표준 공리만</text>
+  </g>
+</svg>

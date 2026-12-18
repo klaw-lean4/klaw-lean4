@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "release": "v0.1.0",
+  "repos": {
+    "klaw-spec": {
+      "url": "https://github.com/klaw-lean4/klaw-spec.git",
+      "tag": "v0.1.0",
+      "rev": "c3d4d3521aa9b26d8e597cef04b189bb89ed470d",
+      "bins": ["klaw-gov"]
+    },
+    "klaw-ingest": {
+      "url": "https://github.com/klaw-lean4/klaw-ingest.git",
+      "tag": "v0.1.0",
+      "rev": "d97f26cc2f6849d2defad3a63bb6b5824ff64af8",
+      "bins": ["klaw-xml", "klaw-fetch", "klaw-fetch-all"]
+    },
+    "klaw-parser": {
+      "url": "https://github.com/klaw-lean4/klaw-parser.git",
+      "tag": "v0.1.0",
+      "rev": "a2818041627e51182cbdbbfa7b401688bc403d9e",
+      "bins": ["klaw-sem", "klaw-knp", "klaw-rec"]
+    },
+    "klaw-verify": {
+      "url": "https://github.com/klaw-lean4/klaw-verify.git",
+      "tag": "v0.1.0",
+      "rev": "fd8237ff112c64dfeaaec3d1cd7c4236bf8dc825",
+      "bins": ["klaw-check", "klaw-resolve", "klaw-audit"]
+    },
+    "klaw-store": {
+      "url": "https://github.com/klaw-lean4/klaw-store.git",
+      "tag": "v0.1.0",
+      "rev": "afa52a225de036b3fe19c438079544fdacc5236c",
+      "bins": ["klaw-db"]
+    },
+    "klaw-web": {
+      "url": "https://github.com/klaw-lean4/klaw-web.git",
+      "tag": "v0.1.0",
+      "rev": "f76fa0981fec44e84fde674a5b160bd8c59207bb",
+      "bins": []
+    }
+  }
+}

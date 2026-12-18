@@ -1,0 +1,20 @@
+[package]
+name = "klaw-tools"
+version = "0.1.0"
+edition = "2021"
+description = "klaw-lean4 CI·거버넌스·보안 훅·릴리스·가이드 인프라 도구 Rust 구현"
+license = "Apache-2.0"
+
+[[bin]]
+name = "klaw-tools"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4"
+flate2 = "1"
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+rayon = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+serde_json = "1"
+sha2 = "0.10"

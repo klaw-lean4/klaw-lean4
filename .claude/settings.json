@@ -1,4 +1,7 @@
 {
+  "attribution": {
+    "commit": ""
+  },
   "hooks": {
     "PreToolUse": [
       {
@@ -6,7 +9,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/hooks/sensitive_guard.py\"",
+            "command": "klaw-gov sensitive-guard",
             "timeout": 20
           }
         ]

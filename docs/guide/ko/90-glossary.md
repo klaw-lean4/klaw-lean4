@@ -4,13 +4,13 @@ order: 90
 lang: ko
 title: 용어집
 summary: 법령, 논리·수학, Lean·검증, 컴파일러·klaw 네 영역의 용어를 쉬운 한 줄 뜻과 영어 표기, 관련 장 번호와 함께 가나다순으로 모았습니다.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-15
+basis_commit: fd5e02b54125
 sources:
   - docs/RIGOR.md
   - README.md
   - AGENTS.md
-  - ksem/kbuild.py
+  - rust/klaw-build/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Refs.lean
 keywords:

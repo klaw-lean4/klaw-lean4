@@ -4,13 +4,12 @@ order: 18
 lang: en
 title: Compiler Analysis Techniques
 summary: Plain-language guide to the static analysis algorithms in ksem/analysis.py and docs/RIGOR.md §11—grammar lint, Tarjan SCC, dominators, reaching definitions, live names, Datalog + GraphCheck, Farkas/Bellman-Ford, and their pipeline status.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-15
+basis_commit: fd5e02b54125
 sources:
-  - ksem/analysis.py
+  - rust/klaw-check/src/lib.rs
   - docs/RIGOR.md
   - docs/reading/compilers.md
-  - tests/test_analysis.py
   - lean/KLawC/Theories/GraphCheck.lean
 keywords:
   - compiler techniques

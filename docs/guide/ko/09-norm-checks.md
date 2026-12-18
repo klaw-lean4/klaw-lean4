@@ -4,16 +4,17 @@ order: 9
 lang: ko
 title: 규범 충돌 검사와 해소
 summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
-  - ksem/ksemcheck.py
+  - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Cover.lean
   - lean/KLawC/Core/Arith.lean
+  - lean/KLawC/Theories/LocalReserve.lean
 keywords:
   - 규범 충돌
   - 해소
@@ -80,7 +81,7 @@ klaw는 이것을 Lean에서 원자 수와 무관한 일반 정리로 닫습니�
 | `clash_false_of_exc_cond` | 한쪽 예외에 x, 다른 쪽 조건에 x | 모든 상황에서 충돌 없음 |
 | `clash_false_of_self_contra` | 한 규범 안의 조건끼리 또는 조건과 예외가 모순 | 모든 상황에서 충돌 없음 |
 
-이런 짝을 찾지 못했지만 원자가 12개(`ATOM_CAP`) 이하이면, 2^n개 상황을 모두 계산하는 `consistent_of_check`를 씁니다. 생성 코드(`Checks/K*.lean`)는 이렇게 생겼습니다.
+이런 짝을 찾지 못했을 때는 원자 64개(`ATOM_CAP = 64`)까지 선형 Resolution 반박 사슬을 합성해 `Theories/ResolutionCert.lean`의 `consistent_of_res`(추가 도메인 절이 있으면 `consistent_of_res_extra`)로 선형 시간에 닫고, 12개 이하의 단순 열거 폴백에는 `consistent_of_check`를 씁니다. 생성 코드(`Checks/K*.lean`)는 이렇게 생겼습니다.
 
 ```lean
 /-- 무모순: 「…」 제N조 와 「…」 제M조 는
@@ -128,7 +129,7 @@ theorem f0_resolved : ∀ v, sat [fitClause 7 f0b] v = true → clash f0a f0b v 
 
 ### 4.5 묵시적 특별규정
 
-같은 위계에서 한쪽 요건(조건 리터럴 집합)이 다른 쪽 요건을 **모두 포함하고 더 있으면**, 더 구체적인 쪽이 우선합니다. 생성 코드 `Checks/S*.lean`은 포함 관계를 커널이 확인하게 합니다.
+같은 위계에서 한쪽 요건·예외(조건 리터럴과 예외 원자 집합)가 다른 쪽 요건·예외를 **모두 포함하고 더 있으면**, 더 구체적인 쪽이 우선합니다. 생성 코드 `Checks/S*.lean`은 조건·예외 포함 관계를 커널이 확인하게 합니다.
 
 ```lean
 theorem s0_special : KLawC.Specialis.subsumes s0g s0s = true := by decide
@@ -151,6 +152,12 @@ theorem w0_window : KLawC.Restrict.inW 0 (some 30) 20 = true ∧ KLawC.Restrict.
 (예: "30일 이내에 신고하여야 한다"와 "10일 이내에는 신고할 수 없다" — 20일째에 신고하면 둘 다 지킵니다. 견본 `tests/samples/sample_checks/law_K.xml` 제5조가 이 경우를 냅니다.)
 
 한정어 해소는 **한정어 원자를 해석하지 않을 때의 결과**입니다. 실제 뜻으로 한 한정어가 다른 한정어를 함의하면 공존 증인을 쓸 수 없습니다(4장 6절).
+
+### 효력 기한이 지난 조항
+
+여기까지 남은 쌍이라도 한쪽이 **부칙이 정한 효력 기한이 기준일 전에 지난 조항**이면 충돌 후보로 내지 않습니다(#214, [7장](07-structure-checks.md) 7절 `provisionExpired`). 이미 효력이 끝난 조항과 지금 효력이 있는 조항은 함께 지킬 일이 없기 때문입니다. 이 쌍은 버리지 않고 `resolved.jsonl`에 두 기한(`a_expires`, `b_expires`)과 함께 남깁니다. 다른 해소 규칙을 모두 본 뒤에 확인하므로, 이 사유의 개수가 곧 기한 표지로 빠진 충돌 후보 수입니다. 날짜 비교는 `Periods.lean`의 정리가 닫습니다.
+
+수치·정의·기한 검사는 값이 같은 문장 가운데 대표 하나를 뽑아 견줍니다. 기한이 지난 값이 대표가 되어 살아 있는 값을 가리지 않도록 이 검사들에서는 처음부터 빼고, 뺀 수를 `coverage.json`의 `expired_records`에 남깁니다.
 
 ## 6. 남은 후보: B 등급과 C 등급
 
@@ -251,6 +258,25 @@ theorem t0_illtyped : wellTyped t0 = false := by decide
 
 Lean이 확인하는 것은 "이 자료(위계 2, 의무, 근거 없음)에 대해 `wellTyped`가 거짓"이라는 계산입니다. 위임 문구 인식이 완전하지 않으므로 등급은 M입니다. 위임 사슬을 지배자 트리로 분석해 `chain`(사슬), `rooted`(법률에 뿌리를 두는가)를 함께 남깁니다. `docs/ROADMAP.md`의 실데이터 조각(법률 79건)에서는 법률유보 후보가 107건(M) 나왔습니다.
 
+### 자치법규: 지방자치법 제28조제1항 단서 (#212)
+
+조례에 대해서는 지방자치법 제28조제1항 단서가 대상을 좁힙니다. "주민의 권리 제한 또는 의무 부과에 관한 사항이나 벌칙을 정할 때에는 법률의 위임이 있어야 한다." 규칙은 제29조대로 "법령 또는 조례의 범위에서" 정합니다. 그래서 위계 5·6은 따로 판정합니다.
+
+- 받는 쪽: 어휘 표(`ksemcheck.local_addr`)가 주어를 행정 내부(`official`), 수익·계약 상대방(`benef`), 주민·사인(`resident`), 사물(`thing`), 표가 모르는 주어(`other`, "민원인"·"방문객" 등)로 나눕니다. `official`·`thing`이 아니면 후보입니다.
+- 근거: 조례는 그 조가 법령을 인용해야 근거로 칩니다. 자치법규 인용(이름에 '조례'가 들었거나 그 지자체 이름으로 시작하는 「…규칙」)은 근거가 아니고, 국가 부령(「주차장법 시행규칙」)은 법령이라 근거입니다. 규칙은 법령이나 조례 인용을 칩니다(`local_basis`).
+- 읽기: 수익 상대방의 의무도 주민의 의무 부과인가, 제1조(목적)가 든 법령을 조마다의 근거로 볼 것인가, 훈시 문장("노력하여야", "협조하여야")도 의무인가, 표가 모르는 사람 주어를 주민으로 볼 것인가. 넷을 고르지 않고 매개변수로 둡니다(`lean/KLawC/Theories/LocalReserve.lean`의 `Reading`). 모르는 것을 "주민 아님"으로 고르지 않기 위해서입니다(PR #248 리뷰).
+
+```lean
+/-- [M·조례 법률유보 후보·모든 읽기] 「갑시 질서 조례」 제3조 (위계 5): 받는 쪽 resident, 조 안 위임 근거 인용 없음 -/
+def t0 : KLawC.LocalReserve.Clause := ⟨.proh, .resident, false, false, false⟩
+theorem t0_unreserved : ∀ r, KLawC.LocalReserve.reserved r t0 = false :=
+  KLawC.LocalReserve.all_unreserved _ (by decide)
+```
+
+어떤 읽기에서만 걸리는 후보는 가장 엄한 읽기(`strict`)에서 어긋남과, 지키는 읽기가 있음을 함께 냅니다. `strict_least`(엄한 읽기에서 지키면 모든 읽기에서 지킴)가 있어서 엄한 읽기 하나로 "어떤 읽기에서 어긋남"이 판정됩니다. 받는 쪽·근거별 분모는 `coverage.json`의 `local_reserve`에 남습니다.
+
+Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기마다의 판정을 증명할 뿐이고, 주어를 어느 갈래에 넣을지는 어휘 표가 정합니다. 2026-12-09 자치법규 빌드의 옛 후보 261,103건을 새 표로 나누면 주민·사인 44,870, 수익 상대방 50,243, 행정 내부 66,650, 그 밖 99,340이었고, 주민·사인 무작위 40건 가운데 9건이 오분류였습니다(#212). 등급은 M입니다.
+
 ## 12. 이 검사가 말하지 않는 것
 
 - C 등급 후보는 "모순"이 아닙니다. 원자를 독립으로 볼 때 함께 적용되는 상황이 있다는 사실입니다.
@@ -265,7 +291,8 @@ Lean이 확인하는 것은 "이 자료(위계 2, 의무, 근거 없음)에 대�
 | 배타 조건 | 함께 적용 불가 | `clash_false_of_*`, `consistent_of_check` (`K*`) | `resolved.jsonl` |
 | 단서·특칙 | 원문 표지가 우선순위 결정 | `Specialis.resolves` (`V*`) | `resolved.jsonl` |
 | 적합·위임 범위 | 제약 아래 충돌 없음 | `fit_resolves` (`F*`) | `resolved.jsonl` |
-| 묵시적 특별규정 | 요건 포함, 같은 위계 | `subsumes`, `resolves` (`S*`) | `resolved.jsonl` |
+| 묵시적 특별규정 | 요건·예외 포함, 같은 위계 | `subsumes`, `resolves` (`S*`) | `resolved.jsonl` |
+| 효력 기한 지남 | 부칙이 정한 기한이 기준일 전 | `Period.before` (`Periods.lean`) | `resolved.jsonl` |
 | 한정어 | 공존 이행 존재 | `Restrict.coexist` (`R*`), `inW` (`I*`) | `resolved.jsonl` |
 | 남은 후보 | B: 모든 상황 / C: 증인 | `clash_all` / `clash` + `decide` (`C*`) | `conflicts.jsonl` |
 | 정의 | 같은 낱말, 다른 정의 | — | `definition_conflicts.jsonl` |

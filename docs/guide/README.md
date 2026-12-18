@@ -6,7 +6,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 
 ## 읽는 법 / How to read
 
-- **PDF로 읽기 / Read as PDF**: CI 워크플로(`guide-pdf`)가 `klaw-guide-ko.pdf`·`klaw-guide-en.pdf`를 GitHub Actions 산출물로 빌드합니다. 로컬에서 직접 만들려면 `python3 scripts/guide_build.py`를 실행합니다(`docs/guide/pdf/`는 `.gitignore` 대상).
+- **PDF로 읽기 / Read as PDF**: CI 워크플로(`guide-pdf`)가 `klaw-guide-ko.pdf`·`klaw-guide-en.pdf`를 GitHub Actions 산출물로 빌드합니다. 로컬에서 직접 만들려면 `rust/target/release/klaw-tools guide-build`를 실행합니다(`docs/guide/pdf/`는 `.gitignore` 대상).
 - **GitHub에서 읽기 / Read on GitHub**: 아래 차례의 링크를 누릅니다. / Follow the links in the table below.
 - 처음이라면 1~6장을 순서대로 읽고, 나머지는 궁금한 장만 골라 읽어도 됩니다. 모르는 낱말은 [용어집](ko/90-glossary.md)에 있습니다.
 - New readers: chapters 1–6 in order, then pick what interests you. Unknown terms are in the [glossary](en/90-glossary.md).
@@ -16,27 +16,27 @@ This directory holds **human-oriented documentation for readers with no backgrou
 <!-- guide-toc:start -->
 | # | 장 (한국어) | Chapter (English) | 갱신 / Updated |
 |---|---|---|---|
-| 00 | [읽기 전에](ko/00-preface.md) | [Before You Read](en/00-preface.md) | 2026-12-10 |
+| 00 | [읽기 전에](ko/00-preface.md) | [Before You Read](en/00-preface.md) | 2026-12-17 |
 | 01 | [한눈에 보는 klaw](ko/01-overview.md) | [klaw at a Glance](en/01-overview.md) | 2026-12-10 |
-| 02 | [법령의 기초](ko/02-law-basics.md) | [Statutory Basics](en/02-law-basics.md) | 2026-12-10 |
+| 02 | [법령의 기초](ko/02-law-basics.md) | [Statutory Basics](en/02-law-basics.md) | 2026-12-18 |
 | 03 | [논리와 수학의 기초](ko/03-logic-basics.md) | [Logic and Math Basics](en/03-logic-basics.md) | 2026-12-10 |
-| 04 | [법 해석 원칙을 수학으로 옮기기](ko/04-legal-reasoning.md) | [Translating Legal Principles into Math](en/04-legal-reasoning.md) | 2026-12-10 |
+| 04 | [법 해석 원칙을 수학으로 옮기기](ko/04-legal-reasoning.md) | [Translating Legal Principles into Math](en/04-legal-reasoning.md) | 2026-12-16 |
 | 05 | [Lean과 증명 검사기](ko/05-lean-basics.md) | [Lean and the Proof Checker](en/05-lean-basics.md) | 2026-12-10 |
-| 06 | [파이프라인 한 바퀴](ko/06-pipeline.md) | [A Tour of the Pipeline](en/06-pipeline.md) | 2026-12-11 |
-| 07 | [구조 검사](ko/07-structure-checks.md) | [Structural Checks](en/07-structure-checks.md) | 2026-12-11 |
-| 08 | [문장을 읽는 법](ko/08-sentence-layer.md) | [How Sentences Are Read](en/08-sentence-layer.md) | 2026-12-10 |
-| 09 | [규범 충돌 검사와 해소](ko/09-norm-checks.md) | [Normative Conflict Checks & Resolution](en/09-norm-checks.md) | 2026-12-10 |
-| 10 | [수치 검사](ko/10-numeric-checks.md) | [Numeric Checks](en/10-numeric-checks.md) | 2026-12-10 |
-| 11 | [Lean 커널 정리 해설](ko/11-lean-kernel.md) | [Inside the Lean Kernel](en/11-lean-kernel.md) | 2026-12-10 |
-| 12 | [생성되는 Lean 코드 읽는 법](ko/12-generated-lean.md) | [Reading Generated Lean Code](en/12-generated-lean.md) | 2026-12-10 |
-| 13 | [등급과 출력 파일 읽는 법](ko/13-grades-and-outputs.md) | [Grades and Output Files](en/13-grades-and-outputs.md) | 2026-12-11 |
-| 14 | [헌법·국회법 정족수 시범판](ko/14-pilot-constitution.md) | [Constitution & National Assembly Pilot](en/14-pilot-constitution.md) | 2026-12-10 |
-| 15 | [신뢰 경계와 한계](ko/15-trust-and-limits.md) | [Trust Boundaries and Limitations](en/15-trust-and-limits.md) | 2026-12-10 |
-| 16 | [기여와 협업 규칙](ko/16-contributing-and-workflow.md) | [Contributing and Workflow](en/16-contributing-and-workflow.md) | 2026-12-11 |
-| 17 | [직접 실행해 보기](ko/17-quickstart-and-ops.md) | [Running It Yourself](en/17-quickstart-and-ops.md) | 2026-12-11 |
-| 18 | [컴파일러 분석 기법 해설](ko/18-compiler-techniques.md) | [Compiler Analysis Techniques](en/18-compiler-techniques.md) | 2026-12-10 |
-| 90 | [용어집](ko/90-glossary.md) | [Glossary](en/90-glossary.md) | 2026-12-11 |
-| 91 | [자주 묻는 질문](ko/91-faq.md) | [Frequently Asked Questions](en/91-faq.md) | 2026-12-11 |
+| 06 | [파이프라인 한 바퀴](ko/06-pipeline.md) | [A Tour of the Pipeline](en/06-pipeline.md) | 2026-12-18 |
+| 07 | [구조 검사](ko/07-structure-checks.md) | [Structural Checks](en/07-structure-checks.md) | 2026-12-18 |
+| 08 | [문장을 읽는 법](ko/08-sentence-layer.md) | [How Sentences Are Read](en/08-sentence-layer.md) | 2026-12-18 |
+| 09 | [규범 충돌 검사와 해소](ko/09-norm-checks.md) | [Normative Conflict Checks &amp; Resolution](en/09-norm-checks.md) | 2026-12-16 |
+| 10 | [수치 검사](ko/10-numeric-checks.md) | [Numeric Checks](en/10-numeric-checks.md) | 2026-12-18 |
+| 11 | [Lean 커널 정리 해설](ko/11-lean-kernel.md) | [Inside the Lean Kernel](en/11-lean-kernel.md) | 2026-12-18 |
+| 12 | [생성되는 Lean 코드 읽는 법](ko/12-generated-lean.md) | [Reading Generated Lean Code](en/12-generated-lean.md) | 2026-12-18 |
+| 13 | [등급과 출력 파일 읽는 법](ko/13-grades-and-outputs.md) | [Grades and Output Files](en/13-grades-and-outputs.md) | 2026-12-18 |
+| 14 | [헌법·국회법 정족수 시범판](ko/14-pilot-constitution.md) | [Constitution &amp; National Assembly Pilot](en/14-pilot-constitution.md) | 2026-12-10 |
+| 15 | [신뢰 경계와 한계](ko/15-trust-and-limits.md) | [Trust Boundaries and Limitations](en/15-trust-and-limits.md) | 2026-12-15 |
+| 16 | [기여와 협업 규칙](ko/16-contributing-and-workflow.md) | [Contributing and Workflow](en/16-contributing-and-workflow.md) | 2026-12-17 |
+| 17 | [직접 실행해 보기](ko/17-quickstart-and-ops.md) | [Running It Yourself](en/17-quickstart-and-ops.md) | 2026-12-17 |
+| 18 | [컴파일러 분석 기법 해설](ko/18-compiler-techniques.md) | [Compiler Analysis Techniques](en/18-compiler-techniques.md) | 2026-12-15 |
+| 90 | [용어집](ko/90-glossary.md) | [Glossary](en/90-glossary.md) | 2026-12-15 |
+| 91 | [자주 묻는 질문](ko/91-faq.md) | [Frequently Asked Questions](en/91-faq.md) | 2026-12-17 |
 <!-- guide-toc:end -->
 
 ## 디렉터리 구성 / Layout
@@ -55,10 +55,10 @@ This directory holds **human-oriented documentation for readers with no backgrou
 문서는 코드와 함께 바뀌어야 합니다. 절차는 [MAINTAINING.md](MAINTAINING.md)에 있고, 요점은 다음과 같습니다.
 
 ```bash
-python3 scripts/guide_check.py --affected        # 내 변경 때문에 다시 봐야 할 장
-python3 scripts/guide_check.py --write           # 머리말에서 index.json·차례 다시 만들기
-python3 scripts/guide_check.py --strict          # 형식·색인·신선도 검사
-python3 scripts/guide_build.py                   # 로컬에서 PDF 직접 만들기 (선택, CI가 자동 빌드)
+rust/target/release/klaw-tools guide-check --affected   # 내 변경 때문에 다시 봐야 할 장
+rust/target/release/klaw-tools guide-check --write      # 머리말에서 index.json·차례 다시 만들기
+rust/target/release/klaw-tools guide-check --strict     # 형식·색인·신선도 검사
+rust/target/release/klaw-tools guide-build              # 로컬에서 PDF 직접 만들기 (선택, CI가 자동 빌드)
 ```
 
 In short: when you change a source file listed in a chapter's front matter, update that chapter (both languages), bump `updated` and `basis_commit`, add a line to `CHANGELOG.md`, then regenerate the index and PDFs.
