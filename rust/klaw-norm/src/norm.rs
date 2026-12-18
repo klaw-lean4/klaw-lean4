@@ -882,25 +882,26 @@ fn exception_of(general: &Norm, spec: &Norm) -> bool {
     {
         return false;
     }
-    // 강한 표지는 그 자체로 예외 구조를 가리킨다. "예외 없이"는 반대 뜻이라 빼고 본다.
-    let text_no_neg = spec
-        .text
-        .replace("예외 없이", "")
+    // 부정 표현("예외 없이"·"예외가 없이" 등 공백 변형 포함)은 반대 뜻이다.
+    // 강한·약한 표지 판정 전에 지우고, 부정 표현이 있으면 약한 표지("경우에는"·"때에는")도
+    // 인정하지 않는다. 약한 표지만 원문을 보면 본칙이 무조건일 때
+    // "예외 없이 … 경우에는"이 예외 간선으로 되살아난다.
+    let text_ws = strip_all_ws(&spec.text);
+    let has_neg = text_ws.contains("예외없이")
+        || text_ws.contains("예외가없이")
+        || text_ws.contains("예외는없이");
+    let text_no_neg = text_ws
+        .replace("예외가없이", "")
+        .replace("예외는없이", "")
         .replace("예외없이", "");
-    let strong = [
-        "다음 각 호",
-        "다음 각호",
-        "다만",
-        "예외",
-        "제외하고",
-        "불구하고",
-    ]
-    .iter()
-    .any(|m| text_no_neg.contains(m));
+    // 강한 표지는 그 자체로 예외 구조를 가리킨다.
+    let strong = ["다음각호", "다만", "예외", "제외하고", "불구하고"]
+        .iter()
+        .any(|m| text_no_neg.contains(m));
     // 약한 표지("경우에는"·"때에는")는 조건부 규범 대부분에 있어, 본칙도 조건부이면
     // 독립 제한·실제 충돌과 구별되지 않는다. 본칙이 무조건이거나 예외 원자·단서 역할이
     // 따로 있을 때만 인정한다.
-    let weak = spec.text.contains("경우에는") || spec.text.contains("때에는");
+    let weak = !has_neg && (text_no_neg.contains("경우에는") || text_no_neg.contains("때에는"));
     let weak_ok = weak
         && ((general.conds.is_empty() && general.excs.is_empty())
             || !spec.excs.is_empty()
@@ -1901,6 +1902,26 @@ mod tests {
         // "예외 없이"는 예외 표지가 아니다.
         s.text = "예외 없이 B인 경우에는 할 수 없다".into();
         assert!(!exception_of(&g, &s));
+        // 본칙이 무조건이어도 부정 표현(공백 변형 포함)은 약한 표지와 함께 예외가 아니다.
+        let mut g0 = mk_norm("OBL", &[], &[]);
+        g0.law = "\"L1\"".into();
+        g0.art = 5000;
+        g0.para_num = 1;
+        let mut s0 = mk_norm("PROH", &[("B", false)], &[]);
+        s0.law = "\"L1\"".into();
+        s0.art = 5000;
+        s0.para_num = 2;
+        for neg in [
+            "예외 없이 B인 경우에는 할 수 없다",
+            "예외  없이 B인 경우에는 할 수 없다",
+            "예외가 없이 B인 경우에는 할 수 없다",
+        ] {
+            s0.text = neg.into();
+            assert!(!exception_of(&g0, &s0), "부정 표현을 표지로 읽음: {neg}");
+        }
+        // 부정 표현이 없으면 본칙 무조건 + 약한 표지로 간선이다.
+        s0.text = "B인 경우에는 할 수 없다".into();
+        assert!(exception_of(&g0, &s0));
         // 인접 조라도 뒤 조의 셋째 항은 본칙 바로 뒤가 아니다.
         s.art = 6000;
         s.para_num = 3;
