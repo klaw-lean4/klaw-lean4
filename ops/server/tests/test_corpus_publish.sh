@@ -57,5 +57,63 @@ check "새 스냅샷 게시" 0 grep -qx ddd "$DEST/corpus-2026-01-02/law/marker"
 # 6. 환경변수가 없으면 실패한다
 check "환경변수 필수" 1 env -u KLAW_CORPUS_SRC_ROOT -u KLAW_CORPUS_DEST_ROOT bash "$SCRIPT"
 
+# 7. 공백 있는 원본·목적지 경로에서도 게시된다
+SRC2="$TMP/src root"; DEST2="$TMP/dest root"
+mkdir -p "$SRC2/corpus-2026-02-01/law" "$DEST2"
+printf '{"result": "ok", "git_head": "eee"}\n' > "$SRC2/corpus-2026-02-01/build_status.json"
+echo eee > "$SRC2/corpus-2026-02-01/law/marker"
+KLAW_CORPUS_SRC_ROOT=$SRC2 KLAW_CORPUS_DEST_ROOT=$DEST2 bash "$SCRIPT" >/dev/null
+check "공백 경로 게시" 0 grep -qx eee "$DEST2/corpus-2026-02-01/law/marker"
+
+# 8. result 가 ok 가 아닌 최신 빌드는 게시하지 않는다
+mkbuild 2026-03-01 failed fff
+publish >/dev/null
+check "failed 빌드 미게시" 1 test -e "$DEST/corpus-2026-03-01"
+
+# 9. 목적지 산출물이 누락되면 상태 해시가 같아도 다시 게시한다
+rm "$DEST/corpus-2026-01-02/law/marker"
+publish >/dev/null
+check "누락 산출물 재게시" 0 grep -qx ddd "$DEST/corpus-2026-01-02/law/marker"
+
+# 10. 원본 산출물만 바뀌면(상태 파일 그대로) 다시 게시한다
+echo ddd-longer > "$SRC/corpus-2026-01-02/law/marker"
+publish >/dev/null
+check "산출물 변경 재게시" 0 grep -qx ddd-longer "$DEST/corpus-2026-01-02/law/marker"
+
+# 11. 복사 도중 원본이 바뀌면 게시를 포기하고 기존 게시본을 유지한다
+mkdir -p "$TMP/shim"
+cat > "$TMP/shim/cp" <<'SHIM'
+#!/bin/bash
+/bin/cp "$@" || exit $?
+printf '{"result": "ok", "git_head": "changed"}\n' \
+  > "$KLAW_CORPUS_SRC_ROOT/corpus-2026-01-02/build_status.json"
+SHIM
+chmod +x "$TMP/shim/cp"
+mkbuild 2026-01-02 ok ggg
+check "복사 중 변경 시 실패" 1 env PATH="$TMP/shim:$PATH" \
+  KLAW_CORPUS_SRC_ROOT=$SRC KLAW_CORPUS_DEST_ROOT=$DEST bash "$SCRIPT"
+check "복사 중 변경 시 기존 게시 유지" 0 grep -qx ddd-longer "$DEST/corpus-2026-01-02/law/marker"
+
+# 12. 동기화 잠금을 못 잡으면 교체하지 않고 다음 실행으로 미룬다
+mkbuild 2026-01-02 ok ggg
+publish >/dev/null
+mkbuild 2026-01-02 ok hhh
+LOCK=$TMP/sync.lock
+flock "$LOCK" sleep 3 & lockpid=$!
+sleep 1
+KLAW_CORPUS_SRC_ROOT=$SRC KLAW_CORPUS_DEST_ROOT=$DEST \
+  KLAW_SYNC_LOCK=$LOCK KLAW_SYNC_LOCK_WAIT=1 bash "$SCRIPT" >/dev/null
+check "잠금 경합 시 기존 게시 유지" 0 grep -qx ggg "$DEST/corpus-2026-01-02/law/marker"
+wait $lockpid
+KLAW_CORPUS_SRC_ROOT=$SRC KLAW_CORPUS_DEST_ROOT=$DEST \
+  KLAW_SYNC_LOCK=$LOCK KLAW_SYNC_LOCK_WAIT=1 bash "$SCRIPT" >/dev/null
+check "잠금 해제 뒤 게시" 0 grep -qx hhh "$DEST/corpus-2026-01-02/law/marker"
+
+# 13. 중단된 교체의 .old 잔재는 지워지지 않고 복원된다
+mv "$DEST/corpus-2026-01-02" "$DEST/.corpus-2026-01-02.old.999"
+publish >/dev/null
+check "중단된 교체 잔재 복원" 0 grep -qx hhh "$DEST/corpus-2026-01-02/law/marker"
+check "복원 뒤 잔재 없음" 1 ls -d "$DEST"/.corpus-*.old.*
+
 [ $fail -eq 0 ] && echo "ALL OK" || echo "SOME FAILED"
 exit $fail
