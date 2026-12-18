@@ -816,3 +816,70 @@ fn output_permissions_drop_special_bits_and_non_regular_outputs_are_rejected() {
         .output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 }
+
+#[test]
+fn string_deleg_requires_positive_cond_and_mutations_reject_lean_root() {
+    // 단일 문자열 deleg 도 conds 에 양의 조건([atom, false])으로 들어 있어야
+    // Fit.fit_resolves 전제가 성립한다(#875).
+    let fit_str = |conds: &str| {
+        format!(
+            r#"{{"why":"적합 해소","act":"행위A","a_full":{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":{conds},"excs":[],"deleg":"대통령령으로 정한다"}},"b_full":{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}}}"#
+        )
+    };
+    let tmp_bad = TmpDir::new("str-deleg-missing-cond");
+    let out_bad = run_checks_files(&tmp_bad, &[("res_pairs", &format!("{}\n", fit_str("[]")))], None);
+    assert_eq!(out_bad.status.code(), Some(1), "{}", stderr(&out_bad));
+    assert!(stderr(&out_bad).contains("conds"), "{}", stderr(&out_bad));
+
+    let tmp_neg = TmpDir::new("str-deleg-neg-cond");
+    let out_neg = run_checks_files(
+        &tmp_neg,
+        &[("res_pairs", &format!("{}\n", fit_str(r#"[["대통령령으로 정한다",true]]"#)))],
+        None,
+    );
+    assert_eq!(out_neg.status.code(), Some(1), "{}", stderr(&out_neg));
+
+    let tmp_ok = TmpDir::new("str-deleg-with-cond");
+    let out_ok = run_checks_files(
+        &tmp_ok,
+        &[("res_pairs", &format!("{}\n", fit_str(r#"[["대통령령으로 정한다",false]]"#)))],
+        None,
+    );
+    assert_eq!(out_ok.status.code(), Some(0), "{}", stderr(&out_ok));
+
+    // --mutations 가 Checks 밖의 출력 lean 트리(KLawC.lean 등)를 덮어쓰는 것도 거부한다.
+    let row = format!(
+        r#"{{"why":"{WIN_WHY}","win":{{"kind":"기간","pos":"a","neg":"b","wa":[0,10],"wb":[20,30],"t":5}},"a":{{"law":"갑법","art":"제1조","text":"A"}},"b":{{"law":"을법","art":"제2조","text":"B"}}}}"#
+    );
+    let tmp_mut = TmpDir::new("mut-lean-root");
+    let out_mut = run_checks_files(
+        &tmp_mut,
+        &[("res_pairs", &format!("{row}\n"))],
+        Some(&tmp_mut.path().join("out/lean/KLawC.lean")),
+    );
+    assert_eq!(out_mut.status.code(), Some(1), "{}", stderr(&out_mut));
+}
+
+#[test]
+fn emit_rejects_whitespace_only_meta_and_unreferenced_context_dup_mismatch() {
+    for (tag, bad_law) in [
+        ("ws-name", good_law().replace("\"name\":\"시험법\"", "\"name\":\"   \"")),
+        ("ws-kind", good_law().replace("\"kind\":\"법률\"", "\"kind\":\" \\t \"")),
+        ("ws-eff", good_law().replace("\"effective\":\"20260101\"", "\"effective\":\"  \"")),
+    ] {
+        let t = TmpDir::new(tag);
+        let o = run_emit(t.path(), &format!("{bad_law}\n"), "", "");
+        assert_eq!(o.status.code(), Some(1), "{tag}: {}", stderr(&o));
+    }
+
+    // 참조되지 않은 문맥 법령(context: true)도 check_law 에서 중복 항·호 구조 불일치를 거부한다.
+    let dup_ctx_art = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]},{"no":1,"deleted":false,"items":[{"no":2}]}]}"#;
+    let t_ctx = TmpDir::new("ctx-dup-para");
+    let o_ctx = run_emit(
+        t_ctx.path(),
+        &format!("{}\n{}\n", good_law(), law_with("000099", "문맥법", "법률", "true", dup_ctx_art)),
+        "",
+        "",
+    );
+    assert_eq!(o_ctx.status.code(), Some(1), "{}", stderr(&o_ctx));
+}

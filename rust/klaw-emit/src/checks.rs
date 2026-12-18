@@ -1061,7 +1061,19 @@ fn deleg_atom(n: &V) -> R<V> {
         }
         // 문자열이면 첫 글자가 아니라 문구 전체가 원자다. 빈 문자열은 위임 없음이
         // 아니라 계약 밖이다(생산자는 빈 목록이나 키 없음으로 적는다).
-        Some(V::Str(t)) if !t.is_empty() => Ok(V::Str(t.clone())),
+        // 목록 갈래와 마찬가지로 규범 조건(conds)에 [t, false] 로 실제로 들어 있어야
+        // fit_resolves 의 (fit, false) ∈ a.conds 전제가 성립한다(#875).
+        Some(V::Str(t)) if !t.is_empty() => {
+            if let Some(V::List(conds)) = n.get("conds") {
+                for c in conds.iter().rev() {
+                    let (atom, neg) = pair(c)?;
+                    if !cond_neg(neg)? && atom.as_str() == Some(t.as_str()) {
+                        return Ok(V::Str(t.clone()));
+                    }
+                }
+            }
+            Err(format!("ValueError: deleg 원자 {} 가 규범 조건(conds)에 없다", t))
+        }
         Some(V::Str(_)) => Err("ValueError: deleg 이 빈 문자열이다 (위임 없음은 빈 목록이나 키 없음으로 적어야 한다)".into()),
         Some(v) => Err(format!("TypeError: deleg 은 문자열 목록이 아니다 ({})", v.type_name())),
     }
@@ -1435,8 +1447,8 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
         if crate::abs_path(m) == crate::abs_path(&out.join("check_symbols.json")) {
             return Err(format!("{}: --mutations 경로가 심볼 파일과 같다", m.display()));
         }
-        if path_within(m, &checks_dir) {
-            return Err(format!("{}: --mutations 경로가 Checks 디렉터리 안에 있다", m.display()));
+        if path_within(m, &lean_root) {
+            return Err(format!("{}: --mutations 경로가 출력 lean 디렉터리 안에 있다", m.display()));
         }
     }
     // 변이는 임시 파일에 쌓고 전체 성공 후에만 제자리로 옮긴다.
@@ -1943,8 +1955,14 @@ mod tests {
         // ksem_label: 음수 조 거부, 호 가지번호 보존.
         assert!(ksem_label(&pj(r#"{"art":-1000}"#)).is_err());
         assert_eq!(ksem_label(&pj(r#"{"art":1000,"item":1500}"#)).unwrap(), "제1조 제1호의500");
-        // deleg 문자열은 전체가 원자다.
-        assert_eq!(deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다"}"#)).unwrap().as_str(), Some("대통령령으로 정한다"));
+        // deleg 문자열은 전체가 원자이며, 규범 조건(conds)에 양의 조건으로 있어야 한다.
+        assert_eq!(
+            deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다","conds":[["대통령령으로 정한다",false]]}"#))
+                .unwrap()
+                .as_str(),
+            Some("대통령령으로 정한다")
+        );
+        assert!(deleg_atom(&pj(r#"{"deleg":"대통령령으로 정한다","conds":[]}"#)).is_err());
         assert!(deleg_atom(&pj(r#"{"deleg":123}"#)).is_err());
         // 과태료: cap != max(auths), 빈 auths, 문자열 근거, 출처 값 부재는 오류다.
         assert!(fine_auths(&pj(r#"{"cap":10,"auths":[5]}"#)).is_err());

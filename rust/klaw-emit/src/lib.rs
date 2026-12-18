@@ -695,7 +695,12 @@ pub fn kernel_tree(src: &Path) -> R<Vec<(String, String)>> {
             Ok(s) => s,
             Err(n) => return Err(format!("{}: 파일 이름이 UTF-8 이 아니다: {:?}", src.display(), n)),
         };
-        let is_dir = e.file_type().map_err(|e| format!("{}: {}", src.display(), e))?.is_dir();
+        let ft = e.file_type().map_err(|e| format!("{}: {}", src.display(), e))?;
+        let is_dir = if ft.is_symlink() {
+            fs::metadata(e.path()).map_err(|er| format!("{}: {}", src.display(), er))?.is_dir()
+        } else {
+            ft.is_dir()
+        };
         if !is_dir {
             if name.ends_with(".lean") {
                 if !ROOT_LEANS.contains(&name.as_str()) {
@@ -801,10 +806,10 @@ pub fn lean_doc(v: Option<&V>) -> R<String> {
     }
 }
 
-/// 법령 이름·법종처럼 비어 있으면 정의가 뜻을 잃는 문자열 칸.
+/// 법령 이름·법종처럼 비어 있으면 정의가 뜻을 잃는 문자열 칸(공백만 있는 문자열도 비어 있는 것으로 본다).
 fn lean_doc_nonempty(v: Option<&V>, what: &str) -> R<String> {
     match v {
-        Some(V::Str(s)) if !s.is_empty() => Ok(lean_doc_text(s)),
+        Some(V::Str(s)) if !klaw_xml::py::strip(s).is_empty() => Ok(lean_doc_text(s)),
         Some(V::Str(_)) => Err(format!("ValueError: {} 가 비어 있다", what)),
         None => Err(format!("KeyError: '{}' 칸이 없다", what)),
         Some(o) => Err(format!("TypeError: {} 는 문자열이어야 한다 ({})", what, o.type_name())),
@@ -824,7 +829,7 @@ fn lean_doc_strict(v: Option<&V>, what: &str) -> R<String> {
 /// 법령 메타(시행일·원문 해시) 검증: 시행일은 문자열, 해시는 문서에 쓰는 앞 16자리 이상 16진수(#769).
 fn check_law_meta(l: &V) -> R<(String, String)> {
     let effective = match l.at("effective")? {
-        V::Str(s) if !s.is_empty() => lean_doc_text(s),
+        V::Str(s) if !klaw_xml::py::strip(s).is_empty() => lean_doc_text(s),
         V::Str(_) => return Err("ValueError: effective 가 비어 있다".into()),
         o => return Err(format!("TypeError: effective 는 문자열이어야 한다 ({})", o.type_name())),
     };
@@ -1290,21 +1295,21 @@ fn check_law(l: &V) -> R<()> {
     for a in arts {
         art_code_canon(a.at("code")?, "article.code")?;
         flag_req(a.get("deleted"), "deleted")?;
+        let mut para_sig: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
         for p in a.at("paras")?.as_list()? {
-            nat_canon(p.at("no")?, "para.no")?;
+            let pk = nat_canon(p.at("no")?, "para.no")?;
             let p_del = flag_req(p.get("deleted"), "deleted")?;
             let items = match (p_del, p.get("items")) {
                 (true, None) => &[][..],
                 _ => p.at("items")?.as_list()?,
             };
+            let mut item_sig: HashMap<String, Vec<String>> = HashMap::new();
             for i in items {
                 let i_del = flag(i.get("deleted"), "deleted")?;
-                match (i_del, i.get("no")) {
-                    (true, None) => {}
-                    _ => {
-                        nat_canon(i.at("no")?, "item.no")?;
-                    }
-                }
+                let ik_opt = match (i_del, i.get("no")) {
+                    (true, None) => None,
+                    _ => Some(nat_canon(i.at("no")?, "item.no")?),
+                };
                 if let Some(subs) = i.get("subs") {
                     for sb in subs.as_list()? {
                         let s_del = flag(sb.get("deleted"), "deleted")?;
@@ -1315,6 +1320,31 @@ fn check_law(l: &V) -> R<()> {
                             }
                         }
                     }
+                }
+                if !p_del && !i_del {
+                    if let Some(ik) = ik_opt {
+                        let s = live_subs_sig(i)?;
+                        if let Some(prev) = item_sig.get(&ik) {
+                            if prev != &s {
+                                return Err(format!(
+                                    "ValueError: 제{}항의 같은 호 번호 {} 가 서로 다른 목 구조로 중복됐다",
+                                    pk, ik
+                                ));
+                            }
+                        } else {
+                            item_sig.insert(ik, s);
+                        }
+                    }
+                }
+            }
+            if !p_del {
+                let sig = live_items_sig(p)?;
+                if let Some(prev) = para_sig.get(&pk) {
+                    if prev != &sig {
+                        return Err(format!("ValueError: 같은 조에 같은 번호의 항 {} 이 서로 다른 호 구조로 중복됐다", pk));
+                    }
+                } else {
+                    para_sig.insert(pk, sig);
                 }
             }
         }
@@ -1502,7 +1532,7 @@ fn ref_chunk(
                     Some(V::Str(s)) => {
                         // 생산자는 인용문 표기를 그대로 싣기에 공백·가운뎃점 표기가 법령 이름과
                         // 다를 수 있다. 해소기가 쓰는 이름 키로 대조하고, 정말 다른 이름은 거부한다.
-                        if law_name_key(s) != actual_key {
+                        if actual_key.is_empty() || law_name_key(s) != actual_key {
                             return Err(format!(
                                 "{}:{}: ValueError: 인용 대상 이름이 실제 법령 이름과 다르다: dst_name={:?}, 실제={:?}",
                                 refs_path.display(),
@@ -2734,7 +2764,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 at(format!("ValueError: 기간 결함의 law {} 가 법령 표에 없다", law_v.to_py_str()))
             })?;
             if let Some(V::Str(raw)) = f.get("law_name") {
-                if law_name_key(raw) != law_name_key(actual_name) {
+                let actual_key = law_name_key(actual_name);
+                if actual_key.is_empty() || law_name_key(raw) != actual_key {
                     return Err(at(format!(
                         "ValueError: 기간 결함의 law_name {:?} 이 실제 법령 이름 {:?} 과 다르다",
                         raw, actual_name
