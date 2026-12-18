@@ -401,8 +401,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8",
-        "ko": "6169bc8"
+        "en": "7c234c01bcf1",
+        "ko": "7c234c01bcf1"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",
