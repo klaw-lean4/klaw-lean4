@@ -6,8 +6,53 @@
 
 use klaw_ops::{home_dir, notify_discord, one_line, parse_json, read_env_file, JVal, GREEN, RED, YELLOW};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process;
+
+const USAGE: &str = "쓰기: klaw-psi-notify [--help]  (표준 입력으로 수준 전이 JSON을 받는다)";
+
+#[derive(Debug, PartialEq, Eq)]
+enum ArgError {
+    Help,
+    Invalid(String),
+}
+
+/// 인자를 엄격하게 읽는다(#904). 예전에는 인자를 아예 보지 않아 `--help`·오타 플래그도
+/// 표준 입력을 읽어 Discord 로 실제 발송하고 종료 코드 0 이었다.
+fn parse_args(args: &[String]) -> Result<(), ArgError> {
+    let mut want_help = false;
+    for a in args {
+        match a.as_str() {
+            "--help" | "-h" => want_help = true,
+            other => return Err(ArgError::Invalid(format!("알 수 없는 인자: {other}"))),
+        }
+    }
+    if want_help {
+        return Err(ArgError::Help);
+    }
+    Ok(())
+}
+
+/// argv 를 UTF-8 로 읽는다. 비UTF-8 인자는 패닉(101)이 아니라 사용법 오류(2)다.
+fn args_utf8() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => out.push(s),
+            Err(os) => return Err(format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+        }
+    }
+    Ok(out)
+}
+
+/// 표준 출력에 쓴다. 닫힌 파이프(EPIPE)로 패닉해 알림 전송을 망치지 않는다.
+fn print_safe(title: &str, lines: &[String]) {
+    let stdout = io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(w, "{title}");
+    let _ = writeln!(w, "{}", lines.join("\n"));
+    let _ = w.flush();
+}
 
 /// 한 번에 보이는 조치 수와 한 조치의 길이 상한 (embed 설명 상한을 넘기지 않게).
 const MAX_ACTIONS: usize = 5;
@@ -58,9 +103,11 @@ fn load_config() -> BTreeMap<String, String> {
     cfg
 }
 
-fn emit(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[String]) {
-    println!("{title}\n{}", lines.join("\n"));
-    let _ = notify_discord(cfg, title, color, lines);
+/// 알림을 먼저 보내고 그 뒤에 표준 출력에 적는다(#904). 보내지 못하면 `false` 를 돌려준다.
+fn emit(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[String]) -> bool {
+    let sent = notify_discord(cfg, title, color, lines);
+    print_safe(title, lines);
+    sent
 }
 
 /// 값이 문자열이면 그대로, 아니면 JSON 표기로 보여 준다.
@@ -155,6 +202,26 @@ fn payload_failure(cfg: &BTreeMap<String, String>, title: &str, line: String) ->
 }
 
 fn main() {
+    let args = match args_utf8() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("klaw-psi-notify: {msg}");
+            eprintln!("{USAGE}");
+            process::exit(2);
+        }
+    };
+    match parse_args(&args) {
+        Ok(()) => {}
+        Err(ArgError::Help) => {
+            eprintln!("{USAGE}");
+            return;
+        }
+        Err(ArgError::Invalid(msg)) => {
+            eprintln!("klaw-psi-notify: {msg}");
+            eprintln!("{USAGE}");
+            process::exit(2);
+        }
+    }
     let cfg = load_config();
     let mut input = String::new();
     let read = io::stdin().read_to_string(&mut input);
@@ -244,7 +311,12 @@ fn main() {
     lines.extend(action_lines(&v));
     lines.extend(errs);
     lines.extend(state_lines(&v));
-    emit(&cfg, &title, color, &lines);
+    if !emit(&cfg, &title, color, &lines) {
+        // psi-guard 는 자식 종료 코드로 알림 성공을 판정한다. 전송 실패를 0 으로 숨기면
+        // 전이 알림이 사라져도 성공으로 기록되고 다시 보내지 않는다(#904).
+        eprintln!("klaw-psi-notify: Discord 알림을 보내지 못했습니다");
+        process::exit(1);
+    }
 }
 
 #[cfg(test)]
