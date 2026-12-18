@@ -291,6 +291,7 @@ fn visible_lines(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut fence: Option<(char, usize, bool)> = None;
     let mut in_comment = false;
+    let mut inline_tick: Option<usize> = None;
     for (i, line) in text.lines().enumerate() {
         let (bq, quoted) = strip_blockquote_prefix_info(line);
         if let Some((fch, fcnt, fquoted)) = fence {
@@ -304,6 +305,12 @@ fn visible_lines(text: &str) -> Vec<(usize, String)> {
                 continue;
             }
         }
+        if line.trim().is_empty() && !in_comment {
+            // CommonMark 인라인 코드 쌍은 빈 줄(문단 경계)을 건너지 않는다.
+            inline_tick = None;
+            out.push((i, String::new()));
+            continue;
+        }
         let mut j = 0usize;
         if in_comment {
             match line.find("-->") {
@@ -316,10 +323,12 @@ fn visible_lines(text: &str) -> Vec<(usize, String)> {
                     continue;
                 }
             }
-        } else if let Some((ch, cnt)) = fence_open_delim(bq) {
-            fence = Some((ch, cnt, quoted));
-            out.push((i, String::new()));
-            continue;
+        } else if inline_tick.is_none() {
+            if let Some((ch, cnt)) = fence_open_delim(bq) {
+                fence = Some((ch, cnt, quoted));
+                out.push((i, String::new()));
+                continue;
+            }
         }
         let bytes = line.as_bytes();
         let mut cleaned = String::with_capacity(line.len());
@@ -331,6 +340,23 @@ fn visible_lines(text: &str) -> Vec<(usize, String)> {
                         j += p + 3;
                     }
                     None => break,
+                }
+                continue;
+            }
+            if let Some(ticks) = inline_tick {
+                if bytes[j] == b'`' {
+                    let start = j;
+                    while j < bytes.len() && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    cleaned.push_str(&line[start..j]);
+                    if j - start == ticks {
+                        inline_tick = None;
+                    }
+                } else {
+                    let ch = line[j..].chars().next().unwrap();
+                    cleaned.push(ch);
+                    j += ch.len_utf8();
                 }
                 continue;
             }
@@ -360,7 +386,9 @@ fn visible_lines(text: &str) -> Vec<(usize, String)> {
                     cleaned.push_str(&line[start..end]);
                     j = end;
                 } else {
-                    cleaned.push_str(&line[start..j]);
+                    inline_tick = Some(ticks);
+                    cleaned.push_str(&line[start..]);
+                    break;
                 }
                 continue;
             }
@@ -506,8 +534,13 @@ fn section_has_content(body: &str) -> bool {
     let visible = visible_text(body);
     let lines: Vec<&str> = visible.lines().map(str::trim).collect();
     let is_separator = |t: &str| {
-        t.starts_with('|')
+        t.contains('|')
             && t.contains('-')
+            && t.split('|')
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .count()
+                >= 1
             && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
     };
     let mut i = 0usize;
@@ -525,8 +558,8 @@ fn section_has_content(body: &str) -> bool {
             i += 1;
             continue;
         }
-        if t.starts_with('|') {
-            // 표 머리글 바로 다음에 구분선이 오면 머리글이다. 본문 행이 뒤따를 때만 내용이다.
+        if t.contains('|') {
+            // 표 머리글 바로 다음에 구분선이 오면 머리글이다(바깥 파이프가 없어도 같음). 본문 행이 뒤따를 때만 내용이다.
             let mut j = i + 1;
             while j < lines.len() && lines[j].is_empty() {
                 j += 1;
@@ -536,7 +569,7 @@ fn section_has_content(body: &str) -> bool {
                 while k < lines.len() && lines[k].is_empty() {
                     k += 1;
                 }
-                if k < lines.len() && lines[k].starts_with('|') && !is_separator(lines[k]) {
+                if k < lines.len() && lines[k].contains('|') && !is_separator(lines[k]) {
                     return true;
                 }
                 i = k;
@@ -549,23 +582,80 @@ fn section_has_content(body: &str) -> bool {
 }
 
 fn readme_snapshot(text: &str) -> Result<String, String> {
-    let block_rx =
-        Regex::new(r"(?s)<!-- AUTO_CORPUS_REPORT_START -->(.*?)<!-- AUTO_CORPUS_REPORT_END -->")
-            .unwrap();
-    // 보고 블록 밖의 같은 문구로 대조가 통과하지 않게 블록 안만 본다.
-    let blocks: Vec<&str> = block_rx
-        .captures_iter(text)
-        .filter_map(|c| c.get(1).map(|m| m.as_str()))
-        .collect();
-    if blocks.is_empty() {
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    let mut fence: Option<(char, usize, bool)> = None;
+    let mut in_indented = false;
+    let mut prev_blank = true;
+    let mut offset = 0usize;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let (bq, quoted) = strip_blockquote_prefix_info(line);
+        if let Some((fch, fcnt, fquoted)) = fence {
+            if fquoted && !quoted {
+                fence = None;
+            } else {
+                if is_fence_close(bq, fch, fcnt) {
+                    fence = None;
+                }
+                offset += raw.len();
+                prev_blank = false;
+                continue;
+            }
+        }
+        if in_indented {
+            if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
+                offset += raw.len();
+                prev_blank = line.trim().is_empty();
+                continue;
+            }
+            in_indented = false;
+        }
+        if let Some((ch, cnt)) = fence_open_delim(bq) {
+            fence = Some((ch, cnt, quoted));
+            offset += raw.len();
+            prev_blank = false;
+            continue;
+        }
+        if prev_blank
+            && !line.trim().is_empty()
+            && (line.starts_with("    ") || line.starts_with('\t'))
+        {
+            in_indented = true;
+            offset += raw.len();
+            prev_blank = false;
+            continue;
+        }
+        prev_blank = line.trim().is_empty();
+        let masked = mask_inline_code_same_len(line);
+        let mut s = 0usize;
+        while let Some(p) = masked[s..].find("<!-- AUTO_CORPUS_REPORT_START -->") {
+            starts.push(offset + s + p + "<!-- AUTO_CORPUS_REPORT_START -->".len());
+            s += p + "<!-- AUTO_CORPUS_REPORT_START -->".len();
+        }
+        let mut e = 0usize;
+        while let Some(p) = masked[e..].find("<!-- AUTO_CORPUS_REPORT_END -->") {
+            ends.push(offset + e + p);
+            e += p + "<!-- AUTO_CORPUS_REPORT_END -->".len();
+        }
+        offset += raw.len();
+    }
+    if starts.is_empty() || ends.is_empty() {
         return Err("보고 블록이 없음".into());
     }
-    if blocks.len() > 1 {
-        return Err(format!("보고 블록이 {}개 (하나여야 함)", blocks.len()));
+    if starts.len() > 1 || ends.len() > 1 {
+        return Err(format!(
+            "보고 블록이 {}개 (하나여야 함)",
+            starts.len().max(ends.len())
+        ));
     }
-    let block = blocks[0];
+    if starts[0] > ends[0] {
+        return Err("보고 블록 종료 표지가 시작 표지보다 앞에 있음".into());
+    }
+    let block = visible_text(&text[starts[0]..ends[0]]);
     let re = Regex::new(r"입력 스냅샷:\s*\*\*(\d{4}-\d{2}-\d{2})\*\*").unwrap();
-    let snaps: Vec<String> = re.captures_iter(block).map(|c| c[1].to_string()).collect();
+    let snaps: Vec<String> = re.captures_iter(&block).map(|c| c[1].to_string()).collect();
     if snaps.is_empty() {
         return Err("입력 스냅샷 줄이 보고 블록 안에 없음".into());
     }
@@ -576,6 +666,46 @@ fn readme_snapshot(text: &str) -> Result<String, String> {
         return Err(format!("입력 스냅샷 날짜가 올바르지 않음: {}", snaps[0]));
     }
     Ok(snaps[0].clone())
+}
+
+fn mask_inline_code_same_len(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            let mut k = i;
+            let mut close = None;
+            while k < bytes.len() {
+                if bytes[k] == b'`' {
+                    let cs = k;
+                    while k < bytes.len() && bytes[k] == b'`' {
+                        k += 1;
+                    }
+                    if k - cs == ticks {
+                        close = Some(k);
+                        break;
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+            if let Some(end) = close {
+                for b in &mut out[start..end] {
+                    *b = b' ';
+                }
+                i = end;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| line.to_string())
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1114,8 +1244,13 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
             snap_errs.join("; ")
         ));
     }
-    // 빌드 커밋 뒤 결과 경로가 바뀌었으면 release-check 가 거부한다.
-    let build_changed = result_paths_changed(root, &full, "HEAD")?;
+    // 빌드 커밋 뒤 결과 경로가 바뀌었으면(커밋된 변경 및 작업 트리 변경 포함) release-check 가 거부한다.
+    let mut build_changed_set: std::collections::BTreeSet<String> =
+        result_paths_changed(root, &full, "HEAD")?
+            .into_iter()
+            .collect();
+    build_changed_set.extend(result_paths_changed_worktree(root, &full)?);
+    let build_changed: Vec<String> = build_changed_set.into_iter().collect();
     if !build_changed.is_empty() {
         return Err(format!(
             "빌드 커밋 {} 뒤에 결과 경로가 {}개 바뀌어 릴리스 절을 만들지 않음: {}",
@@ -2276,11 +2411,20 @@ mod tests_878 {
             vec!["0.1.1"]
         );
 
-        // 표 머리글·구분선만 있는 절은 내용이 아니다.
+        // 다줄 인라인 코드 안의 `<!--` 도 뒤의 중복 절을 가리면 안 된다.
+        let multiline_inline = "## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n`첫줄\n<!-- 둘째줄`\n\n## [0.1.1] - 2026-12-14 · 데이터 2026-12-13\n";
+        assert_eq!(
+            duplicate_versions(&changelog_sections(multiline_inline)),
+            vec!["0.1.1"]
+        );
+
+        // 표 머리글·구분선만 있는 절(바깥 파이프 없는 표 포함)은 내용이 아니다.
         assert!(!section_has_content("| 항목 | 내용 |\n|---|---|\n"));
+        assert!(!section_has_content("항목 | 내용\n--- | ---\n"));
         assert!(section_has_content(
             "| 항목 | 내용 |\n|---|---|\n| a | b |\n"
         ));
+        assert!(section_has_content("항목 | 내용\n--- | ---\na | b\n"));
         assert!(section_has_content("- 실제 변경\n"));
     }
 
@@ -2367,6 +2511,10 @@ mod tests_878 {
         assert!(readme_snapshot(&two_blocks).is_err());
         let two_lines = "<!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-12-14**\n입력 스냅샷: **2026-12-13**\n<!-- AUTO_CORPUS_REPORT_END -->\n";
         assert!(readme_snapshot(two_lines).is_err());
+        let in_fence = format!("```md\n{ok}```\n{ok}");
+        assert_eq!(readme_snapshot(&in_fence).unwrap(), "2026-12-14");
+        let only_fence = format!("```md\n{ok}```\n");
+        assert!(readme_snapshot(&only_fence).is_err());
         let _ = ok;
         let today = today_iso();
         assert_eq!(today, chrono::Utc::now().format("%Y-%m-%d").to_string());

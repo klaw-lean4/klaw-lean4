@@ -7,7 +7,7 @@
 
 use crate::guide_check::{git, load_chapters, source_hash, Chapter, LANGS};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -632,15 +632,16 @@ fn rewrite_target(
     cur_chapter: Option<&str>,
 ) -> Result<Option<String>, String> {
     let t = target.trim();
-    if t.is_empty() || t.starts_with("//") {
+    if t.is_empty() {
         return Ok(None);
     }
-    if let Some(frag) = t.strip_prefix('#') {
-        // 같은 문서의 절 조각도 장별로 고유한 앵커로 맞춘다 (#878).
-        if let Some(cid) = cur_chapter {
-            if !frag.is_empty() {
-                return Ok(Some(encode_spaces(&format!("#chap-{cid}-{frag}"))));
-            }
+    let split_pos = t.find(['?', '#']).unwrap_or(t.len());
+    let (path_part, suffix) = t.split_at(split_pos);
+    if t.starts_with("//") {
+        if is_image {
+            return Err(format!(
+                "프로토콜 상대 이미지 경로는 허용되지 않습니다: {target}"
+            ));
         }
         return Ok(None);
     }
@@ -659,8 +660,21 @@ fn rewrite_target(
         }
         return Ok(None);
     }
-    let split_pos = t.find(['?', '#']).unwrap_or(t.len());
-    let (path_part, suffix) = t.split_at(split_pos);
+    if let Some(frag) = t.strip_prefix('#') {
+        // 같은 문서의 절 조각도 장별로 고유한 앵커로 맞춘다 (#878).
+        // 이미 장 접두(`chap-{cid}-` 또는 `chap-{cid}`)가 붙은 조각은 다시 붙이지 않는다.
+        if let Some(cid) = cur_chapter {
+            if !frag.is_empty() {
+                let chap_self = format!("chap-{cid}");
+                let chap_prefix = format!("{chap_self}-");
+                if frag == chap_self || frag.starts_with(&chap_prefix) {
+                    return Ok(Some(encode_spaces(&format!("#{frag}"))));
+                }
+                return Ok(Some(encode_spaces(&format!("#chap-{cid}-{frag}"))));
+            }
+        }
+        return Ok(None);
+    }
     if path_part.is_empty() {
         // 쿼리 전용 링크(`?page=2`)는 현재 문서 기준 그대로 둔다.
         return Ok(None);
@@ -687,8 +701,12 @@ fn rewrite_target(
         }
         // 장 조각 링크는 장 id 를 붙여 다른 장의 같은 제목 앵커와 섞이지 않게 한다 (#878).
         if let Some(frag) = suffix.strip_prefix('#') {
-            return Ok(Some(if frag.is_empty() {
-                format!("#chap-{id}")
+            let chap_self = format!("chap-{id}");
+            let chap_prefix = format!("{chap_self}-");
+            return Ok(Some(if frag.is_empty() || frag == chap_self {
+                format!("#{chap_self}")
+            } else if frag.starts_with(&chap_prefix) {
+                encode_spaces(&format!("#{frag}"))
             } else {
                 encode_spaces(&format!("#chap-{id}-{frag}"))
             }));
@@ -760,6 +778,10 @@ fn parse_ref_def(s: &str, line_start: usize) -> Option<RefDef> {
         return None;
     }
     i += 1;
+    // 각주 정의(`[^1]: 본문`)는 링크 참조 정의가 아니므로 건드리지 않는다.
+    if bytes.get(i) == Some(&b'^') {
+        return None;
+    }
     let label_start = i;
     let mut closed = false;
     while i < bytes.len() {
@@ -1306,8 +1328,9 @@ fn rewrite_links_block(
     Ok(out)
 }
 
-/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용.
-fn strip_blockquote_prefix(mut line: &str) -> &str {
+/// 인용 접두(`>`, 중첩 포함)를 뗀 줄 내용과 인용 여부.
+fn strip_blockquote_prefix_info(mut line: &str) -> (&str, bool) {
+    let mut quoted = false;
     loop {
         let lead = line.bytes().take_while(|&b| b == b' ').count();
         if lead > 3 {
@@ -1315,12 +1338,13 @@ fn strip_blockquote_prefix(mut line: &str) -> &str {
         }
         let rest = &line[lead..];
         if let Some(after) = rest.strip_prefix('>') {
+            quoted = true;
             line = after.strip_prefix(' ').unwrap_or(after);
         } else {
             break;
         }
     }
-    line
+    (line, quoted)
 }
 
 /// 한 줄을 읽고 HTML 주석 상태를 이어간다. 인라인 코드 안의 `<!--`/`-->` 는 세지 않는다.
@@ -1383,7 +1407,7 @@ fn rewrite_links_scoped(
 
     let mut segs: Vec<Seg> = Vec::new();
     let mut chunk: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize, bool)> = None;
     let mut in_comment = false;
     let mut in_indented = false;
     let mut prev_blank = true;
@@ -1397,15 +1421,19 @@ fn rewrite_links_scoped(
 
     for line in text.split('\n') {
         let starts_in_comment = in_comment;
-        let bq = strip_blockquote_prefix(line);
-        if let Some((ch, cnt)) = fence {
-            if is_fence_close(bq, ch, cnt) {
+        let (bq, quoted) = strip_blockquote_prefix_info(line);
+        if let Some((ch, cnt, fquoted)) = fence {
+            if fquoted && !quoted {
                 fence = None;
+            } else {
+                if is_fence_close(bq, ch, cnt) {
+                    fence = None;
+                }
+                flush_chunk(&mut chunk, &mut segs);
+                segs.push(Seg::Verbatim(line.to_string()));
+                prev_blank = false;
+                continue;
             }
-            flush_chunk(&mut chunk, &mut segs);
-            segs.push(Seg::Verbatim(line.to_string()));
-            prev_blank = false;
-            continue;
         }
         if in_indented {
             if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
@@ -1420,7 +1448,7 @@ fn rewrite_links_scoped(
             if let Some((ch, cnt)) = fence_open_delim(bq) {
                 flush_chunk(&mut chunk, &mut segs);
                 segs.push(Seg::Verbatim(line.to_string()));
-                fence = Some((ch, cnt));
+                fence = Some((ch, cnt, quoted));
                 prev_blank = false;
                 continue;
             }
@@ -1617,9 +1645,69 @@ fn slugify_heading(raw: &str) -> String {
     }
 }
 
+fn unique_section_frag(base_raw: &str, chapter_id: &str, used: &mut HashSet<String>) -> String {
+    let chap_prefix = format!("chap-{chapter_id}-");
+    let base = base_raw.strip_prefix(&chap_prefix).unwrap_or(base_raw);
+    let base = if base.is_empty() {
+        "section".to_string()
+    } else {
+        base.to_string()
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{base}-{n}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn is_setext_h2_underline(line: &str) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let t = line[leading..].trim_end_matches(|c| c == ' ' || c == '\t' || c == '\r');
+    !t.is_empty() && t.chars().all(|c| c == '-')
+}
+
+fn is_setext_h2_text_line(line: &str) -> bool {
+    let leading = line.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let ptrim = line[leading..].trim();
+    if ptrim.is_empty()
+        || atx_heading(line).is_some()
+        || is_setext_h2_underline(line)
+        || ptrim.starts_with('>')
+        || ptrim.starts_with('#')
+        || ptrim.starts_with("<!--")
+    {
+        return false;
+    }
+    let mut chars = ptrim.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, '-' | '*' | '+') && chars.next().is_some_and(char::is_whitespace) {
+            return false;
+        }
+        if matches!(first, '-' | '*' | '_' | '=')
+            && ptrim.chars().filter(|&c| c == first).count() >= 3
+            && ptrim.chars().all(|c| c == first || c == ' ' || c == '\t')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// 2단계 이하 제목에 장별 고유 앵커 `#chap-{장id}-{조각}` 을 붙인다.
 /// 기존 `#id`·`id=` 는 조각 이름으로만 쓰고 속성에서 뺀다.
-fn scope_heading_line(line: &str, chapter_id: &str, seen: &mut HashMap<String, usize>) -> String {
+fn scope_heading_line(line: &str, chapter_id: &str, used: &mut HashSet<String>) -> String {
     let Some((level, after)) = atx_heading(line) else {
         return line.to_string();
     };
@@ -1645,19 +1733,8 @@ fn scope_heading_line(line: &str, chapter_id: &str, seen: &mut HashMap<String, u
             }
         })
     });
-    let base = existing_id.unwrap_or_else(|| slugify_heading(head));
-    let base = if base.is_empty() {
-        "section".to_string()
-    } else {
-        base
-    };
-    let count = seen.entry(base.clone()).or_insert(0);
-    let frag = if *count == 0 {
-        base.clone()
-    } else {
-        format!("{base}-{}", *count)
-    };
-    *count += 1;
+    let raw_base = existing_id.unwrap_or_else(|| slugify_heading(head));
+    let frag = unique_section_frag(&raw_base, chapter_id, used);
     let mut out_tokens = vec![format!("#chap-{chapter_id}-{frag}")];
     for tok in tokens {
         if tok.starts_with('#') || tok.split_once('=').is_some_and(|(k, _)| k == "id") {
@@ -1673,6 +1750,39 @@ fn scope_heading_line(line: &str, chapter_id: &str, seen: &mut HashMap<String, u
     )
 }
 
+fn scope_setext_h2_line(line: &str, chapter_id: &str, used: &mut HashSet<String>) -> String {
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    let indent = &line[..indent_len];
+    let after = &line[indent_len..];
+    let (head, attrs) = match split_attr_block(after) {
+        Some((h, a)) => (h, a),
+        None => (after, ""),
+    };
+    let tokens = tokenize_attrs(attrs);
+    let existing_id = tokens.iter().find_map(|tok| {
+        if let Some(id) = tok.strip_prefix('#') {
+            return Some(id.trim_matches(|c| c == '"' || c == '\'').to_string());
+        }
+        tok.split_once('=').and_then(|(k, v)| {
+            if k == "id" {
+                Some(v.trim_matches('"').trim_matches('\'').to_string())
+            } else {
+                None
+            }
+        })
+    });
+    let raw_base = existing_id.unwrap_or_else(|| slugify_heading(head));
+    let frag = unique_section_frag(&raw_base, chapter_id, used);
+    let mut out_tokens = vec![format!("#chap-{chapter_id}-{frag}")];
+    for tok in tokens {
+        if tok.starts_with('#') || tok.split_once('=').is_some_and(|(k, _)| k == "id") {
+            continue;
+        }
+        out_tokens.push(tok);
+    }
+    format!("{indent}{} {{{}}}", head.trim_end(), out_tokens.join(" "))
+}
+
 fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, String> {
     let t = lang_text(lang);
     let body = rewrite_links_scoped(
@@ -1683,41 +1793,146 @@ fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> Result<String, 
         Some(&c.id),
     )?;
     let mut lines: Vec<String> = body.lines().map(String::from).collect();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize, bool)> = None;
+    let mut in_comment = false;
+    let mut in_indented = false;
+    let mut prev_blank = true;
     let mut target: Option<usize> = None;
     for i in 0..lines.len() {
-        if let Some((fch, fcnt)) = fence {
-            if is_fence_close(&lines[i], fch, fcnt) {
+        let starts_in_comment = in_comment;
+        let (bq, quoted) = strip_blockquote_prefix_info(&lines[i]);
+        if let Some((fch, fcnt, fquoted)) = fence {
+            if fquoted && !quoted {
                 fence = None;
+            } else {
+                if is_fence_close(bq, fch, fcnt) {
+                    fence = None;
+                }
+                prev_blank = false;
+                continue;
             }
+        }
+        if in_indented {
+            if lines[i].trim().is_empty()
+                || lines[i].starts_with("    ")
+                || lines[i].starts_with('\t')
+            {
+                prev_blank = lines[i].trim().is_empty();
+                continue;
+            }
+            in_indented = false;
+        }
+        if !starts_in_comment {
+            if let Some((ch, cnt)) = fence_open_delim(bq) {
+                fence = Some((ch, cnt, quoted));
+                prev_blank = false;
+                continue;
+            }
+            if prev_blank
+                && !lines[i].trim().is_empty()
+                && (lines[i].starts_with("    ") || lines[i].starts_with('\t'))
+            {
+                in_indented = true;
+                prev_blank = false;
+                continue;
+            }
+        }
+        in_comment = comment_state_after(&lines[i], in_comment);
+        if starts_in_comment || in_comment {
+            prev_blank = lines[i].trim().is_empty();
             continue;
         }
-        if let Some(d) = fence_open_delim(&lines[i]) {
-            fence = Some(d);
-            continue;
-        }
-        if atx_heading(&lines[i]).map(|(level, _)| level) == Some(1) {
+        prev_blank = lines[i].trim().is_empty();
+        if !quoted && atx_heading(&lines[i]).map(|(level, _)| level) == Some(1) {
             target = Some(i);
             break;
         }
     }
-    // 2단계 이하 제목에도 장별 고유 앵커를 붙여 다른 장의 같은 제목과 섞이지 않게 한다.
-    let mut seen_slugs: HashMap<String, usize> = HashMap::new();
-    let mut fstate: Option<(char, usize)> = None;
+    // 2단계 이하 제목(ATX H2..H6 및 Setext H2)에도 장별 고유 앵커를 붙여 다른 장의 같은 제목과 섞이지 않게 한다.
+    let mut used_slugs: HashSet<String> = HashSet::new();
+    let mut fstate: Option<(char, usize, bool)> = None;
+    let mut cstate = false;
+    let mut indstate = false;
+    let mut pblank = true;
+    let mut prev_prose_idx: Option<usize> = None;
     for idx in 0..lines.len() {
-        if let Some((fch, fcnt)) = fstate {
-            if is_fence_close(&lines[idx], fch, fcnt) {
+        let starts_in_comment = cstate;
+        let (bq, quoted) = strip_blockquote_prefix_info(&lines[idx]);
+        if let Some((fch, fcnt, fquoted)) = fstate {
+            if fquoted && !quoted {
                 fstate = None;
+            } else {
+                if is_fence_close(bq, fch, fcnt) {
+                    fstate = None;
+                }
+                pblank = false;
+                prev_prose_idx = None;
+                continue;
             }
+        }
+        if indstate {
+            if lines[idx].trim().is_empty()
+                || lines[idx].starts_with("    ")
+                || lines[idx].starts_with('\t')
+            {
+                pblank = lines[idx].trim().is_empty();
+                prev_prose_idx = None;
+                continue;
+            }
+            indstate = false;
+        }
+        if !starts_in_comment {
+            if let Some((ch, cnt)) = fence_open_delim(bq) {
+                fstate = Some((ch, cnt, quoted));
+                pblank = false;
+                prev_prose_idx = None;
+                continue;
+            }
+            if pblank
+                && !lines[idx].trim().is_empty()
+                && (lines[idx].starts_with("    ") || lines[idx].starts_with('\t'))
+            {
+                indstate = true;
+                pblank = false;
+                prev_prose_idx = None;
+                continue;
+            }
+        }
+        cstate = comment_state_after(&lines[idx], cstate);
+        if starts_in_comment || cstate {
+            pblank = lines[idx].trim().is_empty();
+            prev_prose_idx = None;
             continue;
         }
-        if let Some(d) = fence_open_delim(&lines[idx]) {
-            fstate = Some(d);
+        if lines[idx].trim().is_empty() {
+            pblank = true;
+            prev_prose_idx = None;
             continue;
         }
-        if Some(idx) != target {
-            lines[idx] = scope_heading_line(&lines[idx], &c.id, &mut seen_slugs);
+        pblank = false;
+        if quoted || Some(idx) == target {
+            prev_prose_idx = None;
+            continue;
         }
+        if atx_heading(&lines[idx]).is_some() {
+            lines[idx] = scope_heading_line(&lines[idx], &c.id, &mut used_slugs);
+            prev_prose_idx = None;
+            continue;
+        }
+        if is_setext_h2_underline(&lines[idx]) {
+            if let Some(prev) = prev_prose_idx {
+                if is_setext_h2_text_line(&lines[prev]) {
+                    lines[prev] = scope_setext_h2_line(&lines[prev], &c.id, &mut used_slugs);
+                    prev_prose_idx = None;
+                    continue;
+                }
+            }
+        }
+        prev_prose_idx = if is_setext_h2_text_line(&lines[idx]) {
+            Some(idx)
+        } else {
+            None
+        };
     }
     if let Some(i) = target {
         let unnum = c.order == 0 || c.order >= 90;
@@ -1751,7 +1966,7 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
         )
     })?;
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize, bool)> = None;
     let mut in_comment = false;
     let mut in_indented = false;
     let mut prev_blank = true;
@@ -1759,15 +1974,19 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
     let mut seen_content = false;
     for line in text.split('\n') {
         let starts_in_comment = in_comment;
-        let bq = strip_blockquote_prefix(line);
-        if let Some((fch, fcnt)) = fence {
-            if is_fence_close(bq, fch, fcnt) {
+        let (bq, quoted) = strip_blockquote_prefix_info(line);
+        if let Some((fch, fcnt, fquoted)) = fence {
+            if fquoted && !quoted {
                 fence = None;
+            } else {
+                if is_fence_close(bq, fch, fcnt) {
+                    fence = None;
+                }
+                out.push(line.to_string());
+                prev_blank = false;
+                seen_content = true;
+                continue;
             }
-            out.push(line.to_string());
-            prev_blank = false;
-            seen_content = true;
-            continue;
         }
         if in_indented {
             if line.trim().is_empty() || line.starts_with("    ") || line.starts_with('\t') {
@@ -1778,8 +1997,8 @@ fn changelog_md(root: &Path, lang: &str, ids: &HashSet<String>) -> Result<String
             in_indented = false;
         }
         if !starts_in_comment {
-            if let Some(d) = fence_open_delim(bq) {
-                fence = Some(d);
+            if let Some((ch, cnt)) = fence_open_delim(bq) {
+                fence = Some((ch, cnt, quoted));
                 out.push(line.to_string());
                 prev_blank = false;
                 seen_content = true;
@@ -1942,25 +2161,46 @@ fn read_manifest(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 /// 같은 출력 디렉터리로 ko·en 빌드를 병렬 실행해도 manifest 읽기-교체가 겹치지 않도록
-/// 디렉터리 생성 원자성으로 잠금을 건다.
+/// 디렉터리 생성 원자성과 소유자 토큰으로 잠금을 건다.
 struct OutDirLock {
     path: PathBuf,
+    owner_token: String,
 }
 
 impl Drop for OutDirLock {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.path);
+        let owner_file = self.path.join("owner");
+        let is_mine = fs::read_to_string(&owner_file)
+            .map(|s| s.trim() == self.owner_token)
+            .unwrap_or(false);
+        if is_mine {
+            let _ = fs::remove_file(&owner_file);
+            let _ = fs::remove_dir(&self.path);
+        }
     }
 }
 
 fn acquire_out_lock(out_dir: &Path) -> Result<OutDirLock, String> {
     let path = out_dir.join(".manifest.lock");
+    let seq = TMP_PDF_SEQ.fetch_add(1, Ordering::Relaxed);
+    let owner_token = format!("{}:{seq}:{}", std::process::id(), epoch_nanos());
     for _ in 0..600 {
         match fs::create_dir(&path) {
-            Ok(()) => return Ok(OutDirLock { path }),
+            Ok(()) => {
+                let _ = fs::write(path.join("owner"), format!("{owner_token}\n"));
+                return Ok(OutDirLock { path, owner_token });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // 오래 남은 잠금(죽은 프로세스)은 풀어 준다.
+                // 오래 남은 잠금은 소유자 PID 가 이미 종료됐을 때만 원자적 rename 으로 회수한다.
                 if let Ok(meta) = fs::metadata(&path) {
                     if let Ok(modified) = meta.modified() {
                         if modified
@@ -1968,8 +2208,32 @@ fn acquire_out_lock(out_dir: &Path) -> Result<OutDirLock, String> {
                             .map(|d| d.as_secs() > 300)
                             .unwrap_or(false)
                         {
-                            let _ = fs::remove_dir(&path);
-                            continue;
+                            let owner_alive = {
+                                #[cfg(unix)]
+                                {
+                                    fs::read_to_string(path.join("owner"))
+                                        .ok()
+                                        .and_then(|s| {
+                                            s.trim().split(':').next()?.parse::<u32>().ok()
+                                        })
+                                        .is_some_and(pid_is_alive)
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    false
+                                }
+                            };
+                            if !owner_alive {
+                                let stale = out_dir.join(format!(
+                                    ".manifest.lock.stale.{}.{}",
+                                    std::process::id(),
+                                    epoch_nanos()
+                                ));
+                                if fs::rename(&path, &stale).is_ok() {
+                                    let _ = fs::remove_dir_all(&stale);
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -3349,6 +3613,24 @@ mod tests_878 {
         let custom = chapter("a", 1, "# A\n\n## 절 {#sec .cls}\n");
         let out_c = chapter_md(&custom, "ko", &both).unwrap();
         assert!(out_c.contains("## 절 {#chap-a-sec .cls}"), "{out_c}");
+
+        // 이미 chap- 접두인 링크는 이중 접두되지 않고, Setext H2 와 중복/접미사 이름 충돌도 유일하게 맞춘다.
+        let tricky = chapter(
+            "a",
+            1,
+            "# A\n\n## 공통\n\n## 공통\n\n## 공통-1\n\n세텍스트 절\n---\n\n[이미](#chap-a-공통)\n[다른장](02-b.md#chap-b-공통)\n[세텍스트](#세텍스트-절)\n",
+        );
+        let out_t = chapter_md(&tricky, "ko", &both).unwrap();
+        assert!(out_t.contains("## 공통 {#chap-a-공통}"), "{out_t}");
+        assert!(out_t.contains("## 공통 {#chap-a-공통-1}"), "{out_t}");
+        assert!(out_t.contains("## 공통-1 {#chap-a-공통-1-1}"), "{out_t}");
+        assert!(
+            out_t.contains("세텍스트 절 {#chap-a-세텍스트-절}\n---"),
+            "{out_t}"
+        );
+        assert!(out_t.contains("[이미](#chap-a-공통)"), "{out_t}");
+        assert!(out_t.contains("[다른장](#chap-b-공통)"), "{out_t}");
+        assert!(out_t.contains("[세텍스트](#chap-a-세텍스트-절)"), "{out_t}");
     }
 
     #[test]
@@ -3365,11 +3647,17 @@ mod tests_878 {
         assert_eq!(rw("[a](?page=2)"), "[a](?page=2)");
         assert_eq!(rw(r"\[a](01-intro.md)"), r"\[a](01-intro.md)");
         assert_eq!(rw(r"\\[a](01-intro.md)"), r"\\[a](#chap-intro)");
-        // 문단 중간 줄의 `[예시]: 값` 은 CommonMark 참조 정의가 아니다.
+        // 문단 중간 줄의 `[예시]: 값` 과 각주 정의 `[^1]: 참고` 는 참조 정의가 아니다.
         assert_eq!(
             rw("문단 첫 줄\n[예시]: 01-intro.md\n"),
             "문단 첫 줄\n[예시]: 01-intro.md\n"
         );
+        assert_eq!(rw("본문[^1]\n\n[^1]: 참고\n"), "본문[^1]\n\n[^1]: 참고\n");
+        // 인용 안의 미닫힘 펜스가 인용 밖 링크까지 가리면 안 된다.
+        let unclosed_quoted = "> ```\n> [a](01-intro.md)\n\n[b](01-intro.md)\n";
+        let out_uq = rw(unclosed_quoted);
+        assert!(out_uq.contains("> [a](01-intro.md)"), "{out_uq}");
+        assert!(out_uq.contains("[b](#chap-intro)"), "{out_uq}");
     }
 
     #[test]
@@ -3433,6 +3721,14 @@ mod tests_878 {
         assert!(
             rewrite_links("![x](file:///etc/passwd)", "docs/guide/ko", &ids(&[]), "ko").is_err()
         );
+        assert!(rewrite_links("![x](//etc/passwd)", "docs/guide/ko", &ids(&[]), "ko").is_err());
+        assert!(rewrite_links(
+            "![x][leak]\n\n[leak]: //etc/passwd\n",
+            "docs/guide/ko",
+            &ids(&[]),
+            "ko"
+        )
+        .is_err());
         // 참조식 이미지도 절대·외부·file: 경로는 거부하고 상대 경로는 보존해야 한다.
         assert!(rewrite_links(
             "![x][leak]\n\n[leak]: /etc/passwd\n",

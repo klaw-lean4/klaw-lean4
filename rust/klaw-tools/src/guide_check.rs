@@ -92,13 +92,15 @@ fn scalar_str(val: &FmVal) -> Option<String> {
     }
 }
 fn parse_front_matter(text: &str) -> Result<Option<(HashMap<String, FmVal>, String)>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().collect();
-    // 시작 줄은 정확히 `---` 여야 한다. `----`·`---junk`·`--- id: x` 처럼
+    // 시작·종료 줄은 `---`(줄 끝 공백·탭 허용)여야 한다. `----`·`---junk`·`--- id: x` 처럼
     // 첫 줄에 다른 내용이 붙은 경우를 머리말로 보고 첫 줄을 버리지 않는다.
-    if lines.first().map(|l| l.trim_end_matches('\r')) != Some("---") {
+    let is_fm_delim = |l: &str| l.trim_end_matches([' ', '\t', '\r']) == "---";
+    if !lines.first().copied().is_some_and(is_fm_delim) {
         return Ok(None);
     }
-    let Some(end) = (1..lines.len()).find(|&i| lines[i].trim_end_matches('\r') == "---") else {
+    let Some(end) = (1..lines.len()).find(|&i| is_fm_delim(lines[i])) else {
         return Ok(None);
     };
     let item_re = Regex::new(r"^\s+-\s+(.*)$").unwrap();
@@ -438,6 +440,10 @@ fn check_asset_subdir(dir: &Path, rel_prefix: &str, errors: &mut Vec<String>) {
         }
         if meta.file_type().is_dir() {
             check_asset_subdir(&ent.path(), &rel, errors);
+        } else if !meta.file_type().is_file() {
+            errors.push(format!(
+                "{rel}: 일반 파일이 아닌 특수 파일은 해설서 입력에 넣을 수 없음"
+            ));
         } else {
             let lower = name.to_ascii_lowercase();
             if lower.ends_with(".md") || lower.ends_with(".markdown") {
@@ -488,18 +494,26 @@ pub fn load_chapters(root: &Path) -> (BTreeMap<String, Vec<Chapter>>, Vec<String
                                 }
                                 if meta.file_type().is_dir() {
                                     // 자산(이미지 등)만 있는 하위 디렉터리는 해시에 넣을 수 있도록 두고,
-                                    // 하위 디렉터리에 숨은 장(.md/.MD/.markdown)이나 심볼릭 링크가 있으면 조용히 지나가지 않는다.
+                                    // 하위 디렉터리에 숨은 장(.md/.MD/.markdown)이나 심볼릭 링크·특수 파일이 있으면 조용히 지나가지 않는다.
                                     check_asset_subdir(
                                         &e.path(),
                                         &format!("docs/guide/{lang}/{n}"),
                                         &mut errors,
                                     );
+                                } else if !meta.file_type().is_file() {
+                                    errors.push(format!(
+                                        "docs/guide/{lang}/{n}: 일반 파일이 아닌 특수 파일은 해설서 입력에 넣을 수 없음"
+                                    ));
                                 } else if n.ends_with(".md") {
                                     names.push(n);
                                 } else {
-                                    errors.push(format!(
-                                        "docs/guide/{lang}/{n}: 장 파일 이름은 'NN-이름.md' 꼴(소문자 .md)이어야 함"
-                                    ));
+                                    let lower = n.to_ascii_lowercase();
+                                    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                                        errors.push(format!(
+                                            "docs/guide/{lang}/{n}: 장 파일 이름은 'NN-이름.md' 꼴(소문자 .md)이어야 함"
+                                        ));
+                                    }
+                                    // 최상위 일반 비-Markdown 자산(diagram.png, .gitkeep 등)은 source_hash 에 포함되므로 허용한다.
                                 }
                             }
                             Err(bad) => {
@@ -1103,8 +1117,12 @@ fn guide_files(dir: &Path, what: &str) -> Result<Vec<(String, PathBuf)>, String>
             }
             if meta.file_type().is_dir() {
                 walk(&path, &rel, what, out)?;
-            } else {
+            } else if meta.file_type().is_file() {
                 out.push((rel, path));
+            } else {
+                return Err(format!(
+                    "{what}/{rel}: 일반 파일이 아닌 특수 파일은 PDF 원문 입력에 넣을 수 없음"
+                ));
             }
         }
         Ok(())
@@ -2972,6 +2990,17 @@ mod tests_878 {
             errors.iter().any(|e| e.contains("하위 디렉터리")),
             "{errors:?}"
         );
+        fs::remove_dir_all(g.join("ko/sub")).unwrap();
+        // 최상위 비-Markdown 일반 자산은 허용되어 해시에 들어가고, 대소문자 다른 .markdown 은 거부된다.
+        fs::write(g.join("ko/diagram.png"), b"PNG").unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(errors.is_empty(), "최상위 자산이 거부됨: {errors:?}");
+        fs::write(g.join("ko/04-extra.markdown"), "# x\n").unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("04-extra.markdown")),
+            "{errors:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3057,6 +3086,17 @@ mod tests_878 {
         assert!(
             errors.is_empty(),
             "코드 펜스 너머 `===` 가 Setext H1 로 오인됨: {errors:?}"
+        );
+        // UTF-8 BOM 과 `--- ` 뒤 공백이 있는 정상 머리말은 허용한다.
+        fs::write(
+            &p,
+            format!("\u{feff}{}", base.replacen("---\n", "---  \n", 1)),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.is_empty(),
+            "BOM 또는 `--- ` 공백이 거부됨: {errors:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }

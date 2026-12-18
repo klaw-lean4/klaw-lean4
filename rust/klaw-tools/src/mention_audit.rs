@@ -431,24 +431,75 @@ fn html_tag_end(s: &str, start: usize) -> Option<usize> {
     if !first.is_ascii_alphabetic() {
         return None;
     }
-    i += 1;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    if bytes.get(start + 1) == Some(&b'/') {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
-        } else {
-            match b {
-                b'"' | b'\'' => {
-                    quote = Some(b);
+        }
+        return (bytes.get(i) == Some(&b'>')).then_some(i + 1);
+    }
+    if !bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_whitespace() || matches!(*b, b'/' | b'>'))
+    {
+        return None;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i).copied()? {
+            b'>' => return Some(i + 1),
+            b'/' => {
+                i += 1;
+                return (bytes.get(i) == Some(&b'>')).then_some(i + 1);
+            }
+            b'<' => return None,
+            _ => {}
+        }
+        let attr_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>' | b'<')
+        {
+            i += 1;
+        }
+        if i == attr_start {
+            return None;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'=') {
+            i = j;
+            continue;
+        }
+        i = j + 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i).copied()? {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
                     i += 1;
                 }
-                b'>' => return Some(i + 1),
-                b'<' => return None,
-                _ => i += 1,
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b'>' | b'<' => return None,
+            _ => {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'>' | b'<')
+                {
+                    i += 1;
+                }
             }
         }
     }
@@ -584,31 +635,33 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     // 서명은 끝자락에 온다. 다만 사람이 서명을 인용하고 자기 글을 이어 쓰는 글은
     // 에이전트 글이 아니므로, 인용된 서명은 그 줄이 마지막 내용 줄일 때만 저자 서명으로 본다.
     let lines: Vec<&str> = body.lines().collect();
-    // 펜스·들여쓴 코드 블록·HTML 주석 안에 적은 서명은 저자 서명이 아니다.
-    let mut fence: Option<(char, usize)> = None;
+    // 펜스(인용 펜스는 인용 안에서만 닫힘)·들여쓴 코드 블록·HTML 주석 안에 적은 서명은 저자 서명이 아니다.
+    let mut fence: Option<(char, usize, bool)> = None;
     let mut in_comment = false;
     let mut inline_tick: Option<usize> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut hidden: Vec<bool> = vec![false; lines.len()];
     for (k, &raw_line) in lines.iter().enumerate() {
-        let probe = line_without_quotes(raw_line);
+        let (probe, quoted) = line_without_quotes_info(raw_line);
+        if let Some((fch, flen, fquoted)) = fence {
+            if fquoted && !quoted {
+                fence = None;
+            } else {
+                hidden[k] = true;
+                if is_fence_close(probe, fch, flen) {
+                    fence = None;
+                }
+                prev_blank = false;
+                continue;
+            }
+        }
         if probe.trim().is_empty() {
             inline_tick = None;
             if in_comment {
                 hidden[k] = true;
             }
-            if fence.is_none() {
-                prev_blank = true;
-            }
-            continue;
-        }
-        if let Some((fch, flen)) = fence {
-            hidden[k] = true;
-            if is_fence_close(probe, fch, flen) {
-                fence = None;
-            }
-            prev_blank = false;
+            prev_blank = true;
             continue;
         }
         if in_comment {
@@ -638,7 +691,7 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         }
         if let Some((ch, len)) = fence_open_delim(probe) {
             hidden[k] = true;
-            fence = Some((ch, len));
+            fence = Some((ch, len, quoted));
             inline_tick = None;
             prev_blank = false;
             continue;
@@ -675,7 +728,8 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     false
 }
 
-fn line_without_quotes(mut line: &str) -> &str {
+fn line_without_quotes_info(mut line: &str) -> (&str, bool) {
+    let mut quoted = false;
     loop {
         let lead = line.bytes().take_while(|&b| b == b' ').count();
         if lead > 3 {
@@ -683,12 +737,13 @@ fn line_without_quotes(mut line: &str) -> &str {
         }
         let rest = &line[lead..];
         if let Some(after) = rest.strip_prefix('>') {
+            quoted = true;
             line = after.strip_prefix(' ').unwrap_or(after);
         } else {
             break;
         }
     }
-    line
+    (line, quoted)
 }
 
 pub fn audit_posts(posts: &[Post]) -> Value {
@@ -972,6 +1027,31 @@ fn parse_graphql_reviews_page(data: &Value) -> Result<(Vec<Value>, bool, Option<
         if !node.is_object() {
             return Err("GraphQL 응답의 reviews.nodes 항목이 객체가 아님".to_string());
         }
+        let body = node
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "GraphQL 응답의 review.body 가 문자열이 아님".to_string())?;
+        let url = node
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "GraphQL 응답의 review.url 이 문자열이 아님".to_string())?;
+        if let Some(author) = node.get("author") {
+            if !author.is_null() && !author.is_object() {
+                return Err("GraphQL 응답의 review.author 가 객체나 null 이 아님".to_string());
+            }
+            if let Some(l) = author.get("login") {
+                if !l.is_null() && !l.is_string() {
+                    return Err("GraphQL 응답의 review.author.login 이 문자열이 아님".to_string());
+                }
+            }
+        }
+        for ts_key in ["submittedAt", "updatedAt"] {
+            if let Some(v) = node.get(ts_key) {
+                if !v.is_null() && !v.is_string() {
+                    return Err(format!("GraphQL 응답의 review.{ts_key} 가 문자열이 아님"));
+                }
+            }
+        }
         let is_bot = node["author"]["__typename"]
             .as_str()
             .is_some_and(|t| t.eq_ignore_ascii_case("Bot"));
@@ -982,8 +1062,8 @@ fn parse_graphql_reviews_page(data: &Value) -> Result<(Vec<Value>, bool, Option<
             _ => node["author"]["login"].clone(),
         };
         out.push(json!({
-            "body": node["body"],
-            "html_url": node["url"],
+            "body": body,
+            "html_url": url,
             "user": {"login": login_val},
             "submitted_at": node["submittedAt"],
             "updated_at": node["updatedAt"],
@@ -1012,6 +1092,7 @@ fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>
         pageInfo{hasNextPage endCursor} nodes{author{__typename login} body url submittedAt updatedAt}}}}}";
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::BTreeSet::new();
     loop {
         let mut cmd = Command::new("gh");
         cmd.args([
@@ -1045,6 +1126,13 @@ fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>
         out.extend(nodes);
         if !has_next {
             break;
+        }
+        if let Some(ref c) = next {
+            if !seen_cursors.insert(c.clone()) {
+                return Err(format!(
+                    "GraphQL 리뷰 페이지네이션 endCursor 가 반복됨: {c}"
+                ));
+            }
         }
         cursor = next;
     }
@@ -1684,6 +1772,11 @@ mod tests_878 {
             extract_mentions("<pre><code>x</code> @alice</pre> @bob"),
             vec!["bob"]
         );
+        // 따옴표 없는 속성값 안 아포스트로피(`title=don't`)가 태그 범위를 뒤 `>` 까지 넓히면 안 된다.
+        assert_eq!(
+            extract_mentions("<span title=don't>@bob</span> <a href='x'>"),
+            vec!["bob"]
+        );
     }
 
     #[test]
@@ -1706,5 +1799,10 @@ mod tests_878 {
             "```인라인``` 확인\n<!--\n```\n-->\n\n_Generated by Muse_"
         ));
         assert!(!is_agent("someone", "본문\n<!--\n_Generated by Muse_\n-->"));
+        // 인용 안의 미닫힘 펜스가 인용 밖의 실제 서명을 숨기면 안 된다.
+        assert!(is_agent(
+            "someone",
+            "> ```\n> 인용 예시\n\n_Generated by Muse_"
+        ));
     }
 }
