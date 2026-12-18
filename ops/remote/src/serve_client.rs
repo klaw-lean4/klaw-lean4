@@ -22,8 +22,13 @@ pub struct WorkerConnectConfig {
     pub cpu_pct: Option<f64>,
     pub free_disk_gb: Option<f64>,
     pub allowed_job_kinds: Vec<String>,
-    pub active_leases: u64,
-    pub completed_jobs: u64,
+    /// heartbeat 에 실을 lease 수. 설정 파일에 적었을 때만 싣는다. 기본(None)은 생략해서
+    /// 서버가 클레임·결과로 센 값을 이어받게 한다 (#939).
+    #[serde(default)]
+    pub active_leases: Option<u64>,
+    /// heartbeat 에 실을 완료 수. 설정 파일에 명시했을 때만 싣는다. `active_leases` 와는 독립적이다 (#939).
+    #[serde(default)]
+    pub completed_jobs: Option<u64>,
     pub audit_pass_rate: f64,
     #[serde(default)]
     pub claim_jobs: bool,
@@ -61,8 +66,8 @@ impl Default for WorkerConnectConfig {
                 "gpu_cyk_batch".to_string(),
                 "gpu_earley_batch".to_string(),
             ],
-            active_leases: 0,
-            completed_jobs: 0,
+            active_leases: None,
+            completed_jobs: None,
             audit_pass_rate: 100.0,
             claim_jobs: false,
             vram_hysteresis_mb: default_vram_hysteresis_mb(),
@@ -212,14 +217,16 @@ pub fn parse_worker_toml(text: &str) -> Result<WorkerConnectConfig, String> {
                 cfg.allowed_job_kinds = parse_toml_string_array(val)?;
             }
             "active_leases" => {
-                cfg.active_leases = val
-                    .parse::<u64>()
-                    .map_err(|e| format!("active_leases 파싱 실패: {e}"))?;
+                cfg.active_leases = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("active_leases 파싱 실패: {e}"))?,
+                );
             }
             "completed_jobs" => {
-                cfg.completed_jobs = val
-                    .parse::<u64>()
-                    .map_err(|e| format!("completed_jobs 파싱 실패: {e}"))?;
+                cfg.completed_jobs = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("completed_jobs 파싱 실패: {e}"))?,
+                );
             }
             "audit_pass_rate" => {
                 cfg.audit_pass_rate = val
@@ -507,8 +514,6 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
         "vram_known": vram_known,
         "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
         "free_disk_gb": (free_disk_gb * 10.0).round() / 10.0,
-        "active_leases": cfg.active_leases,
-        "completed_jobs": cfg.completed_jobs,
         "audit_pass_rate": cfg.audit_pass_rate,
         "audit_sample_bps": cfg.audit_sample_bps,
         "min_idle_vram_mb": cfg.min_idle_vram_mb,
@@ -519,6 +524,14 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
         if let Some(name) = gpu_name {
             obj["gpu_name"] = serde_json::Value::String(name);
         }
+    }
+    // 서버는 필드가 있으면 그 값으로 덮는다. 워커가 따로 세지 않는 값을 0 이나 재시작 뒤
+    // 지역 수로 실으면 서버가 센 lease·완료 수가 heartbeat 마다 되돌아간다 (#939).
+    if let Some(n) = cfg.active_leases {
+        obj["active_leases"] = serde_json::json!(n);
+    }
+    if let Some(n) = cfg.completed_jobs {
+        obj["completed_jobs"] = serde_json::json!(n);
     }
     obj
 }
@@ -855,9 +868,6 @@ pub fn run_worker_cycle(
             cfg, &job_id, status_str, &summary, duration_ms,
             result_b64.as_deref(), backend.as_deref(),
         )?;
-        if status_str == "completed" {
-            cfg.completed_jobs = cfg.completed_jobs.saturating_add(1);
-        }
         return Ok(serde_json::json!({
             "heartbeat": hb_resp,
             "gate_allowed": decision.allowed,
@@ -1503,6 +1513,32 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
     }
 
     #[test]
+    fn heartbeat_counters_are_sent_only_when_configured() {
+        // 기본 설정은 서버 회계를 덮지 않게 카운터 필드를 싣지 않는다 (#939).
+        let base = WorkerConnectConfig {
+            worker_id: "hb-node".to_string(),
+            gpu_enabled: false,
+            cpu_pct: Some(1.0),
+            free_disk_gb: Some(1.0),
+            ..Default::default()
+        };
+        let p = build_heartbeat_payload(&base);
+        assert!(p.get("active_leases").is_none());
+        assert!(p.get("completed_jobs").is_none());
+
+        // 설정 파일에 명시한 값은 그대로 싣는다.
+        let mut cfg = parse_worker_toml("worker_id = \"hb-node\"\nactive_leases = 2\ncompleted_jobs = 7\n")
+            .expect("toml counters");
+        cfg.gpu_enabled = false;
+        cfg.cpu_pct = Some(1.0);
+        cfg.free_disk_gb = Some(1.0);
+        assert_eq!(cfg.active_leases, Some(2));
+        let p = build_heartbeat_payload(&cfg);
+        assert_eq!(p["active_leases"], 2);
+        assert_eq!(p["completed_jobs"], 7);
+    }
+
+    #[test]
     fn worker_cycle_gates_gpu_claim_and_completes_closed_loop_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let port = listener.local_addr().unwrap().port();
@@ -1554,6 +1590,8 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
 
                 let resp_body = match expected_path {
                     "/v1/workers/heartbeat" => {
+                        assert!(parsed.get("active_leases").is_none(), "기본 heartbeat 가 lease 수를 덮음");
+                        assert!(parsed.get("completed_jobs").is_none(), "기본 heartbeat 가 완료 수를 덮음");
                         r#"{"ok":true,"node":{"worker":"loop-worker","online":true}}"#.to_string()
                     }
                     "/v1/workers/jobs/claim" => {
@@ -1617,7 +1655,7 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert_eq!(c2["gate_allowed"], true);
         assert_eq!(c2["claimed_job"]["job_id"], "job-0001");
         assert_eq!(c2["result"]["ok"], true);
-        assert_eq!(cfg.completed_jobs, 1);
+        assert_eq!(cfg.completed_jobs, None, "완료 수는 서버가 센다");
 
         handle.join().unwrap();
     }
@@ -1738,7 +1776,7 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         let out = run_worker_cycle(&mut cfg, &mut gate, 100.0).expect("earley worker cycle");
         assert_eq!(out["claimed_job"]["job_id"], "job-899");
         assert_eq!(out["result"]["ok"], true);
-        assert_eq!(cfg.completed_jobs, 1);
+        assert_eq!(cfg.completed_jobs, None, "완료 수는 서버가 센다");
         handle.join().unwrap();
     }
 }

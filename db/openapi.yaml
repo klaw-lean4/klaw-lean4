@@ -111,6 +111,13 @@ paths:
           schema:
             type: string
             enum: [A, B, C, M]
+        - name: signal
+          in: query
+          required: false
+          description: 기계적 신호(paraJump·itemJump·delegationUnreceived) 분리 조회. only는 신호만, exclude는 신호 제외
+          schema:
+            type: string
+            enum: [only, exclude]
         - name: limit
           in: query
           required: false
