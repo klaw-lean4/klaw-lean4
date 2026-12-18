@@ -405,3 +405,55 @@ fn test_711_6b_verify_rejects_file_after_nested_file_without_explicit_dir() {
     let err = expect_err(unpack_result_bytes(&raw, &dst), "a/b 뒤 파일 a 풀기");
     assert!(err.contains("conflict"), "예상 외 풀기 거부 사유: {err}");
 }
+
+#[test]
+fn test_890_sync_clears_readonly_and_replaces_links_without_touching_target_mode() {
+    let td = TempDir::new("890-readonly");
+    let src = td.path().join("src");
+    let dst = td.path().join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("x.txt"), "new").unwrap();
+
+    // 읽기 전용 링크 대상: 링크 교체가 대상 권한을 풀면 안 된다 (#890).
+    let outside = td.path().join("outside.txt");
+    fs::write(&outside, "ORIGINAL").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink(&outside, dst.join("x.txt")).unwrap();
+
+    // 읽기 전용 일반 파일: 교체가 성공해야 한다 (#890).
+    fs::write(dst.join("ro.txt"), "old").unwrap();
+    fs::set_permissions(dst.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(src.join("ro.txt"), "replaced").unwrap();
+
+    let (ok, sh, dh) = sync_snapshot(&src, &dst, false);
+    assert!(ok, "읽기 전용 파일·링크 교체 동기화가 실패로 남음: {sh} / {dh}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "ORIGINAL", "링크 대상 내용이 바뀜 (#890)");
+    assert_eq!(mode_of(&outside), 0o444, "링크 대상 권한이 풀림 (#890)");
+    assert_eq!(fs::read_to_string(dst.join("x.txt")).unwrap(), "new");
+    assert_eq!(mode_of(&dst.join("x.txt")), mode_of(&src.join("x.txt")));
+    assert_eq!(fs::read_to_string(dst.join("ro.txt")).unwrap(), "replaced");
+    assert_eq!(mode_of(&dst.join("ro.txt")), mode_of(&src.join("ro.txt")));
+}
+
+#[test]
+fn test_890_sync_replaces_symlinked_lock_without_touching_target() {
+    let td = TempDir::new("890-lock");
+    let src = td.path().join("src");
+    let dst = td.path().join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("a.txt"), "A").unwrap();
+    let outside = td.path().join("lock_target.txt");
+    fs::write(&outside, "LOCKTARGET").unwrap();
+    let lock_path = dst.join(".sync.lock");
+    std::os::unix::fs::symlink(&outside, &lock_path).unwrap();
+
+    let (ok, sh, dh) = sync_snapshot(&src, &dst, false);
+    assert!(ok, "잠금 파일이 링크인 상태의 동기화가 실패로 남음: {sh} / {dh}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "LOCKTARGET", "잠금 링크 대상이 바뀜 (#890)");
+    assert!(
+        !fs::symlink_metadata(&lock_path).unwrap().file_type().is_symlink(),
+        "잠금 자리 링크가 일반 잠금 파일로 교체되어야 함 (#890)"
+    );
+}

@@ -5,24 +5,13 @@ use crate::paths::{prepare_target, rel_posix};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const SYNCING_MARKER: &str = ".syncing";
 pub const SYNC_LOCK_FILE: &str = ".sync.lock";
-
-struct SyncLockGuard(fs::File);
-impl Drop for SyncLockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
 
 struct SyncMarkerGuard {
     path: PathBuf,
@@ -133,7 +122,7 @@ fn walk_manifest(
             }
         } else if ft.is_file() {
             let rel = rel_posix(root, &p)?;
-            let mode = md.permissions().mode() & 0o777;
+            let mode = crate::sys::file_mode(&md);
             let sha256 = sha256_file(&p)?;
             out.insert(rel, ManifestEntry { size: md.len(), sha256, kind: EntryKind::File, mode });
         } else {
@@ -296,19 +285,17 @@ pub fn is_syncing(snap_dir: &Path) -> bool {
     fs::symlink_metadata(snap_dir.join(SYNCING_MARKER)).is_ok()
 }
 
-/// 표식·잠금 파일을 심볼릭 링크를 따라 쓰지 않고 연다. 자리에 링크가 있으면 링크만 지우고
-/// 새로 만든다(링크 대상은 건드리지 않는다). `truncate`는 `.syncing` 표식처럼 내용을 새로 쓸 때 쓴다.
+/// 표식 파일을 심볼릭 링크를 따라 쓰지 않고 연다. 자리에 링크가 있으면 링크만 지우고
+/// 새로 만든다(링크 대상은 건드리지 않는다). 링크와 무관한 오류에서는 링크를 지우지
+/// 않는다(#890). `truncate`는 `.syncing` 표식처럼 내용을 새로 쓸 때 쓴다.
 fn open_no_follow(path: &Path, truncate: bool) -> std::io::Result<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(truncate).custom_flags(libc::O_NOFOLLOW);
-    match opts.open(path) {
-        Ok(f) => Ok(f),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            fs::remove_file(path)?;
-            opts.open(path)
-        }
-        Err(e) => Err(e),
-    }
+    crate::sys::open_no_follow_replacing_link(
+        path,
+        crate::sys::NoFollowOpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(truncate),
+    )
 }
 
 /// 대상에만 있는 빈 디렉터리를 깊은 것부터 지운다. 파일을 지운 뒤에야 비는 디렉터리도 있어
@@ -381,14 +368,13 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
         return (false, String::new(), String::new());
     }
     // 동시 sync_snapshot 호출 간 경합을 직렬화한다 (#539). 잠금 파일도 링크를 따라 열지 않는다 (#711).
+    // 잠금 자체는 OS별 배타 잠금(Unix flock, Windows LockFileEx)을 쓰는 공용 가드에 맡긴다 (#890).
+    // 링크 자리는 가드가 링크 전용 오류를 받았을 때만 링크만 지우고 다시 연다 — 잠겨 있는
+    // 일반 잠금 파일을 미리 지워 직렬화를 깨는 일이 없다.
     let lock_path = dst_dir.join(SYNC_LOCK_FILE);
-    let Ok(lock_file) = open_no_follow(&lock_path, false) else {
+    let Ok(_lock_guard) = crate::sys::ExclusiveFileLock::acquire(&lock_path) else {
         return (false, String::new(), String::new());
     };
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return (false, String::new(), String::new());
-    }
-    let _lock_guard = SyncLockGuard(lock_file);
 
     let marker = dst_dir.join(SYNCING_MARKER);
     let Ok(mut marker_file) = open_no_follow(&marker, true) else {
@@ -451,13 +437,19 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
             // 기존 항목을 지우고 새로 쓴다. 읽기 전용 파일이나 링크 자리에 그대로 덮어쓰면
             // 내용·권한이 어긋난 채 실패하거나(권한 없음) 링크 대상을 건드린다 (#711).
             if fs::symlink_metadata(&dp).is_ok() {
+                // Windows는 읽기 전용 일반 파일을 지울 수 없어 링크를 따라가지 않는 속성
+                // 핸들로 쓰기 가능 속성만 푼다. 링크 자리면 링크 대상을 건드리지 않고
+                // 링크 자체만 지운다 (#711·#890).
+                let _ = crate::sys::prepare_removal(&dp);
                 let _ = fs::remove_file(&dp);
             }
             if fs::copy(src_dir.join(rel), &dp).is_err() {
                 return (false, String::new(), String::new());
             }
             // `fs::copy`가 권한을 옮기지만, 실행 비트를 계약으로 남긴다 (#711).
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(meta.mode));
+            // 링크를 따라가지 않는 핸들에 적용해 경합으로 경로가 링크로 바뀌어도 대상을
+            // 건드리지 않는다 (#890).
+            let _ = crate::sys::set_file_mode_no_follow(&dp, meta.mode);
         }
         // 대상에만 있는 파일을 지우고, 그 결과 비게 된 디렉터리도 정리한다.
         for (rel, meta) in &dst_m {

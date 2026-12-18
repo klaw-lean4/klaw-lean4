@@ -1,7 +1,346 @@
 //! OS 추상화 계층(Unix `flock`/`statvfs`/`/dev/urandom` 및 Windows Win32/HIP/CUDA FFI).
 
+#[cfg(not(any(unix, windows)))]
+compile_error!("klaw-remote 의 OS 계층(sys)은 Unix와 Windows만 지원한다 (#890)");
+
 use std::fs::{self, OpenOptions};
 use std::path::Path;
+
+/// 링크(Windows 재분석 지점) 자리 때문에 [`open_no_follow`]가 거부했을 때의 오류인지 판별한다 (#890).
+///
+/// 호출자는 이 오류일 때만 링크 자리를 정리하고 다시 시도해야 한다. 권한·공유 위반처럼
+/// 링크와 무관한 실패에서 링크나 일반 파일을 지우면 안 된다.
+pub fn is_link_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(windows)]
+    {
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<ReparsePointError>())
+            .is_some()
+    }
+}
+
+/// [`open_no_follow`]의 열기 옵션 (#890).
+///
+/// `OpenOptions`를 그대로 받지 않는 이유: Windows에서 `create+truncate`가 어떤
+/// `CreateFileW` 값으로 바뀌는지 호출자가 알 수 없고, Rust 버전에 따라 매핑이 달라진다.
+/// 절단 의도를 명시적으로 받아 링크 재확인 뒤에만 절단한다. `append`는 지원하지 않는다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoFollowOpenOptions {
+    read: bool,
+    write: bool,
+    create: bool,
+    truncate: bool,
+}
+
+impl NoFollowOpenOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read(mut self, read: bool) -> Self {
+        self.read = read;
+        self
+    }
+
+    pub fn write(mut self, write: bool) -> Self {
+        self.write = write;
+        self
+    }
+
+    pub fn create(mut self, create: bool) -> Self {
+        self.create = create;
+        self
+    }
+
+    pub fn truncate(mut self, truncate: bool) -> Self {
+        self.truncate = truncate;
+        self
+    }
+
+    fn validate(&self) -> std::io::Result<()> {
+        if !self.read && !self.write {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "must specify at least one of read or write access",
+            ));
+        }
+        if (self.create || self.truncate) && !self.write {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "creating or truncating a file requires write access",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 심볼릭 링크(Windows 재분석 지점)를 따라가지 않고 파일을 연다 (#890).
+///
+/// - Unix: `O_NOFOLLOW`를 붙인다. 자리에 링크가 있으면 `ELOOP`로 실패한다.
+/// - Windows: 열기 전에 재분석 지점(심볼릭 링크·정션 등)인지 확인해 거부하고,
+///   `FILE_FLAG_OPEN_REPARSE_POINT`로 연 뒤에도 핸들이 가리키는 대상이 재분석 지점이
+///   아닌지 다시 확인한다. 검사와 열기 사이에 링크로 바뀌어도 링크 대상을 읽거나 쓰지
+///   않는다. Windows 쪽 `custom_flags`는 이 함수가 항상 정하므로 호출자가 따로 넘긴
+///   플래그를 덮어쓰는 일은 없다.
+/// - Windows의 절단(`truncate`)은 `create+truncate`를 `CREATE_ALWAYS`에 맡기지 않고
+///   `OPEN_ALWAYS`/`OPEN_EXISTING`으로 연 뒤 핸들이 재분석 지점이 아님을 확인하고 나서
+///   `set_len(0)`으로 한다. Microsoft 문서는 `FILE_FLAG_OPEN_REPARSE_POINT`를
+///   `CREATE_ALWAYS`와 함께 쓸 수 없다고 하며, 일부 Rust 버전은 `create+truncate`를
+///   그 값으로 매핑했다. 어느 쪽이든 링크 검증 전에 절단이 일어나지 않는다.
+///
+/// 링크 자리에 파일을 새로 만들고 싶은 호출자는 [`open_no_follow_replacing_link`]를 쓴다.
+pub fn open_no_follow(path: &Path, opts: NoFollowOpenOptions) -> std::io::Result<fs::File> {
+    opts.validate()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(opts.read)
+            .write(opts.write)
+            .create(opts.create)
+            .truncate(opts.truncate)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        if is_reparse_point_path(path)? {
+            return Err(reparse_error(path));
+        }
+        // 쓰기 전용으로 열어도 핸들 속성 조회(재분석 지점 재확인·권한 적용)와
+        // `SetFileInformationByHandle`(파일 끝 절단)에 FILE_READ_ATTRIBUTES가 필요하다.
+        let access = match (opts.read, opts.write) {
+            (true, true) => GENERIC_READ | GENERIC_WRITE,
+            (true, false) => GENERIC_READ,
+            (false, true) => GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+            (false, false) => unreachable!("validate() rejected a handle without access"),
+        };
+        let mut win_opts = OpenOptions::new();
+        win_opts
+            .access_mode(access)
+            .read(opts.read)
+            .write(opts.write)
+            .create(opts.create)
+            .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = win_opts.open(path)?;
+        if is_reparse_point_metadata(&file.metadata()?) {
+            return Err(reparse_error(path));
+        }
+        if opts.truncate {
+            file.set_len(0)?;
+        }
+        Ok(file)
+    }
+}
+
+/// 링크 자리에 새 파일을 만들고 싶은 호출자용: 링크 때문에 실패한 경우에만 링크 자체를
+/// 지우고 한 번 다시 연다 (#711·#890). 링크 대상은 건드리지 않는다.
+///
+/// [`is_link_error`]인 오류에서만 시도하고, 지우기 직전에 다시 링크인지 확인한다. 확인과
+/// 삭제 사이에 일반 파일로 바뀌는 경합까지 원자적으로 막을 수는 없지만, 링크와 무관한
+/// 오류(권한·공유 위반 등)에서 링크나 일반 파일을 지우는 일은 없다.
+pub fn open_no_follow_replacing_link(
+    path: &Path,
+    opts: NoFollowOpenOptions,
+) -> std::io::Result<fs::File> {
+    match open_no_follow(path, opts) {
+        Ok(file) => Ok(file),
+        Err(err) if is_link_error(&err) => {
+            let still_link = fs::symlink_metadata(path)
+                .map(|md| is_link_like(&md))
+                .unwrap_or(false);
+            if !still_link {
+                return Err(err);
+            }
+            fs::remove_file(path)?;
+            open_no_follow(path, opts)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_link_like(md: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        md.file_type().is_symlink()
+    }
+    #[cfg(windows)]
+    {
+        is_reparse_point_metadata(md)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct ReparsePointError {
+    path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for ReparsePointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reparse point not allowed: {}", self.path.display())
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for ReparsePointError {}
+
+#[cfg(windows)]
+fn reparse_error(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        ReparsePointError {
+            path: path.to_path_buf(),
+        },
+    )
+}
+
+#[cfg(windows)]
+fn is_reparse_point_path(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => Ok(is_reparse_point_metadata(&md)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point_metadata(md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// 링크를 따라가지 않는 속성 핸들을 연다(권한 적용·삭제 준비용, #890).
+#[cfg(unix)]
+fn open_nofollow_for_attrs(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// 링크를 따라가지 않는 속성 핸들을 연다(권한 적용·삭제 준비용, #890).
+///
+/// Windows에서는 디렉터리도 열 수 있도록 `FILE_FLAG_BACKUP_SEMANTICS`를 붙이고,
+/// `FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES`만 요청한다(읽기 전용 파일도 열린다).
+/// 핸들이 재분석 지점이면 거부한다.
+#[cfg(windows)]
+fn open_nofollow_for_attrs(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut opts = OpenOptions::new();
+    opts.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    let file = opts.open(path)?;
+    if is_reparse_point_metadata(&file.metadata()?) {
+        return Err(reparse_error(path));
+    }
+    Ok(file)
+}
+
+/// 파일 권한 비트(`& 0o777`)를 읽는다 (#890).
+///
+/// Windows에는 Unix 권한 비트가 없어 읽기 전용 여부로만 근사한다(읽기 전용 `0o444`,
+/// 그 외 `0o644`). 실행 비트는 Windows에서 표현할 수 없으므로, 실행 파일이 든 트리의
+/// 매니페스트 해시는 Unix에서 만든 것과 달라진다. 그 차이를 숨기지 않고 여기서 드러낸다.
+pub fn file_mode(md: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o777
+    }
+    #[cfg(windows)]
+    {
+        if md.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+/// 열려 있는 핸들에 권한 비트(`& 0o777`)를 적용한다 (#890).
+///
+/// Unix는 `fchmod`, Windows는 핸들 기반 `FILE_BASIC_INFO`(읽기 전용 여부)를 쓴다.
+/// 경로가 아니라 핸들에 적용하므로 경로가 링크로 바뀌어도 링크 대상을 건드리지 않는다.
+/// Windows 핸들은 `FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES` 권한이 있어야 한다
+/// (`open_no_follow`·[`set_file_mode_no_follow`]가 만드는 핸들은 이를 갖는다).
+/// Windows에서는 쓰기 비트가 하나도 없을 때만 읽기 전용으로 만들고, 그 외에는 읽기
+/// 전용을 푼다. 실행 비트는 표현할 수 없어 버린다([`file_mode`]의 한계와 같다).
+pub fn set_file_mode_handle(file: &fs::File, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+    }
+    #[cfg(windows)]
+    {
+        let mut perms = file.metadata()?.permissions();
+        perms.set_readonly(mode & 0o222 == 0);
+        file.set_permissions(perms)
+    }
+}
+
+/// 링크를 따라가지 않고 경로의 권한 비트(`& 0o777`)를 적용한다 (#890).
+///
+/// 링크를 따라가지 않는 핸들을 열어 [`set_file_mode_handle`]로 적용하므로, 검사와 적용
+/// 사이에 경로가 링크로 바뀌어도 링크 대상의 권한을 바꾸지 않는다. 파일·디렉터리 모두
+/// 쓸 수 있다. Unix에서는 소유자 읽기 권한이 없는 항목을 열 수 없어 오류를 돌려준다.
+pub fn set_file_mode_no_follow(path: &Path, mode: u32) -> std::io::Result<()> {
+    let file = open_nofollow_for_attrs(path)?;
+    set_file_mode_handle(&file, mode)
+}
+
+/// 지우기 전에 Windows 읽기 전용 속성을 푼다 (#890).
+///
+/// - Unix: 파일 삭제는 디렉터리 쓰기 권한으로 결정되고 파일 권한 비트를 바꿀 필요가
+///   없다. 링크 대상에 `chmod`를 적용하지 않도록 아무것도 하지 않는다.
+/// - Windows: 일반 파일일 때만, 링크를 따라가지 않는 속성 핸들로 읽기 전용을 푼다.
+///   검사와 적용 사이에 링크로 바뀌면 핸들의 재분석 지점 확인에서 거부되어 아무것도
+///   바꾸지 않는다. 링크·디렉터리는 건드리지 않는다(`remove_file`은 링크 자체만 지운다).
+pub fn prepare_removal(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(md) if md.file_type().is_file() && !is_reparse_point_metadata(&md) => {}
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let file = open_nofollow_for_attrs(path)?;
+        let md = file.metadata()?;
+        if !md.file_type().is_file() || is_reparse_point_metadata(&md) {
+            return Ok(());
+        }
+        let mut perms = md.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            file.set_permissions(perms)?;
+        }
+        Ok(())
+    }
+}
 
 /// OS 암호학적 난수 생성기로 버퍼를 채운다.
 pub fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
@@ -92,12 +431,13 @@ extern "system" {
 
 impl ExclusiveFileLock {
     pub fn acquire(path: &Path) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+        // 잠금 파일 자리에 링크가 있으면 링크 대상이 아니라 링크 자체만 정리하고 새로
+        // 만든다. 링크와 무관한 실패(사용 중·권한 등)에서는 잠금 파일을 건드리지 않는다 (#890).
+        let file = open_no_follow_replacing_link(
+            path,
+            NoFollowOpenOptions::new().create(true).read(true).write(true),
+        )
+        .map_err(|e| e.to_string())?;
 
         #[cfg(unix)]
         {
@@ -142,12 +482,13 @@ impl ExclusiveFileLock {
     }
 
     pub fn try_acquire_nonblocking(path: &Path) -> Result<Option<Self>, String> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+        // 잠금 파일 자리에 링크가 있으면 링크 대상이 아니라 링크 자체만 정리하고 새로
+        // 만든다. 링크와 무관한 실패(사용 중·권한 등)에서는 잠금 파일을 건드리지 않는다 (#890).
+        let file = open_no_follow_replacing_link(
+            path,
+            NoFollowOpenOptions::new().create(true).read(true).write(true),
+        )
+        .map_err(|e| e.to_string())?;
 
         #[cfg(unix)]
         {
@@ -771,5 +1112,151 @@ pub fn has_vulkan_loader() -> bool {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("klaw_sys_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_file_symlink(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(target, link).unwrap();
+    }
+
+    #[test]
+    fn open_no_follow_rejects_symlink_and_opens_regular_file() {
+        let dir = temp_dir("nofollow");
+        let target = dir.join("target.txt");
+        fs::write(&target, "data").unwrap();
+        let link = dir.join("link.txt");
+        make_file_symlink(&target, &link);
+        let err = open_no_follow(&link, NoFollowOpenOptions::new().read(true))
+            .expect_err("링크를 따라 열면 안 됨 (#890)");
+        assert!(is_link_error(&err), "링크 거부는 링크 오류로 판별되어야 함: {err}");
+        assert!(open_no_follow(&target, NoFollowOpenOptions::new().read(true)).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_truncate_no_follow_creates_truncates_and_replaces_link() {
+        let dir = temp_dir("create_truncate");
+        let f = dir.join("marker");
+        let create_truncate = || {
+            NoFollowOpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+        };
+
+        // 새 파일 생성(create+truncate)과 기존 파일 절단이 둘 다 되어야 한다.
+        {
+            let mut out = open_no_follow(&f, create_truncate())
+                .expect("새 파일 create+truncate 가 실패하면 안 됨 (#890)");
+            out.write_all(b"syncing\n").unwrap();
+        }
+        assert_eq!(fs::read(&f).unwrap(), b"syncing\n");
+        {
+            let out = open_no_follow(&f, create_truncate())
+                .expect("기존 파일 create+truncate 가 실패하면 안 됨 (#890)");
+            assert_eq!(
+                out.metadata().unwrap().len(),
+                0,
+                "truncate 가 기존 내용을 지우지 않음 (#890)"
+            );
+        }
+
+        // 링크 자리는 거부하고 링크 대상을 절단하지 않는다.
+        let target = dir.join("target.txt");
+        fs::write(&target, "keep-me").unwrap();
+        let link = dir.join("link");
+        make_file_symlink(&target, &link);
+        let err = open_no_follow(&link, create_truncate())
+            .expect_err("링크 자리에서 create+truncate 를 따라가면 안 됨 (#890)");
+        assert!(is_link_error(&err), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me", "링크 대상이 절단됨 (#890)");
+
+        // 링크 자리를 정리하는 호출은 링크만 지우고 새 파일을 만든다.
+        {
+            let mut out = open_no_follow_replacing_link(&link, create_truncate())
+                .expect("링크 자리 교체가 실패하면 안 됨 (#890)");
+            out.write_all(b"new").unwrap();
+        }
+        assert!(
+            !fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            "링크 자리가 새 파일로 바뀌어야 함 (#890)"
+        );
+        assert_eq!(fs::read(&link).unwrap(), b"new");
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me", "링크 대상이 바뀜 (#890)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_mode_roundtrips_writable_and_readonly_without_following_links() {
+        let dir = temp_dir("mode");
+        let f = dir.join("a.txt");
+        fs::write(&f, "x").unwrap();
+        set_file_mode_no_follow(&f, 0o444).unwrap();
+        assert_eq!(file_mode(&fs::metadata(&f).unwrap()) & 0o222, 0);
+        set_file_mode_no_follow(&f, 0o644).unwrap();
+        assert_ne!(file_mode(&fs::metadata(&f).unwrap()) & 0o222, 0);
+
+        // 링크를 따라 권한을 바꾸지 않는다: 링크 경로 적용은 거부되고 대상 모드는 그대로다.
+        let target = dir.join("target.txt");
+        fs::write(&target, "data").unwrap();
+        set_file_mode_no_follow(&target, 0o444).unwrap();
+        let link = dir.join("link.txt");
+        make_file_symlink(&target, &link);
+        assert!(
+            set_file_mode_no_follow(&link, 0o644).is_err(),
+            "링크 경로에 권한을 적용하면 안 됨 (#890)"
+        );
+        assert_eq!(
+            file_mode(&fs::metadata(&target).unwrap()) & 0o222,
+            0,
+            "링크 대상의 권한이 바뀜 (#890)"
+        );
+        prepare_removal(&link).unwrap();
+        assert_eq!(
+            file_mode(&fs::metadata(&target).unwrap()) & 0o222,
+            0,
+            "prepare_removal 이 링크 대상의 권한을 바꿈 (#890)"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+
+        // 핸들 적용도 동작한다(Windows에서도 속성 권한이 있는 핸들).
+        let handle = open_nofollow_for_attrs(&f).unwrap();
+        set_file_mode_handle(&handle, 0o444).unwrap();
+        assert_eq!(file_mode(&fs::metadata(&f).unwrap()) & 0o222, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_link_error_only_classifies_link_rejections() {
+        #[cfg(unix)]
+        {
+            assert!(is_link_error(&std::io::Error::from_raw_os_error(libc::ELOOP)));
+            assert!(!is_link_error(&std::io::Error::from_raw_os_error(libc::EACCES)));
+            assert!(!is_link_error(&std::io::Error::from_raw_os_error(libc::ENOENT)));
+        }
+        #[cfg(windows)]
+        {
+            assert!(is_link_error(&reparse_error(Path::new("x"))));
+            assert!(!is_link_error(&std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unrelated"
+            )));
+            assert!(!is_link_error(&std::io::Error::from_raw_os_error(5)));
+        }
     }
 }
