@@ -125,8 +125,38 @@ fn caps_laws(with_header: bool) -> String {
     format!("{}\n{}\n", parent, dec)
 }
 
-/// 머리말 빈 호를 건너뛰어도 `caps.jsonl` 은 머리말 호가 없는 같은 법령의 #867 출력과
-/// 바이트까지 같다.
+/// 빈 `no: 0` 호라도 첫 자리가 아니거나 삭제 표시가 있으면 머리말 자리가 아니므로 거부한다.
+#[test]
+fn issue964_empty_no_zero_ho_not_first_or_deleted_is_rejected() {
+    let not_first = json!({
+        "id": "A964", "name": "시험법", "kind": "법률", "context": false,
+        "articles": [{"code": 1000, "title": "목적", "deleted": false, "text": "제1조(목적)",
+            "paras": [{"no": 1, "text": "", "deleted": false,
+                "items": [
+                    {"no": 1000, "text": "1. 내용", "subs": []},
+                    {"no": 0, "text": "", "subs": []}
+                ]}]}],
+        "annexes": []
+    });
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| Law::from_value(&not_first))).is_err(),
+        "첫 자리가 아닌 빈 호 no 0 을 받아들임"
+    );
+    let deleted = json!({
+        "id": "A964", "name": "시험법", "kind": "법률", "context": false,
+        "articles": [{"code": 1000, "title": "목적", "deleted": false, "text": "제1조(목적)",
+            "paras": [{"no": 1, "text": "", "deleted": false,
+                "items": [{"no": 0, "text": "", "subs": [], "deleted": true}]}]}],
+        "annexes": []
+    });
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| Law::from_value(&deleted))).is_err(),
+        "삭제 표시가 있는 빈 호 no 0 을 받아들임"
+    );
+}
+
+/// 머리말 빈 호를 건너뛰어도 `caps.jsonl`·`Caps.lean`·`fines` 출력은 머리말 호가 없는
+/// 같은 법령(하위 규정 포함)의 #867 출력과 바이트까지 같다.
 #[test]
 fn issue964_caps_jsonl_identical_with_and_without_header_ho() {
     let d = tmpdir("caps");
@@ -139,25 +169,21 @@ fn issue964_caps_jsonl_identical_with_and_without_header_ho() {
     for (tag, inp) in [("with", &with_p), ("without", &without_p)] {
         let out = d.join(tag);
         std::fs::create_dir_all(&out).unwrap();
-        let o = run(&[
-            "caps",
-            "--laws",
-            inp.to_str().unwrap(),
-            "--out",
-            out.to_str().unwrap(),
-            "--no-lean",
-        ]);
+        let o = run(&["caps", "--laws", inp.to_str().unwrap(), "--out", out.to_str().unwrap()]);
         assert_eq!(o.code, Some(0), "{tag}: caps 실패 stdout={} stderr={:?}", o.stdout, o.stderr);
         assert!(o.stdout.contains("\"pairs\": 1"), "{tag}: 짝이 하나가 아님: {}", o.stdout);
         let caps = std::fs::read(out.join("caps.jsonl")).unwrap();
         assert!(!caps.is_empty(), "{tag}: caps.jsonl 이 비어 있음");
-        outputs.push(caps);
+        let lean = std::fs::read(out.join("lean/KLawC/Caps.lean")).unwrap();
+        assert!(!lean.is_empty(), "{tag}: Caps.lean 이 비어 있음");
+        let f = run(&["fines", "--laws", inp.to_str().unwrap()]);
+        assert_eq!(f.code, Some(0), "{tag}: fines 실패 stdout={} stderr={:?}", f.stdout, f.stderr);
+        outputs.push((caps, lean, f.stdout));
     }
     assert_eq!(
         outputs[0], outputs[1],
-        "머리말 빈 호가 caps.jsonl 바이트를 바꿈\nwith={:?}\nwithout={:?}",
-        String::from_utf8_lossy(&outputs[0]),
-        String::from_utf8_lossy(&outputs[1])
+        "머리말 빈 호가 caps.jsonl·Caps.lean·fines 출력을 바꿈\nwith={:?}\nwithout={:?}",
+        outputs[0], outputs[1]
     );
 }
 

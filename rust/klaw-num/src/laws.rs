@@ -254,7 +254,7 @@ impl Law {
                 let mut items = Vec::new();
                 let mut skipped_empty_header = 0usize;
                 let mut seen_items: HashSet<i64> = HashSet::new();
-                for it in arr(p.get("items"), "항 items") {
+                for (idx, it) in arr(p.get("items"), "항 items").iter().enumerate() {
                     let ino = i_of(it.get("no"), "호 번호");
                     let itext = s_of(it.get("text"), "호 text");
                     let isubs: Vec<Sub> = arr(it.get("subs"), "호 subs")
@@ -264,10 +264,12 @@ impl Law {
                             deleted: truthy(s.get("deleted")),
                         })
                         .collect();
+                    let idel = truthy(it.get("deleted"));
                     // #964: 행정규칙 조문 본문을 줄머리 번호로 나눌 때 첫 호 앞 머리말 조각이
-                    // `no: 0`, 빈 text·subs 인 호로 들어온다. 이는 호가 아니라 머리말 자리이므로 건너뛴다.
+                    // `no: 0`, 빈 text·subs 인 호로 들어온다. 이는 호가 아니라 머리말 자리이므로
+                    // 첫 자리에서만 건너뛴다. 첫 자리가 아니거나 삭제 표시가 있는 빈 `no: 0` 호와
                     // 글이 있는 `no < 1000` 호는 #867 대로 거부한다.
-                    if ino == 0 && itext.is_empty() && isubs.is_empty() {
+                    if idx == 0 && ino == 0 && itext.is_empty() && isubs.is_empty() && !idel {
                         skipped_empty_header += 1;
                         continue;
                     }
@@ -275,7 +277,6 @@ impl Law {
                     if ino < 1000 {
                         panic!("호 번호(no)가 표현할 수 없는 위치다: {}", ino);
                     }
-                    let idel = truthy(it.get("deleted"));
                     if !deleted
                         && !skeleton_skip
                         && !idel
