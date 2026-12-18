@@ -2465,7 +2465,7 @@ fn alt_laws(t: &T, pos: usize, named: &[(usize, String)], own: &str) -> Vec<Stri
             out.push(nm.to_string());
         }
     }
-    out.truncate(4);
+    // 후보를 임의 개수로 자르지 않는다 (#846): 잘린 후보는 소비자(check_ref)가 아예 시도할 수 없다.
     out
 }
 
@@ -4366,7 +4366,10 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                     }
                     if defaulted {
                         let alts = alt_laws(&t, m_start, &named, &own);
-                        mk.refs[ri].extra.push(Extra::Alts(alts));
+                        // 후보가 없으면 빈 `alts: []` 를 직렬화하지 않는다 (#846).
+                        if !alts.is_empty() {
+                            mk.refs[ri].extra.push(Extra::Alts(alts));
+                        }
                     } else if paren_amb {
                         mk.refs[ri].extra.push(Extra::Alts(vec![own.clone()]));
                         mk.refs[ri].extra.push(Extra::Amb("paren_list"));

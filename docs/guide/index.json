@@ -350,8 +350,8 @@
     },
     {
       "basis_commit": {
-        "en": "ce7a4196eceb",
-        "ko": "ce7a4196eceb"
+        "en": "75e000beaa1b",
+        "ko": "75e000beaa1b"
       },
       "files": {
         "en": "docs/guide/en/07-structure-checks.md",
@@ -691,8 +691,8 @@
     },
     {
       "basis_commit": {
-        "en": "6169bc8",
-        "ko": "6169bc8"
+        "en": "75e000beaa1b",
+        "ko": "75e000beaa1b"
       },
       "files": {
         "en": "docs/guide/en/13-grades-and-outputs.md",

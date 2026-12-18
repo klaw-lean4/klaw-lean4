@@ -16,10 +16,12 @@
 | `ymd`, `last_amend_date`, `detc_check(dirs, laws, snapshot)` | `ymd`, `last_amend_date`(법령을 읽을 때 조마다 계산), `detc_file` + `glob_xml` |
 | `days_in`, `text_signals`, `_SIG_*` 정규식, `_SIG_MSG`, `_CIRC_NO`, `_first_gap`, `signal_faults(laws)` (#142) | `src/signals.rs` 의 같은 이름(법령을 읽을 때, 본문을 버리기 전에 법령마다 계산) |
 
-`check` 가 인용 dict 를 고치는 것도 그대로 합니다: `status`(`external`/`ok`/`fault`)를 끝에 붙이고,
+`check` 가 인용 dict 를 고치는 것도 그대로 합니다: `status`(`external`/`ok`/`fault`/`unverifiable`)를 끝에 붙이고,
 `alts` 로 다른 법령에서 찾으면 `dst`·`dst_name` 을 제자리에서 바꾸고 `status_note: "ok_ambig"` 를 붙입니다.
-파이썬에서 준용 목록(`junyong`)의 항목은 `refs` 의 dict 와 **같은 객체**라서 이 변경이 준용 그래프에도 들어갑니다.
-그래서 준용은 refs 안의 위치(`--junyong-idx`)로 받습니다.
+기본 대상이 그대로 해소되더라도 생산자가 `amb` 표시(괄호 안 사슬 인용의 모호함 등)를 남겼으면 `status_note: "ok_ambig"` 를 붙여 확실한 인용과 구분합니다(#846). `alts` 는 목록 끝까지 차례로 시도합니다.
+준용 목록(`junyong`)의 항목은 `refs` 의 dict 와 **같은 객체**라서 이 변경이 준용 그래프에도 들어갑니다.
+그래서 준용은 refs 안의 위치(`--junyong-idx`)로 받습니다. 준용 순환 그래프의 꼭짓점은 `klaw-sem` 전파와 같은
+`(법령, 조, 항, 호)` 이고, 자기 자신으로 돌아오는 간선도 순환으로 남깁니다(#846).
 
 문언 신호(`signal_faults`, M: `citeOrder`, `invalidDate`, `repeatedWord`, `paraJump`, `itemJump`)는 `check` 처럼
 중복 조문 결함 바로 뒤, 인용 결함 앞에 씁니다. 부칙 신호는 `parse_law_xml` 이 모든 부칙 본문에서 미리 뽑아 둔
@@ -60,8 +62,12 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 - `--faults-out`: `stage_check` 가 쓰는 `faults.jsonl` 과 같은 줄들(검사 결함 뒤에 헌재결정례 결함).
 - `--refs-out`: `check` 가 고친 뒤의 `refs`(뒤 단계 `emit` 등이 `status` 를 본다).
 - `--ok-out`: `ok` 목록(= `status == "ok"` 인 refs, 차례 그대로).
-- `--stats-out`: `{"laws","refs","refs_external","refs_ok","junyong","check_faults","detc_seen","detc_faults",
-  "detc_unreadable","detc_skipped","junyong_idx_dups","detc_dup_dirs","laws_duplicate_ids"}`.
+- `--stats-out`: `{"laws","refs","refs_external","refs_ok","refs_fault","refs_unverifiable","refs_ambig","junyong",
+  "check_faults","detc_seen","detc_faults","detc_unreadable","detc_skipped","junyong_idx_dups","detc_dup_dirs",
+  "laws_duplicate_ids","deleg"}`.
+  `refs_ok`·`refs_ambig` 은 `status == "ok"` 인 인용과 그중 `status_note: "ok_ambig"` 인 인용 수이고, `refs_fault`·`refs_unverifiable`·
+  `refs_external` 은 나머지 상태별 수입니다. `check_faults` 는 `--faults-out` 에 쓴 모든 결함 줄 수(헌재결정례 결함 포함)입니다.
+  `deleg` 는 `{"rows","decree","received","unreceived","no_child","child_context","other"}` 로, 대통령령 위임의 수신·미수신·시행령 부재(문맥 전용 포함)·그 밖의 위임 행 수를 나눠 셉니다. 모두 행 수 기준이라 `decree == received + unreceived + no_child` 이고(`child_context` 는 `no_child` 의 부분집합), 중복 위임 행도 `unreceived` 에는 행 수대로 셉니다(결함만 한 건으로 접음). 같은 조·항의 중복 위임 행은 `delegationUnreceived` 결함 한 건으로 접고, 같은 위치·같은 별표를 가리키는 중복 별표 인용도 `danglingAnnex` 한 건으로 접습니다(#846).
   `detc_seen` 이 `detc_check` 의 두 번째 반환값이고, `detc_unreadable`(읽지 못한 파일)·`detc_skipped`(숨김·대문자 확장자 등)은
   침묵으로 사라지지 않도록 따로 셉니다 (#766).
 
@@ -81,6 +87,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   번호 칸(`src_art`·`dst_art`·`art`·`para`·`item` 등)은 0 이상 정수만 받습니다(외부 인용 `dst: null` 포함). `src` 및 별표·위임의 `to` 는 문자열,
   법령 `articles` 는 필수입니다. `addendum_date` 목록이나 큰 음수 번호처럼 옮기지 못하는 값은 패닉(101) 대신 명시 오류(2)입니다.
   건너뛰는 행(대통령령 위임이 아닌 위임 행, 하위법령으로 위임된 별표 행)은 `to` 말고 다른 칸을 요구하지 않습니다.
+  대통령령이 아닌 위임 행은 검사하지 않는 대신 `stats.deleg.other` 로 셉니다.
 
 메모리: 법령은 한 줄씩 읽어 검사에 쓰는 뼈대(조·항·호·목 번호, 삭제 표시, 시행일, 별표 번호, 부칙에서 뽑은 조 번호)만
 남기고 본문은 버립니다. 인용·위임·별표 인용은 8192줄씩 읽어 rayon 으로 처리하고 바로 씁니다. 끝까지 들고 있는 것은
@@ -102,12 +109,10 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
 
 ## 맞춘 파이썬 의미 (함정)
 
-- **준용 순환의 차례**: 파이썬 `check` 는 준용 간선을 `defaultdict(set)` 에 담고 `analysis.sccs` 가 그 `set` 을 돕니다.
-  꼭짓점이 `(str, int, int)` 튜플이라 `set` 차례가 문자열 해시(PYTHONHASHSEED, 파이프라인은 고정하지 않음)에 따라
-  실행마다 바뀝니다. 그래서 파이썬 자신도 `junyongCycle` 결함의 **차례, `msg` 안 꼭짓점 차례, `law`·`art`(scc[0])** 가
-  실행마다 다릅니다. 어떤 꼭짓점 모임이 순환인지는 같습니다. Rust 는 `set` 을 넣은 차례로 돕니다(결정적).
-  `compare.py` 는 이 묶음만 순환마다 꼭짓점 목록을 정렬한 모음으로 견주고, `law`·`art`·`law_name` 이 그 순환의
-  꼭짓점인지 따로 확인합니다. 나머지는 모두 바이트까지 같습니다.
+- **준용 순환의 차례**: 준용 간선을 넣은 차례로 돌아 결정적입니다. 꼭짓점은 `(법령, 조, 항, 호)` 로,
+  `klaw-sem` 전파의 순환 판정과 같은 단위입니다(#846). 자기 자신으로 돌아오는 간선도 순환으로 보고, 호 단위로만
+  다른 호를 거치는 간선은 접지 않습니다. `junyongCycle` 결함에는 대표 꼭짓점의 `law`·`art`·`item` 과 실제 간선을
+  따라간 고리(`msg`)가 실립니다.
 - **같은 객체**: `junyong` ⊂ `refs`(같은 dict). `alts` 로 바뀐 `dst` 가 준용 그래프에 들어갑니다.
 - **dict 차례**: 같은 ID 의 법령이 둘이면 `byid`·`idx`·`have` 는 나중 것, `byname`·`byname_chk` 는 이름이 같은 나중 것.
   중복 조문·부칙 검사는 `idx[l["id"]]`(나중 법령의 조 표)를 봅니다. `idx` 의 조 차례는 처음 나온 차례.

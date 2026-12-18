@@ -500,6 +500,8 @@ fn read_briefs(path: &str) -> Result<Vec<LawBrief>, String> {
 }
 
 /// refs JSONL → (src, dst). 비문자 값은 오류다(침묵 `None` 변환 금지, #760).
+/// `status` 가 있는 검사 뒤 인용은 `ok` 만 사슬 간선으로 읽는다 (#846).
+/// 결함(`fault`)·검증 불가(`unverifiable`)·외부(`external`) 인용이 상위법 간선과 빈도 가중치에 들어가지 않게 한다.
 fn ref_pairs(path: &str) -> Result<Vec<(Option<String>, Option<String>)>, String> {
     let file = File::open(path).map_err(|e| format!("refs {path}: {e}"))?;
     let mut out = vec![];
@@ -517,7 +519,21 @@ fn ref_pairs(path: &str) -> Result<Vec<(Option<String>, Option<String>)>, String
                 Some(x) => Err(format!("refs {}:{}: {k} 가 문자열이 아닙니다: {x}", path, n + 1)),
             }
         };
-        out.push((g("src")?, g("dst")?));
+        let pair = (g("src")?, g("dst")?);
+        match v.get("status") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(st)) => match st.as_str() {
+                "ok" => {}
+                "fault" | "unverifiable" | "external" => continue,
+                other => {
+                    return Err(format!("refs {}:{}: 알 수 없는 인용 status: {:?}", path, n + 1, other))
+                }
+            },
+            Some(x) => {
+                return Err(format!("refs {}:{}: status 가 문자열이 아닙니다: {x}", path, n + 1))
+            }
+        }
+        out.push(pair);
     }
     Ok(out)
 }
@@ -1108,6 +1124,8 @@ fn cmd_run(o: Opts) {
     }
 
     // 준용 전파 대상 법령 집합을 미리 계산해 run_sem 단일 패스 중에 함께 수집한다 (별도 5번째 파일 재스캔 제거).
+    // 버린 간선 수는 표준 오류 경고로만 남기지 않고 coverage.json 에도 적는다 (#846).
+    let mut jy_edge_stats: Option<Value> = None;
     let jy_edges_opt: Option<Vec<Value>> = o.get("junyong").map(|jp| {
         let jy = read_jsonl(jp).unwrap_or_else(|e| die(&format!("junyong: {e}")));
         let byid: HashSet<String> = briefs
@@ -1118,6 +1136,13 @@ fn cmd_run(o: Opts) {
         let (edges, erep) =
             junyong::edges_reported(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
         erep.warn();
+        jy_edge_stats = Some(json!({
+            "rows": jy.len(),
+            "kept": edges.len(),
+            "no_subs": erep.no_subs,
+            "outside": erep.outside,
+            "cyclic": erep.cyclic
+        }));
         edges
     });
     let need_src: HashSet<String> = jy_edges_opt
@@ -1414,7 +1439,12 @@ fn cmd_run(o: Opts) {
     }
 
     // 4. coverage
-    let rep = coverage(&total, &errors, &version, knp.is_some()).unwrap_or_else(|e| die(&e));
+    let mut rep = coverage(&total, &errors, &version, knp.is_some()).unwrap_or_else(|e| die(&e));
+    if let Some(js) = &jy_edge_stats {
+        if let Some(ro) = rep.as_object_mut() {
+            ro.insert("junyong_edges".into(), js.clone());
+        }
+    }
     if let Some(p) = o.get("coverage") {
         write_file(p, &pyjson::indent1(&rep));
     }
