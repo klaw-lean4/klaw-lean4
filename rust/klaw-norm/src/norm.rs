@@ -889,7 +889,10 @@ fn same_art_override_targets(spec: &Norm, target: &Norm) -> bool {
 /// 예외 표지 문구를 가지며, 위치가 본칙 바로 뒤 인접 항이거나 인접 조다.
 /// 진짜 충돌을 숨기지 않기 위해 무조건 반대 양상이나 떨어진 조문은 간선으로 만들지 않는다.
 fn exception_of(general: &Norm, spec: &Norm) -> bool {
-    if general.law != spec.law || is_pos(&general.modal) == is_pos(&spec.modal) {
+    if general.law != spec.law
+        || general.art <= 0
+        || is_pos(&general.modal) == is_pos(&spec.modal)
+    {
         return false;
     }
     let conditional =
@@ -897,22 +900,56 @@ fn exception_of(general: &Norm, spec: &Norm) -> bool {
     if !conditional {
         return false;
     }
-    let marker = ["다음 각 호", "경우에는", "때에는", "다만", "예외", "제외하고", "불구하고"]
+    // 명시 특칙 문구가 있으면 그 문구가 가리키는 조문이 예외의 상대다.
+    // 다른 조문을 가리키는 특칙을 인접하다는 이유만으로 이 본칙의 예외로 가로채지 않는다.
+    if !spec.overrides.is_empty()
+        && override_targets_other(spec, general, true).is_none()
+        && !(general.art == spec.art && same_art_override_targets(spec, general))
+    {
+        return false;
+    }
+    // 부정 표현("예외 없이"·"예외가 없이" 등 공백 변형 포함)은 반대 뜻이다.
+    // 강한·약한 표지 판정 전에 지우고, 부정 표현이 있으면 약한 표지("경우에는"·"때에는")도
+    // 인정하지 않는다. 약한 표지만 원문을 보면 본칙이 무조건일 때
+    // "예외 없이 … 경우에는"이 예외 간선으로 되살아난다.
+    let text_ws = strip_all_ws(&spec.text);
+    let has_neg = text_ws.contains("예외없이")
+        || text_ws.contains("예외가없이")
+        || text_ws.contains("예외는없이");
+    let text_no_neg = text_ws
+        .replace("예외가없이", "")
+        .replace("예외는없이", "")
+        .replace("예외없이", "");
+    // 강한 표지는 그 자체로 예외 구조를 가리킨다.
+    let strong = ["다음각호", "다만", "예외", "제외하고", "불구하고"]
         .iter()
-        .any(|m| spec.text.contains(m));
-    if !marker {
+        .any(|m| text_no_neg.contains(m));
+    // 약한 표지("경우에는"·"때에는")는 조건부 규범 대부분에 있어, 본칙도 조건부이면
+    // 독립 제한·실제 충돌과 구별되지 않는다. 본칙이 무조건이거나 예외 원자·단서 역할이
+    // 따로 있을 때만 인정한다.
+    let weak = !has_neg && (text_no_neg.contains("경우에는") || text_no_neg.contains("때에는"));
+    let weak_ok = weak
+        && ((general.conds.is_empty() && general.excs.is_empty())
+            || !spec.excs.is_empty()
+            || spec.role == "proviso");
+    if !strong && !weak_ok {
         return false;
     }
     if general.art == spec.art {
         // 같은 조: 예외는 본칙 바로 다음 항
-        return general.para_num > 0 && spec.para_num == general.para_num + 1;
+        return general.para_num > 0
+            && general.para_num.checked_add(1) == Some(spec.para_num);
     }
-    // 인접 조: 제N조 -> 제N+1조 (코드 +1000) 또는 제N조의M -> 제N조의M+1 (코드 +1).
+    // 인접 조: 뒤 조의 첫 항(또는 항 없음)만 본칙 바로 뒤로 본다.
+    if spec.para_num > 1 {
+        return false;
+    }
+    // 제N조 -> 제N+1조 (코드 +1000) 또는 제N조의M -> 제N조의M+1 (코드 +1).
     // 가지번호 있는 조(제N조의M)에 +1000 을 적용하면 제N+1조의M 이 되어 인접 조가 아니다.
     if general.art % 1000 == 0 {
-        spec.art == general.art + 1000
+        general.art.checked_add(1000) == Some(spec.art)
     } else {
-        spec.art == general.art + 1 && spec.art % 1000 != 0
+        general.art.checked_add(1) == Some(spec.art) && spec.art % 1000 != 0
     }
 }
 
@@ -1843,6 +1880,79 @@ mod tests {
             resolved_detail(&a, &b).map(|r| r.kind),
             Some(ResolvedKind::Override { spec_is_a: true })
         );
+    }
+
+    #[test]
+    fn exception_rejects_override_targeting_other_article_933() {
+        // 제6조가 "제1조에도 불구하고"인 특칙이면 제5조의 예외로 가로채지 않는다.
+        let mut g = mk_norm("OBL", &[], &[]);
+        g.law = "\"L1\"".into();
+        g.art = 5000;
+        g.para_num = 1;
+        let mut s = mk_norm("PROH", &[("사유", false)], &[]);
+        s.law = "\"L1\"".into();
+        s.art = 6000;
+        s.para_num = 1;
+        s.text = "제1조에도 불구하고 허가할 수 없다".into();
+        s.overrides = vec!["제1조에도 불구하고".into()];
+        assert!(!exception_of(&g, &s));
+        // 같은 문구가 본칙을 가리키면 간선이다.
+        s.text = "제5조에도 불구하고 허가할 수 없다".into();
+        s.overrides = vec!["제5조에도 불구하고".into()];
+        assert!(exception_of(&g, &s));
+    }
+
+    #[test]
+    fn exception_weak_marker_and_adjacent_article_bounds_933() {
+        // 본칙도 조건부이고 약한 표지뿐이면 독립 제한·실제 충돌과 구별되지 않는다.
+        let mut g = mk_norm("OBL", &[("A", false)], &[]);
+        g.law = "\"L1\"".into();
+        g.art = 5000;
+        g.para_num = 1;
+        g.text = "A인 경우에는 하여야 한다".into();
+        let mut s = mk_norm("PROH", &[("B", false)], &[]);
+        s.law = "\"L1\"".into();
+        s.art = 5000;
+        s.para_num = 2;
+        s.text = "B인 경우에는 할 수 없다".into();
+        assert!(!exception_of(&g, &s));
+        // 강한 표지(띄어쓰기 없는 "다음 각호")면 간선이다.
+        s.text = "다음 각호의 어느 하나에 해당하면 할 수 없다".into();
+        assert!(exception_of(&g, &s));
+        // "예외 없이"는 예외 표지가 아니다.
+        s.text = "예외 없이 B인 경우에는 할 수 없다".into();
+        assert!(!exception_of(&g, &s));
+        // 본칙이 무조건이어도 부정 표현(공백 변형 포함)은 약한 표지와 함께 예외가 아니다.
+        let mut g0 = mk_norm("OBL", &[], &[]);
+        g0.law = "\"L1\"".into();
+        g0.art = 5000;
+        g0.para_num = 1;
+        let mut s0 = mk_norm("PROH", &[("B", false)], &[]);
+        s0.law = "\"L1\"".into();
+        s0.art = 5000;
+        s0.para_num = 2;
+        for neg in [
+            "예외 없이 B인 경우에는 할 수 없다",
+            "예외  없이 B인 경우에는 할 수 없다",
+            "예외가 없이 B인 경우에는 할 수 없다",
+        ] {
+            s0.text = neg.into();
+            assert!(!exception_of(&g0, &s0), "부정 표현을 표지로 읽음: {neg}");
+        }
+        // 부정 표현이 없으면 본칙 무조건 + 약한 표지로 간선이다.
+        s0.text = "B인 경우에는 할 수 없다".into();
+        assert!(exception_of(&g0, &s0));
+        // 인접 조라도 뒤 조의 셋째 항은 본칙 바로 뒤가 아니다.
+        s.art = 6000;
+        s.para_num = 3;
+        s.text = "다음 각 호의 경우에는 할 수 없다".into();
+        assert!(!exception_of(&g, &s));
+        s.para_num = 1;
+        assert!(exception_of(&g, &s));
+        // 조 코드 0은 제1조와 인접 조가 아니다.
+        g.art = 0;
+        s.art = 1000;
+        assert!(!exception_of(&g, &s));
     }
 
     #[test]

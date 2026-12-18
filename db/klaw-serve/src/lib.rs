@@ -93,6 +93,65 @@ pub struct VerifyFinding {
     /// 충돌 상대 조항 표기. 스토어 `StoredConflict.art_b` 보존 (#918).
     #[serde(default)]
     pub art_b: String,
+    /// 표시 동일 발견이 몇 건 합쳐졌는지 (#930). 1이면 중복 없음.
+    #[serde(default = "default_merged_count")]
+    pub merged_count: u64,
+}
+
+fn default_merged_count() -> u64 {
+    1
+}
+
+/// 표시·상세가 완전히 같은 발견을 하나로 합친다 (#930).
+///
+/// 스토어 충돌 레코드는 규범 쌍 witness 단위라, 같은 조항 쌍 충돌이
+/// witness 번호만 달라 수십 건 반복될 수 있다(예: 방위산업기술 보호지침
+/// 제28조 제1항↔제2항 28건). 스냅샷 날짜·법령·상대·종류·등급·요약·
+/// 조항 쌍이 모두 같으면 첫 건만 남기고 `merged_count`에 원본 건수를
+/// 누적한다. 입력 `merged_count`는 0일 수 있어(스냅샷 JSON) 건마다
+/// 최소 1로 정규화하고, 누적은 포화 덧셈으로 거대값 랩·패닉을 막는다.
+/// 합친 뒤 id는 1부터 다시 매긴다(상세 조회는 이 id 기준).
+pub fn dedup_findings(findings: Vec<VerifyFinding>) -> Vec<VerifyFinding> {
+    let mut out: Vec<VerifyFinding> = Vec::with_capacity(findings.len());
+    let mut index: std::collections::HashMap<
+        (
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+        usize,
+    > = std::collections::HashMap::new();
+    for mut f in findings {
+        f.merged_count = f.merged_count.max(1);
+        let key = (
+            f.snap_date.clone(),
+            f.law_id.clone(),
+            f.peer_law_id.clone(),
+            f.finding_kind.clone(),
+            f.grade.clone(),
+            f.summary.clone(),
+            f.art_a.clone(),
+            f.art_b.clone(),
+        );
+        match index.get(&key) {
+            Some(&i) => {
+                out[i].merged_count = out[i].merged_count.saturating_add(f.merged_count);
+            }
+            None => {
+                index.insert(key, out.len());
+                out.push(f);
+            }
+        }
+    }
+    for (i, f) in out.iter_mut().enumerate() {
+        f.id = (i + 1) as u64;
+    }
+    out
 }
 
 /// 발견 상세의 충돌 한쪽 위치와 조문 원문 (#918).
@@ -3062,6 +3121,7 @@ impl ServeState {
                 summary: c.summary,
                 art_a: c.art_a,
                 art_b: c.art_b,
+                merged_count: 1,
             });
         }
         if let Some(Plane2Backend::Snapshot(snap)) = &plane2 {
@@ -3069,6 +3129,8 @@ impl ServeState {
                 findings = snap.findings.clone();
             }
         }
+        // 표시 동일 발견 중복 합치기 (#930)
+        let findings = dedup_findings(findings);
 
         let mut abrv_to_law_id = BTreeMap::new();
         for a in load_abbreviations_if_present(store_dir, &manifest) {
@@ -4568,19 +4630,77 @@ fn handle_request_inner(
             if let Some(job_id) = rest.strip_suffix("/cancel") {
                 let mut jobs = state.portal_jobs.write().unwrap();
                 let now = chrono_like_now();
+                let mut found = false;
+                let mut prev_status = String::new();
+                let mut lease_owner: Option<String> = None;
                 for j in jobs.iter_mut() {
-                    if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
-                        if let Some(obj) = j.as_object_mut() {
+                    if j.get("job_id").and_then(|v| v.as_str()) != Some(job_id) {
+                        continue;
+                    }
+                    found = true;
+                    if let Some(obj) = j.as_object_mut() {
+                        prev_status = obj
+                            .get("status")
+                            .or_else(|| obj.get("state"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        lease_owner = obj
+                            .get("worker")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        // 끝난 작업은 바꾸지 않는다. 완료 결과를 취소로 덮으면 결과가 사라진다 (#939).
+                        if !matches!(prev_status.as_str(), "completed" | "failed" | "cancelled") {
                             obj.insert("state".into(), json!("cancelled"));
                             obj.insert("status".into(), json!("cancelled"));
                             obj.insert("updated_at".into(), json!(now));
                         }
-                        drop(jobs);
-                        state.notify_workers_changed();
-                        return HttpResponse::json(200, &json!({ "ok": true, "job_id": job_id }));
+                    }
+                    break;
+                }
+                drop(jobs);
+                if !found {
+                    return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
+                }
+                match prev_status.as_str() {
+                    "cancelled" => {
+                        return HttpResponse::json(
+                            200,
+                            &json!({ "ok": true, "job_id": job_id, "idempotent": true }),
+                        );
+                    }
+                    "completed" | "failed" => {
+                        return HttpResponse::err(
+                            409,
+                            "already_finished",
+                            format!("이미 끝난 작업은 취소할 수 없음: {job_id} ({prev_status})"),
+                        );
+                    }
+                    _ => {}
+                }
+                // 실행 중이던 작업이면 소유 워커의 lease 를 여기서 반납한다. 뒤에 오는 결과
+                // 보고는 멱등 처리되어 반납하지 않으므로, 여기서 하지 않으면 영영 남는다 (#939).
+                if matches!(prev_status.as_str(), "running" | "leased") {
+                    if let Some(wid) = lease_owner {
+                        let mut workers = state.portal_workers.write().unwrap();
+                        let released = match workers.get_mut(&wid) {
+                            Some(node) if node.active_leases > 0 => {
+                                node.active_leases -= 1;
+                                true
+                            }
+                            _ => false,
+                        };
+                        drop(workers);
+                        if released {
+                            state
+                                .metrics
+                                .worker_leases_released_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
-                return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
+                state.notify_workers_changed();
+                return HttpResponse::json(200, &json!({ "ok": true, "job_id": job_id }));
             }
             if let Some(job_id) = rest.strip_suffix("/result") {
                 let payload: serde_json::Value = match serde_json::from_slice(body) {
@@ -4626,6 +4746,7 @@ fn handle_request_inner(
                 let mut prev_status = String::new();
                 let mut lease_owner: Option<String> = None;
                 let mut duplicate = false;
+                let mut foreign = false;
                 for j in jobs.iter_mut() {
                     if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
                         if let Some(obj) = j.as_object_mut() {
@@ -4644,7 +4765,16 @@ fn handle_request_inner(
                                 prev_status.as_str(),
                                 "completed" | "failed" | "cancelled"
                             );
-                            if !duplicate {
+                            // lease 를 쥔 워커가 아닌 다른 워커의 보고는 작업을 바꾸지 않는다.
+                            // 받아들이면 소유자의 lease 가 반납되지 않고, 소유자의 진짜 결과가
+                            // 멱등 응답으로 버려진다 (#939).
+                            // worker_id 를 생략한 보고도 소유자 불일치다. 생략을 허용하면
+                            // 필드 하나 빼는 것만으로 비소유자 검사를 우회한다.
+                            foreign = !duplicate
+                                && matches!(prev_status.as_str(), "running" | "leased")
+                                && lease_owner.is_some()
+                                && req_worker_id.as_deref() != lease_owner.as_deref();
+                            if !duplicate && !foreign {
                                 obj.insert("state".into(), json!(status_str));
                                 obj.insert("status".into(), json!(status_str));
                                 obj.insert("updated_at".into(), json!(now));
@@ -4678,6 +4808,18 @@ fn handle_request_inner(
                     return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
                 };
 
+                if foreign {
+                    state
+                        .metrics
+                        .jobs_result_owner_mismatch_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HttpResponse::err(
+                        409,
+                        "lease_owner_mismatch",
+                        format!("작업 {job_id} 의 lease 소유 워커가 아님"),
+                    );
+                }
+
                 if duplicate {
                     state
                         .metrics
@@ -4694,7 +4836,6 @@ fn handle_request_inner(
                 let was_leased = matches!(prev_status.as_str(), "running" | "leased");
                 let owner_matches = match (&lease_owner, &req_worker_id) {
                     (Some(l), Some(r)) => l == r,
-                    (Some(_), None) => true,
                     _ => false,
                 };
                 if !was_leased {
@@ -4726,13 +4867,15 @@ fn handle_request_inner(
                     if let Some(wid) = wid {
                         let mut workers = state.portal_workers.write().unwrap();
                         if let Some(node) = workers.get_mut(&wid) {
-                            node.active_leases = node.active_leases.saturating_sub(1);
+                            if node.active_leases > 0 {
+                                node.active_leases -= 1;
+                                lease_released = true;
+                            }
                             if status_str == "completed" {
                                 node.completed_jobs = node.completed_jobs.saturating_add(1);
                             } else {
                                 node.failed_jobs = node.failed_jobs.saturating_add(1);
                             }
-                            lease_released = true;
                         }
                         drop(workers);
                     }
@@ -12231,6 +12374,157 @@ done
         assert_eq!(ob.jobs_queued, 0);
     }
 
+    /// heartbeat(워커들) → 작업 하나 등록 → `owner` 가 클레임. 작업 id 를 돌려준다.
+    fn lease_fixture(st: &ServeState, owner: &str, others: &[&str], shard: &str) -> String {
+        for w in std::iter::once(&owner).chain(others.iter()) {
+            let hb = format!(r#"{{"worker_id":"{w}","gpu":true,"vram_free_mb":4096}}"#);
+            assert_eq!(
+                handle_request_with_body(st, "POST", "/v1/workers/heartbeat", hb.as_bytes()).status,
+                200
+            );
+        }
+        let job = format!(r#"{{"kind":"gpu_earley_batch","shard_id":"{shard}","req_vram_mb":256}}"#);
+        assert_eq!(
+            handle_request_with_body(st, "POST", "/v1/workers/jobs", job.as_bytes()).status,
+            201
+        );
+        let claim = format!(r#"{{"worker_id":"{owner}","vram_free_mb":4096}}"#);
+        let r = handle_request_with_body(st, "POST", "/v1/workers/jobs/claim", claim.as_bytes());
+        assert_eq!(r.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn job_field(st: &ServeState, job_id: &str, key: &str) -> serde_json::Value {
+        st.build_workers_snapshot()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["job_id"] == job_id)
+            .map(|j| j[key].clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn cancel_running_job_releases_lease_and_keeps_finished_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_cancel_lease_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 4);
+
+        let job_id = lease_fixture(&st, "cancel-01", &[], "cancel-a");
+        assert_eq!(st.build_observability().worker_leases_active, 1);
+        let r = handle_request_with_body(&st, "POST", &format!("/v1/workers/jobs/{job_id}/cancel"), b"");
+        assert_eq!(r.status, 200);
+        let ob = st.build_observability();
+        assert_eq!(ob.worker_leases_active, 0, "취소가 lease 를 반납하지 않았다 (#939)");
+        assert_eq!(ob.worker_leases_released_total, 1);
+
+        // 뒤늦은 결과 보고는 멱등이고 lease 를 두 번 반납하지 않는다.
+        let late = br#"{"worker_id":"cancel-01","status":"completed"}"#;
+        let r = handle_request_with_body(&st, "POST", &format!("/v1/workers/jobs/{job_id}/result"), late);
+        assert_eq!(r.status, 200);
+        assert_eq!(job_field(&st, &job_id, "status"), "cancelled");
+        assert_eq!(st.build_observability().worker_leases_released_total, 1);
+
+        // 다시 취소하면 멱등 200.
+        let r = handle_request_with_body(&st, "POST", &format!("/v1/workers/jobs/{job_id}/cancel"), b"");
+        assert_eq!(r.status, 200);
+
+        // 완료된 작업은 취소로 덮지 않는다.
+        let done_id = lease_fixture(&st, "cancel-01", &[], "cancel-b");
+        let ok = br#"{"worker_id":"cancel-01","status":"completed","result_b64":"AA=="}"#;
+        assert_eq!(
+            handle_request_with_body(&st, "POST", &format!("/v1/workers/jobs/{done_id}/result"), ok).status,
+            200
+        );
+        let r = handle_request_with_body(&st, "POST", &format!("/v1/workers/jobs/{done_id}/cancel"), b"");
+        assert_eq!(r.status, 409);
+        assert_eq!(job_field(&st, &done_id, "status"), "completed");
+        assert_eq!(job_field(&st, &done_id, "result_b64"), "AA==");
+
+        // lease 수가 이미 0이면 취소해도 반납 메트릭을 올리지 않는다.
+        let zero_id = lease_fixture(&st, "cancel-01", &[], "cancel-c");
+        let released_before = st.build_observability().worker_leases_released_total;
+        let hb = br#"{"worker_id":"cancel-01","gpu":true,"vram_free_mb":4096,"active_leases":0}"#;
+        assert_eq!(
+            handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", hb).status,
+            200
+        );
+        assert_eq!(st.build_observability().worker_leases_active, 0);
+        let r = handle_request_with_body(
+            &st,
+            "POST",
+            &format!("/v1/workers/jobs/{zero_id}/cancel"),
+            b"",
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            st.build_observability().worker_leases_released_total,
+            released_before
+        );
+    }
+
+    #[test]
+    fn foreign_worker_result_is_rejected_without_touching_lease() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_foreign_result_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 4);
+
+        let job_id = lease_fixture(&st, "owner-01", &["thief-01"], "foreign-a");
+        let target = format!("/v1/workers/jobs/{job_id}/result");
+        let r = handle_request_with_body(
+            &st,
+            "POST",
+            &target,
+            br#"{"worker_id":"thief-01","status":"completed","summary":"x"}"#,
+        );
+        assert_eq!(r.status, 409, "소유자가 아닌 워커의 결과를 받아들였다 (#939)");
+        assert_eq!(job_field(&st, &job_id, "status"), "running");
+        assert_eq!(job_field(&st, &job_id, "worker"), "owner-01");
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_result_owner_mismatch_total, 1);
+        assert_eq!(ob.jobs_completed_total, 0);
+        assert_eq!(ob.worker_leases_active, 1);
+
+        // worker_id 를 생략한 보고도 소유자 불일치로 거부한다.
+        let r = handle_request_with_body(
+            &st,
+            "POST",
+            &target,
+            br#"{"status":"completed","summary":"anon"}"#,
+        );
+        assert_eq!(r.status, 409, "worker_id 없는 결과를 받아들였다");
+        assert_eq!(job_field(&st, &job_id, "status"), "running");
+        assert_eq!(job_field(&st, &job_id, "worker"), "owner-01");
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_result_owner_mismatch_total, 2);
+        assert_eq!(ob.jobs_completed_total, 0);
+        assert_eq!(ob.worker_leases_active, 1);
+
+        // 소유자의 진짜 결과는 그대로 받아 lease 를 반납한다.
+        let r = handle_request_with_body(
+            &st,
+            "POST",
+            &target,
+            br#"{"worker_id":"owner-01","status":"completed","summary":"ok"}"#,
+        );
+        assert_eq!(r.status, 200);
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_completed_total, 1);
+        assert_eq!(ob.worker_leases_active, 0);
+        assert_eq!(job_field(&st, &job_id, "summary"), "ok");
+    }
+
     #[test]
     fn duplicate_and_unleased_results_do_not_double_count_jobs() {
         let dir = std::env::temp_dir().join(format!(
@@ -12569,5 +12863,63 @@ done
         assert!(is_mechanical_signal_kind("delegationUnreceived"));
         assert!(!is_mechanical_signal_kind("danglingPara"));
         assert!(!is_mechanical_signal_kind("conflict"));
+    }
+
+    #[test]
+    fn dedup_findings_merges_identical_display_rows_930() {
+        let mk = |id: u64, theorem: &str, art_b: &str| VerifyFinding {
+            id,
+            snap_date: "2026-12-14".into(),
+            law_id: "방위산업기술 보호지침".into(),
+            peer_law_id: Some("방위산업기술 보호지침".into()),
+            finding_kind: "conflict".into(),
+            grade: "C".into(),
+            lean_theorem: theorem.into(),
+            summary: "허용-금지".into(),
+            art_a: "제28조 제1항".into(),
+            art_b: art_b.into(),
+            merged_count: 1,
+        };
+        let out = dedup_findings(vec![
+            mk(46, "KLawC.Checks.C0000.c45_witness", "제28조 제2항"),
+            mk(47, "KLawC.Checks.C0000.c46_witness", "제28조 제2항"),
+            mk(48, "KLawC.Checks.C0000.c47_witness", "제28조 제3항"),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, 1);
+        assert_eq!(out[0].merged_count, 2);
+        assert_eq!(out[1].id, 2);
+        assert_eq!(out[1].merged_count, 1);
+    }
+
+    #[test]
+    fn dedup_findings_normalizes_zero_and_saturates_huge_counts_930() {
+        let mk = |id: u64, merged_count: u64, snap_date: &str| VerifyFinding {
+            id,
+            snap_date: snap_date.into(),
+            law_id: "법".into(),
+            peer_law_id: None,
+            finding_kind: "conflict".into(),
+            grade: "C".into(),
+            lean_theorem: "T".into(),
+            summary: "허용-금지".into(),
+            art_a: "제1조".into(),
+            art_b: "제2조".into(),
+            merged_count,
+        };
+        // 0은 단독이어도 1로 정규화되고, 0+0 합침도 2로 센다.
+        let out = dedup_findings(vec![mk(1, 0, "2026-12-14")]);
+        assert_eq!(out[0].merged_count, 1);
+        let out = dedup_findings(vec![mk(1, 0, "2026-12-14"), mk(2, 0, "2026-12-14")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].merged_count, 2);
+        // 거대값 누적은 랩·패닉 없이 포화한다.
+        let out = dedup_findings(vec![mk(1, u64::MAX, "2026-12-14"), mk(2, 1, "2026-12-14")]);
+        assert_eq!(out[0].merged_count, u64::MAX);
+        // 스냅샷 날짜가 다르면 표시가 같아도 합치지 않는다.
+        let out = dedup_findings(vec![mk(1, 1, "2026-12-14"), mk(2, 1, "2026-12-15")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].snap_date, "2026-12-14");
+        assert_eq!(out[1].snap_date, "2026-12-15");
     }
 }
