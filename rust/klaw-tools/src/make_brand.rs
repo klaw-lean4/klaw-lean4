@@ -2,6 +2,11 @@
 //!
 //! 상징: 저울(법) + 기둥 자리의 §(조문). 수치는 넣지 않는다.
 //! 사용: `klaw-tools make-brand <out-dir>`
+//!
+//! 저장소의 `assets/*.svg`는 이 생성기 출력의 글자를 패스로 외곽선화한
+//! 배포본이다(글꼴 의존 제거). 생성기를 다시 돌린 출력(`<text>` 포함)을
+//! 그대로 `assets/`에 덮지 말고, 외곽선화한 뒤 접근성 이름(aria-label·title)과
+//! 색이 생성기와 같은지 시험(`assets_match_generator_labels_and_colors`)으로 확인한다 (#786).
 
 use std::fs;
 use std::path::Path;
@@ -23,7 +28,7 @@ fn mark(ink: &str, line: &str, accent: &str) -> String {
 pub fn logo_svg() -> String {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="klaw-lean4 logo">
-<title>klaw-lean4</title>
+<title>klaw-lean4 logo</title>
 {}
 </svg>
 "##,
@@ -37,19 +42,22 @@ pub fn banner_svg(dark: bool) -> String {
     let border = if dark { "#30363D" } else { "#D0D7DE" };
     let fg = if dark { "#E6EDF3" } else { "#1B2536" };
     let sub = if dark { "#9198A1" } else { "#59636E" };
+    // 어두운 타일 안 상징은 금색 #C9A227, 흰 배경 위 강조 막대는 대비
+    // 4.9:1(WCAG AA 4.5:1 이상)인 어두운 금색을 쓴다 (#786).
     let acc = "#C9A227";
+    let acc_bar = if dark { "#C9A227" } else { "#8A6D1B" };
     let inktile = if dark { "#1F2A3C" } else { "#1B2536" };
     let x0 = 200.0;
     let ty = 55.0;
     let tx = x0 + 150.0 + 44.0;
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier">
-<title>klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier</title>
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="klaw-lean4 — 대한민국 법령 컴파일러 및 Lean 4 형식 검증기 (Korean Law Compiler &amp; Lean 4 Formal Verifier)">
+<title>klaw-lean4 — 대한민국 법령 컴파일러 및 Lean 4 형식 검증기 (Korean Law Compiler &amp; Lean 4 Formal Verifier)</title>
 <rect x="0.5" y="0.5" width="{}" height="{}" rx="16" fill="{bg}" stroke="{border}"/>
 <g transform="translate({x0:.2} {ty:.2}) scale(1.5)">
 {}
 </g>
-<rect x="{tx:.2}" y="{}" width="40" height="4" rx="2" fill="{acc}"/>
+<rect x="{tx:.2}" y="{}" width="40" height="4" rx="2" fill="{acc_bar}"/>
 <text x="{tx:.2}" y="{}" fill="{fg}" font-family="Inter, system-ui, sans-serif" font-size="76" font-weight="600">klaw-lean4</text>
 <text x="{tx:.2}" y="{}" fill="{sub}" font-family="Inter, system-ui, sans-serif" font-size="27">Korean Law Compiler &amp; Lean 4 Formal Verifier</text>
 </svg>
@@ -222,6 +230,42 @@ mod tests {
         let bl = banner_svg(false);
         let bd = banner_svg(true);
         assert!(bl.contains("#FFFFFF") && bd.contains("#0D1117"));
+    }
+
+    #[test]
+    fn assets_match_generator_labels_and_colors() {
+        // #786: assets/*.svg 는 외곽선화한 배포본이라 생성기 출력과 글자 단위로는
+        // 다르지만, 접근성 이름과 강조 색은 생성기와 같아야 한다.
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let logo = fs::read_to_string(assets.join("logo.svg")).unwrap();
+        assert!(logo.contains("aria-label=\"klaw-lean4 logo\""));
+        assert!(logo.contains("<title>klaw-lean4 logo</title>"));
+        assert!(!logo.contains("<text"), "배포본은 외곽선화돼 있어야 함");
+        for (name, dark) in [("banner-light.svg", false), ("banner-dark.svg", true)] {
+            let asset = fs::read_to_string(assets.join(name)).unwrap();
+            let generated = banner_svg(dark);
+            let label = generated
+                .split("aria-label=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap();
+            assert!(asset.contains(&format!("aria-label=\"{label}\"")), "{name}");
+            assert!(asset.contains(&format!("<title>{label}</title>")), "{name}");
+            assert!(
+                !asset.contains("<text"),
+                "{name}: 배포본은 외곽선화돼 있어야 함"
+            );
+            // 강조 막대 색: 밝은 배너는 흰 배경 대비 AA 이상인 어두운 금색.
+            let bar = if dark { "#C9A227" } else { "#8A6D1B" };
+            assert!(
+                generated.contains(&format!("rx=\"2\" fill=\"{bar}\"")),
+                "{name}"
+            );
+            assert!(
+                asset.contains(&format!("rx=\"2\" fill=\"{bar}\"")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

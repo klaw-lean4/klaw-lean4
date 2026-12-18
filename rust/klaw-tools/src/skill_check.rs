@@ -492,6 +492,23 @@ pub fn check(root: &Path) -> Vec<String> {
                 } else if !shas.is_empty() && !shas_match {
                     errs.push(format!("{d}: THIRD_PARTY_NOTICES.md 의 커밋이 목록 표와 다름"));
                 }
+            } else {
+                // 자체 스킬이라도 LICENSE 파일이 있으면(원본 생각을 빌린 경우 등)
+                // 고지 표에 있어야 한다. 가져온 스킬 검사는 위에서 이미 본다 (#786).
+                let has_license = match fs::read_dir(&base) {
+                    Ok(rd) => rd.filter_map(|e| e.ok()).any(|e| {
+                        e.file_name().to_string_lossy().starts_with("LICENSE")
+                    }),
+                    Err(e) => {
+                        errs.push(format!("{d}: 폴더를 읽을 수 없음 ({e})"));
+                        false
+                    }
+                };
+                if has_license && !notices_text.contains(&format!(".claude/skills/{d}/")) {
+                    errs.push(format!(
+                        "{d}: LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음"
+                    ));
+                }
             }
         }
     }
@@ -774,6 +791,30 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn catches_license_skill_missing_from_notices() {
+        // #786: 자체 스킬이라도 LICENSE 파일이 있으면 고지 표에 있어야 한다.
+        let dir = temp_root("license_notices");
+        write_index(&dir, &["| `alpha` | t | 자체 | — | MIT (`LICENSE-upstream`) |"]);
+        write_skill(&dir, "alpha", &skill_doc("alpha", "test", "본문"));
+        fs::write(dir.join(".claude/skills/alpha/LICENSE-upstream"), "MIT").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음")),
+            "{errs:?}"
+        );
+        // 고지 표에 적으면 통과한다.
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            "| `.claude/skills/alpha/` | 자체 작성 | 고정 커밋 없음 | MIT | 새로 씀 |\n",
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(errs.is_empty(), "{errs:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

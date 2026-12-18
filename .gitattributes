@@ -1,2 +1,13 @@
-# 팀 서버 운영 도구는 릴리스 소스 묶음(git archive)에서 뺌
+# 팀 서버 운영 도구(ops/)만 릴리스 소스 묶음(git archive)에서 뺌(AGENTS.md).
+# .claude/·.gemini/·.github/·site/·tests/ 는 묶음에 들어간다. check.sh 는 ops/ 가
+# 없는 묶음에서 운영 도구 시험만 명시적으로 건너뛴다 (#786).
 ops/ export-ignore
+
+# 줄바꿈·바이너리 규칙: Windows 체크아웃의 CRLF 변환으로 셸 스크립트와
+# 텍스트 자산이 깨지지 않게 한다 (#786).
+* text=auto eol=lf
+*.sh text eol=lf
+*.svg text eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
