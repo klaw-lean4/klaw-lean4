@@ -5,6 +5,8 @@ Description=klaw: 부팅 2분 뒤와 5분마다 자동 복구 점검
 OnBootSec=2min
 OnUnitActiveSec=5min
 Persistent=false
+# 기본 정확도는 1분이라 "5분마다"가 최대 20% 흔들린다 (#805).
+AccuracySec=15s
 
 [Install]
 WantedBy=timers.target

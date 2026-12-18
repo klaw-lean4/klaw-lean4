@@ -22,11 +22,7 @@ pub const COUNTER_STATS: &[&str] = &["unit", "level", "mod", "rule", "fail", "ta
 
 /// `_rec_path(rec_dir, lid)`: 이름으로 쓰기 어려운 법령ID 는 sha256 을 쓴다
 pub fn rec_path(dir: &Path, lid: &str) -> PathBuf {
-    let ok = !lid.is_empty()
-        && lid.chars().count() <= 120
-        && lid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
-        && !lid.starts_with('.');
-    let name = if ok {
+    let name = if crate::safe_law_id(lid) {
         lid.to_string()
     } else {
         let d = Sha256::digest(lid.as_bytes());

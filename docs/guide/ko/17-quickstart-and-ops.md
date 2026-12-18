@@ -4,8 +4,8 @@ order: 17
 lang: ko
 title: 직접 실행해 보기
 summary: Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.
-updated: 2026-12-15
-basis_commit: 624477f93a0c
+updated: 2026-12-17
+basis_commit: d1bdcaf
 sources:
   - README.md
   - scripts/check.sh

@@ -3,7 +3,17 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-18
+
+- [수치 검사(한·영) / numeric-checks] `klaw-num` #817 수정(조 단위·정수가 아닌 금액 거부·부호 공백·깨진 금액이 뒤 금액을 삼키지 않음·표 단위 칸 쉼표 검사와 헤더 우선·표 금액 문서 순서·역전 구간 비한도·같은 한도 중복 제거·모법 없음 사유·별표 행 인용 한도 누락 표시·표현할 수 없는 위치 표시)을 코드와 대조해 반영했습니다. (#817)
+- [numeric-checks] Documented the klaw-num #817 rules: `조` unit, rejection of non-integer amounts, spaced negative signs, no swallowing of following amounts, comma-checked table unit cells and header-first column check, document-order table amounts, reversed ranges not treated as ceilings, de-duplicated identical ceilings, missing-parent reason, annex row cap fallback flag, and unrepresentable locations. (#817)
+- [법령의 기초·생성되는 Lean 코드(한·영) / law-basics, generated-lean] `klaw-num` 소스 변경에 따라 내용을 대조하고 기준 커밋을 올렸습니다. (#817)
+- [law-basics, generated-lean] Re-checked the chapters against the klaw-num source changes and bumped the basis commit. (#817)
+
 ## 2026-12-17
+
+- [문장을 읽는 법·등급과 출력 파일(한·영) / sentence-layer, grades-and-outputs] `klaw-tools propose-norm-rules`가 LLM 옵션을 받아만 두던 것을 거부하고 빈도표로만 안을 내며 `--accept`가 받은 안을 규칙 표에 더하는 동작, `render-review`가 읽는 산출물 여섯 가지(정의 충돌 포함)·하위 폴더 세 단계 수집·건너뛴 행 경고·중복 건수 차이를 코드와 맞췄습니다. (#738)
+- [sentence-layer, grades-and-outputs] Documented that `klaw-tools propose-norm-rules` rejects the LLM options instead of ignoring them and writes accepted candidates to the rule table with `--accept`, and matched `render-review`'s six inputs (including definition clashes), three-level subfolder scan, skipped-row warnings, and duplicate-aware diff to the code. (#738)
 
 - [읽기 전에·자주 묻는 질문·기여와 협업 규칙(한·영) / preface, faq, contributing] 해설서 검사·빌드가 `klaw-tools guide-check`·`guide-build` 로 옮겨진 뒤에도 남아 있던 삭제된 파이썬 스크립트(`scripts/guide_check.py`, `scripts/guide_build.py`, `scripts/mention_audit.py`) 안내를 실제 명령으로 바꿨습니다. 유지 절차를 그대로 따르면 첫 단계에서 막히던 곳입니다. (#712)
 - [preface, faq, contributing] Replaced references to the removed Python helper scripts (`scripts/guide_check.py`, `scripts/guide_build.py`, `scripts/mention_audit.py`) with the actual `klaw-tools guide-check`, `guide-build`, and `mention-audit` commands, so the maintenance procedure no longer stalls at step 1. (#712)

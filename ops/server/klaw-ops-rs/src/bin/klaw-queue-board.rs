@@ -7,8 +7,8 @@
 use klaw_ops::actions::{is_valid_repo, strip_ansi, ActionJob, ActionRun, ActionsSnap, ActionsTracker};
 use klaw_ops::{
     home_dir, install_stop_handlers, json_escape, now_unix, parse_json, read_env_file,
-    stop_requested, utc_iso8601, write_atomic, DiscordClient, JVal, BLUE, GREEN, GREY, PURPLE, RED,
-    YELLOW,
+    stop_requested, utc_iso8601, watchdog_ping, write_atomic, DiscordClient, JVal, BLUE, GREEN, GREY,
+    PURPLE, RED, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -1896,6 +1896,8 @@ fn main() {
                     }
                 }
                 let start = Instant::now();
+                // watchdog 신호는 주 스냅샷·게시 루프만 보낸다. 보조 Actions 스레드가 여기서
+                // 신호를 보내면 주 루프가 멈춰도 systemd 가 정상으로 오인한다(#809 리뷰).
                 while start.elapsed() < Duration::from_secs(sleep_sec) && !stop_requested() {
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -1906,6 +1908,8 @@ fn main() {
     };
 
     while !stop_requested() {
+        // 유닛이 WatchdogSec 을 켜 두었으면 '스냅샷·게시 루프가 살아 있다'를 알린다 (#805).
+        watchdog_ping();
         let now = now_unix();
         if let Some(mut snap) = snapshot(&mut cpu) {
             steady(&mut snap, &mut shown);
@@ -1942,8 +1946,14 @@ fn main() {
             wait_secs = wait_secs.saturating_mul(2).min(120);
         }
         let start = Instant::now();
+        let mut last_ping = Instant::now();
         while start.elapsed() < Duration::from_secs(wait_secs) && !stop_requested() {
             thread::sleep(Duration::from_millis(200));
+            // 기다리는 동안에도 watchdog 신호를 보낸다 (#805).
+            if last_ping.elapsed() >= Duration::from_secs(10) {
+                watchdog_ping();
+                last_ping = Instant::now();
+            }
         }
     }
     if let Some(handle) = actions_thread {

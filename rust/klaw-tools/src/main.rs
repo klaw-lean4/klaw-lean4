@@ -54,7 +54,7 @@ fn usage() {
            mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
            corpus-summary OUT [--export DIR]\n\
            compare-build OLD_OUT NEW_OUT\n\
-           make-brand [--out DIR] [--readme FILE]\n\
+           make-brand <out-dir>\n\
            render-review (--build DIR | --diff OLD NEW) --out FILE [--reviewed JSON]\n\
            ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]\n\
            ir-metrics <pack|fail|check> [options]\n\

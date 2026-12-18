@@ -321,6 +321,9 @@ fn find_tables_in(laws: &[Law], allow_context: bool) -> Vec<Table> {
                 let mut rows = Vec::new();
                 let mut failed = Vec::new();
                 for it in &p.items {
+                    if truthy(&it.deleted) {
+                        continue;
+                    }
                     let clean = rxs().tag.replace_all(&it.text, "");
                     let m = rxs().row_rx.captures(&clean);
                     let gs = m.as_ref().and_then(|c| parse_row_desc(c.name("desc").unwrap().as_str()));
@@ -476,7 +479,8 @@ fn penal_frame(laws: &[Law]) -> PenalFrame {
                 let items: Vec<String> = a
                     .paras
                     .iter()
-                    .flat_map(|p| p.items.iter())
+                    .filter(|p| !truthy(&p.deleted))
+                    .flat_map(|p| p.items.iter().filter(|it| !truthy(&it.deleted)))
                     .map(|it| {
                         let sp = strip_paren(&it.text);
                         strip_space(&rxs().item_lead.replace(&sp, "")).to_string()
@@ -742,8 +746,14 @@ fn penalty_units(l: &Law) -> Vec<(i64, i64, i64, String)> {
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
                 out.push((a.code, p.no, it.no, it.text.clone()));
                 for sb in &it.subs {
+                    if truthy(&sb.deleted) {
+                        continue;
+                    }
                     out.push((a.code, p.no, it.no, sb.text.clone()));
                 }
             }
@@ -1224,9 +1234,7 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
     let lpath = out.join("lean").join("KLawC").join("Limitations.lean");
     let good_idx: Vec<usize> = tables.iter().enumerate().filter(|(_, t)| t.rows.is_some()).map(|(i, _)| i).collect();
     if good_idx.is_empty() {
-        if lpath.exists() {
-            let _ = std::fs::remove_file(&lpath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&lpath);
         return (Vec::new(), Vec::new(), 0);
     }
     let mut lines: Vec<String> = vec![
@@ -1623,43 +1631,45 @@ fn override_to_j(o: &OverrideRow) -> J {
 }
 
 pub fn main(args: &[String]) {
-    let (mut laws_path, mut out, mut no_lean) = (None, None, false);
+    use crate::cli;
+    let (mut laws_path, mut out, mut jobs) =
+        (None::<String>, None::<PathBuf>, None::<usize>);
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--laws" => {
-                laws_path = Some(args[i + 1].clone());
-                i += 1;
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
             }
             "--out" => {
-                out = Some(PathBuf::from(&args[i + 1]));
-                i += 1;
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", PathBuf::from(v));
             }
             "--jobs" => {
-                i += 1;
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
             }
-            "--no-lean" => no_lean = true,
-            a => {
-                eprintln!("모르는 인자 {a}");
-                std::process::exit(2);
-            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            a => cli::usage(&format!("모르는 인자 {a}")),
         }
         i += 1;
     }
-    let laws_path = laws_path.expect("--laws");
-    let out = out.expect("--out");
-    std::fs::create_dir_all(&out).unwrap();
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
 
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
+        .unwrap_or_else(|e| crate::die_msg(&e));
     let out_j = run(&laws, &out, no_lean);
     let table_missing = match &out_j {
         J::Obj(kv) => kv.iter().any(|(k, v)| *k == "table_missing" && matches!(v, J::Bool(true))),
         _ => false,
     };
-    println!("{}", out_j.dumps());
+    crate::print_summary(&out_j);
     if table_missing {
         eprintln!("공소시효 일반 표를 찾지 못했습니다 (limitationTableMissing)");
         std::process::exit(1);
@@ -1896,7 +1906,7 @@ mod tests {
         );
 
         // 같은 항에 호별로 상이한 법정형이 있을 때 제2항 준용이 모든 호의 형량을 상속해야 함 (#562)
-        let law = Law::from_line(r#"{
+        let law = crate::law::law_of(r#"{
             "id": "L2",
             "name": "형벌시험법",
             "kind": "법률",
@@ -1920,7 +1930,7 @@ mod tests {
                     }
                 ]
             }]
-        }"#).unwrap().unwrap();
+        }"#, false);
         let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
         let (crimes, _, _) = scan_penalties(&[law], &frame);
         let inherited: Vec<i64> = crimes
@@ -1933,7 +1943,7 @@ mod tests {
 
     #[test]
     fn klimit_handles_subs_pen_end_item_targets_and_missing_table() {
-        let law = Law::from_line(r#"{
+        let law = crate::law::law_of(r#"{
             "id": "L3",
             "name": "형벌확장법",
             "kind": "법률",
@@ -1978,7 +1988,7 @@ mod tests {
                     ]
                 }
             ]
-        }"#).unwrap().unwrap();
+        }"#, false);
         let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
         let (crimes, _, _) = scan_penalties(&[law.clone()], &frame);
         assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1000 && c.pens == vec![("imp", 24)]));

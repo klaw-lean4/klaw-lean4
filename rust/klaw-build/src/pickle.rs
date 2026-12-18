@@ -49,9 +49,25 @@ impl<R: Read> Rd<R> {
             _ => Ok(Some(b[0])),
         }
     }
+    fn checked_len(&mut self, width: usize) -> io::Result<usize> {
+        const MAX: u64 = 1 << 30;
+        let raw = self.le(width)?;
+        if raw > MAX {
+            return bad("length too large");
+        }
+        usize::try_from(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pickle: length too large"))
+    }
     fn n(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        let mut v = vec![0u8; n];
-        self.r.read_exact(&mut v)?;
+        // 길이 접두사를 믿고 선할당하지 않는다. 실제 바이트가 오는 만큼만 자란다 (#768).
+        const MAX: usize = 1 << 30;
+        if n > MAX {
+            return bad("length too large");
+        }
+        let mut v = Vec::new();
+        let got = (&mut self.r).take(n as u64).read_to_end(&mut v)?;
+        if got != n {
+            return bad("eof");
+        }
         Ok(v)
     }
     fn le(&mut self, n: usize) -> io::Result<u64> {
@@ -67,7 +83,12 @@ impl<R: Read> Rd<R> {
         loop {
             match self.u8()? {
                 Some(b'\n') => return Ok(v),
-                Some(c) => v.push(c),
+                Some(c) => {
+                    v.push(c);
+                    if v.len() > (16 << 20) {
+                        return bad("line too long");
+                    }
+                }
                 None => return bad("eof in line"),
             }
         }
@@ -88,7 +109,12 @@ pub fn scan(path: &str) -> io::Result<HashSet<u64>> {
     loop {
         let Some(op) = rd.u8()? else { return bad("no STOP") };
         match op {
-            b'.' => return Ok(refs),
+            b'.' => {
+                if rd.u8()?.is_some() {
+                    return bad("trailing bytes after STOP");
+                }
+                return Ok(refs);
+            }
             0x80 => rd.skip(1)?,
             0x95 => rd.skip(8)?,
             b'(' | b'0' | b'1' | b'2' | b'N' | b'R' | b'a' | b'b' | b'd' | b'}' | b'e' | b'l' | b']' | b'o' | b's' | b't' | b')'
@@ -180,6 +206,7 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
     let mut memo: HashMap<u64, PV> = HashMap::new();
     let mut memo_len: u64 = 0;
     let mut ver: Option<String> = None;
+    let mut seen_keys: HashSet<String> = HashSet::new();
     let put = |st: &Vec<Slot>, memo: &mut HashMap<u64, PV>, idx: u64| -> io::Result<()> {
         if refs.contains(&idx) {
             match st.last() {
@@ -207,9 +234,13 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 st.push(Slot::Mark);
                 marks.push(st.len());
             }
-            b'0' => {
-                st.pop();
-            }
+            b'0' => match st.pop() {
+                Some(Slot::V(_)) => {}
+                Some(Slot::Mark) => {
+                    let _ = marks.pop();
+                }
+                _ => return bad("pop"),
+            },
             b'N' => st.push(Slot::V(PV::None)),
             0x88 => st.push(Slot::V(PV::Bool(true))),
             0x89 => st.push(Slot::V(PV::Bool(false))),
@@ -226,7 +257,7 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 st.push(Slot::V(PV::Int(x)))
             }
             0x8a | 0x8b => {
-                let n = if op == 0x8a { rd.le(1)? } else { rd.le(4)? } as usize;
+                let n = rd.checked_len(if op == 0x8a { 1 } else { 4 })?;
                 let b = rd.n(n)?;
                 st.push(Slot::V(long_from_bytes(b)))
             }
@@ -235,13 +266,13 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 st.push(Slot::V(PV::Float(f64::from_be_bytes(b.try_into().unwrap()))))
             }
             b'X' | 0x8c | 0x8d => {
-                let n = match op { b'X' => rd.le(4)?, 0x8c => rd.le(1)?, _ => rd.le(8)? } as usize;
+                let n = rd.checked_len(match op { b'X' => 4, 0x8c => 1, _ => 8 })?;
                 let b = rd.n(n)?;
                 let s = String::from_utf8(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "utf8"))?;
                 st.push(Slot::V(PV::Str(s)))
             }
             b'B' | b'C' | 0x8e => {
-                let n = match op { b'B' => rd.le(4)?, b'C' => rd.le(1)?, _ => rd.le(8)? } as usize;
+                let n = rd.checked_len(match op { b'B' => 4, b'C' => 1, _ => 8 })?;
                 let b = rd.n(n)?;
                 st.push(Slot::V(PV::Bytes(b)))
             }
@@ -281,6 +312,9 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
             }
             b'd' => {
                 let v = vals(pop_mark(&mut st, &mut marks)?)?;
+                if v.len() % 2 != 0 {
+                    return bad("dict odd items");
+                }
                 let mut d = Vec::new();
                 let mut it = v.into_iter();
                 while let (Some(k), Some(x)) = (it.next(), it.next()) {
@@ -317,6 +351,12 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                     Some(Slot::Top) => {
                         let mut it = v.into_iter();
                         while let (Some(k), Some(x)) = (it.next(), it.next()) {
+                            let PV::Str(ks) = &k else {
+                                return bad("non-str top-level key");
+                            };
+                            if !seen_keys.insert(ks.clone()) {
+                                return bad("duplicate top-level key");
+                            }
                             f(k, x)?;
                         }
                     }
@@ -354,9 +394,15 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
             _ => return bad(&format!("unsupported op {op:#x}")),
         }
     }
+    if rd.u8()?.is_some() {
+        return bad("trailing bytes after STOP");
+    }
     match (st.len(), st.last()) {
         (1, Some(Slot::V(PV::Tuple(t)))) if t.len() == 2 => {}
-        _ => {}
+        _ => return bad("final stack shape"),
+    }
+    if ver.is_none() {
+        return bad("missing version dict");
     }
     Ok(ver)
 }
@@ -489,7 +535,7 @@ pub fn enc(out: &mut Vec<u8>, v: &PV) {
 impl Writer<BufWriter<File>> {
     /// `(ver, {` 를 연다.
     pub fn create(path: &str, ver: &str) -> io::Result<Self> {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        let mut w = BufWriter::with_capacity(1 << 20, std::fs::OpenOptions::new().create_new(true).write(true).open(path)?);
         let mut b = vec![0x80, 4];
         enc(&mut b, &PV::Str(ver.to_string()));
         b.push(b'}');
@@ -519,5 +565,55 @@ impl<W: Write> Writer<W> {
         }
         self.w.write_all(&[0x86, b'.'])?;
         self.w.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tmp_pickle(tag: &str, bytes: &[u8]) -> String {
+        let p = std::env::temp_dir().join(format!("klaw_pickle_{tag}_{}.pkl", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+    #[test]
+    fn scan_rejects_trailing_and_huge_length() {
+        // (ver, {}) + STOP + 쓰레기
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        b.extend_from_slice(&[0x86, b'.', b'X']);
+        let p = tmp_pickle("trail", &b);
+        assert!(scan(&p).is_err());
+        // 거대 길이 문자열: 선할당 없이 eof/상한 오류
+        let mut b = vec![0x80, 4, 0x8d];
+        b.extend_from_slice(&u64::MAX.to_le_bytes());
+        b.push(b'.');
+        let p = tmp_pickle("huge", &b);
+        assert!(scan(&p).is_err());
+        let refs = HashSet::new();
+        assert!(stream_entries(&p, &refs, &|_| true, &mut |_, _| Ok(())).is_err());
+    }
+    #[test]
+    fn stream_rejects_duplicate_keys_and_bad_stack() {
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        b.push(b'(');
+        enc(&mut b, &PV::Str("k".into()));
+        enc(&mut b, &PV::Int(1));
+        enc(&mut b, &PV::Str("k".into()));
+        enc(&mut b, &PV::Int(2));
+        b.extend_from_slice(b"u\x86.");
+        let p = tmp_pickle("dup", &b);
+        let refs = scan(&p).unwrap();
+        assert!(stream_entries(&p, &refs, &|_| true, &mut |_, _| Ok(())).is_err());
+        // 최종 스택이 (ver, dict) 튜플이 아님
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'.');
+        let p = tmp_pickle("stack", &b);
+        let refs = scan(&p).unwrap();
+        assert!(stream_entries(&p, &refs, &|_| true, &mut |_, _| Ok(())).is_err());
     }
 }

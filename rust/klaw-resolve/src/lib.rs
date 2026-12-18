@@ -37,17 +37,23 @@ impl PInt {
 
 impl<'de> Deserialize<'de> for PInt {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // 숫자 토큰을 그대로 받는다(i64 를 넘는 값도 자릿수 그대로)
+        // 숫자 토큰을 그대로 받는다(i64 를 넘는 값도 자릿수 그대로). i64 밖 값은 양수·음수 모두 포화해 들고,
+        // 10진 정수가 아닌 표기(`1.0`, `1e3`)는 값과 자리를 붙여 오류로 낸다 (#762).
         let raw: &serde_json::value::RawValue = Deserialize::deserialize(d)?;
         let s = raw.get();
+        let (neg, body) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(D::Error::custom(format!("정수가 아닌 번호: {}", s)));
+        }
         if let Ok(v) = s.parse::<i64>() {
             return Ok(PInt::small(v));
         }
-        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-            Ok(PInt { v: i64::MAX, big: Some(s.into()) })
-        } else {
-            Err(D::Error::custom(format!("정수가 아닌 번호: {}", s)))
-        }
+        // i64 밖 값은 10진 문자열 그대로 든다. 판정에는 포화한 값을 쓴다.
+        let v = if neg { i64::MIN } else { i64::MAX };
+        Ok(PInt { v, big: Some(s.into()) })
     }
 }
 
@@ -55,12 +61,17 @@ impl<'de> Deserialize<'de> for PInt {
 pub struct Sub {
     #[serde(default)]
     pub text: String,
+    /// `klaw-xml parse` 는 목마다 삭제 표지를 낸다. 삭제된 목 본문은 인용 스캔 대상이 아니다 (#633, #762).
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Deserialize)]
 pub struct Item {
     pub no: PInt,
     pub text: String,
+    #[serde(default)]
+    pub deleted: bool,
     #[serde(default)]
     pub subs: Vec<Sub>,
 }
@@ -136,10 +147,11 @@ pub struct Wrapped<L> {
 // ------------------------------------------------------------ 문맥 (모든 법령이 함께 읽는다)
 
 /// `resolve` 의 `(byname_id, live_labels, dup_names, fold_index(byname_id))`.
-/// `add` 로 모두 넣은 뒤 `finish` 를 불러야 `fold_id` 가 찬다.
+/// `add` 로 모두 넣은 뒤 `finish` 를 불러야 `fold_id` 가 찬다. `finish` 뒤의 `add` 는 막는다 (#762).
 #[derive(Default)]
 pub struct Ctx {
     /// norm(이름) → id. 비문맥(`!context`) 문서가 있으면 문맥(`context`) 문서가 덮어쓰지 못한다 (#496).
+    /// `finish` 에서 `raw_entries` 로부터 다시 만든다: 같은 id 의 본본이 승격되면 옛 이름이 남지 않는다 (#762).
     pub byname_id: HashMap<String, String>,
     /// id → 삭제되지 않은 조의 코드 (오름차순, 중복 없음). i64 를 넘는 코드는 범위 확장에 뽑힐 수 없으므로 뺀다.
     pub live_labels: HashMap<String, Vec<i64>>,
@@ -148,61 +160,132 @@ pub struct Ctx {
     pub fold_id: HashMap<String, String>,
     /// 이름이 같은 문서가 여럿이고 기관/지자체(org)가 있는 경우 (#239)
     pub byname_orgs: HashMap<String, Vec<(String, String)>>,
+    /// 같은 id 가 서로 다른 법종(kind)으로 두 번 이상 온 id (#631, #762). 그 id 의 살아 있는 조 범위는
+    /// 하나로 정해지지 않으므로 `shared_labels` 의 공통 조만 범위 전개에 쓴다.
+    pub ambiguous_ids: HashSet<String>,
+    /// `ambiguous_ids` 의 id 마다 모든 법종에 공통인 조 코드 (#762). 어느 쪽 법령으로 읽어도 맞는 조만 낸다.
+    pub shared_labels: HashMap<String, Vec<i64>>,
     byname_all: HashMap<String, Vec<(String, String)>>,
     raw_entries: Vec<(String, String, String, bool)>,
     non_ctx_names: HashSet<String>,
     non_ctx_ids: HashSet<String>,
+    id_kind: HashMap<String, String>,
+    /// (id, kind) 별 살아 있는 조 코드 (오름차순). `shared_labels` 를 만들 때만 쓴다.
+    kind_labels: HashMap<(String, String), Vec<i64>>,
+    kind_full: HashSet<(String, String)>,
+    finished: bool,
 }
 
 impl Ctx {
     pub fn add(&mut self, l: &LawHead) {
-        let n = norm(&l.name);
-        if !l.context {
-            self.non_ctx_names.insert(n.clone());
-            self.byname_id.insert(n.clone(), l.id.clone());
-        } else if !self.non_ctx_names.contains(&n) {
-            self.byname_id.insert(n.clone(), l.id.clone());
+        let codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
+        self.add_parts(&l.id, &l.kind, &l.name, &l.org, l.context, codes);
+    }
+
+    fn add_parts(&mut self, id: &str, kind: &str, name: &str, org: &str, context: bool, mut codes: Vec<i64>) {
+        assert!(!self.finished, "Ctx::add 는 Ctx::finish 뒤에 부를 수 없습니다: finish 뒤의 add 는 fold_id·중복 이름을 낡게 둔다 (#762)");
+        let n = norm(name);
+        if !n.is_empty() {
+            if !context {
+                self.non_ctx_names.insert(n.clone());
+                self.byname_id.insert(n.clone(), id.to_string());
+            } else if !self.non_ctx_names.contains(&n) {
+                self.byname_id.insert(n.clone(), id.to_string());
+            }
         }
-        self.raw_entries.push((n, l.id.clone(), l.org.clone(), l.context));
-        let mut codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
+        self.raw_entries.push((n, id.to_string(), org.to_string(), context));
+        // 같은 id 가 다른 kind 로 오면 살아 있는 조 범위가 둘로 갈린다: 모든 kind 에 공통인 조만 범위 전개에 쓴다 (#762).
+        let k = kind.trim().to_string();
+        match self.id_kind.get(id) {
+            Some(prev) => {
+                if *prev != k {
+                    self.ambiguous_ids.insert(id.to_string());
+                }
+            }
+            None => {
+                self.id_kind.insert(id.to_string(), k.clone());
+            }
+        }
+        {
+            let key = (id.to_string(), k);
+            let mut kc = codes.clone();
+            kc.sort_unstable();
+            kc.dedup();
+            if !context {
+                if self.kind_full.insert(key.clone()) {
+                    self.kind_labels.insert(key, kc);
+                } else if let Some(existing) = self.kind_labels.get_mut(&key) {
+                    existing.extend(kc);
+                    existing.sort_unstable();
+                    existing.dedup();
+                }
+            } else if !self.kind_full.contains(&key) {
+                if let Some(existing) = self.kind_labels.get_mut(&key) {
+                    existing.extend(kc);
+                    existing.sort_unstable();
+                    existing.dedup();
+                } else {
+                    self.kind_labels.insert(key, kc);
+                }
+            }
+        }
         codes.sort_unstable();
         codes.dedup();
         codes.shrink_to_fit();
-        if !l.context {
-            if self.non_ctx_ids.insert(l.id.clone()) {
+        if !context {
+            if self.non_ctx_ids.insert(id.to_string()) {
                 // 문맥 사본이 먼저 들어온 뒤 비문맥 본본이 오면 live_labels 를 본본으로 교체한다 (#634).
-                self.live_labels.insert(l.id.clone(), codes);
-            } else if let Some(existing) = self.live_labels.get_mut(&l.id) {
+                self.live_labels.insert(id.to_string(), codes);
+            } else if let Some(existing) = self.live_labels.get_mut(id) {
                 existing.extend(codes);
                 existing.sort_unstable();
                 existing.dedup();
                 existing.shrink_to_fit();
             }
-        } else if !self.non_ctx_ids.contains(&l.id) {
-            if let Some(existing) = self.live_labels.get_mut(&l.id) {
+        } else if !self.non_ctx_ids.contains(id) {
+            if let Some(existing) = self.live_labels.get_mut(id) {
                 existing.extend(codes);
                 existing.sort_unstable();
                 existing.dedup();
                 existing.shrink_to_fit();
             } else {
-                self.live_labels.insert(l.id.clone(), codes);
+                self.live_labels.insert(id.to_string(), codes);
             }
         }
     }
 
     /// `fold_index(byname_id)`. 파이썬은 키마다 id 목록을 모아 `len(set(v)) == 1` 일 때만 남긴다.
     /// 남는 키의 id 는 하나뿐이므로 byname_id 를 도는 순서와 상관없다.
+    /// 여기서 byname_id 도 `raw_entries` 로부터 다시 만든다: 승격된 본본이 이름을 바꿨으면
+    /// 문맥 사본의 옛 이름이 남지 않고, 빈 이름은 이름 문맥에 들어가지 않는다 (#762).
     pub fn finish(&mut self) {
+        self.finished = true;
         let mut non_ctx_name_orgs: HashSet<(String, String)> = HashSet::new();
+        let mut non_ctx_names: HashSet<String> = HashSet::new();
         for (n, _, org, is_ctx) in &self.raw_entries {
             if !*is_ctx {
+                non_ctx_names.insert(n.clone());
                 non_ctx_name_orgs.insert((n.clone(), org.clone()));
             }
+        }
+        self.byname_id.clear();
+        for (n, id, _, is_ctx) in &self.raw_entries {
+            if n.is_empty() {
+                continue;
+            }
+            // 같은 id 또는 같은 (이름, 기관) 의 비문맥 본본이 있으면 문맥 사본은 그림자다 (#496, #634).
+            if *is_ctx && (self.non_ctx_ids.contains(id) || non_ctx_names.contains(n)) {
+                continue;
+            }
+            self.byname_id.insert(n.clone(), id.clone());
         }
         self.byname_all.clear();
         self.dup_names.clear();
         let mut seen: HashMap<String, u32> = HashMap::new();
         for (n, id, org, is_ctx) in &self.raw_entries {
+            if n.is_empty() {
+                continue;
+            }
             // 동일 (법령명, 기관) 또는 동일 id 에 비문맥 본본이 이미 있으면 문맥 사본은 그림자이므로 제외한다 (#496, #634).
             if *is_ctx && (self.non_ctx_ids.contains(id) || non_ctx_name_orgs.contains(&(n.clone(), org.clone()))) {
                 continue;
@@ -233,6 +316,19 @@ impl Ctx {
         self.fold_id = g.into_iter().filter_map(|(k, v)| v.map(|i| (k, i.clone()))).collect();
         for n in self.byname_orgs.keys() {
             self.fold_id.remove(&name_key(n));
+        }
+        // 같은 id 의 법종이 여럿이면 그 id 의 조 범위는 하나로 정해지지 않는다: 모든 법종에 공통인 조만 남긴다 (#762).
+        self.shared_labels.clear();
+        for id in &self.ambiguous_ids {
+            let mut sets = self.kind_labels.iter().filter(|((i, _), _)| i == id).map(|(_, v)| v);
+            let Some(first) = sets.next() else { continue };
+            let mut shared = first.clone();
+            for s in sets {
+                shared.retain(|c| s.binary_search(c).is_ok());
+            }
+            shared.sort_unstable();
+            shared.dedup();
+            self.shared_labels.insert(id.clone(), shared);
         }
     }
 
@@ -1503,9 +1599,13 @@ fn units(l: &Law) -> Vec<(&PInt, &PInt, PIntRef<'_>, String, Option<&str>)> {
             }
             out.push((&a.code, &p.no, PIntRef::Zero, p.text.clone(), a_own));
             for it in &p.items {
+                // 삭제된 호와 그 목은 본문이 남아 있어도 인용으로 풀지 않는다 (#633, #762).
+                if it.deleted {
+                    continue;
+                }
                 let mut s = it.text.clone();
                 s.push(' ');
-                for (k, sb) in it.subs.iter().enumerate() {
+                for (k, sb) in it.subs.iter().filter(|sb| !sb.deleted).enumerate() {
                     if k > 0 {
                         s.push(' ');
                     }
@@ -2451,7 +2551,13 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     if truthy(&r.dst) && p.dst == r.dst && !(p.dst_para != 0 || p.dst_item != 0 || r.dst_para != 0 || r.dst_item != 0) {
                         let (lo, hi) = (p.dst_art, r.dst_art);
                         let empty = Vec::new();
-                        let labels = ctx.live_labels.get(r.dst.as_ref().unwrap()).unwrap_or(&empty);
+                        // 같은 id 가 서로 다른 법종(kind)으로 오면 그 id 의 조 범위는 하나로 정해지지 않는다.
+                        // 모든 법종에 공통인 조만 범위 중간 조로 낸다 (#762).
+                        let labels = if ctx.ambiguous_ids.contains(r.dst.as_ref().unwrap().as_str()) {
+                            ctx.shared_labels.get(r.dst.as_ref().unwrap()).unwrap_or(&empty)
+                        } else {
+                            ctx.live_labels.get(r.dst.as_ref().unwrap()).unwrap_or(&empty)
+                        };
                         // analysis.art_range: lo > hi 면 ValueError → 빈 목록. 조 라벨의 순서는 코드 순서와 같다
                         let mids: Vec<i64> = if lo > hi { vec![] } else { labels.iter().copied().filter(|&c| lo <= c && c <= hi).collect() };
                         let range_flags: Vec<Extra> = mk.refs[ri]
@@ -2895,8 +3001,13 @@ pub fn annex_iter<'h>(rx: &Regex, text: &'h str) -> Vec<Captures<'h>> {
     out
 }
 
-pub fn annex_rx(kind: u8) -> &'static Regex {
-    if kind == 1 { annex_a_rx() } else { annex_b_rx() }
+/// 별표 종류 `1`(별표)·`2`(별지·서식)의 정규식. 그 밖의 값은 다른 종류로 조용히 바꾸지 않고 오류다 (#762).
+pub fn annex_rx(kind: u8) -> Result<&'static Regex, String> {
+    match kind {
+        1 => Ok(annex_a_rx()),
+        2 => Ok(annex_b_rx()),
+        k => Err(format!("별표 종류는 1(별표) 또는 2(별지·서식)만 됩니다: {}", k)),
+    }
 }
 
 fn mid_annex_pairs(pm: i64, ps: i64, cm: i64, cs: i64) -> Vec<(i64, i64)> {
@@ -2915,10 +3026,16 @@ fn mid_annex_pairs(pm: i64, ps: i64, cm: i64, cs: i64) -> Vec<(i64, i64)> {
     Vec::new()
 }
 
-pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
+/// `annex_refs([l])` 의 한 법령 몫.
+/// `None` 은 "별표 없음"이 아니라 "모름"이다: 문맥 전용 수준(`--ctx`)으로 읽은 법령은 별표단위를 읽지 않았으므로
+/// 빈 목록과 구분해 돌려준다. `annex_known` 이 거짓인 법령은 별표단위가 아예 없는 것이라 빈 목록이 맞다 (#762).
+pub fn annex_scan(l: &Law) -> Result<Option<Vec<Annex>>, String> {
     let mut out = Vec::new();
-    if l.context || !l.annex_known {
-        return Ok(out);
+    if l.context {
+        return Ok(None);
+    }
+    if !l.annex_known {
+        return Ok(Some(out));
     }
     let is_case = klaw_xml::kdocs::is_case_kind(l.doc.as_str());
     for (code, pno, ino, text0, _) in units(l) {
@@ -3063,7 +3180,12 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
             }
         }
     }
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// `annex_scan` 의 옛 이름. "모름"을 빈 목록으로 접어 돌려준다.
+pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
+    Ok(annex_scan(l)?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -3980,7 +4102,7 @@ mod tests {
                             no: PInt::small(2),
                             text: "② 제 1 호 의 2 다 목에 따른다.".into(),
                             deleted: false,
-                            items: vec![Item { no: PInt::small(1002), text: "1의2. 항목".into(), subs: vec![] }],
+                            items: vec![Item { no: PInt::small(1002), text: "1의2. 항목".into(), deleted: false, subs: vec![] }],
                         },
                         Para {
                             no: PInt::small(2),
@@ -4368,5 +4490,165 @@ mod tests {
             vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(1000)],
             "문장 끝 마침표 뒤 별표 범위 전개 및 소수점(2.5) 오탐 차단: {p7_annex:?}"
         );
+    }
+
+    // ---------------------------------------------------------- #762 입력·문맥 경계
+
+    fn head(id: &str, kind: &str, name: &str, org: &str, context: bool, codes: &[i64]) -> LawHead {
+        LawHead {
+            id: id.into(),
+            kind: kind.into(),
+            name: name.into(),
+            org: org.into(),
+            context,
+            articles: codes.iter().map(|&c| ArtHead { code: PInt::small(c), deleted: false }).collect(),
+        }
+    }
+
+    fn law_with(id: &str, name: &str, articles: Vec<Art>) -> Law {
+        Law {
+            id: id.into(),
+            name: name.into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: String::new(),
+            articles,
+        }
+    }
+
+    fn art(code: i64, text: &str, paras: Vec<Para>) -> Art {
+        Art { code: PInt::small(code), text: text.into(), deleted: false, paras, own_name: None }
+    }
+
+    fn para(no: i64, text: &str, items: Vec<Item>) -> Para {
+        Para { no: PInt::small(no), text: text.into(), deleted: false, items }
+    }
+
+    fn item(no: i64, text: &str, deleted: bool, subs: Vec<Sub>) -> Item {
+        Item { no: PInt::small(no), text: text.into(), deleted, subs }
+    }
+
+    #[test]
+    fn issue_762_pint_keeps_big_and_negative_numbers_but_rejects_non_integers() {
+        assert_eq!(serde_json::from_str::<PInt>("1000").unwrap(), PInt::small(1000));
+        assert_eq!(serde_json::from_str::<PInt>("-12").unwrap(), PInt::small(-12));
+        // i64 밖 음수도 양수처럼 자릿수를 들고 포화한다 (예전에는 실행 전체가 죽었다).
+        let neg: PInt = serde_json::from_str("-123456789012345678901234567890").unwrap();
+        assert_eq!(neg.v, i64::MIN);
+        assert_eq!(neg.big.as_deref(), Some("-123456789012345678901234567890"));
+        let pos: PInt = serde_json::from_str("123456789012345678901234567890").unwrap();
+        assert_eq!(pos.v, i64::MAX);
+        // 10진 정수가 아닌 표기는 조용히 0 이 되지 않고 오류다(호출부가 파일:줄을 붙인다).
+        assert!(serde_json::from_str::<PInt>("1.0").is_err());
+        assert!(serde_json::from_str::<PInt>("1e3").is_err());
+    }
+
+    #[test]
+    fn issue_762_deleted_item_and_mok_text_is_not_scanned() {
+        let l = law_with(
+            "T",
+            "시험법",
+            vec![art(
+                1000,
+                "제1조(목적) 이 법은 시험을 목적으로 한다.",
+                vec![para(
+                    1,
+                    "① 항 본문",
+                    vec![
+                        item(1, "1. 살아 있는 호는 제2조에 따른다.", false, vec![Sub { text: "가목은 제3조에 따른다.".into(), deleted: false }]),
+                        item(2, "2. 삭제된 호는 제4조에 따른다.", true, vec![]),
+                        item(3, "3. 살아 있는 호는 제5조에 따른다.", false, vec![Sub { text: "나목은 제6조에 따른다.".into(), deleted: true }]),
+                    ],
+                )],
+            )],
+        );
+        let mut ctx = Ctx::default();
+        ctx.finish();
+        let out = resolve_one(&l, &ctx);
+        let arts: Vec<i64> = out.refs.iter().map(|r| r.dst_art).collect();
+        // 삭제된 호(제4조)와 삭제된 목(제6조) 본문은 인용으로 풀지 않는다 (#633, #762).
+        assert_eq!(arts, vec![2000, 3000, 5000], "{arts:?}");
+    }
+
+    #[test]
+    fn issue_762_promotion_drops_the_context_copy_old_name() {
+        let mut ctx = Ctx::default();
+        ctx.add(&head("001000", "법률", "갑법", "", true, &[1000]));
+        ctx.add(&head("001000", "법률", "갑법 전부개정", "", false, &[1000, 2000]));
+        ctx.finish();
+        // 승격된 본본이 이름을 바꿨으면 문맥 사본의 옛 이름은 남지 않는다.
+        assert_eq!(ctx.lookup_law(&norm("갑법")), None, "옛 이름이 남았다");
+        assert_eq!(ctx.lookup_law(&norm("갑법 전부개정")).map(String::as_str), Some("001000"));
+        assert_eq!(ctx.live_labels.get("001000").map(Vec::as_slice), Some(&[1000, 2000][..]));
+        assert!(!ctx.dup_names.contains(&norm("갑법 전부개정")));
+    }
+
+    #[test]
+    fn issue_762_empty_name_is_not_registered() {
+        let mut ctx = Ctx::default();
+        ctx.add(&head("E1", "법률", "", "", false, &[1000]));
+        ctx.add(&head("E2", "법률", "", "", false, &[1000]));
+        ctx.finish();
+        assert!(!ctx.byname_id.contains_key(""));
+        assert!(ctx.dup_names.is_empty(), "빈 이름이 중복 이름으로 잡혔다");
+        assert!(ctx.byname_orgs.is_empty());
+        assert_eq!(ctx.live_labels.get("E1").map(Vec::as_slice), Some(&[1000][..]));
+    }
+
+    #[test]
+    fn issue_762_same_id_with_two_kinds_keeps_only_common_articles_for_ranges() {
+        let mut ctx = Ctx::default();
+        ctx.add(&head("000102", "대통령령", "검사견본법 시행령", "", false, &[1000, 2000]));
+        ctx.add(&head("000102", "법률", "견본회사특례법", "", false, &[1000, 3000]));
+        ctx.finish();
+        assert!(ctx.ambiguous_ids.contains("000102"));
+        assert_eq!(ctx.live_labels.get("000102").map(Vec::as_slice), Some(&[1000, 2000, 3000][..]));
+        assert_eq!(ctx.shared_labels.get("000102").map(Vec::as_slice), Some(&[1000][..]));
+
+        // 범위 중간 조(2000)는 한쪽 법종에만 있으므로 지어내지 않는다.
+        let l = law_with(
+            "T",
+            "시험법",
+            vec![art(
+                1000,
+                "제1조(목적) 이 법은 시험을 목적으로 한다.",
+                vec![para(1, "① 「견본회사특례법」 제1조부터 제3조까지에 따른다.", vec![])],
+            )],
+        );
+        let out = resolve_one(&l, &ctx);
+        let arts: Vec<i64> = out.refs.iter().map(|r| r.dst_art).collect();
+        assert_eq!(arts, vec![1000, 3000], "{arts:?}");
+        assert!(out.refs.iter().all(|r| r.dst.as_deref() == Some("000102")));
+    }
+
+    #[test]
+    #[should_panic(expected = "finish")]
+    fn issue_762_add_after_finish_is_refused() {
+        let mut ctx = Ctx::default();
+        ctx.add(&head("A1", "법률", "갑법", "", false, &[1000]));
+        ctx.finish();
+        ctx.add(&head("A2", "법률", "을법", "", false, &[1000]));
+    }
+
+    #[test]
+    fn issue_762_annex_kind_is_checked_and_unknown_is_not_empty() {
+        assert!(annex_rx(1).is_ok());
+        assert!(annex_rx(2).is_ok());
+        assert!(annex_rx(0).is_err());
+        assert!(annex_rx(3).is_err());
+
+        let mut l = law_with("A1", "갑법", vec![art(1000, "제1조(목적) 별표 1에 따른다.", vec![])]);
+        l.annex_known = true;
+        assert_eq!(annex_scan(&l).unwrap().map(|v| v.len()), Some(1));
+        // 문맥 전용은 별표단위를 읽지 않았다: "모름"으로 돌려준다.
+        l.context = true;
+        assert!(annex_scan(&l).unwrap().is_none());
+        // 별표단위가 아예 없는 법령은 "별표 없음"이다.
+        l.context = false;
+        l.annex_known = false;
+        assert_eq!(annex_scan(&l).unwrap().map(|v| v.len()), Some(0));
     }
 }

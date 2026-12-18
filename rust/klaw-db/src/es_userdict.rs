@@ -1,11 +1,18 @@
 //! Elasticsearch nori 사용자 사전 결정적 생성기 (`db/es_userdict.py` Rust 포팅, #147, #366).
+//!
+//! 입력 무결성 원칙(#740): 카탈로그 읽기 실패·깨진 줄·타입이 어긋난 행, XML
+//! 파싱 실패는 빈 결과나 건너뜀으로 접지 않고 전체 실패로 보고한다. 일부만
+//! 읽은 사전이 정상 사전처럼 배포되는 것을 막기 위해서다.
 
 use klaw_xml::parse_law_xml;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 pub fn normalize_dict_term(term: &str) -> Option<String> {
@@ -25,22 +32,42 @@ pub fn normalize_dict_term(term: &str) -> Option<String> {
     let valid = cleaned
         .chars()
         .all(|c| ('가'..='힣').contains(&c) || c.is_ascii_alphanumeric());
-    if valid { Some(cleaned) } else { None }
+    if valid {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// 따옴표 쌍별로 대안을 나눈 정의·약칭 패턴. 여는 따옴표와 닫는 따옴표의
+/// 종류가 다르면(예: `"용어'`, `“용어"`) 어느 대안에도 맞지 않아 거부된다.
+/// 작은따옴표(`'용어'`, `‘용어’`)도 정의·약칭 표기로 인식한다.
+fn quoted_term_pattern() -> String {
+    const TERM: &str = "[가-힣A-Za-z0-9·ㆍ‧・ ]{2,30}";
+    format!(r#"(?:["]({TERM})["]|“({TERM})”|[']({TERM})[']|‘({TERM})’)"#)
 }
 
 pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
     static DEF_RX: OnceLock<Regex> = OnceLock::new();
     static ABBR_RX: OnceLock<Regex> = OnceLock::new();
     let def_rx = DEF_RX.get_or_init(|| {
-        Regex::new(r#"["“]([가-힣A-Za-z0-9·ㆍ‧・ ]{2,30})["”](?:이?란|이?라\s*함은)"#).unwrap()
+        Regex::new(&format!(r"{}(?:이?란|이?라\s*함은)", quoted_term_pattern())).unwrap()
     });
     let abbr_rx = ABBR_RX.get_or_init(|| {
-        Regex::new(r#"이하\s*(?:(?:이\s*(?:법|영|규칙|조례|장|절|관|조|항|호|목)|제\d+조(?:의\d+)?(?:\s*제\d+항)?)\s*에서\s*)?["“]([가-힣A-Za-z0-9·ㆍ‧・ ]{2,30})["”](?:이?라\s*한다)"#).unwrap()
+        Regex::new(&format!(
+            r"이하\s*(?:(?:이\s*(?:법|영|규칙|조례|장|절|관|조|항|호|목)|제\d+조(?:의\d+)?(?:\s*제\d+항)?)\s*에서\s*)?{}(?:이?라\s*한다)",
+            quoted_term_pattern()
+        ))
+        .unwrap()
     });
     let mut terms = BTreeSet::new();
     for rx in [def_rx, abbr_rx] {
         for c in rx.captures_iter(text) {
-            if let Some(t) = normalize_dict_term(&c[1]) {
+            // 따옴표 대안 넷 중 실제로 맞은 캡처 하나만 값이 있다.
+            let Some(m) = (1..=4).find_map(|i| c.get(i)) else {
+                continue;
+            };
+            if let Some(t) = normalize_dict_term(m.as_str()) {
                 terms.insert(t);
             }
         }
@@ -48,69 +75,205 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
     terms
 }
 
+/// `--levels` 대조 기준을 하나로 통일한다. 카탈로그 `kind` 칸과 XML에서
+/// 파싱한 종류(법종구분 등)는 같은 값 공간(법률·대통령령·조례 등)이므로,
+/// 양쪽 모두 공백을 모두 제거한 뒤 비교한다. 허용 목록 쪽 표기도 같은
+/// 정규화를 거쳐 호출자가 정규화했는지에 기대지 않는다.
+fn normalize_level(value: &str) -> String {
+    value.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn level_allowed(allowed_levels: Option<&HashSet<String>>, kind: &str) -> bool {
+    match allowed_levels {
+        None => true,
+        Some(allowed) => {
+            let target = normalize_level(kind);
+            !target.is_empty()
+                && (allowed.contains(&target)
+                    || allowed.iter().any(|a| normalize_level(a) == target))
+        }
+    }
+}
+
+/// 카탈로그에서 법령명 용어를 뽑는다. 읽기 실패, 깨진 JSON 줄, 객체가
+/// 아닌 행, `kind`·`name` 칸이 없거나 문자열이 아닌 행은 건너뛰지 않고
+/// 집계해 전체 오류로 돌려준다. 데이터 행이 하나도 없는 카탈로그도
+/// 구조 오류로 본다.
 pub fn extract_terms_from_catalog(
     catalog_path: &Path,
     allowed_levels: Option<&HashSet<String>>,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, String> {
+    let txt = fs::read_to_string(catalog_path)
+        .map_err(|e| format!("카탈로그를 읽지 못함: {}: {e}", catalog_path.display()))?;
     let mut terms = BTreeSet::new();
-    let Ok(txt) = fs::read_to_string(catalog_path) else {
-        return terms;
+    let mut rows = 0usize;
+    let mut bad = 0usize;
+    let mut examples: Vec<String> = Vec::new();
+    let mut note_bad = |line_no: usize, why: String| {
+        bad += 1;
+        if examples.len() < 5 {
+            examples.push(format!("{line_no}번째 줄: {why}"));
+        }
     };
-    for ln in txt.lines() {
+    for (idx, ln) in txt.lines().enumerate() {
         if ln.trim().is_empty() {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<Value>(ln) else { continue };
-        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
-        if let Some(al) = allowed_levels {
-            if !al.contains(kind) {
+        rows += 1;
+        let line_no = idx + 1;
+        let row: Value = match serde_json::from_str(ln) {
+            Ok(row) => row,
+            Err(e) => {
+                note_bad(line_no, format!("JSON 파싱 실패: {e}"));
                 continue;
             }
+        };
+        let Some(obj) = row.as_object() else {
+            note_bad(line_no, "행이 JSON 객체가 아님".to_string());
+            continue;
+        };
+        let kind = match obj.get("kind") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                note_bad(line_no, "`kind` 칸이 문자열이 아님".to_string());
+                continue;
+            }
+            None => {
+                note_bad(line_no, "`kind` 칸이 없음".to_string());
+                continue;
+            }
+        };
+        let name = match obj.get("name") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                note_bad(line_no, "`name` 칸이 문자열이 아님".to_string());
+                continue;
+            }
+            None => {
+                note_bad(line_no, "`name` 칸이 없음".to_string());
+                continue;
+            }
+        };
+        if !level_allowed(allowed_levels, kind) {
+            continue;
         }
-        let name = row.get("name").and_then(Value::as_str).unwrap_or("");
         if let Some(t) = normalize_dict_term(name) {
             terms.insert(t);
         }
     }
-    terms
+    if bad > 0 {
+        return Err(format!(
+            "카탈로그 손상: {}: 데이터 {rows}행 중 {bad}행이 깨짐({})",
+            catalog_path.display(),
+            examples.join("; ")
+        ));
+    }
+    if rows == 0 {
+        return Err(format!(
+            "카탈로그에 데이터 행이 없음: {}",
+            catalog_path.display()
+        ));
+    }
+    Ok(terms)
 }
 
-#[allow(dead_code)]
-pub fn extract_terms_from_xml_dir(
-    xml_dir: &Path,
-    allowed_levels: Option<&HashSet<String>>,
-    limit: usize,
-) -> BTreeSet<String> {
-    extract_terms_from_xml_dir_counted(xml_dir, allowed_levels, limit).0
+/// XML 추출 집계. `files_attempted`는 읽으려 한 파일 수, `files_failed`는
+/// 그중 파싱에 실패한 수다.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct XmlExtractStats {
+    pub files_attempted: usize,
+    pub files_failed: usize,
 }
 
-fn extract_terms_from_xml_dir_counted(
-    xml_dir: &Path,
+fn is_xml_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+}
+
+/// 디렉터리 아래 XML 파일을 재귀적으로 모은다. 대문자 `.XML`과 하위
+/// 디렉터리 XML도 포함한다. `exclude_list_dir`가 참이면 최상위 `list`
+/// 디렉터리(목록 페이지 XML이 모이는 자리, 본문이 아님)는 제외한다.
+/// 디렉터리를 읽지 못하거나 링크가 끊긴 항목이 있으면 오류로 돌려준다.
+fn collect_xml_files(dir: &Path, exclude_list_dir: bool) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        // 링크 순환으로 무한히 돌거나 DAG 중복 경로를 이중 계수하는 것을 막는다.
+        let canonical = fs::canonicalize(&current)
+            .map_err(|e| format!("XML 디렉터리를 확인하지 못함: {}: {e}", current.display()))?;
+        if !visited.insert(canonical) {
+            continue;
+        }
+        let rd = fs::read_dir(&current)
+            .map_err(|e| format!("XML 디렉터리를 읽지 못함: {}: {e}", current.display()))?;
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                format!("XML 디렉터리 항목을 읽지 못함: {}: {e}", current.display())
+            })?;
+            entries.push(entry.path());
+        }
+        entries.sort();
+        for path in entries {
+            // 링크는 따라가되, 끊긴 링크는 침묵 제외하지 않고 오류로 본다.
+            let meta = fs::metadata(&path)
+                .map_err(|e| format!("XML 입력 항목을 확인하지 못함: {}: {e}", path.display()))?;
+            if meta.is_dir() {
+                let is_list = exclude_list_dir
+                    && current == dir
+                    && path.file_name().is_some_and(|n| n == "list");
+                if !is_list {
+                    stack.push(path);
+                }
+            } else if meta.is_file() && is_xml_path(&path) {
+                files.push(path);
+            } else if is_xml_path(&path) {
+                return Err(format!("XML 입력이 일반 파일이 아님: {}", path.display()));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn extract_terms_from_xml_files(
+    mut files: Vec<PathBuf>,
     allowed_levels: Option<&HashSet<String>>,
     limit: usize,
-) -> (BTreeSet<String>, usize) {
-    let mut terms = BTreeSet::new();
-    let Ok(rd) = fs::read_dir(xml_dir) else {
-        return (terms, 0);
-    };
-    let mut files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
-        .collect();
+) -> Result<(BTreeSet<String>, XmlExtractStats), String> {
     files.sort();
     if limit > 0 {
         files.truncate(limit);
     }
-    let file_count = files.len();
-    for p in files {
-        let Ok(parsed) = parse_law_xml(&p.to_string_lossy(), false, None, false) else {
-            continue;
-        };
-        if let Some(al) = allowed_levels {
-            if !al.contains(&parsed.kind) {
+    let mut terms = BTreeSet::new();
+    let mut stats = XmlExtractStats {
+        files_attempted: files.len(),
+        files_failed: 0,
+    };
+    let mut examples: Vec<String> = Vec::new();
+    for p in &files {
+        let parsed = match parse_law_xml(&p.to_string_lossy(), false, None, false) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                stats.files_failed += 1;
+                if examples.len() < 5 {
+                    examples.push(format!("{}: {e}", p.display()));
+                }
                 continue;
             }
+        };
+        // 이름도 조문도 없으면 법령 문서로 볼 수 없어 파싱 실패로 센다.
+        if parsed.name.trim().is_empty() && parsed.articles.is_empty() {
+            stats.files_failed += 1;
+            if examples.len() < 5 {
+                examples.push(format!("{}: 법령명과 조문이 모두 비어 있음", p.display()));
+            }
+            continue;
+        }
+        if !level_allowed(allowed_levels, &parsed.kind) {
+            continue;
         }
         if let Some(t) = normalize_dict_term(&parsed.name) {
             terms.insert(t);
@@ -129,26 +292,119 @@ fn extract_terms_from_xml_dir_counted(
             terms.extend(extract_terms_from_text(&chunks.join("\n")));
         }
     }
-    (terms, file_count)
+    if stats.files_failed > 0 {
+        return Err(format!(
+            "XML 파싱 실패: 파일 {}개를 읽어 {}개 실패({})",
+            stats.files_attempted,
+            stats.files_failed,
+            examples.join("; ")
+        ));
+    }
+    Ok((terms, stats))
 }
 
+/// 디렉터리 아래 XML(하위 디렉터리·대문자 확장자 포함)에서 용어를 뽑는다.
+/// 파일 단위 파싱 실패가 하나라도 있으면 읽은 수·실패 수를 담아 전체
+/// 오류로 돌려준다.
+pub fn extract_terms_from_xml_dir(
+    xml_dir: &Path,
+    allowed_levels: Option<&HashSet<String>>,
+    limit: usize,
+) -> Result<(BTreeSet<String>, XmlExtractStats), String> {
+    let files = collect_xml_files(xml_dir, false)?;
+    extract_terms_from_xml_files(files, allowed_levels, limit)
+}
+
+/// 원자 쓰기. 임시 파일은 예측할 수 없는 유일 이름으로 `create_new`
+/// (O_EXCL 상당)해 미리 심어 둔 링크를 따라가지 않고, 실패하면 임시
+/// 파일을 정리한다. 기존 출력 파일이 있으면 그 권한을 새 파일에 옮긴다.
 fn write_file_atomic(out: &Path, body: &str) -> std::io::Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+    let existing_perms = match fs::metadata(out) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("출력 경로가 디렉터리임: {}", out.display()),
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = out
         .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("userdict.txt");
-    let tmp = out.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    if let Err(e) = fs::write(&tmp, body) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        .unwrap_or_else(|| std::ffi::OsStr::new("userdict.txt"));
+    let mut tmp: Option<PathBuf> = None;
+    let mut tmp_file: Option<fs::File> = None;
+    for _ in 0..128 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".tmp.{}-{nanos}-{seq}", std::process::id()));
+        let candidate = out.with_file_name(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    if let Err(e) = fs::rename(&tmp, out) {
+    let (Some(tmp), Some(mut file)) = (tmp, tmp_file) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "임시 파일 이름을 만들지 못함",
+        ));
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp, perms)?;
+        }
+        fs::rename(&tmp, out)
+    })();
+    if result.is_err() {
+        // 정리 실패는 원래 오류를 가리지 않는다.
         let _ = fs::remove_file(&tmp);
-        return Err(e);
     }
+    result
+}
+
+/// 옵션 값을 꺼낸다. 값이 없거나 다음 토큰이 다른 옵션이면, 그 옵션을 값으로
+/// 흡수하지 않고 오류를 낸다 (#740).
+fn option_value(args: &[String], i: usize, opt: &str) -> Result<String, String> {
+    match args.get(i + 1) {
+        None => Err(format!("{opt} 값이 필요합니다")),
+        Some(v) if v.starts_with("--") => {
+            Err(format!("{opt} 값이 다음 옵션을 흡수할 수 없습니다: {v}"))
+        }
+        Some(v) => Ok(v.clone()),
+    }
+}
+
+/// 같은 옵션을 두 번 주면 뒤의 값이 앞의 값을 조용히 덮지 않도록 거부한다 (#740).
+fn claim_option(seen: &mut Vec<&'static str>, opt: &'static str) -> Result<(), String> {
+    if seen.contains(&opt) {
+        return Err(format!("{opt} 옵션이 중복됐습니다"));
+    }
+    seen.push(opt);
     Ok(())
 }
 
@@ -159,36 +415,72 @@ pub fn run(args: &[String]) -> i32 {
     let mut no_xml = false;
     let mut limit = 0usize;
     let mut out: Option<PathBuf> = None;
+    let mut seen: Vec<&'static str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--raw" if i + 1 < args.len() => { raw = Some(PathBuf::from(&args[i + 1])); i += 2; }
-            "--kinds" if i + 1 < args.len() => { kinds = args[i + 1].clone(); i += 2; }
-            "--levels" if i + 1 < args.len() => { levels = args[i + 1].clone(); i += 2; }
-            "--no-xml" => { no_xml = true; i += 1; }
-            "--limit" if i + 1 < args.len() => {
-                match super::parse_positive_usize("--limit", &args[i + 1]) {
-                    Ok(v) => limit = v,
-                    Err(e) => { eprintln!("es-userdict: {e}"); return 2; }
-                }
-                i += 2;
-            }
-            "--out" if i + 1 < args.len() => { out = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "-h" | "--help" => {
                 eprintln!("usage: klaw-db es-userdict --raw DIR --out FILE [--kinds law] [--levels ...] [--no-xml] [--limit N]");
                 return 0;
             }
-            other => { eprintln!("es-userdict: 알 수 없는 인자: {other}"); return 2; }
+            "--no-xml" => {
+                if let Err(e) = claim_option(&mut seen, "--no-xml") {
+                    eprintln!("es-userdict: {e}");
+                    return 2;
+                }
+                no_xml = true;
+                i += 1;
+            }
+            other => {
+                let opt: &'static str = match other {
+                    "--raw" => "--raw",
+                    "--kinds" => "--kinds",
+                    "--levels" => "--levels",
+                    "--limit" => "--limit",
+                    "--out" => "--out",
+                    _ => {
+                        eprintln!("es-userdict: 알 수 없는 인자: {other}");
+                        return 2;
+                    }
+                };
+                if let Err(e) = claim_option(&mut seen, opt) {
+                    eprintln!("es-userdict: {e}");
+                    return 2;
+                }
+                let value = match option_value(args, i, opt) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("es-userdict: {e}");
+                        return 2;
+                    }
+                };
+                match opt {
+                    "--raw" => raw = Some(PathBuf::from(value)),
+                    "--kinds" => kinds = value,
+                    "--levels" => levels = value,
+                    "--limit" => match super::parse_positive_usize("--limit", &value) {
+                        Ok(v) => limit = v,
+                        Err(e) => {
+                            eprintln!("es-userdict: {e}");
+                            return 2;
+                        }
+                    },
+                    _ => out = Some(PathBuf::from(value)),
+                }
+                i += 2;
+            }
         }
     }
     let (Some(raw), Some(out)) = (raw, out) else {
         eprintln!("--raw 및 --out 필요");
         return 2;
     };
+    let mut seen_kinds = HashSet::new();
     let kind_list: Vec<String> = kinds
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .filter(|s| seen_kinds.insert(s.to_string()))
         .map(str::to_string)
         .collect();
     if kind_list.is_empty() {
@@ -196,49 +488,103 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     if !raw.is_dir() {
-        eprintln!("es-userdict: --raw 경로가 디렉터리가 아님: {}", raw.display());
+        eprintln!(
+            "es-userdict: --raw 경로가 디렉터리가 아님: {}",
+            raw.display()
+        );
         return 1;
     }
     let allowed: Option<HashSet<String>> = {
         let s: HashSet<String> = levels
             .split(',')
-            .map(|x| x.trim().to_string())
+            .map(normalize_level)
             .filter(|x| !x.is_empty())
             .collect();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     };
     let mut terms = BTreeSet::new();
+    let mut xml_stats = XmlExtractStats::default();
     for k in &kind_list {
-        let catalog = raw.join(k).join("catalog.jsonl");
-        let body = raw.join(k).join("body");
-        let xml_dir = if body.is_dir() {
-            Some(body)
-        } else if raw.join(k).is_dir() {
-            Some(raw.join(k))
-        } else {
-            Some(raw.clone())
-        };
-        let has_xml = !no_xml && xml_dir.as_ref().is_some_and(|d| {
-            fs::read_dir(d).ok().is_some_and(|rd| {
-                rd.flatten().any(|e| {
-                    let p = e.path();
-                    p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("xml")
-                })
-            })
-        });
-        if !catalog.is_file() && !has_xml {
+        // kind는 raw 아래 디렉터리 이름 하나여야 한다. 경로 구분자나
+        // 상위 이동이 섞이면 raw 밖을 읽게 되므로 거부한다.
+        if k.contains('/') || k.contains('\\') || k == "." || k == ".." {
+            eprintln!("es-userdict: --kinds 항목이 디렉터리 이름이 아님: {k}");
+            return 2;
+        }
+        let kind_dir = raw.join(k);
+        // 요청한 kind 디렉터리가 없으면 원본 루트로 폴백하지 않고 오류다.
+        // 루트를 읽으면 다른 kind의 입력이 섞여 들어간다.
+        if !kind_dir.is_dir() {
             eprintln!(
-                "es-userdict: {k} 입력(catalog.jsonl 또는 XML)을 찾지 못함: {}",
-                raw.display()
+                "es-userdict: 요청한 kind 디렉터리가 없음: {}",
+                kind_dir.display()
             );
             return 1;
         }
-        if catalog.is_file() {
-            terms.extend(extract_terms_from_catalog(&catalog, allowed.as_ref()));
+        let catalog = kind_dir.join("catalog.jsonl");
+        let catalog_exists = fs::symlink_metadata(&catalog).is_ok();
+        if catalog_exists && !catalog.is_file() {
+            eprintln!(
+                "es-userdict: catalog.jsonl이 파일이 아님: {}",
+                catalog.display()
+            );
+            return 1;
         }
-        if !no_xml {
-            if let Some(dir) = xml_dir {
-                terms.extend(extract_terms_from_xml_dir(&dir, allowed.as_ref(), limit));
+        let body = kind_dir.join("body");
+        let body_exists = fs::symlink_metadata(&body).is_ok();
+        if body_exists && !body.is_dir() {
+            eprintln!("es-userdict: body가 디렉터리가 아님: {}", body.display());
+            return 1;
+        }
+        // 본문 디렉터리가 있으면 그 아래를, 없으면 kind 디렉터리 아래를
+        // 재귀적으로 읽되 목록 페이지가 모이는 list는 제외한다.
+        let (xml_dir, exclude_list_dir) = if body.is_dir() {
+            (body, false)
+        } else {
+            (kind_dir.clone(), true)
+        };
+        let xml_files = if no_xml {
+            Vec::new()
+        } else {
+            match collect_xml_files(&xml_dir, exclude_list_dir) {
+                Ok(files) => files,
+                Err(e) => {
+                    eprintln!("es-userdict: {e}");
+                    return 1;
+                }
+            }
+        };
+        if !catalog_exists && xml_files.is_empty() {
+            eprintln!(
+                "es-userdict: {k} 입력(catalog.jsonl 또는 XML)을 찾지 못함: {}",
+                kind_dir.display()
+            );
+            return 1;
+        }
+        if catalog_exists {
+            match extract_terms_from_catalog(&catalog, allowed.as_ref()) {
+                Ok(found) => terms.extend(found),
+                Err(e) => {
+                    eprintln!("es-userdict: {e}");
+                    return 1;
+                }
+            }
+        }
+        if !xml_files.is_empty() {
+            match extract_terms_from_xml_files(xml_files, allowed.as_ref(), limit) {
+                Ok((found, stats)) => {
+                    terms.extend(found);
+                    xml_stats.files_attempted += stats.files_attempted;
+                    xml_stats.files_failed += stats.files_failed;
+                }
+                Err(e) => {
+                    eprintln!("es-userdict: {e}");
+                    return 1;
+                }
             }
         }
     }
@@ -251,13 +597,33 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("es-userdict 쓰기 실패: {e}");
         return 1;
     }
-    println!("사용자 사전 생성 완료: {} ({}건)", out.display(), terms.len());
+    println!(
+        "사용자 사전 생성 완료: {} ({}건, XML {}개 읽음, 실패 {}개)",
+        out.display(),
+        terms.len(),
+        xml_stats.files_attempted,
+        xml_stats.files_failed
+    );
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_es_userdict_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn law_xml(name: &str, kind: &str, article: &str) -> String {
+        format!(
+            r#"<법령><기본정보><법령ID>001</법령ID><법령명_한글>{name}</법령명_한글><법종구분>{kind}</법종구분><시행일자>20250101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문내용><![CDATA[{article}]]></조문내용></조문단위></조문></법령>"#
+        )
+    }
 
     #[test]
     fn extracts_defined_and_abbreviated_terms() {
@@ -277,8 +643,276 @@ mod tests {
     }
 
     #[test]
+    fn extracts_single_quoted_terms_and_rejects_mismatched_quotes() {
+        let txt = "'개인정보처리자'란 업무를 목적으로 하는 자를 말한다. ‘공공기관’이라 함은 국가기관을 말한다. 신청한 자(이하 '청구인'이라 한다).";
+        let terms = extract_terms_from_text(txt);
+        assert!(
+            terms.contains("개인정보처리자"),
+            "작은따옴표 정의를 인식해야 함: {terms:?}"
+        );
+        assert!(
+            terms.contains("공공기관"),
+            "굽은 작은따옴표 정의를 인식해야 함: {terms:?}"
+        );
+        assert!(
+            terms.contains("청구인"),
+            "작은따옴표 약칭을 인식해야 함: {terms:?}"
+        );
+
+        // 여는/닫는 따옴표 종류가 어긋나면 정의·약칭으로 보지 않는다.
+        let mismatched = "\"사업자'란 영업을 하는 자를 말한다. “수탁자\"라 함은 위탁받은 자를 말한다. (이하 ‘대리인'이라 한다)";
+        let terms = extract_terms_from_text(mismatched);
+        assert!(
+            !terms.contains("사업자"),
+            "따옴표 불일치는 거부해야 함: {terms:?}"
+        );
+        assert!(
+            !terms.contains("수탁자"),
+            "따옴표 불일치는 거부해야 함: {terms:?}"
+        );
+        assert!(
+            !terms.contains("대리인"),
+            "따옴표 불일치는 거부해야 함: {terms:?}"
+        );
+    }
+
+    #[test]
+    fn catalog_read_failure_and_broken_rows_are_errors() {
+        let tmp = test_dir("catalog");
+        let missing = tmp.join("no_such_catalog.jsonl");
+        assert!(
+            extract_terms_from_catalog(&missing, None).is_err(),
+            "카탈로그 읽기 실패를 빈 집합으로 접으면 안 됨"
+        );
+
+        let catalog = tmp.join("catalog.jsonl");
+        // 깨진 줄 하나와 타입이 어긋난 행 둘을 집계해 실패해야 한다.
+        fs::write(
+            &catalog,
+            "{\"kind\":\"법률\",\"name\":\"개인정보보호법\"}\n깨진 줄\n{\"kind\":3,\"name\":\"형법\"}\n{\"kind\":\"법률\"}\n",
+        )
+        .unwrap();
+        let err = extract_terms_from_catalog(&catalog, None).unwrap_err();
+        assert!(
+            err.contains("3행이 깨짐"),
+            "깨진 행 수를 집계해야 함: {err}"
+        );
+
+        // 행이 객체가 아니거나 데이터 행이 없어도 실패다.
+        fs::write(&catalog, "[1,2]\n").unwrap();
+        assert!(extract_terms_from_catalog(&catalog, None).is_err());
+        fs::write(&catalog, "\n\n").unwrap();
+        assert!(extract_terms_from_catalog(&catalog, None).is_err());
+
+        // 정상 카탈로그는 그대로 읽힌다.
+        fs::write(
+            &catalog,
+            "{\"kind\":\"법률\",\"name\":\"개인정보보호법\"}\n{\"kind\":\"대통령령\",\"name\":\"개인정보보호법시행령\"}\n",
+        )
+        .unwrap();
+        let terms = extract_terms_from_catalog(&catalog, None).unwrap();
+        assert!(terms.contains("개인정보보호법"));
+        assert!(terms.contains("개인정보보호법시행령"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn levels_filter_uses_one_normalized_criterion_for_catalog_and_xml() {
+        let tmp = test_dir("levels");
+        let catalog = tmp.join("catalog.jsonl");
+        fs::write(
+            &catalog,
+            "{\"kind\":\" 대통령 령 \",\"name\":\"개인정보보호법시행령\"}\n{\"kind\":\"법률\",\"name\":\"개인정보보호법\"}\n",
+        )
+        .unwrap();
+        let allowed: HashSet<String> = ["대통령령".to_string()].into_iter().collect();
+        let terms = extract_terms_from_catalog(&catalog, Some(&allowed)).unwrap();
+        assert!(
+            terms.contains("개인정보보호법시행령"),
+            "공백 표기 차이는 같은 등급이어야 함: {terms:?}"
+        );
+        assert!(!terms.contains("개인정보보호법"));
+
+        // XML 쪽 종류도 같은 정규화로 대조한다.
+        let body = tmp.join("body");
+        fs::create_dir_all(&body).unwrap();
+        fs::write(
+            body.join("1.xml"),
+            law_xml(
+                "개인정보보호법시행령",
+                "대통령 령",
+                "제1조(목적) 이 영은 목적을 정한다.",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            body.join("2.xml"),
+            law_xml(
+                "개인정보보호법",
+                "법률",
+                "제1조(목적) 이 법은 목적을 정한다.",
+            ),
+        )
+        .unwrap();
+        let (terms, stats) = extract_terms_from_xml_dir(&body, Some(&allowed), 0).unwrap();
+        assert_eq!(stats.files_attempted, 2);
+        assert_eq!(stats.files_failed, 0);
+        assert!(terms.contains("개인정보보호법시행령"), "{terms:?}");
+        assert!(!terms.contains("개인정보보호법"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xml_dir_includes_uppercase_and_nested_and_reports_parse_failures() {
+        let tmp = test_dir("xml_dir");
+        let nested = tmp.join("sub").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            tmp.join("UPPER.XML"),
+            law_xml("상위법", "법률", "제1조(목적) 이 법은 목적을 정한다."),
+        )
+        .unwrap();
+        fs::write(
+            nested.join("nested.xml"),
+            law_xml(
+                "하위법",
+                "법률",
+                "제2조(정의) \"정보주체\"란 처리되는 정보를 말한다.",
+            ),
+        )
+        .unwrap();
+        let (terms, stats) = extract_terms_from_xml_dir(&tmp, None, 0).unwrap();
+        assert_eq!(
+            stats.files_attempted, 2,
+            "대문자 확장자와 하위 디렉터리를 포함해야 함"
+        );
+        assert!(terms.contains("상위법"), "{terms:?}");
+        assert!(terms.contains("하위법"), "{terms:?}");
+        assert!(terms.contains("정보주체"), "{terms:?}");
+
+        // 깨진 XML이 섞이면 건너뛰지 않고 읽은 수·실패 수와 함께 실패한다.
+        fs::write(nested.join("broken.xml"), "<법령><기본정보>").unwrap();
+        let err = extract_terms_from_xml_dir(&tmp, None, 0).unwrap_err();
+        assert!(
+            err.contains("파일 3개를 읽어 1개 실패"),
+            "읽은 수·실패 수를 보고해야 함: {err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_rejects_missing_kind_dir_without_root_fallback() {
+        let tmp = test_dir("missing_kind");
+        // 원본 루트에 XML이 있어도 요청한 kind 디렉터리가 없으면 읽지 않는다.
+        fs::write(
+            tmp.join("root.xml"),
+            law_xml("루트법", "법률", "제1조(목적) 이 법은 목적을 정한다."),
+        )
+        .unwrap();
+        let out = tmp.join("dict.txt");
+        let rc = run(&[
+            "--raw".into(),
+            tmp.to_string_lossy().into_owned(),
+            "--kinds".into(),
+            "law".into(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(rc, 0, "kind 디렉터리가 없으면 오류여야 함");
+        assert!(!out.exists(), "루트로 폴백해 사전을 쓰면 안 됨");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_fails_on_broken_catalog_or_xml_without_touching_out() {
+        let tmp = test_dir("broken_inputs");
+        let law = tmp.join("raw").join("law");
+        fs::create_dir_all(law.join("body")).unwrap();
+        let out = tmp.join("dict.txt");
+        fs::write(&out, "기존용어\n").unwrap();
+        let run_args = |out: &Path| {
+            vec![
+                "--raw".to_string(),
+                tmp.join("raw").to_string_lossy().into_owned(),
+                "--out".to_string(),
+                out.to_string_lossy().into_owned(),
+            ]
+        };
+
+        // 깨진 카탈로그 줄이 있으면 XML이 멀쩡해도 전체 실패다.
+        fs::write(
+            law.join("catalog.jsonl"),
+            "{\"kind\":\"법률\",\"name\":\"개인정보보호법\"}\n깨진 줄\n",
+        )
+        .unwrap();
+        fs::write(
+            law.join("body").join("1.xml"),
+            law_xml(
+                "개인정보보호법",
+                "법률",
+                "제1조(목적) 이 법은 목적을 정한다.",
+            ),
+        )
+        .unwrap();
+        assert_ne!(run(&run_args(&out)), 0);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "기존용어\n");
+
+        // 깨진 XML이 섞여도 전체 실패이고 기존 출력은 그대로다.
+        fs::write(
+            law.join("catalog.jsonl"),
+            "{\"kind\":\"법률\",\"name\":\"개인정보보호법\"}\n",
+        )
+        .unwrap();
+        fs::write(law.join("body").join("broken.XML"), "<법령>").unwrap();
+        assert_ne!(run(&run_args(&out)), 0);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "기존용어\n");
+
+        // 손상을 치우면 정상 생성된다.
+        fs::remove_file(law.join("body").join("broken.XML")).unwrap();
+        assert_eq!(run(&run_args(&out)), 0);
+        assert!(fs::read_to_string(&out).unwrap().contains("개인정보보호법"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_permissions_and_ignores_planted_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = test_dir("atomic");
+        let out = tmp.join("dict.txt");
+        fs::write(&out, "기존용어\n").unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o640)).unwrap();
+        // 예측 가능한 옛 임시 이름에 링크를 심어 둬도 따라가지 않는다.
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, "피해자\n").unwrap();
+        let planted = tmp.join(format!(".dict.txt.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        write_file_atomic(&out, "새용어\n").unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "새용어\n");
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "피해자\n",
+            "심어 둔 링크를 따라가면 안 됨"
+        );
+        let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "기존 출력 권한을 보존해야 함");
+        // 임시 파일이 남지 않는다(심어 둔 링크 제외).
+        let leftovers: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp.") && !n.ends_with(&std::process::id().to_string()))
+            .collect();
+        assert!(leftovers.is_empty(), "임시 파일이 남음: {leftovers:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn run_preserves_existing_out_on_missing_or_empty_raw() {
-        let tmp = std::env::temp_dir().join(format!("klaw_es_userdict_test_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("klaw_es_userdict_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let out = tmp.join("dict.txt");
@@ -330,9 +964,17 @@ mod tests {
         let out_s = out.to_string_lossy().into_owned();
         let missing = tmp.join("no_such_dir").to_string_lossy().into_owned();
 
-        let rc = run(&["--raw".into(), missing.clone(), "--out".into(), out_s.clone()]);
+        let rc = run(&[
+            "--raw".into(),
+            missing.clone(),
+            "--out".into(),
+            out_s.clone(),
+        ]);
         assert_ne!(rc, 0, "없는 입력 경로는 오류로 보고해야 함");
-        assert!(!out.exists(), "입력이 없으면 0바이트 사용자 사전을 쓰면 안 됨");
+        assert!(
+            !out.exists(),
+            "입력이 없으면 0바이트 사용자 사전을 쓰면 안 됨"
+        );
 
         let empty = tmp.join("empty").to_string_lossy().into_owned();
         fs::create_dir_all(&empty).unwrap();
@@ -341,17 +983,23 @@ mod tests {
         assert!(!out.exists());
 
         let rc = run(&[
-            "--raw".into(), empty.clone(),
-            "--kinds".into(), ",".into(),
-            "--out".into(), out_s.clone(),
+            "--raw".into(),
+            empty.clone(),
+            "--kinds".into(),
+            ",".into(),
+            "--out".into(),
+            out_s.clone(),
         ]);
         assert_eq!(rc, 2, "빈 kind 목록은 사용 오류여야 함");
 
         for bad in ["abc", "0", "-1", "1.5"] {
             let rc = run(&[
-                "--raw".into(), empty.clone(),
-                "--out".into(), out_s.clone(),
-                "--limit".into(), bad.into(),
+                "--raw".into(),
+                empty.clone(),
+                "--out".into(),
+                out_s.clone(),
+                "--limit".into(),
+                bad.into(),
             ]);
             assert_eq!(rc, 2, "es-userdict --limit {bad} 손상값은 거부해야 함");
         }
@@ -365,11 +1013,76 @@ mod tests {
         )
         .unwrap();
         let rc = run(&[
-            "--raw".into(), tmp.join("partial").to_string_lossy().into_owned(),
-            "--kinds".into(), "law,admrul".into(),
-            "--out".into(), out_s.clone(),
+            "--raw".into(),
+            tmp.join("partial").to_string_lossy().into_owned(),
+            "--kinds".into(),
+            "law,admrul".into(),
+            "--out".into(),
+            out_s.clone(),
         ]);
         assert_ne!(rc, 0, "요청한 kind 의 입력이 없으면 오류로 보고해야 함");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_rejects_duplicate_and_absorbed_options() {
+        let tmp = test_dir("dup_and_absorb_opts");
+        let raw_s = tmp.to_string_lossy().into_owned();
+        let out_s = tmp.join("out.txt").to_string_lossy().into_owned();
+
+        // 중복 옵션 거부
+        let rc_dup = run(&[
+            "--raw".into(),
+            raw_s.clone(),
+            "--raw".into(),
+            raw_s.clone(),
+            "--out".into(),
+            out_s.clone(),
+        ]);
+        assert_eq!(rc_dup, 2);
+
+        let rc_dup_flag = run(&[
+            "--raw".into(),
+            raw_s.clone(),
+            "--no-xml".into(),
+            "--no-xml".into(),
+            "--out".into(),
+            out_s.clone(),
+        ]);
+        assert_eq!(rc_dup_flag, 2);
+
+        // 값 자리에 다음 옵션이 오면 흡수하지 않고 거부
+        let rc_absorb = run(&["--raw".into(), "--out".into(), out_s.clone()]);
+        assert_eq!(rc_absorb, 2);
+
+        let rc_missing_val = run(&["--raw".into(), raw_s, "--out".into()]);
+        assert_eq!(rc_missing_val, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_xml_files_skips_dag_duplicate_and_cycle_symlinks() {
+        let tmp = test_dir("symlink_dag");
+        let real_sub = tmp.join("real");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(
+            real_sub.join("1.xml"),
+            law_xml("개인정보보호법", "법률", "제1조(목적) 이 법은 목적을 정한다."),
+        )
+        .unwrap();
+        // 같은 디렉터리를 가리키는 링크(DAG)와 상위 디렉터리를 가리키는 순환 링크
+        std::os::unix::fs::symlink(&real_sub, tmp.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&tmp, real_sub.join("loop_back")).unwrap();
+
+        let (terms, stats) = extract_terms_from_xml_dir(&tmp, None, 0).unwrap();
+        assert_eq!(
+            stats.files_attempted, 1,
+            "DAG 중복·순환 링크를 건너뛰어 파일을 한 번만 읽어야 함"
+        );
+        assert_eq!(stats.files_failed, 0);
+        assert!(terms.contains("개인정보보호법"), "{terms:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

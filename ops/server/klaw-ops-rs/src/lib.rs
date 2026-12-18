@@ -172,14 +172,66 @@ pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// 자식 프로세스 출력을 기다리는 기본 상한(초). `KLAW_CMD_TIMEOUT_SEC` 로 바꾼다.
+///
+/// `Command::output()` 은 시간 상한이 없어, 네트워크가 끊긴 `git fetch`·느린 `systemctl` 하나에
+/// oneshot 유닛이 영원히 `activating` 에 남았다 (#805). 유닛의 `TimeoutStartSec` 이 마지막
+/// 그물이지만, 프로그램도 스스로 끊어야 실패 이유가 남는다.
+const CMD_TIMEOUT_DEFAULT_SECS: u64 = 120;
+
+fn cmd_timeout() -> Duration {
+    let secs = env::var("KLAW_CMD_TIMEOUT_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(CMD_TIMEOUT_DEFAULT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// `run_limited`(#735) 를 `Output` 으로 감싼다. 상한을 넘기면 `TimedOut` 오류다.
+///
+/// 파이프를 물린 손자 프로세스가 남아 있어도 매달리지 않도록 자식 대기·파이프 읽기 모두
+/// 시간 상한을 둔다(#805).
+pub fn run_cmd_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> std::io::Result<Output> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = run_limited(cmd, timeout, None)?;
+    let Some(status) = out.status else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{prog} 가 {}초 안에 끝나지 않아 멈췄습니다", timeout.as_secs()),
+        ));
+    };
+    Ok(Output {
+        status,
+        stdout: out.stdout.into_bytes(),
+        stderr: out.stderr.into_bytes(),
+    })
+}
+
 pub fn run_cmd(prog: &str, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(prog).args(args).output()
+    run_cmd_timeout(prog, args, cmd_timeout(), None, &[])
+}
+
+/// 환경 변수를 얹어 실행한다. 오류 문구를 문자열로 가르는 호출부가 로케일을 고정할 때 쓴다.
+pub fn run_cmd_env(prog: &str, args: &[&str], envs: &[(&str, &str)]) -> std::io::Result<Output> {
+    run_cmd_timeout(prog, args, cmd_timeout(), None, envs)
 }
 
 pub fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {
-    Command::new(prog)
-        .args(args)
-        .output()
+    run_cmd(prog, args)
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
@@ -205,6 +257,90 @@ pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> O
             }
         }
     }
+}
+
+/// 시간 상한을 건 외부 명령 실행 결과 (#735).
+#[derive(Debug, Clone)]
+pub struct LimitedOutput {
+    /// `None` 이면 상한을 넘겨 중단했다(`timed_out`).
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// 외부 명령을 `timeout` 안에서만 기다린다. 상한을 넘기면 프로세스를 죽이고 `timed_out` 으로 돌려준다.
+///
+/// 표준 출력·오류를 파이프로 읽는 스레드를 따로 두어, 출력이 파이프 버퍼를 넘겨도 멈추지 않는다
+/// (#735: 알림 명령·`git` 이 멈추면 감시기·보고서 생성 전체가 무기한 매달리던 문제).
+pub fn run_limited(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    stdin_bytes: Option<Vec<u8>>,
+) -> std::io::Result<LimitedOutput> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    // 파이프 읽기는 채널로 받는다. 상한을 넘겨 자식을 죽여도 손자 프로세스가 파이프를 쥐고 있으면
+    // `read_to_end` 가 끝나지 않을 수 있어, 일정 시간만 기다리고 포기한다.
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut s) = out_pipe {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = Read::read_to_end(&mut s, &mut b);
+            let _ = out_tx.send(b);
+        });
+    }
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut s) = err_pipe {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = Read::read_to_end(&mut s, &mut b);
+            let _ = err_tx.send(b);
+        });
+    }
+    if let (Some(mut sink), Some(data)) = (child.stdin.take(), stdin_bytes) {
+        // 자식이 입력을 읽지 않고 멈춰도 여기서 막히지 않게 따로 쓴다.
+        let _ = thread::spawn(move || {
+            let _ = Write::write_all(&mut sink, &data);
+        });
+    }
+
+    let status = wait_child_with_timeout(&mut child, timeout);
+    let timed_out = status.is_none();
+    let wait = Duration::from_millis(500);
+    let stdout = out_rx
+        .recv_timeout(wait)
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_else(|_| String::from("[출력을 읽지 못했습니다]"));
+    let stderr = err_rx
+        .recv_timeout(wait)
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    Ok(LimitedOutput {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// 오류 메시지의 마지막 `max_chars` 글자만 남긴다.
+pub fn tail_chars(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    let n = t.chars().count();
+    if n <= max_chars {
+        return t.to_string();
+    }
+    t.chars().skip(n - max_chars).collect()
 }
 
 /// 고유 임시 파일(`create_new`), 심볼릭 링크 거부, 기존 권한 승계, `sync_all` 후 원자적 교체 (#702).
@@ -314,12 +450,74 @@ pub fn stop_requested() -> bool {
     STOP_FLAG.load(Ordering::SeqCst)
 }
 
+/// `$NOTIFY_SOCKET` 로 상태 문자열을 보낸다(sd_notify(3) 의 최소판).
+///
+/// systemd 는 `WatchdogSec=` 를 켜면 이 신호가 끊길 때 프로세스를 "살아 있는 채 멈춘 것"으로
+/// 보고 다시 띄운다(#805). 소켓이 없거나(손으로 실행) 보내지 못하면 조용히 `false` 다.
+#[cfg(target_os = "linux")]
+pub fn sd_notify(state: &str) -> bool {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(path) = env::var_os("NOTIFY_SOCKET") else {
+        return false;
+    };
+    let raw = path.to_string_lossy().to_string();
+    if raw.is_empty() {
+        return false;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return false;
+    };
+    // 추상 소켓은 앞의 '@' 대신 NUL 로 시작하는 주소다.
+    let addr = match raw.strip_prefix('@') {
+        Some(name) => match SocketAddr::from_abstract_name(name.as_bytes()) {
+            Ok(a) => a,
+            Err(_) => return false,
+        },
+        None => match SocketAddr::from_pathname(&raw) {
+            Ok(a) => a,
+            Err(_) => return false,
+        },
+    };
+    sock.connect_addr(&addr).is_ok() && sock.send(state.as_bytes()).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sd_notify(_state: &str) -> bool {
+    false
+}
+
+/// systemd watchdog 에 "살아 있다"를 알린다. `WatchdogSec` 를 켜지 않은 실행에서는 무해하다.
+pub fn watchdog_ping() -> bool {
+    sd_notify("WATCHDOG=1")
+}
+
 #[cfg(unix)]
 pub fn try_flock_exclusive(file: &fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+}
+
+/// 파일 잠금을 얻을 때까지 기다린다. 잠금은 `file` 을 닫을 때 풀린다.
+///
+/// 읽고 고쳐 쓰는 상태 파일을 여러 프로세스가 동시에 건드릴 때 쓴다. 잠금 없이
+/// 각자 읽은 사본을 쓰면 한쪽 갱신이 통째로 유실된다 (#805 리뷰).
+#[cfg(unix)]
+pub fn flock_exclusive(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    loop {
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -833,7 +1031,8 @@ impl DiscordClient {
         }
 
         let text = String::from_utf8_lossy(&out_bytes);
-        let (resp, code_str) = text.rsplit_once('\n').unwrap_or((&text, "0"));
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let (resp, code_str) = trimmed.rsplit_once('\n').unwrap_or((trimmed, "0"));
         let code: u16 = code_str.trim().parse().unwrap_or(0);
         if code >= 400 || code == 0 {
             let snip: String = resp.chars().take(200).collect();
@@ -892,6 +1091,12 @@ impl DiscordClient {
     }
 }
 
+/// Discord 알림이 설정되어 있는가. `notify_discord` 의 `false` 가 '설정 없음'인지 '보내지 못함'인지
+/// 가라내는 데 쓴다(#735).
+pub fn discord_configured(cfg: &BTreeMap<String, String>) -> bool {
+    DiscordClient::from_cfg(cfg).is_some()
+}
+
 pub fn notify_discord(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[String]) -> bool {
     let Some(client) = DiscordClient::from_cfg(cfg) else {
         return false;
@@ -922,6 +1127,47 @@ mod lib_tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn test_run_cmd_timeout_cuts_a_hung_child_805() {
+        // `Command::output()` 는 상한이 없어 oneshot 유닛이 영원히 activating 에 남았다 (#805).
+        let t0 = Instant::now();
+        let err = run_cmd_timeout("sleep", &["30"], Duration::from_millis(120), None, &[])
+            .expect_err("상한을 넘으면 오류여야 한다");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5), "상한이 듣지 않았다");
+
+        let out = run_cmd_timeout("echo", &["hello"], Duration::from_secs(5), None, &[])
+            .expect("짧은 명령은 그대로 끝난다");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sd_notify_sends_watchdog_to_notify_socket_805() {
+        use std::os::unix::net::UnixDatagram;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("notify");
+        let sock_path = dir.join("notify.sock");
+        let sock = UnixDatagram::bind(&sock_path).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let prev = env::var_os("NOTIFY_SOCKET");
+        env::set_var("NOTIFY_SOCKET", &sock_path);
+        assert!(watchdog_ping(), "소켓이 있는데 보내지 못했다");
+        let mut buf = [0u8; 64];
+        let n = sock.recv(&mut buf).expect("watchdog 신호");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+
+        env::remove_var("NOTIFY_SOCKET");
+        assert!(!watchdog_ping(), "소켓이 없으면 조용히 false 여야 한다");
+        match prev {
+            Some(v) => env::set_var("NOTIFY_SOCKET", v),
+            None => env::remove_var("NOTIFY_SOCKET"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

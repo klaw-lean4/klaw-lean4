@@ -8,7 +8,7 @@ pub mod pyval;
 pub mod checks;
 
 use md5::Md5;
-use pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
+use pyval::{divmod1000, json_str, py_cmp, V, R};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -44,7 +44,7 @@ const FAULT_KEY_FIELDS: [&str; 11] =
 // ------------------------------------------------------------ 파일 쓰기
 
 /// 파이썬 텍스트 모드 읽기(newline=None): `\r\n`, 홀로 선 `\r` 은 `\n` 이 된다.
-fn universal_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn universal_newlines(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\r') {
         return s.into();
     }
@@ -59,26 +59,74 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 
 /// `write_if_changed(path, text)`: 내용이 같으면(텍스트 모드로 읽은 내용) 파일을 건드리지 않고 false.
 pub fn write_if_changed(path: &Path, text: &str) -> R<bool> {
+    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    write_if_changed_from(path, text, SEQ.fetch_add(1, AOrd::Relaxed))
+}
+
+/// 임시 이름은 `first_seq` 부터 시작해 이미 있으면 다음 번호로 넘어간다.
+/// **이미 있던 임시 파일은 지우지 않는다**(다른 실행·남은 파일일 수 있다).
+fn write_if_changed_from(path: &Path, text: &str, first_seq: usize) -> R<bool> {
     let ctx = |e: std::io::Error| format!("{}: {}", path.display(), e);
-    match fs::read(path) {
-        Ok(b) => {
+    // 심볼릭 링크는 따라가 읽거나 대상 권한을 이어받지 않고 새 일반 파일로 교체한다(#823).
+    let mode = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => None,
+        Ok(m) => {
+            let b = fs::read(path).map_err(ctx)?;
             let s = std::str::from_utf8(&b).map_err(|e| format!("{}: UnicodeDecodeError: {}", path.display(), e))?;
             if universal_newlines(s) == text {
                 return Ok(false);
             }
+            Some(m.permissions())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(ctx(e)),
-    }
+    };
     if let Some(d) = path.parent() {
-        fs::create_dir_all(d).map_err(ctx)?;
+        if !d.as_os_str().is_empty() {
+            fs::create_dir_all(d).map_err(ctx)?;
+        }
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text.as_bytes()).map_err(ctx)?;
-    fs::rename(&tmp, path).map_err(ctx)?;
+    // 예측 가능한 고정 임시 이름은 미리 심어 둔 링크를 따라갈 수 있다.
+    // 유일한 이름을 create_new 로 만들어 링크·기존 파일을 따라가지 않는다.
+    use std::io::Write as _;
+    let mut seq = first_seq;
+    let (tmp, mut f) = loop {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".tmp-{}-{}", std::process::id(), seq));
+        let tmp = PathBuf::from(tmp);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && seq - first_seq < 1024 => seq += 1,
+            Err(e) => return Err(ctx(e)),
+        }
+    };
+    let cleanup = |tmp: &Path| {
+        let _ = fs::remove_file(tmp);
+    };
+    // 내용을 디스크에 내린 뒤 이름을 바꾼다(전원이 끊겨도 반쯤 쓴 파일이 보이지 않게).
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        cleanup(&tmp);
+        return Err(ctx(e));
+    }
+    drop(f);
+    if let Some(p) = mode {
+        if let Err(e) = fs::set_permissions(&tmp, p) {
+            cleanup(&tmp);
+            return Err(ctx(e));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        cleanup(&tmp);
+        return Err(ctx(e));
+    }
     Ok(true)
+}
+
+/// 파일이 있는가. 깨진 심볼릭 링크도 "있음"이다(`exists()` 는 따라가서 false 를 낸다).
+fn path_present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 /// `_prune_stale_lean`: `.lean` 으로 끝나고 keep 에 없는 것을 지운다(실패는 무시).
@@ -103,11 +151,15 @@ pub fn kernel_tree(src: &Path) -> R<Vec<(String, String)>> {
     }
     for sub in ["Core", "Theories"] {
         let d = src.join(sub);
+        // 손실 변환(to_string_lossy)은 다른 파일을 읽거나 출력 경로를 망가뜨린다. 이름은 UTF-8 이어야 한다.
         let mut names: Vec<String> = fs::read_dir(&d)
             .map_err(|e| format!("{}: {}", d.display(), e))?
             .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+            .map(|e| match e.file_name().into_string() {
+                Ok(s) => Ok(s),
+                Err(n) => Err(format!("{}: 파일 이름이 UTF-8 이 아니다: {:?}", d.display(), n)),
+            })
+            .collect::<R<Vec<String>>>()?;
         names.sort();
         for fname in names {
             if fname.ends_with(".lean") {
@@ -121,10 +173,13 @@ pub fn kernel_tree(src: &Path) -> R<Vec<(String, String)>> {
 // ------------------------------------------------------------ 이름과 문서 주석
 
 /// `lean_ident(law_id)`: "L" + str(id), [0-9A-Za-z_] 밖의 글자(코드포인트)는 "_".
-/// 비-ASCII·구분자 문자가 치환된 경우에만 `_h{sha256[:8]}` 를 붙여 충돌을 막는다 (#410).
+/// 정제한 경우에는 `_h{sha256 앞 16자리}` 를 붙여 서로 다른 id 가 같은 이름을 만들지 않게 한다 (#410, #823).
+/// 정제되지 않은 id 라도 그 이름이 이미 탈출 표지 꼴(`_h` + 16진 8~16자리로 끝남)이면
+/// 정제된 id 의 이름을 그대로 적은 것이므로 함께 탈출한다(그래야 두 id 가 한 이름으로 만나지 않는다).
+/// 빈 id 도 탈출해 자기 이름을 갖는다.
 pub fn lean_ident(v: &V) -> String {
     let s = v.to_py_str();
-    let mut o = String::with_capacity(s.len() + 12);
+    let mut o = String::with_capacity(s.len() + 20);
     let mut sanitized = false;
     o.push('L');
     for c in s.chars() {
@@ -135,12 +190,23 @@ pub fn lean_ident(v: &V) -> String {
             sanitized = true;
         }
     }
-    if sanitized {
+    if sanitized || s.is_empty() || ends_with_escape_marker(&o[1..]) {
         let h = hex(&Sha256::digest(s.as_bytes()));
         o.push_str("_h");
-        o.push_str(&h[..8]);
+        o.push_str(&h[..16]);
     }
     o
+}
+
+/// 탈출 표지를 붙인 이름의 꼴인가: `_h` 뒤에 16진 8~16자리.
+/// 탈출 표지는 16진 16자리로만 붙으므로 더 긴 16진수 꼬리는 해당하지 않는다.
+fn ends_with_escape_marker(body: &str) -> bool {
+    let b = body.as_bytes();
+    let mut i = b.len();
+    while i > 0 && b[i - 1].is_ascii_hexdigit() {
+        i -= 1;
+    }
+    (8..=16).contains(&(b.len() - i)) && body[..i].ends_with("_h")
 }
 
 /// Lean 문서 주석 안에서 주석을 닫거나 여는 `-/`, `/-` 를 깨뜨린다.
@@ -179,14 +245,54 @@ fn span_unit_text(v: &V) -> R<&str> {
     }
 }
 
-/// `artlabel(code)`
+/// Nat 으로 읽는 수의 정규형 글자(앞자리 0 없음).
+/// 정수 `1` 과 문자열 `"1"`, `"01"` 은 Lean 에서 모두 `nat_lit 1` 이므로 같은 수로 다룬다(#823).
+fn nat_canon(v: &V, what: &str) -> R<String> {
+    let t = nat_text(v, what)?;
+    let t = t.trim_start_matches('0');
+    Ok(if t.is_empty() { "0".to_string() } else { t.to_string() })
+}
+
+/// 참·거짓 자리의 값. 문자열·목록·사전은 조용히 접지 않고 오류다(`"false"` 가 참이 되던 경로, #823).
+fn flag(v: Option<&V>, what: &str) -> R<bool> {
+    match v {
+        None | Some(V::Null) => Ok(false),
+        Some(V::Bool(b)) => Ok(*b),
+        Some(x @ (V::Int(_) | V::Float(_))) => Ok(x.truthy()),
+        Some(V::Str(s)) => Err(format!("TypeError: {} 는 참·거짓 값이어야 한다 (문자열 {:?})", what, s)),
+        Some(o) => Err(format!("TypeError: {} 는 참·거짓 값이어야 한다 ({})", what, o.type_name())),
+    }
+}
+
+/// 생산자가 항상 채우는 참·거짓 칸(조·항 `deleted`). 누락·`null` 을 현행으로 접지 않는다(#823).
+/// 호·목 `deleted` 는 생산자가 거짓일 때 생략하므로 이 검사를 쓰지 않는다.
+fn flag_req(v: Option<&V>, what: &str) -> R<bool> {
+    match v {
+        None | Some(V::Null) => Err(format!("KeyError: '{}' 칸이 없다 (누락·null 을 거짓으로 읽지 않는다)", what)),
+        _ => flag(v, what),
+    }
+}
+
+/// 10진 비음수 글자끼리의 `<` 비교(자릿수 → 사전순). 빅 정수를 u64 로 줄이지 않는다.
+fn nat_lt(a: &str, b: &str) -> bool {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b)) == std::cmp::Ordering::Less
+}
+
+/// `artlabel(code)`: 조 코드 `제N조[의M]`. 조 코드는 1000 이상의 10진 정수다.
+/// 0·음수·불리언·1000 미만은 조 표기가 아니므로 문서 주석을 그럴듯하게 채우지 않고 오류다(#823).
 fn artlabel(v: &V) -> R<String> {
     let t = match v {
         V::Int(s) => s.clone(),
-        V::Bool(b) => (*b as u8).to_string(),
-        _ => return Err(format!("TypeError: divmod on {}", v.type_name())),
+        _ => return Err(format!("TypeError: 조 번호는 정수여야 한다 ({})", v.type_name())),
     };
-    let (n, b) = divmod1000(&t);
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("ValueError: 조 번호가 10진 비음수 정수가 아니다: {:?}", t));
+    }
+    let canon = t.trim_start_matches('0');
+    if canon.is_empty() || nat_lt(canon, "1000") {
+        return Err(format!("ValueError: 조 번호가 조 코드(1000 이상)가 아니다: {}", t));
+    }
+    let (n, b) = divmod1000(canon);
     Ok(if b != 0 { format!("제{}조의{}", n, b) } else { format!("제{}조", n) })
 }
 
@@ -291,6 +397,7 @@ fn emit_list_p3(xs: &[(&V, &V, &V)]) -> R<String> {
 struct Ref {
     dst: V,
     dst_name: Option<V>,
+    canon_key: String,
     r5: String,
 }
 
@@ -312,67 +419,75 @@ fn emit_list_r5(rs: &[&Ref]) -> R<String> {
 // ------------------------------------------------------------ 조 리터럴
 
 /// `art_lit(a)`. a 는 조 dict.
+/// 항·호·목·별표 번호는 Nat 으로 읽으므로, 자료형(`1` / `"1"` / `"01"`)이 달라도 같은 수면 같은 번호다(#823).
+/// 같은 번호가 다시 오면 목록에 두 번 넣지 않는다(처음 자리를 지킨다).
 fn art_lit(a: &V) -> R<String> {
     let paras = a.at("paras")?.as_list()?;
-    let deleted = |p: &V| p.get("deleted").map_or(false, |d| d.truthy());
+    let live = !flag_req(a.get("deleted"), "deleted")?;
+    // (정규형 번호, 항 번호, 항 dict, 삭제 여부) — 번호 정규형으로 같은 수를 가른다
+    let mut plist: Vec<(String, &V, &V, bool)> = Vec::with_capacity(paras.len());
     let mut ps: Vec<&V> = Vec::new();
+    let mut ps_key: HashSet<String> = HashSet::new();
     for p in paras {
         let no = p.at("no")?;
-        if no.truthy() {
+        let k = nat_canon(no, "para.no")?;
+        let d = flag_req(p.get("deleted"), "deleted")?;
+        if k != "0" && ps_key.insert(k.clone()) {
             ps.push(no);
         }
+        plist.push((k, no, p, d));
     }
     let mut its: Vec<(&V, &V)> = Vec::new();
-    let mut mks: Vec<(&V, &V, &V)> = Vec::new();
-    for p in paras {
-        if deleted(p) {
+    let mut its_key: HashSet<(String, String)> = HashSet::new();
+    for (pk, pno, p, pd) in &plist {
+        if *pd {
             continue;
         }
-        let pno = p.at("no")?;
         for i in p.at("items")?.as_list()? {
-            if deleted(i) {
-                continue;
-            }
-            its.push((pno, i.at("no")?));
-        }
-    }
-    // dps: 그 번호의 항이 모두 삭제된 번호 (집합 → 정렬)
-    let mut seen = HashSet::new();
-    let mut dps: Vec<&V> = Vec::new();
-    for &n in &ps {
-        let mut all = true;
-        for p in paras {
-            if py_eq(p.at("no")?, n) && !deleted(p) {
-                all = false;
-                break;
-            }
-        }
-        if all && seen.insert(n.key()?) {
-            dps.push(n);
-        }
-    }
-    sort_by_py(&mut dps, |x| *x)?;
-    for p in paras {
-        if deleted(p) {
-            continue;
-        }
-        let pno = p.at("no")?;
-        for i in p.at("items")?.as_list()? {
-            if deleted(i) {
+            if flag(i.get("deleted"), "deleted")? {
                 continue;
             }
             let ino = i.at("no")?;
-            if !ino.truthy() {
+            if its_key.insert((pk.clone(), nat_canon(ino, "item.no")?)) {
+                its.push((*pno, ino));
+            }
+        }
+    }
+    // dps: 그 번호의 항이 모두 삭제된 번호 (첫 자리 순서 → 수치 오름차순 정렬)
+    let mut dps_pairs: Vec<(&str, &V)> = Vec::new();
+    let mut dps_key: HashSet<String> = HashSet::new();
+    for (pk, pno, _, _) in &plist {
+        if pk == "0" {
+            continue;
+        }
+        let all = plist.iter().filter(|(k, _, _, _)| k == pk).all(|(_, _, _, d)| *d);
+        if all && dps_key.insert(pk.clone()) {
+            dps_pairs.push((pk.as_str(), *pno));
+        }
+    }
+    dps_pairs.sort_by(|a, b| nat_cmp(a.0, b.0));
+    let dps: Vec<&V> = dps_pairs.into_iter().map(|(_, v)| v).collect();
+    let mut mks: Vec<(&V, &V, &V)> = Vec::new();
+    let mut mks_key: HashSet<(String, String, String)> = HashSet::new();
+    for (pk, pno, p, pd) in &plist {
+        if *pd {
+            continue;
+        }
+        for i in p.at("items")?.as_list()? {
+            if flag(i.get("deleted"), "deleted")? {
                 continue;
             }
+            let ino = i.at("no")?;
+            let ik = nat_canon(ino, "item.no")?;
             if let Some(subs) = i.get("subs") {
                 for sb in subs.as_list()? {
-                    if deleted(sb) {
+                    if flag(sb.get("deleted"), "deleted")? {
                         continue;
                     }
                     let sno = sb.at("no")?;
-                    if sno.truthy() {
-                        mks.push((pno, ino, sno));
+                    let sk = nat_canon(sno, "mok.no")?;
+                    if sk != "0" && mks_key.insert((pk.clone(), ik.clone(), sk)) {
+                        mks.push((*pno, ino, sno));
                     }
                 }
             }
@@ -380,7 +495,7 @@ fn art_lit(a: &V) -> R<String> {
     }
     let mut s = String::from("(Art.mk ");
     nat(&mut s, a.at("code")?)?;
-    s.push_str(if a.at("deleted")?.truthy() { " false " } else { " true " });
+    s.push_str(if live { " true " } else { " false " });
     s.push_str(&emit_list_n(&ps)?);
     s.push(' ');
     s.push_str(&emit_list_p2(&its)?);
@@ -390,6 +505,136 @@ fn art_lit(a: &V) -> R<String> {
     s.push_str(&emit_list_p3(&mks)?);
     s.push(')');
     Ok(s)
+}
+
+/// 결함 `kind` 의 정본 표기. 표기만 다른(대소문자·구분자) kind 는 날짜·기간 수집에서
+/// 조용히 빠지므로 오류로 알린다(#823).
+const FAULT_KINDS: [&str; 15] = [
+    "invalidDate",
+    "validityExpired",
+    "provisionExpired",
+    "effectiveDate",
+    "danglingArticle",
+    "addendumDangling",
+    "deletedArticle",
+    "danglingPara",
+    "deletedPara",
+    "danglingItem",
+    "deletedItem",
+    "danglingMok",
+    "deletedMok",
+    "danglingAnnex",
+    "duplicateArticle",
+];
+
+fn kind_norm(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 결함 `kind`: 문자열이어야 하고, 정본 표기와 글자만 다른 변형은 받지 않는다.
+fn fault_kind(v: &V) -> R<&str> {
+    let s = match v {
+        V::Str(s) => s.as_str(),
+        o => return Err(format!("TypeError: 결함 kind 는 문자열이어야 한다 ({})", o.type_name())),
+    };
+    let n = kind_norm(s);
+    if let Some(c) = FAULT_KINDS.iter().find(|c| kind_norm(c) == n) {
+        if *c != s {
+            return Err(format!("ValueError: 결함 kind 표기가 다르다: {:?} (정본 {:?})", s, c));
+        }
+    }
+    Ok(s)
+}
+
+/// 10진 비음수 글자끼리의 순서(자릿수 → 사전순).
+fn nat_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// `[연, 월, 일]` 을 정규형 10진 글자로. 정수와 숫자 문자열은 같은 수로 읽는다(#823).
+fn date_parts(v: &V) -> R<(String, String, String)> {
+    let a = v.as_list()?;
+    if a.len() != 3 {
+        return Err(format!("ValueError: 날짜가 세 수가 아니다: {}", v.to_py_str()));
+    }
+    Ok((nat_canon(&a[0], "date.year")?, nat_canon(&a[1], "date.month")?, nat_canon(&a[2], "date.day")?))
+}
+
+fn leap_year(y: &str) -> bool {
+    let d = |k: u64| pyval::int_mod(y, k) == 0;
+    d(4) && (!d(100) || d(400))
+}
+
+/// `lean/KLawC/Core/Calendar.lean` 의 `Date.valid y m d` 와 같은 판정.
+fn date_valid(y: &str, m: &str, d: &str) -> bool {
+    let days = match m.parse::<u64>().ok() {
+        Some(1) | Some(3) | Some(5) | Some(7) | Some(8) | Some(10) | Some(12) => 31,
+        Some(4) | Some(6) | Some(9) | Some(11) => 30,
+        Some(2) => {
+            if leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    if days == 0 {
+        return false;
+    }
+    // 1 ≤ d ≤ days
+    !nat_lt(d, "1") && !nat_lt(&days.to_string(), d)
+}
+
+/// 생성하지 않는(문맥 전용 등) 법령도 emit 이 읽는 자리의 꼴은 검사한다(#823).
+/// `law_chunk` 와 같은 자리를 읽되 생성 글자는 만들지 않는다.
+fn check_law(l: &V) -> R<()> {
+    lean_doc(l.get("name"))?;
+    lean_doc(l.get("kind"))?;
+    l.at("effective")?;
+    l.at("sha256")?.as_str().ok_or("TypeError: sha256 is not subscriptable")?;
+    for a in l.at("articles")?.as_list()? {
+        nat_canon(a.at("code")?, "article.code")?;
+        flag_req(a.get("deleted"), "deleted")?;
+        for p in a.at("paras")?.as_list()? {
+            nat_canon(p.at("no")?, "para.no")?;
+            let p_del = flag_req(p.get("deleted"), "deleted")?;
+            let items = match (p_del, p.get("items")) {
+                (true, None) => &[][..],
+                _ => p.at("items")?.as_list()?,
+            };
+            for i in items {
+                let i_del = flag(i.get("deleted"), "deleted")?;
+                match (i_del, i.get("no")) {
+                    (true, None) => {}
+                    _ => {
+                        nat_canon(i.at("no")?, "item.no")?;
+                    }
+                }
+                if let Some(subs) = i.get("subs") {
+                    for sb in subs.as_list()? {
+                        let s_del = flag(sb.get("deleted"), "deleted")?;
+                        match (s_del, sb.get("no")) {
+                            (true, None) => {}
+                            _ => {
+                                nat_canon(sb.at("no")?, "mok.no")?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(an) = l.get("annexes") {
+        for x in an.as_list()? {
+            nat_canon(x.at("kind")?, "annex.kind")?;
+            nat_canon(x.at("code")?, "annex.code")?;
+        }
+    }
+    Ok(())
 }
 
 /// 안정 정렬, 비교는 파이썬 `<`. 비교 오류는 TypeError 로 돌려준다.
@@ -438,47 +683,42 @@ fn tree_lit(xs: &[&V]) -> R<String> {
 fn law_chunk(l: &V, numeric: &str) -> R<String> {
     let id = l.at("id")?;
     let i_ = lean_ident(id);
-    // by_code: 번호별 사본 (번호 처음 나온 순서) → 번호 정렬
-    let mut codes: Vec<&V> = Vec::new();
+    // by_code: 정규형 조 번호별 사본 (번호 처음 나온 순서) → 수치 오름차순 정렬(#823)
+    // 문자열·앞자리 0 변형("10000", "01000")이 섞여도 ATree 이진 탐색 순서(code 오름차순)를 지킨다.
+    let mut codes: Vec<String> = Vec::new();
     let mut by_code: HashMap<String, Vec<&V>> = HashMap::new();
     for a in l.at("articles")?.as_list()? {
         let c = a.at("code")?;
-        let k = c.key()?;
-        let e = by_code.entry(k).or_default();
+        let k = nat_canon(c, "article.code")?;
+        let e = by_code.entry(k.clone()).or_default();
         if e.is_empty() {
-            codes.push(c);
+            codes.push(k);
         }
         e.push(a);
     }
-    sort_by_py(&mut codes, |x| *x)?;
+    codes.sort_by(|a, b| nat_cmp(a, b));
     let (mut primary, mut dups): (Vec<&V>, Vec<&V>) = (Vec::new(), Vec::new());
-    for c in codes {
-        let mut cs = by_code.remove(&c.key()?).unwrap();
+    for k in codes {
+        let mut cs = by_code.remove(&k).unwrap();
         // key=(deleted, -len(paras)), 안정 정렬
-        let mut keyed: Vec<(&V, usize, &V)> = Vec::with_capacity(cs.len());
+        let mut keyed: Vec<(bool, usize, &V)> = Vec::with_capacity(cs.len());
         for a in cs.drain(..) {
-            keyed.push((a.at("deleted")?, a.at("paras")?.as_list()?.len(), a));
+            keyed.push((flag_req(a.get("deleted"), "deleted")?, a.at("paras")?.as_list()?.len(), a));
         }
-        let mut err = None;
-        keyed.sort_by(|x, y| match py_cmp(x.0, y.0) {
-            Ok(std::cmp::Ordering::Equal) => y.1.cmp(&x.1),
-            Ok(o) => o,
-            Err(e) => {
-                err.get_or_insert(e);
-                std::cmp::Ordering::Equal
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
+        keyed.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.1.cmp(&x.1)));
         let mut it = keyed.into_iter();
         primary.push(it.next().unwrap().2);
         dups.extend(it.map(|x| x.2));
     }
     let mut ax: Vec<(&V, &V)> = Vec::new();
+    let mut ax_key: HashSet<(String, String)> = HashSet::new();
     if let Some(an) = l.get("annexes") {
         for x in an.as_list()? {
-            ax.push((x.at("kind")?, x.at("code")?));
+            let k = x.at("kind")?;
+            let c = x.at("code")?;
+            if ax_key.insert((nat_canon(k, "annex.kind")?, nat_canon(c, "annex.code")?)) {
+                ax.push((k, c));
+            }
         }
     }
     let sha = l.at("sha256")?.as_str().ok_or("TypeError: sha256 is not subscriptable")?;
@@ -517,13 +757,43 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         for d in order {
             let group = &by_dst[&d.key()?];
             let dn = lean_ident(d);
+            // 같은 인용 5-튜플이 여러 번 와도(수 표기·dst_name 유무와 무관하게) 목록과 개수는 한 번만 센다(#823).
+            let mut uniq: Vec<&Ref> = Vec::new();
+            let mut seen_rows: HashSet<&str> = HashSet::new();
+            for r in group.iter() {
+                if seen_rows.insert(r.canon_key.as_str()) {
+                    uniq.push(*r);
+                }
+            }
+            // 그룹 문서 주석은 행마다 다른 이름을 버리지 않는다. 어느 행에도 이름이 없으면 오류다.
+            let mut names: Vec<String> = Vec::new();
+            for r in group.iter() {
+                // 이름이 없는 행은 오류가 아니라 건너뛴다(어느 한 행에만 있어도 그 이름을 쓴다).
+                let n = match r.dst_name.as_ref() {
+                    None => String::new(),
+                    Some(v) => lean_doc(Some(v))?,
+                };
+                if !n.is_empty() && !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+            if names.is_empty() {
+                return Err(format!("인용 대상 법령 {} 의 이름(dst_name)이 어느 행에도 없다", d.to_py_str()));
+            }
             lines.push(format!(
                 "/-- 「{}」이 「{}」를 가리키는 인용 {}개가 모두 존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다) -/",
                 name,
-                lean_doc(group[0].dst_name.as_ref())?,
-                group.len()
+                names.join("·"),
+                uniq.len()
             ));
-            lines.push(format!("theorem {}_refs_ok_{} : (mkRefs {} {} {}).all Ref.ok = true := by decide +kernel\n", i_, dn, i_, dn, emit_list_r5(group)?));
+            lines.push(format!(
+                "theorem {}_refs_ok_{} : (mkRefs {} {} {}).all Ref.ok = true := by decide +kernel\n",
+                i_,
+                dn,
+                i_,
+                dn,
+                emit_list_r5(&uniq)?
+            ));
         }
     }
     let mut seen: HashMap<String, u32> = HashMap::new();
@@ -535,7 +805,10 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
         };
         let q = lean_doc(Some(f.get("quote").unwrap_or(&V::Str(String::new()))))?;
         let art = f.at("art")?;
-        let al = if art.truthy() { artlabel(art)? } else { "부칙".to_string() };
+        let al = match art {
+            V::Int(s) if s == "0" => "부칙".to_string(),
+            _ => artlabel(art)?,
+        };
         let doc = format!("[{}] {}: {}\n  원문: …{}… -/", lean_doc_text(&f.at("kind")?.to_py_str()), al, lean_doc(f.get("msg"))?, q);
         let g = |k: &str| -> R<String> { nat_text(f.at(k)?, k) };
         // 수 리터럴 자리 검증은 그대로 하고, 참·거짓 판정은 파이썬과 같이 원래 값의 truthiness 로 한다
@@ -632,14 +905,15 @@ fn numeric_of(id: &V) -> R<String> {
     }
 }
 
-pub(crate) fn for_lines(path: &Path, mut f: impl FnMut(String) -> R<()>) -> R<()> {
+/// 빈 줄은 건너뛰되, 콜백에는 빈 줄을 포함한 물리 줄 번호(1부터)를 함께 넘긴다.
+pub(crate) fn for_lines(path: &Path, mut f: impl FnMut(usize, String) -> R<()>) -> R<()> {
     let rd = BufReader::new(fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?);
-    for line in rd.lines() {
+    for (n, line) in rd.lines().enumerate() {
         let line = line.map_err(|e| format!("{}: {}", path.display(), e))?;
         if line.trim().is_empty() {
             continue;
         }
-        f(line)?;
+        f(n + 1, line)?;
     }
     Ok(())
 }
@@ -663,6 +937,9 @@ struct LawOut {
     pending: Option<V>,
     ref_bucket: u64,
     ref_chunk: Option<(String, Vec<String>)>,
+    /// emit 이 읽는 값의 지문과 사람이 읽는 요약(#823)
+    fp: String,
+    sig: String,
 }
 
 fn emit_kind_priority(kind: &str) -> u8 {
@@ -714,7 +991,8 @@ fn rewrite_law_id(l: &mut V, new_id: &str) {
 /// 법령 키의 MD5 상위 64비트로 결정적 기본 버킷을 배정한다 (#549).
 /// `eflaw_*` 처럼 시행일(`YYYYMMDD`, 주로 `...01`)로 끝나는 ID 의 자릿수 나머지 편향을 없앤다.
 pub fn hash_bucket(key: &str, buckets: u64) -> u64 {
-    debug_assert!(buckets > 0);
+    // 버킷 수 0 은 나머지 연산이 패닉하는 자리다. 조용히 넘기지 않는다(#823).
+    assert!(buckets > 0, "hash_bucket: 버킷 수가 0 이다");
     let h = Md5::digest(key.as_bytes());
     let hi = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
     hi % buckets
@@ -871,6 +1149,135 @@ fn pack_ref_files<'a>(
     (ref_files, warnings)
 }
 
+/// 법령 한 줄을 읽은 결과(창 안에서 병렬로 만든다).
+struct ParsedLaw {
+    l: V,
+    key: String,
+    id_str: String,
+    kind: String,
+    num: String,
+    is_ctx: bool,
+    /// emit 이 읽는 값의 지문. 같은 (id, kind) 중복이 정말 같은 내용인지 가른다(#823).
+    fp: String,
+    /// 다른 점을 사람이 읽을 수 있게 적은 요약(#823).
+    sig: String,
+}
+
+/// emit 이 읽는 값만 순서대로 해시한다(사전 키 순서·건너뛰는 값에 흔들리지 않는다).
+/// 읽는 자리의 자료형도 함께 검사한다(문자열 `deleted`·`"01"` 같은 혼합).
+fn law_fingerprint(l: &V) -> R<String> {
+    // 값마다 종류 표지+길이 접두사를 붙인다. 구분자만으로는 값 안의 `\0` 이나
+    // 조/항 경계 이동으로 서로 다른 레코드가 같은 지문이 될 수 있다(#823).
+    fn feed(h: &mut Sha256, tag: u8, s: &str) {
+        h.update([tag]);
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    }
+    /// 수는 정규형 글자만 해시한다(할당 없이).
+    fn feed_nat(h: &mut Sha256, tag: u8, v: &V, what: &str) -> R<()> {
+        let t = nat_text(v, what)?;
+        let c = t.trim_start_matches('0');
+        feed(h, tag, if c.is_empty() { "0" } else { c });
+        Ok(())
+    }
+    // 머리 칸은 누락·자료형까지 가른다(누락과 빈 문자열, 문자열 "1" 과 정수 1).
+    fn feed_head(h: &mut Sha256, tag: u8, v: Option<&V>) {
+        match v {
+            None => feed(h, tag, "\0missing"),
+            Some(x) => {
+                feed(h, tag, x.type_name());
+                feed(h, tag, &x.to_py_str());
+            }
+        }
+    }
+    let mut h = Sha256::new();
+    feed_head(&mut h, b'n', l.get("name"));
+    feed_head(&mut h, b'k', l.get("kind"));
+    feed_head(&mut h, b'e', l.get("effective"));
+    feed_head(&mut h, b's', l.get("sha256"));
+    feed(&mut h, b'c', if flag(l.get("context"), "context")? { "1" } else { "0" });
+    for a in l.at("articles")?.as_list()? {
+        feed(&mut h, b'A', "");
+        feed_nat(&mut h, b'a', a.at("code")?, "article.code")?;
+        feed(&mut h, b'd', if flag_req(a.get("deleted"), "deleted")? { "1" } else { "0" });
+        for p in a.at("paras")?.as_list()? {
+            feed(&mut h, b'P', "");
+            feed_nat(&mut h, b'p', p.at("no")?, "para.no")?;
+            let p_del = flag_req(p.get("deleted"), "deleted")?;
+            feed(&mut h, b'd', if p_del { "1" } else { "0" });
+            let items = match (p_del, p.get("items")) {
+                (true, None) => &[][..],
+                _ => p.at("items")?.as_list()?,
+            };
+            for i in items {
+                feed(&mut h, b'I', "");
+                let i_del = flag(i.get("deleted"), "deleted")?;
+                match (i_del, i.get("no")) {
+                    (true, None) => feed(&mut h, b'i', ""),
+                    _ => feed_nat(&mut h, b'i', i.at("no")?, "item.no")?,
+                }
+                feed(&mut h, b'd', if i_del { "1" } else { "0" });
+                if let Some(subs) = i.get("subs") {
+                    for sb in subs.as_list()? {
+                        feed(&mut h, b'S', "");
+                        let s_del = flag(sb.get("deleted"), "deleted")?;
+                        match (s_del, sb.get("no")) {
+                            (true, None) => feed(&mut h, b'm', ""),
+                            _ => feed_nat(&mut h, b'm', sb.at("no")?, "mok.no")?,
+                        }
+                        feed(&mut h, b'd', if s_del { "1" } else { "0" });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(an) = l.get("annexes") {
+        for x in an.as_list()? {
+            feed(&mut h, b'X', "");
+            feed_nat(&mut h, b'x', x.at("kind")?, "annex.kind")?;
+            feed_nat(&mut h, b'y', x.at("code")?, "annex.code")?;
+        }
+    }
+    Ok(hex(&h.finalize()))
+}
+/// 보고용 요약: 어느 필드가 다른지 사람이 읽을 수 있게 적는다.
+fn law_sig(l: &V) -> String {
+    let t = |k: &str| l.get(k).map(|v| v.to_py_str()).unwrap_or_default();
+    let n = l
+        .get("articles")
+        .and_then(|a| a.as_list().ok())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    format!(
+        "name={:?} sha256={} effective={} 조문={}",
+        t("name"),
+        t("sha256"),
+        t("effective"),
+        n
+    )
+}
+
+impl ParsedLaw {
+    fn read(line: &str) -> R<ParsedLaw> {
+        let l = pyval::parse_json_skip(line, LAW_SKIP)?;
+        let id = l.at("id")?;
+        let key = id.key()?;
+        let id_str = id.to_py_str();
+        // `kind` 가 null·숫자·불리언이면 빈 문자열로 접혀 kind 누락과 같은 dedup 키가 된다(#823).
+        let kind = match l.get("kind") {
+            Some(V::Str(s)) => s.trim().to_string(),
+            None => String::new(),
+            Some(o) => return Err(format!("TypeError: 법령 kind 는 문자열이어야 한다 ({})", o.type_name())),
+        };
+        let num = numeric_of(id)?;
+        // `context: "false"` 문자열이 참으로 읽혀 문맥 전용 법령이 되는 것을 막는다(#823).
+        let is_ctx = flag(l.get("context"), "context")?;
+        let fp = law_fingerprint(&l)?;
+        let sig = law_sig(&l);
+        Ok(ParsedLaw { l, key, id_str, kind, num, is_ctx, fp, sig })
+    }
+}
+
 /// `emit(laws, refs, faults, out)`. 입력은 JSONL 파일 셋(파이썬 dict 를 json.dumps 한 줄들)이다.
 pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Path) -> R<Stats> {
     let lean = out.join("lean");
@@ -894,19 +1301,32 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut by_src: HashMap<String, Vec<Ref>> = HashMap::new();
     let parse_ref = |line: &String| -> R<Option<(String, Ref)>> {
         let r = pyval::parse_json_skip(line, REF_SKIP)?;
-        if !matches!(r.get("status"), Some(V::Str(s)) if s == "ok") {
+        // 객체가 아닌 줄은 `status` 가 없다는 이유로 조용히 빠지지 않는다(#823).
+        if !matches!(r, V::Dict(_)) {
+            return Err(format!("TypeError: 인용 줄이 객체가 아니다 ({})", r.type_name()));
+        }
+        let status = match r.get("status") {
+            Some(V::Str(s)) => s.as_str(),
+            Some(o) => return Err(format!("TypeError: 인용 status 는 문자열이어야 한다 ({})", o.type_name())),
+            None => return Err("KeyError: 인용 줄에 status 가 없다".into()),
+        };
+        // status 가 `ok` 가 아닌 줄(결함·검증 불가)은 정상적으로 건너뛴다.
+        if status != "ok" {
             return Ok(None);
         }
         let dst = r.at("dst")?.clone();
         let zero = V::Int("0".into());
         let mut r5 = String::new();
+        let mut canon_key = String::new();
         for (i, v) in [r.at("src_art")?, r.at("dst_art")?, r.at("dst_para")?, r.at("dst_item")?, r.get("dst_mok").unwrap_or(&zero)].into_iter().enumerate() {
             if i > 0 {
                 r5.push(' ');
+                canon_key.push(':');
             }
             nat(&mut r5, v)?;
+            canon_key.push_str(&nat_canon(v, "nat")?);
         }
-        Ok(Some((r.at("src")?.key()?, Ref { dst, dst_name: r.get("dst_name").cloned(), r5 })))
+        Ok(Some((r.at("src")?.key()?, Ref { dst, dst_name: r.get("dst_name").cloned(), canon_key, r5 })))
     };
     let mut rwin: Vec<String> = Vec::with_capacity(WINDOW * 16);
     let mut flush_refs = |rwin: &mut Vec<String>, needed: &mut HashSet<String>| -> R<()> {
@@ -920,7 +1340,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         rwin.clear();
         Ok(())
     };
-    for_lines(refs, |line| {
+    for_lines(refs, |_, line| {
         rwin.push(line);
         if rwin.len() >= WINDOW * 16 {
             flush_refs(&mut rwin, &mut needed)?;
@@ -933,12 +1353,9 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut dates: Vec<V> = Vec::new();
     // 시행일·유효기간(#221)
     let mut pfs: Vec<V> = Vec::new();
-    for_lines(faults, |line| {
+    for_lines(faults, |_, line| {
         let f = pyval::parse_json(&line)?;
-        let kind_s = match f.at("kind")? {
-            V::Str(k) => k.as_str(),
-            _ => "",
-        };
+        let kind_s = fault_kind(f.at("kind")?)?;
         if kind_s == "invalidDate" {
             let d = f.at("date")?;
             d.as_list()?;
@@ -950,12 +1367,19 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         {
             pfs.push(f.clone());
         }
-        if let Some(d) = f.get("dst") {
-            if d.truthy() {
-                needed.insert(d.key()?);
+        // 등급 표기 변형(`"a"` 등)이 조용히 생성에서 빠지지 않게 허용 집합으로 검사한다(#823).
+        let grade_a = match f.at("grade")? {
+            V::Str(s) if matches!(s.as_str(), "A" | "B" | "C" | "M") => s == "A",
+            o => return Err(format!("ValueError: 결함 grade 는 A·B·C·M 중 하나여야 한다: {}", o.to_py_str())),
+        };
+        let generated = grade_a || flag(f.get("kernel"), "kernel")?;
+        // 생성하지 않는 결함의 dst 까지 `needed` 에 넣으면 쓰지 않는 법령 정의가 늘어난다(#823).
+        if generated {
+            if let Some(d) = f.get("dst") {
+                if d.truthy() {
+                    needed.insert(d.key()?);
+                }
             }
-        }
-        if matches!(f.at("grade")?, V::Str(s) if s == "A") || f.get("kernel").map_or(false, |v| v.truthy()) {
             fault_by_src.entry(f.at("law")?.key()?).or_default().push(f);
         }
         Ok(())
@@ -968,32 +1392,18 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let empty_f: Vec<V> = Vec::new();
     let process = |win: &mut Vec<String>, needed: &mut HashSet<String>, outs: &mut Vec<LawOut>| -> R<()> {
         // 이 창에서 문맥 전용이 아닌 법령은 먼저 needed 에 넣을 수 없다(파싱 전) → 창 안에서는 파싱 뒤 판단
-        let parsed: Vec<R<(V, String, String, String, String, bool)>> = win
-            .par_iter()
-            .map(|line| {
-                let l = pyval::parse_json_skip(line, LAW_SKIP)?;
-                let id = l.at("id")?;
-                let key = id.key()?;
-                let id_str = id.to_py_str();
-                let kind = match l.get("kind") {
-                    Some(V::Str(s)) => s.trim().to_string(),
-                    _ => String::new(),
-                };
-                let num = numeric_of(id)?;
-                let ctx = l.get("context").map_or(false, |c| c.truthy());
-                Ok((l, key, id_str, kind, num, ctx))
-            })
-            .collect();
-        let mut parsed: Vec<(V, String, String, String, String, bool)> = parsed.into_iter().collect::<R<_>>()?;
+        let parsed: Vec<R<ParsedLaw>> = win.par_iter().map(|line| ParsedLaw::read(line)).collect();
+        let mut parsed: Vec<ParsedLaw> = parsed.into_iter().collect::<R<_>>()?;
         for p in &parsed {
-            if !p.5 {
-                needed.insert(p.1.clone());
+            if !p.is_ctx {
+                needed.insert(p.key.clone());
             }
         }
         let needed_r: &HashSet<String> = needed;
         let res: Vec<R<LawOut>> = parsed
             .par_drain(..)
-            .map(|(l, key, id_str, kind, num, is_ctx)| {
+            .map(|p| {
+                let ParsedLaw { l, key, id_str, kind, num, is_ctx, fp, sig } = p;
                 let bucket = hash_bucket(&key, LAW_BUCKETS);
                 let ref_bucket = hash_bucket(&key, REF_BUCKETS);
                 let rs = by_src.get(&key).unwrap_or(&empty_r);
@@ -1014,8 +1424,14 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                 } else {
                     None
                 };
-                let (chunk, pending) = if needed_r.contains(&key) { (Some(law_chunk(&l, &num)?), None) } else { (None, Some(strip_law(l, num))) };
-                Ok(LawOut { key, id_str, kind, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk })
+                let (chunk, pending) = if needed_r.contains(&key) {
+                    (Some(law_chunk(&l, &num)?), None)
+                } else {
+                    // 생성하지 않는 법령도 emit 이 읽는 자리의 꼴은 검사한다(#823).
+                    check_law(&l)?;
+                    (None, Some(strip_law(l, num)))
+                };
+                Ok(LawOut { key, id_str, kind, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk, fp, sig })
             })
             .collect();
         for r in res {
@@ -1024,7 +1440,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         win.clear();
         Ok(())
     };
-    for_lines(laws, |line| {
+    for_lines(laws, |_, line| {
         win.push(line);
         if win.len() >= WINDOW {
             process(&mut win, &mut needed, &mut outs)?;
@@ -1033,12 +1449,31 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     })?;
     process(&mut win, &mut needed, &mut outs)?;
     // 동일 (id, kind) 중복 입력 정규화: 비문맥(!is_ctx) 우선, 같은 성격이면 후행 레코드 유지 (#535, #631)
+    // 내용이 다르면 어느 쪽을 버렸는지 조용히 넘기지 않고 경고한다(#823).
     let mut deduped: Vec<LawOut> = Vec::with_capacity(outs.len());
     let mut seen_pair: HashMap<(String, String), usize> = HashMap::with_capacity(outs.len());
     for o in outs {
         let pk = (o.key.clone(), o.kind.clone());
         if let Some(&idx) = seen_pair.get(&pk) {
-            if !o.is_ctx || deduped[idx].is_ctx {
+            let prev = &deduped[idx];
+            // 문맥 전용과 실제 레코드는 원래 다른 내용일 수 있다(그 구분이 이 정규화의 목적이다).
+            if prev.fp != o.fp && prev.is_ctx == o.is_ctx {
+                let (keep_new, (left, right)) = if !o.is_ctx || prev.is_ctx {
+                    (true, (o.sig.as_str(), prev.sig.as_str()))
+                } else {
+                    (false, (prev.sig.as_str(), o.sig.as_str()))
+                };
+                eprintln!(
+                    "klaw-emit: 경고: 같은 id·법종의 법령 레코드 내용이 다르다: {} ({}) — 남긴 레코드: {} / 버린 레코드: {}",
+                    o.key,
+                    if o.kind.is_empty() { "kind 없음" } else { o.kind.as_str() },
+                    left,
+                    right
+                );
+                if keep_new {
+                    deduped[idx] = o;
+                }
+            } else if !o.is_ctx || prev.is_ctx {
                 deduped[idx] = o;
             }
         } else {
@@ -1080,22 +1515,16 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     if !remap.is_empty() {
         // 충돌 분리된 레코드만 원본 laws.jsonl 에서 다시 읽어 새 id 로 Lean 정의를 재구성한다.
         let mut raw_by_pair: HashMap<(String, String), (V, bool)> = HashMap::new();
-        for_lines(laws, |line| {
-            let l = pyval::parse_json_skip(&line, LAW_SKIP)?;
-            let key = l.at("id")?.key()?;
-            let kind = match l.get("kind") {
-                Some(V::Str(s)) => s.trim().to_string(),
-                _ => String::new(),
-            };
-            let pk = (key, kind);
+        for_lines(laws, |_, line| {
+            let p = ParsedLaw::read(&line)?;
+            let pk = (p.key, p.kind);
             if remap.contains_key(&pk) {
-                let is_ctx = l.get("context").map_or(false, |c| c.truthy());
                 if let Some((_, prev_ctx)) = raw_by_pair.get(&pk) {
-                    if !is_ctx || *prev_ctx {
-                        raw_by_pair.insert(pk, (l, is_ctx));
+                    if !p.is_ctx || *prev_ctx {
+                        raw_by_pair.insert(pk, (p.l, p.is_ctx));
                     }
                 } else {
-                    raw_by_pair.insert(pk, (l, is_ctx));
+                    raw_by_pair.insert(pk, (p.l, p.is_ctx));
                 }
             }
             Ok(())
@@ -1156,6 +1585,20 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
         }
     }
+    // Lean 정의 이름은 한 파일 안에서 유일해야 한다. 두 id 가 같은 이름을 만들면 한쪽이 가리거나
+    // 빌드에서야 중복 정의로 드러나므로 여기서 멈춘다(#823).
+    let mut ident_by_id: HashMap<String, &str> = HashMap::with_capacity(deduped.len());
+    for o in &deduped {
+        let ident = lean_ident(&V::Str(o.id_str.clone()));
+        if let Some(prev) = ident_by_id.insert(ident.clone(), o.key.as_str()) {
+            if prev != o.key {
+                return Err(format!(
+                    "법령 식별자가 충돌한다: {} 와 {} 가 모두 Lean 이름 {} 를 만든다",
+                    prev, o.key, ident
+                ));
+            }
+        }
+    }
     let mut outs = deduped;
     for o in &outs {
         if o.is_ctx && o.ref_chunk.is_some() {
@@ -1165,13 +1608,18 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     // 나중에 필요해진 법령(뒤에 같은 id 의 비문맥 법령이 온 경우)
     outs.par_iter_mut()
         .map(|o| -> R<()> {
-            if o.chunk.is_none() && needed.contains(&o.key) {
-                let l = o.pending.take().unwrap();
-                let num = match l.get("\u{0}numeric") {
-                    Some(V::Int(s)) => s.clone(),
-                    _ => unreachable!(),
-                };
-                o.chunk = Some(law_chunk(&l, &num)?);
+            if o.chunk.is_none() {
+                let Some(l) = o.pending.take() else { return Ok(()) };
+                if needed.contains(&o.key) {
+                    let num = match l.get("\u{0}numeric") {
+                        Some(V::Int(s)) => s.clone(),
+                        _ => unreachable!(),
+                    };
+                    o.chunk = Some(law_chunk(&l, &num)?);
+                } else {
+                    // 끝까지 필요해지지 않은 법령(주로 문맥 전용)도 읽는 자리의 꼴은 검사한다(#823).
+                    check_law(&l)?;
+                }
             }
             o.pending = None;
             Ok(())
@@ -1229,32 +1677,30 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     mods.extend(law_files.iter().map(|(n, _)| format!("KLawC.Laws.{}", n)));
     mods.extend(ref_files.iter().map(|(n, _)| format!("KLawC.Refs.{}", n)));
     // KLawC/Dates.lean: 날짜마다 Calendar.Date.valid 가 false 임을 decide 로 닫는다
-    let mut err = None;
-    dates.sort_by(|a, b| py_cmp(a, b).unwrap_or_else(|e| {
-        err.get_or_insert(e);
-        std::cmp::Ordering::Equal
-    }));
-    if let Some(e) = err {
-        return Err(e);
+    // 날짜는 수로 정규화해 중복을 없애고, 달력에 있는 날짜는 여기서 거절한다(#823).
+    let mut ymd: Vec<(String, String, String)> = Vec::with_capacity(dates.len());
+    for d in &dates {
+        ymd.push(date_parts(d)?);
     }
-    dates.dedup_by(|a, b| py_eq(a, b));
+    ymd.sort_by(|a, b| nat_cmp(&a.0, &b.0).then_with(|| nat_cmp(&a.1, &b.1)).then_with(|| nat_cmp(&a.2, &b.2)));
+    ymd.dedup();
     let dpath = lean.join("KLawC").join("Dates.lean");
-    if !dates.is_empty() {
+    if !ymd.is_empty() {
         let mut s = String::from("import KLawC.Core.Calendar\nset_option linter.all false\n\n/-! 원문에 나온, 달력에 없는 날짜. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 faults.jsonl 의 invalidDate. -/\nnamespace KLawC.Dates\nopen KLawC.Calendar\n");
-        for d in &dates {
-            let ymd = d.as_list()?;
-            if ymd.len() != 3 {
-                return Err(format!("ValueError: 날짜가 세 수가 아니다: {}", d.to_py_str()));
+        for (y, m, dd) in &ymd {
+            // 유효한 날짜를 invalidDate 로 넘기면 정리가 빌드에서야 실패한다. 여기서 멈춘다.
+            if date_valid(y, m, dd) {
+                return Err(format!(
+                    "ValueError: invalidDate 결함의 날짜가 달력에 있다: {}-{}-{} (Date.valid 가 참)",
+                    y, m, dd
+                ));
             }
-            let y = nat_text(&ymd[0], "date.year")?;
-            let m = nat_text(&ymd[1], "date.month")?;
-            let dd = nat_text(&ymd[2], "date.day")?;
             s.push_str(&format!("\ntheorem invalid_{y}_{m}_{dd} : Date.valid {y} {m} {dd} = false := by decide\n"));
         }
         s.push_str("\nend KLawC.Dates\n");
         count(write_if_changed(&dpath, &s)?);
         mods.push("KLawC.Dates".into());
-    } else if dpath.exists() {
+    } else if path_present(&dpath) {
         fs::remove_file(&dpath).map_err(|e| format!("{}: {}", dpath.display(), e))?;
     }
     // KLawC/Periods.lean (#221)
@@ -1292,7 +1738,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     span_unit_text(f.at("unit")?)?,
                     day(f.at("eff")?)?
                 );
-                if f.get("first_day_counted").map_or(false, |v| v.truthy()) {
+                if flag(f.get("first_day_counted"), "first_day_counted")? {
                     p.push_str(&format!(
                         " ∧ succ (expiry {} {} .{}) = {}",
                         day(f.at("prom")?)?,
@@ -1343,7 +1789,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         s.push_str("\nend KLawC.Periods\n");
         count(write_if_changed(&ppath, &s)?);
         mods.push("KLawC.Periods".into());
-    } else if ppath.exists() {
+    } else if path_present(&ppath) {
         fs::remove_file(&ppath).map_err(|e| format!("{}: {}", ppath.display(), e))?;
     }
     Ok(Stats { mods, written, unchanged, laws: n_laws })
@@ -1400,7 +1846,7 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         "import KLawC.Core.Deontic\nset_option linter.all false\n\n/-! 벌칙이 인용한 조·항의 양상 목록. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 penalty_targets.jsonl. -/\nnamespace KLawC.PenaltyTargets\nopen KLawC.Deontic\n\ndef noDuty (ms : List (Option Mod)) : Bool := ms.all (fun m => m != some .obl && m != some .proh)\n",
     );
     let mut n = 0usize;
-    for_lines(rows, |line| {
+    for_lines(rows, |_, line| {
         let r = pyval::parse_json(&line)?;
         let ms: Vec<&str> = r.at("target_mods")?.as_list()?.iter().map(lean_mod).collect::<R<_>>()?;
         s.push_str(&format!(
@@ -1415,7 +1861,7 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         Ok(())
     })?;
     if n == 0 {
-        if path.exists() {
+        if path_present(&path) {
             fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
         }
         return Ok(PenaltyStats { mods: vec![], rows: 0, written: false });
@@ -1428,6 +1874,83 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_if_changed_does_not_delete_another_runs_tmp_file() {
+        // 다른 실행(또는 남은 실행)이 쓰던 임시 파일을 지우면 그쪽 쓰기가 깨진다.
+        let dir = std::env::temp_dir().join(format!("klaw_emit_tmp_keep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.lean");
+        fs::write(&path, "이전\n").unwrap();
+        let other = PathBuf::from(format!("{}.tmp-{}-7", path.display(), std::process::id()));
+        fs::write(&other, "다른 실행\n").unwrap();
+        let w = write_if_changed_from(&path, "새 내용\n", 7).unwrap();
+        assert!(w, "내용이 다르면 쓴다");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "새 내용\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "다른 실행\n", "다른 임시 파일을 지웠다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "버킷 수가 0")]
+    fn hash_bucket_rejects_zero_buckets_instead_of_dividing_by_zero() {
+        let _ = hash_bucket("x", 0);
+    }
+
+    #[test]
+    fn date_valid_follows_the_generated_calendar() {
+        // lean/KLawC/Core/Calendar.lean 의 Date.valid 와 같은 판정
+        for (y, m, d) in [
+            ("2024", "2", "29"),
+            ("2000", "2", "29"),
+            ("2026", "1", "31"),
+            ("2026", "12", "31"),
+        ] {
+            assert!(date_valid(y, m, d), "{y}-{m}-{d} 는 달력에 있어야 함");
+        }
+        for (y, m, d) in [
+            ("2023", "2", "29"),
+            ("1900", "2", "29"),
+            ("2026", "2", "30"),
+            ("2026", "13", "1"),
+            ("2026", "0", "1"),
+            ("2026", "4", "31"),
+            ("2026", "1", "0"),
+            ("2026", "1", "32"),
+        ] {
+            assert!(!date_valid(y, m, d), "{y}-{m}-{d} 는 달력에 없어야 함");
+        }
+    }
+
+    #[test]
+    fn nat_canon_and_date_parts_read_numbers_and_digit_strings_alike() {
+        let v = |s: &str| pyval::parse_json(s).unwrap();
+        assert_eq!(nat_canon(&v("1"), "x").unwrap(), "1");
+        assert_eq!(nat_canon(&v("\"1\""), "x").unwrap(), "1");
+        assert_eq!(nat_canon(&v("\"01\""), "x").unwrap(), "1");
+        assert_eq!(nat_canon(&v("0"), "x").unwrap(), "0");
+        assert_eq!(
+            date_parts(&v("[2026,\"01\",1]")).unwrap(),
+            ("2026".to_string(), "1".to_string(), "1".to_string())
+        );
+        // 불리언·실수는 날짜 자리가 아니다.
+        assert!(date_parts(&v("[true,1,1]")).is_err());
+        assert!(date_parts(&v("[2026,1,1.5]")).is_err());
+    }
+
+    #[test]
+    fn fault_kind_accepts_canonical_spelling_and_rejects_variants() {
+        let v = |s: &str| pyval::parse_json(s).unwrap();
+        assert_eq!(fault_kind(&v("\"invalidDate\"")).unwrap(), "invalidDate");
+        assert_eq!(fault_kind(&v("\"copySplit\"")).unwrap(), "copySplit");
+        for bad in ["\"InvalidDate\"", "\"invalid_date\"", "\"invaliddate\""] {
+            let e = fault_kind(&v(bad)).unwrap_err();
+            assert!(e.contains("표기"), "{bad}: {e}");
+        }
+        assert!(fault_kind(&v("1")).is_err());
+        assert!(fault_kind(&v("null")).is_err());
+    }
 
     #[test]
     fn lean_ident_keeps_ascii_and_separates_non_ascii_collisions() {

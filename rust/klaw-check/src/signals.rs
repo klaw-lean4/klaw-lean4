@@ -318,7 +318,7 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                     o.insert(k.clone(), v.clone());
                 }
                 o.insert("quote".into(), t[3].clone());
-                o.insert("msg".into(), s(&format!("부칙({}): {}", py_str(&t[0]), sig_msg(kind, info)?)));
+                o.insert("msg".into(), s(&format!("부칙({}): {}", py_str(&t[0])?, sig_msg(kind, info)?)));
                 out.push(o);
             }
         }

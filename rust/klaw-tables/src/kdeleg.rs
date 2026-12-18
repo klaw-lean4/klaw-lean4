@@ -191,6 +191,8 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64
         for it in &p.items {
             if let Some(ino) = item {
                 if it.no != ino { continue; }
+            } else if truthy(&it.deleted) {
+                continue;
             }
             if mok.is_none() {
                 out.push(&it.text);
@@ -202,6 +204,8 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64
             for s in &it.subs {
                 if let Some(mno) = mok {
                     if s.no != mno { continue; }
+                } else if truthy(&s.deleted) {
+                    continue;
                 }
                 out.push(&s.text);
             }
@@ -225,10 +229,14 @@ fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
             };
             out.push((pl.clone(), ns(&p.text), a.code));
             for it in &p.items {
+                if truthy(&it.deleted) { continue; }
                 let mut combined = it.text.clone();
                 combined.push(' ');
-                for (si, s) in it.subs.iter().enumerate() {
-                    if si > 0 { combined.push(' '); }
+                let mut first = true;
+                for s in &it.subs {
+                    if truthy(&s.deleted) { continue; }
+                    if !first { combined.push(' '); }
+                    first = false;
                     combined.push_str(&s.text);
                 }
                 out.push((format!("{pl}{}", itemlabel(it.no)), ns(&combined), a.code));
@@ -662,7 +670,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                                 first_err.get_or_insert("itemMissing");
                                 continue;
                             }
-                            if its.iter().all(|it| rx.item_del.is_match(&it.text)) {
+                            if its.iter().all(|it| truthy(&it.deleted) || rx.item_del.is_match(&it.text)) {
                                 first_err.get_or_insert("targetDeleted");
                                 continue;
                             }
@@ -674,7 +682,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                                     first_err.get_or_insert("mokMissing");
                                     continue;
                                 }
-                                if subs.iter().all(|s| rx.mok_del.is_match(&s.text)) {
+                                if subs.iter().all(|s| truthy(&s.deleted) || rx.mok_del.is_match(&s.text)) {
                                     first_err.get_or_insert("targetDeleted");
                                     continue;
                                 }
@@ -689,7 +697,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                                 first_err.get_or_insert("mokMissing");
                                 continue;
                             }
-                            if subs.iter().all(|s| rx.mok_del.is_match(&s.text)) {
+                            if subs.iter().all(|s| truthy(&s.deleted) || rx.mok_del.is_match(&s.text)) {
                                 first_err.get_or_insert("targetDeleted");
                                 continue;
                             }
@@ -804,9 +812,7 @@ pub fn emit(recs: &[Rec], out: &Path) -> Vec<&'static str> {
     let dpath = out.join("lean").join("KLawC").join("Delegs.lean");
     let fs: Vec<&Rec> = recs.iter().filter(|r| r.verdict != "exact" && !r.spelling).collect();
     if fs.is_empty() {
-        if dpath.exists() {
-            let _ = std::fs::remove_file(&dpath);
-        }
+        crate::lean::remove_stale_lean_file_checked(&dpath);
         return vec![];
     }
     let mut lines: Vec<String> = vec![
@@ -906,31 +912,45 @@ pub fn run(laws: &[Law], out: &Path, date: &str, no_lean: bool) -> J {
 }
 
 pub fn main(args: &[String]) {
-    let (mut laws_path, mut out, mut date, mut no_lean, mut jobs) = (None, None, String::new(), false, 0usize);
+    use crate::cli;
+    let (mut laws_path, mut out, mut date, mut jobs) =
+        (None::<String>, None::<PathBuf>, None::<String>, None::<usize>);
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--laws" => { laws_path = Some(args[i + 1].clone()); i += 1; }
-            "--out" => { out = Some(PathBuf::from(&args[i + 1])); i += 1; }
-            "--date" => { date = args[i + 1].clone(); i += 1; }
-            "--jobs" => { jobs = args[i + 1].parse().unwrap(); i += 1; }
-            "--no-lean" => no_lean = true,
-            a => { eprintln!("모르는 인자 {a}"); std::process::exit(2); }
+            "--laws" => {
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
+            }
+            "--out" => {
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", PathBuf::from(v));
+            }
+            "--date" => {
+                let v = cli::value(args, &mut i, "--date");
+                cli::set_once(&mut date, "--date", cli::date(&v, "--date"));
+            }
+            "--jobs" => {
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
+            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            a => cli::usage(&format!("모르는 인자 {a}")),
         }
         i += 1;
     }
-    let out = out.expect("--out");
-    let laws_path = laws_path.expect("--laws");
-    if jobs > 0 {
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global();
-    }
-    std::fs::create_dir_all(&out).unwrap();
-    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    let date = date.unwrap_or_default();
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
+        .unwrap_or_else(|e| crate::die_msg(&e));
     let out_j = run(&laws, &out, &date, no_lean);
-    println!("{}", out_j.dumps());
+    crate::print_summary(&out_j);
 }
 
 #[cfg(test)]
@@ -939,21 +959,18 @@ mod tests {
 
     #[test]
     fn scan_preserves_non_context_parent_over_later_context_shadow() {
-        let parent_raw = Law::from_line(
+        let parent_raw = crate::law::law_of(
             r#"{"id":"ACT_RAW","name":"시험위임법","kind":"법률","context":false,"articles":[{"code":2000,"text":"제2조(위임) 세부 기준은 대통령령으로 정하는 기준에 따른다.","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let dec_raw = Law::from_line(
+            false,
+        );
+        let dec_raw = crate::law::law_of(
             r#"{"id":"DEC_RAW","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[{"code":2000,"text":"제2조(기준) 법 제2조에 따른 “대통령령으로 정하는 기준”은 다음과 같다.","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let parent_ctx = Law::from_line(
+            false,
+        );
+        let parent_ctx = crate::law::law_of(
             r#"{"id":"ACT_CTX","name":"시험위임법","kind":"법률","context":true,"articles":[{"code":2000,"text":"","paras":[]}]}"#,
-        )
-        .unwrap()
-        .unwrap();
+            false,
+        );
         let (recs, why) = scan(&[parent_raw, dec_raw, parent_ctx], "");
         assert_eq!(recs.len(), 1, "trailing context parent skeleton must not shadow raw parent");
         assert_eq!(recs[0].verdict, "exact");
@@ -992,7 +1009,8 @@ mod tests {
                 items: vec![Item {
                     no: 1000,
                     text: "총리령으로 정하는 사항".into(),
-                    subs: vec![Sub { no: 1, text: "부령으로 정하는 세부사항".into() }],
+                    subs: vec![Sub { no: 1, text: "부령으로 정하는 세부사항".into(), deleted: Flag(false) }],
+                    deleted: Flag(false),
                 }],
             }],
         };
@@ -1006,7 +1024,7 @@ mod tests {
 
     #[test]
     fn scan_handles_mok_parallel_range_relative_and_prime_minister_vs_ministry_drift() {
-        let parent = Law::from_line(
+        let parent = crate::law::law_of(
             r#"{"id":"P609","name":"시험위임법","kind":"법률","context":false,"articles":[
                 {"code":2000,"text":"","paras":[
                     {"no":1,"text":"① 기준은 다음 각 호와 같다.","items":[
@@ -1020,10 +1038,9 @@ mod tests {
                 ]},
                 {"code":3000,"text":"제3조(위임) 총리령으로 정하는 세부기준에 따른다.","paras":[]}
             ]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let dec = Law::from_line(
+            false,
+        );
+        let dec = crate::law::law_of(
             r#"{"id":"D609","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[
                 {"code":2000,"text":"","paras":[
                     {"no":1,"text":"① 법 제2조제1항제1호가목에서 “대통령령으로 정하는 목기준”이란 갑을 말한다.","items":[]},
@@ -1032,16 +1049,14 @@ mod tests {
                     {"no":4,"text":"④ 법 제2조제1항에 따라 적용한다. 같은 조 제2항에서 “대통령령으로 정하는 상대항기준”이란 정을 말한다.","items":[]}
                 ]}
             ]}"#,
-        )
-        .unwrap()
-        .unwrap();
-        let rule = Law::from_line(
+            false,
+        );
+        let rule = crate::law::law_of(
             r#"{"id":"R609","name":"시험위임법 시행규칙","kind":"부령","context":false,"articles":[
                 {"code":2000,"text":"제2조(세부기준) 법 제3조에 따른 “국토교통부령으로 정하는 세부기준”은 다음과 같다.","paras":[]}
             ]}"#,
-        )
-        .unwrap()
-        .unwrap();
+            false,
+        );
 
         let (recs, why) = scan(&[parent, dec, rule], "");
         assert_eq!(recs.len(), 5, "목·병렬·범위·상대항 4건 + 총리령↔부령 1건 모두 대조: {why:?}");
