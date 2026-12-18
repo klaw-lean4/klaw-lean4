@@ -1255,8 +1255,13 @@ fn general_reservation(exc: &str) -> bool {
 }
 
 /// 부정(금지·무권한) 쪽의 예외가 모두 일반 유보이고, 상대가 같은 법령의 규정이면 참 (#952).
+/// 양상을 함께 검사한다: 허용·의무 쪽에만 일반 유보 예외가 있는 쌍은 보류하지 않는다.
 fn reserved_by_law(pos: &Norm, neg: &Norm) -> bool {
-    !neg.excs.is_empty() && neg.excs.iter().all(|e| general_reservation(e)) && pos.law == neg.law
+    is_pos(&pos.modal)
+        && !is_pos(&neg.modal)
+        && !neg.excs.is_empty()
+        && neg.excs.iter().all(|e| general_reservation(e))
+        && pos.law == neg.law
 }
 
 fn compatible_sig(a: &Norm, b: &Norm) -> bool {
@@ -2111,6 +2116,11 @@ mod tests {
         assert!(!reserved_by_law(&other, &neg));
         let neg2 = mk_norm("NOPOWER", &[], &["공표된통계"]);
         assert!(!reserved_by_law(&pos, &neg2));
+        // 허용 쪽에만 일반 유보 예외가 있으면 보류하지 않는다 (대칭 호출도 거짓)
+        let pos_exc = mk_norm("PERM", &[], &["법령에 따른 경우"]);
+        let neg_plain = mk_norm("PROH", &[], &[]);
+        assert!(!reserved_by_law(&pos_exc, &neg_plain));
+        assert!(!reserved_by_law(&neg_plain, &pos_exc));
     }
 
     #[test]

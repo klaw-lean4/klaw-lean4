@@ -7,7 +7,10 @@
 # 원문은 정답셋에 넣지 않는다(AGENTS.md 6). 문법을 바꿀 때마다 같은 빌드 샤드로 전후를 잰다.
 set -euo pipefail
 gold="$(dirname "$0")/../tests/gold/norm_conflicts_2026-12-14.jsonl"
-if [ "${1:-}" = "--gold" ]; then gold=$2; shift 2; fi
+if [ "${1:-}" = "--gold" ]; then
+  [ $# -ge 2 ] || { echo "쓰기: $0 [--gold 파일] 빌드디렉터리..." >&2; exit 2; }
+  gold=$2; shift 2
+fi
 [ $# -ge 1 ] || { echo "쓰기: $0 [--gold 파일] 빌드디렉터리..." >&2; exit 2; }
 command -v jq >/dev/null || { echo "jq 가 필요하다" >&2; exit 2; }
 files=()
@@ -22,7 +25,7 @@ cat "${files[@]}" | jq -sr --slurpfile g "$gold" '
   | map(. + {label: ($lab[.key] // "판정 없음")}) as $rows
   | ($rows | map(select(.label == "진짜")) | length) as $t
   | ($rows | map(select(.label == "오탐")) | length) as $f
-  | ($rows | group_by(.grade) | map("\(.[0].grade) \(length)") | join(", ")) as $by
+  | ($rows | sort_by(.grade) | group_by(.grade) | map("\(.[0].grade) \(length)") | join(", ")) as $by
   | "보고 \($rows | length)건 (\(if $by == "" then "없음" else $by end))",
     "정답셋 진짜 \($t)건, 오탐 \($f)건, 판정 없음 \(($rows | length) - $t - $f)건",
     "판정된 것의 정밀도 \(if $t + $f == 0 then "해당 없음" else "\($t)/\($t + $f)" end)"'
