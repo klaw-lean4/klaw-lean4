@@ -3105,6 +3105,68 @@ impl ServeState {
         Ok(&self.law_derived()?.law_search_index)
     }
 
+    /// 워커 등록 기록을 실제로 지운다: heartbeat 메모리 레지스트리와
+    /// 코디네이터 상태 파일의 워커 항목을 제거한다. 살아 있는 워커는 다음
+    /// heartbeat에서 재등록되며, 진행 중 임대 작업 기록은 건드리지 않는다.
+    pub fn delete_worker_node(&self, worker_id: &str) -> Result<serde_json::Value, (u16, String)> {
+        let snapshot = self.build_workers_snapshot();
+        let node = snapshot["nodes"]
+            .as_array()
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|n| n.get("worker_id").and_then(|v| v.as_str()) == Some(worker_id))
+                    .cloned()
+            });
+        let removed_memory = self
+            .portal_workers
+            .write()
+            .unwrap()
+            .remove(worker_id)
+            .is_some();
+        let mut removed_state_file = false;
+        if let Some(coord_path) = &self.coordinator_state_path {
+            if coord_path.is_file() {
+                let txt = fs::read_to_string(coord_path).map_err(|e| (500, e.to_string()))?;
+                let mut val: serde_json::Value =
+                    serde_json::from_str(&txt).map_err(|e| (500, e.to_string()))?;
+                if let Some(workers) = val.get_mut("workers") {
+                    if let Some(obj) = workers.as_object_mut() {
+                        removed_state_file = obj.remove(worker_id).is_some();
+                    } else if let Some(arr) = workers.as_array_mut() {
+                        let before = arr.len();
+                        arr.retain(|w| {
+                            w.get("alias").and_then(|v| v.as_str()) != Some(worker_id)
+                        });
+                        removed_state_file = arr.len() != before;
+                    }
+                }
+                if removed_state_file {
+                    let tmp = coord_path.with_extension("json.tmp-delete");
+                    fs::write(&tmp, serde_json::to_string_pretty(&val).unwrap())
+                        .map_err(|e| (500, e.to_string()))?;
+                    fs::rename(&tmp, coord_path).map_err(|e| (500, e.to_string()))?;
+                }
+            }
+        }
+        if !removed_memory && !removed_state_file && node.is_none() {
+            return Err((404, format!("워커를 찾을 수 없음: {worker_id}")));
+        }
+        self.notify_workers_changed();
+        Ok(json!({
+            "deleted": true,
+            "worker_id": worker_id,
+            "removed_from_registry": removed_memory,
+            "removed_from_state_file": removed_state_file,
+            "active_leases": node
+                .as_ref()
+                .and_then(|n| n.get("active_leases"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            "note": "살아 있는 워커는 다음 heartbeat에서 재등록됩니다",
+        }))
+    }
+
     pub fn notify_workers_changed(&self) {
         let mut rev = self.workers_rev.lock().unwrap_or_else(|e| e.into_inner());
         *rev = rev.saturating_add(1);
@@ -4559,6 +4621,53 @@ fn handle_request_inner(
             return HttpResponse::json(201, &review);
         }
         return HttpResponse::err(405, "method_not_allowed", "읽기 전용 엔드포인트는 GET/HEAD만 허용합니다");
+    }
+
+    if method == "DELETE" {
+        if let Some(rest) = norm_path.strip_prefix("/v1/workers/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                let worker_id = match percent_decode(rest, false) {
+                    Ok(s) if !s.trim().is_empty() => s,
+                    _ => {
+                        return HttpResponse::err(
+                            400,
+                            "invalid_worker_id",
+                            "worker_id가 비어 있거나 잘못됐습니다",
+                        )
+                    }
+                };
+                let payload: serde_json::Value = if body.is_empty() {
+                    json!({})
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return HttpResponse::err(
+                                400,
+                                "invalid_json",
+                                format!("잘못된 JSON: {e}"),
+                            )
+                        }
+                    }
+                };
+                if payload.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                    return HttpResponse::err(
+                        400,
+                        "confirm_required",
+                        "워커 삭제는 confirm=true 확인이 필요합니다 (등록 기록 제거, 재등록 전까지 목록에서 사라짐)",
+                    );
+                }
+                return match state.delete_worker_node(&worker_id) {
+                    Ok(v) => HttpResponse::json(200, &v),
+                    Err((status, msg)) => HttpResponse::err(status, "delete_failed", msg),
+                };
+            }
+        }
+        return HttpResponse::err(
+            405,
+            "method_not_allowed",
+            "삭제는 /v1/workers/{worker_id} 만 허용합니다",
+        );
     }
 
     if method != "GET" && method != "HEAD" {
@@ -11869,5 +11978,92 @@ done
 
         drop(sse);
         stop_server(addr, &stop, handle);
+    }
+
+    #[test]
+    fn delete_worker_node_removes_registry_and_state_file_record() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_worker_delete_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&root);
+        // 코디네이터 상태 파일에 워커 2건 등록
+        let coord_dir = store_dir.join("remote_coord");
+        fs::create_dir_all(&coord_dir).unwrap();
+        let coord_path = coord_dir.join("state.json");
+        fs::write(
+            &coord_path,
+            json!({
+                "workers": {
+                    "coord-node-01": {"last_seen": 1.0, "gpu": true, "vram_free_mb": 4096},
+                    "coord-node-02": {"last_seen": 1.0, "gpu": false, "vram_free_mb": 0}
+                },
+                "jobs": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let st = ServeState::load(&store_dir, None, None).unwrap();
+        // heartbeat 로 라이브 워커 등록
+        let hb = br#"{"worker_id":"live-node-01","gpu":true,"vram_free_mb":8192,"cpu_pct":10.0,"free_disk_gb":100.0}"#;
+        assert_eq!(handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", hb).status, 200);
+        let ov = st.build_workers_snapshot();
+        assert_eq!(ov["nodes"].as_array().unwrap().len(), 3);
+
+        // 확인 없는 삭제 거부
+        assert_eq!(
+            handle_request_with_body(&st, "DELETE", "/v1/workers/live-node-01", b"{}").status,
+            400
+        );
+        // 없는 워커 404
+        assert_eq!(
+            handle_request_with_body(&st, "DELETE", "/v1/workers/nope", br#"{"confirm":true}"#).status,
+            404
+        );
+
+        // 라이브 워커 삭제: 레지스트리에서 제거
+        let r = handle_request_with_body(
+            &st,
+            "DELETE",
+            "/v1/workers/live-node-01",
+            br#"{"confirm":true}"#,
+        );
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["deleted"], true);
+        assert_eq!(v["removed_from_registry"], true);
+
+        // 코디네이터 상태 파일 워커 삭제: 파일에서도 제거, 다른 워커 유지
+        let r = handle_request_with_body(
+            &st,
+            "DELETE",
+            "/v1/workers/coord-node-01",
+            br#"{"confirm":true}"#,
+        );
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["removed_from_state_file"], true);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&coord_path).unwrap()).unwrap();
+        assert!(saved["workers"].get("coord-node-01").is_none());
+        assert!(saved["workers"].get("coord-node-02").is_some());
+
+        let ov = st.build_workers_snapshot();
+        let ids: Vec<&str> = ov["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["worker_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["coord-node-02"]);
+
+        // heartbeat 재등록하면 다시 나타난다
+        assert_eq!(handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", hb).status, 200);
+        let ov = st.build_workers_snapshot();
+        assert!(ov["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["worker_id"] == "live-node-01"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

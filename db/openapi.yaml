@@ -150,6 +150,40 @@ paths:
           description: 발견 id 형식 오류
         "404":
           description: 발견 없음
+  /v1/workers/{worker_id}:
+    delete:
+      operationId: deleteWorkerNode
+      summary: 워커 등록 기록 삭제 (레지스트리·코디네이터 상태 파일에서 제거)
+      description: >
+        본문 `{"confirm": true}` 확인이 필요하다. 살아 있는 워커는 다음
+        heartbeat에서 재등록되며, 진행 중 임대 작업 기록은 건드리지 않는다.
+      parameters:
+        - name: worker_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+      responses:
+        "200":
+          description: 삭제 결과
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: confirm 확인 없음
+        "404":
+          description: 해당 워커 없음
 components:
   parameters:
     LawIdParam:

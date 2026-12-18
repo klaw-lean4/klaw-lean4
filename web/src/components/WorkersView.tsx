@@ -14,10 +14,13 @@ import {
   Settings,
   ShieldCheck,
   Terminal,
+  Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import {
   cancelWorkerJob,
+  deleteWorkerNode,
   enqueueWorkerJob,
   getWorkersOverview,
   sendWorkerHeartbeat,
@@ -201,6 +204,32 @@ export function WorkersView() {
   const [osTab, setOsTab] = useState<"unix" | "windows">("unix");
   const [execMode, setExecMode] = useState<"script" | "binary">("script");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WorkerNode | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteMsg, setDeleteMsg] = useState<string | null>(null);
+
+  async function handleDeleteWorker() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteMsg(null);
+    try {
+      const res = await deleteWorkerNode(deleteTarget.worker_id ?? deleteTarget.worker);
+      setData((prev) =>
+        prev
+          ? { ...prev, nodes: prev.nodes.filter((n) => n.worker !== deleteTarget.worker) }
+          : prev,
+      );
+      setDeleteMsg(
+        `삭제됨: ${res.worker_id} (살아 있는 워커는 다음 heartbeat에서 재등록됩니다)`,
+      );
+      setDeleteTarget(null);
+      await refresh();
+    } catch (e) {
+      setDeleteMsg(e instanceof Error ? e.message : "워커 삭제에 실패했습니다.");
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   function applyOverview(res: WorkersOverview) {
     setData(res);
@@ -570,14 +599,25 @@ export function WorkersView() {
                   <span className="text-sm font-semibold font-mono text-card-foreground truncate">
                     {node.worker}
                   </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium shrink-0 tabular-nums ${
-                      node.online
-                        ? "bg-[var(--signal-ok)]/15 text-[var(--signal-ok)]"
-                        : "bg-muted text-muted-foreground"
-                    }`}
-                  >
-                    {node.online ? `온라인 (${node.last_heartbeat_age_sec}s)` : "오프라인"}
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+                        node.online
+                          ? "bg-[var(--signal-ok)]/15 text-[var(--signal-ok)]"
+                          : "bg-muted text-muted-foreground"
+                      }`}
+                    >
+                      {node.online ? `온라인 (${node.last_heartbeat_age_sec}s)` : "오프라인"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(node)}
+                      aria-label={`${node.worker} 워커 삭제`}
+                      title="워커 삭제"
+                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-1.5 text-rose-500 hover:bg-rose-500/20"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </span>
                 </div>
 
@@ -651,7 +691,59 @@ export function WorkersView() {
             );
           })}
         </div>
+        {deleteMsg && <p className="text-[11px] text-muted-foreground">{deleteMsg}</p>}
       </section>
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="워커 삭제 확인"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-border bg-card p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-sm font-semibold text-card-foreground flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-500" /> 워커를 삭제할까요?
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                aria-label="닫기"
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs text-card-foreground space-y-2 leading-relaxed">
+              <p className="font-mono font-semibold">{deleteTarget.worker}</p>
+              <p className="text-muted-foreground">
+                화면에서만 숨기는 게 아닙니다. 서버 워커 레지스트리와 코디네이터 상태
+                파일에서 등록 기록을 실제로 지웁니다. 재등록 전까지 목록에서 사라지며,
+                살아 있는 워커는 다음 heartbeat에서 다시 등록됩니다. 진행 중 임대
+                작업({deleteTarget.active_leases}건) 기록은 건드리지 않습니다.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-xl border border-border bg-secondary/60 px-4 py-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDeleteWorker()}
+                className="rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 px-4 py-2 text-xs font-semibold text-white"
+              >
+                {deleting ? "삭제 중..." : "삭제"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Enqueue + Job Queue with Lifecycle Indicator */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
