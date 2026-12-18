@@ -334,6 +334,13 @@ fn cli_rejects_overflow_mem_extreme_prio_bad_env_and_zero_max_jobs() {
         ("QUEUE_AGE_SEC", "-5"),
         ("QUEUE_BUDGET_MEM", "0"),
         ("QUEUE_MAX_JOBS", "-1"),
+        // #903: 침묵 기본값으로 돌아가던 숫자 키도 같은 규칙으로 오류다.
+        ("QUEUE_KEY_TTL", "abc"),
+        ("QUEUE_KEY_TTL", "inf"),
+        ("QUEUE_RAISE_SEC", "0"),
+        ("QUEUE_QUANTUM", "NaN"),
+        ("QUEUE_CPU_WEIGHT", "0"),
+        ("QUEUE_IO_WEIGHT", "10001"),
     ] {
         let out = sb
             .cmd()

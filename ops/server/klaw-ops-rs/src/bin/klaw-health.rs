@@ -5,7 +5,8 @@
 //! Remote Control 실행 실패를 기록하며, 미리보기(`--dry-run`) 종료 코드에 발견한 이상을 싣는다 (#733).
 
 use klaw_ops::{
-    discord_configured, home_dir, notify_discord, one_line, parse_json, read_env_file, run_cmd,
+    discord_configured, env_contract, home_dir, notify_discord, one_line, parse_json, read_env_file,
+    run_cmd,
     write_atomic, JVal, GREEN, YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,11 +182,7 @@ fn is_starting_state(state: &str) -> bool {
 /// 시작 중 유예 시간(초). `KLAW_HEALTH_STARTING_GRACE_SEC` 는 시험·디버깅용이며,
 /// 값이 없거나 숫자가 아니면 기본 5분을 쓴다.
 fn starting_grace_secs() -> f64 {
-    env::var("KLAW_HEALTH_STARTING_GRACE_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(DEFAULT_STARTING_GRACE_SECS)
+    env_contract::env_f64_nonneg("KLAW_HEALTH_STARTING_GRACE_SEC", DEFAULT_STARTING_GRACE_SECS)
 }
 
 /// 내려갔거나 멈춘 유닛을 다시 띄우고, 결과를 고침/실패로 나눈다.
@@ -197,18 +194,19 @@ fn first_stderr_line(out: &std::process::Output) -> Option<String> {
         .map(|l| one_line(l, DETAIL_CHARS))
 }
 
-/// `systemctl --user start` 의 실패 이유를 한 줄로 만든다 (종료 코드·stderr를 버리지 않는다, #912).
-fn restart_failure_note(res: &std::io::Result<std::process::Output>) -> Option<String> {
+/// `systemctl --user <action>` 의 실패 이유를 한 줄로 만든다 (종료 코드·stderr를 버리지 않는다, #912).
+/// `start`·`restart` 양쪽에서 쓰므로 실제 동작 이름을 받아 적는다.
+fn restart_failure_note(action: &str, res: &std::io::Result<std::process::Output>) -> Option<String> {
     match res {
         Err(e) => Some(format!(
-            "systemctl start 실행 실패: {}",
+            "systemctl {action} 실행 실패: {}",
             one_line(&e.to_string(), DETAIL_CHARS)
         )),
         Ok(o) if !o.status.success() => {
             let code = o.status.code().unwrap_or(-1);
             Some(match first_stderr_line(o) {
-                Some(s) => format!("systemctl start 종료 코드 {code}: {s}"),
-                None => format!("systemctl start 종료 코드 {code} (stderr 없음)"),
+                Some(s) => format!("systemctl {action} 종료 코드 {code}: {s}"),
+                None => format!("systemctl {action} 종료 코드 {code} (stderr 없음)"),
             })
         }
         Ok(_) => None,
@@ -224,7 +222,7 @@ fn restart_and_classify(
     let ts_before = enter_timestamp(unit);
     let _ = run_cmd("systemctl", &["--user", "reset-failed", unit]);
     let start_res = run_cmd("systemctl", &["--user", "start", unit]);
-    let note = restart_failure_note(&start_res);
+    let note = restart_failure_note("start", &start_res);
     let describe = |state: &str| match &note {
         Some(n) => format!("{unit}: {before} → {state} ({n})"),
         None => format!("{unit}: {before} → {state}"),
@@ -330,7 +328,7 @@ fn check_remote_control(
                 if run_cmd(&rc_str, &["--dry-run"]).map(|o| o.status.success()).unwrap_or(false) {
                     fixed.push("Remote Control: 내려가 있어 tmux 에 다시 띄움".to_string());
                 } else {
-                    let note = restart_failure_note(&restart_res);
+                    let note = restart_failure_note("restart", &restart_res);
                     broken.push(match note {
                         Some(n) => format!(
                             "Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임 ({n})"
