@@ -4745,6 +4745,14 @@ fn mark_expired(law: &mut Value, date: &str) -> R<()> {
         let (Some(ey), Some(em), Some(ed)) = (ea[0].as_i64(), ea[1].as_i64(), ea[2].as_i64()) else {
             return Err("expiry.expires 가 정수 날짜가 아니다".into());
         };
+        // 정수 모양만이 아니라 실제 달력 날짜인지도 본다([2024, 2, 30] 등 거부).
+        if !(1..=9999).contains(&ey)
+            || !(1..=12).contains(&em)
+            || !(1..=31).contains(&ed)
+            || !valid_ymd(&format!("{ey:04}{em:02}{ed:02}"))
+        {
+            return Err(format!("expiry.expires 가 실제 날짜가 아니다: [{ey}, {em}, {ed}]"));
+        }
         if let Some(basis) = basis {
             let passed = (ey, em, ed) < basis;
             if passed {
@@ -7636,6 +7644,11 @@ mod tests {
             json!({"expiry": {"targets": [1]}}),
             json!({"expiry": {"targets": [{"art": 1}]}}),
             json!({"expiry": {"targets": [{"expires": [2024, 1]}]}}),
+            // 정수 모양이어도 실제 달력 날짜가 아니면 거부한다.
+            json!({"expiry": {"targets": [{"expires": [2024, 2, 30]}]}}),
+            json!({"expiry": {"targets": [{"expires": [2023, 2, 29]}]}}),
+            json!({"expiry": {"targets": [{"expires": [2024, 13, 1]}]}}),
+            json!({"expiry": {"targets": [{"expires": [0, 1, 1]}]}}),
             json!({"expiry": "false"}),
         ] {
             let mut v = bad.clone();

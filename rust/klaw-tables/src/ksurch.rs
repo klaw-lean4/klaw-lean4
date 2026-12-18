@@ -528,11 +528,35 @@ fn gosi_text(gosi: &Law, limit_chars: Option<usize>) -> String {
         parts.push(&ax.title);
         parts.push(&ax.text);
     }
-    let joined = parts.join(" ");
-    let normed = r_ws().replace_all(&joined, " ").into_owned();
     match limit_chars {
-        Some(n) => normed.chars().take(n).collect(),
-        None => normed,
+        // 상한이 있으면 전체를 join·정규화하지 않고, 공백 접기를 흘려보내며
+        // 상한에 닿는 즉시 멈춘다. 결과는 정규화한 전체의 앞 n글자와 같다.
+        Some(n) => {
+            let mut out = String::new();
+            let mut count = 0usize;
+            let mut prev_ws = false;
+            'outer: for (i, part) in parts.iter().enumerate() {
+                let sep = if i == 0 { "" } else { " " };
+                for c in sep.chars().chain(part.chars()) {
+                    if count >= n {
+                        break 'outer;
+                    }
+                    if c.is_whitespace() {
+                        if !prev_ws {
+                            out.push(' ');
+                            count += 1;
+                        }
+                        prev_ws = true;
+                    } else {
+                        out.push(c);
+                        count += 1;
+                        prev_ws = false;
+                    }
+                }
+            }
+            out
+        }
+        None => r_ws().replace_all(&parts.join(" "), " ").into_owned(),
     }
 }
 
@@ -1245,5 +1269,15 @@ mod tests {
         assert_eq!(cut.chars().count(), 4000);
         assert!(!cut.contains("끝표지"));
         assert!(gosi_text(&g2, None).contains("끝표지"));
+
+        // 상한 경로는 공백 접기를 흘려보내며 자르므로, 공백이 많은 입력에서도
+        // 정규화한 전체의 앞 n글자와 모든 n에서 같아야 한다.
+        g2.articles[0].text = "  앞\t 공백\n\n여러   칸  ".into();
+        g2.articles[0].paras[0].text = "\r\n뒤  공백과\t탭  ".into();
+        let full = gosi_text(&g2, None);
+        for n in 0..=full.chars().count() + 2 {
+            let expect: String = full.chars().take(n).collect();
+            assert_eq!(gosi_text(&g2, Some(n)), expect, "n={n}");
+        }
     }
 }
