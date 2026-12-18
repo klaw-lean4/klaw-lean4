@@ -36,7 +36,7 @@ const DANGER: &[(&str, &str)] = &[
     ),
     (
         "권한 상승",
-        r"(?i)\bsudo\s+\S|\bchmod\s+(?:(?:[ugoa]*\+[rwxXst]+|[ugoa]*=[rwxXst]*)(?:,[ugoa]*[+=][rwxXst]+)*|[0-7]*7[0-7]{2})\b|\bchown\s+root\b",
+        r"(?i)\bsudo\s+\S|\bchmod\s+(?:--?[A-Za-z-]+\s+)*(?:(?:[ugoa]*(?:[+=][rwxXst]*|[+-][rwxXst]+),)*[ugoa]*[+=][rwxXst]*[xXs][rwxXst]*(?:,[ugoa]*[+-=][rwxXst]*)*|[0-7]*7[0-7]{2})\b|\bchown\s+root\b",
     ),
     ("인코딩된 내용 실행", r#"(?i)base64\s+(-d|--decode)[^\n]*\|\s*(ba)?sh|\beval\s*\(?\s*['"$`]"#),
     ("비밀 파일 읽기", r"(?i)~/\.ssh|id_rsa|id_ed25519|\.aws/credentials|\.netrc|\.git-credentials|/etc/shadow|\.env\b"),
@@ -95,42 +95,84 @@ fn frontmatter(text: &str) -> &str {
     ""
 }
 
-/// YAML 한 줄에서 따옴표 밖의 `#` 주석을 떼어 낸다 (#898).
-fn strip_yaml_comment(raw: &str) -> &str {
-    let mut quote: Option<char> = None;
-    let mut prev_ws = true;
-    for (i, c) in raw.char_indices() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+#[derive(Debug, PartialEq, Eq)]
+enum YamlScalar {
+    Value(String),
+    InvalidQuote,
+}
+
+/// YAML 스칼라 한 줄에서 따옴표(맨 앞 `"` · `'`)와 이스케이프(`\"` · `\\` · `''`)를 지켜
+/// 따옴표 밖의 `#` 주석만 떼어 낸다 (#898).
+/// 따옴표로 시작하지 않는 일반(plain) 스칼라는 중간 아포스트로피(`Don't`)가 따옴표를 열지 않는다.
+fn parse_yaml_scalar_line(raw: &str) -> YamlScalar {
+    let trimmed_start = raw.trim_start();
+    if trimmed_start.starts_with('"') {
+        let mut out = String::new();
+        let mut chars = trimmed_start.char_indices();
+        chars.next();
+        let mut escaped = false;
+        let mut closed_at = None;
+        for (i, c) in chars {
+            if escaped {
+                out.push(c);
+                escaped = false;
+                continue;
             }
-            prev_ws = false;
-            continue;
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == '"' {
+                closed_at = Some(i + 1);
+                break;
+            }
+            out.push(c);
         }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-            prev_ws = false;
-            continue;
+        let Some(after) = closed_at else {
+            return YamlScalar::InvalidQuote;
+        };
+        let tail = trimmed_start[after..].trim_start();
+        if !tail.is_empty() && !tail.starts_with('#') {
+            return YamlScalar::InvalidQuote;
         }
+        return YamlScalar::Value(out.trim().to_string());
+    }
+    if trimmed_start.starts_with('\'') {
+        let mut out = String::new();
+        let mut chars = trimmed_start.char_indices().peekable();
+        chars.next();
+        let mut closed_at = None;
+        while let Some((i, c)) = chars.next() {
+            if c == '\'' {
+                if chars.peek().is_some_and(|&(_, nc)| nc == '\'') {
+                    out.push('\'');
+                    chars.next();
+                    continue;
+                }
+                closed_at = Some(i + 1);
+                break;
+            }
+            out.push(c);
+        }
+        let Some(after) = closed_at else {
+            return YamlScalar::InvalidQuote;
+        };
+        let tail = trimmed_start[after..].trim_start();
+        if !tail.is_empty() && !tail.starts_with('#') {
+            return YamlScalar::InvalidQuote;
+        }
+        return YamlScalar::Value(out.trim().to_string());
+    }
+    let mut prev_ws = true;
+    let mut stripped = raw;
+    for (i, c) in raw.char_indices() {
         if c == '#' && prev_ws {
-            return &raw[..i];
+            stripped = &raw[..i];
+            break;
         }
         prev_ws = c.is_whitespace();
     }
-    raw
-}
-
-/// YAML 스칼라 한 값을 꺼낸다: 주석 제거, 앞뒤 공백 제거, 간단한 따옴표 벗기기 (#898).
-fn yaml_scalar(raw: &str) -> String {
-    let value = strip_yaml_comment(raw).trim();
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        return value[1..value.len() - 1].trim().to_string();
-    }
-    value.to_string()
+    YamlScalar::Value(stripped.trim().to_string())
 }
 
 /// 줄이 최상위 키 `key:` 로 시작하면 콜론 뒤 나머지를 돌려준다 (#898).
@@ -142,7 +184,10 @@ fn key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 fn frontmatter_name(head: &str) -> Option<String> {
     for line in head.lines() {
         if let Some(rest) = key_value(line, "name") {
-            return Some(yaml_scalar(rest).trim().to_string());
+            return match parse_yaml_scalar_line(rest) {
+                YamlScalar::Value(v) => Some(v),
+                YamlScalar::InvalidQuote => None,
+            };
         }
     }
     None
@@ -152,6 +197,11 @@ fn frontmatter_name_count(head: &str) -> usize {
     head.lines()
         .filter(|line| key_value(line, "name").is_some())
         .count()
+}
+
+fn is_empty_yaml_value(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || matches!(t, "~" | "null" | "Null" | "NULL" | "[]" | "{}")
 }
 
 /// 머리말 `description` 이 실제로 내용을 갖는지 본다 (#719, #898).
@@ -164,8 +214,17 @@ fn description_state(head: &str) -> Result<(), &'static str> {
         let Some(rest) = key_value(line, "description") else {
             continue;
         };
-        let raw = strip_yaml_comment(rest);
-        let value = raw.trim();
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+            return match parse_yaml_scalar_line(rest) {
+                YamlScalar::Value(v) if !is_empty_yaml_value(&v) => Ok(()),
+                YamlScalar::Value(_) => Err("머리말 description 이 비어 있음"),
+                YamlScalar::InvalidQuote => Err("머리말 description 따옴표가 닫히지 않음"),
+            };
+        }
+        let YamlScalar::Value(value) = parse_yaml_scalar_line(rest) else {
+            return Err("머리말 description 따옴표가 닫히지 않음");
+        };
         let block = value
             .chars()
             .next()
@@ -173,7 +232,7 @@ fn description_state(head: &str) -> Result<(), &'static str> {
             && value[1..]
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == '+' || c == '-');
-        if value.is_empty() || block {
+        if block {
             let mut has_body = false;
             for next in lines.iter().skip(idx + 1) {
                 let indented = next.starts_with(' ') || next.starts_with('\t');
@@ -190,9 +249,32 @@ fn description_state(head: &str) -> Result<(), &'static str> {
                 Err("머리말 description 이 비어 있음")
             };
         }
-        let scalar = yaml_scalar(raw);
-        let scalar = scalar.trim();
-        return if scalar.is_empty() || matches!(scalar, "~" | "null" | "Null" | "NULL") {
+        if value.is_empty() {
+            let mut flow_parts: Vec<String> = Vec::new();
+            for next in lines.iter().skip(idx + 1) {
+                if next.trim_start().starts_with('#') || next.trim().is_empty() {
+                    continue;
+                }
+                let indented = next.starts_with(' ') || next.starts_with('\t');
+                if !indented {
+                    break;
+                }
+                match parse_yaml_scalar_line(next) {
+                    YamlScalar::Value(v) if !v.is_empty() => flow_parts.push(v),
+                    YamlScalar::Value(_) => {}
+                    YamlScalar::InvalidQuote => {
+                        return Err("머리말 description 따옴표가 닫히지 않음");
+                    }
+                }
+            }
+            let joined = flow_parts.join(" ");
+            return if is_empty_yaml_value(&joined) {
+                Err("머리말 description 이 비어 있음")
+            } else {
+                Ok(())
+            };
+        }
+        return if is_empty_yaml_value(&value) {
             Err("머리말 description 이 비어 있음")
         } else {
             Ok(())
@@ -209,10 +291,9 @@ struct SkillIndex {
 fn index_rows(readme: &Path) -> Result<SkillIndex, String> {
     let text = fs::read_to_string(readme)
         .map_err(|e| format!(".claude/skills/README.md 읽기 실패 ({e})"))?;
-    let clean = strip_html_comments(&text);
     let mut rows: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
-    for (lineno, ln) in table_content_lines(&clean) {
-        let Some(cells) = split_table_cells(ln) else {
+    for (lineno, ln) in visible_markdown_lines(&text) {
+        let Some(cells) = split_table_cells(&ln) else {
             continue;
         };
         let Some(first) = cells.first() else {
@@ -339,11 +420,18 @@ fn scan_license_files(base: &Path, d: &str, errs: &mut Vec<String>) -> LicenseSc
                 if ft.is_dir() {
                     errs.push(format!("{d}: {fname} 가 파일이 아니라 디렉터리임"));
                 } else if !ft.is_symlink() {
+                    if !ft.is_file() {
+                        errs.push(format!("{d}: {fname} 가 정규 파일이 아님"));
+                        continue;
+                    }
                     match entry.metadata() {
                         Ok(md) if md.len() == 0 => {
                             errs.push(format!("{d}: {fname} 파일이 비어 있음"));
                         }
                         Ok(_) => match fs::read_to_string(entry.path()) {
+                            Ok(content) if content.trim().is_empty() => {
+                                errs.push(format!("{d}: {fname} 파일이 비어 있음"));
+                            }
                             Ok(content) => files.push((fname.clone(), content)),
                             Err(e) => {
                                 errs.push(format!("{d}: {fname} 읽기 실패 ({e})"));
@@ -363,36 +451,16 @@ fn scan_license_files(base: &Path, d: &str, errs: &mut Vec<String>) -> LicenseSc
     LicenseScan { found, files }
 }
 
-/// HTML 주석을 지운다. 닫는 `-->` 가 없는 `<!--` 는 문서 끝까지 주석으로 본다 (#898).
-/// 주석 안의 줄바꿈은 남겨 원래 줄 번호를 유지한다.
-fn strip_html_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < text.len() {
-        if text[i..].starts_with("<!--") {
-            if let Some(rel) = text[i + 4..].find("-->") {
-                let end = i + 4 + rel + 3;
-                for c in text[i..end].chars() {
-                    if c == '\n' {
-                        out.push('\n');
-                    }
-                }
-                i = end;
-            } else {
-                for c in text[i..].chars() {
-                    if c == '\n' {
-                        out.push('\n');
-                    }
-                }
-                break;
-            }
-        } else {
-            let ch = text[i..].chars().next().expect("char boundary");
-            out.push(ch);
-            i += ch.len_utf8();
+fn leading_indent_spaces(line: &str) -> usize {
+    let mut n = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => n += 1,
+            b'\t' => return 4,
+            _ => break,
         }
     }
-    out
+    n
 }
 
 fn fence_open(trimmed: &str) -> Option<(char, usize)> {
@@ -411,30 +479,97 @@ fn fence_open(trimmed: &str) -> Option<(char, usize)> {
     Some((ch, count))
 }
 
-/// HTML 주석을 지운 글에서 코드 펜스(``` · ~~~) 밖의 줄만 원래 줄 번호와 함께 돌려준다 (#898).
-fn table_content_lines(clean: &str) -> Vec<(usize, &str)> {
+fn find_closing_backticks(s: &str, ticks: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == ticks {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// CommonMark 순서로 코드 펜스(``` · ~~~), 인라인 백틱, HTML 주석(`<!-- … -->`, 미종료 `<!--` 포함)을
+/// 한 번에 훑어 실제 렌더링에 남는 줄만 원래 줄 번호와 함께 돌려준다 (#898).
+/// 코드 펜스·인라인 코드 안의 `<!--` 는 주석을 열지 않고, 주석 안의 ``` 는 펜스를 열지 않는다.
+fn visible_markdown_lines(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for (idx, ln) in clean.lines().enumerate() {
-        let t = ln.trim_start();
-        if let Some((ch, len)) = fence {
-            let cnt = t.chars().take_while(|&c| c == ch).count();
-            if cnt >= len && t[cnt..].trim().is_empty() {
-                fence = None;
+    let mut in_comment = false;
+    for (idx, raw_ln) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        if !in_comment {
+            if let Some((ch, len)) = fence {
+                if leading_indent_spaces(raw_ln) <= 3 {
+                    let t = raw_ln.trim_start_matches(' ');
+                    let cnt = t.chars().take_while(|&c| c == ch).count();
+                    if cnt >= len && t[cnt..].trim().is_empty() {
+                        fence = None;
+                    }
+                }
+                continue;
             }
-            continue;
+            if leading_indent_spaces(raw_ln) <= 3 {
+                let t = raw_ln.trim_start_matches(' ');
+                if let Some(open) = fence_open(t) {
+                    fence = Some(open);
+                    continue;
+                }
+            }
         }
-        if let Some(open) = fence_open(t) {
-            fence = Some(open);
-            continue;
+        let mut vis = String::new();
+        let mut i = 0usize;
+        while i < raw_ln.len() {
+            if in_comment {
+                if let Some(rel) = raw_ln[i..].find("-->") {
+                    in_comment = false;
+                    i += rel + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if raw_ln[i..].starts_with('`') {
+                let ticks = raw_ln[i..].bytes().take_while(|&b| b == b'`').count();
+                if let Some(close_rel) = find_closing_backticks(&raw_ln[i + ticks..], ticks) {
+                    let end = i + ticks + close_rel + ticks;
+                    vis.push_str(&raw_ln[i..end]);
+                    i = end;
+                    continue;
+                }
+                vis.push_str(&raw_ln[i..i + ticks]);
+                i += ticks;
+                continue;
+            }
+            if raw_ln[i..].starts_with("<!--") {
+                in_comment = true;
+                i += 4;
+                continue;
+            }
+            let ch = raw_ln[i..].chars().next().expect("char boundary");
+            vis.push(ch);
+            i += ch.len_utf8();
         }
-        out.push((idx + 1, ln));
+        if !vis.is_empty() || (!in_comment && raw_ln.is_empty()) {
+            out.push((lineno, vis));
+        }
     }
     out
 }
 
-/// 마크다운 표 행을 칸으로 나눈다. 이스케이프된 파이프(`\|`)는 칸 구분자가 아니다 (#898).
+/// 마크다운 표 행을 칸으로 나눈다. 4칸 이상 들여쓴 코드 블록은 표로 보지 않으며,
+/// 이스케이프된 파이프(`\|`)는 칸 구분자가 아니고 `\\|` 는 역슬래시 뒤 칸 구분자다 (#898).
 fn split_table_cells(line: &str) -> Option<Vec<String>> {
+    if leading_indent_spaces(line) >= 4 {
+        return None;
+    }
     let t = line.trim();
     if !t.starts_with('|') {
         return None;
@@ -446,8 +581,8 @@ fn split_table_cells(line: &str) -> Option<Vec<String>> {
     while let Some(c) = chars.next() {
         if c == '\\' {
             if let Some(&next) = chars.peek() {
-                if next == '|' {
-                    cur.push('|');
+                if next == '|' || next == '\\' {
+                    cur.push(next);
                     chars.next();
                     continue;
                 }
@@ -540,10 +675,19 @@ fn check_notice_path(root: &Path, token: &str, lineno: usize, errs: &mut Vec<Str
         ));
         return;
     }
-    if !root.join(trimmed).exists() {
-        errs.push(format!(
-            "THIRD_PARTY_NOTICES.md:{lineno}: 고지 표 경로 '{token}' 가 저장소에 없음"
-        ));
+    let target = root.join(trimmed);
+    match fs::symlink_metadata(&target) {
+        Ok(md) if md.file_type().is_symlink() => {
+            errs.push(format!(
+                "THIRD_PARTY_NOTICES.md:{lineno}: 고지 표 경로 '{token}' 가 심볼릭 링크임"
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            errs.push(format!(
+                "THIRD_PARTY_NOTICES.md:{lineno}: 고지 표 경로 '{token}' 가 저장소에 없음"
+            ));
+        }
     }
 }
 
@@ -551,16 +695,15 @@ struct NoticeRow {
     cells: Vec<String>,
 }
 
-fn parse_notice_rows(clean: &str) -> Vec<NoticeRow> {
+fn parse_notice_rows(lines: &[(usize, String)]) -> Vec<NoticeRow> {
     let mut out = Vec::new();
-    for (lineno, ln) in table_content_lines(clean) {
+    for (_, ln) in lines {
         let Some(cells) = split_table_cells(ln) else {
             continue;
         };
         if cells.is_empty() || is_separator_row(&cells) || cells[0].trim() == "경로" {
             continue;
         }
-        let _ = lineno;
         out.push(NoticeRow { cells });
     }
     out
@@ -578,45 +721,6 @@ fn path_cell_mentions_skill(cell: &str, skill: &str) -> bool {
     false
 }
 
-fn notices_section_match(clean: &str, skill: &str, shas: &[&str]) -> (bool, bool) {
-    let lines: Vec<&str> = table_content_lines(clean)
-        .into_iter()
-        .map(|(_, l)| l)
-        .collect();
-    let mut sections: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ln in lines {
-        if ln.starts_with('#') {
-            if !cur.is_empty() {
-                sections.push(std::mem::take(&mut cur));
-            }
-            cur.push_str(ln);
-            cur.push('\n');
-        } else if !cur.is_empty() {
-            cur.push_str(ln);
-            cur.push('\n');
-        }
-    }
-    if !cur.is_empty() {
-        sections.push(cur);
-    }
-    let matched: Vec<&String> = sections
-        .iter()
-        .filter(|sec| {
-            sec.lines().next().is_some_and(|head| {
-                head.starts_with('#') && path_cell_mentions_skill(head, skill)
-            })
-        })
-        .collect();
-    if matched.is_empty() {
-        return (false, false);
-    }
-    let shas_ok = matched
-        .iter()
-        .any(|sec| shas.iter().all(|s| sec.contains(s)));
-    (true, shas_ok)
-}
-
 fn sha_tokens(text: &str) -> Vec<String> {
     use std::sync::OnceLock;
     static SHA_RX: OnceLock<Regex> = OnceLock::new();
@@ -632,62 +736,172 @@ fn version_tokens(text: &str) -> Vec<String> {
     rx.find_iter(text).map(|m| m.as_str().to_string()).collect()
 }
 
-fn extract_urls(text: &str) -> Vec<String> {
-    use std::sync::OnceLock;
-    static URL_RX: OnceLock<Regex> = OnceLock::new();
-    let rx = URL_RX
-        .get_or_init(|| Regex::new(r#"(?i)https?://[^\s)\]`<>\"']+"#).expect("valid url regex"));
-    rx.find_iter(text)
-        .map(|m| {
-            m.as_str()
-                .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '/'))
-                .to_string()
-        })
-        .filter(|u| u.len() > 8)
-        .collect()
+fn normalize_host_and_repo_path(host_raw: &str, path_raw: &str) -> Option<(String, String)> {
+    let host = host_raw.rsplit('@').next().unwrap_or(host_raw).to_lowercase();
+    let host = host.trim_end_matches('.');
+    let host = match host.rsplit_once(':') {
+        Some((pre, port))
+            if !pre.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            pre.trim_end_matches('.')
+        }
+        _ => host,
+    };
+    if host.is_empty() || host.contains('\\') {
+        return None;
+    }
+    let clean_path = path_raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_raw)
+        .trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '/'));
+    let clean_path = clean_path.strip_suffix(".git").unwrap_or(clean_path).trim_matches('/');
+    if clean_path.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), clean_path.to_lowercase()))
 }
 
-fn url_matches_index(url: &str, index_source: &str) -> bool {
-    let lower_src = index_source.to_lowercase();
-    let tail = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url)
-        .trim_end_matches('/')
-        .to_lowercase();
-    if tail.is_empty() {
-        return false;
+fn strip_inline_backticks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i..].starts_with('`') {
+            let ticks = text[i..].bytes().take_while(|&b| b == b'`').count();
+            if let Some(close_rel) = find_closing_backticks(&text[i + ticks..], ticks) {
+                out.push(' ');
+                i += ticks + close_rel + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    if lower_src.contains(&tail) {
-        return true;
-    }
-    let path = tail
-        .split(|c| c == '?' || c == '#')
-        .next()
-        .unwrap_or(&tail)
-        .trim_end_matches('/');
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.len() >= 3 {
-        let repo = format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
-        if lower_src.contains(&repo) {
-            return true;
+    out
+}
+
+/// 칸 문자열에서 원격 저장소 `(host, path)` 쌍을 추출한다 (`https?://`, 스킴 없는 `host.tld/path`, SCP `user@host:path`).
+fn extract_remote_repos(text: &str) -> Vec<(String, String)> {
+    use std::sync::OnceLock;
+    static URL_RX: OnceLock<Regex> = OnceLock::new();
+    static SCP_RX: OnceLock<Regex> = OnceLock::new();
+    static HOST_PATH_RX: OnceLock<Regex> = OnceLock::new();
+
+    let url_rx = URL_RX.get_or_init(|| {
+        Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://([^\s/\\)\]`<>"'?#]+)/([^\s)\]`<>"']+)"#)
+            .expect("valid remote url regex")
+    });
+    let scp_rx = SCP_RX.get_or_init(|| {
+        Regex::new(r#"([A-Za-z0-9_.-]+@[A-Za-z0-9.-]+):([^\s)\]`<>"']+)"#)
+            .expect("valid remote scp regex")
+    });
+    let host_path_rx = HOST_PATH_RX.get_or_init(|| {
+        Regex::new(r#"(?i)\b((?:[a-z0-9-]+\.)+[a-z]{2,})/([^\s|)\]`<>"']+)"#)
+            .expect("valid remote host-path regex")
+    });
+
+    let no_code = strip_inline_backticks(text);
+    let mut set: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut rest = no_code.clone();
+    for cap in url_rx.captures_iter(&no_code) {
+        if let Some(pair) = normalize_host_and_repo_path(&cap[1], &cap[2]) {
+            set.insert(pair);
         }
     }
+    rest = url_rx.replace_all(&rest, " ").into_owned();
+    for cap in scp_rx.captures_iter(&rest) {
+        if let Some(pair) = normalize_host_and_repo_path(&cap[1], &cap[2]) {
+            set.insert(pair);
+        }
+    }
+    rest = scp_rx.replace_all(&rest, " ").into_owned();
+    for cap in host_path_rx.captures_iter(&rest) {
+        if let Some(pair) = normalize_host_and_repo_path(&cap[1], &cap[2]) {
+            set.insert(pair);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn contains_repo_token(haystack: &str, repo_path: &str) -> bool {
+    let h = haystack.to_lowercase();
+    let r = repo_path.to_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    let is_path_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/' | b'~');
+    let hb = h.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = h[start..].find(&r) {
+        let pos = start + rel;
+        let end = pos + r.len();
+        let before_ok = pos == 0 || !is_path_char(hb[pos - 1]);
+        let after_ok = end == hb.len() || !is_path_char(hb[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
     false
+}
+
+fn remote_sources_match(notice_src: &str, index_src: &str, vendored: bool) -> bool {
+    let notice_remotes = extract_remote_repos(notice_src);
+    let index_remotes = extract_remote_repos(index_src);
+    if vendored {
+        return !notice_remotes.is_empty() && notice_remotes == index_remotes;
+    }
+    if notice_remotes.is_empty() {
+        return true;
+    }
+    if !index_remotes.is_empty() {
+        return notice_remotes == index_remotes;
+    }
+    notice_remotes.iter().all(|(host, path)| {
+        URL_ALLOW.contains(&host.as_str())
+            && path.split('/').filter(|s| !s.is_empty()).count() >= 2
+            && contains_repo_token(index_src, path)
+    })
 }
 
 fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn notice_copyright(license_cell: &str) -> Option<String> {
+fn canonical_copyright(s: &str) -> String {
+    use std::sync::OnceLock;
+    static CP_PREFIX_RX: OnceLock<Regex> = OnceLock::new();
+    let replaced = s.replace('©', "(c)");
+    let rx = CP_PREFIX_RX.get_or_init(|| {
+        Regex::new(r"(?i)^copyright\s*\(c\)\s*").expect("valid copyright prefix regex")
+    });
+    let norm = normalize_ws(&replaced).to_lowercase();
+    let norm = rx.replace(&norm, "copyright (c) ").into_owned();
+    let norm = norm.trim_end_matches(|c| matches!(c, '.' | ',' | ';')).trim();
+    let norm = norm
+        .strip_suffix("all rights reserved")
+        .unwrap_or(norm)
+        .trim_end_matches(|c| matches!(c, '.' | ',' | ';'))
+        .trim();
+    normalize_ws(norm)
+}
+
+fn copyright_line_regex() -> &'static Regex {
     use std::sync::OnceLock;
     static CP_RX: OnceLock<Regex> = OnceLock::new();
-    let rx = CP_RX.get_or_init(|| {
-        Regex::new(r"(?i)copyright\s*(?:\(c\)|©)?\s*\d{4}(?:[–-]\d{4})?[^·(`\n]*")
-            .expect("valid copyright regex")
-    });
-    let m = rx.find(license_cell)?;
+    CP_RX.get_or_init(|| {
+        Regex::new(
+            r"(?i)copyright\s*(?:\(c\)|©)?\s*\d{4}(?:[–-]\d{4})?(?:\s*,\s*\d{4})*\s+[^·(`\n]*[^·(`\s]",
+        )
+        .expect("valid copyright regex")
+    })
+}
+
+fn notice_copyright(license_cell: &str) -> Option<String> {
+    let m = copyright_line_regex().find(license_cell)?;
     let s = normalize_ws(m.as_str());
     if s.is_empty() {
         None
@@ -697,28 +911,27 @@ fn notice_copyright(license_cell: &str) -> Option<String> {
 }
 
 fn license_file_copyrights(content: &str) -> Vec<String> {
+    let rx = copyright_line_regex();
     content
         .lines()
         .filter_map(|l| {
             let t = l.trim();
-            if t.to_lowercase().starts_with("copyright") {
-                let n = normalize_ws(t);
-                if n.is_empty() {
-                    None
-                } else {
-                    Some(n)
-                }
-            } else {
+            let m = rx.find(t)?;
+            if m.start() != 0 {
+                return None;
+            }
+            let n = normalize_ws(t);
+            if n.is_empty() {
                 None
+            } else {
+                Some(n)
             }
         })
         .collect()
 }
 
 fn copyrights_match(a: &str, b: &str) -> bool {
-    let a = normalize_ws(a).to_lowercase();
-    let b = normalize_ws(b).to_lowercase();
-    a == b || a.contains(&b) || b.contains(&a)
+    canonical_copyright(a) == canonical_copyright(b)
 }
 
 fn license_name_token(license_cell: &str) -> String {
@@ -748,16 +961,8 @@ fn cross_check_notice_row(
             "{d}: THIRD_PARTY_NOTICES.md 의 커밋이 목록 표와 다름"
         ));
     }
-    // 원본 URL: 고지 표의 URL 이 목록 표 출처 칸에 있는 저장소를 가리켜야 한다.
-    let notice_urls = extract_urls(&notice[1]);
-    if vendored && notice_urls.is_empty() {
-        errs.push(format!(
-            "{d}: THIRD_PARTY_NOTICES.md 의 원본 URL 이 목록 표와 다름"
-        ));
-    } else if notice_urls
-        .iter()
-        .any(|u| !url_matches_index(u, &index[2]))
-    {
+    // 원본 URL: 고지 표의 원격 저장소(호스트·경로)가 목록 표 출처 칸과 정확히 맞아야 한다.
+    if !remote_sources_match(&notice[1], &index[2], vendored) {
         errs.push(format!(
             "{d}: THIRD_PARTY_NOTICES.md 의 원본 URL 이 목록 표와 다름"
         ));
@@ -814,12 +1019,8 @@ fn cross_check_notice_row(
 
 /// THIRD_PARTY_NOTICES.md 의 고지 표 행에서 빈 칸·자리표시자(`—`, `TBD`, `미정`, `N/A` 등)와
 /// 없는 경로를 잰다 (#786, #898). 고지 표의 모든 행에 적용하며 코드 펜스 안과 주석 안은 보지 않는다.
-fn check_notices_table(root: &Path, notices_text: &str, errs: &mut Vec<String>) {
-    if notices_text.is_empty() {
-        return;
-    }
-    let clean = strip_html_comments(notices_text);
-    for (lineno, ln) in table_content_lines(&clean) {
+fn check_notices_table(root: &Path, visible_notices: &[(usize, String)], errs: &mut Vec<String>) {
+    for (lineno, ln) in visible_notices {
         let Some(cells) = split_table_cells(ln) else {
             continue;
         };
@@ -849,8 +1050,14 @@ fn check_notices_table(root: &Path, notices_text: &str, errs: &mut Vec<String>) 
                 ));
             }
         }
-        for tok in path_tokens(&cells[0]) {
-            check_notice_path(root, &tok, lineno, errs);
+        let toks = path_tokens(&cells[0]);
+        if toks.is_empty() && !is_placeholder_cell(&cells[0]) {
+            errs.push(format!(
+                "THIRD_PARTY_NOTICES.md:{lineno}: 고지 표 '경로' 칸에 유효한 저장소 경로가 없음"
+            ));
+        }
+        for tok in toks {
+            check_notice_path(root, &tok, *lineno, errs);
         }
     }
 }
@@ -1063,8 +1270,8 @@ pub fn check(root: &Path) -> Vec<String> {
             String::new()
         }
     };
-    let clean_notices = strip_html_comments(&notices_text);
-    let notice_rows = parse_notice_rows(&clean_notices);
+    let visible_notices = visible_markdown_lines(&notices_text);
+    let notice_rows = parse_notice_rows(&visible_notices);
 
     for d in &dirs {
         let base = sk.join(d);
@@ -1140,26 +1347,18 @@ pub fn check(root: &Path) -> Vec<String> {
                     &mut errs,
                 );
             }
-        } else {
-            let shas_ref: Vec<&str> = shas.iter().map(|s| s.as_str()).collect();
-            let (found_section, shas_ok) = notices_section_match(&clean_notices, d, &shas_ref);
-            if found_section {
-                if !shas.is_empty() && !shas_ok {
-                    errs.push(format!(
-                        "{d}: THIRD_PARTY_NOTICES.md 의 커밋이 목록 표와 다름"
-                    ));
-                }
-            } else if vendored {
-                errs.push(format!("{d}: THIRD_PARTY_NOTICES.md 에 없음"));
-            } else if license_scan.found {
-                errs.push(format!(
-                    "{d}: LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음"
-                ));
-            }
+        } else if vendored {
+            errs.push(format!("{d}: THIRD_PARTY_NOTICES.md 에 없음"));
+        } else if license_scan.found {
+            errs.push(format!(
+                "{d}: LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음"
+            ));
         }
     }
 
-    check_notices_table(root, &notices_text, &mut errs);
+    if !notices_text.is_empty() {
+        check_notices_table(root, &visible_notices, &mut errs);
+    }
     errs.extend(scan_files(&sk, root));
     errs
 }
@@ -1169,13 +1368,15 @@ fn scan_files(sk: &Path, root: &Path) -> Vec<String> {
         .iter()
         .map(|(n, p)| (*n, Regex::new(p).expect("valid danger regex")))
         .collect();
-    // 스킴은 대소문자를 가리지 않고 본다 (#719). 호스트 뒤 query(`?`)·fragment(`#`)는 호스트가 아니다 (#898).
-    let url_re = Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://([^\s/)\]"'>`?#]+)"#).expect("valid url regex");
-    // 프로토콜 상대 링크는 링크 자리(`](` · `"` · `'` · `=`) 뒤에서만 본다.
-    let proto_rel_re = Regex::new(r#"[(\"'=]\s*//([^\s/)\]"'<>`?#]+)"#).expect("valid proto-rel regex");
+    // 스킴은 대소문자를 가리지 않고 본다 (#719). 호스트 뒤 query(`?`)·fragment(`#`)·백슬래시(`\`)는 호스트가 아니다 (#898).
+    let url_re =
+        Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://([^\s/\\)\]"'<>`?#]+)"#).expect("valid url regex");
+    // 프로토콜 상대 링크는 링크·자동링크 자리(`](` · `<` · `"` · `'` · `=`) 뒤에서만 본다.
+    let proto_rel_re =
+        Regex::new(r#"[(\"'<=]\s*//([^\s/\\)\]"'<>`?#]+)"#).expect("valid proto-rel regex");
     // 참조 링크 정의(`[x]: //host/x`)도 프로토콜 상대 링크로 본다 (#898).
     let ref_proto_re =
-        Regex::new(r#"^\s*\[[^\]]+\]:\s*<?//([^\s/)\]"'<>`?#]+)"#).expect("valid ref proto-rel regex");
+        Regex::new(r#"^\s*\[[^\]]+\]:\s*<?//([^\s/\\)\]"'<>`?#]+)"#).expect("valid ref proto-rel regex");
 
     let mut files = Vec::new();
     let mut errs = Vec::new();
@@ -1282,7 +1483,7 @@ fn push_link_error(errs: &mut Vec<String>, rel: &str, lineno: usize, host: &str)
         Some((pre, port))
             if !pre.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) =>
         {
-            pre
+            pre.trim_end_matches('.')
         }
         _ => h,
     };
@@ -2158,6 +2359,122 @@ mod tests {
                 "{errs:?}"
             );
         }
+        let lic_fifo = dir.join(".claude/skills/alpha/LICENSE");
+        let lic_made = std::process::Command::new("mkfifo")
+            .arg(&lic_fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if lic_made {
+            let errs = check(&dir);
+            assert!(
+                errs.iter().any(|e| e.contains("LICENSE 가 정규 파일이 아님")),
+                "{errs:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closes_residual_boundary_bypasses_898() {
+        let sha = "a".repeat(40);
+        // 1. 코드 펜스·인라인 백틱 안의 미종료 `<!--` 가 뒤쪽 실제 표 행을 지우지 않아야 하고,
+        //    4칸 들여쓴 코드 블록이나 `## .claude/skills/...` 섹션 제목으로 고지 대조를 우회하지 못해야 한다.
+        let dir = temp_root("fence_inline_html_comment");
+        write_index(
+            &dir,
+            &[&format!(
+                "| `alpha` | t | [org/alpha](https://github.com/org/alpha) v1.0.0 | `{sha}` | MIT |"
+            )],
+        );
+        let idx_raw = fs::read_to_string(dir.join(".claude/skills/README.md")).unwrap();
+        fs::write(
+            dir.join(".claude/skills/README.md"),
+            format!("예시: `<!--` 표지와 코드 블록\n```\n<!--\n```\n\n{idx_raw}"),
+        )
+        .unwrap();
+        write_skill(
+            &dir,
+            "alpha",
+            "---\nname: alpha\ndescription: Don't skip \"escaped \\\" # inner\" # trailing\n---\n\n본문\n",
+        );
+        fs::write(
+            dir.join(".claude/skills/alpha/LICENSE"),
+            "MIT License\n\nCopyright (c) 2026 Test\n",
+        )
+        .unwrap();
+        // 섹션 제목과 4칸 들여쓴 가짜 표 행만으로는 고지 표 검사를 통과하지 못한다.
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            format!(
+                "## `.claude/skills/alpha/`\n`{sha}`\n\n    | `.claude/skills/alpha/` | https://github.com/org/alpha | v1.0.0 (`{sha}`) | MIT · Copyright (c) 2026 Test | 없음 |\n"
+            ),
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter().any(|e| e.contains("alpha: THIRD_PARTY_NOTICES.md 에 없음")),
+            "section/indented bypass: {errs:?}"
+        );
+
+        // 2. 원본 호스트 위조(`evil.example/org/alpha`), 접두사 절단(`github.com/org/alph`),
+        //    저작권자 누락(`Copyright (c) 2026`)·덧붙이기(`Copyright (c) 2026 Test Extra`), 경로 없는 고지 행 거부.
+        for (tag, src, lic) in [
+            ("spoof_host", "https://evil.example/org/alpha", "MIT · Copyright (c) 2026 Test"),
+            ("prefix_url", "https://github.com/org/alph", "MIT · Copyright (c) 2026 Test"),
+            ("no_holder", "https://github.com/org/alpha", "MIT · Copyright (c) 2026"),
+            ("extra_holder", "https://github.com/org/alpha", "MIT · Copyright (c) 2026 Test Extra"),
+        ] {
+            fs::write(
+                dir.join("THIRD_PARTY_NOTICES.md"),
+                format!(
+                    "설명: `<!--` 인라인 코드 뒤 실제 표\n| 경로 | 원본 | 판(커밋) | 라이선스 · 저작권자 | 이 저장소에서 바꾼 것 |\n|---|---|---|---|---|\n| `.claude/skills/alpha/` | {src} | v1.0.0 (`{sha}`) | {lic} | 없음 |\n"
+                ),
+            )
+            .unwrap();
+            let errs = check(&dir);
+            assert!(!errs.is_empty(), "{tag} unexpectedly passed");
+        }
+
+        // 3. `\\|` (이스케이프된 역슬래시 + 칸 구분자), `<//evil.example/y>`, 백슬래시 호스트 스푸핑(`https://evil.example\@github.com`),
+        //    플래그 달린 `chmod -R u+x`, 들여쓴 주석만 있는 빈 `description:` 거부.
+        write_skill(
+            &dir,
+            "alpha",
+            "---\nname: alpha\ndescription: # x\n  # 들여쓴 주석만 있음\n---\n\n<//evil.example/autolink>\n[spoof](https://evil.example\\@github.com/x)\n```sh\nchmod -R u+x dir\nchmod u=rw,go=r safe.txt\n```\n",
+        );
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            format!(
+                "| 경로 | 원본 | 판(커밋) | 라이선스 · 저작권자 | 이 저장소에서 바꾼 것 |\n|---|---|---|---|---|\n| `.claude/skills/alpha/` | https://github.com/org/alpha | v1.0.0 (`{sha}`) | MIT · Copyright (c) 2026 Test | 경로끝\\\\|여분칸 |\n| 경로없음 | 자체 | 고정 없음 | MIT | 없음 |\n"
+            ),
+        )
+        .unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter().any(|e| e.contains("description 이 비어 있음")),
+            "indented comment empty desc: {errs:?}"
+        );
+        assert!(
+            errs.iter().filter(|e| e.contains("허용 목록 밖 링크 evil.example")).count() >= 2,
+            "autolink & backslash host spoof: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("권한 상승") && e.contains("chmod -R u+x")),
+            "chmod -R u+x: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("safe.txt")),
+            "chmod u=rw,go=r should be allowed: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("칸 수가 맞지 않음 (6 != 5)")),
+            "double backslash pipe cell split: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("유효한 저장소 경로가 없음")),
+            "empty path token notice row: {errs:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

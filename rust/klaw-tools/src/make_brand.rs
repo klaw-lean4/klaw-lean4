@@ -151,6 +151,7 @@ fn commit_temps(out: &Path, temps: &[(std::path::PathBuf, &str)]) -> Result<(), 
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct SvgElem {
     tag: String,
@@ -158,6 +159,7 @@ struct SvgElem {
     text: String,
 }
 
+#[cfg(test)]
 fn parse_svg_attrs(rest: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut attrs = std::collections::BTreeMap::new();
     let chars: Vec<char> = rest.chars().collect();
@@ -211,6 +213,7 @@ fn parse_svg_attrs(rest: &str) -> Result<std::collections::BTreeMap<String, Stri
     Ok(attrs)
 }
 
+#[cfg(test)]
 fn parse_svg(svg: &str) -> Result<Vec<SvgElem>, String> {
     let mut elems: Vec<SvgElem> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
@@ -287,29 +290,34 @@ fn parse_svg(svg: &str) -> Result<Vec<SvgElem>, String> {
     Ok(elems)
 }
 
+#[cfg(test)]
 fn relative_luminance(hex: &str) -> Result<f64, String> {
-    let h = hex.trim_start_matches('#');
-    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+    let Some(h) = hex.strip_prefix('#') else {
+        return Err(format!("6자리 16진수 색이어야 함: {hex}"));
+    };
+    if h.len() != 6 || !h.is_ascii() {
         return Err(format!("6자리 16진수 색이어야 함: {hex}"));
     }
     let chan = |i: usize| -> Result<f64, String> {
         let v = u8::from_str_radix(&h[i..i + 2], 16)
-            .map_err(|_| format!("16진수 색을 읽을 수 없음: {hex}"))? as f64
+            .map_err(|e| format!("색상 채널 파싱 실패 ({hex}): {e}"))? as f64
             / 255.0;
-        Ok(if v <= 0.04045 {
-            v / 12.92
+        if v <= 0.04045 {
+            Ok(v / 12.92)
         } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        })
+            Ok(((v + 0.055) / 1.055).powf(2.4))
+        }
     };
     Ok(0.2126 * chan(0)? + 0.7152 * chan(2)? + 0.0722 * chan(4)?)
 }
 
+#[cfg(test)]
 fn contrast_ratio(a: &str, b: &str) -> Result<f64, String> {
     let (la, lb) = (relative_luminance(a)?, relative_luminance(b)?);
     Ok((la.max(lb) + 0.05) / (la.min(lb) + 0.05))
 }
 
+#[cfg(test)]
 const NUMERIC_ATTRS: &[&str] = &[
     "x",
     "y",
@@ -322,6 +330,7 @@ const NUMERIC_ATTRS: &[&str] = &[
     "stroke-width",
 ];
 
+#[cfg(test)]
 fn attrs_match(ge: &SvgElem, ae: &SvgElem) -> Result<(), String> {
     let gk: Vec<&String> = ge.attrs.keys().collect();
     let ak: Vec<&String> = ae.attrs.keys().collect();
@@ -355,7 +364,9 @@ fn attrs_match(ge: &SvgElem, ae: &SvgElem) -> Result<(), String> {
 }
 
 /// 외곽선화된 글자 패스가 깨지지 않았는지 본다 (#898).
-fn validate_glyph_path(d: &str) -> Result<(), String> {
+#[cfg(test)]
+fn validate_glyph_path(d: &str, max_coord: f64) -> Result<(), String> {
+    static NUM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     if !d.starts_with('M') {
         return Err("글자 패스가 M 으로 시작하지 않음".to_string());
     }
@@ -399,12 +410,17 @@ fn validate_glyph_path(d: &str) -> Result<(), String> {
     }) {
         return Err("글자 패스에 허용하지 않는 문자가 있음".to_string());
     }
-    static NUM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let num_re = NUM_RE.get_or_init(|| regex::Regex::new(r"-?\d+(?:\.\d+)?").expect("valid number regex"));
+    let num_re = NUM_RE.get_or_init(|| {
+        regex::Regex::new(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?").expect("valid number regex")
+    });
+    let stripped = num_re.replace_all(d, "");
+    if stripped.contains(['e', 'E']) {
+        return Err("글자 패스에 잘못된 지수 표기가 있음".to_string());
+    }
     let mut count = 0usize;
     for m in num_re.find_iter(d) {
         let n: f64 = m.as_str().parse().map_err(|_| "글자 패스의 숫자가 아님")?;
-        if !n.is_finite() || n < -100.0 || n > 1400.0 {
+        if !n.is_finite() || n < -100.0 || n > max_coord {
             return Err(format!("글자 패스 좌표가 범위를 벗어남: {n}"));
         }
         count += 1;
@@ -419,6 +435,7 @@ fn validate_glyph_path(d: &str) -> Result<(), String> {
 ///
 /// 접근성 이름·크기·요소 순서·기하(패스 `d` 좌표, 사각형 위치·크기)·요소별 색·투명도·추가 요소 금지·
 /// 실제 자산 색으로 계산한 명암비(WCAG AA)를 본다.
+#[cfg(test)]
 fn validate_asset(kind: &str, asset: &str, generated: &str) -> Result<(), String> {
     let a_elems = parse_svg(asset)?;
     let g_elems = parse_svg(generated)?;
@@ -463,7 +480,16 @@ fn validate_asset(kind: &str, asset: &str, generated: &str) -> Result<(), String
                     ae.attrs.get("fill")
                 ));
             }
-            validate_glyph_path(ae.attrs.get("d").map(String::as_str).unwrap_or(""))?;
+            let gx = ge
+                .attrs
+                .get("x")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(1400.0);
+            let max_coord = if gx <= 100.0 { 100.0 } else { 1400.0 };
+            validate_glyph_path(
+                ae.attrs.get("d").map(String::as_str).unwrap_or(""),
+                max_coord,
+            )?;
             ai += 1;
             continue;
         }
@@ -723,6 +749,26 @@ mod tests {
             &logo[gend..]
         );
         assert!(validate_asset("logo", &broken_glyph, &logo_svg()).is_err());
+
+        // 지수 표기(1e9)나 100x100 로고 영역 밖으로 밀어낸 글자 패스, 비표준 색상 문자열을 패닉 없이 거절한다.
+        let exp_glyph = format!(
+            "{}<path d=\"M50 50 {}\" fill=\"#FFFFFF\"/>{}",
+            &logo[..gstart],
+            "L1e9 50 ".repeat(15),
+            &logo[gend..]
+        );
+        assert!(validate_asset("logo", &exp_glyph, &logo_svg()).is_err());
+        let offcanvas_logo_glyph = format!(
+            "{}<path d=\"M500 500 {}\" fill=\"#FFFFFF\"/>{}",
+            &logo[..gstart],
+            "L520 520 ".repeat(15),
+            &logo[gend..]
+        );
+        assert!(validate_asset("logo", &offcanvas_logo_glyph, &logo_svg()).is_err());
+        assert!(relative_luminance("white").is_err());
+        assert!(relative_luminance("FFFFFF").is_err());
+        assert!(relative_luminance("#가123").is_err());
+        assert!(contrast_ratio("#FFF", "#FFFFFF").is_err());
     }
 
     #[test]

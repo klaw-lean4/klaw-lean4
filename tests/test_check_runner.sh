@@ -396,7 +396,7 @@ printf '%s\n' "$ops_skip_msg" | grep -q "건너뜀" || { echo "missing explicit 
 
 # 10. 최상위 설정 가드(.gitignore·.gitattributes·.dockerignore·.gemini) — #786, #898
 reset_state
-check_top_config "$root" > /dev/null 2>&1 || { echo "top config guard returned nonzero"; exit 1; }
+check_top_config "$root" || { echo "top config guard returned nonzero"; exit 1; }
 [ "$fail" -eq 0 ] || { echo "top config guard failed on repo: ${failures[*]}"; exit 1; }
 
 top_fixture() {
@@ -419,29 +419,56 @@ reset_state
 top_dir="$tmp_root/top_no_guide"
 top_fixture "$top_dir"
 rm "$top_dir/.gemini/styleguide.md"
-check_top_config "$top_dir" > /dev/null 2>&1
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on missing styleguide"; exit 1
+fi
 [ "$fail" -eq 1 ] || { echo "missing styleguide was not caught"; exit 1; }
 
 reset_state
 top_dir="$tmp_root/top_drafts"
 top_fixture "$top_dir"
-sed 's/include_drafts: false/include_drafts: true/' "$top_dir/.gemini/config.yaml" > "$top_dir/.gemini/config.yaml.tmp" && mv "$top_dir/.gemini/config.yaml.tmp" "$top_dir/.gemini/config.yaml"
-check_top_config "$top_dir" > /dev/null 2>&1
+sed 's/include_drafts: false/include_drafts: true/' "$top_dir/.gemini/config.yaml" > "$top_dir/.gemini/config.yaml.tmp" \
+  && mv "$top_dir/.gemini/config.yaml.tmp" "$top_dir/.gemini/config.yaml"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on include_drafts: true"; exit 1
+fi
 [ "$fail" -eq 1 ] || { echo "include_drafts: true was not caught"; exit 1; }
 
 reset_state
 top_dir="$tmp_root/top_assets"
 top_fixture "$top_dir"
-printf '  - "assets/**"\n' >> "$top_dir/.gemini/config.yaml"
-check_top_config "$top_dir" > /dev/null 2>&1
+printf "  - 'assets/**'\n" >> "$top_dir/.gemini/config.yaml"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on assets/** ignore"; exit 1
+fi
 [ "$fail" -eq 1 ] || { echo "assets/** ignore pattern was not caught"; exit 1; }
 
 reset_state
 top_dir="$tmp_root/top_ops"
 top_fixture "$top_dir"
 grep -vx 'ops' "$root/.dockerignore" > "$top_dir/.dockerignore"
-check_top_config "$top_dir" > /dev/null 2>&1
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on missing ops line"; exit 1
+fi
 [ "$fail" -eq 1 ] || { echo "missing ops line in .dockerignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_ops_neg"
+top_fixture "$top_dir"
+printf '!ops\n' >> "$top_dir/.dockerignore"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on !ops negation"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "!ops negation in .dockerignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_broken_git"
+top_fixture "$top_dir"
+mkdir -p "$top_dir/.git"
+if check_top_config "$top_dir" > /dev/null 2>&1; then
+  echo "check_top_config returned 0 on broken .git directory"; exit 1
+fi
+[ "$fail" -eq 1 ] || { echo "broken .git directory was not caught"; exit 1; }
 
 reset_state
 top_dir="$tmp_root/top_scope"
