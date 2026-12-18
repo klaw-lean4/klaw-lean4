@@ -4369,12 +4369,12 @@ fn handle_request_inner(
                             // lease 를 쥔 워커가 아닌 다른 워커의 보고는 작업을 바꾸지 않는다.
                             // 받아들이면 소유자의 lease 가 반납되지 않고, 소유자의 진짜 결과가
                             // 멱등 응답으로 버려진다 (#939).
+                            // worker_id 를 생략한 보고도 소유자 불일치다. 생략을 허용하면
+                            // 필드 하나 빼는 것만으로 비소유자 검사를 우회한다.
                             foreign = !duplicate
                                 && matches!(prev_status.as_str(), "running" | "leased")
-                                && matches!(
-                                    (&lease_owner, &req_worker_id),
-                                    (Some(l), Some(r)) if l != r
-                                );
+                                && lease_owner.is_some()
+                                && req_worker_id.as_deref() != lease_owner.as_deref();
                             if !duplicate && !foreign {
                                 obj.insert("state".into(), json!(status_str));
                                 obj.insert("status".into(), json!(status_str));
@@ -4437,7 +4437,6 @@ fn handle_request_inner(
                 let was_leased = matches!(prev_status.as_str(), "running" | "leased");
                 let owner_matches = match (&lease_owner, &req_worker_id) {
                     (Some(l), Some(r)) => l == r,
-                    (Some(_), None) => true,
                     _ => false,
                 };
                 if !was_leased {
@@ -11942,6 +11941,21 @@ done
         assert_eq!(job_field(&st, &job_id, "worker"), "owner-01");
         let ob = st.build_observability();
         assert_eq!(ob.jobs_result_owner_mismatch_total, 1);
+        assert_eq!(ob.jobs_completed_total, 0);
+        assert_eq!(ob.worker_leases_active, 1);
+
+        // worker_id 를 생략한 보고도 소유자 불일치로 거부한다.
+        let r = handle_request_with_body(
+            &st,
+            "POST",
+            &target,
+            br#"{"status":"completed","summary":"anon"}"#,
+        );
+        assert_eq!(r.status, 409, "worker_id 없는 결과를 받아들였다");
+        assert_eq!(job_field(&st, &job_id, "status"), "running");
+        assert_eq!(job_field(&st, &job_id, "worker"), "owner-01");
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_result_owner_mismatch_total, 2);
         assert_eq!(ob.jobs_completed_total, 0);
         assert_eq!(ob.worker_leases_active, 1);
 

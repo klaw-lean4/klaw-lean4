@@ -246,6 +246,9 @@ export async function enqueueWorkerJob(
 }
 
 export async function cancelWorkerJob(jobId: string): Promise<boolean> {
+  // 건강 검사가 끝나기 전(null)이면 먼저 확정한다. 확정 없이 취소하면 서버의
+  // 409 거부가 오프라인과 구분되지 않아 성공으로 보인다.
+  if (backendOnline === null) await checkBackendHealth();
   const live = await fetchJson<{ ok: boolean }>(`/v1/workers/jobs/${encodeURIComponent(jobId)}/cancel`, {
     method: "POST",
   });
