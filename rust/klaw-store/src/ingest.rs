@@ -3,8 +3,9 @@
 use crate::graph::{ArtNode, EdgeInput, EdgeKind, KlawGraph, LawNode};
 use crate::key::{CanonKey, Provenance12, UnitIrKey};
 use crate::manifest::{
-    commit_generation_full, load_current_manifest, next_generation_version, open_store_fast,
-    ExtraStoreFiles, LawManifestRow, PrewrittenArtifact, StoreManifest,
+    commit_generation_full, load_current_manifest, load_current_manifest_raw,
+    next_generation_version, open_store_fast, validate_rel_filename, ExtraStoreFiles,
+    LawManifestRow, PrewrittenArtifact, StoreManifest,
 };
 use crate::norms_idx::NormIndexBuilder;
 use crate::pack::{
@@ -1542,6 +1543,66 @@ pub fn ingest_build_dir_with_options(
     )
 }
 
+/// 병합 입력 지문: 버전 표지 + `snap_date` + 순서 있는 하위 스토어 manifest 바이트 해시 +
+/// 출력 스토어 `_ls_abrv.jsonl` 해시/부재 표시. 하위 manifest가 그 세대의 모든 산출물
+/// 참조·해시를 담으므로, manifest 바이트 동일성이 병합 입력 동일성을 대표한다.
+fn compute_merge_fingerprint(
+    sub_manifest_bytes: &[Vec<u8>],
+    out_store: &Path,
+    snap_date: &str,
+) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"KLW_MERGE_FP_V1\0");
+    h.update(snap_date.as_bytes());
+    h.update(b"\0");
+    h.update((sub_manifest_bytes.len() as u64).to_le_bytes());
+    for (i, bytes) in sub_manifest_bytes.iter().enumerate() {
+        let mut inner = Sha256::new();
+        inner.update(bytes);
+        h.update(format!("sub:{i}").as_bytes());
+        h.update(b"\0");
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(inner.finalize());
+    }
+    let abrv = out_store.join("_ls_abrv.jsonl");
+    if abrv.is_file() {
+        hash_file_into(&mut h, "ls_abrv", &abrv)?;
+    } else {
+        h.update(b"ls_abrv\0absent\0");
+    }
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Ok(s)
+}
+
+/// 이전 병합 manifest가 참조하는 산출물이 전부 존재하는지 본다.
+/// 하나라도 없으면 지문이 같아도 건너뛰지 않고 다시 병합해 세대를 복구한다.
+fn manifest_artifacts_exist(store_dir: &Path, m: &StoreManifest) -> bool {
+    let required = [&m.graph_file, &m.laws_manifest_file];
+    let optional = [
+        &m.provenance_file,
+        &m.units_pack_file,
+        &m.units_idx_file,
+        &m.norms_file,
+        &m.norms_search_idx_file,
+        &m.norms_idx_file,
+        &m.conflicts_file,
+        &m.unit_surfaces_file,
+        &m.abbreviations_file,
+        &m.cases_file,
+    ];
+    required
+        .into_iter()
+        .map(Some)
+        .chain(optional.into_iter().map(|f| f.as_ref()))
+        .flatten()
+        .all(|f| validate_rel_filename(f).is_ok() && store_dir.join(f).is_file())
+}
+
 /// 여러 하위 스토어(`law`, `ordin/p00..pNN` 등)를 무재압축·스트리밍 방식으로 단일 전역 스토어 세대(`v{N}`)로 병합한다.
 /// 하위 샤드에서 외부 미해석(`ext:...`)으로 남았던 인용 대상이 타 샤드 실법령에 유일하게 존재하면 내부 간선으로 자동 승격한다.
 pub fn merge_sub_stores(
@@ -1557,12 +1618,35 @@ pub fn merge_sub_stores(
     if valid_subs.is_empty() {
         return Err("병합할 유효한 하위 스토어(CURRENT 파일 포함)가 없습니다".into());
     }
-    fs::create_dir_all(out_store).map_err(|e| e.to_string())?;
 
+    // 건너뛰기 검사: 하위 manifest 원문 바이트로 병합 지문을 먼저 계산한다.
+    // 그래프를 열기 전이라 동일 입력 재동기화는 manifest 몇 개만 읽고 끝난다.
+    let mut sub_manifest_bytes: Vec<Vec<u8>> = Vec::with_capacity(valid_subs.len());
     let mut snap_date = snap_date_override
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
         .unwrap_or_default();
+    for sd in &valid_subs {
+        let (sm, _name, bytes) = load_current_manifest_raw(sd)?;
+        if snap_date.is_empty() && !sm.snap_date.is_empty() {
+            snap_date = sm.snap_date.clone();
+        }
+        sub_manifest_bytes.push(bytes);
+    }
+    if snap_date.is_empty() {
+        snap_date = "2026-12-14".into();
+    }
+    let merge_fp = compute_merge_fingerprint(&sub_manifest_bytes, out_store, &snap_date)?;
+    drop(sub_manifest_bytes);
+    if let Ok(prev) = load_current_manifest(out_store) {
+        if prev.ingest_fingerprint.as_deref() == Some(merge_fp.as_str())
+            && prev.snap_date == snap_date
+            && manifest_artifacts_exist(out_store, &prev)
+        {
+            return Ok(prev);
+        }
+    }
+    fs::create_dir_all(out_store).map_err(|e| e.to_string())?;
 
     let mut manifest_map: BTreeMap<(String, String, bool), LawManifestRow> = BTreeMap::new();
     let mut law_map: BTreeMap<String, LawNode> = BTreeMap::new();
@@ -1577,9 +1661,6 @@ pub fn merge_sub_stores(
                 "병합할 하위 스토어의 법령이 0건입니다: {} (빈 스토어를 조용히 병합하지 않음)",
                 sd.display()
             ));
-        }
-        if snap_date.is_empty() && !sm.snap_date.is_empty() {
-            snap_date = sm.snap_date.clone();
         }
         read_jsonl_for_each(&sd.join(&sm.laws_manifest_file), |v| {
             let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
@@ -1641,10 +1722,6 @@ pub fn merge_sub_stores(
             }
         }
         sub_loaded.push((sd, sm));
-    }
-
-    if snap_date.is_empty() {
-        snap_date = "2026-12-14".into();
     }
 
     // 샤드 간 외부 미해석 법령명이 전역 법령 테이블에서 유일한 이름으로 존재하면 내부 법령 ID 로 승격
@@ -1931,6 +2008,7 @@ pub fn merge_sub_stores(
             cases_bytes: merged_cases_bytes
                 .as_deref()
                 .map(|b| (merged_cases_vec.len(), b)),
+            ingest_fingerprint: Some(merge_fp),
             ..Default::default()
         },
     )
@@ -2226,6 +2304,90 @@ mod tests {
         };
         assert_eq!(kind_of("90001"), "admrul");
         assert_eq!(kind_of("000001"), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_skips_unchanged_inputs_and_remerges_on_change() {
+        let root = std::env::temp_dir().join(format!("klaw_merge_fp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write_sub = |name: &str, law_id: &str, text: &str| {
+            let build_out = root.join(format!("b_{name}"));
+            let store_dir = root.join(format!("s_{name}"));
+            fs::create_dir_all(build_out.join("shards")).unwrap();
+            fs::write(
+                build_out.join("laws_manifest.jsonl"),
+                format!(
+                    "{{\"kind\":\"law\",\"bare_id\":\"{law_id}\",\"law_id\":\"law:{law_id}\",\"mst\":\"1\",\"effective\":\"20260101\",\"promulgated\":\"20250101\",\"sha256\":\"aa\",\"ordin_shard\":null,\"superseded\":false}}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                build_out.join("shards/norm-00.jsonl"),
+                format!(
+                    "{{\"law\":\"law:{law_id}\",\"law_name\":\"{name}법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"관리자\",\"act\":\"기록\",\"text\":\"{text}\"}}\n"
+                ),
+            )
+            .unwrap();
+            ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+            (build_out, store_dir)
+        };
+        let (_b1, s1) = write_sub("a", "001", "기록하여야 한다.");
+        let (b2, s2) = write_sub("b", "002", "보존하여야 한다.");
+        let out = root.join("s_all");
+        let subs = vec![s1.clone(), s2.clone()];
+
+        let m1 = merge_sub_stores(&subs, &out, Some("2026-12-14")).unwrap();
+        assert_eq!(m1.version, 1);
+        assert!(m1.ingest_fingerprint.is_some());
+
+        // 동일 입력 재병합: 새 세대 없이 v1 그대로 반환
+        let m1_again = merge_sub_stores(&subs, &out, Some("2026-12-14")).unwrap();
+        assert_eq!(m1_again.version, 1);
+        assert_eq!(m1_again.ingest_fingerprint, m1.ingest_fingerprint);
+        assert!(!out.join("manifest.v2.json").exists());
+
+        // 참조 산출물 삭제: 지문이 같아도 건너뛰지 않고 재병합해 복구
+        let norms = m1.norms_file.clone().expect("norms_file 없음");
+        fs::remove_file(out.join(&norms)).unwrap();
+        let m2 = merge_sub_stores(&subs, &out, Some("2026-12-14")).unwrap();
+        assert_eq!(m2.version, 2);
+        assert_eq!(m2.ingest_fingerprint, m1.ingest_fingerprint);
+        assert!(out.join(m2.norms_file.as_ref().unwrap()).is_file());
+        // 복구된 세대는 다시 건너뛴다
+        assert_eq!(
+            merge_sub_stores(&subs, &out, Some("2026-12-14"))
+                .unwrap()
+                .version,
+            2
+        );
+
+        // snap_date 변경: 재병합하고 지문이 달라진다
+        let m3 = merge_sub_stores(&subs, &out, Some("2026-12-15")).unwrap();
+        assert_eq!(m3.version, 3);
+        assert_eq!(m3.snap_date, "2026-12-15");
+        assert_ne!(m3.ingest_fingerprint, m2.ingest_fingerprint);
+
+        // 하위 스토어 변경: 새 하위 세대를 병합해 새 세대 생성
+        fs::write(
+            b2.join("shards/norm-00.jsonl"),
+            "{\"law\":\"law:002\",\"law_name\":\"b법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"관리자\",\"act\":\"공개\",\"text\":\"공개하여야 한다.\"}\n",
+        )
+        .unwrap();
+        let sub2_v2 = ingest_build_dir(&b2, &s2, Some("2026-12-14")).unwrap();
+        assert_eq!(sub2_v2.version, 2);
+        let m4 = merge_sub_stores(&subs, &out, Some("2026-12-15")).unwrap();
+        assert_eq!(m4.version, 4);
+        assert_ne!(m4.ingest_fingerprint, m3.ingest_fingerprint);
+        // 변경 반영 후 동일 입력은 다시 건너뛴다
+        assert_eq!(
+            merge_sub_stores(&subs, &out, Some("2026-12-15"))
+                .unwrap()
+                .version,
+            4
+        );
+        assert!(!out.join("manifest.v5.json").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 
