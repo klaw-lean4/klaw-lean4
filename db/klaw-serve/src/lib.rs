@@ -132,20 +132,38 @@ pub fn grade_label(grade: &str) -> &'static str {
 
 /// 조항 표기에서 (조, 조의 가지) 번호를 뽑는다. `제5조`, `제5조의2 제1항` 형태.
 pub fn parse_art_jo(art: &str) -> Option<(u32, u16)> {
+    let (jo, jo_br, _, _) = parse_art_place(art)?;
+    Some((jo, jo_br))
+}
+
+/// 조항 표기에서 (조, 조의 가지, 항, 호)를 뽑는다. 항·호가 없으면 0.
+pub fn parse_art_place(art: &str) -> Option<(u32, u16, u16, u16)> {
     let rest = art.trim().strip_prefix('제')?;
     let (jo_raw, tail) = rest.split_once('조')?;
     let jo: u32 = jo_raw.trim().parse().ok()?;
     if jo == 0 {
         return None;
     }
-    let jo_br = match tail.strip_prefix('의') {
+    let (jo_br, tail) = match tail.strip_prefix('의') {
         Some(br) => {
             let digits: String = br.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse().unwrap_or(0)
+            (digits.parse().unwrap_or(0), &br[digits.len()..])
         }
-        None => 0,
+        None => (0, tail),
     };
-    Some((jo, jo_br))
+    let mut para = 0u16;
+    let mut item = 0u16;
+    for token in tail.split_whitespace() {
+        let Some(num) = token.strip_prefix('제') else {
+            continue;
+        };
+        if let Some(v) = num.strip_suffix('항') {
+            para = v.parse().unwrap_or(0);
+        } else if let Some(v) = num.strip_suffix('호') {
+            item = v.parse().unwrap_or(0);
+        }
+    }
+    Some((jo, jo_br, para, item))
 }
 
 // ============================================================
@@ -3503,15 +3521,42 @@ impl ServeState {
         let mut places = Vec::with_capacity(sides.len());
         for (law, art) in sides {
             let resolved = self.resolve_finding_law_id(law)?;
-            let quote = match (&resolved, parse_art_jo(art)) {
-                (Some(lid), Some((jo, jo_br))) => self
-                    .plane1_articles(lid)?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| a.jo == jo as i32 && a.jo_br == jo_br as i32 && !a.text.is_empty())
-                    .map(|a| a.text)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+            let quote = match (&resolved, parse_art_place(art)) {
+                (Some(lid), Some((jo, jo_br, para, item))) => {
+                    // 항·호까지 적힌 표기는 규범 레코드를 그 단위로 좁히고,
+                    // 좁힌 결과가 비면 조 전체 원문으로 넓힌다.
+                    let node_law_id = self
+                        .graph
+                        .find_law_idx(lid)
+                        .and_then(|idx| self.graph.law(idx as usize))
+                        .map(|n| n.law_id.to_string())
+                        .unwrap_or_else(|| lid.clone());
+                    let norms = self.norms.get_law(&node_law_id)?.unwrap_or_default();
+                    let pick = |narrow: bool| -> String {
+                        let mut seen: Vec<String> = Vec::new();
+                        for n in norms.iter() {
+                            if n.jo != jo || n.jo_br != jo_br || n.text.is_empty() {
+                                continue;
+                            }
+                            if narrow && para > 0 && n.para != para {
+                                continue;
+                            }
+                            if narrow && item > 0 && n.item != item {
+                                continue;
+                            }
+                            if !seen.contains(&n.text) {
+                                seen.push(n.text.clone());
+                            }
+                        }
+                        seen.join("\n")
+                    };
+                    let narrowed = pick(true);
+                    if narrowed.is_empty() {
+                        pick(false)
+                    } else {
+                        narrowed
+                    }
+                }
                 _ => String::new(),
             };
             places.push(FindingPlace {
