@@ -617,6 +617,44 @@ fn acquire_cache_use_lock(cache_dir: &Path, item_name: &std::ffi::OsStr) -> R<Ca
     acquire_cache_use_lock_timeout(cache_dir, item_name, CACHE_USE_LOCK_TIMEOUT)
 }
 
+/// 읽기 전용 캐시용: 폴더·잠금 파일을 만들지 않고 이미 있는 잠금만 잡는다 (#876).
+/// 잠금 파일이 없으면 None (쓰는 쪽이 만든 뒤에야 GC 보호가 생긴다).
+fn acquire_cache_use_lock_existing(cache_dir: &Path, item_name: &std::ffi::OsStr) -> R<Option<CacheLease>> {
+    let mut name = item_name.to_os_string();
+    name.push(".lock");
+    let lock_p = cache_dir.join(".locks").join(name);
+    let f = match fs::OpenOptions::new().read(true).write(true).open(&lock_p) {
+        Ok(f) => f,
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(x) => return Err(format!("캐시 사용 잠금 {}: {x}", lock_p.display())),
+    };
+    let started = std::time::Instant::now();
+    let deadline = started + CACHE_USE_LOCK_TIMEOUT;
+    let mut warned = false;
+    loop {
+        match f.try_lock_shared() {
+            Ok(()) => return Ok(Some(CacheLease { files: vec![f] })),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "캐시 사용 잠금을 얻지 못했습니다 ({}초 대기): {}",
+                        CACHE_USE_LOCK_TIMEOUT.as_secs(),
+                        lock_p.display()
+                    ));
+                }
+                if !warned && started.elapsed() > std::time::Duration::from_secs(5) {
+                    warned = true;
+                    eprintln!("[주의] 다른 빌드의 캐시 정리가 끝나기를 기다립니다: {}", lock_p.display());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(x)) => {
+                return Err(format!("캐시 사용 잠금 {}: {x}", lock_p.display()));
+            }
+        }
+    }
+}
+
 fn acquire_cache_use_lock_timeout(
     cache_dir: &Path,
     item_name: &std::ffi::OsStr,
@@ -685,27 +723,37 @@ fn try_lock_cache_for_delete(cache_dir: &Path, item_name: &std::ffi::OsStr) -> R
 /// 경로의 존재하는 가장 긴 앞부분을 실경로로 해소하고 나머지를 붙인다 (#876).
 /// 깨진 링크 대상처럼 아직 없는 꼬리가 있어도 부모 별칭이 실경로로 맞춰진다.
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
-    let mut cur = path.to_path_buf();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(c) = fs::canonicalize(&cur) {
-            let mut out = c;
-            for part in rest.iter().rev() {
-                out.push(part);
+    if path.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    // 구성 요소를 왼쪽부터 처리한다. 존재하는 구성 요소는 그 자리에서
+    // 실경로로 바꾸므로 심볼릭 링크 뒤 `..` 는 링크 대상의 부모를 따르고,
+    // 미존재 구성 요소 뒤 `..` 만 어휘적으로 접힌다. 단일 파일명도
+    // 현재 폴더 실경로 아래로 맞춰 표기만 다른 같은 항목의 잠금이
+    // 갈라지거나 없는 폴더가 만들어지는 일을 막는다 (#876).
+    let mut cur = if path.is_relative() {
+        fs::canonicalize(".").unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        PathBuf::new()
+    };
+    for c in path.components() {
+        match c {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(c.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cur.pop();
             }
-            return out;
-        }
-        match (cur.parent().map(Path::to_path_buf), cur.file_name().map(|x| x.to_os_string())) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                rest.push(name);
-                cur = parent;
+            std::path::Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(x) = fs::canonicalize(&cur) {
+                    cur = x;
+                }
             }
-            _ => return path.to_path_buf(),
         }
     }
-}
-
-/// 심볼릭 링크 별칭(깨진 링크 포함)을 실제 항목 경로로 해소한다 (#876).
+    cur
+}/// 심볼릭 링크 별칭(깨진 링크 포함)을 실제 항목 경로로 해소한다 (#876).
 /// 상대 대상은 링크가 있는 폴더의 실경로를 기준으로 붙인다. GC 는 실제
 /// 폴더·이름으로 잠그므로 별칭 이름으로 잠그면 보호가 어긋난다.
 fn resolve_alias_path(path: &Path) -> PathBuf {
@@ -735,7 +783,7 @@ fn resolve_alias_path(path: &Path) -> PathBuf {
 /// 준비가 끝날 때까지 잠그지 않으면 그 사이 다른 빌드의 GC 가 옛 버전을 지울 수 있다.
 /// 잠금 실패는 읽기 전용 캐시 보호를 잃을 뿐 오답이 아니므로 경고하고 계속한다
 /// (읽기 전용 파일시스템의 캐시처럼 `.locks` 를 만들 수 없는 정상 사용을 막지 않는다).
-fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool) -> CacheLease {
+fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool, readonly: bool) -> CacheLease {
     let mut lease = CacheLease::default();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for item in parse_cache.into_iter().flat_map(|pc| pc.split(',')).map(str::trim).filter(|x| !x.is_empty()) {
@@ -752,6 +800,10 @@ fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool) ->
         // 아직 없는 `--cache-dir` 최초 진입처럼 부모가 없으면 만들어서라도
         // 잠근다. 만들지 않으면 준비 단계가 명시 항목이라 건너뛰어 빌드
         // 내내 잠금이 없고, 그 사이 다른 빌드의 GC 가 지울 수 있다 (#876).
+        if readonly && !parent.is_dir() {
+            // 읽기 전용 캐시는 없는 부모 폴더를 만들지 않는다 (#876).
+            continue;
+        }
         if !parent.is_dir() {
             if let Err(x) = fs::create_dir_all(parent) {
                 eprintln!("[주의] 파싱 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({item}): {x}");
@@ -763,8 +815,14 @@ fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool) ->
         if !seen.insert(key) {
             continue;
         }
-        match acquire_cache_use_lock(&parent, name) {
-            Ok(l) => lease.merge(l),
+        let acquired = if readonly {
+            acquire_cache_use_lock_existing(&parent, name)
+        } else {
+            acquire_cache_use_lock(&parent, name).map(Some)
+        };
+        match acquired {
+            Ok(Some(l)) => lease.merge(l),
+            Ok(None) => {}
             Err(x) => {
                 eprintln!("[주의] 파싱 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({item}): {x}");
             }
@@ -1623,7 +1681,7 @@ impl Build {
             Some(format!("ord_deleg:{}", hs.join(",")))
         };
         // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876).
-        let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some());
+        let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some(), a.parse_cache_readonly);
         if let Some(cd) = &cache_dir_str {
             let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
@@ -1661,7 +1719,9 @@ impl Build {
         sig_v.push(Value::String(format!("parse_cache:{}", a.parse_cache.as_deref().unwrap_or(""))));
         sig_v.push(Value::Bool(a.parse_cache_readonly));
         sig_v.push(Value::String(format!("files_sha:{}", a.files_sha.as_deref().unwrap_or(""))));
-        sig_v.push(Value::String(format!("cache_dir:{}", a.cache_dir.as_deref().unwrap_or(""))));
+        // 환경변수로만 준 캐시 경로도 서명에 넣는다. 빠지면 캐시만 바꿔 재실행할 때
+        // 빈 OUT/sem 으로 증분 빠른 경로가 거짓 성공한다 (#876).
+        sig_v.push(Value::String(format!("cache_dir:{}", cache_dir_str.as_deref().unwrap_or(""))));
         sig_v.push(env.pv("knp_hash").clone());
         sig_v.push(env.pv("kiwi_args").clone());
         // 하위 실행 파일 정체성(경로·크기·수정 시각)과 도구 루트를 서명에 넣는다 (#865).
@@ -5830,6 +5890,33 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
+    // law·비샤드 ordin 영속 파싱 캐시는 자식이 끝나도 문서 작업이 다시 읽으므로
+    // 부모가 전 구간 사용 잠금을 들고 있는다. 자식 잠금만으로는 그 사이 다른
+    // 빌드의 GC 가 지워 문서 작업이 캐시를 조용히 건너뛸 수 있다 (#876).
+    if let Some(cd) = &cache_dir {
+        let mut lease_targets = vec!["law"];
+        if has_ordin && shard_dirs.is_empty() {
+            lease_targets.push("ordin");
+        }
+        for sub in lease_targets {
+            let sub_dir = PathBuf::from(cd).join(sub);
+            if let Err(x) = fs::create_dir_all(&sub_dir) {
+                fail_full!("{sub} 캐시 폴더 생성 실패: {x}");
+            }
+            let (_, sem_version, ..) =
+                compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
+            for name in [
+                format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"),
+                format!("sem_v_{sem_version}"),
+            ] {
+                match acquire_cache_use_lock(&sub_dir, std::ffi::OsStr::new(&name)) {
+                    Ok(l) => run_cache_leases.push(l),
+                    Err(msg) => fail_full!("{msg}"),
+                }
+            }
+        }
+    }
+
     let mut tasks: Vec<DagTask> = Vec::new();
 
     // 1. law + admrul (독립 루트 작업)
@@ -8721,7 +8808,7 @@ mod tests {
             cache.join("parse_v_0000000000000003.pkl").to_string_lossy(),
             cache.to_string_lossy()
         );
-        let lease = lock_explicit_parse_caches(Some(&pc), false);
+        let lease = lock_explicit_parse_caches(Some(&pc), false, false);
         assert_eq!(lease.files.len(), 1, "표기만 다른 같은 항목도 한 번만 잠근다");
         fs::write(cache.join("parse_v_curp.pkl"), b"cur").unwrap();
         gc_cache_versions(&cache, "parse_v_", "parse_v_curp.pkl", 1);
@@ -8737,7 +8824,7 @@ mod tests {
         // 아직 없는 캐시 폴더 최초 진입: 부모를 만들어서라도 잠근다
         let cache = dir.join("newcache");
         let pc = cache.join("parse_v_0000000000000007.pkl");
-        let lease = lock_explicit_parse_caches(Some(&pc.to_string_lossy()), true);
+        let lease = lock_explicit_parse_caches(Some(&pc.to_string_lossy()), true, false);
         assert_eq!(lease.files.len(), 1, "없는 부모에서도 명시 캐시를 잠가야 함");
         assert!(cache.is_dir());
         fs::write(&pc, b"x").unwrap();
@@ -8747,7 +8834,7 @@ mod tests {
         drop(lease);
         // 구분자 없는 단일 파일명도 현재 폴더 항목으로 잠근다
         let single = "parse_v_single876.pkl";
-        let lease = lock_explicit_parse_caches(Some(single), false);
+        let lease = lock_explicit_parse_caches(Some(single), false, false);
         assert_eq!(lease.files.len(), 1, "단일 파일명 명시 캐시도 잠가야 함");
         drop(lease);
         let _ = fs::remove_file(Path::new(".locks").join(format!("{single}.lock")));
@@ -8760,7 +8847,7 @@ mod tests {
             fs::write(&target, b"x").unwrap();
             let alias = dir.join("alias.pkl");
             std::os::unix::fs::symlink(&target, &alias).unwrap();
-            let lease = lock_explicit_parse_caches(Some(&alias.to_string_lossy()), false);
+            let lease = lock_explicit_parse_caches(Some(&alias.to_string_lossy()), false, false);
             assert_eq!(lease.files.len(), 1);
             fs::write(real.join("parse_v_curp.pkl"), b"cur").unwrap();
             gc_cache_versions(&real, "parse_v_", "parse_v_curp.pkl", 1);
@@ -8770,13 +8857,78 @@ mod tests {
             let broken_target = real.join("parse_v_0000000000000008.pkl");
             let broken = dir.join("broken.pkl");
             std::os::unix::fs::symlink(&broken_target, &broken).unwrap();
-            let lease = lock_explicit_parse_caches(Some(&broken.to_string_lossy()), false);
+            let lease = lock_explicit_parse_caches(Some(&broken.to_string_lossy()), false, false);
             assert_eq!(lease.files.len(), 1, "깨진 링크 별칭도 대상을 잠가야 함");
             fs::write(&broken_target, b"x").unwrap();
             gc_cache_versions(&real, "parse_v_", "parse_v_curp.pkl", 1);
             assert!(broken_target.is_file());
             drop(lease);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn issue_876_resolve_prefix_dotdot_single_and_readonly_no_create() {
+        let dir = mk_temp_dir("876_resolve_prefix");
+        let real = fs::canonicalize(&dir).unwrap();
+        // 미존재 경로 뒤 `..` 와 단일 파일명도 실경로 기준으로 접힌다
+        assert_eq!(
+            resolve_existing_prefix(&dir.join("missing").join("..").join("parse_v_x.pkl")),
+            real.join("parse_v_x.pkl")
+        );
+        assert_eq!(
+            resolve_existing_prefix(Path::new("parse_v_single876.pkl")),
+            fs::canonicalize(".").unwrap().join("parse_v_single876.pkl")
+        );
+        // 읽기 전용 명시 캐시는 부모·`.locks` 를 만들지 않는다
+        let cache = dir.join("ro-cache");
+        let pc = cache.join("parse_v_0000000000000007.pkl");
+        let lease = lock_explicit_parse_caches(Some(&pc.to_string_lossy()), true, true);
+        assert_eq!(lease.files.len(), 0);
+        assert!(!cache.exists(), "읽기 전용 잠금이 폴더를 만들면 안 됨");
+        // `.locks` 만 있고 잠금 파일이 없으면 만들지 않고 건너뛴다
+        fs::create_dir_all(cache.join(".locks")).unwrap();
+        let lease = lock_explicit_parse_caches(Some(&pc.to_string_lossy()), true, true);
+        assert_eq!(lease.files.len(), 0);
+        assert_eq!(fs::read_dir(cache.join(".locks")).unwrap().count(), 0);
+        // 잠금 파일이 이미 있으면 읽기 전용도 잠근다
+        fs::write(cache.join(".locks").join("parse_v_0000000000000007.pkl.lock"), b"").unwrap();
+        let lease = lock_explicit_parse_caches(Some(&pc.to_string_lossy()), true, true);
+        assert_eq!(lease.files.len(), 1);
+        drop(lease);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_876_args_sig_includes_env_cache_dir() {
+        let dir = mk_temp_dir("876_sig_env_cache");
+        let raw = dir.join("raw");
+        fs::create_dir_all(&raw).unwrap();
+        fs::write(raw.join("a.xml"), "<법령/>").unwrap();
+        let probe = json!({
+            "pipeline_ver": "p1", "parse_cache_ver": "pc1", "sem_version": "s1", "rec_ver": "r1",
+            "knp_hash": "k1", "kiwi_args": Value::Null, "orjson": true, "lean_src": "/x",
+            "group_schema": 2, "np_avail": false
+        });
+        let mk = |cache: &Path, out: &Path| {
+            std::env::set_var("KLAW_CACHE_DIR", cache);
+            let args = parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw.to_string_lossy().into(),
+                "--out".into(),
+                out.to_string_lossy().into(),
+                "--parse-cache".into(),
+                dir.join("explicit.pkl").to_string_lossy().into(),
+            ]);
+            let env = Env { rust_root: dir.clone(), bins: HashMap::new(), probe: probe.clone() };
+            Build::new(args, env).unwrap().args_sig
+        };
+        let sig_a = mk(&dir.join("cache_a"), &dir.join("out_a"));
+        let sig_b = mk(&dir.join("cache_b"), &dir.join("out_b"));
+        std::env::remove_var("KLAW_CACHE_DIR");
+        assert_ne!(sig_a, sig_b, "환경변수 캐시 경로만 바뀌어도 서명이 바뀌어야 함");
         let _ = fs::remove_dir_all(&dir);
     }
 

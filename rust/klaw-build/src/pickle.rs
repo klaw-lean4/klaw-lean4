@@ -30,7 +30,6 @@ pub enum PV {
 
 /// 읽는 동안의 값. 리스트·dict 는 피클 메모와 스택이 같은 객체를 가리키도록 공유 참조로 둔다 (#865).
 /// 채움이 끝난 뒤 콜백에 넘길 때만 `snap_obj` 로 PV 나무를 만든다.
-#[derive(Clone)]
 enum Obj {
     None,
     Bool(bool),
@@ -42,6 +41,45 @@ enum Obj {
     List(Rc<RefCell<Vec<Obj>>>),
     Tuple(Vec<Obj>),
     Dict(Rc<RefCell<Vec<(Obj, Obj)>>>),
+}
+
+/// 깊은 튜플 중첩의 파생 Clone 재귀가 스택을 넘기지 않도록 반복으로 복제한다 (#876).
+/// 리스트·dict 는 공유 참조라 얕게 복제하고, 튜플만 자식을 작업 목록으로 풀어 쌓는다.
+impl Clone for Obj {
+    fn clone(&self) -> Self {
+        enum Task<'a> {
+            Visit(&'a Obj),
+            Tuple(usize),
+        }
+        let mut work = vec![Task::Visit(self)];
+        let mut done: Vec<Obj> = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                Task::Visit(o) => match o {
+                    Obj::None => done.push(Obj::None),
+                    Obj::Bool(b) => done.push(Obj::Bool(*b)),
+                    Obj::Int(x) => done.push(Obj::Int(*x)),
+                    Obj::BigInt(b) => done.push(Obj::BigInt(b.clone())),
+                    Obj::Float(f) => done.push(Obj::Float(*f)),
+                    Obj::Str(s) => done.push(Obj::Str(s.clone())),
+                    Obj::Bytes(b) => done.push(Obj::Bytes(b.clone())),
+                    Obj::List(rc) => done.push(Obj::List(rc.clone())),
+                    Obj::Dict(rc) => done.push(Obj::Dict(rc.clone())),
+                    Obj::Tuple(t) => {
+                        work.push(Task::Tuple(t.len()));
+                        for x in t.iter().rev() {
+                            work.push(Task::Visit(x));
+                        }
+                    }
+                },
+                Task::Tuple(n) => {
+                    let items = done.split_off(done.len() - n);
+                    done.push(Obj::Tuple(items));
+                }
+            }
+        }
+        done.pop().expect("clone result")
+    }
 }
 
 enum Slot {
@@ -328,8 +366,10 @@ impl Drop for PV {
 }
 
 /// 값 안에 자기참조 고리가 있는지 본다. 공유 DAG 는 고리가 아니다 (#876).
-fn contains_cycle(o: &Obj, active: &mut Vec<usize>, budget: &mut usize) -> io::Result<bool> {
-    if *budget == 0 {
+/// 스냅샷과 같은 깊이 상한을 넘으면 오류로 끊어, 깊은 튜플 중첩의
+/// 재귀가 스택을 넘기지 않게 한다.
+fn contains_cycle(o: &Obj, active: &mut Vec<usize>, depth: usize, budget: &mut usize) -> io::Result<bool> {
+    if depth > MAX_SNAP_DEPTH || *budget == 0 {
         return bad("snapshot too deep or too large");
     }
     *budget -= 1;
@@ -337,7 +377,7 @@ fn contains_cycle(o: &Obj, active: &mut Vec<usize>, budget: &mut usize) -> io::R
         Obj::Tuple(t) => {
             let mut found = false;
             for x in t {
-                if contains_cycle(x, active, budget)? {
+                if contains_cycle(x, active, depth + 1, budget)? {
                     found = true;
                     break;
                 }
@@ -352,7 +392,7 @@ fn contains_cycle(o: &Obj, active: &mut Vec<usize>, budget: &mut usize) -> io::R
             active.push(id);
             let mut found = false;
             for x in rc.borrow().iter() {
-                if contains_cycle(x, active, budget)? {
+                if contains_cycle(x, active, depth + 1, budget)? {
                     found = true;
                     break;
                 }
@@ -368,7 +408,9 @@ fn contains_cycle(o: &Obj, active: &mut Vec<usize>, budget: &mut usize) -> io::R
             active.push(id);
             let mut found = false;
             for (k, v) in rc.borrow().iter() {
-                if contains_cycle(k, active, budget)? || contains_cycle(v, active, budget)? {
+                if contains_cycle(k, active, depth + 1, budget)?
+                    || contains_cycle(v, active, depth + 1, budget)?
+                {
                     found = true;
                     break;
                 }
@@ -388,6 +430,13 @@ fn same_container(a: &Obj, b: &Obj) -> bool {
     }
 }
 
+fn is_leaf(o: &Obj) -> bool {
+    matches!(
+        o,
+        Obj::None | Obj::Bool(_) | Obj::Int(_) | Obj::BigInt(_) | Obj::Float(_) | Obj::Str(_) | Obj::Bytes(_)
+    )
+}
+
 fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
     Ok(match (a, b) {
         (Obj::Str(x), Obj::Str(y)) => x == y,
@@ -395,7 +444,11 @@ fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
         (Obj::Bool(x), Obj::Bool(y)) => x == y,
         (Obj::BigInt(x), Obj::BigInt(y)) => x == y,
         (Obj::Float(x), Obj::Float(y)) => x == y,
+        (Obj::Bytes(x), Obj::Bytes(y)) => x == y,
         (Obj::None, Obj::None) => true,
+        // 종류가 다른 원시값끼리는 스냅샷 전체를 복제하지 않고 바로 다르다고 본다 (#876).
+        // 원시값 대 컨테이너는 깊은·고리 컨테이너의 기존 오류·판정 경로를 유지한다.
+        _ if is_leaf(a) && is_leaf(b) => false,
         _ => {
             if same_container(a, b) {
                 return Ok(true);
@@ -404,8 +457,8 @@ fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
             // 별개 컨테이너를 동일 키로 오판할 수 있다. 고리가 있으면 같은
             // 객체일 때만 같다 (#876).
             let mut budget = MAX_SNAP_NODES;
-            if contains_cycle(a, &mut Vec::new(), &mut budget)?
-                || contains_cycle(b, &mut Vec::new(), &mut budget)?
+            if contains_cycle(a, &mut Vec::new(), 0, &mut budget)?
+                || contains_cycle(b, &mut Vec::new(), 0, &mut budget)?
             {
                 return Ok(false);
             }
@@ -1101,6 +1154,77 @@ mod tests {
         rc.borrow_mut().push(Obj::List(rc.clone()));
         break_cycles(vec![Obj::List(rc)]);
         assert!(weak.upgrade().is_none(), "고리를 끊으면 Rc 가 해제되어야 함");
+    }
+
+
+    #[test]
+    fn deep_tuple_key_and_memoize_error_instead_of_overflow() {
+        // 내부 dict 키 비교(key_eq -> contains_cycle) 경로의 깊은 튜플
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}'); // Top
+        b.push(b'}'); // inner
+        enc(&mut b, &PV::Int(0));
+        enc(&mut b, &PV::Int(1));
+        b.push(b's'); // inner[0] = 1
+        enc(&mut b, &PV::Int(1));
+        for _ in 0..100_000 {
+            b.push(0x85); // TUPLE1
+        }
+        enc(&mut b, &PV::Int(2));
+        b.push(b's'); // inner[deep] = 2: 기존 키와 비교한다
+        b.push(b'0');
+        enc(&mut b, &PV::Str("k".into()));
+        enc(&mut b, &PV::Int(1));
+        b.push(b's');
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("deepkey", &b);
+        assert!(collect(&p).is_err(), "깊은 튜플 키 비교는 스택 넘침이 아니라 오류여야 함");
+
+        // 메모이즈(Clone) 경로의 깊은 튜플: BINGET 으로 다시 불러 Top 값으로 쓴다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}'); // Top
+        enc(&mut b, &PV::Int(1));
+        for _ in 0..100_000 {
+            b.push(0x85);
+        }
+        b.extend_from_slice(&[b'q', 0, b'0']); // memo 0 = deep, POP
+        enc(&mut b, &PV::Str("k".into()));
+        b.extend_from_slice(&[b'h', 0, b's', 0x86, b'.']);
+        let p = tmp_pickle("deepmemo", &b);
+        assert!(collect(&p).is_err(), "깊은 튜플 메모 복제는 스택 넘침이 아니라 오류여야 함");
+
+        // Bytes 키와 이종 원시 키는 종류를 엄격히 구분한다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        b.push(b'}'); // inner
+        for (k, v) in [
+            (PV::Bytes(b"abc".to_vec()), 1),
+            (PV::Bytes(b"abc".to_vec()), 2),
+            (PV::Str("abc".into()), 3),
+            (PV::Int(1), 4),
+            (PV::Bool(true), 5),
+        ] {
+            enc(&mut b, &k);
+            enc(&mut b, &PV::Int(v));
+            b.push(b's');
+        }
+        b.push(b'q');
+        b.push(0); // memo 0 = inner
+        b.push(b'0');
+        enc(&mut b, &PV::Str("k".into()));
+        b.extend_from_slice(&[b'h', 0, b's', 0x86, b'.']);
+        let p = tmp_pickle("byteskey", &b);
+        let got = collect(&p).unwrap();
+        match &got[0].1 {
+            PV::Dict(items) => {
+                assert_eq!(items.len(), 4, "같은 Bytes 키만 합쳐져야 함: {items:?}");
+                assert!(items.contains(&(PV::Bytes(b"abc".to_vec()), PV::Int(2))));
+            }
+            other => panic!("dict 여야 함: {other:?}"),
+        }
     }
 
     #[test]

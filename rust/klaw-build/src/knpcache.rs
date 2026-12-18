@@ -545,27 +545,37 @@ fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
 
 /// 경로의 존재하는 가장 긴 앞부분을 실경로로 해소하고 나머지를 붙인다 (#876).
 fn resolve_existing_prefix(path: &Path) -> std::path::PathBuf {
-    let mut cur = path.to_path_buf();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(&cur) {
-            let mut out = c;
-            for part in rest.iter().rev() {
-                out.push(part);
+    if path.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    // 구성 요소를 왼쪽부터 처리한다. 존재하는 구성 요소는 그 자리에서
+    // 실경로로 바꾸므로 심볼릭 링크 뒤 `..` 는 링크 대상의 부모를 따르고,
+    // 미존재 구성 요소 뒤 `..` 만 어휘적으로 접힌다. 단일 파일명도
+    // 현재 폴더 실경로 아래로 맞춰 표기만 다른 같은 항목의 잠금이
+    // 갈라지거나 없는 폴더가 만들어지는 일을 막는다 (#876).
+    let mut cur = if path.is_relative() {
+        std::fs::canonicalize(".").unwrap_or_else(|_| std::path::PathBuf::from("."))
+    } else {
+        std::path::PathBuf::new()
+    };
+    for c in path.components() {
+        match c {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(c.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cur.pop();
             }
-            return out;
-        }
-        match (cur.parent().map(Path::to_path_buf), cur.file_name().map(|x| x.to_os_string())) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                rest.push(name);
-                cur = parent;
+            std::path::Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(x) = std::fs::canonicalize(&cur) {
+                    cur = x;
+                }
             }
-            _ => return path.to_path_buf(),
         }
     }
-}
-
-impl AddLock {
+    cur
+}impl AddLock {
     fn acquire(cache: &Path) -> io::Result<Self> {
         let lock_p = append_suffix(cache, ".lock");
         let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_p)?;
