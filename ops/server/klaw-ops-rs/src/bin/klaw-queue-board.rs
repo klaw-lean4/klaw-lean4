@@ -505,10 +505,18 @@ fn est_cpu(v: &JVal) -> Option<f64> {
         .filter(|d| d.is_finite() && *d > 0.0)
 }
 
-/// 도는 중 작업 하나의 예상 진행 비율(0..=0.99), 예상 완료 시각, (한 작업량, 전체 작업량).
+/// 예상 완료 시각의 상태. 미정(속도를 아직 모름)과 초과(예상 시간을 넘김)를 구분한다 (#855 리뷰).
+#[derive(Clone, Copy)]
+enum Finish {
+    At(i64),
+    Unknown,
+    Overdue,
+}
+
+/// 도는 중 작업 하나의 예상 진행 비율(0..=0.99)과 예상 완료 상태.
 /// 벽시계 경과보다 누적 CPU 작업량(`cpu_usec`/`est_cpu`)이 경합에 덜 흔들리므로 먼저 쓴다 (#854).
 /// 완료 시각은 남은 CPU 작업량을 평활한 현재 코어 속도로 나눠 구한다.
-fn job_progress(r: &JVal, now: f64) -> Option<(f64, Option<i64>, f64, f64)> {
+fn job_progress(r: &JVal, now: f64) -> Option<(f64, Finish)> {
     if let (Some(total_cpu), Some(usec)) = (
         est_cpu(r),
         r.get("cpu_usec").and_then(JVal::as_f64).filter(|u| u.is_finite() && *u >= 0.0),
@@ -516,59 +524,71 @@ fn job_progress(r: &JVal, now: f64) -> Option<(f64, Option<i64>, f64, f64)> {
         let done_cpu = usec / 1e6;
         let frac = (done_cpu / total_cpu).clamp(0.0, 0.99);
         let rate = r.get("cpu_used").and_then(JVal::as_f64).filter(|u| u.is_finite());
-        let finish_ts = match rate {
-            Some(rate) if rate > 0.05 && total_cpu > done_cpu => {
-                Some((now + (total_cpu - done_cpu) / rate) as i64).filter(|&t| eta_valid(t))
+        let finish = if done_cpu >= total_cpu {
+            Finish::Overdue
+        } else {
+            match rate {
+                Some(rate) if rate > 0.05 => {
+                    let t = (now + (total_cpu - done_cpu) / rate) as i64;
+                    if eta_valid(t) { Finish::At(t) } else { Finish::Unknown }
+                }
+                _ => Finish::Unknown,
             }
-            _ => None,
         };
-        return Some((frac, finish_ts, done_cpu.min(total_cpu), total_cpu));
+        return Some((frac, finish));
     }
     let est = est_dur(r)?;
     let start = r.get("start").and_then(JVal::as_f64).filter(|t| t.is_finite())?;
     let elapsed = (now - start).max(0.0);
     let frac = (elapsed / est).clamp(0.0, 0.99);
-    let finish = start + est;
-    let finish_ts = if finish > now {
-        Some(finish as i64).filter(|&t| eta_valid(t))
+    let finish_at = start + est;
+    let finish = if finish_at > now {
+        let t = finish_at as i64;
+        if eta_valid(t) { Finish::At(t) } else { Finish::Unknown }
     } else {
-        None
+        Finish::Overdue
     };
-    Some((frac, finish_ts, elapsed.min(est), est))
+    Some((frac, finish))
 }
 
 /// 전체 예상 작업량(도는 중+기다리는 중) 대비 진행 비율과 전체 예상 완료 시각 (#854).
 /// 진행분은 도는 중 작업의 경과(예상 소요로 상한)를 합한 값이다. 새 일이 들어오면 비율은 내려갈 수 있다.
-fn total_progress(snap: &JVal, now: f64) -> Option<(f64, Option<i64>, usize)> {
+fn total_progress(snap: &JVal, now: f64) -> Option<(f64, Finish, usize)> {
     let run = snap.get("running").and_then(JVal::as_arr).unwrap_or(&[]);
     let wait = snap.get("waiting").and_then(JVal::as_arr).unwrap_or(&[]);
-    // CPU 작업량으로 잴 수 있는 작업이 하나라도 있으면 전체를 CPU 작업량으로 통일한다.
-    let cpu_mode = run.iter().chain(wait.iter()).any(|v| est_cpu(v).is_some());
-    let work_of = |v: &JVal| if cpu_mode { est_cpu(v) } else { est_dur(v) };
+    // 작업량 단위는 예상 소요 초로 통일한다. 진행 비율은 CPU 작업량으로 재되,
+    // 전체 합산에서는 비율 x 예상 소요로 환산해 단위 혼합과 제외를 막는다 (#855 리뷰).
+    let work_of = |v: &JVal| est_dur(v).or_else(|| est_cpu(v));
     let mut total = 0.0;
     let mut done_work = 0.0;
     let mut finish = 0.0f64;
+    let mut finish_state = Finish::At(0);
     let mut counted = 0usize;
     for r in run {
         let Some(work) = work_of(r) else { continue };
-        let Some((_, finish_ts, done, _)) = job_progress(r, now) else {
+        let Some((frac, job_finish)) = job_progress(r, now) else {
             continue;
         };
         total += work;
-        done_work += done.min(work);
-        if let Some(t) = finish_ts {
-            finish = finish.max(t as f64);
+        done_work += frac * work;
+        match job_finish {
+            Finish::At(t) => finish = finish.max(t as f64),
+            // 도는 중 작업 하나의 완료가 미정·초과면 전체 완료 시각도 만들지 않는다.
+            other => finish_state = other,
         }
         counted += 1;
     }
-    let mut finish_unknown = false;
     for t in wait {
         let Some(work) = work_of(t) else { continue };
         let Some(est) = est_dur(t) else { continue };
         // eta가 없으면(큐가 일정 계산을 건너뛴 상태) 시작 시각을 지어내지 않는다 (#855 리뷰).
         match t.get("eta").and_then(JVal::as_f64).filter(|e| e.is_finite()) {
             Some(eta) => finish = finish.max(eta.max(now) + est),
-            None => finish_unknown = true,
+            None => {
+                if matches!(finish_state, Finish::At(_)) {
+                    finish_state = Finish::Unknown;
+                }
+            }
         }
         total += work;
         counted += 1;
@@ -577,14 +597,15 @@ fn total_progress(snap: &JVal, now: f64) -> Option<(f64, Option<i64>, usize)> {
         return None;
     }
     let frac = (done_work / total).clamp(0.0, 0.99);
-    let finish_ts = if finish_unknown {
-        None
-    } else if finish > now {
-        Some(finish as i64).filter(|&t| eta_valid(t))
-    } else {
-        None
+    let finish = match finish_state {
+        Finish::At(_) if finish > now => {
+            let t = finish as i64;
+            if eta_valid(t) { Finish::At(t) } else { Finish::Unknown }
+        }
+        Finish::At(_) => Finish::Unknown,
+        other => other,
     };
-    Some((frac, finish_ts, counted))
+    Some((frac, finish, counted))
 }
 
 /// 큐가 내보낸 누적 `cpu_usec` 두 스냅샷 차이로 작업별 사용 코어(`cpu_used`)를 채운다 (#854).
@@ -677,10 +698,11 @@ fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit
     if let Some(psi) = snap.get("psi").filter(|v| v.as_obj().map(|o| !o.is_empty()).unwrap_or(false)) {
         lines.push(format!("-# {}", psi_badge(psi, m)));
     }
-    if let Some((frac, finish_ts, counted)) = total_progress(snap, now) {
-        let eta_desc = match finish_ts {
-            Some(t) => format!("예상 완료 <t:{t}:T> (<t:{t}:R>)"),
-            None => "예상 시간 초과".to_string(),
+    if let Some((frac, finish, counted)) = total_progress(snap, now) {
+        let eta_desc = match finish {
+            Finish::At(t) => format!("예상 완료 <t:{t}:T> (<t:{t}:R>)"),
+            Finish::Unknown => "예상 완료 미정".to_string(),
+            Finish::Overdue => "예상 시간 초과".to_string(),
         };
         lines.push(String::new());
         lines.push(format!(
@@ -721,10 +743,11 @@ fn head_part(snap: &JVal, repo: &str, trend: &[f64], max_chars: usize, run_limit
             bar(cused.unwrap_or(0.0), rcpu, 12),
             fixed(rcpu, 1)
         );
-        if let Some((frac, finish_ts, _, _)) = job_progress(r, now) {
-            let eta_desc = match finish_ts {
-                Some(t) => format!("예상 완료 <t:{t}:R>"),
-                None => "예상 시간 초과".to_string(),
+        if let Some((frac, finish)) = job_progress(r, now) {
+            let eta_desc = match finish {
+                Finish::At(t) => format!("예상 완료 <t:{t}:R>"),
+                Finish::Unknown => "예상 완료 미정".to_string(),
+                Finish::Overdue => "예상 시간 초과".to_string(),
             };
             entry.push_str(&format!(
                 "\n{} 진행 {:.0}% · {eta_desc}",
@@ -2233,9 +2256,9 @@ mod tests {
 
         let v = render_view(&snap, "", now, &[]);
         let body: String = v.iter().map(|(_, _, d)| d.as_str()).collect::<Vec<_>>().join("\n");
-        // 전체: CPU 작업량 20 / (40+60) = 20%, 완료는 대기 작업 끝(1700002000)
+        // 전체: 진행 비율 50%를 예상 소요로 환산해 500 / 2000 = 25%, 완료는 대기 작업 끝(1700002000)
         assert!(body.contains("**전체 진행**"), "{body}");
-        assert!(body.contains("**20%**"), "{body}");
+        assert!(body.contains("**25%**"), "{body}");
         assert!(body.contains("예상 완료 <t:1700002000:T>"), "{body}");
         // 작업별: 누적 CPU 20/40 = 50%, 남은 20 CPU초를 2코어로 나눠 10초 뒤 완료
         assert!(body.contains("진행 50% · 예상 완료 <t:1700000510:R>"), "{body}");
