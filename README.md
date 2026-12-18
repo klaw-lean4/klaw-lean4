@@ -14,7 +14,7 @@
 [![CI](https://github.com/klaw-lean4/klaw-lean4/actions/workflows/ci.yml/badge.svg)](https://github.com/klaw-lean4/klaw-lean4/actions/workflows/ci.yml)
 [![Lean 4](https://img.shields.io/badge/Lean_4-v4.35.0-blue.svg)](lean/lean-toolchain)
 [![Rust](https://img.shields.io/badge/Engine-Rust-CE422B.svg)](rust/Cargo.toml)
-[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
+[![Axioms Audited (law+admrul)](https://img.shields.io/badge/Axioms_Audited_law%2Badmrul-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
 [![License](https://img.shields.io/badge/License-Apache_2.0-orange.svg)](LICENSE)
 
 **한국어** · [English](README.en.md) · [프로젝트 웹사이트](https://klaw-lean4.github.io/klaw-lean4/) · [비전공자 해설서](docs/guide/README.md)
@@ -188,7 +188,7 @@ theorem no_conflict_all_readings :
 
 ## 전체 코퍼스 상세 통계
 
-아래 표는 자동 빌드 보고(`scripts/auto_build.py`)가 갱신하며 [웹사이트 결과 페이지](https://klaw-lean4.github.io/klaw-lean4/results/)에도 그대로 반영됩니다.
+아래 표는 Rust `klaw-tools readme-sync corpus`가 갱신하며 [웹사이트 결과 페이지](https://klaw-lean4.github.io/klaw-lean4/results/)에도 그대로 반영됩니다.
 
 <!-- AUTO_CORPUS_REPORT_START -->
 ### 최신 전체 코퍼스 빌드
@@ -248,7 +248,7 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 
 ## 작동 구조
 
-현재 기본 실행·개발 파이프라인은 [`rust/`](rust/README.md) 워크스페이스(17개 크레이트)이며, `lean/`(Lean 4 `v4.35.0`) 커널이 모든 증명을 독립적으로 감사합니다.
+현재 기본 실행·개발 파이프라인은 [`rust/`](rust/README.md) 워크스페이스(18개 크레이트)이며, `lean/`(Lean 4 `v4.35.0`) 커널이 모든 증명을 독립적으로 감사합니다.
 
 ```mermaid
 flowchart LR
@@ -267,7 +267,7 @@ flowchart LR
 
 | 디렉터리 | 역할 |
 |---|---|
-| [`rust/`](rust/README.md) | 기본 실행 파이프라인·구동기·도구(`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`) |
+| [`rust/`](rust/README.md) | 기본 실행 파이프라인·구동기·도구(`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`, `klaw-db`) |
 | `lean/` | 손으로 작성한 Lean 4 커널(`KLawC/Core/`, `KLawC/Theories/`, `Audit.lean`)과 증명 예시(`Examples/Yaksa.lean`) |
 | [`pilot/`](pilot/README.md) | v0.1 시범판. 헌법·국회법 의결 정족수를 형식화하고 실제 탄핵 표결 5건으로 검증 |
 | [`db/`](db/README.md) | 조회·검색·개정 이력 보관용 PostgreSQL 17+ 원본 스키마 및 Elasticsearch(`nori`) 동기화 |
@@ -275,18 +275,19 @@ flowchart LR
 | `docs/` | [해설서](docs/guide/README.md), [RIGOR.md](docs/RIGOR.md), [ROADMAP.md](docs/ROADMAP.md), [REVIEW.md](docs/REVIEW.md), [RELEASING.md](docs/RELEASING.md) |
 | `site/` | GitHub Pages Jekyll 정적 사이트 소스([klaw-lean4.github.io/klaw-lean4](https://klaw-lean4.github.io/klaw-lean4/)) |
 | `scripts/` | 전체 검사(`check.sh`), 설치(`install.sh`), 보고서·수집 보조 스크립트 |
+| `ops/` | 작업 큐·현황판·원격 워커(`check.sh` 4단계 시험 대상) |
 
 <details>
-<summary><b>파이프라인 단계별 상세 (<code>rust/</code> · <code>ksem/</code>)</b></summary>
+<summary><b>파이프라인 단계별 상세 (<code>rust/</code>)</b></summary>
 
-| 단계 | 하는 일 | Rust / Python 구현 |
+| 단계 | 하는 일 | Rust 구현 |
 |---|---|---|
-| 1 parse | 법령·자치법규·행정규칙 XML과 별표를 조/항/호/목 트리로 읽고 Text 층 원문 왕복(`roundtrip`)을 검증합니다 | `klaw-xml` · `klawc.py: parse_law_xml` |
-| 2 resolve | `"「민법」 제3조"`, `"같은 법"`, `"이 영"`, `"제1조부터 제3조까지"` 범위(`art_range`)·별표 인용을 잇고 모호하면 후보를 남깁니다 | `klaw-resolve` · `klawc.py: resolve` |
-| 3 check | 없는 조·항·호·목·별표(A), 삭제 조문, 지배자 트리 위임 사슬, 항 단위 준용 순환, 부칙 시행일·효력 기한, 결정 주문에서 위헌·헌법불합치 대상 조를 뽑아 대조 | `klaw-check` · `klawc.py: check`, `detc_check` |
-| 4 sentence | 인용·괄호·술어 표(`PRED_RULES`) 렉싱 후 격자 단어 태깅 → CFG + Earley + SPPF로 모든 읽기 보존(C/Rust 가속) | `ksem-front`, `klaw-sem` · `ksem.py`, `_ksem_fast.c` |
-| 5 IR 검사 | 명사구 층(`klaw-knp` / `knp.py`), 양상 충돌, 스코프 도달 정의, 수치 구간, 과태료 상한(`klaw-num` / `kfine.py`), Farkas 기한 인증서, 법률유보 | `klaw-norm`, `klaw-num` · `ksemcheck.py` |
-| 6 emit | 법령·인용을 버킷(`Laws/B*`, `Refs/R*`)과 400모듈 샤드(`Shards/S*`)로 묶어 공리 감사를 둡니다 | `klaw-emit` · `klawc.py: emit` |
+| 1 parse | 법령·자치법규·행정규칙 XML과 별표를 조/항/호/목 트리로 읽고 Text 층 원문 왕복(`roundtrip`)을 검증합니다 | `klaw-xml` |
+| 2 resolve | `"「민법」 제3조"`, `"같은 법"`, `"이 영"`, `"제1조부터 제3조까지"` 범위(`art_range`)·별표 인용을 잇고 모호하면 후보를 남깁니다 | `klaw-resolve` |
+| 3 check | 없는 조·항·호·목·별표(A), 삭제 조문, 지배자 트리 위임 사슬, 항 단위 준용 순환, 부칙 시행일·효력 기한, 결정 주문에서 위헌·헌법불합치 대상 조를 뽑아 대조 | `klaw-check` |
+| 4 sentence | 인용·괄호·술어 표(`PRED_RULES`) 렉싱 후 격자 단어 태깅 → CFG + Earley + SPPF로 모든 읽기 보존 | `ksem-front`, `ksem-earley`, `klaw-sem` |
+| 5 IR 검사 | 명사구 층(`klaw-knp`), 양상 충돌, 스코프 도달 정의, 수치 구간, 과태료 상한(`klaw-num`), Farkas 기한 인증서, 법률유보 | `klaw-norm`, `klaw-num`, `klaw-knp` |
+| 6 emit | 법령·인용을 버킷(`Laws/B*`, `Refs/R*`)과 400모듈 샤드(`Shards/S*`)로 묶어 공리 감사를 둡니다 | `klaw-emit` |
 
 </details>
 
@@ -306,7 +307,7 @@ flowchart LR
 | `Theories/Fit.lean` | 일반 정리 `fit_resolves`: `'이 법에 적합'` 제약 아래 같은 법 금지 규범과 모든 상황에서 충돌 없음을 증명 |
 | `Theories/Restrict.lean` | 행위 한정어 정리(`coexist` · `unavoidable`) |
 | `Theories/DutyClash.lean` | 두 의무의 동시 이행 불가 정리 |
-| `Theories/GraphCheck.lean` | 도달·고립 결정 함수(`check.sh` 7c에서 파이썬 Datalog 결과와 대조) |
+| `Theories/GraphCheck.lean` | 도달·고립 결정 함수 |
 | `Theories/Consistency.lean` | 충돌은 `Bool` 계산 결과이므로 언제나 충돌하는 쌍이 있어도 Lean 논리에 모순이 들어오지 않음을 증명 |
 | `Examples/Yaksa.lean` | 약사법 제21조의2제2항 실제 예시 |
 | `AuditCmd.lean`, `Audit.lean` | `KLawC` 전체 선언이 표준 공리(`propext`, `Classical.choice`, `Quot.sound`)만 쓰는지 빌드 중 감사 |
@@ -324,11 +325,13 @@ flowchart LR
 - **인증키 불필요 범위**: [`tests/samples/sample`](tests/samples/sample) 가상 견본 실행, Rust 워크스페이스 시험(`cargo test`), 전체 검증(`scripts/check.sh`)은 외부 API 키나 DB 없이 오프라인으로 바로 실행됩니다.
 - **실제 법령 스냅샷 실행**: `law.go.kr` Open API 인증키(`OC`)를 받아 [`rust/klaw-fetch/`](rust/klaw-fetch/README.md)로 내려받은 뒤 실행합니다. 자치법규 의미 단계 포함 전체 빌드는 작업 하나당 약 6GB 메모리를 사용하므로 `--jobs`를 가용 메모리에 맞춰 설정합니다.
 
-### 1. 컨테이너로 바로 실행
+### 1. 컨테이너로 실행
+
+첫 릴리스(`0.1.0`) 전이라 공개 컨테이너 이미지는 아직 없습니다(`VERSION`은 `0.0.0`). 저장소의 `Dockerfile`로 직접 빌드해 실행합니다.
 
 ```bash
-docker pull ghcr.io/klaw-lean4/klaw-lean4:<버전>
-docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<버전>
+docker build -t klaw-lean4 .
+docker run --rm klaw-lean4 bash scripts/check.sh
 ```
 
 ### 2. Rust 빌드 및 검증 실행
@@ -371,9 +374,9 @@ bash scripts/install.sh --check
 
 </details>
 
-### 최근 전체 빌드 결과
+### 전체 빌드 결과 기록 (2026-12-11)
 
-전체 코드 검증 실행일: **2026-12-11**. 코퍼스 통계 기준일은 상단 스냅샷 날짜를 따르며 전체 빌드에서 재산출되지 않습니다.
+아래는 2026-12-11 실행 기록입니다. 단계 구성은 이후 바뀌었으므로 현행 단계 목록은 `scripts/check.sh`를 기준으로 보세요. 전체 코드 검증 실행일: **2026-12-11**. 코퍼스 통계 기준일은 상단 스냅샷 날짜를 따르며 전체 빌드에서 재산출되지 않습니다.
 
 전체 검증은 `bash scripts/check.sh`로 실행해 `CHECK OK`를 확인했습니다.
 
@@ -381,7 +384,6 @@ bash scripts/install.sh --check
 |---|---|
 | 결과 | 전체 검증 성공 |
 | 실행 시간 | 전체 140초 |
-| 독립 Python/분석 시험 | 성공한 `PASS:` 항목 15개 |
 | Lean 공리 감사 | 837개 선언 통과 |
 | Lean 경고 | 3개 |
 | 인용 구조 | 없는 조·항·호·목·별표, 삭제 항목, 항 없는 조의 호, 준용 순환과 지배자 위임 사슬 검사 |
@@ -395,7 +397,7 @@ bash scripts/install.sh --check
 - `1. Lean 소스의 금지 토큰`: 0초
 - `2. opaque 는 Core/OpenTexture.lean 에서만`: 0초
 - `3. 모든 모듈이 루트에서 import 됨`: 0초
-- `4. Python 회귀·분석·동치 시험 (CHECK_JOBS=4)`: 6초
+- `4. Rust 워크스페이스·큐·도구 빌드 및 시험`: 6초 (기록 당시 단계명과 다를 수 있음)
 - `5. Lean 커널 빌드 + 공리 감사`: 0초
 - `6. 견본으로 끝에서 끝까지 (생성 코드도 공리 감사)`: 117초
 - `6b. 세법 견본: 누진 구간표, 위임 한도, 국세↔지방 위치 대응`: 4초
@@ -403,7 +405,6 @@ bash scripts/install.sh --check
 - `6d. Lean 게이트 변이 시험`: 8초
 - `7. 시범판 빌드`: 1초
 - `7b. Farkas 인증서 Lean 재검사`: 0초
-- `7c. Datalog와 Lean 결과 대조`: 0초
 - `8. REVIEW 태그 이슈 번호 검사`: 0초
 - `9. Lean 경고 기록 (실패로 치지 않음, #26)`: 0초
 
@@ -418,7 +419,7 @@ bash scripts/install.sh --check
 아닙니다. **M**은 같은 용어가 두 곳에 다르게 정의된 경우처럼 기계가 포착한 신호이고, **C**는 문법상 특정 해석이나 증인 상황에서 두 규범이 겹친다는 형식적 후보입니다. 실제 법 적용에서 어느 규정이 우선하는지 또는 위법인지에 관한 판단은 하지 않습니다.
 
 **Q. 법학이나 Lean 4를 몰라도 프로젝트에 기여할 수 있나요?**  
-네. [기여 안내](CONTRIBUTING.md)와 [검토 절차](docs/REVIEW.md)에 따라, 도구가 찾은 후보를 법령 원문과 대조해 "예/아니오"로 확인하거나 오탐을 제보하는 것만으로도 큰 도움이 됩니다. 확인된 오탐은 `tests/test_regressions.py` 회귀 테스트로 고정합니다.
+네. [기여 안내](CONTRIBUTING.md)와 [검토 절차](docs/REVIEW.md)에 따라, 도구가 찾은 후보를 법령 원문과 대조해 "예/아니오"로 확인하거나 오탐을 제보하는 것만으로도 큰 도움이 됩니다. 확인된 오탐은 해당 크레이트의 회귀 시험(`rust/<크레이트>/tests/`)으로 고정합니다.
 
 **Q. 왜 Rust와 Lean 4를 함께 쓰나요?**  
 `rust/`는 대규모 대한민국 법령·자치법규 코퍼스(197,500건 이상)를 빠르고 일관된 메모리 사용량으로 컴파일·파싱·집계하는 단일 실행 엔진(`#366`)이며, `lean/`(Lean 4)은 생성된 정리와 일반 법 해석 원칙에 `sorry` 없이 수학적 공리 감사를 수행합니다.
@@ -453,6 +454,6 @@ bash scripts/install.sh --check
 
 ### 라이선스
 
-[Apache License 2.0](LICENSE)을 따릅니다. Copyright 2026 klaw-lean4 contributors. 기여한 코드와 문서도 같은 라이선스로 들어옵니다(라이선스 제5조).
+[Apache License 2.0](LICENSE)을 따릅니다. Copyright 2026 klaw-lean4 contributors. 기여한 코드와 문서도 같은 라이선스로 들어옵니다(라이선스 제5조). 제3자 저작물의 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다.
 
 `tests/samples/`의 XML은 시험용으로 손으로 쓴 가짜 법령입니다. 실제 법령 원문은 저장소에 넣지 않습니다. 법령 원문 자체는 저작권법 제7조에 따라 보호받지 않는 저작물이지만, 수집한 데이터는 각자 `law.go.kr` Open API로 받아 씁니다.

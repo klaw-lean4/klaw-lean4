@@ -14,7 +14,7 @@
 [![CI](https://github.com/klaw-lean4/klaw-lean4/actions/workflows/ci.yml/badge.svg)](https://github.com/klaw-lean4/klaw-lean4/actions/workflows/ci.yml)
 [![Lean 4](https://img.shields.io/badge/Lean_4-v4.35.0-blue.svg)](lean/lean-toolchain)
 [![Rust](https://img.shields.io/badge/Engine-Rust-CE422B.svg)](rust/Cargo.toml)
-[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
+[![Axioms Audited (law+admrul)](https://img.shields.io/badge/Axioms_Audited_law%2Badmrul-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
 [![License](https://img.shields.io/badge/License-Apache_2.0-orange.svg)](LICENSE)
 
 [한국어](README.md) · **English** · [Project Website](https://klaw-lean4.github.io/klaw-lean4/en/) · [Reader Guide](docs/guide/README.md)
@@ -246,7 +246,7 @@ Unfulfilled delegation and statutory-reservation counts are mechanical candidate
 
 ## Architecture
 
-The default execution and development pipeline is the [`rust/`](rust/README.md) workspace (17 crates), paired with the `lean/` (Lean 4 `v4.35.0`) kernel for independent axiom-audited verification.
+The default execution and development pipeline is the [`rust/`](rust/README.md) workspace (18 crates), paired with the `lean/` (Lean 4 `v4.35.0`) kernel for independent axiom-audited verification.
 
 ```mermaid
 flowchart LR
@@ -265,7 +265,7 @@ flowchart LR
 
 | Directory | Role |
 |---|---|
-| [`rust/`](rust/README.md) | Default pipeline, driver, and tooling (`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`) |
+| [`rust/`](rust/README.md) | Default pipeline, driver, and tooling (`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`, `klaw-db`) |
 | `lean/` | Hand-written Lean 4 kernel (`KLawC/Core/`, `KLawC/Theories/`, `Audit.lean`) and proof examples (`Examples/Yaksa.lean`) |
 | [`pilot/`](pilot/README.md) | v0.1 pilot formalizing Constitution &amp; National Assembly Act quorums against 5 real impeachment votes |
 | [`db/`](db/README.md) | PostgreSQL 17+ schema and Elasticsearch (`nori`) sync for lookup, search, and amendment history |
@@ -273,18 +273,19 @@ flowchart LR
 | `docs/` | [Reader Guide](docs/guide/README.md), [RIGOR.md](docs/RIGOR.md), [ROADMAP.md](docs/ROADMAP.md), [REVIEW.md](docs/REVIEW.md), [RELEASING.md](docs/RELEASING.md) |
 | `site/` | GitHub Pages Jekyll site source ([klaw-lean4.github.io/klaw-lean4](https://klaw-lean4.github.io/klaw-lean4/)) |
 | `scripts/` | Full check runner (`check.sh`), installer (`install.sh`), and auxiliary reporting/fetch scripts |
+| `ops/` | Job queue, status board, and remote workers (tested in `check.sh` stage 4) |
 
 <details>
-<summary><b>Pipeline Stage Details (<code>rust/</code> · <code>ksem/</code>)</b></summary>
+<summary><b>Pipeline Stage Details (<code>rust/</code>)</b></summary>
 
-| Stage | Purpose | Rust / Python Implementation |
+| Stage | Purpose | Rust Implementation |
 |---|---|---|
-| 1 parse | Reads statute, ordinance, and administrative rule XML and schedules into article/paragraph/item/sub-item trees with round-trip verification | `klaw-xml` · `klawc.py: parse_law_xml` |
-| 2 resolve | Links cross-references (`"「민법」 제3조"`, `"같은 법"`, `"이 영"`, `"제1조부터 제3조까지"` ranges, schedules), keeping candidates on ambiguity | `klaw-resolve` · `klawc.py: resolve` |
-| 3 check | Detects missing/deleted citations (grade A), dominator-tree delegation chains, paragraph-level *mutatis mutandis* cycles, effective-date conflicts, and Constitutional Court ruling operative-part matching | `klaw-check` · `klawc.py: check`, `detc_check` |
-| 4 sentence | Tokenizes citations, parentheticals, and predicates (`PRED_RULES`), then runs lattice tagging, CFG, Earley, and SPPF to preserve all readings | `ksem-front`, `klaw-sem` · `ksem.py`, `_ksem_fast.c` |
-| 5 IR checks | Runs noun-phrase analysis (`klaw-knp` / `knp.py`), modality conflicts, reaching definitions, numeric intervals, fine ceilings (`klaw-num` / `kfine.py`), Farkas deadline certificates, and statutory reservation | `klaw-norm`, `klaw-num` · `ksemcheck.py` |
-| 6 emit | Groups outputs into buckets (`Laws/B*`, `Refs/R*`) and 400-module shards (`Shards/S*`) audited by `#audit_axioms` | `klaw-emit` · `klawc.py: emit` |
+| 1 parse | Reads statute, ordinance, and administrative rule XML and schedules into article/paragraph/item/sub-item trees with round-trip verification | `klaw-xml` |
+| 2 resolve | Links cross-references (`"「민법」 제3조"`, `"같은 법"`, `"이 영"`, `"제1조부터 제3조까지"` ranges, schedules), keeping candidates on ambiguity | `klaw-resolve` |
+| 3 check | Detects missing/deleted citations (grade A), dominator-tree delegation chains, paragraph-level *mutatis mutandis* cycles, effective-date conflicts, and Constitutional Court ruling operative-part matching | `klaw-check` |
+| 4 sentence | Tokenizes citations, parentheticals, and predicates (`PRED_RULES`), then runs lattice tagging, CFG, Earley, and SPPF to preserve all readings | `ksem-front`, `ksem-earley`, `klaw-sem` |
+| 5 IR checks | Runs noun-phrase analysis (`klaw-knp`), modality conflicts, reaching definitions, numeric intervals, fine ceilings (`klaw-num`), Farkas deadline certificates, and statutory reservation | `klaw-norm`, `klaw-num`, `klaw-knp` |
+| 6 emit | Groups outputs into buckets (`Laws/B*`, `Refs/R*`) and 400-module shards (`Shards/S*`) audited by `#audit_axioms` | `klaw-emit` |
 
 </details>
 
@@ -304,7 +305,7 @@ flowchart LR
 | `Theories/Fit.lean` | General theorem `fit_resolves` eliminating conflicts under `"fit for this Act"` constraints |
 | `Theories/Restrict.lean` | Act-restrictor theorems (`coexist` and `unavoidable`) |
 | `Theories/DutyClash.lean` | Simultaneous-performance impossibility theorem for two obligations |
-| `Theories/GraphCheck.lean` | Decidable reachability/isolation checks cross-validated against Python Datalog |
+| `Theories/GraphCheck.lean` | Decidable reachability/isolation checks |
 | `Theories/Consistency.lean` | `conflicting_pair_exists`: proves conflicts are `Bool` values and never introduce `False` into Lean logic |
 | `Examples/Yaksa.lean` | Real-world Pharmaceutical Affairs Act Art. 21-2(2) proof example |
 | `AuditCmd.lean`, `Audit.lean` | Build-time axiom audit ensuring every declaration uses only `propext`, `Classical.choice`, and `Quot.sound` |
@@ -324,9 +325,11 @@ flowchart LR
 
 ### 1. Run with Docker
 
+No public container image is published yet (pre-`0.1.0`; `VERSION` is `0.0.0`). Build the repository `Dockerfile` locally:
+
 ```bash
-docker pull ghcr.io/klaw-lean4/klaw-lean4:<version>
-docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<version>
+docker build -t klaw-lean4 .
+docker run --rm klaw-lean4 bash scripts/check.sh
 ```
 
 ### 2. Rust Build &amp; Verification
@@ -388,7 +391,7 @@ Legal verification must be reproducible: the same statutory input must always pr
 No. **M** is a mechanical signal (such as a term defined differently in two articles), and **C** indicates a formal conflict candidate in a witness situation or under a specific grammatical reading. `klaw-lean4` does not make legal judgments about priority or validity in practice.
 
 **Q. Can I contribute without knowing law or Lean 4?**  
-Yes. Following [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/REVIEW.md](docs/REVIEW.md), anyone can compare flagged candidates against the official statutory text with a simple "Yes / No" verdict or report false positives, which are then locked into `tests/test_regressions.py`.
+Yes. Following [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/REVIEW.md](docs/REVIEW.md), anyone can compare flagged candidates against the official statutory text with a simple "Yes / No" verdict or report false positives, which are then locked into the relevant crate's regression tests (`rust/<crate>/tests/`).
 
 **Q. Why combine Rust and Lean 4?**  
 `rust/` provides fast, memory-predictable single-stack execution (`#366`) across 197,500+ statutes and ordinances, while `lean/` provides independent mathematical kernel checking and axiom auditing with zero `sorry`.
@@ -423,6 +426,6 @@ Banned-token checks, restricting `opaque` to a single module, axiom auditing, an
 
 ### License
 
-Licensed under the [Apache License 2.0](LICENSE). Copyright 2026 klaw-lean4 contributors. Contributions are accepted under the same license (Section 5).
+Licensed under the [Apache License 2.0](LICENSE). Copyright 2026 klaw-lean4 contributors. Contributions are accepted under the same license (Section 5). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 XML files in `tests/samples/` are hand-written fictitious statutes for testing. Real statute XML is not stored in this repository; while Korean statutory text itself is not subject to copyright under Article 7 of the Copyright Act, users fetch their own snapshots via the `law.go.kr` Open API.
