@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -200,7 +199,7 @@ pub fn pack_result_dir_with_limits_and_compression(
         if total > max_total_bytes {
             return Err(format!("result directory exceeds size limit: > {max_total_bytes}"));
         }
-        sizes.push((size, md.permissions().mode() & 0o777));
+        sizes.push((size, crate::sys::file_mode(&md)));
     }
 
     let mut raw = Vec::new();
@@ -223,10 +222,7 @@ pub fn pack_result_dir_with_limits_and_compression(
                         .map_err(|e| e.to_string())?;
                 }
                 CollectedKind::File => {
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(p)
+                    let file = crate::sys::open_no_follow(p, OpenOptions::new().read(true))
                         .map_err(|e| format!("open {}: {e}", p.display()))?;
                     let actual = file
                         .metadata()
@@ -474,7 +470,7 @@ pub fn unpack_result_bytes(data: &[u8], dst_dir: &Path) -> Result<(), String> {
 ///
 /// - 항목 경로는 매니페스트와 같은 POSIX 키로 정규화해 중복·파일/디렉터리 충돌을 거부한다 (#711).
 /// - 대상에 이미 있는 심볼릭 링크를 따라 쓰지 않는다. 성분마다 링크가 아닌 디렉터리인지 확인하고,
-///   파일은 `O_NOFOLLOW`로 연다 (#711).
+///   파일은 링크를 따라가지 않고 연다(`sys::open_no_follow`, #711·#890).
 /// - 실행 비트를 포함한 권한 비트를 적용한다 (#711).
 /// - 도중에 실패하면 이번 호출이 쓴 파일과 만든 디렉터리를 되돌린다 (#711).
 pub fn unpack_result_bytes_with_limits(
@@ -571,19 +567,17 @@ fn extract_into(
                 let dir = prepare_target(dst_dir, &key, true, false, created)?;
                 let mode = entry.header().mode().unwrap_or(0) & 0o777;
                 if mode != 0 {
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(mode))
+                    crate::sys::set_file_mode(&dir, mode)
                         .map_err(|e| format!("set mode on {}: {e}", dir.display()))?;
                 }
                 continue;
             }
             files.insert(key.clone());
             let target = prepare_target(dst_dir, &key, false, false, created)?;
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&target)
+            let mut out = crate::sys::open_no_follow(
+                &target,
+                OpenOptions::new().write(true).create(true).truncate(true),
+            )
                 .map_err(|e| format!("create {}: {e}", target.display()))?;
             written.push(target.clone());
             let mut entry_read = 0u64;
@@ -606,7 +600,7 @@ fn extract_into(
             drop(out);
             let mode = entry.header().mode().unwrap_or(0) & 0o777;
             let mode = if mode == 0 { 0o644 } else { mode };
-            fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+            crate::sys::set_file_mode(&target, mode)
                 .map_err(|e| format!("set mode on {}: {e}", target.display()))?;
         }
     }

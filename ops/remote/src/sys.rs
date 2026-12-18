@@ -3,6 +3,83 @@
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
+/// 심볼릭 링크(Windows 재분석 지점)를 따라가지 않고 파일을 연다 (#890).
+///
+/// - Unix: `O_NOFOLLOW`를 붙인다. 자리에 링크가 있으면 `ELOOP`로 실패한다.
+/// - Windows: 열기 전에 링크인지 확인해 거부하고, `FILE_FLAG_OPEN_REPARSE_POINT`로
+///   연 뒤에도 핸들이 가리키는 대상이 링크인지 다시 확인한다. 검사와 열기 사이에
+///   링크로 바뀌어도 링크 대상을 읽거나 쓰지 않는다.
+///
+/// 링크 자리에 파일을 새로 만들고 싶은 호출자는 오류를 받은 뒤 링크 자체만 지우고
+/// 다시 호출한다(링크 대상은 건드리지 않는다).
+pub fn open_no_follow(path: &Path, opts: &mut OpenOptions) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        if let Ok(md) = fs::symlink_metadata(path) {
+            if md.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("symbolic link not allowed: {}", path.display()),
+                ));
+            }
+        }
+        let file = opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("symbolic link not allowed: {}", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// 파일 권한 비트(`& 0o777`)를 읽는다 (#890).
+///
+/// Windows에는 Unix 권한 비트가 없어 읽기 전용 여부로만 근사한다(읽기 전용 `0o444`,
+/// 그 외 `0o644`). 실행 비트는 Windows에서 표현할 수 없으므로, 실행 파일이 든 트리의
+/// 매니페스트 해시는 Unix에서 만든 것과 달라진다. 그 차이를 숨기지 않고 여기서 드러낸다.
+pub fn file_mode(md: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o777
+    }
+    #[cfg(windows)]
+    {
+        if md.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+/// 파일 권한 비트(`& 0o777`)를 적용한다 (#890).
+///
+/// Windows에서는 쓰기 비트가 하나도 없을 때만 읽기 전용으로 만들고, 그 외에는 읽기
+/// 전용을 푼다. 실행 비트는 표현할 수 없어 버린다([`file_mode`]의 한계와 같다).
+pub fn set_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
+    }
+    #[cfg(windows)]
+    {
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_readonly(mode & 0o222 == 0);
+        fs::set_permissions(path, perms)
+    }
+}
+
 /// OS 암호학적 난수 생성기로 버퍼를 채운다.
 pub fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     if buf.is_empty() {
@@ -92,12 +169,12 @@ extern "system" {
 
 impl ExclusiveFileLock {
     pub fn acquire(path: &Path) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+        // 잠금 파일 자리에 링크가 있으면 링크 대상을 잠그지 않고 실패한다 (#890).
+        let file = open_no_follow(
+            path,
+            OpenOptions::new().create(true).read(true).write(true),
+        )
+        .map_err(|e| e.to_string())?;
 
         #[cfg(unix)]
         {
@@ -142,12 +219,12 @@ impl ExclusiveFileLock {
     }
 
     pub fn try_acquire_nonblocking(path: &Path) -> Result<Option<Self>, String> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+        // 잠금 파일 자리에 링크가 있으면 링크 대상을 잠그지 않고 실패한다 (#890).
+        let file = open_no_follow(
+            path,
+            OpenOptions::new().create(true).read(true).write(true),
+        )
+        .map_err(|e| e.to_string())?;
 
         #[cfg(unix)]
         {
@@ -771,5 +848,47 @@ pub fn has_vulkan_loader() -> bool {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("klaw_sys_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn open_no_follow_rejects_symlink_and_opens_regular_file() {
+        let dir = temp_dir("nofollow");
+        let target = dir.join("target.txt");
+        fs::write(&target, "data").unwrap();
+        let link = dir.join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        assert!(
+            open_no_follow(&link, OpenOptions::new().read(true)).is_err(),
+            "링크를 따라 열면 안 됨 (#890)"
+        );
+        assert!(open_no_follow(&target, OpenOptions::new().read(true)).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_mode_roundtrips_writable_and_readonly() {
+        let dir = temp_dir("mode");
+        let f = dir.join("a.txt");
+        fs::write(&f, "x").unwrap();
+        set_file_mode(&f, 0o444).unwrap();
+        assert_eq!(file_mode(&fs::metadata(&f).unwrap()) & 0o222, 0);
+        set_file_mode(&f, 0o644).unwrap();
+        assert_ne!(file_mode(&fs::metadata(&f).unwrap()) & 0o222, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

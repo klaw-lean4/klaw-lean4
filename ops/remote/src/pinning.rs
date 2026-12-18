@@ -7,22 +7,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const SYNCING_MARKER: &str = ".syncing";
 pub const SYNC_LOCK_FILE: &str = ".sync.lock";
-
-struct SyncLockGuard(fs::File);
-impl Drop for SyncLockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
 
 struct SyncMarkerGuard {
     path: PathBuf,
@@ -133,7 +122,7 @@ fn walk_manifest(
             }
         } else if ft.is_file() {
             let rel = rel_posix(root, &p)?;
-            let mode = md.permissions().mode() & 0o777;
+            let mode = crate::sys::file_mode(&md);
             let sha256 = sha256_file(&p)?;
             out.insert(rel, ManifestEntry { size: md.len(), sha256, kind: EntryKind::File, mode });
         } else {
@@ -300,12 +289,17 @@ pub fn is_syncing(snap_dir: &Path) -> bool {
 /// 새로 만든다(링크 대상은 건드리지 않는다). `truncate`는 `.syncing` 표식처럼 내용을 새로 쓸 때 쓴다.
 fn open_no_follow(path: &Path, truncate: bool) -> std::io::Result<fs::File> {
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(truncate).custom_flags(libc::O_NOFOLLOW);
-    match opts.open(path) {
+    opts.write(true).create(true).truncate(truncate);
+    match crate::sys::open_no_follow(path, &mut opts) {
         Ok(f) => Ok(f),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+        Err(_e)
+            if fs::symlink_metadata(path)
+                .map(|md| md.file_type().is_symlink())
+                .unwrap_or(false) =>
+        {
+            // 자리에 링크가 있으면 링크 자체만 지우고 새로 만든다(대상은 건드리지 않는다).
             fs::remove_file(path)?;
-            opts.open(path)
+            crate::sys::open_no_follow(path, &mut opts)
         }
         Err(e) => Err(e),
     }
@@ -382,13 +376,18 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
     }
     // 동시 sync_snapshot 호출 간 경합을 직렬화한다 (#539). 잠금 파일도 링크를 따라 열지 않는다 (#711).
     let lock_path = dst_dir.join(SYNC_LOCK_FILE);
-    let Ok(lock_file) = open_no_follow(&lock_path, false) else {
-        return (false, String::new(), String::new());
-    };
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    // 링크 자리면 링크만 지우고 다시 시도한다. 잠금 자체는 OS별 배타 잠금
+    // (Unix flock, Windows LockFileEx)을 쓰는 공용 가드에 맡긴다 (#890).
+    if fs::symlink_metadata(&lock_path)
+        .map(|md| md.file_type().is_symlink())
+        .unwrap_or(false)
+        && fs::remove_file(&lock_path).is_err()
+    {
         return (false, String::new(), String::new());
     }
-    let _lock_guard = SyncLockGuard(lock_file);
+    let Ok(_lock_guard) = crate::sys::ExclusiveFileLock::acquire(&lock_path) else {
+        return (false, String::new(), String::new());
+    };
 
     let marker = dst_dir.join(SYNCING_MARKER);
     let Ok(mut marker_file) = open_no_follow(&marker, true) else {
@@ -457,7 +456,7 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
                 return (false, String::new(), String::new());
             }
             // `fs::copy`가 권한을 옮기지만, 실행 비트를 계약으로 남긴다 (#711).
-            let _ = fs::set_permissions(&dp, fs::Permissions::from_mode(meta.mode));
+            let _ = crate::sys::set_file_mode(&dp, meta.mode);
         }
         // 대상에만 있는 파일을 지우고, 그 결과 비게 된 디렉터리도 정리한다.
         for (rel, meta) in &dst_m {
