@@ -58,17 +58,26 @@ fn unclosed_style_repeats_do_not_rescan_quadratically_and_closed_ones_are_remove
     // 닫힘이 앞에 몰리고 미닫힘 열림이 뒤에 이어져도 이차가 되지 않는다.
     // 절대 상한만으로는 선형 회귀를 놓치므로 절반 크기와의 비율도 본다:
     // 선형이면 약 2배, 이차로 되돌아가면 약 4배가 된다.
+    // 벽시계 지터(병렬 경합·스로틀링)가 한쪽에만 얹히는 간헐 실패를 줄이려고
+    // 각 크기를 3회 재서 최소값을 쓴다. 최소값끼리 비교하면 바닥 여유도
+    // 500ms에서 100ms로 줄일 수 있어 빠른 빌드의 이차 회귀 탐지가 살아난다.
+    let measure_min = |input: &str| {
+        (0..3)
+            .map(|_| {
+                let t = Instant::now();
+                let _ = clean(input, false);
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
     let orphan_half = format!("{}{}", "</style>".repeat(15_000), "<style>".repeat(15_000));
-    let t = Instant::now();
-    let _ = clean(&orphan_half, false);
-    let half_elapsed = t.elapsed();
+    let half_elapsed = measure_min(&orphan_half);
     let orphan = format!("{}{}", "</style>".repeat(30_000), "<style>".repeat(30_000));
-    let t = Instant::now();
-    let _ = clean(&orphan, false);
-    let orphan_elapsed = t.elapsed();
+    let orphan_elapsed = measure_min(&orphan);
     assert!(orphan_elapsed < Duration::from_secs(5), "orphan tags too slow: {orphan_elapsed:?}");
     assert!(
-        orphan_elapsed < half_elapsed * 3 + Duration::from_millis(500),
+        orphan_elapsed < half_elapsed * 3 + Duration::from_millis(100),
         "orphan tags scale superlinearly: half {half_elapsed:?}, full {orphan_elapsed:?}"
     );
 }

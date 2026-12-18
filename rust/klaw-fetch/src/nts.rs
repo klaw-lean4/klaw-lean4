@@ -1204,6 +1204,14 @@ mod tests {
     #[test]
     fn decode_body_reuses_utf8_and_keeps_bom_and_lossy_semantics() {
         assert_eq!(decode_body(encoding_rs::UTF_8, "제1조".as_bytes().to_vec()), "제1조");
+        // UTF-8 유효 입력은 복사 없이 같은 버퍼를 재사용한다(포인터·용량 유지).
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice("제1조 본문".as_bytes());
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        let decoded = decode_body(encoding_rs::UTF_8, buf);
+        assert_eq!(decoded, "제1조 본문");
+        assert_eq!(decoded.as_ptr(), ptr, "decode_body copied the UTF-8 buffer");
+        assert_eq!(decoded.capacity(), cap);
         // UTF-8 BOM 은 종전 encoding_rs 디코딩처럼 제거된다.
         let mut bom = vec![0xEF, 0xBB, 0xBF];
         bom.extend_from_slice("가".as_bytes());
