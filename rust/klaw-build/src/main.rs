@@ -1399,7 +1399,7 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         let Some(exp_faults) = (match fm {
             Value::Object(m) => m.values().try_fold(0i64, |acc, v| {
                 let c = v.as_i64().filter(|&n| n >= 0)?;
-                Some(acc + c)
+                acc.checked_add(c)
             }),
             Value::Number(n) => n.as_i64().filter(|&c| c >= 0),
             _ => None,
@@ -1448,10 +1448,16 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 let Some(c) = v.as_i64().filter(|&n| n >= 0) else {
                     return false;
                 };
-                skipped_sum += c;
+                skipped_sum = match skipped_sum.checked_add(c) {
+                    Some(v) => v,
+                    None => return false,
+                };
             }
         }
-        if expiry_n as i64 != targets + skipped_sum {
+        let Some(exp_expiry) = targets.checked_add(skipped_sum) else {
+            return false;
+        };
+        if expiry_n as i64 != exp_expiry {
             return false;
         }
     }
@@ -1500,8 +1506,12 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 return false;
             }
         }
+        // resolved·conflicts 는 기록 건수와 정확히 대조해 부분 절단도 거부한다 (#826 재리뷰).
+        // conflict_groups 는 coverage.json 에 기록 건수가 없어 0건 여부만 본다:
+        // 충돌이 있으면 그룹이 있어야 하고, 충돌이 없으면 그룹도 없어야 한다.
+        // 그룹 파일의 부분 절단(0건이 아닌 절단)은 이 검사로 잡지 못한다.
         if let Some(exp_res) = cov.get("resolved").and_then(Value::as_i64) {
-            if exp_res > 0 && resolved_n == 0 {
+            if resolved_n as i64 != exp_res {
                 return false;
             }
         }
@@ -1511,9 +1521,12 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 let Some(c) = v.as_i64().filter(|&n| n >= 0) else {
                     return false;
                 };
-                csum += c;
+                csum = match csum.checked_add(c) {
+                    Some(v) => v,
+                    None => return false,
+                };
             }
-            if (csum > 0 && (conflicts_n == 0 || cgroups_n == 0)) || (csum == 0 && conflicts_n > 0) {
+            if conflicts_n as i64 != csum || (csum > 0 && cgroups_n == 0) || (csum == 0 && cgroups_n > 0) {
                 return false;
             }
         }
@@ -7054,6 +7067,39 @@ mod tests {
             })).unwrap(),
         ).unwrap();
         assert!(!outputs_ready(&dir, false, false, false), "typing.jsonl 절단 감지");
+
+        // 4) resolved·conflicts 부분 절단(0건이 아닌 절단)과 건수 합산 오버플로도 거부 (#826 재리뷰)
+        fs::write(dir.join("typing.jsonl"), b"{\"ok\":true}\n").unwrap();
+        fs::write(dir.join("resolved.jsonl"), b"{\"ok\":true}\n").unwrap();
+        fs::write(dir.join("conflicts.jsonl"), b"{\"ok\":true}\n").unwrap();
+        fs::write(dir.join("conflict_groups.jsonl"), b"{\"ok\":true}\n").unwrap();
+        let cov = |resolved: i64, conflicts: Value| {
+            fs::write(
+                dir.join("coverage.json"),
+                serde_json::to_vec(&json!({
+                    "units": 3, "parsed": 3, "typing_candidates": 1,
+                    "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
+                    "resolved": resolved, "conflicts": conflicts
+                })).unwrap(),
+            ).unwrap();
+        };
+        cov(2, json!({"A/x": 2}));
+        assert!(!outputs_ready(&dir, false, false, false), "resolved·conflicts 2건 기록에 1줄만 있으면 부분 절단 거부");
+        cov(1, json!({"A/x": 1}));
+        assert!(outputs_ready(&dir, false, false, false), "기록 건수와 줄 수가 맞으면 통과");
+        cov(1, json!({"A/x": i64::MAX, "B/y": 1}));
+        assert!(!outputs_ready(&dir, false, false, false), "conflicts 합산 오버플로는 패닉·랩 없이 거부");
+        fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&json!({
+                "laws": 3, "context_laws": 0, "refs": 2,
+                "law_articles": {"001": 1, "002": 1, "003": 1},
+                "faults": {"A/x": i64::MAX, "B/y": 1},
+                "expiry": {"targets": i64::MAX, "unmarked": 0, "skipped": {"s": 1}}
+            })).unwrap(),
+        ).unwrap();
+        cov(1, json!({"A/x": 1}));
+        assert!(!outputs_ready(&dir, false, false, false), "faults·expiry 합산 오버플로는 패닉·랩 없이 거부");
         let _ = fs::remove_dir_all(&dir);
     }
 

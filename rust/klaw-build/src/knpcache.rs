@@ -86,39 +86,57 @@ fn canon_f64(f: f64) -> Option<Value> {
 
 fn key_json(k: &K) -> Option<Value> {
     // 파이썬 dict 동등성: True == 1, 1.0 == 1, -0.0 == 0 (#768).
+    // 종류 태그를 붙인 배열로 직렬화해 bytes 열쇠가 같은 꼴의 문자열·튜플 열쇠와 충돌하지 않게 한다 (#826 재리뷰).
     Some(match k {
-        K::Str(s) => Value::String(s.clone()),
-        K::Int(i) => Value::from(*i),
-        K::Bool(b) => Value::from(*b as i64),
-        K::Float(f) => canon_f64(*f)?,
-        K::BigInt(d) => serde_json::from_str::<Value>(d).ok()?,
-        K::Bytes(b) => Value::String(format!("\u{0}bytes:{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())),
-        K::None => Value::Null,
-        K::Tuple(t) => Value::Array(t.iter().map(key_json).collect::<Option<_>>()?),
+        K::Str(s) => Value::Array(vec![Value::String("s".into()), Value::String(s.clone())]),
+        K::Int(i) => Value::Array(vec![Value::String("n".into()), Value::from(*i)]),
+        K::Bool(b) => Value::Array(vec![Value::String("n".into()), Value::from(*b as i64)]),
+        K::Float(f) => Value::Array(vec![Value::String("n".into()), canon_f64(*f)?]),
+        K::BigInt(d) => Value::Array(vec![
+            Value::String("n".into()),
+            serde_json::from_str::<Value>(d).ok()?,
+        ]),
+        K::Bytes(b) => Value::Array(vec![
+            Value::String("b".into()),
+            Value::String(b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        ]),
+        K::None => Value::Array(vec![Value::String("z".into())]),
+        K::Tuple(t) => Value::Array(vec![
+            Value::String("t".into()),
+            Value::Array(t.iter().map(key_json).collect::<Option<_>>()?),
+        ]),
         K::Opaque | K::Fresh | K::Ref(_) => return None,
     })
 }
 
-/// 새 템플릿 JSON 열쇠도 같은 동등성으로 정규화한다.
+/// 새 템플릿 JSON 열쇠도 같은 동등성·태그로 정규화한다.
 fn canon_json_key(v: &Value) -> Value {
     match v {
-        Value::Bool(b) => Value::from(*b as i64),
+        Value::Bool(b) => Value::Array(vec![Value::String("n".into()), Value::from(*b as i64)]),
         Value::Number(n) => {
             let s = n.to_string();
             // arbitrary_precision 에서 정수 토큰(2^53 초과·2^63 이상 큰 정수 포함)은 f64 로 내리지 않고 그대로 보존한다.
-            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+            let num = if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                 if s == "-0" {
-                    return Value::from(0i64);
+                    Value::from(0i64)
+                } else {
+                    v.clone()
                 }
-                return v.clone();
-            }
-            if let Some(c) = n.as_f64().and_then(canon_f64) {
-                return c;
-            }
-            v.clone()
+            } else if let Some(c) = n.as_f64().and_then(canon_f64) {
+                c
+            } else {
+                v.clone()
+            };
+            Value::Array(vec![Value::String("n".into()), num])
         }
-        Value::Array(a) => Value::Array(a.iter().map(canon_json_key).collect()),
-        _ => v.clone(),
+        Value::String(s) => Value::Array(vec![Value::String("s".into()), Value::String(s.clone())]),
+        Value::Null => Value::Array(vec![Value::String("z".into())]),
+        Value::Array(a) => Value::Array(vec![
+            Value::String("t".into()),
+            Value::Array(a.iter().map(canon_json_key).collect()),
+        ]),
+        // dict 는 해시 불가라 열쇠 원소가 될 수 없지만, 태그를 붙여 다른 종류와 겹치지 않게 둔다.
+        Value::Object(_) => Value::Array(vec![Value::String("o".into()), v.clone()]),
     }
 }
 
@@ -665,5 +683,26 @@ mod tests {
         assert!(add(&cache, &cache, &ver).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bytes_key_does_not_collide_with_string_or_tuple_key() {
+        // 옛 직렬화 "\0bytes:<hex>" 와 같은 꼴의 문자열 열쇠, 태그 꼴 튜플 열쇠와 모두 구분되어야 한다 (#826 재리뷰).
+        let bytes = key_json(&K::Bytes(vec![0xab, 0xcd])).unwrap();
+        let string = key_json(&K::Str("\u{0}bytes:abcd".into())).unwrap();
+        let tuple = key_json(&K::Tuple(vec![K::Str("b".into()), K::Str("abcd".into())])).unwrap();
+        assert_ne!(bytes, string);
+        assert_ne!(bytes, tuple);
+        assert_ne!(bytes, canon_json_key(&Value::String("\u{0}bytes:abcd".into())));
+        assert_ne!(
+            bytes,
+            canon_json_key(&Value::Array(vec![Value::String("b".into()), Value::String("abcd".into())]))
+        );
+        // 같은 값은 종류가 같을 때만 같다: 문자열·튜플·None·숫자 동등성은 유지된다.
+        assert_eq!(key_json(&K::Str("가".into())).unwrap(), canon_json_key(&Value::String("가".into())));
+        assert_eq!(
+            key_json(&K::Tuple(vec![K::Bool(true), K::None])).unwrap(),
+            canon_json_key(&Value::Array(vec![Value::from(1), Value::Null]))
+        );
     }
 }

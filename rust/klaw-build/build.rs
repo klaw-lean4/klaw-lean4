@@ -12,15 +12,45 @@ fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
     h
 }
 
+/// 심볼릭 링크는 대상을 따라간다. 링크 파일이 해시에서 빠져 캐시 버전이 동결되던 경로를 막고,
+/// 깨진 링크·순환·일반 파일/디렉터리가 아닌 항목은 조용히 빼지 않고 명시 오류로 드러낸다 (#826 재리뷰).
+fn entry_kind(p: &Path) -> bool {
+    // true = 디렉터리, false = 일반 파일
+    let md = fs::metadata(p).unwrap_or_else(|x| panic!("{}: {x}", p.display()));
+    if md.is_dir() {
+        true
+    } else if md.is_file() {
+        false
+    } else {
+        panic!("일반 파일·디렉터리가 아닙니다: {}", p.display());
+    }
+}
+
+fn enter_dir(dir: &Path, visited: &mut std::collections::HashSet<PathBuf>) {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
+    if !visited.insert(canon) {
+        panic!("디렉터리 순환·별칭이 있습니다: {}", dir.display());
+    }
+}
+
 fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    collect_ext_in(dir, ext, out, &mut std::collections::HashSet::new());
+}
+
+fn collect_ext_in(
+    dir: &Path,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    enter_dir(dir, visited);
     let rd = fs::read_dir(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
     let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
     ents.sort();
     for p in ents {
-        let ft = fs::symlink_metadata(&p).unwrap_or_else(|x| panic!("{}: {x}", p.display())).file_type();
-        if ft.is_dir() {
-            collect_ext(&p, ext, out);
-        } else if ft.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext) {
+        if entry_kind(&p) {
+            collect_ext_in(&p, ext, out, visited);
+        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
             out.push(p);
         }
     }
@@ -29,6 +59,15 @@ fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 /// 크레이트 안의 모든 일반 파일(소스·규칙 표·build.rs·Cargo.toml)을 해시에 넣는다.
 /// include_str! 데이터 파일 변경이 캐시 버전에 반영되지 않던 경로를 막는다 (#768).
 fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_all_in(dir, out, &mut std::collections::HashSet::new());
+}
+
+fn collect_all_in(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    enter_dir(dir, visited);
     println!("cargo:rerun-if-changed={}", dir.display());
     let rd = fs::read_dir(dir).unwrap_or_else(|x| panic!("{}: {x}", dir.display()));
     let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
@@ -37,10 +76,9 @@ fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
         if matches!(p.file_name().and_then(|n| n.to_str()), Some("target" | ".git")) {
             continue;
         }
-        let ft = fs::symlink_metadata(&p).unwrap_or_else(|x| panic!("{}: {x}", p.display())).file_type();
-        if ft.is_dir() {
-            collect_all(&p, out);
-        } else if ft.is_file() {
+        if entry_kind(&p) {
+            collect_all_in(&p, out, visited);
+        } else {
             out.push(p);
         }
     }
