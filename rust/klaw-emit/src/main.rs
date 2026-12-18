@@ -5,7 +5,7 @@
 //!
 //! klaw-emit checks --in DIR --out OUT [--mutations FILE] [--jobs N]
 //!   파이썬 `ksemcheck.emit_checks` 와 같은 Checks/*.lean, check_symbols.json 을 쓴다.
-//!   stdout: {"mods": [...], "certs_ok": N, "certs_skipped": M}
+//!   stdout: {"mods": [...], "certs_ok": N, "certs_skipped": M, "certs_over_cap": C, "certs_unencodable": U}
 //! klaw-emit penalty --rows P.jsonl --out OUT
 //!   파이썬 `klawc.emit_penalty_targets(rows, out, write_if_changed)` 와 같은 KLawC/PenaltyTargets.lean 을 쓴다
 //!   (행이 없으면 지운다). stdout: 반환값(mods) JSON 배열.
@@ -96,17 +96,20 @@ fn main_checks(mut args: std::iter::Peekable<std::vec::IntoIter<String>>) {
     match pool.install(|| klaw_emit::checks::emit_checks(&input, &out, mutations.as_deref())) {
         Ok(st) => {
             println!(
-                "{{\"mods\": {}, \"certs_ok\": {}, \"certs_skipped\": {}, \"res_skipped\": {}}}",
+                "{{\"mods\": {}, \"certs_ok\": {}, \"certs_skipped\": {}, \"certs_over_cap\": {}, \"certs_unencodable\": {}, \"res_skipped\": {}}}",
                 klaw_emit::mods_json(&st.mods),
                 st.verified_count,
                 st.total_count - st.verified_count,
+                st.certs_over_cap,
+                st.certs_unencodable,
                 st.res_skipped
             );
             eprintln!(
-                "[7 check] 검사 Lean 모듈 {}개, 무모순 인증서 {}개 (건너뜀 {}), 해소 쌍 건너뜀 {}, 쓴 파일 {}, 그대로 둔 파일 {}",
+                "[7 check] 검사 Lean 모듈 {}개, 무모순 인증서 {}개 (원자 상한 초과 {}, 변환 불가 {}), 해소 쌍 건너뜀 {}, 쓴 파일 {}, 그대로 둔 파일 {}",
                 st.mods.len(),
                 st.verified_count,
-                st.total_count - st.verified_count,
+                st.certs_over_cap,
+                st.certs_unencodable,
                 st.res_skipped,
                 st.written,
                 st.unchanged

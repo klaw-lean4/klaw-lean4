@@ -725,7 +725,7 @@ fn nan_is_rejected_as_any_key_and_float_symbol_is_canonical() {
     let tmp = TmpDir::new("sym-float");
     let cert = |a_val: &str| {
         format!(
-            r#"[{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[{a_val},false]],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}]"#
+            r#"[{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":[[{a_val},false]],"excs":[]}},{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[{a_val}]}}]"#
         )
     };
     let rows = format!("{}\n{}\n", cert("1.50"), cert("1.5"));

@@ -1677,6 +1677,8 @@ pub struct ChecksOut {
     /// cleartext-logging으로 오탐되므로 내부 이름만 이렇게 둔다(stdout 키는 유지).
     pub verified_count: usize,
     pub total_count: usize,
+    pub certs_over_cap: usize,
+    pub certs_unencodable: usize,
     /// 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수
     pub res_skipped: usize,
     pub written: usize,
@@ -1787,12 +1789,13 @@ fn emit_checks_inner(
     struct PendingSat {
         line: usize,
         extra: Vec<Vec<(u32, bool)>>,
-        atoms: Vec<usize>,
         prob: NormSatProblem,
         fp: Vec<u8>,
     }
     let mut verified_entries: Vec<VerifiedEntry> = Vec::new();
     let mut pending_sat: Vec<PendingSat> = Vec::new();
+    let mut certs_over_cap = 0usize;
+    let mut certs_unencodable = 0usize;
     let total_count = each(&p("certs"), |i, cert| {
         let (a, b, extra_opt) = unpack_cert(&cert)?;
         let fp = cert_fp(&cert);
@@ -1856,7 +1859,6 @@ fn emit_checks_inner(
                 pending_sat.push(PendingSat {
                     line: i,
                     extra: extra_clauses,
-                    atoms,
                     prob,
                     fp,
                 });
@@ -1868,7 +1870,11 @@ fn emit_checks_inner(
                     proof: CertProof::SubsetCheck(atoms),
                     fp,
                 });
+            } else {
+                certs_unencodable += 1;
             }
+        } else {
+            certs_over_cap += 1;
         }
         Ok(())
     })?;
@@ -1876,19 +1882,29 @@ fn emit_checks_inner(
         let probs: Vec<NormSatProblem> = pending_sat.iter().map(|p| p.prob.clone()).collect();
         let (solved, _gpu_n, _be) = solve_norm_sat_batch_auto(&probs);
         for (item, cert) in pending_sat.into_iter().zip(solved) {
-            if let NormSatCert::Unsat(unsat) = cert {
-                verified_entries.push(VerifiedEntry {
-                    line: item.line,
-                    proof: CertProof::Resolution {
-                        extra: item.extra,
-                        steps: unsat.steps,
-                    },
-                    fp: item.fp,
-                });
+            match cert {
+                NormSatCert::Unsat(unsat) => {
+                    verified_entries.push(VerifiedEntry {
+                        line: item.line,
+                        proof: CertProof::Resolution {
+                            extra: item.extra,
+                            steps: unsat.steps,
+                        },
+                        fp: item.fp,
+                    });
+                }
+                NormSatCert::Sat(_) => {
+                    return Err(format!("certs.jsonl 행 {}: 두 규범이 함께 적용 가능한 만족 가능 쌍이다", item.line));
+                }
             }
-            let _ = item.atoms;
         }
         verified_entries.sort_by_key(|c| c.line);
+    }
+    if total_count != verified_entries.len() + certs_over_cap + certs_unencodable {
+        return Err(format!(
+            "certs.jsonl 인증서 집계 불일치: 전체 {}, 검증 {}, 원자 상한 초과 {}, 변환 불가 {}",
+            total_count, verified_entries.len(), certs_over_cap, certs_unencodable
+        ));
     }
     lap("certs");
     // 상한 이내 과태료: 덩어리마다 한 진술
@@ -2048,6 +2064,8 @@ fn emit_checks_inner(
         mods: std::mem::take(&mut ctx.mods),
         verified_count: verified_entries.len(),
         total_count,
+        certs_over_cap,
+        certs_unencodable,
         res_skipped,
         written: ctx.written,
         unchanged: ctx.unchanged,
@@ -2258,16 +2276,64 @@ mod tests {
             "[{{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"c0\",false]],\"excs\":[]}},{{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[],\"excs\":[\"c23\"]}},[{}]]\n",
             extra.join(",")
         );
-        let sat_line = "[{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":3000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":4000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
-        fs::write(in_dir.join("certs.jsonl"), format!("{cert_line}{sat_line}")).unwrap();
+        fs::write(in_dir.join("certs.jsonl"), cert_line).unwrap();
 
         let r = emit_checks(&in_dir, &out_dir, None).unwrap();
-        assert_eq!(r.total_count, 2);
-        assert_eq!(r.verified_count, 1, "satisfiable norm pair must not fall back to SubsetCheck");
+        assert_eq!(r.total_count, 1);
+        assert_eq!(r.verified_count, 1);
         let k0 = fs::read_to_string(out_dir.join("lean/KLawC/Checks/K0000.lean")).unwrap();
         assert!(k0.contains("KLawC.ResolutionCert.consistent_of_res_extra"));
         assert!(k0.contains("by decide +kernel"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_checks_rejects_satisfiable_cert_above_enum_cap() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_satcert_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+        let conds = (0..13).map(|i| format!("[\"c{i}\",false]")).collect::<Vec<_>>().join(",");
+        let line = format!(
+            "[{{\"law\":\"000001\",\"art\":1000,\"conds\":[{conds}],\"excs\":[]}},{{\"law\":\"000002\",\"art\":2000,\"conds\":[],\"excs\":[]}}]\n"
+        );
+        fs::write(in_dir.join("certs.jsonl"), line).unwrap();
+        let err = match emit_checks(&in_dir, &out_dir, None) {
+            Ok(_) => panic!("satisfiable certificate was accepted"),
+            Err(err) => err,
+        };
+        assert!(err.contains("certs.jsonl 행 0:") && err.contains("만족 가능"), "{err}");
+        assert!(!out_dir.join("lean/KLawC/Checks/K0000.lean").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_checks_counts_cert_above_atom_cap() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_overcap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+        let conds = (0..=ATOM_CAP).map(|i| format!("[\"c{i}\",false]")).collect::<Vec<_>>().join(",");
+        let line = format!(
+            "[{{\"law\":\"000001\",\"art\":1000,\"conds\":[{conds}],\"excs\":[]}},{{\"law\":\"000002\",\"art\":2000,\"conds\":[],\"excs\":[]}}]\n"
+        );
+        fs::write(in_dir.join("certs.jsonl"), line).unwrap();
+        let r = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r.total_count, 1);
+        assert_eq!(r.verified_count, 0);
+        assert_eq!(r.certs_over_cap, 1);
+        assert_eq!(r.certs_unencodable, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

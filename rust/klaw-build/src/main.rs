@@ -3399,7 +3399,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         let res = r_chk?;
         extend_mods(b, &m);
         extend_mods(b, &res["mods"]);
-        println!("        무모순 인증서 {}개 (원자가 많아 건너뜀 {})", s(&res, "certs_ok"), s(&res, "certs_skipped"));
+        println!("        무모순 인증서 {}개 (원자 상한 초과 {}, 변환 불가 {})", s(&res, "certs_ok"), s(&res, "certs_over_cap"), s(&res, "certs_unencodable"));
         println!("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀");
         for ln in lines(&mut_p)?.lines() {
             let ln = ln.map_err(e("mutations"))?;
