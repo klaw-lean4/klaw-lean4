@@ -37,10 +37,12 @@ check "완료 빌드 게시" 0 test -f "$DEST/corpus-2026-01-01/law/marker"
 check "게시 내용 일치" 0 grep -qx bbb "$DEST/corpus-2026-01-01/law/marker"
 check "스테이징 잔재 없음" 1 ls -d "$DEST"/.corpus-*.tmp.*
 
-# 3. 같은 빌드는 다시 복사하지 않는다 (표식 파일 mtime 유지)
-before=$(stat -c %Y "$DEST/corpus-2026-01-01/law/marker")
-sleep 1; publish >/dev/null
-after=$(stat -c %Y "$DEST/corpus-2026-01-01/law/marker")
+# 3. 같은 빌드는 다시 복사하지 않는다 (표식 파일 inode 유지)
+# 교체 게시하면 스테이징 사본으로 바뀌어 inode 가 달라지므로,
+# mtime 해상도와 무관하게 재복사를 탐지할 수 있다.
+before=$(stat -c %i "$DEST/corpus-2026-01-01/law/marker")
+publish >/dev/null
+after=$(stat -c %i "$DEST/corpus-2026-01-01/law/marker")
 check "같은 빌드 건너뜀" 0 test "$before" = "$after"
 
 # 4. 같은 스냅샷의 새 빌드는 교체된다
@@ -116,8 +118,9 @@ check "중단된 교체 잔재 복원" 0 grep -qx hhh "$DEST/corpus-2026-01-02/l
 check "복원 뒤 잔재 없음" 1 ls -d "$DEST"/.corpus-*.old.*
 
 # 14. 같은 크기로 내용만 바뀐 산출물(상태 파일 그대로)도 mtime 지문으로 다시 게시한다
-sleep 1
 printf 'iii\n' > "$SRC/corpus-2026-01-02/law/marker"  # hhh 와 같은 4바이트
+# mtime 해상도가 거친 파일시스템에서도 지문이 달라지도록 명시적으로 옮긴다.
+touch -d '2030-01-02 03:04:05' "$SRC/corpus-2026-01-02/law/marker"
 publish >/dev/null
 check "같은 크기 내용 변경 재게시" 0 grep -qx iii "$DEST/corpus-2026-01-02/law/marker"
 
