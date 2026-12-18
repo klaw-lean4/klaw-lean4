@@ -5,7 +5,7 @@ lang: ko
 title: 생성되는 Lean 코드 읽는 법
 summary: klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.
 updated: 2026-12-18
-basis_commit: 6169bc8bbdd0
+basis_commit: 8d57f4d3c6cb
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
@@ -126,7 +126,7 @@ theorem L001234_refs_ok_L000001 :
 
 ## 6. `write_if_changed`와 증분 빌드
 
-`klawc.py`는 Lean 파일을 쓸 때 `write_if_changed`를 씁니다. 새 내용이 디스크의 기존 파일과 같으면 파일을 덮어쓰지 않고 수정 시각을 그대로 둡니다. 더 이상 필요 없는 옛 버킷·체크 파일은 `_prune_stale_lean`이 지웁니다. 덕분에 몇몇 법령만 고쳐 다시 돌려도 `lake build`는 바뀐 버킷과 샤드만 다시 컴파일합니다. 내용이 다를 때는 옆에 고유한 임시 이름으로 쓰고 디스크에 내린(`fsync`) 뒤 기존 파일의 권한을 이어받아 이름을 바꾸며, 이미 있던 임시 파일은 지우지 않습니다. `Dates.lean`·`Periods.lean`·`PenaltyTargets.lean`이 더 이상 필요 없으면 깨진 심볼릭 링크까지 확인해 지웁니다 (#823).
+`klawc.py`는 Lean 파일을 쓸 때 `write_if_changed`를 씁니다. 새 내용이 디스크의 기존 파일과 같으면 파일을 덮어쓰지 않고 수정 시각을 그대로 둡니다. 더 이상 필요 없는 옛 버킷·체크 파일과 커널 복사본 자리의 stale 파일은 다른 단계(`penalty`·`klaw-num`·`klaw-tables`)가 직속에 쓰는 모듈을 보존하면서 `_prune_stale_lean`이 지우고, 지우지 못하면 침묵하지 않고 멈춥니다 (#769). 덕분에 몇몇 법령만 고쳐 다시 돌려도 `lake build`는 바뀐 버킷과 샤드만 다시 컴파일합니다. 내용이 다를 때는 옆에 고유한 임시 이름으로 쓰고 디스크에 내린(`fsync`) 뒤 기존 파일의 권한을 이어받아 이름을 바꾸며, 이미 있던 임시 파일은 지우지 않습니다. `Dates.lean`·`Periods.lean`·`PenaltyTargets.lean`이 더 이상 필요 없으면 깨진 심볼릭 링크까지 확인해 지웁니다 (#823).
 
 ## 정리
 

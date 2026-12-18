@@ -1597,7 +1597,7 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
         shards.push(format!("KLawC.Shards.{}", name));
         i += SHARD_MODS;
     }
-    prune_stale_lean(&dir, &keep);
+    prune_stale_lean(&dir, &keep)?;
     let top: Vec<String> = core.iter().map(|m| m.to_string()).chain(shards.iter().cloned()).map(|m| format!("import {}", m)).collect();
     if write_if_changed(&out.join("lean").join("KLawC.lean"), &(top.join("\n") + "\n"))? {
         written += 1;
