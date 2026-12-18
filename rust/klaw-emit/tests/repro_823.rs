@@ -223,9 +223,10 @@ fn non_object_ref_lines_are_rejected_instead_of_silently_skipped() {
     assert_eq!(out.status.code(), Some(1), "status 없는 인용 줄을 받아들였다: stderr={}", stderr(&out));
 }
 
-/// 같은 대상의 인용 여러 행에서 이름이 다르면 첫 행만 쓰고 나머지를 버린다.
+/// 대상의 인용 여러 행에서 dst_name 이 실제 법령 이름과 다르면 `·` 로 이어 붙이지 않고 오류다(#875).
+/// 첫 행에 이름이 없고 뒤 행에 이름이 있으면 그 이름을 쓴다.
 #[test]
-fn ref_group_comment_uses_every_distinct_dst_name_and_tolerates_a_missing_first_name() {
+fn ref_group_comment_rejects_mismatched_dst_name_and_tolerates_a_missing_first_name() {
     let rows = concat!(
         r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"갑법","dst_art":1000,"dst_para":0,"dst_item":0}"#,
         "\n",
@@ -235,22 +236,33 @@ fn ref_group_comment_uses_every_distinct_dst_name_and_tolerates_a_missing_first_
     let laws = format!("{}\n{}\n", good_law(), law("000002", "갑법", "법률", false, ONE_ART));
     let tmp = TmpDir::new("ref-names");
     let out = run_emit(tmp.path(), &laws, rows, "");
-    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
-    let all = all_lean(tmp.path());
-    assert!(all.contains("갑법"), "첫 행 이름이 없다: {all}");
-    assert!(all.contains("을법"), "뒤 행의 다른 이름을 버렸다: {all}");
+    assert_eq!(out.status.code(), Some(1), "다른 이름을 받아들였다: {}", stderr(&out));
+    assert!(stderr(&out).contains("이름"), "{}", stderr(&out));
+
+    // 같은 이름의 행 둘은 한 번만 센다.
+    let rows_ok = concat!(
+        r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_name":"갑법","dst_art":1000,"dst_para":0,"dst_item":0}"#,
+        "\n",
+        r#"{"status":"ok","src":"000001","src_art":1001,"dst":"000002","dst_name":"갑법","dst_art":1000,"dst_para":0,"dst_item":0}"#,
+        "\n",
+    );
+    let tmp_ok = TmpDir::new("ref-names-ok");
+    let out_ok = run_emit(tmp_ok.path(), &laws, rows_ok, "");
+    assert_eq!(out_ok.status.code(), Some(0), "stderr={}", stderr(&out_ok));
+    let all = all_lean(tmp_ok.path());
+    assert!(all.contains("「갑법」"), "실제 이름이 없다: {all}");
 
     // 첫 행에 dst_name 이 없고 뒤 행에 있으면 그 이름을 쓴다.
     let rows2 = concat!(
         r#"{"status":"ok","src":"000001","src_art":1000,"dst":"000002","dst_art":1000,"dst_para":0,"dst_item":0}"#,
         "\n",
-        r#"{"status":"ok","src":"000001","src_art":1001,"dst":"000002","dst_name":"을법","dst_art":1000,"dst_para":0,"dst_item":0}"#,
+        r#"{"status":"ok","src":"000001","src_art":1001,"dst":"000002","dst_name":"갑법","dst_art":1000,"dst_para":0,"dst_item":0}"#,
         "\n",
     );
     let tmp2 = TmpDir::new("ref-names2");
     let out2 = run_emit(tmp2.path(), &laws, rows2, "");
     assert_eq!(out2.status.code(), Some(0), "첫 행에 이름이 없다는 이유로 실패했다: {}", stderr(&out2));
-    assert!(all_lean(tmp2.path()).contains("을법"));
+    assert!(all_lean(tmp2.path()).contains("갑법"));
 }
 
 /// 결함 kind 의 표기 변형(InvalidDate)과 비문자열 kind 는 날짜·기간 수집에서 조용히 빠진다.
@@ -714,7 +726,7 @@ fn duplicate_fingerprint_distinguishes_nul_shift_and_structure_shift() {
         "갑법",
         "법률",
         false,
-        r#"{"code":1000,"deleted":false,"paras":[]},{"code":1,"deleted":false,"paras":[]}"#,
+        r#"{"code":1000,"deleted":false,"paras":[]},{"code":1001,"deleted":false,"paras":[]}"#,
     );
     let tmp = TmpDir::new("fp-struct");
     let out = run_emit(tmp.path(), &format!("{c}\n{d}\n"), "", "");
