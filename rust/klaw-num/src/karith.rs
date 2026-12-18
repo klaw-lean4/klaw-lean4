@@ -878,24 +878,32 @@ fn nump() -> String {
     format!(r"(?P<n>{}|{}\s*원|\d+(?:\.\d+)?)(?![\d.])", RATE_TOK, NUMK)
 }
 
-fn phrase_rxs() -> &'static Vec<(&'static str, Re)> {
-    static R: std::sync::OnceLock<Vec<(&'static str, Re)>> = std::sync::OnceLock::new();
+/// 왼쪽 피연산자. #897: `\S+?` 가 한 낱말만 받아 `기준 금액` 의 앞 낱말을 버리지 않도록 두 낱말까지 받는다.
+/// 더 길게 받으면 앞 문장의 낱말을 삼키므로 최대 두 낱말만 본다.
+const X_OPERAND: &str = r"(?P<x>\S+(?:\s+\S+){0,1}?)";
+
+/// (연산, 뒤집힘, 정규식). 뒤집힘은 숫자가 먼저 나온 `100만원과 산출금액 중 적은 금액` 꼴이다.
+fn phrase_rxs() -> &'static Vec<(&'static str, bool, Re)> {
+    static R: std::sync::OnceLock<Vec<(&'static str, bool, Re)>> = std::sync::OnceLock::new();
     R.get_or_init(|| {
         let n = nump();
         vec![
-            ("mul", Re::new(&format!(r"(?P<x>\S+?)에\s*{}\s*(?:을|를)\s*곱한\s*(?P<w>금액|값|수)", n))),
-            ("sub", Re::new(&format!(r"(?P<x>\S+?)에서\s*{}\s*(?:을|를)\s*(?:뺀|차감한|공제한)\s*(?P<w>금액|값|수)", n))),
-            ("add", Re::new(&format!(r"(?P<x>\S+?)에\s*{}\s*(?:을|를)\s*(?:더한|가산한)\s*(?P<w>금액|값|수)", n))),
-            ("div", Re::new(&format!(r"(?P<x>\S+?)(?:을|를)\s*{}\s*(?:으로|로)\s*나눈\s*(?P<w>금액|값|수|비율)", n))),
-            ("max", Re::new(&format!(r"(?P<x>\S+?)(?:와|과|또는)\s*{}\s*중\s*(?:큰|많은|높은)\s*(?P<w>금액|값|수|것)", n))),
-            ("min", Re::new(&format!(r"(?P<x>\S+?)(?:와|과|또는)\s*{}\s*중\s*(?:적은|작은|낮은)\s*(?P<w>금액|값|수|것)", n))),
+            ("mul", false, Re::new(&format!(r"{X_OPERAND}에\s*{n}\s*(?:을|를)\s*곱한\s*(?P<w>금액|값|수)"))),
+            ("sub", false, Re::new(&format!(r"{X_OPERAND}에서\s*{n}\s*(?:을|를)\s*(?:뺀|차감한|공제한)\s*(?P<w>금액|값|수)"))),
+            ("add", false, Re::new(&format!(r"{X_OPERAND}에\s*{n}\s*(?:을|를)\s*(?:더한|가산한)\s*(?P<w>금액|값|수)"))),
+            ("div", false, Re::new(&format!(r"{X_OPERAND}(?:을|를)\s*{n}\s*(?:으로|로)\s*나눈\s*(?P<w>금액|값|수|비율)"))),
+            ("max", false, Re::new(&format!(r"{X_OPERAND}(?:와|과|또는)\s*{n}\s*중\s*(?:큰|많은|높은)\s*(?P<w>금액|값|수|것)"))),
+            ("min", false, Re::new(&format!(r"{X_OPERAND}(?:와|과|또는)\s*{n}\s*중\s*(?:적은|작은|낮은)\s*(?P<w>금액|값|수|것)"))),
             (
                 "mul",
+                false,
                 Re::new(&format!(
                     r"(?P<x>[^\s의,.;:()\n]+(?:\s+[^\s의,.;:()\n]+){{0,2}})의\s*(?P<n>{})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))",
                     RATE_TOK
                 )),
             ),
+            ("max", true, Re::new(&format!(r"{n}\s*(?:와|과|또는)\s*{X_OPERAND}\s*중\s*(?:큰|많은|높은)\s*(?P<w>금액|값|수|것)"))),
+            ("min", true, Re::new(&format!(r"{n}\s*(?:와|과|또는)\s*{X_OPERAND}\s*중\s*(?:적은|작은|낮은)\s*(?P<w>금액|값|수|것)"))),
         ]
     })
 }
@@ -913,7 +921,7 @@ impl Calc {
 }
 
 /// 말로 된 식마다 일치에 꼭 들어가는 글자(갈래마다 하나 이상) (#910). ksem-front 쪽과 같은 거르기다.
-const PHRASE_NEED: [&[&[&str]]; 7] = [
+const PHRASE_NEED: [&[&[&str]]; 9] = [
     &[&["에"], &["곱한"]],
     &[&["에서"], &["뺀", "차감한", "공제한"]],
     &[&["에"], &["더한", "가산한"]],
@@ -921,6 +929,8 @@ const PHRASE_NEED: [&[&[&str]]; 7] = [
     &[&["와", "과", "또는"], &["중"], &["큰", "많은", "높은"]],
     &[&["와", "과", "또는"], &["중"], &["적은", "작은", "낮은"]],
     &[&["의"], &["분", "퍼센트", "%", "％"]],
+    &[&["와", "과", "또는"], &["중"], &["큰", "많은", "높은"]],
+    &[&["와", "과", "또는"], &["중"], &["적은", "작은", "낮은"]],
 ];
 
 pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
@@ -930,7 +940,7 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
     if !s.chars().any(|c| klaw_xml::py::decimal_value(c).is_some()) {
         return Vec::new();
     }
-    for (pi, (op, rx)) in phrase_rxs().iter().enumerate() {
+    for (pi, (op, flip, rx)) in phrase_rxs().iter().enumerate() {
         if !PHRASE_NEED[pi].iter().all(|alts| alts.iter().any(|a| s.contains(a))) {
             continue;
         }
@@ -968,7 +978,13 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
             if left == E::Var(String::new()) {
                 continue;
             }
-            out.push((ms, Calc { op, expr: E::Bin(op, Box::new(left), Box::new(n)), text: m.all().to_string() }));
+            // #897: `100만원과 산출금액 중 적은 금액` 은 글 순서대로 (100만원, 산출금액) 트리를 만든다.
+            let expr = if *flip {
+                E::Bin(op, Box::new(n), Box::new(left))
+            } else {
+                E::Bin(op, Box::new(left), Box::new(n))
+            };
+            out.push((ms, Calc { op, expr, text: m.all().to_string() }));
             taken.push((ms, me));
         }
     }

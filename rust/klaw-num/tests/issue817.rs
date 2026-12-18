@@ -803,7 +803,9 @@ fn issue817_frac_parse_bounds_digits() {
     let huge = "9".repeat(100_001);
     assert!(Frac::parse(&huge).is_none(), "거대한 정수부를 받음");
     assert!(Frac::parse(&format!("0.{}", huge[1..].to_string() + "9")).is_none(), "거대한 소수부를 받음");
-    assert!(Frac::parse(&format!("1e00000000000000001")).is_none(), "거대한 지수 몸통을 받음");
+    // #897: 앞자리 0 은 지수의 값이 아니다. 값이 상한(100000)을 넘을 때만 거절한다.
+    assert_eq!(Frac::parse("1e00000000000000001"), Some(Frac::from_i64(10)), "앞자리 0만 많은 지수를 거부함");
+    assert!(Frac::parse("1e00000100001").is_none(), "상한을 넘는 지수를 받음");
     assert!(Frac::parse(&format!("1.{}", "1".repeat(1000))).is_some());
 }
 

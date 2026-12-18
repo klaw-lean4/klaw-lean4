@@ -9,7 +9,7 @@ use crate::re;
 use std::collections::HashMap;
 use std::io::Write;
 
-pub const RATE: &str = r"\d[\d,]*\s*[천만]?\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
+pub const RATE: &str = r"(?:\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
 fn val() -> String {
     format!("(?:{}|{}원)", RATE, NUMK)
 }
@@ -40,7 +40,7 @@ const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
 /// 예전 `[^.\d]` 는 숫자 전체를 막아 조 번호가 낀 문구를 통째로 떨어뜨렸다.
 fn cap_gap(n: usize) -> String {
     format!(
-        r"(?:(?!\d[\d,]*(?:\.\d+)?\s*(?:천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?\s*원|\d[\d,]*\s*[천만]?\s*분\s*의|\d+(?:\.\d+)?\s*(?:퍼센트|%|％))[^.]){{0,{}}}?",
+        r"(?:(?!\d[\d,]*(?:\.\d+)?\s*(?:천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?\s*원|(?:\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의|\d+(?:\.\d+)?\s*(?:퍼센트|%|％))[^.]){{0,{}}}?",
         n
     )
 }
@@ -55,7 +55,7 @@ re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
 re!(more_para_rx, r"제(\d+)항");
 re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
-re!(v_rate, r"(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)");
+re!(v_rate, r"((?:\d[\d,]*\s*[십백천만]?|[십백천만]))\s*분\s*의\s*(\d+(?:\.\d+)?)");
 re!(v_pct, r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)");
 re!(v_won, format!("({})원", NUMK));
 // 하한 창: 창 끝(한도 문구 앞)에서 거꾸로 닿는 마지막 하한 경계를 잡는다.
@@ -75,6 +75,8 @@ re!(item_no_rx, r"^\d+(?:의\d+)?\.\s*");
 re!(proviso_rx, r"[.,]?\s*다만\s*,");
 re!(paren_rx, r"\([^()]*\)");
 re!(item_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(?:부터|에서)\s*({})\s*까지\s*\.?", val(), val()));
+re!(item_ile_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(이상|초과)\s*({})\s*(이하|미만|이내|까지)(?:\s*의\s*범위\s*(?:에서|안에서|내에서))?\s*\.?", val(), val()));
+re!(item_single_bound_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(이하|미만|이내|까지|이상|초과)(?:\s*의\s*범위\s*(?:에서|안에서|내에서))?\s*\.?", val()));
 re!(final_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정한다", val(), phrase_alt(), cap_gap(60)));
 re!(obj_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt(), cap_gap(60)));
 re!(subj_rx, r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s");
@@ -327,12 +329,38 @@ fn noparen(s: &str) -> String {
     cur
 }
 
+/// 절 주어로 보기 어려운 의존명사 꼬리(`…경우에`, `…때` 등)를 거른다.
+fn plausible_subject(s: &str) -> bool {
+    const DEP: [&str; 11] = ["경우에", "경우", "때에", "때", "중", "후", "전", "데", "것", "수", "바"];
+    !DEP.iter().any(|w| s.ends_with(w))
+}
+
 fn subject_at(text: &str, pos: usize) -> Option<String> {
     let sub = &text[..pos];
-    let p1 = sub.rfind(". ").map(|i| i as isize).unwrap_or(-1);
-    let p2 = sub.rfind(".\n").map(|i| i as isize).unwrap_or(-1);
+    let p1 = sub.rfind(". ").map(|i| i as i64).unwrap_or(-1);
+    let p2 = sub.rfind(".\n").map(|i| i as i64).unwrap_or(-1);
     let st = (p1.max(p2) + 1).max(0) as usize;
     let slice = art_head_rx().sub1(&text[st..pos], "");
+    // #897: 한 문장에 주어가 둘이면(`기준은 정하고, 비율은 …`) 마지막 절의 주어를 본다.
+    let mut cut: Option<usize> = slice.rfind(',').map(|i| i + 1);
+    for pat in ["하고 ", "하여 ", "하며 ", "되고 ", "이며 ", "거나 "] {
+        if let Some(i) = slice.rfind(pat) {
+            let s = i + pat.len();
+            if cut.map(|b| s > b).unwrap_or(true) {
+                cut = Some(s);
+            }
+        }
+    }
+    if let Some(c) = cut {
+        if c < slice.len() {
+            if let Some(m) = subj_rx().match_at(&slice[c..], 0) {
+                let cand = rm_ws(&noparen(m.gs(1)));
+                if !cand.is_empty() && plausible_subject(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
     let m = subj_rx().match_at(&slice, 0)?;
     Some(rm_ws(&noparen(m.gs(1))))
 }
@@ -512,7 +540,20 @@ fn base_matches(law_pre: &str, base: &str) -> bool {
         }
         true
     } else {
-        rm_ws(pre).ends_with(base)
+        // #897: 한 글자 기준명(`율` 등)이 긴 이름 끝에서 우연히 맞지 않게 낱말 경계를 본다.
+        let p = rm_ws(pre);
+        if !p.ends_with(base) {
+            return false;
+        }
+        let bc = base.chars().count();
+        let pc = p.chars().count();
+        if bc <= 1 && pc > bc {
+            let before = p.chars().nth(pc - bc - 1).unwrap();
+            if before.is_alphanumeric() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -838,7 +879,7 @@ fn frac_j(q: &Frac) -> J {
     J::Arr(vec![J::Int(q.n.clone()), J::Int(q.d.clone())])
 }
 
-type ItemCap = (i64, String, Kind, Vec<Bound>, String, String);
+type ItemCap = (i64, String, Kind, Vec<Bound>, String, String, bool);
 
 enum ItemCapsResult {
     NotForm,
@@ -874,22 +915,46 @@ fn item_caps(head_text: &str, items: &[(i64, &str)], what: &str) -> ItemCapsResu
         let Some(iv) = item_value(t) else {
             return ItemCapsResult::Bad("itemCapShape");
         };
-        let Some(m) = item_range_rx().fullmatch(&iv.1) else {
+        // #897: `부터~까지` 외에 `이하`, `이상~이하`, `미만` 등 본문에서 읽히는 한도 형태를 받는다.
+        let (base, kind, bounds): (String, Kind, Vec<Bound>) = if let Some(m) = item_range_rx().fullmatch(&iv.1) {
+            let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(3))) else {
+                return ItemCapsResult::Bad("itemCapShape");
+            };
+            if lo.0 != hi.0 || lo.1 > hi.1 {
+                return ItemCapsResult::Bad("itemCapShape");
+            }
+            (rm_ws(m.gs(1)), lo.0, vec![(false, false, lo.1), (true, false, hi.1)])
+        } else if let Some(m) = item_ile_range_rx().fullmatch(&iv.1) {
+            let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(4))) else {
+                return ItemCapsResult::Bad("itemCapShape");
+            };
+            if lo.0 != hi.0 {
+                return ItemCapsResult::Bad("itemCapShape");
+            }
+            let lo_strict = m.gs(3) == "초과";
+            let hi_strict = m.gs(5) == "미만";
+            // #897: 뒤집힌 구간과 같은 값의 엄격 경계(빈 구간)는 한도가 아니다.
+            if lo.1 > hi.1 || (lo.1 == hi.1 && (lo_strict || hi_strict)) {
+                return ItemCapsResult::Bad("itemCapShape");
+            }
+            (rm_ws(m.gs(1)), lo.0, vec![(false, lo_strict, lo.1), (true, hi_strict, hi.1)])
+        } else if let Some(m) = item_single_bound_rx().fullmatch(&iv.1) {
+            let Some(v) = value(m.gs(2)) else {
+                return ItemCapsResult::Bad("itemCapShape");
+            };
+            let (upper, strict) = match m.gs(3) {
+                "이하" | "이내" | "까지" => (true, false),
+                "미만" => (true, true),
+                "이상" => (false, false),
+                "초과" => (false, true),
+                _ => return ItemCapsResult::Bad("itemCapShape"),
+            };
+            (rm_ws(m.gs(1)), v.0, vec![(upper, strict, v.1)])
+        } else {
             return ItemCapsResult::Bad("itemCapShape");
         };
-        let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(3))) else {
-            return ItemCapsResult::Bad("itemCapShape");
-        };
-        if lo.0 != hi.0 {
-            return ItemCapsResult::Bad("itemCapShape");
-        }
-        // #817: 뒤집힌 구간(`5억원부터 1억원까지`)은 한도가 아니다.
-        if lo.1 > hi.1 {
-            return ItemCapsResult::Bad("itemCapShape");
-        }
-        let base = rm_ws(m.gs(1));
         let pre = if base.is_empty() { String::new() } else { format!("{}의", base) };
-        out.push((code, iv.0, lo.0, vec![(false, false, lo.1), (true, false, hi.1)], iv.1, pre));
+        out.push((code, iv.0, kind, bounds, iv.1, pre, iv.2));
     }
     if out.is_empty() {
         ItemCapsResult::Bad("itemCapShape")
@@ -1009,12 +1074,12 @@ fn pair_items(
         why.push("itemMismatch".into());
         return Ok(());
     }
-    for ((code, _, kind, bounds, ctext, pre), (iv, u)) in ic.into_iter().zip(ivs.into_iter().zip(kids.into_iter())) {
+    for ((code, _, kind, bounds, ctext, pre, prov), (iv, u)) in ic.into_iter().zip(ivs.into_iter().zip(kids.into_iter())) {
         let iv = iv.unwrap();
         let vs = values(&iv.1, &pre, &[], None)?;
         match vs {
             Ok(v) if v.len() == 1 && v[0].0 == kind => {
-                if iv.2 {
+                if prov || iv.2 {
                     why.push("proviso".into());
                 }
                 let vt = strip(&tag_rx().sub(&ws1(&u.3), "")).to_string();

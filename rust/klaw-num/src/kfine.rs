@@ -42,10 +42,12 @@ pub fn money() -> &'static crate::pyre::LbRe {
     R.get_or_init(|| crate::pyre::LbRe::new(r"[\d,.]", true, &format!(r"({})\s?원", amt())))
 }
 re!(part_rx, r"(\d[\d,]*(?:\.\d+)?)\s*(천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?");
-re!(cap_rx, format!(r"({})\s?원\s*(?:이하|이내|까지)의\s*과태료", amt()));
+/// 과태료 상한 표지. #897: `미만`, `초과하지 아니하는`, `넘지 아니하는` 을 더한다.
+const UPPER_MARK: &str = r"(?:이하|이내|까지|미만|(?:[을를]\s*)?(?:초과하지|넘지)\s*(?:아니하는|않는))";
+re!(cap_rx, format!(r"({})\s?원\s*{}\s*의?\s*과태료", amt(), UPPER_MARK));
 re!(times_rx, r"(\d+)\s*배\s*(?:이내|이하|에\s*상당하는|의|[을를]?\s*(?:초과하지|넘지)\s*(?:아니하는|않는|아니하고|않고|아니한|않은)?)");
-re!(upto_rx, format!(r"({})\s?원\s*(?:이하|이내|까지)", amt()));
-re!(thresh_after, r"^\s*(?:이상|미만|초과|이하인|이내인|인\s*경우|인(?:\s|$)|을\s*초과|를\s*초과|까지(?!\s*의\s*과태료))");
+re!(upto_rx, format!(r"({})\s?원\s*{}", amt(), UPPER_MARK));
+re!(thresh_after, r"^\s*(?:이상|미만(?!\s*의?\s*과태료)|(?:[을를]\s*)?초과(?!하지\s*(?:아니하는|않는)\s*의?\s*과태료)|이하인|이내인|인\s*경우|인(?:\s|$)|까지(?!\s*의?\s*과태료))");
 re!(thresh_before, r"(?:매출|자산|총액|금액|수입|이익|소득|자본|거래|규모|가액|보증금)[^│\n]{0,12}$");
 re!(fixed_rx, format!(r"({})\s?원의\s*과태료", amt()));
 re!(sent_split, r"(?<=다)\.\s*");
@@ -358,7 +360,7 @@ fn cap_context_ok(sent: &str, m: &crate::pyre::Caps) -> bool {
     } else {
         m.end()
     };
-    let after = &sent[after_start..fwd(sent, after_start, 12)];
+    let after = &sent[after_start..fwd(sent, after_start, 24)];
     !thresh_after().is_match(after)
 }
 
@@ -444,7 +446,7 @@ pub fn table_context(table: &str, start: usize, end: usize, tl: &Lines) -> (Stri
     let le = table[end..].find('\n').map(|x| x + end).unwrap_or(table.len());
     let k = border().count(&table[ls..start]);
     if k == 0 && !border().is_search(sl(table, end, le)) {
-        return (table[back(table, start, 20)..start].to_string(), table[end..fwd(table, end, 12)].to_string());
+        return (table[back(table, start, 20)..start].to_string(), table[end..fwd(table, end, 24)].to_string());
     }
     let bsplit = border().split(&table[ls..start]);
     let mut before = bsplit.last().unwrap().to_string();
@@ -740,7 +742,14 @@ pub fn row_text(tl: &Lines, pos: usize) -> String {
             if cells.len() <= k {
                 cells.resize(k + 1, String::new());
             }
-            cells[k].push_str(strip(c));
+            // #897: 여러 줄에 걸친 칸은 줄 사이를 공백으로 이어 붙인다.
+            let part = strip(c);
+            if !part.is_empty() {
+                if !cells[k].is_empty() {
+                    cells[k].push(' ');
+                }
+                cells[k].push_str(part);
+            }
         }
     }
     cells.join(" │ ")
@@ -893,9 +902,16 @@ fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) 
         let mut end = n.end();
         let conj = n.gs(1);
         if conj == "부터" || conj == "내지" {
+            let mut end_paras: Paras = None;
+            let mut end_bad = false;
             if conj == "부터" {
                 if let Some(u) = chain_until().match_at(text, n.end()) {
                     end = u.end();
+                    // #897: `…부터 제12조제2항까지` 의 끝 항을 소비만 하고 버리지 않는다.
+                    // 항이 없으면(`…까지`) paras_at_ex 가 (None, false) 다.
+                    let (pp, bb) = paras_at_ex(text, n.end());
+                    end_paras = pp;
+                    end_bad = bb;
                 }
             }
             // #754: 역방향 범위(`제12조부터 제10조까지`)는 끝 조만 조용히 넣지 않고 표시한다.
@@ -908,7 +924,7 @@ fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) 
                 continue;
             }
             out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None, false)));
-            out.push((nxt, None, false));
+            out.push((nxt, end_paras, end_bad));
             cur = nxt;
             p = end;
             continue;
@@ -948,7 +964,7 @@ pub fn sentence_fines(text: &str) -> Vec<BigInt> {
             continue;
         }
         for (v, ms, me) in money_hits(sent) {
-            let after = &sent[me..fwd(sent, me, 12)];
+            let after = &sent[me..fwd(sent, me, 24)];
             let before = &sent[back(sent, ms, 20)..ms];
             if thresh_after().is_match(after)
                 || thresh_before().is_search(before)
@@ -1002,7 +1018,7 @@ fn local_fine_clause(cl: &str, out: &mut Vec<(BigInt, Kind)>) {
     }
     let kind = if facility().is_search(cl) && facility_misuse().is_search(cl) { Kind::Facility } else { Kind::Ordinance };
     for (v, ms, me) in money_hits(cl) {
-        let after = &cl[me..fwd(cl, me, 12)];
+        let after = &cl[me..fwd(cl, me, 24)];
         let before = &cl[back(cl, ms, 20)..ms];
         if thresh_after().is_match(after)
             || thresh_before().is_search(before)

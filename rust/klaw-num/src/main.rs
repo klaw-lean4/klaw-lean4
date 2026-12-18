@@ -3,6 +3,7 @@
 //! klaw-num caps   --laws FILE --out DIR [--no-lean] [--jobs N]
 //!                                                    kcap.run: DIR/caps.jsonl, DIR/lean/KLawC/Caps.lean, 요약 한 줄
 use klaw_num::json::{from_serde, J};
+use klaw_num::laws::Law;
 use klaw_num::{calls, kcap, kfine, read_laws};
 use rayon::prelude::*;
 use std::io::{BufRead, Write};
@@ -188,6 +189,19 @@ fn canon_ish(p: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
+/// #897: 조문이 빈 비문맥 법령만 있는 입력은 본문이 잘린 입력일 수 있으므로 빈 성공으로 끝내지 않는다.
+fn reject_empty_articles(ls: &[Law], path: &str) {
+    let non_ctx: Vec<&Law> = ls.iter().filter(|l| !l.context).collect();
+    let empty = non_ctx.iter().filter(|l| l.articles.is_empty()).count();
+    if empty > 0 {
+        eprintln!("경고: {}: 조문이 빈 비문맥 법령이 {}건 있다", path, empty);
+    }
+    if !non_ctx.is_empty() && non_ctx.iter().all(|l| l.articles.is_empty()) {
+        eprintln!("{}: 비문맥 법령의 조문이 하나도 없다(입력이 잘렸을 수 있다)", path);
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
     let mut args = std::env::args_os().skip(1).map(|a| match a.into_string() {
@@ -265,11 +279,13 @@ fn main() {
             let mut batch: Vec<Result<String, String>> = Vec::with_capacity(4096);
             let mut batch_bytes = 0usize;
             let mut buf: Vec<u8> = Vec::new();
+            let mut too_long = false;
+            let mut exhausted = false;
+            let mut eof = false;
             loop {
-                buf.clear();
-                let mut too_long = false;
-                let mut got_any = false;
-                loop {
+                // 한 줄을 모은다. 줄의 나머지를 기다리느라 멈추기 전에는 이미 끝난 줄들의 답을 내보낸다.
+                let mut complete: Option<Result<String, String>> = None;
+                while complete.is_none() && !eof {
                     let avail = match reader.fill_buf() {
                         Ok(a) => a,
                         Err(e) => {
@@ -278,45 +294,92 @@ fn main() {
                         }
                     };
                     if avail.is_empty() {
+                        eof = true;
+                        exhausted = true;
                         break;
                     }
-                    got_any = true;
-                    let (chunk, done) = match avail.iter().position(|b| *b == b'\n') {
-                        Some(k) => (&avail[..k], true),
-                        None => (avail, false),
-                    };
-                    let room = MAX_CALL_LINE_BYTES.saturating_sub(buf.len());
-                    if chunk.len() > room {
-                        too_long = true;
-                        buf.extend_from_slice(&chunk[..room]);
-                    } else {
-                        buf.extend_from_slice(chunk);
+                    let avail_len = avail.len();
+                    match avail.iter().position(|b| *b == b'\n') {
+                        Some(k) => {
+                            let chunk = &avail[..k];
+                            let room = MAX_CALL_LINE_BYTES.saturating_sub(buf.len());
+                            if chunk.len() > room {
+                                too_long = true;
+                                buf.extend_from_slice(&chunk[..room]);
+                            } else {
+                                buf.extend_from_slice(chunk);
+                            }
+                            let consumed = k + 1;
+                            reader.consume(consumed);
+                            exhausted = consumed == avail_len;
+                            if buf.last() == Some(&b'\r') {
+                                buf.pop();
+                            }
+                            complete = Some(if too_long {
+                                Err(format!("line exceeds {MAX_CALL_LINE_BYTES} bytes"))
+                            } else {
+                                match std::str::from_utf8(&buf) {
+                                    Ok(s) => Ok(s.to_string()),
+                                    Err(e) => Err(format!("UTF-8: {}", e)),
+                                }
+                            });
+                            buf.clear();
+                            too_long = false;
+                        }
+                        None => {
+                            let room = MAX_CALL_LINE_BYTES.saturating_sub(buf.len());
+                            if avail.len() > room {
+                                too_long = true;
+                                buf.extend_from_slice(&avail[..room]);
+                            } else {
+                                buf.extend_from_slice(avail);
+                            }
+                            let consumed = avail.len();
+                            reader.consume(consumed);
+                            // 다음 fill_buf 가 줄의 나머지를 기다리며 멈출 수 있다.
+                            exhausted = true;
+                            if !batch.is_empty() {
+                                process_call_batch(&pool, &batch, &mut w);
+                                batch.clear();
+                                batch_bytes = 0;
+                            }
+                        }
                     }
-                    let consumed = chunk.len() + usize::from(done);
-                    reader.consume(consumed);
-                    if done {
-                        break;
+                }
+                if let Some(line) = complete {
+                    if let Ok(s) = &line {
+                        batch_bytes += s.len();
+                    }
+                    batch.push(line);
+                    if batch.len() >= 4096 || batch_bytes >= MAX_CALL_BATCH_BYTES {
+                        process_call_batch(&pool, &batch, &mut w);
+                        batch.clear();
+                        batch_bytes = 0;
                     }
                 }
-                if !got_any {
-                    break;
-                }
-                if buf.last() == Some(&b'\r') {
-                    buf.pop();
-                }
-                batch_bytes += buf.len();
-                if too_long {
-                    batch.push(Err(format!("line exceeds {MAX_CALL_LINE_BYTES} bytes")));
-                } else {
-                    match std::str::from_utf8(&buf) {
-                        Ok(s) => batch.push(Ok(s.to_string())),
-                        Err(e) => batch.push(Err(format!("UTF-8: {}", e))),
-                    }
-                }
-                if batch.len() >= 4096 || batch_bytes >= MAX_CALL_BATCH_BYTES {
+                // 다음 읽기가 멈출 수 있으면(읽을 바이트를 다 썼으면) 미뤄 둔 묶음을 내보낸다.
+                if exhausted && !batch.is_empty() {
                     process_call_batch(&pool, &batch, &mut w);
                     batch.clear();
                     batch_bytes = 0;
+                }
+                if eof {
+                    // EOF 에서 개행 없이 끝난 마지막 줄이 남았으면 한 줄로 답한다.
+                    if !buf.is_empty() || too_long {
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                        batch.push(if too_long {
+                            Err(format!("line exceeds {MAX_CALL_LINE_BYTES} bytes"))
+                        } else {
+                            match std::str::from_utf8(&buf) {
+                                Ok(s) => Ok(s.to_string()),
+                                Err(e) => Err(format!("UTF-8: {}", e)),
+                            }
+                        });
+                        buf.clear();
+                    }
+                    break;
                 }
             }
             if !batch.is_empty() {
@@ -363,6 +426,7 @@ fn main() {
                 eprintln!("{}: 문맥 골격이 아닌 대상 법령이 하나도 없다", o.laws.as_deref().unwrap());
                 std::process::exit(1);
             }
+            reject_empty_articles(&ls, o.laws.as_deref().unwrap());
             let dir = std::path::PathBuf::from(o.out.unwrap());
             let (pairs, why) = match kcap::scan(&ls, o.jobs) {
                 Ok(x) => x,

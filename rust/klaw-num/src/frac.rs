@@ -82,7 +82,7 @@ impl Frac {
             format!("{}/{}", self.n, self.d)
         }
     }
-    /// `float(Fraction)` = 정수 나눗셈의 정확한 반올림(짝수 쪽)
+    /// `float(Fraction)` = 정확한 반올림(짝수 쪽). #897: 비정규 구간에서 두 번 반올림하지 않는다.
     pub fn to_f64(&self) -> f64 {
         if self.n.is_zero() {
             return 0.0;
@@ -90,61 +90,49 @@ impl Frac {
         let neg = self.n.is_negative();
         let n = self.n.abs();
         let d = &self.d;
-        let k: i64 = 55 + d.bits() as i64 - n.bits() as i64;
-        let (num, den) = if k >= 0 { (n << (k as usize), d.clone()) } else { (n, d << ((-k) as usize)) };
-        let (q, r) = num.div_rem(&den);
-        let extra = q.bits() as i64 - 53;
-        assert!(extra >= 1);
-        let mut m: BigInt = &q >> (extra as usize);
-        let low: BigInt = &q - (&m << (extra as usize));
-        let half: BigInt = BigInt::one() << ((extra - 1) as usize);
-        let up = match low.cmp(&half) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => !r.is_zero() || m.is_odd(),
-        };
-        if up {
-            m += 1;
-        }
-        let mut e = extra - k;
-        // 반올림으로 가수가 54비트가 되면 한 칸 접고 지수를 올린다.
-        if m.bits() > 53 {
-            m >>= 1;
-            e += 1;
-        }
-        // #867: 정규수는 비트를 직접 만들고, 비정규 구간은 최소 비정규 단위(2^-1074)로 반올림해
-        // `가수 × 2^e` 의 밑수 거듭제곱이 0 으로 떨어지는 것을 피한다.
-        if e >= -1074 {
-            let exp = e + 1075;
-            if exp >= 2047 {
-                return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
-            }
-            let frac = (&m - (BigInt::one() << 52usize)).to_u64().unwrap();
-            let v = f64::from_bits(((exp as u64) << 52) | frac);
-            return if neg { -v } else { v };
-        }
-        // e < -1074: 비정규 구간. e < -1127 이면 최소 비정규수의 절반보다 작아 0 이다.
-        if e < -1127 {
-            return if neg { -0.0 } else { 0.0 };
-        }
-        let shift = (-e - 1074) as usize;
-        let q2: BigInt = &m >> shift;
-        let rem: BigInt = &m - (&q2 << shift);
-        let half2: BigInt = BigInt::one() << (shift - 1);
-        let up2 = match rem.cmp(&half2) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => q2.is_odd(),
-        };
-        let kint = if up2 { q2 + 1 } else { q2 };
-        if kint.is_zero() {
-            return if neg { -0.0 } else { 0.0 };
-        }
-        let v = f64::from_bits(kint.to_u64().unwrap());
-        if neg {
-            -v
+        let nb = n.bits() as i64;
+        let db = d.bits() as i64;
+        let k = nb - db;
+        // e = floor(log2(n/d))
+        let e: i64 = if k >= 0 {
+            if n >= (d << (k as usize)) { k } else { k - 1 }
+        } else if (&n << ((-k) as usize)) >= *d {
+            k
         } else {
-            v
+            k - 1
+        };
+        let mag = if e > 1023 {
+            f64::INFINITY
+        } else if e >= -1022 {
+            // 정규수: 가수를 53비트로 한 번만 반올림한다.
+            let mut m = round_div_pow2(&n, d, 52 - e);
+            let mut e2 = e;
+            if m >= (BigInt::one() << 53usize) {
+                m >>= 1;
+                e2 += 1;
+            }
+            if e2 > 1023 {
+                f64::INFINITY
+            } else {
+                let exp_field = (e2 + 1023) as u64;
+                let frac = (&m - (BigInt::one() << 52usize)).to_u64().unwrap();
+                f64::from_bits((exp_field << 52) | frac)
+            }
+        } else {
+            // 비정규수: 최소 비정규 단위(2^-1074)의 정수배로 한 번만 반올림한다.
+            let kint = round_div_pow2(&n, d, 1074);
+            if kint.is_zero() {
+                0.0
+            } else {
+                // e < -1022 이므로 반올림 결과는 최대 2^52(최소 정규수)이다.
+                let bits = kint.to_u64().unwrap().min(1u64 << 52);
+                f64::from_bits(bits)
+            }
+        };
+        if neg {
+            -mag
+        } else {
+            mag
         }
     }
     pub fn from_f64(x: f64) -> Frac {
@@ -206,11 +194,20 @@ impl Frac {
                     Some('+') => (false, &ex[1..]),
                     _ => (false, ex),
                 };
-                // 지수 몸통이 지나치게 길면 큰 정수를 만들기 전에 거절한다.
-                if digit_count(body) > 7 {
+                // #897: 앞자리 0 은 세지 않고 값 기준으로 상한을 본다.
+                let mut digits = String::with_capacity(body.len());
+                for c in body.chars() {
+                    if c == '_' {
+                        continue;
+                    }
+                    let v = klaw_xml::py::decimal_value(c)?;
+                    digits.push(char::from_digit(v, 10)?);
+                }
+                let sig = digits.trim_start_matches('0');
+                if sig.len() > 6 {
                     return None;
                 }
-                let e = dec_int(body).to_usize()?;
+                let e: usize = if sig.is_empty() { 0 } else { sig.parse().ok()? };
                 // 지수에 상한이 없으면 `1e10000000` 이 기가바이트짜리 거듭제곱을 만든다(#754).
                 if e > MAX_EXP {
                     return None;
@@ -227,6 +224,27 @@ impl Frac {
             num = -num;
         }
         Some(Frac::new(num, den))
+    }
+}
+
+/// (n * 2^shift) / d 를 가장 가까운 정수로(짝수 쪽) 반올림한다.
+fn round_div_pow2(n: &BigInt, d: &BigInt, shift: i64) -> BigInt {
+    let (num, den) = if shift >= 0 {
+        (n << (shift as usize), d.clone())
+    } else {
+        (n.clone(), d << ((-shift) as usize))
+    };
+    let (q, r) = num.div_rem(&den);
+    match (&r * BigInt::from(2)).cmp(&den) {
+        Ordering::Less => q,
+        Ordering::Greater => q + 1,
+        Ordering::Equal => {
+            if q.is_even() {
+                q
+            } else {
+                q + 1
+            }
+        }
     }
 }
 
