@@ -1057,8 +1057,14 @@ fn p_days_in(y: i64, m: i64) -> i64 {
     if (1..=12).contains(&m) { D[(m - 1) as usize] } else { 0 }
 }
 
+fn p_valid((y, m, d): (i64, i64, i64)) -> bool {
+    1 <= y && (1..=12).contains(&m) && (1..=p_days_in(y, m)).contains(&d)
+}
+
 fn p_succ((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
-    if d < p_days_in(y, m) {
+    if !p_valid((y, m, d)) {
+        (0, 0, 0)
+    } else if d < p_days_in(y, m) {
         (y, m, d + 1)
     } else if m < 12 {
         (y, m + 1, 1)
@@ -1068,23 +1074,36 @@ fn p_succ((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
 }
 
 fn p_pred((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
-    if 1 < d {
+    if !p_valid((y, m, d)) {
+        (0, 0, 0)
+    } else if 1 < d {
         (y, m, d - 1)
     } else if 1 < m {
         (y, m - 1, p_days_in(y, m - 1))
-    } else {
+    } else if 1 < y {
         (y - 1, 12, 31)
+    } else {
+        (0, 0, 0)
     }
 }
 
 fn p_add_days(n: i64, mut x: (i64, i64, i64)) -> (i64, i64, i64) {
+    if n <= 0 {
+        return if p_valid(x) { x } else { (0, 0, 0) };
+    }
     for _ in 0..n {
         x = p_succ(x);
+        if x == (0, 0, 0) {
+            break;
+        }
     }
     x
 }
 
 fn p_month_end((y, m, d): (i64, i64, i64), k: i64) -> (i64, i64, i64) {
+    if k <= 0 || !p_valid((y, m, d)) {
+        return (0, 0, 0);
+    }
     let t = m - 1 + k;
     let cy = y + t.div_euclid(12);
     let cm = t.rem_euclid(12) + 1;
@@ -1093,19 +1112,37 @@ fn p_month_end((y, m, d): (i64, i64, i64), k: i64) -> (i64, i64, i64) {
 }
 
 fn p_expiry(s: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
+    if n <= 0 || !p_valid(s) {
+        return (0, 0, 0);
+    }
     if unit == "days" {
-        p_add_days((n - 1).max(0), s)
+        p_add_days(n - 1, s)
     } else {
         p_month_end(s, if unit == "months" { n } else { 12 * n })
     }
 }
 
 fn p_elapsed_day(p: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
-    p_succ(p_expiry(p_succ(p), n, unit))
+    if n <= 0 || !p_valid(p) {
+        (0, 0, 0)
+    } else {
+        p_succ(p_expiry(p_succ(p), n, unit))
+    }
 }
 
 fn p_last_day(p: (i64, i64, i64), n: i64, unit: &str, zero_hour: bool) -> (i64, i64, i64) {
-    p_expiry(if zero_hour { p } else { p_succ(p) }, n, unit)
+    let start = if !p_valid(p) {
+        (0, 0, 0)
+    } else if zero_hour {
+        p
+    } else {
+        p_succ(p)
+    };
+    p_expiry(start, n, unit)
+}
+
+fn p_before(x: (i64, i64, i64), y: (i64, i64, i64)) -> bool {
+    p_valid(x) && p_valid(y) && x < y
 }
 
 fn d8_tuple(date: &str) -> Option<(i64, i64, i64)> {
@@ -1114,7 +1151,7 @@ fn d8_tuple(date: &str) -> Option<(i64, i64, i64)> {
         let y: i64 = d[0..4].parse().ok()?;
         let m: i64 = d[4..6].parse().ok()?;
         let day: i64 = d[6..8].parse().ok()?;
-        if (1..=12).contains(&m) && (1..=p_days_in(y, m)).contains(&day) {
+        if p_valid((y, m, day)) {
             return Some((y, m, day));
         }
     }
@@ -1196,7 +1233,7 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
             None => false,
             Some(v) => flag(v, "eff_clause.proviso")?,
         };
-        if exp != eff {
+        if !(how == "elapsed" && exp == (0, 0, 0)) && exp != eff {
             let txt = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let mut msg = format!(
                 "부칙 '{}'에 따른 시행일은 {}{}인데 법령정보 시행일자는 {}이다",
@@ -1252,7 +1289,7 @@ fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) ->
         let start = if from == "시행" { eff } else { prom };
         let e0 = p_last_day(start, n, unit, false);
         let e1 = p_last_day(start, n, unit, true);
-        if e0 < b && e1 < b {
+        if p_before(e0, b) && p_before(e1, b) {
             out.push(obj(vec![
                 ("grade", s("M")),
                 ("law", s(law_id)),
@@ -1291,10 +1328,19 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
     for t in targets {
         let Some(tobj) = t.as_object() else { continue };
         let expires = ymd_from_val(tobj.get("expires").ok_or("expiry.expires")?)?;
-        if !(expires < basis) {
+        if !p_before(expires, basis) {
             continue;
         }
         let prom = ymd_from_val(tobj.get("prom").ok_or("expiry.prom")?)?;
+        let mark_ok = match tobj.get("mark") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+            Some(Value::Array(a)) if a.is_empty() => true,
+            Some(Value::String(s)) if s.is_empty() => true,
+            Some(mv) => !p_before(prom, ymd_from_val(mv)?),
+        };
+        if !mark_ok {
+            continue;
+        }
         let art = Code::from_value(tobj.get("art").ok_or("expiry.art")?)?;
         let para = Code::from_value(tobj.get("para").ok_or("expiry.para")?)?;
         let item = Code::from_value(tobj.get("item").ok_or("expiry.item")?)?;
@@ -4193,5 +4239,61 @@ mod tests {
         assert_eq!(g.files.len(), 2, "{:?}", g.files);
         assert_eq!(g.skipped.len(), 2, "{:?}", g.skipped);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn period_helpers_and_faults_reject_year_zero_and_invalid_dates_771() {
+        // 연도 0 및 달력 밖 날짜는 기준일과 기간 계산 모두에서 거부된다 (#771, Lean KLawC.Core.Period 정합)
+        assert!(d8_tuple("00000229").is_none());
+        assert!(d8_tuple("00000101").is_none());
+        assert!(parse_basis_date("0000-02-29").is_err());
+        assert!(parse_date_arg("00000101", "--date").is_err());
+
+        assert_eq!(p_succ((2024, 13, 40)), (0, 0, 0));
+        assert_eq!(p_succ((2023, 2, 30)), (0, 0, 0));
+        assert_eq!(p_pred((0, 1, 1)), (0, 0, 0));
+        assert_eq!(p_pred((1, 1, 1)), (0, 0, 0));
+        assert_eq!(p_month_end((2024, 5, 10), 0), (0, 0, 0));
+        assert_eq!(p_elapsed_day((2023, 2, 30), 1, "months"), (0, 0, 0));
+        assert_eq!(p_elapsed_day((2024, 1, 1), 0, "days"), (0, 0, 0));
+        assert_eq!(p_last_day((2024, 2, 31), 1, "months", false), (0, 0, 0));
+        assert_eq!(p_last_day((2024, 2, 31), 1, "months", true), (0, 0, 0));
+        assert!(!p_before((0, 0, 0), (2026, 12, 18)));
+        assert!(!p_before((0, 2, 29), (2026, 12, 18)));
+
+        // 무효한 공포일·시행일·만료일이 정규화되어 Lean Periods.lean 에서 깨지는 결함으로 나가지 않아야 한다
+        let bad_eff = serde_json::json!({
+            "prom": [0, 0, 0],
+            "eff": [0, 0, 0],
+            "form": "elapsed",
+            "n": 6,
+            "unit": "months",
+            "text": "공포 후 6개월이 경과한 날부터 시행한다",
+            "valid": {"from": "시행", "n": 2, "unit": "years", "text": "시행일부터 2년간 효력을 가진다"}
+        });
+        assert!(period_faults_for_law("000001", "시험법", &bad_eff, "20261218").unwrap().is_empty());
+
+        let bad_prom = serde_json::json!({
+            "prom": [2023, 2, 30],
+            "eff": [2023, 3, 31],
+            "form": "elapsed",
+            "n": 1,
+            "unit": "months",
+            "text": "공포 후 1개월이 경과한 날부터 시행한다"
+        });
+        assert!(period_faults_for_law("000002", "시험법", &bad_prom, "20261218").unwrap().is_empty());
+
+        let bad_exp = serde_json::json!({
+            "targets": [{
+                "art": 1000,
+                "para": 0,
+                "item": 0,
+                "expires": [0, 2, 29],
+                "prom": [2020, 1, 1],
+                "mark": null,
+                "quote": "0000년 2월 29일까지 효력을 가진다."
+            }]
+        });
+        assert!(expiry_faults_for_law("000003", "시험법", &bad_exp, "20261218").unwrap().is_empty());
     }
 }

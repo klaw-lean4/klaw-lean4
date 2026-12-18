@@ -97,7 +97,7 @@ theorem FineA.over (f : FineA) (h : f.ok = false) : ∀ c ∈ f.auths, c < f.amo
     simp [this] at h
   exact Nat.lt_of_not_le (fun hle => this ⟨c, hc, hle⟩)
 
-/-- 목록 전체가 이내라는 Bool 판정에서, 각 금액마다 그것을 덮는 근거 상한이 있다는 명제를 얻는다. -/
+/-- 목록 전체가 이내라는 Bool 판정에서, 각 금액마다 0이거나 그것을 덮는 근거 상한이 있다는 명제를 얻는다. -/
 theorem FineA.all_within (fs : List FineA) (h : fs.all FineA.ok = true) :
     ∀ f ∈ fs, f.amount = 0 ∨ ∃ c ∈ f.auths, f.amount ≤ c := by
   intro f hf

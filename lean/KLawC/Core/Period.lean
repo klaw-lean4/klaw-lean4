@@ -41,9 +41,9 @@ def pred (x : Day) : Day :=
   else if 1 < x.m then ⟨x.y, x.m - 1, daysIn x.y (x.m - 1)⟩
   else if 1 < x.y then ⟨x.y - 1, 12, 31⟩ else ⟨0, 0, 0⟩
 
-/-- n 일 뒤. -/
+/-- n 일 뒤. 무효 날짜는 `⟨0, 0, 0⟩` 으로 거부한다 (#771). -/
 def addDays : Nat → Day → Day
-  | 0, x => x
+  | 0, x => if !x.valid then ⟨0, 0, 0⟩ else x
   | n + 1, x => addDays n (succ x)
 
 /-- k 개월 뒤의 "해당한 날". 그 달에 그 날이 없을 수 있다(날 번호는 그대로 둔다).
@@ -57,9 +57,9 @@ inductive Span where
   | days | months | years
 deriving DecidableEq, Repr
 
-/-- 제160조②③: 기산일 `s` 부터 `k` 개월 기간의 말일. -/
+/-- 제160조②③: 기산일 `s` 부터 `k` 개월 기간의 말일. `k = 0` 이나 무효 날짜는 `⟨0, 0, 0⟩` 으로 거부한다 (#771). -/
 def monthEnd (s : Day) (k : Nat) : Day :=
-  if !s.valid then ⟨0, 0, 0⟩
+  if k == 0 || !s.valid then ⟨0, 0, 0⟩
   else
     let c := shiftMonths s k
     if c.d ≤ daysIn c.y c.m then pred c else ⟨c.y, c.m, daysIn c.y c.m⟩
@@ -72,8 +72,10 @@ def expiry (s : Day) (n : Nat) (u : Span) : Day :=
     | .months => monthEnd s n
     | .years => monthEnd s (12 * n)
 
-/-- 제157조: 사건이 일어난 날 `p`. 오전 영시부터 시작하는 기간(`zeroHour`)이 아니면 다음 날부터 센다. -/
-def start (p : Day) (zeroHour : Bool) : Day := if zeroHour then p else succ p
+/-- 제157조: 사건이 일어난 날 `p`. 오전 영시부터 시작하는 기간(`zeroHour`)이 아니면 다음 날부터 센다.
+무효 날짜는 `⟨0, 0, 0⟩` 으로 거부한다 (#771). -/
+def start (p : Day) (zeroHour : Bool) : Day :=
+  if !p.valid then ⟨0, 0, 0⟩ else if zeroHour then p else succ p
 
 /-- "p 후 n 단위가 경과한 날": 초일을 빼고 센 기간의 말일 다음 날 (`n = 0` 은 무효 날짜 `⟨0, 0, 0⟩`). -/
 def elapsedDay (p : Day) (n : Nat) (u : Span) : Day :=
@@ -157,7 +159,12 @@ theorem succ_pred (x : Day) (h : x.valid = true) (hy : 1 < x.y ∨ 1 < x.m ∨ 1
 
 theorem addDays_succ (n : Nat) (x : Day) : succ (addDays n x) = addDays n (succ x) := by
   induction n generalizing x with
-  | zero => rfl
+  | zero =>
+    by_cases hv : x.valid = true
+    · simp [addDays, hv, succ_valid x hv]
+    · have hvf : x.valid = false := Bool.eq_false_iff.mpr hv
+      have h0 : (⟨0, 0, 0⟩ : Day).valid = false := by decide
+      simp [addDays, succ, hvf, h0]
   | succ k ih => simp [addDays, ih]
 
 /-- 일 단위: "공포 후 n일이 경과한 날"은 공포일의 n+1일 뒤. -/
@@ -227,6 +234,9 @@ example :
     elapsedDay ⟨2024, 13, 1⟩ 30 .days = ⟨0, 0, 0⟩ ∧
     expiry ⟨2024, 2, 31⟩ 1 .months = ⟨0, 0, 0⟩ ∧
     lastDay ⟨2024, 2, 31⟩ 1 .months false = ⟨0, 0, 0⟩ ∧
-    lastDay ⟨2024, 2, 31⟩ 1 .months true = ⟨0, 0, 0⟩ := by decide
+    lastDay ⟨2024, 2, 31⟩ 1 .months true = ⟨0, 0, 0⟩ ∧
+    addDays 0 ⟨2024, 13, 40⟩ = ⟨0, 0, 0⟩ ∧
+    monthEnd ⟨2024, 5, 10⟩ 0 = ⟨0, 0, 0⟩ ∧
+    start ⟨2024, 2, 30⟩ true = ⟨0, 0, 0⟩ := by decide
 
 end KLawC.Period

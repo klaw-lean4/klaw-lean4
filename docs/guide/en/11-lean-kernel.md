@@ -51,8 +51,8 @@ keywords:
 - **`Core/Refs.lean`**: `Art`, `ATree`, `Law`, `Ref`, `Art.matches` (supporting `mok`, paragraph-less items, deleted paragraphs, source survival), `Ref.spec`, `Ref.ok`, `Ref.ok_sound`, and monomorphic constructors (`mkP2`, `cA`, `appA`, etc.) to skip typeclass overhead in large generated files.
 - **`Core/Deontic.lean`**: `Mod`, `opposed`, `Norm`, `Val`, `Norm.applies`, `clash`, `ofList`, `subsets`. General theorems: `clash_all`, `clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`, `applies_congr`, and `consistent_of_check` (finite `2^|A|` enumeration).
 - **`Core/Arith.lean`**: `Iv` (intervals with `loOpen`/`hiOpen`), `Iv.mem`, `Iv.memQ`, `Iv.meet`, `Iv.isEmptyNat`/`Iv.isEmptyQ` (the open adjacent interval `(0, 1)` is empty over naturals, not rationals), `disjoint_sound`, `disjointQ_sound`; plus `KLawC.Typing.Clause` and `wellTyped`.
-- **`Core/Farkas.lean`**: `Lin`, `comb`, `check`, `check_sound`, and `example_deadline_clash`.
-- **`Core/Fine.lean`**: `Fine`, `Fine.ok`, `Fine.all_within`, `Fine.over`.
+- **`Core/Farkas.lean`**: `Lin`, `comb`, `check` (requiring multiplier length to match constraint count), `check_sound`, and `example_deadline_clash`.
+- **`Core/Fine.lean`**: `Fine`/`FineA`, `Fine.ok`/`FineA.ok` (treating zero amount as compliant even with an empty authority list), `Fine.all_within`/`FineA.all_within`, `Fine.over`/`FineA.over`.
 - **`Core/Bracket.lean`**: `Row`, `Row.scaled`, `Row.wf`, `adjacent`, `agreeAt`, `Table.ok`, `Table.ok_sound`, `jump_sound`, `gap_sound`.
 - **`Core/Cap.lean`**: `Item`, `Item.wf`, `Item.within`, `Item.ok`, `all_ok`, `over_upper`, `under_lower`.
 - **`Core/Deleg.lean`** (#205): `isInfix`, `isInfix_iff` (`isInfix p t = true ↔ ∃ s u, t = s ++ p ++ u`), `marks` (delegation markers per rank), `Item`, `Item.verdict` (`exact`/`misplaced`/`drift`/`noDeleg`), and the soundness theorems `exact_sound`, `misplaced_sound`, `drift_sound`, `noDeleg_sound`. Generated `Delegs.lean` closes `verdict = …` by `decide +kernel` for each finding; cutting the provision text out of the XML stays outside the kernel.

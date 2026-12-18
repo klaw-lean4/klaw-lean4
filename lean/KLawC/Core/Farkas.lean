@@ -37,6 +37,7 @@ def comb : List Nat → List Lin → List Int × Int
     (addv (smul k c.a) r.1, k * c.b + r.2)
   | _, _ => ([], 0)
 
+/-- 승수 길이가 제약 수와 같고, 결합 제약의 모든 변수 계수가 0이며 상수항이 음수인가 (#771). -/
 def check (ks : List Nat) (cs : List Lin) : Bool :=
   decide (ks.length == cs.length) &&
     let r := comb ks cs
