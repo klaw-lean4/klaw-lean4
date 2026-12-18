@@ -1506,10 +1506,16 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
                 return false;
             }
         }
-        // resolved·conflicts 는 기록 건수와 정확히 대조해 부분 절단도 거부한다 (#826 재리뷰).
-        // conflict_groups 는 coverage.json 에 기록 건수가 없어 0건 여부만 본다:
-        // 충돌이 있으면 그룹이 있어야 하고, 충돌이 없으면 그룹도 없어야 한다.
-        // 그룹 파일의 부분 절단(0건이 아닌 절단)은 이 검사로 잡지 못한다.
+        // resolved·conflicts·conflict_groups 는 기록 건수와 정확히 대조해
+        // 부분 절단(0건이 아닌 절단)도 거부한다 (#826 재리뷰).
+        // conflict_groups 기록이 없는 옛 산출물은 아래 충돌 합과의
+        // 0건 여부 대조만으로 본다. 기록이 있는데 음수·타입 오류면 거부한다.
+        if let Some(exp_cg) = cov.get("conflict_groups") {
+            match exp_cg.as_i64().filter(|&n| n >= 0) {
+                Some(n) if cgroups_n as i64 == n => {}
+                _ => return false,
+            }
+        }
         if let Some(exp_res) = cov.get("resolved").and_then(Value::as_i64) {
             if resolved_n as i64 != exp_res {
                 return false;
@@ -3035,6 +3041,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("farkas_conflicts".into(), st["farkas_conflicts"].clone());
         o.insert("typing_candidates".into(), json!(ntyping));
         o.insert("penalty_targets".into(), pst.clone());
+        o.insert("conflict_groups".into(), st["conflict_groups"].clone());
         o.insert("group_size".into(), st["group_size"].clone());
         o.insert("capped_pairs".into(), st["capped_pairs"].clone());
         o.insert("conflict_group_schema".into(), b.env.pv("group_schema").clone());
@@ -7035,6 +7042,7 @@ mod tests {
                 "definition_conflicts": 0,
                 "farkas_conflicts": 0,
                 "resolved": 0,
+                "conflict_groups": 0,
                 "conflicts": {}
             })).unwrap(),
         ).unwrap();
@@ -7073,21 +7081,27 @@ mod tests {
         fs::write(dir.join("resolved.jsonl"), b"{\"ok\":true}\n").unwrap();
         fs::write(dir.join("conflicts.jsonl"), b"{\"ok\":true}\n").unwrap();
         fs::write(dir.join("conflict_groups.jsonl"), b"{\"ok\":true}\n").unwrap();
-        let cov = |resolved: i64, conflicts: Value| {
+        let cov = |resolved: i64, conflicts: Value, groups: Value| {
             fs::write(
                 dir.join("coverage.json"),
                 serde_json::to_vec(&json!({
                     "units": 3, "parsed": 3, "typing_candidates": 1,
                     "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
-                    "resolved": resolved, "conflicts": conflicts
+                    "resolved": resolved, "conflicts": conflicts, "conflict_groups": groups
                 })).unwrap(),
             ).unwrap();
         };
-        cov(2, json!({"A/x": 2}));
+        cov(2, json!({"A/x": 2}), json!(1));
         assert!(!outputs_ready(&dir, false, false, false), "resolved·conflicts 2건 기록에 1줄만 있으면 부분 절단 거부");
-        cov(1, json!({"A/x": 1}));
+        cov(1, json!({"A/x": 1}), json!(2));
+        assert!(!outputs_ready(&dir, false, false, false), "conflict_groups 2건 기록에 1줄만 있으면 부분 절단 거부");
+        cov(1, json!({"A/x": 1}), json!(-1));
+        assert!(!outputs_ready(&dir, false, false, false), "conflict_groups 음수 기록은 거부");
+        cov(1, json!({"A/x": 1}), json!("1"));
+        assert!(!outputs_ready(&dir, false, false, false), "conflict_groups 타입 오류 기록은 거부");
+        cov(1, json!({"A/x": 1}), json!(1));
         assert!(outputs_ready(&dir, false, false, false), "기록 건수와 줄 수가 맞으면 통과");
-        cov(1, json!({"A/x": i64::MAX, "B/y": 1}));
+        cov(1, json!({"A/x": i64::MAX, "B/y": 1}), json!(1));
         assert!(!outputs_ready(&dir, false, false, false), "conflicts 합산 오버플로는 패닉·랩 없이 거부");
         fs::write(
             dir.join("summary.json"),
@@ -7098,7 +7112,7 @@ mod tests {
                 "expiry": {"targets": i64::MAX, "unmarked": 0, "skipped": {"s": 1}}
             })).unwrap(),
         ).unwrap();
-        cov(1, json!({"A/x": 1}));
+        cov(1, json!({"A/x": 1}), json!(1));
         assert!(!outputs_ready(&dir, false, false, false), "faults·expiry 합산 오버플로는 패닉·랩 없이 거부");
         let _ = fs::remove_dir_all(&dir);
     }
