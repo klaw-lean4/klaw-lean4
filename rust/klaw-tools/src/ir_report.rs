@@ -2284,18 +2284,6 @@ pub fn run(args: &[String]) -> i32 {
             let mut out: Option<PathBuf> = None;
             let mut i = 1;
             while i < args.len() {
-                if seen_opts.contains(&args[i].as_str()) {
-                    eprintln!("ir-report render: {} 가 중복됐습니다", args[i]);
-                    return 2;
-                }
-                seen_opts.push(match args[i].as_str() {
-                    "--date" => "--date",
-                    "--days" => "--days",
-                    "--github" => "--github",
-                    "--findings" => "--findings",
-                    "--comment-file" => "--comment-file",
-                    _ => "",
-                });
                 match args[i].as_str() {
                     "--repo" => {
                         repo = match take_val(args, i, "--repo") {
@@ -2356,7 +2344,8 @@ pub fn run(args: &[String]) -> i32 {
             }
             let take_val = |args: &[String], idx: usize, flag: &str| -> Result<String, i32> {
                 match args.get(idx + 1) {
-                    Some(v) if !v.is_empty() && !v.starts_with("--") => Ok(v.clone()),
+                    // 단일 대시 플래그(-h 등)도 옵션 값으로 흡수하지 않는다 (#904).
+                    Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
                     _ => {
                         eprintln!("ir-report render: {flag} 뒤에 값이 필요합니다");
                         Err(2)
@@ -2374,6 +2363,18 @@ pub fn run(args: &[String]) -> i32 {
             let mut comment_file: Option<PathBuf> = None;
             let mut i = 2;
             while i < args.len() {
+                if seen_opts.contains(&args[i].as_str()) {
+                    eprintln!("ir-report render: {} 가 중복됐습니다", args[i]);
+                    return 2;
+                }
+                seen_opts.push(match args[i].as_str() {
+                    "--date" => "--date",
+                    "--days" => "--days",
+                    "--github" => "--github",
+                    "--findings" => "--findings",
+                    "--comment-file" => "--comment-file",
+                    _ => "",
+                });
                 match args[i].as_str() {
                     "--date" => {
                         let raw = match take_val(args, i, "--date") {
