@@ -211,7 +211,7 @@ corpus-build(runner) ── corpus-<스냅샷> ──▶ KLAW_OUT_ROOT ── co
 - `corpus-publish.sh` 는 `build_status.json` 의 `result` 가 `ok` 인 가장 최근 빌드만 골라, 목적지 안 스테이징 폴더에 복사한 뒤 rename 으로 교체한다. 빌드 중 부분 상태나 부분 복사가 `corpus-*` 이름으로 보이지 않는다.
 - 목적지의 `build_status.json` 해시가 원본과 같으면 건너뛰고, 복사 도중 원본이 바뀌면 게시를 포기한다. 다음 타이머 실행이 다시 시도한다.
 - 경로는 환경변수로 준다: `KLAW_CORPUS_SRC_ROOT`(corpus-build 출력), `KLAW_CORPUS_DEST_ROOT`(동기화 빌드 폴더), `KLAW_SYNC_LOCK`(선택, 동기화 잠금 파일). 서버 경로는 저장소에 적지 않는다.
-- 동기화 타이머보다 자주(예: 15분) 사용자 타이머로 돌린다. 할 일이 없으면 바로 끝난다. 복사는 빌드 한 번에 한 번만 일어나고, 디스크 부하를 줄이려면 유닛에 `Nice`·`IOSchedulingClass=idle` 을 건다.
+- 동기화 타이머보다 자주(예: 15분) 사용자 타이머로 돌린다. 할 일이 없으면 바로 끝난다. 복사는 빌드 한 번에 한 번만 일어나고, 디스크 부하를 줄이려면 유닛에 `Nice`·낮은 `IOSchedulingPriority`(idle 은 빌드와 겹치면 굶는다) 을 건다.
 - 시험: `bash ops/server/tests/test_corpus_publish.sh`
 
 ## 코퍼스 빌드가 돌지 않을 때
