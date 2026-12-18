@@ -92,20 +92,43 @@ fn starts_new_block(trimmed: &str) -> bool {
     false
 }
 
+/// 인용 접두(`>`, 중첩 포함)의 깊이와 접두를 뗀 내용을 돌려준다.
+/// 펜스·HTML 주석 상태는 열린 인용 깊이를 함께 기록해야 인용이 끝난 뒤 본문으로 새지 않는다.
+fn quote_depth(line: &str) -> (usize, &str) {
+    let mut depth = 0usize;
+    let mut rest = line;
+    loop {
+        let lead = rest.bytes().take_while(|&b| b == b' ').count();
+        if lead > 3 {
+            break;
+        }
+        let after_lead = &rest[lead..];
+        if let Some(after) = after_lead.strip_prefix('>') {
+            depth += 1;
+            rest = after.strip_prefix(' ').unwrap_or(after);
+        } else {
+            break;
+        }
+    }
+    (depth, rest)
+}
+
 /// 멘션으로 세지 않는 글(펜스·주석·블록 인용·들여쓴 코드 블록·HTML 속성·링크)을 지운다.
 ///
 /// GitHub 은 닫히지 않은 HTML 주석을 문서 끝까지 감추고, 블록 인용 문단의 다음 줄을
 /// 인용의 연속 줄로 보고(`> 인용` 다음 줄 `@alice`), 빈 줄 없이 이어지는 들여쓰기는
 /// 코드 블록이 아니라 문단의 연속 줄로 본다.
 pub fn strip_non_mentions(body: &str) -> String {
-    static LINK_RE: OnceLock<Regex> = OnceLock::new();
-    let link_re = LINK_RE.get_or_init(|| {
-        Regex::new(r"\]\([^)]*\)|<https?://[^>]*>|https?://\S+").expect("valid link regex")
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| {
+        Regex::new(r"<https?://[^>]*>|https?://\S+").expect("valid url regex")
     });
 
     let mut kept: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
-    let mut in_comment = false;
+    // 펜스·주석이 열린 인용 깊이까지 기록한다. 인용 안에서 열린 펜스·주석은
+    // 인용이 끝나면 함께 끝나고, 본문 펜스는 인용 줄로 닫히지 않는다.
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut in_comment: Option<usize> = None;
     let mut inline_tick: Option<usize> = None;
     let mut quote_lazy = false;
     let mut code_block = false;
@@ -115,44 +138,67 @@ pub fn strip_non_mentions(body: &str) -> String {
         let mut line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.trim().is_empty() {
             // 문단 경계에서는 인라인 코드 쌍을 이어 붙이지 않는다.
+            // 인용 안에서 열린 펜스·미닫힘 주석도 인용과 함께 끝난다.
             inline_tick = None;
             quote_lazy = false;
             code_block = false;
             blank_before = true;
+            if fence.is_some_and(|(_, _, d)| d > 0) {
+                fence = None;
+            }
+            if in_comment.is_some_and(|d| d > 0) {
+                in_comment = None;
+            }
             kept.push(String::new());
             continue;
         }
-        if let Some((fch, flen)) = fence {
-            if is_fence_close(line, fch, flen) {
+        let (depth, probe) = quote_depth(line);
+        let mut fence_just_ended = false;
+        if let Some((fch, flen, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
+                // 인용이 끝나면 그 안의 펜스도 끝난다. 이 줄은 인용의 연속 줄이 아니다.
                 fence = None;
+                fence_just_ended = true;
+                quote_lazy = false;
+            } else {
+                if depth == fdepth && is_fence_close(probe, fch, flen) {
+                    fence = None;
+                }
+                continue;
             }
-            continue;
         }
         // HTML 주석 안에서는 펜스 표시를 펜스로 읽지 않는다.
-        if in_comment {
-            match line.find("-->") {
-                Some(p) => {
-                    in_comment = false;
-                    line = &line[p + 3..];
-                    if line.trim().is_empty() {
-                        inline_tick = None;
-                        quote_lazy = false;
-                        code_block = false;
-                        blank_before = true;
-                        kept.push(String::new());
-                        continue;
+        if let Some(cdepth) = in_comment {
+            if cdepth > 0 && depth < cdepth {
+                // 인용 안에서 열린 미닫힘 주석은 인용 밖 본문을 지우지 않는다.
+                in_comment = None;
+            } else {
+                match line.find("-->") {
+                    Some(p) => {
+                        in_comment = None;
+                        line = &line[p + 3..];
+                        if line.trim().is_empty() {
+                            inline_tick = None;
+                            quote_lazy = false;
+                            code_block = false;
+                            blank_before = true;
+                            kept.push(String::new());
+                            continue;
+                        }
                     }
+                    None => continue,
                 }
-                None => continue,
             }
         }
-        if let Some((ch, len)) = fence_open_delim(line) {
-            fence = Some((ch, len));
+        let (depth, probe) = quote_depth(line);
+        if let Some((ch, len)) = fence_open_delim(probe) {
+            fence = Some((ch, len, depth));
             inline_tick = None;
             blank_before = false;
             continue;
         }
-        let cleaned = scrub_comments_and_code_spans(line, &mut in_comment, &mut inline_tick);
+        let cleaned =
+            scrub_comments_and_code_spans(line, &mut in_comment, depth, &mut inline_tick);
         let line = cleaned.as_str();
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -162,13 +208,13 @@ pub fn strip_non_mentions(body: &str) -> String {
             kept.push(String::new());
             continue;
         }
-        if line.trim_start().starts_with('>') {
+        if quote_depth(line).0 > 0 {
             quote_lazy = true;
             blank_before = false;
             inline_tick = None;
             continue;
         }
-        if quote_lazy && !starts_new_block(trimmed) {
+        if quote_lazy && !fence_just_ended && !starts_new_block(trimmed) {
             // 인용 문단의 lazy 연속 줄.
             blank_before = false;
             continue;
@@ -193,24 +239,192 @@ pub fn strip_non_mentions(body: &str) -> String {
     }
     let text = kept.join("\n");
     let text = strip_inline_and_html(&text);
-    link_re.replace_all(&text, " ").into_owned()
+    let text = strip_link_destinations(&text);
+    url_re.replace_all(&text, " ").into_owned()
+}
+
+/// 링크 목적지(`[글](목적지)`)만 지운다. 여는 `[` 짝이 없거나 목적지 모양이
+/// 링크가 아닌 괄호 구간(수식·설명 괄호·여러 줄 구간)은 본문 그대로 둔다.
+fn strip_link_destinations(s: &str) -> String {
+    fn inner(s: &str, depth: usize) -> String {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let ch = s[i + 1..].chars().next().unwrap();
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'[' && depth < 64 {
+                if let Some(close) = matching_bracket(s, i) {
+                    if bytes.get(close + 1) == Some(&b'(') {
+                        if let Some(end) = link_destination_end(s, close + 1) {
+                            out.push('[');
+                            out.push_str(&inner(&s[i + 1..close], depth + 1));
+                            out.push_str("] ");
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+    inner(s, 0)
+}
+
+/// `[` 에 짝이 되는 `]` 위치. 중첩 대괄호와 이스케이프를 센다.
+fn matching_bracket(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `(` 에서 시작하는 링크 목적지의 끝(닫는 `)` 다음) 위치.
+/// 목적지는 꺾쇠 형태이거나 공백 없는 토큰(균형 잡힌 괄호 허용)이고,
+/// 선택 제목(`"..."`·`'...'`·`(...)`)이 붙을 수 있다. 빈 줄이 끼면 링크가 아니다.
+fn link_destination_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open + 1;
+    // 공백은 줄바꿈 하나까지만 건너뛴다. 빈 줄이 끼면 문단이 끊겨 링크가 아니다.
+    let skip_ws = |mut j: usize| -> Option<usize> {
+        let mut newlines = 0usize;
+        while let Some(&b) = bytes.get(j) {
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                j += 1;
+            } else if b == b'\n' {
+                newlines += 1;
+                if newlines > 1 {
+                    return None;
+                }
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        Some(j)
+    };
+    i = skip_ws(i)?;
+    if bytes.get(i) == Some(&b'<') {
+        // 꺾쇠 목적지: 안에 개행·`<`·이스케이프 없는 `>` 가 없어야 한다.
+        i += 1;
+        loop {
+            match bytes.get(i) {
+                None | Some(b'\n') | Some(b'<') => return None,
+                Some(b'\\') => i += 2,
+                Some(b'>') => {
+                    i += 1;
+                    break;
+                }
+                Some(_) => i += 1,
+            }
+        }
+    } else if bytes.get(i) != Some(&b')') {
+        // 맨 목적지: 공백·제어문자에서 끝나고 괄호는 균형이 맞아야 한다.
+        let mut parens = 0usize;
+        let start = i;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b' ' || b == b'\t' || b == b'\n' || b < 0x20 {
+                break;
+            }
+            if b == b'(' {
+                parens += 1;
+            } else if b == b')' {
+                if parens == 0 {
+                    break;
+                }
+                parens -= 1;
+            }
+            i += 1;
+        }
+        if i == start || parens != 0 {
+            return None;
+        }
+    }
+    i = skip_ws(i)?;
+    // 선택 제목
+    if let Some(&q) = bytes.get(i) {
+        if q == b'"' || q == b'\'' || q == b'(' {
+            let close = if q == b'(' { b')' } else { q };
+            i += 1;
+            loop {
+                match bytes.get(i) {
+                    None => return None,
+                    Some(b'\n') => {
+                        // 제목 안 줄바꿈은 되지만 빈 줄은 안 된다.
+                        let mut j = i + 1;
+                        while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'\n') {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    Some(b'\\') => i += 2,
+                    Some(&b) if b == close => {
+                        i += 1;
+                        break;
+                    }
+                    Some(&b) if q == b'(' && b == b'(' => return None,
+                    Some(_) => i += 1,
+                }
+            }
+            i = skip_ws(i)?;
+        }
+    }
+    if bytes.get(i) == Some(&b')') {
+        Some(i + 1)
+    } else {
+        None
+    }
 }
 
 /// `<!-- ... -->` 주석을 지우되 인라인 코드 안의 표시는 건드리지 않는다.
 /// 인라인 코드 쌍은 문단 안에서 여러 줄에 걸칠 수 있다.
 fn scrub_comments_and_code_spans(
     line: &str,
-    in_comment: &mut bool,
+    in_comment: &mut Option<usize>,
+    depth: usize,
     inline_tick: &mut Option<usize>,
 ) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     loop {
-        if *in_comment {
+        if in_comment.is_some() {
             match line[i..].find("-->") {
                 Some(p) => {
-                    *in_comment = false;
+                    *in_comment = None;
                     i += p + 3;
                     out.push(' ');
                     continue;
@@ -261,7 +475,7 @@ fn scrub_comments_and_code_spans(
             continue;
         }
         if line[i..].starts_with("<!--") {
-            *in_comment = true;
+            *in_comment = Some(depth);
             i += 4;
             out.push(' ');
             continue;
@@ -635,51 +849,68 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     // 서명은 끝자락에 온다. 다만 사람이 서명을 인용하고 자기 글을 이어 쓰는 글은
     // 에이전트 글이 아니므로, 인용된 서명은 그 줄이 마지막 내용 줄일 때만 저자 서명으로 본다.
     let lines: Vec<&str> = body.lines().collect();
-    // 펜스(인용 펜스는 인용 안에서만 닫힘)·들여쓴 코드 블록·HTML 주석 안에 적은 서명은 저자 서명이 아니다.
-    let mut fence: Option<(char, usize, bool)> = None;
-    let mut in_comment = false;
+    // 펜스·들여쓴 코드 블록·HTML 주석 안에 적은 서명은 저자 서명이 아니다.
+    // 펜스·주석이 열린 인용 깊이까지 기록한다. 인용 안 펜스·주석은 인용이 끝나면
+    // 함께 끝나고, 본문 펜스는 인용 줄(`> ``` `)로 닫히지 않는다.
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut in_comment: Option<usize> = None;
     let mut inline_tick: Option<usize> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut hidden: Vec<bool> = vec![false; lines.len()];
     for (k, &raw_line) in lines.iter().enumerate() {
-        let (probe, quoted) = line_without_quotes_info(raw_line);
-        if let Some((fch, flen, fquoted)) = fence {
-            if fquoted && !quoted {
+        let (depth, probe) = quote_depth(raw_line);
+        if probe.trim().is_empty() {
+            inline_tick = None;
+            if fence.is_some_and(|(_, _, d)| depth < d) {
+                fence = None;
+            }
+            if in_comment.is_some_and(|d| depth < d) {
+                in_comment = None;
+            } else if in_comment.is_some() {
+                hidden[k] = true;
+            }
+            if fence.is_none() {
+                prev_blank = true;
+            }
+            continue;
+        }
+        if let Some((fch, flen, fdepth)) = fence {
+            if fdepth > 0 && depth < fdepth {
                 fence = None;
             } else {
                 hidden[k] = true;
-                if is_fence_close(probe, fch, flen) {
+                if depth == fdepth && is_fence_close(probe, fch, flen) {
                     fence = None;
                 }
                 prev_blank = false;
                 continue;
             }
         }
-        if probe.trim().is_empty() {
-            inline_tick = None;
-            if in_comment {
+        if let Some(cdepth) = in_comment {
+            if cdepth > 0 && depth < cdepth {
+                in_comment = None;
+            } else {
                 hidden[k] = true;
-            }
-            prev_blank = true;
-            continue;
-        }
-        if in_comment {
-            hidden[k] = true;
-            if let Some(p) = probe.find("-->") {
-                in_comment = false;
-                let rest = &probe[p + 3..];
-                if !rest.trim().is_empty() {
-                    let mut sub_tick = None;
-                    let cleaned =
-                        scrub_comments_and_code_spans(rest, &mut in_comment, &mut sub_tick);
-                    if !in_comment && !cleaned.trim().is_empty() {
-                        hidden[k] = false;
+                if let Some(p) = probe.find("-->") {
+                    in_comment = None;
+                    let rest = &probe[p + 3..];
+                    if !rest.trim().is_empty() {
+                        let mut sub_tick = None;
+                        let cleaned = scrub_comments_and_code_spans(
+                            rest,
+                            &mut in_comment,
+                            depth,
+                            &mut sub_tick,
+                        );
+                        if in_comment.is_none() && !cleaned.trim().is_empty() {
+                            hidden[k] = false;
+                        }
                     }
                 }
+                prev_blank = false;
+                continue;
             }
-            prev_blank = false;
-            continue;
         }
         if in_indented {
             if raw_line.starts_with("    ") || raw_line.starts_with('\t') {
@@ -691,7 +922,7 @@ pub fn is_agent(login: &str, body: &str) -> bool {
         }
         if let Some((ch, len)) = fence_open_delim(probe) {
             hidden[k] = true;
-            fence = Some((ch, len, quoted));
+            fence = Some((ch, len, depth));
             inline_tick = None;
             prev_blank = false;
             continue;
@@ -703,7 +934,8 @@ pub fn is_agent(login: &str, body: &str) -> bool {
             prev_blank = false;
             continue;
         }
-        let cleaned = scrub_comments_and_code_spans(probe, &mut in_comment, &mut inline_tick);
+        let cleaned =
+            scrub_comments_and_code_spans(probe, &mut in_comment, depth, &mut inline_tick);
         if cleaned.trim().is_empty() {
             hidden[k] = true;
         }
@@ -728,23 +960,6 @@ pub fn is_agent(login: &str, body: &str) -> bool {
     false
 }
 
-fn line_without_quotes_info(mut line: &str) -> (&str, bool) {
-    let mut quoted = false;
-    loop {
-        let lead = line.bytes().take_while(|&b| b == b' ').count();
-        if lead > 3 {
-            break;
-        }
-        let rest = &line[lead..];
-        if let Some(after) = rest.strip_prefix('>') {
-            quoted = true;
-            line = after.strip_prefix(' ').unwrap_or(after);
-        } else {
-            break;
-        }
-    }
-    (line, quoted)
-}
 
 pub fn audit_posts(posts: &[Post]) -> Value {
     let mut cnt: BTreeMap<(String, String), (u64, u64, Vec<String>)> = BTreeMap::new();
@@ -1092,7 +1307,7 @@ fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>
         pageInfo{hasNextPage endCursor} nodes{author{__typename login} body url submittedAt updatedAt}}}}}";
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
-    let mut seen_cursors = std::collections::BTreeSet::new();
+    let mut seen_cursors: std::collections::BTreeSet<String> = Default::default();
     loop {
         let mut cmd = Command::new("gh");
         cmd.args([
@@ -1127,16 +1342,26 @@ fn gh_graphql_reviews(owner: &str, name: &str, number: u64) -> Result<Vec<Value>
         if !has_next {
             break;
         }
-        if let Some(ref c) = next {
-            if !seen_cursors.insert(c.clone()) {
-                return Err(format!(
-                    "GraphQL 리뷰 페이지네이션 endCursor 가 반복됨: {c}"
-                ));
-            }
-        }
-        cursor = next;
+        // 같은 커서가 반복되거나 쪽이 끝없이 이어지면 무한 루프 대신 오류로 끝낸다.
+        cursor = Some(advance_cursor(&mut seen_cursors, next)?);
     }
     Ok(out)
+}
+
+/// 다음 쪽 커서를 검증한다. 이미 본 커서 반복과 쪽 상한 초과는 오류다.
+fn advance_cursor(
+    seen: &mut std::collections::BTreeSet<String>,
+    next: Option<String>,
+) -> Result<String, String> {
+    const MAX_PAGES: usize = 1000;
+    let next = next.ok_or_else(|| "hasNextPage 가 true 인데 endCursor 가 없음".to_string())?;
+    if seen.len() >= MAX_PAGES {
+        return Err(format!("GraphQL 리뷰 쪽이 {MAX_PAGES}쪽을 넘음"));
+    }
+    if !seen.insert(next.clone()) {
+        return Err("GraphQL 리뷰 커서가 반복됨".to_string());
+    }
+    Ok(next)
 }
 
 fn collect(repo: &str, since: i64) -> Result<Collection, String> {
@@ -1496,6 +1721,107 @@ mod tests {
             "someone",
             "본문\n\n> _Generated by [Claude Code](https://claude.ai/code)_\n\n동의합니다."
         ));
+    }
+
+    #[test]
+    fn quoted_fence_and_comment_do_not_hide_body_signature_or_mentions() {
+        // 인용 안 펜스가 인용 뒤 본문 서명을 숨기지 않는다.
+        assert!(is_agent(
+            "someone",
+            "> ```\n> code\n\n_Generated by Muse_"
+        ));
+        // 본문 펜스 안의 인용 펜스 줄이 펜스를 조기 종료하지 않는다.
+        assert!(!is_agent(
+            "someone",
+            "```\n> ```\n_Generated by Muse_\n```"
+        ));
+        // 인용 안 미닫힘 주석이 인용 밖 멘션·서명을 지우지 않는다.
+        assert_eq!(
+            extract_mentions("> <!-- 미닫힘\n\n@alice 확인"),
+            vec!["alice"]
+        );
+        assert!(is_agent(
+            "someone",
+            "> <!-- 미닫힘\n\n_Generated by Muse_"
+        ));
+        // 인용 밖 미닫힘 주석은 문서 끝까지 숨긴다(기존 동작 유지).
+        assert!(extract_mentions("<!-- 미닫힘\n\n@alice").is_empty());
+        // 인용 문단 안 미닫힘 주석의 lazy 연속 줄은 인용 안이다.
+        assert_eq!(
+            extract_mentions("> 인용 <!-- 미닫힘\n@alice\n\n@bob"),
+            vec!["bob"]
+        );
+        // 인용 펜스 뒤 인용 없는 줄은 연속 줄이 아니라 본문이다.
+        assert_eq!(
+            extract_mentions("> ```\n> code\n@alice 확인"),
+            vec!["alice"]
+        );
+    }
+
+    #[test]
+    fn non_link_parentheses_keep_mentions_but_link_destinations_drop() {
+        // 여는 `[` 짝이 없는 괄호 구간은 링크가 아니다.
+        assert_eq!(extract_mentions("설명 ]( @alice ) 끝"), vec!["alice"]);
+        assert_eq!(extract_mentions("수식 f(x, @alice) 끝"), vec!["alice"]);
+        // 여러 줄에 걸친 `](` … `)` 구간도 링크가 아니다.
+        assert_eq!(
+            extract_mentions("설명 ](\n@alice\n) 끝"),
+            vec!["alice"]
+        );
+        // 공백이 든 비링크 구간도 그대로 둔다.
+        assert_eq!(
+            extract_mentions("[설명](앞 @alice 뒤)"),
+            vec!["alice"]
+        );
+        // 실제 링크 목적지·제목 안 멘션은 세지 않고, 링크 글 안 멘션은 센다.
+        assert!(extract_mentions("[설명](https://example.com/@alice)").is_empty());
+        assert!(extract_mentions("[설명](https://example.com \"제목 @alice\")").is_empty());
+        assert!(extract_mentions("[설명](<https://example.com/@alice>)").is_empty());
+        assert_eq!(
+            extract_mentions("[@alice 확인](https://example.com)"),
+            vec!["alice"]
+        );
+        // 이스케이프된 대괄호는 링크가 아니고, 상대 목적지 링크는 숨긴다.
+        assert_eq!(extract_mentions("\\[참고](@alice)"), vec!["alice"]);
+        assert!(extract_mentions("[참고](@alice)").is_empty());
+        // 줄바꿈 하나로 갈린 목적지는 링크지만 빈 줄이 끼면 아니다.
+        assert!(extract_mentions("[참고](\n@alice\n)").is_empty());
+        assert_eq!(
+            extract_mentions("[참고](\n\n@alice)"),
+            vec!["alice"]
+        );
+        // 중첩 이미지 목적지도 지운다.
+        assert!(extract_mentions("[![그림](https://example.com/@alice.png)](https://example.com)").is_empty());
+    }
+
+    #[test]
+    fn html_attribute_apostrophe_does_not_swallow_tag_end() {
+        // 따옴표 없는 속성값 안 아포스트로피 뒤의 멘션은 속성 안이라 세지 않는다.
+        assert!(extract_mentions("<span title=don't data-x=@alice>본문</span>").is_empty());
+        // 태그가 제대로 끝나면 본문 멘션은 센다.
+        assert_eq!(
+            extract_mentions("<span title=don't>@alice</span>"),
+            vec!["alice"]
+        );
+        // `=` 뒤 인용 속성값 안 `>` 는 태그 끝이 아니다.
+        assert!(extract_mentions("<span title=\"a > @alice\">본문</span>").is_empty());
+        assert!(extract_mentions("<span title = 'a > @alice'>본문</span>").is_empty());
+        // 따옴표 없는 값 안 `=` 뒤 따옴표도 인용이 아니다.
+        assert_eq!(
+            extract_mentions("<span title=a='x>@alice</span>"),
+            vec!["alice"]
+        );
+    }
+
+    #[test]
+    fn graphql_cursor_repeat_and_page_cap_are_errors() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert_eq!(
+            advance_cursor(&mut seen, Some("c1".into())).unwrap(),
+            "c1"
+        );
+        assert!(advance_cursor(&mut seen, Some("c1".into())).is_err());
+        assert!(advance_cursor(&mut seen, None).is_err());
     }
 
     #[test]

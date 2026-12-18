@@ -807,6 +807,9 @@ fn check_source_path(root: &Path, s: &str) -> Result<(), String> {
 
 fn check_sources(root: &Path, chapters: &BTreeMap<String, Vec<Chapter>>) -> Vec<String> {
     let mut errors = Vec::new();
+    // gitignore 판정은 후보를 모아 한 번에 한다. 등장 위치는 오류 보고용으로 남긴다.
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    let mut occurrences: Vec<(String, String)> = Vec::new();
     for lang in LANGS {
         if let Some(list) = chapters.get(lang) {
             for c in list {
@@ -829,12 +832,94 @@ fn check_sources(root: &Path, chapters: &BTreeMap<String, Vec<Chapter>>) -> Vec<
                     }
                     if let Err(e) = check_source_path(root, s) {
                         errors.push(format!("{}: sources 경로 {s:?}: {e}", c.file));
+                        continue;
                     }
+                    candidates.insert(s.clone());
+                    occurrences.push((c.file.clone(), s.clone()));
                 }
             }
         }
     }
+    // gitignore 에 걸려 추적되지 않는 sources 는 커밋 변경 목록에도 `--affected` 에도
+    // 나타나지 않아 신선도를 영원히 놓친다. 판정 자체가 실패해도 통과로 만들지 않는다.
+    match ignored_sources(root, &candidates) {
+        Ok(ignored) => {
+            for (file, s) in &occurrences {
+                if ignored.contains(s) {
+                    errors.push(format!(
+                        "{file}: sources 경로가 gitignore 에 걸려 추적되지 않음: {s}"
+                    ));
+                }
+            }
+        }
+        Err(e) => errors.push(format!("sources gitignore 판정 실패: {e}")),
+    }
     errors
+}
+
+/// 후보 중 gitignore 규칙에 걸려 추적되지 않는 경로 집합.
+/// 강제 추가로 추적 중인 파일은 변경이 보이므로 무시된 것으로 세지 않는다(`--no-index` 금지).
+/// 종료 코드 0(일부 무시됨)과 1(전부 아님)은 정상이고, 그 밖은 판정 실패다.
+fn ignored_sources(
+    root: &Path,
+    candidates: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // 디렉터리 패턴(`build/`)은 끝 슬래시가 있어야 걸리므로 디렉터리 후보는 두 모양으로 묻는다.
+    let mut queries: Vec<(String, String)> = Vec::new();
+    for s in candidates {
+        queries.push((s.clone(), s.clone()));
+        if root.join(s).is_dir() {
+            queries.push((format!("{s}/"), s.clone()));
+        }
+    }
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .args(["check-ignore", "-z", "--stdin"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git check-ignore 실행 실패: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload: Vec<u8> = queries
+            .iter()
+            .flat_map(|(q, _)| q.bytes().chain(std::iter::once(0)))
+            .collect();
+        stdin
+            .write_all(&payload)
+            .map_err(|e| format!("git check-ignore 입력 실패: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git check-ignore 실행 실패: {e}"))?;
+    match out.status.code() {
+        Some(0) | Some(1) => {
+            let by_query: std::collections::HashMap<&str, &str> = queries
+                .iter()
+                .map(|(q, orig)| (q.as_str(), orig.as_str()))
+                .collect();
+            let mut ignored = BTreeSet::new();
+            for field in out.stdout.split(|&b| b == 0) {
+                if field.is_empty() {
+                    continue;
+                }
+                let q = String::from_utf8_lossy(field);
+                if let Some(orig) = by_query.get(q.as_ref()) {
+                    ignored.insert((*orig).to_string());
+                }
+            }
+            Ok(ignored)
+        }
+        code => Err(format!(
+            "git check-ignore 가 종료 상태 {code:?} 로 끝남: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
 }
 
 fn build_index(chapters: &BTreeMap<String, Vec<Chapter>>) -> Value {
@@ -963,7 +1048,8 @@ fn build_toc(index: &Value) -> String {
     rows.join("\n")
 }
 
-/// 한 줄에서 인라인 코드 스팬(`...`)을 같은 바이트 길이의 공백으로 가린다.
+/// 텍스트 구간에서 인라인 코드 스팬(`...`)을 같은 바이트 길이의 공백으로 가린다.
+/// 코드 스팬은 문단 안에서 줄을 넘을 수 있으므로 구간 단위로 본다.
 fn mask_inline_code_same_len(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = bytes.to_vec();
@@ -1005,12 +1091,29 @@ fn mask_inline_code_same_len(line: &str) -> String {
 }
 
 /// 코드 블록(펜스·인용 펜스·들여쓰기)과 인라인 코드 스팬 밖에서 `needle` 이 나오는 바이트 위치를 모두 돌려준다.
+/// 인라인 코드 스팬은 문단 안에서 줄을 넘을 수 있어, 빈 줄·코드 블록으로 끊기는 연속 구간을 한 번에 가린다.
 fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
+    fn collect_segment(
+        text: &str,
+        segment: &mut Option<(usize, usize)>,
+        needle: &str,
+        out: &mut Vec<usize>,
+    ) {
+        if let Some((start, end)) = segment.take() {
+            let masked = mask_inline_code_same_len(&text[start..end]);
+            let mut search = 0usize;
+            while let Some(p) = masked[search..].find(needle) {
+                out.push(start + search + p);
+                search += p + needle.len();
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut fence: Option<(char, usize, bool)> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
     let mut offset = 0usize;
+    let mut segment: Option<(usize, usize)> = None;
     for line in text.split_inclusive('\n') {
         let content = line.strip_suffix('\n').unwrap_or(line);
         let content = content.strip_suffix('\r').unwrap_or(content);
@@ -1019,6 +1122,7 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
             if fquoted && !quoted {
                 fence = None;
             } else {
+                collect_segment(text, &mut segment, needle, &mut out);
                 if is_fence_close(bq, c, want) {
                     fence = None;
                 }
@@ -1030,6 +1134,7 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
         if in_indented {
             if content.trim().is_empty() || content.starts_with("    ") || content.starts_with('\t')
             {
+                collect_segment(text, &mut segment, needle, &mut out);
                 offset += line.len();
                 prev_blank = content.trim().is_empty();
                 continue;
@@ -1037,6 +1142,7 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
             in_indented = false;
         }
         if let Some((c, n)) = fence_open_delim(bq) {
+            collect_segment(text, &mut segment, needle, &mut out);
             fence = Some((c, n, quoted));
             offset += line.len();
             prev_blank = false;
@@ -1046,20 +1152,27 @@ fn marker_positions_outside_fences(text: &str, needle: &str) -> Vec<usize> {
             && !content.trim().is_empty()
             && (content.starts_with("    ") || content.starts_with('\t'))
         {
+            collect_segment(text, &mut segment, needle, &mut out);
             in_indented = true;
             offset += line.len();
             prev_blank = false;
             continue;
         }
-        prev_blank = content.trim().is_empty();
-        let masked = mask_inline_code_same_len(content);
-        let mut search = 0usize;
-        while let Some(p) = masked[search..].find(needle) {
-            out.push(offset + search + p);
-            search += p + needle.len();
+        if content.trim().is_empty() {
+            // 문단 경계에서는 코드 스팬을 이어 붙이지 않는다.
+            collect_segment(text, &mut segment, needle, &mut out);
+            prev_blank = true;
+            offset += line.len();
+            continue;
+        }
+        prev_blank = false;
+        match &mut segment {
+            Some((_, end)) => *end = offset + line.len(),
+            None => segment = Some((offset, offset + line.len())),
         }
         offset += line.len();
     }
+    collect_segment(text, &mut segment, needle, &mut out);
     out
 }
 
@@ -1109,10 +1222,10 @@ fn guide_files(dir: &Path, what: &str) -> Result<Vec<(String, PathBuf)>, String>
             };
             let path = ent.path();
             let meta =
-                fs::symlink_metadata(&path).map_err(|e| format!("{what}/{rel} 확인 실패: {e}"))?;
+                fs::symlink_metadata(&path).map_err(|e| format!("{what}{rel} 확인 실패: {e}"))?;
             if meta.file_type().is_symlink() {
                 return Err(format!(
-                    "{what}/{rel}: 심볼릭 링크는 PDF 원문 입력에 넣을 수 없음"
+                    "{what}{rel}: 심볼릭 링크는 PDF 원문 입력에 넣을 수 없음"
                 ));
             }
             if meta.file_type().is_dir() {
@@ -1120,8 +1233,9 @@ fn guide_files(dir: &Path, what: &str) -> Result<Vec<(String, PathBuf)>, String>
             } else if meta.file_type().is_file() {
                 out.push((rel, path));
             } else {
+                // FIFO·소켓·장치 파일은 읽으면 멈추거나 엉뚱한 바이트가 해시에 들어간다.
                 return Err(format!(
-                    "{what}/{rel}: 일반 파일이 아닌 특수 파일은 PDF 원문 입력에 넣을 수 없음"
+                    "{what}{rel}: 일반 파일이 아닌 항목(FIFO·소켓·장치 등)은 PDF 원문 입력에 넣을 수 없음"
                 ));
             }
         }
@@ -2426,6 +2540,7 @@ mod tests {
     #[test]
     fn sources_must_be_normalized_repo_relative_paths() {
         let root = valid_root("712-src");
+        init_repo(&root);
         let p = root.join("docs/guide/ko/01-intro.md");
         for bad in ["./README.md", "README.md/", "../outside.txt", "/etc/hosts"] {
             fs::write(
@@ -2518,6 +2633,7 @@ mod tests {
     #[test]
     fn toc_markers_must_be_one_pair_in_order() {
         let root = valid_root("712-toc-mark");
+        init_repo(&root);
         let readme = root.join("docs/guide/README.md");
         fs::write(
             &readme,
@@ -3173,6 +3289,73 @@ mod tests_878 {
                 .any(|m| m.contains("같은 실제 파일") || m.contains("하드 링크")),
             "{issues:?}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitignored_sources_are_rejected_but_tracked_or_untracked_pass() {
+        let root = make_root("src-gitignore");
+        fs::write(root.join(".gitignore"), "ignored.txt\nbuild/\n").unwrap();
+        fs::write(root.join("ignored.txt"), "x\n").unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/x.txt"), "x\n").unwrap();
+        fs::write(root.join("new.rs"), "fn x() {}\n").unwrap();
+        init_repo(&root);
+        let set_sources = |src: &str| {
+            write_chapter(&root, "ko", "01-intro.md", "소개", &[src], &["소개"]);
+            write_chapter(&root, "en", "01-intro.md", "Intro", &[src], &["intro"]);
+            let (c, _e) = load_chapters(&root);
+            check_sources(&root, &c)
+        };
+        let errs = set_sources("ignored.txt");
+        assert!(errs.iter().any(|e| e.contains("gitignore")), "{errs:?}");
+        let errs = set_sources("build");
+        assert!(errs.iter().any(|e| e.contains("gitignore")), "{errs:?}");
+        // 무시되지 않은 미추적 새 파일은 `--affected` 가 보므로 정상이다.
+        assert!(set_sources("new.rs").is_empty());
+        // 강제 추가로 추적 중이면 변경이 보이므로 통과한다.
+        git_run(&root, &["add", "-f", "ignored.txt"]);
+        assert!(set_sources("ignored.txt").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toc_markers_inside_multiline_code_span_are_ignored() {
+        // 여러 줄 코드 스팬 안 표지만 있으면 표지가 없는 것이다.
+        let only_example =
+            "# 안내\n\n설명 `예시 시작\n<!-- guide-toc:start -->\n<!-- guide-toc:end -->\n예시 끝` 입니다.\n";
+        assert!(!check_toc_markers(only_example).is_empty());
+        assert_eq!(replace_toc(only_example, "| 1 | 새 |"), only_example);
+        // 실제 표지 쌍과 다줄 코드 스팬 예시가 함께 있으면 예시는 건드리지 않는다.
+        let mixed = "# 안내\n\n<!-- guide-toc:start -->\n옛\n<!-- guide-toc:end -->\n\n설명 `예시\n<!-- guide-toc:start -->\n끝` 입니다.\n";
+        assert!(check_toc_markers(mixed).is_empty());
+        let replaced = replace_toc(mixed, "| 1 | 새 |");
+        assert!(replaced.contains("| 1 | 새 |"), "{replaced}");
+        assert!(
+            replaced.contains("설명 `예시\n<!-- guide-toc:start -->\n끝`"),
+            "{replaced}"
+        );
+        // 닫는 백틱이 없거나 빈 줄로 끊기면 표지는 실제 표지다.
+        let unclosed = "# 안내\n\n설명 `열림\n<!-- guide-toc:start -->\n<!-- guide-toc:end -->\n";
+        assert!(check_toc_markers(unclosed).is_empty());
+        let split = "# 안내\n\n설명 `열림\n\n<!-- guide-toc:start -->\n<!-- guide-toc:end -->\n\n닫힘`\n";
+        assert!(check_toc_markers(split).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guide_files_reject_fifo_and_socket() {
+        let root = make_root("guide-special");
+        let fifo = root.join("docs/guide/ko/pipe");
+        let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(st.success());
+        let err = source_hash(&root, "ko").unwrap_err();
+        assert!(err.contains("일반 파일이 아닌"), "{err}");
+        fs::remove_file(&fifo).unwrap();
+        let sock = root.join("docs/guide/tools/sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = source_hash(&root, "ko").unwrap_err();
+        assert!(err.contains("일반 파일이 아닌"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 
