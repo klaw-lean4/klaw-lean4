@@ -1,0 +1,152 @@
+//! 스냅샷 파일 쓰기·경로 조립의 공통 경계 (#767).
+//!
+//! - `atomic_write` 는 같은 디렉터리의 고유한 임시 파일을 `O_EXCL` 로 열어 쓰고 fsync 한 뒤
+//!   rename 한다. 고정 `.part` 이름을 쓰지 않으므로 같은 스냅샷에 두 프로세스가 겹쳐도 서로의
+//!   임시 파일을 덮지 않고, 미리 만들어 둔 심볼릭 링크를 따라가 링크 대상을 절삭하지 않는다.
+//! - `is_safe_serial` / `safe_body_path` 는 일련번호를 단일 경로 컴포넌트로만 쓴다.
+
+use anyhow::{anyhow, Context, Result};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `path` 와 같은 디렉터리에 두는 고유 임시 파일 경로. 이름 앞에 점을 붙여 목록에서 숨긴다.
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".to_string());
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = format!(".{name}.{}.{seq}.tmp", std::process::id());
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp),
+        _ => PathBuf::from(tmp),
+    }
+}
+
+/// 같은 디렉터리 임시 파일에 쓰고 fsync 한 뒤 rename 한다. 실패하면 임시 파일을 지운다.
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let part = unique_temp_path(path);
+    let res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .with_context(|| format!("create temp {}", part.display()))?;
+        f.write_all(data)
+            .with_context(|| format!("write temp {}", part.display()))?;
+        f.sync_all()
+            .with_context(|| format!("fsync temp {}", part.display()))?;
+        drop(f);
+        std::fs::rename(&part, path)
+            .with_context(|| format!("rename {} -> {}", part.display(), path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+/// 하드링크(불가하면 복사)로 `src` 를 `dst` 에 원자적으로 놓는다. 임시 이름은 고유하다.
+#[allow(dead_code)]
+pub fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    let tmp = unique_temp_path(dst);
+    let res = (|| -> Result<()> {
+        if std::fs::hard_link(src, &tmp).is_err() {
+            std::fs::copy(src, &tmp)
+                .with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
+        }
+        std::fs::rename(&tmp, dst)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// 본문 파일명(`<serial>.xml`)으로 안전하게 쓸 수 있는 단일 경로 컴포넌트인지 검사한다 (#635).
+pub fn is_safe_serial(s: &str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
+        return false;
+    }
+    if s.chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    let mut comps = Path::new(s).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// `body_dir` 하위 `<serial>.xml` 경로를 안전하게 조립한다. 경로 탈출 시 오류를 반환한다 (#635).
+pub fn safe_body_path(body_dir: &Path, serial: &str) -> Result<PathBuf> {
+    if !is_safe_serial(serial) {
+        return Err(anyhow!("unsafe serial path component: '{serial}'"));
+    }
+    Ok(body_dir.join(format!("{serial}.xml")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_fetch_fsutil_{tag}_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_write_does_not_follow_preseeded_symlink_part() {
+        let dir = tmpdir("symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        let target = dir.join("out.xml");
+        // 예전 구현이 쓰던 고정 임시 파일 이름 자리에 심볼릭 링크를 미리 둔다.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, dir.join("out.xml.part")).unwrap();
+
+        atomic_write(&target, b"new contents").unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file_and_leaves_no_part() {
+        let dir = tmpdir("replace");
+        let target = dir.join("status.json");
+        std::fs::write(&target, b"old").unwrap();
+        atomic_write(&target, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"a\":1}");
+        assert!(!dir.join("status.json.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_serial_rejects_traversal_and_separators() {
+        assert!(!is_safe_serial("../evil"));
+        assert!(!is_safe_serial("a/b"));
+        assert!(!is_safe_serial(r"a\b"));
+        assert!(!is_safe_serial(""));
+        assert!(is_safe_serial("253527_20270101"));
+        assert!(safe_body_path(Path::new("/tmp/body"), "../../evil").is_err());
+    }
+}

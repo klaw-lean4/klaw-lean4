@@ -30,7 +30,8 @@ pub fn i(v: &Value, k: &str) -> i128 {
 /// n.get(k, []) 의 문자열 목록
 pub fn str_list(v: &Value, k: &str) -> Vec<String> {
     match v.get(k) {
-        None | Some(Value::Null) => Vec::new(),
+        None => Vec::new(),
+        Some(Value::Null) => panic!("{k} 가 null 이다 (목록이어야 한다)"),
         Some(Value::Array(a)) => a.iter().map(|x| as_str(x, k).to_string()).collect(),
         Some(x) => panic!("{k} 가 목록이 아니다: {x}"),
     }
@@ -70,7 +71,9 @@ pub fn ksem_label(v: &Value) -> String {
                 sec.to_string()
             };
             if truthy(v.get("para")) {
-                out.push_str(&format!(" 문단 {}", int_of(&v["para"], "para")));
+                let para = int_of(&v["para"], "para");
+                assert!(para > 0, "para 가 양수가 아니다: {para}");
+                out.push_str(&format!(" 문단 {para}"));
             }
             return out;
         }
@@ -81,17 +84,57 @@ pub fn ksem_label(v: &Value) -> String {
         out.push_str(&format!("의{r}"));
     }
     if truthy(v.get("para")) {
-        out.push_str(&format!(" 제{}항", int_of(&v["para"], "para")));
+        let para = int_of(&v["para"], "para");
+        assert!(para > 0, "para 가 양수가 아니다: {para}");
+        out.push_str(&format!(" 제{para}항"));
     }
     if truthy(v.get("item")) {
-        out.push_str(&format!(" 제{}호", Integer::div_floor(&int_of(&v["item"], "item"), &1000)));
+        let item = int_of(&v["item"], "item");
+        assert!(item > 0, "item 이 양수가 아니다: {item}");
+        let (q, r) = item.div_mod_floor(&1000);
+        if r != 0 {
+            out.push_str(&format!(" 제{q}호의{r}"));
+        } else {
+            out.push_str(&format!(" 제{q}호"));
+        }
     }
     out
 }
 
 pub fn label_art(art: i128) -> String {
+    // 별표·서식 등 큰 조 코드는 ksem_label 과 같은 표기를 쓴다 (#758)
+    if art >= 100_000_000 {
+        let sec = match art / 100_000_000 {
+            1 => "주문",
+            2 => "판결요지",
+            3 => "결정요지",
+            4 => "재결요지",
+            5 => "회답",
+            6 => "별표",
+            7 => "서식",
+            8 => "부록",
+            _ => "",
+        };
+        if !sec.is_empty() {
+            let n = art % 100_000_000;
+            if n == 0 {
+                return sec.to_string();
+            }
+            let (q, r) = n.div_mod_floor(&1000);
+            return if r != 0 { format!("{sec} {q}의{r}") } else { format!("{sec} {q}") };
+        }
+    }
     let (q, r) = art.div_mod_floor(&1000);
     if r != 0 { format!("제{q}조의{r}") } else { format!("제{q}조") }
+}
+
+/// 참거짓 칸은 bool 이어야 한다. 문자열 "false" 같은 값이 참으로 접히지 않게 한다 (#758).
+pub fn bool_field(v: &Value, k: &str) -> bool {
+    match v.get(k) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(x) => panic!("{k} 가 참거짓이 아니다: {x}"),
+    }
 }
 
 /// text[:n] (코드포인트 단위)

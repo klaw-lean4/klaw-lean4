@@ -6,6 +6,8 @@
 (`ksem/klawc.py`)가 쓰는 파일 모양 그대로 냅니다. 파이썬과 키, 키 순서, 값, 형, 줄 순서까지 같습니다.
 
 결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+지원 범위는 Unix 입니다(파일 잠금 `flock`·`read_exact_at` 사용, 비Unix 에서는 `compile_error` 로 드러납니다).
+샤드 파일이 네 종류 모두 없어도 레코드 0건인 입력으로 보아 빈 산출물을 내되, 부재 종류를 `check_stats.json` 의 `missing_shard_kinds` 에 남기고 경고를 찍습니다(샤드 디렉터리 자체가 없으면 실패). 규범 레코드의 `expired` 는 생산자 표기인 `[연, 월, 일]` 배열과 `YYYY-MM-DD`·`YYYYMMDD` 문자열을 받아 실제 날짜인지 검사하고 `YYYY-MM-DD` 로 정규화합니다.
 
 ## 옮긴 것
 

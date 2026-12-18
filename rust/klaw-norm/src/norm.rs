@@ -1,7 +1,7 @@
 //! check_norm_shard 와 그 도우미(resolved, ref_points_to, cited_parent_arts, deleg_basis, covers_detail, brief …) 포팅.
 use crate::py::{arr, dumps, js, pyre, py_strip, strip_all_ws, truthy, Obj};
 use crate::qty::{iv_intersect, iv_sub, iv_witness_nat, qual_template, quantities_ex, Iv, Win};
-use crate::rec::{dumps_get, field, get_truthy, head_chars, i, int_of, ksem_label, s, str_list};
+use crate::rec::{bool_field, dumps_get, field, get_truthy, head_chars, i, int_of, ksem_label, s, str_list};
 use crate::shard::{Grouped, Kind};
 use num_bigint::BigInt;
 use regex::Regex;
@@ -351,6 +351,57 @@ fn is_pos(m: &str) -> bool {
     m == "OBL" || m == "PERM"
 }
 
+/// 알 수 없는 양상은 부정 쪽으로 접지 않고 드러낸다 (#758)
+fn check_modal(m: &str) {
+    assert!(matches!(m, "OBL" | "PERM" | "PROH" | "NOPOWER"), "알 수 없는 mod: {m:?}");
+}
+
+/// expired 는 생산자(klaw-rec `expiry_of`)가 내는 `[연, 월, 일]` 배열이 기본 표기이고,
+/// 문자열 `YYYY-MM-DD`·`YYYYMMDD` 도 받아 같은 날짜로 정규화한다. 실제 날짜가 아니거나
+/// 다른 꼴이면(문자열 "false" 포함) 참으로 접지 않고 드러낸다 (#758).
+fn check_expired(v: &Value) -> Option<String> {
+    fn real_date(y: i64, m: i64, day: i64) -> String {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        assert!(
+            (1..=9999).contains(&y) && (1..=12).contains(&m) && day >= 1 && day <= dim[(m - 1) as usize],
+            "expired 가 실제 날짜가 아니다: [{y}, {m}, {day}]"
+        );
+        format!("{y:04}-{m:02}-{day:02}")
+    }
+    match v.get("expired") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => {
+            let parts: Vec<i64> = a
+                .iter()
+                .map(|x| x.as_i64().unwrap_or_else(|| panic!("expired 배열 원소가 정수가 아니다: {x}")))
+                .collect();
+            assert_eq!(parts.len(), 3, "expired 배열 길이가 3 이 아니다: {a:?}");
+            Some(dumps(&Value::String(real_date(parts[0], parts[1], parts[2]))))
+        }
+        Some(Value::String(d)) => {
+            let digits: Vec<&str> = if d.is_ascii() && d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' {
+                d.split('-').collect()
+            } else if d.is_ascii() && d.len() == 8 {
+                vec![&d[0..4], &d[4..6], &d[6..8]]
+            } else {
+                panic!("expired 가 날짜 문자열이 아니다: {d:?}");
+            };
+            assert!(
+                digits.iter().all(|x| x.bytes().all(|b| b.is_ascii_digit())),
+                "expired 가 날짜 문자열이 아니다: {d:?}"
+            );
+            let (y, m, day): (i64, i64, i64) = (
+                digits[0].parse().unwrap(),
+                digits[1].parse().unwrap(),
+                digits[2].parse().unwrap(),
+            );
+            Some(dumps(&Value::String(real_date(y, m, day))))
+        }
+        Some(x) => panic!("expired 가 날짜가 아니다: {x}"),
+    }
+}
+
 impl Norm {
     pub fn new(v: Value) -> Norm {
         let r = rx();
@@ -369,22 +420,22 @@ impl Norm {
         let qual = str_list(&v, "qual");
         let text = s(&v, "text").to_string();
         let modal = s(&v, "mod").to_string();
-        let law_name = match field(&v, "law_name") {
-            Value::String(x) => x.clone(),
-            Value::Null => String::new(),
-            x => panic!("law_name 이 문자열이 아니다: {x}"),
-        };
+        check_modal(&modal);
+        let law_name = s(&v, "law_name").to_string();
         let deleg: Vec<String> = match v.get("deleg") {
+            None => Vec::new(),
             Some(Value::Array(a)) => a
                 .iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .filter(|s| !s.is_empty())
+                .map(|x| match x.as_str() {
+                    Some(s) if !s.is_empty() => s.to_string(),
+                    _ => panic!("deleg 원소가 비어 있지 않은 문자열이 아니다: {x}"),
+                })
                 .collect(),
-            _ => Vec::new(),
+            Some(x) => panic!("deleg 가 목록이 아니다: {x}"),
         };
         let level = i(&v, "level");
         let fit = has_matching_fit_cond(&conds, level, &law_name);
-        let anaph = r.anaph.is_match(&text) && !get_truthy(&v, "anaph_res");
+        let anaph = r.anaph.is_match(&text) && !bool_field(&v, "anaph_res");
         let brief = Obj::new()
             .raw("law", &dumps(field(&v, "law_name")))
             .s("art", &ksem_label(&v))
@@ -394,8 +445,20 @@ impl Norm {
             .raw("exempt", &dumps(field(&v, "excs")))
             .s("text", head_chars(&text, 240))
             .end();
-        let sig = format!("{}\u{0}{}\u{0}{}", modal, dumps(field(&v, "conds")), dumps(field(&v, "excs")));
-        let obj_raw = if get_truthy(&v, "obj_raw") { Some(dumps(&v["obj_raw"])) } else { None };
+        // 서명은 조건·예외 집합으로 만든다. 순서·중복 표기 차이로 같은 서명이 갈라지지 않게 한다 (#758).
+        let mut cond_set: Vec<String> = conds.iter().map(|(c, ng)| format!("{}{}", if *ng { "¬" } else { "" }, js(c))).collect();
+        cond_set.sort();
+        cond_set.dedup();
+        let mut exc_set: Vec<String> = excs.iter().map(|e| js(e)).collect();
+        exc_set.sort();
+        exc_set.dedup();
+        let sig = format!("{}\u{0}{}\u{0}{}", modal, cond_set.join(","), exc_set.join(","));
+        let obj_raw = match v.get("obj_raw") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(x)) if !x.is_empty() => Some(dumps(&v["obj_raw"])),
+            Some(Value::String(_)) => None,
+            Some(x) => panic!("obj_raw 가 문자열이 아니다: {x}"),
+        };
         let qual_info = std::cell::OnceCell::new();
         let para = v.get("para").map_or(0, |p| int_of(p, "para"));
         let item = v.get("item").map_or(0, |p| int_of(p, "item"));
@@ -422,8 +485,12 @@ impl Norm {
             qual_json: dumps_get(&v, "qual", "[]"),
             qual,
             qual_info,
-            readings: int_of(field(&v, "readings"), "readings"),
-            truncated: get_truthy(&v, "truncated"),
+            readings: {
+                let r = int_of(field(&v, "readings"), "readings");
+                assert!(r >= 1, "readings 가 1 이상이 아니다: {r}");
+                r
+            },
+            truncated: bool_field(&v, "truncated"),
             anaph,
             modal,
             conds,
@@ -434,9 +501,13 @@ impl Norm {
             para_refs: str_list(&v, "para_refs"),
             deleg,
             fit,
-            ext: get_truthy(&v, "ext"),
-            doc: v.get("doc").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            expired: v.get("expired").filter(|x| truthy(Some(x))).map(dumps),
+            ext: bool_field(&v, "ext"),
+            doc: match v.get("doc") {
+                None => String::new(),
+                Some(Value::String(x)) => x.clone(),
+                Some(x) => panic!("doc 가 문자열이 아니다: {x}"),
+            },
+            expired: check_expired(&v),
             sig,
         }
     }
@@ -803,7 +874,8 @@ fn covers_detail(a: &Norm, b: &Norm, amb: &mut u64) -> (bool, Option<Witness>) {
                 let mut subset_all = true;
                 let mut bad = Vec::new();
                 for (k, iv_b) in &x.ivs {
-                    let mut it = ys.iter().map(|y| &y.ivs.iter().find(|(k2, _)| k2 == k).unwrap().1);
+                    // 같은 구간 키가 여럿이면 첫 번째만 보지 않고 전부 교집합한다 (#758)
+                    let mut it = ys.iter().flat_map(|y| y.ivs.iter().filter(|(k2, _)| k2 == k).map(|(_, iv)| iv));
                     let first = it.next().unwrap().clone();
                     let iv_a = it.fold(first, |acc, cur| iv_intersect(&acc, cur));
                     if !iv_sub(&iv_a, iv_b) {
@@ -920,24 +992,17 @@ pub fn check_norm_shard<W: Write>(path: &str, st: &mut Stats, out: &mut NormOut<
         let len = g.groups[gi].len();
         st.max_group = st.max_group.max(len);
         st.bump_size(size_bucket(len), 1);
-        if len < 2 {
-            continue; // 긍정·부정이 함께 있을 수 없다
-        }
         let tr = std::time::Instant::now();
         let raws = g.read_raw(gi);
         tread += tr.elapsed();
-        #[derive(serde::Deserialize)]
-        struct M<'a> {
-            #[serde(borrow, rename = "mod")]
-            m: &'a str,
-        }
-        let np = raws.iter().filter(|r| is_pos(serde_json::from_slice::<M>(r).expect("mod").m)).count();
-        if np == 0 || np == raws.len() {
-            continue; // 파이썬: if not pos or not neg
-        }
         let tn = std::time::Instant::now();
+        // 그룹이 1건이거나 한쪽 양상만 있어도 나머지 필드를 검증한다. 깨진 레코드가 침묵 통과하지 않게 한다 (#758).
         let ns: Vec<Norm> = raws.iter().map(|r| Norm::new(serde_json::from_slice(r).expect("샤드 줄"))).collect();
         tnew += tn.elapsed();
+        let np = ns.iter().filter(|n| is_pos(&n.modal)).count();
+        if np == 0 || np == ns.len() {
+            continue; // 파이썬: if not pos or not neg
+        }
         check_group(&ns, st, out);
     }
     if std::env::var_os("KLAW_NORM_TIME").is_some() {
@@ -977,13 +1042,14 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     .both("why", &js("조건이 서로 배타"))
                     .both("pairs", &(aa.len() * bb.len()).to_string());
                 out.res(d, st);
-                st.certs += 1;
                 if let Some(c) = out.certs.as_mut() {
+                    st.certs += 1;
                     writeln!(c, "[{}, {}]", a0.full, b0.full).unwrap();
                 }
                 continue;
             }
-            let (mut emitted, mut extra) = (0usize, 0u64);
+            // 상한은 등급을 계산한 뒤 B 등급 우선으로 적용한다 (#758)
+            let mut candidates: Vec<(bool, usize, usize)> = Vec::new();
             for &ai in aa {
                 for &bi in bb {
                     let (a, b) = (&ns[ai], &ns[bi]);
@@ -1051,11 +1117,6 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                         out.res(d, st);
                         continue;
                     }
-                    if emitted >= PAIR_CAP {
-                        extra += 1;
-                        continue;
-                    }
-                    emitted += 1;
                     let uncond = a.conds.is_empty() && b.conds.is_empty() && a.excs.is_empty() && b.excs.is_empty()
                         && !a.overrides_truthy && !b.overrides_truthy;
                     let same_act = a.obj_raw.is_some() && a.obj_raw == b.obj_raw;
@@ -1063,31 +1124,40 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     let trunc = a.truncated || b.truncated;
                     let ambig = a.readings > 1 || b.readings > 1;
                     let strict_b = uncond && same_act && !ambig && !trunc && !anaph;
-                    let grade = if strict_b { "B" } else { "C" };
-                    let kind = if set2(&a.modal, &b.modal, "OBL", "PROH") {
-                        "의무-금지"
-                    } else if set2(&a.modal, &b.modal, "PERM", "PROH") {
-                        "허용-금지"
-                    } else {
-                        "권한 충돌"
-                    };
-                    let scope = doc_scope(a, b).unwrap_or_else(|| if a.level != b.level { "상위법 충돌" } else { "같은 위계" });
-                    let head = Obj::new().s("grade", grade).s("kind", kind).s("scope", scope).raw("subj", &a.subj).raw("act", &a.act)
-                        .raw("a", &a.brief).raw("b", &b.brief);
-                    let tail = |o: Obj| o.b("reading_dependent", ambig).b("same_act", same_act).b("readings_truncated", trunc).b("anaphoric", anaph).end();
-                    writeln!(out.conf_strip, "{}", tail(head)).unwrap();
-                    if let Some(f) = out.conf_full.as_mut() {
-                        let head = Obj::new().s("grade", grade).s("kind", kind).s("scope", scope).raw("subj", &a.subj).raw("act", &a.act)
-                            .raw("a", &a.brief).raw("b", &b.brief).raw("a_full", &a.full).raw("b_full", &b.full);
-                        writeln!(f, "{}", tail(head)).unwrap();
-                    }
-                    // 묶기(group_conflicts)용 옆 기록: a·b 의 (law, art, law_name, para), kind, scope, grade, 읽기 의존, 절단, a·b 요약
-                    writeln!(out.side, "[{}, {}, {}, {}, {}, {}, {}, {}, {}]", side_json(a), side_json(b), js(kind), js(scope), js(grade),
-                        ambig, trunc, a.brief, b.brief).unwrap();
-                    st.conflicts += 1;
+                    candidates.push((strict_b, ai, bi));
                 }
             }
-            st.capped_pairs += extra;
+            candidates.sort_by_key(|c| !c.0); // 안정 정렬: B 먼저, 같은 등급은 입력 순서
+            st.capped_pairs += candidates.len().saturating_sub(PAIR_CAP) as u64;
+            for &(strict_b, ai, bi) in candidates.iter().take(PAIR_CAP) {
+                let (a, b) = (&ns[ai], &ns[bi]);
+                let same_act = a.obj_raw.is_some() && a.obj_raw == b.obj_raw;
+                let anaph = a.anaph || b.anaph;
+                let trunc = a.truncated || b.truncated;
+                let ambig = a.readings > 1 || b.readings > 1;
+                let grade = if strict_b { "B" } else { "C" };
+                let kind = if set2(&a.modal, &b.modal, "OBL", "PROH") {
+                    "의무-금지"
+                } else if set2(&a.modal, &b.modal, "PERM", "PROH") {
+                    "허용-금지"
+                } else {
+                    "권한 충돌"
+                };
+                let scope = doc_scope(a, b).unwrap_or_else(|| if a.level != b.level { "상위법 충돌" } else { "같은 위계" });
+                let head = Obj::new().s("grade", grade).s("kind", kind).s("scope", scope).raw("subj", &a.subj).raw("act", &a.act)
+                    .raw("a", &a.brief).raw("b", &b.brief);
+                let tail = |o: Obj| o.b("reading_dependent", ambig).b("same_act", same_act).b("readings_truncated", trunc).b("anaphoric", anaph).end();
+                writeln!(out.conf_strip, "{}", tail(head)).unwrap();
+                if let Some(f) = out.conf_full.as_mut() {
+                    let head = Obj::new().s("grade", grade).s("kind", kind).s("scope", scope).raw("subj", &a.subj).raw("act", &a.act)
+                        .raw("a", &a.brief).raw("b", &b.brief).raw("a_full", &a.full).raw("b_full", &b.full);
+                    writeln!(f, "{}", tail(head)).unwrap();
+                }
+                // 묶기(group_conflicts)용 옆 기록: a·b 의 (law, art, law_name, para), kind, scope, grade, 읽기 의존, 절단, a·b 요약
+                writeln!(out.side, "[{}, {}, {}, {}, {}, {}, {}, {}, {}]", side_json(a), side_json(b), js(kind), js(scope), js(grade),
+                    ambig, trunc, a.brief, b.brief).unwrap();
+                st.conflicts += 1;
+            }
         }
     }
 }

@@ -57,7 +57,8 @@ Input snapshot **{{ g.snapshot }}**, corpus re-analysed on **{{ g.reanalyzed }}*
 <div class="table-wrap">
 <table class="metrics">
   <thead><tr>
-  {%- for r in c.rows %}{% if forloop.first %}<th scope="col">{{ en.headers[c.header[0]] | default: c.header[0] }}</th>{% endif %}<th scope="col">{{ en.corpora[r[0]] | default: r[0] }}</th>{% endfor %}
+  {%- assign h0 = c.header[0] -%}
+  {%- for r in c.rows %}{%- assign corp = r[0] -%}{% if forloop.first %}<th scope="col">{{ en.headers[h0] | default: h0 }}</th>{% endif %}<th scope="col">{{ en.corpora[corp] | default: corp }}</th>{% endfor %}
   </tr></thead>
   <tbody>
   {%- for h in c.header offset: 1 %}

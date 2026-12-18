@@ -2,27 +2,26 @@
 
 이 파일은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을 따르고, 버전은 [`docs/RELEASING.md`](docs/RELEASING.md)의 규칙(SemVer, `1.0.0` 전까지 0.x)을 따릅니다.
 
-- 판정 결과에 닿는 변경(`ksem/`, `compiler/`, `lean/KLawC/`, `pilot/`)을 `develop`에 합치는 PR은 `[Unreleased]`에 한 줄을 남깁니다.
+- 판정 결과에 닿는 변경(`rust/`, `lean/KLawC/`, `pilot/`)을 `develop`에 합치는 PR은 `[Unreleased]`에 한 줄을 남깁니다.
 - 릴리스 절 제목의 "데이터"는 그 릴리스 README 코퍼스 통계를 만든 법령 스냅샷 날짜, "빌드 커밋"은 그 통계를 만든 전체 코퍼스 빌드의 코드 커밋입니다. 결과는 코드 버전과 데이터 날짜 둘로 정해집니다.
-- 절은 `scripts/release_check.py --prepare`가 만듭니다. 손으로 고치는 것은 본문 줄뿐입니다.
+- 절은 Rust `klaw-tools release-check prepare`가 만듭니다. 손으로 고치는 것은 본문 줄뿐입니다.
 
 ## [Unreleased]
 
 첫 릴리스(`0.1.0`)에 들어갈 내용입니다. `main`의 첫 커밋 뒤로 `develop`에 쌓인 작업 전체입니다.
 
 ### 추가
-- 법령 XML 파싱, 인용 링커, 구조 검사, Lean 4 생성(`ksem/klawc.py`)과 문장 문법(렉서, 격자 태거, CFG + Earley, SPPF, 읽기 열거).
+- 법령 XML 파싱, 인용 링커, 구조 검사, Lean 4 생성과 문장 문법(렉서, 격자 태거, CFG + Earley, SPPF, 읽기 열거) — Rust 워크스페이스(`rust/`) 단일 스택.
 - 규범 IR 검사: 양상 충돌, 수치 구간, 정의 불일치, 법률유보, 위임 미이행. 해소 규칙(상위법·특별법·단서·적합 조건·위임 범위)을 Lean 일반 정리로 증명하고 생성 코드는 적용만 함.
-- 세법 검사: 누진 구간표의 이어짐과 경계값, 위임 한도, 국세·지방세 위치 대응(`ktax`, `kmirror`).
-- 과태료 금액과 상한 추출(`kfine`, `kcap`), 개정문 병합 대조(`kamend`), 규범 레코드 충실도(`fidelity`), IR 왕복 검사.
-- 맥 판 앞단과 링커(`compiler/`)로 N-버전 교차검증.
+- 세법 검사: 누진 구간표의 이어짐과 경계값, 위임 한도, 국세·지방세 위치 대응.
+- 과태료 금액과 상한 추출, 개정문 병합 대조, 규범 레코드 충실도, IR 왕복 검사.
 - 헌법·국회법 정족수 시범판(`pilot/`).
-- 스냅샷 전체 빌드(`kbuild full`)와 위로 닫힌 부분 빌드(`slice`), 자동 빌드 감시와 README 코퍼스 보고, 원문 XML 감사.
-- 실제 법령 변이 시험(`mutation_survey`), 합성 견본 벤치마크, Lean 게이트 변이 시험.
+- 스냅샷 전체 빌드와 부분 빌드, 자동 빌드 감시와 README 코퍼스 보고, 원문 XML 감사.
+- 실제 법령 변이 시험, 합성 견본 벤치마크, Lean 게이트 변이 시험.
 - 해설서(`docs/guide/`, 한국어·영어, PDF는 CI 산출물).
 - CI: `check.sh`, `leanchecker` 재검사, CodeQL, 해설서 PDF, develop 머지 시 이슈 닫기, Discussions 다리.
-- 릴리스 절차: `VERSION`, 이 변경 기록, `scripts/release_check.py`, `Dockerfile`, `scripts/install.sh`, 릴리스 워크플로(#155).
-- 법령 원문 수집기 `scripts/fetch/`와 스냅샷 목록 `scripts/snapshot_manifest.py`, `data/snapshots/`. 릴리스에는 원문 대신 목록이 들어감(#155).
+- 릴리스 절차: `VERSION`, 이 변경 기록, Rust `klaw-tools release-check`, `Dockerfile`, `scripts/install.sh`, 릴리스 워크플로(#155).
+- 법령 원문 수집기 `rust/klaw-fetch`와 `scripts/fetch/` 래퍼, 스냅샷 목록 도구 `klaw-tools snapshot-manifest`. 릴리스에는 원문 대신 스냅샷 목록이 들어감(#155).
 
 ### 바뀜
 - `lean/KLawC/Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장(#499).
@@ -31,6 +30,7 @@
 
 ### 고침
 - `klaw-emit` 잔여 경로의 침묵 실패를 명시 오류·경고로 바꿈(#769): penalty 알 수 없는 양상·빈 `target_mods`·거짓값 메타, 인용 `status` 표기 변형, 등급 A 미지 결함 `kind`, 빈 결함 `dst`, 검증 전 부분 쓰기, 커널 복사본 stale 잔류·정리 실패 무시, 커널 중첩·대문자 확장자 침묵 제외, 같은 id 분리 귀속 경고, `numeric` 충돌 유일 배정, 0번 항·호·목 자리표시 통일, 이름·시행일·`sha256` 메타 검증, 빈 법령 입력 빈 성공, 입력·출력 겹침, 줄 번호 없는 오류, 경고의 통계 미반영.
+- `klaw-tools readme-sync`가 `--context` 상위 법령 수를 자치법규 건수에 중복 합산하지 않고 `Axioms_Audited_law%2Badmrul` 배지와 비파이썬 빌드 표를 유지하며, `readme-sync check`에서 코퍼스 합계·카탈로그 상한·처리 범위 정합을 검증하도록 보강(#785).
 - `klaw-tables` 의 구간 경계와 금액 표기에서 침묵으로 넘어가던 실패를 드러냄(#822): 역전·빈 구간(`100만원 초과 50만원 이하`)은 구간으로 받지 않고, 첫 행 하한이 0원이 아니거나 마지막 행 상한이 남은 표는 `bracketOpen`(A) 결함과 `Table.ok = false` 정리로 내며, 행 하나짜리 표도 버리지 않습니다. 금액 표기의 빈 값·단위 중복·쉼표 위치 오류는 `ValueError`로 거부하고 큰 분수는 `inf`로 바꾸지 않습니다. `all`·`run`은 모든 산출물을 임시 디렉터리에 모아 모든 단계가 성공한 뒤에만 `out`을 바꿔 달고, 낡은 Lean 모듈 prune 실패·`--no-lean` 중복·비UTF-8 인자·깨진 파이프·`--files-list` FIFO는 명시 오류로 멈춥니다. `err` 동반 법령 dict·빈 이름·빈 id·삭제된 호·음수·중복 코드는 드러내고, `unknown_keys`는 발생 건수를 셉니다. `probe`는 여분 인자·칸과 입출력 실패를 거부하고, 연도 0 날짜와 `lean_ident` 충돌도 막습니다. 교체 단계가 중간에 실패하면 이미 교체된 파일 목록을 오류에 드러내고 동일 판정은 조각 단위로 비교하며, 중복된 `err`·`law` 키와 `err: null`·`law: null`도 오류로 냅니다.
 - `klaw-emit` 의 입력·중복·날짜·이름·파일 경계에서 조용히 넘어가거나 엉뜻한 값을 만들던 자리를 명시 오류·경고로 바꿈(#823): 비객체이거나 `status` 가 없는 인용 줄, 문자열이 아닌 법령 `kind`, 문자열인 `context`·`deleted`, 정본과 표기만 다른 결함 `kind`, 달력에 있는 `invalidDate` 날짜와 타입·앞자리 0 변형 중복, 같은 Lean 정의 이름을 만드는 법령 id, 다른 실행의 임시 파일 삭제·깨진 링크 뒤 stale 파일·비UTF-8 커널 파일명·`--jobs 0`·흡수된 옵션 값·링크를 따라가는 `--mods`. 해설서 `06-pipeline`·`12-generated-lean` 도 함께 갱신.
 - `klaw-knp` 의 명사구 층·캐시에서 조용히 넘어가던 경로(성공한 flush 뒤에도 `pending` 이 남아 전건을 다시 넣던 것, 실패 결과가 단위 대조 없이 캐시에서 통과하던 것, 인용 범위 밖·개수가 어긋난 자리표시자, 거대 `n_refs`·단위 수 상한, 나무가 없을 때 빠지던 `truncated`, `np_key` 열쇠 충돌, 어미 표기 소실, 기호·웹 토큰, 출력 절삭·빈 입력)를 고치고, 캐시 값에 열쇠를 묶는 서명을 붙임(#815). 해설서 `08-sentence-layer` 는 코드와 대조만 다시 함.

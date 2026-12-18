@@ -4,7 +4,7 @@
 //! and the standalone `klaw-fetch-nts` CLI.
 
 use crate::rate::RateLimiter;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -339,16 +339,11 @@ pub fn build_cgm_expc_xml(rec: &CgmExpcRecord) -> String {
     parts
 }
 
+/// 고유 임시 이름 + `O_EXCL` + fsync 로 쓴다. 고정 `.part` 이름을 미리 심볼릭 링크로 두는
+/// 공격이나 같은 디렉터리의 동시 쓰기에서 링크 대상을 자르지 않는다 (#767).
 #[allow(dead_code)]
 pub fn write_xml_atomic(out_path: &Path, xml_text: &str) -> Result<()> {
-    let mut part = out_path.as_os_str().to_os_string();
-    part.push(".part");
-    let tmp = PathBuf::from(part);
-    fs::write(&tmp, xml_text.as_bytes())
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, out_path)
-        .with_context(|| format!("failed to rename {} -> {}", tmp.display(), out_path.display()))?;
-    Ok(())
+    crate::fsutil::atomic_write(out_path, xml_text.as_bytes())
 }
 
 pub fn extract_dcm_id(text: &str) -> Option<String> {

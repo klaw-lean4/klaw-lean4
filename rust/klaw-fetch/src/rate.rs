@@ -10,8 +10,14 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
+    /// 비유한 값(NaN·inf)·0 이하는 `Duration::from_secs_f64` 에서 패닉하므로 1 rps 로 접는다 (#767).
+    /// CLI 는 이 값에 닿기 전에 인자를 거부하지만, 단독 CLI·라이브러리 호출도 패닉하지 않아야 한다.
     pub fn new(rps: f64) -> Self {
-        let clamped = rps.clamp(0.5, 20.0);
+        let clamped = if rps.is_finite() {
+            rps.clamp(0.5, 20.0)
+        } else {
+            1.0
+        };
         Self {
             interval: Duration::from_secs_f64(1.0 / clamped),
             next_slot: Mutex::new(Instant::now()),
@@ -67,5 +73,19 @@ mod tests {
         assert_eq!(low.interval(), Duration::from_secs(2));
         let high = RateLimiter::new(100.0);
         assert_eq!(high.interval(), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn non_finite_rps_does_not_panic() {
+        // NaN·inf 는 Duration::from_secs_f64 에서 패닉하므로 1 rps 로 접는다 (#767).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let limiter = RateLimiter::new(bad);
+            assert_eq!(limiter.interval(), Duration::from_secs(1), "rps {bad}");
+        }
+        // 0·음수는 유한하므로 하한(0.5 rps)으로 클램프된다.
+        for zero in [0.0, -1.0] {
+            let limiter = RateLimiter::new(zero);
+            assert_eq!(limiter.interval(), Duration::from_secs(2), "rps {zero}");
+        }
     }
 }
