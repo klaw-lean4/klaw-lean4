@@ -211,7 +211,7 @@ corpus-build(runner) ── corpus-<스냅샷> ──▶ KLAW_OUT_ROOT ── co
 
 - corpus-build 출력 폴더와 store 동기화가 읽는 빌드 폴더는 서로 다르다. 게시 단계가 없으면 동기화 입력이 옛 빌드에 고정된다.
 - `corpus-publish.sh` 는 `build_status.json` 의 `result` 가 `ok` 인 가장 최근 빌드만 골라, 목적지 안 스테이징 폴더에 복사한 뒤 rename 으로 교체한다. 빌드 중 부분 상태나 부분 복사가 `corpus-*` 이름으로 보이지 않는다.
-- 목적지의 `build_status.json` 해시와 산출물 목록·크기 지문이 원본과 모두 같을 때만 건너뛴다. 목적지가 손상·누락됐거나 원본 산출물만 바뀌었으면 다시 게시하고, 복사 도중 원본이 바뀌면 게시를 포기한다. 교체 롤백까지 실패하면 옛 게시본을 지우지 않고 다음 실행이 복원한다. 동기화 잠금을 못 잡으면 잠금 없이 교체하지 않고 다음 타이머 실행으로 미룬다.
+- 목적지의 `build_status.json` 해시와 산출물 목록·크기·mtime(`%T@`) 지문이 원본과 모두 같을 때만 건너뛴다. 목적지가 손상·누락됐거나 원본 산출물만 바뀌었으면 다시 게시하고, 복사 도중 원본이 바뀌면 게시를 포기한다. 지문은 파일 내용을 읽지 않으므로 같은 크기로 덮어쓴 변경(mtime 변경)은 잡지만, 크기와 mtime 까지 같은 내용 교체는 잡지 못한다(전체 내용 해시는 매 실행 코퍼스 전체를 여러 번 읽어야 해 비용이 크다). 교체 롤백까지 실패하면 옛 게시본을 지우지 않고 다음 실행이 복원한다. 정상 교체는 디렉터리만 옮기므로 일반 파일·심볼릭 링크(깨진 링크, 디렉터리 링크 포함)인 `.old` 잔재는 목적지 유무와 무관하게 경고하고 지운다. 동기화 잠금을 못 잡으면 잠금 없이 교체하지 않고 다음 타이머 실행으로 미룬다(#936, #957).
 - 경로는 환경변수로 준다: `KLAW_CORPUS_SRC_ROOT`(corpus-build 출력), `KLAW_CORPUS_DEST_ROOT`(동기화 빌드 폴더), `KLAW_SYNC_LOCK`(선택, 동기화 잠금 파일), `KLAW_SYNC_LOCK_WAIT`(선택, 잠금 대기 초, 기본 10). 서버 경로는 저장소에 적지 않는다.
 - 동기화 타이머보다 자주(예: 15분) 사용자 타이머로 돌린다. 할 일이 없으면 바로 끝난다. 복사는 빌드 한 번에 한 번만 일어나고, 디스크 부하를 줄이려면 유닛에 `Nice`·낮은 `IOSchedulingPriority`(idle 은 빌드와 겹치면 굶는다) 을 건다.
 - 시험: `bash ops/server/tests/test_corpus_publish.sh`
@@ -226,6 +226,7 @@ corpus-build(runner) ── corpus-<스냅샷> ──▶ KLAW_OUT_ROOT ── co
 
 - 이 도구들은 자기 계정의 사용자 유닛과 tmux 세션만 건드립니다. 다른 사람의 프로세스와 빌드는 멈추거나 죽이지 않습니다.
 - 떠 있는 Remote Control 은 다시 띄우지 않습니다. 없을 때만 새로 띄웁니다.
+- `bin/klaw-rc-start`·`root/apply_oom_server.sh`·`root/harden_runner.sh` 경계 시험: `bash ops/server/tests/test_root_scripts.sh` (root·systemd 를 건드리지 않음)
 - 빌드처럼 한 번 도는 유닛은 `klaw-health` 대상이 아닙니다. 끊긴 빌드를 자동으로 다시 돌리면 여러 개가 한꺼번에 떠 메모리가 다시 모자랄 수 있습니다.
 
 ## Copilot 전용 러너 (#292, #698)

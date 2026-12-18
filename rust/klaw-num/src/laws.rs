@@ -274,14 +274,31 @@ impl Law {
                 let ptext = s_of(p.get("text"), "항 text");
                 let pdel = truthy(p.get("deleted"));
                 let mut items = Vec::new();
+                let mut skipped_empty_header = 0usize;
                 let mut seen_items: HashSet<i64> = HashSet::new();
-                for it in arr(p.get("items"), "항 items") {
+                for (idx, it) in arr(p.get("items"), "항 items").iter().enumerate() {
                     let ino = i_of(it.get("no"), "호 번호");
+                    let itext = s_of(it.get("text"), "호 text");
+                    let isubs: Vec<Sub> = arr(it.get("subs"), "호 subs")
+                        .iter()
+                        .map(|s| Sub {
+                            text: s_of(s.get("text"), "목 text"),
+                            deleted: truthy(s.get("deleted")),
+                        })
+                        .collect();
+                    let idel = truthy(it.get("deleted"));
+                    // #964: 행정규칙 조문 본문을 줄머리 번호로 나눌 때 첫 호 앞 머리말 조각이
+                    // `no: 0`, 빈 text·subs 인 호로 들어온다. 이는 호가 아니라 머리말 자리이므로
+                    // 첫 자리에서만 건너뛴다. 첫 자리가 아니거나 삭제 표시가 있는 빈 `no: 0` 호와
+                    // 글이 있는 `no < 1000` 호는 #867 대로 거부한다.
+                    if idx == 0 && ino == 0 && itext.is_empty() && isubs.is_empty() && !idel {
+                        skipped_empty_header += 1;
+                        continue;
+                    }
                     // #867: 호 번호는 호*1000+갈래의 양수만 표현할 수 있다.
                     if ino < 1000 {
                         panic!("호 번호(no)가 표현할 수 없는 위치다: {}", ino);
                     }
-                    let idel = truthy(it.get("deleted"));
                     if !deleted
                         && !skeleton_skip
                         && !pdel
@@ -296,16 +313,16 @@ impl Law {
                     }
                     items.push(Item {
                         no: ino,
-                        text: s_of(it.get("text"), "호 text"),
+                        text: itext,
                         deleted: idel,
-                        subs: arr(it.get("subs"), "호 subs")
-                            .iter()
-                            .map(|s| Sub {
-                                text: s_of(s.get("text"), "목 text"),
-                                deleted: truthy(s.get("deleted")),
-                            })
-                            .collect(),
+                        subs: isubs,
                     });
+                }
+                // #964: 무항 조문의 의사 항에 빈 머리말 호만 있어 건너뛴 뒤 항이 비면
+                // 호 없는 무항 조문과 같으므로 항 자체를 건너뛴다. 처음부터 비어
+                // 들어온 의사 항은 아래에서 기존대로 거부한다.
+                if pno == 0 && ptext.is_empty() && items.is_empty() && skipped_empty_header > 0 {
+                    continue;
                 }
                 // #867: 항 번호는 1 이상만 표현한다. 다만 klaw-xml 이 항 없이 바로 호를 둘 때
                 // 만드는 의사 항(no 0, 빈 본문, 호 있음)은 허용한다.

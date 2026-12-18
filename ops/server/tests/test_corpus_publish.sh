@@ -1,5 +1,5 @@
 #!/bin/bash
-# corpus-publish.sh 시험 (#936). 임시 폴더만 쓴다.
+# corpus-publish.sh 시험 (#936, #957). 임시 폴더만 쓴다.
 set -u
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/corpus-publish.sh"
 TMP=$(mktemp -d)
@@ -37,10 +37,12 @@ check "완료 빌드 게시" 0 test -f "$DEST/corpus-2026-01-01/law/marker"
 check "게시 내용 일치" 0 grep -qx bbb "$DEST/corpus-2026-01-01/law/marker"
 check "스테이징 잔재 없음" 1 ls -d "$DEST"/.corpus-*.tmp.*
 
-# 3. 같은 빌드는 다시 복사하지 않는다 (표식 파일 mtime 유지)
-before=$(stat -c %Y "$DEST/corpus-2026-01-01/law/marker")
-sleep 1; publish >/dev/null
-after=$(stat -c %Y "$DEST/corpus-2026-01-01/law/marker")
+# 3. 같은 빌드는 다시 복사하지 않는다 (표식 파일 inode 유지)
+# 교체 게시하면 스테이징 사본으로 바뀌어 inode 가 달라지므로,
+# mtime 해상도와 무관하게 재복사를 탐지할 수 있다.
+before=$(stat -c %i "$DEST/corpus-2026-01-01/law/marker")
+publish >/dev/null
+after=$(stat -c %i "$DEST/corpus-2026-01-01/law/marker")
 check "같은 빌드 건너뜀" 0 test "$before" = "$after"
 
 # 4. 같은 스냅샷의 새 빌드는 교체된다
@@ -114,6 +116,54 @@ mv "$DEST/corpus-2026-01-02" "$DEST/.corpus-2026-01-02.old.999"
 publish >/dev/null
 check "중단된 교체 잔재 복원" 0 grep -qx hhh "$DEST/corpus-2026-01-02/law/marker"
 check "복원 뒤 잔재 없음" 1 ls -d "$DEST"/.corpus-*.old.*
+
+# 14. 같은 크기로 내용만 바뀐 산출물(상태 파일 그대로)도 mtime 지문으로 다시 게시한다
+printf 'iii\n' > "$SRC/corpus-2026-01-02/law/marker"  # hhh 와 같은 4바이트
+# mtime 해상도가 거친 파일시스템에서도 지문이 달라지도록 명시적으로 옮긴다.
+touch -d '2030-01-02 03:04:05' "$SRC/corpus-2026-01-02/law/marker"
+publish >/dev/null
+check "같은 크기 내용 변경 재게시" 0 grep -qx iii "$DEST/corpus-2026-01-02/law/marker"
+
+# 15. 복사 도중 원본 산출물이 같은 크기로 바뀌면(상태 파일 그대로) 게시를 포기한다
+mkbuild 2026-01-02 ok jjj
+mkdir -p "$TMP/shim2"
+cat > "$TMP/shim2/cp" <<'SHIM'
+#!/bin/bash
+/bin/cp "$@" || exit $?
+printf 'kkk\n' > "$KLAW_CORPUS_SRC_ROOT/corpus-2026-01-02/law/marker"
+SHIM
+chmod +x "$TMP/shim2/cp"
+check "복사 중 같은 크기 변경 시 실패" 1 env PATH="$TMP/shim2:$PATH" \
+  KLAW_CORPUS_SRC_ROOT=$SRC KLAW_CORPUS_DEST_ROOT=$DEST bash "$SCRIPT"
+check "복사 중 같은 크기 변경 시 기존 게시 유지" 0 grep -qx iii "$DEST/corpus-2026-01-02/law/marker"
+
+# 16. 디렉터리가 아닌 .old 잔재(일반 파일)는 목적지가 없어도 경고하고 지운다
+printf 'junk\n' > "$DEST/.corpus-2026-04-01.old.123"
+err=$(publish 2>&1 >/dev/null)
+check "일반 파일 .old 잔재 정리" 1 test -e "$DEST/.corpus-2026-04-01.old.123"
+if printf '%s\n' "$err" | grep -q 'warning: removing non-directory swap residue: .corpus-2026-04-01.old.123'; then
+  echo "ok: 비디렉터리 .old 경고"
+else
+  echo "FAIL: 비디렉터리 .old 경고 (stderr=$err)"; fail=1
+fi
+
+# 17. 깨진 심볼릭 링크 .old 잔재도 목적지가 없어도 경고하고 지운다
+ln -s /nonexistent/unused "$DEST/.corpus-2026-04-02.old.124"
+err=$(publish 2>&1 >/dev/null)
+check "깨진 링크 .old 잔재 정리" 1 test -L "$DEST/.corpus-2026-04-02.old.124"
+if printf '%s\n' "$err" | grep -q 'warning: removing non-directory swap residue: .corpus-2026-04-02.old.124'; then
+  echo "ok: 깨진 링크 .old 경고"
+else
+  echo "FAIL: 깨진 링크 .old 경고 (stderr=$err)"; fail=1
+fi
+
+# 18. 디렉터리를 가리키는 심볼릭 링크 .old 는 복원하지 않고 링크만 지운다
+mkdir -p "$TMP/decoy"
+ln -s "$TMP/decoy" "$DEST/.corpus-2026-04-03.old.125"
+publish >/dev/null
+check "디렉터리 링크 .old 잔재 정리" 1 test -L "$DEST/.corpus-2026-04-03.old.125"
+check "링크 대상 보존" 0 test -d "$TMP/decoy"
+check "링크 대상 복원 안 함" 1 test -e "$DEST/corpus-2026-04-03"
 
 [ $fail -eq 0 ] && echo "ALL OK" || echo "SOME FAILED"
 exit $fail
