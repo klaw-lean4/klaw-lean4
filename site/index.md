@@ -21,7 +21,7 @@ alternate: /en/
   <a class="btn" href="{{ site.repo_url }}">GitHub 저장소</a>
 </div>
 
-<div class="stats" aria-label="최신 전체 코퍼스 빌드 요약">
+<div class="stats" role="group" aria-label="최신 전체 코퍼스 빌드 요약">
   <div class="stat"><b>{{ t.laws }}</b><span>검사한 법령·행정규칙·자치법규</span></div>
   <div class="stat"><b>{{ t.valid_refs }}</b><span>대상을 찾은 인용</span></div>
   <div class="stat"><b>{{ t.audited }}</b><span>공리 감사를 통과한 Lean 선언(실행 합계)</span></div>
