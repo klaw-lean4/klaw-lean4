@@ -5,7 +5,7 @@ lang: en
 title: Reading Generated Lean Code
 summary: Layout of the generated <out>/lean/KLawC/ project—128 hash-partitioned Laws and Refs buckets with 2 MiB sub-splits, lake-manifest.json, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
 updated: 2026-12-18
-basis_commit: 6169bc8bbdd0
+basis_commit: 9e97b8e9da09
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
@@ -48,4 +48,4 @@ Running `python3 ksem/klawc.py all --raw … --out <out>` produces a complete Le
 - **`Shards/S0000.lean`, …**: groups up to `SHARD_MODS = 400` modules each, running `#audit_axioms` per shard.
 - **`<out>/check_symbols.json`**: maps integer atom/act IDs back to Korean source phrases.
 
-Generated files are **never edited by hand**; `write_if_changed` preserves timestamps on unchanged files so `lake build` is incremental. When the content differs it writes a unique temporary file beside the target, `fsync`s it, takes over the old file's permissions and renames it into place, and it never removes a temporary file it did not create; `Dates.lean`, `Periods.lean` and `PenaltyTargets.lean` are removed when no longer needed even behind a broken symlink (#823).
+Generated files are **never edited by hand**; `write_if_changed` preserves timestamps on unchanged files so `lake build` is incremental. When the content differs it writes a unique temporary file beside the target, `fsync`s it, takes over the old file's permissions and renames it into place, and it never removes a temporary file it did not create; `Dates.lean`, `Periods.lean` and `PenaltyTargets.lean` are removed when no longer needed even behind a broken symlink (#823). Stale files in the kernel-copy locations are pruned too, and a cleanup failure stops the run instead of passing silently (#769).
