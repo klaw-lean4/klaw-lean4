@@ -731,14 +731,13 @@ fn active_at(active: &[bool], idx: usize, path: &Path) -> Result<bool, Failure> 
 
 fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
     let t_start = std::time::Instant::now();
-    let inputs = prepare_inputs(&opts.inputs)?;
     let out = opts.out.clone().expect("parse_args 가 확인");
     let names: Vec<&str> = if opts.annex {
         vec!["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"]
     } else {
         vec!["refs.jsonl", "deleg.jsonl", "junyong.jsonl"]
     };
-    check_targets(&out, &names, &inputs.paths)?;
+    check_targets(&out, &names, &opts.inputs)?;
     // #861: `--annex` 없이 다시 돌면 옛 `annex.jsonl` 이 새 인용 결과 옆에 조용히 남아,
     // 읽는 쪽이 다른 세대의 결과를 섞어 볼 수 있다. 남아 있으면 다른 산출물과 같이 옮겼다가 지운다.
     let mut stale_annex: Option<PathBuf> = None;
@@ -748,7 +747,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
             if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
                 return Err(fail(format!("{}: 출력 자리가 디렉터리입니다", p.display())));
             }
-            for input in &inputs.paths {
+            for input in &opts.inputs {
                 if same_file(&p, input) {
                     return Err(fail(format!(
                         "{}: --annex 없이 실행할 때 치울 옛 산출물 자리가 입력 {} 과 같은 파일입니다(입력을 지우지 않도록 멈춥니다)",
@@ -760,6 +759,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
             stale_annex = Some(p);
         }
     }
+    let inputs = prepare_inputs(&opts.inputs)?;
     std::fs::create_dir_all(&out).map_err(|e| fail(format!("{}: {}", out.display(), e)))?;
     let shapes = file_shapes(&inputs.paths)?;
     let jobs = opts.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));

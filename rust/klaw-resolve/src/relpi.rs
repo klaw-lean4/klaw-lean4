@@ -130,13 +130,51 @@ pub(crate) fn is_branch_unit(t: &[char], after_digits: usize) -> bool {
             }
         }
     }
-    // `만원`·`억원`·`천만원` 처럼 수사가 붙은 금액 단위.
+    // `만원`·`억원`·`천만원` 및 아라비아 숫자·한글 수사가 섞인 금액 단위(`3천5백만원`·`1억 5,000만원`·`1만5000원`·`1억오천만원`).
+    // 앞자리가 이미 `의 N` 의 숫자이므로 첫 글자는 자릿수 단위(`십`~`조`)로 시작해야 하며,
+    // 한글 숫자(`일`~`구`)는 뒤에 자릿수 단위가 바로 따라올 때만 먹어 `사원`·`일원`·`조사원` 오인을 막는다 (#874).
+    let is_mag = |c: char| matches!(c, '십' | '백' | '천' | '만' | '억' | '조');
+    let is_kor_digit = |c: char| matches!(c, '일' | '이' | '삼' | '사' | '오' | '육' | '칠' | '팔' | '구');
     let mut j = k;
-    while at(t, j).map_or(false, |c| matches!(c, '십' | '백' | '천' | '만' | '억' | '조')) {
+    while at(t, j).is_some_and(is_mag) {
         j += 1;
     }
-    if j > k && at(t, j) == Some('원') && word_end(j + 1) {
-        return true;
+    if j > k {
+        loop {
+            let ws = skip_ws(t, j);
+            if at(t, ws).is_some_and(is_decimal) {
+                let mut d = ws + 1;
+                while d < t.len() {
+                    if is_decimal(t[d]) {
+                        d += 1;
+                    } else if t[d] == ',' && at(t, d + 1).is_some_and(is_decimal) {
+                        d += 2;
+                    } else {
+                        break;
+                    }
+                }
+                while at(t, d).is_some_and(is_mag) {
+                    d += 1;
+                }
+                j = d;
+                continue;
+            }
+            if at(t, ws).is_some_and(is_kor_digit) && at(t, ws + 1).is_some_and(is_mag) {
+                let mut d = ws + 2;
+                while at(t, d).is_some_and(is_mag) {
+                    d += 1;
+                }
+                j = d;
+                continue;
+            }
+            if ws > j && at(t, ws) == Some('원') {
+                j = ws;
+            }
+            break;
+        }
+        if at(t, j) == Some('원') && word_end(j + 1) {
+            return true;
+        }
     }
     false
 }

@@ -1391,18 +1391,106 @@ fn carbon874_blocking_boundaries() {
     assert_eq!(triples(&out), Vec::<(Option<&str>, i64, i64, i64, i64)>::new(), "{:?}", triples(&out));
 
     // 차단 4: 괄호 병렬 뒤 목 꼬리가 호 병렬에 분배되고 복합 단위도 읽는다.
+    // 바깥 호가 없을 때 주 레코드에 `item=0, mok=1` 유령 레코드를 남기지 않아야 한다(Lean Refs.lean `danglingMok` 방지).
     let out = resolve_one(&one("「갑법」 제3조제1항(제1호·제2호)가목에 따른다."), &ctx);
-    let t = triples(&out);
-    assert!(t.contains(&(Some("G"), 3000, 1, 1000, 1)) && t.contains(&(Some("G"), 3000, 1, 2000, 1)), "{t:?}");
+    assert_eq!(
+        triples(&out),
+        vec![
+            (Some("G"), 3000, 1, 1000, 1),
+            (Some("G"), 3000, 1, 2000, 1),
+            (Some("G"), 3000, 1, 0, 0),
+        ],
+        "{:?}",
+        triples(&out)
+    );
     let out = resolve_one(&one("「갑법」 제3조(제1항제1호·제2호)가목에 따른다."), &ctx);
-    let t = triples(&out);
-    assert!(t.contains(&(Some("G"), 3000, 1, 1000, 1)) && t.contains(&(Some("G"), 3000, 1, 2000, 1)), "{t:?}");
+    assert_eq!(
+        triples(&out),
+        vec![
+            (Some("G"), 3000, 1, 1000, 1),
+            (Some("G"), 3000, 1, 2000, 1),
+            (Some("G"), 3000, 0, 0, 0),
+        ],
+        "{:?}",
+        triples(&out)
+    );
     // 대조군: 호 꼬리가 있으면 목은 주 레코드에만 남는다.
     let out = resolve_one(&one("「갑법」 제3조(제1항·제2항)제1항제2호가목에 따른다."), &ctx);
     let t = triples(&out);
     assert!(t.contains(&(Some("G"), 3000, 1, 2000, 1)), "{t:?}");
     assert!(!t.contains(&(Some("G"), 3000, 2, 2000, 1)), "{t:?}");
+}
 
+#[test]
+fn autorev874_mixed_currency_unit_possessive_cite_and_unit_carry_tails() {
+    let ctx = std_ctx();
+    // 1) 혼합 금액 단위(`3천5백만원`, `1억5천만원`, `1억 5,000만원`, `1만5000원`, `1억오천만원`)는 가지번호가 아니며,
+    //    `사원`·`일원`·`조사원` 은 금액 단위로 오인하지 않고 가지번호를 유지한다.
+    for amt in ["3천5백만원에", "1억5천만원은", "1억 5,000만원을", "1만5000원이다.", "1억오천만원에"] {
+        let out = resolve_one(&one(&format!("「갑법」 제1조제1호 의 {amt} 따른다.")), &ctx);
+        assert_eq!(triples(&out), vec![(Some("G"), 1000, 0, 1000, 0)], "{amt}: {:?}", triples(&out));
+    }
+    for non_amt in ["사원에", "일원은", "조사원을"] {
+        let out = resolve_one(&one(&format!("「갑법」 제1조제1호 의 2 {non_amt} 따른다.")), &ctx);
+        assert_eq!(triples(&out), vec![(Some("G"), 1000, 0, 1002, 0)], "{non_amt}: {:?}", triples(&out));
+    }
+
+    // 2) 낫표·상대 표지 뒤 소유격 `의`(`「갑법」의 제5조`, 시행령의 `이 법의 제5조`, `같은 법의 제5조`)와
+    //    미등록 타법 뒤 `의`/`중`(`미등록법의 제5조`, `미등록법 중 제5조`) 경계.
+    assert_eq!(
+        triples(&resolve_one(&one("「갑법」의 제5조에 따른다."), &ctx)),
+        vec![(Some("G"), 5000, 0, 0, 0)]
+    );
+    assert_eq!(
+        triples(&resolve_one(&one("「갑법」(이하 \"기준법\"이라 한다)의 제5조에 따른다."), &ctx)),
+        vec![(Some("G"), 5000, 0, 0, 0)]
+    );
+    let dec = law("GA2", "건축법 시행령", vec![art(1000, "제1조(목적) 이 법의 제5조에 따른다.", vec![])]);
+    assert_eq!(triples(&resolve_one(&dec, &ctx)), vec![(Some("GA"), 5000, 0, 0, 0)]);
+    assert_eq!(
+        triples(&resolve_one(&one("「갑법」 제3조 및 같은 법의 제5조에 따른다."), &ctx)),
+        vec![(Some("G"), 3000, 0, 0, 0), (Some("G"), 5000, 0, 0, 0)]
+    );
+    assert!(resolve_one(&one("미등록법의 제5조에 따른다."), &ctx).refs.is_empty());
+    assert!(resolve_one(&one("미등록법 중 제5조에 따른다."), &ctx).refs.is_empty());
+
+    // 3) 호→목 UnitCarry 에서 중간 자기 항 인용(`제2항 및`)이 앞선 비사슬 타법 조 인용(`「갑법」 제3조에 따른 사항`)의
+    //    간격을 덮어써 다음 목의 `제5조` 를 갑법으로 오연결하지 않아야 하며, 진짜 사슬(`제3조제1항 및` → `가. 제2항 및` → `나. 제5조`)은 이어진다.
+    let mut it_nonchain = item(1000, "1. 「갑법」 제3조에 따른 사항");
+    it_nonchain.subs = vec![sub("가. 제2항 및"), sub("나. 제5조에 따른다.")];
+    let l_nc = law(
+        "T",
+        "시험법",
+        vec![art(
+            1000,
+            "제1조(목적) 기준이다.",
+            vec![para(2, "② 둘째 항이다."), para_items(1, "① 다음 각 호에 따른다.", vec![it_nonchain])],
+        )],
+    );
+    assert_eq!(
+        triples(&resolve_one(&l_nc, &ctx)),
+        vec![
+            (Some("G"), 3000, 0, 0, 0),
+            (Some("T"), 1000, 2, 0, 0),
+            (Some("T"), 5000, 0, 0, 0),
+        ]
+    );
+
+    let mut it_chain = item(1000, "1. 「갑법」 제3조제1항 및");
+    it_chain.subs = vec![sub("가. 제2항 및"), sub("나. 제5조에 따른다.")];
+    let l_ch = law(
+        "T",
+        "시험법",
+        vec![art(1000, "제1조(목적) 기준이다.", vec![para_items(1, "① 다음 각 호에 따른다.", vec![it_chain])])],
+    );
+    assert_eq!(
+        triples(&resolve_one(&l_ch, &ctx)),
+        vec![
+            (Some("G"), 3000, 1, 0, 0),
+            (Some("G"), 3000, 2, 0, 0),
+            (Some("G"), 5000, 0, 0, 0),
+        ]
+    );
 }
 
 #[test]
