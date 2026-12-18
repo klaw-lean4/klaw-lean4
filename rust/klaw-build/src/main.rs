@@ -550,7 +550,8 @@ fn acquire_cache_use_lock_timeout(
         .write(true)
         .open(&lock_p)
         .map_err(|x| format!("캐시 사용 잠금 {}: {x}", lock_p.display()))?;
-    let deadline = std::time::Instant::now() + timeout;
+    let started = std::time::Instant::now();
+    let deadline = started + timeout;
     let mut warned = false;
     loop {
         match f.try_lock_shared() {
@@ -563,7 +564,9 @@ fn acquire_cache_use_lock_timeout(
                         lock_p.display()
                     ));
                 }
-                if !warned && timeout > std::time::Duration::from_secs(5) {
+                // 경고는 실제로 5초 넘게 기다린 뒤에만 낸다. 짧은 GC 잠금에도
+                // 즉시 경고가 뜨면 정상 빌드마다 거짓 경보가 된다 (#876).
+                if !warned && started.elapsed() > std::time::Duration::from_secs(5) {
                     warned = true;
                     eprintln!("[주의] 다른 빌드의 캐시 정리가 끝나기를 기다립니다: {}", lock_p.display());
                 }
@@ -618,10 +621,13 @@ fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool) ->
         if !(has_cache_dir || name.starts_with("parse_v_")) || !parent.is_dir() {
             continue;
         }
-        if !seen.insert((parent.to_path_buf(), name.to_string())) {
+        // `./c/parse_v_….pkl` 과 `c/parse_v_….pkl` 처럼 표기만 다른 같은 항목은
+        // 실경로로 맞춰 한 번만 잠근다 (#876).
+        let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        if !seen.insert((parent.clone(), name.to_string())) {
             continue;
         }
-        match acquire_cache_use_lock(parent, name) {
+        match acquire_cache_use_lock(&parent, name) {
             Ok(l) => lease.merge(l),
             Err(x) => {
                 eprintln!("[주의] 파싱 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({item}): {x}");
@@ -1421,12 +1427,16 @@ impl Build {
             .cache_dir
             .clone()
             .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
-        // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876).
-        let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some());
+        // 인자 검증이 잠금보다 먼저다. 무효한 --cache-dir 인데 .locks 생성과
+        // 최대 600초 대기가 먼저 일어나면 안 된다 (#876).
         if let Some(cd) = &cache_dir_str {
             if cd.contains(',') {
                 return Err("--cache-dir / KLAW_CACHE_DIR 경로에는 쉼표(,)를 쓸 수 없습니다".into());
             }
+        }
+        // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876).
+        let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some());
+        if let Some(cd) = &cache_dir_str {
             let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
             cache_lease.merge(prepare_persistent_cache(
@@ -2135,7 +2145,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     let mut ro_shas: Vec<String> = Vec::new();
                     let r = pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
                         let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
-                        let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+                        let PV::Tuple(t) = &v else { return Err(std::io::Error::other("entry")) };
                         if t.len() != 3 {
                             return Err(std::io::Error::other("entry len"));
                         }
@@ -2228,9 +2238,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     by_sha.entry(h.as_str()).or_default().push(i);
                 }
             }
-            let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
+            let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, mut v| {
                 let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
-                let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+                let PV::Tuple(t) = &mut v else { return Err(std::io::Error::other("entry")) };
+                let t = std::mem::take(t);
                 if t.len() != 3 {
                     return Err(std::io::Error::other("entry len"));
                 }
@@ -8484,11 +8495,12 @@ mod tests {
             fs::write(cache.join(format!("parse_v_{v}.pkl")), v).unwrap();
         }
         let pc = format!(
-            "{0},{0}",
-            cache.join("parse_v_0000000000000003.pkl").to_string_lossy()
+            "{0},{0},{1}/./parse_v_0000000000000003.pkl",
+            cache.join("parse_v_0000000000000003.pkl").to_string_lossy(),
+            cache.to_string_lossy()
         );
         let lease = lock_explicit_parse_caches(Some(&pc), false);
-        assert_eq!(lease.files.len(), 1, "같은 항목은 한 번만 잠근다");
+        assert_eq!(lease.files.len(), 1, "표기만 다른 같은 항목도 한 번만 잠근다");
         fs::write(cache.join("parse_v_curp.pkl"), b"cur").unwrap();
         gc_cache_versions(&cache, "parse_v_", "parse_v_curp.pkl", 1);
         assert!(cache.join("parse_v_0000000000000003.pkl").is_file(), "잠긴 옛 버전은 남아야 함");

@@ -208,17 +208,29 @@ fn pop_v(st: &mut Vec<Slot>) -> io::Result<Obj> {
     }
 }
 
-/// 스냅샷 깊이·노드 상한. 공유 DAG 의 지수 전개와 깊은 중첩의 스택 넘침을 오류로 끊는다 (#876).
+/// 스냅샷 깊이·노드·바이트 상한. 공유 DAG 의 지수 전개와 깊은 중첩의 스택 넘침을 오류로 끊는다 (#876).
+/// 노드 수만 세면 큰 문자열 잎을 공유하는 DAG 가 상한에 닿기 전에 메모리를 고갈시키므로
+/// 잎 바이트도 함께 센다.
 const MAX_SNAP_DEPTH: usize = 512;
 const MAX_SNAP_NODES: usize = 1 << 20;
+const MAX_SNAP_BYTES: usize = 64 << 20;
 
 /// 공유 객체(리스트·dict)의 현재 내용을 PV 나무로 뜬다. 스스로를 참조하는 고리는 빈 컨테이너로 끊는다.
-/// 깊이·노드 상한을 넘으면 패닉·스택 넘침 대신 오류를 돌려준다.
-fn snap_obj(o: &Obj, active: &mut Vec<usize>, depth: usize, budget: &mut usize) -> io::Result<PV> {
-    if depth > MAX_SNAP_DEPTH || *budget == 0 {
+/// 깊이·노드·바이트 상한을 넘으면 패닉·스택 넘침 대신 오류를 돌려준다.
+fn snap_obj(o: &Obj, active: &mut Vec<usize>, depth: usize, budget: &mut (usize, usize)) -> io::Result<PV> {
+    if depth > MAX_SNAP_DEPTH || budget.0 == 0 {
         return bad("snapshot too deep or too large");
     }
-    *budget -= 1;
+    budget.0 -= 1;
+    let leaf_bytes = match o {
+        Obj::BigInt(b) | Obj::Bytes(b) => b.len(),
+        Obj::Str(s) => s.len(),
+        _ => 0,
+    };
+    if leaf_bytes > budget.1 {
+        return bad("snapshot too deep or too large");
+    }
+    budget.1 -= leaf_bytes;
     Ok(match o {
         Obj::None => PV::None,
         Obj::Bool(b) => PV::Bool(*b),
@@ -258,8 +270,61 @@ fn snap_obj(o: &Obj, active: &mut Vec<usize>, depth: usize, budget: &mut usize) 
 }
 
 fn snap(o: &Obj) -> io::Result<PV> {
-    let mut budget = MAX_SNAP_NODES;
+    let mut budget = (MAX_SNAP_NODES, MAX_SNAP_BYTES);
     snap_obj(o, &mut Vec::new(), 0, &mut budget)
+}
+
+/// 깊은 중첩 값의 drop 재귀가 스택을 넘기지 않도록 자식을 작업 목록으로 풀어 버린다 (#876).
+/// 스냅샷 깊이 상한은 PV 생성만 막으므로, 상한을 넘긴 Obj 나무 자체의 해제도 반복으로 해야 한다.
+impl Drop for Obj {
+    fn drop(&mut self) {
+        fn drain(o: &mut Obj, work: &mut Vec<Obj>) {
+            match o {
+                Obj::Tuple(t) => work.append(t),
+                Obj::List(rc) if Rc::strong_count(rc) == 1 => {
+                    if let Ok(mut v) = rc.try_borrow_mut() {
+                        work.append(&mut v);
+                    }
+                }
+                Obj::Dict(rc) if Rc::strong_count(rc) == 1 => {
+                    if let Ok(mut v) = rc.try_borrow_mut() {
+                        for (k, val) in v.drain(..) {
+                            work.push(k);
+                            work.push(val);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut work: Vec<Obj> = Vec::new();
+        drain(self, &mut work);
+        while let Some(mut o) = work.pop() {
+            drain(&mut o, &mut work);
+        }
+    }
+}
+
+impl Drop for PV {
+    fn drop(&mut self) {
+        fn drain(p: &mut PV, work: &mut Vec<PV>) {
+            match p {
+                PV::List(v) | PV::Tuple(v) => work.append(v),
+                PV::Dict(d) => {
+                    for (k, val) in d.drain(..) {
+                        work.push(k);
+                        work.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut work: Vec<PV> = Vec::new();
+        drain(self, &mut work);
+        while let Some(mut p) = work.pop() {
+            drain(&mut p, &mut work);
+        }
+    }
 }
 
 fn key_eq(a: &Obj, b: &Obj) -> io::Result<bool> {
@@ -919,5 +984,55 @@ mod tests {
         b.extend_from_slice(&[0x86, b'.']);
         let p = tmp_pickle("dag", &b);
         assert!(collect(&p).is_err(), "공유 DAG 전개는 노드 상한에서 오류여야 함");
+
+        // 큰 잎을 공유하는 DAG: 노드 상한 전에 바이트 예산에서 오류여야 한다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        b.push(b']');
+        b.push(b'q');
+        b.push(0);
+        enc(&mut b, &PV::Str("x".repeat(1 << 20)));
+        b.push(b'a'); // a0 = [1MiB 문자열]
+        b.push(b'0');
+        for i in 1..12u8 {
+            b.push(b']');
+            b.push(b'q');
+            b.push(i);
+            b.push(b'(');
+            b.push(b'h');
+            b.push(i - 1);
+            b.push(b'h');
+            b.push(i - 1);
+            b.push(b'e');
+            b.push(b'0');
+        }
+        enc(&mut b, &PV::Str("k".into()));
+        b.push(b'h');
+        b.push(11);
+        b.push(b's');
+        b.extend_from_slice(&[0x86, b'.']);
+        let p = tmp_pickle("dagbytes", &b);
+        assert!(collect(&p).is_err(), "큰 잎 공유 DAG 는 바이트 예산에서 오류여야 함");
+
+        // 아주 깊은 중첩: 스냅샷 오류 뒤 Obj 해제도 스택 넘침 없이 끝나야 한다
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str("v".into()));
+        b.push(b'}');
+        enc(&mut b, &PV::Str("k".into()));
+        enc(&mut b, &PV::Int(1));
+        for _ in 0..100_000 {
+            b.push(0x85); // TUPLE1
+        }
+        b.extend_from_slice(&[b's', 0x86, b'.']);
+        let p = tmp_pickle("verydeep", &b);
+        assert!(collect(&p).is_err(), "아주 깊은 중첩은 오류로 끝나야 함");
+
+        // 깊은 PV 나무의 drop 도 반복으로 풀린다
+        let mut pv = PV::Int(1);
+        for _ in 0..100_000 {
+            pv = PV::Tuple(vec![pv]);
+        }
+        drop(pv);
     }
 }
