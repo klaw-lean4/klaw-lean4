@@ -230,6 +230,10 @@ fn main() {
         if klaw_emit::path_is_within(p, &out.join("lean")) {
             die(format!("--mods 경로가 출력 디렉터리 안에 있다: {}", p.display()));
         }
+        // checks 단계가 쓰는 심볼 파일을 모듈 목록으로 덮지 않는다.
+        if same_file(p, &out.join("check_symbols.json")) {
+            die(format!("--mods 경로가 심볼 파일과 같다: {}", p.display()));
+        }
     }
     let pool = pool(jobs);
     match pool.install(|| klaw_emit::emit(&laws, &refs, &faults, &out, &kernel)) {

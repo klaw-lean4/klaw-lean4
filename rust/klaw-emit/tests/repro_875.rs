@@ -883,3 +883,246 @@ fn emit_rejects_whitespace_only_meta_and_unreferenced_context_dup_mismatch() {
     );
     assert_eq!(o_ctx.status.code(), Some(1), "{}", stderr(&o_ctx));
 }
+
+// ------------------------------------------------------------ 증분 재리뷰 잔여
+
+#[cfg(unix)]
+#[test]
+fn legacy_backup_of_live_or_committed_txn_is_not_rolled_back() {
+    // 살아 있는 pid 의 새 형식 백업: 병렬 확정 중일 수 있어 건드리지 않는다.
+    let tmp = TmpDir::new("legacy-live-pid");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let bak = out_dir.join(format!(
+        "check_symbols.json.bak-{}-123-0-0",
+        std::process::id()
+    ));
+    fs::write(&bak, "in-flight-old\n").unwrap();
+    let out = run_checks_files(&tmp, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(&bak).unwrap(),
+        "in-flight-old\n",
+        "살아 있는 트랜잭션 백업을 되돌렸다"
+    );
+
+    // 완료 표지가 있는 백업: 확정 완료 뒤 정리 실패 잔여라 되돌리지 않는다.
+    let tmp = TmpDir::new("legacy-done-marker");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(out_dir.join("lean")).unwrap();
+    fs::write(
+        out_dir.join("lean/.klaw-txn-999999-123-0.done"),
+        "999999-123-0",
+    )
+    .unwrap();
+    let bak = out_dir.join("check_symbols.json.bak-999999-123-0-0");
+    fs::write(&bak, "committed-old\n").unwrap();
+    let out = run_checks_files(&tmp, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!bak.exists(), "확정 완료분 백업이 정리되지 않았다");
+    let sym = fs::read_to_string(out_dir.join("check_symbols.json")).unwrap();
+    assert!(!sym.contains("committed-old"), "{sym}");
+
+    // 같은 원본 백업이 여럿이면 임의로 골라 나머지를 소실시키지 않는다.
+    let tmp = TmpDir::new("legacy-duplicate-bak");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    for pid in [999998, 999999] {
+        fs::write(
+            out_dir.join(format!("check_symbols.json.bak-{pid}-123-0-0")),
+            "old\n",
+        )
+        .unwrap();
+    }
+    let out = run_checks_files(&tmp, &[], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("백업이 여럿"), "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_subdirectory_symlink_is_rejected_before_stale_cleanup() {
+    // emit: Laws 가 출력 밖 디렉터리를 가리키면 그 안의 .lean 을 지우지 않는다.
+    let tmp = TmpDir::new("emit-laws-symlink");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.lean"), "outside\n").unwrap();
+    let klawc = tmp.path().join("out/lean/KLawC");
+    fs::create_dir_all(&klawc).unwrap();
+    std::os::unix::fs::symlink(&outside, klawc.join("Laws")).unwrap();
+    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("심볼릭 링크"), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.lean")).unwrap(),
+        "outside\n"
+    );
+
+    // checks: Checks 가 출력 밖을 가리키는 경우도 같다.
+    let tmp = TmpDir::new("checks-dir-symlink");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.lean"), "outside\n").unwrap();
+    let klawc = tmp.path().join("out/lean/KLawC");
+    fs::create_dir_all(&klawc).unwrap();
+    std::os::unix::fs::symlink(&outside, klawc.join("Checks")).unwrap();
+    let out = run_checks_files(&tmp, &[], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.lean")).unwrap(),
+        "outside\n"
+    );
+}
+
+#[test]
+fn deleg_contradiction_malformed_conds_and_farkas_dimension_are_rejected() {
+    let fit_str = |conds: &str| {
+        format!(
+            r#"{{"why":"적합 해소","act":"행위A","a_full":{{"law_name":"갑법","art":1000,"text":"A","mod":"OBL","act":"행위A","conds":{conds},"excs":[],"deleg":"대통령령으로 정한다"}},"b_full":{{"law_name":"을법","art":2000,"text":"B","mod":"PROH","act":"행위A","conds":[],"excs":[]}}}}"#
+        )
+    };
+    // 양·음 모순: 뒤쪽 양의 조건만 보고 통과하지 않는다.
+    let tmp = TmpDir::new("deleg-contradiction");
+    let out = run_checks_files(
+        &tmp,
+        &[(
+            "res_pairs",
+            &format!(
+                "{}\n",
+                fit_str(r#"[["대통령령으로 정한다",true],["대통령령으로 정한다",false]]"#)
+            ),
+        )],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("양·음"), "{}", stderr(&out));
+
+    // 앞쪽 형식 오류도 뒤쪽 양의 조건에 가려지지 않는다.
+    let tmp = TmpDir::new("deleg-malformed-cond");
+    let out = run_checks_files(
+        &tmp,
+        &[(
+            "res_pairs",
+            &format!("{}\n", fit_str(r#"[["x"],["대통령령으로 정한다",false]]"#)),
+        )],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // Farkas 행 차원 불일치
+    let tmp = TmpDir::new("farkas-dim");
+    let row = r#"{"lin":[[[1,0],0],[[1],0]],"lam":[1,1],"constraints":[{"law":"가","art":"제1조","text":"T"},{"law":"나","art":"제2조","text":"U"}]}"#;
+    let out = run_checks_files(&tmp, &[("farkas", &format!("{row}\n"))], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("차원"), "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn kernel_broken_non_lean_link_is_ignored_but_broken_lean_link_fails() {
+    let tmp = TmpDir::new("kernel-broken-link");
+    let kernel = tmp.path().join("kernel");
+    fs::create_dir_all(kernel.join("Core")).unwrap();
+    fs::create_dir_all(kernel.join("Theories")).unwrap();
+    for name in ["Core.lean", "Theories.lean", "AuditCmd.lean"] {
+        fs::write(kernel.join(name), "-- kernel\n").unwrap();
+    }
+    std::os::unix::fs::symlink(tmp.path().join("missing"), kernel.join("README.bak")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("missing"), kernel.join("Core/notes.bak")).unwrap();
+    fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+    let run = |tmp: &TmpDir| {
+        Command::new(bin())
+            .arg("--laws")
+            .arg(tmp.path().join("laws.jsonl"))
+            .arg("--refs")
+            .arg(tmp.path().join("refs.jsonl"))
+            .arg("--faults")
+            .arg(tmp.path().join("faults.jsonl"))
+            .arg("--out")
+            .arg(tmp.path().join("out"))
+            .arg("--kernel")
+            .arg(tmp.path().join("kernel"))
+            .arg("--jobs")
+            .arg("1")
+            .output()
+            .unwrap()
+    };
+    let out = run(&tmp);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    std::os::unix::fs::symlink(tmp.path().join("missing"), kernel.join("Extra.lean")).unwrap();
+    let out = run(&tmp);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn deleted_article_dup_residue_and_null_fault_coords_are_tolerated() {
+    // 삭제된 조 안의 중복 구조 잔재는 문맥 법령 검사를 막지 않는다.
+    let dup_deleted = r#"{"code":1000,"deleted":true,"paras":[{"no":1,"deleted":false,"items":[{"no":1}]},{"no":1,"deleted":false,"items":[{"no":2}]}]}"#;
+    let tmp = TmpDir::new("ctx-deleted-dup");
+    let out = run_emit(
+        tmp.path(),
+        &format!(
+            "{}\n{}\n",
+            good_law(),
+            law_with("000099", "문맥법", "법률", "true", dup_deleted)
+        ),
+        "",
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // 안 쓰는 결함 좌표의 null 은 없는 좌표와 같다.
+    let tmp = TmpDir::new("fault-null-coords");
+    let f = r#"{"grade":"A","kind":"danglingArticle","law":"000001","art":1000,"para":null,"item":null,"dst":"000001","dst_art":9999,"dst_para":null,"dst_item":null,"dst_mok":null,"annex_kind":null,"annex_code":null,"msg":"x","quote":"y"}"#;
+    let out = run_emit(
+        tmp.path(),
+        &format!("{}\n", good_law()),
+        "",
+        &format!("{f}\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // 명제에 쓰는 좌표가 null 이면 여전히 오류다.
+    let tmp = TmpDir::new("fault-null-used-coord");
+    let f = r#"{"grade":"A","kind":"danglingPara","law":"000001","art":1000,"dst":"000001","dst_art":1000,"dst_para":null,"msg":"x","quote":"y"}"#;
+    let out = run_emit(
+        tmp.path(),
+        &format!("{}\n", good_law()),
+        "",
+        &format!("{f}\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn mods_output_must_not_overwrite_check_symbols() {
+    let tmp = TmpDir::new("mods-check-symbols");
+    fs::write(tmp.path().join("laws.jsonl"), format!("{}\n", good_law())).unwrap();
+    fs::write(tmp.path().join("refs.jsonl"), "").unwrap();
+    fs::write(tmp.path().join("faults.jsonl"), "").unwrap();
+    let sym = tmp.path().join("out/check_symbols.json");
+    fs::create_dir_all(sym.parent().unwrap()).unwrap();
+    fs::write(&sym, "{\"atoms\": {}}\n").unwrap();
+    let out = Command::new(bin())
+        .arg("--laws")
+        .arg(tmp.path().join("laws.jsonl"))
+        .arg("--refs")
+        .arg(tmp.path().join("refs.jsonl"))
+        .arg("--faults")
+        .arg(tmp.path().join("faults.jsonl"))
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--kernel")
+        .arg(kernel())
+        .arg("--mods")
+        .arg(&sym)
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(&sym).unwrap(), "{\"atoms\": {}}\n");
+}

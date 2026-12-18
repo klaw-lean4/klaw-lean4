@@ -221,7 +221,13 @@ pub(crate) fn unique_suffix() -> String {
     format!("{}-{}-{}", std::process::id(), nanos, SEQ.fetch_add(1, AOrd::Relaxed))
 }
 
+/// pid 가 살아 있는가. 살아 있는 다른 프로세스의 저널·백업은 건드리지 않기 위한 판정이다.
+/// pid 재사용까지는 가리지 못한다: 재사용된 pid 가 살아 있는 동안 복구는 미뤄지고,
+/// 그 프로세스가 끝나면 다음 실행에서 복구된다(데이터를 되돌리지는 않는다).
 pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     if pid == std::process::id() {
         return true;
     }
@@ -229,10 +235,89 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     {
         Path::new(&format!("/proc/{}", pid)).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // 신호 0 은 보내지 않고 존재·권한만 검사한다. EPERM(1)은 살아 있으나
+        // 권한이 없는 경우, ESRCH(3)는 없는 경우다.
+        unsafe { kill(pid as i32, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                // ERROR_ACCESS_DENIED(5)는 살아 있으나 열 수 없는 경우다.
+                return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok == 0 || code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
+    }
+}
+
+/// 디렉터리 항목 변경(이름 변경·삭제)을 디스크에 내린다. 전원 단절 뒤에도
+/// 저널·완료 표지·백업의 존재 여부가 파일 내용과 어긋나지 않게 하기 위해서다.
+/// Windows 에서는 디렉터리를 같은 방식으로 열 수 없어 강제 종료 복구까지만 보장한다.
+pub(crate) fn sync_dir(dir: &Path) -> R<()> {
+    #[cfg(unix)]
+    {
+        if dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        match fs::File::open(dir) {
+            Ok(f) => f
+                .sync_all()
+                .map_err(|e| format!("{}: 디렉터리 동기화 실패: {}", dir.display(), e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {}", dir.display(), e)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// 출력 하위 디렉터리가 심볼릭 링크이면 거부한다. 링크를 따라가면 stale 수집과
+/// 확정 쓰기가 출력 트리 밖의 `.lean` 을 지우고 덮는다. 출력 루트(`lean`) 자체의
+/// 링크는 호출자가 고른 자리로 보고 그 아래 구성 요소만 검사한다.
+pub(crate) fn reject_symlink_dir(path: &Path) -> R<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "{}: 출력 하위 디렉터리가 심볼릭 링크다 (출력 트리 밖을 지우거나 덮지 않는다)",
+            path.display()
+        )),
+        Ok(m) if !m.file_type().is_dir() => Err(format!(
+            "{}: 출력 하위 자리가 디렉터리가 아니다",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {}", path.display(), e)),
     }
 }
 
@@ -311,7 +396,11 @@ fn write_atomic_text(path: &Path, text: &str) -> R<()> {
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("{}: {}", path.display(), e)
-    })
+    })?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn read_journal(path: &Path) -> R<Vec<JEntry>> {
@@ -369,6 +458,19 @@ fn rollback_entries(unique: &str, entries: &[JEntry]) -> R<()> {
             }
         }
     }
+    let mut parents: Vec<PathBuf> = Vec::new();
+    for e in entries {
+        if let Some(p) = e.dst.parent() {
+            if !parents.iter().any(|x| x == p) {
+                parents.push(p.to_path_buf());
+            }
+        }
+    }
+    for p in &parents {
+        if let Err(err) = sync_dir(p) {
+            errs.push(err);
+        }
+    }
     if errs.is_empty() {
         Ok(())
     } else {
@@ -376,13 +478,36 @@ fn rollback_entries(unique: &str, entries: &[JEntry]) -> R<()> {
     }
 }
 
-fn cleanup_committed(unique: &str, entries: &[JEntry]) {
+/// 확정 완료 뒤 백업·임시 파일을 지운다. 실패를 침묵하면 남은 백업이 다음 실행의
+/// 레거시 복구에 걸려 확정 완료분을 되돌릴 수 있어 오류로 드러낸다.
+fn cleanup_committed(unique: &str, entries: &[JEntry]) -> R<()> {
+    let mut errs = Vec::new();
+    let mut parents: Vec<PathBuf> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let bak = backup_path(&e.dst, unique, i);
-        let _ = remove_any(&bak);
-        if e.place {
-            let _ = remove_any(&e.src);
+        if let Err(err) = remove_any(&bak) {
+            errs.push(format!("{}: 백업 정리 실패: {}", bak.display(), err));
         }
+        if e.place {
+            if let Err(err) = remove_any(&e.src) {
+                errs.push(format!("{}: 임시 파일 정리 실패: {}", e.src.display(), err));
+            }
+        }
+        if let Some(p) = e.dst.parent() {
+            if !parents.iter().any(|x| x == p) {
+                parents.push(p.to_path_buf());
+            }
+        }
+    }
+    for p in &parents {
+        if let Err(err) = sync_dir(p) {
+            errs.push(err);
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
     }
 }
 
@@ -414,12 +539,17 @@ pub(crate) fn recover_txns(marker_dir: &Path) -> R<()> {
         let entries = read_journal(&jp)?;
         let dp = done_path(marker_dir, unique);
         if path_present(&dp) {
-            cleanup_committed(unique, &entries);
+            // 정리 실패 시 저널·완료 표지를 남겨 다음 실행이 다시 정리하게 한다.
+            cleanup_committed(unique, &entries)
+                .map_err(|e| format!("{:?} 확정 완료분 정리 실패 (저널을 남긴다): {}", jp, e))?;
         } else {
             rollback_entries(unique, &entries).map_err(|e| format!("{:?} 저널 되돌리기 실패: {}", jp, e))?;
         }
-        let _ = remove_any(&jp);
-        let _ = remove_any(&dp);
+        // 저널 삭제 실패를 침묵하면 다음 실행이 이미 끝난 되돌리기를 다시 해
+        // 그 사이 놓인 새 파일을 지울 수 있다.
+        remove_any(&jp).map_err(|e| format!("{}: 저널 삭제 실패: {}", jp.display(), e))?;
+        remove_any(&dp).map_err(|e| format!("{}: 완료 표지 삭제 실패: {}", dp.display(), e))?;
+        sync_dir(marker_dir)?;
     }
     // 완료 표지만 남은 경우도 치운다(살아 있는 다른 프로세스의 표지는 건드리지 않는다).
     for name in &names {
@@ -429,9 +559,11 @@ pub(crate) fn recover_txns(marker_dir: &Path) -> R<()> {
             if pid != std::process::id() && pid_alive(pid) {
                 continue;
             }
-            let _ = remove_any(&marker_dir.join(name));
+            let dp = marker_dir.join(name);
+            remove_any(&dp).map_err(|e| format!("{}: 완료 표지 삭제 실패: {}", dp.display(), e))?;
         }
     }
+    sync_dir(marker_dir)?;
     Ok(())
 }
 
@@ -520,8 +652,35 @@ pub(crate) fn commit_txn(ops: &[TxnOp], marker_dir: &Path) -> R<()> {
             // 되돌리지 못했으면 저널을 남겨 다음 시작 때 다시 복구한다.
             return Err(format!("확정 실패, 되돌리기 실패: {}", e));
         }
-        let _ = remove_any(&jp);
+        if let Err(re) = remove_any(&jp)
+            .map_err(|er| format!("{}: 저널 삭제 실패: {}", jp.display(), er))
+            .and_then(|_| sync_dir(marker_dir))
+        {
+            return Err(format!("확정 실패, 앞 상태로 되돌렸으나 {}", re));
+        }
         return Err(format!("확정 실패, 앞 상태로 되돌렸다: {}", e));
+    }
+    // 배치 이름 변경을 디렉터리에 내린 뒤 완료 표지를 남긴다. 표지만 남고 배치가
+    // 유실되면 옛·새 조합이 섞인 채 완료로 판정된다.
+    {
+        let mut parents: Vec<PathBuf> = Vec::new();
+        for e in &entries {
+            if let Some(p) = e.dst.parent() {
+                if !parents.iter().any(|x| x == p) {
+                    parents.push(p.to_path_buf());
+                }
+            }
+        }
+        for p in &parents {
+            if let Err(se) = sync_dir(p) {
+                let rolled = rollback_entries(&unique, &entries);
+                if let Err(re) = rolled {
+                    return Err(format!("배치 동기화 실패: {}; 되돌리기 실패: {}", se, re));
+                }
+                let _ = remove_any(&jp);
+                return Err(format!("배치 동기화 실패, 앞 상태로 되돌렸다: {}", se));
+            }
+        }
     }
     // 여기까지 오면 새 조합이 전부 놓였다. 완료 표지를 남긴 뒤 백업을 지운다.
     let dp = done_path(marker_dir, &unique);
@@ -530,25 +689,48 @@ pub(crate) fn commit_txn(ops: &[TxnOp], marker_dir: &Path) -> R<()> {
         if let Err(re) = rolled {
             return Err(format!("완료 표지 실패: {}; 되돌리기 실패: {}", de, re));
         }
-        let _ = remove_any(&jp);
+        if let Err(re) =
+            remove_any(&jp).map_err(|er| format!("{}: 저널 삭제 실패: {}", jp.display(), er))
+        {
+            return Err(format!("완료 표지 실패, 앞 상태로 되돌렸으나 {}", re));
+        }
         return Err(format!("완료 표지 실패, 앞 상태로 되돌렸다: {}", de));
     }
-    cleanup_committed(&unique, &entries);
-    let _ = remove_any(&jp);
-    let _ = remove_any(&dp);
+    // 정리 실패 시 저널·완료 표지를 남긴다. 다음 실행의 recover_txns 가 정리를
+    // 다시 하고, 남은 백업이 레거시 복구로 확정 완료분을 되돌리지 않는다.
+    cleanup_committed(&unique, &entries).map_err(|e| {
+        format!(
+            "확정은 완료됐으나 백업 정리에 실패했다 (저널을 남긴다): {}",
+            e
+        )
+    })?;
+    remove_any(&jp).map_err(|e| format!("{}: 저널 삭제 실패: {}", jp.display(), e))?;
+    remove_any(&dp).map_err(|e| format!("{}: 완료 표지 삭제 실패: {}", dp.display(), e))?;
+    sync_dir(marker_dir)?;
     Ok(())
 }
 
 /// 저널 없이 남은 옛 `.bak-*` 파일(예전 확정 형식)을 원래 자리로 되돌린다.
 /// `only_prefix` 가 있으면 그 이름의 백업만 본다(디렉터리 전체를 훑을 때 무관한 파일을 건드리지 않게).
-/// 저널이 없는 옛 백업은 강제 종료 잔여물로 보고 pid 와 무관하게 복구한다.
-pub(crate) fn recover_legacy_backups(dir: &Path, only_prefix: Option<&str>) -> R<()> {
+///
+/// 새 형식 백업(`dst.bak-<pid>-<시각>-<순번>-<번호>`)도 이 패턴에 걸리므로,
+/// 저널·완료 표지가 `marker_dir` 에 있거나 pid 가 살아 있는 백업은 건드리지 않는다.
+/// 병렬 실행 중인 확정이나 확정 완료 뒤 정리 실패로 남은 백업을 되돌리면
+/// 확정 중인 조합·확정 완료분이 옛것으로 돌아간다. 같은 원본의 백업이 여럿이면
+/// 어느 것이 최신인지 알 수 없어 임의로 고르지 않고 오류로 드러낸다.
+pub(crate) fn recover_legacy_backups(
+    dir: &Path,
+    only_prefix: Option<&str>,
+    marker_dir: &Path,
+) -> R<()> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {}", dir.display(), e)),
     };
     let mut items: Vec<(PathBuf, String)> = Vec::new();
+    // 완료 표지가 있는 백업은 확정 완료 뒤 정리만 남은 것이므로 되돌리지 않고 지운다.
+    let mut committed: Vec<PathBuf> = Vec::new();
     for e in rd {
         let e = e.map_err(|e| format!("{}: {}", dir.display(), e))?;
         let name = e.file_name();
@@ -567,9 +749,51 @@ pub(crate) fn recover_legacy_backups(dir: &Path, only_prefix: Option<&str>) -> R
         if orig.is_empty() {
             continue;
         }
+        // 새 형식이면 unique 를 떼어 저널·완료 표지·살아 있는 pid 를 확인한다.
+        if let Some(suffix) = after.strip_prefix('-') {
+            if let Some((unique, idx)) = suffix.rsplit_once('-') {
+                let parts: Vec<&str> = unique.split('-').collect();
+                let new_format = parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+                    && !idx.is_empty()
+                    && idx.bytes().all(|b| b.is_ascii_digit());
+                if new_format {
+                    if path_present(&done_path(marker_dir, unique)) {
+                        committed.push(e.path());
+                        continue;
+                    }
+                    if path_present(&journal_path(marker_dir, unique)) {
+                        continue;
+                    }
+                    if let Ok(pid) = parts[0].parse::<u32>() {
+                        if pid_alive(pid) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         items.push((e.path(), orig.to_string()));
     }
+    for bak in &committed {
+        remove_any(bak)
+            .map_err(|e| format!("{}: 확정 완료분 백업 정리 실패: {}", bak.display(), e))?;
+    }
     items.sort();
+    // 같은 원본 백업이 여럿이면 정렬 순서 마지막 것만 남는 침묵 소실을 막는다.
+    for w in items.windows(2) {
+        if w[0].1 == w[1].1 {
+            return Err(format!(
+                "{}: 같은 원본({})의 백업이 여럿이라 어느 것을 되돌릴지 알 수 없다: {} 와 {}",
+                dir.display(),
+                w[0].1,
+                w[0].0.display(),
+                w[1].0.display()
+            ));
+        }
+    }
     for (bak, orig) in items {
         let md = fs::symlink_metadata(&bak).map_err(|e| format!("{}: {}", bak.display(), e))?;
         if md.file_type().is_dir() {
@@ -584,6 +808,7 @@ pub(crate) fn recover_legacy_backups(dir: &Path, only_prefix: Option<&str>) -> R
         }
         fs::rename(&bak, &dst).map_err(|e| format!("{}: {}", dst.display(), e))?;
     }
+    sync_dir(dir)?;
     Ok(())
 }
 
@@ -697,7 +922,14 @@ pub fn kernel_tree(src: &Path) -> R<Vec<(String, String)>> {
         };
         let ft = e.file_type().map_err(|e| format!("{}: {}", src.display(), e))?;
         let is_dir = if ft.is_symlink() {
-            fs::metadata(e.path()).map_err(|er| format!("{}: {}", src.display(), er))?.is_dir()
+            match fs::metadata(e.path()) {
+                Ok(m) => m.is_dir(),
+                // .lean 과 무관한 깨진 링크 하나로 전체가 실패하지 않게 이름으로 판정한다.
+                // .lean 이름의 깨진 링크는 아래 검사·읽기에서 오류로 드러난다.
+                // 커널 원본은 신뢰 경계다: .lean 링크가 밖을 가리키면 그 내용을 복사한다.
+                Err(er) if er.kind() == std::io::ErrorKind::NotFound => false,
+                Err(er) => return Err(format!("{}: {}", src.display(), er)),
+            }
         } else {
             ft.is_dir()
         };
@@ -730,7 +962,12 @@ pub fn kernel_tree(src: &Path) -> R<Vec<(String, String)>> {
             let ft = e.file_type().map_err(|e| format!("{}: {}", d.display(), e))?;
             // file_type 은 심볼릭 링크를 따라가지 않는다. 링크 디렉터리도 하위 디렉터리처럼 드러낸다.
             let is_dir = if ft.is_symlink() {
-                fs::metadata(e.path()).map_err(|er| format!("{}: {}", d.display(), er))?.is_dir()
+                match fs::metadata(e.path()) {
+                    Ok(m) => m.is_dir(),
+                    // 깨진 링크는 이름으로 판정한다: .lean 이면 읽기에서 오류, 아니면 무시.
+                    Err(er) if er.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(er) => return Err(format!("{}: {}", d.display(), er)),
+                }
             } else {
                 ft.is_dir()
             };
@@ -1294,7 +1531,7 @@ fn check_law(l: &V) -> R<()> {
     }
     for a in arts {
         art_code_canon(a.at("code")?, "article.code")?;
-        flag_req(a.get("deleted"), "deleted")?;
+        let a_del = flag_req(a.get("deleted"), "deleted")?;
         let mut para_sig: HashMap<String, Vec<(String, Vec<String>)>> = HashMap::new();
         for p in a.at("paras")?.as_list()? {
             let pk = nat_canon(p.at("no")?, "para.no")?;
@@ -1321,7 +1558,9 @@ fn check_law(l: &V) -> R<()> {
                         }
                     }
                 }
-                if !p_del && !i_del {
+                // 삭제된 조는 생성 대상이 아니므로 그 안의 중복 구조 잔재로 거부하지
+                // 않는다. 번호 형식 검사는 위에서 그대로 한다.
+                if !a_del && !p_del && !i_del {
                     if let Some(ik) = ik_opt {
                         let s = live_subs_sig(i)?;
                         if let Some(prev) = item_sig.get(&ik) {
@@ -1337,7 +1576,7 @@ fn check_law(l: &V) -> R<()> {
                     }
                 }
             }
-            if !p_del {
+            if !a_del && !p_del {
                 let sig = live_items_sig(p)?;
                 if let Some(prev) = para_sig.get(&pk) {
                     if prev != &sig {
@@ -1614,9 +1853,13 @@ fn ref_chunk(
             return Err(at(format!("ValueError: 알 수 없는 결함 kind: {:?}", kind)));
         }
         // 결함의 모든 좌표 칸은 명제에 쓰이지 않더라도 형식을 검사한다 (#875).
+        // `null` 은 없는 좌표와 같은 뜻으로 본다(결함 키도 둘을 같게 접는다).
+        // 명제에 실제로 쓰이는 좌표가 null 이면 아래 g/t 가 오류로 드러낸다.
         for k in ["para", "item", "dst_para", "dst_item", "dst_mok", "annex_kind", "annex_code"] {
             if let Some(v) = f.get(k) {
-                nat_canon(v, k).map_err(&at)?;
+                if !matches!(v, V::Null) {
+                    nat_canon(v, k).map_err(&at)?;
+                }
             }
         }
         let uses_dst_art = matches!(
@@ -1634,7 +1877,9 @@ fn ref_chunk(
         if uses_dst_art {
             art_code_canon(f.at("dst_art").map_err(&at)?, "dst_art").map_err(&at)?;
         } else if let Some(v) = f.get("dst_art") {
-            nat_canon(v, "dst_art").map_err(&at)?;
+            if !matches!(v, V::Null) {
+                nat_canon(v, "dst_art").map_err(&at)?;
+            }
         }
         if kind == "duplicateArticle" {
             art_code_canon(art, "art").map_err(&at)?;
@@ -2177,6 +2422,16 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     }
     if path_within(kernel_src, &lean) || path_within(&lean, kernel_src) {
         return Err(format!("커널 원본과 출력 디렉터리가 겹친다: {}", kernel_src.display()));
+    }
+    // 출력 하위 디렉터리가 링크면 stale 수집·확정 쓰기가 트리 밖을 지우고 덮는다.
+    for d in [
+        &klawc_dir,
+        &laws_dir,
+        &refs_dir,
+        &klawc_dir.join("Core"),
+        &klawc_dir.join("Theories"),
+    ] {
+        reject_symlink_dir(d)?;
     }
     // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
     recover_txns(&lean)?;
@@ -2941,8 +3196,11 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
             }
             Ok(None) => unchanged += 1,
             Err(e) => {
-                stage_err = Some(e);
-                break;
+                // 첫 오류에서 멈추면 뒤쪽 성공분 임시 파일이 남는다. 전건을 훑어
+                // 성공분을 모두 모아 두고 오류 때 함께 지운다.
+                if stage_err.is_none() {
+                    stage_err = Some(e);
+                }
             }
         }
     }
@@ -3021,6 +3279,7 @@ pub struct PenaltyStats {
 /// 한 줄씩 읽어 바로 Lean 줄로 바꾼다(행 dict 는 들고 있지 않는다).
 pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
     let path = out.join("lean").join("KLawC").join("PenaltyTargets.lean");
+    reject_symlink_dir(&out.join("lean").join("KLawC"))?;
     if abs_path(rows) == abs_path(&path) {
         return Err(format!("penalty rows 입력이 출력 파일과 같다: {}", rows.display()));
     }

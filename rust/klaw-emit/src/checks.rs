@@ -12,7 +12,8 @@
 use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
 use crate::{
     art_code_canon, commit_txn, for_lines, lean_doc, lean_doc_text, nat_canon, nat_text, path_within,
-    read_regular_output, recover_legacy_backups, recover_txns, replacement_permissions, scan_stale_lean,
+    read_regular_output, recover_legacy_backups, recover_txns, reject_symlink_dir, replacement_permissions,
+    scan_stale_lean,
     unique_suffix, universal_newlines, TxnOp,
 };
 use regex::Regex;
@@ -236,6 +237,18 @@ impl Sym {
     fn get(&mut self, v: &V) -> R<usize> {
         if matches!(v, V::Null) {
             return Err("ValueError: 원자·행위 값이 null 이다".into());
+        }
+        // 심볼 표는 check_symbols.json 으로 나가므로 엄격한 JSON 소비자가 읽을 수
+        // 없는 Infinity·NaN 토큰을 만들지 않는다. 실수 정규화의 지수 표기
+        // (1e+16·1e-05)는 JSON 수 문법 안이다. 결함 키·인증서 지문은 내부 해시
+        // 입력이라 정규화 표기가 그대로 쓰여도 밖으로 나가지 않는다.
+        if let V::Float(t) = v {
+            if matches!(t.as_str(), "Infinity" | "-Infinity" | "NaN") {
+                return Err(format!(
+                    "ValueError: 원자·행위 값이 유한한 수가 아니다: {}",
+                    t
+                ));
+            }
         }
         let k = v.key()?;
         if let Some(&i) = self.idx.get(&k) {
@@ -1042,16 +1055,32 @@ fn deleg_atom(n: &V) -> R<V> {
             }
             // with_deleg_full 이 매칭된 deleg 원자를 conds 끝에 [d, false] 로 추가하므로 이를 찾는다 (#533).
             // 규범 조건(conds)에 없는 원자를 임의로 쓰지 않는다(#875).
+            // 뒤에서 첫 일치만 보고 멈추지 않고 전체를 훑어 형식 오류와, 고른 원자의
+            // 양·음 모순을 함께 드러낸다.
             if let Some(V::List(conds)) = n.get("conds") {
-                for c in conds.iter().rev() {
+                let mut chosen: Option<V> = None;
+                let mut negatives: Vec<String> = Vec::new();
+                for c in conds {
                     let (atom, neg) = pair(c)?;
-                    if !cond_neg(neg)? {
-                        if let Some(a_s) = atom.as_str() {
-                            if xs.iter().any(|d| d.as_str() == Some(a_s)) {
-                                return Ok(atom.clone());
+                    let neg = cond_neg(neg)?;
+                    if let Some(a_s) = atom.as_str() {
+                        if xs.iter().any(|d| d.as_str() == Some(a_s)) {
+                            if neg {
+                                negatives.push(a_s.to_string());
+                            } else {
+                                chosen = Some(atom.clone());
                             }
                         }
                     }
+                }
+                if let Some(atom) = chosen {
+                    if negatives.iter().any(|x| Some(x.as_str()) == atom.as_str()) {
+                        return Err(format!(
+                            "ValueError: deleg 원자 {} 가 규범 조건(conds)에 양·음으로 함께 있다",
+                            atom.to_py_str()
+                        ));
+                    }
+                    return Ok(atom);
                 }
             }
             Err(format!(
@@ -1065,11 +1094,28 @@ fn deleg_atom(n: &V) -> R<V> {
         // fit_resolves 의 (fit, false) ∈ a.conds 전제가 성립한다(#875).
         Some(V::Str(t)) if !t.is_empty() => {
             if let Some(V::List(conds)) = n.get("conds") {
-                for c in conds.iter().rev() {
+                // 전체를 훑는다: 뒤쪽 양의 조건만 보고 앞쪽 모순·형식 오류를 놓치지 않는다.
+                let (mut positive, mut negative) = (false, false);
+                for c in conds {
                     let (atom, neg) = pair(c)?;
-                    if !cond_neg(neg)? && atom.as_str() == Some(t.as_str()) {
-                        return Ok(V::Str(t.clone()));
+                    if atom.as_str() == Some(t.as_str()) {
+                        if cond_neg(neg)? {
+                            negative = true;
+                        } else {
+                            positive = true;
+                        }
+                    } else {
+                        cond_neg(neg)?;
                     }
+                }
+                if positive && negative {
+                    return Err(format!(
+                        "ValueError: deleg 원자 {} 가 규범 조건(conds)에 양·음으로 함께 있다",
+                        t
+                    ));
+                }
+                if positive {
+                    return Ok(V::Str(t.clone()));
                 }
             }
             Err(format!("ValueError: deleg 원자 {} 가 규범 조건(conds)에 없다", t))
@@ -1344,9 +1390,22 @@ fn r_farkas(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>
     if lin.is_empty() {
         return Err("ValueError: Farkas 선형 제약(lin)이 비어 있다".into());
     }
+    let mut dim: Option<usize> = None;
     for c in lin {
         let (a, b) = pair(c)?;
         let xs: Vec<String> = a.as_list()?.iter().map(|x| int_lit_text(x, "lin.a")).collect::<R<_>>()?;
+        // 행마다 차원이 다르면 커널 decide 실패로만 드러난다. 경계에서 거부한다.
+        match dim {
+            None => dim = Some(xs.len()),
+            Some(d) if d != xs.len() => {
+                return Err(format!(
+                    "ValueError: Farkas lin 행 차원이 서로 다르다 ({} 와 {})",
+                    d,
+                    xs.len()
+                ));
+            }
+            _ => {}
+        }
         cs.push(format!("⟨[{}], {}⟩", xs.join(", "), int_lit_text(b, "lin.b")?));
     }
     let ls: Vec<String> = f.at("lam")?.as_list()?.iter().map(|x| nat_text(x, "lam")).collect::<R<_>>()?;
@@ -1424,16 +1483,20 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     let lean_root = out.join("lean");
     let klawc_dir = lean_root.join("KLawC");
     let checks_dir = klawc_dir.join("Checks");
+    // 출력 하위 디렉터리가 링크면 stale 수집·확정 쓰기가 트리 밖을 지우고 덮는다.
+    reject_symlink_dir(&klawc_dir)?;
+    reject_symlink_dir(&checks_dir)?;
     // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
-    recover_txns(&lean_root)?;
-    recover_legacy_backups(&checks_dir, None)?;
-    recover_legacy_backups(out, Some("check_symbols.json"))?;
+    // 레거시 복구를 먼저 해야 완료 표지가 지워지기 전에 확정 완료분 백업을 가릴 수 있다.
+    recover_legacy_backups(&checks_dir, None, &lean_root)?;
+    recover_legacy_backups(out, Some("check_symbols.json"), &lean_root)?;
     if let Some(m) = mutations {
         if let Some(name) = m.file_name().and_then(|n| n.to_str()) {
             let parent = m.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            recover_legacy_backups(parent, Some(name))?;
+            recover_legacy_backups(parent, Some(name), &lean_root)?;
         }
     }
+    recover_txns(&lean_root)?;
     // 스테이징은 유일 이름이라 pid 재사용·고아와 부딪히지 않고, 남은 고아는 시작 때 치운다.
     clean_stale_stages(&klawc_dir)?;
     let stage_dir = klawc_dir.join(format!("Checks.stage-{}", unique_suffix()));
@@ -1733,6 +1796,8 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
     let rest: Vec<&String> = mods.iter().filter(|m| !is_core(m)).collect();
     let lean_root = out.join("lean");
     let dir = lean_root.join("KLawC").join("Shards");
+    reject_symlink_dir(&lean_root.join("KLawC"))?;
+    reject_symlink_dir(&dir)?;
     recover_txns(&lean_root)?;
     let mut shards = Vec::new();
     let mut keep = HashSet::new();
