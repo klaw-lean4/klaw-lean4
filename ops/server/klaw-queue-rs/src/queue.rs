@@ -17,7 +17,8 @@ use crate::logtail::{
     DEFAULT_TAIL_LINES,
 };
 use crate::scheduler::{
-    compute_memory_high, cpu_lease, estimate, evaluate_psi, fits_budget, floor_mem,
+    compute_memory_high, cpu_lease, display_estimate, estimate, evaluate_psi, fits_budget,
+    floor_mem,
     is_exclusive_name, is_heavy_cmd, is_heavy_name, job_key, lease, next_slots_gradient,
     parse_size, plan, safe_or_soft_overcommit, sanitize_slots_state, share, start_mem,
     ticket_rank, GrantState, HistEntry, Job, Lane, RunInfo, AGE_SEC_MAX, AGE_SEC_MIN, BLOCK_SEC,
@@ -484,6 +485,49 @@ impl Queue {
             mem
         };
         (d, sm, cpu)
+    }
+
+    /// 현황판 표시용 예상치 (#854). 정확한 이름 키의 표본이 모자라면, 이름에 check.sh·corpus
+    /// 토큰이 있는 작업은 그 대표 이력으로, `r2` 같은 회차 토큰을 뺀 키로 차례로 물러난다.
+    /// 스케줄러 키(`job_key`) 자체는 오인 병합을 막기 위해 그대로 둔다.
+    pub fn display_est(
+        &self,
+        name: &str,
+        hist: &HashMap<String, Vec<HistEntry>>,
+        dur_floor: f64,
+        cpu_floor: f64,
+    ) -> Option<(f64, f64, usize)> {
+        let ok_n = |k: &str| {
+            hist.get(k)
+                .map(|v| v.iter().filter(|h| h.rc == 0 && h.measured).count())
+                .unwrap_or(0)
+        };
+        let mut candidates = vec![job_key(name)];
+        let toks: Vec<&str> = name.split_whitespace().collect();
+        if toks.iter().any(|t| *t == "check.sh" || t.ends_with("/check.sh")) {
+            candidates.push("check.sh".to_string());
+        }
+        if toks.iter().any(|t| *t == "corpus") {
+            candidates.push("actions corpus".to_string());
+        }
+        let stripped: Vec<&str> = toks
+            .iter()
+            .copied()
+            .filter(|t| {
+                !(t.len() > 1
+                    && t.starts_with('r')
+                    && t[1..].chars().all(|c| c.is_ascii_digit()))
+            })
+            .collect();
+        if stripped.len() != toks.len() {
+            candidates.push(job_key(&stripped.join(" ")));
+        }
+        candidates.dedup();
+        let key = candidates
+            .iter()
+            .find(|k| ok_n(k) >= MIN_SAMPLES)
+            .or_else(|| candidates.iter().max_by_key(|k| ok_n(k)))?;
+        display_estimate(hist.get(key).map(|v| v.as_slice()).unwrap_or(&[]), dur_floor, cpu_floor)
     }
 
     pub fn schedule(&self, run: &[Value], waiting: &[Value]) -> HashMap<String, f64> {
@@ -969,8 +1013,20 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     .as_ref()
                     .map(|u| Value::Int((u.cpu_sec * 1e6) as i64))
                     .unwrap_or(Value::Null);
-                // 이력 기반 예상 소요 초. 현황판 진행 바·예상 완료 시각의 기준이다 (#854).
-                let (est_dur, _, _) = q.ask(r, &hist);
+                // 이력 기반 예상 소요·총 CPU 시간. 현황판 진행 바·예상 완료 시각의 기준이다 (#854).
+                // 이미 지난 경과·누적 CPU를 하한으로 조건부 예상치를 잡는다.
+                let name = r.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let start = r.get("start").and_then(|x| x.as_f64()).unwrap_or(now);
+                let cpu_done = cg.as_ref().map(|u| u.cpu_sec).unwrap_or(0.0);
+                let (est_dur, est_cpu, est_n) = match q.display_est(
+                    name,
+                    &hist,
+                    (now - start).max(0.0),
+                    cpu_done,
+                ) {
+                    Some((d, c, n)) => (d, Value::Num(c), n),
+                    None => (q.ask(r, &hist).0, Value::Null, 0),
+                };
                 let id_str = r.get("id").and_then(|x| x.as_str()).unwrap_or("");
                 let log_tail = load_running_log_tail(q, id_str, r, DEFAULT_TAIL_LINES);
                 obj(vec![
@@ -989,6 +1045,8 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("frozen", Value::Bool(frozen)),
                     ("cpu_usec", cpu_usec),
                     ("est_dur", Value::Num(est_dur)),
+                    ("est_cpu", est_cpu),
+                    ("est_n", Value::Int(est_n as i64)),
                     ("log", r.get("log").cloned().unwrap_or(Value::Null)),
                     (
                         "log_tail",
@@ -1004,7 +1062,12 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                 let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
                 let alone = t.get("old").and_then(|x| x.as_bool()).unwrap_or(false)
                     || t.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false);
-                let (est_dur, em, ec) = q.ask(t, &hist);
+                let (ask_dur, em, ec) = q.ask(t, &hist);
+                let tname = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let (est_dur, est_cpu, est_n) = match q.display_est(tname, &hist, 0.0, 0.0) {
+                    Some((d, c, n)) => (d, Value::Num(c), n),
+                    None => (ask_dur, Value::Null, 0),
+                };
                 let (m, c) = if alone {
                     (q.cap_mem, q.cap_cpu)
                 } else {
@@ -1027,6 +1090,8 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("alone", Value::Bool(alone)),
                     ("eta", eta),
                     ("est_dur", Value::Num(est_dur)),
+                    ("est_cpu", est_cpu),
+                    ("est_n", Value::Int(est_n as i64)),
                 ])
             })
             .collect();
