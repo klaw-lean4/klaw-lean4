@@ -273,6 +273,7 @@ struct CorpusDet {
     b: Option<i64>,
     c: Option<i64>,
     m: Option<i64>,
+    has_sem_metrics: bool,
     conflicts: i64,
     qty_conflicts: i64,
     def_conflicts: i64,
@@ -282,6 +283,16 @@ struct CorpusDet {
 }
 
 impl CorpusDet {
+    /// 등급 지표나 충돌·불일치 지표가 하나라도 실제로 측정됐는가.
+    /// 지표가 없거나 값이 모두 null 이면 미측정이다 (#912).
+    fn detection_measured(&self) -> bool {
+        self.a.is_some()
+            || self.b.is_some()
+            || self.c.is_some()
+            || self.m.is_some()
+            || self.has_sem_metrics
+    }
+
     fn total_signals(&self) -> i64 {
         self.a.unwrap_or(0)
             + self.b.unwrap_or(0)
@@ -349,6 +360,14 @@ fn corpus_detection(
         .and_then(Value::as_i64)
         .or_else(|| fm.map(|_| fault_m));
 
+    let has_sem_metrics = [
+        "conflicts",
+        "quantity_conflicts",
+        "definition_conflicts",
+        "farkas_conflicts",
+    ]
+    .iter()
+    .any(|k| m.and_then(|o| o.get(*k)).and_then(Value::as_i64).is_some());
     let conflicts = m
         .and_then(|o| o.get("conflicts"))
         .and_then(Value::as_i64)
@@ -391,6 +410,7 @@ fn corpus_detection(
         b,
         c: c_gr,
         m: m_gr,
+        has_sem_metrics,
         conflicts,
         qty_conflicts,
         def_conflicts,
@@ -466,7 +486,8 @@ fn render_doc_group_summary(
             if let Some(v) = d.m {
                 gm = Some(gm.unwrap_or(0) + v);
             }
-            sem_tot += d.conflicts + d.qty_conflicts + d.def_conflicts;
+            // 그룹 합계가 유형별 내역(기한 모순 포함)과 합치하도록 farkas_conflicts 도 더한다 (#912).
+            sem_tot += d.conflicts + d.qty_conflicts + d.def_conflicts + d.farkas_conflicts;
             if d.total_signals() > 0 {
                 det_corps += 1;
             }
@@ -521,9 +542,14 @@ fn render_expanded_detections(
     }
     let mut rows = Vec::new();
     let mut clean_by_group: BTreeMap<DocGroup, Vec<String>> = BTreeMap::new();
+    let mut unmeasured_by_group: BTreeMap<DocGroup, Vec<String>> = BTreeMap::new();
     for c in expanded {
         let g = doc_group(c);
         let d = corpus_detection(c, metrics_corps, build_faults);
+        if !d.detection_measured() {
+            unmeasured_by_group.entry(g).or_default().push(corpus_name(c).to_string());
+            continue;
+        }
         if d.total_signals() == 0 {
             clean_by_group.entry(g).or_default().push(corpus_name(c).to_string());
             continue;
@@ -567,6 +593,21 @@ fn render_expanded_detections(
             })
             .collect();
         out.push(format!("검출 0건 확장 코퍼스: {}.", parts.join(" · ")));
+    }
+    if !unmeasured_by_group.is_empty() {
+        let parts: Vec<String> = unmeasured_by_group
+            .into_iter()
+            .map(|(g, names)| {
+                let total = names.len();
+                let preview = if total <= 6 {
+                    names.join(", ")
+                } else {
+                    format!("{} 외 {}종", names[..5].join(", "), total - 5)
+                };
+                format!("{} {}종({})", g.name, total, esc(&preview))
+            })
+            .collect();
+        out.push(format!("미측정 확장 코퍼스(검출 0건과 구분): {}.", parts.join(" · ")));
     }
     Some(out.join("\n\n"))
 }
@@ -2520,6 +2561,40 @@ mod tests {
         assert!(svg.contains("전체(측정 코퍼스)"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn farkas_counts_in_group_total_and_unmeasured_is_not_clean_912() {
+        let all = vec!["ftc".to_string(), "baiPvcs".to_string(), "prec".to_string()];
+        let corps = json!({
+            "ftc": {"grade_a": 0, "grade_b": 0, "grade_c": 0, "grade_m": 0, "conflicts": 0, "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 5},
+            "baiPvcs": {"grade_a": null, "grade_b": null, "grade_c": null, "grade_m": null, "conflicts": null, "quantity_conflicts": null, "definition_conflicts": null, "farkas_conflicts": null}
+        });
+        let mc = corps.as_object().unwrap();
+        let summary = render_doc_group_summary(&all, Some(mc), None).unwrap();
+        // 위원회 결정문·의결서 그룹: 충돌·불일치 합계가 farkas 5 를 포함해야 한다.
+        let row = summary.lines().find(|l| l.contains("위원회 결정문·의결서")).unwrap();
+        let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(cells[9], "5", "그룹 합계에 기한 모순을 포함해야 한다: {row}");
+        assert!(cells[10].contains("기한 모순(5)"), "{row}");
+        // 전부 null 인 baiPvcs 는 검출 0건이 아니라 미측정이다.
+        let det = render_expanded_detections(&all, Some(mc), None).unwrap();
+        assert!(det.contains("미측정 확장 코퍼스"), "{det}");
+        let clean_line = det.lines().find(|l| l.starts_with("검출 0건 확장 코퍼스")).unwrap_or("");
+        assert!(!clean_line.contains("감사원 사전컨설팅"), "미측정을 검출 0건으로 넣었다: {det}");
+
+        // 등급이 null 이어도 충돌·불일치 숫자가 측정되어 있으면 미측정으로 빠지지 않는다.
+        let corps_sem_only = json!({
+            "ftc": {"grade_a": null, "grade_b": null, "grade_c": null, "grade_m": null, "farkas_conflicts": 2}
+        });
+        let det_sem = render_expanded_detections(
+            &["ftc".to_string()],
+            corps_sem_only.as_object(),
+            None,
+        )
+        .unwrap();
+        assert!(det_sem.contains("기한 모순(2)"), "충돌 지표가 있는 코퍼스가 누락됨: {det_sem}");
+        assert!(!det_sem.contains("미측정 확장 코퍼스"), "측정된 충돌 지표를 미측정으로 분류함: {det_sem}");
     }
 
     #[test]

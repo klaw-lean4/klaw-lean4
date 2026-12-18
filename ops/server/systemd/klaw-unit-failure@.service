@@ -9,5 +9,7 @@ MemoryHigh=48M
 MemorySwapMax=0
 # 알림이 멈춰도 유닛이 activating 에 남지 않게 한다. 이 유닛에는 OnFailure 를 달지 않는다
 # (자신이 실패해 알림이 무한히 이어지는 것을 막는다, #805).
+# 프로그램 쪽 전체 예산(KLAW_UNIT_FAILURE_BUDGET_SEC, 기본 90초·최대 110초)이 이 상한 안에서
+# 조회·잠금·Discord 전송을 모두 끝낸다(#887).
 TimeoutStartSec=2min
 TimeoutStopSec=20s
