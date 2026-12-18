@@ -450,6 +450,8 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
             // 기존 항목을 지우고 새로 쓴다. 읽기 전용 파일이나 링크 자리에 그대로 덮어쓰면
             // 내용·권한이 어긋난 채 실패하거나(권한 없음) 링크 대상을 건드린다 (#711).
             if fs::symlink_metadata(&dp).is_ok() {
+                // Windows는 읽기 전용 파일을 지울 수 없어 먼저 쓰기 가능하게 푼다 (#890).
+                let _ = crate::sys::set_file_mode(&dp, 0o644);
                 let _ = fs::remove_file(&dp);
             }
             if fs::copy(src_dir.join(rel), &dp).is_err() {
