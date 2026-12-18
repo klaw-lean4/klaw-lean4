@@ -674,3 +674,72 @@ fn fault_false_boolean_art_and_string_flags_are_rejected() {
     let out_f = run_emit(tmp_f.path(), &format!("{}\n", good_law()), "", &format!("{bad_fdc}\n"));
     assert_eq!(out_f.status.code(), Some(1), "문자열 first_day_counted 플래그를 받아들였다: {}", stderr(&out_f));
 }
+
+/// 조·항 `deleted` 누락·null 은 현행으로 접히지 않는다(생산자는 항상 채운다).
+/// 호·목 `deleted` 는 생산자가 거짓일 때 생략하므로 누락을 허용한다.
+#[test]
+fn missing_article_or_para_deleted_is_rejected_but_item_mok_may_omit() {
+    for arts in [
+        r#"{"code":1000,"paras":[]}"#,
+        r#"{"code":1000,"deleted":null,"paras":[]}"#,
+        r#"{"code":1000,"deleted":false,"paras":[{"no":1,"items":[]}]}"#,
+        r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":null,"items":[]}]}"#,
+    ] {
+        let tmp = TmpDir::new("deleted-missing");
+        let out = run_emit(tmp.path(), &format!("{}\n", law("000001", "시험법", "법률", false, arts)), "", "");
+        assert_eq!(out.status.code(), Some(1), "deleted 누락 {arts} 를 받아들였다: {}", stderr(&out));
+    }
+    let ok = r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[{"no":1,"subs":[{"no":1}]}]}]}"#;
+    let tmp = TmpDir::new("deleted-omit-item");
+    let out = run_emit(tmp.path(), &format!("{}\n", law("000001", "시험법", "법률", false, ok)), "", "");
+    assert_eq!(out.status.code(), Some(0), "호·목 deleted 생략을 거부했다: {}", stderr(&out));
+}
+
+/// dedup 지문 경계: 값 안 `\0` 이동이나 조/항 구조 이동으로 다른 레코드가 같은 지문이 되면 안 된다.
+#[test]
+fn duplicate_fingerprint_distinguishes_nul_shift_and_structure_shift() {
+    // effective/sha256 경계를 \0 으로 민 쌍 (구분자만 쓰면 같은 수열)
+    let a = r#"{"id":"000001","name":"갑법","kind":"법률","sha256":"1111222233334444","effective":"20260101\u0000x","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
+    let b = r#"{"id":"000001","name":"갑법","kind":"법률","sha256":"x\u00001111222233334444","effective":"20260101","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#;
+    let tmp = TmpDir::new("fp-nul");
+    let out = run_emit(tmp.path(), &format!("{a}\n{b}\n"), "", "");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={err}");
+    assert!(err.contains("경고") && err.contains("000001"), "\\0 경계 이동 중복을 보고하지 않았다: {err}");
+
+    // 한 조의 항 1 인 쌍 대 조 1000 + 조 1 인 쌍 (구조 표지 없으면 같은 수열)
+    let c = law("000001", "갑법", "법률", false, r#"{"code":1000,"deleted":false,"paras":[{"no":1,"deleted":false,"items":[]}]}"#);
+    let d = law(
+        "000001",
+        "갑법",
+        "법률",
+        false,
+        r#"{"code":1000,"deleted":false,"paras":[]},{"code":1,"deleted":false,"paras":[]}"#,
+    );
+    let tmp = TmpDir::new("fp-struct");
+    let out = run_emit(tmp.path(), &format!("{c}\n{d}\n"), "", "");
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={err}");
+    assert!(err.contains("경고") && err.contains("000001"), "구조 이동 중복을 보고하지 않았다: {err}");
+}
+
+/// 결함 `grade` 표기 변형은 조용히 생성에서 빠지지 않고 오류다. A·B·C·M 만 허용한다.
+#[test]
+fn fault_grade_spelling_variants_are_rejected() {
+    for g in [r#""a""#, r#""A ""#, r#""""#, "1", "null", "true"] {
+        let f = format!(
+            r#"{{"grade":{g},"kind":"danglingArticle","law":"000001","art":1000,"dst":"000001","dst_art":9999,"msg":"없는 조","quote":"제1조"}}"#
+        );
+        let tmp = TmpDir::new("grade-variant");
+        let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+        assert_eq!(out.status.code(), Some(1), "grade {g} 를 받아들였다: {}", stderr(&out));
+    }
+    for g in ["A", "B", "C", "M"] {
+        let f = format!(
+            r#"{{"grade":"{g}","kind":"danglingArticle","law":"000001","art":1000,"dst":"000001","dst_art":9999,"msg":"없는 조","quote":"제1조"}}"#
+        );
+        let tmp = TmpDir::new("grade-ok");
+        let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f}\n"));
+        assert_eq!(out.status.code(), Some(0), "grade {g} 를 거부했다: {}", stderr(&out));
+    }
+}

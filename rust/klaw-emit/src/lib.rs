@@ -264,6 +264,15 @@ fn flag(v: Option<&V>, what: &str) -> R<bool> {
     }
 }
 
+/// 생산자가 항상 채우는 참·거짓 칸(조·항 `deleted`). 누락·`null` 을 현행으로 접지 않는다(#823).
+/// 호·목 `deleted` 는 생산자가 거짓일 때 생략하므로 이 검사를 쓰지 않는다.
+fn flag_req(v: Option<&V>, what: &str) -> R<bool> {
+    match v {
+        None | Some(V::Null) => Err(format!("KeyError: '{}' 칸이 없다 (누락·null 을 거짓으로 읽지 않는다)", what)),
+        _ => flag(v, what),
+    }
+}
+
 /// 10진 비음수 글자끼리의 `<` 비교(자릿수 → 사전순). 빅 정수를 u64 로 줄이지 않는다.
 fn nat_lt(a: &str, b: &str) -> bool {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b)) == std::cmp::Ordering::Less
@@ -414,7 +423,7 @@ fn emit_list_r5(rs: &[&Ref]) -> R<String> {
 /// 같은 번호가 다시 오면 목록에 두 번 넣지 않는다(처음 자리를 지킨다).
 fn art_lit(a: &V) -> R<String> {
     let paras = a.at("paras")?.as_list()?;
-    let live = !flag(a.get("deleted"), "deleted")?;
+    let live = !flag_req(a.get("deleted"), "deleted")?;
     // (정규형 번호, 항 번호, 항 dict, 삭제 여부) — 번호 정규형으로 같은 수를 가른다
     let mut plist: Vec<(String, &V, &V, bool)> = Vec::with_capacity(paras.len());
     let mut ps: Vec<&V> = Vec::new();
@@ -422,7 +431,7 @@ fn art_lit(a: &V) -> R<String> {
     for p in paras {
         let no = p.at("no")?;
         let k = nat_canon(no, "para.no")?;
-        let d = flag(p.get("deleted"), "deleted")?;
+        let d = flag_req(p.get("deleted"), "deleted")?;
         if k != "0" && ps_key.insert(k.clone()) {
             ps.push(no);
         }
@@ -589,10 +598,10 @@ fn check_law(l: &V) -> R<()> {
     l.at("sha256")?.as_str().ok_or("TypeError: sha256 is not subscriptable")?;
     for a in l.at("articles")?.as_list()? {
         nat_canon(a.at("code")?, "article.code")?;
-        flag(a.get("deleted"), "deleted")?;
+        flag_req(a.get("deleted"), "deleted")?;
         for p in a.at("paras")?.as_list()? {
             nat_canon(p.at("no")?, "para.no")?;
-            let p_del = flag(p.get("deleted"), "deleted")?;
+            let p_del = flag_req(p.get("deleted"), "deleted")?;
             let items = match (p_del, p.get("items")) {
                 (true, None) => &[][..],
                 _ => p.at("items")?.as_list()?,
@@ -694,7 +703,7 @@ fn law_chunk(l: &V, numeric: &str) -> R<String> {
         // key=(deleted, -len(paras)), 안정 정렬
         let mut keyed: Vec<(bool, usize, &V)> = Vec::with_capacity(cs.len());
         for a in cs.drain(..) {
-            keyed.push((flag(a.get("deleted"), "deleted")?, a.at("paras")?.as_list()?.len(), a));
+            keyed.push((flag_req(a.get("deleted"), "deleted")?, a.at("paras")?.as_list()?.len(), a));
         }
         keyed.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.1.cmp(&x.1)));
         let mut it = keyed.into_iter();
@@ -1157,50 +1166,66 @@ struct ParsedLaw {
 /// emit 이 읽는 값만 순서대로 해시한다(사전 키 순서·건너뛰는 값에 흔들리지 않는다).
 /// 읽는 자리의 자료형도 함께 검사한다(문자열 `deleted`·`"01"` 같은 혼합).
 fn law_fingerprint(l: &V) -> R<String> {
-    fn feed(h: &mut Sha256, s: &str) {
+    // 값마다 종류 표지+길이 접두사를 붙인다. 구분자만으로는 값 안의 `\0` 이나
+    // 조/항 경계 이동으로 서로 다른 레코드가 같은 지문이 될 수 있다(#823).
+    fn feed(h: &mut Sha256, tag: u8, s: &str) {
+        h.update([tag]);
+        h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
-        h.update([0u8]);
     }
     /// 수는 정규형 글자만 해시한다(할당 없이).
-    fn feed_nat(h: &mut Sha256, v: &V, what: &str) -> R<()> {
+    fn feed_nat(h: &mut Sha256, tag: u8, v: &V, what: &str) -> R<()> {
         let t = nat_text(v, what)?;
         let c = t.trim_start_matches('0');
-        h.update(if c.is_empty() { b"0".as_slice() } else { c.as_bytes() });
-        h.update([0u8]);
+        feed(h, tag, if c.is_empty() { "0" } else { c });
         Ok(())
     }
+    // 머리 칸은 누락·자료형까지 가른다(누락과 빈 문자열, 문자열 "1" 과 정수 1).
+    fn feed_head(h: &mut Sha256, tag: u8, v: Option<&V>) {
+        match v {
+            None => feed(h, tag, "\0missing"),
+            Some(x) => {
+                feed(h, tag, x.type_name());
+                feed(h, tag, &x.to_py_str());
+            }
+        }
+    }
     let mut h = Sha256::new();
-    feed(&mut h, &l.get("name").map(|v| v.to_py_str()).unwrap_or_default());
-    feed(&mut h, &l.get("kind").map(|v| v.to_py_str()).unwrap_or_default());
-    feed(&mut h, &l.get("effective").map(|v| v.to_py_str()).unwrap_or_default());
-    feed(&mut h, &l.get("sha256").map(|v| v.to_py_str()).unwrap_or_default());
-    feed(&mut h, if flag(l.get("context"), "context")? { "1" } else { "0" });
+    feed_head(&mut h, b'n', l.get("name"));
+    feed_head(&mut h, b'k', l.get("kind"));
+    feed_head(&mut h, b'e', l.get("effective"));
+    feed_head(&mut h, b's', l.get("sha256"));
+    feed(&mut h, b'c', if flag(l.get("context"), "context")? { "1" } else { "0" });
     for a in l.at("articles")?.as_list()? {
-        feed_nat(&mut h, a.at("code")?, "article.code")?;
-        feed(&mut h, if flag(a.get("deleted"), "deleted")? { "1" } else { "0" });
+        feed(&mut h, b'A', "");
+        feed_nat(&mut h, b'a', a.at("code")?, "article.code")?;
+        feed(&mut h, b'd', if flag_req(a.get("deleted"), "deleted")? { "1" } else { "0" });
         for p in a.at("paras")?.as_list()? {
-            feed_nat(&mut h, p.at("no")?, "para.no")?;
-            let p_del = flag(p.get("deleted"), "deleted")?;
-            feed(&mut h, if p_del { "1" } else { "0" });
+            feed(&mut h, b'P', "");
+            feed_nat(&mut h, b'p', p.at("no")?, "para.no")?;
+            let p_del = flag_req(p.get("deleted"), "deleted")?;
+            feed(&mut h, b'd', if p_del { "1" } else { "0" });
             let items = match (p_del, p.get("items")) {
                 (true, None) => &[][..],
                 _ => p.at("items")?.as_list()?,
             };
             for i in items {
+                feed(&mut h, b'I', "");
                 let i_del = flag(i.get("deleted"), "deleted")?;
                 match (i_del, i.get("no")) {
-                    (true, None) => feed(&mut h, ""),
-                    _ => feed_nat(&mut h, i.at("no")?, "item.no")?,
+                    (true, None) => feed(&mut h, b'i', ""),
+                    _ => feed_nat(&mut h, b'i', i.at("no")?, "item.no")?,
                 }
-                feed(&mut h, if i_del { "1" } else { "0" });
+                feed(&mut h, b'd', if i_del { "1" } else { "0" });
                 if let Some(subs) = i.get("subs") {
                     for sb in subs.as_list()? {
+                        feed(&mut h, b'S', "");
                         let s_del = flag(sb.get("deleted"), "deleted")?;
                         match (s_del, sb.get("no")) {
-                            (true, None) => feed(&mut h, ""),
-                            _ => feed_nat(&mut h, sb.at("no")?, "mok.no")?,
+                            (true, None) => feed(&mut h, b'm', ""),
+                            _ => feed_nat(&mut h, b'm', sb.at("no")?, "mok.no")?,
                         }
-                        feed(&mut h, if s_del { "1" } else { "0" });
+                        feed(&mut h, b'd', if s_del { "1" } else { "0" });
                     }
                 }
             }
@@ -1208,13 +1233,13 @@ fn law_fingerprint(l: &V) -> R<String> {
     }
     if let Some(an) = l.get("annexes") {
         for x in an.as_list()? {
-            feed_nat(&mut h, x.at("kind")?, "annex.kind")?;
-            feed_nat(&mut h, x.at("code")?, "annex.code")?;
+            feed(&mut h, b'X', "");
+            feed_nat(&mut h, b'x', x.at("kind")?, "annex.kind")?;
+            feed_nat(&mut h, b'y', x.at("code")?, "annex.code")?;
         }
     }
     Ok(hex(&h.finalize()))
 }
-
 /// 보고용 요약: 어느 필드가 다른지 사람이 읽을 수 있게 적는다.
 fn law_sig(l: &V) -> String {
     let t = |k: &str| l.get(k).map(|v| v.to_py_str()).unwrap_or_default();
@@ -1342,7 +1367,12 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         {
             pfs.push(f.clone());
         }
-        let generated = matches!(f.at("grade")?, V::Str(s) if s == "A") || flag(f.get("kernel"), "kernel")?;
+        // 등급 표기 변형(`"a"` 등)이 조용히 생성에서 빠지지 않게 허용 집합으로 검사한다(#823).
+        let grade_a = match f.at("grade")? {
+            V::Str(s) if matches!(s.as_str(), "A" | "B" | "C" | "M") => s == "A",
+            o => return Err(format!("ValueError: 결함 grade 는 A·B·C·M 중 하나여야 한다: {}", o.to_py_str())),
+        };
+        let generated = grade_a || flag(f.get("kernel"), "kernel")?;
         // 생성하지 않는 결함의 dst 까지 `needed` 에 넣으면 쓰지 않는 법령 정의가 늘어난다(#823).
         if generated {
             if let Some(d) = f.get("dst") {
