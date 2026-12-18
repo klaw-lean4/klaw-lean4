@@ -16,9 +16,9 @@ pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 pub fn int_of(v: &Value, what: &str) -> i128 {
+    // 참거짓을 정수 1/0 으로 접지 않는다. 타입 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
     match v {
         Value::Number(n) => n.to_string().parse::<i128>().unwrap_or_else(|_| panic!("{what} 가 정수가 아니다: {n}")),
-        Value::Bool(b) => *b as i128, // 파이썬 True == 1
         _ => panic!("{what} 가 정수가 아니다: {v}"),
     }
 }

@@ -1,9 +1,9 @@
 //! 샤드 파일을 그룹 단위로 읽는다. 한 번 훑어 그룹 열쇠별 줄 자리(오프셋)만 모으고, 그룹마다 그 줄만 다시 읽는다.
 //! 메모리는 (줄 수 × 자리) + 가장 큰 그룹 하나다. 그룹 순서는 파이썬 defaultdict 처럼 처음 나온 순서다.
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::FileExt;
@@ -15,22 +15,6 @@ pub struct Grouped {
     modified: Option<std::time::SystemTime>,
 }
 
-#[derive(Deserialize)]
-struct K<'a> {
-    #[serde(borrow)]
-    fam: Option<&'a RawValue>,
-    #[serde(borrow)]
-    subj: Option<&'a RawValue>,
-    #[serde(borrow)]
-    act: Option<&'a RawValue>,
-    #[serde(borrow)]
-    kind: Option<&'a RawValue>,
-    #[serde(borrow)]
-    term: Option<&'a RawValue>,
-    #[serde(borrow)]
-    scope_key: Option<&'a RawValue>,
-}
-
 #[derive(Clone, Copy)]
 pub enum Kind {
     Norm,
@@ -39,51 +23,203 @@ pub enum Kind {
     Dl,
 }
 
-fn need_str<'a>(r: Option<&'a RawValue>, k: &str) -> String {
-    let raw = r.unwrap_or_else(|| panic!("레코드에 키 {k:?} 가 없다")).get();
-    let v: Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("키 {k:?} 값을 읽지 못함: {e}"));
-    match v {
-        Value::String(s) => crate::py::js(&s),
-        x => panic!("키 {k:?} 가 문자열이 아니다: {x}"),
+fn is_key_field(k: &str) -> bool {
+    matches!(
+        k,
+        "fam" | "subj" | "act" | "kind" | "term" | "scope_key" | "scope" | "law" | "art" | "para"
+    )
+}
+
+/// 줄 전체를 훑어 중복 키를 드러내고, 그룹 열쇠에 필요한 칸만 남긴다 (#886).
+struct LineFields {
+    fields: HashMap<String, Value>,
+}
+
+struct SkipDup;
+
+impl<'de> Deserialize<'de> for SkipDup {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(SkipDupVisitor)
     }
 }
 
-/// 그룹 열쇠: 열쇠 값들을 정규화한 구조화 튜플 (#758)
+struct SkipDupVisitor;
+
+impl<'de> Visitor<'de> for SkipDupVisitor {
+    type Value = SkipDup;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON value")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(k) = map.next_key::<String>()? {
+            if !seen.insert(k.clone()) {
+                return Err(de::Error::custom(format!("샤드 줄에 중복 키가 있다: {k:?}")));
+            }
+            map.next_value::<SkipDup>()?;
+        }
+        Ok(SkipDup)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<SkipDup>()?.is_some() {}
+        Ok(SkipDup)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(SkipDup)
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        SkipDup::deserialize(d)
+    }
+}
+
+impl<'de> Deserialize<'de> for LineFields {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LineFields;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("샤드 JSON 객체")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut fields: HashMap<String, Value> = HashMap::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(de::Error::custom(format!("샤드 줄에 중복 키가 있다: {k:?}")));
+                    }
+                    if is_key_field(&k) {
+                        fields.insert(k, map.next_value::<Value>()?);
+                    } else {
+                        map.next_value::<SkipDup>()?;
+                    }
+                }
+                Ok(LineFields { fields })
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+fn need_str(fields: &HashMap<String, Value>, k: &str) -> String {
+    match fields.get(k) {
+        Some(Value::String(s)) => crate::py::js(s),
+        Some(x) => panic!("키 {k:?} 가 문자열이 아니다: {x}"),
+        None => panic!("레코드에 키 {k:?} 가 없다"),
+    }
+}
+
+/// 정의 레코드의 scope 와 scope_key 가 생산자 계약에 맞는지 검사한다 (#886).
+fn check_def_scope(fields: &HashMap<String, Value>, scope: &Option<String>, sk: &str) {
+    let Some(sc) = scope.as_deref() else {
+        if !sk.is_empty() {
+            panic!("scope 없이 scope_key 가 있다: {sk:?}");
+        }
+        return;
+    };
+    match sc {
+        "법" | "영" | "규칙" | "조례" => {
+            if !sk.is_empty() {
+                panic!("전역 정의 범위 {sc:?} 인데 scope_key 가 비어 있지 않다: {sk:?}");
+            }
+        }
+        "조" | "항" | "장" | "절" => {
+            if sk.is_empty() {
+                panic!("정의 범위 {sc:?} 인데 scope_key 가 비어 있다");
+            }
+            let law = match fields.get("law") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(x) => panic!("키 \"law\" 가 문자열이 아니다: {x}"),
+                None => panic!("레코드에 키 \"law\" 가 없다"),
+            };
+            let art = crate::rec::int_of(
+                fields.get("art").unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다")),
+                "art",
+            );
+            let para = crate::rec::int_of(
+                fields.get("para").unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다")),
+                "para",
+            );
+            let p = if sc == "항" { para } else { 0 };
+            let expect = format!("{law}:{art}:{p}");
+            if sk != expect {
+                panic!("scope {sc:?} 와 scope_key {sk:?} 가 맞지 않는다 (기대 {expect:?})");
+            }
+        }
+        other => panic!("알 수 없는 정의 범위 scope {other:?}"),
+    }
+}
+
+/// 모든 샤드 레코드의 법령·조·항 타입을 레코드 생성 시점에 검증한다 (#886).
+fn check_loc_fields(fields: &HashMap<String, Value>) {
+    match fields.get("law") {
+        Some(Value::String(_)) => {}
+        Some(x) => panic!("키 \"law\" 가 문자열이 아니다: {x}"),
+        None => panic!("레코드에 키 \"law\" 가 없다"),
+    }
+    let art = fields.get("art").unwrap_or_else(|| panic!("레코드에 키 \"art\" 가 없다"));
+    crate::rec::int_of(art, "art");
+    let para = fields.get("para").unwrap_or_else(|| panic!("레코드에 키 \"para\" 가 없다"));
+    crate::rec::int_of(para, "para");
+}
+
+/// 그룹 열쇠: 열쇠 값들을 정규화한 구조화 튜플 (#758, #886)
 fn key_of(kind: Kind, line: &[u8]) -> String {
     if line.iter().all(|b| b.is_ascii_whitespace()) {
         panic!("샤드 빈 줄");
     }
-    let k: K = serde_json::from_slice(line).unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"));
+    let parsed: LineFields = serde_json::from_slice(line)
+        .unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"));
+    let fields = &parsed.fields;
+    check_loc_fields(fields);
     let mut parts: Vec<String> = Vec::new();
     match kind {
         Kind::Norm => {
-            parts.push(need_str(k.fam, "fam"));
-            parts.push(need_str(k.subj, "subj"));
-            parts.push(need_str(k.act, "act"));
+            parts.push(need_str(fields, "fam"));
+            parts.push(need_str(fields, "subj"));
+            parts.push(need_str(fields, "act"));
         }
         Kind::Qty => {
-            parts.push(need_str(k.fam, "fam"));
-            parts.push(need_str(k.subj, "subj"));
-            parts.push(need_str(k.act, "act"));
-            parts.push(need_str(k.kind, "kind"));
+            parts.push(need_str(fields, "fam"));
+            parts.push(need_str(fields, "subj"));
+            parts.push(need_str(fields, "act"));
+            parts.push(need_str(fields, "kind"));
         }
         Kind::Def => {
-            parts.push(need_str(k.fam, "fam"));
-            parts.push(need_str(k.term, "term"));
+            parts.push(need_str(fields, "fam"));
+            parts.push(need_str(fields, "term"));
+            let scope = match fields.get("scope") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(x) => panic!("키 \"scope\" 가 문자열이 아니다: {x}"),
+            };
             // scope_key 누락과 null 은 같은 범위 없음으로 본다. 있으면 문자열이어야 한다.
-            match k.scope_key {
-                None => parts.push(crate::py::js("")),
-                Some(r) => {
-                    let v: Value = serde_json::from_str(r.get()).expect("scope_key");
-                    match v {
-                        Value::Null => parts.push(crate::py::js("")),
-                        Value::String(s) => parts.push(crate::py::js(&s)),
-                        x => panic!("키 \"scope_key\" 가 문자열이 아니다: {x}"),
-                    }
-                }
-            }
+            let sk = match fields.get("scope_key") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(x) => panic!("키 \"scope_key\" 가 문자열이 아니다: {x}"),
+            };
+            check_def_scope(fields, &scope, &sk);
+            parts.push(crate::py::js(&sk));
         }
-        Kind::Dl => parts.push(need_str(k.fam, "fam")),
+        Kind::Dl => parts.push(need_str(fields, "fam")),
     }
     // 각 조각이 JSON 문자열이라 이어 붙여도 경계가 모호하지 않다
     parts.join("\u{0}")

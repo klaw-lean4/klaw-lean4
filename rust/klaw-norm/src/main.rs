@@ -15,9 +15,11 @@ mod shard;
 
 use py::Obj;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "사용: klaw-norm check --shards DIR --out DIR [--jobs N] [--full]";
@@ -143,7 +145,10 @@ fn append(dst: &mut impl Write, src: &Path) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    // 비UTF-8 인자는 패닉이 아니라 명시적 사용법 오류(종료 코드 2)로 처리한다 (#886).
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.into_string().unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")))
+        .collect();
     if args.len() == 2 && args[1] == "probe-ratio" {
         probe_ratio();
         return;
@@ -213,14 +218,23 @@ fn main() {
     if od_resolved == sd_canon || od_resolved.starts_with(&sd_canon) || sd_canon.starts_with(&od_resolved) {
         panic!("--shards 와 --out 이 겹친다");
     }
-    // 작업 목록을 먼저 확정한다. 생산자는 레코드가 있는 종류만 샤드 파일을 만들므로
+    fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
+    let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
+    // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758). 생성 뒤에도 다시 본다.
+    if od_canon == sd_canon || od_canon.starts_with(&sd_canon) || sd_canon.starts_with(&od_canon) {
+        panic!("--shards 와 --out 이 겹친다");
+    }
+    // 같은 출력 디렉터리로 동시에 실행해도 오래된 실행이 나중에 최신 결과를 덮지 않도록
+    // 실행 전체를 출력 디렉터리 잠금으로 직렬화한다 (#886).
+    let _run_lock = lock_dir(&od);
+    // 작업 목록을 확정한다. 생산자는 레코드가 있는 종류만 샤드 파일을 만들므로
     // 종류 부재는 그 종류 레코드 0건인 정상 경로다(견본처럼 dl 이 없는 경우).
     // 네 종류가 모두 없는 입력도 레코드 0건인 견본(kind:id 충돌 견본)이 실제로 있어
     // 빈 산출물로 통과시킨다. 대신 부재 종류를 통계 missing_shard_kinds 에 남기고
     // 경고를 찍어, 잘못 가리킨 빈 디렉터리와 침묵으로 구분한다. 샤드 디렉터리 자체가
     // 없으면 위 canonicalize 에서 이미 실패한다.
     let mut tasks: Vec<(T, PathBuf)> = Vec::new();
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<(u64, u64)> = HashSet::new();
     let mut missing_kinds: Vec<&str> = Vec::new();
     for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
         let files = shard_files(&sd, pre);
@@ -228,21 +242,18 @@ fn main() {
             missing_kinds.push(pre);
         }
         for p in files {
-            let canon = fs::canonicalize(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            if !seen_files.insert(canon) {
+            // 정규화 경로가 아니라 파일 정체성(dev, ino)으로 중복을 잡는다. 하드링크로 같은 inode 를
+            // 가리키는 두 이름도 중복이다 (#886).
+            let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            if !seen_files.insert((md.dev(), md.ino())) {
                 panic!("같은 샤드 파일이 두 이름으로 들어왔다: {}", p.display());
             }
             tasks.push((t, p));
         }
     }
+    let input_snap = snapshot_tasks(&tasks);
     if tasks.is_empty() {
         eprintln!("경고: 샤드가 하나도 없다 (norm/qty/def/dl 모두 없음, 레코드 0건으로 처리): {}", sd.display());
-    }
-    fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
-    let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
-    // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758). 생성 뒤에도 다시 본다.
-    if od_canon == sd_canon || od_canon.starts_with(&sd_canon) || sd_canon.starts_with(&od_canon) {
-        panic!("--shards 와 --out 이 겹친다");
     }
     // 동시 실행이 서로의 임시 파일을 지우지 않게 유일한 임시 디렉터리를 새로 만든다 (#758)
     let tmp = {
@@ -261,6 +272,8 @@ fn main() {
         }
         made.expect("임시 디렉터리를 만들지 못했다")
     };
+    // 패닉·실패로 끝나도 임시 디렉터리와 대용량 임시 파일이 출력 디렉터리에 남지 않게 한다 (#886).
+    let mut tmp_guard = TempGuard { path: tmp.clone(), armed: true };
     let stage = tmp.join("stage");
     fs::create_dir(&stage).unwrap_or_else(|e| panic!("{}: {e}", stage.display()));
 
@@ -297,13 +310,14 @@ fn main() {
     let norm_ks: Vec<usize> = tasks.iter().enumerate().filter(|(_, (t, _))| *t == T::Norm).map(|(k, _)| k).collect();
 
     // 충돌 묶기 (group_conflicts): 옆 기록만 읽는다. 조각이 없으면 실패한다 (#758).
+    // 옆 기록 파일은 스캔할 때 하나씩 열고 닫으며, 묶기 단계에서도 정해진 수만 열어 둔다 (#886).
     let mut g = group::Grouper::default();
-    let mut side_files: Vec<File> = Vec::new();
+    let mut side_paths: Vec<PathBuf> = Vec::new();
     let mut side_lines = 0usize;
     for &k in &norm_ks {
         let f = File::open(tf(k, "side")).unwrap_or_else(|e| panic!("옆 기록 임시 파일이 없다: {e}"));
-        let fi = u32::try_from(side_files.len()).expect("샤드가 너무 많다");
-        let mut rd = BufReader::with_capacity(1 << 20, f.try_clone().unwrap());
+        let fi = u32::try_from(side_paths.len()).expect("샤드가 너무 많다");
+        let mut rd = BufReader::with_capacity(1 << 20, f);
         let (mut buf, mut off) = (Vec::new(), 0u64);
         loop {
             buf.clear();
@@ -317,17 +331,13 @@ fn main() {
             side_lines += 1;
             off += n as u64;
         }
-        side_files.push(f);
+        side_paths.push(tf(k, "side"));
     }
     if side_lines as u64 != st.conflicts {
         panic!("옆 기록 줄 수({side_lines})와 충돌 건수({})가 다르다", st.conflicts);
     }
-    let read = |(fi, off, len): group::Loc| {
-        use std::os::unix::fs::FileExt;
-        let mut b = vec![0u8; len as usize];
-        side_files[fi as usize].read_exact_at(&mut b, off).unwrap();
-        b
-    };
+    let side_reader = SideReader { paths: side_paths, cache: RefCell::new(VecDeque::new()) };
+    let read = |loc: group::Loc| side_reader.read(loc);
     // 산출물은 staging 에 다 쓰고 나서 한 번에 교체한다. 중간 실패 시 부분 파일이 남지 않는다 (#758).
     let (n_groups, pg) = {
         let mut w = bw(&stage.join("conflict_groups.jsonl"));
@@ -421,19 +431,106 @@ fn main() {
     } else {
         vec!["conflicts.full.jsonl", "resolved.full.jsonl", "certs.jsonl"]
     };
+    // 교체 직전에 입력 샤드 세대가 그대로인지 확인한다. 실행 중 입력이 바뀌었으면 낡은 결과를 쓰지 않는다 (#886).
+    if snapshot_inputs(&sd) != input_snap {
+        panic!("샤드 입력 세대가 실행 중에 바뀌었다: {}", sd.display());
+    }
     commit_all(&od, &stage, &tmp, &names, &stale);
     if dl_truncated > 0 {
         eprintln!("경고: 기한 순환 탐색 상한에 닿아 절단된 그룹 {dl_truncated}건 (check_stats.json 의 dl_cycle_truncated_groups)");
     }
     fs::remove_dir_all(&tmp).unwrap_or_else(|e| panic!("임시 디렉터리 정리 실패: {e}"));
+    tmp_guard.armed = false;
+}
+
+/// 임시 디렉터리 정리 장치: 패닉·조기 종료에도 남은 임시 파일을 지운다 (#886).
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InputSnap {
+    kind: u8,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn snap_one(t: T, p: PathBuf) -> InputSnap {
+    let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    InputSnap {
+        kind: t as u8,
+        path: p,
+        dev: md.dev(),
+        ino: md.ino(),
+        len: md.len(),
+        mtime: md.modified().ok(),
+    }
+}
+
+fn snapshot_tasks(tasks: &[(T, PathBuf)]) -> Vec<InputSnap> {
+    tasks.iter().map(|(t, p)| snap_one(*t, p.clone())).collect()
+}
+
+/// 교체 직전에 입력 디렉터리를 다시 훑어 시작 때와 같은 세대인지 비교한다.
+fn snapshot_inputs(sd: &Path) -> Vec<InputSnap> {
+    let mut v = Vec::new();
+    for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
+        for p in shard_files(sd, pre) {
+            v.push(snap_one(t, p));
+        }
+    }
+    v
+}
+
+/// 옆 기록을 읽기 위해 여는 파일 수를 제한한 캐시 (#886).
+struct SideReader {
+    paths: Vec<PathBuf>,
+    cache: RefCell<VecDeque<(usize, File)>>,
+}
+
+impl SideReader {
+    fn read(&self, loc: group::Loc) -> Vec<u8> {
+        const MAX_OPEN: usize = 16;
+        let (fi, off, len) = loc;
+        let fi = fi as usize;
+        let mut cache = self.cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(i, _)| *i == fi) {
+            let e = cache.remove(pos).unwrap();
+            cache.push_back(e);
+        } else {
+            if cache.len() >= MAX_OPEN {
+                cache.pop_front();
+            }
+            let f = File::open(&self.paths[fi]).unwrap_or_else(|e| panic!("옆 기록 파일을 열지 못했다: {e}"));
+            cache.push_back((fi, f));
+        }
+        let mut b = vec![0u8; len as usize];
+        cache
+            .back()
+            .unwrap()
+            .1
+            .read_exact_at(&mut b, off)
+            .unwrap_or_else(|e| panic!("옆 기록을 읽지 못했다: {e}"));
+        b
+    }
 }
 
 /// 아직 없는 출력 경로를 판정용으로 정규화한다: 구성 요소를 하나씩 붙이며 존재하는
-/// 접두사는 canonicalize 로 심볼릭 링크를 풀고, `..` 는 그렇게 풀린 실제 경로에서
-/// 한 단계 올라간다. 링크 뒤 `..` 를 어휘적으로 접으면 실제 해소 경로와 달라져
-/// 사전 검사가 어긋나므로(생성 뒤 재검사가 겹침은 막지만 입력 안에 빈 디렉터리가
-/// 남는다) 존재하는 구성 요소는 그때그때 푼다. 아직 없는 구성 요소는 링크일 수
-/// 없어 어휘적으로 접어도 실제 해소와 같다.
+/// 심볼릭 링크는 대상이 아직 없어도(깨진 링크) 따라 풀고, `..` 는 그렇게 풀린 실제
+/// 경로에서 한 단계 올라간다. 깨진 링크를 어휘 경로로만 두면 입력 안을 가리키는
+/// 출력 경로가 사전 겹침 검사를 통과해 입력 안에 빈 디렉터리를 만든 뒤에야 거부된다 (#886).
 fn resolve_lexical(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -443,31 +540,43 @@ fn resolve_lexical(p: &Path) -> PathBuf {
             .join(p)
     };
     let mut out = PathBuf::new();
-    for c in abs.components() {
-        use std::path::Component::*;
+    let mut links = 0usize;
+    resolve_components(&mut out, &abs, &mut links);
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+fn resolve_components(out: &mut PathBuf, p: &Path, links: &mut usize) {
+    use std::path::Component::*;
+    for c in p.components() {
         match c {
-            RootDir => out.push("/"),
+            RootDir => *out = PathBuf::from("/"),
             CurDir => {}
             ParentDir => {
                 out.pop();
             }
             Normal(name) => {
                 out.push(name);
-                if fs::symlink_metadata(&out).is_ok() {
-                    if let Ok(canon) = fs::canonicalize(&out) {
-                        out = canon;
+                let is_link = fs::symlink_metadata(&*out)
+                    .map(|md| md.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_link {
+                    *links += 1;
+                    if *links > 40 {
+                        panic!("심볼릭 링크가 너무 깊다: {}", out.display());
                     }
-                    // 깨진 링크·파일 아래 경로는 canonicalize 가 실패한다. 어휘 경로를
-                    // 유지하면 겹침 판정은 보수적으로 되고, 실제 생성 단계에서 실패한다.
+                    let target = fs::read_link(&*out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+                    out.pop();
+                    resolve_components(out, &target, links);
+                } else if let Ok(canon) = fs::canonicalize(&*out) {
+                    *out = canon;
                 }
             }
             Prefix(_) => {}
         }
     }
-    if out.as_os_str().is_empty() {
-        out.push("/");
-    }
-    out
 }
 
 /// 출력 디렉터리 fd 에 배타 잠금을 건다(교체 구간 직렬화). 잠금 파일은 남기지 않는다.
@@ -492,7 +601,7 @@ fn lock_dir(dir: &Path) -> File {
 /// staging 산출물을 옛 산출물 백업 후 일괄 교체한다. 중간 실패 시 놓인 새 파일을 지우고 백업을 되돌린다.
 /// stale 은 새 산출물 없이 치울 옛 파일 이름이다(백업 경유라 실패 시 함께 복원된다).
 fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&str]) {
-    let _lock = lock_dir(od);
+    // 호출자가 실행 시작부터 출력 디렉터리 잠금을 쥐고 있다 (#886).
     // 목적지가 디렉터리면 옮기기 전에 거부한다
     for name in names.iter().map(|n| n.as_str()).chain(stale.iter().copied()) {
         match fs::metadata(od.join(name)) {
@@ -541,14 +650,35 @@ fn probe_write(w: &mut impl Write, line: &str) {
     }
 }
 
+/// 탐침 출력의 마지막 flush 실패를 삼키지 않는다 (#886). 닫힌 파이프는 정상 종료로 본다.
+fn probe_finish<W: Write>(w: &mut BufWriter<W>) {
+    match w.flush() {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(e) => panic!("표준 출력 쓰기 실패: {e}"),
+    }
+}
+
+/// 입력 오류로 끝내기 전에 버퍼에 든 앞부분 정상 출력을 비운다 (#886).
+fn probe_die<W: Write>(w: &mut BufWriter<W>, msg: &str) -> ! {
+    let _ = w.flush();
+    die(msg);
+}
+
 /// 대조용: 표준 입력의 JSON 문자열 한 줄마다 [qual_template, quantities_ex, qual_window] 를 낸다
 fn probe_qty() {
     let stdin = std::io::stdin();
     let mut w = BufWriter::new(std::io::stdout().lock());
     let fr = |x: &num_rational::BigRational| format!("[{}, {}]", x.numer(), x.denom());
     for line in stdin.lock().lines() {
-        let line = line.unwrap_or_else(|e| die(&format!("표준 입력 읽기 실패: {e}")));
-        let t: String = serde_json::from_str(&line).unwrap_or_else(|e| die(&format!("probe-qty 입력이 JSON 문자열이 아니다: {e}")));
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => probe_die(&mut w, &format!("표준 입력 읽기 실패: {e}")),
+        };
+        let t: String = match serde_json::from_str(&line) {
+            Ok(t) => t,
+            Err(e) => probe_die(&mut w, &format!("probe-qty 입력이 JSON 문자열이 아니다: {e}")),
+        };
         let q = py::arr(qty::quantities_ex(&t).iter().map(|(k, (lo, hi, lo_o, hi_o))| {
             format!("[{}, {}, {}, {}, {}]", py::js(k), fr(lo), hi.as_ref().map_or("null".into(), fr), lo_o, hi_o)
         }));
@@ -557,7 +687,7 @@ fn probe_qty() {
         }));
         probe_write(&mut w, &format!("[{}, {}, {}]", py::js(&qty::qual_template(&t)), q, win));
     }
-    let _ = w.flush();
+    probe_finish(&mut w);
 }
 
 /// 대조용: 표준 입력의 [a, b] 한 줄마다 SequenceMatcher(None, a, b) 의 [real_quick_ratio, quick_ratio, ratio]
@@ -565,11 +695,17 @@ fn probe_ratio() {
     let stdin = std::io::stdin();
     let mut w = BufWriter::new(std::io::stdout().lock());
     for line in stdin.lock().lines() {
-        let line = line.unwrap_or_else(|e| die(&format!("표준 입력 읽기 실패: {e}")));
-        let (a, b): (String, String) = serde_json::from_str(&line).unwrap_or_else(|e| die(&format!("probe-ratio 입력이 [문자열, 문자열] 이 아니다: {e}")));
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => probe_die(&mut w, &format!("표준 입력 읽기 실패: {e}")),
+        };
+        let (a, b): (String, String) = match serde_json::from_str(&line) {
+            Ok(x) => x,
+            Err(e) => probe_die(&mut w, &format!("probe-ratio 입력이 [문자열, 문자열] 이 아니다: {e}")),
+        };
         let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
         let mut sm = difflib::Sm::new(&a, &b);
         probe_write(&mut w, &format!("[{}, {}, {}]", py::py_float(sm.real_quick_ratio()), py::py_float(sm.quick_ratio()), py::py_float(sm.ratio())));
     }
-    let _ = w.flush();
+    probe_finish(&mut w);
 }

@@ -421,6 +421,8 @@ impl Norm {
         let text = s(&v, "text").to_string();
         let modal = s(&v, "mod").to_string();
         check_modal(&modal);
+        // 법령 ID 는 문자열이어야 한다. 타입 혼동이 같은 위치 비교를 우회하지 않게 한다 (#886).
+        let _ = s(&v, "law");
         let law_name = s(&v, "law_name").to_string();
         let deleg: Vec<String> = match v.get("deleg") {
             None => Vec::new(),
