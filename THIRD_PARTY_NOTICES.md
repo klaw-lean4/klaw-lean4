@@ -4,7 +4,7 @@
 
 | 경로 | 원본 | 판(커밋) | 라이선스 · 저작권자 | 이 저장소에서 바꾼 것 |
 |---|---|---|---|---|
-| `.claude/skills/humanizer/` | https://github.com/blader/humanizer | v4.0.0 (`a32f24407364c74c812b43c15926d638bee1e072`) | MIT · Copyright (c) 2025 Siqi Chen | 없음 |
+| `.claude/skills/humanizer/` | https://github.com/blader/humanizer | v4.0.0 (`a32f24407364c74c812b43c15926d638bee1e072`) | MIT · Copyright (c) 2025 Siqi Chen | `SKILL.md`에서 원문 밖 사실·반응 추가 금지, Voice·§3·§4·§6·§12·§13·§14·§15·§17·§23·§25 규칙·예시·메타 지시 분리 정정, 패턴별 작동 기준(§8·## E·§26)·예외 우선순위(`When not to act`)·모드별 기본값 명시 (#812) |
 | `.claude/skills/humanizer-ko/` | https://github.com/DaleSeo/korean-skills (`skills/humanizer/`) | v1.6.0 (`ae12ba27982ebeff03b46dc738365aaa34260d9a`) | MIT · Copyright (c) 2026 Dale Seo | `SKILL.md` 머리말 `name`을 `humanizer`에서 `humanizer-ko`로 |
 | `.claude/skills/brainstorming/`, `docs/BRAINSTORMING.md` | https://github.com/obra/superpowers (`brainstorming` 스킬) | — | MIT · Copyright (c) 2025 Jesse Vincent (`.claude/skills/brainstorming/LICENSE-superpowers`) | 원본의 생각을 이 저장소에 맞게 새로 고쳐 씀(복사본 아님) |
 
