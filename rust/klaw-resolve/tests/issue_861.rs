@@ -1007,6 +1007,7 @@ fn subordinate_suffix_after_multiword_or_external_law_is_not_hijacked() {
     let out3 = resolve_one(&citing3, &ctx);
     assert!(out3.refs.is_empty(), "타법 하위법령이 자기 하위법령으로 연결됨: {:?}", triples(&out3));
 
+    // #874: 선행사 없는 `같은 법(제5조)`는 종류가 맞는 자기 문서로 잇고, 종류 불일치·미등록 타법만 버린다.
     let act = law(
         "GA",
         "건축법",
@@ -1017,7 +1018,7 @@ fn subordinate_suffix_after_multiword_or_external_law_is_not_hijacked() {
         )],
     );
     let out4 = resolve_one(&act, &ctx);
-    assert!(out4.refs.is_empty(), "종류 불일치 괄호 상대참조가 자기 조로 연결됨: {:?}", triples(&out4));
+    assert_eq!(triples(&out4), vec![(Some("GA"), 5000, 0, 0, 0)], "{:?}", triples(&out4));
 }
 
 #[test]
@@ -1125,14 +1126,13 @@ fn heading_inbody_self_cites_spaced_paren_lists_this_ho_mok_and_single_middledot
     let l2 = law("T", "시험법", vec![art(1000, "제1조(제1항·제2항)에 따른다.", vec![])]);
     let out_l2 = resolve_one(&l2, &ctx);
     let t2 = triples(&out_l2);
-    assert!(t2.contains(&(Some("T"), 1000, 1, 0, 0)) && t2.contains(&(Some("T"), 1000, 2, 0, 0)), "{t2:?}");
+    assert_eq!(t2, vec![(Some("T"), 1000, 1, 0, 0), (Some("T"), 1000, 2, 0, 0)], "{t2:?}");
 
     let out_sp = resolve_one(&one("「갑법」 제3조 (제1항·제2항)에 따른다."), &ctx);
     let tsp = triples(&out_sp);
-    assert!(
-        tsp.iter().all(|r| r.0 == Some("G"))
-            && tsp.contains(&(Some("G"), 3000, 1, 0, 0))
-            && tsp.contains(&(Some("G"), 3000, 2, 0, 0)),
+    assert_eq!(
+        tsp,
+        vec![(Some("G"), 3000, 1, 0, 0), (Some("G"), 3000, 2, 0, 0), (Some("G"), 3000, 0, 0, 0)],
         "{tsp:?}"
     );
     let out_bad_sep = resolve_one(&one("「갑법」 제5조(가목과)에 따른다."), &ctx);
@@ -1178,4 +1178,161 @@ fn heading_inbody_self_cites_spaced_paren_lists_this_ho_mok_and_single_middledot
         "{:?}",
         triples(&out_md)
     );
+}
+
+#[test]
+fn review874_blocking_and_nonblocking_boundaries() {
+    let ctx = std_ctx();
+    let build = |name: &str, text: &str| {
+        law("T", name, vec![art(1000, &format!("제1조(목적) {}", text), vec![])])
+    };
+
+    // 차단 1: 같은 법 별표 선행사 (앞 문장·약칭·최근접)
+    assert!(annex_vals(&build("시험법", "을법에 따른다. 같은 법 별표 1에 따른다.")).is_empty());
+    assert!(annex_vals(&build("시험법", "「을법」에 따른다. 같은 법 별표 1에 따른다.")).is_empty());
+    assert!(annex_vals(&build("갑법", "「갑법」과 을법 같은 법 별표 1에 따른다.")).is_empty());
+    assert_eq!(annex_vals(&build("을법", "「갑법」과 을법 같은 법 별표 1에 따른다.")), vec![(1, 1000)]);
+    assert!(annex_vals(&one("기준 같은 법 별표 1에 따른다.")).is_empty());
+    assert!(annex_vals(&one("같은 법 별표 1에 따른다.")).is_empty());
+    assert_eq!(annex_vals(&one("이 법률 별표 1에 따른다.")), vec![(1, 1000)]);
+
+    // 차단 2: 이 법률/같은 법률 시행령·괄호
+    let act = law("GA", "건축법", vec![art(1000, "제1조(목적) 이 법률 시행령 제5조에 따른다.", vec![])]);
+    assert_eq!(triples(&resolve_one(&act, &ctx)), vec![(Some("GA2"), 5000, 0, 0, 0)]);
+    let ctx2 = ctx_of(&[
+        ("G", "법률", "갑법", &[3000, 5000]),
+        ("E", "법률", "을법", &[3000, 5000]),
+        ("E2", "대통령령", "을법 시행령", &[5000]),
+        ("GA", "법률", "건축법", &[5000, 6000]),
+        ("GA2", "대통령령", "건축법 시행령", &[5000]),
+    ]);
+    let out = resolve_one(&one("「을법」 제3조 및 같은 법률 시행령 제5조에 따른다."), &ctx2);
+    assert_eq!(triples(&out), vec![(Some("E"), 3000, 0, 0, 0), (Some("E2"), 5000, 0, 0, 0)], "{:?}", triples(&out));
+    let act2 = law("GA", "건축법", vec![art(1000, "제1조(목적) 이 법률(제5조) 및 같은 법률(제6조)에 따른다.", vec![])]);
+    assert_eq!(triples(&resolve_one(&act2, &ctx2)), vec![(Some("GA"), 5000, 0, 0, 0), (Some("GA"), 6000, 0, 0, 0)]);
+    let dec = law("GA2", "건축법 시행령", vec![art(1000, "제1조(목적) 이 법률 제5조에 따른다.", vec![])]);
+    assert_eq!(triples(&resolve_one(&dec, &ctx2)), vec![(Some("GA"), 5000, 0, 0, 0)]);
+
+    // 차단 3: 괄호 인용 접미사·다어절·짧은 이름
+    for text in [
+        "을규칙 (제5조)에 따른다.",
+        "을지침 (제5조)에 따른다.",
+        "을요령 (제5조)에 따른다.",
+        "을세칙 (제5조)에 따른다.",
+        "을규정 (제5조)에 따른다.",
+        "민법 (제5조)에 따른다.",
+        "독점규제 및 공정거래에 관한 법률 시행령 (제5조)에 따른다.",
+        "서울특별시 수도 조례 (제5조)에 따른다.",
+    ] {
+        let out = resolve_one(&one(text), &ctx);
+        assert!(out.refs.is_empty(), "{text}: {:?}", triples(&out));
+    }
+    assert_eq!(triples(&resolve_one(&one("시험법 (제5조)에 따른다."), &ctx)), vec![(Some("T"), 5000, 0, 0, 0)]);
+    assert_eq!(triples(&resolve_one(&one("이 법률 (제5조)에 따른다."), &ctx)), vec![(Some("T"), 5000, 0, 0, 0)]);
+
+    // 차단 4: 하위법령 앞 끼인 구
+    let ctx3 = ctx_of(&[
+        ("G", "법률", "갑법", &[5000]),
+        ("GD", "대통령령", "갑법 시행령", &[5000]),
+        ("GA", "법률", "건축법", &[5000]),
+        ("GA2", "대통령령", "건축법 시행령", &[5000]),
+        ("GA3", "부령", "건축법 시행규칙", &[5000]),
+    ]);
+    for text in ["「갑법」에 따른 시행령 제5조에 따른다.", "갑법에 따른 시행령 제5조에 따른다.", "갑법 중 시행령 제5조에 따른다."] {
+        let l = law("GA3", "건축법 시행규칙", vec![art(1000, &format!("제1조(목적) {}", text), vec![])]);
+        assert_eq!(triples(&resolve_one(&l, &ctx3)), vec![(Some("GD"), 5000, 0, 0, 0)], "{text}");
+    }
+    let l = law("GA", "건축법", vec![art(1000, "제1조(목적) 이 법 중 시행령 제5조에 따른다.", vec![])]);
+    assert_eq!(triples(&resolve_one(&l, &ctx3)), vec![(Some("GA2"), 5000, 0, 0, 0)]);
+    let l = law("GA3", "건축법 시행규칙", vec![art(1000, "제1조(목적) 외부특별법률 중 시행령 제5조 및 타법률에 따른 시행규칙 제5조에 따른다.", vec![])]);
+    assert!(resolve_one(&l, &ctx3).refs.is_empty(), "{:?}", triples(&resolve_one(&l, &ctx3)));
+
+    // 비차단 1: 억제 뒤 병렬·범위 끝점
+    for text in [
+        "외부특별법률 시행령 제5조 및 제6조에 따른다.",
+        "미등록건축법 시행령(제5조) 및 제6조에 따른다.",
+        "미등록건축법 시행령(제5조)부터 제7조까지에 따른다.",
+    ] {
+        let out = resolve_one(&one(text), &ctx);
+        assert!(out.refs.is_empty(), "{text}: {:?}", triples(&out));
+    }
+    assert_eq!(
+        triples(&resolve_one(&one("미등록건축법 시행령(제5조)를 참고하고 제6조에 따른다."), &ctx)),
+        vec![(Some("T"), 6000, 0, 0, 0)]
+    );
+
+    // 비차단 2: 선행사 없는 같은 법 괄호·비괄호
+    assert_eq!(triples(&resolve_one(&one("같은 법(제5조)에 따른다."), &ctx)), vec![(Some("T"), 5000, 0, 0, 0)]);
+    assert_eq!(triples(&resolve_one(&one("같은 법 제5조에 따른다."), &ctx)), vec![(Some("T"), 5000, 0, 0, 0)]);
+    let act3 = law("GA", "건축법", vec![art(1000, "제1조(목적) 같은 영(제5조)에 따른다.", vec![])]);
+    assert!(resolve_one(&act3, &ctx).refs.is_empty());
+
+    // 비차단 4: 행정규칙 소유격
+    let ctx4 = ctx_of(&[("D", "지침", "갑 운영지침", &[5000])]);
+    assert_eq!(triples(&resolve_one(&one("갑 운영지침의 제5조에 따른다."), &ctx4)), vec![(Some("D"), 5000, 0, 0, 0)]);
+
+    // 비차단 5: 복합 약칭 안쪽 정의
+    let out = resolve_one(
+        &one("「갑법」 및 「을법」(이하 \"기준법\"이라 한다)를 이하 \"양법\"이라 한다. 기준법 제5조와 양법 제6조에 따른다."),
+        &ctx,
+    );
+    assert_eq!(
+        triples(&out),
+        vec![(Some("E"), 5000, 0, 0, 0), (Some("G"), 6000, 0, 0, 0), (Some("E"), 6000, 0, 0, 0)],
+        "{:?}",
+        triples(&out)
+    );
+
+    // 비차단 6: 제목 아닌 괄호 머리말
+    let l5 = law("T", "시험법", vec![art(5000, "제5조(제6조에 따른 사항) 정한다.", vec![])]);
+    assert_eq!(triples(&resolve_one(&l5, &ctx)), vec![(Some("T"), 6000, 0, 0, 0)]);
+
+    // 비차단 7: 별지·서식 범위 끝점 가지번호
+    for txt in ["별지 제1호~제3호의2서식에 따른다.", "서식 제1호~제3호의2에 따른다."] {
+        assert_eq!(annex_vals(&one(txt)), vec![(2, 1000), (2, 2000), (2, 3000), (2, 3002)], "{txt}");
+    }
+    assert_eq!(annex_vals(&one("별지 제3호~제3호의2서식에 따른다.")), vec![(2, 3000), (2, 3002)]);
+
+    // 비차단 8: 똑같은호 가목, 조 본문 이 항 가목
+    let out = resolve_one(&one("「갑법」 제5조제1항제1호에도 불구하고 똑같은호 가목에 따른다."), &ctx);
+    assert_eq!(triples(&out), vec![(Some("G"), 5000, 1, 1000, 0)], "{:?}", triples(&out));
+    assert!(resolve_one(&one("이 항 가목에 따른다."), &ctx).refs.is_empty());
+}
+
+#[test]
+fn review874_mok_scope_alias_does_not_leak_to_sibling_mok() {
+    let ctx = std_ctx();
+    let mut it = item(1000, "1. 다음 각 목에 따른다.");
+    it.subs = vec![
+        sub("가. 「을법」(이하 이 목에서 \"기준법\"이라 한다) 및 기준법 제5조"),
+        sub("나. 기준법 제6조"),
+    ];
+    let l = law(
+        "T",
+        "시험법",
+        vec![art(
+            1000,
+            "제1조(정의) 「갑법」(이하 \"기준법\"이라 한다)에 따른다.",
+            vec![para_items(1, "① 다음 각 호에 따른다.", vec![it])],
+        )],
+    );
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(triples(&out), vec![(Some("E"), 5000, 0, 0, 0), (Some("G"), 6000, 0, 0, 0)], "{:?}", triples(&out));
+
+    // 항 본문의 `이 호에서` 정의는 아래 호에 적용되지 않는다.
+    let l2 = law(
+        "T",
+        "시험법",
+        vec![art(
+            1000,
+            "제1조(정의) 「갑법」(이하 \"기준법\"이라 한다)에 따른다.",
+            vec![para_items(
+                1,
+                "① 「을법」(이하 이 호에서 \"기준법\"이라 한다)에 따른다.",
+                vec![item(1000, "1. 기준법 제5조")],
+            )],
+        )],
+    );
+    let out2 = resolve_one(&l2, &ctx);
+    assert_eq!(triples(&out2), vec![(Some("G"), 5000, 0, 0, 0)], "{:?}", triples(&out2));
 }

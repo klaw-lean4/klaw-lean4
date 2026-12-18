@@ -225,6 +225,10 @@ pub fn match_at(t: &[char], s: usize) -> Option<RelPi> {
     let c0 = at(t, s)?;
     let (same, q) = match c0 {
         '같' | '이' | '동' => {
+            // #874: 앞이 한글이면 복합어 일부(`똑같은 조`)이므로 상대 표지가 아니다.
+            if s > 0 && is_hangul_ch(t[s - 1]) {
+                return None;
+            }
             let mut k = s;
             if c0 == '같' {
                 if at(t, s + 1) != Some('은') {
@@ -318,8 +322,8 @@ pub fn mok_match_at(t: &[char], s: usize) -> Option<MokPi> {
     let mut k = s;
     let mut same = None;
     if matches!(t[s], '같' | '이' | '동') {
-        // 앞이 한글이면 복합어 일부(`공동호`, `이동항`, `간이조`)이므로 상대 표지가 아니다 (#861).
-        if matches!(t[s], '이' | '동') && s > 0 && is_hangul_char(t[s - 1]) {
+        // 앞이 한글이면 복합어 일부(`공동호`, `이동항`, `간이조`, `똑같은호`)이므로 상대 표지가 아니다 (#861, #874).
+        if s > 0 && is_hangul_char(t[s - 1]) {
             return None;
         }
         let mut j = s;
