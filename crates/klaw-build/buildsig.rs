@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! build.rs 캐시 서명·감시 경로 계산 (#865, #800 1~3절).
 //!
 //! `build.rs` 와 단위 시험이 같은 코드를 쓰도록 crate 루트에 둔다.
@@ -336,112 +337,11 @@ pub fn hash_parts(parts: &[&[u8]]) -> String {
     hex8(&h.finalize())
 }
 
-/// `repos.lock.json`에서 저장소별 `rev` 맵만 경량 파싱한다(외부 JSON 크레이트 무의존).
-/// `url`, `tag`, `bins` 등 비실행 메타나 저장소 순서 변경은 각 저장소의 `rev` 값에 영향을 주지 않는다.
-pub fn parse_repos_lock_revs(json_text: &str) -> Result<BTreeMap<String, String>, String> {
-    let repos_key = "\"repos\"";
-    let start = json_text
-        .find(repos_key)
-        .ok_or_else(|| "repos.lock.json: \"repos\" 키가 없습니다".to_string())?;
-    let brace_open = json_text[start..]
-        .find('{')
-        .map(|i| start + i)
-        .ok_or_else(|| "repos.lock.json: \"repos\" 객체가 없습니다".to_string())?;
-    let mut depth = 0i32;
-    let mut brace_close = None;
-    let mut in_str = false;
-    let mut esc = false;
-    for (off, ch) in json_text[brace_open..].char_indices() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    brace_close = Some(brace_open + off);
-                    break;
-                }
-            }
-            _ => {}
-        }
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
     }
-    let brace_close = brace_close
-        .ok_or_else(|| "repos.lock.json: \"repos\" 닫는 중괄호가 없습니다".to_string())?;
-    let body = &json_text[brace_open + 1..brace_close];
-    let mut out = BTreeMap::new();
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let Some((name, after_name)) = read_json_string(body, i) else { break };
-        let mut j = after_name;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b':' {
-            i = after_name;
-            continue;
-        }
-        j += 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b'{' {
-            i = j;
-            continue;
-        }
-        let obj_start = j;
-        let mut d = 0i32;
-        let mut obj_end = None;
-        let mut s_in = false;
-        let mut s_esc = false;
-        for (off, ch) in body[obj_start..].char_indices() {
-            if s_in {
-                if s_esc {
-                    s_esc = false;
-                } else if ch == '\\' {
-                    s_esc = true;
-                } else if ch == '"' {
-                    s_in = false;
-                }
-                continue;
-            }
-            match ch {
-                '"' => s_in = true,
-                '{' => d += 1,
-                '}' => {
-                    d -= 1;
-                    if d == 0 {
-                        obj_end = Some(obj_start + off);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(obj_end) = obj_end else {
-            return Err(format!("repos.lock.json: {name} 객체가 닫히지 않았습니다"));
-        };
-        let obj_slice = &body[obj_start..=obj_end];
-        if let Some(rev) = find_json_string_field(obj_slice, "rev") {
-            out.insert(name, rev);
-        }
-        i = obj_end + 1;
-    }
-    Ok(out)
+    i
 }
 
 fn read_json_string(s: &str, quote_pos: usize) -> Option<(String, usize)> {
@@ -454,205 +354,697 @@ fn read_json_string(s: &str, quote_pos: usize) -> Option<(String, usize)> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
-            if i + 1 >= bytes.len() {
-                return None;
+            let rest = s.get(i + 1..)?;
+            let ch = rest.chars().next()?;
+            match ch {
+                '"' | '\\' | '/' => { out.push(ch); i += 2; }
+                'b' => { out.push('\u{0008}'); i += 2; }
+                'f' => { out.push('\u{000c}'); i += 2; }
+                'n' => { out.push('\n'); i += 2; }
+                'r' => { out.push('\r'); i += 2; }
+                't' => { out.push('\t'); i += 2; }
+                'u' => {
+                    if let Some(hex4) = s.get(i + 2..i + 6) {
+                        if hex4.bytes().all(|x| x.is_ascii_hexdigit()) {
+                            if let Ok(code) = u32::from_str_radix(hex4, 16) {
+                                if let Some(uch) = char::from_u32(code) {
+                                    out.push(uch);
+                                    i += 6;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    out.push('u');
+                    i += 2;
+                }
+                _ => {
+                    out.push('\\');
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                }
             }
-            let next = bytes[i + 1];
-            out.push(next as char);
-            i += 2;
             continue;
         }
         if b == b'"' {
             return Some((out, i + 1));
         }
-        let ch = s[i..].chars().next()?;
+        let ch = s.get(i..)?.chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
     }
     None
 }
 
-fn find_json_string_field(obj: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut from = 0usize;
-    while let Some(rel) = obj[from..].find(&needle) {
-        let pos = from + rel + needle.len();
-        let bytes = obj.as_bytes();
-        let mut j = pos;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
+fn find_matching_json_delim(s: &str, open_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let open_b = *bytes.get(open_pos)?;
+    let close_b = match open_b {
+        b'{' => b'}',
+        b'[' => b']',
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    let mut i = open_pos;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let (_, next) = read_json_string(s, i)?;
+            i = next;
+            continue;
         }
-        if j < bytes.len() && bytes[j] == b':' {
-            j += 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if let Some((val, _)) = read_json_string(obj, j) {
-                return Some(val);
+        if b == open_b {
+            depth += 1;
+        } else if b == close_b {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
         }
-        from = pos;
+        let ch = s.get(i..)?.chars().next()?;
+        i += ch.len_utf8();
     }
     None
 }
 
-/// Rust 소스에서 주석(`//`, `/* ... */`)과 비의미 공백을 제거하되 문자열·원시 문자열 리터럴을 보존한다.
-pub fn strip_rust_for_hash(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    let mut prev_space = false;
-    while i < bytes.len() {
-        // 원시 문자열 r#"..."#
-        if bytes[i] == b'r' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b'#' {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                let hashes = j - (i + 1);
-                let start = i;
-                let mut k = j + 1;
-                let mut closed = false;
-                while k < bytes.len() {
-                    if bytes[k] == b'"'
-                        && k + 1 + hashes <= bytes.len()
-                        && bytes[k + 1..k + 1 + hashes].iter().all(|&b| b == b'#')
-                    {
-                        k += 1 + hashes;
-                        closed = true;
-                        break;
-                    }
-                    k += 1;
-                }
-                if closed {
-                    out.push_str(&src[start..k]);
-                    i = k;
-                    prev_space = false;
-                    continue;
-                }
-            }
-        }
-        // 일반 문자열 리터럴
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
+fn skip_json_value(s: &str, pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let i = skip_json_ws(bytes, pos);
+    let b = *bytes.get(i)?;
+    match b {
+        b'"' => read_json_string(s, i).map(|(_, next)| next),
+        b'{' | b'[' => find_matching_json_delim(s, i).map(|end| end + 1),
+        _ => {
+            let mut j = i;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if c.is_ascii_whitespace() || c == b',' || c == b'}' || c == b']' {
                     break;
                 }
-                i += 1;
+                j += 1;
             }
-            out.push_str(&src[start..i]);
-            prev_space = false;
+            (j > i).then_some(j)
+        }
+    }
+}
+
+fn scan_top_level_json_object_fields(obj: &str) -> Result<Vec<(String, usize, usize)>, String> {
+    let bytes = obj.as_bytes();
+    let open = skip_json_ws(bytes, 0);
+    if bytes.get(open) != Some(&b'{') {
+        return Err("JSON 객체 여는 중괄호가 없습니다".to_string());
+    }
+    let close = find_matching_json_delim(obj, open)
+        .ok_or_else(|| "JSON 객체 닫는 중괄호가 없습니다".to_string())?;
+    let mut fields = Vec::new();
+    let mut i = skip_json_ws(bytes, open + 1);
+    while i < close {
+        if bytes[i] == b',' {
+            i = skip_json_ws(bytes, i + 1);
             continue;
         }
-        // 라인 주석
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+        if bytes[i] != b'"' {
+            return Err("JSON 객체 키 문자열이 예상된 위치에 없습니다".to_string());
+        }
+        let (key, after_key) = read_json_string(obj, i)
+            .ok_or_else(|| "JSON 객체 키 문자열이 닫히지 않았습니다".to_string())?;
+        let colon = skip_json_ws(bytes, after_key);
+        if bytes.get(colon) != Some(&b':') {
+            return Err(format!("JSON 키 {key:?} 뒤에 콜론(:)이 없습니다"));
+        }
+        let val_start = skip_json_ws(bytes, colon + 1);
+        let val_end = skip_json_value(obj, val_start)
+            .ok_or_else(|| format!("JSON 키 {key:?} 의 값을 파싱하지 못했습니다"))?;
+        fields.push((key, val_start, val_end));
+        i = skip_json_ws(bytes, val_end);
+    }
+    Ok(fields)
+}
+
+pub fn parse_repos_lock_revs(json_text: &str) -> Result<BTreeMap<String, String>, String> {
+    let root_fields = scan_top_level_json_object_fields(json_text)
+        .map_err(|m| format!("repos.lock.json 루트 파싱 실패: {m}"))?;
+    let (_, repos_start, repos_end) = root_fields
+        .into_iter()
+        .find(|(k, _, _)| k == "repos")
+        .ok_or_else(|| "repos.lock.json: 최상위 \"repos\" 키가 없습니다".to_string())?;
+    let repos_obj = &json_text[repos_start..repos_end];
+    let repo_entries = scan_top_level_json_object_fields(repos_obj)
+        .map_err(|m| format!("repos.lock.json \"repos\" 객체 파싱 실패: {m}"))?;
+
+    let mut out = BTreeMap::new();
+    for (repo_name, obj_start, obj_end) in repo_entries {
+        let repo_slice = &repos_obj[obj_start..obj_end];
+        let fields = scan_top_level_json_object_fields(repo_slice)
+            .map_err(|m| format!("repos.lock.json {repo_name} 객체 파싱 실패: {m}"))?;
+        for (fk, vs, _ve) in fields {
+            if fk == "rev" {
+                let (rev, _) = read_json_string(repo_slice, vs)
+                    .ok_or_else(|| format!("repos.lock.json: {repo_name}.rev 가 문자열이 아닙니다"))?;
+                if rev.trim().is_empty() {
+                    return Err(format!("repos.lock.json: {repo_name}.rev 가 비어 있습니다"));
+                }
+                out.insert(repo_name.clone(), rev);
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn require_repo_rev<'a>(
+    revs: &'a BTreeMap<String, String>,
+    repo_name: &str,
+) -> Result<&'a str, String> {
+    let rev = revs
+        .get(repo_name)
+        .ok_or_else(|| format!("repos.lock.json: 필수 저장소 {repo_name:?} 의 rev 가 없습니다"))?;
+    let trimmed = rev.trim();
+    if trimmed.len() < 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "repos.lock.json: 필수 저장소 {repo_name:?} 의 rev({rev:?}) 가 유효한 16진 커밋 해시가 아닙니다"
+        ));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustTokKind {
+    Ident,
+    Literal,
+    Lifetime,
+    Punct,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RustTok<'a> {
+    kind: RustTokKind,
+    text: &'a str,
+}
+
+impl<'a> RustTok<'a> {
+    fn is_ident(&self, s: &str) -> bool {
+        self.kind == RustTokKind::Ident && self.text == s
+    }
+    fn is_punct(&self, s: &str) -> bool {
+        self.kind == RustTokKind::Punct && self.text == s
+    }
+}
+
+fn try_lex_raw_string(src: &str, i: usize) -> Result<Option<usize>, String> {
+    let bytes = src.as_bytes();
+    let r_pos = match bytes[i] {
+        b'r' => i,
+        b'b' | b'c' if bytes.get(i + 1) == Some(&b'r') => i + 1,
+        _ => return Ok(None),
+    };
+    let mut j = r_pos + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return Ok(None);
+    }
+    let hashes = j - (r_pos + 1);
+    let mut k = j + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'"'
+            && k + 1 + hashes <= bytes.len()
+            && bytes[k + 1..k + 1 + hashes].iter().all(|&b| b == b'#')
+        {
+            return Ok(Some(k + 1 + hashes));
+        }
+        k += 1;
+    }
+    Err("닫히지 않은 원시 문자열 리터럴".to_string())
+}
+
+fn try_lex_quoted_string(src: &str, i: usize) -> Result<Option<usize>, String> {
+    let bytes = src.as_bytes();
+    let q_pos = match bytes[i] {
+        b'"' => i,
+        b'b' | b'c' if bytes.get(i + 1) == Some(&b'"') => i + 1,
+        _ => return Ok(None),
+    };
+    let mut k = q_pos + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' {
+            let rest = src.get(k + 1..).ok_or_else(|| "문자열 끝의 잘못된 이스케이프".to_string())?;
+            let ch = rest.chars().next().ok_or_else(|| "문자열 끝의 빈 이스케이프".to_string())?;
+            k += 1 + ch.len_utf8();
+            continue;
+        }
+        if bytes[k] == b'"' {
+            return Ok(Some(k + 1));
+        }
+        let ch = src[k..].chars().next().unwrap();
+        k += ch.len_utf8();
+    }
+    Err("닫히지 않은 문자열 리터럴".to_string())
+}
+
+fn try_lex_char_or_lifetime(src: &str, i: usize) -> Result<Option<(RustTokKind, usize)>, String> {
+    let bytes = src.as_bytes();
+    let (q_pos, is_byte_prefix) = if bytes[i] == b'\'' {
+        (i, false)
+    } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+        (i + 1, true)
+    } else {
+        return Ok(None);
+    };
+    let after = q_pos + 1;
+    if after >= bytes.len() {
+        return if is_byte_prefix {
+            Err("닫히지 않은 바이트 문자 리터럴".to_string())
+        } else {
+            Ok(Some((RustTokKind::Punct, i + 1)))
+        };
+    }
+    if bytes[after] == b'\\' {
+        let esc_pos = after + 1;
+        let rest = src.get(esc_pos..).ok_or_else(|| "닫히지 않은 문자 리터럴 이스케이프".to_string())?;
+        let esc_ch = rest.chars().next().ok_or_else(|| "빈 문자 리터럴 이스케이프".to_string())?;
+        if esc_ch == 'u' && bytes.get(esc_pos + 1) == Some(&b'{') {
+            let mut m = esc_pos + 2;
+            while m < bytes.len() && bytes[m] != b'}' {
+                m += 1;
+            }
+            if bytes.get(m) == Some(&b'}') && bytes.get(m + 1) == Some(&b'\'') {
+                return Ok(Some((RustTokKind::Literal, m + 2)));
+            }
+        } else if esc_ch == 'x' && esc_pos + 3 < bytes.len() && bytes[esc_pos + 3] == b'\'' {
+            return Ok(Some((RustTokKind::Literal, esc_pos + 4)));
+        } else {
+            let close = esc_pos + esc_ch.len_utf8();
+            if bytes.get(close) == Some(&b'\'') {
+                return Ok(Some((RustTokKind::Literal, close + 1)));
+            }
+        }
+        return Err("닫히지 않은 이스케이프 문자 리터럴".to_string());
+    }
+    if let Some(ch) = src[after..].chars().next() {
+        if ch != '\'' && ch != '\n' && ch != '\r' {
+            let close = after + ch.len_utf8();
+            if bytes.get(close) == Some(&b'\'') {
+                return Ok(Some((RustTokKind::Literal, close + 1)));
+            }
+        }
+    }
+    if is_byte_prefix {
+        return Err("닫히지 않은 바이트 문자 리터럴".to_string());
+    }
+    if let Some(first) = src[after..].chars().next() {
+        if first == '_' || first.is_alphabetic() {
+            let mut end = after + first.len_utf8();
+            while let Some(c) = src[end..].chars().next() {
+                if c == '_' || c.is_alphanumeric() {
+                    end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return Ok(Some((RustTokKind::Lifetime, end)));
+        }
+    }
+    Ok(Some((RustTokKind::Punct, i + 1)))
+}
+
+fn lex_multi_punct(bytes: &[u8], i: usize) -> Option<usize> {
+    const OPS3: &[&[u8]] = &[b"..=", b"...", b"<<=", b">>="];
+    const OPS2: &[&[u8]] = &[
+        b"&&", b"||", b"<=", b">=", b"==", b"!=", b"->", b"=>", b"::", b"..",
+        b"<<", b">>", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=",
+    ];
+    for op in OPS3 {
+        if bytes.get(i..i + 3) == Some(*op) { return Some(3); }
+    }
+    for op in OPS2 {
+        if bytes.get(i..i + 2) == Some(*op) { return Some(2); }
+    }
+    None
+}
+
+fn tokenize_rust(src: &str) -> Result<Vec<RustTok<'_>>, String> {
+    let bytes = src.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
             continue;
         }
-        // 블록 주석(중첩 지원)
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut depth = 1i32;
             while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
-            prev_space = true;
+            if depth != 0 { return Err("닫히지 않은 블록 주석".to_string()); }
             continue;
         }
-        let ch = src[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            prev_space = true;
-        } else {
-            let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-            if prev_space
-                && out.chars().last().is_some_and(is_ident)
-                && is_ident(ch)
-            {
-                out.push(' ');
-            }
-            out.push(ch);
-            prev_space = false;
+        if let Some(end) = try_lex_raw_string(src, i)? {
+            toks.push(RustTok { kind: RustTokKind::Literal, text: &src[i..end] });
+            i = end;
+            continue;
         }
-        i += ch.len_utf8();
+        if let Some((kind, end)) = try_lex_char_or_lifetime(src, i)? {
+            toks.push(RustTok { kind, text: &src[i..end] });
+            i = end;
+            continue;
+        }
+        if let Some(end) = try_lex_quoted_string(src, i)? {
+            toks.push(RustTok { kind: RustTokKind::Literal, text: &src[i..end] });
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'r' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some(c0) = src.get(i + 2..).and_then(|s| s.chars().next()) {
+                if c0 == '_' || c0.is_alphabetic() {
+                    let mut end = i + 2 + c0.len_utf8();
+                    while let Some(c) = src[end..].chars().next() {
+                        if c == '_' || c.is_alphanumeric() { end += c.len_utf8(); } else { break; }
+                    }
+                    toks.push(RustTok { kind: RustTokKind::Ident, text: &src[i..end] });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if ch == '_' || ch.is_alphanumeric() {
+            let mut end = i + ch.len_utf8();
+            while let Some(c) = src[end..].chars().next() {
+                if c == '_' || c.is_alphanumeric() { end += c.len_utf8(); } else { break; }
+            }
+            toks.push(RustTok { kind: RustTokKind::Ident, text: &src[i..end] });
+            i = end;
+            continue;
+        }
+        if let Some(oplen) = lex_multi_punct(bytes, i) {
+            toks.push(RustTok { kind: RustTokKind::Punct, text: &src[i..i + oplen] });
+            i += oplen;
+        } else {
+            let end = i + ch.len_utf8();
+            toks.push(RustTok { kind: RustTokKind::Punct, text: &src[i..end] });
+            i = end;
+        }
     }
-    out.trim().to_string()
+    Ok(toks)
 }
 
-/// 지정한 `fn <name>(` 본문을 중괄호 균형으로 추출해 정규화 문자열로 이어 붙인다.
+fn is_cfg_test_pred(pred: &[RustTok<'_>]) -> bool {
+    let trimmed = match pred.last() {
+        Some(t) if t.is_punct(",") => &pred[..pred.len() - 1],
+        _ => pred,
+    };
+    if trimmed.len() == 1 && trimmed[0].is_ident("test") { return true; }
+    if trimmed.len() >= 4
+        && trimmed[0].is_ident("all")
+        && trimmed[1].is_punct("(")
+        && trimmed[trimmed.len() - 1].is_punct(")")
+    {
+        let inner = &trimmed[2..trimmed.len() - 1];
+        let mut depth = 0i32;
+        let mut seg_start = 0usize;
+        for (idx, t) in inner.iter().enumerate() {
+            if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") { depth += 1; }
+            else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") { depth -= 1; }
+            else if depth == 0 && t.is_punct(",") {
+                if is_cfg_test_pred(&inner[seg_start..idx]) { return true; }
+                seg_start = idx + 1;
+            }
+        }
+        if seg_start < inner.len() && is_cfg_test_pred(&inner[seg_start..]) { return true; }
+    }
+    false
+}
+
+fn parse_outer_attr(toks: &[RustTok<'_>], idx: usize) -> Option<(usize, bool)> {
+    if !toks.get(idx)?.is_punct("#") || !toks.get(idx + 1)?.is_punct("[") { return None; }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (k, t) in toks.iter().enumerate().skip(idx + 1) {
+        if t.is_punct("[") { depth += 1; }
+        else if t.is_punct("]") {
+            depth -= 1;
+            if depth == 0 { close = Some(k); break; }
+        }
+    }
+    let close = close?;
+    let inner = &toks[idx + 2..close];
+    let is_test = inner.len() >= 4
+        && inner[0].is_ident("cfg")
+        && inner[1].is_punct("(")
+        && inner[inner.len() - 1].is_punct(")")
+        && is_cfg_test_pred(&inner[2..inner.len() - 1]);
+    Some((close + 1, is_test))
+}
+
+fn skip_single_rust_item(toks: &[RustTok<'_>], mut i: usize) -> usize {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut saw_top_eq = false;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.is_punct("(") { paren += 1; }
+        else if t.is_punct(")") { paren = (paren - 1).max(0); }
+        else if t.is_punct("[") { bracket += 1; }
+        else if t.is_punct("]") { bracket = (bracket - 1).max(0); }
+        else if t.is_punct("{") { brace += 1; }
+        else if t.is_punct("}") {
+            brace -= 1;
+            if brace <= 0 && paren == 0 && bracket == 0 && !saw_top_eq { return i + 1; }
+            brace = brace.max(0);
+        } else if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("=") { saw_top_eq = true; }
+            else if t.is_punct(";") { return i + 1; }
+        }
+        i += 1;
+    }
+    toks.len()
+}
+
+fn strip_cfg_test_items<'a>(toks: &[RustTok<'a>]) -> Vec<RustTok<'a>> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0usize;
+    while i < toks.len() {
+        if let Some((mut next, mut has_cfg_test)) = parse_outer_attr(toks, i) {
+            let attr_group_start = i;
+            while let Some((n2, t2)) = parse_outer_attr(toks, next) {
+                has_cfg_test |= t2;
+                next = n2;
+            }
+            if has_cfg_test {
+                i = skip_single_rust_item(toks, next);
+                continue;
+            }
+            out.extend_from_slice(&toks[attr_group_start..next]);
+            i = next;
+            continue;
+        }
+        out.push(toks[i]);
+        i += 1;
+    }
+    out
+}
+
+fn join_tokens(toks: &[RustTok<'_>]) -> String {
+    let cap: usize = toks.iter().map(|t| t.text.len() + 1).sum();
+    let mut out = String::with_capacity(cap);
+    for (idx, t) in toks.iter().enumerate() {
+        if idx > 0 { out.push(' '); }
+        out.push_str(t.text);
+    }
+    out
+}
+
+pub fn strip_rust_for_hash(src: &str) -> String {
+    match tokenize_rust(src) {
+        Ok(toks) => join_tokens(&strip_cfg_test_items(&toks)),
+        Err(_) => src.to_string(),
+    }
+}
+
 pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String> {
+    let raw_toks = tokenize_rust(src).map_err(|m| format!("Rust 토큰화 실패: {m}"))?;
+    let toks = strip_cfg_test_items(&raw_toks);
     let mut joined = String::new();
     for name in names {
-        let needle = format!("fn {name}(");
-        let Some(start) = src.find(&needle) else {
-            return Err(format!("함수 {name} 를 소스에서 찾지 못했습니다"));
-        };
-        let Some(rel_open) = src[start..].find('{') else {
-            return Err(format!("함수 {name} 의 여는 중괄호를 찾지 못했습니다"));
-        };
-        let open = start + rel_open;
-        let bytes = src.as_bytes();
-        let mut i = open;
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut esc = false;
-        let mut close = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-                i += 1;
-                continue;
+        let mut found_fn = None;
+        for idx in 0..toks.len() {
+            if toks[idx].is_ident("fn")
+                && toks.get(idx + 1).is_some_and(|t| t.is_ident(name))
+                && toks.get(idx + 2).is_some_and(|t| t.is_punct("(") || t.is_punct("<"))
+            {
+                found_fn = Some(idx);
+                break;
             }
-            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
         }
-        let close = close.ok_or_else(|| format!("함수 {name} 의 닫는 중괄호를 찾지 못했습니다"))?;
+        let fn_start = found_fn.ok_or_else(|| format!("함수 {name} 를 소스에서 찾지 못했습니다"))?;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut body_open = None;
+        for (idx, t) in toks.iter().enumerate().skip(fn_start + 2) {
+            if t.is_punct("(") { paren += 1; }
+            else if t.is_punct(")") { paren = (paren - 1).max(0); }
+            else if t.is_punct("[") { bracket += 1; }
+            else if t.is_punct("]") { bracket = (bracket - 1).max(0); }
+            else if paren == 0 && bracket == 0 && t.is_punct("{") { body_open = Some(idx); break; }
+            else if paren == 0 && bracket == 0 && t.is_punct(";") { break; }
+        }
+        let open_idx = body_open.ok_or_else(|| format!("함수 {name} 의 본문 여는 중괄호를 찾지 못했습니다"))?;
+        let mut brace = 0i32;
+        let mut close_idx = None;
+        for (idx, t) in toks.iter().enumerate().skip(open_idx) {
+            if t.is_punct("{") { brace += 1; }
+            else if t.is_punct("}") {
+                brace -= 1;
+                if brace == 0 { close_idx = Some(idx); break; }
+            }
+        }
+        let close_idx = close_idx.ok_or_else(|| format!("함수 {name} 의 본문 닫는 중괄호를 찾지 못했습니다"))?;
         joined.push_str(name);
         joined.push(':');
-        joined.push_str(&strip_rust_for_hash(&src[start..=close]));
+        joined.push_str(&join_tokens(&toks[fn_start..=close_idx]));
         joined.push('\n');
     }
     Ok(joined)
+}
+
+pub fn extract_toml_dep_specs(toml_text: &str, dep_keys: &[&str]) -> String {
+    let mut matched: BTreeMap<String, String> = BTreeMap::new();
+    for raw_line in toml_text.lines() {
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut in_dq = false;
+        let mut in_sq = false;
+        let mut cut = bytes.len();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_dq {
+                if b == b'\\' {
+                    let step = raw_line.get(i + 1..).and_then(|s| s.chars().next()).map(|c| 1 + c.len_utf8()).unwrap_or(1);
+                    i += step;
+                    continue;
+                }
+                if b == b'"' { in_dq = false; }
+            } else if in_sq {
+                if b == b'\'' { in_sq = false; }
+            } else if b == b'"' {
+                in_dq = true;
+            } else if b == b'\'' {
+                in_sq = true;
+            } else if b == b'#' {
+                cut = i;
+                break;
+            }
+            let step = raw_line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            i += step;
+        }
+        let clean = raw_line[..cut].trim();
+        if clean.is_empty() { continue; }
+        if let Some((lhs, rhs)) = clean.split_once('=') {
+            let k = lhs.trim().trim_matches('"');
+            if dep_keys.contains(&k) {
+                let norm_rhs: String = rhs.split_whitespace().collect::<Vec<_>>().join(" ");
+                matched.insert(k.to_string(), norm_rhs);
+            }
+        }
+    }
+    let mut out = String::new();
+    for (k, v) in matched {
+        out.push_str(&k);
+        out.push('=');
+        out.push_str(&v);
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageBaseSigs {
+    pub parse_raw_ver: String,
+    pub parse_ctx_ver: String,
+    pub sem_base_ver: String,
+    pub rec_src_hash: String,
+    pub knp_src_hash: String,
+    pub pipeline_base_ver: String,
+}
+
+pub fn compute_stage_base_sigs(
+    repos_lock_json: &str,
+    root_cargo_toml: &str,
+    parse_pack_rs: &str,
+    main_rs: &str,
+    pipe_files_hash: &str,
+) -> Result<StageBaseSigs, String> {
+    let revs = parse_repos_lock_revs(repos_lock_json)?;
+    let ingest_rev = require_repo_rev(&revs, "klaw-ingest")?;
+    let parser_rev = require_repo_rev(&revs, "klaw-parser")?;
+    let verify_rev = require_repo_rev(&revs, "klaw-verify")?;
+
+    let parse_pack_norm = strip_rust_for_hash(parse_pack_rs);
+    let parse_deps = extract_toml_dep_specs(root_cargo_toml, &["klaw-xml", "flate2", "serde_json"]);
+    let sem_deps = extract_toml_dep_specs(root_cargo_toml, &["ksem-front", "klaw-norm", "serde_json"]);
+    let knp_deps = extract_toml_dep_specs(root_cargo_toml, &["ksem-front"]);
+
+    let parse_raw_ver = hash_parts(&[
+        b"parse_raw_v2",
+        ingest_rev.as_bytes(),
+        parse_pack_norm.as_bytes(),
+        parse_deps.as_bytes(),
+    ]);
+    let ctx_fns_norm = extract_fn_normalized(main_rs, &["skeleton", "context_view"])?;
+    let parse_ctx_ver = hash_parts(&[
+        b"parse_ctx_v2",
+        parse_raw_ver.as_bytes(),
+        ctx_fns_norm.as_bytes(),
+    ]);
+    let sem_base_ver = hash_parts(&[
+        b"sem_base_v2",
+        parser_rev.as_bytes(),
+        verify_rev.as_bytes(),
+        sem_deps.as_bytes(),
+    ]);
+    let rec_src_hash = hash_parts(&[
+        b"rec_src_v2",
+        parser_rev.as_bytes(),
+        verify_rev.as_bytes(),
+        sem_deps.as_bytes(),
+    ]);
+    let knp_src_hash = hash_parts(&[
+        b"knp_src_v2",
+        parser_rev.as_bytes(),
+        knp_deps.as_bytes(),
+    ]);
+    let pipeline_base_ver = hash_parts(&[
+        b"pipe_v2",
+        pipe_files_hash.as_bytes(),
+        ingest_rev.as_bytes(),
+        parser_rev.as_bytes(),
+        verify_rev.as_bytes(),
+    ]);
+
+    Ok(StageBaseSigs {
+        parse_raw_ver,
+        parse_ctx_ver,
+        sem_base_ver,
+        rec_src_hash,
+        knp_src_hash,
+        pipeline_base_ver,
+    })
 }
