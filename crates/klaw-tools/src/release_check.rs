@@ -1068,7 +1068,7 @@ fn run_check_impl(
         _ => {
             res.push((
                 false,
-                format!("스냅샷 목록 {snap_rel} 이 없거나 올바르지 않음 (klaw-tools snapshot-manifest build 로 만듦)"),
+                format!("스냅샷 목록 {snap_rel} 이 없거나 올바르지 않음"),
             ));
         }
     }

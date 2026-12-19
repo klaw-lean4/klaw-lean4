@@ -20,7 +20,3 @@ ignore_patterns:
   # 가져온 스킬(humanizer·humanizer-ko)은 이 저장소가 SKILL.md를 직접 고치므로
   # 폴더째 제외하면 로컬 수정까지 리뷰에서 가려진다. 제외하지 않는다 (#869 리뷰).
   - "**/Cargo.lock"
-  - "site/_data/generated/**"
-  - "site/_includes/generated/**"
-  - "site/_site/**"
-  - "site/assets/img/**"
