@@ -137,15 +137,19 @@ CASE_REASON='공리 감사 FAILED'
 run kernel_spoofed_std_root "$kernel" fail <<'MUT'
 mkdir -p Std
 printf 'axiom std_spoof_evil : False\n' > Std/GateSpoofEvil.lean
-# 부모 모듈 Std.lean 이 없으면 Std.olean 이 생기지 않아 `import Std.GateSpoofEvil` 가
-# 감사에 닿기 전에 import 오류로 실패한다(실제 Lean 에서 확인). 부모까지 함께 빌드한다.
-printf -- '-- 사칭 모듈의 부모 모듈\n' > Std.lean
+# Lean 4.35 의 LEAN_PATH 탐색은 첫 번째 Std/ 디렉터리만 보므로, 로컬 Std.GateSpoofEvil 이
+# 있으면 Std.Data.HashSet.Basic 등 툴체인 Std 모듈 조회가 깨져 감사 전에 import 오류로 끝난다.
+# 툴체인 Std 오린을 심볼릭 링크로 연결해 사칭 모듈이 실제로 감사(#audit_axioms)에 도달하게 한다.
+syslib="$(lake env lean --print-prefix)/lib/lean"
+mkdir -p .lake/build/lib/lean/Std
+for e in "$syslib"/Std/*; do ln -sf "$e" ".lake/build/lib/lean/Std/$(basename "$e")"; done
+for e in "$syslib"/Std.olean*; do ln -sf "$e" ".lake/build/lib/lean/$(basename "$e")"; done
 grep -Fqx '[[lean_lib]]' lakefile.toml
 # roots 는 [[lean_lib]] 테이블 안에 있어야 한다. 파일 끝에 붙이면 뒤에 다른 테이블이
 # 생겼을 때 그 테이블 소속이 되어 사칭 모듈이 빌드되지 않은 채 감사만 통과할 수 있다.
 grep -Fqx 'name = "KLawC"' lakefile.toml
-sed -i '/^name = "KLawC"$/a roots = ["KLawC", "Std", "Std.GateSpoofEvil"]' lakefile.toml
-grep -Fqx 'roots = ["KLawC", "Std", "Std.GateSpoofEvil"]' lakefile.toml
+sed -i '/^name = "KLawC"$/a roots = ["KLawC", "Std.GateSpoofEvil"]' lakefile.toml
+grep -Fqx 'roots = ["KLawC", "Std.GateSpoofEvil"]' lakefile.toml
 sed -i '1i import Std.GateSpoofEvil' KLawC/Audit.lean
 MUT
 # 커널을 건너뛰고 거짓 정리를 넣음: 빌드와 공리 감사는 통과하고, --replay(--fresh 없는 leanchecker)만 잡는다 (#96)
