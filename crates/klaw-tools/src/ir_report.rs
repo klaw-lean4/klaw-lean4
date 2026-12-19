@@ -1359,9 +1359,32 @@ pub fn render(
     comment_override: Option<String>,
 ) -> Result<String, String> {
     let reports = dir.join("reports");
+    let latest_path = reports.join("latest.md");
+    let target_report = reports.join(format!("{day}.md"));
+    // 더 새로운 날짜의 보고서가 이미 있으면 이 렌더는 과거 보고서를 고치는 것이다 (#915).
+    let has_newer = fs::read_dir(&reports)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.strip_suffix(".md")
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .is_some_and(|d| d > day)
+        });
     let comment = match comment_override {
         Some(c) => c,
-        None => read_comment(&reports.join("latest.md"))?.unwrap_or_default(),
+        None => {
+            // 과거 보고서를 다시 렌더할 때는 최신 보고서의 코멘트를 가져오지 않고
+            // 그 날짜 보고서의 코멘트를 유지한다 (#915).
+            let src = if has_newer && target_report.is_file() {
+                &target_report
+            } else {
+                &latest_path
+            };
+            read_comment(src)?.unwrap_or_default()
+        }
     };
     let errs = ir_findings::check(findings);
     if !errs.is_empty() {
@@ -2304,8 +2327,11 @@ pub fn render(
     for (fname, svg) in charts {
         M::write_atomic(&reports.join("charts").join(day.to_string()).join(fname), &svg)?;
     }
-    M::write_atomic(&reports.join(format!("{day}.md")), &text)?;
-    M::write_atomic(&reports.join("latest.md"), &text)?;
+    M::write_atomic(&target_report, &text)?;
+    // 과거 날짜 재렌더가 더 새로운 보고서를 가리키는 latest.md 를 되돌리지 않는다 (#915).
+    if !has_newer {
+        M::write_atomic(&latest_path, &text)?;
+    }
 
     let mut past: Vec<String> = fs::read_dir(&reports)
         .ok()
@@ -2926,6 +2952,67 @@ mod tests {
         assert!(out_old.contains("### 확장 문서 종류별 검출 상세"));
         assert!(!out_old.contains("### 확장 문서 종류별 검출 후보 사례"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #915: 과거 날짜 보고서를 다시 렌더해도 최신 보고서를 가리키는 latest.md 를 되돌리지 않는다.
+    /// 최신 날짜를 다시 렌더하면 latest.md 는 그 날짜 보고서로 갱신된다(양성 대조, INV-10).
+    #[test]
+    fn issue_915_render_past_date_keeps_latest_report() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_915_latest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let row = json!({
+            "schema": 1,
+            "finished": "2026-12-14T12:00:00+09:00",
+            "commit": "624477f93a0c70630ffc9a602e28c9d19f12b674",
+            "snapshot": {"date": "2026-12-14", "sha256": null},
+            "corpora": {"law": {"laws": 10, "refs": 20, "refs_ok": 19, "units": 10, "parsed": 10, "audit_declarations": 100}},
+            "build": {"seconds": 60, "peak_bytes": null}
+        });
+        fs::write(dir.join("data/metrics.jsonl"), format!("{}\n", row)).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let t1 = render(&dir, d1, None, &[], 7, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("reports/latest.md")).unwrap(),
+            t1,
+            "첫 보고서가 latest.md 가 되어야 한다"
+        );
+        let t2 = render(&dir, d2, None, &[], 7, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("reports/latest.md")).unwrap(),
+            t2,
+            "최신 날짜 보고서가 latest.md 가 되어야 한다"
+        );
+        // 사람이 latest.md 의 코멘트 칸만 고친 뒤 과거 날짜를 다시 렌더한다.
+        let latest_path = dir.join("reports/latest.md");
+        let edited = fs::read_to_string(&latest_path)
+            .unwrap()
+            .replacen(START, &format!("{START}\n최신 메모"), 1);
+        fs::write(&latest_path, &edited).unwrap();
+        let t1b = render(&dir, d1, None, &[], 7, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("reports/2026-12-14.md")).unwrap(),
+            t1b
+        );
+        assert_eq!(
+            fs::read_to_string(&latest_path).unwrap(),
+            edited,
+            "과거 날짜 재렌더가 최신 보고서인 latest.md 를 덮어썼다"
+        );
+        assert!(
+            !t1b.contains("최신 메모"),
+            "과거 날짜 보고서가 최신 보고서의 코멘트를 가져갔다"
+        );
+        // 양성 대조: 최신 날짜를 다시 렌더하면 latest.md 가 그 날짜 보고서로 갱신된다.
+        let t2b = render(&dir, d2, None, &[], 7, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&latest_path).unwrap(),
+            t2b,
+            "최신 날짜 재렌더는 latest.md 를 갱신해야 한다"
+        );
+        assert!(t2b.contains("최신 메모"), "최신 보고서 코멘트가 보존돼야 한다");
         let _ = fs::remove_dir_all(&dir);
     }
 
