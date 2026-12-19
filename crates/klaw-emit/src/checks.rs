@@ -1707,6 +1707,8 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     // 출력 하위 디렉터리가 링크면 stale 수집·확정 쓰기가 트리 밖을 지우고 덮는다.
     reject_symlink_dir(&klawc_dir)?;
     reject_symlink_dir(&checks_dir)?;
+    // 같은 출력으로 겹친 실행이 복구·비교·확정을 섞지 않도록 먼저 잠근다 (#911, #917).
+    let _out_lock = crate::lock_output(&lean_root)?;
     // 변이 출력이 입력·심볼·모듈 자리를 덮으면 그 파일이 사라진다. 레거시 백업 복구보다
     // 먼저 막아야 잘못 넘긴 입력 경로 옆의 `.bak` 이 입력 원본을 덮어쓰지 않는다(#875).
     if let Some(m) = mutations {
@@ -2139,6 +2141,7 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
     let dir = lean_root.join("KLawC").join("Shards");
     reject_symlink_dir(&lean_root.join("KLawC"))?;
     reject_symlink_dir(&dir)?;
+    let _out_lock = crate::lock_output(&lean_root)?;
     recover_txns(&lean_root)?;
     let mut shards = Vec::new();
     let mut keep = HashSet::new();

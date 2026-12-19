@@ -2195,6 +2195,77 @@ fn unique_tmp_path(base: &Path) -> PathBuf {
     PathBuf::from(format!("{}.{}.{n}.{t}.tmp", base.display(), std::process::id()))
 }
 
+/// 임시 파일을 오류 경로에서도 남기지 않도록 정리하는 가드 (#917).
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // sig 0 은 존재 확인만 한다. EPERM(1) 이면 살아 있으나 신호 권한만 없는 것이다.
+    let rc = unsafe { kill(pid as i32, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+/// `unique_tmp_path` 가 남긴 `<대상>.<pid>.<seq>.<nanos>.tmp` 잔재 중 소유 프로세스가
+/// 이미 죽은 것을 치운다 (#917). 살아 있는 다른 실행의 임시 파일은 건드리지 않는다.
+fn cleanup_stale_unique_tmp_files(base: &Path) {
+    let (Some(parent), Some(name)) = (base.parent(), base.file_name().and_then(|x| x.to_str())) else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    let rd = match fs::read_dir(parent) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        let Some(rest) = fname.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".tmp")) else { continue };
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() != 3
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(pid) = parts[0].parse::<u32>() else { continue };
+        if !process_alive(pid) {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+}
+
 fn create_new_file(path: &Path) -> R<File> {
     fs::OpenOptions::new().create_new(true).write(true).open(path)
         .map_err(|x| format!("{}: {x}", path.display()))
@@ -2724,6 +2795,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let pc_s = pc_path.to_string_lossy().into_owned();
     let ver = py_str(b.env.pv("parse_cache_ver"));
     let new_pc = unique_tmp_path(Path::new(&pc_s)).to_string_lossy().into_owned();
+    // 이전 실행이 강제 종료되며 남긴 같은 캐시의 `.tmp` 잔재를 먼저 치우고,
+    // 이번 실행의 임시 파일은 어느 오류 경로로 빠져나가도 지워지게 가드한다 (#917).
+    let mut new_pc_guard = if b.a.parse_cache_readonly {
+        None
+    } else {
+        cleanup_stale_unique_tmp_files(Path::new(&pc_s));
+        Some(TempFileGuard::new(PathBuf::from(&new_pc)))
+    };
     let mut got: Vec<Got> = vec![Got::None; all_files.len()];
     let mut dirty = false;
     let mut pending: HashMap<String, PV> = HashMap::new();
@@ -2975,27 +3054,36 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
         }
         let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(e("klaw-xml"))?;
-        let rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
         let mut n = 0;
-        for ln in rd.lines() {
-            let ln = ln.map_err(e("klaw-xml out"))?;
-            let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
-            let i = *idx.get(n).ok_or("klaw-xml 출력이 입력보다 많습니다")?;
-            if row["file"].as_str() != Some(all_files[i].as_str()) {
-                return Err(format!("klaw-xml 출력 순서가 입력과 다릅니다: {} != {}", row["file"], all_files[i]));
+        // 출력 줄 처리 중 오류로 빠져나갈 때 자식을 kill/wait 하지 않으면 klaw-xml 이 살아 남는다 (#917).
+        let read_res: R<()> = (|| {
+            let rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+            for ln in rd.lines() {
+                let ln = ln.map_err(e("klaw-xml out"))?;
+                let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
+                let i = *idx.get(n).ok_or("klaw-xml 출력이 입력보다 많습니다")?;
+                if row["file"].as_str() != Some(all_files[i].as_str()) {
+                    return Err(format!("klaw-xml 출력 순서가 입력과 다릅니다: {} != {}", row["file"], all_files[i]));
+                }
+                n += 1;
+                if let Some(er) = row["err"].as_str() {
+                    got[i] = Got::Err(er.to_string());
+                    continue;
+                }
+                if row["law"].is_null() {
+                    got[i] = Got::NoLaw;
+                    continue;
+                }
+                let law = row["law"].take();
+                let (at, l) = misses.put(&std_line(&law))?;
+                got[i] = Got::Law(1, at, l);
             }
-            n += 1;
-            if let Some(er) = row["err"].as_str() {
-                got[i] = Got::Err(er.to_string());
-                continue;
-            }
-            if row["law"].is_null() {
-                got[i] = Got::NoLaw;
-                continue;
-            }
-            let law = row["law"].take();
-            let (at, l) = misses.put(&std_line(&law))?;
-            got[i] = Got::Law(1, at, l);
+            Ok(())
+        })();
+        if let Err(msg) = read_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(msg);
         }
         let st = child.wait().map_err(e("klaw-xml wait"))?;
         if !st.success() || n != idx.len() {
@@ -3251,11 +3339,17 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         if let Some(w) = writer {
             w.finish().map_err(e("parse cache"))?;
             fs::rename(&new_pc, &pc_path).map_err(e("parse cache rename"))?;
+            if let Some(g) = new_pc_guard.as_mut() {
+                g.disarm();
+            }
         }
     } else {
         drop(writer);
         if !b.a.parse_cache_readonly {
             let _ = fs::remove_file(&new_pc);
+            if let Some(g) = new_pc_guard.as_mut() {
+                g.disarm();
+            }
         }
     }
     if b.a.parse_cache.is_some() {
@@ -8088,6 +8182,33 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// 자식을 기다리기 전에 오류로 빠져나가도 kill/wait 해서 고아·좀비를 남기지 않는다 (#917).
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("child guard")
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut c = self.0.take().expect("child guard");
+        c.wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, basis_date: &str, jobs: usize) -> i32 {
     match prepare_ordinance_delegations_impl(exe, law_dir, out_jsonl, basis_date, jobs) {
         Ok(()) => 0,
@@ -8123,12 +8244,13 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     let laws_p = tmp.join("laws.jsonl");
     let xml_bin = resolve_tool_bin(exe, "klaw-xml", "klaw-xml");
     let sem_bin = resolve_tool_bin(exe, "klaw-sem", "klaw-sem");
-    let mut child = Command::new(&xml_bin)
+    let child = Command::new(&xml_bin)
         .args(["parse", "--list", &list_p.to_string_lossy(), "--jobs", &jobs.max(1).to_string()])
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|x| format!("klaw-xml spawn: {x}"))?;
-    let Some(stdout) = child.stdout.take() else {
+    let mut child = ChildGuard::new(child);
+    let Some(stdout) = child.child_mut().stdout.take() else {
         return Err("klaw-xml stdout 이 없습니다".into());
     };
     let mut rlw = BufWriter::new(File::create(&raw_laws_p).map_err(|x| format!("raw_laws.jsonl create: {x}"))?);
@@ -8213,10 +8335,12 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     }
     let flush_raw = rlw.flush().map_err(|x| format!("raw_laws.jsonl flush: {x}"));
     drop(rlw);
-    let st_xml = child.wait().map_err(|x| format!("klaw-xml wait: {x}")).map(|s| s.code().unwrap_or(1));
     if let Some(msg) = parse_err {
+        // 출력이 손상됐으면 자식이 더 실행 중일 수 있다. 기다리지 않고 끊어 오류로 낸다 (#917).
+        drop(child);
         return Err(msg);
     }
+    let st_xml = child.wait().map_err(|x| format!("klaw-xml wait: {x}")).map(|s| s.code().unwrap_or(1));
     flush_raw?;
     let st_xml = st_xml?;
     if st_xml != 0 {
@@ -11377,6 +11501,188 @@ mod tests {
         assert!(!should_emit_lean(true, &core_and_theories));
         assert!(should_emit_lean(false, &core_and_theories));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_917_temp_file_guard_and_stale_tmp_sweep() {
+        let dir = mk_temp_dir("917_tmp_sweep");
+        let base = dir.join("parse_v_0123456789abcdef.pkl");
+        let dead = {
+            let mut c = Command::new("sh").arg("-c").arg("exit 0").spawn().unwrap();
+            let pid = c.id();
+            c.wait().unwrap();
+            pid
+        };
+        let dead_tmp = dir.join(format!("parse_v_0123456789abcdef.pkl.{dead}.0.123.tmp"));
+        let live_tmp = dir.join(format!(
+            "parse_v_0123456789abcdef.pkl.{}.0.456.tmp",
+            std::process::id()
+        ));
+        let other_tmp = dir.join(format!("parse_v_ffffffffffffffff.pkl.{dead}.1.789.tmp"));
+        let odd = dir.join("parse_v_0123456789abcdef.pkl.notapid.x.tmp");
+        for p in [&dead_tmp, &live_tmp, &other_tmp, &odd] {
+            fs::write(p, b"x").unwrap();
+        }
+        cleanup_stale_unique_tmp_files(&base);
+        assert!(!dead_tmp.exists(), "죽은 pid 의 임시 파일은 치워야 함");
+        assert!(live_tmp.exists(), "살아 있는 pid 의 임시 파일은 남겨야 함");
+        assert!(other_tmp.exists(), "다른 캐시 대상의 임시 파일은 건드리지 않음");
+        assert!(odd.exists(), "이름 꼴이 맞지 않으면 건드리지 않음");
+
+        let g1_path = dir.join("guard_drop.tmp");
+        fs::write(&g1_path, b"x").unwrap();
+        {
+            let _g = TempFileGuard::new(g1_path.clone());
+        }
+        assert!(!g1_path.exists(), "가드 드롭 시 임시 파일 삭제");
+        let g2_path = dir.join("guard_disarm.tmp");
+        fs::write(&g2_path, b"x").unwrap();
+        {
+            let mut g = TempFileGuard::new(g2_path.clone());
+            g.disarm();
+        }
+        assert!(g2_path.exists(), "확정(disarm) 뒤에는 남아야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_917_child_guard_kills_and_reaps_on_drop() {
+        #[cfg(unix)]
+        {
+            let c = Command::new("sh").arg("-c").arg("exec sleep 30").spawn().unwrap();
+            let pid = c.id();
+            assert!(process_alive(pid), "양성 대조: 자식이 살아 있어야 함");
+            drop(ChildGuard::new(c));
+            for _ in 0..80 {
+                if !process_alive(pid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(!process_alive(pid), "가드 드롭은 자식을 kill/wait 해야 함");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn issue_917_stage_parse_kills_child_and_cleans_cache_tmp_on_early_error() {
+        let dir = mk_temp_dir("917_stage_parse");
+        let raw = dir.join("raw");
+        fs::create_dir_all(&raw).unwrap();
+        fs::write(raw.join("a.xml"), "<법령/>").unwrap();
+        let out = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let pc = cache_dir.join("parse_v_0123456789abcdef.pkl");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let xml = bin.join("klaw-xml");
+        let pidfile = dir.join("child.pid");
+        write_exec_script(
+            &xml,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf '{{broken\\n'\nsleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let probe = json!({
+            "pipeline_ver": "p1", "parse_cache_ver": "pc1", "sem_version": "s1", "rec_ver": "r1",
+            "knp_hash": "k1", "kiwi_args": Value::Null, "orjson": true, "lean_src": "/x",
+            "group_schema": 2, "np_avail": false
+        });
+        let mut bins = HashMap::new();
+        bins.insert("klaw-xml", xml.to_string_lossy().into_owned());
+        let env = Env { rust_root: dir.clone(), bins, probe: probe.clone() };
+        let mk_args = |out: &Path, pc: &Path| {
+            parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw.to_string_lossy().into(),
+                "--out".into(),
+                out.to_string_lossy().into(),
+                "--no-lean".into(),
+                "--no-sem".into(),
+                "--parse-cache".into(),
+                pc.to_string_lossy().into(),
+            ])
+        };
+        let mut b = Build::new(mk_args(&out, &pc), Env { rust_root: dir.clone(), bins: env.bins.clone(), probe: probe.clone() }).unwrap();
+        let err = stage_parse(&mut b).expect_err("손상된 klaw-xml 출력은 오류여야 함");
+        assert!(err.contains("klaw-xml"), "{err}");
+        let pid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        for _ in 0..80 {
+            if !process_alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!process_alive(pid), "조기 반환 시 klaw-xml 자식을 kill/wait 해야 함 (pid {pid})");
+        let left: Vec<String> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".locks")
+            .collect();
+        assert!(left.is_empty(), "실패한 stage_parse 가 임시 파일을 남김: {left:?}");
+
+        // 양성 대조: 정상 출력(법령 없음)은 성공하고 임시 파일을 남기지 않는다.
+        write_exec_script(
+            &xml,
+            &format!(
+                "#!/bin/sh\necho '{{\"file\":\"{}\",\"law\":null}}'\n",
+                raw.join("a.xml").display()
+            ),
+        );
+        let out2 = dir.join("out2");
+        let pc2 = cache_dir.join("parse_v_aaaaaaaaaaaaaaaa.pkl");
+        let mut b2 = Build::new(mk_args(&out2, &pc2), env).unwrap();
+        stage_parse(&mut b2).expect("정상 klaw-xml 출력은 성공해야 함");
+        assert!(!pc2.exists(), "변경 없는 파싱은 캐시를 새로 확정하지 않음");
+        let left2: Vec<String> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".locks")
+            .collect();
+        assert!(left2.is_empty(), "성공한 stage_parse 가 임시 파일을 남김: {left2:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn issue_917_ordinance_delegations_kills_child_after_bad_output() {
+        let dir = mk_temp_dir("917_orddeleg");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("klaw-build");
+        let law = dir.join("law");
+        fs::create_dir_all(&law).unwrap();
+        fs::write(law.join("1.xml"), "<법령/>").unwrap();
+        let pidfile = dir.join("xml.pid");
+        write_exec_script(
+            &bin.join("klaw-xml"),
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf '{{broken\\n'\nsleep 30\n",
+                pidfile.display()
+            ),
+        );
+        write_exec_script(&bin.join("klaw-sem"), "#!/bin/sh\nexit 0\n");
+        let out = dir.join("deleg.jsonl");
+        let started = Instant::now();
+        assert_ne!(prepare_ordinance_delegations(&exe, &law.to_string_lossy(), &out, "", 1), 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "손상된 자식 출력 뒤에는 대기 없이 끊어야 함 ({:?})",
+            started.elapsed()
+        );
+        let pid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        for _ in 0..80 {
+            if !process_alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!process_alive(pid), "klaw-xml 자식을 kill/wait 해야 함 (pid {pid})");
+        assert!(!out.exists(), "실패 시 산출물을 확정하지 않음");
         let _ = fs::remove_dir_all(&dir);
     }
 }

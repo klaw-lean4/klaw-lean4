@@ -6,8 +6,20 @@ set -u
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_src="$(cd "$here/.." && pwd -P)"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+work="$(mktemp -d)" || { echo "FAIL mktemp 실패" >&2; exit 1; }
+[ -n "$work" ] && [ -d "$work" ] || { echo "FAIL mktemp 가 빈 경로를 냄" >&2; exit 1; }
+cleanup_work() {
+  local st=$?
+  if ! rm -rf -- "$work"; then
+    echo "FAIL 임시 디렉터리 정리 실패: $work" >&2
+    [ "$st" -eq 0 ] && st=1
+  fi
+  exit "$st"
+}
+trap cleanup_work EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 failures=0
 pass() { printf 'ok - %s\n' "$1"; }

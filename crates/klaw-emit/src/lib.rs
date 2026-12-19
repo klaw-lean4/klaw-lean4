@@ -323,6 +323,92 @@ pub(crate) fn reject_symlink_dir(path: &Path) -> R<()> {
     }
 }
 
+/// 같은 출력 경로로 겹쳐 도는 klaw-emit 실행을 직렬화하는 배타 잠금 (#911, #917).
+/// 복구·비교·확정 구간이 서로 섞여 세대가 섞이거나, 실패한 실행의 복원이 다른 실행이
+/// 방금 확정한 파일을 되돌리지 않게 한다. 반환된 핸들이 닫히거나 drop 될 때 풀린다.
+pub(crate) struct OutputLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+fn open_lock_file_no_follow(lock_path: &Path) -> R<fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    for _ in 0..8 {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let sm = match fs::symlink_metadata(lock_path) {
+                    Ok(m) => m,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => {
+                        return Err(format!("잠금 파일 {} 확인 실패: {e2}", lock_path.display()))
+                    }
+                };
+                if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+                    return Err(format!(
+                        "잠금 파일 {} 자리에 심볼릭 링크 또는 비정규 항목이 있습니다",
+                        lock_path.display()
+                    ));
+                }
+                let f = match fs::OpenOptions::new().read(true).write(true).open(lock_path) {
+                    Ok(f) => f,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => return Err(format!("잠금 파일 {} 열기 실패: {e2}", lock_path.display())),
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fm = f
+                        .metadata()
+                        .map_err(|e2| format!("잠금 파일 {} 확인 실패: {e2}", lock_path.display()))?;
+                    if !fm.file_type().is_file() || fm.dev() != sm.dev() || fm.ino() != sm.ino() {
+                        continue;
+                    }
+                }
+                return Ok(f);
+            }
+            Err(e) => return Err(format!("잠금 파일 {} 열기 실패: {e}", lock_path.display())),
+        }
+    }
+    Err(format!("잠금 파일 {} 를 안전하게 열지 못했습니다", lock_path.display()))
+}
+
+/// 출력 트리 루트(`<out>/lean`)의 `.klaw-emit.lock` 에 배타 flock 을 잡는다.
+#[cfg(unix)]
+pub(crate) fn lock_output(dir: &Path) -> R<OutputLock> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    let path = dir.join(".klaw-emit.lock");
+    let f = open_lock_file_no_follow(&path)?;
+    loop {
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(OutputLock { _file: f });
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("출력 잠금 {} 획득 실패: {e}", path.display()));
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn lock_output(_dir: &Path) -> R<OutputLock> {
+    Ok(OutputLock {})
+}
+
 /// 여러 출력 파일을 한 번에 놓거나 지우는 연산. Place 의 src 는 호출자가 만들어 둔 임시 파일이다.
 pub(crate) enum TxnOp {
     Place { src: PathBuf, dst: PathBuf },
@@ -2518,6 +2604,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     ] {
         reject_symlink_dir(d)?;
     }
+    // 같은 출력으로 겹친 실행이 복구·비교·확정을 섞지 않도록 먼저 잠근다 (#911, #917).
+    let _out_lock = lock_output(&lean)?;
     // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
     recover_txns(&lean)?;
     let mut warnings: Vec<String> = Vec::new();
@@ -3372,6 +3460,7 @@ pub struct PenaltyStats {
 pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
     let path = out.join("lean").join("KLawC").join("PenaltyTargets.lean");
     reject_symlink_dir(&out.join("lean").join("KLawC"))?;
+    let _out_lock = lock_output(&out.join("lean"))?;
     if abs_path(rows) == abs_path(&path) {
         return Err(format!("penalty rows 입력이 출력 파일과 같다: {}", rows.display()));
     }
@@ -3869,5 +3958,38 @@ mod tests {
         .is_err());
         assert_eq!(fs::read_to_string(&dst).unwrap(), "old\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn issue_917_output_lock_serializes_concurrent_runs_and_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_lock_{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let guard = lock_output(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = dir.clone();
+        let t = std::thread::spawn(move || {
+            let g = lock_output(&d2).unwrap();
+            let _ = tx.send(());
+            drop(g);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(250)).is_err(),
+            "잠금을 잡은 동안 다른 실행은 대기해야 함"
+        );
+        drop(guard);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("잠금 해제 뒤에는 다른 실행이 획득해야 함");
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        // 잠금 파일 자리에 심볼릭 링크가 있으면 다른 파일을 잠그지 않고 거부한다.
+        let dir2 = std::env::temp_dir().join(format!("klaw_emit_lock_sym_{}", unique_suffix()));
+        fs::create_dir_all(&dir2).unwrap();
+        let target = dir2.join("target");
+        fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, dir2.join(".klaw-emit.lock")).unwrap();
+        assert!(lock_output(&dir2).is_err(), "심볼릭 링크 잠금 파일은 거부해야 함");
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

@@ -58,6 +58,25 @@ wait_checks() {
   pending_count=0
 }
 
+# 대기 중인 백그라운드 검사를 모두 끝내고 임시 파일을 지운다 (#917).
+# 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다.
+abort_pending_checks() {
+  local i pid
+  for i in "${!pending_pids[@]}"; do
+    pid=${pending_pids[$i]}
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || :
+  done
+  for i in "${!pending_pids[@]}"; do
+    wait "${pending_pids[$i]}" 2>/dev/null || :
+    rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
+  done
+  pending_names=()
+  pending_pids=()
+  pending_logs=()
+  pending_statuses=()
+  pending_count=0
+}
+
 queue_check() {
   local name=${1:-} log status base_dir jobs
   if [ "$#" -lt 2 ] || [ -z "$name" ]; then
@@ -71,6 +90,18 @@ queue_check() {
     record_failure "check_jobs 는 양의 정수여야 합니다 (현재: $jobs)"
     jobs=1
   fi
+  # 선택 시간 제한(초). 비어 있으면 제한 없음 (#917).
+  local timeout_s=${check_job_timeout:-}
+  if [ -n "$timeout_s" ]; then
+    if ! [[ "$timeout_s" =~ ^[1-9][0-9]*$ ]]; then
+      record_failure "check_job_timeout 는 양의 정수여야 합니다 (현재: $timeout_s)"
+      return 1
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+      record_failure "$name: check_job_timeout 을 쓰려면 timeout 명령이 필요합니다"
+      return 1
+    fi
+  fi
   if ! log=$(mktemp "$base_dir/check-log.XXXXXX") || ! status=$(mktemp "$base_dir/check-status.XXXXXX"); then
     rm -f "${log:-}" "${status:-}"
     record_failure "$name: 임시 로그 파일 생성 실패"
@@ -79,7 +110,14 @@ queue_check() {
   check_counter=$((check_counter + 1))
   (
     local started=$SECONDS rc
-    if "$@" > "$log" 2>&1; then rc=0; else rc=$?; fi
+    if [ -n "$timeout_s" ]; then
+      timeout --kill-after=5 "$timeout_s" "$@" > "$log" 2>&1
+      rc=$?
+    elif "$@" > "$log" 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
     printf '%s %s\n' "$rc" "$((SECONDS - started))" > "$status"
     exit "$rc"
   ) &

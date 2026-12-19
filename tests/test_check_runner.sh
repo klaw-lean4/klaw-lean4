@@ -492,4 +492,44 @@ check_top_config "$top_dir" > /dev/null 2>&1
 [ "$fail" -eq 1 ] || { echo "missing ops/ export-ignore in .gitattributes was not caught"; exit 1; }
 reset_state
 
+# #917: 선택 시간 제한 초과와 abort 정리.
+(
+  set -uo pipefail
+  sub_tmp=$(mktemp -d) || exit 1
+  tmp_root=$sub_tmp
+  trap 'rm -rf "$sub_tmp"' EXIT
+  fail=0
+  failures=()
+  record_failure() { fail=1; failures+=("$*"); }
+  check_jobs=2
+  source "$root/scripts/check_runner.sh"
+  check_job_timeout=1
+  started=$SECONDS
+  queue_check "slow check" bash -c 'sleep 5 & wait'
+  wait_checks
+  [ "$fail" -eq 1 ] || { echo "timeout check did not fail"; exit 1; }
+  printf '%s\n' "${failures[@]}" | grep -q 'slow check (exit 124)' \
+    || { echo "unexpected timeout failure: ${failures[*]}"; exit 1; }
+  [ $((SECONDS - started)) -lt 4 ] || { echo "timeout check took too long"; exit 1; }
+
+  fail=0
+  failures=()
+  check_job_timeout=bad
+  if queue_check "bad timeout" true; then echo "non-numeric timeout was accepted"; exit 1; fi
+  [ "$fail" -eq 1 ] || { echo "bad timeout was not recorded"; exit 1; }
+
+  fail=0
+  failures=()
+  unset check_job_timeout
+  queue_check "abort me" bash -c 'sleep 30 & wait'
+  abort_pending_checks
+  [ "${pending_count:-0}" -eq 0 ] || { echo "pending checks not cleared"; exit 1; }
+  [ "$fail" -eq 0 ] || { echo "abort recorded a failure: ${failures[*]}"; exit 1; }
+  for leftover in "$sub_tmp"/*; do
+    case "$leftover" in
+      *check-log.*|*check-status.*) echo "abort left temp file: $leftover"; exit 1 ;;
+    esac
+  done
+) || exit 1
+
 echo "check runner mutations ok"

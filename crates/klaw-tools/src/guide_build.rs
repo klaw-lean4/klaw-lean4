@@ -2884,7 +2884,15 @@ fn build_one_inner(
         println!("대신 쓰는 최소 패키지: {}", stubs.join(", "));
     }
     println!("pandoc → {}", pdf.display());
-    let status = cmd.status();
+    // 부모가 종료 신호를 받으면 pandoc·xelatex 손자까지 프로세스 그룹째 끊는다 (#917).
+    let stop_handlers = crate::child_group::install_stop_handlers();
+    let status = crate::child_group::run(&mut cmd);
+    let signaled = crate::child_group::stop_signal();
+    drop(stop_handlers);
+    if signaled != 0 {
+        let _ = fs::remove_file(&tmp_pdf);
+        return Err((128 + signaled, format!("pandoc 실행 중 신호 {signaled} 으로 중단됨")));
+    }
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => {

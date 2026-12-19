@@ -39,6 +39,23 @@ export PATH="$CARGO_HOME/bin:$ELAN_HOME/bin:$PATH"
 say() { printf '== %s\n' "$*"; }
 die() { printf '설치 실패: %s\n' "$*" >&2; exit 1; }
 
+# 내려받은 설치 스크립트 임시 파일은 오류·신호에서도 남기지 않는다 (#917).
+tmp=""
+cleanup_install_tmp() {
+  local st=$?
+  if [ -n "$tmp" ]; then
+    if ! rm -f -- "$tmp"; then
+      echo "설치 실패: 임시 파일 삭제 실패: $tmp" >&2
+      [ "$st" -eq 0 ] && st=1
+    fi
+  fi
+  exit "$st"
+}
+trap cleanup_install_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 [ "$(uname -s)" = Linux ] || die "이 판은 리눅스만 지원합니다 (지금: $(uname -s))"
 
 toolchains() {
@@ -56,19 +73,26 @@ if [ "$deps" = 1 ]; then
   say "Rust 툴체인 (rustup: $RUSTUP_HOME)"
   if ! command -v cargo >/dev/null; then
     command -v curl >/dev/null || die "cargo 가 없고 받을 curl 도 없습니다"
-    tmp=$(mktemp)
-    curl -sSf https://sh.rustup.rs -o "$tmp"
+    tmp=$(mktemp) || die "임시 파일 생성 실패"
+    [ -n "$tmp" ] && [ -f "$tmp" ] || die "mktemp 가 빈 경로를 냄"
+    curl -sSf --connect-timeout 10 --max-time 120 https://sh.rustup.rs -o "$tmp" \
+      || die "rustup 설치 스크립트 내려받기 실패"
     sh "$tmp" -y --profile minimal --no-modify-path
-    rm -f "$tmp"
+    rm -f -- "$tmp" || die "임시 파일 삭제 실패: $tmp"
+    tmp=""
   fi
 
   say "Lean 툴체인 (elan: $ELAN_HOME)"
   if ! command -v elan >/dev/null; then
     command -v curl >/dev/null || die "elan 이 없고 받을 curl 도 없습니다"
-    tmp=$(mktemp)
-    curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$tmp"
+    tmp=$(mktemp) || die "임시 파일 생성 실패"
+    [ -n "$tmp" ] && [ -f "$tmp" ] || die "mktemp 가 빈 경로를 냄"
+    curl -sSfL --connect-timeout 10 --max-time 120 \
+      https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$tmp" \
+      || die "elan 설치 스크립트 내려받기 실패"
     sh "$tmp" -y --default-toolchain none --no-modify-path
-    rm -f "$tmp"
+    rm -f -- "$tmp" || die "임시 파일 삭제 실패: $tmp"
+    tmp=""
   fi
   mapfile -t lean_toolchains < <(toolchains)
   if [ "${#lean_toolchains[@]}" -eq 0 ]; then
@@ -80,7 +104,7 @@ fi
 if [ "$build" = 1 ]; then
   command -v cargo >/dev/null || die "cargo 가 없습니다. --no-deps 없이 다시 실행하세요"
   say "Rust 워크스페이스 릴리스 빌드"
-  cargo build --manifest-path rust/Cargo.toml --release
+  cargo build --locked --workspace --release
   say "Lean 커널 빌드"
   (cd lean && lake build)
   (cd pilot && lake build)
