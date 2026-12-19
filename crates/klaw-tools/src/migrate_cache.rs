@@ -394,7 +394,7 @@ mod tests {
         fs::create_dir_all(root.join("shards")).unwrap();
         fs::write(root.join("sem/002.jsonl"), "{\"_meta\":true}\n{\"id\":2}\n").unwrap();
         fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"id\":1}\n").unwrap();
-        fs::write(root.join("shards/norms.jsonl"), "{\"n\":1}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
 
         let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
         assert_eq!(code, 0);
@@ -408,7 +408,7 @@ mod tests {
 
         let shards_m = fs::read_to_string(root.join("shards/_manifest.jsonl")).unwrap();
         assert_eq!(shards_m.lines().count(), 2);
-        assert!(shards_m.contains("\"shard_file\":\"norms.jsonl\""));
+        assert!(shards_m.contains("\"shard_file\":\"norm-0.jsonl\""));
 
         // 재실행 시 동일 바이트(결정론)
         let code2 = run(&["--build".into(), root.to_string_lossy().into_owned()]);
