@@ -28,9 +28,41 @@ const MAX_SLOT_GAP: usize = 500;
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES_PER_SIDE: usize = 12;
 
-fn norm_text(s: &str) -> String {
+/// 한글 자모(NFD: U+1100..)를 음절(U+AC00..)로 조합한다. 정규화 크레이트 없이 처리한다 (#870).
+fn compose_hangul(s: &str) -> String {
+    let cs: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    let mut i = 0usize;
+    while i < cs.len() {
+        let c = cs[i];
+        if ('\u{1100}'..='\u{1112}').contains(&c)
+            && i + 1 < cs.len()
+            && ('\u{1161}'..='\u{1175}').contains(&cs[i + 1])
+        {
+            let l = c as u32 - 0x1100;
+            let v = cs[i + 1] as u32 - 0x1161;
+            let mut t = 0u32;
+            let mut adv = 2usize;
+            if i + 2 < cs.len() && ('\u{11A8}'..='\u{11C2}').contains(&cs[i + 2]) {
+                t = cs[i + 2] as u32 - 0x11A7;
+                adv = 3;
+            }
+            if let Some(ch) = char::from_u32(0xAC00 + (l * 21 + v) * 28 + t) {
+                out.push(ch);
+                i += adv;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn norm_text(s: &str) -> String {
+    let composed = compose_hangul(s);
+    let mut out = String::with_capacity(composed.len());
+    for c in composed.chars() {
         if c.is_whitespace() {
             continue;
         }
@@ -82,52 +114,182 @@ fn art_label(code: i64) -> String {
     }
 }
 
+/// 조문 라벨이 가리키는 범위. `부칙`처럼 조문 번호가 아닌 라벨은 `Ok(None)` 이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArtSpec {
+    code: i64,
+    para: Option<i64>,
+    item: Option<i64>,
+}
+
+/// 앵커가 있는 완전한 조문 라벨만 받는다. `제1조의2의3`·`제1조 garbage`·`부칙 제1조`는 거절한다 (#870).
+/// 가지번호·호 번호는 1000 미만이어야 하고, 모든 곱셈은 넘침을 검사한다.
+fn parse_article_label(label: &str) -> Result<Option<ArtSpec>, ()> {
+    let t = label.trim();
+    if t == "부칙" {
+        return Ok(None);
+    }
+    static STRICT: OnceLock<Regex> = OnceLock::new();
+    let rx = STRICT.get_or_init(|| {
+        Regex::new(r"^제?\s*(\d+)\s*조(?:\s*의\s*(\d+))?(?:\s*제\s*(\d+)\s*항)?(?:\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?)?$")
+            .unwrap()
+    });
+    let Some(c) = rx.captures(t) else {
+        return Err(());
+    };
+    let n: i64 = c[1].parse().map_err(|_| ())?;
+    if !(1..=1_000_000_000).contains(&n) {
+        return Err(());
+    }
+    let b: i64 = match c.get(2) {
+        Some(m) => {
+            let v: i64 = m.as_str().parse().map_err(|_| ())?;
+            if !(1..1000).contains(&v) {
+                return Err(());
+            }
+            v
+        }
+        None => 0,
+    };
+    let code = n
+        .checked_mul(1000)
+        .and_then(|x| x.checked_add(b))
+        .ok_or(())?;
+    let para = match c.get(3) {
+        Some(m) => {
+            let v: i64 = m.as_str().parse().map_err(|_| ())?;
+            if v < 1 {
+                return Err(());
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    let item = match c.get(4) {
+        Some(m) => {
+            let ino: i64 = m.as_str().parse().map_err(|_| ())?;
+            if ino < 1 {
+                return Err(());
+            }
+            let br: i64 = match c.get(5) {
+                Some(x) => {
+                    let v: i64 = x.as_str().parse().map_err(|_| ())?;
+                    if !(1..1000).contains(&v) {
+                        return Err(());
+                    }
+                    v
+                }
+                None => 0,
+            };
+            Some(
+                ino.checked_mul(1000)
+                    .and_then(|x| x.checked_add(br))
+                    .ok_or(())?,
+            )
+        }
+        None => None,
+    };
+    Ok(Some(ArtSpec { code, para, item }))
+}
+
+/// 유효한 조문 코드인가. 0(부칙)과 1000 미만 코드는 여기서는 조문 번호가 아니다.
+fn valid_article_code(code: i64) -> bool {
+    code >= 1000 && code / 1000 >= 1 && code % 1000 < 1000 && code <= i64::MAX / 2
+}
+
 /// 후보 레코드의 `art` 는 조문 코드(숫자)일 수도, 라벨 문자열일 수도 있다. 둘 다 같은 라벨로 맞춘다.
+/// 둘째 값은 유효한 조문·부칙 라벨인지다. 잘못된 값은 `미상` 으로 표시하고 호출자가 통과시키지 않는다 (#870).
 fn art_text(rec: &Value) -> (String, bool) {
     match rec.get("art") {
         None | Some(Value::Null) => (String::new(), false),
         Some(Value::String(s)) if s.trim().is_empty() => (String::new(), false),
-        Some(Value::String(s)) => match s.trim().parse::<i64>() {
-            Ok(code) if !label_is_article(s) => (art_label(code), true),
-            _ => (s.clone(), true),
-        },
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if let Ok(Some(_)) = parse_article_label(t) {
+                return (t.to_string(), true);
+            }
+            if matches!(parse_article_label(t), Ok(None)) {
+                return ("부칙".to_string(), true);
+            }
+            if let Ok(code) = t.parse::<i64>() {
+                if code == 0 {
+                    return ("부칙".to_string(), true);
+                }
+                if valid_article_code(code) {
+                    return (art_label(code), true);
+                }
+            }
+            ("미상".to_string(), false)
+        }
         Some(other) => match art_code_value(Some(other)) {
-            Some(code) if code >= 0 => (art_label(code), true),
+            Some(0) => ("부칙".to_string(), true),
+            Some(code) if valid_article_code(code) => (art_label(code), true),
             _ => ("미상".to_string(), false),
         },
     }
 }
 
-fn int_to_i64(n: &klaw_xml::py::Int) -> i64 {
+/// `art` 필드에서 조문 코드를 읽는다. 숫자와 완전한 조문 라벨 문자열을 모두 받는다 (#870).
+fn art_code_strict(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64().filter(|c| valid_article_code(*c)).or_else(|| {
+            let f = n.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f > 0.0 && f < 9.0e15 {
+                let c = f as i64;
+                valid_article_code(c).then_some(c)
+            } else {
+                None
+            }
+        }),
+        Value::String(s) => {
+            let t = s.trim();
+            if let Ok(code) = t.parse::<i64>() {
+                return valid_article_code(code).then_some(code);
+            }
+            match parse_article_label(t) {
+                Ok(Some(spec)) => Some(spec.code),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `Int` 를 i64 로 읽는다. `i64` 범위를 넘으면 0(부칙)으로 접지 않는다 (#870).
+fn int_to_i64(n: &klaw_xml::py::Int) -> Option<i64> {
     match n {
-        klaw_xml::py::Int::Small(v) => *v,
-        klaw_xml::py::Int::Big(s) => s.parse().unwrap_or(0),
+        klaw_xml::py::Int::Small(v) => Some(*v),
+        klaw_xml::py::Int::Big(s) => s.parse().ok(),
     }
 }
 
 /// 한 조문의 본문. 조·항·호 사이에 구분자를 넣어 이어 붙이지 않는다.
+/// 구조 경계 표식. 정규화가 공백을 지워도 항·호 경계를 가로지르는 유령 문장이
+/// 만들어지지 않게 단위 사이에 넣는다 (#990 리뷰).
+const BOUNDARY: char = '\u{1}';
+
 fn article_text(a: &Art) -> String {
     let mut parts: Vec<String> = vec![a.text.clone()];
     for p in &a.paras {
         let mut para = p.text.clone();
         for it in &p.items {
-            para.push('\n');
+            para.push(BOUNDARY);
             para.push_str(&it.text);
             for sub in &it.subs {
-                para.push('\n');
+                para.push(BOUNDARY);
                 para.push_str(&sub.text);
             }
         }
         parts.push(para);
     }
-    mnorm(&parts.join("\n"))
+    mnorm(&parts.join(&BOUNDARY.to_string()))
 }
 
 fn law_text(law: &Law) -> String {
     let mut parts: Vec<String> = law.articles.iter().map(article_text).collect();
     parts.push(mnorm(&law.addendum));
     parts.extend(law.annexes.iter().map(|an| mnorm(&an.text)));
-    parts.join("\n")
+    parts.join(&BOUNDARY.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +297,7 @@ struct CatEntry {
     law_id: String,
     serial: String,
     cat: String,
+    name: String,
     path: PathBuf,
 }
 
@@ -157,7 +320,11 @@ fn looking_numeric(s: &str) -> bool {
 fn canon_id(s: &str) -> String {
     if looking_numeric(s) {
         let t = s.trim_start_matches('0');
-        if t.is_empty() { "0".to_string() } else { t.to_string() }
+        if t.is_empty() {
+            "0".to_string()
+        } else {
+            t.to_string()
+        }
     } else {
         s.to_string()
     }
@@ -167,12 +334,18 @@ fn canon_id(s: &str) -> String {
 fn safe_serial(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 24
-        && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == '_')
         && !s.starts_with('-')
 }
 
 /// 카탈로그 경고는 (파일, 종류)마다 3건까지 위치를 찍고 총수는 따로 남긴다 (#912).
-fn note_catalog_skip(cat: &mut Catalog, file: &str, kind: &'static str, msg: impl FnOnce() -> String) {
+fn note_catalog_skip(
+    cat: &mut Catalog,
+    file: &str,
+    kind: &'static str,
+    msg: impl FnOnce() -> String,
+) {
     let n = cat.skipped_by.entry((file.to_string(), kind)).or_insert(0);
     *n += 1;
     if *n <= 3 {
@@ -233,19 +406,34 @@ fn load_catalog(snap: &Path) -> Result<Catalog, String> {
                     other => other.to_string(),
                 })
                 .unwrap_or_default();
-            let name = v.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let entry = CatEntry {
                 law_id: law_id.clone(),
                 serial: serial.clone(),
                 cat: c.to_string(),
+                name: name.clone(),
                 path: snap.join(c).join("body").join(format!("{serial}.xml")),
             };
             if !law_id.is_empty() {
-                cat.by_id.entry(law_id.clone()).or_default().push(entry.clone());
-                cat.by_id_num.entry(canon_id(&law_id)).or_default().push(entry.clone());
+                cat.by_id
+                    .entry(law_id.clone())
+                    .or_default()
+                    .push(entry.clone());
+                cat.by_id_num
+                    .entry(canon_id(&law_id))
+                    .or_default()
+                    .push(entry.clone());
             }
             cat.by_serial.entry(serial).or_default().push(entry.clone());
-            cat.by_name.entry(norm_text(&name)).or_default().push(entry);
+            // 이름이 비어 있는 카탈로그 항목은 이름 색인에 넣지 않는다. 손상 항목이 이름 없는 후보와 이어지지 않게 한다 (#870).
+            let nkey = norm_text(&name);
+            if !nkey.is_empty() {
+                cat.by_name.entry(nkey).or_default().push(entry);
+            }
         }
     }
     if !found_file {
@@ -259,9 +447,7 @@ fn load_catalog(snap: &Path) -> Result<Catalog, String> {
     }
     for ((file, kind), n) in &cat.skipped_by {
         if *n > 0 {
-            eprintln!(
-                "[audit] 경고: {file}: {kind} 항목 {n}건을 건너뜀 (위치는 앞 3건까지)"
-            );
+            eprintln!("[audit] 경고: {file}: {kind} 항목 {n}건을 건너뜀 (위치는 앞 3건까지)");
         }
     }
     Ok(cat)
@@ -299,60 +485,71 @@ fn resolve_entries(cat: &Catalog, rec: &Value) -> Resolved {
     }
     let serial = val_str(rec, "serial");
 
-    let name_pool: Vec<CatEntry> = if name.is_empty() {
+    let nkey = norm_text(&name);
+    let name_pool: Vec<CatEntry> = if nkey.is_empty() {
         Vec::new()
     } else {
-        cat.by_name.get(&norm_text(&name)).cloned().unwrap_or_default()
+        cat.by_name.get(&nkey).cloned().unwrap_or_default()
     };
-    // law_id 와 serial 은 서로 다른 키 공간이다. 섞어 조회하지 않는다.
-    let mut id_hits: Vec<CatEntry> = Vec::new();
+    // law_id 와 serial 은 서로 다른 키 공간이다. 섞어 조회하지 않되, 둘 다 있으면 같은 법령을 가리켜야 한다.
+    let mut id_pool: Vec<CatEntry> = Vec::new();
     if !law_id.is_empty() {
         if let Some(v) = cat.by_id.get(&law_id) {
-            id_hits.extend(v.iter().cloned());
+            id_pool.extend(v.iter().cloned());
         }
         if let Some(v) = cat.by_id_num.get(&canon_id(&law_id)) {
             for e in v {
-                if !id_hits.iter().any(|x| x.path == e.path) {
-                    id_hits.push(e.clone());
+                if !id_pool.iter().any(|x| x.path == e.path) {
+                    id_pool.push(e.clone());
                 }
             }
         }
     }
-    if !serial.is_empty() {
-        if let Some(v) = cat.by_serial.get(&serial) {
-            for e in v {
-                if !id_hits.iter().any(|x| x.path == e.path) {
-                    id_hits.push(e.clone());
-                }
-            }
-        }
-    }
-
-    let known = !name_pool.is_empty() || !id_hits.is_empty();
-    let mut mismatch = false;
-    let mut pool = if !name_pool.is_empty() {
-        if !id_hits.is_empty() {
-            let narrowed: Vec<CatEntry> = name_pool
-                .iter()
-                .filter(|r| id_hits.iter().any(|h| h.path == r.path))
-                .cloned()
-                .collect();
-            if narrowed.is_empty() {
-                // 이름과 ID 가 서로 다른 법령을 가리킨다. 한쪽을 골라 통과시키지 않는다.
-                mismatch = true;
-                name_pool
-            } else {
-                narrowed
-            }
-        } else {
-            name_pool
-        }
+    let serial_pool: Vec<CatEntry> = if serial.is_empty() {
+        Vec::new()
     } else {
-        id_hits
+        cat.by_serial.get(&serial).cloned().unwrap_or_default()
+    };
+
+    let known = !name_pool.is_empty() || !id_pool.is_empty() || !serial_pool.is_empty();
+    let sets: Vec<&Vec<CatEntry>> = [&name_pool, &id_pool, &serial_pool]
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect();
+    let mut mismatch = false;
+    let mut pool: Vec<CatEntry> = if sets.is_empty() {
+        Vec::new()
+    } else {
+        for i in 0..sets.len() {
+            for j in (i + 1)..sets.len() {
+                if !sets[i]
+                    .iter()
+                    .any(|a| sets[j].iter().any(|b| b.path == a.path))
+                {
+                    // 이름·ID·serial 이 서로 다른 법령을 가리킨다. 한쪽을 골라 통과시키지 않는다.
+                    mismatch = true;
+                }
+            }
+        }
+        if mismatch {
+            sets[0].clone()
+        } else {
+            sets[0]
+                .iter()
+                .filter(|e| sets[1..].iter().all(|s| s.iter().any(|x| x.path == e.path)))
+                .cloned()
+                .collect()
+        }
     };
     pool.retain(|r| r.path.is_file());
     pool.sort_by(|a, b| {
-        let rank = |e: &CatEntry| if !law_id.is_empty() && canon_id(&e.law_id) == canon_id(&law_id) { 0 } else { 1 };
+        let rank = |e: &CatEntry| {
+            if !law_id.is_empty() && canon_id(&e.law_id) == canon_id(&law_id) {
+                0
+            } else {
+                1
+            }
+        };
         (rank(a), &a.cat, &a.serial).cmp(&(rank(b), &b.cat, &b.serial))
     });
     pool.dedup_by(|a, b| a.path == b.path);
@@ -367,7 +564,10 @@ fn parse_cached<'a>(cache: &'a mut HashMap<PathBuf, Option<Law>>, path: &Path) -
     if !cache.contains_key(path) {
         let law = parse_law_xml(&path.to_string_lossy(), false, None, false).ok();
         if law.is_none() {
-            eprintln!("[audit] 경고: 원문 XML 을 해석하지 못함: {}", path.display());
+            eprintln!(
+                "[audit] 경고: 원문 XML 을 해석하지 못함: {}",
+                path.display()
+            );
         }
         if cache.len() > 2048 {
             cache.clear();
@@ -378,53 +578,47 @@ fn parse_cached<'a>(cache: &'a mut HashMap<PathBuf, Option<Law>>, path: &Path) -
 }
 
 fn find_article<'a>(law: &'a Law, code: i64) -> Option<&'a Art> {
-    law.articles.iter().find(|a| int_to_i64(&a.code) == code)
-}
-
-fn label_rx() -> &'static Regex {
-    static ART_RX: OnceLock<Regex> = OnceLock::new();
-    ART_RX.get_or_init(|| {
-        Regex::new(r"제?\s*(\d+)조(?:\s*의\s*(\d+))?(?:\s*제\s*(\d+)항)?(?:\s*제\s*(\d+)호(?:\s*의\s*(\d+))?)?")
-            .unwrap()
-    })
+    law.articles
+        .iter()
+        .find(|a| int_to_i64(&a.code) == Some(code))
 }
 
 /// 조문 라벨로 읽을 수 있는가(`부칙`처럼 조문 번호가 아닌 라벨과 구분한다).
 fn label_is_article(label: &str) -> bool {
-    label_rx().captures(label).is_some()
+    matches!(parse_article_label(label), Ok(Some(_)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeMiss {
+    Invalid,
+    Article,
+    Para,
+    Item,
 }
 
 /// 조문 라벨(`제5조 제2항 제1호`)이 가리키는 범위의 원문 텍스트.
-fn scope_texts(law: &Law, label: &str) -> Vec<(&'static str, String)> {
-    let Some(c) = label_rx().captures(label) else {
-        return Vec::new();
+/// 지정한 항·호·조문이 없으면 상위 범위로 내려가 통과시키지 않고 그 사실을 돌려준다 (#870).
+/// 같은 조문 번호가 중복되면 두 번째 본문도 함께 대조한다.
+fn scope_texts(law: &Law, label: &str) -> Result<Vec<(&'static str, String)>, ScopeMiss> {
+    let spec = match parse_article_label(label) {
+        Ok(Some(s)) => s,
+        _ => return Err(ScopeMiss::Invalid),
     };
-    let n: i64 = c[1].parse().unwrap_or(0);
-    let b: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-    let para: Option<i64> = c.get(3).and_then(|m| m.as_str().parse().ok());
-    // 호 번호는 조문 코드처럼 본번호*1000+가지번호로 인코딩돼 있다(제1호 = 1000, 제1호의2 = 1002).
-    let item: Option<i64> = c
-        .get(4)
-        .and_then(|m| m.as_str().parse::<i64>().ok())
-        .and_then(|ino| {
-            let branch: i64 = match c.get(5) {
-                Some(m) => m.as_str().parse().ok()?,
-                None => 0,
-            };
-            ino.checked_mul(1000).and_then(|v| v.checked_add(branch))
-        });
-    let code = n * 1000 + b;
-    let Some(a) = find_article(law, code) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(&'static str, String)> = vec![("article", article_text(a))];
+    let arts: Vec<&Art> = law
+        .articles
+        .iter()
+        .filter(|a| int_to_i64(&a.code) == Some(spec.code))
+        .collect();
+    if arts.is_empty() {
+        return Err(ScopeMiss::Article);
+    }
     let para_text = |p: &klaw_xml::Para| -> String {
         let mut s = p.text.clone();
         for it in &p.items {
-            s.push('\n');
+            s.push(BOUNDARY);
             s.push_str(&it.text);
             for sub in &it.subs {
-                s.push('\n');
+                s.push(BOUNDARY);
                 s.push_str(&sub.text);
             }
         }
@@ -433,33 +627,52 @@ fn scope_texts(law: &Law, label: &str) -> Vec<(&'static str, String)> {
     let item_text = |it: &klaw_xml::Item| -> String {
         let mut s = it.text.clone();
         for sub in &it.subs {
-            s.push('\n');
+            s.push(BOUNDARY);
             s.push_str(&sub.text);
         }
         mnorm(&s)
     };
-    let item_matches = |i: &klaw_xml::Item, code: i64| int_to_i64(&i.no) == code;
-    if let Some(pno) = para {
-        if let Some(p) = a.paras.iter().find(|p| int_to_i64(&p.no) == pno) {
-            out.push(("para", para_text(p)));
-            if let Some(code) = item {
-                if let Some(it) = p.items.iter().find(|i| item_matches(i, code)) {
-                    out.push(("item", item_text(it)));
+    let mut out: Vec<(u8, &'static str, String)> = Vec::new();
+    let mut para_seen = false;
+    let mut item_seen = false;
+    for a in &arts {
+        // 지정한 가장 구체적인 범위만 대조한다. 호를 지정했는데 다른 호 문장이
+        // 조·항 범위에서 exact 로 통과하는 폴백을 없앤다 (#990 리뷰).
+        if spec.para.is_none() && spec.item.is_none() {
+        out.push((2, "article", article_text(a)));
+        }
+        if let Some(pno) = spec.para {
+            for p in a.paras.iter().filter(|p| int_to_i64(&p.no) == Some(pno)) {
+                para_seen = true;
+                if spec.item.is_none() {
+                out.push((1, "para", para_text(p)));
+                }
+                if let Some(code) = spec.item {
+                    for it in p.items.iter().filter(|i| int_to_i64(&i.no) == Some(code)) {
+                        item_seen = true;
+                        out.push((0, "item", item_text(it)));
+                    }
+                }
+            }
+        } else if let Some(code) = spec.item {
+            for p in &a.paras {
+                for it in p.items.iter().filter(|i| int_to_i64(&i.no) == Some(code)) {
+                    item_seen = true;
+                    out.push((0, "item", item_text(it)));
                 }
             }
         }
-    } else if let Some(code) = item {
-        for p in &a.paras {
-            if let Some(it) = p.items.iter().find(|i| item_matches(i, code)) {
-                out.push(("item", item_text(it)));
-                break;
-            }
-        }
+    }
+    if spec.para.is_some() && !para_seen {
+        return Err(ScopeMiss::Para);
+    }
+    if spec.item.is_some() && !item_seen {
+        return Err(ScopeMiss::Item);
     }
     // match_text 는 순서대로 대조해 첫 exact 의 태그를 보고하므로,
     // 가장 구체적인 범위(item → para → article)부터 대조한다.
-    out.reverse();
-    out
+    out.sort_by_key(|(rank, _, _)| *rank);
+    Ok(out.into_iter().map(|(_, tag, t)| (tag, t)).collect())
 }
 
 /// 슬롯 표기의 괄호 짝이 맞는가. 닫히지 않은 `⟨` 뒤 내용을 버리고 통과시키지 않는다.
@@ -485,8 +698,30 @@ fn balanced_slots(cand: &str) -> bool {
     depth == 0
 }
 
+/// 슬롯 안의 내용이 비어 있지 않은지(빈 슬롯 `⟨⟩` 거부) 확인한다 (#870).
+fn slots_non_empty(cand: &str) -> bool {
+    let mut inside: Option<String> = None;
+    for c in cand.chars() {
+        match c {
+            '⟨' => inside = Some(String::new()),
+            '⟩' => {
+                let content = inside.take().unwrap_or_default();
+                if mnorm(&content).is_empty() {
+                    return false;
+                }
+            }
+            _ => {
+                if let Some(buf) = inside.as_mut() {
+                    buf.push(c);
+                }
+            }
+        }
+    }
+    inside.is_none()
+}
+
 fn match_slots(cand: &str, text: &str) -> bool {
-    if !balanced_slots(cand) {
+    if !balanced_slots(cand) || !slots_non_empty(cand) {
         return false;
     }
     let frags: Vec<String> = cand
@@ -504,22 +739,69 @@ fn match_slots(cand: &str, text: &str) -> bool {
     if total < MIN_MATCH_CHARS {
         return false;
     }
-    let mut pos = 0usize;
-    for (i, f) in frags.iter().enumerate() {
-        let Some(off) = text[pos..].find(f.as_str()) else {
+    // 조각마다 등장 위치를 차례로 시도한다. 첫 일치가 멀어도 표본 거리 안에 들어오는
+    // 다음 일치가 있으면 인정한다 (#870).
+    fn place(frags: &[String], text: &str, idx: usize, prev_end: usize) -> bool {
+        if idx == frags.len() {
+            return true;
+        }
+        let f = &frags[idx];
+        let mut search = prev_end;
+        while search <= text.len() {
+            let Some(off) = text[search..].find(f.as_str()) else {
+                return false;
+            };
+            let start = search + off;
+            if idx == 0 || text[prev_end..start].chars().count() <= MAX_SLOT_GAP {
+                if place(frags, text, idx + 1, start + f.len()) {
+                    return true;
+                }
+            }
+            let step = text[start..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            search = start + step;
+        }
+        false
+    }
+    place(&frags, text, 0, 0)
+}
+
+/// 숫자 경계를 가로지르는 부분 문자열을 거부한다. `1500만원` 안의 `500만원` 은 일치가 아니다 (#870).
+fn contains_bounded(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let first = needle.chars().next().unwrap();
+    let last = needle.chars().last().unwrap();
+    let mut from = 0usize;
+    while from <= hay.len() {
+        let Some(off) = hay[from..].find(needle) else {
             return false;
         };
-        let start = pos + off;
-        if i > 0 && text[pos..start].chars().count() > MAX_SLOT_GAP {
-            return false;
+        let start = from + off;
+        let end = start + needle.len();
+        let prev = hay[..start].chars().next_back();
+        let next = hay[end..].chars().next();
+        let left_bad = first.is_ascii_digit() && prev.map_or(false, |c| c.is_ascii_digit());
+        let right_bad = last.is_ascii_digit() && next.map_or(false, |c| c.is_ascii_digit());
+        if !left_bad && !right_bad {
+            return true;
         }
-        pos = start + f.len();
+        let step = hay[start..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        from = start + step;
     }
-    true
+    false
 }
 
 fn match_text(cand: &str, texts: &[(&'static str, String)]) -> (&'static str, f64, &'static str) {
-    let c = mnorm(cand);
+    let c = mnorm(cand).replace(BOUNDARY, "");
     if c.is_empty() {
         return ("empty", 0.0, "");
     }
@@ -527,7 +809,7 @@ fn match_text(cand: &str, texts: &[(&'static str, String)]) -> (&'static str, f6
         return ("too_short", 0.0, "");
     }
     for (tag, t) in texts {
-        if t.contains(&c) {
+        if contains_bounded(t, &c) {
             return ("exact", 1.0, tag);
         }
     }
@@ -542,52 +824,83 @@ fn match_text(cand: &str, texts: &[(&'static str, String)]) -> (&'static str, f6
     ("missing", 0.0, "")
 }
 
+/// 카탈로그 이름과 실제 XML 본문의 법령명이 같은가. 이름이 비어 있는 카탈로그 항목은 통과시킨다 (#870).
+fn law_name_matches(entry: &CatEntry, law: &Law) -> bool {
+    entry.name.trim().is_empty() || norm_text(&entry.name) == norm_text(&law.name)
+}
+
 fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &Value) -> Value {
     let name = {
         let ln = val_str(rec, "law_name");
-        if ln.is_empty() { val_str(rec, "law") } else { ln }
+        if ln.is_empty() {
+            val_str(rec, "law")
+        } else {
+            ln
+        }
     };
     let (art, _) = art_text(rec);
+    if art == "미상" {
+        return json!({"status": "art_invalid", "law": name, "art": art});
+    }
     let res = resolve_entries(cat, rec);
     if res.id_mismatch {
         return json!({"status": "law_id_mismatch", "law": name, "art": art});
     }
     if res.entries.is_empty() {
-        let status = if res.known { "law_body_missing" } else { "law_not_found" };
+        let status = if res.known {
+            "law_body_missing"
+        } else {
+            "law_not_found"
+        };
         return json!({"status": status, "law": name, "art": art});
     }
     let cand = {
         let t = val_str(rec, "text");
-        if t.is_empty() { val_str(rec, "quote") } else { t }
+        if t.is_empty() {
+            val_str(rec, "quote")
+        } else {
+            t
+        }
     };
     let mut best = json!({"status": "missing", "ratio": 0.0, "scope": "", "law": name, "art": art});
     let mut parsed_any = false;
+    let mut mismatch_any = false;
     for r in res.entries.iter().take(MAX_ENTRIES_PER_SIDE) {
-        let Some(law) = parse_cached(cache, &r.path) else { continue };
-        parsed_any = true;
-        // 조문 라벨이 있으면 그 범위에서만, 없으면 법령 전체에서 찾는다(경계는 구분자로 지킨다).
-        let mut texts = if art.trim().is_empty() || !label_is_article(&art) {
-            vec![("law", law_text(law))]
-        } else {
-            scope_texts(law, &art)
+        let Some(law) = parse_cached(cache, &r.path) else {
+            continue;
         };
-        if texts.is_empty() && !art.trim().is_empty() {
-            // 라벨이 가리키는 조문이 원문에 없다.
-            let cur = json!({
-                "status": "article_not_found",
-                "ratio": 0.0,
-                "scope": "",
-                "law": name,
-                "art": art,
-                "matched_law": law.name,
-                "matched_serial": r.serial,
-            });
-            best = cur;
+        if !law_name_matches(r, law) {
+            mismatch_any = true;
             continue;
         }
-        if texts.is_empty() {
-            texts = vec![("law", law_text(law))];
-        }
+        parsed_any = true;
+        // 조문 라벨이 있으면 그 범위에서만, 없으면 법령 전체에서 찾는다(경계는 구분자로 지킨다).
+        let texts: Vec<(&'static str, String)> = if art.trim().is_empty() || !label_is_article(&art)
+        {
+            vec![("law", law_text(law))]
+        } else {
+            match scope_texts(law, &art) {
+                Ok(t) => t,
+                Err(miss) => {
+                    let status = match miss {
+                        ScopeMiss::Article => "article_not_found",
+                        ScopeMiss::Para => "para_not_found",
+                        ScopeMiss::Item => "item_not_found",
+                        ScopeMiss::Invalid => "art_invalid",
+                    };
+                    best = json!({
+                        "status": status,
+                        "ratio": 0.0,
+                        "scope": "",
+                        "law": name,
+                        "art": art,
+                        "matched_law": law.name,
+                        "matched_serial": r.serial,
+                    });
+                    continue;
+                }
+            }
+        };
         let (st, ratio, tag) = match_text(&cand, &texts);
         let cur = json!({
             "status": st,
@@ -604,6 +917,9 @@ fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &V
         best = cur;
     }
     if !parsed_any {
+        if mismatch_any {
+            return json!({"status": "law_name_mismatch", "law": name, "art": art});
+        }
         return json!({"status": "source_unreadable", "law": name, "art": art});
     }
     best
@@ -630,46 +946,73 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
     let law_name = val_str(f, "law_name");
     let (art, art_ok) = art_text(f);
     let msg = val_str(f, "msg");
-    let base = |status: &str| {
-        json!({"kind": kind, "grade": grade, "law": law_name, "art": art, "art_missing": !art_ok, "msg": msg, "status": status})
-    };
+    let base = |status: &str| json!({"kind": kind, "grade": grade, "law": law_name, "art": art, "art_missing": !art_ok, "msg": msg, "status": status});
+    if art == "미상" {
+        return base("art_invalid");
+    }
     let src = resolve_entries(cat, f);
     if src.id_mismatch {
         return base("law_id_mismatch");
     }
     if src.entries.is_empty() {
-        return base(if src.known { "law_body_missing" } else { "law_not_found" });
+        return base(if src.known {
+            "law_body_missing"
+        } else {
+            "law_not_found"
+        });
     }
     let quote = val_str(f, "quote");
     let q_norm = mnorm(&quote);
+    let quote_present = !quote.trim().is_empty();
     // 후보가 여럿이면 최대 MAX_ENTRIES_PER_SIDE 개를 순회해 하나라도 인용문이 일치하면 인정한다 (#912).
     // 인용문이 일치한 출처 후보 목록은 자체 구조 주장(`duplicateArticle`)의 대상 좁히기에도 쓴다.
     // 읽지 못한 동명 후보가 섞이면, 일치 후보가 없을 때 인용문이 없다고 단정하지 않는다.
     let mut src_ok = false;
     let mut src_unreadable_any = false;
+    let mut src_name_mismatch_any = false;
     let mut matched_src: Vec<CatEntry> = Vec::new();
     for e in src.entries.iter().take(MAX_ENTRIES_PER_SIDE) {
         let Some(law) = parse_cached(cache, &e.path) else {
             src_unreadable_any = true;
             continue;
         };
-        src_ok = true;
-        let texts = if art_ok && !art.trim().is_empty() && label_is_article(&art) {
-            let scoped = scope_texts(law, &art);
-            if scoped.is_empty() { vec![("law", law_text(law))] } else { scoped }
-        } else {
-            vec![("law", law_text(law))]
-        };
-        if !q_norm.is_empty() && match_text(&quote, &texts).0 == "exact" {
-            matched_src.push(e.clone());
+        if !law_name_matches(e, law) {
+            src_name_mismatch_any = true;
+            continue;
         }
+        src_ok = true;
+        if quote_present {
+            let texts: Vec<(&'static str, String)> =
+                if art_ok && !art.trim().is_empty() && label_is_article(&art) {
+                    match scope_texts(law, &art) {
+                        Ok(t) => t,
+                        // 지정한 조·항·호가 없으면 법령 전체로 넓히지 않는다.
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    vec![("law", law_text(law))]
+                };
+            if !texts.is_empty() && match_text(&quote, &texts).0 == "exact" {
+                matched_src.push(e.clone());
+            }
+        }
+    }
+    if !src_ok && !src_unreadable_any {
+        if src_name_mismatch_any {
+            return base("law_name_mismatch");
+        }
+        return base("source_unreadable");
     }
     let quote_ok = !matched_src.is_empty();
 
     let dst = val_str(f, "dst");
     let dst_art = art_code_value(f.get("dst_art"));
     let t_entries = if !dst.is_empty() {
-        resolve_entries(cat, &json!({"law": dst, "law_name": val_str(f, "dst_name")})).entries
+        resolve_entries(
+            cat,
+            &json!({"law": dst, "law_name": val_str(f, "dst_name")}),
+        )
+        .entries
     } else if kind == "duplicateArticle" {
         if !matched_src.is_empty() {
             matched_src
@@ -685,13 +1028,33 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
         kind.as_str(),
         "danglingArticle" | "addendumDangling" | "deletedArticle" | "duplicateArticle"
     );
-    if structural && dst_art.is_none() && kind != "duplicateArticle" {
+    if structural && kind != "duplicateArticle" && dst_art.is_none() {
         return base("dst_art_missing");
     }
-    if structural && kind == "addendumDangling" && dst_art == Some(0) {
-        // 부칙은 조문 구조로 대조하지 않는다.
-        return base("unverifiable");
+    if structural && kind != "duplicateArticle" {
+        match dst_art {
+            Some(0) if kind == "addendumDangling" => return base("unverifiable"),
+            Some(0) => return base("dst_art_invalid"),
+            Some(c) if !valid_article_code(c) => return base("dst_art_invalid"),
+            _ => {}
+        }
     }
+    // duplicateArticle 의 대상 조문 번호는 `art` 에서 읽는다. 숫자·라벨 모두 받는다.
+    let dup_code: Option<i64> = if kind == "duplicateArticle" {
+        let parsed = art_code_strict(f.get("art"));
+        if parsed.is_none() {
+            return base(
+                if f.get("art").is_none() || f.get("art").map_or(true, Value::is_null) {
+                    "dst_art_missing"
+                } else {
+                    "dst_art_invalid"
+                },
+            );
+        }
+        parsed
+    } else {
+        None
+    };
 
     // 대상 법령 후보가 여럿이면 첫 항목만으로 확정·반증하지 않고 같은 이름의 후보를 함께 본다 (#912).
     // 후보들이 서로 다른 결론을 내면 어느 쪽이 실제 대상인지 이름만으로 가릴 수 없으므로 확정하지 않는다.
@@ -699,22 +1062,32 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
     let claim_res: Option<bool> = if !t_entries.is_empty() {
         let mut parsed_any = false;
         let mut unreadable_any = false;
+        let mut name_mismatch_any = false;
         let (mut saw_true, mut saw_false) = (false, false);
         for te in t_entries.iter().take(MAX_ENTRIES_PER_SIDE) {
             let Some(tlaw) = parse_cached(cache, &te.path) else {
                 unreadable_any = true;
                 continue;
             };
+            if !law_name_matches(te, tlaw) {
+                name_mismatch_any = true;
+                continue;
+            }
             parsed_any = true;
             let r = match kind.as_str() {
                 "danglingArticle" | "addendumDangling" => {
                     dst_art.map(|c| find_article(tlaw, c).is_none())
                 }
-                "deletedArticle" => dst_art.and_then(|c| find_article(tlaw, c).map(|a| a.deleted)),
-                "duplicateArticle" => {
-                    let code = art_code_value(f.get("art"));
-                    code.map(|c| tlaw.articles.iter().filter(|a| int_to_i64(&a.code) == c).count() > 1)
+                "deletedArticle" => {
+                    dst_art.map(|c| find_article(tlaw, c).map(|a| a.deleted).unwrap_or(false))
                 }
+                "duplicateArticle" => dup_code.map(|c| {
+                    tlaw.articles
+                        .iter()
+                        .filter(|a| int_to_i64(&a.code) == Some(c))
+                        .count()
+                        > 1
+                }),
                 _ => None,
             };
             match r {
@@ -724,6 +1097,12 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
             }
         }
         if !parsed_any {
+            if unreadable_any {
+                return base("target_law_unreadable");
+            }
+            if name_mismatch_any {
+                return base("target_law_name_mismatch");
+            }
             return base("target_law_unreadable");
         }
         if saw_true && saw_false {
@@ -731,6 +1110,9 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
         }
         if unreadable_any && (saw_true || saw_false) {
             return base("target_law_unreadable");
+        }
+        if name_mismatch_any && (saw_true || saw_false) {
+            return base("target_law_name_mismatch");
         }
         if saw_true {
             Some(true)
@@ -742,18 +1124,36 @@ fn verify_fault(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, f: &Va
     } else {
         None
     };
-    let status = match claim_res {
-        Some(true) => "confirmed",
-        Some(false) => "claim_not_reproduced",
-        None if !dst.is_empty() && t_entries.is_empty() => "target_law_missing",
-        None if !src_ok => "source_unreadable",
-        None if !quote.is_empty() && q_norm.chars().count() < MIN_MATCH_CHARS => "source_text_too_short",
-        None if !quote.is_empty() && !quote_ok && src_unreadable_any => "source_unreadable",
-        None if !quote.is_empty() => if quote_ok { "source_confirmed" } else { "source_text_missing" },
-        _ => "no_quote",
+
+    // 인용문 검사가 구조 주장보다 앞선다. 원문을 읽지 못했거나 인용문이 원문과 다르면 확정하지 않는다 (#870).
+    let status = if quote_present && q_norm.chars().count() < MIN_MATCH_CHARS {
+        "source_text_too_short"
+    } else if quote_present && !quote_ok && src_unreadable_any {
+        "source_unreadable"
+    } else if quote_present && !quote_ok {
+        "source_text_missing"
+    } else if claim_res == Some(true) {
+        if !src_ok {
+            "source_unreadable"
+        } else {
+            "confirmed"
+        }
+    } else if claim_res == Some(false) {
+        "claim_not_reproduced"
+    } else if !dst.is_empty() && t_entries.is_empty() {
+        "target_law_missing"
+    } else if !src_ok {
+        "source_unreadable"
+    } else if quote_present {
+        "source_confirmed"
+    } else {
+        "no_quote"
     };
     let mut out = base(status);
     out["target_law_found"] = json!(!t_entries.is_empty());
+    // 동명 후보 상한에 잘렸다는 사실을 결과에 남긴다 (#870).
+    out["candidates_truncated"] =
+        json!(src.entries.len() > MAX_ENTRIES_PER_SIDE || t_entries.len() > MAX_ENTRIES_PER_SIDE);
     out
 }
 
@@ -771,7 +1171,10 @@ fn walk_jsonl(root: &Path, warnings: &mut Vec<String>) -> (Vec<PathBuf>, usize) 
         }
         if depth > MAX_DEPTH {
             skipped_depth += 1;
-            warnings.push(format!("깊이 제한({MAX_DEPTH})을 넘어 건너뜀: {}", dir.display()));
+            warnings.push(format!(
+                "깊이 제한({MAX_DEPTH})을 넘어 건너뜀: {}",
+                dir.display()
+            ));
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -789,7 +1192,10 @@ fn walk_jsonl(root: &Path, warnings: &mut Vec<String>) -> (Vec<PathBuf>, usize) 
                     if seen_files.insert(canon) {
                         out.push(p);
                     } else {
-                        warnings.push(format!("같은 파일이 여러 경로로 닿아 한 번만 셈: {}", p.display()));
+                        warnings.push(format!(
+                            "같은 파일이 여러 경로로 닿아 한 번만 셈: {}",
+                            p.display()
+                        ));
                     }
                 }
             }
@@ -809,27 +1215,57 @@ pub fn run(args: &[String]) -> i32 {
         let need = |i: usize| args.get(i + 1).cloned();
         match args[i].as_str() {
             "--build" => match need(i) {
-                Some(v) => { build = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("audit-candidates: --build 값이 없습니다"); return 2; }
+                Some(v) => {
+                    build = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                None => {
+                    eprintln!("audit-candidates: --build 값이 없습니다");
+                    return 2;
+                }
             },
             "--snap" => match need(i) {
-                Some(v) => { snap = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("audit-candidates: --snap 값이 없습니다"); return 2; }
+                Some(v) => {
+                    snap = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                None => {
+                    eprintln!("audit-candidates: --snap 값이 없습니다");
+                    return 2;
+                }
             },
             "--out" => match need(i) {
-                Some(v) => { out_dir = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("audit-candidates: --out 값이 없습니다"); return 2; }
+                Some(v) => {
+                    out_dir = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                None => {
+                    eprintln!("audit-candidates: --out 값이 없습니다");
+                    return 2;
+                }
             },
             "--limit" => match need(i).map(|v| v.parse::<usize>()) {
-                Some(Ok(v)) => { limit = v; i += 2; }
-                Some(Err(_)) => { eprintln!("audit-candidates: --limit 은 0 이상의 정수여야 합니다"); return 2; }
-                None => { eprintln!("audit-candidates: --limit 값이 없습니다"); return 2; }
+                Some(Ok(v)) => {
+                    limit = v;
+                    i += 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("audit-candidates: --limit 은 0 이상의 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("audit-candidates: --limit 값이 없습니다");
+                    return 2;
+                }
             },
             "-h" | "--help" => {
                 eprintln!("usage: klaw-tools audit-candidates --build DIR --snap DIR --out DIR [--limit N]");
                 return 0;
             }
-            other => { eprintln!("audit-candidates: 알 수 없는 인자: {other}"); return 2; }
+            other => {
+                eprintln!("audit-candidates: 알 수 없는 인자: {other}");
+                return 2;
+            }
         }
     }
     let (Some(build), Some(snap), Some(out_dir)) = (build, snap, out_dir) else {
@@ -838,7 +1274,10 @@ pub fn run(args: &[String]) -> i32 {
     };
     for (name, path) in [("--build", &build), ("--snap", &snap)] {
         if !path.is_dir() {
-            eprintln!("audit-candidates: {name} 디렉터리가 없음: {}", path.display());
+            eprintln!(
+                "audit-candidates: {name} 디렉터리가 없음: {}",
+                path.display()
+            );
             return 2;
         }
     }
@@ -857,7 +1296,7 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     let mut warnings: Vec<String> = Vec::new();
-    let (files, _) = walk_jsonl(&build, &mut warnings);
+    let (files, skipped_depth) = walk_jsonl(&build, &mut warnings);
     if files.is_empty() {
         eprintln!(
             "audit-candidates: --build 에 감사 대상 jsonl 파일이 없음: {}",
@@ -894,11 +1333,18 @@ pub fn run(args: &[String]) -> i32 {
         let rel_path = fpath.strip_prefix(&build).unwrap_or(&fpath);
         let rel = rel_path.to_string_lossy().to_string();
         let source = source_of(rel_path);
-        let base = fpath.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let base = fpath
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
         let txt = match fs::read_to_string(&fpath) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("[audit] 경고: 감사 대상 파일을 읽지 못함 ({}): {e}", fpath.display());
+                eprintln!(
+                    "[audit] 경고: 감사 대상 파일을 읽지 못함 ({}): {e}",
+                    fpath.display()
+                );
                 unreadable += 1;
                 continue;
             }
@@ -922,10 +1368,22 @@ pub fn run(args: &[String]) -> i32 {
                 "conflicts.jsonl" | "quantity_conflicts.jsonl" => {
                     let a = verify_side(&cat, &mut cache, d.get("a").unwrap_or(&Value::Null));
                     let b = verify_side(&cat, &mut cache, d.get("b").unwrap_or(&Value::Null));
-                    let ok = [&a, &b]
-                        .iter()
-                        .all(|x| matches!(x.get("status").and_then(Value::as_str), Some("exact" | "partial")));
-                    json!({"grade": d.get("grade"), "kind": d.get("kind"), "status": if ok { "confirmed" } else { "source_mismatch" }, "a": a, "b": b})
+                    let ok = [&a, &b].iter().all(|x| {
+                        matches!(
+                            x.get("status").and_then(Value::as_str),
+                            Some("exact" | "partial")
+                        )
+                    });
+                    // 양쪽이 완전히 같은 자기 충돌은 실제 충돌로 확정하지 않는다 (#870).
+                    let self_same = d.get("a").is_some() && d.get("a") == d.get("b");
+                    let status = if self_same {
+                        "self_conflict"
+                    } else if ok {
+                        "confirmed"
+                    } else {
+                        "source_mismatch"
+                    };
+                    json!({"grade": d.get("grade"), "kind": d.get("kind"), "status": status, "a": a, "b": b})
                 }
                 "definition_conflicts.jsonl" => {
                     let variants: Vec<&Value> = d
@@ -939,16 +1397,26 @@ pub fn run(args: &[String]) -> i32 {
                         .collect();
                     let texts: HashSet<String> = variants
                         .iter()
-                        .map(|x| mnorm(&val_str(x, "text")))
+                        .map(|x| {
+                            let t = val_str(x, "text");
+                            let t = if t.trim().is_empty() {
+                                val_str(x, "quote")
+                            } else {
+                                t
+                            };
+                            mnorm(&t)
+                        })
                         .filter(|s| !s.is_empty())
                         .collect();
                     // 변형이 하나뿐이거나 같은 변형이 중복되면 정의 충돌이 아니다.
                     let status = if variants.len() < 2 || texts.len() < 2 {
                         "insufficient_variants"
-                    } else if sides
-                        .iter()
-                        .all(|x| matches!(x.get("status").and_then(Value::as_str), Some("exact" | "partial")))
-                    {
+                    } else if sides.iter().all(|x| {
+                        matches!(
+                            x.get("status").and_then(Value::as_str),
+                            Some("exact" | "partial")
+                        )
+                    }) {
                         "confirmed"
                     } else {
                         "source_mismatch"
@@ -960,16 +1428,17 @@ pub fn run(args: &[String]) -> i32 {
             let grade = val_str(&d, "grade");
             let kind = val_str(&d, "kind");
             let status = val_str(&v, "status");
-            *stats.entry((source.clone(), grade.clone(), kind.clone(), status.clone())).or_insert(0) += 1;
+            *stats
+                .entry((source.clone(), grade.clone(), kind.clone(), status.clone()))
+                .or_insert(0) += 1;
             rows.push(json!({"source": source, "file": rel, "grade": grade, "kind": kind, "status": status, "audit": v, "candidate": d}));
         }
     }
 
-    let jsonl: String = rows.iter().map(|r| serde_json::to_string(r).unwrap_or_default() + "\n").collect();
-    if let Err(e) = fs::write(out_dir.join("audit.jsonl"), jsonl) {
-        eprintln!("audit-candidates: audit.jsonl 쓰기 실패: {e}");
-        return 1;
-    }
+    let jsonl: String = rows
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap_or_default() + "\n")
+        .collect();
     let by_kind: BTreeMap<String, usize> = stats
         .iter()
         .map(|((s, g, k, st), n)| (format!("{s}|{g}|{k}|{st}"), *n))
@@ -990,16 +1459,11 @@ pub fn run(args: &[String]) -> i32 {
         "skipped_catalog_entries": cat.skipped,
         "skipped_catalog_by_kind": skipped_by_kind,
         "skipped_catalog_by_file": skipped_detail,
+        "skipped_depth_dirs": skipped_depth,
         "unreadable_files": unreadable,
         "malformed_rows": malformed,
     });
-    if let Err(e) = fs::write(
-        out_dir.join("audit_summary.json"),
-        serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n",
-    ) {
-        eprintln!("audit-candidates: audit_summary.json 쓰기 실패: {e}");
-        return 1;
-    }
+    let summary_text = serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n";
     let mut md = vec![
         "# 문제 후보 원문 대조".to_string(),
         String::new(),
@@ -1021,21 +1485,143 @@ pub fn run(args: &[String]) -> i32 {
         "| 코퍼스 | 등급 | 종류 | 상태 | 건수 |".into(),
         "|---|---|---|---|---:".into(),
     ]);
+    let md_cell = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '\n' | '\r' | '\t' => out.push(' '),
+                '|' => out.push_str("\\|"),
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out
+    };
     for ((s, g, k, st), n) in &stats {
-        md.push(format!("| {s} | {g} | {k} | {st} | {n} |"));
+        md.push(format!(
+            "| {} | {} | {} | {} | {n} |",
+            md_cell(s),
+            md_cell(g),
+            md_cell(k),
+            md_cell(st)
+        ));
     }
-    if let Err(e) = fs::write(out_dir.join("audit_report.md"), md.join("\n") + "\n") {
-        eprintln!("audit-candidates: audit_report.md 쓰기 실패: {e}");
+    let report_text = md.join("\n") + "\n";
+    // 세 산출물을 한꺼번에 검증한 뒤 임시 파일로 써서, 한 자리가 디렉터리인 등의 이유로
+    // 일부만 교체되는 부분 상태를 남기지 않는다 (#870).
+    let outputs: [(&str, &str); 3] = [
+        ("audit.jsonl", &jsonl),
+        ("audit_summary.json", &summary_text),
+        ("audit_report.md", &report_text),
+    ];
+    for (name, _) in &outputs {
+        let target = out_dir.join(name);
+        if let Ok(m) = fs::symlink_metadata(&target) {
+            if m.is_dir() || m.file_type().is_symlink() {
+                eprintln!(
+                    "audit-candidates: 출력 자리가 정규 파일이 아님: {}",
+                    target.display()
+                );
+                return 1;
+            }
+        }
+    }
+    if let Err(e) = write_outputs_atomic(&out_dir, &outputs) {
+        eprintln!("audit-candidates: {e}");
         return 1;
     }
-    println!("[audit] {}건 -> {}/audit_report.md", rows.len(), out_dir.display());
+    println!(
+        "[audit] {}건 -> {}/audit_report.md",
+        rows.len(),
+        out_dir.display()
+    );
     if malformed > 0 || unreadable > 0 {
         eprintln!(
             "audit-candidates: 대조하지 못한 입력이 있습니다 — 해석 실패 {malformed}행, 읽기 실패 {unreadable}파일"
         );
         return 1;
     }
+    if cat.skipped > 0 || skipped_depth > 0 {
+        eprintln!(
+            "audit-candidates: 건너뛴 입력이 있습니다 — 카탈로그 {}건, 깊이 초과 폴더 {}개",
+            cat.skipped, skipped_depth
+        );
+        return 1;
+    }
     0
+}
+
+/// 여러 출력 파일을 고유 임시 파일에 먼저 다 쓴 뒤 한 번에 이름을 바꾼다.
+fn write_outputs_atomic(out_dir: &Path, outputs: &[(&str, &str)]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len());
+    for (i, (name, body)) in outputs.iter().enumerate() {
+        let target = out_dir.join(name);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = out_dir.join(format!(".{name}.{}.{i}.{seq}.tmp", std::process::id()));
+        let res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            for (t, _) in &temps {
+                let _ = fs::remove_file(t);
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{name} 임시 파일 쓰기 실패: {e}"));
+        }
+        temps.push((tmp, target));
+    }
+    // 교체 실패 시 백업으로 되돌려 새 파일과 옛 파일이 섞이지 않게 한다.
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let rollback = |backups: &[(PathBuf, PathBuf)], placed: &[PathBuf]| {
+        for t in placed {
+            let _ = fs::remove_file(t);
+        }
+        for (bak, target) in backups {
+            let _ = fs::rename(bak, target);
+        }
+    };
+    for (i, (tmp, target)) in temps.iter().enumerate() {
+        if fs::symlink_metadata(target).is_ok() {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak = out_dir.join(format!(
+                ".{}.{i}.{seq}.bak",
+                target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+            if let Err(e) = fs::rename(target, &bak) {
+                rollback(&backups, &placed);
+                for (t, _) in &temps {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(format!("{} 백업 실패: {e}", target.display()));
+            }
+            backups.push((bak, target.clone()));
+        }
+        if let Err(e) = fs::rename(tmp, target) {
+            rollback(&backups, &placed);
+            for (t, _) in &temps {
+                let _ = fs::remove_file(t);
+            }
+            return Err(format!("{} 이름 바꾸기 실패: {e}", target.display()));
+        }
+        placed.push(target.clone());
+    }
+    for (bak, _) in &backups {
+        let _ = fs::remove_file(bak);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1087,15 +1673,21 @@ mod tests {
 
     #[test]
     fn match_text_rejects_mismatched_quotes_and_slot_only_matches() {
-        let law_txt = mnorm(r#""개인정보"란 살아 있는 개인에 관한 정보를 말한다. 위원장은 이를 보호하여야 한다."#);
+        let law_txt = mnorm(
+            r#""개인정보"란 살아 있는 개인에 관한 정보를 말한다. 위원장은 이를 보호하여야 한다."#,
+        );
         let texts = vec![("law", law_txt)];
 
         // 따옴표 안의 정의어가 다르면 exact 로 일치하지 않아야 한다 (#664).
-        let (st_q, _, _) = match_text(r#""완전허위용어"란 살아 있는 개인에 관한 정보를 말한다."#, &texts);
+        let (st_q, _, _) = match_text(
+            r#""완전허위용어"란 살아 있는 개인에 관한 정보를 말한다."#,
+            &texts,
+        );
         assert_eq!(st_q, "missing");
 
         // ⟨위원장⟩ 한 단어만 원문에 있고 비슬롯 문장이 완전히 다르면 missing 이어야 한다.
-        let (st_slot, _, _) = match_text("⟨위원장⟩ 원문에 전혀 없는 유령 제999조 처벌 조항", &texts);
+        let (st_slot, _, _) =
+            match_text("⟨위원장⟩ 원문에 전혀 없는 유령 제999조 처벌 조항", &texts);
         assert_eq!(st_slot, "missing");
 
         // 비슬롯 조각이 모두 순서대로 원문에 존재하면 exact 로 인정한다.
@@ -1139,7 +1731,10 @@ mod tests {
         assert_eq!(verify_side(&cat, &mut cache, &no_art)["status"], "exact");
         // 원문에 없는 조 라벨은 article_not_found 다.
         let bad_art = json!({"law_name": "시험법", "art": "제99조", "text": quote});
-        assert_eq!(verify_side(&cat, &mut cache, &bad_art)["status"], "article_not_found");
+        assert_eq!(
+            verify_side(&cat, &mut cache, &bad_art)["status"],
+            "article_not_found"
+        );
     }
 
     #[test]
@@ -1166,16 +1761,14 @@ mod tests {
         let v = verify_side(&cat, &mut cache, &branch);
         assert_eq!(v["status"], "exact", "{v}");
         assert_eq!(v["scope"], "item", "{v}");
-        // 가지호 문장을 본호 라벨로 대조하면 호 범위가 아니라 항 범위로 보고돼야 한다.
+        // 가지호 문장을 본호 라벨로 대조하면 항·조 범위로 폴백하지 않는다 (#990 리뷰).
         let main = json!({"law_name": "시험법", "art": "제2조 제2항 제1호", "text": "가지호에만 있는 신청 자격"});
         let v = verify_side(&cat, &mut cache, &main);
-        assert_eq!(v["status"], "exact", "{v}");
-        assert_eq!(v["scope"], "para", "{v}");
+        assert_eq!(v["status"], "missing", "{v}");
         // 본호 문장을 가지호 라벨로 대조해도 마찬가지다.
         let crossed = json!({"law_name": "시험법", "art": "제2조 제2항 제1호의2", "text": "다른 법령에 따라 허가를 받은 자"});
         let v = verify_side(&cat, &mut cache, &crossed);
-        assert_eq!(v["status"], "exact", "{v}");
-        assert_eq!(v["scope"], "para", "{v}");
+        assert_eq!(v["status"], "missing", "{v}");
     }
 
     #[test]
@@ -1193,7 +1786,11 @@ mod tests {
         assert_eq!(v["status"], "exact", "{v}");
         assert_eq!(v["scope"], "article");
         // 부칙 코드 0 은 법령 전체에서 찾는다.
-        let v = verify_side(&cat, &mut cache, &json!({"law_name": "시험법", "art": 0, "text": quote}));
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": 0, "text": quote}),
+        );
         assert_eq!(v["art"], "부칙");
         assert_eq!(v["status"], "exact");
     }
@@ -1217,9 +1814,13 @@ mod tests {
         // ①의 끝과 ②의 시작을 이어 붙이면 '따른다.② 제1항' 같은 문장이 생긴다.
         let (_, cat) = catalog_with("boundary", &[("000001", "1", "시험법")], LAW_A);
         let mut cache = HashMap::new();
-        let ghost = json!({"law_name": "시험법", "art": "제2조", "text": "따른다제1항에도 불구하고"});
+        let ghost =
+            json!({"law_name": "시험법", "art": "제2조", "text": "따른다제1항에도 불구하고"});
         let v = verify_side(&cat, &mut cache, &ghost);
-        assert_eq!(v["status"], "missing", "경계를 가로지르는 문장은 exact 가 아니다: {v}");
+        assert_eq!(
+            v["status"], "missing",
+            "경계를 가로지르는 문장은 exact 가 아니다: {v}"
+        );
         // 같은 항 안에서는 찾는다.
         let real = json!({"law_name": "시험법", "art": "제2조", "text": "대통령령으로 정하는 바에 따른다"});
         assert_eq!(verify_side(&cat, &mut cache, &real)["status"], "exact");
@@ -1229,7 +1830,11 @@ mod tests {
     fn short_generic_quote_is_not_confirmed() {
         let (_, cat) = catalog_with("short", &[("000001", "1", "시험법")], LAW_A);
         let mut cache = HashMap::new();
-        let v = verify_side(&cat, &mut cache, &json!({"law_name": "시험법", "art": "제1조", "text": "한다"}));
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제1조", "text": "한다"}),
+        );
         assert_eq!(v["status"], "too_short", "{v}");
         // 충돌 판정도 확인되지 않는다.
         let dir = tmp("short");
@@ -1257,15 +1862,29 @@ mod tests {
             mnorm("① 같은 법 제5조에 따른 자와 「다른 법」 제7조에 따른 자는 신청할 수 있다."),
         )];
         assert_eq!(
-            match_text("① 같은 법 ⟨제5조에 따른 자⟩와 「다른 법」 제7조에 따른 자는 신청할 수 있다.", &texts).0,
+            match_text(
+                "① 같은 법 ⟨제5조에 따른 자⟩와 「다른 법」 제7조에 따른 자는 신청할 수 있다.",
+                &texts
+            )
+            .0,
             "exact"
         );
         // 닫히지 않은 ⟨ 뒤를 버리고 앞부분만으로 통과하지 않는다.
-        assert_eq!(match_text("① 같은 법 ⟨제5조에 따른 자와 「다른 법」 제7조", &texts).0, "missing");
+        assert_eq!(
+            match_text("① 같은 법 ⟨제5조에 따른 자와 「다른 법」 제7조", &texts).0,
+            "missing"
+        );
         // 조각이 짧으면 근거로 세지 않는다.
         assert_eq!(match_text("① 같은 법 ⟨에 따른⟩와", &texts).0, "missing");
         // 순서가 뒤집히면 통과하지 않는다.
-        assert_eq!(match_text("제7조에 따른 자는 ⟨제5조에 따른 자⟩ 신청할 수 있다.", &texts).0, "missing");
+        assert_eq!(
+            match_text(
+                "제7조에 따른 자는 ⟨제5조에 따른 자⟩ 신청할 수 있다.",
+                &texts
+            )
+            .0,
+            "missing"
+        );
     }
 
     #[test]
@@ -1327,7 +1946,10 @@ mod tests {
         )
         .unwrap();
         let cat = load_catalog(&snap).unwrap();
-        assert!(cat.by_name.is_empty() && cat.by_id.is_empty(), "쓸 수 없는 항목은 세지 않는다");
+        assert!(
+            cat.by_name.is_empty() && cat.by_id.is_empty(),
+            "쓸 수 없는 항목은 세지 않는다"
+        );
         assert_eq!(cat.skipped, 3);
         // 경고 상한은 파일·종류마다 따로 센다 (#912).
         let law_file = snap.join("law/catalog.jsonl").display().to_string();
@@ -1359,8 +1981,16 @@ mod tests {
         let snap = tmp("dupname");
         fs::create_dir_all(snap.join("law/body")).unwrap();
         fs::create_dir_all(snap.join("admrul/body")).unwrap();
-        fs::write(snap.join("law/catalog.jsonl"), "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n").unwrap();
-        fs::write(snap.join("admrul/catalog.jsonl"), "{\"law_id\":\"000009\",\"serial\":\"1\",\"name\":\"시험법\"}\n").unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            snap.join("admrul/catalog.jsonl"),
+            "{\"law_id\":\"000009\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
         fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
         let other = LAW_A.replace("특례를 정하는 바에 따른다", "다른 내용만 적혀 있다");
         fs::write(snap.join("admrul/body/1.xml"), other).unwrap();
@@ -1371,7 +2001,10 @@ mod tests {
             &mut cache,
             &json!({"kind": "otherKind", "grade": "C", "law_name": "시험법", "art": 4000, "quote": "특례를 정하는 바에 따른다"}),
         );
-        assert_eq!(v["status"], "source_confirmed", "두 번째 후보의 인용문을 인정해야 한다: {v}");
+        assert_eq!(
+            v["status"], "source_confirmed",
+            "두 번째 후보의 인용문을 인정해야 한다: {v}"
+        );
 
         // duplicateArticle 은 인용문이 정확히 일치한 출처 후보로 대상을 좁혀 판정한다.
         let dup_xml = LAW_A.replace(
@@ -1385,7 +2018,10 @@ mod tests {
             &mut cache,
             &json!({"kind": "duplicateArticle", "grade": "A", "law_name": "시험법", "art": 4000, "quote": "특례를 정하는 바에 따른다"}),
         );
-        assert_eq!(v_dup["status"], "confirmed", "인용문이 일치한 출처 후보에서 중복 조문을 확정해야 한다: {v_dup}");
+        assert_eq!(
+            v_dup["status"], "confirmed",
+            "인용문이 일치한 출처 후보에서 중복 조문을 확정해야 한다: {v_dup}"
+        );
 
         // 동명 대상 후보 가운데 하나가 깨진 XML 이면 읽힌 후보만으로 확정·반증하지 않는다.
         fs::write(snap.join("law/body/1.xml"), "<법령><조문>깨진").unwrap();
@@ -1425,13 +2061,29 @@ mod tests {
             &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_name": "시험법", "quote": "제99조"}),
         );
         assert_eq!(v["status"], "dst_art_missing", "{v}");
-        // 대상 조가 있으면 확인된다.
+        // 원문에 없는 인용문이면 구조 주장이 맞아도 확정하지 않는다 (#870).
         let v = verify_fault(
             &cat,
             &mut cache,
-            &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_name": "시험법", "dst_art": 99, "quote": "제99조를 인용한다"}),
+            &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_name": "시험법", "dst_art": 99000, "quote": "제99조를 인용하는 가짜 문장이다"}),
+        );
+        assert_eq!(v["status"], "source_text_missing", "{v}");
+        // 대상 조가 없고 인용문이 원문(제3조)에 있으면 확인된다.
+        let v = verify_fault(
+            &cat,
+            &mut cache,
+            &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_name": "시험법", "dst_art": 99000, "quote": "제4조의 규정은 이 조에 준용한다"}),
         );
         assert_eq!(v["status"], "confirmed", "{v}");
+        // 무효인 대상 조문 번호(0·999·음수)는 없는 조라는 이유만으로 확정되지 않는다 (#870).
+        for bad in [0i64, 999, -5000] {
+            let v = verify_fault(
+                &cat,
+                &mut cache,
+                &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_name": "시험법", "dst_art": bad, "quote": "제4조의 규정은 이 조에 준용한다"}),
+            );
+            assert_eq!(v["status"], "dst_art_invalid", "dst_art={bad}: {v}");
+        }
         // art 가 없으면 제0조로 표시하지 않는다.
         let v = verify_fault(
             &cat,
@@ -1446,17 +2098,25 @@ mod tests {
     fn unreadable_target_xml_is_not_source_confirmed() {
         let snap = tmp("unreadable");
         fs::create_dir_all(snap.join("law/body")).unwrap();
-        fs::write(snap.join("law/catalog.jsonl"), "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n").unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
         fs::write(snap.join("law/body/1.xml"), "<법령><조문><조문단위>깨진").unwrap();
         let cat = load_catalog(&snap).unwrap();
         let mut cache = HashMap::new();
         let v = verify_fault(
             &cat,
             &mut cache,
-            &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_art": 99, "quote": "제99조를 인용한다"}),
+            &json!({"kind": "danglingArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_art": 99000, "quote": "제99조를 인용한다"}),
         );
         assert_eq!(v["status"], "target_law_unreadable", "{v}");
-        let side = verify_side(&cat, &mut cache, &json!({"law_name": "시험법", "art": "제3조", "text": "제4조의 규정은 이 조에 준용한다"}));
+        let side = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제3조", "text": "제4조의 규정은 이 조에 준용한다"}),
+        );
         assert_eq!(side["status"], "source_unreadable", "{side}");
     }
 
@@ -1464,7 +2124,8 @@ mod tests {
     fn definition_conflict_needs_two_distinct_variants() {
         let (_, cat) = catalog_with("fault", &[("000001", "1", "시험법")], LAW_A);
         let mut cache = HashMap::new();
-        let one = json!({"law_name": "시험법", "art": "제1조", "text": "이 법은 시험을 목적으로 한다"});
+        let one =
+            json!({"law_name": "시험법", "art": "제1조", "text": "이 법은 시험을 목적으로 한다"});
         let sides = vec![verify_side(&cat, &mut cache, &one)];
         let texts: HashSet<String> = [mnorm(&val_str(&one, "text"))].into_iter().collect();
         assert!(sides.len() < 2 || texts.len() < 2);
@@ -1475,16 +2136,23 @@ mod tests {
         let root = tmp("run");
         let snap = root.join("snap");
         fs::create_dir_all(snap.join("law/body")).unwrap();
-        fs::write(snap.join("law/catalog.jsonl"), "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n").unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
         fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
         let build = root.join("build");
         fs::create_dir_all(&build).unwrap();
         fs::write(build.join("faults.jsonl"), "").unwrap();
         let args = |extra: &[&str]| -> Vec<String> {
             let mut v: Vec<String> = vec![
-                "--build".into(), build.to_string_lossy().into_owned(),
-                "--snap".into(), snap.to_string_lossy().into_owned(),
-                "--out".into(), root.join("out").to_string_lossy().into_owned(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--snap".into(),
+                snap.to_string_lossy().into_owned(),
+                "--out".into(),
+                root.join("out").to_string_lossy().into_owned(),
             ];
             v.extend(extra.iter().map(|s| s.to_string()));
             v
@@ -1493,7 +2161,11 @@ mod tests {
         assert_eq!(run(&args(&[])), 1);
         assert_eq!(run(&args(&["--limit", "abc"])), 2);
         fs::write(build.join("faults.jsonl"), "not-json\n").unwrap();
-        assert_eq!(run(&args(&[])), 1, "해석하지 못한 후보 행을 조용히 건너뛰지 않는다");
+        assert_eq!(
+            run(&args(&[])),
+            1,
+            "해석하지 못한 후보 행을 조용히 건너뛰지 않는다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1512,5 +2184,330 @@ mod tests {
         let (files, _) = walk_jsonl(&root, &mut warnings);
         assert_eq!(files.len(), 1, "같은 파일을 두 번 세지 않는다: {files:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+    fn nfd(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            let code = c as u32;
+            if (0xAC00..=0xD7A3).contains(&code) {
+                let n = code - 0xAC00;
+                let l = n / 588;
+                let v = (n % 588) / 28;
+                let t = n % 28;
+                out.push(char::from_u32(0x1100 + l).unwrap());
+                out.push(char::from_u32(0x1161 + v).unwrap());
+                if t > 0 {
+                    out.push(char::from_u32(0x11A7 + t).unwrap());
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn invalid_art_values_do_not_fall_back_to_whole_law_870() {
+        let (_, cat) = catalog_with("badart", &[("000001", "1", "시험법")], LAW_A);
+        let mut cache = HashMap::new();
+        let quote = "특례를 정하는 바에 따른다";
+        // الآخر 조 문장으로도 통과하던 손상된 art 값들.
+        for bad in [
+            json!(true),
+            json!(999),
+            json!("-1000"),
+            json!("999"),
+            json!("제1조의2의3"),
+            json!("부칙 제1조"),
+            json!("제1조 garbage"),
+        ] {
+            let v = verify_side(
+                &cat,
+                &mut cache,
+                &json!({"law_name": "시험법", "art": bad, "text": quote}),
+            );
+            assert_eq!(v["status"], "art_invalid", "art={bad}: {v}");
+        }
+        // 양성: 올바른 라벨은 그 조 범위에서 일치한다.
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제4조", "text": quote}),
+        );
+        assert_eq!(v["status"], "exact", "{v}");
+    }
+
+    #[test]
+    fn missing_para_or_item_does_not_pass_at_wider_scope_870() {
+        let (_, cat) = catalog_with("misscope", &[("000001", "1", "시험법")], LAW_A);
+        let mut cache = HashMap::new();
+        let quote = "신청의 절차는 대통령령으로 정하는 바에 따른다";
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제2조 제99항", "text": quote}),
+        );
+        assert_eq!(v["status"], "para_not_found", "{v}");
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제2조 제2항 제99호", "text": "다른 법령에 따라 허가를 받은 자"}),
+        );
+        assert_eq!(v["status"], "item_not_found", "{v}");
+        // 양성: 있는 항·호는 통과한다.
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제2조 제1항", "text": quote}),
+        );
+        assert_eq!(v["status"], "exact", "{v}");
+    }
+
+    #[test]
+    fn law_id_and_serial_pointing_to_different_laws_is_a_mismatch_870() {
+        let snap = tmp("idsermismatch");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"10\",\"name\":\"시험법\"}\n{\"law_id\":\"000002\",\"serial\":\"20\",\"name\":\"다른법\"}\n{\"law_id\":\"000003\",\"serial\":\"30\",\"name\":\"  \"}\n",
+        )
+        .unwrap();
+        fs::write(snap.join("law/body/10.xml"), LAW_A).unwrap();
+        let other = LAW_A.replace("시험법", "다른법");
+        fs::write(snap.join("law/body/20.xml"), other).unwrap();
+        let cat = load_catalog(&snap).unwrap();
+        let mut cache = HashMap::new();
+        let quote = "특례를 정하는 바에 따른다";
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "law_id": "000001", "serial": "20", "art": "제4조", "text": quote}),
+        );
+        assert_eq!(v["status"], "law_id_mismatch", "{v}");
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "law_id": "000001", "serial": "10", "art": "제4조", "text": quote}),
+        );
+        assert_eq!(v["status"], "exact", "{v}");
+        // 공백 이름은 이름 없는 카탈로그 항목과 이어지지 않는다.
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "   ", "art": "제4조", "text": quote}),
+        );
+        assert_eq!(v["status"], "law_not_found", "{v}");
+        let _ = fs::remove_dir_all(&snap);
+    }
+
+    #[test]
+    fn structural_claim_edge_cases_870() {
+        let (_, cat) = catalog_with("structedge", &[("000001", "1", "시험법")], LAW_A);
+        let mut cache = HashMap::new();
+        // deletedArticle: 대상 조가 아예 없으면 확인도 반증도 하지 않고 조용히 내려가지 않는다.
+        let v = verify_fault(
+            &cat,
+            &mut cache,
+            &json!({"kind": "deletedArticle", "grade": "A", "law_name": "시험법", "art": 3000, "dst": "시험법", "dst_art": 99000, "quote": "제4조의 규정은 이 조에 준용한다"}),
+        );
+        assert_eq!(v["status"], "claim_not_reproduced", "{v}");
+        // duplicateArticle: art 라벨 문자열도 코드로 읽어 구조 주장을 확인해야 한다.
+        let dup_xml = LAW_A.replace(
+            "</조문>",
+            "<조문단위 조문키=\"0004002\"><조문번호>4</조문번호><조문여부>조문</조문여부><조문제목>중복</조문제목><조문내용>제4조(중복) 특례를 정하는 바에 따른다.</조문내용></조문단위>\n</조문>",
+        );
+        let (_, cat2) = catalog_with("dupLabel", &[("000001", "1", "시험법")], &dup_xml);
+        let mut cache2 = HashMap::new();
+        let v = verify_fault(
+            &cat2,
+            &mut cache2,
+            &json!({"kind": "duplicateArticle", "grade": "A", "law_name": "시험법", "art": "제4조", "quote": "특례를 정하는 바에 따른다"}),
+        );
+        assert_eq!(v["status"], "confirmed", "{v}");
+        // 라벨을 읽을 수 없으면 source_confirmed 로 조용히 내려가지 않는다.
+        let v = verify_fault(
+            &cat2,
+            &mut cache2,
+            &json!({"kind": "duplicateArticle", "grade": "A", "law_name": "시험법", "art": "제4조 garbage", "quote": "특례를 정하는 바에 따른다"}),
+        );
+        assert_eq!(v["status"], "art_invalid", "{v}");
+    }
+
+    #[test]
+    fn numeric_boundary_empty_slot_and_nearest_occurrence_870() {
+        let texts = vec![("law", mnorm("벌칙은 1500만원 이하의 과태료로 한다."))];
+        // 숫자 경계를 가로지르는 부분 문자열은 일치가 아니다.
+        assert_eq!(
+            match_text("500만원 이하의 과태료로 한다", &texts).0,
+            "missing"
+        );
+        assert_eq!(
+            match_text("1500만원 이하의 과태료로 한다", &texts).0,
+            "exact"
+        );
+        // 빈 슬롯 ⟨⟩ 는 통과하지 않는다.
+        let t2 = vec![("law", mnorm("위원장은 이를 방지하고 보호하여야 한다"))];
+        assert_eq!(
+            match_text("⟨⟩위원장은 이를 ⟨⟩방지하고 보호하여야 한다", &t2).0,
+            "missing"
+        );
+        assert_eq!(
+            match_text("⟨위원장⟩은 이를 방지하고 보호하여야 한다", &t2).0,
+            "exact"
+        );
+        // 첫 등장이 멀어도 가까운 두 번째 등장이 있으면 인정한다.
+        let far = format!(
+            "가나다라마바{}가나다라마바사아자차카타",
+            "한".repeat(MAX_SLOT_GAP + 5)
+        );
+        assert!(match_slots("⟨가나다라마바⟩⟨사아자차카타⟩", &far));
+    }
+
+    #[test]
+    fn nfd_quotes_and_names_are_normalized_870() {
+        let nfd_quote = nfd("특례를 정하는 바에 따른다");
+        let nfd_name = nfd("시험법");
+        assert_ne!(nfd_quote, "특례를 정하는 바에 따른다");
+        let (_, cat) = catalog_with("nfd", &[("000001", "1", "시험법")], LAW_A);
+        let mut cache = HashMap::new();
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": nfd_name, "art": "제4조", "text": nfd_quote}),
+        );
+        assert_eq!(v["status"], "exact", "{v}");
+    }
+
+    #[test]
+    fn self_conflict_definition_quote_and_report_escape_870() {
+        let root = tmp("runedge870");
+        let snap = root.join("snap");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
+        fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
+        let build = root.join("build");
+        fs::create_dir_all(&build).unwrap();
+        let quote = "특례를 정하는 바에 따른다";
+        fs::write(
+            build.join("conflicts.jsonl"),
+            format!("{{\"grade\":\"B\",\"kind\":\"k|inj\\nect\",\"a\":{{\"law_name\":\"시험법\",\"art\":\"제4조\",\"text\":\"{quote}\"}},\"b\":{{\"law_name\":\"시험법\",\"art\":\"제4조\",\"text\":\"{quote}\"}}}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            build.join("definition_conflicts.jsonl"),
+            "{\"grade\":\"C\",\"kind\":\"definitionConflict\",\"term\":\"가\",\"variants\":[{\"law_name\":\"시험법\",\"art\":\"제1조\",\"quote\":\"이 법은 시험을 목적으로 한다\"},{\"law_name\":\"시험법\",\"art\":\"제4조\",\"quote\":\"특례를 정하는 바에 따른다\"}]}\n",
+        )
+        .unwrap();
+        let out = root.join("out");
+        let rc = run(&[
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--snap".into(),
+            snap.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        let rows: Vec<Value> = fs::read_to_string(out.join("audit.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0]["status"], "self_conflict", "{}", rows[0]);
+        assert_eq!(
+            rows[1]["status"], "confirmed",
+            "quote 만 쓰는 정의 변형도 서로 다른 변형으로 센다: {}",
+            rows[1]
+        );
+        let md = fs::read_to_string(out.join("audit_report.md")).unwrap();
+        assert!(md.contains("k\\|inj"), "표 셀을 이스케이프한다: {md}");
+        assert!(md.lines().all(|l| !l.contains("| k|inj")), "{md}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skipped_inputs_and_directory_output_are_reported_870() {
+        let root = tmp("skipout870");
+        let snap = root.join("snap");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
+        fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
+        let build = root.join("build");
+        let mut deep = build.clone();
+        for _ in 0..11 {
+            deep = deep.join("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(
+            deep.join("faults.jsonl"),
+            "{\"grade\":\"A\",\"kind\":\"k\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            build.join("faults.jsonl"),
+            "{\"grade\":\"A\",\"kind\":\"k\",\"law_name\":\"시험법\",\"art\":3000,\"quote\":\"제4조의 규정은 이 조에 준용한다\"}\n",
+        )
+        .unwrap();
+        let out = root.join("out");
+        let args = |out: &Path| {
+            vec![
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--snap".into(),
+                snap.to_string_lossy().into_owned(),
+                "--out".into(),
+                out.to_string_lossy().into_owned(),
+            ]
+        };
+        let rc = run(&args(&out));
+        assert_eq!(rc, 1, "깊이 초과로 건너뛴 폴더를 성공으로 보고하지 않는다");
+        let sum: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("audit_summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(sum["skipped_depth_dirs"], 1, "{sum}");
+
+        // 출력 자리에 디렉터리가 있으면 다른 산출물도 쓰지 않는다.
+        let out2 = root.join("out2");
+        fs::create_dir_all(out2.join("audit_summary.json")).unwrap();
+        let rc = run(&args(&out2));
+        assert_eq!(rc, 1);
+        assert!(
+            !out2.join("audit.jsonl").exists(),
+            "부분 쓰기를 남기지 않는다"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_name_mismatch_is_not_exact_870() {
+        let snap = tmp("namemismatch");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            snap.join("law/body/1.xml"),
+            LAW_A.replace("시험법", "뒤바뀐법"),
+        )
+        .unwrap();
+        let cat = load_catalog(&snap).unwrap();
+        let mut cache = HashMap::new();
+        let v = verify_side(
+            &cat,
+            &mut cache,
+            &json!({"law_name": "시험법", "art": "제4조", "text": "특례를 정하는 바에 따른다"}),
+        );
+        assert_eq!(v["status"], "law_name_mismatch", "{v}");
+        let _ = fs::remove_dir_all(&snap);
     }
 }

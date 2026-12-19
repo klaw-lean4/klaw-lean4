@@ -22,7 +22,8 @@ const REPO: &str = "klaw-lean4/klaw-lean4";
 const URL: &str = "https://github.com/klaw-lean4/klaw-lean4";
 const START: &str = "<!-- 코멘트 시작: 이 줄과 끝 줄 사이만 사람이 고칩니다 -->";
 const END: &str = "<!-- 코멘트 끝 -->";
-const GRADE_NOTE: &str = "A 구조 결함(커널 확인), B 모든 상황에서 충돌, C 증인이 있거나 읽기에 따라 충돌, M 기계적 신호";
+const GRADE_NOTE: &str =
+    "A 구조 결함(커널 확인), B 모든 상황에서 충돌, C 증인이 있거나 읽기에 따라 충돌, M 기계적 신호";
 const BUG_LABELS: &[&str] = &["bug", "false-positive"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -175,7 +176,11 @@ fn corpus_name(c: &str) -> &str {
         "licbyl" => "별표·서식 목록",
         other => {
             let k = klaw_xml::kdocs::kind_name(other);
-            if !k.is_empty() { k } else { other }
+            if !k.is_empty() {
+                k
+            } else {
+                other
+            }
         }
     }
 }
@@ -193,7 +198,11 @@ fn source_name(k: &str) -> &str {
         "trty" => "조약",
         other => {
             let n = klaw_xml::kdocs::kind_name(other);
-            if !n.is_empty() { n } else { other }
+            if !n.is_empty() {
+                n
+            } else {
+                other
+            }
         }
     }
 }
@@ -310,8 +319,12 @@ fn corpus_detection(
     metrics_corps: Option<&serde_json::Map<String, Value>>,
     build_faults: Option<&serde_json::Map<String, Value>>,
 ) -> CorpusDet {
-    let m = metrics_corps.and_then(|mc| mc.get(c)).and_then(Value::as_object);
-    let fm = build_faults.and_then(|bf| bf.get(c)).and_then(Value::as_object);
+    let m = metrics_corps
+        .and_then(|mc| mc.get(c))
+        .and_then(Value::as_object);
+    let fm = build_faults
+        .and_then(|bf| bf.get(c))
+        .and_then(Value::as_object);
 
     let (refs_ok, refs, has_refs) = match (
         m.and_then(|o| o.get("refs_ok")).and_then(Value::as_i64),
@@ -397,7 +410,11 @@ fn corpus_detection(
     if farkas_conflicts > 0 {
         breakdown.push((4, "기한 모순".into(), farkas_conflicts));
     }
-    breakdown.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.2.cmp(&x.2)).then_with(|| x.1.cmp(&y.1)));
+    breakdown.sort_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then_with(|| y.2.cmp(&x.2))
+            .then_with(|| x.1.cmp(&y.1))
+    });
 
     CorpusDet {
         refs,
@@ -499,14 +516,30 @@ fn render_doc_group_summary(
             .into_iter()
             .map(|((rk, label), n)| (rk, label, n))
             .collect();
-        bk.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.2.cmp(&x.2)).then_with(|| x.1.cmp(&y.1)));
+        bk.sort_by(|x, y| {
+            x.0.cmp(&y.0)
+                .then_with(|| y.2.cmp(&x.2))
+                .then_with(|| x.1.cmp(&y.1))
+        });
 
         rows.push(vec![
             g.name.into(),
             fmt_comma(cs.len() as i64),
-            format!("{}/{}", fmt_comma(det_corps as i64), fmt_comma(cs.len() as i64)),
-            if has_refs { p2(pct(Some(refs_ok), Some(refs))) } else { "모름".into() },
-            if has_parse { p2(pct(Some(parsed), Some(units))) } else { "미측정".into() },
+            format!(
+                "{}/{}",
+                fmt_comma(det_corps as i64),
+                fmt_comma(cs.len() as i64)
+            ),
+            if has_refs {
+                p2(pct(Some(refs_ok), Some(refs)))
+            } else {
+                "모름".into()
+            },
+            if has_parse {
+                p2(pct(Some(parsed), Some(units)))
+            } else {
+                "미측정".into()
+            },
             fmt_opt(ga),
             gb.map(fmt_comma).unwrap_or_else(|| "-".into()),
             gc.map(fmt_comma).unwrap_or_else(|| "-".into()),
@@ -519,8 +552,17 @@ fn render_doc_group_summary(
         "### 문서 종류별 검출 요약\n\n{}",
         table(
             &[
-                "문서 종류", "코퍼스", "검출 코퍼스", "유효 인용률", "IR 파싱률",
-                "A", "B", "C", "M", "충돌·불일치", "주요 검출 유형",
+                "문서 종류",
+                "코퍼스",
+                "검출 코퍼스",
+                "유효 인용률",
+                "IR 파싱률",
+                "A",
+                "B",
+                "C",
+                "M",
+                "충돌·불일치",
+                "주요 검출 유형",
             ],
             &rows,
             &[1, 2, 3, 4, 5, 6, 7, 8, 9],
@@ -547,11 +589,17 @@ fn render_expanded_detections(
         let g = doc_group(c);
         let d = corpus_detection(c, metrics_corps, build_faults);
         if !d.detection_measured() {
-            unmeasured_by_group.entry(g).or_default().push(corpus_name(c).to_string());
+            unmeasured_by_group
+                .entry(g)
+                .or_default()
+                .push(corpus_name(c).to_string());
             continue;
         }
         if d.total_signals() == 0 {
-            clean_by_group.entry(g).or_default().push(corpus_name(c).to_string());
+            clean_by_group
+                .entry(g)
+                .or_default()
+                .push(corpus_name(c).to_string());
             continue;
         }
         rows.push(vec![
@@ -573,7 +621,16 @@ fn render_expanded_detections(
     } else {
         out.push(table(
             &[
-                "문서 종류", "코퍼스", "A", "B", "C", "M", "충돌", "수치", "정의", "검출 결함 내역",
+                "문서 종류",
+                "코퍼스",
+                "A",
+                "B",
+                "C",
+                "M",
+                "충돌",
+                "수치",
+                "정의",
+                "검출 결함 내역",
             ],
             &rows,
             &[2, 3, 4, 5, 6, 7, 8],
@@ -607,7 +664,10 @@ fn render_expanded_detections(
                 format!("{} {}종({})", g.name, total, esc(&preview))
             })
             .collect();
-        out.push(format!("미측정 확장 코퍼스(검출 0건과 구분): {}.", parts.join(" · ")));
+        out.push(format!(
+            "미측정 확장 코퍼스(검출 0건과 구분): {}.",
+            parts.join(" · ")
+        ));
     }
     Some(out.join("\n\n"))
 }
@@ -617,13 +677,12 @@ fn render_expanded_samples(
 ) -> Option<String> {
     let smap = build_samples?;
     let mut by_group: BTreeMap<DocGroup, Vec<(&String, Vec<&Value>)>> = BTreeMap::new();
-    let mut keys: Vec<&String> = smap
-        .keys()
-        .filter(|c| doc_group(c).expanded)
-        .collect();
+    let mut keys: Vec<&String> = smap.keys().filter(|c| doc_group(c).expanded).collect();
     keys.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
     for c in keys {
-        let Some(arr) = smap[c].as_array() else { continue };
+        let Some(arr) = smap[c].as_array() else {
+            continue;
+        };
         if arr.is_empty() {
             continue;
         }
@@ -642,15 +701,18 @@ fn render_expanded_samples(
     for (g, mut corp_lists) in by_group {
         // 높은 등급 후보가 있는 코퍼스를 먼저 배치해 라운드로빈으로 골고루 보여 준다.
         corp_lists.sort_by(|a, b| {
-            let ra = a.1.first()
+            let ra =
+                a.1.first()
                 .and_then(|v| v.get("grade").and_then(Value::as_str))
                 .map(fault_grade_rank)
                 .unwrap_or(9);
-            let rb = b.1.first()
+            let rb =
+                b.1.first()
                 .and_then(|v| v.get("grade").and_then(Value::as_str))
                 .map(fault_grade_rank)
                 .unwrap_or(9);
-            ra.cmp(&rb).then_with(|| corpus_sort_key(a.0).cmp(&corpus_sort_key(b.0)))
+            ra.cmp(&rb)
+                .then_with(|| corpus_sort_key(a.0).cmp(&corpus_sort_key(b.0)))
         });
 
         let mut picked: Vec<(&String, &Value)> = Vec::new();
@@ -672,9 +734,18 @@ fn render_expanded_samples(
             continue;
         }
         picked.sort_by(|a, b| {
-            let ra = a.1.get("grade").and_then(Value::as_str).map(fault_grade_rank).unwrap_or(9);
-            let rb = b.1.get("grade").and_then(Value::as_str).map(fault_grade_rank).unwrap_or(9);
-            ra.cmp(&rb).then_with(|| corpus_sort_key(a.0).cmp(&corpus_sort_key(b.0)))
+            let ra =
+                a.1.get("grade")
+                    .and_then(Value::as_str)
+                    .map(fault_grade_rank)
+                    .unwrap_or(9);
+            let rb =
+                b.1.get("grade")
+                    .and_then(Value::as_str)
+                    .map(fault_grade_rank)
+                    .unwrap_or(9);
+            ra.cmp(&rb)
+                .then_with(|| corpus_sort_key(a.0).cmp(&corpus_sort_key(b.0)))
         });
 
         let mut rows = Vec::new();
@@ -740,7 +811,11 @@ fn fmt_comma(v: i64) -> String {
         }
         out.push(b as char);
     }
-    if neg { format!("-{out}") } else { out }
+    if neg {
+        format!("-{out}")
+    } else {
+        out
+    }
 }
 
 fn fmt_opt(v: Option<i64>) -> String {
@@ -749,14 +824,22 @@ fn fmt_opt(v: Option<i64>) -> String {
 
 fn pct(a: Option<i64>, b: Option<i64>) -> Option<f64> {
     let (a, b) = (a?, b?);
-    if b == 0 { None } else { Some(100.0 * (a as f64) / (b as f64)) }
+    if b == 0 {
+        None
+    } else {
+        Some(100.0 * (a as f64) / (b as f64))
+    }
 }
 
 fn p2(v: Option<f64>) -> String {
     match v {
         None => "모름".into(),
         Some(x) => {
-            let capped = if (x - 100.0).abs() < 1e-12 { 100.0 } else { x.min(99.99) };
+            let capped = if (x - 100.0).abs() < 1e-12 {
+                100.0
+            } else {
+                x.min(99.99)
+            };
             format!("{capped:.2}%")
         }
     }
@@ -824,7 +907,11 @@ fn has_bug_label(item: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn open_at<'a>(items: &'a [Value], t: DateTime<chrono::FixedOffset>, bug_only: bool) -> Vec<&'a Value> {
+fn open_at<'a>(
+    items: &'a [Value],
+    t: DateTime<chrono::FixedOffset>,
+    bug_only: bool,
+) -> Vec<&'a Value> {
     items
         .iter()
         .filter(|x| {
@@ -872,17 +959,26 @@ fn within<'a>(
 fn gh_failed(gh: &Value) -> String {
     let at = gh.get("at").and_then(Value::as_str).unwrap_or("없음");
     let at_short = char_slice(at, 0, 16).replace('T', " ");
-    let err = gh.get("error").and_then(Value::as_str).unwrap_or("읽지 못함");
+    let err = gh
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("읽지 못함");
     format!("갱신 실패({at_short}: {})", esc(err))
 }
 
 pub fn fetch_github(repo: &str) -> Value {
-    let at = Utc::now().with_timezone(&M::kst()).format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+    let at = Utc::now()
+        .with_timezone(&M::kst())
+        .format("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string();
     let mut items = Vec::new();
     let mut page = 1usize;
     loop {
         let out = Command::new("gh")
-            .args(["api", &format!("repos/{repo}/issues?state=all&per_page=100&page={page}")])
+            .args([
+                "api",
+                &format!("repos/{repo}/issues?state=all&per_page=100&page={page}"),
+            ])
             .output();
         let Ok(o) = out else {
             return json!({"at": at, "error": "GitHub API 를 읽지 못함"});
@@ -925,16 +1021,26 @@ pub fn fetch_github(repo: &str) -> Value {
 }
 
 #[allow(dead_code)]
-pub fn chart(title: &str, points: &BTreeMap<String, Vec<Option<f64>>>, labels: &[String], is_pct: bool) -> String {
-    let ordered: Vec<(String, Vec<Option<f64>>)> = points
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+pub fn chart(
+    title: &str,
+    points: &BTreeMap<String, Vec<Option<f64>>>,
+    labels: &[String],
+    is_pct: bool,
+) -> String {
+    let ordered: Vec<(String, Vec<Option<f64>>)> =
+        points.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     chart_ordered(title, &ordered, labels, is_pct)
 }
 
-fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[String], is_pct: bool) -> String {
-    let (w, h, left, right, top, bottom) = (720.0_f64, 280.0_f64, 72.0_f64, 130.0_f64, 64.0_f64, 40.0_f64);
+fn chart_ordered(
+    title: &str,
+    points: &[(String, Vec<Option<f64>>)],
+    labels: &[String],
+    is_pct: bool,
+) -> String {
+    let (w, h, left, right, top, bottom) = (
+        720.0_f64, 280.0_f64, 72.0_f64, 130.0_f64, 64.0_f64, 40.0_f64,
+    );
     let series_colors = ["#257de0", "#f47230", "#00b894", "#f2a600"];
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
@@ -958,9 +1064,8 @@ fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[S
     lo = (lo - pad).max(0.0);
     hi += pad;
     let k = (labels.len().saturating_sub(1)).max(1) as f64;
-    let x_pos = |i: usize| {
-        left + (w - left - right) * if labels.len() > 1 { i as f64 / k } else { 0.5 }
-    };
+    let x_pos =
+        |i: usize| left + (w - left - right) * if labels.len() > 1 { i as f64 / k } else { 0.5 };
     let y_pos = |v: f64| h - bottom - (h - top - bottom) * (v - lo) / (hi - lo);
     let fmt = |v: f64| {
         if is_pct {
@@ -1011,7 +1116,9 @@ fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[S
     for (j, (s, vs)) in points.iter().enumerate() {
         let c = series_colors[j % series_colors.len()];
         if points.len() > 1 {
-            o.push(format!(r##"<rect x="{lx}" y="36" width="10" height="10" rx="2" fill="{c}"/>"##));
+            o.push(format!(
+                r##"<rect x="{lx}" y="36" width="10" height="10" rx="2" fill="{c}"/>"##
+            ));
             o.push(format!(
                 r##"<text x="{:.1}" y="45.0" fill="#666666" font-size="12" text-anchor="start">{}</text>"##,
                 lx + 16.0,
@@ -1145,12 +1252,16 @@ pub fn apply(dir: &Path, items: &[Value]) -> Result<(), String> {
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_default();
-                    b.insert("commit".into(), row.get("commit").cloned().unwrap_or(Value::Null));
+                    b.insert(
+                        "commit".into(),
+                        row.get("commit").cloned().unwrap_or(Value::Null),
+                    );
                     b.insert(
                         "findings_in_build".into(),
                         it.get("findings_in_build").cloned().unwrap_or(json!({})),
                     );
-                    let txt = serde_json::to_string_pretty(&Value::Object(b)).unwrap_or_default() + "\n";
+                    let txt =
+                        serde_json::to_string_pretty(&Value::Object(b)).unwrap_or_default() + "\n";
                     M::write_atomic(&data.join("build.json"), &txt)?;
                 }
             }
@@ -1350,6 +1461,70 @@ fn fmt_cov(val: String, covered: usize, total: usize) -> String {
     }
 }
 
+/// 작업 디렉터리의 템플릿을 먼저, 없으면 저장소 루트의 템플릿을 읽는다. 둘 다 없으면 오류다.
+fn load_report_template(cwd_path: &Path, repo_path: &Path) -> Result<String, String> {
+    let tpl = match fs::read_to_string(cwd_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(repo_path)
+            .map_err(|e2| {
+                format!(
+                    "보고서 템플릿을 읽지 못함 ({}: {e}; {}: {e2})",
+                    cwd_path.display(),
+                    repo_path.display()
+                )
+            })?,
+        Err(e) => {
+            return Err(format!(
+                "보고서 템플릿을 읽지 못함 ({}): {e}",
+                cwd_path.display()
+            ))
+        }
+    };
+    // 자리표시자 11개가 전부 있어야 하고, 모르는 자리표시자는 빈 문자열로
+    // 삭제하지 않고 거부한다(사람 코멘트 유실 방지, #990 리뷰).
+    const REQUIRED: &[&str] = &[
+        "date",
+        "period",
+        "build_line",
+        "summary",
+        "series",
+        "fields",
+        "findings",
+        "limits",
+        "progress",
+        "comment",
+        "sources",
+    ];
+    let mut seen: Vec<String> = Vec::new();
+    let mut rest = tpl.as_str();
+    while let Some(start) = rest.find("{{") {
+        let Some(end) = rest[start + 2..].find("}}") else {
+            return Err("보고서 템플릿에 닫히지 않은 자리표시자가 있습니다".into());
+    };
+        seen.push(rest[start + 2..start + 2 + end].trim().to_string());
+        rest = &rest[start + 2 + end + 2..];
+    }
+    for name in &seen {
+        if !REQUIRED.contains(&name.as_str()) {
+            return Err(format!(
+                "보고서 템플릿에 모르는 자리표시자가 있습니다: {{{{{name}}}}}"
+            ));
+        }
+    }
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|k| !seen.iter().any(|s| s == k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "보고서 템플릿에 필수 자리표시자가 없습니다: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(tpl)
+}
+
 pub fn render(
     dir: &Path,
     day: NaiveDate,
@@ -1358,6 +1533,11 @@ pub fn render(
     days: i64,
     comment_override: Option<String>,
 ) -> Result<String, String> {
+    // 템플릿 검사를 데이터 쓰기 전에 끝낸다. 실패 시 부분 적용 상태를 남기지 않는다.
+    let tpl_path = std::path::Path::new("docs/ir-report/template.md");
+    let repo_tpl =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ir-report/template.md");
+    let tpl = load_report_template(tpl_path, &repo_tpl)?;
     let reports = dir.join("reports");
     let latest_path = reports.join("latest.md");
     let target_report = reports.join(format!("{day}.md"));
@@ -1367,8 +1547,9 @@ pub fn render(
         Ok(entries) => {
             let mut newer = false;
             for entry in entries {
-                let entry = entry
-                    .map_err(|e| format!("보고서 디렉터리 항목 읽기 실패 {}: {e}", reports.display()))?;
+                let entry = entry.map_err(|e| {
+                    format!("보고서 디렉터리 항목 읽기 실패 {}: {e}", reports.display())
+                })?;
                 if entry
                     .file_name()
                     .to_str()
@@ -1383,7 +1564,10 @@ pub fn render(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
-            return Err(format!("보고서 디렉터리 읽기 실패 {}: {e}", reports.display()));
+            return Err(format!(
+                "보고서 디렉터리 읽기 실패 {}: {e}",
+                reports.display()
+            ));
         }
     };
     let comment = match comment_override {
@@ -1418,7 +1602,10 @@ pub fn render(
     for f in findings {
         let mut obj = f.as_object().cloned().unwrap_or_default();
         let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-        obj.insert("in_build".into(), known.get(id).cloned().unwrap_or(Value::Null));
+        obj.insert(
+            "in_build".into(),
+            known.get(id).cloned().unwrap_or(Value::Null),
+        );
         let v = Value::Object(obj);
         marked.push_str(&serde_json::to_string(&v).unwrap_or_default());
         marked.push('\n');
@@ -1467,7 +1654,11 @@ pub fn render(
 
     // 1. 한 쪽 요약
     let last_r = rows.last();
-    let prev_r = if rows.len() > 1 { Some(&rows[rows.len() - 2]) } else { None };
+    let prev_r = if rows.len() > 1 {
+        Some(&rows[rows.len() - 2])
+    } else {
+        None
+    };
     let since = prev_r
         .and_then(|p| p.get("finished").and_then(Value::as_str))
         .map(|s| format!("앞 빌드({})", char_slice(s, 0, 10)))
@@ -1536,7 +1727,11 @@ pub fn render(
         ]);
     }
     sum_rows.push(vec![
-        if has_non_core { "전체 유효 인용률".into() } else { "유효 인용률".into() },
+        if has_non_core {
+            "전체 유효 인용률".into()
+        } else {
+            "유효 인용률".into()
+        },
         fmt_cov(p2(v_refs), all_rc, all_rt),
         if prev_r.is_none() {
             "첫 보고".into()
@@ -1558,7 +1753,10 @@ pub fn render(
     sum_rows.push(vec![
         "원문 대조가 끝난 발견".into(),
         fmt_comma(conf_now),
-        format!("{} · {begin}", diff_f64(Some(conf_now as f64), Some(conf_then as f64), false)),
+        format!(
+            "{} · {begin}",
+            diff_f64(Some(conf_now as f64), Some(conf_then as f64), false)
+        ),
         "[^f]".into(),
     ]);
     sum_rows.push(vec![
@@ -1580,11 +1778,19 @@ pub fn render(
         sum_rows.push(vec![
             "열린 버그 이슈".into(),
             fmt_comma(a),
-            format!("{} · {begin}", diff_f64(Some(a as f64), Some(b as f64), false)),
+            format!(
+                "{} · {begin}",
+                diff_f64(Some(a as f64), Some(b as f64), false)
+            ),
             "[^g]".into(),
         ]);
     } else {
-        sum_rows.push(vec!["열린 버그 이슈".into(), gh_failed(&gh), String::new(), "[^g]".into()]);
+        sum_rows.push(vec![
+            "열린 버그 이슈".into(),
+            gh_failed(&gh),
+            String::new(),
+            "[^g]".into(),
+        ]);
     }
     let summary = format!(
         "{}\n\n유효 인용률은 인용한 조·항·호가 실제로 있는 비율이고, IR 파싱률은 문장을 규범 형식으로 읽은 비율입니다. 공리 감사 선언 수는 빌드 실행마다 센 수의 합이라 고유한 선언의 수보다 큽니다.",
@@ -1636,9 +1842,18 @@ pub fn render(
                         .map(|r| {
                             let m = r.get("corpora")?.get(c)?;
                             match slug {
-                                "refs" => pct(m.get("refs_ok").and_then(Value::as_i64), m.get("refs").and_then(Value::as_i64)),
-                                "parse" => pct(m.get("parsed").and_then(Value::as_i64), m.get("units").and_then(Value::as_i64)),
-                                _ => m.get("audit_declarations").and_then(Value::as_i64).map(|x| x as f64),
+                                "refs" => pct(
+                                    m.get("refs_ok").and_then(Value::as_i64),
+                                    m.get("refs").and_then(Value::as_i64),
+                                ),
+                                "parse" => pct(
+                                    m.get("parsed").and_then(Value::as_i64),
+                                    m.get("units").and_then(Value::as_i64),
+                                ),
+                                _ => m
+                                    .get("audit_declarations")
+                                    .and_then(Value::as_i64)
+                                    .map(|x| x as f64),
                             }
                         })
                         .collect();
@@ -1652,7 +1867,9 @@ pub fn render(
                     .map(|r| match slug {
                         "refs" => agg_rate(r, "refs_ok", "refs", |_| true).0,
                         "parse" => agg_rate(r, "parsed", "units", |_| true).0,
-                        _ => agg_total(r, "audit_declarations", |_| true).0.map(|x| x as f64),
+                        _ => agg_total(r, "audit_declarations", |_| true)
+                            .0
+                            .map(|x| x as f64),
                     })
                     .collect();
                 if all_vs.iter().any(Option::is_some) {
@@ -1666,9 +1883,18 @@ pub fn render(
                         .map(|r| {
                             let m = r.get("corpora")?.get(c)?;
                             match slug {
-                                "refs" => pct(m.get("refs_ok").and_then(Value::as_i64), m.get("refs").and_then(Value::as_i64)),
-                                "parse" => pct(m.get("parsed").and_then(Value::as_i64), m.get("units").and_then(Value::as_i64)),
-                                _ => m.get("audit_declarations").and_then(Value::as_i64).map(|x| x as f64),
+                                "refs" => pct(
+                                    m.get("refs_ok").and_then(Value::as_i64),
+                                    m.get("refs").and_then(Value::as_i64),
+                                ),
+                                "parse" => pct(
+                                    m.get("parsed").and_then(Value::as_i64),
+                                    m.get("units").and_then(Value::as_i64),
+                                ),
+                                _ => m
+                                    .get("audit_declarations")
+                                    .and_then(Value::as_i64)
+                                    .map(|x| x as f64),
                             }
                         })
                         .collect();
@@ -1679,7 +1905,10 @@ pub fn render(
                 }
             }
             if any {
-                charts.insert(format!("{slug}.svg"), chart_ordered(title, &pts, &labels, is_pct));
+                charts.insert(
+                    format!("{slug}.svg"),
+                    chart_ordered(title, &pts, &labels, is_pct),
+                );
                 out_parts.push(format!("![빌드별 {title}](charts/{day}/{slug}.svg)"));
             }
         }
@@ -1688,7 +1917,11 @@ pub fn render(
         let mut body = Vec::new();
         let many_corpora = corp_names.len() > 10;
         for (idx, r) in slice.iter().rev().enumerate() {
-            let fin = char_slice(r.get("finished").and_then(Value::as_str).unwrap_or(""), 0, 10);
+            let fin = char_slice(
+                r.get("finished").and_then(Value::as_str).unwrap_or(""),
+                0,
+                10,
+            );
             let commit = commit_link(r.get("commit").and_then(Value::as_str).unwrap_or(""));
             if let Some(cs) = r.get("corpora").and_then(Value::as_object) {
                 let mut keys: Vec<&String> = cs.keys().collect();
@@ -1729,8 +1962,20 @@ pub fn render(
         let right_cols: Vec<usize> = (3..14).collect();
         out_parts.push(table(
             &[
-                "빌드", "커밋", "코퍼스", "법령 수", "유효 인용률", "원문 왕복률", "IR 파싱률",
-                "A", "B", "C", "M", "충돌 후보", "해소 쌍", "공리 감사 선언",
+                "빌드",
+                "커밋",
+                "코퍼스",
+                "법령 수",
+                "유효 인용률",
+                "원문 왕복률",
+                "IR 파싱률",
+                "A",
+                "B",
+                "C",
+                "M",
+                "충돌 후보",
+                "해소 쌍",
+                "공리 감사 선언",
             ],
             &body,
             &right_cols,
@@ -1741,7 +1986,11 @@ pub fn render(
             .iter()
             .rev()
             .map(|r| {
-                let fin = char_slice(r.get("finished").and_then(Value::as_str).unwrap_or(""), 0, 10);
+                let fin = char_slice(
+                    r.get("finished").and_then(Value::as_str).unwrap_or(""),
+                    0,
+                    10,
+                );
                 let commit = commit_link(r.get("commit").and_then(Value::as_str).unwrap_or(""));
                 let sec = r
                     .get("build")
@@ -1758,7 +2007,11 @@ pub fn render(
                 vec![fin, commit, sec, mem]
             })
             .collect();
-        out_parts.push(table(&["빌드", "커밋", "빌드 시간", "최고 메모리"], &cost, &[2, 3]));
+        out_parts.push(table(
+            &["빌드", "커밋", "빌드 시간", "최고 메모리"],
+            &cost,
+            &[2, 3],
+        ));
         out_parts.push(format!(
             "등급: {GRADE_NOTE}. A와 M은 후보를 센 수이고 링커·파서의 오탐이 들어 있습니다(5절). 원문과 대조한 것은 4절에만 싣습니다.[^m]"
         ));
@@ -1833,7 +2086,9 @@ pub fn render(
                 kinds.sort_by(|a, b| {
                     let ga = a.0.chars().next().unwrap_or('Z');
                     let gb = b.0.chars().next().unwrap_or('Z');
-                    ga.cmp(&gb).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
+                    ga.cmp(&gb)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.0.cmp(&b.0))
                 });
                 out_parts.push("### 구조 검사별 신호 수".into());
                 if cs.len() <= 6 {
@@ -1888,8 +2143,13 @@ pub fn render(
                     }
                     out_parts.push(table(
                         &[
-                            "등급", "검사", "법령·자치법규", "결정·판례·해석·심판",
-                            "기관·별표·조약", "시행일·관계·용어", "합계",
+                            "등급",
+                            "검사",
+                            "법령·자치법규",
+                            "결정·판례·해석·심판",
+                            "기관·별표·조약",
+                            "시행일·관계·용어",
+                            "합계",
                         ],
                         &frows,
                         &[2, 3, 4, 5, 6],
@@ -1920,7 +2180,11 @@ pub fn render(
                 }
                 if !body.is_empty() {
                     out_parts.push("### 법령 위계별 파싱".into());
-                    out_parts.push(table(&["코퍼스", "위계", "문장 단위", "IR 파싱률"], &body, &[2, 3]));
+                    out_parts.push(table(
+                        &["코퍼스", "위계", "문장 단위", "IR 파싱률"],
+                        &body,
+                        &[2, 3],
+                    ));
                 }
             }
 
@@ -2006,7 +2270,9 @@ pub fn render(
                 .and_then(Value::as_i64)
                 .map(|n| format!(" · {}", issue_link(n, false)))
                 .unwrap_or_default();
-            find_parts.push(format!("대조 {checked}, {checked_by}, 스냅샷 {snap}{iss}[^f]"));
+            find_parts.push(format!(
+                "대조 {checked}, {checked_by}, 스냅샷 {snap}{iss}[^f]"
+            ));
         }
     }
     let yes = marked_items
@@ -2052,7 +2318,9 @@ pub fn render(
         cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
         let ut = build.get("unknown_tails").and_then(Value::as_object);
         for c in cs {
-            let Some(rs) = fr[c].as_object() else { continue };
+            let Some(rs) = fr[c].as_object() else {
+                continue;
+            };
             let tot: i64 = rs.values().filter_map(Value::as_i64).sum();
             if tot == 0 {
                 continue;
@@ -2076,7 +2344,11 @@ pub fn render(
                 .iter()
                 .filter_map(|(k, v)| {
                     let n = v.as_i64()?;
-                    if n > 0 { Some((k, n)) } else { None }
+                    if n > 0 {
+                        Some((k, n))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -2086,7 +2358,11 @@ pub fn render(
                     reason_name(k).into(),
                     fmt_comma(v),
                     p2(pct(Some(v), Some(tot))),
-                    if k == "unknownPredicate" { tails.clone() } else { String::new() },
+                    if k == "unknownPredicate" {
+                        tails.clone()
+                    } else {
+                        String::new()
+                    },
                 ]);
             }
         }
@@ -2141,7 +2417,12 @@ pub fn render(
                     let lbs = x
                         .get("labels")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
                         .unwrap_or_default();
                     vec![issue_link(num, false), title, ms, esc(&lbs)]
                 })
@@ -2229,14 +2510,33 @@ pub fn render(
                     } else {
                         ((100.0 * (*closed as f64) / ((open + closed) as f64)).round()) as i64
                     };
-                    vec![esc(k), fmt_comma(*closed), fmt_comma(*open), format!("{pct_done}%")]
+                    vec![
+                        esc(k),
+                        fmt_comma(*closed),
+                        fmt_comma(*open),
+                        format!("{pct_done}%"),
+                    ]
                 })
                 .collect();
-            prog_parts.push(table(&["마일스톤", "닫힌 이슈", "열린 이슈", "진척"], &mrows, &[1, 2, 3]));
+            prog_parts.push(table(
+                &["마일스톤", "닫힌 이슈", "열린 이슈", "진척"],
+                &mrows,
+                &[1, 2, 3],
+            ));
         }
         for (title, key, pr, none) in [
-            ("머지된 PR", "merged", true, "이 기간에 머지된 PR이 없습니다."),
-            ("닫힌 이슈", "closed", false, "이 기간에 닫힌 이슈가 없습니다."),
+            (
+                "머지된 PR",
+                "merged",
+                true,
+                "이 기간에 머지된 PR이 없습니다.",
+            ),
+            (
+                "닫힌 이슈",
+                "closed",
+                false,
+                "이 기간에 닫힌 이슈가 없습니다.",
+            ),
         ] {
             let mut xs = within(items, key, pr, start_dt, end_dt);
             xs.sort_by(|a, b| {
@@ -2285,7 +2585,11 @@ pub fn render(
         .and_then(|r| r.get("commit"))
         .and_then(Value::as_str);
     let build_sha = build.get("commit").and_then(Value::as_str);
-    let gh_at = char_slice(gh.get("at").and_then(Value::as_str).unwrap_or("없음"), 0, 16)
+    let gh_at = char_slice(
+        gh.get("at").and_then(Value::as_str).unwrap_or("없음"),
+        0,
+        16,
+    )
         .replace('T', " ");
     let mut source_lines = Vec::new();
     for k in ["m", "b", "f", "g", "l", "x"] {
@@ -2319,7 +2623,10 @@ pub fn render(
 
     let mut parts_map = BTreeMap::new();
     parts_map.insert("date", day.to_string());
-    parts_map.insert("period", format!("{}부터 {day}까지 {days}일", start_dt.date_naive()));
+    parts_map.insert(
+        "period",
+        format!("{}부터 {day}까지 {days}일", start_dt.date_naive()),
+    );
     parts_map.insert("build_line", build_line);
     parts_map.insert("summary", summary);
     parts_map.insert("series", series);
@@ -2330,8 +2637,6 @@ pub fn render(
     parts_map.insert("comment", format!("{START}\n{comment}\n{END}"));
     parts_map.insert("sources", sources);
 
-    let tpl = fs::read_to_string("docs/ir-report/template.md")
-        .unwrap_or_else(|_| "# klaw-lean4 보고서 {{date}}\n\n{{period}}\n\n{{build_line}}\n\n{{summary}}\n\n{{series}}\n\n{{fields}}\n\n{{findings}}\n\n{{limits}}\n\n{{progress}}\n\n{{comment}}\n\n{{sources}}\n".into());
     static RX_VAR: OnceLock<Regex> = OnceLock::new();
     let rx_var = RX_VAR.get_or_init(|| Regex::new(r"\{\{(\w+)\}\}").unwrap());
     let text = rx_var
@@ -2341,7 +2646,10 @@ pub fn render(
         .into_owned();
 
     for (fname, svg) in charts {
-        M::write_atomic(&reports.join("charts").join(day.to_string()).join(fname), &svg)?;
+        M::write_atomic(
+            &reports.join("charts").join(day.to_string()).join(fname),
+            &svg,
+        )?;
     }
     M::write_atomic(&target_report, &text)?;
     // 과거 날짜 재렌더가 더 새로운 보고서를 가리키는 latest.md 를 되돌리지 않는다 (#915).
@@ -2420,10 +2728,16 @@ pub fn run(args: &[String]) -> i32 {
                         };
                         i += 2;
                     }
-                    other => { eprintln!("ir-report github: 알 수 없는 인자: {other}"); return 2; }
+                    other => {
+                        eprintln!("ir-report github: 알 수 없는 인자: {other}");
+                        return 2;
+                    }
                 }
             }
-            let Some(out_path) = out else { eprintln!("--out 필요"); return 2; };
+            let Some(out_path) = out else {
+                eprintln!("--out 필요");
+                return 2;
+            };
             let got = fetch_github(&repo);
             let txt = serde_json::to_string_pretty(&got).unwrap_or_default() + "\n";
             if let Err(e) = M::write_atomic(&out_path, &txt) {
@@ -2438,7 +2752,9 @@ pub fn run(args: &[String]) -> i32 {
         }
         "apply" => {
             if args.len() < 3 {
-                eprintln!("usage: klaw-tools ir-report apply DIR [--reject-file FILE] FILE.json...");
+                eprintln!(
+                    "usage: klaw-tools ir-report apply DIR [--reject-file FILE] FILE.json..."
+                );
                 return 2;
             }
             let dir = Path::new(&args[1]);
@@ -2542,7 +2858,10 @@ pub fn run(args: &[String]) -> i32 {
                         };
                         match NaiveDate::parse_from_str(&raw, "%Y-%m-%d") {
                             Ok(d) => day = d,
-                            Err(e) => { eprintln!("--date 오류: {e}"); return 2; }
+                            Err(e) => {
+                                eprintln!("--date 오류: {e}");
+                                return 2;
+                            }
                         }
                         i += 2;
                     }
@@ -2585,7 +2904,10 @@ pub fn run(args: &[String]) -> i32 {
                         comment_file = Some(PathBuf::from(raw));
                         i += 2;
                     }
-                    other => { eprintln!("ir-report render: 알 수 없는 인자: {other}"); return 2; }
+                    other => {
+                        eprintln!("ir-report render: 알 수 없는 인자: {other}");
+                        return 2;
+                    }
                 }
             }
             // 명시한 입력을 읽지 못했으면 빈 값으로 보고서를 내지 않고 오류로 멈춘다(#904).
@@ -2639,12 +2961,21 @@ pub fn run(args: &[String]) -> i32 {
                 None => None,
             };
             match render(&dir, day, gh, &findings, days, comment) {
-                Ok(_) => { println!("reports/{day}.md"); 0 }
-                Err(e) => { eprintln!("ir-report: {e}"); 1 }
+                Ok(_) => {
+                    println!("reports/{day}.md");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ir-report: {e}");
+                    1
+                }
             }
         }
         "guard" => {
-            let Some(d) = args.get(1) else { eprintln!("usage: klaw-tools ir-report guard DIR"); return 2; };
+            let Some(d) = args.get(1) else {
+                eprintln!("usage: klaw-tools ir-report guard DIR");
+                return 2;
+            };
             let hits = guard_dir(Path::new(d));
             if !hits.is_empty() {
                 eprintln!("민감 정보로 보이는 것이 있음:\n{}", hits.join("\n"));
@@ -2654,10 +2985,19 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "comment" => {
-            let Some(f) = args.get(1) else { eprintln!("usage: klaw-tools ir-report comment FILE"); return 2; };
+            let Some(f) = args.get(1) else {
+                eprintln!("usage: klaw-tools ir-report comment FILE");
+                return 2;
+            };
             match read_comment(Path::new(f)) {
-                Ok(c) => { println!("{}", c.unwrap_or_default()); 0 }
-                Err(e) => { eprintln!("ir-report: {e}"); 1 }
+                Ok(c) => {
+                    println!("{}", c.unwrap_or_default());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ir-report: {e}");
+                    1
+                }
             }
         }
         other => {
@@ -2675,13 +3015,21 @@ mod tests {
     fn chart_generates_svg_and_escapes() {
         let mut pts = BTreeMap::new();
         pts.insert("법령".into(), vec![Some(90.5), Some(92.1)]);
-        let svg = chart("유효 인용률 (%)", &pts, &["12-10".into(), "12-14".into()], true);
+        let svg = chart(
+            "유효 인용률 (%)",
+            &pts,
+            &["12-10".into(), "12-14".into()],
+            true,
+        );
         assert!(svg.starts_with("<svg ") && svg.contains("polyline") && svg.contains("92.10%"));
     }
 
     #[test]
     fn esc_neutralizes_markdown_and_liquid() {
-        assert_eq!(esc("a|b<c>{{x}}@u"), "a&#124;b&lt;c&gt;&#123;&#123;x&#125;&#125;&#64;u");
+        assert_eq!(
+            esc("a|b<c>{{x}}@u"),
+            "a&#124;b&lt;c&gt;&#123;&#123;x&#125;&#125;&#64;u"
+        );
     }
 
     #[test]
@@ -2805,7 +3153,11 @@ mod tests {
 
         // SVG 계열은 5개 코퍼스 입력에도 핵심 + 전체(최대 3개)로 제한되어야 한다.
         let svg = fs::read_to_string(dir.join("reports/charts/2026-12-15/refs.svg")).unwrap();
-        assert_eq!(svg.matches("<rect x=\"").count(), 3, "SVG 범례가 3개로 제한되지 않음: {svg}");
+        assert_eq!(
+            svg.matches("<rect x=\"").count(),
+            3,
+            "SVG 범례가 3개로 제한되지 않음: {svg}"
+        );
         assert!(svg.contains("전체(측정 코퍼스)"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2821,28 +3173,43 @@ mod tests {
         let mc = corps.as_object().unwrap();
         let summary = render_doc_group_summary(&all, Some(mc), None).unwrap();
         // 위원회 결정문·의결서 그룹: 충돌·불일치 합계가 farkas 5 를 포함해야 한다.
-        let row = summary.lines().find(|l| l.contains("위원회 결정문·의결서")).unwrap();
+        let row = summary
+            .lines()
+            .find(|l| l.contains("위원회 결정문·의결서"))
+            .unwrap();
         let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
-        assert_eq!(cells[9], "5", "그룹 합계에 기한 모순을 포함해야 한다: {row}");
+        assert_eq!(
+            cells[9], "5",
+            "그룹 합계에 기한 모순을 포함해야 한다: {row}"
+        );
         assert!(cells[10].contains("기한 모순(5)"), "{row}");
         // 전부 null 인 baiPvcs 는 검출 0건이 아니라 미측정이다.
         let det = render_expanded_detections(&all, Some(mc), None).unwrap();
         assert!(det.contains("미측정 확장 코퍼스"), "{det}");
-        let clean_line = det.lines().find(|l| l.starts_with("검출 0건 확장 코퍼스")).unwrap_or("");
-        assert!(!clean_line.contains("감사원 사전컨설팅"), "미측정을 검출 0건으로 넣었다: {det}");
+        let clean_line = det
+            .lines()
+            .find(|l| l.starts_with("검출 0건 확장 코퍼스"))
+            .unwrap_or("");
+        assert!(
+            !clean_line.contains("감사원 사전컨설팅"),
+            "미측정을 검출 0건으로 넣었다: {det}"
+        );
 
         // 등급이 null 이어도 충돌·불일치 숫자가 측정되어 있으면 미측정으로 빠지지 않는다.
         let corps_sem_only = json!({
             "ftc": {"grade_a": null, "grade_b": null, "grade_c": null, "grade_m": null, "farkas_conflicts": 2}
         });
-        let det_sem = render_expanded_detections(
-            &["ftc".to_string()],
-            corps_sem_only.as_object(),
-            None,
-        )
+        let det_sem =
+            render_expanded_detections(&["ftc".to_string()], corps_sem_only.as_object(), None)
         .unwrap();
-        assert!(det_sem.contains("기한 모순(2)"), "충돌 지표가 있는 코퍼스가 누락됨: {det_sem}");
-        assert!(!det_sem.contains("미측정 확장 코퍼스"), "측정된 충돌 지표를 미측정으로 분류함: {det_sem}");
+        assert!(
+            det_sem.contains("기한 모순(2)"),
+            "충돌 지표가 있는 코퍼스가 누락됨: {det_sem}"
+        );
+        assert!(
+            !det_sem.contains("미측정 확장 코퍼스"),
+            "측정된 충돌 지표를 미측정으로 분류함: {det_sem}"
+        );
     }
 
     #[test]
@@ -2942,7 +3309,9 @@ mod tests {
         assert!(out.contains("감사원 사전컨설팅 1종"));
         assert!(out.contains("노동위원회 판정례"));
         // 대분류 4열 구조 검사 표 확인 (코퍼스 > 6)
-        assert!(out.contains("| 법령·자치법규 | 결정·판례·해석·심판 | 기관·별표·조약 | 시행일·관계·용어 | 합계 |"));
+        assert!(out.contains(
+            "| 법령·자치법규 | 결정·판례·해석·심판 | 기관·별표·조약 | 시행일·관계·용어 | 합계 |"
+        ));
         // 사례 표 확인
         assert!(out.contains("#### 헌재결정례"));
         assert!(out.contains("2008헌가19 · 판시사항"));
@@ -2952,7 +3321,10 @@ mod tests {
         assert!(guard_dir(&dir).is_empty());
         let leak_file = dir.join("reports/leak_check.md");
         fs::write(&leak_file, format!("host {}.{}.{}.{}", 203, 0, 113, 42)).unwrap();
-        assert!(!guard_dir(&dir).is_empty(), "guard_dir가 공용 IP를 탐지해야 한다");
+        assert!(
+            !guard_dir(&dir).is_empty(),
+            "guard_dir가 공용 IP를 탐지해야 한다"
+        );
         let _ = fs::remove_file(&leak_file);
 
         // samples가 없는 구 build.json에서도 요약·상세는 출력되고 사례 절만 생략되어야 한다.
@@ -3003,9 +3375,11 @@ mod tests {
         );
         // 사람이 latest.md 의 코멘트 칸만 고친 뒤 과거 날짜를 다시 렌더한다.
         let latest_path = dir.join("reports/latest.md");
-        let edited = fs::read_to_string(&latest_path)
-            .unwrap()
-            .replacen(START, &format!("{START}\n최신 메모"), 1);
+        let edited = fs::read_to_string(&latest_path).unwrap().replacen(
+            START,
+            &format!("{START}\n최신 메모"),
+            1,
+        );
         fs::write(&latest_path, &edited).unwrap();
         let t1b = render(&dir, d1, None, &[], 7, None).unwrap();
         assert_eq!(
@@ -3040,7 +3414,10 @@ mod tests {
             t2b,
             "최신 날짜 재렌더는 latest.md 를 갱신해야 한다"
         );
-        assert!(t2b.contains("최신 메모"), "최신 보고서 코멘트가 보존돼야 한다");
+        assert!(
+            t2b.contains("최신 메모"),
+            "최신 보고서 코멘트가 보존돼야 한다"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3080,14 +3457,22 @@ mod tests {
         let bad = json!({"type": "unknown"});
         assert!(apply_item_problem(&good).is_none());
         assert!(apply_item_problem(&bad).unwrap().contains("unknown"));
-        assert!(apply_item_problem(&json!({"row": {}})).unwrap().contains("type"));
+        assert!(apply_item_problem(&json!({"row": {}}))
+            .unwrap()
+            .contains("type"));
         assert!(apply_item_problem(&json!({"type": "failure", "commit": "short"})).is_some());
-        assert!(apply_item_problem(&json!({"type": "failure", "commit": "0123456789abcdef0123456789abcdef01234567"})).is_none());
+        assert!(apply_item_problem(
+            &json!({"type": "failure", "commit": "0123456789abcdef0123456789abcdef01234567"})
+        )
+        .is_none());
 
         // 뒤에 형식 오류 항목이 있으면 앞의 정상 항목도 반영하지 않는다(부분 적용 방지).
         let err = apply(&dir, &[good.clone(), bad]).unwrap_err();
         assert!(err.contains("2번째"), "{err}");
-        assert!(!dir.join("data/metrics.jsonl").exists(), "형식 오류가 있으면 아무것도 쓰면 안 된다");
+        assert!(
+            !dir.join("data/metrics.jsonl").exists(),
+            "형식 오류가 있으면 아무것도 쓰면 안 된다"
+        );
 
         // 전부 정상이면 반영된다.
         apply(&dir, &[good]).unwrap();
@@ -3103,7 +3488,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let good_p = dir.join("good.json");
         let bad_p = dir.join("bad.json");
-        fs::write(&good_p, json!({
+        fs::write(
+            &good_p,
+            json!({
             "type": "build",
             "row": {
                 "schema": 1,
@@ -3113,7 +3500,10 @@ mod tests {
                 "corpora": {"law": {"laws": 1}},
                 "build": {}
             }
-        }).to_string()).unwrap();
+            })
+            .to_string(),
+        )
+        .unwrap();
         fs::write(&bad_p, r#"{"type":"unknown"}"#).unwrap();
         let rep_p = dir.join("rejected.json");
         let rc = run(&[
@@ -3124,8 +3514,14 @@ mod tests {
             good_p.to_string_lossy().into_owned(),
             bad_p.to_string_lossy().into_owned(),
         ]);
-        assert_eq!(rc, 0, "형식 오류 파일이 있어도 나머지는 반영하고 0 으로 끝나야 한다");
-        assert!(dir.join("data/metrics.jsonl").is_file(), "정상 항목이 반영되지 않았다");
+        assert_eq!(
+            rc, 0,
+            "형식 오류 파일이 있어도 나머지는 반영하고 0 으로 끝나야 한다"
+        );
+        assert!(
+            dir.join("data/metrics.jsonl").is_file(),
+            "정상 항목이 반영되지 않았다"
+        );
         let rep: Value = serde_json::from_str(&fs::read_to_string(&rep_p).unwrap()).unwrap();
         let rej = rep["rejected"].as_array().unwrap();
         assert_eq!(rej.len(), 1);
@@ -3143,35 +3539,119 @@ mod tests {
         let dir = d.to_string_lossy().into_owned();
         let missing = d.join("missing.json").to_string_lossy().into_owned();
 
-        assert_eq!(run(&["render".into(), dir.clone(), "--days".into(), "abc".into()]), 2);
-        assert_eq!(run(&["render".into(), dir.clone(), "--days".into(), "0".into()]), 2);
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--days".into(), "abc".into()]),
+            2
+        );
+        assert_eq!(
+            run(&["render".into(), dir.clone(), "--days".into(), "0".into()]),
+            2
+        );
         assert_eq!(run(&["render".into(), dir.clone(), "--days".into()]), 2);
         assert_eq!(
-            run(&["render".into(), dir.clone(), "--github".into(), "--findings".into(), missing.clone()]),
+            run(&[
+                "render".into(),
+                dir.clone(),
+                "--github".into(),
+                "--findings".into(),
+                missing.clone()
+            ]),
             2
         );
         assert_eq!(run(&["render".into(), "--days".into(), "7".into()]), 2);
         assert_eq!(
-            run(&["render".into(), dir.clone(), "--github".into(), missing.clone()]),
+            run(&[
+                "render".into(),
+                dir.clone(),
+                "--github".into(),
+                missing.clone()
+            ]),
             1
         );
         assert_eq!(
-            run(&["render".into(), dir.clone(), "--findings".into(), missing.clone()]),
+            run(&[
+                "render".into(),
+                dir.clone(),
+                "--findings".into(),
+                missing.clone()
+            ]),
             1
         );
         assert_eq!(
-            run(&["render".into(), dir.clone(), "--comment-file".into(), missing.clone()]),
+            run(&[
+                "render".into(),
+                dir.clone(),
+                "--comment-file".into(),
+                missing.clone()
+            ]),
             1
         );
         // 단일 대시 플래그를 값으로 흡수하지 않고, 중복 지정도 거부한다 (#904).
         assert_eq!(
-            run(&["render".into(), dir.clone(), "--findings".into(), "-h".into()]),
+            run(&[
+                "render".into(),
+                dir.clone(),
+                "--findings".into(),
+                "-h".into()
+            ]),
             2
         );
         assert_eq!(
-            run(&["render".into(), dir.clone(), "--days".into(), "7".into(), "--days".into(), "8".into()]),
+            run(&[
+                "render".into(),
+                dir.clone(),
+                "--days".into(),
+                "7".into(),
+                "--days".into(),
+                "8".into()
+            ]),
             2
         );
         let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn missing_template_is_an_error_not_headingless_report_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_tpl870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 템플릿 파일이 없으면 대체 템플릿으로 성공하지 않고 오류를 낸다.
+        let err = load_report_template(&dir.join("none1.md"), &dir.join("none2.md")).unwrap_err();
+        assert!(err.contains("템플릿을 읽지 못함"), "{err}");
+        // 자리표시자가 없는 템플릿도 거부한다.
+        let bad = dir.join("bad.md");
+        fs::write(&bad, "# 제목 없음\n").unwrap();
+        assert!(load_report_template(&bad, &dir.join("none2.md")).is_err());
+        // 저장소의 실제 템플릿은 읽히고 1~7절을 갖는다.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ir-report/template.md");
+        let tpl = load_report_template(&dir.join("none1.md"), &repo).unwrap();
+        assert!(tpl.contains("{{summary}}") && tpl.contains("{{findings}}"));
+        assert!(
+            tpl.contains("## 1") || tpl.contains("## 7") || tpl.contains("절"),
+            "1~7절 제목이 있는 템플릿: {}",
+            &tpl[..tpl.len().min(300)]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn template_unknown_or_missing_placeholder_rejected_990() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let full = "{{date}}{{period}}{{build_line}}{{summary}}{{series}}{{fields}}{{findings}}{{limits}}{{progress}}{{comment}}{{sources}}";
+        let ok = dir.join("ok.md");
+        fs::write(&ok, full).unwrap();
+        assert!(load_report_template(&ok, &dir.join("none.md")).is_ok());
+        let unknown = dir.join("unknown.md");
+        fs::write(&unknown, format!("{full}{{{{bogus}}}}")).unwrap();
+        assert!(load_report_template(&unknown, &dir.join("none.md")).is_err());
+        let missing = dir.join("missing.md");
+        fs::write(&missing, full.replace("{{comment}}", "")).unwrap();
+        assert!(load_report_template(&missing, &dir.join("none.md")).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

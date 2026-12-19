@@ -113,11 +113,16 @@ fn main() -> ExitCode {
         "auto-build" => auto_build::run(rest),
         "supply-chain-check" => supply_chain::run(rest),
         "-h" | "--help" => {
+            // 최상위 디스패처도 -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
             usage();
-            0
+            if rest.is_empty() { 0 } else { 2 }
         }
         other => {
-            eprintln!("알 수 없는 명령: {other}");
+            let escaped: String = other
+                .chars()
+                .map(|c| if c.is_control() { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() })
+                .collect();
+            eprintln!("알 수 없는 명령: {escaped}");
             usage();
             2
         }

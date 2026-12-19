@@ -54,24 +54,55 @@ pub struct Entry {
     pub len: u64,
     /// 파일 종류별 변경 판단에는 쓰지 않는다(디렉터리·링크는 해시만, 파일은 해시·길이).
     pub mtime: u128,
+    /// 파일 권한(유닉스). 실행 비트만 바뀐 변경도 드러나게 한다 (#870).
+    pub mode: u32,
 }
 
+#[allow(dead_code)]
 impl Entry {
     fn file(hash: u64, len: u64, mtime: u128) -> Self {
-        Entry { kind: Kind::File, hash, len, mtime }
+        Entry {
+            kind: Kind::File,
+            hash,
+            len,
+            mtime,
+            mode: 0,
+        }
     }
     fn dir() -> Self {
-        Entry { kind: Kind::Dir, hash: 0, len: 0, mtime: 0 }
+        Entry {
+            kind: Kind::Dir,
+            hash: 0,
+            len: 0,
+            mtime: 0,
+            mode: 0,
+        }
     }
     fn symlink(hash: u64, len: u64) -> Self {
-        Entry { kind: Kind::Symlink, hash, len, mtime: 0 }
+        Entry {
+            kind: Kind::Symlink,
+            hash,
+            len,
+            mtime: 0,
+            mode: 0,
+        }
     }
     fn special(kind: Kind) -> Self {
-        Entry { kind, hash: 0, len: 0, mtime: 0 }
+        Entry {
+            kind,
+            hash: 0,
+            len: 0,
+            mtime: 0,
+            mode: 0,
+        }
     }
     /// 내용이 같은지만 본다(mtime 은 무시).
     fn same_content(&self, other: &Entry) -> bool {
-        self.kind == other.kind && self.hash == other.hash && self.len == other.len
+        // 실행 비트(mode)만 바뀐 변경도 흡수하지 않는다 (#990 리뷰).
+        self.kind == other.kind
+            && self.hash == other.hash
+            && self.len == other.len
+            && self.mode == other.mode
     }
 }
 
@@ -127,6 +158,7 @@ fn encode_component(name: &OsStr) -> String {
 }
 
 /// 루트 기준 상대 경로를 `/` 로 이은 키. 유닉스에서 이름 속 `\` 는 그대로 둔다(경로 구분자 오인 방지).
+#[allow(dead_code)]
 fn rel_key(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let mut parts: Vec<String> = Vec::new();
@@ -149,31 +181,99 @@ fn is_excluded_dir(name: &str, at_root: bool, path: &Path) -> bool {
             return true;
         }
         if name == "target" {
-            return BUILD_OUTPUT_MARKERS
-                .iter()
-                .any(|m| path.join(m).exists());
+            return BUILD_OUTPUT_MARKERS.iter().any(|m| path.join(m).exists());
         }
     }
     false
 }
 
+/// 파일 권한 비트(유닉스). 그 밖의 플랫폼은 0.
+fn mode_of(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// 심볼릭 링크가 디렉터리를 가리킬 때 그 안 파일들의 변화를 해시로 접는다 (#870).
+/// 이름·길이·mtime만이 아니라 파일 내용·권한·링크 대상까지 해시하고, 깊이 초과와
+/// 중첩 링크도 침묵 절단하지 않고 표식으로 남긴다 (#990 리뷰).
+fn linked_tree_hash(path: &Path) -> u64 {
+    let mut h = FNV_OFFSET;
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        if depth > 8 {
+            h = content_hash(h, b"!depth-exceeded:");
+            h = content_hash(h, d.as_os_str().as_encoded_bytes());
+            continue;
+        }
+        let canon = fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
+        if !seen.insert(canon) {
+            h = content_hash(h, b"!cycle:");
+            h = content_hash(h, d.as_os_str().as_encoded_bytes());
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&d) else {
+            h = content_hash(h, b"!unreadable");
+            continue;
+        };
+        let mut names: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            let Some(n) = p.file_name() else { continue };
+            h = content_hash(h, n.as_encoded_bytes());
+            let Ok(md) = fs::symlink_metadata(&p) else {
+                h = content_hash(h, b"!no-metadata");
+                continue;
+            };
+                h = content_hash(h, &md.len().to_le_bytes());
+            h = content_hash(h, &mode_of(&md).to_le_bytes());
+            let ft = md.file_type();
+            if ft.is_symlink() {
+                h = content_hash(h, b"!symlink:");
+                match fs::read_link(&p) {
+                    Ok(t) => h = content_hash(h, t.as_os_str().as_encoded_bytes()),
+                    Err(_) => h = content_hash(h, b"!unreadable-link"),
+                    }
+                if fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                    stack.push((p, depth + 1));
+                } else if let Some(fh) = file_content_hash(&p) {
+                    h = content_hash(h, &fh.to_le_bytes());
+                }
+            } else if ft.is_dir() {
+                h = content_hash(h, b"!dir");
+                    stack.push((p, depth + 1));
+            } else if ft.is_file() {
+                match file_content_hash(&p) {
+                    Some(fh) => h = content_hash(h, &fh.to_le_bytes()),
+                    None => h = content_hash(h, b"!unreadable-file"),
+                }
+            } else {
+                h = content_hash(h, b"!other");
+            }
+        }
+    }
+    h
+}
+
 /// 스냅샷을 만들면서 제외한 디렉터리와 읽지 못한 항목을 `notes` 에 모은다.
+/// 깊은 디렉터리에서 재귀 스택이 넘치지 않게 반복 스택으로 훑는다 (#870).
 fn take_snapshot_report(
     root: &Path,
     ignore: &HashSet<String>,
     notes: &mut Vec<String>,
 ) -> Snapshot {
     let mut out = Snapshot::new();
-    fn walk(
-        root: &Path,
-        cur: &Path,
-        depth: usize,
-        ignore: &HashSet<String>,
-        out: &mut Snapshot,
-        notes: &mut Vec<String>,
-    ) {
-        let key_prefix = rel_key(root, cur);
-        let rd = match fs::read_dir(cur) {
+    let mut stack: Vec<(PathBuf, usize, String)> = vec![(root.to_path_buf(), 0, String::new())];
+    while let Some((cur, depth, key_prefix)) = stack.pop() {
+        let rd = match fs::read_dir(&cur) {
             Ok(rd) => rd,
             Err(e) => {
                 if depth > 0 {
@@ -183,7 +283,7 @@ fn take_snapshot_report(
                 } else {
                     notes.push(format!("읽을 수 없는 감시 루트({e})"));
                 }
-                return;
+                continue;
             }
         };
         let mut ents: Vec<PathBuf> = Vec::new();
@@ -194,6 +294,7 @@ fn take_snapshot_report(
             }
         }
         ents.sort();
+        let mut children: Vec<(PathBuf, usize, String)> = Vec::new();
         for p in ents {
             let name_os = match p.file_name() {
                 Some(n) => n.to_os_string(),
@@ -220,14 +321,15 @@ fn take_snapshot_report(
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             if ft.is_symlink() {
-                // 링크 대상 문자열을 기록해 대상 교체·재지정이 보이게 한다.
+                // 링크 대상 문자열과, 디렉터리를 가리키면 그 안 트리의 변화까지 기록한다.
                 match fs::read_link(&p) {
                     Ok(t) => {
                         let raw = t.as_os_str().as_encoded_bytes();
-                        out.insert(
-                            key,
-                            Entry::symlink(hash_bytes(raw), raw.len() as u64),
-                        );
+                        let mut h = hash_bytes(raw);
+                        if fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                            h = content_hash(h, &linked_tree_hash(&p).to_le_bytes());
+                        }
+                        out.insert(key, Entry::symlink(h, raw.len() as u64));
                     }
                     Err(e) => {
                         notes.push(format!("링크 대상을 읽지 못함: {key} ({e})"));
@@ -241,8 +343,14 @@ fn take_snapshot_report(
                     notes.push(format!("제외한 디렉터리: {key}/"));
                     continue;
                 }
-                out.insert(format!("{key}/"), Entry::dir());
-                walk(root, &p, depth + 1, ignore, out, notes);
+                out.insert(
+                    format!("{key}/"),
+                    Entry {
+                        mode: mode_of(&meta),
+                        ..Entry::dir()
+                    },
+                );
+                children.push((p, depth + 1, key));
                 continue;
             }
             if ft.is_file() {
@@ -254,22 +362,44 @@ fn take_snapshot_report(
                 }
                 match file_content_hash(&p) {
                     Some(h) => {
-                        out.insert(key, Entry::file(h, meta.len(), mtime));
+                        out.insert(
+                            key,
+                            Entry {
+                                kind: Kind::File,
+                                hash: h,
+                                len: meta.len(),
+                                mtime,
+                                mode: mode_of(&meta),
+                            },
+                        );
                     }
                     None => {
                         notes.push(format!("읽을 수 없는 파일: {key}"));
-                        out.insert(key, Entry::special(Kind::UnreadableFile));
+                        // 읽을 수 없는 동안에도 크기·수정 시각·권한 변화는 드러나게 한다 (#870).
+                        out.insert(
+                            key,
+                            Entry {
+                                kind: Kind::UnreadableFile,
+                                hash: 0,
+                                len: meta.len(),
+                                mtime,
+                                mode: mode_of(&meta),
+                            },
+                        );
                     }
                 }
                 continue;
             }
             out.insert(key, Entry::special(Kind::Other));
         }
+        for c in children.into_iter().rev() {
+            stack.push(c);
+        }
     }
-    walk(root, root, 0, ignore, &mut out, notes);
     out
 }
 
+#[allow(dead_code)]
 pub fn take_snapshot(root: &Path, ignore: &HashSet<String>) -> Snapshot {
     let mut notes = Vec::new();
     take_snapshot_report(root, ignore, &mut notes)
@@ -384,11 +514,20 @@ fn parse_duration(flag: &str, raw: &str) -> Result<Duration, String> {
         .parse::<f64>()
         .map_err(|_| format!("auto-build: 잘못된 {flag} 값: {raw}"))?;
     if !v.is_finite() || v <= 0.0 {
-        return Err(format!("auto-build: {flag} 은 양의 유한 실수여야 합니다: {raw}"));
+        return Err(format!(
+            "auto-build: {flag} 은 양의 유한 실수여야 합니다: {raw}"
+        ));
     }
     // Duration 이 표현할 수 없는 값(1e30 등)은 감시 루프에서 패닉을 일으키므로 여기서 거부한다.
-    Duration::try_from_secs_f64(v)
-        .map_err(|_| format!("auto-build: {flag} 값이 너무 큽니다: {raw}"))
+    let d = Duration::try_from_secs_f64(v)
+        .map_err(|_| format!("auto-build: {flag} 값이 너무 큽니다: {raw}"))?;
+    // 1e-12 초처럼 0 으로 절삭되는 값은 바쁜 루프를 만든다 (#870).
+    if d < Duration::from_millis(1) {
+        return Err(format!(
+            "auto-build: {flag} 값이 너무 작습니다(1ms 이상): {raw}"
+        ));
+    }
+    Ok(d)
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -397,10 +536,28 @@ pub fn run(args: &[String]) -> i32 {
     let mut debounce = Duration::from_secs_f64(1.5);
     let mut root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut cmd: Vec<String> = Vec::new();
+    let mut seen: HashSet<&'static str> = HashSet::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--once" => { once = true; i += 1; }
+        let flag = args[i].as_str();
+        let canonical: Option<&'static str> = match flag {
+            "--once" => Some("--once"),
+            "--interval" => Some("--interval"),
+            "--debounce" => Some("--debounce"),
+            "--root" => Some("--root"),
+            _ => None,
+        };
+        if let Some(c) = canonical {
+            if !seen.insert(c) {
+                eprintln!("auto-build: 옵션이 여러 번 지정되었습니다: {c}");
+                return 2;
+            }
+        }
+        match flag {
+            "--once" => {
+                once = true;
+                i += 1;
+            }
             "--interval" => {
                 let Some(raw) = args.get(i + 1) else {
                     eprintln!("auto-build: --interval 값이 필요합니다");
@@ -408,7 +565,10 @@ pub fn run(args: &[String]) -> i32 {
                 };
                 match parse_duration("--interval", raw) {
                     Ok(v) => interval = v,
-                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
                 }
                 i += 2;
             }
@@ -419,7 +579,10 @@ pub fn run(args: &[String]) -> i32 {
                 };
                 match parse_duration("--debounce", raw) {
                     Ok(v) => debounce = v,
-                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
                 }
                 i += 2;
             }
@@ -440,10 +603,14 @@ pub fn run(args: &[String]) -> i32 {
                 break;
             }
             "-h" | "--help" => {
-                eprintln!("usage: klaw-tools auto-build [--once] [--interval SEC] [--debounce SEC] [--root DIR] [-- CMD...]");
-                return 0;
+                println!("usage: klaw-tools auto-build [--once] [--interval SEC] [--debounce SEC] [--root DIR] [-- CMD...]");
+                // -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
+                return if args.len() == 1 { 0 } else { 2 };
             }
-            other => { eprintln!("auto-build: 알 수 없는 인자: {other}"); return 2; }
+            other => {
+                eprintln!("auto-build: 알 수 없는 인자: {other}");
+                return 2;
+            }
         }
     }
     if !root.is_dir() {
@@ -477,6 +644,7 @@ fn watch(
     let ignore = HashSet::new();
     let mut notes = Vec::new();
     let mut prev = take_snapshot_report(root, &ignore, &mut notes);
+    let mut shown_once: HashSet<String> = notes.iter().cloned().collect();
     let mut builds = 0usize;
     let mut failures = 0u32;
     let mut prev_during_files: HashSet<String> = HashSet::new();
@@ -488,15 +656,36 @@ fn watch(
     );
     if !notes.is_empty() {
         let shown: Vec<&String> = notes.iter().take(8).collect();
-        println!("== 감시 참고: {}{}", shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; "),
-                 if notes.len() > shown.len() { format!(" 외 {}건", notes.len() - shown.len()) } else { String::new() });
+        println!(
+            "== 감시 참고: {}{}",
+            shown
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+            if notes.len() > shown.len() {
+                format!(" 외 {}건", notes.len() - shown.len())
+            } else {
+                String::new()
+            }
+        );
     }
+    let report_new = |notes: &[String], seen: &mut HashSet<String>| {
+        // 감시 시작 뒤 새로 생긴 읽기 실패·제외 디렉터리 알림도 버리지 않고 보여 준다 (#870).
+        for n in notes {
+            if seen.insert(n.clone()) {
+                println!("== 감시 참고: {n}");
+            }
+        }
+    };
     loop {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return;
         }
         thread::sleep(interval);
-        let cur = take_snapshot(root, &ignore);
+        let mut step_notes = Vec::new();
+        let cur = take_snapshot_report(root, &ignore, &mut step_notes);
+        report_new(&step_notes, &mut shown_once);
         if cur == prev {
             prev_during_files.clear();
             continue;
@@ -508,7 +697,9 @@ fn watch(
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return;
             }
-            let cand = take_snapshot(root, &ignore);
+            let mut notes2 = Vec::new();
+            let cand = take_snapshot_report(root, &ignore, &mut notes2);
+            report_new(&notes2, &mut shown_once);
             if cand == stable {
                 if Instant::now() >= settle_deadline {
                     break;
@@ -537,12 +728,18 @@ fn watch(
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     return;
                 }
-                thread::sleep(interval.min(until.saturating_duration_since(Instant::now())).max(Duration::from_millis(1)));
+                thread::sleep(
+                    interval
+                        .min(until.saturating_duration_since(Instant::now()))
+                        .max(Duration::from_millis(1)),
+                );
             }
             continue;
         }
         failures = 0;
-        let post = take_snapshot(root, &ignore);
+        let mut post_notes = Vec::new();
+        let post = take_snapshot_report(root, &ignore, &mut post_notes);
+        report_new(&post_notes, &mut shown_once);
         prev = next_baseline_after_build(&stable, post, &mut prev_during_files);
     }
 }
@@ -567,7 +764,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn watch_rebuilds_when_source_changes_during_build() {
-        let dir = std::env::temp_dir().join(format!("klaw_autobuild_during_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_during_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("src.txt"), "v1\n").unwrap();
@@ -591,7 +789,10 @@ mod tests {
             None,
         );
         trigger.join().unwrap();
-        assert_eq!(fs::read_to_string(dir.join("count.txt")).unwrap().trim(), "2");
+        assert_eq!(
+            fs::read_to_string(dir.join("count.txt")).unwrap().trim(),
+            "2"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -686,7 +887,11 @@ mod tests {
         fs::write(&a, "a3\n").unwrap();
         let p3 = take_snapshot(&dir, &ignore);
         let next3 = next_baseline_after_build(&p2, p3.clone(), &mut prev_during);
-        assert_eq!(next3.get("a.txt"), p2.get("a.txt"), "A 의 새 편집이 흡수됐다");
+        assert_eq!(
+            next3.get("a.txt"),
+            p2.get("a.txt"),
+            "A 의 새 편집이 흡수됐다"
+        );
         assert_ne!(next3, p3);
 
         let _ = fs::remove_dir_all(&dir);
@@ -695,16 +900,29 @@ mod tests {
     /// 이슈 737: 감시 루프의 `Duration` 이 표현할 수 없는 값은 패닉이 아니라 exit 2 로 거부한다.
     #[test]
     fn oversized_interval_and_debounce_are_rejected_instead_of_panicking() {
-        let dir = std::env::temp_dir().join(format!("klaw_autobuild_bigint_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_bigint_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let root = dir.to_string_lossy().into_owned();
-        for (flag, raw) in [("--interval", "1e30"), ("--debounce", "1e30"), ("--interval", "1e300")] {
+        for (flag, raw) in [
+            ("--interval", "1e30"),
+            ("--debounce", "1e30"),
+            ("--interval", "1e300"),
+        ] {
             let r = root.clone();
             let f = flag.to_string();
             let v = raw.to_string();
             let got = std::panic::catch_unwind(move || {
-                run(&[f, v, "--root".into(), r, "--once".into(), "--".into(), "true".into()])
+                run(&[
+                    f,
+                    v,
+                    "--root".into(),
+                    r,
+                    "--once".into(),
+                    "--".into(),
+                    "true".into(),
+                ])
             });
             assert_eq!(got.ok(), Some(2), "{flag} {raw} 는 exit 2 로 거부해야 한다");
         }
@@ -718,7 +936,8 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("klaw_autobuild_symlink_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_symlink_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("real.txt"), "1").unwrap();
@@ -727,14 +946,26 @@ mod tests {
         fs::write(dir.join(OsStr::from_bytes(b"bad\xffname.txt")), "x").unwrap();
 
         let snap = take_snapshot(&dir, &HashSet::new());
-        assert!(snap.contains_key("link.txt"), "심볼릭 링크가 빠졌다: {:?}", snap.keys());
-        assert!(snap.contains_key("dangling.txt"), "끊긴 링크가 빠졌다: {:?}", snap.keys());
+        assert!(
+            snap.contains_key("link.txt"),
+            "심볼릭 링크가 빠졌다: {:?}",
+            snap.keys()
+        );
+        assert!(
+            snap.contains_key("dangling.txt"),
+            "끊긴 링크가 빠졌다: {:?}",
+            snap.keys()
+        );
         assert_eq!(snap.len(), 4, "이름이 겹쳤다: {:?}", snap.keys());
 
         fs::remove_file(dir.join("link.txt")).unwrap();
         symlink("other.txt", dir.join("link.txt")).unwrap();
         let snap2 = take_snapshot(&dir, &HashSet::new());
-        assert_ne!(snap.get("link.txt"), snap2.get("link.txt"), "링크 대상 교체를 보지 못했다");
+        assert_ne!(
+            snap.get("link.txt"),
+            snap2.get("link.txt"),
+            "링크 대상 교체를 보지 못했다"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -742,7 +973,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn snapshot_keeps_backslash_names_distinct_from_subdirectories() {
-        let dir = std::env::temp_dir().join(format!("klaw_autobuild_backslash_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_backslash_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("a")).unwrap();
         fs::write(dir.join("a/b.txt"), "sub").unwrap();
@@ -777,12 +1009,17 @@ mod tests {
     #[test]
     fn snapshot_records_unreadable_subdirectory_instead_of_treating_it_empty() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("klaw_autobuild_locked_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_locked_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("locked")).unwrap();
         fs::write(dir.join("locked/inside.txt"), "x").unwrap();
         let before = take_snapshot(&dir, &HashSet::new());
-        assert!(before.contains_key("locked/inside.txt"), "{:?}", before.keys());
+        assert!(
+            before.contains_key("locked/inside.txt"),
+            "{:?}",
+            before.keys()
+        );
 
         fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
         let after = take_snapshot(&dir, &HashSet::new());
@@ -799,7 +1036,8 @@ mod tests {
     /// 이슈 737: 소스 트리 안의 `build` 이름 폴더 변경도 보이고, 최상위 빌드 출력은 제외한다.
     #[test]
     fn snapshot_tracks_source_dirs_named_like_build_outputs() {
-        let dir = std::env::temp_dir().join(format!("klaw_autobuild_nested_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_nested_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/build")).unwrap();
         fs::create_dir_all(dir.join("build")).unwrap();
@@ -810,8 +1048,14 @@ mod tests {
         fs::write(dir.join("rust/target/z.bin"), "1").unwrap();
         let snap = take_snapshot(&dir, &HashSet::new());
         assert!(snap.contains_key("src/build/x.txt"), "{:?}", snap.keys());
-        assert!(!snap.contains_key("build/y.txt"), "최상위 빌드 출력은 제외해야 한다");
-        assert!(!snap.contains_key("rust/target/z.bin"), "카고 출력은 제외해야 한다");
+        assert!(
+            !snap.contains_key("build/y.txt"),
+            "최상위 빌드 출력은 제외해야 한다"
+        );
+        assert!(
+            !snap.contains_key("rust/target/z.bin"),
+            "카고 출력은 제외해야 한다"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -852,15 +1096,28 @@ mod tests {
 
     #[test]
     fn run_rejects_missing_root_and_invalid_duration_args() {
-        let missing = std::env::temp_dir().join(format!("klaw_autobuild_no_such_{}", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("klaw_autobuild_no_such_{}", std::process::id()));
         let _ = fs::remove_dir_all(&missing);
         assert_eq!(
-            run(&["--root".into(), missing.to_string_lossy().into_owned(), "--once".into()]),
+            run(&[
+                "--root".into(),
+                missing.to_string_lossy().into_owned(),
+                "--once".into()
+            ]),
             2
         );
         for bad in ["inf", "NaN", "-1", "0", "abc"] {
-            assert_eq!(run(&["--interval".into(), bad.into(), "--once".into()]), 2, "interval={bad}");
-            assert_eq!(run(&["--debounce".into(), bad.into(), "--once".into()]), 2, "debounce={bad}");
+            assert_eq!(
+                run(&["--interval".into(), bad.into(), "--once".into()]),
+                2,
+                "interval={bad}"
+            );
+            assert_eq!(
+                run(&["--debounce".into(), bad.into(), "--once".into()]),
+                2,
+                "debounce={bad}"
+            );
         }
     }
 
@@ -871,9 +1128,113 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(
-            run(&["--root".into(), dir.to_string_lossy().into_owned(), "--once".into(), "--".into()]),
+            run(&[
+                "--root".into(),
+                dir.to_string_lossy().into_owned(),
+                "--once".into(),
+                "--".into()
+            ]),
             2
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tiny_durations_duplicate_options_and_help_extra_args_870() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_args870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for bad in ["1e-12", "0.0001"] {
+            assert_eq!(
+                run(&[
+                    "--interval".into(),
+                    bad.into(),
+                    "--once".into(),
+                    "--root".into(),
+                    dir.to_string_lossy().into_owned()
+                ]),
+                2,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            run(&[
+                "--root".into(),
+                dir.to_string_lossy().into_owned(),
+                "--root".into(),
+                dir.to_string_lossy().into_owned(),
+                "--once".into()
+            ]),
+            2
+        );
+        assert_eq!(run(&["--once".into(), "--once".into()]), 2);
+        assert_eq!(run(&["-h".into(), "extra".into()]), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_change_symlink_dir_and_unreadable_metadata_capture_870() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("klaw_autobuild_meta870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        fs::write(dir.join("real/a.txt"), "one").unwrap();
+        let target = dir.join("target.sh");
+        fs::write(&target, "#!/bin/sh\n").unwrap();
+        let s0 = take_snapshot(&dir, &HashSet::new());
+        #[cfg(unix)]
+        {
+            // 실행 비트만 바꿔도 스냅샷이 달라진다.
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            let s1 = take_snapshot(&dir, &HashSet::new());
+            assert_ne!(s0, s1, "권한 변화를 감지해야 한다");
+        }
+        // 디렉터리를 가리키는 심볼릭 링크 안 파일이 바뀌어도 달라진다.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+            let s2 = take_snapshot(&dir, &HashSet::new());
+            fs::write(dir.join("real/a.txt"), "two-changed").unwrap();
+            let s3 = take_snapshot(&dir, &HashSet::new());
+            assert_ne!(s2, s3, "링크 너머 디렉터리 내용 변화를 감지해야 한다");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn mode_change_and_linked_content_detected_990() {
+        let a = Entry {
+            kind: Kind::File,
+            hash: 1,
+            len: 1,
+            mtime: 0,
+            mode: 0o644,
+        };
+        let b = Entry {
+            mode: 0o755,
+            ..a.clone()
+        };
+        assert!(!a.same_content(&b), "실행 비트 변경은 흡수하지 않는다");
+        assert!(a.same_content(&a.clone()));
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("klaw_ab990_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("real")).unwrap();
+            fs::write(dir.join("real/f.txt"), "aaaa").unwrap();
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+            let h1 = linked_tree_hash(&dir.join("link"));
+            // 같은 길이·같은 이름으로 내용만 바꾼다.
+            fs::write(dir.join("real/f.txt"), "bbbb").unwrap();
+            let h2 = linked_tree_hash(&dir.join("link"));
+            assert_ne!(h1, h2, "링크 트리 내용 변경이 해시에 드러나야 한다");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
