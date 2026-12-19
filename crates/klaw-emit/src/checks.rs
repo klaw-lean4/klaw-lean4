@@ -63,11 +63,11 @@ const SPECIALIS_WHY: &str = "묵시적 특별규정 (요건이 더 구체적인 
 const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)";
 const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)";
 
-/// kfine.LOCAL_ORDINANCE 등과 kfine.LEAN_CONST (출처, 상한 값, Lean 상수)
-const LOCAL_CONSTS: [(&str, &str, &str); 3] = [
-    ("local-ordinance", "10000000", "Local.ordinanceCap"),
-    ("local-facility", "500000", "Local.facilityCap"),
-    ("local-evasion", "5", "Local.evasionTimes"),
+/// kfine.LOCAL_ORDINANCE 등과 kfine.LEAN_CONST (출처, 상한 값, Lean 상수, 배수 여부)
+const LOCAL_CONSTS: [(&str, &str, &str, bool); 3] = [
+    ("local-ordinance", "10000000", "Local.ordinanceCap", false),
+    ("local-facility", "500000", "Local.facilityCap", false),
+    ("local-evasion", "5", "Local.evasionTimes", true),
 ];
 
 /// 렌더링하지 않는 것이 정상인 해소 쌍 사유: 인증서는 certs 목록으로 따로 가고,
@@ -1551,7 +1551,7 @@ fn fine_auths(f: &V) -> R<String> {
             match x.as_str() {
                 // 생산자(klaw-num kfine)가 내는 출처는 지역 상수 셋과 cited·basis-law 뿐이다.
                 // 모르는 이름은 오타로 보고 provenance 소실을 침묵 통과시키지 않는다.
-                Some(t) if LOCAL_CONSTS.iter().any(|(n, _, _)| *n == t) || matches!(t, "cited" | "basis-law") => {
+                Some(t) if LOCAL_CONSTS.iter().any(|(n, _, _, _)| *n == t) || matches!(t, "cited" | "basis-law") => {
                     srcs.insert(t.to_string());
                 }
                 Some(t) => return Err(format!("ValueError: auth_srcs 에 알 수 없는 출처가 있다: {}", t)),
@@ -1561,7 +1561,7 @@ fn fine_auths(f: &V) -> R<String> {
     }
     // 지역 상수 출처가 적혀 있으면 그 값의 근거가 실제로 있어야 한다.
     // 치환 자체는 값과 같은 상수라 명제가 바뀌지 않는다.
-    for (sname, val, _) in LOCAL_CONSTS {
+    for (sname, val, _, _) in LOCAL_CONSTS {
         if srcs.contains(sname) && !auths.iter().any(|c| matches!(c, V::Int(t) if t == val)) {
             return Err(format!("ValueError: auth_srcs 의 {} 에 맞는 근거 값 {} 가 auths 에 없다", sname, val));
         }
@@ -1582,10 +1582,16 @@ fn fine_auths(f: &V) -> R<String> {
             None
         } else {
             unit.and_then(|is_times| {
-                LOCAL_CONSTS.iter().find_map(|(sname, val, lean)| {
-                    let times_const = *sname == "local-evasion";
-                    (srcs.contains(*sname) && t == *val && is_times == times_const).then_some(*lean)
-                })
+                let mut matched = LOCAL_CONSTS
+                    .iter()
+                    .filter(|(sname, val, _, times_const)| {
+                        srcs.contains(*sname) && t == *val && is_times == *times_const
+                    })
+                    .map(|(_, _, lean, _)| *lean);
+                match (matched.next(), matched.next()) {
+                    (Some(lean), None) => Some(lean),
+                    _ => None,
+                }
             })
         };
         o.push(match subst {
@@ -2552,10 +2558,19 @@ mod tests {
             fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"],"unit":"배"}"#)).unwrap(),
             "[10000000]"
         );
-        // 음성: 단위가 미상(null 등)이면 원·배 어느 쪽으로도 단정하지 않는다.
+        // 음성: 단위가 미상(null·모르는 단위 문자열)이면 원·배 어느 쪽으로도 단정하지 않는다.
         assert_eq!(
             fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"],"unit":null}"#)).unwrap(),
             "[10000000]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"],"unit":"만원"}"#)).unwrap(),
+            "[10000000]"
+        );
+        // 음성: 미정 출처(cited)와 배수 상수(local-evasion, "배")가 함께 있어도 치환하지 않는다.
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":5,"auths":[5],"auth_srcs":["cited","local-evasion"],"unit":"배"}"#)).unwrap(),
+            "[5]"
         );
     }
 
