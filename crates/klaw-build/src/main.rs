@@ -2802,7 +2802,13 @@ fn lean_artifacts_ready(out: &Path, cov: &Map<String, Value>) -> bool {
         Ok(rd) => {
             for ent in rd {
                 let Ok(ent) = ent else { return false };
-                if ent.path().extension().and_then(|e| e.to_str()) == Some("lean") {
+                let p = ent.path();
+                // 디렉터리처럼 정규 파일이 아닌 *.lean 항목은 샤드 파일이 아니므로 세지
+                // 않는다. 세면 생산자가 지울 수 없는 항목 때문에 준비 검사가 영원히
+                // 실패해 매 실행 재빌드한다 (#856).
+                if p.extension().and_then(|e| e.to_str()) == Some("lean")
+                    && fs::metadata(&p).map(|md| md.is_file()).unwrap_or(false)
+                {
                     n_shard_files += 1;
                 }
             }
@@ -12750,6 +12756,9 @@ mod tests {
         assert!(!outputs_ready(&dir, false, false, false), "group_size 비표준 키 거부");
         cov_bad(json!({"group_size": {"1": 1, "01": 1}}));
         assert!(!outputs_ready(&dir, false, false, false), "group_size 중복 버킷 키 거부");
+        // "+1"도 비표준 키다. u64 파싱은 선행 +를 허용하므로 표준 십진 표기 대조가 필요하다.
+        cov_bad(json!({"group_size": {"+1": 1}}));
+        assert!(!outputs_ready(&dir, false, false, false), "group_size + 접두 키 거부");
         // 충돌이 있는데 분포가 전부 0이면 절단이다.
         cov_bad(json!({"group_size": {"1": 0}}));
         assert!(!outputs_ready(&dir, false, false, false), "충돌이 있는데 group_size 가 전부 0이면 거부");
@@ -12761,6 +12770,8 @@ mod tests {
         assert!(outputs_ready(&dir, false, false, false), "심볼 키 순서가 뒤섞여도 통과");
         fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"00\": \"p\"}, \"acts\": {\"0\": \"a\"}}").unwrap();
         assert!(!outputs_ready(&dir, false, false, false), "심볼 비표준 키 거부");
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"+0\": \"p\"}, \"acts\": {\"0\": \"a\"}}").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "심볼 + 접두 키 거부");
         fs::write(dir.join("check_symbols.json"), &sym_good).unwrap();
 
         // import 되지 않은 낡은 샤드 파일이 남아 있으면 거부한다 (#856).
@@ -12768,6 +12779,10 @@ mod tests {
         assert!(!outputs_ready(&dir, false, false, false), "낡은 샤드 파일 잔재 거부");
         fs::remove_file(dir.join("lean/KLawC/Shards/S999.lean")).unwrap();
         assert!(outputs_ready(&dir, false, false, false), "낡은 샤드 제거 후 통과");
+        // 정규 파일이 아닌 *.lean 디렉터리는 샤드 파일이 아니므로 거부 사유가 아니다.
+        fs::create_dir(dir.join("lean/KLawC/Shards/Extra.lean")).unwrap();
+        assert!(outputs_ready(&dir, false, false, false), "*.lean 디렉터리는 샤드 파일로 세지 않는다");
+        fs::remove_dir(dir.join("lean/KLawC/Shards/Extra.lean")).unwrap();
 
         // W(과태료) 모듈만 있는 빌드는 checks_mods>0 이어도 두 심볼 표가 빈 객체일 수 있다.
         let conflicts_bak = fs::read(dir.join("conflicts.jsonl")).unwrap();
