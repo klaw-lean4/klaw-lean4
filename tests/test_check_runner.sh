@@ -510,6 +510,13 @@ check_top_config "$top_dir" > /dev/null 2>&1
 [ "$fail" -eq 1 ] || { echo "missing **/target/ in .gitignore was not caught"; exit 1; }
 
 reset_state
+top_dir="$tmp_root/top_gitignore_env"
+top_fixture "$top_dir"
+grep -vx '\.env' "$root/.gitignore" > "$top_dir/.gitignore"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing .env in .gitignore was not caught"; exit 1; }
+
+reset_state
 top_dir="$tmp_root/top_gitattributes"
 top_fixture "$top_dir"
 grep -vx 'ops/ export-ignore' "$root/.gitattributes" > "$top_dir/.gitattributes"
