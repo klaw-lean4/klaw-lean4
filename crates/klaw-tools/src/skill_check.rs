@@ -1222,7 +1222,9 @@ fn strip_html_comments(text: &str) -> String {
         match after.find("-->") {
             Some(end) => rest = &after[end + 3..],
             None => {
-                rest = "";
+                // 닫히지 않은 주석 뒤 본문을 버리면 발산이 가려져 침묵 통과한다
+                // (INV-03/05). 원문 그대로 남겨 비교에서 드러나게 한다.
+                rest = &rest[start..];
                 break;
             }
         }
@@ -1644,6 +1646,34 @@ mod tests {
             errs.iter()
                 .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
             "diverged bodies must fail: {errs:?}"
+        );
+
+        // 미닫힘 HTML 주석 뒤의 발산이 가려져 침묵 통과하면 안 된다 (INV-03/05).
+        write_skill(
+            &dir,
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: test\n---\n\n# 제목\n\n본문 공통\n\n<!-- 닫히지 않은 주석\n스킬에만 있는 본문\n",
+        );
+        fs::write(dir.join("docs/BRAINSTORMING.md"), "# 제목\n\n본문 공통\n").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
+            "unclosed comment must not hide divergence: {errs:?}"
+        );
+
+        // 음성 대조: 닫힌 주석 차이는 여전히 무시된다.
+        write_skill(
+            &dir,
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: test\n---\n\n# 제목\n\n본문 공통\n\n<!-- 닫힌 주석 -->\n",
+        );
+        let errs = check(&dir);
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
+            "closed comment difference must pass: {errs:?}"
         );
 
         // docs 문서가 없어도 실패해야 한다.
