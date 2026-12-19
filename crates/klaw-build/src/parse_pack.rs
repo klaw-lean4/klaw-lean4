@@ -496,4 +496,32 @@ mod tests {
         assert_eq!(store.get(&sha).unwrap(), b"version-19");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stage0_repro_corrupt_pack_self_heals_on_reput() {
+        // 반례 (검증자 A Blocking 3): blob 이 깨져 get 이 None(Miss)인 엔트리를 같은 바이트로 다시 put_batch 했을 때
+        // raw_sha 가 같다는 이유로 기록을 건너뛰어 영구 손상 상태로 남으면 안 됨.
+        let dir = mk_tmp("self_heal");
+        let store = ParsePackStore::new(dir.clone());
+        let sha = "ab".repeat(32);
+        let payload = b"{\"id\":\"0001\",\"name\":\"test\"}".to_vec();
+        store.put_batch(&[(sha.clone(), payload.clone())]).unwrap();
+
+        let bpath = store.bucket_path(0xab);
+        let mut raw = fs::read(&bpath).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&bpath, &raw).unwrap();
+        assert!(store.get(&sha).is_none(), "corrupted blob must miss");
+
+        // 재파싱 후 동일 payload 재기록 시 자기치유되어 get 이 복구되어야 함
+        store.put_batch(&[(sha.clone(), payload.clone())]).unwrap();
+        let recovered = store.get(&sha);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            recovered.as_deref(),
+            Some(payload.as_slice()),
+            "put_batch must self-heal a corrupted blob record even when raw_sha matches stale index"
+        );
+    }
 }

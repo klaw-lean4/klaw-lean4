@@ -15322,4 +15322,35 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stage0_repro_pr1_buildsig_collisions_comment_shadow_and_char_brace() {
+        use super::buildsig;
+
+        // 반례 1: 구두점 토큰 경계 접힘 (`a && b` vs `a & &b`)
+        assert_ne!(
+            buildsig::strip_rust_for_hash("fn f(a: bool, b: bool) -> bool { a && b }"),
+            buildsig::strip_rust_for_hash("fn f(a: bool, b: bool) -> bool { a & &b }"),
+            "`&&` vs `& &` must not collapse to identical normalized hash input"
+        );
+
+        // 반례 2: 주석 속 `fn skeleton(` 그림자 및 본문 내 문자 리터럴 `'}'` 조기 절단 금지
+        let fn_v1 = "// 예시: fn skeleton(fake: u32) { 0 }\nfn skeleton(c: char) -> u32 {\n    if c == '}' { return 1; }\n    10\n}";
+        let fn_v2 = "// 예시: fn skeleton(fake: u32) { 0 }\nfn skeleton(c: char) -> u32 {\n    if c == '}' { return 1; }\n    20\n}";
+        let ex1 = buildsig::extract_fn_normalized(fn_v1, &["skeleton"]).unwrap();
+        let ex2 = buildsig::extract_fn_normalized(fn_v2, &["skeleton"]).unwrap();
+        assert_ne!(
+            ex1, ex2,
+            "comment-shadowed `fn skeleton(` or `'}}'` char literal must not hide tail logic changes"
+        );
+
+        // 반례 3: 중첩 객체의 `rev` 가 최상위 저장소 `rev` 보다 먼저 있을 때 오인 금지
+        let nested_lock = r#"{"schema":1,"repos":{"klaw-ingest":{"meta":{"rev":"WRONG_NESTED"},"rev":"REAL_TOP_REV"}}}"#;
+        let revs = buildsig::parse_repos_lock_revs(nested_lock).unwrap();
+        assert_eq!(
+            revs.get("klaw-ingest").map(String::as_str),
+            Some("REAL_TOP_REV"),
+            "nested `rev` field must not shadow top-level repo `rev`"
+        );
+    }
 }
