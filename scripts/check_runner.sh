@@ -32,6 +32,10 @@ wait_checks() {
   if [ "$pending_count" -gt 0 ]; then
     for i in "${!pending_pids[@]}"; do
       wait "${pending_pids[$i]}" || :
+      # 리더가 강제 종료돼 후손만 남은 경우까지 그룹째 정리한다 (#917).
+      if _check_group_has_live "${pending_pids[$i]}" 0; then
+        _check_terminate_group "${pending_pids[$i]}"
+      fi
       if [ -r "${pending_statuses[$i]}" ] && read -r rc elapsed < "${pending_statuses[$i]}" \
         && [[ "$rc" =~ ^[0-9]+$ ]] && [[ "$elapsed" =~ ^[0-9]+$ ]]; then
         :
@@ -59,6 +63,128 @@ wait_checks() {
   pending_count=0
 }
 
+# 프로세스 그룹에 살아 있는(좀비 제외) 구성원이 남았는지 본다 (#917).
+# $1=pgid, $2=제외할 pid(작업 리더 자신 등, 기본 0). /proc 가 없으면 그룹 존재
+# 확인으로 폴백한다(그 경우 제외 pid 만 남은 그룹도 살아 있다고 볼 수 있다).
+_check_group_has_live() {
+  local pgid=$1 exclude=${2:-0} d pid stat rest state pgrp
+  if [ -d /proc ]; then
+    for d in /proc/[0-9]*; do
+      pid=${d#/proc/}
+      [ "$pid" = "$exclude" ] && continue
+      { stat=$(<"$d/stat"); } 2>/dev/null || continue
+      # comm 은 괄호 안에 공백·괄호를 품을 수 있어 마지막 ') ' 뒤부터 읽는다:
+      # state ppid pgrp ...
+      rest=${stat##*) }
+      state=${rest%% *}
+      rest=${rest#* }
+      rest=${rest#* }
+      pgrp=${rest%% *}
+      if [ "$pgrp" = "$pgid" ]; then
+        case "$state" in
+          Z|X) ;;
+          *) return 0 ;;
+        esac
+      fi
+    done
+    return 1
+  fi
+  kill -0 -- "-$pgid" 2>/dev/null
+}
+
+# 그룹에 살아 있는 구성원 pid 목록을 공백으로 이어 출력한다 (#917).
+# $1=pgid, $2=제외할 pid. 명령 치환 서브셸 자신도 제외한다.
+_check_group_live_pids() {
+  local pgid=$1 exclude=${2:-0} d pid stat rest state pgrp out=""
+  if [ -d /proc ]; then
+    for d in /proc/[0-9]*; do
+      pid=${d#/proc/}
+      [ "$pid" = "$exclude" ] && continue
+      [ "$pid" = "${BASHPID:-0}" ] && continue
+      { stat=$(<"$d/stat"); } 2>/dev/null || continue
+      rest=${stat##*) }
+      state=${rest%% *}
+      rest=${rest#* }
+      rest=${rest#* }
+      pgrp=${rest%% *}
+      if [ "$pgrp" = "$pgid" ]; then
+        case "$state" in
+          Z|X) ;;
+          *) out="$out $pid" ;;
+        esac
+      fi
+    done
+    printf '%s\n' "${out# }"
+    return 0
+  fi
+  printf '\n'
+}
+
+# 그룹이 빌 때까지 최대 $3*0.1초 기다린다 (#917).
+_check_wait_group_gone() {
+  local pgid=$1 exclude=${2:-0} tries=${3:-20} i
+  for ((i = 0; i < tries; i++)); do
+    _check_group_has_live "$pgid" "$exclude" || return 0
+    sleep 0.1
+  done
+  ! _check_group_has_live "$pgid" "$exclude"
+}
+
+# 작업 리더 pid 로 신호를 보낸다. 리더가 자기 그룹의 리더일 때만 그룹 전체에
+# 보내고, 아니면(남의 그룹에 속한 pid) 그 pid 에만 보낸다 (#917).
+_check_kill_job() {
+  local pid=$1 sig=$2 stat rest pgrp
+  if [ -r "/proc/$pid/stat" ]; then
+    { stat=$(<"/proc/$pid/stat"); } 2>/dev/null || stat=""
+    if [ -n "$stat" ]; then
+      rest=${stat##*) }
+      rest=${rest#* }
+      rest=${rest#* }
+      pgrp=${rest%% *}
+      if [ "$pgrp" != "$pid" ]; then
+        kill -"$sig" "$pid" 2>/dev/null || :
+        return 0
+      fi
+    fi
+  fi
+  # 리더가 이미 죽었어도 같은 그룹의 후손이 남을 수 있어 그룹 신호를 먼저 시도한다.
+  kill -"$sig" -- "-$pid" 2>/dev/null || kill -"$sig" "$pid" 2>/dev/null || :
+}
+
+# 그룹에 TERM 을 보내고 유예 뒤에도 남으면 KILL 한다 (#917).
+_check_terminate_group() {
+  local pid=$1
+  _check_kill_job "$pid" TERM
+  if ! _check_wait_group_gone "$pid" 0 20; then
+    _check_kill_job "$pid" KILL
+    _check_wait_group_gone "$pid" 0 20 || :
+  fi
+}
+
+# 대기 중인 백그라운드 검사를 모두 끝내고 임시 파일을 지운다 (#917).
+# 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다. 각 작업은 queue_check 가
+# 자기 프로세스 그룹으로 띄우므로, 그룹 TERM→유예→KILL 로 후손까지 정리한다.
+abort_pending_checks() {
+  local i pid
+  for i in "${!pending_pids[@]}"; do
+    _check_kill_job "${pending_pids[$i]}" TERM
+  done
+  for i in "${!pending_pids[@]}"; do
+    pid=${pending_pids[$i]}
+    if ! _check_wait_group_gone "$pid" 0 20; then
+      _check_kill_job "$pid" KILL
+      _check_wait_group_gone "$pid" 0 20 || :
+    fi
+    wait "$pid" 2>/dev/null || :
+    rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
+  done
+  pending_names=()
+  pending_pids=()
+  pending_logs=()
+  pending_statuses=()
+  pending_count=0
+}
+
 queue_check() {
   local name=${1:-} log status base_dir jobs
   if [ "$#" -lt 2 ] || [ -z "$name" ]; then
@@ -72,20 +198,80 @@ queue_check() {
     record_failure "check_jobs 는 양의 정수여야 합니다 (현재: $jobs)"
     jobs=1
   fi
+  # 선택 시간 제한(초). 비어 있으면 제한 없음 (#917).
+  local timeout_s=${check_job_timeout:-}
+  if [ -n "$timeout_s" ]; then
+    if ! [[ "$timeout_s" =~ ^[1-9][0-9]*$ ]]; then
+      record_failure "check_job_timeout 는 양의 정수여야 합니다 (현재: $timeout_s)"
+      return 1
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+      record_failure "$name: check_job_timeout 을 쓰려면 timeout 명령이 필요합니다"
+      return 1
+    fi
+  fi
   if ! log=$(mktemp "$base_dir/check-log.XXXXXX") || ! status=$(mktemp "$base_dir/check-status.XXXXXX"); then
     rm -f "${log:-}" "${status:-}"
     record_failure "$name: 임시 로그 파일 생성 실패"
     return 1
   fi
   check_counter=$((check_counter + 1))
+  # 작업을 자기 프로세스 그룹으로 띄워 abort·타임아웃 때 후손까지 신호가 닿게
+  # 한다 (#917). set -m 인 동안 백그라운드 작업이 새 그룹 리더가 되고, 호출자의
+  # 모니터 모드는 원래대로 되돌린다. 셸 함수 명령도 그대로 실행할 수 있다.
+  local was_monitor=0 job_pid
+  case $- in
+    *m*) was_monitor=1 ;;
+  esac
+  set -m
   (
-    local started=$SECONDS rc
-    if "$@" > "$log" 2>&1; then rc=0; else rc=$?; fi
+    # 호출자의 정리 트랩이 작업 서브셸에서 실행되지 않게 지운다 (#917).
+    trap - EXIT INT TERM HUP
+    local started=$SECONDS rc leader=${BASHPID:-$$}
+    if [ -n "$timeout_s" ]; then
+      # --foreground 가 없으면 timeout 이 명령을 별도 프로세스 그룹으로 띄워
+      # 그룹 정리가 후손에 닿지 않는다. 같은 그룹에 두고, 직접 자식에게만 가는
+      # timeout 신호 뒤의 후손 정리는 아래 그룹 TERM→KILL 이 맡는다 (#917).
+      timeout --foreground --kill-after=2 "$timeout_s" "$@" > "$log" 2>&1 < /dev/null
+      rc=$?
+    elif "$@" > "$log" 2>&1; then
+      rc=0
+    else
+      rc=$?
+    fi
+    # 명령이 끝났어도 같은 그룹에 후손이 남으면 정리한다. timeout 은 직접 자식에게만
+    # 신호를 보내므로, TERM 무시 후손은 여기서 그룹 TERM→유예→KILL 로 끊는다 (#917).
+    if _check_group_has_live "$leader" "$leader"; then
+      trap '' TERM
+      kill -TERM -- "-$leader" 2>/dev/null || :
+      if ! _check_wait_group_gone "$leader" "$leader" 20; then
+        if [ ! -d /proc ]; then
+          # 후손 pid 를 가릴 수 없는 환경에서는 상태를 먼저 기록하고 그룹째 끊는다.
+          printf '%s %s\n' "$rc" "$((SECONDS - started))" > "$status"
+          kill -KILL -- "-$leader" 2>/dev/null || :
+          exit "$rc"
+        fi
+        # 리더까지 KILL 하면 부모 셸이 작업 종료 알림을 찍으므로, 남은 후손
+        # pid 만 골라 KILL 한다. 그 사이 새로 생긴 후손은 반복해 확인한다.
+        local attempt leftover_pids
+        for attempt in 1 2 3; do
+          leftover_pids=$(_check_group_live_pids "$leader" "$leader")
+          [ -n "$leftover_pids" ] || break
+          # shellcheck disable=SC2086
+          kill -KILL $leftover_pids 2>/dev/null || :
+          _check_wait_group_gone "$leader" "$leader" 20 && break
+        done
+      fi
+    fi
     printf '%s %s\n' "$rc" "$((SECONDS - started))" > "$status"
     exit "$rc"
   ) &
+  job_pid=$!
+  if [ "$was_monitor" -eq 0 ]; then
+    set +m
+  fi
   pending_names+=("$name")
-  pending_pids+=("$!")
+  pending_pids+=("$job_pid")
   pending_logs+=("$log")
   pending_statuses+=("$status")
   pending_count=$((pending_count + 1))
@@ -365,7 +551,7 @@ check_top_config() {
   if [ ! -s "$gitignore" ]; then
     fail_top ".gitignore 가 없거나 비어 있음"
   else
-    for pat in '**/target/' '.env' '.env.*' '!.env.example'; do
+    for pat in '**/target/' '.env' '.env.*' '!.env.example' '.klaw-emit.lock'; do
       if ! grep -Fqx -- "$pat" "$gitignore"; then
         fail_top ".gitignore 에 '$pat' 규칙이 없음"
       fi
@@ -387,7 +573,8 @@ check_top_config() {
       "crates/klaw-build/target/" \
       ".env" \
       ".env.local" \
-      "crates/klaw-build/.env.local"; do
+      "crates/klaw-build/.env.local" \
+      "lean/.klaw-emit.lock"; do
       git -C "$root" check-ignore -q "$ignored_path" \
         || fail_top "최상위 .gitignore: $ignored_path 가 무시되지 않음"
     done

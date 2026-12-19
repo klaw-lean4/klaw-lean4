@@ -493,7 +493,9 @@ fn run_command(cmd: &[String], cwd: &Path) -> i32 {
     if cmd == ["bash", "scripts/check.sh"] && std::env::var_os("CHECK_JOBS").is_none() {
         c.env("CHECK_JOBS", "4");
     }
-    let (code, detail) = match c.status() {
+    // 부모가 종료 신호를 받으면 자기 프로세스 그룹의 손자까지 끊는다 (#917).
+    let _stop_handlers = crate::child_group::install_stop_handlers();
+    let (code, detail) = match crate::child_group::run(&mut c) {
         Ok(st) => status_code(&st),
         Err(e) => {
             eprintln!("== 오류: 명령 실행 실패 ({}): {e}", cmd[0]);
@@ -624,6 +626,10 @@ pub fn run(args: &[String]) -> i32 {
         return run_command(&cmd, &root);
     }
     watch(&root, &cmd, interval, debounce, None, None);
+    let sig = crate::child_group::stop_signal();
+    if sig != 0 {
+        return 128 + sig;
+    }
     0
 }
 
@@ -710,6 +716,9 @@ fn watch(
             }
         }
         let code = run_command(cmd, root);
+        if crate::child_group::stop_signal() != 0 {
+            return;
+        }
         builds += 1;
         if max_builds.is_some_and(|max| builds >= max) {
             return;

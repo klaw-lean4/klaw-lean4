@@ -16,6 +16,7 @@
 
 mod audit_candidates;
 mod auto_build;
+mod child_group;
 mod commit_authors;
 mod compare_build;
 mod corpus_summary;

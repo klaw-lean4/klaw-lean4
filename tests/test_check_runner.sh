@@ -524,4 +524,95 @@ check_top_config "$top_dir" > /dev/null 2>&1
 [ "$fail" -eq 1 ] || { echo "missing ops/ export-ignore in .gitattributes was not caught"; exit 1; }
 reset_state
 
+# #917: 선택 시간 제한 초과와 abort 정리.
+(
+  set -uo pipefail
+  sub_tmp=$(mktemp -d) || exit 1
+  tmp_root=$sub_tmp
+  trap 'rm -rf "$sub_tmp"' EXIT
+  fail=0
+  failures=()
+  record_failure() { fail=1; failures+=("$*"); }
+  check_jobs=2
+  source "$root/scripts/check_runner.sh"
+  check_job_timeout=1
+  started=$SECONDS
+  queue_check "slow check" bash -c 'sleep 5 & wait'
+  wait_checks
+  [ "$fail" -eq 1 ] || { echo "timeout check did not fail"; exit 1; }
+  printf '%s\n' "${failures[@]}" | grep -q 'slow check (exit 124)' \
+    || { echo "unexpected timeout failure: ${failures[*]}"; exit 1; }
+  [ $((SECONDS - started)) -lt 4 ] || { echo "timeout check took too long"; exit 1; }
+
+  fail=0
+  failures=()
+  check_job_timeout=bad
+  if queue_check "bad timeout" true; then echo "non-numeric timeout was accepted"; exit 1; fi
+  [ "$fail" -eq 1 ] || { echo "bad timeout was not recorded"; exit 1; }
+
+  fail=0
+  failures=()
+  unset check_job_timeout
+  queue_check "abort me" bash -c 'sleep 30 & wait'
+  abort_pending_checks
+  [ "${pending_count:-0}" -eq 0 ] || { echo "pending checks not cleared"; exit 1; }
+  [ "$fail" -eq 0 ] || { echo "abort recorded a failure: ${failures[*]}"; exit 1; }
+  for leftover in "$sub_tmp"/*; do
+    case "$leftover" in
+      *check-log.*|*check-status.*) echo "abort left temp file: $leftover"; exit 1 ;;
+    esac
+  done
+
+  # #917 대조: TERM 을 무시하는 후손도 abort·타임아웃 뒤에 남으면 안 된다.
+  pid_dead() {
+    local stat rest state
+    if [ -r "/proc/$1/stat" ]; then
+      { stat=$(<"/proc/$1/stat"); } 2>/dev/null || return 0
+      rest=${stat##*) }
+      state=${rest%% *}
+      [ "$state" = "Z" ] || [ "$state" = "X" ]
+    else
+      ! kill -0 "$1" 2>/dev/null
+    fi
+  }
+  wait_pidfile() {
+    local i
+    for i in $(seq 1 50); do
+      [ -s "$1" ] && return 0
+      sleep 0.1
+    done
+    return 1
+  }
+  assert_grandchild_dead() {
+    local label=$1 pidfile=$2 pid
+    pid=$(<"$pidfile")
+    if ! pid_dead "$pid"; then
+      kill -KILL "$pid" 2>/dev/null || :
+      echo "$label left TERM-ignoring grandchild alive (pid $pid)"
+      exit 1
+    fi
+  }
+
+  fail=0
+  failures=()
+  queue_check "abort term-ignoring" bash -c \
+    '(trap "" TERM; exec sleep 30) & echo $! > "$1"; wait' _ "$sub_tmp/abort_gc.pid"
+  wait_pidfile "$sub_tmp/abort_gc.pid" || { echo "abort grandchild pidfile missing"; exit 1; }
+  abort_pending_checks
+  [ "${pending_count:-0}" -eq 0 ] || { echo "pending checks not cleared after abort"; exit 1; }
+  assert_grandchild_dead "abort_pending_checks" "$sub_tmp/abort_gc.pid"
+
+  fail=0
+  failures=()
+  check_job_timeout=1
+  queue_check "timeout term-ignoring" bash -c \
+    '(trap "" TERM; exec sleep 30) & echo $! > "$1"; wait' _ "$sub_tmp/timeout_gc.pid"
+  wait_checks
+  [ "$fail" -eq 1 ] || { echo "term-ignoring timeout check did not fail"; exit 1; }
+  printf '%s\n' "${failures[@]}" | grep -q 'timeout term-ignoring (exit 124)' \
+    || { echo "unexpected term-ignoring timeout failure: ${failures[*]}"; exit 1; }
+  assert_grandchild_dead "queue_check timeout" "$sub_tmp/timeout_gc.pid"
+  unset check_job_timeout
+) || exit 1
+
 echo "check runner mutations ok"

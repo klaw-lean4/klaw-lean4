@@ -39,6 +39,30 @@ export PATH="$CARGO_HOME/bin:$ELAN_HOME/bin:$PATH"
 say() { printf '== %s\n' "$*"; }
 die() { printf '설치 실패: %s\n' "$*" >&2; exit 1; }
 
+# 내려받은 설치 스크립트·자산 임시 파일/디렉터리는 오류·신호에서도 남기지 않는다 (#917).
+tmp=""
+elan_dir=""
+cleanup_install_tmp() {
+  local st=$?
+  if [ -n "$tmp" ]; then
+    if ! rm -f -- "$tmp"; then
+      echo "설치 실패: 임시 파일 삭제 실패: $tmp" >&2
+      [ "$st" -eq 0 ] && st=1
+    fi
+  fi
+  if [ -n "$elan_dir" ]; then
+    if ! rm -rf -- "$elan_dir"; then
+      echo "설치 실패: 임시 디렉터리 삭제 실패: $elan_dir" >&2
+      [ "$st" -eq 0 ] && st=1
+    fi
+  fi
+  exit "$st"
+}
+trap cleanup_install_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 [ "$(uname -s)" = Linux ] || die "이 판은 리눅스만 지원합니다 (지금: $(uname -s))"
 
 toolchains() {

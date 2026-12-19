@@ -4,6 +4,30 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# 백그라운드 검사 정리(abort_pending_checks)를 신호·EXIT 경로에서 쓸 수 있게
+# 라이브러리를 불러온다 (#917). queue_check 자체의 실사용처는 아직 테스트뿐이며,
+# 이 연결은 대기 중 검사가 있을 때 후손까지 정리하는 안전망이다.
+# shellcheck disable=SC1091
+source "$ROOT/scripts/check_runner.sh"
+
+# 임시 로그는 오류·신호로 빠지든 항상 정리하고, 정리 실패는 성공으로 덮지 않는다 (#917).
+tmp_log=""
+cleanup_check() {
+  local st=$?
+  abort_pending_checks
+  if [ -n "$tmp_log" ]; then
+    if ! rm -f -- "$tmp_log"; then
+      echo "ERROR: 임시 로그 삭제 실패: $tmp_log" >&2
+      [ "$st" -eq 0 ] && st=1
+    fi
+  fi
+  exit "$st"
+}
+trap cleanup_check EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 echo "[check] 1. bash -n on scripts/"
 for sh in scripts/*.sh; do
   [ -f "$sh" ] && bash -n "$sh"
@@ -34,9 +58,11 @@ fi
 
 echo "[check] 6. Lean build (lean/)"
 if [ -x scripts/lake_gate.sh ]; then
-  LEAN_LOG="$(mktemp)"
-  bash scripts/lake_gate.sh lean "$LEAN_LOG"
-  rm -f "$LEAN_LOG"
+  tmp_log="$(mktemp)" || { echo "ERROR: 임시 로그 생성 실패" >&2; exit 1; }
+  [ -n "$tmp_log" ] && [ -f "$tmp_log" ] || { echo "ERROR: mktemp 가 빈 경로를 냄" >&2; exit 1; }
+  bash scripts/lake_gate.sh lean "$tmp_log"
+  rm -f -- "$tmp_log" || { echo "ERROR: 임시 로그 삭제 실패: $tmp_log" >&2; exit 1; }
+  tmp_log=""
 else
   (cd lean && lake build)
 fi
