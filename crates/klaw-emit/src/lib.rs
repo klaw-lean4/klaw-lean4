@@ -120,8 +120,7 @@ pub(crate) fn stage_output(dst: &Path, text: &str, tag: &str) -> R<Option<PathBu
         Ok(m) if m.file_type().is_symlink() => None,
         Ok(m) if m.file_type().is_file() => {
             let b = fs::read(dst).map_err(ctx)?;
-            let s = std::str::from_utf8(&b).map_err(|e| format!("{}: UnicodeDecodeError: {}", dst.display(), e))?;
-            if universal_newlines(s) == text {
+            if b == text.as_bytes() {
                 return Ok(None);
             }
             Some(masked_permissions(&m.permissions()))
@@ -164,8 +163,7 @@ fn write_if_changed_from(path: &Path, text: &str, first_seq: usize) -> R<bool> {
         Ok(m) if m.file_type().is_symlink() => None,
         Ok(m) if m.file_type().is_file() => {
             let b = fs::read(path).map_err(ctx)?;
-            let s = std::str::from_utf8(&b).map_err(|e| format!("{}: UnicodeDecodeError: {}", path.display(), e))?;
-            if universal_newlines(s) == text {
+            if b == text.as_bytes() {
                 return Ok(false);
             }
             Some(masked_permissions(&m.permissions()))
@@ -3507,16 +3505,34 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         n += 1;
         Ok(())
     })?;
-    // 삭제·확정 구간만 같은 출력의 다른 실행과 직렬화한다 (#917).
-    let _out_lock = lock_output(&out.join("lean"))?;
+    // 삭제·확정 구간만 같은 출력의 다른 실행과 직렬화하고 미완 저널을 먼저 복구한다 (#917, #1018).
+    let lean_root = out.join("lean");
+    let _out_lock = lock_output(&lean_root)?;
+    recover_txns(&lean_root)?;
     if n == 0 {
-        if path_present(&path) {
-            fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => {
+                return Err(format!("{}: 제거 대상이 디렉터리다", path.display()));
+            }
+            Ok(_) => {
+                commit_txn(&[TxnOp::Delete { dst: path.clone() }], &lean_root)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
         }
         return Ok(PenaltyStats { mods: vec![], rows: 0, written: false });
     }
     s.push_str("\nend KLawC.PenaltyTargets\n");
-    let written = write_if_changed(&path, &s)?;
+    let written = match stage_output(&path, &s, "tmp")? {
+        Some(tmp) => {
+            if let Err(e) = commit_txn(&[TxnOp::Place { src: tmp.clone(), dst: path.clone() }], &lean_root) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("PenaltyTargets 확정 실패: {}", e));
+            }
+            true
+        }
+        None => false,
+    };
     Ok(PenaltyStats { mods: vec!["KLawC.PenaltyTargets".into()], rows: n, written })
 }
 
@@ -4035,6 +4051,193 @@ mod tests {
             !out.join("lean").exists(),
             "거부된 실행이 출력 디렉터리를 만들면 안 됨"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1018_all_emit_paths_write_if_changed_b042_isolation_and_stale_cleanup() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_1018_{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+
+        // 128개 법령 버킷(B000..B127) 전부를 1건씩 채우는 법령 ID 집합 생성
+        let mut by_bucket: BTreeMap<u64, String> = BTreeMap::new();
+        let mut cand = 1u64;
+        while by_bucket.len() < LAW_BUCKETS as usize {
+            let id = format!("{cand:06}");
+            let k = V::Str(id.clone()).key().unwrap();
+            let b = hash_bucket(&k, LAW_BUCKETS);
+            by_bucket.entry(b).or_insert(id);
+            cand += 1;
+        }
+        let id_b042 = by_bucket[&42].clone();
+        let id_b000 = by_bucket[&0].clone();
+
+        let write_corpus = |b042_extra_art: bool, with_dates_periods: bool| {
+            let mut laws_buf = String::new();
+            for (&b, id) in &by_bucket {
+                let arts = if b == 42 && b042_extra_art {
+                    "[{\"code\":1000,\"deleted\":false,\"paras\":[]},{\"code\":2000,\"deleted\":false,\"paras\":[]}]"
+                } else {
+                    "[{\"code\":1000,\"deleted\":false,\"paras\":[]}]"
+                };
+                laws_buf.push_str(&format!(
+                    "{{\"id\":\"{id}\",\"name\":\"버킷법{b:03}\",\"kind\":\"법률\",\"sha256\":\"{b:016x}\",\"effective\":\"20260101\",\"context\":false,\"articles\":{arts},\"annexes\":[]}}\n"
+                ));
+            }
+            fs::write(dir.join("laws.jsonl"), laws_buf).unwrap();
+            fs::write(
+                dir.join("refs.jsonl"),
+                format!(
+                    "{{\"status\":\"ok\",\"src\":\"{id_b000}\",\"src_art\":1000,\"dst\":\"{id_b042}\",\"dst_name\":\"버킷법042\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0}}\n"
+                ),
+            )
+            .unwrap();
+            if with_dates_periods {
+                fs::write(
+                    dir.join("faults.jsonl"),
+                    format!(
+                        "{{\"grade\":\"A\",\"kind\":\"invalidDate\",\"law\":\"{id_b000}\",\"art\":1000,\"date\":[2026,2,30],\"msg\":\"없는날\",\"quote\":\"2월 30일\"}}\n                         {{\"grade\":\"B\",\"kind\":\"effectiveDate\",\"form\":\"elapsed\",\"law\":\"{id_b000}\",\"law_name\":\"버킷법000\",\"prom\":[2025,1,1],\"n\":1,\"unit\":\"months\",\"eff\":[2025,3,1],\"first_day_counted\":false,\"msg\":\"시행일오류\"}}\n"
+                    ),
+                )
+                .unwrap();
+            } else {
+                fs::write(dir.join("faults.jsonl"), "").unwrap();
+            }
+        };
+
+        write_corpus(false, true);
+        let st1 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert!(st1.written >= 128);
+
+        let chk_in = dir.join("checks_in");
+        fs::create_dir_all(&chk_in).unwrap();
+        for empty_f in ["conflicts", "certs", "qconf", "typing", "res_pairs", "farkas"] {
+            fs::write(chk_in.join(format!("{empty_f}.jsonl")), "").unwrap();
+        }
+        fs::write(
+            chk_in.join("fines.jsonl"),
+            "{\"amount\":100,\"cap\":200,\"auths\":[200]}\n",
+        )
+        .unwrap();
+        let cst1 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        assert_eq!(cst1.written, 1);
+
+        let pen_rows = dir.join("pen_rows.jsonl");
+        fs::write(
+            &pen_rows,
+            "{\"law_name\":\"버킷법000\",\"art\":1000,\"msg\":\"양상없음\",\"target_mods\":[\"DECL\"]}\n",
+        )
+        .unwrap();
+        let pst1 = emit_penalty_targets(&pen_rows, &out).unwrap();
+        assert!(pst1.written);
+
+        let mut all_mods = st1.mods.clone();
+        all_mods.extend(pst1.mods.clone());
+        all_mods.extend(cst1.mods.clone());
+        let (sh1, sh_w1) = checks::shards(&all_mods, &out).unwrap();
+        assert!(!sh1.is_empty());
+        assert!(sh_w1 >= 2);
+
+        // 모든 방출된 .lean 및 check_symbols.json 의 mtime 을 결정적 과거 시각으로 고정
+        let past_t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let collect_mtimes = |root: &Path| -> BTreeMap<String, std::time::SystemTime> {
+            let mut m = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for ent in fs::read_dir(&d).unwrap().flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace("\\", "/");
+                        m.insert(rel, fs::metadata(&p).unwrap().modified().unwrap());
+                    }
+                }
+            }
+            m
+        };
+        let set_all_mtimes = |root: &Path, t: std::time::SystemTime| {
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for ent in fs::read_dir(&d).unwrap().flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+                    }
+                }
+            }
+        };
+        set_all_mtimes(&out, past_t);
+        let before_mtimes = collect_mtimes(&out);
+        assert!(before_mtimes.contains_key("lean/KLawC/Laws/B042.lean"));
+        assert_eq!(
+            before_mtimes.keys().filter(|k| k.starts_with("lean/KLawC/Laws/B")).count(),
+            128
+        );
+
+        // 음성 대조(INV-10): 단일 버킷 KLawC/Laws/B042.lean 만 수정하고 전 경로 재실행
+        write_corpus(true, true);
+        let st2 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st2.written, 1, "B042.lean 단 1개만 다시 쓰여야 함");
+        let cst2 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        assert_eq!(cst2.written, 0, "무변경 Checks/*.lean 은 0건 쓰여야 함");
+        let pst2 = emit_penalty_targets(&pen_rows, &out).unwrap();
+        assert!(!pst2.written, "무변경 PenaltyTargets.lean 은 덮어쓰지 않아야 함");
+        let (_, sh_w2) = checks::shards(&all_mods, &out).unwrap();
+        assert_eq!(sh_w2, 0, "모듈 목록이 동일한 Shards/*.lean 및 KLawC.lean 은 0건 쓰여야 함");
+
+        let after_mtimes = collect_mtimes(&out);
+        for (rel, &old_mt) in &before_mtimes {
+            let new_mt = after_mtimes[rel];
+            if rel == "lean/KLawC/Laws/B042.lean" {
+                assert!(new_mt > old_mt, "변경된 B042.lean 은 새 mtime 을 가져야 함");
+            } else {
+                assert_eq!(new_mt, old_mt, "무관한 형제 모듈 {rel} 의 mtime 이 변경되면 안 됨");
+            }
+        }
+
+        // 바이트 엄격성 검증(INV-06): CRLF 오염 시 write_if_changed 가 치유하고 이후 재실행은 0건 쓰기
+        let b042_path = out.join("lean/KLawC/Laws/B042.lean");
+        let lf_text = fs::read_to_string(&b042_path).unwrap();
+        let crlf_text = lf_text.replace("\n", "\r\n");
+        fs::write(&b042_path, crlf_text.as_bytes()).unwrap();
+        let st_heal = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st_heal.written, 1, "CRLF 바이트 불일치는 정규 LF 바이트로 다시 쓰여야 함");
+        assert_eq!(fs::read(&b042_path).unwrap(), lf_text.as_bytes());
+        let st_noop = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st_noop.written, 0);
+
+        // 스테일 모듈 정리 검증(INV-07): Dates/Periods/PenaltyTargets 소멸 및 잔재 .lean 원자적 제거
+        fs::write(out.join("lean/KLawC/Laws/B999.lean"), "-- stale law\n").unwrap();
+        fs::write(out.join("lean/KLawC/Checks/Z9999.lean"), "-- stale check\n").unwrap();
+        fs::write(out.join("lean/KLawC/Shards/S999.lean"), "-- stale shard\n").unwrap();
+        write_corpus(true, false);
+        fs::write(&pen_rows, "").unwrap();
+        fs::write(chk_in.join("fines.jsonl"), "").unwrap();
+
+        let st3 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        let cst3 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        let pst3 = emit_penalty_targets(&pen_rows, &out).unwrap();
+        assert!(pst3.mods.is_empty());
+        let mut mods3 = st3.mods.clone();
+        mods3.extend(cst3.mods.clone());
+        let _ = checks::shards(&mods3, &out).unwrap();
+
+        for gone in [
+            "lean/KLawC/Dates.lean",
+            "lean/KLawC/Periods.lean",
+            "lean/KLawC/PenaltyTargets.lean",
+            "lean/KLawC/Laws/B999.lean",
+            "lean/KLawC/Checks/Z9999.lean",
+            "lean/KLawC/Checks/W0000.lean",
+            "lean/KLawC/Shards/S999.lean",
+        ] {
+            assert!(!out.join(gone).exists(), "스테일 모듈 {gone} 이 정리되어야 함");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

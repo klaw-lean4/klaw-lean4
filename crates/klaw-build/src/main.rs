@@ -11,6 +11,7 @@
 mod conv;
 mod kmem;
 mod knpcache;
+mod lean_replay;
 mod parse_pack;
 mod pickle;
 mod pyjson;
@@ -8674,18 +8675,16 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
     }
 
     if replay {
-        let mods = collect_replay_modules(lean_dir, "KLawC");
-        if mods.is_empty() {
-            eprintln!("FAIL({}): replay 할 모듈이 없음 (KLawC/)", lean_dir.display());
-            return 1;
-        }
-        let mut args = vec!["env".to_string(), "leanchecker".to_string(), "KLawC".to_string()];
-        args.extend(mods);
         let replay_log = lean_dir.parent().map(|p| p.join("lake.log.replay"));
-        let (rrc, _) = run_lake_logged(&args, replay_log.as_deref());
+        let rrc = lean_replay::run_replay_cached(
+            lean_dir,
+            &lake_exe,
+            cache_enabled,
+            replay_log.as_deref(),
+            &run_lake_logged,
+        );
         if rrc != 0 {
-            eprintln!("FAIL({}): leanchecker replay 실패 (종료 코드 {rrc})", lean_dir.display());
-            return 1;
+            return rrc;
         }
     }
     if !cache_hit && cache_enabled {
