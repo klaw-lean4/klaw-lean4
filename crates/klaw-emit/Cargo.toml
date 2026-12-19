@@ -2,8 +2,11 @@
 name = "klaw-emit"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
+publish = false
 description = "구조 Lean 모듈 생성 (ksem/klawc.py emit 포팅)"
 license = "Apache-2.0"
+autobins = false
 
 [lib]
 name = "klaw_emit"
@@ -14,9 +17,9 @@ name = "klaw-emit"
 path = "src/main.rs"
 
 [dependencies]
-klaw-norm = { git = "https://github.com/klaw-lean4/klaw-verify", tag = "v0.1.0" }
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
-rayon = "1"
-sha2 = "0.10"
-md-5 = "0.10"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+klaw-norm.workspace = true
+klaw-xml.workspace = true
+rayon.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+regex.workspace = true
