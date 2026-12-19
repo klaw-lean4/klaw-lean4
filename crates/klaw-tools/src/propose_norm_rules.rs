@@ -58,7 +58,11 @@ fn sem_files(build: &Path) -> Result<Vec<PathBuf>, String> {
     for ent in rd {
         let ent = ent.map_err(|e| format!("sem 폴더 항목을 읽지 못함: {e}"))?;
         let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("jsonl") && p.is_file() {
+        let is_meta_file = ent
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with('_'));
+        if !is_meta_file && p.extension().and_then(|s| s.to_str()) == Some("jsonl") && p.is_file() {
             files.push(p);
         }
     }
@@ -172,6 +176,9 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
                     continue;
                 }
             };
+            if r.get("_meta") == Some(&Value::Bool(true)) {
+                continue;
+            }
             let ok = match r.get("ok") {
                 Some(Value::Bool(b)) => *b,
                 _ => {
@@ -2115,6 +2122,33 @@ mod tests {
         write_atomic(&target, "새 내용\n").unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "보존");
         assert_eq!(fs::read_to_string(&target).unwrap(), "새 내용\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sem_files_and_collect_failures_ignore_manifest_and_meta_header_1018() {
+        let root = tmp("manifest_ignore_1018");
+        let build = root.join("build");
+        let work = root.join("work");
+        fs::create_dir_all(build.join("sem")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            build.join("sem/_manifest.jsonl"),
+            "{\"law_id\":\"0001\",\"sem_sha256\":\"aa\",\"rows\":1,\"byte_len\":42}\n{\"_merkle_root\":\"bb\",\"count\":1,\"total_rows\":1,\"total_bytes\":42}\n",
+        )
+        .unwrap();
+        fs::write(
+            build.join("sem/0001.jsonl"),
+            "{\"_meta\":true,\"version\":\"v1\",\"rows\":1}\n{\"law\":\"0001\",\"art\":1000,\"unit\":\"text\",\"text\":\"실패 문장입니다.\",\"ok\":false,\"reason\":\"noPred\"}\n",
+        )
+        .unwrap();
+
+        let files = sem_files(&build).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("0001.jsonl"));
+        let fails = collect_failures(&build, &work).unwrap();
+        assert_eq!(fails.len(), 1);
+        assert_eq!(fails[0].text, "실패 문장입니다.");
         let _ = fs::remove_dir_all(&root);
     }
 }

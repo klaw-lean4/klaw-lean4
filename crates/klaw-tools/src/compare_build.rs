@@ -347,30 +347,161 @@ pub fn compare(old: &Path, new: &Path) -> (usize, usize, Vec<String>) {
     (common, files_compared, bad)
 }
 
+fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
+    let a = walk(old);
+    let b = walk(new);
+    let mut diffs = Vec::new();
+    let mut compared = 0usize;
+
+    let mut problem_rels: BTreeSet<PathBuf> = a.problems.keys().cloned().collect();
+    problem_rels.extend(b.problems.keys().cloned());
+    for rel in problem_rels {
+        let what = match (a.problems.get(&rel), b.problems.get(&rel)) {
+            (Some(ea), Some(eb)) => format!("양쪽: {ea} / {eb}"),
+            (Some(ea), None) => format!("이전: {ea}"),
+            (None, Some(eb)) => format!("새: {eb}"),
+            (None, None) => String::new(),
+        };
+        diffs.push(format!("READ_ERR {} ({what})", rel.display()));
+    }
+
+    let keys: BTreeSet<&PathBuf> = a.entries.keys().chain(b.entries.keys()).collect();
+    let mut ba = vec![0u8; 1 << 16];
+    let mut bb = vec![0u8; 1 << 16];
+    for k in keys {
+        match (a.entries.get(k), b.entries.get(k)) {
+            (Some(_), None) => {
+                if !under_opaque(k, &b.opaque) && !under_opaque(k, &a.opaque) {
+                    diffs.push(format!("ONLY_OLD {}", k.display()));
+                }
+            }
+            (None, Some(_)) => {
+                if !under_opaque(k, &a.opaque) && !under_opaque(k, &b.opaque) {
+                    diffs.push(format!("ONLY_NEW {}", k.display()));
+                }
+            }
+            (Some(Kind::File), Some(Kind::File)) => {
+                compared += 1;
+                let pa = old.join(k);
+                let pb = new.join(k);
+                if !same_mode(&pa, &pb) {
+                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                    continue;
+                }
+                let (Ok(ma), Ok(mb)) = (fs::metadata(&pa), fs::metadata(&pb)) else {
+                    diffs.push(format!("READ_ERR {}", k.display()));
+                    continue;
+                };
+                if ma.len() != mb.len() {
+                    diffs.push(format!("DIFF {}", k.display()));
+                    continue;
+                }
+                let (Ok(mut fa), Ok(mut fb)) = (File::open(&pa), File::open(&pb)) else {
+                    diffs.push(format!("READ_ERR {}", k.display()));
+                    continue;
+                };
+                loop {
+                    let (Some(na), Some(nb)) =
+                        (read_chunk(&mut fa, &mut ba), read_chunk(&mut fb, &mut bb))
+                    else {
+                        diffs.push(format!("READ_ERR {}", k.display()));
+                        break;
+                    };
+                    if na != nb || ba[..na] != bb[..nb] {
+                        diffs.push(format!("DIFF {}", k.display()));
+                        break;
+                    }
+                    if na == 0 {
+                        break;
+                    }
+                }
+            }
+            (Some(Kind::Dir), Some(Kind::Dir)) => {
+                if !a.opaque.contains(k) && !b.opaque.contains(k) && !same_mode(&old.join(k), &new.join(k)) {
+                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                }
+            }
+            (Some(Kind::Symlink), Some(Kind::Symlink)) => {
+                match (fs::read_link(old.join(k)), fs::read_link(new.join(k))) {
+                    (Ok(ta), Ok(tb)) => {
+                        if ta != tb {
+                            diffs.push(format!("LINK_DIFF {}", k.display()));
+                        }
+                    }
+                    _ => diffs.push(format!("READ_ERR {}", k.display())),
+                }
+            }
+            (Some(ka), Some(kb)) if ka == kb => {}
+            _ => diffs.push(format!("TYPE_DIFF {}", k.display())),
+        }
+    }
+    (compared, diffs)
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("-h")
         || args.first().map(String::as_str) == Some("--help")
     {
-        println!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
+        println!("usage: klaw-tools compare-build [--strict-bytes] OLD_OUT NEW_OUT\n  (top-level build_stages.json and .lake are excluded in both modes)");
         // -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
         return if args.len() == 1 { 0 } else { 2 };
     }
-    if args.len() != 2 {
-        eprintln!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
+    let strict_bytes = args.first().map(String::as_str) == Some("--strict-bytes");
+    let paths = if strict_bytes { &args[1..] } else { args };
+    if paths.len() != 2 {
+        eprintln!("usage: klaw-tools compare-build [--strict-bytes] OLD_OUT NEW_OUT");
         return 2;
     }
-    for path in args {
+    for path in paths {
         if !Path::new(path).is_dir() {
             eprintln!("compare-build: 디렉터리가 없음: {path}");
             return 2;
         }
     }
-    let (_common, files_compared, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
+    let old_p = Path::new(&paths[0]);
+    let new_p = Path::new(&paths[1]);
+    if strict_bytes {
+        let co = match fs::canonicalize(old_p) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("compare-build: 경로 정규화 실패 ({}): {e}", paths[0]);
+                return 2;
+            }
+        };
+        let cn = match fs::canonicalize(new_p) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("compare-build: 경로 정규화 실패 ({}): {e}", paths[1]);
+                return 2;
+            }
+        };
+        if co == cn {
+            eprintln!("compare-build: 동일 디렉터리 자기 비교는 금지됩니다 (INV-03): {}", paths[0]);
+            return 2;
+        }
+        let (files_compared, bad) = compare_strict_bytes(old_p, new_p);
+        if files_compared == 0 && bad.is_empty() {
+            eprintln!("compare-build: 비교할 빌드 산출물이 없음: {}, {}", paths[0], paths[1]);
+            return 2;
+        }
+        for b in &bad {
+            println!("{b}");
+        }
+        println!("{files_compared} files compared (strict-bytes), {} differences", bad.len());
+        return if bad.is_empty() {
+            println!("SAME");
+            0
+        } else {
+            println!("DIFFERENT");
+            1
+        };
+    }
+    let (_common, files_compared, bad) = compare(old_p, new_p);
     // 빈 디렉터리·링크만 공통이면 파일 비교가 0건이라 SAME 으로 통과하지 않는다 (INV-03).
     if files_compared == 0 && bad.is_empty() {
         eprintln!(
             "compare-build: 비교할 빌드 산출물이 없음: {}, {}",
-            args[0], args[1]
+            paths[0], paths[1]
         );
         return 2;
     }
@@ -426,6 +557,36 @@ mod tests {
         let (common, _, bad) = compare(&a, &b);
         assert_eq!(common, 3, "state.json·sem/·sem/001.jsonl");
         assert!(bad.is_empty(), "unexpected diffs: {bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_strict_bytes_rejects_self_compare_and_single_byte_diff() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_strict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("out.jsonl"), "hello\n").unwrap();
+        fs::write(b.join("out.jsonl"), "hello\n").unwrap();
+
+        // 동일 디렉터리 자기 비교 차단 (INV-03)
+        assert_eq!(
+            run(&["--strict-bytes".into(), a.to_string_lossy().into_owned(), a.to_string_lossy().into_owned()]),
+            2
+        );
+        // 바이트 동일 통과
+        assert_eq!(
+            run(&["--strict-bytes".into(), a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]),
+            0
+        );
+        // 1바이트 차이 즉시 실패
+        fs::write(b.join("out.jsonl"), "hellO\n").unwrap();
+        assert_eq!(
+            run(&["--strict-bytes".into(), a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]),
+            1
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -765,6 +926,94 @@ mod review990_tests {
             root.join("b").to_string_lossy().into_owned(),
         ]);
         assert_eq!(rc, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage0_repro_strict_bytes_detects_symlink_targets_and_unreadable_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("klaw_cb_stage0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("same.jsonl"), "{\"ok\":1}\n").unwrap();
+        fs::write(b.join("same.jsonl"), "{\"ok\":1}\n").unwrap();
+
+        // 반례 1: 심볼릭 링크 대상이 다르면 strict-bytes 도 차이로 보고해야 함
+        symlink("target_a", a.join("latest")).unwrap();
+        symlink("target_b", b.join("latest")).unwrap();
+        let (_, bad_link) = compare_strict_bytes(&a, &b);
+        assert!(
+            !bad_link.is_empty(),
+            "strict-bytes must not report SAME when symlink targets differ"
+        );
+        fs::remove_file(a.join("latest")).unwrap();
+        fs::remove_file(b.join("latest")).unwrap();
+
+        // 반례 2: 읽을 수 없는 하위 디렉터리(walk problems)를 무시하고 SAME 으로 통과하면 안 됨
+        fs::create_dir_all(a.join("locked")).unwrap();
+        fs::create_dir_all(b.join("locked")).unwrap();
+        fs::write(a.join("locked/secret.txt"), "A").unwrap();
+        fs::write(b.join("locked/secret.txt"), "B").unwrap();
+        fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let (_, bad_perm) = compare_strict_bytes(&a, &b);
+        fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !bad_perm.is_empty(),
+            "strict-bytes must report unreadable subdirectories instead of vacuous SAME"
+        );
+    }
+
+    #[test]
+    fn inv10_strict_bytes_multi_chunk_only_old_new_and_type_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_cb_inv10_multi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        // 1) 64KiB 청크 경계를 넘는 150KiB 대용량 파일 바이트 일치 및 꼬리 1바이트 변이 탐지
+        let mut big_a = vec![b"x"[0]; 150 * 1024];
+        big_a[140_000] = b"A"[0];
+        let mut big_b = big_a.clone();
+        fs::write(a.join("big.bin"), &big_a).unwrap();
+        fs::write(b.join("big.bin"), &big_b).unwrap();
+        assert_eq!(
+            run(&[
+                "--strict-bytes".into(),
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ]),
+            0
+        );
+
+        big_b[140_000] = b"B"[0];
+        fs::write(b.join("big.bin"), &big_b).unwrap();
+        let (cnt, diffs) = compare_strict_bytes(&a, &b);
+        assert_eq!(cnt, 1);
+        assert!(diffs.iter().any(|d| d.starts_with("DIFF ")), "{diffs:?}");
+
+        // 2) ONLY_OLD, ONLY_NEW, TYPE_DIFF 탐지
+        fs::write(b.join("big.bin"), &big_a).unwrap();
+        fs::write(a.join("only_old.txt"), "1").unwrap();
+        fs::write(b.join("only_new.txt"), "2").unwrap();
+        fs::write(a.join("clash"), "file").unwrap();
+        fs::create_dir_all(b.join("clash")).unwrap();
+        let (_, diffs2) = compare_strict_bytes(&a, &b);
+        assert!(diffs2.iter().any(|d| d.contains("ONLY_OLD") && d.contains("only_old.txt")), "{diffs2:?}");
+        assert!(diffs2.iter().any(|d| d.contains("ONLY_NEW") && d.contains("only_new.txt")), "{diffs2:?}");
+        assert!(diffs2.iter().any(|d| d.contains("TYPE_DIFF") && d.contains("clash")), "{diffs2:?}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

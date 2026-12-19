@@ -22,6 +22,7 @@ mod ir_metrics;
 mod ir_report;
 mod make_brand;
 mod mention_audit;
+mod migrate_cache;
 mod propose_norm_rules;
 mod readme_sync;
 mod release_check;
@@ -45,7 +46,8 @@ fn usage() {
            guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]\n\
            guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]\n\
            mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
-           compare-build OLD_OUT NEW_OUT\n\
+           compare-build [--strict-bytes] OLD_OUT NEW_OUT\n\
+           migrate-cache --build <OUT_DIR>\n\
            make-brand <out-dir>\n\
            render-review (--build DIR | --diff OLD NEW) --out FILE [--reviewed JSON]\n\
            ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]\n\
@@ -85,6 +87,7 @@ fn main() -> ExitCode {
         "guide-build" => guide_build::run(rest),
         "mention-audit" => mention_audit::run(rest),
         "compare-build" => compare_build::run(rest),
+        "migrate-cache" => migrate_cache::run(rest),
         "make-brand" => make_brand::run(rest),
         "render-review" => render_review::run(rest),
         "ir-findings" => ir_findings::run(rest),
