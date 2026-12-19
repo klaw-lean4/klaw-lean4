@@ -3,49 +3,47 @@ id: contributing-and-workflow
 order: 16
 lang: ko
 title: 기여와 협업 규칙
-summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
-updated: 2026-12-17
-basis_commit: c47dca262372
+summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙, 아이디어→이슈→PR 흐름, 미션 트랙과 9개 저장소 분할, 브랜치 이름, PR 리뷰와 사람 독점 승인·병합 규칙을 설명합니다.
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
   - docs/agents/README.md
+  - docs/agents/PR_RULES.md
+  - docs/agents/REVIEW_PROTOCOL.md
   - docs/BRAINSTORMING.md
   - docs/REVIEW.md
-  - .github/REVIEW_TEMPLATE.md
+  - .github/PULL_REQUEST_TEMPLATE.md
+  - repos.lock.json
 keywords:
   - 기여
   - 협업
   - 브랜치
   - 리뷰
-  - 자동 머지
+  - 사람 승인
   - LLM 금지
 ---
 
 # 기여와 협업 규칙
 
-klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합니다. 그래서 협업 규칙이 구체적이고, 읽는 사람에 따라 입구가 다릅니다. 사람은 `CONTRIBUTING.md`를, 에이전트는 `AGENTS.md`와 절차서 `docs/agents/`(작업 흐름, 리뷰, 아이디어, 공용 서버, GitHub 글쓰기)를 읽습니다. 실행 파이프라인과 증명에 관한 불변식은 둘에게 같고, 다른 PR 리뷰처럼 의무의 무게가 다른 규칙만 따로 적습니다. 이 장은 그 규칙이 무엇이고 왜 있는지 풀어 설명합니다.
+klaw는 기능별 9개 저장소로 나뉘어 있습니다. 허브(이 저장소, Lean 커널·생성기·오케스트레이터), `klaw-spec`(불변 명세·거버넌스), `klaw-ingest`(수집·XML), `klaw-parser`(문장 파서), `klaw-verify`(검증 엔진), `klaw-store`(스토어·서빙), `klaw-web`(포털·사이트), `klaw-infra`(비공개 운영), `reports`(일일 보고서)입니다. 단계 바이너리는 `repos.lock.json`에 태그·리비전으로 고정해 가져옵니다. 변경은 그 코드를 소유한 저장소에 PR로 보냅니다.
+
+사람 기여자와 여러 AI 에이전트가 함께 작업하므로 협업 규칙이 구체적이고, 읽는 사람에 따라 입구가 다릅니다. 사람은 `CONTRIBUTING.md`를, 에이전트는 `AGENTS.md`와 절차서 `docs/agents/`를 읽습니다. 문서끼리 어긋나는 곳에서는 `AGENTS.md`가 최상위 규범입니다. 예를 들어 `CONTRIBUTING.md`에는 아직 자동 머지와 `opaque` 예외 서술이 남아 있지만, 현행 `AGENTS.md`와 실제 `scripts/check.sh`는 그렇지 않습니다(아래 5절, 11장).
 
 ## 1. Lean 없이 참여하는 세 가지 방법 (`CONTRIBUTING.md`)
 
 1. **발견 사항 검토**: GitHub 이슈에서 `review` 라벨이 붙은 것을 골라 `law.go.kr` 원문과 대조하고 "예/아니오/잘 모르겠음"으로 답합니다(13장 4절).
-2. **오탐 신고**: 도구가 후보로 올렸는데 원문을 보니 아닌 경우 "오탐 신고" 이슈 양식으로 알립니다. 확인되면 `tests/test_regressions.py`에 최소 재현 테스트를 넣어 같은 실수를 막습니다.
+2. **오탐 신고**: 도구가 후보로 올렸는데 원문을 보니 아닌 경우 "오탐 신고" 이슈 양식으로 알립니다. 확인되면 소유 크레이트의 시험(단위 시험 또는 `crates/<크레이트>/tests/` 통합 시험)에 최소 재현 회귀 시험을 넣어 같은 실수를 막습니다.
 3. **해석 모으기**: 한 문장이 여러 뜻으로 읽히면 Discussions에 글을 엽니다. 도구는 해석을 하나로 고르지 않고 가능한 읽기를 모두 매개변수로 남깁니다.
 
 모든 기여는 **공식 자료**(법령 원문, 판례, 헌재결정례, 법령해석례)만 근거로 받으며, 학설과 논문은 받지 않습니다.
 
 ## 2. 왜 실행 파이프라인에 LLM을 넣지 않나
 
-`AGENTS.md` 1번 규칙은 **실행 파이프라인(원문 → 문법 파서 → IR → Lean)에 LLM을 넣지 않는다**는 것입니다. 모순 판정, 등급, 증명, 해소 규칙 어디에도 LLM 출력이 들어가지 않습니다.
+`AGENTS.md`의 절대 금지 사항은 **검증 파이프라인(원문 → 파서 → IR → Lean) 런타임에 LLM을 넣지 않는다**는 것입니다. 모순 판정, 등급, 증명, 해소 규칙 어디에도 LLM 출력이 들어가지 않으며, 같은 입력에서는 언제나 같은 결과가 나옵니다(100% 결정론).
 
-허용되는 쓰임은 딱 하나입니다. 파싱에 **실패한 문장**을 LLM에 주고 정규화 규칙(술어 표, 렉서 규칙, 문법 규칙)의 갱신안을 받는 것입니다. 하지만 LLM의 제안을 사람이 그대로 넣는 것이 아니라 **결정적 게이트**가 검사합니다.
-
-1. 갱신안은 실행 코드가 아니라 **데이터(규칙 표)** 변경이어야 합니다.
-2. 전체 말뭉치를 다시 돌려 파싱률이 떨어지지 않고, **이미 파싱되던 문장의 IR이 바뀌지 않아야** 합니다.
-3. `scripts/check.sh`가 `CHECK OK`여야 합니다.
-4. 받아들인 규칙은 어떤 실패 문장에서 나왔는지 출처를 남깁니다.
-
-일단 규칙이 표에 들어가면, 실행 중에는 언제나 같은 입력에 같은 결과가 나옵니다.
+규칙 표 갱신안을 만드는 도구도 이 원칙을 따릅니다. `klaw-tools propose-norm-rules`는 LLM 호출 옵션을 받으면 거부하고, 읽히는 문장의 어절 빈도표만으로 안을 냅니다. 받아들인 안은 규칙 표(데이터)에 들어가고, 그 뒤 실행은 결정적 코드만으로 돕니다.
 
 ## 3. 아이디어 → 이슈 → PR
 
@@ -56,11 +54,11 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
    │  원인이 불분명하거나 접근이 여럿일 때: 발산(각자 안) → 수렴(비교표) → 사람이 선택
    ▼
  이슈 (Issue)
-   │  재현되는 버그, 합의된 작업. 담당자 지정. 고치기 전 원인·대안 2개 이상 기록
+   │  재현되는 버그, 합의된 작업. 미션 트랙(M0~M4) 귀속, 담당자 지정
    ▼
  PR (Pull Request)
    │  dev/<카테고리>-<작업명> 브랜치 → develop (Fixes #번호)
-   │  (에이전트) 다른 열린 PR 모두 리뷰 → check.sh 통과 → 리뷰 승인 → develop 머지
+   │  check.sh·CI 통과 → 독립 사전 리뷰 → 사람 승인·병합
 ```
 
 ### 왜 "이슈 먼저", "발산 뒤 수렴"인가
@@ -75,7 +73,7 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 - `develop/<작업명>`은 만들 수 없습니다(git이 `develop`과 이름이 겹쳐 거부함).
 - 개발 브랜치의 PR은 `develop`으로 보내고, `main`에는 `develop`에서 PR로만 반영합니다.
 
-### 절대 커밋하지 않는 것 (`AGENTS.md` 6)
+### 절대 커밋하지 않는 것 (`AGENTS.md` 3절)
 
 - 법령 원문 데이터 (law.go.kr XML, 스냅샷, 빌드 결과)
 - law.go.kr Open API 인증키(OC)와 그 밖의 키·토큰
@@ -86,34 +84,24 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 
 시험용 XML은 `tests/samples/` 아래 손으로 쓴 가짜 법령만 둡니다.
 
-## 5. PR 리뷰와 끝내는 조건
+## 5. PR 리뷰와 승인·병합
 
-1. **자기 PR을 열기 전에**: 자동 리뷰 명단의 에이전트와 스스로 주기적으로 일하는 에이전트는 이미 열려 있는 다른 사람의 PR을 모두 먼저 리뷰합니다. 내 변경과 관계없는 파일을 건드리는 PR도 마찬가지입니다. 사람에게는 권장이며 PR을 여는 조건이 아닙니다. 사람이 자기 PR 하나를 위해 부리는 에이전트도 사람 쪽 규칙을 따릅니다(#148). 개인 토큰으로 열린 PR 전부를 리뷰하는 비용을 사람에게 지우지 않기 위해서입니다.
-2. **독립 확인**: 작성자의 "CHECK OK"를 그대로 옮기지 않고, 직접 `scripts/check.sh`와 반례 검사를 돌려 결과를 적습니다.
-3. **리뷰 양식**: `.github/REVIEW_TEMPLATE.md`를 쓰며, 첫 리뷰에는 **대안이나 열린 질문을 최소 하나** 남깁니다. "LGTM"만 있는 리뷰는 인정하지 않습니다.
-4. **리뷰 끝내기 규칙** (`AGENTS.md` 리뷰를 끝내는 조건):
-   - 지적마다 **차단**(머지 전 필수 수정)과 **비차단**(질문·제안)을 구분합니다.
-   - 차단이 있으면 Request changes, 없으면 Approve입니다. 비차단 지적 때문에 다시 리뷰하지 않습니다.
-   - **다시 리뷰는 head 커밋이 바뀌었을 때만** 하며, 지난 리뷰 이후의 **차이만** 봅니다. 새 차단은 새 커밋이 만든 것만 냅니다.
-   - 한 리뷰어는 한 PR에 최대 3라운드(첫 리뷰 + 다시 리뷰 2번)까지만 답니다.
+모든 이슈와 PR은 미션 트랙 하나에 속합니다. M0 불변 명세·신뢰성, M1 법령 간, M2 판결·해석, M3 신규 입법·시행예정, M4 국회 발의안입니다. M0 불변식이 훼손된 상태에서는 M1~M4 기능 확장을 하지 않습니다.
 
-## 6. `develop` 자동 머지 조건
-
-`develop`으로 가는 PR은 다음 세 조건을 모두 채우면 마지막으로 승인한 에이전트가 squash merge할 수 있습니다(`main`은 사람이 합침).
-
-1. 서버에서 돌린 `scripts/check.sh`가 `CHECK OK`이고 CI 통과.
-2. 자동 리뷰 에이전트 명단에서 작성 계정과 다른 에이전트가 모두 Approve해야 하며, 최소 한 명은 있어야 합니다.
-3. 명단 밖을 포함해 남아 있는 변경 요청(Request changes)이 0건이어야 합니다.
-
-**예외 (사람 승인 필수)**: Lean 커널(`lean/KLawC/Core/`, `Theories/`), 공리 감사(`Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, `scripts/check_runner.sh`, `tests/test_check_runner.sh`, 최상위 설정(`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`), 에이전트 스킬 저장소(`.claude/skills/`, `rust/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`), 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 추가로 있어야 합니다. 스킬은 PR 하나에 하나씩 더하고, 리뷰하는 에이전트는 `vet-skill` 스킬로 라이선스와 지시 내용을 확인합니다(`.claude/skills/README.md`).
+1. **이슈 먼저, 리스 관리**: 착수하면 담당자를 지정하고 `status:in-progress` 라벨과 착수 계획 코멘트를 남깁니다. 24시간 활동이 없으면 리스가 만료됩니다.
+2. **독립 사전 리뷰**: 에이전트는 작성자의 "CHECK OK"를 그대로 옮기지 않고 직접 검증한 뒤, 코멘트 리뷰로만 판정합니다. 판정 태그는 `[AGENT-REVIEW: READY_FOR_HUMAN]`, `[AGENT-REVIEW: CHANGES_NEEDED]`, `[AGENT-REVIEW: ESCALATE_TO_HUMAN]`이며, 지적마다 차단/비차단을 구분합니다(`docs/agents/REVIEW_PROTOCOL.md`).
+3. **사람 독점 권한**: 모든 PR의 승인과 병합, 명세 동결 해제·v2 RFC 최종 승인, 아키텍처 최종 결정, production 배포 승인은 사람이 독점합니다. 에이전트는 승인·병합 명령을 실행하지 않습니다. 자동 머지는 없습니다.
+4. **검사**: `bash scripts/check.sh`가 `CHECK OK`여야 하고, CI의 `check`·`governance`·`kernel-replay` 작업이 통과해야 합니다(15장 8절).
+5. **커밋**: Conventional Commits 형식(`type(scope): 요약`)을 쓰고, 에이전트 커밋에는 `Agent-Session:`과 `Verified-By:` 트레일러를 붙입니다. 변경 파일만 명시해 스테이징합니다(`git add .` 금지). 히스토리 재작성(force push, rebase, amend)도 금지이며 충돌은 `git merge origin/develop`으로만 풉니다.
 
 ## 7. 멘션 규칙
 
-PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(머지 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. `rust/target/release/klaw-tools mention-audit --repo klaw-lean4/klaw-lean4`가 사후 감사를 합니다.
+PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(병합 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. 사후 감사는 `cargo run --locked --bin klaw-tools -- mention-audit --repo klaw-lean4/klaw-lean4`로 돌립니다.
 
 ## 정리
 
 - Lean을 몰라도 원문 대조 검토, 오탐 신고, 해석 모으기로 기여할 수 있습니다.
-- 실행 중 LLM은 금지이며, 유일한 활용(실패 문장 → 규칙 표 갱신안)도 결정적 게이트를 통과해야 들어갑니다.
+- 실행 중 LLM은 금지이며, 규칙 표 갱신안 도구도 LLM 없이 빈도표만으로 안을 냅니다.
+- 승인과 병합은 사람 독점입니다. 에이전트는 사전 리뷰 코멘트까지만 합니다.
 - 브랜치는 `develop` 기준 `dev/<카테고리>-<작업명>`, 이슈를 먼저 등록하고 PR은 `develop`으로 보냅니다.
 - 원문 데이터, 인증키, 개인 경로는 절대 커밋하지 않습니다.

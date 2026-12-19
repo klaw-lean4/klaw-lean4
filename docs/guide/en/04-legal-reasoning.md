@@ -4,8 +4,8 @@ order: 4
 lang: en
 title: Translating Legal Principles into Math
 summary: How klaw translates principles like lex superior, lex specialis, provisos, 'conforms to this Act', act restrictors, statutory reservation, open texture, and non-explosion into Lean theorems—and what remains as an explicit premise.
-updated: 2026-12-16
-basis_commit: 04dfd237a62a
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
@@ -15,7 +15,7 @@ sources:
   - lean/KLawC/Theories/Cover.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Core/Arith.lean
-  - rust/klaw-norm/src/main.rs
+  - repos.lock.json
   - docs/RIGOR.md
   - lean/KLawC/Theories/LocalReserve.lean
 keywords:
@@ -44,7 +44,7 @@ When syntax is ambiguous, klaw keeps all parses in `readings : List (List Norm)`
 
 ## 3. Provisos and "Notwithstanding" (*Default Logic*)
 
-Following the Catala legal programming language, klaw treats provisos ("Provided, That …") and override markers ("Notwithstanding paragraph (1) …") using **default logic**. `ksemcheck.resolved` checks resolution grounds in order:
+Following the Catala legal programming language, klaw treats provisos ("Provided, That …") and override markers ("Notwithstanding paragraph (1) …") using **default logic**. The norm checker (`klaw-norm` in `klaw-verify`, Chapter 6's `norm_checks` stage) checks resolution grounds in order:
 
 1. Same-paragraph proviso (`다만`)
 2. Override marker (`불구하고` / `제외하고`) citing the other article (same/higher tier if cross-statute)
@@ -64,7 +64,7 @@ When `g` (general) and `s` (special) are at the same tier with opposed modalitie
 - `clash_without_priority`: without priority (even when `g` has exceptions), every situation where `s` applies is a clash—priority is **necessary**.
 - `resolves`: if `g` yields to `s` (`yieldTo g s v`), `effClash g s v = false` for all `v`—priority is **sufficient**.
 
-That `g` yields to `s` (or that a textual marker grants priority) remains an explicit premise. In `docs/RIGOR.md` §12.5, introducing `Specialis` raised the share of Lean-closed resolutions on 4,506 statutes from 62% (614) to 100% (997).
+That `g` yields to `s` (or that a textual marker grants priority) remains an explicit premise. In a past measurement in `docs/RIGOR.md` §12.5, introducing `Specialis` raised the share of Lean-closed resolutions on 4,506 statutes from 62% (614) to 100% (997).
 
 ## 5. "If It Conforms to This Act" (`Theories/Fit.lean`)
 
@@ -90,11 +90,11 @@ Because restrictor atoms are uninterpreted, `coexist` means "a coexisting interp
 
 ## 9. Open Texture, Precedents, and Discretion (`Core/OpenTexture.lean`)
 
-Open-textured phrases ("justifiable ground", "reasonable period") stay uninterpreted atoms quantified over `∀ v : Val`. Any shared uninterpreted predicate constant may only be declared `opaque` inside `Core/OpenTexture.lean`. General clauses (Civil Act Arts. 2, 103), administrative discretion, sentencing ranges, proportionality tests, and judge-made law are never asserted as axioms; precedents serve as test cases paired with the statute version in force on the judgment date (`docs/RIGOR.md` §14).
+Open-textured phrases ("justifiable ground", "reasonable period") stay uninterpreted atoms quantified over `∀ v : Val`. The hand-written kernel currently contains no `opaque` declaration at all: the banned-token scan in `scripts/check.sh` rejects `opaque` declarations, so uninterpreted predicates are never hidden as Lean constants (see the header of `Core/OpenTexture.lean`). General clauses (Civil Act Arts. 2, 103), administrative discretion, sentencing ranges, proportionality tests, and judge-made law are never asserted as axioms; precedents serve as test cases paired with the statute version in force on the judgment date (`docs/RIGOR.md` §14). Precedent collection is complete, and precedents can be browsed in the store (`kind=prec`) and the portal's precedent-review screen (checked 2026-12-19; see the portal for current counts).
 
 ## 10. Total Coverage (`Theories/Cover.lean`)
 
-Unparsed sentences are not dropped; they become `.opaque id` units interpreted by `Interp := Nat → Option Norm`. `classify` is a total function returning `clashAll`, `clashSome`, `free`, or `undetermined`, and `classify_sound` proves each verdict's meaning across all valuations `v` and all interpretations `I`. Thus "conflict-free" is stated strictly for the parsed portion, alongside the exact count of unparsed units.
+Unparsed sentences are not dropped; they become `.opaque id` units interpreted by `Interp := Nat → Option Norm`. `classify` is a total function returning `clashAll`, `clashSome`, `free`, or `undetermined`, and `classify_sound` proves each verdict's meaning across all valuations `v` and all interpretations `I`. Thus "conflict-free" is stated strictly for the parsed portion, alongside the exact count of unparsed units. Pairs that come out `undetermined` are counted as neither conflicts nor resolutions; they are recorded separately under the **Abstained** grade (`abstained.jsonl` in the build output, Chapter 13).
 
 ## 11. Value-Neutral Statements
 

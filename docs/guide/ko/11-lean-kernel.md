@@ -4,8 +4,8 @@ order: 11
 lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
-updated: 2026-12-18
-basis_commit: 6f9ccb1471b4
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -23,6 +23,12 @@ sources:
   - lean/KLawC/Core/Period.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
+  - lean/KLawC/Core/Equiv.lean
+  - lean/KLawC/Core/Mirror.lean
+  - lean/KLawC/Core/Quorum.lean
+  - lean/KLawC/Core/Hours.lean
+  - lean/KLawC/Core/Surcharge.lean
+  - lean/KLawC/Core/Limitation.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean
   - lean/KLawC/Theories/Specialis.lean
@@ -30,9 +36,15 @@ sources:
   - lean/KLawC/Theories/Consistency.lean
   - lean/KLawC/Theories/GraphCheck.lean
   - lean/KLawC/Theories/Cover.lean
+  - lean/KLawC/Theories/EarleyCert.lean
+  - lean/KLawC/Theories/LocalReserve.lean
+  - lean/KLawC/Theories/TreatyLevel.lean
+  - lean/KLawC/Theories/ResolutionCert.lean
   - lean/KLawC/AuditCmd.lean
   - lean/KLawC/Audit.lean
   - lean/KLawC/Examples/Yaksa.lean
+  - lean/KLawC/Examples/LocalFine.lean
+  - scripts/check.sh
 keywords:
   - Lean 커널
   - 일반 정리
@@ -43,7 +55,7 @@ keywords:
 
 # Lean 커널 정리 해설
 
-이 장은 `lean/KLawC/` 아래의 손으로 쓴 Lean 파일을 하나씩 엽니다. 이 파일들이 klaw의 **커널**입니다. 생성기(`klawc.kernel_tree`)는 이 파일들을 생성 프로젝트에 그대로 복사하고, 생성된 수십만 개의 정리는 모두 여기 있는 정의와 정리를 **적용만** 합니다. 그러니 이 장의 정리들을 이해하면 klaw가 "증명했다"고 말하는 것의 바닥을 이해하는 셈입니다.
+이 장은 `lean/KLawC/` 아래의 손으로 쓴 Lean 파일을 하나씩 엽니다. 이 파일들이 klaw의 **커널**입니다. 생성기(`crates/klaw-emit`의 `kernel_tree`)는 `Core.lean`·`Theories.lean`·`AuditCmd.lean`과 `Core/`·`Theories/` 아래 파일을 생성 프로젝트에 그대로 복사하고, 생성된 정리는 모두 여기 있는 정의와 정리를 **적용만** 합니다. 예제(`Examples/`)와 `Audit.lean`은 복사하지 않습니다. 생성 프로젝트의 감사는 샤드마다 따로 실행합니다(12장). 그러니 이 장의 정리들을 이해하면 klaw가 "증명했다"고 말하는 것의 바닥을 이해하는 셈입니다.
 
 증명 본문(`by …` 뒤)은 다루지 않습니다. 진술만 읽어도 무엇이 보장되는지 알 수 있습니다. Lean 문법이 낯설면 5장 3절을 먼저 보세요.
 
@@ -65,21 +77,32 @@ lean/KLawC/
 │   ├── Calendar.lean      그레고리력 날짜
 │   ├── Period.lean        기간 계산 (민법 제157조~제160조)
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
-│   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
+│   ├── Equiv.lean         국세·지방세 세율표 함수 동치
+│   ├── Mirror.lean        국세 ↔ 개인지방소득세 값 대응
+│   ├── Quorum.lean        결의·보유 비율 요건의 포함 관계
+│   ├── Hours.lean         근로시간 상한과 연장 허용
+│   ├── Surcharge.lean     과징금 산정 단계의 합성
+│   ├── Limitation.lean    공소시효 표
+│   └── OpenTexture.lean   열린 개념 (이름표만; opaque 선언 없음)
 ├── Theories/              한 번 증명해 두는 일반 정리
 │   ├── Fit.lean           '이 법에 적합'
 │   ├── Restrict.lean      행위 한정어
 │   ├── Specialis.lean     특별법 우선
 │   ├── DutyClash.lean     동시 이행 불가
 │   ├── Consistency.lean   폭발 원리 방지
-│   ├── GraphCheck.lean    그래프 도달·고립 (Datalog 대조용)
-│   └── Cover.lean         덮개: 빠짐없는 4분류
+│   ├── GraphCheck.lean    그래프 도달·고립
+│   ├── Cover.lean         덮개: 빠짐없는 4분류
+│   ├── EarleyCert.lean    Earley 차트 인증서 검사
+│   ├── LocalReserve.lean  조례의 법률유보 (지방자치법 제28조제1항 단서)
+│   ├── TreatyLevel.lean   조약의 위계 읽기
+│   └── ResolutionCert.lean 선형 Resolution 무모순 인증서
 ├── Examples/Yaksa.lean    실제 예: 약사법 제21조의2 제2항
+├── Examples/LocalFine.lean 합성 예: 조례 과태료의 근거 상한
 ├── AuditCmd.lean          #audit_axioms 명령 정의
 └── Audit.lean             공리 감사 실행
 ```
 
-`scripts/check.sh` 3단계는 `KLawC` 아래 모든 모듈이 루트에서 import되는지 검사합니다. import되지 않은 파일은 빌드와 공리 감사에서 빠지기 때문입니다.
+모듈 목록의 정본은 `Core.lean`과 `Theories.lean`의 import 목록입니다. 새 파일을 만들면 이 목록에 넣어야 빌드와 공리 감사에 들어갑니다. `scripts/check.sh`가 import 누락을 따로 검사하지는 않으므로, 목록에서 빠진 파일은 조용히 빠질 수 있습니다. 루트 `KLawC.lean`은 `Core`, `Theories`, `Examples.Yaksa`, `Audit`를 import하고, `Audit.lean`은 여기에 `Examples.LocalFine`까지 더해 감사합니다.
 
 ---
 
@@ -148,7 +171,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | `filter_mem_subsets` | 어떤 상황이든 A 위로 제한하면 `subsets A` 안의 하나와 같다 |
 | `consistent_of_check` | A가 두 규범의 원자를 모두 포함하고, A 위의 **모든 배정**에서 충돌이 없으면, **모든 상황**에서 충돌이 없다 (열거 인증서) |
 
-`consistent_of_check`의 논리가 흥미롭습니다. 상황(`Val`)은 무한히 많은 원자에 값을 주는 함수라서 직접 다 셀 수 없습니다. 하지만 `applies_congr` 덕분에 두 규범의 원자 밖의 값은 결과에 영향을 주지 않으므로, 유한한 A 위의 배정만 보면 충분합니다. 커널은 2^|A|개 배정을 계산으로 확인합니다.
+`consistent_of_check`의 논리가 흥미롭습니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 다만 배정 열거는 원자가 많으면 2^|A|로 커지므로, 생성기는 선형 Resolution 인증서(`Theories/ResolutionCert.lean`, 아래)를 함께 씁니다. 무모순 인증서를 만드는 원자 수 상한은 `crates/klaw-emit/src/checks.rs`의 `ATOM_CAP = 64`이며, 상한을 넘는 쌍은 인증서를 만들지 않고 건너뜀 건수로 셉니다. 상황(`Val`)은 무한히 많은 원자에 값을 주는 함수라서 직접 다 셀 수 없습니다. 하지만 `applies_congr` 덕분에 두 규범의 원자 밖의 값은 결과에 영향을 주지 않으므로, 유한한 A 위의 배정만 보면 충분합니다. 커널은 2^|A|개 배정을 계산으로 확인합니다.
 
 ## Core/Arith.lean — 수치 구간과 타입
 
@@ -205,7 +228,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 
 ## Core/Deleg.lean — 위임 근거 대조
 
-하위 법령이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 옮긴 위임 문구가 그 상위 조항에 있는지 봅니다(#205). 원문과 문구는 공백을 지운 코드포인트 목록(`List Nat`)입니다. `isInfix`(연속 부분열, 구조적 재귀)와 명세 정리 `isInfix_iff`(`isInfix p t = true ↔ ∃ s u, t = s ++ p ++ u`), 위계별 위임 표지 `marks`(`대통령령`·`부령`·`총리령` 뒤에 `으로`·`이`·`(`·`또는` 등), `Item`(위계, 문구, 인용 조항 원문, 증인 원문), 판정 `Item.verdict`(`exact`·`misplaced`·`drift`·`noDeleg`)를 둡니다. 정리 `exact_sound`, `misplaced_sound`, `drift_sound`, `noDeleg_sound`는 판정마다 원문에 대해 무엇이 참인지를 모든 입력에서 보입니다. 예를 들어 `noDeleg_sound`는 문구도, 그 위계의 어떤 위임 표지도 인용 조항 원문에 없다는 것입니다. 생성 모듈 `Delegs.lean`은 발견마다 `verdict = …`를 `decide +kernel`로 닫고 이 정리를 적용합니다. 원문을 조·항·호로 잘라 내는 일은 커널 밖(파이썬 추출)입니다.
+하위 법령이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 옮긴 위임 문구가 그 상위 조항에 있는지 봅니다(#205). 원문과 문구는 공백을 지운 코드포인트 목록(`List Nat`)입니다. `isInfix`(연속 부분열, 구조적 재귀)와 명세 정리 `isInfix_iff`(`isInfix p t = true ↔ ∃ s u, t = s ++ p ++ u`), 위계별 위임 표지 `marks`(`대통령령`·`부령`·`총리령` 뒤에 `으로`·`이`·`(`·`또는` 등), `Item`(위계, 문구, 인용 조항 원문, 증인 원문), 판정 `Item.verdict`(`exact`·`misplaced`·`drift`·`noDeleg`)를 둡니다. 정리 `exact_sound`, `misplaced_sound`, `drift_sound`, `noDeleg_sound`는 판정마다 원문에 대해 무엇이 참인지를 모든 입력에서 보입니다. 예를 들어 `noDeleg_sound`는 문구도, 그 위계의 어떤 위임 표지도 인용 조항 원문에 없다는 것입니다. 생성 모듈 `Delegs.lean`은 발견마다 `verdict = …`를 `decide +kernel`로 닫고 이 정리를 적용합니다. 원문을 조·항·호로 잘라 내는 일은 커널 밖(추출 단계, `klaw-verify` 저장소)입니다.
 
 ## Core/Calendar.lean — 그레고리력 날짜
 
@@ -237,7 +260,9 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 
 ## Core/OpenTexture.lean — 열린 개념
 
-"정당한 사유", "상당한 기간" 같은 불확정 개념을 해석하지 않는다는 원칙을 문서로 남긴 파일입니다. 지금은 사람이 읽는 이름표 `Term`(원자 번호, 문구)만 정의합니다. 법령 전체에 공통인 불확정 술어를 Lean 상수로 둘 필요가 생기면 **이 파일에서만** `opaque`로 선언합니다. `opaque`는 커널이 펼치지 않으므로, 그것에 기대는 정리는 그 술어가 무엇이든 성립하는 것만 증명할 수 있습니다. 이것이 바라는 성질입니다.
+"정당한 사유", "상당한 기간" 같은 불확정 개념을 해석하지 않는다는 원칙을 문서로 남긴 파일입니다. 지금은 사람이 읽는 이름표 `Term`(원자 번호, 문구)만 정의하고, 생성 코드에서는 이런 개념이 조건 원자(번호)로만 나타납니다.
+
+주의할 점이 하나 있습니다. 파일 머리 주석은 "이 파일에서만 `opaque`로 선언한다"고 적어 두었지만, 실제 `scripts/check.sh`의 금지 토큰 검사는 `lean/KLawC/` 전체에서 `opaque` 선언을 예외 없이 막습니다. 즉 지금 게이트 아래에서는 이 파일에도 `opaque` 상수를 둘 수 없습니다. 불확정 술어를 상수로 둘 필요가 생기면 검사 규칙부터 바꿔야 합니다.
 
 ---
 
@@ -312,7 +337,7 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 | `step_mem`, `reachFrom_mem` | 이미 닿은 노드는 계속 남는다 |
 | `edge_sub_reach` | 간선 (a, b)가 있으면 b는 a의 도달 집합에 든다 (건전성의 한 조각) |
 
-`scripts/check.sh` 7c단계가 파이썬 Datalog(`analysis.datalog`)로 계산한 도달·고립 집합과 이 결정 함수의 결과가 같은지 커널로 확인합니다(18장).
+이 결정 함수와 다른 구현의 결과를 대조하는 단계는 지금 `scripts/check.sh`에 없습니다. 도달·고립 판정의 근거는 이 파일의 정리뿐입니다.
 
 ## Theories/Cover.lean — 덮개
 
@@ -343,7 +368,7 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 
 5장 7절에서 설명했습니다. `AuditCmd.lean`이 `#audit_axioms` 명령을 정의합니다. 이 명령은 `KLawC`로 시작하는 모든 모듈의 선언(내부 이름은 빼되 `private`는 포함)을 모아, 각 선언이 쓰는 공리를 수집하고, `propext`, `Classical.choice`, `Quot.sound` 밖의 공리가 있으면 빌드를 실패시킵니다. `Init`, `Std`, `Lean` 모듈은 훑지 않아 빠릅니다. `Audit.lean`은 모든 모듈을 import한 뒤 이 명령을 실행합니다.
 
-`AuditCmd.lean`만 Lean 메타 프로그래밍(`import Lean`)을 쓰므로, `scripts/check.sh` 1단계의 금지 토큰 검사에서 예외로 둡니다.
+`AuditCmd.lean`만 Lean 메타 프로그래밍(`import Lean`)을 씁니다. 금지 토큰 검사는 이 파일에도 그대로 적용됩니다(주석 줄은 제외).
 
 ## Examples/Yaksa.lean — 실제 예
 
@@ -360,18 +385,41 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 
 ---
 
+## 새로 더해진 Core 모듈
+
+| 파일 | 무엇을 정하나 | 핵심 정리 |
+|---|---|---|
+| `Equiv.lean` | 국세·지방세 세율표(`Bracket.Row` 목록)의 함수 동치. R1은 같은 입력에서 국세가 지방세의 10배, R2는 입력도 10배로 바꿨을 때 출력이 10배 | `r1_sound`, `r2_sound`, `counterexample_sound` |
+| `Mirror.lean` | 개인지방소득세 값과 대응 국세 값의 관계: 같거나 10분의 1. 분수는 나눗셈 없이 엇갈려 곱해 비교 | `all_ok`, `local_unmatched`, `national_unmatched` |
+| `Quorum.lean` | 결의·보유 비율 요건(선형 부등식의 논리합)끼리의 포함 관계. Farkas 인증서를 재사용 | `covers_sound`, `entails_sound` |
+| `Hours.lean` | 근로시간 금지 상한과 연장 허용의 충돌. 적용 대상(`Scope`)의 포함·서로소와 시간 한도를 함께 봄. 시간 단위는 분 | `sub_sound`, `disj_sound`, `no_clash_of_disj`, `no_clash_of_le`, `clash_on_meet`, `sub_clash_all` |
+| `Surcharge.lean` | 과징금 산정 단계(기본 단계 + 가중 단계 목록 + 자르는 문장)의 합성이 법정 상한 안에 드는지 | `path_bound`, `stages_within`, `clamp_within`, `Wit.exceeds` |
+| `Limitation.lean` | 공소시효 표(형 종류·장기 → 기간). 수식 분포(`dist`)는 읽기로 남기고, 장기를 경계에서 잘라 유한하게 만듦 | `periods_clip`, `spec_clip`, `forall_of_all` |
+
+생성 모듈로는 각각 `Mirrors.lean`, `Quorums.lean`, `HoursChecks.lean`, `Surcharges.lean`, `Limitations.lean` 같은 루트 모듈이 대응합니다(12장). `Equiv`의 생성 쪽 이름은 이 저장소 코드만으로는 확정하지 않았습니다.
+
+## 새로 더해진 Theories 모듈
+
+| 파일 | 무엇을 정하나 | 핵심 정리 |
+|---|---|---|
+| `EarleyCert.lean` | 문장 파서가 낸 Earley 차트(항목마다 예측·읽기·완성 근거 포함)를 커널이 다시 확인. 빠짐없음(놓친 읽기 없음)은 닫힘 검사로 따로 다룸 | `valid_sound`, `parsed_of_valid`, `closed_spec` |
+| `LocalReserve.lean` | 조례 의무·금지가 지방자치법 제28조제1항 단서(법률유보)를 지키는지. 갈리는 해석 네 곳은 `Reading` 매개변수로 남김. 누가 받는지·근거가 있는지의 분류 자체는 증명하지 않음 | `strict_least`, `resident_unbased`, `all_unreserved` |
+| `TreatyLevel.lean` | 조약의 국내법 위계 읽기 세 가지(별도 위계 / 국회 비준 동의 여부 / 항상 법률)를 매개변수로 남김 | `treaty_below_constitution`, `distinct_incomparable`, `unknown_ratification_incomparable` |
+| `ResolutionCert.lean` | 두 규범의 동시 적용 조건이 불만족임을 선형 Resolution 반박 사슬로 확인. 배정 열거(`consistent_of_check`)의 대안 | `checkRes_sound`, `consistent_of_res`, `consistent_of_res_extra` |
+
+`Examples/LocalFine.lean`은 조례 과태료 합성 견본으로, 원 단위 상한과 면탈 배수 상한을 따로 두어 단위가 섞여 비교되지 않게 한 꼴을 보입니다(`goodWon_ok`, `goodTimes_ok`, `bad_over`).
+
 ## 이 커널이 지키는 규칙
 
-`docs/RIGOR.md` 7절과 `AGENTS.md` 7을 한곳에 모으면 다음과 같습니다.
+`docs/RIGOR.md` 7절과 실제 `scripts/check.sh`를 한곳에 모으면 다음과 같습니다. 검사 스크립트가 실제로 막는 것과, 문서·검토로만 지키는 것을 구분했습니다.
 
 | 규칙 | 지키는 장치 |
 |---|---|
-| `sorry`, `admit`, `native_decide`, 새 `axiom` 금지 | `check.sh` 1단계 금지 토큰, 공리 감사 |
-| `opaque`는 `Core/OpenTexture.lean`에서만 | `check.sh` 2단계 |
+| `axiom`, `opaque`, `sorry`, `admit`, `implemented_by` 금지 | `check.sh` 2단계 금지 토큰 검사(`lean/KLawC/` 전체, 주석 줄 제외, 예외 없음), 공리 감사 |
+| `native_decide`, `partial`, `unsafe`, `extern` 금지 | 토큰 검사에는 없음. `native_decide`가 남기는 공리는 공리 감사가 잡고, 나머지는 코드 검토 |
 | `decide`로 닫는 함수는 구조적 재귀로만 | 코드 검토, 커널 환원 |
-| `partial`, `unsafe`, `implemented_by`, `extern` 금지 | `check.sh` 1단계 |
-| 자료 구조는 `List`, `Nat`, `Int`, `Bool`, `ATree`만 | 코드 검토 |
 | 일반 정리를 한 번 증명하고 생성 코드는 적용만 | 생성기 설계 |
-| 생성 파일(`Checks/`, `Refs/`, `Laws/`)은 손으로 고치지 않음 | 생성 파일 머리의 "생성됨: 손으로 고치지 말 것" |
-| 사람 확인이 필요한 진술 옆에 `-- REVIEW: #이슈번호` | `check.sh` 8단계 (번호 없는 태그 거부) |
-| 모든 모듈이 루트에서 import됨 | `check.sh` 3단계 |
+| 생성 파일(`Checks/`, `Refs/`, `Laws/` 등)은 손으로 고치지 않음 | 생성 파일 머리의 "생성됨: 손으로 고치지 말 것" |
+| 사람 확인이 필요한 진술 옆에 `-- REVIEW: #이슈번호` | 문서 관행. 태그 형식을 검사하는 단계는 지금 `check.sh`에 없음 |
+| 모든 모듈이 `Core.lean`·`Theories.lean`에서 import됨 | import 목록이 정본. 누락을 검사하는 단계는 없음 |
+| 커널 재검사(`leanchecker --fresh KLawC`) | `check.sh`에는 없음. CI `kernel-replay` 작업만 수행(15장) |

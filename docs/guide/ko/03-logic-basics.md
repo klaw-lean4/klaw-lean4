@@ -4,8 +4,8 @@ order: 3
 lang: ko
 title: 논리와 수학의 기초
 summary: 명제와 진리값, 상황(진리값 배정), 충돌의 정의, '모든'과 '어떤', 증인, 구간, 선형 부등식, 그래프 등 klaw를 이해하는 데 필요한 논리·수학 개념을 예와 함께 설명합니다.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Arith.lean
@@ -156,7 +156,7 @@ theorem witness_R1 : ∃ b ∈ R1, clash A b (ofList [0, 1]) = true :=
 
 "어떤 상황에서도 충돌하지 않는다"를 보이는 방법은 두 가지입니다.
 
-1. **열거.** 관련된 원자가 n개라면 2^n개 상황을 모두 계산해 봅니다. 원자가 적으면 기계가 금방 하지만, 원자가 늘면 계산량이 폭발합니다. klaw는 이 방법을 쓰는 정리 `consistent_of_check`를 갖고 있고, 원자 수 상한(`ATOM_CAP`, 12개)을 둡니다.
+1. **열거.** 관련된 원자가 n개라면 2^n개 상황을 모두 계산해 봅니다. 원자가 적으면 기계가 금방 하지만, 원자가 늘면 계산량이 폭발합니다. klaw는 이 방법을 쓰는 정리 `consistent_of_check`를 갖고 있고, 원자 수 상한(`ATOM_CAP`, 64개, `crates/klaw-emit/src/checks.rs`)을 둡니다.
 2. **일반 정리.** 원자 수와 관계없이 성립하는 성질을 한 번 증명해 두고, 각 경우에 적용만 합니다. 예를 들어 "한 규범의 조건에 x가 있고 다른 규범의 조건에 x의 부정이 있으면 어떤 상황에서도 둘은 함께 적용되지 않는다"(`clash_false_of_contra`)는 x 말고 다른 원자가 몇 개든 성립합니다.
 
 klaw는 가능하면 2번을 씁니다. `docs/RIGOR.md`는 이것을 "일반 정리 우선"이라고 부릅니다. 그래야 Lean이 표를 조회하는 것보다 많은 일을 하기 때문입니다.
@@ -223,7 +223,7 @@ klaw는 어느 쪽이 맞는지 고르지 않습니다. 대신 해석 목록 `re
 
 이 논증의 핵심은 **부등식들에 0 이상의 수(승수)를 곱해 더했더니 왼쪽의 변수가 모두 사라지고 오른쪽이 음수가 되었다**는 것입니다. 수학에서 이 사실이 언제나 해가 없음을 보장한다는 것을 **Farkas 보조정리**의 한 방향이라고 부르고, 그 승수 목록을 **Farkas 인증서**라고 부릅니다.
 
-이 방식의 장점은 **찾기는 어렵지만 확인은 쉽다**는 점입니다. 승수를 찾는 일은 파이썬이 하고(`ksem/analysis.py`의 Fourier–Motzkin 소거, Bellman–Ford 음의 순환 탐지), Lean 커널은 받은 승수로 곱하고 더해 "변수 계수가 모두 0이고 오른쪽이 음수"인지만 확인합니다(`lean/KLawC/Core/Farkas.lean`의 `check`). 그리고 "이 확인이 통과하면 정말 해가 없다"는 건전성 정리 `check_sound`를 한 번 증명해 두었습니다. 파이썬이 틀린 승수를 내면 Lean이 거부합니다.
+이 방식의 장점은 **찾기는 어렵지만 확인은 쉽다**는 점입니다. 승수를 찾는 일은 Rust 검사기(`klaw-verify`의 `klaw-norm`, Fourier–Motzkin 소거와 Bellman–Ford 음의 순환 탐지)가 하고, Lean 커널은 받은 승수로 곱하고 더해 "변수 계수가 모두 0이고 오른쪽이 음수"인지만 확인합니다(`lean/KLawC/Core/Farkas.lean`의 `check`). 그리고 "이 확인이 통과하면 정말 해가 없다"는 건전성 정리 `check_sound`를 한 번 증명해 두었습니다. 검사기가 틀린 승수를 내면 Lean이 거부합니다.
 
 ```lean
 theorem example_deadline_clash :

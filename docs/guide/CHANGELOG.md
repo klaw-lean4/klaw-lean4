@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-20
+
+- [Lean 커널·생성 Lean·시범판·신뢰 경계·기여·빠른 시작·컴파일러 기법·용어집·FAQ(한·영) / lean-kernel, generated-lean, pilot-constitution, trust-and-limits, contributing-and-workflow, quickstart-and-ops, compiler-techniques, glossary, faq] 9개 저장소 분할 뒤 실제 코드와 대조해 고쳤습니다. `check.sh` 실제 단계(금지 토큰 `axiom`·`opaque`·`sorry`·`admit`·`implemented_by`, 견본 생성·Python 시험·REVIEW 태그·Farkas/Datalog 대조 없음, 커널 재검사는 CI `kernel-replay`만), `opaque` 예외 서술 정정, 새 커널 모듈(Equiv·Mirror·Quorum·Hours·Surcharge·Limitation·EarleyCert·LocalReserve·TreatyLevel·ResolutionCert, 원자 상한 64), 생성 Lean 루트 모듈과 `S000` 샤드·W/P 귀속, 시범판 카드 7개와 공리 감사, 판례 176,287건 수집·스토어 적재 완료(2026-12-19 기준)와 닫힌 #48·#62, 수치 시점 명시, Python·모노레포 전제 제거, 사람 독점 승인·병합, 실제 CLI 명령으로 교체했습니다. 허브/`klaw-web` 해설서 사본 갈라짐은 #1000에서 추적합니다. (#1022)
+- [lean-kernel, generated-lean, pilot-constitution, trust-and-limits, contributing-and-workflow, quickstart-and-ops, compiler-techniques, glossary, faq] Reconciled with the code after the 9-repository split: actual `check.sh` steps (banned tokens `axiom`/`opaque`/`sorry`/`admit`/`implemented_by`; no sample generation, Python tests, REVIEW-tag check, or Farkas/Datalog cross-check; kernel replay only in CI `kernel-replay`), corrected the `opaque` exception claim, added the new kernel modules (Equiv, Mirror, Quorum, Hours, Surcharge, Limitation, EarleyCert, LocalReserve, TreatyLevel, ResolutionCert; 64-atom cap), generated-Lean root module, `S000` shards and W/P attribution, pilot card 7 and its axiom audit, 176,287 precedents collected and loaded into the store (as of 2026-12-19), closed #48/#62, dated snapshot figures, removed Python/monorepo assumptions, human-exclusive approval/merge, and real CLI commands. Hub/`klaw-web` guide-copy divergence is tracked in #1000. (#1022)
+
 ## 2026-12-18
 
 - [수치 검사(한·영) / numeric-checks] `klaw-num` #897 수정(숫자 없는 분모 비율·`cap_gap`·호별 한도 `이하`/`이상~이하`/`미만`/단독 하한과 단서 `proviso`·두 주어 문장의 마지막 절 주어·과태료 `미만`/`초과하지 아니하는`/`넘지 아니하는` 상한·조 범위 끝 항·두 낱말 피연산자·숫자 먼저 최대/최소·별표 `kind`/`code` 검사·삭제 항 호 중복 제외·`fine_text` 검사·빈 조문 `caps` 오류·`id` 없는 법령 dict·비정규 `to_f64`·지수 앞자리 0·`call` 스트리밍·`level_of` 경계·여러 줄 `row_text`·한 글자 기준명 경계)을 코드와 대조해 반영했습니다. (#897)

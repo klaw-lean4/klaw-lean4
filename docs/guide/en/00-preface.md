@@ -4,11 +4,12 @@ order: 0
 lang: en
 title: Before You Read
 summary: Who this guide is for, how to read it, and the notation conventions used throughout.
-updated: 2026-12-17
-basis_commit: c47dca262372
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - README.md
   - docs/guide/README.md
+  - repos.lock.json
 keywords:
   - how to read
   - audience
@@ -41,7 +42,7 @@ After reading this guide, you will be able to explain:
 
 - How klaw turns raw XML statutes into Lean 4 theorems step by step.
 - What findings like "dangling citation", "normative conflict", or "fine ceiling exceeded" actually mean and how reliable each one is.
-- What the four grades—A, B, C, and M—separate.
+- What the five grades—A, B, C, M, and Abstained (judgment withheld)—separate.
 - What the Lean kernel guarantees, and what it cannot guarantee.
 - Why this project forbids LLMs in its runtime verification pipeline.
 - How to run klaw yourself, report false positives, and keep this guide up to date.
@@ -66,10 +67,10 @@ If you are starting from scratch, read Chapters 1 through 6 in order, then pick 
 
 ## Conventions
 
-- **Code and file paths** appear in monospace, like `ksem/klawc.py`, relative to the repository root.
+- **Code and file paths** appear in monospace, like `crates/klaw-build/src/main.rs`, relative to the repository root. Files in the split-out sibling repositories are named with their repository, e.g. `klaw-norm` in `klaw-verify`.
 - **Lean names** appear in monospace, like `fit_resolves` or `clash`.
 - **Statute names** appear in brackets as in Korean usage (e.g., 「Pharmaceutical Affairs Act」 / 「약사법」), with article citations like Art. 21-2(2) (제21조의2 제2항).
-- **Numbers** come with their source and snapshot date. Unless noted otherwise, figures in this guide come from the **2026-12-09 snapshot** reported in `README.md`, `docs/RIGOR.md`, and `docs/ROADMAP.md`.
+- **Numbers** come with their source and snapshot date. Unless noted otherwise, corpus figures in this guide come from the **2026-12-09 input snapshot, re-analyzed 2026-12-12**, reported in `README.md`. Current values live in the auto-updated KPI/corpus tables in `README.md` and in each build's `summary.json` / `coverage.json`.
 - Diagrams are drawn as plain text boxes inside code blocks so they render identically on GitHub and in PDF.
 
 ## Where This Guide Fits
@@ -83,6 +84,8 @@ If you are starting from scratch, read Chapters 1 through 6 in order, then pick 
 | `AGENTS.md` | Human & AI contributors | Collaboration rules; Chapter 16 explains why they exist |
 | `pilot/README.md` | Pilot readers | Chapter 14 walks through it |
 
+This repository (`klaw-lean4`) is the hub that owns the Lean kernel and the pipeline driver; collection, sentence parsing, verification, the store, and the portal live in separate repositories (see the repository map in Chapter 1). The guide centers on the hub and names which repository's binary runs each stage.
+
 If this guide ever disagrees with the technical docs or source code, **the technical docs and code win**. See `docs/guide/MAINTAINING.md` for how to update chapters.
 
 ## Reading the Update Stamp
@@ -93,4 +96,4 @@ Each chapter header shows:
 - **Basis commit**: the git commit it was checked against.
 - **Sources described**: the repository files covered by that chapter.
 
-If a listed source file changed after the basis commit, `rust/target/release/klaw-tools guide-check` warns that the chapter may be stale.
+If a listed source file changed after the basis commit, `target/release/klaw-tools guide-check` (built in the hub) warns that the chapter may be stale.
