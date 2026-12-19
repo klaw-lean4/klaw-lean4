@@ -215,7 +215,8 @@ fn parse_string(s: &str) -> Result<String, String> {
 
 fn parse_value(s: &str) -> Result<TomlVal, String> {
     let t = s.trim();
-    if t.starts_with('"') {
+    // 큰따옴표 문자열과 작은따옴표 리터럴을 모두 parse_string 으로 보낸다.
+    if t.starts_with('"') || t.starts_with('\'') {
         return Ok(TomlVal::Str(parse_string(t)?));
     }
     if t == "true" {
@@ -561,8 +562,17 @@ pub fn check_root(root: &Path) -> Vec<String> {
                 match entry {
                     Ok(e) => {
                         let p = e.path();
-                        if p.is_dir() {
-                            member_dirs.push(p);
+                        // is_dir() 는 stat 실패(끊긴 심볼릭 링크·권한 오류)를 false 로 삼켜
+                        // 조용히 건너뛰므로 metadata 오류를 errs 에 기록한다 (INV-03).
+                        match fs::metadata(&p) {
+                            Ok(meta) if meta.is_dir() => member_dirs.push(p),
+                            Ok(_) => {}
+                            Err(err) => {
+                                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                                errs.push(format!(
+                                    "crates/ 항목 메타데이터 읽기 실패 ({name}): {err}"
+                                ));
+                            }
                         }
                     }
                     Err(e) => errs.push(format!("crates/ 디렉터리 항목 읽기 실패: {e}")),
@@ -1185,6 +1195,59 @@ mod tests {
             pkgs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             vec!["a", "b"]
         );
+    }
+
+    #[test]
+    fn issue_921_literal_strings_parse_through_manifest_path() {
+        // 양성: 실제 매니페스트 경로(parse_manifest → parse_value)에서 작은따옴표 리터럴을 읽는다.
+        let doc = parse_manifest(
+            "[package]\nname = 'klaw-tools'\nlicense = 'Apache-2.0'\n\
+             keywords = ['rust', 'lean']\n\
+             [dependencies]\nfoo = { version = '1', default-features = true }\n",
+        )
+        .expect("literal strings must parse through parse_manifest");
+        assert_eq!(
+            doc.sections["package"]["name"],
+            TomlVal::Str("klaw-tools".to_string())
+        );
+        assert_eq!(
+            doc.sections["package"]["keywords"],
+            TomlVal::Array(vec![
+                TomlVal::Str("rust".to_string()),
+                TomlVal::Str("lean".to_string())
+            ])
+        );
+        assert_eq!(
+            doc.sections["dependencies"]["foo"],
+            TomlVal::Table(BTreeMap::from([
+                ("version".to_string(), TomlVal::Str("1".to_string())),
+                ("default-features".to_string(), TomlVal::Bool(true)),
+            ]))
+        );
+        // 음성 대조: 닫히지 않았거나 안에 따옴표가 남은 리터럴은 오류다.
+        assert!(parse_value("'unterminated").is_err());
+        assert!(parse_value("'a'b'").is_err());
+        assert!(parse_manifest("[package]\nname = 'unterminated\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_921_broken_crates_entry_is_reported() {
+        // stat 실패한 crates/ 항목을 조용히 건너뛰지 않고 errs 에 기록한다 (INV-03).
+        let tree = valid_tree("brokensymlink");
+        std::os::unix::fs::symlink(
+            tree.root.join("does-not-exist"),
+            tree.root.join("crates/dangling"),
+        )
+        .unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/ 항목", "dangling"]),
+            "끊긴 심볼릭 링크 항목을 조용히 건너뛰면 안 된다: {errs:?}"
+        );
+        // 음성 대조: 정상 항목만 있으면 같은 검사에 걸리지 않는다.
+        fs::remove_file(tree.root.join("crates/dangling")).unwrap();
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 
     #[test]
