@@ -33,8 +33,8 @@
     },
     "klaw-verify": {
       "url": "https://github.com/klaw-lean4/klaw-verify.git",
-      "tag": "v0.1.1",
-      "rev": "924800f8adefab6c64fe39d31ecb6247a9ff8b41",
+      "tag": "v0.1.2",
+      "rev": "331dbab5ca8cbe69759b646565107daa07f7378e",
       "bins": [
         "klaw-check",
         "klaw-resolve",

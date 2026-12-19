@@ -16,6 +16,7 @@ mod parse_pack;
 mod pickle;
 mod pyjson;
 mod slice;
+mod stage_ckpt;
 
 use conv::{law_to_pv, pv_to_json};
 use indexmap::IndexMap;
@@ -735,7 +736,7 @@ fn compute_cache_versions(np_avail: bool, kiwi_model: Option<&str>, kb_terms_env
 }
 
 /// Python 없이 Rust 네이티브로 파이프라인 상수·경로·libkiwi 가용성을 판정한다.
-fn native_probe(rust_root: &Path) -> R<Value> {
+fn native_probe_with_bins(rust_root: &Path, bins: &HashMap<&'static str, String>) -> R<Value> {
     let repo_root = rust_root.parent().unwrap_or(rust_root);
     let lean_src = repo_root.join("lean").join("KLawC");
     let lean_src = fs::canonicalize(&lean_src).unwrap_or(lean_src);
@@ -781,8 +782,31 @@ fn native_probe(rust_root: &Path) -> R<Value> {
         }
         _ => model_ref.clone().unwrap_or_default(),
     };
-    let (parse_cache_ver, sem_version, rec_ver, knp_hash, pipeline_ver) =
+    let (mut parse_cache_ver, mut sem_version, mut rec_ver, mut knp_hash, pipeline_ver) =
         compute_cache_versions(np_avail, Some(&kiwi_fp), kb_env.as_deref());
+    let mut parse_ctx_ver = PARSE_CTX_VER_BASE.to_string();
+    let bin_sigs = stage_ckpt::collect_bin_cache_sigs(bins, rust_root);
+    if bin_sigs.has_semantic("klaw-xml") {
+        let xml_d = bin_sigs.full_digest("klaw-xml");
+        parse_cache_ver = hash_tag(&[b"parse_raw_rt_v2", PARSE_CACHE_VER_BASE.as_bytes(), xml_d.as_bytes()]);
+        parse_ctx_ver = hash_tag(&[b"parse_ctx_rt_v2", PARSE_CTX_VER_BASE.as_bytes(), parse_cache_ver.as_bytes()]);
+    }
+    if bin_sigs.has_semantic("klaw-knp") {
+        let knp_d = bin_sigs.full_digest("klaw-knp");
+        knp_hash = format!("m{}", hash_tag(&[knp_hash.as_bytes(), knp_d.as_bytes()]));
+    }
+    if bin_sigs.has_semantic("klaw-sem") {
+        let sem_d = bin_sigs.full_digest("klaw-sem");
+        sem_version = hash_tag(&[sem_version.as_bytes(), sem_d.as_bytes()]);
+    }
+    if bin_sigs.has_semantic("klaw-rec") || bin_sigs.has_semantic("klaw-sem") {
+        let rec_d = bin_sigs.full_digest("klaw-rec");
+        let sem_rec_d = bin_sigs.sub_or_full("klaw-sem", "rec");
+        let rec_code_rt = hash_tag(&[rec_ver.as_bytes(), rec_d.as_bytes(), sem_rec_d.as_bytes(), knp_hash.as_bytes()]);
+        rec_ver = serde_json::to_string(&json!([sem_version, rec_code_rt, np_avail]))
+            .unwrap_or_else(|_| format!("[\"{sem_version}\",\"{rec_code_rt}\",{np_avail}]"));
+    }
+    let bin_sigs_val = serde_json::to_value(&bin_sigs).unwrap_or(Value::Null);
     Ok(json!({
         "rec_ver": rec_ver,
         "kiwi_args": kiwi_args,
@@ -790,7 +814,7 @@ fn native_probe(rust_root: &Path) -> R<Value> {
         "kiwi_lib_version": "0.25.0",
         "pipeline_ver": pipeline_ver,
         "parse_cache_ver": parse_cache_ver,
-        "parse_ctx_ver": PARSE_CTX_VER_BASE,
+        "parse_ctx_ver": parse_ctx_ver,
         "np_avail": np_avail,
         "kiwi_version": "0.25.1",
         "knp_hash": knp_hash,
@@ -799,6 +823,7 @@ fn native_probe(rust_root: &Path) -> R<Value> {
         "group_schema": 2,
         "lean_src": lean_src.to_string_lossy(),
         "lean_toolchain": lean_toolchain,
+        "bin_sigs": bin_sigs_val,
     }))
 }
 
@@ -1260,7 +1285,7 @@ fn env_setup(_a: &Args) -> R<Env> {
         };
         bins.insert(exe, p.to_string_lossy().into_owned());
     }
-    let probe = native_probe(&rust_root)?;
+    let probe = native_probe_with_bins(&rust_root, &bins)?;
     Ok(Env { rust_root, bins, probe })
 }
 
@@ -2207,6 +2232,8 @@ struct Build {
     eff_date: String,
     np_layer: Option<bool>,
     args_sig: Value,
+    stage_sigs: stage_ckpt::StageSigs,
+    ckpt: stage_ckpt::StageCkptRuntime,
     prev_incomplete: bool,
     outputs_ok: bool,
     cur_fsha_pre: Option<HashMap<String, String>>,
@@ -2371,8 +2398,11 @@ impl Build {
                     cache_lease.merge(lease);
                     if !a.parse_cache_readonly {
                         let cd_p = Path::new(cd);
-                        let raw_p_name = format!("parse_raw_v_{PARSE_CACHE_VER_BASE}");
-                        let ctx_p_name = format!("parse_ctx_v_{PARSE_CTX_VER_BASE}");
+                        let pver_eff = if pver.is_empty() { PARSE_CACHE_VER_BASE.to_string() } else { pver.clone() };
+                        let cver_raw = py_str(&env.probe["parse_ctx_ver"]);
+                        let cver_eff = if cver_raw.is_empty() { PARSE_CTX_VER_BASE.to_string() } else { cver_raw };
+                        let raw_p_name = format!("parse_raw_v_{pver_eff}");
+                        let ctx_p_name = format!("parse_ctx_v_{cver_eff}");
                         match acquire_cache_use_lock(cd_p, std::ffi::OsStr::new(&raw_p_name)) {
                             Ok(l1) => {
                                 cache_lease.merge(l1);
@@ -2417,21 +2447,62 @@ impl Build {
         sig_v.push(Value::String(format!("cache_dir:{}", cache_dir_str.as_deref().unwrap_or(""))));
         sig_v.push(env.pv("knp_hash").clone());
         sig_v.push(env.pv("kiwi_args").clone());
-        // 하위 실행 파일 정체성(경로·크기·수정 시각)과 도구 루트를 서명에 넣는다 (#865).
-        // klaw-build 를 다시 빌드하지 않고 하위 바이너리만 바꿔도 증분 빠른 경로를 타지 않는다.
+        let bin_sigs: stage_ckpt::BinSigMap = env
+            .probe
+            .get("bin_sigs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| stage_ckpt::collect_bin_cache_sigs(&env.bins, &env.rust_root));
+        let pver_base_s = {
+            let v = py_str(&env.probe["parse_cache_ver"]);
+            if v.is_empty() { PARSE_CACHE_VER_BASE.to_string() } else { v }
+        };
+        let cver_base_s = {
+            let v = py_str(&env.probe["parse_ctx_ver"]);
+            if v.is_empty() { PARSE_CTX_VER_BASE.to_string() } else { v }
+        };
+        let kb_salt_hex = stage_ckpt::hex_encode_bytes(&kb_terms_salt(std::env::var_os("KLAW_KB_TERMS").as_deref()));
+        let kiwi_args_s = std_string(env.pv("kiwi_args"));
+        let knp_hash_s = py_str(env.pv("knp_hash"));
+        let lean_src_s = py_str(env.pv("lean_src"));
+        let lean_tc_s = py_str(env.pv("lean_toolchain"));
+        let group_schema_s = py_str(env.pv("group_schema"));
+        let ord_sig_s = ord_deleg_sig.clone().unwrap_or_default();
+        let stage_sigs = stage_ckpt::StageSigs::compute(&stage_ckpt::StageSigInputs {
+            parse_cache_ver_base: &pver_base_s,
+            parse_ctx_ver_base: &cver_base_s,
+            build_src_hash: BUILD_SRC_HASH,
+            raw: &a.raw,
+            part: &a.part,
+            context: &a.context,
+            date: &a.date,
+            eff_date: &eff_date,
+            detc: &a.detc,
+            trty: &a.trty,
+            has_trty: !trty_dirs.is_empty(),
+            no_lean: a.no_lean,
+            no_sem: a.no_sem,
+            np_layer,
+            latest_mst: a.latest_mst,
+            doc: &a.doc,
+            python: &a.python,
+            ksem: a.ksem.as_deref().unwrap_or(""),
+            parse_cache: a.parse_cache.as_deref().unwrap_or(""),
+            parse_cache_readonly: a.parse_cache_readonly,
+            files_sha: a.files_sha.as_deref().unwrap_or(""),
+            cache_dir: cache_dir_str.as_deref().unwrap_or(""),
+            ord_deleg_sig: &ord_sig_s,
+            knp_hash: &knp_hash_s,
+            kiwi_args_json: &kiwi_args_s,
+            kb_salt_hex: &kb_salt_hex,
+            lean_src: &lean_src_s,
+            lean_toolchain: &lean_tc_s,
+            group_schema: &group_schema_s,
+            store_dir: a.store.as_deref(),
+            bin_sigs: &bin_sigs,
+        });
+        // 하위 실행 파일 의미론적 `--cache-sig` 기반 12개 stage_sigs 와 도구 루트를 서명에 넣는다 (#865, #1017).
         sig_v.push(Value::String(format!("rust_root:{}", env.rust_root.display())));
-        for (crate_, exe) in BINS {
-            let path = env.bins.get(exe).map(String::as_str).unwrap_or("");
-            let meta = fs::metadata(path).ok();
-            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mt = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos()))
-                .unwrap_or_default();
-            sig_v.push(Value::String(format!("bin:{crate_}:{exe}:{path}:{len}:{mt}")));
-        }
+        stage_sigs.append_to_args_sig(&mut sig_v);
         if let Some(sig) = ord_deleg_sig {
             sig_v.push(Value::String(sig));
         }
@@ -2445,6 +2516,7 @@ impl Build {
         Ok(Build {
             out: PathBuf::from(&a.out),
             files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
+            stage_sigs, ckpt: stage_ckpt::StageCkptRuntime::default(),
             prev_incomplete: false, outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), files_meta, nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
@@ -3381,7 +3453,7 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         }
         let same = &cur == pf;
         b.cur_fsha_pre = Some(cur);
-        if same {
+        if same && stage_ckpt::verify_fast_unchanged_guard(b) {
             write_bytes(&p(b, "incremental.json"), b"{\"changed\": [], \"dirty\": []}")?;
             println!("[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {}", prev.sha256.len());
             println!("[incremental] 변경 없음: 이전 결과를 그대로 둔다");
@@ -3793,9 +3865,17 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
         }
     };
+    let pver_pack = {
+        let v = py_str(b.env.pv("parse_cache_ver"));
+        if v.is_empty() { PARSE_CACHE_VER_BASE.to_string() } else { v }
+    };
+    let cver_pack = {
+        let v = py_str(b.env.pv("parse_ctx_ver"));
+        if v.is_empty() { PARSE_CTX_VER_BASE.to_string() } else { v }
+    };
     let raw_pack = if raw_pack_allowed {
         pack_base_dir.as_ref().map(|d| {
-            let dir = d.join(format!("parse_raw_v_{PARSE_CACHE_VER_BASE}"));
+            let dir = d.join(format!("parse_raw_v_{pver_pack}"));
             if !b.a.parse_cache_readonly {
                 sweep_pack_stale_tmps(&dir);
             }
@@ -3805,7 +3885,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         None
     };
     let ctx_pack = pack_base_dir.as_ref().map(|d| {
-        let dir = d.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}"));
+        let dir = d.join(format!("parse_ctx_v_{cver_pack}"));
         if !b.a.parse_cache_readonly {
             sweep_pack_stale_tmps(&dir);
         }
@@ -4406,7 +4486,12 @@ fn stage_check(b: &mut Build) -> R<bool> {
         let laws_s = b.laws_p();
         let refs_s = ps(&rd.join("refs.jsonl"));
         let out_s = ps(&b.out);
-        let xraw = run(&[b.env.bin("klaw-tables"), "trty", "--trty", &trty_joined, "--laws", &laws_s, "--refs", &refs_s, "--out", &out_s])?;
+        let tables_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "tables");
+        let mut tcmd: Vec<&str> = vec![b.env.bin("klaw-tables"), "trty", "--trty", &trty_joined, "--laws", &laws_s, "--refs", &refs_s, "--out", &out_s];
+        if let Some(tc) = tables_cache.as_deref() {
+            tcmd.extend(["--cache-dir", tc]);
+        }
+        let xraw = run(&tcmd)?;
         let xout: Value = serde_json::from_str(&xraw).map_err(e("klaw-tables trty json"))?;
         if let Some(logs) = xout.get("logs").and_then(|x| x.as_array()) {
             for ln in logs {
@@ -4922,6 +5007,10 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
         ];
         if no_lean {
             cmd.push("--no-lean");
+        }
+        let tables_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "tables");
+        if let Some(tc) = tables_cache.as_deref() {
+            cmd.extend(["--cache-dir", tc]);
         }
         serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables all"))
     };
@@ -6151,6 +6240,7 @@ fn can_dag_parallel(b: &Build) -> bool {
 /// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
 fn run_build(b: &mut Build) -> R<Option<String>> {
     b.prev_incomplete = is_prev_build_incomplete(&b.out);
+    stage_ckpt::init_runtime(b);
     let mut stopped: Option<String> = None;
     let mut res: R<()> = Ok(());
     let mut mem: HashMap<String, Value> = HashMap::new();
@@ -6172,6 +6262,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             "gpu_staging_cap_bytes": if b.a.gpu.is_active() { kmem::GPU_STAGING_MEM } else { 0 },
             "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
             "gpu_sem": b.gpu_sem_report,
+            "skipped_stages": b.ckpt.skipped_stages,
         });
         let path = p(b, "build_stages.json");
         write_status_atomic(&path, &indent1(&v))
@@ -6181,7 +6272,11 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
     while idx < STAGES.len() {
         let (name, f) = STAGES[idx];
         // emit(6), tables(7), sem(8) 은 입력·출력이 분리되어 있으므로 조건이 맞으면 3-way DAG 병렬 실행한다.
-        if name == "emit" && can_dag_parallel(b) {
+        if name == "emit" && can_dag_parallel(b) && !stage_ckpt::any_emit_tables_sem_may_skip(b) {
+            if let Err(x) = stage_ckpt::prepare_before_stage_exec(b, "emit") {
+                res = Err(format!("[emit] {x}"));
+                break;
+            }
             current = Some("emit+tables+sem");
             if let Err(x) = save(b, &stopped, &mem, current, false) {
                 res = Err(format!("[status] {x}"));
@@ -6228,6 +6323,8 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             let ((e_res, e_sec), (t_res, t_sec), (s_res, s_sec)) = (r_emit, r_tables, r_sem);
             match (e_res, t_res, s_res) {
                 (Ok((emods, elogs)), Ok((tmods, tlogs)), Ok((sout, slogs))) => {
+                    let emods_ckpt = emods.clone();
+                    let tmods_ckpt = tmods.clone();
                     b.mods = emods;
                     b.mods.extend(tmods);
                     if let Some(so) = sout {
@@ -6235,6 +6332,13 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                         b.typing_path = Some(so.typing_path);
                         b.rep = Some(so.rep);
                         b.gpu_sem_report = so.gpu_report;
+                    }
+                    if let Err(x) = stage_ckpt::record_stage_after_exec(b, "emit", &emods_ckpt)
+                        .and_then(|_| stage_ckpt::record_stage_after_exec(b, "tables", &tmods_ckpt))
+                        .and_then(|_| stage_ckpt::record_stage_after_exec(b, "sem", &[]))
+                    {
+                        res = Err(format!("[ckpt] {x}"));
+                        break;
                     }
                     for ln in elogs.into_iter().chain(tlogs).chain(slogs) {
                         println!("{ln}");
@@ -6263,11 +6367,29 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                 }
             }
         }
+        match stage_ckpt::try_skip_stage(b, name) {
+            Ok(true) => {
+                b.timings.push((name.to_string(), 0.0));
+                mem.insert(name.to_string(), Value::Null);
+                idx += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(x) => {
+                res = Err(format!("[{name}] {x}"));
+                break;
+            }
+        }
+        if let Err(x) = stage_ckpt::prepare_before_stage_exec(b, name) {
+            res = Err(format!("[{name}] {x}"));
+            break;
+        }
         current = Some(name);
         if let Err(x) = save(b, &stopped, &mem, Some(name), false) {
             res = Err(format!("[status] {x}"));
             break;
         }
+        let mods_before = b.mods.len();
         let t0 = Instant::now();
         let smp = kmem::Sampler::start();
         let r = f(b);
@@ -6284,6 +6406,15 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                     stopped = Some(name.to_string());
                     break;
                 }
+                let added_mods = if b.mods.len() >= mods_before {
+                    b.mods[mods_before..].to_vec()
+                } else {
+                    b.mods.clone()
+                };
+                if let Err(x) = stage_ckpt::record_stage_after_exec(b, name, &added_mods) {
+                    res = Err(format!("[{name}:ckpt] {x}"));
+                    break;
+                }
             }
             Err(x) => {
                 res = Err(format!("[{name}] {x}"));
@@ -6291,6 +6422,11 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             }
         }
         idx += 1;
+    }
+    if res.is_ok() && stopped.is_none() {
+        if let Err(x) = stage_ckpt::flush_manifest(b) {
+            eprintln!("[주의] stage_ckpt/manifest.json 기록 실패: {x}");
+        }
     }
     if let Some(t) = b.tmp.take() {
         let _ = remove_dir_all_safe(&t);
@@ -13230,8 +13366,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    static ENV_CACHE_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn issue_865_args_sig_includes_rust_root_and_sub_binary_identity() {
+        let _env_guard = ENV_CACHE_DIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = mk_temp_dir("865_sig");
         let raw = dir.join("raw");
         fs::create_dir_all(&raw).unwrap();
@@ -13329,6 +13468,7 @@ mod tests {
 
     #[test]
     fn issue_865_kiwi_env_errors_and_kb_terms_salt_are_distinguished() {
+        #[cfg_attr(not(unix), allow(unused_imports))]
         use std::ffi::{OsStr, OsString};
         let dir = mk_temp_dir("865_kiwi");
         assert!(kiwi_lib_from(Some(dir.join("no_such_lib").as_os_str())).is_err(), "없는 경로를 지정하면 시스템 설치본으로 넘어가지 않고 오류");
@@ -13668,6 +13808,7 @@ mod tests {
 
     #[test]
     fn issue_876_args_sig_includes_env_cache_dir() {
+        let _env_guard = ENV_CACHE_DIR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = mk_temp_dir("876_sig_env_cache");
         let raw = dir.join("raw");
         fs::create_dir_all(&raw).unwrap();
@@ -15901,4 +16042,656 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn inv10_issue1017_cache_sig_dag_ckpt_skip_positive_a_b_c_and_negative_zero_diff() {
+        let dir = mk_temp_dir("inv10_1017_dag_ckpt");
+        let mock_src = dir.join("mock_subbin.rs");
+        let mock_code = r###"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn read_sidecar(exe: &Path) -> (String, String, String, String) {
+    // sidecar format: line1=bin_name, line2=code_sem_hash, line3=sub_hashes_json, line4=tag, line5=log_file
+    let sp = PathBuf::from(format!("{}.sig", exe.display()));
+    let txt = fs::read_to_string(&sp).unwrap_or_default();
+    let mut lines = txt.lines();
+    let bin = lines.next().unwrap_or("unknown").to_string();
+    let code = lines.next().unwrap_or("0000").to_string();
+    let subs = lines.next().unwrap_or("{}").to_string();
+    let tag = lines.next().unwrap_or("v1").to_string();
+    let log = lines.next().unwrap_or("").to_string();
+    if !log.is_empty() {
+        // returned via tuple? pack tag|log
+        return (bin, code, subs, format!("{tag}\n{log}"));
+    }
+    (bin, code, subs, format!("{tag}\n"))
+}
+
+fn log_exec(log_dir: &str, entry: &str) {
+    if log_dir.is_empty() {
+        return;
+    }
+    let d = Path::new(log_dir);
+    let _ = fs::create_dir_all(d);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|x| x.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for seq in 0..4096u32 {
+        let p = d.join(format!("{nanos:020}_{pid}_{seq}.entry"));
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&p) {
+            let _ = f.write_all(entry.as_bytes());
+            break;
+        }
+    }
+}
+
+fn main() {
+    let exe = env::current_exe().unwrap();
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let (bin_cfg, code_hash, subs_json, tag_and_log) = read_sidecar(&exe);
+    let mut tl = tag_and_log.splitn(2, '\n');
+    let tag = tl.next().unwrap_or("v1");
+    let log_file = tl.next().unwrap_or("");
+    let bin_name = if bin_cfg == "unknown" { stem.as_str() } else { bin_cfg.as_str() };
+
+    if args.first().map(String::as_str) == Some("--cache-sig") {
+        log_exec(log_file, &format!("probe:{bin_name}"));
+        println!(
+            "{{\"bin\":\"{bin_name}\",\"schema\":1,\"code_sem_hash\":\"{code_hash}\",\"sub_hashes\":{subs_json},\"data_hashes\":{{}}}}"
+        );
+        return;
+    }
+
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    log_exec(log_file, &format!("exec:{bin_name}:{sub}"));
+
+    match bin_name {
+        "klaw-xml" => {
+            let lst = PathBuf::from(arg_val(&args, "--list").unwrap());
+            let txt = fs::read_to_string(&lst).unwrap();
+            for fpath in txt.lines().filter(|l| !l.is_empty()) {
+                let f_json = format!("{fpath:?}");
+                let sha_s = "a".repeat(64);
+                println!(
+                    r#"{{"file":{f_json},"err":null,"law":{{"file":"010203.xml","sha256":"{sha_s}","id":"010203","name":"체크포인트검증법","kind":"법률","effective":"20260101","prom_date":"20251201","org":"법제처","articles":[{{"no":1000,"code":1000,"title":"목적","effective":"20260101","text":"제1조 현행.","paras":[]}}],"amendment":"","roundtrip_checked":1,"roundtrip_ok":1,"structure":"law","eff_clause":null,"addendum":"","addendum_date":"","base_date":"20251201","annex_known":true,"annexes":[],"expiry":{{"targets":[],"skipped":[]}}}}}}"#
+                );
+            }
+        }
+        "klaw-resolve" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(&out_d).unwrap();
+            for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+                fs::write(out_d.join(f), b"").unwrap();
+            }
+        }
+        "klaw-check" => {
+            let faults = PathBuf::from(arg_val(&args, "--faults-out").unwrap());
+            let refs_out = PathBuf::from(arg_val(&args, "--refs-out").unwrap());
+            let stats_out = PathBuf::from(arg_val(&args, "--stats-out").unwrap());
+            fs::write(&faults, b"").unwrap();
+            fs::write(&refs_out, b"").unwrap();
+            fs::write(
+                &stats_out,
+                br#"{"refs":0,"refs_ok":0,"refs_external":0,"refs_fault":0,"refs_unverifiable":0,"refs_ambig":0,"junyong":0,"check_faults":0,"deleg":0}"#,
+            )
+            .unwrap();
+        }
+        "klaw-emit" => match sub {
+            "checks" => {
+                let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+                if let Some(mp) = arg_val(&args, "--mutations") {
+                    fs::write(mp, b"").unwrap();
+                }
+                fs::create_dir_all(out_d.join("lean/KLawC/Checks")).unwrap();
+                fs::write(out_d.join("check_symbols.json"), br#"{"atoms":{},"acts":{}}"#).unwrap();
+                println!(
+                    r#"{{"mods":[],"certs_ok":0,"certs_skipped":0,"certs_over_cap":0,"certs_convert_failed":0,"certs_sat":0,"res_skipped":0}}"#
+                );
+            }
+            "penalty" => {
+                println!("[]");
+            }
+            "shards" => {
+                let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+                let sh_dir = out_d.join("lean/KLawC/Shards");
+                fs::create_dir_all(&sh_dir).unwrap();
+                fs::write(sh_dir.join("S000.lean"), format!("-- shard {tag}\nimport KLawC.Core\nimport KLawC.Theories\nimport KLawC.Laws.B000\n")).unwrap();
+                fs::write(
+                    out_d.join("lean/KLawC.lean"),
+                    "import KLawC.Core\nimport KLawC.Theories\nimport KLawC.Shards.S000\n",
+                )
+                .unwrap();
+                println!(r#"["KLawC.Shards.S000"]"#);
+            }
+            _ => {
+                let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+                let lean = out_d.join("lean");
+                fs::create_dir_all(lean.join("KLawC/Core")).unwrap();
+                fs::create_dir_all(lean.join("KLawC/Theories")).unwrap();
+                fs::create_dir_all(lean.join("KLawC/Laws")).unwrap();
+                fs::write(lean.join("lakefile.lean"), "-- lakefile\n").unwrap();
+                fs::write(lean.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+                fs::write(lean.join("KLawC/Core.lean"), "-- core\n").unwrap();
+                fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
+                fs::write(lean.join("KLawC/Laws/B000.lean"), format!("-- laws {tag}\n")).unwrap();
+                println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+            }
+        },
+        "klaw-tables" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(&out_d).unwrap();
+            for f in [
+                "brackets.jsonl",
+                "equiv.jsonl",
+                "surcharges.jsonl",
+                "amend_impact.jsonl",
+                "quorum.jsonl",
+                "deleg.jsonl",
+                "mirrors.jsonl",
+                "limitation.jsonl",
+                "hours.jsonl",
+            ] {
+                if f == "brackets.jsonl" {
+                    fs::write(
+                        out_d.join(f),
+                        format!("{{\"_meta\":true,\"tables_tag\":\"{tag}\"}}\n"),
+                    )
+                    .unwrap();
+                } else {
+                    fs::write(out_d.join(f), b"").unwrap();
+                }
+            }
+            println!(
+                r#"{{"run":{{"tmods":[],"emods":[],"mmods":[],"equiv":{{"pairs":0,"ok":0,"counterexample":0,"hold":0}},"mirror":{{"paired":0,"items":0,"unmatched":0,"articlesFlagged":0,"sunsetPassed":0,"noCounterpart":0}},"tax":{{"tables":0,"read":0,"rows":0,"row_failed":0,"faults":0}},"tax_grades":[]}},"deleg":{{"mods":[],"line":"[4d deleg] ok"}},"surch":{{"mods":[],"line":"[4e surch] ok"}},"limit":{{"mods":[],"line":"[4g limit] ok"}},"amend":{{"ais":0,"ast":{{"classifications":{{}}}},"amods":[]}},"quorum":{{"mods":[],"line":"[4h quorum] ok"}},"hours":{{"mods":[],"line":"[4i hours] ok"}}}}"#
+            );
+        }
+        "klaw-num" => match sub {
+            "caps" => {
+                let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+                fs::write(out_d.join("caps.jsonl"), b"").unwrap();
+                println!(r#"{{"mods":[],"why":{{}}}}"#);
+            }
+            "fines" => {
+                // writes to stdout
+            }
+            _ => {}
+        },
+        "klaw-sem" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(out_d.join("sem")).unwrap();
+            fs::create_dir_all(out_d.join("shards")).unwrap();
+            fs::write(out_d.join("sem/010203.jsonl"), "{\"_meta\":true}\n").unwrap();
+            fs::write(out_d.join("shards/shard_000.jsonl"), "").unwrap();
+            fs::write(out_d.join("shards/.complete"), "{\"laws\":1,\"files\":1}\n").unwrap();
+            let cov = PathBuf::from(arg_val(&args, "--coverage").unwrap());
+            let typ = PathBuf::from(arg_val(&args, "--typing").unwrap());
+            let rep = PathBuf::from(arg_val(&args, "--report").unwrap());
+            let ch = PathBuf::from(arg_val(&args, "--chains-out").unwrap());
+            let pen = PathBuf::from(arg_val(&args, "--penalty").unwrap());
+            let pen_st = PathBuf::from(arg_val(&args, "--penalty-stats").unwrap());
+            fs::write(
+                &cov,
+                r#"{"laws":1,"articles":1,"units":1,"parsed":1,"coverage":1.0,"ambiguous":0,"by_unit":{},"fail_reason":{},"junyong_edges":0}"#,
+            )
+            .unwrap();
+            fs::write(&typ, b"").unwrap();
+            fs::write(&rep, r#"{"laws":1,"cached":0,"errors":0,"junyong_moved":0}"#).unwrap();
+            fs::write(&ch, b"{}").unwrap();
+            fs::write(&pen, b"").unwrap();
+            fs::write(
+                &pen_st,
+                r#"{"penalty_refs":0,"held_failed":0,"out_of_scope":0,"no_target":0}"#,
+            )
+            .unwrap();
+        }
+        "klaw-norm" => {
+            let out_d = PathBuf::from(arg_val(&args, "--out").unwrap());
+            fs::create_dir_all(&out_d).unwrap();
+            for f in [
+                "conflicts.jsonl",
+                "conflicts.full.jsonl",
+                "resolved.jsonl",
+                "resolved.full.jsonl",
+                "quantity_conflicts.jsonl",
+                "farkas_conflicts.jsonl",
+                "definition_conflicts.jsonl",
+                "conflict_groups.jsonl",
+                "certs.jsonl",
+            ] {
+                fs::write(out_d.join(f), b"").unwrap();
+            }
+            // tag differentiates v1 vs v2 vs v3 deterministically in abstained.jsonl!
+            if tag == "v1" {
+                fs::write(out_d.join("abstained.jsonl"), b"").unwrap();
+                fs::write(
+                    out_d.join("check_stats.json"),
+                    r#"{"conflicts":0,"resolved":0,"abstained":0,"certs":0,"quantity_conflicts":0,"definition_conflicts":0,"farkas_conflicts":0,"conflict_groups":0,"capped_pairs":0,"sig_pairs":0,"max_group":0,"qual_order_ambiguous":0,"conflict_counts":{},"group_size":{}}"#,
+                )
+                .unwrap();
+            } else {
+                fs::write(
+                    out_d.join("abstained.jsonl"),
+                    format!("{{\"law\":\"010203\",\"norm_tag\":\"{tag}\"}}\n"),
+                )
+                .unwrap();
+                fs::write(
+                    out_d.join("check_stats.json"),
+                    r#"{"conflicts":0,"resolved":0,"abstained":1,"certs":0,"quantity_conflicts":0,"definition_conflicts":0,"farkas_conflicts":0,"conflict_groups":0,"capped_pairs":0,"sig_pairs":0,"max_group":0,"qual_order_ambiguous":0,"conflict_counts":{},"group_size":{}}"#,
+                )
+                .unwrap();
+            }
+        }
+        "klaw-store" => {
+            let sd = PathBuf::from(arg_val(&args, "--store").unwrap());
+            fs::create_dir_all(&sd).unwrap();
+            fs::write(sd.join("CURRENT"), format!("snap-{tag}\n")).unwrap();
+        }
+        _ => {}
+    }
+}
+"###;
+        fs::write(&mock_src, mock_code).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let base_bin = dir.join(format!("mock_base{}", std::env::consts::EXE_SUFFIX));
+        let st = Command::new(&rustc)
+            .arg("--edition=2021")
+            .arg(&mock_src)
+            .arg("-o")
+            .arg(&base_bin)
+            .status()
+            .expect("compile mock_subbin");
+        assert!(st.success(), "mock_subbin compile must succeed");
+
+        let rust_root = dir.join("rust_root");
+        let rel_dir = rust_root.join("target").join("release");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let log_file = dir.join("invocations_dir");
+        fs::create_dir_all(&log_file).unwrap();
+
+        let all_mock_bins = [
+            "klaw-xml",
+            "klaw-resolve",
+            "klaw-check",
+            "klaw-emit",
+            "klaw-tables",
+            "klaw-num",
+            "klaw-sem",
+            "klaw-rec",
+            "klaw-norm",
+            "klaw-store",
+            "klaw-g1-gate",
+        ];
+        let mut bins_map: HashMap<&'static str, String> = HashMap::new();
+        for &bname in &all_mock_bins {
+            let dst = rel_dir.join(format!("{bname}{}", std::env::consts::EXE_SUFFIX));
+            fs::copy(&base_bin, &dst).unwrap();
+        }
+        for &(_c, exe) in &BINS {
+            let dst = rel_dir.join(format!("{exe}{}", std::env::consts::EXE_SUFFIX));
+            bins_map.insert(exe, dst.to_string_lossy().into_owned());
+        }
+
+        let write_sig = |bname: &str, code_hash: &str, subs: &str, tag: &str| {
+            let dst = rel_dir.join(format!("{bname}{}", std::env::consts::EXE_SUFFIX));
+            let sp = PathBuf::from(format!("{}.sig", dst.display()));
+            fs::write(
+                &sp,
+                format!(
+                    "{bname}\n{code_hash}\n{subs}\n{tag}\n{}\n",
+                    log_file.display()
+                ),
+            )
+            .unwrap();
+        };
+
+        let reset_v1_sigs = || {
+            for &bname in &all_mock_bins {
+                let subs = match bname {
+                    "klaw-emit" => r#"{"laws_refs":"emit_lr_v1","checks_shards":"emit_cs_v1"}"#,
+                    "klaw-tables" => r#"{"tax":"t1","equiv":"e1","mirror":"m1","deleg":"d1","surch":"s1","limit":"l1","amend":"a1","quorum":"q1","hours":"h1","trty":"trty_v1"}"#,
+                    _ => "{}",
+                };
+                write_sig(bname, &format!("{bname}_hash_v1"), subs, "v1");
+            }
+        };
+        reset_v1_sigs();
+
+        // Prepare real parseable Korean law XML fixture so stage_parse runs natively via klaw_xml crate!
+        let raw_dir = dir.join("raw");
+        fs::create_dir_all(&raw_dir).unwrap();
+        let xml_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령 법령키="0102032026010100001">
+  <기본정보>
+    <법령ID>010203</법령ID>
+    <법령명_한글>체크포인트검증법</법령명_한글>
+    <법종구분 법종구분코드="A0002">법률</법종구분>
+    <소관부처>법제처</소관부처>
+    <공포일자>20251201</공포일자>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위 조문키="0001001">
+      <조문번호>1</조문번호>
+      <조문여부>조문</조문여부>
+      <조문제목>목적</조문제목>
+      <조문시행일자>20260101</조문시행일자>
+      <조문내용>제1조(목적) 이 법은 단계별 서명 게이트를 검증함을 목적으로 한다.</조문내용>
+    </조문단위>
+  </조문>
+</법령>"#;
+        fs::write(raw_dir.join("010203.xml"), xml_body.as_bytes()).unwrap();
+
+        let lean_kernel_dir = dir.join("kernel_src");
+        fs::create_dir_all(&lean_kernel_dir).unwrap();
+        fs::write(lean_kernel_dir.join("Core.lean"), "-- kernel\n").unwrap();
+
+        let mk_env = || -> Env {
+            let mut probe = json!({
+                "pipeline_ver": PIPELINE_VER_BASE,
+                "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                "sem_version": SEM_VER_BASE,
+                "rec_ver": "rec_v1",
+                "knp_hash": "knp_v1",
+                "kiwi_args": Value::Null,
+                "kiwi_why": "test",
+                "kiwi_lib_version": "0.25.0",
+                "orjson": true,
+                "lean_src": lean_kernel_dir.to_string_lossy(),
+                "lean_toolchain": "leanprover/lean4:v4.35.0",
+                "group_schema": 2,
+                "np_avail": false
+            });
+            let bs = stage_ckpt::collect_bin_cache_sigs(&bins_map, &rust_root);
+            probe["bin_sigs"] = serde_json::to_value(&bs).unwrap();
+            Env {
+                rust_root: rust_root.clone(),
+                bins: bins_map.clone(),
+                probe,
+            }
+        };
+
+        let take_execs = || -> Vec<String> {
+            let mut entries = Vec::new();
+            if let Ok(rd) = fs::read_dir(&log_file) {
+                let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for ep in paths {
+                    if let Ok(s) = fs::read_to_string(&ep) {
+                        let t = s.trim();
+                        if t.starts_with("exec:") {
+                            entries.push(t.to_string());
+                        }
+                    }
+                    let _ = fs::remove_file(&ep);
+                }
+            }
+            entries
+        };
+
+        let compare_dirs_zero_diff = |inc_out: &Path, cold_out: &Path| {
+            let walk_rel = |root: &Path| -> BTreeMap<String, Vec<u8>> {
+                let mut map = BTreeMap::new();
+                let mut stack = vec![root.to_path_buf()];
+                while let Some(d) = stack.pop() {
+                    for ent in fs::read_dir(&d).unwrap().flatten() {
+                        let p = ent.path();
+                        let rel = p
+                            .strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if rel == "build_stages.json" || rel == "incremental.json" || rel == ".lake" || rel.starts_with(".lake/") {
+                            continue;
+                        }
+                        let md = fs::symlink_metadata(&p).unwrap();
+                        if md.file_type().is_symlink() {
+                            if p.is_dir() {
+                                stack.push(p);
+                            }
+                        } else if md.is_dir() {
+                            stack.push(p);
+                        } else if md.is_file() {
+                            map.insert(rel, fs::read(&p).unwrap());
+                        }
+                    }
+                }
+                map
+            };
+            assert_eq!(fs::read_to_string(inc_out.join("incremental.json")).unwrap(), "{\"changed\": [], \"dirty\": []}");
+            let m_inc = walk_rel(inc_out);
+            let m_cold = walk_rel(cold_out);
+            let keys_inc: Vec<&String> = m_inc.keys().collect();
+            let keys_cold: Vec<&String> = m_cold.keys().collect();
+            assert_eq!(keys_inc, keys_cold, "output file sets must match identically");
+            for (k, v_inc) in &m_inc {
+                let v_cold = &m_cold[k];
+                if k == "state.json" {
+                    let mut j_inc: Value = serde_json::from_slice(v_inc).unwrap();
+                    let mut j_cold: Value = serde_json::from_slice(v_cold).unwrap();
+                    // cache_dir argument string differs between inc cache and cold cache; everything else must match
+                    j_inc["args_sig"] = Value::Null;
+                    j_cold["args_sig"] = Value::Null;
+                    assert_eq!(j_inc, j_cold, "state.json semantic content mismatch");
+                } else {
+                    assert_eq!(v_inc, v_cold, "0-Diff byte mismatch on {k}");
+                }
+            }
+        };
+
+        let cache_dir = dir.join("cache_inc");
+        let out_inc = dir.join("out_inc");
+        let store_inc = dir.join("store_inc");
+
+        let mk_args = |out_p: &Path, cache_p: &Path, store_p: Option<&Path>| -> Args {
+            let mut v = vec![
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_p.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_p.to_string_lossy().into(),
+                "--date".into(),
+                "20261219".into(),
+                "--incremental".into(),
+                "--jobs".into(),
+                "1".into(),
+            ];
+            if let Some(sp) = store_p {
+                v.push("--store".into());
+                v.push(sp.to_string_lossy().into());
+            }
+            parse_args(&v)
+        };
+
+        // 0. Initial Cold Build (v1)
+        let _ = take_execs();
+        let mut b0 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped0 = run_build(&mut b0).expect("initial build v1");
+        assert_eq!(stopped0, None);
+        let execs0 = take_execs();
+        assert!(execs0.iter().any(|x| x.starts_with("exec:klaw-resolve:")));
+        assert!(execs0.iter().any(|x| x.starts_with("exec:klaw-norm:")));
+        assert!(execs0.iter().any(|x| x.starts_with("exec:klaw-store:")));
+        assert!(
+            cache_dir.join("stage_ckpt/manifest.json").is_file(),
+            "<cache>/stage_ckpt/manifest.json must be persisted"
+        );
+
+        // 1. Negative Control A: Comment-only recompile (mtime changed on binaries, --cache-sig unchanged)
+        for bname in ["klaw-xml", "klaw-sem", "klaw-norm", "klaw-emit", "klaw-store"] {
+            let p = rel_dir.join(format!("{bname}{}", std::env::consts::EXE_SUFFIX));
+            File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_950_000_000),
+                )
+                .unwrap();
+        }
+        let mut b_neg1 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_neg1 = run_build(&mut b_neg1).expect("negative control mtime-only");
+        assert_eq!(stopped_neg1.as_deref(), Some("fast_unchanged"));
+        let execs_neg1 = take_execs();
+        assert!(
+            execs_neg1.is_empty(),
+            "comment-only mtime change must spawn 0 stage executions, got: {execs_neg1:?}"
+        );
+
+        // 2. Negative Control B: Unrelated binary (klaw-g1-gate) & unused trty sub-hash change
+        write_sig("klaw-g1-gate", "klaw-g1-gate_hash_v99", "{}", "v99");
+        write_sig(
+            "klaw-tables",
+            "klaw-tables_hash_v99_trty_only",
+            r#"{"tax":"t1","equiv":"e1","mirror":"m1","deleg":"d1","surch":"s1","limit":"l1","amend":"a1","quorum":"q1","hours":"h1","trty":"trty_CHANGED"}"#,
+            "v1",
+        );
+        let mut b_neg2 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_neg2 = run_build(&mut b_neg2).expect("negative control unrelated subhash");
+        assert_eq!(stopped_neg2.as_deref(), Some("fast_unchanged"));
+        let execs_neg2 = take_execs();
+        assert!(
+            execs_neg2.is_empty(),
+            "unused trty subhash / unrelated binary change must spawn 0 stage executions, got: {execs_neg2:?}"
+        );
+
+        // 3. Positive Scenario (a): klaw-norm alone changed to v2 -> skip parse..sem (0s), rerun norm+shards+store, byte 0-Diff vs cold
+        write_sig("klaw-norm", "klaw-norm_hash_v2", "{}", "v2");
+        let mut b_pos_a = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_a = run_build(&mut b_pos_a).expect("positive (a) klaw-norm v2");
+        assert_eq!(stopped_a, None);
+        let execs_a = take_execs();
+        for skipped_bin in ["exec:klaw-resolve:", "exec:klaw-check:", "exec:klaw-tables:", "exec:klaw-sem:"] {
+            assert!(
+                !execs_a.iter().any(|x| x.starts_with(skipped_bin)),
+                "upstream stage {skipped_bin} must be skipped on klaw-norm-only change, got: {execs_a:?}"
+            );
+        }
+        assert!(
+            !execs_a.iter().any(|x| x == "exec:klaw-emit:--laws"),
+            "emit laws must be skipped on klaw-norm-only change, got: {execs_a:?}"
+        );
+        assert!(execs_a.iter().any(|x| x.starts_with("exec:klaw-norm:")));
+        for st_skip in ["parse", "resolve", "incremental", "check", "emit", "tables", "sem"] {
+            assert!(
+                b_pos_a.ckpt.skipped_stages.contains(&st_skip.to_string()),
+                "expected {st_skip} in skipped_stages: {:?}",
+                b_pos_a.ckpt.skipped_stages
+            );
+        }
+
+        let out_cold_a = dir.join("out_cold_a");
+        let cache_cold_a = dir.join("cache_cold_a");
+        let store_cold_a = dir.join("store_cold_a");
+        let mut b_cold_a =
+            Build::new(mk_args(&out_cold_a, &cache_cold_a, Some(&store_cold_a)), mk_env()).unwrap();
+        run_build(&mut b_cold_a).expect("cold build a");
+        let _ = take_execs();
+        compare_dirs_zero_diff(&out_inc, &out_cold_a);
+        assert_eq!(
+            fs::read(store_inc.join("CURRENT")).unwrap(),
+            fs::read(store_cold_a.join("CURRENT")).unwrap()
+        );
+
+        // 4. Positive Scenario (b): klaw-store alone changed to v2 -> skip stages 1..11 (parse..shards), rerun ONLY state/store
+        write_sig("klaw-store", "klaw-store_hash_v2", "{}", "v2");
+        let mut b_pos_b = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_b = run_build(&mut b_pos_b).expect("positive (b) klaw-store v2");
+        assert_eq!(stopped_b, None);
+        let execs_b = take_execs();
+        assert_eq!(
+            execs_b,
+            vec!["exec:klaw-store:ingest".to_string()],
+            "klaw-store-only change must skip all upstream binaries and execute ONLY klaw-store ingest"
+        );
+        for st_skip in [
+            "parse",
+            "resolve",
+            "incremental",
+            "check",
+            "emit",
+            "tables",
+            "sem",
+            "norm_checks",
+            "shards",
+        ] {
+            assert!(b_pos_b.ckpt.skipped_stages.contains(&st_skip.to_string()));
+        }
+        assert_eq!(fs::read_to_string(store_inc.join("CURRENT")).unwrap(), "snap-v2\n");
+
+        // 5. Positive Scenario (c-1): Same-length 1-byte corruption in OUT/brackets.jsonl with NO binary change -> auto-detected & healed to 0-Diff
+        let corrupted_brackets = "{\"_meta\":true,\"tables_tag\":\"XX\"}\n";
+        fs::write(out_inc.join("brackets.jsonl"), corrupted_brackets.as_bytes()).unwrap();
+        let mut b_pos_c1 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_c1 = run_build(&mut b_pos_c1).expect("positive (c-1) corrupt brackets.jsonl");
+        assert_eq!(
+            stopped_c1, None,
+            "1-byte output corruption must NOT vacuously hit fast_unchanged (INV-03)"
+        );
+        let execs_c1 = take_execs();
+        assert!(
+            execs_c1.iter().any(|x| x.starts_with("exec:klaw-tables:")),
+            "corrupted brackets.jsonl must trigger klaw-tables re-execution: {execs_c1:?}"
+        );
+        assert!(
+            !execs_c1.iter().any(|x| x.starts_with("exec:klaw-resolve:")),
+            "intact upstream resolve must still be skipped: {execs_c1:?}"
+        );
+        compare_dirs_zero_diff(&out_inc, &out_cold_a);
+
+        // 6. Positive Scenario (c-2): Checkpoint blob deleted (resolve/refs.jsonl) + klaw-norm v3 -> parse skips, resolve+downstream rerun & 0-Diff
+        let sk = stage_ckpt::compute_slice_key(&b_pos_c1);
+        let refs_blob = cache_dir
+            .join("stage_ckpt")
+            .join("blobs")
+            .join(&sk)
+            .join("resolve")
+            .join("refs.jsonl");
+        assert!(refs_blob.is_file());
+        fs::remove_file(&refs_blob).unwrap();
+        write_sig("klaw-norm", "klaw-norm_hash_v3", "{}", "v3");
+
+        let mut b_pos_c2 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        run_build(&mut b_pos_c2).expect("positive (c-2) missing resolve blob");
+        let execs_c2 = take_execs();
+        assert!(
+            b_pos_c2.ckpt.skipped_stages.contains(&"parse".to_string()),
+            "intact parse checkpoint must still skip"
+        );
+        assert!(
+            execs_c2.iter().any(|x| x.starts_with("exec:klaw-resolve:")),
+            "missing resolve blob must trigger klaw-resolve re-execution: {execs_c2:?}"
+        );
+
+        let out_cold_c2 = dir.join("out_cold_c2");
+        let cache_cold_c2 = dir.join("cache_cold_c2");
+        let store_cold_c2 = dir.join("store_cold_c2");
+        let mut b_cold_c2 = Build::new(
+            mk_args(&out_cold_c2, &cache_cold_c2, Some(&store_cold_c2)),
+            mk_env(),
+        )
+        .unwrap();
+        run_build(&mut b_cold_c2).expect("cold build c2");
+        let _ = take_execs();
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
