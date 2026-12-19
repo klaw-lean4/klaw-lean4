@@ -1951,6 +1951,21 @@ fn sub_cache_dir(base_cache: Option<&str>, stage: &str) -> Option<String> {
     Some(Path::new(cd).join(stage).to_string_lossy().into_owned())
 }
 
+fn infer_snap_date(snap_p: &Path) -> String {
+    if let Some(name) = snap_p.file_name().and_then(|s| s.to_str()) {
+        let d = path_date(name);
+        if !d.is_empty() {
+            return d;
+        }
+    }
+    if let Ok(real) = fs::canonicalize(snap_p) {
+        if let Some(name) = real.file_name().and_then(|s| s.to_str()) {
+            return path_date(name);
+        }
+    }
+    String::new()
+}
+
 fn find_klaw_store_bin(rust_root: &Path) -> Option<PathBuf> {
     let exe_name = format!("klaw-store{}", std::env::consts::EXE_SUFFIX);
     for cand in [
@@ -4340,7 +4355,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     gsz.sort();
     println!("        그룹 크기 분포: {}", gsz.iter().map(|(k, v)| format!("≥{k}: {v}")).collect::<Vec<_>>().join(", "));
     let mut muts: HashMap<String, HashMap<usize, Map<String, Value>>> = HashMap::new();
-    if !b.a.no_lean {
+    if should_emit_lean(b.a.no_lean, b.mods.len()) {
         let ed = d.join("emit_checks_in");
         fs::create_dir_all(&ed).map_err(e("mkdir"))?;
         for (name, src) in [("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
@@ -4463,12 +4478,20 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
+fn should_emit_lean(no_lean: bool, mods_len: usize) -> bool {
+    !no_lean && mods_len > 0
+}
+
 fn stage_shards(b: &mut Build) -> R<bool> {
     // [5 sem]/[7 check] 완료 직후 Lean 샤드·lake 진입 전에 GPU 스테이징 예산을 명시적으로 회수한다.
     if !reclaim_gpu_before_lake(b.tmp.as_deref()) {
         eprintln!("[klaw-build] WARN: GPU staging active count non-zero before lake");
     }
     if b.a.no_lean {
+        return Ok(false);
+    }
+    if !should_emit_lean(b.a.no_lean, b.mods.len()) {
+        println!("[emit] 구조 Lean 모듈 0개 — 샤드 생성 건너뜀");
         return Ok(false);
     }
     let mp = b.tmp()?.join("mods.json");
@@ -7049,9 +7072,7 @@ fn run_full(argv: &[String]) -> i32 {
         }
     };
     if date.is_empty() {
-        if let Some(name) = snap_p.file_name().and_then(|s| s.to_str()) {
-            date = path_date(name);
-        }
+        date = infer_snap_date(&snap_p);
     }
     if let Err(msg) = check_basis_date(&date) {
         eprintln!("klaw-build full: {msg}");
@@ -7860,12 +7881,23 @@ fn run_full(argv: &[String]) -> i32 {
                 .map(|d| d.to_string_lossy().into_owned())
                 .collect();
             if !active_subs.is_empty() {
-                let rust_root = Path::new(&exe)
+                let exe_bin = Path::new(&exe)
                     .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.parent())
-                    .unwrap_or_else(|| Path::new("rust"));
-                if let Some(sbin) = find_klaw_store_bin(rust_root) {
+                    .map(|p| p.join(format!("klaw-store{}", std::env::consts::EXE_SUFFIX)))
+                    .filter(|p| is_exec(p));
+                let rust_root = std::env::var("KLAW_RUST_ROOT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        Path::new(&exe)
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .and_then(|p| p.parent())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("rust"))
+                    });
+                if let Some(sbin) = exe_bin.or_else(|| find_klaw_store_bin(&rust_root)) {
                     let mut mcmd: Vec<String> = vec![
                         "merge".into(),
                         "--sub-stores".into(),
@@ -11305,6 +11337,24 @@ mod tests {
             run_full(&["--snap".into(), "a,b".into(), "--out".into(), dir.join("o").to_string_lossy().into()]),
             2
         );
+
+        // 7) 심볼릭 링크(--snap current -> 2026-12-18)에서 스냅샷 날짜 추론
+        let dated = dir.join("2026-12-18");
+        fs::create_dir_all(&dated).unwrap();
+        let cur = dir.join("current");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dated, &cur).unwrap();
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&dated, &cur);
+        if cur.exists() {
+            assert_eq!(infer_snap_date(&cur), "20261218");
+        }
+        assert_eq!(infer_snap_date(&dated), "20261218");
+
+        // 8) 구조 Lean 모듈이 0개면 emit checks/penalty/shards 를 건너뛴다
+        assert!(!should_emit_lean(false, 0));
+        assert!(!should_emit_lean(true, 3));
+        assert!(should_emit_lean(false, 1));
 
         let _ = fs::remove_dir_all(&dir);
     }
