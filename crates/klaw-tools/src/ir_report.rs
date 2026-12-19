@@ -1362,29 +1362,44 @@ pub fn render(
     let latest_path = reports.join("latest.md");
     let target_report = reports.join(format!("{day}.md"));
     // 더 새로운 날짜의 보고서가 이미 있으면 이 렌더는 과거 보고서를 고치는 것이다 (#915).
-    let has_newer = fs::read_dir(&reports)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|name| name.strip_suffix(".md"))
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                .is_some_and(|d| d > day)
-        });
+    // 디렉터리가 없는 첫 렌더만 false 로 보고, 나머지 읽기 오류는 실패로 닫는다.
+    let has_newer = match fs::read_dir(&reports) {
+        Ok(entries) => {
+            let mut newer = false;
+            for entry in entries {
+                let entry = entry
+                    .map_err(|e| format!("보고서 디렉터리 항목 읽기 실패 {}: {e}", reports.display()))?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".md"))
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                    .is_some_and(|d| d > day)
+                {
+                    newer = true;
+                }
+            }
+            newer
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!("보고서 디렉터리 읽기 실패 {}: {e}", reports.display()));
+        }
+    };
     let comment = match comment_override {
         Some(c) => c,
         None => {
-            // 과거 보고서를 다시 렌더할 때는 최신 보고서의 코멘트를 가져오지 않고
-            // 그 날짜 보고서의 코멘트를 유지한다 (#915).
-            let src = if has_newer && target_report.is_file() {
-                &target_report
+            // 과거 보고서를 렌더할 때는 최신 보고서의 코멘트를 가져오지 않고
+            // 그 날짜 보고서의 코멘트를 유지한다(대상 파일이 없으면 빈 코멘트) (#915).
+            if has_newer {
+                if target_report.is_file() {
+                    read_comment(&target_report)?.unwrap_or_default()
+                } else {
+                    String::new()
+                }
             } else {
-                &latest_path
-            };
-            read_comment(src)?.unwrap_or_default()
+                read_comment(&latest_path)?.unwrap_or_default()
+            }
         }
     };
     let errs = ir_findings::check(findings);
@@ -3006,6 +3021,18 @@ mod tests {
             !t1b.contains("최신 메모"),
             "과거 날짜 보고서가 최신 보고서의 코멘트를 가져갔다"
         );
+        // 대상 파일이 아직 없는 과거 날짜를 처음 렌더해도 latest.md 의 코멘트를 가져오지 않는다.
+        let d0 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        let t0 = render(&dir, d0, None, &[], 7, None).unwrap();
+        assert!(
+            !t0.contains("최신 메모"),
+            "과거 날짜 최초 렌더가 최신 보고서의 코멘트를 가져갔다"
+        );
+        assert_eq!(
+            fs::read_to_string(&latest_path).unwrap(),
+            edited,
+            "과거 날짜 최초 렌더가 latest.md 를 덮어썼다"
+        );
         // 양성 대조: 최신 날짜를 다시 렌더하면 latest.md 가 그 날짜 보고서로 갱신된다.
         let t2b = render(&dir, d2, None, &[], 7, None).unwrap();
         assert_eq!(
@@ -3014,6 +3041,22 @@ mod tests {
             "최신 날짜 재렌더는 latest.md 를 갱신해야 한다"
         );
         assert!(t2b.contains("최신 메모"), "최신 보고서 코멘트가 보존돼야 한다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #915: reports 경로 읽기 오류가 발생하면 has_newer=false 로 묵살하지 않고 실패로 닫는다.
+    #[test]
+    fn issue_915_render_fails_on_reports_read_error() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_915_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(dir.join("reports"), "not a directory").unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let err = render(&dir, d1, None, &[], 7, None).unwrap_err();
+        assert!(
+            err.contains("보고서 디렉터리 읽기 실패"),
+            "예상하지 못한 오류 메시지: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
