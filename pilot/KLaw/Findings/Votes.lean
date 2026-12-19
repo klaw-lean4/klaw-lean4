@@ -15,7 +15,7 @@ namespace KLaw
 후단은 논리적으로 군더더기다(해롭지는 않다: 확인적 규정). -/
 theorem tie_already_fails (e p yes : Nat) (h : 2 * yes ≤ p) :
     general.approveOk ⟨e, p, yes, 0, none⟩ = false := by
-  simp [general, VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Tally.approveBase, Frac.meets, maj, Frac.majority]
+  simp [general, VoteRule.approveOk, Req.count, Tally.base, Frac.meets, maj, Frac.majority]
   omega
 
 /-! ## 발견 2. 특별 규정에 제49조 출석 요건이 남는지는 가결에 영향이 없다
@@ -30,15 +30,15 @@ theorem attend_harmless (approve : Req)
     (special .approveOnly approve).passes ⟨e, p, y, 0, none⟩ := by
   rcases hA with rfl | rfl
   · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-      VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Tally.approveBase, Frac.meets, maj, Frac.majority, hy, hp]
+      VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, Frac.majority, hy, hp]
     omega
   · have key : 2 * e ≤ y * 3 → e < p * 2 := by intro; omega
     by_cases h : 2 * e ≤ y * 3
     · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Tally.approveBase, Frac.meets, maj, twoThirdsOf,
+        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, twoThirdsOf,
         Frac.majority, Frac.twoThirds, hy, hp, h, key h]
     · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Tally.approveBase, Frac.meets, maj, twoThirdsOf,
+        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, twoThirdsOf,
         Frac.majority, Frac.twoThirds, hy, hp, h]
 
 /-! ## 발견 3. 권한대행 탄핵 정족수의 모호성은 실재하며, 갈리는 구간은 정확히 찬성 151~199표다
@@ -52,6 +52,16 @@ def actingDiffers (sr : SpecialReading) (y : Nat) : Bool :=
 theorem acting_zone :
     ∀ sr ∈ [SpecialReading.replacesAll, .approveOnly], ∀ y, y < 301 →
       (actingDiffers sr y = true ↔ 151 ≤ y ∧ y ≤ 199) := by
+  decide +kernel
+
+/-- 국무위원 권한대행도 총리 권한대행과 같이 본래 신분 해석(과반수)과 대통령 준용 해석(3분의 2)이 갈린다. -/
+def actingMinisterDiffers (sr : SpecialReading) (y : Nat) : Bool :=
+  (impeach sr .byOffice .actingMinister).passes ⟨300, 300, y, 0, none⟩ !=
+  (impeach sr .asPresident .actingMinister).passes ⟨300, 300, y, 0, none⟩
+
+theorem acting_minister_zone :
+    ∀ sr ∈ [SpecialReading.replacesAll, .approveOnly], ∀ y, y < 301 →
+      (actingMinisterDiffers sr y = true ↔ 151 ≤ y ∧ y ≤ 199) := by
   decide +kernel
 
 theorem han2024_depends :
