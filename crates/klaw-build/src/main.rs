@@ -1839,8 +1839,30 @@ fn skeleton(mut law: Value) -> Value {
                     if let Some(its) = p.get_mut("items").and_then(|x| x.as_array_mut()) {
                         for it in its.iter_mut() {
                             it["text"] = Value::String(String::new());
-                            let subs: Vec<Value> = it.get("subs").and_then(|x| x.as_array()).cloned().unwrap_or_default()
-                                .into_iter().map(|sb| json!({"no": sb["no"].clone(), "text": ""})).collect();
+                            let subs: Vec<Value> = it
+                                .as_object_mut()
+                                .and_then(|m| m.remove("subs"))
+                                .and_then(|x| match x {
+                                    Value::Array(a) => Some(a),
+                                    _ => None,
+                                })
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|sb| {
+                                    if let Value::Object(mut m) = sb {
+                                        let mut out = serde_json::Map::with_capacity(m.len().max(2));
+                                        out.insert("no".into(), m.remove("no").unwrap_or(Value::Null));
+                                        let _ = m.remove("text");
+                                        out.insert("text".into(), Value::String(String::new()));
+                                        for (k, v) in m {
+                                            out.insert(k, v);
+                                        }
+                                        Value::Object(out)
+                                    } else {
+                                        json!({"no": Value::Null, "text": ""})
+                                    }
+                                })
+                                .collect();
                             it.as_object_mut().unwrap().insert("subs".into(), Value::Array(subs));
                         }
                     }
@@ -11118,6 +11140,106 @@ mod tests {
         assert_eq!(cv["roundtrip_checked"], json!(0));
         assert_eq!(cv["roundtrip_ok"], json!(0));
         assert_eq!(cv["eff_clause"], Value::Null);
+    }
+
+    #[test]
+    fn skeleton_preserves_deleted_sub_and_matches_klaw_xml_ctx() {
+        // 1) Positive + Negative 대조 (INV-10): 삭제된 목은 deleted: true 보존, 살아 있는 목은 deleted 미부여
+        let law = json!({
+            "id": "009970",
+            "name": "목삭제골격시험법",
+            "addendum": "",
+            "roundtrip_checked": 1,
+            "roundtrip_ok": 1,
+            "annexes": [],
+            "articles": [{
+                "code": 1000,
+                "title": "정의",
+                "text": "제1조(정의)",
+                "deleted": false,
+                "paras": [{
+                    "no": 1,
+                    "text": "① 다음 각 호와 같다.",
+                    "deleted": false,
+                    "items": [
+                        {
+                            "no": 1000,
+                            "text": "1. 첫째 호",
+                            "subs": [
+                                {"no": 1, "text": "가. 삭제 <2024. 1. 1.>", "deleted": true},
+                                {"no": 2, "text": "나. 살아 있는 목"}
+                            ]
+                        },
+                        {
+                            "no": 2000,
+                            "text": "2. 삭제 <2024. 1. 1.>",
+                            "subs": [],
+                            "deleted": true
+                        }
+                    ]
+                }]
+            }]
+        });
+        let sk = skeleton(law);
+        let items = sk["articles"][0]["paras"][0]["items"].as_array().unwrap();
+        assert_eq!(items[1]["deleted"], json!(true));
+        let subs = items[0]["subs"].as_array().unwrap();
+        // Positive: 삭제된 목의 deleted: true 보존 및 키 순서(no -> text -> deleted) 유지
+        assert_eq!(subs[0], json!({"no": 1, "text": "", "deleted": true}));
+        let sub0_keys: Vec<&str> = subs[0].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(sub0_keys, vec!["no", "text", "deleted"]);
+        // Negative: 살아 있는 목은 빈 본문 골격만 남기고 deleted 키가 생기지 않음
+        assert_eq!(subs[1], json!({"no": 2, "text": ""}));
+        assert!(subs[1].get("deleted").is_none());
+
+        // 2) klaw_xml parse_law_bytes(is_ctx=false) -> context_view vs parse_law_bytes(is_ctx=true) 0-Diff 및 피클 왕복
+        let xml = r#"<법령>
+  <기본정보>
+    <법령ID>009970</법령ID>
+    <법령명_한글>목삭제골격시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+    <공포일자>20251201</공포일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문번호>1</조문번호>
+      <조문여부>조문</조문여부>
+      <조문제목>정의</조문제목>
+      <조문내용>제1조(정의)</조문내용>
+      <항>
+        <항번호>①</항번호>
+        <항내용>① 다음 각 호와 같다.</항내용>
+        <호>
+          <호번호>1.</호번호>
+          <호내용>1. 첫째 호</호내용>
+          <목>
+            <목번호>가.</목번호>
+            <목내용>가. 삭제 &lt;2024. 1. 1.&gt;</목내용>
+          </목>
+          <목>
+            <목번호>나.</목번호>
+            <목내용>나. 살아 있는 목</목내용>
+          </목>
+        </호>
+      </항>
+    </조문단위>
+  </조문>
+</법령>"#;
+        let full_parsed = klaw_xml::parse_law_bytes("997.xml", xml.as_bytes(), false, None, false).unwrap();
+        let ctx_parsed = klaw_xml::parse_law_bytes("997.xml", xml.as_bytes(), true, None, false).unwrap();
+        let mut full_json = String::new();
+        let mut ctx_json = String::new();
+        klaw_xml::write_law(&mut full_json, &full_parsed);
+        klaw_xml::write_law(&mut ctx_json, &ctx_parsed);
+        let full_val: Value = serde_json::from_str(&full_json).unwrap();
+        let ctx_val: Value = serde_json::from_str(&ctx_json).unwrap();
+
+        let cv_from_full = context_view(full_val);
+        assert_eq!(cv_from_full, ctx_val);
+        let pv = conv::law_to_pv(&cv_from_full).unwrap();
+        let roundtripped = conv::pv_to_json(&pv).unwrap();
+        assert_eq!(roundtripped, ctx_val);
     }
 
     #[test]
