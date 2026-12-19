@@ -11,6 +11,7 @@
 mod conv;
 mod kmem;
 mod knpcache;
+mod parse_pack;
 mod pickle;
 mod pyjson;
 mod slice;
@@ -195,6 +196,7 @@ struct Args {
     parse_cache: Option<String>,
     parse_cache_readonly: bool,
     files_sha: Option<String>,
+    verify_input_sha: bool,
     latest_mst: bool,
     cache_dir: Option<String>,
     store: Option<String>,
@@ -372,6 +374,7 @@ fn parse_args(argv: &[String]) -> Args {
                 a.parse_cache = Some(v);
             }
             "--parse-cache-readonly" => { flag(&inline); a.parse_cache_readonly = true }
+            "--verify-input-sha" => { flag(&inline); a.verify_input_sha = true }
             "--files-sha" => {
                 let v = val(&mut i);
                 if v.trim().is_empty() {
@@ -565,6 +568,7 @@ fn kiwi_model_from(env_val: Option<&std::ffi::OsStr>) -> R<Option<String>> {
 }
 
 const PARSE_CACHE_VER_BASE: &str = env!("KLAW_PARSE_CACHE_VER");
+const PARSE_CTX_VER_BASE: &str = env!("KLAW_PARSE_CTX_VER");
 const SEM_VER_BASE: &str = env!("KLAW_SEM_BASE_VER");
 const REC_SRC_HASH: &str = env!("KLAW_REC_SRC_HASH");
 const KNP_SRC_HASH: &str = env!("KLAW_KNP_SRC_HASH");
@@ -785,6 +789,7 @@ fn native_probe(rust_root: &Path) -> R<Value> {
         "kiwi_lib_version": "0.25.0",
         "pipeline_ver": pipeline_ver,
         "parse_cache_ver": parse_cache_ver,
+        "parse_ctx_ver": PARSE_CTX_VER_BASE,
         "np_avail": np_avail,
         "kiwi_version": "0.25.1",
         "knp_hash": knp_hash,
@@ -2024,12 +2029,89 @@ struct LawMeta {
     n_articles: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+struct FileMetaGuard {
+    size: u64,
+    mtime_ns: u64,
+    #[serde(default)]
+    ctime_ns: u64,
+    #[serde(default)]
+    ino: u64,
+}
+
+fn file_meta_guard(path: &str) -> Option<FileMetaGuard> {
+    let md = fs::metadata(path).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let mtime_ns = u64::try_from(mtime_ns).ok()?;
+    #[cfg(unix)]
+    let (ctime_ns, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        let c_ns = (md.ctime() as u128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(md.ctime_nsec().max(0) as u128);
+        (u64::try_from(c_ns).unwrap_or(0), md.ino())
+    };
+    #[cfg(not(unix))]
+    let (ctime_ns, ino) = (0u64, 0u64);
+    Some(FileMetaGuard {
+        size: md.len(),
+        mtime_ns,
+        ctime_ns,
+        ino,
+    })
+}
+
+/// `files_meta` 가드로 무변경 파일은 `sha256_many` 를 건너뛰고 이전 해시를 재사용한다 (#1016 PR-1).
+/// 반환값: `(cur_hashes, n_reused, n_hashed)`
+fn hash_files_with_meta_guard(
+    files: &[String],
+    prev_sha: &HashMap<String, String>,
+    prev_meta: Option<&HashMap<String, FileMetaGuard>>,
+    verify_input_sha: bool,
+    jobs: i64,
+) -> R<(HashMap<String, String>, usize, usize)> {
+    if verify_input_sha || prev_meta.is_none() {
+        let cur = sha256_many(files, jobs)?;
+        let n = cur.len();
+        return Ok((cur, 0, n));
+    }
+    let meta_map = prev_meta.unwrap();
+    let mut out = HashMap::with_capacity(files.len());
+    let mut to_hash = Vec::new();
+    let mut n_reused = 0usize;
+    for f in files {
+        let reusable = match (prev_sha.get(f), meta_map.get(f), file_meta_guard(f)) {
+            (Some(h), Some(pm), Some(cm)) if h.len() == 64 && pm.size == cm.size && pm.mtime_ns == cm.mtime_ns && (pm.ctime_ns == 0 || pm.ctime_ns == cm.ctime_ns) && (pm.ino == 0 || pm.ino == cm.ino) => Some(h.clone()),
+            _ => None,
+        };
+        if let Some(h) = reusable {
+            out.insert(f.clone(), h);
+            n_reused += 1;
+        } else {
+            to_hash.push(f.clone());
+        }
+    }
+    let n_hashed = to_hash.len();
+    if !to_hash.is_empty() {
+        let fresh = sha256_many(&to_hash, jobs)?;
+        out.extend(fresh);
+    }
+    Ok((out, n_reused, n_hashed))
+}
+
 #[derive(Deserialize)]
 struct PrevState {
     #[serde(default)]
     sha256: IndexMap<String, String>,
     #[serde(default)]
     files_sha256: Option<HashMap<String, String>>,
+    #[serde(default)]
+    files_meta: Option<HashMap<String, FileMetaGuard>>,
     #[serde(default)]
     args_sig: Option<Value>,
     #[serde(default)]
@@ -3193,7 +3275,16 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         let mut hf = b.all_files();
         hf.extend(b.detc_files.iter().cloned());
         hf.extend(b.trty_files.iter().cloned());
-        let cur = sha256_many(&hf, b.effective_jobs())?;
+        let (cur, n_reused, n_hashed) = hash_files_with_meta_guard(
+            &hf,
+            pf,
+            prev.files_meta.as_ref(),
+            b.a.verify_input_sha,
+            b.effective_jobs(),
+        )?;
+        if n_reused > 0 || n_hashed > 0 {
+            println!("[incremental] 원문 메타 가드: 재사용 {n_reused}건, 바이트 해싱 {n_hashed}건");
+        }
         let same = &cur == pf;
         b.cur_fsha_pre = Some(cur);
         if same {
@@ -3553,6 +3644,54 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
         }
     }
+
+    // 1.5. 256-버킷 2계층(parse_raw_v2 / parse_ctx_v2) AST Pack 캐시 조회 (#1016 PR-1).
+    // 주 입력(i < raw_len)은 file·future 동적 필드를 분리한 순수 결정적 AST 를 복원하고,
+    // 문맥(i >= raw_len)은 skeleton/context_view 버전에 묶인 골격 Pack 을 조회한다.
+    let pack_base_dir: Option<PathBuf> = b.cache_dir.clone().or_else(|| {
+        if b.a.parse_cache_readonly { None } else { pc_path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf) }
+    });
+    let raw_pack = pack_base_dir.as_ref().map(|d| parse_pack::ParsePackStore::new(d.join(format!("parse_raw_v_{PARSE_CACHE_VER_BASE}"))));
+    let ctx_pack = pack_base_dir.as_ref().map(|d| parse_pack::ParsePackStore::new(d.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}"))));
+    if raw_pack.is_some() || ctx_pack.is_some() {
+        let need_sha: Vec<String> = all_files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| matches!(got[*i], Got::None) && !b.cur_fsha_pre.as_ref().is_some_and(|m| m.contains_key(*f)))
+            .map(|(_, f)| f.clone())
+            .collect();
+        if !need_sha.is_empty() {
+            if let Ok(extra) = sha256_many(&need_sha, b.effective_jobs()) {
+                b.cur_fsha_pre.get_or_insert_with(HashMap::new).extend(extra);
+            }
+        }
+        if let Some(fsha) = b.cur_fsha_pre.as_ref() {
+            let mut n_pack_raw = 0usize;
+            let mut n_pack_ctx = 0usize;
+            for (i, f) in all_files.iter().enumerate() {
+                if !matches!(got[i], Got::None) {
+                    continue;
+                }
+                let Some(sha) = fsha.get(f) else { continue };
+                let is_ctx = i >= raw_len;
+                let store_opt = if is_ctx { ctx_pack.as_ref() } else { raw_pack.as_ref() };
+                let Some(store) = store_opt else { continue };
+                if let Some(raw_bytes) = store.get(sha) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) {
+                        let (patched, _) = parse_pack::inject_file_and_future_flags(val, &basename(f), &b.a.date, is_ctx);
+                        let (at, n) = hits.put(&std_line(&patched))?;
+                        got[i] = Got::Law(0, at, n);
+                        n_hit += 1;
+                        used_fshas.insert(sha.clone());
+                        if is_ctx { n_pack_ctx += 1; } else { n_pack_raw += 1; }
+                    }
+                }
+            }
+            if n_pack_raw > 0 || n_pack_ctx > 0 {
+                println!("[1 parse] 256-버킷 Pack 적중 raw={n_pack_raw}, ctx={n_pack_ctx}");
+            }
+        }
+    }
     hits.w.flush().map_err(e("hits"))?;
 
     // 2. 캐시에 없는 파일: klaw-xml
@@ -3711,6 +3850,23 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if let Some((sha, is_ctx)) = &miss_laws[i] {
                 let r = remain.get_mut(sha).unwrap();
                 *r -= 1;
+                // 256-버킷 Pack 저장 (#1016 PR-1): 주 입력은 동적 필드 분리 후 raw_pack 에,
+                // 골격은 ctx_pack 에 병행 기록한다.
+                if !b.a.parse_cache_readonly && *r == 0 {
+                    if !*is_ctx {
+                        if let Some(rp) = raw_pack.as_ref() {
+                            let stripped = parse_pack::strip_dynamic_fields(&law);
+                            let _ = rp.put_batch(&[(sha.clone(), std_line(&stripped))]);
+                        }
+                    }
+                    if *is_ctx || b.a.doc.is_empty() {
+                        if let Some(cp) = ctx_pack.as_ref() {
+                            let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
+                            let stripped_skel = parse_pack::strip_dynamic_fields(&skel);
+                            let _ = cp.put_batch(&[(sha.clone(), std_line(&stripped_skel))]);
+                        }
+                    }
+                }
                 // 골격 전용 저장 (#328): 문맥 파싱은 이미 골격이고, 전체 파싱은 context_view 로 골격을
                 // 만들어 낸다. 전체 AST 는 저장하지 않는다. 앞 조각이 같은 원문의 골격을 이미 넣었으면
                 // 값이 같으니 옛 항목을 그대로 둔다 (파이썬: sha_l not in pcache).
@@ -5661,8 +5817,9 @@ fn stage_state(b: &mut Build) -> R<bool> {
                     if i > 0 {
                         buf.push_str(", ");
                     }
+                    let (ctime_ns, ino) = file_meta_guard(k).map(|g| (g.ctime_ns, g.ino)).unwrap_or((0, 0));
                     buf.push_str(&q(k));
-                    buf.push_str(&format!(": {{\"size\": {sz}, \"mtime_ns\": {ns}}}"));
+                    buf.push_str(&format!(": {{\"size\": {sz}, \"mtime_ns\": {ns}, \"ctime_ns\": {ctime_ns}, \"ino\": {ino}}}"));
                 }
                 buf.push('}');
             }
@@ -15101,6 +15258,68 @@ mod tests {
         let m2: BTreeMap<usize, Map<String, Value>> =
             BTreeMap::from([(0usize, Map::from_iter([("lean".to_string(), json!("L"))]))]);
         assert!(rewrite_jsonl(&s2, &dir.join("scalar.out"), Some(&m2)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr1_stage_base_sigs_isolate_unrelated_repos_and_track_ctx_fns() {
+        use super::buildsig;
+        let lock_a = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"aaa111"},"klaw-parser":{"rev":"bbb222"},"klaw-verify":{"rev":"ccc333"},"klaw-web":{"rev":"ddd444"},"klaw-store":{"rev":"eee555"}}}"#;
+        // 음성: 무관 저장소(klaw-web, klaw-store) rev 변경은 parse/sem/knp 서명을 바꾸지 않는다.
+        let lock_b = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"aaa111"},"klaw-parser":{"rev":"bbb222"},"klaw-verify":{"rev":"ccc333"},"klaw-web":{"rev":"999999"},"klaw-store":{"rev":"888888"}}}"#;
+        // 양성: klaw-ingest rev 변경은 parse_raw 서명을 즉시 바꾼다.
+        let lock_c = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"777777"},"klaw-parser":{"rev":"bbb222"},"klaw-verify":{"rev":"ccc333"},"klaw-web":{"rev":"ddd444"},"klaw-store":{"rev":"eee555"}}}"#;
+
+        let ra = buildsig::parse_repos_lock_revs(lock_a).unwrap();
+        let rb = buildsig::parse_repos_lock_revs(lock_b).unwrap();
+        let rc = buildsig::parse_repos_lock_revs(lock_c).unwrap();
+
+        assert_eq!(ra["klaw-ingest"], rb["klaw-ingest"]);
+        assert_eq!(ra["klaw-parser"], rb["klaw-parser"]);
+        assert_ne!(ra["klaw-ingest"], rc["klaw-ingest"]);
+
+        // 양성·음성: 주석/공백만 다른 skeleton 함수는 동일 정규화 결과, 로직 변경 시 다른 결과.
+        let src_v1 = "fn skeleton(x: u32) -> u32 { // 주석1\n  x + 1\n}\nfn context_view(x: u32) -> u32 { x }";
+        let src_v2 = "fn skeleton(x: u32) -> u32 { /* 다른 주석 */ x+1 }\nfn context_view(x: u32) -> u32 { x }";
+        let src_v3 = "fn skeleton(x: u32) -> u32 { x + 2 }\nfn context_view(x: u32) -> u32 { x }";
+        let n1 = buildsig::extract_fn_normalized(src_v1, &["skeleton", "context_view"]).unwrap();
+        let n2 = buildsig::extract_fn_normalized(src_v2, &["skeleton", "context_view"]).unwrap();
+        let n3 = buildsig::extract_fn_normalized(src_v3, &["skeleton", "context_view"]).unwrap();
+        assert_eq!(n1, n2, "주석·공백만 달라도 정규화 결과가 같아야 한다");
+        assert_ne!(n1, n3, "실제 로직 변경 시 parse_ctx 서명이 바뀌어야 한다");
+    }
+
+    #[test]
+    fn pr1_files_meta_guard_skips_unchanged_and_rehashes_on_change_or_verify_flag() {
+        let dir = mk_temp_dir("pr1_meta_guard");
+        let f1 = dir.join("a.xml");
+        fs::write(&f1, b"<law id=\"1\"/>").unwrap();
+        let p1 = f1.to_string_lossy().into_owned();
+        let sha1 = sha256_file(&p1).unwrap();
+        let meta1 = file_meta_guard(&p1).unwrap();
+        let prev_sha = HashMap::from([(p1.clone(), sha1.clone())]);
+        let prev_meta = HashMap::from([(p1.clone(), meta1)]);
+
+        // 음성: 무변경 재실행 시 바이트 해싱 0건, 메타 가드 재사용 1건.
+        let (cur_same, reused, hashed) = hash_files_with_meta_guard(&[p1.clone()], &prev_sha, Some(&prev_meta), false, 1).unwrap();
+        assert_eq!(reused, 1);
+        assert_eq!(hashed, 0);
+        assert_eq!(cur_same[&p1], sha1);
+
+        // 양성: --verify-input-sha 지정 시 메타가 같아도 강제 전수 바이트 해싱 수행.
+        let (_, reused_v, hashed_v) = hash_files_with_meta_guard(&[p1.clone()], &prev_sha, Some(&prev_meta), true, 1).unwrap();
+        assert_eq!(reused_v, 0);
+        assert_eq!(hashed_v, 1);
+
+        // 양성: 메타가 다른 파일(동일 크기 1바이트 수정 모사)은 재해싱되어 새 해시를 반환한다.
+        let mut stale_meta = prev_meta.clone();
+        stale_meta.get_mut(&p1).unwrap().mtime_ns = meta1.mtime_ns.saturating_sub(1);
+        fs::write(&f1, b"<law id=\"2\"/>").unwrap();
+        let (cur_chg, reused_c, hashed_c) = hash_files_with_meta_guard(&[p1.clone()], &prev_sha, Some(&stale_meta), false, 1).unwrap();
+        assert_eq!(reused_c, 0);
+        assert_eq!(hashed_c, 1);
+        assert_ne!(cur_chg[&p1], sha1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
