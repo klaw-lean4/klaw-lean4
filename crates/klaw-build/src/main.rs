@@ -1779,18 +1779,21 @@ fn skeleton(mut law: Value) -> Value {
                         for it in its.iter_mut() {
                             it["text"] = Value::String(String::new());
                             let subs: Vec<Value> = it
-                                .get("subs")
-                                .and_then(|x| x.as_array())
-                                .cloned()
+                                .as_object_mut()
+                                .and_then(|m| m.remove("subs"))
+                                .and_then(|x| match x {
+                                    Value::Array(a) => Some(a),
+                                    _ => None,
+                                })
                                 .unwrap_or_default()
                                 .into_iter()
-                                .map(|mut sb| {
-                                    if let Some(m) = sb.as_object_mut() {
+                                .map(|sb| {
+                                    if let Value::Object(mut m) = sb {
                                         let mut out = serde_json::Map::with_capacity(m.len().max(2));
                                         out.insert("no".into(), m.remove("no").unwrap_or(Value::Null));
                                         let _ = m.remove("text");
                                         out.insert("text".into(), Value::String(String::new()));
-                                        for (k, v) in std::mem::take(m) {
+                                        for (k, v) in m {
                                             out.insert(k, v);
                                         }
                                         Value::Object(out)
