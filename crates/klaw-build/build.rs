@@ -7,7 +7,7 @@ fn emit_rerun(paths: &[PathBuf]) {
     for p in paths {
         match buildsig::rerun_line(p) {
             Ok(line) => {
-                if seen.iter().any(|x| x == &line) {
+                if seen.contains(&line) {
                     continue;
                 }
                 seen.push(line.clone());

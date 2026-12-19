@@ -2617,13 +2617,8 @@ fn sibling_state_dir(out: &Path, task_name: &str) -> Option<PathBuf> {
     if task_name == "ordin" {
         return Some(out.join("ordin"));
     }
-    if let Some(rest) = task_name.strip_prefix("ordin_p") {
-        if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(out.join("ordin").join(format!("p{rest}")));
-        }
-    }
     if let Some((kind, p)) = task_name.rsplit_once("_p") {
-        if !kind.is_empty() && p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()) {
+        if !kind.is_empty() && p.len() >= 2 && p.bytes().all(|b| b.is_ascii_digit()) {
             return Some(out.join(kind).join(format!("p{p}")));
         }
     }
@@ -12373,7 +12368,7 @@ mod tests {
         .unwrap();
         let wanted = vec![xml.to_string_lossy().into_owned()];
         let got = load_files_sha(&st.to_string_lossy(), &wanted).unwrap();
-        assert_eq!(got.get(&wanted[0]).map(String::as_str), Some(good_hash.as_str()));
+        assert_eq!(got.get(&wanted[0]), Some(&good_hash));
 
         // 크기가 달라지면 표의 해시를 쓰지 않는다(같은 mtime 이어도).
         fs::write(&xml, b"<law>changed</law>").unwrap();

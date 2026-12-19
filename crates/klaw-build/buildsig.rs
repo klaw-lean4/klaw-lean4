@@ -70,7 +70,7 @@ fn walk(
     seen_files: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
     let rd = fs::read_dir(dir).map_err(|x| format!("디렉터리 {} 읽기 실패: {x}", dir.display()))?;
-    let mut ents: Vec<(String, PathBuf, fs::FileType, PathBuf)> = Vec::new();
+    let mut ents: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
     for ent in rd {
         let ent = ent.map_err(|x| format!("디렉터리 {} 항목 읽기 실패: {x}", dir.display()))?;
         let p = ent.path();
@@ -80,10 +80,10 @@ fn walk(
             .into_string()
             .map_err(|_| format!("비UTF-8 파일 이름은 수집할 수 없습니다: {}", p.display()))?;
         check_name(&name, &p)?;
-        ents.push((name, p, ft, ent.path()));
+        ents.push((name, p, ft));
     }
     ents.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (name, p, ft, _) in ents {
+    for (name, p, ft) in ents {
         if name.starts_with('.') || name == "target" || name == ".lake" {
             continue;
         }
