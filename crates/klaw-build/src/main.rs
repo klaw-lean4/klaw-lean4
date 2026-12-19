@@ -8414,32 +8414,6 @@ fn verify_lake_log_and_shards(lean_dir: &Path, log_bytes: &[u8]) -> Result<(), S
     Ok(())
 }
 
-fn collect_replay_modules(lean_dir: &Path, root_mod: &str) -> Vec<String> {
-    let root_dir = lean_dir.join(root_mod.replace('.', "/"));
-    let mut mods = Vec::new();
-    if root_dir.is_dir() {
-        let mut stack = vec![root_dir];
-        while let Some(d) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&d) else { continue };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
-                    if let Ok(rel) = p.strip_prefix(lean_dir) {
-                        let s = rel.to_string_lossy().replace('\\', "/");
-                        if let Some(stem) = s.strip_suffix(".lean") {
-                            mods.push(stem.replace('/', "."));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    mods.sort();
-    mods
-}
-
 fn collect_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for ent in rd.flatten() {

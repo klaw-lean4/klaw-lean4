@@ -332,6 +332,7 @@ pub(crate) struct OutputLock {
     _file: fs::File,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn open_lock_file_no_follow(lock_path: &Path) -> R<fs::File> {
     if let Some(parent) = lock_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -4210,6 +4211,18 @@ mod tests {
         assert_eq!(fs::read(&b042_path).unwrap(), lf_text.as_bytes());
         let st_noop = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
         assert_eq!(st_noop.written, 0);
+
+        // 비-UTF-8 손상 기존 출력 파일의 침묵 오류 없는 원자적 바이트 치유 검증(INV-06/INV-07)
+        let sym_path = out.join("check_symbols.json");
+        let valid_sym = fs::read(&sym_path).unwrap();
+        fs::write(&b042_path, &[0xff, 0xfe, 0x00, 0x80, 0x0a]).unwrap();
+        fs::write(&sym_path, &[0xc3, 0x28, 0xff, 0x00]).unwrap();
+        let st_non_utf8 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st_non_utf8.written, 1, "비-UTF-8 손상 .lean 파일은 정규 UTF-8 바이트로 원자적 치유되어야 함");
+        assert_eq!(fs::read(&b042_path).unwrap(), lf_text.as_bytes());
+        let cst_non_utf8 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        assert_eq!(cst_non_utf8.written, 0, "Checks/*.lean 은 그대로이므로 0건 재기록이되 check_symbols.json 은 치유되어야 함");
+        assert_eq!(fs::read(&sym_path).unwrap(), valid_sym);
 
         // 스테일 모듈 정리 검증(INV-07): Dates/Periods/PenaltyTargets 소멸 및 잔재 .lean 원자적 제거
         fs::write(out.join("lean/KLawC/Laws/B999.lean"), "-- stale law\n").unwrap();
