@@ -2604,10 +2604,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     ] {
         reject_symlink_dir(d)?;
     }
-    // 같은 출력으로 겹친 실행이 복구·비교·확정을 섞지 않도록 먼저 잠근다 (#911, #917).
-    let _out_lock = lock_output(&lean)?;
-    // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
-    recover_txns(&lean)?;
+    // 같은 출력으로 겹친 실행의 복구·비교·확정을 직렬화하는 잠금은 모든 입력 검증을 마친
+    // 뒤에 잡는다. 검증 실패가 출력 디렉터리와 잠금 파일을 만들지 않게 하기 위해서다(#873, #917).
     let mut warnings: Vec<String> = Vec::new();
     // numeric 선배정: 같은 numeric 을 만드는 서로 다른 id 는 결정적으로 갈라 유일하게 만든다(#769).
     // 빈 laws 입력은 상류 전건 실패와 구분되지 않으므로 빈 성공으로 내지 않는다.
@@ -3128,6 +3126,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     mods.extend(law_files.iter().map(|(n, _)| format!("KLawC.Laws.{}", n)));
     mods.extend(ref_files.iter().map(|(n, _)| format!("KLawC.Refs.{}", n)));
     let mut removals: Vec<PathBuf> = Vec::new();
+    // 잠금 전에는 출력 트리를 만들지 않는다. 제거 후보는 잠금 뒤에 실제 존재를 보고 정한다.
+    let mut pending_removals: Vec<PathBuf> = Vec::new();
     // KLawC/Dates.lean: 날짜마다 Calendar.Date.valid 가 false 임을 decide 로 닫는다
     // 날짜는 수로 정규화해 중복을 없애고, 달력에 있는 날짜는 여기서 거절한다(#823).
     let mut ymd: Vec<((String, String, String), usize)> = Vec::with_capacity(dates.len());
@@ -3162,8 +3162,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         s.push_str("\nend KLawC.Dates\n");
         outputs.push((dpath.clone(), s));
         mods.push("KLawC.Dates".into());
-    } else if path_present(&dpath) {
-        removals.push(dpath.clone());
+    } else {
+        pending_removals.push(dpath.clone());
     }
     // KLawC/Periods.lean (#221)
     let ppath = klawc_dir.join("Periods.lean");
@@ -3273,8 +3273,18 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         s.push_str("\nend KLawC.Periods\n");
         outputs.push((ppath.clone(), s));
         mods.push("KLawC.Periods".into());
-    } else if path_present(&ppath) {
-        removals.push(ppath.clone());
+    } else {
+        pending_removals.push(ppath.clone());
+    }
+    // 모든 입력 검증을 마쳤다. 이제 출력 트리를 잠근다: 같은 출력으로 겹친 실행이 복구·비교·확정을
+    // 섞지 않도록 여기서부터 직렬화한다 (#911, #917).
+    let _out_lock = lock_output(&lean)?;
+    // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
+    recover_txns(&lean)?;
+    for p in pending_removals {
+        if path_present(&p) {
+            removals.push(p);
+        }
     }
     // stale 정리 대상: Laws·Refs뿐 아니라 커널 복사본 자리(KLawC 직속·Core·Theories)까지(#769).
     // PenaltyTargets.lean 은 penalty 단계, Caps.lean 은 klaw-num, Delegs·Surcharges·

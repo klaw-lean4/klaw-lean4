@@ -1,6 +1,7 @@
 # sample_checks: 생성 검사 모듈 견본
 
-손으로 쓴 가짜 법령입니다. `scripts/check.sh` 6c가 이 견본으로 `Checks/`의 접두어 F·I·P·R·S·T·V가 모두 생기고 빌드·공리 감사를 통과하는지 확인합니다(#25).
+손으로 쓴 가짜 법령입니다. 이 견본으로 생성한 `Checks/` 모듈의 접두어 F·I·P·R·S·T·V 가
+어떤 규칙을 흉내 내는지 아래 표에 적습니다(#25).
 
 | 접두어 | 생성기 | 내는 조문 |
 |---|---|---|
@@ -14,4 +15,6 @@
 
 `law_K_eff.xml`은 `Checks/` 밖의 `Periods.lean`을 냅니다: 2025.1.1. 공포, "공포 후 6개월이 경과한 날부터 시행"이면 민법 제157조·제160조로 2025.7.2.인데 시행일자는 2025.7.1.입니다(effectiveDate).
 
-C·K·Q는 `tests/samples/sample`(6단계), W·Z는 `tests/samples/sample_ext`(`test_benchmark.py`)가 냅니다.
+C·K·Q는 기본 견본(`tests/samples/sample`)이, W·Z는 확장 견본(`tests/samples/sample_ext`)이 냅니다.
+견본을 실제로 돌리는 검사 범위는 `tests/samples/README.md`를 봅니다(예전 `scripts/check.sh` 6c와
+`test_benchmark.py` 안내는 그 검사가 저장소에서 사라져 현행 안내로 바꿨습니다, #788).

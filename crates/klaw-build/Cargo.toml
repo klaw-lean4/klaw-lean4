@@ -20,3 +20,6 @@ indexmap.workspace = true
 sha2.workspace = true
 md-5.workspace = true
 rayon.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

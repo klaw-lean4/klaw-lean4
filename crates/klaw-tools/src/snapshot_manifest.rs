@@ -33,7 +33,9 @@ const MAX_JOBS: usize = 256;
 const MAX_FILES_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
 const MAX_FILES_LINE: usize = 1024 * 1024;
 const MAX_FILES_ITEMS: usize = 2_000_000;
-const ROOT_FIELDS: &[&str] = &["bodies", "bytes", "date", "schema", "sha256", "source", "targets"];
+const ROOT_FIELDS: &[&str] = &[
+    "bodies", "bytes", "date", "schema", "sha256", "source", "targets",
+];
 const TARGET_FIELDS: &[&str] = &["bodies", "bytes", "catalog", "catalog_sha256", "sha256"];
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -47,7 +49,9 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn is_hex_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_iso_date(s: &str) -> bool {
@@ -109,10 +113,14 @@ fn catalog_stats(path: &Path) -> Result<(u64, String), String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, String::new())),
         Err(e) => return Err(format!("catalog 를 볼 수 없음 {}: {e}", path.display())),
-        Ok(m) if m.is_dir() => return Err(format!("catalog 가 디렉터리임: {}", path.display())),
+        // 디렉터리·심볼릭 링크·FIFO 등 정규 파일이 아니면 열지 않고 거부한다 (#870).
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(format!("catalog 가 정규 파일이 아님: {}", path.display()));
+        }
         Ok(_) => {}
     }
-    let f = File::open(path).map_err(|e| format!("catalog 를 열 수 없음 {}: {e}", path.display()))?;
+    let f =
+        File::open(path).map_err(|e| format!("catalog 를 열 수 없음 {}: {e}", path.display()))?;
     let mut reader = BufReader::new(f);
     let mut hasher = Sha256::new();
     let mut count = 0u64;
@@ -133,9 +141,20 @@ fn catalog_stats(path: &Path) -> Result<(u64, String), String> {
         if text.trim().is_empty() {
             continue;
         }
-        serde_json::from_str::<Value>(text.trim()).map_err(|e| {
-            format!("catalog {}행이 JSON 이 아님({}): {e}", lineno, path.display())
+        let v = serde_json::from_str::<Value>(text.trim()).map_err(|e| {
+            format!(
+                "catalog {}행이 JSON 이 아님({}): {e}",
+                lineno,
+                path.display()
+            )
         })?;
+        if !v.is_object() {
+            return Err(format!(
+                "catalog {}행이 JSON 객체가 아님 ({})",
+                lineno,
+                path.display()
+            ));
+        }
         count += 1;
     }
     Ok((count, hex_lower(&hasher.finalize())))
@@ -191,10 +210,7 @@ fn collect_xml(
             continue;
         }
         if ft.is_dir() {
-            let name = path
-                .file_name()
-                .map(encode_name)
-                .unwrap_or_default();
+            let name = path.file_name().map(encode_name).unwrap_or_default();
             let child = if rel.is_empty() {
                 name
             } else {
@@ -212,13 +228,25 @@ fn collect_xml(
             .map(|e| e.to_string_lossy().eq_ignore_ascii_case("xml"))
             .unwrap_or(false);
         if !is_xml {
+            // body/list 안의 비-XML 파일을 조용히 건너뛰어 SAME 으로 남기지 않는다 (#990 리뷰).
+            warnings.push(format!(
+                "xml 이 아닌 파일은 해시하지 않음: {}",
+                path.display()
+            ));
             continue;
         }
         let stem = match path.file_stem() {
             Some(s) => encode_name(s),
-            None => continue,
+            None => {
+                warnings.push(format!(
+                    "파일 이름이 비어 해시하지 않음: {}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         if stem.is_empty() {
+            warnings.push(format!("빈 stem xml 은 해시하지 않음: {}", path.display()));
             continue;
         }
         files.push((join_serial(prefix, rel, &stem), path));
@@ -238,21 +266,35 @@ fn target_dir(snap: &Path, tname: &str) -> Option<PathBuf> {
     None
 }
 
+#[allow(dead_code)]
 pub fn scan(snap: &Path, jobs: usize) -> std::io::Result<BTreeMap<String, Vec<Row>>> {
+    Ok(scan_with_warnings(snap, jobs)?.0)
+}
+
+/// 스캔 결과와, 성공으로 삼키면 안 되는 경고(읽을 수 없는 디렉터리·건너뛴 링크·빈 대상 등)를 함께 돌려준다 (#870).
+pub fn scan_with_warnings(
+    snap: &Path,
+    jobs: usize,
+) -> std::io::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for entry in fs::read_dir(snap)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let ft = entry.file_type()?;
         if ft.is_dir() {
+            // 숨김·밑줄 폴더와 최상위 정규 파일은 의도된 제외라 치명 경고로 삼지 않는다 (#990 리뷰).
             if name.starts_with('.') || name.starts_with('_') {
-                eprintln!("snapshot-manifest: 숨김·밑줄 대상은 건너뜀: {name}");
                 continue;
             }
             dirs.push(path);
+        } else if ft.is_file() {
+            continue;
         } else {
-            eprintln!("snapshot-manifest: 최상위 파일은 대상이 아니어서 건너뜀: {name}");
+            warnings.push(format!(
+                "최상위 항목이 파일·디렉터리가 아니어서 건너뜀: {name}"
+            ));
         }
     }
     dirs.sort();
@@ -264,26 +306,30 @@ pub fn scan(snap: &Path, jobs: usize) -> std::io::Result<BTreeMap<String, Vec<Ro
 
     let mut out = BTreeMap::new();
     for tdir in dirs {
-        let tname = tdir
-            .file_name()
-            .map(encode_name)
-            .unwrap_or_default();
+        let tname = tdir.file_name().map(encode_name).unwrap_or_default();
         let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let mut warnings: Vec<String> = Vec::new();
+        let mut twarnings: Vec<String> = Vec::new();
         // 본문(body/**/*.xml)과 목록 전용 타깃(list/**/*.xml)을 함께 해시·집계한다 (#662, #737).
         for (sub, prefix) in [("body", ""), ("list", "list")] {
             let d = tdir.join(sub);
-            if d.is_dir() {
-                collect_xml(&d, "", prefix, &mut files, &mut warnings)?;
-            } else if d.exists() {
-                warnings.push(format!("{tname}/{sub} 가 디렉터리가 아님"));
+            match fs::symlink_metadata(&d) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    // body·list 자체가 심볼릭 링크면 링크 밖 파일을 해시하지 않는다 (#870).
+                    twarnings.push(format!("{tname}/{sub} 가 심볼릭 링크라 해시하지 않음"));
+                }
+                Ok(m) if m.is_dir() => {
+                    collect_xml(&d, "", prefix, &mut files, &mut twarnings)?;
+                }
+                Ok(_) => twarnings.push(format!("{tname}/{sub} 가 디렉터리가 아님")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => twarnings.push(format!("{tname}/{sub} 를 볼 수 없음: {e}")),
             }
         }
-        for w in &warnings {
-            eprintln!("snapshot-manifest: {w}");
+        for w in &twarnings {
+            warnings.push(w.clone());
         }
         if files.is_empty() {
-            eprintln!("snapshot-manifest: 경고: {tname}: 해시할 본문·목록 xml 이 없음");
+            warnings.push(format!("{tname}: 해시할 본문·목록 xml 이 없음"));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for w in files.windows(2) {
@@ -305,7 +351,7 @@ pub fn scan(snap: &Path, jobs: usize) -> std::io::Result<BTreeMap<String, Vec<Ro
         });
         out.insert(tname, results?);
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
 fn aggregate(rows: &[Row]) -> String {
@@ -324,7 +370,11 @@ fn aggregate(rows: &[Row]) -> String {
     hex_lower(&h.finalize())
 }
 
-pub fn summarize(snap: &Path, date: &str, rows: &BTreeMap<String, Vec<Row>>) -> Result<Value, String> {
+pub fn summarize(
+    snap: &Path,
+    date: &str,
+    rows: &BTreeMap<String, Vec<Row>>,
+) -> Result<Value, String> {
     let mut targets = Map::new();
     let mut total_bodies = 0u64;
     let mut total_bytes = 0u64;
@@ -369,9 +419,19 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "out".into());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.to_path_buf();
-    tmp.set_file_name(format!(".{name}.tmp{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    tmp.set_file_name(format!(".{name}.tmp{}.{seq}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e
@@ -390,8 +450,7 @@ fn files_gz_bytes(rows: &BTreeMap<String, Vec<Row>>) -> std::io::Result<Vec<u8>>
             obj.insert("serial".into(), json!(serial));
             obj.insert("sha256".into(), json!(sha));
             obj.insert("target".into(), json!(t));
-            let line =
-                serde_json::to_string(&Value::Object(obj)).map_err(std::io::Error::other)?;
+            let line = serde_json::to_string(&Value::Object(obj)).map_err(std::io::Error::other)?;
             gz.write_all(line.as_bytes())?;
             gz.write_all(b"\n")?;
         }
@@ -450,13 +509,28 @@ fn write_staged(path: &Path, bytes: &[u8], tag: &str) -> std::io::Result<PathBuf
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "out".into());
-    let tmp = path.with_file_name(format!(".{name}.{tag}{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{tag}{}.{seq}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     Ok(tmp)
 }
 
 pub fn read_files(path: &Path) -> std::io::Result<BTreeMap<(String, String), (u64, String)>> {
-    read_files_limited(path, MAX_FILES_UNCOMPRESSED, MAX_FILES_LINE, MAX_FILES_ITEMS)
+    read_files_limited(
+        path,
+        MAX_FILES_UNCOMPRESSED,
+        MAX_FILES_LINE,
+        MAX_FILES_ITEMS,
+    )
 }
 
 fn read_line_limited<R: BufRead>(
@@ -540,13 +614,35 @@ fn read_files_limited(
                 ));
             }
             let v: Value = serde_json::from_str(ln).map_err(std::io::Error::other)?;
-            let Some(target) = v.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(obj) = v.as_object() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("files 목록 {lineno}행: JSON 객체가 아님"),
+                ));
+            };
+            for k in obj.keys() {
+                if !["target", "serial", "bytes", "sha256"].contains(&k.as_str()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("files 목록 {lineno}행: 모르는 키 '{k}'"),
+                    ));
+                }
+            }
+            let Some(target) = v
+                .get("target")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("files 목록 {lineno}행: 필수 키 'target' 누락"),
                 ));
             };
-            let Some(serial) = v.get("serial").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(serial) = v
+                .get("serial")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("files 목록 {lineno}행: 필수 키 'serial' 누락"),
@@ -558,7 +654,11 @@ fn read_files_limited(
                     format!("files 목록 {lineno}행: 필수 키 'bytes' 누락"),
                 ));
             };
-            let Some(sha) = v.get("sha256").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(sha) = v
+                .get("sha256")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("files 목록 {lineno}행: 필수 키 'sha256' 누락"),
@@ -611,11 +711,15 @@ pub fn verify(
     }
     match summary.get("schema").and_then(Value::as_u64) {
         Some(sc) if sc == SCHEMA => {}
-        other => diffs.push(format!("루트 schema 불일치 (기대 {SCHEMA}, 실제 {other:?})")),
+        other => diffs.push(format!(
+            "루트 schema 불일치 (기대 {SCHEMA}, 실제 {other:?})"
+        )),
     }
     let date = summary.get("date").and_then(Value::as_str).unwrap_or("");
     if !is_iso_date(date) {
-        diffs.push(format!("루트 date 가 날짜 형식(YYYY-MM-DD)이 아님: {date:?}"));
+        diffs.push(format!(
+            "루트 date 가 날짜 형식(YYYY-MM-DD)이 아님: {date:?}"
+        ));
     } else if let Some(expected) = date_of_path(snap) {
         if expected != date {
             diffs.push(format!(
@@ -625,7 +729,9 @@ pub fn verify(
     }
     match summary.get("source").and_then(Value::as_str) {
         Some(s) if s == SOURCE => {}
-        other => diffs.push(format!("루트 source 불일치 (기대 {SOURCE:?}, 실제 {other:?})")),
+        other => diffs.push(format!(
+            "루트 source 불일치 (기대 {SOURCE:?}, 실제 {other:?})"
+        )),
     }
     let mine = match summarize(snap, date, rows) {
         Ok(v) => v,
@@ -703,7 +809,10 @@ pub fn verify(
                     }
                 }
                 for field in ["bodies", "bytes", "catalog"] {
-                    match (av.get(field).and_then(Value::as_u64), bv.get(field).and_then(Value::as_u64)) {
+                    match (
+                        av.get(field).and_then(Value::as_u64),
+                        bv.get(field).and_then(Value::as_u64),
+                    ) {
                         (Some(x), Some(y)) => {
                             if x != y {
                                 diffs.push(format!("{t}: {field} 다름 (요약 {x}, 실제 {y})"));
@@ -745,15 +854,23 @@ pub fn verify(
                 local.insert((t.clone(), s.clone()), (*n, h.clone()));
             }
         }
-        let missing: Vec<&(String, String)> =
-            expected.keys().filter(|k| !local.contains_key(*k)).collect();
-        let extra: Vec<&(String, String)> =
-            local.keys().filter(|k| !expected.contains_key(*k)).collect();
+        let missing: Vec<&(String, String)> = expected
+            .keys()
+            .filter(|k| !local.contains_key(*k))
+            .collect();
+        let extra: Vec<&(String, String)> = local
+            .keys()
+            .filter(|k| !expected.contains_key(*k))
+            .collect();
         let changed: Vec<&(String, String)> = expected
             .keys()
             .filter(|k| local.get(*k).map(|v| v != &expected[*k]).unwrap_or(false))
             .collect();
-        for (name, ks) in [("없음", missing), ("더 있음", extra), ("내용 다름", changed)] {
+        for (name, ks) in [
+            ("없음", missing),
+            ("더 있음", extra),
+            ("내용 다름", changed),
+        ] {
             if !ks.is_empty() {
                 let preview: Vec<String> = ks
                     .iter()
@@ -761,7 +878,11 @@ pub fn verify(
                     .map(|(t, s)| format!("{t}/{s}"))
                     .collect();
                 let suffix = if ks.len() > limit { " …" } else { "" };
-                diffs.push(format!("파일 {name} {}건: {}{suffix}", ks.len(), preview.join(", ")));
+                diffs.push(format!(
+                    "파일 {name} {}건: {}{suffix}",
+                    ks.len(),
+                    preview.join(", ")
+                ));
             }
         }
     }
@@ -780,9 +901,9 @@ fn usage() {
 fn option_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     match args.get(*i + 1) {
         None => Err(format!("{flag} 값이 필요합니다")),
-        Some(v) if v.starts_with("--") => Err(format!(
-            "{flag} 값이 필요한데 다음 인자가 옵션입니다: {v}"
-        )),
+        Some(v) if v.starts_with("--") => {
+            Err(format!("{flag} 값이 필요한데 다음 인자가 옵션입니다: {v}"))
+        }
         Some(v) => {
             *i += 2;
             Ok(v.clone())
@@ -798,8 +919,8 @@ fn parse_jobs(v: &str) -> Result<usize, String> {
     }
 }
 
-/// 출력 파일이 스냅샷의 `body`·`list` 아래면 다음 스캔에서 본문으로 잡힌다.
-fn output_inside_body(snap: &Path, out: &Path) -> Option<PathBuf> {
+/// `..` 와 심볼릭 링크를 풀어 경로를 맞춘다. 없는 꼬리는 그대로 붙인다.
+fn resolve_lenient(p: &Path) -> PathBuf {
     let abs = |p: &Path| -> PathBuf {
         if p.is_absolute() {
             p.to_path_buf()
@@ -809,15 +930,42 @@ fn output_inside_body(snap: &Path, out: &Path) -> Option<PathBuf> {
                 .unwrap_or_else(|_| p.to_path_buf())
         }
     };
-    let snap = abs(snap);
-    let out = abs(out);
-    let rel = out.strip_prefix(&snap).ok()?.to_path_buf();
+    let full = abs(p);
+    let mut cur = full.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for t in tail.iter().rev() {
+                out.push(t);
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(par)) => {
+                tail.push(n.to_os_string());
+                cur = par;
+            }
+            _ => return full,
+        }
+    }
+}
+
+/// 출력 파일이 스냅샷의 `body`·`list` 아래거나 대상 `catalog.jsonl` 이면 스냅샷을 훼손한다 (#870).
+fn output_conflict(snap: &Path, out: &Path) -> Option<(String, PathBuf)> {
+    let snap_r = resolve_lenient(snap);
+    let out_r = resolve_lenient(out);
+    let rel = out_r.strip_prefix(&snap_r).ok()?.to_path_buf();
     let mut it = rel.components();
-    it.next()?;
+    let target = it.next()?;
     let sub = it.next()?;
     let s = sub.as_os_str();
     if (s == "body" || s == "list") && it.next().is_some() {
-        return Some(rel);
+        return Some(("스냅샷 body/list 아래에 있습니다".into(), rel));
+    }
+    if s == "catalog.jsonl" && it.next().is_none() {
+        let _ = target;
+        return Some(("스냅샷 대상의 catalog.jsonl 입니다".into(), rel));
     }
     None
 }
@@ -919,16 +1067,13 @@ fn run_build(args: &[String]) -> i32 {
         eprintln!("스냅샷 디렉터리가 없음: {}", snap.display());
         return 2;
     }
-    if output_inside_body(&snap, &out).is_some() {
-        eprintln!(
-            "--out 이 스냅샷 body/list 아래에 있습니다(다음 스캔에서 본문으로 잡힘): {}",
-            out.display()
-        );
+    if let Some((reason, rel)) = output_conflict(&snap, &out) {
+        eprintln!("--out 이 {reason}({}): {}", rel.display(), out.display());
         return 2;
     }
     if let Some(fp) = &files {
-        if output_inside_body(&snap, fp).is_some() {
-            eprintln!("--files 가 스냅샷 body/list 아래에 있습니다: {}", fp.display());
+        if let Some((reason, rel)) = output_conflict(&snap, fp) {
+            eprintln!("--files 가 {reason}({}): {}", rel.display(), fp.display());
             return 2;
         }
         // --out 과 --files 가 같은 파일이면 요약을 쓴 뒤 같은 파일을 gzip 목록으로 덮어 요약이 사라진다 (#915).
@@ -940,13 +1085,27 @@ fn run_build(args: &[String]) -> i32 {
             return 2;
         }
     }
-    let rows = match scan(&snap, jobs) {
+    let (rows, scan_warnings) = match scan_with_warnings(&snap, jobs) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("스냅샷 스캔 실패: {e}");
             return 1;
         }
     };
+    if !scan_warnings.is_empty() {
+        for w in &scan_warnings {
+            eprintln!("스냅샷 스캔 경고: {w}");
+        }
+        eprintln!(
+            "불완전한 스냅샷은 성공으로 기록하지 않습니다 (경고 {}건)",
+            scan_warnings.len()
+        );
+        return 1;
+    }
+    if rows.is_empty() || rows.values().all(|v| v.is_empty()) {
+        eprintln!("스냅샷에 해시할 대상이 없습니다: {}", snap.display());
+        return 1;
+    }
     let s = match summarize(&snap, &date, &rows) {
         Ok(v) => v,
         Err(e) => {
@@ -984,7 +1143,9 @@ fn run_build(args: &[String]) -> i32 {
     let backup_out = if files.is_some() && out.exists() {
         let b = out.with_file_name(format!(
             ".{}.bak{}",
-            out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into()),
+            out.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "out".into()),
             std::process::id()
         ));
         let _ = fs::remove_file(&b);
@@ -1005,7 +1166,11 @@ fn run_build(args: &[String]) -> i32 {
     if let Err(e) = fs::rename(&tmp_out, &out) {
         if let Some(b) = &backup_out {
             if let Err(re) = fs::rename(b, &out) {
-                eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+                eprintln!(
+                    "기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다",
+                    b.display(),
+                    out.display()
+                );
             }
         }
         let _ = fs::remove_file(&tmp_out);
@@ -1023,7 +1188,11 @@ fn run_build(args: &[String]) -> i32 {
             }
             if let Some(b) = &backup_out {
                 if let Err(re) = fs::rename(b, &out) {
-                    eprintln!("기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다", b.display(), out.display());
+                    eprintln!(
+                        "기존 요약 복원도 실패({} → {}: {re}) — 백업을 지우지 않고 남긴다",
+                        b.display(),
+                        out.display()
+                    );
                 }
             }
             let _ = fs::remove_file(tf);
@@ -1102,7 +1271,7 @@ fn run_verify(args: &[String]) -> i32 {
         eprintln!("스냅샷 디렉터리가 없음: {}", snap.display());
         return 2;
     }
-    let rows = match scan(snap, jobs) {
+    let (rows, scan_warnings) = match scan_with_warnings(snap, jobs) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("스냅샷 스캔 실패: {e}");
@@ -1133,7 +1302,11 @@ fn run_verify(args: &[String]) -> i32 {
         },
         None => None,
     };
-    let diffs = verify(snap, &summary, &rows, file_map.as_ref(), 20);
+    let mut diffs: Vec<String> = scan_warnings
+        .iter()
+        .map(|w| format!("스냅샷 스캔 경고: {w}"))
+        .collect();
+    diffs.extend(verify(snap, &summary, &rows, file_map.as_ref(), 20));
     for d in &diffs {
         println!("DIFF {d}");
     }
@@ -1205,19 +1378,43 @@ mod tests {
 
         let mut t = sum.clone();
         t["targets"]["law"]["bodies"] = json!(99);
-        assert!(verify(&snap, &t, &rows, None, 20).iter().any(|d| d.contains("bodies")), "{:?}", verify(&snap, &t, &rows, None, 20));
+        assert!(
+            verify(&snap, &t, &rows, None, 20)
+                .iter()
+                .any(|d| d.contains("bodies")),
+            "{:?}",
+            verify(&snap, &t, &rows, None, 20)
+        );
 
         let mut t = sum.clone();
         t["targets"]["law"]["bytes"] = json!(999999);
-        assert!(verify(&snap, &t, &rows, None, 20).iter().any(|d| d.contains("bytes")), "{:?}", verify(&snap, &t, &rows, None, 20));
+        assert!(
+            verify(&snap, &t, &rows, None, 20)
+                .iter()
+                .any(|d| d.contains("bytes")),
+            "{:?}",
+            verify(&snap, &t, &rows, None, 20)
+        );
 
         let mut t = sum.clone();
         t["date"] = json!("2026-12-16");
-        assert!(verify(&snap, &t, &rows, None, 20).iter().any(|d| d.contains("date")), "{:?}", verify(&snap, &t, &rows, None, 20));
+        assert!(
+            verify(&snap, &t, &rows, None, 20)
+                .iter()
+                .any(|d| d.contains("date")),
+            "{:?}",
+            verify(&snap, &t, &rows, None, 20)
+        );
 
         let mut t = sum.clone();
         t["source"] = json!("manual edit");
-        assert!(verify(&snap, &t, &rows, None, 20).iter().any(|d| d.contains("source")), "{:?}", verify(&snap, &t, &rows, None, 20));
+        assert!(
+            verify(&snap, &t, &rows, None, 20)
+                .iter()
+                .any(|d| d.contains("source")),
+            "{:?}",
+            verify(&snap, &t, &rows, None, 20)
+        );
 
         let mut t = sum.clone();
         t["extra"] = json!(1);
@@ -1241,7 +1438,11 @@ mod tests {
         // catalog.jsonl 자리에 디렉터리를 둔다(읽기 실패).
         fs::create_dir_all(snap.join("law/catalog.jsonl")).unwrap();
         let out = root.join("summary.json");
-        assert_ne!(build_into(&snap, &out, "2026-12-15"), 0, "읽을 수 없는 catalog 로 요약을 썼다");
+        assert_ne!(
+            build_into(&snap, &out, "2026-12-15"),
+            0,
+            "읽을 수 없는 catalog 로 요약을 썼다"
+        );
         assert!(!out.exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -1273,7 +1474,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            fs::write(body.join(OsStr::from_bytes(b"bad\xff.xml")), "<법령>다</법령>").unwrap();
+            fs::write(
+                body.join(OsStr::from_bytes(b"bad\xff.xml")),
+                "<법령>다</법령>",
+            )
+            .unwrap();
         }
         let rows = scan(&root, 1).unwrap();
         #[cfg(unix)]
@@ -1283,7 +1488,10 @@ mod tests {
         let serials: Vec<&String> = rows["law"].iter().map(|r| &r.0).collect();
         let uniq: std::collections::BTreeSet<&&String> = serials.iter().collect();
         assert_eq!(uniq.len(), serials.len(), "serial 이 겹쳤다: {serials:?}");
-        assert!(serials.iter().any(|s| s.contains("sub/000002")), "{serials:?}");
+        assert!(
+            serials.iter().any(|s| s.contains("sub/000002")),
+            "{serials:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1300,18 +1508,16 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 이슈 737: 빈 스냅샷으로 만든 요약을 verify 가 거부하지 않는다(build 결과와 같은 판정).
+    /// #870: 대상이 하나도 없는 빈 스냅샷은 본문 0건 요약으로 성공 기록되지 않는다.
     #[test]
-    fn empty_snapshot_build_passes_verify() {
+    fn empty_snapshot_build_fails_870() {
         let root = std::env::temp_dir().join(format!("klaw_snap_empty_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let snap = root.join("snap/2026-12-15");
         fs::create_dir_all(&snap).unwrap();
         let out = root.join("summary.json");
-        assert_eq!(build_into(&snap, &out, "2026-12-15"), 0);
-        let sum = read_summary(&out);
-        let rows = scan(&snap, 1).unwrap();
-        assert!(verify(&snap, &sum, &rows, None, 20).is_empty(), "{:?}", verify(&snap, &sum, &rows, None, 20));
+        assert_eq!(build_into(&snap, &out, "2026-12-15"), 1);
+        assert!(!out.exists(), "빈 스냅샷을 성공 요약으로 쓰지 않는다");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1326,16 +1532,27 @@ mod tests {
         {
             let raw = File::create(&bad_sha).unwrap();
             let mut gz = GzBuilder::new().mtime(0).write(raw, Compression::default());
-            gz.write_all(b"{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"zz\"}\n").unwrap();
+            gz.write_all(b"{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"zz\"}\n")
+                .unwrap();
             gz.finish().unwrap();
         }
-        assert!(read_files(&bad_sha).is_err(), "sha256 형식을 검사하지 않았다");
+        assert!(
+            read_files(&bad_sha).is_err(),
+            "sha256 형식을 검사하지 않았다"
+        );
 
         let good = root.join("good.jsonl.gz");
         {
             let raw = File::create(&good).unwrap();
             let mut gz = GzBuilder::new().mtime(0).write(raw, Compression::default());
-            gz.write_all(format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{}\"}}\n", "a".repeat(64)).as_bytes()).unwrap();
+            gz.write_all(
+                format!(
+                    "{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{}\"}}\n",
+                    "a".repeat(64)
+                )
+                .as_bytes(),
+            )
+            .unwrap();
             gz.finish().unwrap();
         }
         assert!(read_files(&good).is_ok());
@@ -1343,7 +1560,10 @@ mod tests {
         let mut bytes = fs::read(&good).unwrap();
         bytes.extend_from_slice(b"junk");
         fs::write(&trailing, bytes).unwrap();
-        assert!(read_files(&trailing).is_err(), "압축 스트림 뒤 잉여 데이터를 무시했다");
+        assert!(
+            read_files(&trailing).is_err(),
+            "압축 스트림 뒤 잉여 데이터를 무시했다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1362,19 +1582,27 @@ mod tests {
             p
         };
         let sha = "a".repeat(64);
-        let good = format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
-        let good2 = format!("{{\"target\":\"law\",\"serial\":\"2\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
+        let good =
+            format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
+        let good2 =
+            format!("{{\"target\":\"law\",\"serial\":\"2\",\"bytes\":1,\"sha256\":\"{sha}\"}}\n");
         // 한 줄 상한: 유효한 JSON 이지만 상한(120바이트)보다 긴 줄
         let long_line = format!("{{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"{sha}\",\"pad\":\"{}\"}}\n", "x".repeat(200));
         let p_long = write_gz("long.jsonl.gz", &long_line);
-        let err = read_files_limited(&p_long, 100_000, 120, 100).unwrap_err().to_string();
+        let err = read_files_limited(&p_long, 100_000, 120, 100)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("한 줄"), "{err}");
         // 해제 크기 상한
         let p = write_gz("total.jsonl.gz", &format!("{good}{good2}"));
-        let err = read_files_limited(&p, 20, 1024, 100).unwrap_err().to_string();
+        let err = read_files_limited(&p, 20, 1024, 100)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("상한"), "{err}");
         // 항목 수 상한
-        let err = read_files_limited(&p, 100_000, 1024, 1).unwrap_err().to_string();
+        let err = read_files_limited(&p, 100_000, 1024, 1)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("항목 수"), "{err}");
         // 정상 레코드는 통과
         assert_eq!(read_files_limited(&p, 100_000, 1024, 2).unwrap().len(), 2);
@@ -1400,36 +1628,56 @@ mod tests {
 
         // 값 자리에 다른 옵션이 오면 그것을 값으로 삼키지 않는다.
         assert_eq!(
-            run(&["build".into(), s.clone(), "--date".into(), "--out".into(), out.clone()]),
+            run(&[
+                "build".into(),
+                s.clone(),
+                "--date".into(),
+                "--out".into(),
+                out.clone()
+            ]),
             2
         );
         // 중복 옵션은 마지막 값만 조용히 남기지 않는다.
         assert_eq!(
             run(&[
-                "build".into(), s.clone(),
-                "--date".into(), "2026-12-15".into(),
-                "--date".into(), "2026-12-16".into(),
-                "--out".into(), out.clone(),
+                "build".into(),
+                s.clone(),
+                "--date".into(),
+                "2026-12-15".into(),
+                "--date".into(),
+                "2026-12-16".into(),
+                "--out".into(),
+                out.clone(),
             ]),
             2
         );
         // 거대한 --jobs
         assert_eq!(
             run(&[
-                "build".into(), s.clone(),
-                "--date".into(), "2026-12-15".into(),
-                "--out".into(), out.clone(),
-                "--jobs".into(), "100000".into(),
+                "build".into(),
+                s.clone(),
+                "--date".into(),
+                "2026-12-15".into(),
+                "--out".into(),
+                out.clone(),
+                "--jobs".into(),
+                "100000".into(),
             ]),
             2
         );
         // 스냅샷 본문 아래에 출력하면 다음 스캔에서 본문으로 잡힌다.
-        let inside = snap.join("law/body/summary.json").to_string_lossy().into_owned();
+        let inside = snap
+            .join("law/body/summary.json")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             run(&[
-                "build".into(), s.clone(),
-                "--date".into(), "2026-12-15".into(),
-                "--out".into(), inside,
+                "build".into(),
+                s.clone(),
+                "--date".into(),
+                "2026-12-15".into(),
+                "--out".into(),
+                inside,
             ]),
             2
         );
@@ -1464,13 +1712,22 @@ mod tests {
             (1, "0".repeat(64)),
         )]);
         let wrong_diffs = verify(&dir, &sum, &rows, Some(&wrong_files), 20);
-        assert!(wrong_diffs.iter().any(|d| d.contains("파일 없음")), "{wrong_diffs:?}");
-        assert!(wrong_diffs.iter().any(|d| d.contains("파일 더 있음")), "{wrong_diffs:?}");
+        assert!(
+            wrong_diffs.iter().any(|d| d.contains("파일 없음")),
+            "{wrong_diffs:?}"
+        );
+        assert!(
+            wrong_diffs.iter().any(|d| d.contains("파일 더 있음")),
+            "{wrong_diffs:?}"
+        );
 
         // catalog가 사라지면 본문 해시가 같아도 실패해야 한다.
         fs::remove_file(dir.join("law").join("catalog.jsonl")).unwrap();
         let catalog_diffs = verify(&dir, &sum, &rows, Some(&read_back), 20);
-        assert!(catalog_diffs.iter().any(|d| d.contains("catalog 다름")), "{catalog_diffs:?}");
+        assert!(
+            catalog_diffs.iter().any(|d| d.contains("catalog 다름")),
+            "{catalog_diffs:?}"
+        );
 
         // 요약 JSON에 catalog 필드가 누락된 구형/손상 manifest 도 로컬 catalog 가 없을 때 침묵 통과하지 않아야 한다.
         let mut legacy_sum = sum.clone();
@@ -1480,7 +1737,9 @@ mod tests {
             .remove("catalog");
         let legacy_diffs = verify(&dir, &legacy_sum, &rows, Some(&read_back), 20);
         assert!(
-            legacy_diffs.iter().any(|d| d.contains("요약에 catalog 필드가 없음")),
+            legacy_diffs
+                .iter()
+                .any(|d| d.contains("요약에 catalog 필드가 없음")),
             "{legacy_diffs:?}"
         );
         fs::write(dir.join("law").join("catalog.jsonl"), "{\"id\":1}\n\n").unwrap();
@@ -1490,7 +1749,10 @@ mod tests {
         let rows2 = scan(&dir, 2).unwrap();
         let diffs = verify(&dir, &sum, &rows2, Some(&read_back), 20);
         assert!(diffs.iter().any(|d| d.contains("내용 다름")), "{diffs:?}");
-        assert!(diffs.iter().any(|d| d.contains("루트 sha256 불일치")), "{diffs:?}");
+        assert!(
+            diffs.iter().any(|d| d.contains("루트 sha256 불일치")),
+            "{diffs:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1504,7 +1766,11 @@ mod tests {
         fs::create_dir_all(&law_body).unwrap();
         fs::create_dir_all(&lic_list).unwrap();
         fs::write(law_body.join("000001.xml"), "<법령>원본</법령>").unwrap();
-        fs::write(dir.join("law/catalog.jsonl"), "{\"id\":\"1\",\"name\":\"A\"}\n").unwrap();
+        fs::write(
+            dir.join("law/catalog.jsonl"),
+            "{\"id\":\"1\",\"name\":\"A\"}\n",
+        )
+        .unwrap();
         fs::write(lic_list.join("page_00001.xml"), "<목록>별표1</목록>").unwrap();
 
         let rows = scan(&dir, 2).unwrap();
@@ -1521,11 +1787,22 @@ mod tests {
         fs::write(lic_list.join("page_00001.xml"), "<목록>별표1</목록>").unwrap();
 
         // 2) catalog.jsonl 동일 줄 수 내용 변조 시 탐지
-        fs::write(dir.join("law/catalog.jsonl"), "{\"id\":\"9\",\"name\":\"Z\"}\n").unwrap();
+        fs::write(
+            dir.join("law/catalog.jsonl"),
+            "{\"id\":\"9\",\"name\":\"Z\"}\n",
+        )
+        .unwrap();
         let rows_cat = scan(&dir, 2).unwrap();
         let d_cat = verify(&dir, &sum, &rows_cat, None, 20);
-        assert!(d_cat.iter().any(|d| d.contains("catalog_sha256 다름")), "{d_cat:?}");
-        fs::write(dir.join("law/catalog.jsonl"), "{\"id\":\"1\",\"name\":\"A\"}\n").unwrap();
+        assert!(
+            d_cat.iter().any(|d| d.contains("catalog_sha256 다름")),
+            "{d_cat:?}"
+        );
+        fs::write(
+            dir.join("law/catalog.jsonl"),
+            "{\"id\":\"1\",\"name\":\"A\"}\n",
+        )
+        .unwrap();
 
         // 3) 루트 필드 변조 및 빈 {} 요약 거부
         let mut tampered = sum.clone();
@@ -1533,9 +1810,18 @@ mod tests {
         tampered["bodies"] = json!(999999);
         tampered["schema"] = json!(999);
         let d_root = verify(&dir, &tampered, &rows, None, 20);
-        assert!(d_root.iter().any(|d| d.contains("루트 schema 불일치")), "{d_root:?}");
-        assert!(d_root.iter().any(|d| d.contains("루트 bodies 불일치")), "{d_root:?}");
-        assert!(d_root.iter().any(|d| d.contains("루트 sha256 불일치")), "{d_root:?}");
+        assert!(
+            d_root.iter().any(|d| d.contains("루트 schema 불일치")),
+            "{d_root:?}"
+        );
+        assert!(
+            d_root.iter().any(|d| d.contains("루트 bodies 불일치")),
+            "{d_root:?}"
+        );
+        assert!(
+            d_root.iter().any(|d| d.contains("루트 sha256 불일치")),
+            "{d_root:?}"
+        );
 
         let empty_dir = dir.join("empty_snap");
         fs::create_dir_all(&empty_dir).unwrap();
@@ -1547,8 +1833,14 @@ mod tests {
         {
             let raw = File::create(&dup_gz).unwrap();
             let mut gz = GzBuilder::new().mtime(0).write(raw, Compression::default());
-            gz.write_all(b"{\"target\":\"law\",\"serial\":\"000001\",\"bytes\":1,\"sha256\":\"aa\"}\n").unwrap();
-            gz.write_all(b"{\"target\":\"law\",\"serial\":\"000001\",\"bytes\":2,\"sha256\":\"bb\"}\n").unwrap();
+            gz.write_all(
+                b"{\"target\":\"law\",\"serial\":\"000001\",\"bytes\":1,\"sha256\":\"aa\"}\n",
+            )
+            .unwrap();
+            gz.write_all(
+                b"{\"target\":\"law\",\"serial\":\"000001\",\"bytes\":2,\"sha256\":\"bb\"}\n",
+            )
+            .unwrap();
             gz.finish().unwrap();
         }
         assert!(read_files(&dup_gz).is_err());
@@ -1602,8 +1894,14 @@ mod tests {
         let s = snap.to_string_lossy().into_owned();
         let p = same.to_string_lossy().into_owned();
         let rc = run(&[
-            "build".into(), s.clone(), "--date".into(), "2026-12-15".into(),
-            "--out".into(), p.clone(), "--files".into(), p.clone(),
+            "build".into(),
+            s.clone(),
+            "--date".into(),
+            "2026-12-15".into(),
+            "--out".into(),
+            p.clone(),
+            "--files".into(),
+            p.clone(),
         ]);
         assert_eq!(rc, 2, "같은 경로는 사용법 오류로 거부해야 한다");
         assert!(!same.exists(), "같은 경로에 아무것도 쓰면 안 된다");
@@ -1616,18 +1914,28 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let rc = run(&[
-            "build".into(), s.clone(), "--date".into(), "2026-12-15".into(),
-            "--out".into(), real.to_string_lossy().into_owned(),
-            "--files".into(), link.to_string_lossy().into_owned(),
+            "build".into(),
+            s.clone(),
+            "--date".into(),
+            "2026-12-15".into(),
+            "--out".into(),
+            real.to_string_lossy().into_owned(),
+            "--files".into(),
+            link.to_string_lossy().into_owned(),
         ]);
         assert_eq!(rc, 2, "심볼릭 링크로 같은 파일을 가리켜도 거부해야 한다");
         assert_eq!(fs::read_to_string(&real).unwrap(), "old");
         // ./ 가 섞인 경로도 같은 파일로 본다.
         let dot = format!("{}/./x.json", sub.display());
         let rc = run(&[
-            "build".into(), s, "--date".into(), "2026-12-15".into(),
-            "--out".into(), real.to_string_lossy().into_owned(),
-            "--files".into(), dot,
+            "build".into(),
+            s,
+            "--date".into(),
+            "2026-12-15".into(),
+            "--out".into(),
+            real.to_string_lossy().into_owned(),
+            "--files".into(),
+            dot,
         ]);
         assert_eq!(rc, 2, "./ 가 섞인 같은 파일도 거부해야 한다");
         assert_eq!(fs::read_to_string(&real).unwrap(), "old");
@@ -1637,7 +1945,8 @@ mod tests {
     /// #915: 파일 목록을 쓸 수 없으면 요약도 새로 쓰지 않아 새 요약+옛 목록 쌍을 남기지 않는다.
     #[test]
     fn issue_915_build_unwritable_files_keeps_previous_summary() {
-        let root = std::env::temp_dir().join(format!("klaw_snap_915_partial_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("klaw_snap_915_partial_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let snap = root.join("snap/2026-12-15");
         fs::create_dir_all(snap.join("law/body")).unwrap();
@@ -1649,10 +1958,14 @@ mod tests {
         fs::write(&blocker, "x").unwrap();
         let bad_files = blocker.join("files.jsonl.gz");
         let rc = run(&[
-            "build".into(), snap.to_string_lossy().into_owned(),
-            "--date".into(), "2026-12-15".into(),
-            "--out".into(), out.to_string_lossy().into_owned(),
-            "--files".into(), bad_files.to_string_lossy().into_owned(),
+            "build".into(),
+            snap.to_string_lossy().into_owned(),
+            "--date".into(),
+            "2026-12-15".into(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+            "--files".into(),
+            bad_files.to_string_lossy().into_owned(),
         ]);
         assert_ne!(rc, 0, "파일 목록을 쓰지 못했는데 성공하면 안 된다");
         assert_eq!(
@@ -1661,11 +1974,162 @@ mod tests {
             "파일 목록 실패 시 기존 요약을 그대로 보존해야 한다"
         );
         // 쓰지 못한 경로에 새 요약 조각(.summary.json.tmp*)도 남지 않는다.
-        let leftovers: Vec<_> = fs::read_dir(&root).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".summary.json.tmp"))
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".summary.json.tmp")
+            })
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn scan_warnings_fail_build_and_verify_870() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_warn870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(root.join("outside.xml"), "<법령>밖</법령>").unwrap();
+            std::os::unix::fs::symlink(root.join("outside.xml"), snap.join("law/body/link.xml"))
+                .unwrap();
+        }
+        let out = root.join("summary.json");
+        assert_eq!(
+            build_into(&snap, &out, "2026-12-15"),
+            1,
+            "경고가 있는 스냅샷을 성공으로 기록한다"
+        );
+        assert!(!out.exists());
+        let (rows, warnings) = scan_with_warnings(&snap, 1).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("심볼릭 링크")),
+            "{warnings:?}"
+        );
+        let sum = summarize(&snap, "2026-12-15", &rows).unwrap();
+        let mut diffs: Vec<String> = warnings
+            .iter()
+            .map(|w| format!("스냅샷 스캔 경고: {w}"))
+            .collect();
+        diffs.extend(verify(&snap, &sum, &rows, None, 20));
+        assert!(!diffs.is_empty(), "verify 도 경고를 성공으로 삼키지 않는다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_rejects_scalars_and_fifo_and_files_rejects_unknown_keys_870() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_cat870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        fs::write(snap.join("law/catalog.jsonl"), "123\n").unwrap();
+        assert!(
+            summarize(&snap, "2026-12-15", &scan(&snap, 1).unwrap()).is_err(),
+            "스칼라 catalog 행을 건수로 세면 안 된다"
+        );
+        // FIFO catalog 는 열기 전에 거부한다(열면 멈춘다).
+        fs::remove_file(snap.join("law/catalog.jsonl")).unwrap();
+        let fifo_made = std::process::Command::new("mkfifo")
+            .arg(snap.join("law/catalog.jsonl"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if fifo_made {
+            let err = catalog_stats(&snap.join("law/catalog.jsonl")).unwrap_err();
+            assert!(err.contains("정규 파일이 아님"), "{err}");
+            assert!(summarize(&snap, "2026-12-15", &scan(&snap, 1).unwrap()).is_err());
+        }
+        // --files 목록의 모르는 키는 거부한다.
+        let gz = root.join("files.jsonl.gz");
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            use std::io::Write;
+            let raw = File::create(&gz).unwrap();
+            let mut enc = GzEncoder::new(raw, Compression::default());
+            enc.write_all(b"{\"target\":\"law\",\"serial\":\"1\",\"bytes\":1,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"extra\":1}\n").unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(read_files(&gz).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn output_path_checks_catalog_dotdot_and_symlink_parent_870() {
+        let root = std::env::temp_dir().join(format!("klaw_snap_out870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap/2026-12-15");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/000001.xml"), "<법령>가</법령>").unwrap();
+        let s = snap.to_string_lossy().into_owned();
+        let cat = snap.join("law/catalog.jsonl");
+        assert_eq!(
+            run(&[
+                "build".into(),
+                s.clone(),
+                "--date".into(),
+                "2026-12-15".into(),
+                "--out".into(),
+                cat.to_string_lossy().into_owned()
+            ]),
+            2
+        );
+        let dotdot = snap.join("law/../law/body/x.json");
+        assert_eq!(
+            run(&[
+                "build".into(),
+                s.clone(),
+                "--date".into(),
+                "2026-12-15".into(),
+                "--out".into(),
+                dotdot.to_string_lossy().into_owned()
+            ]),
+            2
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(snap.join("law"), snap.join("linkdir")).unwrap();
+            let via_link = snap.join("linkdir/body/x.json");
+            assert_eq!(
+                run(&[
+                    "build".into(),
+                    s.clone(),
+                    "--date".into(),
+                    "2026-12-15".into(),
+                    "--out".into(),
+                    via_link.to_string_lossy().into_owned()
+                ]),
+                2
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn warning_asymmetry_fixed_990() {
+        let dir = std::env::temp_dir().join(format!("klaw_snap990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law/body")).unwrap();
+        fs::create_dir_all(dir.join("_hidden")).unwrap();
+        fs::write(dir.join("README.txt"), "x").unwrap();
+        fs::write(dir.join("law/body/1.xml"), "<x/>").unwrap();
+        let (_, w) = scan_with_warnings(&dir, 1).unwrap();
+        assert!(w.is_empty(), "의도된 제외는 경고가 아니다: {w:?}");
+        fs::write(dir.join("law/body/note.txt"), "x").unwrap();
+        fs::write(dir.join("law/body/.xml"), "<x/>").unwrap();
+        let (_, w) = scan_with_warnings(&dir, 1).unwrap();
+        assert_eq!(w.len(), 2, "비-XML·빈 stem 은 경고다: {w:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

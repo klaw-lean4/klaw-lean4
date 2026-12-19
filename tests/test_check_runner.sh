@@ -64,6 +64,13 @@ failures=()
 record_pipeline_errors "empty pipeline status" \
   || { echo "empty pipeline status was hidden"; exit 1; }
 [ "$fail" -eq 1 ] || { echo "empty pipeline status did not set fail"; exit 1; }
+# 인자 0개로 부르면 `set -u` 에서 `$1` 미바인딩으로 셸이 죽지 않고 실패로 기록해야 한다 (#873).
+fail=0
+failures=()
+record_pipeline_errors || { echo "zero-arg pipeline status was hidden"; exit 1; }
+[ "$fail" -eq 1 ] || { echo "zero-arg pipeline status did not set fail"; exit 1; }
+printf '%s\n' "${failures[@]}" | grep -q "파이프라인 상태 없음" \
+  || { echo "unexpected zero-arg failure: ${failures[*]}"; exit 1; }
 fail=0
 failures=()
 record_pipeline_errors "non-numeric pipeline status" 0 abc 1 \
@@ -122,22 +129,40 @@ fi
 # 폴백 TMPDIR에 예측 가능 이름 심볼릭 링크를 심어도 절삭되지 않아야 한다.
 # 서브셸은 check_runner.sh 를 다시 source 해 카운터가 0에서 시작하므로, 첫 로그의
 # 예측 가능 이름은 check-$$-1.log 이다. 부모 카운터 값으로 심으면 이름이 어긋나
-# 시험이 공허하게 통과한다 (#776). 가능한 카운터 값 전체에 링크를 심는다.
+# 시험이 공허하게 통과한다 (#776). 가능한 카운터 값 전체에 로그·상태 파일 링크를 심는다.
 sym_dir="$tmp_root/sym_fallback"
 mkdir -p "$sym_dir"
 victim="$tmp_root/victim.txt"
 printf 'keep-me\n' > "$victim"
 for n in 0 1 2 3 4 5 6 7 8; do
   ln -s "$victim" "$sym_dir/check-$$-$n.log"
+  ln -s "$victim" "$sym_dir/check-$$-$n.status"
 done
 [ -e "$sym_dir/check-$$-$check_counter.log" ] || ln -s "$victim" "$sym_dir/check-$$-$check_counter.log"
-(
+# 서브셸의 출력과 종료 코드를 버리면 queue_check 자체가 실패해 대상 명령이 실행되지 않아도
+# `$victim` 이 그대로 남아 통과한다 (#873). 실행 성공과 PASS 줄, 대상 명령의 출력을 모두 단언한다.
+sym_log="$tmp_root/sym_fallback.log"
+if ! (
   unset tmp_root check_jobs
   export TMPDIR="$sym_dir"
   source "$root/scripts/check_runner.sh"
   queue_check "mktemp safety" bash -c 'printf "overwrite\n"'
   wait_checks
-) > /dev/null 2>&1
+) > "$sym_log" 2>&1; then
+  cat "$sym_log"
+  echo "mktemp safety subshell failed"
+  exit 1
+fi
+grep -q "PASS: mktemp safety" "$sym_log" || {
+  cat "$sym_log"
+  echo "mktemp safety check did not report PASS"
+  exit 1
+}
+grep -q "^overwrite$" "$sym_log" || {
+  cat "$sym_log"
+  echo "mktemp safety target command did not run"
+  exit 1
+}
 [ "$(cat "$victim")" = "keep-me" ] || { echo "symlink target was truncated"; exit 1; }
 
 # 동시성 상한(check_jobs)이 실제로 지켜지는지 본다 (#776).
@@ -483,6 +508,13 @@ top_fixture "$top_dir"
 grep -vx '\*\*/target/' "$root/.gitignore" > "$top_dir/.gitignore"
 check_top_config "$top_dir" > /dev/null 2>&1
 [ "$fail" -eq 1 ] || { echo "missing **/target/ in .gitignore was not caught"; exit 1; }
+
+reset_state
+top_dir="$tmp_root/top_gitignore_env"
+top_fixture "$top_dir"
+grep -vx '\.env' "$root/.gitignore" > "$top_dir/.gitignore"
+check_top_config "$top_dir" > /dev/null 2>&1
+[ "$fail" -eq 1 ] || { echo "missing .env in .gitignore was not caught"; exit 1; }
 
 reset_state
 top_dir="$tmp_root/top_gitattributes"
