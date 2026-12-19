@@ -30,15 +30,15 @@ theorem attend_harmless (approve : Req)
     (special .approveOnly approve).passes ⟨e, p, y, 0, none⟩ := by
   rcases hA with rfl | rfl
   · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-      VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, Frac.majority, hy, hp]
+      VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Frac.meets, maj, Frac.majority, hy, hp]
     omega
   · have key : 2 * e ≤ y * 3 → e < p * 2 := by intro; omega
     by_cases h : 2 * e ≤ y * 3
     · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, twoThirdsOf,
+        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Frac.meets, maj, twoThirdsOf,
         Frac.majority, Frac.twoThirds, hy, hp, h, key h]
     · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, twoThirdsOf,
+        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Frac.meets, maj, twoThirdsOf,
         Frac.majority, Frac.twoThirds, hy, hp, h]
 
 /-! ## 발견 3. 권한대행 탄핵 정족수의 모호성은 실재하며, 갈리는 구간은 정확히 찬성 151~199표다
