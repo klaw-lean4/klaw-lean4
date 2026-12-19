@@ -4355,7 +4355,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     gsz.sort();
     println!("        그룹 크기 분포: {}", gsz.iter().map(|(k, v)| format!("≥{k}: {v}")).collect::<Vec<_>>().join(", "));
     let mut muts: HashMap<String, HashMap<usize, Map<String, Value>>> = HashMap::new();
-    if should_emit_lean(b.a.no_lean, b.mods.len()) {
+    if should_emit_lean(b.a.no_lean, &b.mods) {
         let ed = d.join("emit_checks_in");
         fs::create_dir_all(&ed).map_err(e("mkdir"))?;
         for (name, src) in [("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
@@ -4478,8 +4478,21 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
-fn should_emit_lean(no_lean: bool, mods_len: usize) -> bool {
-    !no_lean && mods_len > 0
+fn has_core_lean_mods(mods: &[Value]) -> bool {
+    let mut has_core = false;
+    let mut has_theories = false;
+    for m in mods {
+        match m.as_str() {
+            Some("KLawC.Core") => has_core = true,
+            Some("KLawC.Theories") => has_theories = true,
+            _ => {}
+        }
+    }
+    has_core && has_theories
+}
+
+fn should_emit_lean(no_lean: bool, mods: &[Value]) -> bool {
+    !no_lean && has_core_lean_mods(mods)
 }
 
 fn stage_shards(b: &mut Build) -> R<bool> {
@@ -4490,8 +4503,11 @@ fn stage_shards(b: &mut Build) -> R<bool> {
     if b.a.no_lean {
         return Ok(false);
     }
-    if !should_emit_lean(b.a.no_lean, b.mods.len()) {
-        println!("[emit] 구조 Lean 모듈 0개 — 샤드 생성 건너뜀");
+    if !has_core_lean_mods(&b.mods) {
+        println!(
+            "[emit] 핵심 Lean 모듈(KLawC.Core/KLawC.Theories) 없음 — 샤드 생성 건너뜀 (모듈 {}개)",
+            b.mods.len()
+        );
         return Ok(false);
     }
     let mp = b.tmp()?.join("mods.json");
@@ -11351,10 +11367,15 @@ mod tests {
         }
         assert_eq!(infer_snap_date(&dated), "20261218");
 
-        // 8) 구조 Lean 모듈이 0개면 emit checks/penalty/shards 를 건너뛴다
-        assert!(!should_emit_lean(false, 0));
-        assert!(!should_emit_lean(true, 3));
-        assert!(should_emit_lean(false, 1));
+        // 8) 핵심 Lean 모듈(KLawC.Core/KLawC.Theories)이 모두 없으면 emit checks/penalty/shards 를 건너뛴다
+        let only_table = vec![json!("KLawC.AmendImpact")];
+        let only_core = vec![json!("KLawC.Core")];
+        let core_and_theories = vec![json!("KLawC.Core"), json!("KLawC.Theories")];
+        assert!(!should_emit_lean(false, &[]));
+        assert!(!should_emit_lean(false, &only_table));
+        assert!(!should_emit_lean(false, &only_core));
+        assert!(!should_emit_lean(true, &core_and_theories));
+        assert!(should_emit_lean(false, &core_and_theories));
 
         let _ = fs::remove_dir_all(&dir);
     }
