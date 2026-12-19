@@ -109,6 +109,17 @@ fn build_manifest_bytes(dir: &Path, is_shard: bool) -> Result<(usize, Vec<u8>), 
         if name_str.starts_with("_") || !name_str.ends_with(".jsonl") {
             continue;
         }
+        if is_shard
+            && !(name_str.starts_with("norm-")
+                || name_str.starts_with("qty-")
+                || name_str.starts_with("def-")
+                || name_str.starts_with("dl-"))
+        {
+            return Err(format!(
+                "{}: 허용되지 않은 샤드 파일 접두사입니다(norm-/qty-/def-/dl- 만 허용, INV-05)",
+                ent.path().display()
+            ));
+        }
         let p = ent.path();
         let ft = ent
             .file_type()
@@ -349,10 +360,16 @@ pub fn run(args: &[String]) -> i32 {
         let _ = fs::remove_file(&shard_tmp);
         match old_sem_backup {
             Some(prev) => {
-                let _ = fs::write(&sem_dst, prev);
+                if let Err(re) = fs::write(&sem_dst, prev) {
+                    eprintln!("migrate-cache 경고: sem 매니페스트 롤백 복원 실패 ({}): {re}", sem_dst.display());
+                }
             }
             None => {
-                let _ = fs::remove_file(&sem_dst);
+                if let Err(re) = fs::remove_file(&sem_dst) {
+                    if re.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("migrate-cache 경고: sem 매니페스트 롤백 삭제 실패 ({}): {re}", sem_dst.display());
+                    }
+                }
             }
         }
         eprintln!("migrate-cache shards rename FAIL: {}: {e}", shard_dst.display());
