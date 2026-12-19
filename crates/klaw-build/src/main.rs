@@ -2607,6 +2607,210 @@ fn jsonl_object_count(path: &Path) -> Option<usize> {
     Some(n)
 }
 
+fn cov_nonneg(cov: &Map<String, Value>, k: &str) -> Option<i64> {
+    cov.get(k).and_then(Value::as_i64).filter(|&n| n >= 0)
+}
+
+/// `coverage.json` 에 기록된 검사·샤드 건수와 Lean 산출물 본체(`check_symbols.json`,
+/// `Checks/*.lean`, `PenaltyTargets.lean`, `KLawC.lean`, `Shards/*.lean`)를 대조한다 (#850, #856).
+/// KLawC.lean 이 핵심 모듈 import 만 남기고 잘렸거나, 검사 모듈·벌칙 모듈·샤드 파일이
+/// 지워지거나 0바이트가 된 경우를 통과시키지 않는다.
+fn lean_artifacts_ready(out: &Path, cov: &Map<String, Value>) -> bool {
+    let Some(checks_mods) = cov_nonneg(cov, "checks_mods") else { return false };
+    for k in [
+        "certs_ok",
+        "certs_skipped",
+        "certs_over_cap",
+        "certs_convert_failed",
+        "certs_sat",
+        "res_skipped",
+        "certs",
+        "sig_pairs",
+        "max_group",
+        "shards_mods",
+        "penalty_targets_rows",
+    ] {
+        if cov_nonneg(cov, k).is_none() {
+            return false;
+        }
+    }
+    let g = |k: &str| cov_nonneg(cov, k).unwrap_or(-1);
+    // 건수 합산은 checked_add 로: 손상된 i64::MAX 급 값에서 패닉·랩 없이 거부한다 (#856).
+    let (Some(certs_total), Some(skipped_total)) = (
+        g("certs_ok").checked_add(g("certs_skipped")),
+        g("certs_over_cap").checked_add(g("certs_convert_failed")),
+    ) else {
+        return false;
+    };
+    if g("certs") != certs_total || g("certs_skipped") != skipped_total || g("certs_sat") != 0 {
+        return false;
+    }
+    let lean = out.join("lean");
+    // check_symbols.json: 원자·행위 번호표. 키는 0..n-1 연속 번호이고 값은 null 이 아니다.
+    // 인증서·충돌을 렌더했다면 행위 표가 비어 있을 수 없다 (#856). W(과태료) 모듈만 있는
+    // 빌드는 두 표가 빈 객체인 것이 정상이므로 checks_mods>0 만으로는 막지 않는다.
+    let Ok(sym_text) = fs::read_to_string(out.join("check_symbols.json")) else { return false };
+    let Ok(sym_v) = serde_json::from_str::<Value>(&sym_text) else { return false };
+    let Some(sym_o) = sym_v.as_object() else { return false };
+    let sym_table = |m: Option<&Value>| -> Option<usize> {
+        let o = m?.as_object()?;
+        for (i, (k, v)) in o.iter().enumerate() {
+            if *k != i.to_string() || v.is_null() {
+                return None;
+            }
+        }
+        Some(o.len())
+    };
+    let (Some(n_atoms), Some(n_acts)) = (sym_table(sym_o.get("atoms")), sym_table(sym_o.get("acts"))) else {
+        return false;
+    };
+    let cov_conflicts: i64 = match cov.get("conflicts") {
+        Some(Value::Object(cm)) => {
+            let mut s = 0i64;
+            for v in cm.values() {
+                let Some(c) = v.as_i64().filter(|&n| n >= 0) else { return false };
+                let Some(t) = s.checked_add(c) else { return false };
+                s = t;
+            }
+            s
+        }
+        _ => return false,
+    };
+    if (g("certs_ok") > 0 || cov_conflicts > 0) && n_acts == 0 {
+        return false;
+    }
+    if g("certs_ok") > 0 && n_atoms == 0 {
+        return false;
+    }
+    // Checks/*.lean: 기록된 검사 모듈 수만큼 있고 모두 비어 있지 않다.
+    let cdir = lean.join("KLawC").join("Checks");
+    let mut n_checks = 0i64;
+    match fs::read_dir(&cdir) {
+        Ok(rd) => {
+            for ent in rd {
+                let Ok(ent) = ent else { return false };
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("lean") {
+                    if !fs::metadata(&p).map(|md| md.is_file() && md.len() > 0).unwrap_or(false) {
+                        return false;
+                    }
+                    n_checks += 1;
+                }
+            }
+        }
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    if n_checks != checks_mods {
+        return false;
+    }
+    // PenaltyTargets.lean: 벌칙 대상 행이 있을 때만 있다.
+    let pen_rows = g("penalty_targets_rows");
+    let pen_p = lean.join("KLawC").join("PenaltyTargets.lean");
+    let pen_ok = fs::metadata(&pen_p).map(|md| md.is_file() && md.len() > 0).unwrap_or(false);
+    if (pen_rows > 0) != pen_ok {
+        return false;
+    }
+    // penalty_targets 집계 지도: 0 이상 정수 값. 벌칙 대상 행이 있으면 비어 있을 수 없다.
+    let Some(pt) = cov.get("penalty_targets").and_then(Value::as_object) else { return false };
+    if pt.values().any(|v| v.as_i64().filter(|&n| n >= 0).is_none()) || (pen_rows > 0 && pt.is_empty()) {
+        return false;
+    }
+    // group_size 지도: 숫자 버킷 키 → 0 이상 정수. max_group>0 ⇔ 비어 있지 않음,
+    // 가장 큰 버킷 키 ≤ max_group, 충돌이 있으면 비어 있을 수 없다 (#856).
+    let Some(gs) = cov.get("group_size").and_then(Value::as_object) else { return false };
+    let mut gs_max: Option<u64> = None;
+    for (k, v) in gs {
+        let Ok(b) = k.parse::<u64>() else { return false };
+        if v.as_i64().filter(|&n| n >= 0).is_none() {
+            return false;
+        }
+        gs_max = Some(gs_max.map_or(b, |m| m.max(b)));
+    }
+    if (g("max_group") > 0) != !gs.is_empty() {
+        return false;
+    }
+    if gs_max.is_some_and(|b| b > g("max_group") as u64) {
+        return false;
+    }
+    if cov_conflicts > 0 && gs.is_empty() {
+        return false;
+    }
+    // KLawC.lean: 핵심 모듈과 샤드 모듈 S000..S{n-1} 을 정확히 한 번씩 import 하고, 샤드 파일이 있다.
+    let Ok(text) = fs::read_to_string(lean.join("KLawC.lean")) else { return false };
+    if text.trim().is_empty() {
+        return false;
+    }
+    let imports: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("import ").map(str::trim))
+        .collect();
+    for req in ["KLawC.Core", "KLawC.Theories"] {
+        if !imports.contains(&req) {
+            return false;
+        }
+    }
+    let n_shards = g("shards_mods");
+    let shard_imps: Vec<&str> = imports.iter().filter(|m| m.starts_with("KLawC.Shards.")).copied().collect();
+    if shard_imps.len() as i64 != n_shards {
+        return false;
+    }
+    let mut shard_names: Vec<String> = Vec::with_capacity(shard_imps.len());
+    for m in shard_imps {
+        let Some(name) = m.strip_prefix("KLawC.Shards.") else { return false };
+        if name.is_empty() || name.contains('.') || name.contains('/') || name.contains('\\') {
+            return false;
+        }
+        // parse_shards_out 과 같은 기준: S000..S{n-1} 만 허용하고 중복·임의 이름을 거부한다 (#856).
+        let Some(digits) = name.strip_prefix('S') else { return false };
+        if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(i) = digits.parse::<u64>() else { return false };
+        if format!("S{i:03}") != name || i >= n_shards as u64 {
+            return false;
+        }
+        let f = lean.join("KLawC").join("Shards").join(format!("{name}.lean"));
+        if !fs::metadata(&f).map(|md| md.is_file() && md.len() > 0).unwrap_or(false) {
+            return false;
+        }
+        shard_names.push(name.to_string());
+    }
+    shard_names.sort();
+    shard_names.dedup();
+    if shard_names.len() as i64 != n_shards {
+        return false;
+    }
+    // 샤드 본체가 import 하는 KLawC.Checks.* 모듈이 Checks/*.lean 디렉터리와 같은 집합인지
+    // 확인한다. 개수만 대조하면 낡은 파일 하나와 누락 하나가 상쇄돼 통과한다 (#856).
+    let mut check_imps: Vec<String> = Vec::new();
+    for name in &shard_names {
+        let Ok(stext) = fs::read_to_string(lean.join("KLawC").join("Shards").join(format!("{name}.lean"))) else {
+            return false;
+        };
+        for m in stext.lines().filter_map(|l| l.strip_prefix("import ").map(str::trim)) {
+            if let Some(cname) = m.strip_prefix("KLawC.Checks.") {
+                if cname.is_empty() || cname.contains('.') || cname.contains('/') || cname.contains('\\') {
+                    return false;
+                }
+                check_imps.push(cname.to_string());
+            }
+        }
+    }
+    check_imps.sort();
+    check_imps.dedup();
+    if check_imps.len() as i64 != checks_mods {
+        return false;
+    }
+    for c in &check_imps {
+        let p = lean.join("KLawC").join("Checks").join(format!("{c}.lean"));
+        if !fs::metadata(&p).map(|md| md.is_file() && md.len() > 0).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
 fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> bool {
     let Some(sum) = parse_valid_summary_json(&out.join("summary.json")) else {
         return false;
@@ -2705,70 +2909,72 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         let Some(qconf_n) = jsonl_object_count(&out.join("quantity_conflicts.jsonl")) else { return false };
         let Some(dconf_n) = jsonl_object_count(&out.join("definition_conflicts.jsonl")) else { return false };
         let Some(typing_n) = jsonl_object_count(&out.join("typing.jsonl")) else { return false };
-        if jsonl_object_count(&out.join("fines.jsonl")).is_none() { return false; }
+        let Some(fines_n) = jsonl_object_count(&out.join("fines.jsonl")) else { return false };
         let Some(farkas_n) = jsonl_object_count(&out.join("farkas_conflicts.jsonl")) else { return false };
         let Some(cgroups_n) = jsonl_object_count(&out.join("conflict_groups.jsonl")) else { return false };
-        if jsonl_object_count(&out.join("penalty_targets.jsonl")).is_none() { return false; }
+        let Some(pen_n) = jsonl_object_count(&out.join("penalty_targets.jsonl")) else { return false };
 
-        if let Some(exp_typ) = cov.get("typing_candidates").and_then(Value::as_i64) {
-            if typing_n as i64 != exp_typ {
+        // 기록 건수 칸은 모두 필수이고 0 이상의 정수여야 한다 (#856). 없거나 문자열이면
+        // 줄 수와 무관하게 통과하던 경로를 막는다.
+        let req = |k: &str| -> Option<i64> { cov_nonneg(&cov, k) };
+        let Some(exp_typ) = req("typing_candidates") else { return false };
+        let Some(exp_qc) = req("quantity_conflicts") else { return false };
+        let Some(exp_dc) = req("definition_conflicts") else { return false };
+        let Some(exp_fk) = req("farkas_conflicts") else { return false };
+        let Some(exp_cg) = req("conflict_groups") else { return false };
+        let Some(exp_res) = req("resolved") else { return false };
+        let Some(exp_ab) = req("abstained") else { return false };
+        let Some(exp_fines) = req("fines") else { return false };
+        let Some(exp_fines_over) = req("fines_over") else { return false };
+        let Some(exp_pen_rows) = req("penalty_targets_rows") else { return false };
+        if req("capped_pairs").is_none() {
+            return false;
+        }
+        if typing_n as i64 != exp_typ
+            || qconf_n as i64 != exp_qc
+            || dconf_n as i64 != exp_dc
+            || farkas_n as i64 != exp_fk
+            || cgroups_n as i64 != exp_cg
+            || resolved_n as i64 != exp_res
+            || abstained_n as i64 != exp_ab
+            || fines_n as i64 != exp_fines
+            || pen_n as i64 != exp_pen_rows
+            || exp_fines_over > exp_fines
+        {
+            return false;
+        }
+        // conflicts 지도는 필수이고, 합·그룹 수와 대조해 부분 절단을 거부한다 (#826, #856).
+        let Some(cm) = cov.get("conflicts").and_then(Value::as_object) else { return false };
+        let mut csum = 0i64;
+        for v in cm.values() {
+            let Some(c) = v.as_i64().filter(|&n| n >= 0) else {
+                return false;
+            };
+            csum = match csum.checked_add(c) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        if conflicts_n as i64 != csum || (csum > 0 && cgroups_n == 0) || (csum == 0 && cgroups_n > 0) {
+            return false;
+        }
+        // penalty_targets: 0 이상 정수 집계 지도. 벌칙 대상 행이 있으면 비어 있을 수 없다 (#856).
+        let Some(pt) = cov.get("penalty_targets").and_then(Value::as_object) else { return false };
+        if pt.values().any(|v| v.as_i64().filter(|&n| n >= 0).is_none()) || (exp_pen_rows > 0 && pt.is_empty()) {
+            return false;
+        }
+        // group_size: 숫자 버킷 키 → 0 이상 정수 지도. 충돌이 있으면 비어 있을 수 없다 (#856).
+        let Some(gs) = cov.get("group_size").and_then(Value::as_object) else { return false };
+        for (k, v) in gs {
+            if k.parse::<u64>().is_err() || v.as_i64().filter(|&n| n >= 0).is_none() {
                 return false;
             }
         }
-        if let Some(exp_qc) = cov.get("quantity_conflicts").and_then(Value::as_i64) {
-            if qconf_n as i64 != exp_qc {
-                return false;
-            }
+        if csum > 0 && gs.is_empty() {
+            return false;
         }
-        if let Some(exp_dc) = cov.get("definition_conflicts").and_then(Value::as_i64) {
-            if dconf_n as i64 != exp_dc {
-                return false;
-            }
-        }
-        if let Some(exp_fk) = cov.get("farkas_conflicts").and_then(Value::as_i64) {
-            if farkas_n as i64 != exp_fk {
-                return false;
-            }
-        }
-        // resolved·conflicts·conflict_groups 는 기록 건수와 정확히 대조해
-        // 부분 절단(0건이 아닌 절단)도 거부한다 (#826 재리뷰).
-        // conflict_groups 기록이 없는 옛 산출물은 아래 충돌 합과의
-        // 0건 여부 대조만으로 본다. 기록이 있는데 음수·타입 오류면 거부한다.
-        if let Some(exp_cg) = cov.get("conflict_groups") {
-            match exp_cg.as_i64().filter(|&n| n >= 0) {
-                Some(n) if cgroups_n as i64 == n => {}
-                _ => return false,
-            }
-        }
-        if let Some(exp_res) = cov.get("resolved").and_then(Value::as_i64) {
-            if resolved_n as i64 != exp_res {
-                return false;
-            }
-        }
-        // 판단 보류도 기록 건수와 정확히 대조한다. 기록이 있는데 음수·타입 오류거나,
-        // 비어 있지 않은 abstained.jsonl 인데 coverage.json 에 키가 빠졌으면 거부한다.
-        match cov.get("abstained") {
-            Some(exp_ab) => match exp_ab.as_i64().filter(|&n| n >= 0) {
-                Some(n) if abstained_n as i64 == n => {}
-                _ => return false,
-            },
-            None if abstained_n > 0 => return false,
-            None => {}
-        }
-        if let Some(cm) = cov.get("conflicts").and_then(Value::as_object) {
-            let mut csum = 0i64;
-            for v in cm.values() {
-                let Some(c) = v.as_i64().filter(|&n| n >= 0) else {
-                    return false;
-                };
-                csum = match csum.checked_add(c) {
-                    Some(v) => v,
-                    None => return false,
-                };
-            }
-            if conflicts_n as i64 != csum || (csum > 0 && cgroups_n == 0) || (csum == 0 && cgroups_n > 0) {
-                return false;
-            }
+        if !no_lean && !lean_artifacts_ready(out, &cov) {
+            return false;
         }
         if non_ctx_laws > 0 {
             let sh = out.join("shards");
@@ -4227,16 +4433,36 @@ fn stage_emit(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
-fn extend_mods(b: &mut Build, v: &Value) {
-    if let Some(a) = v.as_array() {
-        b.mods.extend(a.iter().cloned());
+/// 오류 메시지에 값을 짧게 요약한다(긴 JSON 원문을 로그에 쏟지 않는다).
+fn vdesc(v: &Value) -> String {
+    let s = v.to_string();
+    if s.chars().count() > 80 {
+        format!("{}…", s.chars().take(80).collect::<String>())
+    } else {
+        s
     }
 }
 
-fn push_mods(dst: &mut Vec<Value>, v: &Value) {
-    if let Some(a) = v.as_array() {
-        dst.extend(a.iter().cloned());
-    }
+/// 생산자의 `mods` 목록을 읽는다. 배열이 아니거나(키 누락 포함) 원소가 문자열이 아니면
+/// 빈 목록으로 접지 않고 오류로 드러낸다 (#856). 모듈 목록이 조용히 비면 파일은 있는데
+/// 커널 검사를 받지 않는 샤드가 성공으로 남는다.
+fn mods_array(v: &Value, what: &str) -> R<Vec<String>> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| format!("{what}: mods 가 JSON 배열이 아니다 ({})", vdesc(v)))?;
+    a.iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| format!("{what}: mods 원소가 문자열이 아니다 ({})", vdesc(x)))
+        })
+        .collect()
+}
+
+fn push_mods(dst: &mut Vec<Value>, v: &Value, what: &str) -> R<()> {
+    let ms = mods_array(v, what)?;
+    dst.extend(ms.into_iter().map(Value::String));
+    Ok(())
 }
 
 /// `laws.jsonl` 입력 크기와 실시간 가용 메모리(`kmem::available_mem_bytes`)에 따른
@@ -4351,8 +4577,8 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let mut mods = Vec::new();
     let mut logs = Vec::new();
     logs.push("[4b tax] Rust(klaw-tables)로 누진 구간표·세율표 동치·국세 대응을 봄".to_string());
-    push_mods(&mut mods, &sres["tmods"]);
-    push_mods(&mut mods, &sres["emods"]);
+    push_mods(&mut mods, &sres["tmods"], "klaw-tables all tmods")?;
+    push_mods(&mut mods, &sres["emods"], "klaw-tables all emods")?;
     let eq = &sres["equiv"];
     logs.push(format!("[4c equiv] 명시 세율표 {}쌍: 동치 {}, 반례 {}, 보류 {}", s(eq, "pairs"), s(eq, "ok"), s(eq, "counterexample"), s(eq, "hold")));
 
@@ -4365,35 +4591,35 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
             nbad += 1;
         }
     }
-    push_mods(&mut mods, &c["mods"]);
+    push_mods(&mut mods, &c["mods"], "klaw-num caps mods")?;
     let mut why: Vec<(String, String)> = c["why"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
     why.sort();
     logs.push(format!("[4c cap] 한도를 둔 위임 {ncap}쌍 대조, 한도 위반 {nbad}{}",
              if why.is_empty() { String::new() } else { format!(" (짝짓지 못함: {})", why.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) }));
 
-    push_mods(&mut mods, &deleg["mods"]);
+    push_mods(&mut mods, &deleg["mods"], "klaw-tables deleg mods")?;
     logs.push(s(&deleg, "line"));
 
-    push_mods(&mut mods, &surch["mods"]);
+    push_mods(&mut mods, &surch["mods"], "klaw-tables surch mods")?;
     logs.push(s(&surch, "line"));
 
-    push_mods(&mut mods, &limit["mods"]);
+    push_mods(&mut mods, &limit["mods"], "klaw-tables limit mods")?;
     logs.push(s(&limit, "line"));
 
-    push_mods(&mut mods, &sres["mmods"]);
+    push_mods(&mut mods, &sres["mmods"], "klaw-tables all mmods")?;
     let m = &sres["mirror"];
     logs.push(format!("[4d mirror] 국세 대응 조문 {}개 · 값 {}개 대조, 어긋남 {} ({}개 조문, 일몰 지남 {}, 대응 없음 {})",
              s(m, "paired"), s(m, "items"), s(m, "unmatched"), s(m, "articlesFlagged"), s(m, "sunsetPassed"), s(m, "noCounterpart")));
 
-    push_mods(&mut mods, &am["mods"]);
+    push_mods(&mut mods, &am["mods"], "klaw-tables amend mods")?;
     let mut ac: Vec<(String, String)> = am["classifications"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
     ac.sort();
     logs.push(format!("[4f amend] 숫자 개정 {}건: {}", s(&am, "n"), ac.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")));
 
-    push_mods(&mut mods, &quorum["mods"]);
+    push_mods(&mut mods, &quorum["mods"], "klaw-tables quorum mods")?;
     logs.push(s(&quorum, "line"));
 
-    push_mods(&mut mods, &hours["mods"]);
+    push_mods(&mut mods, &hours["mods"], "klaw-tables hours mods")?;
     logs.push(s(&hours, "line"));
 
     let tst = &sres["tax"];
@@ -4584,18 +4810,113 @@ fn num_gt(a: &Value, c: &Value) -> bool {
     }
 }
 
-/// 줄마다 고침(kv)을 넣어 파이썬 json.dumps 꼴로 다시 쓴다(고침이 없어도 다시 씀: 파이썬 dump_jsonl 과 같게)
-fn rewrite_jsonl(src: &Path, dst: &Path, muts: Option<&HashMap<usize, Map<String, Value>>>) -> R<usize> {
+/// 변이 목록: `[목록 이름, 행 번호, {키: 값}]` JSONL (#850).
+/// 행 번호는 klaw-emit 과 같이 **빈 줄을 뺀 0부터의 행 번호**다.
+type Mutations = HashMap<String, BTreeMap<usize, Map<String, Value>>>;
+
+/// 변이가 가리킬 수 있는 목록 이름과 그 원본 파일 이름. `klaw-emit checks` 가 내는 이름과
+/// `definition_conflicts`·`conflict_groups`·`abstained` 를 모두 포함한다 (#856).
+const MUTATION_LISTS: [&str; 9] = [
+    "conflicts",
+    "res_pairs",
+    "qconf",
+    "farkas",
+    "typing",
+    "fines",
+    "definition_conflicts",
+    "conflict_groups",
+    "abstained",
+];
+
+/// JSONL 의 빈 줄 아닌 행 수.
+fn nonblank_rows(path: &Path) -> R<usize> {
+    let mut n = 0usize;
+    for ln in lines(path)?.lines() {
+        let ln = ln.map_err(|x| format!("{}: {x}", path.display()))?;
+        if !ln.trim().is_empty() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// `mutations.jsonl` 을 읽어 검증한다. 모르는 목록 이름·모양 오류·중복 (목록, 행) 을
+/// 조용히 버리거나 뒤엣것으로 덮지 않고 오류로 끝낸다 (#856).
+fn parse_mutations(path: &Path) -> R<Mutations> {
+    let mut out: Mutations = HashMap::new();
+    for (phys, ln) in lines(path)?.lines().enumerate() {
+        let ln = ln.map_err(|x| format!("{}: {x}", path.display()))?;
+        if ln.trim().is_empty() {
+            continue;
+        }
+        let at = |m: String| format!("{}:{}: {m}", path.display(), phys + 1);
+        let v: Value = serde_json::from_str(&ln).map_err(|x| at(format!("mutations json: {x}")))?;
+        let a = v
+            .as_array()
+            .ok_or_else(|| at(format!("변이 줄이 JSON 배열이 아니다 ({})", vdesc(&v))))?;
+        if a.len() != 3 {
+            return Err(at(format!("변이 줄은 [목록, 행, {{키: 값}}] 세 원소여야 한다 ({}개)", a.len())));
+        }
+        let name = a[0]
+            .as_str()
+            .ok_or_else(|| at(format!("변이 목록 이름이 문자열이 아니다 ({})", vdesc(&a[0]))))?;
+        if !MUTATION_LISTS.contains(&name) {
+            return Err(at(format!("알 수 없는 변이 목록 이름이다: {name:?}")));
+        }
+        let idx = a[1]
+            .as_u64()
+            .ok_or_else(|| at(format!("변이 행 번호가 0 이상의 정수가 아니다 ({})", vdesc(&a[1]))))?
+            as usize;
+        let kv = a[2]
+            .as_object()
+            .ok_or_else(|| at(format!("변이 값이 JSON 객체가 아니다 ({})", vdesc(&a[2]))))?;
+        let ent = out.entry(name.to_string()).or_default();
+        if ent.contains_key(&idx) {
+            return Err(at(format!("같은 목록·행의 변이가 중복이다: {name} 행 {idx}")));
+        }
+        ent.insert(idx, kv.clone());
+    }
+    Ok(out)
+}
+
+/// 변이 행 번호가 대상 파일의 행 수 안인지 확인한다 (#856). 밖의 변이는 적용되지 않고
+/// 사라지므로 오류로 드러낸다.
+fn validate_mutation_indices(muts: &Mutations, srcs: &[(&str, PathBuf)]) -> R<()> {
+    for (name, m) in muts {
+        let (_, src) = srcs
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or_else(|| format!("변이 목록 {name} 의 원본 파일이 없다"))?;
+        let rows = nonblank_rows(src)?;
+        for &idx in m.keys() {
+            if idx >= rows {
+                return Err(format!(
+                    "mutations: {name} 행 {idx} 가 대상 파일의 행 수 {rows} 를 넘는다 ({})",
+                    src.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 줄마다 고침(kv)을 넣어 파이썬 json.dumps 꼴로 다시 쓴다(고침이 없어도 다시 씀: 파이썬 dump_jsonl 과 같게).
+/// 행 번호는 빈 줄을 건너뛰고 센다 — `klaw-emit checks` 가 변이를 매길 때 쓰는 기준과 같다 (#856).
+fn rewrite_jsonl(src: &Path, dst: &Path, muts: Option<&BTreeMap<usize, Map<String, Value>>>) -> R<usize> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(dst).map_err(|x| format!("{}: {x}", dst.display()))?);
     let mut n = 0;
-    for (i, ln) in lines(src)?.lines().enumerate() {
+    for ln in lines(src)?.lines() {
         let ln = ln.map_err(e("read"))?;
+        if ln.trim().is_empty() {
+            continue;
+        }
         let mut r: Value = serde_json::from_str(&ln).map_err(e("json"))?;
-        if let Some(kv) = muts.and_then(|m| m.get(&i)) {
-            if let Some(o) = r.as_object_mut() {
-                for (k, v) in kv {
-                    o.insert(k.clone(), v.clone());
-                }
+        if let Some(kv) = muts.and_then(|m| m.get(&n)) {
+            let o = r.as_object_mut().ok_or_else(|| {
+                format!("{}: 변이 행 {n} 이 JSON 객체가 아니다", src.display())
+            })?;
+            for (k, v) in kv {
+                o.insert(k.clone(), v.clone());
             }
         }
         w.write_all(&std_line(&r)).map_err(e("write"))?;
@@ -4603,6 +4924,277 @@ fn rewrite_jsonl(src: &Path, dst: &Path, muts: Option<&HashMap<usize, Map<String
     }
     w.flush().map_err(e("write"))?;
     Ok(n)
+}
+
+/// 고침이 있는 파일은 그 행만 다시 쓰고 나머지 행은 원문 그대로 옮긴다.
+/// 빈 줄은 건너뛰고 행 번호는 빈 줄을 뺀 0부터다 (klaw-emit 의 변이 행 번호와 같다) (#856).
+fn apply_rows_mutated(src: &Path, dst: &Path, muts: &BTreeMap<usize, Map<String, Value>>) -> R<usize> {
+    let mut r = BufReader::with_capacity(1 << 20, File::open(src).map_err(|x| format!("{}: {x}", src.display()))?);
+    let mut w = BufWriter::with_capacity(1 << 20, File::create(dst).map_err(|x| format!("{}: {x}", dst.display()))?);
+    let (mut row, mut buf) = (0usize, String::new());
+    loop {
+        buf.clear();
+        if r.read_line(&mut buf).map_err(e("read"))? == 0 {
+            break;
+        }
+        let line = buf.trim_end_matches('\n').trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(kv) = muts.get(&row) {
+            let mut v: Value = serde_json::from_str(line).map_err(e("json"))?;
+            let o = v.as_object_mut().ok_or_else(|| {
+                format!("{}: 변이 행 {row} 이 JSON 객체가 아니다", src.display())
+            })?;
+            for (k, x) in kv {
+                o.insert(k.clone(), x.clone());
+            }
+            w.write_all(&std_line(&v)).map_err(e("write"))?;
+        } else {
+            w.write_all(line.as_bytes()).map_err(e("write"))?;
+            w.write_all(b"\n").map_err(e("write"))?;
+        }
+        row += 1;
+    }
+    w.flush().map_err(e("write"))?;
+    Ok(row)
+}
+
+/// `klaw-emit checks` 표준 출력의 인증서·해소 쌍 건수 (#850).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EmitChecksCounts {
+    // 필드 이름에 `cert`·`pass` 를 넣으면 println 의 cleartext-logging 으로 오탐되므로
+    // 안쪽 이름만 중립적으로 둔다(stdout·coverage 키는 그대로다).
+    verified: i64,
+    skipped: i64,
+    over_cap: i64,
+    convert_failed: i64,
+    sat: i64,
+    res_skipped: i64,
+}
+
+/// `klaw-emit checks` 표준 출력을 검증한다. 칸이 없거나 타입이 틀리면 0 으로 접지 않고
+/// 오류로 끝낸다 (#856). 인증서 총수가 `certs.jsonl` 행 수와 같은지도 대조한다.
+fn parse_emit_checks_out(v: &Value, cert_rows: usize) -> R<(Vec<String>, EmitChecksCounts)> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| format!("klaw-emit checks: 표준 출력이 JSON 객체가 아니다 ({})", vdesc(v)))?;
+    let mods = mods_array(
+        o.get("mods")
+            .ok_or_else(|| "klaw-emit checks: mods 칸이 없다".to_string())?,
+        "klaw-emit checks",
+    )?;
+    let get = |k: &str| -> R<i64> {
+        o.get(k)
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| {
+                format!(
+                    "klaw-emit checks: {k} 가 0 이상의 정수가 아니다 ({})",
+                    o.get(k).map(vdesc).unwrap_or_else(|| "없음".into())
+                )
+            })
+    };
+    let c = EmitChecksCounts {
+        verified: get("certs_ok")?,
+        skipped: get("certs_skipped")?,
+        over_cap: get("certs_over_cap")?,
+        convert_failed: get("certs_convert_failed")?,
+        sat: get("certs_sat")?,
+        res_skipped: get("res_skipped")?,
+    };
+    let skipped_sum = c.over_cap.checked_add(c.convert_failed).ok_or_else(|| {
+        format!(
+            "klaw-emit checks: 건너뜀 사유 합산이 i64 범위를 넘는다 (상한 초과 {} + 변환 실패 {})",
+            c.over_cap, c.convert_failed
+        )
+    })?;
+    if c.skipped != skipped_sum {
+        return Err(format!(
+            "klaw-emit checks: certs_skipped({}) 가 상한 초과({}) + 변환 실패({}) 와 다르다",
+            c.skipped, c.over_cap, c.convert_failed
+        ));
+    }
+    if c.sat != 0 {
+        return Err(format!("klaw-emit checks: 성공 출력인데 certs_sat({}) 가 0 이 아니다", c.sat));
+    }
+    let cert_rows_i = i64::try_from(cert_rows)
+        .map_err(|_| format!("klaw-emit checks: certs.jsonl 행 수 {cert_rows} 가 i64 범위를 넘는다"))?;
+    let cert_total = c.verified.checked_add(c.skipped).ok_or_else(|| {
+        format!(
+            "klaw-emit checks: 인증서 건수 합산이 i64 범위를 넘는다 (무모순 {} + 건너뜀 {})",
+            c.verified, c.skipped
+        )
+    })?;
+    if cert_total != cert_rows_i {
+        return Err(format!(
+            "klaw-emit checks: certs.jsonl {cert_rows}행과 인증서 건수(무모순 {} + 건너뜀 {})가 다르다",
+            c.verified, c.skipped
+        ));
+    }
+    Ok((mods, c))
+}
+
+/// `klaw-emit penalty` 표준 출력(모듈 목록)이 벌칙 대상 행 수와 맞는지 대조한다 (#856).
+fn parse_emit_penalty_mods(v: &Value, npens: usize) -> R<Vec<String>> {
+    let mods = mods_array(v, "klaw-emit penalty")?;
+    let has = mods.iter().any(|m| m == "KLawC.PenaltyTargets");
+    if npens > 0 && !has {
+        return Err(format!(
+            "klaw-emit penalty: 벌칙 대상 {npens}행인데 KLawC.PenaltyTargets 모듈이 반환 목록에 없다: {mods:?}"
+        ));
+    }
+    if npens == 0 && has {
+        return Err("klaw-emit penalty: 벌칙 대상 0행인데 KLawC.PenaltyTargets 모듈이 반환됐다".into());
+    }
+    Ok(mods)
+}
+
+/// `klaw-emit checks` 가 낸 검사 모듈 파일이 출력 트리에 있고 비어 있지 않은지 확인한다 (#856).
+fn verify_check_module_files(out: &Path, mods: &[String]) -> R<()> {
+    for m in mods {
+        let name = m
+            .strip_prefix("KLawC.Checks.")
+            .ok_or_else(|| format!("klaw-emit checks: 모듈 이름이 KLawC.Checks.<name> 꼴이 아니다: {m}"))?;
+        if name.is_empty() || name.contains('.') || name.contains('/') || name.contains('\\') {
+            return Err(format!("klaw-emit checks: 모듈 이름이 안전하지 않다: {m}"));
+        }
+        let p = out.join("lean").join("KLawC").join("Checks").join(format!("{name}.lean"));
+        if !fs::metadata(&p).map(|md| md.is_file() && md.len() > 0).unwrap_or(false) {
+            return Err(format!(
+                "klaw-emit checks: 모듈 {m} 의 파일이 없거나 비어 있다: {}",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `klaw-emit shards` 표준 출력(샤드 모듈 이름 배열)을 검증한다 (#856).
+const SHARD_MODS: usize = 400;
+
+fn parse_shards_out(v: &Value, mods: &[Value]) -> R<Vec<String>> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| format!("klaw-emit shards: 표준 출력이 JSON 배열이 아니다 ({})", vdesc(v)))?;
+    let mut out = Vec::with_capacity(a.len());
+    for x in a {
+        match x.as_str() {
+            Some(s) => out.push(s.to_string()),
+            None => return Err(format!("klaw-emit shards: 샤드 이름이 문자열이 아니다 ({})", vdesc(x))),
+        }
+    }
+    let rest = mods
+        .iter()
+        .filter(|m| !matches!(m.as_str(), Some("KLawC.Core" | "KLawC.Theories")))
+        .count();
+    let expect = if rest == 0 { 0 } else { rest.div_ceil(SHARD_MODS) };
+    if out.len() != expect {
+        return Err(format!(
+            "klaw-emit shards: 핵심 밖 모듈 {rest}개에 대한 샤드 {expect}개가 아니라 {}개를 반환했다",
+            out.len()
+        ));
+    }
+    for (i, s) in out.iter().enumerate() {
+        let want = format!("KLawC.Shards.S{i:03}");
+        if *s != want {
+            return Err(format!("klaw-emit shards: {i}번째 샤드 이름이 {want} 가 아니다: {s}"));
+        }
+    }
+    Ok(out)
+}
+
+/// `klaw-norm check_stats.json` 을 검증해 꺼낸다. 칸 누락·타입 오류를 0 으로 접지 않고
+/// 오류로 끝낸다 (#856). `group_size` 의 숫자가 아닌 키도 오류다.
+struct CheckStats {
+    conflicts: i64,
+    resolved: i64,
+    abstained: i64,
+    certs: i64,
+    quantity_conflicts: i64,
+    definition_conflicts: i64,
+    farkas_conflicts: i64,
+    conflict_groups: i64,
+    capped_pairs: i64,
+    sig_pairs: i64,
+    max_group: i64,
+    qual_order_ambiguous: i64,
+    conflict_counts: Map<String, Value>,
+    group_size: Vec<(u64, i64)>,
+}
+
+fn validate_check_stats(v: &Value) -> R<CheckStats> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| format!("check_stats.json 이 JSON 객체가 아니다 ({})", vdesc(v)))?;
+    let req = |k: &str| -> R<i64> {
+        o.get(k)
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| {
+                format!(
+                    "check_stats.json: {k} 가 0 이상의 정수가 아니다 ({})",
+                    o.get(k).map(vdesc).unwrap_or_else(|| "없음".into())
+                )
+            })
+    };
+    let qual_order_ambiguous = match o.get("qual_order_ambiguous") {
+        Some(Value::Bool(b)) => *b as i64,
+        Some(x) => x.as_i64().filter(|&n| n >= 0).ok_or_else(|| {
+            format!("check_stats.json: qual_order_ambiguous 가 정수·불리언이 아니다 ({})", vdesc(x))
+        })?,
+        None => return Err("check_stats.json: qual_order_ambiguous 가 없다".into()),
+    };
+    let cc = o
+        .get("conflict_counts")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "check_stats.json: conflict_counts 가 JSON 객체가 아니다".to_string())?;
+    for (k, x) in cc {
+        if x.as_i64().filter(|&n| n >= 0).is_none() {
+            return Err(format!("check_stats.json: conflict_counts.{k} 이 0 이상의 정수가 아니다 ({})", vdesc(x)));
+        }
+    }
+    let gs = o
+        .get("group_size")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "check_stats.json: group_size 가 JSON 객체가 아니다".to_string())?;
+    let mut group_size = Vec::with_capacity(gs.len());
+    for (k, x) in gs {
+        let key: u64 = k
+            .parse()
+            .map_err(|_| format!("check_stats.json: group_size 키가 숫자가 아니다: {k:?}"))?;
+        let n = x.as_i64().filter(|&n| n >= 0).ok_or_else(|| {
+            format!("check_stats.json: group_size.{k} 이 0 이상의 정수가 아니다 ({})", vdesc(x))
+        })?;
+        group_size.push((key, n));
+    }
+    // 로그·coverage 출력 순서를 숫자 키 오름차순으로 복원한다 (#856). "2" 와 "02" 처럼
+    // 같은 숫자값을 가리키는 키가 둘 다 있으면 coverage 기록에서 한쪽이 조용히 덮이므로 오류다.
+    group_size.sort_by_key(|&(k, _)| k);
+    for w in group_size.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(format!(
+                "check_stats.json: group_size 키가 같은 숫자값 {} 을(를) 두 번 가리킨다",
+                w[0].0
+            ));
+        }
+    }
+    Ok(CheckStats {
+        conflicts: req("conflicts")?,
+        resolved: req("resolved")?,
+        abstained: req("abstained")?,
+        certs: req("certs")?,
+        quantity_conflicts: req("quantity_conflicts")?,
+        definition_conflicts: req("definition_conflicts")?,
+        farkas_conflicts: req("farkas_conflicts")?,
+        conflict_groups: req("conflict_groups")?,
+        capped_pairs: req("capped_pairs")?,
+        sig_pairs: req("sig_pairs")?,
+        max_group: req("max_group")?,
+        qual_order_ambiguous,
+        conflict_counts: cc.clone(),
+        group_size,
+    })
 }
 
 fn stage_norm_checks(b: &mut Build) -> R<bool> {
@@ -4673,11 +5265,12 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         })
     };
     join_parallel_results(r_norm, "klaw-norm", r_fines, "klaw-num fines")?;
-    let st = read_json(&nd.join("check_stats.json"))?;
+    // check_stats.json 의 칸 누락·타입 오류를 0 으로 접지 않는다 (#856).
+    let st = validate_check_stats(&read_json(&nd.join("check_stats.json"))?)?;
     let typ = b.typing_path.clone().unwrap();
     let ntyping = count_lines(&typ)?;
     println!("[7 fine] Rust(klaw-num)로 과태료 금액을 읽음");
-    let (mut nfines, mut nover) = (0, 0);
+    let (mut nfines, mut nover) = (0i64, 0i64);
     for ln in lines(&fines_raw)?.lines() {
         let ln = ln.map_err(e("fines"))?;
         if ln.trim().is_empty() {
@@ -4697,9 +5290,9 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
              g0("penalty_refs"), g0("held_failed"), g0("out_of_scope"), g0("no_target"));
     println!("[7 fine] 과태료 금액 {nfines}개 대조, 상한 초과 {nover}");
     println!("[7 check] 규범 충돌 후보 {} (상한 초과로 개수만 센 쌍 {}), 기본 논리·배타 조건으로 해소 {}, 판단 보류 {}, 수치 불일치 {}, 정의 불일치 {}, 법률유보 후보 {ntyping}, 기한 모순 {}  ({:.0}초)",
-             s(&st, "conflicts"), s(&st, "capped_pairs"), s(&st, "resolved"), s(&st, "abstained"), s(&st, "quantity_conflicts"), s(&st, "definition_conflicts"),
-             s(&st, "farkas_conflicts"), t0.elapsed().as_secs_f64());
-    let mut cg: Vec<(Vec<String>, String)> = st["conflict_counts"].as_object().map(|m| m.iter().map(|(k, v)| (k.split('/').map(String::from).collect(), py_str(v))).collect()).unwrap_or_default();
+             st.conflicts, st.capped_pairs, st.resolved, st.abstained, st.quantity_conflicts, st.definition_conflicts,
+             st.farkas_conflicts, t0.elapsed().as_secs_f64());
+    let mut cg: Vec<(Vec<String>, String)> = st.conflict_counts.iter().map(|(k, v)| (k.split('/').map(String::from).collect(), py_str(v))).collect();
     cg.sort();
     for (k, v) in &cg {
         println!("        {}: {v}", k.join(" "));
@@ -4712,15 +5305,27 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         top.sort_by(|a, c| (a.0, a.1).cmp(&(c.0, c.1)));
         top.truncate(3);
     }
-    let ngroups = get_i(&st, "conflict_groups");
+    let ngroups = st.conflict_groups;
     println!("        조문 쌍 그룹 {ngroups}개{}", if ngroups != 0 {
         format!(" (큰 순: {})", top.iter().map(|t| pair_label(&t.2)).collect::<Vec<_>>().join(", "))
     } else { String::new() });
-    let mut gsz: Vec<(i64, String)> = st["group_size"].as_object().map(|m| m.iter().map(|(k, v)| (k.parse().unwrap_or(0), py_str(v))).collect()).unwrap_or_default();
-    gsz.sort();
-    println!("        그룹 크기 분포: {}", gsz.iter().map(|(k, v)| format!("≥{k}: {v}")).collect::<Vec<_>>().join(", "));
-    let mut muts: HashMap<String, HashMap<usize, Map<String, Value>>> = HashMap::new();
-    if should_emit_lean(b.a.no_lean, &b.mods) {
+    println!("        그룹 크기 분포: {}", st.group_size.iter().map(|(k, v)| format!("≥{k}: {v}")).collect::<Vec<_>>().join(", "));
+    let emit_lean = should_emit_lean(b.a.no_lean, &b.mods);
+    // 변이 대상 원본 (이름 -> 파일). `typing`·`fines` 는 klaw-sem·klaw-num 이 낸 임시 파일이다.
+    let mut_srcs: Vec<(&str, PathBuf)> = vec![
+        ("conflicts", nd.join("conflicts.jsonl")),
+        ("res_pairs", nd.join("resolved.jsonl")),
+        ("qconf", nd.join("quantity_conflicts.jsonl")),
+        ("farkas", nd.join("farkas_conflicts.jsonl")),
+        ("definition_conflicts", nd.join("definition_conflicts.jsonl")),
+        ("conflict_groups", nd.join("conflict_groups.jsonl")),
+        ("abstained", nd.join("abstained.jsonl")),
+        ("typing", typ.clone()),
+        ("fines", fines_raw.clone()),
+    ];
+    let mut checks_info: Option<(EmitChecksCounts, usize)> = None;
+    let mut muts: Mutations = HashMap::new();
+    if emit_lean {
         let ed = d.join("emit_checks_in");
         fs::create_dir_all(&ed).map_err(e("mkdir"))?;
         for (name, src) in [("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
@@ -4752,75 +5357,99 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
             )
         });
         let (m, res) = join_parallel_results(r_pen, "klaw-emit penalty", r_chk, "klaw-emit checks")?;
-        extend_mods(b, &m);
-        extend_mods(b, &res["mods"]);
+        // 표준 출력 모양이 깨진 채 모듈 목록·건수를 버리지 않는다 (#850, #856).
+        let out_root = PathBuf::from(&b.a.out);
+        let pen_mods = parse_emit_penalty_mods(&m, npens)?;
+        let pen_file = out_root.join("lean").join("KLawC").join("PenaltyTargets.lean");
+        let pen_file_ok = fs::metadata(&pen_file).map(|md| md.is_file() && md.len() > 0).unwrap_or(false);
+        if npens > 0 && !pen_file_ok {
+            return Err(format!(
+                "klaw-emit penalty: 벌칙 대상 {npens}행인데 PenaltyTargets.lean 이 없거나 비어 있다: {}",
+                pen_file.display()
+            ));
+        }
+        if npens == 0 && pen_file_ok {
+            return Err(format!(
+                "klaw-emit penalty: 벌칙 대상 0행인데 PenaltyTargets.lean 이 남아 있다: {}",
+                pen_file.display()
+            ));
+        }
+        let cert_rows = nonblank_rows(&nd.join("certs.jsonl"))?;
+        let (chk_mods, cc) = parse_emit_checks_out(&res, cert_rows)?;
+        if st.certs != cert_rows as i64 {
+            return Err(format!(
+                "check_stats.json certs({}) 와 certs.jsonl {cert_rows}행이 다르다",
+                st.certs
+            ));
+        }
+        verify_check_module_files(&out_root, &chk_mods)?;
+        b.mods.extend(pen_mods.iter().cloned().map(Value::String));
+        let n_chk = chk_mods.len();
+        b.mods.extend(chk_mods.into_iter().map(Value::String));
         println!(
-            "        무모순 인증서 {}개 (건너뜀 {}: 원자 상한 초과 {}, 변환 실패 {}, SAT {})",
-            s(&res, "certs_ok"),
-            s(&res, "certs_skipped"),
-            s(&res, "certs_over_cap"),
-            s(&res, "certs_convert_failed"),
-            s(&res, "certs_sat")
+            "        무모순 인증서 {}개 (건너뜀 {}: 원자 상한 초과 {}, 변환 실패 {}, SAT {}), 해소 쌍 건너뜀 {}, 검사 모듈 {n_chk}개",
+            cc.verified, cc.skipped, cc.over_cap, cc.convert_failed, cc.sat, cc.res_skipped
         );
         println!("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀");
-        for ln in lines(&mut_p)?.lines() {
-            let ln = ln.map_err(e("mutations"))?;
-            let v: Value = serde_json::from_str(&ln).map_err(e("mutations json"))?;
-            let name = py_str(&v[0]);
-            let i = v[1].as_u64().ok_or("mutation idx")? as usize;
-            let ent = muts.entry(name).or_default().entry(i).or_default();
-            if let Some(kv) = v[2].as_object() {
-                for (k, x) in kv {
-                    ent.insert(k.clone(), x.clone());
-                }
-            }
-        }
+        muts = parse_mutations(&mut_p)?;
+        validate_mutation_indices(&muts, &mut_srcs)?;
+        checks_info = Some((cc, n_chk));
     } else {
         println!("        [7 check] Rust(klaw-norm)로 검사");
     }
-    for (name, fname) in [("conflicts", "conflicts.jsonl"), ("res_pairs", "resolved.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
-                          ("farkas", "farkas_conflicts.jsonl"), ("", "definition_conflicts.jsonl"), ("", "conflict_groups.jsonl"),
-                          ("", "abstained.jsonl")] {
+    for (name, fname) in [
+        ("conflicts", "conflicts.jsonl"),
+        ("res_pairs", "resolved.jsonl"),
+        ("qconf", "quantity_conflicts.jsonl"),
+        ("farkas", "farkas_conflicts.jsonl"),
+        ("definition_conflicts", "definition_conflicts.jsonl"),
+        ("conflict_groups", "conflict_groups.jsonl"),
+        ("abstained", "abstained.jsonl"),
+    ] {
+        let src = nd.join(fname);
+        let dst = p(b, fname);
         match muts.get(name).filter(|m| !m.is_empty()) {
             None => {
-                fs::rename(nd.join(fname), p(b, fname)).map_err(e("rename"))?;
+                fs::rename(&src, &dst).map_err(e("rename"))?;
             }
             Some(m) => {
                 // 고친 줄만 다시 쓰고 나머지는 받은 줄 그대로 (파이썬과 같음)
-                let mut w = BufWriter::new(File::create(p(b, fname)).map_err(e("write"))?);
-                for (i, ln) in lines(&nd.join(fname))?.split(b'\n').enumerate() {
-                    let ln = ln.map_err(e("read"))?;
-                    if let Some(kv) = m.get(&i) {
-                        let mut r: Value = serde_json::from_slice(&ln).map_err(e("json"))?;
-                        for (k, v) in kv {
-                            r.as_object_mut().unwrap().insert(k.clone(), v.clone());
-                        }
-                        w.write_all(&std_line(&r)).map_err(e("write"))?;
-                    } else {
-                        w.write_all(&ln).map_err(e("write"))?;
-                        w.write_all(b"\n").map_err(e("write"))?;
-                    }
-                }
-                w.flush().map_err(e("write"))?;
+                apply_rows_mutated(&src, &dst, m)?;
             }
         }
     }
-    rewrite_jsonl(&typ, &p(b, "typing.jsonl"), muts.get("typing"))?;
-    rewrite_jsonl(&fines_raw, &p(b, "fines.jsonl"), muts.get("fines"))?;
+    rewrite_jsonl(&typ, &p(b, "typing.jsonl"), muts.get("typing").filter(|m| !m.is_empty()))?;
+    rewrite_jsonl(&fines_raw, &p(b, "fines.jsonl"), muts.get("fines").filter(|m| !m.is_empty()))?;
     let mut rep = b.rep.take().unwrap();
     {
         let o = rep.as_object_mut().ok_or("coverage")?;
-        o.insert("conflicts".into(), st["conflict_counts"].clone());
-        o.insert("resolved".into(), st["resolved"].clone());
-        o.insert("abstained".into(), st["abstained"].clone());
-        o.insert("quantity_conflicts".into(), st["quantity_conflicts"].clone());
-        o.insert("definition_conflicts".into(), st["definition_conflicts"].clone());
-        o.insert("farkas_conflicts".into(), st["farkas_conflicts"].clone());
+        o.insert("conflicts".into(), Value::Object(st.conflict_counts.clone()));
+        o.insert("resolved".into(), json!(st.resolved));
+        o.insert("abstained".into(), json!(st.abstained));
+        o.insert("quantity_conflicts".into(), json!(st.quantity_conflicts));
+        o.insert("definition_conflicts".into(), json!(st.definition_conflicts));
+        o.insert("farkas_conflicts".into(), json!(st.farkas_conflicts));
         o.insert("typing_candidates".into(), json!(ntyping));
         o.insert("penalty_targets".into(), pst.clone());
-        o.insert("conflict_groups".into(), st["conflict_groups"].clone());
-        o.insert("group_size".into(), st["group_size"].clone());
-        o.insert("capped_pairs".into(), st["capped_pairs"].clone());
+        o.insert("penalty_targets_rows".into(), json!(npens as i64));
+        o.insert("fines".into(), json!(nfines));
+        o.insert("fines_over".into(), json!(nover));
+        o.insert("conflict_groups".into(), json!(st.conflict_groups));
+        let gs_obj: Map<String, Value> = st.group_size.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        o.insert("group_size".into(), Value::Object(gs_obj));
+        o.insert("capped_pairs".into(), json!(st.capped_pairs));
+        o.insert("certs".into(), json!(st.certs));
+        o.insert("sig_pairs".into(), json!(st.sig_pairs));
+        o.insert("max_group".into(), json!(st.max_group));
+        if let Some((cc, n_chk)) = &checks_info {
+            o.insert("checks_mods".into(), json!(*n_chk as i64));
+            o.insert("certs_ok".into(), json!(cc.verified));
+            o.insert("certs_skipped".into(), json!(cc.skipped));
+            o.insert("certs_over_cap".into(), json!(cc.over_cap));
+            o.insert("certs_convert_failed".into(), json!(cc.convert_failed));
+            o.insert("certs_sat".into(), json!(cc.sat));
+            o.insert("res_skipped".into(), json!(cc.res_skipped));
+        }
         o.insert("conflict_group_schema".into(), b.env.pv("group_schema").clone());
     }
     write_bytes(&p(b, "coverage.json"), &indent1(&rep))?;
@@ -4837,8 +5466,8 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         }
     }
     b.rep = Some(rep);
-    if truthy(st.get("qual_order_ambiguous")) {
-        println!("        [주의] 한정어 순서가 갈리는 해소 쌍 {}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)", s(&st, "qual_order_ambiguous"));
+    if st.qual_order_ambiguous != 0 {
+        println!("        [주의] 한정어 순서가 갈리는 해소 쌍 {}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)", st.qual_order_ambiguous);
     }
     Ok(false)
 }
@@ -4878,11 +5507,64 @@ fn stage_shards(b: &mut Build) -> R<bool> {
     let mp = b.tmp()?.join("mods.json");
     write_bytes(&mp, &std_line(&Value::Array(b.mods.clone())))?;
     let o = run(&[b.env.bin("klaw-emit"), "shards", "--mods", &mp.to_string_lossy(), "--out", &b.a.out])?;
-    let shards: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit shards"))?;
+    let shards_v: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit shards"))?;
+    // 샤드 목록이 배열이 아니면 0개로 찍고 성공하지 않는다 (#856).
+    let shards = parse_shards_out(&shards_v, &b.mods)?;
+    verify_shard_outputs(Path::new(&b.a.out), &shards)?;
+    // 준비 검사가 샤드 파일 본체를 대조할 수 있게 샤드 수를 coverage 에 남긴다 (#856).
+    record_shards_mods(Path::new(&b.a.out), b.a.no_sem, shards.len())?;
     println!("[emit] Rust(klaw-emit shards)로 샤드를 씀");
     println!("[emit] Lean 모듈 {}개, 샤드 {}개 → {}  (lake build 로 커널 검사, 바뀐 모듈만 다시 빌드)", b.mods.len(),
-             shards.as_array().map_or(0, |a| a.len()), Path::new(&b.a.out).join("lean").display());
+             shards.len(), Path::new(&b.a.out).join("lean").display());
     Ok(false)
+}
+
+/// `stage_shards` 가 기록한 샤드 수를 coverage.json 에 남긴다 (#856).
+/// `--no-sem` 빌드는 coverage.json 이 없는 것이 정상이지만, 그 밖에 파일이 없거나 깨졌으면
+/// 조용히 건너뛰지 않고 오류로 끝낸다(다음 실행에서 칸 누락으로 재빌드 루프가 되는 원인).
+fn record_shards_mods(out: &Path, no_sem: bool, shards: usize) -> R<()> {
+    if no_sem {
+        return Ok(());
+    }
+    let cp = out.join("coverage.json");
+    let mut cov = read_json(&cp)?;
+    let co = cov.as_object_mut().ok_or("coverage.json 이 JSON 객체가 아님")?;
+    let n = i64::try_from(shards).map_err(|_| format!("샤드 수 {shards} 가 i64 범위를 넘는다"))?;
+    co.insert("shards_mods".into(), json!(n));
+    write_bytes(&cp, &indent1(&cov))?;
+    Ok(())
+}
+
+/// `klaw-emit shards` 가 쓴 `KLawC.lean` 과 샤드 파일을 확인한다 (#856).
+fn verify_shard_outputs(out: &Path, shards: &[String]) -> R<()> {
+    let lean = out.join("lean");
+    let root = lean.join("KLawC.lean");
+    let text = fs::read_to_string(&root).map_err(|x| format!("{}: {x}", root.display()))?;
+    let imports: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("import ").map(str::trim))
+        .collect();
+    for req in ["KLawC.Core", "KLawC.Theories"] {
+        if !imports.contains(&req) {
+            return Err(format!("{}: 핵심 모듈 {req} import 가 없다", root.display()));
+        }
+    }
+    for m in shards {
+        if !imports.contains(&m.as_str()) {
+            return Err(format!("{}: 샤드 {m} import 가 없다", root.display()));
+        }
+        let name = m
+            .strip_prefix("KLawC.Shards.")
+            .ok_or_else(|| format!("샤드 모듈 이름이 KLawC.Shards.<name> 꼴이 아니다: {m}"))?;
+        if name.is_empty() || name.contains('.') || name.contains('/') || name.contains('\\') {
+            return Err(format!("샤드 모듈 이름이 안전하지 않다: {m}"));
+        }
+        let f = lean.join("KLawC").join("Shards").join(format!("{name}.lean"));
+        if !fs::metadata(&f).map(|md| md.is_file() && md.len() > 0).unwrap_or(false) {
+            return Err(format!("샤드 파일이 없거나 비어 있다: {}", f.display()));
+        }
+    }
+    Ok(())
 }
 
 fn stage_state(b: &mut Build) -> R<bool> {
@@ -11029,8 +11711,34 @@ mod tests {
             fs::write(dir.join(f), "").unwrap();
         }
         assert!(!outputs_ready(&dir, false, true, false), "필수 키(parsed/units)가 없는 빈 coverage.json 은 거부되어야 함");
-        fs::write(dir.join("coverage.json"), r#"{"units":0,"parsed":0}"#).unwrap();
+        let valid_cov = serde_json::to_string(&json!({
+            "units": 0, "parsed": 0,
+            "typing_candidates": 0, "quantity_conflicts": 0, "definition_conflicts": 0,
+            "farkas_conflicts": 0, "conflict_groups": 0, "resolved": 0, "abstained": 0,
+            "fines": 0, "fines_over": 0, "penalty_targets_rows": 0, "capped_pairs": 0,
+            "conflicts": {}, "penalty_targets": {}, "group_size": {}
+        }))
+        .unwrap();
+        fs::write(dir.join("coverage.json"), &valid_cov).unwrap();
         assert!(outputs_ready(&dir, false, true, false));
+        // 건수 칸이 없거나 문자열이면 줄 수와 무관하게 거부한다 (#856).
+        for k in ["typing_candidates", "quantity_conflicts", "definition_conflicts", "farkas_conflicts", "resolved", "abstained", "fines", "fines_over", "penalty_targets_rows", "capped_pairs"] {
+            let mut c: Value = serde_json::from_str(&valid_cov).unwrap();
+            c.as_object_mut().unwrap().remove(k);
+            fs::write(dir.join("coverage.json"), c.to_string()).unwrap();
+            assert!(!outputs_ready(&dir, false, true, false), "coverage.{k} 누락은 거부해야 함");
+            let mut c: Value = serde_json::from_str(&valid_cov).unwrap();
+            c[k] = json!("0");
+            fs::write(dir.join("coverage.json"), c.to_string()).unwrap();
+            assert!(!outputs_ready(&dir, false, true, false), "coverage.{k} 문자열은 거부해야 함");
+        }
+        {
+            let mut c: Value = serde_json::from_str(&valid_cov).unwrap();
+            c.as_object_mut().unwrap().remove("conflicts");
+            fs::write(dir.join("coverage.json"), c.to_string()).unwrap();
+            assert!(!outputs_ready(&dir, false, true, false), "conflicts 지도 누락은 거부해야 함");
+        }
+        fs::write(dir.join("coverage.json"), &valid_cov).unwrap();
         fs::remove_file(dir.join("penalty_targets.jsonl")).unwrap();
         assert!(!outputs_ready(&dir, false, true, false), "penalty_targets.jsonl 삭제 시 false 여야 함");
         fs::write(dir.join("penalty_targets.jsonl"), "").unwrap();
@@ -11673,7 +12381,28 @@ mod tests {
         fs::create_dir_all(dir.join("sem")).unwrap();
         fs::create_dir_all(dir.join("shards")).unwrap();
         fs::create_dir_all(dir.join("lean/KLawC")).unwrap();
-        fs::write(dir.join("lean/KLawC.lean"), b"import KLawC.Core\n").unwrap();
+        fs::create_dir_all(dir.join("lean/KLawC/Shards")).unwrap();
+        fs::write(dir.join("lean/KLawC.lean"), b"import KLawC.Core\nimport KLawC.Theories\nimport KLawC.Shards.S000\n").unwrap();
+        fs::write(dir.join("lean/KLawC/Shards/S000.lean"), b"import KLawC.AuditCmd\nimport KLawC.Core\nimport KLawC.Theories\n").unwrap();
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"0\": \"p\"}, \"acts\": {\"0\": \"a\"}}\n").unwrap();
+        // 지면이 기록하는 검사·샤드 건수와 Lean 산출물 본체를 모두 갖춘 정상 coverage (#856).
+        let cov_with = |over: Value| -> Value {
+            let mut m: Map<String, Value> = serde_json::from_value(json!({
+                "units": 3, "parsed": 3,
+                "typing_candidates": 0, "quantity_conflicts": 0, "definition_conflicts": 0,
+                "farkas_conflicts": 0, "resolved": 0, "abstained": 0, "conflict_groups": 0,
+                "fines": 0, "fines_over": 0, "penalty_targets_rows": 0, "capped_pairs": 0,
+                "conflicts": {}, "penalty_targets": {"penalty_refs": 1}, "group_size": {"1": 1},
+                "checks_mods": 0, "certs_ok": 0, "certs_skipped": 0, "certs_over_cap": 0,
+                "certs_convert_failed": 0, "certs_sat": 0, "res_skipped": 0, "certs": 0,
+                "sig_pairs": 0, "max_group": 1, "shards_mods": 1
+            }))
+            .unwrap();
+            for (k, v) in over.as_object().unwrap() {
+                m.insert(k.clone(), v.clone());
+            }
+            Value::Object(m)
+        };
 
         // 1) 결함 0건·법률유보 후보 0건인 정상 코퍼스(laws=3, parsed=3, typing_candidates=0)는 outputs_ready=true 여야 함
         fs::write(
@@ -11688,21 +12417,7 @@ mod tests {
                 "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}
             })).unwrap(),
         ).unwrap();
-        fs::write(
-            dir.join("coverage.json"),
-            serde_json::to_vec(&json!({
-                "units": 3,
-                "parsed": 3,
-                "typing_candidates": 0,
-                "quantity_conflicts": 0,
-                "definition_conflicts": 0,
-                "farkas_conflicts": 0,
-                "resolved": 0,
-                "abstained": 0,
-                "conflict_groups": 0,
-                "conflicts": {}
-            })).unwrap(),
-        ).unwrap();
+        fs::write(dir.join("coverage.json"), serde_json::to_vec(&cov_with(json!({}))).unwrap()).unwrap();
         // klaw-sem 완료 표식(.complete)이 없는 샤드는 부분 샤드로 보고 거부해야 한다 (#915).
         assert!(!outputs_ready(&dir, false, false, false), "완료 표식 없는 샤드 디렉터리는 부분 샤드다");
         fs::write(dir.join("shards/.complete"), b"{\"laws\":3,\"files\":1}\n").unwrap();
@@ -11761,11 +12476,7 @@ mod tests {
         assert!(outputs_ready(&dir, false, false, false));
         fs::write(
             dir.join("coverage.json"),
-            serde_json::to_vec(&json!({
-                "units": 3,
-                "parsed": 3,
-                "typing_candidates": 1
-            })).unwrap(),
+            serde_json::to_vec(&cov_with(json!({"typing_candidates": 1}))).unwrap(),
         ).unwrap();
         assert!(!outputs_ready(&dir, false, false, false), "typing.jsonl 절단 감지");
 
@@ -11777,12 +12488,13 @@ mod tests {
         let cov = |resolved: i64, conflicts: Value, groups: Value| {
             fs::write(
                 dir.join("coverage.json"),
-                serde_json::to_vec(&json!({
-                    "units": 3, "parsed": 3, "typing_candidates": 1,
-                    "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
-                    "resolved": resolved, "abstained": 0, "conflicts": conflicts, "conflict_groups": groups
-                })).unwrap(),
-            ).unwrap();
+                serde_json::to_vec(&cov_with(json!({
+                    "typing_candidates": 1, "resolved": resolved, "abstained": 0,
+                    "conflicts": conflicts, "conflict_groups": groups
+                })))
+                .unwrap(),
+            )
+            .unwrap();
         };
         cov(2, json!({"A/x": 2}), json!(1));
         assert!(!outputs_ready(&dir, false, false, false), "resolved·conflicts 2건 기록에 1줄만 있으면 부분 절단 거부");
@@ -11800,12 +12512,13 @@ mod tests {
         let cov_ab = |abstained: Value| {
             fs::write(
                 dir.join("coverage.json"),
-                serde_json::to_vec(&json!({
-                    "units": 3, "parsed": 3, "typing_candidates": 1,
-                    "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
-                    "resolved": 1, "abstained": abstained, "conflicts": {"A/x": 1}, "conflict_groups": 1
-                })).unwrap(),
-            ).unwrap();
+                serde_json::to_vec(&cov_with(json!({
+                    "typing_candidates": 1, "resolved": 1, "abstained": abstained,
+                    "conflicts": {"A/x": 1}, "conflict_groups": 1
+                })))
+                .unwrap(),
+            )
+            .unwrap();
         };
         cov_ab(json!(2));
         assert!(!outputs_ready(&dir, false, false, false), "abstained 2건 기록에 1줄만 있으면 부분 절단 거부");
@@ -11813,14 +12526,14 @@ mod tests {
         assert!(!outputs_ready(&dir, false, false, false), "abstained 음수 기록은 거부");
         cov_ab(json!("1"));
         assert!(!outputs_ready(&dir, false, false, false), "abstained 타입 오류 기록은 거부");
-        fs::write(
-            dir.join("coverage.json"),
-            serde_json::to_vec(&json!({
-                "units": 3, "parsed": 3, "typing_candidates": 1,
-                "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
-                "resolved": 1, "conflicts": {"A/x": 1}, "conflict_groups": 1
-            })).unwrap(),
-        ).unwrap();
+        {
+            let mut c = cov_with(json!({
+                "typing_candidates": 1, "resolved": 1,
+                "conflicts": {"A/x": 1}, "conflict_groups": 1
+            }));
+            c.as_object_mut().unwrap().remove("abstained");
+            fs::write(dir.join("coverage.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+        }
         assert!(!outputs_ready(&dir, false, false, false), "abstained.jsonl 비어 있지 않은데 coverage.json 키가 빠지면 거부");
         cov_ab(json!(1));
         assert!(outputs_ready(&dir, false, false, false), "abstained 기록 건수와 줄 수가 맞으면 통과");
@@ -11837,6 +12550,180 @@ mod tests {
         ).unwrap();
         cov(1, json!({"A/x": 1}), json!(1));
         assert!(!outputs_ready(&dir, false, false, false), "faults·expiry 합산 오버플로는 패닉·랩 없이 거부");
+
+        // 6) Lean 산출물 본체가 지워지거나 잘리면 샤드·검사·벌칙 모듈이 빠져도 거부한다 (#856).
+        fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&json!({
+                "laws": 3, "context_laws": 0, "refs": 2, "refs_ok": 2,
+                "law_articles": {"001": 1, "002": 1, "003": 1},
+                "faults": {"A/danglingArticle": 1}, "expiry": {"targets": 0, "unmarked": 0, "skipped": {}}
+            })).unwrap(),
+        ).unwrap();
+        cov_ab(json!(1));
+        assert!(outputs_ready(&dir, false, false, false), "정상 기준선");
+        // 샤드 파일 삭제·0바이트·KLawC.lean 에서 샤드 import 소실
+        fs::remove_file(dir.join("lean/KLawC/Shards/S000.lean")).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "샤드 파일 삭제 감지");
+        fs::write(dir.join("lean/KLawC/Shards/S000.lean"), b"").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "샤드 파일 0바이트 감지");
+        fs::write(dir.join("lean/KLawC/Shards/S000.lean"), b"import KLawC.Core\n").unwrap();
+        fs::write(dir.join("lean/KLawC.lean"), b"import KLawC.Core\nimport KLawC.Theories\n").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "KLawC.lean 이 핵심 모듈만 import 해도 거부");
+        fs::write(dir.join("lean/KLawC.lean"), b"import KLawC.Core\nimport KLawC.Theories\nimport KLawC.Shards.S000\n").unwrap();
+        assert!(outputs_ready(&dir, false, false, false));
+        // check_symbols.json 삭제·모양 손상
+        let sym = fs::read(dir.join("check_symbols.json")).unwrap();
+        fs::remove_file(dir.join("check_symbols.json")).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "check_symbols.json 삭제 감지");
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": 1}").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "check_symbols.json 모양 손상 감지");
+        fs::write(dir.join("check_symbols.json"), &sym).unwrap();
+        // 검사 모듈 수와 Checks/*.lean
+        fs::create_dir_all(dir.join("lean/KLawC/Checks")).unwrap();
+        fs::write(
+            dir.join("coverage.json"),
+            serde_json::to_vec(&cov_with(json!({
+                "typing_candidates": 1, "resolved": 1, "abstained": 1,
+                "conflicts": {"A/x": 1}, "conflict_groups": 1, "checks_mods": 1,
+                "certs_ok": 1, "certs_skipped": 0, "certs": 1
+            }))).unwrap(),
+        ).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "기록한 검사 모듈 파일이 없으면 거부");
+        fs::write(dir.join("lean/KLawC/Checks/T0000.lean"), b"theorem t : True := trivial\n").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "검사 파일은 있지만 샤드가 import 하지 않으면 거부");
+        fs::write(dir.join("lean/KLawC/Shards/S000.lean"), b"import KLawC.AuditCmd\nimport KLawC.Core\nimport KLawC.Theories\nimport KLawC.Checks.T0000\n").unwrap();
+        assert!(outputs_ready(&dir, false, false, false));
+        fs::write(dir.join("lean/KLawC/Checks/T0000.lean"), b"").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "검사 모듈 0바이트 감지");
+        fs::write(dir.join("lean/KLawC/Checks/T0000.lean"), b"theorem t : True := trivial\n").unwrap();
+        // 벌칙 대상 행과 PenaltyTargets.lean
+        fs::write(
+            dir.join("coverage.json"),
+            serde_json::to_vec(&cov_with(json!({
+                "typing_candidates": 1, "resolved": 1, "abstained": 1,
+                "conflicts": {"A/x": 1}, "conflict_groups": 1, "checks_mods": 1,
+                "certs_ok": 1, "certs_skipped": 0, "certs": 1, "penalty_targets_rows": 1
+            }))).unwrap(),
+        ).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "벌칙 행이 있는데 PenaltyTargets.lean 이 없으면 거부");
+        fs::write(dir.join("penalty_targets.jsonl"), b"{\"ok\":true}\n").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "벌칙 행 수만 맞고 모듈 파일이 없으면 거부");
+        fs::write(dir.join("lean/KLawC/PenaltyTargets.lean"), b"theorem target_0 : True := trivial\n").unwrap();
+        assert!(outputs_ready(&dir, false, false, false));
+        // 인증서 건수 기록 불일치
+        fs::write(
+            dir.join("coverage.json"),
+            serde_json::to_vec(&cov_with(json!({
+                "typing_candidates": 1, "resolved": 1, "abstained": 1,
+                "conflicts": {"A/x": 1}, "conflict_groups": 1, "checks_mods": 1,
+                "certs_ok": 1, "certs_skipped": 0, "certs": 2, "penalty_targets_rows": 1
+            }))).unwrap(),
+        ).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "certs 기록 불일치 감지");
+
+        // 7) 합산 오버플로·샤드/검사 집합·심볼 표·집계 지도 연동 (#856 재리뷰).
+        let write_cov = |c: &Value| fs::write(dir.join("coverage.json"), serde_json::to_vec(c).unwrap()).unwrap();
+        let cov_base_over = json!({
+            "typing_candidates": 1, "resolved": 1, "abstained": 1,
+            "conflicts": {"A/x": 1}, "conflict_groups": 1, "checks_mods": 1,
+            "certs_ok": 1, "certs_skipped": 0, "certs": 1, "penalty_targets_rows": 1
+        });
+        let good_cov = cov_with(cov_base_over.clone());
+        write_cov(&good_cov);
+        assert!(outputs_ready(&dir, false, false, false), "정상 기준선 2");
+        let cov_bad = |over: Value| {
+            let mut o = cov_base_over.clone();
+            for (k, v) in over.as_object().unwrap() {
+                o[k] = v.clone();
+            }
+            write_cov(&cov_with(o));
+        };
+        // lean_artifacts_ready 단독으로도 penalty_targets_rows 누락을 거부한다.
+        let mut lc = good_cov.as_object().unwrap().clone();
+        lc.remove("penalty_targets_rows");
+        assert!(!lean_artifacts_ready(&dir, &lc), "penalty_targets_rows 누락은 함수 단독으로도 거부");
+        // 인증서 합산·건너뜀 사유 합산 오버플로는 패닉 없이 거부한다.
+        cov_bad(json!({"certs_ok": i64::MAX, "certs_skipped": 1, "certs_over_cap": 1, "certs_convert_failed": 0, "certs": 0}));
+        assert!(!outputs_ready(&dir, false, false, false), "certs_ok+certs_skipped 오버플로 거부");
+        cov_bad(json!({"certs_ok": 0, "certs_skipped": 0, "certs_over_cap": i64::MAX, "certs_convert_failed": 1, "certs": 0}));
+        assert!(!outputs_ready(&dir, false, false, false), "certs_over_cap+certs_convert_failed 오버플로 거부");
+        write_cov(&good_cov);
+
+        // check_symbols.json: 키는 0..n-1 연속 정수, 값은 null 금지. 충돌·인증서가 있는데 표가 비면 절단이다.
+        let sym_good = fs::read(dir.join("check_symbols.json")).unwrap();
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {}, \"acts\": {}}").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "충돌·인증서가 있는데 심볼 표가 비면 거부");
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"1\": \"p\"}, \"acts\": {\"0\": \"a\"}}").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "심볼 키가 0..n-1 이 아니면 거부");
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"0\": \"p\"}, \"acts\": {\"0\": null}}").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "심볼 값 null 은 거부");
+        fs::write(dir.join("check_symbols.json"), &sym_good).unwrap();
+        assert!(outputs_ready(&dir, false, false, false), "심볼 표 원복");
+
+        // 샤드 import 집합은 정확히 S000..S{n-1} 이어야 한다 (중복·임의 이름 금지, INV-03).
+        let klawc = |imps: &str| format!("import KLawC.Core\nimport KLawC.Theories\n{imps}");
+        let cov_sh = |n: i64| {
+            let mut o = cov_base_over.clone();
+            o["shards_mods"] = json!(n);
+            cov_with(o)
+        };
+        fs::write(dir.join("lean/KLawC.lean"), klawc("import KLawC.Shards.S000\nimport KLawC.Shards.S000\n")).unwrap();
+        write_cov(&cov_sh(2));
+        assert!(!outputs_ready(&dir, false, false, false), "중복 샤드 import 는 누락된 샤드를 가리지 못한다");
+        fs::write(dir.join("lean/KLawC.lean"), klawc("import KLawC.Shards.S000\nimport KLawC.Shards.S001\n")).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "S001 파일 누락 거부");
+        fs::write(dir.join("lean/KLawC/Shards/S999.lean"), b"import KLawC.AuditCmd\nimport KLawC.Core\n").unwrap();
+        fs::write(dir.join("lean/KLawC.lean"), klawc("import KLawC.Shards.S000\nimport KLawC.Shards.S999\n")).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "S000..S{{n-1}} 밖의 샤드 이름 거부");
+        fs::remove_file(dir.join("lean/KLawC/Shards/S999.lean")).unwrap();
+        fs::write(dir.join("lean/KLawC/Shards/S001.lean"), b"import KLawC.AuditCmd\nimport KLawC.Core\nimport KLawC.Theories\n").unwrap();
+        fs::write(dir.join("lean/KLawC.lean"), klawc("import KLawC.Shards.S000\nimport KLawC.Shards.S001\n")).unwrap();
+        write_cov(&cov_sh(2));
+        assert!(outputs_ready(&dir, false, false, false), "정확히 S000·S001 이면 통과");
+
+        // 낡은 검사 파일 1개 + 누락 1개가 개수 대조를 통과해도 샤드 import 와 대조해 거부한다.
+        fs::write(dir.join("lean/KLawC.lean"), klawc("import KLawC.Shards.S000\n")).unwrap();
+        write_cov(&cov_sh(1));
+        fs::rename(dir.join("lean/KLawC/Checks/T0000.lean"), dir.join("lean/KLawC/Checks/T9999.lean")).unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "낡은 검사 파일이 누락 모듈을 상쇄하지 못한다");
+        fs::remove_file(dir.join("lean/KLawC/Checks/T9999.lean")).unwrap();
+        fs::write(dir.join("lean/KLawC/Checks/T0000.lean"), b"theorem t : True := trivial\n").unwrap();
+        assert!(outputs_ready(&dir, false, false, false), "검사 모듈 원복");
+
+        // penalty_targets·group_size 지도는 건수와 연동해 절단을 잡는다.
+        cov_bad(json!({"penalty_targets": {}}));
+        assert!(!outputs_ready(&dir, false, false, false), "벌칙 대상 행이 있는데 penalty_targets 가 비면 거부");
+        cov_bad(json!({"penalty_targets": {"penalty_refs": "1"}}));
+        assert!(!outputs_ready(&dir, false, false, false), "penalty_targets 문자열 값 거부");
+        cov_bad(json!({"group_size": {}}));
+        assert!(!outputs_ready(&dir, false, false, false), "충돌이 있는데 group_size 가 비면 거부");
+        cov_bad(json!({"group_size": {"x": 1}}));
+        assert!(!outputs_ready(&dir, false, false, false), "group_size 숫자 아닌 키 거부");
+        cov_bad(json!({"group_size": {"1": "1"}}));
+        assert!(!outputs_ready(&dir, false, false, false), "group_size 문자열 값 거부");
+        cov_bad(json!({"group_size": {"100": 1}}));
+        assert!(!outputs_ready(&dir, false, false, false), "가장 큰 버킷 키가 max_group 을 넘으면 거부");
+        cov_bad(json!({"group_size": {"1": 1}, "max_group": 0}));
+        assert!(!outputs_ready(&dir, false, false, false), "max_group 0 인데 group_size 가 차 있으면 거부");
+        write_cov(&good_cov);
+        assert!(outputs_ready(&dir, false, false, false), "집계 지도 원복");
+
+        // W(과태료) 모듈만 있는 빌드는 checks_mods>0 이어도 두 심볼 표가 빈 객체일 수 있다.
+        let conflicts_bak = fs::read(dir.join("conflicts.jsonl")).unwrap();
+        let cgroups_bak = fs::read(dir.join("conflict_groups.jsonl")).unwrap();
+        fs::write(dir.join("conflicts.jsonl"), b"").unwrap();
+        fs::write(dir.join("conflict_groups.jsonl"), b"").unwrap();
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {}, \"acts\": {}}").unwrap();
+        write_cov(&cov_with(json!({
+            "typing_candidates": 1, "resolved": 1, "abstained": 1,
+            "conflicts": {}, "conflict_groups": 0, "checks_mods": 1,
+            "certs_ok": 0, "certs_skipped": 0, "certs": 0, "penalty_targets_rows": 1, "shards_mods": 1
+        })));
+        assert!(outputs_ready(&dir, false, false, false), "과태료 W 모듈만 있으면 빈 심볼 표도 정상");
+        fs::write(dir.join("conflicts.jsonl"), &conflicts_bak).unwrap();
+        fs::write(dir.join("conflict_groups.jsonl"), &cgroups_bak).unwrap();
+        fs::write(dir.join("check_symbols.json"), &sym_good).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -13888,4 +14775,257 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
+    #[test]
+    fn issue_856_mods_and_emit_output_contracts_are_strict() {
+        // mods_array/push_mods: 배열이 아닌 mods 를 빈 목록으로 접지 않는다 (#856).
+        assert_eq!(
+            mods_array(&json!(["A", "B"]), "t").unwrap(),
+            vec!["A".to_string(), "B".to_string()]
+        );
+        assert!(mods_array(&json!({}), "t").is_err());
+        assert!(mods_array(&Value::Null, "t").is_err());
+        assert!(mods_array(&json!(["A", 1]), "t").is_err());
+        let mut dst = Vec::new();
+        assert!(push_mods(&mut dst, &json!({"mods": []}), "t").is_err(), "비배열 mods 를 빈 목록으로 접으면 안 된다");
+        assert!(dst.is_empty());
+        push_mods(&mut dst, &json!(["KLawC.X"]), "t").unwrap();
+        assert_eq!(dst, vec![json!("KLawC.X")]);
+
+        // klaw-emit penalty 모듈 유무와 벌칙 행 수 대조
+        assert_eq!(parse_emit_penalty_mods(&json!(["KLawC.PenaltyTargets"]), 2).unwrap().len(), 1);
+        assert!(parse_emit_penalty_mods(&json!(["KLawC.PenaltyTargets"]), 0).is_err(), "0행인데 모듈이 있으면 오류");
+        assert!(parse_emit_penalty_mods(&json!([]), 2).is_err(), "행이 있는데 모듈이 없으면 오류");
+        assert!(parse_emit_penalty_mods(&json!([]), 0).unwrap().is_empty());
+        assert!(parse_emit_penalty_mods(&json!({"mods": []}), 0).is_err());
+
+        // klaw-emit checks 표준 출력: 칸 누락·타입 오류·사유 합 불일치·certs 줄 수 불일치를 거부한다.
+        let good = json!({
+            "mods": ["KLawC.Checks.T0000"], "certs_ok": 2, "certs_skipped": 1,
+            "certs_over_cap": 1, "certs_convert_failed": 0, "certs_sat": 0, "res_skipped": 3
+        });
+        let (mods, c) = parse_emit_checks_out(&good, 3).unwrap();
+        assert_eq!(mods, vec!["KLawC.Checks.T0000".to_string()]);
+        assert_eq!((c.verified, c.skipped, c.res_skipped), (2, 1, 3));
+        assert!(parse_emit_checks_out(&good, 2).is_err(), "certs.jsonl 행 수와 인증서 합이 다르면 오류");
+        for k in [
+            "mods",
+            "certs_ok",
+            "certs_skipped",
+            "certs_over_cap",
+            "certs_convert_failed",
+            "certs_sat",
+            "res_skipped",
+        ] {
+            let mut b = good.clone();
+            b.as_object_mut().unwrap().remove(k);
+            assert!(parse_emit_checks_out(&b, 3).is_err(), "{k} 누락을 0 으로 접으면 안 된다");
+        }
+        for k in [
+            "certs_ok",
+            "certs_skipped",
+            "certs_over_cap",
+            "certs_convert_failed",
+            "certs_sat",
+            "res_skipped",
+        ] {
+            let mut b = good.clone();
+            b[k] = json!("1");
+            assert!(parse_emit_checks_out(&b, 3).is_err(), "{k} 문자열은 오류여야 한다");
+        }
+        let mut b = good.clone();
+        b["certs_skipped"] = json!(2);
+        assert!(parse_emit_checks_out(&b, 4).is_err(), "건너뜀 != 상한 초과 + 변환 실패 는 오류");
+        let mut b = good.clone();
+        b["certs_sat"] = json!(1);
+        assert!(parse_emit_checks_out(&b, 3).is_err(), "성공 반환인데 SAT 는 0 이어야 한다");
+        // 건수 합산 오버플로는 패닉 없이 오류로 끝낸다 (#856).
+        let mut b = good.clone();
+        b["certs_ok"] = json!(i64::MAX);
+        b["certs_skipped"] = json!(1);
+        b["certs_over_cap"] = json!(1);
+        b["certs_convert_failed"] = json!(0);
+        assert!(parse_emit_checks_out(&b, 0).is_err(), "certs_ok+certs_skipped 오버플로는 오류");
+        let mut b = good.clone();
+        b["certs_over_cap"] = json!(i64::MAX);
+        b["certs_convert_failed"] = json!(1);
+        assert!(parse_emit_checks_out(&b, 0).is_err(), "certs_over_cap+certs_convert_failed 오버플로는 오류");
+        assert!(parse_emit_checks_out(&json!([]), 3).is_err());
+
+        // klaw-emit shards: 배열 아님·개수·이름 불일치를 거부한다.
+        let mods = vec![json!("KLawC.Core"), json!("KLawC.Theories"), json!("KLawC.Laws.B000")];
+        assert_eq!(
+            parse_shards_out(&json!(["KLawC.Shards.S000"]), &mods).unwrap(),
+            vec!["KLawC.Shards.S000".to_string()]
+        );
+        assert!(parse_shards_out(&json!(0), &mods).is_err(), "비배열을 0개로 접으면 안 된다");
+        assert!(parse_shards_out(&json!({}), &mods).is_err());
+        assert!(parse_shards_out(&json!([]), &mods).is_err(), "샤드 1개가 빠지면 오류");
+        assert!(parse_shards_out(&json!(["KLawC.Shards.S001"]), &mods).is_err(), "샤드 이름이 다르면 오류");
+        assert!(parse_shards_out(&json!([1]), &mods).is_err());
+        let core_only = vec![json!("KLawC.Core"), json!("KLawC.Theories")];
+        assert!(parse_shards_out(&json!([]), &core_only).unwrap().is_empty());
+        // 400개를 넘기면 샤드가 둘이다.
+        let mut many = vec![json!("KLawC.Core"), json!("KLawC.Theories")];
+        many.extend((0..401).map(|i| json!(format!("KLawC.Laws.B{i:03}"))));
+        assert_eq!(
+            parse_shards_out(&json!(["KLawC.Shards.S000", "KLawC.Shards.S001"]), &many).unwrap().len(),
+            2
+        );
+        assert!(parse_shards_out(&json!(["KLawC.Shards.S000"]), &many).is_err());
+    }
+
+    #[test]
+    fn issue_856_check_stats_missing_or_mistyped_fields_are_errors() {
+        let good = json!({
+            "conflicts": 2, "resolved": 1, "abstained": 0, "certs": 1,
+            "quantity_conflicts": 0, "definition_conflicts": 1, "farkas_conflicts": 0,
+            "conflict_groups": 1, "conflict_counts": {"A/x": 2},
+            "group_size": {"2": 1}, "sig_pairs": 4, "capped_pairs": 0,
+            "qual_order_ambiguous": 0, "max_group": 2
+        });
+        let st = validate_check_stats(&good).unwrap();
+        assert_eq!((st.conflicts, st.capped_pairs, st.max_group, st.sig_pairs), (2, 0, 2, 4));
+        assert_eq!(st.group_size, vec![(2, 1)]);
+        assert_eq!(st.qual_order_ambiguous, 0);
+        for k in [
+            "conflicts",
+            "resolved",
+            "abstained",
+            "certs",
+            "quantity_conflicts",
+            "definition_conflicts",
+            "farkas_conflicts",
+            "conflict_groups",
+            "capped_pairs",
+            "sig_pairs",
+            "max_group",
+            "conflict_counts",
+            "group_size",
+            "qual_order_ambiguous",
+        ] {
+            let mut b = good.clone();
+            b.as_object_mut().unwrap().remove(k);
+            assert!(validate_check_stats(&b).is_err(), "check_stats.json {k} 누락은 오류여야 한다");
+        }
+        for k in ["conflicts", "resolved", "certs", "sig_pairs", "max_group"] {
+            let mut b = good.clone();
+            b[k] = json!("1");
+            assert!(validate_check_stats(&b).is_err(), "{k} 문자열은 오류여야 한다");
+            let mut b = good.clone();
+            b[k] = json!(-1);
+            assert!(validate_check_stats(&b).is_err(), "{k} 음수는 오류여야 한다");
+        }
+        // 문자열 "false" 를 참으로 읽지 않는다 (#856).
+        let mut b = good.clone();
+        b["qual_order_ambiguous"] = json!("false");
+        assert!(validate_check_stats(&b).is_err(), "qual_order_ambiguous 문자열은 오류여야 한다");
+        let mut b = good.clone();
+        b["qual_order_ambiguous"] = json!(true);
+        assert_eq!(validate_check_stats(&b).unwrap().qual_order_ambiguous, 1);
+        let mut b = good.clone();
+        b["group_size"] = json!({"x": 1});
+        assert!(validate_check_stats(&b).is_err(), "group_size 숫자 아닌 키는 0 에 합치지 않고 오류");
+        let mut b = good.clone();
+        b["group_size"] = json!({"2": "1"});
+        assert!(validate_check_stats(&b).is_err());
+        // 숫자 키 오름차순 정렬 복원과 같은 숫자값 중복 키 거부 (#856).
+        let mut b = good.clone();
+        b["group_size"] = json!({"10": 1, "2": 3});
+        assert_eq!(validate_check_stats(&b).unwrap().group_size, vec![(2, 3), (10, 1)]);
+        let mut b = good.clone();
+        b["group_size"] = json!({"2": 1, "02": 1});
+        assert!(validate_check_stats(&b).is_err(), "같은 숫자값을 가리키는 중복 키는 오류여야 한다");
+        let mut b = good.clone();
+        b["conflict_counts"] = json!({"A/x": "2"});
+        assert!(validate_check_stats(&b).is_err());
+        let mut b = good.clone();
+        b["conflict_counts"] = json!([]);
+        assert!(validate_check_stats(&b).is_err());
+    }
+
+    #[test]
+    fn issue_856_stage_shards_coverage_missing_is_error_except_no_sem() {
+        let dir = mk_temp_dir("856_shards_cov");
+        // --no-sem 빌드는 coverage.json 이 없는 것이 정상이다.
+        record_shards_mods(&dir, true, 2).unwrap();
+        assert!(!dir.join("coverage.json").exists());
+        // sem 빌드에서 coverage.json 이 없으면 조용히 건너뛰지 않고 오류다 (#856).
+        assert!(record_shards_mods(&dir, false, 2).is_err(), "coverage.json 부재는 명시 오류");
+        fs::write(dir.join("coverage.json"), b"{\"shards_mods\": 0}").unwrap();
+        record_shards_mods(&dir, false, 3).unwrap();
+        let v = read_json(&dir.join("coverage.json")).unwrap();
+        assert_eq!(v["shards_mods"], json!(3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_856_mutations_are_validated_and_aligned_with_emit_rows() {
+        let dir = mk_temp_dir("856_mutations");
+        // 원본: 빈 줄을 사이에 둔 2행 (klaw-emit checks 의 행 번호는 빈 줄을 뺀 0부터).
+        let src = dir.join("conflicts.jsonl");
+        fs::write(&src, "{\"a\": 1}\n\n{\"a\": 2}\n").unwrap();
+        let mut_p = dir.join("mutations.jsonl");
+        fs::write(
+            &mut_p,
+            "[\"conflicts\", 1, {\"lean\": \"KLawC.Checks.C0000.c0\"}]\n[\"typing\", 0, {\"lean\": \"L\"}]\n",
+        )
+        .unwrap();
+        let muts = parse_mutations(&mut_p).unwrap();
+        assert_eq!(muts["conflicts"].len(), 1);
+        assert!(muts["conflicts"][&1].contains_key("lean"));
+        let srcs: Vec<(&str, PathBuf)> = vec![("conflicts", src.clone()), ("typing", dir.join("typing.jsonl"))];
+        // typing.jsonl 이 없으면 원본 파일 없음도 드러낸다.
+        assert!(validate_mutation_indices(&muts, &srcs).is_err());
+        fs::write(dir.join("typing.jsonl"), "{\"t\": 1}\n").unwrap();
+        validate_mutation_indices(&muts, &srcs).unwrap();
+
+        // 적용: 빈 줄을 건너뛰고 두 번째 비어 있지 않은 행(인덱스 1)에 lean 이 붙는다.
+        let dst = dir.join("out_conflicts.jsonl");
+        assert_eq!(apply_rows_mutated(&src, &dst, &muts["conflicts"]).unwrap(), 2);
+        let lines: Vec<String> = fs::read_to_string(&dst).unwrap().lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
+        assert_eq!(lines.len(), 2);
+        let r0: Value = serde_json::from_str(&lines[0]).unwrap();
+        let r1: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert!(r0.get("lean").is_none(), "첫 행은 원문 그대로");
+        assert_eq!(r1["a"], json!(2));
+        assert_eq!(r1["lean"], json!("KLawC.Checks.C0000.c0"));
+
+        // rewrite_jsonl 도 같은 행 번호 기준을 쓴다.
+        let tdst = dir.join("out_typing.jsonl");
+        let tm: BTreeMap<usize, Map<String, Value>> = muts["typing"].clone();
+        assert_eq!(rewrite_jsonl(&dir.join("typing.jsonl"), &tdst, Some(&tm)).unwrap(), 1);
+        let tr: Value = serde_json::from_str(fs::read_to_string(&tdst).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(tr["lean"], json!("L"));
+
+        // 행 번호가 파일 행 수를 넘으면 조용히 버리지 않고 오류다.
+        let mut bad: Mutations = HashMap::new();
+        bad.insert("conflicts".into(), BTreeMap::from([(2usize, Map::from_iter([("lean".to_string(), json!("L"))]))]));
+        assert!(validate_mutation_indices(&bad, &srcs).is_err());
+        let mut bad2: Mutations = HashMap::new();
+        bad2.insert("abstained".into(), BTreeMap::new());
+        assert!(validate_mutation_indices(&bad2, &srcs).is_err());
+
+        // 모양 오류·모르는 목록·빈 목록 이름·비객체 값·중복을 거부한다.
+        for (tag, body) in [
+            ("unknown", "[\"cert\", 0, {\"lean\": \"L\"}]\n"),
+            ("empty-name", "[\"\", 0, {\"lean\": \"L\"}]\n"),
+            ("non-obj", "[\"conflicts\", 0, [1]]\n"),
+            ("not-array", "{\"list\": \"conflicts\"}\n"),
+            ("short", "[\"conflicts\", 0]\n"),
+            ("neg-idx", "[\"conflicts\", -1, {}]\n"),
+            ("str-idx", "[\"conflicts\", \"0\", {}]\n"),
+            ("dup", "[\"conflicts\", 0, {\"lean\": \"A\"}]\n[\"conflicts\", 0, {\"lean\": \"B\"}]\n"),
+        ] {
+            let p = dir.join(format!("bad_{tag}.jsonl"));
+            fs::write(&p, body).unwrap();
+            assert!(parse_mutations(&p).is_err(), "{tag}: 잘못된 변이는 오류여야 한다");
+        }
+        // 고침이 JSON 객체가 아닌 행에 붙으면 조용히 넘기지 않는다.
+        let s2 = dir.join("scalar.jsonl");
+        fs::write(&s2, "123\n").unwrap();
+        let m2: BTreeMap<usize, Map<String, Value>> =
+            BTreeMap::from([(0usize, Map::from_iter([("lean".to_string(), json!("L"))]))]);
+        assert!(rewrite_jsonl(&s2, &dir.join("scalar.out"), Some(&m2)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
