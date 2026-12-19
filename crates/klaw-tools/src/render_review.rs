@@ -567,8 +567,15 @@ pub fn render_cards(items: &[FindingItem], reviewed: &HashSet<String>) -> String
     lines.join("\n")
 }
 
-fn sort_key<'a>(it: &'a FindingItem) -> (&'a String, &'a String, &'a String, &'a String) {
-    (&it.grade, &it.source, &it.law, &it.art)
+fn sort_key<'a>(it: &'a FindingItem) -> (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str) {
+    (
+        &it.grade,
+        &it.source,
+        &it.kind,
+        &it.law,
+        &it.art,
+        &it.key,
+    )
 }
 
 pub fn render_diff(old_dir: &Path, new_dir: &Path) -> String {
@@ -901,6 +908,31 @@ mod tests {
         let d = render_diff(&old, &new);
         assert!(d.contains("새로 생긴 항목 (1)"), "{d}");
         assert!(d.contains("전체 2건"), "{d}");
+        let _ = fs::remove_dir_all(&old);
+        let _ = fs::remove_dir_all(&new);
+    }
+
+    #[test]
+    fn diff_order_is_deterministic_when_only_kind_differs_929() {
+        let old = tmp("diff_kind_old");
+        let new = tmp("diff_kind_new");
+        // 등급·출처·법령·조문이 같고 kind 만 다른 항목들: 정렬 키에 kind 가 없으면
+        // HashMap 순회 순서대로 나와 실행마다 줄 순서가 바뀐다.
+        let mut body = String::new();
+        for k in ["kindf", "kindb", "kinde", "kinda", "kindd", "kindc"] {
+            body.push_str(&format!(
+                "{{\"grade\":\"A\",\"kind\":\"{k}\",\"law_name\":\"시험법\",\"art\":5000,\"quote\":\"제99조를 인용한다\",\"msg\":\"없는 조\"}}\n"
+            ));
+        }
+        fs::write(new.join("faults.jsonl"), &body).unwrap();
+        let d = render_diff(&old, &new);
+        let pos = |k: &str| d.find(k).unwrap_or_else(|| panic!("{k} 없음: {d}"));
+        let order = ["kinda", "kindb", "kindc", "kindd", "kinde", "kindf"];
+        for pair in order.windows(2) {
+            assert!(pos(pair[0]) < pos(pair[1]), "{} 가 {} 보다 뒤에 나옴", pair[0], pair[1]);
+        }
+        // 두 번 울려도 같은 결과다.
+        assert_eq!(d, render_diff(&old, &new));
         let _ = fs::remove_dir_all(&old);
         let _ = fs::remove_dir_all(&new);
     }

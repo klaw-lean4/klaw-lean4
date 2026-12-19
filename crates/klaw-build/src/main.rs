@@ -627,6 +627,61 @@ fn kb_terms_salt(kb_terms_env: Option<&std::ffi::OsStr>) -> Vec<u8> {
     }
 }
 
+/// 수정 시각을 부호 있는 epoch 초·나노초로 적는다. epoch 이전 시각을 빈 문자열로
+/// 접으면 크기가 같은 파일을 바꿔도 지문이 충돌해 옛 캐시가 재사용된다(#929).
+fn fmt_mtime(t: std::time::SystemTime) -> String {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format!("{}.{}", d.as_secs(), d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            format!("-{}.{}", d.as_secs(), d.subsec_nanos())
+        }
+    }
+}
+
+/// 모델·라이브러리 파일 트리의 크기·수정 시각 지문(#768).
+fn path_fingerprint(p: &Path) -> String {
+    fn one(p: &Path, out: &mut Vec<String>, depth: usize) {
+        if let Ok(m) = fs::metadata(p) {
+            let mt = m.modified().ok().map(fmt_mtime).unwrap_or_default();
+            out.push(format!("{}:{}:{mt}", p.display(), m.len()));
+            if m.is_dir() && depth < 8 {
+                if let Ok(rd) = fs::read_dir(p) {
+                    let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    ents.sort();
+                    for e in ents {
+                        one(&e, out, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    let mut v = Vec::new();
+    one(p, &mut v, 0);
+    v.join(";")
+}
+
+/// `build_status.json` 의 `finished` 에 적을 UTC RFC3339 시각(예: 2026-12-19T08:30:15Z).
+/// 오프셋을 반드시 포함해 `ir-metrics` 가 오프셋 없는 시각을 침묵 대체하지 않게 한다(#929).
+fn fmt_rfc3339_utc(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    // Howard Hinnant civil-from-days (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
 /// 런타임 `KLAW_KB_TERMS` 규칙 표 바이트와 `np_avail`·Kiwi 모델 경로를 반영해 계층별 동적 캐시 버전을 계산한다 (#382).
 fn compute_cache_versions(np_avail: bool, kiwi_model: Option<&str>, kb_terms_env: Option<&std::ffi::OsStr>) -> (String, String, String, String, String) {
     let kb_salt: Vec<u8> = kb_terms_salt(kb_terms_env);
@@ -695,27 +750,7 @@ fn native_probe(rust_root: &Path) -> R<Value> {
     };
     let kb_env = std::env::var_os("KLAW_KB_TERMS");
     // 모델 경로만이 아니라 라이브러리·모델 파일 지문(크기·수정 시각)까지 캐시 버전에 넣는다 (#768).
-    let fp = |p: &Path| -> String {
-        fn one(p: &Path, out: &mut Vec<String>, depth: usize) {
-            if let Ok(m) = fs::metadata(p) {
-                let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos())).unwrap_or_default();
-                out.push(format!("{}:{}:{mt}", p.display(), m.len()));
-                if m.is_dir() && depth < 8 {
-                    if let Ok(rd) = fs::read_dir(p) {
-                        let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                        ents.sort();
-                        for e in ents {
-                            one(&e, out, depth + 1);
-                        }
-                    }
-                }
-            }
-        }
-        let mut v = Vec::new();
-        one(p, &mut v, 0);
-        v.join(";")
-    };
+    let fp = path_fingerprint;
     let kiwi_fp = match (&kiwi_args, &model_ref) {
         (Value::Array(a), Some(model)) if a.len() == 4 => {
             format!("{}|{}", fp(Path::new(a[1].as_str().unwrap_or(""))), fp(Path::new(model)))
@@ -986,6 +1021,7 @@ fn lock_explicit_parse_caches(parse_cache: Option<&str>, has_cache_dir: bool, re
 /// 다른 빌드가 사용 중인 잠금 항목은 지우지 않고, 삭제 오류는 알린다 (#865).
 fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) {
     let Ok(rd) = fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
     let mut entries: Vec<(std::time::SystemTime, String, PathBuf, bool)> = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -997,10 +1033,17 @@ fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) 
         if !own && name != current_name {
             continue;
         }
-        let mtime = ent
+        let raw_mtime = ent
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        // 미래 mtime 을 그대로 쓰면 항상 가장 최신으로 정렬돼 진짜 최신 버전을 지운다.
+        // 시계를 믿을 수 없는 항목은 가장 오래된 것으로 본다(#929).
+        let mtime = if raw_mtime.duration_since(now).is_ok() {
+            std::time::SystemTime::UNIX_EPOCH
+        } else {
+            raw_mtime
+        };
         let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
         entries.push((mtime, name, ent.path(), is_dir));
     }
@@ -2706,6 +2749,13 @@ fn parse_law_dedup_meta(bytes: &[u8], file: &str) -> R<LawDedupMeta> {
         .map_err(|e| format!("법령 메타 역직렬화 실패 ({file}): {e}"))
 }
 
+/// HashMap 을 키 오름차순으로 꺼낸다. 순회 순서를 파일·오류 출력에 남기지 않기 위한 것이다(#929).
+fn drain_sorted<K: Ord, V>(map: &mut HashMap<K, V>) -> Vec<(K, V)> {
+    let mut v: Vec<(K, V)> = map.drain().collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
 fn stage_parse(b: &mut Build) -> R<bool> {
     let all_files = b.all_files();
     let tmp = b.tmp()?;
@@ -3232,7 +3282,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     // 새로 읽다가 실패한 파일의 이전 항목은 그대로 남기되, 이번 원문에 없는 판은 지운다 (#328,#300 stale 정리)
     let live: HashSet<&str> = b.files_sha256.values().map(|x| x.as_str())
         .chain(used_fshas.iter().map(|x| x.as_str())).collect();
-    for (sha, ent) in pending.drain() {
+    // HashMap 순회 순서를 캐시 파일 순서에 쓰면 실행마다 캐시 바이트가 달라진다(#929).
+    for (sha, ent) in drain_sorted(&mut pending) {
         if live.contains(sha.as_str()) {
             if let Some(w) = writer.as_mut() {
                 if written_shas.insert(sha.clone()) {
@@ -7116,6 +7167,13 @@ fn run_full(argv: &[String]) -> i32 {
             "steps": steps,
             "result": result,
         });
+        // 끝난 빌드에는 완료 시각을 오프셋과 함께 남긴다(#929).
+        if result != "running" {
+            st.as_object_mut().unwrap().insert(
+                "finished".into(),
+                json!(fmt_rfc3339_utc(std::time::SystemTime::now())),
+            );
+        }
         if !shard_names_now.is_empty() {
             st.as_object_mut().unwrap().insert("ordin_shards".into(), json!(shard_names_now));
         }
@@ -11377,6 +11435,92 @@ mod tests {
         assert!(!should_emit_lean(true, &core_and_theories));
         assert!(should_emit_lean(false, &core_and_theories));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_929_drain_sorted_is_independent_of_insertion_and_hash_order() {
+        let mut a: HashMap<String, i32> = HashMap::new();
+        let mut b: HashMap<String, i32> = HashMap::new();
+        for (k, v) in [("10", 1), ("2", 2), ("b", 3), ("a", 4)] {
+            a.insert(k.to_string(), v);
+        }
+        for (k, v) in [("a", 4), ("b", 3), ("2", 2), ("10", 1)] {
+            b.insert(k.to_string(), v);
+        }
+        let ka: Vec<String> = drain_sorted(&mut a).into_iter().map(|(k, _)| k).collect();
+        let kb: Vec<String> = drain_sorted(&mut b).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(ka, vec!["10", "2", "a", "b"]);
+        assert_eq!(ka, kb);
+        assert!(a.is_empty() && b.is_empty());
+    }
+
+    #[test]
+    fn issue_929_fmt_mtime_keeps_pre_epoch_times_distinct() {
+        let plus = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let m1 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(100);
+        let m2 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(200);
+        assert!(!fmt_mtime(m1).is_empty(), "epoch 이전 mtime 지문이 빈 문자열이다");
+        assert_ne!(fmt_mtime(m1), fmt_mtime(m2));
+        assert_ne!(fmt_mtime(m1), fmt_mtime(plus));
+        // 크기가 같은 파일을 epoch 이전의 서로 다른 mtime 으로 바꿔도 지문이 갈린다.
+        let dir = mk_temp_dir("929_pre_epoch_fp");
+        let p = dir.join("model.bin");
+        fs::write(&p, b"abcd").unwrap();
+        let f = File::options().write(true).open(&p).unwrap();
+        f.set_modified(m1).unwrap();
+        let fp1 = path_fingerprint(&p);
+        f.set_modified(m2).unwrap();
+        let fp2 = path_fingerprint(&p);
+        assert_ne!(fp1, fp2, "mtime 만 바뀐 모델 파일 지문이 같다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_929_gc_does_not_keep_future_mtime_over_real_latest() {
+        let dir = mk_temp_dir("929_gc_future");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let now = std::time::SystemTime::now();
+        let mk = |name: &str, t: std::time::SystemTime| {
+            let p = cache.join(name);
+            fs::write(&p, b"x").unwrap();
+            File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        };
+        mk("parse_v_curp.pkl", now - std::time::Duration::from_secs(7200));
+        mk("parse_v_0000000000000001.pkl", now - std::time::Duration::from_secs(7200));
+        mk("parse_v_0000000000000002.pkl", now - std::time::Duration::from_secs(3600));
+        mk("parse_v_0000000000000003.pkl", now + std::time::Duration::from_secs(10 * 365 * 86_400));
+        gc_cache_versions(&cache, "parse_v_", "parse_v_curp.pkl", 2);
+        assert!(cache.join("parse_v_curp.pkl").is_file(), "현재 버전은 남아야 함");
+        assert!(cache.join("parse_v_0000000000000002.pkl").is_file(), "진짜 최신 버전이 지워졌다");
+        assert!(!cache.join("parse_v_0000000000000003.pkl").exists(), "미래 mtime 항목이 보존됐다");
+        assert!(!cache.join("parse_v_0000000000000001.pkl").exists(), "가장 오래된 버전은 지워져야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_929_fmt_rfc3339_utc_formats_with_offset() {
+        let t = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        assert_eq!(fmt_rfc3339_utc(t(0)), "1970-01-01T00:00:00Z");
+        assert_eq!(fmt_rfc3339_utc(t(1_700_000_000)), "2023-11-14T22:13:20Z");
+        assert_eq!(fmt_rfc3339_utc(t(951_825_600)), "2000-02-29T12:00:00Z");
+        assert_eq!(fmt_rfc3339_utc(t(1_797_669_015)), "2026-12-19T08:30:15Z");
+    }
+
+    #[test]
+    fn issue_929_full_build_status_records_finished_with_offset() {
+        let dir = mk_temp_dir("929_finished");
+        let out = dir.join("out");
+        let snap = dir.join("snap");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        let rc = run_full(&["--snap".into(), snap.to_string_lossy().into(), "--out".into(), out.to_string_lossy().into()]);
+        assert_eq!(rc, 1);
+        let st = read_json(&out.join("build_status.json")).unwrap();
+        assert_eq!(st["result"], "failed");
+        let fin = st["finished"].as_str().expect("build_status.json finished 누락");
+        assert!(fin.ends_with('Z') && fin.len() == 20, "finished 형식: {fin}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

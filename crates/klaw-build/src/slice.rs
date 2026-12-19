@@ -938,6 +938,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "detc": base_detc,
         "steps": steps,
         "result": if final_rc == 0 { "ok" } else { "failed" },
+        "finished": crate::fmt_rfc3339_utc(std::time::SystemTime::now()),
     });
     let _ = crate::write_bytes(&out_p.join("build_status.json"), &indent1(&status));
     final_rc

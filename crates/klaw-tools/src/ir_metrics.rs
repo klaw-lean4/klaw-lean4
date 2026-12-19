@@ -327,8 +327,12 @@ struct SampleItem {
 }
 
 impl SampleItem {
-    fn sort_key(&self) -> (&str, &str, &str) {
-        (&self.law, &self.art, &self.summary)
+    /// 조문 번호는 숫자로 비교한다. 문자열 사전순이면 `제10조` 가 `제2조` 보다 앞서
+    /// 앞쪽 조문이 샘플에서 밀린다(#929).
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        natural_cmp(&self.law, &other.law)
+            .then_with(|| natural_cmp(&self.art, &other.art))
+            .then_with(|| self.summary.cmp(&other.summary))
     }
 
     fn to_json(&self) -> Value {
@@ -341,6 +345,56 @@ impl SampleItem {
             "summary": self.summary,
             "quote": self.quote,
         })
+    }
+}
+
+/// 숫자 연속 구간을 수치로 비교하는 자연순 비교(#929). `제2조 < 제10조`.
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ac = a.chars().peekable();
+    let mut bc = b.chars().peekable();
+    loop {
+        match (ac.peek().copied(), bc.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                if x.is_ascii_digit() && y.is_ascii_digit() {
+                    let mut xs = String::new();
+                    while let Some(&c) = ac.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        xs.push(c);
+                        ac.next();
+                    }
+                    let mut ys = String::new();
+                    while let Some(&c) = bc.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        ys.push(c);
+                        bc.next();
+                    }
+                    let xn = xs.trim_start_matches('0');
+                    let yn = ys.trim_start_matches('0');
+                    let ord = xn
+                        .len()
+                        .cmp(&yn.len())
+                        .then_with(|| xn.cmp(yn))
+                        .then_with(|| xs.len().cmp(&ys.len()));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    if x != y {
+                        return x.cmp(&y);
+                    }
+                    ac.next();
+                    bc.next();
+                }
+            }
+        }
     }
 }
 
@@ -799,20 +853,20 @@ fn push_bucket_sample(
     let key = (grade_rank(&cand.grade), source_rank(cand.source), cand.kind.clone());
     let vec = buckets.entry(key).or_default();
     if let Some(pos) = vec.iter().position(|x| x.law == cand.law) {
-        if cand.sort_key() < vec[pos].sort_key() {
+        if cand.cmp_key(&vec[pos]) == std::cmp::Ordering::Less {
             vec[pos] = cand;
-            vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            vec.sort_by(|a, b| a.cmp_key(b));
         }
         return;
     }
     if vec.len() < SAMPLE_BUCKET_CAP {
         vec.push(cand);
-        vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        vec.sort_by(|a, b| a.cmp_key(b));
     } else if let Some(last) = vec.last() {
-        if cand.sort_key() < last.sort_key() {
+        if cand.cmp_key(last) == std::cmp::Ordering::Less {
             let idx = vec.len() - 1;
             vec[idx] = cand;
-            vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            vec.sort_by(|a, b| a.cmp_key(b));
         }
     }
 }
@@ -1129,12 +1183,18 @@ pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
         }
         rows.push(r);
     }
-    rows.sort_by_key(|r| {
-        r.get("finished")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.timestamp())
-            .unwrap_or(0)
+    rows.sort_by(|a, b| {
+        fn key(r: &Value) -> (i64, u32, String) {
+            let (ts, nanos) = r
+                .get("finished")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+                .unwrap_or((0, 0));
+            let commit = r.get("commit").and_then(Value::as_str).unwrap_or("").to_string();
+            (ts, nanos, commit)
+        }
+        key(a).cmp(&key(b))
     });
     Ok(rows)
 }
@@ -1258,35 +1318,56 @@ pub fn collect(
         metrics.insert(name.clone(), Value::Object(m));
     }
 
-    let when = if let Some(fin) = st.get("finished").and_then(Value::as_str) {
-        DateTime::parse_from_rfc3339(fin)
+    let when = match st.get("finished") {
+        Some(Value::String(fin)) => DateTime::parse_from_rfc3339(fin)
             .or_else(|_| DateTime::parse_from_str(fin, "%Y-%m-%dT%H:%M:%S%z"))
             .map(|dt| dt.with_timezone(&kst()))
-            .ok()
-    } else {
-        None
-    };
-    let when = when.unwrap_or_else(|| {
-        let mut newest = 0i64;
-        for ds in corpora.values() {
-            for d in ds {
-                if let Ok(rd) = fs::read_dir(d) {
-                    for e in rd.flatten() {
-                        if e.path().extension().and_then(|s| s.to_str()) == Some("json") {
-                            if let Ok(md) = e.metadata() {
-                                if let Ok(mt) = md.modified() {
-                                    if let Ok(dur) = mt.duration_since(UNIX_EPOCH) {
-                                        newest = newest.max(dur.as_secs() as i64);
-                                    }
+            .map_err(|_| {
+                format!(
+                    "build_status.finished 를 오프셋 있는 RFC3339 시각으로 읽지 못함: {fin:?}"
+                )
+            })?,
+        Some(other) => {
+            return Err(format!("build_status.finished 가 문자열이 아님: {other}"));
+        }
+        None => {
+            // 완료 시각이 없는 예전 산출물만 결과 파일의 가장 새 mtime 으로 대신한다.
+            // 후보가 없거나 epoch 이전이면 epoch 0(1970-01-01T09:00:00+09:00)을
+            // 채워 넣지 않고 오류로 낸다(#929).
+            let mut newest: Option<std::time::SystemTime> = None;
+            for ds in corpora.values() {
+                for d in ds {
+                    if let Ok(rd) = fs::read_dir(d) {
+                        for e in rd.flatten() {
+                            if e.path().extension().and_then(|s| s.to_str()) == Some("json") {
+                                if let Ok(mt) = e.metadata().and_then(|m| m.modified()) {
+                                    newest = Some(match newest {
+                                        Some(prev) if prev >= mt => prev,
+                                        _ => mt,
+                                    });
                                 }
                             }
                         }
                     }
                 }
             }
+            let Some(mt) = newest else {
+                return Err(
+                    "build_status.finished 가 없고 완료 시각을 대신할 결과 파일 시각도 없음".into(),
+                );
+            };
+            let dur = mt.duration_since(UNIX_EPOCH).map_err(|_| {
+                "build_status.finished 가 없고 결과 파일 시각이 epoch 이전이라 완료 시각을 정할 수 없음"
+                    .to_string()
+            })?;
+            let secs = i64::try_from(dur.as_secs())
+                .map_err(|_| "결과 파일 시각이 표현 범위를 넘음".to_string())?;
+            kst()
+                .timestamp_opt(secs, dur.subsec_nanos())
+                .single()
+                .ok_or_else(|| "결과 파일 시각을 한국 시각으로 바꾸지 못함".to_string())?
         }
-        kst().timestamp_opt(newest, 0).single().unwrap_or_else(|| Utc::now().with_timezone(&kst()))
-    });
+    };
 
     let steps_arr = st.get("steps").and_then(Value::as_array);
     let has_ordin_step = steps_arr
@@ -1874,6 +1955,118 @@ mod tests {
             0,
             "실제로 빈 파일은 통과"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_without_offset_is_an_error_not_mtime_fallback_929() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_fin_929_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let law = dir.join("law");
+        fs::create_dir_all(&law).unwrap();
+        fs::write(law.join("summary.json"), r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#).unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        // 오프셋 없는 시각은 침묵 대체되지 않고 오류다.
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[],"finished":"2026-12-14T20:00:00"}"#,
+        )
+        .unwrap();
+        let err = collect(&dir, commit, None, None).unwrap_err();
+        assert!(err.contains("finished"), "{err}");
+        // 숫자도 아닌 값도 같은 오류다.
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[],"finished":123}"#,
+        )
+        .unwrap();
+        assert!(collect(&dir, commit, None, None).is_err());
+        // 오프셋 있는 시각은 받아 KST 로 바꿔 기록한다.
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[],"finished":"2026-12-14T20:00:00Z"}"#,
+        )
+        .unwrap();
+        let (row, _) = collect(&dir, commit, None, None).unwrap();
+        assert_eq!(row["finished"], "2026-12-15T05:00:00+09:00");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_finished_with_pre_epoch_files_errors_instead_of_epoch_zero_929() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_preepoch_929_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let law = dir.join("law");
+        fs::create_dir_all(&law).unwrap();
+        let sj = law.join("summary.json");
+        fs::write(&sj, r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#).unwrap();
+        fs::write(dir.join("build_status.json"), r#"{"result":"ok","steps":[]}"#).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&sj).unwrap().set_modified(old).unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let err = collect(&dir, commit, None, None).unwrap_err();
+        assert!(err.contains("epoch"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_order_compares_article_numbers_numerically_929() {
+        let mk = |art: &str, summary: &str| SampleItem {
+            grade: "A".into(),
+            source: "conflict",
+            kind: "k".into(),
+            law: "시험법".into(),
+            art: art.into(),
+            summary: summary.into(),
+            quote: String::new(),
+        };
+        // 같은 법령의 표본은 더 작은 (법, 조, 요약)을 남긴다. 문자열 비교면 제10조가
+        // 제2조보다 앞서 이전에 들어온 제10조가 그대로 남는다.
+        let mut buckets: BTreeMap<(u8, u8, String), Vec<SampleItem>> = BTreeMap::new();
+        push_bucket_sample(&mut buckets, mk("제10조", "s"));
+        push_bucket_sample(&mut buckets, mk("제2조", "s"));
+        let list = buckets.values().next().unwrap();
+        assert_eq!(list.len(), 1, "같은 법령 표본이 둘 남았다");
+        assert_eq!(list[0].art, "제2조", "조문 번호를 문자열로 비교했다");
+        assert_eq!(natural_cmp("제2조의2", "제10조"), std::cmp::Ordering::Less);
+        // 서로 다른 법령이 버킷을 채우면 자연순으로 정렬된다.
+        let mut multi: BTreeMap<(u8, u8, String), Vec<SampleItem>> = BTreeMap::new();
+        for (law, art) in [("법10", "제1조"), ("법2", "제10조"), ("법1", "제2조")] {
+            let mut it = mk(art, "s");
+            it.law = law.into();
+            push_bucket_sample(&mut multi, it);
+        }
+        let laws: Vec<&str> = multi.values().next().unwrap().iter().map(|s| s.law.as_str()).collect();
+        assert_eq!(laws, vec!["법1", "법2", "법10"], "법령 번호를 문자열로 비교했다");
+    }
+
+    #[test]
+    fn read_rows_orders_same_second_rows_by_subsecond_timestamp_929() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_readrows_929_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("metrics.jsonl");
+        let row = |commit: &str, fin: &str| {
+            format!(
+                r#"{{"schema":1,"finished":"{fin}","commit":"{commit}","snapshot":{{"date":"2026-12-14","sha256":null}},"corpora":{{"law":{{"laws":1}}}},"build":{{}}}}"#
+            )
+        };
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // 파일에는 늦은 행(b)이 먼저, 같은 초의 이른 행(a)이 뒤에 있다.
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                row(b, "2026-12-14T12:00:00.900+09:00"),
+                row(a, "2026-12-14T12:00:00.100+09:00")
+            ),
+        )
+        .unwrap();
+        let rows = read_rows(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["commit"], a, "같은 초 안에서 파일 순서에 좌우됐다");
+        assert_eq!(rows[1]["commit"], b);
         let _ = fs::remove_dir_all(&dir);
     }
 }

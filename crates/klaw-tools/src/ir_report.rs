@@ -813,6 +813,37 @@ fn parse_dt(s: Option<&str>) -> Option<DateTime<chrono::FixedOffset>> {
     DateTime::parse_from_rfc3339(raw).ok()
 }
 
+/// RFC3339 시각을 한국 시각 날짜(YYYY-MM-DD)로 바꾼다. 문자열 앞 10자만 자르면
+/// `2026-12-14T20:00:00Z`(KST 12-15 05:00)가 12-14 로 찍혀 기간 경계와 어긋난다(#929).
+fn kst_date_label(s: &str) -> String {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => dt.with_timezone(&M::kst()).format("%Y-%m-%d").to_string(),
+        Err(_) => char_slice(s, 0, 10),
+    }
+}
+
+/// RFC3339 시각을 한국 시각 월-일(MM-DD)로 바꾼다(차트 눈금).
+fn kst_month_day_label(s: &str) -> String {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => dt.with_timezone(&M::kst()).format("%m-%d").to_string(),
+        Err(_) => {
+            if s.chars().count() >= 10 {
+                char_slice(s, 5, 10)
+            } else {
+                s.to_string()
+            }
+        }
+    }
+}
+
+/// RFC3339 시각을 한국 시각 일시(YYYY-MM-DD HH:MM)로 바꾼다(실패 기록·GitHub 읽은 때).
+fn kst_datetime_label(s: &str) -> String {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(dt) => dt.with_timezone(&M::kst()).format("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => char_slice(s, 0, 16).replace('T', " "),
+    }
+}
+
 fn has_bug_label(item: &Value) -> bool {
     item.get("labels")
         .and_then(Value::as_array)
@@ -1358,6 +1389,20 @@ pub fn render(
     days: i64,
     comment_override: Option<String>,
 ) -> Result<String, String> {
+    if !(1..=36_500).contains(&days) {
+        return Err(format!("--days 범위 오류: {days} (1~36500)"));
+    }
+    let kst = M::kst();
+    let next_day = day
+        .succ_opt()
+        .ok_or_else(|| format!("--date 가 날짜 표현 범위를 넘음: {day}"))?;
+    let end_dt = kst
+        .from_local_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .ok_or_else(|| format!("날짜 경계를 계산할 수 없음: {day}"))?;
+    let start_dt = end_dt
+        .checked_sub_signed(Duration::days(days))
+        .ok_or_else(|| format!("기간 시작을 계산할 수 없음: {day} - {days}일"))?;
     let reports = dir.join("reports");
     let comment = match comment_override {
         Some(c) => c,
@@ -1387,11 +1432,6 @@ pub fn render(
     }
     M::write_atomic(&data.join("findings.jsonl"), &marked)?;
 
-    let kst = M::kst();
-    let end_dt = kst
-        .from_local_datetime(&(day + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap())
-        .unwrap();
-    let start_dt = end_dt - Duration::days(days);
     let rows: Vec<Value> = M::read_rows(&data.join("metrics.jsonl"))?
         .into_iter()
         .filter(|r| {
@@ -1419,7 +1459,7 @@ pub fn render(
             .unwrap_or("날짜 모름");
         format!(
             "빌드 지표는 {}에 끝난 전체 빌드(커밋 {}, 법령 스냅샷 {sdate})의 값입니다.[^m]",
-            char_slice(fin, 0, 10),
+            kst_date_label(fin),
             commit_link(commit)
         )
     } else {
@@ -1431,7 +1471,7 @@ pub fn render(
     let prev_r = if rows.len() > 1 { Some(&rows[rows.len() - 2]) } else { None };
     let since = prev_r
         .and_then(|p| p.get("finished").and_then(Value::as_str))
-        .map(|s| format!("앞 빌드({})", char_slice(s, 0, 10)))
+        .map(|s| format!("앞 빌드({})", kst_date_label(s)))
         .unwrap_or_default();
     let begin = format!("기간 시작({})", start_dt.date_naive());
     used.insert("m");
@@ -1561,11 +1601,7 @@ pub fn render(
             .iter()
             .map(|r| {
                 let s = r.get("finished").and_then(Value::as_str).unwrap_or("");
-                if s.chars().count() >= 10 {
-                    char_slice(s, 5, 10)
-                } else {
-                    s.to_string()
-                }
+                kst_month_day_label(s)
             })
             .collect();
         let mut corp_names: Vec<String> = Vec::new();
@@ -1649,7 +1685,7 @@ pub fn render(
         let mut body = Vec::new();
         let many_corpora = corp_names.len() > 10;
         for (idx, r) in slice.iter().rev().enumerate() {
-            let fin = char_slice(r.get("finished").and_then(Value::as_str).unwrap_or(""), 0, 10);
+            let fin = kst_date_label(r.get("finished").and_then(Value::as_str).unwrap_or(""));
             let commit = commit_link(r.get("commit").and_then(Value::as_str).unwrap_or(""));
             if let Some(cs) = r.get("corpora").and_then(Value::as_object) {
                 let mut keys: Vec<&String> = cs.keys().collect();
@@ -1702,7 +1738,7 @@ pub fn render(
             .iter()
             .rev()
             .map(|r| {
-                let fin = char_slice(r.get("finished").and_then(Value::as_str).unwrap_or(""), 0, 10);
+                let fin = kst_date_label(r.get("finished").and_then(Value::as_str).unwrap_or(""));
                 let commit = commit_link(r.get("commit").and_then(Value::as_str).unwrap_or(""));
                 let sec = r
                     .get("build")
@@ -2144,8 +2180,7 @@ pub fn render(
         let lines = bad
             .iter()
             .map(|f| {
-                let at = char_slice(f.get("at").and_then(Value::as_str).unwrap_or(""), 0, 16)
-                    .replace('T', " ");
+                let at = kst_datetime_label(f.get("at").and_then(Value::as_str).unwrap_or(""));
                 let commit = commit_link(f.get("commit").and_then(Value::as_str).unwrap_or(""));
                 format!("- **전체 빌드 실패**: {at}, 커밋 {commit}. 지표는 앞 빌드의 값입니다.[^x]")
             })
@@ -2246,8 +2281,7 @@ pub fn render(
         .and_then(|r| r.get("commit"))
         .and_then(Value::as_str);
     let build_sha = build.get("commit").and_then(Value::as_str);
-    let gh_at = char_slice(gh.get("at").and_then(Value::as_str).unwrap_or("없음"), 0, 16)
-        .replace('T', " ");
+    let gh_at = kst_datetime_label(gh.get("at").and_then(Value::as_str).unwrap_or("없음"));
     let mut source_lines = Vec::new();
     for k in ["m", "b", "f", "g", "l", "x"] {
         if !used.contains(k) {
@@ -3042,5 +3076,48 @@ mod tests {
             2
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kst_boundary_labels_use_kst_date_not_utc_string_prefix_929() {
+        // UTC 12-14 20:00 은 KST 12-15 05:00 이라 12-15 보고서에 들어간다.
+        assert_eq!(kst_date_label("2026-12-14T20:00:00Z"), "2026-12-15");
+        assert_eq!(kst_month_day_label("2026-12-14T20:00:00Z"), "12-15");
+        assert_eq!(kst_datetime_label("2026-12-14T20:00:00Z"), "2026-12-15 05:00");
+        assert_eq!(kst_date_label("2026-12-14T12:00:00+09:00"), "2026-12-14");
+        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_kst_929_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let row = json!({
+            "schema": 1,
+            "finished": "2026-12-14T20:00:00Z",
+            "commit": "624477f93a0c70630ffc9a602e28c9d19f12b674",
+            "snapshot": {"date": "2026-12-14", "sha256": null},
+            "corpora": {"law": {"laws": 10, "refs": 20, "refs_ok": 19, "units": 10, "parsed": 10, "audit_declarations": 100}},
+            "build": {"seconds": 60, "peak_bytes": null}
+        });
+        fs::write(dir.join("data/metrics.jsonl"), format!("{}\n", row)).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let out = render(&dir, day, None, &[], 7, None).unwrap();
+        assert!(
+            out.contains("빌드 지표는 2026-12-15에 끝난 전체 빌드"),
+            "KST 날짜가 아닌 문자열 앞 10자가 찍혔다"
+        );
+        assert!(!out.contains("2026-12-14에 끝난 전체 빌드"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_rejects_date_overflow_and_out_of_range_days_instead_of_panicking_929() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_ovf_929_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let err = render(&dir, NaiveDate::MAX, None, &[], 7, None).unwrap_err();
+        assert!(err.contains("날짜") || err.contains("범위"), "{err}");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert!(render(&dir, day, None, &[], 0, None).is_err());
+        assert!(render(&dir, day, None, &[], -3, None).is_err());
+        assert!(render(&dir, day, None, &[], 40_000, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -268,7 +268,9 @@ fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, St
     if malformed > 0 {
         eprintln!("[propose] 경고: 해석하지 못한 sem 행 {malformed}개를 건너뜀");
     }
-    let body = serde_json::to_string(&c).unwrap_or_else(|_| "{}".into());
+    // HashMap 순회 순서를 그대로 직렬화하면 vocab.json 키 순서가 실행마다 바뀐다(#929).
+    let sorted: BTreeMap<&str, usize> = c.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let body = serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into());
     cache_write(&cache_path, &fp, &body)?;
     Ok(c)
 }
@@ -775,6 +777,29 @@ mod tests {
         let texts: Vec<&str> = fails.iter().map(|f| f.text.as_str()).collect();
         assert!(texts.contains(&"실패 문장 둘"));
         assert!(!texts.contains(&"읽힌 문장 하나"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vocab_cache_bytes_are_sorted_and_same_across_runs_929() {
+        let root = tmp("vocab929");
+        let body = "{\"ok\":true,\"text\":\"하나 둘 셋 넷 다섯 여섯 일곱 여덟\"}\n".to_string();
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..4 {
+            let work = root.join(format!("work{i}"));
+            fs::create_dir_all(&work).unwrap();
+            collect_vocab(&build, &work).unwrap();
+            seen.insert(fs::read(work.join("vocab.json")).unwrap());
+        }
+        assert_eq!(seen.len(), 1, "vocab.json 이 실행마다 달라졌다");
+        let text = String::from_utf8(seen.into_iter().next().unwrap()).unwrap();
+        let body_line = text.lines().nth(1).expect("vocab 본문 줄");
+        let v: Value = serde_json::from_str(body_line).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "vocab.json 키가 정렬되지 않았다: {keys:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

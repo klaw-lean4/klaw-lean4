@@ -213,6 +213,10 @@ fn is_valid_iso_date(s: &str) -> bool {
     ) else {
         return false;
     };
+    // 연도 0 은 다른 모듈이 거부하는 달력에 없는 해다(0000-02-29 가 윤년으로 통과했다, #929).
+    if y < 1 {
+        return false;
+    }
     let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
     let max_d = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -2093,6 +2097,10 @@ mod tests {
         let head = fx.head.clone();
         assert!(prepare(&fx.root, "0.1.1", "2026-99-99", &head, "2026-12-15").is_err());
         assert!(prepare(&fx.root, "0.1.1", "2026-02-29", &head, "2026-12-15").is_err());
+        // 연도 0 은 윤년이어도 거부한다(#929).
+        assert!(!is_valid_iso_date("0000-02-29"));
+        assert!(is_valid_iso_date("2000-02-29"));
+        assert!(prepare(&fx.root, "0.1.1", "0000-02-29", &head, "2026-12-15").is_err());
         // 데이터 날짜가 릴리스 날짜보다 뒤, 릴리스 날짜가 미래, 빌드 커밋이 조상이 아님
         assert!(prepare(&fx.root, "0.1.1", "2026-12-16", &head, "2026-12-15").is_err());
         assert!(prepare(&fx.root, "0.1.1", "2026-12-14", &head, "2999-01-01").is_err());

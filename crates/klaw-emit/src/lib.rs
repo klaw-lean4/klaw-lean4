@@ -2924,15 +2924,25 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         }
     }
     let seen_keys: HashSet<&str> = deduped.iter().map(|o| o.key.as_str()).collect();
-    for src in by_src.keys() {
-        if !seen_keys.contains(src.as_str()) {
-            return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
-        }
+    // HashMap 순회 순서를 그대로 쓰면 빠진 원본 법령이 여럿일 때 어느 키를
+    // 오류로 보고할지 실행마다 바뀐다. 정렬된 첫 키를 고른다(#929).
+    let mut missing_src: Vec<&str> = by_src
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !seen_keys.contains(k))
+        .collect();
+    missing_src.sort_unstable();
+    if let Some(src) = missing_src.first() {
+        return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
     }
-    for src in fault_by_src.keys() {
-        if !seen_keys.contains(src.as_str()) {
-            return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
-        }
+    let mut missing_fault_src: Vec<&str> = fault_by_src
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !seen_keys.contains(k))
+        .collect();
+    missing_fault_src.sort_unstable();
+    if let Some(src) = missing_fault_src.first() {
+        return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
     }
     // Lean 정의 이름은 한 파일 안에서 유일해야 한다. 두 id 가 같은 이름을 만들면 한쪽이 가리거나
     // 빌드에서야 중복 정의로 드러나므로 여기서 멈춘다(#823).
