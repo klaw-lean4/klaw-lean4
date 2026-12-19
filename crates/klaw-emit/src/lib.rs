@@ -59,7 +59,7 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(universal_newlines(&s).into_owned())
 }
 
-/// `write_if_changed(path, text)`: 내용이 같으면(텍스트 모드로 읽은 내용) 파일을 건드리지 않고 false.
+/// `write_if_changed(path, text)`: 기존 일반 파일의 원시 바이트(`b == text.as_bytes()`)가 완전히 같으면 파일을 건드리지 않고 false.
 pub fn write_if_changed(path: &Path, text: &str) -> R<bool> {
     use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
     static SEQ: AtomicUsize = AtomicUsize::new(0);

@@ -201,8 +201,41 @@ fn probe_lean_libdir_via_lake(lean_dir: &Path, lake_exe: &str) -> Option<PathBuf
     }
 }
 
-/// `leanchecker` 실제 실행 바이너리 경로와 SHA-256 정체성을 함께 확정한다 (`INV-03`).
-/// - `KLAW_LEANCHECKER_BIN` 이 지정됐으나 일반 파일이 아니면 침묵 폴백 없이 `Err` 로 실패한다.
+fn probe_lake_env_lean_path(lean_dir: &Path, lake_exe: &str) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    let out = Command::new(lake_exe)
+        .args(["env", "printenv", "LEAN_PATH"])
+        .current_dir(lean_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    #[cfg(windows)]
+    let out = Command::new(lake_exe)
+        .args(["env", "cmd", "/C", "if defined LEAN_PATH echo %LEAN_PATH%"])
+        .current_dir(lean_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    #[cfg(not(any(unix, windows)))]
+    return None;
+
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(std::ffi::OsString::from(trimmed))
+    }
+}
+
+/// `leanchecker` 실제 실행 바이너리의 정규화 절대경로와 SHA-256 정체성을 함께 확정한다 (`INV-03`).
+/// - 상대 경로 `KLAW_LEANCHECKER_BIN` 이 `cwd` 와 `current_dir(lean_dir)` 차이로 다른 파일을 실행하지 않도록
+///   `fs::canonicalize` 된 절대 경로로 해시·실행·sysroot 도출을 일원화한다.
 /// - `lake` 래퍼 해시로 대체하지 않는다: 실제 `leanchecker` 바이너리를 찾지 못하면 `Ok(None)` 을 반환해
 ///   캐시 적중을 비활성화하고 전수 리플레이로 폴백한다 (과소 무효화 금지).
 pub fn resolve_leanchecker_identity(
@@ -218,29 +251,37 @@ pub fn resolve_leanchecker_identity(
                 ov.display()
             ));
         }
-        let sha = crate::sha256_file(&ov.to_string_lossy())
-            .map_err(|e| format!("leanchecker 해시 실패 ({}): {e}", ov.display()))?;
+        let canon = fs::canonicalize(ov).map_err(|e| {
+            format!(
+                "KLAW_LEANCHECKER_BIN 절대경로 정규화 실패 ({}): {e}",
+                ov.display()
+            )
+        })?;
+        let sha = crate::sha256_file(&canon.to_string_lossy())
+            .map_err(|e| format!("leanchecker 해시 실패 ({}): {e}", canon.display()))?;
         return Ok(Some(LeancheckerIdentity {
             sha256_tag: format!("override:{sha}"),
-            bin_path: ov.to_path_buf(),
-            exec_prog: ov.to_string_lossy().into_owned(),
+            exec_prog: canon.to_string_lossy().into_owned(),
+            bin_path: canon,
         }));
     }
     if let Some(probed) = probe_leanchecker_via_lake(lean_dir, lake_exe) {
-        if let Ok(sha) = crate::sha256_file(&probed.to_string_lossy()) {
+        let canon = fs::canonicalize(&probed).unwrap_or(probed);
+        if let Ok(sha) = crate::sha256_file(&canon.to_string_lossy()) {
             return Ok(Some(LeancheckerIdentity {
                 sha256_tag: format!("probed:{sha}"),
-                exec_prog: probed.to_string_lossy().into_owned(),
-                bin_path: probed,
+                exec_prog: canon.to_string_lossy().into_owned(),
+                bin_path: canon,
             }));
         }
     }
     if let Some(elan_bin) = elan_leanchecker_candidate(toolchain) {
-        if let Ok(sha) = crate::sha256_file(&elan_bin.to_string_lossy()) {
+        let canon = fs::canonicalize(&elan_bin).unwrap_or(elan_bin);
+        if let Ok(sha) = crate::sha256_file(&canon.to_string_lossy()) {
             return Ok(Some(LeancheckerIdentity {
                 sha256_tag: format!("elan:{sha}"),
-                exec_prog: elan_bin.to_string_lossy().into_owned(),
-                bin_path: elan_bin,
+                exec_prog: canon.to_string_lossy().into_owned(),
+                bin_path: canon,
             }));
         }
     }
@@ -667,7 +708,16 @@ pub fn discover_ext_olean_roots(
         }
     };
 
-    // 1. Lake 외부 패키지 빌드 출력 (`.lake/packages/<pkg>/.lake/build/lib/lean`)
+    // 1. 실제 실행 환경인 `lake env` 의 `LEAN_PATH` 를 최우선 조회 (비-오버라이드 툴체인)
+    if lc_id.is_some_and(|id| !id.sha256_tag.starts_with("override:")) {
+        if let Some(lake_lp) = probe_lake_env_lean_path(lean_dir, lake_exe) {
+            for p in std::env::split_paths(&lake_lp) {
+                push_unique(&mut roots, p);
+            }
+        }
+    }
+
+    // 2. Lake 외부 패키지 빌드 출력 (`.lake/packages/<pkg>/.lake/build/lib/lean`)
     let pkgs_dir = lean_dir.join(".lake/packages");
     if pkgs_dir.exists() {
         let rd = fs::read_dir(&pkgs_dir).map_err(|e| {
@@ -693,14 +743,7 @@ pub fn discover_ext_olean_roots(
         }
     }
 
-    // 2. LEAN_PATH 환경변수 검색 루트
-    if let Some(lp) = std::env::var_os("LEAN_PATH") {
-        for p in std::env::split_paths(&lp) {
-            push_unique(&mut roots, p);
-        }
-    }
-
-    // 3. 확정된 leanchecker 바이너리의 상위 sysroot (`<sysroot>/lib/lean`)
+    // 3. 확정된 leanchecker 바이너리의 상위 sysroot (`<sysroot>/lib/lean`) — 부모 LEAN_PATH 보다 반드시 우선!
     if let Some(id) = lc_id {
         if let Some(sysroot) = id.bin_path.parent().and_then(|b| b.parent()) {
             push_unique(&mut roots, sysroot.join("lib").join("lean"));
@@ -712,6 +755,13 @@ pub fn discover_ext_olean_roots(
     if !has_init && lc_id.is_some_and(|id| !id.sha256_tag.starts_with("override:")) {
         if let Some(libdir) = probe_lean_libdir_via_lake(lean_dir, lake_exe) {
             push_unique(&mut roots, libdir);
+        }
+    }
+
+    // 5. 부모 프로세스 LEAN_PATH 는 sysroot 뒤에 후순위 폴백으로만 추가해 코어 .olean 가로채기를 막는다
+    if let Some(lp) = std::env::var_os("LEAN_PATH") {
+        for p in std::env::split_paths(&lp) {
+            push_unique(&mut roots, p);
         }
     }
 
@@ -1564,7 +1614,7 @@ mod tests {
             leanchecker_bin_override: Some(fake_lc.clone()),
             ext_olean_roots_override: Some(vec![ext_lib.clone()]),
         };
-        let want_lc_prog = fake_lc.to_string_lossy().into_owned();
+        let want_lc_prog = fs::canonicalize(&fake_lc).unwrap().to_string_lossy().into_owned();
 
         // 1. 최초 콜드 리플레이: 15개 전 모듈 실행 및 해시된 바이너리 경로 직접 호출 확인
         let rc0 = run_replay_with_opts(
@@ -2057,6 +2107,76 @@ mod tests {
             build_minimal_olean_v2(&["Init"], b"lean-env-restored"),
         )
         .unwrap();
+
+        // 8. 상대 경로 KLAW_LEANCHECKER_BIN 정규화 검증: lean_dir 안에 동명 미끼 파일이 있어도
+        //    resolve_leanchecker_identity 는 cwd 기준 절대 경로로 정규화해 해시·실행 경로를 일치시킨다 (`INV-03`)
+        let decoy_in_lean = lean_dir.join("rel_lc_decoy.bin");
+        fs::write(&decoy_in_lean, b"WRONG-DECOY-IN-LEAN-DIR").unwrap();
+        let cwd_now = std::env::current_dir().unwrap();
+        let rel_target_name = format!(
+            "klaw_rel_lc_test_{}.bin",
+            std::process::id()
+        );
+        let cwd_lc = cwd_now.join(&rel_target_name);
+        fs::write(&cwd_lc, b"REAL-CWD-CHECKER-BYTES").unwrap();
+        fs::write(lean_dir.join(&rel_target_name), b"WRONG-LEAN-DIR-CHECKER-BYTES").unwrap();
+        let rel_id = resolve_leanchecker_identity(
+            &lean_dir,
+            "leanprover/lean4:v4.35.0",
+            &fake_lake.to_string_lossy(),
+            Some(Path::new(&rel_target_name)),
+        )
+        .unwrap()
+        .unwrap();
+        let expected_canon = fs::canonicalize(&cwd_lc).unwrap();
+        let real_sha = crate::sha256_file(&expected_canon.to_string_lossy()).unwrap();
+        let _ = fs::remove_file(&cwd_lc);
+        assert!(rel_id.bin_path.is_absolute());
+        assert_eq!(rel_id.bin_path, expected_canon);
+        assert_eq!(rel_id.exec_prog, expected_canon.to_string_lossy());
+        assert_eq!(rel_id.sha256_tag, format!("override:{real_sha}"));
+
+        // 9. 부모 프로세스 LEAN_PATH 우선순위 방어 검증: 부모 LEAN_PATH 에 동명 미끼 Init.olean 이 있어도
+        //    확정된 leanchecker sysroot(`lib/lean`) 가 먼저 탐색되어 코어 .olean 변경을 정확히 감지해야 함
+        {
+            let _g = REPLAY_OPTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let decoy_lp = root.join("parent_lean_path_decoy");
+            fs::create_dir_all(&decoy_lp).unwrap();
+            fs::write(decoy_lp.join("Init.olean"), b"olean:Init:parent-decoy-stale
+").unwrap();
+            let prev_lp = std::env::var_os("LEAN_PATH");
+            std::env::set_var("LEAN_PATH", &decoy_lp);
+            let id_for_roots = resolve_leanchecker_identity(
+                &lean_dir,
+                "leanprover/lean4:v4.35.0",
+                &fake_lake.to_string_lossy(),
+                Some(&fake_lc),
+            )
+            .unwrap();
+            let discovered = discover_ext_olean_roots(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                id_for_roots.as_ref(),
+                None,
+            )
+            .unwrap();
+            match prev_lp {
+                Some(v) => std::env::set_var("LEAN_PATH", v),
+                None => std::env::remove_var("LEAN_PATH"),
+            }
+            let sysroot_pos = discovered
+                .iter()
+                .position(|p| fs::canonicalize(p).ok() == fs::canonicalize(&ext_lib).ok())
+                .expect("sysroot lib/lean must be in discovered roots");
+            let decoy_pos = discovered
+                .iter()
+                .position(|p| fs::canonicalize(p).ok() == fs::canonicalize(&decoy_lp).ok())
+                .expect("parent LEAN_PATH must remain as fallback");
+            assert!(
+                sysroot_pos < decoy_pos,
+                "leanchecker sysroot lib/lean ({sysroot_pos}) must precede parent LEAN_PATH ({decoy_pos})"
+            );
+        }
 
         fs::write(
             lean_dir.join("KLawC/Laws/B042.lean"),
