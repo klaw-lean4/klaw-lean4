@@ -2287,7 +2287,15 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            // 정리 실패를 침묵으로 덮지 않는다 (#917). 이미 없는 파일은 정상이다.
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!(
+                    "[주의] 임시 파일 삭제 실패: {}: {e}",
+                    path.display()
+                ),
+            }
         }
     }
 }
@@ -2312,14 +2320,31 @@ fn process_alive(_pid: u32) -> bool {
 
 /// `unique_tmp_path` 가 남긴 `<대상>.<pid>.<seq>.<nanos>.tmp` 잔재 중 소유 프로세스가
 /// 이미 죽은 것을 치운다 (#917). 살아 있는 다른 실행의 임시 파일은 건드리지 않는다.
+/// stale tmp 를 찾을 디렉터리. 상대 파일명만 있으면 parent 가 빈 경로라
+/// `read_dir("")` 가 실패해 청소가 무동작이 되므로 현재 디렉터리로 본다 (#917).
+fn stale_tmp_parent(base: &Path) -> &Path {
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 fn cleanup_stale_unique_tmp_files(base: &Path) {
-    let (Some(parent), Some(name)) = (base.parent(), base.file_name().and_then(|x| x.to_str())) else {
+    let Some(name) = base.file_name().and_then(|x| x.to_str()) else {
         return;
     };
+    let parent = stale_tmp_parent(base);
     let prefix = format!("{name}.");
     let rd = match fs::read_dir(parent) {
         Ok(rd) => rd,
-        Err(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!(
+                "[주의] stale 임시 파일 청소용 디렉터리 읽기 실패: {}: {e}",
+                parent.display()
+            );
+            return;
+        }
     };
     for ent in rd.flatten() {
         let fname = ent.file_name();
@@ -2335,7 +2360,15 @@ fn cleanup_stale_unique_tmp_files(base: &Path) {
         }
         let Ok(pid) = parts[0].parse::<u32>() else { continue };
         if !process_alive(pid) {
-            let _ = fs::remove_file(ent.path());
+            // 정리 실패를 침묵으로 덮지 않는다 (#917).
+            match fs::remove_file(ent.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!(
+                    "[주의] stale 임시 파일 삭제 실패: {}: {e}",
+                    ent.path().display()
+                ),
+            }
         }
     }
 }
@@ -12498,6 +12531,15 @@ mod tests {
 
     #[test]
     fn issue_917_temp_file_guard_and_stale_tmp_sweep() {
+        // 상대 파일명만 있으면 빈 parent 가 아니라 현재 디렉터리를 청소해야 한다.
+        assert_eq!(
+            stale_tmp_parent(Path::new("parse_v_0123456789abcdef.pkl")),
+            Path::new(".")
+        );
+        assert_eq!(
+            stale_tmp_parent(Path::new("cache/parse_v_0123456789abcdef.pkl")),
+            Path::new("cache")
+        );
         let dir = mk_temp_dir("917_tmp_sweep");
         let base = dir.join("parse_v_0123456789abcdef.pkl");
         let dead = {

@@ -326,6 +326,9 @@ pub(crate) fn reject_symlink_dir(path: &Path) -> R<()> {
 /// 같은 출력 경로로 겹쳐 도는 klaw-emit 실행을 직렬화하는 배타 잠금 (#911, #917).
 /// 복구·비교·확정 구간이 서로 섞여 세대가 섞이거나, 실패한 실행의 복원이 다른 실행이
 /// 방금 확정한 파일을 되돌리지 않게 한다. 반환된 핸들이 닫히거나 drop 될 때 풀린다.
+/// 잠금 파일(`<out>/lean/.klaw-emit.lock`)과 출력 디렉터리는 잠금 획득 시점에
+/// 만들어지며, 잠금 파일은 `.gitignore` 로 추적에서 제외한다. 호출자는 입력
+/// 검증을 마친 뒤에만 잠금을 잡아 거부될 실행의 부수효과를 줄인다.
 pub(crate) struct OutputLock {
     #[cfg(unix)]
     _file: fs::File,
@@ -406,6 +409,11 @@ pub(crate) fn lock_output(dir: &Path) -> R<OutputLock> {
 
 #[cfg(not(unix))]
 pub(crate) fn lock_output(_dir: &Path) -> R<OutputLock> {
+    // 침묵 no-op 으로 두지 않는다. 이 플랫폼에서는 동시 실행이 직렬화되지
+    // 않으므로 그 사실을 드러낸다 (#917).
+    eprintln!(
+        "klaw-emit: 경고: 이 플랫폼에서는 출력 잠금을 지원하지 않아 같은 출력 경로의 동시 실행이 직렬화되지 않습니다"
+    );
     Ok(OutputLock {})
 }
 
@@ -3470,7 +3478,8 @@ pub struct PenaltyStats {
 pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
     let path = out.join("lean").join("KLawC").join("PenaltyTargets.lean");
     reject_symlink_dir(&out.join("lean").join("KLawC"))?;
-    let _out_lock = lock_output(&out.join("lean"))?;
+    // 입력 검증·파싱이 끝나기 전에는 잠금을 잡지 않는다. 거부될 실행이 출력
+    // 디렉터리와 잠금 파일을 만드는 부수효과를 남기지 않게 한다 (#917).
     if abs_path(rows) == abs_path(&path) {
         return Err(format!("penalty rows 입력이 출력 파일과 같다: {}", rows.display()));
     }
@@ -3500,6 +3509,8 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         n += 1;
         Ok(())
     })?;
+    // 삭제·확정 구간만 같은 출력의 다른 실행과 직렬화한다 (#917).
+    let _out_lock = lock_output(&out.join("lean"))?;
     if n == 0 {
         if path_present(&path) {
             fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -4012,5 +4023,20 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir2.join(".klaw-emit.lock")).unwrap();
         assert!(lock_output(&dir2).is_err(), "심볼릭 링크 잠금 파일은 거부해야 함");
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn issue_917_penalty_rejected_input_creates_no_output_lock() {
+        // 입력이 없어 거부되는 실행은 출력 디렉터리·잠금 파일을 만들지 않는다.
+        let dir = std::env::temp_dir().join(format!("klaw_emit_penalty_reject_{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let missing_rows = dir.join("missing.jsonl");
+        assert!(emit_penalty_targets(&missing_rows, &out).is_err());
+        assert!(
+            !out.join("lean").exists(),
+            "거부된 실행이 출력 디렉터리를 만들면 안 됨"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

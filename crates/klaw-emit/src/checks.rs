@@ -1735,10 +1735,10 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     // 출력 하위 디렉터리가 링크면 stale 수집·확정 쓰기가 트리 밖을 지우고 덮는다.
     reject_symlink_dir(&klawc_dir)?;
     reject_symlink_dir(&checks_dir)?;
-    // 같은 출력으로 겹친 실행이 복구·비교·확정을 섞지 않도록 먼저 잠근다 (#911, #917).
-    let _out_lock = crate::lock_output(&lean_root)?;
     // 변이 출력이 입력·심볼·모듈 자리를 덮으면 그 파일이 사라진다. 레거시 백업 복구보다
     // 먼저 막아야 잘못 넘긴 입력 경로 옆의 `.bak` 이 입력 원본을 덮어쓰지 않는다(#875).
+    // 순수 경로 검증이라 잠금보다 먼저 해, 거부될 실행이 출력 디렉터리·잠금 파일을
+    // 만드는 부수효과를 남기지 않게 한다 (#917).
     if let Some(m) = mutations {
         for n in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
             if crate::abs_path(m) == crate::abs_path(&p(n)) {
@@ -1752,6 +1752,8 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
             return Err(format!("{}: --mutations 경로가 출력 lean 디렉터리 안에 있다", m.display()));
         }
     }
+    // 같은 출력으로 겹친 실행이 복구·비교·확정을 섞지 않도록 복구 전에 잠근다 (#911, #917).
+    let _out_lock = crate::lock_output(&lean_root)?;
     // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
     // 레거시 복구를 먼저 해야 완료 표지가 지워지기 전에 확정 완료분 백업을 가릴 수 있다.
     recover_legacy_backups(&checks_dir, None, &lean_root)?;

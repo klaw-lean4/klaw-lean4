@@ -10,5 +10,6 @@
 *.ilean
 *.trace
 *.log
+.klaw-emit.lock
 .DS_Store
 Thumbs.db
