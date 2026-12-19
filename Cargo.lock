@@ -377,7 +377,7 @@ dependencies = [
 [[package]]
 name = "klaw-norm"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-verify?tag=v0.1.1#924800f8adefab6c64fe39d31ecb6247a9ff8b41"
+source = "git+https://github.com/klaw-lean4/klaw-verify?tag=v0.1.2#331dbab5ca8cbe69759b646565107daa07f7378e"
 dependencies = [
  "klaw-xml",
  "num-bigint",
