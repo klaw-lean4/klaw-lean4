@@ -59,4 +59,10 @@ if [ -d pilot ]; then
   (cd pilot && lake build)
 fi
 
+echo "[check] 8. supply-chain-check (매니페스트·잠금 고정, #921)"
+cargo run --locked --quiet --bin klaw-tools -- supply-chain-check --root .
+
+echo "[check] 9. bash tests/test_install_pin.sh"
+bash tests/test_install_pin.sh
+
 echo "CHECK OK"

@@ -1,29 +1,42 @@
 import KLawC.Core.Fine
 /-!
-# 합성 예: 조례 과태료의 근거 상한 (#170)
+# 합성 예: 조례 과태료의 근거 상한 (#170, #889)
 
-손으로 쓴 가짜 조례 셋(`tests/test_regressions.py` 의 견본과 같은 값). 생성기(`ksemcheck.emit_checks`)가
-내는 꼴 그대로 적는다: 금액 한 건에 근거 상한 목록을 붙이고, 판정은 `FineA` 일반 정리가 한다.
+손으로 쓴 조례 과태료 합성 견본. 현행 Rust 파이프라인(`klaw-num` 추출 → `crates/klaw-emit` 생성기)이
+내는 꼴에 맞추되, 원(KRW) 단위 상한(`goodWon`)과 면탈 배수 상한(`goodTimes`)을 별도 목록으로 분리하여
+서로 다른 단위가 단일 `List FineA` 안에서 혼합 비교되지 않도록 한다 (#889).
 
-- 정상: 「갑법」을 근거로 든 조례의 2천만원(근거: 지방자치법 제34조제1항 1천만원, 갑법 제9조 2천만원·500만원),
-  공공시설 부정사용 50만원(제156조제2항), 면탈 구절의 5배(제156조제2항, 배수).
-- 결함: 근거 법률 없이 1천5백만원. 제34조제1항의 1천만원을 넘는다.
+- 정상(원 단위): 「갑법」을 근거로 든 조례의 2천만원(근거: 지방자치법 제34조제1항 1천만원, 갑법 제9조 2천만원·500만원),
+  공공시설 부정사용 50만원(제156조제2항).
+- 정상(배수 단위): 면탈 구절의 5배(제156조제2항, `Local.evasionTimes`).
+- 결함(원 단위): 근거 법률 없이 1천5백만원. 제34조제1항의 1천만원을 넘는다.
 -/
 namespace KLawC.Examples.LocalFine
 
-def good : List FineA :=
+def goodWon : List FineA :=
   [⟨20000000, [5000000, Local.ordinanceCap, 20000000], 0⟩,
-   ⟨500000, [Local.facilityCap], 1⟩,
-   ⟨5, [Local.evasionTimes], 2⟩]
+   ⟨500000, [Local.facilityCap], 1⟩]
 
-theorem good_ok : good.all FineA.ok = true := by decide +kernel
+def goodTimes : List FineA :=
+  [⟨5, [Local.evasionTimes], 2⟩]
 
-/-- 정상 견본의 모든 금액마다 그 금액을 덮는 근거 상한이 있다. -/
-theorem good_within : ∀ f ∈ good, ∃ c ∈ f.auths, f.amount ≤ c := by
+theorem goodWon_ok : goodWon.all FineA.ok = true := by decide +kernel
+theorem goodTimes_ok : goodTimes.all FineA.ok = true := by decide +kernel
+
+/-- 정상 견본(원 단위)의 모든 금액마다 그 금액을 덮는 원 단위 근거 상한이 있다. -/
+theorem goodWon_within : ∀ f ∈ goodWon, ∃ c ∈ f.auths, f.amount ≤ c := by
   intro f hf
-  rcases FineA.all_within good good_ok f hf with h0 | hx
-  · simp [good] at hf
-    rcases hf with rfl | rfl | rfl <;> simp at h0
+  rcases FineA.all_within goodWon goodWon_ok f hf with h0 | hx
+  · simp [goodWon] at hf
+    rcases hf with rfl | rfl <;> simp at h0
+  · exact hx
+
+/-- 정상 견본(배수 단위)의 모든 배수마다 그 배수를 덮는 배수 근거 상한이 있다. -/
+theorem goodTimes_within : ∀ f ∈ goodTimes, ∃ c ∈ f.auths, f.amount ≤ c := by
+  intro f hf
+  rcases FineA.all_within goodTimes goodTimes_ok f hf with h0 | hx
+  · simp [goodTimes] at hf
+    subst hf; simp at h0
   · exact hx
 
 def bad : FineA := ⟨15000000, [Local.ordinanceCap], 3⟩

@@ -13,4 +13,20 @@ theorem forall_readings {α} (rs : List α) (p : α → Bool) (h : rs.all p = tr
 theorem exists_reading {α} (rs : List α) (p : α → Bool) (h : rs.any p = true) : ∃ r ∈ rs, p r = true :=
   List.any_eq_true.mp h
 
+/-- 빈 읽기 목록(`rs = []`)이 공허하게 통과하는 것을 막는 비공집합 전칭 판정 (#889). -/
+def allReadingsNonempty {α} (rs : List α) (p : α → Bool) : Bool :=
+  !rs.isEmpty && rs.all p
+
+theorem forall_of_allReadingsNonempty {α} (rs : List α) (p : α → Bool)
+    (h : allReadingsNonempty rs p = true) : rs ≠ [] ∧ ∀ r ∈ rs, p r = true := by
+  unfold allReadingsNonempty at h
+  rcases Bool.and_eq_true_iff.mp h with ⟨hne, hall⟩
+  refine ⟨?_, forall_readings rs p hall⟩
+  cases rs with
+  | nil => simp at hne
+  | cons _ _ => exact List.cons_ne_nil _ _
+
+example : allReadingsNonempty ([] : List Nat) (fun _ => true) = false := by decide
+example : allReadingsNonempty [1, 2] (fun x => decide (1 ≤ x)) = true := by decide
+
 end KLawC
