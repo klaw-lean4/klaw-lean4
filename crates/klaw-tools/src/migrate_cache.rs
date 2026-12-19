@@ -436,4 +436,95 @@ mod tests {
             "sem/_manifest.jsonl must end with 64-hex `_merkle_root` footer for klaw-store compatibility: {last}"
         );
     }
+
+    #[test]
+    fn inv10_migrate_cache_rejects_partial_duplicate_flag_corrupt_and_matches_store_merkle() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_migrate_inv10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+
+        // 1) 중복 --build 거부
+        assert_eq!(
+            run(&["--build".into(), root_s.clone(), "--build".into(), root_s.clone()]),
+            2
+        );
+
+        // 2) 한쪽(shards)이 비어 있으면 종료 2 및 기존 _manifest.jsonl 보존
+        fs::write(root.join("sem/_manifest.jsonl"), "OLD_KEEP\n").unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"a\":1}\n").unwrap();
+        assert_eq!(run(&["--build".into(), root_s.clone()]), 2);
+        assert_eq!(
+            fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap(),
+            "OLD_KEEP\n",
+            "failed migration must preserve existing manifest"
+        );
+
+        // 3) _meta: true 가 없거나 개행이 잘린 sem 파일은 종료 1 거부 및 기존 매니페스트 보존
+        fs::write(root.join("shards/norm-00.jsonl"), "{\"n\":1}\n{\"n\":2}\n").unwrap();
+        fs::write(root.join("sem/002.jsonl"), "{\"no_meta\":true}\n").unwrap();
+        assert_eq!(run(&["--build".into(), root_s.clone()]), 1);
+        assert_eq!(fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap(), "OLD_KEEP\n");
+
+        // 4) 정상 파일 복구 후 klaw-store(#18) 머클 루트 산식과 100% 일치 검증
+        let s1 = "{\"_meta\":true}\n{\"a\":1}\n";
+        let s2 = "{\"_meta\":true}\n{\"b\":2}\n{\"c\":3}\n";
+        fs::write(root.join("sem/001.jsonl"), s1).unwrap();
+        fs::write(root.join("sem/002.jsonl"), s2).unwrap();
+        assert_eq!(run(&["--build".into(), root_s.clone()]), 0);
+
+        let sem_raw = fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap();
+        let sem_lines: Vec<Value> = sem_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(sem_lines.len(), 3);
+        assert_eq!(sem_lines[0]["law_id"], "001");
+        assert_eq!(sem_lines[0]["rows"], 1);
+        assert_eq!(sem_lines[0]["byte_len"], s1.len() as u64);
+        assert_eq!(sem_lines[1]["law_id"], "002");
+        assert_eq!(sem_lines[1]["rows"], 2);
+        assert_eq!(sem_lines[1]["byte_len"], s2.len() as u64);
+        assert_eq!(sem_lines[2]["count"], 2);
+        assert_eq!(sem_lines[2]["total_rows"], 3);
+        assert_eq!(sem_lines[2]["total_bytes"], (s1.len() + s2.len()) as u64);
+
+        let mut expected_merkle = Sha256::new();
+        expected_merkle.update(b"klaw-sem-manifest-v1\n");
+        for item in &sem_lines[..2] {
+            let lid = item["law_id"].as_str().unwrap();
+            let sha = item["sem_sha256"].as_str().unwrap();
+            let rows = item["rows"].as_u64().unwrap();
+            let bl = item["byte_len"].as_u64().unwrap();
+            expected_merkle.update(format!("{lid}\t{sha}\t{rows}\t{bl}\n").as_bytes());
+        }
+        assert_eq!(
+            sem_lines[2]["_merkle_root"].as_str().unwrap(),
+            sha256_hex(&expected_merkle.finalize())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let ext_target = root.join("external_sem.jsonl");
+            fs::write(&ext_target, "{\"_meta\":true}\n{\"ext\":1}\n").unwrap();
+            symlink(&ext_target, root.join("sem/003.jsonl")).unwrap();
+            assert_eq!(run(&["--build".into(), root_s.clone()]), 0);
+            let after_link = fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap();
+            assert!(after_link.contains("\"law_id\":\"003\""), "valid symlink jsonl must be included");
+
+            fs::remove_file(&ext_target).unwrap();
+            assert_eq!(
+                run(&["--build".into(), root_s]),
+                1,
+                "broken symlink jsonl must fail explicitly instead of silent omission"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

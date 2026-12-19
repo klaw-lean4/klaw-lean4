@@ -969,4 +969,51 @@ mod review990_tests {
             "strict-bytes must report unreadable subdirectories instead of vacuous SAME"
         );
     }
+
+    #[test]
+    fn inv10_strict_bytes_multi_chunk_only_old_new_and_type_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_cb_inv10_multi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        // 1) 64KiB 청크 경계를 넘는 150KiB 대용량 파일 바이트 일치 및 꼬리 1바이트 변이 탐지
+        let mut big_a = vec![b"x"[0]; 150 * 1024];
+        big_a[140_000] = b"A"[0];
+        let mut big_b = big_a.clone();
+        fs::write(a.join("big.bin"), &big_a).unwrap();
+        fs::write(b.join("big.bin"), &big_b).unwrap();
+        assert_eq!(
+            run(&[
+                "--strict-bytes".into(),
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ]),
+            0
+        );
+
+        big_b[140_000] = b"B"[0];
+        fs::write(b.join("big.bin"), &big_b).unwrap();
+        let (cnt, diffs) = compare_strict_bytes(&a, &b);
+        assert_eq!(cnt, 1);
+        assert!(diffs.iter().any(|d| d.starts_with("DIFF ")), "{diffs:?}");
+
+        // 2) ONLY_OLD, ONLY_NEW, TYPE_DIFF 탐지
+        fs::write(b.join("big.bin"), &big_a).unwrap();
+        fs::write(a.join("only_old.txt"), "1").unwrap();
+        fs::write(b.join("only_new.txt"), "2").unwrap();
+        fs::write(a.join("clash"), "file").unwrap();
+        fs::create_dir_all(b.join("clash")).unwrap();
+        let (_, diffs2) = compare_strict_bytes(&a, &b);
+        assert!(diffs2.iter().any(|d| d.contains("ONLY_OLD") && d.contains("only_old.txt")), "{diffs2:?}");
+        assert!(diffs2.iter().any(|d| d.contains("ONLY_NEW") && d.contains("only_new.txt")), "{diffs2:?}");
+        assert!(diffs2.iter().any(|d| d.contains("TYPE_DIFF") && d.contains("clash")), "{diffs2:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
