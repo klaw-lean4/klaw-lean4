@@ -117,7 +117,7 @@ theorem month_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.m ∧ x.m ≤ 12
 theorem year_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.y := by
   unfold Day.valid Date.valid at h; simp at h
   rcases Nat.eq_zero_or_pos x.y with hy0 | hy
-  · simp [daysIn, hy0] at h; omega
+  · simp [daysIn, hy0] at h
   · exact hy
 
 /-- 다음 날도 달력에 있다. -/
