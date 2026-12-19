@@ -207,15 +207,15 @@ theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
   · by_cases ha : r.attendOk t <;> simp [hp, ha]
 
 -- 경계 검증: 불가능한 집계는 가결되지 않으며, 규칙이 쓰는 기준(`saneFor`)으로 정합성을 판정한다
-#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 151, 200, 0⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨300, 300, 200, 100⟩
-#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨0, 80, 50, 100⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 151, 200, 0, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨300, 300, 200, 100, none⟩
+#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨0, 80, 50, 100, none⟩
 -- 국회 규칙은 선거권자 값이 잘못 들어가도(여기서는 1000) 재적 기준(400 ≤ 300)을 계속 검사한다
-#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 400, 100, 1000⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).passes ⟨300, 151, 200, 0⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 300, 200, 100⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 100, 60, 0⟩
-#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 400, 100, 1000, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).passes ⟨300, 151, 200, 0, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 300, 200, 100, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 100, 60, 0, none⟩
+#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100, none⟩
 -- `needVoid`: 일반의결에서 출석(140)이 재적(300) 과반수에 미달하면 참여자 ≥ 필요 찬성(71)이어도 불성립
 #guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 140, 60, 0, none⟩ == .void
 -- 재석(200)과 투표(140)가 다른 일반의결: 출석 요건은 재석(200)으로 판정하고 찬성 101 > 100 이므로 가결
