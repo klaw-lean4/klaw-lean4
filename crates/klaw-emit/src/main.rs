@@ -181,9 +181,22 @@ fn same_file(a: &Path, b: &Path) -> bool {
     klaw_emit::same_path(a, b)
 }
 
+fn cache_sig_json() -> String {
+    let all = env!("KLAW_EMIT_CODE_SEM_HASH");
+    let lr = env!("KLAW_EMIT_LAWS_REFS_HASH");
+    let cs = env!("KLAW_EMIT_CHECKS_SHARDS_HASH");
+    format!(
+        "{{\"bin\":\"klaw-emit\",\"schema\":1,\"code_sem_hash\":\"{all}\",\"sub_hashes\":{{\"laws_refs\":\"{lr}\",\"checks_shards\":\"{cs}\"}}}}"
+    )
+}
+
 fn main() {
     let mut args = args();
     match args.peek().map(|s| s.as_str()) {
+        Some("--cache-sig") => {
+            println!("{}", cache_sig_json());
+            return;
+        }
         Some("checks") => {
             args.next();
             return main_checks(args);
@@ -259,5 +272,26 @@ fn main() {
             eprintln!("klaw-emit: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv10_emit_cache_sig_json_schema_and_split_subhashes() {
+        let raw = cache_sig_json();
+        let v = klaw_emit::pyval::parse_json(&raw).expect("valid JSON");
+        assert_eq!(v.get("bin").and_then(|x| x.as_str()), Some("klaw-emit"));
+        assert!(matches!(v.get("schema"), Some(klaw_emit::pyval::V::Int(s)) if s == "1"));
+        let all = v.get("code_sem_hash").and_then(|x| x.as_str()).expect("code_sem_hash");
+        assert!(all.starts_with("KLW_EMIT_ALL_"));
+        let subs = v.get("sub_hashes").expect("sub_hashes");
+        let lr = subs.get("laws_refs").and_then(|x| x.as_str()).expect("laws_refs");
+        let cs = subs.get("checks_shards").and_then(|x| x.as_str()).expect("checks_shards");
+        assert!(lr.starts_with("KLW_EMIT_LR_"));
+        assert!(cs.starts_with("KLW_EMIT_CS_"));
+        assert_ne!(lr, cs);
     }
 }
