@@ -923,7 +923,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
         final_rc = rc_lake;
     }
 
-    let status = json!({
+    let mut status = json!({
         "driver": "rust",
         "mode": "slice",
         "src_hash": crate::BUILD_SRC_HASH,
@@ -939,6 +939,8 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "steps": steps,
         "result": if final_rc == 0 { "ok" } else { "failed" },
     });
+    // run_full 과 같은 경로: epoch 이전 시계면 finished 를 침묵 기록하지 않는다.
+    crate::insert_finished(&mut status, std::time::SystemTime::now());
     let _ = crate::write_bytes(&out_p.join("build_status.json"), &indent1(&status));
     final_rc
 }
