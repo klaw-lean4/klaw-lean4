@@ -116,9 +116,7 @@ theorem month_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.m ∧ x.m ≤ 12
 
 theorem year_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.y := by
   unfold Day.valid Date.valid at h; simp at h
-  rcases Nat.eq_zero_or_pos x.y with hy0 | hy
-  · simp [daysIn, hy0] at h
-  · exact hy
+  exact Nat.pos_of_ne_zero fun hy0 => by simp [daysIn, hy0] at h
 
 /-- 다음 날도 달력에 있다. -/
 theorem succ_valid (x : Day) (h : x.valid = true) : (succ x).valid = true := by
@@ -220,10 +218,7 @@ theorem elapsed_years (p : Day) (n : Nat) : elapsedDay p n .years = elapsedDay p
 /-- 초일 불산입(`zeroHour = false`)일 때 `elapsedDayAt`은 `elapsedDay`와 일치한다 (#889). -/
 theorem elapsedDayAt_false (p : Day) (n : Nat) (u : Span) :
     elapsedDayAt p n u false = elapsedDay p n u := by
-  by_cases hv : p.valid = true
-  · simp [elapsedDayAt, elapsedDay, start, hv]
-  · have hvf : p.valid = false := Bool.eq_false_iff.mpr hv
-    simp [elapsedDayAt, elapsedDay, hvf]
+  cases hv : p.valid <;> simp [elapsedDayAt, elapsedDay, start, hv]
 
 /-- 오전 영시 기산(`zeroHour = true`) 일 단위 경과일은 기산일의 n일 뒤다 (#889). -/
 theorem elapsed_days_zeroHour (p : Day) (n : Nat) (hn : 1 ≤ n) (hv : p.valid = true) :
@@ -234,6 +229,9 @@ theorem elapsed_days_zeroHour (p : Day) (n : Nat) (hn : 1 ≤ n) (hv : p.valid =
 example : elapsedDayAt ⟨2024, 1, 1⟩ 1 .days true = ⟨2024, 1, 2⟩ := by decide
 example : elapsedDayAt ⟨2024, 1, 1⟩ 1 .days false = ⟨2024, 1, 3⟩ := by decide
 example : elapsedDayAt ⟨2024, 1, 1⟩ 0 .days true = ⟨0, 0, 0⟩ := by decide
+-- 월 단위 오전 영시 기산·초일 불산입 대조 (#889)
+example : elapsedDayAt ⟨2024, 1, 1⟩ 1 .months true = ⟨2024, 2, 1⟩ := by decide
+example : elapsedDayAt ⟨2024, 1, 1⟩ 1 .months false = ⟨2024, 2, 2⟩ := by decide
 
 /-! ## 계산 예 (손으로 확인한 값) -/
 
