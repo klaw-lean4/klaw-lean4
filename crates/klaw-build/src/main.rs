@@ -1810,6 +1810,42 @@ fn context_view(law: Value) -> Value {
     law
 }
 
+/// 파일 하나의 (크기, mtime_ns). 읽지 못하면 None — 메타를 지어내지 않는다.
+fn file_meta(path: &str) -> Option<(u64, u64)> {
+    let md = fs::metadata(path).ok()?;
+    let ns = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    u64::try_from(ns).ok().map(|ns| (md.len(), ns))
+}
+
+/// 입력 파일들의 메타 스냅샷. 해시를 계산하기 전에 찍어 두는 것이 핵심이다.
+fn sample_files_meta<'a>(paths: impl Iterator<Item = &'a String>) -> IndexMap<String, (u64, u64)> {
+    let mut out = IndexMap::new();
+    for path in paths {
+        if let Some(meta) = file_meta(path) {
+            out.entry(path.clone()).or_insert(meta);
+        }
+    }
+    out
+}
+
+/// state.json 에 쓸 files_meta 행: 해시표에 있는 파일 중 스냅샷에 찍힌 것만.
+/// 스냅샷에 없는 파일은 메타를 새로 재지 않고 빼서, 재사용 쪽이 대조표
+/// mtime 가드로 떨어지게 한다.
+fn files_meta_rows<'a>(
+    files_sha256: &'a IndexMap<String, String>,
+    snapshot: &IndexMap<String, (u64, u64)>,
+) -> Vec<(&'a String, u64, u64)> {
+    files_sha256
+        .keys()
+        .filter_map(|k| snapshot.get(k).map(|&(sz, ns)| (k, sz, ns)))
+        .collect()
+}
+
 /// --files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다 (klawc._load_files_sha).
 /// state.json(files_sha256)과 {경로: sha256} 을 모두 받으며, 쉼표(,)로 구분된 복수 경로를 순서대로 병합한다 (#545).
 fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, String>> {
@@ -1942,6 +1978,7 @@ struct Build {
     superseded: Vec<String>,
     manifest_rows: Vec<slice::LawManifestRow>,
     files_sha256: IndexMap<String, String>,
+    files_meta: IndexMap<String, (u64, u64)>,
     nfuture: i64,
     expiry_targets: i64,
     expiry_unmarked: i64,
@@ -2036,6 +2073,16 @@ impl Build {
         let detc_files = xml_files(&a.detc)?;
         let trty_dirs: Vec<String> = a.trty.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let trty_files = xml_files(&a.trty)?;
+        // files_meta 는 해시·파싱 전에 찍는다 (#865 리뷰). state 기록 시점에 다시 재면
+        // 빌드 중 바뀐 파일의 새 메타에 옛 해시가 붙어 다음 실행이 낡은 해시를 재사용한다.
+        // 먼저 찍으면 변경은 메타 불일치로 드러나 다시 해시하는 안전한 방향으로 떨어진다.
+        let files_meta = sample_files_meta(
+            files
+                .iter()
+                .chain(ctx_files.iter())
+                .chain(detc_files.iter())
+                .chain(trty_files.iter()),
+        );
         let mut eff_date = a.date.clone();
         if !detc_dirs.is_empty() && eff_date.is_empty() {
             eff_date = detc_basis_date(&a.raw)?;
@@ -2140,7 +2187,7 @@ impl Build {
             out: PathBuf::from(&a.out),
             files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             prev_incomplete: false, outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
-            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
+            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), files_meta, nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
@@ -4663,19 +4710,9 @@ fn stage_state(b: &mut Build) -> R<bool> {
         match files_sha_opt(b) {
             None => buf.push_str("null"),
             Some(m) => {
-                let mut meta_rows: Vec<(&String, u64, u64)> = Vec::new();
-                for k in m.keys() {
-                    if let Ok(md) = fs::metadata(k) {
-                        if let Some(ns) = md
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos() as u64)
-                        {
-                            meta_rows.push((k, md.len(), ns));
-                        }
-                    }
-                }
+                // 해시 전에 찍은 스냅샷만 쓴다. 여기서 다시 재면 빌드 중 바뀐
+                // 파일의 새 메타에 옛 해시가 붙는다 (#865 리뷰).
+                let meta_rows = files_meta_rows(m, &b.files_meta);
                 buf.push('{');
                 for (i, (k, sz, ns)) in meta_rows.iter().enumerate() {
                     if i > 0 {
@@ -5761,6 +5798,250 @@ fn as_nonneg_i64(v: &Value, what: &str) -> R<i64> {
     }
 }
 
+
+/// 병합 대상 값 안의 모든 숫자가 개수·비율로 읽을 수 있는 범위인지 검사한다 (#865 리뷰).
+/// 음수·i64 초과 u64(f64 합산 정밀도 손실)·비유한 실수는 어느 샤드에 있든 오류다.
+/// 첫 샤드 전용 필드나 단일 샤드 병합도 이 검사를 거쳐야 침묵 통과가 없다.
+fn validate_generic_numbers(v: &Value, path: &str) -> R<()> {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i < 0 {
+                    return Err(format!("샤드 병합 수치가 음수입니다 ({path}): {n}"));
+                }
+            } else if n.as_u64().is_some() {
+                return Err(format!("샤드 병합 수치가 i64 범위를 넘습니다 ({path}): {n}"));
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() || f < 0.0 {
+                    return Err(format!("샤드 병합 실수가 유효하지 않습니다 ({path}): {n}"));
+                }
+            } else {
+                return Err(format!("샤드 병합 수치를 읽을 수 없습니다 ({path}): {n}"));
+            }
+            Ok(())
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                validate_generic_numbers(x, &format!("{path}.{k}"))?;
+            }
+            Ok(())
+        }
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                validate_generic_numbers(x, &format!("{path}[{i}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_count_map(v: &Value, path: &str) -> R<()> {
+    let m = v
+        .as_object()
+        .ok_or_else(|| format!("{path} 가 객체가 아닙니다: {v}"))?;
+    for (k, x) in m {
+        as_nonneg_i64(x, &format!("{path}.{k}"))?;
+    }
+    Ok(())
+}
+
+/// 샤드 summary 한 벌의 꼴 검사. 병합 전에 전 샤드에 적용해 첫 샤드·단일 샤드
+/// 전용 필드도 검증 없이 병합본으로 넘어가지 않게 한다 (#865 리뷰).
+fn validate_summary_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
+    let at = |k: &str| format!("샤드 {shard} summary.{k}");
+    validate_generic_numbers(&Value::Object(obj.clone()), &format!("샤드 {shard} summary"))?;
+    as_nonneg_i64(
+        obj.get("laws").ok_or_else(|| format!("{} 가 없습니다", at("laws")))?,
+        &at("laws"),
+    )?;
+    for k in [
+        "context_laws",
+        "refs",
+        "future_articles_skipped",
+        "roundtrip_checked",
+        "roundtrip_ok",
+        "treaty_faults",
+        "faults_total",
+        "refs_external",
+        "refs_fault",
+        "refs_unverifiable",
+        "refs_ambig",
+        "junyong",
+        "check_faults",
+        "detc_seen",
+        "detc_faults",
+        "detc_unreadable",
+        "detc_skipped",
+        "junyong_edges",
+        "parse_failed_count",
+        "duplicate_skipped_count",
+        "superseded_skipped_count",
+    ] {
+        if let Some(v) = obj.get(k) {
+            as_nonneg_i64(v, &at(k))?;
+        }
+    }
+    if let Some(v) = obj.get("refs_ok") {
+        if !v.is_null() {
+            as_nonneg_i64(v, &at("refs_ok"))?;
+        }
+    }
+    for k in ["parse_failed", "duplicate_skipped", "superseded_skipped"] {
+        if let Some(v) = obj.get(k) {
+            let a = v
+                .as_array()
+                .ok_or_else(|| format!("{} 가 목록이 아닙니다: {v}", at(k)))?;
+            for x in a {
+                if !x.is_string() {
+                    return Err(format!("{} 원소가 문자열이 아닙니다: {x}", at(k)));
+                }
+            }
+        }
+        let exact_key = format!("{k}_count_exact");
+        if let Some(v) = obj.get(&exact_key) {
+            if !v.is_boolean() {
+                return Err(format!("{} 가 불리언이 아닙니다: {v}", at(&exact_key)));
+            }
+        }
+    }
+    for k in ["law_articles", "treaties", "doc_stats"] {
+        if let Some(v) = obj.get(k) {
+            validate_count_map(v, &at(k))?;
+        }
+    }
+    if let Some(v) = obj.get("faults") {
+        if v.is_object() {
+            validate_count_map(v, &at("faults"))?;
+        } else {
+            as_nonneg_i64(v, &at("faults"))?;
+        }
+    }
+    if let Some(v) = obj.get("expiry") {
+        let m = v
+            .as_object()
+            .ok_or_else(|| format!("{} 가 객체가 아닙니다: {v}", at("expiry")))?;
+        for k in ["targets", "unmarked"] {
+            if let Some(x) = m.get(k) {
+                as_nonneg_i64(x, &format!("{}.{k}", at("expiry")))?;
+            }
+        }
+        if let Some(x) = m.get("skipped") {
+            validate_count_map(x, &format!("{}.skipped", at("expiry")))?;
+        }
+    }
+    if let Some(v) = obj.get("doc") {
+        if !v.is_string() {
+            return Err(format!("{} 가 문자열이 아닙니다: {v}", at("doc")));
+        }
+    }
+    Ok(())
+}
+
+/// 샤드 coverage 한 벌의 꼴 검사. 버전·층·스키마 칸은 생산자가 항상 쓰므로
+/// 전 샤드에 없으면 검사 통과가 아니라 오류다 (#865 리뷰).
+fn validate_coverage_shard(obj: &Map<String, Value>, shard: &str) -> R<()> {
+    let at = |k: &str| format!("샤드 {shard} coverage.{k}");
+    validate_generic_numbers(&Value::Object(obj.clone()), &format!("샤드 {shard} coverage"))?;
+    match obj.get("grammar_version") {
+        Some(Value::String(g)) if !g.is_empty() => {}
+        other => return Err(format!("{} 가 비어 있지 않은 문자열이 아닙니다: {other:?}", at("grammar_version"))),
+    }
+    match obj.get("np_layer") {
+        Some(Value::Bool(_)) => {}
+        other => return Err(format!("{} 가 불리언이 아닙니다: {other:?}", at("np_layer"))),
+    }
+    as_nonneg_i64(
+        obj.get("conflict_group_schema")
+            .ok_or_else(|| format!("{} 가 없습니다", at("conflict_group_schema")))?,
+        &at("conflict_group_schema"),
+    )?;
+    let units = as_nonneg_i64(
+        obj.get("units").ok_or_else(|| format!("{} 가 없습니다", at("units")))?,
+        &at("units"),
+    )?;
+    let parsed = as_nonneg_i64(
+        obj.get("parsed").ok_or_else(|| format!("{} 가 없습니다", at("parsed")))?,
+        &at("parsed"),
+    )?;
+    if parsed > units {
+        return Err(format!("{}({parsed})가 {}({units})보다 큽니다", at("parsed"), at("units")));
+    }
+    if let Some(v) = obj.get("coverage") {
+        match v {
+            Value::Null => {}
+            Value::Number(n) => {
+                let f = n.as_f64().unwrap_or(f64::NAN);
+                if !(0.0..=1.0).contains(&f) {
+                    return Err(format!("{} 가 0..=1 비율이 아닙니다: {n}", at("coverage")));
+                }
+            }
+            other => return Err(format!("{} 가 null/수치가 아닙니다: {other}", at("coverage"))),
+        }
+    }
+    if let Some(v) = obj.get("coverage_defined") {
+        if !v.is_boolean() {
+            return Err(format!("{} 가 불리언이 아닙니다: {v}", at("coverage_defined")));
+        }
+    }
+    for k in ["by_unit", "by_level"] {
+        if let Some(v) = obj.get(k) {
+            let gm = v
+                .as_object()
+                .ok_or_else(|| format!("{} 가 객체가 아닙니다: {v}", at(k)))?;
+            for (gk, entry) in gm {
+                let em = entry.as_object().ok_or_else(|| {
+                    format!("{}.{gk} 가 객체가 아닙니다: {entry}", at(k))
+                })?;
+                for fk in ["ok", "fail"] {
+                    as_nonneg_i64(
+                        em.get(fk)
+                            .ok_or_else(|| format!("{}.{gk}.{fk} 가 없습니다", at(k)))?,
+                        &format!("{}.{gk}.{fk}", at(k)),
+                    )?;
+                }
+            }
+        }
+    }
+    if let Some(v) = obj.get("next_grammar_work") {
+        let m = v
+            .as_object()
+            .ok_or_else(|| format!("{} 가 객체가 아닙니다: {v}", at("next_grammar_work")))?;
+        for (gk, sv) in m {
+            let sa = sv.as_array().ok_or_else(|| {
+                format!("{}.{gk} 가 목록이 아닙니다: {sv}", at("next_grammar_work"))
+            })?;
+            for pair in sa {
+                let a = pair.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    format!("{}.{gk} 원소가 쌍이 아닙니다: {pair}", at("next_grammar_work"))
+                })?;
+                as_nonneg_i64(&a[1], &format!("{}.{gk} 수", at("next_grammar_work")))?;
+            }
+        }
+    }
+    if let Some(v) = obj.get("examples") {
+        let m = v
+            .as_object()
+            .ok_or_else(|| format!("{} 가 객체가 아닙니다: {v}", at("examples")))?;
+        for (ek, sv) in m {
+            if !sv.is_array() {
+                return Err(format!("{}.{ek} 가 목록이 아닙니다: {sv}", at("examples")));
+            }
+        }
+    }
+    if let Some(v) = obj.get("law_errors") {
+        let m = v
+            .as_object()
+            .ok_or_else(|| format!("{} 가 객체가 아닙니다: {v}", at("law_errors")))?;
+        for (ek, sv) in m {
+            if !sv.is_string() {
+                return Err(format!("{}.{ek} 가 문자열이 아닙니다: {sv}", at("law_errors")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 샤드 병합의 공통 규칙(#845 6절): 숫자는 합산(오버플로 검사), 객체는 재귀,
 /// 문자열·불리언·목록은 서로 같아야 하고 다르면 오류로 낸다. 타입이 어긋나도 오류다.
 fn merge_generic_value(dst: &mut Value, src: &Value, path: &str) -> R<()> {
@@ -5769,8 +6050,17 @@ fn merge_generic_value(dst: &mut Value, src: &Value, path: &str) -> R<()> {
     match (dst, src) {
         (Value::Number(dn), Value::Number(sn)) => {
             if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                if a < 0 || b < 0 {
+                    return Err(format!("샤드 병합 수치가 음수입니다 ({path}): {dn} vs {sn}"));
+                }
                 *dn = serde_json::Number::from(checked_add_i64(a, b, path)?);
+            } else if dn.as_u64().is_some() || sn.as_u64().is_some() {
+                // i64 범위를 넘는 u64 를 f64 로 합치면 정밀도가 조용히 사라진다.
+                return Err(format!("샤드 병합 수치가 i64 범위를 넘습니다 ({path}): {dn} vs {sn}"));
             } else if let (Some(a), Some(b)) = (dn.as_f64(), sn.as_f64()) {
+                if a < 0.0 || b < 0.0 {
+                    return Err(format!("샤드 병합 수치가 음수입니다 ({path}): {dn} vs {sn}"));
+                }
                 if dn.as_i64().is_some() || sn.as_i64().is_some() {
                     return Err(format!("샤드 병합 수치 타입이 어긋납니다 ({path}): {dn} vs {sn}"));
                 }
@@ -5786,6 +6076,7 @@ fn merge_generic_value(dst: &mut Value, src: &Value, path: &str) -> R<()> {
                 match dm.get_mut(k) {
                     Some(d) => merge_generic_value(d, v, &format!("{path}.{k}"))?,
                     None => {
+                        validate_generic_numbers(v, &format!("{path}.{k}"))?;
                         dm.insert(k.clone(), v.clone());
                     }
                 }
@@ -5922,6 +6213,13 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
                 // 최종 개수는 merge_shard_summaries 가 절단 여부까지 보고 정한다.
                 as_nonneg_i64(v, k)?;
             }
+            "parse_failed_count_exact" | "duplicate_skipped_count_exact"
+            | "superseded_skipped_count_exact" => {
+                // 샤드별 절단 표시는 서로 다를 수 있다. 최종 표시는 merge_skip_kind 가 정한다.
+                if !v.is_boolean() {
+                    return Err(format!("{k} 가 불리언이 아닙니다: {v}"));
+                }
+            }
             // treaties·treaties_with_articles·treaties_contiguous 는 샤드마다 같은 조약 집합을
             // 받으므로 최대값을 취한다 (#845 7절). cites·live 같은 합계 칸만 합산한다.
             "treaties" => {
@@ -5977,6 +6275,7 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
             _ => match dst.get_mut(k) {
                 Some(d) => merge_generic_value(d, v, k)?,
                 None => {
+                    validate_generic_numbers(v, k)?;
                     dst.insert(k.clone(), v.clone());
                 }
             },
@@ -6239,6 +6538,7 @@ fn merge_coverage_object(dst: &mut Map<String, Value>, src: &Map<String, Value>)
             _ => match dst.get_mut(k) {
                 Some(d) => merge_generic_value(d, v, &format!("coverage.{k}"))?,
                 None => {
+                    validate_generic_numbers(v, &format!("coverage.{k}"))?;
                     dst.insert(k.clone(), v.clone());
                 }
             },
@@ -6310,6 +6610,7 @@ fn remove_merged_outputs(ordin_out: &Path) -> Vec<String> {
 /// 개수는 샤드별 개수 합(상한)으로 두고 `<kind>_count_exact: false` 를 함께 적는다.
 fn merge_skip_kind(summaries: &[Map<String, Value>], acc: &mut Map<String, Value>, kind: &str) -> R<()> {
     let cnt_key = format!("{kind}_count");
+    let exact_key = format!("{cnt_key}_exact");
     let empty: Vec<Value> = Vec::new();
     let mut has_any = false;
     let mut exact = true;
@@ -6329,34 +6630,60 @@ fn merge_skip_kind(summaries: &[Map<String, Value>], acc: &mut Map<String, Value
             Some(other) => return Err(format!("샤드 {si} {kind} 가 목록이 아닙니다: {other}")),
         };
         let mut listed: i64 = 0;
+        let mut shard_seen: HashSet<&str> = HashSet::new();
         for x in arr {
-            let s = x
+            let item = x
                 .as_str()
                 .ok_or_else(|| format!("샤드 {si} {kind} 원소가 문자열이 아닙니다: {x}"))?;
+            if !shard_seen.insert(item) {
+                return Err(format!("샤드 {si} {kind} 목록에 중복 항목이 있습니다: {item}"));
+            }
             listed += 1;
-            if seen.insert(s.to_string()) {
-                union.push(s.to_string());
+            if seen.insert(item.to_string()) {
+                union.push(item.to_string());
             }
         }
         let cnt = match cnt_v {
-            None => listed,
+            None => {
+                // 개수 없이 상한(200)까지 실린 목록은 절단 여부를 알 수 없어 정확하다고 하지 않는다.
+                if listed >= 200 {
+                    exact = false;
+                }
+                listed
+            }
             Some(v) => as_nonneg_i64(v, &format!("샤드 {si} {cnt_key}"))?,
         };
-        if cnt != listed {
+        if cnt < listed {
+            // 개수가 목록보다 작은 입력은 모순이다. 조용히 보정하지 않고 오류로 낸다 (#865 리뷰).
+            return Err(format!(
+                "샤드 {si} {cnt_key}({cnt})가 목록 길이({listed})보다 작습니다"
+            ));
+        }
+        if cnt > listed {
             exact = false;
         }
         sum_counts = checked_add_i64(sum_counts, cnt, &cnt_key)?;
     }
     if !has_any {
+        if summaries.iter().any(|o| o.contains_key(&exact_key)) {
+            return Err(format!(
+                "{exact_key} 만 있고 {kind} 목록·{cnt_key} 가 어느 샤드에도 없습니다"
+            ));
+        }
+        acc.remove(&exact_key);
         return Ok(());
     }
-    let union_len = union.len() as i64;
-    let count = if exact { union_len } else { sum_counts.max(union_len) };
+    // exact 면 합집합 크기가 정확한 개수다. 절단됐으면 샤드별 개수 합이 상한이다
+    // (샤드마다 cnt >= listed 이므로 합은 합집합 크기보다 작아지지 않는다).
+    let count = if exact { union.len() as i64 } else { sum_counts };
     let out_arr: Vec<Value> = union.into_iter().take(200).map(Value::String).collect();
     acc.insert(kind.to_string(), Value::Array(out_arr));
     acc.insert(cnt_key.clone(), json!(count));
-    if !exact {
-        acc.insert(format!("{cnt_key}_exact"), json!(false));
+    if exact {
+        // 첫 샤드에서 복사돼 온 낡은 절단 표시를 남기지 않는다.
+        acc.remove(&exact_key);
+    } else {
+        acc.insert(exact_key, json!(false));
     }
     Ok(())
 }
@@ -6425,6 +6752,14 @@ fn merge_shard_summaries_inner(
             cov_missing,
             coverages.len()
         ));
+    }
+    for (sh, obj) in shard_names.iter().zip(summaries.iter()) {
+        validate_summary_shard(obj, sh)?;
+    }
+    for (sh, cov) in shard_names.iter().zip(coverages.iter()) {
+        if let Some(obj) = cov {
+            validate_coverage_shard(obj, sh)?;
+        }
     }
     let has_cov = cov_missing == 0;
     let covs: Vec<&Map<String, Value>> = coverages.iter().filter_map(|c| c.as_ref()).collect();
@@ -9398,15 +9733,17 @@ mod tests {
         write_bytes(&dir.join("p01/summary.json"), &indent1(&s1)).unwrap();
 
         let c0 = json!({
+            "grammar_version": "v1", "np_layer": false, "conflict_group_schema": 1,
             "units": 100,
             "parsed": 90,
-            "coverage": 0.9,
+            "coverage": 0.9, "coverage_defined": true,
             "by_unit": {"clause": {"ok": 90, "fail": 10, "rate": 0.9}}
         });
         let c1 = json!({
+            "grammar_version": "v1", "np_layer": false, "conflict_group_schema": 1,
             "units": 100,
             "parsed": 80,
-            "coverage": 0.8,
+            "coverage": 0.8, "coverage_defined": true,
             "by_unit": {"clause": {"ok": 80, "fail": 20, "rate": 0.8}}
         });
         write_bytes(&dir.join("p00/coverage.json"), &indent1(&c0)).unwrap();
@@ -9442,7 +9779,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            fs::write(sd.join("coverage.json"), format!("{{\"units\": {arts}, \"parsed\": 1, \"coverage\": 0.1, \"coverage_defined\": true, \"grammar_version\": \"v\", \"np_layer\": false}}")).unwrap();
+            fs::write(sd.join("coverage.json"), format!("{{\"units\": {arts}, \"parsed\": 1, \"coverage\": 0.1, \"coverage_defined\": true, \"grammar_version\": \"v\", \"np_layer\": false, \"conflict_group_schema\": 1}}")).unwrap();
         }
         merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
         let s = read_json(&dir.join("summary.json")).unwrap();
@@ -9828,8 +10165,8 @@ mod tests {
         });
         fs::write(dir.join("p00/summary.json"), s0.to_string()).unwrap();
         fs::write(dir.join("p01/summary.json"), s1.to_string()).unwrap();
-        let c0 = json!({"units": 10, "parsed": 8, "coverage": 0.8, "conflict_group_schema": 2});
-        let c1 = json!({"units": 10, "parsed": 6, "coverage": 0.6, "conflict_group_schema": 2});
+        let c0 = json!({"grammar_version": "v1", "np_layer": false, "units": 10, "parsed": 8, "coverage": 0.8, "coverage_defined": true, "conflict_group_schema": 2});
+        let c1 = json!({"grammar_version": "v1", "np_layer": false, "units": 10, "parsed": 6, "coverage": 0.6, "coverage_defined": true, "conflict_group_schema": 2});
         fs::write(dir.join("p00/coverage.json"), c0.to_string()).unwrap();
         fs::write(dir.join("p01/coverage.json"), c1.to_string()).unwrap();
 
@@ -10491,7 +10828,7 @@ mod tests {
             .unwrap();
             fs::write(
                 mdir.join(sh).join("coverage.json"),
-                json!({"grammar_version": "v", "units": 1, "parsed": 1, "coverage": 1.0, "coverage_defined": true, "np_layer": false}).to_string(),
+                json!({"grammar_version": "v", "units": 1, "parsed": 1, "coverage": 1.0, "coverage_defined": true, "np_layer": false, "conflict_group_schema": 1}).to_string(),
             )
             .unwrap();
         }
@@ -10516,7 +10853,7 @@ mod tests {
             .unwrap();
             fs::write(
                 odir.join(sh).join("coverage.json"),
-                json!({"grammar_version": "v", "units": 1, "parsed": 1, "coverage": 1.0, "coverage_defined": true, "np_layer": false}).to_string(),
+                json!({"grammar_version": "v", "units": 1, "parsed": 1, "coverage": 1.0, "coverage_defined": true, "np_layer": false, "conflict_group_schema": 1}).to_string(),
             )
             .unwrap();
         }
@@ -12069,6 +12406,7 @@ mod tests {
             "coverage": if units > 0 { json!(parsed as f64 / units as f64) } else { Value::Null },
             "coverage_defined": units > 0,
             "np_layer": false,
+            "conflict_group_schema": 1,
             "by_unit": {},
             "by_level": {}
         })
@@ -12598,6 +12936,237 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
+    #[test]
+    fn merge_shards_rejects_contradictory_skip_counts_and_stale_exact_flag() {
+        let dir = mk_temp_dir("merge_skip_contra");
+        // 음성: 개수가 목록보다 작으면 조용히 보정하지 않고 오류다.
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"laws": 1, "parse_failed": ["a.xml", "b.xml"], "parse_failed_count": 1}),
+            base_cov(1, 1),
+        );
+        write_shard_files(&dir, "p01", json!({"laws": 1}), base_cov(1, 1));
+        assert!(merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err());
+
+        // 음성: 한 샤드 목록 안의 중복 항목도 오류다.
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"laws": 1, "parse_failed": ["a.xml", "a.xml"], "parse_failed_count": 2}),
+            base_cov(1, 1),
+        );
+        assert!(merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err());
+
+        // 음성: count_exact 만 있고 목록·개수가 없으면 오류다.
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"laws": 1, "parse_failed_count_exact": false}),
+            base_cov(1, 1),
+        );
+        assert!(merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err());
+
+        // 양성: 첫 샤드의 낡은 count_exact=false 는 exact 병합에서 제거된다.
+        // 샤드별 표시가 서로 달라도(false vs true) generic 불리언 충돌로 죽지 않는다.
+        write_shard_files(
+            &dir,
+            "p00",
+            json!({"laws": 1, "parse_failed": ["a.xml"], "parse_failed_count": 1, "parse_failed_count_exact": false}),
+            base_cov(1, 1),
+        );
+        write_shard_files(
+            &dir,
+            "p01",
+            json!({"laws": 1, "parse_failed": ["b.xml"], "parse_failed_count": 1, "parse_failed_count_exact": true}),
+            base_cov(1, 1),
+        );
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(ms["parse_failed_count"], 2);
+        assert!(ms.get("parse_failed_count_exact").is_none(), "낡은 절단 표시가 남으면 안 됨: {ms}");
+
+        // 개수 없이 상한까지 실린 목록은 정확하다고 표시하지 않는다.
+        let big: Vec<Value> = (0..200).map(|i| json!(format!("f{i}.xml"))).collect();
+        write_shard_files(&dir, "p00", json!({"laws": 1, "parse_failed": big}), base_cov(1, 1));
+        write_shard_files(&dir, "p01", json!({"laws": 1}), base_cov(1, 1));
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(ms["parse_failed_count_exact"], json!(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_shards_rejects_negative_huge_and_unvalidated_first_shard_fields() {
+        let dir = mk_temp_dir("merge_numeric_bounds");
+        // 음성: generic 필드 음수 합산
+        write_shard_files(&dir, "p00", json!({"laws": 1, "custom_count": -1}), base_cov(1, 1));
+        write_shard_files(&dir, "p01", json!({"laws": 1, "custom_count": 5}), base_cov(1, 1));
+        assert!(merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err());
+
+        // 음성: i64 초과 u64 쌍의 f64 합산 정밀도 손실
+        let huge = (i64::MAX as u64) + 1;
+        write_shard_files(&dir, "p00", json!({"laws": 1, "custom_count": huge}), base_cov(1, 1));
+        write_shard_files(&dir, "p01", json!({"laws": 1, "custom_count": huge}), base_cov(1, 1));
+        assert!(merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err());
+
+        // 음성: 첫 샤드에만 있는 음수 필드도 검증 없이 넘어가지 않는다.
+        write_shard_files(&dir, "p00", json!({"laws": 1, "only_first": -3}), base_cov(1, 1));
+        write_shard_files(&dir, "p01", json!({"laws": 1}), base_cov(1, 1));
+        assert!(merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err());
+
+        // 음성: 단일 샤드 병합도 같은 검사를 받는다.
+        write_shard_files(&dir, "p00", json!({"laws": -1}), base_cov(1, 1));
+        assert!(merge_ordin_summaries(&dir, &["p00".into()]).is_err());
+        write_shard_files(&dir, "p00", json!({"laws": 1, "faults": {"A/x": -1}}), base_cov(1, 1));
+        assert!(merge_ordin_summaries(&dir, &["p00".into()]).is_err());
+
+        // 양성: 단일 샤드 정상 입력은 그대로 병합된다.
+        write_shard_files(&dir, "p00", json!({"laws": 2, "refs": 3}), base_cov(2, 1));
+        merge_ordin_summaries(&dir, &["p00".into()]).unwrap();
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(ms["refs"], 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_shards_requires_version_fields_in_every_coverage() {
+        let dir = mk_temp_dir("merge_version_required");
+        for field in ["grammar_version", "np_layer", "conflict_group_schema"] {
+            let mut c0 = base_cov(1, 1);
+            let mut c1 = base_cov(1, 1);
+            c0.as_object_mut().unwrap().remove(field);
+            c1.as_object_mut().unwrap().remove(field);
+            write_shard_files(&dir, "p00", json!({"laws": 1}), c0);
+            write_shard_files(&dir, "p01", json!({"laws": 1}), c1);
+            assert!(
+                merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).is_err(),
+                "전 샤드에 {field} 가 없으면 통과하면 안 됨"
+            );
+        }
+        // 양성: 전 샤드에 있으면 병합된다.
+        write_shard_files(&dir, "p00", json!({"laws": 1}), base_cov(1, 1));
+        write_shard_files(&dir, "p01", json!({"laws": 1}), base_cov(1, 1));
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_shards_handles_p100_and_realistic_producer_shapes() {
+        // 샤드 101개(p00..p100): 이름 생성·정리·형제 state 매핑이 세 자리에서도 동작한다.
+        let dir = mk_temp_dir("merge_p100");
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..=100usize {
+            let name = format!("p{i:02}");
+            write_shard_files(
+                &dir,
+                &name,
+                json!({"laws": 101, "law_articles": {format!("L{i}"): 1}, "refs": 1}),
+                base_cov(1, 1),
+            );
+            names.push(name);
+        }
+        merge_ordin_summaries(&dir, &names).unwrap();
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(ms["shards"].as_array().unwrap().len(), 101);
+        assert_eq!(ms["shards"][100], json!("p100"));
+        assert_eq!(ms["refs"], 101);
+        assert_eq!(ms["law_articles"].as_object().unwrap().len(), 101);
+        let mc = read_json(&dir.join("coverage.json")).unwrap();
+        assert_eq!(mc["units"], 101);
+        assert_eq!(
+            sibling_state_dir(&dir, "ordin_p100"),
+            Some(dir.join("ordin").join("p100"))
+        );
+        assert_eq!(
+            sibling_cache_state_dir(&dir, "prec_p100"),
+            Some(dir.join("docs").join("prec").join("p100"))
+        );
+        assert!(is_shard_dir_name("p100"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 실형상: 생산자(summary 단계·coverage 삽입 칸)가 쓰는 필드를 전부 실은 샤드 쌍.
+        let dir = mk_temp_dir("merge_realistic");
+        let summary = |law: &str, refs: i64| {
+            json!({
+                "laws": 12, "context_laws": 10,
+                "parse_failed": [], "parse_failed_count": 0,
+                "duplicate_skipped": [], "duplicate_skipped_count": 0,
+                "superseded_skipped": [], "superseded_skipped_count": 0,
+                "refs": refs, "future_articles_skipped": 1,
+                "expiry": {"targets": 2, "unmarked": 1, "skipped": {"no_date": 1}},
+                "law_articles": {law: 4},
+                "roundtrip_checked": 2, "roundtrip_ok": 2,
+                "refs_ok": refs - 1,
+                "faults": {"A/x": 1},
+                "refs_external": 1, "refs_fault": 0, "refs_unverifiable": 0,
+                "refs_ambig": 0, "junyong": 1, "check_faults": 0,
+                "detc_seen": 0, "detc_faults": 0, "detc_unreadable": 0, "detc_skipped": 0,
+                "deleg": {"edges": 1},
+                "treaty_faults": 0, "faults_total": 1,
+                "treaties": {"treaties": 3, "treaties_with_articles": 2, "treaties_contiguous": 2, "cites": 1},
+                "junyong_edges": 1
+            })
+        };
+        let coverage = |units: i64, parsed: i64| {
+            json!({
+                "grammar_version": "v1", "np_layer": true, "conflict_group_schema": 2,
+                "units": units, "parsed": parsed,
+                "coverage": parsed as f64 / units as f64, "coverage_defined": true,
+                "by_unit": {"clause": {"ok": parsed, "fail": units - parsed, "rate": parsed as f64 / units as f64}},
+                "by_level": {"law": {"ok": parsed, "fail": units - parsed, "rate": parsed as f64 / units as f64}},
+                "next_grammar_work": {"unknown_predicate_tails": [["tail", 2]]},
+                "examples": {"k": ["e1"]},
+                "law_errors": {},
+                "conflicts": 1, "resolved": 1, "abstained": 0,
+                "quantity_conflicts": 0, "definition_conflicts": 0, "farkas_conflicts": 0,
+                "typing_candidates": 1, "penalty_targets": 1,
+                "conflict_groups": 1, "group_size": {"max": 2}, "capped_pairs": 0
+            })
+        };
+        write_shard_files(&dir, "p00", summary("L1", 5), coverage(10, 8));
+        write_shard_files(&dir, "p01", summary("L2", 7), coverage(10, 6));
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(ms["refs"], 12);
+        assert_eq!(ms["refs_ok"], 10);
+        assert_eq!(ms["expiry"]["targets"], 4);
+        assert_eq!(ms["expiry"]["skipped"]["no_date"], 2);
+        assert_eq!(ms["faults"]["A/x"], 2);
+        assert_eq!(ms["treaties"]["treaties"], 3, "같은 조약 집합은 최대값");
+        assert_eq!(ms["treaties"]["cites"], 2, "cites 는 합산");
+        assert_eq!(ms["deleg"]["edges"], 2);
+        let mc = read_json(&dir.join("coverage.json")).unwrap();
+        assert_eq!(mc["units"], 20);
+        assert_eq!(mc["parsed"], 14);
+        assert_eq!(mc["conflicts"], 2);
+        assert_eq!(mc["group_size"]["max"], 4);
+        assert!((mc["coverage"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_meta_snapshot_is_taken_before_hashing_not_at_state_write() {
+        let dir = mk_temp_dir("files_meta_snapshot");
+        let xml = dir.join("law.xml");
+        fs::write(&xml, b"<law/>").unwrap();
+        let key = xml.to_string_lossy().into_owned();
+        let snapshot = sample_files_meta([key.clone()].iter());
+        let (size_before, _) = snapshot[&key];
+
+        // 빌드 중 파일이 바뀌어도 state 에 쓸 메타는 스냅샷 값이어야 한다.
+        // 새 메타에 옛 해시가 붙으면 다음 실행이 낡은 해시를 재사용한다.
+        fs::write(&xml, b"<law>changed during build</law>").unwrap();
+        let mut sha_map = IndexMap::new();
+        sha_map.insert(key.clone(), "a".repeat(64));
+        sha_map.insert("missing.xml".to_string(), "b".repeat(64));
+        let rows = files_meta_rows(&sha_map, &snapshot);
+        assert_eq!(rows.len(), 1, "스냅샷에 없는 파일은 메타를 지어내지 않는다");
+        assert_eq!(rows[0].1, size_before);
+        assert_ne!(rows[0].1, fs::metadata(&xml).unwrap().len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn buildsig_git_info_tracks_ref_dirty_and_rejects_parent_repo() {
@@ -12618,6 +13187,9 @@ mod tests {
         assert!(run(&["commit", "-q", "-m", "one"]).status.success());
         let g1 = buildsig::git_info(&repo);
         assert!(!g1.head.starts_with("unknown"), "{}", g1.head);
+        // dirty 서명은 트리 전체를 해시하므로 추적 파일이 감시 목록에 있어야
+        // 감시 경로 밖 파일만 바뀌어도 build.rs 가 다시 돈다.
+        assert!(g1.watch.contains(&repo.join("f.txt")), "{:?}", g1.watch);
         assert!(!g1.head.contains("-dirty"), "{}", g1.head);
         assert!(g1.watch.iter().any(|p| p.ends_with("HEAD")), "{:?}", g1.watch);
         // 브랜치 ref(또는 packed-refs) 감시
@@ -12626,10 +13198,19 @@ mod tests {
             "브랜치 ref 감시가 있어야 함: {:?}",
             g1.watch
         );
+        // 하위 폴더 추적 파일도 감시하고, 미추적 파일은 감시하지 않는다.
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub/g.txt"), b"g").unwrap();
+        fs::write(repo.join("untracked.txt"), b"u").unwrap();
+        let _ = run(&["add", "sub/g.txt"]);
+        assert!(run(&["commit", "-q", "-m", "add sub"]).status.success());
+        let g1b = buildsig::git_info(&repo);
+        assert!(g1b.watch.contains(&repo.join("sub/g.txt")), "{:?}", g1b.watch);
+        assert!(!g1b.watch.contains(&repo.join("untracked.txt")), "{:?}", g1b.watch);
         // 미커밋 변경은 -dirty 로 드러난다.
         fs::write(repo.join("f.txt"), b"2").unwrap();
         let g2 = buildsig::git_info(&repo);
-        assert!(g2.head.starts_with(&g1.head) && g2.head.contains("-dirty"), "{}", g2.head);
+        assert!(g2.head.starts_with(&g1b.head) && g2.head.contains("-dirty"), "{}", g2.head);
         // 커밋만 쌓여도 서명이 바뀐다.
         let _ = run(&["add", "f.txt"]);
         assert!(run(&["commit", "-q", "-m", "two"]).status.success());

@@ -243,6 +243,26 @@ pub fn git_info(repo_root: &Path) -> GitInfo {
         ));
         return info;
     }
+    // dirty 서명은 작업 트리 전체(status/diff)를 해시하므로, 감시 경로 밖 추적
+    // 파일만 바뀌어도 build.rs 가 다시 돌아야 한다. 추적 파일을 전부 감시한다.
+    // 새 파일은 git add 시 index 가 바뀌어 잡히고, 삭제는 파일 경로 감시가 잡는다.
+    match run_git(repo_root, &["ls-files", "-z"]) {
+        Ok(list) => {
+            for rel in list.split('\0').filter(|x| !x.is_empty()) {
+                if rel.contains('\n') || rel.contains('\r') || rel.contains('\u{fffd}') {
+                    info.warnings.push(format!(
+                        "추적 파일 이름({rel:?})을 cargo 감시 지시문으로 안전하게 내보낼 수 없어 감시에서 뺍니다"
+                    ));
+                    continue;
+                }
+                info.watch.push(repo_root.join(rel));
+            }
+        }
+        Err(x) => {
+            info.warnings
+                .push(format!("추적 파일 목록을 읽지 못해 dirty 서명 감시가 부분적입니다: {x}"));
+        }
+    }
     for name in ["HEAD", "index", "packed-refs"] {
         if let Some(p) = git_path(repo_root, name) {
             if p.exists() {
