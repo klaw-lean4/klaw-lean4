@@ -180,6 +180,11 @@ fn run_with(
                             while shim::group_has_live_member(pid) && Instant::now() < deadline {
                                 std::thread::sleep(Duration::from_millis(25));
                             }
+                            if shim::group_has_live_member(pid) {
+                                eprintln!(
+                                    "[경고] SIGKILL 후에도 프로세스 그룹(pgid={pid})에 생존 후손이 남아 있습니다"
+                                );
+                            }
                             return Ok(st);
                         }
                     }
@@ -191,6 +196,11 @@ fn run_with(
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while shim::group_has_live_member(pid) && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if shim::group_has_live_member(pid) {
+                        eprintln!(
+                            "[경고] SIGKILL 후에도 프로세스 그룹(pgid={pid})에 생존 후손이 남아 있습니다"
+                        );
                     }
                     return Ok(st);
                 }

@@ -157,7 +157,9 @@ _check_terminate_group() {
   _check_kill_job "$pid" TERM
   if ! _check_wait_group_gone "$pid" 0 20; then
     _check_kill_job "$pid" KILL
-    _check_wait_group_gone "$pid" 0 20 || :
+    if ! _check_wait_group_gone "$pid" 0 20; then
+      printf '[경고] SIGKILL 후에도 프로세스 그룹(pgid=%s)에 생존 후손이 남아 있습니다\n' "$pid" >&2
+    fi
   fi
 }
 
@@ -173,7 +175,9 @@ abort_pending_checks() {
     pid=${pending_pids[$i]}
     if ! _check_wait_group_gone "$pid" 0 20; then
       _check_kill_job "$pid" KILL
-      _check_wait_group_gone "$pid" 0 20 || :
+      if ! _check_wait_group_gone "$pid" 0 20; then
+        printf '[경고] SIGKILL 후에도 프로세스 그룹(pgid=%s)에 생존 후손이 남아 있습니다\n' "$pid" >&2
+      fi
     fi
     wait "$pid" 2>/dev/null || :
     rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
