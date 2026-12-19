@@ -6,9 +6,9 @@ resolver = "2"
 # 크레이트마다 따로 적으면 워크스페이스 전체 빌드와 `-p <크레이트>` 빌드에서 피처 통합 결과가
 # 달라져, 같은 소스가 빌드 경로에 따라 다른 JSON·정규식 의미로 빌드된다.
 [workspace.dependencies]
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
-klaw-norm = { git = "https://github.com/klaw-lean4/klaw-verify", tag = "v0.1.0" }
-ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
+klaw-norm = { git = "https://github.com/klaw-lean4/klaw-verify", tag = "v0.1.1" }
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 chrono = "0.4"
 flate2 = "1"
 indexmap = { version = "2", features = ["serde"] }
