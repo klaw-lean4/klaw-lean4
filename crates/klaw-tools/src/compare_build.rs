@@ -347,30 +347,97 @@ pub fn compare(old: &Path, new: &Path) -> (usize, usize, Vec<String>) {
     (common, files_compared, bad)
 }
 
+fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
+    let a = walk(old);
+    let b = walk(new);
+    let mut diffs = Vec::new();
+    let mut compared = 0usize;
+    let keys: BTreeSet<&PathBuf> = a.entries.keys().chain(b.entries.keys()).collect();
+    for k in keys {
+        match (a.entries.get(k), b.entries.get(k)) {
+            (Some(Kind::File), Some(Kind::File)) => {
+                compared += 1;
+                let pa = old.join(k);
+                let pb = new.join(k);
+                let (Ok(mut fa), Ok(mut fb)) = (File::open(&pa), File::open(&pb)) else {
+                    diffs.push(format!("READ_ERR {}", k.display()));
+                    continue;
+                };
+                let mut ba = [0u8; 64 * 1024];
+                let mut bb = [0u8; 64 * 1024];
+                loop {
+                    let na = fa.read(&mut ba).unwrap_or(0);
+                    let nb = fb.read(&mut bb).unwrap_or(0);
+                    if na != nb || ba[..na] != bb[..nb] {
+                        diffs.push(format!("DIFF {}", k.display()));
+                        break;
+                    }
+                    if na == 0 {
+                        break;
+                    }
+                }
+            }
+            (Some(ka), Some(kb)) if ka == kb => {}
+            (Some(_), None) => diffs.push(format!("ONLY_OLD {}", k.display())),
+            (None, Some(_)) => diffs.push(format!("ONLY_NEW {}", k.display())),
+            _ => diffs.push(format!("TYPE_DIFF {}", k.display())),
+        }
+    }
+    (compared, diffs)
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("-h")
         || args.first().map(String::as_str) == Some("--help")
     {
-        println!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
+        println!("usage: klaw-tools compare-build [--strict-bytes] OLD_OUT NEW_OUT");
         // -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
         return if args.len() == 1 { 0 } else { 2 };
     }
-    if args.len() != 2 {
-        eprintln!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
+    let strict_bytes = args.first().map(String::as_str) == Some("--strict-bytes");
+    let paths = if strict_bytes { &args[1..] } else { args };
+    if paths.len() != 2 {
+        eprintln!("usage: klaw-tools compare-build [--strict-bytes] OLD_OUT NEW_OUT");
         return 2;
     }
-    for path in args {
+    for path in paths {
         if !Path::new(path).is_dir() {
             eprintln!("compare-build: 디렉터리가 없음: {path}");
             return 2;
         }
     }
-    let (_common, files_compared, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
+    let old_p = Path::new(&paths[0]);
+    let new_p = Path::new(&paths[1]);
+    if strict_bytes {
+        if let (Ok(co), Ok(cn)) = (fs::canonicalize(old_p), fs::canonicalize(new_p)) {
+            if co == cn {
+                eprintln!("compare-build: 동일 디렉터리 자기 비교는 금지됩니다 (INV-03): {}", paths[0]);
+                return 2;
+            }
+        }
+        let (files_compared, bad) = compare_strict_bytes(old_p, new_p);
+        if files_compared == 0 && bad.is_empty() {
+            eprintln!("compare-build: 비교할 빌드 산출물이 없음: {}, {}", paths[0], paths[1]);
+            return 2;
+        }
+        for b in &bad {
+            println!("{b}");
+        }
+        println!("{files_compared} files compared (strict-bytes), {} differences", bad.len());
+        return if bad.is_empty() {
+            println!("SAME");
+            0
+        } else {
+            println!("DIFFERENT");
+            1
+        };
+    }
+    let (_common, files_compared, bad) = compare(old_p, new_p);
     // 빈 디렉터리·링크만 공통이면 파일 비교가 0건이라 SAME 으로 통과하지 않는다 (INV-03).
     if files_compared == 0 && bad.is_empty() {
         eprintln!(
             "compare-build: 비교할 빌드 산출물이 없음: {}, {}",
-            args[0], args[1]
+            paths[0], paths[1]
         );
         return 2;
     }
@@ -426,6 +493,36 @@ mod tests {
         let (common, _, bad) = compare(&a, &b);
         assert_eq!(common, 3, "state.json·sem/·sem/001.jsonl");
         assert!(bad.is_empty(), "unexpected diffs: {bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_strict_bytes_rejects_self_compare_and_single_byte_diff() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_strict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("out.jsonl"), "hello\n").unwrap();
+        fs::write(b.join("out.jsonl"), "hello\n").unwrap();
+
+        // 동일 디렉터리 자기 비교 차단 (INV-03)
+        assert_eq!(
+            run(&["--strict-bytes".into(), a.to_string_lossy().into_owned(), a.to_string_lossy().into_owned()]),
+            2
+        );
+        // 바이트 동일 통과
+        assert_eq!(
+            run(&["--strict-bytes".into(), a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]),
+            0
+        );
+        // 1바이트 차이 즉시 실패
+        fs::write(b.join("out.jsonl"), "hellO\n").unwrap();
+        assert_eq!(
+            run(&["--strict-bytes".into(), a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]),
+            1
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
