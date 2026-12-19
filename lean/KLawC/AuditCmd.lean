@@ -76,11 +76,14 @@ elab tk:"#audit_axioms" : command => do
     else
       pure false
     if !isStdMod then
-      if let some md := env.header.moduleData[i]? then
+      match env.header.moduleData[i]? with
+      | some md =>
         for nm in md.constNames do
           if !seen.contains nm then
             seen := seen.insert nm
             names := names.push nm
+      | none =>
+        throwError m!"axiom audit FAILED: missing moduleData for {modName}"
   names := env.constants.foldStage2 (fun acc nm _ =>
     if !seen.contains nm then acc.push nm else acc) names
   for name in names do

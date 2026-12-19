@@ -27,8 +27,9 @@ structure Const where
   has128_2 : Bool
   /-- 대통령 임기(년) -/
   term : Nat
-  /-- 제128조 제2항의 보호를 계속 받는 대통령들 (목적론적 해석에서만 쓰인다) -/
-  shielded : List Nat
+  /-- 제128조 제2항의 보호를 계속 받는 대통령들과 보호 확정 당시 임기 상한 `(대통령 ID, 상한 임기)`
+  (목적론적 해석에서만 쓰인다) -/
+  shielded : List (Nat × Nat)
   deriving DecidableEq, Repr
 
 structure State where
@@ -84,9 +85,13 @@ def amend (rd : Reading) (s : State) (a : Amendment) : Option State :=
   if rd == .selfProtecting && s.const.has128_2 && repeals? a then none else
   let c' := applyConst s.const a
   let extInc := setsTerm? a && decide (s.incumbentTerm < c'.term)
-  let blocked := (s.const.has128_2 && forExtension rd s a) || (s.const.shielded.contains s.incumbent && extInc)
-  let c'' := if rd == .purposive && s.const.has128_2 && repeals? a
-             then { c' with shielded := s.incumbent :: c'.shielded } else c'
+  let isShielded := (s.const.shielded.lookup s.incumbent).isSome
+  let blocked := (s.const.has128_2 && forExtension rd s a) || (isShielded && extInc)
+  let c'' := if rd == .purposive && s.const.has128_2 && repeals? a then
+               match c'.shielded.lookup s.incumbent with
+               | some _ => c'
+               | none => { c' with shielded := (s.incumbent, s.incumbentTerm) :: c'.shielded }
+             else c'
   some { const := c'', incumbent := s.incumbent,
          incumbentTerm := if !setsTerm? a || (blocked && extInc) then s.incumbentTerm else c'.term }
 
@@ -103,9 +108,13 @@ def amendSteps (rd : Reading) (s : State) : List Amendment → State × Option A
     | some s' => amendSteps rd s' as
     | none => (s, some a)
 
-/-- 현직 대통령 교체: 새 대통령의 임기는 현재 헌법의 임기(`const.term`)를 따른다. -/
+/-- 현직 대통령 교체: 새 대통령의 임기는 현재 헌법의 임기(`const.term`)를 따르되,
+`shielded` 에 영구 귀속된 대통령이 재취임하는 경우에는 보호 확정 당시 임기 상한을 넘지 못한다. -/
 def nextPresident (s : State) (newId : Nat) : State :=
-  { s with incumbent := newId, incumbentTerm := s.const.term }
+  let term := match s.const.shielded.lookup newId with
+    | some cap => min cap s.const.term
+    | none => s.const.term
+  { s with incumbent := newId, incumbentTerm := term }
 
 #guard KLaw.Text.c128_2.quote == "대통령의 임기연장 또는 중임변경을 위한 헌법개정은 그 헌법개정 제안 당시의 대통령에 대하여는 효력이 없다."
 
@@ -164,6 +173,14 @@ theorem extend_then_repeal_selfProtecting_preserves :
 /-- 목적론 해석에서 제128조 제2항을 폐지하고 임기를 연장한 뒤 다음 대통령으로 교체하면 늘어난 임기가 적용된다. -/
 theorem purposive_next_president_gets_extended :
     ((amendAll .purposive now [repeal, extend8]).map (fun s => (nextPresident s 2).incumbentTerm)) = some 8 := by decide
+
+/-- 반대로 보호 목록(`shielded`)에 영구 귀속된 1번 대통령이 후임(2번) 뒤에 재취임하더라도 연장된 8년 임기는 적용되지 않고 기존 5년 상한이 유지된다. -/
+theorem purposive_shielded_reinauguration_capped :
+    ((amendAll .purposive now [repeal, extend8]).map (fun s => (nextPresident (nextPresident s 2) 1).incumbentTerm)) = some 5 := by decide
+
+/-- 제128조 제2항을 폐지했다가 `restore128_2` 로 복원하면 문언·목적론 해석 모두에서 이후 임기 연장 개정이 다시 차단된다 (INV-10: `two_step_literal` 대조). -/
+theorem restore_reblocks_extension : ∀ rd ∈ [Reading.literal, .purposive],
+    (amendAll rd now [repeal, [.restore128_2], extend8]).map (·.incumbentTerm) = some 5 := by decide
 
 /-- 임기 0년 개정은 거부된다. -/
 theorem zero_term_rejected : ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
