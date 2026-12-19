@@ -3915,81 +3915,131 @@ mod tests {
 
     #[test]
     fn corpus_sync_preserves_out_of_block_495_notes_1010() {
-        // Positive 1: 실제 KO·EN README는 495 NOTE를 생성 블록 밖에 둔다
-        // (실제 파일에는 구 details 슬롯이 없어 생성기 왕복은 합성 fixture로 검증한다).
+        // Positive 1: 실제 KO·EN README는 495 NOTE와 배지 수치 설명을 생성 블록 밖에 둔다.
+        // 날짜·수치 리터럴이 아니라 고정 문구의 위치로 단언해 코퍼스 재분석 뒤에도 불변식을 지킨다.
+        // (실제 파일에는 구 details 슬롯이 없어 생성기 왕복은 합성 fixture로 검증한다.)
         let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let ko = fs::read_to_string(repo.join("README.md")).unwrap();
-        assert!(ko.contains("> 아래 수치는 2026-12-12 코퍼스 재분석 기준입니다."));
-        assert!(ko.contains("495건 차이는"));
-        assert!(ko.contains("duplicate_skipped"));
+        let ko_start = ko.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
         let ko_end = ko.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(ko_start < ko_end, "KO report markers out of order");
+        let ko_block = &ko[ko_start..ko_end];
         let ko_note = ko
-            .find("> 아래 수치는 2026-12-12 코퍼스 재분석 기준입니다.")
-            .unwrap();
+            .find("코퍼스 재분석 기준입니다.")
+            .expect("KO 495 NOTE lead sentence missing");
         assert!(
             ko_end < ko_note,
             "KO 495 NOTE must stay outside the generated block"
         );
         assert!(
-            !ko[..ko_end].contains("495건 차이"),
+            !ko_block.contains("코퍼스 재분석 기준입니다."),
             "KO generated block must not carry the hand-written 495 note"
+        );
+        let ko_badge = ko
+            .find("상단 배지의 ")
+            .expect("KO badge explanation missing");
+        assert!(
+            ko_end < ko_badge,
+            "KO badge explanation must stay outside the generated block"
+        );
+        assert!(
+            !ko_block.contains("상단 배지의 "),
+            "KO generated block must not carry the hand-written badge explanation"
         );
 
         let en = fs::read_to_string(repo.join("README.en.md")).unwrap();
-        assert!(en.contains("> The figures below are as of the 2026-12-12 corpus reanalysis."));
-        assert!(en.contains("495-item gap"));
-        assert!(en.contains("duplicate_skipped"));
+        let en_start = en.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
         let en_end = en.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(en_start < en_end, "EN report markers out of order");
+        let en_block = &en[en_start..en_end];
         let en_note = en
-            .find("> The figures below are as of the 2026-12-12 corpus reanalysis.")
-            .unwrap();
+            .find("> The figures below are as of the ")
+            .expect("EN 495 NOTE lead sentence missing");
         assert!(
             en_end < en_note,
             "EN 495 NOTE must stay outside the generated block"
         );
         assert!(
-            !en[..en_end].contains("495-item gap"),
+            !en_block.contains("> The figures below are as of the "),
             "EN generated block must not carry the hand-written 495 note"
         );
+        let en_badge = en.find("The top badge ").expect("EN badge explanation missing");
+        assert!(
+            en_end < en_badge,
+            "EN badge explanation must stay outside the generated block"
+        );
+        assert!(
+            !en_block.contains("The top badge "),
+            "EN generated block must not carry the hand-written badge explanation"
+        );
 
-        // Positive 2: 블록 밖에 둔 NOTE는 sync 후에도 그대로 남는다.
+        // Positive 2: 블록 밖에 둔 NOTE(배지 설명 포함)는 sync 후에도 그대로 남고,
+        // 같은 입력으로 다시 재생성하면 내용이 같아 diff가 비어 있다.
         let root = temp_dir("1010-positive");
         let out = make_synthetic_corpus(&root);
         let snap = snapshot_dir(&root, "2026-12-09");
 
         let en_path = root.join("README.en.md");
+        let en_note_text = "The figures below are as of the 2026-12-12 corpus reanalysis. The top badge `350,952` reflects statutes &amp; administrative rules, while `1,697,751` adds `1,346,799` across sharded ordinance runs. The 495-item gap reflects duplicate-ID skips (`duplicate_skipped`).";
         let en_fixture = en_readme().replace(
             "<!-- AUTO_CORPUS_REPORT_END -->\n",
-            "<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!NOTE]\n> The figures below are as of the 2026-12-12 corpus reanalysis. The 495-item gap reflects duplicate-ID skips (`duplicate_skipped`).\n",
+            &format!("<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!NOTE]\n> {en_note_text}\n"),
+        );
+        assert!(
+            en_fixture.contains(en_note_text),
+            "EN NOTE fixture was not injected"
         );
         fs::write(&en_path, en_fixture).unwrap();
         assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
         let en_got = fs::read_to_string(&en_path).unwrap();
         assert!(
+            en_got.contains("The top badge `350,952` reflects statutes &amp; administrative rules"),
+            "EN badge explanation outside the block must survive sync"
+        );
+        assert!(
             en_got.contains("The 495-item gap reflects duplicate-ID skips (`duplicate_skipped`)."),
             "EN NOTE outside the block must survive sync"
         );
-        assert!(
-            en_got.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap()
-                < en_got.find("The 495-item gap").unwrap()
+        let en_got_end = en_got.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(en_got_end < en_got.find("The top badge ").unwrap());
+        assert!(en_got_end < en_got.find("The 495-item gap").unwrap());
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            en_got,
+            fs::read_to_string(&en_path).unwrap(),
+            "regenerating the same EN fixture must leave an empty diff"
         );
 
         let ko_path = root.join("README.md");
+        let ko_note_text = "아래 수치는 2026-12-12 코퍼스 재분석 기준입니다. 상단 배지의 `350,952`는 법령·행정규칙 몫이고, `1,697,751`은 자치법규 분할 실행 감사분이다. 495건 차이는 `duplicate_skipped` 때문이다.";
         let ko_fixture = ko_readme().replace(
             "<!-- AUTO_CORPUS_REPORT_END -->\n",
-            "<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!NOTE]\n> 아래 수치는 2026-12-12 코퍼스 재분석 기준입니다. 495건 차이는 `duplicate_skipped` 때문이며, 상단 배지의 `350,952`는 법령·행정규칙 몫이다.\n",
+            &format!("<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!NOTE]\n> {ko_note_text}\n"),
+        );
+        assert!(
+            ko_fixture.contains(ko_note_text),
+            "KO NOTE fixture was not injected"
         );
         fs::write(&ko_path, ko_fixture).unwrap();
         assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
         let ko_got = fs::read_to_string(&ko_path).unwrap();
         assert!(
+            ko_got.contains("상단 배지의 `350,952`는 법령·행정규칙 몫"),
+            "KO badge explanation outside the block must survive sync"
+        );
+        assert!(
             ko_got.contains("495건 차이는 `duplicate_skipped` 때문"),
             "KO NOTE outside the block must survive sync"
         );
-        assert!(
-            ko_got.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap()
-                < ko_got.find("495건 차이").unwrap()
+        let ko_got_end = ko_got.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(ko_got_end < ko_got.find("상단 배지의 ").unwrap());
+        assert!(ko_got_end < ko_got.find("495건 차이").unwrap());
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            ko_got,
+            fs::read_to_string(&ko_path).unwrap(),
+            "regenerating the same KO fixture must leave an empty diff"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -4002,10 +4052,18 @@ mod tests {
         let snap = snapshot_dir(&root, "2026-12-09");
 
         let en_path = root.join("README.en.md");
+        let en_manual = "The 495-item gap between analyzed statutes and catalog items reflects duplicate-ID skips.";
         let en_fixture = en_readme().replace(
             "<!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->",
-            "<!-- AUTO_CORPUS_REPORT_START -->\nThe 495-item gap between analyzed statutes and catalog items reflects duplicate-ID skips.\n<!-- AUTO_CORPUS_REPORT_END -->",
+            &format!("<!-- AUTO_CORPUS_REPORT_START -->\n{en_manual}\n<!-- AUTO_CORPUS_REPORT_END -->"),
         );
+        // 사전조건: 수기 문장이 실제로 생성 블록 안에 들어갔는지 확인한다(치환 no-op의 공허 통과 방지).
+        let en_start = en_fixture.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
+        let en_manual_at = en_fixture
+            .find(en_manual)
+            .expect("EN handwritten sentence was not injected");
+        let en_end = en_fixture.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(en_start < en_manual_at && en_manual_at < en_end);
         fs::write(&en_path, en_fixture).unwrap();
         assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
         let en_got = fs::read_to_string(&en_path).unwrap();
@@ -4016,10 +4074,17 @@ mod tests {
         assert!(en_got.contains("Unfulfilled delegation and statutory-reservation counts are mechanical candidates, not legal defects."));
 
         let ko_path = root.join("README.md");
+        let ko_manual = "수기 문장: 495건 차이는 duplicate_skipped 때문이며, 상단 배지의 `350,952`는 법령·행정규칙 몫이다.";
         let ko_fixture = ko_readme().replace(
             "<!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->",
-            "<!-- AUTO_CORPUS_REPORT_START -->\n수기 문장: 495건 차이는 duplicate_skipped 때문이며, 상단 배지의 `350,952`는 법령·행정규칙 몫이다.\n<!-- AUTO_CORPUS_REPORT_END -->",
+            &format!("<!-- AUTO_CORPUS_REPORT_START -->\n{ko_manual}\n<!-- AUTO_CORPUS_REPORT_END -->"),
         );
+        let ko_start = ko_fixture.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
+        let ko_manual_at = ko_fixture
+            .find(ko_manual)
+            .expect("KO handwritten sentence was not injected");
+        let ko_end = ko_fixture.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(ko_start < ko_manual_at && ko_manual_at < ko_end);
         fs::write(&ko_path, ko_fixture).unwrap();
         assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
         let ko_got = fs::read_to_string(&ko_path).unwrap();
