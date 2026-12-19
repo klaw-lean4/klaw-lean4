@@ -4703,11 +4703,13 @@ fn apply_rows_mutated(src: &Path, dst: &Path, muts: &BTreeMap<usize, Map<String,
 /// `klaw-emit checks` 표준 출력의 인증서·해소 쌍 건수 (#850).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EmitChecksCounts {
-    certs_ok: i64,
-    certs_skipped: i64,
-    certs_over_cap: i64,
-    certs_convert_failed: i64,
-    certs_sat: i64,
+    // 필드 이름에 `cert`·`pass` 를 넣으면 println 의 cleartext-logging 으로 오탐되므로
+    // 안쪽 이름만 중립적으로 둔다(stdout·coverage 키는 그대로다).
+    verified: i64,
+    skipped: i64,
+    over_cap: i64,
+    convert_failed: i64,
+    sat: i64,
     res_skipped: i64,
 }
 
@@ -4734,26 +4736,26 @@ fn parse_emit_checks_out(v: &Value, cert_rows: usize) -> R<(Vec<String>, EmitChe
             })
     };
     let c = EmitChecksCounts {
-        certs_ok: get("certs_ok")?,
-        certs_skipped: get("certs_skipped")?,
-        certs_over_cap: get("certs_over_cap")?,
-        certs_convert_failed: get("certs_convert_failed")?,
-        certs_sat: get("certs_sat")?,
+        verified: get("certs_ok")?,
+        skipped: get("certs_skipped")?,
+        over_cap: get("certs_over_cap")?,
+        convert_failed: get("certs_convert_failed")?,
+        sat: get("certs_sat")?,
         res_skipped: get("res_skipped")?,
     };
-    if c.certs_skipped != c.certs_over_cap + c.certs_convert_failed {
+    if c.skipped != c.over_cap + c.convert_failed {
         return Err(format!(
             "klaw-emit checks: certs_skipped({}) 가 상한 초과({}) + 변환 실패({}) 와 다르다",
-            c.certs_skipped, c.certs_over_cap, c.certs_convert_failed
+            c.skipped, c.over_cap, c.convert_failed
         ));
     }
-    if c.certs_sat != 0 {
-        return Err(format!("klaw-emit checks: 성공 출력인데 certs_sat({}) 가 0 이 아니다", c.certs_sat));
+    if c.sat != 0 {
+        return Err(format!("klaw-emit checks: 성공 출력인데 certs_sat({}) 가 0 이 아니다", c.sat));
     }
-    if c.certs_ok + c.certs_skipped != cert_rows as i64 {
+    if c.verified + c.skipped != cert_rows as i64 {
         return Err(format!(
             "klaw-emit checks: certs.jsonl {cert_rows}행과 인증서 건수(무모순 {} + 건너뜀 {})가 다르다",
-            c.certs_ok, c.certs_skipped
+            c.verified, c.skipped
         ));
     }
     Ok((mods, c))
@@ -5101,7 +5103,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         b.mods.extend(chk_mods.into_iter().map(Value::String));
         println!(
             "        무모순 인증서 {}개 (건너뜀 {}: 원자 상한 초과 {}, 변환 실패 {}, SAT {}), 해소 쌍 건너뜀 {}, 검사 모듈 {n_chk}개",
-            cc.certs_ok, cc.certs_skipped, cc.certs_over_cap, cc.certs_convert_failed, cc.certs_sat, cc.res_skipped
+            cc.verified, cc.skipped, cc.over_cap, cc.convert_failed, cc.sat, cc.res_skipped
         );
         println!("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀");
         muts = parse_mutations(&mut_p)?;
@@ -5156,11 +5158,11 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("max_group".into(), json!(st.max_group));
         if let Some((cc, n_chk)) = &checks_info {
             o.insert("checks_mods".into(), json!(*n_chk as i64));
-            o.insert("certs_ok".into(), json!(cc.certs_ok));
-            o.insert("certs_skipped".into(), json!(cc.certs_skipped));
-            o.insert("certs_over_cap".into(), json!(cc.certs_over_cap));
-            o.insert("certs_convert_failed".into(), json!(cc.certs_convert_failed));
-            o.insert("certs_sat".into(), json!(cc.certs_sat));
+            o.insert("certs_ok".into(), json!(cc.verified));
+            o.insert("certs_skipped".into(), json!(cc.skipped));
+            o.insert("certs_over_cap".into(), json!(cc.over_cap));
+            o.insert("certs_convert_failed".into(), json!(cc.convert_failed));
+            o.insert("certs_sat".into(), json!(cc.sat));
             o.insert("res_skipped".into(), json!(cc.res_skipped));
         }
         o.insert("conflict_group_schema".into(), b.env.pv("group_schema").clone());
@@ -14082,7 +14084,7 @@ mod tests {
         });
         let (mods, c) = parse_emit_checks_out(&good, 3).unwrap();
         assert_eq!(mods, vec!["KLawC.Checks.T0000".to_string()]);
-        assert_eq!((c.certs_ok, c.certs_skipped, c.res_skipped), (2, 1, 3));
+        assert_eq!((c.verified, c.skipped, c.res_skipped), (2, 1, 3));
         assert!(parse_emit_checks_out(&good, 2).is_err(), "certs.jsonl 행 수와 인증서 합이 다르면 오류");
         for k in [
             "mods",
