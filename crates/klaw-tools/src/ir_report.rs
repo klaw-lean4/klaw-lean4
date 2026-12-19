@@ -2824,6 +2824,7 @@ mod tests {
 
     #[test]
     fn render_shows_expanded_doc_groups_details_samples_and_clean_summary() {
+        let _sg_iso = sensitive_guard::isolate_local_patterns();
         let dir = std::env::temp_dir().join(format!("klaw_ir_rep_expanded_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data")).unwrap();

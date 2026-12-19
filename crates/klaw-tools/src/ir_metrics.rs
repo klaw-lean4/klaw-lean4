@@ -1652,6 +1652,7 @@ mod tests {
 
     #[test]
     fn collect_corpus_samples_is_order_independent_and_scrubs_sensitive_quotes() {
+        let _sg_iso = sensitive_guard::isolate_local_patterns();
         let dir1 = std::env::temp_dir().join(format!("klaw_ir_samp1_{}", std::process::id()));
         let dir2 = std::env::temp_dir().join(format!("klaw_ir_samp2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir1);
@@ -1743,6 +1744,7 @@ mod tests {
 
     #[test]
     fn farkas_conflicts_included_in_metrics_samples_and_findings_619() {
+        let _sg_iso = sensitive_guard::isolate_local_patterns();
         let dir = std::env::temp_dir().join(format!("klaw_ir_farkas_619_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let law_dir = dir.join("law");
