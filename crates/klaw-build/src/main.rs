@@ -2654,10 +2654,19 @@ fn lean_artifacts_ready(out: &Path, cov: &Map<String, Value>) -> bool {
     let Some(sym_o) = sym_v.as_object() else { return false };
     let sym_table = |m: Option<&Value>| -> Option<usize> {
         let o = m?.as_object()?;
-        for (i, (k, v)) in o.iter().enumerate() {
+        // JSON 객체 키 순서는 의미가 없으므로 열거 순서가 아니라 키 집합이
+        // 정확히 0..n-1(표준 십진 표기)인지 대조한다 (#856).
+        let mut keys: Vec<u64> = Vec::with_capacity(o.len());
+        for (k, v) in o {
+            let i: u64 = k.parse().ok()?;
             if *k != i.to_string() || v.is_null() {
                 return None;
             }
+            keys.push(i);
+        }
+        keys.sort_unstable();
+        if keys.iter().enumerate().any(|(i, &k)| k != i as u64) {
+            return None;
         }
         Some(o.len())
     };
@@ -2720,11 +2729,15 @@ fn lean_artifacts_ready(out: &Path, cov: &Map<String, Value>) -> bool {
     // 가장 큰 버킷 키 ≤ max_group, 충돌이 있으면 비어 있을 수 없다 (#856).
     let Some(gs) = cov.get("group_size").and_then(Value::as_object) else { return false };
     let mut gs_max: Option<u64> = None;
+    let mut gs_any_pos = false;
     for (k, v) in gs {
         let Ok(b) = k.parse::<u64>() else { return false };
-        if v.as_i64().filter(|&n| n >= 0).is_none() {
+        // "02"·"+2" 같은 비표준 키는 같은 버킷을 두 번 가리켜 한쪽을 가릴 수 있다 (#856).
+        if *k != b.to_string() {
             return false;
         }
+        let Some(n) = v.as_i64().filter(|&n| n >= 0) else { return false };
+        gs_any_pos |= n > 0;
         gs_max = Some(gs_max.map_or(b, |m| m.max(b)));
     }
     if (g("max_group") > 0) != !gs.is_empty() {
@@ -2733,7 +2746,7 @@ fn lean_artifacts_ready(out: &Path, cov: &Map<String, Value>) -> bool {
     if gs_max.is_some_and(|b| b > g("max_group") as u64) {
         return false;
     }
-    if cov_conflicts > 0 && gs.is_empty() {
+    if cov_conflicts > 0 && !gs_any_pos {
         return false;
     }
     // KLawC.lean: 핵심 모듈과 샤드 모듈 S000..S{n-1} 을 정확히 한 번씩 import 하고, 샤드 파일이 있다.
@@ -2779,6 +2792,25 @@ fn lean_artifacts_ready(out: &Path, cov: &Map<String, Value>) -> bool {
     shard_names.sort();
     shard_names.dedup();
     if shard_names.len() as i64 != n_shards {
+        return false;
+    }
+    // Shards/*.lean 디렉터리에도 낡은 샤드 파일이 남아 있으면 안 된다. 생산자는
+    // 확정 시 낡은 샤드를 지우므로, import 집합과 파일 개수가 어긋나면 절단·잔재다 (#856).
+    let sdir = lean.join("KLawC").join("Shards");
+    let mut n_shard_files = 0i64;
+    match fs::read_dir(&sdir) {
+        Ok(rd) => {
+            for ent in rd {
+                let Ok(ent) = ent else { return false };
+                if ent.path().extension().and_then(|e| e.to_str()) == Some("lean") {
+                    n_shard_files += 1;
+                }
+            }
+        }
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    if n_shard_files != n_shards {
         return false;
     }
     // 샤드 본체가 import 하는 KLawC.Checks.* 모듈이 Checks/*.lean 디렉터리와 같은 집합인지
@@ -2963,14 +2995,19 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         if pt.values().any(|v| v.as_i64().filter(|&n| n >= 0).is_none()) || (exp_pen_rows > 0 && pt.is_empty()) {
             return false;
         }
-        // group_size: 숫자 버킷 키 → 0 이상 정수 지도. 충돌이 있으면 비어 있을 수 없다 (#856).
+        // group_size: 표준 십진 버킷 키 → 0 이상 정수 지도. 충돌이 있으면
+        // 비어 있거나 전부 0일 수 없고, "02" 같은 비표준 키로 버킷을 가릴 수 없다 (#856).
         let Some(gs) = cov.get("group_size").and_then(Value::as_object) else { return false };
+        let mut gs_any_pos = false;
         for (k, v) in gs {
-            if k.parse::<u64>().is_err() || v.as_i64().filter(|&n| n >= 0).is_none() {
+            let Ok(b) = k.parse::<u64>() else { return false };
+            if *k != b.to_string() {
                 return false;
             }
+            let Some(n) = v.as_i64().filter(|&n| n >= 0) else { return false };
+            gs_any_pos |= n > 0;
         }
-        if csum > 0 && gs.is_empty() {
+        if csum > 0 && !gs_any_pos {
             return false;
         }
         if !no_lean && !lean_artifacts_ready(out, &cov) {
@@ -12685,6 +12722,8 @@ mod tests {
         // 낡은 검사 파일 1개 + 누락 1개가 개수 대조를 통과해도 샤드 import 와 대조해 거부한다.
         fs::write(dir.join("lean/KLawC.lean"), klawc("import KLawC.Shards.S000\n")).unwrap();
         write_cov(&cov_sh(1));
+        assert!(!outputs_ready(&dir, false, false, false), "import 되지 않은 낡은 S001 샤드 파일 거부");
+        fs::remove_file(dir.join("lean/KLawC/Shards/S001.lean")).unwrap();
         fs::rename(dir.join("lean/KLawC/Checks/T0000.lean"), dir.join("lean/KLawC/Checks/T9999.lean")).unwrap();
         assert!(!outputs_ready(&dir, false, false, false), "낡은 검사 파일이 누락 모듈을 상쇄하지 못한다");
         fs::remove_file(dir.join("lean/KLawC/Checks/T9999.lean")).unwrap();
@@ -12706,8 +12745,29 @@ mod tests {
         assert!(!outputs_ready(&dir, false, false, false), "가장 큰 버킷 키가 max_group 을 넘으면 거부");
         cov_bad(json!({"group_size": {"1": 1}, "max_group": 0}));
         assert!(!outputs_ready(&dir, false, false, false), "max_group 0 인데 group_size 가 차 있으면 거부");
+        // 비표준 키("01")는 같은 버킷을 가리키는 중복 키와 함께 거부한다 (#856).
+        cov_bad(json!({"group_size": {"01": 1}}));
+        assert!(!outputs_ready(&dir, false, false, false), "group_size 비표준 키 거부");
+        cov_bad(json!({"group_size": {"1": 1, "01": 1}}));
+        assert!(!outputs_ready(&dir, false, false, false), "group_size 중복 버킷 키 거부");
+        // 충돌이 있는데 분포가 전부 0이면 절단이다.
+        cov_bad(json!({"group_size": {"1": 0}}));
+        assert!(!outputs_ready(&dir, false, false, false), "충돌이 있는데 group_size 가 전부 0이면 거부");
         write_cov(&good_cov);
         assert!(outputs_ready(&dir, false, false, false), "집계 지도 원복");
+
+        // 심볼 표 키 순서는 JSON 의미가 없으므로 뒤섞인 순서도 정상이다 (#856).
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"1\": \"q\", \"0\": \"p\"}, \"acts\": {\"0\": \"a\"}}").unwrap();
+        assert!(outputs_ready(&dir, false, false, false), "심볼 키 순서가 뒤섞여도 통과");
+        fs::write(dir.join("check_symbols.json"), b"{\"atoms\": {\"00\": \"p\"}, \"acts\": {\"0\": \"a\"}}").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "심볼 비표준 키 거부");
+        fs::write(dir.join("check_symbols.json"), &sym_good).unwrap();
+
+        // import 되지 않은 낡은 샤드 파일이 남아 있으면 거부한다 (#856).
+        fs::write(dir.join("lean/KLawC/Shards/S999.lean"), b"import KLawC.Core\n").unwrap();
+        assert!(!outputs_ready(&dir, false, false, false), "낡은 샤드 파일 잔재 거부");
+        fs::remove_file(dir.join("lean/KLawC/Shards/S999.lean")).unwrap();
+        assert!(outputs_ready(&dir, false, false, false), "낡은 샤드 제거 후 통과");
 
         // W(과태료) 모듈만 있는 빌드는 checks_mods>0 이어도 두 심볼 표가 빈 객체일 수 있다.
         let conflicts_bak = fs::read(dir.join("conflicts.jsonl")).unwrap();
