@@ -4,6 +4,7 @@
 > 이 저장소에서 Python 파이프라인(`ksem/*.py`, `klaw_build_py.py`, `scripts/compare_build.py`, `tests/test_rust_pipeline.py`)은 퇴역했습니다.
 > 현재 이 크레이트는 `crates/klaw-build`에 있으며, `cargo build --release -p klaw-build`로 빌드합니다.
 > 아래의 Python 비교 기록과 경로(`ksem/klawc.py`, `rust/klaw-build/`)는 이관 당시(`#180`)의 설계·동등성 근거를 보존한 역사 설명입니다.
+> 현행 바이너리 CLI 도움말과 인자 파서는 호환성을 위해 `--python`, `--ksem`, `--doc`, `--trty`, `--parse-cache`, `--parse-cache-readonly`, `--files-sha` 플래그를 계속 수용합니다(`src/main.rs`).
 
 `python3 ksem/klawc.py all …` 을 `KLAW_RUST=all` 로 돌린 것과 같은 출력을 내던 설계에서 출발한 순수 Rust 실행 파일입니다.
 단계 함수는 분할 저장소(`klaw-ingest`, `klaw-parser`, `klaw-verify`)에서 빌드된 실행 파일들이 맡고 있으며, 이 크레이트가 그 사이의 DAG 실행과 캐시를 오케스트레이션합니다.
