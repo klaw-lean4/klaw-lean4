@@ -93,7 +93,7 @@ elab tk:"#audit_axioms" : command => do
     let extra := axs.filter (fun a => !allowed.contains a)
     if !extra.isEmpty then bad := bad.push (name, extra)
   if bad.isEmpty then
-    logInfo m!"axiom audit ok: {n} declarations"
+    logInfo m!"axiom audit ok: {n} declarations ({names.size} checked incl. compiler aux)"
   else
     throwError m!"axiom audit FAILED: {bad.toList}"
 
