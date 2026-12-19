@@ -18,6 +18,17 @@ failures=0
 pass() { printf 'ok - %s\n' "$1"; }
 fail() { printf 'FAIL - %s\n' "$1" >&2; failures=$((failures + 1)); }
 
+# sha256sum 이 없는 환경(macOS 등)에서도 시험이 돌도록 shasum 을 함께 지원한다.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
 # 가짜 저장소 사본 (scripts/install.sh 가 읽는 파일만).
 make_repo() {
   local dest=$1
@@ -34,7 +45,15 @@ make_repo() {
 setup_fakes() {
   local dir=$1
   rm -rf "$dir"
-  mkdir -p "$dir/fakebin" "$dir/home"
+  mkdir -p "$dir/fakebin" "$dir/home" "$dir/sysbin"
+  # 실제 cargo·rustup 이 /usr/bin 에 있는 개발 서버에서도 rustup 설치 경로를
+  # 시험할 수 있도록, 두 명령만 뺀 시스템 도구 심볼릭 링크 묶음을 만든다.
+  local tool name
+  for tool in /usr/bin/* /bin/*; do
+    name=${tool##*/}
+    case "$name" in cargo|rustup) continue ;; esac
+    [ -e "$dir/sysbin/$name" ] || ln -s "$tool" "$dir/sysbin/$name"
+  done
   printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/fakebin/gcc"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$dir/fakebin/jq"
   cat > "$dir/fakebin/rustc" <<'EOS'
@@ -98,7 +117,7 @@ patch_sha() {
 
 run_install() {
   local d=$1 repo=$2
-  env -i PATH="$d/fakebin:/usr/bin:/bin" HOME="$d/home" \
+  env -i PATH="$d/fakebin:$d/sysbin" HOME="$d/home" \
     ELAN_HOME="$d/elan" RUSTUP_HOME="$d/rustup" CARGO_HOME="$d/cargo" \
     FAKE_CURL_LOG="$d/curl.log" FAKE_SH_LOG="$d/sh.log" FAKE_ELAN_LOG="$d/elan.log" \
     FAKE_ELAN_INIT_LOG="$d/elan-init.log" \
@@ -118,8 +137,8 @@ fi
 
 # 2. 해시가 맞으면 설치를 계속한다 (음성 대조).
 d="$work/case2"; r="$d/repo"; setup_fakes "$d"; make_repo "$r"
-rustup_sha=$(sha256sum "$d/rustup_body" | awk '{print $1}')
-elan_sha=$(sha256sum "$d/elan_body.tar.gz" | awk '{print $1}')
+rustup_sha=$(sha256_of "$d/rustup_body")
+elan_sha=$(sha256_of "$d/elan_body.tar.gz")
 patch_sha "$r/scripts/install.sh" "$rustup_sha" "$elan_sha"
 if run_install "$d" "$r" > "$d/out.log" 2>&1; then
   pass "해시가 맞으면 install.sh --deps-only 가 성공함"
@@ -152,7 +171,7 @@ fi
 
 # 3. elan 자산 SHA-256 불일치 → elan-init 을 실행하지 않고 실패.
 d="$work/case3"; r="$d/repo"; setup_fakes "$d"; make_repo "$r"
-rustup_sha=$(sha256sum "$d/rustup_body" | awk '{print $1}')
+rustup_sha=$(sha256_of "$d/rustup_body")
 patch_sha "$r/scripts/install.sh" "$rustup_sha" "$(printf 'a%.0s' $(seq 64))"
 if run_install "$d" "$r" > "$d/out.log" 2>&1; then
   fail "elan SHA-256 불일치인데 install.sh 가 성공으로 끝남"
@@ -169,8 +188,8 @@ fi
 d="$work/case4"; r="$d/repo"; setup_fakes "$d"; make_repo "$r"
 printf '#!/usr/bin/env bash\necho "rustc 1.99.0 (deadbeef 2026-01-01)"\n' > "$d/fakebin/rustc"
 chmod +x "$d/fakebin/rustc"
-rustup_sha=$(sha256sum "$d/rustup_body" | awk '{print $1}')
-elan_sha=$(sha256sum "$d/elan_body.tar.gz" | awk '{print $1}')
+rustup_sha=$(sha256_of "$d/rustup_body")
+elan_sha=$(sha256_of "$d/elan_body.tar.gz")
 patch_sha "$r/scripts/install.sh" "$rustup_sha" "$elan_sha"
 if run_install "$d" "$r" > "$d/out.log" 2>&1; then
   fail "rustc 판이 rust-toolchain.toml 과 다른데 통과함"
