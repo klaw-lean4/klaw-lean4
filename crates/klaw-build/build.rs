@@ -32,42 +32,67 @@ fn main() {
     let crates_dir = crate_root.parent().unwrap_or(crate_root);
     let repo_root = crates_dir.parent().unwrap_or(crates_dir);
 
-    // 소스 수집: 파일 경로와 디렉터리 경로를 모두 감시한다(#800).
-    // 디렉터리 감시가 있어 새 파일 추가·삭제도 빌드 스크립트를 다시 돌린다.
     let src_collected = buildsig::collect_files(&crate_root.join("src"), None, &[]).unwrap_or_else(|m| fail(&m));
     let mut build_files: Vec<PathBuf> = src_collected.files;
     let mut watch: Vec<PathBuf> = src_collected.dirs;
     for f in ["Cargo.toml", "build.rs", "buildsig.rs"] {
         let p = crate_root.join(f);
-        if p.is_file() {
-            build_files.push(p);
+        if !p.is_file() {
+            fail(&format!("필수 크레이트 파일이 없습니다: {}", p.display()));
         }
+        build_files.push(p);
     }
     let build_hash = buildsig::hash_files(repo_root, &build_files).unwrap_or_else(|m| fail(&m));
     println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
 
-    let mut lock_files: Vec<PathBuf> = Vec::new();
-    for f in ["repos.lock.json", "Cargo.toml", "Cargo.lock"] {
-        let p = repo_root.join(f);
-        if p.is_file() {
-            lock_files.push(p);
+    let repos_lock_path = repo_root.join("repos.lock.json");
+    let root_cargo_toml_path = repo_root.join("Cargo.toml");
+    let root_cargo_lock_path = repo_root.join("Cargo.lock");
+    for req in [&repos_lock_path, &root_cargo_toml_path] {
+        if !req.is_file() {
+            fail(&format!("필수 워크스페이스 파일이 없습니다: {}", req.display()));
         }
     }
-    let lock_hash = buildsig::hash_files(repo_root, &lock_files).unwrap_or_else(|m| fail(&m));
+    let mut lock_files: Vec<PathBuf> = vec![repos_lock_path.clone(), root_cargo_toml_path.clone()];
+    if root_cargo_lock_path.is_file() {
+        lock_files.push(root_cargo_lock_path.clone());
+    }
 
-    // Lean 파이프라인 입력은 루트 import 목록·매니페스트·툴체인을 포함하고
-    // 예제(KLawC/Examples)는 뺀다(#800).
+    let repos_lock_txt = std::fs::read_to_string(&repos_lock_path)
+        .unwrap_or_else(|e| fail(&format!("repos.lock.json 읽기 실패: {e}")));
+    let root_cargo_toml_txt = std::fs::read_to_string(&root_cargo_toml_path)
+        .unwrap_or_else(|e| fail(&format!("루트 Cargo.toml 읽기 실패: {e}")));
+    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
+    let parse_pack_rs_src = std::fs::read_to_string(&parse_pack_rs_path)
+        .unwrap_or_else(|e| fail(&format!("src/parse_pack.rs 읽기 실패: {e}")));
+    let main_rs_path = crate_root.join("src").join("main.rs");
+    let main_rs_src = std::fs::read_to_string(&main_rs_path)
+        .unwrap_or_else(|e| fail(&format!("src/main.rs 읽기 실패: {e}")));
+
     let lean = buildsig::collect_lean_pipeline(repo_root).unwrap_or_else(|m| fail(&m));
     let mut pipe_files: Vec<PathBuf> = build_files.clone();
-    pipe_files.extend(lock_files.iter().cloned());
     pipe_files.extend(lean.files);
-    let pipe_ver = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
+    pipe_files.push(root_cargo_toml_path);
+    if root_cargo_lock_path.is_file() {
+        pipe_files.push(root_cargo_lock_path);
+    }
+    let pipe_files_hash = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
 
-    println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={lock_hash}");
-    println!("cargo:rustc-env=KLAW_SEM_BASE_VER={lock_hash}");
-    println!("cargo:rustc-env=KLAW_REC_SRC_HASH={lock_hash}");
-    println!("cargo:rustc-env=KLAW_KNP_SRC_HASH={lock_hash}");
-    println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={pipe_ver}");
+    let sigs = buildsig::compute_stage_base_sigs(
+        &repos_lock_txt,
+        &root_cargo_toml_txt,
+        &parse_pack_rs_src,
+        &main_rs_src,
+        &pipe_files_hash,
+    )
+    .unwrap_or_else(|m| fail(&m));
+
+    println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={}", sigs.parse_raw_ver);
+    println!("cargo:rustc-env=KLAW_PARSE_CTX_VER={}", sigs.parse_ctx_ver);
+    println!("cargo:rustc-env=KLAW_SEM_BASE_VER={}", sigs.sem_base_ver);
+    println!("cargo:rustc-env=KLAW_REC_SRC_HASH={}", sigs.rec_src_hash);
+    println!("cargo:rustc-env=KLAW_KNP_SRC_HASH={}", sigs.knp_src_hash);
+    println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={}", sigs.pipeline_base_ver);
 
     let git = buildsig::git_info(repo_root);
     for w in &git.warnings {
@@ -79,7 +104,6 @@ fn main() {
     watch.extend(lock_files.iter().cloned());
     watch.extend(lean.dirs);
     watch.extend(git.watch);
-    // build.rs 자체와 소스 루트는 항상 포함(위에서 이미 존재하는 경로만 추가됨).
     if crate_root.join("src").is_dir() {
         watch.push(crate_root.join("src"));
     }

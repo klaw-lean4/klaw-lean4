@@ -346,6 +346,7 @@ dependencies = [
 name = "klaw-build"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "indexmap",
  "klaw-xml",
  "md-5",
