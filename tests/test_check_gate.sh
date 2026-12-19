@@ -127,25 +127,27 @@ CASE_REASON='공리 감사 FAILED'
 run kernel_auditcmd_compiler_tag_axiom "$kernel" fail <<< "printf '\naxiom _closed_evil : False\n' >> KLawC/AuditCmd.lean"
 CASE_REASON='공리 감사 FAILED'
 run kernel_after_audit_decl "$kernel" fail <<< "printf '\naxiom gate_after_audit : False\n' >> KLawC/Audit.lean"
-# 사칭 모듈이 실제로 빌드되고 import 돼야 `#audit_axioms` 의 Std 접두 경로 검사가 잡는다 (#607).
-# 현재 lakefile.toml 에는 roots 줄이 없으므로([[lean_lib]] name = "KLawC"), 사칭 모듈을 lean_lib 의
-# roots 에 넣는다 (#873: 예전 sed 는 없는 줄을 찾아 lakefile 을 바꾸지 않았고, 변이가 import 오류로만
-# 실패해도 `^FAIL(` 만 보는 시험이 통과로 셌다).
+# 사칭 모듈이 실제로 import 돼야 `#audit_axioms` 의 Std 접두 경로 검사가 잡는다 (#607).
+# 부모 모듈 Std.lean 과 lean_lib roots 로 프로젝트 Std 를 빌드하면 프로젝트 Std.olean 이
+# 툴체인 Std 를 가려, 진짜 Std 하위 모듈(Std.Data.HashSet.Basic 등)의 olean 을 프로젝트
+# 빌드 디렉터리에서 찾다가 import 오류로 감사 전에 죽는다 (#989 CI check 실패 실측).
+# 그래서 사칭 모듈 olean 만 프로젝트 빌드 디렉터리에 심고, 툴체인 Std 항목은 심볼릭 링크로
+# 연결해 진짜 Std 는 툴체인 경로(realPath)로 풀리게 둔다. 사칭 olean 만 프로젝트 경로라
+# 감사 대상에 남아 `axiom audit FAILED: [(std_spoof_evil, [std_spoof_evil])]` 로 실패한다.
 # 감사 실패는 Audit.lean 정교화 오류라 lake build 종료 코드 실패를 동반한다.
 # 그래서 CASE_FORBID 는 두지 않고, import 오류와 구분되는 '공리 감사 FAILED' 사유로만 판정한다.
 CASE_REASON='공리 감사 FAILED'
 run kernel_spoofed_std_root "$kernel" fail <<'MUT'
-mkdir -p Std
+mkdir -p Std .lake/build/lib/lean/Std
 printf 'axiom std_spoof_evil : False\n' > Std/GateSpoofEvil.lean
-# 부모 모듈 Std.lean 이 없으면 Std.olean 이 생기지 않아 `import Std.GateSpoofEvil` 가
-# 감사에 닿기 전에 import 오류로 실패한다(실제 Lean 에서 확인). 부모까지 함께 빌드한다.
-printf -- '-- 사칭 모듈의 부모 모듈\n' > Std.lean
-grep -Fqx '[[lean_lib]]' lakefile.toml
-# roots 는 [[lean_lib]] 테이블 안에 있어야 한다. 파일 끝에 붙이면 뒤에 다른 테이블이
-# 생겼을 때 그 테이블 소속이 되어 사칭 모듈이 빌드되지 않은 채 감사만 통과할 수 있다.
-grep -Fqx 'name = "KLawC"' lakefile.toml
-sed -i '/^name = "KLawC"$/a roots = ["KLawC", "Std", "Std.GateSpoofEvil"]' lakefile.toml
-grep -Fqx 'roots = ["KLawC", "Std", "Std.GateSpoofEvil"]' lakefile.toml
+export PATH="$HOME/.elan/bin:$PATH"
+lake env lean Std/GateSpoofEvil.lean -o .lake/build/lib/lean/Std/GateSpoofEvil.olean
+tc_lib="$(lake env lean --print-prefix)/lib/lean"
+[ -f "$tc_lib/Std.olean" ]
+for f in "$tc_lib"/Std.olean* "$tc_lib"/Std.ilean* "$tc_lib"/Std/*; do
+  [ -e "$f" ]
+  ln -s "$f" ".lake/build/lib/lean/${f#"$tc_lib"/}"
+done
 sed -i '1i import Std.GateSpoofEvil' KLawC/Audit.lean
 MUT
 # 커널을 건너뛰고 거짓 정리를 넣음: 빌드와 공리 감사는 통과하고, --replay(--fresh 없는 leanchecker)만 잡는다 (#96)
