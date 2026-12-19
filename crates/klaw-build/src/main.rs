@@ -2625,9 +2625,33 @@ fn sibling_state_dir(out: &Path, task_name: &str) -> Option<PathBuf> {
     Some(out.join(task_name))
 }
 
-/// full 빌드가 실패하면 성공한 형제 단계의 state.json 을 지워
-/// 부분 산출물이 증분 완료 상태로 굳지 않게 한다 (#865 잔여).
-fn invalidate_sibling_states(out: &Path, steps: &[Value]) -> Vec<String> {
+/// full 빌드 작업 이름에서 그 단계가 영속 캐시에 보존한 state.json 폴더를 찾는다 (#865).
+fn sibling_cache_state_dir(cache_dir: &Path, task_name: &str) -> Option<PathBuf> {
+    if task_name.starts_with("lake_") || task_name.ends_with("_merge") || task_name == "ord_deleg" {
+        return None;
+    }
+    if task_name == "law" {
+        return Some(cache_dir.join("law"));
+    }
+    if task_name == "ordin" {
+        return Some(cache_dir.join("ordin"));
+    }
+    if let Some((kind, p)) = task_name.rsplit_once("_p") {
+        if !kind.is_empty() && p.len() >= 2 && p.bytes().all(|b| b.is_ascii_digit()) {
+            let shard = format!("p{p}");
+            return if kind == "ordin" {
+                Some(cache_dir.join("ordin").join(shard))
+            } else {
+                Some(cache_dir.join("docs").join(kind).join(shard))
+            };
+        }
+    }
+    Some(cache_dir.join("docs").join(task_name))
+}
+
+/// full 빌드가 실패하면 성공한 형제 단계의 state.json(출력·영속 캐시 사본 모두)을 지워
+/// 부분 산출물이 증분 완료 상태로 굳거나 캐시에서 복원되지 않게 한다 (#865).
+fn invalidate_sibling_states(out: &Path, cache_dir: Option<&Path>, steps: &[Value]) -> Vec<String> {
     let mut errs = Vec::new();
     for st in steps {
         if st.get("rc").and_then(Value::as_i64).unwrap_or(1) != 0 {
@@ -2637,6 +2661,13 @@ fn invalidate_sibling_states(out: &Path, steps: &[Value]) -> Vec<String> {
         let Some(dir) = sibling_state_dir(out, name) else { continue };
         if let Err(x) = invalidate_state_file(&dir.join("state.json")) {
             errs.push(format!("{name}: {x}"));
+        }
+        if let Some(cd) = cache_dir {
+            if let Some(cdir) = sibling_cache_state_dir(cd, name) {
+                if let Err(x) = invalidate_state_file(&cdir.join("state.json")) {
+                    errs.push(format!("{name}(cache): {x}"));
+                }
+            }
         }
     }
     errs
@@ -6485,9 +6516,9 @@ fn merge_shard_summaries_inner(
         None
     };
 
-    write_bytes(&ordin_out.join("summary.json"), &indent1(&Value::Object(acc)))?;
+    write_atomic(&ordin_out.join("summary.json"), &indent1(&Value::Object(acc)))?;
     match cov_acc {
-        Some(m) => write_bytes(&ordin_out.join("coverage.json"), &indent1(&Value::Object(m)))?,
+        Some(m) => write_atomic(&ordin_out.join("coverage.json"), &indent1(&Value::Object(m)))?,
         None => {
             // sem 을 건너뛴 빌드: 이전 실행의 낡은 병합 coverage.json 을 남기지 않는다.
             let cp = ordin_out.join("coverage.json");
@@ -8464,7 +8495,7 @@ fn run_full(argv: &[String]) -> i32 {
         }
     });
     if rc != 0 {
-        let errs = invalidate_sibling_states(&out_p, &steps);
+        let errs = invalidate_sibling_states(&out_p, cache_dir.as_deref().map(Path::new), &steps);
         if !errs.is_empty() {
             eprintln!("klaw-build full: 성공한 형제 단계 state.json 무효화 오류: {}", errs.join("; "));
         }
@@ -8490,7 +8521,7 @@ fn run_full(argv: &[String]) -> i32 {
             }
             if let Err(msg) = slice::merge_store_manifests(&sroot, &sub_dirs) {
                 eprintln!("klaw-build full: store laws_manifest 병합 실패: {msg}");
-                let errs = invalidate_sibling_states(&out_p, &steps);
+                let errs = invalidate_sibling_states(&out_p, cache_dir.as_deref().map(Path::new), &steps);
                 if !errs.is_empty() {
                     eprintln!("klaw-build full: 성공한 형제 단계 state.json 무효화 오류: {}", errs.join("; "));
                 }
@@ -8540,7 +8571,7 @@ fn run_full(argv: &[String]) -> i32 {
                         .unwrap_or(1);
                     if rc_m != 0 {
                         eprintln!("klaw-build full: klaw-store merge 실패 (exit {rc_m})");
-                        let errs = invalidate_sibling_states(&out_p, &steps);
+                        let errs = invalidate_sibling_states(&out_p, cache_dir.as_deref().map(Path::new), &steps);
                         if !errs.is_empty() {
                             eprintln!("klaw-build full: 성공한 형제 단계 state.json 무효화 오류: {}", errs.join("; "));
                         }
@@ -12460,13 +12491,30 @@ mod tests {
             json!({"name": "lake_law", "rc": 0}),
             json!({"name": "ordin_merge", "rc": 1}),
         ];
-        let errs = invalidate_sibling_states(&out, &steps);
+        let cache = out.join("_cache");
+        for sub in ["law", "ordin", "ordin/p00", "docs/prec", "docs/prec/p00"] {
+            let d = cache.join(sub);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("state.json"), b"{}").unwrap();
+        }
+        assert_eq!(sibling_cache_state_dir(&cache, "lake_law"), None);
+        assert_eq!(sibling_cache_state_dir(&cache, "ordin_merge"), None);
+        assert_eq!(sibling_cache_state_dir(&cache, "law"), Some(cache.join("law")));
+        assert_eq!(sibling_cache_state_dir(&cache, "ordin_p00"), Some(cache.join("ordin").join("p00")));
+        assert_eq!(sibling_cache_state_dir(&cache, "prec"), Some(cache.join("docs").join("prec")));
+        assert_eq!(sibling_cache_state_dir(&cache, "prec_p01"), Some(cache.join("docs").join("prec").join("p01")));
+        let errs = invalidate_sibling_states(&out, Some(&cache), &steps);
         assert!(errs.is_empty(), "{errs:?}");
         assert!(!out.join("law/state.json").exists());
         assert!(!out.join("ordin/p00/state.json").exists());
         assert!(!out.join("prec/state.json").exists());
         assert!(!out.join("prec/p00/state.json").exists());
         assert!(out.join("ordin/state.json").exists(), "실패한 단계의 state 는 건드리지 않는다");
+        assert!(!cache.join("law/state.json").exists(), "캐시 사본도 무효화해야 한다");
+        assert!(!cache.join("ordin/p00/state.json").exists(), "샤드 캐시 사본도 무효화해야 한다");
+        assert!(!cache.join("docs/prec/state.json").exists(), "문서 캐시 사본도 무효화해야 한다");
+        assert!(!cache.join("docs/prec/p00/state.json").exists(), "문서 샤드 캐시 사본도 무효화해야 한다");
+        assert!(cache.join("ordin/state.json").exists(), "실패한 단계의 캐시 state 는 건드리지 않는다");
         let _ = fs::remove_dir_all(&out);
     }
 
