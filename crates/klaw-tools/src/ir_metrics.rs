@@ -51,9 +51,30 @@ pub fn is_sha40(s: &str) -> bool {
 
 pub fn iso_date(text: &str) -> Option<String> {
     static RX: OnceLock<Regex> = OnceLock::new();
+    // 긴 숫자열의 일부나 달력에 없는 날짜를 날짜로 받지 않는다 (#739/#870).
     let rx = RX.get_or_init(|| Regex::new(r"(\d{4})-?(\d{2})-?(\d{2})").unwrap());
-    let caps = rx.captures(text)?;
-    Some(format!("{}-{}-{}", &caps[1], &caps[2], &caps[3]))
+    for caps in rx.captures_iter(text) {
+        let m0 = caps.get(0).unwrap();
+        let prev = text[..m0.start()].chars().next_back();
+        let next = text[m0.end()..].chars().next();
+        if prev.map_or(false, |c| c.is_ascii_digit()) || next.map_or(false, |c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let Ok(y) = caps[1].parse::<i32>() else {
+            continue;
+        };
+        let Ok(m) = caps[2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(d) = caps[3].parse::<u32>() else {
+            continue;
+        };
+        if let Some(nd) = chrono::NaiveDate::from_ymd_opt(y, m, d) {
+            return Some(nd.format("%Y-%m-%d").to_string());
+        }
+    }
+    None
 }
 
 pub fn load_obj_checked(path: &Path) -> Result<Option<Map<String, Value>>, String> {
@@ -216,7 +237,13 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
     let s = load_obj_checked(&d.join("summary.json"))?;
     let c = load_obj_checked(&d.join("coverage.json"))?;
     if let Some(ref so) = s {
-        for k in ["laws", "refs", "refs_ok", "roundtrip_checked", "roundtrip_ok"] {
+        for k in [
+            "laws",
+            "refs",
+            "refs_ok",
+            "roundtrip_checked",
+            "roundtrip_ok",
+        ] {
             if let Some(v) = so.get(k).and_then(Value::as_i64) {
                 m.insert(k.into(), json!(v));
             }
@@ -247,7 +274,11 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
     let graded_ok = ["conflicts", "quantity_conflicts", "definition_conflicts"]
         .iter()
         .all(|k| recs.get(k).and_then(|o| o.as_ref()).is_some());
-    if let Some(faults) = s.as_ref().and_then(|so| so.get("faults")).and_then(Value::as_object) {
+    if let Some(faults) = s
+        .as_ref()
+        .and_then(|so| so.get("faults"))
+        .and_then(Value::as_object)
+    {
         let mut g: HashMap<String, i64> = HashMap::new();
         for (k, v) in faults {
             if let Some(n) = v.as_i64() {
@@ -275,7 +306,10 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
                 }
             }
             for x in ["A", "B", "C", "M"] {
-                m.insert(format!("grade_{}", x.to_lowercase()), json!(*g.get(x).unwrap_or(&0)));
+                m.insert(
+                    format!("grade_{}", x.to_lowercase()),
+                    json!(*g.get(x).unwrap_or(&0)),
+                );
             }
         } else {
             // --no-sem 등으로 충돌 파일이 없어도 summary.json의 구조 결함 A는 확정된다.
@@ -391,10 +425,18 @@ fn fmt_int_comma(v: i64) -> String {
         }
         out.push(b as char);
     }
-    if neg { format!("-{out}") } else { out }
+    if neg {
+        format!("-{out}")
+    } else {
+        out
+    }
 }
 
-fn format_art_loc(art_val: Option<&Value>, para_val: Option<&Value>, item_val: Option<&Value>) -> String {
+fn format_art_loc(
+    art_val: Option<&Value>,
+    para_val: Option<&Value>,
+    item_val: Option<&Value>,
+) -> String {
     if let Some(s) = art_val.and_then(Value::as_str) {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
@@ -520,8 +562,14 @@ fn fmt_rat(v: Option<&Value>, unit: &str) -> Option<String> {
 fn fmt_interval(side: &Value, unit: &str) -> String {
     let lo = fmt_rat(side.get("lo"), unit);
     let hi = fmt_rat(side.get("hi"), unit);
-    let lo_open = side.get("lo_open").and_then(Value::as_bool).unwrap_or(false);
-    let hi_open = side.get("hi_open").and_then(Value::as_bool).unwrap_or(false);
+    let lo_open = side
+        .get("lo_open")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hi_open = side
+        .get("hi_open")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match (lo, hi) {
         (Some(a), Some(b)) if a == b => a,
         (Some(a), Some(b)) => format!(
@@ -606,7 +654,11 @@ fn sample_from_conflict(r: &Value) -> Option<SampleItem> {
     };
     let aa = format_art_loc(a.get("art"), a.get("para"), a.get("item"));
     let ba = format_art_loc(b.get("art"), b.get("para"), b.get("item"));
-    let art = if aa == ba { aa } else { format!("{aa} ↔ {ba}") };
+    let art = if aa == ba {
+        aa
+    } else {
+        format!("{aa} ↔ {ba}")
+    };
     let scope = r.get("scope").and_then(Value::as_str).unwrap_or("");
     let subj = r.get("subj").and_then(Value::as_str).unwrap_or("");
     let act = r
@@ -664,7 +716,11 @@ fn sample_from_quantity(r: &Value) -> Option<SampleItem> {
     };
     let aa = format_art_loc(a.get("art"), a.get("para"), a.get("item"));
     let ba = format_art_loc(b.get("art"), b.get("para"), b.get("item"));
-    let art = if aa == ba { aa } else { format!("{aa} ↔ {ba}") };
+    let art = if aa == ba {
+        aa
+    } else {
+        format!("{aa} ↔ {ba}")
+    };
     let unit = r.get("unit").and_then(Value::as_str).unwrap_or("");
     let subj = r.get("subj").and_then(Value::as_str).unwrap_or("");
     let ia = fmt_interval(a, unit);
@@ -690,7 +746,11 @@ fn sample_from_quantity(r: &Value) -> Option<SampleItem> {
 }
 
 fn sample_from_definition(r: &Value) -> Option<SampleItem> {
-    let grade = r.get("grade").and_then(Value::as_str).unwrap_or("M").to_string();
+    let grade = r
+        .get("grade")
+        .and_then(Value::as_str)
+        .unwrap_or("M")
+        .to_string();
     let kind = r
         .get("kind")
         .and_then(Value::as_str)
@@ -742,7 +802,11 @@ fn sample_from_definition(r: &Value) -> Option<SampleItem> {
 }
 
 fn sample_from_farkas(r: &Value) -> Option<SampleItem> {
-    let grade = r.get("grade").and_then(Value::as_str).unwrap_or("C").to_string();
+    let grade = r
+        .get("grade")
+        .and_then(Value::as_str)
+        .unwrap_or("C")
+        .to_string();
     let kind = r
         .get("kind")
         .and_then(Value::as_str)
@@ -792,11 +856,12 @@ fn sample_from_farkas(r: &Value) -> Option<SampleItem> {
     })
 }
 
-fn push_bucket_sample(
-    buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
-    cand: SampleItem,
-) {
-    let key = (grade_rank(&cand.grade), source_rank(cand.source), cand.kind.clone());
+fn push_bucket_sample(buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>, cand: SampleItem) {
+    let key = (
+        grade_rank(&cand.grade),
+        source_rank(cand.source),
+        cand.kind.clone(),
+    );
     let vec = buckets.entry(key).or_default();
     if let Some(pos) = vec.iter().position(|x| x.law == cand.law) {
         if cand.sort_key() < vec[pos].sort_key() {
@@ -832,7 +897,8 @@ where
     };
     let reader = BufReader::new(file);
     for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res.map_err(|e| format!("{}:{}: 읽기 실패: {e}", path.display(), idx + 1))?;
+        let line =
+            line_res.map_err(|e| format!("{}:{}: 읽기 실패: {e}", path.display(), idx + 1))?;
         if line.trim().is_empty() {
             continue;
         }
@@ -860,7 +926,11 @@ fn collect_corpus_samples(dirs: &[PathBuf]) -> Result<Vec<Value>, String> {
     let mut buckets: BTreeMap<(u8, u8, String), Vec<SampleItem>> = BTreeMap::new();
     for p in dirs {
         stream_jsonl_samples(&p.join("faults.jsonl"), &mut buckets, sample_from_fault)?;
-        stream_jsonl_samples(&p.join("conflicts.jsonl"), &mut buckets, sample_from_conflict)?;
+        stream_jsonl_samples(
+            &p.join("conflicts.jsonl"),
+            &mut buckets,
+            sample_from_conflict,
+        )?;
         stream_jsonl_samples(
             &p.join("quantity_conflicts.jsonl"),
             &mut buckets,
@@ -935,9 +1005,10 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Result<Value,
                 {
                     for pair in arr {
                         if let Some(pa) = pair.as_array() {
-                            if let (Some(k), Some(n)) =
-                                (pa.first().and_then(Value::as_str), pa.get(1).and_then(Value::as_i64))
-                            {
+                            if let (Some(k), Some(n)) = (
+                                pa.first().and_then(Value::as_str),
+                                pa.get(1).and_then(Value::as_i64),
+                            ) {
                                 *tails.entry(k.to_string()).or_insert(0) += n;
                             }
                         }
@@ -1007,28 +1078,45 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Result<Value,
     }))
 }
 
-fn snapshot_hash(snap: Option<&Path>) -> Option<String> {
-    let snap = snap?;
+fn snapshot_hash(snap: Option<&Path>) -> Result<Option<String>, String> {
+    let Some(snap) = snap else {
+        return Ok(None);
+    };
+    let rd = match fs::read_dir(snap) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("스냅샷을 읽지 못함 ({}): {e}", snap.display())),
+    };
     let mut files = Vec::new();
-    for ent in fs::read_dir(snap).ok()?.flatten() {
+    for ent in rd {
+        let ent = ent.map_err(|e| format!("스냅샷 항목을 읽지 못함: {e}"))?;
         let mf = ent.path().join("manifest.jsonl");
         if mf.is_file() {
             files.push((ent.file_name().to_string_lossy().to_string(), mf));
         }
     }
     if files.is_empty() {
-        return None;
+        return Ok(None);
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
     for (dir_name, mf) in files {
-        let mut rows: Vec<(String, String)> = records(&mf)
-            .unwrap_or_default()
+        // 손상된 매니페스트를 빈 목록의 해시로 접지 않는다 (#739/#870).
+        let rows_v = records_checked(&mf)?
+            .ok_or_else(|| format!("매니페스트가 사라짐: {}", mf.display()))?;
+        let mut rows: Vec<(String, String)> = rows_v
             .into_iter()
             .map(|r| {
+                if !r.is_object() {
+                    return (format!("!{}", r), String::new());
+                }
                 let serial = r
                     .get("serial")
-                    .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    })
                     .unwrap_or_default();
                 let sha = r
                     .get("sha256")
@@ -1042,7 +1130,7 @@ fn snapshot_hash(snap: Option<&Path>) -> Option<String> {
         let payload = serde_json::to_string(&json!([dir_name, rows])).unwrap_or_default();
         h.update(payload.as_bytes());
     }
-    Some(format!("{:x}", h.finalize()))
+    Ok(Some(format!("{:x}", h.finalize())))
 }
 
 pub fn check_row(r: &Value) -> Vec<String> {
@@ -1050,8 +1138,9 @@ pub fn check_row(r: &Value) -> Vec<String> {
         return vec!["객체가 아님".into()];
     };
     let mut errs = Vec::new();
-    if obj.get("schema").and_then(Value::as_i64).is_none() {
-        errs.push("schema 가 정수가 아님".into());
+    match obj.get("schema").and_then(Value::as_i64) {
+        Some(v) if v == SCHEMA => {}
+        _ => errs.push(format!("schema 가 {SCHEMA} 이 아님")),
     }
     if !is_sha40(obj.get("commit").and_then(Value::as_str).unwrap_or("")) {
         errs.push("commit 이 40자 해시가 아님".into());
@@ -1064,8 +1153,54 @@ pub fn check_row(r: &Value) -> Vec<String> {
         }
         None => errs.push("finished 가 시각이 아님".into()),
     }
-    if !obj.get("snapshot").map(Value::is_object).unwrap_or(false) {
-        errs.push("snapshot 이 객체가 아님".into());
+    match obj.get("snapshot").and_then(Value::as_object) {
+        Some(snap) => {
+            match snap.get("date") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(d)) => {
+                    if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
+                        errs.push("snapshot.date 가 YYYY-MM-DD 달력 날짜가 아님".into());
+                    }
+                }
+                Some(_) => errs.push("snapshot.date 가 문자열이 아님".into()),
+            }
+            match snap.get("sha256") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(h)) => {
+                    if h.len() != 64
+                        || !h
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    {
+                        errs.push("snapshot.sha256 이 64자 소문자 16진수가 아님".into());
+                    }
+                }
+                Some(_) => errs.push("snapshot.sha256 이 문자열이 아님".into()),
+            }
+        }
+        None => errs.push("snapshot 이 객체가 아님".into()),
+    }
+    // build: seconds·peak_bytes 는 null 이거나 음수가 아닌 정수여야 한다.
+    match obj.get("build") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(b)) => {
+            for key in ["seconds", "peak_bytes"] {
+                match b.get(key) {
+                    None | Some(Value::Null) => {}
+                    Some(v) => {
+                        let ok = v
+                            .as_i64()
+                            .map(|x| x >= 0)
+                            .or_else(|| v.as_u64().map(|_| true))
+                            .unwrap_or(false);
+                        if !ok {
+                            errs.push(format!("build.{key} 가 0 이상의 정수나 null 이 아님"));
+                        }
+                    }
+                }
+            }
+        }
+        Some(_) => errs.push("build 가 객체가 아님".into()),
     }
     match obj.get("corpora").and_then(Value::as_object) {
         Some(corps) if !corps.is_empty() => {
@@ -1080,7 +1215,10 @@ pub fn check_row(r: &Value) -> Vec<String> {
                     })
                     .collect();
                 if !bad.is_empty() {
-                    errs.push(format!("{n}: 0 이상의 정수나 null 이어야 함: {}", bad.join(", ")));
+                    errs.push(format!(
+                        "{n}: 0 이상의 정수나 null 이어야 함: {}",
+                        bad.join(", ")
+                    ));
                 }
             }
         }
@@ -1090,7 +1228,11 @@ pub fn check_row(r: &Value) -> Vec<String> {
 }
 
 pub fn row_key(r: &Value) -> (String, Option<String>) {
-    let commit = r.get("commit").and_then(Value::as_str).unwrap_or("").to_string();
+    let commit = r
+        .get("commit")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let date = r
         .get("snapshot")
         .and_then(|s| s.get("date"))
@@ -1212,11 +1354,13 @@ pub fn collect(
     snap: Option<&Path>,
     peak: Option<i64>,
 ) -> Result<(Value, Value), String> {
-    let st = load_obj_checked(&out.join("build_status.json"))?.unwrap_or_default();
-    if let Some(res) = st.get("result").and_then(Value::as_str) {
-        if res != "ok" {
-            return Err(format!("성공한 빌드가 아님: {res}"));
-        }
+    let st = load_obj_checked(&out.join("build_status.json"))?
+        .ok_or_else(|| "build_status.json 이 없어 성공한 빌드인지 알 수 없음".to_string())?;
+    // result 가 없거나 문자열이 아니면 성공 빌드로 취급하지 않는다 (#739/#870).
+    match st.get("result").and_then(Value::as_str) {
+        Some("ok") => {}
+        Some(res) => return Err(format!("성공한 빌드가 아님: {res}")),
+        None => return Err("build_status.json 에 result 문자열이 없음".into()),
     }
     let corpora = parts(out);
     if corpora.is_empty() {
@@ -1230,7 +1374,10 @@ pub fn collect(
     let mut metrics = Map::new();
     for (name, dirs) in &corpora {
         let mut m = if name == "ordin" && want > dirs.len() {
-            CORPUS_KEYS.iter().map(|k| ((*k).to_string(), Value::Null)).collect()
+            CORPUS_KEYS
+                .iter()
+                .map(|k| ((*k).to_string(), Value::Null))
+                .collect()
         } else {
             let mut rows = Vec::with_capacity(dirs.len());
             for d in dirs {
@@ -1285,26 +1432,36 @@ pub fn collect(
                 }
             }
         }
-        kst().timestamp_opt(newest, 0).single().unwrap_or_else(|| Utc::now().with_timezone(&kst()))
+        kst()
+            .timestamp_opt(newest, 0)
+            .single()
+            .unwrap_or_else(|| Utc::now().with_timezone(&kst()))
     });
 
     let steps_arr = st.get("steps").and_then(Value::as_array);
     let has_ordin_step = steps_arr
         .map(|arr| {
-            arr.iter()
-                .any(|s| s.get("name").and_then(Value::as_str).unwrap_or("").starts_with("ordin"))
+            arr.iter().any(|s| {
+                s.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .starts_with("ordin")
+            })
         })
         .unwrap_or(false);
     let seconds: Option<i64> = if corpora.contains_key("ordin") && !has_ordin_step {
         None
     } else {
-        let vals: Vec<f64> = steps_arr
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|s| s.get("seconds").and_then(Value::as_f64))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut vals: Vec<f64> = Vec::new();
+        for s in steps_arr.map(|a| a.as_slice()).unwrap_or(&[]) {
+            match s.get("seconds") {
+                None | Some(Value::Null) => {}
+                Some(v) => match v.as_f64() {
+                    Some(x) if x.is_finite() && x >= 0.0 => vals.push(x),
+                    _ => return Err("build_status.steps 의 seconds 가 음수이거나 수가 아님".into()),
+                },
+            }
+        }
         if vals.is_empty() {
             None
         } else {
@@ -1316,12 +1473,16 @@ pub fn collect(
         .get("date")
         .and_then(Value::as_str)
         .and_then(iso_date)
-        .or_else(|| snap.and_then(|p| p.file_name()).and_then(|n| n.to_str()).and_then(iso_date));
+        .or_else(|| {
+            snap.and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(iso_date)
+        });
     let row = json!({
         "schema": SCHEMA,
         "finished": when.to_rfc3339(),
         "commit": commit,
-        "snapshot": {"date": snap_date, "sha256": snapshot_hash(snap)},
+        "snapshot": {"date": snap_date, "sha256": snapshot_hash(snap)?},
         "corpora": metrics,
         "build": {"seconds": seconds, "peak_bytes": peak},
     });
@@ -1343,6 +1504,10 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("ir-metrics check <metrics.jsonl>");
             return 2;
         };
+        if args.len() > 2 {
+            eprintln!("ir-metrics check: 여분 인자: {}", args[2]);
+            return 2;
+        }
         // read_rows 는 upsert 때문에 없는 파일을 빈 목록으로 돌려주므로, check 에서는
         // 경로 오타·권한 오류·디렉터리를 "0줄 통과"나 거짓 "파일이 없음"으로 숨기지 않는다 (#912).
         let path = Path::new(f);
@@ -1397,10 +1562,16 @@ pub fn run(args: &[String]) -> i32 {
                 snap = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--peak-bytes" if i + 1 < args.len() => {
-                peak = args[i + 1].parse().ok();
-                i += 2;
-            }
+            "--peak-bytes" if i + 1 < args.len() => match args[i + 1].parse::<i64>() {
+                Ok(v) if v >= 0 => {
+                    peak = Some(v);
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("--peak-bytes 는 0 이상의 정수여야 합니다: {}", args[i + 1]);
+                    return 2;
+                }
+            },
             "--findings" if i + 1 < args.len() => {
                 findings = PathBuf::from(&args[i + 1]);
                 findings_explicit = true;
@@ -1459,14 +1630,21 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let when = row.get("finished").and_then(Value::as_str).unwrap_or("").to_string();
+        let when = row
+            .get("finished")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         (
             json!({"type": "build", "row": row, "detail": det, "findings_in_build": fib}),
             when,
             "build",
         )
     } else if cmd == "fail" {
-        let when = Utc::now().with_timezone(&kst()).format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        let when = Utc::now()
+            .with_timezone(&kst())
+            .format("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string();
         (
             json!({"type": "failure", "at": when, "commit": commit, "snapshot": iso_date(&snap_date)}),
             when,
@@ -1480,6 +1658,14 @@ pub fn run(args: &[String]) -> i32 {
     let digits: String = when.chars().filter(char::is_ascii_digit).take(14).collect();
     let short_commit: String = commit.chars().take(12).collect();
     let dest = to.join(format!("{digits}-{kind}-{short_commit}.json"));
+    // 같은 초·같은 커밋의 기존 산출물을 덮어쓰지 않는다 (#739/#870).
+    if dest.exists() {
+        eprintln!(
+            "ir-metrics: 같은 이름의 산출물이 이미 있음: {}",
+            dest.display()
+        );
+        return 1;
+    }
     let body = serde_json::to_string_pretty(&item).unwrap_or_default() + "\n";
     if let Err(e) = write_atomic(&dest, &body) {
         eprintln!("{e}");
@@ -1547,14 +1733,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ordin/p00")).unwrap();
         fs::create_dir_all(dir.join("ordin/p01")).unwrap();
-        fs::write(dir.join("ordin/summary.json"), r#"{"laws":10,"shards":["p00","p01"]}"#).unwrap();
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":10,"shards":["p00","p01"]}"#,
+        )
+        .unwrap();
         for (shard, refs, grade, decls) in [("p00", 3, "B", 10), ("p01", 4, "C", 12)] {
             let sd = dir.join("ordin").join(shard);
-            fs::write(sd.join("summary.json"), format!(r#"{{"laws":10,"refs":{refs},"refs_ok":{refs},"faults":{{}}}}"#)).unwrap();
-            fs::write(sd.join("conflicts.jsonl"), format!("{{\"grade\":\"{grade}\"}}\n")).unwrap();
+            fs::write(
+                sd.join("summary.json"),
+                format!(r#"{{"laws":10,"refs":{refs},"refs_ok":{refs},"faults":{{}}}}"#),
+            )
+            .unwrap();
+            fs::write(
+                sd.join("conflicts.jsonl"),
+                format!("{{\"grade\":\"{grade}\"}}\n"),
+            )
+            .unwrap();
             fs::write(sd.join("quantity_conflicts.jsonl"), "").unwrap();
             fs::write(sd.join("definition_conflicts.jsonl"), "").unwrap();
-            fs::write(sd.join("lake.log"), format!("info: axiom audit ok: {decls} declarations\n")).unwrap();
+            fs::write(
+                sd.join("lake.log"),
+                format!("info: axiom audit ok: {decls} declarations\n"),
+            )
+            .unwrap();
         }
 
         let p = parts(&dir);
@@ -1582,7 +1784,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(audit_count(&dir), Some(358287));
-        fs::write(dir.join("lake.log"), "info: axiom audit ok: 10 declarations\n").unwrap();
+        fs::write(
+            dir.join("lake.log"),
+            "info: axiom audit ok: 10 declarations\n",
+        )
+        .unwrap();
         assert_eq!(audit_count(&dir), Some(10));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1620,7 +1826,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(found.len(), 1);
-        assert!(found[0].ends_with("-failure-0123456789ab.json"), "{found:?}");
+        assert!(
+            found[0].ends_with("-failure-0123456789ab.json"),
+            "{found:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1676,13 +1885,21 @@ mod tests {
         ];
 
         fs::write(dir1.join("faults.jsonl"), f_lines.join("\n") + "\n").unwrap();
-        fs::write(dir1.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
+        fs::write(
+            dir1.join("quantity_conflicts.jsonl"),
+            q_lines.join("\n") + "\n",
+        )
+        .unwrap();
         fs::write(dir1.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
 
         let mut f_rev = f_lines.clone();
         f_rev.reverse();
         fs::write(dir2.join("faults.jsonl"), f_rev.join("\n") + "\n").unwrap();
-        fs::write(dir2.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
+        fs::write(
+            dir2.join("quantity_conflicts.jsonl"),
+            q_lines.join("\n") + "\n",
+        )
+        .unwrap();
         fs::write(dir2.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
 
         let s1 = collect_corpus_samples(&[dir1.clone()]).unwrap();
@@ -1696,8 +1913,14 @@ mod tests {
         assert_eq!(s1[1]["kind"], "규범 충돌");
         assert_eq!(s1[1]["art"], "회답 ↔ 제3조");
         let b_summary = s1[1]["summary"].as_str().unwrap_or("");
-        assert!(b_summary.contains("(의무 vs 금지)"), "PROH 양상이 한국어 '금지'로 표시되어야 함: {b_summary}");
-        assert!(!b_summary.contains("PROH"), "원시 영문 양상 코드가 노출되면 안 됨: {b_summary}");
+        assert!(
+            b_summary.contains("(의무 vs 금지)"),
+            "PROH 양상이 한국어 '금지'로 표시되어야 함: {b_summary}"
+        );
+        assert!(
+            !b_summary.contains("PROH"),
+            "원시 영문 양상 코드가 노출되면 안 됨: {b_summary}"
+        );
         assert_eq!(mod_ko("OBL"), "의무");
         assert_eq!(mod_ko("PROH"), "금지");
         assert_eq!(mod_ko("PROHIB"), "금지");
@@ -1709,7 +1932,10 @@ mod tests {
         assert_eq!(s1[2]["kind"], "수치 불일치");
         // 민감정보가 들어 있는 quote는 비워지고 항목 자체는 유지되어야 한다.
         let c_item = s1.iter().find(|v| v["law"] == "사건C").expect("사건C 포함");
-        assert_eq!(c_item["quote"], "", "민감정보가 든 quote가 비워지지 않음: {c_item}");
+        assert_eq!(
+            c_item["quote"], "",
+            "민감정보가 든 quote가 비워지지 않음: {c_item}"
+        );
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
@@ -1721,13 +1947,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let prec = root.join("prec");
         fs::create_dir_all(prec.join("p00")).unwrap();
-        fs::write(prec.join("p00").join("summary.json"), r#"{"laws":1,"refs":3}"#).unwrap();
+        fs::write(
+            prec.join("p00").join("summary.json"),
+            r#"{"laws":1,"refs":3}"#,
+        )
+        .unwrap();
         fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":0}"#).unwrap();
 
         let got = parts(&root);
         assert_eq!(got.get("prec"), Some(&vec![prec.clone()]));
 
-        fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":3,"shards":["p00"]}"#).unwrap();
+        fs::write(
+            prec.join("summary.json"),
+            r#"{"laws":1,"refs":3,"shards":["p00"]}"#,
+        )
+        .unwrap();
         let got_sharded = parts(&root);
         assert_eq!(got_sharded.get("prec"), Some(&vec![prec.join("p00")]));
 
@@ -1750,6 +1984,11 @@ mod tests {
         let law_dir = dir.join("law");
         fs::create_dir_all(&law_dir).unwrap();
         fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[]}"#,
+        )
+        .unwrap();
+        fs::write(
             law_dir.join("summary.json"),
             r#"{"laws":2,"refs":1,"refs_ok":1,"faults":{}}"#,
         )
@@ -1769,7 +2008,9 @@ mod tests {
         assert_eq!(row["corpora"]["law"]["grade_c"], 1);
         let samps = det["samples"]["law"].as_array().expect("law samples");
         assert!(
-            samps.iter().any(|s| s["source"] == "farkas_conflict" && s["kind"] == "기한 모순"),
+            samps
+                .iter()
+                .any(|s| s["source"] == "farkas_conflict" && s["kind"] == "기한 모순"),
             "farkas_conflict 샘플이 포함되어야 함: {samps:?}"
         );
 
@@ -1794,13 +2035,25 @@ mod tests {
         let law_dir = dir.join("law");
         fs::create_dir_all(&law_dir).unwrap();
         fs::create_dir_all(&out_to).unwrap();
-        fs::write(law_dir.join("summary.json"), r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#).unwrap();
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            law_dir.join("summary.json"),
+            r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#,
+        )
+        .unwrap();
         fs::write(law_dir.join("conflicts.jsonl"), "{broken json\n").unwrap();
         fs::write(law_dir.join("quantity_conflicts.jsonl"), "").unwrap();
         fs::write(law_dir.join("definition_conflicts.jsonl"), "").unwrap();
 
         let commit = "0123456789abcdef0123456789abcdef01234567";
-        assert!(collect(&dir, commit, None, None).is_err(), "손상된 conflicts.jsonl 은 오류여야 함");
+        assert!(
+            collect(&dir, commit, None, None).is_err(),
+            "손상된 conflicts.jsonl 은 오류여야 함"
+        );
 
         // conflicts.jsonl 을 복구한 뒤 존재하지 않는 --findings 인자를 넘기면 pack 이 실패해야 함
         fs::write(law_dir.join("conflicts.jsonl"), "").unwrap();
@@ -1823,6 +2076,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("klaw_ir_p00_619_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[]}"#,
+        )
+        .unwrap();
         fs::write(
             dir.join("ordin/summary.json"),
             r#"{"laws":50,"roundtrip_checked":10,"roundtrip_ok":9,"shards":["p00"]}"#,
@@ -1853,7 +2111,8 @@ mod tests {
 
     #[test]
     fn check_missing_file_is_not_zero_rows_pass_912() {
-        let dir = std::env::temp_dir().join(format!("klaw_ir_check_missing_912_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_ir_check_missing_912_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("nope.jsonl");
@@ -1873,6 +2132,169 @@ mod tests {
             run(&["check".into(), empty.display().to_string()]),
             0,
             "실제로 빈 파일은 통과"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn iso_date_rejects_calendar_and_boundary_garbage_870() {
+        assert_eq!(iso_date("2026-12-09"), Some("2026-12-09".into()));
+        assert_eq!(iso_date("20261214"), Some("2026-12-14".into()));
+        assert_eq!(iso_date("2026-02-30"), None, "달력에 없는 날짜");
+        assert_eq!(iso_date("12345678"), None, "긴 숫자열 속 날짜");
+        assert_eq!(iso_date("99999999"), None);
+        assert_eq!(iso_date("2026-12-19T15:23:32"), Some("2026-12-19".into()));
+    }
+
+    #[test]
+    fn check_row_rejects_garbage_snapshot_schema_and_build_870() {
+        let good = json!({
+            "schema": 1,
+            "finished": "2026-12-14T12:00:00+09:00",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "snapshot": {"date": "2026-12-09", "sha256": null},
+            "corpora": {"law": {"laws": 1}},
+            "build": {"seconds": 60, "peak_bytes": null}
+        });
+        assert!(check_row(&good).is_empty());
+        for mutate in [
+            json!({"schema": 999}),
+            json!({"schema": -1}),
+            json!({"snapshot": {"date": "2026-02-30", "sha256": null}}),
+            json!({"snapshot": {"date": "2026-12-09", "sha256": "zz"}}),
+            json!({"build": {"seconds": -1, "peak_bytes": null}}),
+            json!({"build": {"seconds": "60", "peak_bytes": null}}),
+            json!({"build": {"seconds": 1, "peak_bytes": -5}}),
+        ] {
+            let mut r = good.clone();
+            for (k, v) in mutate.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            assert!(!check_row(&r).is_empty(), "통과하면 안 됨: {r}");
+        }
+    }
+
+    #[test]
+    fn collect_requires_ok_build_status_and_snapshot_manifest_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_collect870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let law_dir = dir.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::write(
+            law_dir.join("summary.json"),
+            r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#,
+        )
+        .unwrap();
+        for f in [
+            "conflicts.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+        ] {
+            fs::write(law_dir.join(f), "").unwrap();
+        }
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        // build_status.json 이 없으면 성공 빌드로 보지 않는다.
+        assert!(collect(&dir, commit, None, None).is_err());
+        // result 가 없거나 문자열이 아니어도 마찬가지다.
+        fs::write(dir.join("build_status.json"), r#"{"steps":[]}"#).unwrap();
+        assert!(collect(&dir, commit, None, None).is_err());
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":true,"steps":[]}"#,
+        )
+        .unwrap();
+        assert!(collect(&dir, commit, None, None).is_err());
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[]}"#,
+        )
+        .unwrap();
+        assert!(collect(&dir, commit, None, None).is_ok());
+
+        // 손상된 매니페스트는 빈 목록 해시로 접지 않고 오류로 낸다.
+        let snap = dir.join("snap20261209");
+        fs::create_dir_all(snap.join("law")).unwrap();
+        fs::write(snap.join("law/manifest.jsonl"), "{broken\n").unwrap();
+        assert!(collect(&dir, commit, Some(&snap), None).is_err());
+        fs::write(
+            snap.join("law/manifest.jsonl"),
+            "{\"serial\":\"1\",\"sha256\":\"ab\"}\n",
+        )
+        .unwrap();
+        let (row, _) = collect(&dir, commit, Some(&snap), None).unwrap();
+        assert_eq!(row["snapshot"]["date"], "2026-12-09");
+        assert!(row["snapshot"]["sha256"].as_str().unwrap().len() == 64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_rejects_bad_peak_bytes_check_extra_args_and_overwrite_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_cli870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.jsonl");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(
+            run(&["check".into(), empty.display().to_string(), "extra".into()]),
+            2
+        );
+
+        let out = dir.join("out");
+        let law_dir = out.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::write(
+            out.join("build_status.json"),
+            r#"{"result":"ok","steps":[],"finished":"2026-12-09T12:00:00+09:00"}"#,
+        )
+        .unwrap();
+        fs::write(
+            law_dir.join("summary.json"),
+            r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#,
+        )
+        .unwrap();
+        for f in [
+            "conflicts.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+        ] {
+            fs::write(law_dir.join(f), "").unwrap();
+        }
+        let to = dir.join("to");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            run(&[
+                "pack".into(),
+                out.display().to_string(),
+                "--commit".into(),
+                commit.into(),
+                "--to".into(),
+                to.display().to_string(),
+                "--peak-bytes".into(),
+                "abc".into()
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "pack".into(),
+                out.display().to_string(),
+                "--commit".into(),
+                commit.into(),
+                "--to".into(),
+                to.display().to_string()
+            ]),
+            0
+        );
+        // 같은 초·같은 커밋으로 다시 pack 하면 덮어쓰지 않고 실패한다.
+        assert_eq!(
+            run(&[
+                "pack".into(),
+                out.display().to_string(),
+                "--commit".into(),
+                commit.into(),
+                "--to".into(),
+                to.display().to_string()
+            ]),
+            1
         );
         let _ = fs::remove_dir_all(&dir);
     }

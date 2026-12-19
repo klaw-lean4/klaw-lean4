@@ -35,21 +35,32 @@ fn is_path_boundary(prev: Option<char>) -> bool {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '=' | '(' | '[' | '{' | '"' | '\'' | ',' | ';' | ':' | '`' | '<' | '|'
+                    '=' | '('
+                        | '['
+                        | '{'
+                        | '"'
+                        | '\''
+                        | ','
+                        | ';'
+                        | ':'
+                        | '`'
+                        | '<'
+                        | '|'
+                        | '>'
+                        | '~'
                 )
         }
     }
 }
 
 fn is_path_stop(c: char) -> bool {
-    matches!(
-        c,
-        ',' | ';' | ':' | '"' | '\'' | ')' | ']' | '}' | '>' | '`' | '<' | '|'
-    )
+    // 괄호·아포스트로피·콜론은 경로 이름의 일부일 수 있으므로 자르지 않는다 (#892).
+    matches!(c, ',' | ';' | '"' | ']' | '}' | '>' | '`' | '<' | '|')
 }
 
 fn is_url_stop(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']' | '>' | '}' | '`' | '<' | '|')
+    // `;jsessionid=`·`,token=` 같은 매개변수도 URL 안에서 가린다 (#892).
+    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | '}' | '`' | '<' | '|')
 }
 
 /// 경로 토큰의 끝을 찾는다. 경로 안의 공백은 다음 조각이 경로 모양일 때만 경로의 일부로 본다.
@@ -70,7 +81,17 @@ fn scan_path_end(chars: &[char], start: usize) -> usize {
             let looks_pathish = seg.contains('/')
                 || seg.contains('\\')
                 || (seg.contains('.') && !seg.starts_with('.') && seg.len() <= 128);
-            if j < chars.len() && looks_pathish {
+            // 확장자 없는 디렉터리 경로(`/srv/secret folder`) 뒤에 붙은 ASCII 낱말은 경로의 일부로 본다 (#892).
+            let so_far: String = chars[start..i].iter().collect();
+            let last_comp = so_far.rsplit(['/', '\\']).next().unwrap_or("");
+            let plain_word_ext = !last_comp.is_empty()
+                && !last_comp.contains('.')
+                && (chars[start] == '/' || chars[start] == '\\')
+                && !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if j < chars.len() && (looks_pathish || plain_word_ext) {
                 i = k;
                 continue;
             }
@@ -79,9 +100,20 @@ fn scan_path_end(chars: &[char], start: usize) -> usize {
         if is_path_stop(c) {
             break;
         }
+        // `:` 는 경로 목록 구분(PATH=a:/b)일 때만 끊고, 타임스탬프(15:23:32) 안에서는 잇는다 (#892).
+        if c == ':' {
+            match chars.get(i + 1) {
+                Some('/') | Some('\\') => break,
+                _ => {}
+            }
+        }
         i += 1;
     }
-    i
+    let mut end = i;
+    while end > start && matches!(chars[end - 1], ')' | '.' | ':' | '\'') {
+        end -= 1;
+    }
+    end
 }
 
 fn basename_of(token: &str) -> Option<String> {
@@ -89,18 +121,45 @@ fn basename_of(token: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let base = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     if base.is_empty() {
         None
+    } else if base.contains(char::is_whitespace) {
+        // 공백이 든 경로(`/srv/secret folder`)는 마지막 낱말만 남긴다 (#892).
+        base.split_whitespace().last().map(str::to_string)
     } else {
         Some(base.to_string())
     }
 }
 
-/// `http(s)://` URL 의 쿼리·프래그먼트 값과 사용자 정보를 가린다.
+/// 구분자(`;` 또는 `,`)로 이어진 `k=v` 조각들의 값을 `***` 로 가린다 (#892).
+fn mask_kv_list(seg: &str, sep: char) -> String {
+    let (body, end) = match seg.strip_suffix(sep) {
+        Some(b) => (b, Some(sep)),
+        None => (seg, None),
+    };
+    let parts: Vec<String> = body
+        .split(sep)
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _)) if !k.is_empty() => format!("{k}=***"),
+            Some(_) => "=***".to_string(),
+            None => {
+                if kv.is_empty() {
+                    String::new()
+                } else {
+                    kv.to_string()
+                }
+            }
+        })
+        .collect();
+    let mut r = parts.join(&sep.to_string());
+    if let Some(e) = end {
+        r.push(e);
+    }
+    r
+}
+
+/// URL 의 쿼리·프래그먼트 값과 사용자 정보를 가린다.
 fn mask_url(url: &str) -> String {
     let (base, frag) = match url.find('#') {
         Some(p) => (&url[..p], Some(&url[p + 1..])),
@@ -126,16 +185,29 @@ fn mask_url(url: &str) -> String {
         }
         None => head.to_string(),
     };
+    // 경로 매개변수(`;jsessionid=SECRET`)도 값을 가린다 (#892).
+    let head = match head.find("://") {
+        Some(p) => {
+            let rest = &head[p + 3..];
+            match rest.find('/') {
+                Some(slash) => {
+                    let path = &rest[slash..];
+                    let masked_path = path
+                        .split_inclusive(';')
+                        .map(|seg| mask_kv_list(seg, ';'))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    format!("{}{}", &head[..p + 3 + slash], masked_path)
+                }
+                None => head,
+            }
+        }
+        None => head,
+    };
     let mut out = head;
     if let Some(q) = query {
         out.push('?');
-        let masked: Vec<String> = q
-            .split('&')
-            .map(|kv| match kv.split_once('=') {
-                Some((k, _)) => format!("{k}=***"),
-                None => "***".to_string(),
-            })
-            .collect();
+        let masked: Vec<String> = q.split('&').map(|kv| mask_kv_list(kv, ',')).collect();
         out.push_str(&masked.join("&"));
     }
     if frag.is_some() {
@@ -158,16 +230,24 @@ fn scrub_str(s: &str) -> String {
                 j -= 1;
             }
             let scheme: String = chars[j..i].iter().collect();
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            // file:// 은 아래 경로 가림이 처리하게 두고, 그 밖의 모든 스킴은 사용자 정보·쿼리를 가린다 (#892).
+            if !scheme.is_empty() && !scheme.eq_ignore_ascii_case("file") && scheme.len() <= 32 {
                 let mut end = i + 3;
                 while end < chars.len() && !is_url_stop(chars[end]) {
                     end += 1;
+                }
+                // 꼬리 문장부호는 URL 밖으로 남긴다.
+                let mut tail = String::new();
+                while end > i + 3 && matches!(chars[end - 1], ',' | ';' | '.') {
+                    end -= 1;
+                    tail.insert(0, chars[end]);
                 }
                 let url: String = chars[j..end].iter().collect();
                 // 스킴은 이미 출력됐으므로 중복하지 않게 덜어낸다.
                 let keep = out.len().saturating_sub(scheme.len());
                 out.truncate(keep);
                 out.push_str(&mask_url(&url));
+                out.push_str(&tail);
                 prev = out.chars().last();
                 i = end;
                 continue;
@@ -194,7 +274,26 @@ fn scrub_str(s: &str) -> String {
             i = end;
             continue;
         }
-        if (ch == '/' || ch == '\\') && is_path_boundary(prev) {
+        // `$HOME/`·`${HOME}/` 뒤의 경로도 가린다 (#892).
+        let home_prefix =
+            (ch == '/' || ch == '\\') && (out.ends_with("$HOME") || out.ends_with("${HOME}"));
+        if (ch == '/' || ch == '\\') && (is_path_boundary(prev) || home_prefix) {
+            let end = scan_path_end(&chars, i);
+            let token: String = chars[i..end].iter().collect();
+            match basename_of(&token) {
+                Some(base) => out.push_str(&base),
+                None => out.push_str(&token),
+            }
+            prev = Some('/');
+            i = end;
+            continue;
+        }
+        // 상대 경로 모양(`home/...`, `Users\...`)도 가린다 (#892).
+        let rel_home = is_path_boundary(prev)
+            && (chars[i..].starts_with(&['h', 'o', 'm', 'e', '/'])
+                || chars[i..].starts_with(&['U', 's', 'e', 'r', 's', '\\'])
+                || chars[i..].starts_with(&['U', 's', 'e', 'r', 's', '/']));
+        if rel_home {
             let end = scan_path_end(&chars, i);
             let token: String = chars[i..end].iter().collect();
             match basename_of(&token) {
@@ -250,13 +349,18 @@ fn load_summary(p: &Path, problems: &mut Vec<String>) -> Result<Value, String> {
             problems.push(format!("{}: 빈 요약({{}})", p.display()));
         }
         Value::Object(_) => {}
-        other => problems.push(format!("{}: 요약 JSON 이 객체가 아님 ({})", p.display(), short(other))),
+        other => problems.push(format!(
+            "{}: 요약 JSON 이 객체가 아님 ({})",
+            p.display(),
+            short(other)
+        )),
     }
     Ok(v)
 }
 
 fn short(v: &Value) -> String {
-    let s = v.to_string();
+    // 문제 메시지에 들어가는 값도 경로·토큰을 가린다 (#892).
+    let s = scrub_str(&v.to_string());
     if s.chars().count() > 40 {
         format!("{}…", s.chars().take(40).collect::<String>())
     } else {
@@ -267,7 +371,13 @@ fn short(v: &Value) -> String {
 /// 정수 필드를 읽는다. 값이 정수가 아니면 0 으로 삼키지 않고 문제로 남긴다.
 fn int_field(v: &Value, key: &str, ctx: &str, problems: &mut Vec<String>) -> Option<i64> {
     match v.get(key) {
-        Some(n) if n.is_i64() => n.as_i64(),
+        Some(n) if n.is_i64() => {
+            let x = n.as_i64().unwrap_or(0);
+            if x < 0 {
+                problems.push(format!("{ctx}.{key} 값이 음수임: {x}"));
+            }
+            Some(x)
+        }
         Some(other) => {
             problems.push(format!("{ctx}.{key} 값이 정수가 아님: {}", short(other)));
             None
@@ -282,6 +392,8 @@ fn int_field(v: &Value, key: &str, ctx: &str, problems: &mut Vec<String>) -> Opt
 struct PartScan {
     merged: Option<PathBuf>,
     shards: Vec<(String, PathBuf)>,
+    /// 조각 모양 폴더인데 summary.json 이 없거나 정상 파일이 아닌 항목 (#892).
+    broken_shards: Vec<(String, String)>,
     dir_error: Option<String>,
 }
 
@@ -296,20 +408,38 @@ fn scan_part(out: &Path, part: &str) -> PartScan {
         }
     };
     let mut shards = Vec::new();
+    let mut broken_shards = Vec::new();
     let mut dir_error = None;
     match fs::read_dir(&dir) {
         Ok(rd) => {
-            for entry in rd.flatten() {
+            for entry in rd {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        dir_error = Some(e.to_string());
+                        continue;
+                    }
+                };
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let is_shard = name.len() >= 2
                     && name.starts_with('p')
                     && name[1..].chars().all(|c| c.is_ascii_digit());
-                if !is_shard {
+                if !is_shard || !entry.path().is_dir() {
                     continue;
                 }
                 let p = entry.path().join("summary.json");
-                if p.is_file() {
-                    shards.push((name, p));
+                match fs::symlink_metadata(&p) {
+                    Ok(m) if m.file_type().is_file() => shards.push((name, p)),
+                    Ok(m) if m.file_type().is_symlink() => {
+                        broken_shards.push((name, "summary.json 이 심볼릭 링크임".into()));
+                    }
+                    Ok(_) => broken_shards.push((name, "summary.json 이 정규 파일이 아님".into())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        broken_shards.push((name, "summary.json 없음".into()));
+                    }
+                    Err(e) => {
+                        broken_shards.push((name, format!("summary.json 을 볼 수 없음: {e}")))
+                    }
                 }
             }
         }
@@ -320,7 +450,13 @@ fn scan_part(out: &Path, part: &str) -> PartScan {
         }
     }
     shards.sort();
-    PartScan { merged, shards, dir_error }
+    broken_shards.sort();
+    PartScan {
+        merged,
+        shards,
+        broken_shards,
+        dir_error,
+    }
 }
 
 #[derive(Debug)]
@@ -344,11 +480,21 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
         match s.get("result") {
             Some(v) if v.is_string() => {
                 let res = scrub(v);
-                let res_str = res.as_str().map(String::from).unwrap_or_else(|| res.to_string());
+                let res_str = res
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| res.to_string());
                 lines.push(format!("- 결과: {res_str}"));
+                if res_str != "ok" {
+                    // 빌드 실패 상태를 종료 코드 0 으로 조용히 넘기지 않는다 (#892).
+                    problems.push(format!("빌드 결과가 ok 가 아님: {res_str}"));
+                }
             }
             Some(other) => {
-                problems.push(format!("build_status.result 값이 문자열이 아님: {}", short(other)));
+                problems.push(format!(
+                    "build_status.result 값이 문자열이 아님: {}",
+                    short(other)
+                ));
                 lines.push("- 결과: 형식 오류".to_string());
             }
             None => {
@@ -358,14 +504,31 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
         }
         if let Some(steps) = s.get("steps").and_then(|v| v.as_array()) {
             for (idx, x) in steps.iter().enumerate() {
-                let name = x
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string();
                 let ctx = format!("build_status.steps[{idx}]");
+                let name = match x.get("name") {
+                    Some(Value::String(n)) => scrub_str(n),
+                    Some(other) => {
+                        problems.push(format!("{ctx}.name 이 문자열이 아님: {}", short(other)));
+                        "?".to_string()
+                    }
+                    None => {
+                        problems.push(format!("{ctx}.name 누락"));
+                        "?".to_string()
+                    }
+                };
                 let secs = match x.get("seconds") {
-                    Some(v) if v.is_f64() || v.is_i64() || v.is_u64() => v.as_f64().unwrap_or(0.0),
+                    Some(v) if v.is_f64() || v.is_i64() || v.is_u64() => {
+                        let f = v.as_f64().unwrap_or(0.0);
+                        if !f.is_finite() || f < 0.0 {
+                            problems.push(format!(
+                                "{ctx}.seconds 가 음수이거나 유한 수가 아님: {}",
+                                short(v)
+                            ));
+                            f64::NAN
+                        } else {
+                            f
+                        }
+                    }
                     Some(other) => {
                         problems.push(format!("{ctx}.seconds 값이 수가 아님: {}", short(other)));
                         f64::NAN
@@ -376,6 +539,13 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                     }
                 };
                 let rc = int_field(x, "rc", &ctx, &mut problems);
+                if let Some(r) = rc {
+                    if r < 0 {
+                        problems.push(format!("{ctx}.rc 가 음수임: {r}"));
+                    } else if r != 0 {
+                        problems.push(format!("{ctx}.rc 가 0 이 아님: {r}"));
+                    }
+                }
                 let secs_txt = if secs.is_finite() {
                     format!("{:.0}분", secs / 60.0)
                 } else {
@@ -415,8 +585,45 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
     }
 
     for part in all_parts() {
-        let scan = scan_part(out, part);
+        let mut scan = scan_part(out, part);
         let optional = DOCS.contains(&part) || part == "admrul";
+        for (name, reason) in &scan.broken_shards {
+            problems.push(format!("{part}/{name}: {reason}"));
+        }
+        // p00 과 p000 처럼 같은 조각 번호를 두 번 세지 않는다 (#892).
+        let shard_num = |n: &str| -> Option<u64> { n.strip_prefix('p')?.parse::<u64>().ok() };
+        let mut seen_nums: BTreeSet<u64> = BTreeSet::new();
+        let before = scan.shards.len();
+        scan.shards.retain(|(n, _)| match shard_num(n) {
+            Some(v) => {
+                if !seen_nums.insert(v) {
+                    problems.push(format!("{part}: 같은 조각 번호가 중복됨 ({n})"));
+                    false
+                } else {
+                    true
+                }
+            }
+            None => true,
+        });
+        if scan.shards.len() != before && !scan.broken_shards.is_empty() {
+            // 위에서 이미 문제를 남겼다.
+        }
+        if let Some(exp) = expected_shards.as_mut() {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut dup = false;
+            for e in exp.iter() {
+                if !seen.insert(e.clone()) {
+                    dup = true;
+                }
+            }
+            if dup {
+                problems.push(format!(
+                    "build_status.ordin_shards 에 중복 조각 이름이 있음"
+                ));
+                let mut s2: BTreeSet<String> = BTreeSet::new();
+                exp.retain(|e| s2.insert(e.clone()));
+            }
+        }
         if let Some(e) = &scan.dir_error {
             problems.push(format!("{part}: 디렉터리를 읽을 수 없음 ({e})"));
             if !optional {
@@ -448,7 +655,7 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                     Some(v) => merged_refs = v,
                     None => {
                         ok = false;
-                        problems.push(format!("{part}/summary.json.{key} 가 정수가 아님", ));
+                        problems.push(format!("{part}/summary.json.{key} 가 정수가 아님",));
                     }
                 }
             }
@@ -477,6 +684,94 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                         "{part}: 병합 요약({merged_laws}법령/{merged_refs}인용)과 조각 요약(합계 {shard_laws_sum}, 최대 {shard_laws_max}법령/{shard_refs}인용)이 다름"
                     ));
                 }
+                // faults 합계도 대조한다 (#892).
+                let mut merged_faults: BTreeMap<String, i64> = BTreeMap::new();
+                let mut merged_faults_ok = true;
+                match merged.get("faults") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(fm)) => {
+                        for (k, v) in fm {
+                            match v.as_i64() {
+                                Some(n) if n >= 0 => {
+                                    let e = merged_faults.entry(k.clone()).or_insert(0);
+                                    match e.checked_add(n) {
+                                        Some(s2) => *e = s2,
+                                        None => {
+                                            merged_faults_ok = false;
+                                            problems.push(format!(
+                                                "{part}/summary.json.faults.{k} 합산이 넘침"
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    merged_faults_ok = false;
+                                    problems.push(format!(
+                                        "{part}/summary.json.faults.{k} 값이 0 이상의 정수가 아님: {}",
+                                        short(v)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        merged_faults_ok = false;
+                        problems.push(format!(
+                            "{part}/summary.json.faults 가 객체가 아님: {}",
+                            short(other)
+                        ));
+                    }
+                }
+                let mut shard_faults: BTreeMap<String, i64> = BTreeMap::new();
+                for r in &shard_vals {
+                    if let Some(fm) = r.get("faults").and_then(Value::as_object) {
+                        for (k, v) in fm {
+                            if let Some(n) = v.as_i64().filter(|x| *x >= 0) {
+                                let e = shard_faults.entry(k.clone()).or_insert(0);
+                                *e = e.checked_add(n).unwrap_or(i64::MAX);
+                            }
+                        }
+                    }
+                }
+                if merged_faults_ok && merged_faults != shard_faults {
+                    problems.push(format!(
+                        "{part}: 병합 요약 faults({})와 조각 요약 합계({})가 다름",
+                        faults_text(&merged_faults),
+                        faults_text(&shard_faults)
+                    ));
+                }
+                // merged `shards` 배열의 잘못된 항목과 실제 조각 목록 차이를 검사한다 (#892).
+                if let Some(sh) = merged.get("shards") {
+                    match sh.as_array() {
+                        Some(a) => {
+                            let mut listed: BTreeSet<String> = BTreeSet::new();
+                            for (i, x) in a.iter().enumerate() {
+                                match x.as_str() {
+                                    Some(s) if !s.is_empty() => {
+                                        listed.insert(s.to_string());
+                                    }
+                                    _ => problems.push(format!(
+                                        "{part}/summary.json.shards[{i}] 가 비어 있지 않은 문자열이 아님: {}",
+                                        short(x)
+                                    )),
+                                }
+                            }
+                            let actual: BTreeSet<String> =
+                                scan.shards.iter().map(|(n, _)| n.clone()).collect();
+                            if listed != actual {
+                                problems.push(format!(
+                                    "{part}: 병합 요약 shards 목록({})과 실제 조각({})이 다름",
+                                    listed.iter().cloned().collect::<Vec<_>>().join(", "),
+                                    actual.iter().cloned().collect::<Vec<_>>().join(", ")
+                                ));
+                            }
+                        }
+                        None => problems.push(format!(
+                            "{part}/summary.json.shards 가 배열이 아님: {}",
+                            short(sh)
+                        )),
+                    }
+                }
             } else {
                 for (_, f) in &scan.shards {
                     shard_vals.push(load_summary(f, &mut problems)?);
@@ -502,11 +797,27 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
         let mut faults: BTreeMap<String, i64> = BTreeMap::new();
         let mut refs_sum = 0i64;
         let mut refs_bad = false;
+        let mut sum_overflow = false;
         let mut laws_vals: Vec<i64> = Vec::new();
         for (idx, r) in rows.iter().enumerate() {
             let ctx = format!("{part}[{idx}]");
             match r.get("refs") {
-                Some(v) if v.is_i64() => refs_sum += v.as_i64().unwrap_or(0),
+                Some(v) if v.is_i64() => {
+                    let x = v.as_i64().unwrap_or(0);
+                    if x < 0 {
+                        refs_bad = true;
+                        problems.push(format!("{ctx}.refs 값이 음수임: {x}"));
+                    } else {
+                        match refs_sum.checked_add(x) {
+                            Some(s2) => refs_sum = s2,
+                            None => {
+                                refs_bad = true;
+                                sum_overflow = true;
+                                problems.push(format!("{ctx}.refs 합산이 넘침"));
+                            }
+                        }
+                    }
+                }
                 Some(other) => {
                     refs_bad = true;
                     problems.push(format!("{ctx}.refs 값이 정수가 아님: {}", short(other)));
@@ -517,39 +828,71 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                 }
             }
             match r.get("laws") {
-                Some(v) if v.is_i64() => laws_vals.push(v.as_i64().unwrap_or(0)),
-                Some(other) => problems.push(format!("{ctx}.laws 값이 정수가 아님: {}", short(other))),
+                Some(v) if v.is_i64() => {
+                    let x = v.as_i64().unwrap_or(0);
+                    if x < 0 {
+                        problems.push(format!("{ctx}.laws 값이 음수임: {x}"));
+                    } else {
+                        laws_vals.push(x);
+                    }
+                }
+                Some(other) => {
+                    problems.push(format!("{ctx}.laws 값이 정수가 아님: {}", short(other)))
+                }
                 None => problems.push(format!("{ctx}.laws 누락")),
             }
-            if let Some(fm) = r.get("faults").and_then(|v| v.as_object()) {
-                for (k, v) in fm {
-                    match v.as_i64() {
-                        Some(n) => *faults.entry(k.clone()).or_insert(0) += n,
-                        None => problems.push(format!(
-                            "{ctx}.faults.{k} 값이 정수가 아님: {}",
-                            short(v)
-                        )),
+            match r.get("faults") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(fm)) => {
+                    for (k, v) in fm {
+                        match v.as_i64() {
+                            Some(n) if n >= 0 => {
+                                let e = faults.entry(k.clone()).or_insert(0);
+                                match e.checked_add(n) {
+                                    Some(s2) => *e = s2,
+                                    None => {
+                                        sum_overflow = true;
+                                        problems.push(format!("{ctx}.faults.{k} 합산이 넘침"));
+                                    }
+                                }
+                            }
+                            Some(n) => problems.push(format!("{ctx}.faults.{k} 값이 음수임: {n}")),
+                            None => problems
+                                .push(format!("{ctx}.faults.{k} 값이 정수가 아님: {}", short(v))),
+                        }
                     }
+                }
+                Some(other) => {
+                    problems.push(format!("{ctx}.faults 가 객체가 아님: {}", short(other)))
                 }
             }
         }
 
-        let laws_txt = if laws_vals.len() == rows.len() {
-            let laws_n: i64 = if part == "ordin" && expected_shards.as_ref().is_some_and(|e| !e.is_empty()) {
-                laws_vals.iter().copied().max().unwrap_or(0)
+        let laws_txt = if laws_vals.len() == rows.len() && !sum_overflow {
+            if part == "ordin" && expected_shards.as_ref().is_some_and(|e| !e.is_empty()) {
+                laws_vals.iter().copied().max().unwrap_or(0).to_string()
             } else {
-                laws_vals.iter().sum()
-            };
-            laws_n.to_string()
+                match laws_vals.iter().try_fold(0i64, |a, b| a.checked_add(*b)) {
+                    Some(n) => n.to_string(),
+                    None => {
+                        problems.push(format!("{part}: laws 합산이 넘침"));
+                        "?".to_string()
+                    }
+                }
+            }
         } else {
             "?".to_string()
         };
-        let refs_txt = if refs_bad { "?".to_string() } else { refs_sum.to_string() };
+        let refs_txt = if refs_bad {
+            "?".to_string()
+        } else {
+            refs_sum.to_string()
+        };
 
         let note = if part == "ordin" {
             if let Some(exp) = &expected_shards {
                 let exp_set: BTreeSet<&String> = exp.iter().collect();
-                let got: Vec<String> = shard_names(&scan, &rows);
+                let got: Vec<String> = shard_names(&scan, &rows, &mut problems);
                 let got_set: BTreeSet<&String> = got.iter().collect();
                 let missing: Vec<&String> = exp_set.difference(&got_set).cloned().collect();
                 let extra: Vec<&String> = got_set.difference(&exp_set).cloned().collect();
@@ -562,7 +905,14 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                         if missing.is_empty() {
                             String::new()
                         } else {
-                            format!(" (누락 {})", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+                            format!(
+                                " (누락 {})",
+                                missing
+                                    .iter()
+                                    .map(|s| s.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
                         }
                     ));
                 }
@@ -575,13 +925,23 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                 if !missing.is_empty() {
                     s.push_str(&format!(
                         ", 누락 {}",
-                        missing.iter().take(5).map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
+                        missing
+                            .iter()
+                            .take(5)
+                            .map(|x| scrub_str(x.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 if !extra.is_empty() {
                     s.push_str(&format!(
                         ", 목록에 없는 조각 {}",
-                        extra.iter().take(5).map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
+                        extra
+                            .iter()
+                            .take(5)
+                            .map(|x| scrub_str(x.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 s.push_str(", 법령 수는 문맥 포함)");
@@ -592,38 +952,57 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
         } else {
             String::new()
         };
-        let f_str = faults
-            .iter()
-            .map(|(k, v)| format!("{k} {v}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("- {part}{note}: 법령 {laws_txt}, 인용 {refs_txt}, 진단 {f_str}"));
+        let f_str = faults_text(&faults);
+        lines.push(format!(
+            "- {part}{note}: 법령 {laws_txt}, 인용 {refs_txt}, 진단 {f_str}"
+        ));
     }
 
     if !found_any {
         return Err(format!("요약할 빌드 결과가 없음: {}", out.display()));
     }
-    Ok(Report { text: lines.join("\n"), problems })
+    Ok(Report {
+        text: lines.join("\n"),
+        problems,
+    })
 }
 
-/// 실제로 존재하는 조각 이름. 조각 폴더가 있으면 그 이름을, 병합 요약만 있으면 `shards` 배열(중복 제거)을 쓴다.
-fn shard_names(scan: &PartScan, rows: &[Value]) -> Vec<String> {
+/// 실제로 존재하는 조각 이름. 조각 폴더가 있으면 그 이름을, 병합 요약만 있으면 `shards` 배열을 쓴다.
+/// 배열의 잘못된 항목(숫자·빈 문자열·null 등)은 조용히 버리지 않고 문제로 남긴다 (#892).
+fn shard_names(scan: &PartScan, rows: &[Value], problems: &mut Vec<String>) -> Vec<String> {
     if !scan.shards.is_empty() {
         return scan.shards.iter().map(|(n, _)| n.clone()).collect();
     }
     let mut set: BTreeSet<String> = BTreeSet::new();
     for r in rows {
-        if let Some(a) = r.get("shards").and_then(|v| v.as_array()) {
-            for x in a {
-                if let Some(s) = x.as_str() {
-                    if !s.is_empty() {
-                        set.insert(s.to_string());
+        match r.get("shards") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) => {
+                for x in a {
+                    match x.as_str() {
+                        Some(s) if !s.is_empty() => {
+                            set.insert(s.to_string());
+                        }
+                        _ => problems.push(format!(
+                            "병합 요약 shards 배열에 잘못된 항목이 있음: {}",
+                            short(x)
+                        )),
                     }
                 }
+            }
+            Some(other) => {
+                problems.push(format!("병합 요약 shards 가 배열이 아님: {}", short(other)))
             }
         }
     }
     set.into_iter().collect()
+}
+
+fn faults_text(m: &BTreeMap<String, i64>) -> String {
+    m.iter()
+        .map(|(k, v)| format!("{} {v}", scrub_str(k)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// 문제가 있으면 본문 끝에 문제 목록을 붙인다(시험·기존 호출부 호환).
@@ -633,24 +1012,44 @@ pub fn report(out: &Path) -> Result<String, String> {
     if r.problems.is_empty() {
         Ok(r.text)
     } else {
-        Ok(format!("{}\n문제 {}건: {}", r.text, r.problems.len(), r.problems.join("; ")))
+        Ok(format!(
+            "{}\n문제 {}건: {}",
+            r.text,
+            r.problems.len(),
+            r.problems.join("; ")
+        ))
     }
 }
 
 // ---------------------------------------------------------------- export
 
 fn write_atomic(target: &Path, text: &str) -> Result<(), String> {
-    let mut tmp = target.to_path_buf();
+    use std::io::Write;
+    // 고유 이름 + O_EXCL 로 연다. 예측 가능한 임시 이름을 심볼릭 링크로 선점해도 따라가지 않는다 (#737/#870).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = target
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "summary".into());
-    tmp.set_file_name(format!(".{name}.tmp{}", std::process::id()));
-    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, target).map_err(|e| {
+    let tmp = target.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let res = (|| -> Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        drop(f);
+        fs::rename(&tmp, target).map_err(|e| format!("{}: {e}", target.display()))
+    })();
+    if res.is_err() {
         let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", target.display())
-    })
+    }
+    res
 }
 
 /// 내보내기 대상에 남아 있는 요약 파일 경로(낡은 파일 정리용). 알려진 모양만 본다.
@@ -665,7 +1064,9 @@ fn existing_summary_rels(dest: &Path) -> Vec<PathBuf> {
         if dest.join(&merged).is_file() {
             out.push(merged);
         }
-        let Ok(rd) = fs::read_dir(dest.join(part)) else { continue };
+        let Ok(rd) = fs::read_dir(dest.join(part)) else {
+            continue;
+        };
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_shard = name.len() >= 2
@@ -682,6 +1083,37 @@ fn existing_summary_rels(dest: &Path) -> Vec<PathBuf> {
 pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
     if !out.is_dir() {
         return Err(format!("빌드 출력 디렉터리가 없음: {}", out.display()));
+    }
+    // 보고서 문제(빈 요약·형식 오류·실패 상태 등)를 내보내기에서도 거른다 (#737).
+    let rep = report_detailed(out)?;
+    if !rep.problems.is_empty() {
+        return Err(format!(
+            "보고서 문제 {}건이 있어 내보내지 않음: {}",
+            rep.problems.len(),
+            rep.problems.join("; ")
+        ));
+    }
+    // 내보내기 대상이 입력과 같은 디렉터리면 원본을 가린 내용으로 덮고 낡은 파일을 지운다 (#737).
+    let canon_out = fs::canonicalize(out).map_err(|e| e.to_string())?;
+    let dest_abs = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(dest)
+    };
+    let dest_cmp = fs::canonicalize(dest).unwrap_or_else(|_| {
+        let parent = dest_abs.parent().unwrap_or(Path::new("/"));
+        match (fs::canonicalize(parent), dest_abs.file_name()) {
+            (Ok(p), Some(n)) => p.join(n),
+            _ => dest_abs.clone(),
+        }
+    });
+    if dest_cmp == canon_out {
+        return Err(format!(
+            "내보내기 대상이 빌드 출력과 같은 디렉터리임: {}",
+            dest.display()
+        ));
     }
     let mut files: Vec<PathBuf> = Vec::new();
     let st = out.join("build_status.json");
@@ -721,7 +1153,10 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
         return Err(format!("내보내기 대상이 심볼릭 링크임: {}", dest.display()));
     }
     if dest.exists() && !dest.is_dir() {
-        return Err(format!("내보내기 대상이 디렉터리가 아님: {}", dest.display()));
+        return Err(format!(
+            "내보내기 대상이 디렉터리가 아님: {}",
+            dest.display()
+        ));
     }
     for (rel, _) in &prepared {
         let target = dest.join(rel);
@@ -738,10 +1173,39 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
         }
     }
 
+    // 목적지의 상위 구성 요소가 심볼릭 링크면 밖으로 따라가지 않는다 (#737).
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let canon_dest = fs::canonicalize(dest).map_err(|e| e.to_string())?;
     for (rel, text) in &prepared {
+        let mut cur = dest.to_path_buf();
+        let comps: Vec<_> = rel.components().collect();
+        for c in &comps[..comps.len().saturating_sub(1)] {
+            cur.push(c.as_os_str());
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!(
+                        "내보내기 경로에 심볼릭 링크가 있음: {}",
+                        cur.display()
+                    ));
+                }
+                Ok(m) if !m.is_dir() => {
+                    return Err(format!(
+                        "내보내기 경로가 디렉터리가 아님: {}",
+                        cur.display()
+                    ));
+                }
+                _ => {}
+            }
+            fs::create_dir_all(&cur).map_err(|e| e.to_string())?;
+        }
         let target = dest.join(rel);
-        if let Some(p) = target.parent() {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        let parent_canon =
+            fs::canonicalize(target.parent().unwrap_or(dest)).map_err(|e| e.to_string())?;
+        if !parent_canon.starts_with(&canon_dest) {
+            return Err(format!(
+                "내보내기 대상이 목적지 밖을 가리킴: {}",
+                target.display()
+            ));
         }
         write_atomic(&target, text)?;
     }
@@ -866,8 +1330,16 @@ mod tests {
             r#"{"result":"ok","ordin_shards":["p00","p01"],"steps":[]}"#,
         )
         .unwrap();
-        fs::write(dir.join("ordin/p00/summary.json"), r#"{"laws":20,"refs":1,"faults":{}}"#).unwrap();
-        fs::write(dir.join("ordin/p02/summary.json"), r#"{"laws":20,"refs":1,"faults":{}}"#).unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":20,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p02/summary.json"),
+            r#"{"laws":20,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
         let txt = report(&dir).unwrap();
         assert!(txt.contains("일부만"), "{txt}");
         assert!(txt.contains("p01"), "기대 조각 누락을 알리지 않는다: {txt}");
@@ -891,8 +1363,16 @@ mod tests {
             r#"{"laws":"10","refs":null,"faults":{"A":"1"}}"#,
         )
         .unwrap();
-        fs::write(dir.join("ordin/summary.json"), r#"{"laws":1,"refs":1,"faults":{}}"#).unwrap();
-        assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 1, "형식 오류를 성공으로 보고했다");
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":1,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run(&[dir.to_string_lossy().into_owned()]),
+            1,
+            "형식 오류를 성공으로 보고했다"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -903,9 +1383,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("law")).unwrap();
         fs::write(dir.join("law/summary.json"), "{}").unwrap();
-        assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 1, "빈 요약을 성공으로 보고했다");
+        assert_eq!(
+            run(&[dir.to_string_lossy().into_owned()]),
+            1,
+            "빈 요약을 성공으로 보고했다"
+        );
 
-        let only_status = std::env::temp_dir().join(format!("klaw_cs_onlystatus_{}", std::process::id()));
+        let only_status =
+            std::env::temp_dir().join(format!("klaw_cs_onlystatus_{}", std::process::id()));
         let _ = fs::remove_dir_all(&only_status);
         fs::create_dir_all(&only_status).unwrap();
         fs::write(
@@ -925,9 +1410,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ordin/p00")).unwrap();
         fs::create_dir_all(dir.join("ordin/p01")).unwrap();
-        fs::write(dir.join("ordin/summary.json"), r#"{"laws":5,"refs":1,"faults":{}}"#).unwrap();
-        fs::write(dir.join("ordin/p00/summary.json"), r#"{"laws":20,"refs":1,"faults":{}}"#).unwrap();
-        fs::write(dir.join("ordin/p01/summary.json"), r#"{"laws":20,"refs":1,"faults":{}}"#).unwrap();
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":5,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":20,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p01/summary.json"),
+            r#"{"laws":20,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
         let code = run(&[dir.to_string_lossy().into_owned()]);
         let txt = report(&dir).unwrap();
         assert_eq!(code, 1, "{txt}");
@@ -938,26 +1435,39 @@ mod tests {
     /// 이슈 737: `--export` 는 중간 실패로 목적지를 반쯤 갱신하지 않고, 심볼릭 링크를 따라 쓰지 않는다.
     #[test]
     fn export_is_all_or_nothing_and_refuses_symlink_targets() {
-        let root = std::env::temp_dir().join(format!("klaw_cs_export_atomic_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("klaw_cs_export_atomic_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let out = root.join("out");
         let dest = root.join("dest");
         fs::create_dir_all(out.join("law")).unwrap();
         fs::create_dir_all(out.join("ordin")).unwrap();
-        fs::write(out.join("law/summary.json"), r#"{"laws":1,"refs":1,"faults":{}}"#).unwrap();
+        fs::write(
+            out.join("law/summary.json"),
+            r#"{"laws":1,"refs":1,"faults":{}}"#,
+        )
+        .unwrap();
         fs::write(out.join("ordin/summary.json"), "{ 깨진").unwrap();
         assert!(export(&out, &dest).is_err());
         assert!(!dest.join("law/summary.json").exists(), "중간까지 썼다");
 
-        fs::write(out.join("ordin/summary.json"), r#"{"laws":2,"refs":2,"faults":{}}"#).unwrap();
+        fs::write(
+            out.join("ordin/summary.json"),
+            r#"{"laws":2,"refs":2,"faults":{}}"#,
+        )
+        .unwrap();
         fs::create_dir_all(dest.join("ordin")).unwrap();
         fs::write(root.join("secret.json"), "original").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("secret.json"), dest.join("ordin/summary.json")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret.json"), dest.join("ordin/summary.json"))
+            .unwrap();
         #[cfg(unix)]
         {
             assert!(export(&out, &dest).is_err(), "심볼릭 링크 대상을 덮어썼다");
-            assert_eq!(fs::read_to_string(root.join("secret.json")).unwrap(), "original");
+            assert_eq!(
+                fs::read_to_string(root.join("secret.json")).unwrap(),
+                "original"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -969,9 +1479,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("klaw_cs_exportopt_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("build_status.json"), r#"{"result":"ok","steps":[]}"#).unwrap();
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[]}"#,
+        )
+        .unwrap();
         assert_eq!(
-            run(&[dir.to_string_lossy().into_owned(), "--export".into(), "--foo".into()]),
+            run(&[
+                dir.to_string_lossy().into_owned(),
+                "--export".into(),
+                "--foo".into()
+            ]),
             2
         );
         let _ = fs::remove_dir_all(&dir);
@@ -987,8 +1505,16 @@ mod tests {
         fs::write(dir.join("ordin/summary.json"), r#"{"laws":0,"refs":0}"#).unwrap();
         fs::write(dir.join("ordin/p00/summary.json"), "{}").unwrap();
         let rep = report_detailed(&dir).unwrap();
-        let empty_hits = rep.problems.iter().filter(|p| p.contains("빈 요약({})")).count();
-        assert_eq!(empty_hits, 1, "같은 문제를 두 번 세면 안 된다: {:?}", rep.problems);
+        let empty_hits = rep
+            .problems
+            .iter()
+            .filter(|p| p.contains("빈 요약({})"))
+            .count();
+        assert_eq!(
+            empty_hits, 1,
+            "같은 문제를 두 번 세면 안 된다: {:?}",
+            rep.problems
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1032,22 +1558,37 @@ mod tests {
             dir.join("build_status.json"),
             r#"{"result":"ok","ordin_shards":["p00","p01"],"steps":[{"name":"law","seconds":120,"rc":0}]}"#,
         ).unwrap();
-        fs::write(dir.join("law/summary.json"), r#"{"laws":10,"refs":5,"faults":{"A":1}}"#).unwrap();
-        fs::write(dir.join("ordin/p00/summary.json"), r#"{"laws":20,"refs":3,"faults":{"B":2}}"#).unwrap();
-        fs::write(dir.join("ordin/p01/summary.json"), r#"{"laws":20,"refs":4,"faults":{"B":1,"C":3}}"#).unwrap();
+        fs::write(
+            dir.join("law/summary.json"),
+            r#"{"laws":10,"refs":5,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":20,"refs":3,"faults":{"B":2}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p01/summary.json"),
+            r#"{"laws":20,"refs":4,"faults":{"B":1,"C":3}}"#,
+        )
+        .unwrap();
 
         let txt = report(&dir).unwrap();
         assert!(txt.contains("- 결과: ok"));
         assert!(txt.contains("- law: 법령 10, 인용 5, 진단 A 1"));
-        assert!(txt.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
+        assert!(txt
+            .contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
 
         // 병합된 ordin/summary.json 이 있어도 완료 조각 수를 오판하지 않는다.
         fs::write(
             dir.join("ordin/summary.json"),
             r#"{"laws":20,"refs":7,"faults":{"B":3,"C":3},"shards":["p00","p01"]}"#,
-        ).unwrap();
+        )
+        .unwrap();
         let merged_txt = report(&dir).unwrap();
-        assert!(merged_txt.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
+        assert!(merged_txt
+            .contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
         assert!(!merged_txt.contains("일부만"));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1060,6 +1601,12 @@ mod tests {
         let _ = fs::remove_dir_all(&exp);
         fs::create_dir_all(dir.join("ordin/p00")).unwrap();
         fs::create_dir_all(dir.join("ordin/p100")).unwrap();
+        fs::create_dir_all(dir.join("law")).unwrap();
+        fs::write(
+            dir.join("law/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
         fs::write(
             dir.join("ordin/p00/summary.json"),
             r#"{"laws":10,"refs":2,"faults":{"A":1}}"#,
@@ -1072,7 +1619,10 @@ mod tests {
         .unwrap();
 
         let txt = report(&dir).unwrap();
-        assert!(txt.contains("- ordin: 법령 17, 인용 7, 진단 A 3, B 1"), "{txt}");
+        assert!(
+            txt.contains("- ordin: 법령 17, 인용 7, 진단 A 3, B 1"),
+            "{txt}"
+        );
 
         export(&dir, &exp).unwrap();
         assert!(exp.join("ordin/p00/summary.json").is_file());
@@ -1096,7 +1646,9 @@ mod tests {
         .unwrap();
         let txt_with_status = report(&dir).unwrap();
         assert!(
-            txt_with_status.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 A 3, B 1"),
+            txt_with_status.contains(
+                "- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 A 3, B 1"
+            ),
             "{txt_with_status}"
         );
 
@@ -1106,12 +1658,16 @@ mod tests {
 
     #[test]
     fn export_rejects_missing_or_empty_build_output() {
-        let root = std::env::temp_dir().join(format!("klaw_cs_export_missing_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("klaw_cs_export_missing_{}", std::process::id()));
         let dest = root.join("dest");
         let _ = fs::remove_dir_all(&root);
         assert!(export(&root.join("missing"), &dest).is_err());
         assert!(report(&root.join("missing")).is_err());
-        assert_eq!(run(&[root.join("missing").to_string_lossy().into_owned()]), 1);
+        assert_eq!(
+            run(&[root.join("missing").to_string_lossy().into_owned()]),
+            1
+        );
         assert!(!dest.exists());
         fs::create_dir_all(root.join("empty")).unwrap();
         assert!(export(&root.join("empty"), &dest).is_err());
@@ -1121,13 +1677,28 @@ mod tests {
         // admrul 요약이 report 및 --export 양쪽에 포함돼야 한다 (#665).
         let with_adm = root.join("with_admrul");
         fs::create_dir_all(with_adm.join("admrul")).unwrap();
+        fs::create_dir_all(with_adm.join("law")).unwrap();
+        fs::write(
+            with_adm.join("law/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(with_adm.join("ordin")).unwrap();
+        fs::write(
+            with_adm.join("ordin/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
         fs::write(
             with_adm.join("admrul/summary.json"),
             r#"{"laws":12,"refs":34,"faults":{"M":5}}"#,
         )
         .unwrap();
         let rep = report(&with_adm).unwrap();
-        assert!(rep.contains("- admrul: 법령 12, 인용 34, 진단 M 5"), "{rep}");
+        assert!(
+            rep.contains("- admrul: 법령 12, 인용 34, 진단 M 5"),
+            "{rep}"
+        );
         export(&with_adm, &dest).unwrap();
         assert!(dest.join("admrul/summary.json").is_file());
 
@@ -1199,13 +1770,32 @@ mod tests {
             .env("KLAW_FETCH_TARGETS", "law  admrul, ordin ")
             .output()
             .unwrap();
-        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("ARG:--snapshot\nARG:snap/2026-12-15\n"), "{stdout}");
-        assert!(stdout.contains("ARG:--rps\nARG:3.5\nARG:--workers\nARG:2\n"), "{stdout}");
-        assert!(stdout.contains("ARG:--targets\nARG:law,admrul,ordin\n"), "{stdout}");
-        assert!(stdout.contains("ARG:--include-nts\n"), "default should enable --include-nts: {stdout}");
-        assert!(!stdout.contains("ARG:test_secret_key"), "OC leaked in argv: {stdout}");
+        assert!(
+            stdout.contains("ARG:--snapshot\nARG:snap/2026-12-15\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("ARG:--rps\nARG:3.5\nARG:--workers\nARG:2\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("ARG:--targets\nARG:law,admrul,ordin\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("ARG:--include-nts\n"),
+            "default should enable --include-nts: {stdout}"
+        );
+        assert!(
+            !stdout.contains("ARG:test_secret_key"),
+            "OC leaked in argv: {stdout}"
+        );
 
         let mut cmd_default = Command::new("bash");
         clean_fetch_env(&mut cmd_default);
@@ -1218,7 +1808,10 @@ mod tests {
         let stdout_def = String::from_utf8_lossy(&out_default.stdout);
         assert!(stdout_def.contains("ARG:--tier\nARG:all\n"), "{stdout_def}");
         assert!(stdout_def.contains("ARG:--include-nts\n"), "{stdout_def}");
-        assert!(!stdout_def.contains("ARG:test_secret_key"), "OC leaked in argv: {stdout_def}");
+        assert!(
+            !stdout_def.contains("ARG:test_secret_key"),
+            "OC leaked in argv: {stdout_def}"
+        );
 
         let mut cmd_no_nts = Command::new("bash");
         clean_fetch_env(&mut cmd_no_nts);
@@ -1229,7 +1822,10 @@ mod tests {
             .unwrap();
         assert!(out_no_nts.status.success());
         let stdout_no_nts = String::from_utf8_lossy(&out_no_nts.stdout);
-        assert!(!stdout_no_nts.contains("ARG:--include-nts\n"), "{stdout_no_nts}");
+        assert!(
+            !stdout_no_nts.contains("ARG:--include-nts\n"),
+            "{stdout_no_nts}"
+        );
 
         // #773: 잘못된 인자는 수집 시작 전에 사용법 오류(2)로 거부하고 스텁을 실행하지 않는다.
         let run = |script: &Path, args: &[&str], envs: &[(&str, Option<&str>)]| {
@@ -1277,7 +1873,11 @@ mod tests {
         ];
         for args in bad_cases {
             let (code, stdout, stderr) = run(&fetch_all, args, &[]);
-            assert_eq!(code, Some(2), "args={args:?} stdout={stdout} stderr={stderr}");
+            assert_eq!(
+                code,
+                Some(2),
+                "args={args:?} stdout={stdout} stderr={stderr}"
+            );
             assert!(!stdout.contains("ARG:"), "args={args:?} stdout={stdout}");
         }
         // 공백뿐인 환경변수 대상 목록은 전체 수집으로 넓히지 않는다.
@@ -1297,11 +1897,8 @@ mod tests {
         assert_eq!(code, Some(2), "{stdout}");
 
         // 시작 로그는 실제 전달 범위(targets)와 일치한다.
-        let (code, stdout, stderr) = run(
-            &fetch_all,
-            &["--oc", "k", "--targets", "law", "snap"],
-            &[],
-        );
+        let (code, stdout, stderr) =
+            run(&fetch_all, &["--oc", "k", "--targets", "law", "snap"], &[]);
         assert_eq!(code, Some(0), "{stdout} {stderr}");
         assert!(stdout.contains("targets=law"), "{stdout}");
         assert!(!stdout.contains("tier="), "{stdout}");
@@ -1336,7 +1933,10 @@ mod tests {
             &[("KLAW_OC", Some("env_key")), ("LAW_OC", Some("law_key"))],
         );
         assert_eq!(code, Some(0), "{stdout} {stderr}");
-        assert!(stdout.contains("ENV:KLAW_OC=<unset> LAW_OC=<unset>"), "{stdout}");
+        assert!(
+            stdout.contains("ENV:KLAW_OC=<unset> LAW_OC=<unset>"),
+            "{stdout}"
+        );
         let (code, stdout, _) = run(
             &fetch_all,
             &["--oc", "k", "--oc-file", &key_arg, "snap"],
@@ -1350,12 +1950,19 @@ mod tests {
             &[("KLAW_OC", Some("env_key")), ("LAW_OC", Some("law_key"))],
         );
         assert_eq!(code, Some(0), "{stdout} {stderr}");
-        assert!(stdout.contains("ENV:KLAW_OC=env_key LAW_OC=<unset>"), "{stdout}");
+        assert!(
+            stdout.contains("ENV:KLAW_OC=env_key LAW_OC=<unset>"),
+            "{stdout}"
+        );
 
         // CARGO_TARGET_DIR 산출물을 실행한다.
         let custom_bin = tmp.join("custom/release/klaw-fetch");
         fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
-        fs::write(&custom_bin, "#!/usr/bin/env bash\necho CUSTOM-TARGET-STUB\n").unwrap();
+        fs::write(
+            &custom_bin,
+            "#!/usr/bin/env bash\necho CUSTOM-TARGET-STUB\n",
+        )
+        .unwrap();
         fs::set_permissions(&custom_bin, fs::Permissions::from_mode(0o755)).unwrap();
         let custom_dir = tmp.join("custom").to_string_lossy().into_owned();
         let (code, stdout, stderr) = run(
@@ -1430,7 +2037,11 @@ mod tests {
         let parent_cfg = tmp.join("parent/.cargo");
         fs::create_dir_all(&parent_cfg).unwrap();
         fs::create_dir_all(tmp.join("parent/child")).unwrap();
-        fs::write(parent_cfg.join("config"), "[build]\ntarget-dir = \"elsewhere\"\n").unwrap();
+        fs::write(
+            parent_cfg.join("config"),
+            "[build]\ntarget-dir = \"elsewhere\"\n",
+        )
+        .unwrap();
         let mut cmd_parent = Command::new("bash");
         clean_fetch_env(&mut cmd_parent);
         let out = cmd_parent
@@ -1439,7 +2050,11 @@ mod tests {
             .current_dir(tmp.join("parent/child"))
             .output()
             .unwrap();
-        assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(
+            !out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("CARGO_TARGET_DIR"),
             "{}",
@@ -1545,5 +2160,229 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    #[test]
+    fn scrub_covers_892_leaks_870() {
+        let v = scrub(&json!({
+            "a": "2>/var/tmp/secret/file.xml 실패",
+            "b": "~/secret/file.xml 그리고 $HOME/secret/file.xml",
+            "c": "/var/tmp/run(1)/secret/file.xml",
+            "d": "/home/o'brien/secret/file.xml",
+            "e": "/out/2026-12-18T15:23:32/summary.json",
+            "f": "/srv/secret folder",
+            "g": "home/user/project/file.txt 와 Users\\me\\secret\\x.xml",
+            "h": "ftp://user:pw@host.example/path?token=SEC",
+            "i": "postgres://user:pw@db.example/x 와 redis://:pw@cache.example/0",
+            "j": "https://example.com/x;jsessionid=SECRET",
+            "k": "https://example.com/?a=1,token=SECRET",
+            "l": "/var/tmp/secret /var/tmp/secret/build"
+        }));
+        let s = v.to_string();
+        for leak in [
+            "secret/",
+            "run(1)",
+            "o'brien",
+            "15:23:32",
+            "secret folder",
+            "user:project",
+            "Users\\\\me",
+            "pw@",
+            "SECRET",
+            "token=SEC",
+            "/var/tmp",
+            "secret",
+        ] {
+            assert!(!s.contains(leak), "누출 {leak:?}: {s}");
+        }
+        assert!(s.contains("file.xml"), "{s}");
+        assert!(s.contains("summary.json"), "{s}");
+        assert!(s.contains("jsessionid=***"), "{s}");
+        assert!(s.contains("token=***"), "{s}");
+        assert!(s.contains("***@cache.example"), "{s}");
+        assert!(s.contains("folder"), "{s}");
+    }
+
+    #[test]
+    fn report_scrubs_step_names_and_fault_keys_and_flags_failed_state_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs_scrubrep870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law")).unwrap();
+        fs::create_dir_all(dir.join("ordin")).unwrap();
+        fs::write(
+            dir.join("law/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{"/var/tmp/secret":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[{"name":"/var/tmp/secret/build","seconds":1,"rc":0}]}"#,
+        )
+        .unwrap();
+        let rep = report_detailed(&dir).unwrap();
+        assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+        assert!(!rep.text.contains("/var/tmp"), "{}", rep.text);
+        assert!(rep.text.contains("build"), "{}", rep.text);
+        assert!(rep.text.contains("secret 1"), "{}", rep.text);
+
+        // 빌드 실패 상태와 비0 종료 코드를 종료 코드 0 으로 넘기지 않는다.
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"failed","steps":[{"name":"law","seconds":1,"rc":1}]}"#,
+        )
+        .unwrap();
+        let rep = report_detailed(&dir).unwrap();
+        assert_eq!(rep.problems.len(), 2, "{:?}", rep.problems);
+        assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_flags_merged_faults_shards_broken_and_duplicate_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs_892_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law")).unwrap();
+        fs::write(
+            dir.join("law/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p000")).unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p000/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{"Z":99},"shards":["p00",123,"",null]}"#,
+        )
+        .unwrap();
+        let rep = report_detailed(&dir).unwrap();
+        let joined = rep.problems.join("\n");
+        assert!(joined.contains("faults"), "faults 불일치: {joined}");
+        assert!(
+            joined.contains("shards"),
+            "shards 불일치/잘못된 항목: {joined}"
+        );
+        assert!(joined.contains("같은 조각 번호가 중복됨"), "{joined}");
+        // p00/p000 을 이중 집계하지 않는다: 법령 1, 진단 A 1.
+        assert!(!rep.text.contains("A 2"), "{}", rep.text);
+
+        // summary.json 없는 조각 폴더·깨진 링크를 무시하지 않는다.
+        fs::remove_dir_all(dir.join("ordin/p000")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p01")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p02")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            dir.join("nonexistent.json"),
+            dir.join("ordin/p02/summary.json"),
+        )
+        .unwrap();
+        let rep = report_detailed(&dir).unwrap();
+        let joined = rep.problems.join("\n");
+        assert!(joined.contains("ordin/p01: summary.json 없음"), "{joined}");
+        assert!(joined.contains("ordin/p02"), "{joined}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_flags_negative_missing_faults_object_and_overflow_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs_neg870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law")).unwrap();
+        fs::write(
+            dir.join("law/summary.json"),
+            r#"{"laws":-1,"refs":-2,"faults":[1,2]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p01")).unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            format!(
+                r#"{{"laws":{},"refs":0,"faults":{{"A":{}}}}}"#,
+                i64::MAX,
+                i64::MAX
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p01/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","steps":[{"name":5,"seconds":-1,"rc":"0"}]}"#,
+        )
+        .unwrap();
+        let rep = report_detailed(&dir).unwrap();
+        let joined = rep.problems.join("\n");
+        assert!(joined.contains("law[0].laws 값이 음수임"), "{joined}");
+        assert!(joined.contains("law[0].refs 값이 음수임"), "{joined}");
+        assert!(joined.contains("law[0].faults 가 객체가 아님"), "{joined}");
+        assert!(joined.contains("합산이 넘침"), "{joined}");
+        assert!(joined.contains("name 이 문자열이 아님"), "{joined}");
+        assert!(joined.contains("seconds 가 음수"), "{joined}");
+        assert!(joined.contains("rc 값이 정수가 아님"), "{joined}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_checks_problems_dest_out_and_parent_symlink_870() {
+        let root = std::env::temp_dir().join(format!("klaw_cs_exp870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let out = root.join("out");
+        fs::create_dir_all(out.join("law")).unwrap();
+        fs::create_dir_all(out.join("ordin")).unwrap();
+        fs::write(
+            out.join("law/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            out.join("ordin/summary.json"),
+            r#"{"laws":1,"refs":0,"faults":{}}"#,
+        )
+        .unwrap();
+        // 같은 디렉터리로 내보내기 거부.
+        assert!(export(&out, &out).as_err_contains("같은 디렉터리"));
+        // 대상의 부모 구성 요소가 심볼릭 링크면 거부.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let dest = root.join("dest");
+            fs::create_dir_all(&dest).unwrap();
+            std::os::unix::fs::symlink(&outside, dest.join("law")).unwrap();
+            assert!(export(&out, &dest).as_err_contains("심볼릭 링크"));
+        }
+        // 보고서 문제(빈 요약)가 있으면 내보내지 않는다.
+        fs::write(out.join("law/summary.json"), "{}").unwrap();
+        let dest2 = root.join("dest2");
+        assert!(export(&out, &dest2).as_err_contains("보고서 문제"));
+        assert!(!dest2.join("law/summary.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[allow(dead_code)]
+trait ErrContains {
+    fn as_err_contains(&self, needle: &str) -> bool;
+}
+impl ErrContains for Result<(), String> {
+    fn as_err_contains(&self, needle: &str) -> bool {
+        matches!(self, Err(e) if e.contains(needle))
     }
 }

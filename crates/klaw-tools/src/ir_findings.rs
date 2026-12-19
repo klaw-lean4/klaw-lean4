@@ -61,7 +61,10 @@ pub fn art_code(v: &Value) -> Option<i64> {
     let rx = RX.get_or_init(|| Regex::new(r"제(\d+)조(?:의(\d+))?").unwrap());
     let caps = rx.captures(&s)?;
     let main: i64 = caps[1].parse().ok()?;
-    let sub: i64 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+    let sub: i64 = caps
+        .get(2)
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0);
     Some(main * 1000 + sub)
 }
 
@@ -78,7 +81,11 @@ pub fn make_id(f: &Value) -> Option<String> {
     let kind = squash(f.get("kind")?.as_str()?);
     let law_id = p.get("law_id")?.as_str()?;
     let mut id = format!("{kind}:{law_id}:{art}");
-    if let Some(term) = f.get("term").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+    if let Some(term) = f
+        .get("term")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
         id.push(':');
         id.push_str(&squash(term));
     }
@@ -136,20 +143,66 @@ pub fn check(items: &[Value]) -> Vec<String> {
         if !VERDICTS.contains(&verdict) {
             errs.push(format!("{who}: 대조 결과는 {}", VERDICTS.join("/")));
         }
-        for k in ["checked", "snapshot"] {
+        let mut parsed_dates: [Option<NaiveDate>; 2] = [None, None];
+        for (di, k) in ["checked", "snapshot"].iter().enumerate() {
             let s = f.get(k).and_then(Value::as_str).unwrap_or("");
-            if NaiveDate::parse_from_str(s, "%Y-%m-%d").is_err() {
-                errs.push(format!("{who}: {k} 는 YYYY-MM-DD"));
+            match NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                Ok(d) => parsed_dates[di] = Some(d),
+                Err(_) => errs.push(format!("{who}: {k} 는 YYYY-MM-DD")),
             }
         }
-        let places = f.get("places").and_then(Value::as_array).cloned().unwrap_or_default();
+        let (checked_d, snapshot_d) = (parsed_dates[0], parsed_dates[1]);
+        if let (Some(c), Some(sn)) = (checked_d, snapshot_d) {
+            if sn > c {
+                // 스냅샷이 확인일보다 뒤면 그 스냅샷을 보고 확인한 문장이 아니다 (#791).
+                errs.push(format!("{who}: snapshot({sn}) 이 checked({c}) 보다 뒤임"));
+            }
+        }
+        if let Some(c) = checked_d {
+            let today = (chrono::Utc::now() + chrono::Duration::hours(9)).date_naive();
+            if c > today {
+                errs.push(format!("{who}: checked({c}) 가 미래 날짜임"));
+            }
+        }
+        if let Some(iss) = f.get("issue") {
+            let neg = match iss {
+                Value::Number(n) => n.as_i64().map(|x| x < 0).unwrap_or(true),
+                Value::String(s) => s.trim().parse::<i64>().map(|x| x < 0).unwrap_or(true),
+                _ => true,
+            };
+            if neg {
+                errs.push(format!("{who}: issue 가 음수이거나 정수가 아님"));
+            }
+        }
+        let places = f
+            .get("places")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        // 조문이 하나도 없는 발견은 공허하게 통과하지 않는다 (#791/#870).
+        if places.is_empty() {
+            errs.push(format!("{who}: 조문(places)이 비어 있음"));
+            continue;
+        }
+        for (pi, p) in places.iter().enumerate() {
+            match p.get("law_id") {
+                Some(Value::String(s)) if !s.trim().is_empty() => {}
+                Some(Value::String(_)) | None => {
+                    errs.push(format!("{who}: places[{pi}].law_id 가 비어 있음"));
+                }
+                // 숫자 law_id 를 문자열 ID 대조에서 조용히 건너뛰지 않는다 (#791).
+                Some(_) => errs.push(format!("{who}: places[{pi}].law_id 는 문자열이어야 함")),
+            }
+        }
         let bad_place = places.iter().any(|p| {
             !(is_truthy(p.get("law"))
-                && is_truthy(p.get("law_id"))
+                && matches!(p.get("law_id"), Some(Value::String(s)) if !s.trim().is_empty())
                 && p.get("art").and_then(art_code).is_some())
         });
         if bad_place {
-            errs.push(format!("{who}: 조문에는 law, law_id, art(제N조…)가 있어야 함"));
+            errs.push(format!(
+                "{who}: 조문에는 law, law_id(문자열), art(제N조…)가 있어야 함"
+            ));
             continue;
         }
         if let Some(expected) = make_id(f) {
@@ -158,9 +211,13 @@ pub fn check(items: &[Value]) -> Vec<String> {
             }
         }
         if verdict == "확인"
-            && !places
-                .iter()
-                .all(|p| !p.get("quote").and_then(Value::as_str).unwrap_or("").trim().is_empty())
+            && !places.iter().all(|p| {
+                !p.get("quote")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            })
         {
             errs.push(format!("{who}: '확인' 인데 원문 인용이 비어 있음"));
         }
@@ -216,7 +273,9 @@ pub fn signatures_checked(
                     for r in recs {
                         let kind = squash(&val_str(r.get("kind")));
                         let term = squash(&val_str(r.get("term")));
-                        let sides: Vec<&Value> = if let Some(arr) = r.get("variants").and_then(Value::as_array) {
+                        let sides: Vec<&Value> = if let Some(arr) =
+                            r.get("variants").and_then(Value::as_array)
+                        {
                             arr.iter().collect()
                         } else if let Some(arr) = r.get("constraints").and_then(Value::as_array) {
                             arr.iter().collect()
@@ -302,7 +361,11 @@ pub fn in_build_checked(items: &[Value], out: &Path) -> Result<BTreeMap<String, 
         let kind_raw = val_str(f.get("kind"));
         let kind = squash(&kind_raw);
         let term = squash(&val_str(f.get("term")));
-        let places = f.get("places").and_then(Value::as_array).cloned().unwrap_or_default();
+        let places = f
+            .get("places")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let need: &[Value] = if has_hangul(&kind_raw) {
             &places
         } else {
@@ -438,7 +501,9 @@ pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
 
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        eprintln!("usage: klaw-tools ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]");
+        eprintln!(
+            "usage: klaw-tools ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]"
+        );
         return if args.is_empty() { 2 } else { 0 };
     }
     let cmd = args[0].as_str();
@@ -508,7 +573,7 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("빌드 출력 폴더가 없음: {}", od.display());
             return 1;
         }
-                let map = match in_build_checked(&items, &od) {
+        let map = match in_build_checked(&items, &od) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{e}");
@@ -522,7 +587,11 @@ pub fn run(args: &[String]) -> i32 {
         println!(
             "발견 {}건, {} 통과",
             items.len(),
-            if cmd == "verify" { "원문 인용 확인" } else { "형식 검사" }
+            if cmd == "verify" {
+                "원문 인용 확인"
+            } else {
+                "형식 검사"
+            }
         );
     }
     0
@@ -701,5 +770,78 @@ mod tests {
             String::new()
         )));
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn rejects_empty_places_numeric_law_id_date_order_future_and_negative_issue_870() {
+        // 빈 places
+        let mut empty = sample_item("인용");
+        empty["places"] = json!([]);
+        let e_empty = check(&[empty]);
+        assert!(
+            e_empty
+                .iter()
+                .any(|e| e.contains("빈 칸") && e.contains("places")),
+            "빈 places 는 빈 칸 오류로 거부된다: {e_empty:?}"
+        );
+        let mut non_array = sample_item("인용");
+        non_array["places"] = json!(123);
+        assert!(
+            check(&[non_array])
+                .iter()
+                .any(|e| e.contains("조문(places)이 비어")),
+            "{:?}",
+            check(&[sample_item("인용")])
+        );
+
+        // 숫자 law_id
+        let mut num = sample_item("인용");
+        num["places"][0]["law_id"] = json!(1234);
+        let errs = check(&[num]);
+        assert!(
+            errs.iter().any(|e| e.contains("law_id 는 문자열이어야 함")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("law_id(문자열)")),
+            "{errs:?}"
+        );
+
+        // snapshot 이 checked 보다 뒤
+        let mut order = sample_item("인용");
+        order["snapshot"] = json!("2026-12-11");
+        assert!(
+            check(&[order]).iter().any(|e| e.contains("뒤임")),
+            "{:?}",
+            check(&[sample_item("인용")])
+        );
+
+        // 미래 checked
+        let mut fut = sample_item("인용");
+        fut["checked"] = json!("2999-01-01");
+        assert!(
+            check(&[fut]).iter().any(|e| e.contains("미래 날짜")),
+            "{:?}",
+            check(&[sample_item("인용")])
+        );
+
+        // 음수 issue
+        let mut neg = sample_item("인용");
+        neg["issue"] = json!(-5);
+        assert!(
+            check(&[neg]).iter().any(|e| e.contains("issue 가 음수")),
+            "{:?}",
+            check(&[sample_item("인용")])
+        );
+
+        // 양성: 정상 항목은 통과한다.
+        assert!(check(&[sample_item("인용")]).is_empty());
+    }
+
+    #[test]
+    fn real_findings_file_passes_check_870() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ir-report/findings.jsonl");
+        let items = load(&p).unwrap();
+        let errs = check(&items);
+        assert!(errs.is_empty(), "{errs:?}");
     }
 }

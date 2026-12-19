@@ -23,28 +23,89 @@ pub fn replace_once(text: &str, before: &str, after: &str) -> Result<String, Str
     Ok(text.replacen(before, after, 1))
 }
 
-fn article_rx() -> &'static Regex {
-    static ART_RX: OnceLock<Regex> = OnceLock::new();
-    ART_RX.get_or_init(|| Regex::new(r"(?s)<조문단위(?:\s[^>]*)?>.*?</조문단위>").unwrap())
+/// `<조문단위>` 블록의 바이트 범위를 문서 순서대로 찾는다.
+/// 자기종료(`<조문단위/>`)는 빈 블록으로, 닫히지 않은 단위는 다음 `<조문단위` 앞에서 끝내
+/// 뒤의 정상 조문을 삼키지 않는다 (#870).
+fn article_blocks(text: &str) -> Vec<(usize, usize)> {
+    const OPEN: &str = "<조문단위";
+    const CLOSE: &str = "</조문단위>";
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find(OPEN) {
+        let start = pos + rel;
+        let after = &text[start + OPEN.len()..];
+        if !after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+            pos = start + OPEN.len();
+            continue;
+        }
+        let Some(gt_rel) = text[start..].find('>') else {
+            break;
+        };
+        let gt = start + gt_rel;
+        let open_tag = &text[start..=gt];
+        if open_tag.trim_end().ends_with("/>") {
+            out.push((start, gt + 1));
+            pos = gt + 1;
+            continue;
+        }
+        let body_start = gt + 1;
+        let close_rel = text[body_start..].find(CLOSE);
+        let next_open_rel = text[body_start..].find(OPEN);
+        match (close_rel, next_open_rel) {
+            (Some(c), Some(n)) if n < c => {
+                out.push((start, body_start + n));
+                pos = body_start + n;
+            }
+            (Some(c), _) => {
+                let end = body_start + c + CLOSE.len();
+                out.push((start, end));
+                pos = end;
+            }
+            (None, Some(n)) => {
+                out.push((start, body_start + n));
+                pos = body_start + n;
+            }
+            (None, None) => {
+                out.push((start, text.len()));
+                pos = text.len();
+            }
+        }
+    }
+    out
 }
 
 /// 조문 헤더: 블록의 첫 태그가 `<조문번호>` 여야 하고, `<조문여부>` 가 있으면 조문이어야 한다.
 /// 본문 안에 우연히 들어 있는 `<조문번호>` 나 삭제·개정 표시용 단위를 조문으로 세지 않는다.
+/// 태그 속성·공백 변형을 허용하고 가지번호 넘침은 0 이 아니라 실패로 본다 (#870).
 pub fn article_header(block: &str) -> Option<(i64, i64)> {
     static HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    static YN_RX: OnceLock<Regex> = OnceLock::new();
     let head = HEAD_RX.get_or_init(|| {
-        Regex::new(r"^<조문번호>(\d+)</조문번호>(?:\s*<조문가지번호>(\d+)</조문가지번호>)?").unwrap()
+        Regex::new(
+            r"^<조문번호(?:\s[^>]*)?>\s*(\d+)\s*</조문번호>(?:\s*<조문가지번호(?:\s[^>]*)?>\s*(\d+)\s*</조문가지번호>)?",
+        )
+        .unwrap()
     });
+    if block.trim_end().ends_with("/>") && !block.contains("</") {
+        return None;
+    }
     let gt = block.find('>')?;
     let after = block[gt + 1..].trim_start();
     let c = head.captures(after)?;
     let no: i64 = c[1].parse().ok()?;
-    let branch: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-    if let Some(pos) = block.find("<조문여부>") {
-        let rest = &block[pos + "<조문여부>".len()..];
-        let end = rest.find("</조문여부>")?;
-        let yn = rest[..end].trim();
-        if !(yn.is_empty() || yn == "조문" || yn == "Y") {
+    let branch: i64 = match c.get(2) {
+        Some(m) => m.as_str().parse().ok()?,
+        None => 0,
+    };
+    if block.contains("<조문여부") {
+        let yn_rx =
+            YN_RX.get_or_init(|| Regex::new(r"<조문여부(\s[^>]*)?>([^<]*)</조문여부>").unwrap());
+        // 속성에 삭제 표시(삭제="1" 등)가 있거나 내용이 조문·Y 가 아니면 조문이 아니다.
+        let m = yn_rx.captures(block)?;
+        let attrs = m.get(1).map(|a| a.as_str()).unwrap_or("");
+        let yn = m.get(2).map(|a| a.as_str().trim()).unwrap_or("");
+        let deleted_attr = attrs.contains("삭제") || attrs.contains("deleted");
+        if deleted_attr || !(yn.is_empty() || yn == "조문" || yn == "Y") {
             return None;
         }
     }
@@ -52,20 +113,20 @@ pub fn article_header(block: &str) -> Option<(i64, i64)> {
 }
 
 pub fn delete_article(text: &str, number: i64, branch: i64) -> Result<(String, String), String> {
-    let mut hits = Vec::new();
-    for m in article_rx().find_iter(text) {
-        if article_header(m.as_str()) == Some((number, branch)) {
-            hits.push(m);
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in article_blocks(text) {
+        if article_header(&text[s..e]) == Some((number, branch)) {
+            hits.push((s, e));
         }
     }
     if hits.len() != 1 {
         return Err(format!("article-occurrence-{}", hits.len()));
     }
-    let m = hits[0];
-    let mut out = String::with_capacity(text.len() - m.as_str().len());
-    out.push_str(&text[..m.start()]);
-    out.push_str(&text[m.end()..]);
-    Ok((out, m.as_str().to_string()))
+    let (start, end) = hits[0];
+    let mut out = String::with_capacity(text.len() - (end - start));
+    out.push_str(&text[..start]);
+    out.push_str(&text[end..]);
+    Ok((out, text[start..end].to_string()))
 }
 
 fn is_self_citation_prefix(before: &str) -> bool {
@@ -83,21 +144,25 @@ fn is_chained_citation_gap(gap: &str) -> bool {
         )
         .unwrap()
     });
-    rx.is_match(gap)
+    // 인용 사이에 개정 주석(`<개정>`·`[...]`)이나 괄호 제목이 끼어도 연쇄로 본다 (#870).
+    let strip = Regex::new(r"<[^>]*>|\[[^\]]*\]|\([^)]*\)").unwrap();
+    let cleaned = strip.replace_all(gap, "");
+    rx.is_match(&cleaned)
 }
 
 fn is_external_citation_prefix(before: &str) -> bool {
     static BRACKET_LAW_RX: OnceLock<Regex> = OnceLock::new();
     static BARE_LEVEL_RX: OnceLock<Regex> = OnceLock::new();
     static NAMED_LAW_RX: OnceLock<Regex> = OnceLock::new();
-    let bracket_law_rx = BRACKET_LAW_RX.get_or_init(|| {
-        Regex::new(r"」\s*(?:시행령|시행규칙|규칙|조례)?$").unwrap()
-    });
+    let bracket_law_rx =
+        BRACKET_LAW_RX.get_or_init(|| Regex::new(r"」\s*(?:시행령|시행규칙|규칙|조례)?$").unwrap());
     let bare_level_rx = BARE_LEVEL_RX.get_or_init(|| {
-        Regex::new(r#"(?:^|[\s,(·ㆍ“"「\[])(?:같은\s*법|동법|법|영|시행령|시행규칙|규칙|조례)$"#).unwrap()
+        Regex::new(r#"(?:^|[\s,(·ㆍ“"「\[])(?:같은\s*법|동법|법|영|시행령|시행규칙|규칙|조례)$"#)
+            .unwrap()
     });
     let named_law_rx = NAMED_LAW_RX.get_or_init(|| {
-        Regex::new(r"[가-힣]+(?:법률|법|시행령|시행규칙|규칙|조례|헌법|규정|기준|고시|훈령|예규)$").unwrap()
+        Regex::new(r"[가-힣]+(?:법률|법|시행령|시행규칙|규칙|조례|헌법|규정|기준|고시|훈령|예규)$")
+            .unwrap()
     });
 
     let trimmed = before.trim_end();
@@ -122,8 +187,9 @@ fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)>
         )
         .unwrap()
     });
-    let lead_heading_rx = LEAD_HEADING_RX
-        .get_or_init(|| Regex::new(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?").unwrap());
+    // 제목(`(...)`) 없는 `제2조에 따른다.` 는 조문 헤더가 아니라 인용이다 (#870).
+    let lead_heading_rx =
+        LEAD_HEADING_RX.get_or_init(|| Regex::new(r"^\s*제\d+조(?:의\d+)?\s*\([^)]*\)").unwrap());
     let note_rx = NOTE_RX.get_or_init(|| {
         Regex::new(
             r"<(?:개정|신설|전문개정|제목개정|타법개정|삭제|시행일)[^>]*>|\[(?:전문개정|본조신설|제목개정|타법개정|개정|신설|삭제)[^\]]*\]",
@@ -136,8 +202,12 @@ fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)>
     for m in body_tag_rx.find_iter(block) {
         let tag_str = m.as_str();
         let is_jo_body = tag_str.starts_with("<조문내용");
-        let Some(open_end) = tag_str.find('>') else { continue };
-        let Some(close_start) = tag_str.rfind("</") else { continue };
+        let Some(open_end) = tag_str.find('>') else {
+            continue;
+        };
+        let Some(close_start) = tag_str.rfind("</") else {
+            continue;
+        };
         if open_end + 1 >= close_start {
             continue;
         }
@@ -189,8 +259,16 @@ fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)>
             if is_ext {
                 continue;
             }
-            let rn: i64 = cap[1].parse().unwrap_or(0);
-            let rb: i64 = cap.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            let Ok(rn) = cap[1].parse::<i64>() else {
+                continue;
+            };
+            let rb: i64 = match cap.get(2) {
+                Some(x) => match x.as_str().parse::<i64>() {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+                None => 0,
+            };
             if rn > 0 {
                 out.push((
                     inner_start + full.start(),
@@ -208,9 +286,12 @@ fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)>
 /// 법 안에서 다른 조를 가리키는 인용을 문서 순서대로 모은다(자기 조문 인용 제외, 서로 다른 대상만).
 /// 타법 인용(`「민법」 제2조 및 제3조`)과 `<개정>` 주석 안 인용은 자기 참조로 세지 않는다.
 pub fn find_referenced_articles(text: &str) -> Vec<(i64, i64, String)> {
-    let parsed: Vec<((i64, i64), &str)> = article_rx()
-        .find_iter(text)
-        .filter_map(|m| article_header(m.as_str()).map(|h| (h, m.as_str())))
+    let parsed: Vec<((i64, i64), &str)> = article_blocks(text)
+        .into_iter()
+        .filter_map(|(s, e)| {
+            let b = &text[s..e];
+            article_header(b).map(|h| (h, b))
+        })
         .filter(|((n, _), _)| *n > 0)
         .collect();
     let existing: BTreeSet<(i64, i64)> = parsed.iter().map(|(h, _)| *h).collect();
@@ -232,18 +313,23 @@ pub fn find_referenced_articles(text: &str) -> Vec<(i64, i64, String)> {
 
 /// 이 법에 없는 조 번호로 만든 인용. 재작성 변이가 실제로 없는 조를 가리키게 한다.
 pub fn unused_citation(text: &str) -> String {
-    let existing: BTreeSet<i64> = article_rx()
-        .find_iter(text)
-        .filter_map(|m| article_header(m.as_str()).map(|(n, _)| n))
+    let existing: BTreeSet<i64> = article_blocks(text)
+        .into_iter()
+        .filter_map(|(s, e)| article_header(&text[s..e]).map(|(n, _)| n))
         .collect();
+    // 후보를 다 써도 존재하는 조를 돌려주지 않는다 (#870).
     let mut n: i64 = 99999;
-    for _ in 0..10000 {
+    while n > 0 {
         if !existing.contains(&n) {
             return format!("제{n}조");
         }
         n -= 1;
     }
-    "제99999조".to_string()
+    let mut n: i64 = 100000;
+    while existing.contains(&n) {
+        n += 1;
+    }
+    format!("제{n}조")
 }
 
 pub fn replace_reference(
@@ -256,17 +342,19 @@ pub fn replace_reference(
     if cite_token == replacement {
         return Err("same-value".into());
     }
-    for m in article_rx().find_iter(text) {
-        let s = m.as_str();
-        let Some((n, b)) = article_header(s) else { continue };
+    for (ms, me) in article_blocks(text) {
+        let s = &text[ms..me];
+        let Some((n, b)) = article_header(s) else {
+            continue;
+        };
         if n == target_no && b == target_br {
             continue;
         }
         // 타법 인용·개정 주석 안의 같은 토큰은 바꾸지 않는다.
         for (cs, ce, rn, rb, tok) in self_citations_in_block(s) {
             if rn == target_no && rb == target_br && tok == cite_token {
-                let start = m.start() + cs;
-                let end = m.start() + ce;
+                let start = ms + cs;
+                let end = ms + ce;
                 let mut out = String::with_capacity(text.len() - (end - start) + replacement.len());
                 out.push_str(&text[..start]);
                 out.push_str(replacement);
@@ -299,14 +387,11 @@ fn order_by_seed(xmls: &mut [PathBuf], seed: u64) {
     });
 }
 
-fn find_klaw_build() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        let sib = exe.with_file_name("klaw-build");
-        if sib.is_file() {
-            return sib;
-        }
-    }
-    PathBuf::from("rust/target/release/klaw-build")
+fn find_klaw_build() -> Option<PathBuf> {
+    // 실행 파일 옆의 검사기만 쓴다. 현재 작업 디렉터리의 상대 경로 바이너리는 쓰지 않는다 (#870).
+    let exe = std::env::current_exe().ok()?;
+    let sib = exe.with_file_name("klaw-build");
+    sib.is_file().then_some(sib)
 }
 
 /// 결함 줄의 신원. 줄 수가 아니라 어떤 결함이 생겼는지로 탐지를 판정한다.
@@ -321,7 +406,11 @@ fn fault_key(v: &serde_json::Value) -> String {
     };
     let law = {
         let ln = get("law_name");
-        if ln.is_empty() { get("law") } else { ln }
+        if ln.is_empty() {
+            get("law")
+        } else {
+            ln
+        }
     };
     format!(
         "{}|{}|{}|{}|{}|{}",
@@ -342,9 +431,12 @@ pub fn fault_keys(path: &Path) -> Result<Vec<String>, String> {
         if t.is_empty() {
             continue;
         }
-        match serde_json::from_str::<serde_json::Value>(t) {
-            Ok(serde_json::Value::Object(_)) => out.push(fault_key(&serde_json::from_str(t).unwrap())),
-            _ => out.push(format!("raw:{t}")),
+        // 손상된 행(비객체·빈 객체·아는 키가 없는 객체)은 결함으로 세지 않는다 (#870).
+        if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(t) {
+            let known = ["kind", "law_name", "law", "art", "quote", "msg", "lean"];
+            if known.iter().any(|k| m.contains_key(*k)) {
+                out.push(fault_key(&serde_json::Value::Object(m)));
+            }
         }
     }
     Ok(out)
@@ -366,13 +458,27 @@ pub fn new_faults(base: &[String], mutated: &[String]) -> usize {
     extra
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 fn run_with_timeout(bin: &Path, args: &[String], timeout: Duration) -> Result<ExitStatus, String> {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn: {e}"))?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    // 자식을 새 프로세스 그룹으로 띄워, 타임아웃 시 손자 프로세스까지 함께 보낸다 (#870).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -381,12 +487,37 @@ fn run_with_timeout(bin: &Path, args: &[String], timeout: Duration) -> Result<Ex
             Err(e) => return Err(format!("wait: {e}")),
         }
         if started.elapsed() > timeout {
+            #[cfg(unix)]
+            unsafe {
+                kill(-(child.id() as i32), 9);
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err("timeout".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn write_summary_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".summary.json.{}.{seq}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -400,35 +531,83 @@ pub fn run(args: &[String]) -> i32 {
         let need = |i: usize| -> Option<String> { args.get(i + 1).cloned() };
         match args[i].as_str() {
             "--body" => match need(i) {
-                Some(v) => { body_dir = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("mutation-survey: --body 값이 없습니다"); return 2; }
+                Some(v) => {
+                    body_dir = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                None => {
+                    eprintln!("mutation-survey: --body 값이 없습니다");
+                    return 2;
+                }
             },
             "--evidence" => match need(i) {
-                Some(v) => { evidence_dir = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("mutation-survey: --evidence 값이 없습니다"); return 2; }
+                Some(v) => {
+                    evidence_dir = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                None => {
+                    eprintln!("mutation-survey: --evidence 값이 없습니다");
+                    return 2;
+                }
             },
             "--seed" => match need(i).map(|v| v.parse::<u64>()) {
-                Some(Ok(v)) => { seed = v; i += 2; }
-                Some(Err(_)) => { eprintln!("mutation-survey: --seed 는 정수여야 합니다"); return 2; }
-                None => { eprintln!("mutation-survey: --seed 값이 없습니다"); return 2; }
+                Some(Ok(v)) => {
+                    seed = v;
+                    i += 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("mutation-survey: --seed 는 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("mutation-survey: --seed 값이 없습니다");
+                    return 2;
+                }
             },
             "--per-kind" => match need(i).map(|v| v.parse::<usize>()) {
-                Some(Ok(v)) if v > 0 => { per_kind = v; i += 2; }
-                Some(Ok(_)) => { eprintln!("mutation-survey: --per-kind 는 1 이상이어야 합니다"); return 2; }
-                Some(Err(_)) => { eprintln!("mutation-survey: --per-kind 는 정수여야 합니다"); return 2; }
-                None => { eprintln!("mutation-survey: --per-kind 값이 없습니다"); return 2; }
+                Some(Ok(v)) if v > 0 => {
+                    per_kind = v;
+                    i += 2;
+                }
+                Some(Ok(_)) => {
+                    eprintln!("mutation-survey: --per-kind 는 1 이상이어야 합니다");
+                    return 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("mutation-survey: --per-kind 는 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("mutation-survey: --per-kind 값이 없습니다");
+                    return 2;
+                }
             },
             "--timeout" => match need(i).map(|v| v.parse::<u64>()) {
-                Some(Ok(v)) if v > 0 => { timeout_s = v; i += 2; }
-                Some(Ok(_)) => { eprintln!("mutation-survey: --timeout 은 1초 이상이어야 합니다"); return 2; }
-                Some(Err(_)) => { eprintln!("mutation-survey: --timeout 은 초 단위 정수여야 합니다"); return 2; }
-                None => { eprintln!("mutation-survey: --timeout 값이 없습니다"); return 2; }
+                Some(Ok(v)) if v > 0 => {
+                    timeout_s = v;
+                    i += 2;
+                }
+                Some(Ok(_)) => {
+                    eprintln!("mutation-survey: --timeout 은 1초 이상이어야 합니다");
+                    return 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("mutation-survey: --timeout 은 초 단위 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("mutation-survey: --timeout 값이 없습니다");
+                    return 2;
+                }
             },
             "-h" | "--help" => {
                 eprintln!("usage: klaw-tools mutation-survey --body <xml-dir> --evidence <out-dir> [--seed 20261211] [--per-kind 5] [--timeout 600]");
                 return 0;
             }
-            other => { eprintln!("mutation-survey: 알 수 없는 인자: {other}"); return 2; }
+            other => {
+                eprintln!("mutation-survey: 알 수 없는 인자: {other}");
+                return 2;
+            }
         }
     }
     let (Some(body_dir), Some(evidence_dir)) = (body_dir, evidence_dir) else {
@@ -436,28 +615,49 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     };
     if !body_dir.is_dir() {
-        eprintln!("mutation-survey: --body 디렉터리가 없음: {}", body_dir.display());
+        eprintln!(
+            "mutation-survey: --body 디렉터리가 없음: {}",
+            body_dir.display()
+        );
         return 2;
     }
     if let Err(e) = fs::create_dir_all(&evidence_dir) {
         eprintln!("{e}");
         return 1;
     }
-    let klaw_build = find_klaw_build();
-    if !klaw_build.is_file() {
+    let summary_path = evidence_dir.join("summary.json");
+    // 실패로 끝날 때 지난 실행의 summary.json 이 성공처럼 남지 않게 먼저 지운다 (#870).
+    let _ = fs::remove_file(&summary_path);
+    let Some(klaw_build) = find_klaw_build() else {
         eprintln!(
-            "mutation-survey: klaw-build 를 찾지 못함: {} (릴리스 빌드가 필요합니다)",
-            klaw_build.display()
+            "mutation-survey: 실행 파일 옆에서 klaw-build 를 찾지 못함 (릴리스 빌드가 필요합니다)"
         );
         return 1;
-    }
+    };
     let mut xmls: Vec<PathBuf> = Vec::new();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut skips: BTreeMap<String, usize> = BTreeMap::new();
     match fs::read_dir(&body_dir) {
         Ok(rd) => {
-            for ent in rd.flatten() {
+            for ent in rd {
+                let ent = match ent {
+                    Ok(e) => e,
+                    Err(e) => {
+                        *errors.entry("dir-entry-error".to_string()).or_insert(0) += 1;
+                        let _ = e;
+                        continue;
+                    }
+                };
                 let p = ent.path();
+                if p.is_dir() {
+                    // 하위 폴더 XML 을 조용히 건너뛰고 부분 조사를 complete 로 보고하지 않는다 (#870).
+                    *errors
+                        .entry("subdirectory-present".to_string())
+                        .or_insert(0) += 1;
+                    continue;
+                }
                 if !p.is_file() {
+                    *errors.entry("non-file-entry".to_string()).or_insert(0) += 1;
                     continue;
                 }
                 let is_xml = p
@@ -476,7 +676,10 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if xmls.is_empty() {
-        eprintln!("mutation-survey: --body 에 XML 파일이 없음: {}", body_dir.display());
+        eprintln!(
+            "mutation-survey: --body 에 XML 파일이 없음: {}",
+            body_dir.display()
+        );
         return 1;
     }
     order_by_seed(&mut xmls, seed);
@@ -486,7 +689,9 @@ pub fn run(args: &[String]) -> i32 {
         BTreeMap::from([(kinds[0], (0, 0)), (kinds[1], (0, 0))]);
     let mut records = Vec::new();
     // 이번 실행만의 작업 폴더. 미리 있던 _work 내용은 건드리지 않는다.
-    let tmp_root = evidence_dir.join("_work").join(format!("{}-{seed}", std::process::id()));
+    let tmp_root = evidence_dir
+        .join("_work")
+        .join(format!("{}-{seed}", std::process::id()));
     if let Err(e) = fs::create_dir_all(&tmp_root) {
         eprintln!("mutation-survey: 작업 폴더를 만들지 못함: {e}");
         return 1;
@@ -494,6 +699,9 @@ pub fn run(args: &[String]) -> i32 {
     let timeout = Duration::from_secs(timeout_s);
     let note = |errors: &mut BTreeMap<String, usize>, reason: &str| {
         *errors.entry(reason.to_string()).or_insert(0) += 1;
+    };
+    let exclusion = |skips: &mut BTreeMap<String, usize>, reason: &str| {
+        *skips.entry(reason.to_string()).or_insert(0) += 1;
     };
 
     for (idx, p) in xmls.iter().enumerate() {
@@ -511,7 +719,7 @@ pub fn run(args: &[String]) -> i32 {
         };
         let refs = find_referenced_articles(&raw);
         if refs.is_empty() {
-            note(&mut errors, "no-cross-reference");
+            exclusion(&mut skips, "no-cross-reference");
             continue;
         }
         // 삭제와 재작성은 서로 다른 참조를 대상으로 삼아 표본이 겹치지 않게 한다.
@@ -520,15 +728,19 @@ pub fn run(args: &[String]) -> i32 {
             let (tn, tb, _) = refs[0];
             match delete_article(&raw, tn, tb) {
                 Ok((mutated, _)) => variants.push((kinds[0], mutated, (tn, tb))),
-                Err(_) => note(&mut errors, "delete-not-applicable"),
+                Err(_) => exclusion(&mut skips, "delete-not-applicable"),
             }
         }
         if !rew_done {
-            let (tn, tb, token) = if refs.len() > 1 { refs[1].clone() } else { refs[0].clone() };
+            let (tn, tb, token) = if refs.len() > 1 {
+                refs[1].clone()
+            } else {
+                refs[0].clone()
+            };
             let replacement = unused_citation(&raw);
             match replace_reference(&raw, tn, tb, &token, &replacement) {
                 Ok(mutated) => variants.push((kinds[1], mutated, (tn, tb))),
-                Err(_) => note(&mut errors, "rewrite-not-applicable"),
+                Err(_) => exclusion(&mut skips, "rewrite-not-applicable"),
             }
         }
         if variants.is_empty() {
@@ -563,21 +775,36 @@ pub fn run(args: &[String]) -> i32 {
         );
         match b {
             Ok(st) if st.success() => {}
-            Ok(_) => { note(&mut errors, "baseline-build-failed"); continue; }
+            Ok(_) => {
+                note(&mut errors, "baseline-build-failed");
+                continue;
+            }
             Err(reason) => {
-                note(&mut errors, if reason == "timeout" { "baseline-build-timeout" } else { "baseline-build-failed" });
+                note(
+                    &mut errors,
+                    if reason == "timeout" {
+                        "baseline-build-timeout"
+                    } else {
+                        "baseline-build-failed"
+                    },
+                );
                 continue;
             }
         }
         let base_keys = match fault_keys(&base_out.join("faults.jsonl")) {
             Ok(k) => k,
-            Err(_) => { note(&mut errors, "baseline-faults-unreadable"); continue; }
+            Err(_) => {
+                note(&mut errors, "baseline-faults-unreadable");
+                continue;
+            }
         };
 
         for (kind, mutated, target) in variants {
             let mut_in = case_dir.join(format!("mut_in_{kind}"));
             let mut_out = case_dir.join(format!("mut_out_{kind}"));
-            if fs::create_dir_all(&mut_in).is_err() || fs::write(mut_in.join(&fname), &mutated).is_err() {
+            if fs::create_dir_all(&mut_in).is_err()
+                || fs::write(mut_in.join(&fname), &mutated).is_err()
+            {
                 note(&mut errors, "input-write-failed");
                 continue;
             }
@@ -595,15 +822,28 @@ pub fn run(args: &[String]) -> i32 {
             );
             match m {
                 Ok(st) if st.success() => {}
-                Ok(_) => { note(&mut errors, "mutant-build-failed"); continue; }
+                Ok(_) => {
+                    note(&mut errors, "mutant-build-failed");
+                    continue;
+                }
                 Err(reason) => {
-                    note(&mut errors, if reason == "timeout" { "mutant-build-timeout" } else { "mutant-build-failed" });
+                    note(
+                        &mut errors,
+                        if reason == "timeout" {
+                            "mutant-build-timeout"
+                        } else {
+                            "mutant-build-failed"
+                        },
+                    );
                     continue;
                 }
             }
             let mut_keys = match fault_keys(&mut_out.join("faults.jsonl")) {
                 Ok(k) => k,
-                Err(_) => { note(&mut errors, "mutant-faults-unreadable"); continue; }
+                Err(_) => {
+                    note(&mut errors, "mutant-faults-unreadable");
+                    continue;
+                }
             };
             let new = new_faults(&base_keys, &mut_keys);
             let hit = new > 0;
@@ -637,6 +877,7 @@ pub fn run(args: &[String]) -> i32 {
         .copied()
         .filter(|k| by_kind[k].0 < per_kind)
         .collect();
+    // 정상 제외 사유는 표본 목표 달성 여부를 좌우하지 않는다 (#870).
     let complete = short.is_empty() && errors.is_empty() && valid > 0;
     let summary = json!({
         "seed": seed,
@@ -646,17 +887,21 @@ pub fn run(args: &[String]) -> i32 {
         "complete": complete,
         "short_kinds": short,
         "errors": errors,
+        "skipped": skips,
         "by_kind": by_kind_json,
         "records": records,
     });
-    if let Err(e) = fs::write(
-        evidence_dir.join("summary.json"),
-        serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n",
+    if let Err(e) = write_summary_atomic(
+        &summary_path,
+        &(serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n"),
     ) {
         eprintln!("mutation-survey: summary.json 쓰기 실패: {e}");
         return 1;
     }
-    println!("[mutation-survey] valid={valid} detected={detected} -> {}/summary.json", evidence_dir.display());
+    println!(
+        "[mutation-survey] valid={valid} detected={detected} -> {}/summary.json",
+        evidence_dir.display()
+    );
     if !complete {
         let mut parts = Vec::new();
         if valid == 0 {
@@ -669,7 +914,10 @@ pub fn run(args: &[String]) -> i32 {
             let e: Vec<String> = errors.iter().map(|(k, v)| format!("{k} {v}")).collect();
             parts.push(format!("실패: {}", e.join(", ")));
         }
-        eprintln!("mutation-survey: 조사가 끝나지 않았습니다 — {}", parts.join(" / "));
+        eprintln!(
+            "mutation-survey: 조사가 끝나지 않았습니다 — {}",
+            parts.join(" / ")
+        );
         return 1;
     }
     0
@@ -692,7 +940,12 @@ mod tests {
     fn delete_article_requires_header_and_article_flag() {
         // 조문번호가 블록 첫 태그가 아니면(본문 안 인용) 조문으로 세지 않는다.
         let not_header = "<법령><조문단위><조문내용><조문번호>7</조문번호>를 인용한다</조문내용></조문단위></법령>";
-        assert_eq!(article_header("<조문단위><조문내용><조문번호>7</조문번호>를 인용한다</조문내용></조문단위>"), None);
+        assert_eq!(
+            article_header(
+                "<조문단위><조문내용><조문번호>7</조문번호>를 인용한다</조문내용></조문단위>"
+            ),
+            None
+        );
         assert!(delete_article(not_header, 7, 0).is_err());
 
         // 조문여부가 조문이 아니면(삭제 표시 단위) 변이 대상이 아니다.
@@ -702,7 +955,12 @@ mod tests {
         // 가지번호가 있으면 다른 조로 보지 않는다.
         let branched = "<법령><조문단위><조문번호>3</조문번호><조문가지번호>2</조문가지번호><조문내용>제3조의2</조문내용></조문단위></법령>";
         assert!(delete_article(branched, 3, 0).is_err());
-        assert_eq!(article_header("<조문단위><조문번호>3</조문번호><조문가지번호>2</조문가지번호>x</조문단위>"), Some((3, 2)));
+        assert_eq!(
+            article_header(
+                "<조문단위><조문번호>3</조문번호><조문가지번호>2</조문가지번호>x</조문단위>"
+            ),
+            Some((3, 2))
+        );
     }
 
     #[test]
@@ -761,7 +1019,8 @@ mod tests {
     fn unused_citation_skips_existing_numbers() {
         let xml = "<법령><조문단위><조문번호>99999</조문번호><조문내용>제99999조</조문내용></조문단위></법령>";
         assert_eq!(unused_citation(xml), "제99998조");
-        let plain = "<법령><조문단위><조문번호>1</조문번호><조문내용>제1조</조문내용></조문단위></법령>";
+        let plain =
+            "<법령><조문단위><조문번호>1</조문번호><조문내용>제1조</조문내용></조문단위></법령>";
         assert_eq!(unused_citation(plain), "제99999조");
     }
 
@@ -777,7 +1036,9 @@ mod tests {
 
     #[test]
     fn order_by_seed_is_deterministic_and_seed_sensitive() {
-        let base: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("law_{i:02}.xml"))).collect();
+        let base: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("law_{i:02}.xml")))
+            .collect();
         let mut a = base.clone();
         let mut b = base.clone();
         let mut c = base;
@@ -806,8 +1067,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert!(fault_keys(&dir.join("faults.jsonl")).is_err());
         fs::write(dir.join("faults.jsonl"), "").unwrap();
-        assert_eq!(fault_keys(&dir.join("faults.jsonl")).unwrap(), Vec::<String>::new());
-        fs::write(dir.join("faults.jsonl"), "{\"kind\":\"danglingArticle\",\"art\":7}\n").unwrap();
+        assert_eq!(
+            fault_keys(&dir.join("faults.jsonl")).unwrap(),
+            Vec::<String>::new()
+        );
+        fs::write(
+            dir.join("faults.jsonl"),
+            "{\"kind\":\"danglingArticle\",\"art\":7}\n",
+        )
+        .unwrap();
         assert_eq!(fault_keys(&dir.join("faults.jsonl")).unwrap().len(), 1);
         // 비 UTF-8 파일도 0건으로 세지 않는다.
         fs::write(dir.join("faults.jsonl"), [0xffu8, 0xfe, 0x00]).unwrap();
@@ -818,7 +1086,15 @@ mod tests {
     #[test]
     fn run_rejects_bad_options_and_missing_body() {
         assert_eq!(run(&["--body".into()]), 2);
-        assert_eq!(run(&["--body".into(), "/nope".into(), "--evidence".into(), "/tmp/x".into()]), 2);
+        assert_eq!(
+            run(&[
+                "--body".into(),
+                "/nope".into(),
+                "--evidence".into(),
+                "/tmp/x".into()
+            ]),
+            2
+        );
         assert_eq!(run(&["--per-kind".into(), "0".into()]), 2);
         assert_eq!(run(&["--seed".into(), "abc".into()]), 2);
         assert_eq!(run(&["--timeout".into(), "0".into()]), 2);
@@ -832,6 +1108,112 @@ mod tests {
         }
         let started = Instant::now();
         let r = run_with_timeout(&bin, &["30".to_string()], Duration::from_millis(200));
+        assert_eq!(r, Err("timeout".to_string()));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+    #[test]
+    fn article_start_cross_citation_without_title_is_a_reference_870() {
+        let xml = "<법령>\
+<조문단위><조문번호>1</조문번호><조문내용>제1조 제2조에 따른다.</조문내용></조문단위>\
+<조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위></법령>";
+        assert_eq!(
+            find_referenced_articles(xml),
+            vec![(2, 0, "제2조".to_string())]
+        );
+    }
+
+    #[test]
+    fn branch_overflow_and_nonexistent_branch_not_counted_870() {
+        let huge = "<조문단위><조문번호>1</조문번호><조문가지번호>99999999999999999999</조문가지번호><조문내용>제1조의99999999999999999999</조문내용></조문단위>";
+        assert_eq!(article_header(huge), None);
+        let xml = "<법령>\
+<조문단위><조문번호>1</조문번호><조문내용>제1조 제1조의2 및 제1조의99999999999999999999 를 본다.</조문내용></조문단위>\
+<조문단위><조문번호>1</조문번호><조문가지번호>2</조문가지번호><조문내용>제1조의2(특례) 특례.</조문내용></조문단위></법령>";
+        assert_eq!(
+            find_referenced_articles(xml),
+            vec![(1, 2, "제1조의2".to_string())]
+        );
+    }
+
+    #[test]
+    fn tag_attributes_and_whitespace_variants_are_handled_870() {
+        let deleted_attr = "<조문단위><조문번호> 1 </조문번호><조문여부 삭제=\"1\">조문</조문여부><조문내용>제1조</조문내용></조문단위>";
+        assert_eq!(article_header(deleted_attr), None);
+        let spaced = "<조문단위><조문번호> 1 </조문번호><조문여부>조문</조문여부><조문내용>제1조</조문내용></조문단위>";
+        assert_eq!(article_header(spaced), Some((1, 0)));
+        let xml = "<법령>\
+<조문단위><조문번호> 1 </조문번호><조문내용>제1조 제2조에 따른다.</조문내용></조문단위>\
+<조문단위><조문번호> 2 </조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위></법령>";
+        assert_eq!(
+            find_referenced_articles(xml),
+            vec![(2, 0, "제2조".to_string())]
+        );
+    }
+
+    #[test]
+    fn self_closing_and_unclosed_units_do_not_swallow_next_article_870() {
+        let xml = "<법령><조문단위/><조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위></법령>";
+        assert_eq!(article_blocks(xml).len(), 2);
+        assert_eq!(
+            article_header(&xml[article_blocks(xml)[0].0..article_blocks(xml)[0].1]),
+            None
+        );
+        let (out, _) = delete_article(xml, 2, 0).unwrap();
+        assert!(!out.contains("제2조(정의)"));
+        let unclosed = "<법령><조문단위><조문번호>1</조문번호><조문내용>제1조 제2조에 따른다.<조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위></법령>";
+        let blocks = article_blocks(unclosed);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(
+            article_header(&unclosed[blocks[1].0..blocks[1].1]),
+            Some((2, 0))
+        );
+    }
+
+    #[test]
+    fn chained_external_citation_survives_note_and_title_gap_870() {
+        let xml = "<법령>\
+<조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 「민법」 제2조 <개정> 및 제3조(제목)에 따른다. 제4조를 준용한다.</조문내용></조문단위>\
+<조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위>\
+<조문단위><조문번호>3</조문번호><조문내용>제3조 제목</조문내용></조문단위>\
+<조문단위><조문번호>4</조문번호><조문내용>제4조(특례) 특례이다.</조문내용></조문단위></법령>";
+        assert_eq!(
+            find_referenced_articles(xml),
+            vec![(4, 0, "제4조".to_string())]
+        );
+    }
+
+    #[test]
+    fn corrupt_fault_rows_are_not_counted_as_faults_870() {
+        assert_eq!(fault_keys(Path::new("/nonexistent")).is_err(), true);
+        let dir = std::env::temp_dir().join(format!("klaw_mut_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.jsonl");
+        let mutp = dir.join("mut.jsonl");
+        fs::write(&base, "123\n{}\n{\"unknown\":1}\n").unwrap();
+        fs::write(&mutp, "[]\n\n\"text\"\n{\"other\":2}\n").unwrap();
+        let bk = fault_keys(&base).unwrap();
+        let mk = fault_keys(&mutp).unwrap();
+        assert!(bk.is_empty() && mk.is_empty(), "{bk:?} {mk:?}");
+        assert_eq!(
+            new_faults(&bk, &mk),
+            0,
+            "손상 행이 새 결함으로 세어지면 안 된다"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_kills_process_group_870() {
+        if !Path::new("/bin/sh").is_file() {
+            return;
+        }
+        let started = Instant::now();
+        let r = run_with_timeout(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "sleep 30 & wait".to_string()],
+            Duration::from_millis(200),
+        );
         assert_eq!(r, Err("timeout".to_string()));
         assert!(started.elapsed() < Duration::from_secs(5));
     }

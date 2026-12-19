@@ -1350,6 +1350,20 @@ fn fmt_cov(val: String, covered: usize, total: usize) -> String {
     }
 }
 
+/// 작업 디렉터리의 템플릿을 먼저, 없으면 저장소 루트의 템플릿을 읽는다. 둘 다 없으면 오류다.
+fn load_report_template(cwd_path: &Path, repo_path: &Path) -> Result<String, String> {
+    let tpl = match fs::read_to_string(cwd_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(repo_path)
+            .map_err(|e2| format!("보고서 템플릿을 읽지 못함 ({}: {e}; {}: {e2})", cwd_path.display(), repo_path.display()))?,
+        Err(e) => return Err(format!("보고서 템플릿을 읽지 못함 ({}): {e}", cwd_path.display())),
+    };
+    if !tpl.contains("{{summary}}") || !tpl.contains("{{findings}}") {
+        return Err(format!("보고서 템플릿에 필수 자리표시자가 없습니다 ({})", cwd_path.display()));
+    }
+    Ok(tpl)
+}
+
 pub fn render(
     dir: &Path,
     day: NaiveDate,
@@ -2291,8 +2305,10 @@ pub fn render(
     parts_map.insert("comment", format!("{START}\n{comment}\n{END}"));
     parts_map.insert("sources", sources);
 
-    let tpl = fs::read_to_string("docs/ir-report/template.md")
-        .unwrap_or_else(|_| "# klaw-lean4 보고서 {{date}}\n\n{{period}}\n\n{{build_line}}\n\n{{summary}}\n\n{{series}}\n\n{{fields}}\n\n{{findings}}\n\n{{limits}}\n\n{{progress}}\n\n{{comment}}\n\n{{sources}}\n".into());
+    // 템플릿을 읽지 못하면 제목 없는 보고서로 조용히 대체하지 않고 오류로 낸다 (#791).
+    let tpl_path = std::path::Path::new("docs/ir-report/template.md");
+    let repo_tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ir-report/template.md");
+    let tpl = load_report_template(tpl_path, &repo_tpl)?;
     static RX_VAR: OnceLock<Regex> = OnceLock::new();
     let rx_var = RX_VAR.get_or_init(|| Regex::new(r"\{\{(\w+)\}\}").unwrap());
     let text = rx_var
@@ -3042,5 +3058,24 @@ mod tests {
             2
         );
         let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn missing_template_is_an_error_not_headingless_report_870() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_tpl870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 템플릿 파일이 없으면 대체 템플릿으로 성공하지 않고 오류를 낸다.
+        let err = load_report_template(&dir.join("none1.md"), &dir.join("none2.md")).unwrap_err();
+        assert!(err.contains("템플릿을 읽지 못함"), "{err}");
+        // 자리표시자가 없는 템플릿도 거부한다.
+        let bad = dir.join("bad.md");
+        fs::write(&bad, "# 제목 없음\n").unwrap();
+        assert!(load_report_template(&bad, &dir.join("none2.md")).is_err());
+        // 저장소의 실제 템플릿은 읽히고 1~7절을 갖는다.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ir-report/template.md");
+        let tpl = load_report_template(&dir.join("none1.md"), &repo).unwrap();
+        assert!(tpl.contains("{{summary}}") && tpl.contains("{{findings}}"));
+        assert!(tpl.contains("## 1") || tpl.contains("## 7") || tpl.contains("절"), "1~7절 제목이 있는 템플릿: {}", &tpl[..tpl.len().min(300)]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
