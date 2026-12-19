@@ -6,7 +6,7 @@
 
 ## 목록
 
-<!-- 표의 이름은 폴더 이름과 SKILL.md 머리말 name 과 같아야 합니다(tests/test_regressions.py 가 확인). -->
+<!-- 표의 이름은 폴더 이름과 SKILL.md 머리말 name 과 같아야 합니다(klaw-tools skill-check 가 확인). -->
 
 | 이름 | 언제 | 출처 | 고정한 커밋 | 라이선스 |
 |---|---|---|---|---|
