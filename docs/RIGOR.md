@@ -77,7 +77,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
   ```
   ℓ ≥ 시행령,  양상 ∈ {의무부과, 권리제한, 벌칙},  상위 위임 간선 없음   ⊢   ill-typed
   ```
-  Lean에서는 `KLawC.Typing.wellTyped`가 결정 가능한 함수로 이를 판정합니다.
+  Lean에서는 `lean/KLawC/Core/Arith.lean`의 `KLawC.Typing.wellTyped`가 결정 가능한 함수로 이를 판정합니다.
 - **수치 (타입 식)**: 금액, 기간, 인원은 단위가 붙은 값이고, 정규화한 뒤 비교합니다(원, 일, 명). 구간은 `Iv`로 나타내고, 서로소는 `disjoint_sound`로 증명합니다. 과태료 상한 불변식도 여기에 속합니다. 여러 변수에 걸친 선형 제약은 Farkas 인증서(`Core/Farkas.lean`)로 확인합니다.
 
 ## 6. 자료 흐름 분석
@@ -92,8 +92,8 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 | 위임 "대통령령으로 정한다" | 외부 함수 선언 | 하위 법령의 구현 존재 여부 = 미해결 심볼 |
 | 삭제된 조문 | 죽은 정의 | 죽은 정의에 대한 사용 = 삭제 조문 인용 |
 
-- **격자와 종료**: 각 분석은 유한 높이 반격자 위의 단조 전달 함수로 정의하므로, 반복 알고리즘이 고정점에서 끝납니다. 결과는 최대 고정점(MFP)이고, 이상적인 해(IDEAL)보다 보수적입니다. 그래서 "모순 없음"은 안전하게 말할 수 있지만, 후보에는 실제로 없는 경로가 섞일 수 있습니다. 후보 등급이 M인 까닭입니다. 공통 엔진은 `analysis.mfp`입니다.
-- **Datalog**: 이 분석들은 Datalog 규칙으로 적을 수 있습니다. `analysis.datalog`가 반순진 평가와 계층화 부정을 구현하고, 안전하지 않은 규칙과 계층화되지 않은 부정(순환하는 예외)은 거부합니다. `lean/KLawC/Theories/GraphCheck.lean`에 대응하는 결정 함수를 두고 `scripts/check.sh` 7c에서 작은 그래프의 도달·고립 집합이 일치함을 확인합니다.
+- **격자와 종료**: 각 분석은 유한 높이 반격자 위의 단조 전달 함수로 정의하므로, 반복 알고리즘이 고정점에서 끝납니다. 결과는 최대 고정점(MFP)이고, 이상적인 해(IDEAL)보다 보수적입니다. 그래서 "모순 없음"은 안전하게 말할 수 있지만, 후보에는 실제로 없는 경로가 섞일 수 있습니다. 후보 등급이 M인 까닭입니다.
+- **Datalog**: 이 분석들은 Datalog 규칙으로 적을 수 있습니다. 설계 시점의 `analysis.datalog`가 반순진 평가와 계층화 부정을 구현하고, 안전하지 않은 규칙과 계층화되지 않은 부정(순환하는 예외)은 거부했습니다. 지금은 `lean/KLawC/Theories/GraphCheck.lean`의 결정 함수만 남아 있습니다. 파이썬 쌍대 구현과 `scripts/check.sh` 7c 대조는 이관 때 함께 사라졌습니다.
 
 ## 7. Lean 인코딩
 
@@ -132,7 +132,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 
 표본이 아니라 말뭉치 전체에 대해 성질을 진술합니다. 반례 하나하나가 발견입니다.
 
-- **과태료 상한**: 모든 조례의 과태료 금액은 어떤 근거 상한 이하여야 합니다. 근거는 각각 따로 주어진 권한입니다. ① 지방자치법 제34조제1항(조례 위반 1천만원), 공공시설 부정사용 구절은 같은 법 제156조제2항(50만원), 면탈 구절은 같은 항의 "징수를 면한 금액의 5배"(금액이 아니라 배수로 대조), ② 그 단위가 인용한 법률 조문의 상한, ③ 조례가 근거로 든 법률(제1조가 「」로 든 법률, 약칭 "법")의 과태료 조 가운데 그 단위가 인용한 위반 조를 든 조의 상한(위반 조를 하나도 인용하지 않은 "과태료" 조면 근거 법률의 모든 과태료 조). 근거를 더하면 초과 판정은 줄기만 합니다. 포상금·기금 재원 조의 금액은 과태료로 세지 않습니다. 시행령·시행규칙 별표의 부과기준 금액은 위임한 법률 조문의 상한과 비교합니다. 구현은 `ksem/kfine.py`이고, 금액마다 근거 상한 목록을 붙여 `Core/Fine.lean`의 `FineA`로 넘깁니다. 이내는 금액이 0이거나 `∃ c ∈ f.auths, f.amount ≤ c`(`FineA.all_within`), 초과는 모든 근거 상한 각각보다 크다(`FineA.over`)이고, 두 판정이 최댓값 비교와 같다는 것은 `FineA.ok_iff_max`가 증명합니다. 지방자치법 상한은 `KLawC.Local` 상수로 적습니다.
+- **과태료 상한**: 모든 조례의 과태료 금액은 어떤 근거 상한 이하여야 합니다. 근거는 각각 따로 주어진 권한입니다. ① 지방자치법 제34조제1항(조례 위반 1천만원), 공공시설 부정사용 구절은 같은 법 제156조제2항(50만원), 면탈 구절은 같은 항의 "징수를 면한 금액의 5배"(금액이 아니라 배수로 대조), ② 그 단위가 인용한 법률 조문의 상한, ③ 조례가 근거로 든 법률(제1조가 「」로 든 법률, 약칭 "법")의 과태료 조 가운데 그 단위가 인용한 위반 조를 든 조의 상한(위반 조를 하나도 인용하지 않은 "과태료" 조면 근거 법률의 모든 과태료 조). 근거를 더하면 초과 판정은 줄기만 합니다. 포상금·기금 재원 조의 금액은 과태료로 세지 않습니다. 시행령·시행규칙 별표의 부과기준 금액은 위임한 법률 조문의 상한과 비교합니다. 구현은 `crates/klaw-emit`이고, 금액마다 근거 상한 목록을 붙여 `Core/Fine.lean`의 `FineA`로 넘깁니다. 이내는 금액이 0이거나 `∃ c ∈ f.auths, f.amount ≤ c`(`FineA.all_within`), 초과는 모든 근거 상한 각각보다 크다(`FineA.over`)이고, 두 판정이 최댓값 비교와 같다는 것은 `FineA.ok_iff_max`가 증명합니다. 지방자치법 상한은 `lean/KLawC/Core/Fine.lean`의 `Local` 네임스페이스 상수로 적습니다.
 - **별표·서식 대 본문**: 본문의 수치(상한, 기한)와 별표 값이 맞는지 봅니다.
 - **개정문 대 통합본**: 개정문("제N조 중 'A'를 'B'로 한다")을 이전 통합본에 적용한 결과가 새 통합본과 조·항·호 단위로 같은지 봅니다. 이력은 legalize-kr의 법률별 커밋을 공포일자·공포번호로 연결해 씁니다.
 
@@ -142,7 +142,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 |---|---|---|
 | Lean 커널 | 신뢰 | CI에서 툴체인의 `leanchecker --fresh`로 모든 선언을 커널에 다시 넣어 확인 |
 | 정리 진술이 법을 옳게 말하는가 | 사람 검토 | GitHub 이슈로 조문마다 예/아니오 검토, 여러 해석은 Discussions |
-| Python 앞단 (XML → IR) | 신뢰 (가장 큰 부분) | 회귀 테스트, N-버전 교차검증, Text 층 왕복, 판례·해석례 벤치마크 통과율 공개 |
+| Rust 앞단 (`klaw-build` 파싱·`klaw-emit` 생성) | 신뢰 (가장 큰 부분) | 회귀 테스트, N-버전 교차검증, Text 층 왕복, 판례·해석례 벤치마크 통과율 공개 |
 | 문법이 한국어를 옳게 묘사하는가 | 측정 | 형식화 실패율, 벤치마크 |
 | law.go.kr 데이터 | 신뢰 | 원문 sha256, 스냅샷 날짜 |
 
@@ -153,14 +153,13 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 1. 금지 토큰: `sorry`, `admit`, `native_decide`, `+native`, `axiom`, `unsafe`, `implemented_by`, `@[extern`, `ofReduceBool`, `debug.skipKernelTC`, `partial def`
 2. `opaque`는 `Core/OpenTexture.lean`에서만 허용
 3. 모든 모듈이 루트에서 import됨
-4. Python 회귀 테스트, 분석 기법 시험(`tests/test_analysis.py`), 맥 컴파일러 테스트, 과태료 추출 자체 시험
+4. Rust 회귀 테스트(`cargo test`)
 5. `lake build`와 공리 감사 "axiom audit ok"
 6. 견본으로 끝에서 끝까지 실행하고, 생성 프로젝트도 공리 감사, 세분도 측정
 7. 시범판(`pilot/`) 빌드
-7b. 파이썬이 만든 Farkas 인증서를 Lean 커널이 다시 확인
 8. `-- REVIEW` 태그마다 이슈 번호가 있음
 
-CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanchecker --fresh KLawC`로 커널 재검사를 합니다.
+CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanchecker --fresh`로 커널 재검사를 합니다. `governance` 잡은 `klaw-gov`로 민감정보 스캔을 하고, `codeql.yml`은 정적 분석을 돌립니다. Farkas 인증서 확인은 별도 단계가 아니라 `klaw-emit`이 생성한 `Checks` 모듈의 `KLawC.Farkas.check_sound` 호출을 `lake build`가 확인합니다.
 
 금지 토큰, opaque 위치, 공리 감사, REVIEW 흐름 같은 위생 규칙은 [kuil09/korea-constitution-lean](https://github.com/kuil09/korea-constitution-lean)에서 배웠습니다.
 
@@ -169,6 +168,8 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 기법 노트(`docs/reading/compilers.md`, `lean.md`)에서 골라 설계에 넣은 기법입니다.
 
 상태 열의 뜻: **적용**은 실제 파이프라인이 쓰는 것, **구현**은 코드와 테스트는 있지만 아직 파이프라인에 연결하지 않은 것, **계획**은 아직 코드가 없는 것입니다. 시험은 모두 `scripts/check.sh`가 돌립니다.
+
+아래 표의 `analysis.*`·`ksem.*`·`klawc.*`는 파이썬 이관 전의 설계 시점 이름입니다. 현재 구현은 `crates/klaw-build`·`klaw-emit`·`klaw-tools`와 `lean/KLawC/`에 있습니다. 행별 현재 위치 대조는 이 표의 일부 행에서만 마쳤고(Datalog, Farkas), 나머지는 별도 대조가 필요합니다.
 
 | 기법 | 적용 위치 | 코드 | 시험 | 상태 |
 |---|---|---|---|---|
@@ -187,9 +188,9 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 상수 전파 격자 (미정/상수/불명) | 금액 | `analysis.const_meet` | `test_analysis.py` | 구현 |
 | 지배자 트리 | 위임 사슬 | `analysis.dominators`, `ksemcheck.delegation_chains` | `test_analysis.py` 법률→시행령 둘→규칙 | 적용 (법률유보 후보에 `chain`·`rooted`를 남김, 등급은 M 그대로) |
 | 읽기 매개변수가 셋인 타입 판정 | 자치법규 법률유보 (지방자치법 제28조제1항 단서, 제29조) | `ksemcheck.local_addr`·`local_basis`·`local_purpose_basis`, `lean/KLawC/Theories/LocalReserve.lean` (`strict_least`, `all_unreserved`) | `test_regressions.py` ok21: 합성 조례 6조의 받는 쪽·근거·읽기, 생성 `Checks/T*.lean` 꼴 | 적용 (받는 쪽은 어휘 표가 정하므로 등급은 M, 분모는 `coverage.json` `local_reserve`, #212) |
-| Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `analysis.datalog`, `lean/KLawC/Theories/GraphCheck.lean` | `test_analysis.py` 이행 폐쇄, 부정 순환·안전성 위반 거부, `check.sh` 7c: 같은 규칙의 파이썬 결과와 Lean 결정 함수의 도달·고립 집합이 같음 | 구현 (작은 그래프에서 두 구현을 대조, 본 파이프라인의 검사 규칙은 아직 코드로 씀) |
+| Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `lean/KLawC/Theories/GraphCheck.lean` | `lake build` (파이썬 쌍대 구현과 `check.sh` 7c 대조는 이관 때 사라짐) | 구현 (본 파이프라인의 검사 규칙은 아직 코드로 씀) |
 | 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set`, `klawc.py --incremental` | `test_analysis.py`, `test_benchmark.py`: 증분 결과가 처음부터 돌린 결과와 같음 | 적용 (바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뜀. 법령 사이 검사는 캐시된 샤드에서 다시 계산) |
-| Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |
+| Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `lean/KLawC/Core/Farkas.lean` `check_sound` (`crates/klaw-emit`가 인증서로 생성) | `cargo test -p klaw-emit`, `lake build`: 생성된 `Checks` 모듈의 `check_sound` 호출 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |
 | 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash`, `test_benchmark.py` | 적용 (`ksemcheck.deadlines`, `check_dl_shard`, 생성 `Checks/Z*.lean`) |
 | 역(曆)에 의한 기간 계산 (민법 제157조·제159조·제160조) | 부칙 시행일·유효기간 | `lean/KLawC/Core/Period.lean` (`elapsed_days`, `elapsed_months_of_exists`, `elapsed_months_of_missing`), `klawc.own_eff_clause`, `klawc.period_faults` | `test_regressions.py` ok20 (`datetime` 독립 참조), `check.sh` 6c: 견본 `Periods.lean` 빌드 | 적용 (effectiveDate·validityExpired, M) |
 | 날짜 순서 (달력의 사전식 순서) | 부칙이 정한 조항별 효력 기한 | `lean/KLawC/Core/Period.lean` `before`, `klawc.expiry_clauses`·`expiry_faults`, `ksemcheck.expiry_of` | `test_regressions.py` ok22 (기준일 다섯 개, 잇지 않는 이유마다 하나 이상), `check.sh` 6c: 견본 `sample_expiry`의 `Periods.lean` 빌드 | 적용 (provisionExpired, M. 실데이터 표본 대조는 아직 하지 않음) |

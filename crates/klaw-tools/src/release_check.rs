@@ -18,7 +18,7 @@ use std::process::Command;
 
 /// 같은 데이터에서 판정 결과(발견, 등급, IR, 생성 Lean)를 바꿀 수 있는 경로.
 const RESULT_PATHS: &[&str] = &[
-    "rust",
+    "crates",
     "lean/KLawC",
     "lean/KLawC.lean",
     "lean/lakefile.toml",
@@ -157,7 +157,7 @@ fn result_paths_changed(root: &Path, a: &str, b: &str) -> Result<Vec<String>, St
 /// 실제 빌드 산출물 디렉터리만 무시 파일 탐지에서 뺀다.
 /// 이름이 `build`·`dist`·`target` 인 일반 모듈 디렉터리까지 빼지 않는다 (#878).
 fn is_build_output(rel: &str) -> bool {
-    if rel.starts_with("rust/target/") || rel.starts_with("lean/.lake/") {
+    if rel.starts_with("crates/target/") || rel.starts_with("lean/.lake/") {
         return true;
     }
     rel.split('/')
@@ -1757,12 +1757,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("klaw_release_724_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("rust")).unwrap();
+        fs::create_dir_all(root.join("crates")).unwrap();
         fs::create_dir_all(root.join("data/snapshots")).unwrap();
         ok_git(&root, &["init", "-q"]);
         ok_git(&root, &["config", "user.email", "test@example.invalid"]);
         ok_git(&root, &["config", "user.name", "Test"]);
-        fs::write(root.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("crates/lib.rs"), "pub fn a() {}\n").unwrap();
         fs::write(root.join("VERSION"), "0.1.1\n").unwrap();
         fs::write(
             root.join("README.md"),
@@ -2112,7 +2112,7 @@ mod tests {
         assert!(ok_res.iter().all(|(ok, _)| *ok), "{ok_res:?}");
 
         // 2) 워킹트리에서 rust/lib.rs 수정 시 --worktree 가 변경을 탐지해 실패해야 한다.
-        fs::write(fx.root.join("rust/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        fs::write(fx.root.join("crates/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
         let wt_res = run_check_impl(&fx.root, "HEAD", false, true);
         assert!(
             wt_res.iter().any(|(ok, m)| !ok && m.contains("필요 minor")),
@@ -2124,7 +2124,7 @@ mod tests {
                 .any(|(ok, m)| !ok && m.contains("빌드 커밋과 릴리스 머리 사이")),
             "{wt_res:?}"
         );
-        fs::write(fx.root.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(fx.root.join("crates/lib.rs"), "pub fn a() {}\n").unwrap();
 
         // 3) 펜스 코드 블록 안의 ## [...] 헤더는 절 경계로 자르지 않는다.
         let fenced_md = "# Changelog\n\n## [Unreleased]\n\n## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n```md\n## [0.0.0] - 2020-01-01\n```\n\n- 유지될 본문\n";
@@ -2165,14 +2165,14 @@ mod tests {
         let fx = fixture("ignored", "v0.1.0");
         fs::write(
             fx.root.join(".gitignore"),
-            "lean/KLawC/generated.lean\nrust/target/\n",
+            "lean/KLawC/generated.lean\ncrates/target/\n",
         )
         .unwrap();
         commit(&fx.root, "gitignore");
         fs::create_dir_all(fx.root.join("lean/KLawC")).unwrap();
         fs::write(fx.root.join("lean/KLawC/generated.lean"), "-- 생성물\n").unwrap();
-        fs::create_dir_all(fx.root.join("rust/target/debug")).unwrap();
-        fs::write(fx.root.join("rust/target/debug/x"), "bin\n").unwrap();
+        fs::create_dir_all(fx.root.join("crates/target/debug")).unwrap();
+        fs::write(fx.root.join("crates/target/debug/x"), "bin\n").unwrap();
         let changed = result_paths_changed_worktree(&fx.root, &fx.head).unwrap();
         assert!(
             changed.iter().any(|p| p == "lean/KLawC/generated.lean"),
@@ -2180,7 +2180,7 @@ mod tests {
         );
         // 빌드 산출물 디렉터리는 변경으로 세지 않는다(작업할 때마다 걸리면 쓸 수 없다).
         assert!(
-            !changed.iter().any(|p| p.starts_with("rust/target/")),
+            !changed.iter().any(|p| p.starts_with("crates/target/")),
             "{changed:?}"
         );
     }
@@ -2199,7 +2199,7 @@ mod tests {
         let major = prepare(&fx.root, "1.0.0", "2026-12-14", &head, "2026-12-15");
         assert!(major.is_err(), "{major:?}");
         // 결과 경로가 바뀌었는데 PATCH 만 올린 버전
-        fs::write(fx.root.join("rust/lib.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(fx.root.join("crates/lib.rs"), "pub fn b() {}\n").unwrap();
         commit(&fx.root, "code");
         let head = git_cmd(&fx.root, &["rev-parse", "HEAD"])
             .unwrap()
@@ -2532,7 +2532,7 @@ mod tests_878 {
         assert!(!is_build_output("pilot/build/mod.rs"));
         assert!(!is_build_output("pilot/dist/mod.rs"));
         assert!(!is_build_output("pilot/target/mod.rs"));
-        assert!(is_build_output("rust/target/debug/x"));
+        assert!(is_build_output("crates/target/debug/x"));
         assert!(is_build_output("lean/.lake/x"));
         assert!(is_build_output("pilot/__pycache__/x.pyc"));
 
