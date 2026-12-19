@@ -98,7 +98,8 @@ def before (x y : Day) : Bool :=
 theorem daysIn_ge (y m : Nat) (hy : 1 ≤ y) (h1 : 1 ≤ m) (h2 : m ≤ 12) : 28 ≤ daysIn y m := by
   have hy0 : (y == 0) = false := beq_false_of_ne (by omega)
   have : m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7 ∨ m = 8 ∨ m = 9 ∨ m = 10 ∨ m = 11 ∨ m = 12 := by omega
-  rcases this with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> simp only [daysIn, hy0] <;> (try split) <;> omega
+  rcases this with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;>
+    simp only [daysIn, hy0, Bool.false_eq_true, ↓reduceIte] <;> (try split) <;> omega
 
 theorem daysIn_out (y m : Nat) (h : m < 1 ∨ 12 < m) : daysIn y m = 0 := by
   unfold daysIn; split
@@ -113,13 +114,20 @@ theorem month_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.m ∧ x.m ≤ 12
     · have := daysIn_out x.y x.m (Or.inr h3); omega
     · exact ⟨h0, h3⟩
 
+theorem year_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.y := by
+  unfold Day.valid Date.valid at h; simp at h
+  rcases Nat.eq_zero_or_pos x.y with hy0 | hy
+  · simp [daysIn, hy0] at h; omega
+  · exact hy
+
 /-- 다음 날도 달력에 있다. -/
 theorem succ_valid (x : Day) (h : x.valid = true) : (succ x).valid = true := by
+  have hy_pos := year_of_valid h
   have ⟨h1, h2⟩ := month_of_valid h
   obtain ⟨y, m, d⟩ := x
   have hv : (⟨y, m, d⟩ : Day).valid = true := h
   unfold Day.valid Date.valid at h
-  simp at h h1 h2
+  simp at h h1 h2 hy_pos
   by_cases hd : d < daysIn y m
   · have e : succ ⟨y, m, d⟩ = ⟨y, m, d + 1⟩ := by simp [succ, hv, hd]
     rw [e]; simp [Day.valid, Date.valid]; omega
@@ -133,11 +141,12 @@ theorem succ_valid (x : Day) (h : x.valid = true) : (succ x).valid = true := by
 
 /-- 전날 다음 날은 그 날이다(서기 1년 1월 1일 뒤의 날짜). -/
 theorem succ_pred (x : Day) (h : x.valid = true) (hy : 1 < x.y ∨ 1 < x.m ∨ 1 < x.d) : succ (pred x) = x := by
+  have hy_pos := year_of_valid h
   have ⟨h1, h2⟩ := month_of_valid h
   obtain ⟨y, m, d⟩ := x
   have hv : (⟨y, m, d⟩ : Day).valid = true := h
   unfold Day.valid Date.valid at h
-  simp at h h1 h2 hy
+  simp at h h1 h2 hy hy_pos
   by_cases hd : 1 < d
   · have e1 : pred ⟨y, m, d⟩ = ⟨y, m, d - 1⟩ := by simp [pred, hv, hd]
     rw [e1]
