@@ -352,22 +352,61 @@ fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
     let b = walk(new);
     let mut diffs = Vec::new();
     let mut compared = 0usize;
+
+    let mut problem_rels: BTreeSet<PathBuf> = a.problems.keys().cloned().collect();
+    problem_rels.extend(b.problems.keys().cloned());
+    for rel in problem_rels {
+        let what = match (a.problems.get(&rel), b.problems.get(&rel)) {
+            (Some(ea), Some(eb)) => format!("양쪽: {ea} / {eb}"),
+            (Some(ea), None) => format!("이전: {ea}"),
+            (None, Some(eb)) => format!("새: {eb}"),
+            (None, None) => String::new(),
+        };
+        diffs.push(format!("READ_ERR {} ({what})", rel.display()));
+    }
+
     let keys: BTreeSet<&PathBuf> = a.entries.keys().chain(b.entries.keys()).collect();
+    let mut ba = vec![0u8; 1 << 16];
+    let mut bb = vec![0u8; 1 << 16];
     for k in keys {
         match (a.entries.get(k), b.entries.get(k)) {
+            (Some(_), None) => {
+                if !under_opaque(k, &b.opaque) && !under_opaque(k, &a.opaque) {
+                    diffs.push(format!("ONLY_OLD {}", k.display()));
+                }
+            }
+            (None, Some(_)) => {
+                if !under_opaque(k, &a.opaque) && !under_opaque(k, &b.opaque) {
+                    diffs.push(format!("ONLY_NEW {}", k.display()));
+                }
+            }
             (Some(Kind::File), Some(Kind::File)) => {
                 compared += 1;
                 let pa = old.join(k);
                 let pb = new.join(k);
+                if !same_mode(&pa, &pb) {
+                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                    continue;
+                }
+                let (Ok(ma), Ok(mb)) = (fs::metadata(&pa), fs::metadata(&pb)) else {
+                    diffs.push(format!("READ_ERR {}", k.display()));
+                    continue;
+                };
+                if ma.len() != mb.len() {
+                    diffs.push(format!("DIFF {}", k.display()));
+                    continue;
+                }
                 let (Ok(mut fa), Ok(mut fb)) = (File::open(&pa), File::open(&pb)) else {
                     diffs.push(format!("READ_ERR {}", k.display()));
                     continue;
                 };
-                let mut ba = [0u8; 64 * 1024];
-                let mut bb = [0u8; 64 * 1024];
                 loop {
-                    let na = fa.read(&mut ba).unwrap_or(0);
-                    let nb = fb.read(&mut bb).unwrap_or(0);
+                    let (Some(na), Some(nb)) =
+                        (read_chunk(&mut fa, &mut ba), read_chunk(&mut fb, &mut bb))
+                    else {
+                        diffs.push(format!("READ_ERR {}", k.display()));
+                        break;
+                    };
                     if na != nb || ba[..na] != bb[..nb] {
                         diffs.push(format!("DIFF {}", k.display()));
                         break;
@@ -377,9 +416,22 @@ fn compare_strict_bytes(old: &Path, new: &Path) -> (usize, Vec<String>) {
                     }
                 }
             }
+            (Some(Kind::Dir), Some(Kind::Dir)) => {
+                if !a.opaque.contains(k) && !b.opaque.contains(k) && !same_mode(&old.join(k), &new.join(k)) {
+                    diffs.push(format!("MODE_DIFF {}", k.display()));
+                }
+            }
+            (Some(Kind::Symlink), Some(Kind::Symlink)) => {
+                match (fs::read_link(old.join(k)), fs::read_link(new.join(k))) {
+                    (Ok(ta), Ok(tb)) => {
+                        if ta != tb {
+                            diffs.push(format!("LINK_DIFF {}", k.display()));
+                        }
+                    }
+                    _ => diffs.push(format!("READ_ERR {}", k.display())),
+                }
+            }
             (Some(ka), Some(kb)) if ka == kb => {}
-            (Some(_), None) => diffs.push(format!("ONLY_OLD {}", k.display())),
-            (None, Some(_)) => diffs.push(format!("ONLY_NEW {}", k.display())),
             _ => diffs.push(format!("TYPE_DIFF {}", k.display())),
         }
     }
@@ -390,7 +442,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("-h")
         || args.first().map(String::as_str) == Some("--help")
     {
-        println!("usage: klaw-tools compare-build [--strict-bytes] OLD_OUT NEW_OUT");
+        println!("usage: klaw-tools compare-build [--strict-bytes] OLD_OUT NEW_OUT\n  (top-level build_stages.json and .lake are excluded in both modes)");
         // -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
         return if args.len() == 1 { 0 } else { 2 };
     }
@@ -409,11 +461,23 @@ pub fn run(args: &[String]) -> i32 {
     let old_p = Path::new(&paths[0]);
     let new_p = Path::new(&paths[1]);
     if strict_bytes {
-        if let (Ok(co), Ok(cn)) = (fs::canonicalize(old_p), fs::canonicalize(new_p)) {
-            if co == cn {
-                eprintln!("compare-build: 동일 디렉터리 자기 비교는 금지됩니다 (INV-03): {}", paths[0]);
+        let co = match fs::canonicalize(old_p) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("compare-build: 경로 정규화 실패 ({}): {e}", paths[0]);
                 return 2;
             }
+        };
+        let cn = match fs::canonicalize(new_p) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("compare-build: 경로 정규화 실패 ({}): {e}", paths[1]);
+                return 2;
+            }
+        };
+        if co == cn {
+            eprintln!("compare-build: 동일 디렉터리 자기 비교는 금지됩니다 (INV-03): {}", paths[0]);
+            return 2;
         }
         let (files_compared, bad) = compare_strict_bytes(old_p, new_p);
         if files_compared == 0 && bad.is_empty() {

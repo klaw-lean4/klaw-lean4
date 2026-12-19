@@ -1,85 +1,259 @@
 //! 기존 빌드 산출물(`sem/*.jsonl`, `shards/*.jsonl`)을 재파싱 없이
-//! v2 매니페스트(`_manifest.jsonl`)로 무손실 승격하는 도구 (#1018).
+//! `klaw-verify`(`#35`)/`klaw-store`(`#18`) 호환 v2 머클 매니페스트(`_manifest.jsonl`)로
+//! 무손실 원자적 승격하는 도구 (#1018).
 //!
 //! 사용법: `klaw-tools migrate-cache --build <OUT_DIR>`
 
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-fn sha256_file(path: &Path) -> Result<(u64, String), String> {
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut h = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        h.update(&buf[..n]);
-    }
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok((total, hex))
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ScannedEntry {
+    file_name: String,
+    stem_id: String,
+    sha256: String,
+    rows: u64,
+    byte_len: u64,
 }
 
-fn write_dir_manifest(dir: &Path) -> Result<usize, String> {
-    if !dir.is_dir() {
-        return Ok(0);
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
     }
+    hex
+}
+
+fn scan_jsonl_file(path: &Path, require_sem_meta: bool) -> Result<(String, u64, u64), String> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_lines = 0u64;
+    let mut byte_len = 0u64;
+    let mut last_byte: Option<u8> = None;
+    let mut first_line: Vec<u8> = Vec::new();
+    let mut first_line_done = false;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if !first_line_done {
+                    if let Some(pos) = chunk.iter().position(|&b| b == 10u8) {
+                        let take = pos.min(4096usize.saturating_sub(first_line.len()));
+                        first_line.extend_from_slice(&chunk[..take]);
+                        first_line_done = true;
+                    } else if first_line.len() < 4096 {
+                        let take = chunk.len().min(4096 - first_line.len());
+                        first_line.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                hasher.update(chunk);
+                byte_len += n as u64;
+                total_lines += chunk.iter().filter(|&&b| b == 10u8).count() as u64;
+                last_byte = chunk.last().copied();
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    if byte_len > 0 && last_byte != Some(10u8) {
+        return Err(format!("{}: JSONL 파일 끝 개행이 없습니다(절단 의심)", path.display()));
+    }
+
+    if require_sem_meta {
+        if byte_len == 0 || total_lines == 0 {
+            return Err(format!(
+                "{}: 빈 sem 캐시 파일은 매니페스트에 수록할 수 없습니다 (INV-03/05)",
+                path.display()
+            ));
+        }
+        let is_meta = first_line_done
+            && serde_json::from_slice::<Value>(&first_line)
+                .ok()
+                .and_then(|v| v.get("_meta").and_then(|m| m.as_bool()))
+                == Some(true);
+        if !is_meta {
+            return Err(format!(
+                "{}: 첫 줄 `_meta: true` 헤더가 없습니다",
+                path.display()
+            ));
+        }
+        Ok((sha256_hex(&hasher.finalize()), total_lines - 1, byte_len))
+    } else {
+        Ok((sha256_hex(&hasher.finalize()), total_lines, byte_len))
+    }
+}
+
+fn build_manifest_bytes(dir: &Path, is_shard: bool) -> Result<(usize, Vec<u8>), String> {
     let mut names: Vec<String> = Vec::new();
     let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for ent in rd {
         let ent = ent.map_err(|e| format!("{}: {e}", dir.display()))?;
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".jsonl") || name == "_manifest.jsonl" {
+        let os_name = ent.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            return Err(format!(
+                "비UTF-8 파일명은 매니페스트에 수록할 수 없습니다 (INV-05): {}",
+                ent.path().display()
+            ));
+        };
+        if name_str.starts_with("_") || !name_str.ends_with(".jsonl") {
             continue;
         }
+        let p = ent.path();
         let ft = ent
             .file_type()
-            .map_err(|e| format!("{}: {e}", ent.path().display()))?;
-        if ft.is_file() {
-            names.push(name);
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        if ft.is_dir() {
+            return Err(format!(
+                "{}: 디렉터리가 .jsonl 확장자를 가집니다 (INV-05)",
+                p.display()
+            ));
+        } else if ft.is_symlink() {
+            let meta = fs::metadata(&p).map_err(|e| {
+                format!("{}: 깨진 심볼릭 링크 .jsonl 항목입니다 (INV-05): {e}", p.display())
+            })?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "{}: 심볼릭 링크 대상이 일반 파일이 아닙니다 (INV-05)",
+                    p.display()
+                ));
+            }
+            eprintln!(
+                "migrate-cache 경고: 심볼릭 링크 .jsonl 대상을 따라 해싱합니다: {}",
+                p.display()
+            );
+            names.push(name_str.to_string());
+        } else if ft.is_file() {
+            names.push(name_str.to_string());
+        } else {
+            return Err(format!(
+                "{}: 일반 파일이 아닌 특수 .jsonl 항목입니다 (INV-05)",
+                p.display()
+            ));
         }
     }
     names.sort();
+    if names.is_empty() {
+        return Ok((0, Vec::new()));
+    }
 
-    let manifest_path = dir.join("_manifest.jsonl");
-    let tmp_path = dir.join(format!("._manifest.jsonl.{}.tmp", std::process::id()));
-    let write_res = (|| -> Result<(), String> {
-        let f = File::create(&tmp_path).map_err(|e| format!("{}: {e}", tmp_path.display()))?;
-        let mut w = BufWriter::new(f);
-        for name in &names {
-            let (bytes, sha) = sha256_file(&dir.join(name))?;
-            let id = name.strip_suffix(".jsonl").unwrap_or(name);
-            let line = serde_json::json!({
-                "file": name,
-                "id": id,
-                "bytes": bytes,
-                "sha256": sha,
-            });
-            writeln!(w, "{line}").map_err(|e| e.to_string())?;
-        }
-        w.flush().map_err(|e| e.to_string())?;
+    let mut entries: Vec<ScannedEntry> = Vec::with_capacity(names.len());
+    for name in names {
+        let (sha256, rows, byte_len) = scan_jsonl_file(&dir.join(&name), !is_shard)?;
+        let stem_id = name
+            .strip_suffix(".jsonl")
+            .ok_or_else(|| format!("invalid jsonl name: {name}"))?
+            .to_string();
+        entries.push(ScannedEntry {
+            file_name: name,
+            stem_id,
+            sha256,
+            rows,
+            byte_len,
+        });
+    }
+
+    let mut merkle = Sha256::new();
+    merkle.update(if is_shard {
+        b"klaw-shards-manifest-v1\n".as_slice()
+    } else {
+        b"klaw-sem-manifest-v1\n".as_slice()
+    });
+
+    let mut out = Vec::with_capacity(entries.len() * 140 + 160);
+    let mut sum_rows = 0u64;
+    let mut sum_bytes = 0u64;
+    for e in &entries {
+        sum_rows = sum_rows
+            .checked_add(e.rows)
+            .ok_or_else(|| "manifest row count overflow".to_string())?;
+        sum_bytes = sum_bytes
+            .checked_add(e.byte_len)
+            .ok_or_else(|| "manifest byte count overflow".to_string())?;
+        let key_id = if is_shard { &e.file_name } else { &e.stem_id };
+        merkle.update(key_id.as_bytes());
+        merkle.update(b"\t");
+        merkle.update(e.sha256.as_bytes());
+        merkle.update(b"\t");
+        merkle.update(e.rows.to_string().as_bytes());
+        merkle.update(b"\t");
+        merkle.update(e.byte_len.to_string().as_bytes());
+        merkle.update(b"\n");
+
+        let row_val = if is_shard {
+            json!({
+                "shard_file": e.file_name,
+                "sha256": e.sha256,
+                "rows": e.rows,
+                "byte_len": e.byte_len,
+            })
+        } else {
+            json!({
+                "law_id": e.stem_id,
+                "sem_sha256": e.sha256,
+                "rows": e.rows,
+                "byte_len": e.byte_len,
+            })
+        };
+        serde_json::to_writer(&mut out, &row_val).map_err(|err| err.to_string())?;
+        out.push(10u8);
+    }
+
+    let merkle_root = sha256_hex(&merkle.finalize());
+    let footer = json!({
+        "_merkle_root": merkle_root,
+        "count": entries.len(),
+        "total_rows": sum_rows,
+        "total_bytes": sum_bytes,
+    });
+    serde_json::to_writer(&mut out, &footer).map_err(|err| err.to_string())?;
+    out.push(10u8);
+    Ok((entries.len(), out))
+}
+
+fn stage_temp_file(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "._manifest.jsonl.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.write_all(bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
         Ok(())
     })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp_path, &manifest_path)
-        .map_err(|e| format!("rename {}: {e}", manifest_path.display()))?;
-    Ok(names.len())
+    Ok(tmp)
 }
+
+#[cfg(unix)]
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir_best_effort(_dir: &Path) {}
 
 pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("-h")
@@ -93,6 +267,10 @@ pub fn run(args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--build" if i + 1 < args.len() => {
+                if build_dir.is_some() {
+                    eprintln!("migrate-cache: --build 옵션은 한 번만 지정할 수 있습니다");
+                    return 2;
+                }
                 build_dir = Some(&args[i + 1]);
                 i += 2;
             }
@@ -111,20 +289,78 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("migrate-cache: 디렉터리가 없음: {root_str}");
         return 2;
     }
-    let sem_n = match write_dir_manifest(&root.join("sem")) {
-        Ok(n) => n,
+    let sem_dir = root.join("sem");
+    let shards_dir = root.join("shards");
+    if !sem_dir.is_dir() || !shards_dir.is_dir() {
+        eprintln!(
+            "migrate-cache: 유효한 빌드 산출물 디렉터리(sem/ 및 shards/)가 없습니다 (INV-03): {root_str}"
+        );
+        return 2;
+    }
+
+    let (sem_n, sem_bytes) = match build_manifest_bytes(&sem_dir, false) {
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("migrate-cache sem FAIL: {e}");
             return 1;
         }
     };
-    let shard_n = match write_dir_manifest(&root.join("shards")) {
-        Ok(n) => n,
+    let (shard_n, shard_bytes) = match build_manifest_bytes(&shards_dir, true) {
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("migrate-cache shards FAIL: {e}");
             return 1;
         }
     };
+    if sem_n == 0 || shard_n == 0 {
+        eprintln!(
+            "migrate-cache: 마이그레이션 대상 .jsonl 산출물이 비어 있습니다 (sem={sem_n}, shards={shard_n}; INV-03)"
+        );
+        return 2;
+    }
+
+    let sem_tmp = match stage_temp_file(&sem_dir, &sem_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("migrate-cache sem stage FAIL: {e}");
+            return 1;
+        }
+    };
+    let shard_tmp = match stage_temp_file(&shards_dir, &shard_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&sem_tmp);
+            eprintln!("migrate-cache shards stage FAIL: {e}");
+            return 1;
+        }
+    };
+
+    let sem_dst = sem_dir.join("_manifest.jsonl");
+    let shard_dst = shards_dir.join("_manifest.jsonl");
+    let old_sem_backup = fs::read(&sem_dst).ok();
+
+    if let Err(e) = fs::rename(&sem_tmp, &sem_dst) {
+        let _ = fs::remove_file(&sem_tmp);
+        let _ = fs::remove_file(&shard_tmp);
+        eprintln!("migrate-cache sem rename FAIL: {}: {e}", sem_dst.display());
+        return 1;
+    }
+    if let Err(e) = fs::rename(&shard_tmp, &shard_dst) {
+        let _ = fs::remove_file(&shard_tmp);
+        match old_sem_backup {
+            Some(prev) => {
+                let _ = fs::write(&sem_dst, prev);
+            }
+            None => {
+                let _ = fs::remove_file(&sem_dst);
+            }
+        }
+        eprintln!("migrate-cache shards rename FAIL: {}: {e}", shard_dst.display());
+        return 1;
+    }
+    sync_dir_best_effort(&sem_dir);
+    sync_dir_best_effort(&shards_dir);
+
     println!("migrate-cache OK (sem={sem_n}, shards={shard_n})");
     0
 }
@@ -139,8 +375,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sem")).unwrap();
         fs::create_dir_all(root.join("shards")).unwrap();
-        fs::write(root.join("sem/002.jsonl"), "{\"id\":2}\n").unwrap();
-        fs::write(root.join("sem/001.jsonl"), "{\"id\":1}\n").unwrap();
+        fs::write(root.join("sem/002.jsonl"), "{\"_meta\":true}\n{\"id\":2}\n").unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"id\":1}\n").unwrap();
         fs::write(root.join("shards/norms.jsonl"), "{\"n\":1}\n").unwrap();
 
         let code = run(&["--build".into(), root.to_string_lossy().into_owned()]);
@@ -148,13 +384,14 @@ mod tests {
 
         let sem_m = fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap();
         let lines: Vec<&str> = sem_m.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("\"id\":\"001\""));
-        assert!(lines[1].contains("\"id\":\"002\""));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("\"law_id\":\"001\""));
+        assert!(lines[1].contains("\"law_id\":\"002\""));
+        assert!(lines[2].contains("\"_merkle_root\""));
 
         let shards_m = fs::read_to_string(root.join("shards/_manifest.jsonl")).unwrap();
-        assert_eq!(shards_m.lines().count(), 1);
-        assert!(shards_m.contains("\"id\":\"norms\""));
+        assert_eq!(shards_m.lines().count(), 2);
+        assert!(shards_m.contains("\"shard_file\":\"norms.jsonl\""));
 
         // 재실행 시 동일 바이트(결정론)
         let code2 = run(&["--build".into(), root.to_string_lossy().into_owned()]);
