@@ -1262,7 +1262,7 @@ pub fn parse_build_log(log_path: &Path) -> Result<BuildLogResult, String> {
 // CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
 #[allow(dead_code)]
 fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
-    crate::site_data::write_files_atomically(&[(path.to_path_buf(), text.as_bytes().to_vec())])
+    crate::filelock::write_files_atomically(&[(path.to_path_buf(), text.as_bytes().to_vec())])
 }
 
 fn plan_ko_build(
@@ -2950,7 +2950,7 @@ fn run_build(args: &[String]) -> i32 {
             }
         }
     }
-    match crate::site_data::write_files_atomically(&entries) {
+    match crate::filelock::write_files_atomically(&entries) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -3074,7 +3074,7 @@ fn run_corpus(args: &[String]) -> i32 {
             }
         }
     }
-    match crate::site_data::write_files_atomically(&entries) {
+    match crate::filelock::write_files_atomically(&entries) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");

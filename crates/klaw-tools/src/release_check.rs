@@ -1341,7 +1341,7 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
     let changelog_bytes = joined.into_bytes();
     let version_bytes = format!("{ver}\n").into_bytes();
     // CHANGELOG 와 VERSION 을 함께 교체한다. 한쪽 쓰기가 실패하면 둘 다 그대로 둔다.
-    crate::site_data::write_files_atomically(&[
+    crate::filelock::write_files_atomically(&[
         (path.clone(), changelog_bytes),
         (root.join("VERSION"), version_bytes),
     ])
