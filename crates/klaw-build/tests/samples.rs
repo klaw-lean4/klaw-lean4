@@ -103,6 +103,9 @@ fn samples_have_unique_ids_and_are_registered_in_readme() {
             continue;
         }
         let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         folders.insert(name.clone());
         let files = xml_files(&folder);
         assert!(!files.is_empty(), "견본 폴더 {name} 에 XML 이 없음");

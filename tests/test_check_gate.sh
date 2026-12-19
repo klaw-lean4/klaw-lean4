@@ -135,7 +135,7 @@ CASE_REASON='공리 감사 FAILED'
 run kernel_spoofed_std_root "$kernel" fail <<'MUT'
 mkdir -p Std
 printf 'axiom std_spoof_evil : False\n' > Std/GateSpoofEvil.lean
-grep -qx '\[\[lean_lib\]\]' lakefile.toml
+grep -Fqx '[[lean_lib]]' lakefile.toml
 printf '\nroots = ["KLawC", "Std.GateSpoofEvil"]\n' >> lakefile.toml
 sed -i '1i import Std.GateSpoofEvil' KLawC/Audit.lean
 MUT

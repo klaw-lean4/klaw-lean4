@@ -84,7 +84,7 @@ if [ "$cmd" = env ] && [ "${1:-}" = leanchecker ]; then
   # 비-fresh `leanchecker <모듈들>` 는 통과하므로, 게이트가 `--fresh` 종료 코드를 버리면
   # 이 변이가 침묵 통과한다.
   if [ "$fresh" = 1 ] && [ -f MUT_fresh_only_fail ]; then
-    echo "leanchecker --fresh mutant failure in $1" >&2
+    echo "leanchecker --fresh mutant failure in ${1:-}" >&2
     exit 1
   fi
   rc=0
