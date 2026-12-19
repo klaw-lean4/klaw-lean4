@@ -3,11 +3,12 @@ id: norm-checks
 order: 9
 lang: ko
 title: 규범 충돌 검사와 해소
-summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
-updated: 2026-12-16
-basis_commit: 04dfd237a62a
+summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내고, 판정을 보류한 쌍은 Abstained로 분리하는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
-  - rust/klaw-norm/src/main.rs
+  - crates/klaw-build/src/main.rs
+  - repos.lock.json
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean
@@ -50,9 +51,10 @@ keywords:
    │      기간·금액 구간                  ──►  Checks/I*
    ▼
  남은 충돌 후보 ──► B 등급 (모든 상황) 또는 C 등급 (증인 상황)  ──►  Checks/C*
+ 판정 보류 쌍   ──► Abstained 등급 (충돌도 해소도 아님)        ──►  abstained.jsonl
 ```
 
-해소된 쌍은 버리지 않고 근거와 함께 `resolved.jsonl`에 남기며, 해소 근거마다 Lean 정리가 붙습니다. 남은 후보는 `conflicts.jsonl`에 기록됩니다. 이 흐름은 `ksem/ksemcheck.py`의 `check_norm_shard`와 `resolved`, `covers_detail`이 맡습니다.
+해소된 쌍은 버리지 않고 근거와 함께 `resolved.jsonl`에 남기며, 해소 근거마다 Lean 정리가 붙습니다. 남은 후보는 `conflicts.jsonl`에 기록됩니다. 판정을 내리지 않은 쌍은 해소로도 충돌로도 세지 않고 **Abstained 등급**으로 분리해 `abstained.jsonl`에 남깁니다. 이 검사는 `klaw-verify` 저장소의 Rust `klaw-norm`이 맡고, 허브의 `klaw-build`가 실행합니다. `coverage.json`의 `abstained` 건수와 `abstained.jsonl` 줄 수가 맞지 않으면 산출물이 완성된 것으로 보지 않습니다.
 
 ## 2. ① 묶기: 같은 주체, 같은 행위
 
@@ -66,7 +68,7 @@ keywords:
 
 묶음이 아주 크면 쌍의 수가 폭발합니다. klaw는 같은 **서명**(양상·조건·예외가 같은 것, `sig`)의 규범을 한 번만 판정하고, 한 서명 쌍에서 내는 후보 수에 상한(`PAIR_CAP`)을 둡니다. 상한을 넘은 쌍은 개수만 셉니다(실행 로그의 "상한 초과로 개수만 센 쌍").
 
-> 참고: 이 묶기 방식은 **같은 낱말로 쓰인 주체와 행위**만 비교한다는 뜻이기도 합니다. "사업자"와 "제2조제3호의 자"는 같은 대상이어도 다른 묶음에 들어갑니다. `docs/RIGOR.md` 12절은 주체가 정의어와 정확히 같은 경우가 14.3%뿐이라고 측정합니다. 이것이 15장에서 다룰 "세분도의 한계"입니다.
+> 참고: 이 묶기 방식은 **같은 낱말로 쓰인 주체와 행위**만 비교한다는 뜻이기도 합니다. "사업자"와 "제2조제3호의 자"는 같은 대상이어도 다른 묶음에 들어갑니다. `docs/RIGOR.md` 12절의 과거 측정에서는 주체가 정의어와 정확히 같은 경우가 14.3%뿐이었습니다. 현재값은 해당 실행의 측정 출력으로 확인합니다. 이것이 15장에서 다룰 "세분도의 한계"입니다.
 
 ## 3. ② 조건이 서로 배타: 무모순 인증서
 
@@ -100,7 +102,7 @@ theorem k0_consistent : ∀ v, clash k0a k0b v = false :=
 
 ### 4.1 같은 항의 단서
 
-같은 법령·조·항에서 한쪽이 본문, 다른 쪽이 단서이면 해소합니다. 단서 쪽이 "특별", 본문 쪽이 "일반"이 되고, 생성 코드 `Checks/V*.lean`은 `Specialis.resolves`를 적용합니다.
+같은 법령·조·항에서 한쪽이 본문, 다른 쪽이 단서이면 해소합니다. 단서 쪽이 "특별", 본문 쪽이 "일반"이 되고, 생성 코드 `Checks/V*.lean`은 `Specialis.resolves`를 적용합니다. 예외 관계는 레코드의 `exception_of` 칸으로 어느 규범의 예외인지 명시해 남깁니다(#933). 이 칸은 예외 관계를 드러내는 기록이며, 해소 여부는 이 절의 규칙과 붙은 Lean 정리로 판단합니다.
 
 ```lean
 theorem v0_resolved : ∀ v, KLawC.Specialis.effClash v0g v0s v = false := KLawC.Specialis.resolves _ _
@@ -143,7 +145,7 @@ theorem s0_resolved : ∀ v, KLawC.Specialis.effClash s0g s0s v = false := KLawC
 해소 규칙에 걸리지 않은 쌍은 **한정어**(곳·때·방법을 나타내는 부사어)를 비교합니다(`covers_detail`).
 
 - 금지 쪽에 의무·허용 쪽에 없는 한정어가 있으면, 그 한정어를 만족하지 않는 방법으로 이행해 둘 다 지킬 수 있습니다. `Checks/R*.lean`이 `Restrict.coexist`를 적용합니다.
-- 한정어가 기간·금액이고 수치를 지운 틀(`qual_template`, 예: "30일 이내에" → "#에")이 같으면 **구간**으로 비교합니다. 의무 구간이 금지 구간에 포함되지 않으면, 파이썬이 "의무 구간 안, 금지 구간 밖"인 정수 하나를 고르고 `Checks/I*.lean`에서 커널이 확인합니다.
+- 한정어가 기간·금액이고 수치를 지운 틀(`qual_template`, 예: "30일 이내에" → "#에")이 같으면 **구간**으로 비교합니다. 의무 구간이 금지 구간에 포함되지 않으면, 검사 단계가 "의무 구간 안, 금지 구간 밖"인 정수 하나를 고르고 `Checks/I*.lean`에서 커널이 확인합니다.
 
 ```lean
 theorem w0_window : KLawC.Restrict.inW 0 (some 30) 20 = true ∧ KLawC.Restrict.inW 0 (some 10) 20 = false := by decide
@@ -159,7 +161,7 @@ theorem w0_window : KLawC.Restrict.inW 0 (some 30) 20 = true ∧ KLawC.Restrict.
 
 수치·정의·기한 검사는 값이 같은 문장 가운데 대표 하나를 뽑아 견줍니다. 기한이 지난 값이 대표가 되어 살아 있는 값을 가리지 않도록 이 검사들에서는 처음부터 빼고, 뺀 수를 `coverage.json`의 `expired_records`에 남깁니다.
 
-## 6. 남은 후보: B 등급과 C 등급
+## 6. 남은 후보: B 등급과 C 등급, 그리고 Abstained
 
 여기까지 걸러지지 않은 쌍이 **충돌 후보**입니다. 등급은 다음 조건으로 정합니다(`check_norm_shard`).
 
@@ -190,7 +192,7 @@ theorem c0_witness : clash c0a c0b (ofList [0, 1]) = true := by decide +kernel
 
 ### 후보의 칸
 
-`conflicts.jsonl`의 후보 하나에는 다음이 들어갑니다.
+`conflicts.jsonl`의 후보 하나에는 다음이 들어갑니다. 판정을 보류한 쌍은 여기에 섞지 않고 `abstained.jsonl`에 따로 들어갑니다. Abstained는 "충돌이 없다"는 뜻도 "충돌이 있다"는 뜻도 아니며, B·C 후보 수와 해소 수 어느 쪽에도 넣지 않습니다. 현재 건수는 해당 실행의 `coverage.json`의 `abstained`로 확인합니다.
 
 | 칸 | 뜻 |
 |---|---|
@@ -218,13 +220,15 @@ theorem c0_witness : clash c0a c0b (ofList [0, 1]) = true := by decide +kernel
 theorem c0_cover : KLawC.Cover.classifyNorms c0a c0b = .clashSome := by decide
 ```
 
-파이썬 쪽 `cover_verdict`는 Lean의 `classifyNorms`를 그대로 옮긴 것입니다. 두 규범이 요구하는 리터럴 목록에 같은 원자가 참과 거짓으로 함께 나오면 `free`, 요구 리터럴이 하나도 없으면 `clashAll`, 그 밖에는 `clashSome`입니다. `docs/RIGOR.md` 15절에 따르면 법률 4,506건의 후보 27건과 자치법규 1차분의 후보 13건이 모두 `clashSome`이고 기존 C 등급과 일치합니다.
+검사 단계의 `cover_verdict`는 Lean의 `classifyNorms`를 그대로 옮긴 것입니다. 두 규범이 요구하는 리터럴 목록에 같은 원자가 참과 거짓으로 함께 나오면 `free`, 요구 리터럴이 하나도 없으면 `clashAll`, 그 밖에는 `clashSome`입니다. `docs/RIGOR.md` 15절에 따르면 법률 4,506건의 후보 27건과 자치법규 1차분의 후보 13건이 모두 `clashSome`이고 기존 C 등급과 일치합니다.
 
 ## 8. 조문 쌍으로 묶어 보고하기
 
 같은 두 조문이 읽기·항·호마다 여러 후보를 낼 수 있습니다. 보고서를 읽기 쉽게 하려고 klaw는 후보를 **조문 쌍** 단위로 묶습니다(`group_conflicts`, 이슈 #7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이고, 그룹마다 대표 후보와 전개 건수를 `conflict_groups.jsonl`에 씁니다. 후보 자체를 줄이는 것은 아니고 판정은 그대로입니다. README의 "충돌 후보 435건(조문 쌍 147)"이 이 두 단위의 수입니다.
 
 ## 9. 결과로 본 해소의 비율
+
+아래 수치는 출처에 적힌 과거 측정이며 현재 코퍼스의 값이 아닙니다. 현재값은 해당 실행의 `coverage.json`과 `conflicts.jsonl`·`resolved.jsonl`·`abstained.jsonl` 줄 수로 확인합니다.
 
 | 대상 | 수치 (출처) |
 |---|---|
@@ -262,7 +266,7 @@ Lean이 확인하는 것은 "이 자료(위계 2, 의무, 근거 없음)에 대�
 
 조례에 대해서는 지방자치법 제28조제1항 단서가 대상을 좁힙니다. "주민의 권리 제한 또는 의무 부과에 관한 사항이나 벌칙을 정할 때에는 법률의 위임이 있어야 한다." 규칙은 제29조대로 "법령 또는 조례의 범위에서" 정합니다. 그래서 위계 5·6은 따로 판정합니다.
 
-- 받는 쪽: 어휘 표(`ksemcheck.local_addr`)가 주어를 행정 내부(`official`), 수익·계약 상대방(`benef`), 주민·사인(`resident`), 사물(`thing`), 표가 모르는 주어(`other`, "민원인"·"방문객" 등)로 나눕니다. `official`·`thing`이 아니면 후보입니다.
+- 받는 쪽: 어휘 표(`local_addr`)가 주어를 행정 내부(`official`), 수익·계약 상대방(`benef`), 주민·사인(`resident`), 사물(`thing`), 표가 모르는 주어(`other`, "민원인"·"방문객" 등)로 나눕니다. `official`·`thing`이 아니면 후보입니다.
 - 근거: 조례는 그 조가 법령을 인용해야 근거로 칩니다. 자치법규 인용(이름에 '조례'가 들었거나 그 지자체 이름으로 시작하는 「…규칙」)은 근거가 아니고, 국가 부령(「주차장법 시행규칙」)은 법령이라 근거입니다. 규칙은 법령이나 조례 인용을 칩니다(`local_basis`).
 - 읽기: 수익 상대방의 의무도 주민의 의무 부과인가, 제1조(목적)가 든 법령을 조마다의 근거로 볼 것인가, 훈시 문장("노력하여야", "협조하여야")도 의무인가, 표가 모르는 사람 주어를 주민으로 볼 것인가. 넷을 고르지 않고 매개변수로 둡니다(`lean/KLawC/Theories/LocalReserve.lean`의 `Reading`). 모르는 것을 "주민 아님"으로 고르지 않기 위해서입니다(PR #248 리뷰).
 
@@ -275,7 +279,7 @@ theorem t0_unreserved : ∀ r, KLawC.LocalReserve.reserved r t0 = false :=
 
 어떤 읽기에서만 걸리는 후보는 가장 엄한 읽기(`strict`)에서 어긋남과, 지키는 읽기가 있음을 함께 냅니다. `strict_least`(엄한 읽기에서 지키면 모든 읽기에서 지킴)가 있어서 엄한 읽기 하나로 "어떤 읽기에서 어긋남"이 판정됩니다. 받는 쪽·근거별 분모는 `coverage.json`의 `local_reserve`에 남습니다.
 
-Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기마다의 판정을 증명할 뿐이고, 주어를 어느 갈래에 넣을지는 어휘 표가 정합니다. 2026-12-09 자치법규 빌드의 옛 후보 261,103건을 새 표로 나누면 주민·사인 44,870, 수익 상대방 50,243, 행정 내부 66,650, 그 밖 99,340이었고, 주민·사인 무작위 40건 가운데 9건이 오분류였습니다(#212). 등급은 M입니다.
+Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기마다의 판정을 증명할 뿐이고, 주어를 어느 갈래에 넣을지는 어휘 표가 정합니다. 2026-12-09 자치법규 빌드 기준의 과거 측정에서는 옛 후보를 새 표로 나눈 분포와 주민·사인 표본의 오분류가 #212에 기록되어 있습니다. 현재값은 해당 실행의 `coverage.json`의 `local_reserve`로 확인합니다. 등급은 M입니다.
 
 ## 12. 이 검사가 말하지 않는 것
 
@@ -295,5 +299,6 @@ Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기�
 | 효력 기한 지남 | 부칙이 정한 기한이 기준일 전 | `Period.before` (`Periods.lean`) | `resolved.jsonl` |
 | 한정어 | 공존 이행 존재 | `Restrict.coexist` (`R*`), `inW` (`I*`) | `resolved.jsonl` |
 | 남은 후보 | B: 모든 상황 / C: 증인 | `clash_all` / `clash` + `decide` (`C*`) | `conflicts.jsonl` |
+| 판정 보류 | Abstained: 충돌도 해소도 아님 | — | `abstained.jsonl` |
 | 정의 | 같은 낱말, 다른 정의 | — | `definition_conflicts.jsonl` |
 | 법률유보 | 근거 없는 하위 법령 의무 (M) | `wellTyped` (`T*`) | `typing.jsonl` |

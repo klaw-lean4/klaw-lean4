@@ -16,7 +16,7 @@ summary: 한 줄 요약 (색인과 차례에 쓰임)
 updated: 2026-12-10       # 내용을 마지막으로 원문·코드와 대조한 날
 basis_commit: a43b421102dd # 그때 대조한 코드의 커밋 (git rev-parse --short=12 HEAD)
 sources:                  # 이 장이 설명하는 소스 파일·디렉터리 (저장소 루트 기준)
-  - ksem/klawc.py
+  - crates/klaw-build/src/main.rs
 keywords:
   - 파이프라인
 ---
@@ -33,11 +33,11 @@ keywords:
 
 ## 2. 코드를 바꾼 사람이 할 일
 
-1. `rust/target/release/klaw-tools guide-check --affected` 를 돌립니다(커밋하지 않은 수정·스테이징·추적하지 않는 새 파일도 봅니다). `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
+1. `cargo run --locked --bin klaw-tools -- guide-check --affected` 를 돌립니다(커밋하지 않은 수정·스테이징·추적하지 않는 새 파일도 봅니다). `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
 2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 고칠 것이 없으면 그대로 두어도 되지만, 대조했다는 뜻으로 `updated`·`basis_commit`을 올립니다.
 3. `CHANGELOG.md` 맨 위 날짜 아래에 한 줄을 남깁니다: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
-4. `rust/target/release/klaw-tools guide-check --write` 로 색인과 차례를 다시 만듭니다.
-5. `rust/target/release/klaw-tools guide-check` 가 `ok`인지 확인합니다(기본 실행과 CI는 형식·짝·색인 오류만 실패로 치고, 신선도는 경고로 보여 줍니다; PDF 빌드 뒤 CI는 `--check-pdf`로 해시 일치까지 확인하며, 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `rust/target/release/klaw-tools guide-build`를 돌립니다.
+4. `cargo run --locked --bin klaw-tools -- guide-check --write` 로 색인과 차례를 다시 만듭니다.
+5. `cargo run --locked --bin klaw-tools -- guide-check` 가 `ok`인지 확인합니다(기본 실행은 형식·짝·색인 오류만 실패로 치고, 신선도는 경고로 보여 줍니다; 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다). PDF는 저장소에 커밋하지 않으며(`.gitignore`), 이 허브 저장소에는 PDF를 자동 빌드하는 CI 워크플로가 없습니다. 직접 만들려면 `cargo run --locked --bin klaw-tools -- guide-build`를 돌리고, 만든 뒤에는 `--check-pdf`로 원문 해시 일치를 확인합니다. 해설서 사본은 `klaw-web` 저장소에도 있어 두 사본이 갈라질 수 있으며, 정합은 #1000에서 추적합니다.
 
 ## 3. 새 장을 더할 때
 
@@ -49,9 +49,9 @@ keywords:
 
 해설서도 저장소의 원칙을 따릅니다.
 
-- **사실만 적습니다.** 법이 옳은지, 입법 의도가 무엇인지 쓰지 않습니다(AGENTS.md 5). 예시는 "도구가 무엇을 확인했는가"로 씁니다.
-- **공식 자료만 인용합니다.** 법령 원문, 판례, 헌재결정례, 법령해석례. 학설과 논문은 쓰지 않습니다(AGENTS.md 4). 컴파일러·논리학 교과서는 기법 설명에만 씁니다.
-- **등급을 부풀리지 않습니다.** "오류", "모순" 같은 말은 Lean 정리로 확인된 것에만 씁니다(AGENTS.md 9).
+- **사실만 적습니다.** 법이 옳은지, 입법 의도가 무엇인지 쓰지 않습니다. 예시는 "도구가 무엇을 확인했는가"로 씁니다.
+- **공식 자료만 인용합니다.** 법령 원문, 판례, 헌재결정례, 법령해석례. 학설과 논문은 쓰지 않습니다. 컴파일러·논리학 교과서는 기법 설명에만 씁니다.
+- **등급을 부풀리지 않습니다.** "오류", "모순" 같은 말은 Lean 정리로 확인된 것에만 씁니다.
 - **처음 보는 독자를 기준으로 씁니다.** 전문 용어는 처음 나올 때 풀어 쓰고 [용어집](ko/90-glossary.md)에 넣습니다. 수식보다 예를 먼저 듭니다.
 - **수치는 출처를 붙입니다.** README·RIGOR·ROADMAP의 어느 스냅샷 수치인지 적습니다. 스냅샷이 바뀌면 수치를 고치거나 "(2026-12-09 스냅샷)"처럼 시점을 남깁니다.
 - PDF로도 읽히므로 GitHub 전용 문법(`> [!NOTE]`, `<details>`, mermaid)은 쓰지 않습니다. 그림은 코드 블록 안의 글자 그림이나 표로 그립니다. `$` 기호로 수식을 쓰지 않습니다.
@@ -65,8 +65,8 @@ keywords:
 
 ## 6. 에이전트를 위한 요약
 
-- 색인: `docs/guide/index.json` → `source_to_chapters["ksem/klawc.py"]` 처럼 찾습니다.
-- 검사: `rust/target/release/klaw-tools guide-check` (실패 = 형식·짝·색인·차례 표지 불일치, 경고 = 신선도·PDF).
+- 색인: `docs/guide/index.json` → `source_to_chapters["crates/klaw-build/src/main.rs"]` 처럼 찾습니다.
+- 검사: `cargo run --locked --bin klaw-tools -- guide-check` (실패 = 형식·짝·색인·차례 표지 불일치, 경고 = 신선도·PDF).
 - 해설서 갱신은 실행 파이프라인과 무관합니다. 해설서를 이유로 코드나 Lean을 바꾸지 않습니다.
 - 해설서 문장은 LLM이 초안을 써도 되지만, 수치·파일 경로·정리 이름은 반드시 저장소에서 다시 확인합니다.
 
@@ -75,6 +75,6 @@ keywords:
 ## English summary
 
 - Every chapter starts with the front matter above; it is the single source of truth for `index.json` and the table of contents.
-- After changing code, run `rust/target/release/klaw-tools guide-check --affected` (it also sees uncommitted, staged, and untracked files), update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `--write`, and rebuild PDFs with `rust/target/release/klaw-tools guide-build` if you can.
+- After changing code, run `cargo run --locked --bin klaw-tools -- guide-check --affected` (it also sees uncommitted, staged, and untracked files), update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `--write`, and rebuild PDFs with `cargo run --locked --bin klaw-tools -- guide-build` if you can. This hub has no CI workflow that builds guide PDFs, and a second guide copy in `klaw-web` can diverge (tracked in #1000).
 - Follow the repository rules: factual, value-neutral statements only; official legal sources only; do not inflate grades.
 - Avoid GitHub-only markdown (alerts, `<details>`, mermaid) and `$` math, since the same sources are typeset to PDF.

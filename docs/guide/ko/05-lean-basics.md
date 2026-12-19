@@ -4,8 +4,8 @@ order: 5
 lang: ko
 title: Lean과 증명 검사기
 summary: Lean 4가 무엇인지, 커널이 무엇을 보장하는지, decide와 일반 정리, 금지 토큰과 공리 감사가 왜 필요한지를 Lean을 처음 보는 독자 기준으로 설명합니다.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - lean/KLawC/AuditCmd.lean
   - lean/KLawC/Audit.lean
@@ -16,7 +16,7 @@ sources:
   - scripts/lake_gate.sh
   - tests/test_check_gate.sh
   - tests/test_check_runner.sh
-  - docs/reading/lean.md
+  - crates/klaw-emit/src/checks.rs
 keywords:
   - Lean 4
   - 커널
@@ -36,9 +36,9 @@ klaw는 Lean 4 `v4.35.0`을 씁니다(`lean/lean-toolchain`). 손으로 쓴 Lean
 
 ### 왜 증명 검사기를 쓰나
 
-파이썬 프로그램도 "이 두 조문은 충돌한다"고 출력할 수 있습니다. 그런데 프로그램에는 버그가 있을 수 있습니다. 파이썬이 "충돌하지 않는다"고 출력했다면, 그것이 정말 사실인지 버그 때문인지 알 수 없습니다.
+보통 프로그램도 "이 두 조문은 충돌한다"고 출력할 수 있습니다. 그런데 프로그램에는 버그가 있을 수 있습니다. 프로그램이 "충돌하지 않는다"고 출력했다면, 그것이 정말 사실인지 버그 때문인지 알 수 없습니다.
 
-Lean을 쓰면 판단의 **신뢰 근거**가 바뀝니다. 파이썬은 "이 정리를 증명해 보라"는 Lean 코드를 생성할 뿐이고, 정리가 참인지는 Lean이 확인합니다. 파이썬에 버그가 있어 틀린 진술을 생성하면 Lean이 증명을 거부하거나, 진술 자체가 사람이 읽기에 이상해집니다. 어느 경우든 틀린 결론이 조용히 "증명됨"으로 통과하지는 않습니다.
+Lean을 쓰면 판단의 **신뢰 근거**가 바뀝니다. Rust 생성기는 "이 정리를 증명해 보라"는 Lean 코드를 생성할 뿐이고, 정리가 참인지는 Lean이 확인합니다. 생성기에 버그가 있어 틀린 진술을 생성하면 Lean이 증명을 거부하거나, 진술 자체가 사람이 읽기에 이상해집니다. 어느 경우든 틀린 결론이 조용히 "증명됨"으로 통과하지는 않습니다.
 
 ## 2. 커널: 마지막으로 믿는 작은 부분
 
@@ -144,7 +144,7 @@ klaw는 이것을 **금지**합니다(`docs/RIGOR.md` 7.2). 믿어야 할 부분
 
 | 방법 | 어떻게 | 장점 | 단점 |
 |---|---|---|---|
-| 열거 | 2^n개 상황을 모두 계산 (`consistent_of_check`) | 기계적으로 언제나 가능 | 원자가 늘면 계산 폭발. klaw는 원자 12개(`ATOM_CAP`)를 넘으면 쓰지 않음 |
+| 열거 | 2^n개 상황을 모두 계산 (`consistent_of_check`) | 기계적으로 언제나 가능 | 원자가 늘면 계산 폭발. klaw는 원자 64개(`ATOM_CAP`, `crates/klaw-emit/src/checks.rs`)를 넘으면 쓰지 않음 |
 | 일반 정리 | 성질을 한 번 증명하고 적용 (`clash_false_of_contra`, `fit_resolves` 등) | 원자 수와 무관, 빠름, 이해하기 쉬움 | 사람이 정리를 생각해 내고 증명해야 함 |
 
 klaw는 "일반 정리 우선"을 원칙으로 삼습니다. 손으로 쓴 정리는 `lean/KLawC/Core/`와 `lean/KLawC/Theories/`에 있고, 생성 코드는 그것을 적용만 합니다. `docs/ROADMAP.md`에 따르면 Phase 1에서 `clash_false_of_contra`를 증명해 무모순 인증서의 원자 수 상한 문제를 없앴습니다.
@@ -158,14 +158,9 @@ Lean에는 증명을 건너뛰는 방법이 있습니다.
 - `sorry`, `admit`: "증명은 나중에"라는 표시. 빌드는 되지만 경고가 나고, 그 정리는 사실 증명되지 않은 것입니다.
 - `axiom`: 증명 없이 참으로 받아들이는 새 명제를 선언합니다.
 
-klaw는 이것들을 모두 금지합니다. `scripts/check.sh` 1단계는 Lean 소스에서 다음 낱말을 찾으면 실패합니다.
+klaw는 이것들을 모두 금지합니다. `scripts/check.sh` 2단계는 손으로 쓴 Lean 소스(`lean/KLawC/`, `lean/KLawC.lean`)에서 줄머리의 `axiom`·`opaque` 선언과 `sorry`, `admit`, `implemented_by`를 찾으면 실패합니다. `opaque`에는 예외 파일이 없습니다.
 
-```text
-sorry, admit, native_decide, +native, axiom, implemented_by, @[extern, unsafe,
-debug.skipKernelTC, ofReduceBool, sorryAx, partial def/instance/theorem/abbrev, Lean.trustCompiler
-```
-
-또 생성기(`ksem/*.py`)가 이런 낱말을 Lean 코드로 내보낼 수 있는지도 검사합니다. 2단계는 `opaque`가 `Core/OpenTexture.lean` 밖에 있으면 실패합니다.
+글자 검사가 닿지 않는 우회(`native_decide`가 남기는 `Lean.ofReduceBool`·`Lean.trustCompiler`, `sorry`가 남기는 `sorryAx`)는 다음 절의 공리 감사가 의미로 잡습니다.
 
 ## 7. 공리 감사
 
@@ -187,7 +182,7 @@ axiom audit ok: N declarations
 
 `sorry`를 쓴 증명은 `sorryAx`라는 공리를, `native_decide`를 쓴 증명은 `Lean.ofReduceBool`을 남기므로, 글자 검사를 빠져나가도 여기서 걸립니다.
 
-생성 프로젝트에서는 모듈 수가 매우 많아서, 모듈을 400개씩 **샤드**(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사를 돌립니다. README에 실린 통합 코퍼스 결과의 "공리 감사 345,878개 선언 통과"가 이 감사의 합입니다.
+생성 프로젝트에서는 모듈 수가 매우 많아서, 모듈을 400개씩 **샤드**(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사를 돌립니다. `README.md`의 2026-12-09 입력 스냅샷(2026-12-12 재분석)에서는 법령·행정규칙 350,952개, 자치법규 1,346,799개 선언이 이 감사를 통과했습니다. 현재 값은 `README.md`의 자동 갱신 표에서 확인합니다.
 
 ## 8. 빌드 도구 lake
 
@@ -206,7 +201,7 @@ cd lean && lake build          # 손으로 쓴 커널·정리·예시 빌드 + �
 Lean 커널은 **정리가 진술대로 증명되었는지**만 확인합니다. 다음은 보장하지 않습니다.
 
 - **진술이 법을 옳게 옮겼는가.** "약사법 제21조의2 제2항의 두 문장"을 `A`와 `B11`로 옮긴 것이 맞는지는 Lean이 모릅니다. 이것은 사람이 원문과 대조해 검토합니다(`docs/REVIEW.md`, 13장).
-- **파이썬 앞단이 원문을 옳게 읽었는가.** XML 파싱, 인용 연결, 문장 문법은 신뢰 기반 밖에 있는 가장 큰 부분입니다. 회귀 테스트, 두 구현의 교차 검증, 원문 왕복 검사로 **측정**합니다(15장).
+- **Rust 앞단이 원문을 옳게 읽었는가.** XML 파싱(`klaw-xml`), 인용 연결(`klaw-resolve` 하나), 문장 문법은 신뢰 기반 밖에 있는 가장 큰 부분입니다. 회귀 테스트, 원문 왕복 검사, 원문 대조로 **측정**합니다(15장).
 - **법 해석 원칙이 옳은가.** 4장에서 본 것처럼 원칙은 정리의 전제로 드러나 있을 뿐입니다.
 
 `docs/REVIEW.md`의 첫 문장이 이것을 잘 요약합니다. "Lean 커널은 정리가 맞게 증명됐는지 확인합니다. 그 정리가 법을 옳게 옮겼는지는 확인하지 못합니다. 이 틈은 사람이 원문과 비교해 메웁니다."
