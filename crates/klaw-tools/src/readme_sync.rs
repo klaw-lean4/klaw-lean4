@@ -109,7 +109,7 @@ fn fmt_pct(num: u64, den: u64, decimals: usize) -> String {
 
 /// epoch 초의 한국 시각 날짜(YYYY-MM-DD). UTC+9 를 더한 뒤 UTC 달력 날짜로 읽는다.
 fn kst_date_from_epoch(secs: u64) -> String {
-    let days = (secs / 86_400 + if secs % 86_400 >= 15 * 3600 { 1 } else { 0 }) as i64;
+    let days = (secs.saturating_add(9 * 3600) / 86_400) as i64;
     // Howard Hinnant civil-from-days
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -126,12 +126,17 @@ fn kst_date_from_epoch(secs: u64) -> String {
 
 /// 오늘 날짜(한국 시각). 시스템 시간대나 `date` 명령에 따라 KST 자정~오전 9시에
 /// 완료일이 하루 전(UTC 날짜)으로 기록되지 않게 한다(#929).
-fn default_today() -> String {
-    let secs = SystemTime::now()
+fn kst_today_from(t: SystemTime) -> Result<String, String> {
+    // epoch 이전 시계를 1970-01-01 로 침묵 대체하지 않는다(INV-03·INV-06).
+    let secs = t
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    kst_date_from_epoch(secs)
+        .map_err(|_| "시스템 시계가 epoch 이전이라 오늘 날짜를 정할 수 없음".to_string())?
+        .as_secs();
+    Ok(kst_date_from_epoch(secs))
+}
+
+fn default_today() -> Result<String, String> {
+    kst_today_from(SystemTime::now())
 }
 
 fn file_label(path: &Path) -> String {
@@ -1277,7 +1282,7 @@ fn plan_ko_build(
             validate_iso_date(d, "--date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
 
     let date_rx =
@@ -1399,7 +1404,7 @@ fn plan_en_build(
             validate_iso_date(d, "--date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
 
     let date_rx =
@@ -1545,7 +1550,7 @@ fn plan_ko_corpus(
             validate_iso_date(d, "--completed-date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
     let res_counts = count_resolution_labels(out)?;
     let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
@@ -1783,7 +1788,7 @@ fn plan_en_corpus(
             validate_iso_date(d, "--completed-date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
     let res_counts = count_resolution_labels(out)?;
     let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
@@ -4170,5 +4175,9 @@ mod tests {
         // 2026-12-15 15:00:00 UTC = KST 12-16 00:00:00
         assert_eq!(kst_date_from_epoch(1_797_346_800), "2026-12-16");
         assert_eq!(kst_date_from_epoch(0), "1970-01-01");
+        // epoch 이전 시계는 침묵 대체가 아니라 오류다(#992 리뷰 차단).
+        let pre = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert!(kst_today_from(pre).is_err());
+        assert_eq!(kst_today_from(UNIX_EPOCH).unwrap(), "1970-01-01");
     }
 }

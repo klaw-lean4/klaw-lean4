@@ -1444,18 +1444,23 @@ pub fn read_rows(path: &Path) -> Result<Vec<Value>, String> {
         }
         rows.push(r);
     }
-    rows.sort_by(|a, b| {
-        fn key(r: &Value) -> (i64, u32, String) {
-            let (ts, nanos) = r
-                .get("finished")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
-                .unwrap_or((0, 0));
-            let commit = r.get("commit").and_then(Value::as_str).unwrap_or("").to_string();
-            (ts, nanos, commit)
+    // check_row 가 finished 형식을 이미 검사하지만, 정렬 키에서 무효 시각을
+    // epoch 0 으로 침묵 대체하지 않도록 여기서도 명시 오류로 드러낸다(#992).
+    for r in &rows {
+        let fin = r.get("finished").and_then(Value::as_str).unwrap_or("");
+        if DateTime::parse_from_rfc3339(fin).is_err() {
+            return Err(format!("{}: finished 를 읽지 못함: {fin:?}", path.display()));
         }
-        key(a).cmp(&key(b))
+    }
+    rows.sort_by_cached_key(|r| {
+        let (ts, nanos) = r
+            .get("finished")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| (dt.timestamp(), dt.timestamp_subsec_nanos()))
+            .unwrap_or((0, 0));
+        let commit = r.get("commit").and_then(Value::as_str).unwrap_or("").to_string();
+        (ts, nanos, commit)
     });
     Ok(rows)
 }
@@ -1636,6 +1641,17 @@ pub fn collect(
                 "build_status.finished 가 없고 결과 파일 시각이 epoch 이전이라 완료 시각을 정할 수 없음"
                     .to_string()
             })?;
+            // 먼 미래 mtime 을 완료 시각으로 침묵 채택하지 않는다. 해상도
+            // 반올림·미세 드리프트(60초 이내)만 허용한다(#992 리뷰 비차단).
+            if mt
+                .duration_since(std::time::SystemTime::now())
+                .is_ok_and(|d| d > std::time::Duration::from_secs(60))
+            {
+                return Err(
+                    "build_status.finished 가 없고 결과 파일 시각이 먼 미래라 완료 시각을 정할 수 없음"
+                        .into(),
+                );
+            }
             let secs = i64::try_from(dur.as_secs())
                 .map_err(|_| "결과 파일 시각이 표현 범위를 넘음".to_string())?;
             kst()
@@ -2398,6 +2414,28 @@ mod tests {
         let commit = "0123456789abcdef0123456789abcdef01234567";
         let err = collect(&dir, commit, None, None).unwrap_err();
         assert!(err.contains("epoch"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_finished_with_far_future_files_errors_992() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_future_992_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let law = dir.join("law");
+        fs::create_dir_all(&law).unwrap();
+        let sj = law.join("summary.json");
+        fs::write(&sj, r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#).unwrap();
+        fs::write(dir.join("build_status.json"), r#"{"result":"ok","steps":[]}"#).unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        // 먼 미래 mtime 은 완료 시각으로 침묵 채택되지 않는다.
+        let far = std::time::SystemTime::now() + std::time::Duration::from_secs(10 * 365 * 86_400);
+        fs::File::options().write(true).open(&sj).unwrap().set_modified(far).unwrap();
+        let err = collect(&dir, commit, None, None).unwrap_err();
+        assert!(err.contains("미래"), "{err}");
+        // 수 초 미래(드리프트 허용 범위)는 받아들인다.
+        let near = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options().write(true).open(&sj).unwrap().set_modified(near).unwrap();
+        assert!(collect(&dir, commit, None, None).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

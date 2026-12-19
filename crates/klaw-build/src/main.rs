@@ -666,8 +666,10 @@ fn path_fingerprint(p: &Path) -> String {
 
 /// `build_status.json` 의 `finished` 에 적을 UTC RFC3339 시각(예: 2026-12-19T08:30:15Z).
 /// 오프셋을 반드시 포함해 `ir-metrics` 가 오프셋 없는 시각을 침묵 대체하지 않게 한다(#929).
-fn fmt_rfc3339_utc(t: std::time::SystemTime) -> String {
-    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+/// 시스템 시계가 epoch 이전이면 1970-01-01 로 접어 침묵 기록하지 않고 `None` 을
+/// 돌려준다(INV-03·INV-06, #992 리뷰 차단).
+fn fmt_rfc3339_utc(t: std::time::SystemTime) -> Option<String> {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let days = (secs / 86_400) as i64;
     let rem = (secs % 86_400) as u32;
     // Howard Hinnant civil-from-days (UTC)
@@ -682,7 +684,21 @@ fn fmt_rfc3339_utc(t: std::time::SystemTime) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = y + if m <= 2 { 1 } else { 0 };
     let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+    Some(format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+}
+
+/// 상태 객체에 `finished` 를 넣는다. epoch 이전 시계면 넣지 않고 경고만 남겨
+/// 하위 `ir-metrics` 가 침묵 대체 없이 오류로 드러내게 한다(#992 리뷰 차단).
+/// `run_full` 과 `slice` 가 같은 경로를 쓰도록 공유한다.
+fn insert_finished(st: &mut Value, t: std::time::SystemTime) {
+    match fmt_rfc3339_utc(t) {
+        Some(fin) => {
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("finished".into(), json!(fin));
+            }
+        }
+        None => eprintln!("[주의] 시스템 시계가 epoch 이전이라 build_status.finished 를 기록하지 않습니다"),
+    }
 }
 
 /// 런타임 `KLAW_KB_TERMS` 규칙 표 바이트와 `np_avail`·Kiwi 모델 경로를 반영해 계층별 동적 캐시 버전을 계산한다 (#382).
@@ -1040,12 +1056,14 @@ fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) 
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        // 미래 mtime 을 그대로 쓰면 항상 가장 최신으로 정렬돼 진짜 최신 버전을 지운다.
-        // 시계를 믿을 수 없는 항목은 가장 오래된 것으로 본다(#929).
-        let mtime = if raw_mtime.duration_since(now).is_ok() {
-            std::time::SystemTime::UNIX_EPOCH
-        } else {
-            raw_mtime
+        // 먼 미래 mtime 을 그대로 쓰면 항상 가장 최신으로 정렬돼 진짜 최신 버전을
+        // 지운다. 시계를 믿을 수 없는 항목은 가장 오래된 것으로 본다(#929).
+        // 다만 파일시스템 해상도 반올림·미세 클록 드리프트로 생긴 수 초 미래까지
+        // epoch 로 접으면 방금 만든 캐시가 먼저 GC 된다. 60초 허용 오차를 둔다
+        // (#992 리뷰 차단).
+        let mtime = match raw_mtime.duration_since(now) {
+            Ok(d) if d > std::time::Duration::from_secs(60) => std::time::SystemTime::UNIX_EPOCH,
+            _ => raw_mtime,
         };
         let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
         entries.push((mtime, name, ent.path(), is_dir));
@@ -8131,10 +8149,7 @@ fn run_full(argv: &[String]) -> i32 {
         });
         // 끝난 빌드에는 완료 시각을 오프셋과 함께 남긴다(#929).
         if result != "running" {
-            st.as_object_mut().unwrap().insert(
-                "finished".into(),
-                json!(fmt_rfc3339_utc(std::time::SystemTime::now())),
-            );
+            insert_finished(&mut st, std::time::SystemTime::now());
         }
         if !shard_names_now.is_empty() {
             st.as_object_mut().unwrap().insert("ordin_shards".into(), json!(shard_names_now));
@@ -12492,12 +12507,45 @@ mod tests {
     }
 
     #[test]
+    fn issue_992_gc_keeps_slightly_future_mtime_within_tolerance() {
+        // 수 초 미래 mtime(해상도 반올림·클록 드리프트)은 epoch 로 접지 않는다.
+        let dir = mk_temp_dir("992_gc_slight_future");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let now = std::time::SystemTime::now();
+        let mk = |name: &str, t: std::time::SystemTime| {
+            let p = cache.join(name);
+            fs::write(&p, b"x").unwrap();
+            File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        };
+        mk("parse_v_curp.pkl", now - std::time::Duration::from_secs(7200));
+        mk("parse_v_0000000000000001.pkl", now - std::time::Duration::from_secs(3600));
+        mk("parse_v_0000000000000002.pkl", now + std::time::Duration::from_secs(5));
+        gc_cache_versions(&cache, "parse_v_", "parse_v_curp.pkl", 2);
+        assert!(cache.join("parse_v_curp.pkl").is_file(), "현재 버전은 남아야 함");
+        assert!(
+            cache.join("parse_v_0000000000000002.pkl").is_file(),
+            "수 초 미래 mtime 항목이 먼저 GC 됐다"
+        );
+        assert!(!cache.join("parse_v_0000000000000001.pkl").exists(), "더 오래된 버전은 지워져야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn issue_929_fmt_rfc3339_utc_formats_with_offset() {
         let t = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-        assert_eq!(fmt_rfc3339_utc(t(0)), "1970-01-01T00:00:00Z");
-        assert_eq!(fmt_rfc3339_utc(t(1_700_000_000)), "2023-11-14T22:13:20Z");
-        assert_eq!(fmt_rfc3339_utc(t(951_825_600)), "2000-02-29T12:00:00Z");
-        assert_eq!(fmt_rfc3339_utc(t(1_797_669_015)), "2026-12-19T08:30:15Z");
+        assert_eq!(fmt_rfc3339_utc(t(0)).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(fmt_rfc3339_utc(t(1_700_000_000)).as_deref(), Some("2023-11-14T22:13:20Z"));
+        assert_eq!(fmt_rfc3339_utc(t(951_825_600)).as_deref(), Some("2000-02-29T12:00:00Z"));
+        assert_eq!(fmt_rfc3339_utc(t(1_797_669_015)).as_deref(), Some("2026-12-19T08:30:15Z"));
+        // epoch 이전 시계는 1970-01-01 로 침묵 기록하지 않는다(#992 리뷰 차단).
+        let pre = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(fmt_rfc3339_utc(pre), None);
+        let mut st = json!({"result": "ok"});
+        insert_finished(&mut st, pre);
+        assert!(st.get("finished").is_none(), "epoch 이전 finished 가 기록됐다: {st}");
+        insert_finished(&mut st, t(1_797_669_015));
+        assert_eq!(st["finished"], "2026-12-19T08:30:15Z");
     }
 
     #[test]

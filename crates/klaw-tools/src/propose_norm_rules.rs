@@ -338,7 +338,17 @@ fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, St
     let fp = build_fingerprint(&files);
     let cache_path = work.join("vocab.json");
     if let Some(body) = cache_read(&cache_path, &fp) {
-        return serde_json::from_str(&body).map_err(|e| format!("vocab 캐시 손상: {e}"));
+        let vocab: HashMap<String, usize> =
+            serde_json::from_str(&body).map_err(|e| format!("vocab 캐시 손상: {e}"))?;
+        // 옛 실행이 남긴 정렬 안 된 키 순서 파일이 캐시 히트로 영구히 남으면
+        // 캐시 유무로 vocab.json 바이트가 갈린다. 히트 시에도 정렬본으로
+        // 정규화해 다시 쓴다(INV-06, #992 리뷰 비차단).
+        let sorted: BTreeMap<&str, usize> = vocab.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let normalized = serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into());
+        if normalized != body {
+            cache_write(&cache_path, &fp, &normalized)?;
+        }
+        return Ok(vocab);
     }
     let mut c: HashMap<String, usize> = HashMap::new();
     let mut malformed = 0usize;
@@ -1342,6 +1352,21 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted, "vocab.json 키가 정렬되지 않았다: {keys:?}");
+        // 옛 실행이 남긴 정렬 안 된 캐시도 히트 시 정렬본으로 정규화된다(#992).
+        let work = root.join("work0");
+        let cache = work.join("vocab.json");
+        let text = fs::read_to_string(&cache).unwrap();
+        let (head, _) = text.split_once('\n').unwrap();
+        fs::write(&cache, format!("{head}\n{{\"여덟\":1,\"하나\":1}}")).unwrap();
+        let vocab = collect_vocab(&build, &work).unwrap();
+        assert_eq!(vocab.get("하나"), Some(&1));
+        let after = fs::read_to_string(&cache).unwrap();
+        let body_line = after.lines().nth(1).expect("vocab 본문 줄");
+        let v: Value = serde_json::from_str(body_line).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "캐시 히트 후에도 키가 정렬되지 않았다: {keys:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
