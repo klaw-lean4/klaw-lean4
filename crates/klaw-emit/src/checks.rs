@@ -1584,7 +1584,7 @@ fn fine_auths(f: &V) -> R<String> {
             unit.and_then(|is_times| {
                 LOCAL_CONSTS.iter().find_map(|(sname, val, lean)| {
                     let times_const = *sname == "local-evasion";
-                    (srcs.contains(*sname) && t.as_str() == *val && is_times == times_const).then_some(*lean)
+                    (srcs.contains(*sname) && t == *val && is_times == times_const).then_some(*lean)
                 })
             })
         };
