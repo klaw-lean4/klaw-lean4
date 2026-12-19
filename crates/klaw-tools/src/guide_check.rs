@@ -243,14 +243,15 @@ fn strip_blockquote_prefix_info(mut line: &str) -> (&str, usize) {
     (line, depth)
 }
 
-/// 코드 펜스(``` / ~~~)와 들여쓴 코드 블록 밖의 줄만 돌려준다.
-/// 코드 블록이 있던 자리는 `None` 경계로 남겨 앞뒤 줄이 Setext 제목으로 합쳐지지 않게 한다.
-fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
+/// 코드 펜스(``` / ~~~)와 들여쓴 코드 블록 밖의 줄을 본문 줄 번호(1부터)와 함께 돌려준다.
+/// 코드 블록 안의 줄은 `None` 으로 남겨 앞뒤 줄이 Setext 제목으로 합쳐지지 않게 한다.
+fn outside_code_block_lines_numbered(body: &str) -> Vec<(usize, Option<&str>)> {
     let mut out = Vec::new();
     let mut fence: Option<(char, usize, usize)> = None;
     let mut in_indented = false;
     let mut prev_blank = true;
-    for ln in body.lines() {
+    for (idx, ln) in body.lines().enumerate() {
+        let line_no = idx + 1;
         let (bq, depth) = strip_blockquote_prefix_info(ln);
         if let Some((c, want, fdepth)) = fence {
             if fdepth > 0 && depth < fdepth {
@@ -259,18 +260,14 @@ fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
                 if depth == fdepth && is_fence_close(bq, c, want) {
                     fence = None;
                 }
-                if out.last() != Some(&None) {
-                    out.push(None);
-                }
+                out.push((line_no, None));
                 prev_blank = false;
                 continue;
             }
         }
         if in_indented {
             if ln.trim().is_empty() || ln.starts_with("    ") || ln.starts_with('\t') {
-                if out.last() != Some(&None) {
-                    out.push(None);
-                }
+                out.push((line_no, None));
                 prev_blank = ln.trim().is_empty();
                 continue;
             }
@@ -278,22 +275,34 @@ fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
         }
         if let Some((c, n)) = fence_open_delim(bq) {
             fence = Some((c, n, depth));
-            if out.last() != Some(&None) {
-                out.push(None);
-            }
+            out.push((line_no, None));
             prev_blank = false;
             continue;
         }
         if prev_blank && !ln.trim().is_empty() && (ln.starts_with("    ") || ln.starts_with('\t')) {
             in_indented = true;
-            if out.last() != Some(&None) {
-                out.push(None);
-            }
+            out.push((line_no, None));
             prev_blank = false;
             continue;
         }
         prev_blank = ln.trim().is_empty();
-        out.push(Some(ln));
+        out.push((line_no, Some(ln)));
+    }
+    out
+}
+
+/// 코드 펜스(``` / ~~~)와 들여쓴 코드 블록 밖의 줄만 돌려준다.
+/// 코드 블록이 있던 자리는 `None` 경계 하나로 남겨 앞뒤 줄이 Setext 제목으로 합쳐지지 않게 한다.
+fn outside_code_block_lines(body: &str) -> Vec<Option<&str>> {
+    let mut out: Vec<Option<&str>> = Vec::new();
+    for (_, slot) in outside_code_block_lines_numbered(body) {
+        if slot.is_none() {
+            if out.last() != Some(&None) {
+                out.push(None);
+            }
+        } else {
+            out.push(slot);
+        }
     }
     out
 }
@@ -421,12 +430,28 @@ fn atx_heading_level(line: &str) -> Option<usize> {
     }
 }
 
-/// 표 행을 `|` 기준으로 나눈 셀 목록. 인라인 코드 스팬 안의 `|` 와 이스케이프 `\|` 는 구분자로 세지 않는다.
+/// 이 줄에 셀 구분자로 쓸 수 있는 `|` 가 있는지. 이스케이프 `\|` 는 세지 않는다.
+/// GFM·pandoc 파이프 표는 코드 스팬 안의 `|` 도 셀을 나누므로 코드 스팬을 가리지 않는다.
+fn has_table_pipe(line: &str) -> bool {
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+            }
+            '|' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 표 행을 `|` 기준으로 나눈 셀 목록. 이스케이프 `\|` 는 구분자로 세지 않는다.
+/// 코드 스팬 안의 `|` 도 GFM·pandoc 표에서는 셀을 나누므로 가리지 않는다.
 fn table_cells(line: &str) -> Vec<String> {
-    let masked = mask_inline_code_same_len(line);
     let mut cells = Vec::new();
     let mut cur = String::new();
-    let mut chars = masked.chars().peekable();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' if chars.peek() == Some(&'|') => {
@@ -447,24 +472,11 @@ fn table_cells(line: &str) -> Vec<String> {
     cells
 }
 
-/// 표 행인지: 들여쓰기 3칸 이내에서 `|` 로 시작하고 구분자 `|` 가 둘 이상이다.
-fn is_table_row(line: &str) -> bool {
-    let Some(rest) = strip_up_to_3_spaces(line) else {
-        return false;
-    };
-    if !rest.starts_with('|') {
+/// 구분자 행(`| --- | :-- |` 또는 `--- | :--`)인지. `|` 가 있고 모든 셀이 구분자 모양이어야 한다.
+fn is_table_separator(line: &str) -> bool {
+    if !has_table_pipe(line) {
         return false;
     }
-    !table_cells(line).is_empty()
-        && mask_inline_code_same_len(line)
-            .chars()
-            .filter(|&c| c == '|')
-            .count()
-            >= 2
-}
-
-/// 구분자 행(`| --- | :-- |`)인지. 셀 하나라도 구분자 모양이 아니면 표가 아니다.
-fn is_table_separator(line: &str) -> bool {
     let cells = table_cells(line);
     !cells.is_empty()
         && cells.iter().all(|c| {
@@ -473,22 +485,26 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
-/// 본문 구조 검사: 제목 단계 건너뜀과 표 행 열 수. 코드 블록 밖만 본다. (#789)
+/// 본문 구조 검사: 제목 단계 건너뜀과 표 행 열 수. (#789)
+/// 코드 블록 밖의 최상위 블록만 본다(인용 `>` 안의 제목·표는 검사하지 않는다).
+/// 표 행은 앞 `|` 유무와 관계없이 `|` 가 있으면 후보로 보고, 한 행이 어긋나도
+/// 표 상태를 유지해 뒤 행의 열 수 검사가 꺼지지 않게 한다.
 fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
-    let lines = outside_code_block_lines(body);
+    let lines = outside_code_block_lines_numbered(body);
     let mut prev_level: Option<usize> = None;
-    let mut table_cols: Option<usize> = None;
-    let mut expect_separator = false;
-    for (idx, slot) in lines.iter().enumerate() {
+    // 표 상태: (머리글 열 수, 다음 줄이 구분자 행이어야 하는지)
+    let mut table: Option<(usize, bool)> = None;
+    for (idx, (line_no, slot)) in lines.iter().enumerate() {
+        let line_no = *line_no;
         let Some(ln) = slot else {
-            table_cols = None;
-            expect_separator = false;
+            table = None;
             continue;
         };
-        let line_no = idx + 1; // 본문 기준 줄 번호(머리말 제외)
+        let prev_line = if idx > 0 { lines[idx - 1].1 } else { None };
+        let next_line = lines.get(idx + 1).and_then(|(_, s)| *s);
         let mut level: Option<usize> = atx_heading_level(ln);
-        if level.is_none() && idx > 0 {
-            if let Some(prev_ln) = lines[idx - 1] {
+        if level.is_none() {
+            if let Some(prev_ln) = prev_line {
                 if is_setext_paragraph_line(prev_ln) {
                     if is_setext_underline(ln, '=') {
                         level = Some(1);
@@ -507,42 +523,43 @@ fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
                 }
             }
             prev_level = Some(level);
-            table_cols = None;
-            expect_separator = false;
+            table = None;
             continue;
         }
-        if is_table_row(ln) {
-            let cols = table_cells(ln).len();
+        if ln.trim().is_empty() || strip_up_to_3_spaces(ln).is_some_and(|r| r.starts_with('>')) {
+            table = None;
+            continue;
+        }
+        if let Some((want, expect_separator)) = table {
             if expect_separator {
-                if !is_table_separator(ln) {
-                    table_cols = None;
-                    expect_separator = false;
-                    continue;
-                }
-                if let Some(want) = table_cols {
+                if is_table_separator(ln) {
+                    let cols = table_cells(ln).len();
                     if cols != want {
                         errors.push(format!(
                             "{rel}: 본문 {line_no}번째 줄 표 구분자 행 열 수 {cols} 가 머리글 열 수 {want} 와 다름"
                         ));
                     }
+                    table = Some((want, false));
+                    continue;
                 }
-                expect_separator = false;
-                continue;
-            }
-            if let Some(want) = table_cols {
+                table = None;
+            } else if has_table_pipe(ln) {
+                let cols = table_cells(ln).len();
                 if cols != want {
                     errors.push(format!(
                         "{rel}: 본문 {line_no}번째 줄 표 행 열 수 {cols} 가 머리글 열 수 {want} 와 다름"
                     ));
                 }
+                continue;
             } else {
-                table_cols = Some(cols);
-                expect_separator = true;
+                table = None;
             }
-            continue;
         }
-        table_cols = None;
-        expect_separator = false;
+        // 표 밖: 이 줄이 머리글 후보이고 바로 다음 줄이 구분자 행이면 표를 연다.
+        // 앞 `|` 가 없는 GFM·pandoc 표(`a | b` / `--- | ---`)도 함께 검사한다.
+        if has_table_pipe(ln) && next_line.is_some_and(is_table_separator) {
+            table = Some((table_cells(ln).len(), true));
+        }
     }
 }
 
@@ -2682,6 +2699,18 @@ mod tests {
             "단계 건너뜀이 통과함: {errors:?}"
         );
 
+        // Setext H2 뒤 `####` 도 단계 건너뜀
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n소제목\n---\n\n#### 깊은 제목\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("제목 단계가 2에서 4로 건너뜀")),
+            "Setext 뒤 단계 건너뜀이 통과함: {errors:?}"
+        );
+
         // 머리글 3열에 4셀 행(실제 en 90 패턴)
         fs::write(
             &p,
@@ -2710,11 +2739,11 @@ mod tests {
             "이스케이프 없는 || 가 통과함: {errors:?}"
         );
 
-        // 이스케이프 `\|` 와 코드 스팬 안의 `|` 는 구분자가 아니다.
+        // 이스케이프 `\|` 는 코드 스팬 안이라도 구분자가 아니다.
         fs::write(
             &p,
             format!(
-                "{front}# 소개\n\n| 표기 | 뜻 | 예 |\n| --- | --- | --- |\n| `==`, \\|\\| | Bool | `a || b` |\n"
+                "{front}# 소개\n\n| 표기 | 뜻 | 예 |\n| --- | --- | --- |\n| `==`, `&&`, \\|\\|, `!` | Bool | `a` |\n"
             ),
         )
         .unwrap();
@@ -2722,6 +2751,87 @@ mod tests {
         assert!(
             !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
             "이스케이프 표가 오류임: {errors:?}"
+        );
+
+        // 코드 스팬 안 이스케이프 없는 `|` 는 GFM·pandoc 표에서 셀을 나눈다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b |\n| --- | --- |\n| `x || y` | z |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 4")),
+            "코드 스팬 안 이스케이프 없는 | 가 통과함: {errors:?}"
+        );
+
+        // 코드 스팬 안이라도 `\|` 로 이스케이프하면 구분자가 아니다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b |\n| --- | --- |\n| `x \\|\\| y` | z |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
+            "코드 스팬 안 이스케이프 \\| 가 오류임: {errors:?}"
+        );
+
+        // 앞 `|` 없는 ragged 행이 표 상태를 꺼 뒤 행 검사를 무력화하지 않는다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b | c |\n| --- | --- | --- |\n1 | 2 | 3 | 4\n| 1 | 2 | 3 | 4 |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().filter(|e| e.contains("표 행 열 수 4")).count() >= 2,
+            "앞 | 없는 ragged 행이 뒤 행 검사를 무력화함: {errors:?}"
+        );
+
+        // `|` 가 하나뿐인 행도 표 행으로 보고 계속 검사한다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b | c |\n| --- | --- | --- |\n| only\n| 1 | 2 | 3 | 4 |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 1"))
+                && errors.iter().any(|e| e.contains("표 행 열 수 4")),
+            "파이프 1개 행 뒤 검사가 꺼짐: {errors:?}"
+        );
+
+        // 앞 `|` 없는 표 전체도 검사한다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\na | b | c\n--- | --- | ---\n1 | 2 | 3 | 4\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 4")),
+            "앞 | 없는 표가 통과함: {errors:?}"
+        );
+
+        // 구분자 행 열 수가 머리글과 다르면 오류다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n| a | b | c |\n| --- | --- |\n| 1 | 2 | 3 |\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 구분자 행 열 수 2")),
+            "구분자 행 열 수 불일치가 통과함: {errors:?}"
         );
 
         // 코드 펜스 안의 `###` 와 표 모양 줄은 본문 구조가 아니다.
@@ -2736,6 +2846,18 @@ mod tests {
         assert!(
             !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
             "펜스 안 줄이 오류임: {errors:?}"
+        );
+
+        // 코드 펜스 뒤 오류 줄 번호는 펜스 줄 수와 무관하게 본문 실제 줄이다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n```md\nx\ny\nz\n```\n\n문단\n\n### Q1. 질문\n\n답변\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("본문 11번째 줄 제목 단계")),
+            "펜스 뒤 줄 번호가 어긋남: {errors:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }
