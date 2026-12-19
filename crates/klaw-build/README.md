@@ -61,8 +61,9 @@
 
 ```bash
 cargo build --release -p klaw-build
-target/release/klaw-build all --raw DIR[,DIR] --out OUT [--context DIR] [--jobs N] [--incremental] \
-    [--no-lean] [--no-sem] [--part N/K] [--detc DIR] [--date YYYYMMDD]
+target/release/klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] \
+    [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] \
+    [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]
 ```
 
 - 외부 단계 실행 파일(`klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-rec`, `klaw-norm`, `klaw-sem` 등)은 같은 바이너리 디렉터리 또는 `KLAW_RUST_ROOT`에서 찾습니다.
