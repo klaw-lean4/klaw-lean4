@@ -3844,6 +3844,7 @@ mod tests {
     #[test]
     #[ignore = "monorepo-only test; feature moved to split repo"]
     fn real_repo_readmes_pass_check_and_survive_roundtrip_sync() {
+        let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let errs = check_repo(&repo);
         assert!(errs.is_empty(), "check_repo errors: {errs:?}");

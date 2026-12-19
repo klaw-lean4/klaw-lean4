@@ -157,11 +157,46 @@ fn has_blocked_email(text: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    static IGNORE_ENV_LOCAL_PATTERNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct LocalPatternsGuard(bool);
+
+#[cfg(test)]
+impl Drop for LocalPatternsGuard {
+    fn drop(&mut self) {
+        IGNORE_ENV_LOCAL_PATTERNS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_local_patterns() -> LocalPatternsGuard {
+    let prev = IGNORE_ENV_LOCAL_PATTERNS.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    LocalPatternsGuard(prev)
+}
+
+#[cfg(test)]
+pub(crate) fn with_isolated_local_patterns<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = isolate_local_patterns();
+    f()
+}
+
 /// 서버 고유 패턴 목록을 읽는다 (#719).
 ///
 /// 설정하지 않은 기본 경로의 부재는 "미구성"으로 보되, 경로를 지정했거나 파일이 있는데
 /// 읽을 수 없으면, 또 정규식 한 줄이 깨졌으면 그 사실을 차단 사유로 돌려준다.
 fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>, Vec<String>) {
+    #[cfg(test)]
+    if explicit.is_none() && IGNORE_ENV_LOCAL_PATTERNS.with(|c| c.get()) {
+        return (Vec::new(), Vec::new());
+    }
     let (path, configured) = match explicit {
         Some(p) => (p.to_path_buf(), true),
         None => match std::env::var("KLAW_SENSITIVE_PATTERNS") {
@@ -598,10 +633,15 @@ fn collect_strings(v: &Value, out: &mut Vec<String>) {
 }
 
 pub fn check_texts(texts: &[String]) -> Vec<String> {
-    check_texts_with(texts, None)
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
+    check_texts_with(texts, &home, None)
 }
 
-fn check_texts_with(texts: &[String], explicit_patterns: Option<&Path>) -> Vec<String> {
+fn check_texts_with(
+    texts: &[String],
+    home: &Path,
+    explicit_patterns: Option<&Path>,
+) -> Vec<String> {
     if texts.is_empty() {
         return Vec::new();
     }
@@ -622,8 +662,7 @@ fn check_texts_with(texts: &[String], explicit_patterns: Option<&Path>) -> Vec<S
     if texts.iter().any(|t| !t.is_empty() && has_blocked_email(t)) {
         hits.push("이메일 주소".to_string());
     }
-    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
-    let (patterns, pattern_errs) = local_patterns(explicit_patterns, &home);
+    let (patterns, pattern_errs) = local_patterns(explicit_patterns, home);
     for err in pattern_errs {
         if !hits.contains(&err) {
             hits.push(err);
@@ -671,7 +710,7 @@ pub fn check_in(
     } else {
         return Vec::new();
     };
-    let mut hits = check_texts_with(&texts, explicit_patterns);
+    let mut hits = check_texts_with(&texts, home, explicit_patterns);
     for h in extra_hits {
         if !hits.contains(&h) {
             hits.push(h);
@@ -781,9 +820,27 @@ pub fn self_test() -> i32 {
     }
 }
 
+pub fn check_patterns(explicit: Option<&Path>) -> i32 {
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
+    let (patterns, errs) = local_patterns(explicit, &home);
+    if errs.is_empty() {
+        println!("patterns OK ({} loaded)", patterns.len());
+        0
+    } else {
+        for e in errs {
+            eprintln!("FAIL: {e}");
+        }
+        1
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--self-test") {
         return self_test();
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--check-patterns") {
+        let explicit = args.get(pos + 1).map(Path::new);
+        return check_patterns(explicit);
     }
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
@@ -828,7 +885,9 @@ mod tests {
     }
 
     fn hits_with(cmd: &str, base: &Path, home: &Path) -> Vec<String> {
-        check_in("Bash", &serde_json::json!({ "command": cmd }), base, home, None)
+        with_isolated_local_patterns(|| {
+            check_in("Bash", &serde_json::json!({ "command": cmd }), base, home, None)
+        })
     }
 
     fn blocks(cmd: &str, base: &Path, home: &Path) -> bool {
@@ -837,7 +896,57 @@ mod tests {
 
     #[test]
     fn self_test_passes() {
-        assert_eq!(self_test(), 0);
+        assert_eq!(with_isolated_local_patterns(self_test), 0);
+    }
+
+    #[test]
+    fn check_in_uses_passed_home_not_env_and_respects_explicit_patterns() {
+        let dir = temp_dir("home-iso803");
+        let cfg = dir.join(".config/klaw");
+        fs::create_dir_all(&cfg).unwrap();
+        let bad_file = cfg.join("sensitive-patterns.txt");
+        // Python re accepts look-behind; Rust regex rejects it.
+        fs::write(&bad_file, "(?<![\\w-])example-user@\n").unwrap();
+
+        let explicit_hits = check_in(
+            "Bash",
+            &serde_json::json!({ "command": "gh issue comment 1 --body 'clean'" }),
+            &dir,
+            &dir,
+            Some(&bad_file),
+        );
+        assert!(
+            explicit_hits.iter().any(|h| h.contains("정규식 오류")),
+            "explicit invalid regex must be reported: {explicit_hits:?}"
+        );
+
+        let passed_home_hits = check_in(
+            "Bash",
+            &serde_json::json!({ "command": "gh issue comment 1 --body 'clean'" }),
+            &dir,
+            &dir,
+            None,
+        );
+        assert!(
+            passed_home_hits.iter().any(|h| h.contains("정규식 오류")),
+            "check_in must read from passed home when not isolated: {passed_home_hits:?}"
+        );
+
+        let isolated_hits = with_isolated_local_patterns(|| {
+            check_in(
+                "Bash",
+                &serde_json::json!({ "command": "gh issue comment 1 --body 'clean'" }),
+                &dir,
+                &dir,
+                None,
+            )
+        });
+        assert!(
+            isolated_hits.is_empty(),
+            "isolated test must ignore env/home pattern file: {isolated_hits:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
