@@ -434,7 +434,10 @@ fn olean_ptr_to_off(
     ctx: &Path,
 ) -> Result<usize, String> {
     if (ptr & 1) != 0 {
-        return Err(format!("olean 힙 포인터에 스칼라 태그 검출: {}", ctx.display()));
+        return Err(format!(
+            "olean 힙 포인터에 스칼라 태그 검출: {}",
+            ctx.display()
+        ));
     }
     if ptr < base_addr {
         return Err(format!(
@@ -562,12 +565,7 @@ pub fn parse_olean_v2_imports(data: &[u8], ctx_path: &Path) -> Result<Option<Vec
                         })?;
                     let _ = olean_ptr_to_off(arg, base_addr, data.len(), 32 + sbytes, ctx_path)?;
                     let s = std::str::from_utf8(&data[soff + 32..soff + 32 + sbytes - 1]).map_err(
-                        |e| {
-                            format!(
-                                "손상된 .olean 모듈명 UTF-8 ({}): {e}",
-                                ctx_path.display()
-                            )
-                        },
+                        |e| format!("손상된 .olean 모듈명 UTF-8 ({}): {e}", ctx_path.display()),
                     )?;
                     parts.push(s.to_string());
                     cur = pre;
@@ -708,12 +706,19 @@ pub fn discover_ext_olean_roots(
         }
     };
 
-    // 1. 실제 실행 환경인 `lake env` 의 `LEAN_PATH` 를 최우선 조회 (비-오버라이드 툴체인)
-    if lc_id.is_some_and(|id| !id.sha256_tag.starts_with("override:")) {
-        if let Some(lake_lp) = probe_lake_env_lean_path(lean_dir, lake_exe) {
-            for p in std::env::split_paths(&lake_lp) {
-                push_unique(&mut roots, p);
-            }
+    let normalize_lp_entry = |p: PathBuf| -> PathBuf {
+        if p.is_relative() {
+            lean_dir.join(p)
+        } else {
+            p
+        }
+    };
+
+    // 1. 실제 실행은 override 여부와 무관하게 항상 `lake env <exec_prog>` 이므로
+    //    `lake env` 가 구성한 `LEAN_PATH` 를 항상 최우선 조회한다 (`INV-03`).
+    if let Some(lake_lp) = probe_lake_env_lean_path(lean_dir, lake_exe) {
+        for p in std::env::split_paths(&lake_lp) {
+            push_unique(&mut roots, normalize_lp_entry(p));
         }
     }
 
@@ -750,18 +755,18 @@ pub fn discover_ext_olean_roots(
         }
     }
 
-    // 4. 위 경로들에 `Init.olean` 이 없고 비-오버라이드 실제 툴체인인 경우 `lake env lean --print-libdir` 조회
+    // 4. 위 경로들에 `Init.olean` 이 없으면 `lake env lean --print-libdir` 폴백 조회
     let has_init = roots.iter().any(|r| r.join("Init.olean").is_file());
-    if !has_init && lc_id.is_some_and(|id| !id.sha256_tag.starts_with("override:")) {
+    if !has_init {
         if let Some(libdir) = probe_lean_libdir_via_lake(lean_dir, lake_exe) {
-            push_unique(&mut roots, libdir);
+            push_unique(&mut roots, normalize_lp_entry(libdir));
         }
     }
 
     // 5. 부모 프로세스 LEAN_PATH 는 sysroot 뒤에 후순위 폴백으로만 추가해 코어 .olean 가로채기를 막는다
     if let Some(lp) = std::env::var_os("LEAN_PATH") {
         for p in std::env::split_paths(&lp) {
-            push_unique(&mut roots, p);
+            push_unique(&mut roots, normalize_lp_entry(p));
         }
     }
 
@@ -819,7 +824,10 @@ pub fn compute_module_closure_hashes_with_ext(
     }
     let root_lean = lean_dir.join("KLawC.lean");
     if !root_lean.is_file() {
-        return Err(format!("replay 루트 모듈 파일 누락: {}", root_lean.display()));
+        return Err(format!(
+            "replay 루트 모듈 파일 누락: {}",
+            root_lean.display()
+        ));
     }
 
     let mut ordered_targets = Vec::with_capacity(1 + sub_mods.len());
@@ -834,7 +842,10 @@ pub fn compute_module_closure_hashes_with_ext(
     let inspect_one = |m: &String| -> Result<(String, ModuleNode), String> {
         let src = lean_dir.join(format!("{}.lean", m.replace('.', "/")));
         if !src.is_file() {
-            return Err(format!("모듈 {m} 의 .lean 소스 파일 누락: {}", src.display()));
+            return Err(format!(
+                "모듈 {m} 의 .lean 소스 파일 누락: {}",
+                src.display()
+            ));
         }
         let ol = crate::mod_olean_path(lean_dir, m);
         let (olean_sha256, v2_imports_opt) = hash_olean_bundle(&ol)
@@ -1499,7 +1510,11 @@ mod tests {
 
     fn seed_klawc_fixture(lean_dir: &Path) {
         fs::create_dir_all(lean_dir).unwrap();
-        fs::write(lean_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(
+            lean_dir.join("lean-toolchain"),
+            "leanprover/lean4:v4.35.0\n",
+        )
+        .unwrap();
         fs::write(
             lean_dir.join("lakefile.toml"),
             "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n",
@@ -1614,7 +1629,10 @@ mod tests {
             leanchecker_bin_override: Some(fake_lc.clone()),
             ext_olean_roots_override: Some(vec![ext_lib.clone()]),
         };
-        let want_lc_prog = fs::canonicalize(&fake_lc).unwrap().to_string_lossy().into_owned();
+        let want_lc_prog = fs::canonicalize(&fake_lc)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         // 1. 최초 콜드 리플레이: 15개 전 모듈 실행 및 해시된 바이너리 경로 직접 호출 확인
         let rc0 = run_replay_with_opts(
@@ -1649,7 +1667,10 @@ mod tests {
             &runner,
         );
         assert_eq!(rc_warm, 0);
-        assert!(calls.borrow().is_empty(), "무변경 시 leanchecker 를 호출하면 안 됨");
+        assert!(
+            calls.borrow().is_empty(),
+            "무변경 시 leanchecker 를 호출하면 안 됨"
+        );
 
         // 3. 양성(a): KLawC/Core 수정 -> Core 및 의존 하위 모듈 13/15개(독립인 Core.Refs, AuditCmd 제외) 리플레이
         write_mod(
@@ -1721,7 +1742,11 @@ mod tests {
         assert_eq!(c_leaf[0].len() - 2, 14);
 
         // 4. 양성(b): lean-toolchain 버전 변경 -> 15개 전 모듈 closure_hash 무효화 및 전수 리플레이
-        fs::write(lean_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            lean_dir.join("lean-toolchain"),
+            "leanprover/lean4:v4.36.0\n",
+        )
+        .unwrap();
         let rc_tc = run_replay_with_opts(
             &lean_dir,
             &fake_lake.to_string_lossy(),
@@ -1732,7 +1757,11 @@ mod tests {
         assert_eq!(rc_tc, 0);
         let c_tc = calls.borrow_mut().drain(..).collect::<Vec<_>>();
         assert_eq!(c_tc.len(), 1);
-        assert_eq!(c_tc[0].len() - 2, total_mods, "툴체인 변경 시 전 모듈 리플레이 필수");
+        assert_eq!(
+            c_tc[0].len() - 2,
+            total_mods,
+            "툴체인 변경 시 전 모듈 리플레이 필수"
+        );
 
         // 5. 양성(c): leanchecker 바이너리 해시 변경 -> 15개 전 모듈 전수 리플레이
         fs::write(&fake_lc, b"leanchecker-binary-v2-upgraded").unwrap();
@@ -1812,7 +1841,10 @@ mod tests {
             Some(&replay_log),
             &runner,
         );
-        assert_eq!(rc_missing_olean, 1, ".olean 누락 시 공허 통과 없이 실패해야 함");
+        assert_eq!(
+            rc_missing_olean, 1,
+            ".olean 누락 시 공허 통과 없이 실패해야 함"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1842,7 +1874,13 @@ mod tests {
 
         // 콜드 실행으로 캐시 적재
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         calls.borrow_mut().clear();
@@ -1871,7 +1909,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         let c1 = calls.borrow_mut().drain(..).collect::<Vec<_>>();
@@ -1902,7 +1946,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         let cache_after: ReplayCacheFile =
@@ -1926,14 +1976,19 @@ mod tests {
 
         // 환경변수 파싱 검증(KLAW_STRICT_FRESH_REPLAY / KLAW_LEANCHECKER_BIN)
         {
-            let _g = REPLAY_OPTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _g = REPLAY_OPTS_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             std::env::set_var("KLAW_STRICT_FRESH_REPLAY", "1");
             std::env::set_var("KLAW_LEANCHECKER_BIN", &fake_lc);
             let eo = ReplayOpts::from_env(true);
             std::env::remove_var("KLAW_STRICT_FRESH_REPLAY");
             std::env::remove_var("KLAW_LEANCHECKER_BIN");
             assert!(eo.strict_fresh);
-            assert_eq!(eo.leanchecker_bin_override.as_deref(), Some(fake_lc.as_path()));
+            assert_eq!(
+                eo.leanchecker_bin_override.as_deref(),
+                Some(fake_lc.as_path())
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -1976,7 +2031,13 @@ mod tests {
 
         // 1. 콜드 리플레이 -> 15개 전 모듈 캐시 생성
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         assert_eq!(calls.borrow_mut().drain(..).count(), 1);
@@ -1990,7 +2051,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         let c_ext_lean = calls.borrow_mut().drain(..).collect::<Vec<_>>();
@@ -2005,7 +2072,13 @@ mod tests {
         // 3. 코어 기저 `Init.olean.private` 부속 파일 변경 -> 15/15 전 모듈 무효화
         fs::write(ext_lib.join("Init.olean.private"), b"private-ext-mutated").unwrap();
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         let c_init = calls.borrow_mut().drain(..).collect::<Vec<_>>();
@@ -2023,7 +2096,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             0
         );
         let c_man = calls.borrow_mut().drain(..).collect::<Vec<_>>();
@@ -2047,7 +2126,11 @@ mod tests {
             resolved, None,
             "leanchecker 를 확정할 수 없을 때 lake 바이너리 해시로 대체하면 안 됨"
         );
-        fs::write(lean_dir.join("lean-toolchain"), format!("{unresolvable_tc}\n")).unwrap();
+        fs::write(
+            lean_dir.join("lean-toolchain"),
+            format!("{unresolvable_tc}\n"),
+        )
+        .unwrap();
         let uncached_opts = ReplayOpts {
             cache_enabled: true,
             strict_fresh: false,
@@ -2070,7 +2153,11 @@ mod tests {
         assert_eq!(c_uncached[0].len() - 2, 15);
 
         // 6. 외부 `.olean` 미해소 시 캐시 적중 금지(전수 리플레이 폴백)
-        fs::write(lean_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(
+            lean_dir.join("lean-toolchain"),
+            "leanprover/lean4:v4.35.0\n",
+        )
+        .unwrap();
         let empty_ext_dir = root.join("empty_ext");
         fs::create_dir_all(&empty_ext_dir).unwrap();
         let missing_ext_opts = ReplayOpts {
@@ -2096,9 +2183,19 @@ mod tests {
         );
 
         // 7. 손상된 `olean\x02` 헤더 또는 비-UTF-8 `.lean` 소스는 침묵 축소 없이 즉시 실패(1) (`INV-03`)
-        fs::write(ext_lib.join("Lean/Environment.olean"), b"olean\x02corrupt_short").unwrap();
+        fs::write(
+            ext_lib.join("Lean/Environment.olean"),
+            b"olean\x02corrupt_short",
+        )
+        .unwrap();
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             1,
             "손상된 olean\\x02 헤더는 즉시 실패해야 함"
         );
@@ -2108,54 +2205,121 @@ mod tests {
         )
         .unwrap();
 
-        // 8. 상대 경로 KLAW_LEANCHECKER_BIN 정규화 검증: lean_dir 안에 동명 미끼 파일이 있어도
-        //    resolve_leanchecker_identity 는 cwd 기준 절대 경로로 정규화해 해시·실행 경로를 일치시킨다 (`INV-03`)
-        let decoy_in_lean = lean_dir.join("rel_lc_decoy.bin");
-        fs::write(&decoy_in_lean, b"WRONG-DECOY-IN-LEAN-DIR").unwrap();
-        let cwd_now = std::env::current_dir().unwrap();
-        let rel_target_name = format!(
-            "klaw_rel_lc_test_{}.bin",
-            std::process::id()
-        );
-        let cwd_lc = cwd_now.join(&rel_target_name);
-        fs::write(&cwd_lc, b"REAL-CWD-CHECKER-BYTES").unwrap();
-        fs::write(lean_dir.join(&rel_target_name), b"WRONG-LEAN-DIR-CHECKER-BYTES").unwrap();
-        let rel_id = resolve_leanchecker_identity(
-            &lean_dir,
-            "leanprover/lean4:v4.35.0",
-            &fake_lake.to_string_lossy(),
-            Some(Path::new(&rel_target_name)),
-        )
-        .unwrap()
-        .unwrap();
-        let expected_canon = fs::canonicalize(&cwd_lc).unwrap();
-        let real_sha = crate::sha256_file(&expected_canon.to_string_lossy()).unwrap();
-        let _ = fs::remove_file(&cwd_lc);
-        assert!(rel_id.bin_path.is_absolute());
-        assert_eq!(rel_id.bin_path, expected_canon);
-        assert_eq!(rel_id.exec_prog, expected_canon.to_string_lossy());
-        assert_eq!(rel_id.sha256_tag, format!("override:{real_sha}"));
-
-        // 9. 부모 프로세스 LEAN_PATH 우선순위 방어 검증: 부모 LEAN_PATH 에 동명 미끼 Init.olean 이 있어도
-        //    확정된 leanchecker sysroot(`lib/lean`) 가 먼저 탐색되어 코어 .olean 변경을 정확히 감지해야 함
-        {
-            let _g = REPLAY_OPTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let decoy_lp = root.join("parent_lean_path_decoy");
-            fs::create_dir_all(&decoy_lp).unwrap();
-            fs::write(decoy_lp.join("Init.olean"), b"olean:Init:parent-decoy-stale
-").unwrap();
-            let prev_lp = std::env::var_os("LEAN_PATH");
-            std::env::set_var("LEAN_PATH", &decoy_lp);
-            let id_for_roots = resolve_leanchecker_identity(
+        // 8. 상대 경로 KLAW_LEANCHECKER_BIN 정규화 검증(프로세스 cwd 에 파일을 전혀 쓰지 않고 임시 디렉터리 내부만 사용):
+        //    cwd -> temp 내 파일로의 상대 경로를 조립해 전달해도 resolve_leanchecker_identity 가
+        //    cwd 기준 절대 경로로 정규화해 해시·실행 경로를 일치시킴을 검증 (`INV-03`/`INV-09`).
+        let rel_box = root.join("rel_override_box");
+        fs::create_dir_all(&rel_box).unwrap();
+        let temp_rel_lc = rel_box.join("rel_lc.bin");
+        fs::write(&temp_rel_lc, b"REAL-TEMP-REL-CHECKER-BYTES").unwrap();
+        fs::write(lean_dir.join("rel_lc.bin"), b"WRONG-LEAN-DIR-CHECKER-BYTES").unwrap();
+        let cwd_canon = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target_canon = fs::canonicalize(&temp_rel_lc).unwrap();
+        let cwd_comps: Vec<_> = cwd_canon.components().collect();
+        let tgt_comps: Vec<_> = target_canon.components().collect();
+        let common_len = cwd_comps
+            .iter()
+            .zip(tgt_comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common_len > 0 {
+            let mut rel_from_cwd = PathBuf::new();
+            for _ in common_len..cwd_comps.len() {
+                rel_from_cwd.push("..");
+            }
+            for comp in &tgt_comps[common_len..] {
+                rel_from_cwd.push(comp.as_os_str());
+            }
+            assert!(rel_from_cwd.is_relative());
+            let rel_id = resolve_leanchecker_identity(
                 &lean_dir,
                 "leanprover/lean4:v4.35.0",
                 &fake_lake.to_string_lossy(),
+                Some(&rel_from_cwd),
+            )
+            .unwrap()
+            .unwrap();
+            let real_sha = crate::sha256_file(&target_canon.to_string_lossy()).unwrap();
+            assert!(rel_id.bin_path.is_absolute());
+            assert_eq!(rel_id.bin_path, target_canon);
+            assert_eq!(rel_id.exec_prog, target_canon.to_string_lossy());
+            assert_eq!(rel_id.sha256_tag, format!("override:{real_sha}"));
+        }
+
+        // 9. KLAW_LEANCHECKER_BIN override + `lake env` LEAN_PATH 최우선 및 상대 LEAN_PATH(lean_dir 기준) 검증 (`INV-03`/`INV-10`):
+        //    실행이 항상 `lake env <exec_prog>` 이므로 override 시에도 `lake env` LEAN_PATH 가
+        //    override sysroot(`lib/lean`) 및 부모 LEAN_PATH 보다 반드시 앞서야 하며,
+        //    `lake env` LEAN_PATH 의 코어 `.olean` 변경 시 캐시가 무효화되어 재리플레이가 수행되어야 함.
+        {
+            let _g = REPLAY_OPTS_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let lake_env_lp = root.join("lake_env_toolchain_lib");
+            fs::create_dir_all(lake_env_lp.join("Lean")).unwrap();
+            fs::write(
+                lake_env_lp.join("Init.olean"),
+                build_minimal_olean_v2(&[], b"lake-env-init-v1"),
+            )
+            .unwrap();
+            fs::write(
+                lake_env_lp.join("Lean.olean"),
+                build_minimal_olean_v2(&["Init", "Lean.Environment"], b"lake-env-lean-root-v1"),
+            )
+            .unwrap();
+            fs::write(
+                lake_env_lp.join("Lean/Environment.olean"),
+                build_minimal_olean_v2(&["Init"], b"lake-env-lean-env-v1"),
+            )
+            .unwrap();
+            let rel_in_lean = lean_dir.join("rel_lp_only_in_lean_dir");
+            fs::create_dir_all(&rel_in_lean).unwrap();
+
+            #[cfg(unix)]
+            let mock_lake = {
+                use std::os::unix::fs::PermissionsExt;
+                let p = root.join("mock_lake_env.sh");
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"env\" ] && [ \"$2\" = \"printenv\" ] && [ \"$3\" = \"LEAN_PATH\" ]; then\n  printf '%s:rel_lp_only_in_lean_dir\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+                    lake_env_lp.display()
+                );
+                fs::write(&p, script).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
+            #[cfg(windows)]
+            let mock_lake = {
+                let p = root.join("mock_lake_env.cmd");
+                let script = format!(
+                    "@echo off\r\nif \"%~1\"==\"env\" (\r\n  echo {};rel_lp_only_in_lean_dir\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n",
+                    lake_env_lp.display()
+                );
+                fs::write(&p, script).unwrap();
+                p
+            };
+
+            let decoy_lp = root.join("parent_lean_path_decoy");
+            fs::create_dir_all(&decoy_lp).unwrap();
+            fs::write(
+                decoy_lp.join("Init.olean"),
+                b"olean:Init:parent-decoy-stale\n",
+            )
+            .unwrap();
+            let prev_lp = std::env::var_os("LEAN_PATH");
+            let joined_parent =
+                std::env::join_paths([decoy_lp.as_path(), Path::new("rel_lp_only_in_lean_dir")])
+                    .unwrap();
+            std::env::set_var("LEAN_PATH", &joined_parent);
+
+            let id_for_roots = resolve_leanchecker_identity(
+                &lean_dir,
+                "leanprover/lean4:v4.35.0",
+                &mock_lake.to_string_lossy(),
                 Some(&fake_lc),
             )
             .unwrap();
             let discovered = discover_ext_olean_roots(
                 &lean_dir,
-                &fake_lake.to_string_lossy(),
+                &mock_lake.to_string_lossy(),
                 id_for_roots.as_ref(),
                 None,
             )
@@ -2164,6 +2328,17 @@ mod tests {
                 Some(v) => std::env::set_var("LEAN_PATH", v),
                 None => std::env::remove_var("LEAN_PATH"),
             }
+
+            let lake_pos = discovered
+                .iter()
+                .position(|p| fs::canonicalize(p).ok() == fs::canonicalize(&lake_env_lp).ok())
+                .expect(
+                    "lake env LEAN_PATH must be discovered even with KLAW_LEANCHECKER_BIN override",
+                );
+            let rel_pos = discovered
+                .iter()
+                .position(|p| fs::canonicalize(p).ok() == fs::canonicalize(&rel_in_lean).ok())
+                .expect("relative LEAN_PATH entry must resolve against lean_dir");
             let sysroot_pos = discovered
                 .iter()
                 .position(|p| fs::canonicalize(p).ok() == fs::canonicalize(&ext_lib).ok())
@@ -2173,9 +2348,66 @@ mod tests {
                 .position(|p| fs::canonicalize(p).ok() == fs::canonicalize(&decoy_lp).ok())
                 .expect("parent LEAN_PATH must remain as fallback");
             assert!(
-                sysroot_pos < decoy_pos,
-                "leanchecker sysroot lib/lean ({sysroot_pos}) must precede parent LEAN_PATH ({decoy_pos})"
+                lake_pos < sysroot_pos && sysroot_pos < decoy_pos,
+                "precedence must be lake_env ({lake_pos}) < override sysroot ({sysroot_pos}) < parent LEAN_PATH ({decoy_pos})"
             );
+            let _ = rel_pos;
+
+            // override sysroot 의 Init.olean 은 그대로 둔 채 `lake env` LEAN_PATH 의 Init.olean 만 변경해도
+            // 자동 탐색(`ext_olean_roots_override: None`)에서 캐시가 무효화되어 리플레이가 실행되어야 함
+            let auto_override_opts = ReplayOpts {
+                cache_enabled: true,
+                strict_fresh: false,
+                leanchecker_bin_override: Some(fake_lc.clone()),
+                ext_olean_roots_override: None,
+            };
+            calls.borrow_mut().clear();
+            assert_eq!(
+                run_replay_with_opts(
+                    &lean_dir,
+                    &mock_lake.to_string_lossy(),
+                    &auto_override_opts,
+                    None,
+                    &runner
+                ),
+                0
+            );
+            calls.borrow_mut().clear();
+            assert_eq!(
+                run_replay_with_opts(
+                    &lean_dir,
+                    &mock_lake.to_string_lossy(),
+                    &auto_override_opts,
+                    None,
+                    &runner
+                ),
+                0
+            );
+            assert!(
+                calls.borrow().is_empty(),
+                "변경 없는 2회차는 캐시 적중(0 호출)이어야 함"
+            );
+            fs::write(
+                lake_env_lp.join("Init.olean"),
+                build_minimal_olean_v2(&[], b"lake-env-init-v2-mutated-in-place"),
+            )
+            .unwrap();
+            assert_eq!(
+                run_replay_with_opts(
+                    &lean_dir,
+                    &mock_lake.to_string_lossy(),
+                    &auto_override_opts,
+                    None,
+                    &runner
+                ),
+                0
+            );
+            assert!(
+                !calls.borrow().is_empty(),
+                "override 모드에서도 lake env LEAN_PATH 의 Init.olean 변경 시 캐시가 무효화되어야 함"
+            );
+            calls.borrow_mut().clear();
+            let _ = fs::remove_dir_all(&rel_in_lean);
         }
 
         fs::write(
@@ -2184,7 +2416,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_replay_with_opts(&lean_dir, &fake_lake.to_string_lossy(), &opts, None, &runner),
+            run_replay_with_opts(
+                &lean_dir,
+                &fake_lake.to_string_lossy(),
+                &opts,
+                None,
+                &runner
+            ),
             1,
             "비-UTF-8 .lean 소스는 import 누락으로 침묵 스킵하지 않고 즉시 실패해야 함"
         );
