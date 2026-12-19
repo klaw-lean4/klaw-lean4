@@ -19,6 +19,7 @@ fn usage() -> ! {
     eprintln!("       klaw-emit shards --mods FILE --out OUT");
     eprintln!("       klaw-emit penalty --rows FILE --out OUT");
     eprintln!("       klaw-emit --laws FILE --refs FILE --faults FILE --out DIR [--kernel DIR] [--jobs N] [--mods FILE]");
+    eprintln!("       klaw-emit --cache-sig");
     std::process::exit(2);
 }
 
@@ -181,9 +182,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     klaw_emit::same_path(a, b)
 }
 
+fn cache_sig_json() -> String {
+    let all = env!("KLAW_EMIT_CODE_SEM_HASH");
+    let lr = env!("KLAW_EMIT_LAWS_REFS_HASH");
+    let cs = env!("KLAW_EMIT_CHECKS_SHARDS_HASH");
+    format!(
+        "{{\"bin\":\"klaw-emit\",\"schema\":1,\"code_sem_hash\":\"{all}\",\"sub_hashes\":{{\"laws_refs\":\"{lr}\",\"checks_shards\":\"{cs}\"}},\"data_hashes\":{{}}}}"
+    )
+}
+
 fn main() {
     let mut args = args();
     match args.peek().map(|s| s.as_str()) {
+        Some("--cache-sig") => {
+            args.next();
+            if args.next().is_some() {
+                eprintln!("klaw-emit: --cache-sig 는 추가 인자를 받지 않는다");
+                usage();
+            }
+            println!("{}", cache_sig_json());
+            return;
+        }
         Some("checks") => {
             args.next();
             return main_checks(args);
@@ -259,5 +278,203 @@ fn main() {
             eprintln!("klaw-emit: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv10_emit_cache_sig_json_schema_and_split_subhashes() {
+        let raw = cache_sig_json();
+        let v = klaw_emit::pyval::parse_json(&raw).expect("valid JSON");
+        assert_eq!(v.get("bin").and_then(|x| x.as_str()), Some("klaw-emit"));
+        assert!(matches!(v.get("schema"), Some(klaw_emit::pyval::V::Int(s)) if s == "1"));
+        let all = v.get("code_sem_hash").and_then(|x| x.as_str()).expect("code_sem_hash");
+        assert!(all.starts_with("KLW_EMIT_ALL_"));
+        let subs = v.get("sub_hashes").expect("sub_hashes");
+        let lr = subs.get("laws_refs").and_then(|x| x.as_str()).expect("laws_refs");
+        let cs = subs.get("checks_shards").and_then(|x| x.as_str()).expect("checks_shards");
+        assert!(lr.starts_with("KLW_EMIT_LR_"));
+        assert!(cs.starts_with("KLW_EMIT_CS_"));
+        assert_ne!(lr, cs);
+    }
+
+    #[test]
+    fn stage0_repro_emit_build_rs_truncation_quote_char_and_scope() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!("klaw_emit_stage0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let build_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+        let runner = tmp.join(format!("emit_build_runner{bin_ext}"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&build_rs)
+            .arg("-o")
+            .arg(&runner)
+            .status()
+            .expect("compile klaw-emit/build.rs");
+        assert!(status.success(), "klaw-emit/build.rs standalone compile failed");
+
+        let run_sigs = |dir: &Path| -> Result<(String, String, String), i32> {
+            let out = Command::new(&runner)
+                .env("CARGO_MANIFEST_DIR", dir)
+                .output()
+                .expect("run emit_build_runner");
+            if !out.status.success() {
+                return Err(out.status.code().unwrap_or(1));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let get = |k: &str| -> String {
+                stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&format!("cargo:rustc-env={k}=")))
+                    .expect(k)
+                    .to_string()
+            };
+            Ok((
+                get("KLAW_EMIT_CODE_SEM_HASH"),
+                get("KLAW_EMIT_LAWS_REFS_HASH"),
+                get("KLAW_EMIT_CHECKS_SHARDS_HASH"),
+            ))
+        };
+
+        // 반례 1 (INV-03): 필수 입력 파일 누락 시 빈 문자열 침묵 해싱 대신 실패해야 함
+        assert!(
+            run_sigs(&tmp).is_err(),
+            "missing source files must fail klaw-emit/build.rs"
+        );
+
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn l() -> u32 { 1 }\n").unwrap();
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn is_q(c: char) -> bool { c == '\"' }\n// comment A\n").unwrap();
+        std::fs::write(
+            tmp.join("src/checks.rs"),
+            "#[cfg(test)]\nfn r_typing() {}\npub fn emit_checks() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "const MAX_JOBS: usize = 1024;\nfn main() {}\n").unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname=\"klaw-emit\"\nversion=\"0.1.0\"\n").unwrap();
+
+        let (all1, lr1, cs1) = run_sigs(&tmp).expect("valid tree");
+
+        // 반례 2 (checks.rs:1101 재현): 중간 #[cfg(test)] 뒤 생산 코드 변경이 checks_shards 해시를 바꿔야 함
+        std::fs::write(
+            tmp.join("src/checks.rs"),
+            "#[cfg(test)]\nfn r_typing() {}\npub fn emit_checks() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        let (_, _, cs2) = run_sigs(&tmp).unwrap();
+        assert_ne!(cs1, cs2, "production code after #[cfg(test)] in checks.rs must update checks_shards hash");
+
+        // 반례 3 (pyval.rs 문자 리터럴 '\"' 재현): '\"' 뒤 주석 변경으로 laws_refs 해시가 흔들리면 안 됨
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn is_q(c: char) -> bool { c == '\"' }\n// comment B\n").unwrap();
+        let (_, lr2, _) = run_sigs(&tmp).unwrap();
+        assert_eq!(lr1, lr2, "comment change after `'\"'` char literal must not alter laws_refs hash");
+
+        // 반례 4: 토큰 경계 접힘 금지 (`a && b` vs `a & &b`)
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn f(a: bool, b: bool) -> bool { a && b }\n").unwrap();
+        let (_, lr_tok1, _) = run_sigs(&tmp).unwrap();
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn f(a: bool, b: bool) -> bool { a & &b }\n").unwrap();
+        let (_, lr_tok2, _) = run_sigs(&tmp).unwrap();
+        assert_ne!(lr_tok1, lr_tok2, "`&&` vs `& &` must produce distinct hashes");
+
+        // 반례 5: main.rs 의미 변경도 전체 code_sem_hash 에 반영되어야 함
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn l() -> u32 { 1 }\n").unwrap();
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn is_q(c: char) -> bool { c == '\"' }\n// comment A\n").unwrap();
+        std::fs::write(
+            tmp.join("src/checks.rs"),
+            "#[cfg(test)]\nfn r_typing() {}\npub fn emit_checks() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "const MAX_JOBS: usize = 512;\nfn main() {}\n").unwrap();
+        let (all2, _, _) = run_sigs(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_ne!(all1, all2, "src/main.rs semantic change must update KLAW_EMIT_CODE_SEM_HASH");
+    }
+
+    #[test]
+    fn inv10_emit_subhash_isolation_core_propagation_and_extra_module_discovery() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_emit_inv10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let build_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+        let runner = tmp.join(format!("emit_build_inv10{bin_ext}"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let st = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&build_rs)
+            .arg("-o")
+            .arg(&runner)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let run_sigs = |dir: &Path| -> (String, String, String) {
+            let out = Command::new(&runner)
+                .env("CARGO_MANIFEST_DIR", dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let get = |k: &str| -> String {
+                stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&format!("cargo:rustc-env={k}=")))
+                    .expect(k)
+                    .to_string()
+            };
+            (
+                get("KLAW_EMIT_CODE_SEM_HASH"),
+                get("KLAW_EMIT_LAWS_REFS_HASH"),
+                get("KLAW_EMIT_CHECKS_SHARDS_HASH"),
+            )
+        };
+
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn shared() -> u32 { 1 }\n").unwrap();
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn pv() -> u32 { 10 }\n").unwrap();
+        std::fs::write(tmp.join("src/checks.rs"), "pub fn chk() -> u32 { 100 }\n").unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname=\"klaw-emit\"\n# c1\n[dependencies]\nsha2=\"0.10\"\n").unwrap();
+
+        let (all0, lr0, cs0) = run_sigs(&tmp);
+
+        std::fs::write(tmp.join("src/checks.rs"), "// c\r\n#[ cfg ( test ) ]\r\nfn t() { let _ = 9; }\r\npub   fn   chk() -> u32 { 100 }\r\n").unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "# extra\n[package]\nname=\"klaw-emit\"\n\n[dependencies]\nsha2=\"0.10\"\n").unwrap();
+        assert_eq!(run_sigs(&tmp), (all0.clone(), lr0.clone(), cs0.clone()));
+
+        std::fs::write(tmp.join("src/checks.rs"), "pub fn chk() -> u32 { 200 }\n").unwrap();
+        let (all1, lr1, cs1) = run_sigs(&tmp);
+        assert_eq!(lr1, lr0, "checks.rs edit must keep laws_refs invariant");
+        assert_ne!(cs1, cs0);
+        assert_ne!(all1, all0);
+
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn shared() -> u32 { 2 }\n").unwrap();
+        let (all2, lr2, cs2) = run_sigs(&tmp);
+        assert_ne!(lr2, lr1);
+        assert_ne!(cs2, cs1, "shared lib.rs edit must also invalidate checks_shards");
+        assert_ne!(all2, all1);
+
+        std::fs::write(tmp.join("src/extra_mod.rs"), "pub fn helper() -> u32 { 7 }\n").unwrap();
+        let (all3, lr3, cs3) = run_sigs(&tmp);
+        assert_ne!(lr3, lr2, "newly added src/*.rs module must be auto-discovered");
+        assert_ne!(cs3, cs2);
+        assert_ne!(all3, all2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
