@@ -93,7 +93,7 @@ theorem Fine.over (f : Fine) (h : f.ok = false) : f.cap < f.amount := by
 | `A × B` | A와 B의 짝 타입 | `Nat × Bool` |
 | `List α` | α의 목록 | `List Norm` |
 | `Nat → Bool` | 자연수를 받아 참·거짓을 주는 함수 | 상황 `Val` |
-| `==`, `&&`, `||`, `!` | Bool 계산의 같음·그리고·또는·아님 | `a.act == b.act && …` |
+| `==`, `&&`, \|\|, `!` | Bool 계산의 같음·그리고·또는·아님 | `a.act == b.act && …` |
 
 ### Bool과 Prop
 

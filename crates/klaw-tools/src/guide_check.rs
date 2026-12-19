@@ -406,6 +406,146 @@ fn body_h1s(body: &str) -> (bool, Vec<String>) {
     (starts, h1s)
 }
 
+/// ATX 제목(`#` 1~6개 뒤 공백)이면 단계(1~6)를 돌려준다.
+fn atx_heading_level(line: &str) -> Option<usize> {
+    let rest = strip_up_to_3_spaces(line)?;
+    let level = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let after = &rest[level..];
+    if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+        Some(level)
+    } else {
+        None
+    }
+}
+
+/// 표 행을 `|` 기준으로 나눈 셀 목록. 인라인 코드 스팬 안의 `|` 와 이스케이프 `\|` 는 구분자로 세지 않는다.
+fn table_cells(line: &str) -> Vec<String> {
+    let masked = mask_inline_code_same_len(line);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = masked.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur);
+    if cells.first().is_some_and(|s| s.trim().is_empty()) && line.trim_start().starts_with('|') {
+        cells.remove(0);
+    }
+    if cells.last().is_some_and(|s| s.trim().is_empty()) && line.trim_end().ends_with('|') {
+        cells.pop();
+    }
+    cells
+}
+
+/// 표 행인지: 들여쓰기 3칸 이내에서 `|` 로 시작하고 구분자 `|` 가 둘 이상이다.
+fn is_table_row(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    if !rest.starts_with('|') {
+        return false;
+    }
+    !table_cells(line).is_empty()
+        && mask_inline_code_same_len(line)
+            .chars()
+            .filter(|&c| c == '|')
+            .count()
+            >= 2
+}
+
+/// 구분자 행(`| --- | :-- |`)인지. 셀 하나라도 구분자 모양이 아니면 표가 아니다.
+fn is_table_separator(line: &str) -> bool {
+    let cells = table_cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':') && t.contains('-')
+        })
+}
+
+/// 본문 구조 검사: 제목 단계 건너뜀과 표 행 열 수. 코드 블록 밖만 본다. (#789)
+fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
+    let lines = outside_code_block_lines(body);
+    let mut prev_level: Option<usize> = None;
+    let mut table_cols: Option<usize> = None;
+    let mut expect_separator = false;
+    for (idx, slot) in lines.iter().enumerate() {
+        let Some(ln) = slot else {
+            table_cols = None;
+            expect_separator = false;
+            continue;
+        };
+        let line_no = idx + 1; // 본문 기준 줄 번호(머리말 제외)
+        let mut level: Option<usize> = atx_heading_level(ln);
+        if level.is_none() && idx > 0 {
+            if let Some(prev_ln) = lines[idx - 1] {
+                if is_setext_paragraph_line(prev_ln) {
+                    if is_setext_underline(ln, '=') {
+                        level = Some(1);
+                    } else if is_setext_underline(ln, '-') {
+                        level = Some(2);
+                    }
+                }
+            }
+        }
+        if let Some(level) = level {
+            if let Some(prev) = prev_level {
+                if level > prev + 1 {
+                    errors.push(format!(
+                        "{rel}: 본문 {line_no}번째 줄 제목 단계가 {prev}에서 {level}로 건너뜀"
+                    ));
+                }
+            }
+            prev_level = Some(level);
+            table_cols = None;
+            expect_separator = false;
+            continue;
+        }
+        if is_table_row(ln) {
+            let cols = table_cells(ln).len();
+            if expect_separator {
+                if !is_table_separator(ln) {
+                    table_cols = None;
+                    expect_separator = false;
+                    continue;
+                }
+                if let Some(want) = table_cols {
+                    if cols != want {
+                        errors.push(format!(
+                            "{rel}: 본문 {line_no}번째 줄 표 구분자 행 열 수 {cols} 가 머리글 열 수 {want} 와 다름"
+                        ));
+                    }
+                }
+                expect_separator = false;
+                continue;
+            }
+            if let Some(want) = table_cols {
+                if cols != want {
+                    errors.push(format!(
+                        "{rel}: 본문 {line_no}번째 줄 표 행 열 수 {cols} 가 머리글 열 수 {want} 와 다름"
+                    ));
+                }
+            } else {
+                table_cols = Some(cols);
+                expect_separator = true;
+            }
+            continue;
+        }
+        table_cols = None;
+        expect_separator = false;
+    }
+}
+
 /// 필수 스칼라 칸을 읽는다. 없으면 None(필수 칸 없음은 따로 보고), 목록이나 빈 값이면 오류를 남긴다.
 fn required_scalar(
     rel: &str,
@@ -672,6 +812,7 @@ pub fn load_chapters(root: &Path) -> (BTreeMap<String, Vec<Chapter>>, Vec<String
                     h1s[0], title
                 ));
             }
+            check_body_structure(&rel, &body, &mut errors);
             list.push(Chapter {
                 id,
                 order,
@@ -2524,6 +2665,78 @@ mod tests {
         .unwrap();
         let (_c, errors) = load_chapters(&root);
         assert!(!errors.iter().any(|e| e.contains("제목")), "{errors:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn body_structure_rejects_heading_jumps_and_ragged_table_rows_789() {
+        let root = valid_root("789-structure");
+        let p = root.join("docs/guide/ko/01-intro.md");
+        let front = "---\nid: intro\norder: 1\nlang: ko\ntitle: 소개\nsummary: 요약\nupdated: 2026-12-10\nbasis_commit: abcdef123456\nsources:\n  - README.md\nkeywords:\n  - 소개\n---\n\n";
+
+        // `#` 뒤 `###` 는 단계 건너뜀
+        fs::write(&p, format!("{front}# 소개\n\n### Q1. 질문\n\n답변\n")).unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("건너뜀")),
+            "단계 건너뜀이 통과함: {errors:?}"
+        );
+
+        // 머리글 3열에 4셀 행(실제 en 90 패턴)
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| 용어 | 뜻 | 장 |\n| --- | --- | --- |\n| **x** | `cmd` | 설명 | 6 |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 4")),
+            "4셀 행이 통과함: {errors:?}"
+        );
+
+        // 이스케이프하지 않은 `||` 는 열이 두 개 더 된다(빈 셀 포함).
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| 표기 | 뜻 | 예 |\n| --- | --- | --- |\n| ==, &&, ||, ! | Bool | `a` |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 5")),
+            "이스케이프 없는 || 가 통과함: {errors:?}"
+        );
+
+        // 이스케이프 `\|` 와 코드 스팬 안의 `|` 는 구분자가 아니다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| 표기 | 뜻 | 예 |\n| --- | --- | --- |\n| `==`, \\|\\| | Bool | `a || b` |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
+            "이스케이프 표가 오류임: {errors:?}"
+        );
+
+        // 코드 펜스 안의 `###` 와 표 모양 줄은 본문 구조가 아니다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n```md\n### Q1. 펜스 안\n\n| a | b |\n| x |\n```\n\n## 소제목\n\n본문\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
+            "펜스 안 줄이 오류임: {errors:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
