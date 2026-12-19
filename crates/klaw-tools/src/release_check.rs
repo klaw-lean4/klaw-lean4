@@ -156,6 +156,8 @@ fn result_paths_changed(root: &Path, a: &str, b: &str) -> Result<Vec<String>, St
 
 /// 실제 빌드 산출물 디렉터리만 무시 파일 탐지에서 뺀다.
 /// 이름이 `build`·`dist`·`target` 인 일반 모듈 디렉터리까지 빼지 않는다 (#878).
+/// 워크스페이스 기본 Cargo 타깃은 루트 `target/` 이라 `RESULT_PATHS` 밖이고 검사 대상이 아니다.
+/// `crates/target/` 은 `CARGO_TARGET_DIR` 을 그리로 둔 경우만을 위한 방어다.
 fn is_build_output(rel: &str) -> bool {
     if rel.starts_with("crates/target/") || rel.starts_with("lean/.lake/") {
         return true;
@@ -2111,7 +2113,7 @@ mod tests {
         let ok_res = run_check_impl(&fx.root, "HEAD", false, true);
         assert!(ok_res.iter().all(|(ok, _)| *ok), "{ok_res:?}");
 
-        // 2) 워킹트리에서 rust/lib.rs 수정 시 --worktree 가 변경을 탐지해 실패해야 한다.
+        // 2) 워킹트리에서 crates/lib.rs 수정 시 --worktree 가 변경을 탐지해 실패해야 한다.
         fs::write(fx.root.join("crates/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
         let wt_res = run_check_impl(&fx.root, "HEAD", false, true);
         assert!(

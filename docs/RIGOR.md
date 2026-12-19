@@ -140,7 +140,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 
 | 구성요소 | 상태 | 줄이는 방법 |
 |---|---|---|
-| Lean 커널 | 신뢰 | CI에서 툴체인의 `leanchecker --fresh`로 모든 선언을 커널에 다시 넣어 확인 |
+| Lean 커널 | 신뢰 | CI에서 툴체인의 `lake env leanchecker --fresh KLawC`로 모든 선언을 커널에 다시 넣어 확인 |
 | 정리 진술이 법을 옳게 말하는가 | 사람 검토 | GitHub 이슈로 조문마다 예/아니오 검토, 여러 해석은 Discussions |
 | Rust 앞단 (`klaw-build` 파싱·`klaw-emit` 생성) | 신뢰 (가장 큰 부분) | 회귀 테스트, N-버전 교차검증, Text 층 왕복, 판례·해석례 벤치마크 통과율 공개 |
 | 문법이 한국어를 옳게 묘사하는가 | 측정 | 형식화 실패율, 벤치마크 |
@@ -150,26 +150,26 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 
 `scripts/check.sh`가 실패하면 병합하지 않습니다. 검사 항목은 다음과 같습니다.
 
-1. 금지 토큰: `sorry`, `admit`, `native_decide`, `+native`, `axiom`, `unsafe`, `implemented_by`, `@[extern`, `ofReduceBool`, `debug.skipKernelTC`, `partial def`
-2. `opaque`는 `Core/OpenTexture.lean`에서만 허용
-3. 모든 모듈이 루트에서 import됨
-4. Rust 회귀 테스트(`cargo test`)
-5. `lake build`와 공리 감사 "axiom audit ok"
-6. 견본으로 끝에서 끝까지 실행하고, 생성 프로젝트도 공리 감사, 세분도 측정
-7. 시범판(`pilot/`) 빌드
-8. `-- REVIEW` 태그마다 이슈 번호가 있음
+1. `bash -n`으로 `scripts/*.sh` 문법 검사
+2. 금지 토큰: `lean/KLawC/`와 `lean/KLawC.lean`에서 `axiom`·`opaque` 선언과 `sorry`·`admit`·`implemented_by` 검사(`--` 주석 줄 제외)
+3. `cargo build --locked --workspace`와 `cargo test --locked --workspace`
+4. `bash tests/test_lake_gate_unit.sh`(게이트 셸 로직 시험)
+5. `lake build`(lean/, `scripts/lake_gate.sh` 경유)와 공리 감사 "axiom audit ok"·`sorry` 미사용 확인
+6. 시범판(`pilot/`) `lake build`
+7. `cargo run --locked --quiet --bin klaw-tools -- supply-chain-check --root .`
+8. `bash tests/test_install_pin.sh`
 
-CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanchecker --fresh`로 커널 재검사를 합니다. `governance` 잡은 `klaw-gov`로 민감정보 스캔을 하고, `codeql.yml`은 정적 분석을 돌립니다. Farkas 인증서 확인은 별도 단계가 아니라 `klaw-emit`이 생성한 `Checks` 모듈의 `KLawC.Farkas.check_sound` 호출을 `lake build`가 확인합니다.
+CI(`.github/workflows/ci.yml`)의 `check` 잡은 이 스크립트와 게이트 변이 시험(`tests/run_check_gate.sh`)을 돌립니다. `kernel-replay` 잡은 `lake env leanchecker --fresh KLawC`로 커널을 다시 넣어 확인합니다. `governance` 잡은 `klaw-gov`를 설치한 뒤 `sensitive-guard`가 동작하는지만 스모크 확인하며, diff·파일 대상 민감정보 스캔은 돌리지 않습니다. `codeql.yml`은 정적 분석(`analyze (rust)`·`analyze (actions)`)을 돌립니다. Farkas 인증서 확인은 별도 단계가 아니라 `klaw-emit`이 생성한 `Checks` 모듈의 `KLawC.Farkas.check_sound` 호출을 `lake build`가 확인합니다.
 
 금지 토큰, opaque 위치, 공리 감사, REVIEW 흐름 같은 위생 규칙은 [kuil09/korea-constitution-lean](https://github.com/kuil09/korea-constitution-lean)에서 배웠습니다.
 
 ## 11. 기법 노트에서 더 가져온 기법
 
-기법 노트(`docs/reading/compilers.md`, `lean.md`)에서 골라 설계에 넣은 기법입니다.
+설계 시점의 기법 노트에서 골라 설계에 넣은 기법입니다.
 
-상태 열의 뜻: **적용**은 실제 파이프라인이 쓰는 것, **구현**은 코드와 테스트는 있지만 아직 파이프라인에 연결하지 않은 것, **계획**은 아직 코드가 없는 것입니다. 시험은 모두 `scripts/check.sh`가 돌립니다.
+상태 열의 뜻: **적용**은 실제 파이프라인이 쓰는 것, **구현**은 코드와 테스트는 있지만 아직 파이프라인에 연결하지 않은 것, **계획**은 아직 코드가 없는 것입니다. 현행 시험은 [10절](#10-검사-스크립트와-ci)의 `scripts/check.sh`가 돌립니다.
 
-아래 표의 `analysis.*`·`ksem.*`·`klawc.*`는 파이썬 이관 전의 설계 시점 이름입니다. 현재 구현은 `crates/klaw-build`·`klaw-emit`·`klaw-tools`와 `lean/KLawC/`에 있습니다. 행별 현재 위치 대조는 이 표의 일부 행에서만 마쳤고(Datalog, Farkas), 나머지는 별도 대조가 필요합니다.
+아래 표의 `analysis.*`·`ksem.*`·`klawc.*`는 파이썬 이관 전의 설계 시점 이름이고, 시험 열의 `test_analysis.py`·`test_regressions.py`·`test_benchmark.py` 등도 이관 전 이름이라 현재 저장소에 없습니다. 현재 구현은 `crates/klaw-build`·`klaw-emit`·`klaw-tools`와 `lean/KLawC/`에 있습니다. 행별 현재 위치 대조는 이 표의 일부 행에서만 마쳤고(Datalog, Farkas), 나머지는 별도 대조가 필요합니다.
 
 | 기법 | 적용 위치 | 코드 | 시험 | 상태 |
 |---|---|---|---|---|

@@ -23,7 +23,7 @@
 
 모두 채워야 `main`에 올립니다.
 
-1. **`release_check.py check` 통과** (릴리스 PR에서 CI `release / gate`가 돌림)
+1. **`cargo run -p klaw-tools -- release-check check` 통과** (릴리스 머리에서 사람이 돌립니다. CI `release-gate`는 머리 브랜치가 `develop`인지 확인한 뒤 `scripts/check.sh`만 돌립니다.)
    - `VERSION`이 지난 태그보다 크고, 올림 폭이 위 규칙과 맞음
    - CHANGELOG에 그 버전 절이 있고 제목에 릴리스 날짜와 데이터 날짜가 있음
    - README 코퍼스 보고의 입력 스냅샷 날짜 = CHANGELOG 데이터 날짜
@@ -31,7 +31,7 @@
    - 데이터 날짜의 스냅샷 목록 `data/snapshots/<날짜>.json`이 있음
    - 머리 브랜치가 `develop`이고, `release-blocker` 라벨이 붙은 열린 이슈가 없음
 2. **서버 `scripts/check.sh`가 `CHECK OK`**: 릴리스 머리에서. 명령, 마지막 줄, 공리 감사 수를 릴리스 PR에 붙입니다.
-3. **CI 통과**: `check`, `kernel-replay`(`leanchecker --fresh`), `governance`, CodeQL. 별도 설치 시험(`install-image`·`install-tarball`) 워크플로는 아직 없습니다.
+3. **CI 통과**: `check`, `kernel-replay`(`lake env leanchecker --fresh KLawC`), `governance`, CodeQL. 별도 설치 시험(`install-image`·`install-tarball`) 워크플로는 아직 없습니다.
 4. **깨끗한 리눅스 설치**: `bash scripts/install.sh --check`가 새 클론에서 `CHECK OK`로 끝나는지 한 번 확인합니다.
 5. **발견 차이**: 지난 릴리스가 있으면 `cargo run -p klaw-tools -- render-review --diff <지난 빌드> <이번 빌드> --out <파일>`의 새로 생김·사라짐 수를 릴리스 PR에 붙입니다.
 6. **사람이 승인하고 합칩니다.** 방식은 **Create a merge commit**입니다. squash나 rebase를 하면 `main`과 `develop`의 이력이 갈라져 다음 릴리스 PR이 충돌합니다.
@@ -70,15 +70,15 @@
 
 ## 설치 (리눅스)
 
-이번 판은 리눅스(x86_64)만 지원합니다. 판은 `lean/lean-toolchain`, `lake-manifest.json`, `rust-toolchain.toml`이 정합니다.
+이번 판은 리눅스(x86_64)만 지원합니다. 판은 `lean/lean-toolchain`, `lean/lake-manifest.json`, `rust-toolchain.toml`이 정합니다.
 
-컨테이너:
+컨테이너 이미지는 아직 게시하지 않았습니다(`ghcr.io` 게시 워크플로 없음). `Dockerfile`로 직접 만듭니다:
 
 ```bash
-docker pull ghcr.io/klaw-lean4/klaw-lean4:<버전>
-docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<버전>                       # check.sh
+docker build -t klaw-lean4 .
+docker run --rm klaw-lean4                       # check.sh
 # 법령 원문은 따로 받습니다
-docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out ghcr.io/klaw-lean4/klaw-lean4:<버전> \
+docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out klaw-lean4 \
   target/release/klaw-build full --snap /snap --out /out --jobs 4 --lake --detc
 ```
 
