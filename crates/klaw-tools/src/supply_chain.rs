@@ -68,19 +68,19 @@ struct LockPkg {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for (i, ch) in line.char_indices() {
-        if in_str {
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if q == '"' && ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else if ch == q {
+                quote = None;
             }
-        } else if ch == '"' {
-            in_str = true;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
         } else if ch == '#' {
             return &line[..i];
         }
@@ -90,20 +90,20 @@ fn strip_comment(line: &str) -> &str {
 
 fn balanced(s: &str) -> bool {
     let mut depth = 0i32;
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for ch in s.chars() {
-        if in_str {
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if q == '"' && ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else if ch == q {
+                quote = None;
             }
         } else {
             match ch {
-                '"' => in_str = true,
+                '"' | '\'' => quote = Some(ch),
                 '[' | '{' => depth += 1,
                 ']' | '}' => {
                     depth -= 1;
@@ -115,24 +115,24 @@ fn balanced(s: &str) -> bool {
             }
         }
     }
-    depth == 0 && !in_str
+    depth == 0 && quote.is_none()
 }
 
 /// 따옴표 밖의 첫 `=` 를 기준으로 키와 값을 나눈다.
 fn split_key_val(s: &str) -> Option<(&str, &str)> {
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for (i, ch) in s.char_indices() {
-        if in_str {
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if q == '"' && ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else if ch == q {
+                quote = None;
             }
-        } else if ch == '"' {
-            in_str = true;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
         } else if ch == '=' {
             return Some((&s[..i], &s[i + 1..]));
         }
@@ -145,20 +145,20 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut depth = 0i32;
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for ch in s.chars() {
-        if in_str {
+        if let Some(q) = quote {
             cur.push(ch);
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if q == '"' && ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else if ch == q {
+                quote = None;
             }
-        } else if ch == '"' {
-            in_str = true;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
             cur.push(ch);
         } else if ch == '[' || ch == '{' {
             depth += 1;
@@ -181,6 +181,13 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 
 fn parse_string(s: &str) -> Result<String, String> {
     let t = s.trim();
+    // 작은따옴표 리터럴 문자열은 이스케이프가 없다.
+    if let Some(inner) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+        if inner.contains('\'') {
+            return Err(format!("문자열이 따옴표로 닫히지 않음: {t}"));
+        }
+        return Ok(inner.to_string());
+    }
     let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) else {
         return Err(format!("문자열이 따옴표로 닫히지 않음: {t}"));
     };
@@ -208,7 +215,8 @@ fn parse_string(s: &str) -> Result<String, String> {
 
 fn parse_value(s: &str) -> Result<TomlVal, String> {
     let t = s.trim();
-    if t.starts_with('"') {
+    // 큰따옴표 문자열과 작은따옴표 리터럴을 모두 parse_string 으로 보낸다.
+    if t.starts_with('"') || t.starts_with('\'') {
         return Ok(TomlVal::Str(parse_string(t)?));
     }
     if t == "true" {
@@ -297,6 +305,7 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
 
 fn parse_lock(text: &str) -> Vec<LockPkg> {
     let mut out: Vec<LockPkg> = Vec::new();
+    let mut in_package = false;
     for raw in text.lines() {
         let line = strip_comment(raw).trim();
         if line == "[[package]]" {
@@ -304,6 +313,14 @@ fn parse_lock(text: &str) -> Vec<LockPkg> {
                 name: String::new(),
                 source: None,
             });
+            in_package = true;
+            continue;
+        } else if line.starts_with('[') {
+            // [metadata] 등 다른 섹션의 name/source 가 마지막 패키지를 덮지 않게 한다.
+            in_package = false;
+            continue;
+        }
+        if !in_package {
             continue;
         }
         let Some(pkg) = out.last_mut() else {
@@ -541,11 +558,26 @@ pub fn check_root(root: &Path) -> Vec<String> {
     let mut member_dirs: Vec<PathBuf> = Vec::new();
     match fs::read_dir(&crates_dir) {
         Ok(rd) => {
-            member_dirs = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
+            for entry in rd {
+                match entry {
+                    Ok(e) => {
+                        let p = e.path();
+                        // is_dir() 는 stat 실패(끊긴 심볼릭 링크·권한 오류)를 false 로 삼켜
+                        // 조용히 건너뛰므로 metadata 오류를 errs 에 기록한다 (INV-03).
+                        match fs::metadata(&p) {
+                            Ok(meta) if meta.is_dir() => member_dirs.push(p),
+                            Ok(_) => {}
+                            Err(err) => {
+                                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                                errs.push(format!(
+                                    "crates/ 항목 메타데이터 읽기 실패 ({name}): {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => errs.push(format!("crates/ 디렉터리 항목 읽기 실패: {e}")),
+                }
+            }
             member_dirs.sort();
         }
         Err(_) => errs.push("crates/ 디렉터리가 없음".to_string()),
@@ -744,7 +776,7 @@ pub fn check_root(root: &Path) -> Vec<String> {
         }
         let locked_rev = lock_revs.into_iter().next().unwrap_or_default();
         if let Some(rev) = rev {
-            if !locked_rev.starts_with(rev.as_str()) {
+            if !locked_rev.starts_with(rev) {
                 errs.push(format!(
                     "Cargo.lock 의 {url} 커밋({locked_rev})이 선언한 rev({rev})와 다름"
                 ));
@@ -1128,6 +1160,93 @@ mod tests {
         assert!(has_err(&errs, &["rust-toolchain.toml"]), "{errs:?}");
         // 음성 대조: 채널이 있으면 통과한다.
         write(&tree.root, "rust-toolchain.toml", TOOLCHAIN);
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn issue_921_literal_string_hash_is_not_a_comment() {
+        // 양성: 작은따옴표 리터럴 안의 #·=·괄호는 주석·구분자가 아니다.
+        assert_eq!(strip_comment("name = 'a#b' # 주석"), "name = 'a#b' ");
+        assert_eq!(parse_string("'a#b=c[d]'").unwrap(), "a#b=c[d]");
+        assert!(balanced("['a]b', \"c\"]"));
+        let (k, v) = split_key_val("'a=b' = 'c#d'").unwrap();
+        assert_eq!((k.trim(), v.trim()), ("'a=b'", "'c#d'"));
+        // 음성 대조: 따옴표 밖 # 는 여전히 주석이고, 닫히지 않은 리터럴은 오류다.
+        assert_eq!(strip_comment("name = 'a' # 주석"), "name = 'a' ");
+        assert!(parse_string("'a'b'").is_err());
+        assert!(!balanced("['a]"));
+    }
+
+    #[test]
+    fn issue_921_lock_other_sections_do_not_overwrite_package() {
+        // 양성: [metadata] 의 name/source 가 마지막 패키지를 덮지 않는다.
+        let pkgs = parse_lock(
+            "[[package]]\nname = \"real\"\nsource = \"git+https://example.invalid/repo#abc\"\n\n[metadata]\nname = \"fake\"\nsource = \"git+https://example.invalid/other#def\"\n",
+        );
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].name, "real");
+        assert_eq!(
+            pkgs[0].source.as_deref(),
+            Some("git+https://example.invalid/repo#abc")
+        );
+        // 음성 대조: [[package]] 안의 값은 그대로 읽힌다.
+        let pkgs = parse_lock("[[package]]\nname = \"a\"\n[[package]]\nname = \"b\"\n");
+        assert_eq!(
+            pkgs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn issue_921_literal_strings_parse_through_manifest_path() {
+        // 양성: 실제 매니페스트 경로(parse_manifest → parse_value)에서 작은따옴표 리터럴을 읽는다.
+        let doc = parse_manifest(
+            "[package]\nname = 'klaw-tools'\nlicense = 'Apache-2.0'\n\
+             keywords = ['rust', 'lean']\n\
+             [dependencies]\nfoo = { version = '1', default-features = true }\n",
+        )
+        .expect("literal strings must parse through parse_manifest");
+        assert_eq!(
+            doc.sections["package"]["name"],
+            TomlVal::Str("klaw-tools".to_string())
+        );
+        assert_eq!(
+            doc.sections["package"]["keywords"],
+            TomlVal::Array(vec![
+                TomlVal::Str("rust".to_string()),
+                TomlVal::Str("lean".to_string())
+            ])
+        );
+        assert_eq!(
+            doc.sections["dependencies"]["foo"],
+            TomlVal::Table(BTreeMap::from([
+                ("version".to_string(), TomlVal::Str("1".to_string())),
+                ("default-features".to_string(), TomlVal::Bool(true)),
+            ]))
+        );
+        // 음성 대조: 닫히지 않았거나 안에 따옴표가 남은 리터럴은 오류다.
+        assert!(parse_value("'unterminated").is_err());
+        assert!(parse_value("'a'b'").is_err());
+        assert!(parse_manifest("[package]\nname = 'unterminated\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_921_broken_crates_entry_is_reported() {
+        // stat 실패한 crates/ 항목을 조용히 건너뛰지 않고 errs 에 기록한다 (INV-03).
+        let tree = valid_tree("brokensymlink");
+        std::os::unix::fs::symlink(
+            tree.root.join("does-not-exist"),
+            tree.root.join("crates/dangling"),
+        )
+        .unwrap();
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/ 항목", "dangling"]),
+            "끊긴 심볼릭 링크 항목을 조용히 건너뛰면 안 된다: {errs:?}"
+        );
+        // 음성 대조: 정상 항목만 있으면 같은 검사에 걸리지 않는다.
+        fs::remove_file(tree.root.join("crates/dangling")).unwrap();
         assert_eq!(check_root(&tree.root), Vec::<String>::new());
     }
 
