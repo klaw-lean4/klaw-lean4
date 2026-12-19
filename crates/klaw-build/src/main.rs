@@ -13469,7 +13469,7 @@ mod tests {
 
     #[test]
     fn issue_865_kiwi_env_errors_and_kb_terms_salt_are_distinguished() {
-        use std::ffi::{OsStr, OsString};
+        use std::ffi::OsStr;
         let dir = mk_temp_dir("865_kiwi");
         assert!(kiwi_lib_from(Some(dir.join("no_such_lib").as_os_str())).is_err(), "없는 경로를 지정하면 시스템 설치본으로 넘어가지 않고 오류");
         assert!(kiwi_model_from(Some(dir.join("no_such_model").as_os_str())).is_err());
@@ -16074,12 +16074,23 @@ fn read_sidecar(exe: &Path) -> (String, String, String, String) {
     (bin, code, subs, format!("{tag}\n"))
 }
 
-fn log_exec(log_path: &str, entry: &str) {
-    if log_path.is_empty() {
+fn log_exec(log_dir: &str, entry: &str) {
+    if log_dir.is_empty() {
         return;
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(f, "{entry}");
+    let d = Path::new(log_dir);
+    let _ = fs::create_dir_all(d);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|x| x.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for seq in 0..4096u32 {
+        let p = d.join(format!("{nanos:020}_{pid}_{seq}.entry"));
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&p) {
+            let _ = f.write_all(entry.as_bytes());
+            break;
+        }
     }
 }
 
@@ -16308,7 +16319,8 @@ fn main() {
         let rust_root = dir.join("rust_root");
         let rel_dir = rust_root.join("target").join("release");
         fs::create_dir_all(&rel_dir).unwrap();
-        let log_file = dir.join("invocations.log");
+        let log_file = dir.join("invocations_dir");
+        fs::create_dir_all(&log_file).unwrap();
 
         let all_mock_bins = [
             "klaw-xml",
@@ -16414,12 +16426,21 @@ fn main() {
         };
 
         let take_execs = || -> Vec<String> {
-            let txt = fs::read_to_string(&log_file).unwrap_or_default();
-            let _ = fs::write(&log_file, b"");
-            txt.lines()
-                .filter(|l| l.starts_with("exec:"))
-                .map(String::from)
-                .collect()
+            let mut entries = Vec::new();
+            if let Ok(rd) = fs::read_dir(&log_file) {
+                let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for ep in paths {
+                    if let Ok(s) = fs::read_to_string(&ep) {
+                        let t = s.trim();
+                        if t.starts_with("exec:") {
+                            entries.push(t.to_string());
+                        }
+                    }
+                    let _ = fs::remove_file(&ep);
+                }
+            }
+            entries
         };
 
         let compare_dirs_zero_diff = |inc_out: &Path, cold_out: &Path| {
@@ -16499,7 +16520,7 @@ fn main() {
         };
 
         // 0. Initial Cold Build (v1)
-        let _ = fs::write(&log_file, b"");
+        let _ = take_execs();
         let mut b0 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped0 = run_build(&mut b0).expect("initial build v1");
         assert_eq!(stopped0, None);
