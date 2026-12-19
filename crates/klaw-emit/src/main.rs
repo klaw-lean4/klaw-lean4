@@ -294,4 +294,102 @@ mod tests {
         assert!(cs.starts_with("KLW_EMIT_CS_"));
         assert_ne!(lr, cs);
     }
+
+    #[test]
+    fn stage0_repro_emit_build_rs_truncation_quote_char_and_scope() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!("klaw_emit_stage0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let build_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+        let runner = tmp.join(format!("emit_build_runner{bin_ext}"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&build_rs)
+            .arg("-o")
+            .arg(&runner)
+            .status()
+            .expect("compile klaw-emit/build.rs");
+        assert!(status.success(), "klaw-emit/build.rs standalone compile failed");
+
+        let run_sigs = |dir: &Path| -> Result<(String, String, String), i32> {
+            let out = Command::new(&runner)
+                .env("CARGO_MANIFEST_DIR", dir)
+                .output()
+                .expect("run emit_build_runner");
+            if !out.status.success() {
+                return Err(out.status.code().unwrap_or(1));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let get = |k: &str| -> String {
+                stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&format!("cargo:rustc-env={k}=")))
+                    .expect(k)
+                    .to_string()
+            };
+            Ok((
+                get("KLAW_EMIT_CODE_SEM_HASH"),
+                get("KLAW_EMIT_LAWS_REFS_HASH"),
+                get("KLAW_EMIT_CHECKS_SHARDS_HASH"),
+            ))
+        };
+
+        // 반례 1 (INV-03): 필수 입력 파일 누락 시 빈 문자열 침묵 해싱 대신 실패해야 함
+        assert!(
+            run_sigs(&tmp).is_err(),
+            "missing source files must fail klaw-emit/build.rs"
+        );
+
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn l() -> u32 { 1 }\n").unwrap();
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn is_q(c: char) -> bool { c == '\"' }\n// comment A\n").unwrap();
+        std::fs::write(
+            tmp.join("src/checks.rs"),
+            "#[cfg(test)]\nfn r_typing() {}\npub fn emit_checks() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "const MAX_JOBS: usize = 1024;\nfn main() {}\n").unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname=\"klaw-emit\"\nversion=\"0.1.0\"\n").unwrap();
+
+        let (all1, lr1, cs1) = run_sigs(&tmp).expect("valid tree");
+
+        // 반례 2 (checks.rs:1101 재현): 중간 #[cfg(test)] 뒤 생산 코드 변경이 checks_shards 해시를 바꿔야 함
+        std::fs::write(
+            tmp.join("src/checks.rs"),
+            "#[cfg(test)]\nfn r_typing() {}\npub fn emit_checks() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        let (_, _, cs2) = run_sigs(&tmp).unwrap();
+        assert_ne!(cs1, cs2, "production code after #[cfg(test)] in checks.rs must update checks_shards hash");
+
+        // 반례 3 (pyval.rs 문자 리터럴 '\"' 재현): '\"' 뒤 주석 변경으로 laws_refs 해시가 흔들리면 안 됨
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn is_q(c: char) -> bool { c == '\"' }\n// comment B\n").unwrap();
+        let (_, lr2, _) = run_sigs(&tmp).unwrap();
+        assert_eq!(lr1, lr2, "comment change after `'\"'` char literal must not alter laws_refs hash");
+
+        // 반례 4: 토큰 경계 접힘 금지 (`a && b` vs `a & &b`)
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn f(a: bool, b: bool) -> bool { a && b }\n").unwrap();
+        let (_, lr_tok1, _) = run_sigs(&tmp).unwrap();
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn f(a: bool, b: bool) -> bool { a & &b }\n").unwrap();
+        let (_, lr_tok2, _) = run_sigs(&tmp).unwrap();
+        assert_ne!(lr_tok1, lr_tok2, "`&&` vs `& &` must produce distinct hashes");
+
+        // 반례 5: main.rs 의미 변경도 전체 code_sem_hash 에 반영되어야 함
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn l() -> u32 { 1 }\n").unwrap();
+        std::fs::write(tmp.join("src/pyval.rs"), "pub fn is_q(c: char) -> bool { c == '\"' }\n// comment A\n").unwrap();
+        std::fs::write(
+            tmp.join("src/checks.rs"),
+            "#[cfg(test)]\nfn r_typing() {}\npub fn emit_checks() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "const MAX_JOBS: usize = 512;\nfn main() {}\n").unwrap();
+        let (all2, _, _) = run_sigs(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_ne!(all1, all2, "src/main.rs semantic change must update KLAW_EMIT_CODE_SEM_HASH");
+    }
 }
