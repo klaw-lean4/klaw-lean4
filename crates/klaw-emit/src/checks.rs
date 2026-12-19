@@ -371,31 +371,46 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// epoch 기준 나노초(음수 가능). 시스템 시계가 epoch 이전이어도 값을 잃지 않는다(#929).
+fn epoch_nanos(t: std::time::SystemTime) -> i128 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
 /// 동시 실행 중인 앞 실행의 스테이징은 지우지 않는다. 소유 pid가 죽었거나,
 /// 만든 지 하루가 지난 항목(pid 재사용·형식 불명 포함)만 고아로 본다.
 fn stage_is_stale(name: &str, mtime: Option<std::time::SystemTime>) -> bool {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    const DAY: i128 = 24 * 60 * 60 * 1_000_000_000;
+    let now = epoch_nanos(std::time::SystemTime::now());
     if let Some((pid, time)) = stage_owner(name) {
         if !pid_alive(pid) {
             return true;
         }
-        match time {
-            StageTime::Parsed(nanos) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                return now.saturating_sub(nanos) > DAY.as_nanos();
+        // 시각 자리가 있는데 못 읽는 이름은 옛 형식과 구분한다. 살아 있는
+        // pid의 스테이징일 수 있으므로 mtime 하루 기준으로만 치운다.
+        // pid만 있는 옛 형식도 살아 있는 pid 의 동시 실행일 수 있으므로
+        // pid 생존만으로 고아라 하지 않고 mtime 하루 기준으로만 치운다(#875).
+        // 이름에 박힌 시각이 미래거나(시계 튐) 시스템 시계가 epoch 이전이라
+        // 지금 시각을 믿을 수 없으면 이름 시각으로 false 를 단정하지 않고
+        // 아래 mtime 기준으로 넘어간다(#929).
+        if let StageTime::Parsed(nanos) = time {
+            if let Ok(n) = i128::try_from(nanos) {
+                if now > 0 && n <= now {
+                    return now - n > DAY;
+                }
             }
-            // 시각 자리가 있는데 못 읽는 이름은 옛 형식과 구분한다. 살아 있는
-            // pid의 스테이징일 수 있으므로 mtime 하루 기준으로만 치운다.
-            StageTime::Malformed => {}
-            // pid만 있는 옛 형식도 살아 있는 pid 의 동시 실행일 수 있으므로
-            // pid 생존만으로 고아라 하지 않고 mtime 하루 기준으로만 치운다(#875).
-            StageTime::Missing => {}
         }
     }
-    mtime.map_or(false, |t| t.elapsed().map_or(false, |age| age > DAY))
+    match mtime {
+        Some(t) => {
+            // 미래 mtime 도 하루 넘게 어긋나면 고아를 영구히 살리지 않는다(#929).
+            let age = now - epoch_nanos(t);
+            age > DAY || age < -DAY
+        }
+        None => false,
+    }
 }
 
 /// 앞 실행이 강제 종료돼 남은 `Checks.stage-*` 고아를 치운다. 같은 출력
@@ -2746,5 +2761,38 @@ mod tests_903 {
         std::env::set_var(key, "yes");
         assert!(env_flag(key, false));
         std::env::remove_var(key);
+    }
+}
+
+#[cfg(test)]
+mod tests_929 {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn future_stage_time_falls_back_to_mtime_and_does_not_keep_orphans_forever() {
+        let day = 24 * 60 * 60u64;
+        let pid = std::process::id();
+        let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        // 이름에 박힌 시각이 미래여도 mtime 이 하루 넘게 지난 스테이징은 고아다.
+        let future_name = format!("Checks.stage-{pid}-{}-0", now_nanos + 10 * day as u128 * 1_000_000_000);
+        assert!(
+            stage_is_stale(&future_name, Some(SystemTime::now() - Duration::from_secs(2 * day))),
+            "미래 이름 시각이 오래된 mtime 스테이징을 영구히 살렸다"
+        );
+        // 방금 만든 동시 실행 스테이징은 미래 이름 시각이어도 지우지 않는다.
+        assert!(
+            !stage_is_stale(&future_name, Some(SystemTime::now() - Duration::from_secs(60))),
+            "살아 있는 동시 실행 스테이징을 지웠다"
+        );
+        // 아주 먼 미래 mtime 도 mtime 기준을 쓰는 이름(옛 형식)에서 고아로 본다.
+        let legacy_name = format!("Checks.stage-{pid}");
+        assert!(
+            stage_is_stale(&legacy_name, Some(SystemTime::now() + Duration::from_secs(10 * day))),
+            "미래 mtime 이 고아 스테이징을 영구히 살렸다"
+        );
+        // 지금 시각의 정상 스테이징은 남긴다.
+        let recent_name = format!("Checks.stage-{pid}-{now_nanos}-0");
+        assert!(!stage_is_stale(&recent_name, Some(SystemTime::now() - Duration::from_secs(60))));
     }
 }
