@@ -920,6 +920,12 @@ mod tests {
             "explicit invalid regex must be reported: {explicit_hits:?}"
         );
 
+        // 실행 환경에 KLAW_SENSITIVE_PATTERNS 가 설정돼 있으면 그 경로가 home 기본 경로보다
+        // 우선하므로(local_patterns), 패스된 home 대신 환경 파일을 읽는 것이 정상이다.
+        // 그때는 이 단언이 환경에 좌우되지 않도록 건너뛴다.
+        let env_patterns_set = std::env::var("KLAW_SENSITIVE_PATTERNS")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
         let passed_home_hits = check_in(
             "Bash",
             &serde_json::json!({ "command": "gh issue comment 1 --body 'clean'" }),
@@ -927,10 +933,12 @@ mod tests {
             &dir,
             None,
         );
-        assert!(
-            passed_home_hits.iter().any(|h| h.contains("정규식 오류")),
-            "check_in must read from passed home when not isolated: {passed_home_hits:?}"
-        );
+        if !env_patterns_set {
+            assert!(
+                passed_home_hits.iter().any(|h| h.contains("정규식 오류")),
+                "check_in must read from passed home when not isolated: {passed_home_hits:?}"
+            );
+        }
 
         let isolated_hits = with_isolated_local_patterns(|| {
             check_in(
