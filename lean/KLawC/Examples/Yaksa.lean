@@ -1,3 +1,4 @@
+import KLawC.Core.Readings
 import KLawC.Theories.Fit
 /-!
 # 실제 예: 약사법 제21조의2 제2항 (약국 양도 신고)
@@ -10,7 +11,7 @@ import KLawC.Theories.Fit
 파이프라인은 이 쌍을 C 등급(증인 상황에서 의무·금지 충돌)으로 올렸다. 아래는
   1. 원자를 독립으로 보면 정말 증인이 있다 (후보가 거짓 계산이 아님),
   2. '이 법에 적합'의 의미(같은 법의 금지 조건과 양립 불가)를 제약으로 넣으면
-     문법이 내는 **모든 읽기**에서, **모든 상황**에 대해 충돌이 없다,
+     아래에 열거한 비공집합 읽기 목록 `readings = [R1, R2]`의 **모든 읽기**에서, **모든 상황**에 대해 충돌이 없다 (#889),
 를 커널로 증명한다. 2 는 2^n 열거가 아니라 일반 정리 `fit_resolves_all` 로 닫힌다.
 
 원자: 0 신고를 받음 · 1 이 법에 적합 · 2 양수인이 약사 · 3 양수인이 한약사 · 4 제5조 각 호 해당
@@ -37,7 +38,10 @@ def readings : List (List Norm) := [R1, R2]
 theorem witness_R1 : ∃ b ∈ R1, clash A b (ofList [0, 1]) = true := ⟨B11, by simp [R1], by decide +kernel⟩
 theorem witness_R2 : ∃ b ∈ R2, clash A b (ofList [0, 1]) = true := ⟨B22, by simp [R2], by decide +kernel⟩
 
-/-- 2. 적합 제약 아래에서는 모든 읽기, 모든 상황, 모든 금지 규범에 대해 충돌이 없다. -/
+/-- 2. 적합 제약 아래에서는 비공집합 열거 읽기 목록 `readings`의 모든 읽기, 모든 상황, 모든 금지 규범에 대해 충돌이 없다. -/
+theorem readings_nonempty : readings ≠ [] :=
+  (KLawC.forall_of_allReadingsNonempty readings (fun _ => true) (by decide +kernel)).1
+
 theorem no_conflict_all_readings :
     ∀ bs ∈ readings, ∀ v : Val, sat (bs.map (fitClause 1)) v = true → ∀ b ∈ bs, clash A b v = false :=
   fun bs _ v hs => fit_resolves_all A bs 1 (by decide) v hs

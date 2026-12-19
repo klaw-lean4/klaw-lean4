@@ -81,6 +81,10 @@ def start (p : Day) (zeroHour : Bool) : Day :=
 def elapsedDay (p : Day) (n : Nat) (u : Span) : Day :=
   if n == 0 || !p.valid then ⟨0, 0, 0⟩ else succ (expiry (succ p) n u)
 
+/-- 제157조 단서(오전 영시 기산 `zeroHour`)를 매개변수로 받는 경과일 판정 (#889). -/
+def elapsedDayAt (p : Day) (n : Nat) (u : Span) (zeroHour : Bool) : Day :=
+  if n == 0 || !p.valid then ⟨0, 0, 0⟩ else succ (expiry (start p zeroHour) n u)
+
 /-- "p 부터 n 단위간": 기간의 말일. 초일 산입 여부는 읽기(`zeroHour`)로 남긴다. -/
 def lastDay (p : Day) (n : Nat) (u : Span) (zeroHour : Bool) : Day := expiry (start p zeroHour) n u
 
@@ -91,12 +95,15 @@ def before (x y : Day) : Bool :=
 
 /-! ## 일반 정리 -/
 
-theorem daysIn_ge (y m : Nat) (h1 : 1 ≤ m) (h2 : m ≤ 12) : 28 ≤ daysIn y m := by
+theorem daysIn_ge (y m : Nat) (hy : 1 ≤ y) (h1 : 1 ≤ m) (h2 : m ≤ 12) : 28 ≤ daysIn y m := by
+  have hy0 : (y == 0) = false := beq_false_of_ne (by omega)
   have : m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7 ∨ m = 8 ∨ m = 9 ∨ m = 10 ∨ m = 11 ∨ m = 12 := by omega
-  rcases this with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> simp only [daysIn] <;> (try split) <;> omega
+  rcases this with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> simp only [daysIn, hy0] <;> (try split) <;> omega
 
 theorem daysIn_out (y m : Nat) (h : m < 1 ∨ 12 < m) : daysIn y m = 0 := by
-  unfold daysIn; split <;> (try split) <;> simp_all <;> omega
+  unfold daysIn; split
+  · rfl
+  · split <;> (try split) <;> simp_all <;> omega
 
 theorem month_of_valid {x : Day} (h : x.valid = true) : 1 ≤ x.m ∧ x.m ≤ 12 := by
   unfold Day.valid Date.valid at h; simp at h
@@ -118,10 +125,11 @@ theorem succ_valid (x : Day) (h : x.valid = true) : (succ x).valid = true := by
     rw [e]; simp [Day.valid, Date.valid]; omega
   · by_cases hm : m < 12
     · have e : succ ⟨y, m, d⟩ = ⟨y, m + 1, 1⟩ := by simp [succ, hv, hd, hm]
-      have := daysIn_ge y (m + 1) (by omega) (by omega)
+      have := daysIn_ge y (m + 1) (by omega) (by omega) (by omega)
       rw [e]; simp [Day.valid, Date.valid]; omega
     · have e : succ ⟨y, m, d⟩ = ⟨y + 1, 1, 1⟩ := by simp [succ, hv, hd, hm]
-      rw [e]; simp [Day.valid, Date.valid, daysIn]
+      have hy1 : ((y + 1) == 0) = false := beq_false_of_ne (by omega)
+      rw [e]; simp [Day.valid, Date.valid, daysIn, hy1]
 
 /-- 전날 다음 날은 그 날이다(서기 1년 1월 1일 뒤의 날짜). -/
 theorem succ_pred (x : Day) (h : x.valid = true) (hy : 1 < x.y ∨ 1 < x.m ∨ 1 < x.d) : succ (pred x) = x := by
@@ -143,18 +151,19 @@ theorem succ_pred (x : Day) (h : x.valid = true) (hy : 1 < x.y ∨ 1 < x.m ∨ 1
     · have e1 : pred ⟨y, m, 1⟩ = ⟨y, m - 1, daysIn y (m - 1)⟩ := by simp [pred, hv, hm]
       rw [e1]
       have hm2 : m - 1 < 12 := by omega
-      have hge := daysIn_ge y (m - 1) (by omega) (by omega)
+      have hge := daysIn_ge y (m - 1) (by omega) (by omega) (by omega)
       have hvp : (⟨y, m - 1, daysIn y (m - 1)⟩ : Day).valid = true := by
         simp [Day.valid, Date.valid]; omega
       simp [succ, hvp, hm2]; omega
     · have hm1 : m = 1 := by omega
       subst hm1
       have hy1 : 1 < y := by omega
+      have hy0 : ((y - 1) == 0) = false := beq_false_of_ne (by omega)
       have e1 : pred ⟨y, 1, 1⟩ = ⟨y - 1, 12, 31⟩ := by simp [pred, hv, hy1]
       rw [e1]
+      have hdi : daysIn (y - 1) 12 = 31 := by simp [daysIn, hy0]
       have hvp : (⟨y - 1, 12, 31⟩ : Day).valid = true := by
-        simp [Day.valid, Date.valid, daysIn]; omega
-      have hdi : daysIn (y - 1) 12 = 31 := rfl
+        simp [Day.valid, Date.valid, hdi]; omega
       simp [succ, hvp, hdi]; omega
 
 theorem addDays_succ (n : Nat) (x : Day) : succ (addDays n x) = addDays n (succ x) := by
@@ -198,6 +207,24 @@ theorem elapsed_months_of_missing (p : Day) (n : Nat) (hn : 1 ≤ n) (hp : p.val
 /-- 연 단위는 12n 개월과 같다. -/
 theorem elapsed_years (p : Day) (n : Nat) : elapsedDay p n .years = elapsedDay p (12 * n) .months := by
   cases n <;> simp [elapsedDay, expiry]
+
+/-- 초일 불산입(`zeroHour = false`)일 때 `elapsedDayAt`은 `elapsedDay`와 일치한다 (#889). -/
+theorem elapsedDayAt_false (p : Day) (n : Nat) (u : Span) :
+    elapsedDayAt p n u false = elapsedDay p n u := by
+  by_cases hv : p.valid = true
+  · simp [elapsedDayAt, elapsedDay, start, hv]
+  · have hvf : p.valid = false := Bool.eq_false_iff.mpr hv
+    simp [elapsedDayAt, elapsedDay, hvf]
+
+/-- 오전 영시 기산(`zeroHour = true`) 일 단위 경과일은 기산일의 n일 뒤다 (#889). -/
+theorem elapsed_days_zeroHour (p : Day) (n : Nat) (hn : 1 ≤ n) (hv : p.valid = true) :
+    elapsedDayAt p n .days true = addDays n p := by
+  obtain ⟨k, rfl⟩ : ∃ k, n = k + 1 := ⟨n - 1, by omega⟩
+  simp [elapsedDayAt, start, expiry, hv, addDays_succ, addDays]
+
+example : elapsedDayAt ⟨2024, 1, 1⟩ 1 .days true = ⟨2024, 1, 2⟩ := by decide
+example : elapsedDayAt ⟨2024, 1, 1⟩ 1 .days false = ⟨2024, 1, 3⟩ := by decide
+example : elapsedDayAt ⟨2024, 1, 1⟩ 0 .days true = ⟨0, 0, 0⟩ := by decide
 
 /-! ## 계산 예 (손으로 확인한 값) -/
 
