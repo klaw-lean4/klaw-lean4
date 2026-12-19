@@ -42,6 +42,7 @@ structure State where
 inductive Change where
   | setTerm (n : Nat)
   | repeal128_2
+  | restore128_2
   deriving DecidableEq, Repr
 
 abbrev Amendment := List Change
@@ -50,7 +51,7 @@ inductive Reading where
   /-- 문언: 임기 조항을 실제로 바꾸는 개정만 "임기연장을 위한" 개정이다 -/
   | literal
   /-- 목적론: 제128조 제2항을 없애는 개정도 임기연장을 "위한" 것으로 보아, 제안 당시 대통령에게는 효력이 없다
-  (그 대통령은 계속 보호된다) -/
+  (그 대통령은 계속 보호된다. 단순화: 보호 목록 `shielded` 는 임기가 아니라 대통령 식별자에 영구 귀속된다) -/
   | purposive
   /-- 자기보호: 제128조 제2항은 자신의 삭제를 금지한다 (헌법개정의 한계) -/
   | selfProtecting
@@ -60,8 +61,11 @@ def applyConst (c : Const) : Amendment → Const
   | [] => c
   | .setTerm n :: rest => applyConst { c with term := n } rest
   | .repeal128_2 :: rest => applyConst { c with has128_2 := false } rest
+  | .restore128_2 :: rest => applyConst { c with has128_2 := true } rest
 
 def setsTerm? (a : Amendment) : Bool := a.any fun | .setTerm _ => true | _ => false
+
+def hasZeroTerm? (a : Amendment) : Bool := a.any fun | .setTerm 0 => true | _ => false
 
 def extends? (s : State) (a : Amendment) : Bool :=
   let c' := applyConst s.const a
@@ -73,8 +77,10 @@ def repeals? (a : Amendment) : Bool := a.contains .repeal128_2
 def forExtension (rd : Reading) (s : State) (a : Amendment) : Bool :=
   extends? s a || (rd == .purposive && repeals? a)
 
-/-- 개정 하나. 위법하면 `none`. 판단은 모두 **개정 전** 상태(`s`)로 한다. -/
+/-- 개정 하나. 위법하면 `none`. 판단은 모두 **개정 전** 상태(`s`)로 한다.
+임기 0년 개정(`setTerm 0`)은 허용하지 않는다. -/
 def amend (rd : Reading) (s : State) (a : Amendment) : Option State :=
+  if hasZeroTerm? a then none else
   if rd == .selfProtecting && s.const.has128_2 && repeals? a then none else
   let c' := applyConst s.const a
   let extInc := setsTerm? a && decide (s.incumbentTerm < c'.term)
@@ -82,11 +88,26 @@ def amend (rd : Reading) (s : State) (a : Amendment) : Option State :=
   let c'' := if rd == .purposive && s.const.has128_2 && repeals? a
              then { c' with shielded := s.incumbent :: c'.shielded } else c'
   some { const := c'', incumbent := s.incumbent,
-         incumbentTerm := if !setsTerm? a || blocked then s.incumbentTerm else c'.term }
+         incumbentTerm := if !setsTerm? a || (blocked && extInc) then s.incumbentTerm else c'.term }
 
+/-- 모든 단계가 성립해야 결과를 돌려주는 엄격한 일괄 적용. -/
 def amendAll (rd : Reading) (s : State) : List Amendment → Option State
   | [] => some s
   | a :: as => (amend rd s a).bind (amendAll rd · as)
+
+/-- 단계별로 확정하고, 처음 위법한 개정을 만나면 직전 확정 상태와 실패한 개정을 함께 돌려준다. -/
+def amendSteps (rd : Reading) (s : State) : List Amendment → State × Option Amendment
+  | [] => (s, none)
+  | a :: as =>
+    match amend rd s a with
+    | some s' => amendSteps rd s' as
+    | none => (s, some a)
+
+/-- 현직 대통령 교체: 새 대통령의 임기는 현재 헌법의 임기(`const.term`)를 따른다. -/
+def nextPresident (s : State) (newId : Nat) : State :=
+  { s with incumbent := newId, incumbentTerm := s.const.term }
+
+#guard KLaw.Text.c128_2.quote == "대통령의 임기연장 또는 중임변경을 위한 헌법개정은 그 헌법개정 제안 당시의 대통령에 대하여는 효력이 없다."
 
 /-- 1987년 헌법: 제128조 제2항 있음, 단임 5년. 현직 대통령 1번. -/
 def now : State := ⟨⟨true, 5, []⟩, 1, 5⟩
@@ -130,5 +151,22 @@ theorem extend_then_repeal_blocked : ∀ rd ∈ [Reading.literal, .purposive],
 /-- 한 개정안 안에서 순감축이면 연장 차단 대상이 아니다. -/
 theorem bundled_net_reduction :
     (amendAll .literal now [[.setTerm 8, .setTerm 4]]).map (·.incumbentTerm) = some 4 := by decide +kernel
+
+/-- 목적론 해석에서 폐지와 단축을 한 개정안에 묶어도, 단축은 연장이 아니므로 현직에게 그대로 적용된다. -/
+theorem purposive_bundled_shortening :
+    (amendAll .purposive now [[.repeal128_2, .setTerm 4]]).map (·.incumbentTerm) = some 4 := by decide
+
+/-- `amendSteps` 는 자기보호 해석에서 `[extend8, repeal]` 중 먼저 성립한 연장 개정을 소실시키지 않는다. -/
+theorem extend_then_repeal_selfProtecting_preserves :
+    let (s, err) := amendSteps .selfProtecting now [extend8, repeal]
+    s.const.term = 8 ∧ s.incumbentTerm = 5 ∧ err = some repeal := by decide
+
+/-- 목적론 해석에서 제128조 제2항을 폐지하고 임기를 연장한 뒤 다음 대통령으로 교체하면 늘어난 임기가 적용된다. -/
+theorem purposive_next_president_gets_extended :
+    ((amendAll .purposive now [repeal, extend8]).map (fun s => (nextPresident s 2).incumbentTerm)) = some 8 := by decide
+
+/-- 임기 0년 개정은 거부된다. -/
+theorem zero_term_rejected : ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
+    amend rd now [.setTerm 0] = none := by decide
 
 end KLaw.Amend

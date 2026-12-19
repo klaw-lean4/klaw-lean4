@@ -116,7 +116,12 @@ structure Tally where
   present : Nat
   yes : Nat
   electorate : Nat := 0
+  /-- 투표 참여 수(기권·무효·불참 등으로 재석 `present` 와 다를 수 있음). `none` 이면 `present` 와 같다고 본다. -/
+  voters? : Option Nat := none
   deriving DecidableEq, Repr
+
+/-- 실제 투표 참여 수. `voters?` 가 없으면 `present` 를 쓴다. -/
+def Tally.voters (t : Tally) : Nat := t.voters?.getD t.present
 
 def Basis.isNational : Basis → Bool
   | .electorate | .voters => true
@@ -131,15 +136,16 @@ def VoteRule.saneFor (r : VoteRule) (t : Tally) : Bool :=
     match r.attend with | some a => a.basis.isNational | none => false
   let usesEnr := !r.approve.basis.isNational ||
     match r.attend with | some a => !a.basis.isNational | none => false
-  decide (t.yes ≤ t.present) &&
-  (!usesNat || decide (t.present ≤ t.electorate)) &&
+  decide (t.yes ≤ t.voters) &&
+  decide (t.voters ≤ t.present) &&
+  (!usesNat || decide (t.voters ≤ t.electorate)) &&
   (!usesEnr || decide (t.present ≤ t.enrolled))
 
 def Tally.base (t : Tally) : Basis → Nat
   | .enrolled => t.enrolled
   | .present => t.present
   | .electorate => t.electorate
-  | .voters => t.present
+  | .voters => t.voters
 
 def Req.count (r : Req) (t : Tally) (v : Nat) : Bool := r.frac.meets (t.base r.basis) v
 
@@ -190,7 +196,7 @@ def outcome (rd : FailReading) (r : VoteRule) (t : Tally) : Outcome :=
   match rd with
   | .allRejected => .rejected
   | .attendVoid => if r.attendOk t then .rejected else .void
-  | .needVoid => if r.attendOk t && decide (r.needYes t ≤ t.present) then .rejected else .void
+  | .needVoid => if r.attendOk t && decide (r.needYes t ≤ t.voters) then .rejected else .void
 
 /-- `attendVoid` 에서 불성립인 표결은 `needVoid` 에서도 불성립이다. -/
 theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
@@ -211,6 +217,10 @@ theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
 #guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 100, 60, 0⟩
 #guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100⟩
 -- `needVoid`: 일반의결에서 출석(140)이 재적(300) 과반수에 미달하면 참여자 ≥ 필요 찬성(71)이어도 불성립
-#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 140, 60, 0⟩ == .void
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 140, 60, 0, none⟩ == .void
+-- 재석(200)과 투표(140)가 다른 일반의결: 출석 요건은 재석(200)으로 판정하고 찬성 101 > 100 이므로 가결
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 101, 0, some 140⟩ == .passed
+-- 불가능한 투표 수(투표 210 > 재석 200)는 가결되지 않음
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 200, 101, 0, some 210⟩
 
 end KLaw
