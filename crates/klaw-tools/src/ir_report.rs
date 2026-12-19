@@ -1368,8 +1368,9 @@ pub fn render(
         .flatten()
         .flatten()
         .any(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.strip_suffix(".md")
+            e.file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".md"))
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
                 .is_some_and(|d| d > day)
         });

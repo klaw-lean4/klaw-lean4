@@ -404,11 +404,15 @@ struct KnownRules {
 }
 
 impl KnownRules {
-    fn contains_key(&self, rule_name: &str) -> bool {
-        if let Some(n) = rule_name.strip_prefix("N:") {
+    /// find 가 "N:" 으로 시작하는 치환 규칙을 명사 규칙으로 오인하지 않도록
+    /// 이름 문자열이 아니라 find·noun 자체로 판정한다.
+    fn contains(&self, find: Option<&str>, noun: Option<&str>) -> bool {
+        if let Some(n) = noun {
             self.nouns.contains(n)
+        } else if let Some(f) = find {
+            self.rules.contains_key(f)
         } else {
-            self.rules.contains_key(rule_name)
+            false
         }
     }
 
@@ -568,6 +572,13 @@ fn run_gate(
             .map(str::to_string)
             .or_else(|| noun.map(|n| format!("N:{n}")))
             .unwrap_or_default();
+        // find="N:값" 치환 규칙과 noun="값" 명사 규칙이 중복 판정에서 충돌하지 않게
+        // 표시 이름과 별도로 이름공간을 나눈 키를 쓴다.
+        let seen_key = match (find, noun) {
+            (Some(f), _) => format!("F:{f}"),
+            (None, Some(n)) => format!("N:{n}"),
+            (None, None) => String::new(),
+        };
         let mut why = match (find, to, noun) {
             (Some(f), Some(t), None) => why_not_rule(f, t).map(str::to_string),
             (None, None, Some(n)) if is_hangul_word(n) => None,
@@ -579,10 +590,10 @@ fn run_gate(
             why = Some("규칙 형식 오류".to_string());
         }
         // 같은 규칙을 두 번 세지 않는다. 뒤에 온 같은 이름의 안은 받지 않는다.
-        if why.is_none() && !seen.insert(rule_name.clone()) {
+        if why.is_none() && !seen.insert(seen_key) {
             why = Some("같은 규칙이 이미 있음".to_string());
         }
-        if why.is_none() && known.contains_key(&rule_name) {
+        if why.is_none() && known.contains(find, noun) {
             // #915: 이미 받아들인 것과 같은 규칙이면 재실행으로 보고 받아들인다.
             // 같은 이름이라도 다른 치환이면 거부한다.
             if !known.same_as(find, to, noun) {
@@ -764,6 +775,24 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_915_known_rules_distinguishes_n_prefix_find_from_noun() {
+        let mut known = KnownRules::default();
+        known
+            .rules
+            .insert("N:값".to_string(), Some("N: 값".to_string()));
+        known.nouns.insert("값".to_string());
+        // 양성: "N:" 으로 시작하는 find 는 치환 규칙으로, noun 은 명사로 각각 찾는다.
+        assert!(known.contains(Some("N:값"), None));
+        assert!(known.contains(None, Some("값")));
+        assert!(known.same_as(Some("N:값"), Some("N: 값"), None));
+        // 음성 대조: 서로의 이름공간에서는 찾지 못하고, 다른 치환은 같은 규칙이 아니다.
+        assert!(!known.contains(Some("값"), None));
+        assert!(!known.contains(None, Some("N:값")));
+        assert!(!known.same_as(Some("N:값"), Some("다른 값"), None));
+        assert!(!known.contains(None, None));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("klaw_prop_{name}_{}", std::process::id()));
