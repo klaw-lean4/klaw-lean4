@@ -613,6 +613,27 @@ reset_state
     || { echo "unexpected term-ignoring timeout failure: ${failures[*]}"; exit 1; }
   assert_grandchild_dead "queue_check timeout" "$sub_tmp/timeout_gc.pid"
   unset check_job_timeout
+
+  # #917 대조(INV-03·10): SIGKILL 마감 뒤에도 그룹이 남으면 침묵 성공이 아니라
+  # 경고와 실패여야 하고, 그룹이 비면 성공이어야 한다. 실제 SIGKILL 생존 프로세스는
+  # 만들 수 없어 대기 판정을 주입해 가른다.
+  (
+    _check_kill_job() { :; }
+    _check_wait_group_gone() { return 1; }
+    if _check_terminate_group 424242 2>"$sub_tmp/term_survive.log"; then
+      echo "surviving group was reported as success"
+      exit 1
+    fi
+    grep -q 'SIGKILL 후에도' "$sub_tmp/term_survive.log" || {
+      echo "surviving group warning missing"
+      exit 1
+    }
+    _check_wait_group_gone() { return 0; }
+    _check_terminate_group 424242 || {
+      echo "gone group was reported as failure"
+      exit 1
+    }
+  ) || exit 1
 ) || exit 1
 
 echo "check runner mutations ok"

@@ -14,7 +14,10 @@ source "$ROOT/scripts/check_runner.sh"
 tmp_log=""
 cleanup_check() {
   local st=$?
-  abort_pending_checks
+  if ! abort_pending_checks; then
+    echo "ERROR: 백그라운드 검사 후손 정리 실패" >&2
+    [ "$st" -eq 0 ] && st=1
+  fi
   if [ -n "$tmp_log" ]; then
     if ! rm -f -- "$tmp_log"; then
       echo "ERROR: 임시 로그 삭제 실패: $tmp_log" >&2
