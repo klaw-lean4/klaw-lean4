@@ -1,5 +1,11 @@
 # rust/ — 파이프라인 단계의 Rust 판 (#180)
 
+> [!NOTE]
+> **역사 문서 (보존용)**: 이 문서는 저장소 분리와 Python 파이프라인 퇴역 이전(`2026-12-09` 스냅샷 기준)의 Python→Rust 이관 기록입니다.
+> 현재 `ksem/*.py`, `scripts/compare_build.py`, `tests/test_rust_pipeline.py`, `rust/` 경로는 더 이상 존재하지 않으며,
+> 허브 크레이트는 `crates/{klaw-build,klaw-emit,klaw-tools}`에 있고 개별 단계 크레이트는 분할 저장소(`klaw-ingest`, `klaw-parser`, `klaw-verify`, `klaw-store`)로 이관되었습니다.
+> 현행 빌드·검증 절차는 루트 [`README.md`](../README.md)와 [`docs/DEVELOPER.md`](DEVELOPER.md)를 참고하세요.
+
 크레이트마다 파이썬 단계 하나를 바이트까지 같은 출력으로 옮깁니다. 크레이트별 쓰임과 견준 결과는 각 `README.md` 에 있습니다.
 
 | 단계 (`ksem/klawc.py`) | 크레이트 | 파이썬 |

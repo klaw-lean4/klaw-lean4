@@ -1,7 +1,13 @@
-# klaw-build — `klawc.py all` 의 구동기 (#180)
+# klaw-build — 순수 Rust 파이프라인 구동기 (#180)
 
-`python3 ksem/klawc.py all …` 을 `KLAW_RUST=all` 로 돌린 것과 같은 출력을 내는 Rust 실행 파일입니다.
-단계 함수는 이미 `rust/` 의 실행 파일들이 맡고 있으므로, 여기서 옮긴 것은 그 사이의 이음입니다.
+> [!NOTE]
+> 이 저장소에서 Python 파이프라인(`ksem/*.py`, `klaw_build_py.py`, `scripts/compare_build.py`, `tests/test_rust_pipeline.py`)은 퇴역했습니다.
+> 현재 이 크레이트는 `crates/klaw-build`에 있으며, `cargo build --release -p klaw-build`로 빌드합니다.
+> 아래의 Python 비교 기록과 경로(`ksem/klawc.py`, `rust/klaw-build/`)는 이관 당시(`#180`)의 설계·동등성 근거를 보존한 역사 설명입니다.
+> 현행 바이너리 CLI 도움말과 인자 파서는 호환성을 위해 `--python`, `--ksem`, `--doc`, `--trty`, `--parse-cache`, `--parse-cache-readonly`, `--files-sha` 플래그를 계속 수용합니다(`src/main.rs`).
+
+`python3 ksem/klawc.py all …` 을 `KLAW_RUST=all` 로 돌린 것과 같은 출력을 내던 설계에서 출발한 순수 Rust 실행 파일입니다.
+단계 함수는 분할 저장소(`klaw-ingest`, `klaw-parser`, `klaw-verify`)에서 빌드된 실행 파일들이 맡고 있으며, 이 크레이트가 그 사이의 DAG 실행과 캐시를 오케스트레이션합니다.
 목표는 메모리: 파이썬 구동기는 모든 법령(`b.laws`), 파싱 캐시, 인용, 유형 검사 행 등을 주 프로세스에 올려
 전체 빌드에서 주 프로세스가 8 GB(법률+행정규칙)·12 GB(자치법규)까지 컸습니다. 이 구동기는 법령을 한 번에 하나씩만 읽습니다.
 
@@ -54,17 +60,13 @@
 ## 쓰기
 
 ```bash
-source ~/.cargo/env
-for c in klaw-xml klaw-resolve klaw-check klaw-emit klaw-tables klaw-num klaw-rec klaw-norm klaw-sem klaw-build; do (cd rust/$c && cargo build --release -j 2); done
-rust/klaw-build/target/release/klaw-build all --raw DIR[,DIR] --out OUT [--context DIR] [--jobs N] [--incremental] \
-    [--no-lean] [--no-sem] [--part N/K] [--detc DIR] [--date YYYYMMDD] [--python python3] [--ksem ksem]
+cargo build --release -p klaw-build
+target/release/klaw-build all --raw DIR[,DIR] --out OUT [--context DIR] [--jobs N] [--incremental] \
+    [--no-lean] [--no-sem] [--part N/K] [--detc DIR] [--date YYYYMMDD]
 ```
 
-- 인자는 `klawc.py all` 과 같습니다. `--python` 은 파이썬 조각을 돌릴 해석기(기본 `python3`; kiwipiepy 가 사용자 site 에 있으므로
-  `-I` 를 붙이지 않습니다. 붙이면 명사구 층이 꺼진 빌드가 되고, 파이썬 빌드도 그렇습니다), `--ksem` 은 `ksem/` 디렉터리(기본: 저장소의 것).
-- 실행 파일은 `rust/<크레이트>/target/release/` 에서 찾고(`KLAW_RUST_ROOT` 로 바꿀 수 있음), 하나라도 없으면 멈춥니다.
-- `kbuild.py full` 은 `KLAW_RUST` 에 `all` 이 있고 이 실행 파일이 있으면 `klawc.py all` 대신 이것을 부릅니다.
-  `KLAW_DRIVER=rust` 는 늘(없으면 멈춤), `KLAW_DRIVER=python` 은 쓰지 않음. `build_status.json` 의 `cmd` 에 어느 쪽인지 남습니다.
+- 외부 단계 실행 파일(`klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-rec`, `klaw-norm`, `klaw-sem` 등)은 같은 바이너리 디렉터리 또는 `KLAW_RUST_ROOT`에서 찾습니다.
+- 빌드 출력 비교는 `klaw-tools compare-build OLD_OUT NEW_OUT`를 사용합니다.
 
 ## 파싱 캐시 (`_parse_cache.pkl`)
 

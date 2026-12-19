@@ -1,7 +1,11 @@
 # klaw-emit
 
-`ksem/klawc.py` 의 4단계 emit(구조 Lean 모듈 생성)과, 7단계 검사용 Lean(`ksem/ksemcheck.py` `emit_checks`),
-샤드 묶기(`ksem/klawc.py` `stage_shards`)를 Rust 로 옮긴 것입니다 (#180). 뒤의 둘은 아래 "검사 Lean 과 샤드" 절에 있습니다.
+> [!NOTE]
+> 이 저장소에서 Python 파이프라인(`ksem/klawc.py`, `ksem/ksemcheck.py`, `rust/klaw-emit/compare*.py`)은 퇴역했습니다.
+> 현재 이 크레이트는 `crates/klaw-emit`에 있으며, `cargo build --release -p klaw-emit`으로 빌드합니다.
+> 아래의 Python 비교 절과 경로는 이관 당시(`#180`)의 바이트 동등성 검증 기록을 보존한 역사 설명입니다.
+
+구조 Lean 모듈 생성(4단계 emit), 검사용 Lean(7단계 `checks`), 샤드 묶기(`shards`)를 수행하는 순수 Rust 크레이트입니다 (#180).
 같은 입력이면 파이썬과 **바이트까지 같은 파일**을 쓰고, 내용이 같은 파일은 **건드리지 않습니다**
 (`write_if_changed`: mtime·inode 그대로. lake 증분 빌드가 기대는 성질). 결정적 코드만 씁니다.
 
@@ -24,8 +28,7 @@
 ## 쓰기
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-emit && cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
+cargo build --release -p klaw-emit
 target/release/klaw-emit --laws laws.jsonl --refs refs.jsonl --faults faults.jsonl --out OUT \
     [--kernel lean/KLawC] [--jobs N] [--mods FILE]
 ```
