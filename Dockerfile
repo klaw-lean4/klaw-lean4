@@ -2,8 +2,9 @@
 # 빌드:   docker build -t klaw-lean4 .
 # 검사:   docker run --rm klaw-lean4 bash scripts/check.sh
 # 실데이터: docker run --rm -v <스냅샷 디렉터리>:/snap:ro -v <출력 디렉터리>:/out klaw-lean4 \
-#             rust/target/release/klaw-build full --snap /snap --out /out --jobs 4 --lake --detc
-FROM ubuntu:24.04
+#             target/release/klaw-build full --snap /snap --out /out --jobs 4 --lake --detc
+# 베이스 이미지는 다이제스트로 고정한다 (#921). 올릴 때는 다이제스트를 함께 바꾼다(Dependabot docker).
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -21,6 +22,7 @@ RUN apt-get update \
 WORKDIR /opt/klaw
 
 # 툴체인을 먼저 깔아 소스만 바뀔 때 층을 다시 쓰게 함
+COPY rust-toolchain.toml rust-toolchain.toml
 COPY lean/lean-toolchain lean/lean-toolchain
 COPY pilot/lean-toolchain pilot/lean-toolchain
 COPY scripts/install.sh scripts/install.sh
