@@ -28,6 +28,7 @@ mod ir_metrics;
 mod ir_report;
 mod make_brand;
 mod mention_audit;
+mod migrate_cache;
 mod mutation_survey;
 mod propose_norm_rules;
 mod readme_sync;
@@ -103,6 +104,7 @@ fn main() -> ExitCode {
         "mention-audit" => mention_audit::run(rest),
         "corpus-summary" => corpus_summary::run(rest),
         "compare-build" => compare_build::run(rest),
+        "migrate-cache" => migrate_cache::run(rest),
         "make-brand" => make_brand::run(rest),
         "render-review" => render_review::run(rest),
         "ir-findings" => ir_findings::run(rest),
