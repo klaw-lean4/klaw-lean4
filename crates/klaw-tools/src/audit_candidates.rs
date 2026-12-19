@@ -1544,10 +1544,13 @@ pub fn run(args: &[String]) -> i32 {
 /// 여러 출력 파일을 고유 임시 파일에 먼저 다 쓴 뒤 한 번에 이름을 바꾼다.
 fn write_outputs_atomic(out_dir: &Path, outputs: &[(&str, &str)]) -> Result<(), String> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut temps: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len());
     for (i, (name, body)) in outputs.iter().enumerate() {
         let target = out_dir.join(name);
-        let tmp = out_dir.join(format!(".{name}.{}.{i}.tmp", std::process::id()));
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = out_dir.join(format!(".{name}.{}.{i}.{seq}.tmp", std::process::id()));
         let res = (|| -> std::io::Result<()> {
             let mut f = fs::OpenOptions::new()
                 .write(true)

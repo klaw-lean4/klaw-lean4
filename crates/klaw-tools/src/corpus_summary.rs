@@ -928,7 +928,7 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                         missing
                             .iter()
                             .take(5)
-                            .map(|x| scrub_str(x.as_str()))
+                            .map(|x| scrub_str(x))
                             .collect::<Vec<_>>()
                             .join(", ")
                     ));
@@ -939,7 +939,7 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                         extra
                             .iter()
                             .take(5)
-                            .map(|x| scrub_str(x.as_str()))
+                            .map(|x| scrub_str(x))
                             .collect::<Vec<_>>()
                             .join(", ")
                     ));
