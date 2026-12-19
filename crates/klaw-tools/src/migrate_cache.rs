@@ -163,4 +163,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn stage0_repro_migrate_cache_rejects_empty_and_matches_v2_merkle_schema() {
+        let empty_root = std::env::temp_dir().join(format!("klaw_migrate_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty_root);
+        fs::create_dir_all(&empty_root).unwrap();
+
+        // 반례 1 (INV-03): 마이그레이션 대상 파일이 총 0건이면 종료 코드 0 으로 침묵 통과하면 안 됨
+        let empty_code = run(&["--build".into(), empty_root.to_string_lossy().into_owned()]);
+        let _ = fs::remove_dir_all(&empty_root);
+        assert_ne!(empty_code, 0, "0-file migrate-cache must fail instead of vacuous exit 0");
+
+        // 반례 2 (교차 스키마 계약): klaw-verify#41 / klaw-store#20 과 호환되는 `_merkle_root` 푸터 및 `_` 접두 메타 제외 필수
+        let root = std::env::temp_dir().join(format!("klaw_migrate_schema_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sem")).unwrap();
+        fs::create_dir_all(root.join("shards")).unwrap();
+        fs::write(root.join("sem/001.jsonl"), "{\"_meta\":true}\n{\"k\":1}\n").unwrap();
+        fs::write(root.join("sem/_other_meta.jsonl"), "{\"ignore\":true}\n").unwrap();
+        fs::write(root.join("shards/norm-0.jsonl"), "{\"n\":1}\n").unwrap();
+
+        assert_eq!(run(&["--build".into(), root.to_string_lossy().into_owned()]), 0);
+        let sem_raw = fs::read_to_string(root.join("sem/_manifest.jsonl")).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !sem_raw.contains("_other_meta.jsonl"),
+            "`_`-prefixed meta jsonl must be excluded from sem/_manifest.jsonl"
+        );
+        let last = sem_raw.lines().last().expect("non-empty manifest");
+        let v: serde_json::Value = serde_json::from_str(last).expect("valid JSON footer");
+        assert!(
+            v.get("_merkle_root").and_then(|m| m.as_str()).is_some_and(|s| s.len() == 64),
+            "sem/_manifest.jsonl must end with 64-hex `_merkle_root` footer for klaw-store compatibility: {last}"
+        );
+    }
 }

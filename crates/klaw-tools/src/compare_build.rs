@@ -864,4 +864,45 @@ mod review990_tests {
         assert_eq!(rc, 0);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage0_repro_strict_bytes_detects_symlink_targets_and_unreadable_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("klaw_cb_stage0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("same.jsonl"), "{\"ok\":1}\n").unwrap();
+        fs::write(b.join("same.jsonl"), "{\"ok\":1}\n").unwrap();
+
+        // 반례 1: 심볼릭 링크 대상이 다르면 strict-bytes 도 차이로 보고해야 함
+        symlink("target_a", a.join("latest")).unwrap();
+        symlink("target_b", b.join("latest")).unwrap();
+        let (_, bad_link) = compare_strict_bytes(&a, &b);
+        assert!(
+            !bad_link.is_empty(),
+            "strict-bytes must not report SAME when symlink targets differ"
+        );
+        fs::remove_file(a.join("latest")).unwrap();
+        fs::remove_file(b.join("latest")).unwrap();
+
+        // 반례 2: 읽을 수 없는 하위 디렉터리(walk problems)를 무시하고 SAME 으로 통과하면 안 됨
+        fs::create_dir_all(a.join("locked")).unwrap();
+        fs::create_dir_all(b.join("locked")).unwrap();
+        fs::write(a.join("locked/secret.txt"), "A").unwrap();
+        fs::write(b.join("locked/secret.txt"), "B").unwrap();
+        fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let (_, bad_perm) = compare_strict_bytes(&a, &b);
+        fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            !bad_perm.is_empty(),
+            "strict-bytes must report unreadable subdirectories instead of vacuous SAME"
+        );
+    }
 }
