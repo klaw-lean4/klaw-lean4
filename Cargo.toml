@@ -1,3 +1,27 @@
 [workspace]
 members = ["crates/*"]
 resolver = "2"
+
+# 의존성 버전과 피처는 이 파일 한 곳에서 정한다 (#806, #921).
+# 크레이트마다 따로 적으면 워크스페이스 전체 빌드와 `-p <크레이트>` 빌드에서 피처 통합 결과가
+# 달라져, 같은 소스가 빌드 경로에 따라 다른 JSON·정규식 의미로 빌드된다.
+[workspace.dependencies]
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+klaw-norm = { git = "https://github.com/klaw-lean4/klaw-verify", tag = "v0.1.0" }
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+chrono = "0.4"
+flate2 = "1"
+indexmap = { version = "2", features = ["serde"] }
+md-5 = "0.10"
+rayon = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+sha2 = "0.10"
+
+# 검사(`cargo test`, debug 프로필)와 릴리스 바이너리의 산술·단언 의미를 같게 둔다 (#806, #921).
+# 이 값이 없으면 정수 오버플로가 릴리스에서만 조용히 랩되고 `debug_assert!` 가 사라져,
+# 시험에서 드러나는 결함이 배포물에서는 침묵 통과한다.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
