@@ -543,16 +543,17 @@ fn resolve_entries(cat: &Catalog, rec: &Value) -> Resolved {
     };
     pool.retain(|r| r.path.is_file());
     pool.sort_by(|a, b| {
-        let rank = |e: &CatEntry| {
-            if !law_id.is_empty() && canon_id(&e.law_id) == canon_id(&law_id) {
-                0
-            } else {
-                1
-            }
-        };
-        (rank(a), &a.cat, &a.serial).cmp(&(rank(b), &b.cat, &b.serial))
+        let rank = |e: &CatEntry| if !law_id.is_empty() && canon_id(&e.law_id) == canon_id(&law_id) { 0 } else { 1 };
+        (rank(a), &a.cat)
+            .cmp(&(rank(b), &b.cat))
+            .then_with(|| crate::ir_metrics::natural_cmp(&a.serial, &b.serial))
+            .then_with(|| a.path.cmp(&b.path))
     });
-    pool.dedup_by(|a, b| a.path == b.path);
+    // `dedup_by` 는 인접한 중복만 지우고, 같은 경로도 law_id 일치 여부로 rank 가 갈려
+    // 사이에 다른 후보가 끼면 중복이 남아 상한을 차지했다(#929). 경로별로 정렬 뒤
+    // 먼저 나온(=순위가 높은) 항목 하나만 남긴다.
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    pool.retain(|e| seen_paths.insert(e.path.clone()));
     Resolved {
         entries: pool,
         id_mismatch: mismatch,
@@ -862,7 +863,7 @@ fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &V
             t
         }
     };
-    let mut best = json!({"status": "missing", "ratio": 0.0, "scope": "", "law": name, "art": art});
+    let mut best: Option<(u8, Value)> = None;
     let mut parsed_any = false;
     let mut mismatch_any = false;
     for r in res.entries.iter().take(MAX_ENTRIES_PER_SIDE) {
@@ -888,7 +889,9 @@ fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &V
                         ScopeMiss::Item => "item_not_found",
                         ScopeMiss::Invalid => "art_invalid",
                     };
-                    best = json!({
+                    // 라벨이 가리키는 범위가 이 후보 원문에 없다. 범위를 맞춘 다른 후보의
+                    // `missing` 을 이 판정이 덮지 않도록 우선순위(2 > 1)를 둔다(#929).
+                    let cur = json!({
                         "status": status,
                         "ratio": 0.0,
                         "scope": "",
@@ -897,6 +900,9 @@ fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &V
                         "matched_law": law.name,
                         "matched_serial": r.serial,
                     });
+                    if best.as_ref().map_or(true, |(rank, _)| 1 > *rank) {
+                        best = Some((1, cur));
+                    }
                     continue;
                 }
             }
@@ -914,7 +920,9 @@ fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &V
         if st == "exact" {
             return cur;
         }
-        best = cur;
+        if best.as_ref().map_or(true, |(rank, _)| 2 > *rank) {
+            best = Some((2, cur));
+        }
     }
     if !parsed_any {
         if mismatch_any {
@@ -922,7 +930,8 @@ fn verify_side(cat: &Catalog, cache: &mut HashMap<PathBuf, Option<Law>>, rec: &V
         }
         return json!({"status": "source_unreadable", "law": name, "art": art});
     }
-    best
+    best.map(|(_, v)| v)
+        .unwrap_or_else(|| json!({"status": "missing", "ratio": 0.0, "scope": "", "law": name, "art": art}))
 }
 
 fn art_code_value(v: Option<&Value>) -> Option<i64> {
@@ -2185,6 +2194,84 @@ mod tests {
         assert_eq!(files.len(), 1, "같은 파일을 두 번 세지 않는다: {files:?}");
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn pool_dedups_non_adjacent_same_path_and_sorts_serial_numerically_929() {
+        // 같은 이름·시리얼이 다른 law_id 로 중복된 카탈로그: rank 가 갈려 같은 경로가 떨어져 있었다.
+        let snap = tmp("snap_929_dedup");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
+        fs::write(snap.join("law/body/2.xml"), LAW_A).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            concat!(
+                "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+                "{\"law_id\":\"000001\",\"serial\":\"2\",\"name\":\"시험법\"}\n",
+                "{\"law_id\":\"000009\",\"serial\":\"1\",\"name\":\"시험법\"}\n",
+                "{\"law_id\":\"000009\",\"serial\":\"2\",\"name\":\"시험법\"}\n",
+            ),
+        )
+        .unwrap();
+        let cat = load_catalog(&snap).unwrap();
+        let res = resolve_entries(&cat, &json!({"law_name": "시험법", "law_id": "000001"}));
+        assert_eq!(
+            res.entries.len(),
+            2,
+            "중복 경로가 남았다: {:?}",
+            res.entries.iter().map(|e| (&e.serial, &e.law_id)).collect::<Vec<_>>()
+        );
+        assert!(res.entries.iter().all(|e| e.law_id == "000001"));
+        // law_id 가 없으면 serial 을 숫자로 비교한다(10 이 2 보다 뒤).
+        let snap2 = tmp("snap_929_serial");
+        fs::create_dir_all(snap2.join("law/body")).unwrap();
+        fs::write(snap2.join("law/body/2.xml"), LAW_A).unwrap();
+        fs::write(snap2.join("law/body/10.xml"), LAW_A).unwrap();
+        fs::write(
+            snap2.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000002\",\"serial\":\"2\",\"name\":\"시험법\"}\n{\"law_id\":\"000010\",\"serial\":\"10\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
+        let cat2 = load_catalog(&snap2).unwrap();
+        let res2 = resolve_entries(&cat2, &json!({"law_name": "시험법"}));
+        let serials: Vec<&str> = res2.entries.iter().map(|e| e.serial.as_str()).collect();
+        assert_eq!(serials, vec!["2", "10"], "serial 을 문자열로 정렬했다");
+    }
+
+    #[test]
+    fn verify_side_keeps_missing_over_later_article_not_found_929() {
+        let snap = tmp("snap_929_vs");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(snap.join("law/body/1.xml"), LAW_A).unwrap();
+        // 두 번째 동명 법령에는 제4조가 없다.
+        let law_b = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령 법령키="0002">
+<기본정보><법령ID>000002</법령ID><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20260101</시행일자></기본정보>
+<조문>
+<조문단위 조문키="0001001"><조문번호>1</조문번호><조문여부>조문</조문여부><조문제목>목적</조문제목><조문내용>제1조(목적) 이 법은 시험을 목적으로 한다.</조문내용></조문단위>
+<조문단위 조문키="0002001"><조문번호>2</조문번호><조문여부>조문</조문여부><조문제목>신청</조문제목><조문내용>제2조(신청) 신청의 절차는 대통령령으로 정한다.</조문내용></조문단위>
+</조문>
+</법령>
+"#;
+        fs::write(snap.join("law/body/2.xml"), law_b).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"시험법\"}\n{\"law_id\":\"000002\",\"serial\":\"2\",\"name\":\"시험법\"}\n",
+        )
+        .unwrap();
+        let cat = load_catalog(&snap).unwrap();
+        let mut cache = HashMap::new();
+        let rec = json!({"law_name": "시험법", "art": "제4조", "text": "원문에 전혀 없는 인용문입니다"});
+        let v = verify_side(&cat, &mut cache, &rec);
+        assert_eq!(
+            v["status"], "missing",
+            "뒤 후보의 article_not_found 가 앞 후보의 missing 을 덮었다: {v}"
+        );
+        // 어느 후보에도 없는 조문이면 article_not_found 그대로다.
+        let rec2 = json!({"law_name": "시험법", "art": "제99조", "text": "원문에 전혀 없는 인용문입니다"});
+        let v2 = verify_side(&cat, &mut cache, &rec2);
+        assert_eq!(v2["status"], "article_not_found", "{v2}");
+    }
+
     fn nfd(s: &str) -> String {
         let mut out = String::new();
         for c in s.chars() {

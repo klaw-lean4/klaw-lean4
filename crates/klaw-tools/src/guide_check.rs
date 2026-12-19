@@ -582,11 +582,14 @@ pub fn load_chapters(root: &Path) -> (BTreeMap<String, Vec<Chapter>>, Vec<String
                 errors.push(format!("{rel}: 머리말 필수 칸 없음 {missing:?}"));
                 continue;
             }
-            let unknown: Vec<&str> = meta
+            // HashMap 순회 순서를 그대로 오류에 쓰면 알 수 없는 칸이 둘 이상일 때
+            // 메시지 순서가 실행마다 바뀐다(#929).
+            let mut unknown: Vec<&str> = meta
                 .keys()
                 .map(String::as_str)
                 .filter(|k| !REQUIRED.contains(k))
                 .collect();
+            unknown.sort_unstable();
             if !unknown.is_empty() {
                 errors.push(format!("{rel}: 머리말에 알 수 없는 칸 {unknown:?}"));
             }
@@ -2461,6 +2464,25 @@ mod tests {
             errors.iter().any(|e| e.contains("알 수 없는 칸")),
             "알 수 없는 키가 통과함: {errors:?}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_front_matter_keys_are_reported_in_sorted_order_929() {
+        let root = valid_root("929-fm-unknown");
+        let p = root.join("docs/guide/ko/01-intro.md");
+        let base = chapter_text("intro", 1, "ko", "소개", "2026-12-10", "abcdef123456", &["README.md"]);
+        fs::write(
+            &p,
+            base.replace("keywords:", "zeta: 1\nalpha: 2\nmid: 3\nkeywords:"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        let msg = errors
+            .iter()
+            .find(|e| e.contains("알 수 없는 칸"))
+            .expect("오류 없음");
+        assert!(msg.contains("[\"alpha\", \"mid\", \"zeta\"]"), "정렬되지 않음: {msg}");
         let _ = fs::remove_dir_all(&root);
     }
 
