@@ -4,15 +4,16 @@ order: 90
 lang: ko
 title: 용어집
 summary: 법령, 논리·수학, Lean·검증, 컴파일러·klaw 네 영역의 용어를 쉬운 한 줄 뜻과 영어 표기, 관련 장 번호와 함께 가나다순으로 모았습니다.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - docs/RIGOR.md
   - README.md
   - AGENTS.md
-  - rust/klaw-build/src/main.rs
+  - crates/klaw-build/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Refs.lean
+  - scripts/check.sh
 keywords:
   - 용어집
   - glossary
@@ -77,15 +78,15 @@ keywords:
 | **공리** | axiom | 증명 없이 참으로 받아들이는 출발 명제. klaw는 표준 공리 3개만 허용 | 5장, 11장 |
 | **공리 감사** | axiom audit (`#audit_axioms`) | 모든 선언이 허용된 표준 공리만 쓰는지 빌드 중에 확인하는 절차 | 5장, 11장 |
 | **구조적 재귀** | structural recursion | 입력 구조를 한 단계씩 줄이며 도는 재귀. 커널 `decide`가 펼칠 수 있음 | 5장 |
-| **금지 토큰** | banned tokens | `sorry`, `admit`, `native_decide`, `axiom`, `partial def` 등 사용 금지 단어 | 5장, 15장 |
+| **금지 토큰** | banned tokens | `check.sh`가 `lean/KLawC/`에서 막는 `axiom`·`opaque` 선언, `sorry`, `admit`, `implemented_by` | 5장, 11장, 15장 |
 | **신뢰 기반** | TCB (trusted computing base) | 도구의 결론이 맞으려면 반드시 믿어야 하는 최소 부분 | 5장, 15장 |
 | **일반 정리** | general theorem | 사례마다 계산하지 않고, 성질을 한 번 증명해 두고 적용만 하는 정리 | 4장, 5장, 11장 |
 | **커널** | kernel | 증명의 모든 단계를 마지막으로 확인하는 Lean의 작고 단순한 핵심 | 5장 |
 | **커버리지** | coverage | 전체 문장·인용 가운데 도구가 읽거나 해석하는 데 성공한 비율 | 8장, 13장 |
-| **N-버전 교차 검증** | N-version cross-check | 독립된 두 구현(`ksem/`과 `compiler/`)을 같은 입력에 돌려 차이를 보는 검증 | 6장, 7장 |
+| **골든 벡터** | golden vectors | `klaw-spec` 계약의 기준 입출력 쌍. 단계 구현이 계약과 같은 결과를 내는지 대조 | 6장, 15장, 16장 |
 | **decide** | kernel decision tactic | 참·거짓을 계산할 수 있는 진술을 커널이 직접 계산해 증명하는 방법 | 5장 |
-| **leanchecker** | `leanchecker --fresh` | 빌드된 `.olean`을 커널에 처음부터 다시 넣어 확인하는 CI 검사기 | 5장, 15장 |
-| **opaque** | uninterpreted constant | 커널이 내부 정의를 펼치지 않는 상수. `Core/OpenTexture.lean`에서만 허용 | 4장, 11장 |
+| **leanchecker** | `leanchecker --fresh` | 빌드된 `.olean`을 커널에 처음부터 다시 넣어 확인하는 검사기. CI `kernel-replay` 작업만 수행 | 5장, 15장 |
+| **opaque** | uninterpreted constant | 커널이 내부 정의를 펼치지 않는 상수. 지금 `check.sh`는 `lean/KLawC/` 전체에서 선언을 막음(예외 없음) | 4장, 11장 |
 | **sorry / native_decide** | — | 증명을 건너뛰거나 컴파일러를 믿어 버리는 Lean 기능. klaw에서는 금지 | 5장 |
 
 ## 4. 컴파일러·klaw 용어
@@ -97,19 +98,19 @@ keywords:
 | **도달 정의** | reaching definitions | 어떤 정의가 본문의 어느 사용 지점까지 닿는지 추적하는 분석 | 8장, 18장 |
 | **렉서** | lexer | 글자 열을 의미 있는 토큰(인용, 조사, 술어 등)으로 나누는 단계 | 8장 |
 | **링커** | linker (`resolve`) | 인용 문구("같은 법 제7조" 등)를 실제 조문 주소로 연결하는 단계 | 6장, 7장 |
-| **명사구 층** | noun-phrase layer (`knp.py`) | Kiwi 형태소 + CYK 문법으로 주체·대상 명사구 구조를 분석하는 층 | 8장 |
+| **명사구 층** | noun-phrase layer | 형태소 분석 + CYK 문법으로 주체·대상 명사구 구조를 분석하는 층 (`klaw-parser` 소유) | 8장, 18장 |
 | **문맥 자유 문법** | CFG | "왼쪽 기호는 오른쪽 기호 열로 바꿀 수 있다"는 규칙 모음 | 8장 |
-| **버킷 / 샤드** | bucket / shard | 수만 개의 법령·체크를 24·12·400개 단위로 묶어 빌드 부담을 줄이는 파일 단위 | 12장 |
+| **버킷 / 샤드** | bucket / shard | 법령·인용을 128개 해시 버킷으로, 생성 모듈을 400개 단위 샤드(`S000.lean` …)로 묶어 빌드 부담을 줄이는 파일 단위 | 12장 |
 | **세분도** | granularity | 규범의 주체·행위·대상·조건·기간·금액이 구조로 잡힌 정밀한 정도 | 8장, 15장 |
-| **술어 규칙표** | `PRED_RULES` | 문장 끝 꼴을 양상(`OBL`, `PROH` 등)으로 바꾸는 정규식 규칙표 | 8장 |
+| **술어 규칙표** | predicate rule table | 문장 끝 꼴을 양상(`OBL`, `PROH` 등)으로 바꾸는 규칙표 | 8장, 16장 |
 | **왕복 검사** | roundtrip | 파싱 결과를 되돌렸을 때 원래와 같은지 확인 (Text 왕복, IR 왕복) | 6장, 8장, 15장 |
 | **읽기** | reading | 문법상 가능한 서로 다른 해석 하나. klaw는 고르지 않고 모두 남김 | 3장, 4장, 8장 |
 | **읽기 절단** | `readings_truncated` | 비용 최소 해석이 K=12개를 넘어 일부를 버렸다는 표지 | 8장, 15장 |
 | **조응어** | anaphora | "이 경우", "그 임기"처럼 앞 문장을 가리키는 말 | 8장 |
-| **증분 실행** | `--incremental` | 이전 실행과 비교해 바뀐 법령과 그에 기대는 법령만 다시 검사 | 6장, 18장 |
-| **전체 빌드** | `ksem/kbuild.py full` | 모든 원문 유형의 XML을 감사하고 지원되는 법령을 규범 분석; 그 밖의 유형은 구조·가용성 집계 | 6장, 17장 |
-| **부분 슬라이스** | `ksem/kbuild.py slice` | 대상과 인용으로 연결된 같은·상위 위계 문서를 닫힌 묶음으로 검사 | 6장, 17장 |
-| **충실도** | fidelity | IR이 원문과 같은 뜻인지 대조해 잰 값 (`fidelity.py`, `pilot/Fidelity.lean`) | 8장, 14장, 15장 |
+| **증분 실행** | `klaw-build all --incremental` | 이전 실행과 비교해 바뀐 법령과 그에 기대는 법령만 다시 검사 | 6장, 17장, 18장 |
+| **전체 빌드** | `klaw-build full` | 스냅샷의 원문 유형별 빌드를 오케스트레이션 | 6장, 17장 |
+| **부분 슬라이스** | `klaw-build slice` | 대상과 인용으로 연결된 같은·상위 위계 문서를 닫힌 묶음으로 검사 | 6장, 17장 |
+| **충실도** | fidelity | IR이 원문과 같은 뜻인지 대조해 잰 값. 수치는 시점 스냅샷이며 현재값은 빌드 산출물에서 확인 | 8장, 14장, 15장 |
 | **형식화 실패** | formalization failure | 문법이 읽지 못한 문장을 추측으로 채우지 않고 따로 센 것 | 1장, 8장 |
 | **합성 속성 (SDD)** | S-attributed SDD | 자식 노드의 뜻만으로 부모 노드의 뜻을 계산하는 의미 규칙 | 8장 |
 | **IR** | intermediate representation | 원문과 Lean 사이에서 규범·수치·산술을 담는 공통 중간 표현 | 6장, 8장 |

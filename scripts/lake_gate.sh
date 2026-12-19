@@ -19,7 +19,7 @@
 # 모르는 플래그, 값 없는 `--replay`, 네 번째 위치 인자는 침묵 무시하지 않고 즉시 exit 2 로 거부한다.
 # 실패 사유는 표준 출력에 "FAIL(...)" 로 적는다.
 # 게이트 캐시 상태는 표준 출력에 `GATE_CACHE hit|miss|off <해시12자> (<프로젝트>)` 한 줄로 남긴다.
-# CI 로그에서 이 줄을 세면 적중률이 나온다(`scripts/ci_timing.py`, 로드맵 N4).
+# CI 로그에서 이 줄을 세면 적중률이 나온다.
 set -uo pipefail
 
 usage() {
@@ -152,7 +152,7 @@ prune_gate_cache() {
   fi
 }
 # 게이트 캐시 적중/미스를 표준 출력에 한 줄로 남긴다. CI 로그에서 이 줄을 세면 적중률이 나온다
-# (`scripts/ci_timing.py` 가 읽는다). 해시 앞 12자는 어느 매니페스트였는지 가리는 데 쓴다.
+# 해시 앞 12자는 어느 매니페스트였는지 가리는 데 쓴다.
 gate_cache_note() {
   local state=$1 hash=${2:-}
   if [ -n "$hash" ]; then

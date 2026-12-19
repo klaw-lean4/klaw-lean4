@@ -4,13 +4,12 @@ order: 2
 lang: en
 title: Statutory Basics
 summary: Korean legal hierarchy, the article-paragraph-subparagraph-item tree, citations, mutatis mutandis (junyong), delegation, definitions, provisos (danseo), and statutory reservation explained for non-lawyers.
-updated: 2026-12-18
-basis_commit: 8925d26d4132
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - lean/KLawC/Core/Level.lean
-  - rust/klaw-build/src/main.rs
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-num/src/kfine.rs
+  - crates/klaw-build/src/slice.rs
+  - repos.lock.json
 keywords:
   - hierarchy
   - article tree
@@ -54,13 +53,13 @@ klaw encodes this in `lean/KLawC/Core/Level.lean` as an enumeration `Level`, ass
 
 Items with the same rank (such as Prime Ministerial and Ministerial Rules) have no ordering between them. `Level.above` is proved irreflexive and transitive.
 
-Constitutional-organ rules (Supreme Court, National Assembly, Constitutional Court, National Election Commission, and Board of Audit and Inspection rules) are mapped to `rank` 3 in `ksem/ksemcheck.py` (`LEVEL`), while the independent front-end `compiler/backend.py` (`LEVEL`) maps Supreme Court, National Assembly, and Constitutional Court rules to `rank` 2.
+Constitutional-organ rules (Supreme Court, National Assembly, Constitutional Court, National Election Commission, and Board of Audit and Inspection rules) are mapped to `rank` 3, the same as Ministerial Rules. There is a single `LEVEL` table, in the hub driver's `crates/klaw-build/src/slice.rs`; implementations no longer keep differing tables.
 
-When kind names contain one another, `level_of` first checks an exact kind and then tries partial matches from longest to shortest. This prevents `Constitutional Court Rule` (`헌법재판소규칙`) from being classified as `Constitution` (`헌법`).
+When kind names contain one another, `level_of` (same file) first checks an exact kind and then tries partial matches from longest to shortest. This prevents `Constitutional Court Rule` (`헌법재판소규칙`) from being classified as `Constitution` (`헌법`).
 
 ### Law Families
 
-klaw groups an Act together with its Presidential Decree and Ministerial Rules into one **law family** (`ksemcheck.family_key`). A local ordinance and its implementing local rule likewise form one family. Most semantic conflict and numeric checks compare norms **within the same family**, so unrelated statutes that happen to use the same noun are not compared blindly.
+klaw groups an Act together with its Presidential Decree and Ministerial Rules into one **law family** (family grouping is done by `klaw-norm` in `klaw-verify`). A local ordinance and its implementing local rule likewise form one family. Most semantic conflict and numeric checks compare norms **within the same family**, so unrelated statutes that happen to use the same noun are not compared blindly.
 
 ## 2. Anatomy of an Article: *Jo*, *Hang*, *Ho*, *Mok*
 
@@ -104,7 +103,7 @@ Four quirks of Korean statutes shape klaw's design:
 - **Citations**: Cross-references take many forms—named statutes ("「민법」 제3조"), self-references ("이 법 제10조", "this Act"), nearest prior statute ("같은 법 제7조", "the same Act"), relative units ("제2항제3호"), aliases ("「X」(이하 '법'이라 한다)"), and ranges ("제1조부터 제3조까지"). Resolving these to `(statute, article, para, item, mok)` is the **linker's** job (Chapter 7).
 An alias definition attached to the first citation ("「타법」(이하 '법'이라 한다) 제10조") makes that citation and a later "법 제12조" refer to the defined statute rather than the parent Act, and "동법 제10조" is also read as a citation to the parent Act. Words such as "같은 호칭", "같은 조항" and "같은 항목" are not read as relative same-item/article/paragraph references, and parallel citations such as "법 제5조 및 제6조" resolve to each cited article.
 - **Mutatis mutandis (*junyong*, 준용)**: Applying another provision to a new situation with necessary modifications, often paired with substitutions ("in such cases, 'permit' shall be read as 'report'"). klaw models *junyong* as a **call graph**; a loop in this graph is a *junyong* cycle (Grade M).
-- **Delegation (위임)**: "prescribed by Presidential Decree" (`대통령령으로 정한다`). klaw models this as an **external declaration**; if the Presidential Decree never cites "Act Art. N", that is an unreceived delegation candidate (Grade M). When a statute delegates within a numeric cap ("a ratio prescribed by Presidential Decree within 30/100"), `kcap.py` pairs and checks the cap (Chapter 10).
+- **Delegation (위임)**: "prescribed by Presidential Decree" (`대통령령으로 정한다`). klaw models this as an **external declaration**; if the Presidential Decree never cites "Act Art. N", that is an unreceived delegation candidate (Grade M). When a statute delegates within a numeric cap ("a ratio prescribed by Presidential Decree within 30/100"), `klaw-num` (in `klaw-verify`, Chapter 6's `tables` stage) pairs and checks the cap (Chapter 10).
 - **Definitions**: "In this Act, 'X' means Y." Definitions carry a scope ("in this Act", "in this Article"). Two differing definitions reaching the same term are flagged as a definition conflict candidate (Grade M).
 
 ## 4. Four Norm Modalities
@@ -122,15 +121,15 @@ Two norms targeting the **same act** are **opposed** when their modalities form 
 
 ## 5. Administrative Fines and Statutory Reservation
 
-- **Administrative fines (*gwataeryo*, 과태료)** are non-criminal monetary penalties. Local ordinances may set fines up to a statutory ceiling; `ksem/kfine.py` checks ceilings in priority order: (1) an explicitly cited Act article, (2) Local Autonomy Act Art. 156(2) (500,000 KRW for improper public-facility use, or 5× evaded fees), and (3) Local Autonomy Act Art. 34(1) (10 million KRW).
+- **Administrative fines (*gwataeryo*, 과태료)** are non-criminal monetary penalties. Local ordinances may set fines up to a statutory ceiling; `klaw-num` (in `klaw-verify`, Chapter 6's `norm_checks` stage) checks ceilings in priority order: (1) an explicitly cited Act article, (2) Local Autonomy Act Art. 156(2) (500,000 KRW for improper public-facility use, or 5× evaded fees), and (3) Local Autonomy Act Art. 34(1) (10 million KRW).
 - **Statutory reservation (*beomnyul-yubo*, 법률유보)**: Restricting rights or imposing duties requires a statute or statutory delegation (Constitution Arts. 75, 95; Local Autonomy Act Art. 28 proviso). klaw models this as **type checking** (`wellTyped` in `Core/Arith.lean`): a lower-tier norm imposing an obligation/prohibition/no-power without citing a higher-tier delegation is flagged as a Grade M candidate.
 
 ## 6. Amendments, Effective Dates, and Constitutional Court Decisions
 
-- **Amendments**: Statutes change via amendment instructions ("In Art. 10, 'permit' is replaced with 'report'"). `ksem/kamend.py` tests applying amendments to prior texts against consolidated texts.
+- **Amendments**: Statutes change via amendment instructions ("In Art. 10, 'permit' is replaced with 'report'"). Amendment-related analysis runs in Chapter 6's `tables` stage (`klaw-tables` in `klaw-verify`).
 - **Effective dates**: Individual articles can have different effective dates (`--date`).
-- **Constitutional Court decisions**: When `--detc` provides Constitutional Court XMLs, `detc_check` checks whether provisions ruled unconstitutional or nonconforming still appear in the current text and whether legislative-improvement deadlines have passed.
+- **Constitutional Court decisions**: When `--detc` provides Constitutional Court XMLs, the `check` stage (`klaw-check` in `klaw-verify`) checks whether provisions ruled unconstitutional or nonconforming still appear in the current text and whether legislative-improvement deadlines have passed. The 2026-12-09 snapshot table in `README.md` counts 38,760 Constitutional Court decisions.
 
 ## 7. Official Sources Only
 
-klaw relies strictly on four official source types (`AGENTS.md` §4): statutory texts (`law.go.kr` XML), court precedents, Constitutional Court decisions, and official statutory interpretations. Academic theories and papers are excluded.
+klaw relies strictly on official source texts: statutory texts (`law.go.kr` XML for statutes, administrative rules, and ordinances), court precedents (collection complete; served from the store as `kind=prec` and in the portal's precedent-review screen, checked 2026-12-19 — see the portal for current counts), Constitutional Court decisions, official statutory interpretations, and the other non-statute document types among the 90 kinds a full build handles (Chapter 6). Academic theories and papers are excluded.
