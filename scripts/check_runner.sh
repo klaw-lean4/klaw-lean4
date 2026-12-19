@@ -34,7 +34,8 @@ wait_checks() {
       wait "${pending_pids[$i]}" || :
       # 리더가 강제 종료돼 후손만 남은 경우까지 그룹째 정리한다 (#917).
       if _check_group_has_live "${pending_pids[$i]}" 0; then
-        _check_terminate_group "${pending_pids[$i]}"
+        _check_terminate_group "${pending_pids[$i]}" \
+          || record_failure "${pending_names[$i]} (SIGKILL 후에도 후손 잔존)"
       fi
       if [ -r "${pending_statuses[$i]}" ] && read -r rc elapsed < "${pending_statuses[$i]}" \
         && [[ "$rc" =~ ^[0-9]+$ ]] && [[ "$elapsed" =~ ^[0-9]+$ ]]; then
@@ -152,12 +153,16 @@ _check_kill_job() {
 }
 
 # 그룹에 TERM 을 보내고 유예 뒤에도 남으면 KILL 한다 (#917).
+# SIGKILL 마감 뒤에도 남으면 침묵 성공으로 덮지 않고 경고와 함께 실패한다 (INV-03).
 _check_terminate_group() {
   local pid=$1
   _check_kill_job "$pid" TERM
   if ! _check_wait_group_gone "$pid" 0 20; then
     _check_kill_job "$pid" KILL
-    _check_wait_group_gone "$pid" 0 20 || :
+    if ! _check_wait_group_gone "$pid" 0 20; then
+      printf '[경고] SIGKILL 후에도 프로세스 그룹(pgid=%s)에 생존 후손이 남아 있습니다\n' "$pid" >&2
+      return 1
+    fi
   fi
 }
 
@@ -165,7 +170,7 @@ _check_terminate_group() {
 # 호출자의 신호·EXIT 정리에서 부를 수 있게 남겨 둔다. 각 작업은 queue_check 가
 # 자기 프로세스 그룹으로 띄우므로, 그룹 TERM→유예→KILL 로 후손까지 정리한다.
 abort_pending_checks() {
-  local i pid
+  local i pid rc=0
   for i in "${!pending_pids[@]}"; do
     _check_kill_job "${pending_pids[$i]}" TERM
   done
@@ -173,7 +178,10 @@ abort_pending_checks() {
     pid=${pending_pids[$i]}
     if ! _check_wait_group_gone "$pid" 0 20; then
       _check_kill_job "$pid" KILL
-      _check_wait_group_gone "$pid" 0 20 || :
+      if ! _check_wait_group_gone "$pid" 0 20; then
+        printf '[경고] SIGKILL 후에도 프로세스 그룹(pgid=%s)에 생존 후손이 남아 있습니다\n' "$pid" >&2
+        rc=1
+      fi
     fi
     wait "$pid" 2>/dev/null || :
     rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
@@ -183,6 +191,7 @@ abort_pending_checks() {
   pending_logs=()
   pending_statuses=()
   pending_count=0
+  return "$rc"
 }
 
 queue_check() {

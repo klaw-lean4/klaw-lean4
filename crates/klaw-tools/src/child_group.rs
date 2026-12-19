@@ -137,6 +137,27 @@ pub fn install_stop_handlers() -> StopHandlers {
     }
 }
 
+/// `has_live` 가 거짓이 될 때까지 최대 `timeout` 기다린다. 시간 안에 비면 참,
+/// 마감 뒤에도 살아 있는 구성원이 남으면 거짓이다 (#917).
+#[cfg(unix)]
+fn wait_until_gone(timeout: Duration, mut has_live: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while has_live() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    !has_live()
+}
+
+/// SIGKILL 마감 뒤에도 그룹이 남으면 침묵 성공으로 덮지 않고 오류로 드러낸다
+/// (#917, INV-03). D 상태 등으로 죽지 못한 후손이 남았다는 뜻이다.
+#[cfg(unix)]
+fn group_survived_error(pid: i32) -> std::io::Error {
+    eprintln!("[경고] SIGKILL 후에도 프로세스 그룹(pgid={pid})에 생존 후손이 남아 있습니다");
+    std::io::Error::other(format!(
+        "SIGKILL 후에도 프로세스 그룹(pgid={pid})에 생존 후손이 남아 있습니다"
+    ))
+}
+
 /// 종료 신호가 오면 자식 그룹에 SIGTERM 을 보내고, `force_kill_after` 뒤에도 남으면 SIGKILL.
 pub fn run(cmd: &mut Command) -> std::io::Result<ExitStatus> {
     run_with(cmd, &stop_signal, Duration::from_secs(3))
@@ -176,9 +197,10 @@ fn run_with(
                         }
                         if t.elapsed() >= force_kill_after {
                             shim::kill_group(pid, 9);
-                            let deadline = Instant::now() + Duration::from_secs(2);
-                            while shim::group_has_live_member(pid) && Instant::now() < deadline {
-                                std::thread::sleep(Duration::from_millis(25));
+                            if !wait_until_gone(Duration::from_secs(2), || {
+                                shim::group_has_live_member(pid)
+                            }) {
+                                return Err(group_survived_error(pid));
                             }
                             return Ok(st);
                         }
@@ -188,9 +210,9 @@ fn run_with(
                 if t.elapsed() >= force_kill_after {
                     shim::kill_group(pid, 9);
                     let st = child.wait()?;
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while shim::group_has_live_member(pid) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(25));
+                    if !wait_until_gone(Duration::from_secs(2), || shim::group_has_live_member(pid))
+                    {
+                        return Err(group_survived_error(pid));
                     }
                     return Ok(st);
                 }
@@ -235,6 +257,20 @@ mod tests {
         cmd.arg("-c").arg("exit 3");
         let st = run_with(&mut cmd, &|| 0, Duration::from_secs(1)).unwrap();
         assert_eq!(st.code(), Some(3));
+    }
+
+    /// INV-10 대조: 마감 안에 비면 참, 마감 뒤에도 남으면 거짓이라 호출자가
+    /// 침묵 성공 대신 오류로 드러낼 수 있어야 한다 (#917).
+    #[test]
+    #[cfg(unix)]
+    fn wait_until_gone_distinguishes_survivor_from_gone() {
+        assert!(wait_until_gone(Duration::from_millis(200), || false));
+        assert!(!wait_until_gone(Duration::from_millis(60), || true));
+        let mut calls = 0;
+        assert!(wait_until_gone(Duration::from_secs(2), || {
+            calls += 1;
+            calls < 3
+        }));
     }
 
     #[test]
