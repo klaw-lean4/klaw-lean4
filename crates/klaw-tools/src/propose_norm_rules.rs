@@ -794,6 +794,45 @@ mod tests {
         assert!(!known.contains(None, None));
     }
 
+    /// #915: run_gate 에서 find="N:값" 치환 규칙과 noun="값" 명사 규칙이
+    /// seen_key(F:/N:) 분리로 중복 충돌 없이 함께 판정되는지 확인한다(INV-10).
+    #[test]
+    fn issue_915_run_gate_separates_n_prefix_find_from_noun() {
+        let root = tmp("gate915ns");
+        let build = write_build(
+            &root,
+            &[(
+                "law_1.jsonl",
+                "{\"ok\":false,\"text\":\"N:값과 적극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n",
+            )],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            concat!(
+                "{\"find\":\"N:적극\",\"to\":\"N: 적극\",\"by\":\"rule\"}\n",
+                "{\"noun\":\"적극\",\"by\":\"vocab\"}\n",
+            ),
+        )
+        .unwrap();
+        let _ = run_gate(&build, &work, None, 1, false, Some(rules));
+        let rows: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r["why"].as_str() != Some("같은 규칙이 이미 있음")),
+            "find=\"N:적극\" 와 noun=\"적극\" 이 seen_key 충돌하면 안 된다: {rows:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("klaw_prop_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
