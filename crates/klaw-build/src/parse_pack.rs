@@ -311,8 +311,25 @@ impl ParsePackStore {
 
     fn load_index_strict(&self, bucket: u8) -> Option<BucketIndex> {
         let p = self.index_path(bucket);
-        let bytes = fs::read(&p).ok()?;
-        BucketIndex::decode(&bytes)
+        let bytes = match fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("[주의] parse_pack 인덱스 읽기 실패 ({}): {e} — 미스로 처리합니다", p.display());
+                return None;
+            }
+        };
+        match BucketIndex::decode(&bytes) {
+            Some(ix) => Some(ix),
+            None => {
+                eprintln!("[주의] parse_pack 인덱스 포맷 손상 ({}) — 폐기 후 미스로 처리합니다", p.display());
+                if !self.read_only {
+                    let _ = fs::remove_file(&p);
+                    let _ = fs::remove_file(self.bucket_path(bucket));
+                }
+                None
+            }
+        }
     }
 
     pub fn load_index(&self, bucket: u8) -> BucketIndex {
@@ -328,7 +345,11 @@ impl ParsePackStore {
         loaded
     }
 
-    fn quarantine_corrupt_bucket(&self, bucket: u8) {
+    fn quarantine_corrupt_bucket(&self, bucket: u8, reason: &str) {
+        eprintln!(
+            "[주의] parse_pack 버킷 손상 감지 ({}): {reason} — 캐시를 폐기하고 미스로 처리합니다",
+            self.bucket_path(bucket).display()
+        );
         if let Ok(mut guard) = self.idx_cache.lock() {
             guard.remove(&bucket);
         }
@@ -346,49 +367,73 @@ impl ParsePackStore {
         let idx = self.load_index(bucket);
         let entry = idx.live.get(&norm_sha)?;
         if entry.offset < 4 || entry.comp_len > MAX_COMP_RECORD_BYTES {
-            self.quarantine_corrupt_bucket(bucket);
+            self.quarantine_corrupt_bucket(bucket, "인덱스 오프셋/길이 범위 위반");
             return None;
         }
         let bpath = self.bucket_path(bucket);
-        let mut f = File::open(&bpath).ok()?;
-        let file_len = f.metadata().ok()?.len();
+        let mut f = match File::open(&bpath) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("[주의] parse_pack 버킷 열기 실패 ({}): {e} — 미스로 처리합니다", bpath.display());
+                return None;
+            }
+        };
+        let file_len = match f.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                eprintln!("[주의] parse_pack 메타데이터 조회 실패 ({}): {e} — 미스로 처리합니다", bpath.display());
+                return None;
+            }
+        };
         let rec_end = entry
             .offset
             .checked_add(5)
             .and_then(|x| x.checked_add(entry.comp_len as u64))?;
         if file_len < 4 || rec_end > file_len {
-            self.quarantine_corrupt_bucket(bucket);
+            self.quarantine_corrupt_bucket(bucket, "버킷 파일 절단 감지");
             return None;
         }
         let mut hdr = [0u8; 4];
         if f.read_exact(&mut hdr).is_err() || &hdr != PACK_MAGIC {
-            self.quarantine_corrupt_bucket(bucket);
+            self.quarantine_corrupt_bucket(bucket, "PACK_MAGIC 헤더 불일치");
             return None;
         }
-        f.seek(SeekFrom::Start(entry.offset)).ok()?;
+        if let Err(e) = f.seek(SeekFrom::Start(entry.offset)) {
+            self.quarantine_corrupt_bucket(bucket, &format!("오프셋 탐색 실패: {e}"));
+            return None;
+        }
         let mut rec_hdr = [0u8; 5];
         if f.read_exact(&mut rec_hdr).is_err() {
-            self.quarantine_corrupt_bucket(bucket);
+            self.quarantine_corrupt_bucket(bucket, "레코드 헤더 읽기 실패");
             return None;
         }
         let codec = rec_hdr[0];
         let comp_len = u32::from_le_bytes(rec_hdr[1..5].try_into().ok()?);
         if comp_len != entry.comp_len || comp_len > MAX_COMP_RECORD_BYTES {
-            self.quarantine_corrupt_bucket(bucket);
+            self.quarantine_corrupt_bucket(bucket, "레코드 comp_len 불일치");
             return None;
         }
         let mut comp = vec![0u8; comp_len as usize];
         if f.read_exact(&mut comp).is_err() {
-            self.quarantine_corrupt_bucket(bucket);
+            self.quarantine_corrupt_bucket(bucket, "압축 페이로드 읽기 실패");
             return None;
         }
         let Some(raw) = decompress_bytes(codec, &comp) else {
+            eprintln!(
+                "[주의] parse_pack 레코드 압축 해제 실패 ({}, key={norm_sha}) — 미스로 처리합니다",
+                bpath.display()
+            );
             if let Ok(mut guard) = self.idx_cache.lock() {
                 guard.remove(&bucket);
             }
             return None;
         };
         if sha256_bytes(&raw) != entry.raw_sha {
+            eprintln!(
+                "[주의] parse_pack 레코드 SHA-256 불일치 ({}, key={norm_sha}) — 미스로 처리합니다",
+                bpath.display()
+            );
             if let Ok(mut guard) = self.idx_cache.lock() {
                 guard.remove(&bucket);
             }

@@ -2372,13 +2372,19 @@ impl Build {
                         let cd_p = Path::new(cd);
                         let raw_p_name = format!("parse_raw_v_{PARSE_CACHE_VER_BASE}");
                         let ctx_p_name = format!("parse_ctx_v_{PARSE_CTX_VER_BASE}");
-                        if let Ok(l1) = acquire_cache_use_lock(cd_p, std::ffi::OsStr::new(&raw_p_name)) {
-                            cache_lease.merge(l1);
-                            gc_cache_versions(cd_p, "parse_raw_v_", &raw_p_name, 2);
+                        match acquire_cache_use_lock(cd_p, std::ffi::OsStr::new(&raw_p_name)) {
+                            Ok(l1) => {
+                                cache_lease.merge(l1);
+                                gc_cache_versions(cd_p, "parse_raw_v_", &raw_p_name, 2);
+                            }
+                            Err(e) => eprintln!("[주의] parse_raw 영속 캐시 잠금 획득 실패 ({raw_p_name}): {e}"),
                         }
-                        if let Ok(l2) = acquire_cache_use_lock(cd_p, std::ffi::OsStr::new(&ctx_p_name)) {
-                            cache_lease.merge(l2);
-                            gc_cache_versions(cd_p, "parse_ctx_v_", &ctx_p_name, 2);
+                        match acquire_cache_use_lock(cd_p, std::ffi::OsStr::new(&ctx_p_name)) {
+                            Ok(l2) => {
+                                cache_lease.merge(l2);
+                                gc_cache_versions(cd_p, "parse_ctx_v_", &ctx_p_name, 2);
+                            }
+                            Err(e) => eprintln!("[주의] parse_ctx 영속 캐시 잠금 획득 실패 ({ctx_p_name}): {e}"),
                         }
                     }
                     cache_dir = Some(PathBuf::from(cd));
@@ -3384,7 +3390,8 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
     })();
     match r {
         Ok(x) => Ok(x),
-        Err(_) => {
+        Err(err) => {
+            eprintln!("[주의] 증분 state.json/원문 메타 확인 실패로 전체 경로로 전환합니다: {err}");
             b.cur_fsha_pre = None;
             Ok(false)
         }
@@ -3762,8 +3769,22 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         })
     };
     let sweep_pack_stale_tmps = |dir: &Path| {
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        for ent in rd.flatten() {
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("[주의] parse Pack 임시 파일 청소용 디렉터리 읽기 실패 ({}): {e}", dir.display());
+                return;
+            }
+        };
+        for ent_res in rd {
+            let ent = match ent_res {
+                Ok(ent) => ent,
+                Err(e) => {
+                    eprintln!("[주의] parse Pack 디렉터리 항목 읽기 실패 ({}): {e}", dir.display());
+                    continue;
+                }
+            };
             let p = ent.path();
             let Some(name) = p.file_name().and_then(|x| x.to_str()) else { continue };
             if name.ends_with(".pack") || name.ends_with(".idx") {
@@ -3803,9 +3824,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             .map(|(_, f)| f.clone())
             .collect();
         if !need_sha.is_empty() {
-            if let Ok(extra) = sha256_many(&need_sha, b.effective_jobs()) {
-                b.cur_fsha_pre.get_or_insert_with(HashMap::new).extend(extra);
-            }
+            let extra = sha256_many(&need_sha, b.effective_jobs())?;
+            b.cur_fsha_pre.get_or_insert_with(HashMap::new).extend(extra);
         }
         if let Some(fsha) = b.cur_fsha_pre.as_ref() {
             let mut n_pack_raw = 0usize;
@@ -3819,18 +3839,27 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 let store_opt = if is_ctx { ctx_pack.as_ref() } else { raw_pack.as_ref() };
                 let Some(store) = store_opt else { continue };
                 if let Some(raw_bytes) = store.get(sha) {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) {
-                        // 페이로드의 sha256 및 context 표지가 조회 요청과 정확히 일치할 때만 히트로 인정한다(INV-05).
-                        if id_str(&val["sha256"]) != *sha || truthy(val.get("context")) != is_ctx {
-                            continue;
+                    match serde_json::from_slice::<Value>(&raw_bytes) {
+                        Ok(val) => {
+                            // 페이로드의 sha256 및 context 표지가 조회 요청과 정확히 일치할 때만 히트로 인정한다(INV-05).
+                            if id_str(&val["sha256"]) != *sha || truthy(val.get("context")) != is_ctx {
+                                eprintln!(
+                                    "[주의] parse Pack 엔트리 메타 불일치로 미스 처리합니다 ({f}, key={sha}, is_ctx={is_ctx})"
+                                );
+                                continue;
+                            }
+                            let (patched, _) = parse_pack::inject_file_and_future_flags(val, &basename(f), "", is_ctx);
+                            let (at, n) = hits.put(&std_line(&patched))?;
+                            got[i] = Got::Law(0, at, n);
+                            n_hit += 1;
+                            used_fshas.insert(sha.clone());
+                            if is_ctx { n_pack_ctx += 1; } else { n_pack_raw += 1; }
                         }
-                        // future 플래그와 b.nfuture 집계는 L3926 count_future_articles 에서 콜드 경로와 동일하게 수행한다.
-                        let (patched, _) = parse_pack::inject_file_and_future_flags(val, &basename(f), "", is_ctx);
-                        let (at, n) = hits.put(&std_line(&patched))?;
-                        got[i] = Got::Law(0, at, n);
-                        n_hit += 1;
-                        used_fshas.insert(sha.clone());
-                        if is_ctx { n_pack_ctx += 1; } else { n_pack_raw += 1; }
+                        Err(err) => {
+                            eprintln!(
+                                "[주의] parse Pack JSON 역직렬화 실패로 미스 처리합니다 ({f}, key={sha}): {err}"
+                            );
+                        }
                     }
                 }
             }
