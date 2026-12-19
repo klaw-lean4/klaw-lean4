@@ -6,8 +6,9 @@ check_counter=0
 pending_count=0
 
 record_pipeline_errors() {
-  local label=$1 status
-  shift
+  # 인자 0개로 불려도 `set -u` 에서 `$1` 미바인딩으로 셸이 죽지 않게 기본 이름을 쓴다 (#873).
+  local label=${1:-record_pipeline_errors} status
+  if [ "$#" -gt 0 ]; then shift; fi
   # 상태가 없거나 숫자가 아니면 파이프라인 판정 자체가 깨진 것이므로 침묵 통과시키지 않는다 (#776).
   if [ "$#" -eq 0 ]; then
     record_failure "$label (파이프라인 상태 없음)"
