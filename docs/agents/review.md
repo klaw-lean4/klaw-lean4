@@ -18,7 +18,7 @@
    git fetch origin pull/N/head && git switch --detach FETCH_HEAD
    bash scripts/check.sh 2>&1 | tail -3     # 마지막 줄, 공리 감사 수, 걸린 시간을 적는다
    ```
-   허브 Rust 워크스페이스(`crates/`)를 바꾸는 PR이면 [rust.md](rust.md) 4절의 표를 함께 봅니다(Python 파이프라인은 퇴역했으며, 개별 단계 크레이트는 각 분할 저장소에서 리뷰합니다).
+   허브 Rust 워크스페이스(`crates/`)를 바꾸는 PR이면 [rust.md](rust.md) 4절의 표를 함께 봅니다(`rust.md` 내 구 `rust/`·Python `ksem/` 경로는 `#781` 후속 정합 대기 중이며, Python 파이프라인은 퇴역했고 개별 단계 크레이트는 각 분할 저장소에서 리뷰합니다).
    작성자나 다른 에이전트의 "CHECK OK", "충돌 없음"을 옮겨 적지 않습니다. 같은 결론이라도 내가 돌린 명령과 결과를 적습니다.
 5. [REVIEW_PROTOCOL.md](REVIEW_PROTOCOL.md) 절차에 따라 리뷰합니다. 첫 리뷰에는 대안이나 열린 질문을 최소 하나 적습니다.
 6. 지적마다 **차단**과 **비차단**을 표시합니다. 차단이 있으면 Request changes, 없으면 Approve입니다. 판정을 못 내릴 때(검사를 못 돌림 등)만 Comment로 하고 이유를 적습니다.

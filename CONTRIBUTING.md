@@ -32,7 +32,7 @@
    git switch -c dev/fix-<작업명> origin/develop
    ```
 3. **커밋**: 자기 이름과 본인의 GitHub noreply 이메일(`<ID>+<GitHub 아이디>@users.noreply.github.com`, GitHub Settings → Emails에서 확인)로 커밋합니다. `noreply@users.noreply.github.com`은 실제 외부 계정 `noreply`에 귀속되므로 쓰지 않습니다. 공용 서버에서는 저장소 설정이 아니라 자기 `~/.gitconfig`에 둡니다.
-4. **검사**: `scripts/check.sh`를 돌려 마지막 줄이 `CHECK OK`인지 봅니다. CI도 같은 스크립트를 돌립니다. 이 스크립트는 Rust + Lean 단일 스택 검사로, 허브 Rust 워크스페이스(`crates/`)의 빌드와 시험, Lean 커널 빌드와 공리 감사, 견본 끝-끝 검증을 함께 돌립니다(파이썬은 쓰지 않습니다). 개별 단계 크레이트는 분할 저장소(`klaw-spec`, `klaw-ingest`, `klaw-parser`, `klaw-verify`, `klaw-store`, `klaw-web`, `klaw-infra`)에서 관리하므로 해당 변경은 각 소유 저장소에 PR로 보냅니다.
+4. **검사**: `scripts/check.sh`를 돌려 마지막 줄이 `CHECK OK`인지 봅니다. CI도 같은 스크립트를 돌립니다. 이 스크립트는 Rust + Lean 단일 스택 검사로, 허브 Rust 워크스페이스(`crates/`)의 빌드와 시험, Lean 커널 빌드와 공리 감사, 견본 끝-끝 검증을 함께 돌립니다(파이썬은 쓰지 않습니다). 허브 크레이트(`klaw-build`, `klaw-emit`, `klaw-tools`)만 고칠 때는 `cargo test --locked -p <크레이트>`로 빠르게 확인한 뒤 `scripts/check.sh`로 전체를 검증합니다. 개별 단계 크레이트는 분할 저장소(`klaw-spec`, `klaw-ingest`, `klaw-parser`, `klaw-verify`, `klaw-store`, `klaw-web`, `klaw-infra`)에서 관리하므로 해당 변경은 각 소유 저장소에 PR로 보냅니다.
 5. **PR**: `develop`으로 보냅니다. 본문은 PR 양식을 따르고 `Fixes #번호`로 이슈를 잇습니다. `main`에는 `develop`에서만 반영합니다.
 
 ### 리뷰
