@@ -138,6 +138,6 @@ open Text
 /-- info: "재적의원 과반수의 출석과 출석의원 과반수의 찬성" -/
 #guard_msgs in #eval general.ko
 /-- info: "재적의원 3분의 2 이상의 찬성" -/
-#guard_msgs in #eval (impeach .replacesAll .asPresident .actingPresident).ko
+#guard_msgs in #eval (impeach .replacesAll .asPresident .actingPrimeMinister).ko
 
 end KLaw

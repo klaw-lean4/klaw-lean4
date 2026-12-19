@@ -56,8 +56,10 @@ def referendum : VoteRule := ⟨some (maj .electorate), maj .voters⟩
 /-- 탄핵소추 대상. -/
 inductive Target where
   | president
-  /-- 국무총리 또는 법률이 정한 국무위원이 제71조에 따라 대통령 권한을 대행하는 중 -/
-  | actingPresident
+  /-- 국무총리가 제71조에 따라 대통령 권한을 대행하는 중 -/
+  | actingPrimeMinister
+  /-- 법률이 정한 국무위원이 제71조에 따라 대통령 권한을 대행하는 중 -/
+  | actingMinister
   | other
   deriving DecidableEq, Repr
 
@@ -70,7 +72,10 @@ inductive ActingReading where
 
 def impeachApprove (ar : ActingReading) : Target → Req
   | .president => twoThirdsOf .enrolled
-  | .actingPresident => match ar with
+  | .actingPrimeMinister => match ar with
+    | .byOffice => maj .enrolled
+    | .asPresident => twoThirdsOf .enrolled
+  | .actingMinister => match ar with
     | .byOffice => maj .enrolled
     | .asPresident => twoThirdsOf .enrolled
   | .other => maj .enrolled

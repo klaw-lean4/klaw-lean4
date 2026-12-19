@@ -29,7 +29,7 @@ def park2016 : Case := ⟨"2016 박근혜", .president, ⟨300, 299, 234, 0, som
 def yoon2024a : Case := ⟨"2024.12.7 윤석열(1차)", .president, ⟨300, 195, 0, 0, some 195⟩, .void⟩
 def yoon2024b : Case := ⟨"2024.12.14 윤석열(2차)", .president, ⟨300, 300, 204, 0, some 300⟩, .passed⟩
 /-- 재석 192 표결. 기권·무효가 별도로 보고되지 않아 `voters?` 는 `none`(`present` 사용)으로 둔다. -/
-def han2024 : Case := ⟨"2024.12.27 한덕수(권한대행)", .actingPresident, ⟨300, 192, 192, 0, none⟩, .passed⟩
+def han2024 : Case := ⟨"2024.12.27 한덕수(권한대행)", .actingPrimeMinister, ⟨300, 192, 192, 0, none⟩, .passed⟩
 
 def cases : List Case := [roh2004, park2016, yoon2024a, yoon2024b, han2024]
 
