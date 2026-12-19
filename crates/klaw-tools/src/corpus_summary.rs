@@ -147,7 +147,8 @@ fn mask_kv_list(seg: &str, sep: char) -> String {
                 if kv.is_empty() {
                     String::new()
                 } else {
-                    kv.to_string()
+                    // `=` 없는 조각도 값일 수 있어 원문을 남기지 않는다 (#990 리뷰).
+                    "***".to_string()
                 }
             }
         })
@@ -161,6 +162,18 @@ fn mask_kv_list(seg: &str, sep: char) -> String {
 
 /// URL 의 쿼리·프래그먼트 값과 사용자 정보를 가린다.
 fn mask_url(url: &str) -> String {
+    if let Some(rest) = url
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])
+    {
+        // file:// 경로는 호스트·디렉터리를 남기지 않고 마지막 이름만 남긴다.
+        let path = rest.split(['?', '#']).next().unwrap_or(rest);
+        return match basename_of(path) {
+            Some(base) => format!("file://{base}"),
+            None => "file://***".to_string(),
+        };
+    }
     let (base, frag) = match url.find('#') {
         Some(p) => (&url[..p], Some(&url[p + 1..])),
         None => (url, None),
@@ -192,11 +205,13 @@ fn mask_url(url: &str) -> String {
             match rest.find('/') {
                 Some(slash) => {
                     let path = &rest[slash..];
-                    let masked_path = path
-                        .split_inclusive(';')
-                        .map(|seg| mask_kv_list(seg, ';'))
-                        .collect::<Vec<_>>()
-                        .join("");
+                    let mut segs = path.split(';');
+                    let first = segs.next().unwrap_or("");
+                    let mut masked_path = first.to_string();
+                    for seg in segs {
+                        masked_path.push(';');
+                        masked_path.push_str(&mask_kv_list(seg, ','));
+                    }
                     format!("{}{}", &head[..p + 3 + slash], masked_path)
                 }
                 None => head,
@@ -226,12 +241,17 @@ fn scrub_str(s: &str) -> String {
         // URL: 스킴 문자는 이미 출력됐고 여기서 ':' 를 만난다.
         if ch == ':' && i + 2 < chars.len() && chars[i + 1] == '/' && chars[i + 2] == '/' {
             let mut j = i;
-            while j > 0 && chars[j - 1].is_ascii_alphabetic() {
+            while j > 0
+                && (chars[j - 1].is_ascii_alphanumeric() || matches!(chars[j - 1], '+' | '-' | '.'))
+            {
                 j -= 1;
             }
+            // 스킴은 알파벳으로 시작해야 한다(oauth2·git+ssh·file 포함, #990 리뷰).
+            while j < i && !chars[j].is_ascii_alphabetic() {
+                j += 1;
+            }
             let scheme: String = chars[j..i].iter().collect();
-            // file:// 은 아래 경로 가림이 처리하게 두고, 그 밖의 모든 스킴은 사용자 정보·쿼리를 가린다 (#892).
-            if !scheme.is_empty() && !scheme.eq_ignore_ascii_case("file") && scheme.len() <= 32 {
+            if !scheme.is_empty() && scheme.len() <= 32 {
                 let mut end = i + 3;
                 while end < chars.len() && !is_url_stop(chars[end]) {
                     end += 1;
@@ -391,6 +411,8 @@ fn int_field(v: &Value, key: &str, ctx: &str, problems: &mut Vec<String>) -> Opt
 
 struct PartScan {
     merged: Option<PathBuf>,
+    /// 병합 요약·파트 폴더 자체가 링크·비정규 파일인 경우 등 (#990 리뷰).
+    problems: Vec<String>,
     shards: Vec<(String, PathBuf)>,
     /// 조각 모양 폴더인데 summary.json 이 없거나 정상 파일이 아닌 항목 (#892).
     broken_shards: Vec<(String, String)>,
@@ -399,12 +421,47 @@ struct PartScan {
 
 fn scan_part(out: &Path, part: &str) -> PartScan {
     let dir = out.join(part);
+    let mut problems: Vec<String> = Vec::new();
+    // 파트 폴더 자체가 심볼릭 링크면 밖의 요약을 반출하지 않는다.
+    if let Ok(m) = fs::symlink_metadata(&dir) {
+        if m.file_type().is_symlink() {
+            problems.push(format!("{part}: 파트 폴더가 심볼릭 링크임"));
+            return PartScan {
+                merged: None,
+                problems,
+                shards: Vec::new(),
+                broken_shards: Vec::new(),
+                dir_error: None,
+            };
+        }
+        if !m.is_dir() {
+            problems.push(format!("{part}: 파트 경로가 디렉터리가 아님"));
+            return PartScan {
+                merged: None,
+                problems,
+                shards: Vec::new(),
+                broken_shards: Vec::new(),
+                dir_error: None,
+            };
+        }
+    }
     let merged = {
         let p = dir.join("summary.json");
-        if p.is_file() {
-            Some(p)
-        } else {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_file() => Some(p),
+            Ok(m) if m.file_type().is_symlink() => {
+                problems.push(format!("{part}/summary.json 이 심볼릭 링크임"));
             None
+        }
+            Ok(_) => {
+                problems.push(format!("{part}/summary.json 이 정규 파일이 아님"));
+                None
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                problems.push(format!("{part}/summary.json 을 볼 수 없음: {e}"));
+                None
+            }
         }
     };
     let mut shards = Vec::new();
@@ -424,8 +481,16 @@ fn scan_part(out: &Path, part: &str) -> PartScan {
                 let is_shard = name.len() >= 2
                     && name.starts_with('p')
                     && name[1..].chars().all(|c| c.is_ascii_digit());
-                if !is_shard || !entry.path().is_dir() {
+                if !is_shard {
                     continue;
+                }
+                match entry.file_type() {
+                    Ok(ft) if ft.is_symlink() => {
+                        broken_shards.push((name, "조각 폴더가 심볼릭 링크임".into()));
+                    continue;
+                }
+                    Ok(ft) if ft.is_dir() => {}
+                    _ => continue,
                 }
                 let p = entry.path().join("summary.json");
                 match fs::symlink_metadata(&p) {
@@ -453,6 +518,7 @@ fn scan_part(out: &Path, part: &str) -> PartScan {
     broken_shards.sort();
     PartScan {
         merged,
+        problems,
         shards,
         broken_shards,
         dir_error,
@@ -475,7 +541,19 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
     let mut found_any = false;
 
     let st_path = out.join("build_status.json");
-    if st_path.is_file() {
+    match fs::symlink_metadata(&st_path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            problems.push("build_status.json 이 심볼릭 링크임".to_string());
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            problems.push("build_status.json 이 정규 파일이 아님".to_string());
+        }
+        _ => {}
+    }
+    if fs::symlink_metadata(&st_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
         let s = load_json(&st_path)?;
         match s.get("result") {
             Some(v) if v.is_string() => {
@@ -586,6 +664,7 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
 
     for part in all_parts() {
         let mut scan = scan_part(out, part);
+        problems.extend(scan.problems.iter().cloned());
         let optional = DOCS.contains(&part) || part == "admrul";
         for (name, reason) in &scan.broken_shards {
             problems.push(format!("{part}/{name}: {reason}"));
@@ -603,7 +682,10 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                     true
                 }
             }
-            None => true,
+            None => {
+                problems.push(format!("{part}: 조각 번호를 해석할 수 없음 ({n})"));
+                false
+            }
         });
         if scan.shards.len() != before && !scan.broken_shards.is_empty() {
             // 위에서 이미 문제를 남겼다.
@@ -666,10 +748,29 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
                 let mut shard_refs = 0i64;
                 for (_, f) in &scan.shards {
                     let r = load_summary(f, &mut problems)?;
-                    let laws = r.get("laws").and_then(|v| v.as_i64()).unwrap_or(0);
-                    shard_laws_sum += laws;
+                    let laws = match r.get("laws").and_then(|v| v.as_i64()) {
+                        Some(v) if v >= 0 => v,
+                        _ => {
+                            problems.push(format!("{part}: 조각 laws 가 0 이상의 정수가 아님"));
+                            0
+                        }
+                    };
+                    match shard_laws_sum.checked_add(laws) {
+                        Some(v) => shard_laws_sum = v,
+                        None => problems.push(format!("{part}: 조각 laws 합산이 넘침")),
+                    }
                     shard_laws_max = shard_laws_max.max(laws);
-                    shard_refs += r.get("refs").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let refs = match r.get("refs").and_then(|v| v.as_i64()) {
+                        Some(v) if v >= 0 => v,
+                        _ => {
+                            problems.push(format!("{part}: 조각 refs 가 0 이상의 정수가 아님"));
+                            0
+                        }
+                    };
+                    match shard_refs.checked_add(refs) {
+                        Some(v) => shard_refs = v,
+                        None => problems.push(format!("{part}: 조각 refs 합산이 넘침")),
+                    }
                     shard_vals.push(r);
                 }
                 // ordin 의 병합 법령 수는 샤드 합계일 수도, 문맥 포함 최대값일 수도 있다.
@@ -959,7 +1060,15 @@ fn report_detailed(out: &Path) -> Result<Report, String> {
     }
 
     if !found_any {
-        return Err(format!("요약할 빌드 결과가 없음: {}", out.display()));
+        return Err(format!(
+            "요약할 빌드 결과가 없음: {}{}",
+            out.display(),
+            if problems.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", problems.join("; "))
+            }
+        ));
     }
     Ok(Report {
         text: lines.join("\n"),
@@ -1023,9 +1132,53 @@ pub fn report(out: &Path) -> Result<String, String> {
 
 // ---------------------------------------------------------------- export
 
-fn write_atomic(target: &Path, text: &str) -> Result<(), String> {
+/// 내보내기 대상에 남아 있는 요약 파일 경로(낡은 파일 정리용). 알려진 모양만 본다.
+/// 심볼릭 링크 폴더는 따라가지 않는다 — 링크 밖 파일을 낡은 파일로 지우지 않기 위해서다 (#990 리뷰).
+fn existing_summary_rels(dest: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let regular_or_link = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            .unwrap_or(false)
+    };
+    let is_real_dir = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    if regular_or_link(&dest.join("build_status.json")) {
+        out.push(PathBuf::from("build_status.json"));
+    }
+    for part in all_parts() {
+        let part_dir = dest.join(part);
+        if !is_real_dir(&part_dir) {
+            continue;
+        }
+        let merged = PathBuf::from(part).join("summary.json");
+        if regular_or_link(&dest.join(&merged)) {
+            out.push(merged);
+        }
+        let Ok(rd) = fs::read_dir(&part_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_shard = name.len() >= 2
+                && name.starts_with('p')
+                && name[1..].chars().all(|c| c.is_ascii_digit());
+            if is_shard
+                && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                && regular_or_link(&entry.path().join("summary.json"))
+            {
+                out.push(PathBuf::from(part).join(&name).join("summary.json"));
+            }
+        }
+    }
+    out
+}
+
+fn stage_atomic(target: &Path, text: &str) -> Result<PathBuf, String> {
     use std::io::Write;
-    // 고유 이름 + O_EXCL 로 연다. 예측 가능한 임시 이름을 심볼릭 링크로 선점해도 따라가지 않는다 (#737/#870).
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = target
@@ -1043,41 +1196,15 @@ fn write_atomic(target: &Path, text: &str) -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.sync_all()
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, target).map_err(|e| format!("{}: {e}", target.display()))
+        Ok(())
     })();
-    if res.is_err() {
+    match res {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
         let _ = fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// 내보내기 대상에 남아 있는 요약 파일 경로(낡은 파일 정리용). 알려진 모양만 본다.
-fn existing_summary_rels(dest: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let st = dest.join("build_status.json");
-    if st.is_file() {
-        out.push(PathBuf::from("build_status.json"));
-    }
-    for part in all_parts() {
-        let merged = PathBuf::from(part).join("summary.json");
-        if dest.join(&merged).is_file() {
-            out.push(merged);
-        }
-        let Ok(rd) = fs::read_dir(dest.join(part)) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_shard = name.len() >= 2
-                && name.starts_with('p')
-                && name[1..].chars().all(|c| c.is_ascii_digit());
-            if is_shard && entry.path().join("summary.json").is_file() {
-                out.push(PathBuf::from(part).join(&name).join("summary.json"));
-            }
+            Err(e)
         }
     }
-    out
 }
 
 pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
@@ -1109,9 +1236,10 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
             _ => dest_abs.clone(),
         }
     });
-    if dest_cmp == canon_out {
+    if dest_cmp == canon_out || dest_cmp.starts_with(&canon_out) || canon_out.starts_with(&dest_cmp)
+    {
         return Err(format!(
-            "내보내기 대상이 빌드 출력과 같은 디렉터리임: {}",
+            "내보내기 대상이 빌드 출력과 같은 디렉터리이거나 겹침: {}",
             dest.display()
         ));
     }
@@ -1174,9 +1302,11 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
     }
 
     // 목적지의 상위 구성 요소가 심볼릭 링크면 밖으로 따라가지 않는다 (#737).
+    // 모든 경로를 먼저 검증하고 임시 파일을 다 쓴 뒤에야 교체한다. 교체 실패 시
+    // 백업으로 되돌려 새 파일과 옛 파일이 섞인 상태를 남기지 않는다 (#990 리뷰).
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let canon_dest = fs::canonicalize(dest).map_err(|e| e.to_string())?;
-    for (rel, text) in &prepared {
+    for (rel, _) in &prepared {
         let mut cur = dest.to_path_buf();
         let comps: Vec<_> = rel.components().collect();
         for c in &comps[..comps.len().saturating_sub(1)] {
@@ -1207,7 +1337,64 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
                 target.display()
             ));
         }
-        write_atomic(&target, text)?;
+    }
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (rel, text) in &prepared {
+        let target = dest.join(rel);
+        match stage_atomic(&target, text) {
+            Ok(tmp) => staged.push((tmp, target)),
+            Err(e) => {
+                for (t, _) in &staged {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let rollback = |backups: &[(PathBuf, PathBuf)], placed: &[PathBuf]| {
+        for t in placed {
+            let _ = fs::remove_file(t);
+        }
+        for (bak, target) in backups {
+            let _ = fs::rename(bak, target);
+        }
+    };
+    for (tmp, target) in &staged {
+        if fs::symlink_metadata(target).is_ok() {
+            match stage_atomic(target, "") {
+                Ok(bak) => {
+                    let _ = fs::remove_file(&bak);
+                    if let Err(e) = fs::rename(target, &bak) {
+                        rollback(&backups, &placed);
+                        for (t, _) in &staged {
+                            let _ = fs::remove_file(t);
+                        }
+                        return Err(format!("기존 요약 백업 실패 {}: {e}", target.display()));
+                    }
+                    backups.push((bak, target.clone()));
+                }
+                Err(e) => {
+                    rollback(&backups, &placed);
+                    for (t, _) in &staged {
+                        let _ = fs::remove_file(t);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if let Err(e) = fs::rename(tmp, target) {
+            rollback(&backups, &placed);
+            for (t, _) in &staged {
+                let _ = fs::remove_file(t);
+            }
+            return Err(format!("요약 교체 실패 {}: {e}", target.display()));
+        }
+        placed.push(target.clone());
+    }
+    for (bak, _) in &backups {
+        let _ = fs::remove_file(bak);
     }
 
     // 더 이상 없는 낡은 요약 파일은 남기지 않는다.
@@ -2384,5 +2571,63 @@ trait ErrContains {
 impl ErrContains for Result<(), String> {
     fn as_err_contains(&self, needle: &str) -> bool {
         matches!(self, Err(e) if e.contains(needle))
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn scrub_masks_bare_query_and_all_schemes_990() {
+        for s in [
+            "https://h.example/x?SECRETTOKEN",
+            "oauth2://user:pw@h.example/x?k=v",
+            "git+ssh://git@h.example/repo?k=v",
+            "file:///srv/secret/dir/file.xml",
+            "https://h.example/x;SECRETTOKEN",
+        ] {
+            let out = scrub_str(s);
+            assert!(!out.contains("SECRETTOKEN"), "{s} -> {out}");
+            assert!(!out.contains("pw@"), "{s} -> {out}");
+            assert!(!out.contains("/srv/secret"), "{s} -> {out}");
+        }
+        // 양성: 일반 쿼리 키는 남고 값만 가려진다.
+        assert_eq!(
+            scrub_str("https://h.example/x?type=law"),
+            "https://h.example/x?type=***"
+        );
+    }
+    #[test]
+    fn broken_merged_and_overflow_are_problems_990() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law")).unwrap();
+        fs::create_dir_all(dir.join("law/summary.json")).unwrap();
+        let e = report_detailed(&dir).unwrap_err();
+        assert!(e.contains("정규 파일이 아님"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+        // 오버플로: 조각 laws 합산이 넘치면 문제로 남는다(패닉 없음).
+        let dir = std::env::temp_dir().join(format!("klaw_cs990b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for p in ["p00", "p01"] {
+            fs::create_dir_all(dir.join(format!("ordin/{p}"))).unwrap();
+            fs::write(
+                dir.join(format!("ordin/{p}/summary.json")),
+                format!("{{\"laws\":{},\"refs\":0,\"faults\":{{}}}}", i64::MAX),
+            )
+            .unwrap();
+        }
+        fs::write(
+            dir.join("ordin/summary.json"),
+            "{\"laws\":0,\"refs\":0,\"faults\":{}}",
+        )
+        .unwrap();
+        let r = report_detailed(&dir).unwrap();
+        assert!(
+            r.problems.iter().any(|p| p.contains("넘침")),
+            "{:?}",
+            r.problems
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

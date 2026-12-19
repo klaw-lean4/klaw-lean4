@@ -72,22 +72,25 @@ fn sem_files(build: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// 캐시가 어느 빌드에서 나왔는지 가리키는 지문. 파일 이름·크기·수정 시각으로 만든다.
+/// 캐시가 어느 빌드에서 나왔는지 가리키는 지문. 파일 내용 해시로 만든다.
+/// 이름·크기·mtime만으로는 같은 크기·되돌린 mtime 편집을 놓친다 (#990 리뷰).
 fn build_fingerprint(files: &[PathBuf]) -> String {
     let mut h = Sha256::new();
     for p in files {
-        let md = fs::metadata(p).ok();
-        let len = md.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = md
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.update(p.to_string_lossy().as_bytes());
+        h.update(
+            p.file_name()
+                .map(|n| n.as_encoded_bytes())
+                .unwrap_or_default(),
+        );
         h.update([0u8]);
-        h.update(len.to_le_bytes());
-        h.update(mtime.to_le_bytes());
+        match fs::read(p) {
+            Ok(bytes) => {
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
+            Err(e) => h.update(format!("!unreadable:{e}").as_bytes()),
+        }
+        h.update([0u8]);
     }
     format!("{:x}", h.finalize())
 }
@@ -383,7 +386,8 @@ fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, St
             "해석하지 못하거나 스키마가 틀린 sem 행 {malformed}개가 있습니다"
         ));
     }
-    let body = serde_json::to_string(&c).unwrap_or_else(|_| "{}".into());
+    let sorted: BTreeMap<&String, &usize> = c.iter().collect();
+    let body = serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into());
     cache_write(&cache_path, &fp, &body)?;
     Ok(c)
 }
@@ -538,8 +542,36 @@ fn find_rules_path() -> Option<PathBuf> {
     }
 }
 
-fn known_rule_names(path: &Path) -> Result<HashSet<String>, String> {
-    let mut out = HashSet::new();
+/// 규칙 표에 이미 있는 항목. 치환 규칙은 `to` 까지 같을 때만 이미 받은 것으로 본다.
+#[derive(Default)]
+struct KnownRules {
+    rules: HashMap<String, Option<String>>,
+    nouns: HashSet<String>,
+}
+
+impl KnownRules {
+    fn contains(&self, find: Option<&str>, noun: Option<&str>) -> bool {
+        if let Some(n) = noun {
+            self.nouns.contains(n)
+        } else if let Some(f) = find {
+            self.rules.contains_key(f)
+        } else {
+            false
+        }
+    }
+    fn same_as(&self, find: Option<&str>, to: Option<&str>, noun: Option<&str>) -> bool {
+        if let Some(n) = noun {
+            return self.nouns.contains(n);
+        }
+        match (find, to) {
+            (Some(f), Some(t)) => self.rules.get(f).and_then(|x| x.as_deref()) == Some(t),
+            _ => false,
+        }
+    }
+}
+
+fn known_rules(path: &Path) -> Result<KnownRules, String> {
+    let mut out = KnownRules::default();
     let txt = fs::read_to_string(path)
         .map_err(|e| format!("규칙 표를 읽지 못함 ({}): {e}", path.display()))?;
     let v: Value = serde_json::from_str(&txt)
@@ -559,7 +591,21 @@ fn known_rule_names(path: &Path) -> Result<HashSet<String>, String> {
                 path.display()
             )
         })?;
-        out.insert(f.to_string());
+        let to = match r.get("to") {
+            Some(Value::String(t)) => Some(t.clone()),
+            _ => {
+                return Err(format!(
+                    "규칙 표의 규칙 항목에 to 문자열이 없음 ({})",
+                    path.display()
+                ))
+            }
+        };
+        if out.rules.insert(f.to_string(), to).is_some() {
+            return Err(format!(
+                "규칙 표에 중복 find 가 있음: {f} ({})",
+                path.display()
+            ));
+        }
     }
     for n in nouns {
         let w = n.get("noun").and_then(Value::as_str).ok_or_else(|| {
@@ -568,7 +614,12 @@ fn known_rule_names(path: &Path) -> Result<HashSet<String>, String> {
                 path.display()
             )
         })?;
-        out.insert(format!("N:{w}"));
+        if !out.nouns.insert(w.to_string()) {
+            return Err(format!(
+                "규칙 표에 중복 noun 이 있음: {w} ({})",
+                path.display()
+            ));
+        }
     }
     Ok(out)
 }
@@ -693,6 +744,36 @@ fn validate_proposal_shape(p: &Value) -> (Result<(&str, &str, Option<&str>), Str
     }
 }
 
+/// 정상(읽히는) 문장 목록. 규칙이 이 문장들을 깨뜨리지 않는지 게이트에서 본다.
+fn collect_ok_sentences(build: &Path) -> Result<Vec<(String, String)>, String> {
+    let files = sem_files(build)?;
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for f in &files {
+        let txt = fs::read_to_string(f)
+            .map_err(|e| format!("sem 파일을 읽지 못함 ({}): {e}", f.display()))?;
+        for ln in txt.lines() {
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(ln) else {
+                continue;
+            };
+            if v.get("ok") != Some(&Value::Bool(true)) {
+                continue;
+            }
+            if let Some(t) = v.get("text").and_then(Value::as_str) {
+                let unit = v
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                seen.insert((t.to_string(), unit));
+            }
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
 fn run_gate(
     build: &Path,
     work: &Path,
@@ -722,7 +803,7 @@ fn run_gate(
     let explicit_rules = rules_path.is_some();
     let rules_resolved: Option<PathBuf> = rules_path.or_else(find_rules_path);
     let known = match &rules_resolved {
-        Some(p) => match known_rule_names(p) {
+        Some(p) => match known_rules(p) {
             Ok(k) => k,
             Err(e) => {
                 eprintln!("[gate] {e}");
@@ -734,10 +815,17 @@ fn run_gate(
                 eprintln!("[gate] 규칙 표를 찾지 못했습니다 (--rules PATH)");
                 return 1;
             }
-            HashSet::new()
+            KnownRules::default()
         }
     };
     let empty_table = TermTable::empty();
+    let ok_sentences = match collect_ok_sentences(build) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[gate] {e}");
+            return 1;
+        }
+    };
 
     let mut ok_cnt = 0usize;
     let mut total = 0usize;
@@ -784,15 +872,36 @@ fn run_gate(
                 }
             }
         };
+        let seen_key = if let Some(n) = noun {
+            format!("N:{n}")
+        } else if !find.is_empty() {
+            format!("F:{find}")
+        } else {
+            String::new()
+        };
+        let find_opt = if noun.is_none() && !find.is_empty() {
+            Some(find)
+        } else {
+            None
+        };
+        let to_opt = if noun.is_none() && !find.is_empty() {
+            Some(to)
+        } else {
+            None
+        };
         if why.is_none() && rule_name.is_empty() {
             why = Some("규칙 형식 오류".to_string());
         }
-        if why.is_none() && known.contains(&rule_name) {
+        // 같은 규칙을 두 번 세지 않는다. 뒤에 온 같은 이름의 안은 받지 않는다.
+        if why.is_none() && !seen.insert(seen_key) {
             why = Some("같은 규칙이 이미 있음".to_string());
         }
-        // 같은 규칙을 두 번 세지 않는다. 뒤에 온 같은 이름의 안은 받지 않는다.
-        if why.is_none() && !seen.insert(rule_name.clone()) {
+        if why.is_none() && known.contains(find_opt, noun) {
+            // #915: 이미 받아들인 것과 같은 규칙이면 재실행으로 보고 받아들인다.
+            // 같은 이름이라도 다른 치환이면 거부한다.
+            if !known.same_as(find_opt, to_opt, noun) {
             why = Some("같은 규칙이 이미 있음".to_string());
+        }
         }
         let mut gain = 0usize;
         if why.is_none() {
@@ -836,6 +945,43 @@ fn run_gate(
                 }
                 if gain < min_gain {
                     why = Some(format!("새로 읽히는 문장이 {gain}개"));
+                }
+            }
+        }
+        if why.is_none() {
+            // 정상 문장 회귀 검사: 읽히던 문장이 규칙 적용 뒤 안 읽히면 받지 않는다 (#990 리뷰).
+            let cand_table = noun.map(|n| TermTable::from_entries(vec![n.to_string()], vec![]));
+            for (text, unit) in &ok_sentences {
+                let needle = noun.unwrap_or(find);
+                if needle.is_empty() || !text.contains(needle) {
+                    continue;
+                }
+                let rec = FailRec {
+                    text: text.clone(),
+                    count: 1,
+                    law: String::new(),
+                    art: Value::Null,
+                    unit: unit.clone(),
+                    reason: Value::Null,
+                    reasons: Vec::new(),
+                    by_source: Vec::new(),
+                };
+                if !rec_parses_with_table(&rec, &empty_table) {
+                    continue;
+                }
+                let still_ok = if let Some(table) = &cand_table {
+                    rec_parses_with_table(&rec, table)
+                } else {
+                    let rewritten = text.replace(find, to);
+                    let rec2 = FailRec {
+                        text: rewritten,
+                        ..rec.clone()
+                    };
+                    rec_parses_with_table(&rec2, &empty_table)
+                };
+                if !still_ok {
+                    why = Some("정상 문장이 규칙 적용 뒤 읽히지 않음".to_string());
+                    break;
                 }
             }
         }
@@ -1066,6 +1212,63 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_915_known_rules_distinguishes_n_prefix_find_from_noun() {
+        let mut known = KnownRules::default();
+        known
+            .rules
+            .insert("N:값".to_string(), Some("N: 값".to_string()));
+        known.nouns.insert("값".to_string());
+        // 양성: "N:" 으로 시작하는 find 는 치환 규칙으로, noun 은 명사로 각각 찾는다.
+        assert!(known.contains(Some("N:값"), None));
+        assert!(known.contains(None, Some("값")));
+        assert!(known.same_as(Some("N:값"), Some("N: 값"), None));
+        // 음성 대조: 서로의 이름공간에서는 찾지 못하고, 다른 치환은 같은 규칙이 아니다.
+        assert!(!known.contains(Some("값"), None));
+        assert!(!known.contains(None, Some("N:값")));
+        assert!(!known.same_as(Some("N:값"), Some("다른 값"), None));
+        assert!(!known.contains(None, None));
+    }
+
+    /// #915: run_gate 에서 find="N:값" 치환 규칙과 noun="값" 명사 규칙이
+    /// seen_key(F:/N:) 분리로 중복 충돌 없이 함께 판정되는지 확인한다(INV-10).
+    #[test]
+    fn issue_915_run_gate_separates_n_prefix_find_from_noun() {
+        let root = tmp("gate915ns");
+        let build = write_build(
+            &root,
+            &[(
+                "law_1.jsonl",
+                "{\"ok\":false,\"text\":\"N:값과 적극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n",
+            )],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            concat!(
+                "{\"find\":\"N:적극\",\"to\":\"N: 적극\",\"by\":\"rule\"}\n",
+                "{\"noun\":\"적극\",\"by\":\"vocab\"}\n",
+            ),
+        )
+        .unwrap();
+        let _ = run_gate(&build, &work, None, 1, false, Some(rules));
+        let rows: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r["why"].as_str() != Some("같은 규칙이 이미 있음")),
+            "find=\"N:적극\" 와 noun=\"적극\" 이 seen_key 충돌하면 안 된다: {rows:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("klaw_prop_{name}_{}", std::process::id()));
@@ -1443,7 +1646,7 @@ mod tests {
             finds.contains(&"기존") && nouns.contains(&"적극"),
             "{finds:?} {nouns:?}"
         );
-        // 이미 받은 규칙은 다시 받지 않으므로 --accept 는 아무것도 더하지 않고 실패로 끝난다.
+        // #915: 이미 받은 규칙만 있는 재실행은 성공으로 끝나고 규칙 표를 바꾸지 않는다.
         assert_eq!(
             run(&[
                 "gate".into(),
@@ -1457,11 +1660,136 @@ mod tests {
                 "1".into(),
                 "--accept".into(),
             ]),
-            1
+            0
         );
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
         assert_eq!(v["rules"].as_array().unwrap().len(), 1);
         assert_eq!(v["nouns"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #915: 성공한 `gate --accept` 재실행은 종료 코드 0과 같은 판정 기록·규칙 표를 유지한다.
+    /// 같은 이름의 기존 규칙과 다른 치환을 제안하면 여전히 거부한다(음성 대조, INV-10).
+    #[test]
+    fn issue_915_gate_accept_rerun_is_idempotent() {
+        let root = tmp("gate915");
+        let build = write_build(
+            &root,
+            &[("law_1.jsonl", "{\"ok\":false,\"text\":\"적극 또는 소극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n")],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(
+            &rules,
+            "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"noun\":\"적극\",\"by\":\"vocab\"}\n",
+        )
+        .unwrap();
+        let args = vec![
+            "gate".to_string(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+            "--min-gain".into(),
+            "1".into(),
+            "--accept".into(),
+        ];
+        assert_eq!(run(&args), 0, "첫 실행은 받은 안을 더하고 성공해야 한다");
+        let rules_first = fs::read(&rules).unwrap();
+        let verdict_first = fs::read(work.join("verdict.jsonl")).unwrap();
+        let rules_v: Value = serde_json::from_slice(&rules_first).unwrap();
+        assert_eq!(rules_v["nouns"].as_array().unwrap().len(), 1);
+        assert_eq!(run(&args), 0, "이미 받은 안만 있는 재실행도 성공해야 한다");
+        assert_eq!(
+            fs::read(&rules).unwrap(),
+            rules_first,
+            "재실행이 규칙 표를 다시 쓰면 안 된다"
+        );
+        assert_eq!(
+            fs::read(work.join("verdict.jsonl")).unwrap(),
+            verdict_first,
+            "재실행이 판정 기록을 뒤집으면 안 된다"
+        );
+
+        // 음성 대조: 같은 이름의 기존 규칙과 다른 치환을 제안하면 여전히 거부하고 표를 바꾸지 않는다.
+        let rules_before = fs::read(&rules).unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"기존\",\"to\":\"기  존\"}\n",
+        )
+        .unwrap();
+        assert_eq!(run(&args), 1, "기존 규칙과 다른 치환은 받으면 안 된다");
+        let rows: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0]["ok"], false, "{}", rows[0]);
+        assert_eq!(rows[0]["why"], "같은 규칙이 이미 있음", "{}", rows[0]);
+        assert_eq!(
+            fs::read(&rules).unwrap(),
+            rules_before,
+            "거부된 제안이 표를 바꾸면 안 된다"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #915: 치환 규칙도 이미 받은 것과 같으면 재실행이 성공하고 판정 기록을 유지한다.
+    #[test]
+    fn issue_915_gate_accept_rule_rerun_is_idempotent() {
+        let root = tmp("gate915rule");
+        // 원문은 item 파싱에 실패하고, 띄어쓰기 치환 뒤에는 읽히는 문장(이득 1).
+        let body = "{\"ok\":false,\"text\":\"적극 또는 소극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n".to_string();
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"또는\",\"to\":\"또 는\"}\n",
+        )
+        .unwrap();
+        let args = vec![
+            "gate".to_string(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+            "--min-gain".into(),
+            "1".into(),
+            "--accept".into(),
+        ];
+        assert_eq!(run(&args), 0, "첫 실행은 치환 규칙을 더하고 성공해야 한다");
+        let rules_first = fs::read(&rules).unwrap();
+        let verdict_first = fs::read(work.join("verdict.jsonl")).unwrap();
+        let rules_v: Value = serde_json::from_slice(&rules_first).unwrap();
+        assert_eq!(rules_v["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            run(&args),
+            0,
+            "이미 받은 치환 규칙의 재실행도 성공해야 한다"
+        );
+        assert_eq!(
+            fs::read(&rules).unwrap(),
+            rules_first,
+            "재실행이 규칙 표를 다시 쓰면 안 된다"
+        );
+        assert_eq!(
+            fs::read(work.join("verdict.jsonl")).unwrap(),
+            verdict_first,
+            "재실행이 판정 기록을 뒤집으면 안 된다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1587,11 +1915,12 @@ mod tests {
             broken.to_string_lossy().into_owned(),
         ]);
         assert_eq!(rc, 1);
-        // 양성: 실제 규칙 표에 있는 규칙이면 중복으로 거부된다.
+        // 같은 이름이라도 치환 결과가 다른 기존 규칙이면 중복으로 거부된다.
+        // (같은 치환의 재실행 멱등성은 #915 시험이 따로 고정한다.)
         let rules = root.join("norm_rules.json");
         fs::write(
             &rules,
-            "{\"rules\": [{\"find\":\"한다\",\"to\":\"한 다\"}], \"nouns\": []}\n",
+            "{\"rules\": [{\"find\":\"한다\",\"to\":\"한다 \"}], \"nouns\": []}\n",
         )
         .unwrap();
         let rc = run(&[

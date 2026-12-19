@@ -1,0 +1,25 @@
+version: 2
+# 의존성·액션·베이스 이미지 갱신을 정기적으로 알린다 (#921).
+# 자동 병합하지 않는다(사람이 검토·병합). 갱신 PR 은 고정 파일(Cargo.lock · 액션 SHA · 이미지 다이제스트)을 함께 바꾼다.
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(deps)"

@@ -97,11 +97,26 @@ fn is_shard_dir(dir: &Path) -> bool {
 
 /// 부모 폴더의 `summary.json` 이 샤드 빌드라고 말할 때만 `p00..` 샤드를 수집한다.
 /// 비샤드 재빌드 뒤 남은 옛 샤드 폴더를 함께 수집하면 낡은 발견이 섞인다.
-/// 요약이 없거나 읽히지 않으면 옛 동작대로 수집한다.
-fn shards_active(dir: &Path) -> bool {
+/// 요약이 없으면 샤드만으로 판단하고, 요약이 손상됐으면 옛 샤드를 수집하지 않고 경고한다 (#990 리뷰).
+fn shards_active(dir: &Path, warnings: &mut Vec<String>) -> bool {
     let top = dir.join("summary.json");
-    if !top.is_file() {
-        return true;
+    match fs::symlink_metadata(&top) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Ok(m) if !m.file_type().is_file() => {
+            warnings.push(format!(
+                "{}: summary.json 이 정규 파일이 아님",
+                dir.display()
+            ));
+            return false;
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "{}: summary.json 을 볼 수 없음 ({e})",
+                dir.display()
+            ));
+            return false;
+        }
+        _ => {}
     }
     match fs::read_to_string(&top)
         .ok()
@@ -109,17 +124,29 @@ fn shards_active(dir: &Path) -> bool {
     {
         Some(Value::Object(obj)) => match obj.get("shards") {
             None => false,
+            Some(Value::Bool(b)) => *b,
             Some(Value::Array(a)) => !a.is_empty(),
             Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x > 0.0),
-            // 숫자 문자열("2")이나 알 수 없는 모양은 샤드가 있을 수 있으므로 조용히 버리지 않는다 (#870).
             Some(Value::String(s)) => {
                 let t = s.trim();
                 !(t.is_empty() || t == "0")
             }
             Some(Value::Null) => false,
-            _ => true,
+            Some(other) => {
+                warnings.push(format!(
+                    "{}: summary.json shards 형식이 잘못됨 ({other})",
+                    dir.display()
+                ));
+                false
+            }
         },
-        _ => true,
+        _ => {
+            warnings.push(format!(
+                "{}: summary.json 이 손상돼 샤드를 수집하지 않음",
+                dir.display()
+            ));
+            false
+        }
     }
 }
 
@@ -148,7 +175,7 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
                     if name.starts_with('.') || SKIP_DIRS.contains(&name) {
                         continue;
                     }
-                    if is_shard_dir(&p) && !shards_active(root) {
+                    if is_shard_dir(&p) && !shards_active(root, warnings) {
                         continue;
                     }
                     queue.push((p, 1));
@@ -192,7 +219,7 @@ fn candidate_files_warn(root: &Path, warnings: &mut Vec<String>) -> Vec<(String,
                 if name.starts_with('.') || SKIP_DIRS.contains(&name) {
                     continue;
                 }
-                if is_shard_dir(&p) && !shards_active(&dir) {
+                if is_shard_dir(&p) && !shards_active(&dir, warnings) {
                     continue;
                 }
                 queue.push((p, depth + 1));
@@ -404,13 +431,21 @@ pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
                     let kind = field_str(&rec, "kind");
                     let lean = field_str(&rec, "lean");
                     let grade = field_str(&rec, "grade");
+                    // 인용 대상(dst/target)만 바뀐 변화도 다른 검토 키가 되게 한다.
+                    let target = format!(
+                        "{}|{}|{}|{}",
+                        field_str(&rec, "dst"),
+                        field_str(&rec, "dst_name"),
+                        field_str(&rec, "dst_art"),
+                        field_str(&rec, "target_art")
+                    );
                     let key = fingerprint(
                         &src,
                         &grade,
                         &kind,
                         &law,
                         &art,
-                        &[quote_full, msg.clone(), lean.clone()],
+                        &[quote_full, msg.clone(), lean.clone(), target],
                     );
                     items.push(FindingItem {
                         source: src.clone(),
@@ -698,7 +733,8 @@ pub fn render_cards(items: &[FindingItem], reviewed: &HashSet<String>) -> String
         .filter(|it| !reviewed.contains(&it.key))
         .collect();
     pending.sort_by(|a, b| {
-        (&a.grade, &a.source, &a.law, &a.art).cmp(&(&b.grade, &b.source, &b.law, &b.art))
+        (&a.grade, &a.source, &a.law, &a.art, &a.kind, &a.key)
+            .cmp(&(&b.grade, &b.source, &b.law, &b.art, &b.kind, &b.key))
     });
 
     for it in pending {
@@ -776,7 +812,7 @@ pub fn render_diff(old_dir: &Path, new_dir: &Path) -> String {
         }
     }
     let order = |a: &(usize, usize, FindingItem), b: &(usize, usize, FindingItem)| {
-        (sort_key(&a.2), a.0).cmp(&(sort_key(&b.2), b.0))
+        (sort_key(&a.2), &a.2.kind, &a.2.key, a.0).cmp(&(sort_key(&b.2), &b.2.kind, &b.2.key, b.0))
     };
     added.sort_by(order);
     removed.sort_by(order);
@@ -950,7 +986,19 @@ pub fn run(args: &[String]) -> i32 {
                 }
             })
         };
-        norm(a) == norm(b)
+        if norm(a) == norm(b) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+                if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                    return true;
+                }
+            }
+        }
+        false
     };
     let out_p = Path::new(&out_file);
     let protected: Vec<PathBuf> = if let Some(bdir) = &build {
@@ -958,6 +1006,9 @@ pub fn run(args: &[String]) -> i32 {
             .into_iter()
             .map(|(_, p)| p)
             .collect();
+        // coverage.json·summary.json 도 입력 산출물이라 덮어쓰지 않는다.
+        v.push(Path::new(bdir).join("coverage.json"));
+        v.push(Path::new(bdir).join("summary.json"));
         if let Some(rp) = &reviewed_path {
             v.push(PathBuf::from(rp));
         }
@@ -967,6 +1018,8 @@ pub fn run(args: &[String]) -> i32 {
         let mut v: Vec<PathBuf> = Vec::new();
         for d in [od, nd] {
             v.extend(candidate_files(Path::new(d)).into_iter().map(|(_, p)| p));
+            v.push(Path::new(d).join("coverage.json"));
+            v.push(Path::new(d).join("summary.json"));
         }
         v
     };
@@ -980,6 +1033,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
+    let mut exit_code = 0;
     let (output, summary) = if let Some(bdir) = build {
         let reviewed: HashSet<String> = if let Some(rp) = reviewed_path {
             match fs::read_to_string(&rp).and_then(|s| {
@@ -1015,6 +1069,10 @@ pub fn run(args: &[String]) -> i32 {
                 );
             }
             return 1;
+        }
+        if !warnings.is_empty() {
+            // diff 모드와 같은 기준: 경고가 있으면 성공으로 끝내지 않는다.
+            exit_code = 1;
         }
         let pending = all.iter().filter(|it| !reviewed.contains(&it.key)).count();
         let warn = if warnings.is_empty() {
@@ -1058,12 +1116,13 @@ pub fn run(args: &[String]) -> i32 {
         )
     };
 
-    if let Err(e) = fs::write(&out_file, output) {
+    // 원자 교체로 쓴다. 하드링크된 입력 파일을 절삭하지 않는다.
+    if let Err(e) = crate::ir_metrics::write_atomic(out_p, &output) {
         eprintln!("render-review: 출력 파일 쓰기 실패: {e}");
         return 1;
     }
     println!("{summary}");
-    0
+    exit_code
 }
 
 #[cfg(test)]
@@ -1681,5 +1740,34 @@ mod tests {
         assert_eq!(rc, 1, "빈 diff 를 성공으로 끝내지 않는다");
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn shards_false_and_damaged_summary_skip_stale_shards_990() {
+        let dir = std::env::temp_dir().join(format!("klaw_rr990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::write(dir.join("faults.jsonl"), "{}\n").unwrap();
+        fs::write(dir.join("p00/faults.jsonl"), "{}\n").unwrap();
+        let rels =
+            |d: &Path| -> Vec<String> { candidate_files(d).into_iter().map(|(r, _)| r).collect() };
+        fs::write(dir.join("summary.json"), "{\"shards\": false}").unwrap();
+        assert!(
+            !rels(&dir).iter().any(|r| r.contains("p00")),
+            "{:?}",
+            rels(&dir)
+        );
+        fs::write(dir.join("summary.json"), "{broken").unwrap();
+        let mut w = Vec::new();
+        let files = candidate_files_warn(&dir, &mut w);
+        assert!(!files.iter().any(|(r, _)| r.contains("p00")));
+        assert!(!w.is_empty(), "손상 summary 는 경고가 남아야 한다");
+        fs::write(dir.join("summary.json"), "{\"shards\": true}").unwrap();
+        assert!(rels(&dir).iter().any(|r| r.contains("p00")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

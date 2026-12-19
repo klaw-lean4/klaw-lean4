@@ -264,28 +264,32 @@ fn int_to_i64(n: &klaw_xml::py::Int) -> Option<i64> {
 }
 
 /// 한 조문의 본문. 조·항·호 사이에 구분자를 넣어 이어 붙이지 않는다.
+/// 구조 경계 표식. 정규화가 공백을 지워도 항·호 경계를 가로지르는 유령 문장이
+/// 만들어지지 않게 단위 사이에 넣는다 (#990 리뷰).
+const BOUNDARY: char = '\u{1}';
+
 fn article_text(a: &Art) -> String {
     let mut parts: Vec<String> = vec![a.text.clone()];
     for p in &a.paras {
         let mut para = p.text.clone();
         for it in &p.items {
-            para.push('\n');
+            para.push(BOUNDARY);
             para.push_str(&it.text);
             for sub in &it.subs {
-                para.push('\n');
+                para.push(BOUNDARY);
                 para.push_str(&sub.text);
             }
         }
         parts.push(para);
     }
-    mnorm(&parts.join("\n"))
+    mnorm(&parts.join(&BOUNDARY.to_string()))
 }
 
 fn law_text(law: &Law) -> String {
     let mut parts: Vec<String> = law.articles.iter().map(article_text).collect();
     parts.push(mnorm(&law.addendum));
     parts.extend(law.annexes.iter().map(|an| mnorm(&an.text)));
-    parts.join("\n")
+    parts.join(&BOUNDARY.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -611,10 +615,10 @@ fn scope_texts(law: &Law, label: &str) -> Result<Vec<(&'static str, String)>, Sc
     let para_text = |p: &klaw_xml::Para| -> String {
         let mut s = p.text.clone();
         for it in &p.items {
-            s.push('\n');
+            s.push(BOUNDARY);
             s.push_str(&it.text);
             for sub in &it.subs {
-                s.push('\n');
+                s.push(BOUNDARY);
                 s.push_str(&sub.text);
             }
         }
@@ -623,7 +627,7 @@ fn scope_texts(law: &Law, label: &str) -> Result<Vec<(&'static str, String)>, Sc
     let item_text = |it: &klaw_xml::Item| -> String {
         let mut s = it.text.clone();
         for sub in &it.subs {
-            s.push('\n');
+            s.push(BOUNDARY);
             s.push_str(&sub.text);
         }
         mnorm(&s)
@@ -632,11 +636,17 @@ fn scope_texts(law: &Law, label: &str) -> Result<Vec<(&'static str, String)>, Sc
     let mut para_seen = false;
     let mut item_seen = false;
     for a in &arts {
+        // 지정한 가장 구체적인 범위만 대조한다. 호를 지정했는데 다른 호 문장이
+        // 조·항 범위에서 exact 로 통과하는 폴백을 없앤다 (#990 리뷰).
+        if spec.para.is_none() && spec.item.is_none() {
         out.push((2, "article", article_text(a)));
+        }
         if let Some(pno) = spec.para {
             for p in a.paras.iter().filter(|p| int_to_i64(&p.no) == Some(pno)) {
                 para_seen = true;
+                if spec.item.is_none() {
                 out.push((1, "para", para_text(p)));
+                }
                 if let Some(code) = spec.item {
                     for it in p.items.iter().filter(|i| int_to_i64(&i.no) == Some(code)) {
                         item_seen = true;
@@ -791,7 +801,7 @@ fn contains_bounded(hay: &str, needle: &str) -> bool {
 }
 
 fn match_text(cand: &str, texts: &[(&'static str, String)]) -> (&'static str, f64, &'static str) {
-    let c = mnorm(cand);
+    let c = mnorm(cand).replace(BOUNDARY, "");
     if c.is_empty() {
         return ("empty", 0.0, "");
     }
@@ -1569,13 +1579,47 @@ fn write_outputs_atomic(out_dir: &Path, outputs: &[(&str, &str)]) -> Result<(), 
         }
         temps.push((tmp, target));
     }
+    // 교체 실패 시 백업으로 되돌려 새 파일과 옛 파일이 섞이지 않게 한다.
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let rollback = |backups: &[(PathBuf, PathBuf)], placed: &[PathBuf]| {
+        for t in placed {
+            let _ = fs::remove_file(t);
+        }
+        for (bak, target) in backups {
+            let _ = fs::rename(bak, target);
+        }
+    };
     for (i, (tmp, target)) in temps.iter().enumerate() {
+        if fs::symlink_metadata(target).is_ok() {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak = out_dir.join(format!(
+                ".{}.{i}.{seq}.bak",
+                target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+            if let Err(e) = fs::rename(target, &bak) {
+                rollback(&backups, &placed);
+                for (t, _) in &temps {
+                    let _ = fs::remove_file(t);
+                }
+                return Err(format!("{} 백업 실패: {e}", target.display()));
+            }
+            backups.push((bak, target.clone()));
+        }
         if let Err(e) = fs::rename(tmp, target) {
-            for (t, _) in &temps[i..] {
+            rollback(&backups, &placed);
+            for (t, _) in &temps {
                 let _ = fs::remove_file(t);
             }
             return Err(format!("{} 이름 바꾸기 실패: {e}", target.display()));
         }
+        placed.push(target.clone());
+    }
+    for (bak, _) in &backups {
+        let _ = fs::remove_file(bak);
     }
     Ok(())
 }
@@ -1717,16 +1761,14 @@ mod tests {
         let v = verify_side(&cat, &mut cache, &branch);
         assert_eq!(v["status"], "exact", "{v}");
         assert_eq!(v["scope"], "item", "{v}");
-        // 가지호 문장을 본호 라벨로 대조하면 호 범위가 아니라 항 범위로 보고돼야 한다.
+        // 가지호 문장을 본호 라벨로 대조하면 항·조 범위로 폴백하지 않는다 (#990 리뷰).
         let main = json!({"law_name": "시험법", "art": "제2조 제2항 제1호", "text": "가지호에만 있는 신청 자격"});
         let v = verify_side(&cat, &mut cache, &main);
-        assert_eq!(v["status"], "exact", "{v}");
-        assert_eq!(v["scope"], "para", "{v}");
+        assert_eq!(v["status"], "missing", "{v}");
         // 본호 문장을 가지호 라벨로 대조해도 마찬가지다.
         let crossed = json!({"law_name": "시험법", "art": "제2조 제2항 제1호의2", "text": "다른 법령에 따라 허가를 받은 자"});
         let v = verify_side(&cat, &mut cache, &crossed);
-        assert_eq!(v["status"], "exact", "{v}");
-        assert_eq!(v["scope"], "para", "{v}");
+        assert_eq!(v["status"], "missing", "{v}");
     }
 
     #[test]

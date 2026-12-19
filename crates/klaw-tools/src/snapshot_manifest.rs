@@ -228,13 +228,25 @@ fn collect_xml(
             .map(|e| e.to_string_lossy().eq_ignore_ascii_case("xml"))
             .unwrap_or(false);
         if !is_xml {
+            // body/list 안의 비-XML 파일을 조용히 건너뛰어 SAME 으로 남기지 않는다 (#990 리뷰).
+            warnings.push(format!(
+                "xml 이 아닌 파일은 해시하지 않음: {}",
+                path.display()
+            ));
             continue;
         }
         let stem = match path.file_stem() {
             Some(s) => encode_name(s),
-            None => continue,
+            None => {
+                warnings.push(format!(
+                    "파일 이름이 비어 해시하지 않음: {}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         if stem.is_empty() {
+            warnings.push(format!("빈 stem xml 은 해시하지 않음: {}", path.display()));
             continue;
         }
         files.push((join_serial(prefix, rel, &stem), path));
@@ -272,13 +284,17 @@ pub fn scan_with_warnings(
         let name = entry.file_name().to_string_lossy().into_owned();
         let ft = entry.file_type()?;
         if ft.is_dir() {
+            // 숨김·밑줄 폴더와 최상위 정규 파일은 의도된 제외라 치명 경고로 삼지 않는다 (#990 리뷰).
             if name.starts_with('.') || name.starts_with('_') {
-                warnings.push(format!("숨김·밑줄 대상은 건너뜀: {name}"));
                 continue;
             }
             dirs.push(path);
+        } else if ft.is_file() {
+            continue;
         } else {
-            warnings.push(format!("최상위 파일은 대상이 아니어서 건너뜀: {name}"));
+            warnings.push(format!(
+                "최상위 항목이 파일·디렉터리가 아니어서 건너뜀: {name}"
+            ));
         }
     }
     dirs.sort();
@@ -403,9 +419,19 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "out".into());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.to_path_buf();
-    tmp.set_file_name(format!(".{name}.tmp{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    tmp.set_file_name(format!(".{name}.tmp{}.{seq}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e
@@ -483,8 +509,18 @@ fn write_staged(path: &Path, bytes: &[u8], tag: &str) -> std::io::Result<PathBuf
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "out".into());
-    let tmp = path.with_file_name(format!(".{name}.{tag}{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{tag}{}.{seq}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     Ok(tmp)
 }
 
@@ -2074,5 +2110,26 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn warning_asymmetry_fixed_990() {
+        let dir = std::env::temp_dir().join(format!("klaw_snap990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("law/body")).unwrap();
+        fs::create_dir_all(dir.join("_hidden")).unwrap();
+        fs::write(dir.join("README.txt"), "x").unwrap();
+        fs::write(dir.join("law/body/1.xml"), "<x/>").unwrap();
+        let (_, w) = scan_with_warnings(&dir, 1).unwrap();
+        assert!(w.is_empty(), "의도된 제외는 경고가 아니다: {w:?}");
+        fs::write(dir.join("law/body/note.txt"), "x").unwrap();
+        fs::write(dir.join("law/body/.xml"), "<x/>").unwrap();
+        let (_, w) = scan_with_warnings(&dir, 1).unwrap();
+        assert_eq!(w.len(), 2, "비-XML·빈 stem 은 경고다: {w:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

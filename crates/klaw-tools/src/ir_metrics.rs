@@ -52,7 +52,7 @@ pub fn is_sha40(s: &str) -> bool {
 pub fn iso_date(text: &str) -> Option<String> {
     static RX: OnceLock<Regex> = OnceLock::new();
     // 긴 숫자열의 일부나 달력에 없는 날짜를 날짜로 받지 않는다 (#739/#870).
-    let rx = RX.get_or_init(|| Regex::new(r"(\d{4})-?(\d{2})-?(\d{2})").unwrap());
+    let rx = RX.get_or_init(|| Regex::new(r"(\d{4})(-?)(\d{2})(-?)(\d{2})").unwrap());
     for caps in rx.captures_iter(text) {
         let m0 = caps.get(0).unwrap();
         let prev = text[..m0.start()].chars().next_back();
@@ -61,13 +61,16 @@ pub fn iso_date(text: &str) -> Option<String> {
         {
             continue;
         }
+        if caps[2].is_empty() != caps[4].is_empty() {
+            continue; // 2026-1225 같은 혼합 형식은 받지 않는다.
+        }
         let Ok(y) = caps[1].parse::<i32>() else {
             continue;
         };
-        let Ok(m) = caps[2].parse::<u32>() else {
+        let Ok(m) = caps[3].parse::<u32>() else {
             continue;
         };
-        let Ok(d) = caps[3].parse::<u32>() else {
+        let Ok(d) = caps[5].parse::<u32>() else {
             continue;
         };
         if let Some(nd) = chrono::NaiveDate::from_ymd_opt(y, m, d) {
@@ -236,6 +239,20 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
         .collect();
     let s = load_obj_checked(&d.join("summary.json"))?;
     let c = load_obj_checked(&d.join("coverage.json"))?;
+    // 있는 값이 정수가 아니거나 음수면 null 로 접지 않고 실패한다 (#990 리뷰).
+    let strict_int =
+        |obj: &Map<String, Value>, k: &str, file: &str| -> Result<Option<i64>, String> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_i64() {
+                    Some(x) if x >= 0 => Ok(Some(x)),
+                    _ => Err(format!(
+                        "{}: {file}.{k} 가 0 이상의 정수가 아님: {v}",
+                        d.display()
+                    )),
+                },
+            }
+        };
     if let Some(ref so) = s {
         for k in [
             "laws",
@@ -244,14 +261,14 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
             "roundtrip_checked",
             "roundtrip_ok",
         ] {
-            if let Some(v) = so.get(k).and_then(Value::as_i64) {
+            if let Some(v) = strict_int(so, k, "summary.json")? {
                 m.insert(k.into(), json!(v));
             }
         }
     }
     if let Some(ref co) = c {
         for k in ["units", "parsed"] {
-            if let Some(v) = co.get(k).and_then(Value::as_i64) {
+            if let Some(v) = strict_int(co, k, "coverage.json")? {
                 m.insert(k.into(), json!(v));
             }
         }
@@ -274,6 +291,14 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
     let graded_ok = ["conflicts", "quantity_conflicts", "definition_conflicts"]
         .iter()
         .all(|k| recs.get(k).and_then(|o| o.as_ref()).is_some());
+    if let Some(fv) = s.as_ref().and_then(|so| so.get("faults")) {
+        if !fv.is_null() && !fv.is_object() {
+            return Err(format!(
+                "{}: summary.json.faults 가 객체가 아님",
+                d.display()
+            ));
+        }
+    }
     if let Some(faults) = s
         .as_ref()
         .and_then(|so| so.get("faults"))
@@ -281,10 +306,20 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
     {
         let mut g: HashMap<String, i64> = HashMap::new();
         for (k, v) in faults {
-            if let Some(n) = v.as_i64() {
-                let gr = k.split('/').next().unwrap_or("");
-                *g.entry(gr.to_string()).or_insert(0) += n;
+            let n = match v.as_i64() {
+                Some(n) if n >= 0 => n,
+                _ => {
+                    return Err(format!(
+                        "{}: summary.json.faults.{k} 가 0 이상의 정수가 아님: {v}",
+                        d.display()
+                    ))
             }
+            };
+            let gr = k.split('/').next().unwrap_or("");
+            let e = g.entry(gr.to_string()).or_insert(0);
+            *e = e
+                .checked_add(n)
+                .ok_or_else(|| format!("{}: summary.json.faults 합산이 넘침", d.display()))?;
         }
         if graded_ok {
             for k in [
@@ -327,7 +362,7 @@ fn one(d: &Path) -> Result<Map<String, Value>, String> {
     Ok(m)
 }
 
-fn merge(rows: &[Map<String, Value>]) -> Map<String, Value> {
+fn merge(rows: &[Map<String, Value>]) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for &k in CORPUS_KEYS {
         let vals: Vec<Option<i64>> = rows
@@ -339,11 +374,15 @@ fn merge(rows: &[Map<String, Value>]) -> Map<String, Value> {
         } else if NOT_ADDITIVE.contains(&k) {
             out.insert(k.into(), json!(vals[0].unwrap()));
         } else {
-            let sum: i64 = vals.into_iter().flatten().sum();
+            let sum = vals
+                .into_iter()
+                .flatten()
+                .try_fold(0i64, |a, b| a.checked_add(b))
+                .ok_or_else(|| format!("코퍼스 {k} 합산이 넘침"))?;
             out.insert(k.into(), json!(sum));
         }
     }
-    out
+    Ok(out)
 }
 
 const MAX_SAMPLES_PER_CORPUS: usize = 5;
@@ -984,18 +1023,45 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Result<Value,
         let mut faults: BTreeMap<String, i64> = BTreeMap::new();
         for p in dirs {
             if let Some(c) = load_obj_checked(&p.join("coverage.json"))? {
+                let strict = |v: Option<&Value>, what: &str| -> Result<i64, String> {
+                    match v {
+                        None | Some(Value::Null) => Ok(0),
+                        Some(x) => match x.as_i64() {
+                            Some(n) if n >= 0 => Ok(n),
+                            _ => Err(format!(
+                                "{}: {what} 가 0 이상의 정수가 아님: {x}",
+                                p.display()
+                            )),
+                        },
+                    }
+                };
+                if let Some(blv) = c.get("by_level") {
+                    if !blv.is_null() && !blv.is_object() {
+                        return Err(format!("{}: coverage.by_level 이 객체가 아님", p.display()));
+                    }
+                }
                 if let Some(bl) = c.get("by_level").and_then(Value::as_object) {
                     for (lv, v) in bl {
-                        let ok = v.get("ok").and_then(Value::as_i64).unwrap_or(0);
-                        let fail = v.get("fail").and_then(Value::as_i64).unwrap_or(0);
+                        let ok = strict(v.get("ok"), "coverage.by_level.ok")?;
+                        let fail = strict(v.get("fail"), "coverage.by_level.fail")?;
                         let e = levels.entry(lv.clone()).or_insert((0, 0));
-                        e.0 += ok;
-                        e.1 += fail;
+                        e.0 = e.0.checked_add(ok).ok_or("by_level 합산 넘침")?;
+                        e.1 = e.1.checked_add(fail).ok_or("by_level 합산 넘침")?;
+                    }
+                }
+                if let Some(frv) = c.get("fail_reason") {
+                    if !frv.is_null() && !frv.is_object() {
+                        return Err(format!(
+                            "{}: coverage.fail_reason 이 객체가 아님",
+                            p.display()
+                        ));
                     }
                 }
                 if let Some(fr) = c.get("fail_reason").and_then(Value::as_object) {
                     for (k, v) in fr {
-                        *reasons.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                        let n = strict(Some(v), "coverage.fail_reason")?;
+                        let e = reasons.entry(k.clone()).or_insert(0);
+                        *e = e.checked_add(n).ok_or("fail_reason 합산 넘침")?;
                     }
                 }
                 if let Some(arr) = c
@@ -1004,21 +1070,51 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Result<Value,
                     .and_then(Value::as_array)
                 {
                     for pair in arr {
-                        if let Some(pa) = pair.as_array() {
-                            if let (Some(k), Some(n)) = (
-                                pa.first().and_then(Value::as_str),
-                                pa.get(1).and_then(Value::as_i64),
-                            ) {
-                                *tails.entry(k.to_string()).or_insert(0) += n;
-                            }
+                        let pa = pair.as_array().ok_or_else(|| {
+                            format!(
+                                "{}: unknown_predicate_tails 항목이 배열이 아님",
+                                p.display()
+                            )
+                        })?;
+                        let k = pa.first().and_then(Value::as_str).ok_or_else(|| {
+                            format!(
+                                "{}: unknown_predicate_tails 키가 문자열이 아님",
+                                p.display()
+                            )
+                        })?;
+                        let n = match pa.get(1).and_then(Value::as_i64) {
+                            Some(n) if n >= 0 => n,
+                            _ => {
+                                return Err(format!(
+                                    "{}: unknown_predicate_tails 값이 0 이상의 정수가 아님",
+                                    p.display()
+                                ))
                         }
+                        };
+                        let e = tails.entry(k.to_string()).or_insert(0);
+                        *e = e.checked_add(n).ok_or("tails 합산 넘침")?;
                     }
                 }
             }
             if let Some(s) = load_obj_checked(&p.join("summary.json"))? {
+                if let Some(fv) = s.get("faults") {
+                    if !fv.is_null() && !fv.is_object() {
+                        return Err(format!("{}: summary.faults 가 객체가 아님", p.display()));
+                    }
+                }
                 if let Some(fs_map) = s.get("faults").and_then(Value::as_object) {
                     for (k, v) in fs_map {
-                        *faults.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                        let n = match v.as_i64() {
+                            Some(n) if n >= 0 => n,
+                            _ => {
+                                return Err(format!(
+                                    "{}: summary.faults.{k} 가 0 이상의 정수가 아님: {v}",
+                                    p.display()
+                                ))
+                            }
+                        };
+                        let e = faults.entry(k.clone()).or_insert(0);
+                        *e = e.checked_add(n).ok_or("faults 합산 넘침")?;
                     }
                 }
             }
@@ -1082,11 +1178,9 @@ fn snapshot_hash(snap: Option<&Path>) -> Result<Option<String>, String> {
     let Some(snap) = snap else {
         return Ok(None);
     };
-    let rd = match fs::read_dir(snap) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("스냅샷을 읽지 못함 ({}): {e}", snap.display())),
-    };
+    // --snap 을 지정했으면 없는 스냅샷·매니페스트를 null 해시로 통과시키지 않는다 (#990 리뷰).
+    let rd =
+        fs::read_dir(snap).map_err(|e| format!("스냅샷을 읽지 못함 ({}): {e}", snap.display()))?;
     let mut files = Vec::new();
     for ent in rd {
         let ent = ent.map_err(|e| format!("스냅샷 항목을 읽지 못함: {e}"))?;
@@ -1096,7 +1190,10 @@ fn snapshot_hash(snap: Option<&Path>) -> Result<Option<String>, String> {
         }
     }
     if files.is_empty() {
-        return Ok(None);
+        return Err(format!(
+            "스냅샷에 manifest.jsonl 이 없음: {}",
+            snap.display()
+        ));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
@@ -1104,28 +1201,50 @@ fn snapshot_hash(snap: Option<&Path>) -> Result<Option<String>, String> {
         // 손상된 매니페스트를 빈 목록의 해시로 접지 않는다 (#739/#870).
         let rows_v = records_checked(&mf)?
             .ok_or_else(|| format!("매니페스트가 사라짐: {}", mf.display()))?;
-        let mut rows: Vec<(String, String)> = rows_v
-            .into_iter()
-            .map(|r| {
-                if !r.is_object() {
-                    return (format!("!{}", r), String::new());
+        if rows_v.is_empty() {
+            return Err(format!("매니페스트가 비어 있음: {}", mf.display()));
                 }
+        let mut rows: Vec<(String, String)> = Vec::with_capacity(rows_v.len());
+        for r in rows_v {
                 let serial = r
                     .get("serial")
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .unwrap_or_default();
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "매니페스트 serial 이 비어 있지 않은 문자열이 아님: {}",
+                        mf.display()
+                    )
+                })?
+                .to_string();
                 let sha = r
                     .get("sha256")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                (serial, sha)
+                .filter(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             })
-            .collect();
+                .ok_or_else(|| {
+                    format!(
+                        "매니페스트 sha256 이 64자 소문자 16진수가 아님: {}",
+                        mf.display()
+                    )
+                })?
+                .to_string();
+            rows.push((serial, sha));
+        }
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for (serial, _) in &rows {
+                if !seen.insert(serial.clone()) {
+                    return Err(format!(
+                        "매니페스트 serial 중복 ({serial}): {}",
+                        mf.display()
+                    ));
+                }
+            }
+        }
         rows.sort();
         let payload = serde_json::to_string(&json!([dir_name, rows])).unwrap_or_default();
         h.update(payload.as_bytes());
@@ -1383,15 +1502,25 @@ pub fn collect(
             for d in dirs {
                 rows.push(one(d)?);
             }
-            merge(&rows)
+            merge(&rows)?
         };
         // 샤드 구조(단일 샤드 p00 포함)에 최상위 summary.json 이 있으면 병합본의 laws·roundtrip 지표를 우선 반영한다.
         let is_sharded = dirs.iter().any(|d| d != &out.join(name));
         if is_sharded {
             if let Some(merged_s) = load_obj_checked(&out.join(name).join("summary.json"))? {
                 for &k in &["laws", "roundtrip_checked", "roundtrip_ok"] {
-                    if let Some(v) = merged_s.get(k).and_then(Value::as_i64) {
-                        m.insert(k.into(), json!(v));
+                    match merged_s.get(k) {
+                        None | Some(Value::Null) => {}
+                        Some(v) => match v.as_i64() {
+                            Some(x) if x >= 0 => {
+                                m.insert(k.into(), json!(x));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{name}/summary.json.{k} 가 0 이상의 정수가 아님: {v}"
+                                ))
+                            }
+                        },
                     }
                 }
             }
@@ -1449,20 +1578,27 @@ pub fn collect(
             })
         })
         .unwrap_or(false);
+    if let Some(sv) = st.get("steps") {
+        if !sv.is_null() && !sv.is_array() {
+            return Err("build_status.steps 가 배열이 아님".into());
+        }
+    }
     let seconds: Option<i64> = if corpora.contains_key("ordin") && !has_ordin_step {
         None
     } else {
+        // 단계 하나라도 seconds 가 없으면 부분합을 전체 시간으로 기록하지 않는다.
         let mut vals: Vec<f64> = Vec::new();
+        let mut complete = steps_arr.map(|a| !a.is_empty()).unwrap_or(false);
         for s in steps_arr.map(|a| a.as_slice()).unwrap_or(&[]) {
             match s.get("seconds") {
-                None | Some(Value::Null) => {}
+                None | Some(Value::Null) => complete = false,
                 Some(v) => match v.as_f64() {
                     Some(x) if x.is_finite() && x >= 0.0 => vals.push(x),
                     _ => return Err("build_status.steps 의 seconds 가 음수이거나 수가 아님".into()),
                 },
             }
         }
-        if vals.is_empty() {
+        if !complete || vals.is_empty() {
             None
         } else {
             Some(vals.iter().sum::<f64>().round() as i64)
@@ -1763,7 +1899,7 @@ mod tests {
         let ord_dirs = p.get("ordin").expect("ordin shards detected");
         assert_eq!(ord_dirs.len(), 2);
         let rows: Vec<_> = ord_dirs.iter().map(|d| one(d).unwrap()).collect();
-        let m = merge(&rows);
+        let m = merge(&rows).unwrap();
         assert_eq!(m["conflicts"], 2);
         assert_eq!(m["grade_b"], 1);
         assert_eq!(m["grade_c"], 1);
@@ -2217,7 +2353,7 @@ mod tests {
         assert!(collect(&dir, commit, Some(&snap), None).is_err());
         fs::write(
             snap.join("law/manifest.jsonl"),
-            "{\"serial\":\"1\",\"sha256\":\"ab\"}\n",
+            "{\"serial\":\"1\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n",
         )
         .unwrap();
         let (row, _) = collect(&dir, commit, Some(&snap), None).unwrap();
@@ -2297,5 +2433,18 @@ mod tests {
             1
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn snapshot_and_seconds_and_corpus_types_strict_990() {
+        assert!(snapshot_hash(Some(Path::new("/nonexistent-klaw-990"))).is_err());
+        assert!(snapshot_hash(None).unwrap().is_none());
+        assert_eq!(iso_date("2026-1225"), None);
+        assert_eq!(iso_date("2026-12-25").as_deref(), Some("2026-12-25"));
+        assert_eq!(iso_date("20261225").as_deref(), Some("2026-12-25"));
     }
 }

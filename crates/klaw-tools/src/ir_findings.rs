@@ -164,14 +164,13 @@ pub fn check(items: &[Value]) -> Vec<String> {
                 errs.push(format!("{who}: checked({c}) 가 미래 날짜임"));
             }
         }
-        if let Some(iss) = f.get("issue") {
-            let neg = match iss {
-                Value::Number(n) => n.as_i64().map(|x| x < 0).unwrap_or(true),
-                Value::String(s) => s.trim().parse::<i64>().map(|x| x < 0).unwrap_or(true),
-                _ => true,
-            };
-            if neg {
-                errs.push(format!("{who}: issue 가 음수이거나 정수가 아님"));
+        // issue·regression 은 양의 정수 번호여야 한다. 문자열·0·음수는 보고서에서
+        // 조용히 버려지거나 #0 링크가 되므로 여기서 거부한다. null 은 없음과 같다 (#990 리뷰).
+        for key in ["issue", "regression"] {
+            match f.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::Number(n)) if n.as_i64().map(|x| x > 0).unwrap_or(false) => {}
+                Some(_) => errs.push(format!("{who}: {key} 는 양의 정수여야 함")),
             }
         }
         let places = f
@@ -186,7 +185,7 @@ pub fn check(items: &[Value]) -> Vec<String> {
         }
         for (pi, p) in places.iter().enumerate() {
             match p.get("law_id") {
-                Some(Value::String(s)) if !s.trim().is_empty() => {}
+                Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_whitespace) => {}
                 Some(Value::String(_)) | None => {
                     errs.push(format!("{who}: places[{pi}].law_id 가 비어 있음"));
                 }
@@ -196,7 +195,7 @@ pub fn check(items: &[Value]) -> Vec<String> {
         }
         let bad_place = places.iter().any(|p| {
             !(is_truthy(p.get("law"))
-                && matches!(p.get("law_id"), Some(Value::String(s)) if !s.trim().is_empty())
+                && matches!(p.get("law_id"), Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_whitespace))
                 && p.get("art").and_then(art_code).is_some())
         });
         if bad_place {
@@ -828,7 +827,9 @@ mod tests {
         let mut neg = sample_item("인용");
         neg["issue"] = json!(-5);
         assert!(
-            check(&[neg]).iter().any(|e| e.contains("issue 가 음수")),
+            check(&[neg])
+                .iter()
+                .any(|e| e.contains("issue 는 양의 정수")),
             "{:?}",
             check(&[sample_item("인용")])
         );
@@ -843,5 +844,36 @@ mod tests {
         let items = load(&p).unwrap();
         let errs = check(&items);
         assert!(errs.is_empty(), "{errs:?}");
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    use serde_json::json;
+    fn item() -> Value {
+        json!({"id":"danglingArticle:001234:제5조","kind":"danglingArticle","grade":"A",
+        "places":[{"law":"시험법","law_id":"001234","art":"제5조","quote":"인용"}],
+        "fact":"없는 조 인용","verdict":"확인","checked_by":"tester",
+        "checked":"2026-12-10","snapshot":"2026-12-09"})
+    }
+    #[test]
+    fn issue_must_be_positive_int_990() {
+        for bad in [json!(0), json!("485"), json!(-1), json!(1.5)] {
+            let mut v = item();
+            v["issue"] = bad.clone();
+            assert!(!check(&[v]).is_empty(), "issue={bad} 는 거부돼야 한다");
+        }
+        for good in [json!(485), Value::Null] {
+            let mut v = item();
+            v["issue"] = good.clone();
+            assert!(check(&[v]).is_empty(), "issue={good} 는 통과해야 한다");
+        }
+        let mut v = item();
+        v["regression"] = json!("12");
+        assert!(!check(&[v]).is_empty());
+        let mut v = item();
+        v["places"][0]["law_id"] = json!(" 001234 ");
+        assert!(!check(&[v]).is_empty(), "공백 든 law_id 거부");
     }
 }

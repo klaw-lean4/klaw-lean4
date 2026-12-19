@@ -98,7 +98,11 @@ impl Entry {
     }
     /// 내용이 같은지만 본다(mtime 은 무시).
     fn same_content(&self, other: &Entry) -> bool {
-        self.kind == other.kind && self.hash == other.hash && self.len == other.len
+        // 실행 비트(mode)만 바뀐 변경도 흡수하지 않는다 (#990 리뷰).
+        self.kind == other.kind
+            && self.hash == other.hash
+            && self.len == other.len
+            && self.mode == other.mode
     }
 }
 
@@ -198,16 +202,22 @@ fn mode_of(meta: &fs::Metadata) -> u32 {
 }
 
 /// 심볼릭 링크가 디렉터리를 가리킬 때 그 안 파일들의 변화를 해시로 접는다 (#870).
+/// 이름·길이·mtime만이 아니라 파일 내용·권한·링크 대상까지 해시하고, 깊이 초과와
+/// 중첩 링크도 침묵 절단하지 않고 표식으로 남긴다 (#990 리뷰).
 fn linked_tree_hash(path: &Path) -> u64 {
     let mut h = FNV_OFFSET;
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
     while let Some((d, depth)) = stack.pop() {
         if depth > 8 {
+            h = content_hash(h, b"!depth-exceeded:");
+            h = content_hash(h, d.as_os_str().as_encoded_bytes());
             continue;
         }
         let canon = fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
         if !seen.insert(canon) {
+            h = content_hash(h, b"!cycle:");
+            h = content_hash(h, d.as_os_str().as_encoded_bytes());
             continue;
         }
         let Ok(rd) = fs::read_dir(&d) else {
@@ -219,16 +229,34 @@ fn linked_tree_hash(path: &Path) -> u64 {
         for p in names {
             let Some(n) = p.file_name() else { continue };
             h = content_hash(h, n.as_encoded_bytes());
-            if let Ok(md) = fs::symlink_metadata(&p) {
+            let Ok(md) = fs::symlink_metadata(&p) else {
+                h = content_hash(h, b"!no-metadata");
+                continue;
+            };
                 h = content_hash(h, &md.len().to_le_bytes());
-                if let Ok(t) = md.modified() {
-                    if let Ok(dur) = t.duration_since(UNIX_EPOCH) {
-                        h = content_hash(h, &dur.as_nanos().to_le_bytes());
+            h = content_hash(h, &mode_of(&md).to_le_bytes());
+            let ft = md.file_type();
+            if ft.is_symlink() {
+                h = content_hash(h, b"!symlink:");
+                match fs::read_link(&p) {
+                    Ok(t) => h = content_hash(h, t.as_os_str().as_encoded_bytes()),
+                    Err(_) => h = content_hash(h, b"!unreadable-link"),
                     }
-                }
-                if md.is_dir() {
+                if fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
                     stack.push((p, depth + 1));
+                } else if let Some(fh) = file_content_hash(&p) {
+                    h = content_hash(h, &fh.to_le_bytes());
                 }
+            } else if ft.is_dir() {
+                h = content_hash(h, b"!dir");
+                    stack.push((p, depth + 1));
+            } else if ft.is_file() {
+                match file_content_hash(&p) {
+                    Some(fh) => h = content_hash(h, &fh.to_le_bytes()),
+                    None => h = content_hash(h, b"!unreadable-file"),
+                }
+            } else {
+                h = content_hash(h, b"!other");
             }
         }
     }
@@ -315,7 +343,13 @@ fn take_snapshot_report(
                     notes.push(format!("제외한 디렉터리: {key}/"));
                     continue;
                 }
-                out.insert(format!("{key}/"), Entry::dir());
+                out.insert(
+                    format!("{key}/"),
+                    Entry {
+                        mode: mode_of(&meta),
+                        ..Entry::dir()
+                    },
+                );
                 children.push((p, depth + 1, key));
                 continue;
             }
@@ -1167,5 +1201,40 @@ mod tests {
             assert_ne!(s2, s3, "링크 너머 디렉터리 내용 변화를 감지해야 한다");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn mode_change_and_linked_content_detected_990() {
+        let a = Entry {
+            kind: Kind::File,
+            hash: 1,
+            len: 1,
+            mtime: 0,
+            mode: 0o644,
+        };
+        let b = Entry {
+            mode: 0o755,
+            ..a.clone()
+        };
+        assert!(!a.same_content(&b), "실행 비트 변경은 흡수하지 않는다");
+        assert!(a.same_content(&a.clone()));
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("klaw_ab990_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("real")).unwrap();
+            fs::write(dir.join("real/f.txt"), "aaaa").unwrap();
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+            let h1 = linked_tree_hash(&dir.join("link"));
+            // 같은 길이·같은 이름으로 내용만 바꾼다.
+            fs::write(dir.join("real/f.txt"), "bbbb").unwrap();
+            let h2 = linked_tree_hash(&dir.join("link"));
+            assert_ne!(h1, h2, "링크 트리 내용 변경이 해시에 드러나야 한다");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

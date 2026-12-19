@@ -50,7 +50,18 @@ fn article_blocks(text: &str) -> Vec<(usize, usize)> {
         }
         let body_start = gt + 1;
         let close_rel = text[body_start..].find(CLOSE);
-        let next_open_rel = text[body_start..].find(OPEN);
+        // `<조문단위목록>` 같은 접두 일치에서 블록을 자르지 않는다 (#990 리뷰).
+        let mut next_open_rel = None;
+        let mut scan = body_start;
+        while let Some(rel) = text[scan..].find(OPEN) {
+            let cand = scan + rel;
+            let after = &text[cand + OPEN.len()..];
+            if after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+                next_open_rel = Some(cand - body_start);
+                break;
+            }
+            scan = cand + OPEN.len();
+        }
         match (close_rel, next_open_rel) {
             (Some(c), Some(n)) if n < c => {
                 out.push((start, body_start + n));
@@ -95,7 +106,17 @@ pub fn article_header(block: &str) -> Option<(i64, i64)> {
     let no: i64 = c[1].parse().ok()?;
     let branch: i64 = match c.get(2) {
         Some(m) => m.as_str().parse().ok()?,
-        None => 0,
+        None => {
+            // 가지번호 태그가 있는데 형식이 틀리면 제N조(가지 0)로 접지 않는다.
+            let head_end = after
+                .find("<조문여부")
+                .or_else(|| after.find("<조문내용"))
+                .unwrap_or(after.len());
+            if after[..head_end].contains("<조문가지번호") {
+                return None;
+            }
+            0
+        }
     };
     if block.contains("<조문여부") {
         let yn_rx =
@@ -426,18 +447,31 @@ fn fault_key(v: &serde_json::Value) -> String {
 pub fn fault_keys(path: &Path) -> Result<Vec<String>, String> {
     let txt = fs::read_to_string(path).map_err(|e| format!("{e}"))?;
     let mut out = Vec::new();
-    for ln in txt.lines() {
+    for (idx, ln) in txt.lines().enumerate() {
         let t = ln.trim();
         if t.is_empty() {
             continue;
         }
-        // 손상된 행(비객체·빈 객체·아는 키가 없는 객체)은 결함으로 세지 않는다 (#870).
-        if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(t) {
+        // 손상 행을 버리면 양쪽 손상 시에도 new_faults=0 으로 유효 표본이 된다 (#990 리뷰).
+        let v: serde_json::Value = serde_json::from_str(t).map_err(|e| {
+            format!(
+                "{}:{}: 결함 행 JSON 해석 실패: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        let m = v
+            .as_object()
+            .ok_or_else(|| format!("{}:{}: 결함 행이 객체가 아님", path.display(), idx + 1))?;
             let known = ["kind", "law_name", "law", "art", "quote", "msg", "lean"];
-            if known.iter().any(|k| m.contains_key(*k)) {
-                out.push(fault_key(&serde_json::Value::Object(m)));
-            }
+        if !known.iter().any(|k| m.contains_key(*k)) {
+            return Err(format!(
+                "{}:{}: 결함 행에 아는 키가 없음",
+                path.display(),
+                idx + 1
+            ));
         }
+        out.push(fault_key(&v));
     }
     Ok(out)
 }
@@ -602,7 +636,7 @@ pub fn run(args: &[String]) -> i32 {
             },
             "-h" | "--help" => {
                 eprintln!("usage: klaw-tools mutation-survey --body <xml-dir> --evidence <out-dir> [--seed 20261211] [--per-kind 5] [--timeout 600]");
-                return 0;
+                return if args.len() == 1 { 0 } else { 2 };
             }
             other => {
                 eprintln!("mutation-survey: 알 수 없는 인자: {other}");
@@ -1192,14 +1226,12 @@ mod tests {
         let mutp = dir.join("mut.jsonl");
         fs::write(&base, "123\n{}\n{\"unknown\":1}\n").unwrap();
         fs::write(&mutp, "[]\n\n\"text\"\n{\"other\":2}\n").unwrap();
-        let bk = fault_keys(&base).unwrap();
-        let mk = fault_keys(&mutp).unwrap();
-        assert!(bk.is_empty() && mk.is_empty(), "{bk:?} {mk:?}");
-        assert_eq!(
-            new_faults(&bk, &mk),
-            0,
-            "손상 행이 새 결함으로 세어지면 안 된다"
-        );
+        // 손상 행은 버려 유효 표본으로 만들지 않고 오류로 낸다 (#990 리뷰).
+        assert!(fault_keys(&base).is_err());
+        assert!(fault_keys(&mutp).is_err());
+        // 양성: 정상 행만 있으면 읽힌다.
+        fs::write(&base, "{\"kind\":\"danglingArticle\",\"art\":7}\n").unwrap();
+        assert_eq!(fault_keys(&base).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1216,5 +1248,29 @@ mod tests {
         );
         assert_eq!(r, Err("timeout".to_string()));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn list_tag_and_bad_branch_not_folded_990() {
+        let xml = "<법령><조문단위목록><조문단위><조문번호>1</조문번호><조문내용>제1조 가</조문내용></조문단위></조문단위목록></법령>";
+        assert_eq!(article_blocks(xml).len(), 1);
+        assert!(delete_article(xml, 1, 0).is_ok());
+        // 가지번호 형식이 틀리면 제1조로 접지 않는다.
+        assert_eq!(
+            article_header(
+                "<조문단위><조문번호>1</조문번호><조문가지번호>가</조문가지번호>x</조문단위>"
+            ),
+            None
+        );
+        assert_eq!(
+            article_header(
+                "<조문단위><조문번호>1</조문번호><조문가지번호>2</조문가지번호>x</조문단위>"
+            ),
+            Some((1, 2))
+        );
     }
 }

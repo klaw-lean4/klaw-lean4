@@ -12,6 +12,7 @@
 //! - `mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]`
 //! - `corpus-summary OUT [--export DIR]`
 //! - `compare-build OLD_OUT NEW_OUT`
+//! - `supply-chain-check [--root <dir>]`
 
 mod audit_candidates;
 mod auto_build;
@@ -35,6 +36,7 @@ mod sensitive_guard;
 mod site_data;
 mod skill_check;
 mod snapshot_manifest;
+mod supply_chain;
 
 use std::process::ExitCode;
 
@@ -63,7 +65,9 @@ fn usage() {
            audit-candidates --build DIR --snap DIR --out DIR [--limit N]\n\
            propose-norm-rules <propose|gate> --build DIR --work DIR [options]\n\
            mutation-survey --body DIR --evidence DIR [--seed N] [--per-kind N]\n\
-           auto-build [--once] [--interval SEC] [--debounce SEC] [--root DIR] [-- CMD...]"
+           auto-build [--once] [--interval SEC] [--debounce SEC] [--root DIR] [-- CMD...]\n\
+           supply-chain-check [--root DIR]\n\
+         "
     );
 }
 
@@ -107,6 +111,7 @@ fn main() -> ExitCode {
         "propose-norm-rules" => propose_norm_rules::run(rest),
         "mutation-survey" => mutation_survey::run(rest),
         "auto-build" => auto_build::run(rest),
+        "supply-chain-check" => supply_chain::run(rest),
         "-h" | "--help" => {
             // 최상위 디스패처도 -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
             usage();

@@ -327,7 +327,7 @@ pub fn compare(old: &Path, new: &Path) -> (usize, usize, Vec<String>) {
             continue;
         };
         common += 1;
-        if matches!(k_old, Kind::File) {
+        if matches!(k_old, Kind::File) && matches!(k_new, Kind::File) {
             files_compared += 1;
         }
         if k_old != k_new {
@@ -365,8 +365,9 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     }
-    let (common, files_compared, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
-    if common == 0 && bad.is_empty() {
+    let (_common, files_compared, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
+    // 빈 디렉터리·링크만 공통이면 파일 비교가 0건이라 SAME 으로 통과하지 않는다 (INV-03).
+    if files_compared == 0 && bad.is_empty() {
         eprintln!(
             "compare-build: 비교할 빌드 산출물이 없음: {}, {}",
             args[0], args[1]
@@ -740,5 +741,30 @@ mod tests {
         assert_eq!(run(&["-h".into(), "extra".into()]), 2);
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn empty_dirs_only_is_not_same_990() {
+        let root = std::env::temp_dir().join(format!("klaw_cb990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/sub")).unwrap();
+        fs::create_dir_all(root.join("b/sub")).unwrap();
+        let rc = run(&[
+            root.join("a").to_string_lossy().into_owned(),
+            root.join("b").to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "파일 0건 비교는 SAME 이 아니다");
+        fs::write(root.join("a/sub/f.txt"), "x").unwrap();
+        fs::write(root.join("b/sub/f.txt"), "x").unwrap();
+        let rc = run(&[
+            root.join("a").to_string_lossy().into_owned(),
+            root.join("b").to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
