@@ -52,7 +52,8 @@ inductive Reading where
   /-- 문언: 임기 조항을 실제로 바꾸는 개정만 "임기연장을 위한" 개정이다 -/
   | literal
   /-- 목적론: 제128조 제2항을 없애는 개정도 임기연장을 "위한" 것으로 보아, 제안 당시 대통령에게는 효력이 없다
-  (그 대통령은 계속 보호된다. 단순화: 보호 목록 `shielded` 는 임기가 아니라 대통령 식별자에 영구 귀속된다) -/
+  (그 대통령은 계속 보호된다. 단순화: 보호 목록 `shielded` 는 대통령 식별자와 보호 확정 당시 임기 상한을
+  함께 영구 기록하므로, 보호 대상이 재취임해도 연장된 임기를 받지 않는다) -/
   | purposive
   /-- 자기보호: 제128조 제2항은 자신의 삭제를 금지한다 (헌법개정의 한계) -/
   | selfProtecting
@@ -181,6 +182,15 @@ theorem purposive_shielded_reinauguration_capped :
 /-- 제128조 제2항을 폐지했다가 `restore128_2` 로 복원하면 문언·목적론 해석 모두에서 이후 임기 연장 개정이 다시 차단된다 (INV-10: `two_step_literal` 대조). -/
 theorem restore_reblocks_extension : ∀ rd ∈ [Reading.literal, .purposive],
     (amendAll rd now [repeal, [.restore128_2], extend8]).map (·.incumbentTerm) = some 5 := by decide
+
+/-- 보호 대상이 재취임한 뒤 임기를 다시 늘리는 개정도 그 대통령에게는 효력이 없다. -/
+theorem purposive_shielded_return_extend_blocked :
+    ((amendAll .purposive now [repeal, extend8]).bind fun s =>
+      (amend .purposive (nextPresident s 1) [.setTerm 10]).map (·.incumbentTerm)) = some 5 := by decide
+
+/-- 복원 뒤 다시 폐지하면 문언 해석의 두 단계 우회가 다시 열린다(복원이 영구 금지가 아님을 대조한다). -/
+theorem restore_then_repeal_literal :
+    (amendAll .literal now [repeal, [.restore128_2], repeal, extend8]).map (·.incumbentTerm) = some 8 := by decide
 
 /-- 임기 0년 개정은 거부된다. -/
 theorem zero_term_rejected : ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
