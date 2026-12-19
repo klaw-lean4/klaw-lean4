@@ -13469,7 +13469,8 @@ mod tests {
 
     #[test]
     fn issue_865_kiwi_env_errors_and_kb_terms_salt_are_distinguished() {
-        use std::ffi::OsStr;
+        #[cfg_attr(not(unix), allow(unused_imports))]
+        use std::ffi::{OsStr, OsString};
         let dir = mk_temp_dir("865_kiwi");
         assert!(kiwi_lib_from(Some(dir.join("no_such_lib").as_os_str())).is_err(), "없는 경로를 지정하면 시스템 설치본으로 넘어가지 않고 오류");
         assert!(kiwi_model_from(Some(dir.join("no_such_model").as_os_str())).is_err());
