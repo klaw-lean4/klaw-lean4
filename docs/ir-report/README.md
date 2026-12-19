@@ -2,22 +2,25 @@
 
 사람이 읽는 현황 보고서를 스크립트가 만듭니다(#289). LLM은 쓰지 않고, 같은 입력이면 같은 파일이 나옵니다. 생성된 보고서와 지표 시계열은 이 저장소에 커밋하지 않고 별도의 보고서 레포에 둡니다.
 
-| 파일 | 하는 일 |
+| 파일 / 명령 | 하는 일 |
 |---|---|
-| `scripts/ir_metrics.py` | 빌드 출력에서 지표 한 줄을 뽑습니다(#284) |
-| `scripts/ir_findings.py`, `findings.jsonl` | 원문 대조가 끝난 발견 목록과 그 검사(#286) |
-| `scripts/ir_report.py`, `template.md` | 보고서를 만듭니다(#285) |
-| `ops/server/bin/klaw-ir-report` | 보고서 레포와 vault에 올립니다. 팀 서버에서만 씁니다(#287, #288) |
+| `klaw-tools ir-metrics` | 빌드 출력에서 지표 한 줄을 뽑습니다(#284) |
+| `klaw-tools ir-findings`, `findings.jsonl` | 원문 대조가 끝난 발견 목록과 그 검사(#286) |
+| `klaw-tools ir-report`, `template.md` | 보고서를 만듭니다(#285) |
+| `klaw-ir-report` (운영 인프라, `klaw-infra`) | 보고서 레포와 vault에 올립니다. 팀 서버에서만 씁니다(#287, #288) |
+
+> **안내**: 예전 Python 스크립트(`scripts/ir_metrics.py`, `scripts/ir_findings.py`, `scripts/ir_report.py`, `tests/test_ir_report.py`)는 퇴역했으며 모두 `crates/klaw-tools`의 Rust 하위 명령으로 이관되었습니다.
 
 ## 견본으로 돌려 보기
 
 ```bash
-python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/out/law
-python3 scripts/ir_metrics.py pack /tmp/out --commit "$(git rev-parse HEAD)" --to /tmp/in
-python3 scripts/ir_report.py apply /tmp/report /tmp/in/*.json
-python3 scripts/ir_report.py github --out /tmp/github.json     # 없어도 됨. 그 자리는 "갱신 실패"로 남음
-python3 scripts/ir_report.py render /tmp/report --github /tmp/github.json
-python3 -I tests/test_ir_report.py
+cargo build --release -p klaw-build -p klaw-tools
+target/release/klaw-build all --raw tests/samples/sample --out /tmp/out/law
+target/release/klaw-tools ir-metrics pack /tmp/out --commit "$(git rev-parse HEAD)" --to /tmp/in
+target/release/klaw-tools ir-report apply /tmp/report /tmp/in/*.json
+target/release/klaw-tools ir-report github --out /tmp/github.json     # 없어도 됨. 그 자리는 "갱신 실패"로 남음
+target/release/klaw-tools ir-report render /tmp/report --github /tmp/github.json
+cargo test -p klaw-tools
 ```
 
 ## 지표 한 줄(`data/metrics.jsonl`)
@@ -63,9 +66,9 @@ python3 -I tests/test_ir_report.py
 | `issue`, `regression` | 관련 이슈 번호, 회귀 시험 이름. `거짓`은 둘 가운데 하나가 있어야 합니다. 고친 뒤에는 `regression`을 적습니다 |
 
 ```bash
-python3 scripts/ir_findings.py check                     # 형식
-python3 scripts/ir_findings.py verify --snap <스냅샷>     # 인용이 원문 XML에 글자 그대로 있는지
-python3 scripts/ir_findings.py status <빌드 출력>         # 빌드에 같은 발견이 있는지
+target/release/klaw-tools ir-findings check                     # 형식
+target/release/klaw-tools ir-findings verify --snap <스냅샷>     # 인용이 원문 XML에 글자 그대로 있는지
+target/release/klaw-tools ir-findings status <빌드 출력>         # 빌드에 같은 발견이 있는지
 ```
 
 인용은 원문 XML에서 옮깁니다. 빌드 출력의 `text`는 파서가 문장 끝을 다듬은 글이라 원문과 다를 수 있습니다("말하며"가 "말한다"로 나옵니다).
