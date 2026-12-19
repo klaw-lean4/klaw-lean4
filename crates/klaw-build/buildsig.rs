@@ -6,7 +6,7 @@
 //! - 링크 순환은 방문 기록으로 끊고, 같은 실항목의 별칭은 한 번만 센다.
 //! - git 서명은 브랜치 ref·packed-refs·index 를 감시하고 더러운 작업 트리를 값에 싣는다.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -323,4 +323,336 @@ pub fn git_info(repo_root: &Path) -> GitInfo {
     }
     info.head = sig;
     info
+}
+
+/// 길이 접두사 바이트 조각들의 SHA-256 16진 16자 서명.
+pub fn hash_parts(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    h.update((parts.len() as u64).to_le_bytes());
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(*p);
+    }
+    hex8(&h.finalize())
+}
+
+/// `repos.lock.json`에서 저장소별 `rev` 맵만 경량 파싱한다(외부 JSON 크레이트 무의존).
+/// `url`, `tag`, `bins` 등 비실행 메타나 저장소 순서 변경은 각 저장소의 `rev` 값에 영향을 주지 않는다.
+pub fn parse_repos_lock_revs(json_text: &str) -> Result<BTreeMap<String, String>, String> {
+    let repos_key = "\"repos\"";
+    let start = json_text
+        .find(repos_key)
+        .ok_or_else(|| "repos.lock.json: \"repos\" 키가 없습니다".to_string())?;
+    let brace_open = json_text[start..]
+        .find('{')
+        .map(|i| start + i)
+        .ok_or_else(|| "repos.lock.json: \"repos\" 객체가 없습니다".to_string())?;
+    let mut depth = 0i32;
+    let mut brace_close = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for (off, ch) in json_text[brace_open..].char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    brace_close = Some(brace_open + off);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let brace_close = brace_close
+        .ok_or_else(|| "repos.lock.json: \"repos\" 닫는 중괄호가 없습니다".to_string())?;
+    let body = &json_text[brace_open + 1..brace_close];
+    let mut out = BTreeMap::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let Some((name, after_name)) = read_json_string(body, i) else { break };
+        let mut j = after_name;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            i = after_name;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'{' {
+            i = j;
+            continue;
+        }
+        let obj_start = j;
+        let mut d = 0i32;
+        let mut obj_end = None;
+        let mut s_in = false;
+        let mut s_esc = false;
+        for (off, ch) in body[obj_start..].char_indices() {
+            if s_in {
+                if s_esc {
+                    s_esc = false;
+                } else if ch == '\\' {
+                    s_esc = true;
+                } else if ch == '"' {
+                    s_in = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => s_in = true,
+                '{' => d += 1,
+                '}' => {
+                    d -= 1;
+                    if d == 0 {
+                        obj_end = Some(obj_start + off);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(obj_end) = obj_end else {
+            return Err(format!("repos.lock.json: {name} 객체가 닫히지 않았습니다"));
+        };
+        let obj_slice = &body[obj_start..=obj_end];
+        if let Some(rev) = find_json_string_field(obj_slice, "rev") {
+            out.insert(name, rev);
+        }
+        i = obj_end + 1;
+    }
+    Ok(out)
+}
+
+fn read_json_string(s: &str, quote_pos: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(quote_pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = quote_pos + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let next = bytes[i + 1];
+            out.push(next as char);
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn find_json_string_field(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0usize;
+    while let Some(rel) = obj[from..].find(&needle) {
+        let pos = from + rel + needle.len();
+        let bytes = obj.as_bytes();
+        let mut j = pos;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some((val, _)) = read_json_string(obj, j) {
+                return Some(val);
+            }
+        }
+        from = pos;
+    }
+    None
+}
+
+/// Rust 소스에서 주석(`//`, `/* ... */`)과 비의미 공백을 제거하되 문자열·원시 문자열 리터럴을 보존한다.
+pub fn strip_rust_for_hash(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut prev_space = false;
+    while i < bytes.len() {
+        // 원시 문자열 r#"..."#
+        if bytes[i] == b'r' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let hashes = j - (i + 1);
+                let start = i;
+                let mut k = j + 1;
+                let mut closed = false;
+                while k < bytes.len() {
+                    if bytes[k] == b'"'
+                        && k + 1 + hashes <= bytes.len()
+                        && bytes[k + 1..k + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        k += 1 + hashes;
+                        closed = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if closed {
+                    out.push_str(&src[start..k]);
+                    i = k;
+                    prev_space = false;
+                    continue;
+                }
+            }
+        }
+        // 일반 문자열 리터럴
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            prev_space = false;
+            continue;
+        }
+        // 라인 주석
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 블록 주석(중첩 지원)
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1i32;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            prev_space = true;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            prev_space = true;
+        } else {
+            let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+            if prev_space
+                && out.chars().last().is_some_and(is_ident)
+                && is_ident(ch)
+            {
+                out.push(' ');
+            }
+            out.push(ch);
+            prev_space = false;
+        }
+        i += ch.len_utf8();
+    }
+    out.trim().to_string()
+}
+
+/// 지정한 `fn <name>(` 본문을 중괄호 균형으로 추출해 정규화 문자열로 이어 붙인다.
+pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String> {
+    let mut joined = String::new();
+    for name in names {
+        let needle = format!("fn {name}(");
+        let Some(start) = src.find(&needle) else {
+            return Err(format!("함수 {name} 를 소스에서 찾지 못했습니다"));
+        };
+        let Some(rel_open) = src[start..].find('{') else {
+            return Err(format!("함수 {name} 의 여는 중괄호를 찾지 못했습니다"));
+        };
+        let open = start + rel_open;
+        let bytes = src.as_bytes();
+        let mut i = open;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut close = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let close = close.ok_or_else(|| format!("함수 {name} 의 닫는 중괄호를 찾지 못했습니다"))?;
+        joined.push_str(name);
+        joined.push(':');
+        joined.push_str(&strip_rust_for_hash(&src[start..=close]));
+        joined.push('\n');
+    }
+    Ok(joined)
 }
