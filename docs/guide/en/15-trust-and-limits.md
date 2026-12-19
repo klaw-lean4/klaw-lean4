@@ -11,11 +11,9 @@ sources:
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
-  - scripts/check_runner.sh
   - crates/klaw-build/src/main.rs
   - crates/klaw-emit/src/checks.rs
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
   - repos.lock.json
 keywords:
   - TCB
@@ -52,7 +50,7 @@ The project is split across 9 repositories: this hub (Lean kernel, generator, or
 
 ## 4. `scripts/check.sh` Safety Net
 
-`scripts/check.sh` runs, in order: (1) `bash -n` shell-syntax checks on `scripts/*.sh`; (2) the Lean banned-token scan over `lean/KLawC/` and `lean/KLawC.lean` (line-initial `axiom`/`opaque` declarations, `sorry`, `admit`, `implemented_by`; comment lines excluded, no exceptions); (3) `cargo build --locked --workspace`; (4) `cargo test --locked --workspace` plus `tests/test_lake_gate_unit.sh` and `tests/test_check_runner.sh`; (5) `node --test tests/test_github_scripts.mjs` when Node is present; (6) the `lean/` build via `scripts/lake_gate.sh` (exit code, completion line, errors/`sorry`, axiom audit); (7) the `pilot/` build; (8) `klaw-tools supply-chain-check`; (9) `tests/test_install_pin.sh`.
+`scripts/check.sh` runs, in order: (1) `bash -n` shell-syntax checks on `scripts/*.sh`; (2) the Lean banned-token scan over `lean/KLawC/` and `lean/KLawC.lean` (line-initial `axiom`/`opaque` declarations, `sorry`, `admit`, `implemented_by`; comment lines excluded, no exceptions); (3) `cargo build --locked --workspace`; (4) `cargo test --locked --workspace` plus `tests/test_lake_gate_unit.sh`; (5) the `lean/` build via `scripts/lake_gate.sh` (exit code, completion line, errors/`sorry`, axiom audit); (6) the `pilot/` build; (7) `klaw-tools supply-chain-check`; (8) `tests/test_install_pin.sh`.
 
 Equally important is what it does **not** run: sample-corpus generation/builds, Python tests, `-- REVIEW` tag-format checks, Farkas/Datalog cross-checks, import-completeness checks, and kernel replay are not in `check.sh`. Samples and stage behavior are covered by each crate's `cargo test`.
 

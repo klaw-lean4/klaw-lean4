@@ -11,11 +11,9 @@ sources:
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
-  - scripts/check_runner.sh
   - crates/klaw-build/src/main.rs
   - crates/klaw-emit/src/checks.rs
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
   - repos.lock.json
 keywords:
   - 신뢰 기반
@@ -111,12 +109,11 @@ keywords:
 | 1 | `scripts/*.sh` 셸 문법 검사 (`bash -n`) |
 | 2 | Lean 금지 토큰 검사: `lean/KLawC/`와 `lean/KLawC.lean`에서 줄머리 `axiom`·`opaque` 선언, `sorry`, `admit`, `implemented_by`를 막음(주석 줄 제외, 예외 없음) |
 | 3 | `cargo build --locked --workspace` (허브 크레이트 `klaw-build`, `klaw-emit`, `klaw-tools`) |
-| 4 | `cargo test --locked --workspace`, 이어서 `tests/test_lake_gate_unit.sh`, `tests/test_check_runner.sh` |
-| 5 | Node가 있으면 `node --test tests/test_github_scripts.mjs` |
-| 6 | `scripts/lake_gate.sh`로 `lean/` 빌드: 종료 코드·완료 문구·오류·`sorry`·공리 감사(`axiom audit ok`) 확인. 커널 재검사는 하지 않음 |
-| 7 | `pilot/` 시범판 빌드 (공리 감사 포함) |
-| 8 | 공급망 검사: `klaw-tools supply-chain-check` (매니페스트·잠금 고정) |
-| 9 | `tests/test_install_pin.sh` |
+| 4 | `cargo test --locked --workspace`, 이어서 `tests/test_lake_gate_unit.sh` |
+| 5 | `scripts/lake_gate.sh`로 `lean/` 빌드: 종료 코드·완료 문구·오류·`sorry`·공리 감사(`axiom audit ok`) 확인. 커널 재검사는 하지 않음 |
+| 6 | `pilot/` 시범판 빌드 (공리 감사 포함) |
+| 7 | 공급망 검사: `klaw-tools supply-chain-check` (매니페스트·잠금 고정) |
+| 8 | `tests/test_install_pin.sh` |
 
 하지 **않는** 것도 분명히 적어 둡니다. 견본 코퍼스 생성·빌드, Python 시험, `-- REVIEW` 태그 형식 검사, Farkas·Datalog 대조, import 누락 검사, 커널 재검사는 지금 `check.sh`에 없습니다. 견본과 단계별 동작은 각 크레이트의 `cargo test`가 다룹니다.
 
