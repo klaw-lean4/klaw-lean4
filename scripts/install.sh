@@ -48,6 +48,32 @@ toolchains() {
   done | awk 'NF' | sort -u
 }
 
+# 설치 스크립트·설치 자산 고정판 (#921). 가변 브랜치(master)나 최신(latest)을 검증 없이 실행하지 않는다.
+# 올릴 때는 버전과 SHA-256 을 함께 바꾼다.
+ELAN_VERSION="v4.5.0"
+ELAN_SHA256_X86_64="797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+ELAN_SHA256_AARCH64="bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695"
+RUSTUP_SCRIPT_URL="https://sh.rustup.rs"
+RUSTUP_SCRIPT_SHA256="ebecdaf415e016c8f33721c5f8fddcd6bfb50e35a571113ff581baa9de4283a1"
+RUSTUP_VERSION="1.29.4"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+verify_sha256() {
+  local file=$1 expected=$2 label=$3 actual
+  actual=$(sha256_of "$file") || die "SHA-256 도구(sha256sum·shasum)가 없어 $label 무결성을 확인할 수 없습니다"
+  [ -n "$actual" ] || die "$label 의 SHA-256 을 계산하지 못했습니다"
+  [ "$actual" = "$expected" ] || die "$label 의 SHA-256 이 다릅니다 (기대 $expected, 실제 $actual). 내려받은 파일을 실행하지 않았습니다"
+}
+
 if [ "$deps" = 1 ]; then
   say "필요한 도구 확인"
   command -v gcc >/dev/null || die "gcc 가 없습니다 (Rust 링크에 필요합니다)"
@@ -56,19 +82,54 @@ if [ "$deps" = 1 ]; then
   say "Rust 툴체인 (rustup: $RUSTUP_HOME)"
   if ! command -v cargo >/dev/null; then
     command -v curl >/dev/null || die "cargo 가 없고 받을 curl 도 없습니다"
-    tmp=$(mktemp)
-    curl -sSf https://sh.rustup.rs -o "$tmp"
-    sh "$tmp" -y --profile minimal --no-modify-path
-    rm -f "$tmp"
+    tmp=$(mktemp) || die "임시 파일 생성 실패"
+    [ -n "$tmp" ] && [ -f "$tmp" ] || die "mktemp 가 빈 경로를 냄"
+    curl -sSf --connect-timeout 10 --max-time 120 "$RUSTUP_SCRIPT_URL" -o "$tmp" \
+      || die "rustup 설치 스크립트 내려받기 실패"
+    verify_sha256 "$tmp" "$RUSTUP_SCRIPT_SHA256" "rustup 설치 스크립트" || exit 1
+    RUSTUP_VERSION="$RUSTUP_VERSION" sh "$tmp" -y --profile minimal --no-modify-path
+    rm -f -- "$tmp" || die "임시 파일 삭제 실패: $tmp"
+    tmp=""
   fi
 
   say "Lean 툴체인 (elan: $ELAN_HOME)"
   if ! command -v elan >/dev/null; then
     command -v curl >/dev/null || die "elan 이 없고 받을 curl 도 없습니다"
-    tmp=$(mktemp)
-    curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$tmp"
-    sh "$tmp" -y --default-toolchain none --no-modify-path
-    rm -f "$tmp"
+    case "$(uname -m)" in
+      x86_64|amd64) elan_arch="x86_64-unknown-linux-gnu"; elan_sha="$ELAN_SHA256_X86_64" ;;
+      aarch64|arm64) elan_arch="aarch64-unknown-linux-gnu"; elan_sha="$ELAN_SHA256_AARCH64" ;;
+      *) die "elan 고정 자산이 없는 아키텍처입니다: $(uname -m)" ;;
+    esac
+    tmp=$(mktemp) || die "임시 파일 생성 실패"
+    [ -n "$tmp" ] && [ -f "$tmp" ] || die "mktemp 가 빈 경로를 냄"
+    curl -sSfL --connect-timeout 10 --max-time 120 \
+      "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-$elan_arch.tar.gz" -o "$tmp" \
+      || die "elan $ELAN_VERSION 자산 내려받기 실패"
+    verify_sha256 "$tmp" "$elan_sha" "elan $ELAN_VERSION ($elan_arch)" || exit 1
+    elan_dir=$(mktemp -d) || die "임시 디렉터리 생성 실패"
+    [ -n "$elan_dir" ] && [ -d "$elan_dir" ] || die "mktemp -d 가 빈 경로를 냄"
+    tar -xzf "$tmp" -C "$elan_dir" || die "elan 압축을 풀지 못했습니다"
+    rm -f -- "$tmp" || die "임시 파일 삭제 실패: $tmp"
+    tmp=""
+    [ -f "$elan_dir/elan-init" ] || die "elan-init 실행 파일이 없습니다"
+    chmod u+x "$elan_dir/elan-init" || die "elan-init 에 실행 권한을 주지 못했습니다"
+    "$elan_dir/elan-init" -y --default-toolchain none --no-modify-path
+    rm -rf -- "$elan_dir" || die "임시 디렉터리 삭제 실패: $elan_dir"
+    elan_dir=""
+  fi
+  # 이미 깔린 툴체인도 확인 없이 받아들이지 않는다 (#921). rust-toolchain.toml 은 루트에 있다.
+  want_rust="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml 2>/dev/null | head -1)"
+  if [ -n "$want_rust" ]; then
+    have_rust="$(rustc --version 2>/dev/null | awk '{print $2}')"
+    if [ "$have_rust" != "$want_rust" ] && command -v rustup >/dev/null 2>&1; then
+      rustup_args=("$want_rust")
+      for c in $(sed -n 's/^[[:space:]]*components[[:space:]]*=[[:space:]]*\[\([^]]*\)\].*/\1/p' rust-toolchain.toml | tr -d '"' | tr ',' ' '); do
+        rustup_args+=("--component" "$c")
+      done
+      rustup toolchain install "${rustup_args[@]}" || die "Rust 툴체인 $want_rust 설치 실패"
+      have_rust="$(rustc --version 2>/dev/null | awk '{print $2}')"
+    fi
+    [ "$have_rust" = "$want_rust" ] || die "rustc 판(${have_rust:-없음})이 rust-toolchain.toml 채널($want_rust)과 다릅니다. rustup toolchain install $want_rust 후 다시 실행하세요"
   fi
   mapfile -t lean_toolchains < <(toolchains)
   if [ "${#lean_toolchains[@]}" -eq 0 ]; then
@@ -80,7 +141,7 @@ fi
 if [ "$build" = 1 ]; then
   command -v cargo >/dev/null || die "cargo 가 없습니다. --no-deps 없이 다시 실행하세요"
   say "Rust 워크스페이스 릴리스 빌드"
-  cargo build --manifest-path rust/Cargo.toml --release
+  cargo build --locked --workspace --release
   say "Lean 커널 빌드"
   (cd lean && lake build)
   (cd pilot && lake build)

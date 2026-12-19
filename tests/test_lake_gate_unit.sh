@@ -80,6 +80,13 @@ if [ "$cmd" = env ] && [ "${1:-}" = leanchecker ]; then
     echo "leanchecker: --fresh flag is only valid when specifying a single module" >&2
     exit 1
   fi
+  # 프로젝트에 MUT_fresh_only_fail 표식이 있으면 `--fresh` 실행만 실패한다 (#873).
+  # 비-fresh `leanchecker <모듈들>` 는 통과하므로, 게이트가 `--fresh` 종료 코드를 버리면
+  # 이 변이가 침묵 통과한다.
+  if [ "$fresh" = 1 ] && [ -f MUT_fresh_only_fail ]; then
+    echo "leanchecker --fresh mutant failure in ${1:-}" >&2
+    exit 1
+  fi
   rc=0
   for m in "${mods[@]}"; do
     rel=${m//.//}.lean
@@ -290,7 +297,29 @@ else
   echo "FAIL fresh_clean_invokes_fresh_flag: leanchecker --fresh Mini 호출 기록 없음"; cat "$p/.invocations"; fail=1
 fi
 [ -n "$old_gate" ] && { CASE_FRESH=1 expect old:fresh_clean "$old_gate" 0 "$p" "" --replay Mini || fail=1; }
+
+# `--fresh` 실행만 실패하는 사례에서 그 종료 코드가 게이트 실패로 전파되는지 본다 (#873).
+# 같은 프로젝트의 비-fresh 실행은 통과하므로(아래 기본 모드 사례), 게이트가 `--fresh` 종료 코드를
+# 버리면 이 사례가 침묵 통과한다.
+p=$(mk_fresh_proj fresh_only_fail)
+: > "$p/MUT_fresh_only_fail"
+CASE_REASON='leanchecker --fresh Mini 종료 코드 1'
+CASE_FRESH=1 expect fresh_only_fail "$gate" 1 "$p" "" --replay Mini
 unset CASE_FRESH
+if [ -n "$old_gate" ]; then
+  # 고치기 전 게이트도 --fresh 종료 코드를 전파했으므로 같은 실패를 기대한다(대조군).
+  CASE_REASON=
+  CASE_FRESH=1 expect old:fresh_only_fail "$old_gate" 1 "$p" "" --replay Mini || fail=1
+  unset CASE_FRESH
+fi
+CASE_REASON=
+# 반대 방향 단언: 기본 모드(LAKE_GATE_FRESH 미설정)에서는 통과하고 `--fresh` 를 호출하지 않는다 (#873).
+expect default_mode_skips_fresh "$gate" 0 "$p" "" --replay Mini || fail=1
+if grep -q -- '--fresh' "$p/.invocations"; then
+  echo "FAIL default_mode_skips_fresh: 기본 모드에서 --fresh 가 호출됨"; cat "$p/.invocations"; fail=1
+else
+  echo "ok   default_mode_skips_fresh (기본 모드에서 --fresh 미호출)"
+fi
 
 # ── 4. 열거 중 실패는 부분 목록으로 통과하지 않는다 (#912)
 p=$(new_proj partial_shard_enum)

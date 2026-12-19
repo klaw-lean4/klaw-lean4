@@ -12,4 +12,4 @@
 
 ## Rust 의존성
 
-소스 묶음은 Rust 의존성 소스를 다시 배포하지 않습니다(빌드 때 crates.io에서 받습니다). 바이너리·이미지를 배포할 때는 배포하는 바이너리가 링크한 크레이트의 라이선스 고지를 함께 넣어야 합니다. 고지는 배포 대상 바이너리를 빌드한 워크스페이스(`rust/` — 운영 도구를 함께 배포할 때는 `ops/server/klaw-queue-rs`, `ops/server/klaw-ops-rs`, `ops/remote` 포함)에서 빌드 시 확정된 `Cargo.lock`(`ops/remote/Cargo.lock`은 저장소 추적, `rust/`·`klaw-ops-rs`·`klaw-queue-rs` 워크스페이스는 빌드 시 생성)을 기준으로 `cargo-about`이나 `cargo-license`로 생성하고, 생성 결과를 배포물에 포함합니다. 의존성 매니페스트(`Cargo.toml`)나 `Cargo.lock`이 바뀌었거나 배포 빌드에서 새로 해석된 의존성 집합이 이전 배포와 다르면 배포 전에 고지를 다시 생성합니다.
+소스 묶음은 Rust 의존성 소스를 다시 배포하지 않습니다(빌드 때 crates.io에서 받습니다). 바이너리·이미지를 배포할 때는 배포하는 바이너리가 링크한 크레이트의 라이선스 고지를 함께 넣어야 합니다. 고지는 배포 대상 바이너리를 빌드한 워크스페이스(저장소 루트 `Cargo.toml`, 추적 중인 `Cargo.lock`)에서 확정된 `Cargo.lock`을 기준으로 `cargo-about`이나 `cargo-license`로 생성하고, 생성 결과를 배포물에 포함합니다. 의존성 매니페스트(`Cargo.toml`)나 `Cargo.lock`이 바뀌었거나 배포 빌드에서 새로 해석된 의존성 집합이 이전 배포와 다르면 배포 전에 고지를 다시 생성합니다.

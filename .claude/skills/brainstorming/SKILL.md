@@ -3,13 +3,13 @@ name: brainstorming
 description: klaw-lean4에서 다른 사람의 PR을 리뷰할 때와, 이슈를 고치거나 설계를 시작하기 전에 쓴다.
 ---
 
-<!-- 이 파일은 docs/BRAINSTORMING.md 와 본문이 같습니다(위 한 줄만 다름). 고칠 때는 둘을 함께 고치세요. tests/test_regressions.py 가 확인합니다. -->
+<!-- 이 파일 본문은 docs/BRAINSTORMING.md 와 같습니다(frontmatter와 이 주석만 다름). 고칠 때는 둘을 함께 고치세요. klaw-tools skill-check 가 확인합니다. -->
 
 # 발산 뒤 수렴: 리뷰와 수정 전에 생각하는 법
 
 AI 에이전트는 기본적으로 수렴합니다. 처음 떠오른 해법이 맞다고 믿고, PR을 보면 "돌아가는지"만 확인합니다. 이 저장소에는 사람마다 에이전트가 붙어 있고, 모두 이 문서를 읽습니다. 그러니 에이전트들이 같은 첫 생각으로 한꺼번에 쏠리기 쉽습니다. 이 문서는 그것을 막는 사고 절차입니다. **다른 사람의 PR을 리뷰할 때** 가장 먼저 쓰고, 자기 수정이나 설계를 시작할 때도 씁니다.
 
-다른 에이전트는 같은 내용을 `docs/BRAINSTORMING.md`로 읽습니다. 출처는 맨 아래에 있습니다.
+같은 내용을 Claude 계열 에이전트는 `.claude/skills/brainstorming/SKILL.md`로, 다른 에이전트는 `docs/BRAINSTORMING.md`로 읽습니다. 출처는 맨 아래에 있습니다.
 
 ## 리뷰할 때
 

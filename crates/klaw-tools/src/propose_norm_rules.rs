@@ -8,9 +8,7 @@
 //! 구현이 없으므로 받아만 두지 않고 오류로 끝낸다.
 
 use ksem_front::kterm::TermTable;
-use ksem_front::{
-    analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table, V,
-};
+use ksem_front::{analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table, V};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -66,27 +64,33 @@ fn sem_files(build: &Path) -> Result<Vec<PathBuf>, String> {
     }
     files.sort();
     if files.is_empty() {
-        return Err(format!("빌드의 sem 폴더에 jsonl 이 없음: {}", sem_dir.display()));
+        return Err(format!(
+            "빌드의 sem 폴더에 jsonl 이 없음: {}",
+            sem_dir.display()
+        ));
     }
     Ok(files)
 }
 
-/// 캐시가 어느 빌드에서 나왔는지 가리키는 지문. 파일 이름·크기·수정 시각으로 만든다.
+/// 캐시가 어느 빌드에서 나왔는지 가리키는 지문. 파일 내용 해시로 만든다.
+/// 이름·크기·mtime만으로는 같은 크기·되돌린 mtime 편집을 놓친다 (#990 리뷰).
 fn build_fingerprint(files: &[PathBuf]) -> String {
     let mut h = Sha256::new();
     for p in files {
-        let md = fs::metadata(p).ok();
-        let len = md.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = md
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.update(p.to_string_lossy().as_bytes());
+        h.update(
+            p.file_name()
+                .map(|n| n.as_encoded_bytes())
+                .unwrap_or_default(),
+        );
         h.update([0u8]);
-        h.update(len.to_le_bytes());
-        h.update(mtime.to_le_bytes());
+        match fs::read(p) {
+            Ok(bytes) => {
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
+            Err(e) => h.update(format!("!unreadable:{e}").as_bytes()),
+        }
+        h.update([0u8]);
     }
     format!("{:x}", h.finalize())
 }
@@ -102,12 +106,32 @@ fn cache_read(path: &Path, fp: &str) -> Option<String> {
 }
 
 fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("{} 쓰기 실패: {e}", path.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
+    use std::io::Write;
+    // 고유 이름 + O_EXCL 로 연다. 예측 가능한 이름을 심볼릭 링크로 선점해도 따라가지 않는다 (#870).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".into());
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let res = (|| -> Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{} 쓰기 실패: {e}", path.display()))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("{} 쓰기 실패: {e}", path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("{} 동기화 실패: {e}", path.display()))?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| format!("{} 이름 바꾸기 실패: {e}", path.display()))
+    })();
+    if res.is_err() {
         let _ = fs::remove_file(&tmp);
-        format!("{} 이름 바꾸기 실패: {e}", path.display())
-    })
+    }
+    res
 }
 
 fn cache_write(path: &Path, fp: &str, body: &str) -> Result<(), String> {
@@ -120,11 +144,19 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
     let fp = build_fingerprint(&files);
     let cache_path = work.join("failures.jsonl");
     if let Some(body) = cache_read(&cache_path, &fp) {
-        return Ok(parse_failures(&body));
+        match parse_failures(&body) {
+            Ok(v) => return Ok(v),
+            Err(e) => eprintln!(
+                "[propose] 경고: 캐시 {} 를 해석하지 못해 다시 계산합니다: {e}",
+                cache_path.display()
+            ),
+        }
     }
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut first: HashMap<String, Value> = HashMap::new();
-    let mut sources: HashMap<String, BTreeMap<(String, String, String), usize>> = HashMap::new();
+    // 같은 문장이라도 단위(item/para 등)가 다르면 읽힘 여부와 이득이 다르므로 합치지 않는다 (#870).
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut first: HashMap<(String, String), Value> = HashMap::new();
+    let mut sources: HashMap<(String, String), BTreeMap<(String, String, String), usize>> =
+        HashMap::new();
     let mut malformed = 0usize;
     for f in &files {
         let txt = fs::read_to_string(f)
@@ -133,21 +165,53 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
             if ln.trim().is_empty() {
                 continue;
             }
-            let Ok(r) = serde_json::from_str::<Value>(ln) else {
-                malformed += 1;
-                continue;
+            let r = match serde_json::from_str::<Value>(ln) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
             };
-            if r.get("ok").and_then(Value::as_bool) != Some(false) {
+            let ok = match r.get("ok") {
+                Some(Value::Bool(b)) => *b,
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
+            };
+            let text = match r.get("text").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
+            };
+            if ok {
                 continue;
             }
-            let Some(t) = r.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                continue;
+            let unit = match r.get("unit") {
+                None => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
             };
-            let key = t.to_string();
+            let key = (text, unit);
             *counts.entry(key.clone()).or_insert(0) += 1;
-            let law_s = r.get("law").and_then(Value::as_str).unwrap_or("").to_string();
-            let art_s = r.get("art").map(Value::to_string).unwrap_or_else(|| "null".into());
-            let reason_s = r.get("reason").map(Value::to_string).unwrap_or_else(|| "null".into());
+            let law_s = r
+                .get("law")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let art_s = r
+                .get("art")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "null".into());
+            let reason_s = r
+                .get("reason")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "null".into());
             *sources
                 .entry(key.clone())
                 .or_default()
@@ -157,15 +221,18 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
         }
     }
     if malformed > 0 {
-        eprintln!("[propose] 경고: 해석하지 못한 sem 행 {malformed}개를 건너뜀");
+        // 손상된 sem 행이 있으면 부분 결과를 캐시에 쓰지 않고 실패한다 (#870).
+        return Err(format!(
+            "해석하지 못하거나 스키마가 틀린 sem 행 {malformed}개가 있습니다"
+        ));
     }
-    let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
+    let mut sorted: Vec<((String, String), usize)> = counts.into_iter().collect();
     sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = String::new();
-    for (t, k) in sorted {
-        let r = first.get(&t).cloned().unwrap_or(Value::Null);
+    for (key, k) in sorted {
+        let r = first.get(&key).cloned().unwrap_or(Value::Null);
         let by: Vec<Value> = sources
-            .get(&t)
+            .get(&key)
             .map(|m| {
                 m.iter()
                     .map(|((law, art_s, reason_s), n)| {
@@ -188,12 +255,12 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
         }
         out.push_str(
             &json!({
-                "text": t,
+                "text": key.0,
+                "unit": key.1,
                 "count": k,
                 "reason": r.get("reason").cloned().unwrap_or(Value::Null),
                 "law": r.get("law").cloned().unwrap_or(Value::Null),
                 "art": r.get("art").cloned().unwrap_or(Value::Null),
-                "unit": r.get("unit").cloned().unwrap_or(Value::Null),
                 // law·art·reason 은 대표(첫 발생)일 뿐 전부가 그 출처인 것은 아니다 (#912).
                 "representative": true,
                 "reasons": reasons,
@@ -204,33 +271,66 @@ fn collect_failures(build: &Path, work: &Path) -> Result<Vec<FailRec>, String> {
         out.push('\n');
     }
     cache_write(&cache_path, &fp, &out)?;
-    Ok(parse_failures(&out))
+    parse_failures(&out)
 }
 
-fn parse_failures(body: &str) -> Vec<FailRec> {
+fn parse_failures(body: &str) -> Result<Vec<FailRec>, String> {
     let mut out = Vec::new();
-    for ln in body.lines() {
+    for (i, ln) in body.lines().enumerate() {
         if ln.trim().is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(ln) else { continue };
+        let v: Value = serde_json::from_str(ln)
+            .map_err(|e| format!("{}번째 줄이 JSON 이 아님: {e}", i + 1))?;
+        if !v.is_object() {
+            return Err(format!("{}번째 줄이 객체가 아님", i + 1));
+        }
+        let text = match v.get("text").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return Err(format!("{}번째 줄에 text 가 없음", i + 1)),
+        };
+        let count = match v.get("count").and_then(Value::as_u64) {
+            Some(n) if n >= 1 => n as usize,
+            _ => return Err(format!("{}번째 줄의 count 가 1 이상의 정수가 아님", i + 1)),
+        };
+        let unit = match v.get("unit") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            _ => return Err(format!("{}번째 줄의 unit 이 문자열이 아님", i + 1)),
+        };
         let reason = v.get("reason").cloned().unwrap_or(Value::Null);
-        let by_source = v.get("by_source").and_then(Value::as_array).cloned().unwrap_or_default();
-        let reasons = v.get("reasons").and_then(Value::as_array).cloned().unwrap_or_else(|| {
-            if reason.is_null() { Vec::new() } else { vec![reason.clone()] }
-        });
+        let by_source = match v.get("by_source") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => a.clone(),
+            _ => return Err(format!("{}번째 줄의 by_source 가 배열이 아님", i + 1)),
+        };
+        let reasons = match v.get("reasons") {
+            Some(Value::Array(a)) => a.clone(),
+            None | Some(Value::Null) => {
+                if reason.is_null() {
+                    Vec::new()
+                } else {
+                    vec![reason.clone()]
+                }
+            }
+            _ => return Err(format!("{}번째 줄의 reasons 가 배열이 아님", i + 1)),
+        };
         out.push(FailRec {
-            text: v.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
-            count: v.get("count").and_then(Value::as_u64).unwrap_or(1) as usize,
-            law: v.get("law").and_then(Value::as_str).unwrap_or("").to_string(),
+            text,
+            count,
+            law: v
+                .get("law")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             art: v.get("art").cloned().unwrap_or(Value::Null),
-            unit: v.get("unit").and_then(Value::as_str).unwrap_or("").to_string(),
+            unit,
             reason,
             reasons,
             by_source,
         });
     }
-    out
+    Ok(out)
 }
 
 fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, String> {
@@ -251,22 +351,40 @@ fn collect_vocab(build: &Path, work: &Path) -> Result<HashMap<String, usize>, St
             if ln.trim().is_empty() {
                 continue;
             }
-            let Ok(r) = serde_json::from_str::<Value>(ln) else {
-                malformed += 1;
-                continue;
+            let r = match serde_json::from_str::<Value>(ln) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
             };
-            if r.get("ok").and_then(Value::as_bool) != Some(true) {
+            let ok = match r.get("ok") {
+                Some(Value::Bool(b)) => *b,
+                _ => {
+                    malformed += 1;
+                    continue;
+                }
+            };
+            let text = match r.get("text").and_then(Value::as_str) {
+                Some(t) => t,
+                None => {
+                    malformed += 1;
+                    continue;
+                }
+            };
+            if !ok {
                 continue;
             }
-            if let Some(t) = r.get("text").and_then(Value::as_str) {
-                for w in t.split_whitespace() {
-                    *c.entry(w.to_string()).or_insert(0) += 1;
-                }
+            for w in text.split_whitespace() {
+                *c.entry(w.to_string()).or_insert(0) += 1;
             }
         }
     }
     if malformed > 0 {
-        eprintln!("[propose] 경고: 해석하지 못한 sem 행 {malformed}개를 건너뜀");
+        // 손상된 sem 행이 있으면 부분 어휘표를 캐시에 쓰지 않고 실패한다 (#870).
+        return Err(format!(
+            "해석하지 못하거나 스키마가 틀린 sem 행 {malformed}개가 있습니다"
+        ));
     }
     // HashMap 순회 순서를 그대로 직렬화하면 vocab.json 키 순서가 실행마다 바뀐다(#929).
     let sorted: BTreeMap<&str, usize> = c.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -283,7 +401,9 @@ fn noun_uses(vocab: &HashMap<String, usize>, w: &str) -> usize {
 
 fn strip_markup(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '·' | '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .filter(|c| {
+            !c.is_whitespace() && !matches!(c, '.' | '·' | '"' | '\'' | '“' | '”' | '‘' | '’')
+        })
         .collect()
 }
 
@@ -318,20 +438,33 @@ fn eligible(f: &FailRec) -> bool {
     let len = f.text.chars().count();
     (8..=300).contains(&len)
         && !f.text.contains("[수식]")
-        && !f.text.chars().any(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+        && !f
+            .text
+            .chars()
+            .any(|c| ('\u{2500}'..='\u{257f}').contains(&c))
 }
 
 fn run_propose(build: &Path, work: &Path, min_noun: usize, limit: usize, force: bool) -> i32 {
     let fails = match collect_failures(build, work) {
         Ok(f) => f,
-        Err(e) => { eprintln!("[propose] {e}"); return 1; }
+        Err(e) => {
+            eprintln!("[propose] {e}");
+            return 1;
+        }
     };
     let vocab = match collect_vocab(build, work) {
         Ok(v) => v,
-        Err(e) => { eprintln!("[propose] {e}"); return 1; }
+        Err(e) => {
+            eprintln!("[propose] {e}");
+            return 1;
+        }
     };
     let proposals_path = work.join("proposals.jsonl");
-    if !force && fs::metadata(&proposals_path).map(|m| m.len() > 0).unwrap_or(false) {
+    if !force
+        && fs::metadata(&proposals_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
         eprintln!(
             "[propose] 기존 제안을 덮어쓰지 않습니다: {} (덮어쓰려면 --force)",
             proposals_path.display()
@@ -340,15 +473,23 @@ fn run_propose(build: &Path, work: &Path, min_noun: usize, limit: usize, force: 
     }
     // 한도는 적격성 검사를 마친 문장에만 적용한다. 짧은 문장이 한도를 소모하지 않게 한다.
     let targets: Vec<&FailRec> = fails.iter().filter(|f| eligible(f)).collect();
-    let targets: Vec<&FailRec> = if limit > 0 { targets.into_iter().take(limit).collect() } else { targets };
+    let targets: Vec<&FailRec> = if limit > 0 {
+        targets.into_iter().take(limit).collect()
+    } else {
+        targets
+    };
     let mut hints: BTreeMap<String, Value> = BTreeMap::new();
     for f in targets {
-        let ws: Vec<&str> = f.text.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).collect();
+        let ws: Vec<&str> = f
+            .text
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .collect();
         for w in &ws {
             if is_hangul_word(w) && noun_uses(&vocab, w) >= min_noun {
-                hints.entry(format!("N:{w}")).or_insert_with(|| {
-                    json!({"noun": w, "by": "vocab", "src": source_breakdown(f)})
-                });
+                hints.entry(format!("N:{w}")).or_insert_with(
+                    || json!({"noun": w, "by": "vocab", "src": source_breakdown(f)}),
+                );
             }
             if w.chars().count() >= 4 && *vocab.get(*w).unwrap_or(&0) < 3 && is_hangul_word(w) {
                 let chars: Vec<char> = w.chars().collect();
@@ -381,7 +522,11 @@ fn run_propose(build: &Path, work: &Path, min_noun: usize, limit: usize, force: 
         eprintln!("[propose] {e}");
         return 1;
     }
-    println!("[propose] 읽지 못한 글 {}개에서 후보 {}개 생성", fails.len(), hints.len());
+    println!(
+        "[propose] 읽지 못한 글 {}개에서 후보 {}개 생성",
+        fails.len(),
+        hints.len()
+    );
     0
 }
 
@@ -398,32 +543,94 @@ fn find_rules_path() -> Option<PathBuf> {
     }
 }
 
-fn known_rule_names(path: &Path) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Ok(txt) = fs::read_to_string(path) else { return out };
-    let Ok(v) = serde_json::from_str::<Value>(&txt) else { return out };
-    if let Some(rs) = v.get("rules").and_then(Value::as_array) {
-        for r in rs {
-            if let Some(f) = r.get("find").and_then(Value::as_str) {
-                out.insert(f.to_string());
-            }
+/// 규칙 표에 이미 있는 항목. 치환 규칙은 `to` 까지 같을 때만 이미 받은 것으로 본다.
+#[derive(Default)]
+struct KnownRules {
+    rules: HashMap<String, Option<String>>,
+    nouns: HashSet<String>,
+}
+
+impl KnownRules {
+    fn contains(&self, find: Option<&str>, noun: Option<&str>) -> bool {
+        if let Some(n) = noun {
+            self.nouns.contains(n)
+        } else if let Some(f) = find {
+            self.rules.contains_key(f)
+        } else {
+            false
         }
     }
-    if let Some(ns) = v.get("nouns").and_then(Value::as_array) {
-        for n in ns {
-            if let Some(w) = n.get("noun").and_then(Value::as_str) {
-                out.insert(format!("N:{w}"));
-            }
+    fn same_as(&self, find: Option<&str>, to: Option<&str>, noun: Option<&str>) -> bool {
+        if let Some(n) = noun {
+            return self.nouns.contains(n);
+        }
+        match (find, to) {
+            (Some(f), Some(t)) => self.rules.get(f).and_then(|x| x.as_deref()) == Some(t),
+            _ => false,
         }
     }
-    out
+}
+
+fn known_rules(path: &Path) -> Result<KnownRules, String> {
+    let mut out = KnownRules::default();
+    let txt = fs::read_to_string(path)
+        .map_err(|e| format!("규칙 표를 읽지 못함 ({}): {e}", path.display()))?;
+    let v: Value = serde_json::from_str(&txt)
+        .map_err(|e| format!("규칙 표 해석 실패 ({}): {e}", path.display()))?;
+    let rules = v
+        .get("rules")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("규칙 표에 rules 배열이 없음 ({})", path.display()))?;
+    let nouns = v
+        .get("nouns")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("규칙 표에 nouns 배열이 없음 ({})", path.display()))?;
+    for r in rules {
+        let f = r.get("find").and_then(Value::as_str).ok_or_else(|| {
+            format!(
+                "규칙 표의 규칙 항목에 find 문자열이 없음 ({})",
+                path.display()
+            )
+        })?;
+        let to = match r.get("to") {
+            Some(Value::String(t)) => Some(t.clone()),
+            _ => {
+                return Err(format!(
+                    "규칙 표의 규칙 항목에 to 문자열이 없음 ({})",
+                    path.display()
+                ))
+            }
+        };
+        if out.rules.insert(f.to_string(), to).is_some() {
+            return Err(format!(
+                "규칙 표에 중복 find 가 있음: {f} ({})",
+                path.display()
+            ));
+        }
+    }
+    for n in nouns {
+        let w = n.get("noun").and_then(Value::as_str).ok_or_else(|| {
+            format!(
+                "규칙 표의 명사 항목에 noun 문자열이 없음 ({})",
+                path.display()
+            )
+        })?;
+        if !out.nouns.insert(w.to_string()) {
+            return Err(format!(
+                "규칙 표에 중복 noun 이 있음: {w} ({})",
+                path.display()
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// 받은 안을 규칙 표에 더한다. 기존 항목은 그대로 두고 find·noun 으로 정렬한다.
 fn accept_rules(path: &Path, accepted: &[Value]) -> Result<usize, String> {
     // 두 게이트가 겹쳐 돌아 서로 다른 규칙을 받아들여도 나중 쓰기가 먼저 것을 지우지 않게 한다 (#911).
     let _lock = crate::filelock::lock_exclusive(&crate::filelock::sibling_lock_path(path))?;
-    let txt = fs::read_to_string(path).map_err(|e| format!("규칙 표를 읽지 못함 ({}): {e}", path.display()))?;
+    let txt = fs::read_to_string(path)
+        .map_err(|e| format!("규칙 표를 읽지 못함 ({}): {e}", path.display()))?;
     let mut v: Value = serde_json::from_str(&txt).map_err(|e| format!("규칙 표 해석 실패: {e}"))?;
     let key = |p: &Value| -> String {
         p.get("find")
@@ -441,10 +648,23 @@ fn accept_rules(path: &Path, accepted: &[Value]) -> Result<usize, String> {
         }
         Value::Object(o)
     };
+    if !v.is_object() {
+        return Err(format!("규칙 표가 JSON 객체가 아님 ({})", path.display()));
+    }
+    // 추가 대상이 아닌 쪽 배열도 손상돼 있으면 빈 배열로 바꾸지 않고 실패한다 (#870).
+    for slot in ["rules", "nouns"] {
+        if !v.get(slot).map_or(false, Value::is_array) {
+            return Err(format!("규칙 표에 {slot} 배열이 없거나 배열이 아님"));
+        }
+    }
     let mut added = 0usize;
     for p in accepted {
         let name = key(p);
-        let slot = if p.get("noun").is_some() { "nouns" } else { "rules" };
+        let slot = if p.get("noun").is_some() {
+            "nouns"
+        } else {
+            "rules"
+        };
         let arr = v
             .get_mut(slot)
             .and_then(Value::as_array_mut)
@@ -456,26 +676,22 @@ fn accept_rules(path: &Path, accepted: &[Value]) -> Result<usize, String> {
         arr.sort_by_key(key);
         added += 1;
     }
-    let dump = |arr: &[Value]| -> String {
-        arr.iter()
-            .enumerate()
-            .map(|(i, x)| {
-                format!(
-                    "\n{}{}",
-                    x,
-                    if i + 1 < arr.len() { "," } else { "" }
-                )
-            })
-            .collect()
-    };
-    let rules = dump(v.get("rules").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]));
-    let nouns = dump(v.get("nouns").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]));
-    write_atomic(path, &format!("{{\"rules\": [{rules}\n], \"nouns\": [{nouns}\n]}}\n"))?;
+    if added == 0 {
+        // 바꾼 것이 없으면 파일을 다시 쓰지 않는다 (#870).
+        return Ok(0);
+    }
+    // 최상위의 다른 키와 값은 그대로 보존한다.
+    let mut text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    text.push('\n');
+    write_atomic(path, &text)?;
     Ok(added)
 }
 
 fn is_text_all_ok(out: &[V]) -> bool {
-    !out.is_empty() && out.iter().all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
+    !out.is_empty()
+        && out
+            .iter()
+            .all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
 }
 
 fn rec_parses_with_table(rec: &FailRec, table: &TermTable) -> bool {
@@ -484,6 +700,79 @@ fn rec_parses_with_table(rec: &FailRec, table: &TermTable) -> bool {
     } else {
         is_text_all_ok(&analyze_text_with_table(&rec.text, false, table))
     }
+}
+
+fn validate_proposal_shape(p: &Value) -> (Result<(&str, &str, Option<&str>), String>, bool) {
+    // (규칙 종류·이름 검사에 필요한 값), 형식 오류 여부
+    let allowed = ["find", "to", "noun", "by", "src"];
+    for k in p.as_object().map(|m| m.keys()).into_iter().flatten() {
+        if !allowed.contains(&k.as_str()) {
+            return (Err(format!("알 수 없는 필드: {k}")), true);
+        }
+    }
+    if let Some(by) = p.get("by") {
+        if !by.is_string() {
+            return (Err("by 는 문자열이어야 함".into()), true);
+        }
+    }
+    if let Some(src) = p.get("src") {
+        if !src.is_object() {
+            return (Err("src 는 객체여야 함".into()), true);
+        }
+    }
+    let find_v = p.get("find");
+    let to_v = p.get("to");
+    let noun_v = p.get("noun");
+    let bad_type = |k: &str| format!("규칙 형식 오류 ({k} 는 문자열이어야 함)");
+    match (find_v, to_v, noun_v) {
+        (Some(Value::String(f)), Some(Value::String(t)), None) => {
+            (Ok((f.as_str(), t.as_str(), None)), false)
+        }
+        (None, None, Some(Value::String(n))) => (Ok(("", "", Some(n.as_str()))), false),
+        (Some(Value::String(_)), Some(Value::String(_)), Some(_)) => (
+            Err("규칙 형식 오류 (find 와 noun 이 함께 있음)".into()),
+            true,
+        ),
+        (Some(_), _, _) if !matches!(find_v, Some(Value::String(_))) => {
+            (Err(bad_type("find")), true)
+        }
+        (_, Some(_), _) if !matches!(to_v, Some(Value::String(_))) => (Err(bad_type("to")), true),
+        (_, _, Some(_)) if !matches!(noun_v, Some(Value::String(_))) => {
+            (Err("명사 형식 오류 (noun 은 문자열이어야 함)".into()), true)
+        }
+        (None, Some(_), None) | (Some(_), None, None) => (Err("규칙 형식 오류".into()), true),
+        _ => (Err("규칙 형식 오류".into()), true),
+    }
+}
+
+/// 정상(읽히는) 문장 목록. 규칙이 이 문장들을 깨뜨리지 않는지 게이트에서 본다.
+fn collect_ok_sentences(build: &Path) -> Result<Vec<(String, String)>, String> {
+    let files = sem_files(build)?;
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for f in &files {
+        let txt = fs::read_to_string(f)
+            .map_err(|e| format!("sem 파일을 읽지 못함 ({}): {e}", f.display()))?;
+        for ln in txt.lines() {
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(ln) else {
+                continue;
+            };
+            if v.get("ok") != Some(&Value::Bool(true)) {
+                continue;
+            }
+            if let Some(t) = v.get("text").and_then(Value::as_str) {
+                let unit = v
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                seen.insert((t.to_string(), unit));
+            }
+        }
+    }
+    Ok(seen.into_iter().collect())
 }
 
 fn run_gate(
@@ -506,14 +795,43 @@ fn run_gate(
     };
     let fails = match collect_failures(build, work) {
         Ok(f) => f,
-        Err(e) => { eprintln!("[gate] {e}"); return 1; }
+        Err(e) => {
+            eprintln!("[gate] {e}");
+            return 1;
+        }
     };
-    let known = rules_path.as_deref().map(known_rule_names).unwrap_or_default();
+    // 중복 검사는 판정 전에, `--accept` 가 실제로 쓸 규칙 표로 한다 (#870).
+    let explicit_rules = rules_path.is_some();
+    let rules_resolved: Option<PathBuf> = rules_path.or_else(find_rules_path);
+    let known = match &rules_resolved {
+        Some(p) => match known_rules(p) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("[gate] {e}");
+                return 1;
+            }
+        },
+        None => {
+            if explicit_rules || accept {
+                eprintln!("[gate] 규칙 표를 찾지 못했습니다 (--rules PATH)");
+                return 1;
+            }
+            KnownRules::default()
+        }
+    };
     let empty_table = TermTable::empty();
+    let ok_sentences = match collect_ok_sentences(build) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[gate] {e}");
+            return 1;
+        }
+    };
 
     let mut ok_cnt = 0usize;
     let mut total = 0usize;
     let mut malformed = 0usize;
+    let mut shape_errors = 0usize;
     let mut seen: HashSet<String> = HashSet::new();
     let mut accepted: Vec<Value> = Vec::new();
     let mut out_lines = Vec::new();
@@ -529,38 +847,88 @@ fn run_gate(
             }
         };
         total += 1;
-        let find = p.get("find").and_then(Value::as_str);
-        let to = p.get("to").and_then(Value::as_str);
-        let noun = p.get("noun").and_then(Value::as_str);
-        let rule_name = find
-            .map(str::to_string)
-            .or_else(|| noun.map(|n| format!("N:{n}")))
-            .unwrap_or_default();
-        let mut why = match (find, to, noun) {
-            (Some(f), Some(t), None) => why_not_rule(f, t).map(str::to_string),
-            (None, None, Some(n)) if is_hangul_word(n) => None,
-            (None, None, Some(_)) => Some("명사 형식 오류".to_string()),
-            (Some(_), Some(_), Some(_)) => Some("규칙 형식 오류 (find 와 noun 이 함께 있음)".to_string()),
-            _ => Some("규칙 형식 오류".to_string()),
+        let (shape, is_shape_err) = validate_proposal_shape(&p);
+        if is_shape_err {
+            shape_errors += 1;
+        }
+        let (find, to, noun) = match shape {
+            Ok(v) => v,
+            Err(_) => ("", "", None),
+        };
+        let rule_name = if let Some(n) = noun {
+            format!("N:{n}")
+        } else if !find.is_empty() {
+            find.to_string()
+        } else {
+            String::new()
+        };
+        let mut why: Option<String> = match validate_proposal_shape(&p) {
+            (Err(e), _) => Some(e),
+            (Ok((f, t, None)), _) => why_not_rule(f, t).map(str::to_string),
+            (Ok((_, _, Some(n))), _) => {
+                if is_hangul_word(n) {
+                    None
+                } else {
+                    Some("명사 형식 오류".to_string())
+                }
+            }
+        };
+        let seen_key = if let Some(n) = noun {
+            format!("N:{n}")
+        } else if !find.is_empty() {
+            format!("F:{find}")
+        } else {
+            String::new()
+        };
+        let find_opt = if noun.is_none() && !find.is_empty() {
+            Some(find)
+        } else {
+            None
+        };
+        let to_opt = if noun.is_none() && !find.is_empty() {
+            Some(to)
+        } else {
+            None
         };
         if why.is_none() && rule_name.is_empty() {
             why = Some("규칙 형식 오류".to_string());
         }
-        if why.is_none() && known.contains(&rule_name) {
+        // 같은 규칙을 두 번 세지 않는다. 뒤에 온 같은 이름의 안은 받지 않는다.
+        if why.is_none() && !seen.insert(seen_key) {
             why = Some("같은 규칙이 이미 있음".to_string());
         }
-        // 같은 규칙을 두 번 세지 않는다. 뒤에 온 같은 이름의 안은 받지 않는다.
-        if why.is_none() && !seen.insert(rule_name.clone()) {
+        if why.is_none() && known.contains(find_opt, noun) {
+            // #915: 이미 받아들인 것과 같은 규칙이면 재실행으로 보고 받아들인다.
+            // 같은 이름이라도 다른 치환이면 거부한다.
+            if !known.same_as(find_opt, to_opt, noun) {
             why = Some("같은 규칙이 이미 있음".to_string());
+        }
         }
         let mut gain = 0usize;
         if why.is_none() {
-            if let (Some(f), Some(t)) = (find, to) {
+            if let Some(n) = noun {
+                // 명사 후보도 실파싱으로 잰다. 후보 명사를 넣은 표로 새로 읽히는
+                // 문장만 이득이며, `--min-gain` 에 못 미치면 받지 않는다.
+                let cand_table = TermTable::from_entries(vec![n.to_string()], vec![]);
                 for rec in &fails {
-                    if !rec.text.contains(f) {
+                    if !rec.text.contains(n) {
                         continue;
                     }
-                    let rewritten = rec.text.replace(f, t);
+                    if !rec_parses_with_table(rec, &empty_table)
+                        && rec_parses_with_table(rec, &cand_table)
+                    {
+                        gain += rec.count;
+                    }
+                }
+                if gain < min_gain {
+                    why = Some(format!("새로 읽히는 문장이 {gain}개"));
+                }
+            } else {
+                for rec in &fails {
+                    if !rec.text.contains(find) {
+                        continue;
+                    }
+                    let rewritten = rec.text.replace(find, to);
                     if rewritten == rec.text {
                         continue;
                     }
@@ -579,22 +947,42 @@ fn run_gate(
                 if gain < min_gain {
                     why = Some(format!("새로 읽히는 문장이 {gain}개"));
                 }
-            } else if let Some(n) = noun {
-                // 명사 후보도 실파싱으로 잰다. 후보 명사를 넣은 표로 새로 읽히는
-                // 문장만 이득이며, `--min-gain` 에 못 미치면 받지 않는다.
-                let cand_table = TermTable::from_entries(vec![n.to_string()], vec![]);
-                for rec in &fails {
-                    if !rec.text.contains(n) {
-                        continue;
-                    }
-                    if !rec_parses_with_table(rec, &empty_table)
-                        && rec_parses_with_table(rec, &cand_table)
-                    {
-                        gain += rec.count;
-                    }
+            }
+        }
+        if why.is_none() {
+            // 정상 문장 회귀 검사: 읽히던 문장이 규칙 적용 뒤 안 읽히면 받지 않는다 (#990 리뷰).
+            let cand_table = noun.map(|n| TermTable::from_entries(vec![n.to_string()], vec![]));
+            for (text, unit) in &ok_sentences {
+                let needle = noun.unwrap_or(find);
+                if needle.is_empty() || !text.contains(needle) {
+                    continue;
                 }
-                if gain < min_gain {
-                    why = Some(format!("새로 읽히는 문장이 {gain}개"));
+                let rec = FailRec {
+                    text: text.clone(),
+                    count: 1,
+                    law: String::new(),
+                    art: Value::Null,
+                    unit: unit.clone(),
+                    reason: Value::Null,
+                    reasons: Vec::new(),
+                    by_source: Vec::new(),
+                };
+                if !rec_parses_with_table(&rec, &empty_table) {
+                    continue;
+                }
+                let still_ok = if let Some(table) = &cand_table {
+                    rec_parses_with_table(&rec, table)
+                } else {
+                    let rewritten = text.replace(find, to);
+                    let rec2 = FailRec {
+                        text: rewritten,
+                        ..rec.clone()
+                    };
+                    rec_parses_with_table(&rec2, &empty_table)
+                };
+                if !still_ok {
+                    why = Some("정상 문장이 규칙 적용 뒤 읽히지 않음".to_string());
+                    break;
                 }
             }
         }
@@ -619,9 +1007,11 @@ fn run_gate(
         eprintln!("[gate] 받을 안이 없습니다: {}", pfile.display());
         return 1;
     }
-    if malformed > 0 {
-        // 손상 행이 있으면 판정표는 남기되 성공으로 끝내지 않고 `--accept` 도 진행하지 않는다.
-        eprintln!("[gate] 해석하지 못한 제안 행이 있어 규칙 표를 바꾸지 않았습니다");
+    if malformed > 0 || shape_errors > 0 {
+        // 손상 행·형식 오류 행이 있으면 판정표는 남기되 성공으로 끝내지 않고 `--accept` 도 진행하지 않는다.
+        eprintln!(
+            "[gate] 해석하지 못한 제안 행 {malformed}개, 형식 오류 행 {shape_errors}개가 있어 규칙 표를 바꾸지 않았습니다"
+        );
         return 1;
     }
     if accept {
@@ -629,16 +1019,16 @@ fn run_gate(
             eprintln!("[gate] --accept: 받은 안이 없어 규칙 표를 바꾸지 않았습니다");
             return 1;
         }
-        let path = match rules_path.or_else(find_rules_path) {
-            Some(p) => p,
-            None => {
-                eprintln!("[gate] --accept: ksem/norm_rules.json 을 찾지 못했습니다 (--rules PATH)");
-                return 1;
-            }
+        let Some(path) = rules_resolved else {
+            eprintln!("[gate] --accept: 규칙 표를 찾지 못했습니다 (--rules PATH)");
+            return 1;
         };
         match accept_rules(&path, &accepted) {
             Ok(n) => println!("[gate] {} 에 {n}개를 더함", path.display()),
-            Err(e) => { eprintln!("[gate] {e}"); return 1; }
+            Err(e) => {
+                eprintln!("[gate] {e}");
+                return 1;
+            }
         }
     }
     0
@@ -646,7 +1036,9 @@ fn run_gate(
 
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        eprintln!("usage: klaw-tools propose-norm-rules <propose|gate> --build DIR --work DIR [options]");
+        eprintln!(
+            "usage: klaw-tools propose-norm-rules <propose|gate> --build DIR --work DIR [options]"
+        );
         return if args.is_empty() { 2 } else { 0 };
     }
     let cmd = args[0].as_str();
@@ -661,56 +1053,149 @@ pub fn run(args: &[String]) -> i32 {
     let mut min_noun = 20usize;
     let mut min_gain = 2usize;
     let mut limit = 0usize;
+    let mut limit_set = false;
     let mut accept = false;
     let mut force = false;
+    let mut seen_opts: HashSet<String> = HashSet::new();
     let mut i = 1;
     while i < args.len() {
         let need = |i: usize| args.get(i + 1).cloned();
+        let opt = args[i].clone();
+        // 명령과 무관한 옵션, 같은 옵션의 중복 지정을 침묵 수용하지 않는다 (#870).
+        let gate_only = ["--proposals", "--rules", "--min-gain", "--accept"];
+        let propose_only = ["--min-noun", "--limit", "--force"];
+        if (cmd == "propose" && gate_only.contains(&opt.as_str()))
+            || (cmd == "gate" && propose_only.contains(&opt.as_str()))
+        {
+            eprintln!("propose-norm-rules: {cmd} 명령에는 쓸 수 없는 옵션입니다: {opt}");
+            return 2;
+        }
+        if opt != "--no-llm" && opt.starts_with("--") && seen_opts.contains(&opt) {
+            eprintln!("propose-norm-rules: 옵션이 여러 번 지정되었습니다: {opt}");
+            return 2;
+        }
+        if opt != "--no-llm" && opt.starts_with("--") {
+            seen_opts.insert(opt.clone());
+        }
         match args[i].as_str() {
             "--build" => match need(i) {
-                Some(v) => { build = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("--build 값이 없습니다"); return 2; }
+                Some(v) if !v.is_empty() && !v.starts_with('-') => {
+                    build = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("--build 값이 없습니다");
+                    return 2;
+                }
             },
             "--work" => match need(i) {
-                Some(v) => { work = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("--work 값이 없습니다"); return 2; }
+                Some(v) if !v.is_empty() && !v.starts_with('-') => {
+                    work = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("--work 값이 없습니다");
+                    return 2;
+                }
             },
             "--proposals" => match need(i) {
-                Some(v) => { proposals = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("--proposals 값이 없습니다"); return 2; }
+                Some(v) if !v.is_empty() && !v.starts_with('-') => {
+                    proposals = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("--proposals 값이 없습니다");
+                    return 2;
+                }
             },
             "--rules" => match need(i) {
-                Some(v) => { rules = Some(PathBuf::from(v)); i += 2; }
-                None => { eprintln!("--rules 값이 없습니다"); return 2; }
+                Some(v) if !v.is_empty() && !v.starts_with('-') => {
+                    rules = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("--rules 값이 없습니다");
+                    return 2;
+                }
             },
             "--min-noun" => match need(i).map(|v| v.parse::<usize>()) {
-                Some(Ok(v)) if v > 0 => { min_noun = v; i += 2; }
-                Some(Ok(_)) => { eprintln!("--min-noun 은 1 이상이어야 합니다"); return 2; }
-                Some(Err(_)) => { eprintln!("--min-noun 은 정수여야 합니다"); return 2; }
-                None => { eprintln!("--min-noun 값이 없습니다"); return 2; }
+                Some(Ok(v)) if v > 0 => {
+                    min_noun = v;
+                    i += 2;
+                }
+                Some(Ok(_)) => {
+                    eprintln!("--min-noun 은 1 이상이어야 합니다");
+                    return 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("--min-noun 은 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("--min-noun 값이 없습니다");
+                    return 2;
+                }
             },
             "--min-gain" => match need(i).map(|v| v.parse::<usize>()) {
-                Some(Ok(v)) if v > 0 => { min_gain = v; i += 2; }
-                Some(Ok(_)) => { eprintln!("--min-gain 은 1 이상이어야 합니다 (이득 0인 안은 받지 않습니다)"); return 2; }
-                Some(Err(_)) => { eprintln!("--min-gain 은 정수여야 합니다"); return 2; }
-                None => { eprintln!("--min-gain 값이 없습니다"); return 2; }
+                Some(Ok(v)) if v > 0 => {
+                    min_gain = v;
+                    i += 2;
+                }
+                Some(Ok(_)) => {
+                    eprintln!("--min-gain 은 1 이상이어야 합니다 (이득 0인 안은 받지 않습니다)");
+                    return 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("--min-gain 은 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("--min-gain 값이 없습니다");
+                    return 2;
+                }
             },
             "--limit" => match need(i).map(|v| v.parse::<usize>()) {
-                Some(Ok(v)) => { limit = v; i += 2; }
-                Some(Err(_)) => { eprintln!("--limit 은 0 이상의 정수여야 합니다"); return 2; }
-                None => { eprintln!("--limit 값이 없습니다"); return 2; }
+                Some(Ok(v)) if v > 0 => {
+                    limit = v;
+                    limit_set = true;
+                    i += 2;
+                }
+                Some(Ok(_)) => {
+                    eprintln!("--limit 은 1 이상의 정수여야 합니다");
+                    return 2;
+                }
+                Some(Err(_)) => {
+                    eprintln!("--limit 은 정수여야 합니다");
+                    return 2;
+                }
+                None => {
+                    eprintln!("--limit 값이 없습니다");
+                    return 2;
+                }
             },
-            "--no-llm" => { i += 1; }
-            "--accept" if cmd == "gate" => { accept = true; i += 1; }
-            "--force" if cmd == "propose" => { force = true; i += 1; }
+            "--no-llm" => {
+                i += 1;
+            }
+            "--accept" if cmd == "gate" => {
+                accept = true;
+                i += 1;
+            }
+            "--force" if cmd == "propose" => {
+                force = true;
+                i += 1;
+            }
             // 구현이 없는 옵션은 받아만 두지 않는다.
             "--all" | "--model" | "--jobs" | "--batch" | "--parallel" => {
                 eprintln!("propose-norm-rules: 지원하지 않는 옵션입니다 (LLM 호출 없이 빈도표로만 제안합니다): {}", args[i]);
                 return 2;
             }
-            other => { eprintln!("propose-norm-rules: 알 수 없는 인자: {other}"); return 2; }
+            other => {
+                eprintln!("propose-norm-rules: 알 수 없는 인자: {other}");
+                return 2;
+            }
         }
     }
+    let _ = limit_set;
     let (Some(build), Some(work)) = (build, work) else {
         eprintln!("--build 및 --work 가 필요합니다");
         return 2;
@@ -728,6 +1213,63 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_915_known_rules_distinguishes_n_prefix_find_from_noun() {
+        let mut known = KnownRules::default();
+        known
+            .rules
+            .insert("N:값".to_string(), Some("N: 값".to_string()));
+        known.nouns.insert("값".to_string());
+        // 양성: "N:" 으로 시작하는 find 는 치환 규칙으로, noun 은 명사로 각각 찾는다.
+        assert!(known.contains(Some("N:값"), None));
+        assert!(known.contains(None, Some("값")));
+        assert!(known.same_as(Some("N:값"), Some("N: 값"), None));
+        // 음성 대조: 서로의 이름공간에서는 찾지 못하고, 다른 치환은 같은 규칙이 아니다.
+        assert!(!known.contains(Some("값"), None));
+        assert!(!known.contains(None, Some("N:값")));
+        assert!(!known.same_as(Some("N:값"), Some("다른 값"), None));
+        assert!(!known.contains(None, None));
+    }
+
+    /// #915: run_gate 에서 find="N:값" 치환 규칙과 noun="값" 명사 규칙이
+    /// seen_key(F:/N:) 분리로 중복 충돌 없이 함께 판정되는지 확인한다(INV-10).
+    #[test]
+    fn issue_915_run_gate_separates_n_prefix_find_from_noun() {
+        let root = tmp("gate915ns");
+        let build = write_build(
+            &root,
+            &[(
+                "law_1.jsonl",
+                "{\"ok\":false,\"text\":\"N:값과 적극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n",
+            )],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            concat!(
+                "{\"find\":\"N:적극\",\"to\":\"N: 적극\",\"by\":\"rule\"}\n",
+                "{\"noun\":\"적극\",\"by\":\"vocab\"}\n",
+            ),
+        )
+        .unwrap();
+        let _ = run_gate(&build, &work, None, 1, false, Some(rules));
+        let rows: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r["why"].as_str() != Some("같은 규칙이 이미 있음")),
+            "find=\"N:적극\" 와 noun=\"적극\" 이 seen_key 충돌하면 안 된다: {rows:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("klaw_prop_{name}_{}", std::process::id()));
@@ -818,17 +1360,25 @@ mod tests {
         let build = write_build(&root, &[("law_1.jsonl", &body)]);
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
+        // #870: 같은 문장이라도 단위(item/para)가 다르면 합치지 않는다.
         let fails = collect_failures(&build, &work).unwrap();
-        assert_eq!(fails.len(), 1);
-        let f = &fails[0];
-        assert_eq!(f.count, 3, "전역 건수는 유지");
-        assert_eq!(f.reasons.len(), 2, "모든 사유를 남긴다: {:?}", f.reasons);
-        let by = &f.by_source;
-        assert_eq!(by.len(), 2, "출처별로 나눠 남긴다: {by:?}");
-        assert!(by.iter().any(|s| s["law"] == "첫법" && s["count"] == 1));
-        assert!(by.iter().any(|s| s["law"] == "둘째법" && s["count"] == 2));
+        assert_eq!(fails.len(), 2, "단위가 다르면 따로 센다: {fails:?}");
+        let para = fails.iter().find(|f| f.unit == "para").unwrap();
+        let item = fails.iter().find(|f| f.unit == "item").unwrap();
+        assert_eq!(para.count, 1);
+        assert_eq!(item.count, 2);
+        assert_eq!(para.law, "첫법");
+        assert_eq!(item.law, "둘째법");
+        assert_eq!(item.by_source.len(), 1);
         let raw = fs::read_to_string(work.join("failures.jsonl")).unwrap();
-        assert!(raw.contains("\"representative\":true"), "대표 출처 표시: {raw}");
+        assert!(
+            raw.contains("\"representative\":true"),
+            "대표 출처 표시: {raw}"
+        );
+        assert!(
+            raw.contains("\"unit\":\"para\"") && raw.contains("\"unit\":\"item\""),
+            "{raw}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -837,7 +1387,10 @@ mod tests {
         let root = tmp("cache");
         let build = write_build(
             &root,
-            &[("law_1.jsonl", "{\"ok\":false,\"text\":\"첫번째 실패 문장\"}\n")],
+            &[(
+                "law_1.jsonl",
+                "{\"ok\":false,\"text\":\"첫번째 실패 문장\"}\n",
+            )],
         );
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
@@ -875,45 +1428,66 @@ mod tests {
         let build = write_build(&root, &[("law_1.jsonl", body)]);
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
-        assert_eq!(run(&[
-            "propose".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-            "--min-noun".into(),
-            "1".into(),
-            "--limit".into(),
-            "1".into(),
-        ]), 0);
+        assert_eq!(
+            run(&[
+                "propose".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--min-noun".into(),
+                "1".into(),
+                "--limit".into(),
+                "1".into(),
+            ]),
+            0
+        );
         let proposals = fs::read_to_string(work.join("proposals.jsonl")).unwrap();
-        assert!(!proposals.trim().is_empty(), "적격 문장을 한도 뒤에도 본다: {proposals}");
+        assert!(
+            !proposals.trim().is_empty(),
+            "적격 문장을 한도 뒤에도 본다: {proposals}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn propose_refuses_to_overwrite_existing_proposals() {
         let root = tmp("overwrite");
-        let build = write_build(&root, &[("law_1.jsonl", "{\"ok\":false,\"text\":\"실패 문장\"}\n")]);
+        let build = write_build(
+            &root,
+            &[("law_1.jsonl", "{\"ok\":false,\"text\":\"실패 문장\"}\n")],
+        );
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
-        fs::write(work.join("proposals.jsonl"), "{\"find\":\"가\",\"to\":\"가 나\"}\n").unwrap();
-        assert_eq!(run(&[
-            "propose".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-        ]), 1);
-        assert!(fs::read_to_string(work.join("proposals.jsonl")).unwrap().contains("가 나"));
-        assert_eq!(run(&[
-            "propose".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-            "--force".into(),
-        ]), 0);
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"가\",\"to\":\"가 나\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run(&[
+                "propose".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
+        assert!(fs::read_to_string(work.join("proposals.jsonl"))
+            .unwrap()
+            .contains("가 나"));
+        assert_eq!(
+            run(&[
+                "propose".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--force".into(),
+            ]),
+            0
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -921,7 +1495,8 @@ mod tests {
     fn gate_rejects_malformed_duplicate_and_zero_gain_proposals() {
         let root = tmp("gate");
         let long = "가".repeat(10);
-        let body = format!("{{\"ok\":false,\"text\":\"{long} 한다\",\"law\":\"시험법\",\"art\":1000}}\n");
+        let body =
+            format!("{{\"ok\":false,\"text\":\"{long} 한다\",\"law\":\"시험법\",\"art\":1000}}\n");
         let build = write_build(&root, &[("law_1.jsonl", &body)]);
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
@@ -938,15 +1513,21 @@ mod tests {
         )
         .unwrap();
         // 손상 행(not-json)이 있으면 판정표는 남지만 종료 코드는 1이다.
-        assert_eq!(run(&[
-            "gate".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-        ]), 1);
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
         let verdict = fs::read_to_string(work.join("verdict.jsonl")).unwrap();
-        let rows: Vec<Value> = verdict.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let rows: Vec<Value> = verdict
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(rows.len(), 4, "해석 불가 행만 건너뛴다: {verdict}");
         assert!(rows.iter().any(|r| r["rule"] == ""));
         assert_eq!(rows.iter().filter(|r| r["ok"] == true).count(), 0);
@@ -957,27 +1538,45 @@ mod tests {
     #[test]
     fn gate_reports_empty_proposals_and_rejects_zero_min_gain() {
         let root = tmp("gateempty");
-        let build = write_build(&root, &[("law_1.jsonl", "{\"ok\":false,\"text\":\"실패\"}\n")]);
+        let build = write_build(
+            &root,
+            &[("law_1.jsonl", "{\"ok\":false,\"text\":\"실패\"}\n")],
+        );
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
         fs::write(work.join("proposals.jsonl"), "").unwrap();
-        assert_eq!(run(&[
-            "gate".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-        ]), 1);
-        assert_eq!(run(&[
-            "gate".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-            "--min-gain".into(),
-            "0".into(),
-        ]), 2);
-        assert_eq!(run(&["gate".into(), "--build".into(), "x".into(), "--jobs".into(), "4".into()]), 2);
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+            ]),
+            1
+        );
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--min-gain".into(),
+                "0".into(),
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                "x".into(),
+                "--jobs".into(),
+                "4".into()
+            ]),
+            2
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -994,10 +1593,7 @@ mod tests {
         let props = work.join("proposals.jsonl");
         fs::write(
             &props,
-            concat!(
-                "{\"noun\":\"없는명사\"}\n",
-                "{\"noun\":\"적극\"}\n"
-            ),
+            concat!("{\"noun\":\"없는명사\"}\n", "{\"noun\":\"적극\"}\n"),
         )
         .unwrap();
 
@@ -1010,10 +1606,16 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["rule"], "N:없는명사");
-        assert_eq!(lines[0]["ok"], false, "gain 0 명사안은 min_gain 2 에서 거부되어야 함");
+        assert_eq!(
+            lines[0]["ok"], false,
+            "gain 0 명사안은 min_gain 2 에서 거부되어야 함"
+        );
         assert_eq!(lines[0]["gain"], 0);
         assert_eq!(lines[1]["rule"], "N:적극");
-        assert_eq!(lines[1]["ok"], true, "실제 2건 구제한 명사안은 채택되어야 함");
+        assert_eq!(
+            lines[1]["ok"], true,
+            "실제 2건 구제한 명사안은 채택되어야 함"
+        );
         assert_eq!(lines[1]["gain"], 2);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1026,44 +1628,192 @@ mod tests {
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
         let rules = root.join("norm_rules.json");
-        fs::write(&rules, "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n").unwrap();
+        fs::write(
+            &rules,
+            "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n",
+        )
+        .unwrap();
         fs::write(
             work.join("proposals.jsonl"),
             "{\"noun\":\"적극\",\"by\":\"vocab\",\"src\":{\"law\":\"시험법\"}}\n",
         )
         .unwrap();
-        assert_eq!(run(&[
-            "gate".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-            "--rules".into(),
-            rules.to_string_lossy().into_owned(),
-            "--min-gain".into(),
-            "1".into(),
-            "--accept".into(),
-        ]), 0);
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--rules".into(),
+                rules.to_string_lossy().into_owned(),
+                "--min-gain".into(),
+                "1".into(),
+                "--accept".into(),
+            ]),
+            0
+        );
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
-        let finds: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["find"].as_str().unwrap()).collect();
-        let nouns: Vec<&str> = v["nouns"].as_array().unwrap().iter().map(|r| r["noun"].as_str().unwrap()).collect();
-        assert!(finds.contains(&"기존") && nouns.contains(&"적극"), "{finds:?} {nouns:?}");
-        // 이미 받은 규칙은 다시 받지 않으므로 --accept 는 아무것도 더하지 않고 실패로 끝난다.
-        assert_eq!(run(&[
-            "gate".into(),
-            "--build".into(),
-            build.to_string_lossy().into_owned(),
-            "--work".into(),
-            work.to_string_lossy().into_owned(),
-            "--rules".into(),
-            rules.to_string_lossy().into_owned(),
-            "--min-gain".into(),
-            "1".into(),
-            "--accept".into(),
-        ]), 1);
+        let finds: Vec<&str> = v["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["find"].as_str().unwrap())
+            .collect();
+        let nouns: Vec<&str> = v["nouns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["noun"].as_str().unwrap())
+            .collect();
+        assert!(
+            finds.contains(&"기존") && nouns.contains(&"적극"),
+            "{finds:?} {nouns:?}"
+        );
+        // #915: 이미 받은 규칙만 있는 재실행은 성공으로 끝나고 규칙 표를 바꾸지 않는다.
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                build.to_string_lossy().into_owned(),
+                "--work".into(),
+                work.to_string_lossy().into_owned(),
+                "--rules".into(),
+                rules.to_string_lossy().into_owned(),
+                "--min-gain".into(),
+                "1".into(),
+                "--accept".into(),
+            ]),
+            0
+        );
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
         assert_eq!(v["rules"].as_array().unwrap().len(), 1);
         assert_eq!(v["nouns"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #915: 성공한 `gate --accept` 재실행은 종료 코드 0과 같은 판정 기록·규칙 표를 유지한다.
+    /// 같은 이름의 기존 규칙과 다른 치환을 제안하면 여전히 거부한다(음성 대조, INV-10).
+    #[test]
+    fn issue_915_gate_accept_rerun_is_idempotent() {
+        let root = tmp("gate915");
+        let build = write_build(
+            &root,
+            &[("law_1.jsonl", "{\"ok\":false,\"text\":\"적극 또는 소극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n")],
+        );
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(
+            &rules,
+            "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"noun\":\"적극\",\"by\":\"vocab\"}\n",
+        )
+        .unwrap();
+        let args = vec![
+            "gate".to_string(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+            "--min-gain".into(),
+            "1".into(),
+            "--accept".into(),
+        ];
+        assert_eq!(run(&args), 0, "첫 실행은 받은 안을 더하고 성공해야 한다");
+        let rules_first = fs::read(&rules).unwrap();
+        let verdict_first = fs::read(work.join("verdict.jsonl")).unwrap();
+        let rules_v: Value = serde_json::from_slice(&rules_first).unwrap();
+        assert_eq!(rules_v["nouns"].as_array().unwrap().len(), 1);
+        assert_eq!(run(&args), 0, "이미 받은 안만 있는 재실행도 성공해야 한다");
+        assert_eq!(
+            fs::read(&rules).unwrap(),
+            rules_first,
+            "재실행이 규칙 표를 다시 쓰면 안 된다"
+        );
+        assert_eq!(
+            fs::read(work.join("verdict.jsonl")).unwrap(),
+            verdict_first,
+            "재실행이 판정 기록을 뒤집으면 안 된다"
+        );
+
+        // 음성 대조: 같은 이름의 기존 규칙과 다른 치환을 제안하면 여전히 거부하고 표를 바꾸지 않는다.
+        let rules_before = fs::read(&rules).unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"기존\",\"to\":\"기  존\"}\n",
+        )
+        .unwrap();
+        assert_eq!(run(&args), 1, "기존 규칙과 다른 치환은 받으면 안 된다");
+        let rows: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows[0]["ok"], false, "{}", rows[0]);
+        assert_eq!(rows[0]["why"], "같은 규칙이 이미 있음", "{}", rows[0]);
+        assert_eq!(
+            fs::read(&rules).unwrap(),
+            rules_before,
+            "거부된 제안이 표를 바꾸면 안 된다"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #915: 치환 규칙도 이미 받은 것과 같으면 재실행이 성공하고 판정 기록을 유지한다.
+    #[test]
+    fn issue_915_gate_accept_rule_rerun_is_idempotent() {
+        let root = tmp("gate915rule");
+        // 원문은 item 파싱에 실패하고, 띄어쓰기 치환 뒤에는 읽히는 문장(이득 1).
+        let body = "{\"ok\":false,\"text\":\"적극 또는 소극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n".to_string();
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        fs::write(
+            work.join("proposals.jsonl"),
+            "{\"find\":\"또는\",\"to\":\"또 는\"}\n",
+        )
+        .unwrap();
+        let args = vec![
+            "gate".to_string(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+            "--min-gain".into(),
+            "1".into(),
+            "--accept".into(),
+        ];
+        assert_eq!(run(&args), 0, "첫 실행은 치환 규칙을 더하고 성공해야 한다");
+        let rules_first = fs::read(&rules).unwrap();
+        let verdict_first = fs::read(work.join("verdict.jsonl")).unwrap();
+        let rules_v: Value = serde_json::from_slice(&rules_first).unwrap();
+        assert_eq!(rules_v["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            run(&args),
+            0,
+            "이미 받은 치환 규칙의 재실행도 성공해야 한다"
+        );
+        assert_eq!(
+            fs::read(&rules).unwrap(),
+            rules_first,
+            "재실행이 규칙 표를 다시 쓰면 안 된다"
+        );
+        assert_eq!(
+            fs::read(work.join("verdict.jsonl")).unwrap(),
+            verdict_first,
+            "재실행이 판정 기록을 뒤집으면 안 된다"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1072,7 +1822,11 @@ mod tests {
     fn issue_911_concurrent_accept_rules_does_not_lose_entries() {
         let root = tmp("accept_911");
         let rules = root.join("norm_rules.json");
-        fs::write(&rules, "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n").unwrap();
+        fs::write(
+            &rules,
+            "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n",
+        )
+        .unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let mut hs = vec![];
         for (find, to) in [("가", "가 나"), ("다", "다 라")] {
@@ -1087,8 +1841,255 @@ mod tests {
             h.join().unwrap();
         }
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
-        let finds: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["find"].as_str().unwrap()).collect();
-        assert!(finds.contains(&"기존") && finds.contains(&"가") && finds.contains(&"다"), "{finds:?}");
+        let finds: Vec<&str> = v["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["find"].as_str().unwrap())
+            .collect();
+        assert!(
+            finds.contains(&"기존") && finds.contains(&"가") && finds.contains(&"다"),
+            "{finds:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn malformed_schema_rows_and_corrupt_cache_are_errors_870() {
+        let root = tmp("schema870");
+        for bad in [
+            "[]",
+            "{\"ok\":\"false\",\"text\":\"실패 문장 하나\"}",
+            "{\"ok\":false}",
+        ] {
+            let build = write_build(&root, &[("law_1.jsonl", bad)]);
+            let work = root.join("work");
+            let _ = fs::remove_dir_all(&work);
+            fs::create_dir_all(&work).unwrap();
+            assert!(collect_failures(&build, &work).is_err(), "행: {bad}");
+            assert!(
+                !work.join("failures.jsonl").exists(),
+                "부분 캐시를 쓰지 않는다: {bad}"
+            );
+            assert!(collect_vocab(&build, &work).is_err(), "행: {bad}");
+            assert!(!work.join("vocab.json").exists());
+        }
+        // 캐시의 count 가 숫자가 아니거나 text 가 없으면 캐시를 버리고 sem 에서 다시 계산한다.
+        let root2 = tmp("cachecorrupt870");
+        let build = write_build(
+            &root2,
+            &[(
+                "law_1.jsonl",
+                "{\"ok\":false,\"text\":\"실패 문장 하나\",\"unit\":\"para\"}\n",
+            )],
+        );
+        let work = root2.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let files = sem_files(&build).unwrap();
+        let fp = build_fingerprint(&files);
+        for bad in [
+            "{\"text\":\"실패 문장 하나\",\"count\":\"many\"}\n",
+            "{\"count\":2}\n",
+            "not-json\n",
+        ] {
+            fs::write(
+                work.join("failures.jsonl"),
+                format!("{{\"build\":\"{fp}\"}}\n{bad}"),
+            )
+            .unwrap();
+            let got = collect_failures(&build, &work).unwrap();
+            assert_eq!(got.len(), 1, "손상 캐시는 다시 계산한다: {bad}");
+            assert_eq!(got[0].count, 1);
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn duplicate_check_uses_real_rules_and_fails_on_missing_rules_870() {
+        let root = tmp("rulesdup870");
+        let long = "가".repeat(10);
+        let body =
+            format!("{{\"ok\":false,\"text\":\"{long} 한다\",\"law\":\"시험법\",\"art\":1000}}\n");
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let props = work.join("proposals.jsonl");
+        fs::write(&props, "{\"find\":\"한다\",\"to\":\"한 다\"}\n").unwrap();
+        // --rules 파일이 없으면 빈 집합으로 보고 통과시키지 않는다.
+        let rc = run(&[
+            "gate".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            root.join("없는파일.json").to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 1);
+        // 손상된 규칙 표도 조용히 빈 집합으로 보지 않는다.
+        let broken = root.join("broken.json");
+        fs::write(&broken, "{ 깨짐").unwrap();
+        let rc = run(&[
+            "gate".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            broken.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 1);
+        // 같은 이름이라도 치환 결과가 다른 기존 규칙이면 중복으로 거부된다.
+        // (같은 치환의 재실행 멱등성은 #915 시험이 따로 고정한다.)
+        let rules = root.join("norm_rules.json");
+        fs::write(
+            &rules,
+            "{\"rules\": [{\"find\":\"한다\",\"to\":\"한다 \"}], \"nouns\": []}\n",
+        )
+        .unwrap();
+        let rc = run(&[
+            "gate".into(),
+            "--build".into(),
+            build.to_string_lossy().into_owned(),
+            "--work".into(),
+            work.to_string_lossy().into_owned(),
+            "--rules".into(),
+            rules.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        let v = fs::read_to_string(work.join("verdict.jsonl")).unwrap();
+        assert!(v.contains("같은 규칙이 이미 있음"), "{v}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accept_preserves_other_keys_and_requires_arrays_870() {
+        let root = tmp("acceptkey870");
+        let rules = root.join("norm_rules.json");
+        fs::write(
+            &rules,
+            "{\"meta\": {\"v\": 1}, \"rules\": [], \"nouns\": [{\"noun\":\"기존\"}], \"extra\": 7}\n",
+        )
+        .unwrap();
+        let n = accept_rules(&rules, &[json!({"find": "가나", "to": "가 나"})]).unwrap();
+        assert_eq!(n, 1);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
+        assert_eq!(v["meta"]["v"], 1, "다른 최상위 키를 보존한다: {v}");
+        assert_eq!(v["extra"], 7);
+        assert_eq!(v["nouns"].as_array().unwrap().len(), 1);
+        // 추가 건수가 0이면 파일을 다시 쓰지 않는다.
+        let before = fs::read_to_string(&rules).unwrap();
+        assert_eq!(
+            accept_rules(&rules, &[json!({"find": "가나", "to": "가 나"})]).unwrap(),
+            0
+        );
+        assert_eq!(fs::read_to_string(&rules).unwrap(), before);
+        // 배열 손상은 빈 배열로 대체하지 않는다.
+        fs::write(&rules, "{\"rules\": [], \"nouns\": \"broken\"}\n").unwrap();
+        assert!(accept_rules(&rules, &[json!({"noun": "새명사"})]).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_rejects_extra_fields_and_noun_null_870() {
+        let root = tmp("shapes870");
+        let long = "가".repeat(10);
+        let body =
+            format!("{{\"ok\":false,\"text\":\"{long} 한다\",\"law\":\"시험법\",\"art\":1000}}\n");
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let rules = root.join("norm_rules.json");
+        fs::write(&rules, "{\"rules\": [], \"nouns\": []}\n").unwrap();
+        for prop in [
+            "{\"noun\":null,\"find\":\"한다\",\"to\":\"한 다\"}",
+            "{\"find\":\"한다\",\"to\":\"한 다\",\"extra\":1}",
+            "{\"find\":\"한다\",\"to\":\"한 다\",\"by\":7}",
+        ] {
+            fs::write(work.join("proposals.jsonl"), format!("{prop}\n")).unwrap();
+            let rc = run_gate(&build, &work, None, 1, false, Some(rules.clone()));
+            assert_eq!(rc, 1, "{prop}");
+            let verdict = fs::read_to_string(work.join("verdict.jsonl")).unwrap();
+            assert!(verdict.contains("\"ok\":false"), "{prop}: {verdict}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_rejects_irrelevant_and_duplicate_options_870() {
+        assert_eq!(
+            run(&[
+                "propose".into(),
+                "--build".into(),
+                "b".into(),
+                "--work".into(),
+                "w".into(),
+                "--limit".into(),
+                "0".into()
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                "b".into(),
+                "--work".into(),
+                "w".into(),
+                "--limit".into(),
+                "1".into()
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "propose".into(),
+                "--build".into(),
+                "b".into(),
+                "--work".into(),
+                "w".into(),
+                "--accept".into()
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "gate".into(),
+                "--build".into(),
+                "b".into(),
+                "--work".into(),
+                "w".into(),
+                "--force".into()
+            ]),
+            2
+        );
+        assert_eq!(
+            run(&[
+                "propose".into(),
+                "--build".into(),
+                "b".into(),
+                "--build".into(),
+                "c".into(),
+                "--work".into(),
+                "w".into()
+            ]),
+            2
+        );
+    }
+
+    #[test]
+    fn write_atomic_does_not_follow_predictable_temp_symlink_870() {
+        let root = tmp("tmpwedge870");
+        let target = root.join("out.jsonl");
+        let victim = root.join("victim.txt");
+        fs::write(&victim, "보존").unwrap();
+        // 옛 구현이 쓰던 예측 가능한 임시 이름을 심볼릭 링크로 선점한다.
+        let old_name = target.with_extension(format!("tmp{}", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &old_name).unwrap();
+        write_atomic(&target, "새 내용\n").unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "보존");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "새 내용\n");
         let _ = fs::remove_dir_all(&root);
     }
 }

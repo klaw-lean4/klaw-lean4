@@ -1243,4 +1243,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn claude_settings_matcher_covers_mixed_case_github_tools_and_blank_attribution() {
+        // #798: 훅 매처가 대문자 섞인 도구 이름을 놓치면 가드가 아예 불리지 않는다.
+        // 귀속 설정은 commit 뿐 아니라 pr 도 비워야 PR 본문에 기본 서명이 붙지 않는다.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let text = fs::read_to_string(root.join(".claude/settings.json")).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let matcher = v["hooks"]["PreToolUse"][0]["matcher"]
+            .as_str()
+            .expect("matcher string");
+        let re = Regex::new(matcher).expect("valid matcher regex");
+        for tool in [
+            "Bash",
+            "mcp__github__create_issue",
+            "mcp__GitHub__create_issue",
+            "mcp__GITHUB__create_pull_request",
+        ] {
+            assert!(re.is_match(tool), "matcher {matcher:?} missed {tool}");
+        }
+        for tool in ["Read", "Write", "mcp__slack__post_message"] {
+            assert!(!re.is_match(tool), "matcher {matcher:?} should not match {tool}");
+        }
+        assert_eq!(v["attribution"]["commit"], "");
+        assert_eq!(v["attribution"]["pr"], "");
+    }
 }

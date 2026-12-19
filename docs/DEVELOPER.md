@@ -30,7 +30,10 @@ cargo test --locked --workspace
 # 4) README 계약·링크·민감정보 검사
 cargo run --locked --bin klaw-tools -- readme-sync check --root .
 
-# 5) 통합 검증 게이트
+# 5) 매니페스트·잠금·git 의존성 고정 검사 (#921)
+cargo run --locked --bin klaw-tools -- supply-chain-check --root .
+
+# 6) 통합 검증 게이트
 bash scripts/check.sh
 ```
 

@@ -3427,6 +3427,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue_921_toolchain_constant_matches_toolchain_files() {
+        // 생성 프로젝트 툴체인 상수와 저장소 lean/·pilot/ lean-toolchain 이 갈리면
+        // 생성 프로젝트만 다른 Lean 으로 나가거나 릴리스 검사가 pilot/ 변경을 놓친다 (#921).
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lean = fs::read_to_string(repo.join("lean/lean-toolchain")).unwrap();
+        let pilot = fs::read_to_string(repo.join("pilot/lean-toolchain")).unwrap();
+        assert_eq!(TOOLCHAIN, lean, "생성 프로젝트 툴체인 상수가 lean/lean-toolchain 과 다름");
+        assert_eq!(lean.trim(), pilot.trim(), "lean/ 과 pilot/ 툴체인 표기가 다름");
+    }
+
+    #[test]
     fn write_if_changed_does_not_delete_another_runs_tmp_file() {
         // 다른 실행(또는 남은 실행)이 쓰던 임시 파일을 지우면 그쪽 쓰기가 깨진다.
         let dir = std::env::temp_dir().join(format!("klaw_emit_tmp_keep_{}", std::process::id()));

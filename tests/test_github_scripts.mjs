@@ -51,13 +51,17 @@ async function paginate(fn, params = {}) {
 
 // 워크플로에서 이름이 같은 단계의 run: | 블록을 그대로 꺼낸다 (#776).
 // 시험 파일 안에 복사본을 두거나 문자열 존재만 보면 실제 워크플로에서 검증 로직이 사라져도 통과한다.
+// CRLF 체크아웃에서도 같은 스크립트를 꺼내도록 줄바꿈을 정규화하고, 다음 단계 경계는
+// 이름이 있는 `- name:` 뿐 아니라 이름 없는 `- uses:`·`- run:` 도 본다 (#873).
 function extractStepRun(wf, stepName) {
-  const lines = wf.split('\n');
+  const lines = wf.replace(/\r\n/g, '\n').split('\n');
   const nameIdx = lines.findIndex((l) => l.trim() === `- name: ${stepName}`);
   assert.ok(nameIdx >= 0, `워크플로에 '${stepName}' 단계가 있어야 함`);
+  const nameIndent = lines[nameIdx].match(/^(\s*)/)[1].length;
   let runIdx = -1;
   for (let i = nameIdx + 1; i < lines.length; i += 1) {
-    if (/^\s*- name: /.test(lines[i])) break;
+    const nextItem = lines[i].match(/^(\s*)- /);
+    if (nextItem && nextItem[1].length <= nameIndent) break;
     if (/^\s*run: \|\s*$/.test(lines[i])) { runIdx = i; break; }
   }
   assert.ok(runIdx >= 0, `'${stepName}' 단계에 run: | 블록이 있어야 함`);
@@ -73,6 +77,27 @@ function extractStepRun(wf, stepName) {
   const bodyIndent = body.find((l) => l.trim() !== '').match(/^(\s*)/)[1].length;
   return body.map((l) => l.slice(bodyIndent)).join('\n');
 }
+
+test('extractStepRun: CRLF 줄바꿈과 이름 없는 단계 경계 (#873)', () => {
+  const wf = [
+    'jobs:',
+    '  j:',
+    '    steps:',
+    '      - name: 첫 단계',
+    '        run: |',
+    '          echo one',
+    '      - uses: actions/checkout@v4',
+    '      - name: 둘째 단계',
+    '        run: |',
+    '          echo two',
+    '      - uses: actions/setup-node@v4',
+    '',
+  ].join('\r\n');
+  assert.equal(extractStepRun(wf, '첫 단계'), 'echo one');
+  assert.equal(extractStepRun(wf, '둘째 단계'), 'echo two');
+  // 다음 단계가 이름 없는 `- uses:` 여도 경계로 보지 않으면 넘어간 단계 줄이 본문에 섞인다.
+  assert.doesNotMatch(extractStepRun(wf, '첫 단계'), /uses:/);
+});
 
 test('close_fixed_issues.linkedIssues: 코드·주석 제외와 목록 파싱', () => {
   assert.deepEqual(closeFixed.linkedIssues('``Fixes #111``'), []);
@@ -694,11 +719,12 @@ test.skip('release.yml: 실제 게시 상태 확인 단계가 부분 완료를 �
 });
 
 test.skip('pages.yml: 부정 검사(! grep 함정 방지), changelog 이력 제외, 사례·영문 표·링크 검증 (#783)', (t) => {
-  const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/pages.yml'), 'utf8');
+  const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/pages.yml'), 'utf8').replace(/\r\n/g, '\n');
   // bash set -e 는 `! cmd` 실패를 무시하므로 워크플로 안에 단독 `! grep` 이 없어야 한다.
   assert.doesNotMatch(wf, /^\s*!\s+grep\b/m);
 
-  const stepMatch = wf.match(/- name: 빌드 결과 확인\n\s+run: \|\n([\s\S]*?)(?=\n      - name: )/);
+  // 다음 단계 경계는 이름 있는 단계와 이름 없는 `- uses:`·`- run:` 을 모두 본다 (#873).
+  const stepMatch = wf.match(/- name: 빌드 결과 확인\n\s+run: \|\n([\s\S]*?)(?=\n\s*- |$)/);
   assert.ok(stepMatch, 'pages.yml 에 빌드 결과 확인 단계가 있어야 함');
   if (!fs.existsSync(path.join(ROOT, 'site'))) {
     if (fs.existsSync(path.join(ROOT, '.git'))) {

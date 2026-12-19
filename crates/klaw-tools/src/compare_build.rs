@@ -68,22 +68,23 @@ fn walk(root: &Path) -> Tree {
             let p = entry.path();
             let rel = rel_of(root, &p);
             let Ok(ft) = entry.file_type() else {
-                tree.problems.insert(rel, "파일 종류를 읽지 못함".to_string());
+                tree.problems
+                    .insert(rel, "파일 종류를 읽지 못함".to_string());
                 continue;
             };
             let name = entry.file_name().to_string_lossy().into_owned();
+            // 이름 제외는 최상위에서 종류와 무관하게 적용한다 (#870).
+            if at_root
+                && (SKIP_FILES.contains(&name.as_str()) || SKIP_DIRS.contains(&name.as_str()))
+            {
+                continue;
+            }
             if ft.is_dir() {
-                if at_root && SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
                 tree.entries.insert(rel, Kind::Dir);
                 stack.push(p);
             } else if ft.is_symlink() {
                 tree.entries.insert(rel, Kind::Symlink);
             } else if ft.is_file() {
-                if at_root && SKIP_FILES.contains(&name.as_str()) {
-                    continue;
-                }
                 tree.entries.insert(rel, Kind::File);
             } else {
                 let kind = special_kind(&p);
@@ -129,10 +130,7 @@ fn same_jsonl(p: &Path, q: &Path) -> bool {
                 continue;
             }
             let mut r: Value = serde_json::from_str(ln).ok()?;
-            let is_meta = r
-                .get("_meta")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let is_meta = r.get("_meta").and_then(Value::as_bool).unwrap_or(false);
             if is_meta {
                 if let Some(m) = r.as_object_mut() {
                     m.remove("version");
@@ -207,7 +205,8 @@ fn same_bytes(p: &Path, q: &Path) -> bool {
     let mut ba = vec![0u8; 1 << 16];
     let mut bb = vec![0u8; 1 << 16];
     loop {
-        let (Some(na), Some(nb)) = (read_chunk(&mut a, &mut ba), read_chunk(&mut b, &mut bb)) else {
+        let (Some(na), Some(nb)) = (read_chunk(&mut a, &mut ba), read_chunk(&mut b, &mut bb))
+        else {
             return false;
         };
         if na != nb || ba[..na] != bb[..nb] {
@@ -237,7 +236,8 @@ fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
     let p = old.join(rel);
     let q = new.join(rel);
     match kind {
-        Kind::Dir => true,
+        // 디렉터리 권한도 비교한다 (#870).
+        Kind::Dir => same_mode(&p, &q),
         Kind::Symlink => match (fs::read_link(&p), fs::read_link(&q)) {
             (Ok(tp), Ok(tq)) => tp == tq,
             _ => false,
@@ -252,13 +252,17 @@ fn same_file(old: &Path, new: &Path, rel: &Path, kind: &Kind) -> bool {
                 .extension()
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case("jsonl"))
                 .unwrap_or(false);
+            // state.json·.jsonl 도 권한 비교를 건너뛰지 않는다 (#870).
+            if !same_mode(&p, &q) {
+                return false;
+            }
             if name == "state.json" {
                 return same_state_json(&p, &q);
             }
             if is_jsonl {
                 return same_jsonl(&p, &q);
             }
-            same_mode(&p, &q) && same_bytes(&p, &q)
+            same_bytes(&p, &q)
         }
     }
 }
@@ -276,10 +280,11 @@ fn under_opaque(rel: &Path, opaque: &BTreeSet<PathBuf>) -> bool {
     if opaque.is_empty() {
         return false;
     }
-    rel.ancestors().any(|a| !a.as_os_str().is_empty() && opaque.contains(a))
+    rel.ancestors()
+        .any(|a| !a.as_os_str().is_empty() && opaque.contains(a))
 }
 
-pub fn compare(old: &Path, new: &Path) -> (usize, Vec<String>) {
+pub fn compare(old: &Path, new: &Path) -> (usize, usize, Vec<String>) {
     let fo = walk(old);
     let fn_ = walk(new);
     let mut bad: Vec<String> = Vec::new();
@@ -316,11 +321,15 @@ pub fn compare(old: &Path, new: &Path) -> (usize, Vec<String>) {
     }
 
     let mut common = 0usize;
+    let mut files_compared = 0usize;
     for (r, k_old) in &fo.entries {
         let Some(k_new) = fn_.entries.get(r) else {
             continue;
         };
         common += 1;
+        if matches!(k_old, Kind::File) && matches!(k_new, Kind::File) {
+            files_compared += 1;
+        }
         if k_old != k_new {
             bad.push(format!(
                 "종류 다름: {} ({k_old:?} → {k_new:?})",
@@ -335,17 +344,20 @@ pub fn compare(old: &Path, new: &Path) -> (usize, Vec<String>) {
             bad.push(format!("differs: {}", r.display()));
         }
     }
-    (common, bad)
+    (common, files_compared, bad)
 }
 
 pub fn run(args: &[String]) -> i32 {
-    if args.len() != 2 || args[0] == "-h" || args[0] == "--help" {
+    if args.first().map(String::as_str) == Some("-h")
+        || args.first().map(String::as_str) == Some("--help")
+    {
+        println!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
+        // -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
+        return if args.len() == 1 { 0 } else { 2 };
+    }
+    if args.len() != 2 {
         eprintln!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
-        return if args.first().map(String::as_str) == Some("-h") || args.first().map(String::as_str) == Some("--help") {
-            0
-        } else {
-            2
-        };
+        return 2;
     }
     for path in args {
         if !Path::new(path).is_dir() {
@@ -353,8 +365,9 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     }
-    let (common, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
-    if common == 0 && bad.is_empty() {
+    let (_common, files_compared, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
+    // 빈 디렉터리·링크만 공통이면 파일 비교가 0건이라 SAME 으로 통과하지 않는다 (INV-03).
+    if files_compared == 0 && bad.is_empty() {
         eprintln!(
             "compare-build: 비교할 빌드 산출물이 없음: {}, {}",
             args[0], args[1]
@@ -364,7 +377,7 @@ pub fn run(args: &[String]) -> i32 {
     for b in &bad {
         println!("{b}");
     }
-    println!("{common} files compared, {} differences", bad.len());
+    println!("{files_compared} files compared, {} differences", bad.len());
     if bad.is_empty() {
         println!("SAME");
         0
@@ -397,12 +410,20 @@ mod tests {
             r#"{"sha256":{"1":"aa"},"files_sha256":null,"args_sig":["/out/b","x"],"edges":[]}"#,
         )
         .unwrap();
-        fs::write(a.join("sem/001.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n").unwrap();
-        fs::write(b.join("sem/001.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n").unwrap();
+        fs::write(
+            a.join("sem/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            b.join("sem/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n",
+        )
+        .unwrap();
         fs::write(a.join("build_stages.json"), "{\"t\":1}").unwrap();
         fs::write(b.join("build_stages.json"), "{\"t\":99}").unwrap();
 
-        let (common, bad) = compare(&a, &b);
+        let (common, _, bad) = compare(&a, &b);
         assert_eq!(common, 3, "state.json·sem/·sem/001.jsonl");
         assert!(bad.is_empty(), "unexpected diffs: {bad:?}");
         let _ = fs::remove_dir_all(&root);
@@ -426,16 +447,20 @@ mod tests {
 
         fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
-        let (_c, both) = compare(&a, &b);
+        let (_c, _, both) = compare(&a, &b);
 
         // 한쪽만 읽을 수 없어도 반대쪽 파일을 `only in` 으로 오표시하지 않고 읽기 실패로 알린다.
         fs::set_permissions(b.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
-        let (_c2, one) = compare(&a, &b);
+        let (_c2, _, one) = compare(&a, &b);
         fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(both.iter().any(|d| d.contains("읽을 수 없음")), "{both:?}");
         assert!(one.iter().any(|d| d.contains("읽을 수 없음")), "{one:?}");
-        assert!(!one.iter().any(|d| d.contains("only in new") && d.contains("locked/x.txt")), "{one:?}");
+        assert!(
+            !one.iter()
+                .any(|d| d.contains("only in new") && d.contains("locked/x.txt")),
+            "{one:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -452,7 +477,7 @@ mod tests {
         fs::write(a.join("same.txt"), "x").unwrap();
         fs::write(b.join("same.txt"), "x").unwrap();
         let sock = std::os::unix::net::UnixListener::bind(a.join("sock")).unwrap();
-        let (_c, bad) = compare(&a, &b);
+        let (_c, _, bad) = compare(&a, &b);
         drop(sock);
         assert!(bad.iter().any(|d| d.contains("empty")), "{bad:?}");
         assert!(bad.iter().any(|d| d.contains("sock")), "{bad:?}");
@@ -477,10 +502,19 @@ mod tests {
         fs::write(a.join("sub/.lake/cache.bin"), "1").unwrap();
         fs::write(b.join("sub/.lake/cache.bin"), "2").unwrap();
 
-        let (_c, bad) = compare(&a, &b);
-        assert!(bad.iter().any(|d| d.contains("sub/build_stages.json")), "{bad:?}");
-        assert!(bad.iter().any(|d| d.contains("sub/.lake/cache.bin")), "{bad:?}");
-        assert!(!bad.iter().any(|d| d == "differs: build_stages.json"), "{bad:?}");
+        let (_c, _, bad) = compare(&a, &b);
+        assert!(
+            bad.iter().any(|d| d.contains("sub/build_stages.json")),
+            "{bad:?}"
+        );
+        assert!(
+            bad.iter().any(|d| d.contains("sub/.lake/cache.bin")),
+            "{bad:?}"
+        );
+        assert!(
+            !bad.iter().any(|d| d == "differs: build_stages.json"),
+            "{bad:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -503,7 +537,7 @@ mod tests {
             "{\"_meta\":true,\"version\":\"2\"}\n{\"_meta\":false,\"version\":\"2\",\"k\":1}\n",
         )
         .unwrap();
-        let (_c, bad) = compare(&a, &b);
+        let (_c, _, bad) = compare(&a, &b);
         assert!(bad.iter().any(|d| d.contains("sem/001.jsonl")), "{bad:?}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -517,9 +551,17 @@ mod tests {
         let b = root.join("new");
         fs::create_dir_all(a.join("sem/sub")).unwrap();
         fs::create_dir_all(b.join("sem/sub")).unwrap();
-        fs::write(a.join("sem/sub/001.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n").unwrap();
-        fs::write(b.join("sem/sub/001.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n").unwrap();
-        let (_c, bad) = compare(&a, &b);
+        fs::write(
+            a.join("sem/sub/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            b.join("sem/sub/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n",
+        )
+        .unwrap();
+        let (_c, _, bad) = compare(&a, &b);
         assert!(bad.is_empty(), "{bad:?}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -533,9 +575,17 @@ mod tests {
         let b = root.join("new");
         fs::create_dir_all(a.join("sub")).unwrap();
         fs::create_dir_all(b.join("sub")).unwrap();
-        fs::write(a.join("sub/state.json"), r#"{"args_sig":["/out/a"],"note":1}"#).unwrap();
-        fs::write(b.join("sub/state.json"), r#"{"args_sig":["/out/b"],"note":1}"#).unwrap();
-        let (_c, bad) = compare(&a, &b);
+        fs::write(
+            a.join("sub/state.json"),
+            r#"{"args_sig":["/out/a"],"note":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            b.join("sub/state.json"),
+            r#"{"args_sig":["/out/b"],"note":1}"#,
+        )
+        .unwrap();
+        let (_c, _, bad) = compare(&a, &b);
         assert!(bad.iter().any(|d| d.contains("sub/state.json")), "{bad:?}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -555,7 +605,7 @@ mod tests {
         fs::write(b.join("run.sh"), "echo hi\n").unwrap();
         fs::set_permissions(a.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(b.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-        let (_c, bad) = compare(&a, &b);
+        let (_c, _, bad) = compare(&a, &b);
         assert!(bad.iter().any(|d| d.contains("run.sh")), "{bad:?}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -590,10 +640,26 @@ mod tests {
         fs::create_dir_all(a.join("build")).unwrap();
         fs::create_dir_all(b.join("build")).unwrap();
 
-        fs::write(a.join("law/sem/001.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n").unwrap();
-        fs::write(b.join("law/sem/001.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n").unwrap();
-        fs::write(a.join("ordin/p00/sem/002.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":2}\n").unwrap();
-        fs::write(b.join("ordin/p00/sem/002.jsonl"), "{\"_meta\":true,\"version\":\"9\"}\n{\"k\":2}\n").unwrap();
+        fs::write(
+            a.join("law/sem/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            b.join("law/sem/001.jsonl"),
+            "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            a.join("ordin/p00/sem/002.jsonl"),
+            "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":2}\n",
+        )
+        .unwrap();
+        fs::write(
+            b.join("ordin/p00/sem/002.jsonl"),
+            "{\"_meta\":true,\"version\":\"9\"}\n{\"k\":2}\n",
+        )
+        .unwrap();
         fs::write(a.join("build/out.txt"), "v1").unwrap();
         fs::write(b.join("build/out.txt"), "v2").unwrap();
 
@@ -603,7 +669,7 @@ mod tests {
             std::os::unix::fs::symlink("target_b", b.join("latest")).unwrap();
         }
 
-        let (_, bad) = compare(&a, &b);
+        let (_, _, bad) = compare(&a, &b);
         // 중첩 sem/*.jsonl 은 버전만 다를 때 동일 판정
         assert!(!bad.iter().any(|d| d.contains("sem/")), "{bad:?}");
         // build 하위 폴더 차이는 감지해야 함
@@ -611,6 +677,94 @@ mod tests {
         #[cfg(unix)]
         assert!(bad.iter().any(|d| d.contains("latest")), "{bad:?}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn mode_of_state_json_jsonl_and_dirs_is_compared_870() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let a = std::env::temp_dir().join(format!("klaw_cmp_mode_a870_{}", std::process::id()));
+            let b = std::env::temp_dir().join(format!("klaw_cmp_mode_b870_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&a);
+            let _ = fs::remove_dir_all(&b);
+            fs::create_dir_all(a.join("sub")).unwrap();
+            fs::create_dir_all(b.join("sub")).unwrap();
+            fs::write(
+                a.join("state.json"),
+                "{\"sha256\":{},\"args_sig\":[\"x\"]}\n",
+            )
+            .unwrap();
+            fs::write(
+                b.join("state.json"),
+                "{\"sha256\":{},\"args_sig\":[\"y\"]}\n",
+            )
+            .unwrap();
+            fs::write(a.join("x.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n").unwrap();
+            fs::write(b.join("x.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n").unwrap();
+            fs::set_permissions(a.join("state.json"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(b.join("state.json"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(a.join("x.jsonl"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(b.join("x.jsonl"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(a.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(b.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+            let (_, _, bad) = compare(&a, &b);
+            assert!(bad.iter().any(|x| x.contains("state.json")), "{bad:?}");
+            assert!(bad.iter().any(|x| x.contains("x.jsonl")), "{bad:?}");
+            assert!(bad.iter().any(|x| x.contains("sub")), "{bad:?}");
+            let _ = fs::remove_dir_all(&a);
+            let _ = fs::remove_dir_all(&b);
+        }
+    }
+
+    #[test]
+    fn root_name_exclusion_is_kind_independent_and_help_extra_args_fails_870() {
+        let a = std::env::temp_dir().join(format!("klaw_cmp_kind_a870_{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("klaw_cmp_kind_b870_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+        fs::create_dir_all(a.join("build_stages.json")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join(".lake"), "file").unwrap();
+        fs::write(b.join(".lake"), "other").unwrap();
+        fs::write(b.join("real.txt"), "x").unwrap();
+        fs::write(a.join("real.txt"), "x").unwrap();
+        let (_, files, bad) = compare(&a, &b);
+        assert!(
+            bad.is_empty(),
+            "최상위 제외 이름은 종류와 무관하게 건너뛴다: {bad:?}"
+        );
+        assert_eq!(
+            files, 1,
+            "디렉터리·제외 항목은 files compared 에 세지 않는다"
+        );
+        assert_eq!(run(&["-h".into(), "extra".into()]), 2);
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+}
+
+#[cfg(test)]
+mod review990_tests {
+    use super::*;
+    #[test]
+    fn empty_dirs_only_is_not_same_990() {
+        let root = std::env::temp_dir().join(format!("klaw_cb990_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/sub")).unwrap();
+        fs::create_dir_all(root.join("b/sub")).unwrap();
+        let rc = run(&[
+            root.join("a").to_string_lossy().into_owned(),
+            root.join("b").to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "파일 0건 비교는 SAME 이 아니다");
+        fs::write(root.join("a/sub/f.txt"), "x").unwrap();
+        fs::write(root.join("b/sub/f.txt"), "x").unwrap();
+        let rc = run(&[
+            root.join("a").to_string_lossy().into_owned(),
+            root.join("b").to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
         let _ = fs::remove_dir_all(&root);
     }
 }
