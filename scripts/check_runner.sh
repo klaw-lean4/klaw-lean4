@@ -6,8 +6,9 @@ check_counter=0
 pending_count=0
 
 record_pipeline_errors() {
-  local label=$1 status
-  shift
+  # 인자 0개로 불려도 `set -u` 에서 `$1` 미바인딩으로 셸이 죽지 않게 기본 이름을 쓴다 (#873).
+  local label=${1:-record_pipeline_errors} status
+  if [ "$#" -gt 0 ]; then shift; fi
   # 상태가 없거나 숫자가 아니면 파이프라인 판정 자체가 깨진 것이므로 침묵 통과시키지 않는다 (#776).
   if [ "$#" -eq 0 ]; then
     record_failure "$label (파이프라인 상태 없음)"
@@ -364,7 +365,7 @@ check_top_config() {
   if [ ! -s "$gitignore" ]; then
     fail_top ".gitignore 가 없거나 비어 있음"
   else
-    for pat in '**/target/' '.env.*' '!.env.example'; do
+    for pat in '**/target/' '.env' '.env.*' '!.env.example'; do
       if ! grep -Fqx -- "$pat" "$gitignore"; then
         fail_top ".gitignore 에 '$pat' 규칙이 없음"
       fi
@@ -382,18 +383,15 @@ check_top_config() {
   fi
   if [ -e "$root/.git" ] && command -v git >/dev/null 2>&1; then
     for ignored_path in \
-      "rust/target/" \
-      "ops/remote/target/" \
-      "ops/server/klaw-ops-rs/target/" \
-      "ops/server/klaw-queue-rs/target/" \
-      "ops/server/klaw-queue-rs/Cargo.lock" \
+      "target/" \
+      "crates/klaw-build/target/" \
       ".env" \
       ".env.local" \
-      "rust/.env.local"; do
+      "crates/klaw-build/.env.local"; do
       git -C "$root" check-ignore -q "$ignored_path" \
         || fail_top "최상위 .gitignore: $ignored_path 가 무시되지 않음"
     done
-    for kept_path in ".env.example" "rust/.env.example"; do
+    for kept_path in ".env.example" "crates/klaw-build/.env.example"; do
       git -C "$root" check-ignore -q "$kept_path"
       rc=$?
       if [ "$rc" -eq 0 ]; then
@@ -406,7 +404,7 @@ check_top_config() {
       || fail_top "최상위 .gitattributes: ops/ 에 export-ignore 가 없음"
     for bundle_path in \
       "scripts/check.sh" \
-      "rust/Cargo.toml" \
+      "Cargo.toml" \
       "lean/KLawC.lean" \
       ".claude/skills/README.md" \
       "THIRD_PARTY_NOTICES.md"; do
@@ -420,8 +418,8 @@ check_top_config() {
       || fail_top "최상위 .gitattributes: scripts/check.sh 에 eol=lf 가 없음"
     git -C "$root" check-attr eol -- assets/logo.svg | grep -q 'eol: lf$' \
       || fail_top "최상위 .gitattributes: assets/logo.svg 에 eol=lf 가 없음"
-    git -C "$root" check-attr binary -- site/assets/img/og.png | grep -q 'binary: set$' \
-      || fail_top "최상위 .gitattributes: site/assets/img/og.png 에 binary 표시가 없음"
+    git -C "$root" check-attr binary -- assets/logo.png | grep -q 'binary: set$' \
+      || fail_top "최상위 .gitattributes: *.png 에 binary 표시가 없음"
   else
     echo "최상위 설정 git 검증(.gitignore·.gitattributes 동작)을 건너뜀: .git 또는 git 없음 (소스 묶음·이미지 환경)"
   fi

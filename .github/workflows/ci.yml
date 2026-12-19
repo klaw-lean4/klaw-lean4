@@ -44,6 +44,8 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Run check.sh
         run: bash scripts/check.sh
+      - name: Gate mutation tests (test_check_gate.sh)
+        run: bash tests/run_check_gate.sh
 
   governance:
     runs-on: ubuntu-latest
