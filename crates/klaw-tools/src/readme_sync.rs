@@ -1590,7 +1590,7 @@ fn plan_ko_corpus(
     let int_rx = Regex::new(r"(?m)^\| \*\*법령·행정규칙 통합 .*?$").expect("valid regex");
     let ord_rx = Regex::new(r"(?m)^\| \*\*자치법규 전체 .*?$").expect("valid regex");
     let details_rx = Regex::new(
-        r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역)",
+        r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역|법령·행정규칙의 논리·배타 조건 해소 세부 내역)",
     )
     .expect("valid regex");
     let badge_rx =
@@ -1656,7 +1656,7 @@ fn plan_ko_corpus(
         .map(|(ko, _, c)| format!("- `{ko}`: **{}건**\n", fmt_comma(*c)))
         .collect();
     let details = format!(
-        "<details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 ({}건)</b></summary>\n\n{bullets}\n</details>",
+        "<details>\n<summary><b>법령·행정규칙의 논리·배타 조건 해소 세부 내역 ({}건)</b></summary>\n\n{bullets}\n</details>",
         fmt_comma(total_res)
     );
     // 낡은 블록이 남지 않게 중복된 자동 블록도 모두 바꾼다.
@@ -3322,7 +3322,7 @@ mod tests {
         assert!(got.contains("<!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->"));
         assert!(got.contains("| **법령·행정규칙 통합 (`law` + `admrul`)** | **15건** |"));
         assert!(got.contains("| **자치법규 전체 (`ordin`)** | **5건** |"));
-        assert!(got.contains("전체 코퍼스의 논리·배타 조건 해소 세부 내역 (2건)"));
+        assert!(got.contains("법령·행정규칙의 논리·배타 조건 해소 세부 내역 (2건)"));
         assert!(got.contains("Axioms_Audited-12-blueviolet.svg"));
         assert!(got.contains("> [!WARNING]\n> keep warning"));
         assert!(got.contains("입력 스냅샷: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**"));
@@ -4053,7 +4053,7 @@ mod tests {
         let ko = fs::read_to_string(repo.join("README.md")).unwrap();
         let en = fs::read_to_string(repo.join("README.en.md")).unwrap();
         assert!(
-            ko.contains("<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역"),
+            ko.contains("<summary><b>법령·행정규칙의 논리·배타 조건 해소 세부 내역"),
             "KO README is missing the resolution details slot"
         );
         assert!(
@@ -4105,7 +4105,7 @@ mod tests {
         assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
         let ko_got = fs::read_to_string(&ko_path).unwrap();
         assert!(
-            ko_got.contains("전체 코퍼스의 논리·배타 조건 해소 세부 내역 (2건)"),
+            ko_got.contains("법령·행정규칙의 논리·배타 조건 해소 세부 내역 (2건)"),
             "KO details slot was not filled by sync"
         );
         assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());

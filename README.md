@@ -202,7 +202,7 @@ XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이�
 <!-- AUTO_CORPUS_REPORT_END -->
 
 <details>
-<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 (2,071건)</b></summary>
+<summary><b>법령·행정규칙의 논리·배타 조건 해소 세부 내역 (2,071건)</b></summary>
 
 다음 코퍼스 재분석 시 `klaw-tools readme-sync corpus` 가 세부 내역으로 채웁니다.
 </details>
