@@ -827,7 +827,13 @@ fn skip_single_rust_item(toks: &[RustTok<'_>], mut i: usize) -> usize {
         else if t.is_punct("{") { brace += 1; }
         else if t.is_punct("}") {
             brace -= 1;
-            if brace <= 0 && paren == 0 && bracket == 0 && !saw_top_eq { return i + 1; }
+            if brace <= 0 && paren == 0 && bracket == 0 && !saw_top_eq {
+                // `use a::{b, c};` 처럼 `}` 뒤에 세미콜론이 붙는 아이템은 세미콜론까지 포함한다.
+                if toks.get(i + 1).is_some_and(|n| n.is_punct(";")) {
+                    return i + 2;
+                }
+                return i + 1;
+            }
             brace = brace.max(0);
         } else if paren == 0 && bracket == 0 && brace == 0 {
             if t.is_punct("=") { saw_top_eq = true; }
@@ -838,8 +844,60 @@ fn skip_single_rust_item(toks: &[RustTok<'_>], mut i: usize) -> usize {
     toks.len()
 }
 
+/// 중괄호 블록의 종류. `#[cfg(test)]` 제거는 아이템이 선언되는 블록(모듈·impl·trait·extern)에서만
+/// 허용한다. 구조체 필드·열거형 변형·match 팔·함수 문장에 붙은 속성을 아이템으로 오인해
+/// 뒤따르는 생산 코드를 삼키지 않기 위해서다(삼키지 않는 쪽은 과잉 무효화 방향으로만 안전).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustBlockKind {
+    Items,
+    Fields,
+    FnBody,
+    Arms,
+    Expr,
+}
+
+fn classify_rust_block(toks: &[RustTok<'_>], open_idx: usize) -> RustBlockKind {
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut k = open_idx;
+    while k > 0 {
+        k -= 1;
+        let t = &toks[k];
+        if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            depth += 1;
+        } else if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            if depth > 0 {
+                depth -= 1;
+            } else {
+                start = k + 1;
+                break;
+            }
+        } else if depth == 0 && (t.is_punct(";") || t.is_punct(",")) {
+            start = k + 1;
+            break;
+        }
+        if k == 0 {
+            start = 0;
+            break;
+        }
+    }
+    for t in &toks[start..open_idx] {
+        if t.kind == RustTokKind::Ident {
+            match t.text {
+                "mod" | "impl" | "trait" | "extern" => return RustBlockKind::Items,
+                "fn" => return RustBlockKind::FnBody,
+                "struct" | "enum" | "union" => return RustBlockKind::Fields,
+                "match" => return RustBlockKind::Arms,
+                _ => {}
+            }
+        }
+    }
+    RustBlockKind::Expr
+}
+
 fn strip_cfg_test_items<'a>(toks: &[RustTok<'a>]) -> Vec<RustTok<'a>> {
     let mut out = Vec::with_capacity(toks.len());
+    let mut stack: Vec<RustBlockKind> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
         if let Some((mut next, mut has_cfg_test)) = parse_outer_attr(toks, i) {
@@ -848,13 +906,20 @@ fn strip_cfg_test_items<'a>(toks: &[RustTok<'a>]) -> Vec<RustTok<'a>> {
                 has_cfg_test |= t2;
                 next = n2;
             }
-            if has_cfg_test {
+            let in_item_scope = stack.last().is_none_or(|k| *k == RustBlockKind::Items);
+            if has_cfg_test && in_item_scope {
                 i = skip_single_rust_item(toks, next);
                 continue;
             }
             out.extend_from_slice(&toks[attr_group_start..next]);
             i = next;
             continue;
+        }
+        let t = &toks[i];
+        if t.is_punct("{") {
+            stack.push(classify_rust_block(toks, i));
+        } else if t.is_punct("}") {
+            stack.pop();
         }
         out.push(toks[i]);
         i += 1;
@@ -925,54 +990,554 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
     Ok(joined)
 }
 
-pub fn extract_toml_dep_specs(toml_text: &str, dep_keys: &[&str]) -> String {
-    let mut matched: BTreeMap<String, String> = BTreeMap::new();
-    for raw_line in toml_text.lines() {
-        let bytes = raw_line.as_bytes();
-        let mut i = 0usize;
-        let mut in_dq = false;
-        let mut in_sq = false;
-        let mut cut = bytes.len();
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_dq {
-                if b == b'\\' {
-                    let step = raw_line.get(i + 1..).and_then(|s| s.chars().next()).map(|c| 1 + c.len_utf8()).unwrap_or(1);
-                    i += step;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TomlStmt {
+    Header { segments: Vec<String>, array: bool },
+    Assign { key: Vec<String>, value: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlStrState {
+    Outside,
+    Basic,
+    Literal,
+    MlBasic,
+    MlLiteral,
+}
+
+fn toml_unquote_key(seg: &str) -> Result<String, String> {
+    let t = seg.trim();
+    if t.is_empty() {
+        return Err("TOML 키 경로에 빈 세그먼트가 있습니다".to_string());
+    }
+    let bytes = t.as_bytes();
+    if bytes.first() == Some(&b'"') {
+        if bytes.len() < 2 || bytes.last() != Some(&b'"') {
+            return Err(format!("TOML 큰따옴표 키가 닫히지 않았습니다: {t}"));
+        }
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::new();
+        let mut it = inner.chars();
+        while let Some(c) = it.next() {
+            if c == '\\' {
+                match it.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return Err(format!("TOML 키 끝의 빈 이스케이프: {t}")),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    } else if bytes.first() == Some(&b'\'') {
+        if bytes.len() < 2 || bytes.last() != Some(&b'\'') {
+            return Err(format!("TOML 작은따옴표 키가 닫히지 않았습니다: {t}"));
+        }
+        Ok(t[1..t.len() - 1].to_string())
+    } else {
+        Ok(t.to_string())
+    }
+}
+
+fn split_toml_key_path(s: &str) -> Result<Vec<String>, String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if escape {
+                escape = false;
+                continue;
+            }
+            if q == '"' && ch == '\\' {
+                escape = true;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '.' => {
+                parts.push(toml_unquote_key(&cur)?);
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err(format!("TOML 키 경로의 따옴표가 닫히지 않았습니다: {s}"));
+    }
+    parts.push(toml_unquote_key(&cur)?);
+    Ok(parts)
+}
+
+fn normalize_toml_value(v: &str) -> String {
+    let chars: Vec<char> = v.chars().collect();
+    let mut out = String::new();
+    let mut state = TomlStrState::Outside;
+    let mut escaped = false;
+    let mut pending_space = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        match state {
+            TomlStrState::Outside => {
+                if ch.is_whitespace() {
+                    if !out.is_empty() {
+                        pending_space = true;
+                    }
+                    i += 1;
                     continue;
                 }
-                if b == b'"' { in_dq = false; }
-            } else if in_sq {
-                if b == b'\'' { in_sq = false; }
-            } else if b == b'"' {
-                in_dq = true;
-            } else if b == b'\'' {
-                in_sq = true;
-            } else if b == b'#' {
-                cut = i;
-                break;
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                if ch == '"' || ch == '\'' {
+                    let triple: &[char] = if ch == '"' { &['"', '"', '"'] } else { &['\'', '\'', '\''] };
+                    if chars.get(i..i + 3).is_some_and(|x| x == triple) {
+                        out.push(ch);
+                        out.push(ch);
+                        out.push(ch);
+                        state = if ch == '"' { TomlStrState::MlBasic } else { TomlStrState::MlLiteral };
+                        i += 3;
+                        continue;
+                    }
+                    out.push(ch);
+                    state = if ch == '"' { TomlStrState::Basic } else { TomlStrState::Literal };
+                    i += 1;
+                    continue;
+                }
+                out.push(ch);
+                i += 1;
             }
-            let step = raw_line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            i += step;
-        }
-        let clean = raw_line[..cut].trim();
-        if clean.is_empty() { continue; }
-        if let Some((lhs, rhs)) = clean.split_once('=') {
-            let k = lhs.trim().trim_matches('"');
-            if dep_keys.contains(&k) {
-                let norm_rhs: String = rhs.split_whitespace().collect::<Vec<_>>().join(" ");
-                matched.insert(k.to_string(), norm_rhs);
+            TomlStrState::Basic => {
+                out.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    state = TomlStrState::Outside;
+                }
+                i += 1;
+            }
+            TomlStrState::Literal => {
+                out.push(ch);
+                if ch == '\'' {
+                    state = TomlStrState::Outside;
+                }
+                i += 1;
+            }
+            TomlStrState::MlBasic => {
+                if ch == '"' && chars.get(i..i + 3).is_some_and(|x| x == ['"', '"', '"']) {
+                    out.push_str("\"\"\"");
+                    state = TomlStrState::Outside;
+                    i += 3;
+                    continue;
+                }
+                out.push(ch);
+                if ch == '\\' {
+                    if let Some(&next) = chars.get(i + 1) {
+                        out.push(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            TomlStrState::MlLiteral => {
+                if ch == '\'' && chars.get(i..i + 3).is_some_and(|x| x == ['\'', '\'', '\'']) {
+                    out.push_str("'''");
+                    state = TomlStrState::Outside;
+                    i += 3;
+                    continue;
+                }
+                out.push(ch);
+                i += 1;
             }
         }
     }
+    out.trim().to_string()
+}
+
+fn parse_toml_statements(toml_text: &str) -> Result<Vec<TomlStmt>, String> {
+    let bytes = toml_text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\r' || bytes[i] == b'\n')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            let start = i;
+            let mut j = i;
+            let mut quote: Option<u8> = None;
+            let mut escaped = false;
+            let mut end = None;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if escaped {
+                        escaped = false;
+                    } else if q == b'"' && b == b'\\' {
+                        escaped = true;
+                    } else if b == q {
+                        quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    j += 1;
+                    continue;
+                }
+                if b == b'#' {
+                    break;
+                }
+                if b == b']' {
+                    if bytes.get(j + 1) == Some(&b']') {
+                        end = Some(j + 2);
+                    } else {
+                        end = Some(j + 1);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            let Some(endpos) = end else {
+                return Err(format!(
+                    "TOML 섹션 헤더가 닫히지 않았습니다: {}",
+                    toml_text[start..].lines().next().unwrap_or("")
+                ));
+            };
+            let raw = toml_text[start..endpos].trim();
+            let is_array = raw.starts_with("[[");
+            let inner = if is_array { &raw[2..raw.len() - 2] } else { &raw[1..raw.len() - 1] };
+            out.push(TomlStmt::Header { segments: split_toml_key_path(inner)?, array: is_array });
+            i = endpos;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let mut buf = String::new();
+        let mut state = TomlStrState::Outside;
+        let mut escaped = false;
+        let mut depth = 0i32;
+        let mut j = i;
+        while j < bytes.len() {
+            let ch = toml_text[j..].chars().next().unwrap();
+            match state {
+                TomlStrState::Outside => {
+                    if ch == '#' {
+                        while j < bytes.len() && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    if ch == '\n' {
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                        buf.push(' ');
+                        j += 1;
+                        continue;
+                    }
+                    if ch == '\r' {
+                        j += 1;
+                        continue;
+                    }
+                    if ch == '"' || ch == '\'' {
+                        let triple: &[char] =
+                            if ch == '"' { &['"', '"', '"'] } else { &['\'', '\'', '\''] };
+                        let slice: Vec<char> = toml_text[j..].chars().take(3).collect();
+                        if slice.as_slice() == triple {
+                            buf.push(ch);
+                            buf.push(ch);
+                            buf.push(ch);
+                            state = if ch == '"' { TomlStrState::MlBasic } else { TomlStrState::MlLiteral };
+                            j += 3;
+                            continue;
+                        }
+                        buf.push(ch);
+                        state = if ch == '"' { TomlStrState::Basic } else { TomlStrState::Literal };
+                        j += 1;
+                        continue;
+                    }
+                    if ch == '[' || ch == '{' {
+                        depth += 1;
+                    } else if (ch == ']' || ch == '}') && depth > 0 {
+                        depth -= 1;
+                    }
+                    buf.push(ch);
+                    j += ch.len_utf8();
+                }
+                TomlStrState::Basic => {
+                    if ch == '\n' {
+                        return Err("TOML 기본 문자열이 닫히지 않았습니다".to_string());
+                    }
+                    buf.push(ch);
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        state = TomlStrState::Outside;
+                    }
+                    j += ch.len_utf8();
+                }
+                TomlStrState::Literal => {
+                    if ch == '\n' {
+                        return Err("TOML 리터럴 문자열이 닫히지 않았습니다".to_string());
+                    }
+                    buf.push(ch);
+                    if ch == '\'' {
+                        state = TomlStrState::Outside;
+                    }
+                    j += 1;
+                }
+                TomlStrState::MlBasic => {
+                    if ch == '"' {
+                        let slice: Vec<char> = toml_text[j..].chars().take(3).collect();
+                        if slice.as_slice() == ['"', '"', '"'] {
+                            buf.push_str("\"\"\"");
+                            state = TomlStrState::Outside;
+                            j += 3;
+                            continue;
+                        }
+                    }
+                    buf.push(ch);
+                    if ch == '\\' {
+                        if let Some(next) = toml_text[j + 1..].chars().next() {
+                            buf.push(next);
+                            j += 1 + next.len_utf8();
+                            continue;
+                        }
+                    }
+                    j += ch.len_utf8();
+                }
+                TomlStrState::MlLiteral => {
+                    if ch == '\'' {
+                        let slice: Vec<char> = toml_text[j..].chars().take(3).collect();
+                        if slice.as_slice() == ['\'', '\'', '\''] {
+                            buf.push_str("'''");
+                            state = TomlStrState::Outside;
+                            j += 3;
+                            continue;
+                        }
+                    }
+                    buf.push(ch);
+                    j += 1;
+                }
+            }
+        }
+        if state != TomlStrState::Outside {
+            return Err("TOML 문자열이 닫히지 않았습니다".to_string());
+        }
+        if depth != 0 {
+            return Err("TOML 값의 괄호·중괄호가 닫히지 않았습니다".to_string());
+        }
+        let stmt = buf.trim();
+        if !stmt.is_empty() {
+            let mut eq_pos = None;
+            let mut quote: Option<char> = None;
+            let mut esc = false;
+            for (idx, ch) in stmt.char_indices() {
+                if let Some(q) = quote {
+                    if esc {
+                        esc = false;
+                        continue;
+                    }
+                    if q == '"' && ch == '\\' {
+                        esc = true;
+                        continue;
+                    }
+                    if ch == q {
+                        quote = None;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' | '\'' => quote = Some(ch),
+                    '=' => {
+                        eq_pos = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(eq) = eq_pos else {
+                return Err(format!("TOML 문에서 '=' 를 찾지 못했습니다: {stmt}"));
+            };
+            let key = split_toml_key_path(&stmt[..eq])?;
+            let value = normalize_toml_value(&stmt[eq + 1..]);
+            if value.is_empty() {
+                return Err(format!("TOML 키 {} 의 값이 비어 있습니다", stmt[..eq].trim()));
+            }
+            out.push(TomlStmt::Assign { key, value });
+        }
+        i = j;
+    }
+    Ok(out)
+}
+
+fn toml_plain_string_value(v: &str) -> String {
+    let t = v.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::new();
+        let mut it = inner.chars();
+        while let Some(c) = it.next() {
+            if c == '\\' {
+                match it.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(o) => {
+                        out.push('\\');
+                        out.push(o);
+                    }
+                    None => {}
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 매니페스트(TOML)에서 `dep_keys` 관련 의존성 스펙을 구조적으로 추출한다 (#1016 2차 검증).
+/// - 다중행 인라인 테이블, `[workspace.dependencies.<dep>]` 섹션, `[dependencies]` 의 `dep.workspace`,
+///   이름을 바꾼 `package = "<dep>"` 항목을 모두 잡는다.
+/// - `[features]`·`[patch*]`·`[replace]` 전체와 Cargo.lock 의 해당 패키지 확정 버전·source 도
+///   별도 지문으로 함께 섞어, 인식하지 못한 형태로 과소 무효화가 생기지 않게 한다.
+/// - 문법이 닫히지 않으면 빈 지문으로 폴백하지 않고 오류를 돌려준다(fail-closed).
+pub fn extract_toml_dep_specs(toml_text: &str, dep_keys: &[&str]) -> Result<String, String> {
+    if dep_keys.is_empty() {
+        return Ok(String::new());
+    }
+    let mut dep_lines: Vec<String> = Vec::new();
+    let mut common_lines: Vec<String> = Vec::new();
+    let mut section: Vec<String> = Vec::new();
+    for st in parse_toml_statements(toml_text)? {
+        match st {
+            TomlStmt::Header { segments, .. } => {
+                section = segments;
+            }
+            TomlStmt::Assign { key, value } => {
+                let mut parts: Vec<&str> = section.iter().map(String::as_str).collect();
+                parts.extend(key.iter().map(String::as_str));
+                let full = parts.join(".");
+                let first_sec = section.first().map(String::as_str).unwrap_or("");
+                if matches!(first_sec, "features" | "patch" | "replace") {
+                    common_lines.push(format!("{full} = {value}"));
+                }
+                let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                for dep in dep_keys {
+                    let seg_match =
+                        section.iter().any(|s| s == dep) || key.iter().any(|s| s == dep);
+                    let pkg_match = compact.contains(&format!("package=\"{dep}\""))
+                        || compact.contains(&format!("package='{dep}'"));
+                    if seg_match || pkg_match {
+                        dep_lines.push(format!("{dep}:{full} = {value}"));
+                    }
+                }
+            }
+        }
+    }
+    dep_lines.sort();
+    common_lines.sort();
     let mut out = String::new();
-    for (k, v) in matched {
-        out.push_str(&k);
-        out.push('=');
-        out.push_str(&v);
+    for l in dep_lines.iter().chain(common_lines.iter()) {
+        out.push_str(l);
         out.push('\n');
     }
-    out
+    Ok(out)
+}
+
+/// Cargo.lock 의 `[[package]]` 블록에서 `dep_keys` 패키지의 확정 version·source( git rev 포함)를 추출한다.
+/// 태그 문자열과 repos.lock.json 이 그대로인 채 락파일의 확정 rev 만 바뀌는 경우를 잡기 위함이다.
+pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result<String, String> {
+    if lock_text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let stmts = parse_toml_statements(lock_text)?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_pkg = false;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let flush = |fields: &mut Vec<(String, String)>, lines: &mut Vec<String>| {
+        fields.sort();
+        let name = fields
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| toml_plain_string_value(v))
+            .unwrap_or_default();
+        if !name.is_empty() && dep_keys.contains(&name.as_str()) {
+            let body: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            lines.push(format!("lock:{name} {}", body.join(" ")));
+        }
+        fields.clear();
+    };
+    for st in stmts {
+        match st {
+            TomlStmt::Header { segments, array } => {
+                if in_pkg {
+                    flush(&mut fields, &mut lines);
+                }
+                in_pkg = array && segments.len() == 1 && segments[0] == "package";
+            }
+            TomlStmt::Assign { key, value } => {
+                if in_pkg && key.len() == 1 {
+                    fields.push((key[0].clone(), value));
+                }
+            }
+        }
+    }
+    if in_pkg {
+        flush(&mut fields, &mut lines);
+    }
+    lines.sort();
+    Ok(lines.join("\n"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -988,6 +1553,8 @@ pub struct StageBaseSigs {
 pub fn compute_stage_base_sigs(
     repos_lock_json: &str,
     root_cargo_toml: &str,
+    crate_cargo_toml: &str,
+    cargo_lock_toml: &str,
     parse_pack_rs: &str,
     main_rs: &str,
     pipe_files_hash: &str,
@@ -998,9 +1565,17 @@ pub fn compute_stage_base_sigs(
     let verify_rev = require_repo_rev(&revs, "klaw-verify")?;
 
     let parse_pack_norm = strip_rust_for_hash(parse_pack_rs);
-    let parse_deps = extract_toml_dep_specs(root_cargo_toml, &["klaw-xml", "flate2", "serde_json"]);
-    let sem_deps = extract_toml_dep_specs(root_cargo_toml, &["ksem-front", "klaw-norm", "serde_json"]);
-    let knp_deps = extract_toml_dep_specs(root_cargo_toml, &["ksem-front"]);
+    let build_deps = |keys: &[&str]| -> Result<String, String> {
+        Ok(format!(
+            "{}\n{}\n{}",
+            extract_toml_dep_specs(root_cargo_toml, keys)?,
+            extract_toml_dep_specs(crate_cargo_toml, keys)?,
+            extract_cargolock_dep_specs(cargo_lock_toml, keys)?
+        ))
+    };
+    let parse_deps = build_deps(&["klaw-xml", "flate2", "serde_json"])?;
+    let sem_deps = build_deps(&["ksem-front", "klaw-norm", "serde_json"])?;
+    let knp_deps = build_deps(&["ksem-front"])?;
 
     let parse_raw_ver = hash_parts(&[
         b"parse_raw_v2",

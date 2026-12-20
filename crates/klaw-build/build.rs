@@ -68,19 +68,30 @@ fn main() {
     let main_rs_path = crate_root.join("src").join("main.rs");
     let main_rs_src = std::fs::read_to_string(&main_rs_path)
         .unwrap_or_else(|e| fail(&format!("src/main.rs 읽기 실패: {e}")));
+    let crate_cargo_toml_path = crate_root.join("Cargo.toml");
+    let crate_cargo_toml_txt = std::fs::read_to_string(&crate_cargo_toml_path)
+        .unwrap_or_else(|e| fail(&format!("크레이트 Cargo.toml 읽기 실패: {e}")));
+    let cargo_lock_txt = if root_cargo_lock_path.is_file() {
+        std::fs::read_to_string(&root_cargo_lock_path)
+            .unwrap_or_else(|e| fail(&format!("루트 Cargo.lock 읽기 실패: {e}")))
+    } else {
+        String::new()
+    };
 
     let lean = buildsig::collect_lean_pipeline(repo_root).unwrap_or_else(|m| fail(&m));
     let mut pipe_files: Vec<PathBuf> = build_files.clone();
     pipe_files.extend(lean.files);
     pipe_files.push(root_cargo_toml_path);
     if root_cargo_lock_path.is_file() {
-        pipe_files.push(root_cargo_lock_path);
+        pipe_files.push(root_cargo_lock_path.clone());
     }
     let pipe_files_hash = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
 
     let sigs = buildsig::compute_stage_base_sigs(
         &repos_lock_txt,
         &root_cargo_toml_txt,
+        &crate_cargo_toml_txt,
+        &cargo_lock_txt,
         &parse_pack_rs_src,
         &main_rs_src,
         &pipe_files_hash,
@@ -102,6 +113,8 @@ fn main() {
 
     watch.extend(build_files.iter().cloned());
     watch.extend(lock_files.iter().cloned());
+    // 빌드 시점에 없던 루트 Cargo.lock 이 나중에 생겨도 추적하도록 경로를 항상 감시한다.
+    watch.push(root_cargo_lock_path.clone());
     watch.extend(lean.dirs);
     watch.extend(git.watch);
     if crate_root.join("src").is_dir() {
