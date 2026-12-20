@@ -125,9 +125,9 @@ Unfulfilled delegation and statutory-reservation counts are mechanical candidate
 <!-- AUTO_CORPUS_REPORT_END -->
 
 <details>
-<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (4,159 resolved pairs)</b></summary>
+<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (2,071 resolved pairs)</b></summary>
 
-The next corpus reanalysis fills this with the breakdown via `klaw-gov readme-sync corpus`.
+The next corpus reanalysis fills this with the breakdown via `klaw-tools readme-sync corpus`.
 </details>
 
 > [!NOTE]

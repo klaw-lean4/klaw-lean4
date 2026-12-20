@@ -4061,6 +4061,41 @@ mod tests {
             "EN README is missing the resolution details slot"
         );
 
+        // 슬롯 총합은 생성기가 채우는 법령·행정규칙(law) 범위 해소 쌍 수와 같아야 한다.
+        // 자치법규 해소 쌍까지 더한 전체 합계를 적으면 다음 재분석에서 조용히 교체된다(INV-02).
+        fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+            let rest = text
+                .split_once(start)
+                .unwrap_or_else(|| panic!("missing marker: {start}"))
+                .1;
+            rest.split_once(end)
+                .unwrap_or_else(|| panic!("missing end marker: {end}"))
+                .0
+        }
+        let ko_law_row = ko
+            .lines()
+            .find(|l| l.contains("**법령·행정규칙 통합"))
+            .expect("KO law summary row");
+        assert_eq!(
+            between(&ko, "해소 세부 내역 (", "건)"),
+            between(ko_law_row, "해소 **", "**"),
+            "KO details slot total must equal the law-scope resolved count"
+        );
+        let en_law_row = en
+            .lines()
+            .find(|l| l.contains("**Statutes &amp; Administrative Rules"))
+            .expect("EN law summary row");
+        assert_eq!(
+            between(&en, "for Statutes &amp; Rules (", " resolved pairs)"),
+            between(en_law_row, "Resolved **", "**"),
+            "EN details slot total must equal the law-scope resolved count"
+        );
+        // 플레이스홀더가 인용하는 명령은 실재해야 한다(INV-09): readme-sync는 klaw-tools 하위 명령이다.
+        assert!(
+            !ko.contains("klaw-gov readme-sync") && !en.contains("klaw-gov readme-sync"),
+            "placeholder must not cite the non-existent klaw-gov readme-sync command"
+        );
+
         let root = temp_dir("1031-roundtrip");
         let out = make_synthetic_corpus(&root);
         let snap = snapshot_dir(&root, "2026-12-09");
