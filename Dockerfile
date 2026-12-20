@@ -4,7 +4,7 @@
 # 실데이터: docker run --rm -v <스냅샷 디렉터리>:/snap:ro -v <출력 디렉터리>:/out klaw-lean4 \
 #             target/release/klaw-build full --snap /snap --out /out --jobs 4 --lake --detc
 # 베이스 이미지는 다이제스트로 고정한다 (#921). 올릴 때는 다이제스트를 함께 바꾼다(Dependabot docker).
-FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \

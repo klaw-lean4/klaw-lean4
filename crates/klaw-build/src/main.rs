@@ -8517,7 +8517,7 @@ fn compute_lean_manifest_hash(lean_dir: &Path) -> Option<String> {
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `Checks/T00..T63` 등 생성 모듈을 `batch_size` 단위로 분할한다.

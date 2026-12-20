@@ -12,12 +12,12 @@ ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1"
 chrono = "0.4"
 flate2 = "1"
 indexmap = { version = "2", features = ["serde"] }
-md-5 = "0.10"
+md-5 = "0.11"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 # 검사(`cargo test`, debug 프로필)와 릴리스 바이너리의 산술·단언 의미를 같게 둔다 (#806, #921).
 # 이 값이 없으면 정수 오버플로가 릴리스에서만 조용히 랩되고 `debug_assert!` 가 사라져,
