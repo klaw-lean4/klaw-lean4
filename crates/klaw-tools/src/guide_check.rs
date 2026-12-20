@@ -351,6 +351,22 @@ fn is_setext_underline(line: &str, ch: char) -> bool {
     !t.is_empty() && t.chars().all(|c| c == ch)
 }
 
+/// CommonMark 순서 목록 항목(`1. ` / `1) `)의 시작인지. 마커는 1~9자리 숫자 뒤
+/// 점 또는 닫는 괄호이고 그 뒤에 공백·탭이 오거나 줄이 끝나야 한다.
+fn ordered_list_marker_len(t: &str) -> Option<usize> {
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=9).contains(&digits) {
+        return None;
+    }
+    let after = &t[digits..];
+    let rest = after.strip_prefix('.').or_else(|| after.strip_prefix(')'))?;
+    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+        Some(digits + 1)
+    } else {
+        None
+    }
+}
+
 fn is_setext_paragraph_line(line: &str) -> bool {
     let Some(rest) = strip_up_to_3_spaces(line) else {
         return false;
@@ -366,6 +382,10 @@ fn is_setext_paragraph_line(line: &str) -> bool {
     {
         return false;
     }
+    // 순서 목록 항목은 문단이 아니다(뒤의 `---` 는 Setext 밑줄이 아니라 주제 구분선).
+    if ordered_list_marker_len(ptrim).is_some() {
+        return false;
+    }
     let mut chars = ptrim.chars();
     if let Some(first) = chars.next() {
         if matches!(first, '-' | '*' | '+') && chars.next().is_some_and(char::is_whitespace) {
@@ -379,6 +399,42 @@ fn is_setext_paragraph_line(line: &str) -> bool {
         }
     }
     true
+}
+
+/// 표 상태에서 이 줄이 GFM 표를 끝내는 블록 시작(최상위)인지 판정한다.
+/// 빈 줄·ATX 제목·Setext 밑줄·주제 구분선·목록 항목·인용·펜스·HTML 블록·4칸 들여쓰기(코드 블록)가
+/// 표를 닫는다. 파이프가 없는 일반 문단 줄은 1셀 표 행이므로 여기서 false를 돌려준다.
+fn starts_block_ending_table(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return true;
+    };
+    let t = rest.trim();
+    if t.is_empty()
+        || atx_heading_level(line).is_some()
+        || is_setext_underline(line, '=')
+        || is_setext_underline(line, '-')
+        || fence_open_delim(line).is_some()
+        || t.starts_with('>')
+        || t.starts_with('<')
+        || ordered_list_marker_len(t).is_some()
+    {
+        return true;
+    }
+    if let Some(first) = t.chars().next() {
+        if matches!(first, '-' | '*' | '+') {
+            let after = &t[first.len_utf8()..];
+            if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+                return true;
+            }
+        }
+        if matches!(first, '-' | '*' | '_')
+            && t.chars().filter(|&c| c == first).count() >= 3
+            && t.chars().all(|c| c == first || c == ' ' || c == '\t')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// (본문 첫 내용이 ATX `# 제목` 인가, 코드 블록 밖 H1 목록).
@@ -474,29 +530,44 @@ fn table_cells(line: &str) -> Vec<String> {
 }
 
 /// 구분자 행(`| --- | :-- |` 또는 `--- | :--`)인지. `|` 가 있고 모든 셀이 구분자 모양이어야 한다.
+/// GFM 구분자 셀은 콜론이 양끝에만 올 수 있는(`:?-+:?`) 하이픈 1개 이상의 조합이다.
 fn is_table_separator(line: &str) -> bool {
-    if !has_table_pipe(line) {
+    if strip_up_to_3_spaces(line).is_none() || !has_table_pipe(line) {
         return false;
     }
     let cells = table_cells(line);
     !cells.is_empty()
         && cells.iter().all(|c| {
             let t = c.trim();
-            !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':') && t.contains('-')
+            let bytes = t.as_bytes();
+            if bytes.is_empty() {
+                return false;
+            }
+            let left = bytes[0] == b':';
+            let right = bytes.len() > 1 && bytes[bytes.len() - 1] == b':';
+            let inner = &bytes[left as usize..bytes.len() - right as usize];
+            !inner.is_empty() && inner.iter().all(|&b| b == b'-')
         })
 }
 
 /// 본문 구조 검사: 제목 단계 건너뜀과 표 행 열 수. (#789)
 /// 코드 블록 밖의 최상위 블록만 본다(인용 `>` 안의 제목·표는 검사하지 않는다).
+/// 목록 항목 안의 제목(`- ## A`)도 최상위 제목 단계 기준에 넣지 않는다.
 /// 표 행은 앞 `|` 유무와 관계없이 `|` 가 있으면 후보로 보고, 한 행이 어긋나도
 /// 표 상태를 유지해 뒤 행의 열 수 검사가 꺼지지 않게 한다.
+/// 표 안에서도 GFM 표를 끝내는 블록 시작 줄(`---`, 목록, HTML 블록, 4칸 들여쓰기 등)은
+/// 행이 아니라 표 종료로 보고, 파이프가 없는 일반 문단 줄은 1셀 행으로 센다.
 fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
     let lines = outside_code_block_lines_numbered(body);
     let mut prev_level: Option<usize> = None;
     // 표 상태: (머리글 열 수, 다음 줄이 구분자 행이어야 하는지)
     let mut table: Option<(usize, bool)> = None;
+    // 바로 앞 줄이 표의 머리글·구분자·행으로 소비됐는지(뒤의 `---` 를 Setext 밑줄로 오인 방지).
+    let mut prev_was_table_line = false;
     for (idx, (line_no, slot)) in lines.iter().enumerate() {
         let line_no = *line_no;
+        let prev_table_line = prev_was_table_line;
+        prev_was_table_line = false;
         let Some(ln) = slot else {
             table = None;
             continue;
@@ -504,7 +575,7 @@ fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
         let prev_line = if idx > 0 { lines[idx - 1].1 } else { None };
         let next_line = lines.get(idx + 1).and_then(|(_, s)| *s);
         let mut level: Option<usize> = atx_heading_level(ln);
-        if level.is_none() {
+        if level.is_none() && !prev_table_line {
             if let Some(prev_ln) = prev_line {
                 if is_setext_paragraph_line(prev_ln) {
                     if is_setext_underline(ln, '=') {
@@ -541,24 +612,30 @@ fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
                         ));
                     }
                     table = Some((want, false));
+                    prev_was_table_line = true;
                     continue;
                 }
                 table = None;
-            } else if has_table_pipe(ln) {
+            } else if starts_block_ending_table(ln) {
+                table = None;
+            } else {
+                // 파이프가 없는 줄도 1셀 표 행이다. 어긋나도 표 상태를 유지해 뒤 행을 계속 검사한다.
                 let cols = table_cells(ln).len();
                 if cols != want {
                     errors.push(format!(
                         "{rel}: 본문 {line_no}번째 줄 표 행 열 수 {cols} 가 머리글 열 수 {want} 와 다름"
                     ));
                 }
+                prev_was_table_line = true;
                 continue;
-            } else {
-                table = None;
             }
         }
         // 표 밖: 이 줄이 머리글 후보이고 바로 다음 줄이 구분자 행이면 표를 연다.
         // 앞 `|` 가 없는 GFM·pandoc 표(`a | b` / `--- | ---`)도 함께 검사한다.
-        if has_table_pipe(ln) && next_line.is_some_and(is_table_separator) {
+        if strip_up_to_3_spaces(ln).is_some()
+            && has_table_pipe(ln)
+            && next_line.is_some_and(is_table_separator)
+        {
             table = Some((table_cells(ln).len(), true));
         }
     }
@@ -2887,6 +2964,104 @@ mod tests {
         assert!(
             errors.iter().any(|e| e.contains("본문 11번째 줄 제목 단계")),
             "펜스 뒤 줄 번호가 어긋남: {errors:?}"
+        );
+
+        // 파이프 0개 행도 1셀 표 행이다: 오류로 잡고 뒤 행 검사도 유지한다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b | c |\n| --- | --- | --- |\nonlyone\n| 1 | 2 | 3 | 4 |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 1"))
+                && errors.iter().any(|e| e.contains("표 행 열 수 4")),
+            "파이프 0개 행이 무시되거나 뒤 행 검사가 꺼짐: {errors:?}"
+        );
+
+        // 표 바로 뒤 주제 구분선은 표를 끝낼 뿐 Setext H2 가 아니다(제목 단계 리셋 오탐 방지).
+        for rule in ["---", "==="] {
+            fs::write(
+                &p,
+                format!(
+                    "{front}# 소개\n\n## A\n\n### B\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n{rule}\n\n#### C\n"
+                ),
+            )
+            .unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                !errors.iter().any(|e| e.contains("건너뜀") || e.contains("열 수")),
+                "표 뒤 {rule} 를 Setext 로 오인함: {errors:?}"
+            );
+        }
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("건너뜀") || e.contains("열 수")),
+            "표 뒤 주제 구분선을 Setext 로 오인함: {errors:?}"
+        );
+
+        // 표 바로 뒤 목록·HTML 블록은 표를 끝낸다(행으로 세어 열 수 오탐하지 않는다).
+        for tail in ["- note | x | y\n", "<div> | x | y\n"] {
+            fs::write(
+                &p,
+                format!(
+                    "{front}# 소개\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n{tail}"
+                ),
+            )
+            .unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                !errors.iter().any(|e| e.contains("열 수")),
+                "표 뒤 블록 시작 줄을 표 행으로 셈({tail:?}): {errors:?}"
+            );
+        }
+
+        // 순서 목록 뒤 `---` 도 Setext 밑줄이 아니다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n## A\n\n### B\n\n1. item\n---\n\n#### C\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("건너뜀")),
+            "순서 목록 뒤 주제 구분선을 Setext 로 오인함: {errors:?}"
+        );
+
+        // 구분자 셀은 콜론이 양끝에만 올 수 있다: `-:-` 는 GFM 구분자 행이 아니다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\na | b\n-:- | -:-\n1 | 2\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("표 구분자 행") || e.contains("열 수")),
+            "무효 구분자 셀을 표로 인정함: {errors:?}"
+        );
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\na | b\n:---: | ---:\n1 | 2\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("표 구분자 행") || e.contains("열 수")),
+            "유효한 정렬 구분자 셀이 오탐됨: {errors:?}"
+        );
+
+        // 4칸 들여쓴 구분자·행은 표 밖(코드 블록 경계)이다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\na | b\n    --- | ---\n1 | 2 | 3\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("열 수") || e.contains("표 구분자 행")),
+            "4칸 들여쓴 구분자 행을 표로 인정함: {errors:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }
