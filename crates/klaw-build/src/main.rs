@@ -2566,6 +2566,43 @@ impl Build {
                 }
             }
         }
+        if !a.parse_cache_readonly {
+            // 명시 --parse-cache 부모의 ctx/raw Pack 기록 경로는 버전 파일명
+            // 여부와 무관하게 영속 캐시 준비(GC) 전에 잠근다 (#1054 B-NB3).
+            for (idx, parent) in explicit_pc_dirs.iter().enumerate() {
+                if cache_dir_str
+                    .as_deref()
+                    .is_some_and(|cd| same_resolved_dir(Path::new(cd), parent))
+                {
+                    continue;
+                }
+                if !parent.is_dir() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!(
+                            "[주의] 명시 parse Pack 캐시 폴더 생성 실패, GC 보호 없이 계속합니다 ({}): {e}",
+                            parent.display()
+                        );
+                        continue;
+                    }
+                }
+                match acquire_cache_use_lock(parent, std::ffi::OsStr::new(&ctx_p_name)) {
+                    Ok(l_ctx) => cache_lease.merge(l_ctx),
+                    Err(e) => eprintln!(
+                        "[주의] 명시 parse_ctx 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{ctx_p_name}): {e}",
+                        parent.display()
+                    ),
+                }
+                if idx == 0 && cache_dir_str.is_none() && raw_pack_allowed_init {
+                    match acquire_cache_use_lock(parent, std::ffi::OsStr::new(&raw_p_name)) {
+                        Ok(l_raw) => cache_lease.merge(l_raw),
+                        Err(e) => eprintln!(
+                            "[주의] 명시 parse_raw 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{raw_p_name}): {e}",
+                            parent.display()
+                        ),
+                    }
+                }
+            }
+        }
         let mut cache_dir: Option<PathBuf> = None;
         if let Some(cd) = &cache_dir_str {
             let sver = py_str(&env.probe["sem_version"]);
@@ -2613,48 +2650,6 @@ impl Build {
                 Err(x) => {
                     mark_build_stages_failed(Path::new(&a.out), "init");
                     return Err(x);
-                }
-            }
-        }
-        if !a.parse_cache_readonly {
-            let mut locked_pc_dirs: Vec<PathBuf> = Vec::new();
-            for (idx, item) in explicit_pc_raw
-                .as_deref()
-                .into_iter()
-                .flat_map(|pc| pc.split(','))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .enumerate()
-            {
-                let resolved = resolve_alias_path(Path::new(item));
-                let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
-                    continue;
-                };
-                let is_versioned = name.to_str().is_some_and(|x| x.starts_with("parse_v_"));
-                if !(cache_dir_str.is_some() || is_versioned || parent.join(".locks").is_dir()) {
-                    continue;
-                }
-                if cache_dir.as_ref().is_some_and(|cd| same_resolved_dir(cd, parent))
-                    || locked_pc_dirs.iter().any(|d| same_resolved_dir(d, parent))
-                {
-                    continue;
-                }
-                locked_pc_dirs.push(parent.to_path_buf());
-                match acquire_cache_use_lock(parent, std::ffi::OsStr::new(&ctx_p_name)) {
-                    Ok(l_ctx) => cache_lease.merge(l_ctx),
-                    Err(e) => eprintln!(
-                        "[주의] 명시 parse_ctx 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{ctx_p_name}): {e}",
-                        parent.display()
-                    ),
-                }
-                if idx == 0 && cache_dir.is_none() && raw_pack_allowed_init {
-                    match acquire_cache_use_lock(parent, std::ffi::OsStr::new(&raw_p_name)) {
-                        Ok(l_raw) => cache_lease.merge(l_raw),
-                        Err(e) => eprintln!(
-                            "[주의] 명시 parse_raw 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{raw_p_name}): {e}",
-                            parent.display()
-                        ),
-                    }
                 }
             }
         }
@@ -18847,6 +18842,32 @@ fn main() {
         assert!(
             try_lock_cache_for_delete(&nocd_lock_dir, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_some(),
             "dropping Build must release shared use_lock"
+        );
+
+        // Negative/positive pair: non-versioned explicit --parse-cache in a fresh
+        // dir (no .locks yet) must still hold ctx/raw shared locks (#1054 B-NB3).
+        let nocd_lock_dir2 = dir.join("nocd_lock_dir2");
+        fs::create_dir_all(&nocd_lock_dir2).unwrap();
+        let a_nocd_custom = parse_args(&[
+            "all".into(),
+            "--raw".into(), single_raw.to_string_lossy().into(),
+            "--out".into(), dir.join("out_nocd_custom").to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--parse-cache".into(), nocd_lock_dir2.join("custom.pkl").to_string_lossy().into(),
+        ]);
+        let b_nocd_custom = Build::new(a_nocd_custom, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir2, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_none(),
+            "B-NB3: non-versioned explicit --parse-cache must hold shared use_lock on ctx_pack"
+        );
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir2, std::ffi::OsStr::new(&law_raw_sub)).unwrap().is_none(),
+            "B-NB3: non-versioned explicit --parse-cache must hold shared use_lock on raw_pack"
+        );
+        drop(b_nocd_custom);
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir2, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_some(),
+            "dropping Build must release non-versioned explicit shared use_lock"
         );
 
         let a_nocd_ro = parse_args(&[
