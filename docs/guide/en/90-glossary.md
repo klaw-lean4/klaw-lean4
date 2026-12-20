@@ -80,6 +80,6 @@ keywords:
 | **IR** | Intermediate representation between raw text and Lean | 6, 8 |
 | **Reading / `readings_truncated`** | Distinct minimal-cost parse; truncated when > `K=12` equal-cost IRs | 8, 15 |
 | **Roundtrip** | Text roundtrip and IR roundtrip measurements; figures are dated snapshots | 6, 8, 15 |
-| **Full snapshot build** | `klaw-build full` | Orchestrates per-kind builds over a snapshot | 6, 17 |
-| **Targeted slice** | `klaw-build slice` | Builds a target with its cited same-or-higher-tier documents and parent statutes | 6, 17 |
+| **Full snapshot build** | `klaw-build full` — Orchestrates per-kind builds over a snapshot | 6, 17 |
+| **Targeted slice** | `klaw-build slice` — Builds a target with its cited same-or-higher-tier documents and parent statutes | 6, 17 |
 | **SPPF** | Shared Packed Parse Forest storing all Earley parses compactly | 8 |
