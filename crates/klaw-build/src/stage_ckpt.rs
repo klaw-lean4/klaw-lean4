@@ -25,6 +25,11 @@ const CKPT_SCHEMA: u32 = 2;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_STDOUT_CAP_BYTES: usize = 64 * 1024;
 const MANIFEST_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// 매니페스트에 남기는 슬라이스 상한. slice key 가 날짜·출력·스토어·샤드·GPU 차원을 포함하므로
+/// 상한이 없으면 장기 캐시에서 manifest.json 과 매 flush 의 load-merge-serialize 비용이 단조 증가한다.
+/// 초과분은 마지막 flush 시각이 오래된 순서(LRU)로 축출한다. 축출된 슬라이스는 다음 빌드에서
+/// 체크포인트 없이 재실행될 뿐 산출물 정확성에는 영향이 없다(과잉 무효화 방향).
+const MAX_SLICES: usize = 64;
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -898,6 +903,11 @@ struct CkptManifest {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SliceCkpt {
+    /// 마지막 flush 시각(unix ms). MAX_SLICES LRU 축출 기준이며, 구 매니페스트에는 없어 0으로 읽힌다.
+    /// 매니페스트는 캐시 메타데이터라 입력 파일 mtime/ino 가드와 마찬가지로 시각을 담아도
+    /// 파이프라인 산출물 결정론(INV-06)에는 닿지 않는다.
+    #[serde(default)]
+    last_flush_unix_ms: u64,
     #[serde(default)]
     input_files_sha256: BTreeMap<String, String>,
     #[serde(default)]
@@ -1153,40 +1163,34 @@ fn verify_map_files(
     Ok(())
 }
 
-fn count_dir_matching_strict(
+/// 디렉터리에서 확장자 필터에 맞는 파일 상대 경로 목록(정렬됨). 디렉터리가 없으면 빈 목록이다.
+fn list_dir_matching_strict(
     dir: &Path,
     ext_filter: Option<&str>,
     recursive: bool,
-) -> Result<usize, String> {
+) -> Result<Vec<PathBuf>, String> {
     if !dir.exists() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     if !dir.is_dir() {
         return Err(format!("디렉터리가 아닌 경로: {}", dir.display()));
     }
-    if recursive {
-        let mut files = Vec::new();
+    let mut files = if recursive {
+        let mut rels = Vec::new();
         let mut ancestors = BTreeSet::new();
         let mut had_err = false;
-        collect_regular_files_checked(dir, dir, &mut ancestors, &mut files, &mut had_err);
+        collect_regular_files_checked(dir, dir, &mut ancestors, &mut rels, &mut had_err);
         if had_err {
             return Err(format!(
                 "디렉터리 재귀 탐색 오류 또는 심볼릭 링크 순환: {}",
                 dir.display()
             ));
         }
-        let n = files
-            .iter()
-            .filter(|r| match ext_filter {
-                Some(ext) => r.extension().and_then(|s| s.to_str()) == Some(ext),
-                None => true,
-            })
-            .count();
-        Ok(n)
+        rels
     } else {
         let rd = fs::read_dir(dir)
             .map_err(|e| format!("디렉터리 읽기 실패 ({}): {e}", dir.display()))?;
-        let mut n = 0usize;
+        let mut rels = Vec::new();
         for ent in rd {
             let ent = ent.map_err(|e| format!("디렉터리 항목 오류 ({}): {e}", dir.display()))?;
             let p = ent.path();
@@ -1195,15 +1199,25 @@ fn count_dir_matching_strict(
             if !md.is_file() {
                 continue;
             }
-            if let Some(ext) = ext_filter {
-                if p.extension().and_then(|s| s.to_str()) != Some(ext) {
-                    continue;
-                }
+            if let Some(name) = p.file_name() {
+                rels.push(PathBuf::from(name));
             }
-            n += 1;
         }
-        Ok(n)
+        rels
+    };
+    if let Some(ext) = ext_filter {
+        files.retain(|r| r.extension().and_then(|s| s.to_str()) == Some(ext));
     }
+    files.sort();
+    Ok(files)
+}
+
+fn count_dir_matching_strict(
+    dir: &Path,
+    ext_filter: Option<&str>,
+    recursive: bool,
+) -> Result<usize, String> {
+    Ok(list_dir_matching_strict(dir, ext_filter, recursive)?.len())
 }
 
 fn parse_dir_count_spec(spec: &str) -> (&str, Option<&str>, bool) {
@@ -1220,11 +1234,24 @@ fn parse_dir_count_spec(spec: &str) -> (&str, Option<&str>, bool) {
 fn check_dir_count_spec(out: &Path, spec: &str, expected: usize) -> Result<(), String> {
     let (rel_dir, ext_opt, recursive) = parse_dir_count_spec(spec);
     let dir = out.join(rel_dir);
-    let actual = count_dir_matching_strict(&dir, ext_opt, recursive)?;
-    if actual != expected {
+    let files = list_dir_matching_strict(&dir, ext_opt, recursive)?;
+    if files.len() != expected {
+        // 어떤 잔재를 지워야 검증이 풀리는지 파일 이름까지 드러낸다(상한 10개).
+        let shown: Vec<String> = files
+            .iter()
+            .take(10)
+            .map(|r| dir.join(r).display().to_string())
+            .collect();
+        let more = if files.len() > shown.len() {
+            format!(" 외 {}개", files.len() - shown.len())
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "디렉터리 파일 수 불일치 ({}, spec={spec}): expected {expected}, got {actual}",
-            dir.display()
+            "디렉터리 파일 수 불일치 ({}, spec={spec}): expected {expected}, got {} — 실제 파일: {}{more}",
+            dir.display(),
+            files.len(),
+            shown.join(", ")
         ));
     }
     Ok(())
@@ -1831,6 +1858,13 @@ fn record_out_dir_files(
     Ok(count)
 }
 
+/// 부재 기대값을 중복 없이 기록한다.
+fn record_absent_expectation(rec: &mut StageRecord, rel: &str) {
+    if !rec.absent_outputs.iter().any(|x| x == rel) {
+        rec.absent_outputs.push(rel.into());
+    }
+}
+
 /// 조문 법령 0개 emit(미실행) 기대 상태: 필수 Lean 파일은 부재하고 Core/Theories/Laws `.lean` 계수는
 /// 0이다. 옛 잔재가 남아 있으면 유효 산출물로 기록하지 않고 검증 단계에서 거부한다 (`INV-03`).
 fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
@@ -1840,9 +1874,7 @@ fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
         "lean/KLawC/Core.lean",
         "lean/KLawC/Theories.lean",
     ] {
-        if !rec.absent_outputs.iter().any(|x| x == f) {
-            rec.absent_outputs.push(f.into());
-        }
+        record_absent_expectation(rec, f);
     }
     for spec in [
         "lean/KLawC/Core|lean|rec",
@@ -1856,18 +1888,144 @@ fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
 /// 핵심 Lean 모듈이 없어 샤드 생성을 건너뛴 경우 기대 상태: `lean/KLawC.lean` 부재,
 /// `lean/KLawC/Shards` `.lean` 계수 0. 옛 잔재는 검증에서 거부된다.
 fn record_shards_not_ran_expectations(rec: &mut StageRecord) {
-    if !rec.absent_outputs.iter().any(|x| x == "lean/KLawC.lean") {
-        rec.absent_outputs.push("lean/KLawC.lean".into());
-    }
+    record_absent_expectation(rec, "lean/KLawC.lean");
     rec.dir_counts.insert("lean/KLawC/Shards|lean|rec".into(), 0);
 }
 
-/// 테이블 단계 모듈 파일이 `lean/KLawC/<하위 디렉터리>/...` 아래에 있으면 그 디렉터리 상대 경로를 돌려준다.
-/// `lean/KLawC` 바로 아래의 단일 파일 모듈(`AmendImpact.lean` 등)은 다른 단계와 섞이므로 None.
-fn tables_module_parent_dir(rel: &str) -> Option<String> {
-    let rest = rel.strip_prefix("lean/KLawC/")?;
-    let idx = rest.rfind('/')?;
-    Some(format!("lean/KLawC/{}", &rest[..idx]))
+/// norm_checks 가 Lean 을 만들지 않은 경우(핵심 모듈 부재·`--no-lean`·`--no-sem`) 기대 상태:
+/// Checks `.lean` 계수 0, PenaltyTargets·check_symbols 부재. 옛 잔재를 해시로 고정하지 않는다.
+fn record_norm_lean_not_ran_expectations(rec: &mut StageRecord) {
+    record_absent_expectation(rec, "check_symbols.json");
+    record_absent_expectation(rec, "lean/KLawC/PenaltyTargets.lean");
+    rec.dir_counts
+        .insert("lean/KLawC/Checks|lean|rec".into(), 0);
+}
+
+/// 핵심 모듈(Core/Theories) 밖 모듈이 없어 샤드 0개가 정당 부재인 경우인지.
+/// `parse_shards_out` 도 같은 기준으로 0개를 허용한다(main.rs).
+fn shards_zero_is_legitimate(mods: &[Value]) -> bool {
+    !mods
+        .iter()
+        .any(|m| !matches!(m.as_str(), Some("KLawC.Core" | "KLawC.Theories")))
+}
+
+/// tables 단계 Lean 산출물을 기록한다(`--no-lean` 이 아닐 때).
+/// 현재 모듈이 사는 최상위 디렉터리는 재귀 계수·해시를 고정하고, 모듈이 없는 비소유
+/// 디렉터리·단일 파일은 0개 계수·부재를 고정해 옛 테이블 잔재가 유효 산출물로 기록되지 않게 한다.
+/// 소유 디렉터리(Core/Theories/Laws/Checks/Shards)와 소유 단일 파일(Core/Theories/
+/// PenaltyTargets/KLawC.lean)은 각 소유 단계 레코드가 고정하므로 여기서 건드리지 않는다.
+fn record_tables_lean_outputs(
+    out: &Path,
+    rec: &mut StageRecord,
+    stage_added_mods: &[Value],
+) -> R<()> {
+    const OWNED_DIRS: [&str; 5] = ["Core", "Theories", "Laws", "Checks", "Shards"];
+    const OWNED_FILES: [&str; 3] = ["Core.lean", "Theories.lean", "PenaltyTargets.lean"];
+    let mut module_rels: BTreeSet<String> = BTreeSet::new();
+    let mut module_top_dirs: BTreeSet<String> = BTreeSet::new();
+    for mv in stage_added_mods {
+        if let Some(ms) = mv.as_str() {
+            let rel = format!("lean/{}.lean", ms.replace('.', "/"));
+            record_required_out_file(out, &mut rec.outputs, &rel)?;
+            if let Some(rest) = rel.strip_prefix("lean/KLawC/") {
+                if let Some((top, _)) = rest.split_once('/') {
+                    module_top_dirs.insert(top.to_string());
+                }
+            }
+            module_rels.insert(rel);
+        }
+    }
+    // 모듈이 사는 최상위 디렉터리 전체를 재귀 고정한다(형제 하위 디렉터리 잔재 포함).
+    for top in &module_top_dirs {
+        if OWNED_DIRS.contains(&top.as_str()) {
+            continue;
+        }
+        let dir_rel = format!("lean/KLawC/{top}");
+        let n = record_out_dir_files(out, &mut rec.outputs, &dir_rel, Some("lean"), true)?;
+        rec.dir_counts.insert(format!("{dir_rel}|lean|rec"), n);
+    }
+    // 현재 모듈이 없는 비소유 디렉터리·단일 파일은 잔재 기대값으로 고정한다.
+    let klawc = out.join("lean").join("KLawC");
+    if klawc.is_dir() {
+        let rd = fs::read_dir(&klawc).map_err(e("read lean/KLawC"))?;
+        let mut ents: Vec<PathBuf> = Vec::new();
+        for ent in rd {
+            ents.push(ent.map_err(e("lean/KLawC entry"))?.path());
+        }
+        ents.sort();
+        for path in ents {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string)
+            else {
+                continue;
+            };
+            if path.is_dir() {
+                if !OWNED_DIRS.contains(&name.as_str()) && !module_top_dirs.contains(&name) {
+                    rec.dir_counts
+                        .insert(format!("lean/KLawC/{name}|lean|rec"), 0);
+                }
+            } else if name.ends_with(".lean") && !OWNED_FILES.contains(&name.as_str()) {
+                let rel = format!("lean/KLawC/{name}");
+                if !module_rels.contains(&rel) {
+                    record_absent_expectation(rec, &rel);
+                }
+            }
+        }
+    }
+    // lean/ 바로 아래 단일 .lean 파일(lakefile·KLawC.lean 제외)도 tables 모듈이 아니면 잔재다.
+    let lean = out.join("lean");
+    if lean.is_dir() {
+        let rd = fs::read_dir(&lean).map_err(e("read lean"))?;
+        let mut ents: Vec<PathBuf> = Vec::new();
+        for ent in rd {
+            ents.push(ent.map_err(e("lean entry"))?.path());
+        }
+        ents.sort();
+        for path in ents {
+            if path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string)
+            else {
+                continue;
+            };
+            if name.ends_with(".lean") && name != "lakefile.lean" && name != "KLawC.lean" {
+                let rel = format!("lean/{name}");
+                if !module_rels.contains(&rel) {
+                    record_absent_expectation(rec, &rel);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 부재·0개 기대값과 어긋난 잔재 파일 목록(기록 시점 경고용). 비어 있으면 기대 상태와 일치한다.
+fn leftover_expectation_violations(out: &Path, rec: &StageRecord) -> Vec<String> {
+    let mut bad: Vec<String> = Vec::new();
+    for rel in &rec.absent_outputs {
+        let p = out.join(rel);
+        if p.exists() || fs::symlink_metadata(&p).is_ok() {
+            bad.push(p.display().to_string());
+        }
+    }
+    for (spec, &cnt) in &rec.dir_counts {
+        if cnt != 0 {
+            continue;
+        }
+        let (rel_dir, ext_opt, recursive) = parse_dir_count_spec(spec);
+        let dir = out.join(rel_dir);
+        if let Ok(files) = list_dir_matching_strict(&dir, ext_opt, recursive) {
+            for r in files.iter().take(10) {
+                bad.push(dir.join(r).display().to_string());
+            }
+            if files.len() > 10 {
+                bad.push(format!("{} 외 {}개", dir.display(), files.len() - 10));
+            }
+        }
+    }
+    bad.sort();
+    bad.dedup();
+    bad
 }
 
 fn record_stage_after_exec_inner(
@@ -1934,6 +2092,9 @@ fn record_stage_after_exec_inner(
                 .resolve_dir
                 .as_ref()
                 .ok_or_else(|| "resolve 단계 resolve_dir 부재".to_string())?;
+            // 정당 부재 경계: refs/deleg/junyong 은 stage_resolve 자신이 읽어 없으면 단계가
+            // 실패하고, annex 는 뒤 check 단계 입력이라 없으면 빌드가 실패한다. 즉 빈 코퍼스에서도
+            // 파일은 존재(빈 파일)해야 하며, 부재는 생산자 계약 위반이라 기록 생략+경고가 맞다.
             for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
                 record_blob(
                     &blobs_dir,
@@ -2007,13 +2168,21 @@ fn record_stage_after_exec_inner(
                         Some("lean"),
                         true,
                     )?;
-                    let n_laws = record_out_dir_files(
-                        &b.out,
-                        &mut rec.outputs,
-                        "lean/KLawC/Laws",
-                        Some("lean"),
-                        true,
-                    )?;
+                    // Laws 모듈이 없으면 남은 Laws 파일은 잔재다(해시로 고정하지 않는다).
+                    let n_laws = if stage_added_mods.iter().any(|m| {
+                        m.as_str()
+                            .is_some_and(|x| x == "KLawC.Laws" || x.starts_with("KLawC.Laws."))
+                    }) {
+                        record_out_dir_files(
+                            &b.out,
+                            &mut rec.outputs,
+                            "lean/KLawC/Laws",
+                            Some("lean"),
+                            true,
+                        )?
+                    } else {
+                        0
+                    };
                     rec.dir_counts
                         .insert("lean/KLawC/Core|lean|rec".into(), n_core);
                     rec.dir_counts
@@ -2051,29 +2220,11 @@ fn record_stage_after_exec_inner(
                 record_required_out_file(&b.out, &mut rec.outputs, f)?;
             }
             if !b.a.no_lean {
-                let mut module_dirs: BTreeSet<String> = BTreeSet::new();
-                for mv in stage_added_mods {
-                    if let Some(ms) = mv.as_str() {
-                        let rel = format!("lean/{}.lean", ms.replace('.', "/"));
-                        record_required_out_file(&b.out, &mut rec.outputs, &rel)?;
-                        if let Some(dir_rel) = tables_module_parent_dir(&rel) {
-                            module_dirs.insert(dir_rel);
-                        }
-                    }
-                }
-                // 모듈이 사는 하위 디렉터리(예: Brackets·Equivs)의 `.lean` 개수·해시를 함께 고정해
-                // 표 단계 뒤 생긴 잔재 파일도 fast_unchanged 를 통과하지 못하게 한다.
-                for dir_rel in module_dirs {
-                    let n = record_out_dir_files(
-                        &b.out,
-                        &mut rec.outputs,
-                        &dir_rel,
-                        Some("lean"),
-                        true,
-                    )?;
-                    rec.dir_counts
-                        .insert(format!("{dir_rel}|lean|rec"), n);
-                }
+                record_tables_lean_outputs(&b.out, &mut rec, stage_added_mods)?;
+            } else {
+                // --no-lean 빌드는 어떤 단계도 Lean 을 만들지 않는다. lean/ 아래 .lean 잔재
+                // 전체(tables 모듈 디렉터리·단일 파일 포함)를 0개 계수로 고정한다.
+                rec.dir_counts.insert("lean|lean|rec".into(), 0);
             }
             rec.meta = serde_json::to_value(TablesCkptMeta {
                 tables_mods: stage_added_mods.to_vec(),
@@ -2091,6 +2242,9 @@ fn record_stage_after_exec_inner(
                 let sha = sha256_file(&cov_blob.to_string_lossy()).map_err(e("sem cov sha"))?;
                 rec.blobs.insert("sem_coverage.json".into(), sha);
 
+                // 정당 부재 경계: typing/penalty 파일은 klaw-sem 에 출력 경로로 넘긴 것이고
+                // 뒤 norm_checks 가 읽어 없으면 빌드가 실패한다. 빈 코퍼스에서도 빈 파일로
+                // 존재해야 하며, 부재는 생산자 계약 위반이라 기록 생략+경고가 맞다.
                 let tp = b
                     .typing_path
                     .as_ref()
@@ -2113,7 +2267,12 @@ fn record_stage_after_exec_inner(
                     record_out_dir_files(&b.out, &mut rec.outputs, "sem", Some("jsonl"), false)?;
                 rec.dir_counts.insert("sem|jsonl".into(), n_sem);
             } else {
-                rec.absent_outputs.push("shards/.complete".into());
+                // --no-sem: cleanup_sem_outputs 가 지우는 산출물과 sem/ 샤드 잔재를 부재·0개로 고정한다.
+                for f in ["shards/.complete", "coverage.json", "typing.jsonl"] {
+                    record_absent_expectation(&mut rec, f);
+                }
+                rec.dir_counts.insert("shards||rec".into(), 0);
+                rec.dir_counts.insert("sem|jsonl|rec".into(), 0);
             }
             rec.meta = serde_json::to_value(SemCkptMeta {
                 no_sem: b.a.no_sem,
@@ -2145,31 +2304,68 @@ fn record_stage_after_exec_inner(
                 ] {
                     record_required_out_file(&b.out, &mut rec.outputs, f)?;
                 }
-                if !b.a.no_lean {
+                if !b.a.no_lean && has_core_lean_mods(&b.mods) {
+                    // 핵심 모듈이 있어 klaw-emit checks/penalty 가 실제로 돌았다.
+                    let has_checks_mods = stage_added_mods.iter().any(|m| {
+                        m.as_str()
+                            .is_some_and(|x| x.starts_with("KLawC.Checks."))
+                    });
+                    // check_symbols.json 은 검사 모듈 0개여도 klaw-emit checks 가 쓴다(빈 표).
                     record_optional_out_file(
                         &b.out,
                         &mut rec.outputs,
                         &mut rec.absent_outputs,
                         "check_symbols.json",
                     )?;
-                    record_optional_out_file(
-                        &b.out,
-                        &mut rec.outputs,
-                        &mut rec.absent_outputs,
-                        "lean/KLawC/PenaltyTargets.lean",
-                    )?;
-                    let n_chk = record_out_dir_files(
-                        &b.out,
-                        &mut rec.outputs,
-                        "lean/KLawC/Checks",
-                        Some("lean"),
-                        true,
-                    )?;
-                    rec.dir_counts
-                        .insert("lean/KLawC/Checks|lean|rec".into(), n_chk);
+                    if stage_added_mods
+                        .iter()
+                        .any(|m| m.as_str() == Some("KLawC.PenaltyTargets"))
+                    {
+                        record_required_out_file(
+                            &b.out,
+                            &mut rec.outputs,
+                            "lean/KLawC/PenaltyTargets.lean",
+                        )?;
+                    } else {
+                        // 벌칙 대상 0행이면 PenaltyTargets 모듈이 없다. 남은 파일은 잔재다.
+                        record_absent_expectation(&mut rec, "lean/KLawC/PenaltyTargets.lean");
+                    }
+                    if has_checks_mods {
+                        let n_chk = record_out_dir_files(
+                            &b.out,
+                            &mut rec.outputs,
+                            "lean/KLawC/Checks",
+                            Some("lean"),
+                            true,
+                        )?;
+                        rec.dir_counts
+                            .insert("lean/KLawC/Checks|lean|rec".into(), n_chk);
+                    } else {
+                        rec.dir_counts
+                            .insert("lean/KLawC/Checks|lean|rec".into(), 0);
+                    }
+                } else {
+                    // 핵심 모듈 부재 또는 --no-lean: Checks/PenaltyTargets 를 만들지 않았으므로
+                    // 옛 잔재를 해시로 고정하지 않고 부재·0개 기대값으로 기록한다.
+                    record_norm_lean_not_ran_expectations(&mut rec);
                 }
             } else {
-                rec.absent_outputs.push("conflicts.jsonl".into());
+                // --no-sem: norm 산출물 전체와 Lean 잔재를 부재·0개로 고정한다.
+                // (cleanup_sem_outputs 가 대부분 지우지만, 지우지 못한 잔재는 여기서 드러난다.)
+                for f in [
+                    "conflicts.jsonl",
+                    "resolved.jsonl",
+                    "abstained.jsonl",
+                    "quantity_conflicts.jsonl",
+                    "definition_conflicts.jsonl",
+                    "farkas_conflicts.jsonl",
+                    "conflict_groups.jsonl",
+                    "fines.jsonl",
+                    "penalty_targets.jsonl",
+                ] {
+                    record_absent_expectation(&mut rec, f);
+                }
+                record_norm_lean_not_ran_expectations(&mut rec);
             }
             rec.meta = serde_json::to_value(NormCkptMeta {
                 no_sem: b.a.no_sem,
@@ -2181,9 +2377,14 @@ fn record_stage_after_exec_inner(
             if !b.a.no_sem {
                 record_required_out_file(&b.out, &mut rec.outputs, "coverage.json")?;
             }
-            if !b.a.no_lean {
-                if has_core_lean_mods(&b.mods) {
-                    record_required_out_file(&b.out, &mut rec.outputs, "lean/KLawC.lean")?;
+            if !b.a.no_lean && has_core_lean_mods(&b.mods) {
+                record_required_out_file(&b.out, &mut rec.outputs, "lean/KLawC.lean")?;
+                if shards_zero_is_legitimate(&b.mods) {
+                    // 핵심 모듈뿐이면 샤드 0개가 정당하다(parse_shards_out 과 같은 기준).
+                    // 남은 샤드 파일은 잔재로 거부한다.
+                    rec.dir_counts
+                        .insert("lean/KLawC/Shards|lean|rec".into(), 0);
+                } else {
                     let n_sh = record_out_dir_files(
                         &b.out,
                         &mut rec.outputs,
@@ -2196,13 +2397,10 @@ fn record_stage_after_exec_inner(
                     }
                     rec.dir_counts
                         .insert("lean/KLawC/Shards|lean|rec".into(), n_sh);
-                } else {
-                    // 핵심 모듈이 없어 샤드를 건너뛴 경우: 옛 잔재를 유효 산출물로 고정하지 않고
-                    // 부재·0개 계수를 기대값으로 기록한다.
-                    record_shards_not_ran_expectations(&mut rec);
                 }
-            } else if b.a.no_sem {
-                rec.absent_outputs.push("lean/KLawC.lean".into());
+            } else {
+                // --no-lean 이거나 핵심 모듈이 없어 샤드를 만들지 않았다(--no-sem 여부와 무관).
+                record_shards_not_ran_expectations(&mut rec);
             }
         }
         "state" => {
@@ -2247,6 +2445,17 @@ pub fn record_stage_after_exec(b: &mut Build, stage: &str, stage_added_mods: &[V
     }
     match record_stage_after_exec_inner(b, stage, stage_added_mods) {
         Ok(Some(rec)) => {
+            // 부재·0개 기대값과 어긋난 잔재가 있으면 기록은 유지하되(잔재를 지우면 바로
+            // 검증이 풀린다) 어떤 파일을 지워야 스킵이 활성화되는지 명시 경고한다.
+            // 경고 없이 두면 검증 실패로 스킵만 영구히 꺼진 채 이유가 묻힌다.
+            let leftovers = leftover_expectation_violations(&b.out, &rec);
+            if !leftovers.is_empty() {
+                eprintln!(
+                    "[주의] {stage} 단계 잔재 산출물 {}개가 부재 기대값과 어긋납니다. 아래 파일을 삭제해야 다음 실행 스킵이 활성화됩니다: {}",
+                    leftovers.len(),
+                    leftovers.join(", ")
+                );
+            }
             b.ckpt.new_stages.insert(stage.to_string(), rec);
             Ok(())
         }
@@ -2326,6 +2535,7 @@ pub fn flush_manifest(b: &mut Build) -> R<()> {
         }
     }
     let slice_ckpt = SliceCkpt {
+        last_flush_unix_ms: 0,
         input_files_sha256: input_sha,
         input_files_meta: input_meta,
         stages: b.ckpt.new_stages.clone(),
@@ -2347,7 +2557,30 @@ fn flush_slice_to_manifest_locked(
         slices: BTreeMap::new(),
     });
     manifest.schema = CKPT_SCHEMA;
+    let mut slice_ckpt = slice_ckpt;
+    slice_ckpt.last_flush_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     manifest.slices.insert(slice_key.to_string(), slice_ckpt);
+    // MAX_SLICES 상한: 방금 flush 한 슬라이스는 남기고 오래된 순서(LRU)로 축출한다.
+    // 축출된 슬라이스의 블롭 디렉터리는 다른 빌드가 쓰는 중일 수 있어 지우지 않는다.
+    while manifest.slices.len() > MAX_SLICES {
+        let victim = manifest
+            .slices
+            .iter()
+            .filter(|(k, _)| k.as_str() != slice_key)
+            .min_by(|(ka, a), (kb, b)| {
+                a.last_flush_unix_ms
+                    .cmp(&b.last_flush_unix_ms)
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, _)| k.clone());
+        let Some(victim) = victim else {
+            break;
+        };
+        manifest.slices.remove(&victim);
+    }
 
     let body = serde_json::to_vec_pretty(&manifest).map_err(e("serialize stage_ckpt manifest"))?;
     let tmp = unique_tmp_path(&mp);
@@ -2765,15 +2998,6 @@ mod tests {
             fs::remove_file(base.join("lean/KLawC/Laws/Link.lean")).unwrap();
         }
 
-        // tables 모듈 하위 디렉터리 유도: 하위 디렉터리 모듈만 디렉터리 계수 대상이다.
-        assert_eq!(
-            tables_module_parent_dir("lean/KLawC/Equivs/A.lean").as_deref(),
-            Some("lean/KLawC/Equivs")
-        );
-        assert_eq!(
-            tables_module_parent_dir("lean/KLawC/AmendImpact.lean"),
-            None
-        );
         let tb = dir.join("out_tables");
         fs::create_dir_all(tb.join("lean/KLawC/Brackets")).unwrap();
         fs::write(tb.join("lean/KLawC/Brackets/B1.lean"), "-- b1\n").unwrap();
@@ -2923,6 +3147,173 @@ mod tests {
             verify_stage_record_artifacts(&out_d, &blobs_d, None, &rec, false, false).is_err(),
             "deleted lean/KLawC/Core.lean must fail outputs SHA verification"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv03_not_ran_lean_leftovers_legit_absence_and_slice_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_not_ran_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        // 1) norm_checks Lean 미실행: Checks/PenaltyTargets/check_symbols 잔재를 고정하지 않고 거부한다.
+        let out_n = dir.join("out_norm");
+        fs::create_dir_all(out_n.join("lean/KLawC/Checks")).unwrap();
+        fs::write(out_n.join("lean/KLawC/Checks/T9999.lean"), "-- stale\n").unwrap();
+        fs::write(out_n.join("lean/KLawC/PenaltyTargets.lean"), "-- stale\n").unwrap();
+        fs::write(out_n.join("check_symbols.json"), "{}\n").unwrap();
+        let mut n_rec = StageRecord {
+            sig: "sig_norm".into(),
+            ..Default::default()
+        };
+        record_norm_lean_not_ran_expectations(&mut n_rec);
+        assert!(
+            verify_stage_record_artifacts(&out_n, &blobs, None, &n_rec, false, false).is_err(),
+            "norm Lean leftovers must fail absent/zero expectations"
+        );
+        let violations = leftover_expectation_violations(&out_n, &n_rec);
+        assert_eq!(violations.len(), 3, "warning must name every leftover: {violations:?}");
+        assert!(violations.iter().any(|v| v.contains("T9999.lean")));
+        fs::remove_dir_all(out_n.join("lean")).unwrap();
+        fs::remove_file(out_n.join("check_symbols.json")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out_n, &blobs, None, &n_rec, false, false).is_ok(),
+            "norm Lean not-ran with no leftovers must verify"
+        );
+        assert!(leftover_expectation_violations(&out_n, &n_rec).is_empty());
+
+        // 2) tables: 현재 모듈 디렉터리·단일 파일은 고정하고, 모듈 없는 비소유 디렉터리·
+        //    단일 파일 잔재는 거부한다. 소유 단계 파일(Checks/PenaltyTargets/KLawC.lean)은 건드리지 않는다.
+        let out_t = dir.join("out_tables");
+        for rel in [
+            "lean/KLawC/Brackets/B1.lean",
+            "lean/KLawC/AmendImpact.lean",
+            "lean/KLawC/Equivs/E1.lean",
+            "lean/KLawC/StaleSingle.lean",
+            "lean/Foreign.lean",
+            "lean/KLawC/Checks/C1.lean",
+            "lean/KLawC/PenaltyTargets.lean",
+            "lean/KLawC.lean",
+        ] {
+            let f = out_t.join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, "-- x\n").unwrap();
+        }
+        let mods = vec![
+            Value::String("KLawC.Brackets.B1".into()),
+            Value::String("KLawC.AmendImpact".into()),
+        ];
+        let mut t_rec = StageRecord {
+            sig: "sig_tables".into(),
+            ..Default::default()
+        };
+        record_tables_lean_outputs(&out_t, &mut t_rec, &mods).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out_t, &blobs, None, &t_rec, false, false).is_err(),
+            "stale tables module leftovers must fail verification"
+        );
+        let violations = leftover_expectation_violations(&out_t, &t_rec);
+        assert!(violations.iter().any(|v| v.contains("Equivs")), "{violations:?}");
+        assert!(violations.iter().any(|v| v.contains("StaleSingle.lean")), "{violations:?}");
+        assert!(violations.iter().any(|v| v.contains("Foreign.lean")), "{violations:?}");
+        assert!(
+            !violations.iter().any(|v| v.contains("Checks") || v.contains("PenaltyTargets")),
+            "owned-stage files must not be pinned by tables: {violations:?}"
+        );
+        fs::remove_dir_all(out_t.join("lean/KLawC/Equivs")).unwrap();
+        fs::remove_file(out_t.join("lean/KLawC/StaleSingle.lean")).unwrap();
+        fs::remove_file(out_t.join("lean/Foreign.lean")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out_t, &blobs, None, &t_rec, false, false).is_ok(),
+            "clean tables record must verify even with owned-stage files present"
+        );
+        // 모듈 0개면 기존 모듈 디렉터리도 잔재 기대값(0개)으로 고정된다.
+        let mut t0_rec = StageRecord {
+            sig: "sig_tables0".into(),
+            ..Default::default()
+        };
+        record_tables_lean_outputs(&out_t, &mut t0_rec, &[]).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out_t, &blobs, None, &t0_rec, false, false).is_err(),
+            "zero-module tables must reject leftover module files"
+        );
+
+        // 3) 샤드 정당 부재 경계: 핵심 모듈뿐이면 0개가 정당하고, 핵심 밖 모듈이 있으면 아니다.
+        let core_only = vec![
+            Value::String("KLawC.Core".into()),
+            Value::String("KLawC.Theories".into()),
+        ];
+        assert!(shards_zero_is_legitimate(&core_only));
+        let mut with_law = core_only.clone();
+        with_law.push(Value::String("KLawC.Laws.B000".into()));
+        assert!(!shards_zero_is_legitimate(&with_law));
+
+        // 4) 필수 산출물 정당 부재 경계: 빈 파일(빈 코퍼스)은 기록·검증되고, 부재는 오류다.
+        let out_r = dir.join("out_resolve");
+        fs::create_dir_all(&out_r).unwrap();
+        let mut blobs_map = BTreeMap::new();
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            fs::write(out_r.join(f), "").unwrap();
+            record_blob(&blobs, &mut blobs_map, &format!("resolve/{f}"), &out_r.join(f)).unwrap();
+        }
+        let r_rec = StageRecord {
+            sig: "sig_resolve".into(),
+            blobs: blobs_map,
+            ..Default::default()
+        };
+        assert!(
+            verify_stage_record_artifacts(&out_r, &blobs, None, &r_rec, false, false).is_ok(),
+            "empty-but-present required outputs must record and verify"
+        );
+        let mut blobs_map2 = BTreeMap::new();
+        assert!(
+            record_blob(&blobs, &mut blobs_map2, "sem_typing.jsonl", &out_r.join("missing.jsonl"))
+                .is_err(),
+            "absent required output is a producer contract violation, not legitimate absence"
+        );
+
+        // 5) 매니페스트 슬라이스 상한: MAX_SLICES 초과 시 오래된 순서로 축출하고,
+        //    재flush 한 슬라이스는 최근으로 갱신돼 살아남는다.
+        let cd = dir.join("cache");
+        let ckpt_root = cd.join("stage_ckpt");
+        fs::create_dir_all(&ckpt_root).unwrap();
+        let mut slices = BTreeMap::new();
+        for i in 1..=MAX_SLICES {
+            slices.insert(
+                format!("slice_{i:02}"),
+                SliceCkpt {
+                    last_flush_unix_ms: i as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        let manifest = CkptManifest {
+            schema: CKPT_SCHEMA,
+            slices,
+        };
+        fs::write(
+            ckpt_root.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        flush_slice_to_manifest_locked(&cd, "slice_new", SliceCkpt::default()).unwrap();
+        let loaded = load_manifest_warn(&cd).expect("manifest must load");
+        assert_eq!(loaded.slices.len(), MAX_SLICES);
+        assert!(!loaded.slices.contains_key("slice_01"), "oldest slice must be evicted");
+        assert!(loaded.slices.contains_key("slice_new"));
+        flush_slice_to_manifest_locked(&cd, "slice_02", SliceCkpt::default()).unwrap();
+        flush_slice_to_manifest_locked(&cd, "slice_new2", SliceCkpt::default()).unwrap();
+        let loaded = load_manifest_warn(&cd).expect("manifest must load");
+        assert_eq!(loaded.slices.len(), MAX_SLICES);
+        assert!(loaded.slices.contains_key("slice_02"), "re-flushed slice must survive");
+        assert!(!loaded.slices.contains_key("slice_03"), "next-oldest slice must be evicted");
 
         let _ = fs::remove_dir_all(&dir);
     }
