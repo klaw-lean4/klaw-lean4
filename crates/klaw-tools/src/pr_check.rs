@@ -1,0 +1,686 @@
+//! Pull Request 본문·라벨·이슈 연결 거버넌스 게이트 (`docs/agents/PR_RULES.md` §2, #1073).
+//!
+//! - `klaw-tools pr-check --event <GITHUB_EVENT_PATH>`
+//! - `klaw-tools pr-check --self-test`
+//!
+//! `INV-03`(공허 통과 금지)에 따라 `--event` 누락이나 `pull_request` 객체 부재를
+//! `SKIP (exit 0)` 으로 통과시키지 않고 명시적 비영(non-zero) 종료 코드로 거부한다.
+
+use regex::Regex;
+use serde_json::Value;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::LazyLock;
+
+const MAX_EVENT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// `docs/agents/PR_RULES.md` §2 필수 영문 6개 섹션 헤더(정준 순서).
+pub const REQUIRED_SECTIONS: &[&str] = &[
+    "## 1. Issue & Mission",
+    "## 2. 30s Human Review Brief",
+    "## 3. Spec Impact",
+    "## 4. Silent-Bug Checklist",
+    "## 5. Verification Evidence",
+    "## 6. Security / Mention Clean",
+];
+
+/// 구 템플릿 헤더(`klaw-spec@v0.1.0` 레거시 목록). 감지 시 안내 메시지를 덧붙인다.
+const LEGACY_SECTIONS: &[&str] = &[
+    "## Summary",
+    "## Motivation",
+    "## Changes",
+    "## Verification",
+    "## Risk",
+    "## Checklist",
+];
+
+static ISSUE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:Fixes|Closes|Refs)\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9]\d*\b")
+        .expect("valid issue reference regex")
+});
+
+fn usage() {
+    eprintln!(
+        "usage: klaw-tools pr-check --event <GITHUB_EVENT_PATH>\n       klaw-tools pr-check --self-test"
+    );
+}
+
+/// 마크다운 코드 펜스(```` ``` ```` / `~~~`)와 HTML 주석(`<!-- ... -->`)을 제거한다.
+/// 닫히지 않은 펜스나 닫히지 않은 `<!--` 도 끝까지 제거해 주석·코드블록 내부의 가짜 헤더나
+/// 가짜 `Fixes #...` 문자열이 게이트를 우회하지 못하게 한다(fail-closed, `INV-03`).
+pub fn strip_fences_and_comments(text: &str) -> String {
+    let mut out_lines = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((fch, flen)) = fence {
+            let trimmed = line.trim();
+            let run_len = trimmed.chars().take_while(|&c| c == fch).count();
+            if run_len >= flen && trimmed[fch.len_utf8() * run_len..].trim().is_empty() {
+                fence = None;
+            }
+            out_lines.push(String::new());
+            continue;
+        }
+
+        if !in_comment {
+            let ltrim = line.trim_start();
+            for fch in ['`', '~'] {
+                let run_len = ltrim.chars().take_while(|&c| c == fch).count();
+                if run_len >= 3 {
+                    let rest = &ltrim[fch.len_utf8() * run_len..];
+                    if fch != '`' || !rest.contains('`') {
+                        fence = Some((fch, run_len));
+                        break;
+                    }
+                }
+            }
+            if fence.is_some() {
+                out_lines.push(String::new());
+                continue;
+            }
+        }
+
+        let mut visible = String::new();
+        let mut idx = 0usize;
+        while idx < line.len() {
+            if in_comment {
+                if let Some(rel_end) = line[idx..].find("-->") {
+                    in_comment = false;
+                    idx += rel_end + 3;
+                } else {
+                    break;
+                }
+            } else if let Some(rel_start) = line[idx..].find("<!--") {
+                visible.push_str(&line[idx..idx + rel_start]);
+                in_comment = true;
+                idx += rel_start + 4;
+            } else {
+                visible.push_str(&line[idx..]);
+                break;
+            }
+        }
+        out_lines.push(visible);
+    }
+
+    out_lines.join("\n")
+}
+
+/// 템플릿 기본 줄(`-`, `- Issue: Closes #`, `- Mission Track:` 등)만 남았는지 판별한다.
+fn is_substantive_section_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let normalized = t
+        .strip_prefix("- [ ]")
+        .or_else(|| t.strip_prefix("- [x]"))
+        .or_else(|| t.strip_prefix("- [X]"))
+        .or_else(|| t.strip_prefix('-'))
+        .or_else(|| t.strip_prefix('*'))
+        .unwrap_or(t)
+        .trim();
+    if normalized.is_empty() {
+        return false;
+    }
+    // 미작성 템플릿 자리표시자 줄은 실질 내용으로 인정하지 않는다.
+    let lower = normalized.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "issue: closes #"
+            | "closes #"
+            | "fixes #"
+            | "refs #"
+            | "mission track:"
+            | "mission track: m0 | m1 | m2 | m3 | m4"
+            | "what changed (1-2 lines):"
+            | "what changed (1–2 lines):"
+            | "key risk / trade-off (1-2 lines):"
+            | "key risk / trade-off (1–2 lines):"
+            | "focus review on (file/line):"
+            | "commands run:"
+            | "summary of results:"
+    ) {
+        return false;
+    }
+    normalized.chars().any(|c| c.is_alphanumeric())
+}
+
+pub fn is_valid_mission_label(label: &str) -> bool {
+    let Some(rest) = label.strip_prefix("mission:") else {
+        return false;
+    };
+    !rest.trim().is_empty()
+}
+
+pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let visible = strip_fences_and_comments(body);
+    let lines: Vec<&str> = visible.lines().collect();
+
+    // `## ` 2단계 헤더 위치를 순서대로 수집한다.
+    let mut h2_headings: Vec<(usize, &str)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with("## ") {
+            h2_headings.push((idx, t));
+        }
+    }
+
+    let mut matched_positions: Vec<(usize, usize)> = Vec::new();
+    for &req in REQUIRED_SECTIONS {
+        let matches: Vec<(usize, usize)> = h2_headings
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, h))| *h == req)
+            .map(|(h_ord, (line_idx, _))| (h_ord, *line_idx))
+            .collect();
+        match matches.as_slice() {
+            [] => errors.push(format!("PR body missing required section `{req}`")),
+            [(h_ord, line_idx)] => matched_positions.push((*h_ord, *line_idx)),
+            _ => errors.push(format!(
+                "PR body contains duplicate required section `{req}` (expected once)"
+            )),
+        }
+    }
+
+    if errors.iter().any(|e| e.contains("missing required section"))
+        && LEGACY_SECTIONS
+            .iter()
+            .any(|legacy| h2_headings.iter().any(|(_, h)| h == legacy))
+    {
+        errors.push(
+            "detected legacy `## Summary`/`## Motivation` headers; `docs/agents/PR_RULES.md` §2 requires `## 1. Issue & Mission` .. `## 6. Security / Mention Clean`"
+                .to_string(),
+        );
+    }
+
+    if matched_positions.len() == REQUIRED_SECTIONS.len() {
+        for pair in matched_positions.windows(2) {
+            if pair[0].0 > pair[1].0 {
+                errors.push(
+                    "PR body required sections are out of canonical `docs/agents/PR_RULES.md` §2 order (1..6)"
+                        .to_string(),
+                );
+                break;
+            }
+        }
+    }
+
+    // 발견된 각 필수 섹션에 실질 본문이 있는지 확인한다.
+    for (h_ord, start_line) in &matched_positions {
+        let sec_title = h2_headings[*h_ord].1;
+        let end_line = h2_headings
+            .get(h_ord + 1)
+            .map(|(l, _)| *l)
+            .unwrap_or(lines.len());
+        let has_content = lines[start_line + 1..end_line]
+            .iter()
+            .any(|l| is_substantive_section_line(l));
+        if !has_content {
+            errors.push(format!(
+                "PR section `{sec_title}` has no substantive content (empty or unfilled template)"
+            ));
+        }
+    }
+
+    if !ISSUE_LINK_RE.is_match(&visible) {
+        errors.push(
+            "PR body missing issue reference (`Fixes #<n>`, `Closes #<n>`, or `Refs #<n>`)"
+                .to_string(),
+        );
+    }
+
+    if !labels.iter().any(|l| is_valid_mission_label(l)) {
+        errors.push(
+            "PR missing mission label (`mission:*`, e.g. `mission:M0-spec`)"
+                .to_string(),
+        );
+    }
+
+    errors
+}
+
+pub fn validate_event_json(val: &Value) -> Result<(), Vec<String>> {
+    let Some(pr_val) = val.get("pull_request") else {
+        return Err(vec![
+            "event payload missing `pull_request` object (refusing silent SKIP, INV-03)"
+                .to_string(),
+        ]);
+    };
+    let Some(pr) = pr_val.as_object() else {
+        return Err(vec![
+            "event payload `pull_request` field is not a JSON object".to_string(),
+        ]);
+    };
+
+    let mut errors = Vec::new();
+    let body = match pr.get("body") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            errors.push("event payload `pull_request.body` must be a string or null".to_string());
+            ""
+        }
+    };
+
+    let mut labels = Vec::new();
+    match pr.get("labels") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for (idx, item) in arr.iter().enumerate() {
+                match item.get("name").and_then(Value::as_str) {
+                    Some(name) => labels.push(name.to_string()),
+                    None => errors.push(format!(
+                        "event payload `pull_request.labels[{idx}]` missing string `name`"
+                    )),
+                }
+            }
+        }
+        Some(_) => {
+            errors.push("event payload `pull_request.labels` must be an array".to_string());
+        }
+    }
+
+    errors.extend(validate_pr(body, &labels));
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn read_bounded_utf8(path: &Path) -> Result<String, String> {
+    let f = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    if let Ok(meta) = f.metadata() {
+        if meta.is_dir() {
+            return Err(format!("{} is a directory, expected JSON file", path.display()));
+        }
+        if meta.len() > MAX_EVENT_BYTES {
+            return Err(format!(
+                "{} exceeds {} bytes limit ({} bytes)",
+                path.display(),
+                MAX_EVENT_BYTES,
+                meta.len()
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_EVENT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_EVENT_BYTES {
+        return Err(format!(
+            "{} exceeds {} bytes limit",
+            path.display(),
+            MAX_EVENT_BYTES
+        ));
+    }
+    if buf.is_empty() {
+        return Err(format!("{} is empty", path.display()));
+    }
+    String::from_utf8(buf).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+}
+
+pub fn check_event_file(path: &Path) -> Result<(), Vec<String>> {
+    let raw = read_bounded_utf8(path).map_err(|e| vec![e])?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| vec![format!("invalid JSON in {}: {e}", path.display())])?;
+    validate_event_json(&val)
+}
+
+pub fn self_test() -> i32 {
+    let compliant_1051 = serde_json::json!({
+        "action": "opened",
+        "pull_request": {
+            "number": 1051,
+            "labels": [{"name": "mission:M0-spec"}],
+            "body": "## 1. Issue & Mission\n- Issue: Fixes #1050 (Refs #1031, #1046)\n- Mission Track: M0\n\n## 2. 30s Human Review Brief\n- What changed: moved the Korean resolution-breakdown slot after WARNING/NOTE boxes.\n- Key risk / trade-off: none to generated content.\n- Focus review on: `README.md` and `crates/klaw-tools/src/readme_sync.rs`.\n\n## 3. Spec Impact\n- None.\n\n## 4. Silent-Bug Checklist\n- [x] INV-01 single-schema: no schema change\n- [x] INV-03 no vacuous pass\n- [x] INV-10 negative/positive pair included\n\n## 5. Verification Evidence\n- `cargo test --locked -p klaw-tools` -> passed\n\n## 6. Security / Mention Clean\n- [x] No secrets, private IPs, or @mention spam\n"
+        }
+    });
+    if let Err(errs) = validate_event_json(&compliant_1051) {
+        eprintln!("pr-check self-test FAIL (positive control #1051 rejected): {errs:?}");
+        return 1;
+    }
+
+    let noncompliant_1071 = serde_json::json!({
+        "action": "opened",
+        "pull_request": {
+            "number": 1071,
+            "labels": [],
+            "body": "compute_stage_base_sigs 테스트 호출에 test_pack_sources 적용"
+        }
+    });
+    match validate_event_json(&noncompliant_1071) {
+        Ok(()) => {
+            eprintln!("pr-check self-test FAIL (negative control #1071 unexpectedly passed)");
+            return 1;
+        }
+        Err(errs) => {
+            if errs.len() < 8 {
+                eprintln!(
+                    "pr-check self-test FAIL (expected >=8 violations on #1071 fixture, got {}): {errs:?}",
+                    errs.len()
+                );
+                return 1;
+            }
+        }
+    }
+
+    println!("pr-check self-test OK (positive #1051 + negative #1071 verified)");
+    0
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
+        usage();
+        return 0;
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        eprintln!("pr-check: --help 뒤 여분 인자는 허용되지 않습니다");
+        usage();
+        return 2;
+    }
+
+    let mut event_path: Option<String> = None;
+    let mut run_self_test = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--self-test" {
+            run_self_test = true;
+            i += 1;
+        } else if arg == "--event" {
+            let Some(val) = args.get(i + 1) else {
+                eprintln!("pr-check: --event 에 파일 경로 값이 없습니다");
+                usage();
+                return 2;
+            };
+            if event_path.is_some() {
+                eprintln!("pr-check: --event 가 중복 지정되었습니다");
+                usage();
+                return 2;
+            }
+            event_path = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--event=") {
+            if event_path.is_some() {
+                eprintln!("pr-check: --event 가 중복 지정되었습니다");
+                usage();
+                return 2;
+            }
+            event_path = Some(val.to_string());
+            i += 1;
+        } else {
+            eprintln!("pr-check: 알 수 없는 인자: {arg}");
+            usage();
+            return 2;
+        }
+    }
+
+    if run_self_test {
+        if event_path.is_some() {
+            eprintln!("pr-check: --self-test 와 --event 는 함께 쓸 수 없습니다");
+            usage();
+            return 2;
+        }
+        return self_test();
+    }
+
+    let Some(path_str) = event_path else {
+        eprintln!("pr-check: --event <GITHUB_EVENT_PATH> 인자가 필요합니다 (침묵 SKIP 금지, INV-03)");
+        usage();
+        return 2;
+    };
+    if path_str.trim().is_empty() {
+        eprintln!("pr-check: --event 경로가 비어 있습니다 (INV-03)");
+        usage();
+        return 2;
+    }
+
+    match check_event_file(Path::new(&path_str)) {
+        Ok(()) => {
+            println!("pr-check OK");
+            0
+        }
+        Err(errors) => {
+            for e in errors {
+                eprintln!("FAIL: {e}");
+            }
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn compliant_body_1051() -> String {
+        concat!(
+            "## 1. Issue & Mission\n",
+            "- Issue: Fixes #1050 (Refs #1031, #1046)\n",
+            "- Mission Track: M0\n\n",
+            "## 2. 30s Human Review Brief\n",
+            "- What changed: moved Korean resolution-breakdown `<details>` slot after WARNING/NOTE boxes.\n",
+            "- Key risk / trade-off: none to generated content.\n",
+            "- Focus review on: `README.md` and `crates/klaw-tools/src/readme_sync.rs`.\n\n",
+            "## 3. Spec Impact\n",
+            "- None. No schema, IR, CLI, or contract changes.\n\n",
+            "## 4. Silent-Bug Checklist\n",
+            "- [x] INV-01 single-schema: no schema change\n",
+            "- [x] INV-02 unit preservation: unchanged\n",
+            "- [x] INV-03 no vacuous pass\n",
+            "- [x] INV-04~05 envelope/context: not applicable\n",
+            "- [x] INV-06 determinism: not applicable\n",
+            "- [x] INV-10 negative/positive pair included\n\n",
+            "## 5. Verification Evidence\n",
+            "- `cargo test --locked -p klaw-tools` -> passed\n\n",
+            "## 6. Security / Mention Clean\n",
+            "- [x] No secrets, OC keys, or raw law XML dumps\n",
+            "- [x] No private server IPs, internal paths, or hostnames\n",
+            "- [x] No unnecessary @mentions\n",
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn inv10_positive_compliant_pr_1051_and_refs_variants_pass() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let errs = validate_pr(&compliant_body_1051(), &labels);
+        assert!(errs.is_empty(), "compliant #1051 PR must pass: {errs:?}");
+
+        // `Closes #<n>` 및 `Refs owner/repo#<n>` 형식도 정상 통과해야 한다.
+        let closes_body =
+            compliant_body_1051().replace("Fixes #1050 (Refs #1031, #1046)", "Closes #1073");
+        assert!(validate_pr(&closes_body, &labels).is_empty());
+
+        let refs_body = compliant_body_1051().replace(
+            "Fixes #1050 (Refs #1031, #1046)",
+            "Refs klaw-lean4/klaw-lean4#1066",
+        );
+        assert!(validate_pr(&refs_body, &["mission:M1-statute".to_string()]).is_empty());
+        assert_eq!(self_test(), 0);
+    }
+
+    #[test]
+    fn inv10_negative_pr_1071_one_line_body_and_empty_labels_fails() {
+        let ev = serde_json::json!({
+            "action": "opened",
+            "pull_request": {
+                "number": 1071,
+                "body": "compute_stage_base_sigs 테스트 호출에 test_pack_sources 적용",
+                "labels": []
+            }
+        });
+        let errs = validate_event_json(&ev).expect_err("#1071 fixture must fail");
+        for sec in REQUIRED_SECTIONS {
+            assert!(
+                errs.iter().any(|e| e.contains(sec)),
+                "expected missing section error for {sec}, got: {errs:?}"
+            );
+        }
+        assert!(errs.iter().any(|e| e.contains("missing issue reference")));
+        assert!(errs.iter().any(|e| e.contains("missing mission label")));
+    }
+
+    #[test]
+    fn inv10_negative_missing_each_section_out_of_order_duplicate_and_legacy_headers_fail() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+
+        for &sec in REQUIRED_SECTIONS {
+            let mutated = base.replace(sec, "### Removed Heading");
+            let errs = validate_pr(&mutated, &labels);
+            assert!(
+                errs.iter().any(|e| e.contains(sec)),
+                "removing `{sec}` must fail: {errs:?}"
+            );
+        }
+
+        // 섹션 순서 역전 거부
+        let swapped = base
+            .replace("## 2. 30s Human Review Brief", "## __TMP__")
+            .replace("## 3. Spec Impact", "## 2. 30s Human Review Brief")
+            .replace("## __TMP__", "## 3. Spec Impact");
+        let errs_order = validate_pr(&swapped, &labels);
+        assert!(
+            errs_order.iter().any(|e| e.contains("out of canonical")),
+            "out-of-order sections must fail: {errs_order:?}"
+        );
+
+        // 중복 섹션 거부
+        let dup = format!("{base}\n## 3. Spec Impact\n- Extra duplicate\n");
+        let errs_dup = validate_pr(&dup, &labels);
+        assert!(
+            errs_dup.iter().any(|e| e.contains("duplicate required section")),
+            "duplicate required section must fail: {errs_dup:?}"
+        );
+
+        // 레거시 `klaw-spec@v0.1.0` 6섹션 템플릿은 거부하고 정준 섹션 안내를 출력한다.
+        let legacy = "## Summary\nx\n## Motivation\ny\n## Changes\nz\n## Verification\nok\n## Risk\nlow\n## Checklist\n- [x] ok\nFixes #1073\n";
+        let errs_legacy = validate_pr(legacy, &labels);
+        assert!(
+            errs_legacy.iter().any(|e| e.contains("legacy `## Summary`")),
+            "legacy 6-section template must fail with guidance: {errs_legacy:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_negative_missing_label_missing_issue_link_and_comment_or_fence_spoofing_fail() {
+        let base = compliant_body_1051();
+
+        // 1. mission 라벨 누락 및 빈 접미사(`mission:`) 거부
+        assert!(validate_pr(&base, &[])
+            .iter()
+            .any(|e| e.contains("missing mission label")));
+        assert!(validate_pr(&base, &["bug".to_string(), "mission:".to_string()])
+            .iter()
+            .any(|e| e.contains("missing mission label")));
+
+        // 2. 이슈 참조 누락 및 `#0` 거부
+        let no_ref = base.replace("Fixes #1050 (Refs #1031, #1046)", "None");
+        assert!(validate_pr(&no_ref, &["mission:M0-spec".to_string()])
+            .iter()
+            .any(|e| e.contains("missing issue reference")));
+        let zero_ref = base.replace("Fixes #1050 (Refs #1031, #1046)", "Fixes #0");
+        assert!(validate_pr(&zero_ref, &["mission:M0-spec".to_string()])
+            .iter()
+            .any(|e| e.contains("missing issue reference")));
+
+        // 3. HTML 주석 또는 코드블록 내부에 숨긴 섹션·이슈 링크 우회 차단
+        let spoofed = format!(
+            "{}\n<!--\n## 6. Security / Mention Clean\nFixes #1050\n-->\n```markdown\n## 6. Security / Mention Clean\nFixes #1050\n```\n",
+            no_ref.replace("## 6. Security / Mention Clean\n- [x] No secrets, OC keys, or raw law XML dumps\n- [x] No private server IPs, internal paths, or hostnames\n- [x] No unnecessary @mentions\n", "")
+        );
+        let spoof_errs = validate_pr(&spoofed, &["mission:M0-spec".to_string()]);
+        assert!(
+            spoof_errs
+                .iter()
+                .any(|e| e.contains("## 6. Security / Mention Clean")),
+            "fenced/commented section must not satisfy gate: {spoof_errs:?}"
+        );
+        assert!(
+            spoof_errs
+                .iter()
+                .any(|e| e.contains("missing issue reference")),
+            "fenced/commented Fixes #N must not satisfy gate: {spoof_errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv03_cli_rejects_missing_event_flag_non_pr_payload_and_unfilled_template() {
+        // `--event` 누락 시 침묵 SKIP(0) 이 아니라 종료 코드 2 로 실패해야 한다.
+        assert_eq!(run(&[]), 2);
+        assert_eq!(run(&["--event".to_string()]), 2);
+        assert_eq!(run(&["--event".to_string(), "".to_string()]), 2);
+        assert_eq!(
+            run(&[
+                "--self-test".to_string(),
+                "--event".to_string(),
+                "x.json".to_string()
+            ]),
+            2
+        );
+
+        // `pull_request` 키가 없는 이벤트 JSON 도 침묵 SKIP(0) 이 아니라 1 로 실패해야 한다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_tools_pr_check_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let push_ev = dir.join("push_event.json");
+        fs::write(&push_ev, r#"{"ref":"refs/heads/develop"}"#).unwrap();
+        assert_eq!(
+            run(&["--event".to_string(), push_ev.to_str().unwrap().to_string()]),
+            1
+        );
+
+        let ok_ev = dir.join("ok_1051.json");
+        fs::write(
+            &ok_ev,
+            serde_json::to_vec(&serde_json::json!({
+                "pull_request": {
+                    "body": compliant_body_1051(),
+                    "labels": [{"name": "mission:M0-spec"}]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            run(&["--event".to_string(), ok_ev.to_str().unwrap().to_string()]),
+            0
+        );
+
+        // 저장소 실제 `.github/PULL_REQUEST_TEMPLATE.md` 미작성 원본은 그대로 통과하면 안 된다.
+        let tpl_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join(".github/PULL_REQUEST_TEMPLATE.md");
+        let tpl_raw = fs::read_to_string(&tpl_path).expect("read PULL_REQUEST_TEMPLATE.md");
+        for sec in REQUIRED_SECTIONS {
+            assert!(
+                tpl_raw.contains(sec),
+                "PULL_REQUEST_TEMPLATE.md must contain `{sec}`"
+            );
+        }
+        let tpl_errs = validate_pr(&tpl_raw, &["mission:M0-spec".to_string()]);
+        assert!(
+            !tpl_errs.is_empty(),
+            "unfilled PULL_REQUEST_TEMPLATE.md must not pass pr-check without edits"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
