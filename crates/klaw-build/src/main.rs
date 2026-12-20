@@ -18653,6 +18653,18 @@ fn main() {
             })
         };
 
+        // 잠금 해제 확인은 짧게 재시도한다. 병렬 테스트가 fork한 자식 프로세스가
+        // 잠금 fd를 상속하면 Build drop 뒤에도 자식 종료까지 공유 잠금이 남을 수 있다.
+        let wait_lock_released = |dir: &Path, name: &str| -> bool {
+            for _ in 0..100 {
+                if try_lock_cache_for_delete(dir, std::ffi::OsStr::new(name)).unwrap().is_some() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            false
+        };
+
         // 1. A-NB1 + B-NB2: Partial `parse_ctx_v_<cver>` self-heal EVEN when directory exists AND `.pkl` already holds BOTH keys!
         let cd_partial = dir.join("cd_partial");
         fs::create_dir_all(&cd_partial).unwrap();
@@ -18933,7 +18945,7 @@ fn main() {
         );
         drop(b_nocd_wr);
         assert!(
-            try_lock_cache_for_delete(&nocd_lock_dir, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_some(),
+            wait_lock_released(&nocd_lock_dir, &ctx_sub),
             "dropping Build must release shared use_lock"
         );
 
@@ -18959,7 +18971,7 @@ fn main() {
         );
         drop(b_nocd_custom);
         assert!(
-            try_lock_cache_for_delete(&nocd_lock_dir2, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_some(),
+            wait_lock_released(&nocd_lock_dir2, &ctx_sub),
             "dropping Build must release non-versioned explicit shared use_lock"
         );
 
