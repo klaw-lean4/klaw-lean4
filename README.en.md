@@ -87,6 +87,13 @@
   <img src="assets/proof-flow-light.svg" alt="Deterministic Verification Pipeline" width="100%" />
 </picture>
 
+### Corpus Summary
+
+| Verification Corpus | Scale | Round-Trip · Citations · IR | Structural · Conflict Indicators | Lean 4 Kernel Audit |
+|---|---|---|---|---|
+| **Statutes &amp; Administrative Rules (`law` + `admrul`)** | **29,512** | Round-trip **206,511 / 206,511** (100.000%)<br>Valid citations **1,094,422 / 1,120,717** (97.65%)<br>Sentence/item IR **2,595,333 / 2,681,591** (96.78%) | Structural signals (A) **16,854**<br>Conflict candidates **65** · Resolved **2,071**<br>Numeric conflicts **0** · Definition conflicts **27**<br>Unfulfilled delegation (M) **1,621** · Reservation candidates **87,220** | Axiom audit **350,952 declarations** passed |
+| **Local Ordinances (`ordin`)** | **162,348** | Round-trip **2,467,327 / 2,467,327** (100.000%)<br>Valid citations **1,621,916 / 1,677,620** (96.68%)<br>Sentence/item IR **8,261,367 / 8,513,861** (97.03%) | Structural signals (A) **145,307**<br>Conflict candidates **179** · Resolved **2,088**<br>Numeric conflicts **11** · Definition conflicts **60**<br>Unfulfilled delegation (M) **0** · Reservation candidates **261,103** | Axiom audit **1,346,799 declarations** passed (sum across runs) |
+
 <details>
 <summary><b>Full Corpus Statistics & Build Record</b></summary>
 
@@ -116,6 +123,12 @@ Input snapshot: **2026-12-09** · Corpus reanalysis completed: **2026-12-12**
 
 Unfulfilled delegation and statutory-reservation counts are mechanical candidates, not legal defects. Lean audit declarations are summed across build executions. Full code verification (`scripts/check.sh`) does not reanalyze the corpus and is recorded separately.
 <!-- AUTO_CORPUS_REPORT_END -->
+
+<details>
+<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (2,071 resolved pairs)</b></summary>
+
+The next corpus reanalysis fills this with the breakdown via `klaw-tools readme-sync corpus`.
+</details>
 
 > [!NOTE]
 > The figures below are as of the 2026-12-12 corpus reanalysis. The top badge `350,952` reflects statutes &amp; administrative rules, while `1,697,751` adds `1,346,799` across sharded ordinance runs. The 495-item gap between analyzed statutes &amp; administrative rules (`29,512`) and catalog items (`30,007` = `5,640` + `24,367`) reflects duplicate-ID skips (`duplicate_skipped`) prior to `kind:id` separation (`#410`); for local ordinances, all `162,348` available body XMLs out of `162,349` catalog items (1 unavailable from API) are norm-analyzed without double-counting the `5,640` parent statutes loaded as `--context`.

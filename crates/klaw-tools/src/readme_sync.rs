@@ -1590,7 +1590,7 @@ fn plan_ko_corpus(
     let int_rx = Regex::new(r"(?m)^\| \*\*법령·행정규칙 통합 .*?$").expect("valid regex");
     let ord_rx = Regex::new(r"(?m)^\| \*\*자치법규 전체 .*?$").expect("valid regex");
     let details_rx = Regex::new(
-        r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역)",
+        r"<details>\n<summary><b>(?:통합 코퍼스\(|전체 코퍼스의 논리·배타 조건 해소 세부 내역|법령·행정규칙의 논리·배타 조건 해소 세부 내역)",
     )
     .expect("valid regex");
     let badge_rx =
@@ -1656,7 +1656,7 @@ fn plan_ko_corpus(
         .map(|(ko, _, c)| format!("- `{ko}`: **{}건**\n", fmt_comma(*c)))
         .collect();
     let details = format!(
-        "<details>\n<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 ({}건)</b></summary>\n\n{bullets}\n</details>",
+        "<details>\n<summary><b>법령·행정규칙의 논리·배타 조건 해소 세부 내역 ({}건)</b></summary>\n\n{bullets}\n</details>",
         fmt_comma(total_res)
     );
     // 낡은 블록이 남지 않게 중복된 자동 블록도 모두 바꾼다.
@@ -3322,7 +3322,7 @@ mod tests {
         assert!(got.contains("<!-- AUTO_BUILD_DATE -->2020-01-01<!-- /AUTO_BUILD_DATE -->"));
         assert!(got.contains("| **법령·행정규칙 통합 (`law` + `admrul`)** | **15건** |"));
         assert!(got.contains("| **자치법규 전체 (`ordin`)** | **5건** |"));
-        assert!(got.contains("전체 코퍼스의 논리·배타 조건 해소 세부 내역 (2건)"));
+        assert!(got.contains("법령·행정규칙의 논리·배타 조건 해소 세부 내역 (2건)"));
         assert!(got.contains("Axioms_Audited-12-blueviolet.svg"));
         assert!(got.contains("> [!WARNING]\n> keep warning"));
         assert!(got.contains("입력 스냅샷: **2026-12-09** · 코퍼스 재분석 완료: **2026-12-12**"));
@@ -4040,6 +4040,94 @@ mod tests {
             ko_got,
             fs::read_to_string(&ko_path).unwrap(),
             "regenerating the same KO fixture must leave an empty diff"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_readmes_have_resolution_details_slot_and_roundtrip_1031() {
+        // #1031: 실제 README.md·README.en.md에 해소 세부 내역 슬롯이 있어야 하고,
+        // 합성 입력으로 재생성하면 슬롯이 세부 내역으로 채워지고 다시 실행하면 diff가 비어 있어야 한다.
+        let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = fs::read_to_string(repo.join("README.md")).unwrap();
+        let en = fs::read_to_string(repo.join("README.en.md")).unwrap();
+        assert!(
+            ko.contains("<summary><b>법령·행정규칙의 논리·배타 조건 해소 세부 내역"),
+            "KO README is missing the resolution details slot"
+        );
+        assert!(
+            en.contains("<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules"),
+            "EN README is missing the resolution details slot"
+        );
+
+        // 슬롯 총합은 생성기가 채우는 법령·행정규칙(law) 범위 해소 쌍 수와 같아야 한다.
+        // 자치법규 해소 쌍까지 더한 전체 합계를 적으면 다음 재분석에서 조용히 교체된다(INV-02).
+        fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+            let rest = text
+                .split_once(start)
+                .unwrap_or_else(|| panic!("missing marker: {start}"))
+                .1;
+            rest.split_once(end)
+                .unwrap_or_else(|| panic!("missing end marker: {end}"))
+                .0
+        }
+        let ko_law_row = ko
+            .lines()
+            .find(|l| l.contains("**법령·행정규칙 통합"))
+            .expect("KO law summary row");
+        assert_eq!(
+            between(&ko, "해소 세부 내역 (", "건)"),
+            between(ko_law_row, "해소 **", "**"),
+            "KO details slot total must equal the law-scope resolved count"
+        );
+        let en_law_row = en
+            .lines()
+            .find(|l| l.contains("**Statutes &amp; Administrative Rules"))
+            .expect("EN law summary row");
+        assert_eq!(
+            between(&en, "for Statutes &amp; Rules (", " resolved pairs)"),
+            between(en_law_row, "Resolved **", "**"),
+            "EN details slot total must equal the law-scope resolved count"
+        );
+        // 플레이스홀더가 인용하는 명령은 실재해야 한다(INV-09): readme-sync는 klaw-tools 하위 명령이다.
+        assert!(
+            !ko.contains("klaw-gov readme-sync") && !en.contains("klaw-gov readme-sync"),
+            "placeholder must not cite the non-existent klaw-gov readme-sync command"
+        );
+
+        let root = temp_dir("1031-roundtrip");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+
+        let ko_path = root.join("README.md");
+        fs::copy(repo.join("README.md"), &ko_path).unwrap();
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let ko_got = fs::read_to_string(&ko_path).unwrap();
+        assert!(
+            ko_got.contains("법령·행정규칙의 논리·배타 조건 해소 세부 내역 (2건)"),
+            "KO details slot was not filled by sync"
+        );
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            ko_got,
+            fs::read_to_string(&ko_path).unwrap(),
+            "regenerating the real KO README must leave an empty diff"
+        );
+
+        let en_path = root.join("README.en.md");
+        fs::copy(repo.join("README.en.md"), &en_path).unwrap();
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let en_got = fs::read_to_string(&en_path).unwrap();
+        assert!(
+            en_got.contains("Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (2 resolved pairs)"),
+            "EN details slot was not filled by sync"
+        );
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            en_got,
+            fs::read_to_string(&en_path).unwrap(),
+            "regenerating the real EN README must leave an empty diff"
         );
         let _ = fs::remove_dir_all(&root);
     }
