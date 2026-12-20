@@ -474,7 +474,7 @@ type BaseLoaded = (
     (String, String),
 );
 
-fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
+fn load_one_base(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
     let sp = base.join("state.json");
     if !sp.is_file() {
         return Err(format!(
@@ -549,7 +549,7 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
     if pc.is_file() {
         let pc_s = pc.to_string_lossy().into_owned();
         if let Ok(refs) = pickle::scan(&pc_s) {
-            let _ = pickle::stream_entries(&pc_s, &refs, &|v| v == parse_ver, &mut |k, v| {
+            let _ = pickle::stream_entries(&pc_s, &refs, &|v| v == ctx_ver, &mut |k, v| {
                 if let (PV::Str(sha), PV::Tuple(t)) = (&k, &v) {
                     if t.len() == 3 {
                         let name = match &t[1] {
@@ -620,14 +620,17 @@ fn load_one_base(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded
     Ok((st.edges, meta, own, base_args))
 }
 
-pub fn load_bases(base: &Path, parse_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
+/// `ctx_ver` 는 `_parse_cache.pkl` 헤더 검증용 문맥 버전이다 (#1053).
+/// `.pkl` 은 문맥 골격 전용이라 raw 버전이 아닌 `parse_ctx_ver` 로 검증하고,
+/// 불일치하면 캐시를 버리고 XML 메타를 다시 파싱한다(fail-closed).
+pub fn load_bases(base: &Path, ctx_ver: &str, jobs: usize) -> Result<BaseLoaded, String> {
     let mut edges_set: BTreeSet<(String, String)> = BTreeSet::new();
     let mut meta: BTreeMap<String, SliceLawMeta> = BTreeMap::new();
     let mut own: BTreeSet<String> = BTreeSet::new();
     let mut base_args: Option<(String, String)> = None;
 
     for b in shard_bases(base)? {
-        let (e, m, o, g) = load_one_base(&b, parse_ver, jobs)?;
+        let (e, m, o, g) = load_one_base(&b, ctx_ver, jobs)?;
         if let Some(prev) = &base_args {
             if prev != &g {
                 return Err(format!(
@@ -758,7 +761,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
     let jobs_eff = crate::effective_total_jobs(jobs_n).max(1) as usize;
     let base_p = Path::new(&base_s);
     let (edges, meta, own, (base_date, base_detc)) =
-        match load_bases(base_p, crate::PARSE_CACHE_VER_BASE, jobs_eff) {
+        match load_bases(base_p, crate::PARSE_CTX_VER_BASE, jobs_eff) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("klaw-build slice: {e}");
