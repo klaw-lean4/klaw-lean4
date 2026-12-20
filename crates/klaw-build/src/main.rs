@@ -18941,6 +18941,151 @@ fn main() {
     }
 
     #[test]
+    fn b2_local_scope_plain_fn_ref_tracking_inv10() {
+        use super::buildsig;
+        // #1060 B-2 양성 대조(5종): 블록·루프·클로저 스코프 안에 동명 지역 바인딩이 있어도
+        // 스코프 밖 plain `fn` 참조(`let f = helper; f()`)는 같은 파일 `fn helper` 를 추적해야 한다.
+        // 5종 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let pos_pairs: [(&str, &str); 5] = [
+            // (1) `if let`: 바인딩은 then-블록에만 가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() }",
+            ),
+            // (2) 내부 블록 `let`.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() }",
+            ),
+            // (3) `for`: 바인딩은 루프 본문에만 가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() }",
+            ),
+            // (4) `while let`: 바인딩은 루프 본문에만 가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() }",
+            ),
+            // (5) 클로저 `|helper|`: 매개변수는 클로저 본문에만 가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "out-of-scope plain fn reference must rotate with same-file fn helper: {a}"
+            );
+        }
+
+        // 음성 대조: 바인딩이 실제로 가리는 스코프 안의 plain 참조는 계속 억제(같은 이름 fn 변경에 무회전).
+        let neg_pairs: [(&str, &str); 6] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper + 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; helper + 1 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { let helper = 5u32; helper + 1 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in 0..3u32 { s += helper; } s }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in 0..3u32 { s += helper; } s }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { let mut s = 0u32; while let Some(helper) = x.next() { s += helper; } s }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { let mut s = 0u32; while let Some(helper) = x.next() { s += helper; } s }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; c(0) }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; c(0) }",
+            ),
+            // match 갈래 패턴 바인딩도 해당 갈래 본문에만 가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { match x { Some(helper) => helper + 1, None => 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { match x { Some(helper) => helper + 1, None => 0 } }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "in-scope shadowed plain reference must not pull in same-named fn: {a}"
+            );
+        }
+
+        // 스코프 경계: 초기화 식·else 블록·iter 식·match 갈래 밖은 바인딩이 보이지 않으므로 같은 이름 fn 을 추적한다.
+        let boundary_pairs: [(&str, &str); 5] = [
+            // `let` 바인딩은 초기화 식 이후부터 가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let helper = { let g = helper; g() }; helper }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let helper = { let g = helper; g() }; helper }",
+            ),
+            // `if let` 바인딩은 else 블록에 비가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
+            ),
+            // `for` 패턴 바인딩은 iter 식에 비가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
+            ),
+            // `while let` 패턴 바인딩은 조건식(scrutinee)에 비가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
+            ),
+            // match 갈래 패턴 바인딩은 갈래 밖에 비가시.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { (match x { Some(helper) => helper, None => 0 }) + { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { (match x { Some(helper) => helper, None => 0 }) + { let f = helper; f() } }",
+            ),
+        ];
+        for (a, b) in boundary_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "scope boundary: binding must not hide same-file fn outside its scope: {a}"
+            );
+        }
+
+        // 무관 함수 변경 불변: 5종 패턴 각각에서 무관한 같은 파일 fn 변경은 추출을 회전시키지 않는다.
+        let unrelated_pairs: [(&str, &str); 5] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) } fn unrelated() -> u32 { 10 }",
+            ),
+        ];
+        for (a, b) in unrelated_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unrelated fn change must not rotate main_fn extract: {a}"
+            );
+        }
+    }
+
+    #[test]
     fn b5_files_sha_requires_full_meta_axes_and_rejects_missing_meta_row() {
         let dir = mk_temp_dir("b5_files_sha_axes");
         let xml = dir.join("law.xml");

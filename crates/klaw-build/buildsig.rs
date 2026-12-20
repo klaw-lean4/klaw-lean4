@@ -2073,6 +2073,7 @@ fn collect_pattern_bindings(
             && t.text != "_"
             && !is_rust_keyword(t.text)
             && !non_fn_def_names.contains(t.text)
+            && !t.text.chars().next().is_some_and(|c| c.is_uppercase())
         {
             let prev_colons = idx > 0 && toks[idx - 1].is_punct("::");
             let next_colons = toks.get(idx + 1).is_some_and(|n| n.is_punct("::"));
@@ -2092,19 +2093,372 @@ fn collect_pattern_bindings(
     }
 }
 
-/// 함수 정의 토큰 구간 `start..end` 안에서 선언되는 매개변수·`let`·`for`·클로저 바인딩의
-/// 이름 집합과 선언 위치 집합을 구한다.
+/// 함수 본체 안에서 새로 도입되는 지역 바인딩 하나와, 그 바인딩이 참조를 가리는 토큰 구간
+/// `[from, to)` (함수 정의 `start..end` 기준의 절대 토큰 인덱스).
+/// #1060 B-2: 함수 전체를 평탄 집합으로 취급하면 블록 밖·선언 이전의 동명 plain `fn` 참조까지
+/// 섀도로 오인해 누락하므로, 렉시컬 스코프로 가시 구간을 한정한다.
+#[derive(Debug, Clone)]
+struct LocalBinding {
+    name: String,
+    from: usize,
+    to: usize,
+}
+
+/// 패턴 `toks[pat_start..pat_end]` 의 바인딩을 가시 구간 `[from, to)` 으로 기록한다.
+/// 선언 위치는 가시 구간과 무관하게 `positions` 에 남겨 참조 스캔에서 선언 식별자를 건너뛴다.
+#[allow(clippy::too_many_arguments)]
+fn push_scoped_pattern_bindings(
+    toks: &[RustTok<'_>],
+    pat_start: usize,
+    pat_end: usize,
+    non_fn_def_names: &std::collections::BTreeSet<&str>,
+    from: usize,
+    to: usize,
+    bindings: &mut Vec<LocalBinding>,
+    positions: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut names = std::collections::BTreeSet::new();
+    let mut pos = std::collections::BTreeSet::new();
+    collect_pattern_bindings(
+        toks,
+        pat_start,
+        pat_end,
+        non_fn_def_names,
+        &mut names,
+        &mut pos,
+    );
+    positions.extend(pos);
+    if from < to {
+        for name in names {
+            bindings.push(LocalBinding { name, from, to });
+        }
+    }
+}
+
+/// 함수 시그니처 닫힘 `)` 뒤에서 본문 여는 `{` 를 찾는다.
+/// 각괄호 `<...>` 안 const 식 `{ ... }` 와 괄호·대괄호 안의 중괄호는 본문이 아니다.
+fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<usize> {
+    let mut k = from;
+    let mut angle = 0i32;
+    let mut brace_in_angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    while k < end {
+        let t = &toks[k];
+        if brace_in_angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle += 1;
+            } else if t.is_punct("}") {
+                brace_in_angle -= 1;
+            }
+        } else if paren > 0 || bracket > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            }
+        } else if angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle = 1;
+            } else if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") || t.is_punct(">=") {
+                angle -= 1;
+            } else if t.is_punct(">>") || t.is_punct(">>=") {
+                angle = (angle - 2).max(0);
+            }
+        } else if t.is_punct("<") {
+            angle += 1;
+        } else if t.is_punct("<<") {
+            angle += 2;
+        } else if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("{") {
+            return Some(k);
+        } else if t.is_punct(";") {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 제어식(`if`/`while`/`for`/`match`) 뒤에서 최상위 여는 `{` 를 찾는다.
+fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if paren == 0 && bracket == 0 && t.is_punct("{") {
+            return Some(k);
+        } else if paren == 0 && bracket == 0 && t.is_punct(";") {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `for` 패턴 시작 뒤 최상위 `in` 키워드 위치를 찾는다.
+fn find_for_in(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            if brace == 0 {
+                break;
+            }
+            brace -= 1;
+        }
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_ident("in") {
+                return Some(k);
+            }
+            if t.is_punct(";") {
+                break;
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `let` 문 초기화 식(`from` 은 `=` 또는 `;`)을 지나 최상위 종료 `;` 를 찾는다.
+/// 같은 블록의 닫힘 `}` 까지 못 찾으면 `None`.
+fn find_stmt_semicolon(
+    toks: &[RustTok<'_>],
+    from: usize,
+    block_end: usize,
+    limit: usize,
+) -> Option<usize> {
+    let mut d = 0i32;
+    let mut k = from;
+    let stop = block_end.min(limit);
+    while k < stop {
+        let t = &toks[k];
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            d += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            if d == 0 {
+                return None;
+            }
+            d -= 1;
+        } else if d == 0 && t.is_punct(";") {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 클로저 매개변수 닫힘 `|` 뒤 본문 식이 끝나는 토큰 위치(배타)를 구한다.
+/// 본문 블록 `{ ... }`·`match`/`if` 블록은 중괄호 깊이로, 식 본문은 최상위 `,`/`;`/닫힘 구분자로 끝낸다.
+fn closure_body_end(toks: &[RustTok<'_>], from: usize, limit: usize) -> usize {
+    let mut d = 0i32;
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            d += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            if d == 0 {
+                return k;
+            }
+            d -= 1;
+        } else if d == 0 && (t.is_punct(",") || t.is_punct(";")) {
+            return k;
+        }
+        k += 1;
+    }
+    limit
+}
+
+/// `let` 토큰이 `if let`/`while let`/조건 체인(`&& let`)의 일부인지 판정한다.
+fn is_condition_let_token(toks: &[RustTok<'_>], i: usize) -> bool {
+    i > 0 && matches!(toks[i - 1].text, "if" | "while" | "&&")
+}
+
+/// `|` 토큰이 클로저 매개변수 목록의 시작인지 판정한다(이항 비트 OR `a | b` 와 구분).
+fn is_closure_param_open(toks: &[RustTok<'_>], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    matches!(
+        toks[i - 1].text,
+        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "[" | ":" | "&&" | "||"
+    )
+}
+
+/// `match` 갈래(`arms_start..arms_end`)의 패턴 바인딩을 갈래 본문 구간으로 기록한다.
+fn collect_match_arm_bindings(
+    toks: &[RustTok<'_>],
+    arms_start: usize,
+    arms_end: usize,
+    non_fn_def_names: &std::collections::BTreeSet<&str>,
+    close_brace: &dyn Fn(usize) -> Option<usize>,
+    bindings: &mut Vec<LocalBinding>,
+    positions: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut j = arms_start;
+    while j < arms_end {
+        if toks[j].is_punct(",") {
+            j += 1;
+            continue;
+        }
+        let arm_start = j;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut guard_start = None;
+        let mut arrow = None;
+        let mut k = j;
+        while k < arms_end {
+            let t = &toks[k];
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if t.is_punct("{") {
+                brace += 1;
+            } else if t.is_punct("}") {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            if paren == 0 && bracket == 0 && brace == 0 {
+                if t.is_punct("=>") {
+                    arrow = Some(k);
+                    break;
+                }
+                if t.is_ident("if") && guard_start.is_none() {
+                    guard_start = Some(k);
+                }
+            }
+            k += 1;
+        }
+        let Some(arrow_idx) = arrow else {
+            break;
+        };
+        let pat_end = guard_start.unwrap_or(arrow_idx);
+        let body_start = arrow_idx + 1;
+        if body_start >= arms_end {
+            break;
+        }
+        let body_end = if toks[body_start].is_punct("{") {
+            close_brace(body_start)
+                .map(|c| (c + 1).min(arms_end))
+                .unwrap_or(arms_end)
+        } else {
+            let mut d = 0i32;
+            let mut m = body_start;
+            while m < arms_end {
+                let tm = &toks[m];
+                if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                    d += 1;
+                } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && tm.is_punct(",") {
+                    break;
+                }
+                m += 1;
+            }
+            m
+        };
+        push_scoped_pattern_bindings(
+            toks,
+            arm_start,
+            pat_end,
+            non_fn_def_names,
+            body_start,
+            body_end,
+            bindings,
+            positions,
+        );
+        j = body_end;
+        if j < arms_end && toks[j].is_punct(",") {
+            j += 1;
+        }
+    }
+}
+
+/// 함수 정의 토큰 구간 `start..end` 안에서 선언되는 매개변수·`let`·`for`·`if let`·`while let`·
+/// `match` 갈래·클로저 바인딩을 렉시컬 스코프와 함께 수집한다(#1060 B-2).
+///
+/// 반환값:
+/// - 첫째: 각 지역 바인딩의 이름과 가시 토큰 구간 `[from, to)`.
+/// - 둘째: 바인딩 선언 위치 토큰 인덱스(선언 식별자 자신을 참조로 오인하지 않기 위한 스킵 집합).
 fn collect_fn_local_bindings(
     toks: &[RustTok<'_>],
     start: usize,
     end: usize,
     non_fn_def_names: &std::collections::BTreeSet<&str>,
 ) -> (
-    std::collections::BTreeSet<String>,
+    Vec<LocalBinding>,
     std::collections::BTreeSet<usize>,
 ) {
-    let mut names = std::collections::BTreeSet::new();
-    let mut positions = std::collections::BTreeSet::new();
+    let mut bindings: Vec<LocalBinding> = Vec::new();
+    let mut positions: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+
+    // 구간 안 여는 `{` 에 대응하는 닫는 `}` 인덱스.
+    let mut close_of = vec![usize::MAX; end.saturating_sub(start)];
+    let mut close_stack: Vec<usize> = Vec::new();
+    for k in start..end {
+        if toks[k].is_punct("{") {
+            close_stack.push(k);
+        } else if toks[k].is_punct("}") {
+            if let Some(o) = close_stack.pop() {
+                close_of[o - start] = k;
+            }
+        }
+    }
+    let close_brace = |open: usize| -> Option<usize> {
+        if open >= start && open < end {
+            let c = close_of[open - start];
+            if c != usize::MAX {
+                return Some(c);
+            }
+        }
+        None
+    };
+
     // 1. 시그니처 `fn name<...>( params )` 매개변수 수집.
     let mut fn_kw = None;
     for k in start..end {
@@ -2113,7 +2467,7 @@ fn collect_fn_local_bindings(
             break;
         }
     }
-    let mut body_start = start;
+    let mut body_braces: Option<(usize, usize)> = None;
     if let Some(fk) = fn_kw {
         let mut k = fk + 2;
         let mut angle = 0i32;
@@ -2163,7 +2517,16 @@ fn collect_fn_local_bindings(
             k += 1;
         }
         if let (Some(po), Some(pc)) = (param_open, param_close) {
-            body_start = pc + 1;
+            let body_open = find_fn_body_brace(toks, pc + 1, end);
+            let body_close = body_open.and_then(close_brace);
+            if let (Some(o), Some(c)) = (body_open, body_close) {
+                body_braces = Some((o, c));
+            }
+            // 매개변수는 함수 본문에만 가시다(시그니처·반환형에서는 비가시).
+            let (p_from, p_to) = match body_braces {
+                Some((o, c)) => (o + 1, c),
+                None => (end, end),
+            };
             let mut paren = 0i32;
             let mut bracket = 0i32;
             let mut brace = 0i32;
@@ -2193,12 +2556,14 @@ fn collect_fn_local_bindings(
                     } else if ang > 0 && (t.is_punct(">>") || t.is_punct(">>=")) {
                         ang = (ang - 2).max(0);
                     } else if ang == 0 && t.is_punct(",") {
-                        collect_pattern_bindings(
+                        push_scoped_pattern_bindings(
                             toks,
                             seg,
                             m,
                             non_fn_def_names,
-                            &mut names,
+                            p_from,
+                            p_to,
+                            &mut bindings,
                             &mut positions,
                         );
                         seg = m + 1;
@@ -2206,29 +2571,54 @@ fn collect_fn_local_bindings(
                 }
             }
             if seg < pc {
-                collect_pattern_bindings(
+                push_scoped_pattern_bindings(
                     toks,
                     seg,
                     pc,
                     non_fn_def_names,
-                    &mut names,
+                    p_from,
+                    p_to,
+                    &mut bindings,
                     &mut positions,
                 );
             }
         }
     }
-    // 2. 본문 `let pat = ...`, `for pat in ...`, 클로저 `|pat1, pat2|` 수집.
-    let mut i = body_start;
-    while i < end {
-        if toks[i].is_ident("let") {
+
+    let (body_open, body_close) = match body_braces {
+        Some((o, c)) => (o, c),
+        None => return (bindings, positions),
+    };
+
+    // 2. 본문 스캔: 블록 중첩을 추적하며 각 바인딩의 렉시컬 스코프를 정한다.
+    let mut block_stack: Vec<usize> = vec![body_open];
+    let mut i = body_open + 1;
+    while i < body_close {
+        let t = &toks[i];
+        if t.is_punct("{") {
+            block_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if t.is_punct("}") {
+            block_stack.pop();
+            i += 1;
+            continue;
+        }
+        let cur_block_end = block_stack
+            .last()
+            .and_then(|&o| close_brace(o))
+            .unwrap_or(body_close);
+
+        // `let pat ...;` — 바인딩은 초기화 식 이후(`;` 다음)부터 둘러싼 블록 끝까지 가시.
+        if t.is_ident("let") && !is_condition_let_token(toks, i) {
             let pat_s = i + 1;
             let mut m = pat_s;
             let mut d = 0i32;
-            while m < end {
+            while m < body_close {
                 if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
                     d += 1;
-                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}")
-                {
+                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}") {
                     if d == 0 {
                         break;
                     }
@@ -2238,68 +2628,108 @@ fn collect_fn_local_bindings(
                 }
                 m += 1;
             }
-            collect_pattern_bindings(
+            let stmt_end = if m < body_close {
+                find_stmt_semicolon(toks, m, cur_block_end, body_close)
+            } else {
+                None
+            };
+            let from = stmt_end.map(|s| s + 1).unwrap_or(cur_block_end);
+            push_scoped_pattern_bindings(
                 toks,
                 pat_s,
                 m,
                 non_fn_def_names,
-                &mut names,
+                from,
+                cur_block_end,
+                &mut bindings,
                 &mut positions,
             );
-            i = m;
+            i = m.saturating_add(1);
             continue;
         }
-        if toks[i].is_ident("for") && !toks.get(i + 1).is_some_and(|n| n.is_punct("<")) {
-            let pat_s = i + 1;
-            let mut m = pat_s;
-            let mut d = 0i32;
-            let mut found_in = false;
-            while m < end {
-                if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
-                    d += 1;
-                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}")
-                {
-                    if d == 0 {
-                        break;
+
+        // `for pat in iter { ... }` — pat 는 루프 본문에만 가시(iter 식에는 비가시).
+        if t.is_ident("for") && !toks.get(i + 1).is_some_and(|n| n.is_punct("<")) {
+            if let Some(in_idx) = find_for_in(toks, i + 1, body_close) {
+                if let Some(loop_open) = find_control_block_open(toks, in_idx + 1, body_close) {
+                    if let Some(loop_close) = close_brace(loop_open) {
+                        push_scoped_pattern_bindings(
+                            toks,
+                            i + 1,
+                            in_idx,
+                            non_fn_def_names,
+                            loop_open + 1,
+                            loop_close,
+                            &mut bindings,
+                            &mut positions,
+                        );
                     }
-                    d -= 1;
-                } else if d == 0 && toks[m].is_ident("in") {
-                    found_in = true;
-                    break;
-                } else if d == 0 && toks[m].is_punct(";") {
-                    break;
                 }
-                m += 1;
-            }
-            if found_in {
-                collect_pattern_bindings(
-                    toks,
-                    pat_s,
-                    m,
-                    non_fn_def_names,
-                    &mut names,
-                    &mut positions,
-                );
-                i = m + 1;
+                i += 1;
                 continue;
             }
         }
-        if toks[i].is_punct("|")
-            && (i == body_start
-                || matches!(
-                    toks[i - 1].text,
-                    "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "["
-                ))
-        {
+
+        // `if let`/`while let`(및 `&& let` 체인) — 바인딩은 then/루프 본문에만 가시.
+        if t.is_ident("if") || t.is_ident("while") {
+            if let Some(then_open) = find_control_block_open(toks, i + 1, body_close) {
+                if let Some(then_close) = close_brace(then_open) {
+                    let mut j = i + 1;
+                    while j < then_open {
+                        if toks[j].is_ident("let") {
+                            let pat_s = j + 1;
+                            let mut m = pat_s;
+                            let mut d = 0i32;
+                            while m < then_open {
+                                if toks[m].is_punct("(")
+                                    || toks[m].is_punct("[")
+                                    || toks[m].is_punct("{")
+                                {
+                                    d += 1;
+                                } else if toks[m].is_punct(")")
+                                    || toks[m].is_punct("]")
+                                    || toks[m].is_punct("}")
+                                {
+                                    if d == 0 {
+                                        break;
+                                    }
+                                    d -= 1;
+                                } else if d == 0 && toks[m].is_punct("=") {
+                                    break;
+                                }
+                                m += 1;
+                            }
+                            push_scoped_pattern_bindings(
+                                toks,
+                                pat_s,
+                                m,
+                                non_fn_def_names,
+                                then_open + 1,
+                                then_close,
+                                &mut bindings,
+                                &mut positions,
+                            );
+                            j = m + 1;
+                            continue;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 클로저 `|pat1, pat2| body` — 매개변수는 클로저 본문에만 가시.
+        if t.is_punct("|") && is_closure_param_open(toks, i) {
             let pat_s = i + 1;
             let mut m = pat_s;
             let mut d = 0i32;
             let mut close_bar = None;
-            while m < end {
+            while m < body_close {
                 if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
                     d += 1;
-                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}")
-                {
+                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}") {
                     if d == 0 {
                         break;
                     }
@@ -2313,6 +2743,8 @@ fn collect_fn_local_bindings(
                 m += 1;
             }
             if let Some(cb) = close_bar {
+                let body_from = cb + 1;
+                let body_to = closure_body_end(toks, body_from, cur_block_end);
                 let mut seg = pat_s;
                 let mut pd = 0i32;
                 for p in pat_s..cb {
@@ -2324,34 +2756,58 @@ fn collect_fn_local_bindings(
                     {
                         pd = (pd - 1).max(0);
                     } else if pd == 0 && toks[p].is_punct(",") {
-                        collect_pattern_bindings(
+                        push_scoped_pattern_bindings(
                             toks,
                             seg,
                             p,
                             non_fn_def_names,
-                            &mut names,
+                            body_from,
+                            body_to,
+                            &mut bindings,
                             &mut positions,
                         );
                         seg = p + 1;
                     }
                 }
                 if seg < cb {
-                    collect_pattern_bindings(
+                    push_scoped_pattern_bindings(
                         toks,
                         seg,
                         cb,
                         non_fn_def_names,
-                        &mut names,
+                        body_from,
+                        body_to,
+                        &mut bindings,
                         &mut positions,
                     );
                 }
-                i = cb + 1;
+                i += 1;
                 continue;
             }
         }
+
+        // `match scrutinee { Pat => body, ... }` — 갈래 패턴 바인딩은 해당 갈래 본문에만 가시.
+        if t.is_ident("match") {
+            if let Some(m_open) = find_control_block_open(toks, i + 1, body_close) {
+                if let Some(m_close) = close_brace(m_open) {
+                    collect_match_arm_bindings(
+                        toks,
+                        m_open + 1,
+                        m_close,
+                        non_fn_def_names,
+                        &close_brace,
+                        &mut bindings,
+                        &mut positions,
+                    );
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         i += 1;
     }
-    (names, positions)
+    (bindings, positions)
 }
 
 /// `::` 직전 토큰 인덱스 `before_colons_idx` 가 같은 파일 로컬 모듈·타입·`Self`/`self`/`super`/`crate`
@@ -2606,13 +3062,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
         while let Some(def_idx) = queue.pop() {
             let (start, end, def_kind) =
                 (defs[def_idx].start, defs[def_idx].end, defs[def_idx].kind);
-            let (local_var_names, local_binding_positions) = if def_kind == "fn" {
+            let (local_bindings, local_binding_positions) = if def_kind == "fn" {
                 collect_fn_local_bindings(&toks, start, end, &non_fn_def_names)
             } else {
-                (
-                    std::collections::BTreeSet::new(),
-                    std::collections::BTreeSet::new(),
-                )
+                (Vec::new(), std::collections::BTreeSet::new())
             };
             let mut brace_depth = 0i32;
             let mut paren_depth = 0i32;
@@ -2926,7 +3379,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 } else if !is_callee && !prev_is_dot {
                     // plain 참조: 비-fn 정의 전부 + 지역 변수로 가려지지 않은 같은 파일 fn 정의
                     // (`Cb { f: helper }`, `if b { helper } else { other }`, `match { _ => helper }`, `helper as fn()` 등).
-                    let shadowed_by_local = local_var_names.contains(t.text);
+                    // 섀도 판정은 함수 전체 평탄 집합이 아니라 렉시컬 스코프(선언 이후~블록 끝)로 한정한다(#1060 B-2).
+                    let shadowed_by_local = local_bindings
+                        .iter()
+                        .any(|b| b.name == t.text && idx >= b.from && idx < b.to);
                     for (cand_idx, cand) in defs.iter().enumerate() {
                         if candidate_names.contains(&cand.name.as_str())
                             && (cand.kind != "fn" || !shadowed_by_local)
