@@ -1764,11 +1764,9 @@ struct UseAliasTarget {
     target: String,
     roots: Vec<String>,
     /// 이 별칭을 도입한 `use` 를 둘러싼 중괄호 블록(여는 `{` 토큰 인덱스). 파일 루트는 `usize::MAX`.
-    /// 별칭은 이 스코프 안에서만 보인다(#1060 B-1: 다른 모듈·함수 안의 `use ... as helper` 가
-    /// 같은 파일의 `fn helper` 추적을 억제하지 않도록 한다).
+    /// Rust `use` 아이템은 선언 위치와 무관하게 블록 전체에 호이스팅되며,
+    /// 하위 인라인 `mod` 경계는 `use super::*;` / `use crate::*;` 등 재수입 없이는 넘지 않는다(#1060 B-1a, B-1b).
     scope: usize,
-    /// 도입한 `use` 키워드의 토큰 인덱스. 같은 블록 안에서는 선언 뒤부터 보인다.
-    decl_idx: usize,
 }
 
 #[derive(Default)]
@@ -1777,6 +1775,8 @@ struct RustUseIndex {
     aliases: BTreeMap<String, Vec<UseAliasTarget>>,
     /// `use EnumOrMod::*;` → 글롭 대상 이름 집합.
     globs: std::collections::BTreeSet<String>,
+    /// `(도입 블록 scope, 글롭 경로 세그먼트 목록)` — 예: `mod a { use super::*; }` → `(mod_a_open, ["super"])`.
+    scoped_globs: Vec<(usize, Vec<String>)>,
 }
 
 fn parse_use_tree(
@@ -1786,7 +1786,6 @@ fn parse_use_tree(
     prefix: &[String],
     out: &mut RustUseIndex,
     scope: usize,
-    decl_idx: usize,
 ) {
     // 최상위 `,` 로 분기들을 나눈다.
     let mut brace = 0i32;
@@ -1821,6 +1820,9 @@ fn parse_use_tree(
                 if let Some(last) = path.last() {
                     out.globs.insert(last.clone());
                 }
+                if !path.is_empty() {
+                    out.scoped_globs.push((scope, path.clone()));
+                }
                 handled_sub = true;
                 break;
             }
@@ -1838,7 +1840,7 @@ fn parse_use_tree(
                         }
                     }
                 }
-                parse_use_tree(toks, k + 1, close, &path, out, scope, decl_idx);
+                parse_use_tree(toks, k + 1, close, &path, out, scope);
                 handled_sub = true;
                 break;
             }
@@ -1872,7 +1874,6 @@ fn parse_use_tree(
                                     target,
                                     roots: path.clone(),
                                     scope,
-                                    decl_idx,
                                 });
                         }
                     }
@@ -1908,7 +1909,6 @@ fn parse_use_tree(
                     target,
                     roots: path,
                     scope,
-                    decl_idx,
                 });
             }
         }
@@ -1956,7 +1956,7 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 k += 1;
             }
             if k > tree_start {
-                parse_use_tree(toks, tree_start, k, &[], &mut out, scope, i);
+                parse_use_tree(toks, tree_start, k, &[], &mut out, scope);
             }
             i = (k + 1).min(toks.len());
             continue;
@@ -1966,45 +1966,277 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
     out
 }
 
-/// 각 토큰을 둘러싼 가장 안쪽 중괄호 블록의 여는 `{` 인덱스(파일 루트는 `usize::MAX`).
-fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> Vec<usize> {
-    let mut out = vec![usize::MAX; toks.len()];
-    let mut stack: Vec<usize> = Vec::new();
+struct RustBlockScopes {
+    /// 각 토큰을 둘러싼 가장 안쪽 중괄호 블록의 여는 `{` 인덱스(파일 루트는 `usize::MAX`).
+    enclosing_block: Vec<usize>,
+    /// 여는 `{` 토큰 인덱스가 인라인 `mod name { ... }` 블록이면 모듈 이름, 아니면 `None`.
+    mod_block_name: Vec<Option<String>>,
+    /// 각 토큰이 속한 가장 안쪽 인라인 `mod` 블록의 여는 `{` 인덱스(파일 루트 모듈은 `usize::MAX`).
+    enclosing_mod: Vec<usize>,
+}
+
+fn inline_mod_open_brace_name<'a>(toks: &[RustTok<'a>], open_idx: usize) -> Option<&'a str> {
+    if open_idx >= 2
+        && toks[open_idx - 2].is_ident("mod")
+        && toks[open_idx - 1].kind == RustTokKind::Ident
+        && rust_item_start(toks, open_idx - 2) <= find_block_header_start(toks, open_idx)
+    {
+        return Some(toks[open_idx - 1].text);
+    }
+    None
+}
+
+fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
+    let mut enclosing_block = vec![usize::MAX; toks.len()];
+    let mut mod_block_name = vec![None; toks.len()];
+    let mut enclosing_mod = vec![usize::MAX; toks.len()];
+    let mut block_stack: Vec<usize> = Vec::new();
+    let mut mod_stack: Vec<usize> = Vec::new();
     for (i, t) in toks.iter().enumerate() {
         if t.is_punct("}") {
-            stack.pop();
+            if let Some(popped) = block_stack.pop() {
+                if mod_stack.last().copied() == Some(popped) {
+                    mod_stack.pop();
+                }
+            }
         }
-        out[i] = stack.last().copied().unwrap_or(usize::MAX);
+        enclosing_block[i] = block_stack.last().copied().unwrap_or(usize::MAX);
+        enclosing_mod[i] = mod_stack.last().copied().unwrap_or(usize::MAX);
         if t.is_punct("{") {
-            stack.push(i);
+            if let Some(mname) = inline_mod_open_brace_name(toks, i) {
+                mod_block_name[i] = Some(mname.to_string());
+                mod_stack.push(i);
+            }
+            block_stack.push(i);
+        }
+    }
+    RustBlockScopes {
+        enclosing_block,
+        mod_block_name,
+        enclosing_mod,
+    }
+}
+
+fn scope_mod(scopes: &RustBlockScopes, scope: usize) -> usize {
+    if scope == usize::MAX || scopes.mod_block_name[scope].is_some() {
+        scope
+    } else {
+        scopes.enclosing_mod[scope]
+    }
+}
+
+/// `idx` 가 속한 동일 모듈 안에서 `target_scope` 가 `idx` 를 둘러싸고 있으면 가장 안쪽 블록부터의
+/// 중첩 홉 수(`0, 1, ...`)를 돌려준다. 인라인 `mod` 경계를 넘어야 하거나 다른 분기 블록이면 `None` 이다.
+/// Rust 블록 내부 `use` 는 블록 전체에 호이스팅되므로 선언 토큰 위치(`decl_idx < idx`)로 제한하지 않는다(#1060 B-1a, B-1b).
+fn lexical_hop_in_same_mod(
+    scopes: &RustBlockScopes,
+    target_scope: usize,
+    idx: usize,
+) -> Option<usize> {
+    let mut cur = scopes.enclosing_block[idx];
+    let mut hop = 0usize;
+    loop {
+        if cur == target_scope {
+            return Some(hop);
+        }
+        if cur == usize::MAX || scopes.mod_block_name[cur].is_some() {
+            return None;
+        }
+        cur = scopes.enclosing_block[cur];
+        hop += 1;
+    }
+}
+
+fn resolve_inline_mod_path(
+    scopes: &RustBlockScopes,
+    from_mod: usize,
+    segs: &[String],
+) -> Option<usize> {
+    if segs.is_empty() {
+        return Some(from_mod);
+    }
+    let mut cur_mod = from_mod;
+    let mut start_idx = 0usize;
+    if segs[0] == "crate" {
+        cur_mod = usize::MAX;
+        start_idx = 1;
+    } else if segs[0] == "self" {
+        start_idx = 1;
+    }
+    for seg in &segs[start_idx..] {
+        if seg == "self" {
+            continue;
+        } else if seg == "super" {
+            if cur_mod == usize::MAX {
+                return None;
+            }
+            cur_mod = scopes.enclosing_mod[cur_mod];
+        } else {
+            let child = scopes
+                .mod_block_name
+                .iter()
+                .enumerate()
+                .find(|&(open_i, name)| {
+                    name.as_deref() == Some(seg.as_str())
+                        && scopes.enclosing_mod[open_i] == cur_mod
+                })
+                .map(|(open_i, _)| open_i)?;
+            cur_mod = child;
+        }
+    }
+    Some(cur_mod)
+}
+
+fn follow_reexported_alias<'a>(
+    ut: &'a UseAliasTarget,
+    allow_suppress: bool,
+    scopes: &RustBlockScopes,
+    use_index: &'a RustUseIndex,
+    defs: &[RustDef],
+    out: &mut Vec<(&'a UseAliasTarget, bool)>,
+    depth: usize,
+) {
+    if depth >= 8 {
+        out.push((ut, allow_suppress));
+        return;
+    }
+    if ut.roots.len() >= 2 {
+        let from_mod = scope_mod(scopes, ut.scope);
+        if let Some(target_mod) =
+            resolve_inline_mod_path(scopes, from_mod, &ut.roots[..ut.roots.len() - 1])
+        {
+            let item_name = ut.roots[ut.roots.len() - 1].as_str();
+            let mod_aliases: Vec<&'a UseAliasTarget> = use_index
+                .aliases
+                .get(item_name)
+                .map(|v| v.iter().filter(|cand| cand.scope == target_mod).collect())
+                .unwrap_or_default();
+            if !mod_aliases.is_empty() {
+                let has_free = defs.iter().any(|d| {
+                    d.owner_types.is_empty()
+                        && d.owner_traits.is_empty()
+                        && d.name == item_name
+                        && scopes.enclosing_block[d.start] == target_mod
+                });
+                if has_free {
+                    out.push((ut, false));
+                }
+                for next_ut in mod_aliases {
+                    if !std::ptr::eq(ut, next_ut) {
+                        follow_reexported_alias(
+                            next_ut,
+                            allow_suppress && !has_free,
+                            scopes,
+                            use_index,
+                            defs,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+    out.push((ut, allow_suppress));
+}
+
+/// 참조 토큰 `idx` 에서 식별자 `ident` 에 실제로 적용되는 `(UseAliasTarget, 외부 별칭의 로컬 fn 억제 허용 여부)` 목록을 구한다.
+fn collect_active_use_targets<'a>(
+    ident: &str,
+    idx: usize,
+    scopes: &RustBlockScopes,
+    use_index: &'a RustUseIndex,
+    defs: &[RustDef],
+) -> Vec<(&'a UseAliasTarget, bool)> {
+    if let Some(targets) = use_index.aliases.get(ident) {
+        let mut min_hop: Option<usize> = None;
+        for ut in targets {
+            if let Some(h) = lexical_hop_in_same_mod(scopes, ut.scope, idx) {
+                min_hop = Some(min_hop.map_or(h, |cur| cur.min(h)));
+            }
+        }
+        if let Some(best) = min_hop {
+            let has_coexisting_or_inner = defs.iter().any(|d| {
+                d.owner_types.is_empty()
+                    && d.owner_traits.is_empty()
+                    && d.name == ident
+                    && lexical_hop_in_same_mod(scopes, scopes.enclosing_block[d.start], idx)
+                        .is_some_and(|dh| dh <= best)
+            });
+            let mut out = Vec::new();
+            for ut in targets {
+                if lexical_hop_in_same_mod(scopes, ut.scope, idx) == Some(best) {
+                    follow_reexported_alias(
+                        ut,
+                        !has_coexisting_or_inner,
+                        scopes,
+                        use_index,
+                        defs,
+                        &mut out,
+                        0,
+                    );
+                }
+            }
+            return out;
+        }
+    }
+
+    let has_same_mod_free = defs.iter().any(|d| {
+        d.owner_types.is_empty()
+            && d.owner_traits.is_empty()
+            && d.name == ident
+            && lexical_hop_in_same_mod(scopes, scopes.enclosing_block[d.start], idx).is_some()
+    });
+    if has_same_mod_free {
+        return Vec::new();
+    }
+
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut visited: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    visited.insert(scopes.enclosing_mod[idx]);
+    for (g_scope, g_path) in &use_index.scoped_globs {
+        if lexical_hop_in_same_mod(scopes, *g_scope, idx).is_some() {
+            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path) {
+                if visited.insert(tm) {
+                    queue.push_back(tm);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(m) = queue.pop_front() {
+        let mod_has_free = defs.iter().any(|d| {
+            d.owner_types.is_empty()
+                && d.owner_traits.is_empty()
+                && d.name == ident
+                && scopes.enclosing_block[d.start] == m
+        });
+        let mod_aliases: Vec<&'a UseAliasTarget> = use_index
+            .aliases
+            .get(ident)
+            .map(|v| v.iter().filter(|ut| ut.scope == m).collect())
+            .unwrap_or_default();
+        if !mod_aliases.is_empty() {
+            for ut in mod_aliases {
+                follow_reexported_alias(ut, !mod_has_free, scopes, use_index, defs, &mut out, 0);
+            }
+            continue;
+        }
+        if mod_has_free {
+            continue;
+        }
+        for (g_scope, g_path) in &use_index.scoped_globs {
+            if *g_scope == m {
+                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path) {
+                    if visited.insert(nm) {
+                        queue.push_back(nm);
+                    }
+                }
+            }
         }
     }
     out
-}
-
-/// 토큰 `idx` 위치에서 `use` 별칭 `ut` 이 실제로 보이는지 판정한다(#1060 B-1).
-/// - 파일 루트(모듈 최상위) `use` 는 파일 어디서나 보인다.
-/// - 바깥 블록(모듈·함수 본체 등)의 `use` 는 안쪽 블록에서도 보인다.
-/// - 같은 블록의 `use` 는 선언 뒤부터 보인다(블록 지역 `use` 는 문장 순서를 따른다).
-fn use_alias_visible_at(
-    enclosing_block: &[usize],
-    ut: &UseAliasTarget,
-    idx: usize,
-) -> bool {
-    if ut.scope == usize::MAX {
-        return true;
-    }
-    let inner = enclosing_block[idx];
-    let mut cur = inner;
-    loop {
-        if cur == ut.scope {
-            return cur != inner || ut.decl_idx < idx;
-        }
-        if cur == usize::MAX {
-            return false;
-        }
-        cur = enclosing_block[cur];
-    }
 }
 
 /// 패턴 구간 `toks[pat_start..pat_end]` 에서 새로 도입되는 지역 변수 바인딩 이름과 그 선언 토큰
@@ -3101,7 +3333,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                     && (idx == start
                         || toks[idx - 1].is_punct(";")
                         || toks[idx - 1].is_punct("{")
-                        || toks[idx - 1].is_punct("}"))
+                        || toks[idx - 1].is_punct("}")
+                        || toks[idx - 1].is_ident("pub")
+                        || toks[idx - 1].is_punct(")")
+                        || toks[idx - 1].is_punct("]"))
                 {
                     let mut depth = 0i32;
                     while idx < end {
@@ -3263,22 +3498,22 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let mut candidate_names: Vec<&str> = Vec::new();
                 let mut has_external_use_alias = false;
                 if !prev_is_dot && !prev_is_colons {
-                    if let Some(targets) = use_index.aliases.get(t.text) {
-                        for ut in targets {
-                            // 다른 모듈·함수 스코프의 별칭은 이 참조에 적용되지 않는다(#1060 B-1).
-                            if !use_alias_visible_at(&enclosing_block, ut, idx) {
-                                continue;
+                    for (ut, allow_suppress) in collect_active_use_targets(
+                        t.text,
+                        idx,
+                        &enclosing_block,
+                        &use_index,
+                        &defs,
+                    ) {
+                        let ut_local = ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
+                            || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
+                            || defs.iter().any(|d| d.name == ut.target);
+                        if ut_local {
+                            if !candidate_names.contains(&ut.target.as_str()) {
+                                candidate_names.push(ut.target.as_str());
                             }
-                            let ut_local = ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
-                                || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
-                                || defs.iter().any(|d| d.name == ut.target);
-                            if ut_local {
-                                if !candidate_names.contains(&ut.target.as_str()) {
-                                    candidate_names.push(ut.target.as_str());
-                                }
-                            } else {
-                                has_external_use_alias = true;
-                            }
+                        } else if allow_suppress {
+                            has_external_use_alias = true;
                         }
                     }
                     if !has_external_use_alias && !candidate_names.contains(&t.text) {
