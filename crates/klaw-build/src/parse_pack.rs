@@ -1208,6 +1208,7 @@ impl ParsePackStore {
 
     /// 압축 해제 없이 캐싱된 버킷 인덱스와 파일 길이·헤더 경계만으로 live 엔트리 존재 여부를 O(1) 확인한다(#1054 A-NB1/B-NB2).
     /// 절단·누락·경계 위반 엔트리는 false 를 돌려주어 `stage_parse` 가 `raw_pack` 적중분으로 즉시 자가치유 재기록하게 한다.
+    #[cfg(test)]
     pub fn contains_live_bounded(&self, sha_hex: &str) -> bool {
         let Some(norm_sha) = parse_valid_sha64(sha_hex) else {
             return false;
