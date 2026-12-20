@@ -1357,6 +1357,7 @@ impl ParsePackStore {
         bucket: u8,
         records_area: &[u8],
         idx: &BucketIndex,
+        verified_keys: HashSet<String>,
         updates: &Mutex<ManifestBatchUpdates>,
     ) -> Result<(), String> {
         let file_bytes = wrap_v3_file(records_area, idx)?;
@@ -1382,8 +1383,13 @@ impl ParsePackStore {
         }
         if let Some((len, mtime_ns)) = Self::file_meta_key(&bpath) {
             if let Ok(mut guard) = self.verified_cache.lock() {
-                let all_keys: HashSet<String> = idx.live.keys().cloned().collect();
-                guard.insert(bucket, (len, mtime_ns, file_sha, all_keys));
+                // 이번 호출(또는 동일 파일 해시에서 순수 append 전 이미 검증된 집합)에서
+                // 실제 페이로드 해제 검증·신규 인코딩을 통과하고 live 에 남은 키만 기록한다(NB-4).
+                let live_verified: HashSet<String> = verified_keys
+                    .into_iter()
+                    .filter(|k| idx.live.contains_key(k))
+                    .collect();
+                guard.insert(bucket, (len, mtime_ns, file_sha, live_verified));
             }
         }
         Ok(())
@@ -1498,7 +1504,8 @@ impl ParsePackStore {
             // 그래야 다음 호출부터 legacy 전 레코드 재해제를 반복하지 않는다.
             let items: Vec<(String, Vec<u8>)> = raws.into_iter().collect();
             let (new_blob, new_idx) = build_bucket_v3(&items)?;
-            self.write_bucket_file(bucket, &new_blob, &new_idx, updates)?;
+            let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
+            self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, updates)?;
             return Ok(changed);
         }
 
@@ -1512,6 +1519,19 @@ impl ParsePackStore {
         }
 
         // 완료된 KPK3 버킷: footer 인덱스와 레코드 영역을 불러 차집합만 덧붙인다.
+        let prev_verified_keys: HashSet<String> = manifest_entry
+            .as_ref()
+            .and_then(|mb| {
+                let (old_len, old_mtime_ns) = Self::file_meta_key(&bpath)?;
+                let g = self.verified_cache.lock().ok()?;
+                let (l, m, sha, vkeys) = g.get(&bucket)?;
+                if *l == old_len && *m == old_mtime_ns && sha == &mb.file_sha256 {
+                    Some(vkeys.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         let pb = fs_pack.ok_or_else(|| "완료 버킷 파일이 사라졌습니다".to_string())?;
         let (mut blob, mut idx) = match split_v3_file(&pb) {
             Ok(x) => x,
@@ -1580,12 +1600,26 @@ impl ParsePackStore {
             idx.live.iter().map(|(k, e)| (k, e.offset)).collect();
         by_offset.sort_by_key(|(_, off)| *off);
         let canonical = by_offset.windows(2).all(|w| w[0].0 < w[1].0);
-        let (final_blob, final_idx) = if idx.needs_compaction() || interleaves || (!canonical && idx.dead_records == 0) {
-            compact_bucket_bytes_v3(&blob, &idx)
+        let did_compact = idx.needs_compaction() || interleaves || (!canonical && idx.dead_records == 0);
+        let (final_blob, final_idx, verified_keys) = if did_compact {
+            let (cb, ci) = compact_bucket_bytes_v3(&blob, &idx);
+            let all_verified: HashSet<String> = ci.live.keys().cloned().collect();
+            (cb, ci, all_verified)
         } else {
-            (blob, idx)
+            // 순수 append 경로는 형제 레코드를 재해제하지 않으므로, 기존 파일 해시에서 이미 검증된 키와
+            // 이번 배치(해제 검증 통과 또는 신규 인코딩 완료) 키만 verified 로 남긴다(NB-4).
+            let mut vkeys: HashSet<String> = prev_verified_keys
+                .into_iter()
+                .filter(|k| idx.live.contains_key(k))
+                .collect();
+            for (sha, _) in batch {
+                if idx.live.contains_key(sha) {
+                    vkeys.insert(sha.clone());
+                }
+            }
+            (blob, idx, vkeys)
         };
-        self.write_bucket_file(bucket, &final_blob, &final_idx, updates)?;
+        self.write_bucket_file(bucket, &final_blob, &final_idx, verified_keys, updates)?;
         Ok(written)
     }
 
@@ -1606,7 +1640,8 @@ impl ParsePackStore {
         }
         let items: Vec<(String, Vec<u8>)> = merged.into_iter().collect();
         let (new_blob, new_idx) = build_bucket_v3(&items)?;
-        self.write_bucket_file(bucket, &new_blob, &new_idx, updates)?;
+        let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
+        self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, updates)?;
         Ok(batch_keys.len())
     }
 
@@ -1632,7 +1667,8 @@ impl ParsePackStore {
             PackKind::V3Zstd => {
                 let (records_area, _) = split_v3_file(&blob)?;
                 let (new_blob, new_idx) = compact_bucket_bytes_v3(&records_area, &idx);
-                self.write_bucket_file(bucket, &new_blob, &new_idx, &updates)?;
+                let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
+                self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, &updates)?;
             }
             PackKind::LegacyDeflate => {
                 let mut items: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1647,7 +1683,8 @@ impl ParsePackStore {
                 }
                 items.sort_by(|a, b| a.0.cmp(&b.0));
                 let (new_blob, new_idx) = build_bucket_v3(&items)?;
-                self.write_bucket_file(bucket, &new_blob, &new_idx, &updates)?;
+                let all_verified: HashSet<String> = new_idx.live.keys().cloned().collect();
+                self.write_bucket_file(bucket, &new_blob, &new_idx, all_verified, &updates)?;
             }
             PackKind::Unknown => return Err("알 수 없는 pack 매직 — compact 할 수 없습니다".into()),
         }
@@ -2549,6 +2586,75 @@ mod tests {
         );
         assert_eq!(same_store.get(&k_good).as_deref(), Some(v_good.as_slice()));
         assert_eq!(same_store.get(&k_bad).as_deref(), Some(v_bad.as_slice()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_nb4_append_path_keeps_unverified_corrupt_sibling_out_of_verified_cache_and_self_heals() {
+        let dir = mk_tmp("inv10_nb4_append_self_heal");
+        let store = ParsePackStore::new(dir.clone());
+        let k1 = format!("3c{}", "1".repeat(62));
+        let k2_bad = format!("3c{}", "5".repeat(62));
+        let k4_new = format!("3c{}", "9".repeat(62));
+        let v1 = br#"{"id":"good_1"}"#.to_vec();
+        let v2 = br#"{"id":"corrupt_2"}"#.to_vec();
+        let v4 = br#"{"id":"appended_4"}"#.to_vec();
+
+        assert_eq!(
+            store.put_batch(&[(k1.clone(), v1.clone()), (k2_bad.clone(), v2.clone())]).unwrap(),
+            2
+        );
+
+        // Corrupt k2_bad's compressed payload byte and forge manifest.json to match the damaged bucket file.
+        let bucket = 0x3cu8;
+        let bad_ent = store.load_index(bucket).live[&k2_bad].clone();
+        let bpath = store.bucket_path(bucket);
+        let mut bytes = fs::read(&bpath).unwrap();
+        bytes[bad_ent.offset as usize + bad_ent.comp_len as usize - 1] ^= 0xff;
+        fs::write(&bpath, &bytes).unwrap();
+        let forged = json!({
+            "schema": MANIFEST_SCHEMA,
+            "buckets": { "3c": { "file_sha256": sha256_hex(&bytes) } }
+        });
+        fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&forged).unwrap()).unwrap();
+
+        // Same ParsePackStore instance:
+        // 1) Pre-verify healthy sibling k1 (`pending.is_empty()` -> `verified_keys = {k1}`).
+        // 2) Append larger key `k4_new > k2_bad` (`!interleaves`, `canonical == true`, `dead_records == 0` -> pure append path!).
+        // 3) Re-putting `k1` and `k4_new` must hit `verified_cache` (`Ok(0)`, zero disk rewrite),
+        //    whereas `put_batch` on unverified corrupt sibling `k2_bad` (without calling `get(&k2_bad)` first)
+        //    MUST NOT false-hit `verified_cache` and MUST immediately rewrite & self-heal `k2_bad` (`Ok(1)`)!
+        let same_store = ParsePackStore::new(dir.clone());
+        assert_eq!(same_store.put_batch(&[(k1.clone(), v1.clone())]).unwrap(), 0);
+        assert_eq!(same_store.put_batch(&[(k4_new.clone(), v4.clone())]).unwrap(), 1);
+        assert_eq!(
+            same_store.load_index(bucket).dead_records,
+            0,
+            "non-interleaved canonical append must take the non-compacting append path"
+        );
+
+        let sha_after_append = sha256_hex(&fs::read(&bpath).unwrap());
+        assert_eq!(
+            same_store.put_batch(&[(k1.clone(), v1.clone()), (k4_new.clone(), v4.clone())]).unwrap(),
+            0,
+            "previously verified k1 and newly appended k4_new must hit verified_cache shortcut"
+        );
+        assert_eq!(
+            sha256_hex(&fs::read(&bpath).unwrap()),
+            sha_after_append,
+            "verified_cache shortcut on healthy keys must not rewrite bucket file"
+        );
+
+        assert_eq!(
+            same_store.put_batch(&[(k2_bad.clone(), v2.clone())]).unwrap(),
+            1,
+            "NB-4: pure append of k4_new must NOT mark unverified corrupt sibling k2_bad as verified"
+        );
+
+        let reader = ParsePackStore::new(dir.clone());
+        assert_eq!(reader.get(&k1).as_deref(), Some(v1.as_slice()));
+        assert_eq!(reader.get(&k2_bad).as_deref(), Some(v2.as_slice()));
+        assert_eq!(reader.get(&k4_new).as_deref(), Some(v4.as_slice()));
         let _ = fs::remove_dir_all(&dir);
     }
 
