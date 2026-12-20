@@ -18198,6 +18198,154 @@ fn main() {
     }
 
     #[test]
+    fn b3_r3_use_alias_scope_does_not_hide_local_fn_inv10() {
+        use super::buildsig;
+        // B-1 양성 대조: 다른 모듈·함수 스코프의 외부 `use ... as helper` 별칭이 같은 파일의
+        // `fn helper` 추적을 막으면 안 된다(회귀 방지: 같은 이름 별칭이 없는 대조군과 동일 동작).
+        let pos_pairs: [(&str, &str); 6] = [
+            // 다른 모듈 스코프 별칭 + 파일 최상위 fn helper
+            (
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 다른 모듈 스코프 별칭 + 또 다른 모듈의 fn helper/main_fn
+            (
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 다른 함수 본문 안의 별칭
+            (
+                "fn helper() -> u32 { 1 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
+                "fn helper() -> u32 { 2 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 안쪽 블록·클로저 안의 별칭
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
+            ),
+            // impl 메서드 안의 별칭
+            (
+                "fn helper() -> u32 { 1 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
+                "fn helper() -> u32 { 2 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 같은 블록 안이라도 참조 뒤에 선언된 `use` 는 참조에 적용되지 않는다.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let x = helper(); use std::mem::size_of as helper; x }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let x = helper(); use std::mem::size_of as helper; x }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "out-of-scope use alias must not suppress same-file fn tracking: {a}"
+            );
+        }
+        // B-1 음성 대조: 같은 스코프(파일 루트, 또는 함수 본문 안)의 외부 별칭이 보이는 참조는
+        // 외부 이름으로 취급해 `unresolved:helper` 로 남기고, 외부 `fn helper` 를 끌어오지 않는다.
+        let neg_root_a = "use std::mem::size_of as helper; pub fn main_fn() -> usize { helper::<u8>() }";
+        let neg_root_out = buildsig::extract_fn_normalized(neg_root_a, &["main_fn"]).unwrap();
+        assert!(
+            neg_root_out.contains("unresolved:helper") && !neg_root_out.contains("helper:fn:helper"),
+            "same-scope external alias must stay unresolved: {neg_root_out}"
+        );
+        let neg_block_a = "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { use std::mem::size_of as helper; helper() }";
+        let neg_block_b = "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { use std::mem::size_of as helper; helper() }";
+        let neg_block_out = buildsig::extract_fn_normalized(neg_block_a, &["main_fn"]).unwrap();
+        assert_eq!(
+            neg_block_out,
+            buildsig::extract_fn_normalized(neg_block_b, &["main_fn"]).unwrap(),
+            "block-local external alias shadows outer fn helper for the rest of the block"
+        );
+        assert!(
+            neg_block_out.contains("unresolved:helper") && !neg_block_out.contains("helper:fn:helper"),
+            "block-local external alias must stay unresolved: {neg_block_out}"
+        );
+        // 파일 루트 별칭은 중첩 모듈 안에서도 보인다.
+        let neg_mod_a = "use std::mem::size_of as helper; mod a { pub fn main_fn() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 }";
+        let neg_mod_b = "use std::mem::size_of as helper; mod a { pub fn main_fn() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 }";
+        let neg_mod_out = buildsig::extract_fn_normalized(neg_mod_a, &["main_fn"]).unwrap();
+        assert_eq!(
+            neg_mod_out,
+            buildsig::extract_fn_normalized(neg_mod_b, &["main_fn"]).unwrap(),
+            "root-level alias must apply inside nested module"
+        );
+        assert!(
+            neg_mod_out.contains("unresolved:helper") && !neg_mod_out.contains("helper:fn:helper"),
+            "root-level alias must keep nested use unresolved: {neg_mod_out}"
+        );
+    }
+
+    #[test]
+    fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
+        use super::buildsig;
+        // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
+        // 소속 타입 메서드(`s.helper()`) 색인이 동작해야 한다.
+        let pos_pairs: [(&str, &str); 5] = [
+            (
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { fn helper(&self) -> u32 { self.0.mk() as u32 + 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { fn helper(&self) -> u32 { self.0.mk() as u32 + 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "struct S<T>(T); trait Tr { fn helper(&self) -> u32; } impl<T> Tr for S<T> where T: Copy, T: Clone { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); trait Tr { fn helper(&self) -> u32; } impl<T> Tr for S<T> where T: Copy, T: Clone { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Clone, T: Mk { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Clone, T: Mk { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "struct S<T>(T); impl<T> S<T> where for<'a> &'a T: Into<u32>, T: Copy { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); impl<T> S<T> where for<'a> &'a T: Into<u32>, T: Copy { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "trait Tr where Self: Copy, Self: Clone { fn helper(&self) -> u32; } struct S; impl Tr for S { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
+                "trait Tr where Self: Copy, Self: Clone { fn helper(&self) -> u32; } struct S; impl Tr for S { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "multi-predicate where impl/trait method change must rotate extract: {a}"
+            );
+        }
+        // B-3 음성 대조: 다항 `where` impl 안의 `#[cfg(test)]` 아이템만 바뀌면 해시·추출 모두 무회전.
+        let neg_strip: [(&str, &str); 2] = [
+            (
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 1 } fn prod() -> u32 { 7 } }",
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 2 } fn prod() -> u32 { 7 } }",
+            ),
+            (
+                "trait T where Self: Copy, Self: Clone { #[cfg(test)] fn t() -> u32 { 1 } fn helper(&self); }",
+                "trait T where Self: Copy, Self: Clone { #[cfg(test)] fn t() -> u32 { 2 } fn helper(&self); }",
+            ),
+        ];
+        for (a, b) in neg_strip {
+            assert_eq!(
+                buildsig::strip_rust_for_hash(a),
+                buildsig::strip_rust_for_hash(b),
+                "test-only item inside multi-where impl/trait must not rotate hash: {a}"
+            );
+        }
+        let neg_ext_a = "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 1 } fn prod() -> u32 { 7 } }";
+        let neg_ext_b = "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 2 } fn prod() -> u32 { 7 } }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_ext_a, &["prod"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_ext_b, &["prod"]).unwrap(),
+            "test-only method in multi-where impl must not rotate prod extract"
+        );
+        // 무관한 로컬 타입 메서드 동명(합성) 메서드는 끌어오지 않는다(과잉 무효화 방지 대조).
+        let un_a = "struct S<T>(T); struct Unrel; impl Unrel { fn helper(&self) -> u32 { 1 } } impl<T> S<T> where T: Copy, T: Clone { fn other(&self) -> u32 { 7 } } pub fn main_fn(s: S<u8>) -> u32 { s.other() }";
+        let un_b = "struct S<T>(T); struct Unrel; impl Unrel { fn helper(&self) -> u32 { 2 } } impl<T> S<T> where T: Copy, T: Clone { fn other(&self) -> u32 { 7 } } pub fn main_fn(s: S<u8>) -> u32 { s.other() }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(un_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(un_b, &["main_fn"]).unwrap(),
+            "unrelated same-name method in another impl must not cascade"
+        );
+    }
+
+    #[test]
     fn b5_files_sha_requires_full_meta_axes_and_rejects_missing_meta_row() {
         let dir = mk_temp_dir("b5_files_sha_axes");
         let xml = dir.join("law.xml");

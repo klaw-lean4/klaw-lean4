@@ -1055,10 +1055,13 @@ fn find_block_header_start(toks: &[RustTok<'_>], open_idx: usize) -> usize {
                 angle -= 1;
             } else if angle > 0 && t.is_punct("<<") {
                 angle = (angle - 2).max(0);
-            } else if angle == 0 && (t.is_punct("}") || t.is_punct(",")) {
+            } else if angle == 0 && t.is_punct("}") {
                 start = k + 1;
                 break;
             }
+            // 최상위 `,` 는 다항 `where` 절(`impl<T> S<T> where T: Copy, T: Mk {`)의 predicate 구분자다.
+            // 여기서 멈추면 헤더가 `T: Mk` 조각만 남아 `impl`/`trait`/`fn` 키워드를 놓치므로
+            // 멈추지 않고 계속 역스캔해 선언 머리까지 이어 간다(#1060 B-3).
         }
         if k == 0 {
             start = 0;
@@ -1760,6 +1763,12 @@ struct UseAliasTarget {
     qualifier: Option<String>,
     target: String,
     roots: Vec<String>,
+    /// 이 별칭을 도입한 `use` 를 둘러싼 중괄호 블록(여는 `{` 토큰 인덱스). 파일 루트는 `usize::MAX`.
+    /// 별칭은 이 스코프 안에서만 보인다(#1060 B-1: 다른 모듈·함수 안의 `use ... as helper` 가
+    /// 같은 파일의 `fn helper` 추적을 억제하지 않도록 한다).
+    scope: usize,
+    /// 도입한 `use` 키워드의 토큰 인덱스. 같은 블록 안에서는 선언 뒤부터 보인다.
+    decl_idx: usize,
 }
 
 #[derive(Default)]
@@ -1776,6 +1785,8 @@ fn parse_use_tree(
     end: usize,
     prefix: &[String],
     out: &mut RustUseIndex,
+    scope: usize,
+    decl_idx: usize,
 ) {
     // 최상위 `,` 로 분기들을 나눈다.
     let mut brace = 0i32;
@@ -1827,7 +1838,7 @@ fn parse_use_tree(
                         }
                     }
                 }
-                parse_use_tree(toks, k + 1, close, &path, out);
+                parse_use_tree(toks, k + 1, close, &path, out, scope, decl_idx);
                 handled_sub = true;
                 break;
             }
@@ -1860,6 +1871,8 @@ fn parse_use_tree(
                                     qualifier: qual,
                                     target,
                                     roots: path.clone(),
+                                    scope,
+                                    decl_idx,
                                 });
                         }
                     }
@@ -1894,6 +1907,8 @@ fn parse_use_tree(
                     qualifier: qual,
                     target,
                     roots: path,
+                    scope,
+                    decl_idx,
                 });
             }
         }
@@ -1903,7 +1918,20 @@ fn parse_use_tree(
 fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
     let mut out = RustUseIndex::default();
     let mut i = 0usize;
+    // 현재 토큰을 둘러싼 여는 `{` 의 스택. `use` 별칭의 가시 스코프를 기록한다.
+    let mut scope_stack: Vec<usize> = Vec::new();
     while i < toks.len() {
+        // `use` 트리 안의 중괄호는 아래 분기에서 통째로 건너뛰므로 여기서는 코드 블록 중괄호만 다룬다.
+        if toks[i].is_punct("{") {
+            scope_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if toks[i].is_punct("}") {
+            scope_stack.pop();
+            i += 1;
+            continue;
+        }
         if toks[i].is_ident("use")
             && (i == 0
                 || toks[i - 1].is_punct(";")
@@ -1913,6 +1941,7 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 || toks[i - 1].is_punct(")")
                 || toks[i - 1].is_punct("]"))
         {
+            let scope = scope_stack.last().copied().unwrap_or(usize::MAX);
             let tree_start = i + 1;
             let mut k = tree_start;
             let mut brace = 0i32;
@@ -1927,7 +1956,7 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 k += 1;
             }
             if k > tree_start {
-                parse_use_tree(toks, tree_start, k, &[], &mut out);
+                parse_use_tree(toks, tree_start, k, &[], &mut out, scope, i);
             }
             i = (k + 1).min(toks.len());
             continue;
@@ -1935,6 +1964,47 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
         i += 1;
     }
     out
+}
+
+/// 각 토큰을 둘러싼 가장 안쪽 중괄호 블록의 여는 `{` 인덱스(파일 루트는 `usize::MAX`).
+fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> Vec<usize> {
+    let mut out = vec![usize::MAX; toks.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_punct("}") {
+            stack.pop();
+        }
+        out[i] = stack.last().copied().unwrap_or(usize::MAX);
+        if t.is_punct("{") {
+            stack.push(i);
+        }
+    }
+    out
+}
+
+/// 토큰 `idx` 위치에서 `use` 별칭 `ut` 이 실제로 보이는지 판정한다(#1060 B-1).
+/// - 파일 루트(모듈 최상위) `use` 는 파일 어디서나 보인다.
+/// - 바깥 블록(모듈·함수 본체 등)의 `use` 는 안쪽 블록에서도 보인다.
+/// - 같은 블록의 `use` 는 선언 뒤부터 보인다(블록 지역 `use` 는 문장 순서를 따른다).
+fn use_alias_visible_at(
+    enclosing_block: &[usize],
+    ut: &UseAliasTarget,
+    idx: usize,
+) -> bool {
+    if ut.scope == usize::MAX {
+        return true;
+    }
+    let inner = enclosing_block[idx];
+    let mut cur = inner;
+    loop {
+        if cur == ut.scope {
+            return cur != inner || ut.decl_idx < idx;
+        }
+        if cur == usize::MAX {
+            return false;
+        }
+        cur = enclosing_block[cur];
+    }
 }
 
 /// 패턴 구간 `toks[pat_start..pat_end]` 에서 새로 도입되는 지역 변수 바인딩 이름과 그 선언 토큰
@@ -2378,6 +2448,7 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
     let toks = strip_cfg_test_items(&raw_toks);
     let defs = index_rust_defs(&toks);
     let use_index = index_rust_uses(&toks);
+    let enclosing_block = compute_enclosing_blocks(&toks);
 
     let mut requested: Vec<usize> = Vec::new();
     for name in names {
@@ -2741,6 +2812,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 if !prev_is_dot && !prev_is_colons {
                     if let Some(targets) = use_index.aliases.get(t.text) {
                         for ut in targets {
+                            // 다른 모듈·함수 스코프의 별칭은 이 참조에 적용되지 않는다(#1060 B-1).
+                            if !use_alias_visible_at(&enclosing_block, ut, idx) {
+                                continue;
+                            }
                             let ut_local = ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
                                 || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
                                 || defs.iter().any(|d| d.name == ut.target);
