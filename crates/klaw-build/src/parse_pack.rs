@@ -1206,6 +1206,58 @@ impl ParsePackStore {
         }
     }
 
+    /// 압축 해제 없이 캐싱된 버킷 인덱스와 파일 길이·헤더 경계만으로 live 엔트리 존재 여부를 O(1) 확인한다(#1054 A-NB1/B-NB2).
+    /// 절단·누락·경계 위반 엔트리는 false 를 돌려주어 `stage_parse` 가 `raw_pack` 적중분으로 즉시 자가치유 재기록하게 한다.
+    pub fn contains_live_bounded(&self, sha_hex: &str) -> bool {
+        let Some(norm_sha) = parse_valid_sha64(sha_hex) else {
+            return false;
+        };
+        let Some(bucket) = bucket_of_sha(&norm_sha) else {
+            return false;
+        };
+        let idx = self.load_index(bucket);
+        let Some(entry) = idx.live.get(&norm_sha) else {
+            return false;
+        };
+        if entry.comp_len > MAX_COMP_RECORD_BYTES {
+            return false;
+        }
+        let bpath = self.bucket_path(bucket);
+        let Ok(mut f) = File::open(&bpath) else {
+            return false;
+        };
+        let Ok(meta) = f.metadata() else {
+            return false;
+        };
+        let file_len = meta.len();
+        let mut hdr_buf = [0u8; PACK_HDR_LEN];
+        let hdr_len = (file_len as usize).min(PACK_HDR_LEN);
+        if hdr_len < 4 || f.read_exact(&mut hdr_buf[..hdr_len]).is_err() {
+            return false;
+        }
+        let kind = classify_pack(&hdr_buf[..hdr_len]);
+        let min_off = match kind {
+            PackKind::Unknown => return false,
+            PackKind::V3Zstd => {
+                if parse_v3_pack_header(&hdr_buf[..hdr_len]).is_err() {
+                    return false;
+                }
+                PACK_HDR_LEN as u64
+            }
+            PackKind::LegacyDeflate => 4u64,
+        };
+        if entry.offset < min_off {
+            return false;
+        }
+        let Some(disk_len) = record_disk_len(kind, entry) else {
+            return false;
+        };
+        entry
+            .offset
+            .checked_add(disk_len as u64)
+            .is_some_and(|end| end <= file_len)
+    }
+
     /// 단일 엔트리를 조회한다. 손상·절단·헤더 체크섬 불일치·해제 후 해시 불일치는 패닉 없이
     /// None(안전 Miss)을 돌려주며, 레코드 단위 손상은 형제 레코드를 지우지 않는다(BLK-6).
     pub fn get(&self, sha_hex: &str) -> Option<Vec<u8>> {

@@ -227,12 +227,36 @@ fn main() {
 "###;
 
 fn has_pack_files(dir: &Path) -> bool {
+    let manifest_p = dir.join("_manifest.json");
+    let Ok(manifest_txt) = fs::read_to_string(&manifest_p) else {
+        return false;
+    };
+    if !manifest_txt.contains("\"buckets\"") || !manifest_txt.contains("\"file_sha256\"") {
+        return false;
+    }
     let Ok(rd) = fs::read_dir(dir) else { return false };
-    rd.flatten().any(|e| {
-        e.file_name()
+    let mut non_empty_kpk3 = 0usize;
+    for e in rd.flatten() {
+        let is_pack = e
+            .file_name()
             .to_str()
-            .is_some_and(|n| n.ends_with(".pack"))
-    })
+            .is_some_and(|n| n.ends_with(".pack"));
+        if !is_pack {
+            continue;
+        }
+        let Ok(bytes) = fs::read(e.path()) else {
+            return false;
+        };
+        // KPK3: 16-byte header ("KPK3") + >=100-byte self-describing record + >=28-byte KIX2 index + 28-byte "KEND" trailer
+        if bytes.len() <= 16 + 100 + 28 + 28
+            || &bytes[0..4] != b"KPK3"
+            || &bytes[bytes.len() - 4..] != b"KEND"
+        {
+            return false;
+        }
+        non_empty_kpk3 += 1;
+    }
+    non_empty_kpk3 > 0
 }
 
 fn find_subdir_with_packs(parent: &Path, prefix: &str) -> Option<PathBuf> {
@@ -431,6 +455,15 @@ fn issue_1054_run_full_runtime_pver_comma_ctx_pack_ordin_shard_and_doc_raw_pack_
         .unwrap()
         .to_string_lossy()
         .strip_prefix("parse_raw_v_")
+        .unwrap()
+        .to_string();
+    let law_ctx_pack = find_subdir_with_packs(&cache_dir.join("law"), "parse_ctx_v_")
+        .expect("law parse_ctx_v_<cver_rt> must contain non-empty KPK3 .pack files");
+    let cver_rt = law_ctx_pack
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .strip_prefix("parse_ctx_v_")
         .unwrap()
         .to_string();
     assert!(
@@ -657,6 +690,90 @@ fn issue_1054_run_full_runtime_pver_comma_ctx_pack_ordin_shard_and_doc_raw_pack_
     assert!(
         law_v2_dirs.iter().any(|v| v != &pver_rt),
         "under-invalidation: rotated klaw-xml --cache-sig must materialize a distinct parse_raw_v_<pver_v2> != {pver_rt}, got: {law_v2_dirs:?}"
+    );
+    assert!(
+        v2_xml_logs.iter().any(|l| l.contains("|ctx=true|")),
+        "under-invalidation (B-NB4): rotating klaw-xml --cache-sig must invalidate v1 context cache and re-spawn `klaw-xml --ctx`, got: {v2_xml_logs:?}"
+    );
+    let law_ctx_v2_dirs: Vec<String> = fs::read_dir(cache_dir.join("law"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir() && has_pack_files(&e.path()))
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("parse_ctx_v_")).map(String::from))
+        .collect();
+    let cver_v2 = law_ctx_v2_dirs
+        .iter()
+        .find(|v| *v != &cver_rt)
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!("under-invalidation (B-NB4): rotated klaw-xml --cache-sig must materialize distinct parse_ctx_v_<cver_v2> != {cver_rt}, got: {law_ctx_v2_dirs:?}")
+        });
+
+    // 5. B-NB1 Positive + Negative Control (`run_full` WITHOUT `--cache-dir`):
+    //    Even when `--cache-dir` is omitted, `run_full` must probe runtime `cver_v2` so `.pkl`-absent
+    //    `<out>/law/parse_ctx_v_<cver_v2>` forwards `--parse-cache` to downstream kdocs (`expc`) with 0 `--ctx` spawns,
+    //    while a mismatched `parse_ctx_v_0000000000000000` directory fails closed and spawns `klaw-xml --ctx`!
+    let out_nocd = dir.join("out_no_cache_dir");
+    let run_full_no_cd = |out_d: &Path| -> (bool, String) {
+        let out = Command::new(klaw_build)
+            .env("KLAW_RUST_ROOT", &rust_root)
+            .args([
+                "full",
+                "--snap", &snap.to_string_lossy(),
+                "--out", &out_d.to_string_lossy(),
+                "--docs", "expc",
+                "--ordin-shard-max", "2",
+                "--date", "20261220",
+                "--jobs", "2",
+                "--max-parallel", "2",
+                "--no-lean",
+                "--no-sem",
+            ])
+            .output()
+            .expect("spawn klaw-build full without --cache-dir");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), combined)
+    };
+    let (ok_nocd1, log_nocd1) = run_full_no_cd(&out_nocd);
+    assert!(ok_nocd1, "cold run_full without --cache-dir failed:\n{log_nocd1}");
+    let _ = drain_xml_logs(&log_dir);
+
+    let nocd_law_pkl = out_nocd.join("law/_parse_cache.pkl");
+    let nocd_law_ctx_dir = out_nocd.join("law").join(format!("parse_ctx_v_{cver_v2}"));
+    assert!(has_pack_files(&nocd_law_ctx_dir), "out_nocd/law/parse_ctx_v_{cver_v2} must contain non-empty KPK3 packs");
+    fs::remove_file(&nocd_law_pkl).unwrap();
+    fs::remove_dir_all(out_nocd.join("expc")).unwrap();
+
+    // Positive: `.pkl` absent, runtime `parse_ctx_v_<cver_v2>` present -> `expc` gets `--parse-cache` and spawns 0 `--ctx`!
+    let (ok_nocd_pos, log_nocd_pos) = run_full_no_cd(&out_nocd);
+    assert!(ok_nocd_pos, "B-NB1 positive run_full without --cache-dir failed:\n{log_nocd_pos}");
+    let nocd_pos_logs = drain_xml_logs(&log_dir);
+    assert!(
+        nocd_pos_logs.iter().any(|l| l.contains("ctx=false|doc=expc|n=10")),
+        "deleted docs/expc must re-run expc raw parse: {nocd_pos_logs:?}"
+    );
+    assert!(
+        nocd_pos_logs.iter().all(|l| !l.contains("|ctx=true|")),
+        "B-NB1 regression: run_full without --cache-dir failed to forward .pkl-absent runtime parse_ctx_v_{cver_v2}! got: {nocd_pos_logs:?}"
+    );
+
+    // Negative: rename `parse_ctx_v_<cver_v2>` to stale/bogus `parse_ctx_v_0000000000000000` -> MUST fail closed and spawn `klaw-xml --ctx`!
+    fs::rename(
+        &nocd_law_ctx_dir,
+        out_nocd.join("law/parse_ctx_v_0000000000000000"),
+    )
+    .unwrap();
+    fs::remove_dir_all(out_nocd.join("expc")).unwrap();
+    let (ok_nocd_neg, log_nocd_neg) = run_full_no_cd(&out_nocd);
+    assert!(ok_nocd_neg, "B-NB1 negative run_full without --cache-dir failed:\n{log_nocd_neg}");
+    let nocd_neg_logs = drain_xml_logs(&log_dir);
+    assert!(
+        nocd_neg_logs.iter().any(|l| l.contains("|ctx=true|")),
+        "B-NB1 negative under-invalidation: mismatched parse_ctx_v_* must NOT be reused; expected klaw-xml --ctx spawn, got: {nocd_neg_logs:?}"
     );
 
     eprintln!(

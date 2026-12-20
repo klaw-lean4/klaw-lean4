@@ -555,7 +555,7 @@ fn detect_kiwi_model() -> Result<Option<String>, String> {
 /// 지정한 환경값(비어 있으면 미지정)이 있으면 시스템 기본 후보로 몰래
 /// 넘어가지 않고 오류로 낸다 (#865). 시험에서 환경변수를 건드리지 않고
 /// 같은 규칙을 검증하기 위한 입구다.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn kiwi_lib_from(env_val: Option<&std::ffi::OsStr>) -> R<Option<String>> {
     detect_kiwi_lib_from(env_kiwi_path_os(
         "KLAW_KIWI_LIB",
@@ -563,7 +563,7 @@ fn kiwi_lib_from(env_val: Option<&std::ffi::OsStr>) -> R<Option<String>> {
     ))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn kiwi_model_from(env_val: Option<&std::ffi::OsStr>) -> R<Option<String>> {
     detect_kiwi_model_from(env_kiwi_path_os(
         "KLAW_KIWI_MODEL",
@@ -2509,11 +2509,65 @@ impl Build {
             }
             Some(format!("ord_deleg:{}", hs.join(",")))
         };
-        // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876).
-        let mut cache_lease = lock_explicit_parse_caches(a.parse_cache.as_deref(), cache_dir_str.is_some(), a.parse_cache_readonly);
+        // 명시 파싱 캐시는 영속 캐시 준비(GC)보다 먼저 잠근다 (#876, #1054 A-NB2/B-NB3).
+        let explicit_pc_raw = a.parse_cache.clone();
+        let explicit_pc_dirs = explicit_pc_raw
+            .as_deref()
+            .map(parse_cache_parent_dirs)
+            .unwrap_or_default();
+        let pver_init = py_str(&env.probe["parse_cache_ver"]);
+        let pver_eff = if pver_init.is_empty() {
+            PARSE_CACHE_VER_BASE.to_string()
+        } else {
+            pver_init.clone()
+        };
+        let cver_init = py_str(&env.probe["parse_ctx_ver"]);
+        let cver_eff = if cver_init.is_empty() {
+            PARSE_CTX_VER_BASE.to_string()
+        } else {
+            cver_init
+        };
+        let (raw_p_name, raw_gc_prefix) = raw_pack_dir_and_gc_prefix(&pver_eff, &a.doc);
+        let ctx_p_name = format!("parse_ctx_v_{cver_eff}");
+        let raw_pack_allowed_init = part.is_none();
+        let mut cache_lease = lock_explicit_parse_caches(
+            explicit_pc_raw.as_deref(),
+            cache_dir_str.is_some(),
+            a.parse_cache_readonly,
+        );
+        if a.parse_cache_readonly {
+            let ro_reads_parent_raw = raw_pack_allowed_init
+                && !cache_dir_str.as_deref().is_some_and(|cd| {
+                    !explicit_pc_dirs
+                        .iter()
+                        .any(|d| same_resolved_dir(Path::new(cd), d))
+                });
+            for ro_d in &explicit_pc_dirs {
+                if !ro_d.is_dir() {
+                    continue;
+                }
+                match acquire_cache_use_lock_existing(ro_d, std::ffi::OsStr::new(&ctx_p_name)) {
+                    Ok(Some(l_ro)) => cache_lease.merge(l_ro),
+                    Ok(None) => {}
+                    Err(e) => eprintln!(
+                        "[주의] 읽기 전용 parse_ctx 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{ctx_p_name}): {e}",
+                        ro_d.display()
+                    ),
+                }
+                if ro_reads_parent_raw {
+                    match acquire_cache_use_lock_existing(ro_d, std::ffi::OsStr::new(&raw_p_name)) {
+                        Ok(Some(l_ro)) => cache_lease.merge(l_ro),
+                        Ok(None) => {}
+                        Err(e) => eprintln!(
+                            "[주의] 읽기 전용 parse_raw 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{raw_p_name}): {e}",
+                            ro_d.display()
+                        ),
+                    }
+                }
+            }
+        }
         let mut cache_dir: Option<PathBuf> = None;
         if let Some(cd) = &cache_dir_str {
-            let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
             let toolchain = py_str(&env.probe["lean_toolchain"]);
             let lake_version = hash_tag(&[toolchain.as_bytes()]);
@@ -2522,27 +2576,6 @@ impl Build {
             let link_lake = !a.no_lean && !toolchain.is_empty();
             // 준비가 시작된 뒤 실패하면 OUT/sem 교체·GC 가 이미 일어났을 수
             // 있어 이전 성공 build_stages 를 그대로 두지 않는다 (#876).
-            let pver_eff = if pver.is_empty() { PARSE_CACHE_VER_BASE.to_string() } else { pver.clone() };
-            let cver_raw = py_str(&env.probe["parse_ctx_ver"]);
-            let cver_eff = if cver_raw.is_empty() { PARSE_CTX_VER_BASE.to_string() } else { cver_raw };
-            let ro_pc_dirs = if a.parse_cache_readonly {
-                a.parse_cache
-                    .as_deref()
-                    .map(parse_cache_parent_dirs)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let ctx_p_name = format!("parse_ctx_v_{cver_eff}");
-            for ro_d in &ro_pc_dirs {
-                if ro_d.is_dir() {
-                    if let Ok(Some(l_ro)) =
-                        acquire_cache_use_lock_existing(ro_d, std::ffi::OsStr::new(&ctx_p_name))
-                    {
-                        cache_lease.merge(l_ro);
-                    }
-                }
-            }
             let prepared = prepare_persistent_cache(
                 Path::new(cd),
                 Path::new(&a.out),
@@ -2558,10 +2591,8 @@ impl Build {
                     cache_lease.merge(lease);
                     let cd_p = Path::new(cd);
                     let own_cache_writable = !a.parse_cache_readonly
-                        || !ro_pc_dirs.iter().any(|d| same_resolved_dir(cd_p, d));
+                        || !explicit_pc_dirs.iter().any(|d| same_resolved_dir(cd_p, d));
                     if own_cache_writable {
-                        let (raw_p_name, raw_gc_prefix) =
-                            raw_pack_dir_and_gc_prefix(&pver_eff, &a.doc);
                         match acquire_cache_use_lock(cd_p, std::ffi::OsStr::new(&raw_p_name)) {
                             Ok(l1) => {
                                 cache_lease.merge(l1);
@@ -2582,6 +2613,48 @@ impl Build {
                 Err(x) => {
                     mark_build_stages_failed(Path::new(&a.out), "init");
                     return Err(x);
+                }
+            }
+        }
+        if !a.parse_cache_readonly {
+            let mut locked_pc_dirs: Vec<PathBuf> = Vec::new();
+            for (idx, item) in explicit_pc_raw
+                .as_deref()
+                .into_iter()
+                .flat_map(|pc| pc.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let resolved = resolve_alias_path(Path::new(item));
+                let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+                    continue;
+                };
+                let is_versioned = name.to_str().is_some_and(|x| x.starts_with("parse_v_"));
+                if !(cache_dir_str.is_some() || is_versioned || parent.join(".locks").is_dir()) {
+                    continue;
+                }
+                if cache_dir.as_ref().is_some_and(|cd| same_resolved_dir(cd, parent))
+                    || locked_pc_dirs.iter().any(|d| same_resolved_dir(d, parent))
+                {
+                    continue;
+                }
+                locked_pc_dirs.push(parent.to_path_buf());
+                match acquire_cache_use_lock(parent, std::ffi::OsStr::new(&ctx_p_name)) {
+                    Ok(l_ctx) => cache_lease.merge(l_ctx),
+                    Err(e) => eprintln!(
+                        "[주의] 명시 parse_ctx 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{ctx_p_name}): {e}",
+                        parent.display()
+                    ),
+                }
+                if idx == 0 && cache_dir.is_none() && raw_pack_allowed_init {
+                    match acquire_cache_use_lock(parent, std::ffi::OsStr::new(&raw_p_name)) {
+                        Ok(l_raw) => cache_lease.merge(l_raw),
+                        Err(e) => eprintln!(
+                            "[주의] 명시 parse_raw 캐시 사용 잠금 실패, GC 보호 없이 계속합니다 ({}/{raw_p_name}): {e}",
+                            parent.display()
+                        ),
+                    }
                 }
             }
         }
@@ -4131,7 +4204,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut raw_pack_write_store: Option<parse_pack::ParsePackStore> = None;
     let mut ctx_pack_read_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
     let mut ctx_pack_write_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
-    let mut ctx_pack_needs_backfill = false;
 
     if b.a.parse_cache_readonly {
         let ro_existing_dirs: Vec<PathBuf> = explicit_pc_dirs
@@ -4188,18 +4260,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 raw_pack_write_store = Some(parse_pack::ParsePackStore::new_with_mode(rdir, false));
             }
             let cdir = d.join(&ctx_pack_subdir);
-            if !cdir.is_dir() {
-                ctx_pack_needs_backfill = true;
-            }
             sweep_pack_stale_tmps(&cdir);
             ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
             ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir, false));
             for pc_dir in &explicit_pc_dirs {
                 if !same_resolved_dir(pc_dir, d) {
                     let shared_cdir = pc_dir.join(&ctx_pack_subdir);
-                    if !shared_cdir.is_dir() {
-                        ctx_pack_needs_backfill = true;
-                    }
                     sweep_pack_stale_tmps(&shared_cdir);
                     ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
                         shared_cdir.clone(),
@@ -4273,12 +4339,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     match serde_json::from_slice::<Value>(&raw_bytes) {
                         Ok(val) => {
                             let val_doc = val.get("doc").and_then(|x| x.as_str()).unwrap_or("");
-                            let doc_ok = is_ctx
-                                || if b.a.doc.is_empty() {
-                                    val_doc.is_empty()
-                                } else {
-                                    val_doc.is_empty() || val_doc == b.a.doc
-                                };
+                            let expected_doc = if is_ctx { "" } else { b.a.doc.as_str() };
+                            let doc_ok = val_doc == expected_doc;
                             // 페이로드의 sha256·context·doc 표지가 조회 요청과 정확히 일치할 때만 히트로 인정한다(INV-05).
                             if id_str(&val["sha256"]) != *sha
                                 || truthy(val.get("context")) != is_ctx
@@ -4564,22 +4626,34 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 }
             }
         } else if let Some(Some(sha)) = raw_pack_hit_shas.get(i) {
-            // `skeleton()`/`context_view()` 변경 등으로 `parse_ctx_ver` 만 바뀌거나(#1053) `.pkl`/`ctx_pack` 이 없을 때,
-            // 주 입력(`raw_pack`)이 적중(`from_miss == false`)하더라도 새 `ctx_pack` 과 `.pkl` 을 `context_view` 로 보충해
-            // 하위 90종 `kdocs` 및 `ordin_p01..` 가 문맥 미스로 퇴행하지 않게 한다(#1054).
+            // `skeleton()`/`context_view()` 변경 등으로 `parse_ctx_ver` 만 바뀌거나(#1053),
+            // `parse_ctx_v_<cver>` 디렉터리가 부분 기록 상태이거나, readonly 샤드가 자신의
+            // 별도 `--cache-dir` `ctx_pack` 을 채워야 할 때(#1054 A-NB1/B-NB2), 주 입력(`raw_pack`)
+            // 적중(`from_miss == false`)분에서 항목 단위로 `contains_live_bounded` 를 확인해
+            // 누락 엔트리를 `context_view` 로 즉시 자가치유한다.
             if let Some(r) = raw_hit_remain.get_mut(sha) {
                 *r -= 1;
-                if *r == 0 && !b.a.parse_cache_readonly && !remain.contains_key(sha) {
-                    let need_pkl = b.a.doc.is_empty() && !pending.contains_key(sha);
+                if *r == 0 && !remain.contains_key(sha) {
+                    let need_pkl =
+                        !b.a.parse_cache_readonly && b.a.doc.is_empty() && !pending.contains_key(sha);
                     let need_ctx = full_law_raw
-                        && !ctx_pack_write_stores.is_empty()
-                        && (ctx_pack_needs_backfill || !pending.contains_key(sha))
-                        && !pkl_migrated_shas.contains(sha);
+                        && !pkl_migrated_shas.contains(sha)
+                        && ctx_pack_write_stores
+                            .iter()
+                            .any(|cp| !cp.contains_live_bounded(sha));
                     if need_pkl || need_ctx {
                         let skel = context_view(law.clone());
                         if need_ctx {
                             let stripped_skel = parse_pack::strip_dynamic_fields(&skel);
-                            ctx_pack_pending.push((sha.clone(), std_line(&stripped_skel)));
+                            pack_pending_push(
+                                &ctx_pack_write_stores,
+                                &mut ctx_pack_pending,
+                                &mut ctx_pack_pending_bytes,
+                                raw_pack_pending_bytes,
+                                "parse_ctx",
+                                sha.clone(),
+                                std_line(&stripped_skel),
+                            )?;
                         }
                         if need_pkl {
                             if let Some(w) = writer.as_mut() {
@@ -7615,7 +7689,7 @@ fn canonical_id_map(kinds_by_raw_id: &BTreeMap<String, BTreeSet<String>>) -> Has
     remap
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn edition_rank_parts(
     is_raw: bool,
     eff_raw: &str,
@@ -9412,7 +9486,7 @@ fn dag_mem_req(task_is_lake: bool, running_lake: usize, mem_cap: Option<u64>) ->
 /// - `running_heavy == 0 && running_lake == 0` 이면 교착 방지를 위해 항상 1개 태스크 진입을 허용한다.
 /// - 이미 heavy 또는 lake 태스크가 돌고 있을 때는 실시간 가용 메모리(`avail_mem`, 상위 cgroup·호스트 포함)가
 ///   요구 여유분(`lake` 동반 시 12 GiB, 일반 heavy 8 GiB; 소형 cgroup 한도에서는 한도의 절반 상한) 이상일 때만 추가 진입시킨다.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn dag_mem_allows_more_heavy(
     running_heavy: usize,
     running_lake: usize,
@@ -10119,8 +10193,33 @@ fn run_full(argv: &[String]) -> i32 {
     // law·비샤드 ordin 영속 파싱 캐시는 자식이 끝나도 문서 작업이 다시 읽으므로
     // 부모가 전 구간 사용 잠금을 들고 있는다. 자식 잠금만으로는 그 사이 다른
     // 빌드의 GC 가 지워 문서 작업이 캐시를 조용히 건너뛸 수 있다 (#876).
-    let mut cver_rt = PARSE_CTX_VER_BASE.to_string();
-    let mut full_parse_pkl_name = persistent_parse_pkl_name("");
+    // `--cache-dir` 유무와 무관하게 런타임 `parse_cache_ver`/`parse_ctx_ver` 를 먼저 확정해
+    // `.pkl` 부재 시 `<out>/law/parse_ctx_v_<cver_rt>` 전달 필터도 자식 `Build::new` 와 정확히 일치시킨다 (#1054 B-NB1).
+    let discovered_opt = match discover_env() {
+        Ok(ev) => Some(ev),
+        Err(x) => {
+            if cache_dir.is_some() {
+                fail_full!("런타임 캐시 버전 확인을 위한 환경 탐색 실패: {x}");
+            }
+            eprintln!("[주의] 런타임 캐시 버전 탐색 실패, 컴파일 시점 기본 버전을 사용합니다: {x}");
+            None
+        }
+    };
+    let pver_raw = discovered_opt
+        .as_ref()
+        .map(|ev| py_str(&ev.probe["parse_cache_ver"]))
+        .unwrap_or_default();
+    let cver_raw = discovered_opt
+        .as_ref()
+        .map(|ev| py_str(&ev.probe["parse_ctx_ver"]))
+        .unwrap_or_default();
+    let pver_rt = runtime_parse_cache_ver(&pver_raw);
+    let full_parse_pkl_name = persistent_parse_pkl_name(&pver_raw);
+    let cver_rt = if cver_raw.is_empty() {
+        PARSE_CTX_VER_BASE.to_string()
+    } else {
+        cver_raw
+    };
     if let Some(cd) = &cache_dir {
         let mut lease_targets = vec!["law"];
         if has_ordin && shard_dirs.is_empty() {
@@ -10128,22 +10227,10 @@ fn run_full(argv: &[String]) -> i32 {
         }
         // 자식 빌드가 실제로 쓰는 런타임 버전 캐시를 부모가 전 구간 잠근다. 환경 탐색 실패를
         // 조용히 기본 버전 잠금으로 접으면 런타임 버전 캐시가 GC 보호 밖에 남으므로 실패를 드러낸다.
-        let discovered = match discover_env() {
-            Ok(ev) => ev,
-            Err(x) => fail_full!("런타임 캐시 버전 확인을 위한 환경 탐색 실패: {x}"),
-        };
+        let discovered = discovered_opt.as_ref().expect("checked above");
         let (_, base_sem_ver, ..) =
             compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
-        let pver_raw = py_str(&discovered.probe["parse_cache_ver"]);
-        let cver_raw = py_str(&discovered.probe["parse_ctx_ver"]);
         let sver_raw = py_str(&discovered.probe["sem_version"]);
-        let pver_rt = runtime_parse_cache_ver(&pver_raw);
-        full_parse_pkl_name = persistent_parse_pkl_name(&pver_raw);
-        cver_rt = if cver_raw.is_empty() {
-            PARSE_CTX_VER_BASE.to_string()
-        } else {
-            cver_raw
-        };
         let sver_rt = if sver_raw.is_empty() {
             base_sem_ver.clone()
         } else {
@@ -18491,6 +18578,291 @@ fn main() {
             buildsig::hash_files_rust_normalized(&dir, &[rs_p.clone(), lean_p.clone()], &[("dep", b"v2")])
                 .unwrap();
         assert_ne!(h_dep_changed, h_lean_changed, "Lean file change must rotate hash");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_1054_round2_nb_partial_ctx_self_heal_readonly_own_ctx_strict_doc_gc_and_locks() {
+        let dir = mk_temp_dir("inv10_1054_r2_nb");
+        let law_raw = dir.join("law_raw");
+        fs::create_dir_all(&law_raw).unwrap();
+        let f1 = law_raw.join("law_01.xml");
+        let f2 = law_raw.join("law_02.xml");
+        fs::write(&f1, b"<law id=\"L1\">alpha</law>").unwrap();
+        fs::write(&f2, b"<law id=\"L2\">beta_different_bucket</law>").unwrap();
+        let sha1 = sha256_file(&f1.to_string_lossy()).unwrap();
+        let sha2 = sha256_file(&f2.to_string_lossy()).unwrap();
+        assert_ne!(sha1, sha2);
+
+        let pver = "1234567890abcdef";
+        let cver = "fedcba0987654321";
+        let mk_law_json = |sha: &str, id: &str, is_ctx: bool, doc: Option<&str>| -> Value {
+            let mut v = json!({
+                "file": "x.xml",
+                "sha256": sha,
+                "id": id,
+                "name": id,
+                "kind": doc.unwrap_or("법률"),
+                "effective": "20260101",
+                "prom_date": "20251201",
+                "org": "법제처",
+                "articles": [{"no": "1", "title": "목적", "effective": "20260101", "text": "제1조.", "paras": []}],
+                "amendment": "",
+                "roundtrip_checked": 1,
+                "roundtrip_ok": 1,
+                "structure": "law",
+                "eff_clause": Value::Null,
+                "addendum": "",
+                "addendum_date": "",
+                "base_date": "20251201",
+                "annex_known": true,
+                "annexes": [],
+                "expiry": {"targets": [], "skipped": []}
+            });
+            if is_ctx {
+                v["context"] = Value::Bool(true);
+            }
+            if let Some(d) = doc {
+                v["doc"] = Value::String(d.to_string());
+            }
+            v
+        };
+        let mut bins = HashMap::new();
+        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
+        let mk_probe = |pv: &str, cv: &str| {
+            json!({
+                "pipeline_ver": "p1",
+                "parse_cache_ver": pv,
+                "parse_ctx_ver": cv,
+                "sem_version": "s1",
+                "rec_ver": "r1",
+                "knp_hash": "k1",
+                "kiwi_args": Value::Null,
+                "orjson": true,
+                "lean_src": "/x",
+                "lean_toolchain": "",
+                "group_schema": 2,
+                "np_avail": false
+            })
+        };
+
+        // 1. A-NB1 + B-NB2: Partial `parse_ctx_v_<cver>` self-heal EVEN when directory exists AND `.pkl` already holds BOTH keys!
+        let cd_partial = dir.join("cd_partial");
+        fs::create_dir_all(&cd_partial).unwrap();
+        let (law_raw_sub, _) = raw_pack_dir_and_gc_prefix(pver, "");
+        let ctx_sub = format!("parse_ctx_v_{cver}");
+        let raw_store = parse_pack::ParsePackStore::new(cd_partial.join(&law_raw_sub));
+        raw_store
+            .put_batch(&[
+                (
+                    sha1.clone(),
+                    std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
+                ),
+                (
+                    sha2.clone(),
+                    std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "L2", false, None))),
+                ),
+            ])
+            .unwrap();
+        // Pre-populate `.pkl` with BOTH sha1 and sha2 (so `pending.contains_key` is true for BOTH!),
+        // while `parse_ctx_v_<cver>` directory exists on disk with ONLY sha1!
+        let pkl_p = cd_partial.join(format!("parse_v_{pver}.pkl"));
+        {
+            let mut w = pickle::Writer::create(&pkl_p.to_string_lossy(), cver).unwrap();
+            for (sha, id) in [(&sha1, "L1"), (&sha2, "L2")] {
+                let sk = context_view(mk_law_json(sha, id, false, None));
+                let lp = law_to_pv(&sk).unwrap();
+                w.entry(
+                    &PV::Str(sha.clone()),
+                    &PV::Tuple(vec![PV::Str(id.into()), PV::Str(id.into()), lp]),
+                )
+                .unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let ctx_store_init = parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
+        ctx_store_init
+            .put_batch(&[(
+                sha1.clone(),
+                std_line(&parse_pack::strip_dynamic_fields(&context_view(mk_law_json(&sha1, "L1", false, None)))),
+            )])
+            .unwrap();
+        assert!(ctx_store_init.contains_live_bounded(&sha1));
+        assert!(!ctx_store_init.contains_live_bounded(&sha2), "negative precondition: sha2 missing from partial ctx_pack");
+
+        let out_heal = dir.join("out_partial_heal");
+        let a_heal = parse_args(&[
+            "all".into(),
+            "--raw".into(), law_raw.to_string_lossy().into(),
+            "--out".into(), out_heal.to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--cache-dir".into(), cd_partial.to_string_lossy().into(),
+        ]);
+        let mut b_heal = Build::new(a_heal, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        stage_parse(&mut b_heal).expect("partial ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
+        let ctx_store_after = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        assert!(
+            ctx_store_after.get(&sha1).is_some() && ctx_store_after.get(&sha2).is_some(),
+            "A-NB1/B-NB2: partial parse_ctx_v_{cver} must self-heal missing sha2 even when .pkl already had sha2"
+        );
+
+        // 1b. B-NB2 readonly shard own `--cache-dir` ctx_pack backfill (without touching readonly parent!):
+        let ro_parent = dir.join("ro_parent_empty");
+        let shard_cd = dir.join("shard_p01_cd");
+        fs::create_dir_all(&ro_parent).unwrap();
+        fs::create_dir_all(&shard_cd).unwrap();
+        let shard_raw_store = parse_pack::ParsePackStore::new(shard_cd.join(&law_raw_sub));
+        shard_raw_store
+            .put_batch(&[(
+                sha1.clone(),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
+            )])
+            .unwrap();
+        let single_raw = dir.join("single_raw");
+        fs::create_dir_all(&single_raw).unwrap();
+        fs::copy(&f1, single_raw.join("law_01.xml")).unwrap();
+        let out_shard = dir.join("out_shard");
+        let a_shard = parse_args(&[
+            "all".into(),
+            "--raw".into(), single_raw.to_string_lossy().into(),
+            "--out".into(), out_shard.to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--cache-dir".into(), shard_cd.to_string_lossy().into(),
+            "--parse-cache".into(), ro_parent.join(format!("parse_v_{pver}.pkl")).to_string_lossy().into(),
+            "--parse-cache-readonly".into(),
+        ]);
+        let mut b_shard = Build::new(a_shard, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        stage_parse(&mut b_shard).expect("readonly shard raw_pack hit must backfill own ctx_pack");
+        let shard_ctx_after = parse_pack::ParsePackStore::new_with_mode(shard_cd.join(&ctx_sub), true);
+        assert!(shard_ctx_after.get(&sha1).is_some(), "B-NB2: readonly shard own --cache-dir ctx_pack must be backfilled");
+        assert!(!ro_parent.join(&ctx_sub).exists(), "readonly parent must suffer 0 writes");
+
+        // 2. A-NB3: Strict `doc` payload tag validation (empty `doc` rejected in `--doc prec`, non-empty `doc` rejected in `--context`).
+        let doc_strict_cd = dir.join("doc_strict_cd");
+        let (prec_sub, prec_gc_prefix) = raw_pack_dir_and_gc_prefix(pver, "prec");
+        let untagged_prec_store = parse_pack::ParsePackStore::new(doc_strict_cd.join(&prec_sub));
+        untagged_prec_store
+            .put_batch(&[(
+                sha1.clone(),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "P1", false, None))),
+            )])
+            .unwrap();
+        let out_untagged = dir.join("out_untagged_doc");
+        let a_untagged = parse_args(&[
+            "all".into(),
+            "--raw".into(), single_raw.to_string_lossy().into(),
+            "--doc".into(), "prec".into(),
+            "--out".into(), out_untagged.to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--cache-dir".into(), doc_strict_cd.to_string_lossy().into(),
+        ]);
+        let mut b_untagged = Build::new(a_untagged, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        let err_untagged = stage_parse(&mut b_untagged).expect_err("A-NB3 negative: empty `doc` entry must be rejected in `--doc prec` mode");
+        assert!(err_untagged.contains("klaw-xml"));
+
+        let polluted_ctx_cd = dir.join("polluted_ctx_cd");
+        let polluted_ctx_store = parse_pack::ParsePackStore::new(polluted_ctx_cd.join(&ctx_sub));
+        polluted_ctx_store
+            .put_batch(&[(
+                sha2.clone(),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "D2", true, Some("prec")))),
+            )])
+            .unwrap();
+        let ctx_only_dir = dir.join("ctx_only_dir");
+        fs::create_dir_all(&ctx_only_dir).unwrap();
+        fs::copy(&f2, ctx_only_dir.join("law_02.xml")).unwrap();
+        let a_polluted_ctx = parse_args(&[
+            "all".into(),
+            "--raw".into(), single_raw.to_string_lossy().into(),
+            "--context".into(), ctx_only_dir.to_string_lossy().into(),
+            "--out".into(), dir.join("out_polluted_ctx").to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--cache-dir".into(), shard_cd.to_string_lossy().into(),
+            "--parse-cache".into(), polluted_ctx_cd.join(format!("parse_v_{pver}.pkl")).to_string_lossy().into(),
+            "--parse-cache-readonly".into(),
+        ]);
+        let mut b_polluted_ctx = Build::new(a_polluted_ctx, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        let err_ctx_doc = stage_parse(&mut b_polluted_ctx).expect_err("A-NB3 negative: non-empty `doc` entry in ctx_pack must be rejected");
+        assert!(err_ctx_doc.contains("klaw-xml"));
+
+        // 3. B-NB4: `gc_cache_versions` on `parse_raw_doc_<doc16>_v_*` + non-interference with `parse_raw_v_*`/other kinds/locked versions.
+        let gc_cd = dir.join("gc_doc_cd");
+        fs::create_dir_all(&gc_cd).unwrap();
+        let (prec_v1, _) = raw_pack_dir_and_gc_prefix("1111111111111111", "prec");
+        let (prec_v2_locked, _) = raw_pack_dir_and_gc_prefix("2222222222222222", "prec");
+        let (prec_v3, _) = raw_pack_dir_and_gc_prefix("3333333333333333", "prec");
+        let (prec_v4_cur, _) = raw_pack_dir_and_gc_prefix("4444444444444444", "prec");
+        let (detc_v1, _) = raw_pack_dir_and_gc_prefix("1111111111111111", "detc");
+        let (law_v1, _) = raw_pack_dir_and_gc_prefix("1111111111111111", "");
+        for dname in [&prec_v1, &prec_v2_locked, &prec_v3, &prec_v4_cur, &detc_v1, &law_v1] {
+            fs::create_dir_all(gc_cd.join(dname)).unwrap();
+        }
+        let _held_lock = acquire_cache_use_lock(&gc_cd, std::ffi::OsStr::new(&prec_v2_locked)).unwrap();
+        gc_cache_versions(&gc_cd, &prec_gc_prefix, &prec_v4_cur, 2);
+        assert!(gc_cd.join(&prec_v4_cur).is_dir(), "current prec version must remain");
+        assert!(gc_cd.join(&prec_v2_locked).is_dir(), "shared-locked prec version must survive GC");
+        assert!(
+            !gc_cd.join(&prec_v1).exists() || !gc_cd.join(&prec_v3).exists(),
+            "unlocked old prec doc versions exceeding keep=2 must be garbage-collected"
+        );
+        assert!(gc_cd.join(&detc_v1).is_dir(), "other doc kind must NOT be touched by prec GC");
+        assert!(gc_cd.join(&law_v1).is_dir(), "general parse_raw_v_* must NOT be touched by prec GC");
+
+        // 4. B-NB4 + B-NB3: `parse_cache_parent_dirs` dedup & `--cache-dir`-less shared use_lock coverage.
+        let sub_a = dir.join("dedup_a");
+        let sub_b = dir.join("dedup_b");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        let deduped = parse_cache_parent_dirs(&format!(
+            "bare1.pkl, ./bare2.pkl, {}/x.pkl, {}/../dedup_a/y.pkl, {}/z.pkl",
+            sub_a.display(),
+            sub_a.display(),
+            sub_b.display()
+        ));
+        assert_eq!(deduped.len(), 3, "bare/./ and canonical alias parents must deduplicate: {deduped:?}");
+        assert_eq!(deduped[0], PathBuf::from("."));
+
+        // Lock coverage without `--cache-dir`: writable explicit versioned `--parse-cache` holds shared locks on ctx_p_name & raw_p_name,
+        // and readonly without `--cache-dir` acquires existing locks!
+        let nocd_lock_dir = dir.join("nocd_lock_dir");
+        fs::create_dir_all(&nocd_lock_dir).unwrap();
+        let a_nocd_wr = parse_args(&[
+            "all".into(),
+            "--raw".into(), single_raw.to_string_lossy().into(),
+            "--out".into(), dir.join("out_nocd_wr").to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--parse-cache".into(), nocd_lock_dir.join(format!("parse_v_{pver}.pkl")).to_string_lossy().into(),
+        ]);
+        let b_nocd_wr = Build::new(a_nocd_wr, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_none(),
+            "B-NB3: writable explicit --parse-cache without --cache-dir must hold shared use_lock on ctx_pack"
+        );
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir, std::ffi::OsStr::new(&law_raw_sub)).unwrap().is_none(),
+            "B-NB3: writable explicit --parse-cache without --cache-dir must hold shared use_lock on raw_pack"
+        );
+        drop(b_nocd_wr);
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_some(),
+            "dropping Build must release shared use_lock"
+        );
+
+        let a_nocd_ro = parse_args(&[
+            "all".into(),
+            "--raw".into(), single_raw.to_string_lossy().into(),
+            "--out".into(), dir.join("out_nocd_ro").to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--parse-cache".into(), nocd_lock_dir.join(format!("parse_v_{pver}.pkl")).to_string_lossy().into(),
+            "--parse-cache-readonly".into(),
+        ]);
+        let b_nocd_ro = Build::new(a_nocd_ro, Env { rust_root: dir.clone(), bins, probe: mk_probe(pver, cver) }).unwrap();
+        assert!(
+            try_lock_cache_for_delete(&nocd_lock_dir, std::ffi::OsStr::new(&ctx_sub)).unwrap().is_none(),
+            "B-NB3: readonly explicit --parse-cache without --cache-dir must hold existing shared use_lock on ctx_pack"
+        );
+        drop(b_nocd_ro);
 
         let _ = fs::remove_dir_all(&dir);
     }
