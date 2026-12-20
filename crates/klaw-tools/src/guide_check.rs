@@ -532,7 +532,12 @@ fn html_block_start(line: &str) -> Option<HtmlBlockStart> {
     {
         return start(HtmlBlockEnd::BlankLine, true);
     }
-    if is_complete_html_tag_alone(t) {
+    // 타입 7은 여는 태그 이름이 pre/script/style/textarea 인 경우를 제외한다.
+    // `<script/>`·`<pre/>` 처럼 이름 바로 뒤가 `/` 라 타입 1에도 걸리지 않는 줄은
+    // HTML 블록이 아니라 문단/표 행이다. 닫는 태그(`</script>`)는 타입 7이다.
+    if is_complete_html_tag_alone(t)
+        && (closing || !matches!(name.as_str(), "pre" | "script" | "style" | "textarea"))
+    {
         return start(HtmlBlockEnd::BlankLine, false);
     }
     None
@@ -645,14 +650,28 @@ fn body_h1s(body: &str) -> (bool, Vec<String>) {
     let mut h1s = Vec::new();
     let mut first_content: Option<usize> = None;
     let mut html: Option<HtmlBlockEnd> = None;
+    // 표 상태는 check_body_structure 와 같은 판정 헬퍼로 추적한다: 표 뒤 `===` 행이나
+    // 표를 끝내는 완전한 태그 줄 뒤 `#` 를 H1 로 오인하지 않기 위해서다.
+    // (머리글 열 수, 다음 줄이 구분자 행이어야 하는지)
+    let mut table: Option<(usize, bool)> = None;
+    // 바로 앞 줄이 표 구분자·행으로 소비됐는지, HTML 블록 시작·내부·종료 표지 줄이었는지.
+    // 둘 다 뒤의 Setext 밑줄 본문이나 타입 7 줄의 문단 연속으로 볼 수 없다.
+    let mut prev_was_table_line = false;
+    let mut prev_was_html_line = false;
     for i in 0..lines.len() {
+        let prev_table_line = prev_was_table_line;
+        let prev_html_line = prev_was_html_line;
+        prev_was_table_line = false;
+        prev_was_html_line = false;
         let Some(ln) = lines[i] else {
+            table = None;
             continue;
         };
         if ln.trim().is_empty() {
             if matches!(html, Some(HtmlBlockEnd::BlankLine)) {
                 html = None;
             }
+            table = None;
             continue;
         }
         if first_content.is_none() {
@@ -662,25 +681,68 @@ fn body_h1s(body: &str) -> (bool, Vec<String>) {
             if html_block_end_reached(end, ln) {
                 html = None;
             }
+            prev_was_html_line = true;
             continue;
         }
         if let Some(start) = html_block_start(ln) {
-            let prev_is_text = i > 0 && is_setext_text_at(&lines, i - 1);
-            if start.interrupts_paragraph || !prev_is_text {
+            // 타입 7 줄은 앞 문단의 연속이면 인라인 HTML 이지만, 표 안이거나
+            // 앞 줄이 HTML 블록 종료 표지이면 새 HTML 블록이다.
+            let prev_is_text = !prev_table_line
+                && !prev_html_line
+                && i > 0
+                && is_setext_text_at(&lines, i - 1);
+            if start.interrupts_paragraph || table.is_some() || !prev_is_text {
+                table = None;
                 if !html_block_end_reached(&start.end, ln) {
                     html = Some(start.end);
                 }
+                prev_was_html_line = true;
                 continue;
             }
         }
-        if let Some(t) = atx_h1_text(ln) {
-            h1s.push(t);
+        if let Some((want, expect_separator)) = table {
+            if expect_separator {
+                if is_table_separator(ln) {
+                    table = Some((want, false));
+                    prev_was_table_line = true;
+                    continue;
+                }
+                table = None;
+            } else if starts_block_ending_table(ln) {
+                table = None;
+            } else {
+                // `===` 를 포함한 표 행은 Setext 본문이 아니다.
+                prev_was_table_line = true;
+                continue;
+            }
+        }
+        if atx_heading_level(ln).is_some() {
+            if let Some(t) = atx_h1_text(ln) {
+                h1s.push(t);
+            }
             continue;
         }
-        if is_setext_underline(ln, '=') && i > 0 && is_setext_text_at(&lines, i - 1) {
+        if is_setext_underline(ln, '=')
+            && !prev_table_line
+            && !prev_html_line
+            && i > 0
+            && is_setext_text_at(&lines, i - 1)
+        {
             if let Some(prev) = lines[i - 1] {
                 h1s.push(prev.trim().to_string());
             }
+            continue;
+        }
+        // 표 밖: 머리글 후보이고 바로 다음 줄이 구분자 행이면 표를 연다
+        // (check_body_structure 와 같은 조건. 인용 안 표는 열지 않는다).
+        let next_line = lines.get(i + 1).copied().flatten();
+        if strip_block_indent(ln).is_some_and(|r| !r.starts_with('>'))
+            && has_table_pipe(ln)
+            && html_block_start(ln).is_none()
+            && !is_footnote_definition(ln)
+            && next_line.is_some_and(is_table_separator)
+        {
+            table = Some((table_cells(ln).len(), true));
         }
     }
     let starts = first_content
@@ -786,10 +848,15 @@ fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
     let mut table: Option<(usize, bool)> = None;
     // 바로 앞 줄이 표의 머리글·구분자·행으로 소비됐는지(뒤의 `---` 를 Setext 밑줄로 오인 방지).
     let mut prev_was_table_line = false;
+    // 바로 앞 줄이 HTML 블록 시작·내부·종료 표지(`-->`·`</script>` 등) 줄이었는지.
+    // 종료 표지 줄은 Setext 본문이 아니고, 뒤 타입 7 줄의 문단 연속도 아니다.
+    let mut prev_was_html_line = false;
     for (idx, (line_no, slot)) in lines.iter().enumerate() {
         let line_no = *line_no;
         let prev_table_line = prev_was_table_line;
+        let prev_html_line = prev_was_html_line;
         prev_was_table_line = false;
+        prev_was_html_line = false;
         let Some(ln) = slot else {
             table = None;
             continue;
@@ -806,22 +873,32 @@ fn check_body_structure(rel: &str, body: &str, errors: &mut Vec<String>) {
             if html_block_end_reached(end, ln) {
                 html = None;
             }
+            prev_was_html_line = true;
             continue;
         }
         if let Some(start) = html_block_start(ln) {
             // 타입 7(완전한 태그만 있는 줄)은 앞 문단의 연속이면 인라인 HTML 이지만,
-            // 표 안에서는 표를 끝내는 HTML 블록이다.
-            let prev_is_text = idx > 0 && is_setext_text_at(&slots, idx - 1);
+            // 표 안이거나 앞 줄이 HTML 블록 종료 표지면 HTML 블록이다.
+            let prev_is_text = !prev_table_line
+                && !prev_html_line
+                && idx > 0
+                && is_setext_text_at(&slots, idx - 1);
             if start.interrupts_paragraph || table.is_some() || !prev_is_text {
                 table = None;
                 if !html_block_end_reached(&start.end, ln) {
                     html = Some(start.end);
                 }
+                prev_was_html_line = true;
                 continue;
             }
         }
         let mut level: Option<usize> = atx_heading_level(ln);
-        if level.is_none() && !prev_table_line && idx > 0 && is_setext_text_at(&slots, idx - 1) {
+        if level.is_none()
+            && !prev_table_line
+            && !prev_html_line
+            && idx > 0
+            && is_setext_text_at(&slots, idx - 1)
+        {
             if is_setext_underline(ln, '=') {
                 level = Some(1);
             } else if is_setext_underline(ln, '-') {
@@ -3405,6 +3482,173 @@ mod tests {
         assert!(
             !errors.iter().any(|e| e.contains("건너뜀")),
             "각주 정의 뒤 --- 를 Setext 로 오인함: {errors:?}"
+        );
+
+        // 자기닫힘 `<script/>`·`<pre/>` 등은 타입 7에서 제외돼 HTML 블록이 아니다:
+        // 1열 표 행으로 남고 뒤 ragged 행 검사도 유지된다.
+        for row in [
+            "<script/>",
+            "<pre/>",
+            "<style/>",
+            "<textarea/>",
+            "<SCRIPT/>",
+        ] {
+            fs::write(
+                &p,
+                format!(
+                    "{front}# 소개\n\n| a |\n| --- |\n{row}\n| 1 | 2 |\n"
+                ),
+            )
+            .unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                errors.iter().any(|e| e.contains("표 행 열 수 2")),
+                "자기닫힘 행 {row:?} 이 표를 닫아 뒤 행 검사가 꺼짐: {errors:?}"
+            );
+        }
+        // 대조: 완전한 태그 `<span/>` 와 닫는 태그 `</script>` 는 타입 7이라 표를 끝낸다.
+        for tail in ["<span/>\n| 1 | 2 | 3 |\n", "</script>\n| 1 | 2 | 3 |\n"] {
+            fs::write(
+                &p,
+                format!(
+                    "{front}# 소개\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n{tail}"
+                ),
+            )
+            .unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                !errors.iter().any(|e| e.contains("열 수")),
+                "타입 7 줄을 표 행으로 셈({tail:?}): {errors:?}"
+            );
+        }
+        // 자기닫힘 줄은 문단이라 뒤 `---` 가 Setext H2 이고, `<span/>` 뒤 `---` 는 HTML 내부다.
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n## A\n\n### B\n\n<script/>\n---\n\n#### C\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("제목 단계가 2에서 4로 건너뜀")),
+            "자기닫힘 문단 뒤 --- Setext 를 놓침: {errors:?}"
+        );
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n## A\n\n### B\n\n<span/>\n---\n\n#### C\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("건너뜀")),
+            "<span/> HTML 블록 뒤 --- 를 Setext 로 오인함: {errors:?}"
+        );
+
+        // 표 뒤 `===` 행은 Setext H1 이 아니다(1열 표는 오류 자체가 없고,
+        // 2열 표는 열 수 오류만 나고 가짜 H1 개수 오류는 겹치지 않는다).
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n| a |\n| --- |\nx\n===\ny\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("열 수") || e.contains("'# 제목' 이")),
+            "표 뒤 === 행을 H1 로 오인함: {errors:?}"
+        );
+        fs::write(
+            &p,
+            format!("{front}# 소개\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n===\n"),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 1"))
+                && !errors.iter().any(|e| e.contains("'# 제목' 이")),
+            "표 뒤 === 행에 가짜 H1 오류가 겹침: {errors:?}"
+        );
+        // 표를 끝내는 완전한 태그 줄 뒤 `#` 는 HTML 블록 내부라 H1 이 아니다.
+        for tag in ["<span>", "<span/>"] {
+            fs::write(
+                &p,
+                format!(
+                    "{front}# 소개\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n{tag}\n# Second\n\n## 소제목\n"
+                ),
+            )
+            .unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| e.contains("열 수") || e.contains("'# 제목' 이")),
+                "표 뒤 {tag} 다음 # 를 H1 로 오인함: {errors:?}"
+            );
+        }
+        // 대조: 표 뒤 빈 줄 다음 `#` 와 문단 뒤 `===` 는 진짜 두 번째 H1 이다.
+        for tail in [
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n# Second\n",
+            "둘째\n===\n",
+            "<script/>\n# Second\n",
+        ] {
+            fs::write(&p, format!("{front}# 소개\n\n{tail}")).unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                errors.iter().any(|e| e.contains("'# 제목' 이 2개")),
+                "진짜 두 번째 H1 을 놓침({tail:?}): {errors:?}"
+            );
+        }
+
+        // HTML 블록 종료 표지 줄 뒤 `---` 는 Setext H2 가 아니라 주제 구분선이다
+        // (타입 1~5 전부, 종료 표지 뒤에 내용이 붙은 줄 포함).
+        for html in [
+            "<!-- c\n-->\n",
+            "<!-- c\n--> text\n",
+            "<script>\nx\n</script>\n",
+            "<script>\n</script> text\n",
+            "<pre>\nx\n</pre>\n",
+            "<style>\nx\n</style>\n",
+            "<textarea>\nx\n</textarea>\n",
+            "<![CDATA[\nx\n]]>\n",
+            "<?php\nx\n?>\n",
+            "<!DOCTYPE\nhtml>\n",
+        ] {
+            fs::write(
+                &p,
+                format!("{front}# 소개\n\n## A\n\n### B\n\n{html}---\n\n#### C\n"),
+            )
+            .unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                !errors.iter().any(|e| e.contains("건너뜀")),
+                "HTML 종료 표지 뒤 --- 를 Setext 로 오인함({html:?}): {errors:?}"
+            );
+        }
+        // 종료 표지 뒤 `===` 도 Setext H1 이 아니고, 뒤 타입 7 줄은 새 HTML 블록이다.
+        for tail in [
+            "<!-- c\n-->\n===\n",
+            "<script>\nx\n</script>\n===\n",
+            "<!-- c\n-->\n<span>\n# Second\n\n## 소제목\n",
+        ] {
+            fs::write(&p, format!("{front}# 소개\n\n{tail}")).unwrap();
+            let (_c, errors) = load_chapters(&root);
+            assert!(
+                !errors.iter().any(|e| e.contains("'# 제목' 이")),
+                "HTML 종료 표지 뒤 모양을 H1 로 오인함({tail:?}): {errors:?}"
+            );
+        }
+        // 대조: 종료 표지 뒤 진짜 문단 다음 `---` 는 Setext H2 다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n## A\n\n### B\n\n<!-- c\n-->\n소제목\n---\n\n#### C\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("제목 단계가 2에서 4로 건너뜀")),
+            "HTML 종료 뒤 문단 Setext 를 놓침: {errors:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }
