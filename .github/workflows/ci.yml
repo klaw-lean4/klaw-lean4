@@ -5,12 +5,14 @@ on:
     branches: [develop, main]
   pull_request:
     branches: [develop, main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
   contents: read
 
 jobs:
   check:
+    if: github.event_name == 'push' || github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,6 +51,9 @@ jobs:
 
   governance:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-governance-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,12 +62,36 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
-      - name: Install klaw-gov from klaw-spec@v0.1.0
-        run: cargo install --locked --git https://github.com/klaw-lean4/klaw-spec.git --tag v0.1.0 --bin klaw-gov
-      - name: Verify klaw-gov
-        run: |+
+      - name: Cache Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-gov-cargo-${{ hashFiles('**/Cargo.lock', 'repos.lock.json') }}
+      - name: Install klaw-gov from klaw-spec@v0.1.1
+        run: cargo install --locked --git https://github.com/klaw-lean4/klaw-spec.git --tag v0.1.1 --bin klaw-gov
+      - name: Verify klaw-gov & repo gates
+        run: |
           echo '{"tool_name":"Bash","tool_input":{"command":"echo ok"}}' | klaw-gov sensitive-guard
+          klaw-gov doc-path-check
+          klaw-gov deps-check
+          cargo run --locked --quiet --bin klaw-tools -- pr-check --self-test
+      - name: Enforce PR governance contract (PR_RULES §2)
+        if: github.event_name == 'pull_request'
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          if [ -z "${EVENT_PATH:-}" ] || [ ! -s "$EVENT_PATH" ]; then
+            echo "FAIL: GITHUB_EVENT_PATH is unset or empty (INV-03)" >&2
+            exit 1
+          fi
+          cargo run --locked --quiet --bin klaw-tools -- pr-check --event "$EVENT_PATH"
   kernel-replay:
+    if: github.event_name == 'push' || github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

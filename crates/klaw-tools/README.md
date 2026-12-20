@@ -29,3 +29,4 @@ cargo test -p klaw-tools
 | `ir-report <github|apply|render|guard|comment> [options]` | 현황 보고서 데이터 병합·렌더링·가드 |
 | `propose-norm-rules <propose|gate> --build DIR --work DIR [options]` | 규범 규칙 후보 제안·게이트 검사 |
 | `supply-chain-check [--root DIR]` | 워크플로·툴체인·의존성 공급망 고정 검사 |
+| `pr-check (--event FILE \| --self-test)` | `docs/agents/PR_RULES.md` §2 PR 본문 6섹션·`mission:*` 라벨·이슈 연결 검사 |
