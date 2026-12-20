@@ -18,6 +18,10 @@ use std::process::Command;
 
 /// 같은 데이터에서 판정 결과(발견, 등급, IR, 생성 Lean)를 바꿀 수 있는 경로.
 const RESULT_PATHS: &[&str] = &[
+    // 루트 빌드 설정도 판정 결과를 바꿀 수 있다: 워크스페이스 구성·의존성 고정·툴체인 판.
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
     "crates",
     "lean/KLawC",
     "lean/KLawC.lean",
@@ -2527,6 +2531,18 @@ mod tests_878 {
                 .any(|(ok, m)| !ok && m.contains("빌드 커밋 줄이 하나")),
             "잘못된 두 번째 빌드 커밋 줄이 무시됨: {res2:?}"
         );
+    }
+
+    #[test]
+    fn result_paths_include_root_build_config() {
+        // 양성: 루트 매니페스트·잠금·툴체인 변경은 결과 경로로 세어 MINOR 판정에 닿아야 한다.
+        for p in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+            assert!(RESULT_PATHS.contains(&p), "{p} 가 RESULT_PATHS 에 없음");
+        }
+        // 음성: 문서·CI 경로는 결과 경로가 아니어서 PATCH 판정을 막지 않는다.
+        for p in ["docs/RELEASING.md", ".github/workflows/ci.yml", "README.md"] {
+            assert!(!RESULT_PATHS.contains(&p), "{p} 가 RESULT_PATHS 에 있음");
+        }
     }
 
     #[test]

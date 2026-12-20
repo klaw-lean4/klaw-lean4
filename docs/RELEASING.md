@@ -13,7 +13,7 @@
 
 - `develop`의 `VERSION`은 마지막으로 준비한 릴리스의 버전입니다(첫 릴리스 전에는 `0.0.0`).
 - `1.0.0` 전까지(0.x):
-  - **MINOR**: 지난 태그 뒤로 판정 결과에 닿는 경로(`crates/`, `lean/KLawC/`와 Lean 설정 파일, `pilot/`)가 바뀌었을 때.
+  - **MINOR**: 지난 태그 뒤로 판정 결과에 닿는 경로(루트 `Cargo.toml`·`Cargo.lock`·`rust-toolchain.toml`, `crates/`, `lean/KLawC/`와 Lean 설정 파일, `pilot/`)가 바뀌었을 때.
   - **PATCH**: 그 경로가 그대로일 때(문서, 스크립트, CI, 새 데이터로 README 통계만 갱신 등).
   - 이 판단은 `cargo run -p klaw-tools -- release-check bump`가 `git diff`로 내립니다. 사람이 고르지 않습니다.
 - 데이터만 새로 받으면 태그를 따로 만들지 않고, 다음 릴리스 절 제목의 데이터 날짜가 바뀝니다.
