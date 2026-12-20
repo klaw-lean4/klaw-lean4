@@ -1259,14 +1259,6 @@ impl ParsePackStore {
             .is_some_and(|end| end <= file_len)
     }
 
-    /// 페이로드 본문까지 검증해 live 엔트리가 실제로 조회 가능한지 확인한다(#1054 cue NB).
-    /// `contains_live_bounded` 는 인덱스·헤더·파일 경계만 보므로 레코드 압축 본문/CRC/SHA 가
-    /// 손상된 엔트리를 true 로 통과시켜 raw 적중 자가치유가 영구히 건너뛰어질 수 있다.
-    /// 자가치유 판정은 이 검증 기반 확인을 써서 손상 엔트리를 재기록 대상으로 삼는다(INV-07).
-    pub fn contains_verified(&self, sha_hex: &str) -> bool {
-        self.get(sha_hex).is_some()
-    }
-
     /// 단일 엔트리를 조회한다. 손상·절단·헤더 체크섬 불일치·해제 후 해시 불일치는 패닉 없이
     /// None(안전 Miss)을 돌려주며, 레코드 단위 손상은 형제 레코드를 지우지 않는다(BLK-6).
     pub fn get(&self, sha_hex: &str) -> Option<Vec<u8>> {

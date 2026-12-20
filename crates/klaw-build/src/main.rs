@@ -3873,6 +3873,17 @@ fn legacy_pkl_migration_marker(migrated: usize) -> Option<String> {
     (migrated > 0).then(|| format!("[1 parse] legacy .pkl → ctx_pack 이주: {migrated}건"))
 }
 
+/// ctx_pack 엔트리가 조회 경로와 같은 기준(페이로드 무결성 + sha256/context/doc 표지)으로
+/// 실제 적중 가능한지 확인한다(#1054 cue NB). 무결하지만 표지가 잘못된 엔트리는 조회에서
+/// 미스로 떨어지므로, 자가치유 판정도 같은 기준으로 봐야 보충이 건너뛰어지지 않는다(INV-07).
+fn ctx_pack_entry_valid(store: &parse_pack::ParsePackStore, sha: &str) -> bool {
+    let Some(bytes) = store.get(sha) else { return false };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    id_str(&val["sha256"]) == sha
+        && truthy(val.get("context"))
+        && val.get("doc").and_then(|x| x.as_str()).unwrap_or("").is_empty()
+}
+
 fn stage_parse(b: &mut Build) -> R<bool> {
     let all_files = b.all_files();
     let tmp = b.tmp()?;
@@ -4624,7 +4635,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             // `skeleton()`/`context_view()` 변경 등으로 `parse_ctx_ver` 만 바뀌거나(#1053),
             // `parse_ctx_v_<cver>` 디렉터리가 부분 기록 상태이거나, readonly 샤드가 자신의
             // 별도 `--cache-dir` `ctx_pack` 을 채워야 할 때(#1054 A-NB1/B-NB2), 주 입력(`raw_pack`)
-            // 적중(`from_miss == false`)분에서 항목 단위로 페이로드까지 검증하는 `contains_verified` 를 확인해
+            // 적중(`from_miss == false`)분에서 항목 단위로 페이로드·표지까지 검증하는 `ctx_pack_entry_valid` 를 확인해
             // 누락 엔트리를 `context_view` 로 즉시 자가치유한다.
             if let Some(r) = raw_hit_remain.get_mut(sha) {
                 *r -= 1;
@@ -4635,7 +4646,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         && !pkl_migrated_shas.contains(sha)
                         && ctx_pack_write_stores
                             .iter()
-                            .any(|cp| !cp.contains_verified(sha));
+                            .any(|cp| !ctx_pack_entry_valid(cp, sha));
                     if need_pkl || need_ctx {
                         let skel = context_view(law.clone());
                         if need_ctx {
@@ -18729,8 +18740,8 @@ fn main() {
             "negative precondition: payload corruption must make at least one ctx entry unreadable"
         );
         assert!(
-            !ctx_store_corrupt.contains_verified(&sha1) || !ctx_store_corrupt.contains_verified(&sha2),
-            "contains_verified must reject payload-corrupted ctx entries"
+            !ctx_store_corrupt.get(&sha1).is_some() || !ctx_store_corrupt.get(&sha2).is_some(),
+            "verified get must reject payload-corrupted ctx entries"
         );
         let out_heal2 = dir.join("out_partial_heal2");
         let a_heal2 = parse_args(&[
@@ -18746,6 +18757,42 @@ fn main() {
         assert!(
             ctx_store_healed.get(&sha1).is_some() && ctx_store_healed.get(&sha2).is_some(),
             "cue NB: payload-corrupted ctx entries must self-heal from raw_pack hits"
+        );
+
+        // 1a-cueNB2: 무결하지만 표지(doc)가 잘못된 ctx 엔트리도 raw 적중으로 자가치유돼야 한다.
+        // 조회는 표지 불일치를 미스로 처리하므로, 자가치유 판정이 무결성만 보면 보충이 건너뛰어진다.
+        let ctx_store_wrong_marker = parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
+        let mut wrong_marker = context_view(mk_law_json(&sha1, "L1", false, None));
+        wrong_marker["doc"] = Value::String("prec".into());
+        ctx_store_wrong_marker
+            .put_batch(&[(
+                sha1.clone(),
+                std_line(&parse_pack::strip_dynamic_fields(&wrong_marker)),
+            )])
+            .unwrap();
+        let ctx_store_wm_ro = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        assert!(
+            ctx_store_wm_ro.get(&sha1).is_some(),
+            "negative precondition: wrong-marker ctx entry is payload-intact"
+        );
+        assert!(
+            !ctx_pack_entry_valid(&ctx_store_wm_ro, &sha1),
+            "negative precondition: wrong-marker ctx entry must fail marker validation"
+        );
+        let out_heal3 = dir.join("out_partial_heal3");
+        let a_heal3 = parse_args(&[
+            "all".into(),
+            "--raw".into(), law_raw.to_string_lossy().into(),
+            "--out".into(), out_heal3.to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--cache-dir".into(), cd_partial.to_string_lossy().into(),
+        ]);
+        let mut b_heal3 = Build::new(a_heal3, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        stage_parse(&mut b_heal3).expect("wrong-marker ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
+        let ctx_store_healed3 = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        assert!(
+            ctx_pack_entry_valid(&ctx_store_healed3, &sha1) && ctx_pack_entry_valid(&ctx_store_healed3, &sha2),
+            "cue NB2: wrong-marker ctx entry must self-heal from raw_pack hits"
         );
 
         // 1b. B-NB2 readonly shard own `--cache-dir` ctx_pack backfill (without touching readonly parent!):
