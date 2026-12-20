@@ -165,6 +165,59 @@ pub fn hash_files(base: &Path, files: &[PathBuf]) -> Result<String, String> {
     Ok(hex8(&h.finalize()))
 }
 
+/// Rust(`.rs`) 파일은 주석·공백·`#[cfg(test)]` 항목을 토큰 기반으로 제거해(`strip_rust_for_hash`,
+/// 토큰화 실패 시 `TOKENIZE-FAIL` fail-closed 표식 포함) 해싱하고, 그 외 파일(`.lean` 등)은
+/// 원문 바이트 그대로 길이 접두사 서명을 계산한다(#1052 NB-3).
+pub fn hash_files_rust_normalized(
+    base: &Path,
+    files: &[PathBuf],
+    extra_entries: &[(&str, &[u8])],
+) -> Result<String, String> {
+    let mut fs_sorted: Vec<&PathBuf> = files.iter().collect();
+    fs_sorted.sort();
+    fs_sorted.dedup();
+    let total_entries = fs_sorted.len() + extra_entries.len();
+    let mut h = Sha256::new();
+    h.update((total_entries as u64).to_le_bytes());
+    for p in fs_sorted {
+        let rel = p.strip_prefix(base).unwrap_or(p);
+        let rel_s = rel
+            .to_str()
+            .ok_or_else(|| format!("비UTF-8 경로는 해시할 수 없습니다: {}", p.display()))?
+            .replace('\\', "/");
+        if rel_s.contains('\0') {
+            return Err(format!("경로에 NUL 이 있습니다: {}", p.display()));
+        }
+        let bytes = fs::read(p).map_err(|x| format!("파일 {} 읽기 실패: {x}", p.display()))?;
+        let is_rs = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+        h.update((rel_s.len() as u64).to_le_bytes());
+        h.update(rel_s.as_bytes());
+        if is_rs {
+            let src = std::str::from_utf8(&bytes)
+                .map_err(|x| format!("Rust 소스 비UTF-8 ({}): {x}", p.display()))?;
+            let norm = strip_rust_for_hash(src);
+            let nb = norm.as_bytes();
+            h.update((nb.len() as u64).to_le_bytes());
+            h.update(nb);
+        } else {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+    }
+    let mut extras: Vec<(&str, &[u8])> = extra_entries.to_vec();
+    extras.sort_by_key(|(k, _)| *k);
+    for (label, payload) in extras {
+        h.update((label.len() as u64).to_le_bytes());
+        h.update(label.as_bytes());
+        h.update((payload.len() as u64).to_le_bytes());
+        h.update(payload);
+    }
+    Ok(hex8(&h.finalize()))
+}
+
 /// Lean 파이프라인 입력: 루트 `KLawC.lean`·매니페스트·툴체인과 `KLawC/` 아래 `.lean`
 /// (예제 `KLawC/Examples` 는 제외) (#800).
 pub fn collect_lean_pipeline(repo_root: &Path) -> Result<Collected, String> {
@@ -1512,7 +1565,7 @@ pub fn extract_toml_dep_specs(toml_text: &str, dep_keys: &[&str]) -> Result<Stri
                 parts.extend(key.iter().map(String::as_str));
                 let full = parts.join(".");
                 let first_sec = section.first().map(String::as_str).unwrap_or("");
-                if matches!(first_sec, "features" | "patch" | "replace") {
+                if matches!(first_sec, "features" | "patch" | "replace" | "profile") {
                     common_lines.push(format!("{full} = {value}"));
                 }
                 let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1761,6 +1814,73 @@ pub struct StageBaseSigs {
     pub pipeline_base_ver: String,
 }
 
+/// 크레이트 `Cargo.toml` 의 런타임/빌드 의존성 중 Pack 저장 코덱 전용 크레이트(`zstd`, `flate2`)만 제외한
+/// 의미 의존성 패키지 이름을 결정적으로 추출한다(#1052 NB-2).
+pub fn extract_non_codec_crate_dep_keys(crate_toml: &str) -> Result<Vec<String>, String> {
+    const CODEC_ONLY_DEPS: &[&str] = &["zstd", "flate2"];
+    let mut keys = std::collections::BTreeSet::new();
+    let mut section: Vec<String> = Vec::new();
+    let mut renamed_in_section: BTreeMap<String, String> = BTreeMap::new();
+    let mut direct_candidates: Vec<String> = Vec::new();
+    for st in parse_toml_statements(crate_toml)? {
+        match st {
+            TomlStmt::Header { segments, .. } => {
+                section = segments;
+            }
+            TomlStmt::Assign { key, value } => {
+                let is_dep_sec = match section.as_slice() {
+                    [s] if s == "dependencies" || s == "build-dependencies" => true,
+                    [t, _, s] if t == "target" && (s == "dependencies" || s == "build-dependencies") => true,
+                    _ => false,
+                };
+                let sub_dep = match section.as_slice() {
+                    [s, dep] if (s == "dependencies" || s == "build-dependencies") => Some(dep.as_str()),
+                    [t, _, s, dep] if t == "target" && (s == "dependencies" || s == "build-dependencies") => Some(dep.as_str()),
+                    _ => None,
+                };
+                if let Some(alias) = sub_dep {
+                    direct_candidates.push(alias.to_string());
+                    if key.len() == 1 && key[0] == "package" {
+                        renamed_in_section.insert(alias.to_string(), toml_plain_string_value(&value));
+                    }
+                } else if is_dep_sec && !key.is_empty() {
+                    let alias = &key[0];
+                    direct_candidates.push(alias.clone());
+                    if key.len() == 2 && key[1] == "package" {
+                        renamed_in_section.insert(alias.clone(), toml_plain_string_value(&value));
+                    } else if let Some(pkg) = extract_inline_package_rename(&value) {
+                        renamed_in_section.insert(alias.clone(), pkg);
+                    }
+                }
+            }
+        }
+    }
+    for alias in direct_candidates {
+        let pkg = renamed_in_section.get(&alias).cloned().unwrap_or(alias);
+        if !pkg.is_empty() && !CODEC_ONLY_DEPS.contains(&pkg.as_str()) {
+            keys.insert(pkg);
+        }
+    }
+    Ok(keys.into_iter().collect())
+}
+
+fn extract_inline_package_rename(value: &str) -> Option<String> {
+    let t = value.trim();
+    let inner = t.strip_prefix('{')?.strip_suffix('}')?;
+    for part in inner.split(',') {
+        let mut kv = part.splitn(2, '=');
+        let k = kv.next()?.trim();
+        let v = kv.next()?.trim();
+        if k == "package" {
+            let plain = toml_plain_string_value(v);
+            if !plain.is_empty() {
+                return Some(plain);
+            }
+        }
+    }
+    None
+}
+
 pub fn compute_stage_base_sigs(
     repos_lock_json: &str,
     root_cargo_toml: &str,
@@ -1800,6 +1920,16 @@ pub fn compute_stage_base_sigs(
     let parse_deps = build_deps(&["klaw-xml", "serde_json"])?;
     let sem_deps = build_deps(&["ksem-front", "klaw-norm", "serde_json"])?;
     let knp_deps = build_deps(&["ksem-front"])?;
+    let mut pipe_dep_set: std::collections::BTreeSet<String> =
+        extract_non_codec_crate_dep_keys(crate_cargo_toml)?
+            .into_iter()
+            .collect();
+    for core_dep in ["klaw-xml", "ksem-front", "klaw-norm", "serde_json"] {
+        pipe_dep_set.insert(core_dep.to_string());
+    }
+    let pipe_dep_vec: Vec<String> = pipe_dep_set.into_iter().collect();
+    let pipe_dep_refs: Vec<&str> = pipe_dep_vec.iter().map(String::as_str).collect();
+    let pipe_deps = build_deps(&pipe_dep_refs)?;
 
     let parse_raw_ver = hash_parts(&[
         b"parse_raw_v2",
@@ -1837,6 +1967,7 @@ pub fn compute_stage_base_sigs(
         ingest_rev.as_bytes(),
         parser_rev.as_bytes(),
         verify_rev.as_bytes(),
+        pipe_deps.as_bytes(),
     ]);
 
     Ok(StageBaseSigs {

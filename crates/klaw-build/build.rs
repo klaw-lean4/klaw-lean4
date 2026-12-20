@@ -43,18 +43,7 @@ fn main() {
         build_files.push(p);
     }
     let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
-    // BLK-2: build_src_hash 는 단계 서명 DAG(laws_set 이하)에 들어간다. parse_pack.rs 의 압축·포맷
-    // 구현(레벨/크레이트/재개)을 여기서 해싱하면 압축 파라미터 변경만으로 12단계가 전량 무효화된다.
-    // parse_pack.rs 의 AST 의미는 PACK_SEMANTIC_VER+의미 함수로 parse_raw_ver 가 따로 추적하므로,
-    // build_src_hash 에서는 parse_pack.rs 를 빼고 나머지 생산 코드만 해싱한다.
-    let build_hash_files: Vec<PathBuf> = build_files
-        .iter()
-        .filter(|p| *p != &parse_pack_rs_path)
-        .cloned()
-        .collect();
-    let build_hash = buildsig::hash_files(repo_root, &build_hash_files).unwrap_or_else(|m| fail(&m));
-    println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
-
+    let crate_cargo_toml_path = crate_root.join("Cargo.toml");
     let repos_lock_path = repo_root.join("repos.lock.json");
     let root_cargo_toml_path = repo_root.join("Cargo.toml");
     let root_cargo_lock_path = repo_root.join("Cargo.lock");
@@ -79,20 +68,47 @@ fn main() {
     let main_rs_path = crate_root.join("src").join("main.rs");
     let main_rs_src = std::fs::read_to_string(&main_rs_path)
         .unwrap_or_else(|e| fail(&format!("src/main.rs 읽기 실패: {e}")));
-    let crate_cargo_toml_path = crate_root.join("Cargo.toml");
     let crate_cargo_toml_txt = std::fs::read_to_string(&crate_cargo_toml_path)
         .unwrap_or_else(|e| fail(&format!("크레이트 Cargo.toml 읽기 실패: {e}")));
     let cargo_lock_txt = std::fs::read_to_string(&root_cargo_lock_path)
         .unwrap_or_else(|e| fail(&format!("루트 Cargo.lock 읽기 실패: {e}")));
 
+    // BLK-2 + NB-2 + NB-3:
+    // - build_src_hash 와 pipeline_ver 는 parse_pack.rs 압축·포맷 구현과 코덱 전용 의존성(zstd/flate2)
+    //   변경에 회전하지 않도록 분리한다(AST 의미는 parse_raw_ver 가 의미 함수+PACK_SEMANTIC_VER 로 추적).
+    // - Rust 소스는 토큰 정규화(`strip_rust_for_hash`: 주석·`#[cfg(test)]` 제외, 문법 오류 시 fail-closed)로
+    //   해싱해 테스트·주석 수정이 12단계를 불필요하게 무효화하지 않게 한다.
+    // - 루트 Cargo.toml / Cargo.lock 원문 대신 비코덱 의미 의존성의 전이 폐쇄 스펙만 서명에 반영한다.
+    let build_hash_files: Vec<PathBuf> = build_files
+        .iter()
+        .filter(|p| *p != &parse_pack_rs_path && *p != &crate_cargo_toml_path)
+        .cloned()
+        .collect();
+    let crate_non_codec_keys =
+        buildsig::extract_non_codec_crate_dep_keys(&crate_cargo_toml_txt).unwrap_or_else(|m| fail(&m));
+    let crate_non_codec_refs: Vec<&str> = crate_non_codec_keys.iter().map(String::as_str).collect();
+    let crate_non_codec_spec = format!(
+        "{}\n{}\n{}",
+        buildsig::extract_toml_dep_specs(&root_cargo_toml_txt, &crate_non_codec_refs)
+            .unwrap_or_else(|m| fail(&m)),
+        buildsig::extract_toml_dep_specs(&crate_cargo_toml_txt, &crate_non_codec_refs)
+            .unwrap_or_else(|m| fail(&m)),
+        buildsig::extract_cargolock_dep_specs(&cargo_lock_txt, &crate_non_codec_refs)
+            .unwrap_or_else(|m| fail(&m)),
+    );
+    let build_hash = buildsig::hash_files_rust_normalized(
+        repo_root,
+        &build_hash_files,
+        &[("crates/klaw-build/Cargo.toml#non-codec", crate_non_codec_spec.as_bytes())],
+    )
+    .unwrap_or_else(|m| fail(&m));
+    println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
+
     let lean = buildsig::collect_lean_pipeline(repo_root).unwrap_or_else(|m| fail(&m));
-    // pipeline_ver 도 압축 구현(parse_pack.rs) 전체에 회전하지 않게 한다(BLK-2).
-    // AST 의미는 parse_raw_ver 가 의미 함수+PACK_SEMANTIC_VER 로 따로 추적한다.
-    let mut pipe_files: Vec<PathBuf> = build_hash_files.clone();
+    let mut pipe_files: Vec<PathBuf> = build_hash_files;
     pipe_files.extend(lean.files);
-    pipe_files.push(root_cargo_toml_path);
-    pipe_files.push(root_cargo_lock_path.clone());
-    let pipe_files_hash = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
+    let pipe_files_hash =
+        buildsig::hash_files_rust_normalized(repo_root, &pipe_files, &[]).unwrap_or_else(|m| fail(&m));
 
     let sigs = buildsig::compute_stage_base_sigs(
         &repos_lock_txt,

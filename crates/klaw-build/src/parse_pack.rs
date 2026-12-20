@@ -26,7 +26,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -615,6 +615,7 @@ fn encode_records_flat(
     Ok(out)
 }
 
+#[cfg(test)]
 fn encode_record_with_chunk_size(
     key_hex: &str,
     raw: &[u8],
@@ -907,16 +908,82 @@ fn compact_bucket_bytes_v3(old_blob: &[u8], old_idx: &BucketIndex) -> (Vec<u8>, 
     )
 }
 
-/// 레코드 목록(키→원문 바이트)을 정해진 순서대로 KPK3 레코드 영역과 인덱스로 만든다.
+/// footer(`KIX2`/`KEND`)가 절단·손상돼 `split_v3_file` 이 실패한 KPK3 버킷에서도
+/// 앞쪽 자기서술형 레코드 헤더(`REC_HDR_LEN` + 헤더 CRC32 + 해제 후 원본 CRC32/SHA-256)를
+/// 선형 스캔해 온전한 형제 레코드를 모두 건진다(BLK-7 / #412 BLK-3).
+fn salvage_v3_records_linear(bucket: u8, bytes: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
+    parse_v3_pack_header(bytes).ok()?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = BTreeMap::new();
+    let mut pos = PACK_HDR_LEN;
+    while let Some(hdr_end) = pos.checked_add(REC_HDR_LEN) {
+        if hdr_end > bytes.len() {
+            break;
+        }
+        let hdr = &bytes[pos..hdr_end];
+        if hdr[0] != CODEC_ZSTD || hdr[2] != 0 || hdr[3] as u32 != PACK_SCHEMA_VER {
+            break;
+        }
+        let stored_crc = u32::from_le_bytes(hdr[96..100].try_into().ok()?);
+        if crc32(&hdr[0..96]) != stored_crc {
+            break;
+        }
+        let rec_len_u64 = u64::from_le_bytes(hdr[88..96].try_into().ok()?);
+        if rec_len_u64 < REC_HDR_LEN as u64 || rec_len_u64 > MAX_COMP_RECORD_BYTES as u64 {
+            break;
+        }
+        let rec_len = rec_len_u64 as usize;
+        let Some(rec_end) = pos.checked_add(rec_len) else {
+            break;
+        };
+        if rec_end > bytes.len() {
+            break;
+        }
+        let mut raw_sha = [0u8; 32];
+        raw_sha.copy_from_slice(&hdr[20..52]);
+        let mut key_sha = [0u8; 32];
+        key_sha.copy_from_slice(&hdr[52..84]);
+        let mut key_hex = String::with_capacity(64);
+        for &b in &key_sha {
+            key_hex.push(HEX[(b >> 4) as usize] as char);
+            key_hex.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        if bucket_of_sha(&key_hex) == Some(bucket) {
+            let ent = IndexEntry {
+                offset: pos as u64,
+                comp_len: rec_len as u32,
+                raw_sha,
+            };
+            if let Ok(raw) = decode_v3_record(&bytes[pos..rec_end], &key_sha, &ent) {
+                out.insert(key_hex, raw);
+            }
+        }
+        // 헤더 CRC32 와 길이 경계가 검증됐으므로 개별 레코드 페이로드만 손상됐더라도
+        // 뒤따르는 온전한 형제 레코드까지 계속 건진다.
+        pos = rec_end;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// 레코드 목록(키→원문 바이트)을 키 오름차순 정준 배치로 정렬·중복제거해 KPK3 레코드 영역과 인덱스로 만든다.
+/// 입력 배치의 전달 순서(역순·해시맵 순회·다중 flush·재개)와 무관하게 항상 바이트 동일한 0-Diff 레이아웃을 보장한다.
 fn build_bucket_v3(items: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, BucketIndex), String> {
-    let inputs: Vec<(&str, &[u8])> = items.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let mut canonical: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for (k, v) in items {
+        canonical.insert(k.as_str(), v.as_slice());
+    }
+    let inputs: Vec<(&str, &[u8])> = canonical.into_iter().collect();
     let encs = encode_records_flat(&inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE)?;
     let mut blob = default_pack_header();
     let mut idx = BucketIndex::default();
-    for ((key, _), (rec, rec_len, raw_sha)) in items.iter().zip(encs) {
+    for ((key, _), (rec, rec_len, raw_sha)) in inputs.iter().zip(encs) {
         let offset = blob.len() as u64;
         blob.extend_from_slice(&rec);
-        idx.live.insert(key.clone(), IndexEntry { offset, comp_len: rec_len, raw_sha });
+        idx.live.insert((*key).to_string(), IndexEntry { offset, comp_len: rec_len, raw_sha });
         idx.total_records += 1;
     }
     Ok((blob, idx))
@@ -953,9 +1020,16 @@ pub struct ParsePackStore {
     read_only: bool,
     idx_cache: Mutex<HashMap<u8, BucketIndex>>,
     /// 검증 완료 버킷의 (파일 길이, mtime_ns, 파일 SHA-256). 메타가 같고
-    /// 매니페스트 해시와 일치하면 재읽기·재해싱 없이 완료로 인정한다.
+    /// 이미 파일 전체 SHA-256 과 매니페스트 일치가 확인된 버킷의 `(파일 길이, mtime_ns, file_sha256, 해제 검증된 키 집합)`.
+    /// 동일 프로세스 안의 반복 `put_batch` 에서 파일 메타가 바뀌지 않고 매니페스트 해시와 일치하며
+    /// 요청 키가 모두 실제 페이로드 검증을 거친 `verified_keys` 에 포함될 때만 재읽기·재해제 없이 건너뛴다.
     /// get 검증 실패 시 idx_cache 와 함께 무효화되어 자기치유 경로를 탄다.
-    verified_cache: Mutex<HashMap<u8, (u64, u128, String)>>,
+    verified_cache: Mutex<HashMap<u8, (u64, u128, String, HashSet<String>)>>,
+}
+
+#[derive(Default)]
+struct ManifestBatchUpdates {
+    dirty: BTreeMap<String, ManifestBucket>,
 }
 
 impl ParsePackStore {
@@ -1013,26 +1087,20 @@ impl ParsePackStore {
         }
     }
 
-    fn commit_manifest(
+    fn commit_manifest_updates(
         &self,
-        manifest: &Mutex<PackManifest>,
-        bucket: u8,
-        file_bytes: &[u8],
+        updates: &BTreeMap<String, ManifestBucket>,
     ) -> Result<(), String> {
-        let mut guard = manifest.lock().map_err(|_| "pack 매니페스트 잠금 실패".to_string())?;
+        if updates.is_empty() {
+            return Ok(());
+        }
         // 디스크의 현재 매니페스트를 다시 읽어 병합한다. 스냅샷으로 덮으면 다른
         // 프로세스/배치가 완료한 버킷 기록이 증발한다.
-        let disk = self.read_manifest();
-        for (k, v) in disk.buckets {
-            guard.buckets.entry(k).or_insert(v);
+        let mut disk = self.read_manifest();
+        disk.schema = MANIFEST_SCHEMA;
+        for (k, v) in updates {
+            disk.buckets.insert(k.clone(), v.clone());
         }
-        if guard.schema != MANIFEST_SCHEMA {
-            guard.schema = MANIFEST_SCHEMA;
-        }
-        guard.buckets.insert(
-            format!("{bucket:02x}"),
-            ManifestBucket { file_sha256: sha256_hex(file_bytes) },
-        );
         // 손상 매니페스트를 덮기 전에 증거로 보존한다(완료 기록 증발을 침묵시키지 않음).
         let mp = self.manifest_path();
         if let Ok(existing) = fs::read(&mp) {
@@ -1044,7 +1112,7 @@ impl ParsePackStore {
                 eprintln!("[주의] 손상 parse_pack 매니페스트를 {} 로 보존하고 재작성합니다", aside.display());
             }
         }
-        let bytes = guard.encode()?;
+        let bytes = disk.encode()?;
         atomic_write(&mp, &bytes)
     }
 
@@ -1253,16 +1321,23 @@ impl ParsePackStore {
                 .ok_or_else(|| format!("parse_pack: 버킷 계산 실패 ({sha:?})"))?;
             by_bucket.entry(b).or_default().push((norm_sha, raw.as_slice()));
         }
-        let manifest = Mutex::new(self.read_manifest());
+        let initial_manifest = self.read_manifest();
+        let updates = Mutex::new(ManifestBatchUpdates::default());
         let buckets: Vec<(u8, Vec<(String, &[u8])>)> = by_bucket.into_iter().collect();
         let results: Vec<Result<usize, String>> = buckets
             .into_par_iter()
-            .map(|(bucket, batch)| self.put_bucket(bucket, &batch, &manifest))
+            .map(|(bucket, batch)| self.put_bucket(bucket, &batch, &initial_manifest, &updates))
             .collect();
+        let dirty = updates
+            .into_inner()
+            .map_err(|_| "pack 매니페스트 갱신 잠금 실패".to_string())?
+            .dirty;
+        let manifest_res = self.commit_manifest_updates(&dirty);
         let mut written = 0usize;
         for r in results {
             written += r?;
         }
+        manifest_res?;
         Ok(written)
     }
 
@@ -1282,9 +1357,10 @@ impl ParsePackStore {
         bucket: u8,
         records_area: &[u8],
         idx: &BucketIndex,
-        manifest: &Mutex<PackManifest>,
+        updates: &Mutex<ManifestBatchUpdates>,
     ) -> Result<(), String> {
         let file_bytes = wrap_v3_file(records_area, idx)?;
+        let file_sha = sha256_hex(&file_bytes);
         let bpath = self.bucket_path(bucket);
         atomic_write(&bpath, &file_bytes)?;
         // legacy KPK2 시절의 별도 .idx 는 KPK3 이주 후 남기지 않는다.
@@ -1292,41 +1368,74 @@ impl ParsePackStore {
         if ipath.exists() {
             let _ = fs::remove_file(&ipath);
         }
-        self.commit_manifest(manifest, bucket, &file_bytes)?;
+        {
+            let mut g = updates
+                .lock()
+                .map_err(|_| "pack 매니페스트 갱신 잠금 실패".to_string())?;
+            g.dirty.insert(
+                format!("{bucket:02x}"),
+                ManifestBucket { file_sha256: file_sha.clone() },
+            );
+        }
         if let Ok(mut guard) = self.idx_cache.lock() {
             guard.insert(bucket, idx.clone());
         }
         if let Some((len, mtime_ns)) = Self::file_meta_key(&bpath) {
             if let Ok(mut guard) = self.verified_cache.lock() {
-                guard.insert(bucket, (len, mtime_ns, sha256_hex(&file_bytes)));
+                let all_keys: HashSet<String> = idx.live.keys().cloned().collect();
+                guard.insert(bucket, (len, mtime_ns, file_sha, all_keys));
             }
         }
         Ok(())
+    }
+
+    fn salvage_v3_bucket(&self, bucket: u8, pb: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
+        if classify_pack(pb) != PackKind::V3Zstd {
+            return None;
+        }
+        if let Ok((records_area, idx)) = split_v3_file(pb) {
+            let mut m = BTreeMap::new();
+            for (sha, ent) in &idx.live {
+                if let Some(key_sha) = sha_hex_bytes(sha) {
+                    if let Some(raw) =
+                        decode_entry_from_blob(&records_area, PackKind::V3Zstd, &key_sha, ent)
+                    {
+                        m.insert(sha.clone(), raw);
+                    }
+                }
+            }
+            if !m.is_empty() {
+                return Some(m);
+            }
+        }
+        salvage_v3_records_linear(bucket, pb)
     }
 
     fn put_bucket(
         &self,
         bucket: u8,
         batch: &[(String, &[u8])],
-        manifest: &Mutex<PackManifest>,
+        initial_manifest: &PackManifest,
+        updates: &Mutex<ManifestBatchUpdates>,
     ) -> Result<usize, String> {
         let bpath = self.bucket_path(bucket);
-        let manifest_entry = manifest
-            .lock()
-            .map_err(|_| "pack 매니페스트 잠금 실패".to_string())?
+        let manifest_entry = initial_manifest
             .buckets
             .get(&format!("{bucket:02x}"))
             .cloned();
         // 검증 캐시 적중: 파일 메타·매니페스트 해시가 그대로이고 요청 키가 모두
-        // 캐시 인덱스에 같은 raw_sha 로 있으면 재읽기·재해싱·재해제 없이 건너뛴다.
+        // 이미 페이로드 해제 검증을 거친 verified_keys 에 같은 raw_sha 로 있을 때만 건너뛴다.
         // get 검증 실패는 idx_cache/verified_cache 를 비우므로 이 단축을 타지 않는다.
         if let (Some(mb), Some((len, mtime_ns))) = (&manifest_entry, Self::file_meta_key(&bpath)) {
             let verified_hit = self
                 .verified_cache
                 .lock()
                 .map(|g| {
-                    g.get(&bucket).is_some_and(|(l, m, sha)| {
-                        *l == len && *m == mtime_ns && sha == &mb.file_sha256
+                    g.get(&bucket).is_some_and(|(l, m, sha, vkeys)| {
+                        *l == len
+                            && *m == mtime_ns
+                            && sha == &mb.file_sha256
+                            && batch.iter().all(|(k, _)| vkeys.contains(k))
                     })
                 })
                 .unwrap_or(false);
@@ -1354,22 +1463,13 @@ impl ParsePackStore {
             (None, Some(pb)) => classify_pack(pb) == PackKind::LegacyDeflate,
             (None, None) => false,
         };
-        if committed {
-            if let (Some(mb), Some((len, mtime_ns))) =
-                (&manifest_entry, Self::file_meta_key(&bpath))
-            {
-                if let Ok(mut guard) = self.verified_cache.lock() {
-                    guard.insert(bucket, (len, mtime_ns, mb.file_sha256.clone()));
-                }
-            }
-        }
 
         // KPK2 legacy 버킷: 변경이 없으면 그대로 두고, 변경이 있으면 버킷 전체를 KPK3 로 옮긴다.
         if committed && fs_pack.as_deref().map(classify_pack) == Some(PackKind::LegacyDeflate) {
             let pb = fs_pack.unwrap();
             let Some(idx) = self.load_legacy_index_from_disk(bucket) else {
                 // legacy 인덱스가 없거나 손상: 아래의 KPK3 배치 재빌드로 떨어진다.
-                return self.put_kpk3_uncommitted(bucket, batch, manifest, None);
+                return self.put_kpk3_uncommitted(bucket, batch, updates, None);
             };
             let mut changed = 0usize;
             let mut raws: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -1398,34 +1498,27 @@ impl ParsePackStore {
             // 그래야 다음 호출부터 legacy 전 레코드 재해제를 반복하지 않는다.
             let items: Vec<(String, Vec<u8>)> = raws.into_iter().collect();
             let (new_blob, new_idx) = build_bucket_v3(&items)?;
-            self.write_bucket_file(bucket, &new_blob, &new_idx, manifest)?;
+            self.write_bucket_file(bucket, &new_blob, &new_idx, updates)?;
             return Ok(changed);
         }
 
         if !committed {
-            // 매니페스트 미기록/불일치 KPK3 버킷: 기존 파일에서 검증된 레코드만 형제 보존용으로 건진다.
-            let salvaged = match fs_pack.as_deref() {
-                Some(pb) if classify_pack(pb) == PackKind::V3Zstd => split_v3_file(pb).ok().and_then(|(records_area, idx)| {
-                    let mut m = BTreeMap::new();
-                    for (sha, ent) in &idx.live {
-                        if let Some(key_sha) = sha_hex_bytes(sha) {
-                            if let Some(raw) = decode_entry_from_blob(&records_area, PackKind::V3Zstd, &key_sha, ent) {
-                                m.insert(sha.clone(), raw);
-                            }
-                        }
-                    }
-                    Some(m)
-                }),
-                _ => None,
-            };
-            return self.put_kpk3_uncommitted(bucket, batch, manifest, salvaged);
+            // 매니페스트 미기록/불일치/footer 손상 KPK3 버킷: footer 인덱스 또는 자기서술형 레코드 헤더
+            // 선형 스캔으로 검증된 형제 레코드만 보존용으로 건진다(BLK-7 / #412 BLK-3).
+            let salvaged = fs_pack
+                .as_deref()
+                .and_then(|pb| self.salvage_v3_bucket(bucket, pb));
+            return self.put_kpk3_uncommitted(bucket, batch, updates, salvaged);
         }
 
         // 완료된 KPK3 버킷: footer 인덱스와 레코드 영역을 불러 차집합만 덧붙인다.
         let pb = fs_pack.ok_or_else(|| "완료 버킷 파일이 사라졌습니다".to_string())?;
         let (mut blob, mut idx) = match split_v3_file(&pb) {
             Ok(x) => x,
-            Err(_) => return self.put_kpk3_uncommitted(bucket, batch, manifest, None),
+            Err(_) => {
+                let salvaged = self.salvage_v3_bucket(bucket, &pb);
+                return self.put_kpk3_uncommitted(bucket, batch, updates, salvaged);
+            }
         };
         // 요청 키가 live 에 있고 raw_sha 가 같아도 해제 검증까지 통과해야 인정한다.
         // 매니페스트까지 함께 바뀐 손상 레코드는 여기서 걸러져 강제 재기록으로 자기치유된다.
@@ -1447,6 +1540,21 @@ impl ParsePackStore {
         if pending.is_empty() {
             if let Ok(mut guard) = self.idx_cache.lock() {
                 guard.insert(bucket, idx.clone());
+            }
+            if let (Some(mb), Some((len, mtime_ns))) =
+                (&manifest_entry, Self::file_meta_key(&bpath))
+            {
+                if let Ok(mut guard) = self.verified_cache.lock() {
+                    let entry = guard.entry(bucket).or_insert_with(|| {
+                        (len, mtime_ns, mb.file_sha256.clone(), HashSet::new())
+                    });
+                    if entry.0 != len || entry.1 != mtime_ns || entry.2 != mb.file_sha256 {
+                        *entry = (len, mtime_ns, mb.file_sha256.clone(), HashSet::new());
+                    }
+                    for (sha, _) in batch {
+                        entry.3.insert(sha.clone());
+                    }
+                }
             }
             return Ok(0);
         }
@@ -1477,56 +1585,29 @@ impl ParsePackStore {
         } else {
             (blob, idx)
         };
-        self.write_bucket_file(bucket, &final_blob, &final_idx, manifest)?;
+        self.write_bucket_file(bucket, &final_blob, &final_idx, updates)?;
         Ok(written)
     }
 
-    /// 완료로 인정되지 않은 KPK3 버킷을 배치에서 재빌드한다.
-    /// - salvaged(검증된 기존 레코드)가 있고 그 키들이 모두 요청 배치에 덮이면: 콜드와 0-Diff 를 위해
-    ///   배치 순서 그대로 전체를 다시 인코딩한다(재개).
-    /// - salvaged 에 요청 배치가 덮지 않는 형제 키가 있으면: 형제를 보존하고 배치 키와 병합해
-    ///   키 정렬 순서로 재인코딩한다(단일 레코드 손상 시 형제 보존, BLK-6).
-    /// - salvaged 가 없으면: 배치 순서 그대로 재빌드한다.
+    /// 완료로 인정되지 않은 KPK3 버킷을 검증된 형제 레코드(`salvaged`)와 병합해
+    /// 정준 키 정렬(0-Diff) 순서로 재빌드한다.
     fn put_kpk3_uncommitted(
         &self,
         bucket: u8,
         batch: &[(String, &[u8])],
-        manifest: &Mutex<PackManifest>,
+        updates: &Mutex<ManifestBatchUpdates>,
         salvaged: Option<BTreeMap<String, Vec<u8>>>,
     ) -> Result<usize, String> {
-        let batch_keys: std::collections::BTreeSet<&str> =
-            batch.iter().map(|(k, _)| k.as_str()).collect();
-        let mut written = 0usize;
-        let items: Vec<(String, Vec<u8>)> = match salvaged {
-            Some(mut sal) if !sal.is_empty() => {
-                let all_covered = sal.keys().all(|k| batch_keys.contains(k.as_str()));
-                if all_covered {
-                    for (k, raw) in batch {
-                        let raw_sha = sha256_bytes(raw);
-                        if !sal.get(k).is_some_and(|old| sha256_bytes(old) == raw_sha) {
-                            written += 1;
-                        }
-                    }
-                    batch.iter().map(|(k, raw)| (k.clone(), raw.to_vec())).collect()
-                } else {
-                    for (k, raw) in batch {
-                        let raw_sha = sha256_bytes(raw);
-                        if !sal.get(k).is_some_and(|old| sha256_bytes(old) == raw_sha) {
-                            written += 1;
-                        }
-                        sal.insert(k.clone(), raw.to_vec());
-                    }
-                    sal.into_iter().collect()
-                }
-            }
-            _ => {
-                written = batch.len();
-                batch.iter().map(|(k, raw)| (k.clone(), raw.to_vec())).collect()
-            }
-        };
+        let mut merged: BTreeMap<String, Vec<u8>> = salvaged.unwrap_or_default();
+        let mut batch_keys: BTreeSet<&str> = BTreeSet::new();
+        for (k, raw) in batch {
+            batch_keys.insert(k.as_str());
+            merged.insert(k.clone(), raw.to_vec());
+        }
+        let items: Vec<(String, Vec<u8>)> = merged.into_iter().collect();
         let (new_blob, new_idx) = build_bucket_v3(&items)?;
-        self.write_bucket_file(bucket, &new_blob, &new_idx, manifest)?;
-        Ok(written)
+        self.write_bucket_file(bucket, &new_blob, &new_idx, updates)?;
+        Ok(batch_keys.len())
     }
 
     /// 테스트·운영용: 검증을 통과한 살아있는 엔트리만 새 버킷 파일로 압축한다.
@@ -1546,12 +1627,12 @@ impl ParsePackStore {
         let blob = fs::read(&bpath)
             .map_err(|e| format!("pack 읽기 실패 ({}): {e}", bpath.display()))?;
         let kind = classify_pack(&blob);
-        let manifest = Mutex::new(self.read_manifest());
+        let updates = Mutex::new(ManifestBatchUpdates::default());
         match kind {
             PackKind::V3Zstd => {
                 let (records_area, _) = split_v3_file(&blob)?;
                 let (new_blob, new_idx) = compact_bucket_bytes_v3(&records_area, &idx);
-                self.write_bucket_file(bucket, &new_blob, &new_idx, &manifest)?;
+                self.write_bucket_file(bucket, &new_blob, &new_idx, &updates)?;
             }
             PackKind::LegacyDeflate => {
                 let mut items: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1566,10 +1647,15 @@ impl ParsePackStore {
                 }
                 items.sort_by(|a, b| a.0.cmp(&b.0));
                 let (new_blob, new_idx) = build_bucket_v3(&items)?;
-                self.write_bucket_file(bucket, &new_blob, &new_idx, &manifest)?;
+                self.write_bucket_file(bucket, &new_blob, &new_idx, &updates)?;
             }
             PackKind::Unknown => return Err("알 수 없는 pack 매직 — compact 할 수 없습니다".into()),
         }
+        let dirty = updates
+            .into_inner()
+            .map_err(|_| "pack 매니페스트 갱신 잠금 실패".to_string())?
+            .dirty;
+        self.commit_manifest_updates(&dirty)?;
         Ok(true)
     }
 }
@@ -2343,6 +2429,127 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn inv10_blk2_reverse_cold_vs_multi_flush_and_salvaged_footer_corruption_zero_diff() {
+        let dir_sorted = mk_tmp("inv10_blk2_sorted");
+        let dir_reverse = mk_tmp("inv10_blk2_reverse");
+        let dir_multi = mk_tmp("inv10_blk2_multi");
+        let mk = |c: &str| format!("9f{}", c.repeat(62));
+        let sorted_items: Vec<(String, Vec<u8>)> = ["1", "5", "9"]
+            .iter()
+            .map(|c| (mk(c), format!("{{\"id\":\"{c}\"}}").into_bytes()))
+            .collect();
+        let reverse_items: Vec<(String, Vec<u8>)> = sorted_items.iter().rev().cloned().collect();
+
+        ParsePackStore::new(dir_sorted.clone()).put_batch(&sorted_items).unwrap();
+        ParsePackStore::new(dir_reverse.clone()).put_batch(&reverse_items).unwrap();
+        let multi = ParsePackStore::new(dir_multi.clone());
+        multi.put_batch(&sorted_items[2..]).unwrap();
+        multi.put_batch(&sorted_items[..1]).unwrap();
+        multi.put_batch(&sorted_items[1..2]).unwrap();
+
+        let b_sorted = fs::read(dir_sorted.join("b9f.pack")).unwrap();
+        let b_reverse = fs::read(dir_reverse.join("b9f.pack")).unwrap();
+        let b_multi = fs::read(dir_multi.join("b9f.pack")).unwrap();
+        assert_eq!(b_sorted, b_reverse, "reverse-order cold build must match canonical key-sorted cold build (0-Diff)");
+        assert_eq!(b_sorted, b_multi, "multi-flush interleaved build must match reverse-order cold build (0-Diff)");
+
+        // BLK-7 / #412 BLK-3: footer(KIX2/KEND)가 절단되어 split_v3_file 이 실패하는 손상 버킷에서도
+        // 조회는 파일을 지우지 않고(안전 Miss), 다음 단일 키 put_batch 가 앞쪽 자기서술형 형제 레코드를 모두 건진다.
+        let dir_sal = mk_tmp("inv10_blk7_footer_salvage");
+        let sal_store = ParsePackStore::new(dir_sal.clone());
+        let k1 = format!("7e{}", "1".repeat(62));
+        let k2 = format!("7e{}", "5".repeat(62));
+        let k3 = format!("7e{}", "9".repeat(62));
+        let v1 = br#"{"id":"sib1"}"#.to_vec();
+        let v2 = br#"{"id":"sib2"}"#.to_vec();
+        let v3_old = br#"{"id":"req_old"}"#.to_vec();
+        let v3_new = br#"{"id":"req_new"}"#.to_vec();
+        assert_eq!(
+            sal_store
+                .put_batch(&[(k1.clone(), v1.clone()), (k2.clone(), v2.clone()), (k3.clone(), v3_old)])
+                .unwrap(),
+            3
+        );
+        let b7e = dir_sal.join("b7e.pack");
+        let mut raw_pack = fs::read(&b7e).unwrap();
+        // footer trailer(KEND/KIX2) 절단: split_v3_file 이 반드시 실패해야 한다(음성 대조).
+        raw_pack.truncate(raw_pack.len() - 10);
+        assert!(split_v3_file(&raw_pack).is_err(), "truncated footer must fail split_v3_file");
+        fs::write(&b7e, &raw_pack).unwrap();
+
+        let reader = ParsePackStore::new(dir_sal.clone());
+        assert!(reader.get(&k1).is_none(), "corrupt footer must miss safely on get");
+        assert!(b7e.exists(), "get on corrupt footer must preserve bucket file for linear salvage");
+
+        assert_eq!(reader.put_batch(&[(k3.clone(), v3_new.clone())]).unwrap(), 1);
+        assert_eq!(reader.get(&k1).as_deref(), Some(v1.as_slice()), "intact sibling k1 must be salvaged across footer truncation");
+        assert_eq!(reader.get(&k2).as_deref(), Some(v2.as_slice()), "intact sibling k2 must be salvaged across footer truncation");
+        assert_eq!(reader.get(&k3).as_deref(), Some(v3_new.as_slice()), "rewritten key k3 must reflect new payload");
+
+        // 매니페스트까지 위조된 footer 손상 버킷에서도 선형 스캔 salvage 로 형제가 보존된다.
+        let mut raw_pack2 = fs::read(&b7e).unwrap();
+        let last = raw_pack2.len() - 1;
+        raw_pack2[last] ^= 0xff;
+        assert!(split_v3_file(&raw_pack2).is_err());
+        fs::write(&b7e, &raw_pack2).unwrap();
+        let forged_manifest = json!({
+            "schema": MANIFEST_SCHEMA,
+            "buckets": { "7e": { "file_sha256": sha256_hex(&raw_pack2) } }
+        });
+        fs::write(dir_sal.join(MANIFEST_FILE), serde_json::to_vec(&forged_manifest).unwrap()).unwrap();
+        let forged_store = ParsePackStore::new(dir_sal.clone());
+        let v2_new = br#"{"id":"sib2_updated"}"#.to_vec();
+        assert_eq!(forged_store.put_batch(&[(k2.clone(), v2_new.clone())]).unwrap(), 1);
+        assert_eq!(forged_store.get(&k1).as_deref(), Some(v1.as_slice()));
+        assert_eq!(forged_store.get(&k2).as_deref(), Some(v2_new.as_slice()));
+        assert_eq!(forged_store.get(&k3).as_deref(), Some(v3_new.as_slice()));
+
+        let _ = fs::remove_dir_all(&dir_sorted);
+        let _ = fs::remove_dir_all(&dir_reverse);
+        let _ = fs::remove_dir_all(&dir_multi);
+        let _ = fs::remove_dir_all(&dir_sal);
+    }
+
+    #[test]
+    fn inv10_nb2_verified_cache_per_key_self_heals_corrupt_sibling_on_same_store() {
+        let dir = mk_tmp("inv10_nb2_per_key_verified");
+        let store = ParsePackStore::new(dir.clone());
+        let k_good = format!("3b{}", "1".repeat(62));
+        let k_bad = format!("3b{}", "9".repeat(62));
+        let v_good = br#"{"id":"good"}"#.to_vec();
+        let v_bad = br#"{"id":"bad"}"#.to_vec();
+        store
+            .put_batch(&[(k_good.clone(), v_good.clone()), (k_bad.clone(), v_bad.clone())])
+            .unwrap();
+
+        let bucket = 0x3bu8;
+        let bad_ent = store.load_index(bucket).live[&k_bad].clone();
+        let bpath = store.bucket_path(bucket);
+        let mut bytes = fs::read(&bpath).unwrap();
+        bytes[bad_ent.offset as usize + bad_ent.comp_len as usize - 1] ^= 0xff;
+        fs::write(&bpath, &bytes).unwrap();
+        let forged = json!({
+            "schema": MANIFEST_SCHEMA,
+            "buckets": { "3b": { "file_sha256": sha256_hex(&bytes) } }
+        });
+        fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&forged).unwrap()).unwrap();
+
+        // 동일 ParsePackStore 인스턴스에서 먼저 건강한 k_good 만 put_batch 해 verified_cache 를 채운 뒤,
+        // get(&k_bad) 호출 없이 곧바로 손상된 형제 k_bad 를 put_batch 해도 단축 오적중 없이 자기치유돼야 한다.
+        let same_store = ParsePackStore::new(dir.clone());
+        assert_eq!(same_store.put_batch(&[(k_good.clone(), v_good.clone())]).unwrap(), 0);
+        assert_eq!(same_store.put_batch(&[(k_good.clone(), v_good.clone())]).unwrap(), 0);
+        assert_eq!(
+            same_store.put_batch(&[(k_bad.clone(), v_bad.clone())]).unwrap(),
+            1,
+            "unverified corrupt sibling must not hit verified_cache shortcut"
+        );
+        assert_eq!(same_store.get(&k_good).as_deref(), Some(v_good.as_slice()));
+        assert_eq!(same_store.get(&k_bad).as_deref(), Some(v_bad.as_slice()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

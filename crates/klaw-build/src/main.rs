@@ -588,6 +588,22 @@ fn pkl_ctx_ver(probe_ctx_ver: &str) -> String {
         probe_ctx_ver.to_string()
     }
 }
+
+/// 런타임 `klaw-xml` 바이너리 서명이 반영된 `parse_cache_ver` (비어 있으면 베이스 폴백).
+/// `run_full` 의 `law`·`ordin`(단일/샤드) `.pkl` 경로가 자식 `Build::new` (`prepare_persistent_cache`)와
+/// 정확히 같은 파일명을 가리키도록 공용화한다(cue BLK-5).
+fn runtime_parse_cache_ver(probe_pver: &str) -> String {
+    if probe_pver.is_empty() {
+        PARSE_CACHE_VER_BASE.to_string()
+    } else {
+        probe_pver.to_string()
+    }
+}
+
+fn persistent_parse_pkl_name(probe_pver: &str) -> String {
+    let pver = runtime_parse_cache_ver(probe_pver);
+    format!("parse_v_{pver}.pkl")
+}
 const SEM_VER_BASE: &str = env!("KLAW_SEM_BASE_VER");
 const REC_SRC_HASH: &str = env!("KLAW_REC_SRC_HASH");
 const KNP_SRC_HASH: &str = env!("KLAW_KNP_SRC_HASH");
@@ -3752,7 +3768,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut n_hit = 0usize;
     let mut used_fshas: HashSet<String> = HashSet::new();
     let mut pkl_migrated_ctx: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut pkl_migrated_bytes: usize = 0;
     let mut pkl_migrated_shas: HashSet<String> = HashSet::new();
     let mut hits = Spool::new(tmp.join("hits.jsonl"))?;
 
@@ -3907,6 +3922,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
         }
         if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
+            let mut pkl_migrated_bytes: usize = 0;
             let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
             for (i, f) in all_files.iter().enumerate() {
                 if let Some(h) = fsha.get(f) {
@@ -3978,7 +3994,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 n_hit = 0;
                 used_fshas.clear();
                 pkl_migrated_ctx.clear();
-                pkl_migrated_bytes = 0;
                 pkl_migrated_shas.clear();
                 hits = Spool::new(tmp.join("hits.jsonl"))?;
                 let _ = fs::remove_file(&new_pc);
@@ -6465,6 +6480,75 @@ fn flush_manifest_after_stage(b: &mut Build) -> R<()> {
     stage_ckpt::flush_manifest(b).map_err(|x| format!("[ckpt:manifest] {x}"))
 }
 
+/// 3-way 병렬(`emit` + `tables` + `sem`) 중 일부만 실패했을 때, 이미 성공한 형제 단계들의
+/// 산출물과 체크포인트를 원자적으로 기록·flush 하여 재개 시 완료 형제를 재실행하지 않게 한다(cue BLK-9).
+#[allow(clippy::too_many_arguments)]
+fn record_dag_3way_partial_completions(
+    b: &mut Build,
+    mem: &mut HashMap<String, Value>,
+    m_val: &Value,
+    re: R<(Vec<Value>, Vec<String>, bool)>,
+    e_sec: f64,
+    rt: R<(Vec<Value>, Vec<String>)>,
+    t_sec: f64,
+    rs: R<(Option<SemOut>, Vec<String>)>,
+    s_sec: f64,
+) -> String {
+    let mut errs = Vec::new();
+    match re {
+        Ok((emods, elogs, emit_ran)) => {
+            b.emit_ran = emit_ran;
+            for ln in elogs {
+                println!("{ln}");
+            }
+            b.timings.push(("emit".to_string(), e_sec));
+            mem.insert("emit".to_string(), m_val.clone());
+            if let Err(ce) = stage_ckpt::record_stage_after_exec(b, "emit", &emods) {
+                errs.push(format!("[ckpt:emit] {ce}"));
+            }
+            b.mods.extend(emods);
+        }
+        Err(x) => errs.push(format!("[emit] {x}")),
+    }
+    match rt {
+        Ok((tmods, tlogs)) => {
+            for ln in tlogs {
+                println!("{ln}");
+            }
+            b.timings.push(("tables".to_string(), t_sec));
+            mem.insert("tables".to_string(), m_val.clone());
+            if let Err(ce) = stage_ckpt::record_stage_after_exec(b, "tables", &tmods) {
+                errs.push(format!("[ckpt:tables] {ce}"));
+            }
+            b.mods.extend(tmods);
+        }
+        Err(x) => errs.push(format!("[tables] {x}")),
+    }
+    match rs {
+        Ok((sout, slogs)) => {
+            if let Some(so) = sout {
+                b.penalty = Some(so.penalty);
+                b.typing_path = Some(so.typing_path);
+                b.rep = Some(so.rep);
+                b.gpu_sem_report = so.gpu_report;
+            }
+            for ln in slogs {
+                println!("{ln}");
+            }
+            b.timings.push(("sem".to_string(), s_sec));
+            mem.insert("sem".to_string(), m_val.clone());
+            if let Err(ce) = stage_ckpt::record_stage_after_exec(b, "sem", &[]) {
+                errs.push(format!("[ckpt:sem] {ce}"));
+            }
+        }
+        Err(x) => errs.push(format!("[sem] {x}")),
+    }
+    if let Err(fe) = flush_manifest_after_stage(b) {
+        errs.push(fe);
+    }
+    errs.join("; ")
+}
+
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
 /// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
 fn run_build(b: &mut Build) -> R<Option<String>> {
@@ -6585,17 +6669,9 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                     continue;
                 }
                 (re, rt, rs) => {
-                    let mut errs = Vec::new();
-                    if let Err(x) = re {
-                        errs.push(format!("[emit] {x}"));
-                    }
-                    if let Err(x) = rt {
-                        errs.push(format!("[tables] {x}"));
-                    }
-                    if let Err(x) = rs {
-                        errs.push(format!("[sem] {x}"));
-                    }
-                    res = Err(errs.join("; "));
+                    res = Err(record_dag_3way_partial_completions(
+                        b, &mut mem, &m_val, re, e_sec, rt, t_sec, rs, s_sec,
+                    ));
                     break;
                 }
             }
@@ -9807,6 +9883,7 @@ fn run_full(argv: &[String]) -> i32 {
     // law·비샤드 ordin 영속 파싱 캐시는 자식이 끝나도 문서 작업이 다시 읽으므로
     // 부모가 전 구간 사용 잠금을 들고 있는다. 자식 잠금만으로는 그 사이 다른
     // 빌드의 GC 가 지워 문서 작업이 캐시를 조용히 건너뛸 수 있다 (#876).
+    let mut full_parse_pkl_name = persistent_parse_pkl_name("");
     if let Some(cd) = &cache_dir {
         let mut lease_targets = vec!["law"];
         if has_ordin && shard_dirs.is_empty() {
@@ -9823,11 +9900,8 @@ fn run_full(argv: &[String]) -> i32 {
         let pver_raw = py_str(&discovered.probe["parse_cache_ver"]);
         let cver_raw = py_str(&discovered.probe["parse_ctx_ver"]);
         let sver_raw = py_str(&discovered.probe["sem_version"]);
-        let pver_rt = if pver_raw.is_empty() {
-            PARSE_CACHE_VER_BASE.to_string()
-        } else {
-            pver_raw
-        };
+        let pver_rt = runtime_parse_cache_ver(&pver_raw);
+        full_parse_pkl_name = persistent_parse_pkl_name(&pver_raw);
         let cver_rt = if cver_raw.is_empty() {
             PARSE_CTX_VER_BASE.to_string()
         } else {
@@ -9991,7 +10065,7 @@ fn run_full(argv: &[String]) -> i32 {
             ordin_pc_for_docs = Some(if let Some(cd) = &cache_dir {
                 PathBuf::from(cd)
                     .join("ordin")
-                    .join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"))
+                    .join(&full_parse_pkl_name)
             } else {
                 ord_out.join("_parse_cache.pkl")
             });
@@ -10064,7 +10138,7 @@ fn run_full(argv: &[String]) -> i32 {
                 if let Err(x) = fs::create_dir_all(&ord_cache) {
                     fail_full!("ordin 캐시 폴더 생성 실패: {x}");
                 }
-                let p_name = format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl");
+                let p_name = full_parse_pkl_name.clone();
                 match acquire_cache_use_lock(&ord_cache, std::ffi::OsStr::new(&p_name)) {
                     Ok(l) => run_cache_leases.push(l),
                     Err(msg) => fail_full!("{msg}"),
@@ -10208,7 +10282,7 @@ fn run_full(argv: &[String]) -> i32 {
         let law_pc = if let Some(cd) = &cache_dir {
             PathBuf::from(cd)
                 .join("law")
-                .join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"))
+                .join(&full_parse_pkl_name)
         } else {
             law_out.join("_parse_cache.pkl")
         };
@@ -17660,6 +17734,9 @@ fn main() {
         let sz0 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.2.0"), pack, mainv, "pipe").unwrap();
         let sz1 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.3.0"), pack, mainv, "pipe").unwrap();
         assert_eq!(sz0.parse_raw_ver, sz1.parse_raw_ver, "zstd crate version change must not rotate parse_raw_ver (BLK-2)");
+        assert_eq!(sz0.pipeline_base_ver, sz1.pipeline_base_ver, "codec-only zstd Cargo.lock change must not rotate pipeline_base_ver (NB-2)");
+        assert_ne!(s0.pipeline_base_ver, s_trans.pipeline_base_ver, "semantic transitive dep change must rotate pipeline_base_ver (INV-05)");
+        assert_eq!(s0.pipeline_base_ver, s_unrel.pipeline_base_ver, "unrelated Cargo.lock package must not rotate pipeline_base_ver (NB-2)");
     }
 
     #[test]
@@ -17742,6 +17819,188 @@ fn main() {
         // 음성: Cargo.lock dependencies 배열의 주석/비인용 토큰은 전이 의존성을 조용히 버리지 않는다.
         let bad_lock = "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.0\"\ndependencies = [\n serde,\n]\n";
         assert!(buildsig::extract_cargolock_dep_specs(bad_lock, &["serde_json"]).is_err());
+    }
+
+    #[test]
+    fn inv10_blk5_runtime_parse_cache_ver_pkl_name_rotates_with_probe_and_falls_back_when_empty() {
+        // 양성: probe 의 parse_cache_ver 가 비어 있으면 컴파일 타임 베이스 버전을 쓴다.
+        assert_eq!(runtime_parse_cache_ver(""), PARSE_CACHE_VER_BASE);
+        assert_eq!(
+            persistent_parse_pkl_name(""),
+            format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl")
+        );
+        // 음성/회전 대조: klaw-xml 바이너리 다이제스트로 런타임 parse_cache_ver 가 회전하면
+        // run_full 의 law/ordin/샤드 ordin 경로 모두 베이스 상수가 아니라 회전된 런타임 파일명을 가리킨다.
+        let rotated = hash_tag(&[b"parse_raw_rt_v2", PARSE_CACHE_VER_BASE.as_bytes(), b"xml_digest_v2"]);
+        assert_ne!(rotated, PARSE_CACHE_VER_BASE);
+        assert_eq!(
+            persistent_parse_pkl_name(&rotated),
+            format!("parse_v_{rotated}.pkl")
+        );
+        assert_ne!(
+            persistent_parse_pkl_name(&rotated),
+            format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl")
+        );
+    }
+
+    #[test]
+    fn inv10_blk9_dag_3way_partial_failure_records_completed_siblings_for_resume() {
+        let dir = mk_temp_dir("inv10_blk9_dag_partial_ckpt");
+        let raw_dir = dir.join("raw");
+        let out_dir = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        let xml_p = raw_dir.join("law.xml");
+        fs::write(&xml_p, b"<law id=\"L1\"/>\n").unwrap();
+
+        let make_build = || -> Build {
+            let a = parse_args(&[
+                "all".into(),
+                "--raw".into(),
+                raw_dir.to_string_lossy().into(),
+                "--out".into(),
+                out_dir.to_string_lossy().into(),
+                "--cache-dir".into(),
+                cache_dir.to_string_lossy().into(),
+                "--incremental".into(),
+                "--no-lean".into(),
+            ]);
+            Build::new(
+                a,
+                Env {
+                    rust_root: dir.clone(),
+                    bins: HashMap::new(),
+                    probe: json!({
+                        "parse_cache_ver": PARSE_CACHE_VER_BASE,
+                        "parse_ctx_ver": PARSE_CTX_VER_BASE,
+                        "sem_version": SEM_VER_BASE,
+                    }),
+                },
+            )
+            .unwrap()
+        };
+
+        let mut b1 = make_build();
+        stage_ckpt::init_runtime(&mut b1);
+        // 선행 단계(parse -> resolve -> incremental -> check) 산출물·블롭을 최소 생산자 계약대로 채워 기록한다.
+        let laws_p = out_dir.join("_laws.jsonl");
+        fs::write(&laws_p, b"{\"id\":\"001\",\"name\":\"T\",\"articles\":[]}\n").unwrap();
+        b1.laws_path = Some(laws_p);
+        let res_dir = out_dir.join("_resolve");
+        fs::create_dir_all(&res_dir).unwrap();
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            fs::write(res_dir.join(f), b"").unwrap();
+        }
+        b1.resolve_dir = Some(res_dir);
+        let rc_p = out_dir.join("_refs.checked.jsonl");
+        fs::write(&rc_p, b"").unwrap();
+        b1.refs_checked = Some(rc_p);
+        for f in ["faults.jsonl", "expiry.jsonl", "summary.json"] {
+            fs::write(out_dir.join(f), b"{}\n").unwrap();
+        }
+        for f in [
+            "brackets.jsonl",
+            "equiv.jsonl",
+            "caps.jsonl",
+            "surcharges.jsonl",
+            "amend_impact.jsonl",
+            "quorum.jsonl",
+            "deleg.jsonl",
+            "mirrors.jsonl",
+            "limitation.jsonl",
+            "hours.jsonl",
+        ] {
+            fs::write(out_dir.join(f), b"").unwrap();
+        }
+        stage_ckpt::record_stage_after_exec(&mut b1, "parse", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "resolve", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "incremental", &[]).unwrap();
+        stage_ckpt::record_stage_after_exec(&mut b1, "check", &[]).unwrap();
+        flush_manifest_after_stage(&mut b1).unwrap();
+
+        // 3-way 병렬 중 emit·tables 는 성공하고 sem 은 실패한 상황을 시뮬레이션한다.
+        let mut mem = HashMap::new();
+        let err_msg = record_dag_3way_partial_completions(
+            &mut b1,
+            &mut mem,
+            &Value::Null,
+            Ok((Vec::new(), Vec::new(), false)),
+            0.12,
+            Ok((Vec::new(), Vec::new())),
+            0.08,
+            Err("simulated klaw-sem failure".into()),
+            0.50,
+        );
+        assert!(err_msg.contains("[sem] simulated klaw-sem failure"), "combined error must report failed sem: {err_msg}");
+        drop(b1);
+
+        // 재개 빌드: 이미 성공해 flush 된 emit·tables 는 건너뛰고(any_emit_tables_sem_may_skip == true),
+        // 실패한 sem 은 절대 건너뛰지 않아야 한다(음성 대조).
+        let mut b2 = make_build();
+        stage_ckpt::init_runtime(&mut b2);
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "parse").unwrap(), true);
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "resolve").unwrap(), true);
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "incremental").unwrap(), true);
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "check").unwrap(), true);
+        assert!(
+            stage_ckpt::any_emit_tables_sem_may_skip(&b2),
+            "resumed build must detect checkpointed sibling in 3-way group and bypass full 3-way rerun"
+        );
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "emit").unwrap(), true, "completed emit sibling must skip on resume");
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "tables").unwrap(), true, "completed tables sibling must skip on resume");
+        assert_eq!(stage_ckpt::try_skip_stage(&mut b2, "sem").unwrap(), false, "failed sem must NOT skip on resume");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_nb3_hash_files_rust_normalized_ignores_comments_and_tests_but_rotates_on_prod_code() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_nb3_rust_norm_hash");
+        let rs_p = dir.join("sample.rs");
+        let lean_p = dir.join("Core.lean");
+        fs::write(&lean_p, b"def x : Nat := 1\n").unwrap();
+        fs::write(
+            &rs_p,
+            b"pub fn prod_logic(v: u32) -> u32 { v + 1 }\n#[cfg(test)]\nmod tests { #[test] fn t1() { assert_eq!(1, 1); } }\n",
+        )
+        .unwrap();
+        let h_base =
+            buildsig::hash_files_rust_normalized(&dir, &[rs_p.clone(), lean_p.clone()], &[("dep", b"v1")])
+                .unwrap();
+
+        // 양성(불변): 주석·공백·#[cfg(test)] 단위 시험 추가는 서명을 회전시키지 않는다(NB-3).
+        fs::write(
+            &rs_p,
+            "// 주석 추가\npub fn prod_logic( v : u32 ) -> u32 { /* comment */ v + 1 }\n#[cfg(test)]\nmod tests { #[test] fn t1() { assert_eq!(2, 2); } #[test] fn t2() {} }\n".as_bytes(),
+        )
+        .unwrap();
+        let h_comment_test =
+            buildsig::hash_files_rust_normalized(&dir, &[rs_p.clone(), lean_p.clone()], &[("dep", b"v1")])
+                .unwrap();
+        assert_eq!(h_base, h_comment_test, "comments and #[cfg(test)] edits must not rotate build/pipeline hash");
+
+        // 음성(회전): 생산 함수 본문·Lean 파일·비코덱 의존성 스펙 변경은 반드시 서명을 회전시킨다(INV-05).
+        fs::write(&rs_p, b"pub fn prod_logic(v: u32) -> u32 { v + 2 }\n").unwrap();
+        let h_prod_changed =
+            buildsig::hash_files_rust_normalized(&dir, &[rs_p.clone(), lean_p.clone()], &[("dep", b"v1")])
+                .unwrap();
+        assert_ne!(h_base, h_prod_changed, "production Rust code change must rotate hash");
+
+        let h_dep_changed =
+            buildsig::hash_files_rust_normalized(&dir, &[rs_p.clone(), lean_p.clone()], &[("dep", b"v2")])
+                .unwrap();
+        assert_ne!(h_prod_changed, h_dep_changed, "non-codec dep spec change must rotate hash");
+
+        fs::write(&lean_p, b"def x : Nat := 2\n").unwrap();
+        let h_lean_changed =
+            buildsig::hash_files_rust_normalized(&dir, &[rs_p.clone(), lean_p.clone()], &[("dep", b"v2")])
+                .unwrap();
+        assert_ne!(h_dep_changed, h_lean_changed, "Lean file change must rotate hash");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }
