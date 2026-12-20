@@ -986,6 +986,8 @@ struct CheckCkptMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EmitCkptMeta {
     emit_mods: Vec<Value>,
+    #[serde(default)]
+    emit_ran: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1583,6 +1585,7 @@ fn restore_stage_into_build(
             let em: EmitCkptMeta =
                 serde_json::from_value(rec.meta.clone()).map_err(e("ckpt emit meta"))?;
             b.mods = em.emit_mods;
+            b.emit_ran = em.emit_ran;
         }
         "tables" => {
             let tm: TablesCkptMeta =
@@ -1918,7 +1921,10 @@ fn record_stage_after_exec_inner(
         }
         "emit" => {
             if !b.a.no_lean {
-                if !stage_added_mods.is_empty() || has_core_lean_mods(stage_added_mods) {
+                if b.emit_ran
+                    || !stage_added_mods.is_empty()
+                    || has_core_lean_mods(stage_added_mods)
+                {
                     for f in [
                         "lean/lakefile.lean",
                         "lean/lean-toolchain",
@@ -2000,6 +2006,7 @@ fn record_stage_after_exec_inner(
             }
             rec.meta = serde_json::to_value(EmitCkptMeta {
                 emit_mods: stage_added_mods.to_vec(),
+                emit_ran: b.emit_ran,
             })
             .map_err(e("emit meta"))?;
         }
@@ -2674,6 +2681,67 @@ mod tests {
             8,
             "all 8 concurrent slice flushes must be preserved under .manifest.lock without lost updates"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv07_b2_b3_vacuous_stage_record_and_missing_required_emit_files_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_b2_b3_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out_d = dir.join("out");
+        let blobs_d = dir.join("blobs");
+        fs::create_dir_all(&out_d).unwrap();
+        fs::create_dir_all(&blobs_d).unwrap();
+
+        // 1) Completely vacuous StageRecord (empty outputs/blobs/absent_outputs/dir_counts) MUST fail closed
+        let vacuous = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        assert!(vacuous.is_vacuous());
+        assert!(
+            verify_stage_record_artifacts(&out_d, &blobs_d, None, &vacuous, false, false).is_err(),
+            "vacuous StageRecord must never pass verify_stage_record_artifacts"
+        );
+
+        // 2) Missing lean/KLawC/Core.lean MUST fail record_required_out_file AND verify_stage_record_artifacts
+        let mut outputs = BTreeMap::new();
+        assert!(
+            record_required_out_file(&out_d, &mut outputs, "lean/KLawC/Core.lean").is_err(),
+            "missing lean/KLawC/Core.lean must fail record_required_out_file"
+        );
+        fs::create_dir_all(out_d.join("lean/KLawC/Core")).unwrap();
+        fs::write(out_d.join("lean/KLawC/Core.lean"), "-- core\n").unwrap();
+        record_required_out_file(&out_d, &mut outputs, "lean/KLawC/Core.lean").unwrap();
+        let mut dir_counts = BTreeMap::new();
+        dir_counts.insert("lean/KLawC/Core|lean|rec".into(), 0);
+        let rec = StageRecord {
+            sig: "sig_emit".into(),
+            outputs,
+            dir_counts,
+            ..Default::default()
+        };
+        assert!(verify_stage_record_artifacts(&out_d, &blobs_d, None, &rec, false, false).is_ok());
+
+        // Injecting an extra stale .lean file into lean/KLawC/Core MUST reject artifact verification
+        fs::write(out_d.join("lean/KLawC/Core/StaleExtra.lean"), "-- stale\n").unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out_d, &blobs_d, None, &rec, false, false).is_err(),
+            "extra stale file in lean/KLawC/Core must fail dir_counts verification"
+        );
+        fs::remove_file(out_d.join("lean/KLawC/Core/StaleExtra.lean")).unwrap();
+
+        // Deleting lean/KLawC/Core.lean MUST reject artifact verification
+        fs::remove_file(out_d.join("lean/KLawC/Core.lean")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out_d, &blobs_d, None, &rec, false, false).is_err(),
+            "deleted lean/KLawC/Core.lean must fail outputs SHA verification"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2271,6 +2271,7 @@ struct Build {
     typing_path: Option<PathBuf>,
     penalty: Option<(PathBuf, PathBuf)>,
     mods: Vec<Value>,
+    emit_ran: bool,
     timings: Vec<(String, f64)>,
     tmp: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -2536,7 +2537,7 @@ impl Build {
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
-            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(),
+            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(), emit_ran: false,
             timings: Vec::new(), tmp: None, cache_dir, _cache_lease: cache_lease, a, env,
         })
     }
@@ -4859,9 +4860,9 @@ fn prepare_emit_inputs(
     Ok(Some((laws_out, refs_out, faults_out, skipped_laws)))
 }
 
-fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
+fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
     if b.a.no_lean {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), false));
     }
     let refs = b.refs_checked.clone().unwrap();
     let faults = p(b, "faults.jsonl");
@@ -4878,6 +4879,7 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
         return Ok((
             Vec::new(),
             vec!["[4 emit] 구조 Lean 생성 대상 조문 법령 0개 (건너뜀)".to_string()],
+            false,
         ));
     };
     let lean_src = py_str(b.env.pv("lean_src"));
@@ -4908,12 +4910,13 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     } else {
         logs.push(format!("[4 emit] 구조 Lean 모듈 {}개", mods.len()));
     }
-    Ok((mods, logs))
+    Ok((mods, logs, true))
 }
 
 fn stage_emit(b: &mut Build) -> R<bool> {
-    let (mods, logs) = stage_emit_inner(b)?;
+    let (mods, logs, emit_ran) = stage_emit_inner(b)?;
     b.mods = mods;
+    b.emit_ran = emit_ran;
     for ln in logs {
         println!("{ln}");
     }
@@ -6336,9 +6339,10 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
 
             let ((e_res, e_sec), (t_res, t_sec), (s_res, s_sec)) = (r_emit, r_tables, r_sem);
             match (e_res, t_res, s_res) {
-                (Ok((emods, elogs)), Ok((tmods, tlogs)), Ok((sout, slogs))) => {
+                (Ok((emods, elogs, emit_ran)), Ok((tmods, tlogs)), Ok((sout, slogs))) => {
                     let emods_ckpt = emods.clone();
                     let tmods_ckpt = tmods.clone();
+                    b.emit_ran = emit_ran;
                     b.mods = emods;
                     b.mods.extend(tmods);
                     if let Some(so) = sout {
@@ -16201,12 +16205,27 @@ fn main() {
                 fs::create_dir_all(lean.join("KLawC/Core")).unwrap();
                 fs::create_dir_all(lean.join("KLawC/Theories")).unwrap();
                 fs::create_dir_all(lean.join("KLawC/Laws")).unwrap();
+                for sub_d in [lean.join("KLawC/Core"), lean.join("KLawC/Theories")] {
+                    if let Ok(rd) = fs::read_dir(&sub_d) {
+                        for ent in rd.flatten() {
+                            if ent.path().extension().and_then(|s| s.to_str()) == Some("lean") {
+                                let _ = fs::remove_file(ent.path());
+                            }
+                        }
+                    }
+                }
                 fs::write(lean.join("lakefile.lean"), "-- lakefile\n").unwrap();
                 fs::write(lean.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
-                fs::write(lean.join("KLawC/Core.lean"), "-- core\n").unwrap();
-                fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
-                fs::write(lean.join("KLawC/Laws/B000.lean"), format!("-- laws {tag}\n")).unwrap();
-                println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+                if tag == "empty_mods_no_core" {
+                    let _ = fs::remove_file(lean.join("KLawC/Core.lean"));
+                    fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
+                    println!("[]");
+                } else {
+                    fs::write(lean.join("KLawC/Core.lean"), "-- core\n").unwrap();
+                    fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
+                    fs::write(lean.join("KLawC/Laws/B000.lean"), format!("-- laws {tag}\n")).unwrap();
+                    println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+                }
             }
         },
         "klaw-tables" => {
@@ -16541,8 +16560,10 @@ fn main() {
 
         // 0. Initial Cold Build (v1)
         let _ = take_execs();
+        let t_cold0 = Instant::now();
         let mut b0 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped0 = run_build(&mut b0).expect("initial build v1");
+        let cold_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(stopped0, None);
         let execs0 = take_execs();
         assert!(execs0.iter().any(|x| x.starts_with("exec:klaw-resolve:")));
@@ -16565,8 +16586,10 @@ fn main() {
                 )
                 .unwrap();
         }
+        let t_fast0 = Instant::now();
         let mut b_neg1 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped_neg1 = run_build(&mut b_neg1).expect("negative control mtime-only");
+        let fast_unchanged_ms = t_fast0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(stopped_neg1.as_deref(), Some("fast_unchanged"));
         let execs_neg1 = take_execs();
         assert!(
@@ -16631,8 +16654,10 @@ fn main() {
 
         // 4. Positive Scenario (b): klaw-store alone changed to v2 -> skip stages 1..11 (parse..shards), rerun ONLY state/store
         write_sig("klaw-store", "klaw-store_hash_v2", "{}", "v2");
+        let t_skip_b0 = Instant::now();
         let mut b_pos_b = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped_b = run_build(&mut b_pos_b).expect("positive (b) klaw-store v2");
+        let store_only_skip_ms = t_skip_b0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(stopped_b, None);
         let execs_b = take_execs();
         assert_eq!(
@@ -16711,21 +16736,95 @@ fn main() {
         let _ = take_execs();
         compare_dirs_zero_diff(&out_inc, &out_cold_c2);
 
-        // 7. B2 Non-Vacuous Manifest Guard: Deleting stage_ckpt/manifest.json MUST defeat fast_unchanged!
+        // 7. B2 Non-Vacuous Manifest Guard + Simultaneous Output Corruption:
+        //    Deleting stage_ckpt/manifest.json while corrupting brackets.jsonl MUST defeat fast_unchanged and heal back to cold 0-Diff!
         fs::remove_file(cache_dir.join("stage_ckpt/manifest.json")).unwrap();
+        fs::write(
+            out_inc.join("brackets.jsonl"),
+            b"{\"_meta\":true,\"tables_tag\":\"YY\"}\n",
+        )
+        .unwrap();
         let mut b_no_mf = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         assert!(
             !stage_ckpt::verify_fast_unchanged_guard(&b_no_mf),
             "missing stage_ckpt/manifest.json must NEVER vacuously pass verify_fast_unchanged_guard (INV-03)"
         );
-        let stopped_no_mf = run_build(&mut b_no_mf).expect("rebuild when manifest missing");
+        let stopped_no_mf = run_build(&mut b_no_mf).expect("rebuild when manifest missing + output corrupted");
         assert_eq!(stopped_no_mf, None);
-        let _ = take_execs();
+        let execs_no_mf = take_execs();
+        assert!(
+            execs_no_mf.iter().any(|x| x.starts_with("exec:klaw-tables:")),
+            "missing manifest + corrupted brackets.jsonl must re-execute klaw-tables: {execs_no_mf:?}"
+        );
         assert!(cache_dir.join("stage_ckpt/manifest.json").is_file());
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 7b. B3 Extra Stale File in lean/KLawC/Core:
+        //     Injecting an unexpected .lean file into lean/KLawC/Core MUST defeat fast_unchanged, re-run emit, prune the stale file, and restore 0-Diff!
+        let stale_core_file = out_inc.join("lean/KLawC/Core/StaleExtra.lean");
+        fs::write(&stale_core_file, b"-- injected stale core file\n").unwrap();
+        let mut b_stale_core = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_stale_core = run_build(&mut b_stale_core).expect("rebuild on stale Core file");
+        assert_eq!(
+            stopped_stale_core, None,
+            "extra stale file in lean/KLawC/Core must defeat fast_unchanged"
+        );
+        let execs_stale_core = take_execs();
+        assert!(
+            execs_stale_core.iter().any(|x| x == "exec:klaw-emit:--laws"),
+            "extra stale file in lean/KLawC/Core must force emit stage re-execution: {execs_stale_core:?}"
+        );
+        assert!(
+            !stale_core_file.exists(),
+            "re-executed emit stage must prune StaleExtra.lean from lean/KLawC/Core"
+        );
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 7c. B2/B3 Empty-Mods Emit + Missing Core.lean Refuses Checkpoint & Rejects Skip/fast_unchanged:
+        //     Even if klaw-emit returns `[]` (empty mods), `b.emit_ran == true` requires Core.lean/Theories.lean/lakefile/lean-toolchain,
+        //     so checkpoint recording rejects `emit` and the next identical build MUST NOT hit fast_unchanged or skip `emit`!
+        write_sig(
+            "klaw-emit",
+            "klaw-emit_hash_empty_no_core",
+            r#"{"laws_refs":"emit_lr_bad","checks_shards":"emit_cs_v1"}"#,
+            "empty_mods_no_core",
+        );
+        let mut b_bad_emit = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert_eq!(run_build(&mut b_bad_emit).expect("run bad emit 1"), None);
+        let _ = take_execs();
+        let mut b_bad_emit2 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert!(
+            !stage_ckpt::verify_fast_unchanged_guard(&b_bad_emit2),
+            "missing Core.lean on empty-mods emit must refuse emit checkpoint and defeat fast_unchanged"
+        );
+        assert_eq!(run_build(&mut b_bad_emit2).expect("run bad emit 2"), None);
+        let execs_bad_emit2 = take_execs();
+        assert!(
+            execs_bad_emit2.iter().any(|x| x == "exec:klaw-emit:--laws"),
+            "unchkpted empty-mods emit missing Core.lean must re-execute klaw-emit on next run: {execs_bad_emit2:?}"
+        );
+        write_sig(
+            "klaw-emit",
+            "klaw-emit_hash_v1",
+            r#"{"laws_refs":"emit_lr_v1","checks_shards":"emit_cs_v1"}"#,
+            "v1",
+        );
+        let mut b_rec_emit = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert_eq!(run_build(&mut b_rec_emit).expect("recover after failed emit"), None);
+        let _ = take_execs();
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
 
         // 8. B4/N4 No-`--cache-sig` Fallback Binary Rotation:
         //    When a binary exits non-zero on `--cache-sig` (`NO_CACHE_SIG`), native_probe_with_bins MUST fold its
         //    streaming Fallback SHA-256 into `parse_cache_ver` / `sem_version` AND `StageSigs`!
+        let probe_all_sem = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        let probe_ms = probe_all_sem
+            .get("bin_sigs_probe_ms")
+            .and_then(Value::as_f64)
+            .expect("bin_sigs_probe_ms must be recorded");
+        eprintln!(
+            "[1017-perf] bin_sigs_probe_ms={probe_ms:.3} cold_ms={cold_ms:.3} fast_unchanged_ms={fast_unchanged_ms:.3} store_only_skip_ms={store_only_skip_ms:.3}"
+        );
         write_sig("klaw-sem", "NO_CACHE_SIG", "{}", "v3");
         let probe_fb1 = native_probe_with_bins(&rust_root, &bins_map).unwrap();
         assert!(probe_fb1.get("bin_sigs_probe_ms").and_then(Value::as_f64).is_some());
