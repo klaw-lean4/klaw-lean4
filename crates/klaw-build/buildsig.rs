@@ -1814,10 +1814,11 @@ pub struct StageBaseSigs {
     pub pipeline_base_ver: String,
 }
 
-/// 크레이트 `Cargo.toml` 의 런타임/빌드 의존성 중 Pack 저장 코덱 전용 크레이트(`zstd`, `flate2`)만 제외한
-/// 의미 의존성 패키지 이름을 결정적으로 추출한다(#1052 NB-2).
+/// 크레이트 `Cargo.toml` 의 런타임/빌드 의존성 중 Pack 저장 코덱 전용 크레이트(`zstd`, `flate2`)와
+/// 소스를 직접 정규화 해싱하는 워크스페이스 내부 크레이트(`klaw-pack` — `Cargo.lock` 경유 시 `zstd`/`flate2` 가
+/// 다시 딸려 들어오는 것을 방지)를 제외한 의미 의존성 패키지 이름을 결정적으로 추출한다(#1052 NB-2, #1064 BLK-1).
 pub fn extract_non_codec_crate_dep_keys(crate_toml: &str) -> Result<Vec<String>, String> {
-    const CODEC_ONLY_DEPS: &[&str] = &["zstd", "flate2"];
+    const CODEC_OR_INTERNAL_PACK_DEPS: &[&str] = &["zstd", "flate2", "klaw-pack"];
     let mut keys = std::collections::BTreeSet::new();
     let mut section: Vec<String> = Vec::new();
     let mut renamed_in_section: BTreeMap<String, String> = BTreeMap::new();
@@ -1857,7 +1858,7 @@ pub fn extract_non_codec_crate_dep_keys(crate_toml: &str) -> Result<Vec<String>,
     }
     for alias in direct_candidates {
         let pkg = renamed_in_section.get(&alias).cloned().unwrap_or(alias);
-        if !pkg.is_empty() && !CODEC_ONLY_DEPS.contains(&pkg.as_str()) {
+        if !pkg.is_empty() && !CODEC_OR_INTERNAL_PACK_DEPS.contains(&pkg.as_str()) {
             keys.insert(pkg);
         }
     }
@@ -1881,12 +1882,32 @@ fn extract_inline_package_rename(value: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct KlawPackSources<'a> {
+    pub parse_pack_rs: &'a str,
+    pub conv_rs: &'a str,
+    pub pickle_rs: &'a str,
+    pub pyjson_rs: &'a str,
+    pub pack_cargo_toml: &'a str,
+}
+
+fn normalize_required_rust_module(label: &str, src: &str) -> Result<String, String> {
+    let norm = strip_rust_for_hash(src);
+    if norm.starts_with("TOKENIZE-FAIL") {
+        return Err(format!("{label} 토큰 정규화 실패 (fail-closed): {norm}"));
+    }
+    if norm.trim().is_empty() {
+        return Err(format!("{label} 정규화 토큰이 비어 있습니다 (fail-closed)"));
+    }
+    Ok(norm)
+}
+
 pub fn compute_stage_base_sigs(
     repos_lock_json: &str,
     root_cargo_toml: &str,
     crate_cargo_toml: &str,
     cargo_lock_toml: &str,
-    parse_pack_rs: &str,
+    pack: &KlawPackSources<'_>,
     main_rs: &str,
     pipe_files_hash: &str,
 ) -> Result<StageBaseSigs, String> {
@@ -1895,13 +1916,15 @@ pub fn compute_stage_base_sigs(
     let parser_rev = require_repo_rev(&revs, "klaw-parser")?;
     let verify_rev = require_repo_rev(&revs, "klaw-verify")?;
 
-    // BLK-2: Pack 압축 구현·파라미터(zstd 레벨/크레이트 버전 등)는 AST 바이트 의미가 아니므로
-    // `parse_raw_ver` 에서 분리한다. parse_pack.rs 전체 대신 AST 의미 함수 + `PACK_SEMANTIC_VER`
-    // 상수만 해싱하고, 의존성 지문도 klaw-xml·serde_json(직접 AST/직렬화 의미)만 본다.
-    // Pack 은 자기서술형 헤더와 해제 후 해시 검증으로 무손실 호환을 스스로 보증한다.
-    let semantic_ver = extract_const_str(parse_pack_rs, "PACK_SEMANTIC_VER")?;
+    // BLK-2 + #1064 BLK-1:
+    // - Pack 압축 구현·파라미터(zstd 레벨/크레이트 버전 등)는 AST 바이트 의미가 아니므로
+    //   `parse_raw_ver` 에서 분리하고, `parse_pack.rs` 는 AST 의미 함수 + `PACK_SEMANTIC_VER` 만 해싱한다.
+    // - 반면 `klaw-pack` 으로 분리된 `pyjson.rs`(`std_line` 직렬화 바이트)는 raw/ctx 양쪽 Pack 바이트를 결정하므로
+    //   `parse_raw_ver` 에 포함하고, `conv.rs`·`pickle.rs`(레거시 `.pkl` ↔ JSON 변환·스트리밍)는 문맥 캐시와
+    //   승격 경로를 결정하므로 `parse_ctx_ver` 에 포함한다(주석·공백·`#[cfg(test)]` 제외, 문법 오류 시 fail-closed).
+    let semantic_ver = extract_const_str(pack.parse_pack_rs, "PACK_SEMANTIC_VER")?;
     let parse_pack_semantic = extract_fn_normalized(
-        parse_pack_rs,
+        pack.parse_pack_rs,
         &[
             "strip_dynamic_fields",
             "inject_file_and_future_flags",
@@ -1909,11 +1932,19 @@ pub fn compute_stage_base_sigs(
             "ascii_decimal_digits",
         ],
     )?;
+    let pyjson_norm =
+        normalize_required_rust_module("crates/klaw-pack/src/pyjson.rs", pack.pyjson_rs)?;
+    let conv_norm =
+        normalize_required_rust_module("crates/klaw-pack/src/conv.rs", pack.conv_rs)?;
+    let pickle_norm =
+        normalize_required_rust_module("crates/klaw-pack/src/pickle.rs", pack.pickle_rs)?;
+
     let build_deps = |keys: &[&str]| -> Result<String, String> {
         Ok(format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             extract_toml_dep_specs(root_cargo_toml, keys)?,
             extract_toml_dep_specs(crate_cargo_toml, keys)?,
+            extract_toml_dep_specs(pack.pack_cargo_toml, keys)?,
             extract_cargolock_dep_specs(cargo_lock_toml, keys)?
         ))
     };
@@ -1924,6 +1955,9 @@ pub fn compute_stage_base_sigs(
         extract_non_codec_crate_dep_keys(crate_cargo_toml)?
             .into_iter()
             .collect();
+    for dep in extract_non_codec_crate_dep_keys(pack.pack_cargo_toml)? {
+        pipe_dep_set.insert(dep);
+    }
     for core_dep in ["klaw-xml", "ksem-front", "klaw-norm", "serde_json"] {
         pipe_dep_set.insert(core_dep.to_string());
     }
@@ -1936,6 +1970,7 @@ pub fn compute_stage_base_sigs(
         ingest_rev.as_bytes(),
         semantic_ver.as_bytes(),
         parse_pack_semantic.as_bytes(),
+        pyjson_norm.as_bytes(),
         parse_deps.as_bytes(),
     ]);
     let ctx_fns_norm = extract_fn_normalized(main_rs, &["skeleton", "context_view"])?;
@@ -1943,6 +1978,8 @@ pub fn compute_stage_base_sigs(
         b"parse_ctx_v2",
         parse_raw_ver.as_bytes(),
         ctx_fns_norm.as_bytes(),
+        conv_norm.as_bytes(),
+        pickle_norm.as_bytes(),
     ]);
     let sem_base_ver = hash_parts(&[
         b"sem_base_v2",
