@@ -16229,10 +16229,15 @@ fn main() {
                         }
                     }
                 }
-                // 실제 klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·커널 루트
-                // Core/Theories/AuditCmd 를 쓴다(lakefile.lean 은 쓰지 않는다).
+                // 실제 klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·lake-manifest.json·
+                // 커널 루트 Core/Theories/AuditCmd 를 쓴다(lakefile.lean 은 쓰지 않는다).
                 fs::write(lean.join("lakefile.toml"), "-- lakefile\n").unwrap();
                 fs::write(lean.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+                fs::write(
+                    lean.join("lake-manifest.json"),
+                    "{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [], \"name\": \"klawc\", \"lakeDir\": \".lake\", \"fixedToolchain\": false}\n",
+                )
+                .unwrap();
                 fs::write(lean.join("KLawC/AuditCmd.lean"), "-- audit cmd\n").unwrap();
                 if tag == "empty_mods_no_core" {
                     let _ = fs::remove_file(lean.join("KLawC/Core.lean"));

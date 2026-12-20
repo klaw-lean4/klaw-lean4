@@ -1920,6 +1920,7 @@ fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
         "lean/lakefile.lean",
         "lean/lakefile.toml",
         "lean/lean-toolchain",
+        "lean/lake-manifest.json",
         "lean/KLawC/Core.lean",
         "lean/KLawC/Theories.lean",
         "lean/KLawC/AuditCmd.lean",
@@ -2109,6 +2110,117 @@ fn pinned_lean_outputs(stages: &BTreeMap<String, StageRecord>) -> Option<BTreeSe
     Some(pinned)
 }
 
+/// emit 단계의 Lean 산출물을 기록한다(`--no-lean` 이 아닐 때). 실제 klaw-emit 생산자 계약
+/// (`crates/klaw-emit/src/lib.rs`)의 산출물을 모듈 목록 기준으로 고정한다.
+fn record_emit_lean_outputs(
+    out: &Path,
+    rec: &mut StageRecord,
+    stage_added_mods: &[Value],
+    emit_ran: bool,
+) -> R<()> {
+    if !(emit_ran || !stage_added_mods.is_empty() || has_core_lean_mods(stage_added_mods)) {
+        // 조문 법령 0개 코퍼스(`prepare_emit_inputs == None`): 옛 잔재를 유효 산출물로
+        // 고정하지 않고 부재·0개 계수를 기대값으로 기록한다 (#1017 B2 / N3).
+        record_emit_not_ran_expectations(rec);
+        return Ok(());
+    }
+    // klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·lake-manifest.json·커널 루트
+    // Core/Theories/AuditCmd 를 쓴다. lakefile.lean 은 생산자가 쓰지 않는 선택 설정이라
+    // 있으면 해시로, 없으면 부재로 고정한다.
+    for f in [
+        "lean/lakefile.toml",
+        "lean/lean-toolchain",
+        "lean/lake-manifest.json",
+        "lean/KLawC/Core.lean",
+        "lean/KLawC/Theories.lean",
+        "lean/KLawC/AuditCmd.lean",
+    ] {
+        record_required_out_file(out, &mut rec.outputs, f)?;
+    }
+    record_optional_out_file(
+        out,
+        &mut rec.outputs,
+        &mut rec.absent_outputs,
+        "lean/lakefile.lean",
+    )?;
+    let n_core = record_out_dir_files(
+        out,
+        &mut rec.outputs,
+        "lean/KLawC/Core",
+        Some("lean"),
+        true,
+    )?;
+    let n_theories = record_out_dir_files(
+        out,
+        &mut rec.outputs,
+        "lean/KLawC/Theories",
+        Some("lean"),
+        true,
+    )?;
+    // Laws 모듈이 없으면 남은 Laws 파일은 잔재다(해시로 고정하지 않는다).
+    let n_laws = if stage_added_mods
+        .iter()
+        .any(|m| m.as_str().is_some_and(|x| x == "KLawC.Laws" || x.starts_with("KLawC.Laws.")))
+    {
+        record_out_dir_files(
+            out,
+            &mut rec.outputs,
+            "lean/KLawC/Laws",
+            Some("lean"),
+            true,
+        )?
+    } else {
+        0
+    };
+    // klaw-emit 생산자 계약의 나머지 산출물: 인용이 있으면 Refs/R*.lean
+    // (모듈 KLawC.Refs.*), 날짜·기간 결함이 있으면 Dates.lean·
+    // Periods.lean 을 쓰고 모듈 목록에 넣는다. 모듈이 없으면 생산자가
+    // 옛 파일을 지우므로 남은 파일은 잔재다(해시로 고정하지 않는다).
+    let n_refs = if stage_added_mods
+        .iter()
+        .any(|m| m.as_str().is_some_and(|x| x.starts_with("KLawC.Refs.")))
+    {
+        let n = record_out_dir_files(
+            out,
+            &mut rec.outputs,
+            "lean/KLawC/Refs",
+            Some("lean"),
+            true,
+        )?;
+        // 생산자는 KLawC.Refs.* 모듈마다 Refs/R*.lean 파일을 쓴다. 모듈이 있는데 파일이
+        // 0개면 모듈 목록과 실제 파일이 갈라진 생산자 계약 위반이므로 0개 기대값으로
+        // 통과시키지 않고 기록을 실패시킨다 (`INV-03`, `INV-10`).
+        if n == 0 {
+            return Err(
+                "KLawC.Refs.* 모듈이 있는데 lean/KLawC/Refs 에 .lean 파일이 0개다 (생산자 계약 위반)"
+                    .into(),
+            );
+        }
+        n
+    } else {
+        0
+    };
+    for (module, rel) in [
+        ("KLawC.Dates", "lean/KLawC/Dates.lean"),
+        ("KLawC.Periods", "lean/KLawC/Periods.lean"),
+    ] {
+        if stage_added_mods.iter().any(|m| m.as_str() == Some(module)) {
+            record_required_out_file(out, &mut rec.outputs, rel)?;
+        } else {
+            record_absent_expectation(rec, rel);
+        }
+    }
+    rec.dir_counts
+        .insert("lean/KLawC/Refs|lean|rec".into(), n_refs);
+    rec.dir_counts
+        .insert("lean/KLawC/Core|lean|rec".into(), n_core);
+    rec.dir_counts
+        .insert("lean/KLawC/Theories|lean|rec".into(), n_theories);
+    rec.dir_counts
+        .insert("lean/KLawC/Laws|lean|rec".into(), n_laws);
+    Ok(())
+}
+
 /// 최종 Lean 트리 전체의 재귀 `.lean` 총계를 state 레코드에 고정한다 (`INV-03`, `INV-05`).
 /// 기대값은 기록 시점에 열거한 실제 파일 수가 아니라 소유 단계들이 해시로 고정한 파일
 /// 합집합의 크기다. 그래야 기록 시점에 이미 있던 미열거 잔재도, 기록 이후 주입된
@@ -2249,97 +2361,7 @@ fn record_stage_after_exec_inner(
         }
         "emit" => {
             if !b.a.no_lean {
-                if b.emit_ran
-                    || !stage_added_mods.is_empty()
-                    || has_core_lean_mods(stage_added_mods)
-                {
-                    // klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·커널 루트
-                    // Core/Theories/AuditCmd 를 쓴다. lakefile.lean 은 생산자가 쓰지 않는
-                    // 선택 설정이라 있으면 해시로, 없으면 부재로 고정한다.
-                    for f in [
-                        "lean/lakefile.toml",
-                        "lean/lean-toolchain",
-                        "lean/KLawC/Core.lean",
-                        "lean/KLawC/Theories.lean",
-                        "lean/KLawC/AuditCmd.lean",
-                    ] {
-                        record_required_out_file(&b.out, &mut rec.outputs, f)?;
-                    }
-                    record_optional_out_file(
-                        &b.out,
-                        &mut rec.outputs,
-                        &mut rec.absent_outputs,
-                        "lean/lakefile.lean",
-                    )?;
-                    let n_core = record_out_dir_files(
-                        &b.out,
-                        &mut rec.outputs,
-                        "lean/KLawC/Core",
-                        Some("lean"),
-                        true,
-                    )?;
-                    let n_theories = record_out_dir_files(
-                        &b.out,
-                        &mut rec.outputs,
-                        "lean/KLawC/Theories",
-                        Some("lean"),
-                        true,
-                    )?;
-                    // Laws 모듈이 없으면 남은 Laws 파일은 잔재다(해시로 고정하지 않는다).
-                    let n_laws = if stage_added_mods.iter().any(|m| {
-                        m.as_str()
-                            .is_some_and(|x| x == "KLawC.Laws" || x.starts_with("KLawC.Laws."))
-                    }) {
-                        record_out_dir_files(
-                            &b.out,
-                            &mut rec.outputs,
-                            "lean/KLawC/Laws",
-                            Some("lean"),
-                            true,
-                        )?
-                    } else {
-                        0
-                    };
-                    // klaw-emit 생산자 계약의 나머지 산출물: 인용이 있으면 Refs/R*.lean
-                    // (모듈 KLawC.Refs.*), 날짜·기간 결함이 있으면 Dates.lean·
-                    // Periods.lean 을 쓰고 모듈 목록에 넣는다. 모듈이 없으면 생산자가
-                    // 옛 파일을 지우므로 남은 파일은 잔재다(해시로 고정하지 않는다).
-                    let n_refs = if stage_added_mods.iter().any(|m| {
-                        m.as_str().is_some_and(|x| x.starts_with("KLawC.Refs."))
-                    }) {
-                        record_out_dir_files(
-                            &b.out,
-                            &mut rec.outputs,
-                            "lean/KLawC/Refs",
-                            Some("lean"),
-                            true,
-                        )?
-                    } else {
-                        0
-                    };
-                    for (module, rel) in [
-                        ("KLawC.Dates", "lean/KLawC/Dates.lean"),
-                        ("KLawC.Periods", "lean/KLawC/Periods.lean"),
-                    ] {
-                        if stage_added_mods.iter().any(|m| m.as_str() == Some(module)) {
-                            record_required_out_file(&b.out, &mut rec.outputs, rel)?;
-                        } else {
-                            record_absent_expectation(&mut rec, rel);
-                        }
-                    }
-                    rec.dir_counts
-                        .insert("lean/KLawC/Refs|lean|rec".into(), n_refs);
-                    rec.dir_counts
-                        .insert("lean/KLawC/Core|lean|rec".into(), n_core);
-                    rec.dir_counts
-                        .insert("lean/KLawC/Theories|lean|rec".into(), n_theories);
-                    rec.dir_counts
-                        .insert("lean/KLawC/Laws|lean|rec".into(), n_laws);
-                } else {
-                    // 조문 법령 0개 코퍼스(`prepare_emit_inputs == None`): 옛 잔재를 유효 산출물로
-                    // 고정하지 않고 부재·0개 계수를 기대값으로 기록한다 (#1017 B2 / N3).
-                    record_emit_not_ran_expectations(&mut rec);
-                }
+                record_emit_lean_outputs(&b.out, &mut rec, stage_added_mods, b.emit_ran)?;
             } else {
                 // --no-lean 빌드도 Lean 산출물이 없어야 한다: 옛 잔재를 부재·0개 계수로 고정한다.
                 record_emit_not_ran_expectations(&mut rec);
@@ -3926,6 +3948,133 @@ mod tests {
         );
         assert_eq!(removed, 1, "orphan past grace by newest mtime must be collected");
         assert!(!orphan_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv03_inv10_emit_manifest_pin_and_refs_module_requires_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_emit_manifest_refs_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        let write_emit_tree = || {
+            for (rel, body) in [
+                ("lean/lakefile.toml", "-- lakefile\n"),
+                ("lean/lean-toolchain", "leanprover/lean4:v4.35.0\n"),
+                ("lean/lake-manifest.json", "{\"version\":\"1.3.0\"}\n"),
+                ("lean/KLawC/Core.lean", "-- core\n"),
+                ("lean/KLawC/Theories.lean", "-- theories\n"),
+                ("lean/KLawC/AuditCmd.lean", "-- audit\n"),
+            ] {
+                let f = out.join(rel);
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(&f, body).unwrap();
+            }
+        };
+
+        // 1) 양성: 실제 klaw-emit 계약 트리(manifest + Refs/R000.lean + 모듈)는 기록되고 검증된다.
+        write_emit_tree();
+        fs::create_dir_all(out.join("lean/KLawC/Refs")).unwrap();
+        fs::write(out.join("lean/KLawC/Refs/R000.lean"), "-- refs\n").unwrap();
+        let mods = vec![
+            serde_json::json!("KLawC.Core"),
+            serde_json::json!("KLawC.Theories"),
+            serde_json::json!("KLawC.Refs.R000"),
+        ];
+        let mut rec = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_lean_outputs(&out, &mut rec, &mods, true).unwrap();
+        assert!(
+            rec.outputs.contains_key("lean/lake-manifest.json"),
+            "lean/lake-manifest.json must be pinned as a required producer output: {:?}",
+            rec.outputs.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(rec.dir_counts.get("lean/KLawC/Refs|lean|rec"), Some(&1));
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_ok(),
+            "clean emit record with manifest and Refs file must verify (positive control)"
+        );
+
+        // 2) 음성: 기록 후 manifest 변조·삭제는 산출물 검증을 실패시킨다.
+        fs::write(out.join("lean/lake-manifest.json"), "{\"version\":\"9.9.9\"}\n").unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_err(),
+            "tampered lean/lake-manifest.json must fail verification"
+        );
+        fs::remove_file(out.join("lean/lake-manifest.json")).unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_err(),
+            "deleted lean/lake-manifest.json must fail verification"
+        );
+        write_emit_tree();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &rec, false, false).is_ok(),
+            "restored original manifest must verify again"
+        );
+
+        // 3) 음성: KLawC.Refs.* 모듈이 있는데 Refs 파일이 0개(디렉터리 부재·빈 디렉터리)면 기록이 실패한다.
+        fs::remove_dir_all(out.join("lean/KLawC/Refs")).unwrap();
+        let mut rec_missing = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        let err = record_emit_lean_outputs(&out, &mut rec_missing, &mods, true)
+            .expect_err("KLawC.Refs.* module with absent Refs dir must fail recording");
+        assert!(err.contains("Refs"), "{err}");
+        fs::create_dir_all(out.join("lean/KLawC/Refs")).unwrap();
+        let mut rec_empty = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        let err = record_emit_lean_outputs(&out, &mut rec_empty, &mods, true)
+            .expect_err("KLawC.Refs.* module with 0 Refs files must fail recording");
+        assert!(err.contains("Refs"), "{err}");
+        // 양성 대조: Refs 모듈이 없으면 0개 계수 기대값으로 통과한다.
+        let core_mods = vec![
+            serde_json::json!("KLawC.Core"),
+            serde_json::json!("KLawC.Theories"),
+        ];
+        let mut rec_no_refs = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_lean_outputs(&out, &mut rec_no_refs, &core_mods, true).unwrap();
+        assert_eq!(rec_no_refs.dir_counts.get("lean/KLawC/Refs|lean|rec"), Some(&0));
+
+        // 4) 음성: emit 미실행 기대값은 manifest 잔재를 거부하고 파일 이름을 경고한다.
+        let mut not_ran = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_not_ran_expectations(&mut not_ran);
+        assert!(
+            not_ran
+                .absent_outputs
+                .iter()
+                .any(|x| x == "lean/lake-manifest.json"),
+            "emit not-ran expectations must pin manifest absence: {:?}",
+            not_ran.absent_outputs
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &not_ran, false, false).is_err(),
+            "leftover lean/lake-manifest.json must fail emit not-ran verification"
+        );
+        let violations = leftover_expectation_violations(&out, &not_ran);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.ends_with("lake-manifest.json")),
+            "leftover warnings must name lake-manifest.json: {violations:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
