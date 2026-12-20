@@ -116,6 +116,8 @@ open Text
 #guard phrasesIn (amendVote .replacesAll) c130_1
 #guard phrasesIn (impeach .replacesAll .byOffice .other) c65_2
 #guard phrasesIn (impeach .replacesAll .byOffice .president) c65_2
+#guard phrasesIn (impeach .replacesAll .byOffice .actingMinister) c65_2
+#guard phrasesIn (impeach .replacesAll .asPresident .actingMinister) c65_2
 -- 제65조 제2항 본문(일반)과 단서(대통령)의 대상-정족수 짝 확인
 #guard phrasesInSentence "제1항의 탄핵소추는" (impeach .replacesAll .byOffice .other) c65_2
 #guard phrasesInSentence "대통령에 대한 탄핵소추는" (impeach .replacesAll .byOffice .president) c65_2
@@ -138,6 +140,6 @@ open Text
 /-- info: "재적의원 과반수의 출석과 출석의원 과반수의 찬성" -/
 #guard_msgs in #eval general.ko
 /-- info: "재적의원 3분의 2 이상의 찬성" -/
-#guard_msgs in #eval (impeach .replacesAll .asPresident .actingPresident).ko
+#guard_msgs in #eval (impeach .replacesAll .asPresident .actingPrimeMinister).ko
 
 end KLaw

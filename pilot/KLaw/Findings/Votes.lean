@@ -30,15 +30,15 @@ theorem attend_harmless (approve : Req)
     (special .approveOnly approve).passes ⟨e, p, y, 0, none⟩ := by
   rcases hA with rfl | rfl
   · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-      VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, Frac.majority, hy, hp]
+      VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Frac.meets, maj, Frac.majority, hy, hp]
     omega
   · have key : 2 * e ≤ y * 3 → e < p * 2 := by intro; omega
     by_cases h : 2 * e ≤ y * 3
     · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, twoThirdsOf,
+        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Frac.meets, maj, twoThirdsOf,
         Frac.majority, Frac.twoThirds, hy, hp, h, key h]
     · simp [special, VoteRule.passes, VoteRule.saneFor, Basis.isNational, VoteRule.attendOk,
-        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Frac.meets, maj, twoThirdsOf,
+        VoteRule.approveOk, Req.count, Tally.base, Tally.voters, Tally.attendCount, Frac.meets, maj, twoThirdsOf,
         Frac.majority, Frac.twoThirds, hy, hp, h]
 
 /-! ## 발견 3. 권한대행 탄핵 정족수의 모호성은 실재하며, 갈리는 구간은 정확히 찬성 151~199표다
@@ -46,17 +46,35 @@ theorem attend_harmless (approve : Req)
 재적 300 일 때 두 해석이 다른 결론을 내는 찬성 수는 151 이상 199 이하, 그리고 그때뿐이다.
 2024.12.27. 한덕수 표결(찬성 192)이 바로 이 구간에 있었다. -/
 def actingDiffers (sr : SpecialReading) (y : Nat) : Bool :=
-  (impeach sr .byOffice .actingPresident).passes ⟨300, 300, y, 0, none⟩ !=
-  (impeach sr .asPresident .actingPresident).passes ⟨300, 300, y, 0, none⟩
+  (impeach sr .byOffice .actingPrimeMinister).passes ⟨300, 300, y, 0, none⟩ !=
+  (impeach sr .asPresident .actingPrimeMinister).passes ⟨300, 300, y, 0, none⟩
 
 theorem acting_zone :
     ∀ sr ∈ [SpecialReading.replacesAll, .approveOnly], ∀ y, y < 301 →
       (actingDiffers sr y = true ↔ 151 ≤ y ∧ y ≤ 199) := by
   decide +kernel
 
+/-- 국무위원 권한대행도 총리 권한대행과 같이 본래 신분 해석(과반수)과 대통령 준용 해석(3분의 2)이 갈린다. -/
+def actingMinisterDiffers (sr : SpecialReading) (y : Nat) : Bool :=
+  (impeach sr .byOffice .actingMinister).passes ⟨300, 300, y, 0, none⟩ !=
+  (impeach sr .asPresident .actingMinister).passes ⟨300, 300, y, 0, none⟩
+
+theorem acting_minister_zone :
+    ∀ sr ∈ [SpecialReading.replacesAll, .approveOnly], ∀ y, y < 301 →
+      (actingMinisterDiffers sr y = true ↔ 151 ≤ y ∧ y ≤ 199) := by
+  decide +kernel
+
 theorem han2024_depends :
-    (impeach .replacesAll .byOffice .actingPresident).passes han2024.tally = true ∧
-    (impeach .replacesAll .asPresident .actingPresident).passes han2024.tally = false := by
+    (impeach .replacesAll .byOffice .actingPrimeMinister).passes han2024.tally = true ∧
+    (impeach .replacesAll .asPresident .actingPrimeMinister).passes han2024.tally = false := by
+  decide
+
+/-- 국무위원 권한대행도 방향까지 고정한다: 재적 300·찬성 192에서 본래 신분 해석(과반수)은
+가결, 대통령 준용 해석(3분의 2)은 부결이다. 구간 정리(`acting_minister_zone`)만으로는
+두 해석의 정족수를 맞바꿔도 통과하므로 이 방향 가드가 필요하다. -/
+theorem acting_minister_depends :
+    (impeach .replacesAll .byOffice .actingMinister).passes ⟨300, 300, 192, 0, none⟩ = true ∧
+    (impeach .replacesAll .asPresident .actingMinister).passes ⟨300, 300, 192, 0, none⟩ = false := by
   decide
 
 /-! ## 발견 4. "불성립"과 "부결"의 구분은 가결에는 영향이 없지만, 국회법 제92조(일사부재의)를 통해 결과를 바꾼다
