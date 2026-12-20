@@ -785,21 +785,23 @@ fn native_probe_with_bins(rust_root: &Path, bins: &HashMap<&'static str, String>
     let (mut parse_cache_ver, mut sem_version, mut rec_ver, mut knp_hash, pipeline_ver) =
         compute_cache_versions(np_avail, Some(&kiwi_fp), kb_env.as_deref());
     let mut parse_ctx_ver = PARSE_CTX_VER_BASE.to_string();
+    let t_bin_probe = Instant::now();
     let bin_sigs = stage_ckpt::collect_bin_cache_sigs(bins, rust_root);
-    if bin_sigs.has_semantic("klaw-xml") {
+    let bin_sigs_probe_ms = ((t_bin_probe.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+    if bin_sigs.is_present("klaw-xml") {
         let xml_d = bin_sigs.full_digest("klaw-xml");
         parse_cache_ver = hash_tag(&[b"parse_raw_rt_v2", PARSE_CACHE_VER_BASE.as_bytes(), xml_d.as_bytes()]);
         parse_ctx_ver = hash_tag(&[b"parse_ctx_rt_v2", PARSE_CTX_VER_BASE.as_bytes(), parse_cache_ver.as_bytes()]);
     }
-    if bin_sigs.has_semantic("klaw-knp") {
+    if bin_sigs.is_present("klaw-knp") {
         let knp_d = bin_sigs.full_digest("klaw-knp");
         knp_hash = format!("m{}", hash_tag(&[knp_hash.as_bytes(), knp_d.as_bytes()]));
     }
-    if bin_sigs.has_semantic("klaw-sem") {
+    if bin_sigs.is_present("klaw-sem") {
         let sem_d = bin_sigs.full_digest("klaw-sem");
         sem_version = hash_tag(&[sem_version.as_bytes(), sem_d.as_bytes()]);
     }
-    if bin_sigs.has_semantic("klaw-rec") || bin_sigs.has_semantic("klaw-sem") {
+    if bin_sigs.is_present("klaw-rec") || bin_sigs.is_present("klaw-sem") {
         let rec_d = bin_sigs.full_digest("klaw-rec");
         let sem_rec_d = bin_sigs.sub_or_full("klaw-sem", "rec");
         let rec_code_rt = hash_tag(&[rec_ver.as_bytes(), rec_d.as_bytes(), sem_rec_d.as_bytes(), knp_hash.as_bytes()]);
@@ -824,6 +826,7 @@ fn native_probe_with_bins(rust_root: &Path, bins: &HashMap<&'static str, String>
         "lean_src": lean_src.to_string_lossy(),
         "lean_toolchain": lean_toolchain,
         "bin_sigs": bin_sigs_val,
+        "bin_sigs_probe_ms": bin_sigs_probe_ms,
     }))
 }
 
@@ -1259,6 +1262,10 @@ fn prepare_persistent_cache(
 }
 
 fn env_setup(_a: &Args) -> R<Env> {
+    discover_env()
+}
+
+fn discover_env() -> R<Env> {
     let exe = std::env::current_exe().map_err(e("current_exe"))?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     // 워크스페이스(rust/target/release/klaw-build) 또는 개별 크레이트(rust/klaw-build/target/release/klaw-build)
@@ -2484,6 +2491,8 @@ impl Build {
             np_layer,
             latest_mst: a.latest_mst,
             doc: &a.doc,
+            ordin_shard: a.ordin_shard.as_deref(),
+            gpu_mode: a.gpu.as_str(),
             python: &a.python,
             ksem: a.ksem.as_deref().unwrap_or(""),
             parse_cache: a.parse_cache.as_deref().unwrap_or(""),
@@ -2512,6 +2521,10 @@ impl Build {
         if !a.doc.is_empty() {
             sig_v.push(Value::String(format!("doc:{}", a.doc)));
         }
+        if let Some(os) = a.ordin_shard.as_deref() {
+            sig_v.push(Value::String(format!("ordin_shard:{os}")));
+        }
+        sig_v.push(Value::String(format!("gpu:{}", a.gpu.as_str())));
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
@@ -5950,7 +5963,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
-fn has_core_lean_mods(mods: &[Value]) -> bool {
+pub(crate) fn has_core_lean_mods(mods: &[Value]) -> bool {
     let mut has_core = false;
     let mut has_theories = false;
     for m in mods {
@@ -6263,6 +6276,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
             "gpu_sem": b.gpu_sem_report,
             "skipped_stages": b.ckpt.skipped_stages,
+            "bin_sigs_probe_ms": b.env.probe.get("bin_sigs_probe_ms").cloned().unwrap_or(Value::Null),
         });
         let path = p(b, "build_stages.json");
         write_status_atomic(&path, &indent1(&v))
@@ -6425,7 +6439,11 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
     }
     if res.is_ok() && stopped.is_none() {
         if let Err(x) = stage_ckpt::flush_manifest(b) {
-            eprintln!("[주의] stage_ckpt/manifest.json 기록 실패: {x}");
+            if env_flag("KLAW_STRICT_STAGE_CKPT", false) {
+                res = Err(format!("[ckpt:manifest] {x}"));
+            } else {
+                eprintln!("[주의] stage_ckpt/manifest.json 기록 실패: {x}");
+            }
         }
     }
     if let Some(t) = b.tmp.take() {
@@ -9573,18 +9591,38 @@ fn run_full(argv: &[String]) -> i32 {
         if has_ordin && shard_dirs.is_empty() {
             lease_targets.push("ordin");
         }
+        let discovered = discover_env().ok();
+        let (_, base_sem_ver, ..) =
+            compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
+        let pver_rt = discovered
+            .as_ref()
+            .map(|ev| py_str(&ev.probe["parse_cache_ver"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| PARSE_CACHE_VER_BASE.to_string());
+        let cver_rt = discovered
+            .as_ref()
+            .map(|ev| py_str(&ev.probe["parse_ctx_ver"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| PARSE_CTX_VER_BASE.to_string());
+        let sver_rt = discovered
+            .as_ref()
+            .map(|ev| py_str(&ev.probe["sem_version"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base_sem_ver.clone());
+        let mut lock_names = BTreeSet::new();
+        lock_names.insert(format!("parse_v_{pver_rt}.pkl"));
+        lock_names.insert(format!("parse_raw_v_{pver_rt}"));
+        lock_names.insert(format!("parse_ctx_v_{cver_rt}"));
+        lock_names.insert(format!("sem_v_{sver_rt}"));
+        lock_names.insert(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
+        lock_names.insert(format!("sem_v_{base_sem_ver}"));
         for sub in lease_targets {
             let sub_dir = PathBuf::from(cd).join(sub);
             if let Err(x) = fs::create_dir_all(&sub_dir) {
                 fail_full!("{sub} 캐시 폴더 생성 실패: {x}");
             }
-            let (_, sem_version, ..) =
-                compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
-            for name in [
-                format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"),
-                format!("sem_v_{sem_version}"),
-            ] {
-                match acquire_cache_use_lock(&sub_dir, std::ffi::OsStr::new(&name)) {
+            for name in &lock_names {
+                match acquire_cache_use_lock(&sub_dir, std::ffi::OsStr::new(name)) {
                     Ok(l) => run_cache_leases.push(l),
                     Err(msg) => fail_full!("{msg}"),
                 }
@@ -16053,19 +16091,22 @@ fn log_exec(log_dir: &str, entry: &str) {
         return;
     }
     let d = Path::new(log_dir);
-    let _ = fs::create_dir_all(d);
+    fs::create_dir_all(d).expect("mkdir mock log_dir");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|x| x.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
+    let mut written = false;
     for seq in 0..4096u32 {
         let p = d.join(format!("{nanos:020}_{pid}_{seq}.entry"));
         if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&p) {
-            let _ = f.write_all(entry.as_bytes());
+            f.write_all(entry.as_bytes()).expect("write mock log_exec entry");
+            written = true;
             break;
         }
     }
+    assert!(written, "failed to allocate unique mock log_exec entry");
 }
 
 fn main() {
@@ -16083,6 +16124,9 @@ fn main() {
     let bin_name = if bin_cfg == "unknown" { stem.as_str() } else { bin_cfg.as_str() };
 
     if args.first().map(String::as_str) == Some("--cache-sig") {
+        if code_hash == "NO_CACHE_SIG" {
+            std::process::exit(2);
+        }
         log_exec(log_file, &format!("probe:{bin_name}"));
         println!(
             "{{\"bin\":\"{bin_name}\",\"schema\":1,\"code_sem_hash\":\"{code_hash}\",\"sub_hashes\":{subs_json},\"data_hashes\":{{}}}}"
@@ -16336,7 +16380,9 @@ fn main() {
             for &bname in &all_mock_bins {
                 let subs = match bname {
                     "klaw-emit" => r#"{"laws_refs":"emit_lr_v1","checks_shards":"emit_cs_v1"}"#,
-                    "klaw-tables" => r#"{"tax":"t1","equiv":"e1","mirror":"m1","deleg":"d1","surch":"s1","limit":"l1","amend":"a1","quorum":"q1","hours":"h1","trty":"trty_v1"}"#,
+                    "klaw-tables" => r#"{"ktax":"t1","kequiv":"e1","kmirror":"m1","kdeleg":"d1","ksurch":"s1","klimit":"l1","kamend":"a1","kquorum":"q1","khours":"h1","ktrty":"ktrty_v1"}"#,
+                    "klaw-num" => r#"{"fines":"fines_v1"}"#,
+                    "klaw-sem" => r#"{"chains":"sc1","junyong":"sj1","penalty":"sp1","rec":"sr1","worker":"sw1"}"#,
                     _ => "{}",
                 };
                 write_sig(bname, &format!("{bname}_hash_v1"), subs, "v1");
@@ -16528,12 +16574,12 @@ fn main() {
             "comment-only mtime change must spawn 0 stage executions, got: {execs_neg1:?}"
         );
 
-        // 2. Negative Control B: Unrelated binary (klaw-g1-gate) & unused trty sub-hash change
+        // 2. Negative Control B: Unrelated binary (klaw-g1-gate) & unused ktrty sub-hash change
         write_sig("klaw-g1-gate", "klaw-g1-gate_hash_v99", "{}", "v99");
         write_sig(
             "klaw-tables",
-            "klaw-tables_hash_v99_trty_only",
-            r#"{"tax":"t1","equiv":"e1","mirror":"m1","deleg":"d1","surch":"s1","limit":"l1","amend":"a1","quorum":"q1","hours":"h1","trty":"trty_CHANGED"}"#,
+            "klaw-tables_hash_v99_ktrty_only",
+            r#"{"ktax":"t1","kequiv":"e1","kmirror":"m1","kdeleg":"d1","ksurch":"s1","klimit":"l1","kamend":"a1","kquorum":"q1","khours":"h1","ktrty":"ktrty_CHANGED"}"#,
             "v1",
         );
         let mut b_neg2 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
@@ -16664,6 +16710,41 @@ fn main() {
         run_build(&mut b_cold_c2).expect("cold build c2");
         let _ = take_execs();
         compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 7. B2 Non-Vacuous Manifest Guard: Deleting stage_ckpt/manifest.json MUST defeat fast_unchanged!
+        fs::remove_file(cache_dir.join("stage_ckpt/manifest.json")).unwrap();
+        let mut b_no_mf = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert!(
+            !stage_ckpt::verify_fast_unchanged_guard(&b_no_mf),
+            "missing stage_ckpt/manifest.json must NEVER vacuously pass verify_fast_unchanged_guard (INV-03)"
+        );
+        let stopped_no_mf = run_build(&mut b_no_mf).expect("rebuild when manifest missing");
+        assert_eq!(stopped_no_mf, None);
+        let _ = take_execs();
+        assert!(cache_dir.join("stage_ckpt/manifest.json").is_file());
+
+        // 8. B4/N4 No-`--cache-sig` Fallback Binary Rotation:
+        //    When a binary exits non-zero on `--cache-sig` (`NO_CACHE_SIG`), native_probe_with_bins MUST fold its
+        //    streaming Fallback SHA-256 into `parse_cache_ver` / `sem_version` AND `StageSigs`!
+        write_sig("klaw-sem", "NO_CACHE_SIG", "{}", "v3");
+        let probe_fb1 = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        assert!(probe_fb1.get("bin_sigs_probe_ms").and_then(Value::as_f64).is_some());
+        let sem_exe_p = rel_dir.join(format!("klaw-sem{}", std::env::consts::EXE_SUFFIX));
+        let fixed_mt = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_900_000_000);
+        File::options().write(true).open(&sem_exe_p).unwrap().set_modified(fixed_mt).unwrap();
+        let probe_fb1_mt = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        // Append trailing byte to klaw-sem binary while keeping mtime identical -> content_sha256 MUST rotate sem_version!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&sem_exe_p).unwrap();
+            f.write_all(b"\0").unwrap();
+            f.set_modified(fixed_mt).unwrap();
+        }
+        let probe_fb2_mt = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        assert_ne!(
+            probe_fb1_mt["sem_version"],
+            probe_fb2_mt["sem_version"],
+            "Fallback (no --cache-sig) binary byte change MUST rotate sem_version even with identical mtime (#1017 B4)"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
