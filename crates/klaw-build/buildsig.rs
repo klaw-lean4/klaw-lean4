@@ -2439,6 +2439,29 @@ fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> O
         } else if t.is_punct("]") {
             bracket = (bracket - 1).max(0);
         } else if paren == 0 && bracket == 0 && t.is_punct("{") {
+            // 스크루티니/iter 식 자체가 블록이면 그 블록을 본문으로 오인하지 않는다.
+            // 닫는 `}` 뒤에 또 `{`가 오면 앞 블록은 식이고 뒤 블록이 본문이다.
+            let mut depth = 0i32;
+            let mut m = k;
+            let mut close = None;
+            while m < limit {
+                if toks[m].is_punct("{") {
+                    depth += 1;
+                } else if toks[m].is_punct("}") {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(m);
+                        break;
+                    }
+                }
+                m += 1;
+            }
+            if let Some(c) = close {
+                if toks.get(c + 1).is_some_and(|n| n.is_punct("{")) {
+                    k = c + 1;
+                    continue;
+                }
+            }
             return Some(k);
         } else if paren == 0 && bracket == 0 && t.is_punct(";") {
             return None;
