@@ -10,9 +10,9 @@
 //! - 새 템플릿은 `--knp-templates` 줄 차례로, 옛 캐시와 앞 줄에 없는 열쇠만(`_knp_templates`). 더할 것이 없으면 파일을 건드리지 않습니다.
 //! - 고유 임시 파일에 쓰고 이름을 바꿉니다.
 
-use crate::conv::json_to_pv;
+use klaw_pack::conv::json_to_pv;
 use crate::env_flag;
-use crate::pickle::{enc, PV};
+use klaw_pack::pickle::{enc, PV};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

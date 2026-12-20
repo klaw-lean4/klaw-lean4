@@ -1,8 +1,8 @@
 //! `#388` Part 4 (`klaw-build slice` — `ksem/kbuild.py` `upward_slice` 포팅) 및
 //! 6절 계약 1 (`--store <DIR>` opt-in `laws_manifest.jsonl` 결정적 출력).
 
-use crate::pickle::{self, PV};
-use crate::pyjson::indent1;
+use klaw_pack::pickle::{self, PV};
+use klaw_pack::pyjson::indent1;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

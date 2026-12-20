@@ -4,7 +4,7 @@
 //! 배타 파일 잠금(`.manifest.lock`) 기반 `<cache>/stage_ckpt/manifest.json` 영속화,
 //! 및 비공허(`INV-03`) 산출물 해시 검증 기반 0초 단계 스킵 게이트.
 
-use crate::pyjson::indent1;
+use klaw_pack::pyjson::indent1;
 use crate::{
     create_new_file, e, env_flag, find_klaw_store_bin, has_core_lean_mods,
     hash_files_with_meta_guard, is_exec, read_json, sha256_file, slice, unique_tmp_path,
