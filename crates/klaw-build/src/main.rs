@@ -9595,24 +9595,32 @@ fn run_full(argv: &[String]) -> i32 {
         if has_ordin && shard_dirs.is_empty() {
             lease_targets.push("ordin");
         }
-        let discovered = discover_env().ok();
+        // 자식 빌드가 실제로 쓰는 런타임 버전 캐시를 부모가 전 구간 잠근다. 환경 탐색 실패를
+        // 조용히 기본 버전 잠금으로 접으면 런타임 버전 캐시가 GC 보호 밖에 남으므로 실패를 드러낸다.
+        let discovered = match discover_env() {
+            Ok(ev) => ev,
+            Err(x) => fail_full!("런타임 캐시 버전 확인을 위한 환경 탐색 실패: {x}"),
+        };
         let (_, base_sem_ver, ..) =
             compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
-        let pver_rt = discovered
-            .as_ref()
-            .map(|ev| py_str(&ev.probe["parse_cache_ver"]))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| PARSE_CACHE_VER_BASE.to_string());
-        let cver_rt = discovered
-            .as_ref()
-            .map(|ev| py_str(&ev.probe["parse_ctx_ver"]))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| PARSE_CTX_VER_BASE.to_string());
-        let sver_rt = discovered
-            .as_ref()
-            .map(|ev| py_str(&ev.probe["sem_version"]))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| base_sem_ver.clone());
+        let pver_raw = py_str(&discovered.probe["parse_cache_ver"]);
+        let cver_raw = py_str(&discovered.probe["parse_ctx_ver"]);
+        let sver_raw = py_str(&discovered.probe["sem_version"]);
+        let pver_rt = if pver_raw.is_empty() {
+            PARSE_CACHE_VER_BASE.to_string()
+        } else {
+            pver_raw
+        };
+        let cver_rt = if cver_raw.is_empty() {
+            PARSE_CTX_VER_BASE.to_string()
+        } else {
+            cver_raw
+        };
+        let sver_rt = if sver_raw.is_empty() {
+            base_sem_ver.clone()
+        } else {
+            sver_raw
+        };
         let mut lock_names = BTreeSet::new();
         lock_names.insert(format!("parse_v_{pver_rt}.pkl"));
         lock_names.insert(format!("parse_raw_v_{pver_rt}"));
@@ -9620,6 +9628,13 @@ fn run_full(argv: &[String]) -> i32 {
         lock_names.insert(format!("sem_v_{sver_rt}"));
         lock_names.insert(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
         lock_names.insert(format!("sem_v_{base_sem_ver}"));
+        // 자식 `Build::new` 은 `!no_lean` 이고 툴체인이 있으면 `lake_v_<hash>` 를 연결해 쓰고,
+        // lake 작업은 자식 종료 뒤 부모에서 돌므로 부모가 이 잠금을 들고 있어야 GC 가 지우지 않는다.
+        let toolchain_rt = py_str(&discovered.probe["lean_toolchain"]);
+        if !no_lean && !toolchain_rt.is_empty() {
+            let lake_version = hash_tag(&[toolchain_rt.as_bytes()]);
+            lock_names.insert(format!("lake_v_{lake_version}"));
+        }
         for sub in lease_targets {
             let sub_dir = PathBuf::from(cd).join(sub);
             if let Err(x) = fs::create_dir_all(&sub_dir) {
