@@ -42,45 +42,79 @@ fn main() {
         }
         build_files.push(p);
     }
-    let build_hash = buildsig::hash_files(repo_root, &build_files).unwrap_or_else(|m| fail(&m));
-    println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
-
+    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
+    let crate_cargo_toml_path = crate_root.join("Cargo.toml");
     let repos_lock_path = repo_root.join("repos.lock.json");
     let root_cargo_toml_path = repo_root.join("Cargo.toml");
     let root_cargo_lock_path = repo_root.join("Cargo.lock");
-    for req in [&repos_lock_path, &root_cargo_toml_path] {
+    // Cargo.lock 부재를 빈 지문으로 통과시키면 확정 버전이 서명에서 빠진다(fail-closed).
+    for req in [&repos_lock_path, &root_cargo_toml_path, &root_cargo_lock_path] {
         if !req.is_file() {
             fail(&format!("필수 워크스페이스 파일이 없습니다: {}", req.display()));
         }
     }
-    let mut lock_files: Vec<PathBuf> = vec![repos_lock_path.clone(), root_cargo_toml_path.clone()];
-    if root_cargo_lock_path.is_file() {
-        lock_files.push(root_cargo_lock_path.clone());
-    }
+    let lock_files: Vec<PathBuf> = vec![
+        repos_lock_path.clone(),
+        root_cargo_toml_path.clone(),
+        root_cargo_lock_path.clone(),
+    ];
 
     let repos_lock_txt = std::fs::read_to_string(&repos_lock_path)
         .unwrap_or_else(|e| fail(&format!("repos.lock.json 읽기 실패: {e}")));
     let root_cargo_toml_txt = std::fs::read_to_string(&root_cargo_toml_path)
         .unwrap_or_else(|e| fail(&format!("루트 Cargo.toml 읽기 실패: {e}")));
-    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
     let parse_pack_rs_src = std::fs::read_to_string(&parse_pack_rs_path)
         .unwrap_or_else(|e| fail(&format!("src/parse_pack.rs 읽기 실패: {e}")));
     let main_rs_path = crate_root.join("src").join("main.rs");
     let main_rs_src = std::fs::read_to_string(&main_rs_path)
         .unwrap_or_else(|e| fail(&format!("src/main.rs 읽기 실패: {e}")));
+    let crate_cargo_toml_txt = std::fs::read_to_string(&crate_cargo_toml_path)
+        .unwrap_or_else(|e| fail(&format!("크레이트 Cargo.toml 읽기 실패: {e}")));
+    let cargo_lock_txt = std::fs::read_to_string(&root_cargo_lock_path)
+        .unwrap_or_else(|e| fail(&format!("루트 Cargo.lock 읽기 실패: {e}")));
+
+    // BLK-2 + NB-2 + NB-3:
+    // - build_src_hash 와 pipeline_ver 는 parse_pack.rs 압축·포맷 구현과 코덱 전용 의존성(zstd/flate2)
+    //   변경에 회전하지 않도록 분리한다(AST 의미는 parse_raw_ver 가 의미 함수+PACK_SEMANTIC_VER 로 추적).
+    // - Rust 소스는 토큰 정규화(`strip_rust_for_hash`: 주석·`#[cfg(test)]` 제외, 문법 오류 시 fail-closed)로
+    //   해싱해 테스트·주석 수정이 12단계를 불필요하게 무효화하지 않게 한다.
+    // - 루트 Cargo.toml / Cargo.lock 원문 대신 비코덱 의미 의존성의 전이 폐쇄 스펙만 서명에 반영한다.
+    let build_hash_files: Vec<PathBuf> = build_files
+        .iter()
+        .filter(|p| *p != &parse_pack_rs_path && *p != &crate_cargo_toml_path)
+        .cloned()
+        .collect();
+    let crate_non_codec_keys =
+        buildsig::extract_non_codec_crate_dep_keys(&crate_cargo_toml_txt).unwrap_or_else(|m| fail(&m));
+    let crate_non_codec_refs: Vec<&str> = crate_non_codec_keys.iter().map(String::as_str).collect();
+    let crate_non_codec_spec = format!(
+        "{}\n{}\n{}",
+        buildsig::extract_toml_dep_specs(&root_cargo_toml_txt, &crate_non_codec_refs)
+            .unwrap_or_else(|m| fail(&m)),
+        buildsig::extract_toml_dep_specs(&crate_cargo_toml_txt, &crate_non_codec_refs)
+            .unwrap_or_else(|m| fail(&m)),
+        buildsig::extract_cargolock_dep_specs(&cargo_lock_txt, &crate_non_codec_refs)
+            .unwrap_or_else(|m| fail(&m)),
+    );
+    let build_hash = buildsig::hash_files_rust_normalized(
+        repo_root,
+        &build_hash_files,
+        &[("crates/klaw-build/Cargo.toml#non-codec", crate_non_codec_spec.as_bytes())],
+    )
+    .unwrap_or_else(|m| fail(&m));
+    println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
 
     let lean = buildsig::collect_lean_pipeline(repo_root).unwrap_or_else(|m| fail(&m));
-    let mut pipe_files: Vec<PathBuf> = build_files.clone();
+    let mut pipe_files: Vec<PathBuf> = build_hash_files;
     pipe_files.extend(lean.files);
-    pipe_files.push(root_cargo_toml_path);
-    if root_cargo_lock_path.is_file() {
-        pipe_files.push(root_cargo_lock_path);
-    }
-    let pipe_files_hash = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
+    let pipe_files_hash =
+        buildsig::hash_files_rust_normalized(repo_root, &pipe_files, &[]).unwrap_or_else(|m| fail(&m));
 
     let sigs = buildsig::compute_stage_base_sigs(
         &repos_lock_txt,
         &root_cargo_toml_txt,
+        &crate_cargo_toml_txt,
+        &cargo_lock_txt,
         &parse_pack_rs_src,
         &main_rs_src,
         &pipe_files_hash,
