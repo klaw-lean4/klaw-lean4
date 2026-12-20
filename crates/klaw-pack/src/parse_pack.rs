@@ -1484,6 +1484,7 @@ impl ParsePackStore {
             .cloned();
         // 검증 캐시 적중: 파일 메타·매니페스트 해시가 그대로이고 요청 키가 모두
         // 이미 페이로드 해제 검증을 거친 verified_keys 에 같은 raw_sha 로 있을 때만 건너뛴다.
+        // mtime·len 이 같아도 실제 파일 SHA-256 이 매니페스트와 다르면 건너뛰지 않는다(#1061).
         // get 검증 실패는 idx_cache/verified_cache 를 비우므로 이 단축을 타지 않는다.
         if let (Some(mb), Some((len, mtime_ns))) = (&manifest_entry, Self::file_meta_key(&bpath)) {
             let verified_hit = self
@@ -1499,6 +1500,12 @@ impl ParsePackStore {
                 })
                 .unwrap_or(false);
             if verified_hit {
+                // mtime·len 단축만으로는 같은 틱에 같은 길이로 덮어쓴 손상을 못 잡는다(#1061).
+                // 실제 파일 바이트의 SHA-256 을 매니페스트 해시와 대조해 디스크 변조를 확인한다.
+                let file_ok = fs::read(&bpath)
+                    .map(|pb| sha256_hex(&pb) == mb.file_sha256)
+                    .unwrap_or(false);
+                if file_ok {
                 if let Ok(guard) = self.idx_cache.lock() {
                     if let Some(idx) = guard.get(&bucket) {
                         if batch.iter().all(|(sha, raw)| {
@@ -1509,6 +1516,7 @@ impl ParsePackStore {
                             return Ok(0);
                         }
                     }
+                }
                 }
             }
         }
@@ -2384,6 +2392,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ref_dir);
         let _ = fs::remove_dir_all(&res_dir);
+    }
+
+    #[test]
+    fn inv03_issue1061_same_length_flip_after_put_batch_rewrites_bucket() {
+        // 같은 스토어 인스턴스에서 버킷 기록 직후 같은 길이로 마지막 바이트만 뒤집으면
+        // mtime 틱이 같아도 verified_cache 단축이 손상을 놓쳐야 한다(#1061).
+        let dir = mk_tmp("1061_same_len_flip");
+        let store = ParsePackStore::new(dir.clone());
+        let key = format!("{:02x}{:02x}{:060x}", 0x05u8, 0x05u8, 5u32);
+        let body: Vec<u8> = b"{\"k\":5,\"text\":\"1061\"}\n".to_vec();
+        let batch: Vec<(String, Vec<u8>)> = vec![(key.clone(), body.clone())];
+        assert_eq!(store.put_batch(&batch).unwrap(), 1);
+        let bpath = dir.join("b05.pack");
+        let good = fs::read(&bpath).unwrap();
+        let mut flipped = good.clone();
+        let l = flipped.len() - 1;
+        flipped[l] ^= 0xff;
+        assert_eq!(flipped.len(), good.len());
+        fs::write(&bpath, &flipped).unwrap();
+
+        assert_eq!(store.put_batch(&batch).unwrap(), 1, "손상 버킷은 재작성돼야 한다");
+        assert_eq!(fs::read(&bpath).unwrap(), good, "재작성 후 바이트가 원본과 같아야 한다");
+        assert_eq!(store.get(&key).as_deref(), Some(body.as_slice()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
