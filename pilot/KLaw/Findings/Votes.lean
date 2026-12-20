@@ -69,6 +69,14 @@ theorem han2024_depends :
     (impeach .replacesAll .asPresident .actingPrimeMinister).passes han2024.tally = false := by
   decide
 
+/-- 국무위원 권한대행도 방향까지 고정한다: 재적 300·찬성 192에서 본래 신분 해석(과반수)은
+가결, 대통령 준용 해석(3분의 2)은 부결이다. 구간 정리(`acting_minister_zone`)만으로는
+두 해석의 정족수를 맞바꿔도 통과하므로 이 방향 가드가 필요하다. -/
+theorem acting_minister_depends :
+    (impeach .replacesAll .byOffice .actingMinister).passes ⟨300, 300, 192, 0, none⟩ = true ∧
+    (impeach .replacesAll .asPresident .actingMinister).passes ⟨300, 300, 192, 0, none⟩ = false := by
+  decide
+
 /-! ## 발견 4. "불성립"과 "부결"의 구분은 가결에는 영향이 없지만, 국회법 제92조(일사부재의)를 통해 결과를 바꾼다
 
 국회법 제92조는 "부결된 안건"만 같은 회기에 다시 낼 수 없게 한다. 불성립은 부결인가? -/
