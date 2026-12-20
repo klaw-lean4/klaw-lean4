@@ -2423,25 +2423,135 @@ fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<u
     None
 }
 
-/// 제어식(`if`/`while`/`for`/`match`) 뒤에서 최상위 여는 `{` 를 찾는다.
+/// 제어식(`if`/`while`/`for ... in`/`match`) 뒤에서 실제 본문(또는 `match` 갈래)을 여는 `{` 를 찾는다.
+/// 헤더 식 자체가 블록 식(`{ ... }`)·매크로 중괄호이거나 `if let`/`while let` 패턴에 구조체 패턴
+/// 중괄호(`Foo { a }`)가 있으면 대응 `}` 까지 건너뛰어 그 다음 여는 `{` 를 본문으로 본다.
+/// 헤더 안에 중첩 제어 흐름 식(`if`/`match`/`loop`/`while`/`for`/`unsafe`/`async`/`move`/`try`)이
+/// 있어 본문 경계를 확정할 수 없으면 `None` 을 돌려준다 — 호출자는 바인딩을 등록하지 않아
+/// 과잉무효화 방향으로 degrade한다(#1078 BLK-1, 과소무효화 0 우선).
 fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
     let mut paren = 0i32;
     let mut bracket = 0i32;
+    let mut in_pat = false;
+    let mut expect_operand = true;
     let mut k = from;
     while k < limit {
         let t = &toks[k];
         if t.is_punct("(") {
             paren += 1;
-        } else if t.is_punct(")") {
-            paren = (paren - 1).max(0);
-        } else if t.is_punct("[") {
+            expect_operand = true;
+            k += 1;
+            continue;
+        }
+        if t.is_punct(")") {
+            if paren == 0 {
+                return None;
+            }
+            paren -= 1;
+            if paren == 0 {
+                expect_operand = false;
+            }
+            k += 1;
+            continue;
+        }
+        if t.is_punct("[") {
             bracket += 1;
-        } else if t.is_punct("]") {
-            bracket = (bracket - 1).max(0);
-        } else if paren == 0 && bracket == 0 && t.is_punct("{") {
+            k += 1;
+            continue;
+        }
+        if t.is_punct("]") {
+            if bracket == 0 {
+                return None;
+            }
+            bracket -= 1;
+            if bracket == 0 {
+                expect_operand = false;
+            }
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            k += 1;
+            continue;
+        }
+        if t.is_punct("{") {
+            if in_pat || expect_operand {
+                // 패턴 구조체 중괄호 또는 헤더 식 안의 블록·매크로 중괄호: 대응 `}` 까지 건너뛴다.
+                let mut d = 0i32;
+                let mut m = k;
+                let mut close = None;
+                while m < limit {
+                    if toks[m].is_punct("{") {
+                        d += 1;
+                    } else if toks[m].is_punct("}") {
+                        d -= 1;
+                        if d == 0 {
+                            close = Some(m);
+                            break;
+                        }
+                    }
+                    m += 1;
+                }
+                let c = close?;
+                expect_operand = false;
+                k = c + 1;
+                continue;
+            }
             return Some(k);
-        } else if paren == 0 && bracket == 0 && t.is_punct(";") {
+        }
+        if t.is_punct(";") || t.is_punct("}") {
             return None;
+        }
+        if t.kind == RustTokKind::Ident {
+            let s = t.text;
+            if !in_pat
+                && matches!(
+                    s,
+                    "if" | "match" | "loop" | "while" | "for" | "unsafe" | "async" | "move" | "else" | "try"
+                )
+            {
+                return None;
+            }
+            match s {
+                "let" => {
+                    in_pat = true;
+                    expect_operand = true;
+                }
+                "return" | "break" | "continue" | "as" | "mut" | "ref" | "in" | "const" | "static"
+                | "yield" => {
+                    expect_operand = true;
+                }
+                _ => {
+                    expect_operand = false;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if t.kind == RustTokKind::Literal {
+            expect_operand = false;
+            k += 1;
+            continue;
+        }
+        if t.kind == RustTokKind::Lifetime {
+            k += 1;
+            continue;
+        }
+        match t.text {
+            "=" => {
+                in_pat = false;
+                expect_operand = true;
+            }
+            "?" => {
+                expect_operand = false;
+            }
+            "!" | "," | "." | ".." | "..=" | "..." | "::" | "=>" | "->" | ":" | "+" | "-" | "*"
+            | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "<" | ">" | "<=" | ">=" | "=="
+            | "!=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+            | "<<=" | ">>=" => {
+                expect_operand = true;
+            }
+            _ => {}
         }
         k += 1;
     }
@@ -2907,8 +3017,21 @@ fn collect_fn_local_bindings(
             if let Some(then_open) = find_control_block_open(toks, i + 1, body_close) {
                 if let Some(then_close) = close_brace(then_open) {
                     let mut j = i + 1;
+                    let mut hd = 0i32;
                     while j < then_open {
-                        if toks[j].is_ident("let") {
+                        let tj = &toks[j];
+                        if tj.is_punct("(") || tj.is_punct("[") || tj.is_punct("{") {
+                            hd += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct(")") || tj.is_punct("]") || tj.is_punct("}") {
+                            hd = (hd - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        // 헤더 식 안 블록(스크루티니 블록 등)의 `let` 은 조건 바인딩이 아니다.
+                        if hd == 0 && toks[j].is_ident("let") {
                             let pat_s = j + 1;
                             let mut m = pat_s;
                             let mut d = 0i32;
