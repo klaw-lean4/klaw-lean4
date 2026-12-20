@@ -1020,6 +1020,12 @@ impl ParsePackStore {
         file_bytes: &[u8],
     ) -> Result<(), String> {
         let mut guard = manifest.lock().map_err(|_| "pack 매니페스트 잠금 실패".to_string())?;
+        // 디스크의 현재 매니페스트를 다시 읽어 병합한다. 스냅샷으로 덮으면 다른
+        // 프로세스/배치가 완료한 버킷 기록이 증발한다.
+        let disk = self.read_manifest();
+        for (k, v) in disk.buckets {
+            guard.buckets.entry(k).or_insert(v);
+        }
         if guard.schema != MANIFEST_SCHEMA {
             guard.schema = MANIFEST_SCHEMA;
         }
@@ -1027,8 +1033,19 @@ impl ParsePackStore {
             format!("{bucket:02x}"),
             ManifestBucket { file_sha256: sha256_hex(file_bytes) },
         );
+        // 손상 매니페스트를 덮기 전에 증거로 보존한다(완료 기록 증발을 침묵시키지 않음).
+        let mp = self.manifest_path();
+        if let Ok(existing) = fs::read(&mp) {
+            let parseable = serde_json::from_slice::<PackManifest>(&existing)
+                .is_ok_and(|m| m.schema == MANIFEST_SCHEMA);
+            if !parseable {
+                let aside = mp.with_extension(format!("json.corrupt-{}", &sha256_hex(&existing)[..12]));
+                let _ = fs::rename(&mp, &aside);
+                eprintln!("[주의] 손상 parse_pack 매니페스트를 {} 로 보존하고 재작성합니다", aside.display());
+            }
+        }
         let bytes = guard.encode()?;
-        atomic_write(&self.manifest_path(), &bytes)
+        atomic_write(&mp, &bytes)
     }
 
     fn load_legacy_index_from_disk(&self, bucket: u8) -> Option<BucketIndex> {
@@ -1044,11 +1061,8 @@ impl ParsePackStore {
         match BucketIndex::decode(&bytes) {
             Some(ix) => Some(ix),
             None => {
-                eprintln!("[주의] parse_pack 인덱스 포맷 손상 ({}) — 폐기 후 미스로 처리합니다", p.display());
-                if !self.read_only {
-                    let _ = fs::remove_file(&p);
-                    let _ = fs::remove_file(self.bucket_path(bucket));
-                }
+                // 조회 경로는 파일을 지우지 않는다. put 재빌드 salvage 기회를 보존한다.
+                eprintln!("[주의] parse_pack 인덱스 포맷 손상 ({}) — 보존하고 미스로 처리합니다", p.display());
                 None
             }
         }
@@ -1110,16 +1124,17 @@ impl ParsePackStore {
     }
 
     fn quarantine_corrupt_bucket(&self, bucket: u8, reason: &str) {
+        // 구조 손상이어도 조회에서 버킷을 삭제하지 않는다. 레코드 영역이 멀쩡하면
+        // 다음 put salvage 가 형제를 건질 수 있고, 삭제는 재빌드 원자 교체로 충분하다.
         eprintln!(
-            "[주의] parse_pack 버킷 손상 감지 ({}): {reason} — 캐시를 폐기하고 미스로 처리합니다",
+            "[주의] parse_pack 버킷 손상 감지 ({}): {reason} — 보존하고 미스로 처리합니다",
             self.bucket_path(bucket).display()
         );
         if let Ok(mut guard) = self.idx_cache.lock() {
             guard.remove(&bucket);
         }
-        if !self.read_only {
-            let _ = fs::remove_file(self.bucket_path(bucket));
-            let _ = fs::remove_file(self.index_path(bucket));
+        if let Ok(mut guard) = self.verified_cache.lock() {
+            guard.remove(&bucket);
         }
     }
 
@@ -1435,6 +1450,12 @@ impl ParsePackStore {
             }
             return Ok(0);
         }
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let existing_max = idx.live.keys().max().cloned();
+        let interleaves = pending.iter().any(|(k, _)| {
+            !idx.live.contains_key(k)
+                && existing_max.as_ref().is_some_and(|m| k < m)
+        });
         let inputs: Vec<(&str, &[u8])> = pending.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let encs = encode_records_flat(&inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE)?;
         let mut written = 0usize;
@@ -1445,7 +1466,13 @@ impl ParsePackStore {
             idx.total_records += 1;
             written += 1;
         }
-        let (final_blob, final_idx) = if idx.needs_compaction() {
+        // 다중 flush 순서가 콜드 빌드와 달라지지 않게 정준(키 정렬) 배치를 유지한다.
+        // 이미 정준이고 pending 이 전부 뒤에 붙는 경우만 append 를 그대로 쓴다.
+        let mut by_offset: Vec<(&String, u64)> =
+            idx.live.iter().map(|(k, e)| (k, e.offset)).collect();
+        by_offset.sort_by_key(|(_, off)| *off);
+        let canonical = by_offset.windows(2).all(|w| w[0].0 < w[1].0);
+        let (final_blob, final_idx) = if idx.needs_compaction() || interleaves || (!canonical && idx.dead_records == 0) {
             compact_bucket_bytes_v3(&blob, &idx)
         } else {
             (blob, idx)
@@ -1700,11 +1727,11 @@ mod tests {
         fs::write(&bpath, &bytes).unwrap();
         assert!(store.get(&sha).is_none(), "flipped payload byte must miss safely");
 
-        // 파일 절단 시 구조 손상을 감지해 캐시 파일을 즉시 제거하고 None 반환
+        // 파일 절단 시 구조 손상을 감지해 None 반환하되 파일은 보존한다(salvage 기회 유지)
         fs::write(&bpath, &bytes[..3]).unwrap();
         let fresh = ParsePackStore::new(dir.clone());
         assert!(fresh.get(&sha).is_none());
-        assert!(!bpath.exists(), "truncated pack file must be quarantined/removed");
+        assert!(bpath.exists(), "truncated pack file must be preserved for salvage, not deleted on get");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2294,6 +2321,28 @@ mod tests {
         assert_eq!(fresh.get(&sha).as_deref(), Some(raw.as_slice()));
         assert_eq!(fresh.get(&sib).as_deref(), Some(sib_raw.as_slice()), "sibling must be preserved");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blk_multi_flush_interleaved_keys_match_cold_layout() {
+        let dir_a = mk_tmp("blk_cold");
+        let dir_b = mk_tmp("blk_multi");
+        let mk = |c: &str| format!("5a{}", c.repeat(62));
+        let items: Vec<(String, Vec<u8>)> = ["1", "5", "9"].iter().map(|c| (mk(c), format!("v{c}").into_bytes())).collect();
+        let cold = ParsePackStore::new(dir_a.clone());
+        cold.put_batch(&items).unwrap();
+        let multi = ParsePackStore::new(dir_b.clone());
+        multi.put_batch(&items[2..]).unwrap();
+        multi.put_batch(&items[..1]).unwrap();
+        multi.put_batch(&items[1..2]).unwrap();
+        let bucket = bucket_of_sha(&items[0].0).unwrap();
+        assert_eq!(
+            fs::read(dir_a.join(bucket_filename(bucket))).unwrap(),
+            fs::read(dir_b.join(bucket_filename(bucket))).unwrap(),
+            "multi-flush interleaved layout must equal cold layout"
+        );
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 
 }

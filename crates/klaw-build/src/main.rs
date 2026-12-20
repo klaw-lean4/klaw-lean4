@@ -3713,7 +3713,13 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     }
     let pc_s = pc_path.to_string_lossy().into_owned();
-    let ver = py_str(b.env.pv("parse_cache_ver"));
+    // .pkl 골격은 ctx 의미로 재사용·이주되므로 헤더 버전은 raw+ctx 합성이어야 한다.
+    // raw 버전만 쓰면 ctx 의미 변경 뒤에도 낡은 골격이 ctx_pack 을 오염시킨다.
+    let ver = {
+        let raw_v = py_str(b.env.pv("parse_cache_ver"));
+        let ctx_v = py_str(b.env.pv("parse_ctx_ver"));
+        format!("{raw_v}+ctx:{ctx_v}")
+    };
     let new_pc = unique_tmp_path(Path::new(&pc_s)).to_string_lossy().into_owned();
     // 이전 실행이 강제 종료되며 남긴 같은 캐시의 `.tmp` 잔재를 먼저 치우고,
     // 이번 실행의 임시 파일은 어느 오류 경로로 빠져나가도 지워지게 가드한다 (#917).
@@ -3730,6 +3736,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut n_hit = 0usize;
     let mut used_fshas: HashSet<String> = HashSet::new();
     let mut pkl_migrated_ctx: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pkl_migrated_bytes: usize = 0;
     let mut pkl_migrated_shas: HashSet<String> = HashSet::new();
     let mut hits = Spool::new(tmp.join("hits.jsonl"))?;
 
@@ -3909,8 +3916,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         let law = pv_to_json(&t[2])?;
                         if !b.a.parse_cache_readonly && !pkl_migrated_shas.contains(sha) {
                             let stripped_skel = parse_pack::strip_dynamic_fields(&law);
-                            pkl_migrated_ctx.push((sha.clone(), std_line(&stripped_skel)));
-                            pkl_migrated_shas.insert(sha.clone());
+                            let bytes = std_line(&stripped_skel);
+                            // 이주 수집도 대기열 상한을 지킨다. 넘친 건은 조립 단계
+                            // pack_pending_push 가 상한 안에서 다시 수집한다.
+                            if pkl_migrated_bytes.saturating_add(bytes.len()) <= PACK_PENDING_MAX_BYTES {
+                                pkl_migrated_bytes += bytes.len();
+                                pkl_migrated_ctx.push((sha.clone(), bytes));
+                                pkl_migrated_shas.insert(sha.clone());
+                            }
                         }
                         let (patched, _) = parse_pack::inject_file_and_future_flags(
                             law,
@@ -3949,6 +3962,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 n_hit = 0;
                 used_fshas.clear();
                 pkl_migrated_ctx.clear();
+                pkl_migrated_bytes = 0;
                 pkl_migrated_shas.clear();
                 hits = Spool::new(tmp.join("hits.jsonl"))?;
                 let _ = fs::remove_file(&new_pc);
@@ -4024,12 +4038,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
         parse_pack::ParsePackStore::new_with_mode(dir, b.a.parse_cache_readonly)
     });
-    // legacy .pkl 문맥 캐시 적중이 ctx_pack 으로 조용히 이주되지 않도록 이주 건수를 명시 로그로 남긴다 (#248 A14).
-    if ctx_pack.is_some() {
-        if let Some(msg) = legacy_pkl_migration_marker(pkl_migrated_shas.len()) {
-            println!("{msg}");
-        }
-    }
     if raw_pack.is_some() || ctx_pack.is_some() {
         let need_sha: Vec<String> = all_files
             .iter()
@@ -4444,6 +4452,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             &mut ctx_pack_pending_bytes,
             "parse_ctx",
         )?;
+        // 이주 마커는 ctx_pack flush 성공 뒤에만 찍는다(실패 시 마커만 남지 않게).
+        if ctx_pack.is_some() {
+            if let Some(msg) = legacy_pkl_migration_marker(pkl_migrated_shas.len()) {
+                println!("{msg}");
+            }
+        }
     }
     if n_disambiguated > 0 {
         println!("[1 parse] kind 충돌로 ID 분리 {n_disambiguated}건");
@@ -17374,7 +17388,8 @@ fn main() {
             "context": true
         });
         let pc_path = dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
-        let mut w = pickle::Writer::create(&pc_path.to_string_lossy(), PARSE_CACHE_VER_BASE).unwrap();
+        let pkl_ver = format!("{PARSE_CACHE_VER_BASE}+ctx:{PARSE_CTX_VER_BASE}");
+        let mut w = pickle::Writer::create(&pc_path.to_string_lossy(), &pkl_ver).unwrap();
         let lp = law_to_pv(&skel).unwrap();
         let idv = json_to_pv_s(&skel["id"]).unwrap();
         let nmv = json_to_pv_s(&skel["name"]).unwrap();
@@ -17547,6 +17562,25 @@ fn main() {
         assert!(buildsig::extract_cargolock_dep_specs("", &["serde_json"]).is_err());
         assert!(buildsig::extract_cargolock_dep_specs(TEST_CARGO_LOCK, &["없는패키지"]).is_err());
         assert!(buildsig::extract_cargolock_dep_specs(TEST_CARGO_LOCK, &["serde_json"]).is_ok());
+    }
+
+    #[test]
+    fn blk_buildsig_const_generic_const_str_and_toml_array_fail_closed() {
+        use super::buildsig;
+        // 양성: const-generic 중괄호를 본문으로 오인하지 않는다.
+        let src = "fn f<const N: usize>(x: [u8; N]) -> usize { N + 1 }\nfn g() -> u32 { 2 }";
+        let out = buildsig::extract_fn_normalized(src, &["f"]).unwrap();
+        assert!(out.contains("N + 1"), "const-generic body must be included: {out}");
+        let src2 = "fn f<const N: usize>(x: [u8; N]) -> usize { N + 2 }";
+        assert_ne!(out, buildsig::extract_fn_normalized(src2, &["f"]).unwrap());
+        // 음성: 주석·문자열 속 가짜 const 선언에 속지 않는다.
+        let fake = "// const PACK_SEMANTIC_VER: &str = \"fake\";\nconst S: &str = \"const PACK_SEMANTIC_VER: &str = \\\"fake2\\\";\";\npub const PACK_SEMANTIC_VER: &str = \"real\";";
+        assert_eq!(buildsig::extract_const_str(fake, "PACK_SEMANTIC_VER").unwrap(), "real");
+        // 음성: 토큰화 실패는 표식으로 구분된다.
+        assert!(buildsig::strip_rust_for_hash("fn f( { \"unterminated").starts_with("TOKENIZE-FAIL"));
+        // 음성: Cargo.lock dependencies 배열의 주석/비인용 토큰은 전이 의존성을 조용히 버리지 않는다.
+        let bad_lock = "version = 3\n\n[[package]]\nname = \"serde_json\"\nversion = \"1.0.0\"\ndependencies = [\n serde,\n]\n";
+        assert!(buildsig::extract_cargolock_dep_specs(bad_lock, &["serde_json"]).is_err());
     }
 
 }

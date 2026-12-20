@@ -949,7 +949,9 @@ fn join_tokens(toks: &[RustTok<'_>]) -> String {
 pub fn strip_rust_for_hash(src: &str) -> String {
     match tokenize_rust(src) {
         Ok(toks) => join_tokens(&strip_cfg_test_items(&toks)),
-        Err(_) => src.to_string(),
+        // 토큰화 실패를 원문 그대로 통과시키면 정규화 성공 결과와 충돌할 수 있다.
+        // 실패 표식을 붙여 어떤 성공 결과와도 같아지지 않게 한다(fail-closed).
+        Err(e) => format!("TOKENIZE-FAIL\0{e}\0{src}"),
     }
 }
 
@@ -969,16 +971,28 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
             }
         }
         let fn_start = found_fn.ok_or_else(|| format!("함수 {name} 를 소스에서 찾지 못했습니다"))?;
+        // 제네릭 `<const N: usize>` 의 중괄호를 본문으로 오인하지 않게 각괄호 깊이를 추적한다.
+        // `>>`/`>=` 등 결합 토큰도 닫는 개수를 센다.
+        let mut angle = 0i32;
         let mut paren = 0i32;
         let mut bracket = 0i32;
+        let mut seen_params = false;
         let mut body_open = None;
         for (idx, t) in toks.iter().enumerate().skip(fn_start + 2) {
-            if t.is_punct("(") { paren += 1; }
+            if t.is_punct("<") { angle += 1; continue; }
+            if angle > 0 {
+                if t.is_punct(">") { angle -= 1; }
+                else if t.is_punct(">>") { angle = (angle - 2).max(0); }
+                else if t.is_punct(">>=") { angle = (angle - 2).max(0); }
+                else if t.is_punct(">=") { angle = (angle - 1).max(0); }
+                continue;
+            }
+            if t.is_punct("(") { paren += 1; seen_params = true; }
             else if t.is_punct(")") { paren = (paren - 1).max(0); }
             else if t.is_punct("[") { bracket += 1; }
             else if t.is_punct("]") { bracket = (bracket - 1).max(0); }
-            else if paren == 0 && bracket == 0 && t.is_punct("{") { body_open = Some(idx); break; }
-            else if paren == 0 && bracket == 0 && t.is_punct(";") { break; }
+            else if seen_params && paren == 0 && bracket == 0 && t.is_punct("{") { body_open = Some(idx); break; }
+            else if seen_params && paren == 0 && bracket == 0 && t.is_punct(";") { break; }
         }
         let open_idx = body_open.ok_or_else(|| format!("함수 {name} 의 본문 여는 중괄호를 찾지 못했습니다"))?;
         let mut brace = 0i32;
@@ -1525,10 +1539,10 @@ pub fn extract_toml_dep_specs(toml_text: &str, dep_keys: &[&str]) -> Result<Stri
 }
 
 /// TOML 문자열 배열 값(`[ "a", "b" ]`)에서 원소 문자열을 결정적으로 꺼낸다.
-fn parse_toml_string_array(value: &str) -> Vec<String> {
+fn parse_toml_string_array(value: &str) -> Result<Vec<String>, String> {
     let t = value.trim();
     let Some(inner) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
-        return Vec::new();
+        return Err(format!("문자열 배열 형식이 아닙니다: {value:?}"));
     };
     let chars: Vec<char> = inner.chars().collect();
     let mut out = Vec::new();
@@ -1559,10 +1573,11 @@ fn parse_toml_string_array(value: &str) -> Vec<String> {
             }
             out.push(s);
         } else {
-            return Vec::new();
+            // 주석·비인용 토큰을 만나면 조용히 전이 의존성을 버리지 않고 거부한다.
+            return Err(format!("문자열 배열에 비인용 토큰이 있습니다: {value:?}"));
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -1588,7 +1603,7 @@ struct LockPkgInfo {
 }
 
 impl LockPkgInfo {
-    fn from_fields(fields: Vec<(String, String)>) -> Option<Self> {
+    fn from_fields(fields: Vec<(String, String)>) -> Result<Option<Self>, String> {
         let get = |k: &str| {
             fields
                 .iter()
@@ -1598,45 +1613,56 @@ impl LockPkgInfo {
         };
         let name = get("name");
         if name.is_empty() {
-            return None;
+            return Ok(None);
         }
         let version = get("version");
-        let deps = fields
-            .iter()
-            .find(|(k, _)| k == "dependencies")
-            .map(|(_, v)| parse_toml_string_array(v))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| parse_lock_dep_ref(&s))
-            .collect();
-        Some(Self { fields, name, version, deps })
+        let deps = match fields.iter().find(|(k, _)| k == "dependencies") {
+            Some((_, v)) => parse_toml_string_array(v)?
+                .into_iter()
+                .map(|s| parse_lock_dep_ref(&s))
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(Some(Self { fields, name, version, deps }))
     }
 }
 
 /// Rust 소스에서 `const NAME: &str = "값";` 문자열 상수를 읽는다(없으면 Err, fail-closed).
+/// 줄 스캔이 아니라 토큰 기반이라 주석·문자열 안의 가짜 선언에 속지 않는다.
 pub fn extract_const_str(src: &str, name: &str) -> Result<String, String> {
-    let needle = format!("const {name}:");
-    for line in src.lines() {
-        let t = line.trim();
-        if !(t.starts_with("pub const ") || t.starts_with("const ")) {
+    let raw_toks = tokenize_rust(src).map_err(|m| format!("Rust 토큰화 실패: {m}"))?;
+    let toks = strip_cfg_test_items(&raw_toks);
+    for i in 0..toks.len() {
+        if !(toks[i].is_ident("const")
+            && toks.get(i + 1).is_some_and(|t| t.is_ident(name))
+            && toks.get(i + 2).is_some_and(|t| t.is_punct(":")))
+        {
             continue;
         }
-        let Some((_, rest)) = t.split_once(&needle) else {
-            continue;
-        };
-        let Some((_, after_eq)) = rest.split_once('=') else {
+        // `&str` / `&'static str` 뒤 `=` 다음 문자열 리터럴만 인정한다.
+        let mut j = i + 3;
+        if toks.get(j).is_some_and(|t| t.is_punct("&")) { j += 1; }
+        if toks.get(j).is_some_and(|t| t.kind == RustTokKind::Lifetime) { j += 1; }
+        if !toks.get(j).is_some_and(|t| t.is_ident("str")) {
+            return Err(format!("상수 {name} 은 &str 타입이어야 합니다"));
+        }
+        j += 1;
+        if !toks.get(j).is_some_and(|t| t.is_punct("=")) {
             return Err(format!("상수 {name} 에 '=' 가 없습니다"));
+        }
+        j += 1;
+        let Some(lit) = toks.get(j) else {
+            return Err(format!("상수 {name} 값이 없습니다"));
         };
-        let mut v = after_eq.trim();
-        v = v.strip_prefix("&str").unwrap_or(v).trim();
-        v = v.strip_prefix("&'static str").unwrap_or(v).trim();
-        let Some(s) = v.strip_prefix('"') else {
+        if lit.kind != RustTokKind::Literal || !lit.text.starts_with('"') {
             return Err(format!("상수 {name} 은 문자열 리터럴이어야 합니다"));
-        };
-        let Some(end) = s.find('"') else {
-            return Err(format!("상수 {name} 문자열이 닫히지 않았습니다"));
-        };
-        return Ok(s[..end].to_string());
+        }
+        let inner = lit.text.strip_prefix('"').and_then(|x| x.strip_suffix('"'))
+            .ok_or_else(|| format!("상수 {name} 문자열이 닫히지 않았습니다"))?;
+        if inner.contains('\\') {
+            return Err(format!("상수 {name} 문자열 이스케이프는 지원하지 않습니다"));
+        }
+        return Ok(inner.to_string());
     }
     Err(format!("상수 {name} 를 찾지 못했습니다"))
 }
@@ -1653,17 +1679,18 @@ pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result
     let mut pkgs: Vec<LockPkgInfo> = Vec::new();
     let mut in_pkg = false;
     let mut fields: Vec<(String, String)> = Vec::new();
-    let flush = |fields: &mut Vec<(String, String)>, pkgs: &mut Vec<LockPkgInfo>| {
+    let flush = |fields: &mut Vec<(String, String)>, pkgs: &mut Vec<LockPkgInfo>| -> Result<(), String> {
         let taken = std::mem::take(fields);
-        if let Some(p) = LockPkgInfo::from_fields(taken) {
+        if let Some(p) = LockPkgInfo::from_fields(taken)? {
             pkgs.push(p);
         }
+        Ok(())
     };
     for st in stmts {
         match st {
             TomlStmt::Header { segments, array } => {
                 if in_pkg {
-                    flush(&mut fields, &mut pkgs);
+                    flush(&mut fields, &mut pkgs)?;
                 }
                 in_pkg = array && segments.len() == 1 && segments[0] == "package";
             }
@@ -1675,7 +1702,7 @@ pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result
         }
     }
     if in_pkg {
-        flush(&mut fields, &mut pkgs);
+        flush(&mut fields, &mut pkgs)?;
     }
     if pkgs.is_empty() {
         return Err("Cargo.lock 에 [[package]] 블록이 없습니다".to_string());

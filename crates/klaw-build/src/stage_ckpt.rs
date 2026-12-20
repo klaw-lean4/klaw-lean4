@@ -2839,6 +2839,17 @@ fn flush_slice_to_manifest_locked(
     });
     manifest.schema = CKPT_SCHEMA;
     let mut slice_ckpt = slice_ckpt;
+    // 부분 재실행 flush 가 이전 매니페스트의 후단 단계 레코드를 지우지 않게 병합한다.
+    // 낡은 레코드가 남아도 try_skip_stage 가 서명·부모·산출물 해시를 전수 검증한다.
+    if let Some(prev) = manifest.slices.get(slice_key) {
+        for (stage, rec) in &prev.stages {
+            slice_ckpt.stages.entry(stage.clone()).or_insert_with(|| rec.clone());
+        }
+        if slice_ckpt.input_files_sha256.is_empty() {
+            slice_ckpt.input_files_sha256 = prev.input_files_sha256.clone();
+            slice_ckpt.input_files_meta = prev.input_files_meta.clone();
+        }
+    }
     slice_ckpt.last_flush_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2875,6 +2886,10 @@ fn flush_slice_to_manifest_locked(
         let _ = fs::remove_file(&tmp);
         format!("rename stage_ckpt manifest: {x}")
     })?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(&ckpt_root) {
+        let _ = dir.sync_all();
+    }
     // 매니페스트에서 축출된 슬라이스와 과거 고아 블롭을 정리해 캐시 디스크 성장을 묶는다.
     // 유예 기간 안의 고아는 다른 빌드가 쓰는 중일 수 있어 다음 flush 로 미룬다.
     let keep: BTreeSet<String> = manifest.slices.keys().cloned().collect();
