@@ -18732,11 +18732,17 @@ fn main() {
             let p = ent.path();
             if p.extension().is_some_and(|x| x == "pack") {
                 let mut bytes = fs::read(&p).unwrap();
-                // PACK_HDR_LEN(16) + REC_HDR_LEN(100) 뒤 압축 payload 첫 바이트를
-                // 손상시킨다. 레코드 헤더를 건드리면 경계 검사가 먼저 걸려
+                // 레코드 헤더·프레임 길이표가 아닌 실제 zstd 프레임 payload를
+                // 손상시킨다. 헤더를 건드리면 경계 검사가 먼저 걸려
                 // payload 손상 대조가 되지 않는다.
-                assert!(bytes.len() > 116, "ctx pack must have a payload area to corrupt");
-                bytes[116] ^= 0xFF;
+                let magic: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+                let frame_at = bytes
+                    .windows(4)
+                    .position(|w| w == magic)
+                    .expect("ctx pack must contain a zstd frame to corrupt");
+                let payload_at = frame_at + 16;
+                assert!(payload_at < bytes.len(), "ctx pack frame must have payload bytes");
+                bytes[payload_at] ^= 0xFF;
                 fs::write(&p, &bytes).unwrap();
                 corrupted_any = true;
             }
