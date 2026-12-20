@@ -96,7 +96,7 @@ fn build_fingerprint(files: &[PathBuf]) -> String {
         }
         h.update([0u8]);
     }
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn cache_read(path: &Path, fp: &str) -> Option<String> {

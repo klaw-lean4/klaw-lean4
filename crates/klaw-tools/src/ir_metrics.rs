@@ -1303,7 +1303,7 @@ fn snapshot_hash(snap: Option<&Path>) -> Result<Option<String>, String> {
         let payload = serde_json::to_string(&json!([dir_name, rows])).unwrap_or_default();
         h.update(payload.as_bytes());
     }
-    Ok(Some(format!("{:x}", h.finalize())))
+    Ok(Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 pub fn check_row(r: &Value) -> Vec<String> {
