@@ -4060,6 +4060,13 @@ mod tests {
             en.contains("<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules"),
             "EN README is missing the resolution details slot"
         );
+        // #1050: 슬롯이 AUTO_CORPUS_REPORT_END와 WARNING 상자 사이에 끼면
+        // check_repo의 인접 계약(warn_adj_rx)이 깨져 develop이 자기 게이트에 걸린다.
+        // 생성기는 슬롯을 summary 줄로 찾으므로 위치는 WARNING/NOTE 뒤여도 된다.
+        assert!(
+            ko.contains("<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!WARNING]\n"),
+            "KO README must keep the WARNING box immediately after AUTO_CORPUS_REPORT_END"
+        );
 
         // 슬롯 총합은 생성기가 채우는 법령·행정규칙(law) 범위 해소 쌍 수와 같아야 한다.
         // 자치법규 해소 쌍까지 더한 전체 합계를 적으면 다음 재분석에서 조용히 교체된다(INV-02).
