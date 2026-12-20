@@ -2,6 +2,17 @@ name: "finding-review"
 description: "Report or track a finding-review item"
 labels: ["finding-review"]
 body:
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: 검토 결과
+      description: 원문과 대조한 결과를 고릅니다. "잘 모르겠음"은 "예"로 세지 않습니다.
+      options:
+        - 예
+        - 아니오
+        - 잘 모르겠음
+    validations:
+      required: true
   - type: textarea
     id: summary
     attributes:

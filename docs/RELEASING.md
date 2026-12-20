@@ -13,9 +13,9 @@
 
 - `develop`의 `VERSION`은 마지막으로 준비한 릴리스의 버전입니다(첫 릴리스 전에는 `0.0.0`).
 - `1.0.0` 전까지(0.x):
-  - **MINOR**: 지난 태그 뒤로 판정 결과에 닿는 경로(`ksem/`, `compiler/`, `lean/KLawC/`와 Lean 설정 파일, `pilot/`)가 바뀌었을 때.
+  - **MINOR**: 지난 태그 뒤로 판정 결과에 닿는 경로(루트 `Cargo.toml`·`Cargo.lock`·`rust-toolchain.toml`, `crates/`, `lean/KLawC/`와 Lean 설정 파일, `pilot/`)가 바뀌었을 때.
   - **PATCH**: 그 경로가 그대로일 때(문서, 스크립트, CI, 새 데이터로 README 통계만 갱신 등).
-  - 이 판단은 `python3 scripts/release_check.py bump`가 `git diff`로 내립니다. 사람이 고르지 않습니다.
+  - 이 판단은 `cargo run -p klaw-tools -- release-check bump`가 `git diff`로 내립니다. 사람이 고르지 않습니다.
 - 데이터만 새로 받으면 태그를 따로 만들지 않고, 다음 릴리스 절 제목의 데이터 날짜가 바뀝니다.
 - `1.0.0` 조건은 따로 정합니다(마일스톤 "저장소 공개 마무리").
 
@@ -23,7 +23,7 @@
 
 모두 채워야 `main`에 올립니다.
 
-1. **`release_check.py check` 통과** (릴리스 PR에서 CI `release / gate`가 돌림)
+1. **`cargo run -p klaw-tools -- release-check check` 통과** (릴리스 머리에서 사람이 돌립니다. CI `release-gate`는 머리 브랜치가 `develop`인지 확인한 뒤 `scripts/check.sh`만 돌립니다.)
    - `VERSION`이 지난 태그보다 크고, 올림 폭이 위 규칙과 맞음
    - CHANGELOG에 그 버전 절이 있고 제목에 릴리스 날짜와 데이터 날짜가 있음
    - README 코퍼스 보고의 입력 스냅샷 날짜 = CHANGELOG 데이터 날짜
@@ -31,9 +31,9 @@
    - 데이터 날짜의 스냅샷 목록 `data/snapshots/<날짜>.json`이 있음
    - 머리 브랜치가 `develop`이고, `release-blocker` 라벨이 붙은 열린 이슈가 없음
 2. **서버 `scripts/check.sh`가 `CHECK OK`**: 릴리스 머리에서. 명령, 마지막 줄, 공리 감사 수를 릴리스 PR에 붙입니다.
-3. **CI 통과**: `check`, `kernel-replay`(`leanchecker --fresh`), CodeQL.
-4. **깨끗한 리눅스 설치**: CI `release / install-image`(이미지를 만들고 그 안에서 `check.sh`)와 `release / install-tarball`(아무것도 없는 `ubuntu:24.04`에 원본 묶음을 풀고 `install.sh --check`)이 통과. 두 시험은 서버 전용 코드(`ops/`)가 이미지와 묶음에 없는지도 확인합니다(`.dockerignore`, `.gitattributes`의 `export-ignore`).
-5. **발견 차이**: 지난 릴리스가 있으면 `scripts/render_review.py --diff <지난 빌드> <이번 빌드>`의 새로 생김·사라짐 수를 릴리스 PR에 붙입니다.
+3. **CI 통과**: `check`, `kernel-replay`(`lake env leanchecker --fresh KLawC`), `governance`, CodeQL. 별도 설치 시험(`install-image`·`install-tarball`) 워크플로는 아직 없습니다.
+4. **깨끗한 리눅스 설치**: `bash scripts/install.sh --check`가 새 클론에서 `CHECK OK`로 끝나는지 한 번 확인합니다.
+5. **발견 차이**: 지난 릴리스가 있으면 `cargo run -p klaw-tools -- render-review --diff <지난 빌드> <이번 빌드> --out <파일>`의 새로 생김·사라짐 수를 릴리스 PR에 붙입니다.
 6. **사람이 승인하고 합칩니다.** 방식은 **Create a merge commit**입니다. squash나 rebase를 하면 `main`과 `develop`의 이력이 갈라져 다음 릴리스 PR이 충돌합니다.
 
 ## 주기
@@ -49,53 +49,44 @@
 2. **코퍼스 빌드**: 릴리스할 코드로 전체 코퍼스 빌드를 돌리고 README `AUTO_CORPUS_REPORT`를 갱신한 PR을 `develop`에 합칩니다. 그 빌드의 코드 커밋을 적어 둡니다.
 3. **준비 PR**: `develop`에서 `dev/chore-release-X.Y.Z` 브랜치를 만들고
    ```bash
-   python3 scripts/release_check.py bump      # 필요한 올림 폭과 다음 버전
-   python3 scripts/snapshot_manifest.py build <스냅샷> --date <스냅샷 날짜> \
-     --out data/snapshots/<스냅샷 날짜>.json --files snapshot-files-<스냅샷 날짜>.jsonl.gz
-   python3 scripts/release_check.py prepare X.Y.Z --data <스냅샷 날짜> --build-commit <빌드 커밋>
-   python3 scripts/release_check.py check --worktree
+   cargo run -p klaw-tools -- release-check bump      # 필요한 올림 폭과 다음 버전
+   cargo run -p klaw-tools -- release-check prepare X.Y.Z --data <스냅샷 날짜> --build-commit <빌드 커밋>
+   cargo run -p klaw-tools -- release-check check --worktree
    ```
-   `VERSION`, `CHANGELOG.md`, `data/snapshots/<날짜>.json`이 바뀝니다. 파일별 목록(`snapshot-files-…jsonl.gz`)은 커밋하지 않고 게시 뒤 릴리스 자산으로 올립니다. 이 PR을 `develop`에 합칩니다.
+   `prepare`는 `VERSION`, `CHANGELOG.md`를 바꾸고, 이미 있는 `data/snapshots/<날짜>.json`이 빌드 커밋과 맞는지 확인합니다. 스냅샷 목록(`data/snapshots/<날짜>.json`)을 만드는 도구는 아직 없어, 목록을 먼저 만들거나 커밋한 뒤 준비 PR을 엽니다. 이 PR을 `develop`에 합칩니다.
 4. **릴리스 PR**: `develop → main` PR을 엽니다. 제목 `릴리스 vX.Y.Z · 데이터 YYYY-MM-DD`, 본문에 기준 2·5 결과와 CHANGELOG 절을 붙입니다. 사람을 리뷰어로 지정합니다.
-5. **게시(자동)**: 사람이 merge commit으로 합치면 `release / publish`가
-   - 태그 `vX.Y.Z`를 달고,
-   - GitHub Release를 엽니다(본문은 CHANGELOG 절, 자산은 `klaw-lean4-X.Y.Z.tar.gz`, `snapshot-<날짜>.json`, `SHA256SUMS`),
-   - 컨테이너 이미지 `ghcr.io/klaw-lean4/klaw-lean4:X.Y.Z`(와 `latest`)를 올립니다.
-6. **파일별 목록 올리기**: 준비 PR에서 만든 목록을 올립니다.
-   ```bash
-   gh release upload vX.Y.Z snapshot-files-<날짜>.jsonl.gz
-   ```
+5. **게시(수동)**: 사람이 merge commit으로 합친 뒤, 태그 `vX.Y.Z`를 달고 GitHub Release를 엽니다(본문은 CHANGELOG 절, 자산은 `klaw-lean4-X.Y.Z.tar.gz`). 게시 자동화(`release / publish`)는 아직 없습니다.
+6. **릴리스에 들어가는 것**: 코드(원본 묶음)와 결과(README 코퍼스 통계, CHANGELOG)입니다. 법령 원문 XML(스냅샷 전체)과 서버 전용 코드는 넣지 않습니다.
 
 ## 릴리스에 들어가는 것
 
 | 들어감 | 들어가지 않음 |
 |---|---|
-| 코드(원본 묶음, 컨테이너 이미지) | 법령 원문 XML(스냅샷 전체 약 26GB, 계속 바뀜) |
-| 수집기 `scripts/fetch/`와 사용법 | law.go.kr Open API 인증키(OC). 쓰는 사람이 직접 받습니다 |
-| 스냅샷 목록: 요약 `snapshot-<날짜>.json`(유형별 건수·바이트·합산 해시), 파일별 `snapshot-files-<날짜>.jsonl.gz`(일련번호·바이트·sha256) | 서버 전용 코드 `ops/`, 서버 경로·계정 |
-| 결과: README 코퍼스 통계, CHANGELOG | 빌드 산출물 전체 |
+| 코드(원본 묶음) | 법령 원문 XML(스냅샷 전체, 계속 바뀜) |
+| 스냅샷 요약 `data/snapshots/<날짜>.json` | law.go.kr Open API 인증키(OC). 쓰는 사람이 직접 받습니다 |
+| 결과: README 코퍼스 통계, CHANGELOG | 서버 전용 코드 `ops/`, 서버 경로·계정 |
 
-같은 결과를 다시 내려면: 수집기로 같은 날짜의 스냅샷을 받고 `snapshot_manifest.py verify`로 입력이 같은지 확인한 뒤, 같은 버전의 코드로 `kbuild.py full`을 돌립니다. law.go.kr는 지난 시점의 목록을 그대로 다시 주지 않으므로, 나중에 받은 스냅샷은 보통 다릅니다. `verify`가 어느 유형·어느 파일이 다른지 알려 줍니다.
+같은 결과를 다시 내려면: 같은 날짜의 스냅샷을 받고, 같은 버전의 코드로 `cargo build --release -p klaw-build`로 만든 `target/release/klaw-build full`을 돌립니다. law.go.kr는 지난 시점의 목록을 그대로 다시 주지 않으므로, 나중에 받은 스냅샷은 보통 다릅니다.
 
 ## 설치 (리눅스)
 
-이번 판은 리눅스(x86_64)만 지원합니다. 판은 `lean/lean-toolchain`, `lake-manifest.json`, `requirements.lock`이 정합니다(`requirements.txt`는 범위, lock은 검증한 정확한 판).
+이번 판은 리눅스(x86_64)만 지원합니다. 판은 `lean/lean-toolchain`, `lean/lake-manifest.json`, `rust-toolchain.toml`이 정합니다.
 
-컨테이너:
+컨테이너 이미지는 아직 게시하지 않았습니다(`ghcr.io` 게시 워크플로 없음). `Dockerfile`로 직접 만듭니다:
 
 ```bash
-docker pull ghcr.io/klaw-lean4/klaw-lean4:<버전>
-docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<버전>                       # check.sh
-# 법령 원문은 따로 받습니다 (scripts/fetch/README.md)
-docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out ghcr.io/klaw-lean4/klaw-lean4:<버전> \
-  python3 ksem/kbuild.py full --snap /snap --out /out --jobs 4 --lake --detc
+docker build -t klaw-lean4 .
+docker run --rm klaw-lean4                       # check.sh
+# 법령 원문은 따로 받습니다
+docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out klaw-lean4 \
+  target/release/klaw-build full --snap /snap --out /out --jobs 4 --lake --detc
 ```
 
 원본 묶음 또는 클론:
 
 ```bash
-# 필요한 것: Python 3.11+ (venv, 헤더), gcc, curl, tar
-#   Debian/Ubuntu: sudo apt-get install python3 python3-dev python3-venv gcc curl
+# 필요한 것: gcc, jq, git, curl, tar
+#   Debian/Ubuntu: sudo apt-get install gcc jq git curl tar
 bash scripts/install.sh --check     # 도구 체인(RUSTUP_HOME·CARGO_HOME·ELAN_HOME)에만 설치, 마지막에 CHECK OK
 ```
 
