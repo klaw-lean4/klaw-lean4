@@ -863,8 +863,17 @@ fn classify_rust_block(toks: &[RustTok<'_>], open_idx: usize) -> RustBlockKind {
     while k > 0 {
         k -= 1;
         let t = &toks[k];
-        if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+        if t.is_punct(")") || t.is_punct("]") {
             depth += 1;
+        } else if t.is_punct("}") {
+            // 깊이 0 에서 만난 `}` 는 앞선 형제 블록(`mod`/`impl`/`trait`/`fn` …)의 닫힘이다.
+            // 여기서 탐색을 끊어야 그 앞 선언 키워드로 현재 블록을 오분류하지 않는다(Gemini 차단 3, B4 계열).
+            if depth > 0 {
+                depth += 1;
+            } else {
+                start = k + 1;
+                break;
+            }
         } else if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
             if depth > 0 {
                 depth -= 1;
@@ -1242,6 +1251,26 @@ fn parse_toml_statements(toml_text: &str) -> Result<Vec<TomlStmt>, String> {
             let raw = toml_text[start..endpos].trim();
             let is_array = raw.starts_with("[[");
             let inner = if is_array { &raw[2..raw.len() - 2] } else { &raw[1..raw.len() - 1] };
+            // 헤더 뒤 같은 줄에 주석이 아닌 내용이 있으면 조용히 버리지 않고 오류로 거부한다(fail-closed).
+            let mut rest = endpos;
+            let mut bad_trailing = false;
+            while rest < bytes.len() && bytes[rest] != b'\n' {
+                let b = bytes[rest];
+                if b == b'#' {
+                    break;
+                }
+                if b != b' ' && b != b'\t' && b != b'\r' {
+                    bad_trailing = true;
+                    break;
+                }
+                rest += 1;
+            }
+            if bad_trailing {
+                return Err(format!(
+                    "TOML 섹션 헤더 뒤 같은 줄에 해석하지 않는 내용이 있습니다: {}",
+                    toml_text[start..].lines().next().unwrap_or("")
+                ));
+            }
             out.push(TomlStmt::Header { segments: split_toml_key_path(inner)?, array: is_array });
             i = endpos;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -1327,7 +1356,7 @@ fn parse_toml_statements(toml_text: &str) -> Result<Vec<TomlStmt>, String> {
                     if ch == '\'' {
                         state = TomlStrState::Outside;
                     }
-                    j += 1;
+                    j += ch.len_utf8();
                 }
                 TomlStrState::MlBasic => {
                     if ch == '"' {
@@ -1360,7 +1389,7 @@ fn parse_toml_statements(toml_text: &str) -> Result<Vec<TomlStmt>, String> {
                         }
                     }
                     buf.push(ch);
-                    j += 1;
+                    j += ch.len_utf8();
                 }
             }
         }
@@ -1495,34 +1524,146 @@ pub fn extract_toml_dep_specs(toml_text: &str, dep_keys: &[&str]) -> Result<Stri
     Ok(out)
 }
 
-/// Cargo.lock 의 `[[package]]` 블록에서 `dep_keys` 패키지의 확정 version·source( git rev 포함)를 추출한다.
-/// 태그 문자열과 repos.lock.json 이 그대로인 채 락파일의 확정 rev 만 바뀌는 경우를 잡기 위함이다.
+/// TOML 문자열 배열 값(`[ "a", "b" ]`)에서 원소 문자열을 결정적으로 꺼낸다.
+fn parse_toml_string_array(value: &str) -> Vec<String> {
+    let t = value.trim();
+    let Some(inner) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let chars: Vec<char> = inner.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() || ch == ',' {
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let q = ch;
+            i += 1;
+            let mut s = String::new();
+            while i < chars.len() {
+                let c = chars[i];
+                if q == '"' && c == '\\' && i + 1 < chars.len() {
+                    s.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    i += 1;
+                    break;
+                }
+                s.push(c);
+                i += 1;
+            }
+            out.push(s);
+        } else {
+            return Vec::new();
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct LockDepRef {
+    name: String,
+    version: Option<String>,
+}
+
+fn parse_lock_dep_ref(s: &str) -> LockDepRef {
+    // Cargo.lock dependencies 원소: "name", "name version", "name version (source)"
+    let mut toks = s.split_whitespace();
+    let name = toks.next().unwrap_or("").to_string();
+    let version = toks.next().and_then(|t| (!t.starts_with('(')).then(|| t.to_string()));
+    LockDepRef { name, version }
+}
+
+#[derive(Default, Clone)]
+struct LockPkgInfo {
+    fields: Vec<(String, String)>,
+    name: String,
+    version: String,
+    deps: Vec<LockDepRef>,
+}
+
+impl LockPkgInfo {
+    fn from_fields(fields: Vec<(String, String)>) -> Option<Self> {
+        let get = |k: &str| {
+            fields
+                .iter()
+                .find(|(f, _)| f == k)
+                .map(|(_, v)| toml_plain_string_value(v))
+                .unwrap_or_default()
+        };
+        let name = get("name");
+        if name.is_empty() {
+            return None;
+        }
+        let version = get("version");
+        let deps = fields
+            .iter()
+            .find(|(k, _)| k == "dependencies")
+            .map(|(_, v)| parse_toml_string_array(v))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| parse_lock_dep_ref(&s))
+            .collect();
+        Some(Self { fields, name, version, deps })
+    }
+}
+
+/// Rust 소스에서 `const NAME: &str = "값";` 문자열 상수를 읽는다(없으면 Err, fail-closed).
+pub fn extract_const_str(src: &str, name: &str) -> Result<String, String> {
+    let needle = format!("const {name}:");
+    for line in src.lines() {
+        let t = line.trim();
+        if !(t.starts_with("pub const ") || t.starts_with("const ")) {
+            continue;
+        }
+        let Some((_, rest)) = t.split_once(&needle) else {
+            continue;
+        };
+        let Some((_, after_eq)) = rest.split_once('=') else {
+            return Err(format!("상수 {name} 에 '=' 가 없습니다"));
+        };
+        let mut v = after_eq.trim();
+        v = v.strip_prefix("&str").unwrap_or(v).trim();
+        v = v.strip_prefix("&'static str").unwrap_or(v).trim();
+        let Some(s) = v.strip_prefix('"') else {
+            return Err(format!("상수 {name} 은 문자열 리터럴이어야 합니다"));
+        };
+        let Some(end) = s.find('"') else {
+            return Err(format!("상수 {name} 문자열이 닫히지 않았습니다"));
+        };
+        return Ok(s[..end].to_string());
+    }
+    Err(format!("상수 {name} 를 찾지 못했습니다"))
+}
+
+/// Cargo.lock 의 `[[package]]` 그래프에서 `dep_keys` 패키지와 그 전이 의존성 폐쇄의 확정
+/// version·source·dependencies 를 추출한다. 직접 의존성 항목이 그대로여도 전이 의존성(예:
+/// zstd-sys, miniz_oxide) 버전이 바뀌면 지문이 회전한다(#1016 1차 B4, 2차 검증 차단 3).
+/// 태그 문자열과 repos.lock.json 이 그대로인 채 락파일의 확정 rev 만 바뀌는 경우도 잡는다.
 pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result<String, String> {
     if lock_text.trim().is_empty() {
         return Ok(String::new());
     }
     let stmts = parse_toml_statements(lock_text)?;
-    let mut lines: Vec<String> = Vec::new();
+    let mut pkgs: Vec<LockPkgInfo> = Vec::new();
     let mut in_pkg = false;
     let mut fields: Vec<(String, String)> = Vec::new();
-    let flush = |fields: &mut Vec<(String, String)>, lines: &mut Vec<String>| {
-        fields.sort();
-        let name = fields
-            .iter()
-            .find(|(k, _)| k == "name")
-            .map(|(_, v)| toml_plain_string_value(v))
-            .unwrap_or_default();
-        if !name.is_empty() && dep_keys.contains(&name.as_str()) {
-            let body: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            lines.push(format!("lock:{name} {}", body.join(" ")));
+    let flush = |fields: &mut Vec<(String, String)>, pkgs: &mut Vec<LockPkgInfo>| {
+        let taken = std::mem::take(fields);
+        if let Some(p) = LockPkgInfo::from_fields(taken) {
+            pkgs.push(p);
         }
-        fields.clear();
     };
     for st in stmts {
         match st {
             TomlStmt::Header { segments, array } => {
                 if in_pkg {
-                    flush(&mut fields, &mut lines);
+                    flush(&mut fields, &mut pkgs);
                 }
                 in_pkg = array && segments.len() == 1 && segments[0] == "package";
             }
@@ -1534,7 +1675,42 @@ pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result
         }
     }
     if in_pkg {
-        flush(&mut fields, &mut lines);
+        flush(&mut fields, &mut pkgs);
+    }
+    // 직접 의존성에서 의존성 그래프를 따라 전이 폐쇄를 모은다.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for key in dep_keys {
+        for (i, p) in pkgs.iter().enumerate() {
+            if p.name == *key && seen.insert(i) {
+                queue.push_back(i);
+            }
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        for d in &pkgs[i].deps {
+            for (j, p) in pkgs.iter().enumerate() {
+                if p.name != d.name {
+                    continue;
+                }
+                if let Some(v) = &d.version {
+                    if &p.version != v {
+                        continue;
+                    }
+                }
+                if seen.insert(j) {
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for i in seen {
+        let p = &pkgs[i];
+        let mut body_fields = p.fields.clone();
+        body_fields.sort();
+        let body: Vec<String> = body_fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        lines.push(format!("lock:{} {}", p.name, body.join(" ")));
     }
     lines.sort();
     Ok(lines.join("\n"))
@@ -1564,7 +1740,20 @@ pub fn compute_stage_base_sigs(
     let parser_rev = require_repo_rev(&revs, "klaw-parser")?;
     let verify_rev = require_repo_rev(&revs, "klaw-verify")?;
 
-    let parse_pack_norm = strip_rust_for_hash(parse_pack_rs);
+    // BLK-2: Pack 압축 구현·파라미터(zstd 레벨/크레이트 버전 등)는 AST 바이트 의미가 아니므로
+    // `parse_raw_ver` 에서 분리한다. parse_pack.rs 전체 대신 AST 의미 함수 + `PACK_SEMANTIC_VER`
+    // 상수만 해싱하고, 의존성 지문도 klaw-xml·serde_json(직접 AST/직렬화 의미)만 본다.
+    // Pack 은 자기서술형 헤더와 해제 후 해시 검증으로 무손실 호환을 스스로 보증한다.
+    let semantic_ver = extract_const_str(parse_pack_rs, "PACK_SEMANTIC_VER")?;
+    let parse_pack_semantic = extract_fn_normalized(
+        parse_pack_rs,
+        &[
+            "strip_dynamic_fields",
+            "inject_file_and_future_flags",
+            "remove_key_preserve_order",
+            "ascii_decimal_digits",
+        ],
+    )?;
     let build_deps = |keys: &[&str]| -> Result<String, String> {
         Ok(format!(
             "{}\n{}\n{}",
@@ -1573,14 +1762,15 @@ pub fn compute_stage_base_sigs(
             extract_cargolock_dep_specs(cargo_lock_toml, keys)?
         ))
     };
-    let parse_deps = build_deps(&["klaw-xml", "flate2", "serde_json"])?;
+    let parse_deps = build_deps(&["klaw-xml", "serde_json"])?;
     let sem_deps = build_deps(&["ksem-front", "klaw-norm", "serde_json"])?;
     let knp_deps = build_deps(&["ksem-front"])?;
 
     let parse_raw_ver = hash_parts(&[
         b"parse_raw_v2",
         ingest_rev.as_bytes(),
-        parse_pack_norm.as_bytes(),
+        semantic_ver.as_bytes(),
+        parse_pack_semantic.as_bytes(),
         parse_deps.as_bytes(),
     ]);
     let ctx_fns_norm = extract_fn_normalized(main_rs, &["skeleton", "context_view"])?;

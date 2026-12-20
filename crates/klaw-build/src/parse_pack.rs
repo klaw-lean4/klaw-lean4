@@ -1,17 +1,29 @@
-//! 256-버킷 2계층(parse_raw_v2 / parse_ctx_v2) AST Pack 캐시 (#1016, PR-1).
+//! 256-버킷 2계층(parse_raw_v2 / parse_ctx_v2) AST Pack 캐시 (#1016, PR-1; #249, #264, #267, #291).
 //!
 //! - 버킷 번호는 xml_sha256 첫 바이트(00..ff).
 //! - 주 입력(parse_raw_v2)은 file·future 동적 필드를 분리한 순수 결정적 AST 바이트를
 //!   압축 저장하여 --date 기준일 변경·skeleton()/context_view() 수정 시에도 재사용된다.
-//! - 압축 코덱 바이트(codec)로 flate2(deflate, 1) 를 기본 사용하고 zstd(2) 확장을 예약한다
-//!   (워크스페이스 외부 크레이트 추가 없이 표준 의존성만 유지).
-//! - 모든 파일 쓰기는 main.rs cleanup_stale_unique_tmp_files 규격({name}.{pid}.{seq}.{nanos}.tmp)
-//!   고유 임시 파일 + sync_all + 원자적 rename 을 따르며(INV-07),
-//!   손상·절단된 엔트리는 패닉 없이 None(안전 Miss)을 돌려주고 재기록 시 자기치유된다.
+//! - 신규 기록은 자기서술형 KPK3(zstd(2), `CODEC_ZSTD`) 단일 파일 Pack 이다.
+//!   [파일 헤더][레코드들][Footer Index(KIX2)][Footer trailer(KEND)] 순서이며 파일 전체를
+//!   고유 임시 파일 + sync_all + rename 으로 한 번에 원자 교체한다.
+//! - 레코드 헤더는 코덱·레벨·스키마 버전·청크 크기·프레임 수·원본 길이·원본 SHA-256·
+//!   키 SHA-256·원본 CRC32·전체 길이·헤더 CRC32 를 자기서술형으로 기록하고, 해제 후
+//!   체크섬과 SHA-256 을 다시 검증한다(불일치 시 경고 후 안전 Miss → 재파싱·재기록, 침묵 사용 금지).
+//! - 압축은 레코드×고정 청크(`ZSTD_CHUNK_SIZE` = 2MiB) 평탄 병렬이다. 각 프레임은
+//!   `zstd::bulk::Compressor`(ChecksumFlag=true, 단일 스레드, zstdmt 미사용)로 독립 압축되고,
+//!   순서 보존 collect 로 조립되어 스레드 수·완료 순서와 무관하게 결정적 동일 바이트를 낸다.
+//! - 기존 KPK2(deflate(1), `CODEC_DEFLATE`) Pack + `.idx` 도 무손실 읽기 호환을 유지한다.
+//!   기존 버킷에 변경이 생기면 그 버킷을 KPK3 로 재압축해 옮긴다.
+//! - 버킷 완료는 `_manifest.json` 에 단일 파일 SHA-256 으로 기록한다. 재개 시 완료 버킷은
+//!   요청 키 집합이 모두 검증된 live 키에 포함되고 매니페스트 해시가 일치할 때만 건너뛰며,
+//!   차집합(새 키·변경 키)만 인코딩해 덧붙인다. 매니페스트와 불일치/미기록 KPK3 버킷은 완료로
+//!   인정하지 않고, 요청 배치가 기존 키 전체를 덮으면 배치 순서로 통째 재빌드(콜드와 0-Diff),
+//!   일부만 덮으면 검증된 형제 레코드만 보존해 병합한다.
+//! - 손상·절단된 엔트리는 패닉 없이 None(안전 Miss)을 돌려주고 재기록 시 자기치유된다.
 
 use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -19,17 +31,85 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PACK_MAGIC: &[u8; 4] = b"KPK2";
+/// 기존 deflate(1) Pack 의 매직(읽기 호환 전용).
+pub const PACK_MAGIC_LEGACY: &[u8; 4] = b"KPK2";
+/// 자기서술형 zstd 단일 파일 Pack(KPK3) 의 매직.
+pub const PACK_MAGIC: &[u8; 4] = b"KPK3";
 pub const PACK_INDEX_MAGIC: &[u8; 4] = b"KIX2";
+pub const FOOTER_MAGIC: &[u8; 4] = b"KEND";
+/// 기존 Pack 읽기 호환용 deflate 코덱(#1016 PR-1).
 pub const CODEC_DEFLATE: u8 = 1;
+/// 신규 기록용 zstd 코덱(#249, #1016 완료조건 3).
+pub const CODEC_ZSTD: u8 = 2;
+/// 신규 zstd 레코드 압축 레벨. 양수 고정 상수이며 모든 청크에 같은 레벨을 쓴다.
+pub const ZSTD_LEVEL: i32 = 3;
+/// 레코드×고정 청크 평탄 병렬 압축의 청크 크기(2MiB). 스레드 수와 무관하게 같은 프레임 경계다.
+pub const ZSTD_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+/// 레코드 하나의 청크 크기 상한(악의적 헤더의 디코더 윈도 폭주 방지).
+pub const MAX_ZSTD_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+pub const PACK_HDR_FMT_VERSION: u8 = 1;
+pub const PACK_SCHEMA_VER: u32 = 1;
+/// Pack 의 AST 의미 버전. 압축 구현·파라미터·레코드 포맷을 바꿔도 AST 바이트 의미가 같으면
+/// 유지한다. `parse_raw_ver` 는 이 상수 + AST 의미 함수만 해싱한다(BLK-2).
+#[allow(dead_code)] // build.rs(buildsig)가 소스에서 추출해 parse_raw_ver 에 해싱한다(BLK-2).
+pub const PACK_SEMANTIC_VER: &str = "pack-ast-v1";
 pub const COMPACT_DEAD_RATIO: f64 = 0.30;
 pub const MAX_COMP_RECORD_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_DECOMP_RECORD_BYTES: u64 = 256 * 1024 * 1024;
+pub const MANIFEST_FILE: &str = "_manifest.json";
+pub const MANIFEST_SCHEMA: u32 = 2;
+
+/// KPK3 파일 헤더: [magic 4][fmt_ver 1][codec 1][level i8 1][flags 1][chunk_size u32][header_crc32 u32]
+pub const PACK_HDR_LEN: usize = 16;
+/// KPK3 레코드 헤더:
+/// [0 codec 1][1 level i8 1][2 flags 1][3 schema_ver 1][4 chunk_size u32][8 frame_count u32]
+/// [12 orig_len u64][20 raw_sha256 32][52 key_sha256 32][84 raw_crc32 u32][88 comp_len u64]
+/// [96 hdr_crc32 u32]
+pub const REC_HDR_LEN: usize = 100;
+/// Footer trailer: [index_offset u64][index_len u32][schema_ver u32][crc32 u32][magic 4]
+pub const FOOTER_TRAILER_LEN: usize = 28;
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_WINDOW_LOG_MAX: u32 = 25; // 32MiB — 최대 청크 16MiB 보다 크게
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn crc32(data: &[u8]) -> u32 {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            *slot = c;
+        }
+        t
+    });
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    format!("{:x}", h.finalize())
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    let out = h.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
 
 /// main.rs 의 cleanup_stale_unique_tmp_files 가 인식하는 {name}.{pid}.{seq}.{nanos}.tmp 규격.
 pub fn unique_tmp(dst: &Path) -> PathBuf {
@@ -84,21 +164,21 @@ fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     res
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(data);
-    let out = h.finalize();
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&out);
-    arr
-}
-
 fn parse_valid_sha64(sha_hex: &str) -> Option<String> {
     let s = sha_hex.trim();
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(s.to_ascii_lowercase())
+}
+
+fn sha_hex_bytes(sha_hex: &str) -> Option<[u8; 32]> {
+    let s = parse_valid_sha64(sha_hex)?;
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// xml_sha256 64자 16진 문자열에서 버킷 번호(0..=255)를 구한다.
@@ -111,7 +191,9 @@ pub fn bucket_filename(bucket: u8) -> String {
     format!("b{bucket:02x}.pack")
 }
 
-/// 인덱스 레코드: 원문 SHA-256 -> (offset, compressed_len, raw_sha256)
+/// 인덱스 레코드: 원문 SHA-256 -> (offset, comp_len, raw_sha256)
+/// - KPK2(legacy): offset 은 레코드 시작, comp_len 은 압축 바이트 길이(5바이트 레코드 헤더 제외).
+/// - KPK3: offset 은 레코드 시작, comp_len 은 레코드 전체 바이트 길이(자기서술형 헤더 포함).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexEntry {
     pub offset: u64,
@@ -156,7 +238,7 @@ impl BucketIndex {
         Ok(out)
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 28 || &bytes[0..4] != PACK_INDEX_MAGIC {
             return None;
         }
@@ -201,78 +283,668 @@ impl BucketIndex {
     }
 }
 
-fn compress_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
-    if (raw.len() as u64) > MAX_DECOMP_RECORD_BYTES {
-        return Err(format!("pack 원문 레코드 상한 초과: {} bytes", raw.len()));
-    }
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(raw).map_err(|e| format!("pack 압축 실패: {e}"))?;
-    let comp = enc.finish().map_err(|e| format!("pack 압축 마무리 실패: {e}"))?;
-    if u32::try_from(comp.len()).ok().is_none_or(|n| n > MAX_COMP_RECORD_BYTES) {
-        return Err(format!("pack 압축 레코드 상한 초과: {} bytes", comp.len()));
-    }
-    Ok(comp)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackKind {
+    LegacyDeflate,
+    V3Zstd,
+    Unknown,
 }
 
-fn decompress_bytes(codec: u8, comp: &[u8]) -> Option<Vec<u8>> {
-    if u32::try_from(comp.len()).ok().is_none_or(|n| n > MAX_COMP_RECORD_BYTES) {
+fn classify_pack(blob: &[u8]) -> PackKind {
+    if blob.len() >= 4 && &blob[0..4] == PACK_MAGIC_LEGACY {
+        PackKind::LegacyDeflate
+    } else if blob.len() >= 4 && &blob[0..4] == PACK_MAGIC {
+        PackKind::V3Zstd
+    } else {
+        PackKind::Unknown
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackHeader {
+    codec: u8,
+    level: i32,
+    chunk_size: u32,
+}
+
+fn encode_pack_header(codec: u8, level: i32, chunk_size: u32) -> Vec<u8> {
+    let mut h = Vec::with_capacity(PACK_HDR_LEN);
+    h.extend_from_slice(PACK_MAGIC);
+    h.push(PACK_HDR_FMT_VERSION);
+    h.push(codec);
+    h.push(level as i8 as u8);
+    h.push(0u8);
+    h.extend_from_slice(&chunk_size.to_le_bytes());
+    let c = crc32(&h[0..12]);
+    h.extend_from_slice(&c.to_le_bytes());
+    debug_assert_eq!(h.len(), PACK_HDR_LEN);
+    h
+}
+
+fn default_pack_header() -> Vec<u8> {
+    encode_pack_header(CODEC_ZSTD, ZSTD_LEVEL, ZSTD_CHUNK_SIZE as u32)
+}
+
+fn parse_v3_pack_header(blob: &[u8]) -> Result<PackHeader, String> {
+    if blob.len() < PACK_HDR_LEN {
+        return Err(format!("pack 헤더가 짧습니다 ({} bytes)", blob.len()));
+    }
+    if &blob[0..4] != PACK_MAGIC {
+        return Err("PACK_MAGIC 불일치".into());
+    }
+    if blob[4] != PACK_HDR_FMT_VERSION {
+        return Err(format!("지원하지 않는 pack 포맷 버전 {}", blob[4]));
+    }
+    let codec = blob[5];
+    if codec != CODEC_ZSTD {
+        return Err(format!("지원하지 않는 pack 코덱 {codec}"));
+    }
+    let level = blob[6] as i8 as i32;
+    if blob[7] != 0 {
+        return Err(format!("알 수 없는 pack 플래그 {}", blob[7]));
+    }
+    let chunk_size = u32::from_le_bytes(blob[8..12].try_into().unwrap());
+    if chunk_size == 0 {
+        return Err("pack chunk_size 가 0".into());
+    }
+    let stored_crc = u32::from_le_bytes(blob[12..16].try_into().unwrap());
+    if crc32(&blob[0..12]) != stored_crc {
+        return Err("pack 헤더 체크섬 불일치".into());
+    }
+    Ok(PackHeader { codec, level, chunk_size })
+}
+
+/// 자기서술형 Pack 헤더 + Footer Index + Footer trailer 로 단일 KPK3 파일을 조립한다(BLK-7).
+fn wrap_v3_file(records_area: &[u8], idx: &BucketIndex) -> Result<Vec<u8>, String> {
+    let idx_bytes = idx.encode()?;
+    let index_len =
+        u32::try_from(idx_bytes.len()).map_err(|_| "pack 인덱스 길이 초과".to_string())?;
+    let mut out = Vec::with_capacity(records_area.len() + idx_bytes.len() + FOOTER_TRAILER_LEN);
+    out.extend_from_slice(records_area);
+    let index_offset = out.len() as u64;
+    out.extend_from_slice(&idx_bytes);
+    let mut trailer = [0u8; FOOTER_TRAILER_LEN];
+    trailer[0..8].copy_from_slice(&index_offset.to_le_bytes());
+    trailer[8..12].copy_from_slice(&index_len.to_le_bytes());
+    trailer[12..16].copy_from_slice(&PACK_SCHEMA_VER.to_le_bytes());
+    let crc = crc32(&trailer[0..16]);
+    trailer[16..20].copy_from_slice(&crc.to_le_bytes());
+    trailer[24..28].copy_from_slice(FOOTER_MAGIC);
+    out.extend_from_slice(&trailer);
+    Ok(out)
+}
+
+fn parse_trailer(trailer: &[u8], file_len: u64) -> Result<(u64, u32), String> {
+    if trailer.len() != FOOTER_TRAILER_LEN {
+        return Err("footer trailer 길이 불일치".into());
+    }
+    if &trailer[24..28] != FOOTER_MAGIC {
+        return Err("footer 매직(KEND) 불일치".into());
+    }
+    let index_offset = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+    let index_len = u32::from_le_bytes(trailer[8..12].try_into().unwrap());
+    let schema = u32::from_le_bytes(trailer[12..16].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(trailer[16..20].try_into().unwrap());
+    if crc32(&trailer[0..16]) != stored_crc {
+        return Err("footer trailer 체크섬 불일치".into());
+    }
+    if schema != PACK_SCHEMA_VER {
+        return Err(format!("footer 스키마 버전 불일치 ({schema})"));
+    }
+    let end = index_offset
+        .checked_add(index_len as u64)
+        .and_then(|x| x.checked_add(FOOTER_TRAILER_LEN as u64))
+        .ok_or_else(|| "footer 범위 오버플로".to_string())?;
+    if end != file_len {
+        return Err(format!("footer 길이 불일치 ({end} != {file_len})"));
+    }
+    if index_offset < PACK_HDR_LEN as u64 {
+        return Err("footer index_offset 범위 위반".into());
+    }
+    Ok((index_offset, index_len))
+}
+
+fn validate_index_entries(idx: &BucketIndex, records_end: u64) -> Result<(), String> {
+    for (k, e) in &idx.live {
+        if e.comp_len > MAX_COMP_RECORD_BYTES {
+            return Err(format!("인덱스 항목 comp_len 범위 위반 ({k})"));
+        }
+        if e.offset < PACK_HDR_LEN as u64 {
+            return Err(format!("인덱스 항목 offset 범위 위반 ({k})"));
+        }
+        let end = e
+            .offset
+            .checked_add(e.comp_len as u64)
+            .ok_or_else(|| format!("인덱스 항목 offset 오버플로 ({k})"))?;
+        if end > records_end {
+            return Err(format!("인덱스 항목이 레코드 영역을 넘습니다 ({k})"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn split_v3_file(bytes: &[u8]) -> Result<(Vec<u8>, BucketIndex), String> {
+    let hdr = parse_v3_pack_header(bytes)?;
+    let _ = hdr;
+    if bytes.len() < PACK_HDR_LEN + FOOTER_TRAILER_LEN {
+        return Err("KPK3 파일이 너무 짧습니다".into());
+    }
+    let tr = &bytes[bytes.len() - FOOTER_TRAILER_LEN..];
+    let (index_offset, index_len) = parse_trailer(tr, bytes.len() as u64)?;
+    let i0 = index_offset as usize;
+    let i1 = i0 + index_len as usize;
+    let idx = BucketIndex::decode(&bytes[i0..i1])
+        .ok_or_else(|| "footer index 디코드 실패".to_string())?;
+    validate_index_entries(&idx, index_offset)?;
+    Ok((bytes[..i0].to_vec(), idx))
+}
+
+/// 파일에서 footer 로 인덱스만 골라 읽는다(전체 파일을 읽지 않는다).
+fn read_v3_index_from_file(f: &mut File, file_len: u64) -> Result<BucketIndex, String> {
+    if file_len < (PACK_HDR_LEN + FOOTER_TRAILER_LEN) as u64 {
+        return Err("KPK3 파일이 너무 짧습니다".into());
+    }
+    let mut hdr = [0u8; PACK_HDR_LEN];
+    f.seek(SeekFrom::Start(0)).map_err(|e| format!("pack 헤더 탐색 실패: {e}"))?;
+    f.read_exact(&mut hdr).map_err(|e| format!("pack 헤더 읽기 실패: {e}"))?;
+    parse_v3_pack_header(&hdr)?;
+    let mut tr = [0u8; FOOTER_TRAILER_LEN];
+    f.seek(SeekFrom::End(-(FOOTER_TRAILER_LEN as i64)))
+        .map_err(|e| format!("footer 탐색 실패: {e}"))?;
+    f.read_exact(&mut tr).map_err(|e| format!("footer 읽기 실패: {e}"))?;
+    let (index_offset, index_len) = parse_trailer(&tr, file_len)?;
+    let len_usize = usize::try_from(index_len).map_err(|_| "footer index 길이 초과".to_string())?;
+    f.seek(SeekFrom::Start(index_offset))
+        .map_err(|e| format!("footer index 탐색 실패: {e}"))?;
+    let mut idx_bytes = vec![0u8; len_usize];
+    f.read_exact(&mut idx_bytes).map_err(|e| format!("footer index 읽기 실패: {e}"))?;
+    let idx = BucketIndex::decode(&idx_bytes).ok_or_else(|| "footer index 디코드 실패".to_string())?;
+    validate_index_entries(&idx, index_offset)?;
+    Ok(idx)
+}
+
+fn new_compressor(level: i32) -> Result<zstd::bulk::Compressor<'static>, String> {
+    if level <= 0 {
+        return Err(format!("zstd 압축 레벨은 양수 상수여야 합니다 ({level})"));
+    }
+    let mut c = zstd::bulk::Compressor::new(level)
+        .map_err(|e| format!("zstd 압축기 초기화 실패: {e}"))?;
+    // BLK-5: zstd 프레임 XXH64 체크섬을 켠다(헤더의 raw CRC32·SHA-256 검증과 별개로 프레임 무결성).
+    c.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))
+        .map_err(|e| format!("zstd 체크섬 파라미터 설정 실패: {e}"))?;
+    Ok(c)
+}
+
+struct EncodeTask {
+    rec: usize,
+    start: usize,
+    end: usize,
+}
+
+struct RecMeta {
+    key_sha: [u8; 32],
+    raw_sha: [u8; 32],
+    raw_checksum: u32,
+    orig_len: usize,
+    frame_count: u32,
+}
+
+/// 여러 레코드의 (레코드×고정청크)를 하나의 평탄 작업 목록으로 펼쳐 rayon 병렬 압축한다(BLK-5).
+/// 각 프레임은 스레드별 `zstd::bulk::Compressor`(단일 스레드, 체크섬 켬)로 독립 압축하며,
+/// 순서 보존 collect 후 레코드 순서·청크 순서대로 조립하므로 스레드 수와 무관하게 결정적이다.
+fn encode_records_flat(
+    items: &[(&str, &[u8])],
+    level: i32,
+    chunk_size: usize,
+) -> Result<Vec<(Vec<u8>, u32, [u8; 32])>, String> {
+    if level <= 0 {
+        return Err(format!("zstd 압축 레벨은 양수 상수여야 합니다 ({level})"));
+    }
+    if chunk_size == 0 || chunk_size > MAX_ZSTD_CHUNK_SIZE {
+        return Err(format!("잘못된 zstd 청크 크기: {chunk_size}"));
+    }
+    // 키·길이 검증(가벼움) 후 레코드별 해시·체크섬·프레임 메타를 병렬 계산한다(무변경 구간 재해싱 방지·평탄 병렬).
+    let mut key_shas: Vec<[u8; 32]> = Vec::with_capacity(items.len());
+    for (key_hex, raw) in items {
+        if (raw.len() as u64) > MAX_DECOMP_RECORD_BYTES {
+            return Err(format!("pack 원문 레코드 상한 초과: {} bytes", raw.len()));
+        }
+        key_shas.push(
+            sha_hex_bytes(key_hex)
+                .ok_or_else(|| format!("parse_pack: 유효하지 않은 64자 SHA-256 키입니다 ({key_hex:?})"))?,
+        );
+    }
+    let meta_results: Vec<Result<RecMeta, String>> = items
+        .par_iter()
+        .enumerate()
+        .map(|(i, (_, raw))| {
+            let frame_count = if raw.is_empty() {
+                1usize
+            } else {
+                raw.len().div_ceil(chunk_size)
+            };
+            let frame_count_u32 =
+                u32::try_from(frame_count).map_err(|_| "zstd 프레임 수 초과".to_string())?;
+            Ok(RecMeta {
+                key_sha: key_shas[i],
+                raw_sha: sha256_bytes(raw),
+                raw_checksum: crc32(raw),
+                orig_len: raw.len(),
+                frame_count: frame_count_u32,
+            })
+        })
+        .collect();
+    let mut metas: Vec<RecMeta> = Vec::with_capacity(items.len());
+    for m in meta_results {
+        metas.push(m?);
+    }
+    let mut tasks: Vec<EncodeTask> = Vec::new();
+    for (i, (_, raw)) in items.iter().enumerate() {
+        if raw.is_empty() {
+            tasks.push(EncodeTask { rec: i, start: 0, end: 0 });
+        } else {
+            for (ci, c) in raw.chunks(chunk_size).enumerate() {
+                let start = ci * chunk_size;
+                tasks.push(EncodeTask { rec: i, start, end: start + c.len() });
+            }
+        }
+    }
+    let comps: Vec<Result<Vec<u8>, String>> = tasks
+        .par_iter()
+        .map_init(
+            || new_compressor(level),
+            |comp, t| {
+                let comp = match comp {
+                    Ok(c) => c,
+                    Err(e) => return Err(e.clone()),
+                };
+                let raw = &items[t.rec].1[t.start..t.end];
+                comp.compress(raw).map_err(|e| format!("pack zstd 압축 실패: {e}"))
+            },
+        )
+        .collect();
+    let mut per_rec: Vec<Vec<Vec<u8>>> = metas.iter().map(|_| Vec::new()).collect();
+    for (t, c) in tasks.iter().zip(comps) {
+        per_rec[t.rec].push(c?);
+    }
+    let mut out: Vec<(Vec<u8>, u32, [u8; 32])> = Vec::with_capacity(items.len());
+    for (meta, frames) in metas.iter().zip(per_rec) {
+        if frames.len() != meta.frame_count as usize {
+            return Err("zstd 프레임 조립 수 불일치".into());
+        }
+        let mut body_len: u64 = 0;
+        for c in &frames {
+            if c.len() as u64 > MAX_COMP_RECORD_BYTES as u64 {
+                return Err(format!("pack 압축 청크 상한 초과: {} bytes", c.len()));
+            }
+            body_len = body_len
+                .checked_add(4 + c.len() as u64)
+                .ok_or_else(|| "pack 압축 레코드 길이 초과".to_string())?;
+        }
+        let rec_len_u64 = (REC_HDR_LEN as u64)
+            .checked_add(body_len)
+            .ok_or_else(|| "pack 압축 레코드 길이 초과".to_string())?;
+        if rec_len_u64 > MAX_COMP_RECORD_BYTES as u64 {
+            return Err(format!("pack 압축 레코드 상한 초과: {rec_len_u64} bytes"));
+        }
+        let rec_len = rec_len_u64 as u32;
+        let mut rec = Vec::with_capacity(rec_len as usize);
+        rec.push(CODEC_ZSTD);
+        rec.push(level as i8 as u8);
+        rec.push(0u8); // flags
+        rec.push(PACK_SCHEMA_VER as u8);
+        rec.extend_from_slice(&(chunk_size as u32).to_le_bytes());
+        rec.extend_from_slice(&meta.frame_count.to_le_bytes());
+        rec.extend_from_slice(&(meta.orig_len as u64).to_le_bytes());
+        rec.extend_from_slice(&meta.raw_sha);
+        rec.extend_from_slice(&meta.key_sha);
+        rec.extend_from_slice(&meta.raw_checksum.to_le_bytes());
+        rec.extend_from_slice(&(rec_len as u64).to_le_bytes());
+        let hcrc = crc32(&rec);
+        rec.extend_from_slice(&hcrc.to_le_bytes());
+        debug_assert_eq!(rec.len(), REC_HDR_LEN);
+        for c in &frames {
+            rec.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        }
+        for c in &frames {
+            rec.extend_from_slice(c);
+        }
+        debug_assert_eq!(rec.len(), rec_len as usize);
+        out.push((rec, rec_len, meta.raw_sha));
+    }
+    Ok(out)
+}
+
+fn encode_record_with_chunk_size(
+    key_hex: &str,
+    raw: &[u8],
+    level: i32,
+    chunk_size: usize,
+) -> Result<(Vec<u8>, u32, [u8; 32]), String> {
+    let mut v = encode_records_flat(&[(key_hex, raw)], level, chunk_size)?;
+    Ok(v.pop().unwrap())
+}
+
+fn record_disk_len(kind: PackKind, entry: &IndexEntry) -> Option<usize> {
+    if entry.comp_len > MAX_COMP_RECORD_BYTES {
         return None;
     }
-    match codec {
-        CODEC_DEFLATE => {
-            let dec = DeflateDecoder::new(comp);
-            let mut limited = dec.take(MAX_DECOMP_RECORD_BYTES + 1);
-            let mut out = Vec::new();
-            limited.read_to_end(&mut out).ok()?;
-            if (out.len() as u64) > MAX_DECOMP_RECORD_BYTES {
-                return None;
-            }
-            Some(out)
+    match kind {
+        PackKind::LegacyDeflate => 5usize.checked_add(entry.comp_len as usize),
+        PackKind::V3Zstd => Some(entry.comp_len as usize),
+        PackKind::Unknown => None,
+    }
+}
+
+fn decode_legacy_deflate_record(rec: &[u8], entry: &IndexEntry) -> Result<Vec<u8>, String> {
+    if rec.len() != 5usize.checked_add(entry.comp_len as usize).unwrap_or(usize::MAX) {
+        return Err("legacy 레코드 길이 불일치".into());
+    }
+    let codec = rec[0];
+    let comp_len = u32::from_le_bytes(rec[1..5].try_into().unwrap());
+    if comp_len != entry.comp_len {
+        return Err("legacy 레코드 comp_len 불일치".into());
+    }
+    if codec != CODEC_DEFLATE {
+        return Err(format!("legacy pack 에 미지원 코덱 {codec}"));
+    }
+    let dec = DeflateDecoder::new(&rec[5..]);
+    let mut limited = dec.take(MAX_DECOMP_RECORD_BYTES + 1);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("deflate 해제 실패: {e}"))?;
+    if out.len() as u64 > MAX_DECOMP_RECORD_BYTES {
+        return Err("deflate 해제 길이 상한 초과".into());
+    }
+    if sha256_bytes(&out) != entry.raw_sha {
+        return Err("해제 후 SHA-256 해시 불일치".into());
+    }
+    Ok(out)
+}
+
+/// KPK3 레코드를 해제하고 자기서술형 헤더(코덱·레벨·스키마·청크 크기·프레임 수·원본 길이·
+/// 원본 SHA-256·키 SHA-256·체크섬·길이·헤더 CRC32)를 검증한 뒤, 청크별 경계와 전체 체크섬·
+/// SHA-256 을 다시 계산해 대조한다.
+fn decode_v3_record(
+    rec: &[u8],
+    key_sha: &[u8; 32],
+    entry: &IndexEntry,
+) -> Result<Vec<u8>, String> {
+    if rec.len() != entry.comp_len as usize {
+        return Err(format!(
+            "레코드 길이가 인덱스와 다릅니다 ({} != {})",
+            rec.len(),
+            entry.comp_len
+        ));
+    }
+    if rec.len() < REC_HDR_LEN {
+        return Err(format!("레코드 헤더가 짧습니다 ({} bytes)", rec.len()));
+    }
+    let codec = rec[0];
+    if codec != CODEC_ZSTD {
+        return Err(format!("레코드 코덱 불일치/미지원: {codec}"));
+    }
+    let _level = rec[1] as i8 as i32; // 자기서술 메타
+    if rec[2] != 0 {
+        return Err(format!("레코드 플래그 미지원: {}", rec[2]));
+    }
+    if rec[3] as u32 != PACK_SCHEMA_VER {
+        return Err(format!("레코드 스키마 버전 불일치: {}", rec[3]));
+    }
+    let chunk_size = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+    let frame_count = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+    let orig_len = u64::from_le_bytes(rec[12..20].try_into().unwrap());
+    let mut raw_sha = [0u8; 32];
+    raw_sha.copy_from_slice(&rec[20..52]);
+    let mut hdr_key_sha = [0u8; 32];
+    hdr_key_sha.copy_from_slice(&rec[52..84]);
+    let raw_checksum = u32::from_le_bytes(rec[84..88].try_into().unwrap());
+    let rec_len_hdr = u64::from_le_bytes(rec[88..96].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(rec[96..100].try_into().unwrap());
+    if crc32(&rec[0..96]) != stored_crc {
+        return Err("레코드 헤더 체크섬 불일치".into());
+    }
+    if raw_sha != entry.raw_sha {
+        return Err("레코드 원본 해시가 인덱스와 다릅니다".into());
+    }
+    if hdr_key_sha != *key_sha {
+        return Err("레코드 키 해시가 요청 키와 다릅니다".into());
+    }
+    if rec_len_hdr != entry.comp_len as u64 || rec_len_hdr != rec.len() as u64 {
+        return Err("레코드 길이 헤더가 실제/인덱스와 다릅니다".into());
+    }
+    if chunk_size == 0 || chunk_size > MAX_ZSTD_CHUNK_SIZE {
+        return Err(format!("레코드 청크 크기 범위 위반: {chunk_size}"));
+    }
+    if frame_count == 0 {
+        return Err("레코드 프레임 수가 0 입니다".into());
+    }
+    if orig_len > MAX_DECOMP_RECORD_BYTES {
+        return Err("원본 길이 상한 초과".into());
+    }
+    // raw_len·청크 수 정합성을 할당 전에 먼저 검증한다(BLK-6 OOM 방지).
+    let expected_frames: u64 = if orig_len == 0 {
+        1
+    } else {
+        orig_len.div_ceil(chunk_size as u64)
+    };
+    if expected_frames != frame_count as u64 {
+        return Err(format!(
+            "원본 길이와 프레임 수 불일치 ({orig_len} bytes / {chunk_size} chunk != {frame_count} frames)"
+        ));
+    }
+    let table_len = frame_count
+        .checked_mul(4)
+        .ok_or_else(|| "청크 표 크기 초과".to_string())?;
+    let table_end = REC_HDR_LEN
+        .checked_add(table_len)
+        .ok_or_else(|| "청크 표 오프셋 초과".to_string())?;
+    if table_end > rec.len() {
+        return Err("청크 표가 레코드 경계를 넘습니다".into());
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(frame_count);
+    let mut pos = table_end;
+    for i in 0..frame_count {
+        let at = REC_HDR_LEN + i * 4;
+        let clen = u32::from_le_bytes(rec[at..at + 4].try_into().unwrap()) as usize;
+        if clen == 0 || clen > MAX_COMP_RECORD_BYTES as usize {
+            return Err(format!("청크 압축 길이 범위 위반 (frame {i})"));
         }
-        _ => None,
+        let end = pos
+            .checked_add(clen)
+            .ok_or_else(|| "청크 오프셋 초과".to_string())?;
+        if end > rec.len() {
+            return Err(format!("청크 데이터 절단 (frame {i})"));
+        }
+        spans.push((pos, end));
+        pos = end;
+    }
+    if pos != rec.len() {
+        return Err("레코드 뒤 잉여 바이트가 있습니다".into());
+    }
+    // orig_len 상한은 위에서 확인했고, 할당은 작은 초기 용량에서 시작해 청크마다 상한 검증하며 자란다.
+    let mut out: Vec<u8> = Vec::with_capacity(
+        usize::try_from(orig_len)
+            .unwrap_or(0)
+            .min(16 * 1024 * 1024),
+    );
+    for (i, &(s, e)) in spans.iter().enumerate() {
+        let frame = &rec[s..e];
+        if frame.len() < 4 || frame[0..4] != ZSTD_FRAME_MAGIC {
+            return Err(format!("zstd 프레임 매직 불일치 (frame {i})"));
+        }
+        let mut dec = zstd::stream::read::Decoder::new(frame)
+            .map_err(|x| format!("zstd 디코더 초기화 실패 (frame {i}): {x}"))?;
+        dec.window_log_max(ZSTD_WINDOW_LOG_MAX)
+            .map_err(|x| format!("zstd 윈도 상한 설정 실패 (frame {i}): {x}"))?;
+        let mut limited = dec.take(chunk_size as u64 + 1);
+        let mut chunk_out = Vec::new();
+        limited
+            .read_to_end(&mut chunk_out)
+            .map_err(|x| format!("zstd 해제 실패 (frame {i}): {x}"))?;
+        let is_last = i + 1 == frame_count;
+        let expected_len = if orig_len == 0 {
+            0usize
+        } else if is_last {
+            let before = (frame_count as u64 - 1)
+                .checked_mul(chunk_size as u64)
+                .ok_or_else(|| "원본 길이 계산 초과".to_string())?;
+            (orig_len - before) as usize
+        } else {
+            chunk_size
+        };
+        if chunk_out.len() != expected_len {
+            return Err(format!(
+                "청크 경계 불일치 (frame {i}: {} != {expected_len})",
+                chunk_out.len()
+            ));
+        }
+        if (out.len() as u64).saturating_add(chunk_out.len() as u64) > MAX_DECOMP_RECORD_BYTES {
+            return Err("해제 누적 길이 상한 초과".into());
+        }
+        out.extend_from_slice(&chunk_out);
+    }
+    if out.len() as u64 != orig_len {
+        return Err("해제 후 원본 길이 불일치".into());
+    }
+    if crc32(&out) != raw_checksum {
+        return Err("해제 후 체크섬 불일치".into());
+    }
+    if sha256_bytes(&out) != raw_sha {
+        return Err("해제 후 SHA-256 해시 불일치".into());
+    }
+    Ok(out)
+}
+
+fn decode_record(
+    rec: &[u8],
+    kind: PackKind,
+    key_sha: &[u8; 32],
+    entry: &IndexEntry,
+) -> Result<Vec<u8>, String> {
+    match kind {
+        PackKind::LegacyDeflate => decode_legacy_deflate_record(rec, entry),
+        PackKind::V3Zstd => decode_v3_record(rec, key_sha, entry),
+        PackKind::Unknown => Err("pack 매직 불일치".into()),
     }
 }
 
-fn encode_record(raw: &[u8]) -> Result<(Vec<u8>, u32, [u8; 32]), String> {
-    let raw_sha = sha256_bytes(raw);
-    let comp = compress_bytes(raw)?;
-    let comp_len = u32::try_from(comp.len())
-        .map_err(|_| format!("pack 압축 길이 u32 초과: {}", comp.len()))?;
-    let mut rec = Vec::with_capacity(5 + comp.len());
-    rec.push(CODEC_DEFLATE);
-    rec.extend_from_slice(&comp_len.to_le_bytes());
-    rec.extend_from_slice(&comp);
-    Ok((rec, comp_len, raw_sha))
-}
-
-fn record_is_valid_in_blob(blob: &[u8], entry: &IndexEntry) -> bool {
-    if blob.len() < 4 || &blob[0..4] != PACK_MAGIC || entry.offset < 4 {
-        return false;
+fn decode_entry_from_blob(
+    blob: &[u8],
+    kind: PackKind,
+    key_sha: &[u8; 32],
+    entry: &IndexEntry,
+) -> Option<Vec<u8>> {
+    if kind == PackKind::Unknown {
+        return None;
     }
-    if entry.comp_len > MAX_COMP_RECORD_BYTES {
-        return false;
+    if kind == PackKind::V3Zstd && parse_v3_pack_header(blob).is_err() {
+        return None;
     }
-    let Some(start) = usize::try_from(entry.offset).ok() else {
-        return false;
-    };
-    let Some(end) = start.checked_add(5).and_then(|x| x.checked_add(entry.comp_len as usize)) else {
-        return false;
-    };
+    let len = record_disk_len(kind, entry)?;
+    let start = usize::try_from(entry.offset).ok()?;
+    let min_off = if kind == PackKind::LegacyDeflate { 4 } else { PACK_HDR_LEN };
+    if start < min_off {
+        return None;
+    }
+    let end = start.checked_add(len)?;
     if end > blob.len() {
-        return false;
+        return None;
     }
-    let codec = blob[start];
-    let Ok(hdr_bytes) = blob[start + 1..start + 5].try_into() else {
+    decode_record(&blob[start..end], kind, key_sha, entry).ok()
+}
+
+fn record_is_valid_in_blob(
+    blob: &[u8],
+    kind: PackKind,
+    key_hex: &str,
+    entry: &IndexEntry,
+) -> bool {
+    let Some(key_sha) = sha_hex_bytes(key_hex) else {
         return false;
     };
-    let hdr_len = u32::from_le_bytes(hdr_bytes);
-    if hdr_len != entry.comp_len {
+    if kind == PackKind::V3Zstd
+        && entry
+            .offset
+            .checked_add(entry.comp_len as u64)
+            .map(|e| e > blob.len() as u64)
+            .unwrap_or(true)
+    {
         return false;
     }
-    let Some(raw) = decompress_bytes(codec, &blob[start + 5..end]) else {
-        return false;
-    };
-    sha256_bytes(&raw) == entry.raw_sha
+    decode_entry_from_blob(blob, kind, &key_sha, entry).is_some()
+}
+
+fn compact_bucket_bytes_v3(old_blob: &[u8], old_idx: &BucketIndex) -> (Vec<u8>, BucketIndex) {
+    let mut new_blob = default_pack_header();
+    let mut new_live = BTreeMap::new();
+    for (sha, ent) in &old_idx.live {
+        if !record_is_valid_in_blob(old_blob, PackKind::V3Zstd, sha, ent) {
+            continue;
+        }
+        let start = ent.offset as usize;
+        let rec_len = ent.comp_len as usize;
+        let new_off = new_blob.len() as u64;
+        new_blob.extend_from_slice(&old_blob[start..start + rec_len]);
+        new_live.insert(
+            sha.clone(),
+            IndexEntry {
+                offset: new_off,
+                comp_len: ent.comp_len,
+                raw_sha: ent.raw_sha,
+            },
+        );
+    }
+    let total = new_live.len() as u64;
+    (
+        new_blob,
+        BucketIndex {
+            live: new_live,
+            total_records: total,
+            dead_records: 0,
+        },
+    )
+}
+
+/// 레코드 목록(키→원문 바이트)을 정해진 순서대로 KPK3 레코드 영역과 인덱스로 만든다.
+fn build_bucket_v3(items: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, BucketIndex), String> {
+    let inputs: Vec<(&str, &[u8])> = items.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let encs = encode_records_flat(&inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE)?;
+    let mut blob = default_pack_header();
+    let mut idx = BucketIndex::default();
+    for ((key, _), (rec, rec_len, raw_sha)) in items.iter().zip(encs) {
+        let offset = blob.len() as u64;
+        blob.extend_from_slice(&rec);
+        idx.live.insert(key.clone(), IndexEntry { offset, comp_len: rec_len, raw_sha });
+        idx.total_records += 1;
+    }
+    Ok((blob, idx))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ManifestBucket {
+    file_sha256: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PackManifest {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    buckets: BTreeMap<String, ManifestBucket>,
+}
+
+impl PackManifest {
+    fn new() -> Self {
+        Self { schema: MANIFEST_SCHEMA, buckets: BTreeMap::new() }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut b = serde_json::to_vec(self).map_err(|e| format!("pack 매니페스트 직렬화 실패: {e}"))?;
+        b.push(b'\n');
+        Ok(b)
+    }
 }
 
 /// 256-버킷 영속 AST Pack 스토어 (단일 빌드 프로세스 배타 잠금 전제, 버킷별 인덱스 메모리 캐싱).
@@ -309,7 +981,52 @@ impl ParsePackStore {
         self.root.join(format!("b{bucket:02x}.idx"))
     }
 
-    fn load_index_strict(&self, bucket: u8) -> Option<BucketIndex> {
+    fn manifest_path(&self) -> PathBuf {
+        self.root.join(MANIFEST_FILE)
+    }
+
+    fn read_manifest(&self) -> PackManifest {
+        let p = self.manifest_path();
+        let bytes = match fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PackManifest::new(),
+            Err(e) => {
+                eprintln!("[주의] parse_pack 매니페스트 읽기 실패 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
+                return PackManifest::default();
+            }
+        };
+        match serde_json::from_slice::<PackManifest>(&bytes) {
+            Ok(m) if m.schema == MANIFEST_SCHEMA => m,
+            Ok(m) => {
+                eprintln!("[주의] parse_pack 매니페스트 스키마 불일치 ({}: {}) — 완료 버킷으로 인정하지 않습니다", p.display(), m.schema);
+                PackManifest::default()
+            }
+            Err(e) => {
+                eprintln!("[주의] parse_pack 매니페스트 손상 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
+                PackManifest::default()
+            }
+        }
+    }
+
+    fn commit_manifest(
+        &self,
+        manifest: &Mutex<PackManifest>,
+        bucket: u8,
+        file_bytes: &[u8],
+    ) -> Result<(), String> {
+        let mut guard = manifest.lock().map_err(|_| "pack 매니페스트 잠금 실패".to_string())?;
+        if guard.schema != MANIFEST_SCHEMA {
+            guard.schema = MANIFEST_SCHEMA;
+        }
+        guard.buckets.insert(
+            format!("{bucket:02x}"),
+            ManifestBucket { file_sha256: sha256_hex(file_bytes) },
+        );
+        let bytes = guard.encode()?;
+        atomic_write(&self.manifest_path(), &bytes)
+    }
+
+    fn load_legacy_index_from_disk(&self, bucket: u8) -> Option<BucketIndex> {
         let p = self.index_path(bucket);
         let bytes = match fs::read(&p) {
             Ok(b) => b,
@@ -327,6 +1044,48 @@ impl ParsePackStore {
                     let _ = fs::remove_file(&p);
                     let _ = fs::remove_file(self.bucket_path(bucket));
                 }
+                None
+            }
+        }
+    }
+
+    fn load_index_strict(&self, bucket: u8) -> Option<BucketIndex> {
+        let bpath = self.bucket_path(bucket);
+        let mut f = match File::open(&bpath) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return self.load_legacy_index_from_disk(bucket);
+            }
+            Err(e) => {
+                eprintln!("[주의] parse_pack 버킷 열기 실패 ({}): {e} — 미스로 처리합니다", bpath.display());
+                return None;
+            }
+        };
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_err() {
+            self.quarantine_corrupt_bucket(bucket, "버킷 파일 절단 감지");
+            return None;
+        }
+        match &magic {
+            m if m == PACK_MAGIC_LEGACY => self.load_legacy_index_from_disk(bucket),
+            m if m == PACK_MAGIC => {
+                let file_len = match f.metadata() {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        eprintln!("[주의] parse_pack 메타데이터 조회 실패 ({}): {e} — 미스로 처리합니다", bpath.display());
+                        return None;
+                    }
+                };
+                match read_v3_index_from_file(&mut f, file_len) {
+                    Ok(ix) => Some(ix),
+                    Err(e) => {
+                        self.quarantine_corrupt_bucket(bucket, &format!("단일 파일 footer/헤더 손상: {e}"));
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.quarantine_corrupt_bucket(bucket, "PACK_MAGIC 헤더 불일치");
                 None
             }
         }
@@ -359,15 +1118,16 @@ impl ParsePackStore {
         }
     }
 
-    /// 단일 엔트리를 조회한다. 손상·절단·해시 불일치는 패닉 없이 None(안전 Miss)을 돌려주며,
-    /// 쓰기 가능 모드에서 구조적으로 손상된 캐시 파일은 즉시 정리해 잔류 오염을 막는다.
+    /// 단일 엔트리를 조회한다. 손상·절단·헤더 체크섬 불일치·해제 후 해시 불일치는 패닉 없이
+    /// None(안전 Miss)을 돌려주며, 레코드 단위 손상은 형제 레코드를 지우지 않는다(BLK-6).
     pub fn get(&self, sha_hex: &str) -> Option<Vec<u8>> {
         let norm_sha = parse_valid_sha64(sha_hex)?;
+        let key_sha = sha_hex_bytes(&norm_sha)?;
         let bucket = bucket_of_sha(&norm_sha)?;
         let idx = self.load_index(bucket);
         let entry = idx.live.get(&norm_sha)?;
-        if entry.offset < 4 || entry.comp_len > MAX_COMP_RECORD_BYTES {
-            self.quarantine_corrupt_bucket(bucket, "인덱스 오프셋/길이 범위 위반");
+        if entry.comp_len > MAX_COMP_RECORD_BYTES {
+            eprintln!("[주의] parse_pack 인덱스 길이 범위 위반 (key={norm_sha}) — 미스로 처리합니다");
             return None;
         }
         let bpath = self.bucket_path(bucket);
@@ -386,63 +1146,72 @@ impl ParsePackStore {
                 return None;
             }
         };
-        let rec_end = entry
-            .offset
-            .checked_add(5)
-            .and_then(|x| x.checked_add(entry.comp_len as u64))?;
-        if file_len < 4 || rec_end > file_len {
-            self.quarantine_corrupt_bucket(bucket, "버킷 파일 절단 감지");
+        let mut hdr_buf = [0u8; PACK_HDR_LEN];
+        let hdr_len = (file_len as usize).min(PACK_HDR_LEN);
+        if hdr_len < 4 || f.read_exact(&mut hdr_buf[..hdr_len]).is_err() {
+            self.quarantine_corrupt_bucket(bucket, "pack 헤더 읽기 실패");
             return None;
         }
-        let mut hdr = [0u8; 4];
-        if f.read_exact(&mut hdr).is_err() || &hdr != PACK_MAGIC {
-            self.quarantine_corrupt_bucket(bucket, "PACK_MAGIC 헤더 불일치");
+        let kind = classify_pack(&hdr_buf[..hdr_len]);
+        match kind {
+            PackKind::Unknown => {
+                self.quarantine_corrupt_bucket(bucket, "PACK_MAGIC 헤더 불일치");
+                return None;
+            }
+            PackKind::V3Zstd => {
+                if let Err(e) = parse_v3_pack_header(&hdr_buf[..hdr_len]) {
+                    self.quarantine_corrupt_bucket(bucket, &format!("pack 헤더 손상: {e}"));
+                    return None;
+                }
+            }
+            PackKind::LegacyDeflate => {}
+        }
+        let Some(disk_len) = record_disk_len(kind, entry) else {
+            eprintln!("[주의] parse_pack 레코드 길이 범위 위반 (key={norm_sha}) — 미스로 처리합니다");
+            return None;
+        };
+        let Some(start) = usize::try_from(entry.offset).ok() else {
+            eprintln!("[주의] parse_pack 인덱스 오프셋 범위 위반 (key={norm_sha}) — 미스로 처리합니다");
+            return None;
+        };
+        let min_off = if kind == PackKind::LegacyDeflate { 4 } else { PACK_HDR_LEN };
+        if start < min_off {
+            eprintln!("[주의] parse_pack 인덱스 오프셋 범위 위반 (key={norm_sha}) — 미스로 처리합니다");
+            return None;
+        }
+        let Some(rec_end) = (start as u64).checked_add(disk_len as u64) else {
+            return None;
+        };
+        if rec_end > file_len {
+            eprintln!("[주의] parse_pack 버킷 파일 절단 감지 ({}): 레코드가 파일 끝을 넘습니다 (key={norm_sha}) — 미스로 처리합니다", bpath.display());
             return None;
         }
         if let Err(e) = f.seek(SeekFrom::Start(entry.offset)) {
-            self.quarantine_corrupt_bucket(bucket, &format!("오프셋 탐색 실패: {e}"));
+            eprintln!("[주의] parse_pack 오프셋 탐색 실패 ({}): {e} — 미스로 처리합니다", bpath.display());
             return None;
         }
-        let mut rec_hdr = [0u8; 5];
-        if f.read_exact(&mut rec_hdr).is_err() {
-            self.quarantine_corrupt_bucket(bucket, "레코드 헤더 읽기 실패");
+        let mut rec_buf = vec![0u8; disk_len];
+        if f.read_exact(&mut rec_buf).is_err() {
+            eprintln!("[주의] parse_pack 레코드 읽기 실패 ({}): — 미스로 처리합니다", bpath.display());
             return None;
         }
-        let codec = rec_hdr[0];
-        let comp_len = u32::from_le_bytes(rec_hdr[1..5].try_into().ok()?);
-        if comp_len != entry.comp_len || comp_len > MAX_COMP_RECORD_BYTES {
-            self.quarantine_corrupt_bucket(bucket, "레코드 comp_len 불일치");
-            return None;
-        }
-        let mut comp = vec![0u8; comp_len as usize];
-        if f.read_exact(&mut comp).is_err() {
-            self.quarantine_corrupt_bucket(bucket, "압축 페이로드 읽기 실패");
-            return None;
-        }
-        let Some(raw) = decompress_bytes(codec, &comp) else {
-            eprintln!(
-                "[주의] parse_pack 레코드 압축 해제 실패 ({}, key={norm_sha}) — 미스로 처리합니다",
-                bpath.display()
-            );
-            if let Ok(mut guard) = self.idx_cache.lock() {
-                guard.remove(&bucket);
+        match decode_record(&rec_buf, kind, &key_sha, entry) {
+            Ok(raw) => Some(raw),
+            Err(e) => {
+                eprintln!(
+                    "[주의] parse_pack 레코드 검증 실패 ({}): {e} (key={norm_sha}) — 미스로 처리하고 재파싱으로 재빌드합니다",
+                    bpath.display()
+                );
+                if let Ok(mut guard) = self.idx_cache.lock() {
+                    guard.remove(&bucket);
+                }
+                None
             }
-            return None;
-        };
-        if sha256_bytes(&raw) != entry.raw_sha {
-            eprintln!(
-                "[주의] parse_pack 레코드 SHA-256 불일치 ({}, key={norm_sha}) — 미스로 처리합니다",
-                bpath.display()
-            );
-            if let Ok(mut guard) = self.idx_cache.lock() {
-                guard.remove(&bucket);
-            }
-            return None;
         }
-        Some(raw)
     }
 
-    /// 다수 엔트리를 버킷별로 묶어 버킷당 최대 1회 sync_all+rename 으로 원자 저장한다(손상 레코드 자기치유 및 자동 Compaction 포함).
+    /// 다수 엔트리를 버킷별로 묶어 평탄 병렬 압축·단일 파일 원자 저장한다.
+    /// 버킷끼리 rayon 병렬, 버킷 안에서는 레코드×고정청크를 평탄하게 rayon 병렬 압축한다.
     pub fn put_batch(&self, entries: &[(String, Vec<u8>)]) -> Result<usize, String> {
         if self.read_only {
             return Err("읽기 전용 ParsePackStore 에는 기록할 수 없습니다".to_string());
@@ -461,70 +1230,220 @@ impl ParsePackStore {
                 .ok_or_else(|| format!("parse_pack: 버킷 계산 실패 ({sha:?})"))?;
             by_bucket.entry(b).or_default().push((norm_sha, raw.as_slice()));
         }
-
+        let manifest = Mutex::new(self.read_manifest());
+        let buckets: Vec<(u8, Vec<(String, &[u8])>)> = by_bucket.into_iter().collect();
+        let results: Vec<Result<usize, String>> = buckets
+            .into_par_iter()
+            .map(|(bucket, batch)| self.put_bucket(bucket, &batch, &manifest))
+            .collect();
         let mut written = 0usize;
-        for (bucket, batch) in by_bucket {
-            let bpath = self.bucket_path(bucket);
-            let ipath = self.index_path(bucket);
-            let (mut idx, mut blob, mut repaired_existing) = match (self.load_index_strict(bucket), fs::read(&bpath)) {
-                (Some(ix), Ok(b)) if b.len() >= 4 && &b[0..4] == PACK_MAGIC => (ix, b, false),
-                _ => {
-                    let had_any = bpath.exists() || ipath.exists();
-                    (BucketIndex::default(), PACK_MAGIC.to_vec(), had_any)
-                }
-            };
-            let mut changed = false;
-            for (sha, raw) in batch {
-                let raw_sha = sha256_bytes(raw);
-                if idx
-                    .live
-                    .get(&sha)
-                    .is_some_and(|e| e.raw_sha == raw_sha && record_is_valid_in_blob(&blob, e))
-                {
-                    continue;
-                }
-                if idx.live.contains_key(&sha) {
-                    idx.dead_records += 1;
-                    repaired_existing = true;
-                }
-                let (rec, comp_len, _) = encode_record(raw)?;
-                let offset = blob.len() as u64;
-                blob.extend_from_slice(&rec);
-                idx.live.insert(sha, IndexEntry { offset, comp_len, raw_sha });
-                idx.total_records += 1;
-                written += 1;
-                changed = true;
-            }
-            if !changed && !repaired_existing {
-                continue;
-            }
-            let final_idx = if idx.needs_compaction() || repaired_existing {
-                let (compacted_blob, compacted_idx) = compact_bucket_bytes(&blob, &idx);
-                let idx_bytes = compacted_idx.encode()?;
-                atomic_write(&bpath, &compacted_blob)?;
-                atomic_write(&ipath, &idx_bytes)?;
-                compacted_idx
-            } else {
-                let idx_bytes = idx.encode()?;
-                atomic_write(&bpath, &blob)?;
-                atomic_write(&ipath, &idx_bytes)?;
-                idx
-            };
-            if let Ok(mut guard) = self.idx_cache.lock() {
-                guard.insert(bucket, final_idx);
-            }
+        for r in results {
+            written += r?;
         }
         Ok(written)
     }
 
+    fn write_bucket_file(
+        &self,
+        bucket: u8,
+        records_area: &[u8],
+        idx: &BucketIndex,
+        manifest: &Mutex<PackManifest>,
+    ) -> Result<(), String> {
+        let file_bytes = wrap_v3_file(records_area, idx)?;
+        let bpath = self.bucket_path(bucket);
+        atomic_write(&bpath, &file_bytes)?;
+        // legacy KPK2 시절의 별도 .idx 는 KPK3 이주 후 남기지 않는다.
+        let ipath = self.index_path(bucket);
+        if ipath.exists() {
+            let _ = fs::remove_file(&ipath);
+        }
+        self.commit_manifest(manifest, bucket, &file_bytes)?;
+        if let Ok(mut guard) = self.idx_cache.lock() {
+            guard.insert(bucket, idx.clone());
+        }
+        Ok(())
+    }
+
+    fn put_bucket(
+        &self,
+        bucket: u8,
+        batch: &[(String, &[u8])],
+        manifest: &Mutex<PackManifest>,
+    ) -> Result<usize, String> {
+        let bpath = self.bucket_path(bucket);
+        let manifest_entry = manifest
+            .lock()
+            .map_err(|_| "pack 매니페스트 잠금 실패".to_string())?
+            .buckets
+            .get(&format!("{bucket:02x}"))
+            .cloned();
+        let fs_pack = fs::read(&bpath).ok();
+
+        // 완료 판정: 매니페스트의 단일 파일 SHA-256 과 실제 파일 바이트가 일치해야 완료다(BLK-3).
+        // legacy KPK2 는 매니페스트 이전 형식이라 인덱스 검증으로 정상 로드될 때만 사용한다.
+        let committed = match (&manifest_entry, &fs_pack) {
+            (Some(mb), Some(pb)) => sha256_hex(pb) == mb.file_sha256,
+            (Some(_), None) => false,
+            (None, Some(pb)) => classify_pack(pb) == PackKind::LegacyDeflate,
+            (None, None) => false,
+        };
+
+        // KPK2 legacy 버킷: 변경이 없으면 그대로 두고, 변경이 있으면 버킷 전체를 KPK3 로 옮긴다.
+        if committed && fs_pack.as_deref().map(classify_pack) == Some(PackKind::LegacyDeflate) {
+            let pb = fs_pack.unwrap();
+            let Some(idx) = self.load_legacy_index_from_disk(bucket) else {
+                // legacy 인덱스가 없거나 손상: 아래의 KPK3 배치 재빌드로 떨어진다.
+                return self.put_kpk3_uncommitted(bucket, batch, manifest, None);
+            };
+            let mut changed = 0usize;
+            let mut raws: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            for (sha, ent) in &idx.live {
+                if ent.comp_len <= MAX_COMP_RECORD_BYTES {
+                    let start = ent.offset as usize;
+                    let len = 5usize + ent.comp_len as usize;
+                    if start >= 4 && start.checked_add(len).is_some_and(|e| e <= pb.len()) {
+                        if let Ok(raw) = decode_legacy_deflate_record(&pb[start..start + len], ent) {
+                            raws.insert(sha.clone(), raw);
+                        }
+                    }
+                }
+            }
+            for (sha, raw) in batch {
+                let raw_sha = sha256_bytes(raw);
+                let valid_existing = idx.live.get(sha).is_some_and(|e| {
+                    e.raw_sha == raw_sha && record_is_valid_in_blob(&pb, PackKind::LegacyDeflate, sha, e)
+                });
+                if !valid_existing {
+                    raws.insert(sha.clone(), raw.to_vec());
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                return Ok(0);
+            }
+            let items: Vec<(String, Vec<u8>)> = raws.into_iter().collect();
+            let (new_blob, new_idx) = build_bucket_v3(&items)?;
+            self.write_bucket_file(bucket, &new_blob, &new_idx, manifest)?;
+            return Ok(changed);
+        }
+
+        if !committed {
+            // 매니페스트 미기록/불일치 KPK3 버킷: 기존 파일에서 검증된 레코드만 형제 보존용으로 건진다.
+            let salvaged = match fs_pack.as_deref() {
+                Some(pb) if classify_pack(pb) == PackKind::V3Zstd => split_v3_file(pb).ok().and_then(|(records_area, idx)| {
+                    let mut m = BTreeMap::new();
+                    for (sha, ent) in &idx.live {
+                        if let Some(key_sha) = sha_hex_bytes(sha) {
+                            if let Some(raw) = decode_entry_from_blob(&records_area, PackKind::V3Zstd, &key_sha, ent) {
+                                m.insert(sha.clone(), raw);
+                            }
+                        }
+                    }
+                    Some(m)
+                }),
+                _ => None,
+            };
+            return self.put_kpk3_uncommitted(bucket, batch, manifest, salvaged);
+        }
+
+        // 완료된 KPK3 버킷: footer 인덱스와 레코드 영역을 불러 차집합만 덧붙인다.
+        let pb = fs_pack.ok_or_else(|| "완료 버킷 파일이 사라졌습니다".to_string())?;
+        let (mut blob, mut idx) = match split_v3_file(&pb) {
+            Ok(x) => x,
+            Err(_) => return self.put_kpk3_uncommitted(bucket, batch, manifest, None),
+        };
+        // 매니페스트 해시와 일치하는 파일이므로 인덱스 live 엔트리는 이미 검증된 레코드를 가리킨다.
+        // 요청 키가 live 에 있고 raw_sha 가 같으면 재해제 없이 그대로 인정한다(BLK-3·NB: 무변경 재해제 제거).
+        let mut pending: Vec<(String, &[u8])> = Vec::new();
+        for (sha, raw) in batch {
+            let raw_sha = sha256_bytes(raw);
+            if idx.live.get(sha).is_some_and(|e| e.raw_sha == raw_sha) {
+                continue;
+            }
+            if idx.live.contains_key(sha) {
+                idx.dead_records += 1;
+            }
+            pending.push((sha.clone(), raw));
+        }
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let inputs: Vec<(&str, &[u8])> = pending.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let encs = encode_records_flat(&inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE)?;
+        let mut written = 0usize;
+        for ((sha, _), (rec, rec_len, raw_sha)) in pending.iter().zip(encs) {
+            let offset = blob.len() as u64;
+            blob.extend_from_slice(&rec);
+            idx.live.insert(sha.clone(), IndexEntry { offset, comp_len: rec_len, raw_sha });
+            idx.total_records += 1;
+            written += 1;
+        }
+        let (final_blob, final_idx) = if idx.needs_compaction() {
+            compact_bucket_bytes_v3(&blob, &idx)
+        } else {
+            (blob, idx)
+        };
+        self.write_bucket_file(bucket, &final_blob, &final_idx, manifest)?;
+        Ok(written)
+    }
+
+    /// 완료로 인정되지 않은 KPK3 버킷을 배치에서 재빌드한다.
+    /// - salvaged(검증된 기존 레코드)가 있고 그 키들이 모두 요청 배치에 덮이면: 콜드와 0-Diff 를 위해
+    ///   배치 순서 그대로 전체를 다시 인코딩한다(재개).
+    /// - salvaged 에 요청 배치가 덮지 않는 형제 키가 있으면: 형제를 보존하고 배치 키와 병합해
+    ///   키 정렬 순서로 재인코딩한다(단일 레코드 손상 시 형제 보존, BLK-6).
+    /// - salvaged 가 없으면: 배치 순서 그대로 재빌드한다.
+    fn put_kpk3_uncommitted(
+        &self,
+        bucket: u8,
+        batch: &[(String, &[u8])],
+        manifest: &Mutex<PackManifest>,
+        salvaged: Option<BTreeMap<String, Vec<u8>>>,
+    ) -> Result<usize, String> {
+        let batch_keys: std::collections::BTreeSet<&str> =
+            batch.iter().map(|(k, _)| k.as_str()).collect();
+        let mut written = 0usize;
+        let items: Vec<(String, Vec<u8>)> = match salvaged {
+            Some(mut sal) if !sal.is_empty() => {
+                let all_covered = sal.keys().all(|k| batch_keys.contains(k.as_str()));
+                if all_covered {
+                    for (k, raw) in batch {
+                        let raw_sha = sha256_bytes(raw);
+                        if !sal.get(k).is_some_and(|old| sha256_bytes(old) == raw_sha) {
+                            written += 1;
+                        }
+                    }
+                    batch.iter().map(|(k, raw)| (k.clone(), raw.to_vec())).collect()
+                } else {
+                    for (k, raw) in batch {
+                        let raw_sha = sha256_bytes(raw);
+                        if !sal.get(k).is_some_and(|old| sha256_bytes(old) == raw_sha) {
+                            written += 1;
+                        }
+                        sal.insert(k.clone(), raw.to_vec());
+                    }
+                    sal.into_iter().collect()
+                }
+            }
+            _ => {
+                written = batch.len();
+                batch.iter().map(|(k, raw)| (k.clone(), raw.to_vec())).collect()
+            }
+        };
+        let (new_blob, new_idx) = build_bucket_v3(&items)?;
+        self.write_bucket_file(bucket, &new_blob, &new_idx, manifest)?;
+        Ok(written)
+    }
+
     /// 테스트·운영용: 검증을 통과한 살아있는 엔트리만 새 버킷 파일로 압축한다.
+    /// legacy(KPK2) 버킷은 KPK3 로 재압축 이주한다.
     #[allow(dead_code)]
     pub fn compact_bucket(&self, bucket: u8) -> Result<bool, String> {
         if self.read_only {
             return Err("읽기 전용 ParsePackStore 는 compact 할 수 없습니다".to_string());
         }
         let bpath = self.bucket_path(bucket);
-        let ipath = self.index_path(bucket);
         let Some(idx) = self.load_index_strict(bucket) else {
             return Ok(false);
         };
@@ -533,46 +1452,33 @@ impl ParsePackStore {
         }
         let blob = fs::read(&bpath)
             .map_err(|e| format!("pack 읽기 실패 ({}): {e}", bpath.display()))?;
-        let (new_blob, new_idx) = compact_bucket_bytes(&blob, &idx);
-        let idx_bytes = new_idx.encode()?;
-        atomic_write(&bpath, &new_blob)?;
-        atomic_write(&ipath, &idx_bytes)?;
-        if let Ok(mut guard) = self.idx_cache.lock() {
-            guard.insert(bucket, new_idx);
+        let kind = classify_pack(&blob);
+        let manifest = Mutex::new(self.read_manifest());
+        match kind {
+            PackKind::V3Zstd => {
+                let (records_area, _) = split_v3_file(&blob)?;
+                let (new_blob, new_idx) = compact_bucket_bytes_v3(&records_area, &idx);
+                self.write_bucket_file(bucket, &new_blob, &new_idx, &manifest)?;
+            }
+            PackKind::LegacyDeflate => {
+                let mut items: Vec<(String, Vec<u8>)> = Vec::new();
+                for (sha, ent) in &idx.live {
+                    let len = 5usize + ent.comp_len as usize;
+                    let start = ent.offset as usize;
+                    if start >= 4 && start.checked_add(len).is_some_and(|e| e <= blob.len()) {
+                        if let Ok(raw) = decode_legacy_deflate_record(&blob[start..start + len], ent) {
+                            items.push((sha.clone(), raw));
+                        }
+                    }
+                }
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+                let (new_blob, new_idx) = build_bucket_v3(&items)?;
+                self.write_bucket_file(bucket, &new_blob, &new_idx, &manifest)?;
+            }
+            PackKind::Unknown => return Err("알 수 없는 pack 매직 — compact 할 수 없습니다".into()),
         }
         Ok(true)
     }
-}
-
-fn compact_bucket_bytes(old_blob: &[u8], old_idx: &BucketIndex) -> (Vec<u8>, BucketIndex) {
-    let mut new_blob = PACK_MAGIC.to_vec();
-    let mut new_live = BTreeMap::new();
-    for (sha, ent) in &old_idx.live {
-        if !record_is_valid_in_blob(old_blob, ent) {
-            continue;
-        }
-        let start = ent.offset as usize;
-        let rec_len = 5usize + ent.comp_len as usize;
-        let new_off = new_blob.len() as u64;
-        new_blob.extend_from_slice(&old_blob[start..start + rec_len]);
-        new_live.insert(
-            sha.clone(),
-            IndexEntry {
-                offset: new_off,
-                comp_len: ent.comp_len,
-                raw_sha: ent.raw_sha,
-            },
-        );
-    }
-    let total = new_live.len() as u64;
-    (
-        new_blob,
-        BucketIndex {
-            live: new_live,
-            total_records: total,
-            dead_records: 0,
-        },
-    )
 }
 
 fn ascii_decimal_digits(s: &str) -> String {
@@ -665,6 +1571,12 @@ mod tests {
         dir
     }
 
+    fn key_of(prefix: &str, n: u32) -> String {
+        let mut k = format!("{prefix}{n:062x}");
+        k.truncate(64);
+        k
+    }
+
     #[test]
     fn roundtrip_and_dynamic_file_future_injection() {
         let dir = mk_tmp("roundtrip");
@@ -687,7 +1599,6 @@ mod tests {
         let hit_val: Value = serde_json::from_slice(&hit_bytes).unwrap();
         assert!(hit_val.get("file").is_none());
 
-        // 양성: 기준일 20261219에서는 제2조만 future=true, file 은 첫 번째 키로 치환
         let (p1, n1) = inject_file_and_future_flags(hit_val.clone(), "new_name.xml", "20261219", false);
         assert_eq!(p1["file"], "new_name.xml");
         assert_eq!(p1.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
@@ -695,12 +1606,10 @@ mod tests {
         assert_eq!(p1["articles"][1]["future"], true);
         assert_eq!(n1, 1);
 
-        // 양성: 기준일 20270701로 바뀌면 캐시 재파싱 없이 future 가 제거됨
         let (p2, n2) = inject_file_and_future_flags(hit_val.clone(), "new_name.xml", "20270701", false);
         assert!(p2["articles"][1].get("future").is_none());
         assert_eq!(n2, 0);
 
-        // 양성: 빈 --date("") 일 때도 잔류 future 가 완전히 제거됨
         let mut with_stale_future = hit_val;
         with_stale_future["articles"][1]["future"] = Value::Bool(true);
         let (p3, n3) = inject_file_and_future_flags(with_stale_future, "new_name.xml", "", false);
@@ -718,15 +1627,17 @@ mod tests {
         store.put_batch(&[(sha.clone(), b"{\"id\":\"1\"}".to_vec())]).unwrap();
 
         let bpath = store.bucket_path(0x0f);
+        let ent = store.load_index(0x0f).live[&sha].clone();
         let mut bytes = fs::read(&bpath).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
+        let flip_pos = ent.offset as usize + ent.comp_len as usize - 1;
+        bytes[flip_pos] ^= 0xff;
         fs::write(&bpath, &bytes).unwrap();
-        assert!(store.get(&sha).is_none());
+        assert!(store.get(&sha).is_none(), "flipped payload byte must miss safely");
 
         // 파일 절단 시 구조 손상을 감지해 캐시 파일을 즉시 제거하고 None 반환
         fs::write(&bpath, &bytes[..3]).unwrap();
-        assert!(store.get(&sha).is_none());
+        let fresh = ParsePackStore::new(dir.clone());
+        assert!(fresh.get(&sha).is_none());
         assert!(!bpath.exists(), "truncated pack file must be quarantined/removed");
 
         let _ = fs::remove_dir_all(&dir);
@@ -762,9 +1673,10 @@ mod tests {
         store.put_batch(&[(sha.clone(), payload.clone())]).unwrap();
 
         let bpath = store.bucket_path(0xab);
+        let ent = store.load_index(0xab).live[&sha].clone();
         let mut raw = fs::read(&bpath).unwrap();
-        let last = raw.len() - 1;
-        raw[last] ^= 0xff;
+        let flip_pos = ent.offset as usize + ent.comp_len as usize - 1;
+        raw[flip_pos] ^= 0xff;
         fs::write(&bpath, &raw).unwrap();
         assert!(store.get(&sha).is_none(), "corrupted blob must miss");
 
@@ -774,7 +1686,7 @@ mod tests {
         assert_eq!(
             recovered.as_deref(),
             Some(payload.as_slice()),
-            "put_batch must self-heal a corrupted blob record even when raw_sha matches stale index"
+            "put_batch must self-heal a corrupted blob record"
         );
     }
 
@@ -787,9 +1699,7 @@ mod tests {
         let p_good = b"{\"id\":\"good\"}".to_vec();
         let p_bad = b"{\"id\":\"bad\"}".to_vec();
 
-        // 비정상 키는 조용히 건너뛰지 않고 오류로 거부한다(INV-05).
         assert!(store.put_batch(&[("not-hex".to_string(), p_good.clone())]).is_err());
-
         assert_eq!(
             store
                 .put_batch(&[(sha_good.clone(), p_good.clone()), (sha_bad.clone(), p_bad.clone())])
@@ -797,30 +1707,500 @@ mod tests {
             2
         );
 
-        // 읽기 전용 스토어는 쓰기·압축도 거부하고, 손상 조회 시 디스크 파일을 지우지 않는다.
         let ro = ParsePackStore::new_with_mode(dir.clone(), true);
         assert!(ro.put_batch(&[(sha_good.clone(), p_good.clone())]).is_err());
         assert!(ro.compact_bucket(0xab).is_err());
         assert_eq!(ro.get(&sha_good).as_deref(), Some(p_good.as_slice()));
 
-        // 두 번째 레코드 바이트만 손상시켰을 때 첫 번째 살아있는 형제 엔트리는 재기록·압축 뒤에도 보존되어야 한다.
+        // 단일 레코드(sha_bad)의 zstd 페이로드만 손상: 형제(sha_good) 조회·보존되어야 한다(BLK-6).
         let idx_before = store.load_index(0xab);
-        let bad_off = idx_before.live[&sha_bad].offset as usize;
+        let bad_ent = idx_before.live[&sha_bad].clone();
         let bpath = store.bucket_path(0xab);
         let mut blob = fs::read(&bpath).unwrap();
-        let flip_pos = bad_off + 5;
+        let flip_pos = bad_ent.offset as usize + bad_ent.comp_len as usize - 1;
         blob[flip_pos] ^= 0xff;
         fs::write(&bpath, &blob).unwrap();
 
         let fresh_reader = ParsePackStore::new(dir.clone());
-        assert!(fresh_reader.get(&sha_bad).is_none(), "damaged sibling must miss");
-        assert_eq!(fresh_reader.get(&sha_good).as_deref(), Some(p_good.as_slice()), "healthy sibling must remain intact");
+        assert!(fresh_reader.get(&sha_bad).is_none(), "damaged record must miss");
+        assert_eq!(fresh_reader.get(&sha_good).as_deref(), Some(p_good.as_slice()), "healthy sibling must remain readable");
 
-        // 손상된 형제만 재기록하면 자기치유 + compaction 후 두 엔트리 모두 정상 조회된다.
+        // 손상 레코드만 재기록하면 검증된 형제는 보존되고 두 엔트리 모두 정상 조회된다.
         assert_eq!(fresh_reader.put_batch(&[(sha_bad.clone(), p_bad.clone())]).unwrap(), 1);
-        assert_eq!(fresh_reader.get(&sha_good).as_deref(), Some(p_good.as_slice()));
+        assert_eq!(fresh_reader.get(&sha_good).as_deref(), Some(p_good.as_slice()), "sibling must be preserved on single-record repair");
         assert_eq!(fresh_reader.get(&sha_bad).as_deref(), Some(p_bad.as_slice()));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 구버전(CODEC_DEFLATE=1, KPK2 + 별도 .idx) 레코드로 Pack 파일·인덱스를 직접 조립한다(읽기 호환 시험용).
+    fn write_legacy_deflate_pack(dir: &Path, bucket: u8, entries: &[(&str, &[u8])]) {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        let mut blob = PACK_MAGIC_LEGACY.to_vec();
+        let mut idx = BucketIndex::default();
+        for (sha, raw) in entries {
+            let norm = parse_valid_sha64(sha).unwrap();
+            let raw_sha = sha256_bytes(raw);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(raw).unwrap();
+            let comp = enc.finish().unwrap();
+            let comp_len = u32::try_from(comp.len()).unwrap();
+            let offset = blob.len() as u64;
+            blob.push(CODEC_DEFLATE);
+            blob.extend_from_slice(&comp_len.to_le_bytes());
+            blob.extend_from_slice(&comp);
+            idx.live.insert(norm, IndexEntry { offset, comp_len, raw_sha });
+            idx.total_records += 1;
+        }
+        fs::write(dir.join(bucket_filename(bucket)), &blob).unwrap();
+        fs::write(dir.join(format!("b{bucket:02x}.idx")), idx.encode().unwrap()).unwrap();
+    }
+
+    fn decode_v3_header(rec: &[u8]) -> (u8, i32, u32, usize, usize, u64, [u8; 32], [u8; 32], u32) {
+        let codec = rec[0];
+        let level = rec[1] as i8 as i32;
+        let schema = rec[3] as u32;
+        let chunk_size = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+        let frame_count = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let orig_len = u64::from_le_bytes(rec[12..20].try_into().unwrap());
+        let mut raw_sha = [0u8; 32];
+        raw_sha.copy_from_slice(&rec[20..52]);
+        let mut key_sha = [0u8; 32];
+        key_sha.copy_from_slice(&rec[52..84]);
+        let checksum = u32::from_le_bytes(rec[84..88].try_into().unwrap());
+        (codec, level, schema, chunk_size, frame_count, orig_len, raw_sha, key_sha, checksum)
+    }
+
+    fn v3_chunk_spans(rec: &[u8]) -> Vec<(usize, usize)> {
+        let frame_count = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+        let mut pos = REC_HDR_LEN + frame_count * 4;
+        let mut spans = Vec::new();
+        for i in 0..frame_count {
+            let at = REC_HDR_LEN + i * 4;
+            let clen = u32::from_le_bytes(rec[at..at + 4].try_into().unwrap()) as usize;
+            spans.push((pos, pos + clen));
+            pos += clen;
+        }
+        spans
+    }
+
+    #[test]
+    fn zstd_self_describing_record_and_deflate_legacy_read_compat_positive_negative() {
+        let dir = mk_tmp("zstd_and_deflate");
+        let store = ParsePackStore::new(dir.clone());
+        let sha_new = "12".repeat(32);
+        let sha_old = "13".repeat(32);
+        let payload_new = serde_json::to_vec(&json!({"id": "new", "name": "새 zstd 기록", "text": "가나다라".repeat(50)})).unwrap();
+        let payload_old = serde_json::to_vec(&json!({"id": "old", "name": "구 deflate 기록", "text": "마바사".repeat(50)})).unwrap();
+
+        // 양성 1: 구버전 deflate(KPK2 + .idx) Pack 은 변경 없이 그대로 읽힌다.
+        write_legacy_deflate_pack(&dir, 0x13, &[(sha_old.as_str(), payload_old.as_slice())]);
+        let legacy_blob = fs::read(dir.join(bucket_filename(0x13))).unwrap();
+        assert_eq!(&legacy_blob[0..4], PACK_MAGIC_LEGACY);
+        let legacy_ent = store.load_index(0x13).live[&sha_old].clone();
+        assert_eq!(legacy_blob[legacy_ent.offset as usize], CODEC_DEFLATE);
+        assert_eq!(store.get(&sha_old).as_deref(), Some(payload_old.as_slice()));
+
+        // 양성 2: 신규 기록은 단일 KPK3 파일(자기서술형 헤더+footer index)과 CODEC_ZSTD 레코드로 쓰인다.
+        assert_eq!(store.put_batch(&[(sha_new.clone(), payload_new.clone())]).unwrap(), 1);
+        let new_file = fs::read(dir.join(bucket_filename(0x12))).unwrap();
+        assert_eq!(&new_file[0..4], PACK_MAGIC);
+        let hdr = parse_v3_pack_header(&new_file).expect("self-describing pack header must validate");
+        assert_eq!((hdr.codec, hdr.level, hdr.chunk_size), (CODEC_ZSTD, ZSTD_LEVEL, ZSTD_CHUNK_SIZE as u32));
+        assert!(!dir.join("b12.idx").exists(), "KPK3 must keep the index inside the single pack file");
+        let (records_area, idx12) = split_v3_file(&new_file).unwrap();
+        let ent_new = idx12.live[&sha_new].clone();
+        let rec = &records_area[ent_new.offset as usize..ent_new.offset as usize + ent_new.comp_len as usize];
+        let (codec, level, schema, chunk_size, frame_count, orig_len, raw_sha, key_sha, checksum) = decode_v3_header(rec);
+        assert_eq!(codec, CODEC_ZSTD);
+        assert_eq!(level, ZSTD_LEVEL);
+        assert_eq!(schema, PACK_SCHEMA_VER);
+        assert_eq!(chunk_size, ZSTD_CHUNK_SIZE);
+        assert_eq!(frame_count, 1);
+        assert_eq!(orig_len as usize, payload_new.len());
+        assert_eq!(raw_sha, sha256_bytes(&payload_new));
+        assert_eq!(key_sha, sha_hex_bytes(&sha_new).unwrap());
+        assert_eq!(checksum, crc32(&payload_new));
+        assert_eq!(store.get(&sha_new).as_deref(), Some(payload_new.as_slice()));
+
+        // 양성 3: legacy 버킷에 변경이 생기면 버킷 전체가 KPK3 로 무손실 이주하고 기존 레코드도 읽힌다.
+        let sha_old2 = "13".repeat(31) + "34";
+        let payload_old2 = b"{\"id\":\"old2\"}".to_vec();
+        assert_eq!(store.put_batch(&[(sha_old2.clone(), payload_old2.clone())]).unwrap(), 1);
+        let migrated_file = fs::read(dir.join(bucket_filename(0x13))).unwrap();
+        assert_eq!(&migrated_file[0..4], PACK_MAGIC, "legacy bucket must migrate to KPK3 on write");
+        assert!(!dir.join("b13.idx").exists());
+        let mixed = ParsePackStore::new(dir.clone());
+        assert_eq!(mixed.get(&sha_old).as_deref(), Some(payload_old.as_slice()), "legacy payload must survive lossless migration");
+        assert_eq!(mixed.get(&sha_old2).as_deref(), Some(payload_old2.as_slice()));
+        assert_eq!(mixed.put_batch(&[(sha_old2.clone(), payload_old2.clone())]).unwrap(), 0);
+
+        // 음성 1: 알 수 없는 코덱·손상된 zstd 페이로드·헤더 체크섬 변조는 패닉 없이 None(안전 Miss)이다.
+        let bad_dir = mk_tmp("zstd_bad_codec");
+        let bad_store = ParsePackStore::new(bad_dir.clone());
+        let sha_bad = "21".repeat(32);
+        bad_store.put_batch(&[(sha_bad.clone(), payload_new.clone())]).unwrap();
+        let bpath = bad_dir.join(bucket_filename(0x21));
+        let ent = bad_store.load_index(0x21).live[&sha_bad].clone();
+        let good_file = fs::read(&bpath).unwrap();
+        let mut unknown_codec = good_file.clone();
+        unknown_codec[ent.offset as usize] = 3;
+        fs::write(&bpath, &unknown_codec).unwrap();
+        let fresh1 = ParsePackStore::new(bad_dir.clone());
+        assert!(fresh1.get(&sha_bad).is_none(), "unknown codec must miss safely");
+        let mut corrupt = good_file.clone();
+        let last_pos = ent.offset as usize + ent.comp_len as usize - 1;
+        corrupt[last_pos] ^= 0xff;
+        fs::write(&bpath, &corrupt).unwrap();
+        let fresh2 = ParsePackStore::new(bad_dir.clone());
+        assert!(fresh2.get(&sha_bad).is_none(), "corrupt zstd payload must miss safely");
+        let mut bad_hdr = good_file.clone();
+        bad_hdr[12] ^= 0xff;
+        fs::write(&bpath, &bad_hdr).unwrap();
+        let fresh3 = ParsePackStore::new(bad_dir.clone());
+        assert!(fresh3.get(&sha_bad).is_none(), "bad pack header checksum must miss safely");
+
+        // 음성 2: 해제는 됐지만 원본 체크섬·SHA-256 이 헤더와 다른 레코드는 명시 오류로 거부된다.
+        let key = "21".repeat(32);
+        let (mut rec, _, _) = encode_record_with_chunk_size(&key, &payload_new, ZSTD_LEVEL, 16).unwrap();
+        let entry = IndexEntry { offset: 0, comp_len: rec.len() as u32, raw_sha: sha256_bytes(&payload_new) };
+        let key_sha = sha_hex_bytes(&key).unwrap();
+        assert_eq!(decode_v3_record(&rec, &key_sha, &entry).unwrap(), payload_new);
+        rec[84] ^= 0xff;
+        let hcrc = crc32(&rec[0..96]);
+        rec[96..100].copy_from_slice(&hcrc.to_le_bytes());
+        let err = decode_v3_record(&rec, &key_sha, &entry).unwrap_err();
+        assert!(err.contains("체크섬"), "checksum mismatch must be explicit: {err}");
+        let (mut rec2, _, _) = encode_record_with_chunk_size(&key, &payload_new, ZSTD_LEVEL, 16).unwrap();
+        let wrong_sha = sha256_bytes(b"other");
+        rec2[20..52].copy_from_slice(&wrong_sha);
+        let hcrc2 = crc32(&rec2[0..96]);
+        rec2[96..100].copy_from_slice(&hcrc2.to_le_bytes());
+        let entry2 = IndexEntry { offset: 0, comp_len: rec2.len() as u32, raw_sha: wrong_sha };
+        let err2 = decode_v3_record(&rec2, &key_sha, &entry2).unwrap_err();
+        assert!(err2.contains("SHA-256 해시 불일치"), "post-decompress hash mismatch must be explicit: {err2}");
+        // 음성 3: 요청 키와 다른 key_sha256 헤더도 거부된다.
+        let wrong_key = sha_hex_bytes(&"22".repeat(32)).unwrap();
+        let (rec3, _, _) = encode_record_with_chunk_size(&key, &payload_new, ZSTD_LEVEL, 16).unwrap();
+        let e3 = IndexEntry { offset: 0, comp_len: rec3.len() as u32, raw_sha: sha256_bytes(&payload_new) };
+        let err3 = decode_v3_record(&rec3, &wrong_key, &e3).unwrap_err();
+        assert!(err3.contains("키 해시"), "key hash mismatch must be explicit: {err3}");
+        // 음성 4: raw_len 과 프레임 수가 맞지 않는 악성 헤더는 디코딩 전에 거부된다.
+        let (mut rec4, _, _) = encode_record_with_chunk_size(&key, &payload_new, ZSTD_LEVEL, 16).unwrap();
+        rec4[12..20].copy_from_slice(&(MAX_DECOMP_RECORD_BYTES).to_le_bytes());
+        let hcrc4 = crc32(&rec4[0..96]);
+        rec4[96..100].copy_from_slice(&hcrc4.to_le_bytes());
+        let e4 = IndexEntry { offset: 0, comp_len: rec4.len() as u32, raw_sha: sha256_bytes(&payload_new) };
+        let err4 = decode_v3_record(&rec4, &key_sha, &e4).unwrap_err();
+        assert!(err4.contains("프레임 수 불일치"), "raw_len/frame_count mismatch must fail before allocation: {err4}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn zstd_chunk_boundaries_and_frame_order_are_deterministic_across_threads() {
+        let key = "a1".repeat(32);
+        let key_sha = sha_hex_bytes(&key).unwrap();
+        // 청크 경계: 10바이트를 4바이트 청크로 나누면 [4,4,2] 3개 독립 zstd 프레임이다.
+        let raw: Vec<u8> = b"0123456789".to_vec();
+        let (rec, rec_len, sha) = encode_record_with_chunk_size(&key, &raw, ZSTD_LEVEL, 4).unwrap();
+        assert_eq!(rec.len() as u32, rec_len);
+        let (codec, level, schema, chunk_size, frame_count, orig_len, raw_sha, hdr_key, _) = decode_v3_header(&rec);
+        assert_eq!((codec, level, schema, chunk_size, frame_count, orig_len), (CODEC_ZSTD, ZSTD_LEVEL, PACK_SCHEMA_VER, 4, 3, 10));
+        assert_eq!(raw_sha, sha);
+        assert_eq!(hdr_key, key_sha);
+        let spans = v3_chunk_spans(&rec);
+        assert_eq!(spans.len(), 3);
+        for (i, &(s, e)) in spans.iter().enumerate() {
+            assert_eq!(&rec[s..s + 4], &ZSTD_FRAME_MAGIC, "chunk {i} must start with its own zstd frame");
+            let mut dec = zstd::stream::read::Decoder::new(&rec[s..e]).unwrap();
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            let expect = &raw[i * 4..(i * 4 + 4).min(raw.len())];
+            assert_eq!(out, expect, "chunk {i} boundary mismatch");
+        }
+        let entry = IndexEntry { offset: 0, comp_len: rec.len() as u32, raw_sha: sha };
+        assert_eq!(decode_v3_record(&rec, &key_sha, &entry).unwrap(), raw);
+
+        // 2MiB 상수 경계: 2*ZSTD_CHUNK_SIZE+12345 입력은 정확히 [chunk, chunk, 12345] 3프레임으로 나뉜다.
+        let big_len = 2 * ZSTD_CHUNK_SIZE + 12345;
+        let mut big = vec![0u8; big_len];
+        for (i, slot) in big.iter_mut().enumerate() {
+            *slot = (i % 251) as u8;
+        }
+        let (big_rec, _, big_sha) = encode_record_with_chunk_size(&key, &big, ZSTD_LEVEL, ZSTD_CHUNK_SIZE).unwrap();
+        let (_, _, _, b_cs, b_fc, b_ol, _, _, _) = decode_v3_header(&big_rec);
+        assert_eq!((b_cs, b_fc, b_ol), (ZSTD_CHUNK_SIZE, 3, big_len as u64));
+        let big_spans = v3_chunk_spans(&big_rec);
+        let frame_raw_lens: Vec<usize> = big_spans
+            .iter()
+            .map(|&(s, e)| {
+                let mut dec = zstd::stream::read::Decoder::new(&big_rec[s..e]).unwrap();
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out).unwrap();
+                out.len()
+            })
+            .collect();
+        assert_eq!(frame_raw_lens, vec![ZSTD_CHUNK_SIZE, ZSTD_CHUNK_SIZE, 12345]);
+        let big_entry = IndexEntry { offset: 0, comp_len: big_rec.len() as u32, raw_sha: big_sha };
+        assert_eq!(decode_v3_record(&big_rec, &key_sha, &big_entry).unwrap(), big);
+
+        // 결정론: 스레드 수 1 vs 4 vs 8 과 기본 풀에서 전부 바이트 동일한 레코드가 나온다.
+        let mid: Vec<u8> = (0..200_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()
+            .install(|| encode_record_with_chunk_size(&key, &mid, ZSTD_LEVEL, 4096).unwrap());
+        let four = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap()
+            .install(|| encode_record_with_chunk_size(&key, &mid, ZSTD_LEVEL, 4096).unwrap());
+        let many = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap()
+            .install(|| encode_record_with_chunk_size(&key, &mid, ZSTD_LEVEL, 4096).unwrap());
+        assert_eq!(one.0, four.0, "thread count must not change record bytes");
+        assert_eq!(one.0, many.0, "thread count must not change record bytes");
+        assert_eq!(one.1, four.1);
+        assert_eq!(one.2, four.2);
+        // 프레임 순서 결정론: 청크를 역순으로 압축 완료해도 정방향 인덱스로 조립하면 같은 바이트다.
+        let chunks: Vec<&[u8]> = mid.chunks(4096).collect();
+        let mut comps: Vec<Option<Vec<u8>>> = vec![None; chunks.len()];
+        for idx in (0..chunks.len()).rev() {
+            let mut comp = new_compressor(ZSTD_LEVEL).unwrap();
+            comps[idx] = Some(comp.compress(chunks[idx]).unwrap());
+        }
+        let comps: Vec<Vec<u8>> = comps.into_iter().map(Option::unwrap).collect();
+        let spans = v3_chunk_spans(&one.0);
+        for (i, &(s, e)) in spans.iter().enumerate() {
+            assert_eq!(&one.0[s..e], comps[i].as_slice(), "frame {i} must be the chunk-{i} compressed bytes in order");
+        }
+        // 평탄 병렬: 여러 레코드를 한 번에 압축해도 레코드별 단일 압축과 바이트가 같다.
+        let raws: Vec<Vec<u8>> = (0..7u32).map(|i| mid[..(10_000 + i as usize * 777).min(mid.len())].to_vec()).collect();
+        let keys: Vec<String> = (0..7u32).map(|i| key_of("ab", i)).collect();
+        let inputs: Vec<(&str, &[u8])> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), raws[i].as_slice())).collect();
+        let flat = encode_records_flat(&inputs, ZSTD_LEVEL, 4096).unwrap();
+        for (i, flat_rec) in flat.iter().enumerate() {
+            let solo = encode_record_with_chunk_size(&keys[i], &raws[i], ZSTD_LEVEL, 4096).unwrap();
+            assert_eq!(&flat_rec.0, &solo.0, "flat parallel record {i} must match solo encoding");
+        }
+    }
+
+    #[test]
+    fn compaction_threshold_29_30_31_and_overwrite_respects_dead_ratio_gate() {
+        let mk = |total: u64, dead: u64| BucketIndex { live: BTreeMap::new(), total_records: total, dead_records: dead };
+        assert!(!mk(100, 29).needs_compaction());
+        assert!(!mk(100, 30).needs_compaction());
+        assert!(mk(100, 31).needs_compaction());
+        assert!(!mk(15, 15).needs_compaction());
+        assert!(mk(16, 5).needs_compaction());
+
+        let dir = mk_tmp("compact_gate");
+        let store = ParsePackStore::new(dir.clone());
+        let keys: Vec<String> = (0u32..100).map(|i| key_of("00", i)).collect();
+        let entries: Vec<(String, Vec<u8>)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("{{\"v\":\"{i}\"}}\n").into_bytes()))
+            .collect();
+        assert_eq!(store.put_batch(&entries).unwrap(), 100);
+        assert_eq!(store.load_index(0x00).total_records, 100);
+        let blob_before = fs::read(dir.join("b00.pack")).unwrap().len();
+
+        for i in 0..42usize {
+            let v = format!("{{\"v\":\"new-{i}\"}}\n").into_bytes();
+            assert_eq!(store.put_batch(&[(keys[i].clone(), v)]).unwrap(), 1);
+        }
+        let ix = store.load_index(0x00);
+        assert_eq!((ix.total_records, ix.dead_records), (142, 42), "overwrite below 30% must not compact");
+        assert!(fs::read(dir.join("b00.pack")).unwrap().len() > blob_before, "dead records remain appended");
+        assert_eq!(store.get(&keys[41]).unwrap(), b"{\"v\":\"new-41\"}\n".to_vec());
+        assert_eq!(store.get(&keys[42]).unwrap(), b"{\"v\":\"42\"}\n".to_vec());
+
+        let v43 = b"{\"v\":\"new-42\"}\n".to_vec();
+        assert_eq!(store.put_batch(&[(keys[42].clone(), v43.clone())]).unwrap(), 1);
+        let ix2 = store.load_index(0x00);
+        assert_eq!((ix2.total_records, ix2.dead_records), (100, 0), "dead ratio > 30% must compact");
+        assert_eq!(store.get(&keys[42]).unwrap(), v43);
+        assert_eq!(store.get(&keys[0]).unwrap(), b"{\"v\":\"new-0\"}\n".to_vec());
+        assert_eq!(store.get(&keys[99]).unwrap(), b"{\"v\":\"99\"}\n".to_vec());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_dir(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut entries: Vec<_> = fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_file() {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                out.insert(name, fs::read(&p).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn resume_after_mid_failure_and_partial_buckets_is_byte_identical_to_full_build() {
+        let entries: Vec<(String, Vec<u8>)> = (0u32..96)
+            .map(|k| {
+                let key = format!("{:02x}{:02x}{:060x}", k & 0xff, k & 0xff, k);
+                let body = format!("{{\"k\":{k},\"text\":\"resume-{}\"}}\n", "가나".repeat(20)).into_bytes();
+                (key, body)
+            })
+            .collect();
+        // 기준: 한 번에 전부 기록한 콜드 전체 빌드.
+        let ref_dir = mk_tmp("resume_ref");
+        let ref_store = ParsePackStore::new(ref_dir.clone());
+        assert_eq!(ref_store.put_batch(&entries).unwrap(), entries.len());
+        let ref_snap = snapshot_dir(&ref_dir);
+        assert!(ref_snap.contains_key(MANIFEST_FILE));
+        assert!(ref_snap.keys().all(|n| !n.ends_with(".idx")), "single-file pack must not leave .idx files");
+
+        // 재개: 먼저 앞쪽 32버킷(entries 0..32)을 완료한 뒤, 중간 실패를 주입한다.
+        let res_dir = mk_tmp("resume_partial");
+        let res_store = ParsePackStore::new(res_dir.clone());
+        let first = &entries[..32];
+        assert_eq!(res_store.put_batch(first).unwrap(), 32);
+        let manifest_before: Value = serde_json::from_slice(&fs::read(res_dir.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(manifest_before["buckets"].as_object().unwrap().len(), 32, "completed buckets must be in manifest");
+
+        // (1) 완료 버킷 0x03 은 손대지 않고 메타데이터가 유지돼야 한다(재실행 시 건너뜀 검증).
+        let untouched_before = fs::metadata(res_dir.join("b03.pack")).unwrap();
+        let untouched_mtime = untouched_before.modified().unwrap();
+        #[cfg(unix)]
+        let untouched_ino = {
+            use std::os::unix::fs::MetadataExt;
+            untouched_before.ino()
+        };
+
+        // (2) 부분 기록 시뮬레이션 A: 매니페스트에 없는 KPK3 버킷 0x20 은 파일이 반쯤 있어도 완료로 인정하면 안 된다.
+        let ref_b20 = fs::read(ref_dir.join("b20.pack")).unwrap();
+        fs::write(res_dir.join("b20.pack"), &ref_b20[..ref_b20.len() / 2]).unwrap();
+        // (3) 부분 기록 시뮬레이션 B: 매니페스트에 있는 완료 버킷 0x05 의 바이트를 훼손(해시 불일치)한다.
+        let mut b05 = fs::read(res_dir.join("b05.pack")).unwrap();
+        let l = b05.len() - 1;
+        b05[l] ^= 0xff;
+        fs::write(res_dir.join("b05.pack"), &b05).unwrap();
+        // (4) 임시 파일 잔재(중단된 tmp)도 재개 쓰기가 방해받지 않아야 한다.
+        fs::write(res_dir.join("b20.pack.999999.0.123.tmp"), b"partial-tmp").unwrap();
+
+        let written = res_store.put_batch(&entries).unwrap();
+        assert_eq!(
+            written,
+            entries.len() - 32 + 1,
+            "only incomplete(0x20) and damaged(0x05) buckets should be rewritten"
+        );
+        fs::remove_file(res_dir.join("b20.pack.999999.0.123.tmp")).unwrap();
+        let res_snap = snapshot_dir(&res_dir);
+        assert_eq!(
+            res_snap.keys().collect::<Vec<_>>(),
+            ref_snap.keys().collect::<Vec<_>>(),
+            "resume file set must match cold full build"
+        );
+        for (name, bytes) in &ref_snap {
+            assert_eq!(res_snap.get(name), Some(bytes), "resumed bucket file {name} must be byte-identical to full build");
+        }
+        // 완료 버킷 0x03 은 재작성되지 않았다(mtime·ino 동일 → 무변경 구간 재압축·재스캔 없음, O(Δ)).
+        let untouched_after = fs::metadata(res_dir.join("b03.pack")).unwrap();
+        assert_eq!(untouched_mtime, untouched_after.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(untouched_ino, untouched_after.ino());
+        }
+
+        // 전체 재실행은 변경이 없으므로 기록 0건이고 파일을 다시 쓰지 않는다.
+        let before_noop = fs::metadata(res_dir.join("b20.pack")).unwrap().modified().unwrap();
+        assert_eq!(res_store.put_batch(&entries).unwrap(), 0);
+        let after_noop = fs::metadata(res_dir.join("b20.pack")).unwrap().modified().unwrap();
+        assert_eq!(before_noop, after_noop, "no-op rerun must not rewrite bucket files");
+
+        let _ = fs::remove_dir_all(&ref_dir);
+        let _ = fs::remove_dir_all(&res_dir);
+    }
+
+    #[test]
+    fn perf_271_cold_vs_single_bucket_incremental_and_chunk_parallel_measurement() {
+        use std::time::Instant;
+        let dir = mk_tmp("perf_271");
+        let store = ParsePackStore::new(dir.clone());
+        // 64버킷 × 4레코드 × 64KiB = 256레코드(약 16MiB 원문).
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for b in 0u32..64 {
+            for j in 0u32..4 {
+                let key = format!("{:02x}{:02x}{:060x}", b, j, b * 10 + j);
+                let mut v = Vec::with_capacity(64 * 1024);
+                let seed = (b * 131 + j * 17) as u8;
+                for i in 0..(64 * 1024) {
+                    v.push(((i as u32 * 31 + seed as u32) % 251) as u8);
+                }
+                entries.push((key, v));
+            }
+        }
+        let cold_t = Instant::now();
+        assert_eq!(store.put_batch(&entries).unwrap(), entries.len());
+        let cold_ms = cold_t.elapsed().as_secs_f64() * 1000.0;
+
+        // 1버킷(레코드 1개) 증분 갱신: 바뀐 버킷만 다시 쓰고 나머지는 건드리지 않는다.
+        let mut changed = entries[42].1.clone();
+        changed[0] ^= 0xff;
+        let incr_key = entries[42].0.clone();
+        let untouched_mtime = fs::metadata(dir.join("b3f.pack")).unwrap().modified().unwrap();
+        let incr_t = Instant::now();
+        assert_eq!(store.put_batch(&[(incr_key.clone(), changed.clone())]).unwrap(), 1);
+        let incr_ms = incr_t.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(store.get(&incr_key).unwrap(), changed);
+        assert_eq!(fs::metadata(dir.join("b3f.pack")).unwrap().modified().unwrap(), untouched_mtime);
+        // 재실행 0건(무변경 구간 재압축·재쓰기 없음).
+        let mut entries_updated = entries.clone();
+        entries_updated[42].1 = changed.clone();
+        let noop_t = Instant::now();
+        assert_eq!(store.put_batch(&entries_updated).unwrap(), 0);
+        let noop_ms = noop_t.elapsed().as_secs_f64() * 1000.0;
+
+        // 1버킷 큰 기록(32MiB = 2MiB 청크 16개) 평탄 병렬 압축: 1스레드 vs 4스레드 시간과 바이트 동일성.
+        let mut big = Vec::with_capacity(32 * 1024 * 1024);
+        for i in 0..(32 * 1024 * 1024usize) {
+            big.push(((i * 2654435761usize >> 13) & 0xff) as u8);
+        }
+        let big_key = "77".repeat(32);
+        let inputs: Vec<(&str, &[u8])> = vec![(big_key.as_str(), big.as_slice())];
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let t1 = Instant::now();
+        let enc1 = pool1.install(|| encode_records_flat(&inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE).unwrap());
+        let ms1 = t1.elapsed().as_secs_f64() * 1000.0;
+        let t4 = Instant::now();
+        let enc4 = pool4.install(|| encode_records_flat(&inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE).unwrap());
+        let ms4 = t4.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(enc1[0].0, enc4[0].0, "chunk-parallel output must be byte-identical to single-thread output");
+        let speedup = if ms4 > 0.0 { ms1 / ms4 } else { 0.0 };
+
+        // 1버킷 다중 레코드(32 × 1MiB) 평탄 병렬: 1스레드 vs 4스레드.
+        let recs: Vec<Vec<u8>> = (0..32u32)
+            .map(|k| {
+                let mut v = Vec::with_capacity(1024 * 1024);
+                for i in 0..(1024 * 1024usize) {
+                    v.push((((i as u32).wrapping_mul(31).wrapping_add(k * 7)) % 251) as u8);
+                }
+                v
+            })
+            .collect();
+        let keys: Vec<String> = (0..32u32).map(|k| format!("78{:062x}", k)).collect();
+        let multi_inputs: Vec<(&str, &[u8])> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), recs[i].as_slice())).collect();
+        let tm1 = Instant::now();
+        let men1 = pool1.install(|| encode_records_flat(&multi_inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE).unwrap());
+        let mms1 = tm1.elapsed().as_secs_f64() * 1000.0;
+        let tm4 = Instant::now();
+        let men4 = pool4.install(|| encode_records_flat(&multi_inputs, ZSTD_LEVEL, ZSTD_CHUNK_SIZE).unwrap());
+        let mms4 = tm4.elapsed().as_secs_f64() * 1000.0;
+        for i in 0..men1.len() {
+            assert_eq!(men1[i].0, men4[i].0);
+        }
+        let mspeed = if mms4 > 0.0 { mms1 / mms4 } else { 0.0 };
+        println!(
+            "[271-perf] cold_full_256rec_16MiB_ms={cold_ms:.3} single_bucket_incremental_ms={incr_ms:.3} noop_rerun_ms={noop_ms:.3} | 32MiB_1rec_(16x2MiB_chunks)_1t_ms={ms1:.3} 4t_ms={ms4:.3} speedup={speedup:.2}x | 32x1MiB_1bucket_1t_ms={mms1:.3} 4t_ms={mms4:.3} speedup={mspeed:.2}x threads={}", rayon::current_num_threads()
+        );
+        assert!(cold_ms > 0.0 && incr_ms >= 0.0);
+        assert!(ms1 > 0.0 && mms1 > 0.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

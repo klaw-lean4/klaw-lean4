@@ -942,8 +942,12 @@ struct SliceCkpt {
 struct FileMetaGuardSerial {
     size: u64,
     mtime_ns: u64,
+    #[serde(default)]
     ctime_ns: u64,
+    #[serde(default)]
     ino: u64,
+    #[serde(default)]
+    dev: u64,
 }
 
 impl From<FileMetaGuard> for FileMetaGuardSerial {
@@ -953,6 +957,7 @@ impl From<FileMetaGuard> for FileMetaGuardSerial {
             mtime_ns: g.mtime_ns,
             ctime_ns: g.ctime_ns,
             ino: g.ino,
+            dev: g.dev,
         }
     }
 }
@@ -964,6 +969,7 @@ impl From<FileMetaGuardSerial> for FileMetaGuard {
             mtime_ns: g.mtime_ns,
             ctime_ns: g.ctime_ns,
             ino: g.ino,
+            dev: g.dev,
         }
     }
 }
@@ -1072,6 +1078,13 @@ pub struct StageCkptRuntime {
     skipped_set: BTreeSet<String>,
     invalidated_state_once: bool,
     new_stages: BTreeMap<String, StageRecord>,
+}
+
+impl StageCkptRuntime {
+    /// 이번 실행에서 기록(실행 완료·검증 스킵 복원 포함)된 단계 레코드가 있는지(BLK-8 단계별 flush 게이트).
+    pub fn has_recorded_stages(&self) -> bool {
+        !self.new_stages.is_empty()
+    }
 }
 
 impl Default for StageCkptRuntime {
@@ -1482,7 +1495,8 @@ pub fn init_runtime(b: &mut Build) {
     all_in.extend(b.detc_files.iter().cloned());
     all_in.extend(b.trty_files.iter().cloned());
 
-    let prev_slice = if b.a.incremental && !b.prev_incomplete {
+    // BLK-8: 이전 빌드가 중간 실패(prev_incomplete)여도 매니페스트에 남은 슬라이스는 해시 검증 후 재사용한다.
+    let prev_slice = if b.a.incremental {
         load_manifest_warn(&cd).and_then(|mut m| m.slices.remove(&sk))
     } else {
         None
@@ -1563,7 +1577,9 @@ fn parents_skipped(b: &Build, stage: &str) -> bool {
 
 /// 단계 실행 전 체크포인트 스킵 가능 여부를 검사하고, 적중 시 `Build` 인메모리 상태를 복원한다.
 pub fn try_skip_stage(b: &mut Build, stage: &str) -> R<bool> {
-    if !b.ckpt.enabled || !b.a.incremental || b.prev_incomplete {
+    // BLK-8: prev_incomplete 여부는 게이트로 쓰지 않는다. 단계 서명·부모 스킵·산출물 해시 검증을
+    // 모두 통과한 단계만 건너뛰므로 미완성·부분 기록이 안전하게 걸러진다.
+    if !b.ckpt.enabled || !b.a.incremental {
         return Ok(false);
     }
     let Some(want_sig) = b.stage_sigs.sig_for_stage(stage) else {
@@ -2871,7 +2887,7 @@ fn flush_slice_to_manifest_locked(
 }
 
 pub fn any_emit_tables_sem_may_skip(b: &Build) -> bool {
-    if !b.ckpt.enabled || !b.a.incremental || b.prev_incomplete {
+    if !b.ckpt.enabled || !b.a.incremental {
         return false;
     }
     let Some(sl) = b.ckpt.prev_slice.as_ref() else {

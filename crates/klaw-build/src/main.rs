@@ -1964,7 +1964,6 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
     let want: HashMap<String, String> = wanted.iter().map(|x| (norm_key(x), x.clone())).collect();
     let mut out: HashMap<String, String> = HashMap::new();
     for part in path.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let table_mtime = fs::metadata(part).and_then(|m| m.modified()).ok();
         let raw = match fs::read_to_string(part) {
             Ok(r) => r,
             Err(x) => {
@@ -2016,34 +2015,35 @@ fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, Strin
                     }
                     let saved_ct = mv.get("ctime_ns").and_then(|x| x.as_u64()).unwrap_or(0);
                     let saved_ino = mv.get("ino").and_then(|x| x.as_u64()).unwrap_or(0);
-                    // Unix/Windows 에서는 4축(size·mtime·ctime·ino/file_index)이 모두 0 이 아니고
+                    let saved_dev = mv.get("dev").and_then(|x| x.as_u64()).unwrap_or(0);
+                    // Unix/Windows 에서는 5축(size·mtime·ctime/ChangeTime·ino/file_index·dev/volume)이 모두 0 이 아니고
                     // 현재 값과 일치할 때만 저장 해시를 재사용한다. 구 형식 행의 0·누락 축을
-                    // 와일드카드로 두면 같은 크기·mtime 보존 교체가 낡은 해시를 재사용하게 된다(#1016 2차).
+                    // 와일드카드로 두면 같은 크기·mtime 보존 교체가 낡은 해시를 재사용하게 된다(#1016 2차, B5).
                     if cfg!(any(unix, windows)) {
-                        if saved_ct == 0 || saved_ino == 0 {
+                        if saved_ct == 0 || saved_ino == 0 || saved_dev == 0 {
                             continue;
                         }
                         let Some(cur_g) = file_meta_guard(orig) else { continue };
-                        if cur_g.ctime_ns != saved_ct || cur_g.ino != saved_ino {
+                        if cur_g.ctime_ns != saved_ct
+                            || cur_g.ino != saved_ino
+                            || cur_g.dev != saved_dev
+                        {
                             continue;
                         }
-                    } else if saved_ct > 0 || saved_ino > 0 {
+                    } else if saved_ct > 0 || saved_ino > 0 || saved_dev > 0 {
                         let Some(cur_g) = file_meta_guard(orig) else { continue };
                         if (saved_ct > 0 && cur_g.ctime_ns != saved_ct)
                             || (saved_ino > 0 && cur_g.ino != saved_ino)
+                            || (saved_dev > 0 && cur_g.dev != saved_dev)
                         {
                             continue;
                         }
                     }
                 }
                 None => {
-                    // 대조표 파일과 같거나 나중에 수정된 원문 XML 은 옛 해시를 쓰지 않고 다시 해시하게 한다 (#865).
-                    // 같은 틱에 다시 쓰였거나 시각이 보존된 파일도 낡은 해시를 재사용하지 않는다 (#876).
-                    if let (Some(tm), Ok(fm)) = (table_mtime, fs::metadata(orig).and_then(|m| m.modified())) {
-                        if fm >= tm {
-                            continue;
-                        }
-                    }
+                    // files_meta 행이 없는 원문은 크기·변경 시각을 대조할 근거가 없으므로 옛 해시를 쓰지 않고
+                    // 다시 해시한다(fail-closed, #1016 1차 B5: 크기가 달라진 파일에도 옛 해시가 통과하던 결함).
+                    continue;
                 }
             }
             let h = h.to_ascii_lowercase();
@@ -2078,6 +2078,8 @@ struct FileMetaGuard {
     ctime_ns: u64,
     #[serde(default)]
     ino: u64,
+    #[serde(default)]
+    dev: u64,
 }
 
 fn file_meta_guard(path: &str) -> Option<FileMetaGuard> {
@@ -2093,16 +2095,15 @@ fn file_meta_guard(path: &str) -> Option<FileMetaGuard> {
         return None;
     }
     #[cfg(unix)]
-    let (ctime_ns, ino) = {
+    let (ctime_ns, ino, dev) = {
         use std::os::unix::fs::MetadataExt;
         let c_ns = (md.ctime() as u128)
             .saturating_mul(1_000_000_000)
             .saturating_add(md.ctime_nsec().max(0) as u128);
-        (u64::try_from(c_ns).unwrap_or(0), md.ino())
+        (u64::try_from(c_ns).unwrap_or(0), md.ino(), md.dev())
     };
     #[cfg(windows)]
-    let (ctime_ns, ino) = {
-        use std::os::windows::fs::MetadataExt;
+    let (ctime_ns, ino, dev) = {
         use std::os::windows::io::AsRawHandle;
         #[repr(C)]
         struct ByHandleFileInfo {
@@ -2117,40 +2118,70 @@ fn file_meta_guard(path: &str) -> Option<FileMetaGuard> {
             n_file_index_high: u32,
             n_file_index_low: u32,
         }
+        #[repr(C)]
+        struct FileBasicInfo {
+            creation_time: i64,
+            last_access_time: i64,
+            last_write_time: i64,
+            change_time: i64,
+            file_attributes: u32,
+            _pad: u32,
+        }
         extern "system" {
             fn GetFileInformationByHandle(
                 h_file: *mut std::ffi::c_void,
                 info: *mut ByHandleFileInfo,
             ) -> i32;
+            fn GetFileInformationByHandleEx(
+                h_file: *mut std::ffi::c_void,
+                info_class: i32,
+                info: *mut std::ffi::c_void,
+                size: u32,
+            ) -> i32;
         }
-        let c_ns = md.creation_time().saturating_mul(100);
-        let f_idx = File::open(path)
-            .ok()
-            .and_then(|f| {
-                let mut info = std::mem::MaybeUninit::<ByHandleFileInfo>::zeroed();
-                let ok = unsafe {
-                    GetFileInformationByHandle(
-                        f.as_raw_handle() as *mut std::ffi::c_void,
-                        info.as_mut_ptr(),
-                    )
-                };
-                if ok != 0 {
-                    let info = unsafe { info.assume_init() };
-                    Some(((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64))
-                } else {
-                    None
+        // FILE_INFO_BY_HANDLE_CLASS::FileBasicInfo == 0.
+        const FILE_BASIC_INFO_CLASS: i32 = 0;
+        let mut c_ns = 0u64;
+        let mut f_idx = 0u64;
+        let mut volume = 0u64;
+        if let Ok(f) = File::open(path) {
+            let h = f.as_raw_handle() as *mut std::ffi::c_void;
+            let mut info = std::mem::MaybeUninit::<ByHandleFileInfo>::zeroed();
+            let ok = unsafe { GetFileInformationByHandle(h, info.as_mut_ptr()) };
+            if ok != 0 {
+                let info = unsafe { info.assume_init() };
+                volume = info.dw_volume_serial_number as u64;
+                f_idx = ((info.n_file_index_high as u64) << 32) | info.n_file_index_low as u64;
+            }
+            // B5: creation_time 은 제자리 수정에 불변이라 Unix ctime 상당 축이 못 된다.
+            // NTFS ChangeTime(FileBasicInfo)을 쓴다 — 내용·메타 변경 시 갱신된다.
+            let mut basic = std::mem::MaybeUninit::<FileBasicInfo>::zeroed();
+            let ok2 = unsafe {
+                GetFileInformationByHandleEx(
+                    h,
+                    FILE_BASIC_INFO_CLASS,
+                    basic.as_mut_ptr() as *mut std::ffi::c_void,
+                    std::mem::size_of::<FileBasicInfo>() as u32,
+                )
+            };
+            if ok2 != 0 {
+                let basic = unsafe { basic.assume_init() };
+                if basic.change_time > 0 {
+                    // FILETIME/ChangeTime: 100ns 단위 since 1601.
+                    c_ns = (basic.change_time as u64).saturating_mul(100);
                 }
-            })
-            .unwrap_or(0);
-        (c_ns, f_idx)
+            }
+        }
+        (c_ns, f_idx, volume)
     };
     #[cfg(not(any(unix, windows)))]
-    let (ctime_ns, ino) = (0u64, 0u64);
+    let (ctime_ns, ino, dev) = (0u64, 0u64, 0u64);
     Some(FileMetaGuard {
         size: md.len(),
         mtime_ns,
         ctime_ns,
         ino,
+        dev,
     })
 }
 
@@ -2166,11 +2197,15 @@ fn meta_guard_matches(pm: &FileMetaGuard, cm: &FileMetaGuard) -> bool {
         if pm.ino == 0 || cm.ino == 0 || pm.ino != cm.ino {
             return false;
         }
+        if pm.dev == 0 || cm.dev == 0 || pm.dev != cm.dev {
+            return false;
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
         if (pm.ctime_ns > 0 && pm.ctime_ns != cm.ctime_ns)
             || (pm.ino > 0 && pm.ino != cm.ino)
+            || (pm.dev > 0 && pm.dev != cm.dev)
         {
             return false;
         }
@@ -3598,22 +3633,31 @@ fn flush_pack_pending(
     pending: &mut Vec<(String, Vec<u8>)>,
     pending_bytes: &mut usize,
     label: &str,
-) {
+) -> R<()> {
     if pending.is_empty() {
-        return;
+        return Ok(());
     }
     let n = pending.len();
-    if let Some(st) = store {
-        if let Err(err) = st.put_batch(pending) {
-            eprintln!("[주의] {label} Pack 배치 기록 실패 ({n}건): {err}");
-        }
-    }
+    // BLK-6: Pack 기록 실패를 경고만 남기고 삼키지 않는다. 호출부가 빌드 오류로 올려 재개·재시도를 드러낸다.
+    let res = match store {
+        Some(st) => st
+            .put_batch(pending)
+            .map(|_| ())
+            .map_err(|err| format!("{label} Pack 배치 기록 실패 ({n}건): {err}")),
+        None => Ok(()),
+    };
     pending.clear();
     *pending_bytes = 0;
+    res
 }
 
 fn pack_pending_should_flush(pending: &[(String, Vec<u8>)], pending_bytes: usize) -> bool {
     pending.len() >= PACK_PENDING_MAX_ENTRIES || pending_bytes >= PACK_PENDING_MAX_BYTES
+}
+
+/// legacy `.pkl` 문맥 캐시 적중을 ctx_pack 으로 수집했을 때 stdout 에 남길 명시적 이주 마커 (#248 A14).
+fn legacy_pkl_migration_marker(migrated: usize) -> Option<String> {
+    (migrated > 0).then(|| format!("[1 parse] legacy .pkl → ctx_pack 이주: {migrated}건"))
 }
 
 fn stage_parse(b: &mut Build) -> R<bool> {
@@ -3943,6 +3987,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
         parse_pack::ParsePackStore::new_with_mode(dir, b.a.parse_cache_readonly)
     });
+    // legacy .pkl 문맥 캐시 적중이 ctx_pack 으로 조용히 이주되지 않도록 이주 건수를 명시 로그로 남긴다 (#248 A14).
+    if ctx_pack.is_some() {
+        if let Some(msg) = legacy_pkl_migration_marker(pkl_migrated_shas.len()) {
+            println!("{msg}");
+        }
+    }
     if raw_pack.is_some() || ctx_pack.is_some() {
         let need_sha: Vec<String> = all_files
             .iter()
@@ -4160,7 +4210,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             &mut ctx_pack_pending,
             &mut ctx_pack_pending_bytes,
             "parse_ctx",
-        );
+        )?;
     }
     let mut n_disambiguated: usize = 0;
     for (i, f) in all_files.iter().enumerate() {
@@ -4205,7 +4255,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                                 &mut raw_pack_pending,
                                 &mut raw_pack_pending_bytes,
                                 "parse_raw",
-                            );
+                            )?;
                         }
                     }
                     if (*is_ctx || raw_pack_allowed) && ctx_pack.is_some() && !pkl_migrated_shas.contains(sha) {
@@ -4220,7 +4270,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                                 &mut ctx_pack_pending,
                                 &mut ctx_pack_pending_bytes,
                                 "parse_ctx",
-                            );
+                            )?;
                         }
                     }
                 }
@@ -4352,13 +4402,13 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             &mut raw_pack_pending,
             &mut raw_pack_pending_bytes,
             "parse_raw",
-        );
+        )?;
         flush_pack_pending(
             ctx_pack.as_ref(),
             &mut ctx_pack_pending,
             &mut ctx_pack_pending_bytes,
             "parse_ctx",
-        );
+        )?;
     }
     if n_disambiguated > 0 {
         println!("[1 parse] kind 충돌로 ID 분리 {n_disambiguated}건");
@@ -6201,8 +6251,8 @@ fn stage_state(b: &mut Build) -> R<bool> {
                     }
                     buf.push_str(&q(k));
                     buf.push_str(&format!(
-                        ": {{\"size\": {}, \"mtime_ns\": {}, \"ctime_ns\": {}, \"ino\": {}}}",
-                        g.size, g.mtime_ns, g.ctime_ns, g.ino
+                        ": {{\"size\": {}, \"mtime_ns\": {}, \"ctime_ns\": {}, \"ino\": {}, \"dev\": {}}}",
+                        g.size, g.mtime_ns, g.ctime_ns, g.ino, g.dev
                     ));
                 }
                 buf.push('}');
@@ -6339,6 +6389,27 @@ fn can_dag_parallel(b: &Build) -> bool {
     )
 }
 
+/// 단계 완료 직후 체크포인트 매니페스트를 원자적으로 flush 한다(BLK-8).
+/// 실패 시 기본은 경고만 남기고 빌드를 계속하며, `KLAW_STRICT_STAGE_CKPT=true` 면 오류로 올린다.
+fn flush_manifest_after_stage(b: &mut Build) -> R<()> {
+    // prepare/fast_unchanged 처럼 기록 대상이 아닌 단계 뒤에는 아직 완료 레코드가 없어 기존 매니페스트를
+    // 빈 단계 맵으로 덮어쓰게 된다. 기록된 새 단계가 있을 때만 flush 한다(BLK-8).
+    if !b.ckpt.has_recorded_stages() {
+        return Ok(());
+    }
+    match stage_ckpt::flush_manifest(b) {
+        Ok(()) => Ok(()),
+        Err(x) => {
+            if env_flag("KLAW_STRICT_STAGE_CKPT", false) {
+                Err(format!("[ckpt:manifest] {x}"))
+            } else {
+                eprintln!("[주의] stage_ckpt/manifest.json 단계 완료 flush 실패: {x}");
+                Ok(())
+            }
+        }
+    }
+}
+
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
 /// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
 fn run_build(b: &mut Build) -> R<Option<String>> {
@@ -6438,9 +6509,11 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                         b.rep = Some(so.rep);
                         b.gpu_sem_report = so.gpu_report;
                     }
+                    // BLK-8: 단계 완료 즉시 매니페스트를 원자적으로 flush 해 중단 후 재개 시 완료 단계를 재사용한다.
                     if let Err(x) = stage_ckpt::record_stage_after_exec(b, "emit", &emods_ckpt)
                         .and_then(|_| stage_ckpt::record_stage_after_exec(b, "tables", &tmods_ckpt))
                         .and_then(|_| stage_ckpt::record_stage_after_exec(b, "sem", &[]))
+                        .and_then(|_| flush_manifest_after_stage(b))
                     {
                         res = Err(format!("[ckpt] {x}"));
                         break;
@@ -6516,7 +6589,9 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                 } else {
                     b.mods.clone()
                 };
-                if let Err(x) = stage_ckpt::record_stage_after_exec(b, name, &added_mods) {
+                if let Err(x) = stage_ckpt::record_stage_after_exec(b, name, &added_mods)
+                    .and_then(|_| flush_manifest_after_stage(b))
+                {
                     res = Err(format!("[{name}:ckpt] {x}"));
                     break;
                 }
@@ -11021,6 +11096,12 @@ mod tests {
         p
     }
 
+    fn pack_src_with(body: &str) -> String {
+        format!(
+            "pub const PACK_SEMANTIC_VER: &str = \"pack-ast-v1\";\nfn inject_file_and_future_flags(x: u32) -> u32 {{ x }}\nfn remove_key_preserve_order(x: u32) -> u32 {{ x }}\nfn ascii_decimal_digits(x: u32) -> u32 {{ x }}\n{body}"
+        )
+    }
+
     #[test]
     fn dag_runs_independent_tasks_concurrently() {
         let bar = Arc::new(Barrier::new(2));
@@ -12594,6 +12675,11 @@ mod tests {
         assert_eq!(roundtripped, ctx_val);
     }
 
+    fn meta_row_for_load_test(p: &std::path::Path) -> Value {
+        let m = file_meta_guard(&p.to_string_lossy()).unwrap();
+        json!({"size": m.size, "mtime_ns": m.mtime_ns, "ctime_ns": m.ctime_ns, "ino": m.ino, "dev": m.dev})
+    }
+
     #[test]
     fn load_files_sha_merges_multiple_comma_separated_files() {
         let dir = std::env::temp_dir().join(format!("klaw_files_sha_merge_{}", std::process::id()));
@@ -12603,15 +12689,25 @@ mod tests {
         let h2 = "2".repeat(64);
         let h3 = "3".repeat(64);
         let h_dup = "9".repeat(64);
+        let p_law = dir.join("law.xml");
+        let p_adm = dir.join("admrul.xml");
+        let p_ord = dir.join("ordin.xml");
+        fs::write(&p_law, b"<law id=\"1\"/>").unwrap();
+        fs::write(&p_adm, b"<law id=\"2\"/>").unwrap();
+        fs::write(&p_ord, b"<law id=\"3\"/>").unwrap();
+        let k_law = p_law.to_string_lossy().into_owned();
+        let k_adm = p_adm.to_string_lossy().into_owned();
+        let k_ord = p_ord.to_string_lossy().into_owned();
+        let r_law = meta_row_for_load_test(&p_law);
+        let r_adm = meta_row_for_load_test(&p_adm);
+        let r_ord = meta_row_for_load_test(&p_ord);
         let s1 = dir.join("law_state.json");
         let s2 = dir.join("ordin_state.json");
         fs::write(
             &s1,
             serde_json::to_vec(&json!({
-                "files_sha256": {
-                    "/a/law.xml": h1,
-                    "/a/admrul.xml": h2
-                }
+                "files_sha256": { k_law.clone(): h1, k_adm.clone(): h2 },
+                "files_meta": { k_law.clone(): r_law, k_adm.clone(): r_adm }
             }))
             .unwrap(),
         )
@@ -12619,26 +12715,24 @@ mod tests {
         fs::write(
             &s2,
             serde_json::to_vec(&json!({
-                "files_sha256": {
-                    "/a/law.xml": h_dup,
-                    "/b/ordin.xml": h3
-                }
+                "files_sha256": { k_law.clone(): h_dup, k_ord.clone(): h3 },
+                "files_meta": { k_law.clone(): meta_row_for_load_test(&p_law), k_ord.clone(): r_ord }
             }))
             .unwrap(),
         )
         .unwrap();
         let wanted = vec![
-            "/a/law.xml".to_string(),
-            "/a/admrul.xml".to_string(),
-            "/b/ordin.xml".to_string(),
-            "/c/missing.xml".to_string(),
+            k_law.clone(),
+            k_adm.clone(),
+            k_ord.clone(),
+            dir.join("missing.xml").to_string_lossy().into_owned(),
         ];
         let joined = format!("{},{}", s1.display(), s2.display());
         let got = load_files_sha(&joined, &wanted).unwrap();
         assert_eq!(got.len(), 3);
-        assert_eq!(got.get("/a/law.xml").map(String::as_str), Some(h1.as_str()));
-        assert_eq!(got.get("/a/admrul.xml").map(String::as_str), Some(h2.as_str()));
-        assert_eq!(got.get("/b/ordin.xml").map(String::as_str), Some(h3.as_str()));
+        assert_eq!(got.get(&k_law).map(String::as_str), Some(h1.as_str()));
+        assert_eq!(got.get(&k_adm).map(String::as_str), Some(h2.as_str()));
+        assert_eq!(got.get(&k_ord).map(String::as_str), Some(h3.as_str()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -14959,12 +15053,14 @@ mod tests {
         let xml_key = xml.to_string_lossy().into_owned();
         let meta = file_meta_guard(&xml_key).unwrap();
         assert!(meta.ctime_ns > 0 && meta.ino > 0);
+        #[cfg(any(unix, windows))]
+        assert!(meta.dev > 0);
         let st = dir.join("state.json");
         fs::write(
             &st,
             json!({
                 "files_sha256": { xml_key.clone(): good_hash.clone() },
-                "files_meta": { xml_key.clone(): {"size": md.len(), "mtime_ns": mt, "ctime_ns": meta.ctime_ns, "ino": meta.ino} }
+                "files_meta": { xml_key.clone(): {"size": md.len(), "mtime_ns": mt, "ctime_ns": meta.ctime_ns, "ino": meta.ino, "dev": meta.dev} }
             })
             .to_string(),
         )
@@ -15818,20 +15914,20 @@ mod tests {
         let toml_v1 = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.0\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.0\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let toml_xml_bump = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.2.0\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.0\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 
-        let pack_v1 = "pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }";
-        let pack_comment_and_test_only = "// 주석 추가\npub fn strip_dynamic_fields( x : u32 ) -> u32 { x + 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(999, 999); } }";
-        let pack_logic_chg = "pub fn strip_dynamic_fields(x: u32) -> u32 { x + 2 }";
+        let pack_v1 = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }");
+        let pack_comment_and_test_only = pack_src_with("// 주석 추가\npub fn strip_dynamic_fields( x : u32 ) -> u32 { x + 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(999, 999); } }");
+        let pack_logic_chg = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 2 }");
 
         let main_v1 = "fn skeleton(c: char) -> u32 { if c == '\"' || c == '}' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
         let main_ctx_chg = "fn skeleton(c: char) -> u32 { if c == '\"' || c == '}' { 1 } else { 3 } }\nfn context_view(x: u32) -> u32 { x }";
 
-        let s_base = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", "", pack_v1, main_v1, "pipehash1").unwrap();
-        let s_unrel = buildsig::compute_stage_base_sigs(lock_unrelated, toml_v1, "", "", pack_comment_and_test_only, main_v1, "pipehash1").unwrap();
+        let s_base = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", "", &pack_v1, main_v1, "pipehash1").unwrap();
+        let s_unrel = buildsig::compute_stage_base_sigs(lock_unrelated, toml_v1, "", "", &pack_comment_and_test_only, main_v1, "pipehash1").unwrap();
         // 음성: 무관 저장소(klaw-web, klaw-store) rev 변경 및 parse_pack 주석/테스트 수정은 전 서명을 유지한다.
         assert_eq!(s_base, s_unrel);
 
         // 양성 1: klaw-ingest rev 변경 시 parse_raw, parse_ctx, pipeline 서명이 바뀌고 sem/rec/knp 는 불변.
-        let s_ing = buildsig::compute_stage_base_sigs(lock_ingest_bump, toml_v1, "", "", pack_v1, main_v1, "pipehash1").unwrap();
+        let s_ing = buildsig::compute_stage_base_sigs(lock_ingest_bump, toml_v1, "", "", &pack_v1, main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_ing.parse_raw_ver);
         assert_ne!(s_base.parse_ctx_ver, s_ing.parse_ctx_ver);
         assert_ne!(s_base.pipeline_base_ver, s_ing.pipeline_base_ver);
@@ -15839,21 +15935,21 @@ mod tests {
         assert_eq!(s_base.knp_src_hash, s_ing.knp_src_hash);
 
         // 양성 2: parse_pack.rs 생산 코드 변경 또는 루트 Cargo.toml 의 klaw-xml 태그 변경 시 parse_raw_ver 변경.
-        let s_pack = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", "", pack_logic_chg, main_v1, "pipehash1").unwrap();
+        let s_pack = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", "", &pack_logic_chg, main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_pack.parse_raw_ver);
-        let s_toml = buildsig::compute_stage_base_sigs(lock_base, toml_xml_bump, "", "", pack_v1, main_v1, "pipehash1").unwrap();
+        let s_toml = buildsig::compute_stage_base_sigs(lock_base, toml_xml_bump, "", "", &pack_v1, main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_toml.parse_raw_ver);
         assert_eq!(s_base.sem_base_ver, s_toml.sem_base_ver);
 
         // 양성 3: skeleton() 로직만 변경 시 parse_raw_ver 는 그대로, parse_ctx_ver 만 변경.
-        let s_ctx = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", "", pack_v1, main_ctx_chg, "pipehash1").unwrap();
+        let s_ctx = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", "", &pack_v1, main_ctx_chg, "pipehash1").unwrap();
         assert_eq!(s_base.parse_raw_ver, s_ctx.parse_raw_ver);
         assert_ne!(s_base.parse_ctx_ver, s_ctx.parse_ctx_ver);
 
         // 양성 4: 필수 저장소 rev 누락 또는 비16진 값은 침묵 폴백 없이 즉시 Err 반환.
-        assert!(buildsig::compute_stage_base_sigs(lock_missing_ingest, toml_v1, "", "", pack_v1, main_v1, "pipehash1").is_err());
+        assert!(buildsig::compute_stage_base_sigs(lock_missing_ingest, toml_v1, "", "", &pack_v1, main_v1, "pipehash1").is_err());
         let bad_hex_lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"NOT_HEX_VALUE"},"klaw-parser":{"rev":"22222222"},"klaw-verify":{"rev":"33333333"}}}"#;
-        assert!(buildsig::compute_stage_base_sigs(bad_hex_lock, toml_v1, "", "", pack_v1, main_v1, "pipehash1").is_err());
+        assert!(buildsig::compute_stage_base_sigs(bad_hex_lock, toml_v1, "", "", &pack_v1, main_v1, "pipehash1").is_err());
 
         // UTF-8 멀티바이트 이스케이프가 포함된 JSON 문자열도 패닉 없이 파싱되어야 한다.
         let utf8_esc_lock = r#"{"note":"\가나다","repos":{"klaw-ingest":{"rev":"11111111"},"klaw-parser":{"rev":"22222222"},"klaw-verify":{"rev":"33333333"}}}"#;
@@ -16933,6 +17029,34 @@ fn main() {
         let _ = take_execs();
         compare_dirs_zero_diff(&out_inc, &out_cold_c2);
 
+        // 7d. BLK-8: 이전 빌드가 중간 중단(completed=false, running=parse)으로 남아 prev_incomplete 여도
+        //     단계 서명·산출물 해시 검증을 통과한 단계는 try_skip 으로 재개 스킵되고 바이트 0-Diff 다.
+        {
+            let bs_path = out_inc.join("build_stages.json");
+            let mut st: Value = serde_json::from_slice(&fs::read(&bs_path).unwrap()).unwrap();
+            st["completed"] = Value::Bool(false);
+            st["running"] = Value::String("parse".into());
+            fs::write(&bs_path, serde_json::to_vec(&st).unwrap()).unwrap();
+            assert!(is_prev_build_incomplete(&out_inc));
+            let _ = take_execs();
+            let mut b_resume = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+            let stopped_r = run_build(&mut b_resume).expect("resume after incomplete");
+            assert_eq!(stopped_r, None);
+            let execs_r = take_execs();
+            assert!(
+                execs_r.is_empty(),
+                "prev_incomplete resume must reuse hash-verified stages without re-execution, got: {execs_r:?}"
+            );
+            for st_skip in ["parse", "resolve", "incremental", "check", "emit", "tables", "sem", "norm_checks", "shards"] {
+                assert!(
+                    b_resume.ckpt.skipped_stages.contains(&st_skip.to_string()),
+                    "expected {st_skip} skipped in prev_incomplete resume: {:?}",
+                    b_resume.ckpt.skipped_stages
+                );
+            }
+            compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+        }
+
         // 8. B4/N4 No-`--cache-sig` Fallback Binary Rotation:
         //    When a binary exits non-zero on `--cache-sig` (`NO_CACHE_SIG`), native_probe_with_bins MUST fold its
         //    streaming Fallback SHA-256 into `parse_cache_ver` / `sem_version` AND `StageSigs`!
@@ -17014,7 +17138,8 @@ fn main() {
     fn stage0_repro_2nd_toml_dep_specs_must_not_fail_open() {
         use super::buildsig;
         let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
-        let pack = "pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }";
+        let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
+        let pack = pack_owned.as_str();
         let mainv = "fn skeleton(c: char) -> u32 { if c == '\"' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
 
         // (a) 다중행 인라인 테이블의 tag 변경을 놓치면 안 된다.
@@ -17092,7 +17217,8 @@ fn main() {
         use super::buildsig;
         let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
         let root = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
-        let pack = "pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }";
+        let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
+        let pack = pack_owned.as_str();
         let mainv = "fn skeleton(c: char) -> u32 { if c == '\"' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
 
         // 크레이트 매니페스트의 workspace 의존성 피처 추가: serde_json 은 parse_raw·sem 를,
@@ -17170,11 +17296,11 @@ fn main() {
         let mut pending = chunk1.clone();
         let mut pending_bytes: usize = pending.iter().map(|(_, v)| v.len()).sum();
         assert!(pending_bytes > 0);
-        flush_pack_pending(Some(&store), &mut pending, &mut pending_bytes, "test");
+        flush_pack_pending(Some(&store), &mut pending, &mut pending_bytes, "test").unwrap();
         assert!(pending.is_empty() && pending_bytes == 0, "flush must clear buffer and byte counter");
         pending = chunk2.clone();
         pending_bytes = pending.iter().map(|(_, v)| v.len()).sum();
-        flush_pack_pending(Some(&store), &mut pending, &mut pending_bytes, "test");
+        flush_pack_pending(Some(&store), &mut pending, &mut pending_bytes, "test").unwrap();
         assert!(pending.is_empty());
         for (k, v) in chunk1.iter().chain(chunk2.iter()) {
             assert_eq!(store.get(k).as_deref(), Some(v.as_slice()), "chunked flush must preserve all entries (key {k})");
@@ -17185,4 +17311,196 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn legacy_pkl_ctx_hit_migrates_to_ctx_pack_with_marker_and_zstd_record() {
+        let dir = mk_temp_dir("legacy_pkl_ctx_migrate");
+        let raw_dir = dir.join("raw");
+        fs::create_dir_all(&raw_dir).unwrap();
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&ctx_dir).unwrap();
+        let ctx_xml = ctx_dir.join("ctx_law.xml");
+        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
+        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
+
+        // legacy `.pkl` 문맥 캐시 항목(1건)을 구형식 그대로 만든다.
+        let skel = json!({
+            "file": "ctx_law.xml",
+            "sha256": ctx_sha,
+            "id": "090001",
+            "name": "문맥법",
+            "kind": "법률",
+            "effective": "20260101",
+            "prom_date": "",
+            "org": "",
+            "articles": [],
+            "amendment": "",
+            "roundtrip_checked": 0,
+            "roundtrip_ok": 0,
+            "structure": "law",
+            "eff_clause": Value::Null,
+            "addendum": "",
+            "addendum_date": "",
+            "base_date": "",
+            "annex_known": true,
+            "annexes": [],
+            "expiry": {"targets": [], "skipped": []},
+            "context": true
+        });
+        let pc_path = dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
+        let mut w = pickle::Writer::create(&pc_path.to_string_lossy(), PARSE_CACHE_VER_BASE).unwrap();
+        let lp = law_to_pv(&skel).unwrap();
+        let idv = json_to_pv_s(&skel["id"]).unwrap();
+        let nmv = json_to_pv_s(&skel["name"]).unwrap();
+        w.entry(&PV::Str(ctx_sha.clone()), &PV::Tuple(vec![idv, nmv, lp])).unwrap();
+        w.finish().unwrap();
+
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let out = dir.join("out");
+        let mut bins = HashMap::new();
+        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
+        let probe = json!({
+            "pipeline_ver": "p1",
+            "parse_cache_ver": PARSE_CACHE_VER_BASE,
+            "parse_ctx_ver": PARSE_CTX_VER_BASE,
+            "sem_version": "s1",
+            "rec_ver": "r1",
+            "knp_hash": "k1",
+            "kiwi_args": Value::Null,
+            "orjson": true,
+            "lean_src": "/x",
+            "lean_toolchain": "",
+            "group_schema": 2,
+            "np_avail": false
+        });
+        let a = parse_args(&[
+            "all".into(),
+            "--raw".into(), raw_dir.to_string_lossy().into(),
+            "--context".into(), ctx_dir.to_string_lossy().into(),
+            "--out".into(), out.to_string_lossy().into(),
+            "--cache-dir".into(), cache_dir.to_string_lossy().into(),
+            "--parse-cache".into(), pc_path.to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+        ]);
+        let mut b = Build::new(a, Env { rust_root: dir.clone(), bins, probe }).unwrap();
+        stage_parse(&mut b).expect("legacy pkl ctx hit must be served from pkl without spawning klaw-xml");
+
+        // 양성: legacy pkl 적중이 ctx_pack 으로 이주되어 zstd(2) 레코드로 기록되고, 산출 laws.jsonl 은 file-first 0-Diff 이다.
+        let ctx_pack_dir = cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}"));
+        assert!(ctx_pack_dir.is_dir(), "ctx_pack migration directory must exist");
+        let store = parse_pack::ParsePackStore::new(ctx_pack_dir.clone());
+        let migrated = store.get(&ctx_sha).expect("ctx_pack must contain migrated legacy entry");
+        assert_eq!(migrated, std_line(&parse_pack::strip_dynamic_fields(&skel)));
+        let bucket = parse_pack::bucket_of_sha(&ctx_sha).unwrap();
+        let ent = store.load_index(bucket).live[&ctx_sha].clone();
+        let blob = fs::read(ctx_pack_dir.join(parse_pack::bucket_filename(bucket))).unwrap();
+        assert_eq!(blob[ent.offset as usize], parse_pack::CODEC_ZSTD, "migrated ctx record must use CODEC_ZSTD");
+
+        let laws = fs::read(b.laws_path.as_ref().unwrap()).unwrap();
+        let law: Value = serde_json::from_slice(&laws).unwrap();
+        assert_eq!(law["file"], "ctx_law.xml");
+        assert_eq!(law.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
+        assert_eq!(law["sha256"], ctx_sha);
+
+        // 양성: 명시적 이주 마커 형식, 0건이면 마커 없음.
+        assert_eq!(legacy_pkl_migration_marker(0), None);
+        assert_eq!(legacy_pkl_migration_marker(1).as_deref(), Some("[1 parse] legacy .pkl → ctx_pack 이주: 1건"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b4_toml_literal_multibyte_and_header_trailing_content_fail_closed() {
+        use super::buildsig;
+        // 양성: 리터럴('...')·다중행 리터럴('''...''') 안의 멀티바이트 문자가 있어도 패닉 없이 구조 추출한다.
+        let lit = "[dependencies]\nserde_json = { version = '1', note = '가나다라 마바사' }\n";
+        let a = buildsig::extract_toml_dep_specs(lit, &["serde_json"]).expect("multibyte literal must not panic");
+        let lit_b = "[dependencies]\nserde_json = { version = '1', note = '가나다라 마바사 변경' }\n";
+        let b = buildsig::extract_toml_dep_specs(lit_b, &["serde_json"]).unwrap();
+        assert_ne!(a, b, "multibyte literal change must still be fingerprinted");
+        let ml = "[dependencies]\nserde_json = { version = '1', note = '''한글\n리터럴''' }\n";
+        assert!(buildsig::extract_toml_dep_specs(ml, &["serde_json"]).is_ok());
+        // 음성: 섹션 헤더 뒤 같은 줄의 비주석 내용은 조용히 버리지 않고 Err 로 거부한다.
+        assert!(buildsig::extract_toml_dep_specs("[dependencies] serde_json = '1'\n", &["serde_json"]).is_err());
+        assert!(buildsig::extract_toml_dep_specs("[dependencies] # 주석\nserde_json = '1'\n", &["serde_json"]).is_ok());
+    }
+
+    #[test]
+    fn b4_cargo_lock_transitive_dependency_version_rotates_parse_sig() {
+        use super::buildsig;
+        let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
+        let root = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v1\" }\nserde_json = \"1\"\n";
+        let crate_toml = "[dependencies]\nserde_json.workspace = true\n";
+        let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
+        let pack = pack_owned.as_str();
+        let mainv = "fn skeleton(x: u32) -> u32 { x }\nfn context_view(x: u32) -> u32 { x }";
+        // parse_raw_ver 의 직접 의존성 지문은 klaw-xml·serde_json 만 본다(BLK-2).
+        // serde_json → serde 전이 의존성 버전 변경이 parse_raw_ver 를 회전시키는지 검증한다.
+        let lk = |serde_json_ver: &str, serde_ver: &str, regex_ver: &str| -> String {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"serde_json\"\nversion = \"{serde_json_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"{serde_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"regex\"\nversion = \"{regex_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        };
+        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "1.0.0"), pack, mainv, "pipe").unwrap();
+        let s_trans = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.210", "1.0.0"), pack, mainv, "pipe").unwrap();
+        let s_dir = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.3.0", "1.0.200", "1.0.0"), pack, mainv, "pipe").unwrap();
+        let s_unrel = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "9.9.9"), pack, mainv, "pipe").unwrap();
+        assert_ne!(s0.parse_raw_ver, s_trans.parse_raw_ver, "transitive dependency version change must rotate parse_raw_ver");
+        assert_ne!(s0.parse_raw_ver, s_dir.parse_raw_ver, "direct dependency version change must rotate parse_raw_ver");
+        assert_eq!(s0.parse_raw_ver, s_unrel.parse_raw_ver, "unrelated package outside closure must not rotate");
+        // BLK-2: zstd 의존성 버전 변경은 parse_raw_ver 를 회전시키지 않는다(압축 파라미터·크레이트 버전 비포함).
+        let with_zstd = |zver: &str| -> String {
+            format!("{}\n[[package]]\nname = \"zstd-sys\"\nversion = \"{zver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"cc\",\n]\n\n[[package]]\nname = \"cc\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n", lk("1.2.0", "1.0.200", "1.0.0"))
+        };
+        let z_root = format!("{root}zstd = {{ version = \"0.14\", default-features = false, features = [\"vendored\"] }}\n");
+        let z_crate = format!("{crate_toml}zstd.workspace = true\n");
+        let sz0 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.2.0"), pack, mainv, "pipe").unwrap();
+        let sz1 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.3.0"), pack, mainv, "pipe").unwrap();
+        assert_eq!(sz0.parse_raw_ver, sz1.parse_raw_ver, "zstd crate version change must not rotate parse_raw_ver (BLK-2)");
+    }
+
+    #[test]
+    fn b4_classify_rust_block_sibling_blocks_not_misclassified() {
+        use super::buildsig;
+        // 형제 mod/impl 블록 뒤의 구조체·열거형 필드/변형 위치 cfg(test) 는 아이템으로 오분류되면 안 된다.
+        let a = "mod a {} struct S { #[cfg(test)] a: u32, b: u32 }";
+        let b = "mod a {} struct S { #[cfg(test)] a: u32, b: u64 }";
+        assert_ne!(
+            buildsig::strip_rust_for_hash(a),
+            buildsig::strip_rust_for_hash(b),
+            "struct after sibling mod: production field change must stay in hash"
+        );
+        let c = "impl X {} enum E { #[cfg(test)] A, B(u32) }";
+        let d = "impl X {} enum E { #[cfg(test)] A, B(u64) }";
+        assert_ne!(buildsig::strip_rust_for_hash(c), buildsig::strip_rust_for_hash(d));
+        // 양성: 구조체 필드의 cfg(test) 아이템은 여전히 제거되고, 모듈 아이템 cfg(test) 도 제거된다.
+        let item_only = "mod m { #[cfg(test)] fn t() { } fn prod() { 1 } }";
+        assert!(buildsig::strip_rust_for_hash(item_only).contains("prod"));
+    }
+
+    #[test]
+    fn b5_files_sha_requires_full_meta_axes_and_rejects_missing_meta_row() {
+        let dir = mk_temp_dir("b5_files_sha_axes");
+        let xml = dir.join("law.xml");
+        fs::write(&xml, b"<law id=\"A1\"/>\n").unwrap();
+        let key = xml.to_string_lossy().into_owned();
+        let good = "a".repeat(64);
+        let row = meta_row_for_load_test(&xml);
+        let wanted = vec![key.clone()];
+        // 양성: 5축(size·mtime·ctime·ino·dev)이 모두 현재와 같으면 재사용한다.
+        let ok_state = dir.join("ok.json");
+        fs::write(&ok_state, json!({"files_sha256": { key.clone(): good.clone() }, "files_meta": { key.clone(): row.clone() }}).to_string()).unwrap();
+        assert_eq!(load_files_sha(&ok_state.to_string_lossy(), &wanted).unwrap().get(&key), Some(&good));
+        // 음성: files_meta 행이 없는 대조표는 크기·변경 시각 대조 근거가 없어 재사용을 거부한다(B5 무메타 오적중).
+        let no_meta = dir.join("nometa.json");
+        fs::write(&no_meta, json!({"files_sha256": { key.clone(): good.clone() }}).to_string()).unwrap();
+        assert!(load_files_sha(&no_meta.to_string_lossy(), &wanted).is_none(), "meta-less table must not reuse stale hash");
+        // 음성: dev 축이 0/누락인 구형 행도 재사용을 거부한다.
+        let no_dev = dir.join("nodev.json");
+        let mut row_no_dev = row.clone();
+        row_no_dev.as_object_mut().unwrap().remove("dev");
+        fs::write(&no_dev, json!({"files_sha256": { key.clone(): good.clone() }, "files_meta": { key.clone(): row_no_dev }}).to_string()).unwrap();
+        assert!(load_files_sha(&no_dev.to_string_lossy(), &wanted).is_none(), "legacy meta row without dev must not reuse");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

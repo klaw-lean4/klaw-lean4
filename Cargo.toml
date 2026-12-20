@@ -18,6 +18,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 sha2 = "0.10"
+zstd = { version = "0.14", default-features = false, features = ["vendored"] }
 
 # 검사(`cargo test`, debug 프로필)와 릴리스 바이너리의 산술·단언 의미를 같게 둔다 (#806, #921).
 # 이 값이 없으면 정수 오버플로가 릴리스에서만 조용히 랩되고 `debug_assert!` 가 사라져,

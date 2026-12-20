@@ -42,7 +42,17 @@ fn main() {
         }
         build_files.push(p);
     }
-    let build_hash = buildsig::hash_files(repo_root, &build_files).unwrap_or_else(|m| fail(&m));
+    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
+    // BLK-2: build_src_hash 는 단계 서명 DAG(laws_set 이하)에 들어간다. parse_pack.rs 의 압축·포맷
+    // 구현(레벨/크레이트/재개)을 여기서 해싱하면 압축 파라미터 변경만으로 12단계가 전량 무효화된다.
+    // parse_pack.rs 의 AST 의미는 PACK_SEMANTIC_VER+의미 함수로 parse_raw_ver 가 따로 추적하므로,
+    // build_src_hash 에서는 parse_pack.rs 를 빼고 나머지 생산 코드만 해싱한다.
+    let build_hash_files: Vec<PathBuf> = build_files
+        .iter()
+        .filter(|p| p.file_name() != parse_pack_rs_path.file_name())
+        .cloned()
+        .collect();
+    let build_hash = buildsig::hash_files(repo_root, &build_hash_files).unwrap_or_else(|m| fail(&m));
     println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
 
     let repos_lock_path = repo_root.join("repos.lock.json");
@@ -62,7 +72,6 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("repos.lock.json 읽기 실패: {e}")));
     let root_cargo_toml_txt = std::fs::read_to_string(&root_cargo_toml_path)
         .unwrap_or_else(|e| fail(&format!("루트 Cargo.toml 읽기 실패: {e}")));
-    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
     let parse_pack_rs_src = std::fs::read_to_string(&parse_pack_rs_path)
         .unwrap_or_else(|e| fail(&format!("src/parse_pack.rs 읽기 실패: {e}")));
     let main_rs_path = crate_root.join("src").join("main.rs");
