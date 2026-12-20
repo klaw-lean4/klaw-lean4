@@ -49,7 +49,7 @@ fn main() {
     // build_src_hash 에서는 parse_pack.rs 를 빼고 나머지 생산 코드만 해싱한다.
     let build_hash_files: Vec<PathBuf> = build_files
         .iter()
-        .filter(|p| p.file_name() != parse_pack_rs_path.file_name())
+        .filter(|p| *p != &parse_pack_rs_path)
         .cloned()
         .collect();
     let build_hash = buildsig::hash_files(repo_root, &build_hash_files).unwrap_or_else(|m| fail(&m));
@@ -58,15 +58,17 @@ fn main() {
     let repos_lock_path = repo_root.join("repos.lock.json");
     let root_cargo_toml_path = repo_root.join("Cargo.toml");
     let root_cargo_lock_path = repo_root.join("Cargo.lock");
-    for req in [&repos_lock_path, &root_cargo_toml_path] {
+    // Cargo.lock 부재를 빈 지문으로 통과시키면 확정 버전이 서명에서 빠진다(fail-closed).
+    for req in [&repos_lock_path, &root_cargo_toml_path, &root_cargo_lock_path] {
         if !req.is_file() {
             fail(&format!("필수 워크스페이스 파일이 없습니다: {}", req.display()));
         }
     }
-    let mut lock_files: Vec<PathBuf> = vec![repos_lock_path.clone(), root_cargo_toml_path.clone()];
-    if root_cargo_lock_path.is_file() {
-        lock_files.push(root_cargo_lock_path.clone());
-    }
+    let lock_files: Vec<PathBuf> = vec![
+        repos_lock_path.clone(),
+        root_cargo_toml_path.clone(),
+        root_cargo_lock_path.clone(),
+    ];
 
     let repos_lock_txt = std::fs::read_to_string(&repos_lock_path)
         .unwrap_or_else(|e| fail(&format!("repos.lock.json 읽기 실패: {e}")));
@@ -80,20 +82,16 @@ fn main() {
     let crate_cargo_toml_path = crate_root.join("Cargo.toml");
     let crate_cargo_toml_txt = std::fs::read_to_string(&crate_cargo_toml_path)
         .unwrap_or_else(|e| fail(&format!("크레이트 Cargo.toml 읽기 실패: {e}")));
-    let cargo_lock_txt = if root_cargo_lock_path.is_file() {
-        std::fs::read_to_string(&root_cargo_lock_path)
-            .unwrap_or_else(|e| fail(&format!("루트 Cargo.lock 읽기 실패: {e}")))
-    } else {
-        String::new()
-    };
+    let cargo_lock_txt = std::fs::read_to_string(&root_cargo_lock_path)
+        .unwrap_or_else(|e| fail(&format!("루트 Cargo.lock 읽기 실패: {e}")));
 
     let lean = buildsig::collect_lean_pipeline(repo_root).unwrap_or_else(|m| fail(&m));
-    let mut pipe_files: Vec<PathBuf> = build_files.clone();
+    // pipeline_ver 도 압축 구현(parse_pack.rs) 전체에 회전하지 않게 한다(BLK-2).
+    // AST 의미는 parse_raw_ver 가 의미 함수+PACK_SEMANTIC_VER 로 따로 추적한다.
+    let mut pipe_files: Vec<PathBuf> = build_hash_files.clone();
     pipe_files.extend(lean.files);
     pipe_files.push(root_cargo_toml_path);
-    if root_cargo_lock_path.is_file() {
-        pipe_files.push(root_cargo_lock_path.clone());
-    }
+    pipe_files.push(root_cargo_lock_path.clone());
     let pipe_files_hash = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
 
     let sigs = buildsig::compute_stage_base_sigs(
@@ -122,8 +120,6 @@ fn main() {
 
     watch.extend(build_files.iter().cloned());
     watch.extend(lock_files.iter().cloned());
-    // 빌드 시점에 없던 루트 Cargo.lock 이 나중에 생겨도 추적하도록 경로를 항상 감시한다.
-    watch.push(root_cargo_lock_path.clone());
     watch.extend(lean.dirs);
     watch.extend(git.watch);
     if crate_root.join("src").is_dir() {

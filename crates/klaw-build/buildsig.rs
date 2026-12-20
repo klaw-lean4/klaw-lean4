@@ -1647,7 +1647,7 @@ pub fn extract_const_str(src: &str, name: &str) -> Result<String, String> {
 /// 태그 문자열과 repos.lock.json 이 그대로인 채 락파일의 확정 rev 만 바뀌는 경우도 잡는다.
 pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result<String, String> {
     if lock_text.trim().is_empty() {
-        return Ok(String::new());
+        return Err("Cargo.lock 이 비어 있어 확정 버전을 지문화할 수 없습니다".to_string());
     }
     let stmts = parse_toml_statements(lock_text)?;
     let mut pkgs: Vec<LockPkgInfo> = Vec::new();
@@ -1676,6 +1676,14 @@ pub fn extract_cargolock_dep_specs(lock_text: &str, dep_keys: &[&str]) -> Result
     }
     if in_pkg {
         flush(&mut fields, &mut pkgs);
+    }
+    if pkgs.is_empty() {
+        return Err("Cargo.lock 에 [[package]] 블록이 없습니다".to_string());
+    }
+    for key in dep_keys {
+        if !pkgs.iter().any(|p| p.name == *key) {
+            return Err(format!("Cargo.lock 에 지정 패키지가 없습니다: {key}"));
+        }
     }
     // 직접 의존성에서 의존성 그래프를 따라 전이 폐쇄를 모은다.
     let mut seen = std::collections::BTreeSet::new();
