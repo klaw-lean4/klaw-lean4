@@ -785,21 +785,23 @@ fn native_probe_with_bins(rust_root: &Path, bins: &HashMap<&'static str, String>
     let (mut parse_cache_ver, mut sem_version, mut rec_ver, mut knp_hash, pipeline_ver) =
         compute_cache_versions(np_avail, Some(&kiwi_fp), kb_env.as_deref());
     let mut parse_ctx_ver = PARSE_CTX_VER_BASE.to_string();
+    let t_bin_probe = Instant::now();
     let bin_sigs = stage_ckpt::collect_bin_cache_sigs(bins, rust_root);
-    if bin_sigs.has_semantic("klaw-xml") {
+    let bin_sigs_probe_ms = ((t_bin_probe.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+    if bin_sigs.is_present("klaw-xml") {
         let xml_d = bin_sigs.full_digest("klaw-xml");
         parse_cache_ver = hash_tag(&[b"parse_raw_rt_v2", PARSE_CACHE_VER_BASE.as_bytes(), xml_d.as_bytes()]);
         parse_ctx_ver = hash_tag(&[b"parse_ctx_rt_v2", PARSE_CTX_VER_BASE.as_bytes(), parse_cache_ver.as_bytes()]);
     }
-    if bin_sigs.has_semantic("klaw-knp") {
+    if bin_sigs.is_present("klaw-knp") {
         let knp_d = bin_sigs.full_digest("klaw-knp");
         knp_hash = format!("m{}", hash_tag(&[knp_hash.as_bytes(), knp_d.as_bytes()]));
     }
-    if bin_sigs.has_semantic("klaw-sem") {
+    if bin_sigs.is_present("klaw-sem") {
         let sem_d = bin_sigs.full_digest("klaw-sem");
         sem_version = hash_tag(&[sem_version.as_bytes(), sem_d.as_bytes()]);
     }
-    if bin_sigs.has_semantic("klaw-rec") || bin_sigs.has_semantic("klaw-sem") {
+    if bin_sigs.is_present("klaw-rec") || bin_sigs.is_present("klaw-sem") {
         let rec_d = bin_sigs.full_digest("klaw-rec");
         let sem_rec_d = bin_sigs.sub_or_full("klaw-sem", "rec");
         let rec_code_rt = hash_tag(&[rec_ver.as_bytes(), rec_d.as_bytes(), sem_rec_d.as_bytes(), knp_hash.as_bytes()]);
@@ -824,6 +826,7 @@ fn native_probe_with_bins(rust_root: &Path, bins: &HashMap<&'static str, String>
         "lean_src": lean_src.to_string_lossy(),
         "lean_toolchain": lean_toolchain,
         "bin_sigs": bin_sigs_val,
+        "bin_sigs_probe_ms": bin_sigs_probe_ms,
     }))
 }
 
@@ -1259,6 +1262,10 @@ fn prepare_persistent_cache(
 }
 
 fn env_setup(_a: &Args) -> R<Env> {
+    discover_env()
+}
+
+fn discover_env() -> R<Env> {
     let exe = std::env::current_exe().map_err(e("current_exe"))?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     // 워크스페이스(rust/target/release/klaw-build) 또는 개별 크레이트(rust/klaw-build/target/release/klaw-build)
@@ -2264,6 +2271,7 @@ struct Build {
     typing_path: Option<PathBuf>,
     penalty: Option<(PathBuf, PathBuf)>,
     mods: Vec<Value>,
+    emit_ran: bool,
     timings: Vec<(String, f64)>,
     tmp: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -2484,6 +2492,8 @@ impl Build {
             np_layer,
             latest_mst: a.latest_mst,
             doc: &a.doc,
+            ordin_shard: a.ordin_shard.as_deref(),
+            gpu_mode: a.gpu.as_str(),
             python: &a.python,
             ksem: a.ksem.as_deref().unwrap_or(""),
             parse_cache: a.parse_cache.as_deref().unwrap_or(""),
@@ -2512,6 +2522,10 @@ impl Build {
         if !a.doc.is_empty() {
             sig_v.push(Value::String(format!("doc:{}", a.doc)));
         }
+        if let Some(os) = a.ordin_shard.as_deref() {
+            sig_v.push(Value::String(format!("ordin_shard:{os}")));
+        }
+        sig_v.push(Value::String(format!("gpu:{}", a.gpu.as_str())));
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
@@ -2523,7 +2537,7 @@ impl Build {
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
-            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(),
+            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(), emit_ran: false,
             timings: Vec::new(), tmp: None, cache_dir, _cache_lease: cache_lease, a, env,
         })
     }
@@ -4846,9 +4860,9 @@ fn prepare_emit_inputs(
     Ok(Some((laws_out, refs_out, faults_out, skipped_laws)))
 }
 
-fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
+fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>, bool)> {
     if b.a.no_lean {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), false));
     }
     let refs = b.refs_checked.clone().unwrap();
     let faults = p(b, "faults.jsonl");
@@ -4865,6 +4879,7 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
         return Ok((
             Vec::new(),
             vec!["[4 emit] 구조 Lean 생성 대상 조문 법령 0개 (건너뜀)".to_string()],
+            false,
         ));
     };
     let lean_src = py_str(b.env.pv("lean_src"));
@@ -4895,12 +4910,13 @@ fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     } else {
         logs.push(format!("[4 emit] 구조 Lean 모듈 {}개", mods.len()));
     }
-    Ok((mods, logs))
+    Ok((mods, logs, true))
 }
 
 fn stage_emit(b: &mut Build) -> R<bool> {
-    let (mods, logs) = stage_emit_inner(b)?;
+    let (mods, logs, emit_ran) = stage_emit_inner(b)?;
     b.mods = mods;
+    b.emit_ran = emit_ran;
     for ln in logs {
         println!("{ln}");
     }
@@ -5950,7 +5966,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
-fn has_core_lean_mods(mods: &[Value]) -> bool {
+pub(crate) fn has_core_lean_mods(mods: &[Value]) -> bool {
     let mut has_core = false;
     let mut has_theories = false;
     for m in mods {
@@ -6263,6 +6279,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
             "gpu_sem": b.gpu_sem_report,
             "skipped_stages": b.ckpt.skipped_stages,
+            "bin_sigs_probe_ms": b.env.probe.get("bin_sigs_probe_ms").cloned().unwrap_or(Value::Null),
         });
         let path = p(b, "build_stages.json");
         write_status_atomic(&path, &indent1(&v))
@@ -6322,9 +6339,10 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
 
             let ((e_res, e_sec), (t_res, t_sec), (s_res, s_sec)) = (r_emit, r_tables, r_sem);
             match (e_res, t_res, s_res) {
-                (Ok((emods, elogs)), Ok((tmods, tlogs)), Ok((sout, slogs))) => {
+                (Ok((emods, elogs, emit_ran)), Ok((tmods, tlogs)), Ok((sout, slogs))) => {
                     let emods_ckpt = emods.clone();
                     let tmods_ckpt = tmods.clone();
+                    b.emit_ran = emit_ran;
                     b.mods = emods;
                     b.mods.extend(tmods);
                     if let Some(so) = sout {
@@ -6425,7 +6443,11 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
     }
     if res.is_ok() && stopped.is_none() {
         if let Err(x) = stage_ckpt::flush_manifest(b) {
-            eprintln!("[주의] stage_ckpt/manifest.json 기록 실패: {x}");
+            if env_flag("KLAW_STRICT_STAGE_CKPT", false) {
+                res = Err(format!("[ckpt:manifest] {x}"));
+            } else {
+                eprintln!("[주의] stage_ckpt/manifest.json 기록 실패: {x}");
+            }
         }
     }
     if let Some(t) = b.tmp.take() {
@@ -9573,18 +9595,53 @@ fn run_full(argv: &[String]) -> i32 {
         if has_ordin && shard_dirs.is_empty() {
             lease_targets.push("ordin");
         }
+        // 자식 빌드가 실제로 쓰는 런타임 버전 캐시를 부모가 전 구간 잠근다. 환경 탐색 실패를
+        // 조용히 기본 버전 잠금으로 접으면 런타임 버전 캐시가 GC 보호 밖에 남으므로 실패를 드러낸다.
+        let discovered = match discover_env() {
+            Ok(ev) => ev,
+            Err(x) => fail_full!("런타임 캐시 버전 확인을 위한 환경 탐색 실패: {x}"),
+        };
+        let (_, base_sem_ver, ..) =
+            compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
+        let pver_raw = py_str(&discovered.probe["parse_cache_ver"]);
+        let cver_raw = py_str(&discovered.probe["parse_ctx_ver"]);
+        let sver_raw = py_str(&discovered.probe["sem_version"]);
+        let pver_rt = if pver_raw.is_empty() {
+            PARSE_CACHE_VER_BASE.to_string()
+        } else {
+            pver_raw
+        };
+        let cver_rt = if cver_raw.is_empty() {
+            PARSE_CTX_VER_BASE.to_string()
+        } else {
+            cver_raw
+        };
+        let sver_rt = if sver_raw.is_empty() {
+            base_sem_ver.clone()
+        } else {
+            sver_raw
+        };
+        let mut lock_names = BTreeSet::new();
+        lock_names.insert(format!("parse_v_{pver_rt}.pkl"));
+        lock_names.insert(format!("parse_raw_v_{pver_rt}"));
+        lock_names.insert(format!("parse_ctx_v_{cver_rt}"));
+        lock_names.insert(format!("sem_v_{sver_rt}"));
+        lock_names.insert(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
+        lock_names.insert(format!("sem_v_{base_sem_ver}"));
+        // 자식 `Build::new` 은 `!no_lean` 이고 툴체인이 있으면 `lake_v_<hash>` 를 연결해 쓰고,
+        // lake 작업은 자식 종료 뒤 부모에서 돌므로 부모가 이 잠금을 들고 있어야 GC 가 지우지 않는다.
+        let toolchain_rt = py_str(&discovered.probe["lean_toolchain"]);
+        if !no_lean && !toolchain_rt.is_empty() {
+            let lake_version = hash_tag(&[toolchain_rt.as_bytes()]);
+            lock_names.insert(format!("lake_v_{lake_version}"));
+        }
         for sub in lease_targets {
             let sub_dir = PathBuf::from(cd).join(sub);
             if let Err(x) = fs::create_dir_all(&sub_dir) {
                 fail_full!("{sub} 캐시 폴더 생성 실패: {x}");
             }
-            let (_, sem_version, ..) =
-                compute_cache_versions(false, None, std::env::var_os("KLAW_KB_TERMS").as_deref());
-            for name in [
-                format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"),
-                format!("sem_v_{sem_version}"),
-            ] {
-                match acquire_cache_use_lock(&sub_dir, std::ffi::OsStr::new(&name)) {
+            for name in &lock_names {
+                match acquire_cache_use_lock(&sub_dir, std::ffi::OsStr::new(name)) {
                     Ok(l) => run_cache_leases.push(l),
                     Err(msg) => fail_full!("{msg}"),
                 }
@@ -16053,19 +16110,22 @@ fn log_exec(log_dir: &str, entry: &str) {
         return;
     }
     let d = Path::new(log_dir);
-    let _ = fs::create_dir_all(d);
+    fs::create_dir_all(d).expect("mkdir mock log_dir");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|x| x.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
+    let mut written = false;
     for seq in 0..4096u32 {
         let p = d.join(format!("{nanos:020}_{pid}_{seq}.entry"));
         if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&p) {
-            let _ = f.write_all(entry.as_bytes());
+            f.write_all(entry.as_bytes()).expect("write mock log_exec entry");
+            written = true;
             break;
         }
     }
+    assert!(written, "failed to allocate unique mock log_exec entry");
 }
 
 fn main() {
@@ -16083,6 +16143,9 @@ fn main() {
     let bin_name = if bin_cfg == "unknown" { stem.as_str() } else { bin_cfg.as_str() };
 
     if args.first().map(String::as_str) == Some("--cache-sig") {
+        if code_hash == "NO_CACHE_SIG" {
+            std::process::exit(2);
+        }
         log_exec(log_file, &format!("probe:{bin_name}"));
         println!(
             "{{\"bin\":\"{bin_name}\",\"schema\":1,\"code_sem_hash\":\"{code_hash}\",\"sub_hashes\":{subs_json},\"data_hashes\":{{}}}}"
@@ -16157,12 +16220,41 @@ fn main() {
                 fs::create_dir_all(lean.join("KLawC/Core")).unwrap();
                 fs::create_dir_all(lean.join("KLawC/Theories")).unwrap();
                 fs::create_dir_all(lean.join("KLawC/Laws")).unwrap();
-                fs::write(lean.join("lakefile.lean"), "-- lakefile\n").unwrap();
+                for sub_d in [lean.join("KLawC/Core"), lean.join("KLawC/Theories")] {
+                    if let Ok(rd) = fs::read_dir(&sub_d) {
+                        for ent in rd.flatten() {
+                            if ent.path().extension().and_then(|s| s.to_str()) == Some("lean") {
+                                let _ = fs::remove_file(ent.path());
+                            }
+                        }
+                    }
+                }
+                // 실제 klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·lake-manifest.json·
+                // 커널 루트 Core/Theories/AuditCmd 를 쓴다(lakefile.lean 은 쓰지 않는다).
+                fs::write(lean.join("lakefile.toml"), "-- lakefile\n").unwrap();
                 fs::write(lean.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
-                fs::write(lean.join("KLawC/Core.lean"), "-- core\n").unwrap();
-                fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
-                fs::write(lean.join("KLawC/Laws/B000.lean"), format!("-- laws {tag}\n")).unwrap();
-                println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+                fs::write(
+                    lean.join("lake-manifest.json"),
+                    "{\"version\": \"1.3.0\", \"packagesDir\": \".lake/packages\", \"packages\": [], \"name\": \"klawc\", \"lakeDir\": \".lake\", \"fixedToolchain\": false}\n",
+                )
+                .unwrap();
+                fs::write(lean.join("KLawC/AuditCmd.lean"), "-- audit cmd\n").unwrap();
+                if tag == "empty_mods_no_core" {
+                    let _ = fs::remove_file(lean.join("KLawC/Core.lean"));
+                    fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
+                    println!("[]");
+                } else {
+                    fs::write(lean.join("KLawC/Core.lean"), "-- core\n").unwrap();
+                    fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
+                    fs::write(lean.join("KLawC/Laws/B000.lean"), format!("-- laws {tag}\n")).unwrap();
+                    // 실제 생산자 계약: 인용이 있으면 Refs/R*.lean, 날짜·기간 결함이
+                    // 있으면 Dates.lean·Periods.lean 을 쓰고 모듈 목록에 넣는다.
+                    fs::create_dir_all(lean.join("KLawC/Refs")).unwrap();
+                    fs::write(lean.join("KLawC/Refs/R000.lean"), format!("-- refs {tag}\n")).unwrap();
+                    fs::write(lean.join("KLawC/Dates.lean"), "-- dates\n").unwrap();
+                    fs::write(lean.join("KLawC/Periods.lean"), "-- periods\n").unwrap();
+                    println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000","KLawC.Refs.R000","KLawC.Dates","KLawC.Periods"]"#);
+                }
             }
         },
         "klaw-tables" => {
@@ -16336,7 +16428,9 @@ fn main() {
             for &bname in &all_mock_bins {
                 let subs = match bname {
                     "klaw-emit" => r#"{"laws_refs":"emit_lr_v1","checks_shards":"emit_cs_v1"}"#,
-                    "klaw-tables" => r#"{"tax":"t1","equiv":"e1","mirror":"m1","deleg":"d1","surch":"s1","limit":"l1","amend":"a1","quorum":"q1","hours":"h1","trty":"trty_v1"}"#,
+                    "klaw-tables" => r#"{"ktax":"t1","kequiv":"e1","kmirror":"m1","kdeleg":"d1","ksurch":"s1","klimit":"l1","kamend":"a1","kquorum":"q1","khours":"h1","ktrty":"ktrty_v1"}"#,
+                    "klaw-num" => r#"{"fines":"fines_v1"}"#,
+                    "klaw-sem" => r#"{"chains":"sc1","junyong":"sj1","penalty":"sp1","rec":"sr1","worker":"sw1"}"#,
                     _ => "{}",
                 };
                 write_sig(bname, &format!("{bname}_hash_v1"), subs, "v1");
@@ -16495,8 +16589,10 @@ fn main() {
 
         // 0. Initial Cold Build (v1)
         let _ = take_execs();
+        let t_cold0 = Instant::now();
         let mut b0 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped0 = run_build(&mut b0).expect("initial build v1");
+        let cold_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(stopped0, None);
         let execs0 = take_execs();
         assert!(execs0.iter().any(|x| x.starts_with("exec:klaw-resolve:")));
@@ -16519,8 +16615,10 @@ fn main() {
                 )
                 .unwrap();
         }
+        let t_fast0 = Instant::now();
         let mut b_neg1 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped_neg1 = run_build(&mut b_neg1).expect("negative control mtime-only");
+        let fast_unchanged_ms = t_fast0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(stopped_neg1.as_deref(), Some("fast_unchanged"));
         let execs_neg1 = take_execs();
         assert!(
@@ -16528,12 +16626,12 @@ fn main() {
             "comment-only mtime change must spawn 0 stage executions, got: {execs_neg1:?}"
         );
 
-        // 2. Negative Control B: Unrelated binary (klaw-g1-gate) & unused trty sub-hash change
+        // 2. Negative Control B: Unrelated binary (klaw-g1-gate) & unused ktrty sub-hash change
         write_sig("klaw-g1-gate", "klaw-g1-gate_hash_v99", "{}", "v99");
         write_sig(
             "klaw-tables",
-            "klaw-tables_hash_v99_trty_only",
-            r#"{"tax":"t1","equiv":"e1","mirror":"m1","deleg":"d1","surch":"s1","limit":"l1","amend":"a1","quorum":"q1","hours":"h1","trty":"trty_CHANGED"}"#,
+            "klaw-tables_hash_v99_ktrty_only",
+            r#"{"ktax":"t1","kequiv":"e1","kmirror":"m1","kdeleg":"d1","ksurch":"s1","klimit":"l1","kamend":"a1","kquorum":"q1","khours":"h1","ktrty":"ktrty_CHANGED"}"#,
             "v1",
         );
         let mut b_neg2 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
@@ -16585,8 +16683,10 @@ fn main() {
 
         // 4. Positive Scenario (b): klaw-store alone changed to v2 -> skip stages 1..11 (parse..shards), rerun ONLY state/store
         write_sig("klaw-store", "klaw-store_hash_v2", "{}", "v2");
+        let t_skip_b0 = Instant::now();
         let mut b_pos_b = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
         let stopped_b = run_build(&mut b_pos_b).expect("positive (b) klaw-store v2");
+        let store_only_skip_ms = t_skip_b0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(stopped_b, None);
         let execs_b = take_execs();
         assert_eq!(
@@ -16664,6 +16764,115 @@ fn main() {
         run_build(&mut b_cold_c2).expect("cold build c2");
         let _ = take_execs();
         compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 7. B2 Non-Vacuous Manifest Guard + Simultaneous Output Corruption:
+        //    Deleting stage_ckpt/manifest.json while corrupting brackets.jsonl MUST defeat fast_unchanged and heal back to cold 0-Diff!
+        fs::remove_file(cache_dir.join("stage_ckpt/manifest.json")).unwrap();
+        fs::write(
+            out_inc.join("brackets.jsonl"),
+            b"{\"_meta\":true,\"tables_tag\":\"YY\"}\n",
+        )
+        .unwrap();
+        let mut b_no_mf = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert!(
+            !stage_ckpt::verify_fast_unchanged_guard(&b_no_mf),
+            "missing stage_ckpt/manifest.json must NEVER vacuously pass verify_fast_unchanged_guard (INV-03)"
+        );
+        let stopped_no_mf = run_build(&mut b_no_mf).expect("rebuild when manifest missing + output corrupted");
+        assert_eq!(stopped_no_mf, None);
+        let execs_no_mf = take_execs();
+        assert!(
+            execs_no_mf.iter().any(|x| x.starts_with("exec:klaw-tables:")),
+            "missing manifest + corrupted brackets.jsonl must re-execute klaw-tables: {execs_no_mf:?}"
+        );
+        assert!(cache_dir.join("stage_ckpt/manifest.json").is_file());
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 7b. B3 Extra Stale File in lean/KLawC/Core:
+        //     Injecting an unexpected .lean file into lean/KLawC/Core MUST defeat fast_unchanged, re-run emit, prune the stale file, and restore 0-Diff!
+        let stale_core_file = out_inc.join("lean/KLawC/Core/StaleExtra.lean");
+        fs::write(&stale_core_file, b"-- injected stale core file\n").unwrap();
+        let mut b_stale_core = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        let stopped_stale_core = run_build(&mut b_stale_core).expect("rebuild on stale Core file");
+        assert_eq!(
+            stopped_stale_core, None,
+            "extra stale file in lean/KLawC/Core must defeat fast_unchanged"
+        );
+        let execs_stale_core = take_execs();
+        assert!(
+            execs_stale_core.iter().any(|x| x == "exec:klaw-emit:--laws"),
+            "extra stale file in lean/KLawC/Core must force emit stage re-execution: {execs_stale_core:?}"
+        );
+        assert!(
+            !stale_core_file.exists(),
+            "re-executed emit stage must prune StaleExtra.lean from lean/KLawC/Core"
+        );
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 7c. B2/B3 Empty-Mods Emit + Missing Core.lean Refuses Checkpoint & Rejects Skip/fast_unchanged:
+        //     Even if klaw-emit returns `[]` (empty mods), `b.emit_ran == true` requires Core.lean/Theories.lean/AuditCmd.lean/lakefile.toml/lean-toolchain,
+        //     so checkpoint recording rejects `emit` and the next identical build MUST NOT hit fast_unchanged or skip `emit`!
+        write_sig(
+            "klaw-emit",
+            "klaw-emit_hash_empty_no_core",
+            r#"{"laws_refs":"emit_lr_bad","checks_shards":"emit_cs_v1"}"#,
+            "empty_mods_no_core",
+        );
+        let mut b_bad_emit = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert_eq!(run_build(&mut b_bad_emit).expect("run bad emit 1"), None);
+        let _ = take_execs();
+        let mut b_bad_emit2 = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert!(
+            !stage_ckpt::verify_fast_unchanged_guard(&b_bad_emit2),
+            "missing Core.lean on empty-mods emit must refuse emit checkpoint and defeat fast_unchanged"
+        );
+        assert_eq!(run_build(&mut b_bad_emit2).expect("run bad emit 2"), None);
+        let execs_bad_emit2 = take_execs();
+        assert!(
+            execs_bad_emit2.iter().any(|x| x == "exec:klaw-emit:--laws"),
+            "unchkpted empty-mods emit missing Core.lean must re-execute klaw-emit on next run: {execs_bad_emit2:?}"
+        );
+        write_sig(
+            "klaw-emit",
+            "klaw-emit_hash_v1",
+            r#"{"laws_refs":"emit_lr_v1","checks_shards":"emit_cs_v1"}"#,
+            "v1",
+        );
+        let mut b_rec_emit = Build::new(mk_args(&out_inc, &cache_dir, Some(&store_inc)), mk_env()).unwrap();
+        assert_eq!(run_build(&mut b_rec_emit).expect("recover after failed emit"), None);
+        let _ = take_execs();
+        compare_dirs_zero_diff(&out_inc, &out_cold_c2);
+
+        // 8. B4/N4 No-`--cache-sig` Fallback Binary Rotation:
+        //    When a binary exits non-zero on `--cache-sig` (`NO_CACHE_SIG`), native_probe_with_bins MUST fold its
+        //    streaming Fallback SHA-256 into `parse_cache_ver` / `sem_version` AND `StageSigs`!
+        let probe_all_sem = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        let probe_ms = probe_all_sem
+            .get("bin_sigs_probe_ms")
+            .and_then(Value::as_f64)
+            .expect("bin_sigs_probe_ms must be recorded");
+        eprintln!(
+            "[1017-perf] bin_sigs_probe_ms={probe_ms:.3} cold_ms={cold_ms:.3} fast_unchanged_ms={fast_unchanged_ms:.3} store_only_skip_ms={store_only_skip_ms:.3}"
+        );
+        write_sig("klaw-sem", "NO_CACHE_SIG", "{}", "v3");
+        let probe_fb1 = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        assert!(probe_fb1.get("bin_sigs_probe_ms").and_then(Value::as_f64).is_some());
+        let sem_exe_p = rel_dir.join(format!("klaw-sem{}", std::env::consts::EXE_SUFFIX));
+        let fixed_mt = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_900_000_000);
+        File::options().write(true).open(&sem_exe_p).unwrap().set_modified(fixed_mt).unwrap();
+        let probe_fb1_mt = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        // Append trailing byte to klaw-sem binary while keeping mtime identical -> content_sha256 MUST rotate sem_version!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&sem_exe_p).unwrap();
+            f.write_all(b"\0").unwrap();
+            f.set_modified(fixed_mt).unwrap();
+        }
+        let probe_fb2_mt = native_probe_with_bins(&rust_root, &bins_map).unwrap();
+        assert_ne!(
+            probe_fb1_mt["sem_version"],
+            probe_fb2_mt["sem_version"],
+            "Fallback (no --cache-sig) binary byte change MUST rotate sem_version even with identical mtime (#1017 B4)"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
