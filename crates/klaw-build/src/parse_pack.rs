@@ -99,7 +99,7 @@ fn crc32(data: &[u8]) -> u32 {
 fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {

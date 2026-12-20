@@ -47,6 +47,17 @@
 - Lean 커널, 공리 감사, CI 설정, `scripts/check.sh`, 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 더 있어야 합니다.
 - `main`은 사람이 합칩니다.
 
+### Dependabot 보안 업데이트
+
+버전 업데이트는 `.github/dependabot.yml`의 `target-branch: develop`과 그룹 설정(codeql-action 3종, sha2·md-5)을 따라 `develop`으로 열립니다. 그러나 보안 업데이트 PR은 이 설정을 따르지 않고 항상 기본 브랜치(`main`)로 열리며, 결합 범프가 쪼개져 열릴 수도 있습니다. `main` 대상 PR은 release-gate에서 실패하므로 그대로 병합하지 않습니다.
+
+보안 업데이트 PR이 열리면 다음 순서로 `develop` 통합 PR을 만듭니다.
+
+1. `develop`에서 `dev/ci-<이슈번호>-dependabot-integrate` 브랜치를 만듭니다.
+2. 쪼개진 범프를 한 브랜치에 모두 적용합니다. codeql-action은 init·autobuild·analyze를 같은 SHA로, sha2·md-5는 같은 digest 세대로 함께 올립니다. 액션은 전체 커밋 SHA로, 베이스 이미지는 다이제스트로 고정합니다(INV-08).
+3. `Cargo.lock`을 함께 갱신하고 `cargo test --locked --workspace`로 컴파일·시험을 확인합니다. 베이스 이미지를 올렸으면 새 다이제스트로 실제 실행해 패키지 설치가 되는지 확인합니다.
+4. 통합 PR 본문에 원래 보안 업데이트 PR 번호를 모두 적고, 통합 PR이 병합되면 원래 PR들을 닫습니다.
+
 ### 커밋하지 않는 것
 
 - 법령 원문 데이터(law.go.kr XML, 스냅샷, 빌드 결과)
