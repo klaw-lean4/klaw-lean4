@@ -18744,9 +18744,9 @@ fn main() {
         let pack_v2 = pack_src_with("struct PackHelper(u32); impl PackHelper { fn norm(&self) -> u32 { self.0 + 2 } } pub fn strip_dynamic_fields(x: u32) -> u32 { let p = PackHelper(x); p.norm() }");
         let main_h1 = "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } fn skeleton(x: u32) -> u32 { Helper(x).compute() } fn context_view(x: u32) -> u32 { skeleton(x) }";
         let main_h2 = "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } fn skeleton(x: u32) -> u32 { Helper(x).compute() } fn context_view(x: u32) -> u32 { skeleton(x) }";
-        let sig1 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &pack, main_h1, "pipe").unwrap();
-        let sig2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &pack, main_h2, "pipe").unwrap();
-        let sig_pack2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &pack_v2, main_h1, "pipe").unwrap();
+        let sig1 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack), main_h1, "pipe").unwrap();
+        let sig2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack), main_h2, "pipe").unwrap();
+        let sig_pack2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v2), main_h1, "pipe").unwrap();
         assert_ne!(sig1.parse_ctx_ver, sig2.parse_ctx_ver, "local type method change in main.rs must rotate parse_ctx_ver");
         assert_ne!(sig1.parse_raw_ver, sig_pack2.parse_raw_ver, "local type method change in parse_pack.rs must rotate parse_raw_ver");
 
