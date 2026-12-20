@@ -193,7 +193,12 @@ fn probe_lean_libdir_via_lake(lean_dir: &Path, lake_exe: &str) -> Option<PathBuf
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let p = PathBuf::from(first);
+    let raw = PathBuf::from(first);
+    let p = if raw.is_relative() {
+        lean_dir.join(raw)
+    } else {
+        raw
+    };
     if p.is_dir() {
         Some(p)
     } else {
@@ -266,23 +271,25 @@ pub fn resolve_leanchecker_identity(
         }));
     }
     if let Some(probed) = probe_leanchecker_via_lake(lean_dir, lake_exe) {
-        let canon = fs::canonicalize(&probed).unwrap_or(probed);
-        if let Ok(sha) = crate::sha256_file(&canon.to_string_lossy()) {
-            return Ok(Some(LeancheckerIdentity {
-                sha256_tag: format!("probed:{sha}"),
-                exec_prog: canon.to_string_lossy().into_owned(),
-                bin_path: canon,
-            }));
+        if let Ok(canon) = fs::canonicalize(&probed) {
+            if let Ok(sha) = crate::sha256_file(&canon.to_string_lossy()) {
+                return Ok(Some(LeancheckerIdentity {
+                    sha256_tag: format!("probed:{sha}"),
+                    exec_prog: canon.to_string_lossy().into_owned(),
+                    bin_path: canon,
+                }));
+            }
         }
     }
     if let Some(elan_bin) = elan_leanchecker_candidate(toolchain) {
-        let canon = fs::canonicalize(&elan_bin).unwrap_or(elan_bin);
-        if let Ok(sha) = crate::sha256_file(&canon.to_string_lossy()) {
-            return Ok(Some(LeancheckerIdentity {
-                sha256_tag: format!("elan:{sha}"),
-                exec_prog: canon.to_string_lossy().into_owned(),
-                bin_path: canon,
-            }));
+        if let Ok(canon) = fs::canonicalize(&elan_bin) {
+            if let Ok(sha) = crate::sha256_file(&canon.to_string_lossy()) {
+                return Ok(Some(LeancheckerIdentity {
+                    sha256_tag: format!("elan:{sha}"),
+                    exec_prog: canon.to_string_lossy().into_owned(),
+                    bin_path: canon,
+                }));
+            }
         }
     }
     Ok(None)
@@ -380,26 +387,28 @@ pub fn parse_lean_imports_checked(src_path: &Path) -> Result<(bool, Vec<String>)
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "prelude" || trimmed.starts_with("prelude ") {
+        fn strip_kw_ws<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
+            let r = input.strip_prefix(kw)?;
+            if r.starts_with(char::is_whitespace) {
+                Some(r.trim_start())
+            } else {
+                None
+            }
+        }
+        if imports.is_empty() && (trimmed == "prelude" || strip_kw_ws(trimmed, "prelude").is_some())
+        {
             has_prelude = true;
             continue;
         }
-        let rest = if let Some(r) = trimmed.strip_prefix("import ") {
-            r
-        } else if let Some(r) = trimmed.strip_prefix("public import ") {
-            r
-        } else if let Some(r) = trimmed.strip_prefix("private import ") {
-            r
-        } else if let Some(r) = trimmed.strip_prefix("meta import ") {
-            r
-        } else {
-            continue;
+        let after_vis = strip_kw_ws(trimmed, "public")
+            .or_else(|| strip_kw_ws(trimmed, "private"))
+            .or_else(|| strip_kw_ws(trimmed, "meta"))
+            .unwrap_or(trimmed);
+        let Some(after_import) = strip_kw_ws(after_vis, "import") else {
+            // Lean 4 문법상 모듈 헤더(`prelude? import*`)가 끝나고 첫 선언·명령이 시작되면 이후 줄에는 import 가 올 수 없다.
+            break;
         };
-        let rest = rest
-            .trim_start()
-            .strip_prefix("all ")
-            .unwrap_or(rest)
-            .trim_start();
+        let rest = strip_kw_ws(after_import, "all").unwrap_or(after_import);
         for tok in rest.split_whitespace() {
             if tok
                 .chars()
@@ -2222,6 +2231,26 @@ mod tests {
             .zip(tgt_comps.iter())
             .take_while(|(a, b)| a == b)
             .count();
+        // lean_dir 안에만 존재하는 상대 파일명을 전달했을 때 lean_dir 미끼로 빠지지 않고 cwd 기준으로 거부하는지 항상 검증
+        let unique_decoy_name = format!("klaw_only_in_lean_dir_decoy_{}.bin", std::process::id());
+        fs::write(lean_dir.join(&unique_decoy_name), b"WRONG-LEAN-DIR-DECOY").unwrap();
+        assert!(
+            resolve_leanchecker_identity(
+                &lean_dir,
+                "leanprover/lean4:v4.35.0",
+                &fake_lake.to_string_lossy(),
+                Some(Path::new(&unique_decoy_name)),
+            )
+            .is_err(),
+            "cwd 에 없는 상대 경로 override 가 lean_dir 내부 동명 미끼 파일로 해소되면 안 됨"
+        );
+        let _ = fs::remove_file(lean_dir.join(&unique_decoy_name));
+
+        #[cfg(unix)]
+        assert!(
+            common_len > 0,
+            "Unix 정규화 경로는 항상 루트('/')를 공유해야 함"
+        );
         if common_len > 0 {
             let mut rel_from_cwd = PathBuf::new();
             for _ in common_len..cwd_comps.len() {
@@ -2244,7 +2273,27 @@ mod tests {
             assert_eq!(rel_id.bin_path, target_canon);
             assert_eq!(rel_id.exec_prog, target_canon.to_string_lossy());
             assert_eq!(rel_id.sha256_tag, format!("override:{real_sha}"));
+        } else {
+            eprintln!(
+                "[lean_replay test] cross-drive cwd ({}) vs temp ({}): verified decoy rejection above",
+                cwd_canon.display(),
+                target_canon.display()
+            );
         }
+
+        // 탭 구분 import (`import\t...`) 및 헤더 종료 후 본문 내 가짜 `import ...` 무시 검증
+        let hdr_probe = root.join("header_tab_probe.lean");
+        fs::write(
+            &hdr_probe,
+            "prelude\t\nimport\tKLawC.Core\npublic\timport\tall\tKLawC.Theories\ndef body := 1\nimport FakeBodyAfterDecl\n",
+        )
+        .unwrap();
+        let (hp_pre, hp_imps) = parse_lean_imports_checked(&hdr_probe).unwrap();
+        assert!(hp_pre);
+        assert_eq!(
+            hp_imps,
+            vec!["KLawC.Core".to_string(), "KLawC.Theories".to_string()]
+        );
 
         // 9. KLAW_LEANCHECKER_BIN override + `lake env` LEAN_PATH 최우선 및 상대 LEAN_PATH(lean_dir 기준) 검증 (`INV-03`/`INV-10`):
         //    실행이 항상 `lake env <exec_prog>` 이므로 override 시에도 `lake env` LEAN_PATH 가
