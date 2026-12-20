@@ -1486,6 +1486,8 @@ impl ParsePackStore {
         // 이미 페이로드 해제 검증을 거친 verified_keys 에 같은 raw_sha 로 있을 때만 건너뛴다.
         // mtime·len 이 같아도 실제 파일 SHA-256 이 매니페스트와 다르면 건너뛰지 않는다(#1061).
         // get 검증 실패는 idx_cache/verified_cache 를 비우므로 이 단축을 타지 않는다.
+        let mut pre_read_pack: Option<Option<Vec<u8>>> = None;
+        let mut pre_read_committed: Option<bool> = None;
         if let (Some(mb), Some((len, mtime_ns))) = (&manifest_entry, Self::file_meta_key(&bpath)) {
             let verified_hit = self
                 .verified_cache
@@ -1501,35 +1503,39 @@ impl ParsePackStore {
                 .unwrap_or(false);
             if verified_hit {
                 // mtime·len 단축만으로는 같은 틱에 같은 길이로 덮어쓴 손상을 못 잡는다(#1061).
-                // 실제 파일 바이트의 SHA-256 을 매니페스트 해시와 대조해 디스크 변조를 확인한다.
-                let file_ok = fs::read(&bpath)
-                    .map(|pb| sha256_hex(&pb) == mb.file_sha256)
-                    .unwrap_or(false);
+                // 실제 파일 바이트의 SHA-256 을 매니페스트 해시와 대조해 디스크 변조를 확인하고,
+                // 단축 미적중 시 읽은 버퍼와 해시 판정을 아래 committed/salvage 경로에서 재사용한다.
+                let read_pack = fs::read(&bpath).ok();
+                let file_ok = read_pack
+                    .as_deref()
+                    .is_some_and(|pb| sha256_hex(pb) == mb.file_sha256);
                 if file_ok {
-                if let Ok(guard) = self.idx_cache.lock() {
-                    if let Some(idx) = guard.get(&bucket) {
-                        if batch.iter().all(|(sha, raw)| {
-                            idx.live
-                                .get(sha)
-                                .is_some_and(|e| e.raw_sha == sha256_bytes(raw))
-                        }) {
-                            return Ok(0);
+                    if let Ok(guard) = self.idx_cache.lock() {
+                        if let Some(idx) = guard.get(&bucket) {
+                            if batch.iter().all(|(sha, raw)| {
+                                idx.live
+                                    .get(sha)
+                                    .is_some_and(|e| e.raw_sha == sha256_bytes(raw))
+                            }) {
+                                return Ok(0);
+                            }
                         }
                     }
                 }
-                }
+                pre_read_pack = Some(read_pack);
+                pre_read_committed = Some(file_ok);
             }
         }
-        let fs_pack = fs::read(&bpath).ok();
+        let fs_pack = pre_read_pack.unwrap_or_else(|| fs::read(&bpath).ok());
 
         // 완료 판정: 매니페스트의 단일 파일 SHA-256 과 실제 파일 바이트가 일치해야 완료다(BLK-3).
         // legacy KPK2 는 매니페스트 이전 형식이라 인덱스 검증으로 정상 로드될 때만 사용한다.
-        let committed = match (&manifest_entry, &fs_pack) {
+        let committed = pre_read_committed.unwrap_or_else(|| match (&manifest_entry, &fs_pack) {
             (Some(mb), Some(pb)) => sha256_hex(pb) == mb.file_sha256,
             (Some(_), None) => false,
             (None, Some(pb)) => classify_pack(pb) == PackKind::LegacyDeflate,
             (None, None) => false,
-        };
+        });
 
         // KPK2 legacy 버킷: 변경이 없으면 그대로 두고, 변경이 있으면 버킷 전체를 KPK3 로 옮긴다.
         if committed && fs_pack.as_deref().map(classify_pack) == Some(PackKind::LegacyDeflate) {
@@ -2397,7 +2403,7 @@ mod tests {
     #[test]
     fn inv03_issue1061_same_length_flip_after_put_batch_rewrites_bucket() {
         // 같은 스토어 인스턴스에서 버킷 기록 직후 같은 길이로 마지막 바이트만 뒤집으면
-        // mtime 틱이 같아도 verified_cache 단축이 손상을 놓쳐야 한다(#1061).
+        // mtime 틱이 같아도 verified_cache 단축이 손상을 놓치지 않아야 한다(#1061).
         let dir = mk_tmp("1061_same_len_flip");
         let store = ParsePackStore::new(dir.clone());
         let key = format!("{:02x}{:02x}{:060x}", 0x05u8, 0x05u8, 5u32);
@@ -2406,14 +2412,63 @@ mod tests {
         assert_eq!(store.put_batch(&batch).unwrap(), 1);
         let bpath = dir.join("b05.pack");
         let good = fs::read(&bpath).unwrap();
+        let orig_mtime = fs::metadata(&bpath).unwrap().modified().unwrap();
+        let orig_meta =
+            ParsePackStore::file_meta_key(&bpath).expect("버킷 파일 메타 키가 존재해야 한다");
+
+        // 음성 대조(INV-10): 파일 바이트와 메타가 무변경이면 verified_cache 단축이 적중해 재작성하지 않는다.
+        assert_eq!(store.put_batch(&batch).unwrap(), 0);
+        assert_eq!(
+            fs::metadata(&bpath).unwrap().modified().unwrap(),
+            orig_mtime
+        );
+
+        // idx_cache 만 비워 단축 내부에서 하류 경로로 떨어질 때도 선읽기 버퍼를 재사용해 무재작성(0) 및 idx_cache 복구를 보장한다.
+        store.idx_cache.lock().unwrap().clear();
+        assert_eq!(store.put_batch(&batch).unwrap(), 0);
+        assert!(store.idx_cache.lock().unwrap().contains_key(&0x05));
+        assert_eq!(
+            fs::metadata(&bpath).unwrap().modified().unwrap(),
+            orig_mtime
+        );
+
+        // 양성 대조(INV-03/INV-10): 마지막 바이트를 뒤집고 mtime 을 원래 값으로 되돌려
+        // 파일시스템 틱 타이밍과 무관하게 동일 (len, mtime_ns) 단축 진입을 결정론적으로 강제한다.
         let mut flipped = good.clone();
         let l = flipped.len() - 1;
         flipped[l] ^= 0xff;
         assert_eq!(flipped.len(), good.len());
         fs::write(&bpath, &flipped).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&bpath)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert_eq!(
+            ParsePackStore::file_meta_key(&bpath),
+            Some(orig_meta),
+            "동일 (len, mtime_ns) 조건이 결정론적으로 고정되어야 공허 통과가 아니다"
+        );
+        {
+            let vguard = store.verified_cache.lock().unwrap();
+            let (vl, vm, _, vkeys) = vguard
+                .get(&0x05)
+                .expect("verified_cache 항목이 살아 있어야 한다");
+            assert_eq!((*vl, *vm), orig_meta);
+            assert!(vkeys.contains(&key));
+        }
 
-        assert_eq!(store.put_batch(&batch).unwrap(), 1, "손상 버킷은 재작성돼야 한다");
-        assert_eq!(fs::read(&bpath).unwrap(), good, "재작성 후 바이트가 원본과 같아야 한다");
+        assert_eq!(
+            store.put_batch(&batch).unwrap(),
+            1,
+            "손상 버킷은 재작성돼야 한다"
+        );
+        assert_eq!(
+            fs::read(&bpath).unwrap(),
+            good,
+            "재작성 후 바이트가 원본과 같아야 한다"
+        );
         assert_eq!(store.get(&key).as_deref(), Some(body.as_slice()));
         let _ = fs::remove_dir_all(&dir);
     }
