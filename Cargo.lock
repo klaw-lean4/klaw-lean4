@@ -430,6 +430,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "indexmap",
+ "klaw-pack",
  "klaw-xml",
  "rayon",
  "serde",
@@ -468,6 +469,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "klaw-pack"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "klaw-xml",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "zstd",
+]
+
+[[package]]
 name = "klaw-spec"
 version = "0.1.0"
 source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1#c07e904f0aca61ba3abcc10c0460aa32d9babd3f"
@@ -484,6 +498,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flate2",
+ "klaw-pack",
  "klaw-xml",
  "ksem-front",
  "rayon",
