@@ -4045,6 +4045,59 @@ mod tests {
     }
 
     #[test]
+    fn real_readmes_have_resolution_details_slot_and_roundtrip_1031() {
+        // #1031: 실제 README.md·README.en.md에 해소 세부 내역 슬롯이 있어야 하고,
+        // 합성 입력으로 재생성하면 슬롯이 세부 내역으로 채워지고 다시 실행하면 diff가 비어 있어야 한다.
+        let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = fs::read_to_string(repo.join("README.md")).unwrap();
+        let en = fs::read_to_string(repo.join("README.en.md")).unwrap();
+        assert!(
+            ko.contains("<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역"),
+            "KO README is missing the resolution details slot"
+        );
+        assert!(
+            en.contains("<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules"),
+            "EN README is missing the resolution details slot"
+        );
+
+        let root = temp_dir("1031-roundtrip");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+
+        let ko_path = root.join("README.md");
+        fs::copy(repo.join("README.md"), &ko_path).unwrap();
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let ko_got = fs::read_to_string(&ko_path).unwrap();
+        assert!(
+            ko_got.contains("전체 코퍼스의 논리·배타 조건 해소 세부 내역 (2건)"),
+            "KO details slot was not filled by sync"
+        );
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            ko_got,
+            fs::read_to_string(&ko_path).unwrap(),
+            "regenerating the real KO README must leave an empty diff"
+        );
+
+        let en_path = root.join("README.en.md");
+        fs::copy(repo.join("README.en.md"), &en_path).unwrap();
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let en_got = fs::read_to_string(&en_path).unwrap();
+        assert!(
+            en_got.contains("Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (2 resolved pairs)"),
+            "EN details slot was not filled by sync"
+        );
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            en_got,
+            fs::read_to_string(&en_path).unwrap(),
+            "regenerating the real EN README must leave an empty diff"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn corpus_sync_drops_handwritten_sentences_inside_report_block_1010() {
         // Negative: 생성 블록 안에 수기 문장을 넣으면 재생성에서 사라지고 템플릿 문장만 남는다.
         let root = temp_dir("1010-negative");
