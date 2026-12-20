@@ -16242,7 +16242,13 @@ fn main() {
                     fs::write(lean.join("KLawC/Core.lean"), "-- core\n").unwrap();
                     fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
                     fs::write(lean.join("KLawC/Laws/B000.lean"), format!("-- laws {tag}\n")).unwrap();
-                    println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000"]"#);
+                    // 실제 생산자 계약: 인용이 있으면 Refs/R*.lean, 날짜·기간 결함이
+                    // 있으면 Dates.lean·Periods.lean 을 쓰고 모듈 목록에 넣는다.
+                    fs::create_dir_all(lean.join("KLawC/Refs")).unwrap();
+                    fs::write(lean.join("KLawC/Refs/R000.lean"), format!("-- refs {tag}\n")).unwrap();
+                    fs::write(lean.join("KLawC/Dates.lean"), "-- dates\n").unwrap();
+                    fs::write(lean.join("KLawC/Periods.lean"), "-- periods\n").unwrap();
+                    println!(r#"["KLawC.Core","KLawC.Theories","KLawC.Laws.B000","KLawC.Refs.R000","KLawC.Dates","KLawC.Periods"]"#);
                 }
             }
         },

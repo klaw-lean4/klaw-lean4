@@ -566,6 +566,20 @@ fn collect_regular_files_checked(
     out: &mut Vec<PathBuf>,
     had_err: &mut bool,
 ) {
+    collect_regular_files_checked_ex(base, dir, ancestors, out, had_err, false)
+}
+
+/// `skip_dot_lake` 이면 `.lake` 디렉터리(영속 캐시 심링크 포함)를 순회하지 않는다.
+/// Lean 소스 트리 총계·계수는 빌드 산출물 캐시(`.lake` 너머 `.olean`·패키지 소스)와
+/// 무관해야 하며, 캐시 크기에 비례하는 순회나 깨진 심링크로 스킵이 꺼지면 안 된다.
+fn collect_regular_files_checked_ex(
+    base: &Path,
+    dir: &Path,
+    ancestors: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+    had_err: &mut bool,
+    skip_dot_lake: bool,
+) {
     let Ok(canon) = fs::canonicalize(dir) else {
         *had_err = true;
         return;
@@ -592,6 +606,9 @@ fn collect_regular_files_checked(
     }
     entries.sort();
     for p in entries {
+        if skip_dot_lake && p.file_name().and_then(|n| n.to_str()) == Some(".lake") {
+            continue;
+        }
         let Ok(sym_md) = fs::symlink_metadata(&p) else {
             *had_err = true;
             continue;
@@ -608,7 +625,7 @@ fn collect_regular_files_checked(
             sym_md
         };
         if md.is_dir() {
-            collect_regular_files_checked(base, &p, ancestors, out, had_err);
+            collect_regular_files_checked_ex(base, &p, ancestors, out, had_err, skip_dot_lake);
         } else if md.is_file() {
             match p.strip_prefix(base) {
                 Ok(rel) => out.push(rel.to_path_buf()),
@@ -1174,6 +1191,15 @@ fn list_dir_matching_strict(
     ext_filter: Option<&str>,
     recursive: bool,
 ) -> Result<Vec<PathBuf>, String> {
+    list_dir_matching_strict_ex(dir, ext_filter, recursive, false)
+}
+
+fn list_dir_matching_strict_ex(
+    dir: &Path,
+    ext_filter: Option<&str>,
+    recursive: bool,
+    skip_dot_lake: bool,
+) -> Result<Vec<PathBuf>, String> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -1184,7 +1210,7 @@ fn list_dir_matching_strict(
         let mut rels = Vec::new();
         let mut ancestors = BTreeSet::new();
         let mut had_err = false;
-        collect_regular_files_checked(dir, dir, &mut ancestors, &mut rels, &mut had_err);
+        collect_regular_files_checked_ex(dir, dir, &mut ancestors, &mut rels, &mut had_err, skip_dot_lake);
         if had_err {
             return Err(format!(
                 "디렉터리 재귀 탐색 오류 또는 심볼릭 링크 순환: {}",
@@ -1199,6 +1225,9 @@ fn list_dir_matching_strict(
         for ent in rd {
             let ent = ent.map_err(|e| format!("디렉터리 항목 오류 ({}): {e}", dir.display()))?;
             let p = ent.path();
+            if skip_dot_lake && p.file_name().and_then(|n| n.to_str()) == Some(".lake") {
+                continue;
+            }
             let md = fs::symlink_metadata(&p)
                 .map_err(|e| format!("항목 메타데이터 실패 ({}): {e}", p.display()))?;
             if !md.is_file() {
@@ -1236,10 +1265,16 @@ fn parse_dir_count_spec(spec: &str) -> (&str, Option<&str>, bool) {
     (rel_dir, ext_opt, recursive)
 }
 
+/// Lean 소스 트리 아래 계수인지. 이 경우 `.lake` 빌드 캐시는 계수에서 제외한다.
+fn is_lean_rel_dir(rel_dir: &str) -> bool {
+    rel_dir == "lean" || rel_dir.starts_with("lean/")
+}
+
 fn check_dir_count_spec(out: &Path, spec: &str, expected: usize) -> Result<(), String> {
     let (rel_dir, ext_opt, recursive) = parse_dir_count_spec(spec);
     let dir = out.join(rel_dir);
-    let files = list_dir_matching_strict(&dir, ext_opt, recursive)?;
+    let files =
+        list_dir_matching_strict_ex(&dir, ext_opt, recursive, is_lean_rel_dir(rel_dir))?;
     if files.len() != expected {
         // 어떤 잔재를 지워야 검증이 풀리는지 파일 이름까지 드러낸다(상한 10개).
         let shown: Vec<String> = files
@@ -1818,7 +1853,14 @@ fn record_out_dir_files(
         let mut rels = Vec::new();
         let mut ancestors = BTreeSet::new();
         let mut had_err = false;
-        collect_regular_files_checked(out, &dir, &mut ancestors, &mut rels, &mut had_err);
+        collect_regular_files_checked_ex(
+            out,
+            &dir,
+            &mut ancestors,
+            &mut rels,
+            &mut had_err,
+            is_lean_rel_dir(rel_dir),
+        );
         if had_err {
             return Err(format!("산출물 디렉터리 재귀 탐색 오류: {}", dir.display()));
         }
@@ -1881,6 +1923,8 @@ fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
         "lean/KLawC/Core.lean",
         "lean/KLawC/Theories.lean",
         "lean/KLawC/AuditCmd.lean",
+        "lean/KLawC/Dates.lean",
+        "lean/KLawC/Periods.lean",
     ] {
         record_absent_expectation(rec, f);
     }
@@ -1888,6 +1932,7 @@ fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
         "lean/KLawC/Core|lean|rec",
         "lean/KLawC/Theories|lean|rec",
         "lean/KLawC/Laws|lean|rec",
+        "lean/KLawC/Refs|lean|rec",
     ] {
         rec.dir_counts.insert(spec.into(), 0);
     }
@@ -1920,18 +1965,22 @@ fn shards_zero_is_legitimate(mods: &[Value]) -> bool {
 /// tables 단계 Lean 산출물을 기록한다(`--no-lean` 이 아닐 때).
 /// 현재 모듈이 사는 최상위 디렉터리는 재귀 계수·해시를 고정하고, 모듈이 없는 비소유
 /// 디렉터리·단일 파일은 0개 계수·부재를 고정해 옛 테이블 잔재가 유효 산출물로 기록되지 않게 한다.
-/// 소유 디렉터리(Core/Theories/Laws/Checks/Shards)와 소유 단일 파일(Core/Theories/
-/// AuditCmd/PenaltyTargets/KLawC.lean)은 각 소유 단계 레코드가 고정하므로 여기서 건드리지 않는다.
+/// 소유 디렉터리(Core/Theories/Laws/Refs/Checks/Shards)와 소유 단일 파일(Core/Theories/
+/// AuditCmd/Dates/Periods/PenaltyTargets/KLawC.lean)은 각 소유 단계 레코드가 고정하므로
+/// 여기서 건드리지 않는다. Refs/Dates/Periods 는 klaw-emit 산출물이라 tables 가 잔재로
+/// 취급하면 정상 빌드의 스킵이 영구히 거부된다.
 fn record_tables_lean_outputs(
     out: &Path,
     rec: &mut StageRecord,
     stage_added_mods: &[Value],
 ) -> R<()> {
-    const OWNED_DIRS: [&str; 5] = ["Core", "Theories", "Laws", "Checks", "Shards"];
-    const OWNED_FILES: [&str; 4] = [
+    const OWNED_DIRS: [&str; 6] = ["Core", "Theories", "Laws", "Refs", "Checks", "Shards"];
+    const OWNED_FILES: [&str; 6] = [
         "Core.lean",
         "Theories.lean",
         "AuditCmd.lean",
+        "Dates.lean",
+        "Periods.lean",
         "PenaltyTargets.lean",
     ];
     let mut module_rels: BTreeSet<String> = BTreeSet::new();
@@ -2027,7 +2076,9 @@ fn leftover_expectation_violations(out: &Path, rec: &StageRecord) -> Vec<String>
         }
         let (rel_dir, ext_opt, recursive) = parse_dir_count_spec(spec);
         let dir = out.join(rel_dir);
-        if let Ok(files) = list_dir_matching_strict(&dir, ext_opt, recursive) {
+        if let Ok(files) =
+            list_dir_matching_strict_ex(&dir, ext_opt, recursive, is_lean_rel_dir(rel_dir))
+        {
             for r in files.iter().take(10) {
                 bad.push(dir.join(r).display().to_string());
             }
@@ -2073,7 +2124,7 @@ fn record_lean_tree_total(
         return Ok(Vec::new());
     };
     rec.dir_counts.insert("lean|lean|rec".into(), pinned.len());
-    let actual = list_dir_matching_strict(&out.join("lean"), Some("lean"), true)
+    let actual = list_dir_matching_strict_ex(&out.join("lean"), Some("lean"), true, true)
         .map_err(|x| format!("Lean 트리 전체 계수 실패: {x}"))?;
     let mut extras: Vec<String> = actual
         .iter()
@@ -2249,6 +2300,35 @@ fn record_stage_after_exec_inner(
                     } else {
                         0
                     };
+                    // klaw-emit 생산자 계약의 나머지 산출물: 인용이 있으면 Refs/R*.lean
+                    // (모듈 KLawC.Refs.*), 날짜·기간 결함이 있으면 Dates.lean·
+                    // Periods.lean 을 쓰고 모듈 목록에 넣는다. 모듈이 없으면 생산자가
+                    // 옛 파일을 지우므로 남은 파일은 잔재다(해시로 고정하지 않는다).
+                    let n_refs = if stage_added_mods.iter().any(|m| {
+                        m.as_str().is_some_and(|x| x.starts_with("KLawC.Refs."))
+                    }) {
+                        record_out_dir_files(
+                            &b.out,
+                            &mut rec.outputs,
+                            "lean/KLawC/Refs",
+                            Some("lean"),
+                            true,
+                        )?
+                    } else {
+                        0
+                    };
+                    for (module, rel) in [
+                        ("KLawC.Dates", "lean/KLawC/Dates.lean"),
+                        ("KLawC.Periods", "lean/KLawC/Periods.lean"),
+                    ] {
+                        if stage_added_mods.iter().any(|m| m.as_str() == Some(module)) {
+                            record_required_out_file(&b.out, &mut rec.outputs, rel)?;
+                        } else {
+                            record_absent_expectation(&mut rec, rel);
+                        }
+                    }
+                    rec.dir_counts
+                        .insert("lean/KLawC/Refs|lean|rec".into(), n_refs);
                     rec.dir_counts
                         .insert("lean/KLawC/Core|lean|rec".into(), n_core);
                     rec.dir_counts
@@ -2628,10 +2708,30 @@ fn is_slice_key_name(name: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
+/// 디렉터리와 그 아래 항목들의 최신 mtime(ms). 블롭 파일 내용 수정은 디렉터리 자체
+/// mtime 을 갱신하지 않으므로 재귀로 봐야 오래 도는 다른 빌드의 블롭을 지우지 않는다.
+/// 심링크는 따라가지 않고 링크 자체 mtime 만 본다. 읽기 실패 시 `None`(보존 방향).
+fn newest_mtime_ms(path: &Path) -> Option<u64> {
+    let md = fs::symlink_metadata(path).ok()?;
+    let mut newest = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)?;
+    if md.is_dir() {
+        for ent in fs::read_dir(path).ok()? {
+            let ent = ent.ok()?;
+            newest = newest.max(newest_mtime_ms(&ent.path())?);
+        }
+    }
+    Some(newest)
+}
+
 /// 매니페스트에 없는 블롭 디렉터리 중 유예 기간(`BLOB_GC_GRACE_MS`)이 지난 것을 지운다.
 /// 호출자는 매니페스트 배타 잠금을 쥐고 있어야 한다. 최근 수정된 고아는 다른 빌드가 쓰는
-/// 중일 수 있어 남기며, 다음 flush 에서 유예가 지나면 정리된다. 삭제 실패는 경고만 하고
-/// 빌드를 막지 않는다(다음 flush 에서 재시도된다).
+/// 중일 수 있어 남기며, 다음 flush 에서 유예가 지나면 정리된다. 유예 판정은 디렉터리
+/// 자체가 아니라 재귀 최신 mtime 기준이다. 삭제 실패는 경고만 하고 빌드를 막지
+/// 않는다(다음 flush 에서 재시도된다).
 fn gc_orphan_blob_dirs(
     ckpt_root: &Path,
     keep: &BTreeSet<String>,
@@ -2655,12 +2755,7 @@ fn gc_orphan_blob_dirs(
         if !md.is_dir() {
             continue;
         }
-        let modified_ms = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(now_unix_ms);
+        let modified_ms = newest_mtime_ms(&path).unwrap_or(now_unix_ms);
         if now_unix_ms.saturating_sub(modified_ms) < grace_ms {
             continue;
         }
@@ -3653,6 +3748,184 @@ mod tests {
         let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, BLOB_GC_GRACE_MS);
         assert_eq!(removed, 0, "orphan inside grace period must survive");
         assert!(blobs_root.join(&grace_orphan).is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_emit_refs_dates_periods_lake_exclusion_and_blob_gc_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_refs_dates_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        // 실제 klaw-emit 계약대로 Refs/Dates/Periods 를 포함한 깨끗한 트리 (양성).
+        let emit_files = [
+            "lean/KLawC/Core.lean",
+            "lean/KLawC/Theories.lean",
+            "lean/KLawC/AuditCmd.lean",
+            "lean/KLawC/Laws/B000.lean",
+            "lean/KLawC/Refs/R000.lean",
+            "lean/KLawC/Dates.lean",
+            "lean/KLawC/Periods.lean",
+        ];
+        let mut stages: BTreeMap<String, StageRecord> = BTreeMap::new();
+        for (stage, files) in [
+            ("emit", &emit_files[..]),
+            ("tables", &["lean/KLawC/Brackets/B1.lean"][..]),
+            ("norm_checks", &[][..]),
+            ("shards", &["lean/KLawC.lean"][..]),
+        ] {
+            let mut outputs = BTreeMap::new();
+            for rel in files {
+                let f = out.join(rel);
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(&f, "-- x\n").unwrap();
+                record_required_out_file(&out, &mut outputs, rel).unwrap();
+            }
+            stages.insert(
+                stage.into(),
+                StageRecord {
+                    sig: format!("sig_{stage}"),
+                    outputs,
+                    ..Default::default()
+                },
+            );
+        }
+        // tables 는 emit 소유 Refs/Dates/Periods 에 0개·부재 기대값을 걸지 않는다.
+        let mut t_rec = StageRecord {
+            sig: "sig_tables".into(),
+            ..Default::default()
+        };
+        record_tables_lean_outputs(&out, &mut t_rec, &[serde_json::json!("KLawC.Brackets.B1")]).unwrap();
+        assert!(
+            !t_rec.dir_counts.contains_key("lean/KLawC/Refs|lean|rec"),
+            "Refs is emit-owned; tables must not pin a zero count: {:?}",
+            t_rec.dir_counts
+        );
+        for rel in ["lean/KLawC/Dates.lean", "lean/KLawC/Periods.lean"] {
+            assert!(
+                !t_rec.absent_outputs.iter().any(|x| x == rel),
+                "{rel} is emit-owned; tables must not pin absence"
+            );
+        }
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &t_rec, false, false).is_ok(),
+            "tables record must not reject legitimate emit outputs"
+        );
+
+        fs::write(out.join("state.json"), "{}\n").unwrap();
+        let mut state_rec = StageRecord {
+            sig: "sig_state".into(),
+            ..Default::default()
+        };
+        record_required_out_file(&out, &mut state_rec.outputs, "state.json").unwrap();
+        let extras = record_lean_tree_total(&out, &stages, &mut state_rec).unwrap();
+        assert!(
+            extras.is_empty(),
+            "Refs/Dates/Periods are pinned emit outputs, not extras: {extras:?}"
+        );
+        assert_eq!(state_rec.dir_counts.get("lean|lean|rec"), Some(&9));
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &state_rec, false, false).is_ok(),
+            "clean tree with Refs/Dates/Periods must verify (positive control)"
+        );
+
+        // 기록 후 Refs 아래 주입된 잔재는 총계 불일치로 거부된다 (음성 대조).
+        let injected = out.join("lean/KLawC/Refs/R999.lean");
+        fs::write(&injected, "-- injected\n").unwrap();
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &state_rec, false, false).is_err(),
+            "post-record injected Refs leftover must fail verification"
+        );
+        fs::remove_file(&injected).unwrap();
+
+        // lean/.lake 영속 캐시(패키지 .lean·깨진 심링크)는 총계 탐색에서 제외된다.
+        let lake_pkg = out.join("lean/.lake/packages/pkg/Pkg.lean");
+        fs::create_dir_all(lake_pkg.parent().unwrap()).unwrap();
+        fs::write(&lake_pkg, "-- package source\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            out.join("lean/.lake/does-not-exist"),
+            out.join("lean/.lake/broken-link"),
+        )
+        .unwrap();
+        let mut state_rec2 = StageRecord {
+            sig: "sig_state".into(),
+            ..Default::default()
+        };
+        record_required_out_file(&out, &mut state_rec2.outputs, "state.json").unwrap();
+        let extras = record_lean_tree_total(&out, &stages, &mut state_rec2).unwrap();
+        assert!(
+            extras.is_empty(),
+            ".lake cache contents must not count as extras: {extras:?}"
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &state_rec2, false, false).is_ok(),
+            ".lake cache must not break total-count verification"
+        );
+
+        // emit 미실행 기대값은 Dates/Periods 부재와 Refs 0개를 포함한다.
+        let mut not_ran = StageRecord {
+            sig: "sig_emit".into(),
+            ..Default::default()
+        };
+        record_emit_not_ran_expectations(&mut not_ran);
+        for rel in ["lean/KLawC/Dates.lean", "lean/KLawC/Periods.lean"] {
+            assert!(not_ran.absent_outputs.iter().any(|x| x == rel));
+        }
+        assert_eq!(
+            not_ran.dir_counts.get("lean/KLawC/Refs|lean|rec"),
+            Some(&0)
+        );
+        let violations = leftover_expectation_violations(&out, &not_ran);
+        assert!(
+            violations.iter().any(|v| v.ends_with("Refs/R000.lean")),
+            "not-ran expectations must name leftover Refs files: {violations:?}"
+        );
+
+        // 블롭 GC 유예는 재귀 최신 mtime 기준이다: 디렉터리 mtime 이 오래됐어도
+        // 안쪽 블롭 파일이 최근이면 다른 빌드가 쓰는 중일 수 있어 남긴다.
+        let ckpt_root = dir.join("cache/stage_ckpt");
+        let orphan = "e".repeat(64);
+        let orphan_dir = ckpt_root.join("blobs").join(&orphan);
+        fs::create_dir_all(orphan_dir.join("resolve")).unwrap();
+        fs::write(orphan_dir.join("resolve/refs.jsonl"), "{}\n").unwrap();
+        #[cfg(unix)]
+        {
+            let st = std::process::Command::new("touch")
+                .arg("-d")
+                .arg("@1000000000")
+                .arg(&orphan_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "touch must backdate the orphan directory");
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let keep: BTreeSet<String> = BTreeSet::new();
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, BLOB_GC_GRACE_MS);
+        assert_eq!(
+            removed, 0,
+            "orphan with a recent nested blob file must survive GC"
+        );
+        assert!(orphan_dir.is_dir());
+        // 유예가 재귀 최신 mtime 기준으로도 지나면 정리된다.
+        let removed = gc_orphan_blob_dirs(
+            &ckpt_root,
+            &keep,
+            now_ms + BLOB_GC_GRACE_MS + 1,
+            BLOB_GC_GRACE_MS,
+        );
+        assert_eq!(removed, 1, "orphan past grace by newest mtime must be collected");
+        assert!(!orphan_dir.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
