@@ -7,7 +7,7 @@ resolver = "2"
 # 달라져, 같은 소스가 빌드 경로에 따라 다른 JSON·정규식 의미로 빌드된다.
 [workspace.dependencies]
 klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
-klaw-norm = { git = "https://github.com/klaw-lean4/klaw-verify", tag = "v0.1.2" }
+klaw-norm = { git = "https://github.com/klaw-lean4/klaw-verify", tag = "v0.1.3" }
 ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 chrono = "0.4"
 flate2 = "1"
