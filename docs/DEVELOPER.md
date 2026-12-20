@@ -30,7 +30,10 @@ cargo test --locked --workspace
 # 4) README 계약·링크·민감정보 검사
 cargo run --locked --bin klaw-tools -- readme-sync check --root .
 
-# 5) 통합 검증 게이트
+# 5) 매니페스트·잠금·git 의존성 고정 검사 (#921)
+cargo run --locked --bin klaw-tools -- supply-chain-check --root .
+
+# 6) 통합 검증 게이트
 bash scripts/check.sh
 ```
 
@@ -52,7 +55,6 @@ docker run --rm klaw-lean4 bash scripts/check.sh
 | `pilot/` | 헌법·국회법 의결 정족수 시범판 및 실제 탄핵 표결 5건 증명 |
 | `repos.lock.json` | 하위 기능 저장소(`klaw-spec`, `klaw-ingest`, `klaw-parser`, `klaw-verify`, `klaw-store`, `klaw-web`) 버전 고정 파일 |
 | `AGENTS.md`, `docs/agents/` | 에이전트·커밋·PR·불변식(`INV-01`~`INV-10`) 정본 규범 |
-| `SPEC.md`, `MIGRATION.md` | 메인 허브 인터페이스 계약 및 리포 분할 이력 |
 
 ## 4. 기여 및 PR 규칙
 

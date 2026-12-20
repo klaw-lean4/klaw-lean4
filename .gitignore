@@ -1,4 +1,8 @@
 /target/
+**/target/
+.env
+.env.*
+!.env.example
 /.klaw-bin/
 /lean/.lake/
 /pilot/.lake/
@@ -6,5 +10,6 @@
 *.ilean
 *.trace
 *.log
+.klaw-emit.lock
 .DS_Store
 Thumbs.db

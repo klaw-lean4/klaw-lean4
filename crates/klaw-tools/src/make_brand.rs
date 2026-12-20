@@ -71,10 +71,24 @@ pub fn banner_svg(dark: bool) -> String {
     )
 }
 
+/// 고유한 임시 이름으로 O_EXCL 로 연다. 예측 가능한 이름의 심볼릭 링크를 따라가지 않는다 (#870).
+fn unique_temp(out: &Path, name: &str, tag: &str) -> Result<std::path::PathBuf, String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..100 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = out.join(format!(".{name}.{tag}-{}-{seq}", std::process::id()));
+        if fs::symlink_metadata(&p).is_err() {
+            return Ok(p);
+        }
+    }
+    Err(format!("{name} 임시 파일 이름을 정하지 못했습니다"))
+}
+
 /// 세 SVG 를 한꺼번에 임시 파일로 쓴 뒤 이름을 바꿔, 중간 실패로 앞 파일만 바뀐 상태를 남기지 않는다.
 /// 이름 바꾸기 단계에서 실패하면 이미 바꾼 파일을 백업으로 되돌린다.
 /// 출력 파일이 심볼릭 링크면 링크 대상을 덮어쓰지 않고 거부한다.
 fn write_all(out: &Path, files: &[(&str, String)]) -> Result<(), String> {
+    use std::io::Write;
     for (name, _) in files {
         let target = out.join(name);
         match fs::symlink_metadata(&target) {
@@ -89,13 +103,54 @@ fn write_all(out: &Path, files: &[(&str, String)]) -> Result<(), String> {
             Ok(md) if !md.file_type().is_file() => {
                 return Err(format!("{name} 자리에 정규 파일이 아닌 항목이 있습니다"));
             }
+            #[cfg(unix)]
+            Ok(md) => {
+                use std::os::unix::fs::MetadataExt;
+                use std::os::unix::fs::PermissionsExt;
+                // 읽기 전용 파일을 경고 없이 교체하지 않는다 (#870).
+                if md.permissions().mode() & 0o222 == 0 {
+                    return Err(format!(
+                        "{name} 이 읽기 전용 파일입니다: {}",
+                        target.display()
+                    ));
+                }
+                // 이름 바꾸기로 하드링크를 조용히 끊지 않는다 (#870).
+                if md.nlink() > 1 {
+                    return Err(format!(
+                        "{name} 이 하드링크로 다른 이름과 이어져 있어 바꾸지 않습니다"
+                    ));
+                }
+            }
             _ => {}
         }
     }
     let mut temps: Vec<(std::path::PathBuf, &str)> = Vec::with_capacity(files.len());
     for (name, content) in files {
-        let tmp = out.join(format!(".{name}.tmp-{}", std::process::id()));
-        if let Err(e) = fs::write(&tmp, content) {
+        let tmp = match unique_temp(out, name, "tmp") {
+            Ok(p) => p,
+            Err(e) => {
+                for (p, _) in &temps {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        };
+        let res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            // 기존 파일의 권한을 그대로 옮겨 umask 로 넓어지지 않게 한다 (#870).
+            #[cfg(unix)]
+            if let Ok(md) = fs::metadata(out.join(name)) {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(md.permissions().mode() & 0o7777))?;
+            }
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
             for (p, _) in &temps {
                 let _ = fs::remove_file(p);
             }
@@ -107,48 +162,90 @@ fn write_all(out: &Path, files: &[(&str, String)]) -> Result<(), String> {
     commit_temps(out, &temps)
 }
 
-/// 임시 파일들을 제자리로 옮긴다. 기존 파일은 먼저 백업으로 비켜 두고,
-/// 중간에 실패하면 이미 옮긴 파일을 지우고 백업을 되돌려 부분 상태를 남기지 않는다.
+/// 임시 파일들을 제자리로 옮긴다. 파일마다 기존 파일을 백업으로 비켜 두고 바로 새 파일을 놓아,
+/// 모든 파일이 동시에 사라지는 구간을 만들지 않는다. 실패하면 이미 옮긴 파일을 되돌린다.
 fn commit_temps(out: &Path, temps: &[(std::path::PathBuf, &str)]) -> Result<(), String> {
     // (백업 경로, 이름) — 기존 파일이 있던 것만.
     let mut backups: Vec<(std::path::PathBuf, &str)> = Vec::new();
-    let restore = |backups: &[(std::path::PathBuf, &str)], placed: &[&str]| {
-        for name in placed {
+    let mut placed_new: Vec<&str> = Vec::new();
+    let cleanup_temps = |temps: &[(std::path::PathBuf, &str)]| {
+        for (p, _) in temps {
+            let _ = fs::remove_file(p);
+        }
+    };
+    let restore = |backups: &[(std::path::PathBuf, &str)], placed_new: &[&str]| {
+        for name in placed_new {
             let _ = fs::remove_file(out.join(name));
         }
         for (bak, name) in backups {
             let _ = fs::rename(bak, out.join(name));
         }
     };
-    for (_, name) in temps {
+    for (tmp, name) in temps {
         let target = out.join(name);
-        if fs::symlink_metadata(&target).is_ok() {
-            let bak = out.join(format!(".{name}.bak-{}", std::process::id()));
-            if let Err(e) = fs::rename(&target, &bak) {
-                restore(&backups, &[]);
-                for (p, _) in temps {
-                    let _ = fs::remove_file(p);
+        let had_existing = fs::symlink_metadata(&target).is_ok();
+        if had_existing {
+            let bak = match unique_temp(out, name, "bak") {
+                Ok(p) => p,
+                Err(e) => {
+                    restore(&backups, &placed_new);
+                    cleanup_temps(temps);
+                    return Err(e);
                 }
+            };
+            // 백업 자리에 이미 무언가 있으면 덮어쓰지 않는다.
+            if fs::symlink_metadata(&bak).is_ok() {
+                restore(&backups, &placed_new);
+                cleanup_temps(temps);
+                return Err(format!(
+                    "{name} 백업 자리가 이미 있습니다: {}",
+                    bak.display()
+                ));
+            }
+            if let Err(e) = fs::rename(&target, &bak) {
+                restore(&backups, &placed_new);
+                cleanup_temps(temps);
                 return Err(format!("{name} 백업 실패: {e}"));
             }
             backups.push((bak, name));
         }
-    }
-    let mut placed: Vec<&str> = Vec::new();
-    for (tmp, name) in temps {
-        if let Err(e) = fs::rename(tmp, out.join(name)) {
-            restore(&backups, &placed);
-            for (p, _) in temps {
-                let _ = fs::remove_file(p);
-            }
+        if let Err(e) = fs::rename(tmp, &target) {
+            restore(&backups, &placed_new);
+            cleanup_temps(temps);
             return Err(format!("{name} 이름 바꾸기 실패: {e}"));
         }
-        placed.push(name);
+        if !had_existing {
+            placed_new.push(name);
+        }
     }
+    // 디렉터리 항목을 디스크에 반영한다.
+    if let Ok(df) = fs::File::open(out) {
+        let _ = df.sync_all();
+    }
+    let mut cleanup_err: Option<String> = None;
     for (bak, _) in &backups {
-        let _ = fs::remove_file(bak);
+        if let Err(e) = fs::remove_file(bak) {
+            // 백업 삭제 실패를 삼키고 성공이라고 보고하지 않는다 (#870).
+            cleanup_err.get_or_insert_with(|| format!("백업 삭제 실패 {}: {e}", bak.display()));
+        }
+    }
+    if let Some(e) = cleanup_err {
+        return Err(e);
     }
     Ok(())
+}
+
+/// 제어문자를 그대로 터미널에 되찍지 않는다 (#870).
+fn escape_ctl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -510,7 +607,10 @@ fn validate_asset(kind: &str, asset: &str, generated: &str) -> Result<(), String
         ai += 1;
     }
     if ai != a_elems.len() {
-        return Err(format!("자산에 생성기 밖 요소가 {}개 더 있음", a_elems.len() - ai));
+        return Err(format!(
+            "자산에 생성기 밖 요소가 {}개 더 있음",
+            a_elems.len() - ai
+        ));
     }
 
     // 실제 자산 요소에서 색을 읽어 명암비를 계산한다 (#898).
@@ -595,16 +695,22 @@ pub fn run(args: &[String]) -> i32 {
         positional.push(a);
     }
     if help {
-        eprintln!("usage: klaw-tools make-brand [--] <out-dir>");
+        // 명시적 도움말은 표준 출력으로 낸다 (#870).
+        println!("usage: klaw-tools make-brand [--] <out-dir>");
         // -h 뒤에 여분 인자가 붙은 호출은 사용법만 찍고 성공으로 끝내지 않는다.
         return if args.len() == 1 { 0 } else { 2 };
     }
     if !unknown.is_empty() {
-        eprintln!("make-brand: 알 수 없는 인자: {}", unknown[0]);
+        eprintln!("make-brand: 알 수 없는 인자: {}", escape_ctl(unknown[0]));
         return 2;
     }
     if positional.len() != 1 {
         eprintln!("usage: klaw-tools make-brand [--] <out-dir>");
+        return 2;
+    }
+    if positional[0].is_empty() {
+        // 빈 문자열 출력 디렉터리가 현재 디렉터리에 조용히 쓰지 않게 한다 (#870).
+        eprintln!("make-brand: 출력 디렉터리 경로가 비어 있습니다");
         return 2;
     }
     let out = Path::new(positional[0]);
@@ -647,10 +753,7 @@ mod tests {
         let tmp_a = dir.join(".a.svg.tmp-test");
         fs::write(&tmp_a, "new-a").unwrap();
         // 두 번째 임시 파일이 없어 이름 바꾸기가 중간에 실패한다.
-        let temps = vec![
-            (tmp_a, "a.svg"),
-            (dir.join(".b.svg.tmp-test"), "b.svg"),
-        ];
+        let temps = vec![(tmp_a, "a.svg"), (dir.join(".b.svg.tmp-test"), "b.svg")];
         assert!(commit_temps(&dir, &temps).is_err());
         // 먼저 바꾼 a.svg 도 옛 내용으로 돌아오고 백업·임시 파일이 남지 않는다.
         assert_eq!(fs::read_to_string(dir.join("a.svg")).unwrap(), "old-a");
@@ -716,27 +819,51 @@ mod tests {
         assert!(validate_asset("banner-light.svg", &swapped, &gen_light).is_err());
 
         // 투명도 0 으로 숨긴 요소를 잡는다.
-        let hidden = replace_last(light.as_str(), r##" fill="#FFFFFF"/>"##, r##" fill="#FFFFFF" opacity="0"/>"##);
+        let hidden = replace_last(
+            light.as_str(),
+            r##" fill="#FFFFFF"/>"##,
+            r##" fill="#FFFFFF" opacity="0"/>"##,
+        );
         assert!(validate_asset("banner-light.svg", &hidden, &gen_light).is_err());
 
         // 저울 마크 패스 좌표 변경을 잡는다.
-        let moved_mark = light.replacen(r##"<path d="M20 30 H80"/>"##, r##"<path d="M20 30 H70"/>"##, 1);
+        let moved_mark = light.replacen(
+            r##"<path d="M20 30 H80"/>"##,
+            r##"<path d="M20 30 H70"/>"##,
+            1,
+        );
         assert!(validate_asset("banner-light.svg", &moved_mark, &gen_light).is_err());
 
         // 추가 요소를 잡는다.
-        let extra = light.replacen("</svg>", "<rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/>\n</svg>", 1);
+        let extra = light.replacen(
+            "</svg>",
+            "<rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/>\n</svg>",
+            1,
+        );
         assert!(validate_asset("banner-light.svg", &extra, &gen_light).is_err());
 
         // 작은따옴표·style 속성으로 색을 숨기는 길을 잡는다.
         let single_quote = light.replacen(r##"fill="#C9A227""##, r##"fill='#C9A227'"##, 1);
         assert!(validate_asset("banner-light.svg", &single_quote, &gen_light).is_err());
-        let styled = light.replacen(r##"fill="#C9A227""##, r##"style="fill:#FF0000" fill="#C9A227""##, 1);
+        let styled = light.replacen(
+            r##"fill="#C9A227""##,
+            r##"style="fill:#FF0000" fill="#C9A227""##,
+            1,
+        );
         assert!(validate_asset("banner-light.svg", &styled, &gen_light).is_err());
 
         // 강조 막대 위치·크기 변경을 잡는다.
-        let bar_pos = light.replacen(r##"x="441.89" y="56.0" width="40""##, r##"x="400.00" y="56.0" width="40""##, 1);
+        let bar_pos = light.replacen(
+            r##"x="441.89" y="56.0" width="40""##,
+            r##"x="400.00" y="56.0" width="40""##,
+            1,
+        );
         assert!(validate_asset("banner-light.svg", &bar_pos, &gen_light).is_err());
-        let bar_size = light.replacen(r##"x="441.89" y="56.0" width="40""##, r##"x="441.89" y="56.0" width="20""##, 1);
+        let bar_size = light.replacen(
+            r##"x="441.89" y="56.0" width="40""##,
+            r##"x="441.89" y="56.0" width="20""##,
+            1,
+        );
         assert!(validate_asset("banner-light.svg", &bar_size, &gen_light).is_err());
 
         // 깨진 글자 패스를 잡는다.
@@ -851,5 +978,55 @@ mod tests {
         fs::write(&file, "x").unwrap();
         assert_eq!(run(&[file.to_string_lossy().into_owned()]), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn empty_out_readonly_hardlink_and_mode_are_handled_870() {
+        // 빈 문자열 출력 디렉터리는 현재 디렉터리에 쓰지 않는다.
+        assert_eq!(run(&["".into()]), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tmp("modes870");
+            fs::create_dir_all(&dir).unwrap();
+            // 0600 파일은 권한을 넓히지 않고 그대로 유지한다.
+            fs::write(dir.join("logo.svg"), "old").unwrap();
+            fs::set_permissions(dir.join("logo.svg"), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 0);
+            let mode = fs::metadata(dir.join("logo.svg"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o600, "기존 파일 권한을 보존한다");
+            assert!(fs::read_to_string(dir.join("logo.svg"))
+                .unwrap()
+                .contains("<svg"));
+            // 읽기 전용 파일은 경고 없이 교체하지 않는다.
+            fs::set_permissions(dir.join("logo.svg"), fs::Permissions::from_mode(0o400)).unwrap();
+            assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 1);
+            // 하드링크도 조용히 끊지 않는다.
+            fs::set_permissions(dir.join("logo.svg"), fs::Permissions::from_mode(0o644)).unwrap();
+            let other = dir.join("other.svg");
+            fs::hard_link(dir.join("logo.svg"), &other).unwrap();
+            assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 1);
+            fs::remove_file(&other).unwrap();
+            // 예측 가능한 옛 임시 이름을 심볼릭 링크로 선점해도 따라가지 않는다.
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, "보존").unwrap();
+            let old_tmp = dir.join(format!(".banner-light.svg.tmp-{}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &old_tmp).unwrap();
+            assert_eq!(run(&[dir.to_string_lossy().into_owned()]), 0);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "보존");
+            assert!(fs::symlink_metadata(&old_tmp)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn escape_ctl_hides_control_characters_870() {
+        assert_eq!(escape_ctl("a\nb\u{1b}c"), "a\\u{a}b\\u{1b}c");
     }
 }

@@ -3,22 +3,17 @@ id: numeric-checks
 order: 10
 lang: ko
 title: 수치 검사
-summary: 수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 특칙·원칙 비율 요건 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.
-updated: 2026-12-18
-basis_commit: 8925d26d4132
+summary: 수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표와 세율표 동치(equiv), 위임 한도, 특칙·원칙 비율 요건, 국세 대응(mirror)·가산(surcharge)·기한(limitation)·근로시간(hours)·숫자 개정(amend) 검사와 별표 과태료의 행별 근거 추적을 설명합니다.
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-num/src/kfine.rs
-  - rust/klaw-num/src/kcap.rs
-  - rust/klaw-tables/src/ktax.rs
-  - rust/klaw-num/src/karith.rs
-  - rust/klaw-check/src/lib.rs
+  - crates/klaw-build/src/main.rs
+  - repos.lock.json
   - lean/KLawC/Core/Arith.lean
   - lean/KLawC/Core/Fine.lean
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
-  - rust/klaw-tables/src/kquorum.rs
   - lean/KLawC/Core/Quorum.lean
 keywords:
   - 수치 불일치
@@ -32,21 +27,28 @@ keywords:
 
 # 수치 검사
 
-법령에는 숫자가 많습니다. 기간("30일 이내"), 임기("2년"), 인원("5명 이상"), 금액("100만원 이하"), 비율("100분의 30"), 세율표. 숫자는 문장의 다른 부분보다 정확히 비교할 수 있어서, klaw는 숫자에 대해 다섯 가지 검사를 합니다.
+법령에는 숫자가 많습니다. 기간("30일 이내"), 임기("2년"), 인원("5명 이상"), 금액("100만원 이하"), 비율("100분의 30"), 세율표. 숫자는 문장의 다른 부분보다 정확히 비교할 수 있어서, klaw는 숫자에 대해 여러 검사를 합니다. 검사는 `klaw-verify` 저장소의 Rust `klaw-norm`·`klaw-num`·`klaw-tables`가 맡고, 허브의 `klaw-build`가 실행합니다. Python 경로는 전제하지 않습니다.
 
 | 검사 | 묻는 것 | 코드 | Lean | 등급 |
 |---|---|---|---|---|
-| 수치 불일치 | 같은 대상의 두 수치 구간이 겹치지 않는가 | `ksemcheck.check_qty_shard` | `disjointQ_sound` (`Q*`) | B / C |
-| 과태료 상한 | 과태료 금액이 상위법 상한 이하인가 | `ksem/kfine.py` | `Fine.all_within` (`W*`), `Fine.over` (`P*`) | 초과는 C |
-| 기한 모순 | 여러 기한 제약이 함께 성립할 수 있는가 | `ksemcheck.deadlines`, `check_dl_shard` | `Farkas.check_sound` (`Z*`) | C |
-| 누진 구간표 | 세율표 구간이 이어지고 경계 값이 같은가 | `ksem/ktax.py` | `Bracket.Table.ok_sound`, `jump_sound`, `gap_sound` | 끊김·겹침 A, 경계 불일치 M |
-| 위임 한도 | 시행령 값이 법률의 위임 한도 안인가 | `ksem/kcap.py` | `Cap.all_ok`, `over_upper`, `under_lower` | 반례 정리 |
+| 수치 불일치 | 같은 대상의 두 수치 구간이 겹치지 않는가 | `klaw-norm` | `disjointQ_sound` (`Q*`) | B / C |
+| 과태료 상한 | 과태료 금액이 상위법 상한 이하인가 | `klaw-num` | `Fine.all_within` (`W*`), `Fine.over` (`P*`) | 초과는 C |
+| 기한 모순 | 여러 기한 제약이 함께 성립할 수 있는가 | `klaw-norm` | `Farkas.check_sound` (`Z*`) | C |
+| 누진 구간표 | 세율표 구간이 이어지고 경계 값이 같은가 | `klaw-tables` | `Bracket.Table.ok_sound`, `jump_sound`, `gap_sound` | 끊김·겹침 A, 경계 불일치 M |
+| 세율표 동치 (`equiv`) | 명시 세율표 쌍이 동치인가 | `klaw-tables` | 생성 모듈 | 동치·반례·보류로 기록 |
+| 위임 한도 | 시행령 값이 법률의 위임 한도 안인가 | `klaw-num caps` | `Cap.all_ok`, `over_upper`, `under_lower` | 반례 정리 |
+| 국세 대응 (`mirror`) | 국세 대응 조문의 값이 서로 맞는가 | `klaw-tables` | 생성 모듈 | 어긋남·일몰 지남·대응 없음으로 기록 |
+| 가산 (`surcharge`) | 가산 관련 수치 분석 | `klaw-tables` | 생성 모듈 | `surcharges.jsonl` |
+| 기한 (`limitation`) | 기한 관련 수치 분석 | `klaw-tables` | 생성 모듈 | `limitation.jsonl` |
+| 근로시간 (`hours`) | 시간 관련 수치 분석 | `klaw-tables` | 생성 모듈 | `hours.jsonl` |
+| 숫자 개정 (`amend`) | 숫자 개정의 분류 | `klaw-tables` | 생성 모듈 | `amend_impact.jsonl` |
+| 비율 요건 | 특칙·원칙의 결의·보유 비율이 어떤 관계인가 | `klaw-tables` | `Quorum.covers_sound` | 같음·넓음·좁음·비교 불가 |
 
 ## 1. 수치를 읽는 법
 
 ### 단위 정규화
 
-숫자는 단위와 함께 읽고 하나의 단위 체계로 바꿉니다(`ksemcheck.quantities`). 금액은 원, 기간은 일·개월·년을 같은 종류끼리 비교할 수 있는 값으로, 인원은 명으로 바꿉니다. "1년 6개월"처럼 복합 값은 18개월 하나로 합칩니다. 관계어로 구간을 정합니다.
+숫자는 단위와 함께 읽고 하나의 단위 체계로 바꿉니다(`klaw-norm`의 `quantities`). 금액은 원, 기간은 일·개월·년을 같은 종류끼리 비교할 수 있는 값으로, 인원은 명으로 바꿉니다. "1년 6개월"처럼 복합 값은 18개월 하나로 합칩니다. 관계어로 구간을 정합니다.
 
 | 관계어 | 구간 |
 |---|---|
@@ -58,9 +60,9 @@ keywords:
 
 금액은 "3천300만원", "1억 2천만원", "5억원" 같은 한국어 표기를 계층적으로 읽습니다(`kfine.won`, `ktax.krw`). 이때 읽는 꼴을 좁게 잡습니다. 쉼표는 세 자리 묶음 사이에만 올 수 있고("1,234"), 작은 단위는 내림차순으로 한 번씩만 옵니다("1천2백3십4"). `조`·`천억`·`백억`·`십억` 단위도 읽습니다("1조원", "1천억원"). 읽지 못한 글자가 끼거나("1abc2"), 단위가 겹치거나("1억2억"), 금액 앞에 `△`·`−`·`－` 부호가 붙거나 감액 문맥의 음수 부호(`-100원`, `- 100원`)가 붙은 표기는 금액으로 세지 않되, 글머리표 `- 100만원` 과 범위 `50만원-100만원` 의 하이픈은 음수로 보지 않습니다. `100만원금` 처럼 `원` 뒤에 낱말이 이어지면 금액이 아닙니다. 정수가 아닌 금액("2.5원")은 반올림하지 않고 읽지 않으며, 깨진 금액이 뒤의 정상 금액까지 덮으면(`1억2억 3만원`) 공백으로 갈라 다시 읽어 `3만원`은 남깁니다. 표의 단위 칸은 쉼표 묶음을 검사하고(`1,2,3` 은 읽지 않음), 표 금액은 문서 순서로 냅니다. `0원`은 상한이 아닙니다(0을 상한으로 두면 모든 부과액이 위반이 됩니다). 비율은 "100분의 30", "30퍼센트", "천분의 5"·"백분의 20"처럼 숫자 없는 분모 표기까지 분수로 읽습니다.
 
-### 산술식 (`ksem/karith.py`)
+### 산술식 (`klaw-num`의 `karith`)
 
-세법 등에는 계산식이 나옵니다. `karith.py`는 이것을 식 나무로 만듭니다.
+세법 등에는 계산식이 나옵니다. `karith`는 이것을 식 나무로 만듭니다.
 
 - 기호 식: "(A － B + C) × D - E", "총급여액 - 3천300만원", "사업연도 월수 ÷ 12"
 - 상자 계산식: "한도금액 = (A － B + C) × D - E"와 그 아래 "A: …" 설명 줄
@@ -91,7 +93,7 @@ theorem q0_disjoint : ∀ p q : Nat, ¬ (q0a.memQ p q ∧ q0b.memQ p q) := disjo
 
 ### 무엇을 비교하지 않나: 오탐 줄이기
 
-처음 이 검사를 법률 4,506건에 돌렸을 때 수치 불일치 후보가 702건 나왔고, 표본을 원문과 대조하니 **전부 오탐**이었습니다(`docs/RIGOR.md` 12.3절). 원인을 하나씩 찾아 걸렀습니다.
+과거 측정에서는 이 검사를 처음 돌렸을 때 나온 수치 불일치 후보가 표본 대조에서 전부 오탐이었습니다(`docs/RIGOR.md` 12.3절, 과거 수치). 원인을 하나씩 찾아 걸렀습니다.
 
 | 원인 | 처리 |
 |---|---|
@@ -106,7 +108,7 @@ theorem q0_disjoint : ∀ p q : Nat, ¬ (q0a.memQ p q ∧ q0b.memQ p q) := disjo
 | 한정어가 다름 (기준 시점 "…받은 날부터", 비율의 모수 "…직위 총수의") | 수치를 지운 한정어가 같을 때만 |
 | 목적어 없는 행위("제출", "통지") | 무엇을 내는지 모르면 비교하지 않음 |
 
-결과: 법률 702건 → 0건, 조례 101건 → 1건. 재현율은 견본으로 확인합니다.
+현재 후보 수는 코퍼스마다 달라지므로 이 장에 고정하지 않습니다. 현재값은 해당 실행의 `quantity_conflicts.jsonl` 줄 수와 `coverage.json`으로 확인하고, 재현율은 견본으로 확인합니다.
 
 ### B와 C
 
@@ -116,7 +118,7 @@ B 등급은 두 문장이 모두 "값을 정하는 문장"이고, 조건·단서
 
 ### 무엇을 비교하나
 
-조례와 시행령이 정한 과태료 금액이 위임한 상위법의 상한 이하인지 봅니다(`ksem/kfine.py`). 조례의 상한은 다음 순서로 정합니다(2장).
+조례와 시행령이 정한 과태료 금액이 위임한 상위법의 상한 이하인지 봅니다(`klaw-num`의 `kfine`). 조례의 상한은 다음 순서로 정합니다(2장).
 
 1. 조례가 같은 단위에서 인용한 법률 조문에 "N원 이하의 과태료"가 있으면 그 상한
 2. 지방자치법 제156조 제2항: 공공시설 부정사용 50만원, 사용료 등의 징수를 면한 경우 면탈액의 5배
@@ -146,13 +148,13 @@ theorem p0_over : p0.cap < p0.amount := Fine.over _ (by decide)
 
 별표에서는 금액이 있는 행의 근거 칸에 적힌 법령 조문을 우선 사용합니다. 조문 바로 뒤에 항 번호가 있으면 그 항의 상한을 읽고, 해당 항에서 상한을 찾지 못했지만 조 전체에 상한이 있으면 조 전체로 돌아간 사실을 `para_fallback`에 남깁니다. 행이 조문을 인용했는데 그 인용에서 상한을 하나도 찾지 못해 별표 전체 상한으로 떨어질 때도 `para_fallback`을 true로 남기고 `amb_reason: ["row-caps-missing"]`을 붙입니다. 한 행에 근거 조가 여러 개면 금액 줄의 근거를 우선하고, 그 줄에 없으면 가장 가까운 위쪽 근거 줄을 사용해 `ambiguous`와 `amb_reason: ["near-line"]`으로 표시합니다. 선택한 행 근거에서 상한이 여러 개면 가장 큰 상한을 사용하고 `amb_reason: ["caps-differ"]`를 남기며, 인용한 조·항 번호가 법령 안에서 중복되면 같은 금액이 적혀 있어도 `ambiguous`(별표에서는 `amb_reason: ["duplicate-target"]`)로 표시합니다. 본문이 별표를 여러 단위에서 인용했는데 그 상한이 서로 다르면 행의 근거가 없을 때 상한을 한데 섞지 않고 `amb_reason: ["annex-caps-differ"]`로 표시하며, 같은 번호의 별표가 둘 이상이면 `annex-duplicate-number`를 남깁니다. 표의 `(단위: 만원)` 선언은 그 선언 뒤 같은 표 블록 안의 금액에만 붙습니다(뒤에 선 선언이 앞 금액에 소급하지 않고, 단위 없는 다음 표로 이어지지 않습니다). 단위는 만원·천원뿐 아니라 백만·십만·억·십억·백억·천억원도 읽으며, 단위 선언과 표 사이의 빈 줄은 건너뜁니다(표가 시작된 뒤의 빈 줄은 블록을 끝냅니다). 이 연결에는 여전히 휴리스틱이 있으므로 초과 후보는 C 등급입니다.
 
-`docs/ROADMAP.md`의 실데이터 조각(법률 79건)에서는 과태료 금액 97건이 모두 상한 이내였습니다.
+과태료 건수와 상한 초과 건수의 현재값은 해당 실행의 `fines.jsonl`과 `coverage.json`의 `fines`·`fines_over`로 확인합니다.
 
 ## 4. 기한 모순: Farkas 인증서
 
 ### 무엇을 비교하나
 
-기한은 **두 사건 사이의 날짜 차이**로 나타납니다(`ksemcheck.deadlines`). klaw는 세 꼴을 읽습니다.
+기한은 **두 사건 사이의 날짜 차이**로 나타납니다(`klaw-norm`의 `deadlines`). klaw는 세 꼴을 읽습니다.
 
 | 원문 꼴 | 제약 |
 |---|---|
@@ -166,10 +168,10 @@ theorem p0_over : p0.cap < p0.amount := Fine.over _ (by decide)
 
 3장에서 본 것처럼 이 문제는 "찾기는 어렵고 확인은 쉬운" 구조입니다.
 
-1. **찾기 (파이썬)**: 차이 제약 "x − y ≤ w"는 y에서 x로 가는 가중치 w의 간선으로 볼 수 있습니다. 제약들이 함께 성립할 수 없다는 것은 이 그래프에 **음의 순환**(가중치 합이 음수인 순환)이 있다는 것과 같습니다. `analysis.negative_cycle`이 Bellman–Ford 알고리즘으로 음의 순환을 찾고, 순환에 든 제약마다 승수 1을 줍니다. 일반 선형 제약은 `analysis.fourier_motzkin`(변수를 하나씩 소거하는 방법)이 승수를 찾습니다.
+1. **찾기 (Rust 검사 단계)**: 차이 제약 "x − y ≤ w"는 y에서 x로 가는 가중치 w의 간선으로 볼 수 있습니다. 제약들이 함께 성립할 수 없다는 것은 이 그래프에 **음의 순환**(가중치 합이 음수인 순환)이 있다는 것과 같습니다. `analysis.negative_cycle`이 Bellman–Ford 알고리즘으로 음의 순환을 찾고, 순환에 든 제약마다 승수 1을 줍니다. 일반 선형 제약은 `analysis.fourier_motzkin`(변수를 하나씩 소거하는 방법)이 승수를 찾습니다.
 2. **확인 (Lean 커널)**: 받은 승수로 제약들을 곱해 더했을 때 모든 변수 계수가 0이고 오른쪽이 음수인지 `Farkas.check`가 계산합니다. 건전성 정리 `check_sound`가 "통과하면 정말 해가 없다"를 보장합니다.
 
-생성 코드 `Checks/Z*.lean`은 `analysis.lean_farkas`가 만듭니다. 모양을 줄여 옮기면 이렇습니다.
+생성 코드 `Checks/Z*.lean`은 Farkas 인증서를 실어 만듭니다. 모양을 줄여 옮기면 이렇습니다.
 
 ```lean
 /-- [C·기한 모순] 같은 법령 가족의 기한 제약이 함께 성립할 수 없다 (Farkas 인증서)
@@ -178,11 +180,11 @@ theorem p0_over : p0.cap < p0.amount := Fine.over _ (by decide)
 theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x => check_sound [1, 1] _ x (by decide)
 ```
 
-`scripts/check.sh` 7b단계는 파이썬이 만든 인증서를 Lean 커널이 다시 확인하는지, 틀린 인증서는 거부하는지 시험합니다. 기한 모순이 C 등급인 이유는 사건 식별("통지일"과 "통지한 날"이 같은 사건인가)이 어간 일치에 기대기 때문입니다.
+`scripts/check.sh` 7b단계는 검사 단계가 만든 인증서를 Lean 커널이 다시 확인하는지, 틀린 인증서는 거부하는지 시험합니다. 기한 모순이 C 등급인 이유는 사건 식별("통지일"과 "통지한 날"이 같은 사건인가)이 어간 일치에 기대기 때문입니다.
 
-`docs/ROADMAP.md`의 실데이터 조각에서는 기한 모순이 0건이었고, 열린 이슈 #8은 "수치 불일치·기한 모순 0건"의 재현율 검증을 후속 과제로 다룹니다.
+기한 모순 건수의 현재값은 해당 실행의 `farkas_conflicts.jsonl` 줄 수와 `coverage.json`으로 확인합니다.
 
-## 5. 누진 구간표 (`ksem/ktax.py`, `Core/Bracket.lean`)
+## 5. 누진 구간표와 세율표 동치 (`klaw-tables`, `Core/Bracket.lean`)
 
 ### 무엇을 비교하나
 
@@ -240,7 +242,7 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 
 생성기는 표마다 `Table.ok t = true`를 `decide`로 닫고, 어긋난 이웃 쌍은 반례 정리로 냅니다(`Brackets/L*.lean`). 첫 행 아래나 마지막 행 위가 빈 표는 이웃 쌍이 없으므로 `Table.ok t = false` 정리로 냅니다. `scripts/check.sh` 6b단계의 세법 견본(`tests/samples/sample_tax`)에서는 정상 표 하나가 정리로 통과하고, 심어 둔 2억원 경계 불일치 한 건이 `bracketJump`(M)로 나와야 합니다.
 
-## 6. 위임 한도 (`ksem/kcap.py`, `Core/Cap.lean`)
+## 6. 위임 한도 (`klaw-num caps`, `Core/Cap.lean`)
 
 ### 무엇을 비교하나
 
@@ -272,7 +274,7 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 
 생성 코드 `Caps.lean`은 한도 안인 항목을 `kept_ok`로 한꺼번에 닫고, 넘는 항목마다 `over_k`를 냅니다. `scripts/check.sh` 6b단계의 견본에서는 비율 40% > 한도 30%인 한 건만 위반이어야 합니다.
 
-## 7. 특칙·원칙의 결의·보유 비율 요건 (`ksem/kquorum.py`, `Core/Quorum.lean`)
+## 7. 특칙·원칙의 결의·보유 비율 요건 (`klaw-tables`, `Core/Quorum.lean`)
 
 ### 무엇을 비교하나
 
@@ -306,4 +308,19 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 위임 한도     시행령 값이 법률 한도 안                          Caps.lean  all_ok, over_upper, under_lower
 ```
 
-공통 원칙은 같습니다. 찾기는 파이썬이 하고, 확인은 커널이 하며, "통과하면 성질이 성립한다"는 일반 정리는 한 번만 손으로 증명합니다.
+## 9. 그 밖의 수치 검사: equiv·mirror·surcharge·limitation·hours·amend
+
+`klaw-tables all`은 누진 구간표와 함께 다음 분석을 한 번의 스트리밍 패스로 실행하고, 각 결과를 JSONL과 Lean 생성 모듈로 냅니다. 허브 코드에서 확인되는 범위까지만 적습니다. 세부 판정 기준은 `klaw-verify` 저장소의 `klaw-tables` 크레이트가 정본입니다.
+
+| 검사 | 확인되는 내용 | 출력 |
+|---|---|---|
+| `equiv` | 명시 세율표 쌍을 대조해 동치·반례·보류로 나눔 | `equiv.jsonl` |
+| `mirror` | 국세 대응 조문과 값을 대조해 어긋남, 일몰 지남, 대응 없음을 셈 | `mirrors.jsonl` |
+| `surcharge` | 가산 관련 수치 분석 단계 | `surcharges.jsonl` |
+| `limitation` | 기한 관련 수치 분석 단계 | `limitation.jsonl` |
+| `hours` | 시간 관련 수치 분석 단계. 기준일은 빌드 기준일 또는 원문 날짜를 씀 | `hours.jsonl` |
+| `amend` | 숫자 개정을 분류해 셈 | `amend_impact.jsonl` |
+
+이 파일들은 완성된 산출물의 필수 구성 요소입니다. 하나라도 없거나 JSON 객체 줄로 읽히지 않으면 `klaw-build`는 산출물이 준비된 것으로 보지 않습니다. 건수의 현재값은 해당 실행의 각 JSONL 줄 수로 확인합니다.
+
+공통 원칙은 같습니다. 찾기는 Rust 검사 단계가 하고, 확인은 커널이 하며, "통과하면 성질이 성립한다"는 일반 정리는 한 번만 손으로 증명합니다.

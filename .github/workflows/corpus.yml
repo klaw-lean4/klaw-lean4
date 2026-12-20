@@ -14,16 +14,22 @@ jobs:
     env:
       KLAW_SNAP_ROOT: ${{ vars.KLAW_SNAP_ROOT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install pinned feature binaries
         run: |
           bash scripts/install-deps.sh
           echo "$PWD/.klaw-bin/bin" >> "$GITHUB_PATH"
+      - name: Build orchestrator & run sample E2E
+        run: |
+          cargo build --locked --release --bin klaw-build --bin klaw-emit
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+          "$PWD/target/release/klaw-build" all --raw tests/samples/sample --out build/ci-sample --no-lean
       - name: Verify corpus snapshot
         run: |
-          if [ -z "${KLAW_SNAP_ROOT:-}" ]; then
-            echo "KLAW_SNAP_ROOT is not configured; skipping corpus run."
+          if [ -z "${KLAW_SNAP_ROOT:-}" ] || [ ! -d "${KLAW_SNAP_ROOT}/current" ]; then
+            echo "KLAW_SNAP_ROOT/current is not configured; skipping full snapshot run."
             exit 0
           fi
-          cargo build --locked --release --bin klaw-build
-          ./target/release/klaw-build --help
+          "$PWD/target/release/klaw-build" full --snap "$KLAW_SNAP_ROOT/current" --out build/corpus-verify --law-only --no-sem --jobs 4

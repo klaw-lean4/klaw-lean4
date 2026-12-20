@@ -5,7 +5,6 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -108,21 +107,10 @@ fn fmt_pct(num: u64, den: u64, decimals: usize) -> String {
     }
 }
 
-fn default_today() -> String {
-    if let Ok(out) = Command::new("date").arg("+%Y-%m-%d").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-                return s;
-            }
-        }
-    }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    // Howard Hinnant civil-from-days (UTC)
+/// epoch 초의 한국 시각 날짜(YYYY-MM-DD). UTC+9 를 더한 뒤 UTC 달력 날짜로 읽는다.
+fn kst_date_from_epoch(secs: u64) -> String {
+    let days = (secs.saturating_add(9 * 3600) / 86_400) as i64;
+    // Howard Hinnant civil-from-days
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -134,6 +122,21 @@ fn default_today() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = y + if m <= 2 { 1 } else { 0 };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 오늘 날짜(한국 시각). 시스템 시간대나 `date` 명령에 따라 KST 자정~오전 9시에
+/// 완료일이 하루 전(UTC 날짜)으로 기록되지 않게 한다(#929).
+fn kst_today_from(t: SystemTime) -> Result<String, String> {
+    // epoch 이전 시계를 1970-01-01 로 침묵 대체하지 않는다(INV-03·INV-06).
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "시스템 시계가 epoch 이전이라 오늘 날짜를 정할 수 없음".to_string())?
+        .as_secs();
+    Ok(kst_date_from_epoch(secs))
+}
+
+fn default_today() -> Result<String, String> {
+    kst_today_from(SystemTime::now())
 }
 
 fn file_label(path: &Path) -> String {
@@ -1259,7 +1262,7 @@ pub fn parse_build_log(log_path: &Path) -> Result<BuildLogResult, String> {
 // CLI 는 plan_* 로 두 파일을 함께 쓰고, 이 함수들은 시험과 단일 파일 갱신에 쓴다.
 #[allow(dead_code)]
 fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
-    crate::site_data::write_files_atomically(&[(path.to_path_buf(), text.as_bytes().to_vec())])
+    crate::filelock::write_files_atomically(&[(path.to_path_buf(), text.as_bytes().to_vec())])
 }
 
 fn plan_ko_build(
@@ -1279,7 +1282,7 @@ fn plan_ko_build(
             validate_iso_date(d, "--date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
 
     let date_rx =
@@ -1401,7 +1404,7 @@ fn plan_en_build(
             validate_iso_date(d, "--date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
 
     let date_rx =
@@ -1547,7 +1550,7 @@ fn plan_ko_corpus(
             validate_iso_date(d, "--completed-date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
     let res_counts = count_resolution_labels(out)?;
     let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
@@ -1785,7 +1788,7 @@ fn plan_en_corpus(
             validate_iso_date(d, "--completed-date")?;
             d.to_string()
         }
-        None => default_today(),
+        None => default_today()?,
     };
     let res_counts = count_resolution_labels(out)?;
     let total_res: u64 = res_counts.iter().map(|(_, _, c)| *c).sum();
@@ -2947,7 +2950,7 @@ fn run_build(args: &[String]) -> i32 {
             }
         }
     }
-    match crate::site_data::write_files_atomically(&entries) {
+    match crate::filelock::write_files_atomically(&entries) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -3071,7 +3074,7 @@ fn run_corpus(args: &[String]) -> i32 {
             }
         }
     }
-    match crate::site_data::write_files_atomically(&entries) {
+    match crate::filelock::write_files_atomically(&entries) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -3844,6 +3847,7 @@ mod tests {
     #[test]
     #[ignore = "monorepo-only test; feature moved to split repo"]
     fn real_repo_readmes_pass_check_and_survive_roundtrip_sync() {
+        let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let errs = check_repo(&repo);
         assert!(errs.is_empty(), "check_repo errors: {errs:?}");
@@ -3907,6 +3911,192 @@ mod tests {
         }
         assert!(post_errs.is_empty(), "post-roundtrip consistency errors: {post_errs:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corpus_sync_preserves_out_of_block_495_notes_1010() {
+        // Positive 1: 실제 KO·EN README는 495 NOTE와 배지 수치 설명을 생성 블록 밖에 둔다.
+        // 날짜·수치 리터럴이 아니라 고정 문구의 위치로 단언해 코퍼스 재분석 뒤에도 불변식을 지킨다.
+        // (실제 파일에는 구 details 슬롯이 없어 생성기 왕복은 합성 fixture로 검증한다.)
+        let _sg_iso = crate::sensitive_guard::isolate_local_patterns();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ko = fs::read_to_string(repo.join("README.md")).unwrap();
+        let ko_start = ko.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
+        let ko_end = ko.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(ko_start < ko_end, "KO report markers out of order");
+        let ko_block = &ko[ko_start..ko_end];
+        let ko_note = ko
+            .find("코퍼스 재분석 기준입니다.")
+            .expect("KO 495 NOTE lead sentence missing");
+        assert!(
+            ko_end < ko_note,
+            "KO 495 NOTE must stay outside the generated block"
+        );
+        assert!(
+            !ko_block.contains("코퍼스 재분석 기준입니다."),
+            "KO generated block must not carry the hand-written 495 note"
+        );
+        let ko_badge = ko
+            .find("상단 배지의 ")
+            .expect("KO badge explanation missing");
+        assert!(
+            ko_end < ko_badge,
+            "KO badge explanation must stay outside the generated block"
+        );
+        assert!(
+            !ko_block.contains("상단 배지의 "),
+            "KO generated block must not carry the hand-written badge explanation"
+        );
+
+        let en = fs::read_to_string(repo.join("README.en.md")).unwrap();
+        let en_start = en.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
+        let en_end = en.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(en_start < en_end, "EN report markers out of order");
+        let en_block = &en[en_start..en_end];
+        let en_note = en
+            .find("> The figures below are as of the ")
+            .expect("EN 495 NOTE lead sentence missing");
+        assert!(
+            en_end < en_note,
+            "EN 495 NOTE must stay outside the generated block"
+        );
+        assert!(
+            !en_block.contains("> The figures below are as of the "),
+            "EN generated block must not carry the hand-written 495 note"
+        );
+        let en_badge = en.find("The top badge ").expect("EN badge explanation missing");
+        assert!(
+            en_end < en_badge,
+            "EN badge explanation must stay outside the generated block"
+        );
+        assert!(
+            !en_block.contains("The top badge "),
+            "EN generated block must not carry the hand-written badge explanation"
+        );
+
+        // Positive 2: 블록 밖에 둔 NOTE(배지 설명 포함)는 sync 후에도 그대로 남고,
+        // 같은 입력으로 다시 재생성하면 내용이 같아 diff가 비어 있다.
+        let root = temp_dir("1010-positive");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+
+        let en_path = root.join("README.en.md");
+        let en_note_text = "The figures below are as of the 2026-12-12 corpus reanalysis. The top badge `350,952` reflects statutes &amp; administrative rules, while `1,697,751` adds `1,346,799` across sharded ordinance runs. The 495-item gap reflects duplicate-ID skips (`duplicate_skipped`).";
+        let en_fixture = en_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_END -->\n",
+            &format!("<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!NOTE]\n> {en_note_text}\n"),
+        );
+        assert!(
+            en_fixture.contains(en_note_text),
+            "EN NOTE fixture was not injected"
+        );
+        fs::write(&en_path, en_fixture).unwrap();
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let en_got = fs::read_to_string(&en_path).unwrap();
+        assert!(
+            en_got.contains("The top badge `350,952` reflects statutes &amp; administrative rules"),
+            "EN badge explanation outside the block must survive sync"
+        );
+        assert!(
+            en_got.contains("The 495-item gap reflects duplicate-ID skips (`duplicate_skipped`)."),
+            "EN NOTE outside the block must survive sync"
+        );
+        let en_got_end = en_got.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(en_got_end < en_got.find("The top badge ").unwrap());
+        assert!(en_got_end < en_got.find("The 495-item gap").unwrap());
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            en_got,
+            fs::read_to_string(&en_path).unwrap(),
+            "regenerating the same EN fixture must leave an empty diff"
+        );
+
+        let ko_path = root.join("README.md");
+        let ko_note_text = "아래 수치는 2026-12-12 코퍼스 재분석 기준입니다. 상단 배지의 `350,952`는 법령·행정규칙 몫이고, `1,697,751`은 자치법규 분할 실행 감사분이다. 495건 차이는 `duplicate_skipped` 때문이다.";
+        let ko_fixture = ko_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_END -->\n",
+            &format!("<!-- AUTO_CORPUS_REPORT_END -->\n\n> [!NOTE]\n> {ko_note_text}\n"),
+        );
+        assert!(
+            ko_fixture.contains(ko_note_text),
+            "KO NOTE fixture was not injected"
+        );
+        fs::write(&ko_path, ko_fixture).unwrap();
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let ko_got = fs::read_to_string(&ko_path).unwrap();
+        assert!(
+            ko_got.contains("상단 배지의 `350,952`는 법령·행정규칙 몫"),
+            "KO badge explanation outside the block must survive sync"
+        );
+        assert!(
+            ko_got.contains("495건 차이는 `duplicate_skipped` 때문"),
+            "KO NOTE outside the block must survive sync"
+        );
+        let ko_got_end = ko_got.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(ko_got_end < ko_got.find("상단 배지의 ").unwrap());
+        assert!(ko_got_end < ko_got.find("495건 차이").unwrap());
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        assert_eq!(
+            ko_got,
+            fs::read_to_string(&ko_path).unwrap(),
+            "regenerating the same KO fixture must leave an empty diff"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corpus_sync_drops_handwritten_sentences_inside_report_block_1010() {
+        // Negative: 생성 블록 안에 수기 문장을 넣으면 재생성에서 사라지고 템플릿 문장만 남는다.
+        let root = temp_dir("1010-negative");
+        let out = make_synthetic_corpus(&root);
+        let snap = snapshot_dir(&root, "2026-12-09");
+
+        let en_path = root.join("README.en.md");
+        let en_manual = "The 495-item gap between analyzed statutes and catalog items reflects duplicate-ID skips.";
+        let en_fixture = en_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->",
+            &format!("<!-- AUTO_CORPUS_REPORT_START -->\n{en_manual}\n<!-- AUTO_CORPUS_REPORT_END -->"),
+        );
+        // 사전조건: 수기 문장이 실제로 생성 블록 안에 들어갔는지 확인한다(치환 no-op의 공허 통과 방지).
+        let en_start = en_fixture.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
+        let en_manual_at = en_fixture
+            .find(en_manual)
+            .expect("EN handwritten sentence was not injected");
+        let en_end = en_fixture.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(en_start < en_manual_at && en_manual_at < en_end);
+        fs::write(&en_path, en_fixture).unwrap();
+        assert!(update_readme_en_corpus(&en_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let en_got = fs::read_to_string(&en_path).unwrap();
+        assert!(
+            !en_got.contains("495-item gap"),
+            "hand-written EN sentence must be regenerated away"
+        );
+        assert!(en_got.contains("Unfulfilled delegation and statutory-reservation counts are mechanical candidates, not legal defects."));
+
+        let ko_path = root.join("README.md");
+        let ko_manual = "수기 문장: 495건 차이는 duplicate_skipped 때문이며, 상단 배지의 `350,952`는 법령·행정규칙 몫이다.";
+        let ko_fixture = ko_readme().replace(
+            "<!-- AUTO_CORPUS_REPORT_START -->\nold\n<!-- AUTO_CORPUS_REPORT_END -->",
+            &format!("<!-- AUTO_CORPUS_REPORT_START -->\n{ko_manual}\n<!-- AUTO_CORPUS_REPORT_END -->"),
+        );
+        let ko_start = ko_fixture.find("<!-- AUTO_CORPUS_REPORT_START -->").unwrap();
+        let ko_manual_at = ko_fixture
+            .find(ko_manual)
+            .expect("KO handwritten sentence was not injected");
+        let ko_end = ko_fixture.find("<!-- AUTO_CORPUS_REPORT_END -->").unwrap();
+        assert!(ko_start < ko_manual_at && ko_manual_at < ko_end);
+        fs::write(&ko_path, ko_fixture).unwrap();
+        assert!(update_readme_ko_corpus(&ko_path, &snap, &out, Some("2026-12-12"), None).unwrap());
+        let ko_got = fs::read_to_string(&ko_path).unwrap();
+        assert!(
+            !ko_got.contains("수기 문장"),
+            "hand-written KO sentence must be regenerated away"
+        );
+        assert!(!ko_got.contains("495건 차이"));
+        assert!(ko_got.contains(
+            "위임 미이행과 법률유보 수치는 기계적 후보이며, 법령상 결함으로 단정하지 않습니다."
+        ));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4159,5 +4349,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
 
+    #[test]
+    fn default_today_uses_kst_day_not_utc_day_929() {
+        // 2026-12-14 14:59:59 UTC = KST 12-14 23:59:59
+        assert_eq!(kst_date_from_epoch(1_797_260_399), "2026-12-14");
+        // 2026-12-14 15:00:00 UTC = KST 12-15 00:00:00
+        assert_eq!(kst_date_from_epoch(1_797_260_400), "2026-12-15");
+        assert_eq!(kst_date_from_epoch(1_797_292_799), "2026-12-15");
+        assert_eq!(kst_date_from_epoch(1_797_292_800), "2026-12-15");
+        // 2026-12-15 15:00:00 UTC = KST 12-16 00:00:00
+        assert_eq!(kst_date_from_epoch(1_797_346_800), "2026-12-16");
+        assert_eq!(kst_date_from_epoch(0), "1970-01-01");
+        // epoch 이전 시계는 침묵 대체가 아니라 오류다(#992 리뷰 차단).
+        let pre = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert!(kst_today_from(pre).is_err());
+        assert_eq!(kst_today_from(UNIX_EPOCH).unwrap(), "1970-01-01");
+    }
+}

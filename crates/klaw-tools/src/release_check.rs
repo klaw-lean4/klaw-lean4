@@ -18,7 +18,11 @@ use std::process::Command;
 
 /// 같은 데이터에서 판정 결과(발견, 등급, IR, 생성 Lean)를 바꿀 수 있는 경로.
 const RESULT_PATHS: &[&str] = &[
-    "rust",
+    // 루트 빌드 설정도 판정 결과를 바꿀 수 있다: 워크스페이스 구성·의존성 고정·툴체인 판.
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "crates",
     "lean/KLawC",
     "lean/KLawC.lean",
     "lean/lakefile.toml",
@@ -156,8 +160,10 @@ fn result_paths_changed(root: &Path, a: &str, b: &str) -> Result<Vec<String>, St
 
 /// 실제 빌드 산출물 디렉터리만 무시 파일 탐지에서 뺀다.
 /// 이름이 `build`·`dist`·`target` 인 일반 모듈 디렉터리까지 빼지 않는다 (#878).
+/// 워크스페이스 기본 Cargo 타깃은 루트 `target/` 이라 `RESULT_PATHS` 밖이고 검사 대상이 아니다.
+/// `crates/target/` 은 `CARGO_TARGET_DIR` 을 그리로 둔 경우만을 위한 방어다.
 fn is_build_output(rel: &str) -> bool {
-    if rel.starts_with("rust/target/") || rel.starts_with("lean/.lake/") {
+    if rel.starts_with("crates/target/") || rel.starts_with("lean/.lake/") {
         return true;
     }
     rel.split('/')
@@ -213,6 +219,10 @@ fn is_valid_iso_date(s: &str) -> bool {
     ) else {
         return false;
     };
+    // 연도 0 은 다른 모듈이 거부하는 달력에 없는 해다(0000-02-29 가 윤년으로 통과했다, #929).
+    if y < 1 {
+        return false;
+    }
     let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
     let max_d = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -1064,7 +1074,7 @@ fn run_check_impl(
         _ => {
             res.push((
                 false,
-                format!("스냅샷 목록 {snap_rel} 이 없거나 올바르지 않음 (klaw-tools snapshot-manifest build 로 만듦)"),
+                format!("스냅샷 목록 {snap_rel} 이 없거나 올바르지 않음"),
             ));
         }
     }
@@ -1337,7 +1347,7 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
     let changelog_bytes = joined.into_bytes();
     let version_bytes = format!("{ver}\n").into_bytes();
     // CHANGELOG 와 VERSION 을 함께 교체한다. 한쪽 쓰기가 실패하면 둘 다 그대로 둔다.
-    crate::site_data::write_files_atomically(&[
+    crate::filelock::write_files_atomically(&[
         (path.clone(), changelog_bytes),
         (root.join("VERSION"), version_bytes),
     ])
@@ -1753,12 +1763,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("klaw_release_724_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("rust")).unwrap();
+        fs::create_dir_all(root.join("crates")).unwrap();
         fs::create_dir_all(root.join("data/snapshots")).unwrap();
         ok_git(&root, &["init", "-q"]);
         ok_git(&root, &["config", "user.email", "test@example.invalid"]);
         ok_git(&root, &["config", "user.name", "Test"]);
-        fs::write(root.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("crates/lib.rs"), "pub fn a() {}\n").unwrap();
         fs::write(root.join("VERSION"), "0.1.1\n").unwrap();
         fs::write(
             root.join("README.md"),
@@ -2093,6 +2103,10 @@ mod tests {
         let head = fx.head.clone();
         assert!(prepare(&fx.root, "0.1.1", "2026-99-99", &head, "2026-12-15").is_err());
         assert!(prepare(&fx.root, "0.1.1", "2026-02-29", &head, "2026-12-15").is_err());
+        // 연도 0 은 윤년이어도 거부한다(#929).
+        assert!(!is_valid_iso_date("0000-02-29"));
+        assert!(is_valid_iso_date("2000-02-29"));
+        assert!(prepare(&fx.root, "0.1.1", "0000-02-29", &head, "2026-12-15").is_err());
         // 데이터 날짜가 릴리스 날짜보다 뒤, 릴리스 날짜가 미래, 빌드 커밋이 조상이 아님
         assert!(prepare(&fx.root, "0.1.1", "2026-12-16", &head, "2026-12-15").is_err());
         assert!(prepare(&fx.root, "0.1.1", "2026-12-14", &head, "2999-01-01").is_err());
@@ -2103,8 +2117,8 @@ mod tests {
         let ok_res = run_check_impl(&fx.root, "HEAD", false, true);
         assert!(ok_res.iter().all(|(ok, _)| *ok), "{ok_res:?}");
 
-        // 2) 워킹트리에서 rust/lib.rs 수정 시 --worktree 가 변경을 탐지해 실패해야 한다.
-        fs::write(fx.root.join("rust/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        // 2) 워킹트리에서 crates/lib.rs 수정 시 --worktree 가 변경을 탐지해 실패해야 한다.
+        fs::write(fx.root.join("crates/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
         let wt_res = run_check_impl(&fx.root, "HEAD", false, true);
         assert!(
             wt_res.iter().any(|(ok, m)| !ok && m.contains("필요 minor")),
@@ -2116,7 +2130,7 @@ mod tests {
                 .any(|(ok, m)| !ok && m.contains("빌드 커밋과 릴리스 머리 사이")),
             "{wt_res:?}"
         );
-        fs::write(fx.root.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(fx.root.join("crates/lib.rs"), "pub fn a() {}\n").unwrap();
 
         // 3) 펜스 코드 블록 안의 ## [...] 헤더는 절 경계로 자르지 않는다.
         let fenced_md = "# Changelog\n\n## [Unreleased]\n\n## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n```md\n## [0.0.0] - 2020-01-01\n```\n\n- 유지될 본문\n";
@@ -2157,14 +2171,14 @@ mod tests {
         let fx = fixture("ignored", "v0.1.0");
         fs::write(
             fx.root.join(".gitignore"),
-            "lean/KLawC/generated.lean\nrust/target/\n",
+            "lean/KLawC/generated.lean\ncrates/target/\n",
         )
         .unwrap();
         commit(&fx.root, "gitignore");
         fs::create_dir_all(fx.root.join("lean/KLawC")).unwrap();
         fs::write(fx.root.join("lean/KLawC/generated.lean"), "-- 생성물\n").unwrap();
-        fs::create_dir_all(fx.root.join("rust/target/debug")).unwrap();
-        fs::write(fx.root.join("rust/target/debug/x"), "bin\n").unwrap();
+        fs::create_dir_all(fx.root.join("crates/target/debug")).unwrap();
+        fs::write(fx.root.join("crates/target/debug/x"), "bin\n").unwrap();
         let changed = result_paths_changed_worktree(&fx.root, &fx.head).unwrap();
         assert!(
             changed.iter().any(|p| p == "lean/KLawC/generated.lean"),
@@ -2172,7 +2186,7 @@ mod tests {
         );
         // 빌드 산출물 디렉터리는 변경으로 세지 않는다(작업할 때마다 걸리면 쓸 수 없다).
         assert!(
-            !changed.iter().any(|p| p.starts_with("rust/target/")),
+            !changed.iter().any(|p| p.starts_with("crates/target/")),
             "{changed:?}"
         );
     }
@@ -2191,7 +2205,7 @@ mod tests {
         let major = prepare(&fx.root, "1.0.0", "2026-12-14", &head, "2026-12-15");
         assert!(major.is_err(), "{major:?}");
         // 결과 경로가 바뀌었는데 PATCH 만 올린 버전
-        fs::write(fx.root.join("rust/lib.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(fx.root.join("crates/lib.rs"), "pub fn b() {}\n").unwrap();
         commit(&fx.root, "code");
         let head = git_cmd(&fx.root, &["rev-parse", "HEAD"])
             .unwrap()
@@ -2520,11 +2534,23 @@ mod tests_878 {
     }
 
     #[test]
+    fn result_paths_include_root_build_config() {
+        // 양성: 루트 매니페스트·잠금·툴체인 변경은 결과 경로로 세어 MINOR 판정에 닿아야 한다.
+        for p in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+            assert!(RESULT_PATHS.contains(&p), "{p} 가 RESULT_PATHS 에 없음");
+        }
+        // 음성: 문서·CI 경로는 결과 경로가 아니어서 PATCH 판정을 막지 않는다.
+        for p in ["docs/RELEASING.md", ".github/workflows/ci.yml", "README.md"] {
+            assert!(!RESULT_PATHS.contains(&p), "{p} 가 RESULT_PATHS 에 있음");
+        }
+    }
+
+    #[test]
     fn build_output_exclusion_is_path_specific() {
         assert!(!is_build_output("pilot/build/mod.rs"));
         assert!(!is_build_output("pilot/dist/mod.rs"));
         assert!(!is_build_output("pilot/target/mod.rs"));
-        assert!(is_build_output("rust/target/debug/x"));
+        assert!(is_build_output("crates/target/debug/x"));
         assert!(is_build_output("lean/.lake/x"));
         assert!(is_build_output("pilot/__pycache__/x.pyc"));
 

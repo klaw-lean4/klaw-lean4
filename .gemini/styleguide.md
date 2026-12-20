@@ -32,7 +32,7 @@
 리뷰에서 이 범위를 건드리는지 명시합니다.
 
 - Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`)
-- CI 설정(`.github/workflows/`), `scripts/check.sh`, `scripts/check_runner.sh`(운영 도구 건너뜀 판정 본체), `tests/test_check_runner.sh`
+- CI 설정(`.github/workflows/`), `scripts/check.sh`
 - 최상위 설정(`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`)
 - 에이전트 스킬 저장소(`.claude/skills/`, `rust/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`)
 - `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`

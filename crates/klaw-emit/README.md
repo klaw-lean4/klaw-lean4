@@ -1,7 +1,11 @@
 # klaw-emit
 
-`ksem/klawc.py` 의 4단계 emit(구조 Lean 모듈 생성)과, 7단계 검사용 Lean(`ksem/ksemcheck.py` `emit_checks`),
-샤드 묶기(`ksem/klawc.py` `stage_shards`)를 Rust 로 옮긴 것입니다 (#180). 뒤의 둘은 아래 "검사 Lean 과 샤드" 절에 있습니다.
+> [!NOTE]
+> 이 저장소에서 Python 파이프라인(`ksem/klawc.py`, `ksem/ksemcheck.py`, `rust/klaw-emit/compare*.py`)은 퇴역했습니다.
+> 현재 이 크레이트는 `crates/klaw-emit`에 있으며, `cargo build --release -p klaw-emit`으로 빌드합니다.
+> 아래의 Python 비교 절과 경로는 이관 당시(`#180`)의 바이트 동등성 검증 기록을 보존한 역사 설명입니다.
+
+구조 Lean 모듈 생성(4단계 emit), 검사용 Lean(7단계 `checks`), 샤드 묶기(`shards`)를 수행하는 순수 Rust 크레이트입니다 (#180).
 같은 입력이면 파이썬과 **바이트까지 같은 파일**을 쓰고, 내용이 같은 파일은 **건드리지 않습니다**
 (`write_if_changed`: mtime·inode 그대로. lake 증분 빌드가 기대는 성질). 결정적 코드만 씁니다.
 
@@ -24,8 +28,7 @@
 ## 쓰기
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-emit && cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
+cargo build --release -p klaw-emit
 target/release/klaw-emit --laws laws.jsonl --refs refs.jsonl --faults faults.jsonl --out OUT \
     [--kernel lean/KLawC] [--jobs N] [--mods FILE]
 ```
@@ -128,9 +131,8 @@ JSONL 을 그대로 이어 받거나, 파이프라인이 이미 쓰는 파일을
 
 ## 맞춘 파이썬 의미 (함정)
 
-- **`write_if_changed` 의 비교**: 기존 파일을 텍스트 모드(`newline=None`)로 읽으므로 `\r\n`·홀로 선 `\r` 은 `\n` 으로 보고 견줍니다.
-  CRLF 로 바뀐 파일은 내용이 같다고 보고 **다시 쓰지 않습니다**(파이썬과 같음). UTF-8 이 아닌 기존 파일은 파이썬처럼 오류입니다.
-  쓸 때는 `path + ".tmp"` 에 쓰고 `rename` 합니다. 커널 원본도 텍스트 모드로 읽습니다.
+- **`write_if_changed` 의 비교 (`#1018`)**: 모든 방출 경로(`stage_output`, `write_if_changed`, `Ctx::write`/`commit_all`, `checks`, `shards`, `penalty`)에서 기존 일반 파일의 원시 바이트가 쓸 바이트(`text.as_bytes()`)와 **완전히 일치할 때만** 덮어쓰기를 생략해 `mtime`·`inode` 를 보존합니다.
+  기존 출력 파일이 CRLF(`\r\n`) 줄바꿈이거나 손상된 비-UTF-8 바이트인 경우에는 바이트 불일치로 판정해 유일한 형제 임시 파일(`create_new` + `sync_all`)에 정규 UTF-8(`\n`) 바이트를 기록한 뒤 원자적으로 교체(`rename`)해 치유합니다(기존 파이썬 호환 모드의 CRLF 무재기록·비-UTF-8 `UnicodeDecodeError` 동작에서 `#1018` 바이트 완전 일치·치유 규약으로 전환). 커널 원본 읽기는 텍스트 정규화를 유지합니다.
 - **`_prune_stale_lean`**: `.lean` 으로 끝나고 이번에 쓴 버킷 이름이 아니면 지웁니다. 지우기 실패(디렉터리 등)는 무시합니다.
 - **`numeric`**: `id.isdigit()` 는 유니코드 Digit 까지 True, `int()` 는 Decimal 만 받습니다(`'²'` 는 ValueError). 크기 제한이 없으므로
   번호는 10진 글자로 들고 `% 24`, `% 12` 를 자릿수로 계산합니다. 아니면 `int(md5(id).hexdigest()[:8], 16)`.
@@ -287,7 +289,7 @@ JSONL 로 곧바로 이어 받을 때 쓸모가 생깁니다. `shards` 는 모�
 - **`scale`**: `int(Fraction(*lo) * lcm(*dens))` 는 0 쪽 버림, `math.lcm` 은 절댓값. `Fraction(*[])` = 0, 분모 0 은 오류.
   i128 을 넘으면 오류로 멈춥니다(파이썬은 크기 제한 없음: 실데이터에서 나오지 않음).
 - **`hi is None` 과 참거짓**: 분모 목록은 `if x`(참거짓), 구간 끝은 `is None` 으로 가립니다(`[]` 이면 0).
-- **`fine_auths`**: `auths` 가 없으면 `[cap]`, 있으면 비어 있지 않은 정수 목록이고 `cap` 이 그 최댓값과 같아야 합니다. 상한 값 → `Local.*` 상수는 `auth_srcs` 에 그 출처가 있고 그 값의 근거가 실제로 있을 때만. `auth_srcs` 는 생산자가 내는 출처(지역 상수 셋·`cited`·`basis-law`)만 받고 모르는 이름은 오류입니다.
+- **`fine_auths`**: `auths` 가 없으면 `[cap]`, 있으면 비어 있지 않은 정수 목록이고 `cap` 이 그 최댓값과 같아야 합니다. 상한 값 → `Local.*` 상수 치환은 출처·값·단위가 유일하게 맞을 때만 합니다(#889): `auth_srcs` 에 그 출처가 있고 그 값이 `auths` 에 있으며, `cited`·`basis-law`(값이 정해지지 않은 출처)가 함께 있지 않고, `unit` 이 `배`면 배수 상수(`Local.evasionTimes`)만, `원`(키 없음 포함)이면 원 상수만 바꿉니다. `unit` 이 미상(null·모르는 표기)이면 치환하지 않고 숫자를 그대로 씁니다. `auth_srcs` 는 생산자가 내는 출처(지역 상수 셋·`cited`·`basis-law`)만 받고 모르는 이름은 오류입니다.
   `unit` 은 키가 없을 때만 `원`(None 이면 `None`).
 - **`check_symbols.json`**: `json.dump` 기본 구분자, 정수 키는 `"0"`, 내용과 무관하게 늘 다시 씀(같은 inode 에 덮어씀).
 - **덩어리 이름**: `{prefix}{start // 400:04d}`, 비면 파일을 쓰지 않고, 남은 `.lean` 은 지웁니다(디렉터리면 무시).

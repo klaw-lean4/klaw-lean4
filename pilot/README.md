@@ -1,6 +1,6 @@
 # klaw: 대한민국 헌법·국회법 의결 조항의 Lean 4 형식화 (시범판 v0.1)
 
-Lean 4.35 코어만 씁니다. `sorry`와 `native_decide`는 없고, 표준 공리(propext, Quot.sound)만 씁니다.
+Lean 4.35 코어만 씁니다. `sorry`와 `native_decide`는 없고, 표준 공리(`propext`, `Classical.choice`, `Quot.sound`)만 씁니다.
 
 ```
 lake build

@@ -4,7 +4,8 @@ import KLaw.Text.Constitution
 /-!
 # 의결 조항의 형식화
 
-각 규칙은 자신이 근거한 원문(`Text`)을 가리킨다. 원문이 두 가지 이상으로 읽히는 곳은 해석 매개변수로 남긴다.
+각 규칙과 원문(`Text`)의 짝은 `Fidelity.lean` 의 `#guard` 역번역 검사로 확인한다.
+원문이 두 가지 이상으로 읽히는 곳은 해석 매개변수로 남긴다.
 -/
 
 namespace KLaw
@@ -56,7 +57,9 @@ def referendum : VoteRule := ⟨some (maj .electorate), maj .voters⟩
 inductive Target where
   | president
   /-- 국무총리가 제71조에 따라 대통령 권한을 대행하는 중 -/
-  | actingPresident
+  | actingPrimeMinister
+  /-- 법률이 정한 국무위원이 제71조에 따라 대통령 권한을 대행하는 중 -/
+  | actingMinister
   | other
   deriving DecidableEq, Repr
 
@@ -69,7 +72,10 @@ inductive ActingReading where
 
 def impeachApprove (ar : ActingReading) : Target → Req
   | .president => twoThirdsOf .enrolled
-  | .actingPresident => match ar with
+  | .actingPrimeMinister => match ar with
+    | .byOffice => maj .enrolled
+    | .asPresident => twoThirdsOf .enrolled
+  | .actingMinister => match ar with
     | .byOffice => maj .enrolled
     | .asPresident => twoThirdsOf .enrolled
   | .other => maj .enrolled
@@ -93,5 +99,11 @@ def allReadings : List Reading := Id.run do
       for f in [FailReading.allRejected, .attendVoid, .needVoid] do
         out := out ++ [⟨s, a, f⟩]
   return out
+
+/-- `allReadings` 가 모든 `Reading` 조합을 빠짐없이 포함한다. 해석 선택지가 늘어나면 빌드가 실패한다. -/
+theorem allReadings_complete (rd : Reading) : rd ∈ allReadings := by
+  cases rd with
+  | mk s a f =>
+    cases s <;> cases a <;> cases f <;> decide
 
 end KLaw

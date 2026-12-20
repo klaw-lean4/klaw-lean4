@@ -14,7 +14,7 @@ use crate::{
     art_code_canon, commit_txn, for_lines, lean_doc, lean_doc_text, nat_canon, nat_text, path_within,
     read_regular_output, recover_legacy_backups, recover_txns, reject_symlink_dir, replacement_permissions,
     scan_stale_lean,
-    unique_suffix, universal_newlines, TxnOp,
+    unique_suffix, TxnOp,
 };
 use klaw_norm::cert::{solve_norm_sat_batch_auto, NormSatCert, NormSatProblem};
 use regex::Regex;
@@ -63,11 +63,11 @@ const SPECIALIS_WHY: &str = "묵시적 특별규정 (요건이 더 구체적인 
 const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)";
 const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)";
 
-/// kfine.LOCAL_ORDINANCE 등과 kfine.LEAN_CONST (출처, 상한 값, Lean 상수)
-const LOCAL_CONSTS: [(&str, &str, &str); 3] = [
-    ("local-ordinance", "10000000", "Local.ordinanceCap"),
-    ("local-facility", "500000", "Local.facilityCap"),
-    ("local-evasion", "5", "Local.evasionTimes"),
+/// kfine.LOCAL_ORDINANCE 등과 kfine.LEAN_CONST (출처, 상한 값, Lean 상수, 배수 여부)
+const LOCAL_CONSTS: [(&str, &str, &str, bool); 3] = [
+    ("local-ordinance", "10000000", "Local.ordinanceCap", false),
+    ("local-facility", "500000", "Local.facilityCap", false),
+    ("local-evasion", "5", "Local.evasionTimes", true),
 ];
 
 /// 렌더링하지 않는 것이 정상인 해소 쌍 사유: 인증서는 certs 목록으로 따로 가고,
@@ -371,31 +371,46 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// epoch 기준 나노초(음수 가능). 시스템 시계가 epoch 이전이어도 값을 잃지 않는다(#929).
+fn epoch_nanos(t: std::time::SystemTime) -> i128 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    }
+}
+
 /// 동시 실행 중인 앞 실행의 스테이징은 지우지 않는다. 소유 pid가 죽었거나,
 /// 만든 지 하루가 지난 항목(pid 재사용·형식 불명 포함)만 고아로 본다.
 fn stage_is_stale(name: &str, mtime: Option<std::time::SystemTime>) -> bool {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    const DAY: i128 = 24 * 60 * 60 * 1_000_000_000;
+    let now = epoch_nanos(std::time::SystemTime::now());
     if let Some((pid, time)) = stage_owner(name) {
         if !pid_alive(pid) {
             return true;
         }
-        match time {
-            StageTime::Parsed(nanos) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                return now.saturating_sub(nanos) > DAY.as_nanos();
+        // 시각 자리가 있는데 못 읽는 이름은 옛 형식과 구분한다. 살아 있는
+        // pid의 스테이징일 수 있으므로 mtime 하루 기준으로만 치운다.
+        // pid만 있는 옛 형식도 살아 있는 pid 의 동시 실행일 수 있으므로
+        // pid 생존만으로 고아라 하지 않고 mtime 하루 기준으로만 치운다(#875).
+        // 이름에 박힌 시각이 미래거나(시계 튐) 시스템 시계가 epoch 이전이라
+        // 지금 시각을 믿을 수 없으면 이름 시각으로 false 를 단정하지 않고
+        // 아래 mtime 기준으로 넘어간다(#929).
+        if let StageTime::Parsed(nanos) = time {
+            if let Ok(n) = i128::try_from(nanos) {
+                if now > 0 && n <= now {
+                    return now - n > DAY;
+                }
             }
-            // 시각 자리가 있는데 못 읽는 이름은 옛 형식과 구분한다. 살아 있는
-            // pid의 스테이징일 수 있으므로 mtime 하루 기준으로만 치운다.
-            StageTime::Malformed => {}
-            // pid만 있는 옛 형식도 살아 있는 pid 의 동시 실행일 수 있으므로
-            // pid 생존만으로 고아라 하지 않고 mtime 하루 기준으로만 치운다(#875).
-            StageTime::Missing => {}
         }
     }
-    mtime.map_or(false, |t| t.elapsed().map_or(false, |age| age > DAY))
+    match mtime {
+        Some(t) => {
+            // 미래 mtime 도 하루 넘게 어긋나면 고아를 영구히 살리지 않는다(#929).
+            let age = now - epoch_nanos(t);
+            age > DAY || age < -DAY
+        }
+        None => false,
+    }
 }
 
 /// 앞 실행이 강제 종료돼 남은 `Checks.stage-*` 고아를 치운다. 같은 출력
@@ -446,7 +461,7 @@ impl Ctx {
         let target = self.checks_dir.join(format!("{}.lean", name));
         // 심볼릭 링크는 내용이 같아도 새 일반 파일로 교체해야 한다. 링크 대상을 읽지 않는다(#875).
         let same = match read_regular_output(&target)? {
-            Some(b) => std::str::from_utf8(&b).map(|t| universal_newlines(t) == text).unwrap_or(false),
+            Some(b) => b == text.as_bytes(),
             None => false,
         };
         if same {
@@ -476,16 +491,8 @@ impl Ctx {
         // 심볼은 내용이 바뀔 때만 확정 대상에 넣는다(같으면 mtime 을 건드리지 않는다).
         // 심볼릭 링크는 대상 내용이 같아도 새 일반 파일로 교체한다(#875).
         let symbols_tmp = match read_regular_output(symbols_path)? {
-            Some(b) => {
-                let s = std::str::from_utf8(&b)
-                    .map_err(|e| format!("{}: UnicodeDecodeError: {}", symbols_path.display(), e))?;
-                if universal_newlines(s) == symbols_text {
-                    None
-                } else {
-                    Some(stage_sibling(symbols_path, symbols_text)?)
-                }
-            }
-            None => Some(stage_sibling(symbols_path, symbols_text)?),
+            Some(b) if b == symbols_text.as_bytes() => None,
+            Some(_) | None => Some(stage_sibling(symbols_path, symbols_text)?),
         };
         let result = self.commit_placements(symbols_path, symbols_tmp.as_deref());
         if result.is_err() {
@@ -1538,6 +1545,11 @@ fn auth_list(f: &V) -> R<Vec<V>> {
 }
 
 /// `fine_auths(f)`
+///
+/// #889: `auth_srcs` 는 값과 짝지어진 목록이 아니라 출처 이름의 집합이다. 그래서 숫자 하나가
+/// 어느 출처의 값인지 가릴 수 없으면 `Local.*` 상수로 바꾸지 않는다. `cited`·`basis-law` 는
+/// 상한 값이 정해져 있지 않아 함께 있으면 같은 숫자가 그쪽에서 왔을 수 있고, `unit = "배"`(배수)
+/// 기록에 원 상수를 쓰거나 원 기록에 배수 상수를 쓰면 주장하는 단위가 달라진다.
 fn fine_auths(f: &V) -> R<String> {
     let auths = auth_list(f)?;
     let mut srcs = HashSet::new();
@@ -1546,7 +1558,7 @@ fn fine_auths(f: &V) -> R<String> {
             match x.as_str() {
                 // 생산자(klaw-num kfine)가 내는 출처는 지역 상수 셋과 cited·basis-law 뿐이다.
                 // 모르는 이름은 오타로 보고 provenance 소실을 침묵 통과시키지 않는다.
-                Some(t) if LOCAL_CONSTS.iter().any(|(n, _, _)| *n == t) || matches!(t, "cited" | "basis-law") => {
+                Some(t) if LOCAL_CONSTS.iter().any(|(n, _, _, _)| *n == t) || matches!(t, "cited" | "basis-law") => {
                     srcs.insert(t.to_string());
                 }
                 Some(t) => return Err(format!("ValueError: auth_srcs 에 알 수 없는 출처가 있다: {}", t)),
@@ -1556,17 +1568,40 @@ fn fine_auths(f: &V) -> R<String> {
     }
     // 지역 상수 출처가 적혀 있으면 그 값의 근거가 실제로 있어야 한다.
     // 치환 자체는 값과 같은 상수라 명제가 바뀌지 않는다.
-    for (sname, val, _) in LOCAL_CONSTS {
+    for (sname, val, _, _) in LOCAL_CONSTS {
         if srcs.contains(sname) && !auths.iter().any(|c| matches!(c, V::Int(t) if t == val)) {
             return Err(format!("ValueError: auth_srcs 의 {} 에 맞는 근거 값 {} 가 auths 에 없다", sname, val));
         }
     }
-    let consts: HashMap<String, &str> =
-        LOCAL_CONSTS.iter().filter(|(sname, _, _)| srcs.contains(*sname)).map(|(_, val, lean)| (val.to_string(), *lean)).collect();
+    // 단위: 키 없음 = 원, "배" = 배수, "원" = 원, null·모르는 표기는 원·배 어느 쪽으로도 단정하지 않는다.
+    let unit: Option<bool> = match f.get("unit") {
+        None => Some(false),
+        Some(V::Str(t)) if t == "배" => Some(true),
+        Some(V::Str(t)) if t == "원" => Some(false),
+        Some(_) => None,
+    };
+    // 값이 정해지지 않은 출처(cited·basis-law)가 함께 있으면 지역 상수 값과 같은 숫자를 그쪽에 돌릴 수 있다.
+    let open_source = srcs.contains("cited") || srcs.contains("basis-law");
     let mut o = Vec::new();
     for c in &auths {
         let t = fine_int(c, "fine.auth")?;
-        o.push(match consts.get(&t) {
+        let subst = if open_source {
+            None
+        } else {
+            unit.and_then(|is_times| {
+                let mut matched = LOCAL_CONSTS
+                    .iter()
+                    .filter(|(sname, val, _, times_const)| {
+                        srcs.contains(*sname) && t == *val && is_times == *times_const
+                    })
+                    .map(|(_, _, lean, _)| *lean);
+                match (matched.next(), matched.next()) {
+                    (Some(lean), None) => Some(lean),
+                    _ => None,
+                }
+            })
+        };
+        o.push(match subst {
             Some(n) => n.to_string(),
             None => t,
         });
@@ -1709,6 +1744,8 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     reject_symlink_dir(&checks_dir)?;
     // 변이 출력이 입력·심볼·모듈 자리를 덮으면 그 파일이 사라진다. 레거시 백업 복구보다
     // 먼저 막아야 잘못 넘긴 입력 경로 옆의 `.bak` 이 입력 원본을 덮어쓰지 않는다(#875).
+    // 순수 경로 검증이라 잠금보다 먼저 해, 거부될 실행이 출력 디렉터리·잠금 파일을
+    // 만드는 부수효과를 남기지 않게 한다 (#917).
     if let Some(m) = mutations {
         for n in ["conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"] {
             if crate::abs_path(m) == crate::abs_path(&p(n)) {
@@ -1722,6 +1759,8 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
             return Err(format!("{}: --mutations 경로가 출력 lean 디렉터리 안에 있다", m.display()));
         }
     }
+    // 같은 출력으로 겹친 실행이 복구·비교·확정을 섞지 않도록 복구 전에 잠근다 (#911, #917).
+    let _out_lock = crate::lock_output(&lean_root)?;
     // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
     // 레거시 복구를 먼저 해야 완료 표지가 지워지기 전에 확정 완료분 백업을 가릴 수 있다.
     recover_legacy_backups(&checks_dir, None, &lean_root)?;
@@ -2139,6 +2178,7 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
     let dir = lean_root.join("KLawC").join("Shards");
     reject_symlink_dir(&lean_root.join("KLawC"))?;
     reject_symlink_dir(&dir)?;
+    let _out_lock = crate::lock_output(&lean_root)?;
     recover_txns(&lean_root)?;
     let mut shards = Vec::new();
     let mut keep = HashSet::new();
@@ -2488,6 +2528,65 @@ mod tests {
         assert!(joined.contains("def q0b : Iv := ⟨4, some 5, false, false⟩"), "{joined}");
     }
     #[test]
+    fn issue_889_fine_auths_substitutes_only_unambiguous_source_value_pairs() {
+        let pj = |s: &str| crate::pyval::parse_json(s).unwrap();
+        // 양성: 출처가 하나이고 단위가 맞으면(키 없음·원 = 원 상수, 배 = 배수 상수) 상수로 바꾼다.
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"]}"#)).unwrap(),
+            "[Local.ordinanceCap]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":500000,"auths":[500000],"auth_srcs":["local-facility"],"unit":"원"}"#)).unwrap(),
+            "[Local.facilityCap]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":5,"auths":[5],"auth_srcs":["local-evasion"],"unit":"배"}"#)).unwrap(),
+            "[Local.evasionTimes]"
+        );
+        // 지역 상수 출처가 둘이어도 값이 서로 다르면(10000000, 500000) 저마다 유일하게 맞는다.
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":10000000,"auths":[500000,10000000],"auth_srcs":["local-facility","local-ordinance"]}"#)).unwrap(),
+            "[Local.facilityCap, Local.ordinanceCap]"
+        );
+        // 음성: cited·basis-law 처럼 값이 정해지지 않은 출처가 함께 있으면 같은 숫자를 지역 상수로 적지 않는다.
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":500000,"auths":[500000],"auth_srcs":["cited","local-facility"]}"#)).unwrap(),
+            "[500000]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":20000000,"auths":[10000000,20000000],"auth_srcs":["cited","local-ordinance"]}"#)).unwrap(),
+            "[10000000, 20000000]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":20000000,"auths":[10000000,20000000],"auth_srcs":["basis-law","local-ordinance"]}"#)).unwrap(),
+            "[10000000, 20000000]"
+        );
+        // 음성: 단위가 어긋나면 치환하지 않는다(원 목록에 배 상수, 배수 목록에 원 상수 금지).
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":5,"auths":[5],"auth_srcs":["local-evasion"]}"#)).unwrap(),
+            "[5]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"],"unit":"배"}"#)).unwrap(),
+            "[10000000]"
+        );
+        // 음성: 단위가 미상(null·모르는 단위 문자열)이면 원·배 어느 쪽으로도 단정하지 않는다.
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"],"unit":null}"#)).unwrap(),
+            "[10000000]"
+        );
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":10000000,"auths":[10000000],"auth_srcs":["local-ordinance"],"unit":"만원"}"#)).unwrap(),
+            "[10000000]"
+        );
+        // 음성: 미정 출처(cited)와 배수 상수(local-evasion, "배")가 함께 있어도 치환하지 않는다.
+        assert_eq!(
+            fine_auths(&pj(r#"{"cap":5,"auths":[5],"auth_srcs":["cited","local-evasion"],"unit":"배"}"#)).unwrap(),
+            "[5]"
+        );
+    }
+
+    #[test]
     fn issue_747_input_boundaries_are_explicit_errors() {
         let pj = |s: &str| crate::pyval::parse_json(s).unwrap();
         // contra: 부정 플래그는 불리언만 받는다. 숫자 2·문자열 "false" 는 참으로 뒤집지 않고 오류다(#875).
@@ -2659,5 +2758,38 @@ mod tests_903 {
         std::env::set_var(key, "yes");
         assert!(env_flag(key, false));
         std::env::remove_var(key);
+    }
+}
+
+#[cfg(test)]
+mod tests_929 {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn future_stage_time_falls_back_to_mtime_and_does_not_keep_orphans_forever() {
+        let day = 24 * 60 * 60u64;
+        let pid = std::process::id();
+        let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        // 이름에 박힌 시각이 미래여도 mtime 이 하루 넘게 지난 스테이징은 고아다.
+        let future_name = format!("Checks.stage-{pid}-{}-0", now_nanos + 10 * day as u128 * 1_000_000_000);
+        assert!(
+            stage_is_stale(&future_name, Some(SystemTime::now() - Duration::from_secs(2 * day))),
+            "미래 이름 시각이 오래된 mtime 스테이징을 영구히 살렸다"
+        );
+        // 방금 만든 동시 실행 스테이징은 미래 이름 시각이어도 지우지 않는다.
+        assert!(
+            !stage_is_stale(&future_name, Some(SystemTime::now() - Duration::from_secs(60))),
+            "살아 있는 동시 실행 스테이징을 지웠다"
+        );
+        // 아주 먼 미래 mtime 도 mtime 기준을 쓰는 이름(옛 형식)에서 고아로 본다.
+        let legacy_name = format!("Checks.stage-{pid}");
+        assert!(
+            stage_is_stale(&legacy_name, Some(SystemTime::now() + Duration::from_secs(10 * day))),
+            "미래 mtime 이 고아 스테이징을 영구히 살렸다"
+        );
+        // 지금 시각의 정상 스테이징은 남긴다.
+        let recent_name = format!("Checks.stage-{pid}-{now_nanos}-0");
+        assert!(!stage_is_stale(&recent_name, Some(SystemTime::now() - Duration::from_secs(60))));
     }
 }

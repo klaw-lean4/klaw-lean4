@@ -4,12 +4,7 @@
 
 | 문서 | 언제 읽나 |
 |---|---|
-| [workflow.md](workflow.md) | 이슈를 열거나 맡을 때, 브랜치를 만들 때, PR을 열고 머지 뒤 정리할 때 |
-| [review.md](review.md) | 다른 PR을 리뷰할 때, 내 PR에 리뷰가 달렸을 때 |
-| [ideas.md](ideas.md) | Discussions Ideas나 `idea` 이슈에 안을 달 때 |
-| [rust.md](rust.md) | **기본** 파이프라인(`rust/` 워크스페이스) 코드를 쓰거나 리뷰할 때(크레이트 배치, 병렬 결정성, 바이트 동치, 빌드·시험) |
-| [python.md](python.md) | Python 기준 명세·래퍼·오케스트레이터(`ksem/`, `kbuild.py`, `klawc.py`) 코드를 쓰거나 리뷰할 때(스트리밍, 메모리, fork, 결정성) |
-| [comms.md](comms.md) | GitHub에 글을 쓸 때(멘션, 서명, 숫자 확인, 사람 댓글 처리) |
+| [REVIEW_PROTOCOL.md](REVIEW_PROTOCOL.md) | 리뷰 절차와 차단/비차단 판정 기준을 확인할 때(기존 `python.md`는 Python 파이프라인 퇴역으로 제거됨) |
 | [../../.claude/skills/README.md](../../.claude/skills/README.md) | 스킬을 고를 때(리뷰 전 `brainstorming`, README는 `readme-writing` + `humanizer`·`humanizer-ko`), 스킬을 더하거나 판을 올릴 때(라이선스 규칙) |
 
 절차서와 `AGENTS.md`가 어긋나면 `AGENTS.md`가 우선합니다. 어긋난 곳을 찾으면 이슈로 남깁니다.

@@ -2,6 +2,8 @@
 //!
 //! - `klaw-tools mention-audit --repo owner/repo [--since ISO8601] [--format table|json]`
 //!
+//! `--since` 에 날짜만(`YYYY-MM-DD`) 주면 **UTC 자정**(한국 시각 09:00)으로 해석한다.
+//! 한국 시각 자정부터 보려면 `2026-12-10T00:00:00+09:00` 처럼 오프셋을 붙인다(#929).
 //! GitHub 이 멘션으로 만들지 않는 글자는 세지 않고(#724), 세는 글자는 로그인 단위로
 //! 구별한다. 대상은 제목·본문·댓글·리뷰·인라인 댓글이고, 기간은 수정 시각(`updated_at`)
 //! 기준이다. 리뷰 본문의 수정 시각은 REST 응답에 없어 GraphQL 로만 받을 수 있고,
@@ -1549,7 +1551,9 @@ fn collect(repo: &str, since: i64) -> Result<Collection, String> {
 
 fn usage() {
     eprintln!(
-        "usage: klaw-tools mention-audit --repo owner/repo [--since ISO8601] [--format table|json]"
+        "usage: klaw-tools mention-audit --repo owner/repo [--since ISO8601] [--format table|json]\n\
+         --since 에 날짜만(YYYY-MM-DD) 주면 UTC 자정(한국 시각 09:00)으로 해석합니다.\n\
+         한국 시각 자정부터 보려면 오프셋을 붙이세요(예: 2026-12-10T00:00:00+09:00)."
     );
 }
 

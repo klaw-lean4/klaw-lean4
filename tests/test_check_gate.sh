@@ -31,15 +31,25 @@ tree_hash() {
 }
 
 # $1=이름 $2=원본 디렉터리 $3=기대(pass|fail) $4..=게이트 추가 인자, 변이는 stdin 의 셸 코드로(사본 디렉터리에서 실행)
+# fail 사례는 호출 전에 CASE_REASON 에 기대 사유 문자열을 적어야 한다 (#873). 종료 코드와 `^FAIL(` 만 보면
+# 엉뚱한 이유(예: import 오류)의 실패도 변이 검출로 세진다. 빌드 성공 뒤 판정 실패를 기대하는 사례는
+# CASE_FORBID 에 그 실패에 함께 찍히면 안 되는 사유(예: `lake build 종료 코드`)를 적는다.
+# 두 변수는 호출 하나마다 소비되어 초기화되므로, fail 사례마다 새로 정하지 않으면 시험이 실패한다.
+CASE_REASON=
+CASE_FORBID=
 run() {
   local name=$1 src=$2 want=$3; shift 3
-  local d="$tmp/$name" mut before after got
+  local d="$tmp/$name" mut before after got reason=${CASE_REASON:-} forbid=${CASE_FORBID:-}
+  CASE_REASON=
+  CASE_FORBID=
   mut=$(cat)
   if ! cp -a "$src" "$d"; then
     echo "FAIL $name: 사본 복사 실패 ($src)"; fail=1; rm -rf "$d"; return
   fi
   before=$(tree_hash "$d")
-  if ! (cd "$d" && bash -s <<< "$mut"); then
+  # 변이 스크립트는 한 줄이 실패해도 뒤 줄이 실행되지 않도록 `set -euo pipefail` 로 돌린다 (#873).
+  # 예전 `bash -s` 는 여러 줄 변이의 앞 명령이 실패해도 마지막 줄이 성공하면 변이 검출로 세졌다.
+  if ! (cd "$d" && bash -euo pipefail -s <<< "$mut"); then
     echo "FAIL $name: 변이 스크립트 실행 실패"; fail=1; rm -rf "$d"; return
   fi
   after=$(tree_hash "$d")
@@ -54,9 +64,21 @@ run() {
   if bash "$gate" "$d" "$d.log" "$@" > "$d.out" 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: 기대 $want, 실제 $got"; cat "$d.out"; fail=1
-  elif [ "$want" = fail ] && ! grep -q '^FAIL(' "$d.out"; then
-    # 게이트가 사유(FAIL(...)) 없이 죽은 경우를 변이 검출로 세지 않는다.
-    echo "FAIL $name: 게이트가 FAIL 사유 없이 실패함"; cat "$d.out"; fail=1
+  elif [ "$want" = fail ] && [ -z "$reason" ]; then
+    echo "FAIL $name: fail 사례에 CASE_REASON 이 없음"; cat "$d.out"; fail=1
+  elif [ "$want" = fail ]; then
+    # `grep | grep -q` 는 `pipefail` 에서 왼쪽 grep 의 SIGPIPE 를 실패로 볼 수 있어 FAIL 줄을 변수에 받아 대조한다.
+    fail_lines=$(grep '^FAIL(' "$d.out" || true)
+    if [ -z "$fail_lines" ]; then
+      # 게이트가 사유(FAIL(...)) 없이 죽은 경우를 변이 검출로 세지 않는다.
+      echo "FAIL $name: 게이트가 FAIL 사유 없이 실패함"; cat "$d.out"; fail=1
+    elif ! grep -qF -- "$reason" <<< "$fail_lines"; then
+      echo "FAIL $name: 게이트가 기대 사유 '$reason' 없이 실패함"; cat "$d.out"; fail=1
+    elif [ -n "$forbid" ] && grep -qF -- "$forbid" <<< "$fail_lines"; then
+      echo "FAIL $name: 기대하지 않은 사유 '$forbid' 가 함께 찍힘"; cat "$d.out"; fail=1
+    else
+      echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
+    fi
   else
     echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
   fi
@@ -73,9 +95,12 @@ fi
 
 # 커널
 run kernel_clean "$kernel" pass <<< ':'
+CASE_REASON='sorry 사용'
 run kernel_sorry "$kernel" fail <<< "printf '\ntheorem gate_mut_sorry : False := sorry\n' >> $leaf"
 # Lean 4.35 백틱(`sorry`) 경고 검출 및 AuditCmd 의 '_' 접두 선언 사각지대 회귀 시험 (#491)
+CASE_REASON='공리 감사 FAILED'
 run kernel_underscore_axiom "$kernel" fail <<< "printf '\naxiom _gate_mut_ax : False\ntheorem _gate_mut_use : False := _gate_mut_ax\n' >> $leaf"
+CASE_REASON='sorry 사용'
 run kernel_underscore_sorry "$kernel" fail <<< "printf '\ntheorem _gate_mut_sorry : False := sorry\n' >> $leaf"
 # 공리 감사 없이 sorry 만 남았을 때도 lake_gate.sh 의 백틱/따옴표 sorry 로그 패턴이 단독으로 차단하는지 검증
 (
@@ -93,19 +118,41 @@ run kernel_underscore_sorry "$kernel" fail <<< "printf '\ntheorem _gate_mut_sorr
     echo "ok   sorry_log_only (fail) sorry 사용"
   fi
 ) || fail=1
+CASE_REASON='lake build 종료 코드'
 run kernel_type_error "$kernel" fail <<< "printf '\ntheorem gate_mut_type : (1 : Nat) = 2 := rfl\n' >> $leaf"
+CASE_REASON='공리 감사 FAILED'
 run kernel_new_axiom "$kernel" fail <<< "printf '\naxiom gate_mut_ax : False\ntheorem gate_mut_use : False := gate_mut_ax\n' >> $leaf"
 # AuditCmd 안의 컴파일러 태그 이름 선언·툴체인 루트 이름 사칭·#audit_axioms 뒤 선언도 모두 차단되어야 함 (#607)
+CASE_REASON='공리 감사 FAILED'
 run kernel_auditcmd_compiler_tag_axiom "$kernel" fail <<< "printf '\naxiom _closed_evil : False\n' >> KLawC/AuditCmd.lean"
+CASE_REASON='공리 감사 FAILED'
 run kernel_after_audit_decl "$kernel" fail <<< "printf '\naxiom gate_after_audit : False\n' >> KLawC/Audit.lean"
+# 사칭 모듈이 실제로 import 돼야 `#audit_axioms` 의 Std 접두 경로 검사가 잡는다 (#607).
+# 부모 모듈 Std.lean 과 lean_lib roots 로 프로젝트 Std 를 빌드하면 프로젝트 Std.olean 이
+# 툴체인 Std 를 가려, 진짜 Std 하위 모듈(Std.Data.HashSet.Basic 등)의 olean 을 프로젝트
+# 빌드 디렉터리에서 찾다가 import 오류로 감사 전에 죽는다 (#989 CI check 실패 실측).
+# 그래서 사칭 모듈 olean 만 프로젝트 빌드 디렉터리에 심고, 툴체인 Std 항목은 심볼릭 링크로
+# 연결해 진짜 Std 는 툴체인 경로(realPath)로 풀리게 둔다. 사칭 olean 만 프로젝트 경로라
+# 감사 대상에 남아 `axiom audit FAILED: [(std_spoof_evil, [std_spoof_evil])]` 로 실패한다.
+# 감사 실패는 Audit.lean 정교화 오류라 lake build 종료 코드 실패를 동반한다.
+# 그래서 CASE_FORBID 는 두지 않고, import 오류와 구분되는 '공리 감사 FAILED' 사유로만 판정한다.
+CASE_REASON='공리 감사 FAILED'
 run kernel_spoofed_std_root "$kernel" fail <<'MUT'
-mkdir -p Std
+mkdir -p Std .lake/build/lib/lean/Std
 printf 'axiom std_spoof_evil : False\n' > Std/GateSpoofEvil.lean
-sed -i 's/roots = \["KLawC"\]/roots = ["KLawC", "Std.GateSpoofEvil"]/' lakefile.toml
+export PATH="$HOME/.elan/bin:$PATH"
+lake env lean Std/GateSpoofEvil.lean -o .lake/build/lib/lean/Std/GateSpoofEvil.olean
+tc_lib="$(lake env lean --print-prefix)/lib/lean"
+[ -f "$tc_lib/Std.olean" ]
+for f in "$tc_lib"/Std.olean* "$tc_lib"/Std.ilean* "$tc_lib"/Std/*; do
+  [ -e "$f" ]
+  ln -s "$f" ".lake/build/lib/lean/${f#"$tc_lib"/}"
+done
 sed -i '1i import Std.GateSpoofEvil' KLawC/Audit.lean
 MUT
 # 커널을 건너뛰고 거짓 정리를 넣음: 빌드와 공리 감사는 통과하고, --replay(--fresh 없는 leanchecker)만 잡는다 (#96)
 run kernel_replay_clean "$kernel" pass "" --replay KLawC <<< ':'
+CASE_REASON='leanchecker 모듈'
 run kernel_skip_tc "$kernel" fail "" --replay KLawC <<'MUT'
 cat >> KLawC/AuditCmd.lean <<'LEAN'
 
@@ -130,6 +177,7 @@ run_meta do
 LEAN
 MUT
 # `--replay=<모듈>` 표기도 `--replay <모듈>` 과 같이 replay 를 걸어야 한다 (#655: 예전에는 침묵 무시했다)
+CASE_REASON='leanchecker 모듈'
 run kernel_skip_tc_replay_eq "$kernel" fail "" --replay=KLawC <<'MUT'
 cat >> KLawC/AuditCmd.lean <<'LEAN'
 
@@ -166,13 +214,15 @@ argerr argerr_extra_positional "위치 인자가 너무 많음" "" extra
 # 예전에는 `leanchecker --fresh KLawC` 만 돌려, 미임포트 모듈의 skipKernelTC 를 놓쳤다.
 fresh_case() {
   local name=$1 want=$2 d="$tmp/$1"; shift 2
-  local mut before after
+  local mut before after reason=${CASE_REASON:-} forbid=${CASE_FORBID:-}
+  CASE_REASON=
+  CASE_FORBID=
   mut=$(cat)
   if ! cp -a "$kernel" "$d"; then
     echo "FAIL $name: 사본 복사 실패"; fail=1; rm -rf "$d"; return
   fi
   before=$(tree_hash "$d")
-  if ! (cd "$d" && bash -s <<< "$mut"); then
+  if ! (cd "$d" && bash -euo pipefail -s <<< "$mut"); then
     echo "FAIL $name: 변이 스크립트 실행 실패"; fail=1; rm -rf "$d"; return
   fi
   after=$(tree_hash "$d")
@@ -191,8 +241,19 @@ fresh_case() {
   if LAKE_GATE_FRESH=1 bash "$gate" "$d" "$d.log" "" --replay KLawC > "$d.out" 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: 기대 $want, 실제 $got"; cat "$d.out"; fail=1
-  elif [ "$want" = fail ] && ! grep -q '^FAIL(' "$d.out"; then
-    echo "FAIL $name: 게이트가 FAIL 사유 없이 실패함"; cat "$d.out"; fail=1
+  elif [ "$want" = fail ] && [ -z "$reason" ]; then
+    echo "FAIL $name: fail 사례에 CASE_REASON 이 없음"; cat "$d.out"; fail=1
+  elif [ "$want" = fail ]; then
+    fail_lines=$(grep '^FAIL(' "$d.out" || true)
+    if [ -z "$fail_lines" ]; then
+      echo "FAIL $name: 게이트가 FAIL 사유 없이 실패함"; cat "$d.out"; fail=1
+    elif ! grep -qF -- "$reason" <<< "$fail_lines"; then
+      echo "FAIL $name: 게이트가 기대 사유 '$reason' 없이 실패함"; cat "$d.out"; fail=1
+    elif [ -n "$forbid" ] && grep -qF -- "$forbid" <<< "$fail_lines"; then
+      echo "FAIL $name: 기대하지 않은 사유 '$forbid' 가 함께 찍힘"; cat "$d.out"; fail=1
+    else
+      echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
+    fi
   else
     echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
   fi
@@ -201,6 +262,7 @@ fresh_case() {
 # 대조군: 결함이 없으면 --fresh 실행도 통과해야 한다(`--fresh` 는 모듈 하나만 받으므로,
 # 게이트가 모듈 목록을 --fresh 쪽에 넘기면 leanchecker 가 거부해 여기서 fail 로 드러난다)
 fresh_case fresh_clean pass <<< ':'
+CASE_REASON='leanchecker 모듈'
 fresh_case fresh_skip_unimported fail <<'MUT'
 cat > KLawC/GateMutFresh.lean <<'LEAN'
 import Lean
@@ -217,14 +279,21 @@ MUT
 # 생성 프로젝트(샤드별 감사)
 run gen_clean "$gen" pass KLawC/Shards <<< ':'
 # 샤드에 타입 오류: 빌드는 실패하지만 파일 끝 #audit_axioms 는 ok 를 찍는다(예전 6단계는 이것을 통과시켰다)
+CASE_REASON='lake build 종료 코드'
 run gen_shard_type_error "$gen" fail KLawC/Shards <<< "sed -i 's/^#audit_axioms/example : (1 : Nat) = 2 := rfl\n#audit_axioms/' $shard"
 # 샤드에서 감사 줄을 지움: 빌드는 성공하지만 그 샤드는 감사를 받지 않는다
+CASE_REASON='감사 ok 없음'
+CASE_FORBID='lake build 종료 코드'
 run gen_shard_no_audit "$gen" fail KLawC/Shards <<< "sed -i '/^#audit_axioms/d' $shard"
 # 감사 줄 없는 빈 샤드를 하나 더 둠: 다른 샤드의 ok 로 가려지면 안 된다
+CASE_REASON='감사 ok 없음'
+CASE_FORBID='lake build 종료 코드'
 run gen_extra_shard "$gen" fail KLawC/Shards <<< "printf 'import KLawC.Core\n' > KLawC/Shards/S999.lean; sed -i '\$a import KLawC.Shards.S999' KLawC.lean"
 # 하위 버킷 디렉터리(b00/)의 샤드가 감사를 받지 않으면, 상위 Shards/*.lean 의 ok 로 가려지면 안 된다 (#655)
 # 루트가 import 하지 않는 모듈은 `lake build` 가 짓지 않으므로, "감사 줄이 없음"과 "짓지 않음"을 구분하려면
 # 루트가 그 모듈을 import 하게 해 빌드되게 둔다(생성기는 모든 샤드를 KLawC.lean 에서 import 한다).
+CASE_REASON='감사 ok 없음'
+CASE_FORBID='lake build 종료 코드'
 run gen_shard_nested_no_audit "$gen" fail KLawC/Shards <<'MUT'
 mkdir -p KLawC/Shards/b00
 printf 'import KLawC.AuditCmd\n' > KLawC/Shards/b00/S0.lean
@@ -237,6 +306,8 @@ printf 'import KLawC.AuditCmd\n#audit_axioms\n' > KLawC/Shards/b00/S0.lean
 sed -i '$a import KLawC.Shards.b00.S0' KLawC.lean
 MUT
 # 접두 문자가 붙은 다른 샤드(XS000.lean)의 감사 ok 가 감사 없는 S000.lean 의 ok 로 부분일치 우회되면 안 된다 (#544)
+CASE_REASON='감사 ok 없음'
+CASE_FORBID='lake build 종료 코드'
 run gen_shard_partial_match_bypass "$gen" fail KLawC/Shards <<'MUT'
 cp KLawC/Shards/S000.lean KLawC/Shards/XS000.lean
 sed -i '/^#audit_axioms/d' KLawC/Shards/S000.lean

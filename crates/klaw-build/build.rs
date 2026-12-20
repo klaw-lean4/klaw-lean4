@@ -1,58 +1,29 @@
-use std::fs;
+mod buildsig;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-const FNV_PRIME: u64 = 0x100000001b3;
-
-fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
-fn collect_files(dir: &Path, ext: Option<&str>, out: &mut Vec<PathBuf>) {
-    if !dir.is_dir() {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(".") || name == "target" || name == ".lake" {
-            continue;
-        }
-        if p.is_dir() {
-            collect_files(&p, ext, out);
-        } else if p.is_file() {
-            if let Some(want) = ext {
-                if p.extension().and_then(|s| s.to_str()) != Some(want) {
+fn emit_rerun(paths: &[PathBuf]) {
+    let mut seen: Vec<String> = Vec::new();
+    for p in paths {
+        match buildsig::rerun_line(p) {
+            Ok(line) => {
+                if seen.contains(&line) {
                     continue;
                 }
+                seen.push(line.clone());
+                println!("{line}");
             }
-            out.push(p);
+            Err(msg) => {
+                println!("cargo:warning={msg}");
+            }
         }
     }
 }
 
-fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
-    files.sort();
-    files.dedup();
-    let mut h = FNV_OFFSET;
-    for p in files.iter() {
-        println!("cargo:rerun-if-changed={}", p.display());
-        let rel = p.strip_prefix(base).unwrap_or(p);
-        h = fnv1a64(rel.to_string_lossy().as_bytes(), h);
-        h = fnv1a64(b"\0", h);
-        if let Ok(bytes) = fs::read(p) {
-            h = fnv1a64(&bytes, h);
-        }
-        h = fnv1a64(b"\n", h);
-    }
-    format!("{h:016x}")
+fn fail(msg: &str) -> ! {
+    eprintln!("klaw-build build.rs: {msg}");
+    println!("cargo:warning=klaw-build build.rs: {msg}");
+    std::process::exit(1);
 }
 
 fn main() {
@@ -61,43 +32,80 @@ fn main() {
     let crates_dir = crate_root.parent().unwrap_or(crate_root);
     let repo_root = crates_dir.parent().unwrap_or(crates_dir);
 
-    let mut build_files = Vec::new();
-    collect_files(&crate_root.join("src"), None, &mut build_files);
-    if crate_root.join("Cargo.toml").is_file() {
-        build_files.push(crate_root.join("Cargo.toml"));
+    let src_collected = buildsig::collect_files(&crate_root.join("src"), None, &[]).unwrap_or_else(|m| fail(&m));
+    let mut build_files: Vec<PathBuf> = src_collected.files;
+    let mut watch: Vec<PathBuf> = src_collected.dirs;
+    for f in ["Cargo.toml", "build.rs", "buildsig.rs"] {
+        let p = crate_root.join(f);
+        if !p.is_file() {
+            fail(&format!("필수 크레이트 파일이 없습니다: {}", p.display()));
+        }
+        build_files.push(p);
     }
-    let build_hash = hash_files(repo_root, &mut build_files);
+    let build_hash = buildsig::hash_files(repo_root, &build_files).unwrap_or_else(|m| fail(&m));
     println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
 
-    let mut lock_files = Vec::new();
-    for f in ["repos.lock.json", "Cargo.toml", "Cargo.lock"] {
-        let p = repo_root.join(f);
-        if p.is_file() {
-            lock_files.push(p);
+    let repos_lock_path = repo_root.join("repos.lock.json");
+    let root_cargo_toml_path = repo_root.join("Cargo.toml");
+    let root_cargo_lock_path = repo_root.join("Cargo.lock");
+    for req in [&repos_lock_path, &root_cargo_toml_path] {
+        if !req.is_file() {
+            fail(&format!("필수 워크스페이스 파일이 없습니다: {}", req.display()));
         }
     }
-    let lock_hash = hash_files(repo_root, &mut lock_files);
+    let mut lock_files: Vec<PathBuf> = vec![repos_lock_path.clone(), root_cargo_toml_path.clone()];
+    if root_cargo_lock_path.is_file() {
+        lock_files.push(root_cargo_lock_path.clone());
+    }
 
-    let mut pipe_files = Vec::new();
-    pipe_files.extend(build_files);
-    pipe_files.extend(lock_files);
-    collect_files(&repo_root.join("lean"), Some("lean"), &mut pipe_files);
-    let pipe_ver = hash_files(repo_root, &mut pipe_files);
+    let repos_lock_txt = std::fs::read_to_string(&repos_lock_path)
+        .unwrap_or_else(|e| fail(&format!("repos.lock.json 읽기 실패: {e}")));
+    let root_cargo_toml_txt = std::fs::read_to_string(&root_cargo_toml_path)
+        .unwrap_or_else(|e| fail(&format!("루트 Cargo.toml 읽기 실패: {e}")));
+    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
+    let parse_pack_rs_src = std::fs::read_to_string(&parse_pack_rs_path)
+        .unwrap_or_else(|e| fail(&format!("src/parse_pack.rs 읽기 실패: {e}")));
+    let main_rs_path = crate_root.join("src").join("main.rs");
+    let main_rs_src = std::fs::read_to_string(&main_rs_path)
+        .unwrap_or_else(|e| fail(&format!("src/main.rs 읽기 실패: {e}")));
 
-    println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={lock_hash}");
-    println!("cargo:rustc-env=KLAW_SEM_BASE_VER={lock_hash}");
-    println!("cargo:rustc-env=KLAW_REC_SRC_HASH={lock_hash}");
-    println!("cargo:rustc-env=KLAW_KNP_SRC_HASH={lock_hash}");
-    println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={pipe_ver}");
+    let lean = buildsig::collect_lean_pipeline(repo_root).unwrap_or_else(|m| fail(&m));
+    let mut pipe_files: Vec<PathBuf> = build_files.clone();
+    pipe_files.extend(lean.files);
+    pipe_files.push(root_cargo_toml_path);
+    if root_cargo_lock_path.is_file() {
+        pipe_files.push(root_cargo_lock_path);
+    }
+    let pipe_files_hash = buildsig::hash_files(repo_root, &pipe_files).unwrap_or_else(|m| fail(&m));
 
-    let git_head = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=KLAW_BUILD_GIT_HEAD={git_head}");
+    let sigs = buildsig::compute_stage_base_sigs(
+        &repos_lock_txt,
+        &root_cargo_toml_txt,
+        &parse_pack_rs_src,
+        &main_rs_src,
+        &pipe_files_hash,
+    )
+    .unwrap_or_else(|m| fail(&m));
+
+    println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={}", sigs.parse_raw_ver);
+    println!("cargo:rustc-env=KLAW_PARSE_CTX_VER={}", sigs.parse_ctx_ver);
+    println!("cargo:rustc-env=KLAW_SEM_BASE_VER={}", sigs.sem_base_ver);
+    println!("cargo:rustc-env=KLAW_REC_SRC_HASH={}", sigs.rec_src_hash);
+    println!("cargo:rustc-env=KLAW_KNP_SRC_HASH={}", sigs.knp_src_hash);
+    println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={}", sigs.pipeline_base_ver);
+
+    let git = buildsig::git_info(repo_root);
+    for w in &git.warnings {
+        println!("cargo:warning={w}");
+    }
+    println!("cargo:rustc-env=KLAW_BUILD_GIT_HEAD={}", git.head);
+
+    watch.extend(build_files.iter().cloned());
+    watch.extend(lock_files.iter().cloned());
+    watch.extend(lean.dirs);
+    watch.extend(git.watch);
+    if crate_root.join("src").is_dir() {
+        watch.push(crate_root.join("src"));
+    }
+    emit_rerun(&watch);
 }

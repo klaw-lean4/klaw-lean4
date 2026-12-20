@@ -4,12 +4,14 @@ order: 1
 lang: en
 title: klaw at a Glance
 summary: What klaw does, why it was built, and a clear line between what it claims and what it does not claim.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - README.md
   - docs/ROADMAP.md
   - lean/KLawC/Examples/Yaksa.lean
+  - repos.lock.json
+  - AGENTS.md
 keywords:
   - overview
   - goals
@@ -25,7 +27,7 @@ klaw is **a tool that mechanically reads Korean statutory texts without human ju
 
 ## Why Build This?
 
-South Korea's legal system spans thousands of Acts (법률), plus Presidential Decrees (시행령), Ministerial Rules (시행규칙), Administrative Rules (행정규칙), and local ordinances and rules (조례·규칙). The integrated corpus handled by this project alone covers **29,512** statutes and administrative rules, plus **17,242** local ordinances in a first batch (2026-12-09 snapshot).
+South Korea's legal system spans thousands of Acts (법률), plus Presidential Decrees (시행령), Ministerial Rules (시행규칙), Administrative Rules (행정규칙), and local ordinances and rules (조례·규칙). The integrated corpus handled by this project alone covers **29,512** statutes and administrative rules, plus **162,348** local ordinances (2026-12-09 input snapshot, re-analyzed 2026-12-12, `README.md`).
 
 These texts constantly point to one another:
 
@@ -88,7 +90,7 @@ The second proof does not enumerate situations one by one; it applies a general 
  7. Emit Lean 4 ──► Lean kernel re-checks every theorem + #audit_axioms
 ```
 
-Chapter 6 walks through each of these steps in detail.
+The picture above is the conceptual flow. A real run is the Rust driver `klaw-build`'s 12 stages (`prepare` through `state`), with `emit`, `tables`, and `sem` running in parallel when conditions allow. Chapter 6 walks through each stage.
 
 ## Five Core Principles
 
@@ -97,19 +99,30 @@ Chapter 6 walks through each of these steps in detail.
 | **Deterministic, zero runtime LLM** | Same input always gives the same output. No LLM ever runs during verification | Results must be reproducible and auditable. LLMs vary across runs and cannot justify their claims formally |
 | **Reject, do not guess** | Unparsed sentences are counted as "formalization failures", never patched by guesswork | Proving things over guessed translations is meaningless; failures are data |
 | **Preserve ambiguity** | All grammatical parses are kept as readings; theorems quantify "for all readings" or "for some reading" | Choosing the "intended" reading belongs to courts and interpreters, not the tool |
-| **Lean kernel checks proofs** | Contradiction and consistency claims are Lean theorems; Python outputs without proofs are candidates only | A bug in Python cannot silently turn a false claim into a proved fact |
+| **Lean kernel checks proofs** | Contradiction and consistency claims are Lean theorems; Rust checker outputs without proofs are candidates only | A bug in the checker cannot silently turn a false claim into a proved fact |
 | **Value-neutral facts** | Only statements like "the cited article does not exist" or "in situation W, two norms oppose" | Judgments like "unfair", "loophole", or "legislative intent" are out of scope |
 
-## Snapshot Results (2026-12-09)
+## What It Finds
+
+| Kind | Example | How it is checked |
+|---|---|---|
+| Dangling citation | A deleted Article 15 is still cited elsewhere | Lean kernel computes the article table (Grade A) |
+| Normative conflict | Same subject/act, "shall" vs. "shall not" | Lean witness or universal theorem (Grades B/C) |
+| Numeric contradiction | Term of office 2 years in the Act, 3 years in the Decree | Disjoint intervals proved in Lean |
+| Abstained (judgment withheld) | A pair involving an unparsed sentence, so clash vs. no-clash cannot be decided | Counted as neither resolved nor conflict; recorded separately in `abstained.jsonl` |
+| Precedent / decision cross-check | A provision held unconstitutional still in the current text; a precedent's holding summary vs. the cited statute's norms | Structural cross-check (A/M) or case-conditioned norm comparison (at most C) |
+
+## Snapshot Results (2026-12-09 input snapshot, re-analyzed 2026-12-12)
+
+These figures are copied from the auto-updated tables in `README.md`; current values live there and in each build's `summary.json` / `coverage.json`.
 
 | Corpus | Size | Key Metrics |
 |---|---|---|
-| Integrated statutes & admin rules | 29,512 docs | Text roundtrip 99.997%, valid citations 97.65% (1,094,334 / 1,120,712), sentence/item IR 96.63%, 345,878 Lean declarations audited, zero `sorry` / `native_decide` |
-| Statutes et al. | 5,637 docs | Skeleton 99.86%, citation resolution 97.9%, sentence IR 98.4%. 435 conflict candidates (147 article pairs) narrowed to 27 (15 pairs, all Grade C) after act-restrictor comparison |
-| Local ordinances (batch 1) | 17,242 docs | Sentence IR 96.95%. 2 cross-tier definition differences verified against source text |
+| Integrated statutes & admin rules | 29,512 docs | Text roundtrip 206,511 / 206,511 (100.000%), valid citations 97.65% (1,094,422 / 1,120,717), sentence/item IR 96.78% (2,595,333 / 2,681,591), 350,952 Lean declarations audited, zero `sorry` / `native_decide` |
+| Local ordinances (all) | 162,348 docs | Text roundtrip 2,467,327 / 2,467,327 (100.000%), valid citations 96.68% (1,621,916 / 1,677,620), sentence/item IR 97.03% (8,261,367 / 8,513,861), 1,346,799 Lean declarations audited |
 | Constitution & National Assembly pilot | Quorum rules | 5 historical impeachment votes used as unit tests |
 
-One crucial caveat: "0 Grade B (unconditional) contradictions" does **not** mean Korean law has no contradictions. As `docs/RIGOR.md` §12 explains, much of that result reflects coarse granularity—many pairs cannot yet be matched and judged precisely. Chapter 15 explains this openly.
+One crucial caveat: "0 Grade B (unconditional) contradictions" in that snapshot does **not** mean Korean law has no contradictions. As `docs/RIGOR.md` §12 explains, much of that result reflects coarse granularity—many pairs cannot yet be matched and judged precisely. Chapter 15 explains this openly.
 
 ## What klaw Claims vs. Does Not Claim
 
@@ -120,6 +133,41 @@ One crucial caveat: "0 Grade B (unconditional) contradictions" does **not** mean
 | In situation W, two norms give opposing modalities | That the law is unjust or must be amended |
 | How many sentences failed to parse | That unparsed sentences are free of issues |
 | No conflict across all grammar readings | That a court will interpret the text that way |
+
+## Repository Map
+
+klaw is split into nine repositories by function; this one is the hub.
+
+```text
+klaw-lean4/ (hub)
+├── crates/klaw-build/   Rust pipeline driver (all / full / slice, 12-stage DAG)
+├── crates/klaw-emit/    Lean code generation (structure, checks, shards)
+├── crates/klaw-tools/   Reports, guide, and synchronization tools
+├── lean/                Hand-written Lean kernel, general theorems, axiom audit
+├── pilot/               Constitution & National Assembly quorum pilot
+├── tests/               Regression tests and hand-written sample statutes
+├── scripts/             Full check (check.sh), dependency installer (install-deps.sh)
+├── repos.lock.json      Pinned tag/rev table for the functional binaries
+└── docs/                Technical docs (RIGOR, ROADMAP, REVIEW) and this guide
+```
+
+| Repository | Role |
+|---|---|
+| `klaw-lean4` | Hub: Lean kernel, driver `klaw-build`, emitter `klaw-emit`, tools `klaw-tools` |
+| `klaw-spec` | Immutable cross-repository spec (schemas, golden vectors, OpenAPI) and governance checker `klaw-gov` |
+| `klaw-ingest` | Source collection and XML parsing (`klaw-fetch`, `klaw-xml`, `klaw-audit`, bill collection) |
+| `klaw-parser` | Korean sentence parser (`ksem-front`, `klaw-knp`, `klaw-kb`) |
+| `klaw-verify` | Citation linking and structural/norm/numeric checks (`klaw-resolve`, `klaw-check`, `klaw-sem`, `klaw-norm`, `klaw-num`, `klaw-tables`, …) |
+| `klaw-store` | As-of statute store and query/serving API |
+| `klaw-web` | Portal UI and public site |
+| `klaw-infra` | Private operations/deployment infrastructure |
+| `reports` | Daily report site |
+
+The hub takes its functional binaries at the tag and rev pinned in `repos.lock.json` (release `v0.1.0` in the current lock). `scripts/install-deps.sh` fetches and builds each repository per the lock and fails on a rev mismatch. The old Python front-end (`ksem/`, `compiler/`) is not in the hub: the driver and every stage are Rust, and there is a single citation linker, `klaw-resolve`.
+
+Statute source data is not in the repository; each user fetches it from the official Open API (`law.go.kr`). `tests/samples/` holds only hand-written sample statutes for tests.
+
+Precedent collection is complete and precedents are served through the store and portal. As checked on 2026-12-19, 138,896 precedent metadata records were in the store as `kind=prec` with filtering, search, and detail views working in the portal's precedent-review screen, and 50,606 of 50,791 National Tax Service precedent bodies had been merged into the 2026-12-18 snapshot. These counts move as collection and ingestion proceed; check the portal and the store generation for current numbers.
 
 ## Next
 

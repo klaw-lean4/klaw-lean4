@@ -1194,6 +1194,62 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errs: &mut Vec<String>, roo
     }
 }
 
+/// 머리말(`---` … `---`)을 뗀 본문. 머리말이 없으면 전체를 돌려준다.
+fn body_after_frontmatter(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next().unwrap_or("");
+    if first.trim_end_matches(&['\r', '\n'][..]) != "---" {
+        return text;
+    }
+    let mut offset = first.len();
+    for raw in text[offset..].split_inclusive('\n') {
+        let line = raw.trim_end_matches(&['\r', '\n'][..]);
+        offset += raw.len();
+        if line == "---" {
+            return &text[offset..];
+        }
+    }
+    text
+}
+
+/// HTML 주석(`<!--` … `-->`)을 떼어 낸다. 본문 비교에서 주석은 보지 않는다.
+fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => {
+                // 닫히지 않은 주석 뒤 본문을 버리면 발산이 가려져 침묵 통과한다
+                // (INV-03/05). 원문 그대로 남겨 비교에서 드러나게 한다.
+                rest = &rest[start..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 문서 본문 비교를 위한 정규화. 머리말·주석·줄 끝 공백·앞뒤 빈 줄 차이는 무시한다.
+fn normalize_doc_body(text: &str) -> String {
+    let body = body_after_frontmatter(text);
+    let without_comments = strip_html_comments(body).replace("\r\n", "\n");
+    let lines: Vec<&str> = without_comments.lines().map(str::trim_end).collect();
+    let start = lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    lines[start..end].join("\n")
+}
+
 pub fn check(root: &Path) -> Vec<String> {
     let sk = root.join(".claude").join("skills");
     let mut errs = Vec::new();
@@ -1353,6 +1409,26 @@ pub fn check(root: &Path) -> Vec<String> {
             errs.push(format!(
                 "{d}: LICENSE 파일이 있는데 THIRD_PARTY_NOTICES.md 에 없음"
             ));
+        }
+    }
+
+    // brainstorming 스킬과 docs/BRAINSTORMING.md 본문 동일성 (#798).
+    // 한쪽만 고치고 다른 쪽을 두면 Claude 계열과 다른 에이전트가 다른 절차를 읽는다.
+    let brainstorming_skill = sk.join("brainstorming").join("SKILL.md");
+    if brainstorming_skill.is_file() {
+        let brain_doc = root.join("docs").join("BRAINSTORMING.md");
+        match (fs::read_to_string(&brainstorming_skill), fs::read_to_string(&brain_doc)) {
+            (Ok(skill_text), Ok(doc_text)) => {
+                if normalize_doc_body(&skill_text) != normalize_doc_body(&doc_text) {
+                    errs.push(
+                        "brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름".to_string(),
+                    );
+                }
+            }
+            (Ok(_), Err(e)) => errs.push(format!(
+                "brainstorming: docs/BRAINSTORMING.md 를 읽을 수 없음 ({e})"
+            )),
+            (Err(_), _) => {}
         }
     }
 
@@ -1541,6 +1617,74 @@ mod tests {
             .expect("repo root");
         let errs = check(root);
         assert!(errs.is_empty(), "unexpected skill errors: {errs:?}");
+    }
+
+    #[test]
+    fn brainstorming_skill_body_matches_docs_document() {
+        // #798: SKILL.md 본문과 docs/BRAINSTORMING.md 본문이 갈라지면 잡는다.
+        let dir = temp_root("brainstorm_match");
+        write_index(&dir, &["| `brainstorming` | t | 자체 | — | 저장소 라이선스 |"]);
+        write_skill(
+            &dir,
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: test\n---\n\n<!-- 안내 주석 -->\n\n# 제목\n\n본문 공통\n",
+        );
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/BRAINSTORMING.md"), "# 제목\n\n본문 공통\n").unwrap();
+        let errs = check(&dir);
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
+            "matching bodies must pass: {errs:?}"
+        );
+
+        // 한쪽 본문만 바뀌면 실패해야 한다.
+        fs::write(dir.join("docs/BRAINSTORMING.md"), "# 제목\n\n다른 본문\n").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
+            "diverged bodies must fail: {errs:?}"
+        );
+
+        // 미닫힘 HTML 주석 뒤의 발산이 가려져 침묵 통과하면 안 된다 (INV-03/05).
+        write_skill(
+            &dir,
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: test\n---\n\n# 제목\n\n본문 공통\n\n<!-- 닫히지 않은 주석\n스킬에만 있는 본문\n",
+        );
+        fs::write(dir.join("docs/BRAINSTORMING.md"), "# 제목\n\n본문 공통\n").unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
+            "unclosed comment must not hide divergence: {errs:?}"
+        );
+
+        // 음성 대조: 닫힌 주석 차이는 여전히 무시된다.
+        write_skill(
+            &dir,
+            "brainstorming",
+            "---\nname: brainstorming\ndescription: test\n---\n\n# 제목\n\n본문 공통\n\n<!-- 닫힌 주석 -->\n",
+        );
+        let errs = check(&dir);
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.contains("brainstorming: SKILL.md 본문이 docs/BRAINSTORMING.md 와 다름")),
+            "closed comment difference must pass: {errs:?}"
+        );
+
+        // docs 문서가 없어도 실패해야 한다.
+        fs::remove_file(dir.join("docs/BRAINSTORMING.md")).unwrap();
+        let errs = check(&dir);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("brainstorming: docs/BRAINSTORMING.md 를 읽을 수 없음")),
+            "missing doc must fail: {errs:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn temp_root(tag: &str) -> PathBuf {

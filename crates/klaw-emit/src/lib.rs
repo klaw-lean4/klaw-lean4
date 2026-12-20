@@ -59,7 +59,7 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(universal_newlines(&s).into_owned())
 }
 
-/// `write_if_changed(path, text)`: 내용이 같으면(텍스트 모드로 읽은 내용) 파일을 건드리지 않고 false.
+/// `write_if_changed(path, text)`: 기존 일반 파일의 원시 바이트(`b == text.as_bytes()`)가 완전히 같으면 파일을 건드리지 않고 false.
 pub fn write_if_changed(path: &Path, text: &str) -> R<bool> {
     use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -120,8 +120,7 @@ pub(crate) fn stage_output(dst: &Path, text: &str, tag: &str) -> R<Option<PathBu
         Ok(m) if m.file_type().is_symlink() => None,
         Ok(m) if m.file_type().is_file() => {
             let b = fs::read(dst).map_err(ctx)?;
-            let s = std::str::from_utf8(&b).map_err(|e| format!("{}: UnicodeDecodeError: {}", dst.display(), e))?;
-            if universal_newlines(s) == text {
+            if b == text.as_bytes() {
                 return Ok(None);
             }
             Some(masked_permissions(&m.permissions()))
@@ -164,8 +163,7 @@ fn write_if_changed_from(path: &Path, text: &str, first_seq: usize) -> R<bool> {
         Ok(m) if m.file_type().is_symlink() => None,
         Ok(m) if m.file_type().is_file() => {
             let b = fs::read(path).map_err(ctx)?;
-            let s = std::str::from_utf8(&b).map_err(|e| format!("{}: UnicodeDecodeError: {}", path.display(), e))?;
-            if universal_newlines(s) == text {
+            if b == text.as_bytes() {
                 return Ok(false);
             }
             Some(masked_permissions(&m.permissions()))
@@ -321,6 +319,101 @@ pub(crate) fn reject_symlink_dir(path: &Path) -> R<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {}", path.display(), e)),
     }
+}
+
+/// 같은 출력 경로로 겹쳐 도는 klaw-emit 실행을 직렬화하는 배타 잠금 (#911, #917).
+/// 복구·비교·확정 구간이 서로 섞여 세대가 섞이거나, 실패한 실행의 복원이 다른 실행이
+/// 방금 확정한 파일을 되돌리지 않게 한다. 반환된 핸들이 닫히거나 drop 될 때 풀린다.
+/// 잠금 파일(`<out>/lean/.klaw-emit.lock`)과 출력 디렉터리는 잠금 획득 시점에
+/// 만들어지며, 잠금 파일은 `.gitignore` 로 추적에서 제외한다. 호출자는 입력
+/// 검증을 마친 뒤에만 잠금을 잡아 거부될 실행의 부수효과를 줄인다.
+pub(crate) struct OutputLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn open_lock_file_no_follow(lock_path: &Path) -> R<fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    for _ in 0..8 {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let sm = match fs::symlink_metadata(lock_path) {
+                    Ok(m) => m,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => {
+                        return Err(format!("잠금 파일 {} 확인 실패: {e2}", lock_path.display()))
+                    }
+                };
+                if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+                    return Err(format!(
+                        "잠금 파일 {} 자리에 심볼릭 링크 또는 비정규 항목이 있습니다",
+                        lock_path.display()
+                    ));
+                }
+                let f = match fs::OpenOptions::new().read(true).write(true).open(lock_path) {
+                    Ok(f) => f,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e2) => return Err(format!("잠금 파일 {} 열기 실패: {e2}", lock_path.display())),
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fm = f
+                        .metadata()
+                        .map_err(|e2| format!("잠금 파일 {} 확인 실패: {e2}", lock_path.display()))?;
+                    if !fm.file_type().is_file() || fm.dev() != sm.dev() || fm.ino() != sm.ino() {
+                        continue;
+                    }
+                }
+                return Ok(f);
+            }
+            Err(e) => return Err(format!("잠금 파일 {} 열기 실패: {e}", lock_path.display())),
+        }
+    }
+    Err(format!("잠금 파일 {} 를 안전하게 열지 못했습니다", lock_path.display()))
+}
+
+/// 출력 트리 루트(`<out>/lean`)의 `.klaw-emit.lock` 에 배타 flock 을 잡는다.
+#[cfg(unix)]
+pub(crate) fn lock_output(dir: &Path) -> R<OutputLock> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    let path = dir.join(".klaw-emit.lock");
+    let f = open_lock_file_no_follow(&path)?;
+    loop {
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(OutputLock { _file: f });
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("출력 잠금 {} 획득 실패: {e}", path.display()));
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn lock_output(_dir: &Path) -> R<OutputLock> {
+    // 침묵 no-op 으로 두지 않는다. 이 플랫폼에서는 동시 실행이 직렬화되지
+    // 않으므로 그 사실을 드러낸다 (#917).
+    eprintln!(
+        "klaw-emit: 경고: 이 플랫폼에서는 출력 잠금을 지원하지 않아 같은 출력 경로의 동시 실행이 직렬화되지 않습니다"
+    );
+    Ok(OutputLock {})
 }
 
 /// 여러 출력 파일을 한 번에 놓거나 지우는 연산. Place 의 src 는 호출자가 만들어 둔 임시 파일이다.
@@ -2518,8 +2611,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     ] {
         reject_symlink_dir(d)?;
     }
-    // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
-    recover_txns(&lean)?;
+    // 같은 출력으로 겹친 실행의 복구·비교·확정을 직렬화하는 잠금은 모든 입력 검증을 마친
+    // 뒤에 잡는다. 검증 실패가 출력 디렉터리와 잠금 파일을 만들지 않게 하기 위해서다(#873, #917).
     let mut warnings: Vec<String> = Vec::new();
     // numeric 선배정: 같은 numeric 을 만드는 서로 다른 id 는 결정적으로 갈라 유일하게 만든다(#769).
     // 빈 laws 입력은 상류 전건 실패와 구분되지 않으므로 빈 성공으로 내지 않는다.
@@ -2924,15 +3017,13 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         }
     }
     let seen_keys: HashSet<&str> = deduped.iter().map(|o| o.key.as_str()).collect();
-    for src in by_src.keys() {
-        if !seen_keys.contains(src.as_str()) {
-            return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
-        }
+    // HashMap 순회 순서를 그대로 쓰면 빠진 원본 법령이 여럿일 때 어느 키를
+    // 오류로 보고할지 실행마다 바뀐다. 정렬된 첫 키를 고른다(#929).
+    if let Some(src) = by_src.keys().filter(|k| !seen_keys.contains(k.as_str())).min() {
+        return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
     }
-    for src in fault_by_src.keys() {
-        if !seen_keys.contains(src.as_str()) {
-            return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
-        }
+    if let Some(src) = fault_by_src.keys().filter(|k| !seen_keys.contains(k.as_str())).min() {
+        return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
     }
     // Lean 정의 이름은 한 파일 안에서 유일해야 한다. 두 id 가 같은 이름을 만들면 한쪽이 가리거나
     // 빌드에서야 중복 정의로 드러나므로 여기서 멈춘다(#823).
@@ -3040,6 +3131,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     mods.extend(law_files.iter().map(|(n, _)| format!("KLawC.Laws.{}", n)));
     mods.extend(ref_files.iter().map(|(n, _)| format!("KLawC.Refs.{}", n)));
     let mut removals: Vec<PathBuf> = Vec::new();
+    // 잠금 전에는 출력 트리를 만들지 않는다. 제거 후보는 잠금 뒤에 실제 존재를 보고 정한다.
+    let mut pending_removals: Vec<PathBuf> = Vec::new();
     // KLawC/Dates.lean: 날짜마다 Calendar.Date.valid 가 false 임을 decide 로 닫는다
     // 날짜는 수로 정규화해 중복을 없애고, 달력에 있는 날짜는 여기서 거절한다(#823).
     let mut ymd: Vec<((String, String, String), usize)> = Vec::with_capacity(dates.len());
@@ -3074,8 +3167,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         s.push_str("\nend KLawC.Dates\n");
         outputs.push((dpath.clone(), s));
         mods.push("KLawC.Dates".into());
-    } else if path_present(&dpath) {
-        removals.push(dpath.clone());
+    } else {
+        pending_removals.push(dpath.clone());
     }
     // KLawC/Periods.lean (#221)
     let ppath = klawc_dir.join("Periods.lean");
@@ -3185,8 +3278,18 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         s.push_str("\nend KLawC.Periods\n");
         outputs.push((ppath.clone(), s));
         mods.push("KLawC.Periods".into());
-    } else if path_present(&ppath) {
-        removals.push(ppath.clone());
+    } else {
+        pending_removals.push(ppath.clone());
+    }
+    // 모든 입력 검증을 마쳤다. 이제 출력 트리를 잠근다: 같은 출력으로 겹친 실행이 복구·비교·확정을
+    // 섞지 않도록 여기서부터 직렬화한다 (#911, #917).
+    let _out_lock = lock_output(&lean)?;
+    // 앞 실행이 확정 중 강제 종료돼 남긴 저널·백업을 먼저 되돌리거나 정리한다(#875).
+    recover_txns(&lean)?;
+    for p in pending_removals {
+        if path_present(&p) {
+            removals.push(p);
+        }
     }
     // stale 정리 대상: Laws·Refs뿐 아니라 커널 복사본 자리(KLawC 직속·Core·Theories)까지(#769).
     // PenaltyTargets.lean 은 penalty 단계, Caps.lean 은 klaw-num, Delegs·Surcharges·
@@ -3372,6 +3475,8 @@ pub struct PenaltyStats {
 pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
     let path = out.join("lean").join("KLawC").join("PenaltyTargets.lean");
     reject_symlink_dir(&out.join("lean").join("KLawC"))?;
+    // 입력 검증·파싱이 끝나기 전에는 잠금을 잡지 않는다. 거부될 실행이 출력
+    // 디렉터리와 잠금 파일을 만드는 부수효과를 남기지 않게 한다 (#917).
     if abs_path(rows) == abs_path(&path) {
         return Err(format!("penalty rows 입력이 출력 파일과 같다: {}", rows.display()));
     }
@@ -3401,20 +3506,51 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
         n += 1;
         Ok(())
     })?;
+    // 삭제·확정 구간만 같은 출력의 다른 실행과 직렬화하고 미완 저널을 먼저 복구한다 (#917, #1018).
+    let lean_root = out.join("lean");
+    let _out_lock = lock_output(&lean_root)?;
+    recover_txns(&lean_root)?;
     if n == 0 {
-        if path_present(&path) {
-            fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => {
+                return Err(format!("{}: 제거 대상이 디렉터리다", path.display()));
+            }
+            Ok(_) => {
+                commit_txn(&[TxnOp::Delete { dst: path.clone() }], &lean_root)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
         }
         return Ok(PenaltyStats { mods: vec![], rows: 0, written: false });
     }
     s.push_str("\nend KLawC.PenaltyTargets\n");
-    let written = write_if_changed(&path, &s)?;
+    let written = match stage_output(&path, &s, "tmp")? {
+        Some(tmp) => {
+            if let Err(e) = commit_txn(&[TxnOp::Place { src: tmp.clone(), dst: path.clone() }], &lean_root) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("PenaltyTargets 확정 실패: {}", e));
+            }
+            true
+        }
+        None => false,
+    };
     Ok(PenaltyStats { mods: vec!["KLawC.PenaltyTargets".into()], rows: n, written })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_921_toolchain_constant_matches_toolchain_files() {
+        // 생성 프로젝트 툴체인 상수와 저장소 lean/·pilot/ lean-toolchain 이 갈리면
+        // 생성 프로젝트만 다른 Lean 으로 나가거나 릴리스 검사가 pilot/ 변경을 놓친다 (#921).
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lean = fs::read_to_string(repo.join("lean/lean-toolchain")).unwrap();
+        let pilot = fs::read_to_string(repo.join("pilot/lean-toolchain")).unwrap();
+        assert_eq!(TOOLCHAIN, lean, "생성 프로젝트 툴체인 상수가 lean/lean-toolchain 과 다름");
+        assert_eq!(lean.trim(), pilot.trim(), "lean/ 과 pilot/ 툴체인 표기가 다름");
+    }
 
     #[test]
     fn write_if_changed_does_not_delete_another_runs_tmp_file() {
@@ -3868,6 +4004,253 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_to_string(&dst).unwrap(), "old\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn issue_917_output_lock_serializes_concurrent_runs_and_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_lock_{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let guard = lock_output(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = dir.clone();
+        let t = std::thread::spawn(move || {
+            let g = lock_output(&d2).unwrap();
+            let _ = tx.send(());
+            drop(g);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(250)).is_err(),
+            "잠금을 잡은 동안 다른 실행은 대기해야 함"
+        );
+        drop(guard);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("잠금 해제 뒤에는 다른 실행이 획득해야 함");
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        // 잠금 파일 자리에 심볼릭 링크가 있으면 다른 파일을 잠그지 않고 거부한다.
+        let dir2 = std::env::temp_dir().join(format!("klaw_emit_lock_sym_{}", unique_suffix()));
+        fs::create_dir_all(&dir2).unwrap();
+        let target = dir2.join("target");
+        fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, dir2.join(".klaw-emit.lock")).unwrap();
+        assert!(lock_output(&dir2).is_err(), "심볼릭 링크 잠금 파일은 거부해야 함");
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn issue_917_penalty_rejected_input_creates_no_output_lock() {
+        // 입력이 없어 거부되는 실행은 출력 디렉터리·잠금 파일을 만들지 않는다.
+        let dir = std::env::temp_dir().join(format!("klaw_emit_penalty_reject_{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let missing_rows = dir.join("missing.jsonl");
+        assert!(emit_penalty_targets(&missing_rows, &out).is_err());
+        assert!(
+            !out.join("lean").exists(),
+            "거부된 실행이 출력 디렉터리를 만들면 안 됨"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1018_all_emit_paths_write_if_changed_b042_isolation_and_stale_cleanup() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_1018_{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+
+        // 128개 법령 버킷(B000..B127) 전부를 1건씩 채우는 법령 ID 집합 생성
+        let mut by_bucket: BTreeMap<u64, String> = BTreeMap::new();
+        let mut cand = 1u64;
+        while by_bucket.len() < LAW_BUCKETS as usize {
+            let id = format!("{cand:06}");
+            let k = V::Str(id.clone()).key().unwrap();
+            let b = hash_bucket(&k, LAW_BUCKETS);
+            by_bucket.entry(b).or_insert(id);
+            cand += 1;
+        }
+        let id_b042 = by_bucket[&42].clone();
+        let id_b000 = by_bucket[&0].clone();
+
+        let write_corpus = |b042_extra_art: bool, with_dates_periods: bool| {
+            let mut laws_buf = String::new();
+            for (&b, id) in &by_bucket {
+                let arts = if b == 42 && b042_extra_art {
+                    "[{\"code\":1000,\"deleted\":false,\"paras\":[]},{\"code\":2000,\"deleted\":false,\"paras\":[]}]"
+                } else {
+                    "[{\"code\":1000,\"deleted\":false,\"paras\":[]}]"
+                };
+                laws_buf.push_str(&format!(
+                    "{{\"id\":\"{id}\",\"name\":\"버킷법{b:03}\",\"kind\":\"법률\",\"sha256\":\"{b:016x}\",\"effective\":\"20260101\",\"context\":false,\"articles\":{arts},\"annexes\":[]}}\n"
+                ));
+            }
+            fs::write(dir.join("laws.jsonl"), laws_buf).unwrap();
+            fs::write(
+                dir.join("refs.jsonl"),
+                format!(
+                    "{{\"status\":\"ok\",\"src\":\"{id_b000}\",\"src_art\":1000,\"dst\":\"{id_b042}\",\"dst_name\":\"버킷법042\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0}}\n"
+                ),
+            )
+            .unwrap();
+            if with_dates_periods {
+                fs::write(
+                    dir.join("faults.jsonl"),
+                    format!(
+                        "{{\"grade\":\"A\",\"kind\":\"invalidDate\",\"law\":\"{id_b000}\",\"art\":1000,\"date\":[2026,2,30],\"msg\":\"없는날\",\"quote\":\"2월 30일\"}}\n                         {{\"grade\":\"B\",\"kind\":\"effectiveDate\",\"form\":\"elapsed\",\"law\":\"{id_b000}\",\"law_name\":\"버킷법000\",\"prom\":[2025,1,1],\"n\":1,\"unit\":\"months\",\"eff\":[2025,3,1],\"first_day_counted\":false,\"msg\":\"시행일오류\"}}\n"
+                    ),
+                )
+                .unwrap();
+            } else {
+                fs::write(dir.join("faults.jsonl"), "").unwrap();
+            }
+        };
+
+        write_corpus(false, true);
+        let st1 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert!(st1.written >= 128);
+
+        let chk_in = dir.join("checks_in");
+        fs::create_dir_all(&chk_in).unwrap();
+        for empty_f in ["conflicts", "certs", "qconf", "typing", "res_pairs", "farkas"] {
+            fs::write(chk_in.join(format!("{empty_f}.jsonl")), "").unwrap();
+        }
+        fs::write(
+            chk_in.join("fines.jsonl"),
+            "{\"amount\":100,\"cap\":200,\"auths\":[200]}\n",
+        )
+        .unwrap();
+        let cst1 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        assert_eq!(cst1.written, 1);
+
+        let pen_rows = dir.join("pen_rows.jsonl");
+        fs::write(
+            &pen_rows,
+            "{\"law_name\":\"버킷법000\",\"art\":1000,\"msg\":\"양상없음\",\"target_mods\":[\"DECL\"]}\n",
+        )
+        .unwrap();
+        let pst1 = emit_penalty_targets(&pen_rows, &out).unwrap();
+        assert!(pst1.written);
+
+        let mut all_mods = st1.mods.clone();
+        all_mods.extend(pst1.mods.clone());
+        all_mods.extend(cst1.mods.clone());
+        let (sh1, sh_w1) = checks::shards(&all_mods, &out).unwrap();
+        assert!(!sh1.is_empty());
+        assert!(sh_w1 >= 2);
+
+        // 모든 방출된 .lean 및 check_symbols.json 의 mtime 을 결정적 과거 시각으로 고정
+        let past_t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let collect_mtimes = |root: &Path| -> BTreeMap<String, std::time::SystemTime> {
+            let mut m = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for ent in fs::read_dir(&d).unwrap().flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace("\\", "/");
+                        m.insert(rel, fs::metadata(&p).unwrap().modified().unwrap());
+                    }
+                }
+            }
+            m
+        };
+        let set_all_mtimes = |root: &Path, t: std::time::SystemTime| {
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for ent in fs::read_dir(&d).unwrap().flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+                    }
+                }
+            }
+        };
+        set_all_mtimes(&out, past_t);
+        let before_mtimes = collect_mtimes(&out);
+        assert!(before_mtimes.contains_key("lean/KLawC/Laws/B042.lean"));
+        assert_eq!(
+            before_mtimes.keys().filter(|k| k.starts_with("lean/KLawC/Laws/B")).count(),
+            128
+        );
+
+        // 음성 대조(INV-10): 단일 버킷 KLawC/Laws/B042.lean 만 수정하고 전 경로 재실행
+        write_corpus(true, true);
+        let st2 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st2.written, 1, "B042.lean 단 1개만 다시 쓰여야 함");
+        let cst2 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        assert_eq!(cst2.written, 0, "무변경 Checks/*.lean 은 0건 쓰여야 함");
+        let pst2 = emit_penalty_targets(&pen_rows, &out).unwrap();
+        assert!(!pst2.written, "무변경 PenaltyTargets.lean 은 덮어쓰지 않아야 함");
+        let (_, sh_w2) = checks::shards(&all_mods, &out).unwrap();
+        assert_eq!(sh_w2, 0, "모듈 목록이 동일한 Shards/*.lean 및 KLawC.lean 은 0건 쓰여야 함");
+
+        let after_mtimes = collect_mtimes(&out);
+        for (rel, &old_mt) in &before_mtimes {
+            let new_mt = after_mtimes[rel];
+            if rel == "lean/KLawC/Laws/B042.lean" {
+                assert!(new_mt > old_mt, "변경된 B042.lean 은 새 mtime 을 가져야 함");
+            } else {
+                assert_eq!(new_mt, old_mt, "무관한 형제 모듈 {rel} 의 mtime 이 변경되면 안 됨");
+            }
+        }
+
+        // 바이트 엄격성 검증(INV-06): CRLF 오염 시 write_if_changed 가 치유하고 이후 재실행은 0건 쓰기
+        let b042_path = out.join("lean/KLawC/Laws/B042.lean");
+        let lf_text = fs::read_to_string(&b042_path).unwrap();
+        let crlf_text = lf_text.replace("\n", "\r\n");
+        fs::write(&b042_path, crlf_text.as_bytes()).unwrap();
+        let st_heal = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st_heal.written, 1, "CRLF 바이트 불일치는 정규 LF 바이트로 다시 쓰여야 함");
+        assert_eq!(fs::read(&b042_path).unwrap(), lf_text.as_bytes());
+        let st_noop = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st_noop.written, 0);
+
+        // 비-UTF-8 손상 기존 출력 파일의 침묵 오류 없는 원자적 바이트 치유 검증(INV-06/INV-07)
+        let sym_path = out.join("check_symbols.json");
+        let valid_sym = fs::read(&sym_path).unwrap();
+        fs::write(&b042_path, &[0xff, 0xfe, 0x00, 0x80, 0x0a]).unwrap();
+        fs::write(&sym_path, &[0xc3, 0x28, 0xff, 0x00]).unwrap();
+        let st_non_utf8 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        assert_eq!(st_non_utf8.written, 1, "비-UTF-8 손상 .lean 파일은 정규 UTF-8 바이트로 원자적 치유되어야 함");
+        assert_eq!(fs::read(&b042_path).unwrap(), lf_text.as_bytes());
+        let cst_non_utf8 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        assert_eq!(cst_non_utf8.written, 0, "Checks/*.lean 은 그대로이므로 0건 재기록이되 check_symbols.json 은 치유되어야 함");
+        assert_eq!(fs::read(&sym_path).unwrap(), valid_sym);
+
+        // 스테일 모듈 정리 검증(INV-07): Dates/Periods/PenaltyTargets 소멸 및 잔재 .lean 원자적 제거
+        fs::write(out.join("lean/KLawC/Laws/B999.lean"), "-- stale law\n").unwrap();
+        fs::write(out.join("lean/KLawC/Checks/Z9999.lean"), "-- stale check\n").unwrap();
+        fs::write(out.join("lean/KLawC/Shards/S999.lean"), "-- stale shard\n").unwrap();
+        write_corpus(true, false);
+        fs::write(&pen_rows, "").unwrap();
+        fs::write(chk_in.join("fines.jsonl"), "").unwrap();
+
+        let st3 = emit(&dir.join("laws.jsonl"), &dir.join("refs.jsonl"), &dir.join("faults.jsonl"), &out, &kernel).unwrap();
+        let cst3 = checks::emit_checks(&chk_in, &out, None).unwrap();
+        let pst3 = emit_penalty_targets(&pen_rows, &out).unwrap();
+        assert!(pst3.mods.is_empty());
+        let mut mods3 = st3.mods.clone();
+        mods3.extend(cst3.mods.clone());
+        let _ = checks::shards(&mods3, &out).unwrap();
+
+        for gone in [
+            "lean/KLawC/Dates.lean",
+            "lean/KLawC/Periods.lean",
+            "lean/KLawC/PenaltyTargets.lean",
+            "lean/KLawC/Laws/B999.lean",
+            "lean/KLawC/Checks/Z9999.lean",
+            "lean/KLawC/Checks/W0000.lean",
+            "lean/KLawC/Shards/S999.lean",
+        ] {
+            assert!(!out.join(gone).exists(), "스테일 모듈 {gone} 이 정리되어야 함");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

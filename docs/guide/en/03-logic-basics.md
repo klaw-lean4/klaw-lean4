@@ -4,8 +4,8 @@ order: 3
 lang: en
 title: Logic and Math Basics
 summary: Propositions, truth values, valuations (situations), the definition of a clash, 'for all' vs 'there exists', witnesses, numeric intervals, linear inequalities, and graphs explained with examples.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-20
+basis_commit: 57fc81ad41af
 sources:
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Arith.lean
@@ -93,7 +93,7 @@ In `Yaksa.lean`, `witness_R1` exhibits `ofList [0, 1]` (report received, conform
 
 To prove "no clash in **any** situation" (`∀ v, clash a b v = false`), klaw uses two methods:
 
-1. **Enumeration** (`consistent_of_check`): test all 2^|A| assignments over the atoms appearing in the two norms (capped at 12 atoms in the generator).
+1. **Enumeration** (`consistent_of_check`): test all 2^|A| assignments over the atoms appearing in the two norms (capped at 64 atoms, `ATOM_CAP` in `crates/klaw-emit/src/checks.rs`).
 2. **General theorems** (e.g., `clash_false_of_contra`, `fit_resolves`): proved once for any number of atoms, then simply applied.
 
 ## 7. Constraints (CNF) and Readings
@@ -110,7 +110,7 @@ When two intervals for the same subject/act/unit have an empty intersection over
 
 Deadlines relate two events: "notify at least 10 days before the effective date" is `t_notify - t_eff ≤ -10`, while "take effect within 5 days after notice" is `t_eff - t_notify ≤ 5`. Adding them gives `0 ≤ -5`, which is impossible.
 
-In general, if non-negative multipliers `λ` combine linear inequalities `a_i·x ≤ b_i` so that all variable coefficients sum to 0 and the right-hand side sums to `< 0`, no integer solution exists. Python finds the multipliers (`fourier_motzkin` or Bellman–Ford `negative_cycle`), and Lean's `Farkas.check` + `check_sound` (`Core/Farkas.lean`) re-verifies the arithmetic inside the kernel. Finding is hard; checking is trivial.
+In general, if non-negative multipliers `λ` combine linear inequalities `a_i·x ≤ b_i` so that all variable coefficients sum to 0 and the right-hand side sums to `< 0`, no integer solution exists. The Rust checker (`klaw-norm` in `klaw-verify`, Fourier–Motzkin elimination or Bellman–Ford negative-cycle detection) finds the multipliers, and Lean's `Farkas.check` + `check_sound` (`Core/Farkas.lean`) re-verifies the arithmetic inside the kernel. Finding is hard; checking is trivial.
 
 ## 10. Graphs and Computation vs. Proof
 

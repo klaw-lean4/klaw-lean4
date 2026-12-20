@@ -782,12 +782,31 @@ fn output_permissions_drop_special_bits_and_non_regular_outputs_are_rejected() {
     let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f1}\n"));
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let dates = tmp.path().join("out/lean/KLawC/Dates.lean");
-    fs::set_permissions(&dates, fs::Permissions::from_mode(0o4600)).unwrap();
-    let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f2}\n"));
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let mode = fs::metadata(&dates).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
-    assert_eq!(mode & 0o7000, 0, "특수 비트가 새 파일에 이어졌다: {mode:o}");
+    match fs::set_permissions(&dates, fs::Permissions::from_mode(0o4600)) {
+        Ok(()) => {
+            let out = run_emit(tmp.path(), &format!("{}\n", good_law()), "", &format!("{f2}\n"));
+            assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+            let mode = fs::metadata(&dates).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+            assert_eq!(mode & 0o7000, 0, "특수 비트가 새 파일에 이어졌다: {mode:o}");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::io::Write;
+            let msg = format!(
+                "SKIP: setuid 비트 설정이 차단된 환경(예: RestrictSUIDSGID=yes)이라 특수 비트 검증만 건너뜀: {e}\n"
+            );
+            // cargo test 는 통과한 시험의 stdout/stderr 를 캡처해 숨긴다. scripts/check.sh
+            // 출력에 건너뜀을 남기려면 캡처를 거치지 않는 /dev/stderr 로 직접 쓴다.
+            let wrote = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/stderr")
+                .and_then(|mut f| f.write_all(msg.as_bytes()));
+            if wrote.is_err() {
+                eprint!("{msg}");
+            }
+        }
+        Err(e) => panic!("set_permissions(0o4600) 실패: {e}"),
+    }
 
     // 출력 자리가 FIFO 면 읽기에서 멈추지 않고 오류다.
     let tmp = TmpDir::new("fifo-out");

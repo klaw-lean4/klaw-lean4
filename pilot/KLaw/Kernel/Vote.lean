@@ -16,7 +16,7 @@ namespace KLaw
 inductive Basis where
   /-- 재적의원 -/
   | enrolled
-  /-- 출석의원 (표결에서는 투표에 참여한 의원) -/
+  /-- 출석의원 (국회 표결의 재석 의원 수: 기권·무효로 표를 던지지 않은 재석 의원도 포함) -/
   | present
   /-- 선거권자 (국민투표: 국회의원선거권자) -/
   | electorate
@@ -109,14 +109,25 @@ structure VoteRule where
   approve : Req
   deriving DecidableEq, Repr
 
-/-- 한 번의 표결. `enrolled` 재적, `present` 출석(투표 참여), `yes` 찬성.
-국민투표에서는 `electorate` 선거권자, `present` 가 투표자. -/
+/-- 한 번의 표결. `enrolled` 재적, `present` 재석(국회 표결에서는 출석 의원 수),
+`yes` 찬성. 국민투표에서는 `present` 가 투표자 수 역할을 하고, `voters?` 가 있으면 그쪽을 투표자로 쓴다. -/
 structure Tally where
   enrolled : Nat
   present : Nat
   yes : Nat
   electorate : Nat := 0
+  /-- 투표 참여 수(기권·무효·불참 등으로 재석 `present` 와 다를 수 있음). `none` 이면 `present` 와 같다고 본다. -/
+  voters? : Option Nat := none
   deriving DecidableEq, Repr
+
+/-- 실제 투표 참여 수. `voters?` 가 없으면 `present` 를 쓴다. -/
+def Tally.voters (t : Tally) : Nat := t.voters?.getD t.present
+
+/-- 출석 요건의 값: 국회 기준(`.enrolled`/`.present`)은 재석 `present`, 국민투표 기준(`.electorate`/`.voters`)은 투표자.
+`.present`·`.voters` 기준 출석 요건은 분모와 값이 같아 사실상 항상 참이 된다(현행 규칙은 쓰지 않는다). -/
+def Tally.attendCount (t : Tally) : Basis → Nat
+  | .enrolled | .present => t.present
+  | .electorate | .voters => t.voters
 
 def Basis.isNational : Basis → Bool
   | .electorate | .voters => true
@@ -131,22 +142,23 @@ def VoteRule.saneFor (r : VoteRule) (t : Tally) : Bool :=
     match r.attend with | some a => a.basis.isNational | none => false
   let usesEnr := !r.approve.basis.isNational ||
     match r.attend with | some a => !a.basis.isNational | none => false
-  decide (t.yes ≤ t.present) &&
-  (!usesNat || decide (t.present ≤ t.electorate)) &&
+  decide (t.yes ≤ t.voters) &&
+  decide (t.voters ≤ t.present) &&
+  (!usesNat || decide (t.voters ≤ t.electorate)) &&
   (!usesEnr || decide (t.present ≤ t.enrolled))
 
 def Tally.base (t : Tally) : Basis → Nat
   | .enrolled => t.enrolled
   | .present => t.present
   | .electorate => t.electorate
-  | .voters => t.present
+  | .voters => t.voters
 
 def Req.count (r : Req) (t : Tally) (v : Nat) : Bool := r.frac.meets (t.base r.basis) v
 
 def VoteRule.attendOk (r : VoteRule) (t : Tally) : Bool :=
   match r.attend with
   | none => true
-  | some a => a.count t t.present
+  | some a => a.frac.meets (t.base a.basis) (t.attendCount a.basis)
 
 def VoteRule.approveOk (r : VoteRule) (t : Tally) : Bool := r.approve.count t t.yes
 
@@ -190,7 +202,7 @@ def outcome (rd : FailReading) (r : VoteRule) (t : Tally) : Outcome :=
   match rd with
   | .allRejected => .rejected
   | .attendVoid => if r.attendOk t then .rejected else .void
-  | .needVoid => if r.attendOk t && decide (r.needYes t ≤ t.present) then .rejected else .void
+  | .needVoid => if r.attendOk t && decide (r.needYes t ≤ t.voters) then .rejected else .void
 
 /-- `attendVoid` 에서 불성립인 표결은 `needVoid` 에서도 불성립이다. -/
 theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
@@ -201,16 +213,34 @@ theorem attendVoid_implies_needVoid (r : VoteRule) (t : Tally) :
   · by_cases ha : r.attendOk t <;> simp [hp, ha]
 
 -- 경계 검증: 불가능한 집계는 가결되지 않으며, 규칙이 쓰는 기준(`saneFor`)으로 정합성을 판정한다
-#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 151, 200, 0⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨300, 300, 200, 100⟩
-#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨0, 80, 50, 100⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 151, 200, 0, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨300, 300, 200, 100, none⟩
+#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).saneFor ⟨0, 80, 50, 100, none⟩
 -- 국회 규칙은 선거권자 값이 잘못 들어가도(여기서는 1000) 재적 기준(400 ≤ 300)을 계속 검사한다
-#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 400, 100, 1000⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).passes ⟨300, 151, 200, 0⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 300, 200, 100⟩
-#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 100, 60, 0⟩
-#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 400, 100, 1000, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).passes ⟨300, 151, 200, 0, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 300, 200, 100, none⟩
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨300, 100, 60, 0, none⟩
+#guard (VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100, none⟩
 -- `needVoid`: 일반의결에서 출석(140)이 재적(300) 과반수에 미달하면 참여자 ≥ 필요 찬성(71)이어도 불성립
-#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 140, 60, 0⟩ == .void
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 140, 60, 0, none⟩ == .void
+-- 재석(200)과 투표(140)가 다른 일반의결: 출석 요건과 찬성 과반수는 모두 출석의원(재석 200) 기준이라 필요 찬성 수는 101
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 101, 0, some 140⟩ == .passed
+-- `needVoid` 구분 경계: 재석 200·투표 90·찬성 90이면 출석 요건은 채우지만 필요 찬성 101이 투표자 90을 넘어
+-- `needVoid` 에서는 불성립, `attendVoid` 에서는 부결이다. 찬성 분모가 투표자로 낮아지면 이 구분이 사라진다.
+#guard outcome .needVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 90, 0, some 90⟩ == .void
+#guard outcome .attendVoid ⟨some ⟨Frac.majority, .enrolled⟩, ⟨Frac.majority, .present⟩⟩ ⟨300, 200, 90, 0, some 90⟩ == .rejected
+-- 찬성 과반수는 투표자가 아니라 출석(재석) 기준이다: 재석 200이면 투표 140뿐이어도 찬성 101부터 가결, 100이면 부결
+#guard (VoteRule.mk none ⟨Frac.majority, .present⟩).passes ⟨300, 200, 101, 0, some 140⟩
+#guard !(VoteRule.mk none ⟨Frac.majority, .present⟩).passes ⟨300, 200, 100, 0, some 140⟩
+#guard (VoteRule.mk none ⟨Frac.majority, .present⟩).needYes ⟨300, 200, 0, 0, some 140⟩ == 101
+-- 재의결 3분의 2도 출석(재석) 기준이다: 재석 200이면 필요 찬성 134
+#guard (VoteRule.mk none ⟨Frac.twoThirds, .present⟩).needYes ⟨300, 200, 0, 0, some 140⟩ == 134
+#guard (VoteRule.mk none ⟨Frac.twoThirds, .present⟩).passes ⟨300, 200, 134, 0, some 140⟩
+#guard !(VoteRule.mk none ⟨Frac.twoThirds, .present⟩).passes ⟨300, 200, 133, 0, some 140⟩
+-- 국민투표 출석 요건은 투표자 수로 판정한다: 재석(present) 80이라도 투표 50이면 선거권자 100 과반수 미달
+#guard !(VoteRule.mk (some ⟨Frac.majority, .electorate⟩) ⟨Frac.majority, .voters⟩).passes ⟨0, 80, 50, 100, some 50⟩
+-- 불가능한 투표 수(투표 210 > 재석 200)는 가결되지 않음
+#guard !(VoteRule.mk (some ⟨Frac.majority, .enrolled⟩) ⟨Frac.majority, .present⟩).saneFor ⟨300, 200, 101, 0, some 210⟩
 
 end KLaw

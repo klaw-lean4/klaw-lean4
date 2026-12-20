@@ -4,33 +4,58 @@
   "repos": {
     "klaw-spec": {
       "url": "https://github.com/klaw-lean4/klaw-spec.git",
-      "tag": "v0.1.0",
-      "rev": "c3d4d3521aa9b26d8e597cef04b189bb89ed470d",
-      "bins": ["klaw-gov"]
+      "tag": "v0.1.1",
+      "rev": "c07e904f0aca61ba3abcc10c0460aa32d9babd3f",
+      "bins": [
+        "klaw-gov"
+      ]
     },
     "klaw-ingest": {
       "url": "https://github.com/klaw-lean4/klaw-ingest.git",
-      "tag": "v0.1.0",
-      "rev": "d97f26cc2f6849d2defad3a63bb6b5824ff64af8",
-      "bins": ["klaw-xml", "klaw-fetch", "klaw-fetch-all"]
+      "tag": "v0.1.1",
+      "rev": "a7d80a264507d6d41f9cc3a501ed2f58f3a134d3",
+      "bins": [
+        "klaw-xml",
+        "klaw-fetch",
+        "klaw-fetch-nts",
+        "klaw-audit"
+      ]
     },
     "klaw-parser": {
       "url": "https://github.com/klaw-lean4/klaw-parser.git",
-      "tag": "v0.1.0",
-      "rev": "a2818041627e51182cbdbbfa7b401688bc403d9e",
-      "bins": ["klaw-sem", "klaw-knp", "klaw-rec"]
+      "tag": "v0.1.1",
+      "rev": "7f109db3651347ef0e92e36789ec2ecea74be1d2",
+      "bins": [
+        "klaw-kb",
+        "klaw-knp",
+        "ksem-front"
+      ]
     },
     "klaw-verify": {
       "url": "https://github.com/klaw-lean4/klaw-verify.git",
-      "tag": "v0.1.0",
-      "rev": "fd8237ff112c64dfeaaec3d1cd7c4236bf8dc825",
-      "bins": ["klaw-check", "klaw-resolve", "klaw-audit"]
+      "tag": "v0.1.2",
+      "rev": "331dbab5ca8cbe69759b646565107daa07f7378e",
+      "bins": [
+        "klaw-check",
+        "klaw-resolve",
+        "klaw-sem",
+        "klaw-rec",
+        "klaw-norm",
+        "klaw-num",
+        "klaw-tables",
+        "klaw-g1-gate"
+      ]
     },
     "klaw-store": {
       "url": "https://github.com/klaw-lean4/klaw-store.git",
-      "tag": "v0.1.0",
-      "rev": "afa52a225de036b3fe19c438079544fdacc5236c",
-      "bins": ["klaw-db"]
+      "tag": "v0.1.1",
+      "rev": "cdb00504b39729278f96a889bc2c49e6e24fe803",
+      "bins": [
+        "klaw-db",
+        "klaw-db-load",
+        "kq",
+        "klaw-serve"
+      ]
     },
     "klaw-web": {
       "url": "https://github.com/klaw-lean4/klaw-web.git",

@@ -23,12 +23,13 @@ structure Case where
   tally : Tally
   recorded : Outcome
 
-def roh2004 : Case := ⟨"2004 노무현", .president, ⟨271, 195, 193, 0⟩, .passed⟩
-def park2016 : Case := ⟨"2016 박근혜", .president, ⟨300, 299, 234, 0⟩, .passed⟩
+def roh2004 : Case := ⟨"2004 노무현", .president, ⟨271, 195, 193, 0, some 195⟩, .passed⟩
+def park2016 : Case := ⟨"2016 박근혜", .president, ⟨300, 299, 234, 0, some 299⟩, .passed⟩
 /-- 개표하지 않았으므로 찬성 수는 모른다. 0 으로 두고, 아래에서 195 이하 모든 값에 대해 따로 증명한다. -/
-def yoon2024a : Case := ⟨"2024.12.7 윤석열(1차)", .president, ⟨300, 195, 0, 0⟩, .void⟩
-def yoon2024b : Case := ⟨"2024.12.14 윤석열(2차)", .president, ⟨300, 300, 204, 0⟩, .passed⟩
-def han2024 : Case := ⟨"2024.12.27 한덕수(권한대행)", .actingPresident, ⟨300, 192, 192, 0⟩, .passed⟩
+def yoon2024a : Case := ⟨"2024.12.7 윤석열(1차)", .president, ⟨300, 195, 0, 0, some 195⟩, .void⟩
+def yoon2024b : Case := ⟨"2024.12.14 윤석열(2차)", .president, ⟨300, 300, 204, 0, some 300⟩, .passed⟩
+/-- 재석 192 표결. 기권·무효가 별도로 보고되지 않아 `voters?` 는 `none`(`present` 사용)으로 둔다. -/
+def han2024 : Case := ⟨"2024.12.27 한덕수(권한대행)", .actingPrimeMinister, ⟨300, 192, 192, 0, none⟩, .passed⟩
 
 def cases : List Case := [roh2004, park2016, yoon2024a, yoon2024b, han2024]
 
@@ -51,7 +52,7 @@ theorem records_pick_readings :
 영향을 주지 않는다. -/
 theorem yoon2024a_void_any_yes :
     ∀ sr ∈ [SpecialReading.replacesAll, .approveOnly], ∀ ar ∈ [ActingReading.byOffice, .asPresident],
-      ∀ y, y < 196 → outcome .needVoid (impeach sr ar .president) ⟨300, 195, y, 0⟩ = .void := by
+      ∀ y, y < 196 → outcome .needVoid (impeach sr ar .president) ⟨300, 195, y, 0, some 195⟩ = .void := by
   decide +kernel
 
 end KLaw
