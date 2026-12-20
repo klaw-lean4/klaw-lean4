@@ -30,6 +30,11 @@ const MANIFEST_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// 초과분은 마지막 flush 시각이 오래된 순서(LRU)로 축출한다. 축출된 슬라이스는 다음 빌드에서
 /// 체크포인트 없이 재실행될 뿐 산출물 정확성에는 영향이 없다(과잉 무효화 방향).
 const MAX_SLICES: usize = 64;
+/// 축출·고아 블롭 디렉터리(`stage_ckpt/blobs/<slice_key>`) GC 유예 기간.
+/// 매니페스트에 없는 블롭이라도 최근에 수정됐으면 다른 빌드가 쓰는 중일 수 있어 남기고,
+/// 유예 기간이 지난 것만 flush 시 매니페스트 잠금 아래에서 지운다. 따라서 블롭 디스크 사용량은
+/// `MAX_SLICES`개 슬라이스 + 유예 기간 안에 수정된 고아 디렉터리로 상한이 정해진다.
+const BLOB_GC_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1320,21 +1325,22 @@ fn verify_stage_record_artifacts(
     Ok(())
 }
 
-fn required_active_stages(b: &Build) -> Vec<&'static str> {
-    let mut req = vec!["parse", "resolve", "incremental", "check"];
-    if !b.a.no_lean {
-        req.push("emit");
-    }
-    req.push("tables");
-    if !b.a.no_sem {
-        req.push("sem");
-        req.push("norm_checks");
-    }
-    if !b.a.no_lean || !b.a.no_sem {
-        req.push("shards");
-    }
-    req.push("state");
-    req
+/// 빠른 스킵이 요구하는 단계 레코드 전수. 모드(`--no-lean`/`--no-sem`)와 무관하게 모든 단계가
+/// 실행되고 미실행 기대값(부재·0개 계수)까지 기록하므로, 레코드가 없으면 기록 실패로 생략된
+/// 것이며 그 단계의 기대값이 통째로 빠진 채 빠른 스킵이 열리면 안 된다 (`INV-03`).
+fn required_active_stages() -> [&'static str; 10] {
+    [
+        "parse",
+        "resolve",
+        "incremental",
+        "check",
+        "emit",
+        "tables",
+        "sem",
+        "norm_checks",
+        "shards",
+        "state",
+    ]
 }
 
 /// `stage_fast_unchanged` 에서 공허 통과(`INV-03`)를 막기 위한 산출물·저장소·체크포인트 완전성 검사 (`#1017` B2).
@@ -1368,7 +1374,7 @@ pub fn verify_fast_unchanged_guard(b: &Build) -> bool {
         return false;
     };
     let blobs_dir = cd.join("stage_ckpt").join("blobs").join(&sk);
-    for req_stage in required_active_stages(b) {
+    for req_stage in required_active_stages() {
         let Some(rec) = sl.stages.get(req_stage) else {
             eprintln!(
                 "[주의] 빠른 스킵 무결성 검증 실패 ({req_stage}: 체크포인트 단계 레코드 누락) — 단계별 체크포인트 게이트로 전환합니다"
@@ -1870,9 +1876,11 @@ fn record_absent_expectation(rec: &mut StageRecord, rel: &str) {
 fn record_emit_not_ran_expectations(rec: &mut StageRecord) {
     for f in [
         "lean/lakefile.lean",
+        "lean/lakefile.toml",
         "lean/lean-toolchain",
         "lean/KLawC/Core.lean",
         "lean/KLawC/Theories.lean",
+        "lean/KLawC/AuditCmd.lean",
     ] {
         record_absent_expectation(rec, f);
     }
@@ -1913,14 +1921,19 @@ fn shards_zero_is_legitimate(mods: &[Value]) -> bool {
 /// 현재 모듈이 사는 최상위 디렉터리는 재귀 계수·해시를 고정하고, 모듈이 없는 비소유
 /// 디렉터리·단일 파일은 0개 계수·부재를 고정해 옛 테이블 잔재가 유효 산출물로 기록되지 않게 한다.
 /// 소유 디렉터리(Core/Theories/Laws/Checks/Shards)와 소유 단일 파일(Core/Theories/
-/// PenaltyTargets/KLawC.lean)은 각 소유 단계 레코드가 고정하므로 여기서 건드리지 않는다.
+/// AuditCmd/PenaltyTargets/KLawC.lean)은 각 소유 단계 레코드가 고정하므로 여기서 건드리지 않는다.
 fn record_tables_lean_outputs(
     out: &Path,
     rec: &mut StageRecord,
     stage_added_mods: &[Value],
 ) -> R<()> {
     const OWNED_DIRS: [&str; 5] = ["Core", "Theories", "Laws", "Checks", "Shards"];
-    const OWNED_FILES: [&str; 3] = ["Core.lean", "Theories.lean", "PenaltyTargets.lean"];
+    const OWNED_FILES: [&str; 4] = [
+        "Core.lean",
+        "Theories.lean",
+        "AuditCmd.lean",
+        "PenaltyTargets.lean",
+    ];
     let mut module_rels: BTreeSet<String> = BTreeSet::new();
     let mut module_top_dirs: BTreeSet<String> = BTreeSet::new();
     for mv in stage_added_mods {
@@ -2026,6 +2039,49 @@ fn leftover_expectation_violations(out: &Path, rec: &StageRecord) -> Vec<String>
     bad.sort();
     bad.dedup();
     bad
+}
+
+/// Lean 산출물을 소유한 단계 레코드들이 해시로 고정한 `lean/**/*.lean` 상대 경로 합집합.
+/// 소유 단계 레코드가 하나라도 없으면(기록 실패로 생략) 합집합이 불완전하므로 `None` 이다.
+/// 그 경우 다음 실행에서 해당 단계가 재실행되고 부모 스킵 연쇄가 끊겨 state 스킵과 빠른
+/// 스킵이 모두 열리지 않으므로, 불완전한 총계를 고정하는 것보다 안전하다.
+fn pinned_lean_outputs(stages: &BTreeMap<String, StageRecord>) -> Option<BTreeSet<String>> {
+    let mut pinned = BTreeSet::new();
+    for stage in ["emit", "tables", "norm_checks", "shards"] {
+        let rec = stages.get(stage)?;
+        for rel in rec.outputs.keys() {
+            if rel.starts_with("lean/") && rel.ends_with(".lean") {
+                pinned.insert(rel.clone());
+            }
+        }
+    }
+    Some(pinned)
+}
+
+/// 최종 Lean 트리 전체의 재귀 `.lean` 총계를 state 레코드에 고정한다 (`INV-03`, `INV-05`).
+/// 기대값은 기록 시점에 열거한 실제 파일 수가 아니라 소유 단계들이 해시로 고정한 파일
+/// 합집합의 크기다. 그래야 기록 시점에 이미 있던 미열거 잔재도, 기록 이후 주입된
+/// 잔재(`lean/KLawC/Equivs/E1.lean`·`lean/KLawC/StaleSingle.lean`·`lean/Foreign.lean` 등
+/// 어느 단계 레코드도 모르는 파일)도 총계 불일치로 검증에서 거부된다.
+/// 반환값은 기록 시점에 고정 합집합 밖에 있던 실제 파일 목록(경고용)이다.
+fn record_lean_tree_total(
+    out: &Path,
+    stages: &BTreeMap<String, StageRecord>,
+    rec: &mut StageRecord,
+) -> R<Vec<String>> {
+    let Some(pinned) = pinned_lean_outputs(stages) else {
+        return Ok(Vec::new());
+    };
+    rec.dir_counts.insert("lean|lean|rec".into(), pinned.len());
+    let actual = list_dir_matching_strict(&out.join("lean"), Some("lean"), true)
+        .map_err(|x| format!("Lean 트리 전체 계수 실패: {x}"))?;
+    let mut extras: Vec<String> = actual
+        .iter()
+        .map(|r| format!("lean/{}", r.to_string_lossy().replace('\\', "/")))
+        .filter(|rel| !pinned.contains(rel))
+        .collect();
+    extras.sort();
+    Ok(extras)
 }
 
 fn record_stage_after_exec_inner(
@@ -2146,14 +2202,24 @@ fn record_stage_after_exec_inner(
                     || !stage_added_mods.is_empty()
                     || has_core_lean_mods(stage_added_mods)
                 {
+                    // klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·커널 루트
+                    // Core/Theories/AuditCmd 를 쓴다. lakefile.lean 은 생산자가 쓰지 않는
+                    // 선택 설정이라 있으면 해시로, 없으면 부재로 고정한다.
                     for f in [
-                        "lean/lakefile.lean",
+                        "lean/lakefile.toml",
                         "lean/lean-toolchain",
                         "lean/KLawC/Core.lean",
                         "lean/KLawC/Theories.lean",
+                        "lean/KLawC/AuditCmd.lean",
                     ] {
                         record_required_out_file(&b.out, &mut rec.outputs, f)?;
                     }
+                    record_optional_out_file(
+                        &b.out,
+                        &mut rec.outputs,
+                        &mut rec.absent_outputs,
+                        "lean/lakefile.lean",
+                    )?;
                     let n_core = record_out_dir_files(
                         &b.out,
                         &mut rec.outputs,
@@ -2429,6 +2495,16 @@ fn record_stage_after_exec_inner(
                 }
                 rec.store_file_count = Some(rec.store_outputs.len());
             }
+            // 최종 단계인 state 가 Lean 트리 전체 총계를 고정해, 어느 단계 레코드도
+            // 열거하지 않은 잔재가 기록 이후 주입돼도 스킵·빠른 스킵이 열리지 않게 한다.
+            let extras = record_lean_tree_total(&b.out, &b.ckpt.new_stages, &mut rec)?;
+            if !extras.is_empty() {
+                eprintln!(
+                    "[주의] state 단계 Lean 트리에 소유 단계가 고정하지 않은 .lean 파일 {}개가 있습니다. 아래 파일을 삭제해야 다음 실행 스킵이 활성화됩니다: {}",
+                    extras.len(),
+                    extras.join(", ")
+                );
+            }
         }
         _ => return Ok(None),
     }
@@ -2543,6 +2619,64 @@ pub fn flush_manifest(b: &mut Build) -> R<()> {
     flush_slice_to_manifest_locked(cd, &b.ckpt.slice_key, slice_ckpt)
 }
 
+/// 슬라이스 키 형식(64-hex SHA-256)인지. GC 가 지울 디렉터리 이름을 이 형식으로 제한해
+/// 매니페스트·캐시 디렉터리에 섞인 외부 이름이 삭제 대상이 되지 않게 한다.
+fn is_slice_key_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+/// 매니페스트에 없는 블롭 디렉터리 중 유예 기간(`BLOB_GC_GRACE_MS`)이 지난 것을 지운다.
+/// 호출자는 매니페스트 배타 잠금을 쥐고 있어야 한다. 최근 수정된 고아는 다른 빌드가 쓰는
+/// 중일 수 있어 남기며, 다음 flush 에서 유예가 지나면 정리된다. 삭제 실패는 경고만 하고
+/// 빌드를 막지 않는다(다음 flush 에서 재시도된다).
+fn gc_orphan_blob_dirs(
+    ckpt_root: &Path,
+    keep: &BTreeSet<String>,
+    now_unix_ms: u64,
+    grace_ms: u64,
+) -> usize {
+    let blobs_root = ckpt_root.join("blobs");
+    let Ok(rd) = fs::read_dir(&blobs_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if keep.contains(&name) || !is_slice_key_name(&name) {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !md.is_dir() {
+            continue;
+        }
+        let modified_ms = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now_unix_ms);
+        if now_unix_ms.saturating_sub(modified_ms) < grace_ms {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(x) => {
+                eprintln!(
+                    "[주의] 축출된 stage_ckpt 블롭 디렉터리 정리 실패 ({}): {x}",
+                    path.display()
+                );
+            }
+        }
+    }
+    removed
+}
+
 fn flush_slice_to_manifest_locked(
     cache_dir: &Path,
     slice_key: &str,
@@ -2564,7 +2698,7 @@ fn flush_slice_to_manifest_locked(
         .unwrap_or(0);
     manifest.slices.insert(slice_key.to_string(), slice_ckpt);
     // MAX_SLICES 상한: 방금 flush 한 슬라이스는 남기고 오래된 순서(LRU)로 축출한다.
-    // 축출된 슬라이스의 블롭 디렉터리는 다른 빌드가 쓰는 중일 수 있어 지우지 않는다.
+    // 축출된 슬라이스의 블롭 디렉터리는 아래 GC 가 유예 기간 경과 후 잠금 아래에서 정리한다.
     while manifest.slices.len() > MAX_SLICES {
         let victim = manifest
             .slices
@@ -2594,6 +2728,14 @@ fn flush_slice_to_manifest_locked(
         let _ = fs::remove_file(&tmp);
         format!("rename stage_ckpt manifest: {x}")
     })?;
+    // 매니페스트에서 축출된 슬라이스와 과거 고아 블롭을 정리해 캐시 디스크 성장을 묶는다.
+    // 유예 기간 안의 고아는 다른 빌드가 쓰는 중일 수 있어 다음 flush 로 미룬다.
+    let keep: BTreeSet<String> = manifest.slices.keys().cloned().collect();
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    gc_orphan_blob_dirs(&ckpt_root, &keep, now_unix_ms, BLOB_GC_GRACE_MS);
     Ok(())
 }
 
@@ -3314,6 +3456,203 @@ mod tests {
         assert_eq!(loaded.slices.len(), MAX_SLICES);
         assert!(loaded.slices.contains_key("slice_02"), "re-flushed slice must survive");
         assert!(!loaded.slices.contains_key("slice_03"), "next-oldest slice must be evicted");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv03_post_record_injected_lean_leftovers_required_stages_and_blob_gc() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ckpt_post_record_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let blobs = dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        // 깨끗한 빌드의 소유 단계 레코드: 각 단계가 해시로 고정한 .lean 합집합이
+        // state 총계 기대값이 된다. AuditCmd.lean 은 emit 소유라 tables 가 건드리지 않는다.
+        let stage_files: [(&str, &[&str]); 4] = [
+            (
+                "emit",
+                &[
+                    "lean/KLawC/Core.lean",
+                    "lean/KLawC/Theories.lean",
+                    "lean/KLawC/AuditCmd.lean",
+                    "lean/KLawC/Core/Level.lean",
+                    "lean/KLawC/Laws/B000.lean",
+                ],
+            ),
+            ("tables", &["lean/KLawC/Brackets/B1.lean"]),
+            (
+                "norm_checks",
+                &[
+                    "lean/KLawC/Checks/C1.lean",
+                    "lean/KLawC/PenaltyTargets.lean",
+                ],
+            ),
+            (
+                "shards",
+                &["lean/KLawC.lean", "lean/KLawC/Shards/S000.lean"],
+            ),
+        ];
+        let mut stages: BTreeMap<String, StageRecord> = BTreeMap::new();
+        for (stage, files) in stage_files {
+            let mut outputs = BTreeMap::new();
+            for rel in files {
+                let f = out.join(rel);
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(&f, "-- x\n").unwrap();
+                record_required_out_file(&out, &mut outputs, rel).unwrap();
+            }
+            stages.insert(
+                stage.into(),
+                StageRecord {
+                    sig: format!("sig_{stage}"),
+                    outputs,
+                    ..Default::default()
+                },
+            );
+        }
+        fs::write(out.join("state.json"), "{}\n").unwrap();
+        let mut state_rec = StageRecord {
+            sig: "sig_state".into(),
+            ..Default::default()
+        };
+        record_required_out_file(&out, &mut state_rec.outputs, "state.json").unwrap();
+        let extras = record_lean_tree_total(&out, &stages, &mut state_rec).unwrap();
+        assert!(
+            extras.is_empty(),
+            "clean tree must have no extras: {extras:?}"
+        );
+        assert_eq!(state_rec.dir_counts.get("lean|lean|rec"), Some(&10));
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &state_rec, false, false).is_ok(),
+            "clean recorded Lean tree must verify (positive control)"
+        );
+
+        // 기록 이후 주입된 미열거 잔재는 어느 위치든 총계 불일치로 거부된다 (음성 대조).
+        for rel in [
+            "lean/KLawC/Equivs/E1.lean",
+            "lean/KLawC/StaleSingle.lean",
+            "lean/Foreign.lean",
+        ] {
+            let f = out.join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, "-- injected after record\n").unwrap();
+            assert!(
+                verify_stage_record_artifacts(&out, &blobs, None, &state_rec, false, false)
+                    .is_err(),
+                "post-record injected leftover {rel} must fail total-count verification"
+            );
+            fs::remove_file(&f).unwrap();
+            assert!(
+                verify_stage_record_artifacts(&out, &blobs, None, &state_rec, false, false).is_ok(),
+                "removing injected leftover {rel} must restore verification"
+            );
+        }
+
+        // 기록 시점에 이미 있던 미열거 잔재도 기대값에 흡수되지 않고 extras 로 드러난다.
+        let pre = out.join("lean/KLawC/Equivs/E1.lean");
+        fs::create_dir_all(pre.parent().unwrap()).unwrap();
+        fs::write(&pre, "-- pre-existing leftover\n").unwrap();
+        let mut state_rec2 = StageRecord {
+            sig: "sig_state".into(),
+            ..Default::default()
+        };
+        record_required_out_file(&out, &mut state_rec2.outputs, "state.json").unwrap();
+        let extras = record_lean_tree_total(&out, &stages, &mut state_rec2).unwrap();
+        assert_eq!(extras, vec!["lean/KLawC/Equivs/E1.lean".to_string()]);
+        assert_eq!(
+            state_rec2.dir_counts.get("lean|lean|rec"),
+            Some(&10),
+            "expected total must come from pinned union, not observed count"
+        );
+        assert!(
+            verify_stage_record_artifacts(&out, &blobs, None, &state_rec2, false, false).is_err(),
+            "pre-existing unenumerated leftover must fail verification until removed"
+        );
+        fs::remove_dir_all(out.join("lean/KLawC/Equivs")).unwrap();
+
+        // 소유 단계 레코드가 없으면 불완전한 총계를 고정하지 않는다(스킵 연쇄가 끊기는 방향).
+        let mut partial = stages.clone();
+        partial.remove("emit");
+        let mut state_rec3 = StageRecord {
+            sig: "sig_state".into(),
+            ..Default::default()
+        };
+        let extras = record_lean_tree_total(&out, &partial, &mut state_rec3).unwrap();
+        assert!(extras.is_empty());
+        assert!(!state_rec3.dir_counts.contains_key("lean|lean|rec"));
+
+        // tables 는 emit 소유 AuditCmd.lean 에 부재 기대값을 걸지 않는다.
+        let mut t_rec = StageRecord {
+            sig: "sig_tables".into(),
+            ..Default::default()
+        };
+        record_tables_lean_outputs(&out, &mut t_rec, &[]).unwrap();
+        assert!(
+            !t_rec
+                .absent_outputs
+                .iter()
+                .any(|x| x == "lean/KLawC/AuditCmd.lean"),
+            "AuditCmd.lean is emit-owned and must not get a tables absent expectation"
+        );
+
+        // 빠른 스킵 필수 단계는 모드와 무관하게 전 단계다.
+        let req = required_active_stages();
+        for stage in [
+            "parse",
+            "resolve",
+            "incremental",
+            "check",
+            "emit",
+            "tables",
+            "sem",
+            "norm_checks",
+            "shards",
+            "state",
+        ] {
+            assert!(req.contains(&stage), "required stages must include {stage}");
+        }
+
+        // 블롭 GC: 유예 지난 고아만 지우고, 매니페스트 슬라이스·최근 고아·외부 이름은 남긴다.
+        let ckpt_root = dir.join("cache/stage_ckpt");
+        let blobs_root = ckpt_root.join("blobs");
+        let keep_key = "a".repeat(64);
+        let old_orphan = "b".repeat(64);
+        let recent_orphan = "c".repeat(64);
+        for name in [&keep_key, &old_orphan, &recent_orphan, "foreign_dir"] {
+            let d = blobs_root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("laws.jsonl"), "{}\n").unwrap();
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // 유예 기간을 0 으로 주면 고아는 전부 대상이지만 keep·외부 이름은 남는다.
+        let keep: BTreeSet<String> = [keep_key.clone()].into_iter().collect();
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, 0);
+        assert_eq!(removed, 2, "both orphan slice blob dirs must be collected");
+        assert!(
+            blobs_root.join(&keep_key).is_dir(),
+            "manifest slice blobs must survive GC"
+        );
+        assert!(!blobs_root.join(&old_orphan).exists());
+        assert!(!blobs_root.join(&recent_orphan).exists());
+        assert!(
+            blobs_root.join("foreign_dir").is_dir(),
+            "non-slice-key directories must never be collected"
+        );
+        // 유예 기간 안의 고아는 남는다(다른 빌드가 쓰는 중일 수 있다).
+        let grace_orphan = "d".repeat(64);
+        fs::create_dir_all(blobs_root.join(&grace_orphan)).unwrap();
+        let removed = gc_orphan_blob_dirs(&ckpt_root, &keep, now_ms, BLOB_GC_GRACE_MS);
+        assert_eq!(removed, 0, "orphan inside grace period must survive");
+        assert!(blobs_root.join(&grace_orphan).is_dir());
 
         let _ = fs::remove_dir_all(&dir);
     }

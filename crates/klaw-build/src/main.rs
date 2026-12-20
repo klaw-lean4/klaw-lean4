@@ -16229,8 +16229,11 @@ fn main() {
                         }
                     }
                 }
-                fs::write(lean.join("lakefile.lean"), "-- lakefile\n").unwrap();
+                // 실제 klaw-emit 생산자 계약: lakefile.toml·lean-toolchain·커널 루트
+                // Core/Theories/AuditCmd 를 쓴다(lakefile.lean 은 쓰지 않는다).
+                fs::write(lean.join("lakefile.toml"), "-- lakefile\n").unwrap();
                 fs::write(lean.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+                fs::write(lean.join("KLawC/AuditCmd.lean"), "-- audit cmd\n").unwrap();
                 if tag == "empty_mods_no_core" {
                     let _ = fs::remove_file(lean.join("KLawC/Core.lean"));
                     fs::write(lean.join("KLawC/Theories.lean"), "-- theories\n").unwrap();
@@ -16796,7 +16799,7 @@ fn main() {
         compare_dirs_zero_diff(&out_inc, &out_cold_c2);
 
         // 7c. B2/B3 Empty-Mods Emit + Missing Core.lean Refuses Checkpoint & Rejects Skip/fast_unchanged:
-        //     Even if klaw-emit returns `[]` (empty mods), `b.emit_ran == true` requires Core.lean/Theories.lean/lakefile/lean-toolchain,
+        //     Even if klaw-emit returns `[]` (empty mods), `b.emit_ran == true` requires Core.lean/Theories.lean/AuditCmd.lean/lakefile.toml/lean-toolchain,
         //     so checkpoint recording rejects `emit` and the next identical build MUST NOT hit fast_unchanged or skip `emit`!
         write_sig(
             "klaw-emit",
