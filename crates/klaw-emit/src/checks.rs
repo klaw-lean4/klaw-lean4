@@ -14,7 +14,7 @@ use crate::{
     art_code_canon, commit_txn, for_lines, lean_doc, lean_doc_text, nat_canon, nat_text, path_within,
     read_regular_output, recover_legacy_backups, recover_txns, reject_symlink_dir, replacement_permissions,
     scan_stale_lean,
-    unique_suffix, universal_newlines, TxnOp,
+    unique_suffix, TxnOp,
 };
 use klaw_norm::cert::{solve_norm_sat_batch_auto, NormSatCert, NormSatProblem};
 use regex::Regex;
@@ -461,7 +461,7 @@ impl Ctx {
         let target = self.checks_dir.join(format!("{}.lean", name));
         // 심볼릭 링크는 내용이 같아도 새 일반 파일로 교체해야 한다. 링크 대상을 읽지 않는다(#875).
         let same = match read_regular_output(&target)? {
-            Some(b) => std::str::from_utf8(&b).map(|t| universal_newlines(t) == text).unwrap_or(false),
+            Some(b) => b == text.as_bytes(),
             None => false,
         };
         if same {
@@ -491,16 +491,8 @@ impl Ctx {
         // 심볼은 내용이 바뀔 때만 확정 대상에 넣는다(같으면 mtime 을 건드리지 않는다).
         // 심볼릭 링크는 대상 내용이 같아도 새 일반 파일로 교체한다(#875).
         let symbols_tmp = match read_regular_output(symbols_path)? {
-            Some(b) => {
-                let s = std::str::from_utf8(&b)
-                    .map_err(|e| format!("{}: UnicodeDecodeError: {}", symbols_path.display(), e))?;
-                if universal_newlines(s) == symbols_text {
-                    None
-                } else {
-                    Some(stage_sibling(symbols_path, symbols_text)?)
-                }
-            }
-            None => Some(stage_sibling(symbols_path, symbols_text)?),
+            Some(b) if b == symbols_text.as_bytes() => None,
+            Some(_) | None => Some(stage_sibling(symbols_path, symbols_text)?),
         };
         let result = self.commit_placements(symbols_path, symbols_tmp.as_deref());
         if result.is_err() {

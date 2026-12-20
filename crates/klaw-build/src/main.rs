@@ -11,6 +11,7 @@
 mod conv;
 mod kmem;
 mod knpcache;
+mod lean_replay;
 mod parse_pack;
 mod pickle;
 mod pyjson;
@@ -8413,32 +8414,6 @@ fn verify_lake_log_and_shards(lean_dir: &Path, log_bytes: &[u8]) -> Result<(), S
     Ok(())
 }
 
-fn collect_replay_modules(lean_dir: &Path, root_mod: &str) -> Vec<String> {
-    let root_dir = lean_dir.join(root_mod.replace('.', "/"));
-    let mut mods = Vec::new();
-    if root_dir.is_dir() {
-        let mut stack = vec![root_dir];
-        while let Some(d) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&d) else { continue };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
-                    if let Ok(rel) = p.strip_prefix(lean_dir) {
-                        let s = rel.to_string_lossy().replace('\\', "/");
-                        if let Some(stem) = s.strip_suffix(".lean") {
-                            mods.push(stem.replace('/', "."));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    mods.sort();
-    mods
-}
-
 fn collect_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for ent in rd.flatten() {
@@ -8810,18 +8785,16 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
     }
 
     if replay {
-        let mods = collect_replay_modules(lean_dir, "KLawC");
-        if mods.is_empty() {
-            eprintln!("FAIL({}): replay 할 모듈이 없음 (KLawC/)", lean_dir.display());
-            return 1;
-        }
-        let mut args = vec!["env".to_string(), "leanchecker".to_string(), "KLawC".to_string()];
-        args.extend(mods);
         let replay_log = lean_dir.parent().map(|p| p.join("lake.log.replay"));
-        let (rrc, _) = run_lake_logged(&args, replay_log.as_deref());
+        let rrc = lean_replay::run_replay_cached(
+            lean_dir,
+            &lake_exe,
+            cache_enabled,
+            replay_log.as_deref(),
+            &run_lake_logged,
+        );
         if rrc != 0 {
-            eprintln!("FAIL({}): leanchecker replay 실패 (종료 코드 {rrc})", lean_dir.display());
-            return 1;
+            return rrc;
         }
     }
     if !cache_hit && cache_enabled {

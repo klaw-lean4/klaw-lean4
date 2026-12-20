@@ -131,9 +131,8 @@ JSONL 을 그대로 이어 받거나, 파이프라인이 이미 쓰는 파일을
 
 ## 맞춘 파이썬 의미 (함정)
 
-- **`write_if_changed` 의 비교**: 기존 파일을 텍스트 모드(`newline=None`)로 읽으므로 `\r\n`·홀로 선 `\r` 은 `\n` 으로 보고 견줍니다.
-  CRLF 로 바뀐 파일은 내용이 같다고 보고 **다시 쓰지 않습니다**(파이썬과 같음). UTF-8 이 아닌 기존 파일은 파이썬처럼 오류입니다.
-  쓸 때는 `path + ".tmp"` 에 쓰고 `rename` 합니다. 커널 원본도 텍스트 모드로 읽습니다.
+- **`write_if_changed` 의 비교 (`#1018`)**: 모든 방출 경로(`stage_output`, `write_if_changed`, `Ctx::write`/`commit_all`, `checks`, `shards`, `penalty`)에서 기존 일반 파일의 원시 바이트가 쓸 바이트(`text.as_bytes()`)와 **완전히 일치할 때만** 덮어쓰기를 생략해 `mtime`·`inode` 를 보존합니다.
+  기존 출력 파일이 CRLF(`\r\n`) 줄바꿈이거나 손상된 비-UTF-8 바이트인 경우에는 바이트 불일치로 판정해 유일한 형제 임시 파일(`create_new` + `sync_all`)에 정규 UTF-8(`\n`) 바이트를 기록한 뒤 원자적으로 교체(`rename`)해 치유합니다(기존 파이썬 호환 모드의 CRLF 무재기록·비-UTF-8 `UnicodeDecodeError` 동작에서 `#1018` 바이트 완전 일치·치유 규약으로 전환). 커널 원본 읽기는 텍스트 정규화를 유지합니다.
 - **`_prune_stale_lean`**: `.lean` 으로 끝나고 이번에 쓴 버킷 이름이 아니면 지웁니다. 지우기 실패(디렉터리 등)는 무시합니다.
 - **`numeric`**: `id.isdigit()` 는 유니코드 Digit 까지 True, `int()` 는 Decimal 만 받습니다(`'²'` 는 ValueError). 크기 제한이 없으므로
   번호는 10진 글자로 들고 `% 24`, `% 12` 를 자릿수로 계산합니다. 아니면 `int(md5(id).hexdigest()[:8], 16)`.
