@@ -430,13 +430,14 @@ fn atx_heading_level(line: &str) -> Option<usize> {
     }
 }
 
-/// 이 줄에 셀 구분자로 쓸 수 있는 `|` 가 있는지. 이스케이프 `\|` 는 세지 않는다.
+/// 이 줄에 셀 구분자로 쓸 수 있는 `|` 가 있는지. 이스케이프 `\|` 는 세지 않지만,
+/// 이스케이프된 백슬래시 뒤의 `|`(`\\|`)는 리터럴 백슬래시 + 구분자라 센다.
 /// GFM·pandoc 파이프 표는 코드 스팬 안의 `|` 도 셀을 나누므로 코드 스팬을 가리지 않는다.
 fn has_table_pipe(line: &str) -> bool {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if chars.peek() == Some(&'|') => {
+            '\\' if matches!(chars.peek(), Some(&'|') | Some(&'\\')) => {
                 chars.next();
             }
             '|' => return true,
@@ -446,7 +447,8 @@ fn has_table_pipe(line: &str) -> bool {
     false
 }
 
-/// 표 행을 `|` 기준으로 나눈 셀 목록. 이스케이프 `\|` 는 구분자로 세지 않는다.
+/// 표 행을 `|` 기준으로 나눈 셀 목록. 이스케이프 `\|` 는 구분자로 세지 않지만,
+/// 이스케이프된 백슬래시 뒤의 `|`(`\\|`)는 구분자로 센다.
 /// 코드 스팬 안의 `|` 도 GFM·pandoc 표에서는 셀을 나누므로 가리지 않는다.
 fn table_cells(line: &str) -> Vec<String> {
     let mut cells = Vec::new();
@@ -454,9 +456,8 @@ fn table_cells(line: &str) -> Vec<String> {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if chars.peek() == Some(&'|') => {
-                cur.push('|');
-                chars.next();
+            '\\' if matches!(chars.peek(), Some(&'|') | Some(&'\\')) => {
+                cur.push(chars.next().unwrap());
             }
             '|' => cells.push(std::mem::take(&mut cur)),
             _ => cur.push(c),
@@ -2779,6 +2780,34 @@ mod tests {
         assert!(
             !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
             "코드 스팬 안 이스케이프 \\| 가 오류임: {errors:?}"
+        );
+
+        // 이스케이프된 백슬래시 뒤 `|` 는 구분자다: 파일 내용 `\\|` 는 3셀이 된다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b |\n| --- | --- |\n| x \\\\| y | z |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("표 행 열 수 3")),
+            "이스케이프된 백슬래시 뒤 | 가 통과함: {errors:?}"
+        );
+
+        // 백슬래시와 파이프를 모두 이스케이프하면(파일 내용 `\\\|`) 구분자가 아니다.
+        fs::write(
+            &p,
+            format!(
+                "{front}# 소개\n\n| a | b |\n| --- | --- |\n| x \\\\\\| y | z |\n"
+            ),
+        )
+        .unwrap();
+        let (_c, errors) = load_chapters(&root);
+        assert!(
+            !errors.iter().any(|e| e.contains("열 수") || e.contains("건너뜀")),
+            "백슬래시·파이프 동시 이스케이프가 오류임: {errors:?}"
         );
 
         // 앞 `|` 없는 ragged 행이 표 상태를 꺼 뒤 행 검사를 무력화하지 않는다.
