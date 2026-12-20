@@ -1,23 +1,40 @@
 version: 2
 # 의존성·액션·베이스 이미지 갱신을 정기적으로 알린다 (#921).
 # 자동 병합하지 않는다(사람이 검토·병합). 갱신 PR 은 고정 파일(Cargo.lock · 액션 SHA · 이미지 다이제스트)을 함께 바꾼다.
+# 대상 브랜치는 develop 고정 (#1047): main 은 develop→main 릴리스 승격 전용이라
+# 기본 브랜치(main) 대상으로 열리면 release-gate 가 실패하고 병합 경로가 없다.
+# 결합 범프는 groups 로 묶는다: codeql-action init/autobuild/analyze 는 같은 버전이어야 하고
+# (#1038·#1039·#1042 버전 스큐로 analyze 실패), sha2·md-5 는 digest 세대가 같아야 한다
+# (#1041·#1043 단독 범프 시 check 컴파일 실패).
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      rustcrypto-digest:
+        patterns:
+          - "sha2"
+          - "md-5"
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
     commit-message:
       prefix: "ci(deps)"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
   - package-ecosystem: "docker"
     directory: "/"
+    target-branch: "develop"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 3
