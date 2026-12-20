@@ -571,6 +571,23 @@ fn kiwi_model_from(env_val: Option<&std::ffi::OsStr>) -> R<Option<String>> {
 
 const PARSE_CACHE_VER_BASE: &str = env!("KLAW_PARSE_CACHE_VER");
 const PARSE_CTX_VER_BASE: &str = env!("KLAW_PARSE_CTX_VER");
+
+/// 레거시 `.pkl` 문맥 캐시의 헤더 버전 (#1053).
+///
+/// `.pkl` 항목은 전체 AST 가 아니라 `skeleton()`/`context_view()` 로 만든
+/// 문맥 골격 전용이므로, 검증·기록 모두 raw 버전(`parse_cache_ver`)이 아닌
+/// `parse_ctx_ver` 기준이어야 한다. `parse_ctx_ver` 는 raw 버전을 포함하므로
+/// (buildsig `compute_stage_base_sigs`, 런타임 `native_probe_with_bins`)
+/// raw 변경도 함께 무효화되고, 골격 로직만 바뀐 경우에도 구 `.pkl` 이
+/// 히트하거나 새 ctx Pack 으로 이주되지 않는다(과소 무효화 금지, INV-05).
+/// probe 값이 비면 ctx Pack 과 같은 규칙으로 베이스 버전을 쓴다.
+fn pkl_ctx_ver(probe_ctx_ver: &str) -> String {
+    if probe_ctx_ver.is_empty() {
+        PARSE_CTX_VER_BASE.to_string()
+    } else {
+        probe_ctx_ver.to_string()
+    }
+}
 const SEM_VER_BASE: &str = env!("KLAW_SEM_BASE_VER");
 const REC_SRC_HASH: &str = env!("KLAW_REC_SRC_HASH");
 const KNP_SRC_HASH: &str = env!("KLAW_KNP_SRC_HASH");
@@ -3713,13 +3730,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     }
     let pc_s = pc_path.to_string_lossy().into_owned();
-    // .pkl 골격은 ctx 의미로 재사용·이주되므로 헤더 버전은 raw+ctx 합성이어야 한다.
-    // raw 버전만 쓰면 ctx 의미 변경 뒤에도 낡은 골격이 ctx_pack 을 오염시킨다.
-    let ver = {
-        let raw_v = py_str(b.env.pv("parse_cache_ver"));
-        let ctx_v = py_str(b.env.pv("parse_ctx_ver"));
-        format!("{raw_v}+ctx:{ctx_v}")
-    };
+    // .pkl 은 문맥 골격 전용 캐시다. raw 버전으로 검증하면 skeleton()/
+    // context_view() 변경으로 parse_ctx_ver 만 갱신됐을 때 구 골격이
+    // 히트하고 pkl_migrated_ctx 로 새 ctx Pack 까지 오염된다 (#1053).
+    // 버전 불일치 시 stream_entries 가 항목을 하나도 넘기지 않으므로
+    // 재사용·이주 모두 fail-closed 로 막힌다.
+    let ver = pkl_ctx_ver(&py_str(b.env.pv("parse_ctx_ver")));
     let new_pc = unique_tmp_path(Path::new(&pc_s)).to_string_lossy().into_owned();
     // 이전 실행이 강제 종료되며 남긴 같은 캐시의 `.tmp` 잔재를 먼저 치우고,
     // 이번 실행의 임시 파일은 어느 오류 경로로 빠져나가도 지워지게 가드한다 (#917).
@@ -16302,6 +16318,151 @@ mod tests {
     }
 
     #[test]
+    fn inv10_issue1053_pkl_ctx_ver_miss_on_bump_and_hit_on_same_version() {
+        // 비공허 전제(INV-03): raw/ctx 베이스 버전이 실제로 달라야 아래 대조가 의미를 가진다.
+        assert_ne!(PARSE_CACHE_VER_BASE, PARSE_CTX_VER_BASE);
+        assert_eq!(pkl_ctx_ver(""), PARSE_CTX_VER_BASE);
+        assert_eq!(pkl_ctx_ver("ctx_probe_v"), "ctx_probe_v");
+
+        let dir = mk_temp_dir("inv10_1053_pkl_ctx");
+        let raw_dir = dir.join("raw");
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&ctx_dir).unwrap();
+        let xml_path = ctx_dir.join("010203.xml");
+        fs::write(&xml_path, b"<law id=\"010203\"/>").unwrap();
+        let real_sha = sha256_file(&xml_path.to_string_lossy()).unwrap();
+
+        // 구 골격 표지: 이 바이트가 산출물이나 새 ctx Pack 에 나타나면 오염이다.
+        let skel = json!({
+            "file": "old.xml",
+            "sha256": real_sha,
+            "id": "010203",
+            "name": "구골격표지법",
+            "kind": "법률",
+            "context": true,
+            "effective": "20260101",
+            "prom_date": "20251201",
+            "org": "법제처",
+            "articles": [
+                {"no": "1", "title": "현행", "effective": "20260101", "text": "STALE_SKELETON_MARKER", "paras": []}
+            ],
+            "amendment": "",
+            "roundtrip_checked": 1,
+            "roundtrip_ok": 1,
+            "structure": "law",
+            "eff_clause": Value::Null,
+            "addendum": "",
+            "addendum_date": "",
+            "base_date": "20251201",
+            "annex_known": true,
+            "annexes": [],
+            "expiry": {"targets": [], "skipped": []}
+        });
+
+        // klaw-xml 파수꾼(부재): 캐시 히트면 호출 없이 성공, 미스면 반드시 실행 시도 후 Err.
+        let mut bins = HashMap::new();
+        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
+        // raw 버전은 그대로 두고 ctx 버전만 현재값인 probe (#1053 B1 상황).
+        let probe = json!({
+            "pipeline_ver": "p1",
+            "parse_cache_ver": PARSE_CACHE_VER_BASE,
+            "parse_ctx_ver": PARSE_CTX_VER_BASE,
+            "sem_version": "s1",
+            "rec_ver": "r1",
+            "knp_hash": "k1",
+            "kiwi_args": Value::Null,
+            "orjson": true,
+            "lean_src": "/x",
+            "lean_toolchain": "",
+            "group_schema": 2,
+            "np_avail": false
+        });
+
+        // header 로 쓴 레거시 .pkl 을 둔 새 캐시에서 stage_parse 를 한 번 돌린다.
+        // 돌려주는 값: (성공 시 laws.jsonl 바이트 / 실패 시 오류, 새 ctx Pack 항목)
+        let run_case = |tag: &str, header: &str, readonly: bool| -> (Result<Vec<u8>, String>, Option<Vec<u8>>) {
+            let case_dir = dir.join(tag);
+            let cache_dir = case_dir.join("cache");
+            fs::create_dir_all(&cache_dir).unwrap();
+            let pc = cache_dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
+            {
+                let mut w = pickle::Writer::create(&pc.to_string_lossy(), header).unwrap();
+                let ent = PV::Tuple(vec![
+                    json_to_pv_s(&skel["id"]).unwrap(),
+                    json_to_pv_s(&skel["name"]).unwrap(),
+                    law_to_pv(&skel).unwrap(),
+                ]);
+                w.entry(&PV::Str(real_sha.clone()), &ent).unwrap();
+                w.finish().unwrap();
+            }
+            let mut argv: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(), raw_dir.to_string_lossy().into(),
+                "--context".into(), ctx_dir.to_string_lossy().into(),
+                "--out".into(), case_dir.join("out").to_string_lossy().into(),
+                "--no-lean".into(), "--no-sem".into(),
+                "--parse-cache".into(), pc.to_string_lossy().into(),
+            ];
+            if readonly {
+                argv.push("--parse-cache-readonly".into());
+            }
+            let mut b = Build::new(
+                parse_args(&argv),
+                Env { rust_root: dir.clone(), bins: bins.clone(), probe: probe.clone() },
+            )
+            .unwrap();
+            let res = stage_parse(&mut b)
+                .map(|_| fs::read(b.laws_path.as_ref().unwrap()).unwrap());
+            let pack = parse_pack::ParsePackStore::new(
+                cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")),
+            )
+            .get(&real_sha);
+            (res, pack)
+        };
+
+        // 양성 1 (레거시 raw 헤더): raw 버전이 같아도 ctx 버전과 다르면 미스여야 하고,
+        // 구 골격이 새 ctx Pack 으로 이주돼서는 안 된다.
+        let (res, pack) = run_case("legacy_raw_header", PARSE_CACHE_VER_BASE, false);
+        let err = res.expect_err("legacy raw-header .pkl must miss after ctx ver check (#1053)");
+        assert!(err.contains("klaw-xml"), "expected klaw-xml spawn attempt on miss, got: {err}");
+        assert!(pack.is_none(), "stale skeleton must not migrate into new ctx pack: {pack:?}");
+
+        // 양성 2 (구 ctx 헤더, skeleton 변경으로 bump 된 상황): 역시 미스 + Pack 무오염.
+        let (res, pack) = run_case("old_ctx_header", "parse_ctx_old_bumped", false);
+        let err = res.expect_err("old ctx-header .pkl must miss on ctx ver bump (#1053)");
+        assert!(err.contains("klaw-xml"), "expected klaw-xml spawn attempt on miss, got: {err}");
+        assert!(pack.is_none(), "stale skeleton must not migrate into new ctx pack: {pack:?}");
+
+        // 양성 3 (읽기 전용 레거시 raw 헤더): readonly 경로도 같은 검증으로 미스여야 한다.
+        let (res, pack) = run_case("readonly_legacy_raw", PARSE_CACHE_VER_BASE, true);
+        let err = res.expect_err("readonly legacy raw-header .pkl must miss (#1053)");
+        assert!(err.contains("klaw-xml"), "expected klaw-xml spawn attempt on miss, got: {err}");
+        assert!(pack.is_none(), "readonly miss must not create ctx pack entry: {pack:?}");
+
+        // 음성 대조 (동일 ctx 버전): 히트와 ctx Pack 이주가 그대로 동작해야 한다.
+        // 항상 미스시키는 과잉 수정이면 여기서 깨진다.
+        let (res, pack) = run_case("same_ctx_header", PARSE_CTX_VER_BASE, false);
+        let laws = res.expect("same ctx version .pkl must still hit without spawning klaw-xml");
+        assert!(
+            String::from_utf8_lossy(&laws).contains("STALE_SKELETON_MARKER"),
+            "hit must serve the cached skeleton"
+        );
+        let pack = pack.expect("same-version hit must migrate skeleton into ctx pack");
+        assert!(
+            String::from_utf8_lossy(&pack).contains("STALE_SKELETON_MARKER"),
+            "migrated ctx pack entry must carry the skeleton"
+        );
+
+        // 음성 대조 (읽기 전용 동일 ctx 버전): readonly 히트도 유지돼야 한다.
+        let (res, _pack) = run_case("readonly_same_ctx", PARSE_CTX_VER_BASE, true);
+        let laws = res.expect("readonly same ctx version .pkl must still hit");
+        assert!(String::from_utf8_lossy(&laws).contains("STALE_SKELETON_MARKER"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_issue1017_cache_sig_dag_ckpt_skip_positive_a_b_c_and_negative_zero_diff() {
         let dir = mk_temp_dir("inv10_1017_dag_ckpt");
         let mock_src = dir.join("mock_subbin.rs");
@@ -17388,7 +17549,7 @@ fn main() {
             "context": true
         });
         let pc_path = dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
-        let pkl_ver = format!("{PARSE_CACHE_VER_BASE}+ctx:{PARSE_CTX_VER_BASE}");
+        let pkl_ver = PARSE_CTX_VER_BASE.to_string();
         let mut w = pickle::Writer::create(&pc_path.to_string_lossy(), &pkl_ver).unwrap();
         let lp = law_to_pv(&skel).unwrap();
         let idv = json_to_pv_s(&skel["id"]).unwrap();
