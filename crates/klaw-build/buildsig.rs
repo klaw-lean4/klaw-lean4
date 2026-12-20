@@ -866,19 +866,70 @@ fn parse_outer_attr(toks: &[RustTok<'_>], idx: usize) -> Option<(usize, bool)> {
     Some((close + 1, is_test))
 }
 
+/// `#[cfg(test)]` 아이템 하나의 끝(다음 토큰 인덱스)을 찾는다.
+///
+/// 헤더의 `=`를 전부 초기화로 보면 generic 기본값(`struct S<T = u8> { .. }`),
+/// 연관 타입 바인딩(`where T: Trait<Item = u8>`), const-generic 기본값
+/// (`fn t<const N: bool = { 1 < 2 }>()`)에서 본문 닫는 중괄호를 놓쳐 뒤따르는
+/// 생산 아이템까지 삼킨다(#1055 B3-1, 과소 무효화). 그래서 각괄호 깊이를 추적해
+/// 각괄호 안의 `=`·`;`·중괄호를 아이템 경계로 세지 않고, 각괄호 안 const 식
+/// 중괄호(`{ 1 < 2 }`) 안의 `<`/`>`도 각괄호 깊이에 반영하지 않는다.
+/// 초기화 `=`(각괄호·괄호·대괄호·중괄호 깊이 0)는 그 뒤 `<` 비교를 각괄호로
+/// 오인하지 않게 표시해 두고, 아이템은 최상위 `;`에서 끝난다.
+/// 판단이 모호한 형태는 삼키는 쪽이 아니라 남기는 쪽(과잉 무효화)으로 기운다.
 fn skip_single_rust_item(toks: &[RustTok<'_>], mut i: usize) -> usize {
     let mut paren = 0i32;
     let mut bracket = 0i32;
     let mut brace = 0i32;
+    let mut angle = 0i32;
+    // 각괄호 안 const 식 중괄호 깊이. 이 안의 `<`/`>`/`;`는 경계가 아니다.
+    let mut brace_in_angle = 0i32;
     let mut saw_top_eq = false;
     while i < toks.len() {
         let t = &toks[i];
-        if t.is_punct("(") { paren += 1; }
-        else if t.is_punct(")") { paren = (paren - 1).max(0); }
-        else if t.is_punct("[") { bracket += 1; }
-        else if t.is_punct("]") { bracket = (bracket - 1).max(0); }
-        else if t.is_punct("{") { brace += 1; }
-        else if t.is_punct("}") {
+        if brace_in_angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle += 1;
+            } else if t.is_punct("}") {
+                brace_in_angle -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if angle > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if paren == 0 && bracket == 0 {
+                if t.is_punct("{") {
+                    brace_in_angle = 1;
+                } else if t.is_punct("<") {
+                    angle += 1;
+                } else if t.is_punct(">") || t.is_punct(">=") {
+                    angle -= 1;
+                } else if t.is_punct(">>") || t.is_punct(">>=") {
+                    angle = (angle - 2).max(0);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
             brace -= 1;
             if brace <= 0 && paren == 0 && bracket == 0 && !saw_top_eq {
                 // `use a::{b, c};` 처럼 `}` 뒤에 세미콜론이 붙는 아이템은 세미콜론까지 포함한다.
@@ -889,8 +940,13 @@ fn skip_single_rust_item(toks: &[RustTok<'_>], mut i: usize) -> usize {
             }
             brace = brace.max(0);
         } else if paren == 0 && bracket == 0 && brace == 0 {
-            if t.is_punct("=") { saw_top_eq = true; }
-            else if t.is_punct(";") { return i + 1; }
+            if t.is_punct("<") && !saw_top_eq {
+                angle += 1;
+            } else if t.is_punct("=") {
+                saw_top_eq = true;
+            } else if t.is_punct(";") {
+                return i + 1;
+            }
         }
         i += 1;
     }
@@ -943,18 +999,36 @@ fn classify_rust_block(toks: &[RustTok<'_>], open_idx: usize) -> RustBlockKind {
             break;
         }
     }
+    // 첫 선언 키워드가 블록 종류를 정한다. 단 `extern "C" fn` 처럼 extern 뒤에 fn 이
+    // 오면 extern 블록(아이템 범위)이 아니라 함수 본문이다. 이를 Items 로 오분류하면
+    // 본문 속 문장 위치 `#[cfg(test)] if let` 을 아이템으로 보고 뒤 생산 코드를 삼킨다
+    // (#1055 B3-1). Items 로 잘못 분류하는 쪽만 과소 무효화라, 모호하면 Items 를 피한다.
+    let mut first: Option<&str> = None;
+    let mut has_fn = false;
     for t in &toks[start..open_idx] {
-        if t.kind == RustTokKind::Ident {
-            match t.text {
-                "mod" | "impl" | "trait" | "extern" => return RustBlockKind::Items,
-                "fn" => return RustBlockKind::FnBody,
-                "struct" | "enum" | "union" => return RustBlockKind::Fields,
-                "match" => return RustBlockKind::Arms,
-                _ => {}
+        if t.kind == RustTokKind::Ident
+            && matches!(
+                t.text,
+                "mod" | "impl" | "trait" | "extern" | "fn" | "struct" | "enum" | "union" | "match"
+            )
+        {
+            if first.is_none() {
+                first = Some(t.text);
+            }
+            if t.text == "fn" {
+                has_fn = true;
             }
         }
     }
-    RustBlockKind::Expr
+    match first {
+        Some("mod" | "impl" | "trait") => RustBlockKind::Items,
+        Some("extern") if has_fn => RustBlockKind::FnBody,
+        Some("extern") => RustBlockKind::Items,
+        Some("fn") => RustBlockKind::FnBody,
+        Some("struct" | "enum" | "union") => RustBlockKind::Fields,
+        Some("match") => RustBlockKind::Arms,
+        _ => RustBlockKind::Expr,
+    }
 }
 
 fn strip_cfg_test_items<'a>(toks: &[RustTok<'a>]) -> Vec<RustTok<'a>> {
@@ -1008,60 +1082,462 @@ pub fn strip_rust_for_hash(src: &str) -> String {
     }
 }
 
+/// 같은 파일 안의 이름 있는 정의 하나. `extract_fn_normalized`의 피호출 폐쇄 추적 단위다.
+struct RustDef {
+    kind: &'static str,
+    name: String,
+    start: usize,
+    end: usize,
+    has_body: bool,
+}
+
+/// 정의 키워드 앞의 가시성·수식어·속성을 아이템 시작에 포함한다.
+/// `#[cfg(unix)]`/`#[derive(..)]`/`#[repr(..)]` 변경이 서명에서 사라지면 안 되기 때문이다.
+fn rust_item_start(toks: &[RustTok<'_>], kw_idx: usize) -> usize {
+    let mut start = kw_idx;
+    loop {
+        if start == 0 {
+            break;
+        }
+        let prev = &toks[start - 1];
+        if prev.kind == RustTokKind::Ident
+            && matches!(prev.text, "pub" | "async" | "unsafe" | "const" | "extern" | "default")
+        {
+            start -= 1;
+            continue;
+        }
+        // `extern "C" fn` 의 ABI 리터럴.
+        if prev.kind == RustTokKind::Literal
+            && start >= 2
+            && toks[start - 2].is_ident("extern")
+        {
+            start -= 2;
+            continue;
+        }
+        // `#[...]` 속성.
+        if prev.is_punct("]") {
+            let mut depth = 0i32;
+            let mut open = None;
+            for k in (0..start).rev() {
+                if toks[k].is_punct("]") {
+                    depth += 1;
+                } else if toks[k].is_punct("[") {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+            }
+            match open {
+                Some(o) if o >= 1 && toks[o - 1].is_punct("#") => {
+                    start = o - 1;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        // `pub(crate)` 등 가시성 괄호.
+        if prev.is_punct(")") {
+            let mut depth = 0i32;
+            let mut open = None;
+            for k in (0..start).rev() {
+                if toks[k].is_punct(")") {
+                    depth += 1;
+                } else if toks[k].is_punct("(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(k);
+                        break;
+                    }
+                }
+            }
+            match open {
+                Some(o) if o >= 1 && toks[o - 1].is_ident("pub") => {
+                    start = o - 1;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        break;
+    }
+    start
+}
+
+/// 토큰 스트림에서 이름 있는 정의(fn·macro_rules·const·static·type·struct·enum·union·trait)를
+/// 전부 색인한다. 같은 이름의 정의가 여럿이면(cfg 변형·impl 메서드 등) 전부 남긴다.
+/// 하나만 고르면 다른 변형의 변경을 놓치는 과소 무효화가 되기 때문이다.
+fn index_rust_defs(toks: &[RustTok<'_>]) -> Vec<RustDef> {
+    let mut defs = Vec::new();
+    for i in 0..toks.len() {
+        if toks[i].kind != RustTokKind::Ident {
+            continue;
+        }
+        let name_idx = match toks[i].text {
+            "fn" => {
+                let ok = toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
+                    && toks
+                        .get(i + 2)
+                        .is_some_and(|t| t.is_punct("(") || t.is_punct("<"));
+                if !ok {
+                    continue;
+                }
+                i + 1
+            }
+            "macro_rules" => {
+                let ok = toks.get(i + 1).is_some_and(|t| t.is_punct("!"))
+                    && toks.get(i + 2).is_some_and(|t| t.kind == RustTokKind::Ident);
+                if !ok {
+                    continue;
+                }
+                i + 2
+            }
+            "const" => {
+                let ok = toks
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == RustTokKind::Ident && t.text != "_")
+                    && toks.get(i + 2).is_some_and(|t| t.is_punct(":"));
+                if !ok {
+                    continue;
+                }
+                i + 1
+            }
+            "static" => {
+                if toks.get(i + 1).is_some_and(|t| t.is_ident("mut"))
+                    && toks.get(i + 2).is_some_and(|t| t.kind == RustTokKind::Ident)
+                    && toks.get(i + 3).is_some_and(|t| t.is_punct(":"))
+                {
+                    i + 2
+                } else if toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
+                    && toks.get(i + 2).is_some_and(|t| t.is_punct(":"))
+                {
+                    i + 1
+                } else {
+                    continue;
+                }
+            }
+            "type" => {
+                let ok = toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
+                    && toks.get(i + 2).is_some_and(|t| {
+                        t.is_punct("<") || t.is_punct("=") || t.is_punct(":") || t.is_punct(";")
+                            || t.is_ident("where")
+                    });
+                if !ok {
+                    continue;
+                }
+                i + 1
+            }
+            "struct" | "enum" | "union" | "trait" => {
+                let ok = toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
+                    && toks.get(i + 2).is_some_and(|t| {
+                        t.is_punct("<") || t.is_punct("{") || t.is_punct("(") || t.is_punct(";")
+                            || t.is_punct(":") || t.is_ident("where")
+                    });
+                if !ok {
+                    continue;
+                }
+                i + 1
+            }
+            _ => continue,
+        };
+        let kind: &'static str = match toks[i].text {
+            "macro_rules" => "macro",
+            "fn" => "fn",
+            "const" => "const",
+            "static" => "static",
+            "type" => "type",
+            "struct" => "struct",
+            "enum" => "enum",
+            "union" => "union",
+            "trait" => "trait",
+            _ => continue,
+        };
+        let start = rust_item_start(toks, i);
+        let end = skip_single_rust_item(toks, start);
+        if end <= start {
+            continue;
+        }
+        let has_body = toks[end - 1].is_punct("}")
+            || (end >= start + 2 && toks[end - 1].is_punct(";") && toks[end - 2].is_punct("}"));
+        defs.push(RustDef {
+            kind,
+            name: toks[name_idx].text.to_string(),
+            start,
+            end,
+            has_body,
+        });
+    }
+    defs
+}
+
+fn is_rust_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+            | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let"
+            | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self"
+            | "Self" | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe"
+            | "use" | "where" | "while" | "yield" | "try" | "union" | "macro_rules"
+    )
+}
+
+/// 같은 파일에 선언된 모듈 이름. `inner::helper()` 같은 자격 호출이 같은 파일
+/// 헬퍼인지 가리는 데 쓴다. 외부 타입 자격 호출(`String::new`)까지 같은 이름
+/// 정의를 끌어오면 이름 충돌 캐스케이드로 추출이 파일 전체로 번진다.
+fn index_rust_mod_names(toks: &[RustTok<'_>]) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for i in 0..toks.len() {
+        if toks[i].is_ident("mod")
+            && toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
+            && toks
+                .get(i + 2)
+                .is_some_and(|t| t.is_punct("{") || t.is_punct(";"))
+        {
+            names.insert(toks[i + 1].text.to_string());
+        }
+    }
+    names
+}
+
+/// 지정 함수들의 정규화 토큰에, 같은 파일 안에서 그 함수들이 (전이적으로) 호출·참조하는
+/// 헬퍼 정의(fn·macro_rules·const·static·type·struct·enum·union·trait)를 전부 포함한다
+/// (#1055 B3-3). 헬퍼만 바뀌고 지정 함수가 그대로인 변경이 서명을 회전시키지 못하면
+/// 과소 무효화이기 때문이다. 같은 이름의 정의는 cfg 변형·impl 메서드를 가리지 않고 전부
+/// 포함한다(영향 범위 한정 과잉 무효화 허용, 과소 무효화 금지).
+///
+/// 같은 파일에서 찾지 못했거나 수신·자격 타입을 알 수 없는 피호출자
+/// (외부 크레이트·다른 파일의 헬퍼·표준 메서드·외부 타입 자격 호출)는
+/// 침묵 폴백으로 버리지 않고 `unresolved:<name>` 표식으로 남긴다. 그 변경 추적은
+/// 호출자가 의존성 rev·파일 해시로 덮어야 하며, 표식이 그 경계를 드러낸다.
+/// 지정 함수를 찾지 못하거나 본문 있는 정의가 없으면 오류다(fail-closed).
+/// 시그니처의 const-generic 기본값·연관 타입 바인딩은 `skip_single_rust_item`의
+/// 각괄호 추적으로 본문과 구분한다(#1055 B3-2).
 pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String> {
     let raw_toks = tokenize_rust(src).map_err(|m| format!("Rust 토큰화 실패: {m}"))?;
     let toks = strip_cfg_test_items(&raw_toks);
-    let mut joined = String::new();
+    let defs = index_rust_defs(&toks);
+
+    let mut requested: Vec<usize> = Vec::new();
     for name in names {
-        let mut found_fn = None;
-        for idx in 0..toks.len() {
-            if toks[idx].is_ident("fn")
-                && toks.get(idx + 1).is_some_and(|t| t.is_ident(name))
-                && toks.get(idx + 2).is_some_and(|t| t.is_punct("(") || t.is_punct("<"))
-            {
-                found_fn = Some(idx);
-                break;
-            }
+        let matches: Vec<usize> = defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.kind == "fn" && d.name == *name)
+            .map(|(idx, _)| idx)
+            .collect();
+        if matches.is_empty() {
+            return Err(format!("함수 {name} 를 소스에서 찾지 못했습니다"));
         }
-        let fn_start = found_fn.ok_or_else(|| format!("함수 {name} 를 소스에서 찾지 못했습니다"))?;
-        // 제네릭 `<const N: usize>` 의 중괄호를 본문으로 오인하지 않게 각괄호 깊이를 추적한다.
-        // `>>`/`>=` 등 결합 토큰도 닫는 개수를 센다.
-        let mut angle = 0i32;
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        let mut seen_params = false;
-        let mut body_open = None;
-        for (idx, t) in toks.iter().enumerate().skip(fn_start + 2) {
-            if t.is_punct("<") { angle += 1; continue; }
-            if angle > 0 {
-                if t.is_punct(">") { angle -= 1; }
-                else if t.is_punct(">>") { angle = (angle - 2).max(0); }
-                else if t.is_punct(">>=") { angle = (angle - 2).max(0); }
-                else if t.is_punct(">=") { angle = (angle - 1).max(0); }
+        if !matches.iter().any(|&idx| defs[idx].has_body) {
+            return Err(format!("함수 {name} 의 본문 여는 중괄호를 찾지 못했습니다"));
+        }
+        requested.extend(matches);
+    }
+
+    // 피호출 폐쇄: 포함된 정의 본문의 식별자가 같은 파일 정의를 가리키면 그 정의를 포함한다.
+    // 이름 충돌 캐스케이드(지역 변수·외부 타입 자격 호출·표준 메서드 이름이 같은 파일의
+    // 무관한 정의를 끌어와 추출이 파일 전체로 번지는 것)를 막기 위해 참조 형태를 가린다.
+    // - 자유 호출/매크로/turbofish: 같은 이름 정의를 포함한다.
+    // - 자격 호출(`Path::helper()`): 자격자가 Self/self/super/crate 이거나 같은 파일의
+    //   모듈·타입 이름일 때만 포함한다. `String::new` 류는 unresolved 표식으로 남긴다.
+    // - 메서드 호출: 수신자가 `self`인 경우만 같은 이름 fn 정의를 포함한다. 그 외
+    //   수신자는 타입을 알 수 없어, 표준 메서드 이름(`len`·`insert` 등)과 같은 이름의
+    //   무관한 impl 메서드를 끌어오는 캐스케이드를 막기 위해 unresolved 표식으로 남긴다.
+    // - plain 참조: const/static/type/struct/enum/union/trait 정의와, 함수 포인터 위치의
+    //   fn 정의만 포함한다. 지역 변수 이름이 fn 이름과 겹치는 경우까지 끌어오지 않는다.
+    let mod_names = index_rust_mod_names(&toks);
+    let type_names: std::collections::BTreeSet<&str> = defs
+        .iter()
+        .filter(|d| matches!(d.kind, "struct" | "enum" | "union" | "trait" | "type"))
+        .map(|d| d.name.as_str())
+        .collect();
+    let mut included: std::collections::BTreeSet<usize> = requested.iter().copied().collect();
+    let mut queue: Vec<usize> = requested.clone();
+    let mut unresolved: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    while let Some(def_idx) = queue.pop() {
+        let (start, end, def_kind) = (defs[def_idx].start, defs[def_idx].end, defs[def_idx].kind);
+        let mut idx = start;
+        while idx < end {
+            let t = &toks[idx];
+            // 속성 구간(`#[derive(..)]`, `#[cfg(..)]`)의 식별자는 참조가 아니다.
+            if t.is_punct("#") && toks.get(idx + 1).is_some_and(|n| n.is_punct("[")) {
+                let mut depth = 0i32;
+                idx += 1;
+                while idx < end {
+                    if toks[idx].is_punct("[") {
+                        depth += 1;
+                    } else if toks[idx].is_punct("]") {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    idx += 1;
+                }
+                idx += 1;
                 continue;
             }
-            if t.is_punct("(") { paren += 1; seen_params = true; }
-            else if t.is_punct(")") { paren = (paren - 1).max(0); }
-            else if t.is_punct("[") { bracket += 1; }
-            else if t.is_punct("]") { bracket = (bracket - 1).max(0); }
-            else if seen_params && paren == 0 && bracket == 0 && t.is_punct("{") { body_open = Some(idx); break; }
-            else if seen_params && paren == 0 && bracket == 0 && t.is_punct(";") { break; }
-        }
-        let open_idx = body_open.ok_or_else(|| format!("함수 {name} 의 본문 여는 중괄호를 찾지 못했습니다"))?;
-        let mut brace = 0i32;
-        let mut close_idx = None;
-        for (idx, t) in toks.iter().enumerate().skip(open_idx) {
-            if t.is_punct("{") { brace += 1; }
-            else if t.is_punct("}") {
-                brace -= 1;
-                if brace == 0 { close_idx = Some(idx); break; }
+            // `use ...;` 경로 이름은 참조가 아니다. 가져온 헬퍼는 호출 지점에서 잡힌다.
+            if t.is_ident("use")
+                && (idx == start
+                    || toks[idx - 1].is_punct(";")
+                    || toks[idx - 1].is_punct("{")
+                    || toks[idx - 1].is_punct("}"))
+            {
+                let mut depth = 0i32;
+                while idx < end {
+                    if toks[idx].is_punct("{") {
+                        depth += 1;
+                    } else if toks[idx].is_punct("}") {
+                        depth -= 1;
+                    } else if depth == 0 && toks[idx].is_punct(";") {
+                        break;
+                    }
+                    idx += 1;
+                }
+                idx += 1;
+                continue;
             }
+            if t.kind != RustTokKind::Ident || is_rust_keyword(t.text) {
+                idx += 1;
+                continue;
+            }
+            let prev = if idx > 0 { Some(&toks[idx - 1]) } else { None };
+            let prev2 = if idx > 1 { Some(&toks[idx - 2]) } else { None };
+            let next = toks.get(idx + 1);
+            let next2 = toks.get(idx + 2);
+            let is_call = next.is_some_and(|n| n.is_punct("("));
+            let is_macro = next.is_some_and(|n| n.is_punct("!"))
+                && next2.is_some_and(|n| n.is_punct("(") || n.is_punct("[") || n.is_punct("{"));
+            let is_turbofish = next.is_some_and(|n| n.is_punct("::"))
+                && next2.is_some_and(|n| n.is_punct("<"));
+            let prev_is_dot = prev.is_some_and(|p| p.is_punct("."));
+            let prev_is_colons = prev.is_some_and(|p| p.is_punct("::"));
+            // 구조체 리터럴·패턴의 필드 이름(`{ n: 1 }`, `, n: 1`)은 참조가 아니다.
+            let is_field_name = next.is_some_and(|n| n.is_punct(":"))
+                && prev.is_some_and(|p| p.is_punct("{") || p.is_punct(","));
+            // struct/enum/union 정의 안의 필드·변형 이름 자리도 참조가 아니다.
+            let is_member_name = matches!(def_kind, "struct" | "enum" | "union")
+                && prev.is_some_and(|p| p.is_punct("{") || p.is_punct(","))
+                && next.is_some_and(|n| {
+                    n.is_punct(",") || n.is_punct("}") || n.is_punct(":") || n.is_punct("=")
+                        || n.is_punct("(") || n.is_punct("{")
+                });
+            // 지역 바인딩 도입(`let helper`, `for helper`)은 참조가 아니다.
+            let is_binding = prev.is_some_and(|p| {
+                p.is_ident("let") || p.is_ident("mut") || p.is_ident("for") || p.is_ident("ref")
+            });
+            if is_field_name || is_member_name || is_binding {
+                idx += 1;
+                continue;
+            }
+            // 자격 호출의 자격자가 같은 파일 모듈·타입이거나 Self/self/super/crate 인가.
+            let qualifier_is_local = if prev_is_colons {
+                match prev2 {
+                    Some(q) if q.kind == RustTokKind::Ident => {
+                        matches!(q.text, "Self" | "self" | "super" | "crate")
+                            || mod_names.contains(q.text)
+                            || type_names.contains(q.text)
+                    }
+                    // `Foo::<T>::helper()` 의 자격자 끝 `>`.
+                    Some(q) if q.is_punct(">") => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let is_callee = is_call || is_macro || is_turbofish;
+            // 함수 포인터 위치(`map(helper)`, `let f = helper;`)의 plain fn 참조.
+            let is_fn_pointer_pos = prev.is_some_and(|p| {
+                p.is_punct("(") || p.is_punct(",") || p.is_punct("=") || p.is_punct("[")
+                    || p.is_ident("return")
+            }) && next.is_some_and(|n| {
+                n.is_punct(")") || n.is_punct(",") || n.is_punct(";") || n.is_punct("]")
+                    || n.is_punct("}")
+            });
+            let mut found = false;
+            if is_callee && !prev_is_dot && (!prev_is_colons || qualifier_is_local) {
+                // 자유·자격(로컬) 호출: 같은 이름 정의 전부.
+                for (cand_idx, cand) in defs.iter().enumerate() {
+                    if cand.name == t.text {
+                        found = true;
+                        if included.insert(cand_idx) {
+                            queue.push(cand_idx);
+                        }
+                    }
+                }
+            } else if is_call && prev_is_dot && prev2.is_some_and(|p| p.is_ident("self")) {
+                // `self.helper()`: 같은 이름 fn 정의 전부.
+                for (cand_idx, cand) in defs.iter().enumerate() {
+                    if cand.kind == "fn" && cand.name == t.text {
+                        found = true;
+                        if included.insert(cand_idx) {
+                            queue.push(cand_idx);
+                        }
+                    }
+                }
+            } else if !is_callee && !prev_is_dot && (!prev_is_colons || qualifier_is_local) {
+                // plain 참조: 비-fn 정의 전부 + 함수 포인터 위치의 fn 정의.
+                for (cand_idx, cand) in defs.iter().enumerate() {
+                    if cand.name == t.text && (cand.kind != "fn" || is_fn_pointer_pos) {
+                        found = true;
+                        if included.insert(cand_idx) {
+                            queue.push(cand_idx);
+                        }
+                    }
+                }
+            }
+            if !found
+                && is_callee
+                && !matches!(t.text, "Some" | "None" | "Ok" | "Err")
+            {
+                unresolved.insert(t.text.to_string());
+            }
+            idx += 1;
         }
-        let close_idx = close_idx.ok_or_else(|| format!("함수 {name} 의 본문 닫는 중괄호를 찾지 못했습니다"))?;
+    }
+
+    let mut joined = String::new();
+    for name in names {
         joined.push_str(name);
         joined.push(':');
-        joined.push_str(&join_tokens(&toks[fn_start..=close_idx]));
+        let mut first = true;
+        for &idx in &requested {
+            if defs[idx].name != *name {
+                continue;
+            }
+            if !first {
+                joined.push('\n');
+            }
+            first = false;
+            joined.push_str(&join_tokens(&toks[defs[idx].start..defs[idx].end]));
+        }
         joined.push('\n');
+    }
+    let requested_set: std::collections::BTreeSet<usize> = requested.iter().copied().collect();
+    let mut helpers: Vec<usize> = included
+        .iter()
+        .copied()
+        .filter(|idx| !requested_set.contains(idx))
+        .collect();
+    helpers.sort_by(|&a, &b| {
+        defs[a]
+            .name
+            .cmp(&defs[b].name)
+            .then_with(|| defs[a].kind.cmp(defs[b].kind))
+            .then_with(|| defs[a].start.cmp(&defs[b].start))
+    });
+    for idx in helpers {
+        joined.push_str(&format!(
+            "helper:{}:{}:{}\n",
+            defs[idx].kind,
+            defs[idx].name,
+            join_tokens(&toks[defs[idx].start..defs[idx].end])
+        ));
+    }
+    for name in &unresolved {
+        joined.push_str(&format!("unresolved:{name}\n"));
     }
     Ok(joined)
 }
