@@ -4624,7 +4624,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             // `skeleton()`/`context_view()` 변경 등으로 `parse_ctx_ver` 만 바뀌거나(#1053),
             // `parse_ctx_v_<cver>` 디렉터리가 부분 기록 상태이거나, readonly 샤드가 자신의
             // 별도 `--cache-dir` `ctx_pack` 을 채워야 할 때(#1054 A-NB1/B-NB2), 주 입력(`raw_pack`)
-            // 적중(`from_miss == false`)분에서 항목 단위로 `contains_live_bounded` 를 확인해
+            // 적중(`from_miss == false`)분에서 항목 단위로 페이로드까지 검증하는 `contains_verified` 를 확인해
             // 누락 엔트리를 `context_view` 로 즉시 자가치유한다.
             if let Some(r) = raw_hit_remain.get_mut(sha) {
                 *r -= 1;
@@ -4635,7 +4635,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         && !pkl_migrated_shas.contains(sha)
                         && ctx_pack_write_stores
                             .iter()
-                            .any(|cp| !cp.contains_live_bounded(sha));
+                            .any(|cp| !cp.contains_verified(sha));
                     if need_pkl || need_ctx {
                         let skel = context_view(law.clone());
                         if need_ctx {
@@ -18700,6 +18700,49 @@ fn main() {
         assert!(
             ctx_store_after.get(&sha1).is_some() && ctx_store_after.get(&sha2).is_some(),
             "A-NB1/B-NB2: partial parse_ctx_v_{cver} must self-heal missing sha2 even when .pkl already had sha2"
+        );
+
+        // 1a-cueNB: 경계는 유효하지만 payload 본문이 손상된 ctx 엔트리도 raw 적중으로 자가치유돼야 한다.
+        // `contains_live_bounded` 만으로는 손상 본문을 통과시켜 보충이 영구히 건너뛰어진다(INV-07).
+        let mut corrupted_any = false;
+        for ent in fs::read_dir(cd_partial.join(&ctx_sub)).unwrap().flatten() {
+            let p = ent.path();
+            if p.extension().is_some_and(|x| x == "pack") {
+                let mut bytes = fs::read(&p).unwrap();
+                assert!(bytes.len() > 64, "ctx pack must have a record area to corrupt");
+                bytes[20] ^= 0xFF;
+                fs::write(&p, &bytes).unwrap();
+                corrupted_any = true;
+            }
+        }
+        assert!(corrupted_any, "ctx pack files must exist for payload-corruption control");
+        let ctx_store_corrupt = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        assert!(
+            ctx_store_corrupt.contains_live_bounded(&sha1) && ctx_store_corrupt.contains_live_bounded(&sha2),
+            "negative precondition: bounded check still passes payload-corrupted ctx entries"
+        );
+        assert!(
+            ctx_store_corrupt.get(&sha1).is_none() || ctx_store_corrupt.get(&sha2).is_none(),
+            "negative precondition: payload corruption must make at least one ctx entry unreadable"
+        );
+        assert!(
+            !ctx_store_corrupt.contains_verified(&sha1) || !ctx_store_corrupt.contains_verified(&sha2),
+            "contains_verified must reject payload-corrupted ctx entries"
+        );
+        let out_heal2 = dir.join("out_partial_heal2");
+        let a_heal2 = parse_args(&[
+            "all".into(),
+            "--raw".into(), law_raw.to_string_lossy().into(),
+            "--out".into(), out_heal2.to_string_lossy().into(),
+            "--no-lean".into(), "--no-sem".into(),
+            "--cache-dir".into(), cd_partial.to_string_lossy().into(),
+        ]);
+        let mut b_heal2 = Build::new(a_heal2, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
+        stage_parse(&mut b_heal2).expect("payload-corrupted ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
+        let ctx_store_healed = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        assert!(
+            ctx_store_healed.get(&sha1).is_some() && ctx_store_healed.get(&sha2).is_some(),
+            "cue NB: payload-corrupted ctx entries must self-heal from raw_pack hits"
         );
 
         // 1b. B-NB2 readonly shard own `--cache-dir` ctx_pack backfill (without touching readonly parent!):
