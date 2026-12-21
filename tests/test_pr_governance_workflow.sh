@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+ci="$root/.github/workflows/ci.yml"
+gov="$root/.github/workflows/governance.yml"
+installer="$root/scripts/install_klaw_gov.sh"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Strip YAML comments before every workflow assertion so a commented-out line
+# can neither satisfy a required trigger (comment spoofing) nor trip a
+# forbidden-pattern check (INV-03). '#' starts a comment only at line start or
+# after whitespace outside single/double quotes.
+gov_code() {
+  awk '
+    {
+      line = $0; out = ""; sq = 0; dq = 0; n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (dq) {
+          out = out c
+          if (c == "\\" && i < n) { i++; out = out substr(line, i, 1) }
+          else if (c == "\"") dq = 0
+        } else if (sq) {
+          out = out c
+          if (c == "\047") sq = 0
+        } else if (c == "\"") { dq = 1; out = out c }
+        else if (c == "\047") { sq = 1; out = out c }
+        else if (c == "#" && (i == 1 || substr(line, i - 1, 1) ~ /[ \t]/)) break
+        else out = out c
+      }
+      sub(/[ \t\r]+$/, "", out)
+      print out
+    }
+  ' "$1"
+}
+
+# Print the body of one 2-space trigger mapping key under `on:` (e.g. push,
+# pull_request) from comment-stripped YAML on stdin, stopping at the next
+# sibling `on:` trigger key or top-level YAML key.
+gov_block() {
+  awk -v key="$1" '
+    $0 == "on:" { in_on = 1; next }
+    in_on && /^[^ ]/ { in_on = 0 }
+    inblock && /^([^ ]| [^ ]|  [^ ])/ { exit }
+    in_on && $0 == ("  " key ":") { inblock = 1; next }
+    inblock { print }
+  '
+}
+
+# Assert the governance/CI trigger contract against an explicit workflow pair.
+# The INV-10 control pair below runs these same assertions on a mutated copy
+# where the real glob is replaced by a YAML comment carrying the same text.
+check_workflows() {
+  local ci_src gov_src pr_block push_block
+  ci_src=$(gov_code "$1")
+  gov_src=$(gov_code "$2")
+
+  # CI must not receive metadata-only PR events, and it must not contain a job that
+  # skips its required check on those events. Governance keeps the stable CI context.
+  printf '%s\n' "$ci_src" | grep -Fq 'name: CI' || fail 'CI workflow name changed'
+  if printf '%s\n' "$ci_src" | grep -Eq 'edited|labeled|unlabeled|^  governance:'; then
+    fail 'metadata events/governance job remain in code CI'
+  fi
+  printf '%s\n' "$ci_src" | grep -Eq '^  check:$' || fail 'required check job missing from code CI'
+  printf '%s\n' "$ci_src" | grep -Eq '^  kernel-replay:$' || fail 'kernel-replay job missing from code CI'
+  # A job-level if: (4-space indent) is the original BLK1 shape: it reports the
+  # required check as skipped instead of running it. Step-level if: (8-space
+  # indent, e.g. the PR contract step in governance.yml) stays allowed.
+  if printf '%s\n' "$ci_src" | grep -Eq '^    if:'; then
+    fail 'job-level if: skip reintroduced in code CI'
+  fi
+  if printf '%s\n' "$gov_src" | grep -Eq '^    if:'; then
+    fail 'job-level if: skip reintroduced in governance workflow'
+  fi
+
+  printf '%s\n' "$gov_src" | grep -Fq 'name: CI' || fail 'governance workflow must preserve the CI check context'
+  printf '%s\n' "$gov_src" | grep -Eq '^  push:$' || fail 'governance workflow must still run on push'
+  printf '%s\n' "$gov_src" | grep -Eq '^  pull_request:$' || fail 'governance workflow must run on pull_request'
+  printf '%s\n' "$gov_src" | grep -Eq '^  governance:$' || fail 'governance job missing'
+
+  # Trigger assertions are bound to their top-level YAML blocks, and comments
+  # were stripped above, so commented-out text cannot satisfy them (INV-03).
+  pr_block=$(printf '%s\n' "$gov_src" | gov_block pull_request)
+  push_block=$(printf '%s\n' "$gov_src" | gov_block push)
+  printf '%s\n' "$pr_block" | grep -Fq 'types: [opened, synchronize, reopened, edited, labeled, unlabeled]' || fail 'governance workflow does not cover PR open/sync/reopen/edit/label events'
+  # Stack PRs target dev/** bases; without the glob the required governance
+  # check never attaches to them (INV-03). Push stays develop/main only.
+  printf '%s\n' "$pr_block" | grep -Fxq '    branches: [develop, main, "dev/**"]' || fail 'governance workflow does not attach to dev/** stack PR bases'
+  printf '%s\n' "$push_block" | grep -Fxq '    branches: [develop, main]' || fail 'governance push trigger widened beyond develop/main'
+
+  printf '%s\n' "$gov_src" | grep -Fq "if: github.event_name == 'pull_request'" || fail 'PR contract step must not run on push'
+  if printf '%s\n' "$gov_src" | grep -Eq '^  (check|kernel-replay):'; then
+    fail 'governance-only workflow must not create code-check jobs'
+  fi
+  if printf '%s\n' "$gov_src" | grep -Fq 'actions/cache@'; then
+    fail 'governance workflow must not cache installed binaries'
+  fi
+  if printf '%s\n' "$gov_src" | grep -Fq '~/.cargo/bin/'; then
+    fail 'governance workflow must not cache ~/.cargo/bin'
+  fi
+  printf '%s\n' "$gov_src" | grep -Fq 'run: bash scripts/install_klaw_gov.sh' || fail 'governance workflow does not use the tested installer'
+}
+
+check_workflows "$ci" "$gov"
+
+# INV-10 control pair for the dev/** trigger guard: the reviewed workflow pair
+# passes (positive, above), while the same check rejects a copy whose real
+# pull_request glob is removed and only a YAML comment carries the exact line
+# (negative).
+spoof="$tmp/governance-comment-spoof.yml"
+awk '
+  $0 == "    branches: [develop, main, \"dev/**\"]" && !done {
+    print "    branches: [develop, main]"; done = 1; next
+  }
+  { print }
+' "$gov" > "$spoof"
+[ "$(grep -Fxc '    branches: [develop, main]' "$spoof")" -ge 1 ] || fail 'INV-10 spoof fixture did not remove the real glob'
+printf '\n# spoofed trigger line: branches: [develop, main, "dev/**"]\n' >> "$spoof"
+if spoof_out=$(
+  check_workflows "$ci" "$spoof" 2>&1
+); then
+  fail 'INV-10 negative: YAML comment satisfied the pull_request dev/** assertion'
+fi
+printf '%s\n' "$spoof_out" | grep -Fq 'does not attach to dev/** stack PR bases' || fail "INV-10 negative failed for the wrong reason: $spoof_out"
+
+# INV-10 negative controls for `on:` sibling block isolation (NB-1): a sibling
+# 2-space trigger (`merge_group`, `workflow_dispatch`) must never bleed into
+# `pull_request` or `push` block assertions.
+bleed_pr="$tmp/governance-bleed-pr.yml"
+awk '
+  $0 == "    branches: [develop, main, \"dev/**\"]" && !done {
+    print "    branches: [develop, main]"
+    done = 1
+    next
+  }
+  $0 == "permissions:" {
+    print "  merge_group:"
+    print "    branches: [develop, main, \"dev/**\"]"
+  }
+  { print }
+' "$gov" > "$bleed_pr"
+if bleed_pr_out=$(check_workflows "$ci" "$bleed_pr" 2>&1); then
+  fail 'INV-10 negative: sibling merge_group block bled into pull_request dev/** assertion'
+fi
+printf '%s\n' "$bleed_pr_out" | grep -Fq 'does not attach to dev/** stack PR bases' || fail "INV-10 bleed_pr failed for the wrong reason: $bleed_pr_out"
+
+bleed_push="$tmp/governance-bleed-push.yml"
+awk '
+  $0 == "    branches: [develop, main]" && !done {
+    print "    branches: [develop, main, \"dev/**\"]"
+    print "  workflow_dispatch:"
+    print "    branches: [develop, main]"
+    done = 1
+    next
+  }
+  { print }
+' "$gov" > "$bleed_push"
+if bleed_push_out=$(check_workflows "$ci" "$bleed_push" 2>&1); then
+  fail 'INV-10 negative: sibling workflow_dispatch block masked widened push branches'
+fi
+printf '%s\n' "$bleed_push_out" | grep -Fq 'governance push trigger widened beyond develop/main' || fail "INV-10 bleed_push failed for the wrong reason: $bleed_push_out"
+
+# INV-10 non-vacuous negative controls for `gov_code` comment stripping (NB-3):
+# substring (`-Fq`) assertions inside `pull_request` (`types:`) and job steps
+# (`if:`) must reject commented-out/inline-commented duplicates so removing
+# `gov_code` deterministically fails this test suite.
+spoof_types="$tmp/governance-inblock-types-spoof.yml"
+awk '
+  /types: \[opened, synchronize, reopened, edited, labeled, unlabeled\]/ && !done {
+    print "    types: [opened, synchronize] # types: [opened, synchronize, reopened, edited, labeled, unlabeled]"
+    done = 1
+    next
+  }
+  { print }
+' "$gov" > "$spoof_types"
+if spoof_types_out=$(check_workflows "$ci" "$spoof_types" 2>&1); then
+  fail 'INV-10 negative: in-block YAML comment satisfied pull_request types assertion'
+fi
+printf '%s\n' "$spoof_types_out" | grep -Fq 'does not cover PR open/sync/reopen/edit/label events' || fail "INV-10 spoof_types failed for the wrong reason: $spoof_types_out"
+
+spoof_if="$tmp/governance-step-if-spoof.yml"
+awk '
+  /if: github\.event_name == \047pull_request\047/ && !done {
+    sub(/if:/, "# if:")
+    print
+    done = 1
+    next
+  }
+  { print }
+' "$gov" > "$spoof_if"
+if spoof_if_out=$(check_workflows "$ci" "$spoof_if" 2>&1); then
+  fail 'INV-10 negative: commented-out step if: satisfied PR contract step guard'
+fi
+printf '%s\n' "$spoof_if_out" | grep -Fq 'PR contract step must not run on push' || fail "INV-10 spoof_if failed for the wrong reason: $spoof_if_out"
+
+# INV-10 positive control for inline YAML comments (NB-2): valid trailing
+# comments after whitespace on mapping keys, branch arrays, and step guards
+# must not leave trailing spaces that trip `$` or `-Fxq` assertions.
+inline_ok="$tmp/governance-inline-comments.yml"
+awk '
+  $0 == "on:" { print $0 " # workflow triggers"; next }
+  $0 == "  push:" { print $0 "   # protected branches"; next }
+  $0 == "  pull_request:" { print $0 "\t# stack and base PRs"; next }
+  $0 == "    branches: [develop, main, \"dev/**\"]" { print $0 "  # stack PR bases"; next }
+  $0 == "    branches: [develop, main]" { print $0 " # push branches"; next }
+  /if: github\.event_name == \047pull_request\047/ { print $0 " # PR-only gate"; next }
+  { print }
+' "$gov" > "$inline_ok"
+check_workflows "$ci" "$inline_ok"
+
+# The reviewed source comment was already clean at the merged head; prevent replacement characters.
+if LC_ALL=C grep -n $'\xef\xbf\xbd' "$root/crates/klaw-tools/src/pr_check.rs"; then
+  fail 'replacement character found in pr_check.rs'
+fi
+
+# Exercise the installer against every pre-existing-binary state. klaw-spec
+# v0.1.1's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
+# no genuine pinned binary can claim 'klaw-gov 0.1.1'; the installer must
+# force-install unconditionally and grant no state a skip.
+mkdir -p "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"
+for dir in "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"; do
+  cat > "$dir/cargo" <<'CARGO'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "$CARGO_LOG"
+CARGO
+  chmod +x "$dir/cargo"
+done
+# Impostor claiming exactly the pinned version string: must not be trusted.
+cat > "$tmp/claim/klaw-gov" <<'GOV'
+#!/usr/bin/env bash
+printf '%s\n' 'klaw-gov 0.1.1'
+GOV
+cat > "$tmp/mismatch/klaw-gov" <<'GOV'
+#!/usr/bin/env bash
+printf '%s\n' 'klaw-gov 9.9.9'
+GOV
+# Genuine v0.1.1 behaviour: --version is an unknown subcommand (exit 2).
+cat > "$tmp/unqueryable/klaw-gov" <<'GOV'
+#!/usr/bin/env bash
+echo 'unknown subcommand: --version' >&2
+exit 2
+GOV
+chmod +x "$tmp/claim/klaw-gov" "$tmp/mismatch/klaw-gov" "$tmp/unqueryable/klaw-gov"
+
+export CARGO_LOG="$tmp/cargo.log"
+assert_forced_pinned_install() {
+  grep -Fxq -- '--force' "$CARGO_LOG" || fail "$1 was not replaced with --force"
+  grep -Fxq -- '--locked' "$CARGO_LOG" || fail "$1 install lost --locked"
+  grep -Fxq -- 'v0.1.1' "$CARGO_LOG" || fail "$1 install lost the v0.1.1 tag pin"
+}
+
+: > "$CARGO_LOG"
+PATH="$tmp/claim:$PATH" bash "$installer"
+assert_forced_pinned_install 'version-claiming binary'
+
+: > "$CARGO_LOG"
+PATH="$tmp/mismatch:$PATH" bash "$installer"
+assert_forced_pinned_install 'mismatched binary'
+
+: > "$CARGO_LOG"
+PATH="$tmp/unqueryable:$PATH" bash "$installer"
+assert_forced_pinned_install 'unqueryable binary'
+
+: > "$CARGO_LOG"
+PATH="$tmp/missing:/usr/bin:/bin" bash "$installer"
+assert_forced_pinned_install 'missing binary'
+
+echo 'PR governance workflow and installer INV-10 tests OK (metadata split, no job-level skip, unconditional forced install)'
