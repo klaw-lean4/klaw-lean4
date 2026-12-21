@@ -10,7 +10,6 @@
 //! - `mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]`
 //! - `compare-build OLD_OUT NEW_OUT`
 //! - `supply-chain-check [--root <dir>]`
-//! - `pr-check --event <file> | --self-test`
 
 mod child_group;
 mod commit_authors;
@@ -24,7 +23,6 @@ mod ir_report;
 mod make_brand;
 mod mention_audit;
 mod migrate_cache;
-mod pr_check;
 mod propose_norm_rules;
 mod readme_sync;
 mod release_check;
@@ -49,7 +47,7 @@ fn usage() {
            guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]\n\
            mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
            compare-build [--strict-bytes] OLD_OUT NEW_OUT\n\
-           migrate-cache [--build <OUT_DIR>] [--ctx-pkl <FILE> --ctx-pack <DIR> --ctx-ver <VER>]\n\
+           migrate-cache --build <OUT_DIR>\n\
            make-brand <out-dir>\n\
            render-review (--build DIR | --diff OLD NEW) --out FILE [--reviewed JSON]\n\
            ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]\n\
@@ -57,7 +55,6 @@ fn usage() {
            ir-report <github|apply|render|guard|comment> [options]\n\
            propose-norm-rules <propose|gate> --build DIR --work DIR [options]\n\
            supply-chain-check [--root DIR]\n\
-           pr-check (--event FILE | --self-test)\n\
          "
     );
 }
@@ -98,7 +95,6 @@ fn main() -> ExitCode {
         "ir-report" => ir_report::run(rest),
         "propose-norm-rules" => propose_norm_rules::run(rest),
         "supply-chain-check" => supply_chain::run(rest),
-        "pr-check" => pr_check::run(rest),
         "-h" | "--help" => {
             // 최상위 디스패처도 -h 뒤 여분 인자를 성공으로 삼키지 않는다 (#870).
             usage();
