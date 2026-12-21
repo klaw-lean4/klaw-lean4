@@ -19065,6 +19065,115 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1087_dual_ns");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성 대조: 타입 전용 별칭·순수 타입 글로브 매칭이 값 이름공간 후보를 가리면 안 된다.
+        let pos_pairs: [(&str, &str); 7] = [
+            // 1. 모듈 안 타입 전용 별칭(중괄호 구조체) + 같은 모듈 값 글로브.
+            (
+                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 1 } } pub mod a { pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 2 } } pub mod a { pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 2. 모듈 안 외부 타입 별칭(`std::fmt::Debug`) + 같은 모듈 값 글로브.
+            (
+                "mod real { pub fn helper() -> u32 { 1 } } pub mod a { pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "mod real { pub fn helper() -> u32 { 2 } } pub mod a { pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 3. 같은 스코프 외부 타입 별칭 + 같은 스코프 값 글로브.
+            (
+                "mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::fmt::Debug as helper; use crate::real::*; helper() }",
+                "mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::fmt::Debug as helper; use crate::real::*; helper() }",
+            ),
+            // 4. 같은 스코프 로컬 중괄호 구조체 별칭 + 같은 스코프 값 글로브.
+            (
+                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use crate::types::Thing as helper; use crate::real::*; helper() }",
+                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use crate::types::Thing as helper; use crate::real::*; helper() }",
+            ),
+            // 5. 글로브가 순수 타입 자유 정의(`trait`)만 매칭하면 바깥 값 별칭으로 폴스루한다.
+            (
+                "pub mod a { pub trait helper {} } mod real { pub fn real_h() -> u32 { 1 } } use real::real_h as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub mod a { pub trait helper {} } mod real { pub fn real_h() -> u32 { 2 } } use real::real_h as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 6. BLK-2: 모듈 별칭(`pub use crate::real as b;`)을 거친 글로브의 이름 변경 별칭을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { { use crate::a::b::*; real_h() } }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { { use crate::a::b::*; real_h() } }",
+            ),
+            // 7. BLK-2: 루트 모듈 별칭(`use crate::real as a;`)을 거친 글로브를 추적한다.
+            (
+                "pub mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use crate::real as a; use a::*; helper() }",
+                "pub mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use crate::real as a; use a::*; helper() }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "type-only alias or pure-type glob must not block value-namespace callee: {a}"
+            );
+        }
+
+        // 음성 대조: 값 이름공간 해석이 고정되면 무관한 동명 정의 변경은 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 3] = [
+            // 1. 타입 전용 별칭 + 값 글로브로 `real::helper` 가 확정되면 바깥 죽은 `fn helper` 변경은 무시한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 100 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 2. BLK-2 모듈 별칭 글로브가 `deep_h` 로 확정되면 형제 `other::real_h` 변경은 무시한다.
+            (
+                "pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
+                "pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
+            ),
+            // 3. 순수 타입 글로브 뒤 바깥 외부 값 별칭(`size_of`)이 확정되면 바깥 죽은 `fn helper` 변경은 무시한다.
+            (
+                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
+                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "resolved value-namespace callee must not pull unrelated same-name fn: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
         use super::buildsig;
         // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
