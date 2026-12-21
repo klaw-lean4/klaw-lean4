@@ -2688,7 +2688,11 @@ fn match_brace_close_index(toks: &[RustTok<'_>], open: usize, limit: usize) -> O
 /// 경계 미확정(degraded) 제어문(`if`/`while`/`for`/`match`/`loop`)의 본문 여는 `{` 위치를
 /// 휴리스틱으로 찾는다(#1124 BLK-2/NB-1/NB-2). `kw` 는 제어 키워드 토큰 인덱스다.
 /// 헤더 식 안의 괄호·대괄호·중괄호와 클로저 본문·내포 제어 흐름 식을 건너뛰며,
-/// 피연산자가 끝난 뒤(또는 `..`/`>` 뒤)의 최상위 `{` 를 제어문 본문으로 본다.
+/// 피연산자가 끝난 뒤(또는 `..`/`..=` 뒤)의 최상위 `{` 를 제어문 본문으로 본다.
+/// `>`/`>>` 바로 뒤 `{` 는 비교 피연산자 블록과 const generic 경로 뒤 본문이 토큰만으로
+/// 모호하므로(`find_control_block_open` 과 같은 판정) 본문 opener 로 확정하지 않고 헤더 블록으로
+/// 건너뛰거나 확정 불가 시 `None`(fail-closed)으로 둔다 — degrade 를 실제 본문까지 유지해
+/// 클로저 매개변수가 제어문 본문을 흡수하는 과소무효화를 막는다(#1124 BLK-2 REMAINING).
 /// 확정할 수 없으면 `None`(fail-closed: 호출자는 degrade 를 유지한 채 과잉무효화 방향으로 둔다).
 fn degraded_control_body_open(toks: &[RustTok<'_>], kw: usize, limit: usize) -> Option<usize> {
     let kw_text = toks.get(kw)?.text;
@@ -2729,7 +2733,7 @@ fn degraded_control_body_open(toks: &[RustTok<'_>], kw: usize, limit: usize) -> 
             if d == 0
                 && !in_pat
                 && (!expect_op
-                    || (k > from && matches!(toks[k - 1].text, ".." | "..=" | ">" | ">>")))
+                    || (k > from && matches!(toks[k - 1].text, ".." | "..=")))
             {
                 return Some(k);
             }

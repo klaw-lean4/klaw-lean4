@@ -18657,7 +18657,7 @@ fn main() {
 
         // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
         // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
-        let pos: [(&str, &str); 35] = [
+        let pos: [(&str, &str); 41] = [
             (
                 "for block iter",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
@@ -18807,6 +18807,33 @@ fn main() {
                 "#1124 BLK-2 generic arg comma then move closure",
                 "fn foo<A, B>() -> bool { true } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if foo::<u32, u32>() && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
             ),
+            // #1124 BLK-2 REMAINING: `>`/`>>` 뒤 `{` 는 비교 피연산자 블록(const generic 경로
+            // 뒤 본문과 모호)이므로 degrade 본문 opener 로 확정하면 안 된다. opener 를 그 블록으로
+            // 오인해 degrade 가 조기 해제되면 뒤의 비블록 클로저 매개변수가 then 본문을 흡수한다.
+            (
+                "#1124 BLK-2 gt rhs block closure then outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { if x > { 0u32 } && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 literal gt rhs block closure then outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if 1u32 > { 0u32 } && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 shr rhs block closure then outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if 1u32 >> { 0u32 } == 1 && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 while gt rhs block closure then outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { let mut n = 0; while x > { 0u32 } && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; n += g(); break; } n }",
+            ),
+            (
+                "#1124 BLK-2 move closure gt rhs block then outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { if x > { 0u32 } && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 while shr rhs block move closure then outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut n = 0; while 1u32 >> { 0u32 } == 1 && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; n += g(); break; } n }",
+            ),
         ];
         for (label, a) in pos {
             check_pair_ed(label, "2024", a, true);
@@ -18832,7 +18859,7 @@ fn main() {
 
         // 음성: 헤더에 `helper` 참조가 없고 본문/갈래에서만 바인딩을 plain 참조하면 무회전.
         // 후위 구문·&& 체인에서도 정밀 섀도가 유지돼야 한다(과잉 degrade 방지).
-        let neg: [(&str, &str); 24] = [
+        let neg: [(&str, &str); 28] = [
             (
                 "for block iter body binding",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
@@ -18933,6 +18960,24 @@ fn main() {
             (
                 "#1124 NB-2 degraded not stuck after if body",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let x = |a: u32| -> u32 { a } { let _ = x; } (|helper: u32| if helper > 0 { helper } else { 0 })(1) }",
+            ),
+            // #1124 BLK-2 REMAINING 대조 음성: `>`/`>>` RHS 블록 헤더에서도 정상 섀도
+            // (let 체인 패턴·클로저 자기 매개변수·then 본문 `let`)는 무회전을 유지해야 한다.
+            (
+                "#1124 BLK-2 gt rhs block closure own param and then let shadow",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { if x > { 0u32 } && let f = |helper: u32| helper + 10 { let helper = f(0); helper } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 shr rhs block closure own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if 1u32 >> { 0u32 } == 1 && let f = |helper: u32| helper + 10 { f(1) } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 while gt rhs block move closure own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { while x > { 0u32 } && let f = move |helper: u32| helper + 10 { let _ = f(0); break; } 0 }",
+            ),
+            (
+                "#1124 BLK-2 gt rhs block then body let shadow",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { if x > { 0u32 } { let helper = 5u32; helper } else { 0 } }",
             ),
         ];
         for (label, a) in neg {
