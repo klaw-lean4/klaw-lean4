@@ -2102,6 +2102,14 @@ struct UseAliasTarget {
     /// Rust `use` 아이템은 선언 위치와 무관하게 블록 전체에 호이스팅되며,
     /// 하위 인라인 `mod` 경계는 `use super::*;` / `use crate::*;` 등 재수입 없이는 넘지 않는다(#1060 B-1a, B-1b).
     scope: usize,
+    /// `#[cfg(...)]` / `#[cfg_attr(...)]` 가 붙은 `use` 가 도입한 별칭인지 여부.
+    /// cfg 조건이 꺼진 빌드에서는 이 별칭이 존재하지 않으므로 값 바인딩 확정·
+    /// plain 후보 억제의 근거로 쓰지 않는다(fail-closed, 과소무효화 0 우선).
+    /// 후보 이름 추적 자체는 유지해 cfg 가 켜진 빌드의 피호출 변경도 회전시킨다.
+    cfg_gated: bool,
+    /// 경로가 선행 `::`(`use ::std::...`)로 시작해 외부 크레이트 루트를
+    /// 강제하는지 여부. 동명 로컬 모듈(`mod std`)로 해소하면 안 된다.
+    leading_colon: bool,
     /// 이 `use` 아이템의 가시성. 비공개 별칭은 선언 모듈 밖 글로브로 수입되지 않는다(#1125 blk1 회귀).
     vis: RustVis,
 }
@@ -2112,19 +2120,23 @@ struct RustUseIndex {
     aliases: BTreeMap<String, Vec<UseAliasTarget>>,
     /// `use EnumOrMod::*;` → 글롭 대상 이름 집합.
     globs: std::collections::BTreeSet<String>,
-    /// `(도입 블록 scope, 글롭 경로 세그먼트 목록, 이 `use ...::*;` 아이템의 가시성)` —
-    /// 예: `mod a { use super::*; }` → `(mod_a_open, ["super"], Private)`.
-    /// 비공개 글로브는 선언 모듈 밖으로 이름을 재수출하지 않는다(#1125 blk1 회귀).
-    scoped_globs: Vec<(usize, Vec<String>, RustVis)>,
+    /// `(도입 블록 scope, 글롭 경로 세그먼트 목록, cfg 게이트 여부, 선행 `::` 여부, 가시성)`
+    /// — 예: `mod a { use super::*; }` → `(mod_a_open, ["super"], false, false, Private)`.
+    /// 비공개 글로브는 선언 모듈 밖으로 이름을 재수출하지 않고, 선행 `::` 글로브는
+    /// 동명 로컬 모듈로 해소하지 않으며, cfg 글로브는 확정 근거가 아니다(#1125, #1135).
+    scoped_globs: Vec<(usize, Vec<String>, bool, bool, RustVis)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_use_tree(
     toks: &[RustTok<'_>],
     start: usize,
     end: usize,
     prefix: &[String],
+    prefix_leading_colon: bool,
     out: &mut RustUseIndex,
     scope: usize,
+    cfg_gated: bool,
     vis: RustVis,
 ) {
     // 최상위 `,` 로 분기들을 나눈다.
@@ -2149,6 +2161,11 @@ fn parse_use_tree(
     for (bs, be) in branches {
         let mut path: Vec<String> = prefix.to_vec();
         let mut k = bs;
+        // 선행 `::` 는 외부 크레이트 루트 강제다. 버리면 `use ::std::...` 를
+        // 동명 로컬 `mod std` 별칭으로 오인한다(과잉 무효화 방향이지만
+        // 확정 외부 별칭의 억제·unresolved 표식까지 흐려진다).
+        let branch_leading_colon =
+            prefix_leading_colon || (prefix.is_empty() && k < be && toks[k].is_punct("::"));
         let mut handled_sub = false;
         while k < be {
             let t = &toks[k];
@@ -2161,7 +2178,13 @@ fn parse_use_tree(
                     out.globs.insert(last.clone());
                 }
                 if !path.is_empty() {
-                    out.scoped_globs.push((scope, path.clone(), vis));
+                    out.scoped_globs.push((
+                        scope,
+                        path.clone(),
+                        cfg_gated,
+                        branch_leading_colon,
+                        vis,
+                    ));
                 }
                 handled_sub = true;
                 break;
@@ -2180,7 +2203,17 @@ fn parse_use_tree(
                         }
                     }
                 }
-                parse_use_tree(toks, k + 1, close, &path, out, scope, vis);
+                parse_use_tree(
+                    toks,
+                    k + 1,
+                    close,
+                    &path,
+                    branch_leading_colon,
+                    out,
+                    scope,
+                    cfg_gated,
+                    vis,
+                );
                 handled_sub = true;
                 break;
             }
@@ -2214,6 +2247,8 @@ fn parse_use_tree(
                                     target,
                                     roots: path.clone(),
                                     scope,
+                                    cfg_gated,
+                                    leading_colon: branch_leading_colon,
                                     vis,
                                 });
                         }
@@ -2250,11 +2285,69 @@ fn parse_use_tree(
                     target,
                     roots: path,
                     scope,
+                    cfg_gated,
+                    leading_colon: branch_leading_colon,
                     vis,
                 });
             }
         }
     }
+}
+
+/// 아이템 토큰(`use`/`mod`) 바로 앞(가시성 `pub` / `pub(...)` 건너뜀)에 붙은
+/// 속성 중 `#[cfg(...)]` / `#[cfg_attr(...)]` 가 있는지 본다. cfg 가 꺼진
+/// 빌드에서는 해당 아이템 자체가 사라지므로 별칭·글로브·모듈 분기를
+/// 확정 근거로 쓰면 안 된다(fail-closed, 합집합 추적).
+fn item_is_cfg_gated(toks: &[RustTok<'_>], item_idx: usize) -> bool {
+    let mut j = item_idx;
+    // 가시성 건너뛰기: `pub use`, `pub(crate) use` 등.
+    if j >= 1 && toks[j - 1].is_punct(")") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct(")") {
+                depth += 1;
+            } else if toks[k].is_punct("(") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k >= 1 && toks[k - 1].is_ident("pub") {
+            j = k - 1;
+        }
+    } else if j >= 1 && toks[j - 1].is_ident("pub") {
+        j -= 1;
+    }
+    // 연속된 `#[...]` 속성 그룹을 거꾸로 훑는다.
+    while j >= 1 && toks[j - 1].is_punct("]") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct("]") {
+                depth += 1;
+            } else if toks[k].is_punct("[") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k == 0 || !toks[k - 1].is_punct("#") {
+            break;
+        }
+        if toks
+            .get(k + 1)
+            .is_some_and(|t| t.is_ident("cfg") || t.is_ident("cfg_attr"))
+        {
+            return true;
+        }
+        j = k - 1;
+    }
+    false
 }
 
 fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
@@ -2299,7 +2392,17 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
             }
             if k > tree_start {
                 let vis = extract_use_vis(toks, i);
-                parse_use_tree(toks, tree_start, k, &[], &mut out, scope, vis);
+                parse_use_tree(
+                    toks,
+                    tree_start,
+                    k,
+                    &[],
+                    false,
+                    &mut out,
+                    scope,
+                    item_is_cfg_gated(toks, i),
+                    vis,
+                );
             }
             i = (k + 1).min(toks.len());
             continue;
@@ -2314,6 +2417,9 @@ struct RustBlockScopes {
     enclosing_block: Vec<usize>,
     /// 여는 `{` 토큰 인덱스가 인라인 `mod name { ... }` 블록이면 모듈 이름, 아니면 `None`.
     mod_block_name: Vec<Option<String>>,
+    /// 여는 `{` 토큰 인덱스가 `#[cfg(...)] mod name { ... }` 분기인지 여부.
+    /// cfg 분기 모듈은 다른 분기와 합집합으로 추적하고 확정 근거로 쓰지 않는다.
+    mod_block_cfg_gated: Vec<bool>,
     /// 각 토큰이 속한 가장 안쪽 인라인 `mod` 블록의 여는 `{` 인덱스(파일 루트 모듈은 `usize::MAX`).
     enclosing_mod: Vec<usize>,
 }
@@ -2332,6 +2438,7 @@ fn inline_mod_open_brace_name<'a>(toks: &[RustTok<'a>], open_idx: usize) -> Opti
 fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
     let mut enclosing_block = vec![usize::MAX; toks.len()];
     let mut mod_block_name = vec![None; toks.len()];
+    let mut mod_block_cfg_gated = vec![false; toks.len()];
     let mut enclosing_mod = vec![usize::MAX; toks.len()];
     let mut block_stack: Vec<usize> = Vec::new();
     let mut mod_stack: Vec<usize> = Vec::new();
@@ -2348,6 +2455,8 @@ fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
         if t.is_punct("{") {
             if let Some(mname) = inline_mod_open_brace_name(toks, i) {
                 mod_block_name[i] = Some(mname.to_string());
+                // `mod` 토큰은 여는 `{` 두 칸 앞(`mod name {`)이다.
+                mod_block_cfg_gated[i] = item_is_cfg_gated(toks, i - 2);
                 mod_stack.push(i);
             }
             block_stack.push(i);
@@ -2356,6 +2465,7 @@ fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
     RustBlockScopes {
         enclosing_block,
         mod_block_name,
+        mod_block_cfg_gated,
         enclosing_mod,
     }
 }
@@ -2427,8 +2537,10 @@ fn vis_access(
 }
 
 type ViewerLca = usize;
-type ResolvedAliasHit<'a> = (&'a UseAliasTarget, bool, ViewerLca);
-type ReexportDoneSet = std::collections::BTreeSet<(usize, bool, ViewerLca)>;
+/// `(별칭, plain 후보 억제 허용, cfg 불확실 여부, 누적 뷰어 LCA)` — cfg 축(#1135)과
+/// 가시성 뷰어 축(#1125)을 한 히트에 합집합으로 싣는다. cfg 불확실 히트는 억제 근거가 아니다.
+type ResolvedAliasHit<'a> = (&'a UseAliasTarget, bool, bool, ViewerLca);
+type ReexportDoneSet = std::collections::BTreeSet<(usize, bool, ViewerLca, bool)>;
 const MAX_REEXPORT_VISIT_STATES: usize = 4096;
 
 /// 두 인라인 모듈(`usize::MAX` = 크레이트 루트, 그 외에는 여는 `{` 토큰 인덱스)의
@@ -2481,6 +2593,17 @@ fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, cand_scop
     }
 }
 
+/// 모듈 후보 목록을 모듈별로 합친다. 같은 모듈에 확정 경로와 불확실 경로가
+/// 함께 닿으면 확정 경로가 있으므로 불확실 표시를 내린다.
+fn dedup_mod_candidates(cands: Vec<(usize, bool)>) -> Vec<(usize, bool)> {
+    let mut by_mod: BTreeMap<usize, bool> = BTreeMap::new();
+    for (m, uncertain) in cands {
+        let entry = by_mod.entry(m).or_insert(uncertain);
+        *entry = *entry && uncertain;
+    }
+    by_mod.into_iter().collect()
+}
+
 /// `origin_scope` 에서 `cand_scope` 까지 바깥쪽으로 거슬러 올라가는 거리(0 = 같은 스코프).
 /// 블록 체인 밖에 있으면 `None` 이다. 거리가 작을수록 안쪽 스코프라 섀도잉 우선순위가 높다.
 fn scope_distance(scopes: &RustBlockScopes, origin_scope: usize, cand_scope: usize) -> Option<usize> {
@@ -2498,22 +2621,22 @@ fn scope_distance(scopes: &RustBlockScopes, origin_scope: usize, cand_scope: usi
     }
 }
 
-/// 경로 세그먼트를 인라인 모듈로 해소한다. 자식 `mod` 뿐 아니라 모듈 별칭
-/// (`use a as m;`, `pub use crate::real as b;`, `{self as b}`)과 글로브 재수출이
-/// 들여온 모듈 별칭도 따라간다(#1125 BLK-2). `origin_scope` 는 경로가 쓰인 블록으로,
-/// 블록 로컬 별칭은 그 체인에서 보일 때만 쓰고 형제 블록 별칭은 끌어오지 않는다.
-/// 해소 실패는 호출자가 해석 불가 글로브로 fail-closed 처리한다.
-/// 반환값 둘째는 재귀 상한(256) 절단으로 해소에 실패했는지 여부다. 상한 절단은
-/// 실제 대상을 알 수 없으므로 호출자가 과잉무효화로 떨어뜨려야 하며, 단순 외부
-/// 경로 해소 실패와 구분한다(#1125 재검증 A NB-1). 다른 후보로 해소에 성공하면
-/// 탐색 중 상한에 닿았더라도 절단으로 보고하지 않는다.
+/// 인라인 모듈 경로를 해소한다. 반환값은 `((모듈 여는 `{` 인덱스, 불확실 여부) 목록,
+/// 상한 절단 여부)`다. cfg 분기 인라인 `mod` 정의가 여럿이면 첫 분기만 고르지 않고
+/// 전부 합집합으로 반환한다 — 한쪽만 보면 다른 분기의 실제 피호출 변경을
+/// 놓치는 과소무효화가 된다(#1135 재검증 B BLK-1). 후보가 여럿이거나
+/// cfg 게이트 분기·별칭·글로브를 경유하면 불확실로 표시해 확정·억제
+/// 근거로 쓰지 않는다(fail-closed). 단, 블록 로컬 별칭처럼 더 안쪽 스코프의
+/// 명시 후보가 있으면 바깥 후보를 섀도잉하므로 가장 안쪽 거리 후보만 남긴다(#1128 BLK-1).
+/// 재귀 상한(256) 절단으로 해소에 실패하면 둘째 값을 참으로 돌려 호출자가
+/// 과잉무효화로 떨어뜨리게 한다(#1125 재검증 A NB-1).
 fn resolve_inline_mod_path(
     scopes: &RustBlockScopes,
     from_mod: usize,
     segs: &[String],
     use_index: &RustUseIndex,
     origin_scope: usize,
-) -> (Option<usize>, bool) {
+) -> (Vec<(usize, bool)>, bool) {
     let mut visited: std::collections::BTreeSet<(usize, String)> = std::collections::BTreeSet::new();
     let mut cap_hit = false;
     let resolved = resolve_inline_mod_path_inner(
@@ -2525,7 +2648,8 @@ fn resolve_inline_mod_path(
         &mut visited,
         &mut cap_hit,
     );
-    (resolved, resolved.is_none() && cap_hit)
+    let truncated = cap_hit && resolved.is_empty();
+    (resolved, truncated)
 }
 
 fn resolve_inline_mod_path_inner(
@@ -2536,26 +2660,26 @@ fn resolve_inline_mod_path_inner(
     origin_scope: usize,
     visited: &mut std::collections::BTreeSet<(usize, String)>,
     cap_hit: &mut bool,
-) -> Option<usize> {
+) -> Vec<(usize, bool)> {
     if segs.is_empty() {
-        return Some(from_mod);
+        return vec![(from_mod, false)];
     }
     if *cap_hit {
         // 이미 상한 절단이 확정된 해소에서는 후보·글로브 폴백을 더 탐색하지 않는다.
         // 절단 뒤 폴백 재탐색은 깊이에 대해 지수적으로 번질 수 있고, 어차피
         // 호출자가 과잉무효화로 떨어뜨리므로 정밀도 손실도 그 방향뿐이다.
-        return None;
+        return Vec::new();
     }
     // 별칭 체인이 비정상적으로 길면 스택 오버플로 대신 상한 절단으로 표시하고
     // 해석 불가로 떨어뜨린다(NB-1). 절단 여부는 호출자가 과잉무효화에 쓴다.
     if visited.len() >= 256 {
         *cap_hit = true;
-        return None;
+        return Vec::new();
     }
-    let mut cur_mod = from_mod;
+    let mut cur_mods: Vec<(usize, bool)> = vec![(from_mod, false)];
     let mut start_idx = 0usize;
     if segs[0] == "crate" {
-        cur_mod = usize::MAX;
+        cur_mods = vec![(usize::MAX, false)];
         start_idx = 1;
     } else if segs[0] == "self" {
         start_idx = 1;
@@ -2568,45 +2692,66 @@ fn resolve_inline_mod_path_inner(
         let allow_block_candidates = start_idx == 0 && seg_idx == 0;
         if seg == "self" {
             continue;
-        } else if seg == "super" {
-            if cur_mod == usize::MAX {
-                return None;
+        }
+        if seg == "super" {
+            let mut next = Vec::new();
+            for (cur_mod, uncertain) in cur_mods {
+                if cur_mod != usize::MAX {
+                    next.push((scopes.enclosing_mod[cur_mod], uncertain));
+                }
             }
-            cur_mod = scopes.enclosing_mod[cur_mod];
-        } else {
-            // 명시 후보(자식 `mod` + 모듈 별칭 `use ... as seg;`, #1087 BLK-2)를 모두 모아
-            // 가장 안쪽 스코프가 이기게 한다(#1128 BLK-1). 블록 로컬 별칭은 바깥 모듈
-            // 별칭과 자식 `mod` 를 섀도잉하므로 선언 순서·자식 우선으로 먼저 해소하면
-            // 실제 피호출 본문 변경이 서명을 회전시키지 못하는 과소무효화가 된다.
-            // 모듈 스코프 별칭뿐 아니라 경로가 쓰인 블록 체인에서 보이는 블록 로컬 별칭도
-            // 포함하고, `{self as seg}` 처럼 말미 `self` 로 끝나는 별칭은 `self` 를 떼어
-            // 앞 경로가 가리키는 모듈로 해소한다. 형제 블록의 동명 별칭은 보이지 않으므로
-            // 끌어오지 않는다(잘못 해소하면 해석 불가 글로브의 fail-closed 보다 나쁘다).
-            // 해소되지 않는 후보(값 이름공간 전용 별칭 등)는 모듈 후보가 아니므로 건너뛰고,
-            // 같은 우선순위에서 서로 다른 대상으로 해소되면 모호하므로 `None` 으로
-            // degrade 한다(fail-closed, 과잉무효화 방향).
-            let mut explicit: Vec<(usize, usize)> = Vec::new();
-            if let Some(child) = scopes
+            if next.is_empty() {
+                return Vec::new();
+            }
+            cur_mods = dedup_mod_candidates(next);
+            continue;
+        }
+        let mut next: Vec<(usize, bool)> = Vec::new();
+        for (cur_mod, cur_uncertain) in &cur_mods {
+            let cur_mod = *cur_mod;
+            let cur_uncertain = *cur_uncertain;
+            let explicit_before = next.len();
+            // 명시 후보(자식 `mod` + 모듈 별칭)를 (스코프 거리, 모듈, 불확실) 로 모은다.
+            let mut explicit: Vec<(usize, usize, bool)> = Vec::new();
+            // 자식 `mod` 정의 전부(cfg 분기 포함)를 합집합으로 모은다.
+            let children: Vec<usize> = scopes
                 .mod_block_name
                 .iter()
                 .enumerate()
-                .find(|&(open_i, name)| {
+                .filter(|&(open_i, name)| {
                     name.as_deref() == Some(seg.as_str())
                         && scopes.enclosing_mod[open_i] == cur_mod
                 })
                 .map(|(open_i, _)| open_i)
-            {
-                let dist = scope_distance(scopes, origin_scope, cur_mod).unwrap_or(usize::MAX);
-                explicit.push((dist, child));
+                .collect();
+            let child_dist = scope_distance(scopes, origin_scope, cur_mod).unwrap_or(usize::MAX);
+            let mut explicit_uncertain = children.len() > 1;
+            for child in &children {
+                explicit_uncertain = explicit_uncertain || scopes.mod_block_cfg_gated[*child];
+                explicit.push((
+                    child_dist,
+                    *child,
+                    cur_uncertain
+                        || children.len() > 1
+                        || scopes.mod_block_cfg_gated[*child],
+                ));
             }
+            // 모듈 별칭(`use ... as seg;`)도 명시 후보로 합집합에 넣는다.
+            // cfg 분기 `mod` 와 cfg 모듈 별칭이 서로를 대체하는 형태를
+            // 한쪽만 보면 다른 분기의 피호출을 놓친다. 선행 `::` 별칭은
+            // 외부 크레이트 모듈이라 로컬로 해소하지 않는다.
+            // 블록 로컬 별칭은 접두사 없는 상대 경로의 첫 세그먼트에서만
+            // 적용된다(#1128 BLK-2). 형제 블록의 동명 별칭은 끌어오지 않는다.
             if !visited.contains(&(cur_mod, seg.clone())) {
                 if let Some(cands) = use_index.aliases.get(seg.as_str()) {
                     for cand in cands.iter().filter(|cand| {
-                        cand.scope == cur_mod
-                            || (allow_block_candidates
-                                && scope_mod(scopes, cand.scope) == cur_mod
-                                && scope_chain_contains(scopes, origin_scope, cand.scope))
+                        !cand.leading_colon
+                            && (cand.scope == cur_mod
+                                || (allow_block_candidates
+                                    && scope_mod(scopes, cand.scope) == cur_mod
+                                    && scope_chain_contains(scopes, origin_scope, cand.scope)))
                     }) {
+                        explicit_uncertain = explicit_uncertain || cand.cfg_gated;
                         let mut end = cand.roots.len();
                         while end > 0 && cand.roots[end - 1] == "self" {
                             end -= 1;
@@ -2615,7 +2760,7 @@ fn resolve_inline_mod_path_inner(
                         visited.insert((cur_mod, seg.clone()));
                         let resolved = if eff.is_empty() {
                             // `use self as seg;` — 별칭이 선언된 모듈 자체를 가리킨다.
-                            Some(scope_mod(scopes, cand.scope))
+                            vec![(scope_mod(scopes, cand.scope), false)]
                         } else {
                             resolve_inline_mod_path_inner(
                                 scopes,
@@ -2628,42 +2773,52 @@ fn resolve_inline_mod_path_inner(
                             )
                         };
                         visited.remove(&(cur_mod, seg.clone()));
-                        if let Some(target) = resolved {
-                            let dist = scope_distance(scopes, origin_scope, cand.scope)
-                                .unwrap_or(usize::MAX);
-                            explicit.push((dist, target));
+                        let cand_dist =
+                            scope_distance(scopes, origin_scope, cand.scope).unwrap_or(usize::MAX);
+                        for (target, uncertain) in resolved {
+                            explicit.push((
+                                cand_dist,
+                                target,
+                                cur_uncertain || uncertain || cand.cfg_gated,
+                            ));
                         }
                     }
                 }
             }
+            // 가장 안쪽 스코프의 명시 후보만 남긴다(블록 로컬 별칭 섀도잉, #1128 BLK-1).
+            // 같은 거리 후보(cfg 분기 등)는 합집합으로 유지하고 불확실로 표시한다.
             if !explicit.is_empty() {
-                let best_dist = explicit.iter().map(|(dist, _)| *dist).min().unwrap();
-                let mut targets = explicit
-                    .iter()
-                    .filter(|(dist, _)| *dist == best_dist)
-                    .map(|(_, target)| *target);
-                let target = targets.next().unwrap();
-                if targets.any(|other| other != target) {
-                    return None;
+                let best_dist = explicit.iter().map(|(dist, _, _)| *dist).min().unwrap();
+                let kept: Vec<(usize, bool)> = explicit
+                    .into_iter()
+                    .filter(|(dist, _, _)| *dist == best_dist)
+                    .map(|(_, target, uncertain)| (target, uncertain))
+                    .collect();
+                if kept.len() > 1 {
+                    explicit_uncertain = true;
                 }
-                cur_mod = target;
-                continue;
+                next.extend(kept);
             }
-            // 글로브 재수출(`pub use crate::x::*;`)이 들여온 모듈 별칭도 따라간다(#1087 BLK-2).
-            // 예: `mod a { pub use crate::x::*; }` + `mod x { pub use crate::real as b; }`
-            // 에서 `crate::a::b` 는 `real` 로 해소돼야 한다.
-            let mut glob_target = None;
-            if !visited.contains(&(cur_mod, seg.clone())) {
+            // 글로브 재수출(`pub use crate::x::*;`)이 들여온 모듈 별칭도
+            // 따라간다(#1087 BLK-2). 명시 후보가 확정적이면 글로브 후보는
+            // 명시 이름에 가려지므로 끌어오지 않고, 명시 후보가 없거나
+            // cfg 분기로 불확실할 때만 합집합에 넣는다.
+            if (next.len() == explicit_before || explicit_uncertain)
+                && !visited.contains(&(cur_mod, seg.clone()))
+            {
                 visited.insert((cur_mod, seg.clone()));
-                for (g_scope, g_path, _) in &use_index.scoped_globs {
-                    if *g_scope != cur_mod
-                        && !(allow_block_candidates
-                            && scope_mod(scopes, *g_scope) == cur_mod
-                            && scope_chain_contains(scopes, origin_scope, *g_scope))
+                for (g_scope, g_path, g_cfg, g_leading, _) in &use_index.scoped_globs {
+                    // 선행 `::` 글로브는 외부 크레이트 모듈이라 로컬 모듈 별칭을
+                    // 들여오지 않는다(nb1: 글로브 체인 leading_colon 전파).
+                    if *g_leading
+                        || (*g_scope != cur_mod
+                            && !(allow_block_candidates
+                                && scope_mod(scopes, *g_scope) == cur_mod
+                                && scope_chain_contains(scopes, origin_scope, *g_scope)))
                     {
                         continue;
                     }
-                    let Some(gm) = resolve_inline_mod_path_inner(
+                    let glob_mods = resolve_inline_mod_path_inner(
                         scopes,
                         scope_mod(scopes, *g_scope),
                         g_path,
@@ -2671,28 +2826,42 @@ fn resolve_inline_mod_path_inner(
                         *g_scope,
                         visited,
                         cap_hit,
-                    ) else {
-                        continue;
-                    };
-                    if let Some(target) = resolve_inline_mod_path_inner(
-                        scopes,
-                        gm,
-                        std::slice::from_ref(seg),
-                        use_index,
-                        gm,
-                        visited,
-                        cap_hit,
-                    ) {
-                        glob_target = Some(target);
-                        break;
+                    );
+                    for (gm, gm_uncertain) in glob_mods {
+                        let targets = resolve_inline_mod_path_inner(
+                            scopes,
+                            gm,
+                            std::slice::from_ref(seg),
+                            use_index,
+                            gm,
+                            visited,
+                            cap_hit,
+                        );
+                        for (target, uncertain) in targets {
+                            next.push((
+                                target,
+                                cur_uncertain || uncertain || gm_uncertain || *g_cfg,
+                            ));
+                        }
                     }
                 }
                 visited.remove(&(cur_mod, seg.clone()));
             }
-            cur_mod = glob_target?;
         }
+        if next.is_empty() {
+            return Vec::new();
+        }
+        let mut deduped = dedup_mod_candidates(next);
+        if deduped.len() > 1 {
+            // 서로 다른 모듈 후보가 공존하면 어느 빌드에서 어느 쪽이
+            // 실제인지를 파일만으로 확정할 수 없으므로 전부 불확실이다.
+            for (_, uncertain) in &mut deduped {
+                *uncertain = true;
+            }
+        }
+        cur_mods = deduped;
     }
-    Some(cur_mod)
+    cur_mods
 }
 
 /// 인라인 모듈 `start_mod` 가(직접 또는 `pub use ...::*;` 글로브 재수출 체인을 거쳐)
@@ -2707,6 +2876,7 @@ fn resolve_inline_mod_path_inner(
 fn resolve_item_in_inline_mod<'a>(
     start_mod: usize,
     viewer_lca: ViewerLca,
+    cfg_uncertain: bool,
     item_name: &str,
     allow_suppress: bool,
     scopes: &RustBlockScopes,
@@ -2716,23 +2886,24 @@ fn resolve_item_in_inline_mod<'a>(
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut ReexportDoneSet,
 ) -> (bool, bool, bool, bool, bool, bool) {
-    // (탐색 대상 모듈, 최종 수입자부터 그 모듈 아이템을 수입하는 시점까지 누적된 뷰어 모듈들의 LCA, 경로상 가시성 불확실 여부)
-    let mut queue: std::collections::VecDeque<(usize, ViewerLca, bool)> =
+    // (탐색 대상 모듈, 누적 뷰어 LCA, 경로상 가시성 불확실 여부, 경로상 cfg 불확실 여부).
+    // cfg 축과 가시성 축을 분리해 어느 한쪽이 불확실하면 확정·억제 근거로 쓰지 않는다.
+    let mut queue: std::collections::VecDeque<(usize, ViewerLca, bool, bool)> =
         std::collections::VecDeque::new();
-    let mut visited_mods: std::collections::BTreeSet<(usize, ViewerLca, bool)> =
+    let mut visited_mods: std::collections::BTreeSet<(usize, ViewerLca, bool, bool)> =
         std::collections::BTreeSet::new();
-    visited_mods.insert((start_mod, viewer_lca, false));
-    queue.push_back((start_mod, viewer_lca, false));
+    visited_mods.insert((start_mod, viewer_lca, false, cfg_uncertain));
+    queue.push_back((start_mod, viewer_lca, false, cfg_uncertain));
 
     let mut matched_any = false;
     let mut found_local_free = false;
     let mut found_val_free = false;
     let mut found_unresolvable_glob = false;
     let mut found_value_ctor = false;
-    let mut found_truncated = false;
     let mut branch_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
+    let mut found_truncated = false;
 
-    'bfs: while let Some((m, viewers_at_m, path_uncertain)) = queue.pop_front() {
+    'bfs: while let Some((m, viewers_at_m, path_uncertain, path_cfg)) = queue.pop_front() {
         let mut m_has_any_free = false;
         let mut m_has_val_free = false;
         let mut m_uncertain_free = false;
@@ -2747,7 +2918,7 @@ fn resolve_item_in_inline_mod<'a>(
                 VisAccess::Definite => {
                     m_has_any_free = true;
                     if matches!(d.kind, "fn" | "const" | "static") {
-                        if path_uncertain {
+                        if path_uncertain || path_cfg {
                             m_uncertain_free = true;
                         } else {
                             m_has_val_free = true;
@@ -2760,7 +2931,7 @@ fn resolve_item_in_inline_mod<'a>(
                 }
             }
         }
-        if path_uncertain && m_has_any_free {
+        if (path_uncertain || path_cfg) && m_has_any_free {
             m_uncertain_free = true;
         }
         let mod_aliases: Vec<(&'a UseAliasTarget, VisAccess)> = use_index
@@ -2776,12 +2947,22 @@ fn resolve_item_in_inline_mod<'a>(
             .unwrap_or_default();
         let definite_aliases: Vec<&'a UseAliasTarget> = mod_aliases
             .iter()
-            .filter(|(_, access)| !path_uncertain && matches!(access, VisAccess::Definite))
+            .filter(|(ut, access)| {
+                !path_uncertain
+                    && !path_cfg
+                    && !ut.cfg_gated
+                    && matches!(access, VisAccess::Definite)
+            })
             .map(|(ut, _)| *ut)
             .collect();
         let uncertain_aliases: Vec<&'a UseAliasTarget> = mod_aliases
             .iter()
-            .filter(|(_, access)| path_uncertain || matches!(access, VisAccess::Uncertain))
+            .filter(|(ut, access)| {
+                path_uncertain
+                    || path_cfg
+                    || ut.cfg_gated
+                    || matches!(access, VisAccess::Uncertain)
+            })
             .map(|(ut, _)| *ut)
             .collect();
 
@@ -2815,7 +2996,7 @@ fn resolve_item_in_inline_mod<'a>(
                     .val_vis
                     .map(|val_vis| vis_access_for_viewers(val_vis, scopes, m, viewers_at_m))
                 {
-                    Some(VisAccess::Definite) if !path_uncertain => true,
+                    Some(VisAccess::Definite) if !path_uncertain && !path_cfg => true,
                     Some(VisAccess::Definite | VisAccess::Uncertain) => {
                         ctor_uncertain = true;
                         false
@@ -2834,6 +3015,7 @@ fn resolve_item_in_inline_mod<'a>(
                     next_ut,
                     allow_suppress && !m_has_any_free,
                     viewers_at_m,
+                    path_cfg,
                     scopes,
                     use_index,
                     defs,
@@ -2855,6 +3037,7 @@ fn resolve_item_in_inline_mod<'a>(
                     next_ut,
                     false,
                     viewers_at_m,
+                    path_cfg,
                     scopes,
                     use_index,
                     defs,
@@ -2887,7 +3070,7 @@ fn resolve_item_in_inline_mod<'a>(
             found_local_free = true;
             found_unresolvable_glob = true;
         }
-        for (g_scope, g_path, g_vis) in &use_index.scoped_globs {
+        for (g_scope, g_path, g_cfg, g_leading, g_vis) in &use_index.scoped_globs {
             if *g_scope != m {
                 continue;
             }
@@ -2897,24 +3080,35 @@ fn resolve_item_in_inline_mod<'a>(
             if matches!(g_access, VisAccess::None) {
                 continue;
             }
+            if *g_leading {
+                // 선행 `::` 글로브는 외부 크레이트 모듈이라 로컬로 해소할 수 없다.
+                // 동명 로컬 모듈로 따라가면 실제 피호출을 놓치므로 해석 불가로
+                // 떨어뜨린다(nb1: 글로브 체인 leading_colon 전파, fail-closed).
+                found_unresolvable_glob = true;
+                continue;
+            }
             let next_uncertain = path_uncertain || matches!(g_access, VisAccess::Uncertain);
-            let (nm_opt, cap_truncated) =
+            let next_cfg = path_cfg || *g_cfg;
+            // cfg 분기 모듈이 여럿이면 전부 합집합으로 탐색한다(#1135).
+            let (next_mods, cap_truncated) =
                 resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope);
-            if let Some(nm) = nm_opt {
+            if next_mods.is_empty() {
+                found_unresolvable_glob = true;
+                if cap_truncated {
+                    found_truncated = true;
+                }
+            }
+            for (nm, nm_uncertain) in next_mods {
                 let next_viewers = mod_lca(scopes, viewers_at_m, m);
-                if visited_mods.insert((nm, next_viewers, next_uncertain)) {
+                let nm_cfg = next_cfg || nm_uncertain;
+                if visited_mods.insert((nm, next_viewers, next_uncertain, nm_cfg)) {
                     if visited_mods.len() > MAX_REEXPORT_VISIT_STATES {
                         found_unresolvable_glob = true;
                         found_truncated = true;
                         queue.clear();
                         break 'bfs;
                     }
-                    queue.push_back((nm, next_viewers, next_uncertain));
-                }
-            } else {
-                found_unresolvable_glob = true;
-                if cap_truncated {
-                    found_truncated = true;
+                    queue.push_back((nm, next_viewers, next_uncertain, nm_cfg));
                 }
             }
         }
@@ -2922,8 +3116,8 @@ fn resolve_item_in_inline_mod<'a>(
 
     if matched_any {
         let mask_sup = allow_suppress && !found_local_free && !found_unresolvable_glob;
-        for (bt, sup, bt_viewers) in branch_targets {
-            out.push((bt, sup && mask_sup, bt_viewers));
+        for (bt, sup, cfg_u, bt_viewers) in branch_targets {
+            out.push((bt, sup && mask_sup && !cfg_u, cfg_u, bt_viewers));
         }
     }
 
@@ -2942,6 +3136,7 @@ fn follow_reexported_alias<'a>(
     ut: &'a UseAliasTarget,
     allow_suppress: bool,
     viewer_lca: ViewerLca,
+    cfg_uncertain: bool,
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
@@ -2952,21 +3147,23 @@ fn follow_reexported_alias<'a>(
     let ut_ptr = std::ptr::from_ref(ut) as usize;
     let from_mod = scope_mod(scopes, ut.scope);
     let next_viewers = mod_lca(scopes, viewer_lca, from_mod);
+    // cfg 문맥(경유 글로브·모듈 분기)과 이 별칭 자체의 cfg 게이트를 합친다.
+    let effective_cfg = cfg_uncertain || ut.cfg_gated;
     if in_stack.len() >= 256 || done.len() >= MAX_REEXPORT_VISIT_STATES {
         // 깊이 절단 제거(#1076 BLK-3) 뒤 재귀·방문 상태 상한이 없으면 수천 단 체인이나
         // 병적 그래프에서 과도한 탐색이 일어날 수 있다. 상한 초과 시 중간 별칭 후보만
         // 남기면 이름이 바뀐 실제 피호출 변경이 회전하지 않으므로(#1125 재검증 A NB-1,
         // 2회차 NB-1), 절단 신호를 올려 호출자가 로컬 정의 전량을 후보로 남기는
         // 과잉무효화로 떨어뜨리게 한다(fail-closed).
-        out.push((ut, false, next_viewers));
+        out.push((ut, false, effective_cfg, next_viewers));
         return (true, true);
     }
     if in_stack.contains(&ut_ptr) {
         // 순환 재수출도 실제 대상을 알 수 없는 절단으로 취급해 과잉무효화로 떨어뜨린다(fail-closed, #1076 BLK-3).
-        out.push((ut, false, next_viewers));
+        out.push((ut, false, effective_cfg, next_viewers));
         return (true, true);
     }
-    let key = (ut_ptr, allow_suppress, next_viewers);
+    let key = (ut_ptr, allow_suppress, next_viewers, effective_cfg);
     if done.contains(&key) {
         return (false, false);
     }
@@ -2977,32 +3174,57 @@ fn follow_reexported_alias<'a>(
     } else {
         &ut.roots[..]
     };
-    if effective_roots.len() >= 2 {
-        let (target_mod_opt, cap_truncated) = resolve_inline_mod_path(
+    // 선행 `::` 별칭은 외부 크레이트 경로라 동명 로컬 모듈로 따라가지 않는다(nb1).
+    if effective_roots.len() >= 2 && !ut.leading_colon {
+        let (target_mods, cap_truncated) = resolve_inline_mod_path(
             scopes,
             from_mod,
             &effective_roots[..effective_roots.len() - 1],
             use_index,
             ut.scope,
         );
-        if let Some(target_mod) = target_mod_opt {
+        if !target_mods.is_empty() {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
-            let (matched, found_local_free, _, found_unres_glob, _, found_truncated) =
-                resolve_item_in_inline_mod(
+            let mut inner_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
+            // cfg 분기 모듈이 여럿이면 전부 탐색해 합집합으로 모은다.
+            let mut matched = false;
+            let mut found_local_free = false;
+            let mut found_unres_glob = false;
+            let mut found_truncated = false;
+            for (target_mod, mod_uncertain) in target_mods {
+                let mut branch_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
+                let (m_hit, m_free, _, m_unres, _, m_truncated) = resolve_item_in_inline_mod(
                     target_mod,
                     next_viewers,
+                    effective_cfg || mod_uncertain,
                     item_name,
                     allow_suppress,
                     scopes,
                     use_index,
                     defs,
-                    out,
+                    &mut branch_targets,
                     in_stack,
                     done,
                 );
+                matched = matched || m_hit;
+                found_local_free = found_local_free || m_free;
+                found_unres_glob = found_unres_glob || m_unres;
+                found_truncated = found_truncated || m_truncated;
+                // 이 별칭 자체가 cfg 게이트거나 cfg 분기 모듈 경유면
+                // 경유해 얻은 대상도 전부 불확실하다.
+                inner_targets.extend(branch_targets.into_iter().map(|(bt, sup, cfg_u, vw)| {
+                    (
+                        bt,
+                        sup && !cfg_u,
+                        cfg_u || effective_cfg || mod_uncertain,
+                        vw,
+                    )
+                }));
+            }
+            out.extend(inner_targets);
             if matched {
                 if found_local_free || found_unres_glob || found_truncated {
-                    out.push((ut, false, next_viewers));
+                    out.push((ut, false, effective_cfg, next_viewers));
                 }
                 in_stack.remove(&ut_ptr);
                 if !found_unres_glob {
@@ -3010,7 +3232,12 @@ fn follow_reexported_alias<'a>(
                 }
                 return (found_unres_glob, found_truncated);
             }
-            out.push((ut, allow_suppress && !found_unres_glob, next_viewers));
+            out.push((
+                ut,
+                allow_suppress && !found_unres_glob && !effective_cfg,
+                effective_cfg,
+                next_viewers,
+            ));
             in_stack.remove(&ut_ptr);
             if !found_unres_glob {
                 done.insert(key);
@@ -3019,13 +3246,13 @@ fn follow_reexported_alias<'a>(
         }
         if cap_truncated {
             // 모듈 별칭 체인 상한 절단: 실제 대상을 알 수 없어 과잉무효화로 떨어뜨린다.
-            out.push((ut, false, next_viewers));
+            out.push((ut, false, effective_cfg, next_viewers));
             in_stack.remove(&ut_ptr);
             return (true, true);
         }
     }
 
-    out.push((ut, allow_suppress, next_viewers));
+    out.push((ut, allow_suppress && !effective_cfg, effective_cfg, next_viewers));
     in_stack.remove(&ut_ptr);
     done.insert(key);
     (false, false)
@@ -3049,9 +3276,11 @@ fn targets_are_only_local_pure_types(
                 .iter()
                 .any(|m| m.as_deref() == Some(s))
     };
-    targets.iter().all(|(ut, _, _)| {
-        let rooted_locally = ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
-            || ut.roots.first().is_some_and(|r| is_known_local_mod(r));
+    targets.iter().all(|(ut, _, _, _)| {
+        // 선행 `::` 별칭은 동명 로컬 타입을 가리키지 않는다(nb1).
+        let rooted_locally = !ut.leading_colon
+            && (ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
+                || ut.roots.first().is_some_and(|r| is_known_local_mod(r)));
         let mut saw_def = false;
         let all_pure_type = defs
             .iter()
@@ -3079,36 +3308,112 @@ fn alias_definitely_binds_value(
     use_index: &RustUseIndex,
     defs: &[RustDef],
 ) -> bool {
-    if ut.roots.last().map(String::as_str) == Some("self") || ut.roots.len() < 2 {
+    if ut.cfg_gated {
+        // cfg 가 꺼진 빌드에서는 별칭 자체가 없으므로 값 바인딩을 확정하지 않는다.
         return false;
     }
-    if let (Some(target_mod), _) = resolve_inline_mod_path(
-        scopes,
-        scope_mod(scopes, ut.scope),
-        &ut.roots[..ut.roots.len() - 1],
-        use_index,
-        ut.scope,
-    ) {
-        let all_viewers = mod_lca(scopes, viewer_lca, scope_mod(scopes, ut.scope));
-        return defs.iter().any(|d| {
-            d.owner_types.is_empty()
-                && d.owner_traits.is_empty()
-                && d.name == ut.target
-                && scopes.enclosing_block[d.start] == target_mod
-                && d.val_vis.is_some_and(|val_vis| {
-                    vis_access_for_viewers(val_vis, scopes, target_mod, all_viewers)
-                        == VisAccess::Definite
-                })
-        });
+    if ut.roots.last().map(String::as_str) == Some("self") || ut.roots.len() < 2 {
+        // 모듈 별칭(`use ...::{self as x}`)은 값 이름공간을 바인딩하지 않는다.
+        return false;
     }
-    let first = ut.roots[0].as_str();
-    let shadowed_locally = scopes.mod_block_name.iter().enumerate().any(|(open_i, name)| {
-        name.as_deref() == Some(first) && scopes.enclosing_mod[open_i] == usize::MAX
-    }) || use_index.aliases.contains_key(first);
+    let eff = &ut.roots[..];
+    if !ut.leading_colon {
+        let (target_mods, cap_truncated) = resolve_inline_mod_path(
+            scopes,
+            scope_mod(scopes, ut.scope),
+            &eff[..eff.len() - 1],
+            use_index,
+            ut.scope,
+        );
+        if cap_truncated && target_mods.is_empty() {
+            // 상한 절단으로 실제 대상을 알 수 없으면 값 바인딩을 확정하지 않는다.
+            return false;
+        }
+        if !target_mods.is_empty() {
+            // cfg 분기 모듈이 여럿이면 모든 분기에, 누적 뷰어 전체에서 확실히
+            // 보이는 값 정의가 있을 때만 값 바인딩이 확정이다(#1135 합집합 +
+            // #1125 가시성). 한 분기라도 타입 전용·비가시이면 그 빌드/뷰어에서는
+            // 값 이름공간을 바인딩하지 않을 수 있다.
+            let all_viewers = mod_lca(scopes, viewer_lca, scope_mod(scopes, ut.scope));
+            return target_mods.iter().all(|(target_mod, _)| {
+                defs.iter().any(|d| {
+                    d.owner_types.is_empty()
+                        && d.owner_traits.is_empty()
+                        && d.name == ut.target
+                        && scopes.enclosing_block[d.start] == *target_mod
+                        && d.val_vis.is_some_and(|val_vis| {
+                            vis_access_for_viewers(val_vis, scopes, *target_mod, all_viewers)
+                                == VisAccess::Definite
+                        })
+                })
+            });
+        }
+    }
+    // 모듈 별칭 체인 확장(nb1): `use ::std::mem as a; use a::size_of as helper;`
+    // 처럼 첫 세그먼트(또는 `crate::` 뒤 세그먼트)가 모듈 별칭이면 그 별칭의
+    // 경로와 선행 `::` 여부를 전파해 허용목록을 판정한다. 후보가 여럿이거나
+    // cfg 게이트면 모호하므로 확장하지 않고 아래 섀도 판정으로 degrade 한다.
+    let mut expanded: Vec<String> = eff.to_vec();
+    let mut expanded_leading = ut.leading_colon;
+    for _ in 0..16 {
+        if expanded_leading {
+            break;
+        }
+        let seg_idx = usize::from(expanded.first().map(String::as_str) == Some("crate"));
+        let Some(seg) = expanded.get(seg_idx).cloned() else {
+            break;
+        };
+        if matches!(seg.as_str(), "crate" | "self" | "super" | "Self") {
+            break;
+        }
+        let Some(cands) = use_index.aliases.get(seg.as_str()) else {
+            break;
+        };
+        let visible: Vec<&UseAliasTarget> = cands
+            .iter()
+            .filter(|cand| {
+                if seg_idx == 1 {
+                    // `crate::a::...` 의 `a` 는 크레이트 루트 별칭이다.
+                    cand.scope == usize::MAX
+                } else {
+                    scope_mod(scopes, cand.scope) == scope_mod(scopes, ut.scope)
+                        || scope_chain_contains(scopes, ut.scope, cand.scope)
+                }
+            })
+            .collect();
+        if visible.len() != 1 || visible[0].cfg_gated {
+            break;
+        }
+        let cand = visible[0];
+        let mut base: Vec<String> = cand.roots.clone();
+        if base.last().map(String::as_str) == Some("self") {
+            base.pop();
+        }
+        if base.is_empty() {
+            break;
+        }
+        expanded_leading = cand.leading_colon;
+        let tail: Vec<String> = expanded[seg_idx + 1..].to_vec();
+        expanded = base;
+        expanded.extend(tail);
+    }
+    if expanded_leading {
+        // 선행 `::` 로 확장된 경로는 동명 로컬 모듈·별칭에 가려지지 않는다.
+        return is_known_external_value_path(&expanded);
+    }
+    let first = expanded[0].as_str();
+    let shadowed_locally = scopes
+        .mod_block_name
+        .iter()
+        .enumerate()
+        .any(|(open_i, name)| {
+            name.as_deref() == Some(first) && scopes.enclosing_mod[open_i] == usize::MAX
+        })
+        || use_index.aliases.contains_key(first);
     if shadowed_locally {
         return false;
     }
-    is_known_external_value_path(&ut.roots)
+        is_known_external_value_path(&expanded)
 }
 
 /// 별칭이 타입 전용이거나 값 바인딩이 증명되지 않아 모호한지 판정한다.
@@ -3172,8 +3477,8 @@ fn collect_active_use_targets<'a>(
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-) -> (Vec<(&'a UseAliasTarget, bool)>, bool) {
-    let mut out: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
+) -> (Vec<ResolvedAliasHit<'a>>, bool) {
+    let mut out: Vec<ResolvedAliasHit<'a>> = Vec::new();
     // 상한/순환 절단이 한 번이라도 일어나면 실제 피호출 이름을 알 수 없으므로
     // 호출자가 로컬 정의 전량을 후보로 남긴다(과잉무효화, #1125 재검증 A NB-1).
     let mut truncated = false;
@@ -3182,6 +3487,10 @@ fn collect_active_use_targets<'a>(
     let mut cur_scope = scopes.enclosing_block[idx];
 
     loop {
+        // 불확실한 직접 별칭의 억제 마스킹은 같은 스코프 글로브 탐색이 끝난 뒤
+        // 바깥 스코프부터 적용한다. 같은 스코프 글로브가 들여온 확정 외부 값
+        // 별칭(허용목록)까지 마스킹하면 음성 대조(죽은 동명 fn 억제)가 깨진다.
+        let mut mask_outer_after_scope = false;
         let caller_mod = scope_mod(scopes, cur_scope);
         let caller_viewers: ViewerLca = caller_mod;
         let scope_any_free = defs.iter().any(|d| {
@@ -3216,6 +3525,7 @@ fn collect_active_use_targets<'a>(
                     ut,
                     allow_sup,
                     caller_viewers,
+                    false,
                     scopes,
                     use_index,
                     defs,
@@ -3231,25 +3541,29 @@ fn collect_active_use_targets<'a>(
                 }
             }
             if direct_unres
+                || scope_targets.iter().any(|(_, _, cfg_u, _)| *cfg_u)
                 || (!scope_val_free
                     && !scope_targets.is_empty()
                     && (targets_are_only_local_pure_types(&scope_targets, scopes, defs)
-                        || scope_targets.iter().all(|(ut, _, ut_viewers)| {
-                            !alias_definitely_binds_value(
-                                ut,
-                                *ut_viewers,
-                                scopes,
-                                use_index,
-                                defs,
-                            )
+                        || scope_targets.iter().all(|(ut, _, cfg_u, ut_viewers)| {
+                            *cfg_u
+                                || !alias_definitely_binds_value(
+                                    ut,
+                                    *ut_viewers,
+                                    scopes,
+                                    use_index,
+                                    defs,
+                                )
                         })))
             {
-                for (bt, _, _) in scope_targets {
-                    out.push((bt, false));
+                // cfg·가시성 불확실·값 바인딩 미증명 직접 별칭은 확정으로 보지 않고
+                // 같은 스코프 글로브와 바깥 스코프 탐색을 계속한다(fail-closed).
+                for (bt, _, cfg_u, vw) in scope_targets {
+                    out.push((bt, false, cfg_u, vw));
                 }
-                outer_allow_suppress = false;
+                mask_outer_after_scope = true;
             } else {
-                out.extend(scope_targets.into_iter().map(|(bt, sup, _)| (bt, sup)));
+                out.extend(scope_targets);
                 return (out, truncated);
             }
         } else if scope_val_free {
@@ -3265,31 +3579,48 @@ fn collect_active_use_targets<'a>(
         let mut glob_value_ctor = false;
         let mut glob_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
         let mut glob_done: ReexportDoneSet = std::collections::BTreeSet::new();
-        for (g_scope, g_path, _) in &use_index.scoped_globs {
+        // 직접 글로브 수입은 이 스코프 안으로 들여오는 것이라 `use` 가시성은
+        // 재수출 판정(resolve_item_in_inline_mod)에서만 쓴다.
+        for (g_scope, g_path, g_cfg, g_leading, _) in &use_index.scoped_globs {
             if *g_scope != cur_scope {
                 continue;
             }
-            let (tm_opt, cap_truncated) = resolve_inline_mod_path(
+            if *g_leading {
+                // 선행 `::` 글로브는 외부 크레이트 모듈이라 해석 불가다.
+                glob_unresolvable = true;
+                continue;
+            }
+            // cfg 분기 모듈이 여럿이면 전부 탐색해 합집합으로 모은다.
+            let (target_mods, cap_truncated) = resolve_inline_mod_path(
                 scopes,
                 scope_mod(scopes, *g_scope),
                 g_path,
                 use_index,
                 *g_scope,
             );
-            if let Some(tm) = tm_opt {
+            if target_mods.is_empty() {
+                glob_unresolvable = true;
+                if cap_truncated {
+                    truncated = true;
+                }
+            }
+            for (tm, tm_uncertain) in target_mods {
+                let mut one_glob_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
                 let (m_hit, m_free, m_val_free, m_unres, m_value_ctor, m_truncated) =
                     resolve_item_in_inline_mod(
-                    tm,
-                    caller_viewers,
-                    ident,
-                    outer_allow_suppress,
-                    scopes,
-                    use_index,
-                    defs,
-                    &mut glob_targets,
-                    &mut in_stack,
-                    &mut glob_done,
-                );
+                        tm,
+                        caller_viewers,
+                        *g_cfg || tm_uncertain,
+                        ident,
+                        outer_allow_suppress,
+                        scopes,
+                        use_index,
+                        defs,
+                        &mut one_glob_targets,
+                        &mut in_stack,
+                        &mut glob_done,
+                    );
+                glob_targets.extend(one_glob_targets);
                 if m_hit {
                     glob_matched = true;
                 }
@@ -3308,30 +3639,26 @@ fn collect_active_use_targets<'a>(
                 if m_truncated {
                     truncated = true;
                 }
-            } else {
-                glob_unresolvable = true;
-                if cap_truncated {
-                    truncated = true;
-                }
             }
         }
         if glob_matched {
             let mask_sup = outer_allow_suppress && !glob_local_free && !glob_unresolvable;
             let resolved_glob_targets: Vec<ResolvedAliasHit<'a>> = glob_targets
                 .into_iter()
-                .map(|(bt, sup, vw)| (bt, sup && mask_sup, vw))
+                .map(|(bt, sup, cfg_u, vw)| (bt, sup && mask_sup && !cfg_u, cfg_u, vw))
                 .collect();
-            // 값 바인딩이 증명되지 않은 글로브 매칭(타입 전용 등)은 해석 불가 글로브가
-            // 공존해도 바깥 스코프 탐색을 계속한다(#1125 재검증 B BLK-1). 단, 값 생성자
-            // (단위·튜플 구조체) 매칭은 값 이름공간을 바인딩하므로 계속 탐색하지 않는다(#1087 BLK-1).
-            // 순수 타입 자유 정의만 매칭한 글로브(빈 타깃)도 값 이름공간을 가리지 않는다.
-            if !glob_val_free
+            if resolved_glob_targets.iter().any(|(_, _, cfg_u, _)| *cfg_u) {
+                // cfg 글로브 매칭은 확정으로 보지 않고 바깥 스코프 탐색을 계속한다.
+                // cfg 가 꺼진 빌드에서는 바깥 별칭·자유 정의가 실제 피호출자다.
+                out.extend(resolved_glob_targets);
+                outer_allow_suppress = false;
+            } else if !glob_val_free
                 && !glob_value_ctor
                 && (glob_unresolvable
                     || targets_are_only_local_pure_types(&resolved_glob_targets, scopes, defs)
                     || resolved_glob_targets
                         .iter()
-                        .all(|(ut, _, ut_viewers)| {
+                        .all(|(ut, _, _, ut_viewers)| {
                             !alias_definitely_binds_value(
                                 ut,
                                 *ut_viewers,
@@ -3341,20 +3668,23 @@ fn collect_active_use_targets<'a>(
                             )
                         }))
             {
+                // 값 바인딩이 증명되지 않은 글로브 매칭(타입 전용 등)은 해석 불가 글로브가
+                // 공존해도 바깥 스코프 탐색을 계속한다(#1125 재검증 B BLK-1). 단, 값 생성자
+                // (단위·튜플 구조체) 매칭은 값 이름공간을 바인딩하므로 계속 탐색하지 않는다(#1087 BLK-1).
+                // 순수 타입 자유 정의만 매칭한 글로브(빈 타깃)도 값 이름공간을 가리지 않는다.
                 outer_allow_suppress = false;
-                for (bt, _, _) in resolved_glob_targets {
-                    out.push((bt, false));
+                for (bt, _, cfg_u, vw) in resolved_glob_targets {
+                    out.push((bt, false, cfg_u, vw));
                 }
             } else {
-                out.extend(
-                    resolved_glob_targets
-                        .into_iter()
-                        .map(|(bt, sup, _)| (bt, sup)),
-                );
+                out.extend(resolved_glob_targets);
                 return (out, truncated);
             }
         }
         if glob_unresolvable {
+            outer_allow_suppress = false;
+        }
+        if mask_outer_after_scope {
             outer_allow_suppress = false;
         }
 
@@ -7175,7 +7505,9 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
         if d.kind != "enum" {
             continue;
         }
-        if use_index.globs.contains(&d.name) {
+        if use_index.scoped_globs.iter().any(|(_, g_path, _, g_leading, _)| {
+            !g_leading && g_path.last().map(String::as_str) == Some(d.name.as_str())
+        }) {
             for v in &d.variants {
                 imported_enum_variants
                     .entry(v.clone())
@@ -7184,8 +7516,21 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
             }
         }
     }
+    // 모듈 별칭 체인이 선행 `::` 외부 경로로만 이어지면 동명 로컬 정의와 무관하다(nb1).
+    let name_is_leading_alias = |n: &str| -> bool {
+        use_index
+            .aliases
+            .get(n)
+            .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|t| t.leading_colon))
+    };
     for (bound, targets) in &use_index.aliases {
         for ut in targets {
+            if ut.leading_colon
+                || ut.qualifier.as_deref().is_some_and(&name_is_leading_alias)
+                || ut.roots.first().is_some_and(|r| name_is_leading_alias(r))
+            {
+                continue;
+            }
             if let Some(q) = &ut.qualifier {
                 for (d_idx, d) in defs.iter().enumerate() {
                     if d.kind == "enum" && d.name == *q && d.variants.contains(&ut.target) {
@@ -7217,10 +7562,27 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
         if is_local_root(s) {
             return true;
         }
-        if let Some(targets) = use_index.aliases.get(s) {
-            return targets.iter().any(|ut| {
-                is_local_root(&ut.target) || ut.roots.first().is_some_and(|r| is_local_root(r))
-            });
+        // 모듈 별칭 체인을 따라가되 선행 `::` 별칭에서는 멈춘다(nb1):
+        // `use ::std::mem as a;` 의 `a` 는 동명 로컬 `std` 모듈이 아니다.
+        let mut stack: Vec<String> = vec![s.to_string()];
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(targets) = use_index.aliases.get(name.as_str()) {
+                for ut in targets.iter().filter(|ut| !ut.leading_colon) {
+                    if is_local_root(&ut.target)
+                        || ut.roots.first().is_some_and(|r| is_local_root(r))
+                    {
+                        return true;
+                    }
+                    stack.push(ut.target.clone());
+                    if let Some(r) = ut.roots.first() {
+                        stack.push(r.clone());
+                    }
+                }
+            }
         }
         false
     };
@@ -7508,6 +7870,9 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let mut candidate_names: Vec<&str> = Vec::new();
                 let mut has_external_use_alias = false;
                 let mut has_definite_value_alias = false;
+                let mut has_definite_suppress_alias = false;
+                let mut has_definite_external_suppress_alias = false;
+                let mut has_uncertain_alias = false;
                 if !prev_is_dot && !prev_is_colons {
                     let (active_targets, truncated) = collect_active_use_targets(
                         t.text,
@@ -7516,35 +7881,58 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         &use_index,
                         &defs,
                     );
-                    for (ut, allow_suppress) in active_targets {
-                        let ut_local = ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
-                            || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
-                            || defs.iter().any(|d| d.name == ut.target);
+                    for (ut, allow_suppress, cfg_uncertain, ut_viewers) in active_targets {
+                        // 모듈 별칭 체인이 선행 `::` 외부 경로로만 이어지면
+                        // 동명 로컬 정의가 있어도 로컬 별칭이 아니다(nb1).
+                        let chain_leading = ut
+                            .qualifier
+                            .as_deref()
+                            .is_some_and(&name_is_leading_alias)
+                            || ut.roots.first().is_some_and(|r| name_is_leading_alias(r));
+                        let ut_local = !ut.leading_colon
+                            && !chain_leading
+                            && (ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
+                                || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
+                                || defs.iter().any(|d| d.name == ut.target));
                         // 값 바인딩이 증명된 별칭(로컬 이름 변경 재수출 포함)이 이 이름을
                         // 바인딩하면 동명 자유 정의는 피호출자가 될 수 없으므로 plain 후보를
                         // 넣지 않는다(#1087 BLK-2 이름 변경 대조). 로컬 확정 별칭은 체인
                         // 끝에서 자유 정의를 찾으면 allow_suppress=false 로 돌아오므로
                         // ut_local 인 경우도 확정으로 본다. 외부 확정 별칭은 억제 허용
                         // (allow_suppress)인 경우에만 plain 후보를 뺀다.
-                        if (allow_suppress || ut_local)
+                        let definite = !cfg_uncertain
                             && alias_definitely_binds_value(
                                 ut,
-                                scope_mod(
-                                    &enclosing_block,
-                                    enclosing_block.enclosing_block[idx],
-                                ),
+                                ut_viewers,
                                 &enclosing_block,
                                 &use_index,
                                 &defs,
-                            )
-                        {
-                            has_definite_value_alias = true;
+                            );
+                        if definite {
+                            if allow_suppress {
+                                has_definite_suppress_alias = true;
+                                if is_known_external_value_path(&ut.roots) {
+                                    has_definite_external_suppress_alias = true;
+                                }
+                            }
+                            if allow_suppress || ut_local {
+                                has_definite_value_alias = true;
+                            }
+                        } else {
+                            // 값 바인딩이 증명되지 않은 별칭이 함께 있으면 plain 후보를
+                            // 억제하지 않는다(fail-closed). 억제 허용 확정 별칭은 예외다.
+                            has_uncertain_alias = true;
                         }
                         if ut_local {
                             if !candidate_names.contains(&ut.target.as_str()) {
                                 candidate_names.push(ut.target.as_str());
                             }
-                        } else if allow_suppress {
+                        } else if allow_suppress && definite {
+                            // 확정 외부 값 별칭은 plain 후보 억제 근거이며,
+                            // plain 참조에서는 unresolved 표식으로 명시한다.
+                            // 불확실한 외부 별칭(허용목록 밖)은 억제하지
+                            // 않는다(fail-closed). 이 분기는 위 definite
+                            // 판정과 별도 if 체인이라 도달 가능하다.
                             has_external_use_alias = true;
                         }
                     }
@@ -7560,7 +7948,9 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         }
                     }
                     if !has_external_use_alias
-                        && !has_definite_value_alias
+                        && !(has_definite_external_suppress_alias
+                            || (has_definite_suppress_alias && !has_uncertain_alias)
+                            || (has_definite_value_alias && !has_uncertain_alias))
                         && !candidate_names.contains(&t.text)
                     {
                         candidate_names.push(t.text);
