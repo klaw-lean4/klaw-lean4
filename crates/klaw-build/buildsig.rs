@@ -2025,13 +2025,58 @@ fn scope_mod(scopes: &RustBlockScopes, scope: usize) -> usize {
     }
 }
 
+/// 블록 `origin_scope` 에서 바깥쪽으로 올라가는 스코프 체인에 `target_scope` 가
+/// 보이는지 판정한다. 인라인 `mod` 경계를 넘으면 그 모듈 스코프까지만 본다.
+fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, target_scope: usize) -> bool {
+    let mut cur = origin_scope;
+    loop {
+        if cur == target_scope {
+            return true;
+        }
+        if cur == usize::MAX || scopes.mod_block_name[cur].is_some() {
+            return false;
+        }
+        cur = scopes.enclosing_block[cur];
+    }
+}
+
+/// 경로 세그먼트를 인라인 모듈로 해소한다. 자식 `mod` 뿐 아니라 모듈 별칭
+/// (`use a as m;`, `pub use crate::real as b;`, `{self as b}`)과 글로브 재수출이
+/// 들여온 모듈 별칭도 따라간다(#1125 BLK-2). `origin_scope` 는 경로가 쓰인 블록으로,
+/// 블록 로컬 별칭은 그 체인에서 보일 때만 쓰고 형제 블록 별칭은 끌어오지 않는다.
+/// 해소 실패는 호출자가 해석 불가 글로브로 fail-closed 처리한다.
 fn resolve_inline_mod_path(
     scopes: &RustBlockScopes,
     from_mod: usize,
     segs: &[String],
+    use_index: &RustUseIndex,
+    origin_scope: usize,
+) -> Option<usize> {
+    let mut visited: std::collections::BTreeSet<(usize, String)> = std::collections::BTreeSet::new();
+    resolve_inline_mod_path_inner(
+        scopes,
+        from_mod,
+        segs,
+        use_index,
+        origin_scope,
+        &mut visited,
+    )
+}
+
+fn resolve_inline_mod_path_inner(
+    scopes: &RustBlockScopes,
+    from_mod: usize,
+    segs: &[String],
+    use_index: &RustUseIndex,
+    origin_scope: usize,
+    visited: &mut std::collections::BTreeSet<(usize, String)>,
 ) -> Option<usize> {
     if segs.is_empty() {
         return Some(from_mod);
+    }
+    // 별칭 체인이 비정상적으로 길면 스택 오버플로 대신 해석 불가로 떨어뜨린다(NB-1).
+    if visited.len() >= 256 {
+        return None;
     }
     let mut cur_mod = from_mod;
     let mut start_idx = 0usize;
@@ -2058,8 +2103,83 @@ fn resolve_inline_mod_path(
                     name.as_deref() == Some(seg.as_str())
                         && scopes.enclosing_mod[open_i] == cur_mod
                 })
-                .map(|(open_i, _)| open_i)?;
-            cur_mod = child;
+                .map(|(open_i, _)| open_i);
+            if let Some(child) = child {
+                cur_mod = child;
+                continue;
+            }
+            if !visited.insert((cur_mod, seg.clone())) {
+                return None;
+            }
+            // 모듈 별칭(`use ... as seg;`)을 따라간다.
+            let mut alias_target = None;
+            if let Some(cands) = use_index.aliases.get(seg.as_str()) {
+                for cand in cands.iter().filter(|cand| {
+                    cand.scope == cur_mod
+                        || (scope_mod(scopes, cand.scope) == cur_mod
+                            && scope_chain_contains(scopes, origin_scope, cand.scope))
+                }) {
+                    let mut end = cand.roots.len();
+                    while end > 0 && cand.roots[end - 1] == "self" {
+                        end -= 1;
+                    }
+                    let eff = &cand.roots[..end];
+                    let resolved = if eff.is_empty() {
+                        Some(scope_mod(scopes, cand.scope))
+                    } else {
+                        resolve_inline_mod_path_inner(
+                            scopes,
+                            scope_mod(scopes, cand.scope),
+                            eff,
+                            use_index,
+                            cand.scope,
+                            visited,
+                        )
+                    };
+                    if let Some(target) = resolved {
+                        alias_target = Some(target);
+                        break;
+                    }
+                }
+            }
+            if let Some(target) = alias_target {
+                visited.remove(&(cur_mod, seg.clone()));
+                cur_mod = target;
+                continue;
+            }
+            // 글로브 재수출(`pub use crate::x::*;`)이 들여온 모듈 별칭도 따라간다.
+            let mut glob_target = None;
+            for (g_scope, g_path) in &use_index.scoped_globs {
+                if *g_scope != cur_mod
+                    && !(scope_mod(scopes, *g_scope) == cur_mod
+                        && scope_chain_contains(scopes, origin_scope, *g_scope))
+                {
+                    continue;
+                }
+                let Some(gm) = resolve_inline_mod_path_inner(
+                    scopes,
+                    scope_mod(scopes, *g_scope),
+                    g_path,
+                    use_index,
+                    *g_scope,
+                    visited,
+                ) else {
+                    continue;
+                };
+                if let Some(target) = resolve_inline_mod_path_inner(
+                    scopes,
+                    gm,
+                    std::slice::from_ref(seg),
+                    use_index,
+                    gm,
+                    visited,
+                ) {
+                    glob_target = Some(target);
+                    break;
+                }
+            }
+            visited.remove(&(cur_mod, seg.clone()));
+            cur_mod = glob_target?;
         }
     }
     Some(cur_mod)
@@ -2133,7 +2253,10 @@ fn resolve_item_in_inline_mod<'a>(
                     found_unresolvable_glob = true;
                 }
             }
-            continue;
+            // 명시 별칭이 타입 이름공간 전용일 수 있어(타입 별칭·모듈 별칭 등)
+            // 값 이름공간 글로브 재수출을 가리지 않는다. 값 자유 정의가 같은
+            // 모듈에 있을 때만 아래 `continue` 로 글로브 확장을 멈추고, 그 외에는
+            // 글로브까지 병합한다(fail-closed, 과잉무효화 감수, #1125 BLK-1).
         }
         if m_has_any_free {
             matched_any = true;
@@ -2145,7 +2268,7 @@ fn resolve_item_in_inline_mod<'a>(
         }
         for (g_scope, g_path) in &use_index.scoped_globs {
             if *g_scope == m {
-                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path) {
+                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope) {
                     if visited_mods.insert(nm) {
                         queue.push_back(nm);
                     }
@@ -2183,6 +2306,13 @@ fn follow_reexported_alias<'a>(
     done: &mut std::collections::BTreeSet<(usize, bool)>,
 ) -> bool {
     let ut_ptr = std::ptr::from_ref(ut) as usize;
+    if in_stack.len() >= 256 {
+        // 깊이 절단 제거(#1076 BLK-3) 뒤 재귀 상한이 없어 수천 단 재수출 체인에서
+        // 스택 오버플로로 죽을 수 있다. 상한 초과는 침묵 절단이 아니라 억제 불가
+        // 후보로 남기는 fail-closed 로 처리한다(#1125 NB-1).
+        out.push((ut, false));
+        return true;
+    }
     if in_stack.contains(&ut_ptr) {
         // 순환 재수출이 있으면 침묵 과소무효화 대신 경로상의 모든 중간 별칭을 억제 불가(`false`) 후보로 남긴다(fail-closed, #1076 BLK-3).
         out.push((ut, false));
@@ -2202,7 +2332,13 @@ fn follow_reexported_alias<'a>(
     if effective_roots.len() >= 2 {
         let from_mod = scope_mod(scopes, ut.scope);
         if let Some(target_mod) =
-            resolve_inline_mod_path(scopes, from_mod, &effective_roots[..effective_roots.len() - 1])
+            resolve_inline_mod_path(
+                scopes,
+                from_mod,
+                &effective_roots[..effective_roots.len() - 1],
+                use_index,
+                ut.scope,
+            )
         {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
             let (matched, found_local_free, _, found_unres_glob) = resolve_item_in_inline_mod(
@@ -2265,10 +2401,91 @@ fn targets_are_only_local_pure_types(
             .filter(|d| d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target)
             .all(|d| {
                 saw_def = true;
-                matches!(d.kind, "trait" | "type" | "enum" | "union")
+                matches!(d.kind, "trait" | "type" | "enum" | "union") || (d.kind == "struct" && d.has_body)
             });
         rooted_locally && saw_def && all_pure_type
     })
+}
+
+/// 별칭이 값 이름공간을 확실히 바인딩하는지 판정한다(#1125 BLK-1).
+/// 증명되지 않은 별칭은 타입 전용(타입 별칭·중괄호 구조체·모듈)이거나 모호한 것으로 보고
+/// 호출자가 글로브·바깥 스코프 탐색을 계속한다(fail-closed, 과잉무효화 감수).
+/// 증명은 두 경우뿐이다: (1) 경로 앞부분이 로컬 인라인 모듈로 해소되고 그 모듈에
+/// 값 자유 정의(`fn`/`const`/`static`/튜플·단위 구조체)가 있는 경우,
+/// (2) 로컬로 해소되지 않는 알려진 표준 라이브러리 자유 함수 경로(허용목록).
+/// 로컬로 해소된 경로는 허용목록으로 폴스루하지 않는다(로컬 `std` 모듈 오인 방지).
+fn alias_definitely_binds_value(
+    ut: &UseAliasTarget,
+    scopes: &RustBlockScopes,
+    use_index: &RustUseIndex,
+    defs: &[RustDef],
+) -> bool {
+    if ut.roots.last().map(String::as_str) == Some("self") || ut.roots.len() < 2 {
+        return false;
+    }
+    if let Some(target_mod) = resolve_inline_mod_path(
+        scopes,
+        scope_mod(scopes, ut.scope),
+        &ut.roots[..ut.roots.len() - 1],
+        use_index,
+        ut.scope,
+    ) {
+        return defs.iter().any(|d| {
+            d.owner_types.is_empty()
+                && d.owner_traits.is_empty()
+                && d.name == ut.target
+                && scopes.enclosing_block[d.start] == target_mod
+                && (matches!(d.kind, "fn" | "const" | "static")
+                    || (d.kind == "struct" && !d.has_body))
+        });
+    }
+    let first = ut.roots[0].as_str();
+    let shadowed_locally = scopes.mod_block_name.iter().enumerate().any(|(open_i, name)| {
+        name.as_deref() == Some(first) && scopes.enclosing_mod[open_i] == usize::MAX
+    }) || use_index.aliases.contains_key(first);
+    if shadowed_locally {
+        return false;
+    }
+    is_known_external_value_path(&ut.roots)
+}
+
+/// 표준 라이브러리 자유 함수로 알려진 경로인지 판정한다. 목록에 없는 외부 경로는
+/// 타입·모듈 별칭일 가능성을 배제할 수 없어 값 바인딩으로 확정하지 않는다.
+fn is_known_external_value_path(eff: &[String]) -> bool {
+    let path: Vec<&str> = eff.iter().map(String::as_str).collect();
+    matches!(
+        path.as_slice(),
+        ["std" | "core", "mem", "size_of" | "size_of_val" | "align_of" | "align_of_val"
+            | "drop" | "forget" | "replace" | "swap" | "take" | "transmute"
+            | "transmute_copy" | "needs_drop" | "discriminant" | "zeroed"]
+            | ["std" | "core", "ptr", "read" | "read_unaligned" | "read_volatile"
+                | "write" | "write_unaligned" | "write_volatile" | "copy"
+                | "copy_nonoverlapping" | "null" | "null_mut" | "eq"
+                | "slice_from_raw_parts" | "slice_from_raw_parts_mut" | "drop_in_place"]
+            | ["std" | "core", "hint", "black_box" | "spin_loop" | "unreachable_unchecked"]
+            | ["std" | "core", "cmp", "min" | "max" | "min_by" | "max_by" | "min_by_key"
+                | "max_by_key"]
+            | ["std" | "core", "iter", "empty" | "once" | "repeat" | "repeat_with"
+                | "from_fn" | "successors" | "zip"]
+            | ["std" | "core", "str", "from_utf8" | "from_utf8_unchecked"]
+            | ["std" | "core", "char", "from_digit" | "from_u32" | "decode_utf16"]
+            | ["std" | "core", "any", "type_name" | "type_name_of_val"]
+            | ["std" | "core", "future", "ready" | "pending" | "poll_fn"]
+            | ["std" | "core", "sync", "atomic", "fence" | "compiler_fence"]
+            | ["std", "thread", "sleep" | "spawn" | "current" | "available_parallelism"
+                | "panicking" | "park" | "park_timeout" | "yield_now" | "scope"]
+            | ["std", "process", "exit" | "abort" | "id"]
+            | ["std", "env", "args" | "args_os" | "var" | "vars" | "var_os" | "vars_os"
+                | "current_dir" | "current_exe" | "temp_dir"]
+            | ["std", "fs", "read" | "read_to_string" | "write" | "copy" | "rename"
+                | "remove_file" | "remove_dir" | "remove_dir_all" | "create_dir"
+                | "create_dir_all" | "canonicalize" | "metadata" | "symlink_metadata"
+                | "read_link" | "read_dir" | "set_permissions" | "hard_link"]
+            | ["std", "io", "stdin" | "stdout" | "stderr" | "copy" | "empty" | "repeat"
+                | "sink"]
+            | ["std", "panic", "catch_unwind" | "resume_unwind" | "panic_any" | "set_hook"
+                | "take_hook" | "update_hook"]
+    )
 }
 
 /// 참조 토큰 `idx` 에서 식별자 `ident` 에 실제로 적용되는 `(UseAliasTarget, 외부 별칭의 로컬 fn 억제 허용 여부)` 목록을 구한다.
@@ -2324,7 +2541,13 @@ fn collect_active_use_targets<'a>(
                     &mut sub_done,
                 );
             }
-            if !scope_val_free && targets_are_only_local_pure_types(&scope_targets, scopes, defs) {
+            if !scope_val_free
+                && !scope_targets.is_empty()
+                && (targets_are_only_local_pure_types(&scope_targets, scopes, defs)
+                    || scope_targets
+                        .iter()
+                        .all(|(ut, _)| !alias_definitely_binds_value(ut, scopes, use_index, defs)))
+            {
                 for (bt, _) in scope_targets {
                     out.push((bt, false));
                 }
@@ -2348,7 +2571,7 @@ fn collect_active_use_targets<'a>(
             if *g_scope != cur_scope {
                 continue;
             }
-            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path) {
+            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path, use_index, *g_scope) {
                 let (m_hit, m_free, m_val_free, m_unres) = resolve_item_in_inline_mod(
                     tm,
                     ident,
@@ -2384,8 +2607,10 @@ fn collect_active_use_targets<'a>(
                 .collect();
             if !glob_val_free
                 && !glob_unresolvable
-                && (!glob_local_free || !resolved_glob_targets.is_empty())
-                && targets_are_only_local_pure_types(&resolved_glob_targets, scopes, defs)
+                && (targets_are_only_local_pure_types(&resolved_glob_targets, scopes, defs)
+                    || resolved_glob_targets
+                        .iter()
+                        .all(|(ut, _)| !alias_definitely_binds_value(ut, scopes, use_index, defs)))
             {
                 for (bt, _) in resolved_glob_targets {
                     out.push((bt, false));
