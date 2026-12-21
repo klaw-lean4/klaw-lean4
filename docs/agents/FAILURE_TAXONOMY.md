@@ -11,10 +11,10 @@
 | 1 | **파싱·정규화 경계** | XML/텍스트 인코딩·날짜·별표·어절 경계 처리 누락 및 침묵 타입 대체 | `#860`, `#868`, `#825`, `#858` | `INV-01`, `INV-02`, `INV-04`, `INV-06` (`klaw-gov conservation-check`, `envelope-check`) | `klaw-ingest`, `klaw-parser` |
 | 2 | **인용·준용·위임 연결** | 참조/위임 그래프 해석 누락, 준용 사슬 단절, 캐시 키 불일치 | `#846`, `#824`, `#956` | `INV-03`, `INV-10` (`klaw-gov vacuous-pass-check`, `control-test-check`) | `klaw-verify` |
 | 3 | **시효·판본·삭제 누수** | 삭제 호·목, 시행 전(`future`)/만료(`expired`), 구판·부칙·시간대 경계 누수 | `#839`, `#929`, `#784` | `INV-04`, `INV-05`, `INV-06` (`klaw-gov context-scope-check`, `determinism-check`) | `klaw-verify`, `klaw` |
-| 4 | **산출물 스키마·샤드 계약** | 크레이트 간 JSON/IR/표 스키마 드리프트, 증분 부분 샤드·워터마크 잔류 | `#851`, `#856`, `#865`, `#870`, `#915` | `INV-01`, `INV-07` (`klaw-gov schema-check`, `atomic-staging-check`) | `klaw`, `klaw-parser`, `klaw-verify` |
+| 4 | **산출물 스키마·샤드 계약** | 크레이트 간 JSON/IR/표 스키마 드리프트, 증분 부분 샤드·워터마크 잔류 | `#851`, `#856`, `#865`, `#870`, `#915` | `INV-01` (`klaw-gov schema-check`), `INV-07` (`scripts/check.sh` (`INV-07` 손상·원자 전환 대조 테스트; `klaw-gov atomic-staging-check` 미구현)) | `klaw`, `klaw-parser`, `klaw-verify` |
 | 5 | **수치·규범 충돌 오탐·미탐** | 역전 구간·경계 무검사, 금액 단위 침묵 합산, 부칙/단일항 오판, 공허 parity 테스트 | `#859`, `#822`, `#955`, `#873` | `INV-02`, `INV-03`, `INV-05`, `INV-10` (`klaw-gov conservation-check`, `vacuous-pass-check`) | `klaw-verify` |
 | 6 | **Lean 커널·인증서** | 커널·이론·인증서 계약 불일치, 공리 감사 침묵 통과 | `#889`, `#856`, `#784` | `INV-01`, `INV-03`, `INV-08` (`klaw-gov schema-check`, `vacuous-pass-check`) | `klaw`, `klaw-verify` |
-| 7 | **스토어·운영** | 비원자적 교체·롤백 손실, 환경/정규식 방언 의존, 공급망·CI·문서 드리프트 | `#950`, `#827`, `#364`, `#778`, `#795`, `#796`, `#803`, `#807`, `#961`, `#917`, `#921`, `#833`, `#781`, `#789`, `#730` | `INV-06`, `INV-07`, `INV-08`, `INV-09` (`klaw-gov atomic-staging-check`, `supply-chain-check`, `doc-path-check`) | `klaw-store`, `klaw-infra`, `klaw-web`, `klaw` |
+| 7 | **스토어·운영** | 비원자적 교체·롤백 손실, 환경/정규식 방언 의존, 공급망·CI·문서 드리프트 | `#950`, `#827`, `#364`, `#778`, `#795`, `#796`, `#803`, `#807`, `#961`, `#917`, `#921`, `#833`, `#781`, `#789`, `#730` | `INV-06`, `INV-07`, `INV-08`, `INV-09` (`scripts/check.sh` (`INV-07` 손상·원자 전환 대조 테스트; `klaw-gov atomic-staging-check` 미구현), `klaw-gov supply-chain-check`, `klaw-gov doc-path-check`) | `klaw-store`, `klaw-infra`, `klaw-web`, `klaw` |
 
 ---
 
@@ -38,7 +38,7 @@
 ### 4. 산출물 스키마·샤드 계약 (`klaw`, `klaw-parser`, `klaw-verify`)
 - **근본 원인**: `klaw-rec`/`klaw-kb`/`klaw-norm`/`klaw-emit`/`klaw-tools` 간 산출물 계약 드리프트, `build.rs` 캐시 서명 및 샤드 병합 불일치, 증분 부분 샤드·색인 워터마크·`unavailable` 잔류.
 - **대표 이슈**: `klaw-lean4/klaw-lean4#851`, `#856`, `#865`, `#870`, `#915`
-- **예방 가드레일**: `INV-01` (`klaw-gov schema-check`), `INV-07` (`klaw-gov atomic-staging-check`).
+- **예방 가드레일**: `INV-01` (`klaw-gov schema-check`), `INV-07` (`scripts/check.sh` (`INV-07` 손상·원자 전환 대조 테스트; `klaw-gov atomic-staging-check` 미구현)).
 
 ### 5. 수치·규범 충돌 오탐·미탐 (`klaw-verify`)
 - **근본 원인**: 표/구간 역전 및 첫·마지막 경계 무검사, 금액 표기 침묵 합산, 부칙·단일항 오판, GPU 없는 머신에서 CPU 결과끼리 비교해 항상 통과하는 parity 테스트.

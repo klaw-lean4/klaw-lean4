@@ -14,7 +14,7 @@
 | `INV-04` | 봉투 불변 (Envelope Immutability) | `klaw-gov envelope-check` | `klaw-lean4/klaw-lean4#839`, `#860` |
 | `INV-05` | 문맥 가림 금지 (No Context Shadowing) | `klaw-gov context-scope-check` | `klaw-lean4/klaw-lean4#839`, `#859` |
 | `INV-06` | 결정론·달력 검증 (Determinism & Calendar Validity) | `klaw-gov determinism-check` | `klaw-lean4/klaw-lean4#929`, `#860` |
-| `INV-07` | 원자적 스테이징·0건 잔재 정리 (Atomic Staging & Zero-Stale Cleanup) | `klaw-gov atomic-staging-check` | `klaw-lean4/klaw-lean4#915`, `#796`, `#822` |
+| `INV-07` | 원자적 스테이징·동기화 등급·0건 잔재 정리 (Atomic Staging, Sync Tiers & Zero-Stale Cleanup) | `scripts/check.sh` (`INV-07` 손상·원자 전환 대조 테스트; `klaw-gov atomic-staging-check` 미구현) | `klaw-lean4/klaw-lean4#915`, `#796`, `#822`, `#1054`, `#1061` |
 | `INV-08` | 공급망 고정 (Supply-Chain Pinning) | `klaw-gov supply-chain-check` | `klaw-lean4/klaw-lean4#921`, `#833` |
 | `INV-09` | 문서 경로 실재 (Document Path Existence) | `klaw-gov doc-path-check` | `klaw-lean4/klaw-lean4#781`, `#789` |
 | `INV-10` | 음성·양성 대조 테스트 (Positive & Negative Control Tests) | `klaw-gov control-test-check` | `klaw-lean4/klaw-lean4#873`, `#859` |
@@ -53,10 +53,13 @@
 - **침묵 버그 위험**: 실행 머신이나 실행 시각에 따라 정렬·시효 판정 결과가 달라집니다.
 - **게이트**: `klaw-gov determinism-check` | **근거**: `klaw-lean4/klaw-lean4#929`, `#860`
 
-### `INV-07` 원자적 스테이징·0건 잔재 정리 (Atomic Staging & Zero-Stale Cleanup)
-- **불변 조건**: 산출물, 샤드, 색인, 원격 배포물 교체는 임시 스테이징 후 원자적으로 전환해야 하며, 0건/삭제 대상의 이전 잔재(stale artifact)가 남아서는 안 됩니다.
-- **침묵 버그 위험**: 부분 실패 후 낡은 샤드나 이전 파일이 남아 증분 빌드와 검색 결과가 오염됩니다.
-- **게이트**: `klaw-gov atomic-staging-check` | **근거**: `klaw-lean4/klaw-lean4#915`, `#796`, `#822`
+### `INV-07` 원자적 스테이징·동기화 등급·0건 잔재 정리 (Atomic Staging, Sync Tiers & Zero-Stale Cleanup)
+- **불변 조건**: 산출물, 샤드, 색인, 캐시, 원격 배포물 교체는 동일 부모 디렉터리 내 고유 임시 파일(`create_new`) 스테이징(`flush` + `close`) 후 `rename`으로 원자 전환하며, 0건/삭제 대상의 이전 잔재나 스테일 `.tmp`가 남아서는 안 됩니다. 디스크 동기화(`fsync`)는 아래 3등급 계약을 따릅니다.
+  - **등급 A (내구성 커밋 지점 — 매니페스트, `klaw-store` 세대 파일·`seal`·`CURRENT`, 최종 산출물)**: 파일 `sync_all` → `close` → `rename` → 부모 디렉터리 `sync_all`을 모두 수행합니다. 표본 해시(`seal.rs`)나 비가역 포인터(`CURRENT`)가 의존하는 파일은 등급 B·C로 낮출 수 없습니다.
+  - **등급 B (불변 내용주소 1키-1파일 해시봉투 캐시)**: 파일 경로에 코드·옵션·입력 해시 전 축이 포함되고(고정 파일명 덮어쓰기 금지) 모든 로드 경로가 전체 페이로드 암호화 해시(`SHA-256`) 봉투를 선검증해 불일치 시 안전 Miss·퇴거하는 캐시에 한해 파일·디렉터리 `sync_all`을 생략하고 `create_new tmp` → `flush` → `close` → `rename`만 수행할 수 있습니다. 해시 봉투가 없는 캐시에는 등급 B 적용을 금지합니다.
+  - **등급 C (매니페스트 확정 재빌드 가능 버킷군)**: 고정 버킷 파일군은 전체 버킷 `flush+close+rename` 완료 → 배치 동기화(`Linux syncfs` + 부모 디렉터리 `sync_all`) → 등급 A 매니페스트 커밋 순서를 엄격히 지키며, 재개·조회·스킵 전 경로에서 매니페스트의 전체 파일 `SHA-256`(또는 레코드 전체 페이로드 `SHA-256`)을 실바이트 대조해야 합니다(`mtime/size` 또는 경계 길이 단독 스킵 금지).
+- **침묵 버그 위험**: 해시 봉투 없는 등급 B 적용, 고정 버킷에서의 구 파일 부활·비해시 존재 확인(`contains_live_bounded`) 스킵, 등급 C 순서 역전, 또는 `klaw-store` 표본 검증 세대 파일의 미동기화로 손상·구버전 데이터가 정상 Hit/서빙으로 둔갑합니다.
+- **게이트**: 각 크레이트 `INV-07`/`INV-10` 4종 손상·절단·비순차 플러시 대조 단위 테스트 (`scripts/check.sh`) — *(참고: 기존 표기된 `klaw-gov atomic-staging-check` CLI 서브커맨드는 현재 미구현 상태이므로 `INV-09`에 따라 미구현임을 명시하며, 정적 검사기 신설 전까지 크레이트별 단위 테스트와 리뷰 프로토콜로 강제함)* | **근거**: `klaw-lean4/klaw-lean4#915`, `#796`, `#822`, `#1054`, `#1061`
 
 ### `INV-08` 공급망 고정 (Supply-Chain Pinning)
 - **불변 조건**: Rust/Cargo, Lean/Lake, Python/Node 의존성과 툴체인 버전은 lockfile(`Cargo.lock`, `lake-manifest.json`, `rust-toolchain.toml`, `lean-toolchain`)과 해시로 엄격히 고정합니다.
