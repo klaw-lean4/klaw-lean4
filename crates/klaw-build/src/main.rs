@@ -11701,6 +11701,7 @@ mod tests {
 
     fn test_pack_sources(parse_pack_rs: &str) -> super::buildsig::KlawPackSources<'_> {
         super::buildsig::KlawPackSources {
+            lib_rs: "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
             parse_pack_rs,
             conv_rs: "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }",
             pickle_rs: "pub fn stream_entries(x: u32) -> u32 { x + 1 }",
@@ -20632,7 +20633,7 @@ fn main() {
         // 크레이트 내부 속성 동반 포함)과 `println!`이 함께 있어도, 또는 조건이 상시
         // 거짓인 `cfg_attr(any(), ...)` 속성이 있어도 무관한 `helper` 변경에
         // 서명이 회전하지 않는다(NB-1).
-        let neg_pairs: [(&str, &str); 6] = [
+        let neg_pairs: [(&str, &str); 9] = [
             (
                 "pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
                 "pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
@@ -20659,6 +20660,18 @@ fn main() {
                 "pub mod inner { pub fn real() -> u32 { 1 } } #[cfg_attr(any(), no_implicit_prelude)] pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
                 "pub mod inner { pub fn real() -> u32 { 1 } } #[cfg_attr(any(), no_implicit_prelude)] pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
             ),
+            (
+                "#![r#cfg_attr(any(), no_std)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "#![r#cfg_attr(any(), no_std)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+            (
+                "pub mod inner { pub fn real() -> u32 { 1 } } #[r#cfg_attr(not(all()), no_implicit_prelude)] pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "pub mod inner { pub fn real() -> u32 { 1 } } #[r#cfg_attr(not(all()), no_implicit_prelude)] pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+            (
+                "#![cfg_attr(all(), cfg_attr(any(), no_std))] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "#![cfg_attr(all(), cfg_attr(any(), no_std))] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in neg_pairs {
@@ -20675,7 +20688,7 @@ fn main() {
         // 양성 대조 5쌍: `#![no_std]`, 조건부 `#![cfg_attr(..., no_std)]`,
         // `#![no_implicit_prelude]` 환경과 모듈 외부 속성 `#[no_implicit_prelude]`·
         // `#[cfg_attr(not(any()), no_implicit_prelude)]` 아래의 글로브 매크로 섀도잉 탐지는 유지한다.
-        let pos_pairs: [(&str, &str); 5] = [
+        let pos_pairs: [(&str, &str); 8] = [
             (
                 "#![no_std] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
                 "#![no_std] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
@@ -20698,6 +20711,20 @@ fn main() {
                 "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[cfg_attr(not(any()), no_implicit_prelude)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 1 }",
                 "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[cfg_attr(not(any()), no_implicit_prelude)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 2 }",
             ),
+            // #1140 BLK-A: `r#cfg_attr` raw identifier 정규화(내부 `#![r#cfg_attr(..., no_std)]`,
+            // 외부 `#[r#cfg_attr(..., no_implicit_prelude)]`, 복수 속성 + `r#no_implicit_prelude`).
+            (
+                "#![r#cfg_attr(not(any()), no_std)] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+                "#![r#cfg_attr(not(any()), no_std)] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+            ),
+            (
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[r#cfg_attr(all(), no_implicit_prelude)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 1 }",
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[r#cfg_attr(all(), no_implicit_prelude)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 2 }",
+            ),
+            (
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[r#cfg_attr(not(false), allow(dead_code), r#no_implicit_prelude,)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 1 }",
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[r#cfg_attr(not(false), allow(dead_code), r#no_implicit_prelude,)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 2 }",
+            ),
         ];
         for (a, b) in pos_pairs {
             assert_valid_rust(snippet_idx, a);
@@ -20709,6 +20736,150 @@ fn main() {
                 "no_std-like glob macro shadowing must rotate with callee: {a}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1140_blkb_pack_lib_root_no_prelude_and_textual_macro_propagation() {
+        use super::buildsig;
+        // #1140 BLK-B: `KlawPackSources.parse_pack_rs`는 `build_hash`/`pipe_files_hash`에서
+        // 제외되고 `compute_stage_base_sigs` 안의 단일 파일 정규화로만 의미 서명을 결정하므로,
+        // 크레이트 루트(`crates/klaw-pack/src/lib.rs`)의 `#![no_std]`/`#![r#cfg_attr(..., no_std)]`,
+        // 하위 모듈 선언의 `#[no_implicit_prelude] pub mod parse_pack;`, 및 `mod parse_pack;` 이전의
+        // 루트 텍스트 매크로(`macro_rules! println`, `#[macro_use] mod ...`)가 `parse_pack.rs`
+        // 정규화 경로로 전파되어야 한다(INV-06 과소무효화 0). 모든 2파일(`lib.rs` + `parse_pack.rs`)
+        // 조합은 `rustc --edition 2021 --crate-type=lib` 컴파일 성공(`rc=0`)을 단언한다.
+        let dir = mk_temp_dir("inv10_1140_blkb_pack_lib");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_crate = |idx: usize, lib_src: &str, sub_src: &str| {
+            let sub_dir = dir.join(format!("c_{idx}"));
+            fs::create_dir_all(&sub_dir).unwrap();
+            let lib_rs = sub_dir.join("lib.rs");
+            let sub_rs = sub_dir.join("parse_pack.rs");
+            let rmeta = sub_dir.join("libcase.rmeta");
+            fs::write(&lib_rs, lib_src).unwrap();
+            fs::write(&sub_rs, sub_src).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&lib_rs)
+                .output()
+                .expect("rustc must run for INV-03 multi-file check");
+            assert!(
+                out.status.success(),
+                "multi-file crate #{idx} must be valid Rust (rc=0):\nlib.rs:\n{lib_src}\nparse_pack.rs:\n{sub_src}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
+        let root_toml = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.0\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.0\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
+        let main_rs = "fn skeleton(x: u32) -> u32 { x }\nfn context_view(x: u32) -> u32 { x }";
+        let compute_sig = |lib_s: &str, sub_s: &str| -> buildsig::StageBaseSigs {
+            let mut ps = test_pack_sources(sub_s);
+            ps.lib_rs = lib_s;
+            buildsig::compute_stage_base_sigs(
+                lock,
+                root_toml,
+                "",
+                TEST_CARGO_LOCK,
+                &ps,
+                main_rs,
+                "pipe",
+            )
+            .unwrap()
+        };
+
+        let sub_glob_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod m { macro_rules! println { () => { use self::deep_h as helper; }; } pub(crate) use println; } pub fn strip_dynamic_fields() -> u32 { #[allow(unused_imports)] use self::m::*; println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_glob_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod m { macro_rules! println { () => { use self::deep_h as helper; }; } pub(crate) use println; } pub fn strip_dynamic_fields() -> u32 { #[allow(unused_imports)] use self::m::*; println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+
+        let sub_txt_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_txt_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+
+        // 양성 5쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
+        // (3) lib.rs `#[no_implicit_prelude] pub mod parse_pack;`,
+        // (4) lib.rs 루트 텍스트 `macro_rules! println` (mod parse_pack; 앞),
+        // (5) lib.rs 루트 `#[macro_use] pub mod mac` (mod parse_pack; 앞).
+        let pos_crates: [(&str, &str, &str); 5] = [
+            ("#![no_std]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
+            ("#![r#cfg_attr(not(any()), no_std)]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
+            ("#[no_implicit_prelude]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
+            (
+                "macro_rules! println { () => { use self::deep_h as helper; }; }\npub mod parse_pack;\n",
+                sub_txt_v1,
+                sub_txt_v2,
+            ),
+            (
+                "#[macro_use]\npub mod mac { macro_rules! println { () => { use self::deep_h as helper; }; } }\npub mod parse_pack;\n",
+                sub_txt_v1,
+                sub_txt_v2,
+            ),
+        ];
+        let mut idx = 0usize;
+        for (lib_s, s1, s2) in pos_crates {
+            assert_valid_crate(idx, lib_s, s1);
+            assert_valid_crate(idx + 1, lib_s, s2);
+            idx += 2;
+            let sig1 = compute_sig(lib_s, s1);
+            let sig2 = compute_sig(lib_s, s2);
+            assert_ne!(
+                sig1.parse_raw_ver, sig2.parse_raw_ver,
+                "parent lib.rs prelude-removal/macro-shadow must rotate parse_raw_ver:\n{lib_s}"
+            );
+            assert_ne!(
+                sig1.parse_ctx_ver, sig2.parse_ctx_ver,
+                "parent lib.rs prelude-removal/macro-shadow must rotate parse_ctx_ver:\n{lib_s}"
+            );
+        }
+
+        // 음성 3쌍: (1) 일반 std `lib.rs`, (2) 상시 거짓 `#![cfg_attr(any(), no_std)]` `lib.rs`,
+        // (3) `lib.rs`의 무관한 함수 블록 내부에만 갇힌 `macro_rules! println` (하위 모듈 비가시).
+        let sub_std_neg_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 99 } pub fn strip_dynamic_fields() -> usize { #[allow(unused_imports)] use self::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_std_neg_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 100 } pub fn strip_dynamic_fields() -> usize { #[allow(unused_imports)] use self::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let neg_crates: [(&str, &str, &str); 3] = [
+            ("pub mod parse_pack;\n", sub_std_neg_v1, sub_std_neg_v2),
+            ("#![cfg_attr(any(), no_std)]\npub mod parse_pack;\n", sub_std_neg_v1, sub_std_neg_v2),
+            (
+                "pub fn local_only() { macro_rules! println { () => {}; } println!(); }\npub mod parse_pack;\n",
+                sub_std_neg_v1,
+                sub_std_neg_v2,
+            ),
+        ];
+        for (lib_s, s1, s2) in neg_crates {
+            assert_valid_crate(idx, lib_s, s1);
+            assert_valid_crate(idx + 1, lib_s, s2);
+            idx += 2;
+            let sig1 = compute_sig(lib_s, s1);
+            let sig2 = compute_sig(lib_s, s2);
+            assert_eq!(
+                sig1, sig2,
+                "normal std parent lib.rs must not over-invalidate stage sigs:\n{lib_s}"
+            );
+        }
+
+        // fail-closed(INV-03): 깨진 `lib.rs` 토큰화 오류는 침묵 통과 없이 Err 를 반환한다.
+        let mut broken_lib = test_pack_sources(sub_std_neg_v1);
+        broken_lib.lib_rs = "pub mod parse_pack; const X: &str = \"unterminated";
+        assert!(
+            buildsig::compute_stage_base_sigs(
+                lock,
+                root_toml,
+                "",
+                TEST_CARGO_LOCK,
+                &broken_lib,
+                main_rs,
+                "pipe",
+            )
+            .is_err(),
+            "malformed lib.rs must fail closed"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -22681,6 +22852,7 @@ fn main() {
             let build_hash = buildsig::hash_files_rust_normalized(&dir, &hash_files, &[]).unwrap();
             let pipe_hash = buildsig::hash_files_rust_normalized(&dir, &hash_files, &[]).unwrap();
             let ps = buildsig::KlawPackSources {
+                lib_rs: "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
                 parse_pack_rs: parse_pack_s,
                 conv_rs: conv_s,
                 pickle_rs: pickle_s,
@@ -22760,6 +22932,7 @@ fn main() {
 
         // 음성 2(fail-closed, INV-03): 빈 모듈이나 토큰화 오류 소스는 침묵 통과 없이 Err 를 반환한다.
         let empty_conv = buildsig::KlawPackSources {
+            lib_rs: "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
             parse_pack_rs: &pack_rs,
             conv_rs: "// comments only\n",
             pickle_rs: pickle_v1,
@@ -22771,6 +22944,7 @@ fn main() {
             "empty normalized conv.rs must fail closed"
         );
         let broken_pyjson = buildsig::KlawPackSources {
+            lib_rs: "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
             parse_pack_rs: &pack_rs,
             conv_rs: conv_v1,
             pickle_rs: pickle_v1,

@@ -1911,6 +1911,9 @@ struct RustUseIndex {
     /// 별칭 대상(`$p` 의 `p`)만으로는 후보에 들어가지 않으므로, 후보 확장에 포함한다
     /// (#1140 BLK-1, #1143 `arg_idents` 이식).
     macro_arg_idents: std::collections::BTreeSet<String>,
+    /// 상위 모듈(`lib.rs`)에서 `#[macro_use] mod ext;`·`#[macro_use] extern crate ...;`처럼
+    /// 본문을 알 수 없는 외부 매크로 스코프가 유입됐는지 여부(#1140 BLK-B).
+    has_unbounded_macro_use: bool,
 }
 
 /// 이름 바인딩을 만들지 않는 표준 식 전용 매크로. 블록 문장 경계에 있어도
@@ -1987,19 +1990,25 @@ fn use_bound_name(toks: &[RustTok<'_>], idx: usize) -> bool {
     next_is_end && prev_is_seg_start
 }
 
-/// cfg predicate 토큰이 명백히 거짓인지 보수적으로 판정한다(예: `false`, 빈 `any()`,
-/// 모든 인자가 명백히 거짓인 `any(...)`, 하나 이상의 인자가 명백히 거짓인 `all(...)`).
-/// `feature = "..."` 처럼 확정할 수 없는 조건은 거짓으로 단정하지 않고 `false`를 돌려준다.
-fn cfg_pred_is_clearly_false(toks: &[RustTok<'_>]) -> bool {
+/// cfg predicate 토큰을 3값 논리(`Some(true)` 명백히 참, `Some(false)` 명백히 거짓,
+/// `None` 확정 불가)로 보수 평가한다.
+/// - `true` / 빈 `all()` / 모든 인자가 참인 `all(...)` / 하나 이상 참인 `any(...)` -> `Some(true)`
+/// - `false` / 빈 `any()` / 모든 인자가 거짓인 `any(...)` / 하나 이상 거짓인 `all(...)` -> `Some(false)`
+/// - `not(x)` -> `cfg_pred_eval(x)` 반전(`None`이면 `None` 유지)
+/// - `feature = "..."` 등 확정 불가 조건 -> `None` (fail-closed)
+fn cfg_pred_eval(toks: &[RustTok<'_>]) -> Option<bool> {
     if toks.len() == 1 && toks[0].is_ident("false") {
-        return true;
+        return Some(false);
+    }
+    if toks.len() == 1 && toks[0].is_ident("true") {
+        return Some(true);
     }
     if toks.len() < 3
         || toks[0].kind != RustTokKind::Ident
         || !toks[1].is_punct("(")
         || !toks[toks.len() - 1].is_punct(")")
     {
-        return false;
+        return None;
     }
     // `name(...)` 하나가 슬라이스 전체여야 한다(뒤에 다른 토큰이 붙은 형태 배제).
     let mut depth = 0i32;
@@ -2016,10 +2025,10 @@ fn cfg_pred_is_clearly_false(toks: &[RustTok<'_>]) -> bool {
         }
     }
     if !balanced_to_end {
-        return false;
+        return None;
     }
     let inner = &toks[2..toks.len() - 1];
-    // 최상위 `,` 로 인자를 나눈다.
+    // 최상위 `,` 로 인자를 나눈다(후행 쉼표 허용).
     let mut args: Vec<&[RustTok<'_>]> = Vec::new();
     let mut pdepth = 0i32;
     let mut seg = 0usize;
@@ -2037,18 +2046,36 @@ fn cfg_pred_is_clearly_false(toks: &[RustTok<'_>]) -> bool {
         args.push(&inner[seg..]);
     }
     match toks[0].name() {
-        "any" => args.iter().all(|a| cfg_pred_is_clearly_false(a)),
-        "all" => args.iter().any(|a| cfg_pred_is_clearly_false(a)),
-        _ => false,
+        "any" => {
+            if args.iter().any(|a| cfg_pred_eval(a) == Some(true)) {
+                Some(true)
+            } else if args.iter().all(|a| cfg_pred_eval(a) == Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        "all" => {
+            if args.iter().any(|a| cfg_pred_eval(a) == Some(false)) {
+                Some(false)
+            } else if args.iter().all(|a| cfg_pred_eval(a) == Some(true)) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        "not" if args.len() == 1 => cfg_pred_eval(args[0]).map(|v| !v),
+        _ => None,
     }
 }
 
 /// 속성 대괄호 안 내용(`#[...]`·`#![...]`의 `[...]` 내부)이 `no_std` 또는
 /// `no_implicit_prelude`를 활성화할 수 있는지 보수적으로 판정한다.
-/// - 직접 속성(`no_std`, `no_implicit_prelude`): 활성.
-/// - `cfg_attr(조건, 속성...)`: 조건이 명백히 거짓(예: `any()`)이면 제외하고, 그 밖의
-///   조건(확정 불가능한 `feature = ...` 포함)은 fail-closed로 인자 속성에서
-///   `no_std`/`no_implicit_prelude` 식별자가 보이면 활성으로 본다.
+/// - 직접 속성(`no_std`, `no_implicit_prelude`, raw identifier `r#...` 포함): 활성.
+/// - `cfg_attr(조건, 속성...)`(`r#cfg_attr` 및 중첩 `cfg_attr` 포함): 조건이 명백히 거짓
+///   (`any()`, `false`, `not(all())` 등)이면 제외하고, 그 밖의 조건은 각 하위 속성에 대해
+///   재귀 판정하여 하나라도 활성이면 활성으로 본다(#1140 BLK-A).
+///
 /// 문자열 리터럴(`doc = "no_std"`)은 식별자가 아니므로 잡지 않는다.
 fn attr_implies_no_prelude(inner: &[RustTok<'_>]) -> bool {
     if inner.is_empty() {
@@ -2059,10 +2086,27 @@ fn attr_implies_no_prelude(inner: &[RustTok<'_>]) -> bool {
     {
         return true;
     }
-    if !(inner[0].is_ident("cfg_attr")
+    if !(inner[0].kind == RustTokKind::Ident
+        && inner[0].name() == "cfg_attr"
         && inner.get(1).is_some_and(|t| t.is_punct("("))
         && inner.last().is_some_and(|t| t.is_punct(")")))
     {
+        return false;
+    }
+    let mut pdepth = 0i32;
+    let mut balanced_to_end = false;
+    for (idx, t) in inner.iter().enumerate().skip(1) {
+        if t.is_punct("(") {
+            pdepth += 1;
+        } else if t.is_punct(")") {
+            pdepth -= 1;
+            if pdepth == 0 {
+                balanced_to_end = idx == inner.len() - 1;
+                break;
+            }
+        }
+    }
+    if !balanced_to_end {
         return false;
     }
     let body = &inner[2..inner.len() - 1];
@@ -2081,12 +2125,25 @@ fn attr_implies_no_prelude(inner: &[RustTok<'_>]) -> bool {
     let Some(comma) = comma else {
         return false;
     };
-    if cfg_pred_is_clearly_false(&body[..comma]) {
+    if cfg_pred_eval(&body[..comma]) == Some(false) {
         return false;
     }
-    body[comma + 1..].iter().any(|t| {
-        t.kind == RustTokKind::Ident && matches!(t.name(), "no_std" | "no_implicit_prelude")
-    })
+    let rest = &body[comma + 1..];
+    let mut sub_depth = 0i32;
+    let mut seg = 0usize;
+    for (idx, t) in rest.iter().enumerate() {
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            sub_depth += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            sub_depth = (sub_depth - 1).max(0);
+        } else if sub_depth == 0 && t.is_punct(",") {
+            if attr_implies_no_prelude(&rest[seg..idx]) {
+                return true;
+            }
+            seg = idx + 1;
+        }
+    }
+    seg < rest.len() && attr_implies_no_prelude(&rest[seg..])
 }
 
 /// 크레이트·모듈·아이템에 붙은 내부(`#![...]`)·외부(`#[...]`) 속성 중
@@ -2138,13 +2195,130 @@ fn has_no_prelude_env_attr(toks: &[RustTok<'_>]) -> bool {
     false
 }
 
-fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
+#[derive(Clone, Debug, Default)]
+struct ParentCrateEnv {
+    /// 상위 크레이트 루트(`lib.rs` 등)에서 `#![no_std]`, `#![no_implicit_prelude]`,
+    /// 또는 하위 모듈 선언의 `#[no_implicit_prelude]`가 활성일 수 있는지 여부.
+    no_prelude_env: bool,
+    /// 상위 모듈(`lib.rs`)에서 `mod <submod>;` 선언 이전의 조상 블록에서 유입된
+    /// 텍스트 스코프 매크로 섀도잉(`macro_rules! println`, `#[macro_use] mod ...` 등).
+    textual_shadows: Vec<Option<String>>,
+    /// 상위 모듈의 가시 텍스트 매크로 정의 본문이 참조할 수 있는 식별자 집합.
+    parent_macro_idents: std::collections::BTreeSet<String>,
+    /// 상위 모듈에 `#[macro_use] mod ext;`·`#[macro_use] extern crate ...;` 등 본문 미확정
+    /// 매크로 수입이 있는지 여부.
+    has_unbounded_macro_use: bool,
+    /// 상위 크레이트 루트(`lib.rs`)에서 가려진 표준 라이브러리 루트 이름 집합.
+    local_std_roots: std::collections::BTreeSet<String>,
+}
+
+fn is_ancestor_block_scope(
+    block_parent: &BTreeMap<usize, usize>,
+    child_scope: usize,
+    anc_scope: usize,
+) -> bool {
+    let mut cur = child_scope;
+    loop {
+        if cur == anc_scope {
+            return true;
+        }
+        if cur == usize::MAX {
+            return false;
+        }
+        cur = block_parent.get(&cur).copied().unwrap_or(usize::MAX);
+    }
+}
+
+fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<ParentCrateEnv, String> {
+    let raw_toks = tokenize_rust(parent_src)
+        .map_err(|m| format!("상위 모듈 Rust 토큰화 실패: {m}"))?;
+    let toks = strip_cfg_test_items(&raw_toks);
+    if toks.is_empty() {
+        return Ok(ParentCrateEnv::default());
+    }
+    let no_prelude_env = has_no_prelude_env_attr(&toks);
+    let parent_idx = index_std_macro_shadows_with_env(&toks, &ParentCrateEnv::default());
+    let mut submod_sites: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_punct("{") {
+            stack.push(i);
+        } else if t.is_punct("}") {
+            stack.pop();
+        } else if t.is_ident("mod")
+            && toks
+                .get(i + 1)
+                .is_some_and(|n| n.kind == RustTokKind::Ident && n.name() == submod_name)
+            && toks.get(i + 2).is_some_and(|p| p.is_punct(";"))
+        {
+            submod_sites.push((i, stack.last().copied().unwrap_or(usize::MAX)));
+        }
+    }
+    let mut textual_shadows: Vec<Option<String>> = Vec::new();
+    let mut has_unbounded_macro_use = false;
+    for s in &parent_idx.shadows {
+        if !s.textual {
+            continue;
+        }
+        let visible_to_submod = if submod_sites.is_empty() {
+            s.scope == usize::MAX
+        } else {
+            submod_sites.iter().any(|&(mod_pos, mod_scope)| {
+                s.pos < mod_pos && is_ancestor_block_scope(&parent_idx.block_parent, mod_scope, s.scope)
+            })
+        };
+        if visible_to_submod {
+            if s.name.is_none() {
+                has_unbounded_macro_use = true;
+            }
+            if !textual_shadows.contains(&s.name) {
+                textual_shadows.push(s.name.clone());
+            }
+        }
+    }
+    let mut parent_macro_idents: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    if !textual_shadows.is_empty() {
+        for d in index_rust_defs(&toks) {
+            if d.kind == "macro" {
+                for t in &toks[d.start..d.end.min(toks.len())] {
+                    if t.kind == RustTokKind::Ident
+                        && !is_rust_keyword(t.text)
+                        && t.text != "_"
+                    {
+                        parent_macro_idents.insert(t.name().to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(ParentCrateEnv {
+        no_prelude_env,
+        textual_shadows,
+        parent_macro_idents,
+        has_unbounded_macro_use,
+        local_std_roots: parent_idx.local_std_roots,
+    })
+}
+
+fn index_std_macro_shadows_with_env(
+    toks: &[RustTok<'_>],
+    parent_env: &ParentCrateEnv,
+) -> StdMacroShadowIndex {
     let mut out = StdMacroShadowIndex {
         shadows: Vec::new(),
         block_parent: BTreeMap::new(),
-        local_std_roots: std::collections::BTreeSet::new(),
+        local_std_roots: parent_env.local_std_roots.clone(),
     };
-    let no_std_env = has_no_prelude_env_attr(toks);
+    for inherited_name in &parent_env.textual_shadows {
+        out.shadows.push(StdMacroShadow {
+            name: inherited_name.clone(),
+            scope: usize::MAX,
+            pos: 0,
+            textual: false,
+        });
+    }
+    let no_std_env = parent_env.no_prelude_env || has_no_prelude_env_attr(toks);
     let mut stack: Vec<usize> = Vec::new();
     // `use std::println;` 후보 섀도잉. 로컬 `mod std`·`use ... as std`가
     // 파일 어디에든 있으면(도입 순서 무관) 그 수입은 표준 라이브러리가 아니라
@@ -2716,7 +2890,9 @@ fn item_is_cfg_gated(toks: &[RustTok<'_>], item_idx: usize) -> bool {
         }
         if toks
             .get(k + 1)
-            .is_some_and(|t| t.is_ident("cfg") || t.is_ident("cfg_attr"))
+            .is_some_and(|t| {
+                t.kind == RustTokKind::Ident && matches!(t.name(), "cfg" | "cfg_attr")
+            })
         {
             return true;
         }
@@ -2725,9 +2901,13 @@ fn item_is_cfg_gated(toks: &[RustTok<'_>], item_idx: usize) -> bool {
     false
 }
 
-fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
-    let shadow_index = index_std_macro_shadows(toks);
-    let mut out = RustUseIndex::default();
+fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -> RustUseIndex {
+    let shadow_index = index_std_macro_shadows_with_env(toks, parent_env);
+    let mut out = RustUseIndex {
+        macro_arg_idents: parent_env.parent_macro_idents.clone(),
+        has_unbounded_macro_use: parent_env.has_unbounded_macro_use,
+        ..RustUseIndex::default()
+    };
     let mut i = 0usize;
     // 현재 토큰을 둘러싼 여는 `{` 의 스택. `use` 별칭의 가시 스코프를 기록한다.
     // (여는 `{` 인덱스, 인라인 `mod` 블록 여부)
@@ -6061,10 +6241,22 @@ fn dot_receiver_class(
 /// 침묵 폴백으로 버리지 않고 `unresolved:<name>` 표식으로 남긴다.
 /// 지정 함수를 찾지 못하거나 본문 있는 정의가 없으면 오류다(fail-closed).
 pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String> {
+    extract_fn_normalized_with_parent(src, names, None)
+}
+
+pub fn extract_fn_normalized_with_parent(
+    src: &str,
+    names: &[&str],
+    parent_mod: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let parent_env = match parent_mod {
+        Some((parent_src, submod_name)) => extract_parent_crate_env(parent_src, submod_name)?,
+        None => ParentCrateEnv::default(),
+    };
     let raw_toks = tokenize_rust(src).map_err(|m| format!("Rust 토큰화 실패: {m}"))?;
     let toks = strip_cfg_test_items(&raw_toks);
     let defs = index_rust_defs(&toks);
-    let use_index = index_rust_uses(&toks);
+    let use_index = index_rust_uses_with_env(&toks, &parent_env);
     let enclosing_block = compute_enclosing_blocks(&toks);
 
     let mut requested: Vec<usize> = Vec::new();
@@ -6578,6 +6770,13 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         for arg in &use_index.macro_arg_idents {
                             if !candidate_names.contains(&arg.as_str()) {
                                 candidate_names.push(arg.as_str());
+                            }
+                        }
+                        if use_index.has_unbounded_macro_use {
+                            for d in &defs {
+                                if !candidate_names.contains(&d.name.as_str()) {
+                                    candidate_names.push(d.name.as_str());
+                                }
                             }
                         }
                     }
@@ -7619,6 +7818,7 @@ fn extract_inline_package_rename(value: &str) -> Option<String> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct KlawPackSources<'a> {
+    pub lib_rs: &'a str,
     pub parse_pack_rs: &'a str,
     pub conv_rs: &'a str,
     pub pickle_rs: &'a str,
@@ -7658,7 +7858,7 @@ pub fn compute_stage_base_sigs(
     //   `parse_raw_ver` 에 포함하고, `conv.rs`·`pickle.rs`(레거시 `.pkl` ↔ JSON 변환·스트리밍)는 문맥 캐시와
     //   승격 경로를 결정하므로 `parse_ctx_ver` 에 포함한다(주석·공백·`#[cfg(test)]` 제외, 문법 오류 시 fail-closed).
     let semantic_ver = extract_const_str(pack.parse_pack_rs, "PACK_SEMANTIC_VER")?;
-    let parse_pack_semantic = extract_fn_normalized(
+    let parse_pack_semantic = extract_fn_normalized_with_parent(
         pack.parse_pack_rs,
         &[
             "strip_dynamic_fields",
@@ -7666,6 +7866,7 @@ pub fn compute_stage_base_sigs(
             "remove_key_preserve_order",
             "ascii_decimal_digits",
         ],
+        Some((pack.lib_rs, "parse_pack")),
     )?;
     let pyjson_norm =
         normalize_required_rust_module("crates/klaw-pack/src/pyjson.rs", pack.pyjson_rs)?;

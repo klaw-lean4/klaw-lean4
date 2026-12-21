@@ -91,6 +91,8 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("repos.lock.json 읽기 실패: {e}")));
     let root_cargo_toml_txt = std::fs::read_to_string(&root_cargo_toml_path)
         .unwrap_or_else(|e| fail(&format!("루트 Cargo.toml 읽기 실패: {e}")));
+    let pack_lib_rs_src = std::fs::read_to_string(&pack_lib_rs_path)
+        .unwrap_or_else(|e| fail(&format!("crates/klaw-pack/src/lib.rs 읽기 실패: {e}")));
     let parse_pack_rs_src = std::fs::read_to_string(&parse_pack_rs_path)
         .unwrap_or_else(|e| fail(&format!("crates/klaw-pack/src/parse_pack.rs 읽기 실패: {e}")));
     let conv_rs_src = std::fs::read_to_string(&conv_rs_path)
@@ -162,6 +164,7 @@ fn main() {
         buildsig::hash_files_rust_normalized(repo_root, &pipe_files, &[]).unwrap_or_else(|m| fail(&m));
 
     let pack_srcs = buildsig::KlawPackSources {
+        lib_rs: &pack_lib_rs_src,
         parse_pack_rs: &parse_pack_rs_src,
         conv_rs: &conv_rs_src,
         pickle_rs: &pickle_rs_src,
