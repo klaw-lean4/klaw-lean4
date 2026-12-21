@@ -2528,6 +2528,10 @@ fn find_control_block_open(
                     k = c + 1;
                     continue;
                 }
+                // 반환형이 없어도 매개변수 목록 자체는 건너뛴다. 구조체 패턴
+                // 매개변수(`|S { v }: S|`)의 `{` 를 본문으로 오인하면 안 된다.
+                k = cb + 1;
+                continue;
             }
         }
         if t.is_punct("{") {
@@ -2661,6 +2665,251 @@ fn is_condition_let_token(toks: &[RustTok<'_>], i: usize) -> bool {
     i > 0 && matches!(toks[i - 1].text, "if" | "while" | "&&")
 }
 
+/// 클로저 매개변수 구간 하나(`이름[: 타입]`·튜플/슬라이스/참조 패턴 등)의 모양인지 판정한다.
+fn closure_param_segment_shape_ok(toks: &[RustTok<'_>], s0: usize, s1: usize) -> bool {
+    let mut s = s0;
+    // 바인딩 모드(`mut`·`ref`·`ref mut`)를 벗긴다.
+    while s < s1 && (toks[s].is_ident("mut") || toks[s].is_ident("ref")) {
+        s += 1;
+    }
+    // 참조 패턴 `&pat`·`&mut pat`.
+    if s < s1 && toks[s].is_punct("&") {
+        s += 1;
+        if s < s1 && toks[s].is_ident("mut") {
+            s += 1;
+        }
+    }
+    if s >= s1 {
+        return false;
+    }
+    let first = &toks[s];
+    let first_ok = (first.kind == RustTokKind::Ident && !is_rust_keyword(first.text))
+        || first.is_punct("(")
+        || first.is_punct("[");
+    if !first_ok {
+        return false;
+    }
+    // 최상위 `:` 가 패턴부와 타입부를 가른다. 타입부가 비면 매개변수가 아니다.
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    let mut pattern_end = s1;
+    for k in s..s1 {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+        } else if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("=>") || t.is_punct(";") {
+                return false;
+            }
+            if t.is_punct(":") {
+                pattern_end = k;
+                break;
+            }
+        }
+        if paren < 0 || bracket < 0 || brace < 0 {
+            return false;
+        }
+    }
+    if pattern_end < s1 && pattern_end + 1 >= s1 {
+        return false;
+    }
+    // 패턴부 최상위 연산자·필드 접근은 매개변수 패턴이 아니다
+    // (or-패턴 구간에 섞인 갈래 본문 `t.helper` 등을 거른다).
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    for k in s..pattern_end {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+        } else if paren == 0
+            && bracket == 0
+            && brace == 0
+            && matches!(
+                t.text,
+                "." | "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "&&" | "||" | "="
+            )
+        {
+            return false;
+        }
+    }
+    // 식별자 패턴 뒤에는 경로·생성자·구조체·`@`·매크로만 올 수 있다
+    // (`e String` 같은 두 식별자 나열은 매개변수가 아니다).
+    if first.kind == RustTokKind::Ident && s + 1 < pattern_end {
+        let second = &toks[s + 1];
+        if !(second.is_punct("::")
+            || second.is_punct("(")
+            || second.is_punct("{")
+            || second.is_punct("@")
+            || second.is_punct("!"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `..` 뒤 `|` 가 범위식 우변 클로저(`..|e: String| e.len()`)인지, RangeFrom
+/// or-패턴(`5.. | 0 => ...`)인지 매개변수 목록 모양으로 가른다(#1120 BLK-1).
+/// 앞 토큰 `..` 만으로는 두 경우가 토큰 모양이 같아, or-패턴을 클로저로 오인하면
+/// 다음 or-패턴 `|` 까지 구간에서 수집한 이름이 가짜 바인딩으로 등록돼 후속
+/// 갈래의 plain 참조를 가리는 과소무효화가 된다. 모양이 성립하지 않으면
+/// 클로저가 아닌 쪽(과잉무효화 방향)으로 접는다.
+fn closure_param_list_shape_ok(toks: &[RustTok<'_>], i: usize) -> bool {
+    // 닫힘 `|` 를 찾는다. 그 전에 최상위 `=>`·`;` 가 나오면 갈래 본문이 섞인
+    // or-패턴 구간이므로 클로저가 아니다.
+    let mut depth = 0i32;
+    let mut close = None;
+    for m in i + 1..toks.len() {
+        let t = &toks[m];
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            depth += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if depth == 0 && t.is_punct("|") {
+            close = Some(m);
+            break;
+        } else if depth == 0 && (t.is_punct("=>") || t.is_punct(";")) {
+            return false;
+        }
+    }
+    let Some(cb) = close else { return false };
+    if cb == i + 1 {
+        return false;
+    }
+    // 최상위 쉼표로 매개변수를 나눈다(타입 제네릭 안 쉼표는 각괄호 깊이로 제외).
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = i + 1;
+    let (mut paren, mut bracket, mut brace, mut angle) = (0i32, 0i32, 0i32, 0i32);
+    for k in i + 1..cb {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+        } else if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") {
+                angle = (angle - 1).max(0);
+            } else if t.is_punct(">>") {
+                angle = (angle - 2).max(0);
+            } else if angle == 0 && t.is_punct(",") {
+                segs.push((seg_start, k));
+                seg_start = k + 1;
+            }
+        }
+    }
+    segs.push((seg_start, cb));
+    for (idx, &(s0, s1)) in segs.iter().enumerate() {
+        if s0 == s1 {
+            // 후행 쉼표(`|e,|`)만 빈 구간을 허용한다.
+            if idx + 1 == segs.len() && segs.len() > 1 {
+                continue;
+            }
+            return false;
+        }
+        if !closure_param_segment_shape_ok(toks, s0, s1) {
+            return false;
+        }
+    }
+    // 닫힘 `|` 뒤를 본다. 최상위 `=>` 가 쉼표·세미콜론·짝 없는 닫힘보다 먼저
+    // 나오면 or-패턴 연속(`| 0 | 1 => ...`)이지 클로저 본문이 아니다. 단,
+    // 균형 잡힌 블록 그룹을 지난 뒤 패턴 토큰을 거쳐 나오는 `=>` 는 블록 본문
+    // 클로저 뒤 다음 갈래의 화살표이므로 클로저로 인정한다.
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    let mut completed_brace = false;
+    for k in cb + 1..toks.len() {
+        let t = &toks[k];
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("=>") {
+                return completed_brace && !toks[k - 1].is_punct("}");
+            }
+            if t.is_punct(",") || t.is_punct(";") {
+                return true;
+            }
+            if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+                return true;
+            }
+        }
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+            if brace == 0 && paren == 0 && bracket == 0 {
+                completed_brace = true;
+            }
+        }
+        if paren < 0 || bracket < 0 || brace < 0 {
+            return true;
+        }
+    }
+    true
+}
+
+/// 클로저 매개변수 바인딩의 가시 구간 끝. match scrutinee 클로저
+/// (`match |e| ... { arms }`, `match move`·`match &mut`·`match ..` 변형 포함)는
+/// 본문이 갈래 여는 `{` 앞에서 끝나므로, 바인딩이 갈래까지 새지 않게 캡한다.
+/// 갈래 경계를 확정할 수 없으면 빈 구간으로 degrade 해 과잉무효화 방향으로 접는다.
+fn closure_visible_body_end(
+    toks: &[RustTok<'_>],
+    open: usize,
+    body_from: usize,
+    cur_block_end: usize,
+    scan_limit: usize,
+) -> usize {
+    let default = closure_body_end(toks, body_from, cur_block_end);
+    let mut j = open;
+    while j > 0 && matches!(toks[j - 1].text, "move" | "async" | "&" | "mut" | ".." | "..=") {
+        j -= 1;
+    }
+    if j > 0 && toks[j - 1].is_ident("match") {
+        return match find_control_block_open(toks, open, scan_limit, false) {
+            Some(arms) if arms >= body_from => default.min(arms),
+            _ => body_from,
+        };
+    }
+    default
+}
+
 /// `|` 토큰이 클로저 매개변수 목록의 시작인지 판정한다(이항 비트 OR `a | b` 와 구분).
 fn is_closure_param_open(toks: &[RustTok<'_>], i: usize) -> bool {
     if i == 0 {
@@ -2671,9 +2920,15 @@ fn is_closure_param_open(toks: &[RustTok<'_>], i: usize) -> bool {
     if toks[i - 1].kind == RustTokKind::Lifetime && i >= 2 && toks[i - 2].is_ident("break") {
         return true;
     }
+    // `..` 뒤 `|` 는 RangeFrom or-패턴과 토큰 모양이 같아 매개변수 목록
+    // 모양이 성립할 때만 클로저로 인정한다(#1120 BLK-1). `..=` 뒤 `|` 는
+    // 패턴에서 성립하지 않으므로(종료값 필수) 그대로 클로저다.
+    if toks[i - 1].is_punct("..") {
+        return closure_param_list_shape_ok(toks, i);
+    }
     matches!(
         toks[i - 1].text,
-        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "break" | "[" | ":" | "&&" | "||" | "&" | ".." | "..=" | "mut"
+        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "break" | "[" | ":" | "&&" | "||" | "&" | "..=" | "mut" | "match"
     )
 }
 
@@ -3143,7 +3398,8 @@ fn collect_fn_local_bindings(
             }
             if let Some(cb) = close_bar {
                 let body_from = cb + 1;
-                let body_to = closure_body_end(toks, body_from, cur_block_end);
+                let body_to =
+                    closure_visible_body_end(toks, i, body_from, cur_block_end, body_close);
                 let mut seg = pat_s;
                 let mut pd = 0i32;
                 for p in pat_s..cb {
@@ -3882,7 +4138,7 @@ fn collect_receiver_type_classes(
             }
             if let Some(cb) = close_bar {
                 let body_from = cb + 1;
-                let body_to = closure_body_end(toks, body_from, cur_block_end);
+                let body_to = closure_visible_body_end(toks, i, body_from, cur_block_end, end);
                 record_param_receiver_bindings(
                     toks,
                     pat_s,

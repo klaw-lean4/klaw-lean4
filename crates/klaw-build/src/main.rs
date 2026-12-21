@@ -19416,6 +19416,91 @@ fn main() {
                 "BLK-1a/1b control: real body binding must remain shadowed: {a}"
             );
         }
+
+        // #1120 BLK-1 (검증 7910876892) 회귀 양성(4종): RangeFrom or-패턴
+        // `5.. | 0` 의 `|` 는 클로저 매개변수 시작이 아니다. 앞 토큰 `..` 만으로
+        // 클로저로 오인하면 다음 or-패턴 `|` 까지의 구간에서 수집한 이름이 가짜
+        // 지역 바인딩으로 등록돼 후속 갈래의 plain `helper` 참조를 가린다
+        // (과소무효화). 네 입력 모두 `rustc --edition 2021 --crate-type=lib` 로
+        // 유효 Rust 임을 확인했다.
+        let blk1_orpat_pos_pairs: [(&str, &str); 4] = [
+            // (1) 검증 코멘트 원문 재현.
+            (
+                "struct S; impl S { fn len(&self) -> usize { 1 } } struct T { helper: usize } fn helper() -> usize { 1 } pub fn main_fn(s: S, n: u32, t: T) -> usize { match n { 5.. | 0 => { t.helper }, 1..=4 | 2 => { let f = helper; f() }, _ => s.len(), } }",
+                "struct S; impl S { fn len(&self) -> usize { 1 } } struct T { helper: usize } fn helper() -> usize { 2 } pub fn main_fn(s: S, n: u32, t: T) -> usize { match n { 5.. | 0 => { t.helper }, 1..=4 | 2 => { let f = helper; f() }, _ => s.len(), } }",
+            ),
+            // (2) 상수 RangeFrom 패턴 `START.. | 0`.
+            (
+                "struct T { helper: usize } const START: u32 = 5; fn helper() -> usize { 1 } pub fn main_fn(n: u32, t: T) -> usize { match n { START.. | 0 => { t.helper }, 1..=4 | 2 => { let f = helper; f() }, _ => 0, } }",
+                "struct T { helper: usize } const START: u32 = 5; fn helper() -> usize { 2 } pub fn main_fn(n: u32, t: T) -> usize { match n { START.. | 0 => { t.helper }, 1..=4 | 2 => { let f = helper; f() }, _ => 0, } }",
+            ),
+            // (3) 블록 갈래 사이 쉼표가 없는 변형.
+            (
+                "struct T { helper: usize } fn helper() -> usize { 1 } pub fn main_fn(n: u32, t: T) -> usize { match n { 5.. | 0 => { t.helper } 1..=4 | 2 => { let f = helper; f() } _ => 0 } }",
+                "struct T { helper: usize } fn helper() -> usize { 2 } pub fn main_fn(n: u32, t: T) -> usize { match n { 5.. | 0 => { t.helper } 1..=4 | 2 => { let f = helper; f() } _ => 0 } }",
+            ),
+            // (4) or-대안이 리터럴 하나뿐인 변형 `5.. | 0 | 1`.
+            (
+                "struct T { helper: usize } fn helper() -> usize { 1 } pub fn main_fn(n: u32, t: T) -> usize { match n { 5.. | 0 | 1 => { t.helper } _ => { let f = helper; f() } } }",
+                "struct T { helper: usize } fn helper() -> usize { 2 } pub fn main_fn(n: u32, t: T) -> usize { match n { 5.. | 0 | 1 => { t.helper } _ => { let f = helper; f() } } }",
+            ),
+        ];
+        for (a, b) in blk1_orpat_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 or-pattern: RangeFrom or-pattern bar must not hide plain fn ref in a later arm: {a}"
+            );
+        }
+        // BLK-1 or-패턴 음성 대조(3종): 범위식 우변 클로저 `..|helper|` 와
+        // match scrutinee 클로저 `match |helper|` 의 매개변수 섀도는 본문 안에서
+        // 계속 무회전이어야 하고, or-패턴 실제 바인딩도 갈래 본문에서 무회전이다.
+        let blk1_orpat_neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { let _r = ..|helper: u32| helper as usize + 1; 0 }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { let _r = ..|helper: u32| helper as usize + 1; 0 }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match |helper: String| helper.len() { f => f(String::new()) } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match |helper: String| helper.len() { f => f(String::new()) } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { match x { Some(helper) | Some(helper) => helper + 1, None => 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { match x { Some(helper) | Some(helper) => helper + 1, None => 0 } }",
+            ),
+        ];
+        for (a, b) in blk1_orpat_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 or-pattern control: real closure/arm binding shadow must not rotate: {a}"
+            );
+        }
+
+        // #1120 NB-1 (검증 7910876892) 경계 양성(3종): match scrutinee 클로저
+        // 매개변수 바인딩은 클로저 본문에만 가시이고 match 갈래까지 새면 안 된다.
+        // 갈래 안 plain `helper` 참조가 같은 파일 `fn helper` 를 끌어와 회전해야 한다.
+        let nb1_scrutinee_pos_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match |helper: String| helper.len() { f => { let g = helper; g() + f(String::new()) } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match |helper: String| helper.len() { f => { let g = helper; g() + f(String::new()) } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match move |helper: String| helper.len() { f => { let g = helper; g() + f(String::new()) } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match move |helper: String| helper.len() { f => { let g = helper; g() + f(String::new()) } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match ..|helper: String| helper.len() { f => { let g = helper; g() + f.end(String::new()) } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match ..|helper: String| helper.len() { f => { let g = helper; g() + f.end(String::new()) } } }",
+            ),
+        ];
+        for (a, b) in nb1_scrutinee_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "NB-1 scrutinee closure param must not leak into match arms: {a}"
+            );
+        }
     }
 
     #[test]
@@ -19525,7 +19610,7 @@ fn main() {
         // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
         // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
         // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
-        let scoped_pos_cases: [&str; 14] = [
+        let scoped_pos_cases: [&str; 17] = [
             // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
             // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
@@ -19550,6 +19635,14 @@ fn main() {
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: String| e.len(); s.len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..=|e: String| e.len(); s.len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = &mut |e: String| e.len(); let _ = f; s.len() }",
+            // (h) #1120 합당 nb-1 (검증 7910876892): match scrutinee 클로저
+            // `match |e: String| e.len()` 의 외부 수신자 표식도 유지돼야 한다.
+            // 앞 토큰 `match` 가 목록에 없어 표식이 소실됐다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: String| e.len() { f => s.len() + f(String::new()) } }",
+            // (i) 범위식 우변 클로저 모양 검사(BLK-1 or-패턴 오인 방지)가
+            // `mut`·제네릭 타입(쉼표 포함) 매개변수 클로저까지 거부하면 안 된다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|mut e: String| e.len(); s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: std::collections::HashMap<String, u32>| e.len(); s.len() }",
         ];
         for src in scoped_pos_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
@@ -19561,7 +19654,7 @@ fn main() {
 
         // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
         // 수신자는 표식을 남기지 않는다(스코프 정밀도).
-        let scoped_neg_cases: [&str; 11] = [
+        let scoped_neg_cases: [&str; 14] = [
             // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
             // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
@@ -19579,6 +19672,11 @@ fn main() {
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: S| e.len(); s.len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..=|e: S| e.len(); s.len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = &mut |e: S| e.len(); let _ = f; s.len() }",
+            // (h) 음성 대조: match scrutinee 클로저라도 로컬 타입이면 표식이 없다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: S| e.len() { f => s.len() + f(S) } }",
+            // (i) 음성 대조: `mut`·제네릭 로컬 타입 범위 클로저도 표식이 없다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|mut e: S| e.len(); s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } struct G<T, U>(T, U); impl<T, U> G<T, U> { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: G<String, u32>| e.len(); s.len() }",
         ];
         for src in scoped_neg_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
