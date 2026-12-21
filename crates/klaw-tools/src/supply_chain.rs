@@ -1,4 +1,4 @@
-//! 공급망·매니페스트 고정 검사 (#921, #806, #787).
+//! 공급망·매니페스트 고정 검사 (#921, #806, #787, #1108).
 //!
 //! - `klaw-tools supply-chain-check [--root DIR]`
 //!
@@ -6,12 +6,18 @@
 //! 1. 워크스페이스 루트 `Cargo.lock` 이 있고, 멤버 디렉터리의 죽은 `Cargo.lock` 이 없다.
 //! 2. 같은 의존성을 쓰는 모든 크레이트가 같은 피처를 선언한다
 //!    (워크스페이스 전체 빌드와 `-p <크레이트>` 빌드의 피처 통합 결과를 같게 한다).
-//! 3. git 의존성은 `tag` 또는 `rev` 로 고정하고 `branch` 를 쓰지 않으며,
+//! 3. 레지스트리 의존성은 와일드카드(`*`)나 빈 버전 요구를 쓰지 않으며,
+//!    git 의존성은 `tag` 또는 `rev` 로 고정하고 `branch` 를 쓰지 않으며,
 //!    고정한 커밋이 `Cargo.lock` 과 `repos.lock.json` 에서 같다.
 //! 4. `rust-toolchain.toml` 채널과 각 크레이트 `rust-version` 이 있다.
 //! 5. 각 크레이트가 `publish = false`·`autobins = false` 로 게시와 타깃 자동 발견을 막는다.
 //! 6. `[profile.release]` 가 `overflow-checks`·`debug-assertions` 를 켜 검사와 배포의 산술 의미를 같게 한다.
+//! 7. `deny.toml` 이 존재하고 `yanked = "deny"`·`wildcards = "deny"`·`allow-wildcard-paths = true`·
+//!    `unknown-registry/git = "deny"`·`required-git-spec = "tag"`·`unused-* = "deny"` 와
+//!    `ignore` 항목별 유효 `expiry`(미경과)·직접 의존 `allow`·`reason`, 그리고
+//!    `allow-registry`/`allow-git` ↔ `Cargo.lock` 1:1 출처 정합을 만족한다 (#1108).
 
+use chrono::NaiveDate;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,6 +30,7 @@ enum TomlVal {
     Str(String),
     Bool(bool),
     Int(i64),
+    Float(f64),
     Array(Vec<TomlVal>),
     Table(BTreeMap<String, TomlVal>),
 }
@@ -41,6 +48,8 @@ struct DepSpec {
     workspace: bool,
     default_features: bool,
     features: BTreeSet<String>,
+    version: Option<String>,
+    path: Option<String>,
     git: Option<String>,
     tag: Option<String>,
     rev: Option<String>,
@@ -53,6 +62,8 @@ impl Default for DepSpec {
             workspace: false,
             default_features: true,
             features: BTreeSet::new(),
+            version: None,
+            path: None,
             git: None,
             tag: None,
             rev: None,
@@ -244,17 +255,29 @@ fn parse_value(s: &str) -> Result<TomlVal, String> {
             let Some((k, v)) = split_key_val(&part) else {
                 return Err(format!("표 항목이 key = value 가 아님: {part}"));
             };
-            table.insert(k.trim().to_string(), parse_value(v)?);
+            let key = k.trim().to_string();
+            if table.insert(key.clone(), parse_value(v)?).is_some() {
+                return Err(format!("인라인 표에 중복된 키: {key}"));
+            }
         }
         return Ok(TomlVal::Table(table));
     }
     if let Ok(i) = t.parse::<i64>() {
         return Ok(TomlVal::Int(i));
     }
+    if t.chars().any(|c| c.is_ascii_digit())
+        && (t.contains('.') || t.contains('e') || t.contains('E'))
+    {
+        if let Ok(f) = t.parse::<f64>() {
+            if f.is_finite() {
+                return Ok(TomlVal::Float(f));
+            }
+        }
+    }
     Err(format!("해석할 수 없는 TOML 값: {t}"))
 }
 
-/// Cargo.toml·rust-toolchain.toml 에서 쓰는 TOML 부분집합(표제·점 키·인라인 표·배열·문자열).
+/// Cargo.toml·rust-toolchain.toml·deny.toml 에서 쓰는 TOML 부분집합(표제·점 키·인라인 표·배열·문자열·실수).
 fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut doc = TomlDoc::default();
@@ -280,6 +303,7 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
                 return Err(format!("표제가 닫히지 않음: {line}"));
             }
             current = line[1..line.len() - 1].trim().to_string();
+            doc.sections.entry(current.clone()).or_default();
             continue;
         }
         let Some((key, val)) = split_key_val(&line) else {
@@ -295,10 +319,16 @@ fn parse_manifest(text: &str) -> Result<TomlDoc, String> {
             i += 1;
         }
         let parsed = parse_value(&val_text)?;
-        doc.sections
+        let key_trimmed = key.trim().to_string();
+        if doc
+            .sections
             .entry(current.clone())
             .or_default()
-            .insert(key.trim().to_string(), parsed);
+            .insert(key_trimmed.clone(), parsed)
+            .is_some()
+        {
+            return Err(format!("[{current}] 에 중복된 키: {key_trimmed}"));
+        }
     }
     Ok(doc)
 }
@@ -361,6 +391,21 @@ fn bool_field(doc: &TomlDoc, section: &str, key: &str) -> Option<bool> {
     }
 }
 
+fn int_field(doc: &TomlDoc, section: &str, key: &str) -> Option<i64> {
+    match doc.sections.get(section).and_then(|s| s.get(key)) {
+        Some(TomlVal::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn num_field(doc: &TomlDoc, section: &str, key: &str) -> Option<f64> {
+    match doc.sections.get(section).and_then(|s| s.get(key)) {
+        Some(TomlVal::Float(f)) => Some(*f),
+        Some(TomlVal::Int(n)) => Some(*n as f64),
+        _ => None,
+    }
+}
+
 fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, String> {
     let mut spec = DepSpec::default();
     for (key, val) in table {
@@ -386,6 +431,14 @@ fn dep_spec_from_table(table: &BTreeMap<String, TomlVal>) -> Result<DepSpec, Str
                 }
                 _ => return Err("features 값이 배열이 아님".to_string()),
             },
+            "version" => {
+                spec.version = Some(
+                    val_str(val)
+                        .ok_or("version 값이 문자열이 아님")?
+                        .to_string(),
+                )
+            }
+            "path" => spec.path = Some(val_str(val).ok_or("path 값이 문자열이 아님")?.to_string()),
             "git" => spec.git = Some(val_str(val).ok_or("git 값이 문자열이 아님")?.to_string()),
             "tag" => spec.tag = Some(val_str(val).ok_or("tag 값이 문자열이 아님")?.to_string()),
             "rev" => spec.rev = Some(val_str(val).ok_or("rev 값이 문자열이 아님")?.to_string()),
@@ -412,8 +465,10 @@ fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec
                     continue;
                 }
                 match val {
-                    TomlVal::Str(_) => {
-                        raw.entry(key.clone()).or_default();
+                    TomlVal::Str(ver) => {
+                        raw.entry(key.clone())
+                            .or_default()
+                            .insert("version".to_string(), TomlVal::Str(ver.clone()));
                     }
                     TomlVal::Table(t) => {
                         raw.entry(key.clone()).or_default().extend(t.clone());
@@ -422,9 +477,12 @@ fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec
                 }
             }
         } else if let Some(rest) = sec.strip_prefix(&format!("{section}.")) {
-            raw.entry(rest.trim().to_string())
-                .or_default()
-                .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let dep_name = rest.trim();
+            if !dep_name.is_empty() && !dep_name.contains('.') {
+                raw.entry(dep_name.to_string())
+                    .or_default()
+                    .extend(entries.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
         }
     }
     let mut out = BTreeMap::new();
@@ -432,6 +490,73 @@ fn collect_deps(doc: &TomlDoc, section: &str) -> Result<BTreeMap<String, DepSpec
         out.insert(name, dep_spec_from_table(&table)?);
     }
     Ok(out)
+}
+
+/// 멤버 매니페스트 하나에 존재하는 모든 의존성 섹션 루트(`dependencies`, `dev-dependencies`,
+/// `build-dependencies`, `target.<cfg>.{,dev-,build-}dependencies`)를 수집한다.
+fn member_dep_sections(doc: &TomlDoc) -> Vec<String> {
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for base in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if doc
+            .sections
+            .keys()
+            .any(|s| s == base || s.starts_with(&format!("{base}.")))
+        {
+            roots.insert(base.to_string());
+        }
+    }
+    for sec in doc.sections.keys() {
+        if !sec.starts_with("target.") {
+            continue;
+        }
+        for kind in [".dependencies", ".dev-dependencies", ".build-dependencies"] {
+            if let Some(pos) = sec.rfind(kind) {
+                let end = pos + kind.len();
+                let tail = &sec[end..];
+                if tail.is_empty() || (tail.starts_with('.') && !tail[1..].contains('.')) {
+                    roots.insert(sec[..end].to_string());
+                }
+            }
+        }
+    }
+    roots.into_iter().collect()
+}
+
+fn is_wildcard_version_req(ver: &str) -> bool {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return true;
+    }
+    for comp in trimmed.split(',') {
+        let comp = comp.trim();
+        if comp.is_empty() {
+            return true;
+        }
+        let core = comp.split(['-', '+']).next().unwrap_or("").trim();
+        let core = core.trim_start_matches(['^', '~', '=', '<', '>']).trim();
+        if core.is_empty()
+            || core
+                .split('.')
+                .any(|seg| seg.trim().eq_ignore_ascii_case("x") || seg.trim() == "*")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_dep_version_pin(where_label: &str, dep: &str, spec: &DepSpec, errs: &mut Vec<String>) {
+    if let Some(ver) = &spec.version {
+        if is_wildcard_version_req(ver) {
+            errs.push(format!(
+                "{where_label}: 의존성 {dep} 이 와일드카드 또는 빈 버전 요구({ver:?})를 선언함 (명시 버전 범위를 쓴다)"
+            ));
+        }
+    } else if !spec.workspace && spec.git.is_none() && spec.path.is_none() {
+        errs.push(format!(
+            "{where_label}: 의존성 {dep} 에 version·git·path·workspace 중 하나도 없어 암묵적 와일드카드('*')가 됨"
+        ));
+    }
 }
 
 fn normalize_url(url: &str) -> String {
@@ -454,19 +579,438 @@ fn parse_git_source(source: &str) -> Option<(String, Option<String>, Option<Stri
         None => (before_frag, None),
     };
     let mut tag = None;
-    let mut rev = frag;
+    let mut query_rev = None;
     if let Some(q) = query {
         for pair in q.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 match k {
-                    "tag" => tag = Some(v.to_string()),
-                    "rev" => rev = Some(v.to_string()),
+                    "tag" if !v.is_empty() => tag = Some(v.to_string()),
+                    "rev" if !v.is_empty() => query_rev = Some(v.to_string()),
                     _ => {}
                 }
             }
         }
     }
-    Some((normalize_url(url), tag, rev.filter(|s| !s.is_empty())))
+    let commit_rev = frag.filter(|s| !s.is_empty()).or(query_rev);
+    Some((normalize_url(url), tag, commit_rev))
+}
+
+/// `Cargo.lock` 의 `git+...` source 문자열이 `deny.toml` `required-git-spec` (`tag` 또는 `rev`)을 만족하는지 판정한다.
+fn lock_git_source_has_tag_or_rev_spec(
+    source: &str,
+    required_spec: Option<&str>,
+) -> Result<String, String> {
+    let Some(rest) = source.strip_prefix("git+") else {
+        return Err("git+ 접두사 없음".to_string());
+    };
+    let before_frag = rest.split('#').next().unwrap_or(rest);
+    let (url, query) = match before_frag.split_once('?') {
+        Some((u, q)) => (u, Some(q)),
+        None => (before_frag, None),
+    };
+    let norm = normalize_url(url);
+    let Some(q) = query else {
+        return Err(format!(
+            "Cargo.lock git 출처 {norm} 에 ?tag= 또는 ?rev= 고정이 없음(기본 브랜치 추적)"
+        ));
+    };
+    let mut has_tag = false;
+    let mut has_rev = false;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "branch" => {
+                    return Err(format!(
+                        "Cargo.lock git 출처 {norm} 가 가변 ?branch={v} 를 사용함"
+                    ));
+                }
+                "tag" if !v.trim().is_empty() => {
+                    has_tag = true;
+                }
+                "rev" if !v.trim().is_empty() => {
+                    has_rev = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if required_spec == Some("rev") && !has_rev {
+        return Err(format!(
+            "Cargo.lock git 출처 {norm} 에 required-git-spec = \"rev\" 가 요구하는 ?rev= 값이 없음"
+        ));
+    }
+    if !has_tag && !has_rev {
+        return Err(format!(
+            "Cargo.lock git 출처 {norm} 에 유효한 ?tag= 또는 ?rev= 값이 없음"
+        ));
+    }
+    Ok(norm)
+}
+
+fn parse_strict_iso_date(s: &str) -> Option<NaiveDate> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(idx, ch)| idx == 4 || idx == 7 || ch.is_ascii_digit())
+    {
+        return None;
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+
+/// `deny.toml` 의 공급망·자문·라이선스·출처 거부 수준과 `Cargo.lock` 정합성을 검증한다 (#1108).
+fn check_deny_toml(
+    root: &Path,
+    lock_exists: bool,
+    lock_pkgs: &[LockPkg],
+    today: Option<NaiveDate>,
+    errs: &mut Vec<String>,
+) {
+    let deny_path = root.join("deny.toml");
+    let text = match fs::read_to_string(&deny_path) {
+        Ok(t) => t,
+        Err(_) => {
+            errs.push("deny.toml 없음".to_string());
+            return;
+        }
+    };
+    let doc = match parse_manifest(&text) {
+        Ok(d) => d,
+        Err(e) => {
+            errs.push(format!("deny.toml 파싱 실패: {e}"));
+            return;
+        }
+    };
+
+    if let Some(top_sec) = doc.sections.get("") {
+        for k in top_sec.keys() {
+            if ["advisories.", "bans.", "licenses.", "sources."]
+                .iter()
+                .any(|p| k.starts_with(p))
+            {
+                errs.push(format!(
+                    "deny.toml 최상위 점 표기({k})로 정책 섹션을 우회할 수 없음([섹션] 안에 선언)"
+                ));
+            }
+        }
+    }
+
+    // 1. [advisories]
+    if int_field(&doc, "advisories", "version") != Some(2) {
+        errs.push("deny.toml [advisories] 에 version = 2 가 없음".to_string());
+    }
+    if str_field(&doc, "advisories", "yanked") != Some("deny") {
+        errs.push(
+            "deny.toml [advisories] 에 yanked = \"deny\" 가 없음 (기본 warn 침묵 통과 방지, #1108)"
+                .to_string(),
+        );
+    }
+    if str_field(&doc, "advisories", "unused-ignored-advisory") != Some("deny") {
+        errs.push(
+            "deny.toml [advisories] 에 unused-ignored-advisory = \"deny\" 가 없음".to_string(),
+        );
+    }
+    if let Some(adv_sec) = doc.sections.get("advisories") {
+        if let Some(v) = adv_sec.get("disable-yank-checking") {
+            if v != &TomlVal::Bool(false) {
+                errs.push(
+                    "deny.toml [advisories] 에 disable-yank-checking 활성화는 금지됨".to_string(),
+                );
+            }
+        }
+        for key in ["unmaintained", "unsound"] {
+            if let Some(v) = adv_sec.get(key) {
+                if val_str(v) != Some("all") {
+                    errs.push(format!(
+                        "deny.toml [advisories] {key} 를 완화할 수 없음(\"all\" 또는 기본값 유지)"
+                    ));
+                }
+            }
+        }
+        if let Some(v) = adv_sec.get("ignore-expiry") {
+            if v != &TomlVal::Bool(false) {
+                errs.push("deny.toml [advisories] ignore-expiry 우회 설정 금지".to_string());
+            }
+        }
+    }
+
+    let lock_pkg_names: BTreeSet<&str> = lock_pkgs
+        .iter()
+        .filter(|p| !p.name.is_empty())
+        .map(|p| p.name.as_str())
+        .collect();
+
+    if let Some(ignore_val) = doc.sections.get("advisories").and_then(|s| s.get("ignore")) {
+        match ignore_val {
+            TomlVal::Array(items) => {
+                let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+                for (idx, item) in items.iter().enumerate() {
+                    let TomlVal::Table(tbl) = item else {
+                        errs.push(format!(
+                            "deny.toml [advisories] ignore[{idx}] 는 id·expiry·allow·reason 인라인 표여야 함"
+                        ));
+                        continue;
+                    };
+                    let id = tbl.get("id").and_then(val_str).unwrap_or("").trim();
+                    if id.is_empty() || (!id.starts_with("RUSTSEC-") && !id.starts_with("GHSA-")) {
+                        errs.push(format!(
+                            "deny.toml [advisories] ignore[{idx}] 의 id({id:?})가 유효한 RUSTSEC-/GHSA- 식별자가 아님"
+                        ));
+                    } else if !seen_ids.insert(id.to_string()) {
+                        errs.push(format!("deny.toml [advisories] ignore 에 중복된 id: {id}"));
+                    }
+                    let label = if id.is_empty() {
+                        format!("ignore[{idx}]")
+                    } else {
+                        id.to_string()
+                    };
+
+                    let expiry_raw = tbl.get("expiry").and_then(val_str).unwrap_or("").trim();
+                    match parse_strict_iso_date(expiry_raw) {
+                        Some(exp_date) => {
+                            if let Some(today_date) = today {
+                                if exp_date < today_date {
+                                    errs.push(format!(
+                                        "deny.toml [advisories] {label} 의 만료일({expiry_raw})이 기준일({today_date})을 경과함"
+                                    ));
+                                }
+                            }
+                        }
+                        None => errs.push(format!(
+                            "deny.toml [advisories] {label} 에 유효한 YYYY-MM-DD expiry 가 없음({expiry_raw:?})"
+                        )),
+                    }
+
+                    let reason = tbl.get("reason").and_then(val_str).unwrap_or("").trim();
+                    if reason.is_empty() {
+                        errs.push(format!(
+                            "deny.toml [advisories] {label} 에 비어 있지 않은 reason 이 없음"
+                        ));
+                    }
+
+                    match tbl.get("allow") {
+                        Some(TomlVal::Array(allow_list)) if !allow_list.is_empty() => {
+                            for a in allow_list {
+                                let Some(spec) = val_str(a).map(str::trim) else {
+                                    errs.push(format!(
+                                        "deny.toml [advisories] {label} 의 allow 항목이 문자열이 아님"
+                                    ));
+                                    continue;
+                                };
+                                if spec.is_empty() || spec.contains('*') {
+                                    errs.push(format!(
+                                        "deny.toml [advisories] {label} 의 allow 항목({spec:?})이 비어 있거나 와일드카드를 포함함"
+                                    ));
+                                    continue;
+                                }
+                                let crate_name = spec
+                                    .split(['@', ':', ' '])
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim();
+                                if lock_exists && !lock_pkg_names.contains(crate_name) {
+                                    errs.push(format!(
+                                        "deny.toml [advisories] {label} 의 allow 크레이트({crate_name})가 Cargo.lock 에 없음"
+                                    ));
+                                }
+                            }
+                        }
+                        _ => errs.push(format!(
+                            "deny.toml [advisories] {label} 에 직접 의존 크레이트를 고정하는 비어 있지 않은 allow 배열이 없음"
+                        )),
+                    }
+                }
+            }
+            _ => errs.push("deny.toml [advisories] ignore 값이 배열이 아님".to_string()),
+        }
+    }
+
+    // 2. [licenses]
+    if str_field(&doc, "licenses", "unused-allowed-license") != Some("deny") {
+        errs.push("deny.toml [licenses] 에 unused-allowed-license = \"deny\" 가 없음".to_string());
+    }
+    match doc.sections.get("licenses").and_then(|s| s.get("allow")) {
+        Some(TomlVal::Array(items))
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|v| val_str(v).is_some_and(|s| !s.trim().is_empty())) => {}
+        _ => errs
+            .push("deny.toml [licenses] 에 비어 있지 않은 allow 라이선스 목록이 없음".to_string()),
+    }
+    if let Some(th) = num_field(&doc, "licenses", "confidence-threshold") {
+        if !(0.8..=1.0).contains(&th) {
+            errs.push(format!(
+                "deny.toml [licenses] confidence-threshold({th})는 0.8..=1.0 범위여야 함"
+            ));
+        }
+    }
+
+    // 3. [bans]
+    if str_field(&doc, "bans", "wildcards") != Some("deny") {
+        errs.push(
+            "deny.toml [bans] 에 wildcards = \"deny\" 가 없음 (기본 allow 침묵 통과 방지, #1108)"
+                .to_string(),
+        );
+    }
+    if bool_field(&doc, "bans", "allow-wildcard-paths") != Some(true) {
+        errs.push("deny.toml [bans] 에 allow-wildcard-paths = true 가 없음".to_string());
+    }
+    if !matches!(
+        str_field(&doc, "bans", "multiple-versions"),
+        Some("deny" | "warn")
+    ) {
+        errs.push(
+            "deny.toml [bans] multiple-versions 는 \"deny\" 또는 \"warn\" 이어야 함".to_string(),
+        );
+    }
+
+    // 4. [sources]
+    if str_field(&doc, "sources", "unknown-registry") != Some("deny") {
+        errs.push("deny.toml [sources] 에 unknown-registry = \"deny\" 가 없음".to_string());
+    }
+    if str_field(&doc, "sources", "unknown-git") != Some("deny") {
+        errs.push("deny.toml [sources] 에 unknown-git = \"deny\" 가 없음".to_string());
+    }
+    let req_git_spec = str_field(&doc, "sources", "required-git-spec");
+    if !matches!(req_git_spec, Some("tag" | "rev")) {
+        errs.push(
+            "deny.toml [sources] 에 required-git-spec = \"tag\"(또는 \"rev\") 가 없음".to_string(),
+        );
+    }
+    if str_field(&doc, "sources", "unused-allowed-source") != Some("deny") {
+        errs.push("deny.toml [sources] 에 unused-allowed-source = \"deny\" 가 없음".to_string());
+    }
+    if let Some(org_sec) = doc.sections.get("sources.allow-org") {
+        for (prov, v) in org_sec {
+            if !matches!(v, TomlVal::Array(a) if a.is_empty()) {
+                errs.push(format!(
+                    "deny.toml [sources.allow-org] {prov} 조직 단위 광역 허용은 금지됨(allow-git 명시 열거만 사용)"
+                ));
+            }
+        }
+    }
+    if let Some(src_sec) = doc.sections.get("sources") {
+        for (k, v) in src_sec {
+            if k == "allow-org" || k.starts_with("allow-org.") {
+                let empty_ok = match v {
+                    TomlVal::Array(a) => a.is_empty(),
+                    TomlVal::Table(t) => t
+                        .values()
+                        .all(|iv| matches!(iv, TomlVal::Array(a) if a.is_empty())),
+                    _ => false,
+                };
+                if !empty_ok {
+                    errs.push(
+                        "deny.toml [sources] allow-org 조직 단위 광역 허용은 금지됨(allow-git 명시 열거만 사용)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut allow_registries: BTreeSet<String> = BTreeSet::new();
+    match doc
+        .sections
+        .get("sources")
+        .and_then(|s| s.get("allow-registry"))
+    {
+        Some(TomlVal::Array(items)) if !items.is_empty() => {
+            for item in items {
+                match val_str(item).map(normalize_url) {
+                    Some(u) if !u.is_empty() => {
+                        if !allow_registries.insert(u.clone()) {
+                            errs.push(format!("deny.toml [sources] allow-registry 중복 항목: {u}"));
+                        }
+                    }
+                    _ => errs.push(
+                        "deny.toml [sources] allow-registry 에 비문자열 또는 빈 URL 이 있음"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+        _ => errs.push("deny.toml [sources] 에 비어 있지 않은 allow-registry 가 없음".to_string()),
+    }
+
+    let mut allow_gits: BTreeSet<String> = BTreeSet::new();
+    match doc.sections.get("sources").and_then(|s| s.get("allow-git")) {
+        Some(TomlVal::Array(items)) => {
+            for item in items {
+                match val_str(item).map(normalize_url) {
+                    Some(u) if !u.is_empty() => {
+                        if !allow_gits.insert(u.clone()) {
+                            errs.push(format!("deny.toml [sources] allow-git 중복 항목: {u}"));
+                        }
+                    }
+                    _ => errs.push(
+                        "deny.toml [sources] allow-git 에 비문자열 또는 빈 URL 이 있음".to_string(),
+                    ),
+                }
+            }
+        }
+        _ => errs.push("deny.toml [sources] 에 allow-git 배열이 없음".to_string()),
+    }
+
+    if lock_exists {
+        let mut lock_registries: BTreeSet<String> = BTreeSet::new();
+        let mut lock_gits: BTreeSet<String> = BTreeSet::new();
+        for pkg in lock_pkgs {
+            let Some(src) = pkg.source.as_deref() else {
+                continue;
+            };
+            if let Some(reg) = src.strip_prefix("registry+") {
+                lock_registries.insert(normalize_url(reg));
+            } else if src.starts_with("git+") {
+                match lock_git_source_has_tag_or_rev_spec(src, req_git_spec) {
+                    Ok(norm_u) => {
+                        lock_gits.insert(norm_u);
+                    }
+                    Err(e) => errs.push(e),
+                }
+            } else {
+                errs.push(format!(
+                    "Cargo.lock 패키지 {} 에 허용되지 않은 출처 스킴: {src}",
+                    pkg.name
+                ));
+            }
+        }
+        for reg in &lock_registries {
+            if !allow_registries.contains(reg) {
+                errs.push(format!(
+                    "Cargo.lock 레지스트리 출처 {reg} 가 deny.toml [sources] allow-registry 에 없음"
+                ));
+            }
+        }
+        if !lock_registries.is_empty() {
+            for ar in &allow_registries {
+                if !lock_registries.contains(ar) {
+                    errs.push(format!(
+                        "deny.toml [sources] allow-registry 에 Cargo.lock 미사용 출처 {ar} 가 남아 있음"
+                    ));
+                }
+            }
+        }
+        for gu in &lock_gits {
+            if !allow_gits.contains(gu) {
+                errs.push(format!(
+                    "Cargo.lock git 출처 {gu} 가 deny.toml [sources] allow-git 에 없음"
+                ));
+            }
+        }
+        for ag in &allow_gits {
+            if !lock_gits.contains(ag) {
+                errs.push(format!(
+                    "deny.toml [sources] allow-git 에 Cargo.lock 미사용 출처 {ag} 가 남아 있음"
+                ));
+            }
+        }
+    }
 }
 
 fn rel_path(root: &Path, path: &Path) -> String {
@@ -479,8 +1023,14 @@ fn rel_path(root: &Path, path: &Path) -> String {
     }
 }
 
-/// 저장소 루트 하나를 검사해 위반 사유 목록을 돌려준다(빈 목록이면 통과).
+/// 저장소 루트 하나를 검사해 위반 사유 목록을 돌려준다(빈 목록이면 통과, 시스템 시계 미의존 `INV-06`).
+#[allow(dead_code)]
 pub fn check_root(root: &Path) -> Vec<String> {
+    check_root_with_today(root, None)
+}
+
+/// 기준일 `today`(`Some(date)` 이면 `deny.toml` `ignore.expiry < date` 만료 경과도 함께 거부)로 저장소 루트를 검사한다.
+pub fn check_root_with_today(root: &Path, today: Option<NaiveDate>) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
 
     // 1. 루트 매니페스트와 워크스페이스 의존성.
@@ -516,11 +1066,11 @@ pub fn check_root(root: &Path) -> Vec<String> {
     }
 
     // 2. 루트 Cargo.lock 과 멤버의 죽은 Cargo.lock.
-    let lock_pkgs = match fs::read_to_string(root.join("Cargo.lock")) {
-        Ok(text) => parse_lock(&text),
+    let (lock_exists, lock_pkgs) = match fs::read_to_string(root.join("Cargo.lock")) {
+        Ok(text) => (true, parse_lock(&text)),
         Err(_) => {
             errs.push("워크스페이스 루트 Cargo.lock 이 없음".to_string());
-            Vec::new()
+            (false, Vec::new())
         }
     };
 
@@ -589,12 +1139,13 @@ pub fn check_root(root: &Path) -> Vec<String> {
     // 의존성 이름 → (멤버, 유효 피처 선언) 목록.
     let mut member_deps: BTreeMap<String, Vec<(String, DepSpec)>> = BTreeMap::new();
     // git 의존성 url → (선언한 곳, tag, rev).
-    let mut git_refs: Vec<(String, String, String, Option<String>, Option<String>)> = Vec::new();
+    type GitRef = (String, String, String, Option<String>, Option<String>);
+    let mut git_refs: Vec<GitRef> = Vec::new();
 
     for dir in &member_dirs {
         let rel = rel_path(root, dir);
         let lock = dir.join("Cargo.lock");
-        if lock.exists() {
+        if fs::symlink_metadata(&lock).is_ok() {
             errs.push(format!(
                 "워크스페이스 멤버의 죽은 Cargo.lock 이 남아 있음: {rel}/Cargo.lock"
             ));
@@ -641,57 +1192,62 @@ pub fn check_root(root: &Path) -> Vec<String> {
                 "{rel}: 패키지 {name} 에 autobins = false 가 없음 (타깃 자동 발견으로 바이너리가 늘 수 있음)"
             ));
         }
-        let deps = match collect_deps(&doc, "dependencies") {
-            Ok(d) => d,
-            Err(e) => {
-                errs.push(format!("{rel}: [dependencies] 파싱 실패: {e}"));
-                continue;
-            }
-        };
-        for (dep, spec) in deps {
-            let effective = if spec.workspace {
-                match ws_deps.get(&dep) {
-                    Some(base) => {
-                        let mut merged = base.clone();
-                        merged.features.extend(spec.features.iter().cloned());
-                        merged
-                    }
-                    None => {
-                        errs.push(format!(
-                            "{rel}: {dep} 이 workspace = true 인데 [workspace.dependencies] 에 없음"
-                        ));
-                        spec.clone()
-                    }
+
+        for dep_sec in member_dep_sections(&doc) {
+            let deps = match collect_deps(&doc, &dep_sec) {
+                Ok(d) => d,
+                Err(e) => {
+                    errs.push(format!("{rel}: [{dep_sec}] 파싱 실패: {e}"));
+                    continue;
                 }
-            } else {
-                spec.clone()
             };
-            if let Some(git) = &effective.git {
-                if let Some(branch) = &effective.branch {
-                    errs.push(format!(
-                        "{rel}: git 의존성 {dep} 이 가변 branch = \"{branch}\" 로 고정됨 (tag 또는 rev 를 쓴다)"
+            let sec_where = format!("{rel} [{dep_sec}]");
+            for (dep, spec) in deps {
+                check_dep_version_pin(&sec_where, &dep, &spec, &mut errs);
+                let effective = if spec.workspace {
+                    match ws_deps.get(&dep) {
+                        Some(base) => {
+                            let mut merged = base.clone();
+                            merged.features.extend(spec.features.iter().cloned());
+                            merged
+                        }
+                        None => {
+                            errs.push(format!(
+                                "{rel}: {dep} 이 workspace = true 인데 [workspace.dependencies] 에 없음"
+                            ));
+                            spec.clone()
+                        }
+                    }
+                } else {
+                    spec.clone()
+                };
+                if let Some(git) = &effective.git {
+                    if let Some(branch) = &effective.branch {
+                        errs.push(format!(
+                            "{rel}: git 의존성 {dep} 이 가변 branch = \"{branch}\" 로 고정됨 (tag 또는 rev 를 쓴다)"
+                        ));
+                    }
+                    if effective.tag.is_none() && effective.rev.is_none() {
+                        errs.push(format!("{rel}: git 의존성 {dep} 에 tag 또는 rev 가 없음"));
+                    }
+                    if effective.tag.is_some() && effective.rev.is_some() {
+                        errs.push(format!(
+                            "{rel}: git 의존성 {dep} 에 tag 와 rev 가 함께 있음 (하나만 고정한다)"
+                        ));
+                    }
+                    git_refs.push((
+                        name.clone(),
+                        rel.clone(),
+                        normalize_url(git),
+                        effective.tag.clone(),
+                        effective.rev.clone(),
                     ));
                 }
-                if effective.tag.is_none() && effective.rev.is_none() {
-                    errs.push(format!("{rel}: git 의존성 {dep} 에 tag 또는 rev 가 없음"));
-                }
-                if effective.tag.is_some() && effective.rev.is_some() {
-                    errs.push(format!(
-                        "{rel}: git 의존성 {dep} 에 tag 와 rev 가 함께 있음 (하나만 고정한다)"
-                    ));
-                }
-                git_refs.push((
-                    name.clone(),
-                    rel.clone(),
-                    normalize_url(git),
-                    effective.tag.clone(),
-                    effective.rev.clone(),
-                ));
+                member_deps
+                    .entry(dep)
+                    .or_default()
+                    .push((format!("{rel} ({name})"), effective));
             }
-            member_deps
-                .entry(dep)
-                .or_default()
-                .push((format!("{rel} ({name})"), effective));
         }
     }
 
@@ -808,8 +1364,9 @@ pub fn check_root(root: &Path) -> Vec<String> {
         }
     }
 
-    // 8. [workspace.dependencies] 에만 있는 git 의존성도 선언 규칙을 본다.
+    // 8. [workspace.dependencies] 의 버전 와일드카드 및 git 선언 규칙을 본다.
     for (dep, spec) in &ws_deps {
+        check_dep_version_pin("[workspace.dependencies]", dep, spec, &mut errs);
         if let Some(git) = &spec.git {
             if spec.tag.is_none() && spec.rev.is_none() {
                 errs.push(format!(
@@ -823,6 +1380,9 @@ pub fn check_root(root: &Path) -> Vec<String> {
             }
         }
     }
+
+    // 9. deny.toml 거부 수준·만료일·출처 정합 검사 (#1108).
+    check_deny_toml(root, lock_exists, &lock_pkgs, today, &mut errs);
 
     errs
 }
@@ -857,7 +1417,19 @@ pub fn run(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    let errs = check_root(&root);
+    let today = match std::env::var("KLAW_SUPPLY_CHAIN_TODAY") {
+        Ok(raw) => match parse_strict_iso_date(raw.trim()) {
+            Some(d) => d,
+            None => {
+                eprintln!(
+                    "FAIL: KLAW_SUPPLY_CHAIN_TODAY 환경변수가 유효한 YYYY-MM-DD 날짜가 아님: {raw:?}"
+                );
+                return 1;
+            }
+        },
+        Err(_) => chrono::Utc::now().date_naive(),
+    };
+    let errs = check_root_with_today(&root, Some(today));
     if errs.is_empty() {
         println!("SUPPLY CHAIN OK");
         0
@@ -919,13 +1491,45 @@ mod tests {
         format!(
             "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
              [[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n\
-             source = \"git+{GIT_URL}?tag=v0.1.0#{GIT_SHA}\"\n"
+             source = \"git+{GIT_URL}?tag=v0.1.0#{GIT_SHA}\"\n\n\
+             [[package]]\nname = \"serde_json\"\nversion = \"1.0.157\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
         )
     }
 
     fn repos_lock() -> String {
         format!(
             "{{\n  \"schema\": 1,\n  \"repos\": {{\n    \"klaw-ingest\": {{\n      \"url\": \"{GIT_URL}.git\",\n      \"tag\": \"v0.1.0\",\n      \"rev\": \"{GIT_SHA}\",\n      \"bins\": [\"klaw-xml\"]\n    }}\n  }}\n}}\n"
+        )
+    }
+
+    fn deny_toml() -> String {
+        format!(
+            "[advisories]\n\
+             db-path = \"~/.cargo/advisory-db\"\n\
+             db-urls = [\"https://github.com/rustsec/advisory-db.git\"]\n\
+             version = 2\n\
+             yanked = \"deny\"\n\
+             unused-ignored-advisory = \"deny\"\n\
+             ignore = [\n\
+               {{ id = \"RUSTSEC-2026-0194\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" }},\n\
+             ]\n\n\
+             [licenses]\n\
+             unused-allowed-license = \"deny\"\n\
+             allow = [\"MIT\", \"Apache-2.0\"]\n\
+             confidence-threshold = 0.8\n\n\
+             [bans]\n\
+             multiple-versions = \"warn\"\n\
+             wildcards = \"deny\"\n\
+             allow-wildcard-paths = true\n\
+             highlight = \"all\"\n\n\
+             [sources]\n\
+             unknown-registry = \"deny\"\n\
+             unknown-git = \"deny\"\n\
+             required-git-spec = \"tag\"\n\
+             unused-allowed-source = \"deny\"\n\
+             allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]\n\
+             allow-git = [\"{GIT_URL}\"]\n"
         )
     }
 
@@ -941,6 +1545,7 @@ mod tests {
         write(&root, "Cargo.lock", &lockfile());
         write(&root, "repos.lock.json", &repos_lock());
         write(&root, "rust-toolchain.toml", TOOLCHAIN);
+        write(&root, "deny.toml", &deny_toml());
         let deps =
             "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
         write(&root, "crates/a/Cargo.toml", &member_manifest("a", deps));
@@ -1253,10 +1858,263 @@ mod tests {
     #[test]
     fn issue_921_repository_tree_passes() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let errs = check_root(&repo);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let errs = check_root_with_today(&repo, Some(today));
         assert!(
             errs.is_empty(),
-            "저장소 매니페스트가 #921 검사를 통과해야 한다: {errs:?}"
+            "저장소 매니페스트 및 deny.toml 이 #921/#1108 검사를 통과해야 한다: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_issue1108_wildcard_dependency_versions_rejected_across_sections() {
+        // 1. 루트 [workspace.dependencies] 문자열 와일드카드 ("*", "1.*", "1.x") 거부
+        let tree = valid_tree("wc_root");
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace("[profile.release]", "flate2 = \"*\"\n\n[profile.release]"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["[workspace.dependencies]", "flate2", "와일드카드"]),
+            "workspace.dependencies 문자열 '*' 를 잡아야 한다: {errs:?}"
+        );
+
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace("version = \"1\"", "version = \"*\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["[workspace.dependencies]", "와일드카드"]),
+            "workspace.dependencies 인라인 표 '*' 를 잡아야 한다: {errs:?}"
+        );
+
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace("version = \"1\"", "version = \"1.*\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["[workspace.dependencies]", "1.*"]),
+            "부분 와일드카드 '1.*' 도 잡아야 한다: {errs:?}"
+        );
+
+        write(
+            &tree.root,
+            "Cargo.toml",
+            &root_manifest().replace("version = \"1\"", "version = \"1.x\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["[workspace.dependencies]", "1.x"]),
+            "semver '1.x' 와일드카드도 잡아야 한다: {errs:?}"
+        );
+        write(&tree.root, "Cargo.toml", &root_manifest());
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+
+        // 2. 멤버 [dependencies], [build-dependencies], [target.'cfg(unix)'.dev-dependencies] 와일드카드 및 무버전 암묵 '*' 거부
+        let base_member = member_manifest(
+            "a",
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n",
+        );
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &format!("{base_member}\nflate2 = \"*\"\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(&errs, &["crates/a [dependencies]", "flate2", "와일드카드"]),
+            "{errs:?}"
+        );
+
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &format!("{base_member}\n[build-dependencies]\ncc = {{ default-features = false }}\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(
+                &errs,
+                &["crates/a [build-dependencies]", "cc", "암묵적 와일드카드"]
+            ),
+            "{errs:?}"
+        );
+
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &format!("{base_member}\n[target.'cfg(unix)'.dev-dependencies]\nlibc = \"*\"\n"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    "crates/a [target.'cfg(unix)'.dev-dependencies]",
+                    "libc",
+                    "와일드카드"
+                ]
+            ),
+            "{errs:?}"
+        );
+
+        // 양성 대조: 경로 의존성(`path = ...`, 버전 문자열 생략)과 명시 버전 범위는 정상 통과한다.
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &format!("{base_member}\nb = {{ path = \"../b\" }}\n"),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &format!(
+                "{}\nb = {{ path = \".\" }}\n",
+                member_manifest(
+                    "b",
+                    "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n"
+                )
+            ),
+        );
+        assert_eq!(check_root(&tree.root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inv10_issue1108_deny_toml_policy_expiry_and_lock_parity_enforced() {
+        let tree = valid_tree("deny1108");
+        let base_deny = deny_toml();
+        let on_time = NaiveDate::from_ymd_opt(2027, 3, 21).unwrap();
+        let expired = NaiveDate::from_ymd_opt(2027, 3, 22).unwrap();
+
+        // 양성 대조: 만료 당일(2027-03-21)까지는 정상 통과한다.
+        assert_eq!(
+            check_root_with_today(&tree.root, Some(on_time)),
+            Vec::<String>::new()
+        );
+
+        // 1. 만료 익일(2027-03-22) 경과 시 즉시 거부
+        let errs = check_root_with_today(&tree.root, Some(expired));
+        assert!(
+            has_err(&errs, &["RUSTSEC-2026-0194", "2027-03-21", "경과"]),
+            "만료 경과 advisory 를 잡아야 한다: {errs:?}"
+        );
+
+        // 2. deny.toml 누락 시 거부
+        fs::remove_file(tree.root.join("deny.toml")).unwrap();
+        assert!(has_err(&check_root(&tree.root), &["deny.toml 없음"]));
+
+        // 3. yanked 기본 warn 침묵 통과(누락 또는 warn) 및 disable-yank-checking 우회 거부
+        for (mutated, needle) in [
+            (
+                base_deny.replace("yanked = \"deny\"\n", ""),
+                "yanked = \"deny\"",
+            ),
+            (
+                base_deny.replace("yanked = \"deny\"", "yanked = \"warn\""),
+                "yanked = \"deny\"",
+            ),
+            (
+                base_deny.replace(
+                    "yanked = \"deny\"",
+                    "yanked = \"deny\"\ndisable-yank-checking = true",
+                ),
+                "disable-yank-checking",
+            ),
+            (
+                base_deny.replace("wildcards = \"deny\"\n", ""),
+                "wildcards = \"deny\"",
+            ),
+            (
+                base_deny.replace("allow-wildcard-paths = true\n", ""),
+                "allow-wildcard-paths = true",
+            ),
+            (
+                base_deny.replace("unknown-git = \"deny\"", "unknown-git = \"warn\""),
+                "unknown-git = \"deny\"",
+            ),
+            (
+                base_deny.replace("required-git-spec = \"tag\"", "required-git-spec = \"any\""),
+                "required-git-spec",
+            ),
+            (
+                base_deny.replace(
+                    "unused-ignored-advisory = \"deny\"",
+                    "unused-ignored-advisory = \"warn\"",
+                ),
+                "unused-ignored-advisory = \"deny\"",
+            ),
+            (
+                base_deny.replace("expiry = \"2027-03-21\", ", ""),
+                "YYYY-MM-DD expiry",
+            ),
+            (
+                base_deny.replace("2027-03-21", "2027-02-29"),
+                "YYYY-MM-DD expiry",
+            ),
+            (
+                base_deny.replace("allow = [\"klaw-xml\"], ", ""),
+                "allow 배열",
+            ),
+            (
+                base_deny.replace("allow = [\"klaw-xml\"]", "allow = [\"ghost-crate\"]"),
+                "Cargo.lock 에 없음",
+            ),
+            (
+                format!("{base_deny}\n[sources.allow-org]\ngithub = [\"klaw-lean4\"]\n"),
+                "allow-org",
+            ),
+            (
+                base_deny.replace(
+                    &format!("allow-git = [\"{GIT_URL}\"]"),
+                    &format!(
+                        "allow-git = [\"{GIT_URL}\", \"https://github.com/klaw-lean4/klaw-store\"]"
+                    ),
+                ),
+                "미사용 출처",
+            ),
+            (
+                base_deny.replace(&format!("allow-git = [\"{GIT_URL}\"]"), "allow-git = []"),
+                "allow-git 에 없음",
+            ),
+        ] {
+            write(&tree.root, "deny.toml", &mutated);
+            let errs = check_root(&tree.root);
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "기대 오류 `{needle}` 누락: {errs:?}"
+            );
+        }
+
+        // 4. 중복 TOML 키 우회(`yanked = "deny"` 뒤 `yanked = "warn"`) 거부
+        write(
+            &tree.root,
+            "deny.toml",
+            &base_deny.replace("yanked = \"deny\"", "yanked = \"deny\"\nyanked = \"warn\""),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["중복된 키", "yanked"]), "{errs:?}");
+
+        // 5. Cargo.lock 가변 ?branch= git 출처 거부
+        write(&tree.root, "deny.toml", &base_deny);
+        write(
+            &tree.root,
+            "Cargo.lock",
+            &lockfile().replace("?tag=v0.1.0#", "?branch=main#"),
+        );
+        let errs = check_root(&tree.root);
+        assert!(has_err(&errs, &["?branch=main"]), "{errs:?}");
+        write(&tree.root, "Cargo.lock", &lockfile());
+
+        // 복원 후 양성 대조 재확인
+        write(&tree.root, "deny.toml", &base_deny);
+        assert_eq!(
+            check_root_with_today(&tree.root, Some(on_time)),
+            Vec::<String>::new()
         );
     }
 }
