@@ -19032,7 +19032,7 @@ fn main() {
         };
 
         // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 32] = [
+        let pos_pairs: &[(&str, &str)] = &[
             // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
@@ -19198,6 +19198,74 @@ fn main() {
                 "pub fn real_h() -> u32 { 1 } pub fn deep_x() -> u32 { 99 } #[allow(unused_imports)] use real_h as helper; pub mod a { use crate::deep_x as helper; pub fn unrelated() -> u32 { helper() } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
                 "pub fn real_h() -> u32 { 2 } pub fn deep_x() -> u32 { 99 } #[allow(unused_imports)] use real_h as helper; pub mod a { use crate::deep_x as helper; pub fn unrelated() -> u32 { helper() } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
             ),
+            // 33. #1125 blk1 재검증 BLK-1 (리뷰 6438312804 재현 1): 공개 타입 `pub type helper` 와
+            // 비공개 `fn helper` 가 공존하는 모듈의 `pub use` 재수출은 보이는 타입만 들여오고
+            // 비공개 값 `helper` 는 들여오지 않는다. 글로브 수입 후 호출은 바깥 별칭 `real_h`
+            // 이므로 `real_h` 변경에 회전해야 한다(INV-10 양성).
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+            ),
+            // 34. #1125 blk1 재검증 BLK-1 재현 1 명시 수입 변형: 같은 재수출을 `use self::mod_y::helper;`
+            // 로 명시 수입해도 비공개 값 `helper` 는 보이지 않아 바깥 별칭 `real_h` 가 피호출이다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper() }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper() }",
+            ),
+            // 35. #1125 blk1 재검증 BLK-1 재현 1 `const` 변형: 비공개 `const helper` 도 재수출되지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] const helper: u32 = 10; } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] const helper: u32 = 10; } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+            ),
+            // 36. #1125 blk1 재검증 BLK-1 재현 1 `pub(super) fn` 변형: `outer_m::mod_x` 안의
+            // `pub(super) fn helper` 는 `outer_m` 밖 `mod_y` 에서 재수출되지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; pub(super) fn helper() -> u32 { 10 } } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+                "pub fn real_h() -> u32 { 42 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; pub(super) fn helper() -> u32 { 10 } } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }",
+            ),
+            // 37. #1125 blk1 재검증 BLK-1 재현 1 같은 스코프 명시 import + 값 글로브 공존:
+            // 타입 전용 명시 수입이 같은 스코프 값 글로브(`real::*` → `real_h`)를 가리지 않는다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper() }",
+                "pub fn real_h() -> u32 { 42 } pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(dead_code)] fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper() }",
+            ),
+            // 38. #1125 blk1 재검증 BLK-1 (리뷰 6438312804 재현 2): `pub struct helper(u32);` 는
+            // 타입만 공개이고 비공개 필드 때문에 값 생성자가 비공개다. 재수출 글로브 수입 후
+            // `helper(7)` 은 바깥 별칭 `real_h(7)` 이므로 `real_h` 변경에 회전해야 한다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+            ),
+            // 39. #1125 blk1 재검증 BLK-1 재현 2 `pub(super)` 필드 변형: `outer_m` 밖에서는
+            // 생성자가 보이지 않아 바깥 별칭 `real_h` 가 피호출이다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { pub struct helper(pub(super) u32); } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod outer_m { pub mod mod_x { pub struct helper(pub(super) u32); } } pub mod mod_y { pub use super::outer_m::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7) } }",
+            ),
+            // 40. #1125 blk1 재검증 BLK-1 재현 2 명시 수입 변형: `use self::mod_y::helper;`
+            // 는 타입만 들여오고 비공개 생성자는 들여오지 않는다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper(7) }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(u32); pub fn mk() -> helper { helper(0) } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; helper(7) }",
+            ),
+            // 41. #1125 blk1 재검증 BLK-1 재현 2 같은 스코프 명시 수입 + 값 글로브 공존:
+            // 타입 명시 수입이 같은 스코프 값 글로브(`real::*` → `real_h`)를 가리지 않는다.
+            (
+                "pub fn real_h(x: u32) -> u32 { x + 1 } pub mod mod_x { pub struct helper(u32); } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper(7) }",
+                "pub fn real_h(x: u32) -> u32 { x + 2 } pub mod mod_x { pub struct helper(u32); } pub mod mod_y { pub use super::mod_x::helper; } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::mod_y::helper; use self::real::*; helper(7) }",
+            ),
+            // 42. #1125 blk1 재검증 BLK-1 (리뷰 6438312804 재현 3): `pub(in super) use ... as helper`
+            // 불확실 값 별칭의 명시 수입은 후보로 남되, 바깥 별칭 `real_h` 탐색을 조기 단락하지 않아야 한다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub fn main_fn() -> u32 { #[allow(unused_imports)] use real_h as helper; { #[allow(unused_imports)] use self::outer_m::mod_x::helper; helper() } }",
+                "pub fn real_h() -> u32 { 42 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub fn main_fn() -> u32 { #[allow(unused_imports)] use real_h as helper; { #[allow(unused_imports)] use self::outer_m::mod_x::helper; helper() } }",
+            ),
+            // 43. #1125 blk1 재검증 BLK-1 재현 3 같은 스코프 값 글로브 공존 변형: 불확실 명시 별칭이
+            // 같은 스코프 값 글로브(`real::*` → `real_h`)도 조기 단락하지 않아야 한다.
+            (
+                "pub fn real_h() -> u32 { 41 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::outer_m::mod_x::helper; use self::real::*; helper() }",
+                "pub fn real_h() -> u32 { 42 } pub fn dead_fn() -> u32 { 10 } pub mod outer_m { pub mod mod_x { #[allow(non_camel_case_types)] pub type helper = u32; #[allow(unused_imports)] pub(in super) use super::super::dead_fn as helper; } } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use self::outer_m::mod_x::helper; use self::real::*; helper() }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -19221,7 +19289,7 @@ fn main() {
             "same-scope external alias must stay unresolved: {neg_root_out}"
         );
 
-        let neg_pairs: [(&str, &str); 10] = [
+        let neg_pairs: &[(&str, &str)] = &[
             // 1. 함수 블록 앞쪽 외부 `use` 가 바깥 `fn helper` 를 가린다.
             (
                 "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
@@ -19378,6 +19446,79 @@ fn main() {
             buildsig::extract_fn_normalized(vis_crate_a, &["main_fn"]).unwrap(),
             buildsig::extract_fn_normalized(vis_crate_c, &["main_fn"]).unwrap(),
             "pub(crate) fn glob import callee change must rotate"
+        );
+
+        // #1125 blk1 재검증 음성 대조: 모듈 재수출 경유 `pub fn`/`pub(crate) fn` 글로브·명시 수입은
+        // 실제로 값 `helper` 를 수입하므로 바깥 `real_h` 변경에 무회전, 수입된 피호출 변경에 회전한다.
+        let re_pub_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_pub_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub fn helper() -> u32 { 10 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_pub_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub fn helper() -> u32 { 20 } } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        assert_valid_rust(snippet_idx, re_pub_a);
+        assert_valid_rust(snippet_idx + 1, re_pub_b);
+        assert_valid_rust(snippet_idx + 2, re_pub_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_pub_b, &["main_fn"]).unwrap(),
+            "visible pub fn reexport glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_pub_c, &["main_fn"]).unwrap(),
+            "visible pub fn reexport callee change must rotate"
+        );
+        let re_crate_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) fn helper() -> u32 { 10 } } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_crate_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) fn helper() -> u32 { 10 } } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        let re_crate_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) fn helper() -> u32 { 20 } } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper() } }";
+        assert_valid_rust(snippet_idx, re_crate_a);
+        assert_valid_rust(snippet_idx + 1, re_crate_b);
+        assert_valid_rust(snippet_idx + 2, re_crate_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_crate_b, &["main_fn"]).unwrap(),
+            "visible pub(crate) fn reexport glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_crate_c, &["main_fn"]).unwrap(),
+            "visible pub(crate) fn reexport callee change must rotate"
+        );
+        // #1125 blk1 재검증 음성 대조: 공개 필드만 가진 `pub`/`pub(crate)` 튜플 구조체는
+        // 값 생성자가 수입되므로 바깥 `real_h` 변경에 무회전, 구조체(생성자) 변경에 회전한다.
+        let re_tup_a = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(pub u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_b = "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(pub u32); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_c = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub struct helper(pub u64); } pub mod mod_y { pub use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        assert_valid_rust(snippet_idx, re_tup_a);
+        assert_valid_rust(snippet_idx + 1, re_tup_b);
+        assert_valid_rust(snippet_idx + 2, re_tup_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_tup_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_b, &["main_fn"]).unwrap(),
+            "visible pub tuple struct reexport must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_tup_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_c, &["main_fn"]).unwrap(),
+            "visible pub tuple struct reexport change must rotate"
+        );
+        let re_tup_crate_a = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) struct helper(pub u32); } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_crate_b = "pub fn real_h(x: u32) -> u32 { x + 2 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) struct helper(pub u32); } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        let re_tup_crate_c = "pub fn real_h(x: u32) -> u32 { x + 1 } #[allow(unused_imports)] use real_h as helper; pub mod mod_x { pub(crate) struct helper(pub u64); } pub mod mod_y { pub(crate) use super::mod_x::helper; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::mod_y::*; helper(7).0 as u32 } }";
+        assert_valid_rust(snippet_idx, re_tup_crate_a);
+        assert_valid_rust(snippet_idx + 1, re_tup_crate_b);
+        assert_valid_rust(snippet_idx + 2, re_tup_crate_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(re_tup_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_crate_b, &["main_fn"]).unwrap(),
+            "visible pub(crate) tuple struct reexport must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(re_tup_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(re_tup_crate_c, &["main_fn"]).unwrap(),
+            "visible pub(crate) tuple struct reexport change must rotate"
         );
 
         // #1125 NB-1: 재귀 상한(256) 아래 긴 체인은 끝까지 추적하고, 상한 초과 체인은

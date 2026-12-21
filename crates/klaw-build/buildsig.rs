@@ -1364,10 +1364,205 @@ struct RustDef {
     start: usize,
     end: usize,
     vis: RustVis,
+    /// 값 이름공간 바인딩(`fn`/`const`/`static`/단위·튜플 구조체 생성자)의 가시성.
+    /// 값 바인딩이 없는 정의(`type`/`trait`/`enum`/중괄호 `struct` 등)는 `None`(#1125 blk1 재검증 BLK-1).
+    val_vis: Option<RustVis>,
     has_body: bool,
     owner_types: Vec<String>,
     owner_traits: Vec<String>,
     variants: Vec<String>,
+}
+
+/// 구조체 정의의 값 이름공간(값 생성자) 가시성을 판정한다(#1125 blk1 재검증 BLK-1).
+/// - 중괄호 구조체(`struct S { .. }`): 값 생성자가 없으므로 `None`.
+/// - 단위 구조체(`struct S;`): 아이템 가시성 그대로 값 생성자.
+/// - 튜플 구조체(`struct S(..);`): 생성자 가시성은 아이템과 모든 튜플 필드 가시성의
+///   최소 가시성이다. 필드 중 비공개/제한 가시성이 하나라도 있으면 보수적으로
+///   비공개(`Private`)로 낮춰, 뷰어가 선언 모듈 밖일 때 값 바인딩 확정을 막는다
+///   (과잉무효화 방향, 과소무효화 없음).
+fn struct_value_binding_vis(
+    toks: &[RustTok<'_>],
+    name_idx: usize,
+    end: usize,
+    item_vis: RustVis,
+) -> Option<RustVis> {
+    let mut k = name_idx + 1;
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace_in_angle = 0i32;
+    let mut saw_where = false;
+    while k < end {
+        let t = &toks[k];
+        if brace_in_angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle += 1;
+            } else if t.is_punct("}") {
+                brace_in_angle -= 1;
+            }
+            k += 1;
+            continue;
+        }
+        if angle > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if paren == 0 && bracket == 0 {
+                if t.is_punct("{") {
+                    brace_in_angle = 1;
+                } else if t.is_punct("<") {
+                    angle += 1;
+                } else if t.is_punct("<<") {
+                    angle += 2;
+                } else if t.is_punct(">") {
+                    angle -= 1;
+                } else if t.is_punct(">=") {
+                    angle -= 1;
+                } else if t.is_punct(">>") || t.is_punct(">>=") {
+                    angle = (angle - 2).max(0);
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            }
+            k += 1;
+            continue;
+        }
+        if t.is_ident("where") {
+            saw_where = true;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("<") {
+            angle += 1;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("<<") {
+            angle += 2;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("(") {
+            if saw_where {
+                // where 절 경계 타입의 괄호(`where T: Fn(u32)`) — 튜플 필드가 아니다.
+                paren += 1;
+                k += 1;
+                continue;
+            }
+            let open = k;
+            let mut depth = 0i32;
+            let mut close = end;
+            for (m, mt) in toks.iter().enumerate().take(end).skip(open) {
+                if mt.is_punct("(") {
+                    depth += 1;
+                } else if mt.is_punct(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = m;
+                        break;
+                    }
+                }
+            }
+            return Some(tuple_struct_ctor_vis(toks, open + 1, close, item_vis));
+        }
+        if t.is_punct("{") {
+            // 중괄호 구조체 — 값 생성자 없음.
+            return None;
+        }
+        if t.is_punct(";") {
+            // 단위 구조체 — 아이템 가시성이 곧 값 생성자 가시성.
+            return Some(item_vis);
+        }
+        if t.is_punct("[") {
+            bracket += 1;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 튜플 구조체 필드 목록 `toks[field_start..field_end]` 의 가시성을 합쳐 값 생성자
+/// 가시성을 계산한다. 모든 필드가 `pub`/`pub(crate)` 이면 아이템 가시성, 하나라도
+/// 비공개·`pub(super)`·`pub(in ...)` 이면 보수적으로 `Private`.
+fn tuple_struct_ctor_vis(
+    toks: &[RustTok<'_>],
+    field_start: usize,
+    field_end: usize,
+    item_vis: RustVis,
+) -> RustVis {
+    if item_vis == RustVis::Private {
+        return RustVis::Private;
+    }
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut seg_start = field_start;
+    let mut all_pub_crate = true;
+    let check_field = |s: usize, e: usize, all_pub_crate: &mut bool| {
+        if s < e && extract_item_vis(toks, s, e) != RustVis::PubCrate {
+            *all_pub_crate = false;
+        }
+    };
+    let mut k = field_start;
+    while k < field_end {
+        let t = &toks[k];
+        if t.is_punct("<") && paren == 0 && bracket == 0 && brace == 0 {
+            angle += 1;
+        } else if t.is_punct("<<") && paren == 0 && bracket == 0 && brace == 0 {
+            angle += 2;
+        } else if angle > 0 {
+            if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") {
+                angle -= 1;
+            } else if t.is_punct(">=") {
+                angle -= 1;
+            } else if t.is_punct(">>") || t.is_punct(">>=") {
+                angle = (angle - 2).max(0);
+            }
+        } else if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace = (brace - 1).max(0);
+        } else if t.is_punct(",") && paren == 0 && bracket == 0 && brace == 0 {
+            check_field(seg_start, k, &mut all_pub_crate);
+            seg_start = k + 1;
+        }
+        k += 1;
+    }
+    check_field(seg_start, field_end, &mut all_pub_crate);
+    if all_pub_crate {
+        item_vis
+    } else {
+        RustVis::Private
+    }
 }
 
 /// 정의 키워드 앞의 가시성·수식어·속성을 아이템 시작에 포함한다.
@@ -1851,12 +2046,19 @@ fn index_rust_defs(toks: &[RustTok<'_>]) -> Vec<RustDef> {
         } else {
             Vec::new()
         };
+        let vis = extract_item_vis(toks, start, i);
+        let val_vis = match kind {
+            "fn" | "const" | "static" => Some(vis),
+            "struct" => struct_value_binding_vis(toks, name_idx, end, vis),
+            _ => None,
+        };
         defs.push(RustDef {
             kind,
             name: toks[name_idx].text.to_string(),
             start,
             end,
-            vis: extract_item_vis(toks, start, i),
+            vis,
+            val_vis,
             has_body,
             owner_types,
             owner_traits,
@@ -2746,13 +2948,15 @@ fn alias_definitely_binds_value(
         use_index,
         ut.scope,
     ) {
+        let viewer_mod = scope_mod(scopes, ut.scope);
         return defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
                 && d.name == ut.target
                 && scopes.enclosing_block[d.start] == target_mod
-                && (matches!(d.kind, "fn" | "const" | "static")
-                    || (d.kind == "struct" && !d.has_body))
+                && d.val_vis.is_some_and(|val_vis| {
+                    vis_access(val_vis, scopes, target_mod, viewer_mod) == VisAccess::Definite
+                })
         });
     }
     let first = ut.roots[0].as_str();
@@ -2848,8 +3052,12 @@ fn collect_active_use_targets<'a>(
             let mut scope_targets = Vec::new();
             let mut sub_done: std::collections::BTreeSet<(usize, bool)> =
                 std::collections::BTreeSet::new();
+            // `pub(in ...)` 불확실 가시성·해석 불가 글로브 경유 신호(`follow_unres`)를
+            // 버리면 명시 `use` 별칭이 실제로 확실한 값 바인딩인 것처럼 단락되어 바깥
+            // 스코프 후보를 잃는다(글로브 분기와 동일한 fail-closed 처리, #1125 blk1 재검증 BLK-1).
+            let mut direct_unres = false;
             for ut in direct_aliases {
-                let (_, follow_truncated) = follow_reexported_alias(
+                let (follow_unres, follow_truncated) = follow_reexported_alias(
                     ut,
                     allow_sup,
                     scopes,
@@ -2859,16 +3067,20 @@ fn collect_active_use_targets<'a>(
                     &mut in_stack,
                     &mut sub_done,
                 );
+                if follow_unres {
+                    direct_unres = true;
+                }
                 if follow_truncated {
                     truncated = true;
                 }
             }
-            if !scope_val_free
-                && !scope_targets.is_empty()
-                && (targets_are_only_local_pure_types(&scope_targets, scopes, defs)
-                    || scope_targets
-                        .iter()
-                        .all(|(ut, _)| !alias_definitely_binds_value(ut, scopes, use_index, defs)))
+            if direct_unres
+                || (!scope_val_free
+                    && !scope_targets.is_empty()
+                    && (targets_are_only_local_pure_types(&scope_targets, scopes, defs)
+                        || scope_targets.iter().all(|(ut, _)| {
+                            !alias_definitely_binds_value(ut, scopes, use_index, defs)
+                        })))
             {
                 for (bt, _) in scope_targets {
                     out.push((bt, false));
