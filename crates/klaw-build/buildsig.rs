@@ -2230,7 +2230,9 @@ fn tok_ends_operand(t: &RustTok<'_>) -> bool {
 
 /// A trailing `>`/`>>` ends an operand before a control-body brace only when it closes a
 /// confidently recognized turbofish. Otherwise it may be the binary operator whose RHS is a
-/// block (`a > { ... }` or `a >> { ... }`), so skip that block and prefer over-invalidation.
+/// block (`a > { ... }` or `a >> { ... }`), or an unrecognized generic close whose following
+/// brace is the real body; `angle_before_block_is_ambiguous` separates the two and the
+/// ambiguous case degrades to `None` instead of skipping the body (#1120 BLK-1).
 fn tok_ends_operand_before_block(toks: &[RustTok<'_>], i: usize) -> bool {
     let Some(t) = toks.get(i) else { return false };
     if !t.is_punct(">") && !t.is_punct(">>") {
@@ -2276,6 +2278,51 @@ fn tok_ends_operand_before_block(toks: &[RustTok<'_>], i: usize) -> bool {
     false
 }
 
+/// 확신 못 하는 `>`/`>>` 뒤 `{` 가 모호한지 판정한다(#1120 BLK-1).
+///
+/// 스크루티니 구간(`from`..`i`)을 거꾸로 스캔해 균형 잡힌 `()`/`[]`/`{}` 그룹
+/// 밖에서 `<`/`<<`/`<=`/`<<=` 를 만나면, 그 `>`/`>>` 가 제네릭을 닫아 뒤 `{` 가
+/// 실제 본문일 수 있으므로 모호하다. 이때 본문을 건너뛰고 계속 찾으면 세미콜론
+/// 없는 후속 독립 블록을 본문으로 캡처해 패턴 바인딩이 새어 나가므로(과소무효화),
+/// 호출부는 `None`(바인딩 미등록, 과잉무효화 degrade)으로 접어야 한다.
+/// 구간 경계(`;`/`=`/`=>`/`&&`/`||`)나 구간 시작까지 `<` 계열이 없으면 `>`/`>>`
+/// 는 이항 연산자임이 확정돼 뒤 블록은 RHS 블록으로 건너뛰어도 안전하다.
+/// 균형 그룹 안의 `<` 는 바깥 제네릭을 여는 토큰일 수 없어 무시한다
+/// (fn 포인터 괄호·배열 대괄호·상수 제네릭 중괄호 안의 `<` 포함).
+/// 닫힘 괄호가 구간 안에서 균형을 못 이루면 모호한 쪽으로 접는다.
+fn angle_before_block_is_ambiguous(toks: &[RustTok<'_>], i: usize, from: usize) -> bool {
+    let mut depth = 0i32;
+    let mut j = i;
+    while j > from {
+        j -= 1;
+        let t = &toks[j];
+        if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            depth += 1;
+            continue;
+        }
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            if depth == 0 {
+                // 짝 없는 여는 괄호는 구간 경계다. 여기까지 `<` 계열이 없었으므로
+                // 연산자 확정이다.
+                return false;
+            }
+            depth -= 1;
+            continue;
+        }
+        if depth > 0 {
+            continue;
+        }
+        if t.is_punct("<") || t.is_punct("<<") || t.is_punct("<=") || t.is_punct("<<=") {
+            return true;
+        }
+        if t.is_punct(";") || t.is_punct("=") || t.is_punct("=>") || t.is_punct("&&") || t.is_punct("||")
+        {
+            return false;
+        }
+    }
+    depth > 0
+}
+
 /// 제어식(`if`/`while`/`for`/`match`) 뒤에서 본문(또는 match 갈래) 여는 `{` 를 찾는다.
 ///
 /// #1060 B-2 BLK-1: 스크루티니/iter/조건 식 자체의 블록 식 `{ ... }` 는 본문이 아니다.
@@ -2289,6 +2336,11 @@ fn tok_ends_operand_before_block(toks: &[RustTok<'_>], i: usize) -> bool {
 ///   종료로 보여 본문으로 오인되는 것을 막는다).
 /// - 최상위 중첩 제어식(`if`/`while`/`for`/`match`/`loop`)은 본문 경계를 확정할 수 없으므로
 ///   `None`(호출부는 바인딩을 등록하지 않아 과잉무효화 방향으로 degrade).
+/// - 확신 못 하는 `>`/`>>` 뒤 `{` 중 모호한 경우(제네릭 닫힘일 수 있음)는 그 블록을
+///   건너뛰고 계속 찾지 않고 `None` 으로 degrade 한다. 건너뛴 뒤의 `} {` 형태는
+///   RHS 블록 뒤 실제 본문과 본문 뒤 후속 독립 블록이 토큰만으로 구분되지 않는다
+///   (#1120 BLK-1). `<` 계열이 구간에 없어 연산자로 확정된 경우만 RHS 블록을
+///   건너뛴다.
 fn find_control_block_open(
     toks: &[RustTok<'_>],
     from: usize,
@@ -2481,6 +2533,12 @@ fn find_control_block_open(
         if t.is_punct("{") {
             if k > 0 && tok_ends_operand_before_block(toks, k - 1) {
                 return Some(k);
+            }
+            if k > 0
+                && (toks[k - 1].is_punct(">") || toks[k - 1].is_punct(">>"))
+                && angle_before_block_is_ambiguous(toks, k - 1, from)
+            {
+                return None;
             }
             // 식 위치의 블록 식(`if { ... }`, `x && { ... }`, `for x in { ... }`, `m! { ... }`,
             // `unsafe { ... }` 등)은 대응 `}` 까지 건너뛴다.

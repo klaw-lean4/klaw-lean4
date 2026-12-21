@@ -19292,6 +19292,81 @@ fn main() {
             );
         }
 
+        // #1120 BLK-1 (검증 B 7910511589) 회귀 양성(7종): 확신 못 하는 `>`/`>>`
+        // (괄호·대괄호·중괄호·cast 를 품은 제네릭) 뒤 실제 본문을 건너뛰고 세미콜론
+        // 없는 후속 독립 블록을 본문으로 캡처하면 패턴 바인딩이 새어 후속 블록의
+        // plain `helper` 참조가 가려진다. 모호 구간은 바인딩 미등록(None degrade,
+        // 과잉무효화)으로 접어야 하며 후속 블록 참조는 회전해야 한다.
+        // 일곱 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을
+        // 확인했다.
+        let blk1_ambig_pos_pairs: [(&str, &str); 7] = [
+            // (1) fn 포인터 turbofish.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<fn(u32) -> u32> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<fn(u32) -> u32> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (2) cast 제네릭.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = None as Option<u32> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = None as Option<u32> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (3) 튜플 turbofish.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<(u32, u32)> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<(u32, u32)> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (4) 배열 turbofish.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<[u8; 3]> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<[u8; 3]> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (5) 상수 제네릭 중괄호 turbofish.
+            (
+                "struct Foo<const N: usize>; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Foo<{ 1 }>> { let _ = 1u32; } { let f = helper; f() } }",
+                "struct Foo<const N: usize>; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Foo<{ 1 }>> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (6) dyn Fn turbofish.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Fn(u32) -> u32>> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Fn(u32) -> u32>> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (7) while let 변형.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = None::<fn(u32) -> u32> { let _ = 1u32; break; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = None::<fn(u32) -> u32> { let _ = 1u32; break; } { let f = helper; f() } }",
+            ),
+        ];
+        for (a, b) in blk1_ambig_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 ambiguous angle: following independent block plain fn ref must rotate: {a}"
+            );
+        }
+        // BLK-1 모호 구간 음성 대조(3종): 확신 가능한 turbofish 뒤 본문의 섀도
+        // 참조는 계속 무회전이어야 한다(degrade 가 확신 구간까지 번지지 않음).
+        let blk1_ambig_neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<u32> { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<u32> { let _ = helper; 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<&u32> { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<&u32> { let _ = helper; 1 } else { 0 } }",
+            ),
+            (
+                "trait Tr { type Assoc; } struct S; impl Tr for S { type Assoc = u32; } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<<S as Tr>::Assoc> { let _ = helper; 1 } else { 0 } }",
+                "trait Tr { type Assoc; } struct S; impl Tr for S { type Assoc = u32; } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<<S as Tr>::Assoc> { let _ = helper; 1 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk1_ambig_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 control: confident turbofish body shadow must not rotate: {a}"
+            );
+        }
+
         // BLK-1a/1b 추가 경계(리뷰 6437403874): 전위 RangeTo `..` 뒤 반환형 명시 클로저
         // (`..|| -> T`, `..|x| -> T`) 및 반환형 제네릭 각괄호(`<<` 중첩 경로, 상수 제네릭
         // `{ 1 > 0 }` 내부 `>`) 본문 오인 차단 양성 4쌍 + 음성 대조 3쌍.
