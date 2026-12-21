@@ -19032,7 +19032,7 @@ fn main() {
         };
 
         // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 30] = [
+        let pos_pairs: [(&str, &str); 32] = [
             // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
@@ -19185,6 +19185,19 @@ fn main() {
                 "pub fn real_h() -> u32 { 1 } use real_h as helper; pub mod a { pub type helper = u32; #[allow(unused_imports)] pub use std::mem::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
                 "pub fn real_h() -> u32 { 2 } use real_h as helper; pub mod a { pub type helper = u32; #[allow(unused_imports)] pub use std::mem::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
             ),
+            // 31. #1125 blk1 회귀(리뷰 6436986942 재현 1): 모듈 내 비공개 `fn helper` 는
+            // 크레이트 루트 글로브(`use crate::a::*;`)로 수입되지 않으므로 바깥 별칭
+            // `real_h as helper` 의 실제 피호출 변경에 회전해야 한다(INV-10 양성).
+            (
+                "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+            ),
+            // 32. #1125 blk1 회귀(리뷰 6436986942 재현 2): 모듈 내 비공개 `use ... as helper`
+            // 재수출은 크레이트 루트 글로브로 수입되지 않으므로 바깥 별칭 피호출 변경에 회전해야 한다(INV-10 양성).
+            (
+                "pub fn real_h() -> u32 { 1 } pub fn deep_x() -> u32 { 99 } #[allow(unused_imports)] use real_h as helper; pub mod a { use crate::deep_x as helper; pub fn unrelated() -> u32 { helper() } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } pub fn deep_x() -> u32 { 99 } #[allow(unused_imports)] use real_h as helper; pub mod a { use crate::deep_x as helper; pub fn unrelated() -> u32 { helper() } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -19327,6 +19340,44 @@ fn main() {
             buildsig::extract_fn_normalized(glob_val_neg_a, &["main_fn"]).unwrap(),
             buildsig::extract_fn_normalized(glob_val_pos_b, &["main_fn"]).unwrap(),
             "value-binding glob callee change must rotate despite unresolvable glob"
+        );
+
+        // #1125 blk1 회귀 음성 대조: `pub fn`·`pub(crate) fn` 글로브 수입은 실제로 수입되므로
+        // 수입된 `a::helper` 가 바깥 별칭을 가린다 → 바깥 `real_h` 변경에 무회전,
+        // 실제 피호출 `a::helper` 변경에 회전(INV-10 음성+양성).
+        let vis_pub_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_pub_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_pub_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 20 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        assert_valid_rust(snippet_idx, vis_pub_a);
+        assert_valid_rust(snippet_idx + 1, vis_pub_b);
+        assert_valid_rust(snippet_idx + 2, vis_pub_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(vis_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_pub_b, &["main_fn"]).unwrap(),
+            "pub fn glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(vis_pub_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_pub_c, &["main_fn"]).unwrap(),
+            "pub fn glob import callee change must rotate"
+        );
+        let vis_crate_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub(crate) fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_crate_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub(crate) fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        let vis_crate_c = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub(crate) fn helper() -> u32 { 20 } } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::a::*; helper() } }";
+        assert_valid_rust(snippet_idx, vis_crate_a);
+        assert_valid_rust(snippet_idx + 1, vis_crate_b);
+        assert_valid_rust(snippet_idx + 2, vis_crate_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(vis_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_crate_b, &["main_fn"]).unwrap(),
+            "pub(crate) fn glob import must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(vis_crate_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(vis_crate_c, &["main_fn"]).unwrap(),
+            "pub(crate) fn glob import callee change must rotate"
         );
 
         // #1125 NB-1: 재귀 상한(256) 아래 긴 체인은 끝까지 추적하고, 상한 초과 체인은
