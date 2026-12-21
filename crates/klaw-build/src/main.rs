@@ -19766,6 +19766,133 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1135_cfg_branch_mod_union_and_leading_colon() {
+        use super::buildsig;
+        // #1135 재검증 B BLK-1: cfg 분기 인라인 `mod` 정의는 한쪽 분기만
+        // 해석하면 다른 분기의 실제 피호출 변경을 놓친다(과소무효화).
+        // 분기 합집합 추적 + 불확실 표시(fail-closed)를 고정한다.
+        // 함께 합당 NB 2건(선행 `::` 절대경로 보존, 확정 외부 별칭
+        // plain 참조의 unresolved 표식)을 대조로 고정한다(INV-03/06/10).
+        let dir = mk_temp_dir("inv10_1135_cfgmod");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성: cfg 분기 어느 쪽이 실제 피호출이어도 본문 변경이 회전한다.
+        let pos_pairs: [(&str, &str); 7] = [
+            // 1. BLK-1 원형: 첫 분기 외부 별칭, 둘째 분기 로컬 fn(실제 피호출).
+            (
+                "pub mod a { #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 7 } } pub use inner::*; } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }",
+                "pub mod a { #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 8 } } pub use inner::*; } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }",
+            ),
+            // 2. 분기 순서 반대: 로컬 fn 분기가 먼저여도 합집합이 유지된다.
+            (
+                "pub mod a { #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 7 } } #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } pub use inner::*; } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }",
+                "pub mod a { #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 8 } } #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } pub use inner::*; } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }",
+            ),
+            // 3. 글로브가 아닌 직접 별칭 경유(`a::inner::helper`)도 분기 합집합이다.
+            (
+                "pub mod a { #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 7 } } } pub fn main_fn() -> usize { use crate::a::inner::helper; helper::<u8>() }",
+                "pub mod a { #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 8 } } } pub fn main_fn() -> usize { use crate::a::inner::helper; helper::<u8>() }",
+            ),
+            // 4. 한 분기가 이름 변경 재수출이면 그 대상(`deep_h`) 변경도 회전한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod a { #[cfg(any())] pub mod inner { pub use crate::deep_h as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper() -> u32 { 7 } } pub use inner::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod a { #[cfg(any())] pub mod inner { pub use crate::deep_h as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper() -> u32 { 7 } } pub use inner::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 5. cfg `mod` 분기와 cfg 모듈 별칭 분기의 합집합(이름 변경 대상 추적).
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } #[cfg(any())] pub mod inner { pub fn helper() -> u32 { 7 } } #[cfg(not(any()))] pub use crate::real as inner; pub fn main_fn() -> u32 { use crate::inner::*; helper() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } #[cfg(any())] pub mod inner { pub fn helper() -> u32 { 7 } } #[cfg(not(any()))] pub use crate::real as inner; pub fn main_fn() -> u32 { use crate::inner::*; helper() }",
+            ),
+            // 6. 선행 `::` 없는 `std::...` 는 동명 로컬 `std` 모듈을 가리킨다.
+            (
+                "pub mod std { pub mod mem { pub fn size_of<T>() -> usize { 1 } } } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "pub mod std { pub mod mem { pub fn size_of<T>() -> usize { 2 } } } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 7. 확정 외부 별칭 plain 참조는 죽은 동명 fn 을 억제하되 unresolved 를 남긴다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { use std::process::id as helper; let f: fn() -> u32 = helper; f() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> u32 { use std::process::id as helper; let f: fn() -> u32 = helper; f() }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (idx, (a, b)) in pos_pairs.into_iter().enumerate() {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            let out_a = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
+            let out_b = buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap();
+            if idx == 6 {
+                // plain 참조 대조는 무회전 + unresolved 표식이 기대값이다.
+                assert_eq!(
+                    out_a, out_b,
+                    "definite external alias plain ref must suppress dead same-name fn: {a}"
+                );
+                assert!(
+                    out_a.contains("unresolved:helper"),
+                    "definite external alias plain ref must stay explicit: {out_a}"
+                );
+            } else {
+                assert_ne!(
+                    out_a, out_b,
+                    "cfg-branch mod union / local std path must track true callee: {a}"
+            );
+        }
+        }
+
+        // 음성: 무관한 변경·절대경로 외부 별칭은 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 3] = [
+            // 1. cfg 분기 모듈과 무관한 동명 아닌 fn 변경은 무시한다.
+            (
+                "pub mod a { #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 7 } } pub use inner::*; } #[allow(dead_code)] fn other() -> u32 { 99 } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }",
+                "pub mod a { #[cfg(any())] pub mod inner { pub use std::mem::size_of as helper; } #[cfg(not(any()))] pub mod inner { pub fn helper<T>() -> usize { 7 } } pub use inner::*; } #[allow(dead_code)] fn other() -> u32 { 100 } pub fn main_fn() -> usize { use crate::a::*; helper::<u8>() }",
+            ),
+            // 2. 선행 `::std::...` 는 동명 로컬 `std` 모듈 변경에 회전하지 않는다.
+            (
+                "pub mod std { pub mod mem { pub fn size_of<T>() -> usize { 1 } } } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
+                "pub mod std { pub mod mem { pub fn size_of<T>() -> usize { 2 } } } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 3. 선행 `::` 외부 확정 별칭은 죽은 동명 fn 억제를 유지한다.
+            (
+                "pub mod std { pub mod mem { pub type size_of = u8; } } #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
+                "pub mod std { pub mod mem { pub type size_of = u8; } } #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unrelated change / leading-colon external alias must not rotate: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1087_blk1_blk2_uncertain_alias_and_mod_alias_glob() {
         use super::buildsig;
         // #1087 BLK-1/BLK-2 후속 대조. 전부 rustc 유효 Rust 입력이며 양성(회전)·
