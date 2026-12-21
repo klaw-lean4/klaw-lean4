@@ -22624,10 +22624,11 @@ fn main() {
                 "pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
                 "pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
             ),
-            // 3. 순수 타입 글로브 뒤 바깥 외부 값 별칭(`size_of`)이 확정되면 바깥 죽은 `fn helper` 변경은 무시한다.
+            // 3. 순수 타입 글로브(`trait helper`) 뒤 바깥 외부 값 별칭(`size_of`)이 확정되면
+            //    더 바깥 스코프의 가려진 이름 변경 값 별칭(`dead_h as helper`) 대상 변경은 무시한다.
             (
-                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
-                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
+                "pub fn dead_h() -> usize { 99 } #[allow(unused_imports)] use self::dead_h as helper; pub mod a { #[allow(non_camel_case_types)] pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { #[allow(unused_imports)] use crate::a::*; helper::<u8>() } }",
+                "pub fn dead_h() -> usize { 100 } #[allow(unused_imports)] use self::dead_h as helper; pub mod a { #[allow(non_camel_case_types)] pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { #[allow(unused_imports)] use crate::a::*; helper::<u8>() } }",
             ),
         ];
         for (a, b) in neg_pairs {
@@ -23169,6 +23170,88 @@ fn main() {
                 buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
                 buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
                 "block-alias target change must not rotate qualified path: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1128_mod_path_scope_distance_and_viewer_lca_vis() {
+        use super::buildsig;
+        // #1128: `resolve_child_mod_in_scope` 는 누적 `ViewerLca` 기반 `vis_access_for_viewers` 로
+        // 비확정 가시성(`pub(in path)`) 조기 중단(INV-06)과 브리지 비가시 `pub(super)` 오탐(INV-10)을 막는다.
+        let dir = mk_temp_dir("inv10_1128_vis_scope");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "-D",
+                    "warnings",
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid warning-clean Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let render = |tpl: &str, dh: u32, d2: u32| {
+            format!("pub fn dh() -> u32 {{ {dh} }} pub fn d2() -> u32 {{ {d2} }} {tpl}")
+        };
+        // 양성 6쌍(X1a, X1b, X1c, X2 boomerang, B1/B2 qualified path): 실제 피호출 `d2` 변경이 회전해야 한다.
+        let pos_tpls: [&str; 6] = [
+            // X1a: pub(in crate::anc::ot) child mod inside anc::ot::inn is invisible to anc::c, must fall back to outer `use crate::real as a`.
+            "pub mod real { pub use crate::d2 as rh; } pub mod anc { pub mod ot { pub mod inn { #[allow(dead_code)] pub(in crate::anc::ot) mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } #[allow(unused_imports)] pub use self::inn::*; } pub mod c { use crate::real as a; pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::anc::ot::*; use a::*; rh() } } }",
+            // X1b: pub(in crate::anc::ot) module alias inside anc::ot is invisible to anc::c, must fall back to outer `use crate::real::*`.
+            "pub mod decoy { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } pub mod real { pub mod a { pub use crate::d2 as rh; } } pub mod anc { pub mod ot { #[allow(unused_imports)] pub(in crate::anc::ot) use crate::decoy as a; pub fn dm() {} } pub mod c { use crate::real::*; pub fn main_fn() -> u32 { use crate::anc::ot::*; dm(); use a::*; rh() } } }",
+            // X1c: pub(in crate::anc::ot) glob hop inside anc::ot is invisible to anc::c, must fall back to outer `use crate::real as a`.
+            "pub mod real { pub use crate::d2 as rh; } pub mod anc { pub mod ot { pub mod inn { pub mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } #[allow(unused_imports)] pub(in crate::anc::ot) use self::inn::*; pub fn dm() {} } pub mod c { use crate::real as a; pub fn main_fn() -> u32 { use crate::anc::ot::*; dm(); use a::*; rh() } } }",
+            // X2: boomerang external bridge -> outer -> sub pub(super) mod a is invisible via bridge, must fall back to outer `use crate::real as a`.
+            "pub mod real { pub use crate::d2 as rh; } pub mod outer { pub mod sub { pub(super) mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } #[allow(unused_imports)] pub use self::sub::*; pub fn keep() -> u32 { sub::a::rh() } pub mod caller { pub fn main_fn() -> u32 { use crate::real as a; { #[allow(unused_imports)] use crate::bridge::*; use a::*; rh() } } } } pub mod bridge { pub use crate::outer::*; }",
+            // B1: qualified path `a::rh()` prefers inner explicit alias over outer glob.
+            "pub mod holder { pub mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } pub mod real { pub use crate::d2 as rh; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::holder::*; { use crate::real as a; a::rh() } }",
+            // B2: qualified path `a::rh()` prefers inner glob over outer explicit alias.
+            "pub mod decoy { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } pub mod real_holder { pub mod a { pub use crate::d2 as rh; } } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::decoy as a; { use crate::real_holder::*; a::rh() } }",
+        ];
+        let mut snippet_idx = 0usize;
+        for tpl in pos_tpls {
+            let (a, b) = (render(tpl, 1, 2), render(tpl, 1, 3));
+            assert_valid_rust(snippet_idx, &a);
+            assert_valid_rust(snippet_idx + 1, &b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
+                "callee body change across scope-distance/visibility boundary must rotate: {a}"
+            );
+        }
+        // 음성 4쌍(확정 안쪽 별칭, 동 스코프 확정 별칭, X2 브리지 비가시 pub(super), 확정 안쪽 글로브): `dh` 변경 무회전.
+        let neg_tpls: [&str; 4] = [
+            pos_tpls[4],
+            "pub mod holder { pub mod a { pub use crate::dh as rh; } } pub mod real { pub use crate::d2 as rh; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::holder::*; use crate::real as a; use a::*; rh() }",
+            pos_tpls[3],
+            pos_tpls[5],
+        ];
+        for tpl in neg_tpls {
+            let (a, b) = (render(tpl, 1, 2), render(tpl, 9, 2));
+            assert_valid_rust(snippet_idx, &a);
+            assert_valid_rust(snippet_idx + 1, &b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
+                "shadowed or bridge-invisible decoy change must not rotate: {a}"
             );
         }
         let _ = fs::remove_dir_all(&dir);

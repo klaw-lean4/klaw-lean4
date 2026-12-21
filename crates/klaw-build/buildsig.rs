@@ -4805,67 +4805,79 @@ fn resolve_child_mod_in_scope(
         active_mod_lookups.remove(&guard_key);
         return (Vec::new(), true);
     }
-    let mut queue: std::collections::VecDeque<(usize, bool)> = std::collections::VecDeque::new();
-    let mut visited_scopes: std::collections::BTreeMap<usize, bool> =
+    // 글로브 재수출 체인 중간 모듈까지 포함한 누적 뷰어 LCA 를 추적해,
+    // `pub(in path)` 등 비확정 가시성이나 외부 브리지 경유 `pub(super)` 후보가
+    // 확정 후보로 오인되어 바깥 스코프 탐색을 조기 중단하지 않게 한다(INV-06).
+    let mut queue: std::collections::VecDeque<(usize, ViewerLca, bool)> =
+        std::collections::VecDeque::new();
+    let mut visited_scopes: std::collections::BTreeMap<(usize, ViewerLca), bool> =
         std::collections::BTreeMap::new();
-    visited_scopes.insert(start_scope, false);
-    queue.push_back((start_scope, false));
+    visited_scopes.insert((start_scope, viewer_mod), false);
+    queue.push_back((start_scope, viewer_mod, false));
 
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut truncated = false;
-    while let Some((cur, cur_uncertain)) = queue.pop_front() {
+    while let Some((cur, cur_viewers, cur_uncertain)) = queue.pop_front() {
         let cur_decl_mod = scope_mod(scopes, cur);
-        let children: Vec<usize> = scopes
-            .mod_block_name
-            .iter()
-            .enumerate()
-            .filter(|&(open_i, name)| {
-                name.as_deref() == Some(seg)
-                    && scopes.enclosing_block[open_i] == cur
-                    && vis_may_expose(
-                        scopes.mod_block_vis[open_i],
-                        scopes,
-                        cur_decl_mod,
-                        viewer_mod,
-                    )
-            })
-            .map(|(open_i, _)| open_i)
-            .collect();
+        let mut children: Vec<(usize, bool)> = Vec::new();
+        for (open_i, name) in scopes.mod_block_name.iter().enumerate() {
+            if name.as_deref() == Some(seg) && scopes.enclosing_block[open_i] == cur {
+                match vis_access_for_viewers(
+                    scopes.mod_block_vis[open_i],
+                    scopes,
+                    cur_decl_mod,
+                    cur_viewers,
+                ) {
+                    VisAccess::None => {}
+                    VisAccess::Definite => children.push((open_i, false)),
+                    VisAccess::Uncertain => children.push((open_i, true)),
+                }
+            }
+        }
         let multi_child = children.len() > 1;
-        for child in children {
+        for (child, vis_uncertain) in children {
             found.push((
                 child,
-                cur_uncertain || multi_child || scopes.mod_block_cfg_gated[child],
+                cur_uncertain
+                    || multi_child
+                    || vis_uncertain
+                    || scopes.mod_block_cfg_gated[child],
             ));
         }
         if let Some(cands) = use_index.aliases.get(seg) {
-            for ut in cands.iter().filter(|cand| {
-                cand.scope == cur && vis_may_expose(cand.vis, scopes, cur_decl_mod, viewer_mod)
-            }) {
-                if ut.leading_colon {
+            for ut in cands.iter().filter(|cand| cand.scope == cur) {
+                let ut_access =
+                    vis_access_for_viewers(ut.vis, scopes, cur_decl_mod, cur_viewers);
+                if matches!(ut_access, VisAccess::None) || ut.leading_colon {
                     continue;
                 }
+                let ut_vis_uncertain = matches!(ut_access, VisAccess::Uncertain);
                 let ut_ptr = std::ptr::from_ref(ut) as usize;
                 let mut end = ut.roots.len();
                 while end > 0 && ut.roots[end - 1] == "self" {
                     end -= 1;
                 }
-                let eff = &ut.roots[..end];
-                // `use self as me;` 처럼 말미 `self` 제거 뒤 경로가 비는 별칭도 현재 스코프 모듈을
-                // 가리키므로 버리지 않는다(`eff == []` → `scope_mod(ut.scope)` 해소, #1087 ADV-A1~A3).
-                if !ut.roots.is_empty() && active_alias_ptrs.insert(ut_ptr) {
+                if end == 0 {
+                    found.push((
+                        cur_decl_mod,
+                        cur_uncertain || ut.cfg_gated || ut_vis_uncertain,
+                    ));
+                } else if active_alias_ptrs.len() < 256 && active_alias_ptrs.insert(ut_ptr) {
                     let (res, res_truncated) = resolve_inline_mod_path_inner(
                         scopes,
                         use_index,
                         ut.scope,
-                        eff,
+                        &ut.roots[..end],
                         active_alias_ptrs,
                         active_mod_lookups,
                     );
                     active_alias_ptrs.remove(&ut_ptr);
                     truncated |= res_truncated;
                     for (m, uncertain) in res {
-                        found.push((m, cur_uncertain || ut.cfg_gated || uncertain));
+                        found.push((
+                            m,
+                            cur_uncertain || ut.cfg_gated || ut_vis_uncertain || uncertain,
+                        ));
                     }
                 } else if active_alias_ptrs.len() >= 256 {
                     truncated = true;
@@ -4873,32 +4885,41 @@ fn resolve_child_mod_in_scope(
             }
         }
         // 명시 후보가 확정적이면 글로브 재수출은 가려지므로 더 펼치지 않는다.
-        // 명시 후보가 없거나 cfg 불확실하면 글로브 쪽 후보도 합집합에 넣는다.
+        // 명시 후보가 없거나 cfg·가시성이 불확실하면 글로브 쪽 후보도 합집합에 넣는다.
         if found.iter().any(|(_, uncertain)| !uncertain) {
             continue;
         }
+        let next_viewers = mod_lca(scopes, cur_viewers, cur_decl_mod);
         for g in &use_index.scoped_globs {
-            if g.scope == cur
-                && !g.leading_colon
-                && vis_may_expose(g.vis, scopes, cur_decl_mod, viewer_mod)
-            {
-                let (gms, g_truncated) = resolve_inline_mod_path_inner(
-                    scopes,
-                    use_index,
-                    g.scope,
-                    &g.path,
-                    active_alias_ptrs,
-                    active_mod_lookups,
-                );
-                truncated |= g_truncated;
-                for (gm, gm_uncertain) in gms {
-                    let uncertain = cur_uncertain || g.cfg_gated || gm_uncertain;
-                    match visited_scopes.get(&gm) {
-                        Some(&prev_uncertain) if !prev_uncertain || uncertain => {}
-                        _ => {
-                            visited_scopes.insert(gm, uncertain);
-                            queue.push_back((gm, uncertain));
+            if g.scope != cur || g.leading_colon {
+                continue;
+            }
+            let g_access = vis_access_for_viewers(g.vis, scopes, cur_decl_mod, cur_viewers);
+            if matches!(g_access, VisAccess::None) {
+                continue;
+            }
+            let g_vis_uncertain = matches!(g_access, VisAccess::Uncertain);
+            let (gms, g_truncated) = resolve_inline_mod_path_inner(
+                scopes,
+                use_index,
+                g.scope,
+                &g.path,
+                active_alias_ptrs,
+                active_mod_lookups,
+            );
+            truncated |= g_truncated;
+            for (gm, gm_uncertain) in gms {
+                let uncertain =
+                    cur_uncertain || g.cfg_gated || g_vis_uncertain || gm_uncertain;
+                match visited_scopes.get(&(gm, next_viewers)) {
+                    Some(&prev_uncertain) if !prev_uncertain || uncertain => {}
+                    _ => {
+                        if visited_scopes.len() >= 256 {
+                            truncated = true;
+                            break;
                         }
+                        visited_scopes.insert((gm, next_viewers), uncertain);
+                        queue.push_back((gm, next_viewers, uncertain));
                     }
                 }
             }
