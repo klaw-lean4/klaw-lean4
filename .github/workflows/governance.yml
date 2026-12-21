@@ -1,5 +1,7 @@
 name: CI
 on:
+  push:
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
@@ -28,6 +30,7 @@ jobs:
           klaw-gov deps-check
           cargo run --locked --quiet --bin klaw-tools -- pr-check --self-test
       - name: Enforce PR governance contract (PR_RULES §2)
+        if: github.event_name == 'pull_request'
         env:
           EVENT_PATH: ${{ github.event_path }}
         run: |
