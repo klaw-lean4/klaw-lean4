@@ -19182,6 +19182,77 @@ fn main() {
                 "BLK-2 control: closure-local binding must not pull same-named fn change: {a}"
             );
         }
+
+        // BLK-1 잔여 3계열 회귀 양성(5종): 본문 `{` 앞 토큰이 `..`(범위 연산자)나
+        // `>>`(중첩 제네릭 터보피시)로 끝나도 그 `{` 는 본문이며, 스크루티니 최상위
+        // 반환형 명시 클로저(`|| -> T { ... }`)의 본문은 제어문 본문이 아니다.
+        // 본문을 놓치면 후속 문장 `let out = Out { ... }` 의 블록이 바인딩 가시
+        // 구간으로 잘못 등록돼 그 안의 plain `helper` 참조가 가려진다. `for`/`match`
+        // 스캔에서 최상위 `let` 을 만나면 후속 문장으로 넘어가지 않고 degrade 한다.
+        // 다섯 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을
+        // 확인했다.
+        let blk1_resid_pos_pairs: [(&str, &str); 5] = [
+            // (1) `for` iter 가 `..`(RangeFrom)로 끝나는 경우.
+            (
+                "struct Out { v: u32 } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0u32.. { break; } let out = Out { v: { let f = helper; f() } }; out.v }",
+                "struct Out { v: u32 } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0u32.. { break; } let out = Out { v: { let f = helper; f() } }; out.v }",
+            ),
+            // (2) `if let` 스크루티니가 `..`(RangeFull)인 경우.
+            (
+                "struct Out { v: u32 } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = .. { let _ = 1u32; } let out = Out { v: { let f = helper; f() } }; out.v }",
+                "struct Out { v: u32 } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = .. { let _ = 1u32; } let out = Out { v: { let f = helper; f() } }; out.v }",
+            ),
+            // (3) `if let` 스크루티니가 중첩 제네릭 터보피시 `>>` 로 끝나는 경우.
+            (
+                "struct Out { v: u32 } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Option<u32>> { let _ = helper; } let out = Out { v: { let f = helper; f() } }; out.v }",
+                "struct Out { v: u32 } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Option<u32>> { let _ = helper; } let out = Out { v: { let f = helper; f() } }; out.v }",
+            ),
+            // (4) 스크루티니 최상위 반환형 명시 클로저 `|| -> T { ... }` 본문 안 참조.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = || -> u32 { let f = helper; f() } { return 1; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = || -> u32 { let f = helper; f() } { return 1; } 0 }",
+            ),
+            // (5) 매개변수 있는 반환형 명시 클로저 `|x| -> T { ... }` 본문 안 참조.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |x: u32| -> u32 { let f = helper; f() + x } { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = |x: u32| -> u32 { let f = helper; f() + x } { let _ = helper; 1 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk1_resid_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 residual: body after `..`/`>>` or closure body in scrutinee must not hide plain fn ref: {a}"
+            );
+        }
+        // BLK-1 잔여 음성 대조(4종): 실제 본문에서 패턴 바인딩이 가리는 참조는
+        // 같은 이름 fn 변경에 무회전이어야 한다(본문을 놓쳐 바인딩을 등록하지
+        // 못하는 과잉무효화 degrade 로 새지 않음을 고정한다).
+        let blk1_resid_neg_pairs: [(&str, &str); 4] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0u32.. { let _ = helper; break; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0u32.. { let _ = helper; break; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = .. { let _ = helper; 0 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = .. { let _ = helper; 0 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Option<u32>> { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Option<u32>> { let _ = helper; 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = || -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = || -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk1_resid_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 residual control: binding must stay visible in the real body: {a}"
+            );
+        }
     }
 
     #[test]
