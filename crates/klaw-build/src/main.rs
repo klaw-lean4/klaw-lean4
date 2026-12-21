@@ -18605,7 +18605,7 @@ fn main() {
 
         // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
         // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
-        let pos: [(&str, &str); 11] = [
+        let pos: [(&str, &str); 14] = [
             (
                 "for block iter",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
@@ -18648,6 +18648,19 @@ fn main() {
                 "match block scrutinee",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match { let f = helper; Some(f()) } { Some(helper) => 1, None => 0 } }",
             ),
+            // NB-1: unsafe/async 블록 스크루티니 안 plain 참조는 패턴 바인딩에 섀도되지 않는다.
+            (
+                "if let unsafe block scrutinee",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = unsafe { let f = helper; Some(f()) } { 1 } else { 0 } }",
+            ),
+            (
+                "for unsafe block iter",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in unsafe { let f = helper; 0..f() } {} 0 }",
+            ),
+            (
+                "while let async block scrutinee .await",
+                "fn helper() -> u32 { 1 } pub async fn main_fn() -> u32 { while let Some(helper) = async { let f = helper; Some(f()) }.await { break; } 0 }",
+            ),
             (
                 "if let struct pattern block scrutinee",
                 "fn helper() -> u32 { 1 } struct Foo { helper: u32 } pub fn main_fn() -> u32 { if let Foo { helper } = { let f = helper; Foo { helper: f() } } { 1 } else { 0 } }",
@@ -18659,7 +18672,7 @@ fn main() {
 
         // 음성: 헤더에 `helper` 참조가 없고 본문/갈래에서만 바인딩을 plain 참조하면 무회전.
         // 후위 구문·&& 체인에서도 정밀 섀도가 유지돼야 한다(과잉 degrade 방지).
-        let neg: [(&str, &str); 10] = [
+        let neg: [(&str, &str); 14] = [
             (
                 "for block iter body binding",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
@@ -18695,6 +18708,23 @@ fn main() {
             (
                 "match .map() arm binding",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match Some(1u32).map(|v| v) { Some(helper) => helper + 1, None => 0 } }",
+            ),
+            // NB-1: unsafe/async 블록 스크루티니에서도 본문 바인딩 섀도가 정밀 유지된다.
+            (
+                "if let unsafe block scrutinee body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = unsafe { Some(1u32) } { helper + 1 } else { 0 } }",
+            ),
+            (
+                "for unsafe block iter body binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in unsafe { [1u32, 2] } { let _ = helper; } 0 }",
+            ),
+            (
+                "match unsafe block scrutinee arm binding",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match unsafe { Some(1u32) } { Some(helper) => helper + 1, None => 0 } }",
+            ),
+            (
+                "if let async move block scrutinee .await body binding",
+                "fn helper() -> u32 { 1 } pub async fn main_fn() -> u32 { if let Some(helper) = async move { Some(1u32) }.await { helper + 1 } else { 0 } }",
             ),
             (
                 "if let struct pattern body binding",

@@ -2427,9 +2427,12 @@ fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<u
 /// 헤더 식 자체가 블록 식(`{ ... }`)·매크로 중괄호이거나 `if let`/`while let` 패턴에 구조체 패턴
 /// 중괄호(`Foo { a }`)가 있으면 대응 `}` 까지 건너뛴다. 블록 뒤 후위 구문(`.rev()`/`.map(...)`/
 /// `&& let`/`&& true`)이 붙어도 그 뒤의 본문 `{` 를 찾는다(#1078 BLK-1).
-/// 헤더 안에 중첩 제어 흐름 식(`if`/`match`/`loop`/`while`/`for`/`unsafe`/`async`/`move`/`try`)이
+/// 헤더 안에 중첩 제어 흐름 식(`if`/`match`/`loop`/`while`/`for`/`else`)이
 /// 있어 본문 경계를 확정할 수 없으면 `None` 을 돌려준다 — 호출자는 바인딩을 등록하지 않아
 /// 과잉무효화 방향으로 degrade한다(과소무효화 0 우선).
+/// `unsafe { ... }`/`async { ... }`/`async move { ... }`/`try { ... }` 블록 식은 여는 `{` 가
+/// 바로 뒤에 와 경계가 확정되므로 헤더 블록으로 건너뛰어 정밀도를 유지한다(#1124 NB-1).
+/// 블록이 뒤따르지 않는 `unsafe`/`async`/`move`/`try`(클로저 형태 포함)는 확정 불가로 degrade한다.
 /// 토큰만으로 모호한 헤더 중괄호 3형태도 같은 이유로 `None` 으로 degrade한다:
 /// 1) 깊이 0 의 `->` 뒤 `{`(클로저 반환형 뒤 본문 `{` 와 스크루티니 경계), 2) `..`/`..=` 바로
 /// 뒤의 `{`(range 끝 블록과 루프 본문), 3) `>`/`>>` 바로 뒤의 `{`(const generic 경로 뒤 본문과
@@ -2516,15 +2519,36 @@ fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> O
         }
         if t.kind == RustTokKind::Ident {
             let s = t.text;
-            if !in_pat
-                && matches!(
-                    s,
-                    "if" | "match" | "loop" | "while" | "for" | "unsafe" | "async" | "move" | "else" | "try"
-                )
-            {
+            if !in_pat && matches!(s, "if" | "match" | "loop" | "while" | "for" | "else") {
                 return None;
             }
             match s {
+                // 블록 식 키워드: 바로 뒤 `{`(async 는 `move {` 포함)가 올 때만 헤더 블록으로
+                // 건너뛴다. 그 외 형태(unsafe fn, async/move 클로저 등)는 경계 확정 불가로 degrade.
+                "unsafe" | "try" if !in_pat => {
+                    if toks.get(k + 1).is_some_and(|n| n.is_punct("{")) {
+                        expect_operand = true;
+                    } else {
+                        return None;
+                    }
+                }
+                "async" if !in_pat => {
+                    let next_is_block = toks.get(k + 1).is_some_and(|n| n.is_punct("{"))
+                        || (toks.get(k + 1).is_some_and(|n| n.is_ident("move"))
+                            && toks.get(k + 2).is_some_and(|n| n.is_punct("{")));
+                    if next_is_block {
+                        expect_operand = true;
+                    } else {
+                        return None;
+                    }
+                }
+                "move" if !in_pat => {
+                    if toks.get(k + 1).is_some_and(|n| n.is_punct("{")) {
+                        expect_operand = true;
+                    } else {
+                        return None;
+                    }
+                }
                 "let" => {
                     in_pat = true;
                     expect_operand = true;
