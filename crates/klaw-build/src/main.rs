@@ -20960,11 +20960,12 @@ fn main() {
         );
         idx += 2;
 
-        // #1140 BLK-N1/N2 INV-10 다중 파일 양성(7쌍)·음성 정밀도(4쌍) 대조:
-        // 부모 `lib.rs` 밖 파일(`mod mac;`의 `mac.rs`/`inner/mac.rs`, `KlawPackSources` 형제 `conv.rs`,
-        // 또는 `include!("macros.rs")`)에서 정의된 `#[macro_export]`/`#![macro_use]`/텍스트 매크로가
-        // `parse_pack.rs` 서명 회전에 누락 없이 반영되는지(과소무효화 0)와, 매크로 미보유 형제 아웃오브라인
-        // 모듈(`conv`/`pickle`/`pyjson`) 및 후행 무관 외부 모듈에서 불필요한 과잉무효화가 없는지 검증한다.
+        // #1140 BLK-N1/N2/N2r/N3/N4 INV-10 다중 파일 양성(17쌍)·음성 정밀도(7쌍) 대조:
+        // 부모 `lib.rs` 밖 파일(`mod mac;`의 `mac.rs`/`inner/mac.rs`, 함수 블록 내부 `#[path] mod`,
+        // `KlawPackSources` 형제 `conv.rs`의 `#[macro_export]`·`pub(crate) use` 재수출·다단 별칭·콜백 인자·식 위치 호출,
+        // 또는 `include!("macros.rs")`)에서 정의된 매크로가
+        // `parse_pack.rs` 서명 회전에 누락 없이 반영되는지(과소무효화 0)와, 매크로 미보유/미호출 형제 아웃오브라인
+        // 모듈(`conv`/`pickle`/`pyjson`) 및 후행 무관 외부 모듈·표준 식 전용 매크로에서 불필요한 과잉무효화가 없는지 검증한다.
         let assert_valid_multifile_crate =
             |case_idx: usize, lib_src: &str, sub_src: &str, extras: &[(&str, &str)]| {
                 let sub_dir = dir.join(format!("mf_{case_idx}"));
@@ -21049,7 +21050,60 @@ fn main() {
             ("pickle.rs", "pub fn read_pkl() {}\n"),
             ("pyjson.rs", "pub fn std_line() {}\n"),
         ];
-        let blkn1_pos: [(&str, &str, &str, Option<&str>, &[(&str, &str)]); 7] = [
+        let conv_with_pub_use_macro = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\nmacro_rules! mk_bind { () => { use self::deep_h as helper; }; }\npub(crate) use mk_bind;\n";
+        let sibs_with_pub_use_macro: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_pub_use_macro),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sub_conv_path_mac_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { crate::conv::mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_conv_path_mac_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { crate::conv::mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_conv_imp_mac_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; use crate::conv::mk_bind; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_conv_imp_mac_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; use crate::conv::mk_bind; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let conv_with_mk_orig = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[macro_export]\nmacro_rules! mk_orig { () => { use self::deep_h as helper; }; }\n";
+        let sibs_with_mk_orig: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_mk_orig),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sub_lib_aliased_mac_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { crate::aliased_mac!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_lib_aliased_mac_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { crate::aliased_mac!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_two_hop_alias_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; use crate::mk_orig as a1; use a1 as a2; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { a2!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_two_hop_alias_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; use crate::mk_orig as a1; use a1 as a2; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { a2!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let conv_with_callback_mac = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[macro_export]\nmacro_rules! mk_inner { () => { use self::deep_h as helper; }; }\n#[macro_export]\nmacro_rules! apply { ($m:ident) => { crate::$m!(); }; }\n";
+        let sibs_with_callback_mac: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_callback_mac),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sub_callback_mac_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { crate::apply!(mk_inner); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_callback_mac_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { crate::apply!(mk_inner); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let conv_with_fn_path_mod = "pub fn pv_to_json(x: u32) -> u32 { #[path = \"macros.rs\"] mod macros; x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n";
+        let sibs_with_fn_path_mod: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_fn_path_mod),
+            ("macros.rs", conv_nested_macro_export),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sibs_with_root_fn_path_mod: &[(&str, &str)] = &[
+            ("conv.rs", "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n"),
+            ("macros.rs", conv_nested_macro_export),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let conv_with_expr_eval = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[macro_export]\nmacro_rules! eval_deep { () => { self::deep_h() }; }\n";
+        let sibs_with_expr_eval: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_expr_eval),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sub_expr_eval_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { let v = crate::eval_deep!(); v } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_expr_eval_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { let v = crate::eval_deep!(); v } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_expr_block_use_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { let v = crate::mk_expr!(); v } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_expr_block_use_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { let v = crate::mk_expr!(); v } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_root_bridge_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { crate::root_bridge!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_root_bridge_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { crate::root_bridge!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let blkn1_pos: [(&str, &str, &str, Option<&str>, &[(&str, &str)]); 17] = [
             // (1) BLK-N1 재현 A: 아웃오브라인 `mod mac;` 파일의 `#[macro_export] macro_rules! mk_bind` + `crate::mk_bind!()`.
             (
                 "mod mac;\npub mod parse_pack;\n",
@@ -21107,6 +21161,86 @@ fn main() {
                 Some(conv_with_nested_mod),
                 sibs_with_nested_export,
             ),
+            // (8) BLK-N3a (경로 호출): 형제 `conv.rs`의 Rust 2018+ `pub(crate) use mk_bind;` 모듈 스코프 매크로 재수출.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_conv_path_mac_v1,
+                sub_conv_path_mac_v2,
+                Some(conv_with_pub_use_macro),
+                sibs_with_pub_use_macro,
+            ),
+            // (9) BLK-N3a (수입 호출): 형제 `conv.rs`의 `pub(crate) use mk_bind;`를 `use crate::conv::mk_bind;`로 수입해 호출.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_conv_imp_mac_v1,
+                sub_conv_imp_mac_v2,
+                Some(conv_with_pub_use_macro),
+                sibs_with_pub_use_macro,
+            ),
+            // (10) BLK-N3b: 상위 `lib.rs`가 형제 `#[macro_export]` 매크로를 `pub use crate::mk_orig as aliased_mac;`로 재수출.
+            (
+                "pub mod conv;\npub use crate::mk_orig as aliased_mac;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_lib_aliased_mac_v1,
+                sub_lib_aliased_mac_v2,
+                Some(conv_with_mk_orig),
+                sibs_with_mk_orig,
+            ),
+            // (11) BLK-N3c: 2홉 이상 매크로 별칭 체인(`use crate::mk_orig as a1; use a1 as a2; a2!();`).
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_two_hop_alias_v1,
+                sub_two_hop_alias_v2,
+                Some(conv_with_mk_orig),
+                sibs_with_mk_orig,
+            ),
+            // (12) BLK-N3d: 고차 매크로 콜백 인자(`crate::apply!(mk_inner);`).
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_callback_mac_v1,
+                sub_callback_mac_v2,
+                Some(conv_with_callback_mac),
+                sibs_with_callback_mac,
+            ),
+            // (13) BLK-N2r (형제 함수 블록): `conv.rs` 함수 본문 안 `#[path = "macros.rs"] mod macros;`의 `#[macro_export]`.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_crate_mac_v1,
+                sub_crate_mac_v2,
+                Some(conv_with_fn_path_mod),
+                sibs_with_fn_path_mod,
+            ),
+            // (14) BLK-N2r (상위 lib.rs 함수 블록): `lib.rs` 함수 본문 안 `#[path = "macros.rs"] mod macros;`의 `#[macro_export]`.
+            (
+                "pub fn root_init() { #[path = \"macros.rs\"] mod macros; }\npub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_crate_mac_v1,
+                sub_crate_mac_v2,
+                None,
+                sibs_with_root_fn_path_mod,
+            ),
+            // (15) BLK-N4a: 형제 `conv.rs` 매크로의 식 위치 경로 수식 호출(`let v = crate::eval_deep!(); v`).
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_expr_eval_v1,
+                sub_expr_eval_v2,
+                Some(conv_with_expr_eval),
+                sibs_with_expr_eval,
+            ),
+            // (16) BLK-N4b: 상위 `lib.rs` 매크로의 식 위치 경로 수식 호출(`let v = crate::mk_expr!(); v`).
+            (
+                "#[macro_export]\nmacro_rules! mk_expr { () => {{ use self::deep_h as helper; helper() }}; }\npub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_expr_block_use_v1,
+                sub_expr_block_use_v2,
+                None,
+                stub_sibs,
+            ),
+            // (17) BLK-N3e: 상위 `lib.rs` 매크로(`root_bridge!`)가 형제 `conv.rs` 매크로(`mk_orig!`)를 중계 호출.
+            (
+                "pub mod conv;\n#[macro_export]\nmacro_rules! root_bridge { () => { $crate::mk_orig!(); }; }\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_root_bridge_v1,
+                sub_root_bridge_v2,
+                Some(conv_with_mk_orig),
+                sibs_with_mk_orig,
+            ),
         ];
         for (lib_s, s1, s2, conv_ov, extras) in blkn1_pos {
             assert_valid_multifile_crate(idx, lib_s, s1, extras);
@@ -21147,7 +21281,22 @@ fn main() {
             ("pickle.rs", "pub fn read_pkl() {}\n"),
             ("pyjson.rs", "pub fn std_line() {}\n"),
         ];
-        let blkn1_neg: [(&str, &str, &str, Option<&str>, &[(&str, &str)]); 4] = [
+        let conv_with_unused_pub_use_and_cb = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[allow(unused_macros)]\nmacro_rules! mk_unused_reexport { () => { dead_bystander() }; }\n#[allow(unused_imports)]\npub(crate) use mk_unused_reexport;\n#[macro_export]\nmacro_rules! apply_unused { ($m:ident) => { crate::$m!() }; }\n";
+        let sibs_with_unused_pub_use_and_cb: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_unused_pub_use_and_cb),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let conv_with_fn_path_unrelated = "pub fn pv_to_json(x: u32) -> u32 { #[path = \"unrelated.rs\"] mod unrelated; x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n";
+        let sibs_with_fn_path_unrelated: &[(&str, &str)] = &[
+            ("conv.rs", conv_with_fn_path_unrelated),
+            ("unrelated.rs", nested_unrelated_macro),
+            ("pickle.rs", "pub fn read_pkl() {}\n"),
+            ("pyjson.rs", "pub fn std_line() {}\n"),
+        ];
+        let sub_expr_std_only_neg_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; #[allow(dead_code)] pub fn dead_bystander() -> u32 { 99 } pub fn strip_dynamic_fields() -> usize { let v = vec![1u8]; let _s = format!(\"{v:?}\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_expr_std_only_neg_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; #[allow(dead_code)] pub fn dead_bystander() -> u32 { 100 } pub fn strip_dynamic_fields() -> usize { let v = vec![1u8]; let _s = format!(\"{v:?}\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let blkn1_neg: [(&str, &str, &str, Option<&str>, &[(&str, &str)]); 7] = [
             (
                 "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
                 sub_noop_neg_v1,
@@ -21176,6 +21325,30 @@ fn main() {
                 sub_nested_no_call_v2,
                 Some(conv_with_nested_unrelated),
                 sibs_with_nested_unrelated,
+            ),
+            // (5) BLK-N3 precision: uncalled sibling `pub(crate) use` re-export and uncalled higher-order macro do not drag `dead_bystander`.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_noop_neg_v1,
+                sub_noop_neg_v2,
+                Some(conv_with_unused_pub_use_and_cb),
+                sibs_with_unused_pub_use_and_cb,
+            ),
+            // (6) BLK-N2r precision: fn-scoped `#[path] mod unrelated;` in sibling does not over-invalidate when parse_pack makes no macro calls.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_nested_no_call_v1,
+                sub_nested_no_call_v2,
+                Some(conv_with_fn_path_unrelated),
+                sibs_with_fn_path_unrelated,
+            ),
+            // (7) BLK-N4 precision: expression-position standard macros (`vec!`, `format!`) do not pull uncalled sibling `#[macro_export]`.
+            (
+                "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n",
+                sub_expr_std_only_neg_v1,
+                sub_expr_std_only_neg_v2,
+                Some(conv_with_unused_export),
+                sibs_with_unused_export,
             ),
         ];
         for (lib_s, s1, s2, conv_ov, extras) in blkn1_neg {
