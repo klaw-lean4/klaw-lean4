@@ -4585,6 +4585,9 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let ident = t.name();
                 let mut candidate_names: Vec<&str> = Vec::new();
                 let mut has_external_use_alias = false;
+                let mut has_definite_value_alias = false;
+                let mut has_definite_suppress_alias = false;
+                let mut has_uncertain_alias = false;
                 if !prev_is_dot && !prev_is_colons {
                     let (active_targets, macro_may_bind) = collect_active_use_targets(
                         ident,
@@ -4632,6 +4635,30 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                             }) || (!is_extern_prelude_crate(ut.target.as_str())
                                 && type_names.contains(ut.target.as_str()))
                         };
+                        // 값 바인딩이 증명된 별칭(로컬 이름 변경 재수출 포함, #1128 정밀도)이
+                        // 이 이름을 바인딩하면 동명 자유 정의는 피호출자가 될 수 없으므로
+                        // plain 후보를 넣지 않는다. 로컬 확정 별칭은 체인 끝에서 자유 정의를
+                        // 찾으면 allow_suppress=false 로 돌아오므로 ut_local 인 경우도 확정으로
+                        // 본다. 매크로 생성 바인딩 가능성이 있으면 아래 확장이 우선한다.
+                        if terminal_alias_definitely_binds_val(
+                            ut,
+                            &enclosing_block,
+                            &use_index,
+                            &defs,
+                        ) {
+                            if allow_suppress {
+                                has_definite_suppress_alias = true;
+                            }
+                            if allow_suppress || ut_local {
+                                has_definite_value_alias = true;
+                            }
+                        } else {
+                            // 값 바인딩이 증명되지 않은 별칭(타입 전용·미등록 외부)이 함께
+                            // 있으면 그 별칭이 값 이름공간을 바인딩할 가능성을 배제할 수
+                            // 없어 plain 후보를 억제하지 않는다(fail-closed). 단, 억제 허용
+                            // 확정 별칭(허용목록 값 경로 등)이 있으면 그쪽 확정이 우선한다.
+                            has_uncertain_alias = true;
+                        }
                         if ut_local {
                             if !candidate_names.contains(&ut.target.as_str()) {
                                 candidate_names.push(ut.target.as_str());
@@ -4660,7 +4687,12 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                             }
                         }
                     }
-                    if !has_external_use_alias && !candidate_names.contains(&ident) {
+                    if !has_external_use_alias
+                        && !(!macro_may_bind
+                            && (has_definite_suppress_alias
+                                || (has_definite_value_alias && !has_uncertain_alias)))
+                        && !candidate_names.contains(&ident)
+                    {
                         candidate_names.push(ident);
                     }
                 } else {
