@@ -1882,6 +1882,14 @@ fn lines(p: &Path) -> R<BufReader<File>> {
     Ok(BufReader::with_capacity(1 << 20, File::open(p).map_err(|x| format!("{}: {x}", p.display()))?))
 }
 
+/// klaw-xml 자식 출력 한 줄의 상한(종결자 포함 와이어 바이트, #917 NB-2).
+/// 근거: 2026-12-18 스냅샷에서 종류별 가장 큰 본문 XML(법령 7.6MB·행정규칙
+/// 11.0MB·자치법규 1.5MB)을 klaw-xml로 파싱한 출력 줄 실측은 각각
+/// 232,056·95,142·294,498바이트였다. 1MiB는 이 실측 최대의 약 3.6배로,
+/// 정상 출력이 상한에 닿지 않으면서 손상된 무개행 줄의 버퍼링은 1MiB
+/// 수준에서 끊긴다. 코퍼스 최대 행이 이 실측을 크게 넘으면 상한을 다시 정한다.
+const KLAW_XML_LINE_CAP: usize = 1 << 20;
+
 /// `BufRead::lines()`처럼 줄 단위로 읽되, 한 줄이 `max` 바이트를 넘으면 오류로 끊는다 (#917).
 /// 무한정 읽으면 손상된 자식 출력 한 줄이 메모리를 끝없이 잡아먹는다.
 /// `read_until`로 줄 전체를 먼저 읽은 뒤 검사하면 개행 없는 거대 줄이 오류 전에
@@ -4515,8 +4523,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         // 출력 줄 처리 중 오류로 빠져나갈 때 자식을 kill/wait 하지 않으면 klaw-xml 이 살아 남는다 (#917).
         let read_res: R<()> = (|| {
             let mut rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
-            while let Some(ln) = read_capped_line(&mut rd, 1 << 20).map_err(e("klaw-xml out"))? {
-                let ln = ln;
+            while let Some(ln) =
+                read_capped_line(&mut rd, KLAW_XML_LINE_CAP).map_err(e("klaw-xml out"))?
+            {
                 let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
                 let i = *idx.get(n).ok_or("klaw-xml 출력이 입력보다 많습니다")?;
                 if row["file"].as_str() != Some(all_files[i].as_str()) {
@@ -21107,7 +21116,6 @@ fn main() {
 
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn inv10_917_read_capped_line_enforces_cap_and_strips_crlf() {
