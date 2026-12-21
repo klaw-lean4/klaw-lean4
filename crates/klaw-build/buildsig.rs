@@ -1911,6 +1911,9 @@ struct RustUseIndex {
     /// 별칭 대상(`$p` 의 `p`)만으로는 후보에 들어가지 않으므로, 후보 확장에 포함한다
     /// (#1140 BLK-1, #1143 `arg_idents` 이식).
     macro_arg_idents: std::collections::BTreeSet<String>,
+    /// 이름이 확인된 매크로 호출의 최종 경로 세그먼트.
+    /// 형제 매크로 본문 의존성은 실제 호출된 매크로에 한해 상속한다.
+    macro_invocations: std::collections::BTreeSet<String>,
     /// 상위 모듈(`lib.rs`)에서 `#[macro_use] mod ext;`·`#[macro_use] extern crate ...;`처럼
     /// 본문을 알 수 없는 외부 매크로 스코프가 유입됐는지 여부(#1140 BLK-B).
     has_unbounded_macro_use: bool,
@@ -2199,6 +2202,12 @@ fn has_no_prelude_env_attr(toks: &[RustTok<'_>]) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
+struct SiblingMacroDeps {
+    identifiers: std::collections::BTreeSet<String>,
+    invocations: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct ParentCrateEnv {
     /// 상위 크레이트 루트(`lib.rs` 등)에서 `#![no_std]`, `#![no_implicit_prelude]`,
     /// 또는 하위 모듈 선언의 `#[no_implicit_prelude]`가 활성일 수 있는지 여부.
@@ -2208,6 +2217,12 @@ struct ParentCrateEnv {
     textual_shadows: Vec<Option<String>>,
     /// 상위 모듈의 가시 텍스트 매크로 정의 본문이 참조할 수 있는 식별자 집합.
     parent_macro_idents: std::collections::BTreeSet<String>,
+    /// 전달된 형제 소스에 정의된 매크로별 본문 의존성. 직접 진입은 아래 가시 집합으로 제한한다.
+    sibling_macro_deps: BTreeMap<String, SiblingMacroDeps>,
+    /// 하위 모듈이 직접 호출할 수 있는 exported 또는 `macro_use` 형제 매크로 이름.
+    sibling_macro_entry_points: std::collections::BTreeSet<String>,
+    /// 형제 파일의 매크로 별칭 이름에서 매크로 원래 이름으로 가는 보수적 간선.
+    sibling_macro_aliases: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// 상위 모듈에 `#[macro_use] mod ext;`·`#[macro_use] extern crate ...;` 등 본문 미확정
     /// 매크로 수입이 있는지 여부.
     has_unbounded_macro_use: bool,
@@ -2436,6 +2451,186 @@ fn item_cfg_activation(toks: &[RustTok<'_>], item_idx: usize) -> Option<bool> {
     combined
 }
 
+fn item_has_named_attribute(toks: &[RustTok<'_>], item_idx: usize, name: &str) -> bool {
+    let mut j = item_idx;
+    if j >= 1 && toks[j - 1].is_punct(")") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct(")") {
+                depth += 1;
+            } else if toks[k].is_punct("(") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k >= 1 && toks[k - 1].is_ident("pub") {
+            j = k - 1;
+        }
+    } else if j >= 1 && toks[j - 1].is_ident("pub") {
+        j -= 1;
+    }
+    while j >= 1 && toks[j - 1].is_punct("]") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct("]") {
+                depth += 1;
+            } else if toks[k].is_punct("[") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k == 0 || !toks[k - 1].is_punct("#") {
+            break;
+        }
+        if toks[(k + 1)..(j - 1)]
+            .iter()
+            .any(|t| t.kind == RustTokKind::Ident && t.name() == name)
+        {
+            return true;
+        }
+        j = k - 1;
+    }
+    false
+}
+
+fn has_active_out_of_line_mod_decl(toks: &[RustTok<'_>]) -> bool {
+    let mut module_scope = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (i, tok) in toks.iter().enumerate() {
+        if tok.is_punct("{") {
+            let in_module = paren_depth == 0
+                && bracket_depth == 0
+                && module_scope.last().copied().unwrap_or(true)
+                && inline_mod_open_brace_name(toks, i).is_some();
+            module_scope.push(in_module);
+        } else if tok.is_punct("}") {
+            module_scope.pop();
+        } else if tok.is_punct("(") {
+            paren_depth += 1;
+        } else if tok.is_punct(")") {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if tok.is_punct("[") {
+            bracket_depth += 1;
+        } else if tok.is_punct("]") {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if tok.is_ident("mod")
+            && paren_depth == 0
+            && bracket_depth == 0
+            && module_scope.last().copied().unwrap_or(true)
+            && toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
+            && toks.get(i + 2).is_some_and(|t| t.is_punct(";"))
+            && item_cfg_activation(toks, i) != Some(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_root_item_scope(toks: &[RustTok<'_>], item_idx: usize) -> bool {
+    let mut brace_depth = 0usize;
+    for tok in toks.iter().take(item_idx) {
+        if tok.is_punct("{") {
+            brace_depth += 1;
+        } else if tok.is_punct("}") {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+    }
+    brace_depth == 0
+}
+
+fn macro_rule_body_dependencies(toks: &[RustTok<'_>], def: &RustDef) -> SiblingMacroDeps {
+    let mut deps = SiblingMacroDeps::default();
+    let Some(macro_idx) = (def.start..def.end.min(toks.len()))
+        .find(|&i| toks[i].is_ident("macro_rules") || toks[i].is_ident("macro"))
+    else {
+        return deps;
+    };
+    let Some(open_idx) = (macro_idx + 1..def.end.min(toks.len())).find(|&i| {
+        toks[i].is_punct("{") || toks[i].is_punct("(") || toks[i].is_punct("[")
+    }) else {
+        return deps;
+    };
+    let outer_close = if toks[open_idx].is_punct("{") {
+        "}"
+    } else if toks[open_idx].is_punct("(") {
+        ")"
+    } else {
+        "]"
+    };
+    let mut outer_depth: Vec<&str> = Vec::new();
+    let mut i = open_idx + 1;
+    while i < def.end.min(toks.len()) {
+        if outer_depth.is_empty() && toks[i].is_punct(outer_close) {
+            break;
+        }
+        if outer_depth.is_empty() && toks[i].is_punct("=>") {
+            let mut j = i + 1;
+            let mut rhs_depth: Vec<&str> = Vec::new();
+            while j < def.end.min(toks.len()) {
+                if rhs_depth.is_empty()
+                    && (toks[j].is_punct(";")
+                        || toks[j].is_punct(",")
+                        || toks[j].is_punct(outer_close))
+                {
+                    break;
+                }
+                if toks[j].kind == RustTokKind::Ident
+                    && !is_rust_keyword(toks[j].text)
+                    && toks[j].text != "_"
+                    && !j
+                        .checked_sub(1)
+                        .is_some_and(|p| toks[p].is_punct("$"))
+                    && !toks.get(j + 1).is_some_and(|t| t.is_punct("!"))
+                {
+                    deps.identifiers.insert(toks[j].name().to_string());
+                }
+                if toks[j].is_punct("!")
+                    && j > i + 1
+                    && toks[j - 1].kind == RustTokKind::Ident
+                    && !j
+                        .checked_sub(2)
+                        .is_some_and(|p| toks[p].is_punct("$"))
+                {
+                    deps.invocations.insert(toks[j - 1].name().to_string());
+                }
+                if toks[j].is_punct("{") {
+                    rhs_depth.push("}");
+                } else if toks[j].is_punct("(") {
+                    rhs_depth.push(")");
+                } else if toks[j].is_punct("[") {
+                    rhs_depth.push("]");
+                } else if rhs_depth.last().is_some_and(|close| toks[j].is_punct(close)) {
+                    rhs_depth.pop();
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if toks[i].is_punct("{") {
+            outer_depth.push("}");
+        } else if toks[i].is_punct("(") {
+            outer_depth.push(")");
+        } else if toks[i].is_punct("[") {
+            outer_depth.push("]");
+        } else if outer_depth.last().is_some_and(|close| toks[i].is_punct(close)) {
+            outer_depth.pop();
+        }
+        i += 1;
+    }
+    deps
+}
+
 fn extract_parent_crate_env(
     parent_src: &str,
     submod_name: &str,
@@ -2601,6 +2796,10 @@ fn extract_parent_crate_env(
     let parent_uses = index_rust_uses_with_env(&toks, &ParentCrateEnv::default());
     let mut parent_macro_idents: std::collections::BTreeSet<String> =
         parent_uses.macro_arg_idents;
+    let mut sibling_macro_deps: BTreeMap<String, SiblingMacroDeps> = BTreeMap::new();
+    let mut sibling_macro_entry_points = std::collections::BTreeSet::new();
+    let mut sibling_macro_aliases: BTreeMap<String, std::collections::BTreeSet<String>> =
+        BTreeMap::new();
     for d in index_rust_defs(&toks) {
         if d.kind == "macro" {
             for t in &toks[d.start..d.end.min(toks.len())] {
@@ -2630,8 +2829,9 @@ fn extract_parent_crate_env(
     // #1140 BLK-N1: 상위 `lib.rs` 밖 파일(`mod mac;` 의 `mac.rs`, `inner/mac.rs`, 또는 `KlawPackSources` 형제 모듈)에
     // 정의된 `#[macro_export]` / `#![macro_use]` 매크로를 반영한다.
     // - 소스가 함께 전달된 형제 루트 모듈(`known_siblings`, 예: `conv`/`pickle`/`pyjson`)은 토큰화·균형 검증 후
-    //   실제 매크로 정의 본문 식별자·매크로 인자·`#![macro_use]` 여부를 정밀 수집해 무관한 함수 변경에 대한
-    //   과잉무효화를 막는다.
+    //   `#[macro_export]` 매크로별 본문 의존성을 보관하고 실제 호출된 매크로만 후보에 반영한다.
+    // - 알려진 형제 안의 아웃오브라인 `mod` 파일은 이 입력에 포함되지 않으므로 모듈이 활성 상태면
+    //   `has_unbounded_macro_use` 로 fail-closed 처리하고, 선행 루트 모듈이면 텍스트 섀도잉도 와일드카드로 닫는다.
     // - 소스가 전달되지 않은 미등록 아웃오브라인 모듈(`mod mac;` 또는 인라인 모듈 안의 `mod mac;`)은
     //   본문을 알 수 없는 `#[macro_export]` 매크로를 정의할 수 있으므로 `has_unbounded_macro_use = true` 로
     //   닫고, `mod <submod>;` 보다 앞에 놓인 루트 `mod mac;` 는 내부 `#![macro_use]` 도 가질 수 있으므로
@@ -2661,29 +2861,50 @@ fn extract_parent_crate_env(
             )?;
             let sib_idx = index_std_macro_shadows_with_env(&sib_toks, &ParentCrateEnv::default());
             let sib_uses = index_rust_uses_with_env(&sib_toks, &ParentCrateEnv::default());
-            for id in sib_uses.macro_arg_idents {
-                parent_macro_idents.insert(id);
-            }
-            for d in index_rust_defs(&sib_toks) {
-                if d.kind == "macro" {
-                    for tk in &sib_toks[d.start..d.end.min(sib_toks.len())] {
-                        if tk.kind == RustTokKind::Ident
-                            && !is_rust_keyword(tk.text)
-                            && tk.text != "_"
-                        {
-                            parent_macro_idents.insert(tk.name().to_string());
-                        }
+            let sib_has_root_inner_macro_use = sib_idx
+                .shadows
+                .iter()
+                .any(|s| s.textual && s.scope == usize::MAX && s.name.is_none());
+            let sibling_textual_macros_visible =
+                item_has_named_attribute(&toks, *mpos, "macro_use") || sib_has_root_inner_macro_use;
+            for (alias, targets) in &sib_uses.aliases {
+                for target in targets {
+                    if let Some(name) = target.roots.last() {
+                        sibling_macro_aliases
+                            .entry(alias.clone())
+                            .or_default()
+                            .insert(name.clone());
                     }
+                }
+            }
+            parent_macro_idents.extend(sib_uses.macro_arg_idents.iter().cloned());
+            for d in index_rust_defs(&sib_toks) {
+                let macro_idx = (d.start..d.end.min(sib_toks.len()))
+                    .find(|&i| sib_toks[i].is_ident("macro_rules") || sib_toks[i].is_ident("macro"));
+                let is_exported = macro_idx
+                    .is_some_and(|i| item_has_named_attribute(&sib_toks, i, "macro_export"));
+                let is_textual = sibling_textual_macros_visible
+                    && macro_idx.is_some_and(|i| is_root_item_scope(&sib_toks, i));
+                if d.kind == "macro" {
+                    let deps = macro_rule_body_dependencies(&sib_toks, &d);
+                    let entry = sibling_macro_deps.entry(d.name.clone()).or_default();
+                    entry.identifiers.extend(deps.identifiers);
+                    entry.invocations.extend(deps.invocations);
+                    if is_exported || is_textual {
+                        sibling_macro_entry_points.insert(d.name.clone());
+                    }
+                }
+            }
+            if has_active_out_of_line_mod_decl(&sib_toks) {
+                has_unbounded_macro_use = true;
+                if precedes_submod && !textual_shadows.contains(&None) {
+                    textual_shadows.push(None);
                 }
             }
             let sib_has_mod_macro_call = sib_uses.macro_item_scopes.contains(&usize::MAX)
                 || sib_uses.macro_item_scopes.iter().any(|&sc| {
                     sc != usize::MAX && inline_mod_open_brace_name(&sib_toks, sc).is_some()
                 });
-            let sib_has_root_inner_macro_use = sib_idx
-                .shadows
-                .iter()
-                .any(|s| s.textual && s.scope == usize::MAX && s.name.is_none());
             if sib_has_mod_macro_call {
                 has_unbounded_macro_use = true;
             }
@@ -2704,6 +2925,9 @@ fn extract_parent_crate_env(
         no_prelude_env,
         textual_shadows,
         parent_macro_idents,
+        sibling_macro_deps,
+        sibling_macro_entry_points,
+        sibling_macro_aliases,
         has_unbounded_macro_use,
         local_std_roots: parent_idx.local_std_roots,
     })
@@ -2790,54 +3014,7 @@ fn index_std_macro_shadows_with_env(
         false
     };
     let item_has_macro_export = |item_idx: usize| -> bool {
-        let mut j = item_idx;
-        if j >= 1 && toks[j - 1].is_punct(")") {
-            let mut depth = 0i32;
-            let mut k = j;
-            while k > 0 {
-                k -= 1;
-                if toks[k].is_punct(")") {
-                    depth += 1;
-                } else if toks[k].is_punct("(") {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
-            if k >= 1 && toks[k - 1].is_ident("pub") {
-                j = k - 1;
-            }
-        } else if j >= 1 && toks[j - 1].is_ident("pub") {
-            j -= 1;
-        }
-        while j >= 1 && toks[j - 1].is_punct("]") {
-            let mut depth = 0i32;
-            let mut k = j;
-            while k > 0 {
-                k -= 1;
-                if toks[k].is_punct("]") {
-                    depth += 1;
-                } else if toks[k].is_punct("[") {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-            }
-            if k == 0 || !toks[k - 1].is_punct("#") {
-                break;
-            }
-            let inner = &toks[(k + 1)..(j - 1)];
-            if inner
-                .iter()
-                .any(|t| t.kind == RustTokKind::Ident && t.name() == "macro_export")
-            {
-                return true;
-            }
-            j = k - 1;
-        }
-        false
+        item_has_named_attribute(toks, item_idx, "macro_export")
     };
     let mut pending_std_root_shadows: Vec<(StdMacroShadow, String)> = Vec::new();
     let mut std_root_alias_edges: Vec<(String, String)> = Vec::new();
@@ -3513,6 +3690,7 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                         .is_some_and(|t| t.is_punct("(") || t.is_punct("[") || t.is_punct("{"))
                 {
                     out.macro_item_scopes.insert(scope);
+                    out.macro_invocations.insert(toks[j].name().to_string());
                     // 호출 인자 식별자 수집(#1140 BLK-1): 인자로만 등장하는 원본 이름
                     // (`mk_alias!(crate::deep_h)` 의 `deep_h`, `mk_reexport!(deep_h, helper)`)을
                     // 후보 확장에 넣기 위해 구분자 짝까지 스캔한다.
@@ -3543,6 +3721,49 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
             }
         }
         i += 1;
+    }
+    let mut pending_macro_names = std::collections::BTreeSet::new();
+    for called in &out.macro_invocations {
+        let mut candidate_names = std::collections::BTreeSet::new();
+        candidate_names.insert(called.clone());
+        if let Some(targets) = out.aliases.get(called) {
+            for target in targets {
+                if let Some(name) = target.roots.last() {
+                    candidate_names.insert(name.clone());
+                }
+            }
+        }
+        if let Some(targets) = parent_env.sibling_macro_aliases.get(called) {
+            candidate_names.extend(targets.iter().cloned());
+        }
+        pending_macro_names.extend(
+            candidate_names
+                .into_iter()
+                .filter(|name| parent_env.sibling_macro_entry_points.contains(name)),
+        );
+    }
+    let mut visited_macro_names = std::collections::BTreeSet::new();
+    while let Some(name) = pending_macro_names.iter().next().cloned() {
+        pending_macro_names.remove(&name);
+        if !visited_macro_names.insert(name.clone()) {
+            continue;
+        }
+        if let Some(deps) = parent_env.sibling_macro_deps.get(&name) {
+            out.macro_arg_idents.extend(deps.identifiers.iter().cloned());
+            for invoked in &deps.invocations {
+                pending_macro_names.insert(invoked.clone());
+                if let Some(targets) = out.aliases.get(invoked) {
+                    pending_macro_names.extend(
+                        targets
+                            .iter()
+                            .filter_map(|target| target.roots.last().cloned()),
+                    );
+                }
+                if let Some(targets) = parent_env.sibling_macro_aliases.get(invoked) {
+                    pending_macro_names.extend(targets.iter().cloned());
+                }
+            }
+        }
     }
     out
 }
