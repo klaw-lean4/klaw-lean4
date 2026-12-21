@@ -2029,6 +2029,19 @@ fn resolve_inline_mod_path(
     scopes: &RustBlockScopes,
     from_mod: usize,
     segs: &[String],
+    use_index: &RustUseIndex,
+) -> Option<usize> {
+    let mut visited_aliases: std::collections::BTreeSet<(usize, String)> =
+        std::collections::BTreeSet::new();
+    resolve_inline_mod_path_inner(scopes, from_mod, segs, use_index, &mut visited_aliases)
+}
+
+fn resolve_inline_mod_path_inner(
+    scopes: &RustBlockScopes,
+    from_mod: usize,
+    segs: &[String],
+    use_index: &RustUseIndex,
+    visited_aliases: &mut std::collections::BTreeSet<(usize, String)>,
 ) -> Option<usize> {
     if segs.is_empty() {
         return Some(from_mod);
@@ -2058,8 +2071,51 @@ fn resolve_inline_mod_path(
                     name.as_deref() == Some(seg.as_str())
                         && scopes.enclosing_mod[open_i] == cur_mod
                 })
-                .map(|(open_i, _)| open_i)?;
-            cur_mod = child;
+                .map(|(open_i, _)| open_i);
+            if let Some(child) = child {
+                cur_mod = child;
+                continue;
+            }
+            // 자식 `mod` 가 없으면 같은 스코프의 모듈 별칭(`use ... as seg;`)을 따라간다(#1087 BLK-2).
+            let mut alias_target = None;
+            if let Some(cands) = use_index.aliases.get(seg.as_str()) {
+                for cand in cands.iter().filter(|cand| cand.scope == cur_mod) {
+                    if visited_aliases.contains(&(cur_mod, seg.clone())) {
+                        continue;
+                    }
+                    let roots = cand.roots.as_slice();
+                    if roots.is_empty() || roots.last().map(String::as_str) == Some("self") {
+                        continue;
+                    }
+                    visited_aliases.insert((cur_mod, seg.clone()));
+                    let parent = if roots.len() == 1 {
+                        Some(cur_mod)
+                    } else {
+                        resolve_inline_mod_path_inner(
+                            scopes,
+                            scope_mod(scopes, cand.scope),
+                            &roots[..roots.len() - 1],
+                            use_index,
+                            visited_aliases,
+                        )
+                    };
+                    let resolved = parent.and_then(|parent| {
+                        resolve_inline_mod_path_inner(
+                            scopes,
+                            parent,
+                            std::slice::from_ref(roots.last().unwrap()),
+                            use_index,
+                            visited_aliases,
+                        )
+                    });
+                    visited_aliases.remove(&(cur_mod, seg.clone()));
+                    if let Some(target) = resolved {
+                        alias_target = Some(target);
+                        break;
+                    }
+                }
+            }
+            cur_mod = alias_target?;
         }
     }
     Some(cur_mod)
@@ -2079,7 +2135,7 @@ fn resolve_item_in_inline_mod<'a>(
     out: &mut Vec<(&'a UseAliasTarget, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut std::collections::BTreeSet<(usize, bool)>,
-) -> (bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool) {
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     let mut visited_mods: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     visited_mods.insert(start_mod);
@@ -2089,6 +2145,7 @@ fn resolve_item_in_inline_mod<'a>(
     let mut found_local_free = false;
     let mut found_val_free = false;
     let mut found_unresolvable_glob = false;
+    let mut found_value_ctor = false;
     let mut branch_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
 
     while let Some(m) = queue.pop_front() {
@@ -2113,11 +2170,25 @@ fn resolve_item_in_inline_mod<'a>(
 
         if !mod_aliases.is_empty() {
             matched_any = true;
-            if m_has_any_free {
+            let aliases_type_only = mod_aliases
+                .iter()
+                .all(|ut| alias_is_type_only_or_uncertain(ut, defs));
+            if m_has_val_free {
+                found_local_free = true;
+                found_val_free = true;
+            } else if m_has_any_free && !aliases_type_only {
                 found_local_free = true;
             }
-            if m_has_val_free {
-                found_val_free = true;
+            if defs.iter().any(|d| {
+                d.owner_types.is_empty()
+                    && d.owner_traits.is_empty()
+                    && d.name == item_name
+                    && scopes.enclosing_block[d.start] == m
+                    && d.kind == "struct"
+                    && !d.has_body
+            }) {
+                found_value_ctor = true;
+                found_local_free = true;
             }
             for next_ut in mod_aliases {
                 if follow_reexported_alias(
@@ -2133,7 +2204,11 @@ fn resolve_item_in_inline_mod<'a>(
                     found_unresolvable_glob = true;
                 }
             }
-            continue;
+            // 값 이름공간 별칭이 있으면 글로브보다 우선한다. 타입 전용 별칭이면
+            // 글로브 확장을 계속해 값 이름공간 매칭도 함께 찾는다(#1087 BLK-1).
+            if m_has_val_free {
+                continue;
+            }
         }
         if m_has_any_free {
             matched_any = true;
@@ -2145,7 +2220,7 @@ fn resolve_item_in_inline_mod<'a>(
         }
         for (g_scope, g_path) in &use_index.scoped_globs {
             if *g_scope == m {
-                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path) {
+                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path, use_index) {
                     if visited_mods.insert(nm) {
                         queue.push_back(nm);
                     }
@@ -2168,6 +2243,7 @@ fn resolve_item_in_inline_mod<'a>(
         found_local_free,
         found_val_free,
         found_unresolvable_glob,
+        found_value_ctor,
     )
 }
 
@@ -2202,10 +2278,10 @@ fn follow_reexported_alias<'a>(
     if effective_roots.len() >= 2 {
         let from_mod = scope_mod(scopes, ut.scope);
         if let Some(target_mod) =
-            resolve_inline_mod_path(scopes, from_mod, &effective_roots[..effective_roots.len() - 1])
+            resolve_inline_mod_path(scopes, from_mod, &effective_roots[..effective_roots.len() - 1], use_index)
         {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
-            let (matched, found_local_free, _, found_unres_glob) = resolve_item_in_inline_mod(
+            let (matched, found_local_free, _, found_unres_glob, _) = resolve_item_in_inline_mod(
                 target_mod,
                 item_name,
                 allow_suppress,
@@ -2241,33 +2317,19 @@ fn follow_reexported_alias<'a>(
     false
 }
 
-fn targets_are_only_local_pure_types(
-    targets: &[(&UseAliasTarget, bool)],
-    scopes: &RustBlockScopes,
-    defs: &[RustDef],
-) -> bool {
-    if targets.is_empty() {
-        return false;
+/// 별칭이 타입 이름공간 전용인지 판정한다. 중괄호 구조체(값 생성자 없음)와
+/// 로컬 정의가 없는 대문자 대상은 타입 전용으로 보고, 그 외는 값 이름공간으로 본다(#1087 BLK-1).
+fn alias_is_type_only_or_uncertain(ut: &UseAliasTarget, defs: &[RustDef]) -> bool {
+    let local: Vec<&RustDef> = defs
+        .iter()
+        .filter(|d| d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target)
+        .collect();
+    if local.is_empty() {
+        return ut.target.chars().next().is_some_and(|c| c.is_uppercase());
     }
-    let is_known_local_mod = |s: &str| -> bool {
-        matches!(s, "Self" | "self" | "super" | "crate")
-            || scopes
-                .mod_block_name
-                .iter()
-                .any(|m| m.as_deref() == Some(s))
-    };
-    targets.iter().all(|(ut, _)| {
-        let rooted_locally = ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
-            || ut.roots.first().is_some_and(|r| is_known_local_mod(r));
-        let mut saw_def = false;
-        let all_pure_type = defs
-            .iter()
-            .filter(|d| d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target)
-            .all(|d| {
-                saw_def = true;
-                matches!(d.kind, "trait" | "type" | "enum" | "union")
-            });
-        rooted_locally && saw_def && all_pure_type
+    local.iter().all(|d| {
+        matches!(d.kind, "trait" | "type" | "enum" | "union")
+            || (d.kind == "struct" && d.has_body)
     })
 }
 
@@ -2324,7 +2386,12 @@ fn collect_active_use_targets<'a>(
                     &mut sub_done,
                 );
             }
-            if !scope_val_free && targets_are_only_local_pure_types(&scope_targets, scopes, defs) {
+            if !scope_val_free
+                && !scope_targets.is_empty()
+                && scope_targets
+                    .iter()
+                    .all(|(ut, _)| alias_is_type_only_or_uncertain(ut, defs))
+            {
                 for (bt, _) in scope_targets {
                     out.push((bt, false));
                 }
@@ -2343,13 +2410,14 @@ fn collect_active_use_targets<'a>(
         let mut glob_local_free = false;
         let mut glob_val_free = false;
         let mut glob_unresolvable = false;
+        let mut glob_value_ctor = false;
         let mut glob_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
         for (g_scope, g_path) in &use_index.scoped_globs {
             if *g_scope != cur_scope {
                 continue;
             }
-            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path) {
-                let (m_hit, m_free, m_val_free, m_unres) = resolve_item_in_inline_mod(
+            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path, use_index) {
+                let (m_hit, m_free, m_val_free, m_unres, m_value_ctor) = resolve_item_in_inline_mod(
                     tm,
                     ident,
                     outer_allow_suppress,
@@ -2372,6 +2440,9 @@ fn collect_active_use_targets<'a>(
                 if m_unres {
                     glob_unresolvable = true;
                 }
+                if m_value_ctor {
+                    glob_value_ctor = true;
+                }
             } else {
                 glob_unresolvable = true;
             }
@@ -2382,15 +2453,22 @@ fn collect_active_use_targets<'a>(
                 .into_iter()
                 .map(|(bt, sup)| (bt, sup && mask_sup))
                 .collect();
-            if !glob_val_free
-                && !glob_unresolvable
-                && (!glob_local_free || !resolved_glob_targets.is_empty())
-                && targets_are_only_local_pure_types(&resolved_glob_targets, scopes, defs)
-            {
-                for (bt, _) in resolved_glob_targets {
-                    out.push((bt, false));
+            if !glob_unresolvable && !glob_val_free && !glob_value_ctor {
+                if resolved_glob_targets.is_empty() {
+                    // 순수 타입 자유 정의만 매칭한 글로브는 값 이름공간을 가리지 않는다(#1087 BLK-1).
+                    outer_allow_suppress = false;
+                } else if resolved_glob_targets
+                    .iter()
+                    .all(|(ut, _)| alias_is_type_only_or_uncertain(ut, defs))
+                {
+                    for (bt, _) in resolved_glob_targets {
+                        out.push((bt, false));
+                    }
+                    outer_allow_suppress = false;
+                } else {
+                    out.extend(resolved_glob_targets);
+                    return out;
                 }
-                outer_allow_suppress = false;
             } else {
                 out.extend(resolved_glob_targets);
                 return out;
