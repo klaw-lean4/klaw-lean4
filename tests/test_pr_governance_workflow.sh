@@ -13,6 +13,11 @@ grep -Fq 'name: CI' "$ci" || fail 'CI workflow name changed'
 ! grep -Eq 'edited|labeled|unlabeled|^  governance:' "$ci" || fail 'metadata events/governance job remain in code CI'
 grep -Eq '^  check:$' "$ci" || fail 'required check job missing from code CI'
 grep -Eq '^  kernel-replay:$' "$ci" || fail 'kernel-replay job missing from code CI'
+# A job-level if: (4-space indent) is the original BLK1 shape: it reports the
+# required check as skipped instead of running it. Step-level if: (8-space
+# indent, e.g. the PR contract step in governance.yml) stays allowed.
+! grep -Eq '^    if:' "$ci" || fail 'job-level if: skip reintroduced in code CI'
+! grep -Eq '^    if:' "$gov" || fail 'job-level if: skip reintroduced in governance workflow'
 
 grep -Fq 'name: CI' "$gov" || fail 'governance workflow must preserve the CI check context'
 grep -Eq '^  push:$' "$gov" || fail 'governance workflow must still run on push'
@@ -29,18 +34,22 @@ if LC_ALL=C grep -n $'\xef\xbf\xbd' "$root/crates/klaw-tools/src/pr_check.rs"; t
   fail 'replacement character found in pr_check.rs'
 fi
 
-# Exercise the installer with deterministic matching/mismatching/absent-version controls.
+# Exercise the installer against every pre-existing-binary state. klaw-spec
+# v0.1.1's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
+# no genuine pinned binary can claim 'klaw-gov 0.1.1'; the installer must
+# force-install unconditionally and grant no state a skip.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/match" "$tmp/mismatch" "$tmp/missing"
-for dir in "$tmp/match" "$tmp/mismatch" "$tmp/missing"; do
+mkdir -p "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"
+for dir in "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"; do
   cat > "$dir/cargo" <<'CARGO'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >> "$CARGO_LOG"
 CARGO
   chmod +x "$dir/cargo"
 done
-cat > "$tmp/match/klaw-gov" <<'GOV'
+# Impostor claiming exactly the pinned version string: must not be trusted.
+cat > "$tmp/claim/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
 printf '%s\n' 'klaw-gov 0.1.1'
 GOV
@@ -48,21 +57,35 @@ cat > "$tmp/mismatch/klaw-gov" <<'GOV'
 #!/usr/bin/env bash
 printf '%s\n' 'klaw-gov 9.9.9'
 GOV
-chmod +x "$tmp/match/klaw-gov" "$tmp/mismatch/klaw-gov"
+# Genuine v0.1.1 behaviour: --version is an unknown subcommand (exit 2).
+cat > "$tmp/unqueryable/klaw-gov" <<'GOV'
+#!/usr/bin/env bash
+echo 'unknown subcommand: --version' >&2
+exit 2
+GOV
+chmod +x "$tmp/claim/klaw-gov" "$tmp/mismatch/klaw-gov" "$tmp/unqueryable/klaw-gov"
 
 export CARGO_LOG="$tmp/cargo.log"
-PATH="$tmp/match:$PATH" bash "$installer"
-[ ! -s "$CARGO_LOG" ] || fail 'exact pinned version should skip cargo install'
+assert_forced_pinned_install() {
+  grep -Fxq -- '--force' "$CARGO_LOG" || fail "$1 was not replaced with --force"
+  grep -Fxq -- '--locked' "$CARGO_LOG" || fail "$1 install lost --locked"
+  grep -Fxq -- 'v0.1.1' "$CARGO_LOG" || fail "$1 install lost the v0.1.1 tag pin"
+}
 
+: > "$CARGO_LOG"
+PATH="$tmp/claim:$PATH" bash "$installer"
+assert_forced_pinned_install 'version-claiming binary'
+
+: > "$CARGO_LOG"
 PATH="$tmp/mismatch:$PATH" bash "$installer"
-grep -Fxq -- '--force' "$CARGO_LOG" || fail 'mismatched version was not replaced with --force'
-grep -Fxq -- '--locked' "$CARGO_LOG" || fail 'install lost --locked'
-grep -Fxq -- 'v0.1.1' "$CARGO_LOG" || fail 'install lost the v0.1.1 tag pin'
+assert_forced_pinned_install 'mismatched binary'
+
+: > "$CARGO_LOG"
+PATH="$tmp/unqueryable:$PATH" bash "$installer"
+assert_forced_pinned_install 'unqueryable binary'
 
 : > "$CARGO_LOG"
 PATH="$tmp/missing:/usr/bin:/bin" bash "$installer"
-grep -Fxq -- '--force' "$CARGO_LOG" || fail 'missing binary did not use forced pinned install'
-grep -Fxq -- '--locked' "$CARGO_LOG" || fail 'missing-binary install lost --locked'
-grep -Fxq -- 'v0.1.1' "$CARGO_LOG" || fail 'missing-binary install lost the v0.1.1 pin'
+assert_forced_pinned_install 'missing binary'
 
-echo 'PR governance workflow and installer INV-10 tests OK (metadata split, valid/invalid versions)'
+echo 'PR governance workflow and installer INV-10 tests OK (metadata split, no job-level skip, unconditional forced install)'
