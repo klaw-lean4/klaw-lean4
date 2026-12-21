@@ -1663,7 +1663,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn inv07_issue1063_nb1_rollback_failure_preserves_backup_and_symlink() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let root = ctx_test_root("nb1_rollback_preserve");
 
@@ -1725,16 +1725,28 @@ mod tests {
         assert!(fifo_err.contains("비정규"), "{fifo_err}");
         assert_eq!(fs::read(pack_fifo.join("keep.bin")).unwrap(), b"keep");
 
-        // 음성 2(복원 실패 주입): 하위 디렉터리를 읽기 전용으로 만들어 복원을 실패시키면
-        // 백업이 삭제되지 않고, 오류에 백업 경로가 남으며, Drop 뒤에도 보존된다.
+        // 음성 2(복원 실패 주입): 백업 안에 비정규 항목(FIFO)이 끼어 있으면 복원이
+        // 실패하고, 백업이 삭제되지 않으며, 오류에 백업 경로가 남고, Drop 뒤에도
+        // 보존된다. 읽기 전용 권한 주입은 root 실행에서 권한이 우회돼 복원이
+        // 성공해 버리므로(INV-10 테스트가 환경에 따라 무효), 권한과 무관하게
+        // 항상 실패하는 주입을 쓴다.
         let pack_fail = root.join("pack_fail");
         fs::create_dir_all(pack_fail.join("sub")).unwrap();
         fs::write(pack_fail.join("sub/data.bin"), b"pre-promotion").unwrap();
         let mut backup_fail = PackDirBackup::capture(&pack_fail).unwrap();
         let fail_bdir = backup_fail.backup_dir.clone().unwrap();
         fs::write(pack_fail.join("sub/data.bin"), b"mutated").unwrap();
-        fs::set_permissions(pack_fail.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        let backup_fifo = fail_bdir.join("pipe");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&backup_fifo)
+            .status()
+            .expect("mkfifo must run for INV-10 rollback-failure injection");
+        assert!(mkfifo.success(), "mkfifo must create the FIFO fixture");
         let rb_err = backup_fail.rollback().unwrap_err();
+        assert!(
+            rb_err.contains("비정규"),
+            "injected FIFO must be the restore failure cause: {rb_err}"
+        );
         assert!(
             rb_err.contains(&fail_bdir.display().to_string()),
             "rollback error must report the preserved backup path: {rb_err}"
@@ -1752,7 +1764,6 @@ mod tests {
             fail_bdir.exists(),
             "Drop must not delete a backup preserved after rollback failure"
         );
-        fs::set_permissions(pack_fail.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
