@@ -2426,30 +2426,43 @@ fn vis_access(
     }
 }
 
-type ViewerSet = std::collections::BTreeSet<usize>;
-type ResolvedAliasHit<'a> = (&'a UseAliasTarget, bool, ViewerSet);
-type ReexportDoneSet = std::collections::BTreeSet<(usize, bool, ViewerSet)>;
+type ViewerLca = usize;
+type ResolvedAliasHit<'a> = (&'a UseAliasTarget, bool, ViewerLca);
+type ReexportDoneSet = std::collections::BTreeSet<(usize, bool, ViewerLca)>;
+const MAX_REEXPORT_VISIT_STATES: usize = 4096;
 
-/// 선언 모듈 `decl_mod` 의 가시성 `vis` 아이템이 재수출 경로상의 모든 뷰어 모듈 `viewers` 에서
-/// 보이는지 교차 판정한다(#1125 리뷰 6439000676 BLK-1a).
-/// Rust 재수출 규칙상 어떤 중간 `pub use`(명시·글로브 불문)도 대상 아이템이나 중간 재수출
-/// 자체의 가시성 상한 밖으로 이름을 노출할 수 없으므로, 경로상 뷰어 중 하나라도 `None` 이면
-/// 불가시, 불가시 없이 하나라도 `Uncertain` 이면 불확실, 전원 `Definite` 일 때만 확정 가시다.
+/// 두 인라인 모듈(`usize::MAX` = 크레이트 루트, 그 외에는 여는 `{` 토큰 인덱스)의
+/// 최소 공통 조상(LCA) 모듈을 구한다(#1125 NB-1).
+/// `enclosing_mod` 는 항상 바깥 모듈의 여는 `{` 인덱스(`< cur`) 또는 `usize::MAX` 를
+/// 가리키므로, 루트가 아닌 두 모듈 중 토큰 인덱스가 더 큰 쪽을 한 단계씩 올리면
+/// 순환 없이 정확히 LCA 에서 만난다.
+fn mod_lca(scopes: &RustBlockScopes, mut a: ViewerLca, mut b: ViewerLca) -> ViewerLca {
+    while a != b {
+        if a == usize::MAX || b == usize::MAX {
+            return usize::MAX;
+        }
+        if a > b {
+            a = scopes.enclosing_mod[a];
+        } else {
+            b = scopes.enclosing_mod[b];
+        }
+    }
+    a
+}
+
+/// 선언 모듈 `decl_mod` 의 가시성 `vis` 아이템이 재수출 경로상의 누적 뷰어 LCA 모듈
+/// `viewer_lca` 에서 보이는지 교차 판정한다(#1125 BLK-1a, NB-1).
+/// 인라인 모듈 트리의 조상 사슬 성질에 의해 비어 있지 않은 뷰어 집합 `V` 전원에서
+/// `vis_access` 가 `Definite`/`Uncertain`/`None` 으로 교차 판정되는 결과는
+/// 전 가시성 등급(`PubCrate`/`Private`/`PubSuper`/`PubRestricted`)에서
+/// `vis_access(vis, scopes, decl_mod, lca(V))` 와 정확히 동치다.
 fn vis_access_for_viewers(
     vis: RustVis,
     scopes: &RustBlockScopes,
     decl_mod: usize,
-    viewers: &ViewerSet,
+    viewer_lca: ViewerLca,
 ) -> VisAccess {
-    let mut acc = VisAccess::Definite;
-    for &v in viewers {
-        match vis_access(vis, scopes, decl_mod, v) {
-            VisAccess::None => return VisAccess::None,
-            VisAccess::Uncertain => acc = VisAccess::Uncertain,
-            VisAccess::Definite => {}
-        }
-    }
-    acc
+    vis_access(vis, scopes, decl_mod, viewer_lca)
 }
 
 /// 블록 `origin_scope` 에서 바깥쪽으로 올라가는 스코프 체인에 `target_scope` 가
@@ -2642,7 +2655,7 @@ fn resolve_inline_mod_path_inner(
 #[allow(clippy::too_many_arguments)]
 fn resolve_item_in_inline_mod<'a>(
     start_mod: usize,
-    viewers: &ViewerSet,
+    viewer_lca: ViewerLca,
     item_name: &str,
     allow_suppress: bool,
     scopes: &RustBlockScopes,
@@ -2652,14 +2665,13 @@ fn resolve_item_in_inline_mod<'a>(
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut ReexportDoneSet,
 ) -> (bool, bool, bool, bool, bool) {
-    // (탐색 대상 모듈, 최종 수입자부터 그 모듈 아이템을 수입하는 시점까지 누적된 뷰어 모듈 집합, 경로상 가시성 불확실 여부)
-    let mut queue: std::collections::VecDeque<(usize, ViewerSet, bool)> =
+    // (탐색 대상 모듈, 최종 수입자부터 그 모듈 아이템을 수입하는 시점까지 누적된 뷰어 모듈들의 LCA, 경로상 가시성 불확실 여부)
+    let mut queue: std::collections::VecDeque<(usize, ViewerLca, bool)> =
         std::collections::VecDeque::new();
-    let mut visited_mods: std::collections::BTreeSet<(usize, ViewerSet, bool)> =
+    let mut visited_mods: std::collections::BTreeSet<(usize, ViewerLca, bool)> =
         std::collections::BTreeSet::new();
-    let init_viewers = viewers.clone();
-    visited_mods.insert((start_mod, init_viewers.clone(), false));
-    queue.push_back((start_mod, init_viewers, false));
+    visited_mods.insert((start_mod, viewer_lca, false));
+    queue.push_back((start_mod, viewer_lca, false));
 
     let mut matched_any = false;
     let mut found_local_free = false;
@@ -2668,7 +2680,7 @@ fn resolve_item_in_inline_mod<'a>(
     let mut found_truncated = false;
     let mut branch_targets: Vec<ResolvedAliasHit<'a>> = Vec::new();
 
-    while let Some((m, viewers_at_m, path_uncertain)) = queue.pop_front() {
+    'bfs: while let Some((m, viewers_at_m, path_uncertain)) = queue.pop_front() {
         let mut m_has_any_free = false;
         let mut m_has_val_free = false;
         let mut m_uncertain_free = false;
@@ -2678,7 +2690,7 @@ fn resolve_item_in_inline_mod<'a>(
                 && d.name == item_name
                 && scopes.enclosing_block[d.start] == m
         }) {
-            match vis_access_for_viewers(d.vis, scopes, m, &viewers_at_m) {
+            match vis_access_for_viewers(d.vis, scopes, m, viewers_at_m) {
                 VisAccess::None => {}
                 VisAccess::Definite => {
                     m_has_any_free = true;
@@ -2705,7 +2717,7 @@ fn resolve_item_in_inline_mod<'a>(
             .map(|v| {
                 v.iter()
                     .filter(|cand| cand.scope == m)
-                    .map(|cand| (cand, vis_access_for_viewers(cand.vis, scopes, m, &viewers_at_m)))
+                    .map(|cand| (cand, vis_access_for_viewers(cand.vis, scopes, m, viewers_at_m)))
                     .filter(|(_, access)| !matches!(access, VisAccess::None))
                     .collect()
             })
@@ -2733,7 +2745,7 @@ fn resolve_item_in_inline_mod<'a>(
                 let (follow_unres, follow_truncated) = follow_reexported_alias(
                     next_ut,
                     allow_suppress && !m_has_any_free,
-                    &viewers_at_m,
+                    viewers_at_m,
                     scopes,
                     use_index,
                     defs,
@@ -2754,7 +2766,7 @@ fn resolve_item_in_inline_mod<'a>(
                 let (follow_unres, follow_truncated) = follow_reexported_alias(
                     next_ut,
                     false,
-                    &viewers_at_m,
+                    viewers_at_m,
                     scopes,
                     use_index,
                     defs,
@@ -2793,7 +2805,7 @@ fn resolve_item_in_inline_mod<'a>(
             }
             // 글로브 재수출(`pub use ...::*;`)의 `use` 아이템 자체도 누적 뷰어 전체에
             // 보여야 한다. 비공개/제한 `use ...::*;` 는 가시성 상한 밖으로 이름을 재수출하지 않는다.
-            let g_access = vis_access_for_viewers(*g_vis, scopes, m, &viewers_at_m);
+            let g_access = vis_access_for_viewers(*g_vis, scopes, m, viewers_at_m);
             if matches!(g_access, VisAccess::None) {
                 continue;
             }
@@ -2801,9 +2813,14 @@ fn resolve_item_in_inline_mod<'a>(
             let (nm_opt, cap_truncated) =
                 resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope);
             if let Some(nm) = nm_opt {
-                let mut next_viewers = viewers_at_m.clone();
-                next_viewers.insert(m);
-                if visited_mods.insert((nm, next_viewers.clone(), next_uncertain)) {
+                let next_viewers = mod_lca(scopes, viewers_at_m, m);
+                if visited_mods.insert((nm, next_viewers, next_uncertain)) {
+                    if visited_mods.len() > MAX_REEXPORT_VISIT_STATES {
+                        found_unresolvable_glob = true;
+                        found_truncated = true;
+                        queue.clear();
+                        break 'bfs;
+                    }
                     queue.push_back((nm, next_viewers, next_uncertain));
                 }
             } else {
@@ -2835,7 +2852,7 @@ fn resolve_item_in_inline_mod<'a>(
 fn follow_reexported_alias<'a>(
     ut: &'a UseAliasTarget,
     allow_suppress: bool,
-    viewers: &ViewerSet,
+    viewer_lca: ViewerLca,
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
@@ -2845,14 +2862,13 @@ fn follow_reexported_alias<'a>(
 ) -> (bool, bool) {
     let ut_ptr = std::ptr::from_ref(ut) as usize;
     let from_mod = scope_mod(scopes, ut.scope);
-    let mut next_viewers = viewers.clone();
-    next_viewers.insert(from_mod);
-    if in_stack.len() >= 256 {
-        // 깊이 절단 제거(#1076 BLK-3) 뒤 재귀 상한이 없어 수천 단 재수출 체인에서
-        // 스택 오버플로로 죽을 수 있다. 상한 초과 시 중간 별칭 후보만 남기면 이름이
-        // 바뀐 실제 피호출 변경이 회전하지 않으므로(#1125 재검증 A NB-1), 절단
-        // 신호를 올려 호출자가 로컬 정의 전량을 후보로 남기는 과잉무효화로
-        // 떨어뜨리게 한다(fail-closed).
+    let next_viewers = mod_lca(scopes, viewer_lca, from_mod);
+    if in_stack.len() >= 256 || done.len() >= MAX_REEXPORT_VISIT_STATES {
+        // 깊이 절단 제거(#1076 BLK-3) 뒤 재귀·방문 상태 상한이 없으면 수천 단 체인이나
+        // 병적 그래프에서 과도한 탐색이 일어날 수 있다. 상한 초과 시 중간 별칭 후보만
+        // 남기면 이름이 바뀐 실제 피호출 변경이 회전하지 않으므로(#1125 재검증 A NB-1,
+        // 2회차 NB-1), 절단 신호를 올려 호출자가 로컬 정의 전량을 후보로 남기는
+        // 과잉무효화로 떨어뜨리게 한다(fail-closed).
         out.push((ut, false, next_viewers));
         return (true, true);
     }
@@ -2861,7 +2877,7 @@ fn follow_reexported_alias<'a>(
         out.push((ut, false, next_viewers));
         return (true, true);
     }
-    let key = (ut_ptr, allow_suppress, next_viewers.clone());
+    let key = (ut_ptr, allow_suppress, next_viewers);
     if done.contains(&key) {
         return (false, false);
     }
@@ -2885,7 +2901,7 @@ fn follow_reexported_alias<'a>(
             let (matched, found_local_free, _, found_unres_glob, found_truncated) =
                 resolve_item_in_inline_mod(
                     target_mod,
-                    &next_viewers,
+                    next_viewers,
                     item_name,
                     allow_suppress,
                     scopes,
@@ -2966,7 +2982,7 @@ fn targets_are_only_local_pure_types(
 /// 로컬로 해소된 경로는 허용목록으로 폴스루하지 않는다(로컬 `std` 모듈 오인 방지).
 fn alias_definitely_binds_value(
     ut: &UseAliasTarget,
-    viewers: &ViewerSet,
+    viewer_lca: ViewerLca,
     scopes: &RustBlockScopes,
     use_index: &RustUseIndex,
     defs: &[RustDef],
@@ -2981,15 +2997,14 @@ fn alias_definitely_binds_value(
         use_index,
         ut.scope,
     ) {
-        let mut all_viewers = viewers.clone();
-        all_viewers.insert(scope_mod(scopes, ut.scope));
+        let all_viewers = mod_lca(scopes, viewer_lca, scope_mod(scopes, ut.scope));
         return defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
                 && d.name == ut.target
                 && scopes.enclosing_block[d.start] == target_mod
                 && d.val_vis.is_some_and(|val_vis| {
-                    vis_access_for_viewers(val_vis, scopes, target_mod, &all_viewers)
+                    vis_access_for_viewers(val_vis, scopes, target_mod, all_viewers)
                         == VisAccess::Definite
                 })
         });
@@ -3063,8 +3078,7 @@ fn collect_active_use_targets<'a>(
 
     loop {
         let caller_mod = scope_mod(scopes, cur_scope);
-        let mut caller_viewers: ViewerSet = std::collections::BTreeSet::new();
-        caller_viewers.insert(caller_mod);
+        let caller_viewers: ViewerLca = caller_mod;
         let scope_any_free = defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
@@ -3096,7 +3110,7 @@ fn collect_active_use_targets<'a>(
                 let (follow_unres, follow_truncated) = follow_reexported_alias(
                     ut,
                     allow_sup,
-                    &caller_viewers,
+                    caller_viewers,
                     scopes,
                     use_index,
                     defs,
@@ -3118,7 +3132,7 @@ fn collect_active_use_targets<'a>(
                         || scope_targets.iter().all(|(ut, _, ut_viewers)| {
                             !alias_definitely_binds_value(
                                 ut,
-                                ut_viewers,
+                                *ut_viewers,
                                 scopes,
                                 use_index,
                                 defs,
@@ -3159,7 +3173,7 @@ fn collect_active_use_targets<'a>(
             if let Some(tm) = tm_opt {
                 let (m_hit, m_free, m_val_free, m_unres, m_truncated) = resolve_item_in_inline_mod(
                     tm,
-                    &caller_viewers,
+                    caller_viewers,
                     ident,
                     outer_allow_suppress,
                     scopes,
@@ -3209,7 +3223,7 @@ fn collect_active_use_targets<'a>(
                         .all(|(ut, _, ut_viewers)| {
                             !alias_definitely_binds_value(
                                 ut,
-                                ut_viewers,
+                                *ut_viewers,
                                 scopes,
                                 use_index,
                                 defs,

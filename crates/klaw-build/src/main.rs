@@ -19693,6 +19693,155 @@ fn main() {
             buildsig::extract_fn_normalized(&mod_chain300_b, &["main_fn"]).unwrap(),
             "over-cap module alias glob must rotate on real callee change (fail-closed over-invalidation)"
         );
+
+        // #1125 2회차 합당 NB-1: 다이아몬드 글로브 재수출 DAG(깊이 d, 경로 2^d)에서
+        // 누적 뷰어 LCA(`mod_lca`) 정규화 및 방문 상태 상한(`MAX_REEXPORT_VISIT_STATES`)으로
+        // 지수 폭발 없이 다항 시간에 종료하며, 가시성 교차 판정(과소무효화 0)과 정밀 섀도를
+        // 모두 보존하는지 대조한다.
+        let make_diamond_glob = |d: usize, outer_body: u32, leaf_body: u32| -> String {
+            let mut s = format!(
+                "#![allow(ambiguous_glob_reexports)] pub fn real_h() -> u32 {{ {outer_body} }} #[allow(unused_imports)] use real_h as helper; pub mod leaf {{ pub fn helper() -> u32 {{ {leaf_body} }} }} "
+            );
+            for k in (0..d).rev() {
+                if k + 1 == d {
+                    s.push_str(&format!(
+                        "pub mod m{k}_a {{ pub use super::leaf::*; }} pub mod m{k}_b {{ pub use super::leaf::*; }} "
+                    ));
+                } else {
+                    let nk = k + 1;
+                    s.push_str(&format!(
+                        "pub mod m{k}_a {{ pub use super::m{nk}_a::*; pub use super::m{nk}_b::*; }} pub mod m{k}_b {{ pub use super::m{nk}_a::*; pub use super::m{nk}_b::*; }} "
+                    ));
+                }
+            }
+            s.push_str(
+                "pub mod top { pub use super::m0_a::*; pub use super::m0_b::*; } pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::top::*; helper() } }",
+            );
+            s
+        };
+        // d=18 (경로 2^18 = 262,144개; 수정 전 12ed0538에서는 >15s 타임아웃):
+        // 유효 Rust(rc=0) 고정 + 다항 시간 종료 + 양성(leaf 변경 회전)·음성(바깥 real_h 무회전) 대조.
+        let dia18_a = make_diamond_glob(18, 1, 10);
+        let dia18_outer_b = make_diamond_glob(18, 2, 10);
+        let dia18_leaf_c = make_diamond_glob(18, 1, 20);
+        assert_valid_rust(snippet_idx, &dia18_a);
+        assert_valid_rust(snippet_idx + 1, &dia18_outer_b);
+        assert_valid_rust(snippet_idx + 2, &dia18_leaf_c);
+        snippet_idx += 3;
+        let t_dia = std::time::Instant::now();
+        let dia18_norm_a = buildsig::extract_fn_normalized(&dia18_a, &["main_fn"]).unwrap();
+        let dia18_elapsed = t_dia.elapsed();
+        assert!(
+            dia18_elapsed.as_secs_f64() < 1.0,
+            "d=18 diamond glob reexport DAG must finish in polynomial time (<1s), took {dia18_elapsed:?}"
+        );
+        assert_eq!(
+            dia18_norm_a,
+            buildsig::extract_fn_normalized(&dia18_outer_b, &["main_fn"]).unwrap(),
+            "d=18 diamond glob visible pub fn must shadow outer renamed alias without cap over-invalidation"
+        );
+        assert_ne!(
+            dia18_norm_a,
+            buildsig::extract_fn_normalized(&dia18_leaf_c, &["main_fn"]).unwrap(),
+            "d=18 diamond glob leaf callee change must rotate"
+        );
+
+        // 내부 모듈(`outer`) 안에 갇힌 다이아몬드(d=12) + `pub(super) fn helper`:
+        // 모든 뷰어가 `outer` 의 하위에 머물면 `mod_lca` 가 `outer` 로 유지되어 `PubSuper` 가
+        // `Definite` 로 판정되고(음성 대조 무회전), 반대로 한 갈래라도 바깥 `bridge` 를 거치거나
+        // 바깥 루트 호출자가 수입해 `mod_lca` 가 크레이트 루트로 올라가면 `PubSuper` 가 `None` 이 되어
+        // 바깥 `real_h` 변경이 반드시 회전한다(BLK-1a 과소무효화 0 유지).
+        let make_scoped_diamond =
+            |d: usize, call_from_root: bool, outer_body: u32, leaf_body: u32| -> String {
+                let mut s = format!(
+                    "#![allow(ambiguous_glob_reexports)] pub fn real_h() -> u32 {{ {outer_body} }} #[allow(unused_imports)] use real_h as helper; pub mod outer {{ #[allow(unused_imports)] use super::real_h as helper; mod leaf {{ pub(super) fn helper() -> u32 {{ {leaf_body} }} }} "
+                );
+                for k in (0..d).rev() {
+                    if k + 1 == d {
+                        s.push_str(&format!(
+                            "pub mod d{k}_a {{ pub use super::leaf::*; }} pub mod d{k}_b {{ pub use super::leaf::*; }} "
+                        ));
+                    } else {
+                        let nk = k + 1;
+                        s.push_str(&format!(
+                            "pub mod d{k}_a {{ pub use super::d{nk}_a::*; pub use super::d{nk}_b::*; }} pub mod d{k}_b {{ pub use super::d{nk}_a::*; pub use super::d{nk}_b::*; }} "
+                        ));
+                    }
+                }
+                s.push_str(
+                    "pub mod top { pub use super::d0_a::*; pub use super::d0_b::*; } pub mod inner_caller { pub fn call() -> u32 { #[allow(unused_imports)] use super::top::*; helper() } } } ",
+                );
+                if call_from_root {
+                    s.push_str(
+                        "pub fn main_fn() -> u32 { { #[allow(unused_imports)] use self::outer::top::*; helper() } }",
+                    );
+                } else {
+                    s.push_str("pub fn main_fn() -> u32 { outer::inner_caller::call() }");
+                }
+                s
+            };
+        // (a) 내부 호출자(`outer::inner_caller`): LCA == `outer` -> `pub(super)` 가시, 바깥 `real_h` 무회전, `leaf::helper` 회전.
+        let sc_in_a = make_scoped_diamond(12, false, 1, 10);
+        let sc_in_outer_b = make_scoped_diamond(12, false, 2, 10);
+        let sc_in_leaf_c = make_scoped_diamond(12, false, 1, 20);
+        assert_valid_rust(snippet_idx, &sc_in_a);
+        assert_valid_rust(snippet_idx + 1, &sc_in_outer_b);
+        assert_valid_rust(snippet_idx + 2, &sc_in_leaf_c);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(&sc_in_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&sc_in_outer_b, &["main_fn"]).unwrap(),
+            "internal diamond with LCA inside outer must preserve PubSuper Definite shadow precision"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(&sc_in_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&sc_in_leaf_c, &["main_fn"]).unwrap(),
+            "internal diamond leaf PubSuper callee change must rotate"
+        );
+        // (b) 루트 호출자(`crate::main_fn`): LCA == `usize::MAX` -> `pub(super)` 불가시, 바깥 `real_h` 변경 회전(과소무효화 0).
+        let sc_root_a = make_scoped_diamond(12, true, 1, 10);
+        let sc_root_outer_b = make_scoped_diamond(12, true, 2, 10);
+        assert_valid_rust(snippet_idx, &sc_root_a);
+        assert_valid_rust(snippet_idx + 1, &sc_root_outer_b);
+        snippet_idx += 2;
+        assert_ne!(
+            buildsig::extract_fn_normalized(&sc_root_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&sc_root_outer_b, &["main_fn"]).unwrap(),
+            "root caller importing outer diamond must not see inner pub(super) fn (zero under-invalidation)"
+        );
+
+        // (c) 방문 상태 상한(`MAX_REEXPORT_VISIT_STATES = 4096`) 초과 합성 그래프:
+        // 4200개 팬아웃 글로브 모듈 뒤 실제 이름 변경 별칭(`real_h as helper`)이 있을 때
+        // 상한 절단 시 fail-closed(`truncated = true`)로 전환해 실제 피호출 `real_h` 변경과
+        // 동명 로컬 후보 변경 모두 회전해야 한다(과소무효화 0).
+        let make_over_state_cap = |real_body: u32, dead_body: u32| -> String {
+            let mut s = format!(
+                "pub fn real_h() -> u32 {{ {real_body} }} #[allow(dead_code)] fn helper() -> u32 {{ {dead_body} }} pub mod target {{ pub use crate::real_h as helper; }} "
+            );
+            let mut hub = String::from("pub mod hub { ");
+            for i in 0..4200usize {
+                s.push_str(&format!("pub mod f{i} {{ pub const C{i}: u32 = 0; }} "));
+                hub.push_str(&format!("pub use crate::f{i}::*; "));
+            }
+            hub.push_str("pub use crate::target::*; } ");
+            s.push_str(&hub);
+            s.push_str("pub fn main_fn() -> u32 { { use self::hub::*; helper() } }");
+            s
+        };
+        let cap_a = make_over_state_cap(1, 10);
+        let cap_real_b = make_over_state_cap(2, 10);
+        let cap_dead_c = make_over_state_cap(1, 20);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&cap_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&cap_real_b, &["main_fn"]).unwrap(),
+            "over-visit-cap glob graph must fail closed and rotate on renamed real callee change"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(&cap_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&cap_dead_c, &["main_fn"]).unwrap(),
+            "over-visit-cap glob graph must fail closed and retain local same-name candidates"
+        );
+
         let _ = snippet_idx;
 
         let _ = fs::remove_dir_all(&dir);
