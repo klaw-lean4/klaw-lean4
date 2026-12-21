@@ -19960,8 +19960,8 @@ fn main() {
             );
         };
 
-        // 양성 대조 18쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
-        let pos_pairs: [(&str, &str); 18] = [
+        // 양성 대조 22쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
+        let pos_pairs: [(&str, &str); 22] = [
             // 1. BLK-1: 원본 이름이 매크로 인자 경로로만 등장(`mk_alias!(crate::deep_h)`).
             (
                 "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
@@ -20052,6 +20052,26 @@ fn main() {
                 "pub mod std { #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub use crate::println; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { std::println!(); helper() }",
                 "pub mod std { #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub use crate::println; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { std::println!(); helper() }",
             ),
+            // 19. 재검증 BLK: 로컬 `mod std` 경유 `use std::println;` 수입은 표준 수입이 아니다.
+            (
+                "pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
+                "pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
+            ),
+            // 20. 재검증 BLK: 모듈 수준 `use std::println;` 수입도 같다(도입 순서 무관).
+            (
+                "use std::println; pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() }",
+                "use std::println; pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { println!(); helper() }",
+            ),
+            // 21. 재검증 BLK: 로컬 `mod core` 경유 `use core::assert;` 수입도 같다.
+            (
+                "pub mod core { macro_rules! assert { () => { use crate::deep_h as helper; }; } pub(crate) use assert; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use core::assert; assert!(); helper() }",
+                "pub mod core { macro_rules! assert { () => { use crate::deep_h as helper; }; } pub(crate) use assert; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use core::assert; assert!(); helper() }",
+            ),
+            // 22. 재검증 BLK: `use crate::local as std;` 뒤 `use std::println;`도 로컬 수입이다.
+            (
+                "pub mod local { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } use crate::local as std; pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
+                "pub mod local { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } use crate::local as std; pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -20065,8 +20085,8 @@ fn main() {
             );
         }
 
-        // 음성 대조 12쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
-        let neg_pairs: [(&str, &str); 12] = [
+        // 음성 대조 13쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 13] = [
             // 1. BLK-1 형태에서 인자·별칭 대상이 아닌 무관한 정의 변경은 회전시키지 않는다.
             (
                 "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
@@ -20126,6 +20146,11 @@ fn main() {
             (
                 "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub fn main_fn() -> u32 { crate::mk_use!(); helper() }",
                 "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 2 } pub fn main_fn() -> u32 { crate::mk_use!(); helper() }",
+            ),
+            // 13. 로컬 `mod std`가 있어도 선행 콜론 `use ::std::println;`은 진짜 표준 수입이다.
+            (
+                "pub mod std { pub fn marker() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use ::std::println; println!(\"x\"); use ::std::mem::size_of as helper; helper::<u8>() }",
+                "pub mod std { pub fn marker() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use ::std::println; println!(\"x\"); use ::std::mem::size_of as helper; helper::<u8>() }",
             ),
         ];
         for (a, b) in neg_pairs {

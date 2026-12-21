@@ -1970,6 +1970,10 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
         local_std_roots: std::collections::BTreeSet::new(),
     };
     let mut stack: Vec<usize> = Vec::new();
+    // `use std::println;` 후보 섀도잉. 로컬 `mod std`·`use ... as std`가
+    // 파일 어디에든 있으면(도입 순서 무관) 그 수입은 표준 라이브러리가 아니라
+    // 로컬 모듈의 매크로일 수 있으므로, 전체 스캔 뒤 로컬 루트 집합으로 확정한다.
+    let mut pending_std_root_shadows: Vec<(StdMacroShadow, String)> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
         if toks[i].is_punct("{") {
@@ -2082,6 +2086,26 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
                     && !idents
                         .iter()
                         .any(|&(_, n)| matches!(n, "crate" | "super" | "self"));
+                if std_rooted {
+                    // 선행 콜론 `use ::std::println;`은 로컬 `mod std`와 무관하게
+                    // extern prelude의 진짜 표준 라이브러리라 후보가 아니다.
+                    let leading_colon = toks.get(i + 1).is_some_and(|t| t.is_punct("::"));
+                    if !leading_colon {
+                        for &(m, name) in &idents {
+                            if use_bound_name(toks, m) && is_std_expr_only_macro(name) {
+                                pending_std_root_shadows.push((
+                                    StdMacroShadow {
+                                        name: Some(name.to_string()),
+                                        scope,
+                                        pos: i,
+                                        textual: false,
+                                    },
+                                    first.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 if !std_rooted {
                     for &(m, name) in &idents {
                         if !use_bound_name(toks, m) {
@@ -2106,6 +2130,11 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
             }
         }
         i += 1;
+    }
+    for (shadow, root) in pending_std_root_shadows {
+        if out.local_std_roots.contains(&root) {
+            out.shadows.push(shadow);
+        }
     }
     out
 }
