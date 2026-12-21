@@ -43,6 +43,15 @@
 - 새 스냅샷의 전체 코퍼스 빌드가 끝나 README 통계가 바뀌면 주기와 상관없이 릴리스할 수 있습니다.
 - 급한 수정도 `main`에 바로 올리지 않습니다. `develop`에 보통 PR로 합친 뒤 릴리스합니다.
 
+## Dependabot 보안 업데이트
+
+`.github/dependabot.yml`의 `target-branch: develop`은 버전 업데이트에만 적용됩니다. 보안 업데이트는 기본 브랜치(`main`)를 대상으로 열리므로 `release-gate`가 실패합니다(#1049). `main`에 바로 합치지 말고 아래 순서로 처리합니다.
+
+1. 보안 업데이트 PR이 `main` 대상으로 열렸는지 확인합니다(`gh pr view <번호> --json baseRefName`).
+2. 베이스를 `develop`으로 바꿉니다: `gh pr edit <번호> --base develop`. 바꿀 수 없으면 PR을 닫고 같은 변경을 `develop`에서 다시 엽니다.
+3. 결합 범프가 나뉘었는지 봅니다. `codeql-action` init/autobuild/analyze와 `sha2`·`md-5`는 같은 버전이어야 하므로, 따로 온 PR은 순서대로 합치거나 한 PR로 합쳐서 합칩니다.
+4. `klaw-gov sensitive-scan --diff`와 `git diff --check`를 통과시킨 뒤 리뷰를 거쳐 `develop`에 합칩니다. `main` 반영은 다음 릴리스 승격 때 함께 들어갑니다.
+
 ## 절차
 
 1. **변경 기록**: 결과 경로를 바꾸는 PR은 `CHANGELOG.md`의 `[Unreleased]`에 한 줄을 남깁니다(추가·바뀜·고침·뺌).
