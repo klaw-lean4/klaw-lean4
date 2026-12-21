@@ -18847,80 +18847,169 @@ fn main() {
     #[test]
     fn b3_r3_use_alias_scope_does_not_hide_local_fn_inv10() {
         use super::buildsig;
-        // B-1 양성 대조: 다른 모듈·함수 스코프의 외부 `use ... as helper` 별칭이 같은 파일의
-        // `fn helper` 추적을 막으면 안 된다(회귀 방지: 같은 이름 별칭이 없는 대조군과 동일 동작).
-        let pos_pairs: [(&str, &str); 6] = [
-            // 다른 모듈 스코프 별칭 + 파일 최상위 fn helper
+        let dir = mk_temp_dir("b3_r3_use_alias_valid_rust");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
+        let pos_pairs: [(&str, &str); 15] = [
+            // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
             ),
-            // 다른 모듈 스코프 별칭 + 또 다른 모듈의 fn helper/main_fn
+            // 2. 형제 모듈 스코프 별칭 + 또 다른 모듈의 fn helper/main_fn
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
             ),
-            // 다른 함수 본문 안의 별칭
+            // 3. 다른 함수 본문 안의 별칭
             (
                 "fn helper() -> u32 { 1 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
                 "fn helper() -> u32 { 2 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
             ),
-            // 안쪽 블록·클로저 안의 별칭
+            // 4. 안쪽 클로저 안의 별칭
             (
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
                 "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
             ),
-            // impl 메서드 안의 별칭
+            // 5. impl 메서드 안의 별칭
             (
                 "fn helper() -> u32 { 1 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
                 "fn helper() -> u32 { 2 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
             ),
-            // 같은 블록 안이라도 참조 뒤에 선언된 `use` 는 참조에 적용되지 않는다.
+            // 6. 뒤따르는 안쪽 서브블록 `{ use ... }` 외부 별칭은 바깥 블록 앞선 호출로 새어 나오지 않는다.
             (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let x = helper(); use std::mem::size_of as helper; x }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let x = helper(); use std::mem::size_of as helper; x }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let x = helper(); let y = { use std::mem::size_of as helper; helper::<u8>() as u32 }; x + y }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let x = helper(); let y = { use std::mem::size_of as helper; helper::<u8>() as u32 }; x + y }",
+            ),
+            // 7. B-1a: 파일 루트 외부 별칭은 하위 인라인 `mod a` 의 로컬 `fn helper` 추적을 막지 않는다.
+            (
+                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
+                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 8. B-1a: 상위 인라인 `mod outer` 외부 별칭은 중첩 인라인 `mod inner` 로컬 `fn helper` 추적을 막지 않는다.
+            (
+                "pub mod outer { use std::mem::size_of as helper; pub fn u() -> usize { helper::<u8>() } pub mod inner { fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } } }",
+                "pub mod outer { use std::mem::size_of as helper; pub fn u() -> usize { helper::<u8>() } pub mod inner { fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } } }",
+            ),
+            // 9. B-1a: 하위 `mod a` 가 `use super::*;` 를 쓰더라도 자체 명시 `fn helper` 가 우선한다.
+            (
+                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { #[allow(unused_imports)] use super::*; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
+                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { #[allow(unused_imports)] use super::*; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 10. B-1a: 하위 `mod a` 의 `use super::*;` 를 통한 상위 로컬 별칭 재수입은 원본 피호출을 추적한다.
+            (
+                "mod real_mod { pub fn real_h() -> u32 { 1 } } use real_mod::real_h as helper; pub mod a { use super::*; pub fn main_fn() -> u32 { helper() } }",
+                "mod real_mod { pub fn real_h() -> u32 { 2 } } use real_mod::real_h as helper; pub mod a { use super::*; pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 11. B-1a: 하위 `mod a` 의 명시 `use super::helper;` 재수입도 상위 로컬 별칭 대상을 추적한다.
+            (
+                "mod real_mod { pub fn real_h() -> u32 { 1 } } use real_mod::real_h as helper; pub mod a { use super::helper; pub fn main_fn() -> u32 { helper() } }",
+                "mod real_mod { pub fn real_h() -> u32 { 2 } } use real_mod::real_h as helper; pub mod a { use super::helper; pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 12. 이중 이름공간(타입 trait 별칭 vs 값 fn 정의 동일 스코프 공존): 로컬 `fn helper` 추적을 유지한다.
+            (
+                "#[allow(unused_imports)] use std::fmt::Debug as helper; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+                "#[allow(unused_imports)] use std::fmt::Debug as helper; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 13. B-1b: 함수 블록 내부 로컬 `use` 선언보다 앞선 호출도 블록 전체 호이스팅으로 추적한다.
+            (
+                "fn real_h() -> u32 { 1 } pub fn main_fn() -> u32 { let x = h(); use crate::real_h as h; x }",
+                "fn real_h() -> u32 { 2 } pub fn main_fn() -> u32 { let x = h(); use crate::real_h as h; x }",
+            ),
+            // 14. B-1b: 인라인 모듈 블록 내부 `use` 선언보다 앞선 `const` 초기화 식 호출도 호이스팅으로 추적한다.
+            (
+                "const fn real_h() -> u32 { 1 } mod sub { pub const C: u32 = h(); use crate::real_h as h; } pub fn main_fn() -> u32 { sub::C }",
+                "const fn real_h() -> u32 { 2 } mod sub { pub const C: u32 = h(); use crate::real_h as h; } pub fn main_fn() -> u32 { sub::C }",
+            ),
+            // 15. B-1b: 바깥 죽은 동명 `fn helper` 가 있어도 같은 블록 뒤쪽 호이스팅 로컬 `use` 대상을 추적한다.
+            (
+                "mod inner { pub fn real_h() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { let x = helper(); use inner::real_h as helper; x }",
+                "mod inner { pub fn real_h() -> u32 { 2 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { let x = helper(); use inner::real_h as helper; x }",
             ),
         ];
+        let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
             assert_ne!(
                 buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
                 buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "out-of-scope use alias must not suppress same-file fn tracking: {a}"
+                "visible local target or out-of-scope external alias must rotate on real callee change: {a}"
             );
         }
-        // B-1 음성 대조: 같은 스코프(파일 루트, 또는 함수 본문 안)의 외부 별칭이 보이는 참조는
-        // 외부 이름으로 취급해 `unresolved:helper` 로 남기고, 외부 `fn helper` 를 끌어오지 않는다.
+
+        // B-1 / B-1a / B-1b 음성 대조(전건 rustc rc=0 유효 Rust):
         let neg_root_a = "use std::mem::size_of as helper; pub fn main_fn() -> usize { helper::<u8>() }";
+        assert_valid_rust(snippet_idx, neg_root_a);
+        snippet_idx += 1;
         let neg_root_out = buildsig::extract_fn_normalized(neg_root_a, &["main_fn"]).unwrap();
         assert!(
             neg_root_out.contains("unresolved:helper") && !neg_root_out.contains("helper:fn:helper"),
             "same-scope external alias must stay unresolved: {neg_root_out}"
         );
-        let neg_block_a = "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { use std::mem::size_of as helper; helper() }";
-        let neg_block_b = "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { use std::mem::size_of as helper; helper() }";
-        let neg_block_out = buildsig::extract_fn_normalized(neg_block_a, &["main_fn"]).unwrap();
-        assert_eq!(
-            neg_block_out,
-            buildsig::extract_fn_normalized(neg_block_b, &["main_fn"]).unwrap(),
-            "block-local external alias shadows outer fn helper for the rest of the block"
-        );
-        assert!(
-            neg_block_out.contains("unresolved:helper") && !neg_block_out.contains("helper:fn:helper"),
-            "block-local external alias must stay unresolved: {neg_block_out}"
-        );
-        // 파일 루트 별칭은 중첩 모듈 안에서도 보인다.
-        let neg_mod_a = "use std::mem::size_of as helper; mod a { pub fn main_fn() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 }";
-        let neg_mod_b = "use std::mem::size_of as helper; mod a { pub fn main_fn() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 }";
-        let neg_mod_out = buildsig::extract_fn_normalized(neg_mod_a, &["main_fn"]).unwrap();
-        assert_eq!(
-            neg_mod_out,
-            buildsig::extract_fn_normalized(neg_mod_b, &["main_fn"]).unwrap(),
-            "root-level alias must apply inside nested module"
-        );
-        assert!(
-            neg_mod_out.contains("unresolved:helper") && !neg_mod_out.contains("helper:fn:helper"),
-            "root-level alias must keep nested use unresolved: {neg_mod_out}"
-        );
+
+        let neg_pairs: [(&str, &str); 4] = [
+            // 1. 함수 블록 앞쪽 외부 `use` 가 바깥 `fn helper` 를 가린다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 2. B-1b 음성 대조: 같은 함수 블록 뒤쪽에 선언된 외부 `use` 도 블록 전체 호이스팅으로 앞선 참조에서 바깥 `fn helper` 를 가린다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { let x = helper::<u8>(); use std::mem::size_of as helper; x }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub fn main_fn() -> usize { let x = helper::<u8>(); use std::mem::size_of as helper; x }",
+            ),
+            // 3. B-1a 음성 대조: 하위 `mod a` 가 `use super::*;` 로 파일 루트 외부 별칭을 재수입하면 형제 `other::helper` 를 끌어오지 않는다.
+            (
+                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { use super::*; pub fn main_fn() -> usize { helper::<u8>() } }",
+                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { use super::*; pub fn main_fn() -> usize { helper::<u8>() } }",
+            ),
+            // 4. B-1a 음성 대조: 하위 `mod a` 가 명시 `use super::helper;` 로 파일 루트 외부 별칭을 재수입해도 형제 `other::helper` 를 끌어오지 않는다.
+            (
+                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { use super::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
+                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { use super::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            let out_a = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
+            let out_b = buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap();
+            assert_eq!(
+                out_a, out_b,
+                "visible external alias must shadow unrelated local fn helper: {a}"
+            );
+            assert!(
+                out_a.contains("unresolved:helper") && !out_a.contains("helper:fn:helper"),
+                "visible external alias must stay unresolved without pulling local fn: {out_a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
