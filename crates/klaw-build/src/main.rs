@@ -20688,9 +20688,6 @@ fn main() {
             "over-visit-cap glob graph must fail closed and retain local same-name candidates"
         );
 
-        let _ = snippet_idx;
-
-        let _ = fs::remove_dir_all(&dir);
         // #2846 / #2881 BLK-1: cross-module same-named module aliases must not panic (usize::MAX OOB) in scope_chain_contains.
         let cross_mod_a = "pub mod other { #[allow(unused_imports)] use std::mem as m; } pub mod cur { use std::mem as m; use m::size_of as h; pub fn run() -> usize { h::<u8>() } } pub fn main_fn() -> usize { cur::run() }";
         assert_valid_rust(snippet_idx, cross_mod_a);
@@ -20733,7 +20730,7 @@ fn main() {
             buildsig::extract_fn_normalized(nb2_neg_b, &["main_fn"]).unwrap(),
             "#2662 validNB-2: root alias must not leak across mod boundary on pure-type struct glob"
         );
-
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
