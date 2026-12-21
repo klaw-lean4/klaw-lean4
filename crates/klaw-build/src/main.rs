@@ -19185,6 +19185,88 @@ fn main() {
     }
 
     #[test]
+    fn nb1_external_receiver_dot_call_keeps_unresolved_marker_inv10() {
+        use super::buildsig;
+        // #1116 nb-1 회귀 양성: 같은 이름의 로컬 메서드(`s.len()`)가 해소돼도, 파일 밖 타입으로
+        // 명시된 수신자 점 호출(`e.len()`)의 `unresolved:len` 표식이 지워지면 안 된다.
+        // 세 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let pos_cases: [&str; 3] = [
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + e.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: &str) -> usize { e.len() + s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let s: S = S; e.len() + s.len() }",
+        ];
+        for src in pos_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len"),
+                "same-name local method must still be tracked (over-invalidation allowed): {src}\n{out}"
+            );
+            assert!(
+                out.contains("unresolved:len"),
+                "external-typed receiver dot call must stay unresolved: {src}\n{out}"
+            );
+        }
+        // #1116 원문 재현(외부 크레이트 타입 `External` 표기): 로컬 메서드와 미해소 표식이 공존해야 한다.
+        let review_out = buildsig::extract_fn_normalized(
+            "struct S; impl S { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S, e: External) -> u32 { s.helper() + e.helper() }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(
+            review_out.contains("helper:fn:helper") && review_out.contains("unresolved:helper"),
+            "#1116 nb-1 reproduction must keep both local method and unresolved marker: {review_out}"
+        );
+
+        // INV-10 음성 대조 1: 로컬 타입으로 명시된 수신자(`s: S`)만 쓰면 `unresolved:len` 을 남기지 않고
+        // 같은 파일 메서드 변경 시 추출이 회전한다.
+        let local_a = "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { s.len() }";
+        let local_b = "struct S; impl S { fn len(&self) -> usize { 2 } } pub fn main_fn(s: S) -> usize { s.len() }";
+        let local_out = buildsig::extract_fn_normalized(local_a, &["main_fn"]).unwrap();
+        assert!(
+            local_out.contains("helper:fn:len") && !local_out.contains("unresolved:len"),
+            "local-typed receiver must resolve without unresolved marker: {local_out}"
+        );
+        assert_ne!(
+            local_out,
+            buildsig::extract_fn_normalized(local_b, &["main_fn"]).unwrap(),
+            "local-typed receiver method change must rotate extract"
+        );
+        // INV-10 음성 대조 2: 제네릭 타입 매개변수(`t: T`) 수신자를 외부 타입으로 오분류하지 않는다.
+        let gen_a = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 1 } } pub fn main_fn<T: Tr>(t: T) -> usize { t.len() }";
+        let gen_b = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 2 } } pub fn main_fn<T: Tr>(t: T) -> usize { t.len() }";
+        let gen_out = buildsig::extract_fn_normalized(gen_a, &["main_fn"]).unwrap();
+        assert!(
+            !gen_out.contains("unresolved:len"),
+            "generic-param receiver must not be marked unresolved: {gen_out}"
+        );
+        assert_ne!(
+            gen_out,
+            buildsig::extract_fn_normalized(gen_b, &["main_fn"]).unwrap(),
+            "generic-param receiver method change must rotate extract"
+        );
+        // INV-10 음성 대조 3: `self` 수신자는 로컬로 해소되고, 외부 수신자에 같은 이름 자유 함수가
+        // 있어도 침묵 끌어오지 않고 unresolved 표식을 남긴다.
+        let self_out = buildsig::extract_fn_normalized(
+            "struct S; impl S { fn len(&self) -> usize { 1 } fn main_fn(&self) -> usize { self.len() } }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(
+            self_out.contains("helper:fn:len") && !self_out.contains("unresolved:len"),
+            "self receiver must resolve locally: {self_out}"
+        );
+        let free_out = buildsig::extract_fn_normalized(
+            "fn len() -> usize { 1 } pub fn main_fn(e: String) -> usize { e.len() }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(
+            free_out.contains("unresolved:len") && !free_out.contains("helper:fn:len"),
+            "external receiver must not pull same-name free fn: {free_out}"
+        );
+    }
+
+    #[test]
     fn b5_files_sha_requires_full_meta_axes_and_rejects_missing_meta_row() {
         let dir = mk_temp_dir("b5_files_sha_axes");
         let xml = dir.join("law.xml");
