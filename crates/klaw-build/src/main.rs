@@ -19029,15 +19029,18 @@ fn main() {
                 "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
                 "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
             ),
-            // `for` 패턴 바인딩은 iter 식에 비가시.
+            // `for` 패턴 바인딩은 iter 식에 비가시. 본문에 plain `helper` 참조를 두면
+            // 가시 구간이 iter 블록으로 잘못 기록돼도 본문 참조가 비섀도가 되어 통과하는
+            // 공허 통과(INV-03/INV-10)가 생기므로 본문은 `let _ = 1u32;` 로 둔다(BLK-1).
             (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
             ),
-            // `while let` 패턴 바인딩은 조건식(scrutinee)에 비가시.
+            // `while let` 패턴 바인딩은 조건식(scrutinee)에 비가시. 같은 이유로 본문은
+            // plain `helper` 참조 없는 `let _ = 1u32;`(BLK-1).
             (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
             ),
             // match 갈래 패턴 바인딩은 갈래 밖에 비가시.
             (
@@ -19083,6 +19086,242 @@ fn main() {
                 "unrelated fn change must not rotate main_fn extract: {a}"
             );
         }
+
+        // #1060 B-2 BLK-1 회귀 양성(3종): 스크루티니/iter/조건 식 자체가 블록이어도 그 블록은
+        // 본문이 아니다. 패턴 바인딩은 실제 본문에만 가시이므로, 본문에 plain `helper` 참조가
+        // 없어도 스크루티니/iter/조건 식 안의 `helper` 참조가 같은 파일 `fn helper` 를 끌어와
+        // 추출이 회전해야 한다. 세 입력 모두 `rustc --edition 2021 --crate-type=lib` 로
+        // 유효 Rust 임을 확인했다.
+        let blk1_pos_pairs: [(&str, &str); 3] = [
+            // (1) `if let` 스크루티니 블록.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { let _ = 1u32; 0 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { let _ = 1u32; 0 } else { 0 } }",
+            ),
+            // (2) `for` iter 블록.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
+            ),
+            // (3) `while let` 조건(scrutinee) 블록.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1: block in scrutinee/iter must not be taken as body; plain fn ref there must rotate: {a}"
+            );
+        }
+        // BLK-1 음성 대조(3종): 스크루티니/iter 블록을 건너뛴 뒤에도 패턴 바인딩은 실제
+        // 본문에 가시이므로 본문의 `helper` 참조는 같은 이름 fn 변경에 무회전이어야 한다.
+        let blk1_neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let x = 2u32; Some(x) } { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let x = 2u32; Some(x) } { helper + 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in { 0..3u32 } { s += helper; } s }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in { 0..3u32 } { s += helper; } s }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut x = Some(1u32); while let Some(helper) = { let y = x; y.and(Some(1u32)) } { x = None; let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let mut x = Some(1u32); while let Some(helper) = { let y = x; y.and(Some(1u32)) } { x = None; let _ = helper; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 control: binding must stay visible in the real then/loop body: {a}"
+            );
+        }
+
+        // #1060 B-2 BLK-2 회귀 양성(2종): `if`/`while` 조건 식 안 클로저의 `let` 은 조건
+        // 바인딩이 아니라 then/루프 본문에 비가시다. 본문의 plain `helper` 참조가 같은 파일
+        // `fn helper` 를 끌어와 추출이 회전해야 한다. 두 입력 모두 `rustc --edition 2021
+        // --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let blk2_pos_pairs: [(&str, &str); 2] = [
+            // (1) `if let` 조건 초기화 식 안 클로저 `let`.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { let f = helper; f() } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { let f = helper; f() } else { 0 } }",
+            ),
+            // (2) `if` 조건식 안 클로저 `let`.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { let f = helper; f() } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { let f = helper; f() } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk2_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2: closure `let` inside condition must not leak into the then body: {a}"
+            );
+        }
+        // BLK-2 음성 대조(2종): 조건 안 클로저 `let` 은 자기 클로저 안에서만 가시이고,
+        // 본문이 클로저 밖 값만 쓰면 같은 이름 fn 변경은 추출을 회전시키지 않는다.
+        let blk2_neg_pairs: [(&str, &str); 2] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { v } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { v } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { 1u32 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { 1u32 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk2_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2 control: closure-local binding must not pull same-named fn change: {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn nb1_external_receiver_dot_call_keeps_unresolved_marker_inv10() {
+        use super::buildsig;
+        // #1116 nb-1 회귀 양성: 같은 이름의 로컬 메서드(`s.len()`)가 해소돼도, 파일 밖 타입으로
+        // 명시된 수신자 점 호출(`e.len()`)의 `unresolved:len` 표식이 지워지면 안 된다.
+        // 세 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let pos_cases: [&str; 3] = [
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + e.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: &str) -> usize { e.len() + s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let s: S = S; e.len() + s.len() }",
+        ];
+        for src in pos_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len"),
+                "same-name local method must still be tracked (over-invalidation allowed): {src}\n{out}"
+            );
+            assert!(
+                out.contains("unresolved:len"),
+                "external-typed receiver dot call must stay unresolved: {src}\n{out}"
+            );
+        }
+        // #1116 원문 재현(외부 크레이트 타입 `External` 표기): 로컬 메서드와 미해소 표식이 공존해야 한다.
+        let review_out = buildsig::extract_fn_normalized(
+            "struct S; impl S { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S, e: External) -> u32 { s.helper() + e.helper() }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(
+            review_out.contains("helper:fn:helper") && review_out.contains("unresolved:helper"),
+            "#1116 nb-1 reproduction must keep both local method and unresolved marker: {review_out}"
+        );
+
+        // INV-10 음성 대조 1: 로컬 타입으로 명시된 수신자(`s: S`)만 쓰면 `unresolved:len` 을 남기지 않고
+        // 같은 파일 메서드 변경 시 추출이 회전한다.
+        let local_a = "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { s.len() }";
+        let local_b = "struct S; impl S { fn len(&self) -> usize { 2 } } pub fn main_fn(s: S) -> usize { s.len() }";
+        let local_out = buildsig::extract_fn_normalized(local_a, &["main_fn"]).unwrap();
+        assert!(
+            local_out.contains("helper:fn:len") && !local_out.contains("unresolved:len"),
+            "local-typed receiver must resolve without unresolved marker: {local_out}"
+        );
+        assert_ne!(
+            local_out,
+            buildsig::extract_fn_normalized(local_b, &["main_fn"]).unwrap(),
+            "local-typed receiver method change must rotate extract"
+        );
+        // INV-10 음성 대조 2: 제네릭 타입 매개변수(`t: T`) 수신자를 외부 타입으로 오분류하지 않는다.
+        let gen_a = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 1 } } pub fn main_fn<T: Tr>(t: T) -> usize { t.len() }";
+        let gen_b = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 2 } } pub fn main_fn<T: Tr>(t: T) -> usize { t.len() }";
+        let gen_out = buildsig::extract_fn_normalized(gen_a, &["main_fn"]).unwrap();
+        assert!(
+            !gen_out.contains("unresolved:len"),
+            "generic-param receiver must not be marked unresolved: {gen_out}"
+        );
+        assert_ne!(
+            gen_out,
+            buildsig::extract_fn_normalized(gen_b, &["main_fn"]).unwrap(),
+            "generic-param receiver method change must rotate extract"
+        );
+        // INV-10 음성 대조 3: `self` 수신자는 로컬로 해소되고, 외부 수신자에 같은 이름 자유 함수가
+        // 있어도 침묵 끌어오지 않고 unresolved 표식을 남긴다.
+        let self_out = buildsig::extract_fn_normalized(
+            "struct S; impl S { fn len(&self) -> usize { 1 } fn main_fn(&self) -> usize { self.len() } }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(
+            self_out.contains("helper:fn:len") && !self_out.contains("unresolved:len"),
+            "self receiver must resolve locally: {self_out}"
+        );
+        let free_out = buildsig::extract_fn_normalized(
+            "fn len() -> usize { 1 } pub fn main_fn(e: String) -> usize { e.len() }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(
+            free_out.contains("unresolved:len") && !free_out.contains("helper:fn:len"),
+            "external receiver must not pull same-name free fn: {free_out}"
+        );
+
+        // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
+        // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
+        // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let scoped_pos_cases: [&str; 6] = [
+            // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
+            // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let f = |e: String| e.len(); f(String::new()) + e.len() + s.len() }",
+            // (c) 다른 함수의 제네릭 매개변수 이름이 `String` 인 경우의 `e: String` 수신자.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn other<String>(x: String) -> usize { 0 } pub fn main_fn(s: S, e: String) -> usize { s.len() + e.len() }",
+            // (d) 섀도 충돌: 섀도 이전의 명시 외부 호출 표식이 이후 `let e: S` 로 소실되면 안 된다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { let a = e.len(); let e: S = S; a + e.len() + s.len() }",
+            // (e) 분리 스코프에서 `let e: String` 블록과 `let e: S` 블록 공존.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let a = { let e: String = String::new(); e.len() }; let b = { let e: S = S; e.len() }; a + b + s.len() }",
+            // (f) 괄호 수신자 `(e).len()` (`e: String`).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + (e).len() }",
+        ];
+        for src in scoped_pos_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && out.contains("unresolved:len"),
+                "scoped external receiver must keep unresolved marker: {src}\n{out}"
+            );
+        }
+
+        // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
+        // 수신자는 표식을 남기지 않는다(스코프 정밀도).
+        let scoped_neg_cases: [&str; 4] = [
+            // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
+            // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let f = |e: S| e.len(); let _ = e; f(S) }",
+            // 괄호 로컬 수신자 `(s).len()` (`s: S`).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { (s).len() }",
+            // 섀도 이후 로컬 호출만 있으면 표식이 없다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let _ = e; let e: S = S; e.len() }",
+        ];
+        for src in scoped_neg_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && !out.contains("unresolved:len"),
+                "scoped local receiver must resolve without unresolved marker: {src}\n{out}"
+            );
+        }
+        // impl 제네릭 매개변수(`impl<T: Tr>`) 수신자는 정의 스코프 안이라 외부로 오분류하지 않는다.
+        let impl_gen_a = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 1 } } struct G<T>(T); impl<T: Tr> G<T> { pub fn main_fn(&self, t: T) -> usize { t.len() } }";
+        let impl_gen_b = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 2 } } struct G<T>(T); impl<T: Tr> G<T> { pub fn main_fn(&self, t: T) -> usize { t.len() } }";
+        let impl_gen_out = buildsig::extract_fn_normalized(impl_gen_a, &["main_fn"]).unwrap();
+        assert!(
+            !impl_gen_out.contains("unresolved:len"),
+            "impl generic-param receiver must not be marked unresolved: {impl_gen_out}"
+        );
+        assert_ne!(
+            impl_gen_out,
+            buildsig::extract_fn_normalized(impl_gen_b, &["main_fn"]).unwrap(),
+            "impl generic-param receiver method change must rotate extract"
+        );
     }
 
     #[test]
