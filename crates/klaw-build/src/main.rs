@@ -19930,6 +19930,121 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn inv10_1087_macro_arg_and_stmt_use() {
+        use super::buildsig;
+        // #1140 BLK-1(매크로 인자 원본 이름)·BLK-2(함수 본문 문장 매크로 `use`) 대조.
+        // 전부 rustc 유효 Rust 입력이며 양성(회전)·음성(무회전) 쌍을 함께 둔다(INV-03/INV-10).
+        let dir = mk_temp_dir("inv10_1087_macro_arg_stmt");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성 대조 6쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
+        let pos_pairs: [(&str, &str); 6] = [
+            // 1. BLK-1: 원본 이름이 매크로 인자 경로로만 등장(`mk_alias!(crate::deep_h)`).
+            (
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 2 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 2. BLK-1: 원본·대상 이름이 식별자 인자로 전달(`mk_reexport!(deep_h, helper)`, #1143 형태).
+            (
+                "macro_rules! mk_reexport { ($src:ident, $dst:ident) => { pub use crate::$src as $dst; }; } pub fn deep_h() -> u32 { 1 } pub mod a { mk_reexport!(deep_h, helper); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "macro_rules! mk_reexport { ($src:ident, $dst:ident) => { pub use crate::$src as $dst; }; } pub fn deep_h() -> u32 { 2 } pub mod a { mk_reexport!(deep_h, helper); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 3. BLK-1: 매크로 별칭 모듈을 명시 별칭으로 수입(`use crate::a::helper;`).
+            (
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 2 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+            ),
+            // 4. BLK-2: 함수 본문 문장 매크로가 `use` 바인딩 생성(`mk_use!();`).
+            (
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { mk_use!(); helper() }",
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { mk_use!(); helper() }",
+            ),
+            // 5. BLK-2: 타입 전용 별칭과 함께 있어도 문장 매크로 생성 값 바인딩을 추적한다.
+            (
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::fmt::Debug as helper; mk_use!(); helper() }",
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::fmt::Debug as helper; mk_use!(); helper() }",
+            ),
+            // 6. BLK-2: 중첩 블록 문장 매크로가 생성한 `use` 바인딩.
+            (
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { { mk_use!(); helper() } }",
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { { mk_use!(); helper() } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "macro-arg original name or statement-macro use must rotate with callee: {a}"
+            );
+        }
+
+        // 음성 대조 5쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 5] = [
+            // 1. BLK-1 형태에서 인자·별칭 대상이 아닌 무관한 정의 변경은 회전시키지 않는다.
+            (
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 2 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 2. BLK-2 형태에서 무관한 정의 변경은 회전시키지 않는다.
+            (
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub fn main_fn() -> u32 { mk_use!(); helper() }",
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 2 } pub fn main_fn() -> u32 { mk_use!(); helper() }",
+            ),
+            // 3. 표준 식 전용 문장 매크로(`println!`)는 외부 값 억제를 깨지 않는다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 4. 수입하지 않는 무관한 모듈의 매크로 인자 이름 변경은 회전시키지 않는다.
+            (
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } #[allow(dead_code)] pub fn bystander() -> u32 { 1 } pub mod other { mk_alias!(crate::bystander); } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } #[allow(dead_code)] pub fn bystander() -> u32 { 2 } pub mod other { mk_alias!(crate::bystander); } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 5. 형제 함수 본문의 문장 매크로는 이 함수의 외부 값 억제를 깨지 않는다.
+            (
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn sibling() -> u32 { mk_use!(); helper() } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn sibling() -> u32 { mk_use!(); helper() } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "negative contrast must not rotate on unrelated or suppressed definition: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {

@@ -1874,11 +1874,49 @@ struct RustUseIndex {
     scoped_globs: Vec<ScopedGlob>,
     /// `[pub] extern crate foo [as bar];` 및 아웃오브라인 `[pub] mod foo;` 의 비-값(타입/모듈) 이름공간 바인딩.
     non_value_bindings: Vec<(usize, RustVis, String)>,
-    /// 모듈 아이템 위치 매크로 호출이 있는 스코프(모듈 여는 `{` 인덱스, 루트는 `usize::MAX`).
+    /// 모듈 아이템 위치 또는 블록 문장 경계 매크로 호출이 있는 스코프
+    /// (둘러싼 여는 `{` 인덱스, 루트는 `usize::MAX`).
     /// 매크로가 `pub use ...::*;` 글로브 재수출·별칭·정의·하위 모듈을 생성할 수 있어,
-    /// 문자 그대로의 `use`만 색인하면 그 모듈 경유 이름 바인딩을 놓친다(INV-06).
-    /// 해당 모듈을 거치는 이름 해석은 해석 불가 글로브와 같은 fail-closed 후보 확장을 받는다.
+    /// 문자 그대로의 `use`만 색인하면 그 스코프 경유 이름 바인딩을 놓친다(INV-06).
+    /// 함수 본문 문장 매크로(`mk_use!();`)가 `use crate::deep_h as helper;` 를
+    /// 생성하는 형태도 포함한다(#1140 BLK-2).
+    /// 해당 스코프를 거치는 이름 해석은 해석 불가 글로브와 같은 fail-closed 후보 확장을 받는다.
     macro_item_scopes: std::collections::BTreeSet<usize>,
+    /// 위 매크로 호출 인자 토큰의 식별자 집합(raw 접두사 정규화).
+    /// `mk_alias!(crate::deep_h)` 처럼 원본 이름이 인자로만 등장하면 문자 그대로의
+    /// 별칭 대상(`$p` 의 `p`)만으로는 후보에 들어가지 않으므로, 후보 확장에 포함한다
+    /// (#1140 BLK-1, #1143 `arg_idents` 이식).
+    macro_arg_idents: std::collections::BTreeSet<String>,
+}
+
+/// 이름 바인딩을 만들지 않는 표준 식 전용 매크로. 블록 문장 경계에 있어도
+/// `macro_item_scopes` 에 기록하지 않아 외부 값 억제 같은 정밀도를 유지한다(#1143 이식).
+fn is_std_expr_only_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "format"
+            | "format_args"
+            | "write"
+            | "writeln"
+            | "vec"
+            | "panic"
+            | "unreachable"
+            | "unimplemented"
+            | "todo"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "matches"
+            | "dbg"
+            | "compile_error"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2129,13 +2167,14 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 continue;
             }
         }
-        // 모듈 아이템 위치 매크로 호출(`mk_glob!(crate::real);`, `path::mk! { .. }`) 기록.
-        // 함수 본문·식 위치 매크로(`println!`, `vec!`)는 이름 바인딩을 만들지 않으므로 제외하고,
-        // `macro_rules!` 정의 자체도 제외한다. 생성될 수 있는 글로브 재수출·별칭·정의를
-        // 문자 그대로 색인할 수 없어, 이 모듈 경유 해석을 fail-closed로 표시한다(INV-06).
+        // 모듈 아이템 위치·블록 문장 경계 매크로 호출(`mk_glob!(crate::real);`,
+        // `mk_alias!(crate::deep_h);`, 함수 본문 `mk_use!();`, `path::mk! { .. }`) 기록.
+        // 식 위치 매크로와 표준 식 전용 매크로(`println!`, `vec!`)는 이름 바인딩을
+        // 만들지 않으므로 제외하고, `macro_rules!` 정의 자체도 제외한다.
+        // 생성될 수 있는 글로브 재수출·별칭·정의·`use` 를 문자 그대로 색인할 수 없어,
+        // 이 스코프 경유 해석을 fail-closed로 표시한다(INV-06, #1140 BLK-1·BLK-2).
         if toks[i].kind == RustTokKind::Ident
             && !is_rust_keyword(toks[i].text)
-            && scope_stack.last().is_none_or(|&(_, is_mod)| is_mod)
             && (i == 0
                 || toks[i - 1].is_punct(";")
                 || toks[i - 1].is_punct("{")
@@ -2150,7 +2189,9 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
             {
                 j += 2;
             }
+            let is_mod_scope = scope_stack.last().is_none_or(|&(_, is_mod)| is_mod);
             if toks[j].name() != "macro_rules"
+                && (is_mod_scope || !is_std_expr_only_macro(toks[j].name()))
                 && toks.get(j + 1).is_some_and(|t| t.is_punct("!"))
                 && toks
                     .get(j + 2)
@@ -2158,6 +2199,32 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
             {
                 let scope = scope_stack.last().map(|&(s, _)| s).unwrap_or(usize::MAX);
                 out.macro_item_scopes.insert(scope);
+                // 호출 인자 식별자 수집(#1140 BLK-1): 인자로만 등장하는 원본 이름
+                // (`mk_alias!(crate::deep_h)` 의 `deep_h`, `mk_reexport!(deep_h, helper)`)을
+                // 후보 확장에 넣기 위해 구분자 짝까지 스캔한다.
+                let (open_ch, close_ch) = match toks[j + 2].text {
+                    "(" => ("(", ")"),
+                    "[" => ("[", "]"),
+                    _ => ("{", "}"),
+                };
+                let mut depth = 0i32;
+                let mut m = j + 2;
+                while m < toks.len() {
+                    if toks[m].is_punct(open_ch) {
+                        depth += 1;
+                    } else if toks[m].is_punct(close_ch) {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if toks[m].kind == RustTokKind::Ident
+                        && !is_rust_keyword(toks[m].text)
+                        && toks[m].text != "_"
+                    {
+                        out.macro_arg_idents.insert(toks[m].name().to_string());
+                    }
+                    m += 1;
+                }
             }
         }
         i += 1;
@@ -4670,8 +4737,9 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                     if macro_may_bind {
                         // 매크로가 글로브 재수출·별칭을 생성할 수 있는 모듈을 거치는 이름은
                         // 문자 그대로의 별칭만으로 후보를 확정할 수 없다. 실제 피호출은
-                        // 같은 이름 정의, 파일 안 별칭 체인의 말단 이름, 또는 매크로 정의
-                        // 본문이 참조하는 이름 중 하나이므로 그 집합으로 후보를 확장하고
+                        // 같은 이름 정의, 파일 안 별칭 체인의 말단 이름, 매크로 정의
+                        // 본문이 참조하는 이름, 또는 매크로 호출 인자 이름 중 하나이므로
+                        // 그 집합으로 후보를 확장하고
                         // 외부 별칭 억제를 끈다(INV-06 fail-closed, 과잉 무효화 허용).
                         has_external_use_alias = false;
                         for targets in use_index.aliases.values() {
@@ -4684,6 +4752,13 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         for d in &defs {
                             if d.kind == "macro" && !candidate_names.contains(&d.name.as_str()) {
                                 candidate_names.push(d.name.as_str());
+                            }
+                        }
+                        // 매크로 호출 인자로만 등장하는 원본 이름도 후보에 포함한다
+                        // (`mk_alias!(crate::deep_h)` 의 `deep_h`, #1140 BLK-1).
+                        for arg in &use_index.macro_arg_idents {
+                            if !candidate_names.contains(&arg.as_str()) {
+                                candidate_names.push(arg.as_str());
                             }
                         }
                     }
