@@ -2597,50 +2597,131 @@ fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<u
 fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
     let mut paren = 0i32;
     let mut bracket = 0i32;
+    let mut in_pat = false;
+    let mut expect_operand = true;
     let mut k = from;
     while k < limit {
         let t = &toks[k];
         if t.is_punct("(") {
             paren += 1;
-        } else if t.is_punct(")") {
-            paren = (paren - 1).max(0);
-        } else if t.is_punct("[") {
-            bracket += 1;
-        } else if t.is_punct("]") {
-            bracket = (bracket - 1).max(0);
-        } else if paren == 0 && bracket == 0 && t.is_punct("{") {
-            // 스크루티니/iter 식 자체가 블록이면 그 블록을 본문으로 오인하지 않는다.
-            // 닫는 `}` 뒤에 또 `{`가 오면 앞 블록은 식이고 뒤 블록이 본문이다.
-            let mut depth = 0i32;
-            let mut m = k;
-            let mut close = None;
-            while m < limit {
-                if toks[m].is_punct("{") {
-                    depth += 1;
-                } else if toks[m].is_punct("}") {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(m);
-                        break;
-                    }
-                }
-                m += 1;
+            expect_operand = true;
+            k += 1;
+            continue;
+        }
+        if t.is_punct(")") {
+            if paren == 0 {
+                return None;
             }
-            if let Some(c) = close {
-                if toks.get(c + 1).is_some_and(|n| n.is_punct("{")) {
-                    k = c + 1;
-                    continue;
+            paren -= 1;
+            if paren == 0 {
+                expect_operand = false;
+            }
+            k += 1;
+            continue;
+        }
+        if t.is_punct("[") {
+            bracket += 1;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("]") {
+            if bracket == 0 {
+                return None;
+            }
+            bracket -= 1;
+            if bracket == 0 {
+                expect_operand = false;
+            }
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            k += 1;
+            continue;
+        }
+        if t.is_punct("{") {
+            if in_pat || expect_operand {
+                // 패턴 구조체 중괄호 또는 헤더 식 안의 블록·매크로 중괄호: 대응 `}` 까지 건너뛴다.
+                let mut d = 0i32;
+                let mut m = k;
+                let mut close = None;
+                while m < limit {
+                    if toks[m].is_punct("{") {
+                        d += 1;
+                    } else if toks[m].is_punct("}") {
+                        d -= 1;
+                        if d == 0 {
+                            close = Some(m);
+                            break;
+                        }
+                    }
+                    m += 1;
                 }
+                let c = close?;
+                expect_operand = false;
+                k = c + 1;
+                continue;
             }
             return Some(k);
-        } else if paren == 0 && bracket == 0 && t.is_punct(";") {
+        }
+        if t.is_punct(";") || t.is_punct("}") {
             return None;
+        }
+        if t.kind == RustTokKind::Ident {
+            let s = t.text;
+            if !in_pat
+                && matches!(
+                    s,
+                    "if" | "match" | "loop" | "while" | "for" | "unsafe" | "async" | "move" | "else" | "try"
+                )
+            {
+                return None;
+            }
+            match s {
+                "let" => {
+                    in_pat = true;
+                    expect_operand = true;
+                }
+                "return" | "break" | "continue" | "as" | "mut" | "ref" | "in" | "const" | "static"
+                | "yield" => {
+                    expect_operand = true;
+                }
+                _ => {
+                    expect_operand = false;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if t.kind == RustTokKind::Literal {
+            expect_operand = false;
+            k += 1;
+            continue;
+        }
+        if t.kind == RustTokKind::Lifetime {
+            k += 1;
+            continue;
+        }
+        match t.text {
+            "=" => {
+                in_pat = false;
+                expect_operand = true;
+            }
+            "?" => {
+                expect_operand = false;
+            }
+            "!" | "," | "." | ".." | "..=" | "..." | "::" | "=>" | "->" | ":" | "+" | "-" | "*"
+            | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "<" | ">" | "<=" | ">=" | "=="
+            | "!=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+            | "<<=" | ">>=" => {
+                expect_operand = true;
+            }
+            _ => {}
         }
         k += 1;
     }
     None
 }
-
 /// `for` 패턴 시작 뒤 최상위 `in` 키워드 위치를 찾는다.
 fn find_for_in(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
     let mut paren = 0i32;
@@ -3100,8 +3181,21 @@ fn collect_fn_local_bindings(
             if let Some(then_open) = find_control_block_open(toks, i + 1, body_close) {
                 if let Some(then_close) = close_brace(then_open) {
                     let mut j = i + 1;
+                    let mut hd = 0i32;
                     while j < then_open {
-                        if toks[j].is_ident("let") {
+                        let tj = &toks[j];
+                        if tj.is_punct("(") || tj.is_punct("[") || tj.is_punct("{") {
+                            hd += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct(")") || tj.is_punct("]") || tj.is_punct("}") {
+                            hd = (hd - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        // 헤더 식 안 블록(스크루티니 블록 등)의 `let` 은 조건 바인딩이 아니다.
+                        if hd == 0 && toks[j].is_ident("let") {
                             let pat_s = j + 1;
                             let mut m = pat_s;
                             let mut d = 0i32;
