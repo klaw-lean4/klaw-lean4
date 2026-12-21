@@ -1,0 +1,38 @@
+name: CI
+on:
+  pull_request:
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+permissions:
+  contents: read
+jobs:
+  governance:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-governance-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+      - name: Install klaw-gov from klaw-spec@v0.1.1
+        run: bash scripts/install_klaw_gov.sh
+      - name: Verify klaw-gov & repo gates
+        run: |
+          echo '{"tool_name":"Bash","tool_input":{"command":"echo ok"}}' | klaw-gov sensitive-guard
+          klaw-gov doc-path-check
+          klaw-gov deps-check
+          cargo run --locked --quiet --bin klaw-tools -- pr-check --self-test
+      - name: Enforce PR governance contract (PR_RULES §2)
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          if [ -z "${EVENT_PATH:-}" ] || [ ! -s "$EVENT_PATH" ]; then
+            echo "FAIL: GITHUB_EVENT_PATH is unset or empty (INV-03)" >&2
+            exit 1
+          fi
+          cargo run --locked --quiet --bin klaw-tools -- pr-check --event "$EVENT_PATH"
