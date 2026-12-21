@@ -1981,7 +1981,112 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
     // `use std::println;` 후보 섀도잉. 로컬 `mod std`·`use ... as std`가
     // 파일 어디에든 있으면(도입 순서 무관) 그 수입은 표준 라이브러리가 아니라
     // 로컬 모듈의 매크로일 수 있으므로, 전체 스캔 뒤 로컬 루트 집합으로 확정한다.
+    // #[cfg(any())] 는 항상 거짓이므로 mod std 등의 정밀도 오탐 억제에 사용한다.
+    // (일반 is_cfg_test_pred 에 넣으면 #[cfg(any())] 를 조건부 cfg 대역으로 쓰는
+    //  #1135 테스트 스니펫 자체가 제거되므로 로컬 루트/차폐 판정에만 국소화한다.)
+    let item_has_cfg_empty_any = |item_idx: usize| -> bool {
+        let mut j = item_idx;
+        if j >= 1 && toks[j - 1].is_punct(")") {
+            let mut depth = 0i32;
+            let mut k = j;
+            while k > 0 {
+                k -= 1;
+                if toks[k].is_punct(")") {
+                    depth += 1;
+                } else if toks[k].is_punct("(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if k >= 1 && toks[k - 1].is_ident("pub") {
+                j = k - 1;
+            }
+        } else if j >= 1 && toks[j - 1].is_ident("pub") {
+            j -= 1;
+        }
+        while j >= 1 && toks[j - 1].is_punct("]") {
+            let mut depth = 0i32;
+            let mut k = j;
+            while k > 0 {
+                k -= 1;
+                if toks[k].is_punct("]") {
+                    depth += 1;
+                } else if toks[k].is_punct("[") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if k == 0 || !toks[k - 1].is_punct("#") {
+                break;
+            }
+            let inner = &toks[(k + 1)..(j - 1)];
+            if inner.len() == 6
+                && inner[0].is_ident("cfg")
+                && inner[1].is_punct("(")
+                && inner[2].is_ident("any")
+                && inner[3].is_punct("(")
+                && inner[4].is_punct(")")
+                && inner[5].is_punct(")")
+            {
+                return true;
+            }
+            j = k - 1;
+        }
+        false
+    };
+    let item_has_macro_export = |item_idx: usize| -> bool {
+        let mut j = item_idx;
+        if j >= 1 && toks[j - 1].is_punct(")") {
+            let mut depth = 0i32;
+            let mut k = j;
+            while k > 0 {
+                k -= 1;
+                if toks[k].is_punct(")") {
+                    depth += 1;
+                } else if toks[k].is_punct("(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if k >= 1 && toks[k - 1].is_ident("pub") {
+                j = k - 1;
+            }
+        } else if j >= 1 && toks[j - 1].is_ident("pub") {
+            j -= 1;
+        }
+        while j >= 1 && toks[j - 1].is_punct("]") {
+            let mut depth = 0i32;
+            let mut k = j;
+            while k > 0 {
+                k -= 1;
+                if toks[k].is_punct("]") {
+                    depth += 1;
+                } else if toks[k].is_punct("[") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if k == 0 || !toks[k - 1].is_punct("#") {
+                break;
+            }
+            let inner = &toks[(k + 1)..(j - 1)];
+            if inner.iter().any(|t| t.is_ident("macro_export")) {
+                return true;
+            }
+            j = k - 1;
+        }
+        false
+    };
     let mut pending_std_root_shadows: Vec<(StdMacroShadow, String)> = Vec::new();
+    let mut std_root_alias_edges: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
         if toks[i].is_punct("{") {
@@ -2011,11 +2116,12 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
             if name_tok.kind == RustTokKind::Ident
                 && is_std_expr_only_macro(name_tok.name())
             {
+                let exported = item_has_macro_export(i);
                 out.shadows.push(StdMacroShadow {
                     name: Some(name_tok.name().to_string()),
-                    scope,
+                    scope: if exported { usize::MAX } else { scope },
                     pos: i,
-                    textual: true,
+                    textual: !exported,
                 });
             }
         }
@@ -2034,6 +2140,7 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
             });
         }
         // 로컬 `mod std`/`mod core`/`mod alloc`가 표준 루트를 가린다.
+        // 단, 상시 비활성 `#[cfg(any())] mod std`는 정밀도 유지를 위해 제외한다(#1140 NB-2).
         if toks[i].is_ident("mod")
             && toks
                 .get(i + 1)
@@ -2041,6 +2148,7 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
             && toks
                 .get(i + 2)
                 .is_some_and(|t| t.is_punct("{") || t.is_punct(";"))
+            && !item_has_cfg_empty_any(i)
         {
             out.local_std_roots
                 .insert(toks[i + 1].name().to_string());
@@ -2089,18 +2197,25 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
                     .filter(|&m| toks[m].kind == RustTokKind::Ident)
                     .map(|m| (m, toks[m].name()))
                     .collect();
+                let first_brace = (i + 1..end).find(|&m| toks[m].is_punct("{"));
+                let prefix_end = first_brace.unwrap_or(end);
                 let first = idents.first().map(|&(_, n)| n).unwrap_or_default();
                 let std_rooted = matches!(first, "std" | "core" | "alloc")
                     && !idents
                         .iter()
+                        .take_while(|&&(m, _)| m < prefix_end)
                         .any(|&(_, n)| matches!(n, "crate" | "super" | "self"));
+                let has_glob = (i + 1..end).any(|m| toks[m].is_punct("*"));
                 if std_rooted {
                     // 선행 콜론 `use ::std::println;`은 로컬 `mod std`와 무관하게
                     // extern prelude의 진짜 표준 라이브러리라 후보가 아니다.
                     let leading_colon = toks.get(i + 1).is_some_and(|t| t.is_punct("::"));
                     if !leading_colon {
                         for &(m, name) in &idents {
-                            if use_bound_name(toks, m) && is_std_expr_only_macro(name) {
+                            if !use_bound_name(toks, m) {
+                                continue;
+                            }
+                            if is_std_expr_only_macro(name) {
                                 pending_std_root_shadows.push((
                                     StdMacroShadow {
                                         name: Some(name.to_string()),
@@ -2111,10 +2226,37 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
                                     first.to_string(),
                                 ));
                             }
+                            // 표준 루트 간 별칭(`use core as std;`, `use std::sub as core;`):
+                            // 원본 루트가 로컬이면 별칭 루트도 로컬 루트로 전이한다(#1140 BLK-1).
+                            if matches!(name, "std" | "core" | "alloc") {
+                                std_root_alias_edges.push((first.to_string(), name.to_string()));
+                            }
+                        }
+                        if has_glob {
+                            pending_std_root_shadows.push((
+                                StdMacroShadow {
+                                    name: None,
+                                    scope,
+                                    pos: i,
+                                    textual: false,
+                                },
+                                first.to_string(),
+                            ));
                         }
                     }
                 }
                 if !std_rooted {
+                    if has_glob {
+                        // `#![no_std]` 환경에서는 `use crate::m::*; println!();` 글로브 수입이
+                        // 표준 프렐류드 충돌 없이 유효 Rust로 컴파일되어 동명 매크로를 가리므로
+                        // 비표준 글로브가 있는 스코프는 fail-closed로 기록한다(#1140 BLK-2).
+                        out.shadows.push(StdMacroShadow {
+                            name: None,
+                            scope,
+                            pos: i,
+                            textual: false,
+                        });
+                    }
                     for &(m, name) in &idents {
                         if !use_bound_name(toks, m) {
                             continue;
@@ -2127,7 +2269,9 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
                                 textual: false,
                             });
                         }
-                        if matches!(name, "std" | "core" | "alloc") {
+                        if matches!(name, "std" | "core" | "alloc")
+                            && !item_has_cfg_empty_any(i)
+                        {
                             out.local_std_roots.insert(name.to_string());
                         }
                     }
@@ -2138,6 +2282,19 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
             }
         }
         i += 1;
+    }
+    loop {
+        let mut progressed = false;
+        for (src_root, dst_root) in &std_root_alias_edges {
+            if out.local_std_roots.contains(src_root)
+                && out.local_std_roots.insert(dst_root.clone())
+            {
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
     }
     for (shadow, root) in pending_std_root_shadows {
         if out.local_std_roots.contains(&root) {
@@ -2596,6 +2753,61 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
     out
 }
 
+fn item_is_cfg_empty_any(toks: &[RustTok<'_>], item_idx: usize) -> bool {
+    let mut j = item_idx;
+    if j >= 1 && toks[j - 1].is_punct(")") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct(")") {
+                depth += 1;
+            } else if toks[k].is_punct("(") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k >= 1 && toks[k - 1].is_ident("pub") {
+            j = k - 1;
+        }
+    } else if j >= 1 && toks[j - 1].is_ident("pub") {
+        j -= 1;
+    }
+    while j >= 1 && toks[j - 1].is_punct("]") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct("]") {
+                depth += 1;
+            } else if toks[k].is_punct("[") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k == 0 || !toks[k - 1].is_punct("#") {
+            break;
+        }
+        let inner = &toks[(k + 1)..(j - 1)];
+        if inner.len() == 6
+            && inner[0].is_ident("cfg")
+            && inner[1].is_punct("(")
+            && inner[2].is_ident("any")
+            && inner[3].is_punct("(")
+            && inner[4].is_punct(")")
+            && inner[5].is_punct(")")
+        {
+            return true;
+        }
+        j = k - 1;
+    }
+    false
+}
+
 struct RustBlockScopes {
     /// 각 토큰을 둘러싼 가장 안쪽 중괄호 블록의 여는 `{` 인덱스(파일 루트는 `usize::MAX`).
     enclosing_block: Vec<usize>,
@@ -2605,6 +2817,8 @@ struct RustBlockScopes {
     mod_block_vis: Vec<RustVis>,
     /// 여는 `{` 토큰 인덱스가 `#[cfg(...)] mod name { ... }` 분기인지 여부.
     mod_block_cfg_gated: Vec<bool>,
+    /// 여는 `{` 토큰 인덱스가 상시 비활성 `#[cfg(any())] mod name { ... }` 인라인 모듈인지 여부.
+    mod_block_cfg_empty_any: Vec<bool>,
     /// 각 토큰이 속한 가장 안쪽 인라인 `mod` 블록의 여는 `{` 인덱스(파일 루트 모듈은 `usize::MAX`).
     enclosing_mod: Vec<usize>,
 }
@@ -2631,6 +2845,7 @@ fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
     let mut mod_block_name = vec![None; toks.len()];
     let mut mod_block_vis = vec![RustVis::Private; toks.len()];
     let mut mod_block_cfg_gated = vec![false; toks.len()];
+    let mut mod_block_cfg_empty_any = vec![false; toks.len()];
     let mut enclosing_mod = vec![usize::MAX; toks.len()];
     let mut block_stack: Vec<usize> = Vec::new();
     let mut mod_stack: Vec<usize> = Vec::new();
@@ -2650,6 +2865,7 @@ fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
                 mod_block_vis[i] = mvis;
                 // `mod` 토큰은 여는 `{` 두 칸 앞(`mod name {`)이다.
                 mod_block_cfg_gated[i] = item_is_cfg_gated(toks, i - 2);
+                mod_block_cfg_empty_any[i] = item_is_cfg_empty_any(toks, i - 2);
                 mod_stack.push(i);
             }
             block_stack.push(i);
@@ -2660,6 +2876,7 @@ fn compute_enclosing_blocks(toks: &[RustTok<'_>]) -> RustBlockScopes {
         mod_block_name,
         mod_block_vis,
         mod_block_cfg_gated,
+        mod_block_cfg_empty_any,
         enclosing_mod,
     }
 }
@@ -2907,7 +3124,11 @@ fn first_seg_may_be_locally_shadowed(
 ) -> bool {
     let (seg_mods, seg_truncated) =
         resolve_inline_mod_path(scopes, use_index, origin_scope, &[seg.to_string()]);
-    if !seg_mods.is_empty() || seg_truncated {
+    if seg_truncated
+        || seg_mods
+            .iter()
+            .any(|&(m, _)| !scopes.mod_block_cfg_empty_any.get(m).copied().unwrap_or(false))
+    {
         return true;
     }
     let viewer_mod = scope_mod(scopes, origin_scope);
@@ -2926,7 +3147,17 @@ fn first_seg_may_be_locally_shadowed(
         if use_index.macro_item_scopes.contains(&cur) {
             return true;
         }
-        if scope_has_visible_child_inline_mod(scopes, cur, viewer_mod, seg) {
+        if scopes
+            .mod_block_name
+            .iter()
+            .enumerate()
+            .any(|(open_i, mname)| {
+                mname.as_deref() == Some(seg)
+                    && scopes.enclosing_block[open_i] == cur
+                    && !scopes.mod_block_cfg_empty_any[open_i]
+                    && vis_may_expose(scopes.mod_block_vis[open_i], scopes, cur_decl_mod, viewer_mod)
+            })
+        {
             return true;
         }
         if use_index.non_value_bindings.iter().any(|(bs, bvis, bname)| {
@@ -2948,6 +3179,7 @@ fn first_seg_may_be_locally_shadowed(
                 if cand.scope == cur
                     && vis_may_expose(cand.vis, scopes, cur_decl_mod, viewer_mod)
                     && !(cand.leading_colon && cand.roots.len() == 1 && cand.roots[0] == seg)
+                    && !(cand.roots.len() == 2 && cand.roots[0] == seg && cand.roots[1] == "self")
                 {
                     return true;
                 }
@@ -6041,7 +6273,6 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let mut has_external_use_alias = false;
                 let mut has_definite_value_alias = false;
                 let mut has_definite_suppress_alias = false;
-                let mut has_definite_external_suppress_alias = false;
                 let mut has_uncertain_alias = false;
                 if !prev_is_dot && !prev_is_colons {
                     let (active_targets, macro_may_bind, chain_truncated) =
@@ -6108,9 +6339,6 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         if definite {
                             if allow_suppress {
                                 has_definite_suppress_alias = true;
-                                if is_known_external_value_path(&ut.roots) {
-                                    has_definite_external_suppress_alias = true;
-                                }
                             }
                             if allow_suppress || ut_local {
                                 has_definite_value_alias = true;
@@ -6141,7 +6369,6 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         // 외부 별칭 억제를 끈다(#1125 NB-1, 과잉무효화 허용).
                         has_external_use_alias = false;
                         has_definite_suppress_alias = false;
-                        has_definite_external_suppress_alias = false;
                         for targets in use_index.aliases.values() {
                             for ut in targets {
                                 if !candidate_names.contains(&ut.target.as_str()) {

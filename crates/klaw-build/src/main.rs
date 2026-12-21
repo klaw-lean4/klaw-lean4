@@ -20344,8 +20344,8 @@ fn main() {
             );
         };
 
-        // 양성 대조 22쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
-        let pos_pairs: [(&str, &str); 22] = [
+        // 양성 대조 28쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
+        let pos_pairs: [(&str, &str); 28] = [
             // 1. BLK-1: 원본 이름이 매크로 인자 경로로만 등장(`mk_alias!(crate::deep_h)`).
             (
                 "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
@@ -20456,6 +20456,36 @@ fn main() {
                 "pub mod local { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } use crate::local as std; pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
                 "pub mod local { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } use crate::local as std; pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
             ),
+            // 23. #1140 BLK-1a: 표준 루트 간 별칭(`use core as std;` + 로컬 `pub mod core`) 전이 섀도잉.
+            (
+                "pub mod core { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } use core as std; pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
+                "pub mod core { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } use core as std; pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use std::println; println!(); helper() }",
+            ),
+            // 24. #1140 BLK-1b: 표준 루트 하위 모듈 별칭(`use std::mycore as core;` + 로컬 `pub mod std`) 전이 섀도잉.
+            (
+                "pub mod std { pub mod mycore { macro_rules! assert { () => { use crate::deep_h as helper; }; } pub(crate) use assert; } } use std::mycore as core; pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use core::assert; assert!(); helper() }",
+                "pub mod std { pub mod mycore { macro_rules! assert { () => { use crate::deep_h as helper; }; } pub(crate) use assert; } } use std::mycore as core; pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use core::assert; assert!(); helper() }",
+            ),
+            // 25. #1140 BLK-2: `#![no_std]` 환경의 글로브 수입(`use crate::m::*; println!();`) 동명 매크로 섀도잉.
+            (
+                "#![no_std] pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use crate::m::*; println!(); helper() }",
+                "#![no_std] pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use crate::m::*; println!(); helper() }",
+            ),
+            // 26. #1140 BLK-3a: 호출 뒤에 위치한 루트 `#[macro_export] macro_rules! println` 전역 가시성.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() } #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; }",
+                "pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { println!(); helper() } #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; }",
+            ),
+            // 27. #1140 BLK-3b: 하위 모듈 안 `#[macro_export] macro_rules! println`의 루트 전역 가시성.
+            (
+                "pub mod m { #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() }",
+                "pub mod m { #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { println!(); helper() }",
+            ),
+            // 28. #1140 NB-2 fail-closed 대조: 조건부 `#[cfg(feature = ...)] pub mod std`는 활성 빌드 가능성이 있어 추적 유지.
+            (
+                "#[allow(unexpected_cfgs)] #[cfg(feature = \"custom_std\")] pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> usize { 1 } #[allow(dead_code)] fn helper() -> usize { 1 } pub fn main_fn() -> usize { use std::println; use std::mem::size_of as helper; println!(\"x\"); helper::<u8>() }",
+                "#[allow(unexpected_cfgs)] #[cfg(feature = \"custom_std\")] pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn deep_h() -> usize { 1 } #[allow(dead_code)] fn helper() -> usize { 2 } pub fn main_fn() -> usize { use std::println; use std::mem::size_of as helper; println!(\"x\"); helper::<u8>() }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -20469,8 +20499,8 @@ fn main() {
             );
         }
 
-        // 음성 대조 13쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
-        let neg_pairs: [(&str, &str); 13] = [
+        // 음성 대조 16쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 16] = [
             // 1. BLK-1 형태에서 인자·별칭 대상이 아닌 무관한 정의 변경은 회전시키지 않는다.
             (
                 "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
@@ -20535,6 +20565,21 @@ fn main() {
             (
                 "pub mod std { pub fn marker() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use ::std::println; println!(\"x\"); use ::std::mem::size_of as helper; helper::<u8>() }",
                 "pub mod std { pub fn marker() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use ::std::println; println!(\"x\"); use ::std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 14. #1140 NB-1: 그룹 내부 `self`를 동반한 진짜 표준 수입 `use std::{self, println};` 정밀도 유지.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { #[allow(unused_imports)] use std::{self, println}; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { #[allow(unused_imports)] use std::{self, println}; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 15. #1140 NB-2: 상시 비활성 `#[cfg(any())] pub mod std`는 진짜 표준 수입과 외부 값 억제를 깨지 않는다.
+            (
+                "#[cfg(any())] pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { use std::println; use std::mem::size_of as helper; println!(\"x\"); helper::<u8>() }",
+                "#[cfg(any())] pub mod std { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { use std::println; use std::mem::size_of as helper; println!(\"x\"); helper::<u8>() }",
+            ),
+            // 16. #1140 BLK-1/BLK-2 음성 대조: 로컬 루트가 없는 표준 루트 별칭·표준 프렐류드 글로브는 외부 값 억제를 유지한다.
+            (
+                "#![no_std] #[allow(unused_imports)] use core as std; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { #[allow(unused_imports)] use core::prelude::v1::*; assert!(true); use core::mem::size_of as helper; helper::<u8>() }",
+                "#![no_std] #[allow(unused_imports)] use core as std; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { #[allow(unused_imports)] use core::prelude::v1::*; assert!(true); use core::mem::size_of as helper; helper::<u8>() }",
             ),
         ];
         for (a, b) in neg_pairs {
