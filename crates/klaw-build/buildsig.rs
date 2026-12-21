@@ -2689,10 +2689,12 @@ fn match_brace_close_index(toks: &[RustTok<'_>], open: usize, limit: usize) -> O
 /// 휴리스틱으로 찾는다(#1124 BLK-2/NB-1/NB-2). `kw` 는 제어 키워드 토큰 인덱스다.
 /// 헤더 식 안의 괄호·대괄호·중괄호와 클로저 본문·내포 제어 흐름 식을 건너뛰며,
 /// 피연산자가 끝난 뒤(또는 `..`/`..=` 뒤)의 최상위 `{` 를 제어문 본문으로 본다.
-/// `>`/`>>` 바로 뒤 `{` 는 비교 피연산자 블록과 const generic 경로 뒤 본문이 토큰만으로
-/// 모호하므로(`find_control_block_open` 과 같은 판정) 본문 opener 로 확정하지 않고 헤더 블록으로
-/// 건너뛰거나 확정 불가 시 `None`(fail-closed)으로 둔다 — degrade 를 실제 본문까지 유지해
-/// 클로저 매개변수가 제어문 본문을 흡수하는 과소무효화를 막는다(#1124 BLK-2 REMAINING).
+/// `>`/`>>` 바로 뒤 `{` 는 비교 피연산자 블록과 제네릭·const-generic 경로 뒤 제어문 본문이
+/// 토큰만으로 모호하므로(`find_control_block_open` 과 같은 판정) 건너뛰지 않고 즉시 `None`
+/// (fail-closed)을 반환한다 — 바깥 제어문에서는 degrade 를 유지하고, 내포 제어식 경계 스캔
+/// (`closure_body_end -> degraded_control_expr_end`)에서는 바깥 제어문 본문을 삼키지 않게 한다
+/// (#1124 BLK-2/BLK-3). 또한 무인자 클로저(`|| ...`)를 건너뛰고, 미소비 최상위 `->` 역시
+/// 반환형 뒤 클로저 본문 `{` 와 제어문 본문 경계가 모호하므로 `None`(fail-closed)으로 둔다(#1124 BLK-4).
 /// 확정할 수 없으면 `None`(fail-closed: 호출자는 degrade 를 유지한 채 과잉무효화 방향으로 둔다).
 fn degraded_control_body_open(toks: &[RustTok<'_>], kw: usize, limit: usize) -> Option<usize> {
     let kw_text = toks.get(kw)?.text;
@@ -2730,6 +2732,9 @@ fn degraded_control_body_open(toks: &[RustTok<'_>], kw: usize, limit: usize) -> 
             continue;
         }
         if t.is_punct("{") {
+            if d == 0 && !in_pat && k > from && matches!(toks[k - 1].text, ">" | ">>") {
+                return None;
+            }
             if d == 0
                 && !in_pat
                 && (!expect_op
@@ -2749,13 +2754,23 @@ fn degraded_control_body_open(toks: &[RustTok<'_>], kw: usize, limit: usize) -> 
             return None;
         }
         if d == 0 {
-            if t.is_punct(";") || t.is_punct("=>") {
+            if t.is_punct(";") || t.is_punct("=>") || t.is_punct("->") {
                 return None;
             }
             if t.is_punct(",") {
                 // 범용 인자(`foo::<A, B>`)의 쉼표는 헤더 종료가 아니다(BLK-2).
                 expect_op = true;
                 k += 1;
+                continue;
+            }
+            if t.is_punct("||") && !in_pat && expect_op {
+                let empty = std::collections::BTreeSet::new();
+                let body_to = closure_body_end(toks, k + 1, limit, &empty, true);
+                if body_to <= k + 1 || body_to >= limit {
+                    return None;
+                }
+                k = body_to;
+                expect_op = false;
                 continue;
             }
             if t.is_punct("|") && is_closure_param_open(toks, k) {

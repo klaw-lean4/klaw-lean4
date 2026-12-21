@@ -18657,7 +18657,7 @@ fn main() {
 
         // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
         // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
-        let pos: [(&str, &str); 41] = [
+        let pos: [(&str, &str); 56] = [
             (
                 "for block iter",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
@@ -18834,12 +18834,78 @@ fn main() {
                 "#1124 BLK-2 while shr rhs block move closure then outer ref",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut n = 0; while 1u32 >> { 0u32 } == 1 && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; n += g(); break; } n }",
             ),
+            // #1124 BLK-3: degraded 헤더 클로저 본문의 내포 제어식(match/for/while/if-let)이
+            // `>`/`>>` 로 끝나는 제네릭·const-generic 경로 스크루티니/iter 뒤 `{` 를 만나면,
+            // 본문 `{` 를 건너뛰어 바깥 `then` 본문을 삼키지 않고 fail-closed 조기 종료해야 한다.
+            (
+                "#1124 BLK-3 closure match const generic unit struct outer ref",
+                "struct Cond<const N: usize>; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let f = |helper: u32| match Cond::<{ 1 }> { _ => helper } { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 closure match nested generic shr unit variant outer ref",
+                "enum E<T> { U, V(T) } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let f = |helper: u32| match E::U::<Option<u32>> { _ => helper } { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 closure for const generic unit iter outer ref",
+                "struct It<const N: usize>; impl<const N: usize> IntoIterator for It<N> { type Item = u32; type IntoIter = std::ops::Range<u32>; fn into_iter(self) -> Self::IntoIter { 0..1 } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let f = |helper: u32| for _ in It::<{ 1 }> { let _ = helper; } { f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 closure while let generic unit variant outer ref",
+                "#[allow(irrefutable_let_patterns)] enum E<T> { U, V(T) } fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { if let f = |helper: u32| while let _ = E::U::<u32> { let _ = helper; break; } { f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 closure if let no else generic unit variant outer ref",
+                "#[allow(irrefutable_let_patterns)] enum E<T> { U, V(T) } fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { if let f = |helper: u32| if let _ = E::U::<u32> { let _ = helper; } { f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 closure else if let no else generic unit variant outer ref",
+                "#[allow(irrefutable_let_patterns)] enum E<T> { U, V(T) } fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn(b: bool) -> u32 { if let f = |helper: u32| if b {} else if let _ = E::U::<u32> { let _ = helper; } { f(0); let g = helper; g() } else { 0 } }",
+            ),
+            // #1124 BLK-4: 무인자 반환형 클로저(`[move][async] || -> Ret { ... }`) 및
+            // 이항 연산자 뒤 반환형 클로저(`fp == |x| -> u32 { x }`, `W | |x| -> u32 { x }`)의
+            // 본문 `{ ... }` 를 제어문 `body_open` 으로 오확정해 degrade 가 조기 해제되면 안 된다.
+            (
+                "#1124 BLK-4 zero-arg ret closure then closure outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = || -> u32 { 1u32 } && let f = |helper: u32| helper + 10 { let _ = g0() + f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 move zero-arg ret closure then closure outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = move || -> u32 { 1u32 } && let f = |helper: u32| helper + 10 { let _ = g0() + f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 while zero-arg ret closure then closure outer ref",
+                "#[allow(irrefutable_let_patterns)] fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { let mut n = 0; while let g0 = || -> u32 { 1u32 } && let f = |helper: u32| helper + 10 { let _ = g0() + f(0); let g = helper; n += g(); break; } n }",
+            ),
+            (
+                "#1124 BLK-4 async zero-arg ret closure then closure outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = async || -> u32 { 1u32 } && let f = |helper: u32| helper + 10 { let _ = (g0, f(0)); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 async move zero-arg ret closure then closure outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = async move || -> u32 { 1u32 } && let f = |helper: u32| helper + 10 { let _ = (g0, f(0)); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 zero-arg tuple ret closure then closure outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = || -> (u32, u32) { (1, 2) } && let f = |helper: u32| helper + 10 { let _ = (g0(), f(0)); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 zero-arg array ret closure then closure outer ref",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = || -> [u32; 1] { [1] } && let f = |helper: u32| helper + 10 { let _ = (g0(), f(0)); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 eq ret closure then closure outer ref",
+                "#[allow(unpredictable_function_pointer_comparisons)] fn helper() -> u32 { 1 } #[allow(unpredictable_function_pointer_comparisons)] pub fn main_fn() -> u32 { let fp: fn(u32) -> u32 = |x| x; if fp == |x: u32| -> u32 { x } && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 bitor ret closure then closure outer ref",
+                "struct W; impl std::ops::BitOr<fn(u32)->u32> for W { type Output = bool; fn bitor(self, _: fn(u32)->u32) -> bool { true } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if W | |x: u32| -> u32 { x } && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
         ];
         for (label, a) in pos {
             check_pair_ed(label, "2024", a, true);
         }
 
-        let pos_ed2021: [(&str, &str); 3] = [
+        let pos_ed2021: [(&str, &str); 5] = [
             (
                 "ed2021 if let continue sibling block",
                 "struct Wrap(u32); fn helper() -> u32 { 1 } #[allow(unreachable_code, unused_variables)] pub fn main_fn() -> u32 { loop { if let Wrap(helper) = continue {} { let f = helper; return f(); } } }",
@@ -18852,6 +18918,14 @@ fn main() {
                 "ed2021 if let unbraced closure scrutinee param does not leak",
                 "#[allow(irrefutable_let_patterns)] fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { if let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
             ),
+            (
+                "ed2021 #1124 BLK-3 closure match const generic unit struct outer ref",
+                "#[allow(irrefutable_let_patterns)] struct Cond<const N: usize>; fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { if let f = |helper: u32| match Cond::<{ 1 }> { _ => helper } { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "ed2021 #1124 BLK-3 closure match generic unit variant outer ref",
+                "enum E<T> { U, V(T) } fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { if let f = |helper: u32| match E::U::<u32> { _ => helper } { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
         ];
         for (label, a) in pos_ed2021 {
             check_pair_ed(label, "2021", a, true);
@@ -18859,7 +18933,7 @@ fn main() {
 
         // 음성: 헤더에 `helper` 참조가 없고 본문/갈래에서만 바인딩을 plain 참조하면 무회전.
         // 후위 구문·&& 체인에서도 정밀 섀도가 유지돼야 한다(과잉 degrade 방지).
-        let neg: [(&str, &str); 28] = [
+        let neg: [(&str, &str); 33] = [
             (
                 "for block iter body binding",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
@@ -18979,6 +19053,28 @@ fn main() {
                 "#1124 BLK-2 gt rhs block then body let shadow",
                 "fn helper() -> u32 { 1 } pub fn main_fn(x: u32) -> u32 { if x > { 0u32 } { let helper = 5u32; helper } else { 0 } }",
             ),
+            // #1124 BLK-3/BLK-4 대조 음성: `|| -> Ret` 뒤 클로저 자기 매개변수·제어문 종료 후
+            // 다음 클로저의 `if` 본문 자기 매개변수(NB-2 비전염)·비제네릭 내포 match/for 는 무회전 유지.
+            (
+                "#1124 BLK-4 zero-arg ret closure then closure own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = || -> u32 { 1u32 } && let f = |helper: u32| helper + 10 { g0() + f(1) } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-4 move zero-arg ret closure not stuck after if body",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g0 = move || -> u32 { 1u32 } { let _ = g0(); } (|helper: u32| if helper > 0 { helper } else { 0 })(1) }",
+            ),
+            (
+                "#1124 BLK-4 eq ret closure then closure own param",
+                "#[allow(unpredictable_function_pointer_comparisons)] fn helper() -> u32 { 1 } #[allow(unpredictable_function_pointer_comparisons)] pub fn main_fn() -> u32 { let fp: fn(u32) -> u32 = |x| x; if fp == |x: u32| -> u32 { x } && let f = |helper: u32| helper + 10 { f(1) } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 non-generic closure match expr own param",
+                "enum E { U } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let f = |helper: u32| match E::U { E::U => helper } { f(1) } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-3 non-generic closure for expr own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let f = |helper: u32| { let mut s = 0; for _ in [0u32] { s += helper; } s } { f(1) } else { 0 } }",
+            ),
         ];
         for (label, a) in neg {
             check_pair_ed(label, "2024", a, false);
@@ -19006,6 +19102,82 @@ fn main() {
         ];
         for (label, a) in degrade {
             check_pair_ed(label, "2024", a, true);
+        }
+
+        // 대칭 `collect_receiver_type_classes` 경로(#1124 BLK-2/BLK-3/BLK-4):
+        // 헤더 클로저 로컬 타입 매개변수(`|s: Srv|`)가 제어문 `then` 본문으로 누수되어
+        // 바깥 외부 수신자(`s: Vec<u32>`)의 `unresolved:len` 표식을 지우면 안 된다.
+        let recv_pos: [(&str, &str); 4] = [
+            (
+                "recv #1124 BLK-2 gt rhs block",
+                "struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } pub fn main_fn(s: Vec<u32>, x: u32) -> usize { if x > { 0u32 } && let f = |s: Srv| s.len() { let _ = f(Srv(1)); s.len() } else { 0 } }",
+            ),
+            (
+                "recv #1124 BLK-3 closure match const generic",
+                "struct Cond<const N: usize>; struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } pub fn main_fn(s: Vec<u32>) -> usize { if let f = |s: Srv| match Cond::<{ 1 }> { _ => s.len() } { let _ = f(Srv(1)); s.len() } else { 0 } }",
+            ),
+            (
+                "recv #1124 BLK-4 zero-arg ret closure",
+                "struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } pub fn main_fn(s: Vec<u32>) -> usize { if let g0 = || -> usize { 1usize } && let f = |s: Srv| s.len() { let _ = g0() + f(Srv(1)); s.len() } else { 0 } }",
+            ),
+            (
+                "recv #1124 BLK-4 eq ret closure",
+                "#[allow(unpredictable_function_pointer_comparisons)] struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } #[allow(unpredictable_function_pointer_comparisons)] pub fn main_fn(s: Vec<u32>) -> usize { let fp: fn(u32) -> u32 = |x| x; if fp == |x: u32| -> u32 { x } && let f = |s: Srv| s.len() { let _ = f(Srv(1)); s.len() } else { 0 } }",
+            ),
+        ];
+        for (label, code) in recv_pos {
+            let rs = dir.join(format!("recv_pos_{snippet_idx}.rs"));
+            let rmeta = dir.join(format!("librecv_pos_{snippet_idx}.rmeta"));
+            snippet_idx += 1;
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2024", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for receiver pos check");
+            assert!(
+                out.status.success(),
+                "{label}: receiver snippet must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let norm = buildsig::extract_fn_normalized(code, &["main_fn"]).unwrap();
+            assert!(
+                norm.contains("helper:fn:len") && norm.contains("unresolved:len"),
+                "{label}: external receiver `s: Vec<u32>` in then-body must retain `unresolved:len`: {norm}"
+            );
+        }
+        let recv_neg: [(&str, &str); 2] = [
+            (
+                "recv #1124 BLK-4 zero-arg ret closure own local param only",
+                "struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } pub fn main_fn(s: Vec<u32>) -> usize { let _ = &s; if let g0 = || -> usize { 1usize } && let f = |s: Srv| s.len() { g0() + f(Srv(1)) } else { 0 } }",
+            ),
+            (
+                "recv #1124 BLK-2 gt rhs block own local param only",
+                "struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } pub fn main_fn(s: Vec<u32>, x: u32) -> usize { let _ = &s; if x > { 0u32 } && let f = |s: Srv| s.len() { f(Srv(1)) } else { 0 } }",
+            ),
+        ];
+        for (label, code) in recv_neg {
+            let rs = dir.join(format!("recv_neg_{snippet_idx}.rs"));
+            let rmeta = dir.join(format!("librecv_neg_{snippet_idx}.rmeta"));
+            snippet_idx += 1;
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2024", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for receiver neg check");
+            assert!(
+                out.status.success(),
+                "{label}: receiver neg snippet must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let norm = buildsig::extract_fn_normalized(code, &["main_fn"]).unwrap();
+            assert!(
+                norm.contains("helper:fn:len") && !norm.contains("unresolved:len"),
+                "{label}: closure own local receiver `|s: Srv|` must not emit `unresolved:len`: {norm}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
