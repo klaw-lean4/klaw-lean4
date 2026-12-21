@@ -475,18 +475,29 @@ fn check_metrics(label: &str, m: &CorpusMetrics) -> Result<(), String> {
             ));
         }
     }
-    if m.laws == 0 && (m.units > 0 || m.refs > 0 || m.roundtrip_checked > 0) {
+    // 해소 쌍은 충돌 후보에서 파생되므로, 법령·충돌 후보가 0건인데 해소 쌍만
+    // 양수인 지표도 같은 모순 클래스다(#789 NB-1).
+    if m.laws == 0
+        && (m.units > 0
+            || m.refs > 0
+            || m.roundtrip_checked > 0
+            || m.conflicts > 0
+            || m.resolved > 0)
+    {
         return Err(format!(
-            "{}: 법령 0건인데 단위 {}·인용 {}·왕복 {} 가 있음(지표가 서로 맞지 않음)",
-            label, m.units, m.refs, m.roundtrip_checked
+            "{}: 법령 0건인데 단위 {}·인용 {}·왕복 {}·충돌 후보 {}·해소 쌍 {} 가 있음(지표가 서로 맞지 않음)",
+            label, m.units, m.refs, m.roundtrip_checked, m.conflicts, m.resolved
         ));
     }
     if m.conflicts == 0
-        && (m.quantity_conflicts > 0 || m.definition_conflicts > 0 || m.farkas_conflicts > 0)
+        && (m.quantity_conflicts > 0
+            || m.definition_conflicts > 0
+            || m.farkas_conflicts > 0
+            || m.resolved > 0)
     {
         return Err(format!(
-            "{}: 충돌 후보 0건인데 수치 {}·정의 {}·farkas {} 충돌이 있음(지표가 서로 맞지 않음)",
-            label, m.quantity_conflicts, m.definition_conflicts, m.farkas_conflicts
+            "{}: 충돌 후보 0건인데 수치 {}·정의 {}·farkas {} 충돌·해소 쌍 {} 가 있음(지표가 서로 맞지 않음)",
+            label, m.quantity_conflicts, m.definition_conflicts, m.farkas_conflicts, m.resolved
         ));
     }
     Ok(())
@@ -3447,6 +3458,36 @@ mod tests {
         .unwrap();
         let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
         assert!(check_metrics("law", &m).is_err());
+        // 법령 0건인데 충돌 후보·해소 쌍이 있으면 표로 만들지 않는다(#789 NB-1)
+        fs::remove_file(out.join("law").join("definition_conflicts.jsonl")).unwrap();
+        fs::write(
+            out.join("law").join("coverage.json"),
+            r#"{"units":0,"parsed":0}"#,
+        )
+        .unwrap();
+        fs::write(out.join("law").join("summary.json"), r#"{"laws":0}"#).unwrap();
+        fs::write(out.join("law").join("conflicts.jsonl"), "{\"i\":0}\n").unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        let err = check_metrics("law", &m).unwrap_err();
+        assert!(err.contains("법령 0건"), "{err}");
+        fs::remove_file(out.join("law").join("conflicts.jsonl")).unwrap();
+        fs::write(out.join("law").join("resolved.jsonl"), "{\"i\":0}\n").unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        assert!(check_metrics("law", &m).is_err());
+        // 충돌 후보 0건인데 해소 쌍이 있으면 표로 만들지 않는다(#789 NB-1)
+        fs::write(out.join("law").join("summary.json"), r#"{"laws":3}"#).unwrap();
+        fs::write(
+            out.join("law").join("coverage.json"),
+            r#"{"units":100,"parsed":90}"#,
+        )
+        .unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        let err = check_metrics("law", &m).unwrap_err();
+        assert!(err.contains("충돌 후보 0건"), "{err}");
+        // 양성 대조: 충돌 후보와 해소 쌍이 함께 있으면 통과한다(INV-10)
+        fs::write(out.join("law").join("conflicts.jsonl"), "{\"i\":0}\n").unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        assert!(check_metrics("law", &m).is_ok());
         let _ = fs::remove_dir_all(&root);
     }
 
