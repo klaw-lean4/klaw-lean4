@@ -21223,6 +21223,20 @@ fn main() {
         let err = res_rd.expect_err("raw doc:123 must not hit as valid raw envelope");
         assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
 
+        // 음성 5(raw): context 가 문자열 "false"(truthy) → 히트 금지.
+        let mut raw_ctx_str = clean_raw.clone();
+        raw_ctx_str["context"] = json!("false");
+        let (res_rs, _laws_rs) = run_pack_hit_case(&dir, "raw_ctx_string_false", false, &raw_ctx_str);
+        let err = res_rs.expect_err("raw context:\"false\" string must not hit as raw envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
+        // 음성 6(raw): context 가 JSON true(문맥 표지) → 히트 금지.
+        let mut raw_ctx_true = clean_raw.clone();
+        raw_ctx_true["context"] = json!(true);
+        let (res_rt, _laws_rt) = run_pack_hit_case(&dir, "raw_ctx_true", false, &raw_ctx_true);
+        let err = res_rt.expect_err("raw context:true must not hit as raw envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
