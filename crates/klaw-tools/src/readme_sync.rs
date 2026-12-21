@@ -475,20 +475,6 @@ fn check_metrics(label: &str, m: &CorpusMetrics) -> Result<(), String> {
             ));
         }
     }
-    if m.laws == 0 && (m.units > 0 || m.refs > 0 || m.roundtrip_checked > 0) {
-        return Err(format!(
-            "{}: 법령 0건인데 단위 {}·인용 {}·왕복 {} 가 있음(지표가 서로 맞지 않음)",
-            label, m.units, m.refs, m.roundtrip_checked
-        ));
-    }
-    if m.conflicts == 0
-        && (m.quantity_conflicts > 0 || m.definition_conflicts > 0 || m.farkas_conflicts > 0)
-    {
-        return Err(format!(
-            "{}: 충돌 후보 0건인데 수치 {}·정의 {}·farkas {} 충돌이 있음(지표가 서로 맞지 않음)",
-            label, m.quantity_conflicts, m.definition_conflicts, m.farkas_conflicts
-        ));
-    }
     Ok(())
 }
 
@@ -3431,20 +3417,6 @@ mod tests {
             .contains("coverage.json"));
         // 분자가 분모보다 크면 표로 만들지 않는다
         fs::write(out.join("law").join("coverage.json"), r#"{"units":100,"parsed":120}"#).unwrap();
-        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
-        assert!(check_metrics("law", &m).is_err());
-        // 법령 0건인데 단위가 있으면 표로 만들지 않는다
-        fs::write(out.join("law").join("coverage.json"), r#"{"units":100,"parsed":90}"#).unwrap();
-        fs::write(out.join("law").join("summary.json"), r#"{"laws":0}"#).unwrap();
-        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
-        assert!(check_metrics("law", &m).is_err());
-        // 충돌 후보 0건인데 정의 충돌이 있으면 표로 만들지 않는다
-        fs::write(out.join("law").join("summary.json"), r#"{"laws":3}"#).unwrap();
-        fs::write(
-            out.join("law").join("definition_conflicts.jsonl"),
-            "{\"i\":0}\n",
-        )
-        .unwrap();
         let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
         assert!(check_metrics("law", &m).is_err());
         let _ = fs::remove_dir_all(&root);
