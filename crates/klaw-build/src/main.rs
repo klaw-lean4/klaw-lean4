@@ -19254,6 +19254,44 @@ fn main() {
             );
         }
 
+        // BLK-1 operator contrast: `>`/`>>` before `{` are binary operators when no
+        // unambiguous turbofish closes there; their RHS blocks must be skipped, not registered
+        // as the `if let` body. The block-scoped `helper` reference must still rotate the extract.
+        let blk1_operator_pos_pairs: [(&str, &str); 2] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = 16u32 >> { let f = helper; f() } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = 16u32 >> { let f = helper; f() } { let _ = 1u32; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = 16u32 > { let f = helper; f() } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = 16u32 > { let f = helper; f() } { let _ = 1u32; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_operator_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1: binary > or >> RHS block must not be mistaken for the if-let body: {a}"
+            );
+        }
+        let blk1_operator_neg_pairs: [(&str, &str); 2] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = 16u32 >> { 1u32 } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = 16u32 >> { 1u32 } { let _ = helper; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = 16u32 > { 1u32 } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = 16u32 > { 1u32 } { let _ = helper; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_operator_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 control: helper bound by the real if-let body must remain shadowed: {a}"
+            );
+        }
+
         // BLK-1a/1b 추가 경계(리뷰 6437403874): 전위 RangeTo `..` 뒤 반환형 명시 클로저
         // (`..|| -> T`, `..|x| -> T`) 및 반환형 제네릭 각괄호(`<<` 중첩 경로, 상수 제네릭
         // `{ 1 > 0 }` 내부 `>`) 본문 오인 차단 양성 4쌍 + 음성 대조 3쌍.
@@ -19365,6 +19403,29 @@ fn main() {
             buildsig::extract_fn_normalized(gen_b, &["main_fn"]).unwrap(),
             "generic-param receiver method change must rotate extract"
         );
+        // #1120 nb-1: commas inside a `Fn(...)` bound are nested and must not invent a
+        // `String` generic parameter that hides the external receiver marker.
+        let fn_bound_external = "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn<F: Fn(u32, String)>(s: S, e: String, _f: F) -> usize { s.len() + e.len() }";
+        let fn_bound_out = buildsig::extract_fn_normalized(fn_bound_external, &["main_fn"]).unwrap();
+        assert!(
+            fn_bound_out.contains("helper:fn:len") && fn_bound_out.contains("unresolved:len"),
+            "Fn argument commas must not classify String as a generic parameter: {fn_bound_out}"
+        );
+        // The genuine outer comma after the function-trait arguments still starts a generic
+        // parameter; `T` remains local and its trait method resolves without an unresolved tag.
+        let fn_bound_generic_a = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 1 } } pub fn main_fn<F: Fn(u32, String), T: Tr>(t: T, _f: F) -> usize { t.len() }";
+        let fn_bound_generic_b = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 2 } } pub fn main_fn<F: Fn(u32, String), T: Tr>(t: T, _f: F) -> usize { t.len() }";
+        let fn_bound_generic_out =
+            buildsig::extract_fn_normalized(fn_bound_generic_a, &["main_fn"]).unwrap();
+        assert!(
+            !fn_bound_generic_out.contains("unresolved:len"),
+            "outer generic after Fn arguments must remain a scoped generic: {fn_bound_generic_out}"
+        );
+        assert_ne!(
+            fn_bound_generic_out,
+            buildsig::extract_fn_normalized(fn_bound_generic_b, &["main_fn"]).unwrap(),
+            "outer generic T's local trait method change must rotate extract"
+        );
         // INV-10 음성 대조 3: `self` 수신자는 로컬로 해소되고, 외부 수신자에 같은 이름 자유 함수가
         // 있어도 침묵 끌어오지 않고 unresolved 표식을 남긴다.
         let self_out = buildsig::extract_fn_normalized(
@@ -19389,13 +19450,16 @@ fn main() {
         // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
         // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
         // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
-        let scoped_pos_cases: [&str; 8] = [
+        let scoped_pos_cases: [&str; 10] = [
             // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
             // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let f = |e: String| e.len(); f(String::new()) + e.len() + s.len() }",
             // (c) 다른 함수의 제네릭 매개변수 이름이 `String` 인 경우의 `e: String` 수신자.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn other<String>(x: String) -> usize { 0 } pub fn main_fn(s: S, e: String) -> usize { s.len() + e.len() }",
+            // (d) `break` 뒤와 borrow `&` 뒤의 closure 매개변수는 각각 외부 수신자다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = loop { break |e: String| e.len(); }; s.len() + f(String::new()) }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = &|e: String| e.len(); s.len() + f(String::new()) }",
             // (d) 섀도 충돌: 섀도 이전의 명시 외부 호출 표식이 이후 `let e: S` 로 소실되면 안 된다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { let a = e.len(); let e: S = S; a + e.len() + s.len() }",
             // (e) 분리 스코프에서 `let e: String` 블록과 `let e: S` 블록 공존.
@@ -19415,12 +19479,15 @@ fn main() {
 
         // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
         // 수신자는 표식을 남기지 않는다(스코프 정밀도).
-        let scoped_neg_cases: [&str; 5] = [
+        let scoped_neg_cases: [&str; 7] = [
             // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
             // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let f = |e: S| e.len(); let _ = e; f(S) }",
-            // 괄호 로컬 수신자 `(s).len()` 및 중첩 괄호 로컬 `((s)).len()`·호출 결과 `id((s)).len()` (`s: S`).
+            // `break`/`&` prefix closure params annotated with the local type remain local.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = loop { break |e: S| e.len(); }; s.len() + f(S) }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = &|e: S| e.len(); s.len() + f(S) }",
+            // 괄호 로컬 수신자 `(s).len()` 및 중첩 괄호 `((s)).len()`·호출 결과 `id((s)).len()` (`s: S`).
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { (s).len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { ((s)).len() }",
             // 섀도 이후 로컬 호출만 있으면 표식이 없다.

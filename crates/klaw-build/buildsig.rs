@@ -2228,6 +2228,54 @@ fn tok_ends_operand(t: &RustTok<'_>) -> bool {
     }
 }
 
+/// A trailing `>`/`>>` ends an operand before a control-body brace only when it closes a
+/// confidently recognized turbofish. Otherwise it may be the binary operator whose RHS is a
+/// block (`a > { ... }` or `a >> { ... }`), so skip that block and prefer over-invalidation.
+fn tok_ends_operand_before_block(toks: &[RustTok<'_>], i: usize) -> bool {
+    let Some(t) = toks.get(i) else { return false };
+    if !t.is_punct(">") && !t.is_punct(">>") {
+        return tok_ends_operand(t);
+    }
+
+    let mut angle_depth = if t.is_punct(">>") { 2i32 } else { 1i32 };
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        let n = &toks[j];
+        if n.is_punct("<") {
+            angle_depth -= 1;
+        } else if n.is_punct("<<") {
+            angle_depth -= 2;
+        } else if n.is_punct(">") {
+            angle_depth += 1;
+        } else if n.is_punct(">>") {
+            angle_depth += 2;
+        } else if n.is_punct(";")
+            || n.is_punct("=")
+            || n.is_punct("=>")
+            || n.is_punct("(")
+            || n.is_punct(")")
+            || n.is_punct("[")
+            || n.is_punct("]")
+            || n.is_punct("{")
+            || n.is_punct("}")
+        {
+            return false;
+        } else if !matches!(n.kind, RustTokKind::Ident | RustTokKind::Literal | RustTokKind::Lifetime)
+            && !matches!(n.text, "::" | "," | "&" | "*" | "+" | "!" | "?" | ":")
+        {
+            return false;
+        }
+        if angle_depth == 0 {
+            return j > 0 && toks[j - 1].is_punct("::");
+        }
+        if angle_depth < 0 {
+            return false;
+        }
+    }
+    false
+}
+
 /// 제어식(`if`/`while`/`for`/`match`) 뒤에서 본문(또는 match 갈래) 여는 `{` 를 찾는다.
 ///
 /// #1060 B-2 BLK-1: 스크루티니/iter/조건 식 자체의 블록 식 `{ ... }` 는 본문이 아니다.
@@ -2431,7 +2479,7 @@ fn find_control_block_open(
             }
         }
         if t.is_punct("{") {
-            if k > 0 && tok_ends_operand(&toks[k - 1]) {
+            if k > 0 && tok_ends_operand_before_block(toks, k - 1) {
                 return Some(k);
             }
             // 식 위치의 블록 식(`if { ... }`, `x && { ... }`, `for x in { ... }`, `m! { ... }`,
@@ -2562,7 +2610,7 @@ fn is_closure_param_open(toks: &[RustTok<'_>], i: usize) -> bool {
     }
     matches!(
         toks[i - 1].text,
-        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "[" | ":" | "&&" | "||"
+        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "break" | "[" | ":" | "&&" | "||" | "&"
     )
 }
 
@@ -3318,19 +3366,35 @@ fn index_rust_generic_params(toks: &[RustTok<'_>]) -> Vec<ScopedGenericParam> {
         };
         let mut names: Vec<String> = Vec::new();
         let mut depth = if toks[open].is_punct("<<") { 2 } else { 1 };
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
         j = open + 1;
         let mut expect_name = true;
         while j < toks.len() && depth > 0 {
             let n = &toks[j];
-            if n.is_punct("<") {
+            if n.is_punct("(") {
+                paren += 1;
+            } else if n.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if n.is_punct("[") {
+                bracket += 1;
+            } else if n.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if n.is_punct("{") {
+                brace += 1;
+            } else if n.is_punct("}") {
+                brace = (brace - 1).max(0);
+            }
+            if brace == 0 && n.is_punct("<") {
                 depth += 1;
-            } else if n.is_punct("<<") {
+            } else if brace == 0 && n.is_punct("<<") {
                 depth += 2;
-            } else if n.is_punct(">") {
+            } else if brace == 0 && n.is_punct(">") {
                 depth -= 1;
-            } else if n.is_punct(">>") {
+            } else if brace == 0 && n.is_punct(">>") {
                 depth -= 2;
-            } else if depth == 1 {
+            } else if depth == 1 && paren == 0 && bracket == 0 && brace == 0 {
                 if n.is_punct(",") {
                     expect_name = true;
                 } else if n.is_punct(":") || n.is_punct("=") || n.is_punct("+") {
