@@ -38,7 +38,8 @@ fi
 # v0.1.1's klaw-gov has no --version (exit 2) and workspace version 0.1.0, so
 # no genuine pinned binary can claim 'klaw-gov 0.1.1'; the installer must
 # force-install unconditionally and grant no state a skip.
-tmp=$(mktemp -d)
+tmp=$(mktemp -d) || fail 'mktemp 실패'
+[ -n "$tmp" ] && [ -d "$tmp" ] || fail 'mktemp 가 빈 경로를 냄'
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"
 for dir in "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"; do
