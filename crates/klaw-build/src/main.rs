@@ -20802,11 +20802,13 @@ fn main() {
         let sub_txt_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
         let sub_txt_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
 
-        // 양성 5쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
+        // 양성 7쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
         // (3) lib.rs `#[no_implicit_prelude] pub mod parse_pack;`,
         // (4) lib.rs 루트 텍스트 `macro_rules! println` (mod parse_pack; 앞),
-        // (5) lib.rs 루트 `#[macro_use] pub mod mac` (mod parse_pack; 앞).
-        let pos_crates: [(&str, &str, &str); 5] = [
+        // (5) lib.rs 루트 `#[macro_use] pub mod mac` (mod parse_pack; 앞),
+        // (6) 균형 잡힌 중괄호/괄호/대괄호 형제 아이템 + `pub(crate) mod r#parse_pack;`,
+        // (7) 루트 매크로 섀도 + 균형 잡힌 cfg 게이트 함수 + `pub(crate) mod parse_pack;`.
+        let pos_crates: [(&str, &str, &str); 7] = [
             ("#![no_std]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
             ("#![r#cfg_attr(not(any()), no_std)]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
             ("#[no_implicit_prelude]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
@@ -20817,6 +20819,16 @@ fn main() {
             ),
             (
                 "#[macro_use]\npub mod mac { macro_rules! println { () => { use self::deep_h as helper; }; } }\npub mod parse_pack;\n",
+                sub_txt_v1,
+                sub_txt_v2,
+            ),
+            (
+                "#![no_std]\npub fn ok_braces() -> [u8; 1] { let x = (1u8); [x] }\npub(crate) mod r#parse_pack;\n",
+                sub_glob_v1,
+                sub_glob_v2,
+            ),
+            (
+                "macro_rules! println { () => { use self::deep_h as helper; }; }\n#[cfg(not(any()))]\npub fn balanced_gated() -> (u32, [u32; 2]) { (0, [1, 2]) }\npub(crate) mod parse_pack;\n",
                 sub_txt_v1,
                 sub_txt_v2,
             ),
@@ -20838,15 +20850,27 @@ fn main() {
             );
         }
 
-        // 음성 3쌍: (1) 일반 std `lib.rs`, (2) 상시 거짓 `#![cfg_attr(any(), no_std)]` `lib.rs`,
-        // (3) `lib.rs`의 무관한 함수 블록 내부에만 갇힌 `macro_rules! println` (하위 모듈 비가시).
+        // 음성 5쌍: (1) 일반 std `lib.rs`, (2) 상시 거짓 `#![cfg_attr(any(), no_std)]` `lib.rs`,
+        // (3) `lib.rs`의 무관한 함수 블록 내부에만 갇힌 `macro_rules! println` (하위 모듈 비가시),
+        // (4) 균형 잡힌 `()`/`[]`/`{}` 형제 아이템 + `pub(crate) mod parse_pack;` + `#[cfg(test)]` 블록,
+        // (5) 주석·문자열 리터럴 내부에만 불균형 괄호 문자가 들어 있는 정상 `lib.rs`.
         let sub_std_neg_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 99 } pub fn strip_dynamic_fields() -> usize { #[allow(unused_imports)] use self::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
         let sub_std_neg_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 100 } pub fn strip_dynamic_fields() -> usize { #[allow(unused_imports)] use self::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
-        let neg_crates: [(&str, &str, &str); 3] = [
+        let neg_crates: [(&str, &str, &str); 5] = [
             ("pub mod parse_pack;\n", sub_std_neg_v1, sub_std_neg_v2),
             ("#![cfg_attr(any(), no_std)]\npub mod parse_pack;\n", sub_std_neg_v1, sub_std_neg_v2),
             (
                 "pub fn local_only() { macro_rules! println { () => {}; } println!(); }\npub mod parse_pack;\n",
+                sub_std_neg_v1,
+                sub_std_neg_v2,
+            ),
+            (
+                "#[allow(dead_code)]\npub fn balanced_helper() -> usize { let a = [1usize, (2 + 3)]; a[0] }\npub(crate) mod parse_pack;\n#[cfg(test)]\nmod tests { #[allow(dead_code)] fn check() { let _ = (1, [2]); } }\n",
+                sub_std_neg_v1,
+                sub_std_neg_v2,
+            ),
+            (
+                "//! doc comment with unbalanced { ( [ chars\npub const BRACE_STR: &str = \"unbalanced } ] ) {\";\npub mod parse_pack;\n",
                 sub_std_neg_v1,
                 sub_std_neg_v2,
             ),
@@ -20863,22 +20887,64 @@ fn main() {
             );
         }
 
-        // fail-closed(INV-03): 깨진 `lib.rs` 토큰화 오류는 침묵 통과 없이 Err 를 반환한다.
-        let mut broken_lib = test_pack_sources(sub_std_neg_v1);
-        broken_lib.lib_rs = "pub mod parse_pack; const X: &str = \"unterminated";
-        assert!(
-            buildsig::compute_stage_base_sigs(
-                lock,
-                root_toml,
-                "",
-                TEST_CARGO_LOCK,
-                &broken_lib,
-                main_rs,
-                "pipe",
-            )
-            .is_err(),
-            "malformed lib.rs must fail closed"
+        // 음성 보강: 정상 `lib.rs` 에 주석·`#[cfg(test)]` 만 추가해도 단계 서명은 불변이고 오거부(Err)하지 않는다.
+        let lib_clean = "pub mod parse_pack;\n";
+        let lib_nonsem = "//! extra doc { [\n#[cfg(test)]\nmod t { #[allow(dead_code)] fn x() { let _ = [1, (2)]; } }\npub mod parse_pack;\n";
+        assert_valid_crate(idx, lib_clean, sub_std_neg_v1);
+        assert_valid_crate(idx + 1, lib_nonsem, sub_std_neg_v1);
+        assert_eq!(
+            compute_sig(lib_clean, sub_std_neg_v1),
+            compute_sig(lib_nonsem, sub_std_neg_v1),
+            "comment/cfg(test)-only edits in valid parent lib.rs must leave stage sigs unchanged"
         );
+
+        // fail-closed(INV-03, #1140 BLK-B B2 / validNB-1): 어휘 손상뿐 아니라 구분자 불균형 및
+        // 기대 하위 모듈 선언(`mod parse_pack;`) 부재 시 헬퍼와 단계 서명 모두 침묵 통과 없이 Err 를 반환한다.
+        let pack_fn_names = [
+            "strip_dynamic_fields",
+            "inject_file_and_future_flags",
+            "remove_key_preserve_order",
+            "ascii_decimal_digits",
+        ];
+        let damaged_or_missing_libs: [&str; 11] = [
+            "pub mod parse_pack; const X: &str = \"unterminated",
+            "pub mod parse_pack; }\n",
+            "pub mod wrapper { pub mod parse_pack;\n",
+            "pub fn broken( { } pub mod parse_pack;\n",
+            "#[allow(dead_code] pub mod parse_pack;\n",
+            "pub fn cross() { let _ = ([1, 2)]); } pub mod parse_pack;\n",
+            "#[cfg(test)] mod broken_test { pub mod parse_pack;\n",
+            "//! empty except comment\n",
+            "pub mod conv;\npub mod pyjson;\n",
+            "pub mod parse_pack {}\n",
+            "#[cfg(test)]\npub mod parse_pack;\n",
+        ];
+        for bad_lib in damaged_or_missing_libs {
+            assert!(
+                buildsig::extract_fn_normalized_with_parent(
+                    sub_std_neg_v1,
+                    &pack_fn_names,
+                    Some((bad_lib, "parse_pack")),
+                )
+                .is_err(),
+                "helper extract_fn_normalized_with_parent must fail closed on damaged/mismatched lib.rs:\n{bad_lib}"
+            );
+            let mut broken_lib = test_pack_sources(sub_std_neg_v1);
+            broken_lib.lib_rs = bad_lib;
+            assert!(
+                buildsig::compute_stage_base_sigs(
+                    lock,
+                    root_toml,
+                    "",
+                    TEST_CARGO_LOCK,
+                    &broken_lib,
+                    main_rs,
+                    "pipe",
+                )
+                .is_err(),
+                "compute_stage_base_sigs must fail closed on damaged/mismatched lib.rs:\n{bad_lib}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

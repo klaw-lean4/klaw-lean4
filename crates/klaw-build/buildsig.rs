@@ -2229,23 +2229,66 @@ fn is_ancestor_block_scope(
     }
 }
 
+fn validate_rust_delimiter_balance(toks: &[RustTok<'_>], label: &str) -> Result<(), String> {
+    let mut stack: Vec<&'static str> = Vec::new();
+    for t in toks {
+        if t.kind != RustTokKind::Punct {
+            continue;
+        }
+        match t.text {
+            "(" => stack.push(")"),
+            "[" => stack.push("]"),
+            "{" => stack.push("}"),
+            ")" | "]" | "}" => {
+                if stack.pop() != Some(t.text) {
+                    return Err(format!(
+                        "{label} 구분자 `{}` 불균형 (fail-closed)",
+                        t.text
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(expected) = stack.last() {
+        return Err(format!(
+            "{label} 닫히지 않은 구분자(기대: `{expected}`) 불균형 (fail-closed)"
+        ));
+    }
+    Ok(())
+}
+
 fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<ParentCrateEnv, String> {
+    if submod_name.trim().is_empty() {
+        return Err("상위 모듈의 대상 하위 모듈 이름이 비어 있습니다 (fail-closed)".to_string());
+    }
     let raw_toks = tokenize_rust(parent_src)
         .map_err(|m| format!("상위 모듈 Rust 토큰화 실패: {m}"))?;
+    validate_rust_delimiter_balance(&raw_toks, "상위 모듈")?;
     let toks = strip_cfg_test_items(&raw_toks);
-    if toks.is_empty() {
-        return Ok(ParentCrateEnv::default());
-    }
+    validate_rust_delimiter_balance(&toks, "상위 모듈(cfg(test) 제거 후)")?;
     let no_prelude_env = has_no_prelude_env_attr(&toks);
     let parent_idx = index_std_macro_shadows_with_env(&toks, &ParentCrateEnv::default());
     let mut submod_sites: Vec<(usize, usize)> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     for (i, t) in toks.iter().enumerate() {
         if t.is_punct("{") {
             stack.push(i);
         } else if t.is_punct("}") {
             stack.pop();
-        } else if t.is_ident("mod")
+        } else if t.is_punct("(") {
+            paren_depth += 1;
+        } else if t.is_punct(")") {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if t.is_punct("[") {
+            bracket_depth += 1;
+        } else if t.is_punct("]") {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if paren_depth == 0
+            && bracket_depth == 0
+            && t.is_ident("mod")
             && toks
                 .get(i + 1)
                 .is_some_and(|n| n.kind == RustTokKind::Ident && n.name() == submod_name)
@@ -2254,19 +2297,20 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
             submod_sites.push((i, stack.last().copied().unwrap_or(usize::MAX)));
         }
     }
+    if submod_sites.is_empty() {
+        return Err(format!(
+            "상위 모듈에서 `mod {submod_name};` 선언을 찾지 못했습니다 (fail-closed)"
+        ));
+    }
     let mut textual_shadows: Vec<Option<String>> = Vec::new();
     let mut has_unbounded_macro_use = false;
     for s in &parent_idx.shadows {
         if !s.textual {
             continue;
         }
-        let visible_to_submod = if submod_sites.is_empty() {
-            s.scope == usize::MAX
-        } else {
-            submod_sites.iter().any(|&(mod_pos, mod_scope)| {
-                s.pos < mod_pos && is_ancestor_block_scope(&parent_idx.block_parent, mod_scope, s.scope)
-            })
-        };
+        let visible_to_submod = submod_sites.iter().any(|&(mod_pos, mod_scope)| {
+            s.pos < mod_pos && is_ancestor_block_scope(&parent_idx.block_parent, mod_scope, s.scope)
+        });
         if visible_to_submod {
             if s.name.is_none() {
                 has_unbounded_macro_use = true;
