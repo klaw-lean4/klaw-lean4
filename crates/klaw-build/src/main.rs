@@ -20598,9 +20598,10 @@ fn main() {
     #[test]
     fn inv10_1140_nb1_no_std_glob_localization() {
         use super::buildsig;
-        // #1140 NB-1: 비표준 글로브 매크로 섀도잉을 `#![no_std]`(조건부 cfg_attr 포함)
-        // 환경으로 국소화한다. 일반 `std` 크레이트의 `use super::*;` + `println!`은
-        // 과잉무효화를 만들지 않아야 하고(음성 대조), `#![no_std]` 환경의 글로브
+        // #1140 NB-1·BLK-1: 비표준 글로브 매크로 섀도잉을 `#![no_std]`·`#[no_implicit_prelude]`
+        // (모듈 단위 외부 속성·조건부 cfg_attr 포함) 환경으로 국소화한다. 일반 `std`
+        // 크레이트의 `use super::*;` + `println!`과 명백히 거짓인 `cfg_attr(any(), ...)`는
+        // 과잉무효화를 만들지 않아야 하고(음성 대조), 프렐류드 부재 환경의 글로브
         // 그림자 탐지는 유지해야 한다(양성 대조). 전부 rustc 유효 Rust 입력이다.
         let dir = mk_temp_dir("inv10_1140_nb1_no_std_glob");
         let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
@@ -20627,10 +20628,11 @@ fn main() {
             );
         };
 
-        // 음성 대조 3쌍: 일반 std 크레이트의 비표준 글로브 수입(모듈·함수 스코프,
-        // 크레이트 내부 속성 동반 포함)과 `println!`이 함께 있어도 무관한 `helper` 변경에
+        // 음성 대조 6쌍: 일반 std 크레이트의 비표준 글로브 수입(모듈·함수 스코프,
+        // 크레이트 내부 속성 동반 포함)과 `println!`이 함께 있어도, 또는 조건이 상시
+        // 거짓인 `cfg_attr(any(), ...)` 속성이 있어도 무관한 `helper` 변경에
         // 서명이 회전하지 않는다(NB-1).
-        let neg_pairs: [(&str, &str); 3] = [
+        let neg_pairs: [(&str, &str); 6] = [
             (
                 "pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
                 "pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
@@ -20642,6 +20644,20 @@ fn main() {
             (
                 "#![allow(dead_code)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
                 "#![allow(dead_code)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+            // #1140 NB-1: 조건이 상시 거짓인 `cfg_attr(any(), ...)`는 프렐류드 부재가
+            // 아니므로 비표준 글로브 + `println!`을 과잉무효화하지 않는다(내부·외부 속성).
+            (
+                "#![cfg_attr(any(), no_std)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "#![cfg_attr(any(), no_std)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+            (
+                "#![cfg_attr(any(), no_implicit_prelude)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "#![cfg_attr(any(), no_implicit_prelude)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+            (
+                "pub mod inner { pub fn real() -> u32 { 1 } } #[cfg_attr(any(), no_implicit_prelude)] pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "pub mod inner { pub fn real() -> u32 { 1 } } #[cfg_attr(any(), no_implicit_prelude)] pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
             ),
         ];
         let mut snippet_idx = 0usize;
@@ -20656,9 +20672,10 @@ fn main() {
             );
         }
 
-        // 양성 대조 3쌍: `#![no_std]`, 조건부 `#![cfg_attr(..., no_std)]`,
-        // `#![no_implicit_prelude]` 환경의 글로브 매크로 섀도잉 탐지는 유지한다.
-        let pos_pairs: [(&str, &str); 3] = [
+        // 양성 대조 5쌍: `#![no_std]`, 조건부 `#![cfg_attr(..., no_std)]`,
+        // `#![no_implicit_prelude]` 환경과 모듈 외부 속성 `#[no_implicit_prelude]`·
+        // `#[cfg_attr(not(any()), no_implicit_prelude)]` 아래의 글로브 매크로 섀도잉 탐지는 유지한다.
+        let pos_pairs: [(&str, &str); 5] = [
             (
                 "#![no_std] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
                 "#![no_std] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
@@ -20670,6 +20687,16 @@ fn main() {
             (
                 "#![no_implicit_prelude] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
                 "#![no_implicit_prelude] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+            ),
+            // #1140 BLK-1: 모듈 외부 속성 `#[no_implicit_prelude]`와 조건부
+            // `#[cfg_attr(not(any()), no_implicit_prelude)]` 아래의 글로브 매크로 섀도잉.
+            (
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[no_implicit_prelude] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 1 }",
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[no_implicit_prelude] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 2 }",
+            ),
+            (
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[cfg_attr(not(any()), no_implicit_prelude)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 1 }",
+                "pub mod mac { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } #[cfg_attr(not(any()), no_implicit_prelude)] pub mod m { pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::mac::*; println!(); helper() } } pub fn deep_h() -> u32 { 2 }",
             ),
         ];
         for (a, b) in pos_pairs {

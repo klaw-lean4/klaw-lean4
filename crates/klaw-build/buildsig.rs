@@ -1987,39 +1987,150 @@ fn use_bound_name(toks: &[RustTok<'_>], idx: usize) -> bool {
     next_is_end && prev_is_seg_start
 }
 
-/// 크레이트·모듈 내부 속성에 `no_std`(조건부 `#![cfg_attr(..., no_std)]` 포함) 또는
-/// `no_implicit_prelude`가 있는지 보수적으로 본다. 일반 `std` 프렐류드가 있는
-/// 크레이트에서는 비표준 글로브 수입이 표준 프렐류드 매크로와 동명이면
-/// `E0659: ambiguous`로 컴파일 자체가 무효이므로, 글로브 매크로 섀도잉은
-/// 프렐류드가 없는 환경에서만 성립한다(#1140 NB-1, INV-06).
-fn has_no_std_inner_attr(toks: &[RustTok<'_>]) -> bool {
-    let mut i = 0usize;
-    while i + 2 < toks.len() {
-        if toks[i].is_punct("#") && toks[i + 1].is_punct("!") && toks[i + 2].is_punct("[") {
-            let mut depth = 0i32;
-            let mut close = None;
-            let mut k = i + 2;
-            while k < toks.len() {
-                if toks[k].is_punct("[") {
-                    depth += 1;
-                } else if toks[k].is_punct("]") {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(k);
-                        break;
-                    }
-                }
-                k += 1;
+/// cfg predicate 토큰이 명백히 거짓인지 보수적으로 판정한다(예: `false`, 빈 `any()`,
+/// 모든 인자가 명백히 거짓인 `any(...)`, 하나 이상의 인자가 명백히 거짓인 `all(...)`).
+/// `feature = "..."` 처럼 확정할 수 없는 조건은 거짓으로 단정하지 않고 `false`를 돌려준다.
+fn cfg_pred_is_clearly_false(toks: &[RustTok<'_>]) -> bool {
+    if toks.len() == 1 && toks[0].is_ident("false") {
+        return true;
+    }
+    if toks.len() < 3
+        || toks[0].kind != RustTokKind::Ident
+        || !toks[1].is_punct("(")
+        || !toks[toks.len() - 1].is_punct(")")
+    {
+        return false;
+    }
+    // `name(...)` 하나가 슬라이스 전체여야 한다(뒤에 다른 토큰이 붙은 형태 배제).
+    let mut depth = 0i32;
+    let mut balanced_to_end = false;
+    for (idx, t) in toks.iter().enumerate().skip(1) {
+        if t.is_punct("(") {
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth -= 1;
+            if depth == 0 {
+                balanced_to_end = idx == toks.len() - 1;
+                break;
             }
-            if let Some(close) = close {
-                if toks[i + 3..close].iter().any(|t| {
-                    t.kind == RustTokKind::Ident
-                        && matches!(t.name(), "no_std" | "no_implicit_prelude")
-                }) {
-                    return true;
+        }
+    }
+    if !balanced_to_end {
+        return false;
+    }
+    let inner = &toks[2..toks.len() - 1];
+    // 최상위 `,` 로 인자를 나눈다.
+    let mut args: Vec<&[RustTok<'_>]> = Vec::new();
+    let mut pdepth = 0i32;
+    let mut seg = 0usize;
+    for (idx, t) in inner.iter().enumerate() {
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            pdepth += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            pdepth = (pdepth - 1).max(0);
+        } else if pdepth == 0 && t.is_punct(",") {
+            args.push(&inner[seg..idx]);
+            seg = idx + 1;
+        }
+    }
+    if seg < inner.len() {
+        args.push(&inner[seg..]);
+    }
+    match toks[0].name() {
+        "any" => args.iter().all(|a| cfg_pred_is_clearly_false(a)),
+        "all" => args.iter().any(|a| cfg_pred_is_clearly_false(a)),
+        _ => false,
+    }
+}
+
+/// 속성 대괄호 안 내용(`#[...]`·`#![...]`의 `[...]` 내부)이 `no_std` 또는
+/// `no_implicit_prelude`를 활성화할 수 있는지 보수적으로 판정한다.
+/// - 직접 속성(`no_std`, `no_implicit_prelude`): 활성.
+/// - `cfg_attr(조건, 속성...)`: 조건이 명백히 거짓(예: `any()`)이면 제외하고, 그 밖의
+///   조건(확정 불가능한 `feature = ...` 포함)은 fail-closed로 인자 속성에서
+///   `no_std`/`no_implicit_prelude` 식별자가 보이면 활성으로 본다.
+/// 문자열 리터럴(`doc = "no_std"`)은 식별자가 아니므로 잡지 않는다.
+fn attr_implies_no_prelude(inner: &[RustTok<'_>]) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    if inner[0].kind == RustTokKind::Ident
+        && matches!(inner[0].name(), "no_std" | "no_implicit_prelude")
+    {
+        return true;
+    }
+    if !(inner[0].is_ident("cfg_attr")
+        && inner.get(1).is_some_and(|t| t.is_punct("("))
+        && inner.last().is_some_and(|t| t.is_punct(")")))
+    {
+        return false;
+    }
+    let body = &inner[2..inner.len() - 1];
+    let mut depth = 0i32;
+    let mut comma = None;
+    for (idx, t) in body.iter().enumerate() {
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            depth += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            depth = (depth - 1).max(0);
+        } else if depth == 0 && t.is_punct(",") {
+            comma = Some(idx);
+            break;
+        }
+    }
+    let Some(comma) = comma else {
+        return false;
+    };
+    if cfg_pred_is_clearly_false(&body[..comma]) {
+        return false;
+    }
+    body[comma + 1..].iter().any(|t| {
+        t.kind == RustTokKind::Ident && matches!(t.name(), "no_std" | "no_implicit_prelude")
+    })
+}
+
+/// 크레이트·모듈·아이템에 붙은 내부(`#![...]`)·외부(`#[...]`) 속성 중
+/// `no_std` 또는 `no_implicit_prelude`를 활성화할 수 있는 것이 있는지 보수적으로 본다.
+/// `#[no_implicit_prelude] pub mod m`·`#[cfg_attr(not(any()), no_implicit_prelude)] pub mod m`
+/// 처럼 프렐류드 부재가 모듈 단위로도 성립하므로 외부 속성까지 확인한다(#1140 BLK-1).
+/// 반면 조건이 명백히 거짓인 `#![cfg_attr(any(), no_std)]`은 프렐류드 부재 환경이
+/// 아니므로 제외한다(#1140 NB-1). 일반 `std` 프렐류드가 있는 크레이트에서는 비표준
+/// 글로브 수입이 표준 프렐류드 매크로와 동명이면 `E0659: ambiguous`로 컴파일 자체가
+/// 무효이므로, 글로브 매크로 섀도잉은 프렐류드가 없는 환경에서만 성립한다(INV-06).
+/// 속성 하나라도 걸리면 크레이트 전체를 프렐류드 부재 후보로 보는 과잉무효화 방향의
+/// 보수적 판정이다.
+fn has_no_prelude_env_attr(toks: &[RustTok<'_>]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < toks.len() {
+        if toks[i].is_punct("#") {
+            let open = if toks.get(i + 1).is_some_and(|t| t.is_punct("!")) {
+                i + 2
+            } else {
+                i + 1
+            };
+            if toks.get(open).is_some_and(|t| t.is_punct("[")) {
+                let mut depth = 0i32;
+                let mut close = None;
+                let mut k = open;
+                while k < toks.len() {
+                    if toks[k].is_punct("[") {
+                        depth += 1;
+                    } else if toks[k].is_punct("]") {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(k);
+                            break;
+                        }
+                    }
+                    k += 1;
                 }
-                i = close + 1;
-                continue;
+                if let Some(close) = close {
+                    if attr_implies_no_prelude(&toks[open + 1..close]) {
+                        return true;
+                    }
+                    i = close + 1;
+                    continue;
+                }
             }
         }
         i += 1;
@@ -2033,7 +2144,7 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
         block_parent: BTreeMap::new(),
         local_std_roots: std::collections::BTreeSet::new(),
     };
-    let no_std_env = has_no_std_inner_attr(toks);
+    let no_std_env = has_no_prelude_env_attr(toks);
     let mut stack: Vec<usize> = Vec::new();
     // `use std::println;` 후보 섀도잉. 로컬 `mod std`·`use ... as std`가
     // 파일 어디에든 있으면(도입 순서 무관) 그 수입은 표준 라이브러리가 아니라
@@ -2304,10 +2415,10 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
                 }
                 if !std_rooted {
                     if has_glob && no_std_env {
-                        // `#![no_std]`(조건부 `#![cfg_attr(..., no_std)]` 포함) 환경에서는
+                        // `#![no_std]`·`#[no_implicit_prelude]`(모듈 외부 속성 포함) 환경에서는
                         // `use crate::m::*; println!();` 글로브 수입이 표준 프렐류드 충돌 없이
                         // 유효 Rust로 컴파일되어 동명 매크로를 가리므로 비표준 글로브가 있는
-                        // 스코프는 fail-closed로 기록한다(#1140 BLK-2). 일반 `std` 크레이트의
+                        // 스코프는 fail-closed로 기록한다(#1140 BLK-1·BLK-2). 일반 `std` 크레이트의
                         // 비표준 글로브는 프렐류드 매크로와 만나면 컴파일 무효이므로 기록하지
                         // 않는다(#1140 NB-1).
                         out.shadows.push(StdMacroShadow {
