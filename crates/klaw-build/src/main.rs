@@ -22532,6 +22532,147 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1143_blk1_blk2_extern_self_rebind_and_uncertain_glob() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1143_blk");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("r1143_blk_case_{idx}.rs"));
+            let rmeta = dir.join(format!("libr1143_blk_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성 대조 6쌍: BLK-1(req: extern crate self 재결박 별칭·글로브·모듈별칭·r#std)
+        // + BLK-2(`pub(in)` 불확실 글로브 + 바깥 로컬 use 별칭).
+        let pos_pairs: [(&str, &str); 6] = [
+            // 1. BLK-1: `#![no_std] extern crate self as r#std;` 재결박 + 선행 :: 별칭.
+            (
+                "#![no_std] extern crate self as r#std; pub mod mem { pub fn size_of() -> u32 { 1 } } pub fn main_fn() -> u32 { use ::r#std::mem::size_of as h; h() }",
+                "#![no_std] extern crate self as r#std; pub mod mem { pub fn size_of() -> u32 { 2 } } pub fn main_fn() -> u32 { use ::r#std::mem::size_of as h; h() }",
+            ),
+            // 2. BLK-1: `extern crate self as std;` 재결박 하 `use ::std::mem::size_of;` 별칭 소비.
+            (
+                "extern crate self as std; pub mod mem { pub fn size_of() -> u32 { 1 } } pub fn main_fn() -> u32 { use ::std::mem::size_of; size_of() }",
+                "extern crate self as std; pub mod mem { pub fn size_of() -> u32 { 2 } } pub fn main_fn() -> u32 { use ::std::mem::size_of; size_of() }",
+            ),
+            // 3. BLK-1: `use ::myroot::sub::*` 글로브로 이름 변경 재수출 소비.
+            (
+                "extern crate self as myroot; pub fn real_target() -> u32 { 1 } pub mod sub { pub use crate::real_target as helper; } pub fn main_fn() -> u32 { use ::myroot::sub::*; helper() }",
+                "extern crate self as myroot; pub fn real_target() -> u32 { 2 } pub mod sub { pub use crate::real_target as helper; } pub fn main_fn() -> u32 { use ::myroot::sub::*; helper() }",
+            ),
+            // 4. BLK-1: `use ::myroot::sub as s; s::real_target()` 모듈 별칭 자격 경로.
+            (
+                "extern crate self as myroot; pub mod sub { pub fn real_target() -> u32 { 1 } } pub fn main_fn() -> u32 { use ::myroot::sub as s; s::real_target() }",
+                "extern crate self as myroot; pub mod sub { pub fn real_target() -> u32 { 2 } } pub fn main_fn() -> u32 { use ::myroot::sub as s; s::real_target() }",
+            ),
+            // 5. BLK-1: `extern crate self as std;` 재결박 + `use ::std::mem as m; m::size_of()` +
+            //    명시/글로브 재수출 체인(`crate::real::*` → `deep_h as size_of`).
+            (
+                "extern crate self as std; pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as size_of; } pub mod mem { pub use crate::real::*; } pub fn main_fn() -> u32 { use ::std::mem as m; m::size_of() }",
+                "extern crate self as std; pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as size_of; } pub mod mem { pub use crate::real::*; } pub fn main_fn() -> u32 { use ::std::mem as m; m::size_of() }",
+            ),
+            // 6. BLK-2: `pub(in crate::anc)` 불확실 글로브가 `m::helper` 를 가릴 수 있음에도
+            //    바깥 로컬 `use crate::other_h as helper;` 가 plain 후보를 억제하던 과소무효화.
+            (
+                "pub fn other_h() -> u32 { 9 } pub mod anc { pub mod m { pub(in crate::anc) fn helper() -> u32 { 1 } } pub mod caller { use crate::other_h as helper; pub fn main_fn() -> u32 { use crate::anc::m::*; helper() } } }",
+                "pub fn other_h() -> u32 { 9 } pub mod anc { pub mod m { pub(in crate::anc) fn helper() -> u32 { 2 } } pub mod caller { use crate::other_h as helper; pub fn main_fn() -> u32 { use crate::anc::m::*; helper() } } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "#1143 BLK-1/BLK-2 under-invalidation regression: {a}"
+            );
+        }
+
+        // 음성 대조 4쌍: 재결박 없는 진짜 외부 `::std` 경로·로컬 사용 별칭만 있는 확정 값·
+        // `mod r#std` 로컬 차폐만 있는 경우는 무관한 동명 정의 변경에 회전하지 않는다.
+        let neg_pairs: [(&str, &str); 4] = [
+            // 1. BLK-1 negative: 재결박 없는 선행 `::std` 별칭은 dead 로컬 `size_of` 변경에 비회전.
+            (
+                "#[allow(dead_code)] fn size_of() -> usize { 1 } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u8>() }",
+                "#[allow(dead_code)] fn size_of() -> usize { 2 } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u8>() }",
+            ),
+            // 2. BLK-1 negative: 재결박 없는 선행 `::std::mem::size_of::<u32>()` 자격 경로는 로컬 `mod std`·`fn size_of` 를 억제한다.
+            (
+                "#[allow(dead_code)] fn size_of() -> usize { 1 } pub mod std { pub mod mem { #[allow(dead_code)] pub fn size_of() -> usize { 1 } } } pub fn main_fn() -> usize { ::std::mem::size_of::<u32>() }",
+                "#[allow(dead_code)] fn size_of() -> usize { 2 } pub mod std { pub mod mem { #[allow(dead_code)] pub fn size_of() -> usize { 2 } } } pub fn main_fn() -> usize { ::std::mem::size_of::<u32>() }",
+            ),
+            // 3. BLK-2 negative: 불확실 글로브 없이 확정적 `use crate::other_h as helper;` 만 있을 때
+            //    미사용 동명 `helper` 본문 변경은 회전하지 않는다.
+            (
+                "#[allow(dead_code)] pub fn helper() -> u32 { 1 } pub fn other_h() -> u32 { 9 } pub fn main_fn() -> u32 { use crate::other_h as helper; helper() }",
+                "#[allow(dead_code)] pub fn helper() -> u32 { 2 } pub fn other_h() -> u32 { 9 } pub fn main_fn() -> u32 { use crate::other_h as helper; helper() }",
+            ),
+            // 4. BLK-1 negative: 로컬 `mod r#std` 차폐만 있고 extern crate 재결박이 없으면 선행 `::std` 는 외부로 남는다.
+            (
+                "pub mod r#std { pub mod mem { pub trait size_of {} } } #[allow(dead_code)] fn size_of() -> usize { 1 } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u8>() }",
+                "pub mod r#std { pub mod mem { pub trait size_of {} } } #[allow(dead_code)] fn size_of() -> usize { 2 } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u8>() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "#1143 BLK-1/BLK-2 negative contrast must not rotate: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1143_validnb2_no_duplicate_too_many_arguments_attrs() {
+        let src = include_str!("../buildsig.rs");
+        let lines: Vec<&str> = src.lines().collect();
+        for fn_name in [
+            "fn resolve_item_in_inline_mod<'a>(",
+            "fn follow_reexported_alias<'a>(",
+        ] {
+            let fn_line = lines
+                .iter()
+                .position(|l| l.starts_with(fn_name))
+                .unwrap_or_else(|| panic!("{fn_name} must exist in buildsig.rs"));
+            let mut attr_count = 0usize;
+            let mut i = fn_line;
+            while i > 0 && lines[i - 1].trim_start().starts_with("#[") {
+                if lines[i - 1].trim() == "#[allow(clippy::too_many_arguments)]" {
+                    attr_count += 1;
+                }
+                i -= 1;
+            }
+            assert_eq!(
+                attr_count, 1,
+                "{fn_name} must have exactly one #[allow(clippy::too_many_arguments)] attribute (got {attr_count})"
+            );
+        }
+    }
+
+    #[test]
     fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_1087_dual_ns");

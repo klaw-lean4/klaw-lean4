@@ -2231,8 +2231,12 @@ struct RustUseIndex {
     /// 본문을 알 수 없는 외부 매크로 스코프가 유입됐는지 여부(#1140 BLK-B).
     has_unbounded_macro_use: bool,
     /// `[pub] extern crate foo [as bar];` 로 extern prelude 에 등록된 이름 집합
-    /// (선행 `::name::...` 로컬 재결박 판별용, #1143 이식).
+    /// (선행 `::name::...` 재결박 판별용, #1143 이식). `extern crate self as name;` 도 포함한다.
     extern_crate_bindings: std::collections::BTreeSet<String>,
+    /// `extern crate self as name;` 로 현재 크레이트 루트에 재결박된 이름 집합(#1143 BLK-1).
+    /// 이 이름으로 시작하는 선행 `::` 경로만 `crate` 기준 경로로 리베이스한다. 진짜 외부 crate
+    /// 바인딩(`extern crate std;`, `extern crate foo as bar;`)은 리베이스하지 않고 보존한다.
+    extern_crate_self_bindings: std::collections::BTreeSet<String>,
     /// 모듈·블록 아이템/문장 경계 매크로 호출 목록(#1143 이식).
     item_macro_calls: Vec<ItemMacroCall>,
     /// 로컬 `macro_rules!` 정의 본문 요약(매크로 이름별 합집합, #1143 이식).
@@ -4141,7 +4145,6 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                 || toks[i - 1].is_punct("]"))
         {
             let scope = scope_stack.last().map(|&(s, _)| s).unwrap_or(usize::MAX);
-            let vis = extract_item_vis(toks, rust_item_start(toks, i), i);
             let tree_start = i + 1;
             let mut k = tree_start;
             let mut brace = 0i32;
@@ -4193,6 +4196,11 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                     if toks[i + 4].text != "_" {
                         let bname = toks[i + 4].name().to_string();
                         out.extern_crate_bindings.insert(bname.clone());
+                        // `extern crate self as name;` 만 현재 크레이트 루트로 리베이스되는
+                        // 재결박이다. `extern crate foo as bar;` 는 진짜 외부 crate 바인딩이다(#1143 BLK-1).
+                        if toks[i + 2].is_ident("self") {
+                            out.extern_crate_self_bindings.insert(bname.clone());
+                        }
                         out.non_value_bindings.push((scope, vis, bname));
                     }
                     i += 6;
@@ -4657,9 +4665,15 @@ fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, cand_scop
         if cur == cand_scope {
             return true;
         }
-        cur = scopes.enclosing_mod[cur];
+        if cur == usize::MAX {
+            return false;
+        }
+        let next = scopes.enclosing_mod[cur];
+        if next == cur {
+            return false;
+        }
+        cur = next;
     }
-    false
 }
 
 /// `decl_mod` 에 선언된 가시성 `vis` 항목이 `viewer_mod` 에 노출될 가능성이 있는지 판정한다.
@@ -4842,15 +4856,19 @@ fn resolve_child_mod_in_scope(
             for ut in cands.iter().filter(|cand| {
                 cand.scope == cur && vis_may_expose(cand.vis, scopes, cur_decl_mod, viewer_mod)
             }) {
-                if ut.leading_colon {
-                    continue;
-                }
-                let ut_ptr = std::ptr::from_ref(ut) as usize;
                 let mut end = ut.roots.len();
                 while end > 0 && ut.roots[end - 1] == "self" {
                     end -= 1;
                 }
                 let eff = &ut.roots[..end];
+                // 선행 `::` 별칭은 외부 crate 모듈이라 로컬 모듈로 따라가지 않는다.
+                // 단 `extern crate self as name;` 재결박 별칭은 `crate` 루트로 리베이스해
+                // 로컬 모듈 후보로 해소한다(#1143 BLK-1).
+                let rebased = rebase_extern_self_path(use_index, ut.leading_colon, eff);
+                if ut.leading_colon && rebased.is_none() {
+                    continue;
+                }
+                let ut_ptr = std::ptr::from_ref(ut) as usize;
                 // `use self as me;` 처럼 말미 `self` 제거 뒤 경로가 비는 별칭도 현재 스코프 모듈을
                 // 가리키므로 버리지 않는다(`eff == []` → `scope_mod(ut.scope)` 해소, #1087 ADV-A1~A3).
                 if !ut.roots.is_empty() && active_alias_ptrs.insert(ut_ptr) {
@@ -4858,7 +4876,7 @@ fn resolve_child_mod_in_scope(
                         scopes,
                         use_index,
                         ut.scope,
-                        eff,
+                        rebased.as_deref().unwrap_or(eff),
                         active_alias_ptrs,
                         active_mod_lookups,
                     );
@@ -4878,15 +4896,16 @@ fn resolve_child_mod_in_scope(
             continue;
         }
         for g in &use_index.scoped_globs {
+            let rebased = rebase_extern_self_path(use_index, g.leading_colon, &g.path);
             if g.scope == cur
-                && !g.leading_colon
+                && (!g.leading_colon || rebased.is_some())
                 && vis_may_expose(g.vis, scopes, cur_decl_mod, viewer_mod)
             {
                 let (gms, g_truncated) = resolve_inline_mod_path_inner(
                     scopes,
                     use_index,
                     g.scope,
-                    &g.path,
+                    rebased.as_deref().unwrap_or(&g.path),
                     active_alias_ptrs,
                     active_mod_lookups,
                 );
@@ -5118,6 +5137,33 @@ fn first_seg_may_be_locally_shadowed(
     false
 }
 
+/// 선행 `::` 경로의 첫 세그먼트가 `extern crate self as name;` 재결박이면 현재 크레이트 루트
+/// 기준 경로 `["crate", ...나머지]` 로 리베이스한다(#1143 BLK-1).
+/// `crate` 접두는 `resolve_inline_mod_path_inner` 가 크레이트 루트(`usize::MAX`)로 해소하며,
+/// 첫 세그먼트에 블록 로컬 별칭 후보를 적용하지 않게 한다. 진짜 외부 crate 바인딩
+/// (`extern crate std;`, `extern crate foo as bar;` 등)은 리베이스하지 않는다.
+fn rebase_extern_self_path(
+    use_index: &RustUseIndex,
+    leading_colon: bool,
+    segs: &[String],
+) -> Option<Vec<String>> {
+    if !leading_colon || segs.is_empty() || !use_index.extern_crate_self_bindings.contains(&segs[0])
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(segs.len());
+    out.push("crate".to_string());
+    out.extend(segs[1..].iter().cloned());
+    Some(out)
+}
+
+/// 선행 `::` 경로의 첫 세그먼트가 `extern crate` 바인딩(`self` 재결박 포함)인지 판정한다.
+/// 이 경우 외부 크레이트로 확정·억제하지 않고 로컬 후보를 넓힌다(#1143 BLK-1).
+fn leading_colon_extern_crate_rebound(use_index: &RustUseIndex, segs: &[String]) -> bool {
+    segs.first()
+        .is_some_and(|s| use_index.extern_crate_bindings.contains(s))
+}
+
 fn is_known_external_value_path(eff: &[String]) -> bool {
     let path: Vec<&str> = eff.iter().map(String::as_str).collect();
     matches!(
@@ -5211,14 +5257,22 @@ fn alias_definitely_binds_value(
         // 모듈 별칭(`use ...::{self as x}`)은 값 이름공간을 바인딩하지 않는다.
         return false;
     }
-    let eff: &[String] = &ut.roots[..];
-    if eff.is_empty() {
+    if ut.roots.is_empty() {
         return false;
     }
+    let rebased_owned = rebase_extern_self_path(use_index, ut.leading_colon, &ut.roots);
+    let eff: &[String] = rebased_owned.as_deref().unwrap_or(&ut.roots[..]);
     // 선행 `::`(`use ::std::...`, `use ::core as ...`)는 Rust 2018/2021에서 항상 외부 크레이트
     // 루트를 가리키므로 동명 로컬 `mod`/정의와 절대 매칭하지 않는다(#1087 ADV-C2, ADV-D1).
+    // 단 `extern crate self as name;` 재결박은 `crate` 루트로 리베이스해 로컬 값을 판정하고,
+    // 그 밖의 `extern crate` 바인딩도 로컬을 가릴 수 있어 외부 값으로 확정하지 않는다(#1143 BLK-1).
     if ut.leading_colon {
-        return is_known_external_value_path(eff);
+        if rebased_owned.is_none() {
+            if leading_colon_extern_crate_rebound(use_index, &ut.roots) {
+                return false;
+            }
+            return is_known_external_value_path(eff);
+        }
     }
     let viewer_mod = scope_mod(scopes, ut.scope);
     let all_viewers = mod_lca(scopes, viewer_lca, viewer_mod);
@@ -5275,7 +5329,7 @@ fn alias_definitely_binds_value(
         // 경로와 선행 `::` 여부를 전파해 허용목록을 판정한다. 후보가 여럿이거나
         // cfg 게이트면 모호하므로 확장하지 않고 아래 차폐 판정으로 degrade 한다.
         let mut expanded: Vec<String> = eff.to_vec();
-        let mut expanded_leading = ut.leading_colon;
+        let mut expanded_leading = ut.leading_colon && rebased_owned.is_none();
         let mut expanded_changed = false;
         for _ in 0..16 {
             if expanded_leading {
@@ -5720,18 +5774,24 @@ fn resolve_item_in_inline_mod<'a>(
             if matches!(g_access, VisAccess::None) {
                 continue;
             }
-            if g.leading_colon {
+            let rebased = rebase_extern_self_path(use_index, g.leading_colon, &g.path);
+            if g.leading_colon && rebased.is_none() {
                 // 선행 `::` 글로브는 외부 크레이트 모듈이라 로컬로 해소할 수 없다.
                 // 동명 로컬 모듈로 따라가면 실제 피호출을 놓치므로 해석 불가로
                 // 떨어뜨린다(nb1: 글로브 체인 leading_colon 전파, fail-closed).
+                // `extern crate self as name;` 재결박 글로브만 리베이스해 해소한다(#1143 BLK-1).
                 found_unresolvable_glob = true;
                 continue;
             }
             let next_uncertain = path_uncertain || matches!(g_access, VisAccess::Uncertain);
             let next_cfg = path_cfg || g.cfg_gated;
             // cfg 분기 모듈이 여럿이면 전부 합집합으로 탐색한다(#1135).
-            let (next_mods, cap_truncated) =
-                resolve_inline_mod_path(scopes, use_index, m, &g.path);
+            let (next_mods, cap_truncated) = resolve_inline_mod_path(
+                scopes,
+                use_index,
+                m,
+                rebased.as_deref().unwrap_or(&g.path),
+            );
             if next_mods.is_empty() {
                 found_unresolvable_glob = true;
                 if cap_truncated {
@@ -5854,13 +5914,24 @@ fn follow_reexported_alias<'a>(
     } else {
         &ut.roots[..]
     };
-    if !ut.leading_colon && effective_roots.len() >= 2 {
-        let (target_mods, path_truncated) = resolve_inline_mod_path(
-            scopes,
-            use_index,
-            ut.scope,
-            &effective_roots[..effective_roots.len() - 1],
-        );
+    // 선행 `::` 별칭은 외부 크레이트 경로라 로컬 모듈로 따라가지 않는다(nb1, leading_colon 전파).
+    // 단 `extern crate self as name;` 재결박 별칭은 `crate` 루트 기준 경로로 리베이스해
+    // 로컬 모듈·재수출을 추적한다(#1143 BLK-1). 진짜 외부 crate 바인딩은 리베이스하지 않는다.
+    let rebound_roots = rebase_extern_self_path(use_index, ut.leading_colon, effective_roots);
+    let local_mod_path_owned: Option<Vec<String>> = if let Some(rebased) = &rebound_roots {
+        if rebased.len() >= 2 {
+            Some(rebased[..rebased.len() - 1].to_vec())
+        } else {
+            None
+        }
+    } else if !ut.leading_colon && effective_roots.len() >= 2 {
+        Some(effective_roots[..effective_roots.len() - 1].to_vec())
+    } else {
+        None
+    };
+    if let Some(mod_path) = &local_mod_path_owned {
+        let (target_mods, path_truncated) =
+            resolve_inline_mod_path(scopes, use_index, ut.scope, mod_path);
         if !target_mods.is_empty() {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
             let mut matched_any = false;
@@ -5913,11 +5984,18 @@ fn follow_reexported_alias<'a>(
                 matched_all && val_bound_all && !found_cfg && !found_truncated;
             if matched_any {
                 if found_local_free || found_unres_glob || found_cfg || found_truncated {
+                    // 확정 로컬 자유 정의 매칭이면 `allow_suppress` 를 보존한다. 불확실/절단
+                    // (`found_unres_glob`/`found_cfg`/`found_truncated`)일 때만 억제를 끈다
+                    // (#1143 BLK-2: 불확실 글로브에서 내려온 `allow_suppress=false` 가 보존돼야
+                    // 이름 기반 후보 확장이 유지된다).
                     push_unique_alias_target(
                         scopes,
                         &mut local_out,
                         ut,
-                        false,
+                        allow_suppress
+                            && !found_unres_glob
+                            && !found_cfg
+                            && !found_truncated,
                         found_cfg,
                         next_viewers,
                     );
@@ -5989,11 +6067,18 @@ fn follow_reexported_alias<'a>(
 
     // 대상 모듈·단일 세그먼트 대상이 매크로로 생성됐을 가능성: 별칭이 선언된 모듈이나
     // (crate 경로인 경우) 루트에 매크로 호출이 있으면 외부 값으로 확정하지 않는다.
-    let macro_may_bind = !ut.leading_colon
+    // `extern crate self as name;` 재결박 리베이스 경로는 크레이트 루트 매크로까지 확인한다.
+    let rebound = rebound_roots.is_some();
+    let macro_may_bind = (!ut.leading_colon || rebound)
         && (macro_scope_may_bind(use_index, from_mod, &ut.target)
             || effective_roots
                 .first()
                 .is_some_and(|r| macro_scope_may_bind(use_index, from_mod, r))
+            || (rebound
+                && (macro_scope_may_bind(use_index, usize::MAX, &ut.target)
+                    || effective_roots
+                        .get(1)
+                        .is_some_and(|r| macro_scope_may_bind(use_index, usize::MAX, r))))
             || (effective_roots.first().is_some_and(|r| r == "crate")
                 && (macro_scope_may_bind(use_index, usize::MAX, &ut.target)
                     || effective_roots
@@ -6147,10 +6232,6 @@ fn collect_active_use_targets<'a>(
             // cfg·가시성 불확실·값 바인딩 미증명 직접 별칭은 확정으로 보지 않고
             // 같은 스코프 글로브와 바깥 스코프 탐색을 계속한다(fail-closed).
             // 순수 타입 전용 별칭도 값 이름공간을 가리지 않는다.
-            let pure_types = targets_are_only_local_pure_types(&scope_targets, scopes, defs);
-            if pure_types {
-                mask_outer_after_scope = true;
-            }
             for (bt, _, cfg_u, vw) in scope_targets {
                 push_unique_alias_target(scopes, &mut out, bt, false, cfg_u, vw);
             }
@@ -6175,15 +6256,21 @@ fn collect_active_use_targets<'a>(
             if g.scope != cur_scope {
                 continue;
             }
-            if g.leading_colon {
+            let rebased = rebase_extern_self_path(use_index, g.leading_colon, &g.path);
+            if g.leading_colon && rebased.is_none() {
                 // 선행 `::` 글로브는 외부 크레이트 모듈이라 해석 불가다.
                 // 동명 로컬 모듈로 따라가지 않는다(leading_colon 전파).
+                // `extern crate self as name;` 재결박 글로브만 리베이스해 해소한다(#1143 BLK-1).
                 glob_unresolvable = true;
                 continue;
             }
             // cfg 분기 모듈이 여럿이면 전부 탐색해 합집합으로 모은다.
-            let (target_mods, g_truncated) =
-                resolve_inline_mod_path(scopes, use_index, g.scope, &g.path);
+            let (target_mods, g_truncated) = resolve_inline_mod_path(
+                scopes,
+                use_index,
+                g.scope,
+                rebased.as_deref().unwrap_or(&g.path),
+            );
             if g_truncated {
                 glob_truncated = true;
                 glob_unresolvable = true;
@@ -10182,15 +10269,21 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
         }
     }
     // 모듈 별칭 체인이 선행 `::` 외부 경로로만 이어지면 동명 로컬 정의와 무관하다(nb1).
+    // 단 `extern crate self as name;` 재결박 별칭은 `crate` 로 리베이스되는 로컬 경로다(#1143 BLK-1).
     let name_is_leading_alias = |n: &str| -> bool {
-        use_index
-            .aliases
-            .get(n)
-            .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|t| t.leading_colon))
+        use_index.aliases.get(n).is_some_and(|ts| {
+            !ts.is_empty()
+                && ts.iter().all(|t| {
+                    t.leading_colon
+                        && !leading_colon_extern_crate_rebound(&use_index, &t.roots)
+                })
+        })
     };
     for (bound, targets) in &use_index.aliases {
         for ut in targets {
-            if ut.leading_colon
+            let self_rebased = rebase_extern_self_path(&use_index, ut.leading_colon, &ut.roots)
+                .is_some();
+            if (ut.leading_colon && !self_rebased)
                 || ut.qualifier.as_deref().is_some_and(&name_is_leading_alias)
                 || ut.roots.first().is_some_and(|r| name_is_leading_alias(r))
             {
@@ -10236,7 +10329,11 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                 continue;
             }
             if let Some(targets) = use_index.aliases.get(name.as_str()) {
-                for ut in targets.iter().filter(|ut| !ut.leading_colon) {
+                for ut in targets.iter().filter(|ut| {
+                    // `extern crate self as name;` 재결박 별칭은 로컬 경로로 추적한다(#1143 BLK-1).
+                    !ut.leading_colon
+                        || rebase_extern_self_path(&use_index, true, &ut.roots).is_some()
+                }) {
                     if is_local_root(&ut.target)
                         || ut.roots.first().is_some_and(|r| is_local_root(r))
                     {
@@ -10817,7 +10914,9 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                             .is_some_and(&name_is_leading_alias)
                             || ut.roots.first().is_some_and(|r| name_is_leading_alias(r));
                         let ut_local = !chain_leading && if ut.leading_colon {
-                            false
+                            // `extern crate self as name;` 재결박(및 extern crate 바인딩)은
+                            // 외부 확정 없이 로컬 후보를 넓힌다(#1143 BLK-1).
+                            leading_colon_extern_crate_rebound(&use_index, &ut.roots)
                         } else if eff_ut.is_empty() {
                             ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
                         } else if eff_ut.len() >= 2 {
@@ -10852,9 +10951,11 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         };
                         // 값 바인딩이 증명된 별칭(로컬 이름 변경 재수출 포함, #1128 정밀도)이
                         // 이 이름을 바인딩하면 동명 자유 정의는 피호출자가 될 수 없으므로
-                        // plain 후보를 넣지 않는다. 로컬 확정 별칭은 체인 끝에서 자유 정의를
-                        // 찾으면 allow_suppress=false 로 돌아오므로 ut_local 인 경우도 확정으로
-                        // 본다. 매크로 생성 바인딩 가능성이 있으면 아래 확장이 우선한다.
+                        // plain 후보를 넣지 않는다. 단 불확실 글로브에서 내려온
+                        // `allow_suppress=false` 를 `ut_local` 로 덮어쓰면 확실한 로컬 `use`
+                        // 별칭이 불확실 글로브의 실제 대상 이름 후보를 억제해 과소무효화된다
+                        // (#1143 BLK-2). 억제 판정은 `allow_suppress` 일 때만 한다.
+                        // 매크로 생성 바인딩 가능성이 있으면 아래 확장이 우선한다.
                         let definite = !ut.cfg_gated
                             && !cfg_uncertain
                             && alias_definitely_binds_value(
@@ -10867,8 +10968,6 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         if definite {
                             if allow_suppress {
                                 has_definite_suppress_alias = true;
-                            }
-                            if allow_suppress || ut_local {
                                 has_definite_value_alias = true;
                             }
                         } else {
@@ -11018,11 +11117,13 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                             }
                         }
                     }
+                    // 억제 판정은 확정적 값 바인딩이 있고 함께 해석된 불확실 별칭이
+                    // 없을 때만 성립한다(#1143 BLK-2). 불확실 별칭이 섞여 있으면 그 별칭이
+                    // 값 이름공간을 바인딩할 가능성을 배제할 수 없어 plain 후보를 보존한다.
+                    let definite_suppress_ok = !has_uncertain_alias
+                        && (has_definite_suppress_alias || has_definite_value_alias);
                     if !has_external_use_alias
-                        && !(!macro_may_bind
-                            && !chain_truncated
-                            && (has_definite_suppress_alias
-                                || (has_definite_value_alias && !has_uncertain_alias)))
+                        && !(!macro_may_bind && !chain_truncated && definite_suppress_ok)
                         && !candidate_names.contains(&ident)
                     {
                         candidate_names.push(ident);
