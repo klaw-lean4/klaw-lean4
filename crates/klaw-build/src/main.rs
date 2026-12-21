@@ -18856,7 +18856,7 @@ fn main() {
         };
 
         // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 37] = [
+        let pos_pairs: [(&str, &str); 42] = [
             // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
@@ -19041,6 +19041,31 @@ fn main() {
             (
                 "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod m1 { pub use crate::real as b; } pub mod a { pub use crate::m1::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
                 "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod m1 { pub use crate::real as b; } pub mod a { pub use crate::m1::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+            // 38. #1090 리뷰 A BLK-1a: 직접 스코프 소문자 외부 타입 별칭(`std::ffi::c_int as helper`)이 같은 스코프 값 글로브를 가리지 않는다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::ffi::c_int as helper; use crate::real::*; helper() }",
+                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::ffi::c_int as helper; use crate::real::*; helper() }",
+            ),
+            // 39. #1090 리뷰 A BLK-1b: 중간 모듈 소문자 외부 타입 별칭 + 값 글로브를 글로브 재수입해도 값 피호출을 추적한다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 40. #1090 리뷰 A BLK-1c: 소문자 외부 타입 별칭 + 값 글로브를 명시 재수출 체인(`pub use crate::m::helper;`)으로 경유해도 값 피호출을 추적한다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod m { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub mod a { pub use crate::m::helper; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod m { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub mod a { pub use crate::m::helper; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 41. #1090 리뷰 A BLK-1d: 안쪽 블록 소문자 외부 타입 별칭(`core::ffi::c_void as helper`)이 바깥 값 별칭을 가리지 않는다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use core::ffi::c_void as helper; helper() } }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use core::ffi::c_void as helper; helper() } }",
+            ),
+            // 42. #1090 리뷰 A BLK-1e: 소문자 외부 모듈 별칭(`std::os::fd as helper`)이 같은 스코프 값 글로브를 가리지 않는다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::os::fd as helper; use crate::real::*; helper() }",
+                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::os::fd as helper; use crate::real::*; helper() }",
             ),
         ];
         let mut snippet_idx = 0usize;

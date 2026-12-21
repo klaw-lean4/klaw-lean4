@@ -2039,31 +2039,6 @@ fn scope_has_child_inline_mod(scopes: &RustBlockScopes, s: usize, name: &str) ->
         })
 }
 
-fn is_rust_primitive_type_name(s: &str) -> bool {
-    matches!(
-        s,
-        "bool"
-            | "char"
-            | "str"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "f16"
-            | "f32"
-            | "f64"
-            | "f128"
-    )
-}
-
 fn terminal_alias_definitely_binds_val(
     ut: &UseAliasTarget,
     scopes: &RustBlockScopes,
@@ -2111,46 +2086,56 @@ fn terminal_alias_definitely_binds_val(
             return all_val;
         }
     }
-    if is_rust_primitive_type_name(&ut.target) {
-        return false;
-    }
-    if ut
-        .target
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_uppercase)
-    {
-        return false;
-    }
-    if matches!(eff[0].as_str(), "std" | "core" | "alloc") {
-        if eff.len() == 2 {
-            return false;
-        }
-        if eff.len() == 3
-            && matches!(
-                eff[2].as_str(),
-                "prelude"
-                    | "v1"
-                    | "atomic"
-                    | "mpsc"
-                    | "hash_map"
-                    | "btree_map"
-                    | "hash_set"
-                    | "btree_set"
-                    | "binary_heap"
-                    | "linked_list"
-                    | "vec_deque"
-                    | "unix"
-                    | "windows"
-                    | "linux"
-                    | "raw"
-                    | "consts"
-            )
-        {
-            return false;
-        }
-    }
-    true
+    // 로컬 정의로 값 이름공간 바인딩을 증명하지 못한 경로는 원칙적으로 모호하다.
+    // 소문자 외부 대상도 타입 별칭(`std::ffi::c_int`, `core::ffi::c_void`)이나
+    // 모듈(`std::os::fd`)일 수 있고, 외부 크레이트·타 파일 정의 역시 이 파일만으로는
+    // 구분할 수 없다. 이를 값 바인딩으로 확정하면 글로브·바깥 값 후보 탐색이 단락돼
+    // 실제 피호출 변경이 서명을 회전시키지 못하는 과소무효화가 된다(#1090 리뷰 A BLK-1).
+    // 따라서 알려진 값 경로(표준 라이브러리 자유 함수)의 명시 허용목록에 있는 경우에만
+    // 값 바인딩을 확정하고, 그 외는 fail-closed 폴스루(`false`)로 과잉 무효화를 감수한다.
+    // 개별 타입/모듈 허용목록 확장은 예시만 막을 뿐 근본 해소가 아니므로 하지 않는다.
+    is_known_external_value_path(eff)
+}
+
+/// 표준 라이브러리에서 값 이름공간(자유 함수) 바인딩임이 알려진 경로인지 판정한다.
+/// 목록에 없는 외부 경로는 타입·모듈·매크로 별칭일 가능성을 배제할 수 없어
+/// 값 바인딩으로 확정하지 않는다(fail-closed, 과잉 무효화 방향).
+fn is_known_external_value_path(eff: &[String]) -> bool {
+    let path: Vec<&str> = eff.iter().map(String::as_str).collect();
+    matches!(
+        path.as_slice(),
+        ["std" | "core", "mem", "size_of" | "size_of_val" | "align_of" | "align_of_val"
+            | "drop" | "forget" | "replace" | "swap" | "take" | "transmute"
+            | "transmute_copy" | "needs_drop" | "discriminant" | "zeroed"]
+            | ["std" | "core", "ptr", "read" | "read_unaligned" | "read_volatile"
+                | "write" | "write_unaligned" | "write_volatile" | "copy"
+                | "copy_nonoverlapping" | "null" | "null_mut" | "eq"
+                | "slice_from_raw_parts" | "slice_from_raw_parts_mut" | "drop_in_place"
+                | "replace"]
+            | ["std" | "core", "hint", "black_box" | "spin_loop" | "unreachable_unchecked"]
+            | ["std" | "core", "cmp", "min" | "max" | "min_by" | "max_by" | "min_by_key"
+                | "max_by_key"]
+            | ["std" | "core", "iter", "empty" | "once" | "repeat" | "repeat_with"
+                | "from_fn" | "successors" | "zip"]
+            | ["std" | "core", "str", "from_utf8" | "from_utf8_unchecked"]
+            | ["std" | "core", "char", "from_digit" | "from_u32" | "decode_utf16"]
+            | ["std" | "core", "any", "type_name" | "type_name_of_val"]
+            | ["std" | "core", "future", "ready" | "pending" | "poll_fn"]
+            | ["std" | "core", "sync", "atomic", "fence" | "compiler_fence"]
+            | ["std", "thread", "sleep" | "spawn" | "current" | "available_parallelism"
+                | "panicking" | "park" | "park_timeout" | "yield_now" | "scope"]
+            | ["std", "process", "exit" | "abort" | "id"]
+            | ["std", "env", "args" | "args_os" | "var" | "vars" | "var_os" | "vars_os"
+                | "current_dir" | "current_exe" | "temp_dir"]
+            | ["std", "fs", "read" | "read_to_string" | "write" | "copy" | "rename"
+                | "remove_file" | "remove_dir" | "remove_dir_all" | "create_dir"
+                | "create_dir_all" | "canonicalize" | "metadata" | "symlink_metadata"
+                | "read_link" | "read_dir" | "set_permissions" | "hard_link"]
+            | ["std", "io", "stdin" | "stdout" | "stderr" | "copy" | "empty" | "repeat"
+                | "sink"]
+            | ["std", "panic", "catch_unwind" | "resume_unwind" | "panic_any" | "set_hook"
+                | "take_hook" | "update_hook"]
+    )
 }
 
 fn resolve_child_mod_in_scope(
