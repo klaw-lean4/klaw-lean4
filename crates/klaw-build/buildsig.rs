@@ -4201,8 +4201,13 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                         out.extern_crate_bindings.insert(bname.clone());
                         // `extern crate self as name;` 만 현재 크레이트 루트로 리베이스되는
                         // 재결박이다. `extern crate foo as bar;` 는 진짜 외부 crate 바인딩이다(#1143 BLK-1).
-                        if toks[i + 2].is_ident("self") {
-                            out.extern_crate_self_bindings.insert(bname.clone());
+                        if toks[i + 2].is_ident("self") && !item_is_cfg_empty_any(toks, i) {
+                            // `::name::...` 는 Rust 2021 에서 크레이트 루트 extern prelude 만 참조한다.
+                            // 모듈 내부 선언은 선행 `::` 경로를 재결박하지 않으며 `#[cfg(any())]` 는 상시 비활성이다
+                            // (#1151 validNB-1). 일반 `#[cfg(...)]` 는 평가 불가하므로 과소무효화 0 을 위해 유지한다.
+                            if scope == usize::MAX {
+                                out.extern_crate_self_bindings.insert(bname.clone());
+                            }
                             out.extern_crate_self_rebindings
                                 .push((scope, vis, bname.clone()));
                         }
@@ -5183,10 +5188,6 @@ fn lexical_scope_shadows_extern_self_alias_head(
                         viewer_mod,
                     )
             })
-        || use_index.scoped_globs.iter().any(|glob| {
-            glob.scope == scope && vis_may_expose(glob.vis, scopes, viewer_mod, viewer_mod)
-        })
-        || use_index.macro_item_scopes.contains(&scope)
 }
 
 /// A bare self-alias path can be shadowed by a more-local item/import. Check

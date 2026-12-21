@@ -22727,6 +22727,76 @@ fn main() {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn inv10_1151_validnb_1_and_3_probe() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1151_validnb_1_3");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("r1151_nb_{idx}.rs"));
+            let rmeta = dir.join(format!("libr1151_nb_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2021", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // validNB-3 POS: unrelated scoped_glob in inner module must NOT hide outer self rebind.
+        let glob_pair = (
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } pub mod other { pub fn unrelated() -> u32 { 0 } } pub mod inner { use crate::other::*; pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() } }",
+            "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } pub mod other { pub fn unrelated() -> u32 { 0 } } pub mod inner { use crate::other::*; pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() } }",
+        );
+        // validNB-3 POS: unrelated macro call in inner module must NOT hide outer self rebind.
+        let macro_pair = (
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } macro_rules! noop { () => {}; } pub mod inner { noop!(); pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() } }",
+            "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } macro_rules! noop { () => {}; } pub mod inner { noop!(); pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() } }",
+        );
+        for (i, (name, (a, b))) in [
+            ("scoped_glob", glob_pair),
+            ("macro_item_scope", macro_pair),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_valid_rust(i * 2, a);
+            assert_valid_rust(i * 2 + 1, b);
+            let sa = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
+            let sb = buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap();
+            eprintln!("PROBE {name}: rotated={} sa={sa:?} sb={sb:?}", sa != sb);
+            assert_ne!(sa, sb, "validNB-3 POS ({name}) must rotate");
+        }
+        // validNB-1 NEG: #[cfg(any())] extern crate self as std; is always inactive.
+        let cfg_any_neg = (
+            "#[cfg(any())] extern crate self as std; pub fn unrelated() -> u32 { 1 } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u32>() }",
+            "#[cfg(any())] extern crate self as std; pub fn unrelated() -> u32 { 2 } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u32>() }",
+        );
+        assert_valid_rust(4, cfg_any_neg.0);
+        assert_valid_rust(5, cfg_any_neg.1);
+        let sa = buildsig::extract_fn_normalized(cfg_any_neg.0, &["main_fn"]).unwrap();
+        let sb = buildsig::extract_fn_normalized(cfg_any_neg.1, &["main_fn"]).unwrap();
+        eprintln!("PROBE cfg_any_neg: rotated={} sa={sa:?} sb={sb:?}", sa != sb);
+        assert_eq!(sa, sb, "validNB-1 NEG (#[cfg(any())] extern crate self as std) must not rotate");
+        // validNB-1 NEG: inner-module `extern crate self as std;` does NOT enter crate extern prelude for `::std::...`.
+        let scoped_neg = (
+            "pub fn unrelated() -> u32 { 1 } pub mod inner { extern crate self as std; } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u32>() }",
+            "pub fn unrelated() -> u32 { 2 } pub mod inner { extern crate self as std; } pub fn main_fn() -> usize { use ::std::mem::size_of as h; h::<u32>() }",
+        );
+        assert_valid_rust(6, scoped_neg.0);
+        assert_valid_rust(7, scoped_neg.1);
+        let sa2 = buildsig::extract_fn_normalized(scoped_neg.0, &["main_fn"]).unwrap();
+        let sb2 = buildsig::extract_fn_normalized(scoped_neg.1, &["main_fn"]).unwrap();
+        eprintln!("PROBE scoped_neg: rotated={} sa={sa2:?} sb={sb2:?}", sa2 != sb2);
+        assert_eq!(sa2, sb2, "validNB-1 NEG (non-root extern crate self as std) must not rotate");
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn inv10_1143_validnb2_no_duplicate_too_many_arguments_attrs() {
         let count_attr_in_prelude = |src: &str, fn_name: &str| {
