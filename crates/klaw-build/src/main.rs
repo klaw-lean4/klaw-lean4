@@ -18551,6 +18551,41 @@ fn main() {
     }
 
     #[test]
+    fn issue_1078_block_scrutinee_iter_binding_scope_inv10() {
+        use super::buildsig;
+        // 양성: 스크루티니 블록 안 plain `helper` 참조는 바인딩으로 섀도되지 않아야 한다.
+        let pos: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+                "fn helper() -> u32 { 2 } fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = { helper(); x } { let _ = v; } 0 }",
+                "fn helper() -> u32 { 2 } fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = { helper(); x } { let _ = v; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } fn main_fn(x: Option<u32>) -> u32 { while let Some(v) = { helper(); x } { let _ = v; break; } 0 }",
+                "fn helper() -> u32 { 2 } fn main_fn(x: Option<u32>) -> u32 { while let Some(v) = { helper(); x } { let _ = v; break; } 0 }",
+            ),
+        ];
+        for (a, b) in pos {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "1078 positive control must rotate: {a}"
+            );
+        }
+        // 음성: 본문에서 바인딩을 plain 참조하면 같은 파일 fn 변경은 회전하지 않는다.
+        let neg_a = "fn helper() -> u32 { 1 } fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }";
+        let neg_b = "fn helper() -> u32 { 2 } fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_b, &["main_fn"]).unwrap(),
+            "1078 negative control must not rotate"
+        );
+    }
+
+    #[test]
     fn b3_r2_punct_ufcs_and_const_brace_rpit_bounds_inv10() {
         use super::buildsig;
         // BLK-1(a): 공백 없는 `>=`·`>>=` 닫힘+대입에서 초기화 `=` 소실로 뒤 생산 함수를 삼키면 안 된다.
