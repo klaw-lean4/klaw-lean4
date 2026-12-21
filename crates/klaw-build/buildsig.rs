@@ -2183,6 +2183,11 @@ struct ItemMacroCall {
     arg_idents: Vec<String>,
     /// 호출 인자에 `::*` 또는 `use ... *` 글로브 토큰이 직접 전달됐는지 여부.
     arg_has_glob: bool,
+    /// 호출 매크로 자체가 경로 지정(`dep::emit!()`, `::dep::emit!()` 등)인지 여부.
+    /// 로컬 `macro_rules!` 요약이 최종 이름만 키로 삼으므로 경로 매크로는 fail-closed로 취급한다.
+    macro_is_path_qualified: bool,
+    /// 호출 인자 내부에 경로 지정 중첩 매크로(`wrap!(dep::emit!();)` 등)가 있는지 여부.
+    arg_has_path_nested_macro: bool,
     /// 호출 인자 내부에 중첩된 매크로 호출 이름 목록(`wrap!(mk_glob!();)` 등).
     arg_nested_macros: Vec<String>,
 }
@@ -2290,7 +2295,11 @@ fn local_macro_def_may_bind(
 /// 아이템/문장 매크로 호출 `mc` 가 이름 `item_name` 을(직접 정의·별칭 또는
 /// 글로브 `*` 를 통해) 스코프에 도입할 가능성이 있는지 판정한다(#1143 이식).
 fn macro_call_may_bind(use_index: &RustUseIndex, mc: &ItemMacroCall, item_name: &str) -> bool {
-    if mc.arg_has_glob || mc.arg_idents.iter().any(|a| a == item_name) {
+    if mc.arg_has_glob
+        || mc.macro_is_path_qualified
+        || mc.arg_has_path_nested_macro
+        || mc.arg_idents.iter().any(|a| a == item_name)
+    {
         return true;
     }
     if local_macro_def_may_bind(use_index, &mc.macro_name, item_name, false) {
@@ -4311,6 +4320,7 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                     let mut m = j + 2;
                     let mut arg_idents: Vec<String> = Vec::new();
                     let mut arg_has_glob = false;
+                    let mut arg_has_path_nested_macro = false;
                     let mut arg_nested_macros: Vec<String> = Vec::new();
                     while m < toks.len() {
                         if toks[m].is_punct(open_ch) {
@@ -4349,20 +4359,27 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                                     n.is_punct("(") || n.is_punct("[") || n.is_punct("{")
                                 })
                             {
-                                let nm = toks[m - 1].name().to_string();
-                                if !arg_nested_macros.contains(&nm) {
-                                    arg_nested_macros.push(nm);
+                                if m >= 2 && toks[m - 2].is_punct("::") {
+                                    arg_has_path_nested_macro = true;
+                                } else {
+                                    let nm = toks[m - 1].name().to_string();
+                                    if !arg_nested_macros.contains(&nm) {
+                                        arg_nested_macros.push(nm);
+                                    }
                                 }
                             }
                         }
                         m += 1;
                     }
                     if is_stmt_boundary {
+                        let macro_is_path_qualified = j >= 1 && toks[j - 1].is_punct("::");
                         out.item_macro_calls.push(ItemMacroCall {
                             scope,
                             macro_name: toks[j].name().to_string(),
+                            macro_is_path_qualified,
                             arg_idents,
                             arg_has_glob,
+                            arg_has_path_nested_macro,
                             arg_nested_macros,
                         });
                     }

@@ -22496,6 +22496,51 @@ fn main() {
     }
 
     #[test]
+    fn inv10_2945_path_qualified_macro_call_fail_closed() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_2945_path_macro");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("r2945_case_{idx}.rs"));
+            let rmeta = dir.join(format!("libr2945_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2021", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(out.status.success(), "snippet #{idx} invalid:\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let p1 = |v: &str, inv: &str| format!("pub fn deep_h() -> u32 {{ {v} }} pub mod real {{ pub use crate::deep_h as helper; }} pub mod local_std {{ pub mod mem {{ #[allow(non_camel_case_types)] pub trait size_of {{}} }} }} pub mod dep {{ macro_rules! emit_impl {{ () => {{ pub use crate::real::*; }}; }} pub(crate) use emit_impl as emit; }} pub mod a {{ #[allow(dead_code, unused_macros)] macro_rules! emit {{ () => {{ 0u32 }}; }} #[allow(unused_imports)] pub use crate::local_std::mem::size_of as helper; {inv} }} pub fn main_fn() -> u32 {{ {{ use crate::a::*; helper() }} }}");
+        let p2 = |v: &str| format!("pub fn deep_h() -> u32 {{ {v} }} pub mod real {{ pub use crate::deep_h as helper; }} pub mod local_std {{ pub mod mem {{ #[allow(non_camel_case_types)] pub trait size_of {{}} }} }} pub mod dep {{ macro_rules! emit_impl {{ () => {{ pub use crate::real::*; }}; }} pub(crate) use emit_impl as emit; }} macro_rules! wrap {{ ($t:item) => {{ $t }}; }} pub mod a {{ #[allow(dead_code, unused_macros)] macro_rules! emit {{ () => {{ 0u32 }}; }} #[allow(unused_imports)] pub use crate::local_std::mem::size_of as helper; wrap!(crate::dep::emit!();); }} pub fn main_fn() -> u32 {{ {{ use crate::a::*; helper() }} }}");
+        let p_self = |v: &str| format!("pub fn deep_h() -> u32 {{ {v} }} pub mod real {{ pub use crate::deep_h as helper; }} pub mod local_std {{ pub mod mem {{ #[allow(non_camel_case_types)] pub trait size_of {{}} }} }} pub mod a {{ #[allow(dead_code, unused_macros)] macro_rules! emit {{ () => {{ 0u32 }}; }} #[allow(unused_imports)] pub use crate::local_std::mem::size_of as helper; pub mod dep {{ macro_rules! emit_impl {{ () => {{ pub use crate::real::*; }}; }} pub(crate) use emit_impl as emit; }} self::dep::emit!(); }} pub fn main_fn() -> u32 {{ {{ use crate::a::*; helper() }} }}");
+        let p_deep = |v: &str| format!("pub fn deep_h() -> u32 {{ {v} }} pub mod real {{ pub use crate::deep_h as helper; }} pub mod local_std {{ pub mod mem {{ #[allow(non_camel_case_types)] pub trait size_of {{}} }} }} pub mod dep {{ macro_rules! emit_impl {{ () => {{ pub use crate::real::*; }}; }} pub(crate) use emit_impl as emit; }} macro_rules! wrap {{ ($t:item) => {{ $t }}; }} macro_rules! wrap2 {{ ($t:item) => {{ $t }}; }} pub mod a {{ #[allow(dead_code, unused_macros)] macro_rules! emit {{ () => {{ 0u32 }}; }} #[allow(unused_imports)] pub use crate::local_std::mem::size_of as helper; wrap!(wrap2!(crate::dep::emit!(););); }} pub fn main_fn() -> u32 {{ {{ use crate::a::*; helper() }} }}");
+        let n1 = |v: &str| format!("pub fn dead_h() -> usize {{ {v} }} #[allow(unused_imports)] use self::dead_h as helper; pub mod a {{ macro_rules! emit {{ () => {{ const _Z: u32 = 0; }}; }} emit!(); pub use std::mem::size_of as helper; }} pub fn main_fn() -> usize {{ {{ use crate::a::*; helper::<u8>() }} }}");
+        // validNB1 variant axes: self:: / super:: / leading :: / deeper nesting.
+        // Leading `::dep::` alone is not rustc-valid (E0433, dep is not an extern
+        // crate); `extern crate self as this_crate;` makes `::this_crate::dep::`
+        // a valid leading-`::` path, so that axis is pinned too.
+        let pos: Vec<(&str, String, String)> = vec![
+            ("POS-1 crate::", p1("1", "crate::dep::emit!();"), p1("2", "crate::dep::emit!();")),
+            ("POS-2 nested wrap!", p2("1"), p2("2")),
+            ("POS-3 super::", p1("1", "super::dep::emit!();"), p1("2", "super::dep::emit!();")),
+            ("POS-4 self::", p_self("1"), p_self("2")),
+            ("POS-5 leading ::", format!("extern crate self as this_crate; {}", p1("1", "::this_crate::dep::emit!();")), format!("extern crate self as this_crate; {}", p1("2", "::this_crate::dep::emit!();"))),
+            ("POS-6 deeper nested wrap!(wrap2!())", p_deep("1"), p_deep("2")),
+        ];
+        let (n1a, n1b) = (n1("99"), n1("100"));
+        let mut idx = 0usize;
+        for (_, a, b) in &pos { for c in [a, b] { assert_valid_rust(idx, c); idx += 1; } }
+        for c in [&n1a, &n1b] { assert_valid_rust(idx, c); idx += 1; }
+        for (label, a, b) in &pos {
+            assert_ne!(buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(), buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(), "#2945 {label}");
+        }
+        assert_eq!(buildsig::extract_fn_normalized(&n1a, &["main_fn"]).unwrap(), buildsig::extract_fn_normalized(&n1b, &["main_fn"]).unwrap(), "#2945 NEG-1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1143_forwarding_macro_glob_and_qualified_path_reexport() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_1143_r1");
