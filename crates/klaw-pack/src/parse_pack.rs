@@ -2063,7 +2063,11 @@ impl ParsePackStore {
         let (mut blob, mut idx) = match split_v3_file(&pb) {
             Ok(x) => x,
             Err(_) => {
-                let salvaged = self.salvage_v3_bucket(bucket, &pb);
+                let salvaged = if versioned {
+                    None
+                } else {
+                    self.salvage_v3_bucket(bucket, &pb)
+                };
                 return self.put_kpk3_uncommitted(bucket, batch, updates, salvaged);
             }
         };
@@ -3709,12 +3713,28 @@ mod tests {
         overwrite_in_place_preserving_mtime(&mp_b, &orig_manifest_bytes);
         assert_eq!(store_b.get(&k_same).as_deref(), Some(payload_b.as_slice()));
 
-        // (3) 다른 라이터가 유효하게 버킷을 갱신한 경우 동일 리더 스토어의 idx_sha_cache 가 갱신을 감지해 새 키를 읽는다.
+        // (3) 다른 라이터가 유효하게 버킷을 갱신(더 작은 키 삽입으로 정준 재정렬·오프셋 이동 포함)한 경우
+        // 동일 리더 스토어의 idx_sha_cache 가 갱신을 감지해 새 키와 오프셋이 이동한 기존 키를 모두 읽는다.
+        let k_added_lo = mkkey("4e", '0');
         let k_added = mkkey("4e", '9');
+        let payload_added_lo = br#"{"id":"SECOND_WRITER_SMALLER_KEY_SHIFTS_OFFSET"}"#.to_vec();
         let payload_added = br#"{"id":"SECOND_WRITER_NEW"}"#.to_vec();
         ParsePackStore::new(dir_b.clone())
-            .put_batch(&[(k_added.clone(), payload_added.clone())])
+            .put_batch(&[
+                (k_added_lo.clone(), payload_added_lo.clone()),
+                (k_added.clone(), payload_added.clone()),
+            ])
             .unwrap();
+        assert_eq!(
+            store_b.get(&k_added_lo).as_deref(),
+            Some(payload_added_lo.as_slice()),
+            "warm reader store must refresh idx_cache on canonical compaction"
+        );
+        assert_eq!(
+            store_b.get(&k_same).as_deref(),
+            Some(payload_b.as_slice()),
+            "warm reader store must serve existing key at shifted offset after compaction"
+        );
         assert_eq!(
             store_b.get(&k_added).as_deref(),
             Some(payload_added.as_slice()),
