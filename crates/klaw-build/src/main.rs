@@ -18611,7 +18611,7 @@ fn main() {
         let dir = mk_temp_dir("issue_1078_valid_rust");
         let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let mut snippet_idx = 0usize;
-        let mut check_pair = |label: &str, a: &str, rotate: bool| {
+        let mut check_pair_ed = |label: &str, ed: &str, a: &str, rotate: bool| {
             assert!(
                 a.contains("fn helper() -> u32 { 1 }"),
                 "{label}: snippet must carry the helper body marker: {a}"
@@ -18625,7 +18625,7 @@ fn main() {
                 let out = Command::new(&rustc_bin)
                     .args([
                         "--edition",
-                        "2024",
+                        ed,
                         "--crate-type=lib",
                         "--emit=metadata",
                         "-o",
@@ -18657,7 +18657,7 @@ fn main() {
 
         // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
         // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
-        let pos: [(&str, &str); 14] = [
+        let pos: [(&str, &str); 22] = [
             (
                 "for block iter",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
@@ -18717,14 +18717,67 @@ fn main() {
                 "if let struct pattern block scrutinee",
                 "fn helper() -> u32 { 1 } struct Foo { helper: u32 } pub fn main_fn() -> u32 { if let Foo { helper } = { let f = helper; Foo { helper: f() } } { 1 } else { 0 } }",
             ),
+            // #1124 재검증 BLK-1: continue/break ['label] 뒤 실제 제어문 본문 `{}` 를 건너뛰어
+            // 다음 형제 `{ ... }` 블록에 패턴 바인딩을 오등록하면 안 된다.
+            (
+                "if false && let continue sibling block",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { loop { if false && let Wrap(helper) = continue {} { let f = helper; return f(); } } }",
+            ),
+            (
+                "if false && let continue 'label sibling block",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { 'outer: loop { if false && let Wrap(helper) = continue 'outer {} { let f = helper; return f(); } } }",
+            ),
+            (
+                "if false && let break sibling block",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut out = 0; loop { if false && let Wrap(helper) = break {} { let f = helper; out = f(); break; } } out }",
+            ),
+            (
+                "if false && let break 'label sibling block",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut out = 0; 'outer: loop { if false && let Wrap(helper) = break 'outer {} { let f = helper; out = f(); break; } } out }",
+            ),
+            // #1124 재검증 BLK-2: 제어 헤더 최상위 클로저 매개변수가 제어문 본문으로 새면 안 된다.
+            (
+                "if true && let unbraced closure scrutinee param does not leak",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "if true && let move closure scrutinee param does not leak",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "if true && let return-type closure scrutinee param does not leak",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| -> u32 { helper + 10 } { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "match move closure scrutinee param does not leak to arm",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match move |helper: u32| helper + 10 { f => { let _ = f(0); let g = helper; g() } } }",
+            ),
         ];
         for (label, a) in pos {
-            check_pair(label, a, true);
+            check_pair_ed(label, "2024", a, true);
+        }
+
+        let pos_ed2021: [(&str, &str); 3] = [
+            (
+                "ed2021 if let continue sibling block",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } #[allow(unreachable_code, unused_variables)] pub fn main_fn() -> u32 { loop { if let Wrap(helper) = continue {} { let f = helper; return f(); } } }",
+            ),
+            (
+                "ed2021 while let continue 'label sibling block",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } #[allow(unreachable_code, unused_variables)] pub fn main_fn() -> u32 { 'outer: loop { while let Wrap(helper) = continue 'outer {} { let f = helper; return f(); } } }",
+            ),
+            (
+                "ed2021 if let unbraced closure scrutinee param does not leak",
+                "#[allow(irrefutable_let_patterns)] fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns)] pub fn main_fn() -> u32 { if let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+        ];
+        for (label, a) in pos_ed2021 {
+            check_pair_ed(label, "2021", a, true);
         }
 
         // 음성: 헤더에 `helper` 참조가 없고 본문/갈래에서만 바인딩을 plain 참조하면 무회전.
         // 후위 구문·&& 체인에서도 정밀 섀도가 유지돼야 한다(과잉 degrade 방지).
-        let neg: [(&str, &str); 14] = [
+        let neg: [(&str, &str); 20] = [
             (
                 "for block iter body binding",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
@@ -18782,9 +18835,33 @@ fn main() {
                 "if let struct pattern body binding",
                 "fn helper() -> u32 { 1 } struct Foo { helper: u32 } pub fn main_fn() -> u32 { if let Foo { helper } = (Foo { helper: 1 }) { helper + 1 } else { 0 } }",
             ),
+            (
+                "if false && let continue then body binding",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } #[allow(unreachable_code)] pub fn main_fn() -> u32 { loop { if false && let Wrap(helper) = continue { return helper; } { return 0; } } }",
+            ),
+            (
+                "if false && let break 'label then body binding",
+                "struct Wrap(u32); fn helper() -> u32 { 1 } #[allow(unreachable_code)] pub fn main_fn() -> u32 { let mut out = 0; 'outer: loop { if false && let Wrap(helper) = break 'outer { out = helper; break; } { break; } } out }",
+            ),
+            (
+                "if true && let unbraced closure scrutinee own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| helper + 10 { f(1) } else { 0 } }",
+            ),
+            (
+                "if true && let move closure scrutinee own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = move |helper: u32| helper + 10 { f(1) } else { 0 } }",
+            ),
+            (
+                "if true && let return-type closure scrutinee own param",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| -> u32 { helper + 10 } { f(1) } else { 0 } }",
+            ),
+            (
+                "let closure struct literal body outside header",
+                "fn helper() -> u32 { 1 } struct Foo { x: u32 } pub fn main_fn() -> u32 { let f = |helper: u32| Foo { x: helper + 1 }; f(0).x }",
+            ),
         ];
         for (label, a) in neg {
-            check_pair(label, a, false);
+            check_pair_ed(label, "2024", a, false);
         }
 
         // degrade 대조: 경계 확정 불가 헤더(클로저 반환형/range 끝/const generic/중첩 match)는
@@ -18808,7 +18885,7 @@ fn main() {
             ),
         ];
         for (label, a) in degrade {
-            check_pair(label, a, true);
+            check_pair_ed(label, "2024", a, true);
         }
         let _ = fs::remove_dir_all(&dir);
     }
