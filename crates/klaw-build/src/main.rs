@@ -19253,6 +19253,56 @@ fn main() {
                 "BLK-1 residual control: binding must stay visible in the real body: {a}"
             );
         }
+
+        // BLK-1a/1b 추가 경계(리뷰 6437403874): 전위 RangeTo `..` 뒤 반환형 명시 클로저
+        // (`..|| -> T`, `..|x| -> T`) 및 반환형 제네릭 각괄호(`<<` 중첩 경로, 상수 제네릭
+        // `{ 1 > 0 }` 내부 `>`) 본문 오인 차단 양성 4쌍 + 음성 대조 3쌍.
+        let blk1_r2_pos_pairs: [(&str, &str); 4] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = ..|| -> u32 { let f = helper; f() } { let _ = 1u32; return 1; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = ..|| -> u32 { let f = helper; f() } { let _ = 1u32; return 1; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = ..|x: u32| -> u32 { let f = helper; f() + x } { let _ = 1u32; return 1; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = ..|x: u32| -> u32 { let f = helper; f() + x } { let _ = 1u32; return 1; } 0 }",
+            ),
+            (
+                "trait Tr { type Assoc; } struct S; impl Tr for S { type Assoc = u32; } struct Outer<T, const N: usize>(T); fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = || -> Outer<<S as Tr>::Assoc, { 1 }> { let f = helper; Outer(f()) } { return 1; } 0 }",
+                "trait Tr { type Assoc; } struct S; impl Tr for S { type Assoc = u32; } struct Outer<T, const N: usize>(T); fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = || -> Outer<<S as Tr>::Assoc, { 1 }> { let f = helper; Outer(f()) } { return 1; } 0 }",
+            ),
+            (
+                "struct Pair<const A: bool, const B: usize>; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = || -> Pair<{ 1 > 0 }, { 2 }> { let f = helper; let _ = f(); Pair } { return 1; } 0 }",
+                "struct Pair<const A: bool, const B: usize>; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = || -> Pair<{ 1 > 0 }, { 2 }> { let f = helper; let _ = f(); Pair } { return 1; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_r2_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1a/1b: RangeTo closure or const-generic return type must not hide plain fn ref: {a}"
+            );
+        }
+        let blk1_r2_neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = ..|| -> u32 { 1 } { let _ = helper; return 1; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = ..|| -> u32 { 1 } { let _ = helper; return 1; } 0 }",
+            ),
+            (
+                "trait Tr { type Assoc; } struct S; impl Tr for S { type Assoc = u32; } struct Outer<T, const N: usize>(T); fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = || -> Outer<<S as Tr>::Assoc, { 1 }> { Outer(1) } { let _ = helper; return 1; } 0 }",
+                "trait Tr { type Assoc; } struct S; impl Tr for S { type Assoc = u32; } struct Outer<T, const N: usize>(T); fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = || -> Outer<<S as Tr>::Assoc, { 1 }> { Outer(1) } { let _ = helper; return 1; } 0 }",
+            ),
+            (
+                "struct Pair<const A: bool, const B: usize>; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = || -> Pair<{ 1 > 0 }, { 2 }> { Pair } { let _ = helper; return 1; } 0 }",
+                "struct Pair<const A: bool, const B: usize>; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = || -> Pair<{ 1 > 0 }, { 2 }> { Pair } { let _ = helper; return 1; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_r2_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1a/1b control: real body binding must remain shadowed: {a}"
+            );
+        }
     }
 
     #[test]
@@ -19339,7 +19389,7 @@ fn main() {
         // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
         // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
         // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
-        let scoped_pos_cases: [&str; 6] = [
+        let scoped_pos_cases: [&str; 8] = [
             // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
             // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
@@ -19350,8 +19400,10 @@ fn main() {
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { let a = e.len(); let e: S = S; a + e.len() + s.len() }",
             // (e) 분리 스코프에서 `let e: String` 블록과 `let e: S` 블록 공존.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let a = { let e: String = String::new(); e.len() }; let b = { let e: S = S; e.len() }; a + b + s.len() }",
-            // (f) 괄호 수신자 `(e).len()` (`e: String`).
+            // (f) 괄호 수신자 `(e).len()` 및 중첩 괄호 `((e)).len()`·`(((e))).len()` (`e: String`).
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + (e).len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + ((e)).len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + (((e))).len() }",
         ];
         for src in scoped_pos_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
@@ -19363,13 +19415,14 @@ fn main() {
 
         // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
         // 수신자는 표식을 남기지 않는다(스코프 정밀도).
-        let scoped_neg_cases: [&str; 4] = [
+        let scoped_neg_cases: [&str; 5] = [
             // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
             // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let f = |e: S| e.len(); let _ = e; f(S) }",
-            // 괄호 로컬 수신자 `(s).len()` (`s: S`).
+            // 괄호 로컬 수신자 `(s).len()` 및 중첩 괄호 로컬 `((s)).len()`·호출 결과 `id((s)).len()` (`s: S`).
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { (s).len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { ((s)).len() }",
             // 섀도 이후 로컬 호출만 있으면 표식이 없다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let _ = e; let e: S = S; e.len() }",
         ];

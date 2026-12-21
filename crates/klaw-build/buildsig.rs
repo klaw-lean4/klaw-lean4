@@ -2313,8 +2313,13 @@ fn find_control_block_open(
         {
             return None;
         }
-        if (t.is_punct("||") || t.is_punct("|")) && k > 0 && !tok_ends_operand(&toks[k - 1]) {
-            // 식 위치의 클로저다(피연산자 뒤 `||`/`|` 는 논리합·비트 OR 라 여기 오지 않는다).
+        if (t.is_punct("||") || t.is_punct("|"))
+            && k > 0
+            && (!tok_ends_operand(&toks[k - 1]) || toks[k - 1].is_punct(".."))
+        {
+            // 식 위치의 클로저다(피연산자 뒤 `||`/`|` 는 논리합·비트 OR 라 여기 오지 않는다.
+            // 단 `..` 는 `{` 앞에서는 RangeFrom/RangeFull 종료지만 `||`/`|` 앞에서는 우변
+            // 클로저를 받는 전위 RangeTo 연산자이므로 식 위치로 인정한다).
             // 매개변수 닫는 `|` 를 찾고, 반환형(`-> T`)이 명시됐으면 반환형과 본문 블록을
             // 건너뛴다. 반환형이 없으면 본문 `{` 앞 토큰이 `|` 라 아래 식 위치 블록
             // 건너뜀이 그대로 처리한다.
@@ -2345,8 +2350,9 @@ fn find_control_block_open(
             };
             if let Some(cb) = params_close {
                 if toks.get(cb + 1).is_some_and(|n| n.is_punct("->")) {
-                    // 반환형을 건너뛰어 본문 여는 `{` 를 찾는다. 반환형 안의 괄호·대괄호·
-                    // 제네릭 각괄호(상수 제네릭 중괄호 포함) 깊이를 추적한다.
+                    // 반환형을 건너뛰어 본문 여는 `{` 를 찾는다. 상수 제네릭 `{ ... }` 블록
+                    // 안의 `<`/`>`/`>>` 가 바깥 제네릭 각괄호 깊이를 깨지 않도록 중괄호 내부를
+                    // 먼저 격리하고, `<<` 토큰(`d_angle += 2`)도 함께 추적한다.
                     let mut d_paren = 0i32;
                     let mut d_bracket = 0i32;
                     let mut d_angle = 0i32;
@@ -2355,6 +2361,15 @@ fn find_control_block_open(
                     let mut body_open = None;
                     while m < limit {
                         let tm = &toks[m];
+                        if d_brace > 0 {
+                            if tm.is_punct("{") {
+                                d_brace += 1;
+                            } else if tm.is_punct("}") {
+                                d_brace -= 1;
+                            }
+                            m += 1;
+                            continue;
+                        }
                         if tm.is_punct("(") {
                             d_paren += 1;
                         } else if tm.is_punct(")") {
@@ -2369,30 +2384,26 @@ fn find_control_block_open(
                                 break;
                             }
                             d_bracket -= 1;
-                        } else if tm.is_punct("<") {
-                            d_angle += 1;
-                        } else if tm.is_punct(">") {
-                            d_angle = (d_angle - 1).max(0);
-                        } else if tm.is_punct(">>") {
-                            d_angle = (d_angle - 2).max(0);
                         } else if tm.is_punct("{") {
-                            if d_paren == 0 && d_bracket == 0 && d_angle == 0 && d_brace == 0 {
+                            if d_paren == 0 && d_bracket == 0 && d_angle == 0 {
                                 body_open = Some(m);
                                 break;
                             }
-                            d_brace += 1;
+                            d_brace = 1;
                         } else if tm.is_punct("}") {
-                            if d_brace == 0 {
+                            break;
+                        } else if d_paren == 0 && d_bracket == 0 {
+                            if tm.is_punct("<") {
+                                d_angle += 1;
+                            } else if tm.is_punct("<<") {
+                                d_angle += 2;
+                            } else if d_angle > 0 && (tm.is_punct(">") || tm.is_punct(">=")) {
+                                d_angle -= 1;
+                            } else if d_angle > 0 && (tm.is_punct(">>") || tm.is_punct(">>=")) {
+                                d_angle = (d_angle - 2).max(0);
+                            } else if d_angle == 0 && tm.is_punct(";") {
                                 break;
                             }
-                            d_brace -= 1;
-                        } else if d_paren == 0
-                            && d_bracket == 0
-                            && d_angle == 0
-                            && d_brace == 0
-                            && tm.is_punct(";")
-                        {
-                            break;
                         }
                         m += 1;
                     }
@@ -3778,34 +3789,34 @@ fn dot_receiver_class(
         return DotRecvClass::Unknown;
     }
     let recv_idx = if toks[method_idx - 2].is_punct(")") {
-        // 괄호 수신자 `(e).len()`(#1120 nb-1): 대응 여는 괄호 안이 단순 식별자 하나이고
-        // 그 앞이 호출·매크로·인덱스 결과가 아닐 때만 그 식별자를 수신자로 본다.
-        let mut depth = 0i32;
-        let mut open = None;
-        let mut k = method_idx - 2;
-        loop {
-            if toks[k].is_punct(")") {
-                depth += 1;
-            } else if toks[k].is_punct("(") {
-                depth -= 1;
-                if depth == 0 {
-                    open = Some(k);
+        // 괄호 수신자 `(e).len()`·`((e)).len()`(#1120 nb-1): 바깥 여는 괄호 앞이 호출·
+        // 매크로·인덱스 결과가 아니고, 중첩 괄호 쌍을 모두 벗긴 내부가 단순 식별자 하나일
+        // 때만 그 식별자를 수신자로 본다.
+        let find_matching_open = |close_idx: usize| -> Option<usize> {
+            let mut depth = 0i32;
+            let mut k = close_idx;
+            loop {
+                if toks[k].is_punct(")") {
+                    depth += 1;
+                } else if toks[k].is_punct("(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(k);
+                    }
+                }
+                if k == 0 {
                     break;
                 }
+                k -= 1;
             }
-            if k == 0 {
-                break;
-            }
-            k -= 1;
-        }
-        let Some(open) = open else {
+            None
+        };
+        let mut hi = method_idx - 2;
+        let Some(mut lo) = find_matching_open(hi) else {
             return DotRecvClass::Unknown;
         };
-        if open + 2 != method_idx - 2 {
-            return DotRecvClass::Unknown;
-        }
-        if open > 0 {
-            let prev = &toks[open - 1];
+        if lo > 0 {
+            let prev = &toks[lo - 1];
             let prev_is_callable = (prev.kind == RustTokKind::Ident
                 && !is_rust_keyword(prev.text))
                 || prev.kind == RustTokKind::Literal
@@ -3814,7 +3825,19 @@ fn dot_receiver_class(
                 return DotRecvClass::Unknown;
             }
         }
-        open + 1
+        while lo + 2 < hi && toks[hi - 1].is_punct(")") {
+            match find_matching_open(hi - 1) {
+                Some(inner_lo) if inner_lo == lo + 1 => {
+                    lo = inner_lo;
+                    hi -= 1;
+                }
+                _ => return DotRecvClass::Unknown,
+            }
+        }
+        if lo + 2 != hi {
+            return DotRecvClass::Unknown;
+        }
+        lo + 1
     } else {
         if method_idx >= 3
             && (toks[method_idx - 3].is_punct(".") || toks[method_idx - 3].is_punct("::"))
