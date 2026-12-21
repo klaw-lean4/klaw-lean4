@@ -1882,56 +1882,62 @@ fn lines(p: &Path) -> R<BufReader<File>> {
     Ok(BufReader::with_capacity(1 << 20, File::open(p).map_err(|x| format!("{}: {x}", p.display()))?))
 }
 
-/// klaw-xml 자식 출력 한 줄의 상한(종결자 포함 와이어 바이트, #917 NB-2).
-/// 근거: 2026-12-18 스냅샷에서 종류별 가장 큰 본문 XML(법령 7.6MB·행정규칙
-/// 11.0MB·자치법규 1.5MB)을 klaw-xml로 파싱한 출력 줄 실측은 각각
-/// 232,056·95,142·294,498바이트였다. 1MiB는 이 실측 최대의 약 3.6배로,
-/// 정상 출력이 상한에 닿지 않으면서 손상된 무개행 줄의 버퍼링은 1MiB
-/// 수준에서 끊긴다. 코퍼스 최대 행이 이 실측을 크게 넘으면 상한을 다시 정한다.
-const KLAW_XML_LINE_CAP: usize = 1 << 20;
+/// klaw-xml 자식 stdout 한 줄의 상한 (#917).
+/// 한 줄은 `{"file":…,"law":<법령 JSON>}` 봉투이고 `law` 본문은 klaw-pack 단일 레코드로 저장된다.
+/// klaw-pack 이 허용하는 단일 레코드 상한(`MAX_DECOMP_RECORD_BYTES`, 256 MiB)에 경로·키 봉투 여유
+/// 64 KiB 를 더해, 저장 가능한 정상 법령 레코드가 줄 상한에서 거부되지 않도록 정렬한다 (#917 NB-2).
+/// 참고 코퍼스 실측(2026-12-18 스냅샷 종류별 최대 본문 XML — 법령 7.6MB·행정규칙 11.0MB·자치법규 1.5MB)의
+/// klaw-xml 출력 줄 길이는 각각 232,056·95,142·294,498 바이트였으며, 이 상한은 코퍼스 정상 대형 행을
+/// 모두 수용하면서 개행 없는 비정상 거대 스트림의 끝없는 메모리 증가를 차단한다.
+const XML_ROW_MAX_BYTES: usize = klaw_pack::parse_pack::MAX_DECOMP_RECORD_BYTES as usize + 64 * 1024;
 
-/// `BufRead::lines()`처럼 줄 단위로 읽되, 한 줄이 `max` 바이트를 넘으면 오류로 끊는다 (#917).
-/// 무한정 읽으면 손상된 자식 출력 한 줄이 메모리를 끝없이 잡아먹는다.
-/// `read_until`로 줄 전체를 먼저 읽은 뒤 검사하면 개행 없는 거대 줄이 오류 전에
-/// 전량 버퍼링되므로, `fill_buf`/`consume`로 최대 `max + 1` 바이트까지만 소비한다.
-/// 상한 판정은 종결자(`\n`)를 포함한 와이어 바이트 수 기준이다.
+/// `BufRead::lines()`처럼 줄 단위로 읽되, 한 줄의 내용이 `max` 바이트를 넘으면 오류로 끊는다 (#917).
+/// 상한은 줄 종결자(`\n` 또는 `\r\n`)를 뺀 내용 바이트 수다 (#917 NB-1).
+/// 무한정 읽으면 손상된 자식 출력 한 줄이 메모리를 끝없이 잡아먹으므로,
+/// 상한 검사 전에 전량을 버퍼링하지 않고 `max + 2`바이트(내용 상한 + CRLF)를 넘는 즉시 오류로 끊는다.
+/// `BufRead::lines()`와 동일하게 `ErrorKind::Interrupted`(`EINTR`)는 재시도하며,
+/// 절단해서 반환하지 않고 UTF-8 오류도 명시 오류로 낸다.
 fn read_capped_line<Rd: BufRead>(rd: &mut Rd, max: usize) -> R<Option<String>> {
-    let limit = max.saturating_add(1);
-    let mut buf = Vec::new();
-    while buf.len() < limit {
-        let avail = match rd.fill_buf() {
-            Ok(avail) => avail,
+    let too_long = || format!("줄 길이가 상한 {max} 바이트를 넘습니다");
+    // 종결자까지 포함한 최대 유효 길이는 내용 상한 + CRLF 두 바이트다.
+    let hard_limit = max.saturating_add(2);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let chunk = match rd.fill_buf() {
+            Ok(chunk) => chunk,
             Err(x) if x.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(x) => return Err(format!("read_line: {x}")),
         };
-        if avail.is_empty() {
+        if chunk.is_empty() {
             break;
         }
-        let room = limit - buf.len();
-        let take = match avail[..avail.len().min(room)]
-            .iter()
-            .position(|b| *b == b'\n')
-        {
-            Some(pos) => pos + 1,
-            None => avail.len().min(room),
-        };
-        buf.extend_from_slice(&avail[..take]);
-        rd.consume(take);
-        if buf.last() == Some(&b'\n') {
+        if let Some(i) = chunk.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(i).saturating_add(1) > hard_limit {
+                return Err(too_long());
+            }
+            buf.extend_from_slice(&chunk[..=i]);
+            rd.consume(i + 1);
             break;
         }
+        // 아직 개행을 못 봤다. `max` 내용 바이트 + CRLF 직전(`\r`)까지가 유효한 최대 접두사다.
+        if buf.len().saturating_add(chunk.len()) > max.saturating_add(1) {
+            return Err(too_long());
+        }
+        buf.extend_from_slice(chunk);
+        let n = chunk.len();
+        rd.consume(n);
     }
     if buf.is_empty() {
         return Ok(None);
-    }
-    if buf.len() > max {
-        return Err(format!("줄 길이가 상한 {max} 바이트를 넘습니다"));
     }
     if buf.last() == Some(&b'\n') {
         buf.pop();
         if buf.last() == Some(&b'\r') {
             buf.pop();
         }
+    }
+    if buf.len() > max {
+        return Err(too_long());
     }
     String::from_utf8(buf).map(Some).map_err(|x| format!("유효하지 않은 UTF-8 줄: {x}"))
 }
@@ -4523,8 +4529,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         // 출력 줄 처리 중 오류로 빠져나갈 때 자식을 kill/wait 하지 않으면 klaw-xml 이 살아 남는다 (#917).
         let read_res: R<()> = (|| {
             let mut rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
-            while let Some(ln) =
-                read_capped_line(&mut rd, KLAW_XML_LINE_CAP).map_err(e("klaw-xml out"))?
+            while let Some(ln) = read_capped_line(&mut rd, XML_ROW_MAX_BYTES).map_err(e("klaw-xml out"))?
             {
                 let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
                 let i = *idx.get(n).ok_or("klaw-xml 출력이 입력보다 많습니다")?;
@@ -11342,15 +11347,15 @@ fn prepare_ordinance_delegations_impl(exe: &Path, law_dir: &str, out_jsonl: &Pat
     let mut seen_rows: usize = 0;
     let mut parse_err: Option<String> = None;
     {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut rd = BufReader::new(stdout);
         loop {
-            let line = match lines.next() {
-                None => break,
-                Some(Err(x)) => {
+            let line = match read_capped_line(&mut rd, XML_ROW_MAX_BYTES) {
+                Ok(None) => break,
+                Ok(Some(l)) => l,
+                Err(x) => {
                     parse_err = Some(format!("klaw-xml 출력 읽기 실패: {x}"));
                     break;
                 }
-                Some(Ok(l)) => l,
             };
             if line.trim().is_empty() {
                 continue;
@@ -22328,34 +22333,169 @@ fn main() {
     #[test]
     fn inv10_917_read_capped_line_enforces_cap_and_strips_crlf() {
         use std::io::Cursor;
-        let mut rd = BufReader::new(Cursor::new(b"ok\r\nsecond\n".to_vec()));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("ok"));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("second"));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap(), None);
-        let mut rd = BufReader::new(Cursor::new(vec![b'x'; 17]));
-        assert!(read_capped_line(&mut rd, 16).is_err());
-        let mut rd = BufReader::new(Cursor::new(b"\xff\n".to_vec()));
-        assert!(read_capped_line(&mut rd, 16).is_err());
-        // 음성 대조(소비량 상한): 개행 없는 거대 줄은 상한을 넘긴 지점 근처에서
-        // 읽기가 끊겨야 한다. 줄 전체를 먼저 버퍼링하면 메모리 보호가 성립하지 않는다.
-        let mut cur = Cursor::new(vec![b'x'; 1 << 20]);
-        assert!(read_capped_line(&mut cur, 16).is_err());
-        assert!(
-            cur.position() <= 17,
-            "over-cap line must stop consuming near the cap, consumed {}",
-            cur.position()
-        );
-        // 양성 대조: 작은 청크로 쪼개져 들어와도(CRLF 경계 포함) 줄을 이어 붙이고,
-        // 종결자 포함 정확히 상한 길이인 줄은 허용한다.
-        let mut rd = BufReader::with_capacity(3, Cursor::new(b"ok\r\nsecond\n".to_vec()));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("ok"));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("second"));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap(), None);
-        let mut cur = Cursor::new(b"0123456789abcde\nnext\n".to_vec());
+        let read = |data: &[u8], cap: usize| {
+            read_capped_line(&mut BufReader::new(Cursor::new(data.to_vec())), cap)
+        };
+
+        // 상한 정합성: 상한 상수는 `MAX_DECOMP_RECORD_BYTES`(256 MiB) + 64 KiB 봉투 여유와 일치해야 한다.
         assert_eq!(
-            read_capped_line(&mut cur, 16).unwrap().as_deref(),
-            Some("0123456789abcde")
+            XML_ROW_MAX_BYTES,
+            klaw_pack::parse_pack::MAX_DECOMP_RECORD_BYTES as usize + 64 * 1024
         );
-        assert_eq!(read_capped_line(&mut cur, 16).unwrap().as_deref(), Some("next"));
+
+        // 양성: 내용 길이가 정확히 상한이면 종결자(LF/CRLF)와 EOF 개행 없음 모두 통과한다(#917 NB-1).
+        assert_eq!(read(b"abcd\n", 4).unwrap().as_deref(), Some("abcd"));
+        assert_eq!(read(b"abcd\r\n", 4).unwrap().as_deref(), Some("abcd"));
+        assert_eq!(read(b"abcd", 4).unwrap().as_deref(), Some("abcd"));
+        // 양성: 빈 줄·빈 입력·EOF 홑 `\r` 보존은 `BufRead::lines()` 의미와 같다.
+        assert_eq!(read(b"\n", 4).unwrap().as_deref(), Some(""));
+        assert_eq!(read(b"\r\n", 4).unwrap().as_deref(), Some(""));
+        assert_eq!(read(b"ab\r", 4).unwrap().as_deref(), Some("ab\r"));
+        assert_eq!(read(b"abc\r", 4).unwrap().as_deref(), Some("abc\r"));
+        assert_eq!(read(b"", 4).unwrap(), None);
+        // 양성: 멀티바이트 UTF-8 내용이 정확히 상한 바이트 수면 통과한다.
+        assert_eq!(read("한글\n".as_bytes(), 6).unwrap().as_deref(), Some("한글"));
+        // 양성: 여러 줄을 읽고 EOF에서 멈추며, 버퍼 경계를 CR과 LF가 나눠도 CRLF가 제거된다.
+        let mut rd = BufReader::with_capacity(1, Cursor::new(b"ok\r\nabcd\r\nsecond\n".to_vec()));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("ok"));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("abcd"));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("second"));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap(), None);
+        // 양성: 정확히 상한인 줄의 CRLF가 1바이트 버퍼에서 나눠져도 통과한다.
+        let mut rd = BufReader::with_capacity(1, Cursor::new(b"abcd\r\n".to_vec()));
+        assert_eq!(read_capped_line(&mut rd, 4).unwrap().as_deref(), Some("abcd"));
+
+        // 음성: 내용이 상한을 1바이트라도 넘으면 종결자 종류와 무관하게 오류다(절단 반환 금지).
+        for data in [b"abcde\n".as_slice(), b"abcde\r\n".as_slice(), b"abcde".as_slice()] {
+            assert!(read(data, 4).is_err(), "상한 초과 줄이 통과했다: {:?}", data);
+        }
+        // 음성: UTF-8 문자 경계를 자르는 상한과 무효 UTF-8은 오류다.
+        assert!(read("한글\n".as_bytes(), 5).is_err());
+        assert!(read(b"\xff\n", 16).is_err());
+        // 음성: 1바이트 버퍼 경계에서도 상한 초과 줄(CRLF 포함)은 거부한다.
+        let mut rd = BufReader::with_capacity(1, Cursor::new(b"abcde\r\n".to_vec()));
+        assert!(read_capped_line(&mut rd, 4).is_err());
+    }
+
+    #[test]
+    fn inv10_917_read_capped_line_bounds_consumption_before_buffering() {
+        use std::io::{Cursor, ErrorKind, Read};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingReader {
+            data: Cursor<Vec<u8>>,
+            consumed: Arc<AtomicUsize>,
+            inject_eintr_once: Arc<AtomicBool>,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.inject_eintr_once.swap(false, Ordering::Relaxed) {
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                let n = self.data.read(buf)?;
+                self.consumed.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        const CAP: usize = 16;
+        const BUF_CAP: usize = 8;
+        let total = 1_000_000usize;
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let mut counting = CountingReader {
+            data: Cursor::new(vec![b'x'; total]),
+            consumed: consumed.clone(),
+            inject_eintr_once: Arc::new(AtomicBool::new(true)),
+        };
+        let mut rd = BufReader::with_capacity(BUF_CAP, &mut counting);
+        let res = read_capped_line(&mut rd, CAP);
+        drop(rd);
+        let read_bytes = consumed.load(Ordering::Relaxed);
+        assert!(res.is_err(), "1 MiB 개행 없는 줄이 상한 16에서 통과했다");
+        assert!(
+            read_bytes <= CAP + 2 + BUF_CAP,
+            "하위 reader 소비 {}바이트가 상한+버퍼 여유({})를 넘었다",
+            read_bytes,
+            CAP + 2 + BUF_CAP
+        );
+        assert!(
+            read_bytes < total,
+            "입력 전량을 버퍼링했다: {read_bytes}/{total}"
+        );
+
+        // 양성 대조(`Interrupted` 재시도 포함): 상한 안의 정상 줄은 EINTR 가 끼어도 그대로 통과한다.
+        let consumed_ok = Arc::new(AtomicUsize::new(0));
+        let mut counting_ok = CountingReader {
+            data: Cursor::new(b"0123456789abcdef\r\nnext\n".to_vec()),
+            consumed: consumed_ok.clone(),
+            inject_eintr_once: Arc::new(AtomicBool::new(true)),
+        };
+        let mut rd = BufReader::with_capacity(BUF_CAP, &mut counting_ok);
+        assert_eq!(
+            read_capped_line(&mut rd, CAP).unwrap().as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(read_capped_line(&mut rd, CAP).unwrap().as_deref(), Some("next"));
+        assert_eq!(read_capped_line(&mut rd, CAP).unwrap(), None);
+    }
+
+    #[test]
+    fn inv10_917_prepare_ordinance_delegations_enforces_row_cap_and_accepts_valid() {
+        let dir = mk_temp_dir("inv10_917_ordin_cap");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("klaw-build");
+        let law_dir = dir.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::write(law_dir.join("1.xml"), "<법령/>").unwrap();
+        write_exec_script(&bin.join("klaw-sem"), "#!/bin/sh\nexit 0\n");
+
+        // 음성: `prepare_ordinance_delegations_impl` 이 호출하는 `klaw-xml` 자식 stdout 이
+        // 상한(`MAX_DECOMP_RECORD_BYTES + 64 KiB`)을 넘는 개행 없는 스트림을 내보내고 잠들어도,
+        // 무제한 `.lines()` 처럼 자식 종료(sleep 30)까지 블로킹·전량 버퍼링하지 않고 상한 오류로 즉시 끊어야 한다.
+        let pidfile = dir.join("xml_giant.pid");
+        let over = XML_ROW_MAX_BYTES + 4096;
+        write_exec_script(
+            &bin.join("klaw-xml"),
+            &format!(
+                "#!/usr/bin/env bash\necho $$ > '{}'\nhead -c {over} /dev/zero | tr '\\0' 'x'\nsleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let out_bad = dir.join("bad_deleg.jsonl");
+        let started = Instant::now();
+        let err = prepare_ordinance_delegations_impl(
+            &exe,
+            law_dir.to_str().unwrap(),
+            &out_bad,
+            "",
+            1,
+        )
+        .expect_err("oversized klaw-xml stdout row must fail prepare_ordinance_delegations_impl");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "상한 초과 자식 출력 뒤에는 sleep 30 을 기다리지 않고 즉시 끊어야 함 ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("줄 길이가 상한"),
+            "expected row cap error from prepare_ordinance_delegations_impl, got: {err}"
+        );
+        assert!(!out_bad.exists(), "실패 시 산출물을 확정하지 않음");
+
+        // 양성: 상한 이내의 정상 법령 JSON 행(CRLF 포함)은 상한 오류 없이 통과한다.
+        let mock_sem_good = "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--out\" ]; then out=\"$2\"; shift; fi; shift; done\necho '{\"ok\":true}' > \"$out/ordinance_delegations.jsonl\"\nexit 0\n";
+        write_exec_script(&bin.join("klaw-sem"), mock_sem_good);
+        write_exec_script(
+            &bin.join("klaw-xml"),
+            "#!/bin/sh\nprintf '{\"file\":\"/x/1.xml\",\"law\":{\"id\":\"001\",\"kind\":\"법률\",\"name\":\"가법\",\"effective\":\"20250101\"}}\\r\\n'\n",
+        );
+        let out_ok = dir.join("ok_deleg.jsonl");
+        prepare_ordinance_delegations_impl(&exe, law_dir.to_str().unwrap(), &out_ok, "", 1)
+            .expect("valid klaw-xml stdout within cap must succeed");
+        assert_eq!(fs::read_to_string(&out_ok).unwrap().trim(), "{\"ok\":true}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
