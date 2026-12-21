@@ -20809,14 +20809,25 @@ fn main() {
         let sub_txt_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
         let sub_txt_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
 
-        // 양성 8쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
+        let sub_nonstd_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_nonstd_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+
+        let sub_crate_mac_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { crate::mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+        let sub_crate_mac_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { crate::mk_bind!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
+
+        // 양성 13쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
         // (3) lib.rs `#[no_implicit_prelude] pub mod parse_pack;`,
         // (4) lib.rs 루트 텍스트 `macro_rules! println` (mod parse_pack; 앞),
         // (5) lib.rs 루트 `#[macro_use] pub mod mac` (mod parse_pack; 앞),
         // (6) 균형 잡힌 중괄호/괄호/대괄호 형제 아이템 + `pub(crate) mod r#parse_pack;`,
         // (7) 루트 매크로 섀도 + 균형 잡힌 cfg 게이트 함수 + `pub(crate) mod parse_pack;`,
-        // (8) 실제 루트 선언과 macro_rules·중첩 모듈·비활성 cfg 안의 동명 유령 선언.
-        let pos_crates: [(&str, &str, &str); 8] = [
+        // (8) 실제 루트 선언과 macro_rules·중첩 모듈·비활성 cfg 안의 동명 유령 선언,
+        // (9) BLK-1a: 선행 `#[macro_export] macro_rules! println` 텍스트 스코프 전파,
+        // (10) BLK-1b: 선행 비표준 텍스트 매크로 `macro_rules! mk_bind` 본문 식별자 전파,
+        // (11) BLK-1c: 후행 `#[macro_export] macro_rules! mk_bind` + `crate::mk_bind!()` 본문 식별자 전파,
+        // (12) BLK-2: 인라인 모듈 내부 속성 `pub mod mac { #![macro_use] ... }` 부모 스코프 전파,
+        // (13) BLK-3 양성 정밀도: 상시 참 `#![cfg(not(any()))]` + 비활성 `#[cfg(any())] #[path]` + 상시 거짓 `cfg_attr(any(), path)`.
+        let pos_crates: [(&str, &str, &str); 13] = [
             ("#![no_std]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
             ("#![r#cfg_attr(not(any()), no_std)]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
             ("#[no_implicit_prelude]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
@@ -20845,6 +20856,31 @@ fn main() {
                 sub_glob_v1,
                 sub_glob_v2,
             ),
+            (
+                "#[macro_export]\nmacro_rules! println { () => { use self::deep_h as helper; }; }\npub mod parse_pack;\n",
+                sub_txt_v1,
+                sub_txt_v2,
+            ),
+            (
+                "macro_rules! mk_bind { () => { use self::deep_h as helper; }; }\npub mod parse_pack;\n",
+                sub_nonstd_v1,
+                sub_nonstd_v2,
+            ),
+            (
+                "pub mod parse_pack;\n#[macro_export]\nmacro_rules! mk_bind { () => { use self::deep_h as helper; }; }\n",
+                sub_crate_mac_v1,
+                sub_crate_mac_v2,
+            ),
+            (
+                "pub mod mac { #![macro_use] macro_rules! println { () => { use self::deep_h as helper; }; } }\npub mod parse_pack;\n",
+                sub_txt_v1,
+                sub_txt_v2,
+            ),
+            (
+                "#![no_std]\n#![cfg(not(any()))]\n#[cfg(any())]\n#[path = \"wrapper/parse_pack.rs\"]\npub mod parse_pack;\n#[cfg_attr(any(), path = \"wrapper/parse_pack.rs\")]\npub mod parse_pack;\n",
+                sub_glob_v1,
+                sub_glob_v2,
+            ),
         ];
         let mut idx = 0usize;
         for (lib_s, s1, s2) in pos_crates {
@@ -20863,13 +20899,15 @@ fn main() {
             );
         }
 
-        // 음성 5쌍: (1) 일반 std `lib.rs`, (2) 상시 거짓 `#![cfg_attr(any(), no_std)]` `lib.rs`,
+        // 음성 7쌍: (1) 일반 std `lib.rs`, (2) 상시 거짓 `#![cfg_attr(any(), no_std)]` `lib.rs`,
         // (3) `lib.rs`의 무관한 함수 블록 내부에만 갇힌 `macro_rules! println` (하위 모듈 비가시),
         // (4) 균형 잡힌 `()`/`[]`/`{}` 형제 아이템 + `pub(crate) mod parse_pack;` + `#[cfg(test)]` 블록,
-        // (5) 주석·문자열 리터럴 내부에만 불균형 괄호 문자가 들어 있는 정상 `lib.rs`.
+        // (5) 주석·문자열 리터럴 내부에만 불균형 괄호 문자가 들어 있는 정상 `lib.rs`,
+        // (6) 미호출 비표준 `#[macro_export] macro_rules! mk_unused` (하위 모듈 매크로 호출 부재 시 무회전),
+        // (7) `mod parse_pack;` 뒤에 놓인 `pub mod late_mac { #![macro_use] ... }` (선행 모듈 비가시 무회전).
         let sub_std_neg_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 99 } pub fn strip_dynamic_fields() -> usize { #[allow(unused_imports)] use self::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
         let sub_std_neg_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 100 } pub fn strip_dynamic_fields() -> usize { #[allow(unused_imports)] use self::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
-        let neg_crates: [(&str, &str, &str); 5] = [
+        let neg_crates: [(&str, &str, &str); 7] = [
             ("pub mod parse_pack;\n", sub_std_neg_v1, sub_std_neg_v2),
             ("#![cfg_attr(any(), no_std)]\npub mod parse_pack;\n", sub_std_neg_v1, sub_std_neg_v2),
             (
@@ -20884,6 +20922,16 @@ fn main() {
             ),
             (
                 "//! doc comment with unbalanced { ( [ chars\npub const BRACE_STR: &str = \"unbalanced } ] ) {\";\npub mod parse_pack;\n",
+                sub_std_neg_v1,
+                sub_std_neg_v2,
+            ),
+            (
+                "#[macro_export]\nmacro_rules! mk_unused { () => { fn helper() {} }; }\npub mod parse_pack;\n",
+                sub_std_neg_v1,
+                sub_std_neg_v2,
+            ),
+            (
+                "pub mod parse_pack;\npub mod late_mac { #![macro_use] #[allow(unused_macros)] macro_rules! println { () => {}; } }\n",
                 sub_std_neg_v1,
                 sub_std_neg_v2,
             ),
@@ -20912,15 +20960,52 @@ fn main() {
         );
         idx += 2;
 
-        // 음성 INV-10 대조: 아래는 모두 rustc 가 수용하는 소스지만 실제 활성 루트
-        // `mod parse_pack;`은 없다. 매크로 토큰 트리·중첩 모듈·비활성/불확정 cfg 선언을
-        // 유령 사이트로 세면 헬퍼/단계의 fail-closed 검사가 침묵 통과한다.
-        let ghost_only_libs: [&str; 5] = [
+        // 단일 파일 BLK-2 INV-10 양성/음성 대조: 인라인 모듈 내부 속성 `#![macro_use]` 부모 스코프 전파.
+        let sf_pos_v1 = "pub mod mac { #![macro_use] macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() }";
+        let sf_pos_v2 = "pub mod mac { #![macro_use] macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { println!(); helper() }";
+        let sf_neg_v1 = "#[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub mod late_mac { #![macro_use] #[allow(unused_macros)] macro_rules! println { () => {}; } }";
+        let sf_neg_v2 = "#[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } pub mod late_mac { #![macro_use] #[allow(unused_macros)] macro_rules! println { () => {}; } }";
+        for s in [sf_pos_v1, sf_pos_v2, sf_neg_v1, sf_neg_v2] {
+            let rs = dir.join(format!("sf_{idx}.rs"));
+            let rmeta = dir.join(format!("libsf_{idx}.rmeta"));
+            fs::write(&rs, s).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2021", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "single-file BLK-2 snippet #{idx} must compile:\n{s}");
+            idx += 1;
+        }
+        assert_ne!(
+            buildsig::extract_fn_normalized(sf_pos_v1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(sf_pos_v2, &["main_fn"]).unwrap(),
+            "inline mod inner #![macro_use] before main_fn must rotate extracted fn signature"
+        );
+        assert_eq!(
+            buildsig::extract_fn_normalized(sf_neg_v1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(sf_neg_v2, &["main_fn"]).unwrap(),
+            "inline mod inner #![macro_use] after main_fn must not over-invalidate"
+        );
+
+        // 음성 INV-10 대조(13종): 아래는 모두 rustc 가 수용하는 소스지만 실제 활성 루트
+        // `src/parse_pack.rs` 선언이 없거나 우회된다. 매크로 정의/호출 토큰 트리·중첩 모듈·
+        // 외부/크레이트 내부 비활성·불확정 cfg 선언·`#[path]` 파일 우회를 통과시키면 침묵 오류가 된다.
+        let ghost_only_libs: [&str; 13] = [
             "macro_rules! ghost { () => { pub mod parse_pack; }; }\n",
+            "macro_rules! m { ($($t:tt)*) => {}; }\nm!(pub mod parse_pack;);\n",
             "mod wrapper { pub mod parse_pack; }\n",
             "#[cfg(any())]\npub mod parse_pack;\n",
             "#[cfg(feature = \"ghost\")]\npub mod parse_pack;\n",
             "#[cfg_attr(feature = \"ghost\", cfg(any()))]\npub mod parse_pack;\n",
+            "#![cfg(any())]\npub mod parse_pack;\n",
+            "#![cfg(false)]\npub mod parse_pack;\n",
+            "#![cfg(feature = \"ghost\")]\npub mod parse_pack;\n",
+            "#![cfg_attr(feature = \"ghost\", cfg(any()))]\npub mod parse_pack;\n",
+            "#[path = \"wrapper/parse_pack.rs\"]\npub mod parse_pack;\n",
+            "#[cfg_attr(not(any()), path = \"wrapper/parse_pack.rs\")]\npub mod parse_pack;\n",
+            "#[cfg_attr(feature = \"ghost\", path = \"wrapper/parse_pack.rs\")]\npub mod parse_pack;\n",
         ];
         for ghost_lib in ghost_only_libs.iter().copied() {
             assert_valid_crate(idx, ghost_lib, sub_std_neg_v1);

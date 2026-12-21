@@ -1960,6 +1960,9 @@ struct StdMacroShadow {
     /// `macro_rules!`·`#[macro_use]`처럼 도입 지점 뒤에서만 보이는지 여부.
     /// `use` 별칭 수입은 블록 전체에 호이스팅돼 순서와 무관하다.
     textual: bool,
+    /// 크레이트 루트에 정의된 `#[macro_export]` 매크로처럼 루트 내에서는 순서 무관(`textual=false`)이면서
+    /// 선언 이후 하위 모듈(`mod sub;`)로의 텍스트 스코프 상속도 함께 가지는지 여부(#1140 BLK-1).
+    root_textual_export: bool,
 }
 
 struct StdMacroShadowIndex {
@@ -2258,25 +2261,42 @@ fn validate_rust_delimiter_balance(toks: &[RustTok<'_>], label: &str) -> Result<
     Ok(())
 }
 
-/// 최상위 메타 속성이 `cfg`/`cfg_attr`로 아이템을 제거하는지 보수적으로 판정한다.
-/// 알 수 없는 조건은 `None`으로 남겨 호출자가 fail-closed 하게 한다.
+/// 최상위 메타 속성이 `cfg`/`cfg_attr`로 아이템을 제거하는지, 또는 `path` 등으로 파일 경로를
+/// 우회하는지 보수적으로 판정한다(#1140 BLK-B B2 / BLK-3).
+/// 알 수 없는 조건이나 `#[path = ...]`/`#[cfg_eval]` 우회는 `None`으로 남겨 호출자가 fail-closed 하게 한다.
 fn cfg_meta_item_active(inner: &[RustTok<'_>]) -> Option<bool> {
-    let Some(kind) = inner.first().filter(|t| t.kind == RustTokKind::Ident) else {
-        return Some(true);
+    let mut p = 0usize;
+    if inner.get(p).is_some_and(|t| t.is_punct("::")) {
+        p += 1;
+    }
+    let Some(first_ident) = inner.get(p).filter(|t| t.kind == RustTokKind::Ident) else {
+        return None;
     };
-    let kind = kind.name();
+    let mut kind = first_ident.name();
+    p += 1;
+    while inner.get(p).is_some_and(|t| t.is_punct("::")) {
+        let Some(seg) = inner.get(p + 1).filter(|t| t.kind == RustTokKind::Ident) else {
+            return None;
+        };
+        kind = seg.name();
+        p += 2;
+    }
+    if matches!(kind, "path" | "cfg_eval") {
+        return None;
+    }
     if !matches!(kind, "cfg" | "cfg_attr") {
         return Some(true);
     }
-    if inner.len() < 3
-        || !inner[1].is_punct("(")
-        || !inner.last().is_some_and(|t| t.is_punct(")"))
+    let tail = &inner[p..];
+    if tail.len() < 2
+        || !tail[0].is_punct("(")
+        || !tail.last().is_some_and(|t| t.is_punct(")"))
     {
         return None;
     }
     let mut depth = 0i32;
     let mut close = None;
-    for (idx, tok) in inner.iter().enumerate().skip(1) {
+    for (idx, tok) in tail.iter().enumerate() {
         if tok.is_punct("(") {
             depth += 1;
         } else if tok.is_punct(")") {
@@ -2287,10 +2307,10 @@ fn cfg_meta_item_active(inner: &[RustTok<'_>]) -> Option<bool> {
             }
         }
     }
-    if close != Some(inner.len() - 1) {
+    if close != Some(tail.len() - 1) {
         return None;
     }
-    let body = &inner[2..inner.len() - 1];
+    let body = &tail[1..tail.len() - 1];
     if kind == "cfg" {
         return cfg_pred_eval(body);
     }
@@ -2374,6 +2394,7 @@ fn item_cfg_activation(toks: &[RustTok<'_>], item_idx: usize) -> Option<bool> {
         j -= 1;
     }
 
+    let mut combined = Some(true);
     while j >= 1 && toks[j - 1].is_punct("]") {
         let close = j - 1;
         let mut depth = 0i32;
@@ -2392,17 +2413,27 @@ fn item_cfg_activation(toks: &[RustTok<'_>], item_idx: usize) -> Option<bool> {
         let Some(open) = open else {
             return None;
         };
-        if open == 0 || !toks[open - 1].is_punct("#") {
+        let attr_start = if open >= 1 && toks[open - 1].is_punct("#") {
+            Some((open - 1, false))
+        } else if open >= 2 && toks[open - 1].is_punct("!") && toks[open - 2].is_punct("#") {
+            Some((open - 2, true))
+        } else {
+            None
+        };
+        let Some((next_j, is_inner)) = attr_start else {
             break;
+        };
+        if !is_inner {
+            match cfg_meta_item_active(&toks[open + 1..close]) {
+                Some(false) => combined = Some(false),
+                Some(true) => {}
+                None if combined != Some(false) => combined = None,
+                None => {}
+            }
         }
-        match cfg_meta_item_active(&toks[open + 1..close]) {
-            Some(false) => return Some(false),
-            Some(true) => {}
-            None => return None,
-        }
-        j = open - 1;
+        j = next_j;
     }
-    Some(true)
+    combined
 }
 
 fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<ParentCrateEnv, String> {
@@ -2414,6 +2445,68 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
     validate_rust_delimiter_balance(&raw_toks, "상위 모듈")?;
     let toks = strip_cfg_test_items(&raw_toks);
     validate_rust_delimiter_balance(&toks, "상위 모듈(cfg(test) 제거 후)")?;
+    {
+        let mut brace_d = 0usize;
+        let mut paren_d = 0usize;
+        let mut bracket_d = 0usize;
+        let mut crate_active = Some(true);
+        let mut idx = 0usize;
+        while idx < toks.len() {
+            let tk = &toks[idx];
+            if brace_d == 0
+                && paren_d == 0
+                && bracket_d == 0
+                && tk.is_punct("#")
+                && toks.get(idx + 1).is_some_and(|n| n.is_punct("!"))
+                && toks.get(idx + 2).is_some_and(|n| n.is_punct("["))
+            {
+                let open = idx + 2;
+                let mut d = 0i32;
+                let mut close = None;
+                for (k, inner_tk) in toks.iter().enumerate().skip(open) {
+                    if inner_tk.is_punct("[") {
+                        d += 1;
+                    } else if inner_tk.is_punct("]") {
+                        d -= 1;
+                        if d == 0 {
+                            close = Some(k);
+                            break;
+                        }
+                    }
+                }
+                let Some(close) = close else {
+                    return Err("상위 모듈 내부 속성 `#![...]` 구분자 불균형 (fail-closed)".to_string());
+                };
+                match cfg_meta_item_active(&toks[open + 1..close]) {
+                    Some(false) => crate_active = Some(false),
+                    Some(true) => {}
+                    None if crate_active != Some(false) => crate_active = None,
+                    None => {}
+                }
+                idx = close + 1;
+                continue;
+            }
+            if tk.is_punct("{") {
+                brace_d += 1;
+            } else if tk.is_punct("}") {
+                brace_d = brace_d.saturating_sub(1);
+            } else if tk.is_punct("(") {
+                paren_d += 1;
+            } else if tk.is_punct(")") {
+                paren_d = paren_d.saturating_sub(1);
+            } else if tk.is_punct("[") {
+                bracket_d += 1;
+            } else if tk.is_punct("]") {
+                bracket_d = bracket_d.saturating_sub(1);
+            }
+            idx += 1;
+        }
+        if crate_active != Some(true) {
+            return Err(format!(
+                "상위 모듈의 크레이트 수준 `#![cfg]`/`#![cfg_attr]` 활성 상태를 확정할 수 없거나 비활성입니다 (fail-closed: {submod_name})"
+            ));
+        }
+    }
     let no_prelude_env = has_no_prelude_env_attr(&toks);
     let parent_idx = index_std_macro_shadows_with_env(&toks, &ParentCrateEnv::default());
     let mut submod_sites: Vec<(usize, usize)> = Vec::new();
@@ -2461,7 +2554,7 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
     let mut textual_shadows: Vec<Option<String>> = Vec::new();
     let mut has_unbounded_macro_use = false;
     for s in &parent_idx.shadows {
-        if !s.textual {
+        if !s.textual && !s.root_textual_export {
             continue;
         }
         let visible_to_submod = submod_sites.iter().any(|&(mod_pos, mod_scope)| {
@@ -2476,18 +2569,17 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
             }
         }
     }
+    let parent_uses = index_rust_uses_with_env(&toks, &ParentCrateEnv::default());
     let mut parent_macro_idents: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    if !textual_shadows.is_empty() {
-        for d in index_rust_defs(&toks) {
-            if d.kind == "macro" {
-                for t in &toks[d.start..d.end.min(toks.len())] {
-                    if t.kind == RustTokKind::Ident
-                        && !is_rust_keyword(t.text)
-                        && t.text != "_"
-                    {
-                        parent_macro_idents.insert(t.name().to_string());
-                    }
+        parent_uses.macro_arg_idents;
+    for d in index_rust_defs(&toks) {
+        if d.kind == "macro" {
+            for t in &toks[d.start..d.end.min(toks.len())] {
+                if t.kind == RustTokKind::Ident
+                    && !is_rust_keyword(t.text)
+                    && t.text != "_"
+                {
+                    parent_macro_idents.insert(t.name().to_string());
                 }
             }
         }
@@ -2516,6 +2608,7 @@ fn index_std_macro_shadows_with_env(
             scope: usize::MAX,
             pos: 0,
             textual: false,
+            root_textual_export: false,
         });
     }
     let no_std_env = parent_env.no_prelude_env || has_no_prelude_env_attr(toks);
@@ -2620,7 +2713,10 @@ fn index_std_macro_shadows_with_env(
                 break;
             }
             let inner = &toks[(k + 1)..(j - 1)];
-            if inner.iter().any(|t| t.is_ident("macro_export")) {
+            if inner
+                .iter()
+                .any(|t| t.kind == RustTokKind::Ident && t.name() == "macro_export")
+            {
                 return true;
             }
             j = k - 1;
@@ -2659,26 +2755,53 @@ fn index_std_macro_shadows_with_env(
                 && is_std_expr_only_macro(name_tok.name())
             {
                 let exported = item_has_macro_export(i);
+                let is_root_scope = scope == usize::MAX;
                 out.shadows.push(StdMacroShadow {
                     name: Some(name_tok.name().to_string()),
                     scope: if exported { usize::MAX } else { scope },
                     pos: i,
                     textual: !exported,
+                    root_textual_export: exported && is_root_scope,
                 });
             }
         }
-        // `#[macro_use] mod foo;`·`#[macro_use] extern crate foo;` 수입 매크로.
-        if toks[i].is_ident("macro_use")
+        // `#[macro_use] mod foo;`·`pub mod foo { #![macro_use] ... }`·`#[macro_use] extern crate foo;` 수입 매크로.
+        if toks[i].kind == RustTokKind::Ident
+            && toks[i].name() == "macro_use"
             && i > 0
             && (toks[i - 1].is_punct("[")
                 || toks[i - 1].is_punct(",")
                 || toks[i - 1].is_punct("("))
         {
+            let mut b = i;
+            let mut bdepth = 0i32;
+            let mut open_bracket = None;
+            while b > 0 {
+                b -= 1;
+                if toks[b].is_punct("]") {
+                    bdepth += 1;
+                } else if toks[b].is_punct("[") {
+                    if bdepth == 0 {
+                        open_bracket = Some(b);
+                        break;
+                    }
+                    bdepth -= 1;
+                }
+            }
+            let is_inner_attr = open_bracket.is_some_and(|ob| {
+                ob >= 2 && toks[ob - 1].is_punct("!") && toks[ob - 2].is_punct("#")
+            });
+            let target_scope = if is_inner_attr && scope != usize::MAX {
+                out.block_parent.get(&scope).copied().unwrap_or(usize::MAX)
+            } else {
+                scope
+            };
             out.shadows.push(StdMacroShadow {
                 name: None,
-                scope,
+                scope: target_scope,
                 pos: i,
                 textual: true,
+                root_textual_export: false,
             });
         }
         // 로컬 `mod std`/`mod core`/`mod alloc`가 표준 루트를 가린다.
@@ -2764,6 +2887,7 @@ fn index_std_macro_shadows_with_env(
                                         scope,
                                         pos: i,
                                         textual: false,
+                                        root_textual_export: false,
                                     },
                                     first.to_string(),
                                 ));
@@ -2781,6 +2905,7 @@ fn index_std_macro_shadows_with_env(
                                     scope,
                                     pos: i,
                                     textual: false,
+                                    root_textual_export: false,
                                 },
                                 first.to_string(),
                             ));
@@ -2800,6 +2925,7 @@ fn index_std_macro_shadows_with_env(
                             scope,
                             pos: i,
                             textual: false,
+                            root_textual_export: false,
                         });
                     }
                     for &(m, name) in &idents {
@@ -2812,6 +2938,7 @@ fn index_std_macro_shadows_with_env(
                                 scope,
                                 pos: i,
                                 textual: false,
+                                root_textual_export: false,
                             });
                         }
                         if matches!(name, "std" | "core" | "alloc")
