@@ -3869,15 +3869,35 @@ fn legacy_pkl_migration_marker(migrated: usize) -> Option<String> {
     (migrated > 0).then(|| format!("[1 parse] legacy .pkl → ctx_pack 이주: {migrated}건"))
 }
 
+/// 문맥 골격 봉투 검증(#1064 BLK-2, #1101 BLK-2; INV-03/04/05).
+/// `klaw-tools::migrate_cache::validate_ctx_skeleton_envelope` 와 1:1 기준이다.
+/// - law 가 JSON 객체이고
+/// - `sha256` 문자열이 키(정규화 64자리 소문자 sha256)와 정확히 같고
+/// - `context` 표지가 정확히 `true` 이며
+/// - `doc` 이 없거나 `null` 이거나 빈 문자열이어야 한다(`--doc` 부속 문서 혼입 차단).
+fn ctx_skeleton_envelope_valid(sha: &str, val: &Value) -> bool {
+    let Some(obj) = val.as_object() else { return false };
+    match obj.get("sha256") {
+        Some(Value::String(s)) if s == sha => {}
+        _ => return false,
+    }
+    if !matches!(obj.get("context"), Some(Value::Bool(true))) {
+        return false;
+    }
+    match obj.get("doc") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        _ => false,
+    }
+}
+
 /// ctx_pack 엔트리가 조회 경로와 같은 기준(페이로드 무결성 + sha256/context/doc 표지)으로
 /// 실제 적중 가능한지 확인한다(#1054 cue NB). 무결하지만 표지가 잘못된 엔트리는 조회에서
 /// 미스로 떨어지므로, 자가치유 판정도 같은 기준으로 봐야 보충이 건너뛰어지지 않는다(INV-07).
 fn ctx_pack_entry_valid(store: &klaw_pack::parse_pack::ParsePackStore, sha: &str) -> bool {
     let Some(bytes) = store.get(sha) else { return false };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return false };
-    id_str(&val["sha256"]) == sha
-        && truthy(val.get("context"))
-        && val.get("doc").and_then(|x| x.as_str()).unwrap_or("").is_empty()
+    ctx_skeleton_envelope_valid(sha, &val)
 }
 
 fn stage_parse(b: &mut Build) -> R<bool> {
@@ -3993,23 +4013,27 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                             return Ok(());
                         }
                         if let Some(ids) = by_sha.get(sha.as_str()) {
-                            let mut cached_law: Option<Value> = None;
+                            if !ids.iter().any(|&i| matches!(got[i], Got::None)) {
+                                return Ok(());
+                            }
+                            let law = pv_to_json(&t[2])?;
+                            if !ctx_skeleton_envelope_valid(sha, &law) {
+                                eprintln!(
+                                    "[주의] legacy .pkl 문맥 골격 봉투 불일치로 미스 처리합니다 ({ro_pc}, key={sha})"
+                                );
+                                return Ok(());
+                            }
                             for &i in ids {
                                 if !matches!(got[i], Got::None) {
                                     continue;
                                 }
-                                let mut law = match &cached_law {
-                                    Some(v) => v.clone(),
-                                    None => {
-                                        let v = pv_to_json(&t[2])?;
-                                        cached_law = Some(v.clone());
-                                        v
-                                    }
-                                };
-                                if let Some(o) = law.as_object_mut() {
-                                    o.insert("file".into(), Value::String(basename(&all_files[i])));
-                                }
-                                let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                                let (patched, _) = klaw_pack::parse_pack::inject_file_and_future_flags(
+                                    law.clone(),
+                                    &basename(&all_files[i]),
+                                    "",
+                                    true,
+                                );
+                                let (at, n) = hits.put(&std_line(&patched)).map_err(std::io::Error::other)?;
                                 got[i] = Got::Law(0, at, n);
                                 n_hit += 1;
                                 ro_applied.push(i);
@@ -4087,7 +4111,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     return Err(std::io::Error::other("entry len"));
                 }
                 let mut any_miss = false;
+                let mut invalid_entry = false;
                 if let Some(ids) = by_sha.get(sha.as_str()) {
+                    let mut cached_law: Option<Value> = None;
                     for &i in ids {
                         let f = &all_files[i];
                         // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
@@ -4095,7 +4121,24 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                             any_miss = true;
                             continue;
                         }
-                        let law = pv_to_json(&t[2])?;
+                        if invalid_entry {
+                            continue;
+                        }
+                        let law = match &cached_law {
+                            Some(v) => v.clone(),
+                            None => {
+                                let v = pv_to_json(&t[2])?;
+                                if !ctx_skeleton_envelope_valid(sha, &v) {
+                                    eprintln!(
+                                        "[주의] legacy .pkl 문맥 골격 봉투 불일치로 미스 처리합니다 ({pc_s}, key={sha})"
+                                    );
+                                    invalid_entry = true;
+                                    continue;
+                                }
+                                cached_law = Some(v.clone());
+                                v
+                            }
+                        };
                         if !b.a.parse_cache_readonly && !pkl_migrated_shas.contains(sha) {
                             let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&law);
                             let bytes = std_line(&stripped_skel);
@@ -4118,12 +4161,17 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         n_hit += 1;
                         used_fshas.insert(sha.clone());
                     }
-                    let ent = PV::Tuple(t);
-                    if any_miss {
-                        pending.insert(sha.clone(), ent);
-                    } else if let Some(w) = writer.as_mut() {
-                        if written_shas.insert(sha.clone()) {
-                            w.entry(&k, &ent)?;
+                    if invalid_entry {
+                        // 오염 엔트리는 산출·pkl 재기록·ctx_pack 이주 어디에도 남기지 않는다.
+                        dirty = true;
+                    } else {
+                        let ent = PV::Tuple(t);
+                        if any_miss {
+                            pending.insert(sha.clone(), ent);
+                        } else if let Some(w) = writer.as_mut() {
+                            if written_shas.insert(sha.clone()) {
+                                w.entry(&k, &ent)?;
+                            }
                         }
                     }
                 } else {
@@ -20777,6 +20825,239 @@ fn main() {
             buildsig::compute_stage_base_sigs(lock, root_toml, crate_toml, TEST_CARGO_LOCK, &broken_pyjson, main_rs, "p").is_err(),
             "unterminated literal in pyjson.rs must fail closed"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ctx_test_law_json(sha: &str, id: &str, context: bool, doc: Option<&str>, with_future: bool) -> Value {
+        let articles = if with_future {
+            json!([{"no": "1", "title": "목적", "effective": "20260101", "text": "", "paras": [], "future": true}])
+        } else {
+            json!([])
+        };
+        let mut v = json!({
+            "sha256": sha,
+            "id": id,
+            "name": "문맥법",
+            "kind": "법률",
+            "effective": "20260101",
+            "prom_date": "",
+            "org": "",
+            "articles": articles,
+            "amendment": "",
+            "roundtrip_checked": 0,
+            "roundtrip_ok": 0,
+            "structure": "law",
+            "eff_clause": Value::Null,
+            "addendum": "",
+            "addendum_date": "",
+            "base_date": "",
+            "annex_known": true,
+            "annexes": [],
+            "expiry": {"targets": [], "skipped": []},
+            "context": context
+        });
+        if let Some(d) = doc {
+            v["doc"] = Value::String(d.to_string());
+        }
+        v
+    }
+
+    fn write_ctx_test_pkl(pc: &Path, ver: &str, sha: &str, law: &Value) {
+        let mut w = klaw_pack::pickle::Writer::create(&pc.to_string_lossy(), ver).unwrap();
+        let ent = PV::Tuple(vec![
+            json_to_pv_s(&law["id"]).unwrap(),
+            json_to_pv_s(&law["name"]).unwrap(),
+            law_to_pv(law).unwrap(),
+        ]);
+        w.entry(&PV::Str(sha.to_string()), &ent).unwrap();
+        w.finish().unwrap();
+    }
+
+    fn ctx_test_probe() -> Value {
+        json!({
+            "pipeline_ver": "p1",
+            "parse_cache_ver": PARSE_CACHE_VER_BASE,
+            "parse_ctx_ver": PARSE_CTX_VER_BASE,
+            "sem_version": "s1",
+            "rec_ver": "r1",
+            "knp_hash": "k1",
+            "kiwi_args": Value::Null,
+            "orjson": true,
+            "lean_src": "/x",
+            "lean_toolchain": "",
+            "group_schema": 2,
+            "np_avail": false
+        })
+    }
+
+    fn run_ctx_pkl_case(
+        dir: &Path,
+        tag: &str,
+        pkl_header: &str,
+        law: &Value,
+        readonly: bool,
+    ) -> (Result<(), String>, Option<Vec<u8>>, Option<Value>) {
+        let raw_dir = dir.join("raw");
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&ctx_dir).unwrap();
+        let ctx_xml = ctx_dir.join("ctx_law.xml");
+        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
+        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
+        let case_dir = dir.join(tag);
+        fs::create_dir_all(&case_dir).unwrap();
+        let pc = case_dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
+        write_ctx_test_pkl(&pc, pkl_header, &ctx_sha, law);
+        let cache_dir = case_dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let mut bins = HashMap::new();
+        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
+        let mut argv: Vec<String> = vec![
+            "all".into(),
+            "--raw".into(),
+            raw_dir.to_string_lossy().into(),
+            "--context".into(),
+            ctx_dir.to_string_lossy().into(),
+            "--out".into(),
+            case_dir.join("out").to_string_lossy().into(),
+            "--parse-cache".into(),
+            pc.to_string_lossy().into(),
+            "--no-lean".into(),
+            "--no-sem".into(),
+        ];
+        if readonly {
+            argv.push("--parse-cache-readonly".into());
+        } else {
+            argv.push("--cache-dir".into());
+            argv.push(cache_dir.to_string_lossy().into());
+        }
+        let mut b = Build::new(
+            parse_args(&argv),
+            Env { rust_root: dir.to_path_buf(), bins, probe: ctx_test_probe() },
+        )
+        .unwrap();
+        let res = stage_parse(&mut b).map(|_| ());
+        let laws = b
+            .laws_path
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|x| serde_json::from_slice::<Value>(&x).ok());
+        let migrated = if readonly {
+            None
+        } else {
+            klaw_pack::parse_pack::ParsePackStore::new(
+                cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")),
+            )
+            .get(&ctx_sha)
+        };
+        (res, migrated, laws)
+    }
+
+    #[test]
+    fn inv10_issue1101_blk2_pkl_hit_rejects_contaminated_envelope_and_accepts_clean_migration() {
+        let dir = mk_temp_dir("inv10_blk2_env");
+        let raw_dir = dir.join("raw");
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&ctx_dir).unwrap();
+        let ctx_xml = ctx_dir.join("ctx_law.xml");
+        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
+        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
+
+        // 음성 대조 1~5: 봉투 표지가 어긋난 .pkl 엔트리는 히트도, ctx_pack 이주도 허용하지 않는다.
+        let other_sha = "f".repeat(64);
+        let mut bad_cases: Vec<(&str, Value)> = vec![
+            ("wrong_sha_key", ctx_test_law_json(&other_sha, "090001", true, None, false)),
+            ("context_false", ctx_test_law_json(&ctx_sha, "090001", false, None, false)),
+            ("doc_polluted", ctx_test_law_json(&ctx_sha, "090001", true, Some("prec"), false)),
+        ];
+        let mut no_ctx = ctx_test_law_json(&ctx_sha, "090001", true, None, false);
+        no_ctx.as_object_mut().unwrap().remove("context");
+        bad_cases.push(("context_missing", no_ctx));
+        let mut bad_doc_type = ctx_test_law_json(&ctx_sha, "090001", true, None, false);
+        bad_doc_type["doc"] = json!(123);
+        bad_cases.push(("doc_wrong_type", bad_doc_type));
+
+        for (tag, bad_law) in &bad_cases {
+            let (res, migrated, _laws) =
+                run_ctx_pkl_case(&dir, tag, PARSE_CTX_VER_BASE, bad_law, false);
+            let err = res.expect_err(&format!("{tag}: contaminated pkl entry must miss and spawn klaw-xml"));
+            assert!(err.contains("klaw-xml"), "{tag}: expected sentinel klaw-xml spawn error, got {err}");
+            assert!(migrated.is_none(), "{tag}: contaminated entry must not migrate into ctx_pack");
+        }
+
+        // 양성 대조: 봉투가 정합적인 문맥 골격은 klaw-xml 없이 히트하고 ctx_pack 으로 정상 이주한다.
+        let clean = ctx_test_law_json(&ctx_sha, "090001", true, None, false);
+        let (res, migrated, laws) = run_ctx_pkl_case(&dir, "clean", PARSE_CTX_VER_BASE, &clean, false);
+        res.expect("clean ctx .pkl entry must hit without spawning klaw-xml");
+        let migrated = migrated.expect("clean ctx .pkl hit must migrate into ctx_pack");
+        let migrated_v: Value = serde_json::from_slice(&migrated).unwrap();
+        assert_eq!(migrated_v["sha256"], json!(ctx_sha));
+        assert_eq!(migrated_v["context"], json!(true));
+        let laws = laws.expect("laws.jsonl must be written");
+        assert_eq!(laws["sha256"], json!(ctx_sha));
+        assert_eq!(laws["context"], json!(true));
+        assert_eq!(laws.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
+
+        // doc: "" 빈 문자열과 doc: null 은 유효한 문맥 골격이다(양성 대조).
+        let mut empty_doc = clean.clone();
+        empty_doc["doc"] = json!("");
+        let (res, _m, _l) = run_ctx_pkl_case(&dir, "doc_empty_ok", PARSE_CTX_VER_BASE, &empty_doc, false);
+        res.expect("doc=\"\" must be accepted as valid ctx envelope");
+        let mut null_doc = clean.clone();
+        null_doc["doc"] = Value::Null;
+        let (res, _m, _l) = run_ctx_pkl_case(&dir, "doc_null_ok", PARSE_CTX_VER_BASE, &null_doc, false);
+        res.expect("doc=null must be accepted as valid ctx envelope");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1101_blk2_readonly_pkl_hit_normalizes_dynamic_fields_and_rejects_contamination() {
+        let dir = mk_temp_dir("inv10_blk2_ro");
+        let raw_dir = dir.join("raw");
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&ctx_dir).unwrap();
+        let ctx_xml = ctx_dir.join("ctx_law.xml");
+        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
+        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
+        // file 필드가 없는 골격 + 기준일과 무관한 stale future 표지.
+        let skel = ctx_test_law_json(&ctx_sha, "090001", true, None, true);
+
+        let expected_law = {
+            let stripped = klaw_pack::parse_pack::strip_dynamic_fields(&skel);
+            klaw_pack::parse_pack::inject_file_and_future_flags(stripped, "ctx_law.xml", "", true).0
+        };
+
+        // 양성(읽기 전용) + 양성(일반 경로)의 laws.jsonl 이 정규화 기준 바이트와 0-Diff 일치해야 한다.
+        let (res_ro, _m, laws_ro) = run_ctx_pkl_case(&dir, "ro_ok", PARSE_CTX_VER_BASE, &skel, true);
+        res_ro.expect("readonly .pkl hit must succeed without spawning klaw-xml");
+        let air_ro = laws_ro.expect("readonly laws.jsonl must exist");
+        assert_eq!(
+            air_ro.as_object().unwrap().keys().next().map(String::as_str),
+            Some("file"),
+            "readonly .pkl hit must place `file` first like cold parse"
+        );
+        assert!(air_ro["articles"][0].get("future").is_none(), "stale future flag must be stripped");
+        assert_eq!(serde_json::to_value(&air_ro).unwrap(), serde_json::to_value(&expected_law).unwrap());
+        assert_eq!(
+            std_line(&air_ro),
+            std_line(&expected_law),
+            "readonly .pkl hit output must be byte-identical to canonical dynamic-field normalization (0-Diff)"
+        );
+
+        let (res_rw, _m, laws_rw) = run_ctx_pkl_case(&dir, "rw_ok", PARSE_CTX_VER_BASE, &skel, false);
+        res_rw.expect("normal .pkl hit must succeed without spawning klaw-xml");
+        let air_rw = laws_rw.expect("normal laws.jsonl must exist");
+        assert_eq!(std_line(&air_rw), std_line(&air_ro), "readonly vs normal .pkl hit output must be 0-Diff");
+
+        // 음성 대조: 읽기 전용 경로도 오염 봉투(context=false)를 히트로 받지 않는다.
+        let bad = ctx_test_law_json(&ctx_sha, "090001", false, None, false);
+        let (res_bad, _m, _l) = run_ctx_pkl_case(&dir, "ro_bad", PARSE_CTX_VER_BASE, &bad, true);
+        let err = res_bad.expect_err("readonly contaminated .pkl entry must miss and spawn klaw-xml");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
