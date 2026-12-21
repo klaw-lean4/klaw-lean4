@@ -92,9 +92,12 @@ assert_forced_pinned_install 'missing binary'
 
 # Negative controls (INV-10): the mktemp guards above must fail closed, with a
 # distinct diagnostic per failure mode. Re-invoke this script with a stub
-# mktemp first in PATH; the guard variable stops the child from recursing.
-# Without this, deleting the mktemp checks would fail no test.
-if [ -z "${KLAW_MKTEMP_NEGATIVE_CONTROL:-}" ]; then
+# mktemp first in PATH; a child-only argument stops the child from recursing.
+# An environment variable must not double as the guard: if the calling
+# environment happened to set it, the controls would be silently skipped
+# and the script would still pass (INV-03 vacuous pass). Without these
+# controls, deleting the mktemp checks would fail no test.
+if [ "${1:-}" != "--mktemp-negative-control-child" ]; then
   : > "$tmp/not-a-dir"
   for mode in fail empty nondir; do
     stub="$tmp/mktemp-stub-$mode"
@@ -105,7 +108,7 @@ if [ -z "${KLAW_MKTEMP_NEGATIVE_CONTROL:-}" ]; then
       nondir) printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$MKTEMP_STUB_NONDIR"' > "$stub/mktemp" ;;
     esac
     chmod +x "$stub/mktemp"
-    if out=$(KLAW_MKTEMP_NEGATIVE_CONTROL=1 MKTEMP_STUB_NONDIR="$tmp/not-a-dir" PATH="$stub:$PATH" bash "$root/tests/test_pr_governance_workflow.sh" 2>&1); then
+    if out=$(MKTEMP_STUB_NONDIR="$tmp/not-a-dir" PATH="$stub:$PATH" bash "$root/tests/test_pr_governance_workflow.sh" --mktemp-negative-control-child 2>&1); then
       fail "mktemp $mode negative control unexpectedly passed"
     fi
     case "$mode" in
