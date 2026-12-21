@@ -19279,6 +19279,92 @@ fn main() {
     }
 
     #[test]
+    fn blk1_1078_scrutiny_iter_block_control_scope_inv10() {
+        use super::buildsig;
+        // #1078 BLK-1: 스크루티니/iter 식 자체가 블록 `{ ... }` 인 `if let`/`for`/`while let` 에서
+        // 패턴 바인딩은 then/루프 본문에만 가시다(블록 스크루티니/iter 식 안이 아니다).
+        // 본문에서 바인딩을 plain 참조하지 않는 형태로, 블록 스크루티니/iter 안 plain `helper` 참조가
+        // 같은 파일 `fn helper` 변경에 회전해야 한다(양성). 전부 `rustc --edition 2021 --crate-type=lib` 유효 Rust.
+        let pos_pairs: [(&str, &str); 4] = [
+            // (1) `if let` 블록 스크루티니.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } }",
+            ),
+            // (2) `for` 블록 iter 식.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+            ),
+            // (3) `while let` 블록 스크루티니.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 }",
+            ),
+            // (4) 헤더에 중첩 제어 흐름 식(`match`)이 있으면 본문 경계를 확정할 수 없어 바인딩을 등록하지 않는
+            //     과잉무효화 방향 degrade — 그래서 스크루티니 안 plain `helper` 참조가 회전을 보장해야 한다.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = match x { Some(_) => { let f = helper; Some(f()) }, None => None } { 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = match x { Some(_) => { let f = helper; Some(f()) }, None => None } { 1 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "scrutiny/iter block: plain fn reference inside the header block must rotate with same-file fn helper: {a}"
+            );
+        }
+
+        // 음성 대조: 블록 스크루티니/iter 식에는 `helper` 참조가 없고 본문에서만 바인딩을 plain 참조한다.
+        // 바인딩 가시 구간이 실제 본문으로 한정되어 같은 이름 fn 변경에 무회전이어야 한다.
+        let neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } { helper + 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } { let _ = helper; } 0 }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "scrutiny/iter block: in-body shadowed plain reference must not pull in same-named fn: {a}"
+            );
+        }
+
+        // 음성 대조 2: 같은 양성 입력에서 무관한 같은 파일 fn 변경은 추출을 회전시키지 않는다.
+        let unrelated_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 } fn unrelated() -> u32 { 10 }",
+            ),
+        ];
+        for (a, b) in unrelated_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unrelated fn change must not rotate main_fn extract: {a}"
+            );
+        }
+    }
+
+    #[test]
     fn b5_files_sha_requires_full_meta_axes_and_rejects_missing_meta_row() {
         let dir = mk_temp_dir("b5_files_sha_axes");
         let xml = dir.join("law.xml");
