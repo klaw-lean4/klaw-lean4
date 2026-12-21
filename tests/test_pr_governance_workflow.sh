@@ -39,7 +39,8 @@ fi
 # no genuine pinned binary can claim 'klaw-gov 0.1.1'; the installer must
 # force-install unconditionally and grant no state a skip.
 tmp=$(mktemp -d) || fail 'mktemp 실패'
-[ -n "$tmp" ] && [ -d "$tmp" ] || fail 'mktemp 가 빈 경로를 냄'
+[ -n "$tmp" ] || fail 'mktemp 가 빈 경로를 냄'
+[ -d "$tmp" ] || fail "mktemp 경로가 디렉터리가 아님: $tmp"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"
 for dir in "$tmp/claim" "$tmp/mismatch" "$tmp/unqueryable" "$tmp/missing"; do
@@ -89,4 +90,34 @@ assert_forced_pinned_install 'unqueryable binary'
 PATH="$tmp/missing:/usr/bin:/bin" bash "$installer"
 assert_forced_pinned_install 'missing binary'
 
-echo 'PR governance workflow and installer INV-10 tests OK (metadata split, no job-level skip, unconditional forced install)'
+# Negative controls (INV-10): the mktemp guards above must fail closed, with a
+# distinct diagnostic per failure mode. Re-invoke this script with a stub
+# mktemp first in PATH; a child-only argument stops the child from recursing.
+# An environment variable must not double as the guard: if the calling
+# environment happened to set it, the controls would be silently skipped
+# and the script would still pass (INV-03 vacuous pass). Without these
+# controls, deleting the mktemp checks would fail no test.
+if [ "${1:-}" != "--mktemp-negative-control-child" ]; then
+  : > "$tmp/not-a-dir"
+  for mode in fail empty nondir; do
+    stub="$tmp/mktemp-stub-$mode"
+    mkdir -p "$stub"
+    case "$mode" in
+      fail) printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$stub/mktemp" ;;
+      empty) printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$stub/mktemp" ;;
+      nondir) printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$MKTEMP_STUB_NONDIR"' > "$stub/mktemp" ;;
+    esac
+    chmod +x "$stub/mktemp"
+    if out=$(MKTEMP_STUB_NONDIR="$tmp/not-a-dir" PATH="$stub:$PATH" bash "$root/tests/test_pr_governance_workflow.sh" --mktemp-negative-control-child 2>&1); then
+      fail "mktemp $mode negative control unexpectedly passed"
+    fi
+    case "$mode" in
+      fail) want='FAIL: mktemp 실패' ;;
+      empty) want='FAIL: mktemp 가 빈 경로를 냄' ;;
+      nondir) want="FAIL: mktemp 경로가 디렉터리가 아님: $tmp/not-a-dir" ;;
+    esac
+    grep -Fq "$want" <<<"$out" || fail "mktemp $mode negative control missing diagnostic '$want': $out"
+  done
+fi
+
+echo 'PR governance workflow and installer INV-10 tests OK (metadata split, no job-level skip, unconditional forced install, mktemp fail-closed negative controls)'
