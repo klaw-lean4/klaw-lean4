@@ -42,7 +42,7 @@ fn main() {
         }
         build_files.push(p);
     }
-    let parse_pack_rs_path = crate_root.join("src").join("parse_pack.rs");
+    let parse_pack_rs_path = crates_dir.join("klaw-pack").join("src").join("parse_pack.rs");
     let crate_cargo_toml_path = crate_root.join("Cargo.toml");
     let repos_lock_path = repo_root.join("repos.lock.json");
     let root_cargo_toml_path = repo_root.join("Cargo.toml");
@@ -64,7 +64,7 @@ fn main() {
     let root_cargo_toml_txt = std::fs::read_to_string(&root_cargo_toml_path)
         .unwrap_or_else(|e| fail(&format!("루트 Cargo.toml 읽기 실패: {e}")));
     let parse_pack_rs_src = std::fs::read_to_string(&parse_pack_rs_path)
-        .unwrap_or_else(|e| fail(&format!("src/parse_pack.rs 읽기 실패: {e}")));
+        .unwrap_or_else(|e| fail(&format!("crates/klaw-pack/src/parse_pack.rs 읽기 실패: {e}")));
     let main_rs_path = crate_root.join("src").join("main.rs");
     let main_rs_src = std::fs::read_to_string(&main_rs_path)
         .unwrap_or_else(|e| fail(&format!("src/main.rs 읽기 실패: {e}")));
@@ -140,6 +140,10 @@ fn main() {
     watch.extend(git.watch);
     if crate_root.join("src").is_dir() {
         watch.push(crate_root.join("src"));
+    }
+    let klaw_pack_src = crates_dir.join("klaw-pack").join("src");
+    if klaw_pack_src.is_dir() {
+        watch.push(klaw_pack_src);
     }
     emit_rerun(&watch);
 }

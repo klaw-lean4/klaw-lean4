@@ -8,20 +8,16 @@
 //! 단계마다 Rust 실행 파일(klaw-xml, klaw-resolve, klaw-check, klaw-emit, klaw-tables, klaw-num,
 //! klaw-sem, klaw-rec, klaw-norm)을 부르고, 단계 사이는 파일(JSONL)로만 잇는다. Python 을 실행하지 않는다.
 
-mod conv;
 mod kmem;
 mod knpcache;
 mod lean_replay;
-mod parse_pack;
-mod pickle;
-mod pyjson;
 mod slice;
 mod stage_ckpt;
 
-use conv::{law_to_pv, pv_to_json};
+use klaw_pack::conv::{law_to_pv, pv_to_json};
 use indexmap::IndexMap;
-use pickle::PV;
-use pyjson::{indent1, py_float, py_str, std_line, std_string};
+use klaw_pack::pickle::PV;
+use klaw_pack::pyjson::{indent1, py_float, py_str, std_line, std_string};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -3802,7 +3798,7 @@ const PACK_PENDING_MAX_ENTRIES: usize = 2048;
 const PACK_PENDING_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn flush_pack_pending(
-    stores: &[parse_pack::ParsePackStore],
+    stores: &[klaw_pack::parse_pack::ParsePackStore],
     pending: &mut Vec<(String, Vec<u8>)>,
     pending_bytes: &mut usize,
     label: &str,
@@ -3833,7 +3829,7 @@ fn pack_pending_should_flush(pending: &[(String, Vec<u8>)], pending_bytes: usize
 /// 레코드 상한(원문 256MiB·압축 288MiB) 초과는 캐시 생략이 아니라 명시 오류다:
 /// 조용히 버리면 재개 지점이 사라지므로 빌드 실패로 드러낸다.
 fn pack_pending_push(
-    stores: &[parse_pack::ParsePackStore],
+    stores: &[klaw_pack::parse_pack::ParsePackStore],
     pending: &mut Vec<(String, Vec<u8>)>,
     pending_bytes: &mut usize,
     other_pending_bytes: usize,
@@ -3876,7 +3872,7 @@ fn legacy_pkl_migration_marker(migrated: usize) -> Option<String> {
 /// ctx_pack 엔트리가 조회 경로와 같은 기준(페이로드 무결성 + sha256/context/doc 표지)으로
 /// 실제 적중 가능한지 확인한다(#1054 cue NB). 무결하지만 표지가 잘못된 엔트리는 조회에서
 /// 미스로 떨어지므로, 자가치유 판정도 같은 기준으로 봐야 보충이 건너뛰어지지 않는다(INV-07).
-fn ctx_pack_entry_valid(store: &parse_pack::ParsePackStore, sha: &str) -> bool {
+fn ctx_pack_entry_valid(store: &klaw_pack::parse_pack::ParsePackStore, sha: &str) -> bool {
     let Some(bytes) = store.get(sha) else { return false };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return false };
     id_str(&val["sha256"]) == sha
@@ -3930,7 +3926,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut writer = if b.a.parse_cache_readonly {
         None
     } else {
-        Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
+        Some(klaw_pack::pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
     };
     if b.a.parse_cache_readonly {
         // 읽기 전용 모드 (#545): 쉼표(,)로 구분된 복수 캐시 파일을 순서대로 조회한다.
@@ -3944,7 +3940,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 if !Path::new(p_item).exists() {
                     return None;
                 }
-                match pickle::scan(p_item) {
+                match klaw_pack::pickle::scan(p_item) {
                     Ok(r) => Some((p_item.to_string(), r)),
                     Err(x) => {
                         if dbg {
@@ -3987,7 +3983,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     }
                     let mut ro_applied: Vec<usize> = Vec::new();
                     let mut ro_shas: Vec<String> = Vec::new();
-                    let r = pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
+                    let r = klaw_pack::pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
                         let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
                         let PV::Tuple(t) = &v else { return Err(std::io::Error::other("entry")) };
                         if t.len() != 3 {
@@ -4042,7 +4038,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     } else {
         let refs = if pc_path.exists() {
-            match pickle::scan(&pc_s) {
+            match klaw_pack::pickle::scan(&pc_s) {
                 Ok(r) => Some(r),
                 Err(x) => {
                     if dbg {
@@ -4083,7 +4079,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     by_sha.entry(h.as_str()).or_default().push(i);
                 }
             }
-            let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, mut v| {
+            let r = klaw_pack::pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, mut v| {
                 let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
                 let PV::Tuple(t) = &mut v else { return Err(std::io::Error::other("entry")) };
                 let t = std::mem::take(t);
@@ -4101,7 +4097,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         }
                         let law = pv_to_json(&t[2])?;
                         if !b.a.parse_cache_readonly && !pkl_migrated_shas.contains(sha) {
-                            let stripped_skel = parse_pack::strip_dynamic_fields(&law);
+                            let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&law);
                             let bytes = std_line(&stripped_skel);
                             // 이주 수집도 대기열 상한을 지킨다. 넘친 건은 조립 단계
                             // pack_pending_push 가 상한 안에서 다시 수집한다.
@@ -4111,7 +4107,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                                 pkl_migrated_shas.insert(sha.clone());
                             }
                         }
-                        let (patched, _) = parse_pack::inject_file_and_future_flags(
+                        let (patched, _) = klaw_pack::parse_pack::inject_file_and_future_flags(
                             law,
                             &basename(f),
                             "",
@@ -4151,7 +4147,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 pkl_migrated_shas.clear();
                 hits = Spool::new(tmp.join("hits.jsonl"))?;
                 let _ = fs::remove_file(&new_pc);
-                writer = Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?);
+                writer = Some(klaw_pack::pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?);
             }
         }
     }
@@ -4206,10 +4202,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         .map(parse_cache_parent_dirs)
         .unwrap_or_default();
 
-    let mut raw_pack_read_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
-    let mut raw_pack_write_store: Option<parse_pack::ParsePackStore> = None;
-    let mut ctx_pack_read_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
-    let mut ctx_pack_write_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
+    let mut raw_pack_read_stores: Vec<klaw_pack::parse_pack::ParsePackStore> = Vec::new();
+    let mut raw_pack_write_store: Option<klaw_pack::parse_pack::ParsePackStore> = None;
+    let mut ctx_pack_read_stores: Vec<klaw_pack::parse_pack::ParsePackStore> = Vec::new();
+    let mut ctx_pack_write_stores: Vec<klaw_pack::parse_pack::ParsePackStore> = Vec::new();
 
     if b.a.parse_cache_readonly {
         let ro_existing_dirs: Vec<PathBuf> = explicit_pc_dirs
@@ -4224,7 +4220,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             .cloned();
 
         for d in &ro_existing_dirs {
-            ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
+            ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
                 d.join(&ctx_pack_subdir),
                 true,
             ));
@@ -4233,16 +4229,16 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if raw_pack_allowed {
                 let rdir = cd.join(&raw_pack_subdir);
                 sweep_pack_stale_tmps(&rdir);
-                raw_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
-                raw_pack_write_store = Some(parse_pack::ParsePackStore::new_with_mode(rdir, false));
+                raw_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
+                raw_pack_write_store = Some(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir, false));
             }
             let cdir = cd.join(&ctx_pack_subdir);
             sweep_pack_stale_tmps(&cdir);
-            ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
-            ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir, false));
+            ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
+            ctx_pack_write_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir, false));
         } else if raw_pack_allowed {
             for d in &ro_existing_dirs {
-                raw_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
+                raw_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
                     d.join(&raw_pack_subdir),
                     true,
                 ));
@@ -4262,22 +4258,22 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if raw_pack_allowed {
                 let rdir = d.join(&raw_pack_subdir);
                 sweep_pack_stale_tmps(&rdir);
-                raw_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
-                raw_pack_write_store = Some(parse_pack::ParsePackStore::new_with_mode(rdir, false));
+                raw_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
+                raw_pack_write_store = Some(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir, false));
             }
             let cdir = d.join(&ctx_pack_subdir);
             sweep_pack_stale_tmps(&cdir);
-            ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
-            ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir, false));
+            ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
+            ctx_pack_write_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir, false));
             for pc_dir in &explicit_pc_dirs {
                 if !same_resolved_dir(pc_dir, d) {
                     let shared_cdir = pc_dir.join(&ctx_pack_subdir);
                     sweep_pack_stale_tmps(&shared_cdir);
-                    ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
+                    ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
                         shared_cdir.clone(),
                         false,
                     ));
-                    ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(
+                    ctx_pack_write_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
                         shared_cdir,
                         false,
                     ));
@@ -4357,7 +4353,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                                 );
                                 continue;
                             }
-                            let (patched, _) = parse_pack::inject_file_and_future_flags(
+                            let (patched, _) = klaw_pack::parse_pack::inject_file_and_future_flags(
                                 val,
                                 &basename(f),
                                 "",
@@ -4585,7 +4581,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 // 256-버킷 Pack 배치 수집 (#1016 PR-1, #1054): 건별 디스크 재작성 대신 루프 중 상한 단위로 기록한다.
                 if r_pack_zero {
                     if !*is_ctx && raw_pack_allowed && raw_pack_write_store.is_some() {
-                        let stripped = parse_pack::strip_dynamic_fields(&law);
+                        let stripped = klaw_pack::parse_pack::strip_dynamic_fields(&law);
                         let bytes = std_line(&stripped);
                         pack_pending_push(
                             raw_pack_write_store.as_slice(),
@@ -4602,7 +4598,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         && !pkl_migrated_shas.contains(sha)
                     {
                         let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
-                        let stripped_skel = parse_pack::strip_dynamic_fields(&skel);
+                        let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&skel);
                         let bytes = std_line(&stripped_skel);
                         pack_pending_push(
                             &ctx_pack_write_stores,
@@ -4650,7 +4646,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     if need_pkl || need_ctx {
                         let skel = context_view(law.clone());
                         if need_ctx {
-                            let stripped_skel = parse_pack::strip_dynamic_fields(&skel);
+                            let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&skel);
                             pack_pending_push(
                                 &ctx_pack_write_stores,
                                 &mut ctx_pack_pending,
@@ -4863,7 +4859,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
 }
 
 fn json_to_pv_s(v: &Value) -> R<PV> {
-    conv::json_to_pv(v).map_err(e("pv"))
+    klaw_pack::conv::json_to_pv(v).map_err(e("pv"))
 }
 
 #[derive(Deserialize)]
@@ -13148,8 +13144,8 @@ mod tests {
 
         let cv_from_full = context_view(full_val);
         assert_eq!(cv_from_full, ctx_val);
-        let pv = conv::law_to_pv(&cv_from_full).unwrap();
-        let roundtripped = conv::pv_to_json(&pv).unwrap();
+        let pv = klaw_pack::conv::law_to_pv(&cv_from_full).unwrap();
+        let roundtripped = klaw_pack::conv::pv_to_json(&pv).unwrap();
         assert_eq!(roundtripped, ctx_val);
     }
 
@@ -16481,8 +16477,8 @@ mod tests {
         let dir = mk_temp_dir("inv10_pack_zero_diff");
         let pack_dir = dir.join("raw_pack");
         let ctx_dir = dir.join("ctx_pack");
-        let raw_store = parse_pack::ParsePackStore::new(pack_dir.clone());
-        let ctx_store = parse_pack::ParsePackStore::new(ctx_dir.clone());
+        let raw_store = klaw_pack::parse_pack::ParsePackStore::new(pack_dir.clone());
+        let ctx_store = klaw_pack::parse_pack::ParsePackStore::new(ctx_dir.clone());
 
         let sha = "c0ffee00".repeat(8);
         let cold_raw = json!({
@@ -16512,8 +16508,8 @@ mod tests {
         });
 
         // Pack 저장 (동적 필드 제거)
-        let stripped_raw = parse_pack::strip_dynamic_fields(&cold_raw);
-        let stripped_ctx = parse_pack::strip_dynamic_fields(&context_view(cold_raw.clone()));
+        let stripped_raw = klaw_pack::parse_pack::strip_dynamic_fields(&cold_raw);
+        let stripped_ctx = klaw_pack::parse_pack::strip_dynamic_fields(&context_view(cold_raw.clone()));
         assert_eq!(raw_store.put_batch(&[(sha.clone(), std_line(&stripped_raw))]).unwrap(), 1);
         assert_eq!(ctx_store.put_batch(&[(sha.clone(), std_line(&stripped_ctx))]).unwrap(), 1);
 
@@ -16529,7 +16525,7 @@ mod tests {
             assert_eq!(id_str(&hit_val["sha256"]), sha);
             assert!(!truthy(hit_val.get("context")));
             let (mut warm_restored, _) =
-                parse_pack::inject_file_and_future_flags(hit_val, "renamed_input.xml", "", false);
+                klaw_pack::parse_pack::inject_file_and_future_flags(hit_val, "renamed_input.xml", "", false);
             let n_warm = count_future_articles(&mut warm_restored, eff_date, false);
             mark_expired(&mut warm_restored, eff_date).unwrap();
 
@@ -16550,7 +16546,7 @@ mod tests {
             let ctx_val: Value = serde_json::from_slice(&ctx_bytes).unwrap();
             assert!(truthy(ctx_val.get("context")));
             let (mut warm_ctx, _) =
-                parse_pack::inject_file_and_future_flags(ctx_val, "renamed_ctx.xml", "", true);
+                klaw_pack::parse_pack::inject_file_and_future_flags(ctx_val, "renamed_ctx.xml", "", true);
             let _ = count_future_articles(&mut warm_ctx, eff_date, true);
             mark_expired(&mut warm_ctx, eff_date).unwrap();
             assert_eq!(
@@ -16562,7 +16558,7 @@ mod tests {
 
         // unique_tmp 포맷이 cleanup_stale_unique_tmp_files 의 <name>.<pid>.<seq>.<nanos>.tmp 규격과 정확히 일치하는지 검증.
         let bpath = pack_dir.join("bc0.pack");
-        let tmp_sample = parse_pack::unique_tmp(&bpath);
+        let tmp_sample = klaw_pack::parse_pack::unique_tmp(&bpath);
         let tname = tmp_sample.file_name().unwrap().to_str().unwrap();
         let rest = tname.strip_prefix("bc0.pack.").and_then(|s| s.strip_suffix(".tmp")).expect("must match cleanup_stale_unique_tmp_files pattern");
         let parts: Vec<&str> = rest.split('.').collect();
@@ -16570,7 +16566,7 @@ mod tests {
         assert!(parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
 
         // 배치 성능 대조(300건): 단일 put_batch 호출이 버킷당 1회 기록으로 동작해 빠르게 완료되는지 확인.
-        let bench_store = parse_pack::ParsePackStore::new(dir.join("bench_pack"));
+        let bench_store = klaw_pack::parse_pack::ParsePackStore::new(dir.join("bench_pack"));
         let batch_entries: Vec<(String, Vec<u8>)> = (0..300u32)
             .map(|k| {
                 let key = format!("{:02x}{k:062x}", k & 0xff);
@@ -16598,7 +16594,7 @@ mod tests {
         let cache_dir = dir.join("cache");
         fs::create_dir_all(&cache_dir).unwrap();
         let raw_pack_dir = cache_dir.join(format!("parse_raw_v_{PARSE_CACHE_VER_BASE}"));
-        let store = parse_pack::ParsePackStore::new(raw_pack_dir.clone());
+        let store = klaw_pack::parse_pack::ParsePackStore::new(raw_pack_dir.clone());
 
         let base_law = json!({
             "file": "old.xml",
@@ -16625,7 +16621,7 @@ mod tests {
             "annexes": [],
             "expiry": {"targets": [], "skipped": []}
         });
-        let stripped = parse_pack::strip_dynamic_fields(&base_law);
+        let stripped = klaw_pack::parse_pack::strip_dynamic_fields(&base_law);
         store.put_batch(&[(real_sha.clone(), std_line(&stripped))]).unwrap();
 
         // klaw-xml 경로를 존재하지 않는 파수꾼으로 두면: Pack 히트 시에는 klaw-xml 미호출로 성공하고,
@@ -16831,18 +16827,18 @@ mod tests {
         };
 
         // Populate two separate ctx_pack directories (NO .pkl files on disk!) + prec's doc-isolated raw_pack.
-        let store_ctx_a = parse_pack::ParsePackStore::new(ro_a.join(format!("parse_ctx_v_{cver_rt}")));
-        let store_ctx_b = parse_pack::ParsePackStore::new(ro_b.join(format!("parse_ctx_v_{cver_rt}")));
+        let store_ctx_a = klaw_pack::parse_pack::ParsePackStore::new(ro_a.join(format!("parse_ctx_v_{cver_rt}")));
+        let store_ctx_b = klaw_pack::parse_pack::ParsePackStore::new(ro_b.join(format!("parse_ctx_v_{cver_rt}")));
         store_ctx_a
             .put_batch(&[(
                 sha_a.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", true, ""))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", true, ""))),
             )])
             .unwrap();
         store_ctx_b
             .put_batch(&[(
                 sha_b.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_b, "OB", true, ""))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_b, "OB", true, ""))),
             )])
             .unwrap();
 
@@ -16854,11 +16850,11 @@ mod tests {
         assert!(prec_raw_subdir.starts_with(&prec_gc_prefix));
         assert_eq!(prec_raw_subdir.strip_prefix(&prec_gc_prefix), Some(pver_rt));
 
-        let store_prec_raw = parse_pack::ParsePackStore::new(doc_cd.join(&prec_raw_subdir));
+        let store_prec_raw = klaw_pack::parse_pack::ParsePackStore::new(doc_cd.join(&prec_raw_subdir));
         store_prec_raw
             .put_batch(&[(
                 sha_raw.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_raw, "P1", false, "prec"))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_raw, "P1", false, "prec"))),
             )])
             .unwrap();
 
@@ -16946,11 +16942,11 @@ mod tests {
         fs::create_dir_all(&law_raw_dir).unwrap();
         let p_law_only = law_raw_dir.join("law_a.xml");
         fs::write(&p_law_only, b"<law id=\"LA\"/>").unwrap();
-        let store_law_raw = parse_pack::ParsePackStore::new(ro_a.join(&law_raw_subdir));
+        let store_law_raw = klaw_pack::parse_pack::ParsePackStore::new(ro_a.join(&law_raw_subdir));
         store_law_raw
             .put_batch(&[(
                 sha_a.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", false, ""))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", false, ""))),
             )])
             .unwrap();
         let out_law_heal = dir.join("out_law_heal");
@@ -16963,7 +16959,7 @@ mod tests {
         ]);
         let mut b_law_heal = Build::new(a_law_heal, Env { rust_root: dir.clone(), bins, probe: mk_probe(pver_rt, cver_v2) }).unwrap();
         stage_parse(&mut b_law_heal).expect("law raw_pack hit must succeed with 0 klaw-xml spawns and backfill ctx_pack_v2");
-        let healed_ctx_store = parse_pack::ParsePackStore::new_with_mode(ro_a.join(format!("parse_ctx_v_{cver_v2}")), true);
+        let healed_ctx_store = klaw_pack::parse_pack::ParsePackStore::new_with_mode(ro_a.join(format!("parse_ctx_v_{cver_v2}")), true);
         assert!(
             healed_ctx_store.get(&sha_a).is_some(),
             "cver-only rotation must backfill parse_ctx_v_{cver_v2} directly from raw_pack hit"
@@ -17046,7 +17042,7 @@ mod tests {
             fs::create_dir_all(&cache_dir).unwrap();
             let pc = cache_dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
             {
-                let mut w = pickle::Writer::create(&pc.to_string_lossy(), header).unwrap();
+                let mut w = klaw_pack::pickle::Writer::create(&pc.to_string_lossy(), header).unwrap();
                 let ent = PV::Tuple(vec![
                     json_to_pv_s(&skel["id"]).unwrap(),
                     json_to_pv_s(&skel["name"]).unwrap(),
@@ -17073,7 +17069,7 @@ mod tests {
             .unwrap();
             let res = stage_parse(&mut b)
                 .map(|_| fs::read(b.laws_path.as_ref().unwrap()).unwrap());
-            let pack = parse_pack::ParsePackStore::new(
+            let pack = klaw_pack::parse_pack::ParsePackStore::new(
                 cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")),
             )
             .get(&real_sha);
@@ -18143,7 +18139,7 @@ fn main() {
     #[test]
     fn second_verify_pack_pending_flush_writes_chunks_and_clears_buffer() {
         let dir = mk_temp_dir("second_verify_pending_flush");
-        let store = parse_pack::ParsePackStore::new(dir.join("pack"));
+        let store = klaw_pack::parse_pack::ParsePackStore::new(dir.join("pack"));
         let mk = |start: u32, n: u32| -> Vec<(String, Vec<u8>)> {
             (start..start + n)
                 .map(|k| {
@@ -18209,7 +18205,7 @@ fn main() {
         });
         let pc_path = dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
         let pkl_ver = PARSE_CTX_VER_BASE.to_string();
-        let mut w = pickle::Writer::create(&pc_path.to_string_lossy(), &pkl_ver).unwrap();
+        let mut w = klaw_pack::pickle::Writer::create(&pc_path.to_string_lossy(), &pkl_ver).unwrap();
         let lp = law_to_pv(&skel).unwrap();
         let idv = json_to_pv_s(&skel["id"]).unwrap();
         let nmv = json_to_pv_s(&skel["name"]).unwrap();
@@ -18250,13 +18246,13 @@ fn main() {
         // 양성: legacy pkl 적중이 ctx_pack 으로 이주되어 zstd(2) 레코드로 기록되고, 산출 laws.jsonl 은 file-first 0-Diff 이다.
         let ctx_pack_dir = cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}"));
         assert!(ctx_pack_dir.is_dir(), "ctx_pack migration directory must exist");
-        let store = parse_pack::ParsePackStore::new(ctx_pack_dir.clone());
+        let store = klaw_pack::parse_pack::ParsePackStore::new(ctx_pack_dir.clone());
         let migrated = store.get(&ctx_sha).expect("ctx_pack must contain migrated legacy entry");
-        assert_eq!(migrated, std_line(&parse_pack::strip_dynamic_fields(&skel)));
-        let bucket = parse_pack::bucket_of_sha(&ctx_sha).unwrap();
+        assert_eq!(migrated, std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&skel)));
+        let bucket = klaw_pack::parse_pack::bucket_of_sha(&ctx_sha).unwrap();
         let ent = store.load_index(bucket).live[&ctx_sha].clone();
-        let blob = fs::read(ctx_pack_dir.join(parse_pack::bucket_filename(bucket))).unwrap();
-        assert_eq!(blob[ent.offset as usize], parse_pack::CODEC_ZSTD, "migrated ctx record must use CODEC_ZSTD");
+        let blob = fs::read(ctx_pack_dir.join(klaw_pack::parse_pack::bucket_filename(bucket))).unwrap();
+        assert_eq!(blob[ent.offset as usize], klaw_pack::parse_pack::CODEC_ZSTD, "migrated ctx record must use CODEC_ZSTD");
 
         let laws = fs::read(b.laws_path.as_ref().unwrap()).unwrap();
         let law: Value = serde_json::from_slice(&laws).unwrap();
@@ -18670,16 +18666,16 @@ fn main() {
         fs::create_dir_all(&cd_partial).unwrap();
         let (law_raw_sub, _) = raw_pack_dir_and_gc_prefix(pver, "");
         let ctx_sub = format!("parse_ctx_v_{cver}");
-        let raw_store = parse_pack::ParsePackStore::new(cd_partial.join(&law_raw_sub));
+        let raw_store = klaw_pack::parse_pack::ParsePackStore::new(cd_partial.join(&law_raw_sub));
         raw_store
             .put_batch(&[
                 (
                     sha1.clone(),
-                    std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
+                    std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
                 ),
                 (
                     sha2.clone(),
-                    std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "L2", false, None))),
+                    std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "L2", false, None))),
                 ),
             ])
             .unwrap();
@@ -18687,7 +18683,7 @@ fn main() {
         // while `parse_ctx_v_<cver>` directory exists on disk with ONLY sha1!
         let pkl_p = cd_partial.join(format!("parse_v_{pver}.pkl"));
         {
-            let mut w = pickle::Writer::create(&pkl_p.to_string_lossy(), cver).unwrap();
+            let mut w = klaw_pack::pickle::Writer::create(&pkl_p.to_string_lossy(), cver).unwrap();
             for (sha, id) in [(&sha1, "L1"), (&sha2, "L2")] {
                 let sk = context_view(mk_law_json(sha, id, false, None));
                 let lp = law_to_pv(&sk).unwrap();
@@ -18699,11 +18695,11 @@ fn main() {
             }
             w.finish().unwrap();
         }
-        let ctx_store_init = parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
+        let ctx_store_init = klaw_pack::parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
         ctx_store_init
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&context_view(mk_law_json(&sha1, "L1", false, None)))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&context_view(mk_law_json(&sha1, "L1", false, None)))),
             )])
             .unwrap();
         assert!(ctx_store_init.contains_live_bounded(&sha1));
@@ -18719,7 +18715,7 @@ fn main() {
         ]);
         let mut b_heal = Build::new(a_heal, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_heal).expect("partial ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
-        let ctx_store_after = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_after = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_after.get(&sha1).is_some() && ctx_store_after.get(&sha2).is_some(),
             "A-NB1/B-NB2: partial parse_ctx_v_{cver} must self-heal missing sha2 even when .pkl already had sha2"
@@ -18748,7 +18744,7 @@ fn main() {
             }
         }
         assert!(corrupted_any, "ctx pack files must exist for payload-corruption control");
-        let ctx_store_corrupt = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_corrupt = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_corrupt.contains_live_bounded(&sha1) && ctx_store_corrupt.contains_live_bounded(&sha2),
             "negative precondition: bounded check still passes payload-corrupted ctx entries"
@@ -18771,7 +18767,7 @@ fn main() {
         ]);
         let mut b_heal2 = Build::new(a_heal2, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_heal2).expect("payload-corrupted ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
-        let ctx_store_healed = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_healed = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_healed.get(&sha1).is_some() && ctx_store_healed.get(&sha2).is_some(),
             "cue NB: payload-corrupted ctx entries must self-heal from raw_pack hits"
@@ -18779,16 +18775,16 @@ fn main() {
 
         // 1a-cueNB2: 무결하지만 표지(doc)가 잘못된 ctx 엔트리도 raw 적중으로 자가치유돼야 한다.
         // 조회는 표지 불일치를 미스로 처리하므로, 자가치유 판정이 무결성만 보면 보충이 건너뛰어진다.
-        let ctx_store_wrong_marker = parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
+        let ctx_store_wrong_marker = klaw_pack::parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
         let mut wrong_marker = context_view(mk_law_json(&sha1, "L1", false, None));
         wrong_marker["doc"] = Value::String("prec".into());
         ctx_store_wrong_marker
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&wrong_marker)),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&wrong_marker)),
             )])
             .unwrap();
-        let ctx_store_wm_ro = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_wm_ro = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_wm_ro.get(&sha1).is_some(),
             "negative precondition: wrong-marker ctx entry is payload-intact"
@@ -18807,7 +18803,7 @@ fn main() {
         ]);
         let mut b_heal3 = Build::new(a_heal3, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_heal3).expect("wrong-marker ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
-        let ctx_store_healed3 = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_healed3 = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_pack_entry_valid(&ctx_store_healed3, &sha1) && ctx_pack_entry_valid(&ctx_store_healed3, &sha2),
             "cue NB2: wrong-marker ctx entry must self-heal from raw_pack hits"
@@ -18818,11 +18814,11 @@ fn main() {
         let shard_cd = dir.join("shard_p01_cd");
         fs::create_dir_all(&ro_parent).unwrap();
         fs::create_dir_all(&shard_cd).unwrap();
-        let shard_raw_store = parse_pack::ParsePackStore::new(shard_cd.join(&law_raw_sub));
+        let shard_raw_store = klaw_pack::parse_pack::ParsePackStore::new(shard_cd.join(&law_raw_sub));
         shard_raw_store
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
             )])
             .unwrap();
         let single_raw = dir.join("single_raw");
@@ -18840,18 +18836,18 @@ fn main() {
         ]);
         let mut b_shard = Build::new(a_shard, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_shard).expect("readonly shard raw_pack hit must backfill own ctx_pack");
-        let shard_ctx_after = parse_pack::ParsePackStore::new_with_mode(shard_cd.join(&ctx_sub), true);
+        let shard_ctx_after = klaw_pack::parse_pack::ParsePackStore::new_with_mode(shard_cd.join(&ctx_sub), true);
         assert!(shard_ctx_after.get(&sha1).is_some(), "B-NB2: readonly shard own --cache-dir ctx_pack must be backfilled");
         assert!(!ro_parent.join(&ctx_sub).exists(), "readonly parent must suffer 0 writes");
 
         // 2. A-NB3: Strict `doc` payload tag validation (empty `doc` rejected in `--doc prec`, non-empty `doc` rejected in `--context`).
         let doc_strict_cd = dir.join("doc_strict_cd");
         let (prec_sub, prec_gc_prefix) = raw_pack_dir_and_gc_prefix(pver, "prec");
-        let untagged_prec_store = parse_pack::ParsePackStore::new(doc_strict_cd.join(&prec_sub));
+        let untagged_prec_store = klaw_pack::parse_pack::ParsePackStore::new(doc_strict_cd.join(&prec_sub));
         untagged_prec_store
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "P1", false, None))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "P1", false, None))),
             )])
             .unwrap();
         let out_untagged = dir.join("out_untagged_doc");
@@ -18868,11 +18864,11 @@ fn main() {
         assert!(err_untagged.contains("klaw-xml"));
 
         let polluted_ctx_cd = dir.join("polluted_ctx_cd");
-        let polluted_ctx_store = parse_pack::ParsePackStore::new(polluted_ctx_cd.join(&ctx_sub));
+        let polluted_ctx_store = klaw_pack::parse_pack::ParsePackStore::new(polluted_ctx_cd.join(&ctx_sub));
         polluted_ctx_store
             .put_batch(&[(
                 sha2.clone(),
-                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "D2", true, Some("prec")))),
+                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "D2", true, Some("prec")))),
             )])
             .unwrap();
         let ctx_only_dir = dir.join("ctx_only_dir");

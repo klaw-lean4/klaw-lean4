@@ -47,7 +47,7 @@ fn usage() {
            guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]\n\
            mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
            compare-build [--strict-bytes] OLD_OUT NEW_OUT\n\
-           migrate-cache --build <OUT_DIR>\n\
+           migrate-cache [--build <OUT_DIR>] [--ctx-pkl <FILE> --ctx-pack <DIR> --ctx-ver <VER>]\n\
            make-brand <out-dir>\n\
            render-review (--build DIR | --diff OLD NEW) --out FILE [--reviewed JSON]\n\
            ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]\n\
