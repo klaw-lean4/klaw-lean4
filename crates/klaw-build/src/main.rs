@@ -18406,6 +18406,593 @@ fn main() {
     }
 
     #[test]
+    fn b3_buildsig_cfg_test_item_bounds_must_not_swallow_production() {
+        use super::buildsig;
+        // 양성(B3-1): `#[cfg(test)]` 아이템 헤더의 `=`(generic 기본값·연관 타입 바인딩·
+        // const-generic 기본값)를 초기화 `=` 로 오인해 뒤따르는 생산 함수를 삼키면 안 된다.
+        let prod_pairs: [(&str, &str); 6] = [
+            (
+                "#[cfg(test)] struct S<T = u8> { a: T } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] struct S<T = u8> { a: T } fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] struct S<const N: usize = 3> { a: [u8; N] } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] struct S<const N: usize = 3> { a: [u8; N] } fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 0 } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 0 } fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] impl Trait<Item = u8> for S { fn m(&self) -> u32 { 0 } } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] impl Trait<Item = u8> for S { fn m(&self) -> u32 { 0 } } fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] fn t<const N: bool = { 1 < 2 }>() -> u32 { 0 } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] fn t<const N: bool = { 1 < 2 }>() -> u32 { 0 } fn prod() -> u32 { 2 }",
+            ),
+            (
+                // 문장 위치 `#[cfg(test)] if let` 은 아이템이 아니므로 제거하지 않고(과잉 무효화),
+                // 뒤따르는 생산 코드 변경은 반드시 해시에 남아야 한다. extern fn 본문도 마찬가지다.
+                r#"unsafe extern "C" fn prod(x: Option<u32>) -> u32 { #[cfg(test)] if let Some(v) = x { let _ = v; } 1 }"#,
+                r#"unsafe extern "C" fn prod(x: Option<u32>) -> u32 { #[cfg(test)] if let Some(v) = x { let _ = v; } 2 }"#,
+            ),
+        ];
+        for (a, b) in prod_pairs {
+            assert_ne!(
+                buildsig::strip_rust_for_hash(a),
+                buildsig::strip_rust_for_hash(b),
+                "production change after cfg(test) item must stay in hash: {a}"
+            );
+        }
+        // 음성 대조: 테스트 전용 아이템 내부만 바뀌면 서명은 회전하지 않는다.
+        let test_only_pairs: [(&str, &str); 3] = [
+            (
+                "#[cfg(test)] struct S<T = u8> { a: T } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] struct S<T = u8> { a: u64 } fn prod() -> u32 { 1 }",
+            ),
+            (
+                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 0 } fn prod() -> u32 { 1 }",
+                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 9 } fn prod() -> u32 { 1 }",
+            ),
+            (
+                "#[cfg(test)] const K: bool = 1 < 2; fn prod() -> u32 { 1 }",
+                "#[cfg(test)] const K: bool = 2 < 1; fn prod() -> u32 { 1 }",
+            ),
+        ];
+        for (a, b) in test_only_pairs {
+            assert_eq!(
+                buildsig::strip_rust_for_hash(a),
+                buildsig::strip_rust_for_hash(b),
+                "test-only change must not rotate hash: {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn b3_extract_fn_const_generic_signature_must_not_truncate_body() {
+        use super::buildsig;
+        // 양성(B3-2): const-generic 기본값 안의 비교 `<` 때문에 본문 꼬리가 절단되면 안 된다.
+        let a = "fn f<const N: bool = { 1 < 2 }>(x: u32, y: u32) -> u32 { if x > y { 1 } else { 2 } }";
+        let b = "fn f<const N: bool = { 1 < 2 }>(x: u32, y: u32) -> u32 { if x > y { 1 } else { 3 } }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(a, &["f"]).unwrap(),
+            buildsig::extract_fn_normalized(b, &["f"]).unwrap(),
+            "body tail after const-generic comparison default must be included"
+        );
+        // 시그니처 자체의 const-generic 기본값 변경도 회전해야 한다.
+        let c = "fn f<const N: bool = { 2 < 1 }>(x: u32, y: u32) -> u32 { if x > y { 1 } else { 2 } }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(a, &["f"]).unwrap(),
+            buildsig::extract_fn_normalized(c, &["f"]).unwrap()
+        );
+        // 시프트·반환 타입 const-generic 인자도 본문을 가리면 안 된다.
+        let d = "fn f<const N: usize = { 1 >> 2 }>() -> Foo<{ 3 }> { make(1) }";
+        let e = "fn f<const N: usize = { 1 >> 2 }>() -> Foo<{ 3 }> { make(2) }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(d, &["f"]).unwrap(),
+            buildsig::extract_fn_normalized(e, &["f"]).unwrap()
+        );
+        // 음성 대조: 주석·공백만 다르면 동일하다.
+        let f = "fn f<const N: bool = { 1 < 2 }>(x: u32, y: u32) -> u32 { /* 주석 */ if x > y { 1 } else { 2 } }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(a, &["f"]).unwrap(),
+            buildsig::extract_fn_normalized(f, &["f"]).unwrap()
+        );
+    }
+
+    #[test]
+    fn b3_extract_fn_tracks_callee_helpers_transitively() {
+        use super::buildsig;
+        // 양성(B3-3): 피호출 헬퍼(자유 함수·전이 호출·메서드·매크로·상수·타입) 변경이 회전해야 한다.
+        let helper_pairs: [(&str, &str); 6] = [
+            (
+                "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 }",
+                "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 2 }",
+            ),
+            (
+                "fn main_fn() -> u32 { a() } fn a() -> u32 { b() } fn b() -> u32 { 1 }",
+                "fn main_fn() -> u32 { a() } fn a() -> u32 { b() } fn b() -> u32 { 2 }",
+            ),
+            (
+                "struct S; impl S { fn helper(&self) -> u32 { 1 } fn main_fn(&self) -> u32 { self.helper() } }",
+                "struct S; impl S { fn helper(&self) -> u32 { 2 } fn main_fn(&self) -> u32 { self.helper() } }",
+            ),
+            (
+                "macro_rules! helper { () => { 1 } } fn main_fn() -> u32 { helper!() }",
+                "macro_rules! helper { () => { 2 } } fn main_fn() -> u32 { helper!() }",
+            ),
+            (
+                "const K: u32 = 1; fn main_fn() -> u32 { K }",
+                "const K: u32 = 2; fn main_fn() -> u32 { K }",
+            ),
+            (
+                "type Alias = u8; fn main_fn(x: Alias) -> Alias { x }",
+                "type Alias = u16; fn main_fn(x: Alias) -> Alias { x }",
+            ),
+        ];
+        for (a, b) in helper_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "callee helper change must rotate extract: {a}"
+            );
+        }
+        // 같은 이름의 cfg 변형은 전부 포함한다(한쪽만 고르면 다른 플랫폼 변경을 놓친다).
+        let v1 = "#[cfg(unix)] fn main_fn() -> u32 { 1 } #[cfg(windows)] fn main_fn() -> u32 { 2 }";
+        let v2 = "#[cfg(unix)] fn main_fn() -> u32 { 1 } #[cfg(windows)] fn main_fn() -> u32 { 3 }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(v1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(v2, &["main_fn"]).unwrap()
+        );
+        // 음성 대조: 무관한 함수·테스트 전용 헬퍼·주석만 바뀌면 회전하지 않는다.
+        let n1 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 }";
+        let n2 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(n1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(n2, &["main_fn"]).unwrap(),
+            "unrelated fn change must not rotate extract"
+        );
+        let t1 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } #[cfg(test)] mod tests { fn helper() -> u32 { 9 } }";
+        let t2 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } #[cfg(test)] mod tests { fn helper() -> u32 { 10 } }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(t1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(t2, &["main_fn"]).unwrap(),
+            "test-only helper change must not rotate extract"
+        );
+        // 순환 호출·상수 체인·where 절 시그니처에서도 폐쇄가 끝나고 변경이 회전한다.
+        let c1 = "const K: u32 = J; const J: u32 = 1; fn main_fn() -> u32 { helper() + K } fn helper() -> u32 { main_fn2() } fn main_fn2() -> u32 { 1 }";
+        let c2 = "const K: u32 = J; const J: u32 = 2; fn main_fn() -> u32 { helper() + K } fn helper() -> u32 { main_fn2() } fn main_fn2() -> u32 { 1 }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(c1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(c2, &["main_fn"]).unwrap(),
+            "const chain change must rotate extract"
+        );
+        let w1 = "pub async fn main_fn<T>(x: T) -> u32 where T: Trait<Item = u8> { helper() } fn helper() -> u32 { 1 }";
+        let w2 = "pub async fn main_fn<T>(x: T) -> u32 where T: Trait<Item = u8> { helper() } fn helper() -> u32 { 2 }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(w1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(w2, &["main_fn"]).unwrap(),
+            "where-clause signature must not truncate helper tracking"
+        );
+        // 자격 호출도 자격자가 같은 파일 모듈·Self 이면 헬퍼를 추적한다.
+        let q1 = "mod inner { pub fn helper() -> u32 { 1 } } fn main_fn() -> u32 { inner::helper() }";
+        let q2 = "mod inner { pub fn helper() -> u32 { 2 } } fn main_fn() -> u32 { inner::helper() }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(q1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(q2, &["main_fn"]).unwrap(),
+            "module-qualified helper change must rotate extract"
+        );
+        let s1 = "struct S; impl S { fn helper() -> u32 { 1 } fn main_fn() -> u32 { Self::helper() } }";
+        let s2 = "struct S; impl S { fn helper() -> u32 { 2 } fn main_fn() -> u32 { Self::helper() } }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(s1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(s2, &["main_fn"]).unwrap(),
+            "Self-qualified helper change must rotate extract"
+        );
+        // 같은 파일에서 찾지 못한 피호출자는 침묵 폴백이 아니라 명시 표식으로 남긴다.
+        let u = buildsig::extract_fn_normalized("fn main_fn() -> u32 { external_helper() }", &["main_fn"]).unwrap();
+        assert!(u.contains("unresolved:external_helper"), "unresolved callee must be explicit: {u}");
+        // 외부 타입 자격 호출·타 수신자 메서드는 같은 이름 정의를 끌어오지 않고 표식으로 남긴다
+        // (이름 충돌 캐스케이드 방지 경계. 추적 책임은 호출자의 의존성 rev·파일 해시다).
+        let x1 = "fn main_fn(x: External) -> u32 { x.helper() + External::helper() } fn helper() -> u32 { 1 }";
+        let x2 = "fn main_fn(x: External) -> u32 { x.helper() + External::helper() } fn helper() -> u32 { 2 }";
+        let ex1 = buildsig::extract_fn_normalized(x1, &["main_fn"]).unwrap();
+        assert_eq!(ex1, buildsig::extract_fn_normalized(x2, &["main_fn"]).unwrap());
+        assert!(ex1.contains("unresolved:helper"), "external-qualified callee must be explicit: {ex1}");
+    }
+
+    #[test]
+    fn b3_r2_punct_ufcs_and_const_brace_rpit_bounds_inv10() {
+        use super::buildsig;
+        // BLK-1(a): 공백 없는 `>=`·`>>=` 닫힘+대입에서 초기화 `=` 소실로 뒤 생산 함수를 삼키면 안 된다.
+        let pos_strip: [(&str, &str); 11] = [
+            (
+                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(0) }; pub fn prod() -> u32 { 1 }",
+                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(0) }; pub fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] const C: Option<Option<u32>>=if 1 < 2 { None } else { Some(Some(0)) }; pub fn prod() -> u32 { 1 }",
+                "#[cfg(test)] const C: Option<Option<u32>>=if 1 < 2 { None } else { Some(Some(0)) }; pub fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] const C: Option<Option<Option<u32>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 1 }",
+                "#[cfg(test)] const C: Option<Option<Option<u32>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 2 }",
+            ),
+            (
+                "#[cfg(test)] const C: Option<Option<Option<Option<u32>>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 1 }",
+                "#[cfg(test)] const C: Option<Option<Option<Option<u32>>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 2 }",
+            ),
+            // BLK-1(b): 중첩 UFCS 선두 `<<` 각괄호 깊이(+2) 대칭 처리.
+            (
+                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() {} pub fn prod() -> u32 { 1 }",
+                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() {} pub fn prod() -> u32 { 2 }",
+            ),
+            // BLK-1(c): 시그니처 각괄호 속 `,`·const 식 `{ ... }` + `-> impl Trait` 함수 본문을 Items 로 오분류해 삼키면 안 된다.
+            (
+                "fn prod<T, U>(x: T, _y: U) -> impl Copy where T: Copy { #[cfg(test)] if let Some(v) = Some(1u32) { let _ = v; } x }",
+                "fn prod<T, U>(_x: T, y: U) -> impl Copy where U: Copy { #[cfg(test)] if let Some(v) = Some(1u32) { let _ = v; } y }",
+            ),
+            (
+                "fn prod<T = Foo<{ 1 }>>(x: Option<u32>, _t: T) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 1u32 }",
+                "fn prod<T = Foo<{ 1 }>>(x: Option<u32>, _t: T) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 2u32 }",
+            ),
+            (
+                "pub fn prod<T: Cap<{ 1 + 1 }>>(x: Option<u32>) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 1u32 } pub fn after() -> u32 { 10 }",
+                "pub fn prod<T: Cap<{ 1 + 1 }>>(x: Option<u32>) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 2u32 } pub fn after() -> u32 { 99 }",
+            ),
+            (
+                "pub fn prod<const N: usize>(x: Option<u32>) -> impl Copy where Foo<{ if N > 1 { 2 } else { 1 } }>: Sized { #[cfg(test)] if let Some(v) = x { let _ = v; } 1u32 }",
+                "pub fn prod<const N: usize>(x: Option<u32>) -> impl Copy where Foo<{ if N > 1 { 2 } else { 1 } }>: Sized { #[cfg(test)] if let Some(v) = x { let _ = v; } 2u32 }",
+            ),
+            (
+                "pub fn prod(a: u32) -> bool { trait Tr {} struct L; impl Tr for L {} a > { #[cfg(test)] if a == 1 { let _ = 0; } 1 } } pub fn tail() -> u32 { 1 }",
+                "pub fn prod(a: u32) -> bool { trait Tr {} struct L; impl Tr for L {} a > { #[cfg(test)] if a == 1 { let _ = 0; } 2 } } pub fn tail() -> u32 { 9 }",
+            ),
+            (
+                "pub fn prod(x: &u32) -> u32 { let r: &impl Copy = { #[cfg(test)] if *x == 0 { let _ = 1; } x }; *r + 1 }",
+                "pub fn prod(x: &u32) -> u32 { let r: &impl Copy = { #[cfg(test)] if *x == 0 { let _ = 1; } x }; *r + 2 }",
+            ),
+        ];
+        for (a, b) in pos_strip {
+            assert_ne!(
+                buildsig::strip_rust_for_hash(a),
+                buildsig::strip_rust_for_hash(b),
+                "BLK-1 positive control must rotate: {a}"
+            );
+        }
+        // BLK-1(b) 생산 함수 시그니처에서도 본문 추출이 실패하지 않고 본문 변경 시 회전해야 한다.
+        let ufcs_fn_1 = "pub fn main_fn<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 1 } const TAIL: u32 = 0;";
+        let ufcs_fn_2 = "pub fn main_fn<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 2 } const TAIL: u32 = 0;";
+        assert_ne!(
+            buildsig::extract_fn_normalized(ufcs_fn_1, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(ufcs_fn_2, &["main_fn"]).unwrap(),
+            "production fn with nested UFCS `<<` must extract body and rotate"
+        );
+        // 음성 대조: 테스트 전용 `>=`/`>>=`/`<<` 아이템이나 `impl Foo<{ N + 1 }>` 내부 `#[cfg(test)]` 메서드만 바뀌면 무회전.
+        let neg_strip: [(&str, &str); 3] = [
+            (
+                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(0) }; pub fn prod() -> u32 { 1 }",
+                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(9) }; pub fn prod() -> u32 { 1 }",
+            ),
+            (
+                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 1 } pub fn prod() -> u32 { 7 }",
+                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 9 } pub fn prod() -> u32 { 7 }",
+            ),
+            (
+                "impl<const N: usize> Foo<{ N + 1 }> { #[cfg(test)] fn t() -> u32 { 1 } pub fn prod() -> u32 { 7 } }",
+                "impl<const N: usize> Foo<{ N + 1 }> { #[cfg(test)] fn t() -> u32 { 2 } pub fn prod() -> u32 { 7 } }",
+            ),
+        ];
+        for (a, b) in neg_strip {
+            assert_eq!(
+                buildsig::strip_rust_for_hash(a),
+                buildsig::strip_rust_for_hash(b),
+                "BLK-1 negative control must not rotate: {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn b3_r2_extract_fn_closure_edges_and_const_generic_param_inv10() {
+        use super::buildsig;
+        // BLK-2(a)~(e) 양성 대조: 모든 같은 파일 헬퍼·참조 변형에서 변경 시 서명이 회전해야 한다.
+        let pos_extract: [(&str, &str); 19] = [
+            // (a) self turbofish & 중첩 제네릭(`>>`) 자격 호출
+            (
+                "struct S; impl S { fn helper<T>(&self) -> u32 { 1 } pub fn main_fn(&self) -> u32 { self.helper::<u32>() } }",
+                "struct S; impl S { fn helper<T>(&self) -> u32 { 2 } pub fn main_fn(&self) -> u32 { self.helper::<u32>() } }",
+            ),
+            (
+                "struct S<T>(T); impl<T> S<T> { fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { S::<Option<u32>>::helper() }",
+                "struct S<T>(T); impl<T> S<T> { fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { S::<Option<u32>>::helper() }",
+            ),
+            // (b) 자격 fn 포인터·구조체 필드·분기/match/캐스트 fn 포인터
+            (
+                "mod inner { pub fn helper(x: u32) -> u32 { x + 1 } } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(inner::helper) }",
+                "mod inner { pub fn helper(x: u32) -> u32 { x + 2 } } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(inner::helper) }",
+            ),
+            (
+                "struct S; impl S { fn helper(x: u32) -> u32 { x + 1 } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(Self::helper) } }",
+                "struct S; impl S { fn helper(x: u32) -> u32 { x + 2 } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(Self::helper) } }",
+            ),
+            (
+                "struct Cb { f: fn() -> u32 } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = Cb { f: helper }; (c.f)() }",
+                "struct Cb { f: fn() -> u32 } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = Cb { f: helper }; (c.f)() }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } fn other() -> u32 { 9 } pub fn main_fn(b: bool) -> u32 { let f = if b { helper } else { other }; f() }",
+                "fn helper() -> u32 { 2 } fn other() -> u32 { 9 } pub fn main_fn(b: bool) -> u32 { let f = if b { helper } else { other }; f() }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(k: u32) -> u32 { let f = match k { _ => helper as fn() -> u32 }; f() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(k: u32) -> u32 { let f = match k { _ => helper as fn() -> u32 }; f() }",
+            ),
+            // (c) 튜플 구조체/튜플 변형 2번째 타입·상수 패턴·&raw mut STATIC·where 2번째 타입
+            (
+                "type A = u8; type B = u8; type C = u8; pub struct Tup(A, B, C); pub fn main_fn(t: Tup) -> usize { std::mem::size_of_val(&t) }",
+                "type A = u8; type B = u64; type C = u8; pub struct Tup(A, B, C); pub fn main_fn(t: Tup) -> usize { std::mem::size_of_val(&t) }",
+            ),
+            (
+                "const MAGIC: u32 = 42; pub fn main_fn(x: u32) -> bool { if let MAGIC = x { true } else { false } }",
+                "const MAGIC: u32 = 99; pub fn main_fn(x: u32) -> bool { if let MAGIC = x { true } else { false } }",
+            ),
+            (
+                "static mut BUF: [u8; 2] = [1, 2]; pub fn main_fn() -> u8 { unsafe { (*(&raw mut BUF))[0] } }",
+                "static mut BUF: [u8; 2] = [9, 2]; pub fn main_fn() -> u8 { unsafe { (*(&raw mut BUF))[0] } }",
+            ),
+            (
+                "type Alias = u8; pub fn main_fn<T>() -> usize where T: Copy, Alias: Clone { 0 }",
+                "type Alias = u64; pub fn main_fn<T>() -> usize where T: Copy, Alias: Clone { 0 }",
+            ),
+            // (d) use 별칭·모듈 별칭·글롭 열거형 변형
+            (
+                "mod inner { pub fn helper() -> u32 { 1 } } use inner::helper as h; pub fn main_fn() -> u32 { h() }",
+                "mod inner { pub fn helper() -> u32 { 2 } } use inner::helper as h; pub fn main_fn() -> u32 { h() }",
+            ),
+            (
+                "mod inner { pub fn helper() -> u32 { 1 } } use inner as m; pub fn main_fn() -> u32 { m::helper() }",
+                "mod inner { pub fn helper() -> u32 { 2 } } use inner as m; pub fn main_fn() -> u32 { m::helper() }",
+            ),
+            (
+                "#[repr(u8)] enum Mode { Fast = 1, Full = 2 } pub fn main_fn() -> u8 { use Mode::*; Fast as u8 }",
+                "#[repr(u8)] enum Mode { Fast = 9, Full = 2 } pub fn main_fn() -> u8 { use Mode::*; Fast as u8 }",
+            ),
+            // (e) included 로컬 타입의 비-self `.method(`·인자 `s.helper()`·필드 체인 `self.inner.helper()`·팩토리 반환 체인 `.method(`
+            (
+                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } pub fn main_fn(x: u32) -> u32 { let h = Helper(x); h.compute() }",
+                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } pub fn main_fn(x: u32) -> u32 { let h = Helper(x); h.compute() }",
+            ),
+            (
+                "struct S(u32); impl S { fn helper(&self) -> u32 { self.0 + 1 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
+                "struct S(u32); impl S { fn helper(&self) -> u32 { self.0 + 2 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
+            ),
+            (
+                "struct Inner(u32); impl Inner { fn helper(&self) -> u32 { self.0 + 1 } } struct Outer { inner: Inner } impl Outer { pub fn main_fn(&self) -> u32 { self.inner.helper() } }",
+                "struct Inner(u32); impl Inner { fn helper(&self) -> u32 { self.0 + 2 } } struct Outer { inner: Inner } impl Outer { pub fn main_fn(&self) -> u32 { self.inner.helper() } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let f = { helper }; let g = helper as fn() -> u32; f() + g() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let f = { helper }; let g = helper as fn() -> u32; f() + g() }",
+            ),
+            (
+                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } fn make(x: u32) -> Helper { Helper(x) } pub fn main_fn(x: u32) -> u32 { make(x).compute() }",
+                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } fn make(x: u32) -> Helper { Helper(x) } pub fn main_fn(x: u32) -> u32 { make(x).compute() }",
+            ),
+        ];
+        for (a, b) in pos_extract {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2 positive control must rotate: {a}"
+            );
+        }
+
+        // compute_stage_base_sigs E2E: parse_pack.rs 와 main.rs 양쪽에서 로컬 구조체 비-self 메서드 변경 시
+        // 각각 parse_raw_ver / parse_ctx_ver 가 실제 회전해야 한다(build.rs 가 parse_pack.rs 를 파일 해시에서 제외하므로 필수).
+        let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
+        let toml = "[workspace.dependencies]\nklaw-xml = \"0.1.0\"\nksem-front = \"0.1.0\"\nklaw-norm = \"0.1.0\"\nserde_json = \"1.0.0\"\n";
+        let pack = pack_src_with("struct PackHelper(u32); impl PackHelper { fn norm(&self) -> u32 { self.0 + 1 } } pub fn strip_dynamic_fields(x: u32) -> u32 { let p = PackHelper(x); p.norm() }");
+        let pack_v2 = pack_src_with("struct PackHelper(u32); impl PackHelper { fn norm(&self) -> u32 { self.0 + 2 } } pub fn strip_dynamic_fields(x: u32) -> u32 { let p = PackHelper(x); p.norm() }");
+        let main_h1 = "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } fn skeleton(x: u32) -> u32 { Helper(x).compute() } fn context_view(x: u32) -> u32 { skeleton(x) }";
+        let main_h2 = "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } fn skeleton(x: u32) -> u32 { Helper(x).compute() } fn context_view(x: u32) -> u32 { skeleton(x) }";
+        let sig1 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack), main_h1, "pipe").unwrap();
+        let sig2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack), main_h2, "pipe").unwrap();
+        let sig_pack2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v2), main_h1, "pipe").unwrap();
+        assert_ne!(sig1.parse_ctx_ver, sig2.parse_ctx_ver, "local type method change in main.rs must rotate parse_ctx_ver");
+        assert_ne!(sig1.parse_raw_ver, sig_pack2.parse_raw_ver, "local type method change in parse_pack.rs must rotate parse_raw_ver");
+
+        // 외부 자격 함수 포인터는 침묵 누락 없이 unresolved 표식을 남겨야 한다.
+        let ext_fp = buildsig::extract_fn_normalized(
+            "pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(External::ext_fn) }",
+            &["main_fn"],
+        )
+        .unwrap();
+        assert!(ext_fp.contains("unresolved:ext_fn"), "external qualified fn pointer must be marked unresolved: {ext_fp}");
+
+        // NB-1 음성 대조: 시그니처 `<const N: usize>` 및 기본값 `<const N: bool = { 1 < 2 }>` 제네릭 파라미터가
+        // 상수 정의로 오인되어 뒤따르는 무관 함수 변경 시 회전하면 안 된다.
+        let nb1_a = "pub fn main_fn<const N: usize>() -> usize { N } pub fn unrelated<const N: usize>() -> usize { 1 }";
+        let nb1_b = "pub fn main_fn<const N: usize>() -> usize { N } pub fn unrelated<const N: usize>() -> usize { 2 }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(nb1_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(nb1_b, &["main_fn"]).unwrap(),
+            "NB-1: unrelated fn with same const-generic param name must not rotate main_fn"
+        );
+        let nb1_def_a = "fn f<const N: bool = { 1 < 2 }>() -> u32 { 1 } fn other() -> u32 { 1 }";
+        let nb1_def_b = "fn f<const N: bool = { 1 < 2 }>() -> u32 { 1 } fn other() -> u32 { 2 }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(nb1_def_a, &["f"]).unwrap(),
+            buildsig::extract_fn_normalized(nb1_def_b, &["f"]).unwrap(),
+            "NB-1: const-generic comparison default must not swallow following unrelated fn into const def"
+        );
+        // 음성 대조: 지역 변수 `let helper = ...` 가 같은 이름의 무관한 자유 함수를 끌어오면 안 되고,
+        // `included` 에 없는 무관한 로컬 구조체의 동명 메서드(`insert`)도 캐스케이드되면 안 된다.
+        let sh_a = "pub fn main_fn() -> u32 { let helper = 5u32; helper + 1 } fn helper() -> u32 { 1 }";
+        let sh_b = "pub fn main_fn() -> u32 { let helper = 5u32; helper + 1 } fn helper() -> u32 { 2 }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(sh_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(sh_b, &["main_fn"]).unwrap(),
+            "local variable shadowing fn name must not pull in unrelated fn"
+        );
+        let un_a = "struct Unrel; impl Unrel { fn insert(&self) -> u32 { 1 } } pub fn main_fn(m: &mut ExternalMap) { m.insert(); }";
+        let un_b = "struct Unrel; impl Unrel { fn insert(&self) -> u32 { 2 } } pub fn main_fn(m: &mut ExternalMap) { m.insert(); }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(un_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(un_b, &["main_fn"]).unwrap(),
+            "unreferenced local struct method must not cascade on common method name"
+        );
+    }
+
+    #[test]
+    fn b3_r3_use_alias_scope_does_not_hide_local_fn_inv10() {
+        use super::buildsig;
+        // B-1 양성 대조: 다른 모듈·함수 스코프의 외부 `use ... as helper` 별칭이 같은 파일의
+        // `fn helper` 추적을 막으면 안 된다(회귀 방지: 같은 이름 별칭이 없는 대조군과 동일 동작).
+        let pos_pairs: [(&str, &str); 6] = [
+            // 다른 모듈 스코프 별칭 + 파일 최상위 fn helper
+            (
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 다른 모듈 스코프 별칭 + 또 다른 모듈의 fn helper/main_fn
+            (
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
+                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
+            ),
+            // 다른 함수 본문 안의 별칭
+            (
+                "fn helper() -> u32 { 1 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
+                "fn helper() -> u32 { 2 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 안쪽 블록·클로저 안의 별칭
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
+            ),
+            // impl 메서드 안의 별칭
+            (
+                "fn helper() -> u32 { 1 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
+                "fn helper() -> u32 { 2 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 같은 블록 안이라도 참조 뒤에 선언된 `use` 는 참조에 적용되지 않는다.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let x = helper(); use std::mem::size_of as helper; x }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let x = helper(); use std::mem::size_of as helper; x }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "out-of-scope use alias must not suppress same-file fn tracking: {a}"
+            );
+        }
+        // B-1 음성 대조: 같은 스코프(파일 루트, 또는 함수 본문 안)의 외부 별칭이 보이는 참조는
+        // 외부 이름으로 취급해 `unresolved:helper` 로 남기고, 외부 `fn helper` 를 끌어오지 않는다.
+        let neg_root_a = "use std::mem::size_of as helper; pub fn main_fn() -> usize { helper::<u8>() }";
+        let neg_root_out = buildsig::extract_fn_normalized(neg_root_a, &["main_fn"]).unwrap();
+        assert!(
+            neg_root_out.contains("unresolved:helper") && !neg_root_out.contains("helper:fn:helper"),
+            "same-scope external alias must stay unresolved: {neg_root_out}"
+        );
+        let neg_block_a = "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { use std::mem::size_of as helper; helper() }";
+        let neg_block_b = "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { use std::mem::size_of as helper; helper() }";
+        let neg_block_out = buildsig::extract_fn_normalized(neg_block_a, &["main_fn"]).unwrap();
+        assert_eq!(
+            neg_block_out,
+            buildsig::extract_fn_normalized(neg_block_b, &["main_fn"]).unwrap(),
+            "block-local external alias shadows outer fn helper for the rest of the block"
+        );
+        assert!(
+            neg_block_out.contains("unresolved:helper") && !neg_block_out.contains("helper:fn:helper"),
+            "block-local external alias must stay unresolved: {neg_block_out}"
+        );
+        // 파일 루트 별칭은 중첩 모듈 안에서도 보인다.
+        let neg_mod_a = "use std::mem::size_of as helper; mod a { pub fn main_fn() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 }";
+        let neg_mod_b = "use std::mem::size_of as helper; mod a { pub fn main_fn() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 }";
+        let neg_mod_out = buildsig::extract_fn_normalized(neg_mod_a, &["main_fn"]).unwrap();
+        assert_eq!(
+            neg_mod_out,
+            buildsig::extract_fn_normalized(neg_mod_b, &["main_fn"]).unwrap(),
+            "root-level alias must apply inside nested module"
+        );
+        assert!(
+            neg_mod_out.contains("unresolved:helper") && !neg_mod_out.contains("helper:fn:helper"),
+            "root-level alias must keep nested use unresolved: {neg_mod_out}"
+        );
+    }
+
+    #[test]
+    fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
+        use super::buildsig;
+        // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
+        // 소속 타입 메서드(`s.helper()`) 색인이 동작해야 한다.
+        let pos_pairs: [(&str, &str); 5] = [
+            (
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { fn helper(&self) -> u32 { self.0.mk() as u32 + 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { fn helper(&self) -> u32 { self.0.mk() as u32 + 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "struct S<T>(T); trait Tr { fn helper(&self) -> u32; } impl<T> Tr for S<T> where T: Copy, T: Clone { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); trait Tr { fn helper(&self) -> u32; } impl<T> Tr for S<T> where T: Copy, T: Clone { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Clone, T: Mk { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Clone, T: Mk { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "struct S<T>(T); impl<T> S<T> where for<'a> &'a T: Into<u32>, T: Copy { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+                "struct S<T>(T); impl<T> S<T> where for<'a> &'a T: Into<u32>, T: Copy { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
+            ),
+            (
+                "trait Tr where Self: Copy, Self: Clone { fn helper(&self) -> u32; } struct S; impl Tr for S { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
+                "trait Tr where Self: Copy, Self: Clone { fn helper(&self) -> u32; } struct S; impl Tr for S { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "multi-predicate where impl/trait method change must rotate extract: {a}"
+            );
+        }
+        // B-3 음성 대조: 다항 `where` impl 안의 `#[cfg(test)]` 아이템만 바뀌면 해시·추출 모두 무회전.
+        let neg_strip: [(&str, &str); 2] = [
+            (
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 1 } fn prod() -> u32 { 7 } }",
+                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 2 } fn prod() -> u32 { 7 } }",
+            ),
+            (
+                "trait T where Self: Copy, Self: Clone { #[cfg(test)] fn t() -> u32 { 1 } fn helper(&self); }",
+                "trait T where Self: Copy, Self: Clone { #[cfg(test)] fn t() -> u32 { 2 } fn helper(&self); }",
+            ),
+        ];
+        for (a, b) in neg_strip {
+            assert_eq!(
+                buildsig::strip_rust_for_hash(a),
+                buildsig::strip_rust_for_hash(b),
+                "test-only item inside multi-where impl/trait must not rotate hash: {a}"
+            );
+        }
+        let neg_ext_a = "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 1 } fn prod() -> u32 { 7 } }";
+        let neg_ext_b = "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 2 } fn prod() -> u32 { 7 } }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_ext_a, &["prod"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_ext_b, &["prod"]).unwrap(),
+            "test-only method in multi-where impl must not rotate prod extract"
+        );
+        // 무관한 로컬 타입 메서드 동명(합성) 메서드는 끌어오지 않는다(과잉 무효화 방지 대조).
+        let un_a = "struct S<T>(T); struct Unrel; impl Unrel { fn helper(&self) -> u32 { 1 } } impl<T> S<T> where T: Copy, T: Clone { fn other(&self) -> u32 { 7 } } pub fn main_fn(s: S<u8>) -> u32 { s.other() }";
+        let un_b = "struct S<T>(T); struct Unrel; impl Unrel { fn helper(&self) -> u32 { 2 } } impl<T> S<T> where T: Copy, T: Clone { fn other(&self) -> u32 { 7 } } pub fn main_fn(s: S<u8>) -> u32 { s.other() }";
+        assert_eq!(
+            buildsig::extract_fn_normalized(un_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(un_b, &["main_fn"]).unwrap(),
+            "unrelated same-name method in another impl must not cascade"
+        );
+    }
+
+    #[test]
     fn b5_files_sha_requires_full_meta_axes_and_rejects_missing_meta_row() {
         let dir = mk_temp_dir("b5_files_sha_axes");
         let xml = dir.join("law.xml");
