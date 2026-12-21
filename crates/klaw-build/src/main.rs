@@ -19297,7 +19297,7 @@ fn main() {
         // 없는 후속 독립 블록을 본문으로 캡처하면 패턴 바인딩이 새어 후속 블록의
         // plain `helper` 참조가 가려진다. 모호 구간은 바인딩 미등록(None degrade,
         // 과잉무효화)으로 접어야 하며 후속 블록 참조는 회전해야 한다.
-        // 일곱 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을
+        // 열한 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을
         // 확인했다.
         let blk1_ambig_pos_pairs: [(&str, &str); 7] = [
             // (1) fn 포인터 turbofish.
@@ -19490,8 +19490,8 @@ fn main() {
                 "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match move |helper: String| helper.len() { f => { let g = helper; g() + f(String::new()) } } }",
             ),
             (
-                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match ..|helper: String| helper.len() { f => { let g = helper; g() + f.end(String::new()) } } }",
-                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match ..|helper: String| helper.len() { f => { let g = helper; g() + f.end(String::new()) } } }",
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match ..|helper: String| helper.len() { f => { let g = helper; g() + (f.end)(String::new()) } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match ..|helper: String| helper.len() { f => { let g = helper; g() + (f.end)(String::new()) } } }",
             ),
         ];
         for (a, b) in nb1_scrutinee_pos_pairs {
@@ -19499,6 +19499,176 @@ fn main() {
                 buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
                 buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
                 "NB-1 scrutinee closure param must not leak into match arms: {a}"
+            );
+        }
+
+        // #1120 BLK-1 잔여 (검증 7911854170) 회귀 양성(10종): `@` 바인딩
+        // or-패턴 3대안의 `|` 는 패턴 구간 안이라 클로저 매개변수 시작이
+        // 아니다. 구간 `helper @ 0` 이 매개변수 모양을 통과해 가짜 바인딩이
+        // 등록되면 else·루프 뒤·다음 갈래 plain 참조가 가려진다(과소무효화).
+        // 선행 `|`·튜플/구조체 하위 패턴 변형까지 패턴 구간 일반화로 막는다.
+        // 열 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust
+        // 임을 확인했다.
+        let blk1_at_orpat_pos_pairs: [(&str, &str); 10] = [
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { if let helper @ 5.. | helper @ 0 | helper @ 1 = n { let _ = helper; 0 } else { let f = helper; f() } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { if let helper @ 5.. | helper @ 0 | helper @ 1 = n { let _ = helper; 0 } else { let f = helper; f() } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { while let helper @ 5.. | helper @ 0 | helper @ 1 = n { break; } let f = helper; f() }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { while let helper @ 5.. | helper @ 0 | helper @ 1 = n { break; } let f = helper; f() }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { match n { helper @ 5.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { let f = helper; f() } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { match n { helper @ 5.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { let f = helper; f() } } }",
+            ),
+            (
+                "const START: u32 = 5; fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { match n { helper @ START.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { let f = helper; f() } } }",
+                "const START: u32 = 5; fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { match n { helper @ START.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { let f = helper; f() } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { match n { _ => match n { helper @ 5.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { let f = helper; f() } } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { match n { _ => match n { helper @ 5.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { let f = helper; f() } } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { match n { | helper @ 0 | helper @ 1 => { 0 } _ => { let f = helper; f() } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { match n { | helper @ 0 | helper @ 1 => { 0 } _ => { let f = helper; f() } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { if let (helper @ 5.. | helper @ 0 | helper @ 1, _) = (n, 0u32) { let _ = helper; 0 } else { let f = helper; f() } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { if let (helper @ 5.. | helper @ 0 | helper @ 1, _) = (n, 0u32) { let _ = helper; 0 } else { let f = helper; f() } }",
+            ),
+            (
+                "struct T { helper: u32 } fn helper() -> usize { 1 } pub fn main_fn(t: T) -> usize { match t { T { helper: helper @ 5.. | helper @ 0 | helper @ 1 } => { 0 } _ => { let f = helper; f() } } }",
+                "struct T { helper: u32 } fn helper() -> usize { 2 } pub fn main_fn(t: T) -> usize { match t { T { helper: helper @ 5.. | helper @ 0 | helper @ 1 } => { 0 } _ => { let f = helper; f() } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(x: Option<u32>) -> usize { match x { Some(helper @ 5.. | helper @ 0 | helper @ 1) => { 0 } _ => { let f = helper; f() } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(x: Option<u32>) -> usize { match x { Some(helper @ 5.. | helper @ 0 | helper @ 1) => { 0 } _ => { let f = helper; f() } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(a: [u32; 2]) -> usize { match a { [helper @ 5.. | helper @ 0 | helper @ 1, ..] => { 0 } _ => { let f = helper; f() } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(a: [u32; 2]) -> usize { match a { [helper @ 5.. | helper @ 0 | helper @ 1, ..] => { 0 } _ => { let f = helper; f() } } }",
+            ),
+        ];
+        for (a, b) in blk1_at_orpat_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 @ or-pattern bar in pattern region must not hide plain fn ref: {a}"
+            );
+        }
+        // BLK-1 `@` or-패턴 음성 대조(4종): 실제 `@` 바인딩 섀도와 범위식
+        // 클로저 `@` 매개변수·튜플 매개변수 섀도는 계속 무회전이어야 한다.
+        let blk1_at_orpat_neg_pairs: [(&str, &str); 4] = [
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { if let helper @ 5.. | helper @ 0 | helper @ 1 = n { helper as usize } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { if let helper @ 5.. | helper @ 0 | helper @ 1 = n { helper as usize } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn(n: u32) -> usize { match n { helper @ 5.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { 0 } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn(n: u32) -> usize { match n { helper @ 5.. | helper @ 0 | helper @ 1 if { true } && true => { helper as usize } _ => { 0 } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { let _r = ..|helper @ _: u32| helper as usize; 0 }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { let _r = ..|helper @ _: u32| helper as usize; 0 }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { let c = |(helper, _): (u32, u32)| helper as usize; c((1, 2)) }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { let c = |(helper, _): (u32, u32)| helper as usize; c((1, 2)) }",
+            ),
+        ];
+        for (a, b) in blk1_at_orpat_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 @ or-pattern control: real binding shadow must not rotate: {a}"
+            );
+        }
+
+        // #1120 BLK-2 (검증 7911854170) 회귀 양성(11종): if let/while let
+        // scrutinee 클로저 매개변수 바인딩은 클로저 본문에만 가시이고
+        // then/루프 본문까지 새면 안 된다. 범위식·일반 클로저, match 본문
+        // 클로저, 중첩 클로저, match scrutinee 중첩 클로저까지 제어 헤더
+        // 구간 캡 일반화로 막는다. 열한 입력 모두 유효 Rust 임을 확인했다.
+        let blk2_scrutinee_pos_pairs: [(&str, &str); 11] = [
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = ..|helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = ..|helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { while let _r = ..|helper: u32| helper as usize { let f = helper; return f(); } 0 }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { while let _r = ..|helper: u32| helper as usize { let f = helper; return f(); } 0 }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { while let _r = |helper: u32| helper as usize { let f = helper; return f(); } 0 }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { while let _r = |helper: u32| helper as usize { let f = helper; return f(); } 0 }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = |helper: u32| match helper { _ => 1usize } { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = |helper: u32| match helper { _ => 1usize } { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = |x: u32| |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = |x: u32| |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match |x: u32| |helper: u32| helper as usize { f => { let g = helper; g() + f(0)(1) } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match |x: u32| |helper: u32| helper as usize { f => { let g = helper; g() + f(0)(1) } } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = |helper: u32| { helper as usize } { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = |helper: u32| { helper as usize } { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if false { 0 } else if let _r = |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if false { 0 } else if let _r = |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = move |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = move |helper: u32| helper as usize { let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { match |helper: u32| { helper as usize } { f => { let g = helper; g() + f(1) } } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { match |helper: u32| { helper as usize } { f => { let g = helper; g() + f(1) } } }",
+            ),
+        ];
+        for (a, b) in blk2_scrutinee_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2 scrutinee closure param must not leak into control body: {a}"
+            );
+        }
+        // BLK-2 음성 대조(4종): scrutinee 클로저 본문 안 섀도, then 본문
+        // 클로저 섀도, 제어문 뒤 클로저 섀도는 계속 무회전이어야 한다.
+        let blk2_scrutinee_neg_pairs: [(&str, &str); 4] = [
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = ..|helper: u32| helper as usize { 0 } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = ..|helper: u32| helper as usize { 0 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { while let _r = |helper: u32| helper as usize { break; } 0 }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { while let _r = |helper: u32| helper as usize { break; } 0 }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = 1 { let c = |helper: u32| helper as usize; c(0) } else { 0 } }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = 1 { let c = |helper: u32| helper as usize; c(0) } else { 0 } }",
+            ),
+            (
+                "fn helper() -> usize { 1 } pub fn main_fn() -> usize { if let _r = match 1 { _ => 1 } { 0 } else { 0 }; let c = |helper: u32| helper as usize; c(0) }",
+                "fn helper() -> usize { 2 } pub fn main_fn() -> usize { if let _r = match 1 { _ => 1 } { 0 } else { 0 }; let c = |helper: u32| helper as usize; c(0) }",
+            ),
+        ];
+        for (a, b) in blk2_scrutinee_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2 scrutinee control: real closure shadow must not rotate: {a}"
             );
         }
     }
@@ -19610,7 +19780,7 @@ fn main() {
         // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
         // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
         // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
-        let scoped_pos_cases: [&str; 17] = [
+        let scoped_pos_cases: [&str; 19] = [
             // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
             // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
@@ -19643,6 +19813,10 @@ fn main() {
             // `mut`·제네릭 타입(쉼표 포함) 매개변수 클로저까지 거부하면 안 된다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|mut e: String| e.len(); s.len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: std::collections::HashMap<String, u32>| e.len(); s.len() }",
+            // (j) #1120 BLK-2 (검증 7911854170): if let/while let scrutinee
+            // 클로저 외부 수신자 표식도 유지돼야 한다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { if let _r = |e: String| e.len() { s.len() } else { s.len() } }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { while let _r = ..|e: String| e.len() { break; } s.len() }",
         ];
         for src in scoped_pos_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
@@ -19654,7 +19828,7 @@ fn main() {
 
         // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
         // 수신자는 표식을 남기지 않는다(스코프 정밀도).
-        let scoped_neg_cases: [&str; 14] = [
+        let scoped_neg_cases: [&str; 16] = [
             // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
             // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
@@ -19677,6 +19851,10 @@ fn main() {
             // (i) 음성 대조: `mut`·제네릭 로컬 타입 범위 클로저도 표식이 없다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|mut e: S| e.len(); s.len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } struct G<T, U>(T, U); impl<T, U> G<T, U> { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: G<String, u32>| e.len(); s.len() }",
+            // (j) 음성 대조: if let/while let scrutinee 클로저라도 로컬
+            // 타입이면 표식이 없다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { if let _r = |e: S| e.len() { s.len() } else { s.len() } }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { while let _r = ..|e: S| e.len() { break; } s.len() }",
         ];
         for src in scoped_neg_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
