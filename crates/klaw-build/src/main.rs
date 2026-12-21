@@ -18553,36 +18553,203 @@ fn main() {
     #[test]
     fn issue_1078_block_scrutinee_iter_binding_scope_inv10() {
         use super::buildsig;
-        // 양성: 스크루티니 블록 안 plain `helper` 참조는 바인딩으로 섀도되지 않아야 한다.
-        let pos: [(&str, &str); 3] = [
+        let dir = mk_temp_dir("issue_1078_scrutinee_inv10_valid_rust");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut snippet_idx = 0usize;
+        let mut assert_valid_rust = |edition: &str, code: &str| {
+            let idx = snippet_idx;
+            snippet_idx += 1;
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .env_remove("RUSTFLAGS")
+                .args([
+                    "--edition",
+                    edition,
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-A",
+                    "unused_variables",
+                    "-A",
+                    "dead_code",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} (edition {edition}) must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성(#1078 / #1082 리뷰 A BLK-1·BLK-2·BLK-3):
+        // (a) 기본 `for` / `if let` / `while let` 모두 패턴 바인딩명을 `helper` 로 두고 본문에서는 바인딩을
+        //     plain 참조하지 않은 채 블록 스크루티니/iter 안 plain `helper` 참조가 회전하는지 검증(비공허 INV-03),
+        // (b) 블록 스크루티니/iter 뒤 후위 구문(`.rev()`, `.map(|v| v)`, `&& let`, `&& true`) 5형태 회전 검증,
+        // (c) 스크루티니 블록 내부 지역 `let helper` 가 바깥 then/루프 본문의 plain `helper` 참조로 누수되지 않는지 검증.
+        let pos: [(&str, &str, &str); 10] = [
             (
-                "fn helper() -> u32 { 1 } fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
-                "fn helper() -> u32 { 2 } fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
             ),
             (
-                "fn helper() -> u32 { 1 } fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = { helper(); x } { let _ = v; } 0 }",
-                "fn helper() -> u32 { 2 } fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = { helper(); x } { let _ = v; } 0 }",
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x } { 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x } { 1 } else { 0 } }",
             ),
             (
-                "fn helper() -> u32 { 1 } fn main_fn(x: Option<u32>) -> u32 { while let Some(v) = { helper(); x } { let _ = v; break; } 0 }",
-                "fn helper() -> u32 { 2 } fn main_fn(x: Option<u32>) -> u32 { while let Some(v) = { helper(); x } { let _ = v; break; } 0 }",
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x } { break; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x } { break; } 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) }.map(|v| v) { 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) }.map(|v| v) { 1 } else { 0 } }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() }.map(|v| v) {} 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() }.map(|v| v) {} 0 }",
+            ),
+            (
+                "2024",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
+            ),
+            (
+                "2024",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() } && true {} 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() } && true {} 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; let _ = f(); break; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; let _ = f(); break; } 0 }",
             ),
         ];
-        for (a, b) in pos {
+        for (ed, a, b) in pos {
+            assert_valid_rust(ed, a);
+            assert_valid_rust(ed, b);
             assert_ne!(
                 buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
                 buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "1078 positive control must rotate: {a}"
+                "1078/1082 positive control must rotate: {a}"
             );
         }
-        // 음성: 본문에서 바인딩을 plain 참조하면 같은 파일 fn 변경은 회전하지 않는다.
-        let neg_a = "fn helper() -> u32 { 1 } fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }";
-        let neg_b = "fn helper() -> u32 { 2 } fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(neg_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(neg_b, &["main_fn"]).unwrap(),
-            "1078 negative control must not rotate"
-        );
+
+        // 음성 1(본문·스크루티니 내부 섀도): `for` / `if let` / `while let` 기본 3형태와 후위 5형태에서
+        // 본문 내부 바인딩 섀도만 존재하거나 스크루티니 블록 내부 지역 `let helper` 만 참조할 때는 무회전이어야 한다.
+        let neg_shadow: [(&str, &str, &str); 9] = [
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..3u32 } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { 0..3u32 } { let _ = helper; } 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { x } { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { x } { helper + 1 } else { 0 } }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { x } { let _ = helper; break; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { x } { let _ = helper; break; } 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..3u32 }.rev() { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { 0..3u32 }.rev() { let _ = helper; } 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) }.map(|v| v) { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) }.map(|v| v) { helper + 1 } else { 0 } }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() }.map(|v| v) { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() }.map(|v| v) { let _ = helper; } 0 }",
+            ),
+            (
+                "2024",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } && let Some(x) = Some(2u32) { helper + x } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } && let Some(x) = Some(2u32) { helper + x } else { 0 } }",
+            ),
+            (
+                "2024",
+                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } && true { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } && true { let _ = helper; } 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { v } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { v } else { 0 } }",
+            ),
+        ];
+        for (ed, a, b) in neg_shadow {
+            assert_valid_rust(ed, a);
+            assert_valid_rust(ed, b);
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "1078/1082 shadow negative control must not rotate: {a}"
+            );
+        }
+
+        // 음성 2(무관한 같은 파일 fn 변경 불변): 양성 입력에서 `fn unrelated` 본문만 바뀔 때 무회전이어야 한다.
+        let neg_unrelated: [(&str, &str, &str); 5] = [
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { 1 } else { 0 } }",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { 1 } else { 0 } }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { break; } 0 }",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { break; } 0 }",
+            ),
+            (
+                "2024",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
+            ),
+            (
+                "2021",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
+                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
+            ),
+        ];
+        for (ed, a, b) in neg_unrelated {
+            assert_valid_rust(ed, a);
+            assert_valid_rust(ed, b);
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "1078/1082 unrelated-fn negative control must not rotate: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
