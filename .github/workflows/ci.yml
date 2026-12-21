@@ -47,6 +47,21 @@ jobs:
       - name: Gate mutation tests (test_check_gate.sh)
         run: bash tests/run_check_gate.sh
 
+  governance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+      - name: Install klaw-gov from klaw-spec@v0.1.0
+        run: cargo install --locked --git https://github.com/klaw-lean4/klaw-spec.git --tag v0.1.0 --bin klaw-gov
+      - name: Verify klaw-gov
+        run: |+
+          echo '{"tool_name":"Bash","tool_input":{"command":"echo ok"}}' | klaw-gov sensitive-guard
   kernel-replay:
     runs-on: ubuntu-latest
     steps:

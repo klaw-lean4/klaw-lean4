@@ -8,16 +8,20 @@
 //! 단계마다 Rust 실행 파일(klaw-xml, klaw-resolve, klaw-check, klaw-emit, klaw-tables, klaw-num,
 //! klaw-sem, klaw-rec, klaw-norm)을 부르고, 단계 사이는 파일(JSONL)로만 잇는다. Python 을 실행하지 않는다.
 
+mod conv;
 mod kmem;
 mod knpcache;
 mod lean_replay;
+mod parse_pack;
+mod pickle;
+mod pyjson;
 mod slice;
 mod stage_ckpt;
 
-use klaw_pack::conv::{law_to_pv, pv_to_json};
+use conv::{law_to_pv, pv_to_json};
 use indexmap::IndexMap;
-use klaw_pack::pickle::PV;
-use klaw_pack::pyjson::{indent1, py_float, py_str, std_line, std_string};
+use pickle::PV;
+use pyjson::{indent1, py_float, py_str, std_line, std_string};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -1880,26 +1884,6 @@ fn write_bytes_atomic(p: &Path, b: &[u8]) -> R<()> {
 
 fn lines(p: &Path) -> R<BufReader<File>> {
     Ok(BufReader::with_capacity(1 << 20, File::open(p).map_err(|x| format!("{}: {x}", p.display()))?))
-}
-
-/// `BufRead::lines()`처럼 줄 단위로 읽되, 한 줄이 `max` 바이트를 넘으면 오류로 끊는다 (#917).
-/// 무한정 읽으면 손상된 자식 출력 한 줄이 메모리를 끝없이 잡아먹는다.
-fn read_capped_line<Rd: BufRead>(rd: &mut Rd, max: usize) -> R<Option<String>> {
-    let mut buf = Vec::new();
-    let n = rd.read_until(b'\n', &mut buf).map_err(e("read_line"))?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if n > max {
-        return Err(format!("줄 길이가 상한 {max} 바이트를 넘습니다"));
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    }
-    String::from_utf8(buf).map(Some).map_err(|x| format!("유효하지 않은 UTF-8 줄: {x}"))
 }
 
 fn count_lines(p: &Path) -> R<usize> {
@@ -3818,7 +3802,7 @@ const PACK_PENDING_MAX_ENTRIES: usize = 2048;
 const PACK_PENDING_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 fn flush_pack_pending(
-    stores: &[klaw_pack::parse_pack::ParsePackStore],
+    stores: &[parse_pack::ParsePackStore],
     pending: &mut Vec<(String, Vec<u8>)>,
     pending_bytes: &mut usize,
     label: &str,
@@ -3849,7 +3833,7 @@ fn pack_pending_should_flush(pending: &[(String, Vec<u8>)], pending_bytes: usize
 /// 레코드 상한(원문 256MiB·압축 288MiB) 초과는 캐시 생략이 아니라 명시 오류다:
 /// 조용히 버리면 재개 지점이 사라지므로 빌드 실패로 드러낸다.
 fn pack_pending_push(
-    stores: &[klaw_pack::parse_pack::ParsePackStore],
+    stores: &[parse_pack::ParsePackStore],
     pending: &mut Vec<(String, Vec<u8>)>,
     pending_bytes: &mut usize,
     other_pending_bytes: usize,
@@ -3889,60 +3873,15 @@ fn legacy_pkl_migration_marker(migrated: usize) -> Option<String> {
     (migrated > 0).then(|| format!("[1 parse] legacy .pkl → ctx_pack 이주: {migrated}건"))
 }
 
-/// 문맥 골격 봉투 검증(#1064 BLK-2, #1101 BLK-2; INV-03/04/05).
-/// `klaw-tools::migrate_cache::validate_ctx_skeleton_envelope` 와 1:1 기준이다.
-/// - law 가 JSON 객체이고
-/// - `sha256` 문자열이 키(정규화 64자리 소문자 sha256)와 정확히 같고
-/// - `context` 표지가 정확히 `true` 이며
-/// - `doc` 이 없거나 `null` 이거나 빈 문자열이어야 한다(`--doc` 부속 문서 혼입 차단).
-fn ctx_skeleton_envelope_valid(sha: &str, val: &Value) -> bool {
-    let Some(obj) = val.as_object() else { return false };
-    match obj.get("sha256") {
-        Some(Value::String(s)) if s == sha => {}
-        _ => return false,
-    }
-    if !matches!(obj.get("context"), Some(Value::Bool(true))) {
-        return false;
-    }
-    match obj.get("doc") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty(),
-        _ => false,
-    }
-}
-
 /// ctx_pack 엔트리가 조회 경로와 같은 기준(페이로드 무결성 + sha256/context/doc 표지)으로
 /// 실제 적중 가능한지 확인한다(#1054 cue NB). 무결하지만 표지가 잘못된 엔트리는 조회에서
 /// 미스로 떨어지므로, 자가치유 판정도 같은 기준으로 봐야 보충이 건너뛰어지지 않는다(INV-07).
-fn ctx_pack_entry_valid(store: &klaw_pack::parse_pack::ParsePackStore, sha: &str) -> bool {
+fn ctx_pack_entry_valid(store: &parse_pack::ParsePackStore, sha: &str) -> bool {
     let Some(bytes) = store.get(sha) else { return false };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else { return false };
-    ctx_skeleton_envelope_valid(sha, &val)
-}
-
-/// Pack 히트 경로의 엔트리 봉투 검증(#1104; INV-03/04/05).
-/// - 문맥(ctx) 엔트리는 `ctx_skeleton_envelope_valid` 와 같은 엄격 기준(`sha256 == key`,
-///   `context` 가 JSON `true`, `doc` 은 없음/`null`/`""`)을 쓴다.
-/// - 비문맥(raw) 엔트리는 JSON 객체이며 `sha256` 문자열이 키와 같고, `context` 는 없음/`null`/`false`,
-///   `doc` 은 없음/`null`(요청 doc 이 빈 경우) 또는 요청 doc 과 같은 문자열이어야 한다.
-fn pack_entry_envelope_valid(sha: &str, val: &Value, is_ctx: bool, expected_doc: &str) -> bool {
-    if is_ctx {
-        return expected_doc.is_empty() && ctx_skeleton_envelope_valid(sha, val);
-    }
-    let Some(obj) = val.as_object() else { return false };
-    match obj.get("sha256") {
-        Some(Value::String(s)) if s == sha => {}
-        _ => return false,
-    }
-    match obj.get("context") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        _ => return false,
-    }
-    match obj.get("doc") {
-        None | Some(Value::Null) => expected_doc.is_empty(),
-        Some(Value::String(s)) => s == expected_doc,
-        _ => false,
-    }
+    id_str(&val["sha256"]) == sha
+        && truthy(val.get("context"))
+        && val.get("doc").and_then(|x| x.as_str()).unwrap_or("").is_empty()
 }
 
 fn stage_parse(b: &mut Build) -> R<bool> {
@@ -3991,7 +3930,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut writer = if b.a.parse_cache_readonly {
         None
     } else {
-        Some(klaw_pack::pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
+        Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
     };
     if b.a.parse_cache_readonly {
         // 읽기 전용 모드 (#545): 쉼표(,)로 구분된 복수 캐시 파일을 순서대로 조회한다.
@@ -4005,7 +3944,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 if !Path::new(p_item).exists() {
                     return None;
                 }
-                match klaw_pack::pickle::scan(p_item) {
+                match pickle::scan(p_item) {
                     Ok(r) => Some((p_item.to_string(), r)),
                     Err(x) => {
                         if dbg {
@@ -4048,7 +3987,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     }
                     let mut ro_applied: Vec<usize> = Vec::new();
                     let mut ro_shas: Vec<String> = Vec::new();
-                    let r = klaw_pack::pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
+                    let r = pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
                         let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
                         let PV::Tuple(t) = &v else { return Err(std::io::Error::other("entry")) };
                         if t.len() != 3 {
@@ -4058,27 +3997,23 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                             return Ok(());
                         }
                         if let Some(ids) = by_sha.get(sha.as_str()) {
-                            if !ids.iter().any(|&i| matches!(got[i], Got::None)) {
-                                return Ok(());
-                            }
-                            let law = pv_to_json(&t[2])?;
-                            if !ctx_skeleton_envelope_valid(sha, &law) {
-                                eprintln!(
-                                    "[주의] legacy .pkl 문맥 골격 봉투 불일치로 미스 처리합니다 ({ro_pc}, key={sha})"
-                                );
-                                return Ok(());
-                            }
+                            let mut cached_law: Option<Value> = None;
                             for &i in ids {
                                 if !matches!(got[i], Got::None) {
                                     continue;
                                 }
-                                let (patched, _) = klaw_pack::parse_pack::inject_file_and_future_flags(
-                                    law.clone(),
-                                    &basename(&all_files[i]),
-                                    "",
-                                    true,
-                                );
-                                let (at, n) = hits.put(&std_line(&patched)).map_err(std::io::Error::other)?;
+                                let mut law = match &cached_law {
+                                    Some(v) => v.clone(),
+                                    None => {
+                                        let v = pv_to_json(&t[2])?;
+                                        cached_law = Some(v.clone());
+                                        v
+                                    }
+                                };
+                                if let Some(o) = law.as_object_mut() {
+                                    o.insert("file".into(), Value::String(basename(&all_files[i])));
+                                }
+                                let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
                                 got[i] = Got::Law(0, at, n);
                                 n_hit += 1;
                                 ro_applied.push(i);
@@ -4107,7 +4042,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     } else {
         let refs = if pc_path.exists() {
-            match klaw_pack::pickle::scan(&pc_s) {
+            match pickle::scan(&pc_s) {
                 Ok(r) => Some(r),
                 Err(x) => {
                     if dbg {
@@ -4148,7 +4083,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     by_sha.entry(h.as_str()).or_default().push(i);
                 }
             }
-            let r = klaw_pack::pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, mut v| {
+            let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, mut v| {
                 let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
                 let PV::Tuple(t) = &mut v else { return Err(std::io::Error::other("entry")) };
                 let t = std::mem::take(t);
@@ -4156,9 +4091,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     return Err(std::io::Error::other("entry len"));
                 }
                 let mut any_miss = false;
-                let mut invalid_entry = false;
                 if let Some(ids) = by_sha.get(sha.as_str()) {
-                    let mut cached_law: Option<Value> = None;
                     for &i in ids {
                         let f = &all_files[i];
                         // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
@@ -4166,26 +4099,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                             any_miss = true;
                             continue;
                         }
-                        if invalid_entry {
-                            continue;
-                        }
-                        let law = match &cached_law {
-                            Some(v) => v.clone(),
-                            None => {
-                                let v = pv_to_json(&t[2])?;
-                                if !ctx_skeleton_envelope_valid(sha, &v) {
-                                    eprintln!(
-                                        "[주의] legacy .pkl 문맥 골격 봉투 불일치로 미스 처리합니다 ({pc_s}, key={sha})"
-                                    );
-                                    invalid_entry = true;
-                                    continue;
-                                }
-                                cached_law = Some(v.clone());
-                                v
-                            }
-                        };
+                        let law = pv_to_json(&t[2])?;
                         if !b.a.parse_cache_readonly && !pkl_migrated_shas.contains(sha) {
-                            let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&law);
+                            let stripped_skel = parse_pack::strip_dynamic_fields(&law);
                             let bytes = std_line(&stripped_skel);
                             // 이주 수집도 대기열 상한을 지킨다. 넘친 건은 조립 단계
                             // pack_pending_push 가 상한 안에서 다시 수집한다.
@@ -4195,7 +4111,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                                 pkl_migrated_shas.insert(sha.clone());
                             }
                         }
-                        let (patched, _) = klaw_pack::parse_pack::inject_file_and_future_flags(
+                        let (patched, _) = parse_pack::inject_file_and_future_flags(
                             law,
                             &basename(f),
                             "",
@@ -4206,17 +4122,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         n_hit += 1;
                         used_fshas.insert(sha.clone());
                     }
-                    if invalid_entry {
-                        // 오염 엔트리는 산출·pkl 재기록·ctx_pack 이주 어디에도 남기지 않는다.
-                        dirty = true;
-                    } else {
-                        let ent = PV::Tuple(t);
-                        if any_miss {
-                            pending.insert(sha.clone(), ent);
-                        } else if let Some(w) = writer.as_mut() {
-                            if written_shas.insert(sha.clone()) {
-                                w.entry(&k, &ent)?;
-                            }
+                    let ent = PV::Tuple(t);
+                    if any_miss {
+                        pending.insert(sha.clone(), ent);
+                    } else if let Some(w) = writer.as_mut() {
+                        if written_shas.insert(sha.clone()) {
+                            w.entry(&k, &ent)?;
                         }
                     }
                 } else {
@@ -4240,7 +4151,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 pkl_migrated_shas.clear();
                 hits = Spool::new(tmp.join("hits.jsonl"))?;
                 let _ = fs::remove_file(&new_pc);
-                writer = Some(klaw_pack::pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?);
+                writer = Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?);
             }
         }
     }
@@ -4295,10 +4206,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         .map(parse_cache_parent_dirs)
         .unwrap_or_default();
 
-    let mut raw_pack_read_stores: Vec<klaw_pack::parse_pack::ParsePackStore> = Vec::new();
-    let mut raw_pack_write_store: Option<klaw_pack::parse_pack::ParsePackStore> = None;
-    let mut ctx_pack_read_stores: Vec<klaw_pack::parse_pack::ParsePackStore> = Vec::new();
-    let mut ctx_pack_write_stores: Vec<klaw_pack::parse_pack::ParsePackStore> = Vec::new();
+    let mut raw_pack_read_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
+    let mut raw_pack_write_store: Option<parse_pack::ParsePackStore> = None;
+    let mut ctx_pack_read_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
+    let mut ctx_pack_write_stores: Vec<parse_pack::ParsePackStore> = Vec::new();
 
     if b.a.parse_cache_readonly {
         let ro_existing_dirs: Vec<PathBuf> = explicit_pc_dirs
@@ -4313,7 +4224,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             .cloned();
 
         for d in &ro_existing_dirs {
-            ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
+            ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
                 d.join(&ctx_pack_subdir),
                 true,
             ));
@@ -4322,16 +4233,16 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if raw_pack_allowed {
                 let rdir = cd.join(&raw_pack_subdir);
                 sweep_pack_stale_tmps(&rdir);
-                raw_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
-                raw_pack_write_store = Some(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir, false));
+                raw_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
+                raw_pack_write_store = Some(parse_pack::ParsePackStore::new_with_mode(rdir, false));
             }
             let cdir = cd.join(&ctx_pack_subdir);
             sweep_pack_stale_tmps(&cdir);
-            ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
-            ctx_pack_write_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir, false));
+            ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
+            ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir, false));
         } else if raw_pack_allowed {
             for d in &ro_existing_dirs {
-                raw_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
+                raw_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
                     d.join(&raw_pack_subdir),
                     true,
                 ));
@@ -4351,22 +4262,22 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if raw_pack_allowed {
                 let rdir = d.join(&raw_pack_subdir);
                 sweep_pack_stale_tmps(&rdir);
-                raw_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
-                raw_pack_write_store = Some(klaw_pack::parse_pack::ParsePackStore::new_with_mode(rdir, false));
+                raw_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(rdir.clone(), false));
+                raw_pack_write_store = Some(parse_pack::ParsePackStore::new_with_mode(rdir, false));
             }
             let cdir = d.join(&ctx_pack_subdir);
             sweep_pack_stale_tmps(&cdir);
-            ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
-            ctx_pack_write_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(cdir, false));
+            ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir.clone(), false));
+            ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(cdir, false));
             for pc_dir in &explicit_pc_dirs {
                 if !same_resolved_dir(pc_dir, d) {
                     let shared_cdir = pc_dir.join(&ctx_pack_subdir);
                     sweep_pack_stale_tmps(&shared_cdir);
-                    ctx_pack_read_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
+                    ctx_pack_read_stores.push(parse_pack::ParsePackStore::new_with_mode(
                         shared_cdir.clone(),
                         false,
                     ));
-                    ctx_pack_write_stores.push(klaw_pack::parse_pack::ParsePackStore::new_with_mode(
+                    ctx_pack_write_stores.push(parse_pack::ParsePackStore::new_with_mode(
                         shared_cdir,
                         false,
                     ));
@@ -4433,15 +4344,20 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     let Some(raw_bytes) = store.get(sha) else { continue };
                     match serde_json::from_slice::<Value>(&raw_bytes) {
                         Ok(val) => {
+                            let val_doc = val.get("doc").and_then(|x| x.as_str()).unwrap_or("");
                             let expected_doc = if is_ctx { "" } else { b.a.doc.as_str() };
-                            // 페이로드의 sha256·context·doc 봉투가 조회 요청과 엄격히 일치할 때만 히트로 인정한다(INV-04/05, #1104).
-                            if !pack_entry_envelope_valid(sha, &val, is_ctx, expected_doc) {
+                            let doc_ok = val_doc == expected_doc;
+                            // 페이로드의 sha256·context·doc 표지가 조회 요청과 정확히 일치할 때만 히트로 인정한다(INV-05).
+                            if id_str(&val["sha256"]) != *sha
+                                || truthy(val.get("context")) != is_ctx
+                                || !doc_ok
+                            {
                                 eprintln!(
-                                    "[주의] parse Pack 엔트리 메타·봉투 불일치로 미스 처리합니다 ({f}, key={sha}, is_ctx={is_ctx})"
+                                    "[주의] parse Pack 엔트리 메타 불일치로 미스 처리합니다 ({f}, key={sha}, is_ctx={is_ctx})"
                                 );
                                 continue;
                             }
-                            let (patched, _) = klaw_pack::parse_pack::inject_file_and_future_flags(
+                            let (patched, _) = parse_pack::inject_file_and_future_flags(
                                 val,
                                 &basename(f),
                                 "",
@@ -4508,9 +4424,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         let mut n = 0;
         // 출력 줄 처리 중 오류로 빠져나갈 때 자식을 kill/wait 하지 않으면 klaw-xml 이 살아 남는다 (#917).
         let read_res: R<()> = (|| {
-            let mut rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
-            while let Some(ln) = read_capped_line(&mut rd, 1 << 20).map_err(e("klaw-xml out"))? {
-                let ln = ln;
+            let rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+            for ln in rd.lines() {
+                let ln = ln.map_err(e("klaw-xml out"))?;
                 let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
                 let i = *idx.get(n).ok_or("klaw-xml 출력이 입력보다 많습니다")?;
                 if row["file"].as_str() != Some(all_files[i].as_str()) {
@@ -4669,7 +4585,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 // 256-버킷 Pack 배치 수집 (#1016 PR-1, #1054): 건별 디스크 재작성 대신 루프 중 상한 단위로 기록한다.
                 if r_pack_zero {
                     if !*is_ctx && raw_pack_allowed && raw_pack_write_store.is_some() {
-                        let stripped = klaw_pack::parse_pack::strip_dynamic_fields(&law);
+                        let stripped = parse_pack::strip_dynamic_fields(&law);
                         let bytes = std_line(&stripped);
                         pack_pending_push(
                             raw_pack_write_store.as_slice(),
@@ -4686,7 +4602,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         && !pkl_migrated_shas.contains(sha)
                     {
                         let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
-                        let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&skel);
+                        let stripped_skel = parse_pack::strip_dynamic_fields(&skel);
                         let bytes = std_line(&stripped_skel);
                         pack_pending_push(
                             &ctx_pack_write_stores,
@@ -4734,7 +4650,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     if need_pkl || need_ctx {
                         let skel = context_view(law.clone());
                         if need_ctx {
-                            let stripped_skel = klaw_pack::parse_pack::strip_dynamic_fields(&skel);
+                            let stripped_skel = parse_pack::strip_dynamic_fields(&skel);
                             pack_pending_push(
                                 &ctx_pack_write_stores,
                                 &mut ctx_pack_pending,
@@ -4947,7 +4863,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
 }
 
 fn json_to_pv_s(v: &Value) -> R<PV> {
-    klaw_pack::conv::json_to_pv(v).map_err(e("pv"))
+    conv::json_to_pv(v).map_err(e("pv"))
 }
 
 #[derive(Deserialize)]
@@ -11664,16 +11580,6 @@ mod tests {
         )
     }
 
-    fn test_pack_sources(parse_pack_rs: &str) -> super::buildsig::KlawPackSources<'_> {
-        super::buildsig::KlawPackSources {
-            parse_pack_rs,
-            conv_rs: "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }",
-            pickle_rs: "pub fn stream_entries(x: u32) -> u32 { x + 1 }",
-            pyjson_rs: "pub fn std_line(x: u32) -> u32 { x + 1 }",
-            pack_cargo_toml: "",
-        }
-    }
-
     #[test]
     fn dag_runs_independent_tasks_concurrently() {
         let bar = Arc::new(Barrier::new(2));
@@ -13242,8 +13148,8 @@ mod tests {
 
         let cv_from_full = context_view(full_val);
         assert_eq!(cv_from_full, ctx_val);
-        let pv = klaw_pack::conv::law_to_pv(&cv_from_full).unwrap();
-        let roundtripped = klaw_pack::conv::pv_to_json(&pv).unwrap();
+        let pv = conv::law_to_pv(&cv_from_full).unwrap();
+        let roundtripped = conv::pv_to_json(&pv).unwrap();
         assert_eq!(roundtripped, ctx_val);
     }
 
@@ -16493,13 +16399,13 @@ mod tests {
         let main_v1 = "fn skeleton(c: char) -> u32 { if c == '\"' || c == '}' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
         let main_ctx_chg = "fn skeleton(c: char) -> u32 { if c == '\"' || c == '}' { 1 } else { 3 } }\nfn context_view(x: u32) -> u32 { x }";
 
-        let s_base = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").unwrap();
-        let s_unrel = buildsig::compute_stage_base_sigs(lock_unrelated, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_comment_and_test_only), main_v1, "pipehash1").unwrap();
+        let s_base = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").unwrap();
+        let s_unrel = buildsig::compute_stage_base_sigs(lock_unrelated, toml_v1, "", TEST_CARGO_LOCK, &pack_comment_and_test_only, main_v1, "pipehash1").unwrap();
         // 음성: 무관 저장소(klaw-web, klaw-store) rev 변경 및 parse_pack 주석/테스트 수정은 전 서명을 유지한다.
         assert_eq!(s_base, s_unrel);
 
         // 양성 1: klaw-ingest rev 변경 시 parse_raw, parse_ctx, pipeline 서명이 바뀌고 sem/rec/knp 는 불변.
-        let s_ing = buildsig::compute_stage_base_sigs(lock_ingest_bump, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").unwrap();
+        let s_ing = buildsig::compute_stage_base_sigs(lock_ingest_bump, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_ing.parse_raw_ver);
         assert_ne!(s_base.parse_ctx_ver, s_ing.parse_ctx_ver);
         assert_ne!(s_base.pipeline_base_ver, s_ing.pipeline_base_ver);
@@ -16507,21 +16413,21 @@ mod tests {
         assert_eq!(s_base.knp_src_hash, s_ing.knp_src_hash);
 
         // 양성 2: parse_pack.rs 생산 코드 변경 또는 루트 Cargo.toml 의 klaw-xml 태그 변경 시 parse_raw_ver 변경.
-        let s_pack = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_logic_chg), main_v1, "pipehash1").unwrap();
+        let s_pack = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &pack_logic_chg, main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_pack.parse_raw_ver);
-        let s_toml = buildsig::compute_stage_base_sigs(lock_base, toml_xml_bump, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").unwrap();
+        let s_toml = buildsig::compute_stage_base_sigs(lock_base, toml_xml_bump, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_toml.parse_raw_ver);
         assert_eq!(s_base.sem_base_ver, s_toml.sem_base_ver);
 
         // 양성 3: skeleton() 로직만 변경 시 parse_raw_ver 는 그대로, parse_ctx_ver 만 변경.
-        let s_ctx = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_ctx_chg, "pipehash1").unwrap();
+        let s_ctx = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_ctx_chg, "pipehash1").unwrap();
         assert_eq!(s_base.parse_raw_ver, s_ctx.parse_raw_ver);
         assert_ne!(s_base.parse_ctx_ver, s_ctx.parse_ctx_ver);
 
         // 양성 4: 필수 저장소 rev 누락 또는 비16진 값은 침묵 폴백 없이 즉시 Err 반환.
-        assert!(buildsig::compute_stage_base_sigs(lock_missing_ingest, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").is_err());
+        assert!(buildsig::compute_stage_base_sigs(lock_missing_ingest, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").is_err());
         let bad_hex_lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"NOT_HEX_VALUE"},"klaw-parser":{"rev":"22222222"},"klaw-verify":{"rev":"33333333"}}}"#;
-        assert!(buildsig::compute_stage_base_sigs(bad_hex_lock, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").is_err());
+        assert!(buildsig::compute_stage_base_sigs(bad_hex_lock, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").is_err());
 
         // UTF-8 멀티바이트 이스케이프가 포함된 JSON 문자열도 패닉 없이 파싱되어야 한다.
         let utf8_esc_lock = r#"{"note":"\가나다","repos":{"klaw-ingest":{"rev":"11111111"},"klaw-parser":{"rev":"22222222"},"klaw-verify":{"rev":"33333333"}}}"#;
@@ -16575,8 +16481,8 @@ mod tests {
         let dir = mk_temp_dir("inv10_pack_zero_diff");
         let pack_dir = dir.join("raw_pack");
         let ctx_dir = dir.join("ctx_pack");
-        let raw_store = klaw_pack::parse_pack::ParsePackStore::new(pack_dir.clone());
-        let ctx_store = klaw_pack::parse_pack::ParsePackStore::new(ctx_dir.clone());
+        let raw_store = parse_pack::ParsePackStore::new(pack_dir.clone());
+        let ctx_store = parse_pack::ParsePackStore::new(ctx_dir.clone());
 
         let sha = "c0ffee00".repeat(8);
         let cold_raw = json!({
@@ -16606,8 +16512,8 @@ mod tests {
         });
 
         // Pack 저장 (동적 필드 제거)
-        let stripped_raw = klaw_pack::parse_pack::strip_dynamic_fields(&cold_raw);
-        let stripped_ctx = klaw_pack::parse_pack::strip_dynamic_fields(&context_view(cold_raw.clone()));
+        let stripped_raw = parse_pack::strip_dynamic_fields(&cold_raw);
+        let stripped_ctx = parse_pack::strip_dynamic_fields(&context_view(cold_raw.clone()));
         assert_eq!(raw_store.put_batch(&[(sha.clone(), std_line(&stripped_raw))]).unwrap(), 1);
         assert_eq!(ctx_store.put_batch(&[(sha.clone(), std_line(&stripped_ctx))]).unwrap(), 1);
 
@@ -16623,7 +16529,7 @@ mod tests {
             assert_eq!(id_str(&hit_val["sha256"]), sha);
             assert!(!truthy(hit_val.get("context")));
             let (mut warm_restored, _) =
-                klaw_pack::parse_pack::inject_file_and_future_flags(hit_val, "renamed_input.xml", "", false);
+                parse_pack::inject_file_and_future_flags(hit_val, "renamed_input.xml", "", false);
             let n_warm = count_future_articles(&mut warm_restored, eff_date, false);
             mark_expired(&mut warm_restored, eff_date).unwrap();
 
@@ -16644,7 +16550,7 @@ mod tests {
             let ctx_val: Value = serde_json::from_slice(&ctx_bytes).unwrap();
             assert!(truthy(ctx_val.get("context")));
             let (mut warm_ctx, _) =
-                klaw_pack::parse_pack::inject_file_and_future_flags(ctx_val, "renamed_ctx.xml", "", true);
+                parse_pack::inject_file_and_future_flags(ctx_val, "renamed_ctx.xml", "", true);
             let _ = count_future_articles(&mut warm_ctx, eff_date, true);
             mark_expired(&mut warm_ctx, eff_date).unwrap();
             assert_eq!(
@@ -16656,7 +16562,7 @@ mod tests {
 
         // unique_tmp 포맷이 cleanup_stale_unique_tmp_files 의 <name>.<pid>.<seq>.<nanos>.tmp 규격과 정확히 일치하는지 검증.
         let bpath = pack_dir.join("bc0.pack");
-        let tmp_sample = klaw_pack::parse_pack::unique_tmp(&bpath);
+        let tmp_sample = parse_pack::unique_tmp(&bpath);
         let tname = tmp_sample.file_name().unwrap().to_str().unwrap();
         let rest = tname.strip_prefix("bc0.pack.").and_then(|s| s.strip_suffix(".tmp")).expect("must match cleanup_stale_unique_tmp_files pattern");
         let parts: Vec<&str> = rest.split('.').collect();
@@ -16664,7 +16570,7 @@ mod tests {
         assert!(parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())));
 
         // 배치 성능 대조(300건): 단일 put_batch 호출이 버킷당 1회 기록으로 동작해 빠르게 완료되는지 확인.
-        let bench_store = klaw_pack::parse_pack::ParsePackStore::new(dir.join("bench_pack"));
+        let bench_store = parse_pack::ParsePackStore::new(dir.join("bench_pack"));
         let batch_entries: Vec<(String, Vec<u8>)> = (0..300u32)
             .map(|k| {
                 let key = format!("{:02x}{k:062x}", k & 0xff);
@@ -16692,7 +16598,7 @@ mod tests {
         let cache_dir = dir.join("cache");
         fs::create_dir_all(&cache_dir).unwrap();
         let raw_pack_dir = cache_dir.join(format!("parse_raw_v_{PARSE_CACHE_VER_BASE}"));
-        let store = klaw_pack::parse_pack::ParsePackStore::new(raw_pack_dir.clone());
+        let store = parse_pack::ParsePackStore::new(raw_pack_dir.clone());
 
         let base_law = json!({
             "file": "old.xml",
@@ -16719,7 +16625,7 @@ mod tests {
             "annexes": [],
             "expiry": {"targets": [], "skipped": []}
         });
-        let stripped = klaw_pack::parse_pack::strip_dynamic_fields(&base_law);
+        let stripped = parse_pack::strip_dynamic_fields(&base_law);
         store.put_batch(&[(real_sha.clone(), std_line(&stripped))]).unwrap();
 
         // klaw-xml 경로를 존재하지 않는 파수꾼으로 두면: Pack 히트 시에는 klaw-xml 미호출로 성공하고,
@@ -16925,18 +16831,18 @@ mod tests {
         };
 
         // Populate two separate ctx_pack directories (NO .pkl files on disk!) + prec's doc-isolated raw_pack.
-        let store_ctx_a = klaw_pack::parse_pack::ParsePackStore::new(ro_a.join(format!("parse_ctx_v_{cver_rt}")));
-        let store_ctx_b = klaw_pack::parse_pack::ParsePackStore::new(ro_b.join(format!("parse_ctx_v_{cver_rt}")));
+        let store_ctx_a = parse_pack::ParsePackStore::new(ro_a.join(format!("parse_ctx_v_{cver_rt}")));
+        let store_ctx_b = parse_pack::ParsePackStore::new(ro_b.join(format!("parse_ctx_v_{cver_rt}")));
         store_ctx_a
             .put_batch(&[(
                 sha_a.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", true, ""))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", true, ""))),
             )])
             .unwrap();
         store_ctx_b
             .put_batch(&[(
                 sha_b.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_b, "OB", true, ""))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_b, "OB", true, ""))),
             )])
             .unwrap();
 
@@ -16948,11 +16854,11 @@ mod tests {
         assert!(prec_raw_subdir.starts_with(&prec_gc_prefix));
         assert_eq!(prec_raw_subdir.strip_prefix(&prec_gc_prefix), Some(pver_rt));
 
-        let store_prec_raw = klaw_pack::parse_pack::ParsePackStore::new(doc_cd.join(&prec_raw_subdir));
+        let store_prec_raw = parse_pack::ParsePackStore::new(doc_cd.join(&prec_raw_subdir));
         store_prec_raw
             .put_batch(&[(
                 sha_raw.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_raw, "P1", false, "prec"))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_raw, "P1", false, "prec"))),
             )])
             .unwrap();
 
@@ -17040,11 +16946,11 @@ mod tests {
         fs::create_dir_all(&law_raw_dir).unwrap();
         let p_law_only = law_raw_dir.join("law_a.xml");
         fs::write(&p_law_only, b"<law id=\"LA\"/>").unwrap();
-        let store_law_raw = klaw_pack::parse_pack::ParsePackStore::new(ro_a.join(&law_raw_subdir));
+        let store_law_raw = parse_pack::ParsePackStore::new(ro_a.join(&law_raw_subdir));
         store_law_raw
             .put_batch(&[(
                 sha_a.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", false, ""))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha_a, "LA", false, ""))),
             )])
             .unwrap();
         let out_law_heal = dir.join("out_law_heal");
@@ -17057,7 +16963,7 @@ mod tests {
         ]);
         let mut b_law_heal = Build::new(a_law_heal, Env { rust_root: dir.clone(), bins, probe: mk_probe(pver_rt, cver_v2) }).unwrap();
         stage_parse(&mut b_law_heal).expect("law raw_pack hit must succeed with 0 klaw-xml spawns and backfill ctx_pack_v2");
-        let healed_ctx_store = klaw_pack::parse_pack::ParsePackStore::new_with_mode(ro_a.join(format!("parse_ctx_v_{cver_v2}")), true);
+        let healed_ctx_store = parse_pack::ParsePackStore::new_with_mode(ro_a.join(format!("parse_ctx_v_{cver_v2}")), true);
         assert!(
             healed_ctx_store.get(&sha_a).is_some(),
             "cver-only rotation must backfill parse_ctx_v_{cver_v2} directly from raw_pack hit"
@@ -17140,7 +17046,7 @@ mod tests {
             fs::create_dir_all(&cache_dir).unwrap();
             let pc = cache_dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
             {
-                let mut w = klaw_pack::pickle::Writer::create(&pc.to_string_lossy(), header).unwrap();
+                let mut w = pickle::Writer::create(&pc.to_string_lossy(), header).unwrap();
                 let ent = PV::Tuple(vec![
                     json_to_pv_s(&skel["id"]).unwrap(),
                     json_to_pv_s(&skel["name"]).unwrap(),
@@ -17167,7 +17073,7 @@ mod tests {
             .unwrap();
             let res = stage_parse(&mut b)
                 .map(|_| fs::read(b.laws_path.as_ref().unwrap()).unwrap());
-            let pack = klaw_pack::parse_pack::ParsePackStore::new(
+            let pack = parse_pack::ParsePackStore::new(
                 cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")),
             )
             .get(&real_sha);
@@ -18094,31 +18000,31 @@ fn main() {
         use super::buildsig;
         let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
         let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
-        let pack = test_pack_sources(pack_owned.as_str());
+        let pack = pack_owned.as_str();
         let mainv = "fn skeleton(c: char) -> u32 { if c == '\"' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
 
         // (a) 다중행 인라인 테이블의 tag 변경을 놓치면 안 된다.
         let multi_a = "[workspace.dependencies]\nklaw-xml = {\n  git = \"https://example/klaw-ingest\",\n  tag = \"v0.1.1\",\n}\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let multi_b = multi_a.replace("tag = \"v0.1.1\",\n}", "tag = \"v0.9.9\",\n}");
         assert_ne!(multi_a, multi_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, multi_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &multi_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, multi_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &multi_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "multi-line inline table tag change must rotate parse_raw_ver");
 
         // (b) `[workspace.dependencies.<dep>]` 섹션 형태의 tag 변경을 놓치면 안 된다.
         let sec_a = "[workspace.dependencies.klaw-xml]\ngit = \"https://example/klaw-ingest\"\ntag = \"v0.1.1\"\n[workspace.dependencies]\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let sec_b = sec_a.replace("tag = \"v0.1.1\"", "tag = \"v0.9.9\"");
         assert_ne!(sec_a, sec_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, sec_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &sec_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, sec_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &sec_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "dependency section-form tag change must rotate parse_raw_ver");
 
         // (c) `[features]` 활성화로 serde_json 기능이 켜지는 변경을 놓치면 안 된다.
         let feat_a = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n[features]\ndefault = []\n";
         let feat_b = feat_a.replace("default = []", "default = [\"serde_json/preserve_order\"]");
         assert_ne!(feat_a, feat_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, feat_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &feat_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, feat_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &feat_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "features activation must rotate parse_raw_ver");
         assert_ne!(sa.sem_base_ver, sb.sem_base_ver, "features activation must rotate sem_base_ver");
 
@@ -18126,8 +18032,8 @@ fn main() {
         let dup_a = "[dependencies]\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\" }\n";
         let dup_b = dup_a.replace("features = [\"preserve_order\"]", "features = []");
         assert_ne!(dup_a, dup_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, dup_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &dup_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, dup_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &dup_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "earlier duplicate dependency spec must not be shadowed");
     }
 
@@ -18173,7 +18079,7 @@ fn main() {
         let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
         let root = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
-        let pack = test_pack_sources(pack_owned.as_str());
+        let pack = pack_owned.as_str();
         let mainv = "fn skeleton(c: char) -> u32 { if c == '\"' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
 
         // 크레이트 매니페스트의 workspace 의존성 피처 추가: serde_json 은 parse_raw·sem 를,
@@ -18181,9 +18087,9 @@ fn main() {
         let crate_base = "[dependencies]\nklaw-xml.workspace = true\nserde_json.workspace = true\n";
         let crate_sj = "[dependencies]\nklaw-xml.workspace = true\nserde_json = { workspace = true, features = [\"preserve_order\"] }\n";
         let crate_xml = "[dependencies]\nklaw-xml = { workspace = true, features = [\"strict\"] }\nserde_json.workspace = true\n";
-        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
-        let s_sj = buildsig::compute_stage_base_sigs(lock, root, crate_sj, TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
-        let s_xml = buildsig::compute_stage_base_sigs(lock, root, crate_xml, TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let s_sj = buildsig::compute_stage_base_sigs(lock, root, crate_sj, TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let s_xml = buildsig::compute_stage_base_sigs(lock, root, crate_xml, TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
         assert_ne!(s0.parse_raw_ver, s_sj.parse_raw_ver, "crate manifest serde_json feature must rotate parse_raw");
         assert_ne!(s0.sem_base_ver, s_sj.sem_base_ver, "crate manifest serde_json feature must rotate sem");
         assert_ne!(s0.parse_raw_ver, s_xml.parse_raw_ver, "crate manifest klaw-xml feature must rotate parse_raw");
@@ -18201,10 +18107,10 @@ fn main() {
         let lx = lk("bbbb", "1111", "1.0.0");
         let lk2 = lk("aaaa", "2222", "1.0.0");
         let lr = lk("aaaa", "1111", "9.9.9");
-        let b0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, &l0, &pack, mainv, "pipe").unwrap();
-        let bx = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lx, &pack, mainv, "pipe").unwrap();
-        let bk = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lk2, &pack, mainv, "pipe").unwrap();
-        let br = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lr, &pack, mainv, "pipe").unwrap();
+        let b0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, &l0, pack, mainv, "pipe").unwrap();
+        let bx = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lx, pack, mainv, "pipe").unwrap();
+        let bk = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lk2, pack, mainv, "pipe").unwrap();
+        let br = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lr, pack, mainv, "pipe").unwrap();
         assert_ne!(b0.parse_raw_ver, bx.parse_raw_ver);
         assert_eq!(b0.sem_base_ver, bx.sem_base_ver);
         assert_ne!(b0.sem_base_ver, bk.sem_base_ver);
@@ -18215,7 +18121,7 @@ fn main() {
         // 잘못된 TOML(닫히지 않은 인라인 테이블/문자열)은 빈 지문으로 폴백하지 않고 Err 다.
         assert!(buildsig::extract_toml_dep_specs("[workspace.dependencies]\nklaw-xml = { tag = \"v1\"\n", &["klaw-xml"]).is_err());
         assert!(buildsig::extract_toml_dep_specs("[workspace.dependencies]\nklaw-xml = \"unterminated\n", &["klaw-xml"]).is_err());
-        assert!(buildsig::compute_stage_base_sigs(lock, "klaw-xml = {", crate_base, TEST_CARGO_LOCK, &pack, mainv, "pipe").is_err());
+        assert!(buildsig::compute_stage_base_sigs(lock, "klaw-xml = {", crate_base, TEST_CARGO_LOCK, pack, mainv, "pipe").is_err());
 
         // 이름을 바꾼 의존성(package = "<dep>")과 [patch] 덮어쓰기도 지문에 잡힌다.
         let ren_a = "[dependencies]\nmy_xml = { package = \"klaw-xml\", version = \"0.1\" }\n";
@@ -18237,7 +18143,7 @@ fn main() {
     #[test]
     fn second_verify_pack_pending_flush_writes_chunks_and_clears_buffer() {
         let dir = mk_temp_dir("second_verify_pending_flush");
-        let store = klaw_pack::parse_pack::ParsePackStore::new(dir.join("pack"));
+        let store = parse_pack::ParsePackStore::new(dir.join("pack"));
         let mk = |start: u32, n: u32| -> Vec<(String, Vec<u8>)> {
             (start..start + n)
                 .map(|k| {
@@ -18303,7 +18209,7 @@ fn main() {
         });
         let pc_path = dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
         let pkl_ver = PARSE_CTX_VER_BASE.to_string();
-        let mut w = klaw_pack::pickle::Writer::create(&pc_path.to_string_lossy(), &pkl_ver).unwrap();
+        let mut w = pickle::Writer::create(&pc_path.to_string_lossy(), &pkl_ver).unwrap();
         let lp = law_to_pv(&skel).unwrap();
         let idv = json_to_pv_s(&skel["id"]).unwrap();
         let nmv = json_to_pv_s(&skel["name"]).unwrap();
@@ -18344,13 +18250,13 @@ fn main() {
         // 양성: legacy pkl 적중이 ctx_pack 으로 이주되어 zstd(2) 레코드로 기록되고, 산출 laws.jsonl 은 file-first 0-Diff 이다.
         let ctx_pack_dir = cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}"));
         assert!(ctx_pack_dir.is_dir(), "ctx_pack migration directory must exist");
-        let store = klaw_pack::parse_pack::ParsePackStore::new(ctx_pack_dir.clone());
+        let store = parse_pack::ParsePackStore::new(ctx_pack_dir.clone());
         let migrated = store.get(&ctx_sha).expect("ctx_pack must contain migrated legacy entry");
-        assert_eq!(migrated, std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&skel)));
-        let bucket = klaw_pack::parse_pack::bucket_of_sha(&ctx_sha).unwrap();
+        assert_eq!(migrated, std_line(&parse_pack::strip_dynamic_fields(&skel)));
+        let bucket = parse_pack::bucket_of_sha(&ctx_sha).unwrap();
         let ent = store.load_index(bucket).live[&ctx_sha].clone();
-        let blob = fs::read(ctx_pack_dir.join(klaw_pack::parse_pack::bucket_filename(bucket))).unwrap();
-        assert_eq!(blob[ent.offset as usize], klaw_pack::parse_pack::CODEC_ZSTD, "migrated ctx record must use CODEC_ZSTD");
+        let blob = fs::read(ctx_pack_dir.join(parse_pack::bucket_filename(bucket))).unwrap();
+        assert_eq!(blob[ent.offset as usize], parse_pack::CODEC_ZSTD, "migrated ctx record must use CODEC_ZSTD");
 
         let laws = fs::read(b.laws_path.as_ref().unwrap()).unwrap();
         let law: Value = serde_json::from_slice(&laws).unwrap();
@@ -18388,7 +18294,7 @@ fn main() {
         let root = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v1\" }\nserde_json = \"1\"\n";
         let crate_toml = "[dependencies]\nserde_json.workspace = true\n";
         let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
-        let pack = test_pack_sources(pack_owned.as_str());
+        let pack = pack_owned.as_str();
         let mainv = "fn skeleton(x: u32) -> u32 { x }\nfn context_view(x: u32) -> u32 { x }";
         // parse_raw_ver 의 직접 의존성 지문은 klaw-xml·serde_json 만 본다(BLK-2).
         // serde_json → serde 전이 의존성 버전 변경이 parse_raw_ver 를 회전시키는지 검증한다.
@@ -18397,25 +18303,21 @@ fn main() {
                 "version = 4\n\n[[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"ksem-front\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"klaw-norm\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde_json\"\nversion = \"{serde_json_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"{serde_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"regex\"\nversion = \"{regex_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
             )
         };
-        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "1.0.0"), &pack, mainv, "pipe").unwrap();
-        let s_trans = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.210", "1.0.0"), &pack, mainv, "pipe").unwrap();
-        let s_dir = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.3.0", "1.0.200", "1.0.0"), &pack, mainv, "pipe").unwrap();
-        let s_unrel = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "9.9.9"), &pack, mainv, "pipe").unwrap();
+        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "1.0.0"), pack, mainv, "pipe").unwrap();
+        let s_trans = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.210", "1.0.0"), pack, mainv, "pipe").unwrap();
+        let s_dir = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.3.0", "1.0.200", "1.0.0"), pack, mainv, "pipe").unwrap();
+        let s_unrel = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "9.9.9"), pack, mainv, "pipe").unwrap();
         assert_ne!(s0.parse_raw_ver, s_trans.parse_raw_ver, "transitive dependency version change must rotate parse_raw_ver");
         assert_ne!(s0.parse_raw_ver, s_dir.parse_raw_ver, "direct dependency version change must rotate parse_raw_ver");
         assert_eq!(s0.parse_raw_ver, s_unrel.parse_raw_ver, "unrelated package outside closure must not rotate");
         // BLK-2: zstd 의존성 버전 변경은 parse_raw_ver 를 회전시키지 않는다(압축 파라미터·크레이트 버전 비포함).
         let with_zstd = |zver: &str| -> String {
-            format!("{}\n[[package]]\nname = \"klaw-pack\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde_json\",\n \"zstd-sys\",\n]\n\n[[package]]\nname = \"zstd-sys\"\nversion = \"{zver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"cc\",\n]\n\n[[package]]\nname = \"cc\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n", lk("1.2.0", "1.0.200", "1.0.0"))
+            format!("{}\n[[package]]\nname = \"zstd-sys\"\nversion = \"{zver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"cc\",\n]\n\n[[package]]\nname = \"cc\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n", lk("1.2.0", "1.0.200", "1.0.0"))
         };
         let z_root = format!("{root}zstd = {{ version = \"0.14\", default-features = false, features = [\"vendored\"] }}\n");
-        let z_crate = format!("{crate_toml}klaw-pack.workspace = true\nzstd.workspace = true\n");
-        let z_pack = buildsig::KlawPackSources {
-            pack_cargo_toml: "[dependencies]\nserde_json.workspace = true\nzstd.workspace = true\n",
-            ..pack
-        };
-        let sz0 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.2.0"), &z_pack, mainv, "pipe").unwrap();
-        let sz1 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.3.0"), &z_pack, mainv, "pipe").unwrap();
+        let z_crate = format!("{crate_toml}zstd.workspace = true\n");
+        let sz0 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.2.0"), pack, mainv, "pipe").unwrap();
+        let sz1 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.3.0"), pack, mainv, "pipe").unwrap();
         assert_eq!(sz0.parse_raw_ver, sz1.parse_raw_ver, "zstd crate version change must not rotate parse_raw_ver (BLK-2)");
         assert_eq!(sz0.pipeline_base_ver, sz1.pipeline_base_ver, "codec-only zstd Cargo.lock change must not rotate pipeline_base_ver (NB-2)");
         assert_ne!(s0.pipeline_base_ver, s_trans.pipeline_base_ver, "semantic transitive dep change must rotate pipeline_base_ver (INV-05)");
@@ -18439,1784 +18341,6 @@ fn main() {
         // 양성: 구조체 필드의 cfg(test) 아이템은 여전히 제거되고, 모듈 아이템 cfg(test) 도 제거된다.
         let item_only = "mod m { #[cfg(test)] fn t() { } fn prod() { 1 } }";
         assert!(buildsig::strip_rust_for_hash(item_only).contains("prod"));
-    }
-
-    #[test]
-    fn b3_buildsig_cfg_test_item_bounds_must_not_swallow_production() {
-        use super::buildsig;
-        // 양성(B3-1): `#[cfg(test)]` 아이템 헤더의 `=`(generic 기본값·연관 타입 바인딩·
-        // const-generic 기본값)를 초기화 `=` 로 오인해 뒤따르는 생산 함수를 삼키면 안 된다.
-        let prod_pairs: [(&str, &str); 6] = [
-            (
-                "#[cfg(test)] struct S<T = u8> { a: T } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] struct S<T = u8> { a: T } fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] struct S<const N: usize = 3> { a: [u8; N] } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] struct S<const N: usize = 3> { a: [u8; N] } fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 0 } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 0 } fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] impl Trait<Item = u8> for S { fn m(&self) -> u32 { 0 } } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] impl Trait<Item = u8> for S { fn m(&self) -> u32 { 0 } } fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] fn t<const N: bool = { 1 < 2 }>() -> u32 { 0 } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] fn t<const N: bool = { 1 < 2 }>() -> u32 { 0 } fn prod() -> u32 { 2 }",
-            ),
-            (
-                // 문장 위치 `#[cfg(test)] if let` 은 아이템이 아니므로 제거하지 않고(과잉 무효화),
-                // 뒤따르는 생산 코드 변경은 반드시 해시에 남아야 한다. extern fn 본문도 마찬가지다.
-                r#"unsafe extern "C" fn prod(x: Option<u32>) -> u32 { #[cfg(test)] if let Some(v) = x { let _ = v; } 1 }"#,
-                r#"unsafe extern "C" fn prod(x: Option<u32>) -> u32 { #[cfg(test)] if let Some(v) = x { let _ = v; } 2 }"#,
-            ),
-        ];
-        for (a, b) in prod_pairs {
-            assert_ne!(
-                buildsig::strip_rust_for_hash(a),
-                buildsig::strip_rust_for_hash(b),
-                "production change after cfg(test) item must stay in hash: {a}"
-            );
-        }
-        // 음성 대조: 테스트 전용 아이템 내부만 바뀌면 서명은 회전하지 않는다.
-        let test_only_pairs: [(&str, &str); 3] = [
-            (
-                "#[cfg(test)] struct S<T = u8> { a: T } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] struct S<T = u8> { a: u64 } fn prod() -> u32 { 1 }",
-            ),
-            (
-                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 0 } fn prod() -> u32 { 1 }",
-                "#[cfg(test)] fn t<T>() -> u32 where T: Trait<Item = u8> { 9 } fn prod() -> u32 { 1 }",
-            ),
-            (
-                "#[cfg(test)] const K: bool = 1 < 2; fn prod() -> u32 { 1 }",
-                "#[cfg(test)] const K: bool = 2 < 1; fn prod() -> u32 { 1 }",
-            ),
-        ];
-        for (a, b) in test_only_pairs {
-            assert_eq!(
-                buildsig::strip_rust_for_hash(a),
-                buildsig::strip_rust_for_hash(b),
-                "test-only change must not rotate hash: {a}"
-            );
-        }
-    }
-
-    #[test]
-    fn b3_extract_fn_const_generic_signature_must_not_truncate_body() {
-        use super::buildsig;
-        // 양성(B3-2): const-generic 기본값 안의 비교 `<` 때문에 본문 꼬리가 절단되면 안 된다.
-        let a = "fn f<const N: bool = { 1 < 2 }>(x: u32, y: u32) -> u32 { if x > y { 1 } else { 2 } }";
-        let b = "fn f<const N: bool = { 1 < 2 }>(x: u32, y: u32) -> u32 { if x > y { 1 } else { 3 } }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(a, &["f"]).unwrap(),
-            buildsig::extract_fn_normalized(b, &["f"]).unwrap(),
-            "body tail after const-generic comparison default must be included"
-        );
-        // 시그니처 자체의 const-generic 기본값 변경도 회전해야 한다.
-        let c = "fn f<const N: bool = { 2 < 1 }>(x: u32, y: u32) -> u32 { if x > y { 1 } else { 2 } }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(a, &["f"]).unwrap(),
-            buildsig::extract_fn_normalized(c, &["f"]).unwrap()
-        );
-        // 시프트·반환 타입 const-generic 인자도 본문을 가리면 안 된다.
-        let d = "fn f<const N: usize = { 1 >> 2 }>() -> Foo<{ 3 }> { make(1) }";
-        let e = "fn f<const N: usize = { 1 >> 2 }>() -> Foo<{ 3 }> { make(2) }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(d, &["f"]).unwrap(),
-            buildsig::extract_fn_normalized(e, &["f"]).unwrap()
-        );
-        // 음성 대조: 주석·공백만 다르면 동일하다.
-        let f = "fn f<const N: bool = { 1 < 2 }>(x: u32, y: u32) -> u32 { /* 주석 */ if x > y { 1 } else { 2 } }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(a, &["f"]).unwrap(),
-            buildsig::extract_fn_normalized(f, &["f"]).unwrap()
-        );
-    }
-
-    #[test]
-    fn b3_extract_fn_tracks_callee_helpers_transitively() {
-        use super::buildsig;
-        // 양성(B3-3): 피호출 헬퍼(자유 함수·전이 호출·메서드·매크로·상수·타입) 변경이 회전해야 한다.
-        let helper_pairs: [(&str, &str); 6] = [
-            (
-                "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 }",
-                "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 2 }",
-            ),
-            (
-                "fn main_fn() -> u32 { a() } fn a() -> u32 { b() } fn b() -> u32 { 1 }",
-                "fn main_fn() -> u32 { a() } fn a() -> u32 { b() } fn b() -> u32 { 2 }",
-            ),
-            (
-                "struct S; impl S { fn helper(&self) -> u32 { 1 } fn main_fn(&self) -> u32 { self.helper() } }",
-                "struct S; impl S { fn helper(&self) -> u32 { 2 } fn main_fn(&self) -> u32 { self.helper() } }",
-            ),
-            (
-                "macro_rules! helper { () => { 1 } } fn main_fn() -> u32 { helper!() }",
-                "macro_rules! helper { () => { 2 } } fn main_fn() -> u32 { helper!() }",
-            ),
-            (
-                "const K: u32 = 1; fn main_fn() -> u32 { K }",
-                "const K: u32 = 2; fn main_fn() -> u32 { K }",
-            ),
-            (
-                "type Alias = u8; fn main_fn(x: Alias) -> Alias { x }",
-                "type Alias = u16; fn main_fn(x: Alias) -> Alias { x }",
-            ),
-        ];
-        for (a, b) in helper_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "callee helper change must rotate extract: {a}"
-            );
-        }
-        // 같은 이름의 cfg 변형은 전부 포함한다(한쪽만 고르면 다른 플랫폼 변경을 놓친다).
-        let v1 = "#[cfg(unix)] fn main_fn() -> u32 { 1 } #[cfg(windows)] fn main_fn() -> u32 { 2 }";
-        let v2 = "#[cfg(unix)] fn main_fn() -> u32 { 1 } #[cfg(windows)] fn main_fn() -> u32 { 3 }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(v1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(v2, &["main_fn"]).unwrap()
-        );
-        // 음성 대조: 무관한 함수·테스트 전용 헬퍼·주석만 바뀌면 회전하지 않는다.
-        let n1 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 }";
-        let n2 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(n1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(n2, &["main_fn"]).unwrap(),
-            "unrelated fn change must not rotate extract"
-        );
-        let t1 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } #[cfg(test)] mod tests { fn helper() -> u32 { 9 } }";
-        let t2 = "fn main_fn() -> u32 { helper() } fn helper() -> u32 { 1 } #[cfg(test)] mod tests { fn helper() -> u32 { 10 } }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(t1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(t2, &["main_fn"]).unwrap(),
-            "test-only helper change must not rotate extract"
-        );
-        // 순환 호출·상수 체인·where 절 시그니처에서도 폐쇄가 끝나고 변경이 회전한다.
-        let c1 = "const K: u32 = J; const J: u32 = 1; fn main_fn() -> u32 { helper() + K } fn helper() -> u32 { main_fn2() } fn main_fn2() -> u32 { 1 }";
-        let c2 = "const K: u32 = J; const J: u32 = 2; fn main_fn() -> u32 { helper() + K } fn helper() -> u32 { main_fn2() } fn main_fn2() -> u32 { 1 }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(c1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(c2, &["main_fn"]).unwrap(),
-            "const chain change must rotate extract"
-        );
-        let w1 = "pub async fn main_fn<T>(x: T) -> u32 where T: Trait<Item = u8> { helper() } fn helper() -> u32 { 1 }";
-        let w2 = "pub async fn main_fn<T>(x: T) -> u32 where T: Trait<Item = u8> { helper() } fn helper() -> u32 { 2 }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(w1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(w2, &["main_fn"]).unwrap(),
-            "where-clause signature must not truncate helper tracking"
-        );
-        // 자격 호출도 자격자가 같은 파일 모듈·Self 이면 헬퍼를 추적한다.
-        let q1 = "mod inner { pub fn helper() -> u32 { 1 } } fn main_fn() -> u32 { inner::helper() }";
-        let q2 = "mod inner { pub fn helper() -> u32 { 2 } } fn main_fn() -> u32 { inner::helper() }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(q1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(q2, &["main_fn"]).unwrap(),
-            "module-qualified helper change must rotate extract"
-        );
-        let s1 = "struct S; impl S { fn helper() -> u32 { 1 } fn main_fn() -> u32 { Self::helper() } }";
-        let s2 = "struct S; impl S { fn helper() -> u32 { 2 } fn main_fn() -> u32 { Self::helper() } }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(s1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(s2, &["main_fn"]).unwrap(),
-            "Self-qualified helper change must rotate extract"
-        );
-        // 같은 파일에서 찾지 못한 피호출자는 침묵 폴백이 아니라 명시 표식으로 남긴다.
-        let u = buildsig::extract_fn_normalized("fn main_fn() -> u32 { external_helper() }", &["main_fn"]).unwrap();
-        assert!(u.contains("unresolved:external_helper"), "unresolved callee must be explicit: {u}");
-        // 외부 타입 자격 호출·타 수신자 메서드는 같은 이름 정의를 끌어오지 않고 표식으로 남긴다
-        // (이름 충돌 캐스케이드 방지 경계. 추적 책임은 호출자의 의존성 rev·파일 해시다).
-        let x1 = "fn main_fn(x: External) -> u32 { x.helper() + External::helper() } fn helper() -> u32 { 1 }";
-        let x2 = "fn main_fn(x: External) -> u32 { x.helper() + External::helper() } fn helper() -> u32 { 2 }";
-        let ex1 = buildsig::extract_fn_normalized(x1, &["main_fn"]).unwrap();
-        assert_eq!(ex1, buildsig::extract_fn_normalized(x2, &["main_fn"]).unwrap());
-        assert!(ex1.contains("unresolved:helper"), "external-qualified callee must be explicit: {ex1}");
-    }
-
-    #[test]
-    fn issue_1078_block_scrutinee_iter_binding_scope_inv10() {
-        use super::buildsig;
-        let dir = mk_temp_dir("issue_1078_scrutinee_inv10_valid_rust");
-        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let mut snippet_idx = 0usize;
-        let mut assert_valid_rust = |edition: &str, code: &str| {
-            let idx = snippet_idx;
-            snippet_idx += 1;
-            let rs = dir.join(format!("case_{idx}.rs"));
-            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
-            fs::write(&rs, code).unwrap();
-            let out = Command::new(&rustc_bin)
-                .env_remove("RUSTFLAGS")
-                .args([
-                    "--edition",
-                    edition,
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "-A",
-                    "unused_variables",
-                    "-A",
-                    "dead_code",
-                    "-o",
-                ])
-                .arg(&rmeta)
-                .arg(&rs)
-                .output()
-                .expect("rustc must run for INV-03 valid-Rust test check");
-            assert!(
-                out.status.success(),
-                "test snippet #{idx} (edition {edition}) must be valid Rust (rc=0): {code}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // 양성(#1078 / #1082 리뷰 A BLK-1·BLK-2·BLK-3):
-        // (a) 기본 `for` / `if let` / `while let` 모두 패턴 바인딩명을 `helper` 로 두고 본문에서는 바인딩을
-        //     plain 참조하지 않은 채 블록 스크루티니/iter 안 plain `helper` 참조가 회전하는지 검증(비공허 INV-03),
-        // (b) 블록 스크루티니/iter 뒤 후위 구문(`.rev()`, `.map(|v| v)`, `&& let`, `&& true`) 5형태 회전 검증,
-        // (c) 스크루티니 블록 내부 지역 `let helper` 가 바깥 then/루프 본문의 plain `helper` 참조로 누수되지 않는지 검증.
-        let pos: [(&str, &str, &str); 10] = [
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x } { 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x } { 1 } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x } { break; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x } { break; } 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) }.map(|v| v) { 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) }.map(|v| v) { 1 } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() }.map(|v| v) {} 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() }.map(|v| v) {} 0 }",
-            ),
-            (
-                "2024",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
-            ),
-            (
-                "2024",
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() } && true {} 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); it.next() } && true {} 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; let _ = f(); break; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; let _ = f(); break; } 0 }",
-            ),
-        ];
-        for (ed, a, b) in pos {
-            assert_valid_rust(ed, a);
-            assert_valid_rust(ed, b);
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "1078/1082 positive control must rotate: {a}"
-            );
-        }
-
-        // 음성 1(본문·스크루티니 내부 섀도): `for` / `if let` / `while let` 기본 3형태와 후위 5형태에서
-        // 본문 내부 바인딩 섀도만 존재하거나 스크루티니 블록 내부 지역 `let helper` 만 참조할 때는 무회전이어야 한다.
-        let neg_shadow: [(&str, &str, &str); 9] = [
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..3u32 } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { 0..3u32 } { let _ = helper; } 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { x } { helper + 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { x } { helper + 1 } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { x } { let _ = helper; break; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { x } { let _ = helper; break; } 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..3u32 }.rev() { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { 0..3u32 }.rev() { let _ = helper; } 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) }.map(|v| v) { helper + 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) }.map(|v| v) { helper + 1 } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() }.map(|v| v) { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() }.map(|v| v) { let _ = helper; } 0 }",
-            ),
-            (
-                "2024",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } && let Some(x) = Some(2u32) { helper + x } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } && let Some(x) = Some(2u32) { helper + x } else { 0 } }",
-            ),
-            (
-                "2024",
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } && true { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } && true { let _ = helper; } 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { v } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { v } else { 0 } }",
-            ),
-        ];
-        for (ed, a, b) in neg_shadow {
-            assert_valid_rust(ed, a);
-            assert_valid_rust(ed, b);
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "1078/1082 shadow negative control must not rotate: {a}"
-            );
-        }
-
-        // 음성 2(무관한 같은 파일 fn 변경 불변): 양성 입력에서 `fn unrelated` 본문만 바뀔 때 무회전이어야 한다.
-        let neg_unrelated: [(&str, &str, &str); 5] = [
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() }.rev() {} 0 }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { 1 } else { 0 } }",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { 1 } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { break; } 0 }",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn(x: Option<u32>) -> u32 { while let Some(helper) = { let f = helper; let _ = f(); x }.map(|v| v) { break; } 0 }",
-            ),
-            (
-                "2024",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } && let Some(x) = Some(1u32) { let _ = x; 1 } else { 0 } }",
-            ),
-            (
-                "2021",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 9 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
-                "fn helper() -> u32 { 1 } fn unrelated() -> u32 { 10 } pub fn main_fn() -> u32 { if let Some(v) = { let helper = 1u32; Some(helper) } { let _ = v; let f = helper; f() } else { 0 } }",
-            ),
-        ];
-        for (ed, a, b) in neg_unrelated {
-            assert_valid_rust(ed, a);
-            assert_valid_rust(ed, b);
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "1078/1082 unrelated-fn negative control must not rotate: {a}"
-            );
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn b3_r2_punct_ufcs_and_const_brace_rpit_bounds_inv10() {
-        use super::buildsig;
-        // BLK-1(a): 공백 없는 `>=`·`>>=` 닫힘+대입에서 초기화 `=` 소실로 뒤 생산 함수를 삼키면 안 된다.
-        let pos_strip: [(&str, &str); 11] = [
-            (
-                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(0) }; pub fn prod() -> u32 { 1 }",
-                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(0) }; pub fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] const C: Option<Option<u32>>=if 1 < 2 { None } else { Some(Some(0)) }; pub fn prod() -> u32 { 1 }",
-                "#[cfg(test)] const C: Option<Option<u32>>=if 1 < 2 { None } else { Some(Some(0)) }; pub fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] const C: Option<Option<Option<u32>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 1 }",
-                "#[cfg(test)] const C: Option<Option<Option<u32>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 2 }",
-            ),
-            (
-                "#[cfg(test)] const C: Option<Option<Option<Option<u32>>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 1 }",
-                "#[cfg(test)] const C: Option<Option<Option<Option<u32>>>>=if 1 < 2 { None } else { Some(None) }; pub fn prod() -> u32 { 2 }",
-            ),
-            // BLK-1(b): 중첩 UFCS 선두 `<<` 각괄호 깊이(+2) 대칭 처리.
-            (
-                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() {} pub fn prod() -> u32 { 1 }",
-                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() {} pub fn prod() -> u32 { 2 }",
-            ),
-            // BLK-1(c): 시그니처 각괄호 속 `,`·const 식 `{ ... }` + `-> impl Trait` 함수 본문을 Items 로 오분류해 삼키면 안 된다.
-            (
-                "fn prod<T, U>(x: T, _y: U) -> impl Copy where T: Copy { #[cfg(test)] if let Some(v) = Some(1u32) { let _ = v; } x }",
-                "fn prod<T, U>(_x: T, y: U) -> impl Copy where U: Copy { #[cfg(test)] if let Some(v) = Some(1u32) { let _ = v; } y }",
-            ),
-            (
-                "fn prod<T = Foo<{ 1 }>>(x: Option<u32>, _t: T) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 1u32 }",
-                "fn prod<T = Foo<{ 1 }>>(x: Option<u32>, _t: T) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 2u32 }",
-            ),
-            (
-                "pub fn prod<T: Cap<{ 1 + 1 }>>(x: Option<u32>) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 1u32 } pub fn after() -> u32 { 10 }",
-                "pub fn prod<T: Cap<{ 1 + 1 }>>(x: Option<u32>) -> impl Copy { #[cfg(test)] if let Some(v) = x { let _ = v; } 2u32 } pub fn after() -> u32 { 99 }",
-            ),
-            (
-                "pub fn prod<const N: usize>(x: Option<u32>) -> impl Copy where Foo<{ if N > 1 { 2 } else { 1 } }>: Sized { #[cfg(test)] if let Some(v) = x { let _ = v; } 1u32 }",
-                "pub fn prod<const N: usize>(x: Option<u32>) -> impl Copy where Foo<{ if N > 1 { 2 } else { 1 } }>: Sized { #[cfg(test)] if let Some(v) = x { let _ = v; } 2u32 }",
-            ),
-            (
-                "pub fn prod(a: u32) -> bool { trait Tr {} struct L; impl Tr for L {} a > { #[cfg(test)] if a == 1 { let _ = 0; } 1 } } pub fn tail() -> u32 { 1 }",
-                "pub fn prod(a: u32) -> bool { trait Tr {} struct L; impl Tr for L {} a > { #[cfg(test)] if a == 1 { let _ = 0; } 2 } } pub fn tail() -> u32 { 9 }",
-            ),
-            (
-                "pub fn prod(x: &u32) -> u32 { let r: &impl Copy = { #[cfg(test)] if *x == 0 { let _ = 1; } x }; *r + 1 }",
-                "pub fn prod(x: &u32) -> u32 { let r: &impl Copy = { #[cfg(test)] if *x == 0 { let _ = 1; } x }; *r + 2 }",
-            ),
-        ];
-        for (a, b) in pos_strip {
-            assert_ne!(
-                buildsig::strip_rust_for_hash(a),
-                buildsig::strip_rust_for_hash(b),
-                "BLK-1 positive control must rotate: {a}"
-            );
-        }
-        // BLK-1(b) 생산 함수 시그니처에서도 본문 추출이 실패하지 않고 본문 변경 시 회전해야 한다.
-        let ufcs_fn_1 = "pub fn main_fn<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 1 } const TAIL: u32 = 0;";
-        let ufcs_fn_2 = "pub fn main_fn<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 2 } const TAIL: u32 = 0;";
-        assert_ne!(
-            buildsig::extract_fn_normalized(ufcs_fn_1, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(ufcs_fn_2, &["main_fn"]).unwrap(),
-            "production fn with nested UFCS `<<` must extract body and rotate"
-        );
-        // 음성 대조: 테스트 전용 `>=`/`>>=`/`<<` 아이템이나 `impl Foo<{ N + 1 }>` 내부 `#[cfg(test)]` 메서드만 바뀌면 무회전.
-        let neg_strip: [(&str, &str); 3] = [
-            (
-                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(0) }; pub fn prod() -> u32 { 1 }",
-                "#[cfg(test)] const C: Option<u32>=if 1 < 2 { None } else { Some(9) }; pub fn prod() -> u32 { 1 }",
-            ),
-            (
-                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 1 } pub fn prod() -> u32 { 7 }",
-                "#[cfg(test)] fn t<T: B + Tr<A = <<T as B>::C as D>::E, F = u8>>() -> u32 { 9 } pub fn prod() -> u32 { 7 }",
-            ),
-            (
-                "impl<const N: usize> Foo<{ N + 1 }> { #[cfg(test)] fn t() -> u32 { 1 } pub fn prod() -> u32 { 7 } }",
-                "impl<const N: usize> Foo<{ N + 1 }> { #[cfg(test)] fn t() -> u32 { 2 } pub fn prod() -> u32 { 7 } }",
-            ),
-        ];
-        for (a, b) in neg_strip {
-            assert_eq!(
-                buildsig::strip_rust_for_hash(a),
-                buildsig::strip_rust_for_hash(b),
-                "BLK-1 negative control must not rotate: {a}"
-            );
-        }
-    }
-
-    #[test]
-    fn b3_r2_extract_fn_closure_edges_and_const_generic_param_inv10() {
-        use super::buildsig;
-        // BLK-2(a)~(e) 양성 대조: 모든 같은 파일 헬퍼·참조 변형에서 변경 시 서명이 회전해야 한다.
-        let pos_extract: [(&str, &str); 19] = [
-            // (a) self turbofish & 중첩 제네릭(`>>`) 자격 호출
-            (
-                "struct S; impl S { fn helper<T>(&self) -> u32 { 1 } pub fn main_fn(&self) -> u32 { self.helper::<u32>() } }",
-                "struct S; impl S { fn helper<T>(&self) -> u32 { 2 } pub fn main_fn(&self) -> u32 { self.helper::<u32>() } }",
-            ),
-            (
-                "struct S<T>(T); impl<T> S<T> { fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { S::<Option<u32>>::helper() }",
-                "struct S<T>(T); impl<T> S<T> { fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { S::<Option<u32>>::helper() }",
-            ),
-            // (b) 자격 fn 포인터·구조체 필드·분기/match/캐스트 fn 포인터
-            (
-                "mod inner { pub fn helper(x: u32) -> u32 { x + 1 } } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(inner::helper) }",
-                "mod inner { pub fn helper(x: u32) -> u32 { x + 2 } } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(inner::helper) }",
-            ),
-            (
-                "struct S; impl S { fn helper(x: u32) -> u32 { x + 1 } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(Self::helper) } }",
-                "struct S; impl S { fn helper(x: u32) -> u32 { x + 2 } pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(Self::helper) } }",
-            ),
-            (
-                "struct Cb { f: fn() -> u32 } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = Cb { f: helper }; (c.f)() }",
-                "struct Cb { f: fn() -> u32 } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = Cb { f: helper }; (c.f)() }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } fn other() -> u32 { 9 } pub fn main_fn(b: bool) -> u32 { let f = if b { helper } else { other }; f() }",
-                "fn helper() -> u32 { 2 } fn other() -> u32 { 9 } pub fn main_fn(b: bool) -> u32 { let f = if b { helper } else { other }; f() }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(k: u32) -> u32 { let f = match k { _ => helper as fn() -> u32 }; f() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(k: u32) -> u32 { let f = match k { _ => helper as fn() -> u32 }; f() }",
-            ),
-            // (c) 튜플 구조체/튜플 변형 2번째 타입·상수 패턴·&raw mut STATIC·where 2번째 타입
-            (
-                "type A = u8; type B = u8; type C = u8; pub struct Tup(A, B, C); pub fn main_fn(t: Tup) -> usize { std::mem::size_of_val(&t) }",
-                "type A = u8; type B = u64; type C = u8; pub struct Tup(A, B, C); pub fn main_fn(t: Tup) -> usize { std::mem::size_of_val(&t) }",
-            ),
-            (
-                "const MAGIC: u32 = 42; pub fn main_fn(x: u32) -> bool { if let MAGIC = x { true } else { false } }",
-                "const MAGIC: u32 = 99; pub fn main_fn(x: u32) -> bool { if let MAGIC = x { true } else { false } }",
-            ),
-            (
-                "static mut BUF: [u8; 2] = [1, 2]; pub fn main_fn() -> u8 { unsafe { (*(&raw mut BUF))[0] } }",
-                "static mut BUF: [u8; 2] = [9, 2]; pub fn main_fn() -> u8 { unsafe { (*(&raw mut BUF))[0] } }",
-            ),
-            (
-                "type Alias = u8; pub fn main_fn<T>() -> usize where T: Copy, Alias: Clone { 0 }",
-                "type Alias = u64; pub fn main_fn<T>() -> usize where T: Copy, Alias: Clone { 0 }",
-            ),
-            // (d) use 별칭·모듈 별칭·글롭 열거형 변형
-            (
-                "mod inner { pub fn helper() -> u32 { 1 } } use inner::helper as h; pub fn main_fn() -> u32 { h() }",
-                "mod inner { pub fn helper() -> u32 { 2 } } use inner::helper as h; pub fn main_fn() -> u32 { h() }",
-            ),
-            (
-                "mod inner { pub fn helper() -> u32 { 1 } } use inner as m; pub fn main_fn() -> u32 { m::helper() }",
-                "mod inner { pub fn helper() -> u32 { 2 } } use inner as m; pub fn main_fn() -> u32 { m::helper() }",
-            ),
-            (
-                "#[repr(u8)] enum Mode { Fast = 1, Full = 2 } pub fn main_fn() -> u8 { use Mode::*; Fast as u8 }",
-                "#[repr(u8)] enum Mode { Fast = 9, Full = 2 } pub fn main_fn() -> u8 { use Mode::*; Fast as u8 }",
-            ),
-            // (e) included 로컬 타입의 비-self `.method(`·인자 `s.helper()`·필드 체인 `self.inner.helper()`·팩토리 반환 체인 `.method(`
-            (
-                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } pub fn main_fn(x: u32) -> u32 { let h = Helper(x); h.compute() }",
-                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } pub fn main_fn(x: u32) -> u32 { let h = Helper(x); h.compute() }",
-            ),
-            (
-                "struct S(u32); impl S { fn helper(&self) -> u32 { self.0 + 1 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
-                "struct S(u32); impl S { fn helper(&self) -> u32 { self.0 + 2 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
-            ),
-            (
-                "struct Inner(u32); impl Inner { fn helper(&self) -> u32 { self.0 + 1 } } struct Outer { inner: Inner } impl Outer { pub fn main_fn(&self) -> u32 { self.inner.helper() } }",
-                "struct Inner(u32); impl Inner { fn helper(&self) -> u32 { self.0 + 2 } } struct Outer { inner: Inner } impl Outer { pub fn main_fn(&self) -> u32 { self.inner.helper() } }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let f = { helper }; let g = helper as fn() -> u32; f() + g() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let f = { helper }; let g = helper as fn() -> u32; f() + g() }",
-            ),
-            (
-                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } fn make(x: u32) -> Helper { Helper(x) } pub fn main_fn(x: u32) -> u32 { make(x).compute() }",
-                "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } fn make(x: u32) -> Helper { Helper(x) } pub fn main_fn(x: u32) -> u32 { make(x).compute() }",
-            ),
-        ];
-        for (a, b) in pos_extract {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "BLK-2 positive control must rotate: {a}"
-            );
-        }
-
-        // compute_stage_base_sigs E2E: parse_pack.rs 와 main.rs 양쪽에서 로컬 구조체 비-self 메서드 변경 시
-        // 각각 parse_raw_ver / parse_ctx_ver 가 실제 회전해야 한다(build.rs 가 parse_pack.rs 를 파일 해시에서 제외하므로 필수).
-        let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
-        let toml = "[workspace.dependencies]\nklaw-xml = \"0.1.0\"\nksem-front = \"0.1.0\"\nklaw-norm = \"0.1.0\"\nserde_json = \"1.0.0\"\n";
-        let pack = pack_src_with("struct PackHelper(u32); impl PackHelper { fn norm(&self) -> u32 { self.0 + 1 } } pub fn strip_dynamic_fields(x: u32) -> u32 { let p = PackHelper(x); p.norm() }");
-        let pack_v2 = pack_src_with("struct PackHelper(u32); impl PackHelper { fn norm(&self) -> u32 { self.0 + 2 } } pub fn strip_dynamic_fields(x: u32) -> u32 { let p = PackHelper(x); p.norm() }");
-        let main_h1 = "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 1 } } fn skeleton(x: u32) -> u32 { Helper(x).compute() } fn context_view(x: u32) -> u32 { skeleton(x) }";
-        let main_h2 = "struct Helper(u32); impl Helper { fn compute(&self) -> u32 { self.0 + 2 } } fn skeleton(x: u32) -> u32 { Helper(x).compute() } fn context_view(x: u32) -> u32 { skeleton(x) }";
-        let sig1 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack), main_h1, "pipe").unwrap();
-        let sig2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack), main_h2, "pipe").unwrap();
-        let sig_pack2 = buildsig::compute_stage_base_sigs(lock, toml, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v2), main_h1, "pipe").unwrap();
-        assert_ne!(sig1.parse_ctx_ver, sig2.parse_ctx_ver, "local type method change in main.rs must rotate parse_ctx_ver");
-        assert_ne!(sig1.parse_raw_ver, sig_pack2.parse_raw_ver, "local type method change in parse_pack.rs must rotate parse_raw_ver");
-
-        // 외부 자격 함수 포인터는 침묵 누락 없이 unresolved 표식을 남겨야 한다.
-        let ext_fp = buildsig::extract_fn_normalized(
-            "pub fn main_fn(x: Option<u32>) -> Option<u32> { x.map(External::ext_fn) }",
-            &["main_fn"],
-        )
-        .unwrap();
-        assert!(ext_fp.contains("unresolved:ext_fn"), "external qualified fn pointer must be marked unresolved: {ext_fp}");
-
-        // NB-1 음성 대조: 시그니처 `<const N: usize>` 및 기본값 `<const N: bool = { 1 < 2 }>` 제네릭 파라미터가
-        // 상수 정의로 오인되어 뒤따르는 무관 함수 변경 시 회전하면 안 된다.
-        let nb1_a = "pub fn main_fn<const N: usize>() -> usize { N } pub fn unrelated<const N: usize>() -> usize { 1 }";
-        let nb1_b = "pub fn main_fn<const N: usize>() -> usize { N } pub fn unrelated<const N: usize>() -> usize { 2 }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(nb1_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(nb1_b, &["main_fn"]).unwrap(),
-            "NB-1: unrelated fn with same const-generic param name must not rotate main_fn"
-        );
-        let nb1_def_a = "fn f<const N: bool = { 1 < 2 }>() -> u32 { 1 } fn other() -> u32 { 1 }";
-        let nb1_def_b = "fn f<const N: bool = { 1 < 2 }>() -> u32 { 1 } fn other() -> u32 { 2 }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(nb1_def_a, &["f"]).unwrap(),
-            buildsig::extract_fn_normalized(nb1_def_b, &["f"]).unwrap(),
-            "NB-1: const-generic comparison default must not swallow following unrelated fn into const def"
-        );
-        // 음성 대조: 지역 변수 `let helper = ...` 가 같은 이름의 무관한 자유 함수를 끌어오면 안 되고,
-        // `included` 에 없는 무관한 로컬 구조체의 동명 메서드(`insert`)도 캐스케이드되면 안 된다.
-        let sh_a = "pub fn main_fn() -> u32 { let helper = 5u32; helper + 1 } fn helper() -> u32 { 1 }";
-        let sh_b = "pub fn main_fn() -> u32 { let helper = 5u32; helper + 1 } fn helper() -> u32 { 2 }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(sh_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(sh_b, &["main_fn"]).unwrap(),
-            "local variable shadowing fn name must not pull in unrelated fn"
-        );
-        let un_a = "struct Unrel; impl Unrel { fn insert(&self) -> u32 { 1 } } pub fn main_fn(m: &mut ExternalMap) { m.insert(); }";
-        let un_b = "struct Unrel; impl Unrel { fn insert(&self) -> u32 { 2 } } pub fn main_fn(m: &mut ExternalMap) { m.insert(); }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(un_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(un_b, &["main_fn"]).unwrap(),
-            "unreferenced local struct method must not cascade on common method name"
-        );
-    }
-
-    #[test]
-    fn b3_r3_use_alias_scope_does_not_hide_local_fn_inv10() {
-        use super::buildsig;
-        let dir = mk_temp_dir("b3_r3_use_alias_valid_rust");
-        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let assert_valid_rust = |idx: usize, code: &str| {
-            let rs = dir.join(format!("case_{idx}.rs"));
-            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
-            fs::write(&rs, code).unwrap();
-            let out = Command::new(&rustc_bin)
-                .args([
-                    "--edition",
-                    "2021",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "-o",
-                ])
-                .arg(&rmeta)
-                .arg(&rs)
-                .output()
-                .expect("rustc must run for INV-03 valid-Rust test check");
-            assert!(
-                out.status.success(),
-                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 42] = [
-            // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
-            (
-                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
-                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
-            ),
-            // 2. 형제 모듈 스코프 별칭 + 또 다른 모듈의 fn helper/main_fn
-            (
-                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
-                "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } mod b { pub fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 3. 다른 함수 본문 안의 별칭
-            (
-                "fn helper() -> u32 { 1 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
-                "fn helper() -> u32 { 2 } pub fn use_ext() -> usize { use std::mem::size_of as helper; helper::<u8>() } pub fn main_fn() -> u32 { helper() }",
-            ),
-            // 4. 안쪽 클로저 안의 별칭
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = || { use std::mem::size_of as helper; helper::<u8>() as u32 }; c() + helper() }",
-            ),
-            // 5. impl 메서드 안의 별칭
-            (
-                "fn helper() -> u32 { 1 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
-                "fn helper() -> u32 { 2 } struct S; impl S { pub fn m(&self) -> usize { use std::mem::size_of as helper; helper::<u8>() } } pub fn main_fn() -> u32 { helper() }",
-            ),
-            // 6. 뒤따르는 안쪽 서브블록 `{ use ... }` 외부 별칭은 바깥 블록 앞선 호출로 새어 나오지 않는다.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let x = helper(); let y = { use std::mem::size_of as helper; helper::<u8>() as u32 }; x + y }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let x = helper(); let y = { use std::mem::size_of as helper; helper::<u8>() as u32 }; x + y }",
-            ),
-            // 7. B-1a: 파일 루트 외부 별칭은 하위 인라인 `mod a` 의 로컬 `fn helper` 추적을 막지 않는다.
-            (
-                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
-                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 8. B-1a: 상위 인라인 `mod outer` 외부 별칭은 중첩 인라인 `mod inner` 로컬 `fn helper` 추적을 막지 않는다.
-            (
-                "pub mod outer { use std::mem::size_of as helper; pub fn u() -> usize { helper::<u8>() } pub mod inner { fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } } }",
-                "pub mod outer { use std::mem::size_of as helper; pub fn u() -> usize { helper::<u8>() } pub mod inner { fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } } }",
-            ),
-            // 9. B-1a: 하위 `mod a` 가 `use super::*;` 를 쓰더라도 자체 명시 `fn helper` 가 우선한다.
-            (
-                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { #[allow(unused_imports)] use super::*; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() } }",
-                "use std::mem::size_of as helper; pub fn use_root() -> usize { helper::<u8>() } pub mod a { #[allow(unused_imports)] use super::*; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 10. B-1a: 하위 `mod a` 의 `use super::*;` 를 통한 상위 로컬 별칭 재수입은 원본 피호출을 추적한다.
-            (
-                "mod real_mod { pub fn real_h() -> u32 { 1 } } use real_mod::real_h as helper; pub mod a { use super::*; pub fn main_fn() -> u32 { helper() } }",
-                "mod real_mod { pub fn real_h() -> u32 { 2 } } use real_mod::real_h as helper; pub mod a { use super::*; pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 11. B-1a: 하위 `mod a` 의 명시 `use super::helper;` 재수입도 상위 로컬 별칭 대상을 추적한다.
-            (
-                "mod real_mod { pub fn real_h() -> u32 { 1 } } use real_mod::real_h as helper; pub mod a { use super::helper; pub fn main_fn() -> u32 { helper() } }",
-                "mod real_mod { pub fn real_h() -> u32 { 2 } } use real_mod::real_h as helper; pub mod a { use super::helper; pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 12. 이중 이름공간(타입 trait 별칭 vs 값 fn 정의 동일 스코프 공존): 로컬 `fn helper` 추적을 유지한다.
-            (
-                "#[allow(unused_imports)] use std::fmt::Debug as helper; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
-                "#[allow(unused_imports)] use std::fmt::Debug as helper; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
-            ),
-            // 13. B-1b: 함수 블록 내부 로컬 `use` 선언보다 앞선 호출도 블록 전체 호이스팅으로 추적한다.
-            (
-                "fn real_h() -> u32 { 1 } pub fn main_fn() -> u32 { let x = h(); use crate::real_h as h; x }",
-                "fn real_h() -> u32 { 2 } pub fn main_fn() -> u32 { let x = h(); use crate::real_h as h; x }",
-            ),
-            // 14. B-1b: 인라인 모듈 블록 내부 `use` 선언보다 앞선 `const` 초기화 식 호출도 호이스팅으로 추적한다.
-            (
-                "const fn real_h() -> u32 { 1 } mod sub { pub const C: u32 = h(); use crate::real_h as h; } pub fn main_fn() -> u32 { sub::C }",
-                "const fn real_h() -> u32 { 2 } mod sub { pub const C: u32 = h(); use crate::real_h as h; } pub fn main_fn() -> u32 { sub::C }",
-            ),
-            // 15. B-1b: 바깥 죽은 동명 `fn helper` 가 있어도 같은 블록 뒤쪽 호이스팅 로컬 `use` 대상을 추적한다.
-            (
-                "mod inner { pub fn real_h() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { let x = helper(); use inner::real_h as helper; x }",
-                "mod inner { pub fn real_h() -> u32 { 2 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { let x = helper(); use inner::real_h as helper; x }",
-            ),
-            // 16. #1076 BLK-1a: 안쪽 블록 글로브(`use crate::a::*;`)가 바깥 명시 외부 별칭(`use std::mem::size_of as helper;`)보다 우선한다.
-            (
-                "pub mod a { pub fn helper() -> u32 { 1 } } #[allow(unused_imports)] use std::mem::size_of as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "pub mod a { pub fn helper() -> u32 { 2 } } #[allow(unused_imports)] use std::mem::size_of as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 17. #1076 BLK-1b: 안쪽 블록 글로브(`use crate::a::*;` -> `pub use crate::real_h as helper;`)가 바깥 자유 `fn helper` 보다 우선한다.
-            (
-                "pub fn real_h() -> u32 { 1 } pub mod a { pub use crate::real_h as helper; } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "pub fn real_h() -> u32 { 2 } pub mod a { pub use crate::real_h as helper; } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 18. #1076 BLK-1 fallthrough: 안쪽 블록 글로브 모듈이 해당 이름을 내보내지 않으면 바깥 로컬 별칭으로 정상 폴백한다.
-            (
-                "pub mod empty { #[allow(dead_code)] pub fn other() -> u32 { 0 } } mod real { pub fn real_h() -> u32 { 1 } } use real::real_h as helper; pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::empty::*; helper() } }",
-                "pub mod empty { #[allow(dead_code)] pub fn other() -> u32 { 0 } } mod real { pub fn real_h() -> u32 { 2 } } use real::real_h as helper; pub fn main_fn() -> u32 { { #[allow(unused_imports)] use crate::empty::*; helper() } }",
-            ),
-            // 19. #1076 BLK-1 same-scope: 같은 스코프에서는 명시 로컬 별칭이 글로브 외부 별칭을 이긴다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::ext::*; use real::real_h as helper; helper() }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::ext::*; use real::real_h as helper; helper() }",
-            ),
-            // 20. #1076 BLK-2a: `pub use super::*;` 글로브 재수출을 거친 이름 변경 별칭(`real_h -> helper -> a::helper`)을 끝까지 추적한다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } use real::real_h as helper; pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> u32 { helper() } }",
-                "mod real { pub fn real_h() -> u32 { 2 } } use real::real_h as helper; pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 21. #1076 BLK-2b: 다단 글로브 재수출(`m1::mid_h -> m2::* -> m3::* -> b::helper`) 경유 이름 변경 별칭도 추적한다.
-            (
-                "mod m0 { pub fn real_h() -> u32 { 1 } } pub mod m1 { pub use crate::m0::real_h as mid_h; } pub mod m2 { pub use crate::m1::*; } pub mod m3 { pub use crate::m2::*; } pub mod b { use crate::m3::mid_h as helper; pub fn main_fn() -> u32 { helper() } }",
-                "mod m0 { pub fn real_h() -> u32 { 2 } } pub mod m1 { pub use crate::m0::real_h as mid_h; } pub mod m2 { pub use crate::m1::*; } pub mod m3 { pub use crate::m2::*; } pub mod b { use crate::m3::mid_h as helper; pub fn main_fn() -> u32 { helper() } }",
-            ),
-            // 22. #1076 BLK-3: 깊이 8을 넘는 10단 이름 변경 재수출 체인(`real_h -> h1 -> ... -> h9 -> helper`)을 침묵 절단 없이 끝까지 추적한다.
-            (
-                "mod m0 { pub fn real_h() -> u32 { 1 } } mod m1 { pub use super::m0::real_h as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> u32 { use m9::h9 as helper; helper() }",
-                "mod m0 { pub fn real_h() -> u32 { 2 } } mod m1 { pub use super::m0::real_h as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> u32 { use m9::h9 as helper; helper() }",
-            ),
-            // 23. #1087 BLK-1a: 중간 모듈의 로컬 `type` 별칭(`pub use types::Thing as helper;`)이 같은 모듈의 값 글로브(`pub use crate::real::*;`)를 가리지 않는다.
-            (
-                "pub mod types { pub type Thing = u32; } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-                "pub mod types { pub type Thing = u32; } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-            ),
-            // 24. #1087 BLK-1b: 중간 모듈의 중괄호 `struct` 별칭(값 생성자 없음)이 같은 모듈의 값 글로브 재수출을 가리지 않는다.
-            (
-                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-            ),
-            // 25. #1087 BLK-1c: 직접 스코프의 중괄호 `struct` 별칭(`use types::Thing as helper;`)이 같은 스코프의 값 글로브(`use real::*;`) 이름 변경 피호출을 가리지 않는다.
-            (
-                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::types::Thing as helper; use crate::real::*; helper() }",
-                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::types::Thing as helper; use crate::real::*; helper() }",
-            ),
-            // 26. #1087 BLK-1d: 중간 모듈의 외부 trait 별칭(`pub use std::fmt::Debug as helper;`) + 값 글로브(`pub use crate::ext::*;`)를 글로브로 재수입할 때 값 피호출을 추적한다.
-            (
-                "mod ext { pub fn helper() -> u32 { 1 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "mod ext { pub fn helper() -> u32 { 2 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 27. #1087 BLK-1e: 같은 모듈을 명시 `use crate::a::helper;` 로 수입할 때도 외부 trait 별칭이 값 글로브 피호출을 가리지 않는다.
-            (
-                "mod ext { pub fn helper() -> u32 { 1 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
-                "mod ext { pub fn helper() -> u32 { 2 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
-            ),
-            // 28. #1087 BLK-1f: 파일 루트의 외부 trait 별칭(`use std::fmt::Debug as helper;`)이 루트 값 글로브(`use crate::ext::*;`)를 가리지 않는다.
-            (
-                "mod ext { pub fn helper() -> u32 { 1 } } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; pub fn main_fn() -> u32 { helper() }",
-                "mod ext { pub fn helper() -> u32 { 2 } } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; pub fn main_fn() -> u32 { helper() }",
-            ),
-            // 29. #1087 BLK-1g: 루트 외부 trait 별칭 + 루트 값 글로브를 `pub mod a { pub use super::*; }` 경유 명시 `use crate::a::helper;` 로 수입해도 원본 이름 변경 피호출을 추적한다.
-            (
-                "pub fn real_h() -> u32 { 1 } pub mod x { pub use crate::real_h as helper; } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::x::*; pub mod a { pub use super::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
-                "pub fn real_h() -> u32 { 2 } pub mod x { pub use crate::real_h as helper; } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::x::*; pub mod a { pub use super::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
-            ),
-            // 30. #1087 BLK-1h: 안쪽 블록 글로브가 순수 타입 자유 정의(`pub trait helper {}`)만 매칭하면 바깥 스코프의 이름 변경 값 별칭(`use real::real_h as helper;`) 탐색을 계속한다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub mod a { #[allow(dead_code)] pub trait helper {} } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use crate::a::*; helper() } }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub mod a { #[allow(dead_code)] pub trait helper {} } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use crate::a::*; helper() } }",
-            ),
-            // 31. #1087 BLK-1i: 루트 이름 변경 값 별칭 + 함수 본문 글로브 순수 타입(`pub trait helper {}`) 변형에서도 바깥 값 별칭을 추적한다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub mod a { #[allow(dead_code)] pub trait helper {} } use real::real_h as helper; pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::a::*; helper() }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub mod a { #[allow(dead_code)] pub trait helper {} } use real::real_h as helper; pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::a::*; helper() }",
-            ),
-            // 32. #1087 BLK-1j: 안쪽 블록의 외부 trait 별칭(`use std::fmt::Debug as helper;`)이 바깥 블록의 이름 변경 값 별칭을 가리지 않는다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use std::fmt::Debug as helper; helper() } }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use std::fmt::Debug as helper; helper() } }",
-            ),
-            // 33. #1087 BLK-1k: 표준 라이브러리 모듈 별칭(`use std::fmt as helper;`) 및 원시 타입 별칭(`use std::primitive::u32 as h2;`)도 타입 이름공간 전용이므로 바깥 값 피호출을 가리지 않는다.
-            (
-                "fn helper() -> u32 { 1 } fn h2() -> u32 { 10 } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::fmt as helper; #[allow(unused_imports)] use std::primitive::u32 as h2; helper() + h2() }",
-                "fn helper() -> u32 { 2 } fn h2() -> u32 { 10 } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::fmt as helper; #[allow(unused_imports)] use std::primitive::u32 as h2; helper() + h2() }",
-            ),
-            // 34. #1087 BLK-2a: 중간 모듈 별칭(`pub mod a { pub use crate::real as b; }`)을 거친 글로브(`use crate::a::b::*;`)의 이름 변경 대상을 추적한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
-            ),
-            // 35. #1087 BLK-2b: 루트 모듈 별칭(`use crate::real as a;`)을 거친 글로브(`use crate::a::*;`)의 이름 변경 대상을 추적한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } use crate::real as a; pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } use crate::real as a; pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-            ),
-            // 36. #1087 BLK-2c: 함수 블록 로컬 `{self as a}` 모듈 별칭(`use crate::real::{self as a}; use a::*;`) 경유 이름 변경 대상도 추적한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use crate::real::{self as a}; { use a::*; helper() } }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use crate::real::{self as a}; { use a::*; helper() } }",
-            ),
-            // 37. #1087 BLK-2d: 글로브로 재수출된 모듈 별칭(`m1::b -> a::* -> use crate::a::b::*;`) 다단 체인 경유 이름 변경 대상도 추적한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod m1 { pub use crate::real as b; } pub mod a { pub use crate::m1::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod m1 { pub use crate::real as b; } pub mod a { pub use crate::m1::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
-            ),
-            // 38. #1090 리뷰 A BLK-1a: 직접 스코프 소문자 외부 타입 별칭(`std::ffi::c_int as helper`)이 같은 스코프 값 글로브를 가리지 않는다.
-            (
-                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::ffi::c_int as helper; use crate::real::*; helper() }",
-                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::ffi::c_int as helper; use crate::real::*; helper() }",
-            ),
-            // 39. #1090 리뷰 A BLK-1b: 중간 모듈 소문자 외부 타입 별칭 + 값 글로브를 글로브 재수입해도 값 피호출을 추적한다.
-            (
-                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-            ),
-            // 40. #1090 리뷰 A BLK-1c: 소문자 외부 타입 별칭 + 값 글로브를 명시 재수출 체인(`pub use crate::m::helper;`)으로 경유해도 값 피호출을 추적한다.
-            (
-                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod m { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub mod a { pub use crate::m::helper; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod m { #[allow(unused_imports)] pub use std::ffi::c_int as helper; pub use crate::real::*; } pub mod a { pub use crate::m::helper; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
-            ),
-            // 41. #1090 리뷰 A BLK-1d: 안쪽 블록 소문자 외부 타입 별칭(`core::ffi::c_void as helper`)이 바깥 값 별칭을 가리지 않는다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use core::ffi::c_void as helper; helper() } }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use core::ffi::c_void as helper; helper() } }",
-            ),
-            // 42. #1090 리뷰 A BLK-1e: 소문자 외부 모듈 별칭(`std::os::fd as helper`)이 같은 스코프 값 글로브를 가리지 않는다.
-            (
-                "pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::os::fd as helper; use crate::real::*; helper() }",
-                "pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::os::fd as helper; use crate::real::*; helper() }",
-            ),
-        ];
-        let mut snippet_idx = 0usize;
-        for (a, b) in pos_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "visible local target or out-of-scope external alias must rotate on real callee change: {a}"
-            );
-        }
-
-        // B-1 / B-1a / B-1b 음성 대조(전건 rustc rc=0 유효 Rust):
-        let neg_root_a =
-            "use std::mem::size_of as helper; pub fn main_fn() -> usize { helper::<u8>() }";
-        assert_valid_rust(snippet_idx, neg_root_a);
-        snippet_idx += 1;
-        let neg_root_out = buildsig::extract_fn_normalized(neg_root_a, &["main_fn"]).unwrap();
-        assert!(
-            neg_root_out.contains("unresolved:helper")
-                && !neg_root_out.contains("helper:fn:helper"),
-            "same-scope external alias must stay unresolved: {neg_root_out}"
-        );
-
-        let neg_pairs: [(&str, &str); 11] = [
-            // 1. 함수 블록 앞쪽 외부 `use` 가 바깥 `fn helper` 를 가린다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
-            ),
-            // 2. B-1b 음성 대조: 같은 함수 블록 뒤쪽에 선언된 외부 `use` 도 블록 전체 호이스팅으로 앞선 참조에서 바깥 `fn helper` 를 가린다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { let x = helper::<u8>(); use std::mem::size_of as helper; x }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub fn main_fn() -> usize { let x = helper::<u8>(); use std::mem::size_of as helper; x }",
-            ),
-            // 3. B-1a 음성 대조: 하위 `mod a` 가 `use super::*;` 로 파일 루트 외부 별칭을 재수입하면 형제 `other::helper` 를 끌어오지 않는다.
-            (
-                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { use super::*; pub fn main_fn() -> usize { helper::<u8>() } }",
-                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { use super::*; pub fn main_fn() -> usize { helper::<u8>() } }",
-            ),
-            // 4. B-1a 음성 대조: 하위 `mod a` 가 명시 `use super::helper;` 로 파일 루트 외부 별칭을 재수입해도 형제 `other::helper` 를 끌어오지 않는다.
-            (
-                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { use super::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
-                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { use super::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
-            ),
-            // 5. #1076 BLK-1 음성 대조 1: 안쪽 블록 글로브(`use crate::a::*;`)가 외부 별칭을 들여오면 바깥 자유 `fn helper` 를 가린다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
-            ),
-            // 6. #1076 BLK-1 음성 대조 2: 안쪽 블록 글로브 외부 별칭은 바깥 명시 로컬 별칭(`use real::real_h as helper;`)도 가린다.
-            (
-                "#[allow(dead_code)] mod real { pub fn real_h() -> u32 { 1 } } #[allow(unused_imports)] use real::real_h as helper; pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
-                "#[allow(dead_code)] mod real { pub fn real_h() -> u32 { 2 } } #[allow(unused_imports)] use real::real_h as helper; pub mod a { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
-            ),
-            // 7. #1076 BLK-1 음성 대조 3: 같은 스코프에서는 명시 외부 별칭이 글로브 로컬 `fn` 을 가린다.
-            (
-                "pub mod loc { #[allow(dead_code)] pub fn helper() -> u32 { 1 } } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::loc::*; use std::mem::size_of as helper; helper::<u8>() }",
-                "pub mod loc { #[allow(dead_code)] pub fn helper() -> u32 { 2 } } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::loc::*; use std::mem::size_of as helper; helper::<u8>() }",
-            ),
-            // 8. #1076 BLK-2 음성 대조: `pub use super::*;` 글로브 재수출을 거친 외부 별칭 명시 수입(`use crate::a::helper;`)은 형제 `other::helper` 를 끌어오지 않는다.
-            (
-                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 1 } } pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
-                "use std::mem::size_of as helper; pub mod other { pub fn helper() -> u32 { 2 } } pub mod a { pub use super::*; } pub mod b { use crate::a::helper; pub fn main_fn() -> usize { helper::<u8>() } }",
-            ),
-            // 9. #1076 BLK-3 음성 대조: 10단 외부 별칭 이름 변경 재수출 체인도 절단 없이 외부 별칭으로 해석돼 죽은 바깥 `fn helper` 를 가린다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } mod m0 { pub use std::mem::size_of as h0; } mod m1 { pub use super::m0::h0 as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> usize { use m9::h9 as helper; helper::<u8>() }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } mod m0 { pub use std::mem::size_of as h0; } mod m1 { pub use super::m0::h0 as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> usize { use m9::h9 as helper; helper::<u8>() }",
-            ),
-            // 10. #1087 BLK-1 음성 대조: 같은 스코프의 외부 trait 별칭(`Debug as helper`)과 외부 값 글로브(`ext::*` -> `size_of as helper`) 공존 시 바깥 죽은 `fn helper` 를 가린다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; helper::<u8>() } }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; helper::<u8>() } }",
-            ),
-            // 11. #1087 BLK-2 음성 대조: 모듈 별칭을 거친 글로브(`use crate::a::b::*;`)가 외부 값 별칭을 들여오면 바깥 죽은 `fn helper` 를 가린다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod real { pub use std::mem::size_of as helper; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; helper::<u8>() } }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod real { pub use std::mem::size_of as helper; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; helper::<u8>() } }",
-            ),
-        ];
-        for (a, b) in neg_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            let out_a = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
-            let out_b = buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap();
-            assert_eq!(
-                out_a, out_b,
-                "visible external alias must shadow unrelated local fn helper: {a}"
-            );
-            assert!(
-                out_a.contains("unresolved:helper") && !out_a.contains("helper:fn:helper"),
-                "visible external alias must stay unresolved without pulling local fn: {out_a}"
-            );
-        }
-        // 비정상(순환) 재수출 입력에 대한 사이클 가드·fail-closed 종료 검증(무한 재귀 없음 및 로컬 후보 보존):
-        let cyc_a = "mod a { pub use super::b::h2 as h1; } mod b { pub use super::a::h1 as h2; } fn h1() -> u32 { 1 } pub fn main_fn() -> u32 { use a::h1 as helper; helper() }";
-        let cyc_b = "mod a { pub use super::b::h2 as h1; } mod b { pub use super::a::h1 as h2; } fn h1() -> u32 { 2 } pub fn main_fn() -> u32 { use a::h1 as helper; helper() }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(cyc_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(cyc_b, &["main_fn"]).unwrap(),
-            "cyclic reexport guard must terminate and fail-closed toward tracking local candidates"
-        );
-        let cyc_mod_a = "pub mod a { pub use crate::b as x; } pub mod b { pub use crate::a as x; } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { use crate::a::x::x::*; helper() }";
-        let cyc_mod_b = "pub mod a { pub use crate::b as x; } pub mod b { pub use crate::a as x; } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { use crate::a::x::x::*; helper() }";
-        assert_ne!(
-            buildsig::extract_fn_normalized(cyc_mod_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(cyc_mod_b, &["main_fn"]).unwrap(),
-            "cyclic module-alias glob guard must terminate and fail-closed toward tracking local candidates"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn inv10_1087_adv_self_mod_alias_and_local_name_collision() {
-        use super::buildsig;
-        let dir = mk_temp_dir("inv10_1087_adv");
-        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let assert_valid_rust = |idx: usize, code: &str| {
-            let rs = dir.join(format!("adv_case_{idx}.rs"));
-            let rmeta = dir.join(format!("libadv_case_{idx}.rmeta"));
-            fs::write(&rs, code).unwrap();
-            let out = Command::new(&rustc_bin)
-                .args([
-                    "--edition",
-                    "2021",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "-o",
-                ])
-                .arg(&rmeta)
-                .arg(&rs)
-                .output()
-                .expect("rustc must run for INV-03 valid-Rust test check");
-            assert!(
-                out.status.success(),
-                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // 양성 대조 4쌍: 단독 `self` 모듈 별칭 3변형(ADV-A1~A3)과 로컬 동명 mod/fn 충돌(ADV-B1)에서도
-        // 별칭이 가리키는 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06 과소무효화 금지).
-        let pos_pairs: [(&str, &str); 4] = [
-            // ADV-A1: 함수 블록 로컬 `use self as me; use me::real::*;`
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use self as me; use me::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use self as me; use me::real::*; helper() }",
-            ),
-            // ADV-A2: 하위 모듈 `pub use self as me;` + `use crate::sub::me::real::*;`
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod sub { pub use self as me; pub mod real { pub use crate::deep_h as helper; } } pub fn main_fn() -> u32 { use crate::sub::me::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod sub { pub use self as me; pub mod real { pub use crate::deep_h as helper; } } pub fn main_fn() -> u32 { use crate::sub::me::real::*; helper() }",
-            ),
-            // ADV-A3: 루트 `pub use self::{self as me};` + `use me::real::*;`
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub use self::{self as me}; pub fn main_fn() -> u32 { use me::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub use self::{self as me}; pub fn main_fn() -> u32 { use me::real::*; helper() }",
-            ),
-            // ADV-B1: 무관한 로컬 `pub mod ffi {}` + `pub fn c_int()` 공존 하에서도 `std::ffi::c_int` 별칭은
-            // 값 바인딩으로 오판되지 않고 같은 스코프 값 글로브(`real::*`)의 `deep_h` 를 추적한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod unrelated_a { pub mod ffi {} } pub mod unrelated_b { pub fn c_int() -> u32 { 99 } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::ffi::c_int as helper; use crate::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod unrelated_a { pub mod ffi {} } pub mod unrelated_b { pub fn c_int() -> u32 { 99 } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::ffi::c_int as helper; use crate::real::*; helper() }",
-            ),
-        ];
-        let mut snippet_idx = 0usize;
-        for (a, b) in pos_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "self module alias or local name collision must not block value-namespace callee: {a}"
-            );
-        }
-
-        // 음성 대조 4쌍: 같은 입력에서 실제 피호출이 아닌 무관한 정의 변경은 서명을 회전시키지 않는다.
-        let neg_pairs: [(&str, &str); 4] = [
-            // ADV-A1 음성: 무관한 `bystander` fn 변경은 무시한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use self as me; use me::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 100 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use self as me; use me::real::*; helper() }",
-            ),
-            // ADV-A2 음성: 무관한 `bystander` fn 변경은 무시한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 99 } pub mod sub { pub use self as me; pub mod real { pub use crate::deep_h as helper; } } pub fn main_fn() -> u32 { use crate::sub::me::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 100 } pub mod sub { pub use self as me; pub mod real { pub use crate::deep_h as helper; } } pub fn main_fn() -> u32 { use crate::sub::me::real::*; helper() }",
-            ),
-            // ADV-A3 음성: 무관한 `bystander` fn 변경은 무시한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub use self::{self as me}; pub fn main_fn() -> u32 { use me::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 100 } pub mod real { pub use crate::deep_h as helper; } pub use self::{self as me}; pub fn main_fn() -> u32 { use me::real::*; helper() }",
-            ),
-            // ADV-B1 음성: 같은 로컬 `ffi`/`c_int` 충돌 환경에서도 허용목록 값 경로(`std::mem::size_of`)가
-            // 확정되면 바깥 동명 `fn helper` 변경은 서명을 회전시키지 않는다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub mod unrelated_a { pub mod ffi {} } pub mod unrelated_b { pub fn c_int() -> u32 { 99 } } pub fn main_fn() -> usize { #[allow(unused_imports)] use std::ffi::c_int as alias_t; use std::mem::size_of as helper; helper::<u8>() }",
-                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub mod unrelated_a { pub mod ffi {} } pub mod unrelated_b { pub fn c_int() -> u32 { 99 } } pub fn main_fn() -> usize { #[allow(unused_imports)] use std::ffi::c_int as alias_t; use std::mem::size_of as helper; helper::<u8>() }",
-            ),
-        ];
-        for (a, b) in neg_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "unrelated definition change must not rotate resolved callee signature: {a}"
-            );
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn inv10_1087_adv_c_leading_colon_single_seg_macro_mod_and_priv_glob() {
-        use super::buildsig;
-        let dir = mk_temp_dir("inv10_1087_adv_c");
-        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let assert_valid_rust = |idx: usize, code: &str| {
-            let rs = dir.join(format!("adv_c_case_{idx}.rs"));
-            let rmeta = dir.join(format!("libadv_c_case_{idx}.rmeta"));
-            fs::write(&rs, code).unwrap();
-            let out = Command::new(&rustc_bin)
-                .args([
-                    "--edition",
-                    "2021",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "-o",
-                ])
-                .arg(&rmeta)
-                .arg(&rs)
-                .output()
-                .expect("rustc must run for INV-03 valid-Rust test check");
-            assert!(
-                out.status.success(),
-                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // 양성 대조 12쌍(ADV-C1~C4 + 검증 2/2 BLK-1 std/core 모듈 별칭 + 매크로 생성 하위 모듈 차폐 + 선행 `::` + extern crate + 비공개 글로브 가시성):
-        // 실제 호출되는 피호출 본문이 바뀔 때 서명이 반드시 회전해야 한다(INV-06 과소무효화 0).
-        let pos_pairs: [(&str, &str); 12] = [
-            // 1. ADV-C1: 단일 세그먼트 `use std as helper;` 가 타 모듈 동명 `fn std()` 에 오염되지 않고 값 글로브를 추적한다.
-            (
-                "pub mod unrelated { pub fn std() -> u32 { 99 } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std as helper; use crate::real::*; helper() }",
-                "pub mod unrelated { pub fn std() -> u32 { 99 } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std as helper; use crate::real::*; helper() }",
-            ),
-            // 2. ADV-C2: 선행 `::` 단일 세그먼트 `use ::core as helper;` 가 타 모듈 동명 `fn core()` 에 오염되지 않는다.
-            (
-                "pub mod unrelated { pub fn core() -> u32 { 99 } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::core as helper; use crate::real::*; helper() }",
-                "pub mod unrelated { pub fn core() -> u32 { 99 } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::core as helper; use crate::real::*; helper() }",
-            ),
-            // 3. ADV-C3: 로컬 모듈 `m` 해석 성공 후 매개변수 매크로 생성 타입(`mk_ty!(c_int)`) 미색인 시 타 모듈 `unrelated::c_int` 로 폴백하지 않는다.
-            (
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod m { mk_ty!(c_int); } pub mod unrelated { pub fn c_int() -> u32 { 99 } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::c_int as helper; use crate::real::*; helper() }",
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod m { mk_ty!(c_int); } pub mod unrelated { pub fn c_int() -> u32 { 99 } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::c_int as helper; use crate::real::*; helper() }",
-            ),
-            // 4. ADV-C4: 로컬 `pub mod std { pub mod mem { mk_ty!(size_of); } }` 해석 성공 후 `is_known_external_value_path` 로 폴스루하지 않는다.
-            (
-                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::mem::size_of as helper; use crate::real::*; helper() }",
-                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::mem::size_of as helper; use crate::real::*; helper() }",
-            ),
-            // 5. 선행 `::std::ffi::c_int` 는 로컬 `pub mod std { pub mod ffi { pub fn c_int() } }` 와 매칭되지 않는다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod std { pub mod ffi { pub fn c_int() -> u32 { 99 } } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::std::ffi::c_int as helper; use crate::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod std { pub mod ffi { pub fn c_int() -> u32 { 99 } } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::std::ffi::c_int as helper; use crate::real::*; helper() }",
-            ),
-            // 6. 선행 `::core::prelude::v1::*` 글로브는 로컬 `pub mod core` 로 오해석되어 바깥 값 별칭을 가리지 않는다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub mod core { pub mod prelude { pub mod v1 { pub fn helper() -> u32 { 99 } } } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use ::core::prelude::v1::*; helper() } }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub mod core { pub mod prelude { pub mod v1 { pub fn helper() -> u32 { 99 } } } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use ::core::prelude::v1::*; helper() } }",
-            ),
-            // 7. 로컬 모듈 안 `pub extern crate core as item;` 별칭도 타 모듈 `unrelated::item` 함수로 오판되지 않는다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod m { pub extern crate core as item; } pub mod unrelated { pub fn item() -> u32 { 99 } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::item as helper; use crate::real::*; helper() }",
-                "pub fn deep_h() -> u32 { 2 } pub mod m { pub extern crate core as item; } pub mod unrelated { pub fn item() -> u32 { 99 } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::item as helper; use crate::real::*; helper() }",
-            ),
-            // 8. 외부 스코프 글로브(`use crate::m_priv::*;`)에서 대상 모듈의 비공개 `fn helper()` 는 바깥 값 별칭을 가리지 않는다.
-            (
-                "mod real { pub fn real_h() -> u32 { 1 } } pub mod m_priv { #[allow(dead_code)] fn helper() -> u32 { 99 } pub const USED: u32 = 0; } pub fn main_fn() -> u32 { use real::real_h as helper; { use crate::m_priv::*; let _ = USED; helper() } }",
-                "mod real { pub fn real_h() -> u32 { 2 } } pub mod m_priv { #[allow(dead_code)] fn helper() -> u32 { 99 } pub const USED: u32 = 0; } pub fn main_fn() -> u32 { use real::real_h as helper; { use crate::m_priv::*; let _ = USED; helper() } }",
-            ),
-            // 9. 외부 스코프 글로브(`use crate::m_priv::*;`)에서 대상 모듈의 비공개 외부 값 `use` 는 바깥 로컬 `fn helper` 를 억제하지 않는다.
-            (
-                "fn helper() -> u32 { 1 } pub mod m_priv { #[allow(unused_imports)] use std::mem::size_of as helper; pub const USED: u32 = 0; } pub fn main_fn() -> u32 { { use crate::m_priv::*; let _ = USED; helper() } }",
-                "fn helper() -> u32 { 2 } pub mod m_priv { #[allow(unused_imports)] use std::mem::size_of as helper; pub const USED: u32 = 0; } pub fn main_fn() -> u32 { { use crate::m_priv::*; let _ = USED; helper() } }",
-            ),
-            // 10. 검증 2/2 BLK-1 (`std` 모듈 별칭): 글로브 모듈 `a` 내부 `pub use crate::local_std as std; pub use std::mem::size_of as helper;` 가 매크로 생성 trait 일 때 `real::*` 값 피호출을 가리지 않는다.
-            (
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 11. 검증 2/2 BLK-1 (`core` 모듈 별칭): `pub use crate::local_core as core; pub use core::mem::size_of_val as helper;` 변형도 값 글로브를 가리지 않는다.
-            (
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_core { pub mod mem { mk_ty!(size_of_val); } } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_core as core; #[allow(unused_imports)] pub use core::mem::size_of_val as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_core { pub mod mem { mk_ty!(size_of_val); } } pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_core as core; #[allow(unused_imports)] pub use core::mem::size_of_val as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 12. 첫 세그먼트 로컬 차폐 + 매크로 생성 하위 모듈(`mk_mod!(mem, size_of)`): 중간 모듈이 매크로로 생성되어 전체 접두 해석이 실패해도 첫 세그먼트 `std` 가 로컬 차폐되어 있으면 외부 허용목록으로 폴스루하지 않는다.
-            (
-                "macro_rules! mk_mod { ($m:ident, $n:ident) => { pub mod $m { pub trait $n {} } }; } pub mod local_std { mk_mod!(mem, size_of); } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "macro_rules! mk_mod { ($m:ident, $n:ident) => { pub mod $m { pub trait $n {} } }; } pub mod local_std { mk_mod!(mem, size_of); } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-        ];
-        let mut snippet_idx = 0usize;
-        for (a, b) in pos_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "ADV-C/D under-invalidation regression: {a}"
-            );
-        }
-
-        // 음성 대조 6쌍: 확정된 값 경로·가시 하위 모듈 수입에서는 무관한 정의 변경이 서명을 회전시키지 않는다.
-        let neg_pairs: [(&str, &str); 6] = [
-            // 1. ADV-C4 음성 대조: 로컬 `pub mod std` 가 있어도 선행 `::std::mem::size_of as helper` 는 외부 허용목록 값으로 확정되어 죽은 바깥 `fn helper` 변경을 억제한다.
-            (
-                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
-                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } #[allow(dead_code)] fn helper() -> u32 { 100 } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
-            ),
-            // 2. 타 모듈에 동명 `pub fn size_of()` 가 있어도 `use std::mem::size_of as helper` 의 외부 값 억제가 깨지지 않는다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod unrelated { pub fn size_of() -> usize { 99 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod unrelated { pub fn size_of() -> usize { 99 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
-            ),
-            // 3. 타 모듈에 동명 `pub mod mem {}` 이 있어도 `use std::mem::size_of as helper` 의 외부 값 억제가 깨지지 않는다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod unrelated { pub mod mem {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod unrelated { pub mod mem {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
-            ),
-            // 4. 비공개 `use std::mem::size_of as helper;` 도 부모 모듈의 자식 모듈(`use super::*;`)에는 정상 가시하므로 바깥 죽은 `fn helper` 를 억제한다.
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod parent { use std::mem::size_of as helper; pub mod child { use super::*; pub fn run() -> usize { helper::<u8>() } } } pub fn main_fn() -> usize { parent::child::run() }",
-                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod parent { use std::mem::size_of as helper; pub mod child { use super::*; pub fn run() -> usize { helper::<u8>() } } } pub fn main_fn() -> usize { parent::child::run() }",
-            ),
-            // 5. 단일 세그먼트 로컬 루트 함수 별칭(`use root_v as helper;`)은 무관한 `bystander` 변경에 회전하지 않는다.
-            (
-                "fn root_v() -> u32 { 7 } pub fn bystander() -> u32 { 1 } pub fn main_fn() -> u32 { use root_v as helper; helper() }",
-                "fn root_v() -> u32 { 7 } pub fn bystander() -> u32 { 2 } pub fn main_fn() -> u32 { use root_v as helper; helper() }",
-            ),
-            // 6. 검증 2/2 NB-1: 로컬 `std` 모듈 별칭(`use crate::local_std as std;`)이 있어도 선행 `::std::mem::size_of as helper` 는 실제 표준 라이브러리 값 함수로 확정되어 바깥 죽은 `fn helper` 변경에 회전하지 않는다.
-            (
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::local_std as std; use ::std::mem::size_of as helper; helper::<u8>() }",
-                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::local_std as std; use ::std::mem::size_of as helper; helper::<u8>() }",
-            ),
-        ];
-        for (a, b) in neg_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "negative contrast must not rotate on unrelated or suppressed definition: {a}"
-            );
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
-        use super::buildsig;
-        let dir = mk_temp_dir("inv10_1087_dual_ns");
-        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let assert_valid_rust = |idx: usize, code: &str| {
-            let rs = dir.join(format!("case_{idx}.rs"));
-            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
-            fs::write(&rs, code).unwrap();
-            let out = Command::new(&rustc_bin)
-                .args([
-                    "--edition",
-                    "2021",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "-o",
-                ])
-                .arg(&rmeta)
-                .arg(&rs)
-                .output()
-                .expect("rustc must run for INV-03 valid-Rust test check");
-            assert!(
-                out.status.success(),
-                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // 양성 대조: 타입 전용 별칭·순수 타입 글로브 매칭이 값 이름공간 후보를 가리면 안 된다.
-        let pos_pairs: [(&str, &str); 7] = [
-            // 1. 모듈 안 타입 전용 별칭(중괄호 구조체) + 같은 모듈 값 글로브.
-            (
-                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 1 } } pub mod a { pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 2 } } pub mod a { pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 2. 모듈 안 외부 타입 별칭(`std::fmt::Debug`) + 같은 모듈 값 글로브.
-            (
-                "mod real { pub fn helper() -> u32 { 1 } } pub mod a { pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "mod real { pub fn helper() -> u32 { 2 } } pub mod a { pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 3. 같은 스코프 외부 타입 별칭 + 같은 스코프 값 글로브.
-            (
-                "mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::fmt::Debug as helper; use crate::real::*; helper() }",
-                "mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::fmt::Debug as helper; use crate::real::*; helper() }",
-            ),
-            // 4. 같은 스코프 로컬 중괄호 구조체 별칭 + 같은 스코프 값 글로브.
-            (
-                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use crate::types::Thing as helper; use crate::real::*; helper() }",
-                "mod types { pub struct Thing { pub x: u32 } } mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use crate::types::Thing as helper; use crate::real::*; helper() }",
-            ),
-            // 5. 글로브가 순수 타입 자유 정의(`trait`)만 매칭하면 바깥 값 별칭으로 폴스루한다.
-            (
-                "pub mod a { pub trait helper {} } mod real { pub fn real_h() -> u32 { 1 } } use real::real_h as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-                "pub mod a { pub trait helper {} } mod real { pub fn real_h() -> u32 { 2 } } use real::real_h as helper; pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
-            ),
-            // 6. BLK-2: 모듈 별칭(`pub use crate::real as b;`)을 거친 글로브의 이름 변경 별칭을 추적한다.
-            (
-                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { { use crate::a::b::*; real_h() } }",
-                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { { use crate::a::b::*; real_h() } }",
-            ),
-            // 7. BLK-2: 루트 모듈 별칭(`use crate::real as a;`)을 거친 글로브를 추적한다.
-            (
-                "pub mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use crate::real as a; use a::*; helper() }",
-                "pub mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use crate::real as a; use a::*; helper() }",
-            ),
-        ];
-        let mut snippet_idx = 0usize;
-        for (a, b) in pos_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "type-only alias or pure-type glob must not block value-namespace callee: {a}"
-            );
-        }
-
-        // 음성 대조: 값 이름공간 해석이 고정되면 무관한 동명 정의 변경은 회전시키지 않는다.
-        let neg_pairs: [(&str, &str); 3] = [
-            // 1. 타입 별칭(`std::fmt::Debug as helper`) + 값 글로브(`real::*` -> 허용목록 값 경로 `std::mem::size_of`)로
-            //    `real::helper` 가 확정되면 바깥 죽은 `fn helper` 변경은 무시한다.
-            //    (#1090 BLK-1 이후 허용목록 밖 외부 별칭은 타입 전용으로 단정하지 않으므로, 값 이름공간 확정·억제는
-            //     글로브 쪽 값 경로가 표준 라이브러리 자유 함수 허용목록에 있을 때 성립한다.)
-            (
-                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use std::mem::size_of as helper; } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
-                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub mod real { pub use std::mem::size_of as helper; } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> usize { { use crate::a::*; helper::<u8>() } }",
-            ),
-            // 2. BLK-2 모듈 별칭 글로브가 `deep_h` 로 확정되면 형제 `other::real_h` 변경은 무시한다.
-            (
-                "pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
-                "pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
-            ),
-            // 3. 순수 타입 글로브 뒤 바깥 외부 값 별칭(`size_of`)이 확정되면 바깥 죽은 `fn helper` 변경은 무시한다.
-            (
-                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
-                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
-            ),
-        ];
-        for (a, b) in neg_pairs {
-            assert_valid_rust(snippet_idx, a);
-            assert_valid_rust(snippet_idx + 1, b);
-            snippet_idx += 2;
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "resolved value-namespace callee must not pull unrelated same-name fn: {a}"
-            );
-        }
-
-        // fail-closed 대조(#1090 리뷰 A BLK-1): 허용목록 밖 외부 별칭(`std::fmt::Debug as helper`)은
-        // 타입 전용임을 파일만으로 증명할 수 없으므로, 같은 스코프 값 글로브가 로컬 `real::deep_h` 를
-        // 가리켜도 바깥 동명 `fn helper` 후보를 억제하지 않는다(과잉 무효화 방향, 과소무효화 0 우선).
-        // #1092 당시의 대문자 휴리스틱 억제 기대는 이 fail-closed 계약으로 대체됐다.
-        let fc_a = "pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }";
-        let fc_b = "pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 100 } pub mod real { pub use crate::deep_h as helper; } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }";
-        assert_valid_rust(snippet_idx, fc_a);
-        assert_valid_rust(snippet_idx + 1, fc_b);
-        assert_ne!(
-            buildsig::extract_fn_normalized(fc_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(fc_b, &["main_fn"]).unwrap(),
-            "unlisted external alias must fail closed toward keeping same-name local fn candidates"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
-        use super::buildsig;
-        // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
-        // 소속 타입 메서드(`s.helper()`) 색인이 동작해야 한다.
-        let pos_pairs: [(&str, &str); 5] = [
-            (
-                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { fn helper(&self) -> u32 { self.0.mk() as u32 + 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { fn helper(&self) -> u32 { self.0.mk() as u32 + 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-            ),
-            (
-                "struct S<T>(T); trait Tr { fn helper(&self) -> u32; } impl<T> Tr for S<T> where T: Copy, T: Clone { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-                "struct S<T>(T); trait Tr { fn helper(&self) -> u32; } impl<T> Tr for S<T> where T: Copy, T: Clone { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-            ),
-            (
-                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Clone, T: Mk { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Clone, T: Mk { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-            ),
-            (
-                "struct S<T>(T); impl<T> S<T> where for<'a> &'a T: Into<u32>, T: Copy { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-                "struct S<T>(T); impl<T> S<T> where for<'a> &'a T: Into<u32>, T: Copy { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S<u8>) -> u32 { s.helper() }",
-            ),
-            (
-                "trait Tr where Self: Copy, Self: Clone { fn helper(&self) -> u32; } struct S; impl Tr for S { fn helper(&self) -> u32 { 1 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
-                "trait Tr where Self: Copy, Self: Clone { fn helper(&self) -> u32; } struct S; impl Tr for S { fn helper(&self) -> u32 { 2 } } pub fn main_fn(s: S) -> u32 { s.helper() }",
-            ),
-        ];
-        for (a, b) in pos_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "multi-predicate where impl/trait method change must rotate extract: {a}"
-            );
-        }
-        // B-3 음성 대조: 다항 `where` impl 안의 `#[cfg(test)]` 아이템만 바뀌면 해시·추출 모두 무회전.
-        let neg_strip: [(&str, &str); 2] = [
-            (
-                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 1 } fn prod() -> u32 { 7 } }",
-                "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 2 } fn prod() -> u32 { 7 } }",
-            ),
-            (
-                "trait T where Self: Copy, Self: Clone { #[cfg(test)] fn t() -> u32 { 1 } fn helper(&self); }",
-                "trait T where Self: Copy, Self: Clone { #[cfg(test)] fn t() -> u32 { 2 } fn helper(&self); }",
-            ),
-        ];
-        for (a, b) in neg_strip {
-            assert_eq!(
-                buildsig::strip_rust_for_hash(a),
-                buildsig::strip_rust_for_hash(b),
-                "test-only item inside multi-where impl/trait must not rotate hash: {a}"
-            );
-        }
-        let neg_ext_a = "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 1 } fn prod() -> u32 { 7 } }";
-        let neg_ext_b = "struct S<T>(T); trait Mk { fn mk(&self) -> u8; } impl<T> S<T> where T: Copy, T: Mk { #[cfg(test)] fn t() -> u32 { 2 } fn prod() -> u32 { 7 } }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(neg_ext_a, &["prod"]).unwrap(),
-            buildsig::extract_fn_normalized(neg_ext_b, &["prod"]).unwrap(),
-            "test-only method in multi-where impl must not rotate prod extract"
-        );
-        // 무관한 로컬 타입 메서드 동명(합성) 메서드는 끌어오지 않는다(과잉 무효화 방지 대조).
-        let un_a = "struct S<T>(T); struct Unrel; impl Unrel { fn helper(&self) -> u32 { 1 } } impl<T> S<T> where T: Copy, T: Clone { fn other(&self) -> u32 { 7 } } pub fn main_fn(s: S<u8>) -> u32 { s.other() }";
-        let un_b = "struct S<T>(T); struct Unrel; impl Unrel { fn helper(&self) -> u32 { 2 } } impl<T> S<T> where T: Copy, T: Clone { fn other(&self) -> u32 { 7 } } pub fn main_fn(s: S<u8>) -> u32 { s.other() }";
-        assert_eq!(
-            buildsig::extract_fn_normalized(un_a, &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(un_b, &["main_fn"]).unwrap(),
-            "unrelated same-name method in another impl must not cascade"
-        );
-    }
-
-    #[test]
-    fn b2_local_scope_plain_fn_ref_tracking_inv10() {
-        use super::buildsig;
-        // #1060 B-2 양성 대조(5종): 블록·루프·클로저 스코프 안에 동명 지역 바인딩이 있어도
-        // 스코프 밖 plain `fn` 참조(`let f = helper; f()`)는 같은 파일 `fn helper` 를 추적해야 한다.
-        // 5종 입력 모두 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
-        let pos_pairs: [(&str, &str); 5] = [
-            // (1) `if let`: 바인딩은 then-블록에만 가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() }",
-            ),
-            // (2) 내부 블록 `let`.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() }",
-            ),
-            // (3) `for`: 바인딩은 루프 본문에만 가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() }",
-            ),
-            // (4) `while let`: 바인딩은 루프 본문에만 가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() }",
-            ),
-            // (5) 클로저 `|helper|`: 매개변수는 클로저 본문에만 가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) }",
-            ),
-        ];
-        for (a, b) in pos_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "out-of-scope plain fn reference must rotate with same-file fn helper: {a}"
-            );
-        }
-
-        // 음성 대조: 바인딩이 실제로 가리는 스코프 안의 plain 참조는 계속 억제(같은 이름 fn 변경에 무회전).
-        let neg_pairs: [(&str, &str); 6] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper + 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper + 1 } else { 0 } }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; helper + 1 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { let helper = 5u32; helper + 1 } }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in 0..3u32 { s += helper; } s }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in 0..3u32 { s += helper; } s }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { let mut s = 0u32; while let Some(helper) = x.next() { s += helper; } s }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { let mut s = 0u32; while let Some(helper) = x.next() { s += helper; } s }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; c(0) }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; c(0) }",
-            ),
-            // match 갈래 패턴 바인딩도 해당 갈래 본문에만 가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { match x { Some(helper) => helper + 1, None => 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { match x { Some(helper) => helper + 1, None => 0 } }",
-            ),
-        ];
-        for (a, b) in neg_pairs {
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "in-scope shadowed plain reference must not pull in same-named fn: {a}"
-            );
-        }
-
-        // 스코프 경계: 초기화 식·else 블록·iter 식·match 갈래 밖은 바인딩이 보이지 않으므로 같은 이름 fn 을 추적한다.
-        let boundary_pairs: [(&str, &str); 5] = [
-            // `let` 바인딩은 초기화 식 이후부터 가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let helper = { let g = helper; g() }; helper }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let helper = { let g = helper; g() }; helper }",
-            ),
-            // `if let` 바인딩은 else 블록에 비가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
-            ),
-            // `for` 패턴 바인딩은 iter 식에 비가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
-            ),
-            // `while let` 패턴 바인딩은 조건식(scrutinee)에 비가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
-            ),
-            // match 갈래 패턴 바인딩은 갈래 밖에 비가시.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { (match x { Some(helper) => helper, None => 0 }) + { let f = helper; f() } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { (match x { Some(helper) => helper, None => 0 }) + { let f = helper; f() } }",
-            ),
-        ];
-        for (a, b) in boundary_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "scope boundary: binding must not hide same-file fn outside its scope: {a}"
-            );
-        }
-
-        // 무관 함수 변경 불변: 5종 패턴 각각에서 무관한 같은 파일 fn 변경은 추출을 회전시키지 않는다.
-        let unrelated_pairs: [(&str, &str); 5] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { return helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { let helper = 5u32; let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..1u32 { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: &mut std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = x.next() { let _ = helper; } let f = helper; f() } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let c = |helper: u32| helper + 1; let f = helper; f() + c(0) } fn unrelated() -> u32 { 10 }",
-            ),
-        ];
-        for (a, b) in unrelated_pairs {
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "unrelated fn change must not rotate main_fn extract: {a}"
-            );
-        }
-    }
-
-    #[test]
-    fn blk1_1078_scrutiny_iter_block_control_scope_inv10() {
-        use super::buildsig;
-        // #1078 BLK-1: 스크루티니/iter 식 자체가 블록 `{ ... }` 인 `if let`/`for`/`while let` 에서
-        // 패턴 바인딩은 then/루프 본문에만 가시다(블록 스크루티니/iter 식 안이 아니다).
-        // 본문에서 바인딩을 plain 참조하지 않는 형태로, 블록 스크루티니/iter 안 plain `helper` 참조가
-        // 같은 파일 `fn helper` 변경에 회전해야 한다(양성). 전부 `rustc --edition 2021 --crate-type=lib` 유효 Rust.
-        let pos_pairs: [(&str, &str); 4] = [
-            // (1) `if let` 블록 스크루티니.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } }",
-            ),
-            // (2) `for` 블록 iter 식.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
-            ),
-            // (3) `while let` 블록 스크루티니.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 }",
-            ),
-            // (4) 헤더에 중첩 제어 흐름 식(`match`)이 있으면 본문 경계를 확정할 수 없어 바인딩을 등록하지 않는
-            //     과잉무효화 방향 degrade — 그래서 스크루티니 안 plain `helper` 참조가 회전을 보장해야 한다.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = match x { Some(_) => { let f = helper; Some(f()) }, None => None } { 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = match x { Some(_) => { let f = helper; Some(f()) }, None => None } { 1 } else { 0 } }",
-            ),
-        ];
-        for (a, b) in pos_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "scrutiny/iter block: plain fn reference inside the header block must rotate with same-file fn helper: {a}"
-            );
-        }
-
-        // 음성 대조: 블록 스크루티니/iter 식에는 `helper` 참조가 없고 본문에서만 바인딩을 plain 참조한다.
-        // 바인딩 가시 구간이 실제 본문으로 한정되어 같은 이름 fn 변경에 무회전이어야 한다.
-        let neg_pairs: [(&str, &str); 3] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } { helper + 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { Some(1u32) } { helper + 1 } else { 0 } }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { it.next() } { let _ = helper; } 0 }",
-            ),
-        ];
-        for (a, b) in neg_pairs {
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "scrutiny/iter block: in-body shadowed plain reference must not pull in same-named fn: {a}"
-            );
-        }
-
-        // 음성 대조 2: 같은 양성 입력에서 무관한 같은 파일 fn 변경은 추출을 회전시키지 않는다.
-        let unrelated_pairs: [(&str, &str); 3] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { 1 } else { 0 } } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn(mut it: std::vec::IntoIter<u32>) -> u32 { while let Some(helper) = { let f = helper; it.next() } {} 0 } fn unrelated() -> u32 { 10 }",
-            ),
-        ];
-        for (a, b) in unrelated_pairs {
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "unrelated fn change must not rotate main_fn extract: {a}"
-            );
-        }
-    }
-
-    #[test]
-    fn blk1_1078_ambiguous_header_brace_degrade_inv10() {
-        use super::buildsig;
-        // #1078 BLK-1(리뷰 A 3형태): 헤더 중괄호 경계가 토큰만으로 모호한 세 형태
-        //   1) 클로저 반환형 스크루티니(`|..| -> T { .. }`),
-        //   2) RangeFrom iter(`0.. { .. }`),
-        //   3) const generic 경로 스크루티니(`foo::<{1}> { .. }`).
-        // find_control_block_open 은 경계를 확정할 수 없으면 None 을 돌려준다(바인딩 미등록 =
-        // 과잉무효화 degrade). 그래서 헤더/본문 블록 안 plain `helper` 참조가 같은 파일 `fn helper` 변경에
-        // 회전해야 한다(양성 대조). 전부 `rustc 1.100.1 --edition 2021 --crate-type=lib` 유효 Rust 입력.
-        let pos_pairs: [(&str, &str); 3] = [
-            // (1) `->` 뒤 클로저 본문 `{` 를 then 본문으로 확정하지 않는다.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } }",
-            ),
-            // (2) `..` 바로 뒤 `{` 를 루프 본문/range 끝 블록 중 어느 쪽으로도 확정하지 않는다.
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 }",
-            ),
-            // (3) const generic 닫힘 `>` 뒤 `{` 를 비교 피연산자 블록/본문으로 확정하지 않는다.
-            (
-                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 }",
-                "fn helper() -> u32 { 2 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 }",
-            ),
-        ];
-        for (a, b) in pos_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "ambiguous header brace must degrade to no binding (plain fn reference rotates): {a}"
-            );
-        }
-
-        // degrade 대조: 같은 3형태에서 본문이 바인딩을 섀도하는 경우, 경계를 확정하지 않아 바인딩을
-        // 등록하지 않으므로 무회전이 아니라 회전(과잉무효화 방향)이 기대값이다.
-        let degrade_pairs: [(&str, &str); 3] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { let _ = helper; break; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0.. { let _ = helper; break; } 0 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { let _ = helper; break; } 0 }",
-                "fn helper() -> u32 { 2 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { let _ = helper; break; } 0 }",
-            ),
-        ];
-        for (a, b) in degrade_pairs {
-            assert_ne!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "ambiguous header degrade: over-invalidation rotation expected: {a}"
-            );
-        }
-
-        // 무관 대조: 같은 3형태 양성 입력에서 무관한 같은 파일 fn 변경은 추출을 회전시키지 않는다.
-        let unrelated_pairs: [(&str, &str); 3] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 10 }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 9 }",
-                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 10 }",
-            ),
-        ];
-        for (a, b) in unrelated_pairs {
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "unrelated fn change must not rotate main_fn extract: {a}"
-            );
-        }
-
-        // 비모호 대조: `..` 뒤 `{` 가 아닌 이웃 형태(`for helper in 0..3 { .. }`)는 경계가 확정되어
-        // 본문 바인딩이 계속 plain 참조를 섀도한다(무회전).
-        let bounded_pairs: [(&str, &str); 2] = [
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = Some(1u32) { helper + 1 } else { 0 } }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = Some(1u32) { helper + 1 } else { 0 } }",
-            ),
-            (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }",
-            ),
-        ];
-        for (a, b) in bounded_pairs {
-            assert_eq!(
-                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
-                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
-                "unambiguous header must keep precise in-body shadowing: {a}"
-            );
-        }
     }
 
     #[test]
@@ -20546,16 +18670,16 @@ fn main() {
         fs::create_dir_all(&cd_partial).unwrap();
         let (law_raw_sub, _) = raw_pack_dir_and_gc_prefix(pver, "");
         let ctx_sub = format!("parse_ctx_v_{cver}");
-        let raw_store = klaw_pack::parse_pack::ParsePackStore::new(cd_partial.join(&law_raw_sub));
+        let raw_store = parse_pack::ParsePackStore::new(cd_partial.join(&law_raw_sub));
         raw_store
             .put_batch(&[
                 (
                     sha1.clone(),
-                    std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
+                    std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
                 ),
                 (
                     sha2.clone(),
-                    std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "L2", false, None))),
+                    std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "L2", false, None))),
                 ),
             ])
             .unwrap();
@@ -20563,7 +18687,7 @@ fn main() {
         // while `parse_ctx_v_<cver>` directory exists on disk with ONLY sha1!
         let pkl_p = cd_partial.join(format!("parse_v_{pver}.pkl"));
         {
-            let mut w = klaw_pack::pickle::Writer::create(&pkl_p.to_string_lossy(), cver).unwrap();
+            let mut w = pickle::Writer::create(&pkl_p.to_string_lossy(), cver).unwrap();
             for (sha, id) in [(&sha1, "L1"), (&sha2, "L2")] {
                 let sk = context_view(mk_law_json(sha, id, false, None));
                 let lp = law_to_pv(&sk).unwrap();
@@ -20575,11 +18699,11 @@ fn main() {
             }
             w.finish().unwrap();
         }
-        let ctx_store_init = klaw_pack::parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
+        let ctx_store_init = parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
         ctx_store_init
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&context_view(mk_law_json(&sha1, "L1", false, None)))),
+                std_line(&parse_pack::strip_dynamic_fields(&context_view(mk_law_json(&sha1, "L1", false, None)))),
             )])
             .unwrap();
         assert!(ctx_store_init.contains_live_bounded(&sha1));
@@ -20595,7 +18719,7 @@ fn main() {
         ]);
         let mut b_heal = Build::new(a_heal, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_heal).expect("partial ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
-        let ctx_store_after = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_after = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_after.get(&sha1).is_some() && ctx_store_after.get(&sha2).is_some(),
             "A-NB1/B-NB2: partial parse_ctx_v_{cver} must self-heal missing sha2 even when .pkl already had sha2"
@@ -20624,7 +18748,7 @@ fn main() {
             }
         }
         assert!(corrupted_any, "ctx pack files must exist for payload-corruption control");
-        let ctx_store_corrupt = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_corrupt = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_corrupt.contains_live_bounded(&sha1) && ctx_store_corrupt.contains_live_bounded(&sha2),
             "negative precondition: bounded check still passes payload-corrupted ctx entries"
@@ -20647,7 +18771,7 @@ fn main() {
         ]);
         let mut b_heal2 = Build::new(a_heal2, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_heal2).expect("payload-corrupted ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
-        let ctx_store_healed = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_healed = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_healed.get(&sha1).is_some() && ctx_store_healed.get(&sha2).is_some(),
             "cue NB: payload-corrupted ctx entries must self-heal from raw_pack hits"
@@ -20655,16 +18779,16 @@ fn main() {
 
         // 1a-cueNB2: 무결하지만 표지(doc)가 잘못된 ctx 엔트리도 raw 적중으로 자가치유돼야 한다.
         // 조회는 표지 불일치를 미스로 처리하므로, 자가치유 판정이 무결성만 보면 보충이 건너뛰어진다.
-        let ctx_store_wrong_marker = klaw_pack::parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
+        let ctx_store_wrong_marker = parse_pack::ParsePackStore::new(cd_partial.join(&ctx_sub));
         let mut wrong_marker = context_view(mk_law_json(&sha1, "L1", false, None));
         wrong_marker["doc"] = Value::String("prec".into());
         ctx_store_wrong_marker
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&wrong_marker)),
+                std_line(&parse_pack::strip_dynamic_fields(&wrong_marker)),
             )])
             .unwrap();
-        let ctx_store_wm_ro = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_wm_ro = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_store_wm_ro.get(&sha1).is_some(),
             "negative precondition: wrong-marker ctx entry is payload-intact"
@@ -20683,7 +18807,7 @@ fn main() {
         ]);
         let mut b_heal3 = Build::new(a_heal3, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_heal3).expect("wrong-marker ctx_pack heal from raw_pack must succeed without spawning klaw-xml");
-        let ctx_store_healed3 = klaw_pack::parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
+        let ctx_store_healed3 = parse_pack::ParsePackStore::new_with_mode(cd_partial.join(&ctx_sub), true);
         assert!(
             ctx_pack_entry_valid(&ctx_store_healed3, &sha1) && ctx_pack_entry_valid(&ctx_store_healed3, &sha2),
             "cue NB2: wrong-marker ctx entry must self-heal from raw_pack hits"
@@ -20694,11 +18818,11 @@ fn main() {
         let shard_cd = dir.join("shard_p01_cd");
         fs::create_dir_all(&ro_parent).unwrap();
         fs::create_dir_all(&shard_cd).unwrap();
-        let shard_raw_store = klaw_pack::parse_pack::ParsePackStore::new(shard_cd.join(&law_raw_sub));
+        let shard_raw_store = parse_pack::ParsePackStore::new(shard_cd.join(&law_raw_sub));
         shard_raw_store
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "L1", false, None))),
             )])
             .unwrap();
         let single_raw = dir.join("single_raw");
@@ -20716,18 +18840,18 @@ fn main() {
         ]);
         let mut b_shard = Build::new(a_shard, Env { rust_root: dir.clone(), bins: bins.clone(), probe: mk_probe(pver, cver) }).unwrap();
         stage_parse(&mut b_shard).expect("readonly shard raw_pack hit must backfill own ctx_pack");
-        let shard_ctx_after = klaw_pack::parse_pack::ParsePackStore::new_with_mode(shard_cd.join(&ctx_sub), true);
+        let shard_ctx_after = parse_pack::ParsePackStore::new_with_mode(shard_cd.join(&ctx_sub), true);
         assert!(shard_ctx_after.get(&sha1).is_some(), "B-NB2: readonly shard own --cache-dir ctx_pack must be backfilled");
         assert!(!ro_parent.join(&ctx_sub).exists(), "readonly parent must suffer 0 writes");
 
         // 2. A-NB3: Strict `doc` payload tag validation (empty `doc` rejected in `--doc prec`, non-empty `doc` rejected in `--context`).
         let doc_strict_cd = dir.join("doc_strict_cd");
         let (prec_sub, prec_gc_prefix) = raw_pack_dir_and_gc_prefix(pver, "prec");
-        let untagged_prec_store = klaw_pack::parse_pack::ParsePackStore::new(doc_strict_cd.join(&prec_sub));
+        let untagged_prec_store = parse_pack::ParsePackStore::new(doc_strict_cd.join(&prec_sub));
         untagged_prec_store
             .put_batch(&[(
                 sha1.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "P1", false, None))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha1, "P1", false, None))),
             )])
             .unwrap();
         let out_untagged = dir.join("out_untagged_doc");
@@ -20744,11 +18868,11 @@ fn main() {
         assert!(err_untagged.contains("klaw-xml"));
 
         let polluted_ctx_cd = dir.join("polluted_ctx_cd");
-        let polluted_ctx_store = klaw_pack::parse_pack::ParsePackStore::new(polluted_ctx_cd.join(&ctx_sub));
+        let polluted_ctx_store = parse_pack::ParsePackStore::new(polluted_ctx_cd.join(&ctx_sub));
         polluted_ctx_store
             .put_batch(&[(
                 sha2.clone(),
-                std_line(&klaw_pack::parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "D2", true, Some("prec")))),
+                std_line(&parse_pack::strip_dynamic_fields(&mk_law_json(&sha2, "D2", true, Some("prec")))),
             )])
             .unwrap();
         let ctx_only_dir = dir.join("ctx_only_dir");
@@ -20875,531 +18999,4 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn inv10_issue1063_blk1_klaw_pack_sources_rotate_build_pipe_and_ctx_sigs() {
-        use super::buildsig;
-
-        let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
-        let root_toml = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.0\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.0\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
-        let crate_toml = "[dependencies]\nklaw-pack.workspace = true\nklaw-xml.workspace = true\n";
-        let pack_toml = "[dependencies]\nklaw-xml.workspace = true\nserde_json.workspace = true\nzstd.workspace = true\nflate2.workspace = true\n";
-        let pack_rs = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }\npub fn internal_codec_knob() -> i32 { 3 }");
-        let pack_rs_codec_only_chg = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }\npub fn internal_codec_knob() -> i32 { 9 }");
-        let main_rs = "fn skeleton(x: u32) -> u32 { x }\nfn context_view(x: u32) -> u32 { x }";
-
-        // 임시 트리에서 build.rs 와 동일한 build_hash_files / pipe_files_hash 를 구성해 파일 집합 수준까지 검증한다.
-        let dir = mk_temp_dir("inv10_1063_blk1");
-        let kb_src = dir.join("crates/klaw-build/src");
-        let kp_src = dir.join("crates/klaw-pack/src");
-        fs::create_dir_all(&kb_src).unwrap();
-        fs::create_dir_all(&kp_src).unwrap();
-        fs::write(kb_src.join("main.rs"), main_rs).unwrap();
-        fs::write(kp_src.join("lib.rs"), "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n").unwrap();
-        fs::write(kp_src.join("parse_pack.rs"), &pack_rs).unwrap();
-        let conv_v1 = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }";
-        let pickle_v1 = "pub fn stream_entries(x: u32) -> u32 { x + 1 }";
-        let pyjson_v1 = "pub fn std_line(x: u32) -> u32 { x + 1 }";
-        fs::write(kp_src.join("conv.rs"), conv_v1).unwrap();
-        fs::write(kp_src.join("pickle.rs"), pickle_v1).unwrap();
-        fs::write(kp_src.join("pyjson.rs"), pyjson_v1).unwrap();
-
-        let compute_all = |parse_pack_s: &str, conv_s: &str, pickle_s: &str, pyjson_s: &str, p_toml: &str| {
-            fs::write(kp_src.join("parse_pack.rs"), parse_pack_s).unwrap();
-            fs::write(kp_src.join("conv.rs"), conv_s).unwrap();
-            fs::write(kp_src.join("pickle.rs"), pickle_s).unwrap();
-            fs::write(kp_src.join("pyjson.rs"), pyjson_s).unwrap();
-            let mut files = buildsig::collect_files(&kb_src, None, &[]).unwrap().files;
-            files.extend(buildsig::collect_files(&kp_src, None, &[]).unwrap().files);
-            let parse_pack_path = kp_src.join("parse_pack.rs");
-            let hash_files: Vec<PathBuf> = files.into_iter().filter(|p| p != &parse_pack_path).collect();
-            let build_hash = buildsig::hash_files_rust_normalized(&dir, &hash_files, &[]).unwrap();
-            let pipe_hash = buildsig::hash_files_rust_normalized(&dir, &hash_files, &[]).unwrap();
-            let ps = buildsig::KlawPackSources {
-                parse_pack_rs: parse_pack_s,
-                conv_rs: conv_s,
-                pickle_rs: pickle_s,
-                pyjson_rs: pyjson_s,
-                pack_cargo_toml: p_toml,
-            };
-            let sigs = buildsig::compute_stage_base_sigs(
-                lock,
-                root_toml,
-                crate_toml,
-                TEST_CARGO_LOCK,
-                &ps,
-                main_rs,
-                &pipe_hash,
-            )
-            .unwrap();
-            (build_hash, sigs)
-        };
-
-        let (bh_base, sig_base) = compute_all(&pack_rs, conv_v1, pickle_v1, pyjson_v1, pack_toml);
-
-        // 음성 1(INV-10): conv/pickle/pyjson 의 주석·공백·#[cfg(test)] 추가 및 parse_pack 의 코덱 내부 변경은 전 서명 불변.
-        let (bh_cos, sig_cos) = compute_all(
-            &pack_rs_codec_only_chg,
-            "// 주석\npub fn pv_to_json( x : u32 ) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[cfg(test)] mod t { #[test] fn a() { assert_eq!(1, 1); } }",
-            "/* block */\npub fn stream_entries(x: u32) -> u32 { x + 1 }\n#[cfg(test)] fn helper() {}",
-            "// pyjson comment\npub fn std_line( x : u32 ) -> u32 { x + 1 }",
-            pack_toml,
-        );
-        assert_eq!(bh_base, bh_cos, "comments/cfg(test)/codec-only edits must not rotate build_hash");
-        assert_eq!(sig_base, sig_cos, "comments/cfg(test)/codec-only edits must not rotate stage sigs");
-
-        // 양성 1(INV-10): conv.rs 의미 변경 → build_hash, pipeline_base_ver, parse_ctx_ver 회전 (parse_raw_ver 는 불변).
-        let (bh_conv, sig_conv) = compute_all(
-            &pack_rs,
-            "pub fn pv_to_json(x: u32) -> u32 { x + 2 }\npub fn law_to_pv(x: u32) -> u32 { x }",
-            pickle_v1,
-            pyjson_v1,
-            pack_toml,
-        );
-        assert_ne!(bh_base, bh_conv, "conv.rs semantic change must rotate build_hash");
-        assert_ne!(sig_base.pipeline_base_ver, sig_conv.pipeline_base_ver, "conv.rs semantic change must rotate pipeline_base_ver");
-        assert_ne!(sig_base.parse_ctx_ver, sig_conv.parse_ctx_ver, "conv.rs semantic change must rotate parse_ctx_ver");
-        assert_eq!(sig_base.parse_raw_ver, sig_conv.parse_raw_ver, "conv.rs change must not over-invalidate parse_raw_ver");
-
-        // 양성 2(INV-10): pickle.rs 의미 변경 → build_hash, pipeline_base_ver, parse_ctx_ver 회전 (parse_raw_ver 는 불변).
-        let (bh_pkl, sig_pkl) = compute_all(
-            &pack_rs,
-            conv_v1,
-            "pub fn stream_entries(x: u32) -> u32 { x + 9 }",
-            pyjson_v1,
-            pack_toml,
-        );
-        assert_ne!(bh_base, bh_pkl, "pickle.rs semantic change must rotate build_hash");
-        assert_ne!(sig_base.pipeline_base_ver, sig_pkl.pipeline_base_ver, "pickle.rs semantic change must rotate pipeline_base_ver");
-        assert_ne!(sig_base.parse_ctx_ver, sig_pkl.parse_ctx_ver, "pickle.rs semantic change must rotate parse_ctx_ver");
-        assert_eq!(sig_base.parse_raw_ver, sig_pkl.parse_raw_ver, "pickle.rs change must not over-invalidate parse_raw_ver");
-
-        // 양성 3(INV-10): pyjson.rs 직렬화 의미 변경 → parse_raw_ver, parse_ctx_ver, build_hash, pipeline_base_ver 모두 회전.
-        let (bh_pyj, sig_pyj) = compute_all(
-            &pack_rs,
-            conv_v1,
-            pickle_v1,
-            "pub fn std_line(x: u32) -> u32 { x + 7 }",
-            pack_toml,
-        );
-        assert_ne!(bh_base, bh_pyj, "pyjson.rs semantic change must rotate build_hash");
-        assert_ne!(sig_base.parse_raw_ver, sig_pyj.parse_raw_ver, "pyjson.rs semantic change must rotate parse_raw_ver");
-        assert_ne!(sig_base.parse_ctx_ver, sig_pyj.parse_ctx_ver, "pyjson.rs semantic change must rotate parse_ctx_ver");
-        assert_ne!(sig_base.pipeline_base_ver, sig_pyj.pipeline_base_ver, "pyjson.rs semantic change must rotate pipeline_base_ver");
-
-        // 양성 4(INV-10): klaw-pack/Cargo.toml 의 serde_json 피처 변경 → parse_raw_ver, parse_ctx_ver, pipeline_base_ver 회전.
-        let pack_toml_feat = "[dependencies]\nklaw-xml.workspace = true\nserde_json = { workspace = true, features = [\"arbitrary_precision\"] }\nzstd.workspace = true\n";
-        let (_, sig_ptoml) = compute_all(&pack_rs, conv_v1, pickle_v1, pyjson_v1, pack_toml_feat);
-        assert_ne!(sig_base.parse_raw_ver, sig_ptoml.parse_raw_ver, "klaw-pack Cargo.toml serde_json feature must rotate parse_raw_ver");
-        assert_ne!(sig_base.pipeline_base_ver, sig_ptoml.pipeline_base_ver);
-
-        // 음성 2(fail-closed, INV-03): 빈 모듈이나 토큰화 오류 소스는 침묵 통과 없이 Err 를 반환한다.
-        let empty_conv = buildsig::KlawPackSources {
-            parse_pack_rs: &pack_rs,
-            conv_rs: "// comments only\n",
-            pickle_rs: pickle_v1,
-            pyjson_rs: pyjson_v1,
-            pack_cargo_toml: pack_toml,
-        };
-        assert!(
-            buildsig::compute_stage_base_sigs(lock, root_toml, crate_toml, TEST_CARGO_LOCK, &empty_conv, main_rs, "p").is_err(),
-            "empty normalized conv.rs must fail closed"
-        );
-        let broken_pyjson = buildsig::KlawPackSources {
-            parse_pack_rs: &pack_rs,
-            conv_rs: conv_v1,
-            pickle_rs: pickle_v1,
-            pyjson_rs: "pub fn std_line() { \"unterminated",
-            pack_cargo_toml: pack_toml,
-        };
-        assert!(
-            buildsig::compute_stage_base_sigs(lock, root_toml, crate_toml, TEST_CARGO_LOCK, &broken_pyjson, main_rs, "p").is_err(),
-            "unterminated literal in pyjson.rs must fail closed"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn ctx_test_law_json(sha: &str, id: &str, context: bool, doc: Option<&str>, with_future: bool) -> Value {
-        let articles = if with_future {
-            json!([{"no": "1", "title": "목적", "effective": "20260101", "text": "", "paras": [], "future": true}])
-        } else {
-            json!([])
-        };
-        let mut v = json!({
-            "sha256": sha,
-            "id": id,
-            "name": "문맥법",
-            "kind": "법률",
-            "effective": "20260101",
-            "prom_date": "",
-            "org": "",
-            "articles": articles,
-            "amendment": "",
-            "roundtrip_checked": 0,
-            "roundtrip_ok": 0,
-            "structure": "law",
-            "eff_clause": Value::Null,
-            "addendum": "",
-            "addendum_date": "",
-            "base_date": "",
-            "annex_known": true,
-            "annexes": [],
-            "expiry": {"targets": [], "skipped": []},
-            "context": context
-        });
-        if let Some(d) = doc {
-            v["doc"] = Value::String(d.to_string());
-        }
-        v
-    }
-
-    fn write_ctx_test_pkl(pc: &Path, ver: &str, sha: &str, law: &Value) {
-        let mut w = klaw_pack::pickle::Writer::create(&pc.to_string_lossy(), ver).unwrap();
-        let ent = PV::Tuple(vec![
-            json_to_pv_s(&law["id"]).unwrap(),
-            json_to_pv_s(&law["name"]).unwrap(),
-            law_to_pv(law).unwrap(),
-        ]);
-        w.entry(&PV::Str(sha.to_string()), &ent).unwrap();
-        w.finish().unwrap();
-    }
-
-    fn ctx_test_probe() -> Value {
-        json!({
-            "pipeline_ver": "p1",
-            "parse_cache_ver": PARSE_CACHE_VER_BASE,
-            "parse_ctx_ver": PARSE_CTX_VER_BASE,
-            "sem_version": "s1",
-            "rec_ver": "r1",
-            "knp_hash": "k1",
-            "kiwi_args": Value::Null,
-            "orjson": true,
-            "lean_src": "/x",
-            "lean_toolchain": "",
-            "group_schema": 2,
-            "np_avail": false
-        })
-    }
-
-    fn run_ctx_pkl_case(
-        dir: &Path,
-        tag: &str,
-        pkl_header: &str,
-        law: &Value,
-        readonly: bool,
-    ) -> (Result<(), String>, Option<Vec<u8>>, Option<Value>) {
-        let raw_dir = dir.join("raw");
-        let ctx_dir = dir.join("ctx");
-        fs::create_dir_all(&raw_dir).unwrap();
-        fs::create_dir_all(&ctx_dir).unwrap();
-        let ctx_xml = ctx_dir.join("ctx_law.xml");
-        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
-        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
-        let case_dir = dir.join(tag);
-        fs::create_dir_all(&case_dir).unwrap();
-        let pc = case_dir.join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"));
-        write_ctx_test_pkl(&pc, pkl_header, &ctx_sha, law);
-        let cache_dir = case_dir.join("cache");
-        fs::create_dir_all(&cache_dir).unwrap();
-        let mut bins = HashMap::new();
-        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
-        let mut argv: Vec<String> = vec![
-            "all".into(),
-            "--raw".into(),
-            raw_dir.to_string_lossy().into(),
-            "--context".into(),
-            ctx_dir.to_string_lossy().into(),
-            "--out".into(),
-            case_dir.join("out").to_string_lossy().into(),
-            "--parse-cache".into(),
-            pc.to_string_lossy().into(),
-            "--no-lean".into(),
-            "--no-sem".into(),
-        ];
-        if readonly {
-            argv.push("--parse-cache-readonly".into());
-        } else {
-            argv.push("--cache-dir".into());
-            argv.push(cache_dir.to_string_lossy().into());
-        }
-        let mut b = Build::new(
-            parse_args(&argv),
-            Env { rust_root: dir.to_path_buf(), bins, probe: ctx_test_probe() },
-        )
-        .unwrap();
-        let res = stage_parse(&mut b).map(|_| ());
-        let laws = b
-            .laws_path
-            .as_ref()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|x| serde_json::from_slice::<Value>(&x).ok());
-        let migrated = if readonly {
-            None
-        } else {
-            klaw_pack::parse_pack::ParsePackStore::new(
-                cache_dir.join(format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")),
-            )
-            .get(&ctx_sha)
-        };
-        (res, migrated, laws)
-    }
-
-    #[test]
-    fn inv10_issue1101_blk2_pkl_hit_rejects_contaminated_envelope_and_accepts_clean_migration() {
-        let dir = mk_temp_dir("inv10_blk2_env");
-        let raw_dir = dir.join("raw");
-        let ctx_dir = dir.join("ctx");
-        fs::create_dir_all(&raw_dir).unwrap();
-        fs::create_dir_all(&ctx_dir).unwrap();
-        let ctx_xml = ctx_dir.join("ctx_law.xml");
-        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
-        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
-
-        // 음성 대조 1~5: 봉투 표지가 어긋난 .pkl 엔트리는 히트도, ctx_pack 이주도 허용하지 않는다.
-        let other_sha = "f".repeat(64);
-        let mut bad_cases: Vec<(&str, Value)> = vec![
-            ("wrong_sha_key", ctx_test_law_json(&other_sha, "090001", true, None, false)),
-            ("context_false", ctx_test_law_json(&ctx_sha, "090001", false, None, false)),
-            ("doc_polluted", ctx_test_law_json(&ctx_sha, "090001", true, Some("prec"), false)),
-        ];
-        let mut no_ctx = ctx_test_law_json(&ctx_sha, "090001", true, None, false);
-        no_ctx.as_object_mut().unwrap().remove("context");
-        bad_cases.push(("context_missing", no_ctx));
-        let mut bad_doc_type = ctx_test_law_json(&ctx_sha, "090001", true, None, false);
-        bad_doc_type["doc"] = json!(123);
-        bad_cases.push(("doc_wrong_type", bad_doc_type));
-
-        for (tag, bad_law) in &bad_cases {
-            let (res, migrated, _laws) =
-                run_ctx_pkl_case(&dir, tag, PARSE_CTX_VER_BASE, bad_law, false);
-            let err = res.expect_err(&format!("{tag}: contaminated pkl entry must miss and spawn klaw-xml"));
-            assert!(err.contains("klaw-xml"), "{tag}: expected sentinel klaw-xml spawn error, got {err}");
-            assert!(migrated.is_none(), "{tag}: contaminated entry must not migrate into ctx_pack");
-        }
-
-        // 양성 대조: 봉투가 정합적인 문맥 골격은 klaw-xml 없이 히트하고 ctx_pack 으로 정상 이주한다.
-        let clean = ctx_test_law_json(&ctx_sha, "090001", true, None, false);
-        let (res, migrated, laws) = run_ctx_pkl_case(&dir, "clean", PARSE_CTX_VER_BASE, &clean, false);
-        res.expect("clean ctx .pkl entry must hit without spawning klaw-xml");
-        let migrated = migrated.expect("clean ctx .pkl hit must migrate into ctx_pack");
-        let migrated_v: Value = serde_json::from_slice(&migrated).unwrap();
-        assert_eq!(migrated_v["sha256"], json!(ctx_sha));
-        assert_eq!(migrated_v["context"], json!(true));
-        let laws = laws.expect("laws.jsonl must be written");
-        assert_eq!(laws["sha256"], json!(ctx_sha));
-        assert_eq!(laws["context"], json!(true));
-        assert_eq!(laws.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
-
-        // doc: "" 빈 문자열과 doc: null 은 유효한 문맥 골격이다(양성 대조).
-        let mut empty_doc = clean.clone();
-        empty_doc["doc"] = json!("");
-        let (res, _m, _l) = run_ctx_pkl_case(&dir, "doc_empty_ok", PARSE_CTX_VER_BASE, &empty_doc, false);
-        res.expect("doc=\"\" must be accepted as valid ctx envelope");
-        let mut null_doc = clean.clone();
-        null_doc["doc"] = Value::Null;
-        let (res, _m, _l) = run_ctx_pkl_case(&dir, "doc_null_ok", PARSE_CTX_VER_BASE, &null_doc, false);
-        res.expect("doc=null must be accepted as valid ctx envelope");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn inv10_issue1101_blk2_readonly_pkl_hit_normalizes_dynamic_fields_and_rejects_contamination() {
-        let dir = mk_temp_dir("inv10_blk2_ro");
-        let raw_dir = dir.join("raw");
-        let ctx_dir = dir.join("ctx");
-        fs::create_dir_all(&raw_dir).unwrap();
-        fs::create_dir_all(&ctx_dir).unwrap();
-        let ctx_xml = ctx_dir.join("ctx_law.xml");
-        fs::write(&ctx_xml, b"<law id=\"090001\"/>\n").unwrap();
-        let ctx_sha = sha256_file(&ctx_xml.to_string_lossy()).unwrap();
-        // file 필드가 없는 골격 + 기준일과 무관한 stale future 표지.
-        let skel = ctx_test_law_json(&ctx_sha, "090001", true, None, true);
-
-        let expected_law = {
-            let stripped = klaw_pack::parse_pack::strip_dynamic_fields(&skel);
-            klaw_pack::parse_pack::inject_file_and_future_flags(stripped, "ctx_law.xml", "", true).0
-        };
-
-        // 양성(읽기 전용) + 양성(일반 경로)의 laws.jsonl 이 정규화 기준 바이트와 0-Diff 일치해야 한다.
-        let (res_ro, _m, laws_ro) = run_ctx_pkl_case(&dir, "ro_ok", PARSE_CTX_VER_BASE, &skel, true);
-        res_ro.expect("readonly .pkl hit must succeed without spawning klaw-xml");
-        let air_ro = laws_ro.expect("readonly laws.jsonl must exist");
-        assert_eq!(
-            air_ro.as_object().unwrap().keys().next().map(String::as_str),
-            Some("file"),
-            "readonly .pkl hit must place `file` first like cold parse"
-        );
-        assert!(air_ro["articles"][0].get("future").is_none(), "stale future flag must be stripped");
-        assert_eq!(serde_json::to_value(&air_ro).unwrap(), serde_json::to_value(&expected_law).unwrap());
-        assert_eq!(
-            std_line(&air_ro),
-            std_line(&expected_law),
-            "readonly .pkl hit output must be byte-identical to canonical dynamic-field normalization (0-Diff)"
-        );
-
-        let (res_rw, _m, laws_rw) = run_ctx_pkl_case(&dir, "rw_ok", PARSE_CTX_VER_BASE, &skel, false);
-        res_rw.expect("normal .pkl hit must succeed without spawning klaw-xml");
-        let air_rw = laws_rw.expect("normal laws.jsonl must exist");
-        assert_eq!(std_line(&air_rw), std_line(&air_ro), "readonly vs normal .pkl hit output must be 0-Diff");
-
-        // 음성 대조: 읽기 전용 경로도 오염 봉투(context=false)를 히트로 받지 않는다.
-        let bad = ctx_test_law_json(&ctx_sha, "090001", false, None, false);
-        let (res_bad, _m, _l) = run_ctx_pkl_case(&dir, "ro_bad", PARSE_CTX_VER_BASE, &bad, true);
-        let err = res_bad.expect_err("readonly contaminated .pkl entry must miss and spawn klaw-xml");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn run_pack_hit_case(
-        dir: &Path,
-        tag: &str,
-        is_ctx_pack: bool,
-        law: &Value,
-    ) -> (Result<(), String>, Option<Value>) {
-        let raw_dir = dir.join("raw");
-        let ctx_dir = dir.join("ctx");
-        fs::create_dir_all(&raw_dir).unwrap();
-        fs::create_dir_all(&ctx_dir).unwrap();
-        let xml_path = if is_ctx_pack {
-            ctx_dir.join("ctx_law.xml")
-        } else {
-            raw_dir.join("raw_law.xml")
-        };
-        fs::write(&xml_path, b"<law id=\"090001\"/>\n").unwrap();
-        let sha = sha256_file(&xml_path.to_string_lossy()).unwrap();
-        let mut law = law.clone();
-        law["sha256"] = json!(sha);
-        let case_dir = dir.join(tag);
-        fs::create_dir_all(&case_dir).unwrap();
-        let cache_dir = case_dir.join("cache");
-        let pack_subdir = if is_ctx_pack {
-            format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")
-        } else {
-            format!("parse_raw_v_{PARSE_CACHE_VER_BASE}")
-        };
-        let store = klaw_pack::parse_pack::ParsePackStore::new(cache_dir.join(pack_subdir));
-        store.put_batch(&[(sha, std_line(&law))]).unwrap();
-        let mut bins = HashMap::new();
-        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
-        let mut argv: Vec<String> = vec![
-            "all".into(),
-            "--raw".into(),
-            raw_dir.to_string_lossy().into(),
-            "--out".into(),
-            case_dir.join("out").to_string_lossy().into(),
-            "--parse-cache".into(),
-            case_dir.join("missing.pkl").to_string_lossy().into(),
-            "--no-lean".into(),
-            "--no-sem".into(),
-            "--cache-dir".into(),
-            cache_dir.to_string_lossy().into(),
-        ];
-        if is_ctx_pack {
-            argv.push("--context".into());
-            argv.push(ctx_dir.to_string_lossy().into());
-        }
-        let mut b = Build::new(
-            parse_args(&argv),
-            Env { rust_root: dir.to_path_buf(), bins, probe: ctx_test_probe() },
-        )
-        .unwrap();
-        let res = stage_parse(&mut b).map(|_| ());
-        let laws = b
-            .laws_path
-            .as_ref()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|x| serde_json::from_slice::<Value>(&x).ok());
-        (res, laws)
-    }
-
-    #[test]
-    fn inv10_issue1104_pack_hit_envelope_strict_variants() {
-        let dir = mk_temp_dir("inv10_1104_pack_env");
-
-        // 양성(문맥): 정합 문맥 골격은 klaw-xml 없이 히트하고 file 우선 정규화된다.
-        let clean_ctx = ctx_test_law_json("", "090001", true, None, false);
-        let (res, laws) = run_pack_hit_case(&dir, "ctx_clean", true, &clean_ctx);
-        res.expect("clean ctx Pack entry must hit without spawning klaw-xml");
-        let laws = laws.expect("laws.jsonl must exist");
-        assert_eq!(laws["context"], json!(true));
-        assert_eq!(laws.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
-
-        // 양성(문맥): doc="" 와 doc=null 은 유효한 문맥 봉투다.
-        let mut empty_doc = clean_ctx.clone();
-        empty_doc["doc"] = json!("");
-        let (res, _laws) = run_pack_hit_case(&dir, "ctx_doc_empty_ok", true, &empty_doc);
-        res.expect("doc=\"\" must be accepted as valid ctx envelope");
-        let mut null_doc = clean_ctx.clone();
-        null_doc["doc"] = Value::Null;
-        let (res, _laws) = run_pack_hit_case(&dir, "ctx_doc_null_ok", true, &null_doc);
-        res.expect("doc=null must be accepted as valid ctx envelope");
-
-        // 음성 1: context 가 JSON true 가 아닌 문자열 "false" → 히트 금지(미스→klaw-xml).
-        let mut ctx_str = clean_ctx.clone();
-        ctx_str["context"] = json!("false");
-        let (res_s, laws_s) = run_pack_hit_case(&dir, "ctx_string_false", true, &ctx_str);
-        let err = res_s.expect_err("context:\"false\" string must not hit as valid ctx envelope");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-        assert!(laws_s.is_none());
-
-        // 음성 2: doc 타입 오류(숫자) → 히트 금지.
-        let mut doc_num = clean_ctx.clone();
-        doc_num["doc"] = json!(123);
-        let (res_d, laws_d) = run_pack_hit_case(&dir, "ctx_doc_num", true, &doc_num);
-        let err = res_d.expect_err("doc:123 must not hit as valid ctx envelope");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-        assert!(laws_d.is_none());
-
-        // 음성 3: context 필드 누락 → 히트 금지.
-        let mut no_ctx = clean_ctx.clone();
-        no_ctx.as_object_mut().unwrap().remove("context");
-        let (res_m, _laws_m) = run_pack_hit_case(&dir, "ctx_missing", true, &no_ctx);
-        let err = res_m.expect_err("context missing must not hit as valid ctx envelope");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-
-        // 양성(raw): 정합 원시 골격은 히트한다.
-        let clean_raw = ctx_test_law_json("", "090001", false, None, false);
-        let (res_r, laws_r) = run_pack_hit_case(&dir, "raw_clean", false, &clean_raw);
-        res_r.expect("clean raw Pack entry must hit without spawning klaw-xml");
-        let laws_r = laws_r.expect("raw laws.jsonl must exist");
-        assert_eq!(laws_r.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
-
-        // 음성 4(raw): doc 타입 오류(숫자) → 히트 금지.
-        let mut raw_doc_num = clean_raw.clone();
-        raw_doc_num["doc"] = json!(123);
-        let (res_rd, _laws_rd) = run_pack_hit_case(&dir, "raw_doc_num", false, &raw_doc_num);
-        let err = res_rd.expect_err("raw doc:123 must not hit as valid raw envelope");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-
-        // 음성 5(raw): context 가 문자열 "false"(truthy) → 히트 금지.
-        let mut raw_ctx_str = clean_raw.clone();
-        raw_ctx_str["context"] = json!("false");
-        let (res_rs, _laws_rs) = run_pack_hit_case(&dir, "raw_ctx_string_false", false, &raw_ctx_str);
-        let err = res_rs.expect_err("raw context:\"false\" string must not hit as raw envelope");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-
-        // 음성 6(raw): context 가 JSON true(문맥 표지) → 히트 금지.
-        let mut raw_ctx_true = clean_raw.clone();
-        raw_ctx_true["context"] = json!(true);
-        let (res_rt, _laws_rt) = run_pack_hit_case(&dir, "raw_ctx_true", false, &raw_ctx_true);
-        let err = res_rt.expect_err("raw context:true must not hit as raw envelope");
-        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn inv10_917_read_capped_line_enforces_cap_and_strips_crlf() {
-        use std::io::Cursor;
-        let mut rd = BufReader::new(Cursor::new(b"ok\r\nsecond\n".to_vec()));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("ok"));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("second"));
-        assert_eq!(read_capped_line(&mut rd, 16).unwrap(), None);
-        let mut rd = BufReader::new(Cursor::new(vec![b'x'; 17]));
-        assert!(read_capped_line(&mut rd, 16).is_err());
-        let mut rd = BufReader::new(Cursor::new(b"\xff\n".to_vec()));
-        assert!(read_capped_line(&mut rd, 16).is_err());
-    }
 }
