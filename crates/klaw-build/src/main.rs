@@ -18937,7 +18937,7 @@ fn main() {
 
         // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
         // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
-        let pos: [(&str, &str); 56] = [
+        let pos: [(&str, &str); 57] = [
             (
                 "for block iter",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
@@ -19101,6 +19101,11 @@ fn main() {
             (
                 "#1124 BLK-2 shr rhs block closure then outer ref",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if 1u32 >> { 0u32 } == 1 && let f = |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            // #2662 validNB-1 Positive: edition 2024 `&& let` chain after degraded `{ ... }` block must keep rotating.
+            (
+                "#2662 validNB-1 edition 2024 let chain after degraded block",
+                "fn helper() -> u32 { 1 } pub fn main_fn(a: u32, b: u32, x: u32) -> u32 { if a < b && x > { 0u32 } && let f = |helper: u32| helper + 1 { let _ = f(x); let g = helper; g() } else { 0 } }",
             ),
             (
                 "#1124 BLK-2 while gt rhs block closure then outer ref",
@@ -19407,6 +19412,25 @@ fn main() {
                 "#[allow(unpredictable_function_pointer_comparisons)] struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } #[allow(unpredictable_function_pointer_comparisons)] pub fn main_fn(s: Vec<u32>) -> usize { let fp: fn(u32) -> u32 = |x| x; if fp == |x: u32| -> u32 { x } && let f = |s: Srv| s.len() { let _ = f(Srv(1)); s.len() } else { 0 } }",
             ),
         ];
+        // #2662 validNB-1 Negative 1: non-semicolon degraded `if` followed by standalone `let` closure param shadow.
+        let nb1_neg1_a = "pub struct Foo { pub v: fn() -> u32 } fn helper() -> u32 { 1 } pub fn main_fn(a: u32, b: u32, x: u32) -> u32 { if a < b && x > { 0u32 } { let _ = 1u32; } let f = |helper: fn() -> u32| Foo { v: helper }; (f(|| 0).v)() }";
+        let nb1_neg1_b = "pub struct Foo { pub v: fn() -> u32 } fn helper() -> u32 { 2 } pub fn main_fn(a: u32, b: u32, x: u32) -> u32 { if a < b && x > { 0u32 } { let _ = 1u32; } let f = |helper: fn() -> u32| Foo { v: helper }; (f(|| 0).v)() }";
+        assert_valid_rust("2021", nb1_neg1_a);
+        assert_valid_rust("2021", nb1_neg1_b);
+        assert_eq!(
+            buildsig::extract_fn_normalized(nb1_neg1_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(nb1_neg1_b, &["main_fn"]).unwrap(),
+            "#2662 validNB-1: degraded if before standalone let closure shadow must not rotate"
+        );
+        // #2662 validNB-1 Negative 2: receiver type class must not leak across standalone `let` into `unresolved:len`.
+        let nb1_neg2_src = "pub struct Foo { pub v: usize } pub struct Srv(pub u32); impl Srv { pub fn len(&self) -> usize { self.0 as usize } } pub fn main_fn(a: u32, b: u32, x: u32, s: Vec<u32>) -> usize { if a < b && x > { 0u32 } { let _ = s.capacity(); } let f = |s: Srv| Foo { v: s.len() }.v; f(Srv(x)) }";
+        assert_valid_rust("2021", nb1_neg2_src);
+        let nb1_neg2_sig = buildsig::extract_fn_normalized(nb1_neg2_src, &["main_fn"]).unwrap();
+        assert!(
+            !nb1_neg2_sig.contains("unresolved:len"),
+            "#2662 validNB-1: degraded if before standalone let must not contaminate unresolved:len: {nb1_neg2_sig}"
+        );
+
         for (label, code) in recv_pos {
             let rs = dir.join(format!("recv_pos_{snippet_idx}.rs"));
             let rmeta = dir.join(format!("librecv_pos_{snippet_idx}.rmeta"));
@@ -19439,6 +19463,8 @@ fn main() {
                 "struct Srv(usize); impl Srv { fn len(&self) -> usize { self.0 } } pub fn main_fn(s: Vec<u32>, x: u32) -> usize { let _ = &s; if x > { 0u32 } && let f = |s: Srv| s.len() { f(Srv(1)) } else { 0 } }",
             ),
         ];
+
+
         for (label, code) in recv_neg {
             let rs = dir.join(format!("recv_neg_{snippet_idx}.rs"));
             let rmeta = dir.join(format!("librecv_neg_{snippet_idx}.rmeta"));
@@ -19462,6 +19488,8 @@ fn main() {
             );
         }
         // dir_guard Drop removes the temp dir, including on panic unwind.
+
+
     }
 
     #[test]
@@ -20663,6 +20691,49 @@ fn main() {
         let _ = snippet_idx;
 
         let _ = fs::remove_dir_all(&dir);
+        // #2846 / #2881 BLK-1: cross-module same-named module aliases must not panic (usize::MAX OOB) in scope_chain_contains.
+        let cross_mod_a = "pub mod other { #[allow(unused_imports)] use std::mem as m; } pub mod cur { use std::mem as m; use m::size_of as h; pub fn run() -> usize { h::<u8>() } } pub fn main_fn() -> usize { cur::run() }";
+        assert_valid_rust(snippet_idx, cross_mod_a);
+        snippet_idx += 1;
+        let _ = buildsig::extract_fn_normalized(cross_mod_a, &["main_fn"]).unwrap();
+
+        // #2846 / #2881 BLK-1: sibling-block module alias must not shadow external alias in `scope_chain_contains`.
+        let sib_mod_a = "pub mod dead { pub fn size_of() -> u32 { 1 } } pub mod cur { pub fn run() -> u32 { { #[allow(unused_imports)] use crate::dead as m; let _ = m::size_of(); } use std::mem as m; use m::size_of as h; h::<u8>() as u32 } } pub fn main_fn() -> u32 { cur::run() }";
+        let sib_mod_b = "pub mod dead { pub fn size_of() -> u32 { 2 } } pub mod cur { pub fn run() -> u32 { { #[allow(unused_imports)] use crate::dead as m; let _ = m::size_of(); } use std::mem as m; use m::size_of as h; h::<u8>() as u32 } } pub fn main_fn() -> u32 { cur::run() }";
+        assert_valid_rust(snippet_idx, sib_mod_a);
+        assert_valid_rust(snippet_idx + 1, sib_mod_b);
+        snippet_idx += 2;
+        assert_ne!(
+            buildsig::extract_fn_normalized(sib_mod_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(sib_mod_b, &["main_fn"]).unwrap(),
+            "#2846 BLK-1: live call to dead::size_of inside sibling block must rotate"
+        );
+
+        // #2662 validNB-2 Positive (collect_active_use_targets mod_block_name stop guard):
+        // bodyless extern "C" declaration inside outer::a must not be shadowed by outer `use std::mem::size_of as helper`.
+        let nb2_pos_a = "pub mod root_impl { #[no_mangle] pub extern \"C\" fn helper() -> usize { 1 } } pub mod outer { #[allow(unused_imports)] use std::mem::size_of as helper; pub mod a { extern \"C\" { fn helper() -> usize; } pub fn call() -> usize { unsafe { helper() } } } } pub fn main_fn() -> usize { outer::a::call() }";
+        let nb2_pos_b = "pub mod root_impl { #[no_mangle] pub extern \"C\" fn helper() -> usize { 2 } } pub mod outer { #[allow(unused_imports)] use std::mem::size_of as helper; pub mod a { extern \"C\" { fn helper() -> usize; } pub fn call() -> usize { unsafe { helper() } } } } pub fn main_fn() -> usize { outer::a::call() }";
+        assert_valid_rust(snippet_idx, nb2_pos_a);
+        assert_valid_rust(snippet_idx + 1, nb2_pos_b);
+        snippet_idx += 2;
+        assert_ne!(
+            buildsig::extract_fn_normalized(nb2_pos_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(nb2_pos_b, &["main_fn"]).unwrap(),
+            "#2662 validNB-2: outer use alias must not hide extern C fn helper across mod boundary"
+        );
+
+        // #2662 validNB-2 Negative (collect_active_use_targets mod_block_name stop guard):
+        // pure-type struct glob inside mod a must not fall through to root `dead_h as helper` alias.
+        let nb2_neg_a = "pub mod root_m { pub fn dead_h() -> usize { 99 } } #[allow(unused_imports)] use self::root_m::dead_h as helper; pub mod types { #[allow(non_camel_case_types)] pub struct helper { pub x: usize } } pub mod a { use crate::types::*; pub fn call(v: helper) -> usize { v.x } } pub fn main_fn() -> usize { a::call(types::helper { x: 1 }) }";
+        let nb2_neg_b = "pub mod root_m { pub fn dead_h() -> usize { 100 } } #[allow(unused_imports)] use self::root_m::dead_h as helper; pub mod types { #[allow(non_camel_case_types)] pub struct helper { pub x: usize } } pub mod a { use crate::types::*; pub fn call(v: helper) -> usize { v.x } } pub fn main_fn() -> usize { a::call(types::helper { x: 1 }) }";
+        assert_valid_rust(snippet_idx, nb2_neg_a);
+        assert_valid_rust(snippet_idx + 1, nb2_neg_b);
+        assert_eq!(
+            buildsig::extract_fn_normalized(nb2_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(nb2_neg_b, &["main_fn"]).unwrap(),
+            "#2662 validNB-2: root alias must not leak across mod boundary on pure-type struct glob"
+        );
+
     }
 
     #[test]

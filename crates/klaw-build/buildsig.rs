@@ -4141,7 +4141,6 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                 || toks[i - 1].is_punct("]"))
         {
             let scope = scope_stack.last().map(|&(s, _)| s).unwrap_or(usize::MAX);
-            let vis = extract_item_vis(toks, rust_item_start(toks, i), i);
             let tree_start = i + 1;
             let mut k = tree_start;
             let mut brace = 0i32;
@@ -4657,9 +4656,11 @@ fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, cand_scop
         if cur == cand_scope {
             return true;
         }
-        cur = scopes.enclosing_mod[cur];
+        if cur == usize::MAX || scopes.mod_block_name[cur].is_some() {
+            return false;
+        }
+        cur = scopes.enclosing_block[cur];
     }
-    false
 }
 
 /// `decl_mod` 에 선언된 가시성 `vis` 항목이 `viewer_mod` 에 노출될 가능성이 있는지 판정한다.
@@ -6147,10 +6148,6 @@ fn collect_active_use_targets<'a>(
             // cfg·가시성 불확실·값 바인딩 미증명 직접 별칭은 확정으로 보지 않고
             // 같은 스코프 글로브와 바깥 스코프 탐색을 계속한다(fail-closed).
             // 순수 타입 전용 별칭도 값 이름공간을 가리지 않는다.
-            let pure_types = targets_are_only_local_pure_types(&scope_targets, scopes, defs);
-            if pure_types {
-                mask_outer_after_scope = true;
-            }
             for (bt, _, cfg_u, vw) in scope_targets {
                 push_unique_alias_target(scopes, &mut out, bt, false, cfg_u, vw);
             }
@@ -8046,7 +8043,11 @@ fn unresolved_header_bound(
             if t.is_punct("}") || t.is_punct(")") || t.is_punct("]") {
                 return k;
             }
-            if completed_brace && (t.is_punct(";") || t.is_punct(",")) {
+            if completed_brace
+                && (t.is_punct(";")
+                    || t.is_punct(",")
+                    || (t.is_ident("let") && !is_condition_let_token(toks, k)))
+            {
                 return k;
             }
         }
@@ -8079,7 +8080,7 @@ fn header_has_top_level_let(toks: &[RustTok<'_>], from: usize, limit: usize) -> 
         let t = &toks[k];
         if paren == 0 && bracket == 0 && brace == 0 {
             if t.is_ident("let") {
-                return true;
+                return is_condition_let_token(toks, k);
             }
             if t.is_punct(";") || t.is_punct("=>") || t.is_punct("}") {
                 return false;
