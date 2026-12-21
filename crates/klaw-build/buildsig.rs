@@ -2073,6 +2073,7 @@ fn collect_pattern_bindings(
             && t.text != "_"
             && !is_rust_keyword(t.text)
             && !non_fn_def_names.contains(t.text)
+            && !t.text.chars().next().is_some_and(|c| c.is_uppercase())
         {
             let prev_colons = idx > 0 && toks[idx - 1].is_punct("::");
             let next_colons = toks.get(idx + 1).is_some_and(|n| n.is_punct("::"));
@@ -2092,19 +2093,1782 @@ fn collect_pattern_bindings(
     }
 }
 
-/// 함수 정의 토큰 구간 `start..end` 안에서 선언되는 매개변수·`let`·`for`·클로저 바인딩의
-/// 이름 집합과 선언 위치 집합을 구한다.
+/// 함수 본체 안에서 새로 도입되는 지역 바인딩 하나와, 그 바인딩이 참조를 가리는 토큰 구간
+/// `[from, to)` (함수 정의 `start..end` 기준의 절대 토큰 인덱스).
+/// #1060 B-2: 함수 전체를 평탄 집합으로 취급하면 블록 밖·선언 이전의 동명 plain `fn` 참조까지
+/// 섀도로 오인해 누락하므로, 렉시컬 스코프로 가시 구간을 한정한다.
+#[derive(Debug, Clone)]
+struct LocalBinding {
+    name: String,
+    from: usize,
+    to: usize,
+}
+
+/// 패턴 `toks[pat_start..pat_end]` 의 바인딩을 가시 구간 `[from, to)` 으로 기록한다.
+/// 선언 위치는 가시 구간과 무관하게 `positions` 에 남겨 참조 스캔에서 선언 식별자를 건너뛴다.
+#[allow(clippy::too_many_arguments)]
+fn push_scoped_pattern_bindings(
+    toks: &[RustTok<'_>],
+    pat_start: usize,
+    pat_end: usize,
+    non_fn_def_names: &std::collections::BTreeSet<&str>,
+    from: usize,
+    to: usize,
+    bindings: &mut Vec<LocalBinding>,
+    positions: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut names = std::collections::BTreeSet::new();
+    let mut pos = std::collections::BTreeSet::new();
+    collect_pattern_bindings(
+        toks,
+        pat_start,
+        pat_end,
+        non_fn_def_names,
+        &mut names,
+        &mut pos,
+    );
+    positions.extend(pos);
+    if from < to {
+        for name in names {
+            bindings.push(LocalBinding { name, from, to });
+        }
+    }
+}
+
+/// 함수 시그니처 닫힘 `)` 뒤에서 본문 여는 `{` 를 찾는다.
+/// 각괄호 `<...>` 안 const 식 `{ ... }` 와 괄호·대괄호 안의 중괄호는 본문이 아니다.
+fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<usize> {
+    let mut k = from;
+    let mut angle = 0i32;
+    let mut brace_in_angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    while k < end {
+        let t = &toks[k];
+        if brace_in_angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle += 1;
+            } else if t.is_punct("}") {
+                brace_in_angle -= 1;
+            }
+        } else if paren > 0 || bracket > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            }
+        } else if angle > 0 {
+            if t.is_punct("{") {
+                brace_in_angle = 1;
+            } else if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") || t.is_punct(">=") {
+                angle -= 1;
+            } else if t.is_punct(">>") || t.is_punct(">>=") {
+                angle = (angle - 2).max(0);
+            }
+        } else if t.is_punct("<") {
+            angle += 1;
+        } else if t.is_punct("<<") {
+            angle += 2;
+        } else if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("{") {
+            return Some(k);
+        } else if t.is_punct(";") {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `prev` 토큰이 식(피연산자)을 끝내는지 판정한다. 바로 뒤의 `{` 가 블록 식이 아니라
+/// 본문·구조체 블록임을 뜻하는 자리인지 가르는 데 쓴다.
+fn tok_ends_operand(t: &RustTok<'_>) -> bool {
+    match t.kind {
+        RustTokKind::Ident => !matches!(
+            t.text,
+            "if" | "while"
+                | "for"
+                | "match"
+                | "in"
+                | "let"
+                | "mut"
+                | "ref"
+                | "loop"
+                | "unsafe"
+                | "move"
+                | "return"
+                | "break"
+                | "continue"
+                | "async"
+                | "const"
+                | "static"
+                | "else"
+                | "dyn"
+                | "impl"
+                | "yield"
+                | "where"
+        ),
+        RustTokKind::Literal => true,
+        RustTokKind::Lifetime => false,
+        // `..` 는 범위 식(`for x in 0.. { ... }`, `if let x = .. { ... }`)을,
+        // `>>` 는 중첩 제네릭 터보피시(`None::<Option<u32>> { ... }`)를 끝낸다.
+        // 빠뜨리면 뒤의 본문 `{` 를 식 위치 블록으로 건너뛰어 과소무효화가 된다.
+        RustTokKind::Punct => matches!(t.text, ")" | "]" | "}" | "?" | ">" | ">>" | ".."),
+    }
+}
+
+/// `>`/`>>` 토큰 `i` 가 `[from, i)` 구간의 `<`/`<<` 와 짝을 이뤄 제네릭 인자 목록을
+/// 닫는지 역방향으로 맞춰 본다(#1120 BLK-1). 반환값은 `(여는 괄호 위치, 불확실 여부)`.
+///
+/// - 균형 잡힌 `()`/`[]`/`{}` 그룹 내부(fn 포인터 괄호·배열 대괄호·상수 제네릭 중괄호·
+///   `Fn(..)` 인자 목록)는 통째로 건너뛰고, 각괄호 깊이가 양수인 동안의 토큰(associated-type
+///   바인딩 `Item = u32` 의 `=`, 참조-참조 타입 `&&u32` 의 `&&`, `Fn(..) -> ..` 의 화살표,
+///   `+ Send` 의 `+` 등)은 경계로 보지 않는다. 이들을 경계로 오인하면 여는 `<` 에 도달하지
+///   못해 제네릭 닫힘을 연산자로 잘못 판정하고 실제 본문을 건너뛴다(과소무효화 회귀).
+/// - 짝을 찾으면 `(Some(위치), false)`.
+/// - 구간 안에서 짝을 못 찾으면 `(None, false)` — 이항 연산자 `>`/`>>` 쪽이다.
+/// - 짝 없는 닫힘 괄호가 남거나 각괄호 깊이가 음수가 되면 `(None, true)` — 판정 불가.
+fn match_generic_close(toks: &[RustTok<'_>], i: usize, from: usize) -> (Option<usize>, bool) {
+    let Some(t) = toks.get(i) else { return (None, false) };
+    let mut angle = if t.is_punct(">>") {
+        2i32
+    } else if t.is_punct(">") {
+        1i32
+    } else {
+        return (None, false);
+    };
+    let mut group = 0i32;
+    let mut j = i;
+    while j > from {
+        j -= 1;
+        let n = &toks[j];
+        if group > 0 {
+            if n.is_punct(")") || n.is_punct("]") || n.is_punct("}") {
+                group += 1;
+            } else if n.is_punct("(") || n.is_punct("[") || n.is_punct("{") {
+                group -= 1;
+            }
+            continue;
+        }
+        if n.is_punct(")") || n.is_punct("]") || n.is_punct("}") {
+            group += 1;
+            continue;
+        }
+        if n.is_punct("(") || n.is_punct("[") || n.is_punct("{") {
+            // 구간 안에서 짝을 이루지 못하는 여는 괄호: 식 경계를 넘었다.
+            return (None, false);
+        }
+        if n.is_punct("<") {
+            angle -= 1;
+        } else if n.is_punct("<<") {
+            angle -= 2;
+        } else if n.is_punct(">") {
+            angle += 1;
+        } else if n.is_punct(">>") {
+            angle += 2;
+        }
+        if angle == 0 {
+            return (Some(j), false);
+        }
+        if angle < 0 {
+            return (None, true);
+        }
+    }
+    (None, group > 0)
+}
+
+/// `>`/`>>` 토큰 `i` 가 확신 가능한 터보피시(`::<...>`)를 닫아 뒤 `{` 가 제어문 본문임을
+/// 판정한다. 확신 못 하는 제네릭 닫힘(`as Option<..>`)이나 이항 연산자는 `false` 를
+/// 돌려주고, 호출부가 `angle_before_block_is_ambiguous` 로 모호 여부를 가른다.
+fn tok_ends_operand_before_block(toks: &[RustTok<'_>], i: usize, from: usize) -> bool {
+    let Some(t) = toks.get(i) else { return false };
+    if !t.is_punct(">") && !t.is_punct(">>") {
+        return tok_ends_operand(t);
+    }
+    match match_generic_close(toks, i, from) {
+        (Some(opener), _) => opener > 0 && toks[opener - 1].is_punct("::"),
+        (None, _) => false,
+    }
+}
+
+/// 확신 못 하는 `>`/`>>` 뒤 `{` 가 모호한지 판정한다(#1120 BLK-1).
+///
+/// `>`/`>>` 가 구간(`from`..`i`) 안에서 제네릭 인자 목록을 닫는 짝(`<`/`<<`)을 이루거나,
+/// 짝 없는 닫힘 괄호로 판정이 불확실하면 모호하다고 본다. 이때 뒤 `{` 를 이항 연산자 RHS
+/// 블록으로 건너뛰고 계속 찾으면 세미콜론 없는 후속 독립 블록을 본문으로 캡처해 패턴
+/// 바인딩이 새어 나가므로(과소무효화), 호출부는 `None`(바인딩 미등록, 과잉무효화
+/// degrade)으로 접어야 한다. 짝이 없으면 `>`/`>>` 는 이항 연산자임이 확정되며 뒤 블록은
+/// RHS 블록으로 건너뛰어도 안전하다. 균형 그룹 안의 `<` 와 제네릭 인자 내부의
+/// `=`·`&&` 등은 `match_generic_close` 가 짝 판정에서 제외한다.
+fn angle_before_block_is_ambiguous(toks: &[RustTok<'_>], i: usize, from: usize) -> bool {
+    let (opener, uncertain) = match_generic_close(toks, i, from);
+    opener.is_some() || uncertain
+}
+
+/// 제어식(`if`/`while`/`for`/`match`) 뒤에서 본문(또는 match 갈래) 여는 `{` 를 찾는다.
+///
+/// #1060 B-2 BLK-1: 스크루티니/iter/조건 식 자체의 블록 식 `{ ... }` 는 본문이 아니다.
+/// - 식 위치(피연산자가 와야 할 자리)의 `{` 는 대응 `}` 까지 건너뛴다.
+/// - `if let`/`while let` 의 패턴(구조체 패턴 중괄호 포함)은 최상위 `=` 까지 건너뛴 뒤 식을 스캔한다.
+///   이 `let` 건너뜀은 조건 `let` 이 올 수 있는 `if`/`while` 호출(`allow_let`)에서만 허용한다.
+///   `for`/`match` 스캔에서 최상위 `let` 을 만나면 본문을 이미 놓친 것이므로 후속 문장의
+///   `let ... = Out { ... }` 블록을 본문으로 오인하지 않도록 `None` 으로 degrade 한다.
+/// - 스크루티니 최상위 반환형 명시 클로저(`|| -> T { ... }`, `|x| -> T { ... }`)의 본문
+///   블록은 제어문 본문이 아니므로 반환형과 함께 건너뛴다(반환형 끝 식별자가 피연산자
+///   종료로 보여 본문으로 오인되는 것을 막는다).
+/// - 최상위 중첩 제어식(`if`/`while`/`for`/`match`/`loop`)과 제어식 본문을 가진
+///   scrutinee 클로저는 그 제어식 전체(`control_expr_end`)를 건너뛴 뒤 계속 찾는다
+///   (#1120 합당 NB-2). 제어식 끝을 확정할 수 없으면 `None`(호출부는 바인딩을
+///   등록하지 않아 과잉무효화 방향으로 degrade).
+/// - 확신 못 하는 `>`/`>>` 뒤 `{` 중 모호한 경우(제네릭 닫힘일 수 있음)는 그 블록을
+///   건너뛰고 계속 찾지 않고 `None` 으로 degrade 한다. 건너뛴 뒤의 `} {` 형태는
+///   RHS 블록 뒤 실제 본문과 본문 뒤 후속 독립 블록이 토큰만으로 구분되지 않는다
+///   (#1120 BLK-1). `<` 계열이 구간에 없어 연산자로 확정된 경우만 RHS 블록을
+///   건너뛴다.
+fn find_control_block_open(
+    toks: &[RustTok<'_>],
+    from: usize,
+    limit: usize,
+    allow_let: bool,
+) -> Option<usize> {
+    find_control_block_open_depth(toks, from, limit, allow_let, 0)
+}
+
+fn find_control_block_open_depth(
+    toks: &[RustTok<'_>],
+    from: usize,
+    limit: usize,
+    allow_let: bool,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+            k += 1;
+            continue;
+        }
+        if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+            k += 1;
+            continue;
+        }
+        if t.is_punct("[") {
+            bracket += 1;
+            k += 1;
+            continue;
+        }
+        if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            k += 1;
+            continue;
+        }
+        if t.is_ident("let") {
+            if !allow_let {
+                return None;
+            }
+            // 패턴을 최상위 `=` 까지 건너뛴다(구조체 패턴 중괄호·튜플/슬라이스 패턴 포함).
+            let mut d = 0i32;
+            let mut m = k + 1;
+            let mut eq = None;
+            while m < limit {
+                let tm = &toks[m];
+                if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                    d += 1;
+                } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && tm.is_punct("=") {
+                    eq = Some(m);
+                    break;
+                } else if d == 0 && (tm.is_punct(";") || tm.is_punct("{")) {
+                    break;
+                }
+                m += 1;
+            }
+            let Some(e) = eq else { return None };
+            k = e + 1;
+            continue;
+        }
+        if t.is_ident("if")
+            || t.is_ident("while")
+            || t.is_ident("match")
+            || t.is_ident("loop")
+            || (t.is_ident("for") && !toks.get(k + 1).is_some_and(|n| n.is_punct("<")))
+        {
+            // 중첩 제어식(scrutinee/조건 안 if-else·match 등)은 그 전체를
+            // 건너뛴다. 끝을 확정 못 하면 degrade 한다(#1120 합당 NB-2).
+            match control_expr_end(toks, k, limit, depth + 1) {
+                Some(end) if end > k => {
+                    k = end;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        if t.kind == RustTokKind::Lifetime
+            && toks.get(k + 1).is_some_and(|n| n.is_punct(":"))
+            && toks.get(k + 2).is_some_and(|n| {
+                n.is_ident("if")
+                    || n.is_ident("while")
+                    || n.is_ident("match")
+                    || n.is_ident("loop")
+                    || (n.is_ident("for")
+                        && !toks.get(k + 3).is_some_and(|m| m.is_punct("<")))
+                    || n.is_punct("{")
+            })
+        {
+            match control_expr_end(toks, k, limit, depth + 1) {
+                Some(end) if end > k => {
+                    k = end;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        if (t.is_punct("||") || t.is_punct("|"))
+            && k > 0
+            && (!tok_ends_operand(&toks[k - 1]) || toks[k - 1].is_punct(".."))
+        {
+            // 식 위치의 클로저다(피연산자 뒤 `||`/`|` 는 논리합·비트 OR 라 여기 오지 않는다.
+            // 단 `..` 는 `{` 앞에서는 RangeFrom/RangeFull 종료지만 `||`/`|` 앞에서는 우변
+            // 클로저를 받는 전위 RangeTo 연산자이므로 식 위치로 인정한다).
+            // 매개변수 닫는 `|` 를 찾고, 반환형(`-> T`)이 명시됐으면 반환형과 본문 블록을
+            // 건너뛴다. 반환형이 없으면 본문 `{` 앞 토큰이 `|` 라 아래 식 위치 블록
+            // 건너뜀이 그대로 처리한다.
+            let params_close = if t.is_punct("||") {
+                Some(k)
+            } else {
+                let mut d = 0i32;
+                let mut m = k + 1;
+                let mut close = None;
+                while m < limit {
+                    let tm = &toks[m];
+                    if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                        d += 1;
+                    } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+                        if d == 0 {
+                            break;
+                        }
+                        d -= 1;
+                    } else if d == 0 && tm.is_punct("|") {
+                        close = Some(m);
+                        break;
+                    } else if d == 0 && tm.is_punct(";") {
+                        break;
+                    }
+                    m += 1;
+                }
+                close
+            };
+            if let Some(cb) = params_close {
+                if toks.get(cb + 1).is_some_and(|n| n.is_punct("->")) {
+                    // 반환형을 건너뛰어 본문 여는 `{` 를 찾는다. 상수 제네릭 `{ ... }` 블록
+                    // 안의 `<`/`>`/`>>` 가 바깥 제네릭 각괄호 깊이를 깨지 않도록 중괄호 내부를
+                    // 먼저 격리하고, `<<` 토큰(`d_angle += 2`)도 함께 추적한다.
+                    let mut d_paren = 0i32;
+                    let mut d_bracket = 0i32;
+                    let mut d_angle = 0i32;
+                    let mut d_brace = 0i32;
+                    let mut m = cb + 2;
+                    let mut body_open = None;
+                    while m < limit {
+                        let tm = &toks[m];
+                        if d_brace > 0 {
+                            if tm.is_punct("{") {
+                                d_brace += 1;
+                            } else if tm.is_punct("}") {
+                                d_brace -= 1;
+                            }
+                            m += 1;
+                            continue;
+                        }
+                        if tm.is_punct("(") {
+                            d_paren += 1;
+                        } else if tm.is_punct(")") {
+                            if d_paren == 0 {
+                                break;
+                            }
+                            d_paren -= 1;
+                        } else if tm.is_punct("[") {
+                            d_bracket += 1;
+                        } else if tm.is_punct("]") {
+                            if d_bracket == 0 {
+                                break;
+                            }
+                            d_bracket -= 1;
+                        } else if tm.is_punct("{") {
+                            if d_paren == 0 && d_bracket == 0 && d_angle == 0 {
+                                body_open = Some(m);
+                                break;
+                            }
+                            d_brace = 1;
+                        } else if tm.is_punct("}") {
+                            break;
+                        } else if d_paren == 0 && d_bracket == 0 {
+                            if tm.is_punct("<") {
+                                d_angle += 1;
+                            } else if tm.is_punct("<<") {
+                                d_angle += 2;
+                            } else if d_angle > 0 && (tm.is_punct(">") || tm.is_punct(">=")) {
+                                d_angle -= 1;
+                            } else if d_angle > 0 && (tm.is_punct(">>") || tm.is_punct(">>=")) {
+                                d_angle = (d_angle - 2).max(0);
+                            } else if d_angle == 0 && tm.is_punct(";") {
+                                break;
+                            }
+                        }
+                        m += 1;
+                    }
+                    let Some(open) = body_open else { return None };
+                    // 클로저 본문 블록을 대응 `}` 까지 건너뛴다.
+                    let mut d = 0i32;
+                    let mut m = open;
+                    let mut close = None;
+                    while m < limit {
+                        if toks[m].is_punct("{") {
+                            d += 1;
+                        } else if toks[m].is_punct("}") {
+                            d -= 1;
+                            if d == 0 {
+                                close = Some(m);
+                                break;
+                            }
+                        }
+                        m += 1;
+                    }
+                    let Some(c) = close else { return None };
+                    k = c + 1;
+                    continue;
+                }
+                // 반환형이 없어도 매개변수 목록 자체는 건너뛴다. 구조체 패턴
+                // 매개변수(`|S { v }: S|`)의 `{` 를 본문으로 오인하면 안 된다.
+                k = cb + 1;
+                continue;
+            }
+        }
+        if t.is_punct("{") {
+            if k > 0 && tok_ends_operand_before_block(toks, k - 1, from) {
+                return Some(k);
+            }
+            if k > 0
+                && (toks[k - 1].is_punct(">") || toks[k - 1].is_punct(">>"))
+                && angle_before_block_is_ambiguous(toks, k - 1, from)
+            {
+                return None;
+            }
+            // 식 위치의 블록 식(`if { ... }`, `x && { ... }`, `for x in { ... }`, `m! { ... }`,
+            // `unsafe { ... }` 등)은 대응 `}` 까지 건너뛴다.
+            let mut d = 0i32;
+            let mut m = k;
+            let mut close = None;
+            while m < limit {
+                if toks[m].is_punct("{") {
+                    d += 1;
+                } else if toks[m].is_punct("}") {
+                    d -= 1;
+                    if d == 0 {
+                        close = Some(m);
+                        break;
+                    }
+                }
+                m += 1;
+            }
+            let Some(c) = close else { return None };
+            k = c + 1;
+            continue;
+        }
+        if t.is_punct(";") {
+            return None;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 여는 `{`(`open`)에 대응하는 `}` 다음 위치. 못 찾으면 `None`.
+fn skip_brace_block(toks: &[RustTok<'_>], open: usize, limit: usize) -> Option<usize> {
+    let mut d = 0i32;
+    let mut m = open;
+    while m < limit {
+        if toks[m].is_punct("{") {
+            d += 1;
+        } else if toks[m].is_punct("}") {
+            d -= 1;
+            if d == 0 {
+                return Some(m + 1);
+            }
+        }
+        m += 1;
+    }
+    None
+}
+
+/// `k` 에서 시작하는 제어식(`if`/`while`/`for`/`match`/`loop`, 레이블 접두
+/// 포함)이 끝나는 토큰 위치(배타). 본문 블록(과 `else` 갈래)까지만 포함하고
+/// 후위 연산·이항 연산은 포함하지 않는다. 경계를 확정할 수 없으면 `None`
+/// 이라 호출부는 과잉무효화 방향으로 degrade 한다(#1120 합당 NB-2).
+fn control_expr_end(
+    toks: &[RustTok<'_>],
+    k: usize,
+    limit: usize,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 64 || k >= limit {
+        return None;
+    }
+    let t = &toks[k];
+    if t.kind == RustTokKind::Lifetime
+        && toks.get(k + 1).is_some_and(|n| n.is_punct(":"))
+    {
+        let inner = k + 2;
+        if inner < limit && toks[inner].is_punct("{") {
+            return skip_brace_block(toks, inner, limit);
+        }
+        return control_expr_end(toks, inner, limit, depth + 1);
+    }
+    if t.is_ident("loop") {
+        let open = k + 1;
+        if open < limit && toks[open].is_punct("{") {
+            return skip_brace_block(toks, open, limit);
+        }
+        return None;
+    }
+    if t.is_ident("for") {
+        if toks.get(k + 1).is_some_and(|n| n.is_punct("<")) {
+            return None;
+        }
+        let in_idx = find_for_in(toks, k + 1, limit)?;
+        let open = find_control_block_open_depth(toks, in_idx + 1, limit, false, depth + 1)?;
+        return skip_brace_block(toks, open, limit);
+    }
+    if t.is_ident("match") {
+        let open = find_control_block_open_depth(toks, k + 1, limit, false, depth + 1)?;
+        return skip_brace_block(toks, open, limit);
+    }
+    if t.is_ident("while") {
+        let open = find_control_block_open_depth(toks, k + 1, limit, true, depth + 1)?;
+        return skip_brace_block(toks, open, limit);
+    }
+    if t.is_ident("if") {
+        let open = find_control_block_open_depth(toks, k + 1, limit, true, depth + 1)?;
+        let after_then = skip_brace_block(toks, open, limit)?;
+        if after_then < limit && toks[after_then].is_ident("else") {
+            let else_body = after_then + 1;
+            if else_body < limit && toks[else_body].is_ident("if") {
+                return control_expr_end(toks, else_body, limit, depth + 1);
+            }
+            if else_body < limit && toks[else_body].is_punct("{") {
+                return skip_brace_block(toks, else_body, limit);
+            }
+            return None;
+        }
+        return Some(after_then);
+    }
+    None
+}
+
+/// `for` 패턴 시작 뒤 최상위 `in` 키워드 위치를 찾는다.
+fn find_for_in(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            if brace == 0 {
+                break;
+            }
+            brace -= 1;
+        }
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_ident("in") {
+                return Some(k);
+            }
+            if t.is_punct(";") {
+                break;
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `let` 문 초기화 식(`from` 은 `=` 또는 `;`)을 지나 최상위 종료 `;` 를 찾는다.
+/// 같은 블록의 닫힘 `}` 까지 못 찾으면 `None`.
+fn find_stmt_semicolon(
+    toks: &[RustTok<'_>],
+    from: usize,
+    block_end: usize,
+    limit: usize,
+) -> Option<usize> {
+    let mut d = 0i32;
+    let mut k = from;
+    let stop = block_end.min(limit);
+    while k < stop {
+        let t = &toks[k];
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            d += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            if d == 0 {
+                return None;
+            }
+            d -= 1;
+        } else if d == 0 && t.is_punct(";") {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 클로저 매개변수 닫힘 `|` 뒤 본문 식이 끝나는 토큰 위치(배타)를 구한다.
+/// 매개변수 바인딩 가시 구간의 기본 캡은 이 본문 끝이다(#1120 검증
+/// 7912669113). 본문 블록 `{ ... }`·`match`/`if` 블록은 중괄호 깊이로,
+/// 식 본문은 최상위 `,`/`;`/닫힘 구분자로 끝낸다. 여기에 더해 본문을
+/// 이어갈 수 없는 토큰에서도 끝낸다: 본문 안 최상위 `if` 가 기대하는
+/// `else` 가 아닌 `else`(let-else·바깥 if-else 의 else)와, 완료된 블록
+/// 그룹 바로 뒤의 `{`(then/else/갈래 본문 블록)는 클로저 본문 밖이다.
+/// 단 본문 최상위 제어 헤더(if 조건·match scrutinee·while/for/if-let
+/// 헤더 등)가 기대하는 본문 블록 `{` 는 완료 블록 뒤에 와도 본문 안이다
+/// (#1120 합당 NB-1).
+/// 헤더 종류를 열거해 캡을 거는 대신 본문 자체의 끝을 기본값으로 삼아야
+/// 가드 안쪽 if-let·let-else 같은 중첩 헤더에서도 누수가 재발하지 않는다.
+fn closure_body_end(toks: &[RustTok<'_>], from: usize, limit: usize) -> usize {
+    let mut d = 0i32;
+    // 본문 최상위에서 `else` 를 기대하는 `if` 수. 본문이 `if ... { } else
+    // { }` 인 경우에만 else 가 본문을 이어가고, 그 외 else 는 본문 밖이다.
+    let mut pending_if_else = 0i32;
+    // 본문 최상위 제어 헤더가 기대하는 본문 블록 여는 `{` 위치들.
+    let mut header_body_opens: Vec<usize> = Vec::new();
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if d == 0 {
+            if t.is_ident("if") {
+                pending_if_else += 1;
+                if let Some(open) = find_control_block_open(toks, k + 1, limit, true) {
+                    header_body_opens.push(open);
+                }
+            } else if t.is_ident("while") {
+                if let Some(open) = find_control_block_open(toks, k + 1, limit, true) {
+                    header_body_opens.push(open);
+                }
+            } else if t.is_ident("match") {
+                if let Some(open) = find_control_block_open(toks, k + 1, limit, false) {
+                    header_body_opens.push(open);
+                }
+            } else if t.is_ident("for")
+                && !toks.get(k + 1).is_some_and(|n| n.is_punct("<"))
+            {
+                if let Some(in_idx) = find_for_in(toks, k + 1, limit) {
+                    if let Some(open) =
+                        find_control_block_open(toks, in_idx + 1, limit, false)
+                    {
+                        header_body_opens.push(open);
+                    }
+                }
+            } else if t.is_ident("else") {
+                if pending_if_else == 0 {
+                    return k;
+                }
+                pending_if_else -= 1;
+            } else if t.is_punct("{")
+                && k > from
+                && toks[k - 1].is_punct("}")
+                && !header_body_opens.contains(&k)
+            {
+                // 완료된 블록 뒤 `{` 는 본문을 이어가는 연산자가 아니다.
+                // 헤더가 기대하는 본문 블록만 예외다(위 NB-1).
+                return k;
+            }
+        }
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            d += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            if d == 0 {
+                return k;
+            }
+            d -= 1;
+        } else if d == 0 && (t.is_punct(",") || t.is_punct(";") || t.is_punct("=>")) {
+            // 최상위 `=>` 는 match 갈래 경계라 클로저 본문이 이어질 수 없다.
+            return k;
+        }
+        k += 1;
+    }
+    limit
+}
+
+/// `let` 토큰이 `if let`/`while let`/조건 체인(`&& let`)의 일부인지 판정한다.
+fn is_condition_let_token(toks: &[RustTok<'_>], i: usize) -> bool {
+    i > 0 && matches!(toks[i - 1].text, "if" | "while" | "&&")
+}
+
+/// 클로저 매개변수 구간 하나(`이름[: 타입]`·튜플/슬라이스/참조 패턴 등)의 모양인지 판정한다.
+fn closure_param_segment_shape_ok(toks: &[RustTok<'_>], s0: usize, s1: usize) -> bool {
+    let mut s = s0;
+    // 바인딩 모드(`mut`·`ref`·`ref mut`)를 벗긴다.
+    while s < s1 && (toks[s].is_ident("mut") || toks[s].is_ident("ref")) {
+        s += 1;
+    }
+    // 참조 패턴 `&pat`·`&mut pat`.
+    if s < s1 && toks[s].is_punct("&") {
+        s += 1;
+        if s < s1 && toks[s].is_ident("mut") {
+            s += 1;
+        }
+    }
+    if s >= s1 {
+        return false;
+    }
+    let first = &toks[s];
+    let first_ok = (first.kind == RustTokKind::Ident && !is_rust_keyword(first.text))
+        || first.is_punct("(")
+        || first.is_punct("[");
+    if !first_ok {
+        return false;
+    }
+    // 최상위 `:` 가 패턴부와 타입부를 가른다. 타입부가 비면 매개변수가 아니다.
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    let mut pattern_end = s1;
+    for k in s..s1 {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+        } else if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("=>") || t.is_punct(";") {
+                return false;
+            }
+            if t.is_punct(":") {
+                pattern_end = k;
+                break;
+            }
+        }
+        if paren < 0 || bracket < 0 || brace < 0 {
+            return false;
+        }
+    }
+    if pattern_end < s1 && pattern_end + 1 >= s1 {
+        return false;
+    }
+    // 패턴부 최상위 연산자·필드 접근은 매개변수 패턴이 아니다
+    // (or-패턴 구간에 섞인 갈래 본문 `t.helper` 등을 거른다).
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    for k in s..pattern_end {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+        } else if paren == 0
+            && bracket == 0
+            && brace == 0
+            && matches!(
+                t.text,
+                "." | "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "&&" | "||" | "="
+            )
+        {
+            return false;
+        }
+    }
+    // 식별자 패턴 뒤에는 경로·생성자·구조체·`@`·매크로만 올 수 있다
+    // (`e String` 같은 두 식별자 나열은 매개변수가 아니다).
+    if first.kind == RustTokKind::Ident && s + 1 < pattern_end {
+        let second = &toks[s + 1];
+        if !(second.is_punct("::")
+            || second.is_punct("(")
+            || second.is_punct("{")
+            || second.is_punct("@")
+            || second.is_punct("!"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `..` 뒤 `|` 가 범위식 우변 클로저(`..|e: String| e.len()`)인지, RangeFrom
+/// or-패턴(`5.. | 0 => ...`)인지 매개변수 목록 모양으로 가른다(#1120 BLK-1).
+/// 앞 토큰 `..` 만으로는 두 경우가 토큰 모양이 같아, or-패턴을 클로저로 오인하면
+/// 다음 or-패턴 `|` 까지 구간에서 수집한 이름이 가짜 바인딩으로 등록돼 후속
+/// 갈래의 plain 참조를 가리는 과소무효화가 된다. 모양이 성립하지 않으면
+/// 클로저가 아닌 쪽(과잉무효화 방향)으로 접는다.
+fn closure_param_list_shape_ok(toks: &[RustTok<'_>], i: usize) -> bool {
+    // 닫힘 `|` 를 찾는다. 그 전에 최상위 `=>`·`;` 가 나오면 갈래 본문이 섞인
+    // or-패턴 구간이므로 클로저가 아니다.
+    let mut depth = 0i32;
+    let mut close = None;
+    for m in i + 1..toks.len() {
+        let t = &toks[m];
+        if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+            depth += 1;
+        } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if depth == 0 && t.is_punct("|") {
+            close = Some(m);
+            break;
+        } else if depth == 0 && (t.is_punct("=>") || t.is_punct(";")) {
+            return false;
+        }
+    }
+    let Some(cb) = close else { return false };
+    if cb == i + 1 {
+        return false;
+    }
+    // 최상위 쉼표로 매개변수를 나눈다(타입 제네릭 안 쉼표는 각괄호 깊이로 제외).
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = i + 1;
+    let (mut paren, mut bracket, mut brace, mut angle) = (0i32, 0i32, 0i32, 0i32);
+    for k in i + 1..cb {
+        let t = &toks[k];
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+        } else if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") {
+                angle = (angle - 1).max(0);
+            } else if t.is_punct(">>") {
+                angle = (angle - 2).max(0);
+            } else if angle == 0 && t.is_punct(",") {
+                segs.push((seg_start, k));
+                seg_start = k + 1;
+            }
+        }
+    }
+    segs.push((seg_start, cb));
+    for (idx, &(s0, s1)) in segs.iter().enumerate() {
+        if s0 == s1 {
+            // 후행 쉼표(`|e,|`)만 빈 구간을 허용한다.
+            if idx + 1 == segs.len() && segs.len() > 1 {
+                continue;
+            }
+            return false;
+        }
+        if !closure_param_segment_shape_ok(toks, s0, s1) {
+            return false;
+        }
+    }
+    // 닫힘 `|` 뒤를 본다. 최상위 `=>` 가 쉼표·세미콜론·짝 없는 닫힘보다 먼저
+    // 나오면 or-패턴 연속(`| 0 | 1 => ...`)이지 클로저 본문이 아니다. 단,
+    // 균형 잡힌 블록 그룹을 지난 뒤 패턴 토큰을 거쳐 나오는 `=>` 는 블록 본문
+    // 클로저 뒤 다음 갈래의 화살표이므로 클로저로 인정한다.
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    let mut completed_brace = false;
+    for k in cb + 1..toks.len() {
+        let t = &toks[k];
+        if paren == 0 && bracket == 0 && brace == 0 {
+            // 패턴에는 최상위 `else` 가 없고, 완료된 블록 뒤 `{` 도 패턴
+            // 연속이 아니다. 가드 안쪽 if-let scrutinee 범위식 클로저
+            // (`..|e| { e } { true } else { false } =>`)처럼 본문 블록 뒤
+            // then/else 블록을 거쳐 `=>` 가 와도 클로저로 인정한다
+            // (#1120 합당 NB-1, 과잉 회전 해소).
+            if t.is_ident("else") {
+                return true;
+            }
+            if t.is_punct("{") && completed_brace && toks[k - 1].is_punct("}") {
+                return true;
+            }
+            if t.is_punct("=>") {
+                return completed_brace && !toks[k - 1].is_punct("}");
+            }
+            if t.is_punct(",") || t.is_punct(";") {
+                return true;
+            }
+            if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+                return true;
+            }
+        }
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+            if brace == 0 && paren == 0 && bracket == 0 {
+                completed_brace = true;
+            }
+        }
+        if paren < 0 || bracket < 0 || brace < 0 {
+            return true;
+        }
+    }
+    true
+}
+
+/// `open` 의 `{` 에 대응하는 `}` 토큰 위치를 `limit` 전까지 전진 스캔으로 찾는다.
+fn matching_brace(toks: &[RustTok<'_>], open: usize, limit: usize) -> Option<usize> {
+    let mut d = 0i32;
+    let mut k = open;
+    while k < limit {
+        if toks[k].is_punct("{") {
+            d += 1;
+        } else if toks[k].is_punct("}") {
+            d -= 1;
+            if d == 0 {
+                return Some(k);
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `match` 스크루티니 클로저(`match |e| BODY { arms }`)에서 클로저 본문 식 BODY 를
+/// 건너뛰고 갈래 여는 `{` 위치를 돌려준다(#1120 NB-1).
+///
+/// BODY 가 최상위 제어식(`if`/`while`/`for`/`match`/`loop`)이면 `find_control_block_open`
+/// 이 최상위 제어식에서 `None` 을 돌려주므로(스크루티니 스캔에서는 본문 경계를 확정할 수
+/// 없어 의도된 degrade), 여기서는 그 제어식의 본문 블록(과 `else` 사슬)을 명시적으로
+/// 건너뛴 뒤 갈래 `{` 를 찾는다. 경계를 확정하지 못하면 `None`(호출부는 빈 가시 구간으로
+/// degrade 해 과잉무효화 방향으로 접는다).
+/// `match` 스크루티니 시작(`from`)이 클로저(`|e| ...`, `move |e| ...`, `|| ...`)면
+/// 매개변수 목록을 건너뛴 본문 시작 위치를 돌려준다. 클로저가 아니면 `None`.
+fn scrutinee_closure_body_start(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
+    let mut j = from;
+    while j < limit && matches!(toks[j].text, "move" | "async" | "&" | "mut" | ".." | "..=") {
+        j += 1;
+    }
+    if j >= limit {
+        return None;
+    }
+    if toks[j].is_punct("||") {
+        return Some(j + 1);
+    }
+    if !toks[j].is_punct("|") {
+        return None;
+    }
+    let mut d = 0i32;
+    let mut m = j + 1;
+    while m < limit {
+        let tm = &toks[m];
+        if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+            d += 1;
+        } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+            if d == 0 {
+                return None;
+            }
+            d -= 1;
+        } else if d == 0 && tm.is_punct("|") {
+            return Some(m + 1);
+        } else if d == 0 && tm.is_punct(";") {
+            return None;
+        }
+        m += 1;
+    }
+    None
+}
+
+fn find_match_arms_open(toks: &[RustTok<'_>], body_from: usize, limit: usize) -> Option<usize> {
+    let first = toks.get(body_from)?;
+    if !(first.is_ident("if")
+        || first.is_ident("while")
+        || first.is_ident("for")
+        || first.is_ident("match")
+        || first.is_ident("loop"))
+    {
+        // 일반 본문(블록 식·단순 식)은 기존 스캔이 갈래 여는 `{` 를 찾는다.
+        return find_control_block_open(toks, body_from, limit, false);
+    }
+    if first.is_ident("loop") {
+        // `loop` 뒤 본문 블록을 건너뛰면 다음 `{` 가 갈래 여는 `{` 다.
+        return find_control_block_open(toks, body_from + 1, limit, false);
+    }
+    if first.is_ident("match") {
+        // 내부 `match` 의 갈래 블록을 건너뛴 직후의 `{` 가 바깥 match 갈래다.
+        let inner_open = find_control_block_open(toks, body_from + 1, limit, false)?;
+        let inner_close = matching_brace(toks, inner_open, limit)?;
+        let after = inner_close + 1;
+        return toks.get(after).filter(|t| t.is_punct("{")).map(|_| after);
+    }
+    if first.is_ident("for") {
+        let in_idx = find_for_in(toks, body_from + 1, limit)?;
+        let body_open = find_control_block_open(toks, in_idx + 1, limit, false)?;
+        let body_close = matching_brace(toks, body_open, limit)?;
+        let after = body_close + 1;
+        return toks.get(after).filter(|t| t.is_punct("{")).map(|_| after);
+    }
+    // `if`/`while` 와 `else if` 사슬.
+    let mut k = body_from;
+    loop {
+        let is_if = toks[k].is_ident("if");
+        let body_open = find_control_block_open(toks, k + 1, limit, true)?;
+        let body_close = matching_brace(toks, body_open, limit)?;
+        k = body_close + 1;
+        if !is_if {
+            break;
+        }
+        match toks.get(k) {
+            Some(t) if t.is_ident("else") => {
+                k += 1;
+                if toks.get(k).is_some_and(|t| t.is_ident("if")) {
+                    continue;
+                }
+                if !toks.get(k).is_some_and(|t| t.is_punct("{")) {
+                    return None;
+                }
+                let else_close = matching_brace(toks, k, limit)?;
+                k = else_close + 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    toks.get(k).filter(|t| t.is_punct("{")).map(|_| k)
+}
+
+/// 클로저 판정에 필요한 렉시컬 구간 맥락(#1120 BLK-1 잔여·BLK-2).
+///
+/// 변형 하나씩 막는 모양 검사 대신 구간으로 일반화한다.
+/// - 패턴 구간(match 갈래·`let`/`for` 패턴·클로저/함수 매개변수 목록) 안의
+///   `|` 는 or-패턴 구분자라 클로저 매개변수 시작으로 인정하지 않는다.
+///   `@` 바인딩 or-패턴 구간이 매개변수 모양을 통과해 가짜 바인딩으로
+///   등록되는 과소무효화를 구간 자체로 차단한다.
+/// - 제어 헤더 구간(match scrutinee·if/while 조건과 scrutinee·for iterator·
+///   match 가드·let-else 초기화 식) 안 클로저의 가시 구간은 헤더 뒤 본문
+///   블록(가드는 `=>`, let-else 는 `else`) 앞에서 캡한다. 헤더 경계를
+///   확정할 수 없으면 빈 구간으로 degrade 해 과잉무효화 방향으로
+///   접는다(과소무효화 0 우선). 헤더 밖에서는 클로저 본문 끝이 기본
+///   캡이라, 열거되지 않은 헤더에서도 본문을 넘는 누수는 없다.
+#[derive(Default)]
+struct ClosureLexicalContext {
+    pattern_regions: Vec<(usize, usize)>,
+    guard_regions: Vec<(usize, usize)>,
+    /// (헤더 시작, 헤더 끝, 캡 위치). 캡이 `None` 이면 경계 미확정 degrade.
+    header_caps: Vec<(usize, usize, Option<usize>)>,
+}
+
+impl ClosureLexicalContext {
+    fn in_pattern(&self, i: usize) -> bool {
+        self.pattern_regions
+            .iter()
+            .any(|&(s, e)| s <= i && i < e)
+    }
+
+    /// `open` 을 포함하는 가장 안쪽(시작이 가장 늦은) 헤더의 캡.
+    fn header_cap(&self, open: usize) -> Option<Option<usize>> {
+        self.header_caps
+            .iter()
+            .filter(|&&(s, e, _)| s <= open && open < e)
+            .max_by_key(|&&(s, e, _)| (s, std::cmp::Reverse(e - s)))
+            .map(|&(_, _, cap)| cap)
+    }
+}
+
+/// 클로저 매개변수 닫힘 `|` 위치. 최상위 `;`·짝 없는 닫힘에서는 `None`.
+fn closure_param_close_bar(toks: &[RustTok<'_>], open: usize, limit: usize) -> Option<usize> {
+    let mut d = 0i32;
+    let mut m = open + 1;
+    while m < limit {
+        let tm = &toks[m];
+        if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+            d += 1;
+        } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+            if d == 0 {
+                return None;
+            }
+            d -= 1;
+        } else if d == 0 && tm.is_punct("|") {
+            return Some(m);
+        } else if d == 0 && tm.is_punct(";") {
+            return None;
+        }
+        m += 1;
+    }
+    None
+}
+
+/// 경계 미확정 헤더의 degrade 구간 끝. 완성된 블록 뒤 최상위 `;`/`,` 나
+/// 짝 없는 닫힘에서 끊고, 없으면 둘러싼 블록 끝까지로 한정한다.
+fn unresolved_header_bound(
+    toks: &[RustTok<'_>],
+    from: usize,
+    limit: usize,
+    enclosing_close: usize,
+) -> usize {
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    let mut completed_brace = false;
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_punct("}") || t.is_punct(")") || t.is_punct("]") {
+                return k;
+            }
+            if completed_brace && (t.is_punct(";") || t.is_punct(",")) {
+                return k;
+            }
+        }
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren -= 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket -= 1;
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace -= 1;
+            if brace == 0 && paren == 0 && bracket == 0 {
+                completed_brace = true;
+            }
+        }
+        k += 1;
+    }
+    enclosing_close.min(limit)
+}
+
+/// 헤더 구간 안에 최상위 `let` 이 있는지 판정한다(조건 let 체인 포함).
+fn header_has_top_level_let(toks: &[RustTok<'_>], from: usize, limit: usize) -> bool {
+    let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+    let mut k = from;
+    while k < limit {
+        let t = &toks[k];
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if t.is_ident("let") {
+                return true;
+            }
+            if t.is_punct(";") || t.is_punct("=>") || t.is_punct("}") {
+                return false;
+            }
+        }
+        if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct(")") {
+            paren = (paren - 1).max(0);
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("]") {
+            bracket = (bracket - 1).max(0);
+        } else if t.is_punct("{") {
+            brace += 1;
+        } else if t.is_punct("}") {
+            brace = (brace - 1).max(0);
+        }
+        k += 1;
+    }
+    false
+}
+
+/// 함수 정의 구간 `start..end` 의 패턴 구간과 제어 헤더 캡을 수집한다.
+/// 앵커(match/if/while/for/let/fn/클로저 여는 `|`)가 구간 내용보다 먼저
+/// 나타나므로 한 번의 전진 스캔으로 중첩 구간까지 등록된다.
+fn closure_lexical_context(
+    toks: &[RustTok<'_>],
+    start: usize,
+    end: usize,
+) -> ClosureLexicalContext {
+    let mut close_of = vec![usize::MAX; end.saturating_sub(start)];
+    let mut close_stack: Vec<usize> = Vec::new();
+    for k in start..end {
+        if toks[k].is_punct("{") {
+            close_stack.push(k);
+        } else if toks[k].is_punct("}") {
+            if let Some(o) = close_stack.pop() {
+                close_of[o - start] = k;
+            }
+        }
+    }
+    let close_brace = |open: usize| -> Option<usize> {
+        if open >= start && open < end {
+            let c = close_of[open - start];
+            if c != usize::MAX {
+                return Some(c);
+            }
+        }
+        None
+    };
+
+    let mut ctx = ClosureLexicalContext::default();
+    let mut block_stack: Vec<usize> = Vec::new();
+    let mut i = start;
+    while i < end {
+        let t = &toks[i];
+        if t.is_punct("{") {
+            block_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if t.is_punct("}") {
+            block_stack.pop();
+            i += 1;
+            continue;
+        }
+        let enclosing_close = block_stack
+            .last()
+            .and_then(|&o| close_brace(o))
+            .unwrap_or(end);
+
+        if t.is_ident("match") {
+            // 스크루티니 클로저 본문이 최상위 제어식이면 `find_control_block_open`
+            // 이 `None` 을 돌려준다(의도된 degrade). 이때만 제어식 본문을 건너뛰어
+            // 갈래 여는 `{` 를 찾는 `find_match_arms_open` 으로 보완한다(#1120 NB-1).
+            let arms_open = match find_control_block_open(toks, i + 1, end, false) {
+                Some(open) => Some(open),
+                None => scrutinee_closure_body_start(toks, i + 1, end)
+                    .and_then(|body| find_match_arms_open(toks, body, end)),
+            };
+            match arms_open {
+                Some(open) => {
+                    ctx.header_caps.push((i, open, Some(open)));
+                    if let Some(close) = close_brace(open) {
+                        // 갈래 패턴 구간과 가드 구간(캡은 `=>`)을 등록한다.
+                        let mut j = open + 1;
+                        while j < close {
+                            if toks[j].is_punct(",") {
+                                j += 1;
+                                continue;
+                            }
+                            let arm_start = j;
+                            let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+                            let mut guard_start = None;
+                            let mut arrow = None;
+                            let mut k = j;
+                            while k < close {
+                                let tk = &toks[k];
+                                if tk.is_punct("(") {
+                                    paren += 1;
+                                } else if tk.is_punct(")") {
+                                    paren = (paren - 1).max(0);
+                                } else if tk.is_punct("[") {
+                                    bracket += 1;
+                                } else if tk.is_punct("]") {
+                                    bracket = (bracket - 1).max(0);
+                                } else if tk.is_punct("{") {
+                                    brace += 1;
+                                } else if tk.is_punct("}") {
+                                    if brace == 0 {
+                                        break;
+                                    }
+                                    brace -= 1;
+                                }
+                                if paren == 0 && bracket == 0 && brace == 0 {
+                                    if tk.is_punct("=>") {
+                                        arrow = Some(k);
+                                        break;
+                                    }
+                                    if tk.is_ident("if") && guard_start.is_none() {
+                                        guard_start = Some(k);
+                                    }
+                                }
+                                k += 1;
+                            }
+                            let Some(arrow_idx) = arrow else { break };
+                            let pat_end = guard_start.unwrap_or(arrow_idx);
+                            ctx.pattern_regions.push((arm_start, pat_end));
+                            if let Some(g) = guard_start {
+                                ctx.guard_regions.push((g, arrow_idx));
+                                ctx.header_caps.push((g, arrow_idx, Some(arrow_idx)));
+                            }
+                            let body_start = arrow_idx + 1;
+                            if body_start >= close {
+                                break;
+                            }
+                            let body_end = if toks[body_start].is_punct("{") {
+                                close_brace(body_start)
+                                    .map(|c| (c + 1).min(close))
+                                    .unwrap_or(close)
+                            } else {
+                                let mut d = 0i32;
+                                let mut m = body_start;
+                                while m < close {
+                                    let tm = &toks[m];
+                                    if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                                        d += 1;
+                                    } else if tm.is_punct(")")
+                                        || tm.is_punct("]")
+                                        || tm.is_punct("}")
+                                    {
+                                        if d == 0 {
+                                            break;
+                                        }
+                                        d -= 1;
+                                    } else if d == 0 && tm.is_punct(",") {
+                                        break;
+                                    }
+                                    m += 1;
+                                }
+                                m
+                            };
+                            j = body_end;
+                            if j < close && toks[j].is_punct(",") {
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let bound = unresolved_header_bound(toks, i + 1, end, enclosing_close);
+                    ctx.header_caps.push((i, bound, None));
+                }
+            }
+        } else if (t.is_ident("if") || t.is_ident("while"))
+            && !ctx.guard_regions.iter().any(|&(g, _)| g == i)
+        {
+            // 가드 `if` 토큰 자체는 가드 캡(`=>`)이 담당하므로 헤더로
+            // 등록하지 않는다. 단 가드 식 안쪽의 진짜 `if let`/`while let`
+            // 헤더까지 막으면 scrutinee 클로저 캡이 가드 캡으로만 잡혀
+            // then 블록까지 새므로(#1120 BLK-1), 제외는 가드 시작 토큰
+            // 하나로 한정하고 안쪽 헤더는 본문 블록 앞에서 캡한다.
+            match find_control_block_open(toks, i + 1, end, true) {
+                Some(open) => ctx.header_caps.push((i, open, Some(open))),
+                None => {
+                    if header_has_top_level_let(toks, i + 1, end) {
+                        let bound =
+                            unresolved_header_bound(toks, i + 1, end, enclosing_close);
+                        ctx.header_caps.push((i, bound, None));
+                    }
+                }
+            }
+        } else if t.is_ident("for")
+            && !toks.get(i + 1).is_some_and(|n| n.is_punct("<"))
+            && (i == start
+                || matches!(
+                    toks[i - 1].text,
+                    "{" | ";" | "}" | "=>" | "," | "(" | "=" | "return" | "else" | ":"
+                )
+                || toks[i - 1].kind == RustTokKind::Lifetime)
+        {
+            // `impl Trait for T` 의 `for` 와 구분해 식/문 위치에서만 본다.
+            if let Some(in_idx) = find_for_in(toks, i + 1, end) {
+                ctx.pattern_regions.push((i + 1, in_idx));
+                match find_control_block_open(toks, in_idx + 1, end, false) {
+                    Some(open) => ctx.header_caps.push((i, open, Some(open))),
+                    None => {
+                        let bound =
+                            unresolved_header_bound(toks, i + 1, end, enclosing_close);
+                        ctx.header_caps.push((i, bound, None));
+                    }
+                }
+            }
+        } else if t.is_ident("let") {
+            // 패턴은 최상위 `=`/`;` 앞까지다(if/while-let 패턴 포함).
+            let mut d = 0i32;
+            let mut m = i + 1;
+            while m < end {
+                let tm = &toks[m];
+                if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                    d += 1;
+                } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && (tm.is_punct("=") || tm.is_punct(";")) {
+                    break;
+                }
+                m += 1;
+            }
+            ctx.pattern_regions.push((i + 1, m));
+            // let-else: 초기화 식은 제어 헤더이고 else 블록이 본문이다.
+            // 초기화 식 클로저 바인딩이 else 블록까지 새지 않도록 else
+            // 앞에서 캡한다(#1120 BLK-2). 초기화 식 최상위 `if` 가
+            // 기대하는 else 는 let-else 가 아니므로 건너뛰고, 경계를
+            // 확정할 수 없으면 캡을 걸지 않는다(본문 끝 기본 캡이
+            // else 에서 끊는 과잉무효화 방향으로 접힌다).
+            if m < end && toks[m].is_punct("=") && !is_condition_let_token(toks, i) {
+                let (mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32);
+                let mut pending_if_else = 0i32;
+                let mut k = m + 1;
+                while k < end {
+                    let tk = &toks[k];
+                    if paren == 0 && bracket == 0 && brace == 0 {
+                        if tk.is_ident("if") {
+                            pending_if_else += 1;
+                        } else if tk.is_ident("else") {
+                            if pending_if_else > 0 {
+                                pending_if_else -= 1;
+                            } else if toks.get(k + 1).is_some_and(|n| n.is_punct("{")) {
+                                ctx.header_caps.push((i, k + 1, Some(k)));
+                                break;
+                            } else {
+                                break;
+                            }
+                        } else if tk.is_punct(";") || tk.is_punct("=>") || tk.is_punct("}") {
+                            break;
+                        }
+                    }
+                    if tk.is_punct("(") {
+                        paren += 1;
+                    } else if tk.is_punct(")") {
+                        if paren == 0 {
+                            break;
+                        }
+                        paren -= 1;
+                    } else if tk.is_punct("[") {
+                        bracket += 1;
+                    } else if tk.is_punct("]") {
+                        if bracket == 0 {
+                            break;
+                        }
+                        bracket -= 1;
+                    } else if tk.is_punct("{") {
+                        brace += 1;
+                    } else if tk.is_punct("}") {
+                        if brace == 0 {
+                            break;
+                        }
+                        brace -= 1;
+                    }
+                    k += 1;
+                }
+            }
+        } else if t.is_ident("fn") {
+            // 매개변수 목록은 패턴 구간이다(제네릭 안 `Fn(...)` 괄호 제외).
+            let (mut angle, mut brace_in_angle) = (0i32, 0i32);
+            let mut param_open = None;
+            let mut k = i + 1;
+            while k < end {
+                let tk = &toks[k];
+                if brace_in_angle > 0 {
+                    if tk.is_punct("{") {
+                        brace_in_angle += 1;
+                    } else if tk.is_punct("}") {
+                        brace_in_angle -= 1;
+                    }
+                } else if angle > 0 {
+                    if tk.is_punct("{") {
+                        brace_in_angle = 1;
+                    } else if tk.is_punct("<") {
+                        angle += 1;
+                    } else if tk.is_punct("<<") {
+                        angle += 2;
+                    } else if tk.is_punct(">") || tk.is_punct(">=") {
+                        angle -= 1;
+                    } else if tk.is_punct(">>") || tk.is_punct(">>=") {
+                        angle = (angle - 2).max(0);
+                    }
+                } else if tk.is_punct("<") {
+                    angle += 1;
+                } else if tk.is_punct("<<") {
+                    angle += 2;
+                } else if tk.is_punct("(") {
+                    param_open = Some(k);
+                    break;
+                } else if tk.is_punct("{") || tk.is_punct(";") {
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(open) = param_open {
+                let mut d = 0i32;
+                let mut m = open;
+                while m < end {
+                    if toks[m].is_punct("(") {
+                        d += 1;
+                    } else if toks[m].is_punct(")") {
+                        d -= 1;
+                        if d == 0 {
+                            ctx.pattern_regions.push((open + 1, m));
+                            break;
+                        }
+                    }
+                    m += 1;
+                }
+            }
+        }
+
+        // 클로저 매개변수 목록 자체도 패턴 구간이라, 안쪽 or-패턴 `|` 가
+        // 중첩 클로저로 오인되지 않는다.
+        if t.is_punct("|")
+            && !ctx.in_pattern(i)
+            && is_closure_param_open_basic(toks, i)
+        {
+            if let Some(cb) = closure_param_close_bar(toks, i, end) {
+                ctx.pattern_regions.push((i + 1, cb));
+            }
+        }
+        i += 1;
+    }
+    ctx
+}
+
+/// 클로저 매개변수 바인딩의 가시 구간 끝. 제어 헤더 안 클로저(match
+/// scrutinee, if/while-let scrutinee, for iterator, match 가드)는 헤더 뒤
+/// 본문 블록 앞에서 캡해 바인딩이 본문까지 새지 않게 한다. 경계를 확정할
+/// 수 없으면 빈 구간으로 degrade 해 과잉무효화 방향으로 접는다.
+fn closure_visible_body_end(
+    toks: &[RustTok<'_>],
+    open: usize,
+    body_from: usize,
+    cur_block_end: usize,
+    scan_limit: usize,
+    ctx: &ClosureLexicalContext,
+) -> usize {
+    let default = closure_body_end(toks, body_from, cur_block_end);
+    // 제어 헤더(scrutinee·조건·iterator·가드) 안 클로저는 본문 블록 앞에서
+    // 캡한다. 경계 미확정 헤더는 빈 구간으로 degrade 한다.
+    if let Some(cap) = ctx.header_cap(open) {
+        return match cap {
+            Some(cap) if cap >= body_from => default.min(cap),
+            _ => body_from,
+        };
+    }
+    let mut j = open;
+    while j > 0 && matches!(toks[j - 1].text, "move" | "async" | "&" | "mut" | ".." | "..=") {
+        j -= 1;
+    }
+    if j > 0 && toks[j - 1].is_ident("match") {
+        // 기존 스캔(클로저 매개변수·반환형 명시 `-> T { .. }`·블록 본문 처리)을 먼저 쓴다.
+        // 본문이 최상위 제어식이면 이 스캔이 `None` 을 돌려주므로(의도된 degrade),
+        // 그때만 제어식 본문을 건너뛰는 경로로 갈래 `{` 를 찾는다(#1120 NB-1).
+        let arms = match find_control_block_open(toks, open, scan_limit, false) {
+            Some(a) if a >= body_from => Some(a),
+            _ => find_match_arms_open(toks, body_from, scan_limit),
+        };
+        return match arms {
+            Some(arms) if arms >= body_from => default.min(arms),
+            _ => body_from,
+        };
+    }
+    default
+}
+
+/// `|` 토큰이 클로저 매개변수 목록의 시작인지 판정한다(이항 비트 OR `a | b` 와 구분).
+/// 패턴 구간 안 `|` 는 or-패턴 구분자라 클로저 시작으로 인정하지 않는다.
+fn is_closure_param_open(toks: &[RustTok<'_>], i: usize, ctx: &ClosureLexicalContext) -> bool {
+    !ctx.in_pattern(i) && is_closure_param_open_basic(toks, i)
+}
+
+fn is_closure_param_open_basic(toks: &[RustTok<'_>], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    // break 레이블(lifetime) 뒤 클로저도 매개변수 목록이다.
+    // 앞 토큰만 보면 lifetime 이라 break 추가만으로는 잡히지 않는다.
+    if toks[i - 1].kind == RustTokKind::Lifetime && i >= 2 && toks[i - 2].is_ident("break") {
+        return true;
+    }
+    // `..` 뒤 `|` 는 RangeFrom or-패턴과 토큰 모양이 같아 매개변수 목록
+    // 모양이 성립할 때만 클로저로 인정한다(#1120 BLK-1). `..=` 뒤 `|` 는
+    // 패턴에서 성립하지 않으므로(종료값 필수) 그대로 클로저다.
+    if toks[i - 1].is_punct("..") {
+        return closure_param_list_shape_ok(toks, i);
+    }
+    // 단일 `|` 는 바깥 클로저의 닫힘 `|`(curried closure `|x| |e: String| ...`)이거나
+    // 비트 OR 연산자 뒤의 클로저 시작이다. 어느 쪽이든 뒤 `|...|` 는 매개변수 목록이다
+    // (#1120 NB-2). or-패턴 `A | B` 의 `|` 는 앞이 피연산자라 여기 오지 않는다.
+    matches!(
+        toks[i - 1].text,
+        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "break" | "[" | ":" | "&&" | "||" | "|" | "&" | "..=" | "mut" | "match" | "==" | "!="
+    )
+}
+
+/// `match` 갈래(`arms_start..arms_end`)의 패턴 바인딩을 갈래 본문 구간으로 기록한다.
+fn collect_match_arm_bindings(
+    toks: &[RustTok<'_>],
+    arms_start: usize,
+    arms_end: usize,
+    non_fn_def_names: &std::collections::BTreeSet<&str>,
+    close_brace: &dyn Fn(usize) -> Option<usize>,
+    bindings: &mut Vec<LocalBinding>,
+    positions: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut j = arms_start;
+    while j < arms_end {
+        if toks[j].is_punct(",") {
+            j += 1;
+            continue;
+        }
+        let arm_start = j;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut guard_start = None;
+        let mut arrow = None;
+        let mut k = j;
+        while k < arms_end {
+            let t = &toks[k];
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if t.is_punct("{") {
+                brace += 1;
+            } else if t.is_punct("}") {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            if paren == 0 && bracket == 0 && brace == 0 {
+                if t.is_punct("=>") {
+                    arrow = Some(k);
+                    break;
+                }
+                if t.is_ident("if") && guard_start.is_none() {
+                    guard_start = Some(k);
+                }
+            }
+            k += 1;
+        }
+        let Some(arrow_idx) = arrow else {
+            break;
+        };
+        let pat_end = guard_start.unwrap_or(arrow_idx);
+        let body_start = arrow_idx + 1;
+        if body_start >= arms_end {
+            break;
+        }
+        let body_end = if toks[body_start].is_punct("{") {
+            close_brace(body_start)
+                .map(|c| (c + 1).min(arms_end))
+                .unwrap_or(arms_end)
+        } else {
+            let mut d = 0i32;
+            let mut m = body_start;
+            while m < arms_end {
+                let tm = &toks[m];
+                if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                    d += 1;
+                } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && tm.is_punct(",") {
+                    break;
+                }
+                m += 1;
+            }
+            m
+        };
+        push_scoped_pattern_bindings(
+            toks,
+            arm_start,
+            pat_end,
+            non_fn_def_names,
+            body_start,
+            body_end,
+            bindings,
+            positions,
+        );
+        j = body_end;
+        if j < arms_end && toks[j].is_punct(",") {
+            j += 1;
+        }
+    }
+}
+
+/// 함수 정의 토큰 구간 `start..end` 안에서 선언되는 매개변수·`let`·`for`·`if let`·`while let`·
+/// `match` 갈래·클로저 바인딩을 렉시컬 스코프와 함께 수집한다(#1060 B-2).
+///
+/// 반환값:
+/// - 첫째: 각 지역 바인딩의 이름과 가시 토큰 구간 `[from, to)`.
+/// - 둘째: 바인딩 선언 위치 토큰 인덱스(선언 식별자 자신을 참조로 오인하지 않기 위한 스킵 집합).
 fn collect_fn_local_bindings(
     toks: &[RustTok<'_>],
     start: usize,
     end: usize,
     non_fn_def_names: &std::collections::BTreeSet<&str>,
 ) -> (
-    std::collections::BTreeSet<String>,
+    Vec<LocalBinding>,
     std::collections::BTreeSet<usize>,
 ) {
-    let mut names = std::collections::BTreeSet::new();
-    let mut positions = std::collections::BTreeSet::new();
+    let mut bindings: Vec<LocalBinding> = Vec::new();
+    let mut positions: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+
+    // 구간 안 여는 `{` 에 대응하는 닫는 `}` 인덱스.
+    let mut close_of = vec![usize::MAX; end.saturating_sub(start)];
+    let mut close_stack: Vec<usize> = Vec::new();
+    for k in start..end {
+        if toks[k].is_punct("{") {
+            close_stack.push(k);
+        } else if toks[k].is_punct("}") {
+            if let Some(o) = close_stack.pop() {
+                close_of[o - start] = k;
+            }
+        }
+    }
+    let close_brace = |open: usize| -> Option<usize> {
+        if open >= start && open < end {
+            let c = close_of[open - start];
+            if c != usize::MAX {
+                return Some(c);
+            }
+        }
+        None
+    };
+
     // 1. 시그니처 `fn name<...>( params )` 매개변수 수집.
     let mut fn_kw = None;
     for k in start..end {
@@ -2113,7 +3877,7 @@ fn collect_fn_local_bindings(
             break;
         }
     }
-    let mut body_start = start;
+    let mut body_braces: Option<(usize, usize)> = None;
     if let Some(fk) = fn_kw {
         let mut k = fk + 2;
         let mut angle = 0i32;
@@ -2163,7 +3927,16 @@ fn collect_fn_local_bindings(
             k += 1;
         }
         if let (Some(po), Some(pc)) = (param_open, param_close) {
-            body_start = pc + 1;
+            let body_open = find_fn_body_brace(toks, pc + 1, end);
+            let body_close = body_open.and_then(close_brace);
+            if let (Some(o), Some(c)) = (body_open, body_close) {
+                body_braces = Some((o, c));
+            }
+            // 매개변수는 함수 본문에만 가시다(시그니처·반환형에서는 비가시).
+            let (p_from, p_to) = match body_braces {
+                Some((o, c)) => (o + 1, c),
+                None => (end, end),
+            };
             let mut paren = 0i32;
             let mut bracket = 0i32;
             let mut brace = 0i32;
@@ -2193,12 +3966,14 @@ fn collect_fn_local_bindings(
                     } else if ang > 0 && (t.is_punct(">>") || t.is_punct(">>=")) {
                         ang = (ang - 2).max(0);
                     } else if ang == 0 && t.is_punct(",") {
-                        collect_pattern_bindings(
+                        push_scoped_pattern_bindings(
                             toks,
                             seg,
                             m,
                             non_fn_def_names,
-                            &mut names,
+                            p_from,
+                            p_to,
+                            &mut bindings,
                             &mut positions,
                         );
                         seg = m + 1;
@@ -2206,29 +3981,55 @@ fn collect_fn_local_bindings(
                 }
             }
             if seg < pc {
-                collect_pattern_bindings(
+                push_scoped_pattern_bindings(
                     toks,
                     seg,
                     pc,
                     non_fn_def_names,
-                    &mut names,
+                    p_from,
+                    p_to,
+                    &mut bindings,
                     &mut positions,
                 );
             }
         }
     }
-    // 2. 본문 `let pat = ...`, `for pat in ...`, 클로저 `|pat1, pat2|` 수집.
-    let mut i = body_start;
-    while i < end {
-        if toks[i].is_ident("let") {
+
+    let (body_open, body_close) = match body_braces {
+        Some((o, c)) => (o, c),
+        None => return (bindings, positions),
+    };
+    let closure_ctx = closure_lexical_context(toks, start, end);
+
+    // 2. 본문 스캔: 블록 중첩을 추적하며 각 바인딩의 렉시컬 스코프를 정한다.
+    let mut block_stack: Vec<usize> = vec![body_open];
+    let mut i = body_open + 1;
+    while i < body_close {
+        let t = &toks[i];
+        if t.is_punct("{") {
+            block_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if t.is_punct("}") {
+            block_stack.pop();
+            i += 1;
+            continue;
+        }
+        let cur_block_end = block_stack
+            .last()
+            .and_then(|&o| close_brace(o))
+            .unwrap_or(body_close);
+
+        // `let pat ...;` — 바인딩은 초기화 식 이후(`;` 다음)부터 둘러싼 블록 끝까지 가시.
+        if t.is_ident("let") && !is_condition_let_token(toks, i) {
             let pat_s = i + 1;
             let mut m = pat_s;
             let mut d = 0i32;
-            while m < end {
+            while m < body_close {
                 if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
                     d += 1;
-                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}")
-                {
+                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}") {
                     if d == 0 {
                         break;
                     }
@@ -2238,68 +4039,172 @@ fn collect_fn_local_bindings(
                 }
                 m += 1;
             }
-            collect_pattern_bindings(
+            let stmt_end = if m < body_close {
+                find_stmt_semicolon(toks, m, cur_block_end, body_close)
+            } else {
+                None
+            };
+            let from = stmt_end.map(|s| s + 1).unwrap_or(cur_block_end);
+            push_scoped_pattern_bindings(
                 toks,
                 pat_s,
                 m,
                 non_fn_def_names,
-                &mut names,
+                from,
+                cur_block_end,
+                &mut bindings,
                 &mut positions,
             );
-            i = m;
+            i = m.saturating_add(1);
             continue;
         }
-        if toks[i].is_ident("for") && !toks.get(i + 1).is_some_and(|n| n.is_punct("<")) {
-            let pat_s = i + 1;
-            let mut m = pat_s;
-            let mut d = 0i32;
-            let mut found_in = false;
-            while m < end {
-                if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
-                    d += 1;
-                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}")
-                {
-                    if d == 0 {
-                        break;
+
+        // `for pat in iter { ... }` — pat 는 루프 본문에만 가시(iter 식에는 비가시).
+        if t.is_ident("for") && !toks.get(i + 1).is_some_and(|n| n.is_punct("<")) {
+            if let Some(in_idx) = find_for_in(toks, i + 1, body_close) {
+                if let Some(loop_open) = find_control_block_open(toks, in_idx + 1, body_close, false) {
+                    if let Some(loop_close) = close_brace(loop_open) {
+                        push_scoped_pattern_bindings(
+                            toks,
+                            i + 1,
+                            in_idx,
+                            non_fn_def_names,
+                            loop_open + 1,
+                            loop_close,
+                            &mut bindings,
+                            &mut positions,
+                        );
                     }
-                    d -= 1;
-                } else if d == 0 && toks[m].is_ident("in") {
-                    found_in = true;
-                    break;
-                } else if d == 0 && toks[m].is_punct(";") {
-                    break;
                 }
-                m += 1;
-            }
-            if found_in {
-                collect_pattern_bindings(
-                    toks,
-                    pat_s,
-                    m,
-                    non_fn_def_names,
-                    &mut names,
-                    &mut positions,
-                );
-                i = m + 1;
+                i += 1;
                 continue;
             }
         }
-        if toks[i].is_punct("|")
-            && (i == body_start
-                || matches!(
-                    toks[i - 1].text,
-                    "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "["
-                ))
-        {
+
+        // `if let`/`while let`(및 `&& let` 체인) — 바인딩은 then/루프 본문에만 가시.
+        if t.is_ident("if") || t.is_ident("while") {
+            if let Some(then_open) = find_control_block_open(toks, i + 1, body_close, true) {
+                if let Some(then_close) = close_brace(then_open) {
+                    // #1060 B-2 BLK-2: 조건 `let` 스캔은 괄호·대괄호·중괄호 깊이 0 의 `let` 만
+                    // 조건 바인딩으로 본다. 조건 식 안 클로저/블록의 `let` 은 then/루프 본문에
+                    // 비가시이므로 여기서 후보로 삼으면 안 된다.
+                    let mut j = i + 1;
+                    let mut c_paren = 0i32;
+                    let mut c_bracket = 0i32;
+                    let mut c_brace = 0i32;
+                    while j < then_open {
+                        let tj = &toks[j];
+                        if tj.is_punct("(") {
+                            c_paren += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct(")") {
+                            c_paren = (c_paren - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("[") {
+                            c_bracket += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("]") {
+                            c_bracket = (c_bracket - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("{") {
+                            c_brace += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("}") {
+                            c_brace = (c_brace - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if c_paren > 0 || c_bracket > 0 || c_brace > 0 {
+                            j += 1;
+                            continue;
+                        }
+                        // 중첩 제어식·제어식 본문 클로저 안쪽 조건 `let` 은
+                        // 그 안쪽 본문에만 가시하고 바깥 then/루프 본문에는
+                        // 비가시다. 통째로 건너뛰지 않으면 scrutinee 제어식
+                        // 경계 확정(#1120 합당 NB-2)으로 새로 열린 구간에서
+                        // 안쪽 바인딩이 바깥으로 새어 과소무효화가 된다.
+                        // 끝을 확정 못 하면 스캔을 멈춘다(과잉무효화 방향).
+                        if tj.is_ident("if")
+                            || tj.is_ident("while")
+                            || tj.is_ident("match")
+                            || tj.is_ident("loop")
+                            || (tj.is_ident("for")
+                                && !toks.get(j + 1).is_some_and(|n| n.is_punct("<")))
+                            || (tj.kind == RustTokKind::Lifetime
+                                && toks.get(j + 1).is_some_and(|n| n.is_punct(":")))
+                        {
+                            match control_expr_end(toks, j, then_open, 0) {
+                                Some(end) if end > j && end <= then_open => {
+                                    j = end;
+                                    continue;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if tj.is_ident("let") {
+                            let pat_s = j + 1;
+                            let mut m = pat_s;
+                            let mut d = 0i32;
+                            while m < then_open {
+                                if toks[m].is_punct("(")
+                                    || toks[m].is_punct("[")
+                                    || toks[m].is_punct("{")
+                                {
+                                    d += 1;
+                                } else if toks[m].is_punct(")")
+                                    || toks[m].is_punct("]")
+                                    || toks[m].is_punct("}")
+                                {
+                                    if d == 0 {
+                                        break;
+                                    }
+                                    d -= 1;
+                                } else if d == 0 && toks[m].is_punct("=") {
+                                    break;
+                                }
+                                m += 1;
+                            }
+                            push_scoped_pattern_bindings(
+                                toks,
+                                pat_s,
+                                m,
+                                non_fn_def_names,
+                                then_open + 1,
+                                then_close,
+                                &mut bindings,
+                                &mut positions,
+                            );
+                            j = m + 1;
+                            continue;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 클로저 `|pat1, pat2| body` — 매개변수는 클로저 본문에만 가시.
+        if t.is_punct("|") && is_closure_param_open(toks, i, &closure_ctx) {
             let pat_s = i + 1;
             let mut m = pat_s;
             let mut d = 0i32;
             let mut close_bar = None;
-            while m < end {
+            while m < body_close {
                 if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
                     d += 1;
-                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}")
-                {
+                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}") {
                     if d == 0 {
                         break;
                     }
@@ -2313,6 +4218,15 @@ fn collect_fn_local_bindings(
                 m += 1;
             }
             if let Some(cb) = close_bar {
+                let body_from = cb + 1;
+                let body_to = closure_visible_body_end(
+                    toks,
+                    i,
+                    body_from,
+                    cur_block_end,
+                    body_close,
+                    &closure_ctx,
+                );
                 let mut seg = pat_s;
                 let mut pd = 0i32;
                 for p in pat_s..cb {
@@ -2324,34 +4238,58 @@ fn collect_fn_local_bindings(
                     {
                         pd = (pd - 1).max(0);
                     } else if pd == 0 && toks[p].is_punct(",") {
-                        collect_pattern_bindings(
+                        push_scoped_pattern_bindings(
                             toks,
                             seg,
                             p,
                             non_fn_def_names,
-                            &mut names,
+                            body_from,
+                            body_to,
+                            &mut bindings,
                             &mut positions,
                         );
                         seg = p + 1;
                     }
                 }
                 if seg < cb {
-                    collect_pattern_bindings(
+                    push_scoped_pattern_bindings(
                         toks,
                         seg,
                         cb,
                         non_fn_def_names,
-                        &mut names,
+                        body_from,
+                        body_to,
+                        &mut bindings,
                         &mut positions,
                     );
                 }
-                i = cb + 1;
+                i += 1;
                 continue;
             }
         }
+
+        // `match scrutinee { Pat => body, ... }` — 갈래 패턴 바인딩은 해당 갈래 본문에만 가시.
+        if t.is_ident("match") {
+            if let Some(m_open) = find_control_block_open(toks, i + 1, body_close, false) {
+                if let Some(m_close) = close_brace(m_open) {
+                    collect_match_arm_bindings(
+                        toks,
+                        m_open + 1,
+                        m_close,
+                        non_fn_def_names,
+                        &close_brace,
+                        &mut bindings,
+                        &mut positions,
+                    );
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         i += 1;
     }
-    (names, positions)
+    (bindings, positions)
 }
 
 /// `::` 직전 토큰 인덱스 `before_colons_idx` 가 같은 파일 로컬 모듈·타입·`Self`/`self`/`super`/`crate`
@@ -2433,6 +4371,723 @@ fn is_local_path_qualifier(
     false
 }
 
+/// 점 호출(`recv.name(...)`) 수신자의 타입 범주 추정(#1116 nb-1). 수신 타입을 알 수 없으면
+/// `Unknown` 으로 두어 기존 이름 기반 추적(과잉무효화 허용)을 유지한다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DotRecvClass {
+    Local,
+    External,
+    Unknown,
+}
+
+/// 제네릭 매개변수 하나와 그 정의 스코프 토큰 구간 `[from, to)`(#1120 nb-1).
+/// 파일 전체 이름 집합으로 접으면 다른 함수의 제네릭 매개변수 이름(`fn other<String>`)이
+/// 이 함수의 명시 외부 타입 주석(`e: String`)을 로컬로 오분류해 표식이 소실된다.
+struct ScopedGenericParam {
+    name: String,
+    from: usize,
+    to: usize,
+}
+
+/// 제네릭 헤더 뒤 정의 스코프가 끝나는 토큰 위치(배타)를 구한다.
+/// 본문/블록 `{ ... }` 가 있으면 그 닫힘 다음, 선언 `;` 로 끝나면 그 위치다.
+/// `type` 별칭은 RHS 중괄호와 무관하게 최상위 `;` 까지가 스코프다.
+fn generic_header_scope_end(
+    toks: &[RustTok<'_>],
+    generics_close: usize,
+    is_type_alias: bool,
+) -> usize {
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut k = generics_close;
+    while k < toks.len() {
+        let t = &toks[k];
+        if brace > 0 {
+            if t.is_punct("{") {
+                brace += 1;
+            } else if t.is_punct("}") {
+                brace -= 1;
+                if brace == 0 && !is_type_alias {
+                    return k + 1;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            }
+            k += 1;
+            continue;
+        }
+        if angle > 0 {
+            if t.is_punct("{") {
+                brace = 1;
+            } else if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") || t.is_punct(">=") {
+                angle -= 1;
+            } else if t.is_punct(">>") || t.is_punct(">>=") {
+                angle = (angle - 2).max(0);
+            }
+            k += 1;
+            continue;
+        }
+        if t.is_punct("<") {
+            angle += 1;
+        } else if t.is_punct("<<") {
+            angle += 2;
+        } else if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("{") {
+            brace = 1;
+        } else if t.is_punct(";") {
+            return k;
+        }
+        k += 1;
+    }
+    toks.len()
+}
+
+/// 정의 헤더(`fn f<T>`, `impl<T>`, `struct S<T>`, `enum E<T>`, `trait T<U>`, `type A<T>`)의
+/// 제네릭 매개변수 이름을 정의 스코프 구간과 함께 모은다. 수신자 타입 주석 `T` 를 외부
+/// 타입으로 오분류하지 않기 위함이며, 스코프 밖 동명 제네릭은 적용하지 않는다(#1120 nb-1).
+fn index_rust_generic_params(toks: &[RustTok<'_>]) -> Vec<ScopedGenericParam> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let t = &toks[i];
+        let is_header_kw = t.kind == RustTokKind::Ident
+            && matches!(
+                t.text,
+                "fn" | "impl" | "trait" | "struct" | "enum" | "type"
+            );
+        // `fn` 함수 포인터 타입(`fn(u32)`)과 반환 위치 `-> impl Trait<..>` 는 헤더가 아니다.
+        let is_fn_ptr = t.is_ident("fn")
+            && !toks
+                .get(i + 1)
+                .is_some_and(|n| n.kind == RustTokKind::Ident);
+        let is_ret_impl = t.is_ident("impl")
+            && i > 0
+            && (toks[i - 1].is_punct("->") || toks[i - 1].is_punct(":"));
+        if !is_header_kw || is_fn_ptr || is_ret_impl {
+            i += 1;
+            continue;
+        }
+        // 키워드 뒤 첫 `<` 를 찾는다(여는 괄호·중괄호·세미콜론·`=`·`where` 전까지).
+        let mut j = i + 1;
+        let mut found = None;
+        while j < toks.len() {
+            let n = &toks[j];
+            if n.is_punct("<") || n.is_punct("<<") {
+                found = Some(j);
+                break;
+            }
+            if n.is_punct("(")
+                || n.is_punct("{")
+                || n.is_punct(";")
+                || n.is_punct("=")
+                || n.is_ident("where")
+            {
+                break;
+            }
+            j += 1;
+        }
+        let Some(open) = found else {
+            i += 1;
+            continue;
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut depth = if toks[open].is_punct("<<") { 2 } else { 1 };
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        j = open + 1;
+        let mut expect_name = true;
+        while j < toks.len() && depth > 0 {
+            let n = &toks[j];
+            if n.is_punct("(") {
+                paren += 1;
+            } else if n.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if n.is_punct("[") {
+                bracket += 1;
+            } else if n.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            } else if n.is_punct("{") {
+                brace += 1;
+            } else if n.is_punct("}") {
+                brace = (brace - 1).max(0);
+            }
+            if brace == 0 && n.is_punct("<") {
+                depth += 1;
+            } else if brace == 0 && n.is_punct("<<") {
+                depth += 2;
+            } else if brace == 0 && n.is_punct(">") {
+                depth -= 1;
+            } else if brace == 0 && n.is_punct(">>") {
+                depth -= 2;
+            } else if depth == 1 && paren == 0 && bracket == 0 && brace == 0 {
+                if n.is_punct(",") {
+                    expect_name = true;
+                } else if n.is_punct(":") || n.is_punct("=") || n.is_punct("+") {
+                    expect_name = false;
+                } else if n.is_ident("const") {
+                    expect_name = true;
+                } else if n.kind == RustTokKind::Ident && expect_name && !is_rust_keyword(n.text) {
+                    names.push(n.text.to_string());
+                    expect_name = false;
+                } else if n.kind == RustTokKind::Lifetime {
+                    expect_name = false;
+                }
+            }
+            j += 1;
+        }
+        let scope_end = generic_header_scope_end(toks, j, t.is_ident("type"));
+        for name in names {
+            out.push(ScopedGenericParam {
+                name,
+                from: i,
+                to: scope_end,
+            });
+        }
+        i = j.max(open + 1);
+    }
+    out
+}
+
+/// 타입 주석 토큰 열의 루트 타입 이름을 로컬/외부로 가른다. `dyn`·`impl`·배열·튜플처럼
+/// 루트를 단정할 수 없는 형태는 `Unknown` 이다. 제네릭 매개변수는 주석 위치(`pos`)를
+/// 포함하는 정의 스코프의 것만 로컬로 인정한다(#1120 nb-1).
+fn classify_rust_type_root(
+    ty: &[RustTok<'_>],
+    pos: usize,
+    type_names: &std::collections::BTreeSet<&str>,
+    generic_params: &[ScopedGenericParam],
+    is_local_qual_ident: &dyn Fn(&str) -> bool,
+) -> DotRecvClass {
+    for t in ty {
+        if t.is_punct("&") || t.kind == RustTokKind::Lifetime || t.is_ident("mut") {
+            continue;
+        }
+        if t.is_ident("dyn") || t.is_ident("impl") {
+            return DotRecvClass::Unknown;
+        }
+        if t.is_ident("Self") || t.is_ident("self") || t.is_ident("super") || t.is_ident("crate") {
+            return DotRecvClass::Local;
+        }
+        if t.kind == RustTokKind::Ident && !is_rust_keyword(t.text) {
+            let root = t.text;
+            let is_scoped_generic = generic_params
+                .iter()
+                .any(|g| g.name == root && pos >= g.from && pos < g.to);
+            if type_names.contains(root) || is_scoped_generic || is_local_qual_ident(root) {
+                return DotRecvClass::Local;
+            }
+            return DotRecvClass::External;
+        }
+        return DotRecvClass::Unknown;
+    }
+    DotRecvClass::Unknown
+}
+
+/// 명시 타입 주석이 있는 바인딩 하나와 그 가시 토큰 구간 `[from, to)`(#1120 nb-1).
+/// 함수 전체를 이름 하나로 접으면 섀도 충돌·분리 스코프에서 명시 외부 타입 표식이
+/// 소실되므로, `LocalBinding` 과 같은 렉시컬 스코프 단위로 기록한다.
+struct ReceiverBinding {
+    name: String,
+    class: DotRecvClass,
+    from: usize,
+    to: usize,
+}
+
+/// 함수 하나의 수신자 타입 분류 자료: 스코프 바인딩과 중첩 `fn` 본문 구간.
+/// 중첩 `fn` 아이템은 바깥 지역 바인딩을 캡처할 수 없으므로, 그 안의 수신자는
+/// 바깥 바인딩으로 분류하지 않는다.
+#[derive(Default)]
+struct ReceiverClasses {
+    bindings: Vec<ReceiverBinding>,
+    fn_bodies: Vec<(usize, usize)>,
+}
+
+/// 매개변수 목록 구간 `toks[content_start..content_end]` 의 단순 식별자 `name: Type`
+/// 주석을 가시 구간 `[from, to)` 바인딩으로 기록한다(함수·클로저 매개변수 공용).
+#[allow(clippy::too_many_arguments)]
+fn record_param_receiver_bindings(
+    toks: &[RustTok<'_>],
+    content_start: usize,
+    content_end: usize,
+    from: usize,
+    to: usize,
+    type_names: &std::collections::BTreeSet<&str>,
+    generic_params: &[ScopedGenericParam],
+    is_local_qual_ident: &dyn Fn(&str) -> bool,
+    bindings: &mut Vec<ReceiverBinding>,
+) {
+    // 최상위 쉼표로 매개변수 구간을 나눈다.
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = content_start;
+    let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
+    let mut k = content_start;
+    while k <= content_end {
+        if k == content_end {
+            segs.push((seg_start, k));
+            break;
+        }
+        let t = &toks[k];
+        if t.is_punct("(") {
+            p_d += 1;
+        } else if t.is_punct(")") {
+            p_d -= 1;
+        } else if t.is_punct("[") {
+            b_d += 1;
+        } else if t.is_punct("]") {
+            b_d -= 1;
+        } else if t.is_punct("{") {
+            c_d += 1;
+        } else if t.is_punct("}") {
+            c_d -= 1;
+        } else if t.is_punct("<") {
+            a_d += 1;
+        } else if t.is_punct("<<") {
+            a_d += 2;
+        } else if t.is_punct(">") {
+            a_d = (a_d - 1).max(0);
+        } else if t.is_punct(">>") {
+            a_d = (a_d - 2).max(0);
+        } else if t.is_punct(",") && p_d == 0 && b_d == 0 && c_d == 0 && a_d == 0 {
+            segs.push((seg_start, k));
+            seg_start = k + 1;
+        }
+        k += 1;
+    }
+    for (s0, s1) in segs {
+        let mut colon = None;
+        let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
+        for k in s0..s1 {
+            let t = &toks[k];
+            if t.is_punct("(") {
+                p_d += 1;
+            } else if t.is_punct(")") {
+                p_d -= 1;
+            } else if t.is_punct("[") {
+                b_d += 1;
+            } else if t.is_punct("]") {
+                b_d -= 1;
+            } else if t.is_punct("{") {
+                c_d += 1;
+            } else if t.is_punct("}") {
+                c_d -= 1;
+            } else if t.is_punct("<") {
+                a_d += 1;
+            } else if t.is_punct("<<") {
+                a_d += 2;
+            } else if t.is_punct(">") {
+                a_d = (a_d - 1).max(0);
+            } else if t.is_punct(">>") {
+                a_d = (a_d - 2).max(0);
+            } else if t.is_punct(":") && p_d == 0 && b_d == 0 && c_d == 0 && a_d == 0 {
+                colon = Some(k);
+                break;
+            }
+        }
+        let Some(cidx) = colon else { continue };
+        let mut name: Option<&str> = None;
+        let mut simple = true;
+        for t in &toks[s0..cidx] {
+            if t.is_ident("mut") || t.is_ident("ref") || t.is_punct("&") {
+                continue;
+            }
+            if t.kind == RustTokKind::Ident && !is_rust_keyword(t.text) && name.is_none() {
+                name = Some(t.text);
+            } else {
+                simple = false;
+                break;
+            }
+        }
+        if simple {
+            if let Some(nm) = name {
+                let class = classify_rust_type_root(
+                    &toks[cidx + 1..s1],
+                    cidx + 1,
+                    type_names,
+                    generic_params,
+                    is_local_qual_ident,
+                );
+                if class != DotRecvClass::Unknown && from < to {
+                    bindings.push(ReceiverBinding {
+                        name: nm.to_string(),
+                        class,
+                        from,
+                        to,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// 함수 정의 구간 `start..end` 안의 매개변수(중첩 `fn`·클로저 포함)·`let` 명시 타입
+/// 주석을 렉시컬 가시 구간과 함께 모은다(#1120 nb-1).
+fn collect_receiver_type_classes(
+    toks: &[RustTok<'_>],
+    start: usize,
+    end: usize,
+    type_names: &std::collections::BTreeSet<&str>,
+    generic_params: &[ScopedGenericParam],
+    is_local_qual_ident: &dyn Fn(&str) -> bool,
+) -> ReceiverClasses {
+    let mut out = ReceiverClasses::default();
+
+    // 구간 안 여는 `{` 에 대응하는 닫는 `}` 인덱스.
+    let mut close_of = vec![usize::MAX; end.saturating_sub(start)];
+    let mut close_stack: Vec<usize> = Vec::new();
+    for k in start..end {
+        if toks[k].is_punct("{") {
+            close_stack.push(k);
+        } else if toks[k].is_punct("}") {
+            if let Some(o) = close_stack.pop() {
+                close_of[o - start] = k;
+            }
+        }
+    }
+    let close_brace = |open: usize| -> Option<usize> {
+        if open >= start && open < end {
+            let c = close_of[open - start];
+            if c != usize::MAX {
+                return Some(c);
+            }
+        }
+        None
+    };
+
+    let closure_ctx = closure_lexical_context(toks, start, end);
+    let mut block_stack: Vec<usize> = Vec::new();
+    let mut i = start;
+    while i < end {
+        let t = &toks[i];
+        if t.is_punct("{") {
+            block_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if t.is_punct("}") {
+            block_stack.pop();
+            i += 1;
+            continue;
+        }
+        let cur_block_end = block_stack
+            .last()
+            .and_then(|&o| close_brace(o))
+            .unwrap_or(end);
+
+        // 함수 아이템 `fn name<...>( params ) { body }` — 매개변수는 본문에만 가시다.
+        // 함수 포인터 타입(`fn(u32)`)은 이름이 없어 제외된다.
+        if t.is_ident("fn")
+            && toks.get(i + 1).is_some_and(|n| n.kind == RustTokKind::Ident)
+            && toks.get(i + 2).is_some_and(|n| {
+                n.is_punct("(") || n.is_punct("<") || n.is_punct("<<") || n.is_punct("::")
+            })
+        {
+            let mut j = i + 2;
+            let mut skip_generics = true;
+            let mut param_open = None;
+            while j < end {
+                let tj = &toks[j];
+                if skip_generics && (tj.is_punct("<") || tj.is_punct("<<")) {
+                    let mut depth = if tj.is_punct("<<") { 2 } else { 1 };
+                    j += 1;
+                    while j < end && depth > 0 {
+                        if toks[j].is_punct("<") {
+                            depth += 1;
+                        } else if toks[j].is_punct("<<") {
+                            depth += 2;
+                        } else if toks[j].is_punct(">") {
+                            depth -= 1;
+                        } else if toks[j].is_punct(">>") {
+                            depth -= 2;
+                        }
+                        j += 1;
+                    }
+                    skip_generics = false;
+                    continue;
+                }
+                if tj.is_punct("(") {
+                    param_open = Some(j);
+                    break;
+                }
+                if tj.is_punct("{") || tj.is_punct(";") {
+                    break;
+                }
+                if tj.is_punct("::") {
+                    skip_generics = false;
+                }
+                j += 1;
+            }
+            if let Some(open) = param_open {
+                let mut depth = 0i32;
+                let mut param_close = None;
+                let mut k = open;
+                while k < end {
+                    if toks[k].is_punct("(") {
+                        depth += 1;
+                    } else if toks[k].is_punct(")") {
+                        depth -= 1;
+                        if depth == 0 {
+                            param_close = Some(k);
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                if let Some(cl) = param_close {
+                    if let Some(body_open) = find_fn_body_brace(toks, cl + 1, end) {
+                        if let Some(body_close) = close_brace(body_open) {
+                            out.fn_bodies.push((body_open, body_close));
+                            record_param_receiver_bindings(
+                                toks,
+                                open + 1,
+                                cl,
+                                body_open + 1,
+                                body_close,
+                                type_names,
+                                generic_params,
+                                is_local_qual_ident,
+                                &mut out.bindings,
+                            );
+                        }
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // `let name: Type = ...;` — 바인딩은 문장 종료 뒤부터 둘러싼 블록 끝까지 가시다.
+        if t.is_ident("let") && !is_condition_let_token(toks, i) {
+            let mut j = i + 1;
+            if j < end && (toks[j].is_ident("mut") || toks[j].is_ident("ref")) {
+                j += 1;
+            }
+            if j < end && toks[j].kind == RustTokKind::Ident && !is_rust_keyword(toks[j].text) {
+                let nm = toks[j].text;
+                if j + 1 < end && toks[j + 1].is_punct(":") {
+                    let mut k = j + 2;
+                    let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
+                    while k < end {
+                        let tk = &toks[k];
+                        if tk.is_punct("(") {
+                            p_d += 1;
+                        } else if tk.is_punct(")") {
+                            p_d -= 1;
+                        } else if tk.is_punct("[") {
+                            b_d += 1;
+                        } else if tk.is_punct("]") {
+                            b_d -= 1;
+                        } else if tk.is_punct("{") {
+                            c_d += 1;
+                        } else if tk.is_punct("}") {
+                            c_d -= 1;
+                        } else if tk.is_punct("<") {
+                            a_d += 1;
+                        } else if tk.is_punct("<<") {
+                            a_d += 2;
+                        } else if tk.is_punct(">") {
+                            a_d = (a_d - 1).max(0);
+                        } else if tk.is_punct(">>") {
+                            a_d = (a_d - 2).max(0);
+                        } else if p_d == 0
+                            && b_d == 0
+                            && c_d == 0
+                            && a_d == 0
+                            && (tk.is_punct("=") || tk.is_punct(";"))
+                        {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    let class = classify_rust_type_root(
+                        &toks[j + 2..k],
+                        j + 2,
+                        type_names,
+                        generic_params,
+                        is_local_qual_ident,
+                    );
+                    let stmt_end = find_stmt_semicolon(toks, k, cur_block_end, end);
+                    let from = stmt_end.map(|s| s + 1).unwrap_or(cur_block_end);
+                    if class != DotRecvClass::Unknown && from < cur_block_end {
+                        out.bindings.push(ReceiverBinding {
+                            name: nm.to_string(),
+                            class,
+                            from,
+                            to: cur_block_end,
+                        });
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 클로저 `|name: Type| body` — 매개변수는 클로저 본문에만 가시다(#1120 nb-1).
+        if t.is_punct("|") && is_closure_param_open(toks, i, &closure_ctx) {
+            let pat_s = i + 1;
+            let mut m = pat_s;
+            let mut d = 0i32;
+            let mut close_bar = None;
+            while m < end {
+                if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
+                    d += 1;
+                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && toks[m].is_punct("|") {
+                    close_bar = Some(m);
+                    break;
+                } else if d == 0 && toks[m].is_punct(";") {
+                    break;
+                }
+                m += 1;
+            }
+            if let Some(cb) = close_bar {
+                let body_from = cb + 1;
+                let body_to =
+                    closure_visible_body_end(toks, i, body_from, cur_block_end, end, &closure_ctx);
+                record_param_receiver_bindings(
+                    toks,
+                    pat_s,
+                    cb,
+                    body_from,
+                    body_to,
+                    type_names,
+                    generic_params,
+                    is_local_qual_ident,
+                    &mut out.bindings,
+                );
+            }
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+    }
+    out
+}
+
+/// 점 호출 메서드 이름 `method_idx` 바로 앞 수신자를 단순 식별자(`self`/`name`, 괄호로
+/// 감싼 `(name)` 포함)일 때만, 수신 위치에서 가시한 가장 안쪽 바인딩으로 분류한다.
+/// 필드 체인·호출 결과·인덱스 수신자는 수신 식 타입을 모르므로 `Unknown` 이다.
+fn dot_receiver_class(
+    toks: &[RustTok<'_>],
+    method_idx: usize,
+    classes: &ReceiverClasses,
+) -> DotRecvClass {
+    if method_idx < 2 || !toks[method_idx - 1].is_punct(".") {
+        return DotRecvClass::Unknown;
+    }
+    let recv_idx = if toks[method_idx - 2].is_punct(")") {
+        // 괄호 수신자 `(e).len()`·`((e)).len()`(#1120 nb-1): 바깥 여는 괄호 앞이 호출·
+        // 매크로·인덱스 결과가 아니고, 중첩 괄호 쌍을 모두 벗긴 내부가 단순 식별자 하나일
+        // 때만 그 식별자를 수신자로 본다.
+        let find_matching_open = |close_idx: usize| -> Option<usize> {
+            let mut depth = 0i32;
+            let mut k = close_idx;
+            loop {
+                if toks[k].is_punct(")") {
+                    depth += 1;
+                } else if toks[k].is_punct("(") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(k);
+                    }
+                }
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+            None
+        };
+        let mut hi = method_idx - 2;
+        let Some(mut lo) = find_matching_open(hi) else {
+            return DotRecvClass::Unknown;
+        };
+        if lo > 0 {
+            let prev = &toks[lo - 1];
+            let prev_is_callable = (prev.kind == RustTokKind::Ident
+                && !is_rust_keyword(prev.text))
+                || prev.kind == RustTokKind::Literal
+                || matches!(prev.text, ")" | "]" | "?" | "!" | "." | "::");
+            if prev_is_callable {
+                return DotRecvClass::Unknown;
+            }
+        }
+        while lo + 2 < hi && toks[hi - 1].is_punct(")") {
+            match find_matching_open(hi - 1) {
+                Some(inner_lo) if inner_lo == lo + 1 => {
+                    lo = inner_lo;
+                    hi -= 1;
+                }
+                _ => return DotRecvClass::Unknown,
+            }
+        }
+        if lo + 2 != hi {
+            return DotRecvClass::Unknown;
+        }
+        lo + 1
+    } else {
+        if method_idx >= 3
+            && (toks[method_idx - 3].is_punct(".") || toks[method_idx - 3].is_punct("::"))
+        {
+            return DotRecvClass::Unknown;
+        }
+        method_idx - 2
+    };
+    let recv = &toks[recv_idx];
+    if recv.is_ident("self") {
+        return DotRecvClass::Local;
+    }
+    if recv.kind != RustTokKind::Ident || is_rust_keyword(recv.text) {
+        return DotRecvClass::Unknown;
+    }
+    // 중첩 `fn` 아이템 안에서는 바깥 바인딩이 캡처되지 않는다.
+    let innermost_fn_open = classes
+        .fn_bodies
+        .iter()
+        .filter(|(o, c)| *o < recv_idx && recv_idx < *c)
+        .map(|(o, _)| *o)
+        .max();
+    classes
+        .bindings
+        .iter()
+        .filter(|b| {
+            b.name == recv.text
+                && recv_idx >= b.from
+                && recv_idx < b.to
+                && innermost_fn_open.is_none_or(|o| b.from > o)
+        })
+        // 가장 늦게 시작하는(가장 안쪽) 바인딩이 이긴다. 동률이면 표식을 남기는
+        // External 을 우선해 과소무효화 방향으로 접지 않는다.
+        .max_by_key(|b| (b.from, b.class == DotRecvClass::External))
+        .map(|b| b.class)
+        .unwrap_or(DotRecvClass::Unknown)
+}
+
 /// 지정 함수들의 정규화 토큰에, 같은 파일 안에서 그 함수들이 (전이적으로) 호출·참조하는
 /// 헬퍼 정의(fn·macro_rules·const·static·type·struct·enum·union·trait)를 전부 포함한다
 /// (#1055 B3-3, #1060 BLK-2). 헬퍼만 바뀌고 지정 함수가 그대로인 변경이 서명을 회전시키지 못하면
@@ -2468,6 +5123,7 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
     }
 
     let mod_names = index_rust_mod_names(&toks);
+    let generic_params = index_rust_generic_params(&toks);
     let type_names: std::collections::BTreeSet<&str> = defs
         .iter()
         .filter(|d| matches!(d.kind, "struct" | "enum" | "union" | "trait" | "type"))
@@ -2606,12 +5262,22 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
         while let Some(def_idx) = queue.pop() {
             let (start, end, def_kind) =
                 (defs[def_idx].start, defs[def_idx].end, defs[def_idx].kind);
-            let (local_var_names, local_binding_positions) = if def_kind == "fn" {
-                collect_fn_local_bindings(&toks, start, end, &non_fn_def_names)
+            let (local_bindings, local_binding_positions, receiver_classes) = if def_kind == "fn" {
+                let (lb, lp) = collect_fn_local_bindings(&toks, start, end, &non_fn_def_names);
+                let rc = collect_receiver_type_classes(
+                    &toks,
+                    start,
+                    end,
+                    &type_names,
+                    &generic_params,
+                    &is_local_qual_ident,
+                );
+                (lb, lp, rc)
             } else {
                 (
+                    Vec::new(),
                     std::collections::BTreeSet::new(),
-                    std::collections::BTreeSet::new(),
+                    ReceiverClasses::default(),
                 )
             };
             let mut brace_depth = 0i32;
@@ -2906,6 +5572,12 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                     } else {
                         pending_dot_unresolved.remove(t.text);
                     }
+                    // #1116 nb-1: 수신 타입이 파일 밖 타입으로 명시된(`e: External`) 점 호출은
+                    // 같은 이름 로컬 메서드가 있어도 침묵 해소하지 않고 `unresolved:<name>` 표식을
+                    // 남긴다(로컬 메서드는 과잉무효화 방향으로 계속 포함하되 표식은 지우지 않는다).
+                    if dot_receiver_class(&toks, idx, &receiver_classes) == DotRecvClass::External {
+                        unresolved.insert(t.text.to_string());
+                    }
                 } else if is_callee && !prev_is_dot {
                     for (cand_idx, cand) in defs.iter().enumerate() {
                         if candidate_names.contains(&cand.name.as_str()) {
@@ -2926,7 +5598,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 } else if !is_callee && !prev_is_dot {
                     // plain 참조: 비-fn 정의 전부 + 지역 변수로 가려지지 않은 같은 파일 fn 정의
                     // (`Cb { f: helper }`, `if b { helper } else { other }`, `match { _ => helper }`, `helper as fn()` 등).
-                    let shadowed_by_local = local_var_names.contains(t.text);
+                    // 섀도 판정은 함수 전체 평탄 집합이 아니라 렉시컬 스코프(선언 이후~블록 끝)로 한정한다(#1060 B-2).
+                    let shadowed_by_local = local_bindings
+                        .iter()
+                        .any(|b| b.name == t.text && idx >= b.from && idx < b.to);
                     for (cand_idx, cand) in defs.iter().enumerate() {
                         if candidate_names.contains(&cand.name.as_str())
                             && (cand.kind != "fn" || !shadowed_by_local)
