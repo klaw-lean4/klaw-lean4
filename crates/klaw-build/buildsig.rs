@@ -1767,6 +1767,11 @@ struct UseAliasTarget {
     /// Rust `use` 아이템은 선언 위치와 무관하게 블록 전체에 호이스팅되며,
     /// 하위 인라인 `mod` 경계는 `use super::*;` / `use crate::*;` 등 재수입 없이는 넘지 않는다(#1060 B-1a, B-1b).
     scope: usize,
+    /// `#[cfg(...)]` / `#[cfg_attr(...)]` 가 붙은 `use` 가 도입한 별칭인지 여부.
+    /// cfg 조건이 꺼진 빌드에서는 이 별칭이 존재하지 않으므로 값 바인딩 확정·
+    /// plain 후보 억제의 근거로 쓰지 않는다(fail-closed, 과소무효화 0 우선).
+    /// 후보 이름 추적 자체는 유지해 cfg 가 켜진 빌드의 피호출 변경도 회전시킨다.
+    cfg_gated: bool,
 }
 
 #[derive(Default)]
@@ -1776,7 +1781,7 @@ struct RustUseIndex {
     /// `use EnumOrMod::*;` → 글롭 대상 이름 집합.
     globs: std::collections::BTreeSet<String>,
     /// `(도입 블록 scope, 글롭 경로 세그먼트 목록)` — 예: `mod a { use super::*; }` → `(mod_a_open, ["super"])`.
-    scoped_globs: Vec<(usize, Vec<String>)>,
+    scoped_globs: Vec<(usize, Vec<String>, bool)>,
 }
 
 fn parse_use_tree(
@@ -1786,6 +1791,7 @@ fn parse_use_tree(
     prefix: &[String],
     out: &mut RustUseIndex,
     scope: usize,
+    cfg_gated: bool,
 ) {
     // 최상위 `,` 로 분기들을 나눈다.
     let mut brace = 0i32;
@@ -1821,7 +1827,7 @@ fn parse_use_tree(
                     out.globs.insert(last.clone());
                 }
                 if !path.is_empty() {
-                    out.scoped_globs.push((scope, path.clone()));
+                    out.scoped_globs.push((scope, path.clone(), cfg_gated));
                 }
                 handled_sub = true;
                 break;
@@ -1840,7 +1846,7 @@ fn parse_use_tree(
                         }
                     }
                 }
-                parse_use_tree(toks, k + 1, close, &path, out, scope);
+                parse_use_tree(toks, k + 1, close, &path, out, scope, cfg_gated);
                 handled_sub = true;
                 break;
             }
@@ -1874,6 +1880,7 @@ fn parse_use_tree(
                                     target,
                                     roots: path.clone(),
                                     scope,
+                                    cfg_gated,
                                 });
                         }
                     }
@@ -1909,10 +1916,66 @@ fn parse_use_tree(
                     target,
                     roots: path,
                     scope,
+                    cfg_gated,
                 });
             }
         }
     }
+}
+
+/// `use` 토큰 바로 앞(가시성 `pub` / `pub(...)` 건너뜀)에 붙은 속성 중
+/// `#[cfg(...)]` / `#[cfg_attr(...)]` 가 있는지 본다. cfg 가 꺼진 빌드에서는
+/// 해당 `use` 자체가 사라지므로 별칭·글로브를 확정 근거로 쓰면 안 된다.
+fn use_is_cfg_gated(toks: &[RustTok<'_>], use_idx: usize) -> bool {
+    let mut j = use_idx;
+    // 가시성 건너뛰기: `pub use`, `pub(crate) use` 등.
+    if j >= 1 && toks[j - 1].is_punct(")") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct(")") {
+                depth += 1;
+            } else if toks[k].is_punct("(") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k >= 1 && toks[k - 1].is_ident("pub") {
+            j = k - 1;
+        }
+    } else if j >= 1 && toks[j - 1].is_ident("pub") {
+        j -= 1;
+    }
+    // 연속된 `#[...]` 속성 그룹을 거꾸로 훑는다.
+    while j >= 1 && toks[j - 1].is_punct("]") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct("]") {
+                depth += 1;
+            } else if toks[k].is_punct("[") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k == 0 || !toks[k - 1].is_punct("#") {
+            break;
+        }
+        if toks
+            .get(k + 1)
+            .is_some_and(|t| t.is_ident("cfg") || t.is_ident("cfg_attr"))
+        {
+            return true;
+        }
+        j = k - 1;
+    }
+    false
 }
 
 fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
@@ -1956,7 +2019,15 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 k += 1;
             }
             if k > tree_start {
-                parse_use_tree(toks, tree_start, k, &[], &mut out, scope);
+                parse_use_tree(
+                toks,
+                tree_start,
+                k,
+                &[],
+                &mut out,
+                scope,
+                use_is_cfg_gated(toks, i),
+            );
             }
             i = (k + 1).min(toks.len());
             continue;
@@ -2150,7 +2221,7 @@ fn resolve_inline_mod_path_inner(
             let mut glob_target = None;
             if !visited_aliases.contains(&(cur_mod, seg.clone())) {
                 visited_aliases.insert((cur_mod, seg.clone()));
-                for (g_scope, g_path) in &use_index.scoped_globs {
+                for (g_scope, g_path, _g_cfg) in &use_index.scoped_globs {
                     if *g_scope != cur_mod
                         && !(scope_mod(scopes, *g_scope) == cur_mod
                             && scope_chain_contains(scopes, origin_scope, *g_scope))
@@ -2198,7 +2269,7 @@ fn resolve_item_in_inline_mod<'a>(
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-    out: &mut Vec<(&'a UseAliasTarget, bool)>,
+    out: &mut Vec<(&'a UseAliasTarget, bool, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut std::collections::BTreeSet<(usize, bool)>,
 ) -> (bool, bool, bool, bool, bool) {
@@ -2212,7 +2283,8 @@ fn resolve_item_in_inline_mod<'a>(
     let mut found_val_free = false;
     let mut found_unresolvable_glob = false;
     let mut found_value_ctor = false;
-    let mut branch_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
+    let mut branch_targets: Vec<(&'a UseAliasTarget, bool, bool)> = Vec::new();
+    let mut found_cfg_glob = false;
 
     while let Some(m) = queue.pop_front() {
         let m_has_any_free = defs.iter().any(|d| {
@@ -2284,8 +2356,13 @@ fn resolve_item_in_inline_mod<'a>(
                 continue;
             }
         }
-        for (g_scope, g_path) in &use_index.scoped_globs {
+        for (g_scope, g_path, g_cfg) in &use_index.scoped_globs {
             if *g_scope == m {
+                if *g_cfg {
+                    // cfg 글로브가 들여온 이름은 cfg 가 꺼지면 존재하지 않으므로
+                    // 이 탐색에서 얻은 별칭 전부를 불확실로 표시한다(fail-closed).
+                    found_cfg_glob = true;
+                }
                 if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope) {
                     if visited_mods.insert(nm) {
                         queue.push_back(nm);
@@ -2299,8 +2376,8 @@ fn resolve_item_in_inline_mod<'a>(
 
     if matched_any {
         let mask_sup = allow_suppress && !found_local_free && !found_unresolvable_glob;
-        for (bt, sup) in branch_targets {
-            out.push((bt, sup && mask_sup));
+        for (bt, sup, cfg_uncertain) in branch_targets {
+            out.push((bt, sup && mask_sup, cfg_uncertain || found_cfg_glob));
         }
     }
 
@@ -2320,14 +2397,14 @@ fn follow_reexported_alias<'a>(
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-    out: &mut Vec<(&'a UseAliasTarget, bool)>,
+    out: &mut Vec<(&'a UseAliasTarget, bool, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut std::collections::BTreeSet<(usize, bool)>,
 ) -> bool {
     let ut_ptr = std::ptr::from_ref(ut) as usize;
     if in_stack.contains(&ut_ptr) {
         // 순환 재수출이 있으면 침묵 과소무효화 대신 경로상의 모든 중간 별칭을 억제 불가(`false`) 후보로 남긴다(fail-closed, #1076 BLK-3).
-        out.push((ut, false));
+        out.push((ut, false, ut.cfg_gated));
         return true;
     }
     let key = (ut_ptr, allow_suppress);
@@ -2353,6 +2430,7 @@ fn follow_reexported_alias<'a>(
             )
         {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
+            let mut inner_targets: Vec<(&'a UseAliasTarget, bool, bool)> = Vec::new();
             let (matched, found_local_free, _, found_unres_glob, _) = resolve_item_in_inline_mod(
                 target_mod,
                 item_name,
@@ -2360,13 +2438,19 @@ fn follow_reexported_alias<'a>(
                 scopes,
                 use_index,
                 defs,
-                out,
+                &mut inner_targets,
                 in_stack,
                 done,
             );
+            // 이 별칭 자체가 cfg 게이트면 경유해 얻은 대상도 전부 불확실하다.
+            out.extend(
+                inner_targets
+                    .into_iter()
+                    .map(|(bt, sup, cfg_u)| (bt, sup, cfg_u || ut.cfg_gated)),
+            );
             if matched {
                 if found_local_free || found_unres_glob {
-                    out.push((ut, false));
+                    out.push((ut, false, ut.cfg_gated));
                 }
                 in_stack.remove(&ut_ptr);
                 if !found_unres_glob {
@@ -2374,7 +2458,7 @@ fn follow_reexported_alias<'a>(
                 }
                 return found_unres_glob;
             }
-            out.push((ut, allow_suppress && !found_unres_glob));
+            out.push((ut, allow_suppress && !found_unres_glob, ut.cfg_gated));
             in_stack.remove(&ut_ptr);
             if !found_unres_glob {
                 done.insert(key);
@@ -2383,7 +2467,7 @@ fn follow_reexported_alias<'a>(
         }
     }
 
-    out.push((ut, allow_suppress));
+    out.push((ut, allow_suppress, ut.cfg_gated));
     in_stack.remove(&ut_ptr);
     done.insert(key);
     false
@@ -2410,6 +2494,10 @@ fn alias_definitely_binds_value(
     use_index: &RustUseIndex,
     defs: &[RustDef],
 ) -> bool {
+    if ut.cfg_gated {
+        // cfg 가 꺼진 빌드에서는 별칭 자체가 없으므로 값 바인딩을 확정하지 않는다.
+        return false;
+    }
     if ut.roots.last().map(String::as_str) == Some("self") {
         // 모듈 별칭(`use ...::{self as x}`)은 값 이름공간을 바인딩하지 않는다.
         return false;
@@ -2505,14 +2593,18 @@ fn collect_active_use_targets<'a>(
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-) -> Vec<(&'a UseAliasTarget, bool)> {
-    let mut out: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
+) -> Vec<(&'a UseAliasTarget, bool, bool)> {
+    let mut out: Vec<(&'a UseAliasTarget, bool, bool)> = Vec::new();
     let mut in_stack: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut done: std::collections::BTreeSet<(usize, bool)> = std::collections::BTreeSet::new();
     let mut outer_allow_suppress = true;
     let mut cur_scope = scopes.enclosing_block[idx];
 
     loop {
+        // 불확실한 직접 별칭의 억제 마스킹은 같은 스코프 글로브 탐색이 끝난 뒤
+        // 바깥 스코프부터 적용한다. 같은 스코프 글로브가 들여온 확정 외부 값
+        // 별칭(허용목록)까지 마스킹하면 음성 대조(죽은 동명 fn 억제)가 깨진다.
+        let mut mask_outer_after_scope = false;
         let scope_any_free = defs.iter().any(|d| {
             d.owner_types.is_empty()
                 && d.owner_traits.is_empty()
@@ -2553,12 +2645,12 @@ fn collect_active_use_targets<'a>(
                 && !scope_targets.is_empty()
                 && scope_targets
                     .iter()
-                    .all(|(ut, _)| alias_is_type_only_or_uncertain(ut, scopes, use_index, defs))
+                    .all(|(ut, _, _)| alias_is_type_only_or_uncertain(ut, scopes, use_index, defs))
             {
-                for (bt, _) in scope_targets {
-                    out.push((bt, false));
+                for (bt, _, cfg_u) in scope_targets {
+                    out.push((bt, false, cfg_u));
                 }
-                outer_allow_suppress = false;
+                mask_outer_after_scope = true;
             } else {
                 out.extend(scope_targets);
                 return out;
@@ -2574,12 +2666,13 @@ fn collect_active_use_targets<'a>(
         let mut glob_val_free = false;
         let mut glob_unresolvable = false;
         let mut glob_value_ctor = false;
-        let mut glob_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
-        for (g_scope, g_path) in &use_index.scoped_globs {
+        let mut glob_targets: Vec<(&'a UseAliasTarget, bool, bool)> = Vec::new();
+        for (g_scope, g_path, g_cfg) in &use_index.scoped_globs {
             if *g_scope != cur_scope {
                 continue;
             }
             if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path, use_index, *g_scope) {
+                let mut one_glob_targets: Vec<(&'a UseAliasTarget, bool, bool)> = Vec::new();
                 let (m_hit, m_free, m_val_free, m_unres, m_value_ctor) = resolve_item_in_inline_mod(
                     tm,
                     ident,
@@ -2587,9 +2680,15 @@ fn collect_active_use_targets<'a>(
                     scopes,
                     use_index,
                     defs,
-                    &mut glob_targets,
+                    &mut one_glob_targets,
                     &mut in_stack,
                     &mut done,
+                );
+                // cfg 글로브가 들여온 별칭은 cfg 가 꺼지면 없으므로 불확실로 표시한다.
+                glob_targets.extend(
+                    one_glob_targets
+                        .into_iter()
+                        .map(|(bt, sup, cfg_u)| (bt, sup, cfg_u || *g_cfg)),
                 );
                 if m_hit {
                     glob_matched = true;
@@ -2612,20 +2711,25 @@ fn collect_active_use_targets<'a>(
         }
         if glob_matched {
             let mask_sup = outer_allow_suppress && !glob_local_free && !glob_unresolvable;
-            let resolved_glob_targets: Vec<(&'a UseAliasTarget, bool)> = glob_targets
+            let resolved_glob_targets: Vec<(&'a UseAliasTarget, bool, bool)> = glob_targets
                 .into_iter()
-                .map(|(bt, sup)| (bt, sup && mask_sup))
+                .map(|(bt, sup, cfg_u)| (bt, sup && mask_sup, cfg_u))
                 .collect();
-            if !glob_unresolvable && !glob_val_free && !glob_value_ctor {
+            if resolved_glob_targets.iter().any(|(_, _, cfg_u)| *cfg_u) {
+                // cfg 글로브 매칭은 확정으로 보지 않고 바깥 스코프 탐색을 계속한다.
+                // cfg 가 꺼진 빌드에서는 바깥 별칭·자유 정의가 실제 피호출자다.
+                out.extend(resolved_glob_targets);
+                outer_allow_suppress = false;
+            } else if !glob_unresolvable && !glob_val_free && !glob_value_ctor {
                 if resolved_glob_targets.is_empty() {
                     // 순수 타입 자유 정의만 매칭한 글로브는 값 이름공간을 가리지 않는다(#1087 BLK-1).
                     outer_allow_suppress = false;
                 } else if resolved_glob_targets
                     .iter()
-                    .all(|(ut, _)| alias_is_type_only_or_uncertain(ut, scopes, use_index, defs))
+                    .all(|(ut, _, _)| alias_is_type_only_or_uncertain(ut, scopes, use_index, defs))
                 {
-                    for (bt, _) in resolved_glob_targets {
-                        out.push((bt, false));
+                    for (bt, _, cfg_u) in resolved_glob_targets {
+                        out.push((bt, false, cfg_u));
                     }
                     outer_allow_suppress = false;
                 } else {
@@ -2638,6 +2742,9 @@ fn collect_active_use_targets<'a>(
             }
         }
         if glob_unresolvable {
+            outer_allow_suppress = false;
+        }
+        if mask_outer_after_scope {
             outer_allow_suppress = false;
         }
 
@@ -4049,9 +4156,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let mut has_external_use_alias = false;
                 let mut has_definite_value_alias = false;
                 let mut has_definite_suppress_alias = false;
+                let mut has_definite_external_suppress_alias = false;
                 let mut has_uncertain_alias = false;
                 if !prev_is_dot && !prev_is_colons {
-                    for (ut, allow_suppress) in collect_active_use_targets(
+                    for (ut, allow_suppress, cfg_uncertain) in collect_active_use_targets(
                         t.text,
                         idx,
                         &enclosing_block,
@@ -4067,14 +4175,19 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         // 끝에서 자유 정의를 찾으면 allow_suppress=false 로 돌아오므로
                         // ut_local 인 경우도 확정으로 본다. 외부 확정 별칭은 억제 허용
                         // (allow_suppress)인 경우에만 plain 후보를 뺀다.
-                        if alias_definitely_binds_value(
-                            ut,
-                            &enclosing_block,
-                            &use_index,
-                            &defs,
-                        ) {
+                        let definite = !cfg_uncertain
+                            && alias_definitely_binds_value(
+                                ut,
+                                &enclosing_block,
+                                &use_index,
+                                &defs,
+                            );
+                        if definite {
                             if allow_suppress {
                                 has_definite_suppress_alias = true;
+                                if is_known_external_value_path(&ut.roots) {
+                                    has_definite_external_suppress_alias = true;
+                                }
                             }
                             if allow_suppress || ut_local {
                                 has_definite_value_alias = true;
@@ -4088,12 +4201,15 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                             if !candidate_names.contains(&ut.target.as_str()) {
                                 candidate_names.push(ut.target.as_str());
                             }
-                        } else if allow_suppress {
+                        } else if allow_suppress && definite {
+                            // 불확실한 외부 별칭(허용목록 밖)은 plain 후보를 억제하지
+                            // 않는다(fail-closed). 확정 외부 값 별칭만 억제 근거다.
                             has_external_use_alias = true;
                         }
                     }
                     if !has_external_use_alias
-                        && !(has_definite_suppress_alias
+                        && !(has_definite_external_suppress_alias
+                            || (has_definite_suppress_alias && !has_uncertain_alias)
                             || (has_definite_value_alias && !has_uncertain_alias))
                         && !candidate_names.contains(&t.text)
                     {

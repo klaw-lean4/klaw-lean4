@@ -19659,6 +19659,113 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1135_cfg_gated_use_alias_not_definite_suppress() {
+        use super::buildsig;
+        // #1135 BLK-2: `#[cfg(...)] use` 별칭·글로브는 cfg 가 꺼진 빌드에서
+        // 존재하지 않으므로 확정·억제 근거로 쓰지 않는다(fail-closed).
+        // 후보 추적은 유지해 cfg 가 켜진 빌드의 피호출 변경도 회전시킨다.
+        let dir = mk_temp_dir("inv10_1135_cfg");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성: 실제 피호출(또는 cfg 켜짐 시 피호출) 본문 변경이 회전시켜야 한다.
+        let pos_pairs: [(&str, &str); 6] = [
+            // 1. BLK-2 원형: cfg 로컬 별칭이 실제 `fn helper` 를 가리지 않는다.
+            (
+                "#[cfg(any())] use crate::real::real_h as helper; pub mod real { pub fn real_h() -> u32 { 9 } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+                "#[cfg(any())] use crate::real::real_h as helper; pub mod real { pub fn real_h() -> u32 { 9 } } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 2. cfg 외부 허용목록 별칭도 죽은 동명 fn 억제 근거가 아니다.
+            (
+                "#[cfg(any())] use std::mem::size_of as helper; fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+                "#[cfg(any())] use std::mem::size_of as helper; fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 3. cfg 글로브가 들여온 외부 값 별칭도 바깥 fn 을 가리지 않는다.
+            (
+                "pub mod ext { pub use std::mem::size_of as helper; } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { #[cfg(any())] use crate::ext::*; helper() } }",
+                "pub mod ext { pub use std::mem::size_of as helper; } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { #[cfg(any())] use crate::ext::*; helper() } }",
+            ),
+            // 4. 중간 모듈의 cfg 재수출 별칭을 글로브로 재수입해도 바깥 fn 을 가리지 않는다.
+            (
+                "pub mod real { pub fn real_h() -> u32 { 9 } } pub mod a { #[cfg(any())] pub use crate::real::real_h as helper; } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub mod real { pub fn real_h() -> u32 { 9 } } pub mod a { #[cfg(any())] pub use crate::real::real_h as helper; } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 5. 중간 모듈의 cfg 글로브 재수출도 바깥 fn 을 가리지 않는다.
+            (
+                "pub fn real_h() -> u32 { 9 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[cfg(any())] pub use crate::real::*; } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 9 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[cfg(any())] pub use crate::real::*; } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 6. cfg 별칭 대상 자체의 변경도 후보 추적이 유지돼 회전한다(합집합).
+            (
+                "#[cfg(any())] use crate::real::real_h as helper; pub mod real { pub fn real_h() -> u32 { 9 } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+                "#[cfg(any())] use crate::real::real_h as helper; pub mod real { pub fn real_h() -> u32 { 10 } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "cfg-gated use must not hide true callee: {a}"
+            );
+        }
+
+        // 음성: 무관한 변경은 회전시키지 않고, cfg 없는 확정 별칭 억제는 유지된다.
+        let neg_pairs: [(&str, &str); 3] = [
+            // 1. cfg 별칭과 무관한 동명 아닌 fn 변경은 무시한다.
+            (
+                "#[cfg(any())] use crate::real::real_h as helper; pub mod real { pub fn real_h() -> u32 { 9 } } fn helper() -> u32 { 1 } #[allow(dead_code)] fn other() -> u32 { 99 } pub fn main_fn() -> u32 { helper() }",
+                "#[cfg(any())] use crate::real::real_h as helper; pub mod real { pub fn real_h() -> u32 { 9 } } fn helper() -> u32 { 1 } #[allow(dead_code)] fn other() -> u32 { 100 } pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 2. cfg 없는 로컬 확정 별칭은 죽은 동명 fn 을 계속 억제한다.
+            (
+                "pub mod real { pub fn real_h() -> u32 { 9 } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> u32 { use crate::real::real_h as helper; helper() }",
+                "pub mod real { pub fn real_h() -> u32 { 9 } } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> u32 { use crate::real::real_h as helper; helper() }",
+            ),
+            // 3. cfg 아닌 속성(`allow`)만 붙은 외부 확정 별칭도 억제를 유지한다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { #[allow(unused_imports)] use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { #[allow(unused_imports)] use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unrelated change / non-cfg definite alias must not rotate: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1087_blk1_blk2_uncertain_alias_and_mod_alias_glob() {
         use super::buildsig;
         // #1087 BLK-1/BLK-2 후속 대조. 전부 rustc 유효 Rust 입력이며 양성(회전)·
