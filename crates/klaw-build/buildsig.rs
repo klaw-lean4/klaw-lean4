@@ -10436,6 +10436,10 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
         matches!(s, "Self" | "self" | "super" | "crate")
             || mod_names.contains(s)
             || type_names.contains(s)
+            || use_index
+                .extern_crate_self_rebindings
+                .iter()
+                .any(|(_, _, name)| name == s)
     };
     let is_local_qual_ident = |s: &str| -> bool {
         if is_local_root(s) {
@@ -10790,12 +10794,22 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                             qualifier_is_local = false;
                         }
                         Some((leading_colon, segs)) => {
-                            let mut eff_segs = segs;
-                            if leading_colon {
-                                eff_segs[0] = "crate".to_string();
-                            }
                             let origin_scope = enclosing_block.enclosing_block[idx];
                             let viewer_mod = scope_mod(&enclosing_block, origin_scope);
+                            let eff_segs = rebase_extern_self_path(
+                                &enclosing_block,
+                                &use_index,
+                                origin_scope,
+                                leading_colon,
+                                &segs,
+                            )
+                            .unwrap_or_else(|| {
+                                let mut s = segs;
+                                if leading_colon {
+                                    s[0] = "crate".to_string();
+                                }
+                                s
+                            });
                             let (target_mods, path_truncated) = resolve_inline_mod_path(
                                 &enclosing_block,
                                 &use_index,
@@ -10848,7 +10862,16 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                         qual_expand_all = true;
                                     }
                                     for (ut, sup, cfg_u, vw) in hits {
-                                        if ut.leading_colon {
+                                        let ut_rebased = ut.leading_colon
+                                            && rebase_extern_self_path(
+                                                &enclosing_block,
+                                                &use_index,
+                                                ut.scope,
+                                                true,
+                                                &ut.roots,
+                                            )
+                                            .is_some();
+                                        if ut.leading_colon && !ut_rebased {
                                             if sup
                                                 && !cfg_u
                                                 && alias_definitely_binds_value(
@@ -10932,7 +10955,16 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                     use_index.aliases.get(seed.as_str())
                                 {
                                     for ut in targets {
-                                        if !ut.leading_colon {
+                                        let ut_self_rebased = !ut.leading_colon
+                                            || rebase_extern_self_path(
+                                                &enclosing_block,
+                                                &use_index,
+                                                ut.scope,
+                                                true,
+                                                &ut.roots,
+                                            )
+                                            .is_some();
+                                        if ut_self_rebased {
                                             if !candidate_names
                                                 .contains(&ut.target.as_str())
                                             {
@@ -10962,7 +10994,16 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                             &mut done,
                                         );
                                         for (hut, _, _, _) in hits {
-                                            if !hut.leading_colon {
+                                            let hut_self_rebased = !hut.leading_colon
+                                                || rebase_extern_self_path(
+                                                    &enclosing_block,
+                                                    &use_index,
+                                                    hut.scope,
+                                                    true,
+                                                    &hut.roots,
+                                                )
+                                                .is_some();
+                                            if hut_self_rebased {
                                                 if !candidate_names
                                                     .contains(&hut.target.as_str())
                                                 {
@@ -11033,50 +11074,63 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         while end > 0 && ut.roots[end - 1] == "self" {
                             end -= 1;
                         }
-                        let eff_ut = &ut.roots[..end];
+                        let raw_eff_ut = &ut.roots[..end];
+                        let rebased_eff_ut = rebase_extern_self_path(
+                            &enclosing_block,
+                            &use_index,
+                            ut.scope,
+                            ut.leading_colon,
+                            raw_eff_ut,
+                        );
+                        let eff_ut: &[String] = rebased_eff_ut.as_deref().unwrap_or(raw_eff_ut);
                         // 모듈 별칭 체인이 선행 `::` 외부 경로로만 이어지면
                         // 동명 로컬 정의가 있어도 로컬 별칭이 아니다(nb1, leading_colon 전파).
-                        let chain_leading = ut
-                            .qualifier
-                            .as_deref()
-                            .is_some_and(&name_is_leading_alias)
-                            || ut.roots.first().is_some_and(|r| name_is_leading_alias(r));
-                        let ut_local = !chain_leading && if ut.leading_colon {
-                            // `extern crate self as name;` 재결박(및 extern crate 바인딩)은
-                            // 외부 확정 없이 로컬 후보를 넓힌다(#1143 BLK-1).
-                            leading_colon_extern_crate_rebound(&use_index, &ut.roots)
-                        } else if eff_ut.is_empty() {
-                            ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
-                        } else if eff_ut.len() >= 2 {
-                            !resolve_inline_mod_path(
-                                &enclosing_block,
-                                &use_index,
-                                ut.scope,
-                                &eff_ut[..eff_ut.len() - 1],
-                            )
-                            .0
-                            .is_empty()
-                                || matches!(
-                                    eff_ut[0].as_str(),
-                                    "Self" | "self" | "super" | "crate"
-                                )
-                                || type_names.contains(eff_ut[eff_ut.len() - 2].as_str())
-                        } else {
-                            let vis_scopes = collect_visible_lexical_scopes(&enclosing_block, ut.scope);
-                            let viewer_mod = scope_mod(&enclosing_block, ut.scope);
-                            vis_scopes.iter().any(|&s| {
-                                scope_has_visible_child_inline_mod(
-                                    &enclosing_block,
-                                    s,
-                                    viewer_mod,
-                                    ut.target.as_str(),
-                                )
-                            }) || defs.iter().any(|d| {
-                                d.name == ut.target
-                                    && vis_scopes.contains(&enclosing_block.enclosing_block[d.start])
-                            }) || (!is_extern_prelude_crate(ut.target.as_str())
-                                && type_names.contains(ut.target.as_str()))
-                        };
+                        let chain_leading = rebased_eff_ut.is_none()
+                            && (ut
+                                .qualifier
+                                .as_deref()
+                                .is_some_and(&name_is_leading_alias)
+                                || ut.roots.first().is_some_and(|r| name_is_leading_alias(r)));
+                        let ut_local = !chain_leading
+                            && (rebased_eff_ut.is_some()
+                                || if ut.leading_colon {
+                                    // `extern crate self as name;` 재결박(및 extern crate 바인딩)은
+                                    // 외부 확정 없이 로컬 후보를 넓힌다(#1143 BLK-1).
+                                    leading_colon_extern_crate_rebound(&use_index, &ut.roots)
+                                } else if eff_ut.is_empty() {
+                                    ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
+                                } else if eff_ut.len() >= 2 {
+                                    !resolve_inline_mod_path(
+                                        &enclosing_block,
+                                        &use_index,
+                                        ut.scope,
+                                        &eff_ut[..eff_ut.len() - 1],
+                                    )
+                                    .0
+                                    .is_empty()
+                                        || matches!(
+                                            eff_ut[0].as_str(),
+                                            "Self" | "self" | "super" | "crate"
+                                        )
+                                        || type_names.contains(eff_ut[eff_ut.len() - 2].as_str())
+                                } else {
+                                    let vis_scopes =
+                                        collect_visible_lexical_scopes(&enclosing_block, ut.scope);
+                                    let viewer_mod = scope_mod(&enclosing_block, ut.scope);
+                                    vis_scopes.iter().any(|&s| {
+                                        scope_has_visible_child_inline_mod(
+                                            &enclosing_block,
+                                            s,
+                                            viewer_mod,
+                                            ut.target.as_str(),
+                                        )
+                                    }) || defs.iter().any(|d| {
+                                        d.name == ut.target
+                                            && vis_scopes
+                                                .contains(&enclosing_block.enclosing_block[d.start])
+                                    }) || (!is_extern_prelude_crate(ut.target.as_str())
+                                        && type_names.contains(ut.target.as_str()))
+                                });
                         // 값 바인딩이 증명된 별칭(로컬 이름 변경 재수출 포함, #1128 정밀도)이
                         // 이 이름을 바인딩하면 동명 자유 정의는 피호출자가 될 수 없으므로
                         // plain 후보를 넣지 않는다. 단 불확실 글로브에서 내려온
@@ -11164,7 +11218,16 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                     use_index.aliases.get(seed.as_str())
                                 {
                                     for ut in targets {
-                                        if !ut.leading_colon {
+                                        let ut_self_rebased = !ut.leading_colon
+                                            || rebase_extern_self_path(
+                                                &enclosing_block,
+                                                &use_index,
+                                                ut.scope,
+                                                true,
+                                                &ut.roots,
+                                            )
+                                            .is_some();
+                                        if ut_self_rebased {
                                             if !candidate_names
                                                 .contains(&ut.target.as_str())
                                             {
@@ -11194,7 +11257,16 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                             &mut done,
                                         );
                                         for (hut, _, _, _) in hits {
-                                            if !hut.leading_colon {
+                                            let hut_self_rebased = !hut.leading_colon
+                                                || rebase_extern_self_path(
+                                                    &enclosing_block,
+                                                    &use_index,
+                                                    hut.scope,
+                                                    true,
+                                                    &hut.roots,
+                                                )
+                                                .is_some();
+                                            if hut_self_rebased {
                                                 if !candidate_names
                                                     .contains(&hut.target.as_str())
                                                 {

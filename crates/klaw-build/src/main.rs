@@ -22797,6 +22797,114 @@ fn main() {
         assert_eq!(sa2, sb2, "validNB-1 NEG (non-root extern crate self as std) must not rotate");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn inv10_1151_two_segment_self_alias_and_qualified_calls() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1151_two_seg");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("r1151_2seg_{idx}.rs"));
+            let rmeta = dir.join(format!("libr1151_2seg_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2021", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let pos_pairs: [(&str, &str, &str); 9] = [
+            (
+                "direct_root_fn_from_inner",
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+            ),
+            (
+                "direct_root_fn_at_root",
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub fn main_fn() -> u32 { use myroot::deep as h; h() }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub fn main_fn() -> u32 { use myroot::deep as h; h() }",
+            ),
+            (
+                "root_pub_use_glob",
+                "extern crate self as myroot; pub mod sub { pub fn deep() -> u32 { 1 } } pub use sub::*; pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+                "extern crate self as myroot; pub mod sub { pub fn deep() -> u32 { 2 } } pub use sub::*; pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+            ),
+            (
+                "root_pub_use_rename",
+                "extern crate self as myroot; pub mod sub { pub fn real_fn() -> u32 { 1 } } pub use sub::real_fn as deep; pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+                "extern crate self as myroot; pub mod sub { pub fn real_fn() -> u32 { 2 } } pub use sub::real_fn as deep; pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+            ),
+            (
+                "leading_colon_root_pub_use_rename_via_self_reexport",
+                "extern crate self as myroot; pub mod sub { pub fn real_fn() -> u32 { 1 } } pub use ::myroot::sub::real_fn as deep; pub mod inner { pub fn main_fn() -> u32 { myroot::deep() } }",
+                "extern crate self as myroot; pub mod sub { pub fn real_fn() -> u32 { 2 } } pub use ::myroot::sub::real_fn as deep; pub mod inner { pub fn main_fn() -> u32 { myroot::deep() } }",
+            ),
+            (
+                "qual_call_root_pub_use_rename",
+                "extern crate self as myroot; pub mod sub { pub fn real_fn() -> u32 { 1 } } pub use sub::real_fn as deep; pub mod inner { pub fn main_fn() -> u32 { myroot::deep() } }",
+                "extern crate self as myroot; pub mod sub { pub fn real_fn() -> u32 { 2 } } pub use sub::real_fn as deep; pub mod inner { pub fn main_fn() -> u32 { myroot::deep() } }",
+            ),
+            (
+                "qual_call_direct_root_fn",
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod inner { pub fn main_fn() -> u32 { myroot::deep() } }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod inner { pub fn main_fn() -> u32 { myroot::deep() } }",
+            ),
+            (
+                "nested_mod_rebind_two_seg",
+                "pub fn deep() -> u32 { 1 } pub mod inner { pub extern crate self as myroot; pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+                "pub fn deep() -> u32 { 2 } pub mod inner { pub extern crate self as myroot; pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+            ),
+            (
+                "nested_mod_rebind_qual_call",
+                "pub mod sub { pub fn real_fn() -> u32 { 1 } } pub use sub::real_fn as deep; pub mod inner { pub extern crate self as myroot; } pub fn main_fn() -> u32 { inner::myroot::deep() }",
+                "pub mod sub { pub fn real_fn() -> u32 { 2 } } pub use sub::real_fn as deep; pub mod inner { pub extern crate self as myroot; } pub fn main_fn() -> u32 { inner::myroot::deep() }",
+            ),
+        ];
+        let mut idx = 0usize;
+        for (name, a, b) in pos_pairs {
+            assert_valid_rust(idx, a);
+            assert_valid_rust(idx + 1, b);
+            idx += 2;
+            let sa = buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap();
+            let sb = buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap();
+            assert_ne!(
+                sa, sb,
+                "#1151 2-segment / qualified self-alias POS ({name}) must rotate:\nsa={sa}\nsb={sb}"
+            );
+        }
+        // NEG 1: real external crate alias (`extern crate std as myroot; use myroot::mem as m;`) must not rotate on unrelated fn.
+        let neg_ext_use = (
+            "extern crate std as myroot; pub fn size_of() -> usize { 1 } pub fn main_fn() -> usize { use myroot::mem::size_of as h; h::<u32>() }",
+            "extern crate std as myroot; pub fn size_of() -> usize { 2 } pub fn main_fn() -> usize { use myroot::mem::size_of as h; h::<u32>() }",
+        );
+        assert_valid_rust(idx, neg_ext_use.0);
+        assert_valid_rust(idx + 1, neg_ext_use.1);
+        idx += 2;
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_ext_use.0, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_ext_use.1, &["main_fn"]).unwrap(),
+            "#1151 NEG: real external crate alias in use path must not rotate on same-named local fn"
+        );
+        // NEG 2: unrelated function change must not rotate 2-segment self-alias caller.
+        let neg_unrelated = (
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub fn unrelated() -> u32 { 10 } pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+            "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub fn unrelated() -> u32 { 20 } pub mod inner { pub fn main_fn() -> u32 { use myroot::deep as h; h() } }",
+        );
+        assert_valid_rust(idx, neg_unrelated.0);
+        assert_valid_rust(idx + 1, neg_unrelated.1);
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_unrelated.0, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_unrelated.1, &["main_fn"]).unwrap(),
+            "#1151 NEG: unrelated fn body change must not rotate 2-segment self-alias caller"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn inv10_1143_validnb2_no_duplicate_too_many_arguments_attrs() {
         let count_attr_in_prelude = |src: &str, fn_name: &str| {
