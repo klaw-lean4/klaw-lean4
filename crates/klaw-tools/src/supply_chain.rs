@@ -696,6 +696,79 @@ fn check_deny_toml(
                 errs.push(format!(
                     "deny.toml 최상위 점 표기({k})로 정책 섹션을 우회할 수 없음([섹션] 안에 선언)"
                 ));
+            } else {
+                errs.push(format!(
+                    "deny.toml 최상위에 허용되지 않은 미지 키 `{k}` 가 있음 (정책 약화·오타 fail-closed 차단, #1108)"
+                ));
+            }
+        }
+    }
+
+    for arr_sec in doc.array_counts.keys() {
+        errs.push(format!(
+            "deny.toml 에 허용되지 않은 배열 표제 `[[{arr_sec}]]` 가 있음 (인라인 ignore 표만 허용, #1108)"
+        ));
+    }
+
+    const ALLOWED_ADVISORIES_KEYS: &[&str] = &[
+        "db-path",
+        "db-urls",
+        "version",
+        "yanked",
+        "unmaintained",
+        "unsound",
+        "unused-ignored-advisory",
+        "ignore",
+        "disable-yank-checking",
+        "ignore-expiry",
+    ];
+    const ALLOWED_LICENSES_KEYS: &[&str] = &[
+        "unused-allowed-license",
+        "allow",
+        "confidence-threshold",
+    ];
+    const ALLOWED_BANS_KEYS: &[&str] = &[
+        "multiple-versions",
+        "wildcards",
+        "allow-wildcard-paths",
+        "highlight",
+    ];
+    const ALLOWED_SOURCES_KEYS: &[&str] = &[
+        "unknown-registry",
+        "unknown-git",
+        "required-git-spec",
+        "unused-allowed-source",
+        "allow-registry",
+        "allow-git",
+        "allow-org",
+    ];
+    for (sec, kvs) in &doc.sections {
+        if sec.is_empty() {
+            continue;
+        }
+        let allowed_keys: Option<&[&str]> = match sec.as_str() {
+            "advisories" => Some(ALLOWED_ADVISORIES_KEYS),
+            "licenses" => Some(ALLOWED_LICENSES_KEYS),
+            "bans" => Some(ALLOWED_BANS_KEYS),
+            "sources" => Some(ALLOWED_SOURCES_KEYS),
+            "sources.allow-org" => None,
+            _ => {
+                errs.push(format!(
+                    "deny.toml 에 허용되지 않은 섹션 `[{sec}]` 가 있음 (정책 약화·우회 fail-closed 차단, #1108)"
+                ));
+                continue;
+            }
+        };
+        if let Some(allowed) = allowed_keys {
+            for k in kvs.keys() {
+                if sec == "sources" && k.starts_with("allow-org.") {
+                    continue;
+                }
+                if !allowed.contains(&k.as_str()) {
+                    errs.push(format!(
+                        "deny.toml [{sec}] 에 허용되지 않은 미지 키 `{k}` 가 있음 (정책 약화·오타 fail-closed 차단, #1108)"
+                    ));
+                }
             }
         }
     }
@@ -703,6 +776,29 @@ fn check_deny_toml(
     // 1. [advisories]
     if int_field(&doc, "advisories", "version") != Some(2) {
         errs.push("deny.toml [advisories] 에 version = 2 가 없음".to_string());
+    }
+    if let Some(adv_sec) = doc.sections.get("advisories") {
+        if let Some(v) = adv_sec.get("db-path") {
+            if val_str(v).map(str::trim).unwrap_or("").is_empty() {
+                errs.push("deny.toml [advisories] db-path 는 비어 있지 않은 문자열이어야 함".to_string());
+            }
+        }
+        if let Some(v) = adv_sec.get("db-urls") {
+            let valid_rustsec_only = match v {
+                TomlVal::Array(urls) if !urls.is_empty() => urls.iter().all(|u| {
+                    val_str(u)
+                        .map(normalize_url)
+                        .is_some_and(|nu| nu == "https://github.com/rustsec/advisory-db")
+                }),
+                _ => false,
+            };
+            if !valid_rustsec_only {
+                errs.push(
+                    "deny.toml [advisories] db-urls 는 공식 rustsec/advisory-db 만 허용됨 (임의 DB 교체 차단, #1108)"
+                        .to_string(),
+                );
+            }
+        }
     }
     if str_field(&doc, "advisories", "yanked") != Some("deny") {
         errs.push(
@@ -759,6 +855,13 @@ fn check_deny_toml(
                         ));
                         continue;
                     };
+                    for ik in tbl.keys() {
+                        if !["id", "expiry", "allow", "reason"].contains(&ik.as_str()) {
+                            errs.push(format!(
+                                "deny.toml [advisories] ignore[{idx}] 에 허용되지 않은 미지 키 `{ik}` 가 있음 (#1108)"
+                            ));
+                        }
+                    }
                     let id = tbl.get("id").and_then(val_str).unwrap_or("").trim();
                     if id.is_empty() || (!id.starts_with("RUSTSEC-") && !id.starts_with("GHSA-")) {
                         errs.push(format!(
@@ -872,6 +975,14 @@ fn check_deny_toml(
             "deny.toml [bans] multiple-versions 는 \"deny\" 또는 \"warn\" 이어야 함".to_string(),
         );
     }
+    if let Some(v) = doc.sections.get("bans").and_then(|s| s.get("highlight")) {
+        if !matches!(val_str(v), Some("all" | "lowest-version" | "simplest-path")) {
+            errs.push(
+                "deny.toml [bans] highlight 는 \"all\", \"lowest-version\", \"simplest-path\" 중 하나여야 함"
+                    .to_string(),
+            );
+        }
+    }
 
     // 4. [sources]
     if str_field(&doc, "sources", "unknown-registry") != Some("deny") {
@@ -924,7 +1035,7 @@ fn check_deny_toml(
         .get("sources")
         .and_then(|s| s.get("allow-registry"))
     {
-        Some(TomlVal::Array(items)) if !items.is_empty() => {
+        Some(TomlVal::Array(items)) => {
             for item in items {
                 match val_str(item).map(normalize_url) {
                     Some(u) if !u.is_empty() => {
@@ -938,8 +1049,14 @@ fn check_deny_toml(
                     ),
                 }
             }
+            if !lock_exists && items.is_empty() {
+                errs.push(
+                    "Cargo.lock 이 없을 때 deny.toml [sources] 에 비어 있지 않은 allow-registry 가 없음"
+                        .to_string(),
+                );
+            }
         }
-        _ => errs.push("deny.toml [sources] 에 비어 있지 않은 allow-registry 가 없음".to_string()),
+        _ => errs.push("deny.toml [sources] 에 allow-registry 배열이 없음".to_string()),
     }
 
     let mut allow_gits: BTreeSet<String> = BTreeSet::new();
@@ -991,13 +1108,11 @@ fn check_deny_toml(
                 ));
             }
         }
-        if !lock_registries.is_empty() {
-            for ar in &allow_registries {
-                if !lock_registries.contains(ar) {
-                    errs.push(format!(
-                        "deny.toml [sources] allow-registry 에 Cargo.lock 미사용 출처 {ar} 가 남아 있음"
-                    ));
-                }
+        for ar in &allow_registries {
+            if !lock_registries.contains(ar) {
+                errs.push(format!(
+                    "deny.toml [sources] allow-registry 에 Cargo.lock 미사용 출처 {ar} 가 남아 있음"
+                ));
             }
         }
         for gu in &lock_gits {
@@ -2145,6 +2260,147 @@ mod tests {
         assert_eq!(
             check_root_with_today(&tree.root, Some(on_time)),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn inv10_issue1108_nb1_nb2_deny_toml_unknown_keys_and_allow_registry_symmetry() {
+        let tree = valid_tree("deny1108_nb1_nb2");
+        let base_deny = deny_toml();
+        let on_time = NaiveDate::from_ymd_opt(2027, 3, 21).unwrap();
+
+        // 양성 1(nb-1): 허용된 섹션·키로만 구성된 정상 deny.toml 은 통과한다.
+        assert_eq!(
+            check_root_with_today(&tree.root, Some(on_time)),
+            Vec::<String>::new()
+        );
+
+        // 음성 1(nb-1): 정책을 약화시킬 수 있는 미지 키·미지 섹션·배열 표제·비공식 db-urls·ignore 미지 필드를 모두 fail-closed 거부한다.
+        for (mutated, needles) in [
+            (
+                base_deny.replace(
+                    "yanked = \"deny\"",
+                    "yanked = \"deny\"\nseverity-threshold = \"Critical\"",
+                ),
+                vec!["[advisories]", "severity-threshold", "허용되지 않은 미지 키"],
+            ),
+            (
+                base_deny.replace(
+                    "db-urls = [\"https://github.com/rustsec/advisory-db.git\"]",
+                    "db-urls = [\"https://example.invalid/empty-advisory-db.git\"]",
+                ),
+                vec!["db-urls", "rustsec/advisory-db"],
+            ),
+            (
+                base_deny.replace(
+                    "wildcards = \"deny\"",
+                    "wildcards = \"deny\"\nskip = [{ name = \"quick-xml\" }]",
+                ),
+                vec!["[bans]", "skip", "허용되지 않은 미지 키"],
+            ),
+            (
+                base_deny.replace(
+                    "wildcards = \"deny\"",
+                    "wildcards = \"deny\"\nskip-tree = [{ name = \"quick-xml\" }]",
+                ),
+                vec!["[bans]", "skip-tree", "허용되지 않은 미지 키"],
+            ),
+            (
+                base_deny.replace(
+                    "confidence-threshold = 0.8",
+                    "confidence-threshold = 0.8\nexceptions = [{ allow = [\"GPL-3.0\"], name = \"foo\" }]",
+                ),
+                vec!["[licenses]", "exceptions", "허용되지 않은 미지 키"],
+            ),
+            (
+                format!("{base_deny}\n[graph]\nexclude = [\"quick-xml\"]\n"),
+                vec!["[graph]", "허용되지 않은 섹션"],
+            ),
+            (
+                format!("top-unknown = true\n{base_deny}"),
+                vec!["top-unknown", "최상위에 허용되지 않은 미지 키"],
+            ),
+            (
+                format!("{base_deny}\n[[bans.deny]]\nname = \"openssl\"\n"),
+                vec!["[[bans.deny]]", "허용되지 않은 배열 표제"],
+            ),
+            (
+                base_deny.replace(
+                    "reason = \"fixture test advisory\" }",
+                    "reason = \"fixture test advisory\", extra = \"bypass\" }",
+                ),
+                vec!["ignore[0]", "extra", "허용되지 않은 미지 키"],
+            ),
+        ] {
+            write(&tree.root, "deny.toml", &mutated);
+            let errs = check_root_with_today(&tree.root, Some(on_time));
+            assert!(
+                has_err(&errs, &needles),
+                "기대 오류 {needles:?} 누락: {errs:?}"
+            );
+        }
+
+        // 음성 2(nb-2): Cargo.lock 에 registry+ 출처가 0건(git/path 전용)일 때도 미사용 allow-registry 가 남아 있으면 거부한다(1:1 대칭).
+        let git_only_root = format!(
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n\
+             [workspace.dependencies]\n\
+             klaw-xml = {{ git = \"{GIT_URL}\", tag = \"v0.1.0\" }}\n\n\
+             [profile.release]\noverflow-checks = true\ndebug-assertions = true\n"
+        );
+        let git_only_lock = format!(
+            "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"b\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n\
+             source = \"git+{GIT_URL}?tag=v0.1.0#{GIT_SHA}\"\n"
+        );
+        write(&tree.root, "Cargo.toml", &git_only_root);
+        write(
+            &tree.root,
+            "crates/a/Cargo.toml",
+            &member_manifest("a", "klaw-xml.workspace = true\n"),
+        );
+        write(
+            &tree.root,
+            "crates/b/Cargo.toml",
+            &member_manifest("b", "klaw-xml.workspace = true\n"),
+        );
+        write(&tree.root, "Cargo.lock", &git_only_lock);
+        write(&tree.root, "deny.toml", &base_deny);
+        let errs = check_root_with_today(&tree.root, Some(on_time));
+        assert!(
+            has_err(
+                &errs,
+                &[
+                    "allow-registry",
+                    "미사용 출처",
+                    "https://github.com/rust-lang/crates.io-index"
+                ]
+            ),
+            "Cargo.lock 레지스트리 0건일 때 미사용 allow-registry 를 잡아야 한다: {errs:?}"
+        );
+
+        // 양성 2(nb-2): 레지스트리 출처가 0건인 워크스페이스에서 allow-registry = [] 로 1:1 정합을 맞추면 통과한다.
+        let git_only_deny = base_deny.replace(
+            "allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]",
+            "allow-registry = []",
+        );
+        write(&tree.root, "deny.toml", &git_only_deny);
+        assert_eq!(
+            check_root_with_today(&tree.root, Some(on_time)),
+            Vec::<String>::new()
+        );
+
+        // 음성 3(nb-2): 반대로 Cargo.lock 에 crates.io 레지스트리 패키지가 있는데 allow-registry = [] 면 거부한다.
+        write(&tree.root, "Cargo.toml", &root_manifest());
+        let std_deps =
+            "klaw-xml.workspace = true\nserde_json.workspace = true\nregex.workspace = true\n";
+        write(&tree.root, "crates/a/Cargo.toml", &member_manifest("a", std_deps));
+        write(&tree.root, "crates/b/Cargo.toml", &member_manifest("b", std_deps));
+        write(&tree.root, "Cargo.lock", &lockfile());
+        let errs = check_root_with_today(&tree.root, Some(on_time));
+        assert!(
+            has_err(&errs, &["Cargo.lock 레지스트리 출처", "allow-registry 에 없음"]),
+            "Cargo.lock 레지스트리 사용 중 allow-registry = [] 를 잡아야 한다: {errs:?}"
         );
     }
 }
