@@ -18856,7 +18856,7 @@ fn main() {
         };
 
         // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 28] = [
+        let pos_pairs: [(&str, &str); 30] = [
             // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
@@ -18997,6 +18997,18 @@ fn main() {
                 "pub fn real_h() -> u32 { 1 } pub mod a { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::a as m; use m::*; helper() }",
                 "pub fn real_h() -> u32 { 2 } pub mod a { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { use crate::a as m; use m::*; helper() }",
             ),
+            // 29. #1125 재검증 B BLK-1: 타입 전용 글로브와 해석 불가 글로브(`std::mem::*`)가
+            // 같은 안쪽 스코프에 공존해도 바깥 이름 변경 별칭(`real_h as helper`) 탐색을 멈추지 않는다.
+            (
+                "pub fn real_h() -> u32 { 1 } use real_h as helper; pub mod a { pub type helper = u32; } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } use real_h as helper; pub mod a { pub type helper = u32; } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }",
+            ),
+            // 30. #1125 재검증 B BLK-1 모듈 경유 변형: 해석 불가 글로브 재수출(`pub use std::mem::*;`)을
+            // 품은 모듈의 타입 전용 글로브 수입도 바깥 이름 변경 별칭 탐색을 멈추지 않는다.
+            (
+                "pub fn real_h() -> u32 { 1 } use real_h as helper; pub mod a { pub type helper = u32; #[allow(unused_imports)] pub use std::mem::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "pub fn real_h() -> u32 { 2 } use real_h as helper; pub mod a { pub type helper = u32; #[allow(unused_imports)] pub use std::mem::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -19120,6 +19132,27 @@ fn main() {
             "type alias plus glob external value alias must shadow dead local fn helper"
         );
 
+        // #1125 재검증 B BLK-1 음성 대조: 안쪽 글로브가 값 `helper` 를 실제로 들여오면
+        // 해석 불가 글로브가 공존해도 바깥 이름 변경 별칭(`real_h`) 변경에 회전하지 않고,
+        // 실제 피호출(`a::helper`) 변경에는 회전한다.
+        let glob_val_neg_a = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }";
+        let glob_val_neg_b = "pub fn real_h() -> u32 { 2 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 10 } } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }";
+        let glob_val_pos_b = "pub fn real_h() -> u32 { 1 } #[allow(unused_imports)] use real_h as helper; pub mod a { pub fn helper() -> u32 { 20 } } pub fn main_fn() -> u32 { { use crate::a::*; #[allow(unused_imports)] use std::mem::*; helper() } }";
+        assert_valid_rust(snippet_idx, glob_val_neg_a);
+        assert_valid_rust(snippet_idx + 1, glob_val_neg_b);
+        assert_valid_rust(snippet_idx + 2, glob_val_pos_b);
+        snippet_idx += 3;
+        assert_eq!(
+            buildsig::extract_fn_normalized(glob_val_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(glob_val_neg_b, &["main_fn"]).unwrap(),
+            "value-binding glob plus unresolvable glob must shadow outer renamed alias"
+        );
+        assert_ne!(
+            buildsig::extract_fn_normalized(glob_val_neg_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(glob_val_pos_b, &["main_fn"]).unwrap(),
+            "value-binding glob callee change must rotate despite unresolvable glob"
+        );
+
         // #1125 NB-1: 재귀 상한(256) 아래 긴 체인은 끝까지 추적하고, 상한 초과 체인은
         // 스택 오버플로 없이 fail-closed(억제 불가 후보 보존)로 종료한다.
         let make_chain = |n: usize, real_body: u32, dead_body: u32| -> String {
@@ -19157,6 +19190,50 @@ fn main() {
             buildsig::extract_fn_normalized(&chain600_a, &["main_fn"]).unwrap(),
             buildsig::extract_fn_normalized(&chain600_b, &["main_fn"]).unwrap(),
             "over-cap reexport chain must terminate fail-closed and keep local candidates"
+        );
+        // #1125 재검증 A NB-1: 상한 초과 시 죽은 동명 후보만 남기는 것으로는 부족하다.
+        // 이름이 바뀐 실제 피호출(`real_h`) 변경도 과잉무효화 방향으로 회전해야 한다.
+        let chain600_real_b = make_chain(600, 2, 1);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&chain600_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&chain600_real_b, &["main_fn"]).unwrap(),
+            "over-cap renamed reexport chain must rotate on real callee change (fail-closed over-invalidation)"
+        );
+        // #1125 재검증 A NB-1 모듈 별칭 변형: 모듈 별칭 체인이 상한을 넘어도
+        // 글로브 경유 이름 변경 실제 피호출 변경이 회전해야 한다.
+        let make_mod_alias_chain = |n: usize, real_body: u32| -> String {
+            let mut code = format!(
+                "pub fn real_h() -> u32 {{ {real_body} }} pub mod leaf {{ pub use crate::real_h as helper; }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=n {
+                code.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            code.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use crate::m{n}::next::*; helper() }}"
+            ));
+            code
+        };
+        // 모듈 별칭 체인 패턴의 유효성은 10단으로 rustc 검증한다. 100단 이상은
+        // rustc 이름 해소 자체가 병적으로 느려져(실측 160초 초과) 검증 대상에서
+        // 제외하고 추출 회전만 고정한다(600단 재수출 체인과 같은 취급).
+        assert_valid_rust(snippet_idx, &make_mod_alias_chain(10, 1));
+        snippet_idx += 1;
+        let mod_chain100_a = make_mod_alias_chain(100, 1);
+        let mod_chain100_b = make_mod_alias_chain(100, 2);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&mod_chain100_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&mod_chain100_b, &["main_fn"]).unwrap(),
+            "100-deep module alias glob below recursion cap must track real callee"
+        );
+        let mod_chain300_a = make_mod_alias_chain(300, 1);
+        let mod_chain300_b = make_mod_alias_chain(300, 2);
+        assert_ne!(
+            buildsig::extract_fn_normalized(&mod_chain300_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&mod_chain300_b, &["main_fn"]).unwrap(),
+            "over-cap module alias glob must rotate on real callee change (fail-closed over-invalidation)"
         );
         let _ = snippet_idx;
 

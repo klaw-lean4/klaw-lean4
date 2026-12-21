@@ -2045,22 +2045,29 @@ fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, target_sc
 /// 들여온 모듈 별칭도 따라간다(#1125 BLK-2). `origin_scope` 는 경로가 쓰인 블록으로,
 /// 블록 로컬 별칭은 그 체인에서 보일 때만 쓰고 형제 블록 별칭은 끌어오지 않는다.
 /// 해소 실패는 호출자가 해석 불가 글로브로 fail-closed 처리한다.
+/// 반환값 둘째는 재귀 상한(256) 절단으로 해소에 실패했는지 여부다. 상한 절단은
+/// 실제 대상을 알 수 없으므로 호출자가 과잉무효화로 떨어뜨려야 하며, 단순 외부
+/// 경로 해소 실패와 구분한다(#1125 재검증 A NB-1). 다른 후보로 해소에 성공하면
+/// 탐색 중 상한에 닿았더라도 절단으로 보고하지 않는다.
 fn resolve_inline_mod_path(
     scopes: &RustBlockScopes,
     from_mod: usize,
     segs: &[String],
     use_index: &RustUseIndex,
     origin_scope: usize,
-) -> Option<usize> {
+) -> (Option<usize>, bool) {
     let mut visited: std::collections::BTreeSet<(usize, String)> = std::collections::BTreeSet::new();
-    resolve_inline_mod_path_inner(
+    let mut cap_hit = false;
+    let resolved = resolve_inline_mod_path_inner(
         scopes,
         from_mod,
         segs,
         use_index,
         origin_scope,
         &mut visited,
-    )
+        &mut cap_hit,
+    );
+    (resolved, resolved.is_none() && cap_hit)
 }
 
 fn resolve_inline_mod_path_inner(
@@ -2070,12 +2077,21 @@ fn resolve_inline_mod_path_inner(
     use_index: &RustUseIndex,
     origin_scope: usize,
     visited: &mut std::collections::BTreeSet<(usize, String)>,
+    cap_hit: &mut bool,
 ) -> Option<usize> {
     if segs.is_empty() {
         return Some(from_mod);
     }
-    // 별칭 체인이 비정상적으로 길면 스택 오버플로 대신 해석 불가로 떨어뜨린다(NB-1).
+    if *cap_hit {
+        // 이미 상한 절단이 확정된 해소에서는 후보·글로브 폴백을 더 탐색하지 않는다.
+        // 절단 뒤 폴백 재탐색은 깊이에 대해 지수적으로 번질 수 있고, 어차피
+        // 호출자가 과잉무효화로 떨어뜨리므로 정밀도 손실도 그 방향뿐이다.
+        return None;
+    }
+    // 별칭 체인이 비정상적으로 길면 스택 오버플로 대신 상한 절단으로 표시하고
+    // 해석 불가로 떨어뜨린다(NB-1). 절단 여부는 호출자가 과잉무효화에 쓴다.
     if visited.len() >= 256 {
+        *cap_hit = true;
         return None;
     }
     let mut cur_mod = from_mod;
@@ -2134,6 +2150,7 @@ fn resolve_inline_mod_path_inner(
                             use_index,
                             cand.scope,
                             visited,
+                            cap_hit,
                         )
                     };
                     if let Some(target) = resolved {
@@ -2163,6 +2180,7 @@ fn resolve_inline_mod_path_inner(
                     use_index,
                     *g_scope,
                     visited,
+                    cap_hit,
                 ) else {
                     continue;
                 };
@@ -2173,6 +2191,7 @@ fn resolve_inline_mod_path_inner(
                     use_index,
                     gm,
                     visited,
+                    cap_hit,
                 ) {
                     glob_target = Some(target);
                     break;
@@ -2187,7 +2206,7 @@ fn resolve_inline_mod_path_inner(
 
 /// 인라인 모듈 `start_mod` 가(직접 또는 `pub use ...::*;` 글로브 재수출 체인을 거쳐)
 /// 이름 `item_name` 으로 노출하는 별칭·자유 정의를 탐색한다(#1076 BLK-1, BLK-2, BLK-3).
-/// 반환값: `(매칭 존재 여부, 자유 정의 존재 여부, 값 이름공간 자유 정의 존재 여부, 해석 불가 글로브/순환 존재 여부)`.
+/// 반환값: `(매칭 존재 여부, 자유 정의 존재 여부, 값 이름공간 자유 정의 존재 여부, 해석 불가 글로브/순환 존재 여부, 상한/순환 절단 존재 여부)`.
 #[allow(clippy::too_many_arguments)]
 fn resolve_item_in_inline_mod<'a>(
     start_mod: usize,
@@ -2199,7 +2218,7 @@ fn resolve_item_in_inline_mod<'a>(
     out: &mut Vec<(&'a UseAliasTarget, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut std::collections::BTreeSet<(usize, bool)>,
-) -> (bool, bool, bool, bool) {
+) -> (bool, bool, bool, bool, bool) {
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     let mut visited_mods: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     visited_mods.insert(start_mod);
@@ -2209,6 +2228,7 @@ fn resolve_item_in_inline_mod<'a>(
     let mut found_local_free = false;
     let mut found_val_free = false;
     let mut found_unresolvable_glob = false;
+    let mut found_truncated = false;
     let mut branch_targets: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
 
     while let Some(m) = queue.pop_front() {
@@ -2240,7 +2260,7 @@ fn resolve_item_in_inline_mod<'a>(
                 found_val_free = true;
             }
             for next_ut in mod_aliases {
-                if follow_reexported_alias(
+                let (follow_unres, follow_truncated) = follow_reexported_alias(
                     next_ut,
                     allow_suppress && !m_has_any_free,
                     scopes,
@@ -2249,8 +2269,12 @@ fn resolve_item_in_inline_mod<'a>(
                     &mut branch_targets,
                     in_stack,
                     done,
-                ) {
+                );
+                if follow_unres {
                     found_unresolvable_glob = true;
+                }
+                if follow_truncated {
+                    found_truncated = true;
                 }
             }
             // 명시 별칭이 타입 이름공간 전용일 수 있어(타입 별칭·모듈 별칭 등)
@@ -2268,12 +2292,17 @@ fn resolve_item_in_inline_mod<'a>(
         }
         for (g_scope, g_path) in &use_index.scoped_globs {
             if *g_scope == m {
-                if let Some(nm) = resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope) {
+                let (nm_opt, cap_truncated) =
+                    resolve_inline_mod_path(scopes, m, g_path, use_index, *g_scope);
+                if let Some(nm) = nm_opt {
                     if visited_mods.insert(nm) {
                         queue.push_back(nm);
                     }
                 } else {
                     found_unresolvable_glob = true;
+                    if cap_truncated {
+                        found_truncated = true;
+                    }
                 }
             }
         }
@@ -2291,6 +2320,7 @@ fn resolve_item_in_inline_mod<'a>(
         found_local_free,
         found_val_free,
         found_unresolvable_glob,
+        found_truncated,
     )
 }
 
@@ -2304,23 +2334,25 @@ fn follow_reexported_alias<'a>(
     out: &mut Vec<(&'a UseAliasTarget, bool)>,
     in_stack: &mut std::collections::BTreeSet<usize>,
     done: &mut std::collections::BTreeSet<(usize, bool)>,
-) -> bool {
+) -> (bool, bool) {
     let ut_ptr = std::ptr::from_ref(ut) as usize;
     if in_stack.len() >= 256 {
         // 깊이 절단 제거(#1076 BLK-3) 뒤 재귀 상한이 없어 수천 단 재수출 체인에서
-        // 스택 오버플로로 죽을 수 있다. 상한 초과는 침묵 절단이 아니라 억제 불가
-        // 후보로 남기는 fail-closed 로 처리한다(#1125 NB-1).
+        // 스택 오버플로로 죽을 수 있다. 상한 초과 시 중간 별칭 후보만 남기면 이름이
+        // 바뀐 실제 피호출 변경이 회전하지 않으므로(#1125 재검증 A NB-1), 절단
+        // 신호를 올려 호출자가 로컬 정의 전량을 후보로 남기는 과잉무효화로
+        // 떨어뜨리게 한다(fail-closed).
         out.push((ut, false));
-        return true;
+        return (true, true);
     }
     if in_stack.contains(&ut_ptr) {
-        // 순환 재수출이 있으면 침묵 과소무효화 대신 경로상의 모든 중간 별칭을 억제 불가(`false`) 후보로 남긴다(fail-closed, #1076 BLK-3).
+        // 순환 재수출도 실제 대상을 알 수 없는 절단으로 취급해 과잉무효화로 떨어뜨린다(fail-closed, #1076 BLK-3).
         out.push((ut, false));
-        return true;
+        return (true, true);
     }
     let key = (ut_ptr, allow_suppress);
     if done.contains(&key) {
-        return false;
+        return (false, false);
     }
     in_stack.insert(ut_ptr);
 
@@ -2331,50 +2363,56 @@ fn follow_reexported_alias<'a>(
     };
     if effective_roots.len() >= 2 {
         let from_mod = scope_mod(scopes, ut.scope);
-        if let Some(target_mod) =
-            resolve_inline_mod_path(
-                scopes,
-                from_mod,
-                &effective_roots[..effective_roots.len() - 1],
-                use_index,
-                ut.scope,
-            )
-        {
+        let (target_mod_opt, cap_truncated) = resolve_inline_mod_path(
+            scopes,
+            from_mod,
+            &effective_roots[..effective_roots.len() - 1],
+            use_index,
+            ut.scope,
+        );
+        if let Some(target_mod) = target_mod_opt {
             let item_name = effective_roots[effective_roots.len() - 1].as_str();
-            let (matched, found_local_free, _, found_unres_glob) = resolve_item_in_inline_mod(
-                target_mod,
-                item_name,
-                allow_suppress,
-                scopes,
-                use_index,
-                defs,
-                out,
-                in_stack,
-                done,
-            );
+            let (matched, found_local_free, _, found_unres_glob, found_truncated) =
+                resolve_item_in_inline_mod(
+                    target_mod,
+                    item_name,
+                    allow_suppress,
+                    scopes,
+                    use_index,
+                    defs,
+                    out,
+                    in_stack,
+                    done,
+                );
             if matched {
-                if found_local_free || found_unres_glob {
+                if found_local_free || found_unres_glob || found_truncated {
                     out.push((ut, false));
                 }
                 in_stack.remove(&ut_ptr);
                 if !found_unres_glob {
                     done.insert(key);
                 }
-                return found_unres_glob;
+                return (found_unres_glob, found_truncated);
             }
             out.push((ut, allow_suppress && !found_unres_glob));
             in_stack.remove(&ut_ptr);
             if !found_unres_glob {
                 done.insert(key);
             }
-            return found_unres_glob;
+            return (found_unres_glob, found_truncated);
+        }
+        if cap_truncated {
+            // 모듈 별칭 체인 상한 절단: 실제 대상을 알 수 없어 과잉무효화로 떨어뜨린다.
+            out.push((ut, false));
+            in_stack.remove(&ut_ptr);
+            return (true, true);
         }
     }
 
     out.push((ut, allow_suppress));
     in_stack.remove(&ut_ptr);
     done.insert(key);
-    false
+    (false, false)
 }
 
 fn targets_are_only_local_pure_types(
@@ -2423,7 +2461,7 @@ fn alias_definitely_binds_value(
     if ut.roots.last().map(String::as_str) == Some("self") || ut.roots.len() < 2 {
         return false;
     }
-    if let Some(target_mod) = resolve_inline_mod_path(
+    if let (Some(target_mod), _) = resolve_inline_mod_path(
         scopes,
         scope_mod(scopes, ut.scope),
         &ut.roots[..ut.roots.len() - 1],
@@ -2497,8 +2535,11 @@ fn collect_active_use_targets<'a>(
     scopes: &RustBlockScopes,
     use_index: &'a RustUseIndex,
     defs: &[RustDef],
-) -> Vec<(&'a UseAliasTarget, bool)> {
+) -> (Vec<(&'a UseAliasTarget, bool)>, bool) {
     let mut out: Vec<(&'a UseAliasTarget, bool)> = Vec::new();
+    // 상한/순환 절단이 한 번이라도 일어나면 실제 피호출 이름을 알 수 없으므로
+    // 호출자가 로컬 정의 전량을 후보로 남긴다(과잉무효화, #1125 재검증 A NB-1).
+    let mut truncated = false;
     let mut in_stack: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut done: std::collections::BTreeSet<(usize, bool)> = std::collections::BTreeSet::new();
     let mut outer_allow_suppress = true;
@@ -2530,7 +2571,7 @@ fn collect_active_use_targets<'a>(
             let mut sub_done: std::collections::BTreeSet<(usize, bool)> =
                 std::collections::BTreeSet::new();
             for ut in direct_aliases {
-                follow_reexported_alias(
+                let (_, follow_truncated) = follow_reexported_alias(
                     ut,
                     allow_sup,
                     scopes,
@@ -2540,6 +2581,9 @@ fn collect_active_use_targets<'a>(
                     &mut in_stack,
                     &mut sub_done,
                 );
+                if follow_truncated {
+                    truncated = true;
+                }
             }
             if !scope_val_free
                 && !scope_targets.is_empty()
@@ -2554,10 +2598,10 @@ fn collect_active_use_targets<'a>(
                 outer_allow_suppress = false;
             } else {
                 out.extend(scope_targets);
-                return out;
+                return (out, truncated);
             }
         } else if scope_val_free {
-            return out;
+            return (out, truncated);
         } else if scope_any_free {
             outer_allow_suppress = false;
         }
@@ -2571,8 +2615,15 @@ fn collect_active_use_targets<'a>(
             if *g_scope != cur_scope {
                 continue;
             }
-            if let Some(tm) = resolve_inline_mod_path(scopes, scope_mod(scopes, *g_scope), g_path, use_index, *g_scope) {
-                let (m_hit, m_free, m_val_free, m_unres) = resolve_item_in_inline_mod(
+            let (tm_opt, cap_truncated) = resolve_inline_mod_path(
+                scopes,
+                scope_mod(scopes, *g_scope),
+                g_path,
+                use_index,
+                *g_scope,
+            );
+            if let Some(tm) = tm_opt {
+                let (m_hit, m_free, m_val_free, m_unres, m_truncated) = resolve_item_in_inline_mod(
                     tm,
                     ident,
                     outer_allow_suppress,
@@ -2595,8 +2646,14 @@ fn collect_active_use_targets<'a>(
                 if m_unres {
                     glob_unresolvable = true;
                 }
+                if m_truncated {
+                    truncated = true;
+                }
             } else {
                 glob_unresolvable = true;
+                if cap_truncated {
+                    truncated = true;
+                }
             }
         }
         if glob_matched {
@@ -2605,8 +2662,11 @@ fn collect_active_use_targets<'a>(
                 .into_iter()
                 .map(|(bt, sup)| (bt, sup && mask_sup))
                 .collect();
+            // 값 바인딩이 증명되지 않은 글로브 매칭(타입 전용 등)은 해석 불가 글로브가
+            // 공존해도 바깥 스코프 탐색을 계속한다(#1125 재검증 B BLK-1). 해석 불가
+            // 글로브가 실제로 값 이름을 들여오는 경우에도 바깥 후보를 함께 남기는
+            // 과잉무효화로 끝날 뿐, 실제 피호출을 놓치는 과소무효화는 생기지 않는다.
             if !glob_val_free
-                && !glob_unresolvable
                 && (targets_are_only_local_pure_types(&resolved_glob_targets, scopes, defs)
                     || resolved_glob_targets
                         .iter()
@@ -2618,7 +2678,7 @@ fn collect_active_use_targets<'a>(
                 outer_allow_suppress = false;
             } else {
                 out.extend(resolved_glob_targets);
-                return out;
+                return (out, truncated);
             }
         }
         if glob_unresolvable {
@@ -2631,7 +2691,7 @@ fn collect_active_use_targets<'a>(
         cur_scope = scopes.enclosing_block[cur_scope];
     }
 
-    out
+    (out, truncated)
 }
 
 /// 패턴 구간 `toks[pat_start..pat_end]` 에서 새로 도입되는 지역 변수 바인딩 이름과 그 선언 토큰
@@ -3916,13 +3976,14 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 let mut candidate_names: Vec<&str> = Vec::new();
                 let mut has_external_use_alias = false;
                 if !prev_is_dot && !prev_is_colons {
-                    for (ut, allow_suppress) in collect_active_use_targets(
+                    let (active_targets, truncated) = collect_active_use_targets(
                         t.text,
                         idx,
                         &enclosing_block,
                         &use_index,
                         &defs,
-                    ) {
+                    );
+                    for (ut, allow_suppress) in active_targets {
                         let ut_local = ut.qualifier.as_deref().is_none_or(&is_local_qual_ident)
                             || ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
                             || defs.iter().any(|d| d.name == ut.target);
@@ -3932,6 +3993,17 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                             }
                         } else if allow_suppress {
                             has_external_use_alias = true;
+                        }
+                    }
+                    if truncated {
+                        // 상한/순환 절단으로 실제 피호출 이름을 알 수 없으면 이름이
+                        // 바뀐 실제 대상 변경을 놓치지 않도록 로컬 정의 전량을
+                        // 후보로 남긴다(과잉무효화 fail-closed, #1125 재검증 A NB-1).
+                        has_external_use_alias = false;
+                        for d in &defs {
+                            if !candidate_names.contains(&d.name.as_str()) {
+                                candidate_names.push(d.name.as_str());
+                            }
                         }
                     }
                     if !has_external_use_alias && !candidate_names.contains(&t.text) {
