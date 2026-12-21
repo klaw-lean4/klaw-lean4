@@ -2063,8 +2063,13 @@ fn terminal_alias_definitely_binds_val(
     // 중간 구간 이름이 우연히 로컬 `mod` 이름과 겹친다는 이유로 외부 경로(`std::ffi::c_int` 등)를
     // 로컬로 오인하면, 스코프 무관 전역 `defs` 매칭이 무관한 동명 `fn`을 집어 값 바인딩으로
     // 오판해 과소무효화가 된다(#1087 ADV-B1).
+    let local_prefix_mod = if eff.len() >= 2 {
+        resolve_inline_mod_path(scopes, use_index, ut.scope, &eff[..eff.len() - 1])
+    } else {
+        None
+    };
     let rooted_locally = if eff.len() >= 2 {
-        resolve_inline_mod_path(scopes, use_index, ut.scope, &eff[..eff.len() - 1]).is_some()
+        local_prefix_mod.is_some()
     } else {
         ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
             || eff.first().is_some_and(|r| is_known_local_mod(r))
@@ -2081,7 +2086,14 @@ fn terminal_alias_definitely_binds_val(
         let all_val = defs
             .iter()
             .filter(|d| {
-                d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target
+                d.owner_types.is_empty()
+                    && d.owner_traits.is_empty()
+                    && d.name == ut.target
+                    // 접두부가 로컬 모듈로 해석됐으면 그 모듈 직속 정의만 대상의 근거가 된다.
+                    // 타 모듈 동명 `fn`을 집으면 매크로 생성 타입 전용 대상을 값 바인딩으로
+                    // 오판해 과소무효화가 된다.
+                    && local_prefix_mod
+                        .is_none_or(|m| scopes.enclosing_block[d.start] == m)
             })
             .all(|d| {
                 saw_def = true;
@@ -2089,6 +2101,14 @@ fn terminal_alias_definitely_binds_val(
             });
         if saw_def {
             return all_val;
+        }
+        if local_prefix_mod.is_some() {
+            // 접두부가 로컬 모듈(별칭 포함)로 확정됐는데 대상 정의를 찾지 못한 경우
+            // (예: 로컬 `std` 별칭 아래 매크로 생성 `trait size_of`)는 외부 경로가 아니다.
+            // 표준 라이브러리 값 함수 허용목록으로 폴스루하면 타입 전용 별칭이 값
+            // 바인딩으로 오인돼 같은 스코프 값 글로브 탐색이 단락된다. 미확정 대상은
+            // fail-closed(`false`)로 과잉 무효화를 감수한다.
+            return false;
         }
     }
     // 로컬 정의로 값 이름공간 바인딩을 증명하지 못한 경로는 원칙적으로 모호하다.
