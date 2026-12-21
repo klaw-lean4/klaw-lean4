@@ -4,6 +4,7 @@
 //!
 //! 사용법: `klaw-tools migrate-cache --build <OUT_DIR>`
 
+use klaw_pack::pickle::PV;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -266,14 +267,82 @@ fn sync_dir_best_effort(dir: &Path) {
 #[cfg(not(unix))]
 fn sync_dir_best_effort(_dir: &Path) {}
 
+/// 레거시 `_parse_cache.pkl` 의 문맥 캐시를 재파싱 없이 `parse_ctx_v2` 256-버킷 Pack으로 승격한다 (#1063).
+///
+/// klaw-build `stage_parse` 와 같은 변환을 쓴다: `pv_to_json` → `strip_dynamic_fields`
+/// (file·future 동적 필드 제거) → `std_line`. 버전이 다르면 `stream_entries` 가 None 을
+/// 돌려주므로 아무것도 쓰지 않고 실패한다(INV-03). 손상·빈 입력도 쓰기 전에 거부한다.
+/// 모든 항목을 먼저 수집한 뒤 한 번의 `put_batch` 로 넣고, 다시 읽어 바이트를 대조한다.
+fn migrate_ctx_pkl(pkl_path: &str, pack_dir: &str, ctx_ver: &str) -> Result<usize, String> {
+    use klaw_pack::{conv, parse_pack, pickle, pyjson};
+    use std::io::{Error as IoError, ErrorKind};
+    let bad = |m: String| IoError::new(ErrorKind::InvalidData, m);
+    let refs = pickle::scan(pkl_path).map_err(|e| format!("{pkl_path}: scan 실패: {e}"))?;
+    let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut n_entries = 0usize;
+    let seen = pickle::stream_entries(pkl_path, &refs, &|v| v == ctx_ver, &mut |k, v| {
+        n_entries += 1;
+        let PV::Str(ref sha) = k else {
+            return Err(bad("키가 문자열이 아닙니다".to_string()));
+        };
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad(format!("키가 64자리 16진수 sha256이 아닙니다: {sha}")));
+        }
+        let PV::Tuple(ref t) = v else {
+            return Err(bad(format!("{sha}: 값이 3-튜플이 아닙니다")));
+        };
+        if t.len() != 3 || matches!(t[2], PV::None) {
+            return Err(bad(format!("{sha}: (raw, skeleton, law) 3-튜플 형식이 아닙니다")));
+        }
+        let law = conv::pv_to_json(&t[2])
+            .map_err(|e| bad(format!("{sha}: pv_to_json 실패: {e}")))?;
+        let stripped = parse_pack::strip_dynamic_fields(&law);
+        batch.push((sha.clone(), pyjson::std_line(&stripped)));
+        Ok(())
+    });
+    match seen {
+        Err(e) => return Err(format!("{pkl_path}: stream_entries 실패: {e}")),
+        Ok(None) => {
+            return Err(format!("버전 불일치: {pkl_path} 의 버전이 {ctx_ver} 가 아닙니다"))
+        }
+        Ok(Some(ver)) if ver != ctx_ver => {
+            return Err(format!("버전 불일치: {pkl_path} 의 버전이 {ctx_ver} 가 아닙니다"))
+        }
+        Ok(Some(_)) => {}
+    }
+    if n_entries == 0 {
+        return Err(format!("{pkl_path}: 항목이 없습니다"));
+    }
+    let store = parse_pack::ParsePackStore::new(PathBuf::from(pack_dir));
+    let written = store
+        .put_batch(&batch)
+        .map_err(|e| format!("{pack_dir}: put_batch 실패: {e}"))?;
+    // 재실행 시 이미 같은 바이트로 있는 키는 put_batch가 건너뛰어 0건을 돌려줄 수 있다.
+    // 최종 판정은 아래 read-back 검증이 맡는다.
+    if written > batch.len() {
+        return Err(format!("put_batch가 {written}건을 썼습니다 (기대 최대 {})", batch.len()));
+    }
+    for (sha, bytes) in &batch {
+        match store.get(sha) {
+            Some(got) if &got == bytes => {}
+            _ => return Err(format!("{sha}: 승격 후 다시 읽은 바이트가 다릅니다")),
+        }
+    }
+    Ok(batch.len())
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.first().map(String::as_str) == Some("-h")
         || args.first().map(String::as_str) == Some("--help")
     {
-        println!("usage: klaw-tools migrate-cache --build <OUT_DIR>");
+        println!("usage: klaw-tools migrate-cache [--build <OUT_DIR>] [--ctx-pkl <FILE> --ctx-pack <DIR> --ctx-ver <VER>]");
         return if args.len() == 1 { 0 } else { 2 };
     }
+    const USAGE: &str = "usage: klaw-tools migrate-cache [--build <OUT_DIR>] [--ctx-pkl <FILE> --ctx-pack <DIR> --ctx-ver <VER>]";
     let mut build_dir: Option<&str> = None;
+    let mut ctx_pkl: Option<&str> = None;
+    let mut ctx_pack: Option<&str> = None;
+    let mut ctx_ver: Option<&str> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -285,14 +354,58 @@ pub fn run(args: &[String]) -> i32 {
                 build_dir = Some(&args[i + 1]);
                 i += 2;
             }
+            "--ctx-pkl" if i + 1 < args.len() => {
+                if ctx_pkl.is_some() {
+                    eprintln!("migrate-cache: --ctx-pkl 은 한 번만 지정할 수 있습니다");
+                    return 2;
+                }
+                ctx_pkl = Some(&args[i + 1]);
+                i += 2;
+            }
+            "--ctx-pack" if i + 1 < args.len() => {
+                if ctx_pack.is_some() {
+                    eprintln!("migrate-cache: --ctx-pack 은 한 번만 지정할 수 있습니다");
+                    return 2;
+                }
+                ctx_pack = Some(&args[i + 1]);
+                i += 2;
+            }
+            "--ctx-ver" if i + 1 < args.len() => {
+                if ctx_ver.is_some() {
+                    eprintln!("migrate-cache: --ctx-ver 은 한 번만 지정할 수 있습니다");
+                    return 2;
+                }
+                ctx_ver = Some(&args[i + 1]);
+                i += 2;
+            }
             _ => {
-                eprintln!("usage: klaw-tools migrate-cache --build <OUT_DIR>");
+                eprintln!("{USAGE}");
                 return 2;
             }
         }
     }
+    if build_dir.is_none() && ctx_pkl.is_none() {
+        eprintln!("{USAGE}");
+        return 2;
+    }
+    if ctx_pkl.is_some() && (ctx_pack.is_none() || ctx_ver.is_none()) {
+        eprintln!("--ctx-pkl 은 --ctx-pack 과 --ctx-ver 와 함께 써야 합니다.");
+        return 2;
+    }
+    if let Some(pkl) = ctx_pkl {
+        match migrate_ctx_pkl(pkl, ctx_pack.unwrap(), ctx_ver.unwrap()) {
+            Ok(n) => eprintln!("migrate-cache: ctx-pkl {n}건 parse_ctx_v2 Pack 승격 완료"),
+            Err(e) => {
+                eprintln!("migrate-cache: ctx-pkl 승격 실패: {e}");
+                return 1;
+            }
+        }
+        if build_dir.is_none() {
+            return 0;
+        }
+    }
     let Some(root_str) = build_dir else {
-        eprintln!("usage: klaw-tools migrate-cache --build <OUT_DIR>");
+        eprintln!("{USAGE}");
         return 2;
     };
     let root = Path::new(root_str);
@@ -544,4 +657,99 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    fn write_ctx_pkl(path: &Path, ver: &str, entries: &[(&str, serde_json::Value)]) {
+        use klaw_pack::{conv, pickle};
+        let mut w = pickle::Writer::create(path.to_str().unwrap(), ver).unwrap();
+        for (sha, law) in entries {
+            let law_pv = conv::law_to_pv(law).unwrap();
+            let v = pickle::PV::Tuple(vec![pickle::PV::None, pickle::PV::None, law_pv]);
+            w.entry(&pickle::PV::Str(sha.to_string()), &v).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    fn ctx_test_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("klaw_ctx_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn inv10_issue1063_ctx_pkl_to_pack_strips_dynamic_fields() {
+        use klaw_pack::{conv, parse_pack, pyjson};
+        let root = ctx_test_root("ok");
+        let pkl = root.join("parse_cache.pkl");
+        let pack = root.join("parse_ctx_v2");
+        let sha1 = "a".repeat(64);
+        let sha2 = "b".repeat(64);
+        let law1 = serde_json::json!({
+            "id": 1, "file": "law1.xml",
+            "articles": [{"no": "1", "future": true, "text": "x"}]
+        });
+        let law2 = serde_json::json!({"id": 2, "file": "law2.xml", "articles": []});
+        write_ctx_pkl(&pkl, "ctx-v1", &[(sha1.as_str(), law1.clone()), (sha2.as_str(), law2.clone())]);
+
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"), Ok(2));
+
+        let store = parse_pack::ParsePackStore::new(pack.clone());
+        for (sha, law) in [(sha1.as_str(), &law1), (sha2.as_str(), &law2)] {
+            let expected = pyjson::std_line(&parse_pack::strip_dynamic_fields(law));
+            assert_eq!(store.get(sha).as_deref(), Some(expected.as_slice()), "{sha}");
+        }
+        // 동적 필드(file, future)가 실제로 제거됐다.
+        let got: serde_json::Value =
+            serde_json::from_slice(&store.get(sha1.as_str()).unwrap()).unwrap();
+        assert!(!got.as_object().unwrap().contains_key("file"));
+        assert!(!got["articles"][0].as_object().unwrap().contains_key("future"));
+        let _ = conv::pv_to_json;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv03_issue1063_ctx_pkl_version_mismatch_writes_nothing() {
+        let root = ctx_test_root("ver");
+        let pkl = root.join("parse_cache.pkl");
+        let pack = root.join("parse_ctx_v2");
+        let sha = "c".repeat(64);
+        write_ctx_pkl(&pkl, "ctx-v1", &[(sha.as_str(), serde_json::json!({"id": 3}))]);
+
+        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v2").unwrap_err();
+        assert!(err.contains("버전 불일치"), "{err}");
+        assert!(!pack.exists() || fs::read_dir(&pack).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv07_issue1063_ctx_pkl_rejects_malformed_value() {
+        use klaw_pack::pickle;
+        let root = ctx_test_root("bad");
+        let pkl = root.join("parse_cache.pkl");
+        let pack = root.join("parse_ctx_v2");
+        let sha = "d".repeat(64);
+        let mut w = pickle::Writer::create(pkl.to_str().unwrap(), "ctx-v1").unwrap();
+        w.entry(&pickle::PV::Str(sha), &pickle::PV::Str("not-a-tuple".into())).unwrap();
+        w.finish().unwrap();
+
+        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1").unwrap_err();
+        assert!(err.contains("3-튜플"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_issue1063_ctx_pkl_migration_is_idempotent() {
+        use klaw_pack::parse_pack;
+        let root = ctx_test_root("idem");
+        let pkl = root.join("parse_cache.pkl");
+        let pack = root.join("parse_ctx_v2");
+        let sha = "e".repeat(64);
+        write_ctx_pkl(&pkl, "ctx-v1", &[(sha.as_str(), serde_json::json!({"id": 4, "file": "l.xml"}))]);
+
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"), Ok(1));
+        let first = parse_pack::ParsePackStore::new(pack.clone()).get(sha.as_str());
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"), Ok(1));
+        assert_eq!(parse_pack::ParsePackStore::new(pack.clone()).get(sha.as_str()), first);
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }
