@@ -2671,7 +2671,16 @@ fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<u
     None
 }
 
-/// 제어식(`if`/`while`/`for`/`match`) 뒤에서 최상위 여는 `{` 를 찾는다.
+/// 제어식(`if`/`while`/`for ... in`/`match`) 뒤에서 실제 본문(또는 `match` 갈래)을 여는 `{` 를 찾는다.
+/// 헤더 식 자체가 블록 식(`{ ... }`)·매크로 중괄호이거나 `if let`/`while let` 패턴에 구조체 패턴
+/// 중괄호(`Foo { a }`)가 있으면 대응 `}` 까지 건너뛰어 그 다음 여는 `{` 를 본문으로 본다.
+/// 헤더 안에 중첩 제어 흐름 식(`if`/`match`/`loop`/`while`/`for`/`unsafe`/`async`/`move`/`try`)이
+/// 있어 본문 경계를 확정할 수 없으면 `None` 을 돌려준다 — 호출자는 바인딩을 등록하지 않아
+/// 과잉무효화 방향으로 degrade한다(#1078 BLK-1, 과소무효화 0 우선).
+/// 토큰만으로 모호한 헤더 중괄호 3형태도 같은 이유로 `None` 으로 degrade한다(리뷰 A BLK-1):
+/// 1) 깊이 0 의 `->` 뒤 `{`(클로저 반환형 뒤 본문 `{` 와 스크루티니 경계), 2) `..`/`..=` 바로
+/// 뒤의 `{`(range 끝 블록과 루프 본문), 3) `>`/`>>` 바로 뒤의 `{`(const generic 경로 뒤 본문과
+/// 비교 피연산자 블록).
 fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
     let mut paren = 0i32;
     let mut bracket = 0i32;
@@ -2718,6 +2727,13 @@ fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> O
             continue;
         }
         if t.is_punct("{") {
+            // 경계 확정 불가한 헤더 중괄호: `..`/`..=`/`>`/`>>` 바로 뒤의 `{` 는 range 끝 블록·
+            // 비교 피연산자 블록과 루프/제어문 본문(또는 generic 경로 뒤 본문)이 토큰만으로
+            // 모호하므로 본문으로 확정하지 않고 None 으로 degrade한다(#1078 BLK-1).
+            // 패턴 구간(in_pat)의 `Foo<T> { a }` 구조체 패턴 중괄호는 모호하지 않으므로 그대로 둔다.
+            if !in_pat && k > from && matches!(toks[k - 1].text, ".." | "..=" | ">" | ">>") {
+                return None;
+            }
             if in_pat || expect_operand {
                 // 패턴 구조체 중괄호 또는 헤더 식 안의 블록·매크로 중괄호: 대응 `}` 까지 건너뛴다.
                 let mut d = 0i32;
@@ -2788,7 +2804,12 @@ fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> O
             "?" => {
                 expect_operand = false;
             }
-            "!" | "," | "." | ".." | "..=" | "..." | "::" | "=>" | "->" | ":" | "+" | "-" | "*"
+            "->" => {
+                // 깊이 0 의 `->` 뒤 `{` 는 클로저 반환형 뒤 클로저 본문 `{` 와 스크루티니 경계가
+                // 토큰만으로 모호하다 — 본문으로 확정하지 않는다(#1078 BLK-1 1형태).
+                return None;
+            }
+            "!" | "," | "." | ".." | "..=" | "..." | "::" | "=>" | ":" | "+" | "-" | "*"
             | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | "<" | ">" | "<=" | ">=" | "=="
             | "!=" | "&&" | "||" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
             | "<<=" | ">>=" => {
@@ -2800,6 +2821,7 @@ fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> O
     }
     None
 }
+
 /// `for` 패턴 시작 뒤 최상위 `in` 키워드 위치를 찾는다.
 fn find_for_in(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
     let mut paren = 0i32;
