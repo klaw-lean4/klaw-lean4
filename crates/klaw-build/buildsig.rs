@@ -998,6 +998,7 @@ fn find_block_header_start(toks: &[RustTok<'_>], open_idx: usize) -> usize {
     let mut angle = 0i32;
     let mut brace_in_angle = 0i32;
     let mut brace_in_angle_close = 0usize;
+    let mut bracket_close = 0usize;
     let mut start = 0usize;
     let mut k = open_idx;
     while k > 0 {
@@ -1029,10 +1030,25 @@ fn find_block_header_start(toks: &[RustTok<'_>], open_idx: usize) -> usize {
             continue;
         }
         if t.is_punct(")") || t.is_punct("]") {
+            if depth == 0 && t.is_punct("]") {
+                bracket_close = k;
+            }
             depth += 1;
         } else if t.is_punct("(") || t.is_punct("[") {
             if depth > 0 {
                 depth -= 1;
+                // 내부 속성 `#![...]`는 아이템 선두의 경계다. 이 토큰을 그대로
+                // 헤더로 흡수하면 `#![...] pub mod m {`의 `rust_item_start`가
+                // 속성 뒤 `pub`에서 시작해 `item_start <= header_start`가 깨져
+                // 인라인 `mod`를 오식별한다(#1140 NB-1 정밀도 보완).
+                if depth == 0
+                    && k >= 2
+                    && toks[k - 1].is_punct("!")
+                    && toks[k - 2].is_punct("#")
+                {
+                    start = bracket_close + 1;
+                    break;
+                }
             } else {
                 start = k + 1;
                 break;
@@ -1971,12 +1987,53 @@ fn use_bound_name(toks: &[RustTok<'_>], idx: usize) -> bool {
     next_is_end && prev_is_seg_start
 }
 
+/// 크레이트·모듈 내부 속성에 `no_std`(조건부 `#![cfg_attr(..., no_std)]` 포함) 또는
+/// `no_implicit_prelude`가 있는지 보수적으로 본다. 일반 `std` 프렐류드가 있는
+/// 크레이트에서는 비표준 글로브 수입이 표준 프렐류드 매크로와 동명이면
+/// `E0659: ambiguous`로 컴파일 자체가 무효이므로, 글로브 매크로 섀도잉은
+/// 프렐류드가 없는 환경에서만 성립한다(#1140 NB-1, INV-06).
+fn has_no_std_inner_attr(toks: &[RustTok<'_>]) -> bool {
+    let mut i = 0usize;
+    while i + 2 < toks.len() {
+        if toks[i].is_punct("#") && toks[i + 1].is_punct("!") && toks[i + 2].is_punct("[") {
+            let mut depth = 0i32;
+            let mut close = None;
+            let mut k = i + 2;
+            while k < toks.len() {
+                if toks[k].is_punct("[") {
+                    depth += 1;
+                } else if toks[k].is_punct("]") {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            if let Some(close) = close {
+                if toks[i + 3..close].iter().any(|t| {
+                    t.kind == RustTokKind::Ident
+                        && matches!(t.name(), "no_std" | "no_implicit_prelude")
+                }) {
+                    return true;
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
     let mut out = StdMacroShadowIndex {
         shadows: Vec::new(),
         block_parent: BTreeMap::new(),
         local_std_roots: std::collections::BTreeSet::new(),
     };
+    let no_std_env = has_no_std_inner_attr(toks);
     let mut stack: Vec<usize> = Vec::new();
     // `use std::println;` 후보 섀도잉. 로컬 `mod std`·`use ... as std`가
     // 파일 어디에든 있으면(도입 순서 무관) 그 수입은 표준 라이브러리가 아니라
@@ -2246,10 +2303,13 @@ fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
                     }
                 }
                 if !std_rooted {
-                    if has_glob {
-                        // `#![no_std]` 환경에서는 `use crate::m::*; println!();` 글로브 수입이
-                        // 표준 프렐류드 충돌 없이 유효 Rust로 컴파일되어 동명 매크로를 가리므로
-                        // 비표준 글로브가 있는 스코프는 fail-closed로 기록한다(#1140 BLK-2).
+                    if has_glob && no_std_env {
+                        // `#![no_std]`(조건부 `#![cfg_attr(..., no_std)]` 포함) 환경에서는
+                        // `use crate::m::*; println!();` 글로브 수입이 표준 프렐류드 충돌 없이
+                        // 유효 Rust로 컴파일되어 동명 매크로를 가리므로 비표준 글로브가 있는
+                        // 스코프는 fail-closed로 기록한다(#1140 BLK-2). 일반 `std` 크레이트의
+                        // 비표준 글로브는 프렐류드 매크로와 만나면 컴파일 무효이므로 기록하지
+                        // 않는다(#1140 NB-1).
                         out.shadows.push(StdMacroShadow {
                             name: None,
                             scope,

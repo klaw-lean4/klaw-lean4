@@ -20596,6 +20596,96 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1140_nb1_no_std_glob_localization() {
+        use super::buildsig;
+        // #1140 NB-1: 비표준 글로브 매크로 섀도잉을 `#![no_std]`(조건부 cfg_attr 포함)
+        // 환경으로 국소화한다. 일반 `std` 크레이트의 `use super::*;` + `println!`은
+        // 과잉무효화를 만들지 않아야 하고(음성 대조), `#![no_std]` 환경의 글로브
+        // 그림자 탐지는 유지해야 한다(양성 대조). 전부 rustc 유효 Rust 입력이다.
+        let dir = mk_temp_dir("inv10_1140_nb1_no_std_glob");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 음성 대조 3쌍: 일반 std 크레이트의 비표준 글로브 수입(모듈·함수 스코프,
+        // 크레이트 내부 속성 동반 포함)과 `println!`이 함께 있어도 무관한 `helper` 변경에
+        // 서명이 회전하지 않는다(NB-1).
+        let neg_pairs: [(&str, &str); 3] = [
+            (
+                "pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+            (
+                "pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+                "pub mod inner { pub fn real() -> u32 { 1 } } #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::inner::*; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            (
+                "#![allow(dead_code)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+                "#![allow(dead_code)] pub mod inner { pub fn real() -> u32 { 1 } } pub mod m { #[allow(unused_imports)] use super::inner::*; #[allow(dead_code)] fn helper() -> usize { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "std-crate non-standard glob + println! must not over-invalidate: {a}"
+            );
+        }
+
+        // 양성 대조 3쌍: `#![no_std]`, 조건부 `#![cfg_attr(..., no_std)]`,
+        // `#![no_implicit_prelude]` 환경의 글로브 매크로 섀도잉 탐지는 유지한다.
+        let pos_pairs: [(&str, &str); 3] = [
+            (
+                "#![no_std] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+                "#![no_std] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+            ),
+            (
+                "#![cfg_attr(not(any()), no_std)] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+                "#![cfg_attr(not(any()), no_std)] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+            ),
+            (
+                "#![no_implicit_prelude] pub fn deep_h() -> u32 { 1 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+                "#![no_implicit_prelude] pub fn deep_h() -> u32 { 2 } pub mod m { macro_rules! println { () => { use crate::deep_h as helper; }; } pub(crate) use println; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::*; println!(); helper() }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "no_std-like glob macro shadowing must rotate with callee: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_1087_dual_ns");
