@@ -2040,6 +2040,23 @@ fn scope_chain_contains(scopes: &RustBlockScopes, origin_scope: usize, cand_scop
     }
 }
 
+/// `origin_scope` 에서 `cand_scope` 까지 바깥쪽으로 거슬러 올라가는 거리(0 = 같은 스코프).
+/// 블록 체인 밖에 있으면 `None` 이다. 거리가 작을수록 안쪽 스코프라 섀도잉 우선순위가 높다.
+fn scope_distance(scopes: &RustBlockScopes, origin_scope: usize, cand_scope: usize) -> Option<usize> {
+    let mut cur = origin_scope;
+    let mut dist = 0usize;
+    loop {
+        if cur == cand_scope {
+            return Some(dist);
+        }
+        if cur == usize::MAX || scopes.mod_block_name[cur].is_some() {
+            return None;
+        }
+        cur = scopes.enclosing_block[cur];
+        dist += 1;
+    }
+}
+
 fn resolve_inline_mod_path(
     scopes: &RustBlockScopes,
     from_mod: usize,
@@ -2087,7 +2104,19 @@ fn resolve_inline_mod_path_inner(
             }
             cur_mod = scopes.enclosing_mod[cur_mod];
         } else {
-            let child = scopes
+            // 명시 후보(자식 `mod` + 모듈 별칭 `use ... as seg;`, #1087 BLK-2)를 모두 모아
+            // 가장 안쪽 스코프가 이기게 한다(#1128 BLK-1). 블록 로컬 별칭은 바깥 모듈
+            // 별칭과 자식 `mod` 를 섀도잉하므로 선언 순서·자식 우선으로 먼저 해소하면
+            // 실제 피호출 본문 변경이 서명을 회전시키지 못하는 과소무효화가 된다.
+            // 모듈 스코프 별칭뿐 아니라 경로가 쓰인 블록 체인에서 보이는 블록 로컬 별칭도
+            // 포함하고, `{self as seg}` 처럼 말미 `self` 로 끝나는 별칭은 `self` 를 떼어
+            // 앞 경로가 가리키는 모듈로 해소한다. 형제 블록의 동명 별칭은 보이지 않으므로
+            // 끌어오지 않는다(잘못 해소하면 해석 불가 글로브의 fail-closed 보다 나쁘다).
+            // 해소되지 않는 후보(값 이름공간 전용 별칭 등)는 모듈 후보가 아니므로 건너뛰고,
+            // 같은 우선순위에서 서로 다른 대상으로 해소되면 모호하므로 `None` 으로
+            // degrade 한다(fail-closed, 과잉무효화 방향).
+            let mut explicit: Vec<(usize, usize)> = Vec::new();
+            if let Some(child) = scopes
                 .mod_block_name
                 .iter()
                 .enumerate()
@@ -2095,17 +2124,11 @@ fn resolve_inline_mod_path_inner(
                     name.as_deref() == Some(seg.as_str())
                         && scopes.enclosing_mod[open_i] == cur_mod
                 })
-                .map(|(open_i, _)| open_i);
-            if let Some(child) = child {
-                cur_mod = child;
-                continue;
+                .map(|(open_i, _)| open_i)
+            {
+                let dist = scope_distance(scopes, origin_scope, cur_mod).unwrap_or(usize::MAX);
+                explicit.push((dist, child));
             }
-            // 자식 `mod` 가 없으면 모듈 별칭(`use ... as seg;`)을 따라간다(#1087 BLK-2).
-            // 모듈 스코프 별칭뿐 아니라 경로가 쓰인 블록 체인에서 보이는 블록 로컬 별칭도
-            // 포함하고, `{self as seg}` 처럼 말미 `self` 로 끝나는 별칭은 `self` 를 떼어
-            // 앞 경로가 가리키는 모듈로 해소한다. 형제 블록의 동명 별칭은 보이지 않으므로
-            // 끌어오지 않는다(잘못 해소하면 해석 불가 글로브의 fail-closed 보다 나쁘다).
-            let mut alias_target = None;
             if !visited_aliases.contains(&(cur_mod, seg.clone())) {
                 if let Some(cands) = use_index.aliases.get(seg.as_str()) {
                     for cand in cands.iter().filter(|cand| {
@@ -2134,13 +2157,23 @@ fn resolve_inline_mod_path_inner(
                         };
                         visited_aliases.remove(&(cur_mod, seg.clone()));
                         if let Some(target) = resolved {
-                            alias_target = Some(target);
-                            break;
+                            let dist = scope_distance(scopes, origin_scope, cand.scope)
+                                .unwrap_or(usize::MAX);
+                            explicit.push((dist, target));
                         }
                     }
                 }
             }
-            if let Some(target) = alias_target {
+            if !explicit.is_empty() {
+                let best_dist = explicit.iter().map(|(dist, _)| *dist).min().unwrap();
+                let mut targets = explicit
+                    .iter()
+                    .filter(|(dist, _)| *dist == best_dist)
+                    .map(|(_, target)| *target);
+                let target = targets.next().unwrap();
+                if targets.any(|other| other != target) {
+                    return None;
+                }
                 cur_mod = target;
                 continue;
             }

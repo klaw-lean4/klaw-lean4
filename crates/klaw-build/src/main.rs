@@ -19281,6 +19281,97 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1128_alias_shadowing_innermost_scope_wins() {
+        use super::buildsig;
+        // #1128 검증 B BLK-1: 블록 로컬 모듈 별칭은 바깥(모듈/외부 블록) 별칭과
+        // 자식 `mod` 를 섀도잉해야 한다. 이름 변경 재수출(`real_h` -> `deep_h`)로
+        // 고정해 해석 불가 글로브의 fail-closed 동명 보존으로 통과하지 않게 한다.
+        let dir = mk_temp_dir("inv10_1128_shadow");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}
+{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성: 안쪽 별칭이 가리키는 `other::real_h`(=`deep_h`) 본문 변경이 회전해야 한다.
+        let pos_pairs: [(&str, &str); 3] = [
+            // 모듈 별칭(`real as a`, 먼저 선언)을 블록 별칭(`other as a`)이 섀도잉.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 99 } } use crate::real as a; pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 99 } } use crate::real as a; pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+            ),
+            // 자식 `mod a` 를 블록 별칭(`other as a`)이 섀도잉.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub fn real_h() -> u32 { 99 } } pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub fn real_h() -> u32 { 99 } } pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+            ),
+            // 바깥 블록 별칭(`real as a`)을 안쪽 블록 별칭(`other as a`)이 섀도잉.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 99 } } pub fn main_fn() -> u32 { use crate::real as a; { use crate::other as a; use a::*; real_h() } }",
+                "pub fn deep_h() -> u32 { 2 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 99 } } pub fn main_fn() -> u32 { use crate::real as a; { use crate::other as a; use a::*; real_h() } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "innermost alias target callee change must rotate: {a}"
+            );
+        }
+
+        // 음성: 섀도잉된 바깥 대상의 동명 정의 변경은 회전시키지 않는다
+        // (안쪽 스코프 우선 해소가 정밀도를 유지함을 고정; None degrade 로는 통과 불가).
+        let neg_pairs: [(&str, &str); 3] = [
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 99 } } use crate::real as a; pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 100 } } use crate::real as a; pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+            ),
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub fn real_h() -> u32 { 99 } } pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod a { pub fn real_h() -> u32 { 100 } } pub fn main_fn() -> u32 { use crate::other as a; use a::*; real_h() }",
+            ),
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 99 } } pub fn main_fn() -> u32 { use crate::real as a; { use crate::other as a; use a::*; real_h() } }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub use crate::deep_h as real_h; } pub mod real { pub fn real_h() -> u32 { 100 } } pub fn main_fn() -> u32 { use crate::real as a; { use crate::other as a; use a::*; real_h() } }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "shadowed outer target same-name change must not rotate: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
         use super::buildsig;
         // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
