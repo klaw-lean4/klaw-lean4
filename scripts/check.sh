@@ -206,4 +206,6 @@ cargo run --locked --quiet --bin klaw-tools -- supply-chain-check --root .
 echo "[check] 8. bash tests/test_install_pin.sh"
 bash tests/test_install_pin.sh
 
+echo "[check] 9. PR governance workflow and install guard contract"
+bash tests/test_pr_governance_workflow.sh
 echo "CHECK OK"
