@@ -46,17 +46,168 @@ fn usage() {
     );
 }
 
-/// 마크다운 코드 펜스(```` ``` ```` / `~~~`)와 HTML 주석(`<!-- ... -->`)을 제거한다.
+/// CommonMark HTML 블록 종류(타입 2 `<!--` 주석은 `in_comment` 상태가 따로 처리한다).
+#[derive(Clone, Copy)]
+enum HtmlBlockKind {
+    /// 타입 6·7: 빈 줄이 나올 때까지 HTML 블록이다.
+    UntilBlankLine,
+    /// 타입 1·3·4·5: 종료 문자열(대소문자 무관)이 나오는 줄까지 HTML 블록이다.
+    UntilSequence(&'static str),
+}
+
+const HTML_BLOCK_TYPE1_TAGS: &[&str] = &["script", "pre", "style", "textarea"];
+
+const HTML_BLOCK_TYPE6_TAGS: &[&str] = &[
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption",
+    "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2",
+    "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li",
+    "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option",
+    "p", "param", "search", "section", "summary", "table", "tbody", "td", "tfoot", "th",
+    "thead", "title", "tr", "track", "ul",
+];
+
+/// 선행 ASCII 공백/탭의 들여쓰기 칸 수(탭은 다음 4칸 경계로 정렬)와 바이트 오프셋.
+fn leading_indent(line: &str) -> (usize, usize) {
+    let mut cols = 0usize;
+    let mut off = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            ' ' => {
+                cols += 1;
+                off = idx + 1;
+            }
+            '\t' => {
+                cols = (cols / 4 + 1) * 4;
+                off = idx + 1;
+            }
+            _ => break,
+        }
+    }
+    (cols, off)
+}
+
+/// CommonMark HTML 블록 시작 조건(타입 1, 3~7)을 판별한다(`#1073` NB-1 잔여 우회).
+/// `<!--` 주석은 호출부의 `in_comment` 처리가 맡는다.
+fn html_block_start(line: &str, in_paragraph: bool) -> Option<HtmlBlockKind> {
+    let (cols, off) = leading_indent(line);
+    if cols >= 4 {
+        return None;
+    }
+    let rest = &line[off..];
+    if !rest.starts_with('<') {
+        return None;
+    }
+    // 타입 3~5: `<?`, `<![CDATA[`, `<!` + 대문자 선언.
+    if rest.starts_with("<?") {
+        return Some(HtmlBlockKind::UntilSequence("?>"));
+    }
+    if rest.starts_with("<![CDATA[") {
+        return Some(HtmlBlockKind::UntilSequence("]]>"));
+    }
+    if let Some(after_bang) = rest.strip_prefix("<!") {
+        if after_bang
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_uppercase())
+        {
+            return Some(HtmlBlockKind::UntilSequence(">"));
+        }
+        // `<!--` 주석은 호출부에서 처리한다.
+        return None;
+    }
+    let body = &rest[1..];
+    let (is_closing, name_part) = match body.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    let bytes = name_part.as_bytes();
+    if !bytes.first().is_some_and(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut name_len = 1usize;
+    while name_len < bytes.len()
+        && (bytes[name_len].is_ascii_alphanumeric() || bytes[name_len] == b'-')
+    {
+        name_len += 1;
+    }
+    let name = name_part[..name_len].to_ascii_lowercase();
+    let after = &name_part[name_len..];
+    let delim_ok = after.is_empty()
+        || after.starts_with([' ', '\t', '>'])
+        || after.starts_with("/>");
+    if !delim_ok {
+        return None;
+    }
+    if !is_closing && HTML_BLOCK_TYPE1_TAGS.contains(&name.as_str()) {
+        let closing = match name.as_str() {
+            "script" => "</script>",
+            "pre" => "</pre>",
+            "style" => "</style>",
+            "textarea" => "</textarea>",
+            _ => unreachable!(),
+        };
+        return Some(HtmlBlockKind::UntilSequence(closing));
+    }
+    if HTML_BLOCK_TYPE6_TAGS.contains(&name.as_str()) {
+        return Some(HtmlBlockKind::UntilBlankLine);
+    }
+    // 타입 7: 완전한 시작/종료 태그만 있는 줄. 문단을 끊지 못한다.
+    if in_paragraph {
+        return None;
+    }
+    let trimmed_end = rest.trim_end_matches([' ', '\t']);
+    if trimmed_end.ends_with('>') && !trimmed_end[1..trimmed_end.len() - 1].contains('<') {
+        return Some(HtmlBlockKind::UntilBlankLine);
+    }
+    None
+}
+
+/// 줄이 문단(지연 연속 줄 가능)으로 이어지는지 갱신한다. ATX 헤더·수평선·빈 줄·주석은
+/// 문단을 끝낸다(들여쓴 코드 블록 판정에 사용).
+fn line_starts_or_continues_paragraph(visible: &str, inside_comment: bool) -> bool {
+    if inside_comment {
+        return false;
+    }
+    let t = visible.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let (cols, off) = leading_indent(visible);
+    if cols >= 4 {
+        return true;
+    }
+    let rest = &visible[off..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && rest[hashes..].starts_with([' ', '\t']) {
+        return false;
+    }
+    let compact: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() >= 3
+        && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*')
+            || compact.chars().all(|c| c == '_'))
+    {
+        return false;
+    }
+    true
+}
+
+/// 마크다운 코드 펜스(```` ``` ```` / `~~~`), 들여쓴 코드 블록, HTML 블록/주석을 제거한다.
 /// 닫히지 않은 펜스나 닫히지 않은 `<!--` 도 끝까지 제거해 주석·코드블록 내부의 가짜 헤더나
 /// 가짜 `Fixes #...` 문자열이 게이트를 우회하지 못하게 한다(fail-closed, `INV-03`).
 /// 줄 첫머리(ASCII 공백만 선행)에서 시작한 HTML 블록 주석은 CommonMark상 `-->` 가 있는 줄의
 /// 나머지 텍스트까지 HTML로 소비하므로 그 줄의 나머지를 버린다(`#1073` NB-1 `<!--x-->## 1.` 차단).
+/// 일반 HTML 블록(`<div>`, `<details>`, 선언 등)은 CommonMark 종료 조건(빈 줄 또는 종료 태그)까지
+/// 제거하고, 4칸 이상 들여쓴 코드 블록 줄도 문단 연속 줄이 아닌 한 제거한다(`#1073` NB-1 잔여 우회).
 pub fn strip_fences_and_comments(text: &str) -> String {
     let mut out_lines = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     // `None`: 주석 아님, `Some(true)`: 줄 첫머리에서 시작한 HTML 블록 주석,
     // `Some(false)`: 본문 중간에서 시작한 인라인 HTML 주석.
     let mut in_comment: Option<bool> = None;
+    let mut html_block: Option<HtmlBlockKind> = None;
+    let mut in_paragraph = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -67,6 +218,22 @@ pub fn strip_fences_and_comments(text: &str) -> String {
                 fence = None;
             }
             out_lines.push(String::new());
+            in_paragraph = false;
+            continue;
+        }
+
+        if let Some(kind) = html_block {
+            let ends = match kind {
+                HtmlBlockKind::UntilBlankLine => line.trim().is_empty(),
+                HtmlBlockKind::UntilSequence(needle) => {
+                    line.to_ascii_lowercase().contains(needle)
+                }
+            };
+            if ends {
+                html_block = None;
+            }
+            out_lines.push(String::new());
+            in_paragraph = false;
             continue;
         }
 
@@ -84,6 +251,34 @@ pub fn strip_fences_and_comments(text: &str) -> String {
             }
             if fence.is_some() {
                 out_lines.push(String::new());
+                in_paragraph = false;
+                continue;
+            }
+        }
+
+        // 들여쓴 코드 블록 줄(4칸 이상)은 문단의 지연 연속 줄이 아닌 한 렌더링되지 않으므로 버린다.
+        if in_comment.is_none() {
+            let (indent_cols, _) = leading_indent(line);
+            if !line.trim().is_empty() && indent_cols >= 4 && !in_paragraph {
+                out_lines.push(String::new());
+                continue;
+            }
+        }
+
+        // 일반 HTML 블록은 CommonMark 종료 조건까지 헤더·이슈 참조로 인정하지 않는다.
+        if in_comment.is_none() {
+            if let Some(kind) = html_block_start(line, in_paragraph) {
+                let ends_on_this_line = match kind {
+                    HtmlBlockKind::UntilBlankLine => false,
+                    HtmlBlockKind::UntilSequence(needle) => {
+                        line.to_ascii_lowercase().contains(needle)
+                    }
+                };
+                if !ends_on_this_line {
+                    html_block = Some(kind);
+                }
+                out_lines.push(String::new());
+                in_paragraph = false;
                 continue;
             }
         }
@@ -113,6 +308,7 @@ pub fn strip_fences_and_comments(text: &str) -> String {
                 break;
             }
         }
+        in_paragraph = line_starts_or_continues_paragraph(&visible, in_comment.is_some());
         out_lines.push(visible);
     }
 
@@ -120,7 +316,8 @@ pub fn strip_fences_and_comments(text: &str) -> String {
 }
 
 /// `.github/PULL_REQUEST_TEMPLATE.md` §4·§6 체크박스 자리표시자(정규화: 소문자).
-/// 미체크(`- [ ]`) 상태의 템플릿 체크박스는 실질 내용으로 인정하지 않는다(`#1073` NB-2).
+/// 미체크 체크박스는 목록 마커(`-`, `*`, `+`, 순서 목록) 변형과 무관하게 실질 내용으로
+/// 인정하지 않는다(`#1073` NB-2).
 const TEMPLATE_CHECKBOX_PLACEHOLDERS: &[&str] = &[
     "inv-01 single-schema preserved",
     "inv-02 article/paragraph/item/mok & amount/duration units preserved",
@@ -134,23 +331,47 @@ const TEMPLATE_CHECKBOX_PLACEHOLDERS: &[&str] = &[
     "no unnecessary `@mention` spam",
 ];
 
+/// 목록 마커(`-`, `*`, `+`, 순서 목록 `1.`/`1)`)를 벗겨 본문을 돌려준다.
+fn strip_list_marker(t: &str) -> &str {
+    if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
+        return rest.trim_start();
+    }
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=9).contains(&digits) {
+        let rest = &t[digits..];
+        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            if after.is_empty() || after.starts_with([' ', '\t']) {
+                return after.trim_start();
+            }
+        }
+    }
+    t
+}
+
+/// 목록 마커를 뗀 텍스트에서 깃허브 작업 목록 체크박스(`[ ]`/`[x]`/`[X]`)를 분리한다.
+/// 반환값은 `(미체크 여부, 체크박스 뒤 본문)`이며, 체크박스가 없으면 `(false, 원문)`이다.
+fn split_task_checkbox(t: &str) -> (bool, &str) {
+    for (marker, unchecked) in [("[ ]", true), ("[x]", false), ("[X]", false)] {
+        if let Some(rest) = t.strip_prefix(marker) {
+            if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                return (unchecked, rest.trim_start());
+            }
+        }
+    }
+    (false, t)
+}
+
 /// 템플릿 기본 줄(`-`, `- Issue: Closes #`, `- Mission Track:` 등)만 남았는지 판별한다.
 fn is_substantive_section_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
         return false;
     }
-    // 미체크 체크박스(`- [ ]`)만 템플릿 자리표시자로 본다. 저자가 체크(`- [x]`)한 항목은
-    // 그 자체로 확인 내용이므로 실질 내용으로 인정한다(`#1073` NB-2).
-    let unchecked_template_box = t.starts_with("- [ ]");
-    let normalized = t
-        .strip_prefix("- [ ]")
-        .or_else(|| t.strip_prefix("- [x]"))
-        .or_else(|| t.strip_prefix("- [X]"))
-        .or_else(|| t.strip_prefix('-'))
-        .or_else(|| t.strip_prefix('*'))
-        .unwrap_or(t)
-        .trim();
+    // 미체크 체크박스(`- [ ]`·`* [ ]`·`+ [ ]`·`1. [ ]` 등 마커 변형 포함)만 템플릿
+    // 자리표시자로 본다. 저자가 체크(`[x]`/`[X]`)한 항목은 그 자체로 확인 내용이므로
+    // 실질 내용으로 인정한다(`#1073` NB-2).
+    let after_marker = strip_list_marker(t);
+    let (unchecked_template_box, normalized) = split_task_checkbox(after_marker);
     if normalized.is_empty() {
         return false;
     }
@@ -942,5 +1163,160 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1073_nb1_residual_indented_code_issue_ref_bypass_fails() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+        let no_ref = base.replace("Fixes #1050 (Refs #1031, #1046)", "None");
+
+        // (1) 4칸·탭 들여쓴 코드 블록 안의 `Fixes #N`은 렌더링되지 않으므로 이슈 참조가 아니다.
+        for (prefix, name) in [("    ", "4 spaces"), ("\t", "tab")] {
+            let indented = no_ref.replace(
+                "- Issue: None\n",
+                &format!("- Issue: None\n\n{prefix}Fixes #1050\n"),
+            );
+            let errs = validate_pr(&indented, &labels);
+            assert!(
+                errs.iter().any(|e| e.contains("missing issue reference")),
+                "indented code block issue ref must fail ({name}): {errs:?}"
+            );
+        }
+
+        // 양성 대조: 평문 참조, 3칸 들여쓰기 문단 줄, 목록 항목의 4칸 지연 연속 줄은 렌더링되므로 통과한다.
+        assert!(validate_pr(&base, &labels).is_empty());
+        let three_space_ref =
+            no_ref.replace("- Issue: None\n", "- Issue: None\n\n   Fixes #1050\n");
+        assert!(
+            validate_pr(&three_space_ref, &labels).is_empty(),
+            "3-space paragraph line issue ref must pass"
+        );
+        let continuation_ref =
+            no_ref.replace("- Issue: None\n", "- Issue: None\n    Fixes #1050\n");
+        assert!(
+            validate_pr(&continuation_ref, &labels).is_empty(),
+            "4-space lazy continuation in list item must pass"
+        );
+    }
+
+    #[test]
+    fn inv10_1073_nb1_residual_html_block_heading_and_ref_bypass_fails() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+        let sec4_original = concat!(
+            "## 4. Silent-Bug Checklist\n",
+            "- [x] INV-01 single-schema: no schema change\n",
+            "- [x] INV-02 unit preservation: unchanged\n",
+            "- [x] INV-03 no vacuous pass\n",
+            "- [x] INV-04~05 envelope/context: not applicable\n",
+            "- [x] INV-06 determinism: not applicable\n",
+            "- [x] INV-10 negative/positive pair included\n\n",
+        );
+
+        // (2) `<div>` HTML 블록(빈 줄 없음) 안의 헤더는 렌더링되지 않으므로 필수 섹션이 아니다.
+        let html_hidden = base.replace(
+            sec4_original,
+            "<div>\n## 4. Silent-Bug Checklist\n- [x] INV-01 single-schema: no schema change\n</div>\n\n",
+        );
+        let errs = validate_pr(&html_hidden, &labels);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("## 4. Silent-Bug Checklist")),
+            "heading inside HTML block must fail: {errs:?}"
+        );
+        // `<details>` 안 헤더도 마찬가지다.
+        let details_hidden = base.replace(
+            sec4_original,
+            "<details>\n<summary>x</summary>\n## 4. Silent-Bug Checklist\n- [x] ok\n</details>\n\n",
+        );
+        assert!(validate_pr(&details_hidden, &labels)
+            .iter()
+            .any(|e| e.contains("## 4. Silent-Bug Checklist")));
+        // HTML 블록 안의 이슈 참조도 인정하지 않는다.
+        let no_ref = base.replace("Fixes #1050 (Refs #1031, #1046)", "None");
+        let html_ref = no_ref.replace(
+            "- Issue: None\n",
+            "- Issue: None\n\n<div>\nFixes #1050\n</div>\n",
+        );
+        assert!(validate_pr(&html_ref, &labels)
+            .iter()
+            .any(|e| e.contains("missing issue reference")));
+
+        // 양성 대조: 빈 줄로 HTML 블록을 끝낸 뒤의 헤더·내용은 정상 인정된다.
+        let closed_html = base.replace(
+            sec4_original,
+            "<details>\n<summary>checklist</summary>\n\n## 4. Silent-Bug Checklist\n- [x] INV-01 single-schema: no schema change\n</details>\n\n",
+        );
+        let closed_errs = validate_pr(&closed_html, &labels);
+        assert!(
+            closed_errs.is_empty(),
+            "heading after blank line ending HTML block must pass: {closed_errs:?}"
+        );
+        // 인라인 HTML 언급은 문단 안에서 HTML 블록을 시작하지 않는다.
+        let inline_html = base.replace(
+            "moved Korean resolution-breakdown `<details>` slot after WARNING/NOTE boxes",
+            "moved Korean resolution-breakdown slot after WARNING/NOTE boxes; see <details> usage",
+        );
+        assert!(validate_pr(&inline_html, &labels).is_empty());
+    }
+
+    #[test]
+    fn inv10_1073_nb2_residual_checkbox_marker_variant_bypass_fails() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+        let template_lines = [
+            "INV-01 single-schema preserved",
+            "INV-02 article/paragraph/item/mok & amount/duration units preserved",
+            "INV-03 no vacuous pass (no 0-row comparison, self-cache comparison, or empty-input pass)",
+            "INV-04~05 envelope immutability & no proviso/addendum/deleted/expiry context shadowing or leak",
+            "INV-06 determinism (timezone, ordering, calendar validity) verified",
+            "INV-10 negative and positive control test pair included",
+            "No secrets, OC keys, or raw law XML dumps",
+            "No private server IPs, internal infrastructure paths, or private hostnames/ports",
+            "No unnecessary `@mention` spam",
+        ];
+        // (3) `*`, `+`, 순서 목록 등 마커 변형의 미체크 템플릿 체크박스도 실질 내용이 아니다.
+        for marker in ["*", "+", "1.", "1)"] {
+            let sec4 = template_lines[..6]
+                .iter()
+                .map(|l| format!("{marker} [ ] {l}\n"))
+                .collect::<String>();
+            let sec6 = template_lines[6..]
+                .iter()
+                .map(|l| format!("{marker} [ ] {l}\n"))
+                .collect::<String>();
+            let body = replace_sections_4_and_6(&base, &sec4, &sec6);
+            let errs = validate_pr(&body, &labels);
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("## 4. Silent-Bug Checklist")),
+                "unchecked `{marker}` §4 checklist must not pass: {errs:?}"
+            );
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("## 6. Security / Mention Clean")),
+                "unchecked `{marker}` §6 checklist must not pass: {errs:?}"
+            );
+        }
+        // 단일 줄 미체크 변형도 거부한다.
+        for marker in ["*", "+", "1."] {
+            let line = format!("{marker} [ ] No secrets, OC keys, or raw law XML dumps\n");
+            let body = replace_sections_4_and_6(&base, &line, &line);
+            assert!(validate_pr(&body, &labels)
+                .iter()
+                .any(|e| e.contains("## 4. Silent-Bug Checklist")));
+        }
+        // 양성 대조: 마커 변형이라도 체크(`[x]`/`[X]`)한 항목은 확인 내용으로 인정된다.
+        for marker in ["*", "+", "1."] {
+            let sec4 = format!("{marker} [x] INV-01 single-schema: no schema change\n");
+            let sec6 = format!("{marker} [X] No secrets, OC keys, or raw law XML dumps\n");
+            let body = replace_sections_4_and_6(&base, &sec4, &sec6);
+            let errs = validate_pr(&body, &labels);
+            assert!(
+                errs.is_empty(),
+                "checked `{marker}` checklist must pass: {errs:?}"
+            );
+        }
     }
 }
