@@ -102,6 +102,24 @@ fn sha256_hex(data: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 파일 전체(길이 `len`)를 1MiB 버퍼로 스트리밍 해시한다(버킷 파일 SHA-256 검증용).
+fn sha256_hex_of_file(f: &mut File, len: u64) -> std::io::Result<String> {
+    f.seek(SeekFrom::Start(0))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut left = len;
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
@@ -189,6 +207,14 @@ pub fn bucket_of_sha(sha_hex: &str) -> Option<u8> {
 
 pub fn bucket_filename(bucket: u8) -> String {
     format!("b{bucket:02x}.pack")
+}
+
+/// 버킷/레거시 인덱스 파일명 규격(`b??.pack`, `b??.idx`)인지 판정한다.
+fn is_bucket_or_index_file_name(name: &str) -> bool {
+    (name.len() == 8 && name.starts_with('b') && name.ends_with(".pack")
+        && name.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit()))
+        || (name.len() == 7 && name.starts_with('b') && name.ends_with(".idx")
+            && name.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// 인덱스 레코드: 원문 SHA-256 -> (offset, comp_len, raw_sha256)
@@ -1021,7 +1047,8 @@ fn expected_pack_semantic_ver(root: &Path) -> Option<String> {
 /// 매니페스트 상태 판정.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ManifestState {
-    /// 파일 부재·읽기 실패·JSON 손상·스키마 불일치(비버전 디렉터리). 크래시 복구 salvage 대상.
+    /// 비버전 이름 디렉터리에서의 파일 부재·읽기 실패·JSON 손상·스키마 불일치. 크래시 복구 salvage 대상.
+    /// 버전 규격 디렉터리에서는 이 상태를 쓰지 않고 모두 `Foreign` 으로 판정한다(#1104).
     MissingOrCorrupt,
     /// 스키마·의미 버전이 기대와 일치한다.
     Valid,
@@ -1112,23 +1139,52 @@ impl ParsePackStore {
         PackManifest::new(self.expected_semantic_ver.clone().unwrap_or_default())
     }
 
+    fn has_any_bucket_files(&self) -> bool {
+        let Ok(rd) = fs::read_dir(&self.root) else { return false };
+        rd.flatten().any(|ent| {
+            ent.file_name()
+                .to_str()
+                .is_some_and(|name| is_bucket_or_index_file_name(name))
+        })
+    }
+
     /// 매니페스트를 읽어 스키마·의미 버전을 판정한다.
-    /// 스키마·의미 버전이 다르면 `Foreign` 을 돌려주어 읽기에서 제외하고 salvage 도 금지한다.
+    /// 버전 규격 디렉터리에서는 매니페스트 부재·손상도 "의미 버전을 확인할 수 없는 외부 Pack"
+    /// (`Foreign`)으로 판정하여 조회·salvage 를 모두 금지한다(#1104). 다만 버킷 파일이 하나도 없는
+    /// 빈/신규 디렉터리는 빈 상태(`MissingOrCorrupt`, salvage 대상 없음)로 조용히 처리한다.
+    /// 비버전 이름 디렉터리만 기존 크래시 복구 salvage 를 위해 `MissingOrCorrupt` 를 돌려준다.
     fn manifest_state(&self) -> (ManifestState, PackManifest) {
         let p = self.manifest_path();
+        let versioned = self.expected_semantic_ver.is_some();
+        let versioned_unattested = |reason: &str| -> (ManifestState, PackManifest) {
+            if !self.has_any_bucket_files() {
+                return (ManifestState::MissingOrCorrupt, PackManifest::default());
+            }
+            eprintln!(
+                "[주의] parse_pack 매니페스트 {reason} ({}): 의미 버전을 확인할 수 없어 다른 의미 버전 Pack 으로 간주해 폐기합니다",
+                p.display()
+            );
+            (ManifestState::Foreign, PackManifest::default())
+        };
         let bytes = match fs::read(&p) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if versioned {
+                    return versioned_unattested("부재");
+                }
                 return (ManifestState::MissingOrCorrupt, PackManifest::default());
             }
             Err(e) => {
+                if versioned {
+                    return versioned_unattested(&format!("읽기 실패: {e}"));
+                }
                 eprintln!("[주의] parse_pack 매니페스트 읽기 실패 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
                 return (ManifestState::MissingOrCorrupt, PackManifest::default());
             }
         };
         match serde_json::from_slice::<PackManifest>(&bytes) {
             Ok(m) if m.schema != MANIFEST_SCHEMA => {
-                if self.expected_semantic_ver.is_some() {
+                if versioned {
                     eprintln!(
                         "[주의] parse_pack 매니페스트 스키마 구버전 ({}: {}) — 다른 의미 버전 Pack 으로 간주해 폐기합니다",
                         p.display(), m.schema
@@ -1150,8 +1206,12 @@ impl ParsePackStore {
                 _ => (ManifestState::Valid, m),
             },
             Err(e) => {
-                eprintln!("[주의] parse_pack 매니페스트 손상 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
-                (ManifestState::MissingOrCorrupt, PackManifest::default())
+                if versioned {
+                    versioned_unattested(&format!("손상: {e}"))
+                } else {
+                    eprintln!("[주의] parse_pack 매니페스트 손상 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
+                    (ManifestState::MissingOrCorrupt, PackManifest::default())
+                }
             }
         }
     }
@@ -1166,11 +1226,7 @@ impl ParsePackStore {
         for ent in rd.flatten() {
             let p = ent.path();
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
-            let is_bucket = (name.len() == 8 && name.starts_with('b') && name.ends_with(".pack")
-                && name.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit()))
-                || (name.len() == 7 && name.starts_with('b') && name.ends_with(".idx")
-                    && name.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit()));
-            if is_bucket {
+            if is_bucket_or_index_file_name(name) {
                 let _ = fs::remove_file(&p);
             }
         }
@@ -1235,14 +1291,26 @@ impl ParsePackStore {
     }
 
     fn load_index_strict(&self, bucket: u8) -> Option<BucketIndex> {
-        // 의미 버전 디렉터리는 매니페스트가 현재 스키마·의미 버전과 일치할 때만 레코드를 읽는다.
-        if self.expected_semantic_ver.is_some() && self.manifest_state().0 != ManifestState::Valid {
-            return None;
+        // 의미 버전 디렉터리는 매니페스트가 현재 스키마·의미 버전과 일치하고, 해당 버킷이
+        // 매니페스트에 등재되어 있을 때만 인덱스를 읽는다(#1104). 파일 SHA-256 검증은
+        // O(1) 경계 검사(`contains_live_bounded`)를 방해하지 않도록 `get` 에서 수행한다.
+        let versioned = self.expected_semantic_ver.is_some();
+        if versioned {
+            let (st, m) = self.manifest_state();
+            if st != ManifestState::Valid {
+                return None;
+            }
+            if !m.buckets.contains_key(&format!("{bucket:02x}")) {
+                return None; // 매니페스트 미등재 고아 버킷은 읽지 않는다
+            }
         }
         let bpath = self.bucket_path(bucket);
         let mut f = match File::open(&bpath) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if versioned {
+                    return None; // 버전 규격 디렉터리에서는 legacy .idx 폴백도 금지한다
+                }
                 return self.load_legacy_index_from_disk(bucket);
             }
             Err(e) => {
@@ -1256,7 +1324,13 @@ impl ParsePackStore {
             return None;
         }
         match &magic {
-            m if m == PACK_MAGIC_LEGACY => self.load_legacy_index_from_disk(bucket),
+            m if m == PACK_MAGIC_LEGACY => {
+                if versioned {
+                    self.quarantine_corrupt_bucket(bucket, "버전 규격 디렉터리의 legacy KPK2 버킷");
+                    return None;
+                }
+                self.load_legacy_index_from_disk(bucket)
+            }
             m if m == PACK_MAGIC => {
                 let file_len = match f.metadata() {
                     Ok(m) => m.len(),
@@ -1361,6 +1435,67 @@ impl ParsePackStore {
             .is_some_and(|end| end <= file_len)
     }
 
+    /// 버전 규격 디렉터리에서 버킷 파일 SHA-256 이 매니페스트 등재 해시와 같은지 확인한다(#1104).
+    /// `verified_cache` 에 같은 (길이, mtime, 해시)로 검증된 기록이 있으면 전체 해시를 건너뛴다.
+    fn versioned_bucket_hash_ok(
+        &self,
+        bucket: u8,
+        f: &mut File,
+        md: &fs::Metadata,
+        bpath: &Path,
+    ) -> bool {
+        let (st, m) = self.manifest_state();
+        if st != ManifestState::Valid {
+            return false;
+        }
+        let Some(mb) = m.buckets.get(&format!("{bucket:02x}")) else { return false };
+        let file_len = md.len();
+        let expected_sha = mb.file_sha256.as_str();
+        let mtime_ns = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        let verified_hit = mtime_ns.is_some_and(|mt| {
+            self.verified_cache.lock().ok().is_some_and(|g| {
+                g.get(&bucket).is_some_and(|(l, m, sha, _)| {
+                    *l == file_len && *m == mt && sha.as_str() == expected_sha
+                })
+            })
+        });
+        if verified_hit {
+            return true;
+        }
+        let actual = match sha256_hex_of_file(f, file_len) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "[주의] parse_pack 버킷 해시 읽기 실패 ({}): {e} — 미스로 처리합니다",
+                    bpath.display()
+                );
+                return false;
+            }
+        };
+        if actual != expected_sha {
+            self.quarantine_corrupt_bucket(
+                bucket,
+                &format!("매니페스트 file_sha256 불일치 (실제 {actual}, 기대 {expected_sha})"),
+            );
+            return false;
+        }
+        if let Some(mt) = mtime_ns {
+            if let Ok(mut g) = self.verified_cache.lock() {
+                let entry = g
+                    .entry(bucket)
+                    .or_insert_with(|| (file_len, mt, actual.clone(), HashSet::new()));
+                if entry.0 != file_len || entry.1 != mt || entry.2 != actual {
+                    *entry = (file_len, mt, actual.clone(), HashSet::new());
+                }
+            }
+        }
+        true
+    }
+
     /// 단일 엔트리를 조회한다. 손상·절단·헤더 체크섬 불일치·해제 후 해시 불일치는 패닉 없이
     /// None(안전 Miss)을 돌려주며, 레코드 단위 손상은 형제 레코드를 지우지 않는다(BLK-6).
     pub fn get(&self, sha_hex: &str) -> Option<Vec<u8>> {
@@ -1382,13 +1517,22 @@ impl ParsePackStore {
                 return None;
             }
         };
-        let file_len = match f.metadata() {
-            Ok(m) => m.len(),
+        let md = match f.metadata() {
+            Ok(m) => m,
             Err(e) => {
                 eprintln!("[주의] parse_pack 메타데이터 조회 실패 ({}): {e} — 미스로 처리합니다", bpath.display());
                 return None;
             }
         };
+        let file_len = md.len();
+        if self.expected_semantic_ver.is_some() {
+            if !self.versioned_bucket_hash_ok(bucket, &mut f, &md, &bpath) {
+                return None;
+            }
+            if f.seek(SeekFrom::Start(0)).is_err() {
+                return None;
+            }
+        }
         let mut hdr_buf = [0u8; PACK_HDR_LEN];
         let hdr_len = (file_len as usize).min(PACK_HDR_LEN);
         if hdr_len < 4 || f.read_exact(&mut hdr_buf[..hdr_len]).is_err() {
@@ -1634,11 +1778,13 @@ impl ParsePackStore {
         let fs_pack = pre_read_pack.unwrap_or_else(|| fs::read(&bpath).ok());
 
         // 완료 판정: 매니페스트의 단일 파일 SHA-256 과 실제 파일 바이트가 일치해야 완료다(BLK-3).
-        // legacy KPK2 는 매니페스트 이전 형식이라 인덱스 검증으로 정상 로드될 때만 사용한다.
+        // legacy KPK2 는 매니페스트 이전 형식이라 비버전 디렉터리에서만 인덱스 검증으로 사용한다.
+        // 버전 규격 디렉터리에서는 매니페스트가 없는 legacy 버킷을 완료로 인정하지 않는다(#1104).
+        let versioned = self.expected_semantic_ver.is_some();
         let committed = pre_read_committed.unwrap_or_else(|| match (&manifest_entry, &fs_pack) {
             (Some(mb), Some(pb)) => sha256_hex(pb) == mb.file_sha256,
             (Some(_), None) => false,
-            (None, Some(pb)) => classify_pack(pb) == PackKind::LegacyDeflate,
+            (None, Some(pb)) => !versioned && classify_pack(pb) == PackKind::LegacyDeflate,
             (None, None) => false,
         });
 
@@ -1684,9 +1830,15 @@ impl ParsePackStore {
         if !committed {
             // 매니페스트 미기록/불일치/footer 손상 KPK3 버킷: footer 인덱스 또는 자기서술형 레코드 헤더
             // 선형 스캔으로 검증된 형제 레코드만 보존용으로 건진다(BLK-7 / #412 BLK-3).
-            let salvaged = fs_pack
-                .as_deref()
-                .and_then(|pb| self.salvage_v3_bucket(bucket, pb));
+            // 단, 버전 규격 디렉터리에서는 매니페스트가 증명하지 못한 버킷 레코드를 절대 salvage 하지
+            // 않는다(#1104). 다른 의미 버전 레코드가 현재 버전으로 부활하는 과소무효화를 막기 위함이다.
+            let salvaged = if versioned {
+                None
+            } else {
+                fs_pack
+                    .as_deref()
+                    .and_then(|pb| self.salvage_v3_bucket(bucket, pb))
+            };
             return self.put_kpk3_uncommitted(bucket, batch, updates, salvaged);
         }
 
@@ -2961,6 +3113,101 @@ mod tests {
         let mc: Value = serde_json::from_slice(&fs::read(custom.join(MANIFEST_FILE)).unwrap()).unwrap();
         assert_eq!(mc["semantic_ver"], json!(""));
         assert_eq!(sc.get(&k1).as_deref(), Some(b1.as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1104_versioned_dir_never_reads_or_salvages_unattested_buckets() {
+        // INV-10 양성/음성 대조: 버전 규격 디렉터리에서는 매니페스트가 의미 버전과 버킷 해시를
+        // 증명할 때만 레코드를 읽고, 증명되지 않는 버킷은 조회·salvage 둘 다 금지한다(#1104).
+        // 비버전 이름 디렉터리의 크래시 복구 salvage 는 양성 대조로 유지됨을 함께 확인한다.
+        let base = mk_tmp("issue1104_unattested");
+        let v1 = "1111111111111111";
+        let v2 = "2222222222222222";
+        let v3 = "3333333333333333";
+        let v4 = "4444444444444444";
+        let v5 = "5555555555555555";
+        let k = |tail: &str| format!("4a{}", tail.repeat(62));
+        let (k1, k2, k3, k4, k5, k6, k7) = (
+            k("1"),
+            k("2"),
+            k("3"),
+            k("4"),
+            k("5"),
+            k("6"),
+            k("7"),
+        );
+        let k_other = format!("5b{}", "a".repeat(62));
+        let p = |tag: &str| format!("{{\"id\":\"{tag}\"}}").into_bytes();
+
+        // 양성: 버전 규격 디렉터리 정상 기록·조회, 같은 버킷 추가 기록은 형제를 보존한다.
+        let dir_v1 = base.join(format!("parse_ctx_v_{v1}"));
+        let s1 = ParsePackStore::new(dir_v1.clone());
+        assert_eq!(s1.put_batch(&[(k1.clone(), p("v1-1")), (k2.clone(), p("v1-2"))]).unwrap(), 2);
+        assert_eq!(s1.get(&k1).as_deref(), Some(p("v1-1").as_slice()));
+        assert_eq!(s1.put_batch(&[(k3.clone(), p("v1-3"))]).unwrap(), 1);
+        assert_eq!(s1.get(&k1).as_deref(), Some(p("v1-1").as_slice()));
+        assert_eq!(s1.get(&k2).as_deref(), Some(p("v1-2").as_slice()));
+        assert_eq!(s1.get(&k3).as_deref(), Some(p("v1-3").as_slice()));
+        let bucket_file = dir_v1.join(bucket_filename(0x4a));
+
+        // 음성 1: 매니페스트 부재(버킷만 복사) → 조회 미스, put_batch 후에도 구 레코드 salvage 금지.
+        let dir_v2 = base.join(format!("parse_ctx_v_{v2}"));
+        fs::create_dir_all(&dir_v2).unwrap();
+        fs::copy(&bucket_file, dir_v2.join(bucket_filename(0x4a))).unwrap();
+        let s2 = ParsePackStore::new(dir_v2.clone());
+        assert!(s2.get(&k1).is_none(), "missing manifest must not serve V1 records under V2");
+        assert_eq!(s2.put_batch(&[(k4.clone(), p("v2-4"))]).unwrap(), 1);
+        assert!(s2.get(&k1).is_none(), "V1 record must not be salvaged into V2 on missing manifest");
+        assert_eq!(s2.get(&k4).as_deref(), Some(p("v2-4").as_slice()));
+        let m2: Value = serde_json::from_slice(&fs::read(dir_v2.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(m2["semantic_ver"], json!(v2));
+        assert!(m2["buckets"].get("4a").is_some(), "new batch bucket must be recorded: {m2}");
+
+        // 음성 2: 매니페스트 손상 → 조회 미스, put_batch 후 구 레코드 salvage 금지.
+        let dir_v3 = base.join(format!("parse_ctx_v_{v3}"));
+        fs::create_dir_all(&dir_v3).unwrap();
+        for ent in fs::read_dir(&dir_v1).unwrap().flatten() {
+            fs::copy(ent.path(), dir_v3.join(ent.file_name())).unwrap();
+        }
+        fs::write(dir_v3.join(MANIFEST_FILE), b"{\"schema\":3,\"semantic_ver\":\"33").unwrap();
+        let s3 = ParsePackStore::new(dir_v3.clone());
+        assert!(s3.get(&k1).is_none());
+        assert_eq!(s3.put_batch(&[(k5.clone(), p("v3-5"))]).unwrap(), 1);
+        assert!(s3.get(&k1).is_none(), "V1 record must not be salvaged into V3 on corrupt manifest");
+        assert_eq!(s3.get(&k5).as_deref(), Some(p("v3-5").as_slice()));
+
+        // 음성 3: 유효 매니페스트지만 버킷 파일 SHA-256 불일치 → 조회 미스, put_batch 는 salvage 없이 재구성.
+        let dir_v4 = base.join(format!("parse_ctx_v_{v4}"));
+        let s4 = ParsePackStore::new(dir_v4.clone());
+        assert_eq!(s4.put_batch(&[(k6.clone(), p("v4-6"))]).unwrap(), 1);
+        fs::copy(&bucket_file, dir_v4.join(bucket_filename(0x4a))).unwrap();
+        let s4_fresh = ParsePackStore::new(dir_v4.clone());
+        assert!(s4_fresh.get(&k1).is_none(), "bucket hash mismatch must not serve V1 records");
+        assert_eq!(s4_fresh.put_batch(&[(k7.clone(), p("v4-7"))]).unwrap(), 1);
+        assert!(s4_fresh.get(&k1).is_none(), "hash-mismatched bucket must not be salvaged");
+        assert_eq!(s4_fresh.get(&k7).as_deref(), Some(p("v4-7").as_slice()));
+
+        // 음성 4: 유효 매니페스트에 등재되지 않은 고아 버킷 → 조회 미스.
+        let dir_v5 = base.join(format!("parse_ctx_v_{v5}"));
+        let s5 = ParsePackStore::new(dir_v5.clone());
+        assert_eq!(s5.put_batch(&[(k_other.clone(), p("v5-other"))]).unwrap(), 1);
+        fs::copy(&bucket_file, dir_v5.join(bucket_filename(0x4a))).unwrap();
+        let s5_fresh = ParsePackStore::new(dir_v5.clone());
+        assert!(s5_fresh.get(&k1).is_none(), "orphan bucket not listed in manifest must not be read");
+        assert_eq!(s5_fresh.get(&k_other).as_deref(), Some(p("v5-other").as_slice()));
+
+        // 양성(대조): 비버전 이름 디렉터리는 매니페스트가 사라져도 기존 크래시 복구 salvage 가 유지된다.
+        let custom = base.join("custom_pack");
+        let sc = ParsePackStore::new(custom.clone());
+        assert_eq!(sc.put_batch(&[(k1.clone(), p("c-1")), (k2.clone(), p("c-2"))]).unwrap(), 2);
+        fs::remove_file(custom.join(MANIFEST_FILE)).unwrap();
+        let sc2 = ParsePackStore::new(custom.clone());
+        assert_eq!(sc2.put_batch(&[(k3.clone(), p("c-3"))]).unwrap(), 1);
+        assert_eq!(sc2.get(&k1).as_deref(), Some(p("c-1").as_slice()), "unversioned crash salvage must stay intact");
+        assert_eq!(sc2.get(&k2).as_deref(), Some(p("c-2").as_slice()));
+        assert_eq!(sc2.get(&k3).as_deref(), Some(p("c-3").as_slice()));
 
         let _ = fs::remove_dir_all(&base);
     }
