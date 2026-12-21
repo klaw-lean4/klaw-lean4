@@ -3920,6 +3920,31 @@ fn ctx_pack_entry_valid(store: &klaw_pack::parse_pack::ParsePackStore, sha: &str
     ctx_skeleton_envelope_valid(sha, &val)
 }
 
+/// Pack 히트 경로의 엔트리 봉투 검증(#1104; INV-03/04/05).
+/// - 문맥(ctx) 엔트리는 `ctx_skeleton_envelope_valid` 와 같은 엄격 기준(`sha256 == key`,
+///   `context` 가 JSON `true`, `doc` 은 없음/`null`/`""`)을 쓴다.
+/// - 비문맥(raw) 엔트리는 JSON 객체이며 `sha256` 문자열이 키와 같고, `context` 는 없음/`null`/`false`,
+///   `doc` 은 없음/`null`(요청 doc 이 빈 경우) 또는 요청 doc 과 같은 문자열이어야 한다.
+fn pack_entry_envelope_valid(sha: &str, val: &Value, is_ctx: bool, expected_doc: &str) -> bool {
+    if is_ctx {
+        return expected_doc.is_empty() && ctx_skeleton_envelope_valid(sha, val);
+    }
+    let Some(obj) = val.as_object() else { return false };
+    match obj.get("sha256") {
+        Some(Value::String(s)) if s == sha => {}
+        _ => return false,
+    }
+    match obj.get("context") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        _ => return false,
+    }
+    match obj.get("doc") {
+        None | Some(Value::Null) => expected_doc.is_empty(),
+        Some(Value::String(s)) => s == expected_doc,
+        _ => false,
+    }
+}
+
 fn stage_parse(b: &mut Build) -> R<bool> {
     let all_files = b.all_files();
     let tmp = b.tmp()?;
@@ -4408,16 +4433,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     let Some(raw_bytes) = store.get(sha) else { continue };
                     match serde_json::from_slice::<Value>(&raw_bytes) {
                         Ok(val) => {
-                            let val_doc = val.get("doc").and_then(|x| x.as_str()).unwrap_or("");
                             let expected_doc = if is_ctx { "" } else { b.a.doc.as_str() };
-                            let doc_ok = val_doc == expected_doc;
-                            // 페이로드의 sha256·context·doc 표지가 조회 요청과 정확히 일치할 때만 히트로 인정한다(INV-05).
-                            if id_str(&val["sha256"]) != *sha
-                                || truthy(val.get("context")) != is_ctx
-                                || !doc_ok
-                            {
+                            // 페이로드의 sha256·context·doc 봉투가 조회 요청과 엄격히 일치할 때만 히트로 인정한다(INV-04/05, #1104).
+                            if !pack_entry_envelope_valid(sha, &val, is_ctx, expected_doc) {
                                 eprintln!(
-                                    "[주의] parse Pack 엔트리 메타 불일치로 미스 처리합니다 ({f}, key={sha}, is_ctx={is_ctx})"
+                                    "[주의] parse Pack 엔트리 메타·봉투 불일치로 미스 처리합니다 ({f}, key={sha}, is_ctx={is_ctx})"
                                 );
                                 continue;
                             }
@@ -21082,6 +21102,143 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn run_pack_hit_case(
+        dir: &Path,
+        tag: &str,
+        is_ctx_pack: bool,
+        law: &Value,
+    ) -> (Result<(), String>, Option<Value>) {
+        let raw_dir = dir.join("raw");
+        let ctx_dir = dir.join("ctx");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&ctx_dir).unwrap();
+        let xml_path = if is_ctx_pack {
+            ctx_dir.join("ctx_law.xml")
+        } else {
+            raw_dir.join("raw_law.xml")
+        };
+        fs::write(&xml_path, b"<law id=\"090001\"/>\n").unwrap();
+        let sha = sha256_file(&xml_path.to_string_lossy()).unwrap();
+        let mut law = law.clone();
+        law["sha256"] = json!(sha);
+        let case_dir = dir.join(tag);
+        fs::create_dir_all(&case_dir).unwrap();
+        let cache_dir = case_dir.join("cache");
+        let pack_subdir = if is_ctx_pack {
+            format!("parse_ctx_v_{PARSE_CTX_VER_BASE}")
+        } else {
+            format!("parse_raw_v_{PARSE_CACHE_VER_BASE}")
+        };
+        let store = klaw_pack::parse_pack::ParsePackStore::new(cache_dir.join(pack_subdir));
+        store.put_batch(&[(sha, std_line(&law))]).unwrap();
+        let mut bins = HashMap::new();
+        bins.insert("klaw-xml", dir.join("sentinel_no_klaw_xml").to_string_lossy().into_owned());
+        let mut argv: Vec<String> = vec![
+            "all".into(),
+            "--raw".into(),
+            raw_dir.to_string_lossy().into(),
+            "--out".into(),
+            case_dir.join("out").to_string_lossy().into(),
+            "--parse-cache".into(),
+            case_dir.join("missing.pkl").to_string_lossy().into(),
+            "--no-lean".into(),
+            "--no-sem".into(),
+            "--cache-dir".into(),
+            cache_dir.to_string_lossy().into(),
+        ];
+        if is_ctx_pack {
+            argv.push("--context".into());
+            argv.push(ctx_dir.to_string_lossy().into());
+        }
+        let mut b = Build::new(
+            parse_args(&argv),
+            Env { rust_root: dir.to_path_buf(), bins, probe: ctx_test_probe() },
+        )
+        .unwrap();
+        let res = stage_parse(&mut b).map(|_| ());
+        let laws = b
+            .laws_path
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|x| serde_json::from_slice::<Value>(&x).ok());
+        (res, laws)
+    }
+
+    #[test]
+    fn inv10_issue1104_pack_hit_envelope_strict_variants() {
+        let dir = mk_temp_dir("inv10_1104_pack_env");
+
+        // 양성(문맥): 정합 문맥 골격은 klaw-xml 없이 히트하고 file 우선 정규화된다.
+        let clean_ctx = ctx_test_law_json("", "090001", true, None, false);
+        let (res, laws) = run_pack_hit_case(&dir, "ctx_clean", true, &clean_ctx);
+        res.expect("clean ctx Pack entry must hit without spawning klaw-xml");
+        let laws = laws.expect("laws.jsonl must exist");
+        assert_eq!(laws["context"], json!(true));
+        assert_eq!(laws.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
+
+        // 양성(문맥): doc="" 와 doc=null 은 유효한 문맥 봉투다.
+        let mut empty_doc = clean_ctx.clone();
+        empty_doc["doc"] = json!("");
+        let (res, _laws) = run_pack_hit_case(&dir, "ctx_doc_empty_ok", true, &empty_doc);
+        res.expect("doc=\"\" must be accepted as valid ctx envelope");
+        let mut null_doc = clean_ctx.clone();
+        null_doc["doc"] = Value::Null;
+        let (res, _laws) = run_pack_hit_case(&dir, "ctx_doc_null_ok", true, &null_doc);
+        res.expect("doc=null must be accepted as valid ctx envelope");
+
+        // 음성 1: context 가 JSON true 가 아닌 문자열 "false" → 히트 금지(미스→klaw-xml).
+        let mut ctx_str = clean_ctx.clone();
+        ctx_str["context"] = json!("false");
+        let (res_s, laws_s) = run_pack_hit_case(&dir, "ctx_string_false", true, &ctx_str);
+        let err = res_s.expect_err("context:\"false\" string must not hit as valid ctx envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+        assert!(laws_s.is_none());
+
+        // 음성 2: doc 타입 오류(숫자) → 히트 금지.
+        let mut doc_num = clean_ctx.clone();
+        doc_num["doc"] = json!(123);
+        let (res_d, laws_d) = run_pack_hit_case(&dir, "ctx_doc_num", true, &doc_num);
+        let err = res_d.expect_err("doc:123 must not hit as valid ctx envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+        assert!(laws_d.is_none());
+
+        // 음성 3: context 필드 누락 → 히트 금지.
+        let mut no_ctx = clean_ctx.clone();
+        no_ctx.as_object_mut().unwrap().remove("context");
+        let (res_m, _laws_m) = run_pack_hit_case(&dir, "ctx_missing", true, &no_ctx);
+        let err = res_m.expect_err("context missing must not hit as valid ctx envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
+        // 양성(raw): 정합 원시 골격은 히트한다.
+        let clean_raw = ctx_test_law_json("", "090001", false, None, false);
+        let (res_r, laws_r) = run_pack_hit_case(&dir, "raw_clean", false, &clean_raw);
+        res_r.expect("clean raw Pack entry must hit without spawning klaw-xml");
+        let laws_r = laws_r.expect("raw laws.jsonl must exist");
+        assert_eq!(laws_r.as_object().unwrap().keys().next().map(String::as_str), Some("file"));
+
+        // 음성 4(raw): doc 타입 오류(숫자) → 히트 금지.
+        let mut raw_doc_num = clean_raw.clone();
+        raw_doc_num["doc"] = json!(123);
+        let (res_rd, _laws_rd) = run_pack_hit_case(&dir, "raw_doc_num", false, &raw_doc_num);
+        let err = res_rd.expect_err("raw doc:123 must not hit as valid raw envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
+        // 음성 5(raw): context 가 문자열 "false"(truthy) → 히트 금지.
+        let mut raw_ctx_str = clean_raw.clone();
+        raw_ctx_str["context"] = json!("false");
+        let (res_rs, _laws_rs) = run_pack_hit_case(&dir, "raw_ctx_string_false", false, &raw_ctx_str);
+        let err = res_rs.expect_err("raw context:\"false\" string must not hit as raw envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
+        // 음성 6(raw): context 가 JSON true(문맥 표지) → 히트 금지.
+        let mut raw_ctx_true = clean_raw.clone();
+        raw_ctx_true["context"] = json!(true);
+        let (res_rt, _laws_rt) = run_pack_hit_case(&dir, "raw_ctx_true", false, &raw_ctx_true);
+        let err = res_rt.expect_err("raw context:true must not hit as raw envelope");
+        assert!(err.contains("klaw-xml"), "expected sentinel klaw-xml spawn error, got {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn inv10_917_read_capped_line_enforces_cap_and_strips_crlf() {
