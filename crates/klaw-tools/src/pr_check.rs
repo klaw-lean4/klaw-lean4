@@ -149,36 +149,23 @@ fn is_substantive_section_line(line: &str) -> bool {
     normalized.chars().any(|c| c.is_alphanumeric())
 }
 
+/// 저장소에 정의된 실제 정준 `mission:*` 라벨 허용 목록(`#1085`, `#1088` NB-1).
+pub const ALLOWED_MISSION_LABELS: &[&str] = &[
+    "mission:M0-spec",
+    "mission:M1-statute",
+    "mission:M2-judgment",
+    "mission:M3-enacted",
+    "mission:M4-bill",
+];
+
 pub fn is_valid_mission_label(label: &str) -> bool {
-    let Some(rest) = label.strip_prefix("mission:") else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    if chars.next() != Some('M') || !chars.next().is_some_and(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    // 접미사는 `-` 뒤에 영숫자만 오는 그룹의 반복만 허용한다(`mission:M0-spec`).
-    // `mission:TODO` 같은 임의 접미사는 거부한다.
-    let mut rest = &rest[2..];
-    while !rest.is_empty() {
-        let Some((_, tail)) = rest.split_once('-') else {
-            return false;
-        };
-        let seg_len = tail
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .count();
-        if seg_len == 0 {
-            return false;
-        }
-        rest = &tail[seg_len..];
-    }
-    true
+    ALLOWED_MISSION_LABELS.contains(&label)
 }
 
-/// 인라인 코드 구간(백틱 런 쌍 사이)을 제거한다. 닫히지 않은 백틱은 끝까지 제거한다.
+/// 인라인 코드 구간(백틱 런 쌍 사이)을 비공백 구분자(` ; `)로 치환해 제거한다(`#1088` BLK-1).
+/// 닫히지 않은 백틱은 끝까지 제거한다(fail-closed, `INV-03`).
 fn strip_inline_code(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len() + 16);
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '`' {
@@ -190,7 +177,6 @@ fn strip_inline_code(text: &str) -> String {
             chars.next();
             run += 1;
         }
-        // 같은 길이의 백틱 런이 다시 나타날 때까지 건너뛴다.
         let mut closed = false;
         while let Some(c) = chars.next() {
             if c == '`' {
@@ -205,6 +191,7 @@ fn strip_inline_code(text: &str) -> String {
                 }
             }
         }
+        out.push_str(" ; ");
         if !closed {
             break;
         }
@@ -220,19 +207,13 @@ pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
     // `## ` 2단계 헤더 위치를 순서대로 수집한다.
     let mut h2_headings: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        // 4칸 이상 들여쓰기는 마크다운 코드 블록이라 헤더로 보지 않는다(#1085 NB2).
-        let mut indent = 0usize;
-        for ch in line.chars() {
-            match ch {
-                ' ' => indent += 1,
-                '\t' => indent += 4,
-                _ => break,
-            }
-        }
-        if indent >= 4 {
+        // CommonMark ATX 헤더는 선행 ASCII 공백(`' '`) 최대 3칸만 허용한다(#1085 NB2, #1088 NB-2).
+        let after_spaces = line.trim_start_matches(' ');
+        let leading_ascii_spaces = line.len() - after_spaces.len();
+        if leading_ascii_spaces >= 4 {
             continue;
         }
-        let t = line.trim();
+        let t = after_spaces.trim_end_matches([' ', '\t']);
         if t.starts_with("## ") {
             h2_headings.push((idx, t));
         }
@@ -685,14 +666,76 @@ mod tests {
     fn inv10_1085_nb2_inline_code_indented_heading_and_mission_suffix_gaps_fail() {
         let base = compliant_body_1051();
 
-        // 양성: 실제 사용 접미사(M0·M4·M1-statute)는 통과한다.
-        for label in ["mission:M0", "mission:M4", "mission:M1-statute"] {
-            assert!(validate_pr(&base, &[label.to_string()]).is_empty(), "{label} must pass");
+        // 양성: 저장소 실제 정준 mission 라벨 5종은 모두 통과한다(#1088 NB-1).
+        for label in ALLOWED_MISSION_LABELS {
+            assert!(
+                validate_pr(&base, &[(*label).to_string()]).is_empty(),
+                "{label} must pass"
+            );
         }
-        // 음성: 임의 접미사는 거부한다.
-        assert!(validate_pr(&base, &["mission:TODO".to_string()])
-            .iter()
-            .any(|e| e.contains("missing mission label")));
+        // 음성: 미정의 번호·임의 접미사(`M0`, `M4`, `M5`, `M99-foo`, `M0-TODO`, `TODO`)는 모두 거부한다(#1088 NB-1).
+        for bad_label in [
+            "mission:TODO",
+            "mission:M0",
+            "mission:M4",
+            "mission:M5",
+            "mission:M99-foo",
+            "mission:M0-TODO",
+        ] {
+            assert!(
+                validate_pr(&base, &[bad_label.to_string()])
+                    .iter()
+                    .any(|e| e.contains("missing mission label")),
+                "{bad_label} must be rejected"
+            );
+        }
+
+        // 음성(#1088 BLK-1): 인라인 코드 제거 후 양쪽 문자열 접합 우회 3종을 모두 거부한다.
+        for spliced in ["Fix`x`es #1050", "Fixes #`x`1050", "Fixes `x` #1050"] {
+            let spoof = base.replace("Fixes #1050 (Refs #1031, #1046)", spliced);
+            assert!(
+                validate_pr(&spoof, &["mission:M0-spec".to_string()])
+                    .iter()
+                    .any(|e| e.contains("missing issue reference")),
+                "spliced inline-code spoof must fail: {spliced}"
+            );
+        }
+        // 양성(#1088 BLK-1): 인라인 코드 인접 평문 이슈 참조는 정상 통과한다.
+        for adjacent_valid in [
+            "`note` Fixes #1050",
+            "`note`Fixes #1050",
+            "Fixes #1050`note`",
+        ] {
+            let ok_body = base.replace("Fixes #1050 (Refs #1031, #1046)", adjacent_valid);
+            assert!(
+                validate_pr(&ok_body, &["mission:M0-spec".to_string()]).is_empty(),
+                "adjacent plain issue ref must pass: {adjacent_valid}"
+            );
+        }
+
+        // 음성(#1088 NB-2): NBSP(U+00A0)·EM SPACE(U+2003)·FF(U+000C)·탭 선행/후행 헤더는 모두 거부한다.
+        for ws_prefix in ["\u{00A0}", " \u{00A0}", "\u{2003}", "\u{000C}", "\t"] {
+            let bad_hdr = base.replace(
+                "## 1. Issue & Mission",
+                &format!("{ws_prefix}## 1. Issue & Mission"),
+            );
+            assert!(
+                validate_pr(&bad_hdr, &["mission:M0-spec".to_string()])
+                    .iter()
+                    .any(|e| e.contains("## 1. Issue & Mission")),
+                "non-ASCII/tab leading whitespace heading must fail: {ws_prefix:?}"
+            );
+        }
+        let trailing_nbsp = base.replace("## 1. Issue & Mission", "## 1. Issue & Mission\u{00A0}");
+        assert!(
+            validate_pr(&trailing_nbsp, &["mission:M0-spec".to_string()])
+                .iter()
+                .any(|e| e.contains("## 1. Issue & Mission")),
+            "trailing NBSP heading must fail"
+        );
+        let trailing_ascii_ws =
+            base.replace("## 1. Issue & Mission", "## 1. Issue & Mission \t ");
+        assert!(validate_pr(&trailing_ascii_ws, &["mission:M0-spec".to_string()]).is_empty());
 
         // 양성: 3칸 들여쓴 헤더는 여전히 헤더로 인정한다.
         let three_space = base.replace("## 1. Issue & Mission", "   ## 1. Issue & Mission");
