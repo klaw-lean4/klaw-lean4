@@ -18856,7 +18856,7 @@ fn main() {
         };
 
         // B-1 / B-1a / B-1b 양성 대조(전건 rustc rc=0 유효 Rust):
-        let pos_pairs: [(&str, &str); 22] = [
+        let pos_pairs: [(&str, &str); 37] = [
             // 1. 형제 모듈 스코프 별칭 + 파일 최상위 fn helper
             (
                 "mod a { use std::mem::size_of as helper; pub fn other() -> usize { helper::<u8>() } } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { helper() }",
@@ -18967,6 +18967,81 @@ fn main() {
                 "mod m0 { pub fn real_h() -> u32 { 1 } } mod m1 { pub use super::m0::real_h as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> u32 { use m9::h9 as helper; helper() }",
                 "mod m0 { pub fn real_h() -> u32 { 2 } } mod m1 { pub use super::m0::real_h as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> u32 { use m9::h9 as helper; helper() }",
             ),
+            // 23. #1087 BLK-1a: 중간 모듈의 로컬 `type` 별칭(`pub use types::Thing as helper;`)이 같은 모듈의 값 글로브(`pub use crate::real::*;`)를 가리지 않는다.
+            (
+                "pub mod types { pub type Thing = u32; } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub mod types { pub type Thing = u32; } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 24. #1087 BLK-1b: 중간 모듈의 중괄호 `struct` 별칭(값 생성자 없음)이 같은 모듈의 값 글로브 재수출을 가리지 않는다.
+            (
+                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub mod a { #[allow(unused_imports)] pub use crate::types::Thing as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 25. #1087 BLK-1c: 직접 스코프의 중괄호 `struct` 별칭(`use types::Thing as helper;`)이 같은 스코프의 값 글로브(`use real::*;`) 이름 변경 피호출을 가리지 않는다.
+            (
+                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 1 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::types::Thing as helper; use crate::real::*; helper() }",
+                "pub mod types { pub struct Thing { pub x: u32 } } pub fn real_h() -> u32 { 2 } pub mod real { pub use crate::real_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::types::Thing as helper; use crate::real::*; helper() }",
+            ),
+            // 26. #1087 BLK-1d: 중간 모듈의 외부 trait 별칭(`pub use std::fmt::Debug as helper;`) + 값 글로브(`pub use crate::ext::*;`)를 글로브로 재수입할 때 값 피호출을 추적한다.
+            (
+                "mod ext { pub fn helper() -> u32 { 1 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "mod ext { pub fn helper() -> u32 { 2 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 27. #1087 BLK-1e: 같은 모듈을 명시 `use crate::a::helper;` 로 수입할 때도 외부 trait 별칭이 값 글로브 피호출을 가리지 않는다.
+            (
+                "mod ext { pub fn helper() -> u32 { 1 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+                "mod ext { pub fn helper() -> u32 { 2 } } pub mod a { #[allow(unused_imports)] pub use std::fmt::Debug as helper; pub use crate::ext::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+            ),
+            // 28. #1087 BLK-1f: 파일 루트의 외부 trait 별칭(`use std::fmt::Debug as helper;`)이 루트 값 글로브(`use crate::ext::*;`)를 가리지 않는다.
+            (
+                "mod ext { pub fn helper() -> u32 { 1 } } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; pub fn main_fn() -> u32 { helper() }",
+                "mod ext { pub fn helper() -> u32 { 2 } } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; pub fn main_fn() -> u32 { helper() }",
+            ),
+            // 29. #1087 BLK-1g: 루트 외부 trait 별칭 + 루트 값 글로브를 `pub mod a { pub use super::*; }` 경유 명시 `use crate::a::helper;` 로 수입해도 원본 이름 변경 피호출을 추적한다.
+            (
+                "pub fn real_h() -> u32 { 1 } pub mod x { pub use crate::real_h as helper; } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::x::*; pub mod a { pub use super::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+                "pub fn real_h() -> u32 { 2 } pub mod x { pub use crate::real_h as helper; } #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::x::*; pub mod a { pub use super::*; } pub fn main_fn() -> u32 { use crate::a::helper; helper() }",
+            ),
+            // 30. #1087 BLK-1h: 안쪽 블록 글로브가 순수 타입 자유 정의(`pub trait helper {}`)만 매칭하면 바깥 스코프의 이름 변경 값 별칭(`use real::real_h as helper;`) 탐색을 계속한다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub mod a { #[allow(dead_code)] pub trait helper {} } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use crate::a::*; helper() } }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub mod a { #[allow(dead_code)] pub trait helper {} } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use crate::a::*; helper() } }",
+            ),
+            // 31. #1087 BLK-1i: 루트 이름 변경 값 별칭 + 함수 본문 글로브 순수 타입(`pub trait helper {}`) 변형에서도 바깥 값 별칭을 추적한다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub mod a { #[allow(dead_code)] pub trait helper {} } use real::real_h as helper; pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::a::*; helper() }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub mod a { #[allow(dead_code)] pub trait helper {} } use real::real_h as helper; pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::a::*; helper() }",
+            ),
+            // 32. #1087 BLK-1j: 안쪽 블록의 외부 trait 별칭(`use std::fmt::Debug as helper;`)이 바깥 블록의 이름 변경 값 별칭을 가리지 않는다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use std::fmt::Debug as helper; helper() } }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use std::fmt::Debug as helper; helper() } }",
+            ),
+            // 33. #1087 BLK-1k: 표준 라이브러리 모듈 별칭(`use std::fmt as helper;`) 및 원시 타입 별칭(`use std::primitive::u32 as h2;`)도 타입 이름공간 전용이므로 바깥 값 피호출을 가리지 않는다.
+            (
+                "fn helper() -> u32 { 1 } fn h2() -> u32 { 10 } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::fmt as helper; #[allow(unused_imports)] use std::primitive::u32 as h2; helper() + h2() }",
+                "fn helper() -> u32 { 2 } fn h2() -> u32 { 10 } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::fmt as helper; #[allow(unused_imports)] use std::primitive::u32 as h2; helper() + h2() }",
+            ),
+            // 34. #1087 BLK-2a: 중간 모듈 별칭(`pub mod a { pub use crate::real as b; }`)을 거친 글로브(`use crate::a::b::*;`)의 이름 변경 대상을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+            // 35. #1087 BLK-2b: 루트 모듈 별칭(`use crate::real as a;`)을 거친 글로브(`use crate::a::*;`)의 이름 변경 대상을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } use crate::real as a; pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } use crate::real as a; pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 36. #1087 BLK-2c: 함수 블록 로컬 `{self as a}` 모듈 별칭(`use crate::real::{self as a}; use a::*;`) 경유 이름 변경 대상도 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use crate::real::{self as a}; { use a::*; helper() } }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { use crate::real::{self as a}; { use a::*; helper() } }",
+            ),
+            // 37. #1087 BLK-2d: 글로브로 재수출된 모듈 별칭(`m1::b -> a::* -> use crate::a::b::*;`) 다단 체인 경유 이름 변경 대상도 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod m1 { pub use crate::real as b; } pub mod a { pub use crate::m1::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod m1 { pub use crate::real as b; } pub mod a { pub use crate::m1::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -18981,16 +19056,18 @@ fn main() {
         }
 
         // B-1 / B-1a / B-1b 음성 대조(전건 rustc rc=0 유효 Rust):
-        let neg_root_a = "use std::mem::size_of as helper; pub fn main_fn() -> usize { helper::<u8>() }";
+        let neg_root_a =
+            "use std::mem::size_of as helper; pub fn main_fn() -> usize { helper::<u8>() }";
         assert_valid_rust(snippet_idx, neg_root_a);
         snippet_idx += 1;
         let neg_root_out = buildsig::extract_fn_normalized(neg_root_a, &["main_fn"]).unwrap();
         assert!(
-            neg_root_out.contains("unresolved:helper") && !neg_root_out.contains("helper:fn:helper"),
+            neg_root_out.contains("unresolved:helper")
+                && !neg_root_out.contains("helper:fn:helper"),
             "same-scope external alias must stay unresolved: {neg_root_out}"
         );
 
-        let neg_pairs: [(&str, &str); 9] = [
+        let neg_pairs: [(&str, &str); 11] = [
             // 1. 함수 블록 앞쪽 외부 `use` 가 바깥 `fn helper` 를 가린다.
             (
                 "#[allow(dead_code)] fn helper() -> u32 { 1 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
@@ -19036,6 +19113,16 @@ fn main() {
                 "#[allow(dead_code)] fn helper() -> u32 { 1 } mod m0 { pub use std::mem::size_of as h0; } mod m1 { pub use super::m0::h0 as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> usize { use m9::h9 as helper; helper::<u8>() }",
                 "#[allow(dead_code)] fn helper() -> u32 { 2 } mod m0 { pub use std::mem::size_of as h0; } mod m1 { pub use super::m0::h0 as h1; } mod m2 { pub use super::m1::h1 as h2; } mod m3 { pub use super::m2::h2 as h3; } mod m4 { pub use super::m3::h3 as h4; } mod m5 { pub use super::m4::h4 as h5; } mod m6 { pub use super::m5::h5 as h6; } mod m7 { pub use super::m6::h6 as h7; } mod m8 { pub use super::m7::h7 as h8; } mod m9 { pub use super::m8::h8 as h9; } pub fn main_fn() -> usize { use m9::h9 as helper; helper::<u8>() }",
             ),
+            // 10. #1087 BLK-1 음성 대조: 같은 스코프의 외부 trait 별칭(`Debug as helper`)과 외부 값 글로브(`ext::*` -> `size_of as helper`) 공존 시 바깥 죽은 `fn helper` 를 가린다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; helper::<u8>() } }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod ext { pub use std::mem::size_of as helper; } pub fn main_fn() -> usize { { #[allow(unused_imports)] use std::fmt::Debug as helper; use crate::ext::*; helper::<u8>() } }",
+            ),
+            // 11. #1087 BLK-2 음성 대조: 모듈 별칭을 거친 글로브(`use crate::a::b::*;`)가 외부 값 별칭을 들여오면 바깥 죽은 `fn helper` 를 가린다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod real { pub use std::mem::size_of as helper; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; helper::<u8>() } }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod real { pub use std::mem::size_of as helper; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; helper::<u8>() } }",
+            ),
         ];
         for (a, b) in neg_pairs {
             assert_valid_rust(snippet_idx, a);
@@ -19059,6 +19146,13 @@ fn main() {
             buildsig::extract_fn_normalized(cyc_a, &["main_fn"]).unwrap(),
             buildsig::extract_fn_normalized(cyc_b, &["main_fn"]).unwrap(),
             "cyclic reexport guard must terminate and fail-closed toward tracking local candidates"
+        );
+        let cyc_mod_a = "pub mod a { pub use crate::b as x; } pub mod b { pub use crate::a as x; } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { use crate::a::x::x::*; helper() }";
+        let cyc_mod_b = "pub mod a { pub use crate::b as x; } pub mod b { pub use crate::a as x; } fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { use crate::a::x::x::*; helper() }";
+        assert_ne!(
+            buildsig::extract_fn_normalized(cyc_mod_a, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(cyc_mod_b, &["main_fn"]).unwrap(),
+            "cyclic module-alias glob guard must terminate and fail-closed toward tracking local candidates"
         );
 
         let _ = fs::remove_dir_all(&dir);
