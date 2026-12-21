@@ -49,10 +49,14 @@ fn usage() {
 /// 마크다운 코드 펜스(```` ``` ```` / `~~~`)와 HTML 주석(`<!-- ... -->`)을 제거한다.
 /// 닫히지 않은 펜스나 닫히지 않은 `<!--` 도 끝까지 제거해 주석·코드블록 내부의 가짜 헤더나
 /// 가짜 `Fixes #...` 문자열이 게이트를 우회하지 못하게 한다(fail-closed, `INV-03`).
+/// 줄 첫머리(ASCII 공백만 선행)에서 시작한 HTML 블록 주석은 CommonMark상 `-->` 가 있는 줄의
+/// 나머지 텍스트까지 HTML로 소비하므로 그 줄의 나머지를 버린다(`#1073` NB-1 `<!--x-->## 1.` 차단).
 pub fn strip_fences_and_comments(text: &str) -> String {
     let mut out_lines = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    let mut in_comment = false;
+    // `None`: 주석 아님, `Some(true)`: 줄 첫머리에서 시작한 HTML 블록 주석,
+    // `Some(false)`: 본문 중간에서 시작한 인라인 HTML 주석.
+    let mut in_comment: Option<bool> = None;
 
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -66,7 +70,7 @@ pub fn strip_fences_and_comments(text: &str) -> String {
             continue;
         }
 
-        if !in_comment {
+        if in_comment.is_none() {
             let ltrim = line.trim_start();
             for fch in ['`', '~'] {
                 let run_len = ltrim.chars().take_while(|&c| c == fch).count();
@@ -87,16 +91,22 @@ pub fn strip_fences_and_comments(text: &str) -> String {
         let mut visible = String::new();
         let mut idx = 0usize;
         while idx < line.len() {
-            if in_comment {
+            if let Some(is_block) = in_comment {
                 if let Some(rel_end) = line[idx..].find("-->") {
-                    in_comment = false;
+                    in_comment = None;
                     idx += rel_end + 3;
+                    if is_block {
+                        // HTML 블록은 `-->` 이후 같은 줄의 나머지까지 HTML로 소비된다(CommonMark).
+                        break;
+                    }
                 } else {
                     break;
                 }
             } else if let Some(rel_start) = line[idx..].find("<!--") {
-                visible.push_str(&line[idx..idx + rel_start]);
-                in_comment = true;
+                let prefix = &line[idx..idx + rel_start];
+                visible.push_str(prefix);
+                let starts_line = idx == 0 && prefix.chars().all(|c| c == ' ');
+                in_comment = Some(starts_line);
                 idx += rel_start + 4;
             } else {
                 visible.push_str(&line[idx..]);
@@ -109,12 +119,30 @@ pub fn strip_fences_and_comments(text: &str) -> String {
     out_lines.join("\n")
 }
 
+/// `.github/PULL_REQUEST_TEMPLATE.md` §4·§6 체크박스 자리표시자(정규화: 소문자).
+/// 미체크(`- [ ]`) 상태의 템플릿 체크박스는 실질 내용으로 인정하지 않는다(`#1073` NB-2).
+const TEMPLATE_CHECKBOX_PLACEHOLDERS: &[&str] = &[
+    "inv-01 single-schema preserved",
+    "inv-02 article/paragraph/item/mok & amount/duration units preserved",
+    "inv-03 no vacuous pass (no 0-row comparison, self-cache comparison, or empty-input pass)",
+    "inv-04~05 envelope immutability & no proviso/addendum/deleted/expiry context shadowing or leak",
+    "inv-06 determinism (timezone, ordering, calendar validity) verified",
+    "inv-10 negative and positive control test pair included",
+    "no secrets, oc keys, or raw law xml dumps",
+    "no private server ips, internal infrastructure paths, or private hostnames/ports",
+    "no unnecessary @mention spam",
+    "no unnecessary `@mention` spam",
+];
+
 /// 템플릿 기본 줄(`-`, `- Issue: Closes #`, `- Mission Track:` 등)만 남았는지 판별한다.
 fn is_substantive_section_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
         return false;
     }
+    // 미체크 체크박스(`- [ ]`)만 템플릿 자리표시자로 본다. 저자가 체크(`- [x]`)한 항목은
+    // 그 자체로 확인 내용이므로 실질 내용으로 인정한다(`#1073` NB-2).
+    let unchecked_template_box = t.starts_with("- [ ]");
     let normalized = t
         .strip_prefix("- [ ]")
         .or_else(|| t.strip_prefix("- [x]"))
@@ -146,14 +174,61 @@ fn is_substantive_section_line(line: &str) -> bool {
     ) {
         return false;
     }
+    if unchecked_template_box && TEMPLATE_CHECKBOX_PLACEHOLDERS.contains(&lower.as_str()) {
+        return false;
+    }
     normalized.chars().any(|c| c.is_alphanumeric())
 }
 
+/// 저장소에 정의된 실제 정준 `mission:*` 라벨 허용 목록(`#1073` NB-1).
+pub const ALLOWED_MISSION_LABELS: &[&str] = &[
+    "mission:M0-spec",
+    "mission:M1-statute",
+    "mission:M2-judgment",
+    "mission:M3-enacted",
+    "mission:M4-bill",
+];
+
 pub fn is_valid_mission_label(label: &str) -> bool {
-    let Some(rest) = label.strip_prefix("mission:") else {
-        return false;
-    };
-    !rest.trim().is_empty()
+    ALLOWED_MISSION_LABELS.contains(&label)
+}
+
+/// 인라인 코드 구간(백틱 런 쌍 사이)을 비공백 구분자(` ; `)로 치환해 제거한다(`#1073` NB-1).
+/// 양쪽 텍스트가 접합해 평문 이슈 참조를 위조하지 못하게 하고, 닫히지 않은 백틱은 끝까지
+/// 제거한다(fail-closed, `INV-03`).
+fn strip_inline_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '`' {
+            out.push(ch);
+            continue;
+        }
+        let mut run = 1usize;
+        while chars.peek() == Some(&'`') {
+            chars.next();
+            run += 1;
+        }
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '`' {
+                let mut n = 1usize;
+                while chars.peek() == Some(&'`') {
+                    chars.next();
+                    n += 1;
+                }
+                if n == run {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        out.push_str(" ; ");
+        if !closed {
+            break;
+        }
+    }
+    out
 }
 
 pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
@@ -164,7 +239,14 @@ pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
     // `## ` 2단계 헤더 위치를 순서대로 수집한다.
     let mut h2_headings: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
+        // CommonMark ATX 헤더는 선행 ASCII 공백(`' '`) 최대 3칸만 허용한다.
+        // 4칸 이상 들여쓰기·탭·NBSP 등 유니코드 공백 선행 헤더는 헤더로 보지 않는다(`#1073` NB-1).
+        let after_spaces = line.trim_start_matches(' ');
+        let leading_ascii_spaces = line.len() - after_spaces.len();
+        if leading_ascii_spaces >= 4 {
+            continue;
+        }
+        let t = after_spaces.trim_end_matches([' ', '\t']);
         if t.starts_with("## ") {
             h2_headings.push((idx, t));
         }
@@ -227,7 +309,8 @@ pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
         }
     }
 
-    if !ISSUE_LINK_RE.is_match(&visible) {
+    // 인라인 코드(`Fixes #1`) 안의 참조는 평문 참조로 보지 않는다(`#1073` NB-1).
+    if !ISSUE_LINK_RE.is_match(&strip_inline_code(&visible)) {
         errors.push(
             "PR body missing issue reference (`Fixes #<n>`, `Closes #<n>`, or `Refs #<n>`)"
                 .to_string(),
@@ -609,6 +692,183 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("missing issue reference")),
             "fenced/commented Fixes #N must not satisfy gate: {spoof_errs:?}"
+        );
+    }
+
+    fn replace_sections_4_and_6(base: &str, sec4: &str, sec6: &str) -> String {
+        let start4 = base.find("## 4. Silent-Bug Checklist").unwrap();
+        let start5 = base.find("## 5. Verification Evidence").unwrap();
+        let start6 = base.find("## 6. Security / Mention Clean").unwrap();
+        let mut out = String::new();
+        out.push_str(&base[..start4]);
+        out.push_str("## 4. Silent-Bug Checklist\n");
+        out.push_str(sec4);
+        out.push_str(&base[start5..start6]);
+        out.push_str("## 6. Security / Mention Clean\n");
+        out.push_str(sec6);
+        out
+    }
+
+    #[test]
+    fn inv10_1073_nb1_issue_ref_heading_and_mission_label_bypass_fail() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+
+        // (a) 인라인 코드 안의 이슈 참조만으로는 부족하다.
+        let inline_only = base.replace("Fixes #1050 (Refs #1031, #1046)", "`Fixes #1050`");
+        assert!(validate_pr(&inline_only, &labels)
+            .iter()
+            .any(|e| e.contains("missing issue reference")));
+        // 인라인 코드 제거 구간 양쪽 접합 우회도 거부한다.
+        for spliced in ["Fix`x`es #1050", "Fixes #`x`1050", "Fixes `x` #1050"] {
+            let spoof = base.replace("Fixes #1050 (Refs #1031, #1046)", spliced);
+            assert!(
+                validate_pr(&spoof, &labels)
+                    .iter()
+                    .any(|e| e.contains("missing issue reference")),
+                "spliced inline-code issue ref must fail: {spliced}"
+            );
+        }
+        // 인라인 코드에 인접한 평문 이슈 참조는 정상 통과한다.
+        for adjacent in [
+            "`note` Fixes #1050",
+            "`note`Fixes #1050",
+            "Fixes #1050`note`",
+        ] {
+            let ok = base.replace("Fixes #1050 (Refs #1031, #1046)", adjacent);
+            assert!(
+                validate_pr(&ok, &labels).is_empty(),
+                "adjacent plain issue ref must pass: {adjacent}"
+            );
+        }
+
+        // (b) 4칸·탭·NBSP 선행 헤더와 NBSP 후행 헤더는 헤더가 아니다.
+        for prefix in ["    ", "\t", "\u{00A0}", " \u{00A0}", "\u{2003}"] {
+            let bad = base.replace(
+                "## 1. Issue & Mission",
+                &format!("{prefix}## 1. Issue & Mission"),
+            );
+            assert!(
+                validate_pr(&bad, &labels)
+                    .iter()
+                    .any(|e| e.contains("## 1. Issue & Mission")),
+                "non-ATX leading whitespace heading must fail: {prefix:?}"
+            );
+        }
+        let trailing_nbsp = base.replace("## 1. Issue & Mission", "## 1. Issue & Mission\u{00A0}");
+        assert!(validate_pr(&trailing_nbsp, &labels)
+            .iter()
+            .any(|e| e.contains("## 1. Issue & Mission")));
+        // 3칸 ASCII 들여쓰기와 후행 ASCII 공백/탭은 정상 헤더다.
+        let three_space = base.replace("## 1. Issue & Mission", "   ## 1. Issue & Mission");
+        assert!(validate_pr(&three_space, &labels).is_empty());
+        let trailing_ascii = base.replace("## 1. Issue & Mission", "## 1. Issue & Mission \t ");
+        assert!(validate_pr(&trailing_ascii, &labels).is_empty());
+
+        // (c) `mission:*` 는 저장소에 실제 정의된 정준 5종만 허용한다.
+        for label in ALLOWED_MISSION_LABELS {
+            assert!(
+                validate_pr(&base, &[(*label).to_string()]).is_empty(),
+                "{label} must pass"
+            );
+        }
+        for bad_label in [
+            "mission:TODO",
+            "mission:ZZZ-junk",
+            "mission:M0",
+            "mission:M99-foo",
+        ] {
+            assert!(
+                validate_pr(&base, &[bad_label.to_string()])
+                    .iter()
+                    .any(|e| e.contains("missing mission label")),
+                "{bad_label} must be rejected"
+            );
+        }
+
+        // (d) HTML 주석 뒤에 붙은 헤더(`<!--x-->## 1.`)는 CommonMark상 HTML 블록에 숨겨진다.
+        for commented in [
+            "<!--x-->## 1. Issue & Mission",
+            "<!--\n-->## 1. Issue & Mission",
+        ] {
+            let bad = base.replace("## 1. Issue & Mission", commented);
+            assert!(
+                validate_pr(&bad, &labels)
+                    .iter()
+                    .any(|e| e.contains("## 1. Issue & Mission")),
+                "comment-prefixed heading must fail: {commented:?}"
+            );
+        }
+        // 정상 헤더 뒤의 인라인 HTML 주석은 헤더 인식을 방해하지 않는다.
+        let inline_comment_after = base.replace(
+            "## 1. Issue & Mission",
+            "## 1. Issue & Mission <!-- note -->",
+        );
+        assert!(validate_pr(&inline_comment_after, &labels).is_empty());
+    }
+
+    #[test]
+    fn inv10_1073_nb2_unchecked_template_checkbox_placeholders_are_not_substantive() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+        let template_lines = [
+            "- [ ] INV-01 single-schema preserved",
+            "- [ ] INV-02 article/paragraph/item/mok & amount/duration units preserved",
+            "- [ ] INV-03 no vacuous pass (no 0-row comparison, self-cache comparison, or empty-input pass)",
+            "- [ ] INV-04~05 envelope immutability & no proviso/addendum/deleted/expiry context shadowing or leak",
+            "- [ ] INV-06 determinism (timezone, ordering, calendar validity) verified",
+            "- [ ] INV-10 negative and positive control test pair included",
+            "- [ ] No secrets, OC keys, or raw law XML dumps",
+            "- [ ] No private server IPs, internal infrastructure paths, or private hostnames/ports",
+            "- [ ] No unnecessary `@mention` spam",
+        ];
+        // 미체크 템플릿 체크박스만 남긴 §4·§6 은 미작성으로 거부된다.
+        let sec4_unchecked = template_lines[..6]
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        let sec6_unchecked = template_lines[6..]
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        let unfilled = replace_sections_4_and_6(&base, &sec4_unchecked, &sec6_unchecked);
+        let errs = validate_pr(&unfilled, &labels);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("## 4. Silent-Bug Checklist")),
+            "unchecked §4 template checklist must not pass: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("## 6. Security / Mention Clean")),
+            "unchecked §6 template checklist must not pass: {errs:?}"
+        );
+        // 각 템플릿 체크박스 줄 단독으로도 미체크면 실질 내용이 아니다.
+        for line in template_lines {
+            let single =
+                replace_sections_4_and_6(&base, &format!("{line}\n"), &format!("{line}\n"));
+            let single_errs = validate_pr(&single, &labels);
+            assert!(
+                single_errs
+                    .iter()
+                    .any(|e| e.contains("## 4. Silent-Bug Checklist")),
+                "unchecked template line must not be substantive: {line}"
+            );
+        }
+        // 저자가 체크(`- [x]`)한 템플릿 체크박스는 확인 내용으로 인정된다(라이브 PR #1121 §6 형태).
+        let sec4_checked = template_lines[..6]
+            .iter()
+            .map(|l| format!("{}\n", l.replace("- [ ]", "- [x]")))
+            .collect::<String>();
+        let sec6_checked = template_lines[6..]
+            .iter()
+            .map(|l| format!("{}\n", l.replace("- [ ]", "- [x]")))
+            .collect::<String>();
+        let filled = replace_sections_4_and_6(&base, &sec4_checked, &sec6_checked);
+        let filled_errs = validate_pr(&filled, &labels);
+        assert!(
+            filled_errs.is_empty(),
+            "checked template checklist must pass: {filled_errs:?}"
         );
     }
 
