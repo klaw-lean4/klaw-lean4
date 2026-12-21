@@ -3518,6 +3518,38 @@ mod tests {
             let err = check_metrics("law", &m).unwrap_err();
             assert!(err.contains("법령 0건"), "{summary}: {err}");
         }
+        // 음성 대조(NB-1): 법령 0건인데 인용만 양수여도(단위·왕복 0)
+        // 침묵 통과하지 않는다(INV-03·INV-10).
+        fs::write(
+            out.join("law").join("summary.json"),
+            r#"{"laws":0,"refs":1,"refs_ok":1}"#,
+        )
+        .unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        assert_eq!((m.laws, m.units, m.roundtrip_checked), (0, 0, 0));
+        assert_eq!(m.refs, 1);
+        let err = check_metrics("law", &m).unwrap_err();
+        assert!(err.contains("법령 0건"), "{err}");
+        // 음성 대조(NB-1): 법령 0건인데 원문 왕복만 양수여도(단위·인용 0)
+        // 침묵 통과하지 않는다(INV-03·INV-10).
+        fs::write(
+            out.join("law").join("summary.json"),
+            r#"{"laws":0,"roundtrip_checked":1,"roundtrip_ok":1}"#,
+        )
+        .unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        assert_eq!((m.laws, m.units, m.refs), (0, 0, 0));
+        assert_eq!(m.roundtrip_checked, 1);
+        let err = check_metrics("law", &m).unwrap_err();
+        assert!(err.contains("법령 0건"), "{err}");
+        // 양성 대조(INV-10): 법령이 있고 인용·왕복이 양수인 정상 산출물은 통과한다.
+        fs::write(
+            out.join("law").join("summary.json"),
+            r#"{"laws":1,"refs":1,"refs_ok":1,"roundtrip_checked":1,"roundtrip_ok":1}"#,
+        )
+        .unwrap();
+        let m = load_corpus_metrics(&out, "law").unwrap().unwrap();
+        assert!(check_metrics("law", &m).is_ok());
         // 양성 대조(BLK-1): 법령·단위가 있고 충돌 후보만 0건인 채 해소 쌍이
         // 양수면 전건 해소된 정상 산출물이라 통과한다(INV-10).
         fs::write(out.join("law").join("summary.json"), r#"{"laws":3}"#).unwrap();
