@@ -361,16 +361,35 @@ fn split_task_checkbox(t: &str) -> (bool, &str) {
     (false, t)
 }
 
+/// 인용(`>`)·목록 컨테이너 접두사를 반복해서 벗긴다. `> - [ ] ...`(인용 목록),
+/// `- - [ ] ...`(중첩 목록), `>> - [ ] ...`처럼 컨테이너 안에 넣은 미체크 템플릿
+/// 체크박스가 자리표시자 대조를 건너뛰지 못하게 한다(`#1073` NB-1 잔여).
+fn strip_container_prefixes(mut t: &str) -> &str {
+    loop {
+        let cur = t.trim_start();
+        if let Some(rest) = cur.strip_prefix('>') {
+            t = rest;
+            continue;
+        }
+        let after_marker = strip_list_marker(cur);
+        if after_marker.len() != cur.len() {
+            t = after_marker;
+            continue;
+        }
+        return cur;
+    }
+}
+
 /// 템플릿 기본 줄(`-`, `- Issue: Closes #`, `- Mission Track:` 등)만 남았는지 판별한다.
 fn is_substantive_section_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
         return false;
     }
-    // 미체크 체크박스(`- [ ]`·`* [ ]`·`+ [ ]`·`1. [ ]` 등 마커 변형 포함)만 템플릿
-    // 자리표시자로 본다. 저자가 체크(`[x]`/`[X]`)한 항목은 그 자체로 확인 내용이므로
-    // 실질 내용으로 인정한다(`#1073` NB-2).
-    let after_marker = strip_list_marker(t);
+    // 미체크 체크박스(`- [ ]`·`* [ ]`·`+ [ ]`·`1. [ ]` 등 마커 변형과 인용·중첩 목록
+    // 컨테이너 변형 포함)만 템플릿 자리표시자로 본다. 저자가 체크(`[x]`/`[X]`)한 항목은
+    // 그 자체로 확인 내용이므로 실질 내용으로 인정한다(`#1073` NB-2).
+    let after_marker = strip_container_prefixes(t);
     let (unchecked_template_box, normalized) = split_task_checkbox(after_marker);
     if normalized.is_empty() {
         return false;
@@ -1318,5 +1337,50 @@ mod tests {
                 "checked `{marker}` checklist must pass: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn inv10_1073_nb2_residual_checkbox_container_variant_bypass_fails() {
+        let labels = vec!["mission:M0-spec".to_string()];
+        let base = compliant_body_1051();
+        let sec4_line = "INV-01 single-schema preserved";
+        let sec6_line = "No secrets, OC keys, or raw law XML dumps";
+        // 인용·중첩 목록 컨테이너 안 미체크 템플릿 체크박스만으로 §4·§6을 채우면 거부된다.
+        for container in ["> -", "- -", ">> -", "> > -", "- > -", "> 1.", "1. -", ">-"] {
+            let sec4 = format!("{container} [ ] {sec4_line}\n");
+            let sec6 = format!("{container} [ ] {sec6_line}\n");
+            let body = replace_sections_4_and_6(&base, &sec4, &sec6);
+            let errs = validate_pr(&body, &labels);
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("## 4. Silent-Bug Checklist")),
+                "unchecked `{container}` §4 container checklist must not pass: {errs:?}"
+            );
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("## 6. Security / Mention Clean")),
+                "unchecked `{container}` §6 container checklist must not pass: {errs:?}"
+            );
+        }
+        // 양성 대조: 컨테이너 안이라도 체크한 항목과 인용된 실질 내용은 인정된다.
+        for container in ["> -", "- -"] {
+            let sec4 = format!("{container} [x] INV-01 single-schema: no schema change\n");
+            let sec6 = format!("{container} [X] {sec6_line}\n");
+            let body = replace_sections_4_and_6(&base, &sec4, &sec6);
+            let errs = validate_pr(&body, &labels);
+            assert!(
+                errs.is_empty(),
+                "checked `{container}` container checklist must pass: {errs:?}"
+            );
+        }
+        let quoted = replace_sections_4_and_6(
+            &base,
+            "> INV-01 single-schema: no schema change\n",
+            "> No secrets or private infrastructure details in this PR\n",
+        );
+        assert!(
+            validate_pr(&quoted, &labels).is_empty(),
+            "quoted substantive content must pass"
+        );
     }
 }
