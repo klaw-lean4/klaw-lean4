@@ -19960,8 +19960,8 @@ fn main() {
             );
         };
 
-        // 양성 대조 6쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
-        let pos_pairs: [(&str, &str); 6] = [
+        // 양성 대조 18쌍: 실제 피호출(`deep_h`) 변경은 서명을 회전시켜야 한다(INV-06).
+        let pos_pairs: [(&str, &str); 18] = [
             // 1. BLK-1: 원본 이름이 매크로 인자 경로로만 등장(`mk_alias!(crate::deep_h)`).
             (
                 "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
@@ -19992,6 +19992,66 @@ fn main() {
                 "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { { mk_use!(); helper() } }",
                 "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { { mk_use!(); helper() } }",
             ),
+            // 7. 재검증 BLK: 로컬 `macro_rules! println` 섀도잉이 표준 매크로 제외에 가려지면 안 된다.
+            (
+                "macro_rules! println { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() }",
+                "macro_rules! println { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { println!(); helper() }",
+            ),
+            // 8. 재검증 BLK: 로컬 `macro_rules! vec` 섀도잉도 같다.
+            (
+                "macro_rules! vec { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { vec!(); helper() }",
+                "macro_rules! vec { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { vec!(); helper() }",
+            ),
+            // 9. 재검증 BLK: 비표준 경로 `crate::println!()`는 표준 매크로로 제외하면 안 된다.
+            (
+                "#[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { crate::println!(); helper() }",
+                "#[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { crate::println!(); helper() }",
+            ),
+            // 10. 재검증 BLK: `super::println!()` 경로도 같다.
+            (
+                "#[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod m { pub fn main_fn() -> u32 { super::println!(); helper() } }",
+                "#[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub mod m { pub fn main_fn() -> u32 { super::println!(); helper() } }",
+            ),
+            // 11. 재검증 BLK: 별칭 수입 `use crate::mk_use as println;` 섀도잉.
+            (
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { use crate::mk_use as println; println!(); helper() }",
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { use crate::mk_use as println; println!(); helper() }",
+            ),
+            // 12. 재검증 BLK: 함수 본문 안 로컬 `macro_rules! println` 정의 섀도잉.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { macro_rules! println { () => { use crate::deep_h as helper; }; } println!(); helper() }",
+                "pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { macro_rules! println { () => { use crate::deep_h as helper; }; } println!(); helper() }",
+            ),
+            // 13. 재검증 BLK: `#[macro_use]` 모듈이 수입한 동명 매크로 섀도잉.
+            (
+                "#[macro_use] pub mod defs { macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { println!(); helper() }",
+                "#[macro_use] pub mod defs { macro_rules! println { () => { use crate::deep_h as helper; }; } } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { println!(); helper() }",
+            ),
+            // 14. 재검증 BLK: 키워드 경로 `crate::mk_use!();` 문장 매크로 색인.
+            (
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { crate::mk_use!(); helper() }",
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { crate::mk_use!(); helper() }",
+            ),
+            // 15. 재검증 BLK: 키워드 경로 `super::mk_use!();` 문장 매크로 색인.
+            (
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod m { pub fn main_fn() -> u32 { super::mk_use!(); helper() } }",
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub mod m { pub fn main_fn() -> u32 { super::mk_use!(); helper() } }",
+            ),
+            // 16. 재검증 BLK: 모듈 아이템 위치 `crate::mk_alias!(crate::deep_h);` 인자 색인.
+            (
+                "#[macro_export] macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub mod a { crate::mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+                "#[macro_export] macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 2 } pub mod a { crate::mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
+            ),
+            // 17. 재검증 BLK: 키워드 경로 `self::mk_use!();` 문장 매크로 색인.
+            (
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { self::mk_use!(); helper() }",
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { self::mk_use!(); helper() }",
+            ),
+            // 18. 재검증 BLK: 로컬 `mod std`가 가린 `std::println!()`는 표준 경로로 제외하면 안 된다.
+            (
+                "pub mod std { #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub use crate::println; } pub fn deep_h() -> u32 { 1 } pub fn main_fn() -> u32 { std::println!(); helper() }",
+                "pub mod std { #[macro_export] macro_rules! println { () => { use crate::deep_h as helper; }; } pub use crate::println; } pub fn deep_h() -> u32 { 2 } pub fn main_fn() -> u32 { std::println!(); helper() }",
+            ),
         ];
         let mut snippet_idx = 0usize;
         for (a, b) in pos_pairs {
@@ -20005,8 +20065,8 @@ fn main() {
             );
         }
 
-        // 음성 대조 5쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
-        let neg_pairs: [(&str, &str); 5] = [
+        // 음성 대조 12쌍: 무관한 정의 변경·표준 식 매크로·무관 스코프 매크로는 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 12] = [
             // 1. BLK-1 형태에서 인자·별칭 대상이 아닌 무관한 정의 변경은 회전시키지 않는다.
             (
                 "macro_rules! mk_alias { ($p:path) => { pub use $p as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub mod a { mk_alias!(crate::deep_h); } pub fn main_fn() -> u32 { use crate::a::*; helper() }",
@@ -20031,6 +20091,41 @@ fn main() {
             (
                 "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn sibling() -> u32 { mk_use!(); helper() } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
                 "macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn sibling() -> u32 { mk_use!(); helper() } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 6. 진짜 표준 경로 `std::println!`는 외부 값 억제를 깨지 않는다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { std::println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { std::println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 7. 진짜 표준 수입 `use std::println;` 뒤의 `println!`도 섀도잉이 아니다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use std::println; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use std::println; println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 8. 섀도잉 없는 문장 `vec!`는 외부 값 억제를 깨지 않는다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { vec![1u8]; use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { vec![1u8]; use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 9. 형제 함수 안 동명 매크로 정의는 이 함수의 표준 `println!`을 가리지 않는다.
+            (
+                "#[allow(unused_macros, dead_code)] fn sibling() { macro_rules! println { () => {}; } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(unused_macros, dead_code)] fn sibling() { macro_rules! println { () => {}; } } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 10. 형제 함수의 `crate::mk_use!();`는 이 함수의 외부 값 억제를 깨지 않는다.
+            (
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn sibling() -> u32 { crate::mk_use!(); helper() } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn sibling() -> u32 { crate::mk_use!(); helper() } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 11. 호출 뒤에 정의된 동명 매크로는 앞선 표준 `println!`을 가리지 않는다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } #[allow(unused_macros)] macro_rules! println { () => {}; }",
+                "#[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { println!(\"x\"); use std::mem::size_of as helper; helper::<u8>() } #[allow(unused_macros)] macro_rules! println { () => {}; }",
+            ),
+            // 12. `crate::mk_use!();` 형태에서 무관한 정의 변경은 회전시키지 않는다.
+            (
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 1 } pub fn main_fn() -> u32 { crate::mk_use!(); helper() }",
+                "#[macro_export] macro_rules! mk_use { () => { use crate::deep_h as helper; }; } pub fn deep_h() -> u32 { 1 } pub fn bystander() -> u32 { 2 } pub fn main_fn() -> u32 { crate::mk_use!(); helper() }",
             ),
         ];
         for (a, b) in neg_pairs {

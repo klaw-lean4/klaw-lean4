@@ -1919,6 +1919,227 @@ fn is_std_expr_only_macro(name: &str) -> bool {
     )
 }
 
+/// 표준 식 전용 매크로 이름이 로컬 매크로에 가려졌을 가능성(#1140 재검증 BLK).
+/// 이름만으로 표준 매크로라고 확정할 수 없으면 문장 매크로 기록 제외를 끄고
+/// fail-closed로 기록해야 한다(INV-06). 예: `macro_rules! println { () => {
+/// use crate::deep_h as helper; }; }` 뒤의 `println!(); helper()`.
+struct StdMacroShadow {
+    /// 가려지는 표준 매크로 이름. `None`이면 전 이름(`#[macro_use]` 수입).
+    name: Option<String>,
+    /// 섀도잉이 보이는 둘러싼 블록(여는 `{` 인덱스, 파일 루트는 `usize::MAX`).
+    scope: usize,
+    /// 섀도잉 도입 토큰 인덱스.
+    pos: usize,
+    /// `macro_rules!`·`#[macro_use]`처럼 도입 지점 뒤에서만 보이는지 여부.
+    /// `use` 별칭 수입은 블록 전체에 호이스팅돼 순서와 무관하다.
+    textual: bool,
+}
+
+struct StdMacroShadowIndex {
+    shadows: Vec<StdMacroShadow>,
+    /// 여는 `{` 인덱스 -> 부모 블록 인덱스(파일 루트는 `usize::MAX`).
+    block_parent: BTreeMap<usize, usize>,
+    /// 로컬 `mod std`·`use ... as std` 등으로 가려진 표준 라이브러리 루트 이름.
+    /// 이 이름으로 시작하는 경로는 표준 라이브러리라고 확정할 수 없다.
+    local_std_roots: std::collections::BTreeSet<String>,
+}
+
+/// `use` 문 안에서 토큰 `idx`의 이름이 바인딩 이름인지 여부.
+/// `use crate::mk as println;`의 `println`, `use crate::println;`·
+/// `use crate::{println, vec};`의 말단 세그먼트가 해당한다.
+/// `use crate::println::thing;`의 중간 세그먼트는 바인딩이 아니다.
+fn use_bound_name(toks: &[RustTok<'_>], idx: usize) -> bool {
+    if idx > 0 && toks[idx - 1].is_ident("as") {
+        return true;
+    }
+    let next_is_end = toks
+        .get(idx + 1)
+        .is_some_and(|t| t.is_punct(";") || t.is_punct(",") || t.is_punct("}"));
+    let prev_is_seg_start = idx > 0
+        && (toks[idx - 1].is_punct("::")
+            || toks[idx - 1].is_punct("{")
+            || toks[idx - 1].is_punct(",")
+            || toks[idx - 1].is_ident("use"));
+    next_is_end && prev_is_seg_start
+}
+
+fn index_std_macro_shadows(toks: &[RustTok<'_>]) -> StdMacroShadowIndex {
+    let mut out = StdMacroShadowIndex {
+        shadows: Vec::new(),
+        block_parent: BTreeMap::new(),
+        local_std_roots: std::collections::BTreeSet::new(),
+    };
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        if toks[i].is_punct("{") {
+            out.block_parent
+                .insert(i, stack.last().copied().unwrap_or(usize::MAX));
+            stack.push(i);
+            i += 1;
+            continue;
+        }
+        if toks[i].is_punct("}") {
+            stack.pop();
+            i += 1;
+            continue;
+        }
+        let scope = stack.last().copied().unwrap_or(usize::MAX);
+        // 동명 로컬 매크로 정의(`macro_rules! println`, `macro println`).
+        let macro_def_name = if toks[i].is_ident("macro_rules")
+            && toks.get(i + 1).is_some_and(|t| t.is_punct("!"))
+        {
+            toks.get(i + 2)
+        } else if toks[i].is_ident("macro") {
+            toks.get(i + 1)
+        } else {
+            None
+        };
+        if let Some(name_tok) = macro_def_name {
+            if name_tok.kind == RustTokKind::Ident
+                && is_std_expr_only_macro(name_tok.name())
+            {
+                out.shadows.push(StdMacroShadow {
+                    name: Some(name_tok.name().to_string()),
+                    scope,
+                    pos: i,
+                    textual: true,
+                });
+            }
+        }
+        // `#[macro_use] mod foo;`·`#[macro_use] extern crate foo;` 수입 매크로.
+        if toks[i].is_ident("macro_use")
+            && i > 0
+            && (toks[i - 1].is_punct("[")
+                || toks[i - 1].is_punct(",")
+                || toks[i - 1].is_punct("("))
+        {
+            out.shadows.push(StdMacroShadow {
+                name: None,
+                scope,
+                pos: i,
+                textual: true,
+            });
+        }
+        // 로컬 `mod std`/`mod core`/`mod alloc`가 표준 루트를 가린다.
+        if toks[i].is_ident("mod")
+            && toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.name(), "std" | "core" | "alloc"))
+            && toks
+                .get(i + 2)
+                .is_some_and(|t| t.is_punct("{") || t.is_punct(";"))
+        {
+            out.local_std_roots
+                .insert(toks[i + 1].name().to_string());
+        }
+        // `extern crate foo as std;`도 표준 루트를 가린다.
+        if toks[i].is_ident("extern")
+            && toks.get(i + 1).is_some_and(|t| t.is_ident("crate"))
+            && toks.get(i + 3).is_some_and(|t| t.is_ident("as"))
+            && toks
+                .get(i + 4)
+                .is_some_and(|t| matches!(t.name(), "std" | "core" | "alloc"))
+        {
+            out.local_std_roots
+                .insert(toks[i + 4].name().to_string());
+        }
+        // `use` 별칭 수입(`use crate::mk_use as println;`, `use crate::println;`).
+        // 진짜 표준 수입(`use std::println;`)은 섀도잉이 아니다.
+        if toks[i].is_ident("use")
+            && (i == 0
+                || toks[i - 1].is_punct(";")
+                || toks[i - 1].is_punct("{")
+                || toks[i - 1].is_punct("}")
+                || toks[i - 1].is_punct("]")
+                || toks[i - 1].is_punct(")")
+                || toks[i - 1].is_ident("pub"))
+        {
+            let mut depth = 0i32;
+            let mut end = None;
+            let mut k = i + 1;
+            while k < toks.len() {
+                if toks[k].is_punct("{") {
+                    depth += 1;
+                } else if toks[k].is_punct("}") {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                } else if depth == 0 && toks[k].is_punct(";") {
+                    end = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(end) = end {
+                let idents: Vec<(usize, &str)> = (i + 1..end)
+                    .filter(|&m| toks[m].kind == RustTokKind::Ident)
+                    .map(|m| (m, toks[m].name()))
+                    .collect();
+                let first = idents.first().map(|&(_, n)| n).unwrap_or_default();
+                let std_rooted = matches!(first, "std" | "core" | "alloc")
+                    && !idents
+                        .iter()
+                        .any(|&(_, n)| matches!(n, "crate" | "super" | "self"));
+                if !std_rooted {
+                    for &(m, name) in &idents {
+                        if !use_bound_name(toks, m) {
+                            continue;
+                        }
+                        if is_std_expr_only_macro(name) {
+                            out.shadows.push(StdMacroShadow {
+                                name: Some(name.to_string()),
+                                scope,
+                                pos: i,
+                                textual: false,
+                            });
+                        }
+                        if matches!(name, "std" | "core" | "alloc") {
+                            out.local_std_roots.insert(name.to_string());
+                        }
+                    }
+                }
+                // `use` 트리 중괄호는 스코프 블록이 아니므로 통째로 건너뛴다.
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 호출 스코프에서 표준 매크로 `name`이 로컬 매크로에 가려졌을 수 있는지 여부.
+/// 섀도잉 스코프가 호출 스코프의 조상(또는 동일)일 때만 보인다.
+fn std_macro_may_be_shadowed(
+    index: &StdMacroShadowIndex,
+    name: &str,
+    call_scope: usize,
+    call_pos: usize,
+) -> bool {
+    index.shadows.iter().any(|s| {
+        s.name.as_deref().is_none_or(|n| n == name)
+            && (!s.textual || s.pos < call_pos)
+            && {
+                let mut cur = call_scope;
+                loop {
+                    if cur == s.scope {
+                        break true;
+                    }
+                    if cur == usize::MAX {
+                        break false;
+                    }
+                    cur = index
+                        .block_parent
+                        .get(&cur)
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                }
+            }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_use_tree(
     toks: &[RustTok<'_>],
@@ -2079,6 +2300,7 @@ fn parse_use_tree(
 }
 
 fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
+    let shadow_index = index_std_macro_shadows(toks);
     let mut out = RustUseIndex::default();
     let mut i = 0usize;
     // 현재 토큰을 둘러싼 여는 `{` 의 스택. `use` 별칭의 가시 스코프를 기록한다.
@@ -2168,13 +2390,17 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
             }
         }
         // 모듈 아이템 위치·블록 문장 경계 매크로 호출(`mk_glob!(crate::real);`,
-        // `mk_alias!(crate::deep_h);`, 함수 본문 `mk_use!();`, `path::mk! { .. }`) 기록.
-        // 식 위치 매크로와 표준 식 전용 매크로(`println!`, `vec!`)는 이름 바인딩을
-        // 만들지 않으므로 제외하고, `macro_rules!` 정의 자체도 제외한다.
+        // `mk_alias!(crate::deep_h);`, 함수 본문 `mk_use!();`, `path::mk! { .. }`,
+        // 키워드 접두사 경로 `crate::mk_use!();`·`super::mk_use!();`·`self::mk_use!();`,
+        // 선행 콜론 경로 `::foo::mk!();`) 기록.
+        // 식 위치 매크로와, 표준 매크로임이 확정되는 식 전용 매크로(`println!`, `vec!`,
+        // `std::println!`)는 이름 바인딩을 만들지 않으므로 제외하고, `macro_rules!`
+        // 정의 자체도 제외한다. 동명 로컬 정의·별칭 수입·`#[macro_use]`로 가려졌거나
+        // 경로가 표준 라이브러리가 아님이 보이면(`crate::println!()`) 이름만으로
+        // 표준 매크로라고 확정할 수 없어 제외를 끈다(#1140 재검증 BLK, INV-06).
         // 생성될 수 있는 글로브 재수출·별칭·정의·`use` 를 문자 그대로 색인할 수 없어,
         // 이 스코프 경유 해석을 fail-closed로 표시한다(INV-06, #1140 BLK-1·BLK-2).
-        if toks[i].kind == RustTokKind::Ident
-            && !is_rust_keyword(toks[i].text)
+        if (toks[i].kind == RustTokKind::Ident || toks[i].is_punct("::"))
             && (i == 0
                 || toks[i - 1].is_punct(";")
                 || toks[i - 1].is_punct("{")
@@ -2183,47 +2409,77 @@ fn index_rust_uses(toks: &[RustTok<'_>]) -> RustUseIndex {
                 || toks[i - 1].is_punct(")")
                 || toks[i - 1].is_ident("pub"))
         {
-            let mut j = i;
-            while toks.get(j + 1).is_some_and(|t| t.is_punct("::"))
-                && toks.get(j + 2).is_some_and(|t| t.kind == RustTokKind::Ident)
+            let leading_colon = toks[i].is_punct("::");
+            let path_start = if leading_colon {
+                toks.get(i + 1)
+                    .is_some_and(|t| t.kind == RustTokKind::Ident)
+                    .then_some(i + 1)
+            } else if !is_rust_keyword(toks[i].text)
+                || (matches!(toks[i].name(), "crate" | "super" | "self")
+                    && toks.get(i + 1).is_some_and(|t| t.is_punct("::")))
             {
-                j += 2;
-            }
-            let is_mod_scope = scope_stack.last().is_none_or(|&(_, is_mod)| is_mod);
-            if toks[j].name() != "macro_rules"
-                && (is_mod_scope || !is_std_expr_only_macro(toks[j].name()))
-                && toks.get(j + 1).is_some_and(|t| t.is_punct("!"))
-                && toks
-                    .get(j + 2)
-                    .is_some_and(|t| t.is_punct("(") || t.is_punct("[") || t.is_punct("{"))
-            {
+                Some(i)
+            } else {
+                None
+            };
+            if let Some(start) = path_start {
+                let mut j = start;
+                while toks.get(j + 1).is_some_and(|t| t.is_punct("::"))
+                    && toks.get(j + 2).is_some_and(|t| t.kind == RustTokKind::Ident)
+                {
+                    j += 2;
+                }
+                let is_mod_scope = scope_stack.last().is_none_or(|&(_, is_mod)| is_mod);
                 let scope = scope_stack.last().map(|&(s, _)| s).unwrap_or(usize::MAX);
-                out.macro_item_scopes.insert(scope);
-                // 호출 인자 식별자 수집(#1140 BLK-1): 인자로만 등장하는 원본 이름
-                // (`mk_alias!(crate::deep_h)` 의 `deep_h`, `mk_reexport!(deep_h, helper)`)을
-                // 후보 확장에 넣기 위해 구분자 짝까지 스캔한다.
-                let (open_ch, close_ch) = match toks[j + 2].text {
-                    "(" => ("(", ")"),
-                    "[" => ("[", "]"),
-                    _ => ("{", "}"),
-                };
-                let mut depth = 0i32;
-                let mut m = j + 2;
-                while m < toks.len() {
-                    if toks[m].is_punct(open_ch) {
-                        depth += 1;
-                    } else if toks[m].is_punct(close_ch) {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
+                let seg_count = (j - start) / 2 + 1;
+                let first_seg = toks[start].name();
+                let is_std_path = seg_count >= 2
+                    && matches!(first_seg, "std" | "core" | "alloc")
+                    && !shadow_index.local_std_roots.contains(first_seg);
+                let std_excluded = is_std_expr_only_macro(toks[j].name())
+                    && (is_std_path
+                        || (seg_count == 1
+                            && !leading_colon
+                            && !std_macro_may_be_shadowed(
+                                &shadow_index,
+                                toks[j].name(),
+                                scope,
+                                i,
+                            )));
+                if toks[j].name() != "macro_rules"
+                    && (is_mod_scope || !std_excluded)
+                    && toks.get(j + 1).is_some_and(|t| t.is_punct("!"))
+                    && toks
+                        .get(j + 2)
+                        .is_some_and(|t| t.is_punct("(") || t.is_punct("[") || t.is_punct("{"))
+                {
+                    out.macro_item_scopes.insert(scope);
+                    // 호출 인자 식별자 수집(#1140 BLK-1): 인자로만 등장하는 원본 이름
+                    // (`mk_alias!(crate::deep_h)` 의 `deep_h`, `mk_reexport!(deep_h, helper)`)을
+                    // 후보 확장에 넣기 위해 구분자 짝까지 스캔한다.
+                    let (open_ch, close_ch) = match toks[j + 2].text {
+                        "(" => ("(", ")"),
+                        "[" => ("[", "]"),
+                        _ => ("{", "}"),
+                    };
+                    let mut depth = 0i32;
+                    let mut m = j + 2;
+                    while m < toks.len() {
+                        if toks[m].is_punct(open_ch) {
+                            depth += 1;
+                        } else if toks[m].is_punct(close_ch) {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        } else if toks[m].kind == RustTokKind::Ident
+                            && !is_rust_keyword(toks[m].text)
+                            && toks[m].text != "_"
+                        {
+                            out.macro_arg_idents.insert(toks[m].name().to_string());
                         }
-                    } else if toks[m].kind == RustTokKind::Ident
-                        && !is_rust_keyword(toks[m].text)
-                        && toks[m].text != "_"
-                    {
-                        out.macro_arg_idents.insert(toks[m].name().to_string());
+                        m += 1;
                     }
-                    m += 1;
                 }
             }
         }
