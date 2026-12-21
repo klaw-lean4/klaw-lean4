@@ -4804,8 +4804,14 @@ fn dedup_mod_candidates(mut cands: Vec<(usize, bool)>) -> Vec<(usize, bool)> {
 /// cfg 게이트 분기·별칭·글로브를 경유하면 불확실로 표시해 확정·억제
 /// 근거로 쓰지 않는다(fail-closed). 선행 `::` 별칭·글로브는 외부 크레이트
 /// 모듈이라 동명 로컬 모듈로 해소하지 않는다(nb1, leading_colon 전파).
-/// 재귀 상한(256) 절단으로 해소에 실패하면 둘째 값을 참으로 돌려 호출자가
-/// 과잉무효화로 떨어뜨리게 한다(#1125 재검증 A NB-1).
+/// 상한은 깊이와 너비를 구분한다(#1128 재검증 A validNB-1): 별칭·모듈 조회
+/// 재귀 깊이(`active_alias_ptrs`·`active_mod_lookups`)는 스택 안전을 위해
+/// 256으로 두고, 글로브 BFS 방문 상태(`visited_scopes`) 너비는
+/// `resolve_item_in_inline_mod`와 같은 `MAX_REEXPORT_VISIT_STATES`(4096)를
+/// 쓴다. 어느 상한이든 절단되면 둘째 값을 참으로 돌려 호출자가
+/// 과잉무효화로 떨어뜨리게 한다(fail-closed, #1125 재검증 A NB-1).
+/// 절단 뒤에는 결과가 확정으로 승격될 수 없으므로 남은 별칭·글로브·큐
+/// 스캔을 단락한다(#1128 재검증 A validNB-2).
 fn resolve_child_mod_in_scope(
     scopes: &RustBlockScopes,
     use_index: &RustUseIndex,
@@ -4823,67 +4829,88 @@ fn resolve_child_mod_in_scope(
         active_mod_lookups.remove(&guard_key);
         return (Vec::new(), true);
     }
-    let mut queue: std::collections::VecDeque<(usize, bool)> = std::collections::VecDeque::new();
-    let mut visited_scopes: std::collections::BTreeMap<usize, bool> =
+    // 글로브 재수출 체인 중간 모듈까지 포함한 누적 뷰어 LCA 를 추적해,
+    // `pub(in path)` 등 비확정 가시성이나 외부 브리지 경유 `pub(super)` 후보가
+    // 확정 후보로 오인되어 바깥 스코프 탐색을 조기 중단하지 않게 한다(INV-06).
+    let mut queue: std::collections::VecDeque<(usize, ViewerLca, bool)> =
+        std::collections::VecDeque::new();
+    let mut visited_scopes: std::collections::BTreeMap<(usize, ViewerLca), bool> =
         std::collections::BTreeMap::new();
-    visited_scopes.insert(start_scope, false);
-    queue.push_back((start_scope, false));
+    visited_scopes.insert((start_scope, viewer_mod), false);
+    queue.push_back((start_scope, viewer_mod, false));
 
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut truncated = false;
-    while let Some((cur, cur_uncertain)) = queue.pop_front() {
+    while let Some((cur, cur_viewers, cur_uncertain)) = queue.pop_front() {
+        // 절단(fail-closed)이 확정된 뒤의 추가 스캔은 결과를 확정으로
+        // 승격시킬 수 없어 단락한다. 후보를 덜 모아도 호출자는 절단
+        // 신호로 과잉무효화하므로 과소무효화가 되지 않는다.
+        if truncated {
+            break;
+        }
         let cur_decl_mod = scope_mod(scopes, cur);
-        let children: Vec<usize> = scopes
-            .mod_block_name
-            .iter()
-            .enumerate()
-            .filter(|&(open_i, name)| {
-                name.as_deref() == Some(seg)
-                    && scopes.enclosing_block[open_i] == cur
-                    && vis_may_expose(
-                        scopes.mod_block_vis[open_i],
-                        scopes,
-                        cur_decl_mod,
-                        viewer_mod,
-                    )
-            })
-            .map(|(open_i, _)| open_i)
-            .collect();
+        let mut children: Vec<(usize, bool)> = Vec::new();
+        for (open_i, name) in scopes.mod_block_name.iter().enumerate() {
+            if name.as_deref() == Some(seg) && scopes.enclosing_block[open_i] == cur {
+                match vis_access_for_viewers(
+                    scopes.mod_block_vis[open_i],
+                    scopes,
+                    cur_decl_mod,
+                    cur_viewers,
+                ) {
+                    VisAccess::None => {}
+                    VisAccess::Definite => children.push((open_i, false)),
+                    VisAccess::Uncertain => children.push((open_i, true)),
+                }
+            }
+        }
         let multi_child = children.len() > 1;
-        for child in children {
+        for (child, vis_uncertain) in children {
             found.push((
                 child,
-                cur_uncertain || multi_child || scopes.mod_block_cfg_gated[child],
+                cur_uncertain
+                    || multi_child
+                    || vis_uncertain
+                    || scopes.mod_block_cfg_gated[child],
             ));
         }
         if let Some(cands) = use_index.aliases.get(seg) {
-            for ut in cands.iter().filter(|cand| {
-                cand.scope == cur && vis_may_expose(cand.vis, scopes, cur_decl_mod, viewer_mod)
-            }) {
-                if ut.leading_colon {
+            for ut in cands.iter().filter(|cand| cand.scope == cur) {
+                if truncated {
+                    break;
+                }
+                let ut_access =
+                    vis_access_for_viewers(ut.vis, scopes, cur_decl_mod, cur_viewers);
+                if matches!(ut_access, VisAccess::None) || ut.leading_colon {
                     continue;
                 }
+                let ut_vis_uncertain = matches!(ut_access, VisAccess::Uncertain);
                 let ut_ptr = std::ptr::from_ref(ut) as usize;
                 let mut end = ut.roots.len();
                 while end > 0 && ut.roots[end - 1] == "self" {
                     end -= 1;
                 }
-                let eff = &ut.roots[..end];
-                // `use self as me;` 처럼 말미 `self` 제거 뒤 경로가 비는 별칭도 현재 스코프 모듈을
-                // 가리키므로 버리지 않는다(`eff == []` → `scope_mod(ut.scope)` 해소, #1087 ADV-A1~A3).
-                if !ut.roots.is_empty() && active_alias_ptrs.insert(ut_ptr) {
+                if end == 0 {
+                    found.push((
+                        cur_decl_mod,
+                        cur_uncertain || ut.cfg_gated || ut_vis_uncertain,
+                    ));
+                } else if active_alias_ptrs.len() < 256 && active_alias_ptrs.insert(ut_ptr) {
                     let (res, res_truncated) = resolve_inline_mod_path_inner(
                         scopes,
                         use_index,
                         ut.scope,
-                        eff,
+                        &ut.roots[..end],
                         active_alias_ptrs,
                         active_mod_lookups,
                     );
                     active_alias_ptrs.remove(&ut_ptr);
                     truncated |= res_truncated;
                     for (m, uncertain) in res {
-                        found.push((m, cur_uncertain || ut.cfg_gated || uncertain));
+                        found.push((
+                            m,
+                            cur_uncertain || ut.cfg_gated || ut_vis_uncertain || uncertain,
+                        ));
                     }
                 } else if active_alias_ptrs.len() >= 256 {
                     truncated = true;
@@ -4891,32 +4918,44 @@ fn resolve_child_mod_in_scope(
             }
         }
         // 명시 후보가 확정적이면 글로브 재수출은 가려지므로 더 펼치지 않는다.
-        // 명시 후보가 없거나 cfg 불확실하면 글로브 쪽 후보도 합집합에 넣는다.
+        // 명시 후보가 없거나 cfg·가시성이 불확실하면 글로브 쪽 후보도 합집합에 넣는다.
         if found.iter().any(|(_, uncertain)| !uncertain) {
             continue;
         }
+        let next_viewers = mod_lca(scopes, cur_viewers, cur_decl_mod);
         for g in &use_index.scoped_globs {
-            if g.scope == cur
-                && !g.leading_colon
-                && vis_may_expose(g.vis, scopes, cur_decl_mod, viewer_mod)
-            {
-                let (gms, g_truncated) = resolve_inline_mod_path_inner(
-                    scopes,
-                    use_index,
-                    g.scope,
-                    &g.path,
-                    active_alias_ptrs,
-                    active_mod_lookups,
-                );
-                truncated |= g_truncated;
-                for (gm, gm_uncertain) in gms {
-                    let uncertain = cur_uncertain || g.cfg_gated || gm_uncertain;
-                    match visited_scopes.get(&gm) {
-                        Some(&prev_uncertain) if !prev_uncertain || uncertain => {}
-                        _ => {
-                            visited_scopes.insert(gm, uncertain);
-                            queue.push_back((gm, uncertain));
+            if truncated {
+                break;
+            }
+            if g.scope != cur || g.leading_colon {
+                continue;
+            }
+            let g_access = vis_access_for_viewers(g.vis, scopes, cur_decl_mod, cur_viewers);
+            if matches!(g_access, VisAccess::None) {
+                continue;
+            }
+            let g_vis_uncertain = matches!(g_access, VisAccess::Uncertain);
+            let (gms, g_truncated) = resolve_inline_mod_path_inner(
+                scopes,
+                use_index,
+                g.scope,
+                &g.path,
+                active_alias_ptrs,
+                active_mod_lookups,
+            );
+            truncated |= g_truncated;
+            for (gm, gm_uncertain) in gms {
+                let uncertain =
+                    cur_uncertain || g.cfg_gated || g_vis_uncertain || gm_uncertain;
+                match visited_scopes.get(&(gm, next_viewers)) {
+                    Some(&prev_uncertain) if !prev_uncertain || uncertain => {}
+                    _ => {
+                        if visited_scopes.len() >= MAX_REEXPORT_VISIT_STATES {
+                            truncated = true;
+                            break;
                         }
+                        visited_scopes.insert((gm, next_viewers), uncertain);
+                        queue.push_back((gm, next_viewers, uncertain));
                     }
                 }
             }
@@ -5718,11 +5757,14 @@ fn resolve_item_in_inline_mod<'a>(
             // cfg 분기 모듈이 여럿이면 전부 합집합으로 탐색한다(#1135).
             let (next_mods, cap_truncated) =
                 resolve_inline_mod_path(scopes, use_index, m, &g.path);
+            if cap_truncated {
+                // 확정 후보가 일부 수집된 뒤 후속 분기에서 깊이/상태 상한에 걸려 단락된 경우에도
+                // 수집되지 않은 후보가 있을 수 있으므로 억제 근거(`mask_sup`)를 끈다(#1153 validNB).
+                found_truncated = true;
+                found_unresolvable_glob = true;
+            }
             if next_mods.is_empty() {
                 found_unresolvable_glob = true;
-                if cap_truncated {
-                    found_truncated = true;
-                }
                 // 글로브 대상 모듈 자체가 루트 매크로로 생성됐을 가능성.
                 if g.path.first().is_some_and(|p0| p0 == "crate")
                     && macro_scope_may_bind(use_index, usize::MAX, item_name)
@@ -10648,12 +10690,21 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                 // 모듈의 바인딩 가능 매크로 호출을 만나면
                                 // fail-closed 로 후보 확장을 수행한다.
                                 for k in (1..eff_segs.len()).rev() {
-                                    let (anc_mods, _) = resolve_inline_mod_path(
+                                    let (anc_mods, anc_truncated) = resolve_inline_mod_path(
                                         &enclosing_block,
                                         &use_index,
                                         origin_scope,
                                         &eff_segs[..k],
                                     );
+                                    // 방어적 불변식 가드(2차 안전망): 현행 결정론적 `resolve_inline_mod_path`는
+                                    // 접두사 단조성(`anc_truncated ==> path_truncated`)을 만족하므로 완전 경로
+                                    // 절단은 앞선 `if path_truncated`(`:10622`)에서 이미 포섭된다. 향후 접두사/완전
+                                    // 경로 탐색이 분리되더라도 절단 신호가 버려지지 않도록 동일하게 확장한다.
+                                    if anc_truncated {
+                                        qualifier_is_local = true;
+                                        qual_expand_all = true;
+                                        break;
+                                    }
                                     if !anc_mods.is_empty() {
                                         let missing_seg = eff_segs[k].as_str();
                                         if anc_mods.iter().any(|(anc_mod, _)| {
@@ -10807,14 +10858,18 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                         } else if eff_ut.is_empty() {
                             ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
                         } else if eff_ut.len() >= 2 {
-                            !resolve_inline_mod_path(
+                            let (mods, trunc) = resolve_inline_mod_path(
                                 &enclosing_block,
                                 &use_index,
                                 ut.scope,
                                 &eff_ut[..eff_ut.len() - 1],
-                            )
-                            .0
-                            .is_empty()
+                            );
+                            // 방어적 불변식 가드(2차 안전망): `active_targets`의 모든 `ut`는
+                            // `collect_active_use_targets` -> `follow_reexported_alias`(`:5900-6029`)를
+                            // 거치며 같은 접두사 절단 시 이미 `chain_truncated = true`(`:10941` 전량 후보 확장)로
+                            // 포섭된다. 지역성 분류(`ut_local`) 자체도 절단 시 `false`로 떨어지지 않게 유지한다.
+                            trunc
+                                || !mods.is_empty()
                                 || matches!(
                                     eff_ut[0].as_str(),
                                     "Self" | "self" | "super" | "crate"
@@ -12204,4 +12259,182 @@ pub fn compute_stage_base_sigs(
         knp_src_hash,
         pipeline_base_ver,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 합성 스코프/글로브 그래프: `hub`가 팬아웃 글로브(`f{i}`)와 꼬리 글로브
+    /// (`hub2::a`)를 거쳐 `target::a`를 찾는 형태를 소스 색인 없이 직접 만든다.
+    /// 인덱스 배치: 0=hub, 1=hub2, 2=target, 3=target::a, 4..=f{i}.
+    struct SyntheticGraph {
+        scopes: RustBlockScopes,
+        use_index: RustUseIndex,
+        hub: usize,
+        target: usize,
+        a_mod: usize,
+    }
+
+    fn synthetic_fanout(fanout: usize, tail_globs: usize) -> SyntheticGraph {
+        let (hub, hub2, target, a_mod) = (0usize, 1usize, 2usize, 3usize);
+        let n = 4 + fanout;
+        let mut mod_block_name: Vec<Option<String>> = vec![None; n];
+        mod_block_name[hub] = Some("hub".to_string());
+        mod_block_name[hub2] = Some("hub2".to_string());
+        mod_block_name[target] = Some("target".to_string());
+        mod_block_name[a_mod] = Some("a".to_string());
+        for i in 0..fanout {
+            mod_block_name[4 + i] = Some(format!("f{i}"));
+        }
+        let mut enclosing_block = vec![usize::MAX; n];
+        enclosing_block[a_mod] = target;
+        let scopes = RustBlockScopes {
+            enclosing_block,
+            mod_block_name,
+            mod_block_vis: vec![RustVis::PubCrate; n],
+            mod_block_cfg_gated: vec![false; n],
+            mod_block_cfg_empty_any: vec![false; n],
+            enclosing_mod: vec![usize::MAX; n],
+        };
+        let glob = |scope: usize, path: Vec<String>| ScopedGlob {
+            scope,
+            leading_colon: false,
+            vis: RustVis::PubCrate,
+            path,
+            cfg_gated: false,
+        };
+        let mut use_index = RustUseIndex::default();
+        for i in 0..fanout {
+            use_index
+                .scoped_globs
+                .push(glob(hub, vec!["crate".to_string(), format!("f{i}")]));
+        }
+        for _ in 0..tail_globs {
+            use_index.scoped_globs.push(glob(
+                hub,
+                vec![
+                    "crate".to_string(),
+                    "hub2".to_string(),
+                    "a".to_string(),
+                ],
+            ));
+        }
+        use_index
+            .scoped_globs
+            .push(glob(hub, vec!["crate".to_string(), "target".to_string()]));
+        if tail_globs > 0 {
+            for i in 0..fanout {
+                use_index
+                    .scoped_globs
+                    .push(glob(hub2, vec!["crate".to_string(), format!("f{i}")]));
+            }
+            use_index
+                .scoped_globs
+                .push(glob(hub2, vec!["crate".to_string(), "target".to_string()]));
+        }
+        SyntheticGraph {
+            scopes,
+            use_index,
+            hub,
+            target,
+            a_mod,
+        }
+    }
+
+    fn resolve_a(graph: &SyntheticGraph) -> (Vec<(usize, bool)>, bool) {
+        resolve_child_mod_in_scope(
+            &graph.scopes,
+            &graph.use_index,
+            graph.hub,
+            usize::MAX,
+            "a",
+            &mut std::collections::BTreeSet::new(),
+            &mut std::collections::BTreeSet::new(),
+        )
+    }
+
+    #[test]
+    fn inv10_1128_child_mod_visit_cap_saturation_and_short_circuit() {
+        // #1128 재검증 A validNB-1/2 (INV-10): 방문 상태 너비 상한은
+        // `MAX_REEXPORT_VISIT_STATES`(4096)이며, 경계 아래에서는 확정 후보를
+        // 정밀하게 찾고 경계 위에서는 truncated fail-closed로 떨어진다.
+        // 방문 상태는 hub 1개 + 팬아웃 f{i} + target 1개로 센다.
+        let under = synthetic_fanout(MAX_REEXPORT_VISIT_STATES - 2, 0);
+        let (found, truncated) = resolve_a(&under);
+        assert_eq!(
+            found,
+            vec![(under.a_mod, false)],
+            "at visited cap boundary, target child mod must resolve certain"
+        );
+        assert!(!truncated, "at visited cap boundary, must not truncate");
+
+        let over = synthetic_fanout(MAX_REEXPORT_VISIT_STATES - 1, 0);
+        let (found, truncated) = resolve_a(&over);
+        assert!(
+            truncated,
+            "over visited cap must truncate fail-closed instead of resolving certain"
+        );
+        assert!(
+            !found.iter().any(|&(_, uncertain)| !uncertain),
+            "over visited cap must not report a certain candidate: {found:?}"
+        );
+
+        // 절단 뒤 단락: 포화 뒤에 비싼 꼬리 글로브(`hub2::a` 팬아웃 재탐색)가
+        // 줄지어 있어도 다시 해소하지 않는다. 단락이 없으면 꼬리 글로브마다
+        // 4096 상태 BFS와 큐 스캔을 반복한다.
+        let tail = synthetic_fanout(MAX_REEXPORT_VISIT_STATES + 104, 8);
+        let started = std::time::Instant::now();
+        let (found, truncated) = resolve_a(&tail);
+        let elapsed = started.elapsed();
+        assert!(truncated, "tail saturation must truncate fail-closed");
+        assert!(
+            !found.iter().any(|&(_, uncertain)| !uncertain),
+            "tail saturation must not report a certain candidate: {found:?}"
+        );
+        assert!(
+            elapsed.as_secs_f64() < 3.0,
+            "truncated glob scan must short-circuit instead of resolving tail globs, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_1128_child_mod_alias_depth_guard() {
+        // #1128 재검증 A validNB-1 (INV-10): 별칭·모듈 조회 재귀 깊이 상한
+        // 256은 너비 상한과 별개로 스택 안전을 지키며, 포화 시 truncated
+        // fail-closed로 떨어진다. 깊이 집합은 길이만으로 판정되므로 합성
+        // 원소로 경계를 고정하고, 실제 체인 경유 포화는 main.rs의
+        // `inv10_1128_alias_depth_cap_and_glob_fanout_precision`가 맡는다.
+        let graph = synthetic_fanout(0, 0);
+        let resolve_from_target = |alias_depth: usize, lookup_depth: usize| {
+            let mut active_alias_ptrs: std::collections::BTreeSet<usize> =
+                (0..alias_depth).collect();
+            let mut active_mod_lookups: std::collections::BTreeSet<(usize, String)> =
+                (0..lookup_depth).map(|i| (1000 + i, "a".to_string())).collect();
+            resolve_child_mod_in_scope(
+                &graph.scopes,
+                &graph.use_index,
+                graph.target,
+                usize::MAX,
+                "a",
+                &mut active_alias_ptrs,
+                &mut active_mod_lookups,
+            )
+        };
+        let (found, truncated) = resolve_from_target(255, 0);
+        assert_eq!(
+            found,
+            vec![(graph.a_mod, false)],
+            "below alias depth cap, child mod must resolve certain"
+        );
+        assert!(!truncated, "below alias depth cap, must not truncate");
+
+        let (found, truncated) = resolve_from_target(256, 0);
+        assert!(found.is_empty(), "over alias depth cap must not resolve");
+        assert!(truncated, "over alias depth cap must truncate fail-closed");
+
+        let (found, truncated) = resolve_from_target(0, 256);
+        assert!(found.is_empty(), "over lookup depth cap must not resolve");
+        assert!(truncated, "over lookup depth cap must truncate fail-closed");
+    }
 }

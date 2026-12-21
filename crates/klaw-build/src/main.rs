@@ -22754,10 +22754,11 @@ fn main() {
                 "pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
                 "pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use std::mem::size_of as real_h; } pub mod a { pub use crate::real as b; } pub fn main_fn() -> usize { { use crate::a::b::*; real_h::<u8>() } }",
             ),
-            // 3. 순수 타입 글로브 뒤 바깥 외부 값 별칭(`size_of`)이 확정되면 바깥 죽은 `fn helper` 변경은 무시한다.
+            // 3. 순수 타입 글로브(`trait helper`) 뒤 바깥 외부 값 별칭(`size_of`)이 확정되면
+            //    더 바깥 스코프의 가려진 이름 변경 값 별칭(`dead_h as helper`) 대상 변경은 무시한다.
             (
-                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
-                "pub mod a { pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { use crate::a::*; helper::<u8>() } }",
+                "pub fn dead_h() -> usize { 99 } #[allow(unused_imports)] use self::dead_h as helper; pub mod a { #[allow(non_camel_case_types)] pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { #[allow(unused_imports)] use crate::a::*; helper::<u8>() } }",
+                "pub fn dead_h() -> usize { 100 } #[allow(unused_imports)] use self::dead_h as helper; pub mod a { #[allow(non_camel_case_types)] pub trait helper {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; { #[allow(unused_imports)] use crate::a::*; helper::<u8>() } }",
             ),
         ];
         for (a, b) in neg_pairs {
@@ -23301,6 +23302,367 @@ fn main() {
                 "block-alias target change must not rotate qualified path: {a}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1128_mod_path_scope_distance_and_viewer_lca_vis() {
+        use super::buildsig;
+        // #1128: `resolve_child_mod_in_scope` 는 누적 `ViewerLca` 기반 `vis_access_for_viewers` 로
+        // 비확정 가시성(`pub(in path)`) 조기 중단(INV-06)과 브리지 비가시 `pub(super)` 오탐(INV-10)을 막는다.
+        let dir = mk_temp_dir("inv10_1128_vis_scope");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "-D",
+                    "warnings",
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid warning-clean Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let render = |tpl: &str, dh: u32, d2: u32| {
+            format!("pub fn dh() -> u32 {{ {dh} }} pub fn d2() -> u32 {{ {d2} }} {tpl}")
+        };
+        // 양성 6쌍(X1a, X1b, X1c, X2 boomerang, B1/B2 qualified path): 실제 피호출 `d2` 변경이 회전해야 한다.
+        let pos_tpls: [&str; 6] = [
+            // X1a: pub(in crate::anc::ot) child mod inside anc::ot::inn is invisible to anc::c, must fall back to outer `use crate::real as a`.
+            "pub mod real { pub use crate::d2 as rh; } pub mod anc { pub mod ot { pub mod inn { #[allow(dead_code)] pub(in crate::anc::ot) mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } #[allow(unused_imports)] pub use self::inn::*; } pub mod c { use crate::real as a; pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::anc::ot::*; use a::*; rh() } } }",
+            // X1b: pub(in crate::anc::ot) module alias inside anc::ot is invisible to anc::c, must fall back to outer `use crate::real::*`.
+            "pub mod decoy { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } pub mod real { pub mod a { pub use crate::d2 as rh; } } pub mod anc { pub mod ot { #[allow(unused_imports)] pub(in crate::anc::ot) use crate::decoy as a; pub fn dm() {} } pub mod c { use crate::real::*; pub fn main_fn() -> u32 { use crate::anc::ot::*; dm(); use a::*; rh() } } }",
+            // X1c: pub(in crate::anc::ot) glob hop inside anc::ot is invisible to anc::c, must fall back to outer `use crate::real as a`.
+            "pub mod real { pub use crate::d2 as rh; } pub mod anc { pub mod ot { pub mod inn { pub mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } #[allow(unused_imports)] pub(in crate::anc::ot) use self::inn::*; pub fn dm() {} } pub mod c { use crate::real as a; pub fn main_fn() -> u32 { use crate::anc::ot::*; dm(); use a::*; rh() } } }",
+            // X2: boomerang external bridge -> outer -> sub pub(super) mod a is invisible via bridge, must fall back to outer `use crate::real as a`.
+            "pub mod real { pub use crate::d2 as rh; } pub mod outer { pub mod sub { pub(super) mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } #[allow(unused_imports)] pub use self::sub::*; pub fn keep() -> u32 { sub::a::rh() } pub mod caller { pub fn main_fn() -> u32 { use crate::real as a; { #[allow(unused_imports)] use crate::bridge::*; use a::*; rh() } } } } pub mod bridge { pub use crate::outer::*; }",
+            // B1: qualified path `a::rh()` prefers inner explicit alias over outer glob.
+            "pub mod holder { pub mod a { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } } pub mod real { pub use crate::d2 as rh; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::holder::*; { use crate::real as a; a::rh() } }",
+            // B2: qualified path `a::rh()` prefers inner glob over outer explicit alias.
+            "pub mod decoy { #[allow(dead_code, unused_imports)] pub use crate::dh as rh; } pub mod real_holder { pub mod a { pub use crate::d2 as rh; } } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::decoy as a; { use crate::real_holder::*; a::rh() } }",
+        ];
+        let mut snippet_idx = 0usize;
+        for tpl in pos_tpls {
+            let (a, b) = (render(tpl, 1, 2), render(tpl, 1, 3));
+            assert_valid_rust(snippet_idx, &a);
+            assert_valid_rust(snippet_idx + 1, &b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
+                "callee body change across scope-distance/visibility boundary must rotate: {a}"
+            );
+        }
+        // 음성 4쌍(확정 안쪽 별칭, 동 스코프 확정 별칭, X2 브리지 비가시 pub(super), 확정 안쪽 글로브): `dh` 변경 무회전.
+        let neg_tpls: [&str; 4] = [
+            pos_tpls[4],
+            "pub mod holder { pub mod a { pub use crate::dh as rh; } } pub mod real { pub use crate::d2 as rh; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::holder::*; use crate::real as a; use a::*; rh() }",
+            pos_tpls[3],
+            pos_tpls[5],
+        ];
+        for tpl in neg_tpls {
+            let (a, b) = (render(tpl, 1, 2), render(tpl, 9, 2));
+            assert_valid_rust(snippet_idx, &a);
+            assert_valid_rust(snippet_idx + 1, &b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(&a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(&b, &["main_fn"]).unwrap(),
+                "shadowed or bridge-invisible decoy change must not rotate: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_1128_alias_depth_cap_and_glob_fanout_precision() {
+        use super::buildsig;
+        // #1128 재검증 A validNB-1/2: `resolve_child_mod_in_scope`의 별칭 재귀
+        // 깊이 상한(256) 포화 시 truncated fail-closed로 떨어지는지, 상한 아래
+        // 글로브 팬아웃에서는 정밀 해소가 유지되는지 대조한다(INV-10).
+        // 방문 상태 너비 상한(`MAX_REEXPORT_VISIT_STATES`) 포화와 절단 뒤
+        // 단락은 buildsig 단위 테스트
+        // `inv10_1128_child_mod_visit_cap_saturation_and_short_circuit`가
+        // 합성 스코프/글로브 그래프로 직접 고정한다(대형 소스 추출 반복 방지).
+        let dir = mk_temp_dir("inv10_1128_depth_cap");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("cap_case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcap_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "-D",
+                    "warnings",
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid warning-clean Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mut snippet_idx = 0usize;
+
+        // (a) 글로브 팬아웃 정밀도: hub의 팬아웃 글로브를 거쳐 mod `a`를 찾는다.
+        let make_fanout = |n: usize, dh: u32, d2: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh} }} pub fn d2() -> u32 {{ {d2} }} pub mod target {{ pub mod a {{ pub use crate::d2 as rh; }} }} "
+            );
+            let mut hub = String::from("pub mod hub { ");
+            for i in 0..n {
+                s.push_str(&format!("pub mod f{i} {{}} "));
+                hub.push_str(&format!("#[allow(unused_imports)] pub use crate::f{i}::*; "));
+            }
+            hub.push_str("pub use crate::target::*; } ");
+            s.push_str(&hub);
+            s.push_str("pub fn main_fn() -> u32 { use crate::hub::a::*; rh() }");
+            s
+        };
+        assert_valid_rust(snippet_idx, &make_fanout(10, 1, 2));
+        snippet_idx += 1;
+        // 방문 상한 아래(100): 정밀 해소라 실제 피호출 `d2`만 회전하고
+        // 무관한 `dh`는 무회전이다.
+        let fan_norm_a = buildsig::extract_fn_normalized(&make_fanout(100, 1, 2), &["main_fn"])
+            .unwrap();
+        assert_ne!(
+            fan_norm_a,
+            buildsig::extract_fn_normalized(&make_fanout(100, 1, 3), &["main_fn"]).unwrap(),
+            "below visited cap, real callee d2 change must rotate"
+        );
+        assert_eq!(
+            fan_norm_a,
+            buildsig::extract_fn_normalized(&make_fanout(100, 9, 2), &["main_fn"]).unwrap(),
+            "below visited cap, unrelated dh change must not rotate"
+        );
+
+        // (b) `active_alias_ptrs` 깊이 포화: 모듈 별칭 체인 재귀.
+        let make_alias_chain = |n: usize, dh: u32, d2: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh} }} pub fn d2() -> u32 {{ {d2} }} pub mod leaf {{ pub use crate::d2 as rh; }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=n {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            s.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use crate::m{n}::next::*; rh() }}"
+            ));
+            s
+        };
+        // 체인 패턴 유효성은 10단으로 rustc 검증한다(100단 이상은 rustc 이름
+        // 해소 자체가 병적으로 느려 기존 체인 테스트와 같은 취급).
+        assert_valid_rust(snippet_idx, &make_alias_chain(10, 1, 2));
+        snippet_idx += 1;
+        // 깊이 상한 아래(100): 정밀 해소라 `d2`만 회전하고 `dh`는 무회전이다.
+        let chain_under_norm =
+            buildsig::extract_fn_normalized(&make_alias_chain(100, 1, 2), &["main_fn"]).unwrap();
+        assert_ne!(
+            chain_under_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(100, 1, 3), &["main_fn"]).unwrap(),
+            "below alias depth cap, real callee d2 change must rotate"
+        );
+        assert_eq!(
+            chain_under_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(100, 9, 2), &["main_fn"]).unwrap(),
+            "below alias depth cap, unrelated dh change must not rotate"
+        );
+        // 깊이 상한 위(300 > 256): 절단 fail-closed로 `d2`와 `dh` 모두 회전한다.
+        let chain_over_norm =
+            buildsig::extract_fn_normalized(&make_alias_chain(300, 1, 2), &["main_fn"]).unwrap();
+        assert_ne!(
+            chain_over_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(300, 1, 3), &["main_fn"]).unwrap(),
+            "over alias depth cap must fail closed and rotate on real callee d2 change"
+        );
+        assert_ne!(
+            chain_over_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(300, 9, 2), &["main_fn"]).unwrap(),
+            "over alias depth cap must fail closed and retain unrelated dh candidate"
+        );
+
+        // (c) #1153 validNB: `resolve_item_in_inline_mod` 글로브 대상 해소에서 앞선 확정 후보(`ext_mod`)가
+        // 수집된 뒤 같은 스코프의 후속 `#[cfg(...)]` 별칭 체인이 깊이 상한(256)에서 절단되어
+        // `next_mods`가 비어 있지 않은 채 `cap_truncated == true`가 반환될 때,
+        // `mask_sup` 억제가 꺼져 바깥 로컬 `helper` 변경이 회전해야 한다(POS),
+        // 반면 상한 아래(100)이고 후속 분기가 없을 때는 확정 외부 값 별칭(`std::mem::size_of`)이
+        // 바깥 죽은 로컬 `helper` 변경을 정밀하게 억제해야 한다(NEG).
+        let make_nonempty_trunc_glob = |chain_len: usize, with_cfg_branch: bool, local_val: usize| -> String {
+            let mut s = format!(
+                "pub fn helper() -> usize {{ {local_val} }} pub mod ext_mod {{ pub use std::mem::size_of as helper; }} pub mod real_leaf {{ pub use crate::helper as unused_h; }} pub mod m0 {{ pub use crate::real_leaf as next; }} "
+            );
+            for i in 1..=chain_len {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            if with_cfg_branch {
+                s.push_str(&format!(
+                    "pub mod holder {{ pub use crate::ext_mod as target; #[cfg(feature = \"alt_branch\")] pub use crate::m{chain_len}::next as target; }} "
+                ));
+            } else {
+                s.push_str("pub mod holder { pub use crate::ext_mod as target; } ");
+            }
+            s.push_str(
+                "pub mod mid { pub use crate::holder::target::*; } pub fn main_fn() -> usize { { use crate::mid::*; helper::<u8>() } }",
+            );
+            s
+        };
+        // 패턴 유효성 검증(소규모 체인 5단, with_cfg_branch true/false 양쪽 rustc 검증; unexpected_cfgs 허용).
+        assert_valid_rust(
+            snippet_idx,
+            &format!("#![allow(unexpected_cfgs)] {}", make_nonempty_trunc_glob(5, true, 1)),
+        );
+        assert_valid_rust(
+            snippet_idx + 1,
+            &make_nonempty_trunc_glob(5, false, 1),
+        );
+        snippet_idx += 2;
+        // POS: 확정 후보 + 후속 300단 별칭 절단(`next_mods` non-empty & `cap_truncated == true`) → 억제 해제되어 `helper` 본문 변경 시 회전.
+        assert_ne!(
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(300, true, 1), &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(300, true, 2), &["main_fn"]).unwrap(),
+            "#1153 validNB POS: non-empty truncated glob target must disable suppression and rotate on outer helper change"
+        );
+        // NEG: 절단 없는 확정 단일 경로(체인 10, cfg 분기 없음) → 확정 외부 값 별칭 억제가 유지되어 바깥 죽은 `helper` 본문 변경 시 무회전.
+        assert_eq!(
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(10, false, 1), &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(&make_nonempty_trunc_glob(10, false, 2), &["main_fn"]).unwrap(),
+            "#1153 validNB NEG: non-truncated definite external glob target must keep suppressing dead outer helper"
+        );
+
+        // (d) 자격 경로 매크로 하위 모듈 조상 확장(상한 아래 POS/NEG) 및 완전 경로 절단(`path_truncated`, `:10622`)
+        // fail-closed 보존(`anc_truncated` `:10713`은 접두사 단조성 `anc_truncated ==> path_truncated`에 의해
+        // `:10622`에 구조적으로 포섭되는 2차 방어 가드):
+        // `leaf` 안에서 매크로가 `pub mod mac_sub { pub use crate::d2 as call; }`를 생성할 때,
+        // 상한 아래(100)에서는 조상 루프(`:10706-10733`)가 `leaf`의 매크로 바인딩만 이름 민감 확장해
+        // 실제 피호출 `d2` 변경만 회전(POS)하고 무관한 `dh` 변경은 무회전(NEG)이어야 하며,
+        // 상한 위(300 > 256)에서는 `path_truncated` -> `qual_expand_all`로 `d2`·`dh` 모두 fail-closed 회전한다.
+        let make_qual_anc_and_trunc = |chain_len: usize, dh_val: u32, d2_val: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh_val} }} pub fn d2() -> u32 {{ {d2_val} }} macro_rules! gen_sub {{ () => {{ pub mod mac_sub {{ pub use crate::d2 as call; }} }}; }} pub mod leaf {{ gen_sub!(); }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=chain_len {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            s.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ m{chain_len}::next::mac_sub::call() }}"
+            ));
+            s
+        };
+        assert_valid_rust(snippet_idx, &make_qual_anc_and_trunc(10, 1, 2));
+        snippet_idx += 1;
+        let qual_under_norm =
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(100, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            qual_under_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(100, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) below-cap POS: macro-generated submodule via ancestor loop must rotate on real callee d2"
+        );
+        assert_eq!(
+            qual_under_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(100, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) below-cap NEG: ancestor macro expansion must stay name-sensitive and not rotate on unrelated dh"
+        );
+        let qual_over_norm =
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(300, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            qual_over_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(300, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) over-cap POS: full-path truncation (subsuming anc_truncated) must fail closed on real callee d2"
+        );
+        assert_ne!(
+            qual_over_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(300, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) over-cap fail-closed: full-path truncation must widen candidates and retain dh"
+        );
+
+        // (e) 비자격 `use` 별칭 경로 절단(`follow_reexported_alias` -> `chain_truncated` `:10941`,
+        // `ut_local` `trunc ||` `:10877`을 구조적으로 포섭하는 1차 fail-closed 경로):
+        // `use m{N}::next::d2 as c; c()`에서 상한 아래(100)는 `d2`만 회전(POS)하고 무관한 `dh`는 무회전(NEG)이며,
+        // 상한 위(300 > 256)는 절단 전파로 `d2`·`dh` 모두 fail-closed 회전한다.
+        let make_use_alias_trunc = |chain_len: usize, dh_val: u32, d2_val: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh_val} }} pub fn d2() -> u32 {{ {d2_val} }} pub mod leaf {{ pub use crate::d2; }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=chain_len {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            s.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use m{chain_len}::next::d2 as c; c() }}"
+            ));
+            s
+        };
+        assert_valid_rust(snippet_idx, &make_use_alias_trunc(10, 1, 2));
+        snippet_idx += 1;
+        let use_under_norm =
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(100, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            use_under_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(100, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) below-cap POS: use alias through 100-hop mod chain must rotate on real callee d2"
+        );
+        assert_eq!(
+            use_under_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(100, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) below-cap NEG: use alias below cap must not rotate on unrelated dh"
+        );
+        let use_over_norm =
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(300, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            use_over_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(300, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) over-cap POS: truncated use alias must fail closed and rotate on d2"
+        );
+        assert_ne!(
+            use_over_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(300, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) over-cap fail-closed: chain_truncated must widen candidates and retain dh"
+        );
+
+        let _ = snippet_idx;
         let _ = fs::remove_dir_all(&dir);
     }
 
