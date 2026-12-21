@@ -19502,7 +19502,77 @@ fn main() {
             );
         }
 
-        // #1120 BLK-1 잔여 (검증 7911854170) 회귀 양성(11종): `@` 바인딩
+        // #1120 BLK-1 (재검증 6440169447) 회귀 양성(6종): 제네릭 인자 안의
+        // associated-type `=`(`Item = u32`)와 공백 없는 `&&`(`&&u32`), `+ Send`,
+        // `&'static str`, `Fn(..) -> ...` 를 역스캔이 구간 경계로 오인해 여는 `<` 에
+        // 도달하지 못하면 실제 본문을 식 위치 블록으로 건너뛰고 후속 독립 블록을
+        // 본문으로 캡처한다(과소무효화). 여섯 입력 모두 `rustc 1.100.1 --edition 2021
+        // --crate-type=lib` 로 유효 Rust 임을 확인했다(rc=0).
+        let blk1_assoc_pos_pairs: [(&str, &str); 6] = [
+            // (1) 검증 원문 재현: `Item = u32` associated-type 바인딩.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = u32>>> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = u32>>> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (2) `while let` 변형.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = None::<Box<dyn Iterator<Item = u32>>> { let _ = 1u32; break; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = None::<Box<dyn Iterator<Item = u32>>> { let _ = 1u32; break; } { let f = helper; f() } }",
+            ),
+            // (3) `+ Send` 결합.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = u32> + Send>> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = u32> + Send>> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (4) `&'static str` associated-type 값.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = &'static str>>> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = &'static str>>> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (5) `Fn(u32) -> Box<dyn Iterator<Item = u32>>` (화살표+괄호+중첩 제네릭).
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Fn(u32) -> Box<dyn Iterator<Item = u32>>>> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Fn(u32) -> Box<dyn Iterator<Item = u32>>>> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+            // (6) 공백 없는 참조-참조 타입 `&&u32`.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<&&u32> { let _ = 1u32; } { let f = helper; f() } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<&&u32> { let _ = 1u32; } { let f = helper; f() } }",
+            ),
+        ];
+        for (a, b) in blk1_assoc_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 associated-type/&&: generic-arg `=`/`&&` must not skip the real body and capture a following block: {a}"
+            );
+        }
+        // BLK-1 associated-type/&& 음성 대조(3종): 확신할 수 있는 turbofish 뒤 실제 본문의
+        // 패턴 바인딩 섀도는 계속 같은 이름 fn 변경에 무회전이어야 한다(degrade 가 확신
+        // 구간까지 번지지 않음).
+        let blk1_assoc_neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = u32>>> { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Iterator<Item = u32>>> { let _ = helper; 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Fn(u32) -> Box<dyn Iterator<Item = u32>>>> { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<Box<dyn Fn(u32) -> Box<dyn Iterator<Item = u32>>>> { let _ = helper; 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = None::<&&u32> { let _ = helper; 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = None::<&&u32> { let _ = helper; 1 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk1_assoc_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 associated-type/&& control: real body shadow under a confident turbofish must not rotate: {a}"
+            );
+        }
+
+        // #1120 BLK-1 잔여 (검증 7911854170) 회귀 양성(10종): `@` 바인딩
         // or-패턴 3대안의 `|` 는 패턴 구간 안이라 클로저 매개변수 시작이
         // 아니다. 구간 `helper @ 0` 이 매개변수 모양을 통과해 가짜 바인딩이
         // 등록되면 else·루프 뒤·다음 갈래 plain 참조가 가려진다(과소무효화).
@@ -20125,6 +20195,71 @@ fn main() {
             assert!(
                 out.contains("helper:fn:len") && !out.contains("unresolved:len"),
                 "scoped local receiver must resolve without unresolved marker: {src}\n{out}"
+            );
+        }
+        // #1120 합당 NB-1 (재검증 6440169447): match scrutinee 클로저의 본문이 최상위
+        // 제어식(`if`/`match`/`loop`)이면 갈래 `{` 경계를 확정하지 못해 가시 구간이
+        // 빈 구간으로 degrade 되고 외부 수신자 `e.len()` 의 `unresolved:len` 표식이
+        // 소실됐다. 세 입력 모두 `rustc 1.100.1 --edition 2021 --crate-type=lib` 로
+        // 유효 Rust 임을 확인했다(rc=0).
+        let nb1_control_body_pos_cases: [&str; 3] = [
+            // (a) 클로저 본문이 최상위 `if` 식.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: String| if e.len() > 0 { 1usize } else { 0 } { f => s.len() + f(String::new()) } }",
+            // (b) 클로저 본문이 최상위 `match` 식.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: String| match e.len() { _ => 0usize } { f => s.len() + f(String::new()) } }",
+            // (c) 클로저 본문이 최상위 `loop` 식.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: String| loop { break e.len(); } { f => s.len() + f(String::new()) } }",
+        ];
+        for src in nb1_control_body_pos_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && out.contains("unresolved:len"),
+                "NB-1 control-body scrutinee closure must keep unresolved marker: {src}\n{out}"
+            );
+        }
+        // NB-1 제어식 본문 음성 대조(3종): 매개변수가 로컬 타입 `S` 면 같은 모양이라도
+        // `unresolved:len` 표식이 없어야 한다(표식 유지가 과잉무효화로 번지지 않음).
+        let nb1_control_body_neg_cases: [&str; 3] = [
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: S| if e.len() > 0 { 1usize } else { 0 } { f => s.len() + f(S) } }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: S| match e.len() { _ => 0usize } { f => s.len() + f(S) } }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { match |e: S| loop { break e.len(); } { f => s.len() + f(S) } }",
+        ];
+        for src in nb1_control_body_neg_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && !out.contains("unresolved:len"),
+                "NB-1 control-body local-type control must resolve without unresolved marker: {src}\n{out}"
+            );
+        }
+        // #1120 합당 NB-2 (재검증 6440169447): curried closure `|_x: u32| |e: String| e.len()`
+        // 에서 안쪽 `|` 앞 토큰이 바깥 클로저의 닫힘 `|` 라 `is_closure_param_open` 이
+        // 인식하지 못해 `unresolved:len` 이 소실됐다. 세 입력 모두 `rustc 1.100.1
+        // --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다(rc=0).
+        let nb2_curried_pos_cases: [&str; 3] = [
+            // (a) 단일 `|` 뒤 안쪽 클로저(검증 원문 재현).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = |_x: u32| |e: String| e.len(); s.len() + f(1)(String::new()) }",
+            // (b) `||` 뒤 안쪽 클로저(기존 목록 유지 확인).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = || |e: String| e.len(); s.len() + f()(String::new()) }",
+            // (c) `move` 뒤 안쪽 클로저(기존 목록 유지 확인).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = |_x: u32| move |e: String| e.len(); s.len() + f(1)(String::new()) }",
+        ];
+        for src in nb2_curried_pos_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && out.contains("unresolved:len"),
+                "NB-2 curried closure inner external receiver must keep unresolved marker: {src}\n{out}"
+            );
+        }
+        // NB-2 curried 음성 대조(2종): 안쪽 매개변수가 로컬 타입이면 표식이 없어야 한다.
+        let nb2_curried_neg_cases: [&str; 2] = [
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = |_x: u32| |e: S| e.len(); s.len() + f(1)(S) }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = || |e: S| e.len(); s.len() + f()(S) }",
+        ];
+        for src in nb2_curried_neg_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && !out.contains("unresolved:len"),
+                "NB-2 curried local-type control must resolve without unresolved marker: {src}\n{out}"
             );
         }
         // impl 제네릭 매개변수(`impl<T: Tr>`) 수신자는 정의 스코프 안이라 외부로 오분류하지 않는다.
