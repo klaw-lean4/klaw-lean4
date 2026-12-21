@@ -19174,6 +19174,113 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1087_blk1_blk2_uncertain_alias_and_mod_alias_glob() {
+        use super::buildsig;
+        // #1087 BLK-1/BLK-2 후속 대조. 전부 rustc 유효 Rust 입력이며 양성(회전)·
+        // 음성(무회전) 쌍을 함께 둔다(INV-03/INV-10).
+        let dir = mk_temp_dir("inv10_1087_blk12");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcase_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성: 실제 피호출 본문 변경이 서명을 회전시켜야 한다.
+        let pos_pairs: [(&str, &str); 6] = [
+            // BLK-1: 소문자 외부 타입 별칭(`std::ffi::c_int`)이 같은 스코프 값 글로브를 가리지 않는다.
+            (
+                "mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::ffi::c_int as helper; use crate::real::*; helper() }",
+                "mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::ffi::c_int as helper; use crate::real::*; helper() }",
+            ),
+            // BLK-1: 소문자 외부 모듈 별칭(`std::os::fd`)도 값 글로브를 가리지 않는다.
+            (
+                "mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::os::fd as helper; use crate::real::*; helper() }",
+                "mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::os::fd as helper; use crate::real::*; helper() }",
+            ),
+            // BLK-1: 로컬 `std` 모듈의 타입 별칭 `size_of` 를 표준 라이브러리 함수로 오인하지 않는다.
+            (
+                "pub mod std { pub mod mem { pub type size_of = u8; } } mod real { pub fn helper() -> u32 { 1 } } pub fn main_fn() -> u32 { use std::mem::size_of as helper; use crate::real::*; helper() }",
+                "pub mod std { pub mod mem { pub type size_of = u8; } } mod real { pub fn helper() -> u32 { 2 } } pub fn main_fn() -> u32 { use std::mem::size_of as helper; use crate::real::*; helper() }",
+            ),
+            // BLK-2: 블록 로컬 모듈 별칭 글로브가 이름 변경 재수출(`real_h` -> `deep_h`)을 추적한다.
+            // (해석 불가 글로브의 fail-closed 동명 보존으로 통과하는 구조가 아님을 이름 변경으로 고정)
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+            ),
+            // BLK-2: `{self as a}` 모듈 별칭 글로브가 이름 변경 재수출을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real::{self as a}; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real::{self as a}; use a::*; real_h() }",
+            ),
+            // BLK-2: 글로브 재수출 모듈 별칭(`a` 가 `x::*` 재수출, `x` 가 `real as b` 보유)을 추적한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "uncertain alias / module-alias glob must track true callee: {a}"
+            );
+        }
+
+        // 음성: 값 해석이 고정되면 무관한 동명 정의 변경은 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 3] = [
+            // 알려진 외부 값 별칭(`std::mem::size_of`)은 같은 스코프 글로브의 동명 fn 을 가린다.
+            (
+                "mod real { pub fn helper() -> u32 { 99 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; use crate::real::*; helper::<u8>() }",
+                "mod real { pub fn helper() -> u32 { 100 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; use crate::real::*; helper::<u8>() }",
+            ),
+            // 블록 로컬 모듈 별칭 글로브가 `deep_h` 로 확정되면 형제 `other::real_h` 변경은 무시한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use crate::deep_h as real_h; } pub fn main_fn() -> u32 { use crate::real as a; use a::*; real_h() }",
+            ),
+            // 글로브 재수출 모듈 별칭이 `deep_h` 로 확정되면 형제 `other::real_h` 변경은 무시한다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 99 } } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+                "pub fn deep_h() -> u32 { 1 } pub mod other { pub fn real_h() -> u32 { 100 } } pub mod real { pub use crate::deep_h as real_h; } pub mod x { pub use crate::real as b; } pub mod a { pub use crate::x::*; } pub fn main_fn() -> u32 { use crate::a::b::*; real_h() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "resolved value callee must not pull unrelated same-name fn: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
         use super::buildsig;
         // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
@@ -19469,6 +19576,109 @@ fn main() {
                 buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
                 buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
                 "unrelated fn change must not rotate main_fn extract: {a}"
+            );
+        }
+    }
+
+    #[test]
+    fn blk1_1078_ambiguous_header_brace_degrade_inv10() {
+        use super::buildsig;
+        // #1078 BLK-1(리뷰 A 3형태): 헤더 중괄호 경계가 토큰만으로 모호한 세 형태
+        //   1) 클로저 반환형 스크루티니(`|..| -> T { .. }`),
+        //   2) RangeFrom iter(`0.. { .. }`),
+        //   3) const generic 경로 스크루티니(`foo::<{1}> { .. }`).
+        // find_control_block_open 은 경계를 확정할 수 없으면 None 을 돌려준다(바인딩 미등록 =
+        // 과잉무효화 degrade). 그래서 헤더/본문 블록 안 plain `helper` 참조가 같은 파일 `fn helper` 변경에
+        // 회전해야 한다(양성 대조). 전부 `rustc 1.100.1 --edition 2021 --crate-type=lib` 유효 Rust 입력.
+        let pos_pairs: [(&str, &str); 3] = [
+            // (1) `->` 뒤 클로저 본문 `{` 를 then 본문으로 확정하지 않는다.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } }",
+            ),
+            // (2) `..` 바로 뒤 `{` 를 루프 본문/range 끝 블록 중 어느 쪽으로도 확정하지 않는다.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 }",
+            ),
+            // (3) const generic 닫힘 `>` 뒤 `{` 를 비교 피연산자 블록/본문으로 확정하지 않는다.
+            (
+                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 }",
+                "fn helper() -> u32 { 2 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 }",
+            ),
+        ];
+        for (a, b) in pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "ambiguous header brace must degrade to no binding (plain fn reference rotates): {a}"
+            );
+        }
+
+        // degrade 대조: 같은 3형태에서 본문이 바인딩을 섀도하는 경우, 경계를 확정하지 않아 바인딩을
+        // 등록하지 않으므로 무회전이 아니라 회전(과잉무효화 방향)이 기대값이다.
+        let degrade_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { let _ = helper; break; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0.. { let _ = helper; break; } 0 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { let _ = helper; break; } 0 }",
+                "fn helper() -> u32 { 2 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { let _ = helper; break; } 0 }",
+            ),
+        ];
+        for (a, b) in degrade_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "ambiguous header degrade: over-invalidation rotation expected: {a}"
+            );
+        }
+
+        // 무관 대조: 같은 3형태 양성 입력에서 무관한 같은 파일 fn 변경은 추출을 회전시키지 않는다.
+        let unrelated_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { let f = helper; f() } { 0 } else { 0 } } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 10 }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 9 }",
+                "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { break; } { let f = helper; let _ = f; } 0 } fn unrelated() -> u32 { 10 }",
+            ),
+        ];
+        for (a, b) in unrelated_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unrelated fn change must not rotate main_fn extract: {a}"
+            );
+        }
+
+        // 비모호 대조: `..` 뒤 `{` 가 아닌 이웃 형태(`for helper in 0..3 { .. }`)는 경계가 확정되어
+        // 본문 바인딩이 계속 plain 참조를 섀도한다(무회전).
+        let bounded_pairs: [(&str, &str); 2] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = Some(1u32) { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = Some(1u32) { helper + 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in 0..3 { let _ = helper; } 0 }",
+            ),
+        ];
+        for (a, b) in bounded_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "unambiguous header must keep precise in-body shadowing: {a}"
             );
         }
     }
