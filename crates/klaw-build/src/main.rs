@@ -19450,7 +19450,7 @@ fn main() {
         // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
         // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
         // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
-        let scoped_pos_cases: [&str; 10] = [
+        let scoped_pos_cases: [&str; 14] = [
             // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
             // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
@@ -19468,6 +19468,13 @@ fn main() {
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + (e).len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + ((e)).len() }",
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + (((e))).len() }",
+            // (g) #1120 합당 nb-1 잔여: break 레이블·RangeTo/RangeToInclusive 우변·&mut 뒤
+            // 클로저 매개변수도 외부 수신자다. 앞 토큰이 lifetime/`..`/`..=`/`mut` 라
+            // 기존 목록으로는 클로저로 인식되지 않아 unresolved 표식이 소실됐다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = 'x: loop { break 'x |e: String| e.len(); }; s.len() + f(String::new()) }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: String| e.len(); s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..=|e: String| e.len(); s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = &mut |e: String| e.len(); let _ = f; s.len() }",
         ];
         for src in scoped_pos_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
@@ -19479,7 +19486,7 @@ fn main() {
 
         // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
         // 수신자는 표식을 남기지 않는다(스코프 정밀도).
-        let scoped_neg_cases: [&str; 7] = [
+        let scoped_neg_cases: [&str; 11] = [
             // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
             // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
@@ -19492,6 +19499,11 @@ fn main() {
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { ((s)).len() }",
             // 섀도 이후 로컬 호출만 있으면 표식이 없다.
             "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let _ = e; let e: S = S; e.len() }",
+            // (g) 음성 대조: 같은 접두 변형이라도 로컬 타입 매개변수면 표식을 남기지 않는다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = 'x: loop { break 'x |e: S| e.len(); }; s.len() + f(S) }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..|e: S| e.len(); s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let _r = ..=|e: S| e.len(); s.len() }",
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let f = &mut |e: S| e.len(); let _ = f; s.len() }",
         ];
         for src in scoped_neg_cases {
             let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();

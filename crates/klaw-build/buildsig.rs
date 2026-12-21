@@ -2608,9 +2608,14 @@ fn is_closure_param_open(toks: &[RustTok<'_>], i: usize) -> bool {
     if i == 0 {
         return true;
     }
+    // break 레이블(lifetime) 뒤 클로저도 매개변수 목록이다.
+    // 앞 토큰만 보면 lifetime 이라 break 추가만으로는 잡히지 않는다.
+    if toks[i - 1].kind == RustTokKind::Lifetime && i >= 2 && toks[i - 2].is_ident("break") {
+        return true;
+    }
     matches!(
         toks[i - 1].text,
-        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "break" | "[" | ":" | "&&" | "||" | "&"
+        "(" | "," | "=" | "{" | ";" | "=>" | "move" | "async" | "return" | "break" | "[" | ":" | "&&" | "||" | "&" | ".." | "..=" | "mut"
     )
 }
 
