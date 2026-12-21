@@ -20759,6 +20759,13 @@ fn main() {
             let rmeta = sub_dir.join("libcase.rmeta");
             fs::write(&lib_rs, lib_src).unwrap();
             fs::write(&sub_rs, sub_src).unwrap();
+            let nested_dir = sub_dir.join("wrapper");
+            fs::create_dir_all(&nested_dir).unwrap();
+            fs::write(
+                nested_dir.join("parse_pack.rs"),
+                "pub fn nested_fixture() {}\n",
+            )
+            .unwrap();
             let out = Command::new(&rustc_bin)
                 .args([
                     "--edition",
@@ -20802,13 +20809,14 @@ fn main() {
         let sub_txt_v1 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 1 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
         let sub_txt_v2 = "pub const PACK_SEMANTIC_VER: &str = \"v1\"; pub fn deep_h() -> u32 { 2 } pub fn strip_dynamic_fields() -> u32 { println!(); helper() } pub fn inject_file_and_future_flags() {} pub fn remove_key_preserve_order() {} pub fn ascii_decimal_digits() {}";
 
-        // 양성 7쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
+        // 양성 8쌍: (1) lib.rs `#![no_std]`, (2) lib.rs `#![r#cfg_attr(not(any()), no_std)]`,
         // (3) lib.rs `#[no_implicit_prelude] pub mod parse_pack;`,
         // (4) lib.rs 루트 텍스트 `macro_rules! println` (mod parse_pack; 앞),
         // (5) lib.rs 루트 `#[macro_use] pub mod mac` (mod parse_pack; 앞),
         // (6) 균형 잡힌 중괄호/괄호/대괄호 형제 아이템 + `pub(crate) mod r#parse_pack;`,
-        // (7) 루트 매크로 섀도 + 균형 잡힌 cfg 게이트 함수 + `pub(crate) mod parse_pack;`.
-        let pos_crates: [(&str, &str, &str); 7] = [
+        // (7) 루트 매크로 섀도 + 균형 잡힌 cfg 게이트 함수 + `pub(crate) mod parse_pack;`,
+        // (8) 실제 루트 선언과 macro_rules·중첩 모듈·비활성 cfg 안의 동명 유령 선언.
+        let pos_crates: [(&str, &str, &str); 8] = [
             ("#![no_std]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
             ("#![r#cfg_attr(not(any()), no_std)]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
             ("#[no_implicit_prelude]\npub mod parse_pack;\n", sub_glob_v1, sub_glob_v2),
@@ -20831,6 +20839,11 @@ fn main() {
                 "macro_rules! println { () => { use self::deep_h as helper; }; }\n#[cfg(not(any()))]\npub fn balanced_gated() -> (u32, [u32; 2]) { (0, [1, 2]) }\npub(crate) mod parse_pack;\n",
                 sub_txt_v1,
                 sub_txt_v2,
+            ),
+            (
+                "#![no_std]\nmacro_rules! ghost { () => { pub mod parse_pack; }; }\nmod wrapper { pub mod parse_pack; }\n#[cfg(any())] pub mod parse_pack;\npub mod parse_pack;\n",
+                sub_glob_v1,
+                sub_glob_v2,
             ),
         ];
         let mut idx = 0usize;
@@ -20897,7 +20910,22 @@ fn main() {
             compute_sig(lib_nonsem, sub_std_neg_v1),
             "comment/cfg(test)-only edits in valid parent lib.rs must leave stage sigs unchanged"
         );
+        idx += 2;
 
+        // 음성 INV-10 대조: 아래는 모두 rustc 가 수용하는 소스지만 실제 활성 루트
+        // `mod parse_pack;`은 없다. 매크로 토큰 트리·중첩 모듈·비활성/불확정 cfg 선언을
+        // 유령 사이트로 세면 헬퍼/단계의 fail-closed 검사가 침묵 통과한다.
+        let ghost_only_libs: [&str; 5] = [
+            "macro_rules! ghost { () => { pub mod parse_pack; }; }\n",
+            "mod wrapper { pub mod parse_pack; }\n",
+            "#[cfg(any())]\npub mod parse_pack;\n",
+            "#[cfg(feature = \"ghost\")]\npub mod parse_pack;\n",
+            "#[cfg_attr(feature = \"ghost\", cfg(any()))]\npub mod parse_pack;\n",
+        ];
+        for ghost_lib in ghost_only_libs.iter().copied() {
+            assert_valid_crate(idx, ghost_lib, sub_std_neg_v1);
+            idx += 1;
+        }
         // fail-closed(INV-03, #1140 BLK-B B2 / validNB-1): 어휘 손상뿐 아니라 구분자 불균형 및
         // 기대 하위 모듈 선언(`mod parse_pack;`) 부재 시 헬퍼와 단계 서명 모두 침묵 통과 없이 Err 를 반환한다.
         let pack_fn_names = [
@@ -20919,7 +20947,10 @@ fn main() {
             "pub mod parse_pack {}\n",
             "#[cfg(test)]\npub mod parse_pack;\n",
         ];
-        for bad_lib in damaged_or_missing_libs {
+        for bad_lib in damaged_or_missing_libs
+            .into_iter()
+            .chain(ghost_only_libs.iter().copied())
+        {
             assert!(
                 buildsig::extract_fn_normalized_with_parent(
                     sub_std_neg_v1,
@@ -20927,7 +20958,7 @@ fn main() {
                     Some((bad_lib, "parse_pack")),
                 )
                 .is_err(),
-                "helper extract_fn_normalized_with_parent must fail closed on damaged/mismatched lib.rs:\n{bad_lib}"
+                "helper extract_fn_normalized_with_parent must fail closed on damaged/mismatched/ghost lib.rs:\n{bad_lib}"
             );
             let mut broken_lib = test_pack_sources(sub_std_neg_v1);
             broken_lib.lib_rs = bad_lib;
@@ -20942,7 +20973,7 @@ fn main() {
                     "pipe",
                 )
                 .is_err(),
-                "compute_stage_base_sigs must fail closed on damaged/mismatched lib.rs:\n{bad_lib}"
+                "compute_stage_base_sigs must fail closed on damaged/mismatched/ghost lib.rs:\n{bad_lib}"
             );
         }
 

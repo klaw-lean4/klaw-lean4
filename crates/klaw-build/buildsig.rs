@@ -2258,6 +2258,153 @@ fn validate_rust_delimiter_balance(toks: &[RustTok<'_>], label: &str) -> Result<
     Ok(())
 }
 
+/// 최상위 메타 속성이 `cfg`/`cfg_attr`로 아이템을 제거하는지 보수적으로 판정한다.
+/// 알 수 없는 조건은 `None`으로 남겨 호출자가 fail-closed 하게 한다.
+fn cfg_meta_item_active(inner: &[RustTok<'_>]) -> Option<bool> {
+    let Some(kind) = inner.first().filter(|t| t.kind == RustTokKind::Ident) else {
+        return Some(true);
+    };
+    let kind = kind.name();
+    if !matches!(kind, "cfg" | "cfg_attr") {
+        return Some(true);
+    }
+    if inner.len() < 3
+        || !inner[1].is_punct("(")
+        || !inner.last().is_some_and(|t| t.is_punct(")"))
+    {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (idx, tok) in inner.iter().enumerate().skip(1) {
+        if tok.is_punct("(") {
+            depth += 1;
+        } else if tok.is_punct(")") {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(idx);
+                break;
+            }
+        }
+    }
+    if close != Some(inner.len() - 1) {
+        return None;
+    }
+    let body = &inner[2..inner.len() - 1];
+    if kind == "cfg" {
+        return cfg_pred_eval(body);
+    }
+
+    let args = split_cfg_meta_args(body)?;
+    if args.len() < 2 || args[0].is_empty() {
+        return None;
+    }
+    let predicate = cfg_pred_eval(args[0]);
+    let mut nested_active = Some(true);
+    for attr in &args[1..] {
+        match cfg_meta_item_active(attr) {
+            Some(false) => nested_active = Some(false),
+            Some(true) => {}
+            None if nested_active != Some(false) => nested_active = None,
+            None => {}
+        }
+    }
+    match predicate {
+        Some(false) => Some(true),
+        Some(true) => nested_active,
+        None if nested_active == Some(true) => Some(true),
+        None => None,
+    }
+}
+
+/// cfg_attr 안의 최상위 쉼표로 메타 속성 인자를 분리한다.
+fn split_cfg_meta_args<'a, 'src>(
+    toks: &'a [RustTok<'src>],
+) -> Option<Vec<&'a [RustTok<'src>]>> {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok.text {
+            "(" => stack.push(")"),
+            "[" => stack.push("]"),
+            "{" => stack.push("}"),
+            ")" | "]" | "}" => {
+                if stack.pop() != Some(tok.text) {
+                    return None;
+                }
+            }
+            "," if stack.is_empty() => {
+                args.push(&toks[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    if start < toks.len() {
+        args.push(&toks[start..]);
+    }
+    Some(args)
+}
+
+/// 모듈 아이템에 붙은 연속 외부 속성을 평가한다. 가시성 `pub`/`pub(...)`은 건너뛴다.
+fn item_cfg_activation(toks: &[RustTok<'_>], item_idx: usize) -> Option<bool> {
+    let mut j = item_idx;
+    if j >= 1 && toks[j - 1].is_punct(")") {
+        let mut depth = 0i32;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            if toks[k].is_punct(")") {
+                depth += 1;
+            } else if toks[k].is_punct("(") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if k >= 1 && toks[k - 1].is_ident("pub") {
+            j = k - 1;
+        }
+    } else if j >= 1 && toks[j - 1].is_ident("pub") {
+        j -= 1;
+    }
+
+    while j >= 1 && toks[j - 1].is_punct("]") {
+        let close = j - 1;
+        let mut depth = 0i32;
+        let mut open = None;
+        for k in (0..=close).rev() {
+            if toks[k].is_punct("]") {
+                depth += 1;
+            } else if toks[k].is_punct("[") {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(k);
+                    break;
+                }
+            }
+        }
+        let Some(open) = open else {
+            return None;
+        };
+        if open == 0 || !toks[open - 1].is_punct("#") {
+            break;
+        }
+        match cfg_meta_item_active(&toks[open + 1..close]) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => return None,
+        }
+        j = open - 1;
+    }
+    Some(true)
+}
+
 fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<ParentCrateEnv, String> {
     if submod_name.trim().is_empty() {
         return Err("상위 모듈의 대상 하위 모듈 이름이 비어 있습니다 (fail-closed)".to_string());
@@ -2286,7 +2433,8 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
             bracket_depth += 1;
         } else if t.is_punct("]") {
             bracket_depth = bracket_depth.saturating_sub(1);
-        } else if paren_depth == 0
+        } else if stack.is_empty()
+            && paren_depth == 0
             && bracket_depth == 0
             && t.is_ident("mod")
             && toks
@@ -2294,7 +2442,15 @@ fn extract_parent_crate_env(parent_src: &str, submod_name: &str) -> Result<Paren
                 .is_some_and(|n| n.kind == RustTokKind::Ident && n.name() == submod_name)
             && toks.get(i + 2).is_some_and(|p| p.is_punct(";"))
         {
-            submod_sites.push((i, stack.last().copied().unwrap_or(usize::MAX)));
+            match item_cfg_activation(&toks, i) {
+                Some(true) => submod_sites.push((i, usize::MAX)),
+                Some(false) => {}
+                None => {
+                    return Err(format!(
+                        "상위 모듈의 `mod {submod_name};` 선언 cfg 활성 상태를 판정할 수 없습니다 (fail-closed)"
+                    ));
+                }
+            }
         }
     }
     if submod_sites.is_empty() {
