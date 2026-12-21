@@ -19501,6 +19501,156 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1087_adv_c_leading_colon_single_seg_macro_mod_and_priv_glob() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1087_adv_c");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("adv_c_case_{idx}.rs"));
+            let rmeta = dir.join(format!("libadv_c_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 양성 대조 12쌍(ADV-C1~C4 + 검증 2/2 BLK-1 std/core 모듈 별칭 + 매크로 생성 하위 모듈 차폐 + 선행 `::` + extern crate + 비공개 글로브 가시성):
+        // 실제 호출되는 피호출 본문이 바뀔 때 서명이 반드시 회전해야 한다(INV-06 과소무효화 0).
+        let pos_pairs: [(&str, &str); 12] = [
+            // 1. ADV-C1: 단일 세그먼트 `use std as helper;` 가 타 모듈 동명 `fn std()` 에 오염되지 않고 값 글로브를 추적한다.
+            (
+                "pub mod unrelated { pub fn std() -> u32 { 99 } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std as helper; use crate::real::*; helper() }",
+                "pub mod unrelated { pub fn std() -> u32 { 99 } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std as helper; use crate::real::*; helper() }",
+            ),
+            // 2. ADV-C2: 선행 `::` 단일 세그먼트 `use ::core as helper;` 가 타 모듈 동명 `fn core()` 에 오염되지 않는다.
+            (
+                "pub mod unrelated { pub fn core() -> u32 { 99 } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::core as helper; use crate::real::*; helper() }",
+                "pub mod unrelated { pub fn core() -> u32 { 99 } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::core as helper; use crate::real::*; helper() }",
+            ),
+            // 3. ADV-C3: 로컬 모듈 `m` 해석 성공 후 매개변수 매크로 생성 타입(`mk_ty!(c_int)`) 미색인 시 타 모듈 `unrelated::c_int` 로 폴백하지 않는다.
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod m { mk_ty!(c_int); } pub mod unrelated { pub fn c_int() -> u32 { 99 } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::c_int as helper; use crate::real::*; helper() }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod m { mk_ty!(c_int); } pub mod unrelated { pub fn c_int() -> u32 { 99 } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::c_int as helper; use crate::real::*; helper() }",
+            ),
+            // 4. ADV-C4: 로컬 `pub mod std { pub mod mem { mk_ty!(size_of); } }` 해석 성공 후 `is_known_external_value_path` 로 폴스루하지 않는다.
+            (
+                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::mem::size_of as helper; use crate::real::*; helper() }",
+                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use std::mem::size_of as helper; use crate::real::*; helper() }",
+            ),
+            // 5. 선행 `::std::ffi::c_int` 는 로컬 `pub mod std { pub mod ffi { pub fn c_int() } }` 와 매칭되지 않는다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod std { pub mod ffi { pub fn c_int() -> u32 { 99 } } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::std::ffi::c_int as helper; use crate::real::*; helper() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod std { pub mod ffi { pub fn c_int() -> u32 { 99 } } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use ::std::ffi::c_int as helper; use crate::real::*; helper() }",
+            ),
+            // 6. 선행 `::core::prelude::v1::*` 글로브는 로컬 `pub mod core` 로 오해석되어 바깥 값 별칭을 가리지 않는다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub mod core { pub mod prelude { pub mod v1 { pub fn helper() -> u32 { 99 } } } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use ::core::prelude::v1::*; helper() } }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub mod core { pub mod prelude { pub mod v1 { pub fn helper() -> u32 { 99 } } } } pub fn main_fn() -> u32 { use real::real_h as helper; { #[allow(unused_imports)] use ::core::prelude::v1::*; helper() } }",
+            ),
+            // 7. 로컬 모듈 안 `pub extern crate core as item;` 별칭도 타 모듈 `unrelated::item` 함수로 오판되지 않는다.
+            (
+                "pub fn deep_h() -> u32 { 1 } pub mod m { pub extern crate core as item; } pub mod unrelated { pub fn item() -> u32 { 99 } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::item as helper; use crate::real::*; helper() }",
+                "pub fn deep_h() -> u32 { 2 } pub mod m { pub extern crate core as item; } pub mod unrelated { pub fn item() -> u32 { 99 } } pub mod real { pub use crate::deep_h as helper; } pub fn main_fn() -> u32 { #[allow(unused_imports)] use crate::m::item as helper; use crate::real::*; helper() }",
+            ),
+            // 8. 외부 스코프 글로브(`use crate::m_priv::*;`)에서 대상 모듈의 비공개 `fn helper()` 는 바깥 값 별칭을 가리지 않는다.
+            (
+                "mod real { pub fn real_h() -> u32 { 1 } } pub mod m_priv { #[allow(dead_code)] fn helper() -> u32 { 99 } pub const USED: u32 = 0; } pub fn main_fn() -> u32 { use real::real_h as helper; { use crate::m_priv::*; let _ = USED; helper() } }",
+                "mod real { pub fn real_h() -> u32 { 2 } } pub mod m_priv { #[allow(dead_code)] fn helper() -> u32 { 99 } pub const USED: u32 = 0; } pub fn main_fn() -> u32 { use real::real_h as helper; { use crate::m_priv::*; let _ = USED; helper() } }",
+            ),
+            // 9. 외부 스코프 글로브(`use crate::m_priv::*;`)에서 대상 모듈의 비공개 외부 값 `use` 는 바깥 로컬 `fn helper` 를 억제하지 않는다.
+            (
+                "fn helper() -> u32 { 1 } pub mod m_priv { #[allow(unused_imports)] use std::mem::size_of as helper; pub const USED: u32 = 0; } pub fn main_fn() -> u32 { { use crate::m_priv::*; let _ = USED; helper() } }",
+                "fn helper() -> u32 { 2 } pub mod m_priv { #[allow(unused_imports)] use std::mem::size_of as helper; pub const USED: u32 = 0; } pub fn main_fn() -> u32 { { use crate::m_priv::*; let _ = USED; helper() } }",
+            ),
+            // 10. 검증 2/2 BLK-1 (`std` 모듈 별칭): 글로브 모듈 `a` 내부 `pub use crate::local_std as std; pub use std::mem::size_of as helper;` 가 매크로 생성 trait 일 때 `real::*` 값 피호출을 가리지 않는다.
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 11. 검증 2/2 BLK-1 (`core` 모듈 별칭): `pub use crate::local_core as core; pub use core::mem::size_of_val as helper;` 변형도 값 글로브를 가리지 않는다.
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_core { pub mod mem { mk_ty!(size_of_val); } } pub fn deep_h() -> u32 { 1 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_core as core; #[allow(unused_imports)] pub use core::mem::size_of_val as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_core { pub mod mem { mk_ty!(size_of_val); } } pub fn deep_h() -> u32 { 2 } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_core as core; #[allow(unused_imports)] pub use core::mem::size_of_val as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+            // 12. 첫 세그먼트 로컬 차폐 + 매크로 생성 하위 모듈(`mk_mod!(mem, size_of)`): 중간 모듈이 매크로로 생성되어 전체 접두 해석이 실패해도 첫 세그먼트 `std` 가 로컬 차폐되어 있으면 외부 허용목록으로 폴스루하지 않는다.
+            (
+                "macro_rules! mk_mod { ($m:ident, $n:ident) => { pub mod $m { pub trait $n {} } }; } pub mod local_std { mk_mod!(mem, size_of); } pub fn deep_h() -> u32 { 1 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+                "macro_rules! mk_mod { ($m:ident, $n:ident) => { pub mod $m { pub trait $n {} } }; } pub mod local_std { mk_mod!(mem, size_of); } pub fn deep_h() -> u32 { 2 } pub mod real { pub use crate::deep_h as helper; } pub mod a { pub use crate::local_std as std; #[allow(unused_imports)] pub use std::mem::size_of as helper; pub use crate::real::*; } pub fn main_fn() -> u32 { { use crate::a::*; helper() } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "ADV-C/D under-invalidation regression: {a}"
+            );
+        }
+
+        // 음성 대조 6쌍: 확정된 값 경로·가시 하위 모듈 수입에서는 무관한 정의 변경이 서명을 회전시키지 않는다.
+        let neg_pairs: [(&str, &str); 6] = [
+            // 1. ADV-C4 음성 대조: 로컬 `pub mod std` 가 있어도 선행 `::std::mem::size_of as helper` 는 외부 허용목록 값으로 확정되어 죽은 바깥 `fn helper` 변경을 억제한다.
+            (
+                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } #[allow(dead_code)] fn helper() -> u32 { 99 } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
+                "#[macro_use] macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } #[allow(dead_code)] fn helper() -> u32 { 100 } pub mod std { pub mod mem { mk_ty!(size_of); } } pub fn main_fn() -> usize { use ::std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 2. 타 모듈에 동명 `pub fn size_of()` 가 있어도 `use std::mem::size_of as helper` 의 외부 값 억제가 깨지지 않는다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod unrelated { pub fn size_of() -> usize { 99 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod unrelated { pub fn size_of() -> usize { 99 } } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 3. 타 모듈에 동명 `pub mod mem {}` 이 있어도 `use std::mem::size_of as helper` 의 외부 값 억제가 깨지지 않는다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod unrelated { pub mod mem {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod unrelated { pub mod mem {} } pub fn main_fn() -> usize { use std::mem::size_of as helper; helper::<u8>() }",
+            ),
+            // 4. 비공개 `use std::mem::size_of as helper;` 도 부모 모듈의 자식 모듈(`use super::*;`)에는 정상 가시하므로 바깥 죽은 `fn helper` 를 억제한다.
+            (
+                "#[allow(dead_code)] fn helper() -> u32 { 1 } pub mod parent { use std::mem::size_of as helper; pub mod child { use super::*; pub fn run() -> usize { helper::<u8>() } } } pub fn main_fn() -> usize { parent::child::run() }",
+                "#[allow(dead_code)] fn helper() -> u32 { 2 } pub mod parent { use std::mem::size_of as helper; pub mod child { use super::*; pub fn run() -> usize { helper::<u8>() } } } pub fn main_fn() -> usize { parent::child::run() }",
+            ),
+            // 5. 단일 세그먼트 로컬 루트 함수 별칭(`use root_v as helper;`)은 무관한 `bystander` 변경에 회전하지 않는다.
+            (
+                "fn root_v() -> u32 { 7 } pub fn bystander() -> u32 { 1 } pub fn main_fn() -> u32 { use root_v as helper; helper() }",
+                "fn root_v() -> u32 { 7 } pub fn bystander() -> u32 { 2 } pub fn main_fn() -> u32 { use root_v as helper; helper() }",
+            ),
+            // 6. 검증 2/2 NB-1: 로컬 `std` 모듈 별칭(`use crate::local_std as std;`)이 있어도 선행 `::std::mem::size_of as helper` 는 실제 표준 라이브러리 값 함수로 확정되어 바깥 죽은 `fn helper` 변경에 회전하지 않는다.
+            (
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } #[allow(dead_code)] fn helper() -> u32 { 99 } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::local_std as std; use ::std::mem::size_of as helper; helper::<u8>() }",
+                "macro_rules! mk_ty { ($n:ident) => { pub trait $n {} }; } pub mod local_std { pub mod mem { mk_ty!(size_of); } } #[allow(dead_code)] fn helper() -> u32 { 100 } pub fn main_fn() -> usize { #[allow(unused_imports)] use crate::local_std as std; use ::std::mem::size_of as helper; helper::<u8>() }",
+            ),
+        ];
+        for (a, b) in neg_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "negative contrast must not rotate on unrelated or suppressed definition: {a}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
         use super::buildsig;
         let dir = mk_temp_dir("inv10_1087_dual_ns");
