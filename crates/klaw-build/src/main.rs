@@ -18553,8 +18553,40 @@ fn main() {
     #[test]
     fn issue_1078_block_scrutinee_iter_binding_scope_inv10() {
         use super::buildsig;
-        let dir = mk_temp_dir("issue_1078_scrutinee_inv10_valid_rust");
+        // RAII cleanup: an assertion panic must not leave the temp dir behind.
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir_guard = TempDirGuard(mk_temp_dir("issue_1078_scrutinee_inv10_valid_rust"));
+        let dir = &dir_guard.0;
         let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        // Edition-2024 let-chain validity is rustc-version dependent, so a
+        // stray RUSTC must fail loudly instead of silently changing the
+        // verdict: require the exact toolchain pinned in rust-toolchain.toml
+        // (INV-08), read from the pin file rather than duplicated here.
+        let pin_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rust-toolchain.toml");
+        let pin_text = fs::read_to_string(&pin_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", pin_path.display()));
+        let pinned = pin_text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("channel"))
+            .and_then(|rest| rest.split('"').nth(1))
+            .expect("rust-toolchain.toml must pin channel = \"<version>\"");
+        let version_out = Command::new(&rustc_bin)
+            .arg("--version")
+            .output()
+            .expect("rustc --version must run for INV-03 valid-Rust test check");
+        let version_text = String::from_utf8_lossy(&version_out.stdout);
+        let actual = version_text.split_whitespace().nth(1).unwrap_or("");
+        assert!(
+            version_out.status.success() && actual == pinned,
+            "RUSTC ({}) must be the pinned toolchain {pinned}, got: {}",
+            Path::new(&rustc_bin).display(),
+            version_text.trim()
+        );
         let mut snippet_idx = 0usize;
         let mut assert_valid_rust = |edition: &str, code: &str| {
             let idx = snippet_idx;
@@ -18749,7 +18781,7 @@ fn main() {
                 "1078/1082 unrelated-fn negative control must not rotate: {a}"
             );
         }
-        let _ = fs::remove_dir_all(&dir);
+        // dir_guard Drop removes the temp dir, including on panic unwind.
     }
 
     #[test]
