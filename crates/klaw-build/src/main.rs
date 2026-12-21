@@ -11628,6 +11628,16 @@ mod tests {
         )
     }
 
+    fn test_pack_sources(parse_pack_rs: &str) -> super::buildsig::KlawPackSources<'_> {
+        super::buildsig::KlawPackSources {
+            parse_pack_rs,
+            conv_rs: "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }",
+            pickle_rs: "pub fn stream_entries(x: u32) -> u32 { x + 1 }",
+            pyjson_rs: "pub fn std_line(x: u32) -> u32 { x + 1 }",
+            pack_cargo_toml: "",
+        }
+    }
+
     #[test]
     fn dag_runs_independent_tasks_concurrently() {
         let bar = Arc::new(Barrier::new(2));
@@ -16447,13 +16457,13 @@ mod tests {
         let main_v1 = "fn skeleton(c: char) -> u32 { if c == '\"' || c == '}' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
         let main_ctx_chg = "fn skeleton(c: char) -> u32 { if c == '\"' || c == '}' { 1 } else { 3 } }\nfn context_view(x: u32) -> u32 { x }";
 
-        let s_base = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").unwrap();
-        let s_unrel = buildsig::compute_stage_base_sigs(lock_unrelated, toml_v1, "", TEST_CARGO_LOCK, &pack_comment_and_test_only, main_v1, "pipehash1").unwrap();
+        let s_base = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").unwrap();
+        let s_unrel = buildsig::compute_stage_base_sigs(lock_unrelated, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_comment_and_test_only), main_v1, "pipehash1").unwrap();
         // 음성: 무관 저장소(klaw-web, klaw-store) rev 변경 및 parse_pack 주석/테스트 수정은 전 서명을 유지한다.
         assert_eq!(s_base, s_unrel);
 
         // 양성 1: klaw-ingest rev 변경 시 parse_raw, parse_ctx, pipeline 서명이 바뀌고 sem/rec/knp 는 불변.
-        let s_ing = buildsig::compute_stage_base_sigs(lock_ingest_bump, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").unwrap();
+        let s_ing = buildsig::compute_stage_base_sigs(lock_ingest_bump, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_ing.parse_raw_ver);
         assert_ne!(s_base.parse_ctx_ver, s_ing.parse_ctx_ver);
         assert_ne!(s_base.pipeline_base_ver, s_ing.pipeline_base_ver);
@@ -16461,21 +16471,21 @@ mod tests {
         assert_eq!(s_base.knp_src_hash, s_ing.knp_src_hash);
 
         // 양성 2: parse_pack.rs 생산 코드 변경 또는 루트 Cargo.toml 의 klaw-xml 태그 변경 시 parse_raw_ver 변경.
-        let s_pack = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &pack_logic_chg, main_v1, "pipehash1").unwrap();
+        let s_pack = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_logic_chg), main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_pack.parse_raw_ver);
-        let s_toml = buildsig::compute_stage_base_sigs(lock_base, toml_xml_bump, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").unwrap();
+        let s_toml = buildsig::compute_stage_base_sigs(lock_base, toml_xml_bump, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").unwrap();
         assert_ne!(s_base.parse_raw_ver, s_toml.parse_raw_ver);
         assert_eq!(s_base.sem_base_ver, s_toml.sem_base_ver);
 
         // 양성 3: skeleton() 로직만 변경 시 parse_raw_ver 는 그대로, parse_ctx_ver 만 변경.
-        let s_ctx = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_ctx_chg, "pipehash1").unwrap();
+        let s_ctx = buildsig::compute_stage_base_sigs(lock_base, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_ctx_chg, "pipehash1").unwrap();
         assert_eq!(s_base.parse_raw_ver, s_ctx.parse_raw_ver);
         assert_ne!(s_base.parse_ctx_ver, s_ctx.parse_ctx_ver);
 
         // 양성 4: 필수 저장소 rev 누락 또는 비16진 값은 침묵 폴백 없이 즉시 Err 반환.
-        assert!(buildsig::compute_stage_base_sigs(lock_missing_ingest, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").is_err());
+        assert!(buildsig::compute_stage_base_sigs(lock_missing_ingest, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").is_err());
         let bad_hex_lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"NOT_HEX_VALUE"},"klaw-parser":{"rev":"22222222"},"klaw-verify":{"rev":"33333333"}}}"#;
-        assert!(buildsig::compute_stage_base_sigs(bad_hex_lock, toml_v1, "", TEST_CARGO_LOCK, &pack_v1, main_v1, "pipehash1").is_err());
+        assert!(buildsig::compute_stage_base_sigs(bad_hex_lock, toml_v1, "", TEST_CARGO_LOCK, &test_pack_sources(&pack_v1), main_v1, "pipehash1").is_err());
 
         // UTF-8 멀티바이트 이스케이프가 포함된 JSON 문자열도 패닉 없이 파싱되어야 한다.
         let utf8_esc_lock = r#"{"note":"\가나다","repos":{"klaw-ingest":{"rev":"11111111"},"klaw-parser":{"rev":"22222222"},"klaw-verify":{"rev":"33333333"}}}"#;
@@ -18048,31 +18058,31 @@ fn main() {
         use super::buildsig;
         let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
         let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
-        let pack = pack_owned.as_str();
+        let pack = test_pack_sources(pack_owned.as_str());
         let mainv = "fn skeleton(c: char) -> u32 { if c == '\"' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
 
         // (a) 다중행 인라인 테이블의 tag 변경을 놓치면 안 된다.
         let multi_a = "[workspace.dependencies]\nklaw-xml = {\n  git = \"https://example/klaw-ingest\",\n  tag = \"v0.1.1\",\n}\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let multi_b = multi_a.replace("tag = \"v0.1.1\",\n}", "tag = \"v0.9.9\",\n}");
         assert_ne!(multi_a, multi_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, multi_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &multi_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, multi_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &multi_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "multi-line inline table tag change must rotate parse_raw_ver");
 
         // (b) `[workspace.dependencies.<dep>]` 섹션 형태의 tag 변경을 놓치면 안 된다.
         let sec_a = "[workspace.dependencies.klaw-xml]\ngit = \"https://example/klaw-ingest\"\ntag = \"v0.1.1\"\n[workspace.dependencies]\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let sec_b = sec_a.replace("tag = \"v0.1.1\"", "tag = \"v0.9.9\"");
         assert_ne!(sec_a, sec_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, sec_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &sec_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, sec_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &sec_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "dependency section-form tag change must rotate parse_raw_ver");
 
         // (c) `[features]` 활성화로 serde_json 기능이 켜지는 변경을 놓치면 안 된다.
         let feat_a = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n[features]\ndefault = []\n";
         let feat_b = feat_a.replace("default = []", "default = [\"serde_json/preserve_order\"]");
         assert_ne!(feat_a, feat_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, feat_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &feat_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, feat_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &feat_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "features activation must rotate parse_raw_ver");
         assert_ne!(sa.sem_base_ver, sb.sem_base_ver, "features activation must rotate sem_base_ver");
 
@@ -18080,8 +18090,8 @@ fn main() {
         let dup_a = "[dependencies]\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\" }\n";
         let dup_b = dup_a.replace("features = [\"preserve_order\"]", "features = []");
         assert_ne!(dup_a, dup_b);
-        let sa = buildsig::compute_stage_base_sigs(lock, dup_a, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
-        let sb = buildsig::compute_stage_base_sigs(lock, &dup_b, "", TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let sa = buildsig::compute_stage_base_sigs(lock, dup_a, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let sb = buildsig::compute_stage_base_sigs(lock, &dup_b, "", TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
         assert_ne!(sa.parse_raw_ver, sb.parse_raw_ver, "earlier duplicate dependency spec must not be shadowed");
     }
 
@@ -18127,7 +18137,7 @@ fn main() {
         let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
         let root = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nflate2 = \"1\"\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
         let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
-        let pack = pack_owned.as_str();
+        let pack = test_pack_sources(pack_owned.as_str());
         let mainv = "fn skeleton(c: char) -> u32 { if c == '\"' { 1 } else { 2 } }\nfn context_view(x: u32) -> u32 { x }";
 
         // 크레이트 매니페스트의 workspace 의존성 피처 추가: serde_json 은 parse_raw·sem 를,
@@ -18135,9 +18145,9 @@ fn main() {
         let crate_base = "[dependencies]\nklaw-xml.workspace = true\nserde_json.workspace = true\n";
         let crate_sj = "[dependencies]\nklaw-xml.workspace = true\nserde_json = { workspace = true, features = [\"preserve_order\"] }\n";
         let crate_xml = "[dependencies]\nklaw-xml = { workspace = true, features = [\"strict\"] }\nserde_json.workspace = true\n";
-        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
-        let s_sj = buildsig::compute_stage_base_sigs(lock, root, crate_sj, TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
-        let s_xml = buildsig::compute_stage_base_sigs(lock, root, crate_xml, TEST_CARGO_LOCK, pack, mainv, "pipe").unwrap();
+        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let s_sj = buildsig::compute_stage_base_sigs(lock, root, crate_sj, TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
+        let s_xml = buildsig::compute_stage_base_sigs(lock, root, crate_xml, TEST_CARGO_LOCK, &pack, mainv, "pipe").unwrap();
         assert_ne!(s0.parse_raw_ver, s_sj.parse_raw_ver, "crate manifest serde_json feature must rotate parse_raw");
         assert_ne!(s0.sem_base_ver, s_sj.sem_base_ver, "crate manifest serde_json feature must rotate sem");
         assert_ne!(s0.parse_raw_ver, s_xml.parse_raw_ver, "crate manifest klaw-xml feature must rotate parse_raw");
@@ -18155,10 +18165,10 @@ fn main() {
         let lx = lk("bbbb", "1111", "1.0.0");
         let lk2 = lk("aaaa", "2222", "1.0.0");
         let lr = lk("aaaa", "1111", "9.9.9");
-        let b0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, &l0, pack, mainv, "pipe").unwrap();
-        let bx = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lx, pack, mainv, "pipe").unwrap();
-        let bk = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lk2, pack, mainv, "pipe").unwrap();
-        let br = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lr, pack, mainv, "pipe").unwrap();
+        let b0 = buildsig::compute_stage_base_sigs(lock, root, crate_base, &l0, &pack, mainv, "pipe").unwrap();
+        let bx = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lx, &pack, mainv, "pipe").unwrap();
+        let bk = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lk2, &pack, mainv, "pipe").unwrap();
+        let br = buildsig::compute_stage_base_sigs(lock, root, crate_base, &lr, &pack, mainv, "pipe").unwrap();
         assert_ne!(b0.parse_raw_ver, bx.parse_raw_ver);
         assert_eq!(b0.sem_base_ver, bx.sem_base_ver);
         assert_ne!(b0.sem_base_ver, bk.sem_base_ver);
@@ -18169,7 +18179,7 @@ fn main() {
         // 잘못된 TOML(닫히지 않은 인라인 테이블/문자열)은 빈 지문으로 폴백하지 않고 Err 다.
         assert!(buildsig::extract_toml_dep_specs("[workspace.dependencies]\nklaw-xml = { tag = \"v1\"\n", &["klaw-xml"]).is_err());
         assert!(buildsig::extract_toml_dep_specs("[workspace.dependencies]\nklaw-xml = \"unterminated\n", &["klaw-xml"]).is_err());
-        assert!(buildsig::compute_stage_base_sigs(lock, "klaw-xml = {", crate_base, TEST_CARGO_LOCK, pack, mainv, "pipe").is_err());
+        assert!(buildsig::compute_stage_base_sigs(lock, "klaw-xml = {", crate_base, TEST_CARGO_LOCK, &pack, mainv, "pipe").is_err());
 
         // 이름을 바꾼 의존성(package = "<dep>")과 [patch] 덮어쓰기도 지문에 잡힌다.
         let ren_a = "[dependencies]\nmy_xml = { package = \"klaw-xml\", version = \"0.1\" }\n";
@@ -18342,7 +18352,7 @@ fn main() {
         let root = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v1\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v1\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v1\" }\nserde_json = \"1\"\n";
         let crate_toml = "[dependencies]\nserde_json.workspace = true\n";
         let pack_owned = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }");
-        let pack = pack_owned.as_str();
+        let pack = test_pack_sources(pack_owned.as_str());
         let mainv = "fn skeleton(x: u32) -> u32 { x }\nfn context_view(x: u32) -> u32 { x }";
         // parse_raw_ver 의 직접 의존성 지문은 klaw-xml·serde_json 만 본다(BLK-2).
         // serde_json → serde 전이 의존성 버전 변경이 parse_raw_ver 를 회전시키는지 검증한다.
@@ -18351,21 +18361,25 @@ fn main() {
                 "version = 4\n\n[[package]]\nname = \"klaw-xml\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"ksem-front\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"klaw-norm\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde_json\"\nversion = \"{serde_json_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"{serde_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"regex\"\nversion = \"{regex_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
             )
         };
-        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "1.0.0"), pack, mainv, "pipe").unwrap();
-        let s_trans = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.210", "1.0.0"), pack, mainv, "pipe").unwrap();
-        let s_dir = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.3.0", "1.0.200", "1.0.0"), pack, mainv, "pipe").unwrap();
-        let s_unrel = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "9.9.9"), pack, mainv, "pipe").unwrap();
+        let s0 = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "1.0.0"), &pack, mainv, "pipe").unwrap();
+        let s_trans = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.210", "1.0.0"), &pack, mainv, "pipe").unwrap();
+        let s_dir = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.3.0", "1.0.200", "1.0.0"), &pack, mainv, "pipe").unwrap();
+        let s_unrel = buildsig::compute_stage_base_sigs(lock, root, crate_toml, &lk("1.2.0", "1.0.200", "9.9.9"), &pack, mainv, "pipe").unwrap();
         assert_ne!(s0.parse_raw_ver, s_trans.parse_raw_ver, "transitive dependency version change must rotate parse_raw_ver");
         assert_ne!(s0.parse_raw_ver, s_dir.parse_raw_ver, "direct dependency version change must rotate parse_raw_ver");
         assert_eq!(s0.parse_raw_ver, s_unrel.parse_raw_ver, "unrelated package outside closure must not rotate");
         // BLK-2: zstd 의존성 버전 변경은 parse_raw_ver 를 회전시키지 않는다(압축 파라미터·크레이트 버전 비포함).
         let with_zstd = |zver: &str| -> String {
-            format!("{}\n[[package]]\nname = \"zstd-sys\"\nversion = \"{zver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"cc\",\n]\n\n[[package]]\nname = \"cc\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n", lk("1.2.0", "1.0.200", "1.0.0"))
+            format!("{}\n[[package]]\nname = \"klaw-pack\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde_json\",\n \"zstd-sys\",\n]\n\n[[package]]\nname = \"zstd-sys\"\nversion = \"{zver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"cc\",\n]\n\n[[package]]\nname = \"cc\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n", lk("1.2.0", "1.0.200", "1.0.0"))
         };
         let z_root = format!("{root}zstd = {{ version = \"0.14\", default-features = false, features = [\"vendored\"] }}\n");
-        let z_crate = format!("{crate_toml}zstd.workspace = true\n");
-        let sz0 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.2.0"), pack, mainv, "pipe").unwrap();
-        let sz1 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.3.0"), pack, mainv, "pipe").unwrap();
+        let z_crate = format!("{crate_toml}klaw-pack.workspace = true\nzstd.workspace = true\n");
+        let z_pack = buildsig::KlawPackSources {
+            pack_cargo_toml: "[dependencies]\nserde_json.workspace = true\nzstd.workspace = true\n",
+            ..pack
+        };
+        let sz0 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.2.0"), &z_pack, mainv, "pipe").unwrap();
+        let sz1 = buildsig::compute_stage_base_sigs(lock, &z_root, &z_crate, &with_zstd("2.3.0"), &z_pack, mainv, "pipe").unwrap();
         assert_eq!(sz0.parse_raw_ver, sz1.parse_raw_ver, "zstd crate version change must not rotate parse_raw_ver (BLK-2)");
         assert_eq!(sz0.pipeline_base_ver, sz1.pipeline_base_ver, "codec-only zstd Cargo.lock change must not rotate pipeline_base_ver (NB-2)");
         assert_ne!(s0.pipeline_base_ver, s_trans.pipeline_base_ver, "semantic transitive dep change must rotate pipeline_base_ver (INV-05)");
@@ -19043,6 +19057,150 @@ fn main() {
             "B-NB3: readonly explicit --parse-cache without --cache-dir must hold existing shared use_lock on ctx_pack"
         );
         drop(b_nocd_ro);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1063_blk1_klaw_pack_sources_rotate_build_pipe_and_ctx_sigs() {
+        use super::buildsig;
+
+        let lock = r#"{"schema":1,"repos":{"klaw-ingest":{"rev":"1111111111111111111111111111111111111111"},"klaw-parser":{"rev":"2222222222222222222222222222222222222222"},"klaw-verify":{"rev":"3333333333333333333333333333333333333333"}}}"#;
+        let root_toml = "[workspace.dependencies]\nklaw-xml = { git = \"https://example/klaw-ingest\", tag = \"v0.1.0\" }\nksem-front = { git = \"https://example/klaw-parser\", tag = \"v0.1.0\" }\nklaw-norm = { git = \"https://example/klaw-verify\", tag = \"v0.1.0\" }\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
+        let crate_toml = "[dependencies]\nklaw-pack.workspace = true\nklaw-xml.workspace = true\n";
+        let pack_toml = "[dependencies]\nklaw-xml.workspace = true\nserde_json.workspace = true\nzstd.workspace = true\nflate2.workspace = true\n";
+        let pack_rs = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }\npub fn internal_codec_knob() -> i32 { 3 }");
+        let pack_rs_codec_only_chg = pack_src_with("pub fn strip_dynamic_fields(x: u32) -> u32 { x + 1 }\npub fn internal_codec_knob() -> i32 { 9 }");
+        let main_rs = "fn skeleton(x: u32) -> u32 { x }\nfn context_view(x: u32) -> u32 { x }";
+
+        // 임시 트리에서 build.rs 와 동일한 build_hash_files / pipe_files_hash 를 구성해 파일 집합 수준까지 검증한다.
+        let dir = mk_temp_dir("inv10_1063_blk1");
+        let kb_src = dir.join("crates/klaw-build/src");
+        let kp_src = dir.join("crates/klaw-pack/src");
+        fs::create_dir_all(&kb_src).unwrap();
+        fs::create_dir_all(&kp_src).unwrap();
+        fs::write(kb_src.join("main.rs"), main_rs).unwrap();
+        fs::write(kp_src.join("lib.rs"), "pub mod conv;\npub mod parse_pack;\npub mod pickle;\npub mod pyjson;\n").unwrap();
+        fs::write(kp_src.join("parse_pack.rs"), &pack_rs).unwrap();
+        let conv_v1 = "pub fn pv_to_json(x: u32) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }";
+        let pickle_v1 = "pub fn stream_entries(x: u32) -> u32 { x + 1 }";
+        let pyjson_v1 = "pub fn std_line(x: u32) -> u32 { x + 1 }";
+        fs::write(kp_src.join("conv.rs"), conv_v1).unwrap();
+        fs::write(kp_src.join("pickle.rs"), pickle_v1).unwrap();
+        fs::write(kp_src.join("pyjson.rs"), pyjson_v1).unwrap();
+
+        let compute_all = |parse_pack_s: &str, conv_s: &str, pickle_s: &str, pyjson_s: &str, p_toml: &str| {
+            fs::write(kp_src.join("parse_pack.rs"), parse_pack_s).unwrap();
+            fs::write(kp_src.join("conv.rs"), conv_s).unwrap();
+            fs::write(kp_src.join("pickle.rs"), pickle_s).unwrap();
+            fs::write(kp_src.join("pyjson.rs"), pyjson_s).unwrap();
+            let mut files = buildsig::collect_files(&kb_src, None, &[]).unwrap().files;
+            files.extend(buildsig::collect_files(&kp_src, None, &[]).unwrap().files);
+            let parse_pack_path = kp_src.join("parse_pack.rs");
+            let hash_files: Vec<PathBuf> = files.into_iter().filter(|p| p != &parse_pack_path).collect();
+            let build_hash = buildsig::hash_files_rust_normalized(&dir, &hash_files, &[]).unwrap();
+            let pipe_hash = buildsig::hash_files_rust_normalized(&dir, &hash_files, &[]).unwrap();
+            let ps = buildsig::KlawPackSources {
+                parse_pack_rs: parse_pack_s,
+                conv_rs: conv_s,
+                pickle_rs: pickle_s,
+                pyjson_rs: pyjson_s,
+                pack_cargo_toml: p_toml,
+            };
+            let sigs = buildsig::compute_stage_base_sigs(
+                lock,
+                root_toml,
+                crate_toml,
+                TEST_CARGO_LOCK,
+                &ps,
+                main_rs,
+                &pipe_hash,
+            )
+            .unwrap();
+            (build_hash, sigs)
+        };
+
+        let (bh_base, sig_base) = compute_all(&pack_rs, conv_v1, pickle_v1, pyjson_v1, pack_toml);
+
+        // 음성 1(INV-10): conv/pickle/pyjson 의 주석·공백·#[cfg(test)] 추가 및 parse_pack 의 코덱 내부 변경은 전 서명 불변.
+        let (bh_cos, sig_cos) = compute_all(
+            &pack_rs_codec_only_chg,
+            "// 주석\npub fn pv_to_json( x : u32 ) -> u32 { x + 1 }\npub fn law_to_pv(x: u32) -> u32 { x }\n#[cfg(test)] mod t { #[test] fn a() { assert_eq!(1, 1); } }",
+            "/* block */\npub fn stream_entries(x: u32) -> u32 { x + 1 }\n#[cfg(test)] fn helper() {}",
+            "// pyjson comment\npub fn std_line( x : u32 ) -> u32 { x + 1 }",
+            pack_toml,
+        );
+        assert_eq!(bh_base, bh_cos, "comments/cfg(test)/codec-only edits must not rotate build_hash");
+        assert_eq!(sig_base, sig_cos, "comments/cfg(test)/codec-only edits must not rotate stage sigs");
+
+        // 양성 1(INV-10): conv.rs 의미 변경 → build_hash, pipeline_base_ver, parse_ctx_ver 회전 (parse_raw_ver 는 불변).
+        let (bh_conv, sig_conv) = compute_all(
+            &pack_rs,
+            "pub fn pv_to_json(x: u32) -> u32 { x + 2 }\npub fn law_to_pv(x: u32) -> u32 { x }",
+            pickle_v1,
+            pyjson_v1,
+            pack_toml,
+        );
+        assert_ne!(bh_base, bh_conv, "conv.rs semantic change must rotate build_hash");
+        assert_ne!(sig_base.pipeline_base_ver, sig_conv.pipeline_base_ver, "conv.rs semantic change must rotate pipeline_base_ver");
+        assert_ne!(sig_base.parse_ctx_ver, sig_conv.parse_ctx_ver, "conv.rs semantic change must rotate parse_ctx_ver");
+        assert_eq!(sig_base.parse_raw_ver, sig_conv.parse_raw_ver, "conv.rs change must not over-invalidate parse_raw_ver");
+
+        // 양성 2(INV-10): pickle.rs 의미 변경 → build_hash, pipeline_base_ver, parse_ctx_ver 회전 (parse_raw_ver 는 불변).
+        let (bh_pkl, sig_pkl) = compute_all(
+            &pack_rs,
+            conv_v1,
+            "pub fn stream_entries(x: u32) -> u32 { x + 9 }",
+            pyjson_v1,
+            pack_toml,
+        );
+        assert_ne!(bh_base, bh_pkl, "pickle.rs semantic change must rotate build_hash");
+        assert_ne!(sig_base.pipeline_base_ver, sig_pkl.pipeline_base_ver, "pickle.rs semantic change must rotate pipeline_base_ver");
+        assert_ne!(sig_base.parse_ctx_ver, sig_pkl.parse_ctx_ver, "pickle.rs semantic change must rotate parse_ctx_ver");
+        assert_eq!(sig_base.parse_raw_ver, sig_pkl.parse_raw_ver, "pickle.rs change must not over-invalidate parse_raw_ver");
+
+        // 양성 3(INV-10): pyjson.rs 직렬화 의미 변경 → parse_raw_ver, parse_ctx_ver, build_hash, pipeline_base_ver 모두 회전.
+        let (bh_pyj, sig_pyj) = compute_all(
+            &pack_rs,
+            conv_v1,
+            pickle_v1,
+            "pub fn std_line(x: u32) -> u32 { x + 7 }",
+            pack_toml,
+        );
+        assert_ne!(bh_base, bh_pyj, "pyjson.rs semantic change must rotate build_hash");
+        assert_ne!(sig_base.parse_raw_ver, sig_pyj.parse_raw_ver, "pyjson.rs semantic change must rotate parse_raw_ver");
+        assert_ne!(sig_base.parse_ctx_ver, sig_pyj.parse_ctx_ver, "pyjson.rs semantic change must rotate parse_ctx_ver");
+        assert_ne!(sig_base.pipeline_base_ver, sig_pyj.pipeline_base_ver, "pyjson.rs semantic change must rotate pipeline_base_ver");
+
+        // 양성 4(INV-10): klaw-pack/Cargo.toml 의 serde_json 피처 변경 → parse_raw_ver, parse_ctx_ver, pipeline_base_ver 회전.
+        let pack_toml_feat = "[dependencies]\nklaw-xml.workspace = true\nserde_json = { workspace = true, features = [\"arbitrary_precision\"] }\nzstd.workspace = true\n";
+        let (_, sig_ptoml) = compute_all(&pack_rs, conv_v1, pickle_v1, pyjson_v1, pack_toml_feat);
+        assert_ne!(sig_base.parse_raw_ver, sig_ptoml.parse_raw_ver, "klaw-pack Cargo.toml serde_json feature must rotate parse_raw_ver");
+        assert_ne!(sig_base.pipeline_base_ver, sig_ptoml.pipeline_base_ver);
+
+        // 음성 2(fail-closed, INV-03): 빈 모듈이나 토큰화 오류 소스는 침묵 통과 없이 Err 를 반환한다.
+        let empty_conv = buildsig::KlawPackSources {
+            parse_pack_rs: &pack_rs,
+            conv_rs: "// comments only\n",
+            pickle_rs: pickle_v1,
+            pyjson_rs: pyjson_v1,
+            pack_cargo_toml: pack_toml,
+        };
+        assert!(
+            buildsig::compute_stage_base_sigs(lock, root_toml, crate_toml, TEST_CARGO_LOCK, &empty_conv, main_rs, "p").is_err(),
+            "empty normalized conv.rs must fail closed"
+        );
+        let broken_pyjson = buildsig::KlawPackSources {
+            parse_pack_rs: &pack_rs,
+            conv_rs: conv_v1,
+            pickle_rs: pickle_v1,
+            pyjson_rs: "pub fn std_line() { \"unterminated",
+            pack_cargo_toml: pack_toml,
+        };
+        assert!(
+            buildsig::compute_stage_base_sigs(lock, root_toml, crate_toml, TEST_CARGO_LOCK, &broken_pyjson, main_rs, "p").is_err(),
+            "unterminated literal in pyjson.rs must fail closed"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
