@@ -18657,7 +18657,7 @@ fn main() {
 
         // 양성(BLK-3 비공허화): 바인딩명이 `helper`이고 본문은 바인딩을 plain 참조하지 않는다.
         // 헤더(스크루티니/iter) 블록 안 plain `helper` 참조가 바인딩으로 섀도되면 회전하지 않는다.
-        let pos: [(&str, &str); 22] = [
+        let pos: [(&str, &str); 35] = [
             (
                 "for block iter",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } {} 0 }",
@@ -18752,6 +18752,61 @@ fn main() {
                 "match move closure scrutinee param does not leak to arm",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { match move |helper: u32| helper + 10 { f => { let _ = f(0); let g = helper; g() } } }",
             ),
+            // #1124 재검증 BLK-2: degrade 제어 헤더가 중괄호 깊이만 보고 `,`/`;` 에서 조기
+            // 해제되면 헤더 안 `foo(1, 2)`·`matches!(1u32, 1)`·`(1u32, 2u32)`·`vec![0u32; 2]`
+            // 뒤 비블록 클로저가 then 본문을 흡수해 plain `helper` 참조를 섀도한다.
+            (
+                "#1124 BLK-2 ret closure then call comma",
+                "fn foo(a: u32, b: u32) -> u32 { a + b } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g = |x: u32| -> u32 { x } && foo(1, 2) == 3 && let f = |helper: u32| helper + 10 { let _ = g(0); let _ = f(0); let q = helper; q() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 move closure after call comma",
+                "fn foo(a: u32, b: u32) -> bool { a == b } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if foo(1, 2) && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 move closure after macro comma",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if matches!(1u32, 1) && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 move closure after tuple comma",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if (1u32, 2u32) == (1, 2) && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 move closure after vec semi",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if vec![0u32; 2].len() == 2 && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 async closure after call comma",
+                "fn foo(a: u32, b: u32) -> bool { a == b } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if foo(1, 2) && let f = async |helper: u32| helper + 10 { let _ = f; let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 async move closure after call comma",
+                "fn foo(a: u32, b: u32) -> bool { a == b } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if foo(1, 2) && let f = async move |helper: u32| helper + 10 { let _ = f; let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 nested match then comma unbraced",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if match 1u32 { 1 => true, _ => false } && (1u32, 2u32).0 == 1 && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 generic gt then tuple comma closure",
+                "fn foo<const N: usize>() -> bool { N == 1 } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if foo::<{ 1 }>() && (1u32, 2u32).0 == 1 && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 ret closure then tuple comma",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g = |x: u32| -> u32 { x } && (1u32, 2u32).0 == 1 && let f = |helper: u32| helper + 10 { let _ = g(0); let _ = f(0); let q = helper; q() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 ret closure call comma then move closure",
+                "fn foo(a: u32, b: u32) -> u32 { a + b } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let g = |x: u32| -> u32 { x } && foo(1, 2) == 3 && let f = move |helper: u32| helper + 10 { let _ = g(0); let _ = f(0); let g2 = helper; g2() } else { 0 } }",
+            ),
+            (
+                "#1124 BLK-2 while let move closure after call comma",
+                "fn foo(a: u32, b: u32) -> bool { a == b } fn helper() -> u32 { 1 } #[allow(irrefutable_let_patterns, unreachable_code)] pub fn main_fn() -> u32 { let mut n = 0; while foo(1, 2) && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; n += g(); break; } n }",
+            ),
+            (
+                "#1124 BLK-2 generic arg comma then move closure",
+                "fn foo<A, B>() -> bool { true } fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if foo::<u32, u32>() && let f = move |helper: u32| helper + 10 { let _ = f(0); let g = helper; g() } else { 0 } }",
+            ),
         ];
         for (label, a) in pos {
             check_pair_ed(label, "2024", a, true);
@@ -18777,7 +18832,7 @@ fn main() {
 
         // 음성: 헤더에 `helper` 참조가 없고 본문/갈래에서만 바인딩을 plain 참조하면 무회전.
         // 후위 구문·&& 체인에서도 정밀 섀도가 유지돼야 한다(과잉 degrade 방지).
-        let neg: [(&str, &str); 20] = [
+        let neg: [(&str, &str); 24] = [
             (
                 "for block iter body binding",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { 0..1u32 } { let _ = helper; } 0 }",
@@ -18858,6 +18913,26 @@ fn main() {
             (
                 "let closure struct literal body outside header",
                 "fn helper() -> u32 { 1 } struct Foo { x: u32 } pub fn main_fn() -> u32 { let f = |helper: u32| Foo { x: helper + 1 }; f(0).x }",
+            ),
+            // #1124 재검증 NB-1: degraded 헤더 안 비블록 클로저 본문이 `if`/`match`/`loop`
+            // 제어 흐름 식이어도 식 끝까지 매개변수가 섀도되어야 한다(정밀도 회귀 해소).
+            (
+                "#1124 NB-1 degraded closure body if expr",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| if helper > 0 { helper + 1 } else { helper } { f(1) } else { 0 } }",
+            ),
+            (
+                "#1124 NB-1 degraded closure body match expr",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| match helper { 0 => 0, _ => helper } { f(1) } else { 0 } }",
+            ),
+            (
+                "#1124 NB-1 degraded closure body loop expr",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if true && let f = |helper: u32| loop { break helper; } { f(1) } else { 0 } }",
+            ),
+            // #1124 재검증 NB-2: degraded 상태가 제어문 본문 `}` 뒤에도 잔존해 다음
+            // 클로저 본문(`if` 식)으로 전염되면 안 된다.
+            (
+                "#1124 NB-2 degraded not stuck after if body",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let x = |a: u32| -> u32 { a } { let _ = x; } (|helper: u32| if helper > 0 { helper } else { 0 })(1) }",
             ),
         ];
         for (label, a) in neg {
