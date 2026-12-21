@@ -23258,6 +23258,127 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1128_alias_depth_cap_and_glob_fanout_precision() {
+        use super::buildsig;
+        // #1128 재검증 A validNB-1/2: `resolve_child_mod_in_scope`의 별칭 재귀
+        // 깊이 상한(256) 포화 시 truncated fail-closed로 떨어지는지, 상한 아래
+        // 글로브 팬아웃에서는 정밀 해소가 유지되는지 대조한다(INV-10).
+        // 방문 상태 너비 상한(`MAX_REEXPORT_VISIT_STATES`) 포화와 절단 뒤
+        // 단락은 buildsig 단위 테스트
+        // `inv10_1128_child_mod_visit_cap_saturation_and_short_circuit`가
+        // 합성 스코프/글로브 그래프로 직접 고정한다(대형 소스 추출 반복 방지).
+        let dir = mk_temp_dir("inv10_1128_depth_cap");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("cap_case_{idx}.rs"));
+            let rmeta = dir.join(format!("libcap_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args([
+                    "-D",
+                    "warnings",
+                    "--edition",
+                    "2021",
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                ])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid warning-clean Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mut snippet_idx = 0usize;
+
+        // (a) 글로브 팬아웃 정밀도: hub의 팬아웃 글로브를 거쳐 mod `a`를 찾는다.
+        let make_fanout = |n: usize, dh: u32, d2: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh} }} pub fn d2() -> u32 {{ {d2} }} pub mod target {{ pub mod a {{ pub use crate::d2 as rh; }} }} "
+            );
+            let mut hub = String::from("pub mod hub { ");
+            for i in 0..n {
+                s.push_str(&format!("pub mod f{i} {{}} "));
+                hub.push_str(&format!("#[allow(unused_imports)] pub use crate::f{i}::*; "));
+            }
+            hub.push_str("pub use crate::target::*; } ");
+            s.push_str(&hub);
+            s.push_str("pub fn main_fn() -> u32 { use crate::hub::a::*; rh() }");
+            s
+        };
+        assert_valid_rust(snippet_idx, &make_fanout(10, 1, 2));
+        snippet_idx += 1;
+        // 방문 상한 아래(100): 정밀 해소라 실제 피호출 `d2`만 회전하고
+        // 무관한 `dh`는 무회전이다.
+        let fan_norm_a = buildsig::extract_fn_normalized(&make_fanout(100, 1, 2), &["main_fn"])
+            .unwrap();
+        assert_ne!(
+            fan_norm_a,
+            buildsig::extract_fn_normalized(&make_fanout(100, 1, 3), &["main_fn"]).unwrap(),
+            "below visited cap, real callee d2 change must rotate"
+        );
+        assert_eq!(
+            fan_norm_a,
+            buildsig::extract_fn_normalized(&make_fanout(100, 9, 2), &["main_fn"]).unwrap(),
+            "below visited cap, unrelated dh change must not rotate"
+        );
+
+        // (b) `active_alias_ptrs` 깊이 포화: 모듈 별칭 체인 재귀.
+        let make_alias_chain = |n: usize, dh: u32, d2: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh} }} pub fn d2() -> u32 {{ {d2} }} pub mod leaf {{ pub use crate::d2 as rh; }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=n {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            s.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use crate::m{n}::next::*; rh() }}"
+            ));
+            s
+        };
+        // 체인 패턴 유효성은 10단으로 rustc 검증한다(100단 이상은 rustc 이름
+        // 해소 자체가 병적으로 느려 기존 체인 테스트와 같은 취급).
+        assert_valid_rust(snippet_idx, &make_alias_chain(10, 1, 2));
+        snippet_idx += 1;
+        // 깊이 상한 아래(100): 정밀 해소라 `d2`만 회전하고 `dh`는 무회전이다.
+        let chain_under_norm =
+            buildsig::extract_fn_normalized(&make_alias_chain(100, 1, 2), &["main_fn"]).unwrap();
+        assert_ne!(
+            chain_under_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(100, 1, 3), &["main_fn"]).unwrap(),
+            "below alias depth cap, real callee d2 change must rotate"
+        );
+        assert_eq!(
+            chain_under_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(100, 9, 2), &["main_fn"]).unwrap(),
+            "below alias depth cap, unrelated dh change must not rotate"
+        );
+        // 깊이 상한 위(300 > 256): 절단 fail-closed로 `d2`와 `dh` 모두 회전한다.
+        let chain_over_norm =
+            buildsig::extract_fn_normalized(&make_alias_chain(300, 1, 2), &["main_fn"]).unwrap();
+        assert_ne!(
+            chain_over_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(300, 1, 3), &["main_fn"]).unwrap(),
+            "over alias depth cap must fail closed and rotate on real callee d2 change"
+        );
+        assert_ne!(
+            chain_over_norm,
+            buildsig::extract_fn_normalized(&make_alias_chain(300, 9, 2), &["main_fn"]).unwrap(),
+            "over alias depth cap must fail closed and retain unrelated dh candidate"
+        );
+
+        let _ = snippet_idx;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn b3_r3_multi_where_impl_and_trait_classification_inv10() {
         use super::buildsig;
         // B-3 양성 대조: 다항 `where` 절(predicate 콤마)이 있는 impl/trait 헤더가 Items 로 분류돼
