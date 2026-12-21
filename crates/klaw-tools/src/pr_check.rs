@@ -153,7 +153,63 @@ pub fn is_valid_mission_label(label: &str) -> bool {
     let Some(rest) = label.strip_prefix("mission:") else {
         return false;
     };
-    !rest.trim().is_empty()
+    let mut chars = rest.chars();
+    if chars.next() != Some('M') || !chars.next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // 접미사는 `-` 뒤에 영숫자만 오는 그룹의 반복만 허용한다(`mission:M0-spec`).
+    // `mission:TODO` 같은 임의 접미사는 거부한다.
+    let mut rest = &rest[2..];
+    while !rest.is_empty() {
+        let Some((_, tail)) = rest.split_once('-') else {
+            return false;
+        };
+        let seg_len = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        if seg_len == 0 {
+            return false;
+        }
+        rest = &tail[seg_len..];
+    }
+    true
+}
+
+/// 인라인 코드 구간(백틱 런 쌍 사이)을 제거한다. 닫히지 않은 백틱은 끝까지 제거한다.
+fn strip_inline_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '`' {
+            out.push(ch);
+            continue;
+        }
+        let mut run = 1usize;
+        while chars.peek() == Some(&'`') {
+            chars.next();
+            run += 1;
+        }
+        // 같은 길이의 백틱 런이 다시 나타날 때까지 건너뛴다.
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '`' {
+                let mut n = 1usize;
+                while chars.peek() == Some(&'`') {
+                    chars.next();
+                    n += 1;
+                }
+                if n == run {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if !closed {
+            break;
+        }
+    }
+    out
 }
 
 pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
@@ -164,6 +220,18 @@ pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
     // `## ` 2단계 헤더 위치를 순서대로 수집한다.
     let mut h2_headings: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
+        // 4칸 이상 들여쓰기는 마크다운 코드 블록이라 헤더로 보지 않는다(#1085 NB2).
+        let mut indent = 0usize;
+        for ch in line.chars() {
+            match ch {
+                ' ' => indent += 1,
+                '\t' => indent += 4,
+                _ => break,
+            }
+        }
+        if indent >= 4 {
+            continue;
+        }
         let t = line.trim();
         if t.starts_with("## ") {
             h2_headings.push((idx, t));
@@ -227,7 +295,8 @@ pub fn validate_pr(body: &str, labels: &[String]) -> Vec<String> {
         }
     }
 
-    if !ISSUE_LINK_RE.is_match(&visible) {
+    // 인라인 코드(`Fixes #1`) 안의 참조는 평문 참조로 보지 않는다(#1085 NB2).
+    if !ISSUE_LINK_RE.is_match(&strip_inline_code(&visible)) {
         errors.push(
             "PR body missing issue reference (`Fixes #<n>`, `Closes #<n>`, or `Refs #<n>`)"
                 .to_string(),
@@ -610,6 +679,37 @@ mod tests {
                 .any(|e| e.contains("missing issue reference")),
             "fenced/commented Fixes #N must not satisfy gate: {spoof_errs:?}"
         );
+    }
+
+    #[test]
+    fn inv10_1085_nb2_inline_code_indented_heading_and_mission_suffix_gaps_fail() {
+        let base = compliant_body_1051();
+
+        // 양성: 실제 사용 접미사(M0·M4·M1-statute)는 통과한다.
+        for label in ["mission:M0", "mission:M4", "mission:M1-statute"] {
+            assert!(validate_pr(&base, &[label.to_string()]).is_empty(), "{label} must pass");
+        }
+        // 음성: 임의 접미사는 거부한다.
+        assert!(validate_pr(&base, &["mission:TODO".to_string()])
+            .iter()
+            .any(|e| e.contains("missing mission label")));
+
+        // 양성: 3칸 들여쓴 헤더는 여전히 헤더로 인정한다.
+        let three_space = base.replace("## 1. Issue & Mission", "   ## 1. Issue & Mission");
+        assert!(validate_pr(&three_space, &["mission:M0-spec".to_string()]).is_empty());
+        // 음성: 4칸 들여쓴 헤더는 코드 블록이라 섹션으로 보지 않는다.
+        let four_space = base.replace("## 1. Issue & Mission", "    ## 1. Issue & Mission");
+        assert!(validate_pr(&four_space, &["mission:M0-spec".to_string()])
+            .iter()
+            .any(|e| e.contains("## 1. Issue & Mission")));
+
+        // 음성: 인라인 코드 안의 이슈 참조만으로는 부족하다.
+        let inline_only = base.replace("Fixes #1050 (Refs #1031, #1046)", "`Fixes #1050`");
+        assert!(validate_pr(&inline_only, &["mission:M0-spec".to_string()])
+            .iter()
+            .any(|e| e.contains("missing issue reference")));
+        // 양성: 평문 참조는 그대로 통과한다.
+        assert!(validate_pr(&base, &["mission:M0-spec".to_string()]).is_empty());
     }
 
     #[test]
