@@ -10710,6 +10710,10 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                         origin_scope,
                                         &eff_segs[..k],
                                     );
+                                    // 방어적 불변식 가드(2차 안전망): 현행 결정론적 `resolve_inline_mod_path`는
+                                    // 접두사 단조성(`anc_truncated ==> path_truncated`)을 만족하므로 완전 경로
+                                    // 절단은 앞선 `if path_truncated`(`:10622`)에서 이미 포섭된다. 향후 접두사/완전
+                                    // 경로 탐색이 분리되더라도 절단 신호가 버려지지 않도록 동일하게 확장한다.
                                     if anc_truncated {
                                         qualifier_is_local = true;
                                         qual_expand_all = true;
@@ -10874,6 +10878,10 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                 ut.scope,
                                 &eff_ut[..eff_ut.len() - 1],
                             );
+                            // 방어적 불변식 가드(2차 안전망): `active_targets`의 모든 `ut`는
+                            // `collect_active_use_targets` -> `follow_reexported_alias`(`:5900-6029`)를
+                            // 거치며 같은 접두사 절단 시 이미 `chain_truncated = true`(`:10941` 전량 후보 확장)로
+                            // 포섭된다. 지역성 분류(`ut_local`) 자체도 절단 시 `false`로 떨어지지 않게 유지한다.
                             trunc
                                 || !mods.is_empty()
                                 || matches!(

@@ -23425,12 +23425,16 @@ fn main() {
             "#1153 validNB NEG: non-truncated definite external glob target must keep suppressing dead outer helper"
         );
 
-        // (d) 자격 경로 조상 매크로 확장(`anc_truncated`) 및 `ut_local` 절단 보존:
-        // 300단 별칭 체인 뒤에 없는 하위 모듈 `missing::call()`을 호출하거나 `use m300::next::call as c; c()`를 호출할 때
-        // 상한 위에서는 fail-closed로 로컬 `call` 후보를 보존해 회전(POS)하고, 상한 아래 무관 정의는 무회전(NEG).
-        let make_anc_trunc_qual = |chain_len: usize, call_val: u32| -> String {
+        // (d) 자격 경로 매크로 하위 모듈 조상 확장(상한 아래 POS/NEG) 및 완전 경로 절단(`path_truncated`, `:10622`)
+        // fail-closed 보존(`anc_truncated` `:10713`은 접두사 단조성 `anc_truncated ==> path_truncated`에 의해
+        // `:10622`에 구조적으로 포섭되는 2차 방어 가드):
+        // `leaf` 안에서 매크로가 `pub mod mac_sub { pub use crate::d2 as call; }`를 생성할 때,
+        // 상한 아래(100)에서는 조상 루프(`:10706-10733`)가 `leaf`의 매크로 바인딩만 이름 민감 확장해
+        // 실제 피호출 `d2` 변경만 회전(POS)하고 무관한 `dh` 변경은 무회전(NEG)이어야 하며,
+        // 상한 위(300 > 256)에서는 `path_truncated` -> `qual_expand_all`로 `d2`·`dh` 모두 fail-closed 회전한다.
+        let make_qual_anc_and_trunc = |chain_len: usize, dh_val: u32, d2_val: u32| -> String {
             let mut s = format!(
-                "pub fn call() -> u32 {{ {call_val} }} pub mod leaf {{}} pub mod m0 {{ pub use crate::leaf as next; }} "
+                "pub fn dh() -> u32 {{ {dh_val} }} pub fn d2() -> u32 {{ {d2_val} }} macro_rules! gen_sub {{ () => {{ pub mod mac_sub {{ pub use crate::d2 as call; }} }}; }} pub mod leaf {{ gen_sub!(); }} pub mod m0 {{ pub use crate::leaf as next; }} "
             );
             for i in 1..=chain_len {
                 s.push_str(&format!(
@@ -23439,14 +23443,93 @@ fn main() {
                 ));
             }
             s.push_str(&format!(
-                "pub fn main_fn() -> u32 {{ m{chain_len}::next::missing::call() }}"
+                "pub fn main_fn() -> u32 {{ m{chain_len}::next::mac_sub::call() }}"
             ));
             s
         };
+        assert_valid_rust(snippet_idx, &make_qual_anc_and_trunc(10, 1, 2));
+        snippet_idx += 1;
+        let qual_under_norm =
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(100, 1, 2), &["main_fn"])
+                .unwrap();
         assert_ne!(
-            buildsig::extract_fn_normalized(&make_anc_trunc_qual(300, 1), &["main_fn"]).unwrap(),
-            buildsig::extract_fn_normalized(&make_anc_trunc_qual(300, 2), &["main_fn"]).unwrap(),
-            "#1153 validNB POS: truncated ancestor path in qualified call must fail closed and rotate"
+            qual_under_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(100, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) below-cap POS: macro-generated submodule via ancestor loop must rotate on real callee d2"
+        );
+        assert_eq!(
+            qual_under_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(100, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) below-cap NEG: ancestor macro expansion must stay name-sensitive and not rotate on unrelated dh"
+        );
+        let qual_over_norm =
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(300, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            qual_over_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(300, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) over-cap POS: full-path truncation (subsuming anc_truncated) must fail closed on real callee d2"
+        );
+        assert_ne!(
+            qual_over_norm,
+            buildsig::extract_fn_normalized(&make_qual_anc_and_trunc(300, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (d) over-cap fail-closed: full-path truncation must widen candidates and retain dh"
+        );
+
+        // (e) 비자격 `use` 별칭 경로 절단(`follow_reexported_alias` -> `chain_truncated` `:10941`,
+        // `ut_local` `trunc ||` `:10877`을 구조적으로 포섭하는 1차 fail-closed 경로):
+        // `use m{N}::next::d2 as c; c()`에서 상한 아래(100)는 `d2`만 회전(POS)하고 무관한 `dh`는 무회전(NEG)이며,
+        // 상한 위(300 > 256)는 절단 전파로 `d2`·`dh` 모두 fail-closed 회전한다.
+        let make_use_alias_trunc = |chain_len: usize, dh_val: u32, d2_val: u32| -> String {
+            let mut s = format!(
+                "pub fn dh() -> u32 {{ {dh_val} }} pub fn d2() -> u32 {{ {d2_val} }} pub mod leaf {{ pub use crate::d2; }} pub mod m0 {{ pub use crate::leaf as next; }} "
+            );
+            for i in 1..=chain_len {
+                s.push_str(&format!(
+                    "pub mod m{i} {{ pub use crate::m{}::next as next; }} ",
+                    i - 1
+                ));
+            }
+            s.push_str(&format!(
+                "pub fn main_fn() -> u32 {{ use m{chain_len}::next::d2 as c; c() }}"
+            ));
+            s
+        };
+        assert_valid_rust(snippet_idx, &make_use_alias_trunc(10, 1, 2));
+        snippet_idx += 1;
+        let use_under_norm =
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(100, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            use_under_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(100, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) below-cap POS: use alias through 100-hop mod chain must rotate on real callee d2"
+        );
+        assert_eq!(
+            use_under_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(100, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) below-cap NEG: use alias below cap must not rotate on unrelated dh"
+        );
+        let use_over_norm =
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(300, 1, 2), &["main_fn"])
+                .unwrap();
+        assert_ne!(
+            use_over_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(300, 1, 3), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) over-cap POS: truncated use alias must fail closed and rotate on d2"
+        );
+        assert_ne!(
+            use_over_norm,
+            buildsig::extract_fn_normalized(&make_use_alias_trunc(300, 9, 2), &["main_fn"])
+                .unwrap(),
+            "#1153 validNB (e) over-cap fail-closed: chain_truncated must widen candidates and retain dh"
         );
 
         let _ = snippet_idx;
