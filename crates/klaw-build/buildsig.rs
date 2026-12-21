@@ -2237,6 +2237,9 @@ struct RustUseIndex {
     /// 이 이름으로 시작하는 선행 `::` 경로만 `crate` 기준 경로로 리베이스한다. 진짜 외부 crate
     /// 바인딩(`extern crate std;`, `extern crate foo as bar;`)은 리베이스하지 않고 보존한다.
     extern_crate_self_bindings: std::collections::BTreeSet<String>,
+    /// Self 재결박의 선언 스코프·가시성. 비선행 `::` 경로의 임의 세그먼트와 재수출 경로에서
+    /// 해당 이름이 실제 바인딩 지점에 도달하는지 판정한다(#1151 BLK-1/2).
+    extern_crate_self_rebindings: Vec<(usize, RustVis, String)>,
     /// 모듈·블록 아이템/문장 경계 매크로 호출 목록(#1143 이식).
     item_macro_calls: Vec<ItemMacroCall>,
     /// 로컬 `macro_rules!` 정의 본문 요약(매크로 이름별 합집합, #1143 이식).
@@ -4200,6 +4203,8 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                         // 재결박이다. `extern crate foo as bar;` 는 진짜 외부 crate 바인딩이다(#1143 BLK-1).
                         if toks[i + 2].is_ident("self") {
                             out.extern_crate_self_bindings.insert(bname.clone());
+                            out.extern_crate_self_rebindings
+                                .push((scope, vis, bname.clone()));
                         }
                         out.non_value_bindings.push((scope, vis, bname));
                     }
@@ -4864,7 +4869,7 @@ fn resolve_child_mod_in_scope(
                 // 선행 `::` 별칭은 외부 crate 모듈이라 로컬 모듈로 따라가지 않는다.
                 // 단 `extern crate self as name;` 재결박 별칭은 `crate` 루트로 리베이스해
                 // 로컬 모듈 후보로 해소한다(#1143 BLK-1).
-                let rebased = rebase_extern_self_path(use_index, ut.leading_colon, eff);
+                let rebased = rebase_extern_self_path(scopes, use_index, ut.scope, ut.leading_colon, eff);
                 if ut.leading_colon && rebased.is_none() {
                     continue;
                 }
@@ -4896,7 +4901,7 @@ fn resolve_child_mod_in_scope(
             continue;
         }
         for g in &use_index.scoped_globs {
-            let rebased = rebase_extern_self_path(use_index, g.leading_colon, &g.path);
+            let rebased = rebase_extern_self_path(scopes, use_index, g.scope, g.leading_colon, &g.path);
             if g.scope == cur
                 && (!g.leading_colon || rebased.is_some())
                 && vis_may_expose(g.vis, scopes, cur_decl_mod, viewer_mod)
@@ -5137,24 +5142,133 @@ fn first_seg_may_be_locally_shadowed(
     false
 }
 
-/// 선행 `::` 경로의 첫 세그먼트가 `extern crate self as name;` 재결박이면 현재 크레이트 루트
-/// 기준 경로 `["crate", ...나머지]` 로 리베이스한다(#1143 BLK-1).
+/// `extern crate self as name;` 재결박 경로를 현재 크레이트 루트 기준으로 리베이스한다.
+/// 선행 `::` 는 extern-prelude 첫 세그먼트만, 그 밖에는 선언 모듈 경로의 중간 세그먼트도 판정한다
+/// (예: `crate::inner::myroot::sub` 에서 `inner` 의 `pub extern crate self as myroot;`, #1151 BLK-1/2).
 /// `crate` 접두는 `resolve_inline_mod_path_inner` 가 크레이트 루트(`usize::MAX`)로 해소하며,
 /// 첫 세그먼트에 블록 로컬 별칭 후보를 적용하지 않게 한다. 진짜 외부 crate 바인딩
 /// (`extern crate std;`, `extern crate foo as bar;` 등)은 리베이스하지 않는다.
-fn rebase_extern_self_path(
+fn lexical_scope_shadows_extern_self_alias_head(
+    scopes: &RustBlockScopes,
     use_index: &RustUseIndex,
+    scope: usize,
+    alias_name: &str,
+) -> bool {
+    let viewer_mod = scope_mod(scopes, scope);
+    use_index
+        .aliases
+        .get(alias_name)
+        .is_some_and(|cands| {
+            cands.iter().any(|cand| {
+                cand.scope == scope
+                    && vis_may_expose(cand.vis, scopes, viewer_mod, viewer_mod)
+            })
+        })
+        || use_index.non_value_bindings.iter().any(|(decl_scope, vis, name)| {
+            *decl_scope == scope
+                && name == alias_name
+                && vis_may_expose(*vis, scopes, viewer_mod, viewer_mod)
+        })
+        || scopes
+            .mod_block_name
+            .iter()
+            .enumerate()
+            .any(|(open_i, name)| {
+                name.as_deref() == Some(alias_name)
+                    && scopes.enclosing_block[open_i] == scope
+                    && vis_may_expose(
+                        scopes.mod_block_vis[open_i],
+                        scopes,
+                        viewer_mod,
+                        viewer_mod,
+                    )
+            })
+        || use_index.scoped_globs.iter().any(|glob| {
+            glob.scope == scope && vis_may_expose(glob.vis, scopes, viewer_mod, viewer_mod)
+        })
+        || use_index.macro_item_scopes.contains(&scope)
+}
+
+/// A bare self-alias path can be shadowed by a more-local item/import. Check
+/// lexical declarations directly rather than recursively resolving the same path.
+fn bare_extern_self_alias_reaches_binding(
+    scopes: &RustBlockScopes,
+    use_index: &RustUseIndex,
+    origin_scope: usize,
+    binding_scope: usize,
+    alias_name: &str,
+) -> bool {
+    let lexical_scopes = collect_visible_lexical_scopes(scopes, origin_scope);
+    if !lexical_scopes.contains(&binding_scope)
+        && !scope_chain_contains(scopes, origin_scope, binding_scope)
+    {
+        return false;
+    }
+    for scope in lexical_scopes {
+        if scope == binding_scope {
+            return true;
+        }
+        if lexical_scope_shadows_extern_self_alias_head(scopes, use_index, scope, alias_name) {
+            return false;
+        }
+    }
+    scope_chain_contains(scopes, origin_scope, binding_scope)
+}
+
+fn rebase_extern_self_path(
+    scopes: &RustBlockScopes,
+    use_index: &RustUseIndex,
+    origin_scope: usize,
     leading_colon: bool,
     segs: &[String],
 ) -> Option<Vec<String>> {
-    if !leading_colon || segs.is_empty() || !use_index.extern_crate_self_bindings.contains(&segs[0])
-    {
+    if segs.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(segs.len());
-    out.push("crate".to_string());
-    out.extend(segs[1..].iter().cloned());
-    Some(out)
+    if leading_colon {
+        if !use_index.extern_crate_self_bindings.contains(&segs[0]) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(segs.len());
+        out.push("crate".to_string());
+        out.extend(segs[1..].iter().cloned());
+        return Some(out);
+    }
+
+    for (alias_idx, alias_name) in segs.iter().enumerate() {
+        for (binding_scope, vis, binding_name) in &use_index.extern_crate_self_rebindings {
+            if binding_name != alias_name
+                || !vis_may_expose(
+                    *vis,
+                    scopes,
+                    scope_mod(scopes, *binding_scope),
+                    scope_mod(scopes, origin_scope),
+                )
+            {
+                continue;
+            }
+            let reaches_binding = if alias_idx == 0 {
+                bare_extern_self_alias_reaches_binding(
+                    scopes,
+                    use_index,
+                    origin_scope,
+                    *binding_scope,
+                    alias_name,
+                )
+            } else {
+                let prefix_mods =
+                    resolve_inline_mod_path(scopes, use_index, origin_scope, &segs[..alias_idx]).0;
+                prefix_mods.iter().any(|(prefix_mod, _)| prefix_mod == binding_scope)
+            };
+            if reaches_binding {
+                let mut out = Vec::with_capacity(segs.len() - alias_idx);
+                out.push("crate".to_string());
+                out.extend(segs[alias_idx + 1..].iter().cloned());
+                return Some(out);
+            }
+        }
+    }
+    None
 }
 
 /// 선행 `::` 경로의 첫 세그먼트가 `extern crate` 바인딩(`self` 재결박 포함)인지 판정한다.
@@ -5260,7 +5374,7 @@ fn alias_definitely_binds_value(
     if ut.roots.is_empty() {
         return false;
     }
-    let rebased_owned = rebase_extern_self_path(use_index, ut.leading_colon, &ut.roots);
+    let rebased_owned = rebase_extern_self_path(scopes, use_index, ut.scope, ut.leading_colon, &ut.roots);
     let eff: &[String] = rebased_owned.as_deref().unwrap_or(&ut.roots[..]);
     // 선행 `::`(`use ::std::...`, `use ::core as ...`)는 Rust 2018/2021에서 항상 외부 크레이트
     // 루트를 가리키므로 동명 로컬 `mod`/정의와 절대 매칭하지 않는다(#1087 ADV-C2, ADV-D1).
@@ -5774,7 +5888,7 @@ fn resolve_item_in_inline_mod<'a>(
             if matches!(g_access, VisAccess::None) {
                 continue;
             }
-            let rebased = rebase_extern_self_path(use_index, g.leading_colon, &g.path);
+            let rebased = rebase_extern_self_path(scopes, use_index, g.scope, g.leading_colon, &g.path);
             if g.leading_colon && rebased.is_none() {
                 // 선행 `::` 글로브는 외부 크레이트 모듈이라 로컬로 해소할 수 없다.
                 // 동명 로컬 모듈로 따라가면 실제 피호출을 놓치므로 해석 불가로
@@ -5917,7 +6031,7 @@ fn follow_reexported_alias<'a>(
     // 선행 `::` 별칭은 외부 크레이트 경로라 로컬 모듈로 따라가지 않는다(nb1, leading_colon 전파).
     // 단 `extern crate self as name;` 재결박 별칭은 `crate` 루트 기준 경로로 리베이스해
     // 로컬 모듈·재수출을 추적한다(#1143 BLK-1). 진짜 외부 crate 바인딩은 리베이스하지 않는다.
-    let rebound_roots = rebase_extern_self_path(use_index, ut.leading_colon, effective_roots);
+    let rebound_roots = rebase_extern_self_path(scopes, use_index, ut.scope, ut.leading_colon, effective_roots);
     let local_mod_path_owned: Option<Vec<String>> = if let Some(rebased) = &rebound_roots {
         if rebased.len() >= 2 {
             Some(rebased[..rebased.len() - 1].to_vec())
@@ -6256,7 +6370,7 @@ fn collect_active_use_targets<'a>(
             if g.scope != cur_scope {
                 continue;
             }
-            let rebased = rebase_extern_self_path(use_index, g.leading_colon, &g.path);
+            let rebased = rebase_extern_self_path(scopes, use_index, g.scope, g.leading_colon, &g.path);
             if g.leading_colon && rebased.is_none() {
                 // 선행 `::` 글로브는 외부 크레이트 모듈이라 해석 불가다.
                 // 동명 로컬 모듈로 따라가지 않는다(leading_colon 전파).
@@ -10281,8 +10395,14 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
     };
     for (bound, targets) in &use_index.aliases {
         for ut in targets {
-            let self_rebased = rebase_extern_self_path(&use_index, ut.leading_colon, &ut.roots)
-                .is_some();
+            let self_rebased = rebase_extern_self_path(
+                &enclosing_block,
+                &use_index,
+                ut.scope,
+                ut.leading_colon,
+                &ut.roots,
+            )
+            .is_some();
             if (ut.leading_colon && !self_rebased)
                 || ut.qualifier.as_deref().is_some_and(&name_is_leading_alias)
                 || ut.roots.first().is_some_and(|r| name_is_leading_alias(r))
@@ -10332,7 +10452,14 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                 for ut in targets.iter().filter(|ut| {
                     // `extern crate self as name;` 재결박 별칭은 로컬 경로로 추적한다(#1143 BLK-1).
                     !ut.leading_colon
-                        || rebase_extern_self_path(&use_index, true, &ut.roots).is_some()
+                        || rebase_extern_self_path(
+                            &enclosing_block,
+                            &use_index,
+                            ut.scope,
+                            true,
+                            &ut.roots,
+                        )
+                        .is_some()
                 }) {
                     if is_local_root(&ut.target)
                         || ut.roots.first().is_some_and(|r| is_local_root(r))

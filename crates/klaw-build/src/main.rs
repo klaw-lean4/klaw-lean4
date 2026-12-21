@@ -22646,32 +22646,137 @@ fn main() {
     }
 
     #[test]
+    fn inv10_1151_nonleading_self_rebind_and_intermediate_reexport() {
+        use super::buildsig;
+        let dir = mk_temp_dir("inv10_1151_self_rebind");
+        let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let assert_valid_rust = |idx: usize, code: &str| {
+            let rs = dir.join(format!("r1151_case_{idx}.rs"));
+            let rmeta = dir.join(format!("libr1151_case_{idx}.rmeta"));
+            fs::write(&rs, code).unwrap();
+            let out = Command::new(&rustc_bin)
+                .args(["--edition", "2021", "--crate-type=lib", "--emit=metadata", "-o"])
+                .arg(&rmeta)
+                .arg(&rs)
+                .output()
+                .expect("rustc must run for INV-03 valid-Rust test check");
+            assert!(
+                out.status.success(),
+                "test snippet #{idx} must be valid Rust (rc=0): {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let pos_pairs: [(&str, &str); 7] = [
+            // BLK-1: unqualified self alias used as a path head.
+            (
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() }",
+            ),
+            // BLK-1: `self::` path head and a glob consumer.
+            (
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as helper; } pub fn main_fn() -> u32 { use self::myroot::sub::*; helper() }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as helper; } pub fn main_fn() -> u32 { use self::myroot::sub::*; helper() }",
+            ),
+            // BLK-1: `super::` reaches the root rebind from a child module.
+            (
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } pub mod caller { use super::myroot::sub::real_target as h; pub fn main_fn() -> u32 { h() } }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } pub mod caller { use super::myroot::sub::real_target as h; pub fn main_fn() -> u32 { h() } }",
+            ),
+            // BLK-1: explicit `crate::` prefix to the root rebind.
+            (
+                "extern crate self as myroot; pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } pub fn main_fn() -> u32 { use crate::myroot::sub::real_target as h; h() }",
+                "extern crate self as myroot; pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } pub fn main_fn() -> u32 { use crate::myroot::sub::real_target as h; h() }",
+            ),
+            // BLK-2: nested public self rebind as an intermediate path segment.
+            (
+                "pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } pub mod inner { pub extern crate self as myroot; } pub fn main_fn() -> u32 { use crate::inner::myroot::sub::real_target as h; h() }",
+                "pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } pub mod inner { pub extern crate self as myroot; } pub fn main_fn() -> u32 { use crate::inner::myroot::sub::real_target as h; h() }",
+            ),
+            // BLK-2: the same intermediate rebind reached through a glob.
+            (
+                "pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub extern crate self as myroot; } pub fn main_fn() -> u32 { use crate::inner::myroot::sub::*; helper() }",
+                "pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as helper; } pub mod inner { pub extern crate self as myroot; } pub fn main_fn() -> u32 { use crate::inner::myroot::sub::*; helper() }",
+            ),
+            // BLK-2: a nested module can use its own self alias directly.
+            (
+                "pub fn deep() -> u32 { 1 } pub mod sub { pub use crate::deep as real_target; } pub mod inner { pub extern crate self as myroot; pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() } }",
+                "pub fn deep() -> u32 { 2 } pub mod sub { pub use crate::deep as real_target; } pub mod inner { pub extern crate self as myroot; pub fn main_fn() -> u32 { use myroot::sub::real_target as h; h() } }",
+            ),
+        ];
+        let mut snippet_idx = 0usize;
+        for (a, b) in pos_pairs {
+            assert_valid_rust(snippet_idx, a);
+            assert_valid_rust(snippet_idx + 1, b);
+            snippet_idx += 2;
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "#1151 BLK-1/BLK-2 positive control must rotate: {a}"
+            );
+        }
+        let neg_pair = (
+            "extern crate std as myroot; pub fn unrelated() -> u32 { 1 } pub fn main_fn() -> usize { use myroot::mem::size_of as h; h::<u32>() }",
+            "extern crate std as myroot; pub fn unrelated() -> u32 { 2 } pub fn main_fn() -> usize { use myroot::mem::size_of as h; h::<u32>() }",
+        );
+        assert_valid_rust(snippet_idx, neg_pair.0);
+        assert_valid_rust(snippet_idx + 1, neg_pair.1);
+        assert_eq!(
+            buildsig::extract_fn_normalized(neg_pair.0, &["main_fn"]).unwrap(),
+            buildsig::extract_fn_normalized(neg_pair.1, &["main_fn"]).unwrap(),
+            "#1151 negative control: a real external-crate alias is not a self rebind"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn inv10_1143_validnb2_no_duplicate_too_many_arguments_attrs() {
-        let src = include_str!("../buildsig.rs");
-        let lines: Vec<&str> = src.lines().collect();
-        for fn_name in [
-            "fn resolve_item_in_inline_mod<'a>(",
-            "fn follow_reexported_alias<'a>(",
-        ] {
+        let count_attr_in_prelude = |src: &str, fn_name: &str| {
+            let lines: Vec<&str> = src.lines().collect();
             let fn_line = lines
                 .iter()
                 .position(|l| l.starts_with(fn_name))
                 .unwrap_or_else(|| panic!("{fn_name} must exist in buildsig.rs"));
+            let attr = "#[allow(clippy::too_many_arguments)]";
             let mut attr_count = 0usize;
             let mut i = fn_line;
-            while i > 0 && lines[i - 1].trim_start().starts_with("#[") {
-                if lines[i - 1].trim() == "#[allow(clippy::too_many_arguments)]" {
-                    attr_count += 1;
+            while i > 0 {
+                let line = lines[i - 1].trim();
+                if line.is_empty() || line.starts_with("//") {
+                    i -= 1;
+                } else if line.starts_with("#[") {
+                    if line.starts_with(attr) {
+                        attr_count += 1;
+                    }
+                    i -= 1;
+                } else {
+                    break;
                 }
-                i -= 1;
             }
+            attr_count
+        };
+        let regression_fixture = r#"#[allow(clippy::too_many_arguments)]
+
+/// separated doc comment
+
+#[allow(clippy::too_many_arguments)]
+fn fixture() {}
+"#;
+        assert_eq!(
+            count_attr_in_prelude(regression_fixture, "fn fixture()"),
+            2,
+            "attribute scanning must include attributes separated by docs and blank lines"
+        );
+        let src = include_str!("../buildsig.rs");
+        for fn_name in [
+            "fn resolve_item_in_inline_mod<'a>(",
+            "fn follow_reexported_alias<'a>(",
+        ] {
+            let attr_count = count_attr_in_prelude(src, fn_name);
             assert_eq!(
                 attr_count, 1,
                 "{fn_name} must have exactly one #[allow(clippy::too_many_arguments)] attribute (got {attr_count})"
             );
         }
     }
-
     #[test]
     fn inv10_1087_dual_namespace_type_alias_and_mod_alias_glob() {
         use super::buildsig;
