@@ -12,7 +12,8 @@
 //! 4. `rust-toolchain.toml` 채널과 각 크레이트 `rust-version` 이 있다.
 //! 5. 각 크레이트가 `publish = false`·`autobins = false` 로 게시와 타깃 자동 발견을 막는다.
 //! 6. `[profile.release]` 가 `overflow-checks`·`debug-assertions` 를 켜 검사와 배포의 산술 의미를 같게 한다.
-//! 7. `deny.toml` 이 존재하고 `yanked = "deny"`·`wildcards = "deny"`·`allow-wildcard-paths = true`·
+//! 7. `deny.toml` 이 존재하고 `yanked = "deny"`·`unmaintained = "all"`·`unsound = "all"`·
+//!    `wildcards = "deny"`·`allow-wildcard-paths = true`·
 //!    `unknown-registry/git = "deny"`·`required-git-spec = "tag"`·`unused-* = "deny"` 와
 //!    `ignore` 항목별 유효 `expiry`(미경과)·직접 의존 `allow`·`reason`, 그리고
 //!    `allow-registry`/`allow-git` ↔ `Cargo.lock` 1:1 출처 정합을 만족한다 (#1108).
@@ -709,6 +710,18 @@ fn check_deny_toml(
                 .to_string(),
         );
     }
+    if str_field(&doc, "advisories", "unmaintained") != Some("all") {
+        errs.push(
+            "deny.toml [advisories] 에 unmaintained = \"all\" 이 없음 (기본 workspace 전이 의존성 침묵 통과 방지, #1108)"
+                .to_string(),
+        );
+    }
+    if str_field(&doc, "advisories", "unsound") != Some("all") {
+        errs.push(
+            "deny.toml [advisories] 에 unsound = \"all\" 이 없음 (기본 workspace 전이 의존성 침묵 통과 방지, #1108)"
+                .to_string(),
+        );
+    }
     if str_field(&doc, "advisories", "unused-ignored-advisory") != Some("deny") {
         errs.push(
             "deny.toml [advisories] 에 unused-ignored-advisory = \"deny\" 가 없음".to_string(),
@@ -720,15 +733,6 @@ fn check_deny_toml(
                 errs.push(
                     "deny.toml [advisories] 에 disable-yank-checking 활성화는 금지됨".to_string(),
                 );
-            }
-        }
-        for key in ["unmaintained", "unsound"] {
-            if let Some(v) = adv_sec.get(key) {
-                if val_str(v) != Some("all") {
-                    errs.push(format!(
-                        "deny.toml [advisories] {key} 를 완화할 수 없음(\"all\" 또는 기본값 유지)"
-                    ));
-                }
             }
         }
         if let Some(v) = adv_sec.get("ignore-expiry") {
@@ -1510,6 +1514,8 @@ mod tests {
              db-urls = [\"https://github.com/rustsec/advisory-db.git\"]\n\
              version = 2\n\
              yanked = \"deny\"\n\
+             unmaintained = \"all\"\n\
+             unsound = \"all\"\n\
              unused-ignored-advisory = \"deny\"\n\
              ignore = [\n\
                {{ id = \"RUSTSEC-2026-0194\", expiry = \"2027-03-21\", allow = [\"klaw-xml\"], reason = \"fixture test advisory\" }},\n\
@@ -2024,6 +2030,30 @@ mod tests {
                     "yanked = \"deny\"\ndisable-yank-checking = true",
                 ),
                 "disable-yank-checking",
+            ),
+            (
+                base_deny.replace("unmaintained = \"all\"\n", ""),
+                "unmaintained = \"all\"",
+            ),
+            (
+                base_deny.replace("unmaintained = \"all\"", "unmaintained = \"workspace\""),
+                "unmaintained = \"all\"",
+            ),
+            (
+                base_deny.replace("unmaintained = \"all\"", "unmaintained = \"none\""),
+                "unmaintained = \"all\"",
+            ),
+            (
+                base_deny.replace("unsound = \"all\"\n", ""),
+                "unsound = \"all\"",
+            ),
+            (
+                base_deny.replace("unsound = \"all\"", "unsound = \"workspace\""),
+                "unsound = \"all\"",
+            ),
+            (
+                base_deny.replace("unsound = \"all\"", "unsound = \"none\""),
+                "unsound = \"all\"",
             ),
             (
                 base_deny.replace("wildcards = \"deny\"\n", ""),

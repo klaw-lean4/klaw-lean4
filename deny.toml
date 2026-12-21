@@ -7,6 +7,10 @@ db-urls = ["https://github.com/rustsec/advisory-db.git"]
 version = 2
 # version = 2 에서도 yanked 생략 시 기본값이 "warn" 이라 철회(yanked) 크레이트가 침묵 통과하므로 deny 로 강제한다 (#1108).
 yanked = "deny"
+# version = 2 에서도 unmaintained·unsound 생략 시 기본값이 "workspace" 라 전이(비-워크스페이스) 의존성의
+# 유지보수 중단·건전성 결함 자문이 침묵 통과하므로 둘 다 "all" 로 강제한다 (#1108).
+unmaintained = "all"
+unsound = "all"
 
 # quick-xml 0.37.5는 klaw-ingest 태그 v0.1.1의 klaw-xml이 고정. 0.41.0 이상으로 올리려면 klaw-ingest 갱신 필요.
 # 만료 2027-03-21(2026-12-21 기준 3개월): klaw-ingest 갱신으로 해소하는 것이 조건이며, 기한이 지나면 ignore가 풀려 다시 실패로 드러난다.
