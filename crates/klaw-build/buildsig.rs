@@ -1866,6 +1866,10 @@ struct ItemMacroCall {
     scope: usize,
     macro_name: String,
     arg_idents: Vec<String>,
+    /// 호출 인자에 `::*` 또는 `use ... *` 글로브 토큰이 직접 전달됐는지 여부(#1143 R1 BLK-1).
+    arg_has_glob: bool,
+    /// 호출 인자 내부에 중첩된 매크로 호출 이름 목록(`wrap!(mk_glob!();)` 등, #1143 R1 BLK-1).
+    arg_nested_macros: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -1884,6 +1888,8 @@ struct RustUseIndex {
     scoped_globs: Vec<ScopedGlob>,
     /// `[pub] extern crate foo [as bar];` 및 아웃오브라인 `[pub] mod foo;` 의 비-값(타입/모듈) 이름공간 바인딩.
     non_value_bindings: Vec<(usize, RustVis, String)>,
+    /// `[pub] extern crate foo [as bar];` 로 extern prelude 에 등록된 이름 집합(선행 `::name::...` 로컬 재결박 판별용).
+    extern_crate_bindings: std::collections::BTreeSet<String>,
     /// 모듈·블록 아이템/문장 경계 매크로 호출 목록(`mk_glob!();`, `mk_reexport!(deep_h, helper);` 등, #1107 R1 BLK-2).
     item_macro_calls: Vec<ItemMacroCall>,
 }
@@ -2088,18 +2094,16 @@ fn is_std_expr_only_macro(name: &str) -> bool {
 /// 스코프에 도입할 가능성이 있는지 보수적으로 판정한다(#1107 R1 BLK-2).
 /// 로컬 `macro_rules!` 정의가 없거나(외부/절차 매크로), 정의 본문에 `*`(글로브)·중첩 매크로 호출(`!`)·
 /// `item_name` 토큰이 있거나, 호출 인자에 `item_name` 이 전달된 경우 `true` 를 반환한다.
-fn macro_call_may_bind(
-    mc: &ItemMacroCall,
+fn local_macro_def_may_bind(
+    macro_name: &str,
     item_name: &str,
+    is_nested_in_arg: bool,
     toks: &[RustTok<'_>],
     defs: &[RustDef],
 ) -> bool {
-    if mc.arg_idents.iter().any(|a| a == item_name) {
-        return true;
-    }
     let mut saw_local_macro = false;
     for d in defs {
-        if d.kind != "macro" || d.name != mc.macro_name {
+        if d.kind != "macro" || d.name != macro_name {
             continue;
         }
         saw_local_macro = true;
@@ -2123,7 +2127,30 @@ fn macro_call_may_bind(
             }
         }
     }
-    !saw_local_macro
+    if !saw_local_macro {
+        if is_nested_in_arg && is_std_expr_only_macro(macro_name) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn macro_call_may_bind(
+    mc: &ItemMacroCall,
+    item_name: &str,
+    toks: &[RustTok<'_>],
+    defs: &[RustDef],
+) -> bool {
+    if mc.arg_has_glob || mc.arg_idents.iter().any(|a| a == item_name) {
+        return true;
+    }
+    if local_macro_def_may_bind(&mc.macro_name, item_name, false, toks, defs) {
+        return true;
+    }
+    mc.arg_nested_macros
+        .iter()
+        .any(|nm| local_macro_def_may_bind(nm, item_name, true, toks, defs))
 }
 
 fn index_rust_uses(
@@ -2185,11 +2212,9 @@ fn index_rust_uses(
                 let scope = eff_scope(i);
                 let vis = extract_item_vis(toks, start, i);
                 if toks.get(i + 3).is_some_and(|t| t.is_punct(";")) {
-                    out.non_value_bindings.push((
-                        scope,
-                        vis,
-                        norm_rust_ident(toks[i + 2].text).to_string(),
-                    ));
+                    let bname = norm_rust_ident(toks[i + 2].text).to_string();
+                    out.extern_crate_bindings.insert(bname.clone());
+                    out.non_value_bindings.push((scope, vis, bname));
                     i += 4;
                     continue;
                 } else if toks.get(i + 3).is_some_and(|t| t.is_ident("as"))
@@ -2197,11 +2222,9 @@ fn index_rust_uses(
                     && toks.get(i + 5).is_some_and(|t| t.is_punct(";"))
                 {
                     if toks[i + 4].text != "_" && !is_rust_keyword(toks[i + 4].text) {
-                        out.non_value_bindings.push((
-                            scope,
-                            vis,
-                            norm_rust_ident(toks[i + 4].text).to_string(),
-                        ));
+                        let bname = norm_rust_ident(toks[i + 4].text).to_string();
+                        out.extern_crate_bindings.insert(bname.clone());
+                        out.non_value_bindings.push((scope, vis, bname));
                     }
                     i += 6;
                     continue;
@@ -2271,8 +2294,11 @@ fn index_rust_uses(
                             }
                         }
                     }
+                    let arg_slice = &toks[(i + 2)..close_idx.min(toks.len())];
                     let mut arg_idents = Vec::new();
-                    for at in &toks[(i + 2)..close_idx.min(toks.len())] {
+                    let mut arg_has_glob = false;
+                    let mut arg_nested_macros = Vec::new();
+                    for (rel, at) in arg_slice.iter().enumerate() {
                         if at.kind == RustTokKind::Ident
                             && !is_rust_keyword(at.text)
                             && at.text != "_"
@@ -2282,11 +2308,35 @@ fn index_rust_uses(
                                 arg_idents.push(an);
                             }
                         }
+                        if at.is_punct("*")
+                            && (rel == 0
+                                || arg_slice[rel - 1].is_punct("::")
+                                || arg_slice[rel - 1].is_ident("use")
+                                || arg_slice[rel - 1].is_punct("{"))
+                        {
+                            arg_has_glob = true;
+                        }
+                        if rel >= 1
+                            && at.is_punct("!")
+                            && arg_slice[rel - 1].kind == RustTokKind::Ident
+                            && !is_rust_keyword(arg_slice[rel - 1].text)
+                            && !arg_slice[rel - 1].is_ident("macro_rules")
+                            && arg_slice
+                                .get(rel + 1)
+                                .is_some_and(|n| n.is_punct("(") || n.is_punct("[") || n.is_punct("{"))
+                        {
+                            let nm = norm_rust_ident(arg_slice[rel - 1].text).to_string();
+                            if !arg_nested_macros.contains(&nm) {
+                                arg_nested_macros.push(nm);
+                            }
+                        }
                     }
                     out.item_macro_calls.push(ItemMacroCall {
                         scope,
                         macro_name: macro_name.to_string(),
                         arg_idents,
+                        arg_has_glob,
+                        arg_nested_macros,
                     });
                 }
             }
@@ -4247,6 +4297,52 @@ fn collect_fn_local_bindings(
 
 /// `::` 직전 토큰 인덱스 `before_colons_idx` 가 같은 파일 로컬 모듈·타입·`Self`/`self`/`super`/`crate`
 /// 자격자인지 판정한다. `S::<Option<u32>>::helper()`(`>>`)와 UFCS `<S as Tr>::helper()`까지 처리한다.
+/// `item_idx` 바로 앞이 `::` 일 때(`prev_is_colons`), 순수 식별자 경로 접두사(`crate::a::b::` 또는 `::std::mem::`)를
+/// `(선행_콜론_여부, 정규화_세그먼트_목록)` 으로 추출한다(#1143 R1 BLK-2).
+/// `<T as Trait>::item` 이나 `S::<u32>::item` 처럼 제네릭·타입 투영이 낀 경로는 `None` 을 반환한다.
+fn extract_qualified_path_prefix(
+    toks: &[RustTok<'_>],
+    item_idx: usize,
+) -> Option<(bool, Vec<String>)> {
+    if item_idx < 2 || !toks[item_idx - 1].is_punct("::") {
+        return None;
+    }
+    let is_path_seg = |t: &RustTok<'_>| -> bool {
+        t.kind == RustTokKind::Ident
+            && (!is_rust_keyword(t.text)
+                || matches!(t.text, "self" | "super" | "crate" | "Self"))
+    };
+    if !is_path_seg(&toks[item_idx - 2]) {
+        return None;
+    }
+    let mut p = item_idx - 2;
+    while p >= 2 && toks[p - 1].is_punct("::") && is_path_seg(&toks[p - 2]) {
+        p -= 2;
+    }
+    let leading_colon = if p >= 1 && toks[p - 1].is_punct("::") {
+        if p >= 2
+            && (toks[p - 2].is_punct(">")
+                || toks[p - 2].is_punct(">>")
+                || toks[p - 2].is_punct(")")
+                || toks[p - 2].is_punct("]"))
+        {
+            return None;
+        }
+        true
+    } else if p >= 1 && toks[p - 1].is_punct(".") {
+        return None;
+    } else {
+        false
+    };
+    let mut segs = Vec::new();
+    let mut k = p;
+    while k <= item_idx - 2 {
+        segs.push(norm_rust_ident(toks[k].text).to_string());
+        k += 2;
+    }
+    Some((leading_colon, segs))
+}
+
 fn is_local_path_qualifier(
     toks: &[RustTok<'_>],
     before_colons_idx: usize,
@@ -4698,7 +4794,7 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                     continue;
                 }
 
-                let qualifier_is_local = if prev_is_colons && idx >= 2 {
+                let mut qualifier_is_local = if prev_is_colons && idx >= 2 {
                     is_local_path_qualifier(&toks, idx - 2, &is_local_qual_ident)
                 } else {
                     false
@@ -4711,142 +4807,240 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                         .iter()
                         .any(|b| b.name == t_norm && idx >= b.from && idx < b.to);
 
-                // `use` 별칭 해석: `use inner::helper as h;` 등 로컬 경로를 가리키는 별칭이면 원본 이름들도 후보에 넣는다.
+                // `use` 별칭 및 자격 경로 모듈 재수출 해석(#1143 R1 BLK-2):
+                // 비자격 참조(`helper()`)뿐 아니라 로컬 모듈 자격 경로(`crate::a::helper()`, `m::helper()`)도
+                // 대상 인라인 모듈의 재수출·명시/매크로 글로브를 추적해 원본 정의 이름을 후보에 합류시킨다.
                 let mut candidate_names: Vec<&str> = Vec::new();
                 let mut has_external_use_alias = false;
-                if !prev_is_dot && !prev_is_colons {
-                    let (active_uts, mut macro_unc) = collect_active_use_targets(
-                        t_norm,
-                        idx,
-                        &toks,
-                        &enclosing_block,
-                        &use_index,
-                        &defs,
-                    );
-                    for (ut, allow_suppress) in active_uts {
-                        let mut end = ut.roots.len();
-                        while end > 0 && ut.roots[end - 1] == "self" {
-                            end -= 1;
-                        }
-                        let eff_ut = &ut.roots[..end];
-                        let ut_local = if ut.leading_colon {
-                            false
-                        } else if eff_ut.is_empty() {
-                            ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
-                        } else if eff_ut.len() >= 2 {
-                            resolve_inline_mod_path(
+                if !prev_is_dot {
+                    let mut active_uts: Vec<(&UseAliasTarget, bool)> = Vec::new();
+                    let mut macro_unc = MacroGlobUncertainty::default();
+                    let mut run_alias_resolution = false;
+
+                    if !prev_is_colons {
+                        let (uts, unc) = collect_active_use_targets(
+                            t_norm,
+                            idx,
+                            &toks,
+                            &enclosing_block,
+                            &use_index,
+                            &defs,
+                        );
+                        active_uts = uts;
+                        macro_unc = unc;
+                        run_alias_resolution = true;
+                    } else if let Some((qual_leading_colon, qual_segs)) =
+                        extract_qualified_path_prefix(&toks, idx)
+                    {
+                        if qual_leading_colon
+                            && !use_index.extern_crate_bindings.contains(&qual_segs[0])
+                        {
+                            // Rust 2018/2021 선행 `::`(`::std::mem::size_of`)는 `extern crate` 재결박이 없는 한
+                            // 항상 외부 크레이트로 해석되므로 동명 로컬 `mod`/`fn` 을 끌어오지 않는다.
+                            qualifier_is_local = false;
+                        } else {
+                            let mut eff_segs = qual_segs;
+                            if qual_leading_colon {
+                                eff_segs[0] = "crate".to_string();
+                            }
+                            let origin_scope = enclosing_block.enclosing_block[idx];
+                            let viewer_mod = scope_mod(&enclosing_block, origin_scope);
+                            if let Some(target_mod) = resolve_inline_mod_path(
                                 &enclosing_block,
                                 &use_index,
-                                ut.scope,
-                                &eff_ut[..eff_ut.len() - 1],
-                            )
-                            .is_some()
-                                || matches!(
-                                    eff_ut[0].as_str(),
-                                    "Self" | "self" | "super" | "crate"
-                                )
-                                || type_names.contains(eff_ut[eff_ut.len() - 2].as_str())
-                        } else {
-                            let vis_scopes = collect_visible_lexical_scopes(&enclosing_block, ut.scope);
-                            let viewer_mod = scope_mod(&enclosing_block, ut.scope);
-                            vis_scopes.iter().any(|&s| {
-                                scope_has_visible_child_inline_mod(
-                                    &enclosing_block,
-                                    s,
-                                    viewer_mod,
-                                    ut.target.as_str(),
-                                )
-                            }) || defs.iter().any(|d| {
-                                d.name == ut.target
-                                    && vis_scopes.contains(&enclosing_block.enclosing_block[d.start])
-                            }) || (!is_extern_prelude_crate(ut.target.as_str())
-                                && type_names.contains(ut.target.as_str()))
-                        };
-                        if ut_local {
-                            if !candidate_names.contains(&ut.target.as_str()) {
-                                candidate_names.push(ut.target.as_str());
-                            }
-                        } else if allow_suppress {
-                            has_external_use_alias = true;
-                        }
-                    }
-                    if !macro_unc.names.is_empty() || !macro_unc.macro_call_idxs.is_empty() {
-                        has_external_use_alias = false;
-                        let mut seen_unc_names = std::collections::BTreeSet::new();
-                        let mut name_queue: std::collections::VecDeque<String> =
-                            macro_unc.names.iter().cloned().collect();
-                        while let Some(qn) = name_queue.pop_front() {
-                            if !seen_unc_names.insert(qn.clone()) {
-                                continue;
-                            }
-                            for d in &defs {
-                                if d.name == qn && !candidate_names.contains(&d.name.as_str()) {
-                                    candidate_names.push(d.name.as_str());
-                                }
-                            }
-                            for (mc_idx, mc) in use_index.item_macro_calls.iter().enumerate() {
-                                if mc.arg_idents.iter().any(|a| a == &qn) {
-                                    macro_unc.macro_call_idxs.insert(mc_idx);
-                                }
-                            }
-                            if let Some(all_uts) = use_index.aliases.get(&qn) {
-                                let mut extra_uts = Vec::new();
+                                origin_scope,
+                                &eff_segs,
+                            ) {
+                                qualifier_is_local = true;
                                 let mut in_stack = std::collections::BTreeSet::new();
                                 let mut done = BTreeMap::new();
-                                let mut sub_unc = MacroGlobUncertainty::default();
-                                for cand_ut in all_uts {
-                                    follow_reexported_alias(
-                                        cand_ut,
-                                        false,
-                                        &toks,
+                                resolve_item_in_inline_mod(
+                                    target_mod,
+                                    viewer_mod,
+                                    t_norm,
+                                    true,
+                                    &toks,
+                                    &enclosing_block,
+                                    &use_index,
+                                    &defs,
+                                    &mut active_uts,
+                                    &mut in_stack,
+                                    &mut done,
+                                    &mut macro_unc,
+                                );
+                                run_alias_resolution = true;
+                            } else {
+                                // 매크로가 하위 모듈을 생성한 자격 경로(`crate::a::sub::helper()`)도 조상 인라인 모듈의
+                                // 바인딩 가능 매크로 호출을 만나면 fail-closed 로 후보 확장을 수행한다.
+                                for k in (1..eff_segs.len()).rev() {
+                                    if let Some(anc_mod) = resolve_inline_mod_path(
                                         &enclosing_block,
                                         &use_index,
-                                        &defs,
-                                        &mut extra_uts,
-                                        &mut in_stack,
-                                        &mut done,
-                                        &mut sub_unc,
-                                    );
-                                }
-                                for sn in sub_unc.names {
-                                    if !seen_unc_names.contains(&sn) {
-                                        name_queue.push_back(sn);
-                                    }
-                                }
-                                macro_unc.macro_call_idxs.extend(sub_unc.macro_call_idxs);
-                                for (eut, _) in extra_uts {
-                                    if !eut.leading_colon
-                                        && !candidate_names.contains(&eut.target.as_str())
-                                    {
-                                        candidate_names.push(eut.target.as_str());
-                                    }
-                                }
-                            }
-                        }
-                        for &mc_idx in &macro_unc.macro_call_idxs {
-                            let mc = &use_index.item_macro_calls[mc_idx];
-                            for arg in &mc.arg_idents {
-                                if !candidate_names.contains(&arg.as_str()) {
-                                    candidate_names.push(arg.as_str());
-                                }
-                            }
-                            if !shadowed_by_local || type_names.contains(t_norm) {
-                                for (d_idx, d) in defs.iter().enumerate() {
-                                    if d.kind == "macro" && d.name == mc.macro_name {
-                                        include_def(
-                                            d_idx,
-                                            &defs,
-                                            &type_names,
-                                            &mut included,
-                                            &mut included_types,
-                                            &mut queue,
-                                        );
+                                        origin_scope,
+                                        &eff_segs[..k],
+                                    ) {
+                                        let missing_seg = eff_segs[k].as_str();
+                                        for (mc_idx, mc) in
+                                            use_index.item_macro_calls.iter().enumerate()
+                                        {
+                                            if mc.scope == anc_mod
+                                                && (macro_call_may_bind(mc, t_norm, &toks, &defs)
+                                                    || macro_call_may_bind(
+                                                        mc,
+                                                        missing_seg,
+                                                        &toks,
+                                                        &defs,
+                                                    ))
+                                            {
+                                                qualifier_is_local = true;
+                                                run_alias_resolution = true;
+                                                macro_unc.names.insert(t_norm.to_string());
+                                                macro_unc.macro_call_idxs.insert(mc_idx);
+                                            }
+                                        }
+                                        break;
                                     }
                                 }
                             }
                         }
                     }
-                    if !has_external_use_alias && !candidate_names.contains(&t_norm) {
+
+                    if run_alias_resolution {
+                        for (ut, allow_suppress) in active_uts {
+                            let mut end = ut.roots.len();
+                            while end > 0 && ut.roots[end - 1] == "self" {
+                                end -= 1;
+                            }
+                            let eff_ut = &ut.roots[..end];
+                            let ut_local = if ut.leading_colon {
+                                false
+                            } else if eff_ut.is_empty() {
+                                ut.roots.first().is_some_and(|r| is_local_qual_ident(r))
+                            } else if eff_ut.len() >= 2 {
+                                resolve_inline_mod_path(
+                                    &enclosing_block,
+                                    &use_index,
+                                    ut.scope,
+                                    &eff_ut[..eff_ut.len() - 1],
+                                )
+                                .is_some()
+                                    || matches!(
+                                        eff_ut[0].as_str(),
+                                        "Self" | "self" | "super" | "crate"
+                                    )
+                                    || type_names.contains(eff_ut[eff_ut.len() - 2].as_str())
+                            } else {
+                                let vis_scopes =
+                                    collect_visible_lexical_scopes(&enclosing_block, ut.scope);
+                                let viewer_mod = scope_mod(&enclosing_block, ut.scope);
+                                vis_scopes.iter().any(|&s| {
+                                    scope_has_visible_child_inline_mod(
+                                        &enclosing_block,
+                                        s,
+                                        viewer_mod,
+                                        ut.target.as_str(),
+                                    )
+                                }) || defs.iter().any(|d| {
+                                    d.name == ut.target
+                                        && vis_scopes
+                                            .contains(&enclosing_block.enclosing_block[d.start])
+                                }) || (!is_extern_prelude_crate(ut.target.as_str())
+                                    && type_names.contains(ut.target.as_str()))
+                            };
+                            if ut_local {
+                                if !candidate_names.contains(&ut.target.as_str()) {
+                                    candidate_names.push(ut.target.as_str());
+                                }
+                            } else if allow_suppress {
+                                has_external_use_alias = true;
+                            }
+                        }
+                        if !macro_unc.names.is_empty() || !macro_unc.macro_call_idxs.is_empty() {
+                            has_external_use_alias = false;
+                            let mut seen_unc_names = std::collections::BTreeSet::new();
+                            let mut name_queue: std::collections::VecDeque<String> =
+                                macro_unc.names.iter().cloned().collect();
+                            while let Some(qn) = name_queue.pop_front() {
+                                if !seen_unc_names.insert(qn.clone()) {
+                                    continue;
+                                }
+                                for d in &defs {
+                                    if d.name == qn && !candidate_names.contains(&d.name.as_str()) {
+                                        candidate_names.push(d.name.as_str());
+                                    }
+                                }
+                                for (mc_idx, mc) in use_index.item_macro_calls.iter().enumerate() {
+                                    if mc.arg_idents.iter().any(|a| a == &qn) {
+                                        macro_unc.macro_call_idxs.insert(mc_idx);
+                                    }
+                                }
+                                if let Some(all_uts) = use_index.aliases.get(&qn) {
+                                    let mut extra_uts = Vec::new();
+                                    let mut in_stack = std::collections::BTreeSet::new();
+                                    let mut done = BTreeMap::new();
+                                    let mut sub_unc = MacroGlobUncertainty::default();
+                                    for cand_ut in all_uts {
+                                        follow_reexported_alias(
+                                            cand_ut,
+                                            false,
+                                            &toks,
+                                            &enclosing_block,
+                                            &use_index,
+                                            &defs,
+                                            &mut extra_uts,
+                                            &mut in_stack,
+                                            &mut done,
+                                            &mut sub_unc,
+                                        );
+                                    }
+                                    for sn in sub_unc.names {
+                                        if !seen_unc_names.contains(&sn) {
+                                            name_queue.push_back(sn);
+                                        }
+                                    }
+                                    macro_unc.macro_call_idxs.extend(sub_unc.macro_call_idxs);
+                                    for (eut, _) in extra_uts {
+                                        if !eut.leading_colon
+                                            && !candidate_names.contains(&eut.target.as_str())
+                                        {
+                                            candidate_names.push(eut.target.as_str());
+                                        }
+                                    }
+                                }
+                            }
+                            for &mc_idx in &macro_unc.macro_call_idxs {
+                                let mc = &use_index.item_macro_calls[mc_idx];
+                                for arg in &mc.arg_idents {
+                                    if !candidate_names.contains(&arg.as_str()) {
+                                        candidate_names.push(arg.as_str());
+                                    }
+                                }
+                                if !shadowed_by_local || type_names.contains(t_norm) {
+                                    for (d_idx, d) in defs.iter().enumerate() {
+                                        if d.kind == "macro"
+                                            && (d.name == mc.macro_name
+                                                || mc
+                                                    .arg_nested_macros
+                                                    .iter()
+                                                    .any(|nm| nm == &d.name))
+                                        {
+                                            include_def(
+                                                d_idx,
+                                                &defs,
+                                                &type_names,
+                                                &mut included,
+                                                &mut included_types,
+                                                &mut queue,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !has_external_use_alias && !candidate_names.contains(&t_norm) {
+                            candidate_names.push(t_norm);
+                        }
+                    } else {
                         candidate_names.push(t_norm);
                     }
                 } else {
@@ -4872,10 +5066,10 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
 
                 if prev_is_colons {
                     if qualifier_is_local {
-                        // 로컬 자격 경로(`inner::helper()`, `S::<Option<u32>>::helper()`, `x.map(Self::helper)` 등):
-                        // 호출 여부와 무관하게 같은 이름 정의(fn 및 비-fn)를 전부 포함한다(#1060 BLK-2a, BLK-2b).
+                        // 로컬 자격 경로(`inner::helper()`, `crate::a::helper()`, `S::<Option<u32>>::helper()`, `x.map(Self::helper)` 등):
+                        // 모듈 재수출·글로브·매크로 불확실성으로 확장된 `candidate_names` 에 속하는 정의(fn 및 비-fn)를 전부 포함한다(#1060 BLK-2a/2b, #1143 BLK-2).
                         for (cand_idx, cand) in defs.iter().enumerate() {
-                            if cand.name == t_norm {
+                            if candidate_names.contains(&cand.name.as_str()) {
                                 found = true;
                                 include_def(
                                     cand_idx,
