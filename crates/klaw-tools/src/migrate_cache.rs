@@ -483,13 +483,17 @@ impl Drop for PackDirBackup {
     }
 }
 
-/// 레거시 `_parse_cache.pkl` 의 문맥 캐시를 재파싱 없이 `parse_ctx_v2` 256-버킷 Pack으로 승격한다 (#1063, #1064).
+/// 레거시 `_parse_cache.pkl` 의 문맥 캐시를 재파싱 없이 `parse_ctx_v2` 256-버킷 Pack으로 승격한다 (#1063, #1064, #1101).
 ///
+/// 0. **디렉터리 버전 결박**: `ctx_ver` 는 소문자 16자리 16진수여야 하고 `pack_dir` basename 이
+///    `parse_ctx_v_<ctx_ver>` 와 정확히 같아야 한다; 다르면 디스크를 건드리기 전에 거부한다.
 /// 1. **1차 전수 검증 패스(O(1) 페이로드 메모리)**: 디스크를 전혀 건드리기 전에 모든 엔트리의 키 형식·대소문자 정규화 중복·
 ///    3-튜플 형식·버전·비어 있지 않음·문맥 골격 봉투(`law.sha256 == key`, `context == true`, `doc` 비어 있음)를 전수 검증한다(`BLK-2`).
 /// 2. **2차 상한 스트리밍 청크 적재 + read-back 대조 + 원자적 롤백(`NB-2`, `NB-3`)**: 기존 `pack_dir` 백업 스냅샷을 잡은 뒤
 ///    고정 상한(`2048`건 / `64 MiB`) 청크 단위로 `put_batch` 와 즉시 read-back 바이트·봉투 대조를 수행하고,
 ///    중간 버킷 기록 실패나 read-back 불일치가 나면 `pack_dir` 전체를 승격 전 상태로 롤백한다(`INV-07`).
+/// 3. 대상 `PackManifest` 는 `semantic_ver = ctx_ver` 를 기록하며, 다른 의미 버전 매니페스트·레코드는
+///    조회에서 제외하고 salvage 하지 않는다(`klaw-pack::parse_pack`).
 fn migrate_ctx_pkl(pkl_path: &str, pack_dir: &str, ctx_ver: &str) -> Result<usize, String> {
     migrate_ctx_pkl_chunked_with_hook(
         pkl_path,
@@ -512,6 +516,24 @@ fn migrate_ctx_pkl_chunked_with_hook(
     use klaw_pack::{conv, parse_pack, pickle, pyjson};
     use std::io::{Error as IoError, ErrorKind};
 
+    // 대상 Pack 디렉터리 이름과 --ctx-ver 를 1:1 로 결박한다(#1101 BLK-1).
+    // `parse_ctx_v_<ctx_ver>`(소문자 16진 16자) 규격이 아니거나 basename 이 다르면
+    // 구버전 .pkl 을 신버전 디렉터리에 침묵 기록하는 과소무효화를 막기 위해 즉시 거부한다.
+    let is_lower_hex16 = |s: &str| {
+        s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !is_lower_hex16(ctx_ver) {
+        return Err(format!(
+            "버전 형식 오류: --ctx-ver 는 소문자 16자리 16진수여야 합니다 ({ctx_ver})"
+        ));
+    }
+    let expected_basename = format!("parse_ctx_v_{ctx_ver}");
+    let pack_path = Path::new(pack_dir);
+    if pack_path.file_name().and_then(|s| s.to_str()) != Some(expected_basename.as_str()) {
+        return Err(format!(
+            "--ctx-pack 디렉터리 이름이 parse_ctx_v_<ctx_ver> 와 일치하지 않습니다: {pack_dir} (기대 {expected_basename})"
+        ));
+    }
     let chunk_max_entries = chunk_max_entries.max(1);
     let chunk_max_bytes = chunk_max_bytes.max(1);
     let bad = |m: String| IoError::new(ErrorKind::InvalidData, m);
@@ -575,7 +597,6 @@ fn migrate_ctx_pkl_chunked_with_hook(
     }
 
     // 2차 패스: 기존 Pack 디렉터리 롤백 스냅샷 확보 후 상한 청크 단위로 스트리밍 적재 + 즉시 read-back 검증.
-    let pack_path = Path::new(pack_dir);
     let mut backup = PackDirBackup::capture(pack_path)?;
     let store = parse_pack::ParsePackStore::new(pack_path.to_path_buf());
 
@@ -888,6 +909,9 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    const V1: &str = "0123456789abcdef";
+    const V2: &str = "fedcba9876543210";
+
     #[test]
     fn inv10_migrate_cache_writes_deterministic_manifests() {
         let root = std::env::temp_dir().join(format!("klaw_migrate_{}", std::process::id()));
@@ -1126,14 +1150,14 @@ mod tests {
         use klaw_pack::{conv, parse_pack, pyjson};
         let root = ctx_test_root("ok");
         let pkl = root.join("parse_cache.pkl");
-        let pack = root.join("parse_ctx_v2");
+        let pack = root.join(format!("parse_ctx_v_{V1}"));
         let sha1 = "a".repeat(64);
         let sha2 = "b".repeat(64);
         let law1 = sample_ctx_skeleton(&sha1, "000001", "law1.xml", true);
         let law2 = sample_ctx_skeleton(&sha2, "000002", "law2.xml", false);
-        write_ctx_pkl(&pkl, "ctx-v1", &[(sha1.as_str(), law1.clone()), (sha2.as_str(), law2.clone())]);
+        write_ctx_pkl(&pkl, V1, &[(sha1.as_str(), law1.clone()), (sha2.as_str(), law2.clone())]);
 
-        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"), Ok(2));
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1), Ok(2));
 
         let store = parse_pack::ParsePackStore::new(pack.clone());
         for (sha, law) in [(sha1.as_str(), &law1), (sha2.as_str(), &law2)] {
@@ -1156,12 +1180,12 @@ mod tests {
     fn inv03_issue1063_ctx_pkl_version_mismatch_writes_nothing() {
         let root = ctx_test_root("ver");
         let pkl = root.join("parse_cache.pkl");
-        let pack = root.join("parse_ctx_v2");
+        let pack = root.join(format!("parse_ctx_v_{V2}"));
         let sha = "c".repeat(64);
         let skel = sample_ctx_skeleton(&sha, "000003", "law3.xml", false);
-        write_ctx_pkl(&pkl, "ctx-v1", &[(sha.as_str(), skel)]);
+        write_ctx_pkl(&pkl, V1, &[(sha.as_str(), skel)]);
 
-        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v2").unwrap_err();
+        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V2).unwrap_err();
         assert!(err.contains("버전 불일치"), "{err}");
         assert!(!pack.exists() || fs::read_dir(&pack).unwrap().next().is_none());
         let _ = fs::remove_dir_all(&root);
@@ -1172,14 +1196,14 @@ mod tests {
         use klaw_pack::{parse_pack, pickle, pyjson};
         let root = ctx_test_root("bad");
         let pkl = root.join("parse_cache.pkl");
-        let pack = root.join("parse_ctx_v2");
+        let pack = root.join(format!("parse_ctx_v_{V1}"));
         let sha = "d".repeat(64);
-        let mut w = pickle::Writer::create(pkl.to_str().unwrap(), "ctx-v1").unwrap();
+        let mut w = pickle::Writer::create(pkl.to_str().unwrap(), V1).unwrap();
         w.entry(&pickle::PV::Str(sha), &pickle::PV::Str("not-a-tuple".into())).unwrap();
         w.finish().unwrap();
 
         // 1) 비어 있던 대상 Pack 경로는 실패 후에도 생성/변경되지 않아야 한다 (NB-2).
-        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1").unwrap_err();
+        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1).unwrap_err();
         assert!(err.contains("3-튜플"), "{err}");
         assert!(!pack.exists(), "malformed pkl must not create pack directory");
 
@@ -1195,7 +1219,7 @@ mod tests {
             .put_batch(&[(existing_sha.clone(), pyjson::std_line(&existing_skel))])
             .unwrap();
         let before_snap = snapshot_dir_files(&pack);
-        let err2 = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1").unwrap_err();
+        let err2 = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1).unwrap_err();
         assert!(err2.contains("3-튜플"), "{err2}");
         assert_eq!(
             snapshot_dir_files(&pack),
@@ -1210,14 +1234,14 @@ mod tests {
         use klaw_pack::parse_pack;
         let root = ctx_test_root("idem");
         let pkl = root.join("parse_cache.pkl");
-        let pack = root.join("parse_ctx_v2");
+        let pack = root.join(format!("parse_ctx_v_{V1}"));
         let sha = "e".repeat(64);
         let skel = sample_ctx_skeleton(&sha, "000004", "l.xml", false);
-        write_ctx_pkl(&pkl, "ctx-v1", &[(sha.as_str(), skel)]);
+        write_ctx_pkl(&pkl, V1, &[(sha.as_str(), skel)]);
 
-        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"), Ok(1));
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1), Ok(1));
         let first = parse_pack::ParsePackStore::new(pack.clone()).get(sha.as_str());
-        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"), Ok(1));
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1), Ok(1));
         assert_eq!(parse_pack::ParsePackStore::new(pack.clone()).get(sha.as_str()), first);
         let _ = fs::remove_dir_all(&root);
     }
@@ -1226,7 +1250,7 @@ mod tests {
     fn inv10_issue1063_blk2_rejects_invalid_envelopes_and_case_duplicate_keys() {
         use klaw_pack::pickle;
         let root = ctx_test_root("blk2_env");
-        let pack = root.join("parse_ctx_v2");
+        let pack = root.join(format!("parse_ctx_v_{V1}"));
         let sha = "a1".repeat(32);
         let other_sha = "b2".repeat(32);
 
@@ -1253,8 +1277,8 @@ mod tests {
             .enumerate()
         {
             let pkl = root.join(format!("bad_{idx}.pkl"));
-            write_ctx_pkl(&pkl, "ctx-v1", &[(sha.as_str(), bad_law)]);
-            let res = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1");
+            write_ctx_pkl(&pkl, V1, &[(sha.as_str(), bad_law)]);
+            let res = migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1);
             assert!(res.is_err(), "case {idx} must be rejected");
             assert!(!pack.exists(), "case {idx} must write nothing to pack");
         }
@@ -1262,7 +1286,7 @@ mod tests {
         // 음성 7: law 가 JSON 객체가 아닌 스칼라/배열인 경우 거부
         let pkl_non_obj = root.join("non_obj.pkl");
         {
-            let mut w = pickle::Writer::create(pkl_non_obj.to_str().unwrap(), "ctx-v1").unwrap();
+            let mut w = pickle::Writer::create(pkl_non_obj.to_str().unwrap(), V1).unwrap();
             let tup = pickle::PV::Tuple(vec![
                 pickle::PV::None,
                 pickle::PV::None,
@@ -1271,7 +1295,7 @@ mod tests {
             w.entry(&pickle::PV::Str(sha.clone()), &tup).unwrap();
             w.finish().unwrap();
         }
-        assert!(migrate_ctx_pkl(pkl_non_obj.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1").is_err());
+        assert!(migrate_ctx_pkl(pkl_non_obj.to_str().unwrap(), pack.to_str().unwrap(), V1).is_err());
         assert!(!pack.exists());
 
         // 음성 8: 대소문자만 다른 동일 sha256 키 중복(`aa..` vs `AA..`) 및 대문자 키 거부
@@ -1279,7 +1303,7 @@ mod tests {
         let pkl_case_dup = root.join("case_dup.pkl");
         write_ctx_pkl(
             &pkl_case_dup,
-            "ctx-v1",
+            V1,
             &[
                 (sha.as_str(), sample_ctx_skeleton(&sha, "001", "a.xml", false)),
                 (
@@ -1289,7 +1313,7 @@ mod tests {
             ],
         );
         let dup_err =
-            migrate_ctx_pkl(pkl_case_dup.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1")
+            migrate_ctx_pkl(pkl_case_dup.to_str().unwrap(), pack.to_str().unwrap(), V1)
                 .unwrap_err();
         assert!(dup_err.contains("중복"), "{dup_err}");
         assert!(!pack.exists());
@@ -1298,9 +1322,9 @@ mod tests {
         let mut empty_doc_ok = sample_ctx_skeleton(&sha, "001", "a.xml", false);
         empty_doc_ok["doc"] = serde_json::Value::String(String::new());
         let pkl_ok = root.join("empty_doc_ok.pkl");
-        write_ctx_pkl(&pkl_ok, "ctx-v1", &[(sha.as_str(), empty_doc_ok)]);
+        write_ctx_pkl(&pkl_ok, V1, &[(sha.as_str(), empty_doc_ok)]);
         assert_eq!(
-            migrate_ctx_pkl(pkl_ok.to_str().unwrap(), pack.to_str().unwrap(), "ctx-v1"),
+            migrate_ctx_pkl(pkl_ok.to_str().unwrap(), pack.to_str().unwrap(), V1),
             Ok(1)
         );
         let _ = fs::remove_dir_all(&root);
@@ -1364,16 +1388,16 @@ mod tests {
             .iter()
             .map(|(s, v)| (s.as_str(), v.clone()))
             .collect();
-        write_ctx_pkl(&pkl, "ctx-v1", &entries_ref);
+        write_ctx_pkl(&pkl, V1, &entries_ref);
 
         // 양성(NB-3): chunk_max_entries=2 다중 스트리밍 청크 적재 결과가 단일 배치 적재와 100% 동일한 페이로드를 만든다.
-        let pack_chunked = root.join("pack_chunked");
-        let pack_single = root.join("pack_single");
+        let pack_chunked = root.join("chunked").join(format!("parse_ctx_v_{V1}"));
+        let pack_single = root.join("single").join(format!("parse_ctx_v_{V1}"));
         let mut chunk_callbacks = 0usize;
         let n_ch = migrate_ctx_pkl_chunked_with_hook(
             pkl.to_str().unwrap(),
             pack_chunked.to_str().unwrap(),
-            "ctx-v1",
+            V1,
             2,
             1024 * 1024,
             &mut |_idx, _st| {
@@ -1385,7 +1409,7 @@ mod tests {
         assert_eq!(n_ch, 5);
         assert_eq!(chunk_callbacks, 3, "5 entries at chunk=2 must stream in 3 bounded chunks");
         assert_eq!(
-            migrate_ctx_pkl(pkl.to_str().unwrap(), pack_single.to_str().unwrap(), "ctx-v1"),
+            migrate_ctx_pkl(pkl.to_str().unwrap(), pack_single.to_str().unwrap(), V1),
             Ok(5)
         );
         let st_ch = parse_pack::ParsePackStore::new(pack_chunked.clone());
@@ -1395,11 +1419,11 @@ mod tests {
         }
 
         // 음성 1(NB-2): 빈 대상 경로에서 1번째 청크가 실제 디스크 버킷을 쓴 뒤 2번째 청크/검증에서 실패하면 디렉터리가 완전히 롤백된다.
-        let pack_fresh_fail = root.join("pack_fresh_fail");
+        let pack_fresh_fail = root.join("fresh_fail").join(format!("parse_ctx_v_{V1}"));
         let err_fresh = migrate_ctx_pkl_chunked_with_hook(
             pkl.to_str().unwrap(),
             pack_fresh_fail.to_str().unwrap(),
-            "ctx-v1",
+            V1,
             2,
             1024 * 1024,
             &mut |idx, _st| {
@@ -1420,7 +1444,7 @@ mod tests {
 
         // 음성 2(NB-2): 기존 버킷이 있던 Pack 디렉터리에서 1번째 청크가 기존 버킷(`aa`) 덮어쓰기 + 신규 버킷(`bb`) 추가 후
         // 2번째 청크에서 실패하면, 기존 버킷과 매니페스트가 바이트 단위로 승격 전 상태로 복원되어야 한다.
-        let pack_existing = root.join("pack_existing");
+        let pack_existing = root.join("existing").join(format!("parse_ctx_v_{V1}"));
         let pre_sha_same_bucket = format!("aa{}", "0".repeat(62));
         let pre_skel = parse_pack::strip_dynamic_fields(&sample_ctx_skeleton(
             &pre_sha_same_bucket,
@@ -1438,7 +1462,7 @@ mod tests {
         let err_existing = migrate_ctx_pkl_chunked_with_hook(
             pkl.to_str().unwrap(),
             pack_existing.to_str().unwrap(),
-            "ctx-v1",
+            V1,
             2,
             1024 * 1024,
             &mut |idx, st| {
@@ -1465,6 +1489,79 @@ mod tests {
         assert!(st_restored.get(&shas[0]).is_none());
         assert!(st_restored.get(&shas[1]).is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_issue1101_ctx_pack_dir_version_binding_and_manifest_semantic_ver() {
+        let root = ctx_test_root("blk1");
+        let pkl = root.join("parse_cache.pkl");
+        let sha = "a".repeat(64);
+        let skel = sample_ctx_skeleton(&sha, "001", "a.xml", false);
+        write_ctx_pkl(&pkl, V1, &[(sha.as_str(), skel)]);
+
+        // 음성 1: V1 헤더 .pkl 을 V2 디렉터리로 --ctx-ver V1 로 승격 시도 → basename/버전 불일치 거부
+        let wrong_pack = root.join(format!("parse_ctx_v_{V2}"));
+        let err = migrate_ctx_pkl(pkl.to_str().unwrap(), wrong_pack.to_str().unwrap(), V1).unwrap_err();
+        assert!(err.contains("parse_ctx_v_<ctx_ver>"), "{err}");
+        assert!(!wrong_pack.exists(), "mismatched pack dir must not be created");
+        let code = run(&[
+            "--ctx-pkl".into(),
+            pkl.to_string_lossy().into_owned(),
+            "--ctx-pack".into(),
+            wrong_pack.to_string_lossy().into_owned(),
+            "--ctx-ver".into(),
+            V1.into(),
+        ]);
+        assert_eq!(code, 1, "CLI must fail closed on mismatched ctx-pack dir");
+        assert!(!wrong_pack.exists());
+
+        // 음성 2: 대문자·비16자리 ctx_ver 거부
+        let upper = V1.to_ascii_uppercase();
+        let bad_case = root.join(format!("parse_ctx_v_{upper}"));
+        assert!(migrate_ctx_pkl(pkl.to_str().unwrap(), bad_case.to_str().unwrap(), &upper).is_err());
+        assert!(migrate_ctx_pkl(
+            pkl.to_str().unwrap(),
+            root.join("parse_ctx_v_short").to_str().unwrap(),
+            "short"
+        )
+        .is_err());
+
+        // 양성: 정합 디렉터리 parse_ctx_v_<V1> 승격 → manifest.semantic_ver == V1 기록
+        let pack = root.join(format!("parse_ctx_v_{V1}"));
+        assert_eq!(migrate_ctx_pkl(pkl.to_str().unwrap(), pack.to_str().unwrap(), V1), Ok(1));
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(pack.join("_manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["schema"], serde_json::json!(klaw_pack::parse_pack::MANIFEST_SCHEMA));
+        assert_eq!(manifest["semantic_ver"], serde_json::json!(V1));
+        assert!(klaw_pack::parse_pack::ParsePackStore::new(pack.clone()).get(&sha).is_some());
+
+        // 음성 3: V1 매니페스트·버킷을 V2 디렉터리로 복사해도 V2 의미 버전으로 조회되지 않는다.
+        let pack_v2 = root.join(format!("parse_ctx_v_{V2}"));
+        fs::create_dir_all(&pack_v2).unwrap();
+        for ent in fs::read_dir(&pack).unwrap().flatten() {
+            fs::copy(ent.path(), pack_v2.join(ent.file_name())).unwrap();
+        }
+        let v2_store = klaw_pack::parse_pack::ParsePackStore::new(pack_v2.clone());
+        assert!(
+            v2_store.get(&sha).is_none(),
+            "foreign semantic_ver manifest must never be served under V2 dir"
+        );
+
+        // 음성 4(교체): V2 pkl 을 V2 디렉터리에 승격하면 V1 기록을 salvage 하지 않고 교체한다.
+        let skel_v2 = sample_ctx_skeleton(&sha, "002", "a2.xml", false);
+        let pkl_v2 = root.join("parse_cache_v2.pkl");
+        write_ctx_pkl(&pkl_v2, V2, &[(sha.as_str(), skel_v2)]);
+        assert_eq!(migrate_ctx_pkl(pkl_v2.to_str().unwrap(), pack_v2.to_str().unwrap(), V2), Ok(1));
+        let manifest_v2: Value =
+            serde_json::from_slice(&fs::read(pack_v2.join("_manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest_v2["semantic_ver"], serde_json::json!(V2));
+        let got_v2 = klaw_pack::parse_pack::ParsePackStore::new(pack_v2.clone())
+            .get(&sha)
+            .expect("V2 entry must be readable");
+        let got_v2_str = String::from_utf8_lossy(&got_v2);
+        assert!(got_v2_str.contains("\"id\": \"002\""), "{got_v2_str}");
+        assert!(!got_v2_str.contains("\"id\": \"001\""), "old V1 record must not be salvaged: {got_v2_str}");
         let _ = fs::remove_dir_all(&root);
     }
 
