@@ -3052,10 +3052,93 @@ enum DotRecvClass {
     Unknown,
 }
 
+/// 제네릭 매개변수 하나와 그 정의 스코프 토큰 구간 `[from, to)`(#1120 nb-1).
+/// 파일 전체 이름 집합으로 접으면 다른 함수의 제네릭 매개변수 이름(`fn other<String>`)이
+/// 이 함수의 명시 외부 타입 주석(`e: String`)을 로컬로 오분류해 표식이 소실된다.
+struct ScopedGenericParam {
+    name: String,
+    from: usize,
+    to: usize,
+}
+
+/// 제네릭 헤더 뒤 정의 스코프가 끝나는 토큰 위치(배타)를 구한다.
+/// 본문/블록 `{ ... }` 가 있으면 그 닫힘 다음, 선언 `;` 로 끝나면 그 위치다.
+/// `type` 별칭은 RHS 중괄호와 무관하게 최상위 `;` 까지가 스코프다.
+fn generic_header_scope_end(
+    toks: &[RustTok<'_>],
+    generics_close: usize,
+    is_type_alias: bool,
+) -> usize {
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut k = generics_close;
+    while k < toks.len() {
+        let t = &toks[k];
+        if brace > 0 {
+            if t.is_punct("{") {
+                brace += 1;
+            } else if t.is_punct("}") {
+                brace -= 1;
+                if brace == 0 && !is_type_alias {
+                    return k + 1;
+                }
+            }
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            if t.is_punct("(") {
+                paren += 1;
+            } else if t.is_punct(")") {
+                paren = (paren - 1).max(0);
+            } else if t.is_punct("[") {
+                bracket += 1;
+            } else if t.is_punct("]") {
+                bracket = (bracket - 1).max(0);
+            }
+            k += 1;
+            continue;
+        }
+        if angle > 0 {
+            if t.is_punct("{") {
+                brace = 1;
+            } else if t.is_punct("<") {
+                angle += 1;
+            } else if t.is_punct("<<") {
+                angle += 2;
+            } else if t.is_punct(">") || t.is_punct(">=") {
+                angle -= 1;
+            } else if t.is_punct(">>") || t.is_punct(">>=") {
+                angle = (angle - 2).max(0);
+            }
+            k += 1;
+            continue;
+        }
+        if t.is_punct("<") {
+            angle += 1;
+        } else if t.is_punct("<<") {
+            angle += 2;
+        } else if t.is_punct("(") {
+            paren += 1;
+        } else if t.is_punct("[") {
+            bracket += 1;
+        } else if t.is_punct("{") {
+            brace = 1;
+        } else if t.is_punct(";") {
+            return k;
+        }
+        k += 1;
+    }
+    toks.len()
+}
+
 /// 정의 헤더(`fn f<T>`, `impl<T>`, `struct S<T>`, `enum E<T>`, `trait T<U>`, `type A<T>`)의
-/// 제네릭 매개변수 이름을 모은다. 수신자 타입 주석 `T` 를 외부 타입으로 오분류하지 않기 위함이다.
-fn index_rust_generic_params(toks: &[RustTok<'_>]) -> std::collections::BTreeSet<String> {
-    let mut out = std::collections::BTreeSet::new();
+/// 제네릭 매개변수 이름을 정의 스코프 구간과 함께 모은다. 수신자 타입 주석 `T` 를 외부
+/// 타입으로 오분류하지 않기 위함이며, 스코프 밖 동명 제네릭은 적용하지 않는다(#1120 nb-1).
+fn index_rust_generic_params(toks: &[RustTok<'_>]) -> Vec<ScopedGenericParam> {
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
         let t = &toks[i];
@@ -3099,6 +3182,7 @@ fn index_rust_generic_params(toks: &[RustTok<'_>]) -> std::collections::BTreeSet
             i += 1;
             continue;
         };
+        let mut names: Vec<String> = Vec::new();
         let mut depth = if toks[open].is_punct("<<") { 2 } else { 1 };
         j = open + 1;
         let mut expect_name = true;
@@ -3120,7 +3204,7 @@ fn index_rust_generic_params(toks: &[RustTok<'_>]) -> std::collections::BTreeSet
                 } else if n.is_ident("const") {
                     expect_name = true;
                 } else if n.kind == RustTokKind::Ident && expect_name && !is_rust_keyword(n.text) {
-                    out.insert(n.text.to_string());
+                    names.push(n.text.to_string());
                     expect_name = false;
                 } else if n.kind == RustTokKind::Lifetime {
                     expect_name = false;
@@ -3128,17 +3212,27 @@ fn index_rust_generic_params(toks: &[RustTok<'_>]) -> std::collections::BTreeSet
             }
             j += 1;
         }
+        let scope_end = generic_header_scope_end(toks, j, t.is_ident("type"));
+        for name in names {
+            out.push(ScopedGenericParam {
+                name,
+                from: i,
+                to: scope_end,
+            });
+        }
         i = j.max(open + 1);
     }
     out
 }
 
 /// 타입 주석 토큰 열의 루트 타입 이름을 로컬/외부로 가른다. `dyn`·`impl`·배열·튜플처럼
-/// 루트를 단정할 수 없는 형태는 `Unknown` 이다.
+/// 루트를 단정할 수 없는 형태는 `Unknown` 이다. 제네릭 매개변수는 주석 위치(`pos`)를
+/// 포함하는 정의 스코프의 것만 로컬로 인정한다(#1120 nb-1).
 fn classify_rust_type_root(
     ty: &[RustTok<'_>],
+    pos: usize,
     type_names: &std::collections::BTreeSet<&str>,
-    generic_params: &std::collections::BTreeSet<String>,
+    generic_params: &[ScopedGenericParam],
     is_local_qual_ident: &dyn Fn(&str) -> bool,
 ) -> DotRecvClass {
     for t in ty {
@@ -3153,10 +3247,10 @@ fn classify_rust_type_root(
         }
         if t.kind == RustTokKind::Ident && !is_rust_keyword(t.text) {
             let root = t.text;
-            if type_names.contains(root)
-                || generic_params.contains(root)
-                || is_local_qual_ident(root)
-            {
+            let is_scoped_generic = generic_params
+                .iter()
+                .any(|g| g.name == root && pos >= g.from && pos < g.to);
+            if type_names.contains(root) || is_scoped_generic || is_local_qual_ident(root) {
                 return DotRecvClass::Local;
             }
             return DotRecvClass::External;
@@ -3166,198 +3260,279 @@ fn classify_rust_type_root(
     DotRecvClass::Unknown
 }
 
-/// 함수 하나의 매개변수·`let` 명시 타입 주석에서 단순 식별자 이름 → 수신 타입 범주를 모은다.
-/// 같은 이름이 서로 다른 범주로 주석되면 `Unknown` 으로 보수적으로 접는다.
+/// 명시 타입 주석이 있는 바인딩 하나와 그 가시 토큰 구간 `[from, to)`(#1120 nb-1).
+/// 함수 전체를 이름 하나로 접으면 섀도 충돌·분리 스코프에서 명시 외부 타입 표식이
+/// 소실되므로, `LocalBinding` 과 같은 렉시컬 스코프 단위로 기록한다.
+struct ReceiverBinding {
+    name: String,
+    class: DotRecvClass,
+    from: usize,
+    to: usize,
+}
+
+/// 함수 하나의 수신자 타입 분류 자료: 스코프 바인딩과 중첩 `fn` 본문 구간.
+/// 중첩 `fn` 아이템은 바깥 지역 바인딩을 캡처할 수 없으므로, 그 안의 수신자는
+/// 바깥 바인딩으로 분류하지 않는다.
+#[derive(Default)]
+struct ReceiverClasses {
+    bindings: Vec<ReceiverBinding>,
+    fn_bodies: Vec<(usize, usize)>,
+}
+
+/// 매개변수 목록 구간 `toks[content_start..content_end]` 의 단순 식별자 `name: Type`
+/// 주석을 가시 구간 `[from, to)` 바인딩으로 기록한다(함수·클로저 매개변수 공용).
+#[allow(clippy::too_many_arguments)]
+fn record_param_receiver_bindings(
+    toks: &[RustTok<'_>],
+    content_start: usize,
+    content_end: usize,
+    from: usize,
+    to: usize,
+    type_names: &std::collections::BTreeSet<&str>,
+    generic_params: &[ScopedGenericParam],
+    is_local_qual_ident: &dyn Fn(&str) -> bool,
+    bindings: &mut Vec<ReceiverBinding>,
+) {
+    // 최상위 쉼표로 매개변수 구간을 나눈다.
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = content_start;
+    let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
+    let mut k = content_start;
+    while k <= content_end {
+        if k == content_end {
+            segs.push((seg_start, k));
+            break;
+        }
+        let t = &toks[k];
+        if t.is_punct("(") {
+            p_d += 1;
+        } else if t.is_punct(")") {
+            p_d -= 1;
+        } else if t.is_punct("[") {
+            b_d += 1;
+        } else if t.is_punct("]") {
+            b_d -= 1;
+        } else if t.is_punct("{") {
+            c_d += 1;
+        } else if t.is_punct("}") {
+            c_d -= 1;
+        } else if t.is_punct("<") {
+            a_d += 1;
+        } else if t.is_punct("<<") {
+            a_d += 2;
+        } else if t.is_punct(">") {
+            a_d = (a_d - 1).max(0);
+        } else if t.is_punct(">>") {
+            a_d = (a_d - 2).max(0);
+        } else if t.is_punct(",") && p_d == 0 && b_d == 0 && c_d == 0 && a_d == 0 {
+            segs.push((seg_start, k));
+            seg_start = k + 1;
+        }
+        k += 1;
+    }
+    for (s0, s1) in segs {
+        let mut colon = None;
+        let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
+        for k in s0..s1 {
+            let t = &toks[k];
+            if t.is_punct("(") {
+                p_d += 1;
+            } else if t.is_punct(")") {
+                p_d -= 1;
+            } else if t.is_punct("[") {
+                b_d += 1;
+            } else if t.is_punct("]") {
+                b_d -= 1;
+            } else if t.is_punct("{") {
+                c_d += 1;
+            } else if t.is_punct("}") {
+                c_d -= 1;
+            } else if t.is_punct("<") {
+                a_d += 1;
+            } else if t.is_punct("<<") {
+                a_d += 2;
+            } else if t.is_punct(">") {
+                a_d = (a_d - 1).max(0);
+            } else if t.is_punct(">>") {
+                a_d = (a_d - 2).max(0);
+            } else if t.is_punct(":") && p_d == 0 && b_d == 0 && c_d == 0 && a_d == 0 {
+                colon = Some(k);
+                break;
+            }
+        }
+        let Some(cidx) = colon else { continue };
+        let mut name: Option<&str> = None;
+        let mut simple = true;
+        for t in &toks[s0..cidx] {
+            if t.is_ident("mut") || t.is_ident("ref") || t.is_punct("&") {
+                continue;
+            }
+            if t.kind == RustTokKind::Ident && !is_rust_keyword(t.text) && name.is_none() {
+                name = Some(t.text);
+            } else {
+                simple = false;
+                break;
+            }
+        }
+        if simple {
+            if let Some(nm) = name {
+                let class = classify_rust_type_root(
+                    &toks[cidx + 1..s1],
+                    cidx + 1,
+                    type_names,
+                    generic_params,
+                    is_local_qual_ident,
+                );
+                if class != DotRecvClass::Unknown && from < to {
+                    bindings.push(ReceiverBinding {
+                        name: nm.to_string(),
+                        class,
+                        from,
+                        to,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// 함수 정의 구간 `start..end` 안의 매개변수(중첩 `fn`·클로저 포함)·`let` 명시 타입
+/// 주석을 렉시컬 가시 구간과 함께 모은다(#1120 nb-1).
 fn collect_receiver_type_classes(
     toks: &[RustTok<'_>],
     start: usize,
     end: usize,
     type_names: &std::collections::BTreeSet<&str>,
-    generic_params: &std::collections::BTreeSet<String>,
+    generic_params: &[ScopedGenericParam],
     is_local_qual_ident: &dyn Fn(&str) -> bool,
-) -> std::collections::BTreeMap<String, DotRecvClass> {
-    let mut out: std::collections::BTreeMap<String, DotRecvClass> =
-        std::collections::BTreeMap::new();
-    let record = |out: &mut std::collections::BTreeMap<String, DotRecvClass>,
-                  name: &str,
-                  class: DotRecvClass| {
-        if class == DotRecvClass::Unknown || name.is_empty() {
-            return;
-        }
-        let prev = out.get(name).copied();
-        match prev {
-            Some(p) if p != class => {
-                out.insert(name.to_string(), DotRecvClass::Unknown);
-            }
-            Some(_) => {}
-            None => {
-                out.insert(name.to_string(), class);
-            }
-        }
-    };
-    // 1) 함수 매개변수 `name: Type` 주석.
-    let fn_kw = (start..end).find(|&i| {
-        toks[i].is_ident("fn")
-            && toks.get(i + 1).is_some_and(|t| t.kind == RustTokKind::Ident)
-            && toks.get(i + 2).is_some_and(|t| {
-                t.is_punct("(") || t.is_punct("<") || t.is_punct("<<") || t.is_punct("::")
-            })
-    });
-    if let Some(fkw) = fn_kw {
-        let mut i = fkw + 2;
-        let mut skip_generics = true;
-        while i < end {
-            let t = &toks[i];
-            if skip_generics && (t.is_punct("<") || t.is_punct("<<")) {
-                let mut depth = if t.is_punct("<<") { 2 } else { 1 };
-                i += 1;
-                while i < end && depth > 0 {
-                    if toks[i].is_punct("<") {
-                        depth += 1;
-                    } else if toks[i].is_punct("<<") {
-                        depth += 2;
-                    } else if toks[i].is_punct(">") {
-                        depth -= 1;
-                    } else if toks[i].is_punct(">>") {
-                        depth -= 2;
-                    }
-                    i += 1;
-                }
-                skip_generics = false;
-                continue;
-            }
-            if t.is_punct("(") {
-                break;
-            }
-            if t.is_punct("{") || t.is_punct(";") {
-                i = end;
-                break;
-            }
-            if t.is_punct("::") {
-                skip_generics = false;
-            }
-            i += 1;
-        }
-        if i < end && toks[i].is_punct("(") {
-            let open = i;
-            let mut depth = 0i32;
-            let mut close = None;
-            let mut k = open;
-            while k < end {
-                if toks[k].is_punct("(") {
-                    depth += 1;
-                } else if toks[k].is_punct(")") {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(k);
-                        break;
-                    }
-                }
-                k += 1;
-            }
-            if let Some(cl) = close {
-                let mut segs: Vec<(usize, usize)> = Vec::new();
-                let mut seg_start = open + 1;
-                let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
-                let mut k = open + 1;
-                while k <= cl {
-                    if k == cl {
-                        segs.push((seg_start, k));
-                        break;
-                    }
-                    let t = &toks[k];
-                    if t.is_punct("(") {
-                        p_d += 1;
-                    } else if t.is_punct(")") {
-                        p_d -= 1;
-                    } else if t.is_punct("[") {
-                        b_d += 1;
-                    } else if t.is_punct("]") {
-                        b_d -= 1;
-                    } else if t.is_punct("{") {
-                        c_d += 1;
-                    } else if t.is_punct("}") {
-                        c_d -= 1;
-                    } else if t.is_punct("<") {
-                        a_d += 1;
-                    } else if t.is_punct("<<") {
-                        a_d += 2;
-                    } else if t.is_punct(">") {
-                        a_d = (a_d - 1).max(0);
-                    } else if t.is_punct(">>") {
-                        a_d = (a_d - 2).max(0);
-                    } else if t.is_punct(",") && p_d == 0 && b_d == 0 && c_d == 0 && a_d == 0 {
-                        segs.push((seg_start, k));
-                        seg_start = k + 1;
-                    }
-                    k += 1;
-                }
-                for (s0, s1) in segs {
-                    let mut colon = None;
-                    let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
-                    for k in s0..s1 {
-                        let t = &toks[k];
-                        if t.is_punct("(") {
-                            p_d += 1;
-                        } else if t.is_punct(")") {
-                            p_d -= 1;
-                        } else if t.is_punct("[") {
-                            b_d += 1;
-                        } else if t.is_punct("]") {
-                            b_d -= 1;
-                        } else if t.is_punct("{") {
-                            c_d += 1;
-                        } else if t.is_punct("}") {
-                            c_d -= 1;
-                        } else if t.is_punct("<") {
-                            a_d += 1;
-                        } else if t.is_punct("<<") {
-                            a_d += 2;
-                        } else if t.is_punct(">") {
-                            a_d = (a_d - 1).max(0);
-                        } else if t.is_punct(">>") {
-                            a_d = (a_d - 2).max(0);
-                        } else if t.is_punct(":") && p_d == 0 && b_d == 0 && c_d == 0 && a_d == 0 {
-                            colon = Some(k);
-                            break;
-                        }
-                    }
-                    let Some(cidx) = colon else { continue };
-                    let mut name: Option<&str> = None;
-                    let mut simple = true;
-                    for t in &toks[s0..cidx] {
-                        if t.is_ident("mut") || t.is_ident("ref") || t.is_punct("&") {
-                            continue;
-                        }
-                        if t.kind == RustTokKind::Ident
-                            && !is_rust_keyword(t.text)
-                            && name.is_none()
-                        {
-                            name = Some(t.text);
-                        } else {
-                            simple = false;
-                            break;
-                        }
-                    }
-                    if simple {
-                        if let Some(nm) = name {
-                            let class = classify_rust_type_root(
-                                &toks[cidx + 1..s1],
-                                type_names,
-                                generic_params,
-                                is_local_qual_ident,
-                            );
-                            record(&mut out, nm, class);
-                        }
-                    }
-                }
+) -> ReceiverClasses {
+    let mut out = ReceiverClasses::default();
+
+    // 구간 안 여는 `{` 에 대응하는 닫는 `}` 인덱스.
+    let mut close_of = vec![usize::MAX; end.saturating_sub(start)];
+    let mut close_stack: Vec<usize> = Vec::new();
+    for k in start..end {
+        if toks[k].is_punct("{") {
+            close_stack.push(k);
+        } else if toks[k].is_punct("}") {
+            if let Some(o) = close_stack.pop() {
+                close_of[o - start] = k;
             }
         }
     }
-    // 2) 본문 안 `let name: Type` 주석.
+    let close_brace = |open: usize| -> Option<usize> {
+        if open >= start && open < end {
+            let c = close_of[open - start];
+            if c != usize::MAX {
+                return Some(c);
+            }
+        }
+        None
+    };
+
+    let mut block_stack: Vec<usize> = Vec::new();
     let mut i = start;
     while i < end {
-        if toks[i].is_ident("let") {
+        let t = &toks[i];
+        if t.is_punct("{") {
+            block_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if t.is_punct("}") {
+            block_stack.pop();
+            i += 1;
+            continue;
+        }
+        let cur_block_end = block_stack
+            .last()
+            .and_then(|&o| close_brace(o))
+            .unwrap_or(end);
+
+        // 함수 아이템 `fn name<...>( params ) { body }` — 매개변수는 본문에만 가시다.
+        // 함수 포인터 타입(`fn(u32)`)은 이름이 없어 제외된다.
+        if t.is_ident("fn")
+            && toks.get(i + 1).is_some_and(|n| n.kind == RustTokKind::Ident)
+            && toks.get(i + 2).is_some_and(|n| {
+                n.is_punct("(") || n.is_punct("<") || n.is_punct("<<") || n.is_punct("::")
+            })
+        {
+            let mut j = i + 2;
+            let mut skip_generics = true;
+            let mut param_open = None;
+            while j < end {
+                let tj = &toks[j];
+                if skip_generics && (tj.is_punct("<") || tj.is_punct("<<")) {
+                    let mut depth = if tj.is_punct("<<") { 2 } else { 1 };
+                    j += 1;
+                    while j < end && depth > 0 {
+                        if toks[j].is_punct("<") {
+                            depth += 1;
+                        } else if toks[j].is_punct("<<") {
+                            depth += 2;
+                        } else if toks[j].is_punct(">") {
+                            depth -= 1;
+                        } else if toks[j].is_punct(">>") {
+                            depth -= 2;
+                        }
+                        j += 1;
+                    }
+                    skip_generics = false;
+                    continue;
+                }
+                if tj.is_punct("(") {
+                    param_open = Some(j);
+                    break;
+                }
+                if tj.is_punct("{") || tj.is_punct(";") {
+                    break;
+                }
+                if tj.is_punct("::") {
+                    skip_generics = false;
+                }
+                j += 1;
+            }
+            if let Some(open) = param_open {
+                let mut depth = 0i32;
+                let mut param_close = None;
+                let mut k = open;
+                while k < end {
+                    if toks[k].is_punct("(") {
+                        depth += 1;
+                    } else if toks[k].is_punct(")") {
+                        depth -= 1;
+                        if depth == 0 {
+                            param_close = Some(k);
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                if let Some(cl) = param_close {
+                    if let Some(body_open) = find_fn_body_brace(toks, cl + 1, end) {
+                        if let Some(body_close) = close_brace(body_open) {
+                            out.fn_bodies.push((body_open, body_close));
+                            record_param_receiver_bindings(
+                                toks,
+                                open + 1,
+                                cl,
+                                body_open + 1,
+                                body_close,
+                                type_names,
+                                generic_params,
+                                is_local_qual_ident,
+                                &mut out.bindings,
+                            );
+                        }
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // `let name: Type = ...;` — 바인딩은 문장 종료 뒤부터 둘러싼 블록 끝까지 가시다.
+        if t.is_ident("let") && !is_condition_let_token(toks, i) {
             let mut j = i + 1;
             if j < end && (toks[j].is_ident("mut") || toks[j].is_ident("ref")) {
                 j += 1;
@@ -3368,32 +3543,32 @@ fn collect_receiver_type_classes(
                     let mut k = j + 2;
                     let (mut p_d, mut b_d, mut c_d, mut a_d) = (0i32, 0i32, 0i32, 0i32);
                     while k < end {
-                        let t = &toks[k];
-                        if t.is_punct("(") {
+                        let tk = &toks[k];
+                        if tk.is_punct("(") {
                             p_d += 1;
-                        } else if t.is_punct(")") {
+                        } else if tk.is_punct(")") {
                             p_d -= 1;
-                        } else if t.is_punct("[") {
+                        } else if tk.is_punct("[") {
                             b_d += 1;
-                        } else if t.is_punct("]") {
+                        } else if tk.is_punct("]") {
                             b_d -= 1;
-                        } else if t.is_punct("{") {
+                        } else if tk.is_punct("{") {
                             c_d += 1;
-                        } else if t.is_punct("}") {
+                        } else if tk.is_punct("}") {
                             c_d -= 1;
-                        } else if t.is_punct("<") {
+                        } else if tk.is_punct("<") {
                             a_d += 1;
-                        } else if t.is_punct("<<") {
+                        } else if tk.is_punct("<<") {
                             a_d += 2;
-                        } else if t.is_punct(">") {
+                        } else if tk.is_punct(">") {
                             a_d = (a_d - 1).max(0);
-                        } else if t.is_punct(">>") {
+                        } else if tk.is_punct(">>") {
                             a_d = (a_d - 2).max(0);
                         } else if p_d == 0
                             && b_d == 0
                             && c_d == 0
                             && a_d == 0
-                            && (t.is_punct("=") || t.is_punct(";"))
+                            && (tk.is_punct("=") || tk.is_punct(";"))
                         {
                             break;
                         }
@@ -3401,44 +3576,157 @@ fn collect_receiver_type_classes(
                     }
                     let class = classify_rust_type_root(
                         &toks[j + 2..k],
+                        j + 2,
                         type_names,
                         generic_params,
                         is_local_qual_ident,
                     );
-                    record(&mut out, nm, class);
+                    let stmt_end = find_stmt_semicolon(toks, k, cur_block_end, end);
+                    let from = stmt_end.map(|s| s + 1).unwrap_or(cur_block_end);
+                    if class != DotRecvClass::Unknown && from < cur_block_end {
+                        out.bindings.push(ReceiverBinding {
+                            name: nm.to_string(),
+                            class,
+                            from,
+                            to: cur_block_end,
+                        });
+                    }
                 }
             }
+            i += 1;
+            continue;
         }
+
+        // 클로저 `|name: Type| body` — 매개변수는 클로저 본문에만 가시다(#1120 nb-1).
+        if t.is_punct("|") && is_closure_param_open(toks, i) {
+            let pat_s = i + 1;
+            let mut m = pat_s;
+            let mut d = 0i32;
+            let mut close_bar = None;
+            while m < end {
+                if toks[m].is_punct("(") || toks[m].is_punct("[") || toks[m].is_punct("{") {
+                    d += 1;
+                } else if toks[m].is_punct(")") || toks[m].is_punct("]") || toks[m].is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && toks[m].is_punct("|") {
+                    close_bar = Some(m);
+                    break;
+                } else if d == 0 && toks[m].is_punct(";") {
+                    break;
+                }
+                m += 1;
+            }
+            if let Some(cb) = close_bar {
+                let body_from = cb + 1;
+                let body_to = closure_body_end(toks, body_from, cur_block_end);
+                record_param_receiver_bindings(
+                    toks,
+                    pat_s,
+                    cb,
+                    body_from,
+                    body_to,
+                    type_names,
+                    generic_params,
+                    is_local_qual_ident,
+                    &mut out.bindings,
+                );
+            }
+            i += 1;
+            continue;
+        }
+
         i += 1;
     }
     out
 }
 
-/// 점 호출 메서드 이름 `method_idx` 바로 앞 수신자를 단순 식별자(`self`/`name`)일 때만 타입 주석으로
-/// 분류한다. 필드 체인·호출 결과·인덱스 수신자는 수신 식 타입을 모르므로 `Unknown` 이다.
+/// 점 호출 메서드 이름 `method_idx` 바로 앞 수신자를 단순 식별자(`self`/`name`, 괄호로
+/// 감싼 `(name)` 포함)일 때만, 수신 위치에서 가시한 가장 안쪽 바인딩으로 분류한다.
+/// 필드 체인·호출 결과·인덱스 수신자는 수신 식 타입을 모르므로 `Unknown` 이다.
 fn dot_receiver_class(
     toks: &[RustTok<'_>],
     method_idx: usize,
-    annotations: &std::collections::BTreeMap<String, DotRecvClass>,
+    classes: &ReceiverClasses,
 ) -> DotRecvClass {
     if method_idx < 2 || !toks[method_idx - 1].is_punct(".") {
         return DotRecvClass::Unknown;
     }
-    let recv = &toks[method_idx - 2];
+    let recv_idx = if toks[method_idx - 2].is_punct(")") {
+        // 괄호 수신자 `(e).len()`(#1120 nb-1): 대응 여는 괄호 안이 단순 식별자 하나이고
+        // 그 앞이 호출·매크로·인덱스 결과가 아닐 때만 그 식별자를 수신자로 본다.
+        let mut depth = 0i32;
+        let mut open = None;
+        let mut k = method_idx - 2;
+        loop {
+            if toks[k].is_punct(")") {
+                depth += 1;
+            } else if toks[k].is_punct("(") {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(k);
+                    break;
+                }
+            }
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+        }
+        let Some(open) = open else {
+            return DotRecvClass::Unknown;
+        };
+        if open + 2 != method_idx - 2 {
+            return DotRecvClass::Unknown;
+        }
+        if open > 0 {
+            let prev = &toks[open - 1];
+            let prev_is_callable = (prev.kind == RustTokKind::Ident
+                && !is_rust_keyword(prev.text))
+                || prev.kind == RustTokKind::Literal
+                || matches!(prev.text, ")" | "]" | "?" | "!" | "." | "::");
+            if prev_is_callable {
+                return DotRecvClass::Unknown;
+            }
+        }
+        open + 1
+    } else {
+        if method_idx >= 3
+            && (toks[method_idx - 3].is_punct(".") || toks[method_idx - 3].is_punct("::"))
+        {
+            return DotRecvClass::Unknown;
+        }
+        method_idx - 2
+    };
+    let recv = &toks[recv_idx];
     if recv.is_ident("self") {
         return DotRecvClass::Local;
     }
     if recv.kind != RustTokKind::Ident || is_rust_keyword(recv.text) {
         return DotRecvClass::Unknown;
     }
-    if method_idx >= 3
-        && (toks[method_idx - 3].is_punct(".") || toks[method_idx - 3].is_punct("::"))
-    {
-        return DotRecvClass::Unknown;
-    }
-    annotations
-        .get(recv.text)
-        .copied()
+    // 중첩 `fn` 아이템 안에서는 바깥 바인딩이 캡처되지 않는다.
+    let innermost_fn_open = classes
+        .fn_bodies
+        .iter()
+        .filter(|(o, c)| *o < recv_idx && recv_idx < *c)
+        .map(|(o, _)| *o)
+        .max();
+    classes
+        .bindings
+        .iter()
+        .filter(|b| {
+            b.name == recv.text
+                && recv_idx >= b.from
+                && recv_idx < b.to
+                && innermost_fn_open.is_none_or(|o| b.from > o)
+        })
+        // 가장 늦게 시작하는(가장 안쪽) 바인딩이 이긴다. 동률이면 표식을 남기는
+        // External 을 우선해 과소무효화 방향으로 접지 않는다.
+        .max_by_key(|b| (b.from, b.class == DotRecvClass::External))
+        .map(|b| b.class)
         .unwrap_or(DotRecvClass::Unknown)
 }
 
@@ -3631,7 +3919,7 @@ pub fn extract_fn_normalized(src: &str, names: &[&str]) -> Result<String, String
                 (
                     Vec::new(),
                     std::collections::BTreeSet::new(),
-                    std::collections::BTreeMap::new(),
+                    ReceiverClasses::default(),
                 )
             };
             let mut brace_depth = 0i32;

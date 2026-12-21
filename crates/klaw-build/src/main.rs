@@ -19264,6 +19264,64 @@ fn main() {
             free_out.contains("unresolved:len") && !free_out.contains("helper:fn:len"),
             "external receiver must not pull same-name free fn: {free_out}"
         );
+
+        // #1120 nb-1 잔여 양성: 수신자 분류를 이름 하나로 접으면 소실되던 변형들.
+        // 전부 `helper:fn:len` 포함(과잉무효화 허용)과 `unresolved:len` 공존이 기대값이다.
+        // 입력은 `rustc --edition 2021 --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let scoped_pos_cases: [&str; 6] = [
+            // (a) 매개변수 `e: S` + 내부 블록 `let e: String` 의 `e.len()`.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let a = { let e: String = String::new(); e.len() }; a + e.len() + s.len() }",
+            // (b) 클로저 매개변수 `|e: String|` (바깥 `e: S` 와 공존).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: S) -> usize { let f = |e: String| e.len(); f(String::new()) + e.len() + s.len() }",
+            // (c) 다른 함수의 제네릭 매개변수 이름이 `String` 인 경우의 `e: String` 수신자.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn other<String>(x: String) -> usize { 0 } pub fn main_fn(s: S, e: String) -> usize { s.len() + e.len() }",
+            // (d) 섀도 충돌: 섀도 이전의 명시 외부 호출 표식이 이후 `let e: S` 로 소실되면 안 된다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { let a = e.len(); let e: S = S; a + e.len() + s.len() }",
+            // (e) 분리 스코프에서 `let e: String` 블록과 `let e: S` 블록 공존.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { let a = { let e: String = String::new(); e.len() }; let b = { let e: S = S; e.len() }; a + b + s.len() }",
+            // (f) 괄호 수신자 `(e).len()` (`e: String`).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S, e: String) -> usize { s.len() + (e).len() }",
+        ];
+        for src in scoped_pos_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && out.contains("unresolved:len"),
+                "scoped external receiver must keep unresolved marker: {src}\n{out}"
+            );
+        }
+
+        // #1120 nb-1 음성 대조: 가시 구간 밖 외부 주석·로컬 클로저·impl 제네릭·괄호 로컬
+        // 수신자는 표식을 남기지 않는다(스코프 정밀도).
+        let scoped_neg_cases: [&str; 4] = [
+            // 내부 블록 `let e: String` 은 블록 밖 `e: S` 호출을 오염시키지 않는다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: S) -> usize { { let e: String = String::new(); let _ = e; } e.len() }",
+            // 클로저 매개변수 `|e: S|` 만 호출하고 바깥 `e: String` 은 호출하지 않는다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let f = |e: S| e.len(); let _ = e; f(S) }",
+            // 괄호 로컬 수신자 `(s).len()` (`s: S`).
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(s: S) -> usize { (s).len() }",
+            // 섀도 이후 로컬 호출만 있으면 표식이 없다.
+            "struct S; impl S { fn len(&self) -> usize { 1 } } pub fn main_fn(e: String) -> usize { let _ = e; let e: S = S; e.len() }",
+        ];
+        for src in scoped_neg_cases {
+            let out = buildsig::extract_fn_normalized(src, &["main_fn"]).unwrap();
+            assert!(
+                out.contains("helper:fn:len") && !out.contains("unresolved:len"),
+                "scoped local receiver must resolve without unresolved marker: {src}\n{out}"
+            );
+        }
+        // impl 제네릭 매개변수(`impl<T: Tr>`) 수신자는 정의 스코프 안이라 외부로 오분류하지 않는다.
+        let impl_gen_a = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 1 } } struct G<T>(T); impl<T: Tr> G<T> { pub fn main_fn(&self, t: T) -> usize { t.len() } }";
+        let impl_gen_b = "trait Tr { fn len(&self) -> usize; } struct S; impl Tr for S { fn len(&self) -> usize { 2 } } struct G<T>(T); impl<T: Tr> G<T> { pub fn main_fn(&self, t: T) -> usize { t.len() } }";
+        let impl_gen_out = buildsig::extract_fn_normalized(impl_gen_a, &["main_fn"]).unwrap();
+        assert!(
+            !impl_gen_out.contains("unresolved:len"),
+            "impl generic-param receiver must not be marked unresolved: {impl_gen_out}"
+        );
+        assert_ne!(
+            impl_gen_out,
+            buildsig::extract_fn_normalized(impl_gen_b, &["main_fn"]).unwrap(),
+            "impl generic-param receiver method change must rotate extract"
+        );
     }
 
     #[test]
