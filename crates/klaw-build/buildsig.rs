@@ -5157,38 +5157,6 @@ fn is_known_external_value_path(eff: &[String]) -> bool {
     )
 }
 
-fn targets_are_only_local_pure_types(
-    targets: &[ResolvedAliasHit<'_>],
-    scopes: &RustBlockScopes,
-    defs: &[RustDef],
-) -> bool {
-    if targets.is_empty() {
-        return false;
-    }
-    let is_known_local_mod = |s: &str| -> bool {
-        matches!(s, "Self" | "self" | "super" | "crate")
-            || scopes
-                .mod_block_name
-                .iter()
-                .any(|m| m.as_deref() == Some(s))
-    };
-    targets.iter().all(|(ut, _, _, _)| {
-        // 선행 `::` 별칭은 동명 로컬 타입을 가리키지 않는다(nb1).
-        let rooted_locally = !ut.leading_colon
-            && (ut.qualifier.as_deref().is_none_or(&is_known_local_mod)
-                || ut.roots.first().is_some_and(|r| is_known_local_mod(r)));
-        let mut saw_def = false;
-        let all_pure_type = defs
-            .iter()
-            .filter(|d| d.owner_types.is_empty() && d.owner_traits.is_empty() && d.name == ut.target)
-            .all(|d| {
-                saw_def = true;
-                matches!(d.kind, "trait" | "type" | "enum" | "union") || (d.kind == "struct" && d.has_body)
-            });
-        rooted_locally && saw_def && all_pure_type
-    })
-}
-
 /// 별칭이 값 이름공간을 확실히 바인딩하는지 판정한다(#1125 BLK-1, BLK-1a, #1087 ADV).
 /// 증명되지 않은 별칭은 타입 전용(타입 별칭·중괄호 구조체·모듈)이거나 모호한 것으로 보고
 /// 호출자가 글로브·바깥 스코프 탐색을 계속한다(fail-closed, 과잉무효화 감수).

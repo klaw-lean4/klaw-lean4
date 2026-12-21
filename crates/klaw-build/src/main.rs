@@ -19464,7 +19464,6 @@ fn main() {
             ),
         ];
 
-
         for (label, code) in recv_neg {
             let rs = dir.join(format!("recv_neg_{snippet_idx}.rs"));
             let rmeta = dir.join(format!("librecv_neg_{snippet_idx}.rmeta"));
@@ -19488,8 +19487,6 @@ fn main() {
             );
         }
         // dir_guard Drop removes the temp dir, including on panic unwind.
-
-
     }
 
     #[test]
@@ -20688,11 +20685,32 @@ fn main() {
             "over-visit-cap glob graph must fail closed and retain local same-name candidates"
         );
 
-        // #2846 / #2881 BLK-1: cross-module same-named module aliases must not panic (usize::MAX OOB) in scope_chain_contains.
-        let cross_mod_a = "pub mod other { #[allow(unused_imports)] use std::mem as m; } pub mod cur { use std::mem as m; use m::size_of as h; pub fn run() -> usize { h::<u8>() } } pub fn main_fn() -> usize { cur::run() }";
+        // #2846 / #2881 BLK-1: cross-module same-named module aliases must not panic (usize::MAX OOB) in scope_chain_contains,
+        // and must rotate on actual callee target change while ignoring unrelated module body changes (INV-10 pair).
+        let cross_mod_a = "pub mod other { #[allow(unused_imports)] use std::mem as m; #[allow(dead_code)] pub fn unrelated() -> usize { 1 } } pub mod cur { use std::mem as m; use m::size_of as h; pub fn run() -> usize { h::<u8>() } } pub fn main_fn() -> usize { cur::run() }";
+        let cross_mod_b = "pub mod other { #[allow(unused_imports)] use std::mem as m; #[allow(dead_code)] pub fn unrelated() -> usize { 1 } } pub mod cur { use std::mem as m; use m::size_of as h; pub fn run() -> usize { h::<u16>() } } pub fn main_fn() -> usize { cur::run() }";
+        let cross_mod_c = "pub mod other { #[allow(unused_imports)] use std::mem as m; #[allow(dead_code)] pub fn unrelated() -> usize { 2 } } pub mod cur { use std::mem as m; use m::size_of as h; pub fn run() -> usize { h::<u8>() } } pub fn main_fn() -> usize { cur::run() }";
         assert_valid_rust(snippet_idx, cross_mod_a);
-        snippet_idx += 1;
-        let _ = buildsig::extract_fn_normalized(cross_mod_a, &["main_fn"]).unwrap();
+        assert_valid_rust(snippet_idx + 1, cross_mod_b);
+        assert_valid_rust(snippet_idx + 2, cross_mod_c);
+        snippet_idx += 3;
+        let cross_norm_a = buildsig::extract_fn_normalized(cross_mod_a, &["main_fn"]).unwrap();
+        let cross_norm_b = buildsig::extract_fn_normalized(cross_mod_b, &["main_fn"]).unwrap();
+        let cross_norm_c = buildsig::extract_fn_normalized(cross_mod_c, &["main_fn"]).unwrap();
+        assert!(
+            cross_norm_a.contains("helper:fn:run")
+                && cross_norm_a.contains("h :: < u8 > ( )")
+                && cross_norm_a.contains("unresolved:h"),
+            "#2846 BLK-1: cross_mod_a must keep cur::run and fail closed with unresolved:h: {cross_norm_a}"
+        );
+        assert_ne!(
+            cross_norm_a, cross_norm_b,
+            "#2846 BLK-1: cross_mod_a must rotate when cur::run callee type argument changes"
+        );
+        assert_eq!(
+            cross_norm_a, cross_norm_c,
+            "#2846 BLK-1: cross_mod_a must not rotate when unrelated other::unrelated body changes"
+        );
 
         // #2846 / #2881 BLK-1: sibling-block module alias must not shadow external alias in `scope_chain_contains`.
         let sib_mod_a = "pub mod dead { pub fn size_of() -> u32 { 1 } } pub mod cur { pub fn run() -> u32 { { #[allow(unused_imports)] use crate::dead as m; let _ = m::size_of(); } use std::mem as m; use m::size_of as h; h::<u8>() as u32 } } pub fn main_fn() -> u32 { cur::run() }";
