@@ -1884,13 +1884,39 @@ fn lines(p: &Path) -> R<BufReader<File>> {
 
 /// `BufRead::lines()`처럼 줄 단위로 읽되, 한 줄이 `max` 바이트를 넘으면 오류로 끊는다 (#917).
 /// 무한정 읽으면 손상된 자식 출력 한 줄이 메모리를 끝없이 잡아먹는다.
+/// `read_until`로 줄 전체를 먼저 읽은 뒤 검사하면 개행 없는 거대 줄이 오류 전에
+/// 전량 버퍼링되므로, `fill_buf`/`consume`로 최대 `max + 1` 바이트까지만 소비한다.
+/// 상한 판정은 종결자(`\n`)를 포함한 와이어 바이트 수 기준이다.
 fn read_capped_line<Rd: BufRead>(rd: &mut Rd, max: usize) -> R<Option<String>> {
+    let limit = max.saturating_add(1);
     let mut buf = Vec::new();
-    let n = rd.read_until(b'\n', &mut buf).map_err(e("read_line"))?;
-    if n == 0 {
+    while buf.len() < limit {
+        let avail = match rd.fill_buf() {
+            Ok(avail) => avail,
+            Err(x) if x.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(x) => return Err(format!("read_line: {x}")),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        let room = limit - buf.len();
+        let take = match avail[..avail.len().min(room)]
+            .iter()
+            .position(|b| *b == b'\n')
+        {
+            Some(pos) => pos + 1,
+            None => avail.len().min(room),
+        };
+        buf.extend_from_slice(&avail[..take]);
+        rd.consume(take);
+        if buf.last() == Some(&b'\n') {
+            break;
+        }
+    }
+    if buf.is_empty() {
         return Ok(None);
     }
-    if n > max {
+    if buf.len() > max {
         return Err(format!("줄 길이가 상한 {max} 바이트를 넘습니다"));
     }
     if buf.last() == Some(&b'\n') {
@@ -21094,5 +21120,26 @@ fn main() {
         assert!(read_capped_line(&mut rd, 16).is_err());
         let mut rd = BufReader::new(Cursor::new(b"\xff\n".to_vec()));
         assert!(read_capped_line(&mut rd, 16).is_err());
+        // 음성 대조(소비량 상한): 개행 없는 거대 줄은 상한을 넘긴 지점 근처에서
+        // 읽기가 끊겨야 한다. 줄 전체를 먼저 버퍼링하면 메모리 보호가 성립하지 않는다.
+        let mut cur = Cursor::new(vec![b'x'; 1 << 20]);
+        assert!(read_capped_line(&mut cur, 16).is_err());
+        assert!(
+            cur.position() <= 17,
+            "over-cap line must stop consuming near the cap, consumed {}",
+            cur.position()
+        );
+        // 양성 대조: 작은 청크로 쪼개져 들어와도(CRLF 경계 포함) 줄을 이어 붙이고,
+        // 종결자 포함 정확히 상한 길이인 줄은 허용한다.
+        let mut rd = BufReader::with_capacity(3, Cursor::new(b"ok\r\nsecond\n".to_vec()));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("ok"));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap().as_deref(), Some("second"));
+        assert_eq!(read_capped_line(&mut rd, 16).unwrap(), None);
+        let mut cur = Cursor::new(b"0123456789abcde\nnext\n".to_vec());
+        assert_eq!(
+            read_capped_line(&mut cur, 16).unwrap().as_deref(),
+            Some("0123456789abcde")
+        );
+        assert_eq!(read_capped_line(&mut cur, 16).unwrap().as_deref(), Some("next"));
     }
 }
