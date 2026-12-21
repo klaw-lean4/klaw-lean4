@@ -1103,13 +1103,14 @@ pub struct ParsePackStore {
     /// 버전 규격 디렉터리 이름에서 도출한 기대 의미 버전(토큰). 임의 이름이면 `None`.
     expected_semantic_ver: Option<String>,
     idx_cache: Mutex<HashMap<u8, BucketIndex>>,
-    /// 버전 규격 디렉터리에서 `idx_cache` 엔트리가 결박된, 실제 파일 바이트 전체 SHA-256 검증을
-    /// 통과한 버킷 `file_sha256`(#1104). 오직 검증된 경로만 기록한다: `open_attested_v3_bucket` 은
-    /// 해시 일치 확인 후, `write_bucket_file` 은 방금 계산·기록한 파일 해시로, `put_bucket` 은
-    /// 매니페스트 해시와 실제 바이트 일치(`committed`)를 확인한 뒤 pending-empty 일 때만 기록한다.
+    /// `idx_cache` 엔트리가 결박된, 실제 파일 바이트 전체 SHA-256 검증을 통과한 버킷 `file_sha256`(#1104).
+    /// 오직 검증된 경로만 기록한다: `open_attested_v3_bucket` 은 해시 일치 확인 후, `write_bucket_file` 은
+    /// 방금 계산·기록한 파일 해시로, `put_bucket` 은 매니페스트 해시와 실제 바이트 일치(`committed`)를
+    /// 확인한 뒤 pending-empty 일 때만 기록한다. `put_bucket` 의 `verified_cache` 적중 단축 역시
+    /// `idx_sha_cache[bucket] == mb.file_sha256` 가 일치할 때만 `idx_cache` 를 신뢰한다(다른 라이터 갱신 후
+    /// `get` 으로 `idx_cache` 가 v2 로 바뀐 뒤 v1 바이트·mtime 이 복원되는 flip-back 과소무효화 방지).
     /// `load_index_strict`·`load_index`·`contains_live_bounded` 같은 구조·경계 확인 경로는 절대
-    /// 기록하지 않는다(미검증 인덱스를 기대 해시 아래 결박하면 stale/dead 레코드가 attested `get`
-    /// 에서 반환되는 과소무효화가 생긴다).
+    /// 기록하지 않으며(비버전 `load_index` 가 미검증 인덱스를 적재할 때는 기존 `idx_sha_cache` 결박을 지운다),
     /// 매니페스트의 기대 해시가 바뀌거나 검증이 실패하면 함께 무효화되어 옛 인덱스를 절대 재사용하지 않는다.
     idx_sha_cache: Mutex<HashMap<u8, String>>,
     /// 이미 파일 전체 SHA-256 과 매니페스트 일치가 확인된 버킷의 `(파일 길이, mtime_ns, file_sha256, 해제 검증된 키 집합)`.
@@ -1603,8 +1604,11 @@ impl ParsePackStore {
             }
         }
         let loaded = self.load_index_strict(bucket).unwrap_or_default();
-        if let Ok(mut guard) = self.idx_cache.lock() {
-            guard.insert(bucket, loaded.clone());
+        if let (Ok(mut idx_guard), Ok(mut sha_guard)) =
+            (self.idx_cache.lock(), self.idx_sha_cache.lock())
+        {
+            idx_guard.insert(bucket, loaded.clone());
+            sha_guard.remove(&bucket);
         }
         loaded
     }
@@ -1945,14 +1949,18 @@ impl ParsePackStore {
                             && sha256_hex(pb) == mb.file_sha256
                     });
                 if file_ok {
-                    if let Ok(guard) = self.idx_cache.lock() {
-                        if let Some(idx) = guard.get(&bucket) {
-                            if batch.iter().all(|(sha, raw)| {
-                                idx.live
-                                    .get(sha)
-                                    .is_some_and(|e| e.raw_sha == sha256_bytes(raw))
-                            }) {
-                                return Ok(0);
+                    if let (Ok(idx_guard), Ok(sha_guard)) =
+                        (self.idx_cache.lock(), self.idx_sha_cache.lock())
+                    {
+                        if sha_guard.get(&bucket).is_some_and(|s| s == &mb.file_sha256) {
+                            if let Some(idx) = idx_guard.get(&bucket) {
+                                if batch.iter().all(|(sha, raw)| {
+                                    idx.live
+                                        .get(sha)
+                                        .is_some_and(|e| e.raw_sha == sha256_bytes(raw))
+                                }) {
+                                    return Ok(0);
+                                }
                             }
                         }
                     }
@@ -2083,6 +2091,8 @@ impl ParsePackStore {
                 idx_guard.insert(bucket, idx.clone());
                 if let Some(mb) = &manifest_entry {
                     sha_guard.insert(bucket, mb.file_sha256.clone());
+                } else {
+                    sha_guard.remove(&bucket);
                 }
             }
             if let (Some(mb), Some((len, mtime_ns))) =
@@ -3918,6 +3928,140 @@ mod tests {
             reader2.get(&k).as_deref(),
             Some(payload_new.as_slice()),
             "positive control: attested v2 key still hits after foreign-key window"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inv10_issue1104_blk2_put_bucket_verified_hit_requires_matching_idx_sha_on_flip_back() {
+        let base = mk_tmp("issue1104_blk2_flip_back");
+        let mkkey = |pfx: &str, ch: char| format!("{pfx}{}", ch.to_string().repeat(62));
+
+        let dir = base.join("parse_ctx_v_5656565656565656");
+        let k = mkkey("4e", '1');
+        let k_sib = mkkey("4e", '2');
+        let payload_old = br#"{"id":"OLD_PAYLOAD"}"#.to_vec();
+        let payload_new = br#"{"id":"NEW_PAYLOAD"}"#.to_vec();
+        let payload_sib = br#"{"id":"SIBLING_PAYLOAD"}"#.to_vec();
+
+        // (1) 원래 store 가 OLD/v1 을 기록해 verified_cache 와 idx_cache/idx_sha_cache 를 v1 에 결박한다.
+        let store = ParsePackStore::new(dir.clone());
+        assert_eq!(
+            store
+                .put_batch(&[
+                    (k.clone(), payload_old.clone()),
+                    (k_sib.clone(), payload_sib.clone()),
+                ])
+                .unwrap(),
+            2
+        );
+        let bucket_path = dir.join(bucket_filename(0x4e));
+        let manifest_path = dir.join(MANIFEST_FILE);
+        let v1_bucket_bytes = fs::read(&bucket_path).unwrap();
+        let v1_manifest_bytes = fs::read(&manifest_path).unwrap();
+        let v1_sha = sha256_hex(&v1_bucket_bytes);
+        let v1_mtime = fs::metadata(&bucket_path).unwrap().modified().unwrap();
+        let v1_meta = ParsePackStore::file_meta_key(&bucket_path)
+            .expect("v1 bucket file_meta_key must exist");
+
+        // 음성 대조 1(INV-10): 무변경 attested v1 버킷에 동일 배치를 넣으면 단축이 적중해 무재작성(Ok(0))한다.
+        assert_eq!(
+            store
+                .put_batch(&[(k.clone(), payload_old.clone())])
+                .unwrap(),
+            0,
+            "negative control: unchanged attested bucket must short-circuit with Ok(0)"
+        );
+        assert_eq!(
+            fs::metadata(&bucket_path).unwrap().modified().unwrap(),
+            v1_mtime,
+            "negative control: short-circuit must not rewrite bucket file"
+        );
+
+        // (2) 별도 writer 가 유효하게 NEW/v2 로 갱신하고, 원래 store 의 get 이 v2 를 attestation 하며
+        //     idx_cache/idx_sha_cache 만 v2 로 갱신한다(verified_cache 는 여전히 v1 항목을 보유).
+        assert_eq!(
+            ParsePackStore::new(dir.clone())
+                .put_batch(&[(k.clone(), payload_new.clone())])
+                .unwrap(),
+            1
+        );
+        let v2_sha = sha256_hex(&fs::read(&bucket_path).unwrap());
+        assert_ne!(v1_sha, v2_sha, "fixture: v1 and v2 hashes must differ");
+        assert_eq!(
+            store.get(&k).as_deref(),
+            Some(payload_new.as_slice()),
+            "warm store get must attest v2 and serve NEW"
+        );
+        assert_eq!(
+            store.idx_sha_cache.lock().unwrap().get(&0x4e).map(String::as_str),
+            Some(v2_sha.as_str()),
+            "precondition: idx_sha_cache must now be bound to v2"
+        );
+        {
+            let vg = store.verified_cache.lock().unwrap();
+            let (vl, vm, vsha, vkeys) = vg
+                .get(&0x4e)
+                .expect("precondition: verified_cache must still hold v1 entry");
+            assert_eq!((*vl, *vm), v1_meta);
+            assert_eq!(vsha, &v1_sha);
+            assert!(vkeys.contains(&k));
+        }
+
+        // (3) 버킷+매니페스트를 v1 바이트로 복원하고 버킷 mtime 도 v1 값으로 정확히 보존한다(timestamp-preserving restore).
+        fs::write(&bucket_path, &v1_bucket_bytes).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&bucket_path)
+            .unwrap()
+            .set_modified(v1_mtime)
+            .unwrap();
+        fs::write(&manifest_path, &v1_manifest_bytes).unwrap();
+        assert_eq!(
+            ParsePackStore::file_meta_key(&bucket_path),
+            Some(v1_meta),
+            "precondition: restored v1 bucket must deterministically enter verified_hit"
+        );
+
+        // (4) 양성(INV-04/05, INV-10): put_batch(k, NEW) 는 v2 에 결박된 idx_cache 를 v1 매니페스트에 재사용해
+        //     건너뛰지 않고 반드시 NEW 를 기록(Ok(1))해야 하며, 직후 attested get 은 NEW 를 반환해야 한다.
+        let written = store
+            .put_batch(&[(k.clone(), payload_new.clone())])
+            .unwrap();
+        assert_eq!(
+            written, 1,
+            "flip-back put_batch(NEW) must not false-hit stale verified_cache + v2 idx_cache"
+        );
+        assert_eq!(
+            store.get(&k).as_deref(),
+            Some(payload_new.as_slice()),
+            "attested get after flip-back put_batch(NEW) must serve NEW, never OLD"
+        );
+        assert_eq!(
+            ParsePackStore::new(dir.clone()).get(&k).as_deref(),
+            Some(payload_new.as_slice()),
+            "fresh reader store must also attest and serve NEW"
+        );
+        assert_eq!(
+            store.get(&k_sib).as_deref(),
+            Some(payload_sib.as_slice()),
+            "sibling key in same bucket must remain intact"
+        );
+
+        // (5) 음성 대조 2(INV-10): 복구 기록 이후 해시 결박이 재정렬된 상태에서는 동일 NEW 재기록이 다시 단축된다.
+        let post_fix_mtime = fs::metadata(&bucket_path).unwrap().modified().unwrap();
+        assert_eq!(
+            store
+                .put_batch(&[(k.clone(), payload_new.clone())])
+                .unwrap(),
+            0,
+            "negative control: aligned attested bucket after write must short-circuit with Ok(0)"
+        );
+        assert_eq!(
+            fs::metadata(&bucket_path).unwrap().modified().unwrap(),
+            post_fix_mtime,
+            "negative control: aligned short-circuit must not rewrite bucket file"
         );
 
         let _ = fs::remove_dir_all(&base);
