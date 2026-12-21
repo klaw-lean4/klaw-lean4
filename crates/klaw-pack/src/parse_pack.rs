@@ -60,7 +60,7 @@ pub const COMPACT_DEAD_RATIO: f64 = 0.30;
 pub const MAX_COMP_RECORD_BYTES: u32 = 288 * 1024 * 1024;
 pub const MAX_DECOMP_RECORD_BYTES: u64 = 256 * 1024 * 1024;
 pub const MANIFEST_FILE: &str = "_manifest.json";
-pub const MANIFEST_SCHEMA: u32 = 2;
+pub const MANIFEST_SCHEMA: u32 = 3;
 
 /// KPK3 파일 헤더: [magic 4][fmt_ver 1][codec 1][level i8 1][flags 1][chunk_size u32][header_crc32 u32]
 pub const PACK_HDR_LEN: usize = 16;
@@ -994,17 +994,57 @@ struct ManifestBucket {
     file_sha256: String,
 }
 
+/// Pack 디렉터리 이름에서 기대 의미 버전(16자리 소문자 16진수)을 도출한다.
+/// `parse_ctx_v_<ctx_ver>` · `parse_raw_v_<pver>` · `parse_raw_doc_<doc16>_v_<pver>`
+/// 규격 디렉터리만 버전 바인딩 대상이며, 그 밖의 이름(테스트 임시 디렉터리 등)은 `None` 이다.
+fn expected_pack_semantic_ver(root: &Path) -> Option<String> {
+    fn is_lower_hex16(s: &str) -> bool {
+        s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    let name = root.file_name()?.to_str()?;
+    if let Some(v) = name.strip_prefix("parse_ctx_v_") {
+        return is_lower_hex16(v).then(|| v.to_string());
+    }
+    if let Some(v) = name.strip_prefix("parse_raw_v_") {
+        return is_lower_hex16(v).then(|| v.to_string());
+    }
+    if let Some(rest) = name.strip_prefix("parse_raw_doc_") {
+        if let Some((doc, v)) = rest.split_once("_v_") {
+            if is_lower_hex16(doc) && is_lower_hex16(v) {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 매니페스트 상태 판정.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestState {
+    /// 파일 부재·읽기 실패·JSON 손상·스키마 불일치(비버전 디렉터리). 크래시 복구 salvage 대상.
+    MissingOrCorrupt,
+    /// 스키마·의미 버전이 기대와 일치한다.
+    Valid,
+    /// 파싱은 되지만 의미 버전(또는 버전 디렉터리의 옛 스키마)이 기대와 다르다.
+    /// 다른 의미 버전의 기록이므로 읽기에서 제외하고 절대 salvage 하지 않는다.
+    Foreign,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PackManifest {
     #[serde(default)]
     schema: u32,
+    /// 이 Pack 디렉터리의 AST 의미 버전(디렉터리 이름의 16자리 소문자 16진수 토큰).
+    /// 의미 버전을 모르는 임의 이름 디렉터리(테스트 등)에서는 빈 문자열이다.
+    #[serde(default)]
+    semantic_ver: String,
     #[serde(default)]
     buckets: BTreeMap<String, ManifestBucket>,
 }
 
 impl PackManifest {
-    fn new() -> Self {
-        Self { schema: MANIFEST_SCHEMA, buckets: BTreeMap::new() }
+    fn new(semantic_ver: String) -> Self {
+        Self { schema: MANIFEST_SCHEMA, semantic_ver, buckets: BTreeMap::new() }
     }
 
     fn encode(&self) -> Result<Vec<u8>, String> {
@@ -1018,6 +1058,8 @@ impl PackManifest {
 pub struct ParsePackStore {
     root: PathBuf,
     read_only: bool,
+    /// 버전 규격 디렉터리 이름에서 도출한 기대 의미 버전(토큰). 임의 이름이면 `None`.
+    expected_semantic_ver: Option<String>,
     idx_cache: Mutex<HashMap<u8, BucketIndex>>,
     /// 검증 완료 버킷의 (파일 길이, mtime_ns, 파일 SHA-256). 메타가 같고
     /// 이미 파일 전체 SHA-256 과 매니페스트 일치가 확인된 버킷의 `(파일 길이, mtime_ns, file_sha256, 해제 검증된 키 집합)`.
@@ -1039,9 +1081,11 @@ impl ParsePackStore {
     }
 
     pub fn new_with_mode(root: PathBuf, read_only: bool) -> Self {
+        let expected_semantic_ver = expected_pack_semantic_ver(&root);
         Self {
             root,
             read_only,
+            expected_semantic_ver,
             idx_cache: Mutex::new(HashMap::new()),
             verified_cache: Mutex::new(HashMap::new()),
         }
@@ -1064,26 +1108,77 @@ impl ParsePackStore {
         self.root.join(MANIFEST_FILE)
     }
 
-    fn read_manifest(&self) -> PackManifest {
+    fn fresh_manifest(&self) -> PackManifest {
+        PackManifest::new(self.expected_semantic_ver.clone().unwrap_or_default())
+    }
+
+    /// 매니페스트를 읽어 스키마·의미 버전을 판정한다.
+    /// 스키마·의미 버전이 다르면 `Foreign` 을 돌려주어 읽기에서 제외하고 salvage 도 금지한다.
+    fn manifest_state(&self) -> (ManifestState, PackManifest) {
         let p = self.manifest_path();
         let bytes = match fs::read(&p) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PackManifest::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (ManifestState::MissingOrCorrupt, PackManifest::default());
+            }
             Err(e) => {
                 eprintln!("[주의] parse_pack 매니페스트 읽기 실패 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
-                return PackManifest::default();
+                return (ManifestState::MissingOrCorrupt, PackManifest::default());
             }
         };
         match serde_json::from_slice::<PackManifest>(&bytes) {
-            Ok(m) if m.schema == MANIFEST_SCHEMA => m,
-            Ok(m) => {
-                eprintln!("[주의] parse_pack 매니페스트 스키마 불일치 ({}: {}) — 완료 버킷으로 인정하지 않습니다", p.display(), m.schema);
-                PackManifest::default()
+            Ok(m) if m.schema != MANIFEST_SCHEMA => {
+                if self.expected_semantic_ver.is_some() {
+                    eprintln!(
+                        "[주의] parse_pack 매니페스트 스키마 구버전 ({}: {}) — 다른 의미 버전 Pack 으로 간주해 폐기합니다",
+                        p.display(), m.schema
+                    );
+                    (ManifestState::Foreign, PackManifest::default())
+                } else {
+                    eprintln!("[주의] parse_pack 매니페스트 스키마 불일치 ({}: {}) — 완료 버킷으로 인정하지 않습니다", p.display(), m.schema);
+                    (ManifestState::MissingOrCorrupt, PackManifest::default())
+                }
             }
+            Ok(m) => match &self.expected_semantic_ver {
+                Some(expected) if &m.semantic_ver != expected => {
+                    eprintln!(
+                        "[주의] parse_pack 매니페스트 의미 버전 불일치 ({}: {:?} != {:?}) — 다른 버전 Pack 을 사용하지 않습니다",
+                        p.display(), m.semantic_ver, expected
+                    );
+                    (ManifestState::Foreign, PackManifest::default())
+                }
+                _ => (ManifestState::Valid, m),
+            },
             Err(e) => {
                 eprintln!("[주의] parse_pack 매니페스트 손상 ({}): {e} — 완료 버킷으로 인정하지 않습니다", p.display());
-                PackManifest::default()
+                (ManifestState::MissingOrCorrupt, PackManifest::default())
             }
+        }
+    }
+
+    /// 다른 의미 버전의 Pack 으로 판명된 디렉터리의 버킷 파일을 제거한다.
+    /// `_manifest.json` 은 새 매니페스트로 원자 교체될 때까지 외부 버전 표식으로 남겨 둔다.
+    fn purge_foreign_buckets(&self) {
+        let rd = match fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(_) => return,
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            let is_bucket = (name.len() == 8 && name.starts_with('b') && name.ends_with(".pack")
+                && name.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit()))
+                || (name.len() == 7 && name.starts_with('b') && name.ends_with(".idx")
+                    && name.as_bytes()[1..3].iter().all(|b| b.is_ascii_hexdigit()));
+            if is_bucket {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        if let Ok(mut g) = self.idx_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.verified_cache.lock() {
+            g.clear();
         }
     }
 
@@ -1096,21 +1191,24 @@ impl ParsePackStore {
         }
         // 디스크의 현재 매니페스트를 다시 읽어 병합한다. 스냅샷으로 덮으면 다른
         // 프로세스/배치가 완료한 버킷 기록이 증발한다.
-        let mut disk = self.read_manifest();
-        disk.schema = MANIFEST_SCHEMA;
+        let (state, mut disk) = self.manifest_state();
+        let mp = self.manifest_path();
+        if state != ManifestState::Valid {
+            // 손상·구버전·외부 의미 버전 매니페스트를 덮기 전에 증거로 보존한다.
+            if let Ok(existing) = fs::read(&mp) {
+                let aside = mp.with_extension(format!("json.stale-{}", &sha256_hex(&existing)[..12]));
+                let _ = fs::rename(&mp, &aside);
+                eprintln!("[주의] 유효하지 않은 parse_pack 매니페스트를 {} 로 보존하고 재작성합니다", aside.display());
+            }
+            disk = self.fresh_manifest();
+        } else {
+            disk.schema = MANIFEST_SCHEMA;
+            if let Some(expected) = &self.expected_semantic_ver {
+                disk.semantic_ver = expected.clone();
+            }
+        }
         for (k, v) in updates {
             disk.buckets.insert(k.clone(), v.clone());
-        }
-        // 손상 매니페스트를 덮기 전에 증거로 보존한다(완료 기록 증발을 침묵시키지 않음).
-        let mp = self.manifest_path();
-        if let Ok(existing) = fs::read(&mp) {
-            let parseable = serde_json::from_slice::<PackManifest>(&existing)
-                .is_ok_and(|m| m.schema == MANIFEST_SCHEMA);
-            if !parseable {
-                let aside = mp.with_extension(format!("json.corrupt-{}", &sha256_hex(&existing)[..12]));
-                let _ = fs::rename(&mp, &aside);
-                eprintln!("[주의] 손상 parse_pack 매니페스트를 {} 로 보존하고 재작성합니다", aside.display());
-            }
         }
         let bytes = disk.encode()?;
         atomic_write(&mp, &bytes)
@@ -1137,6 +1235,10 @@ impl ParsePackStore {
     }
 
     fn load_index_strict(&self, bucket: u8) -> Option<BucketIndex> {
+        // 의미 버전 디렉터리는 매니페스트가 현재 스키마·의미 버전과 일치할 때만 레코드를 읽는다.
+        if self.expected_semantic_ver.is_some() && self.manifest_state().0 != ManifestState::Valid {
+            return None;
+        }
         let bpath = self.bucket_path(bucket);
         let mut f = match File::open(&bpath) {
             Ok(f) => f,
@@ -1363,9 +1465,6 @@ impl ParsePackStore {
         if entries.is_empty() {
             return Ok(0);
         }
-        fs::create_dir_all(&self.root)
-            .map_err(|e| format!("parse_pack 디렉터리 생성 실패 ({}): {e}", self.root.display()))?;
-
         let mut by_bucket: BTreeMap<u8, Vec<(String, &[u8])>> = BTreeMap::new();
         for (sha, raw) in entries {
             let norm_sha = parse_valid_sha64(sha)
@@ -1374,7 +1473,13 @@ impl ParsePackStore {
                 .ok_or_else(|| format!("parse_pack: 버킷 계산 실패 ({sha:?})"))?;
             by_bucket.entry(b).or_default().push((norm_sha, raw.as_slice()));
         }
-        let initial_manifest = self.read_manifest();
+        // 다른 의미 버전의 매니페스트가 남아 있으면 옛 버킷은 절대 salvage 하지 않고 폐기한다.
+        let (manifest_state, initial_manifest) = self.manifest_state();
+        if manifest_state == ManifestState::Foreign {
+            self.purge_foreign_buckets();
+        }
+        fs::create_dir_all(&self.root)
+            .map_err(|e| format!("parse_pack 디렉터리 생성 실패 ({}): {e}", self.root.display()))?;
         let updates = Mutex::new(ManifestBatchUpdates::default());
         let buckets: Vec<(u8, Vec<(String, &[u8])>)> = by_bucket.into_iter().collect();
         let results: Vec<Result<usize, String>> = buckets
@@ -2796,6 +2901,68 @@ mod tests {
         assert_eq!(reader.get(&k2_bad).as_deref(), Some(v2.as_slice()));
         assert_eq!(reader.get(&k4_new).as_deref(), Some(v4.as_slice()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue1101_manifest_semantic_ver_binding_foreign_purge_and_old_schema_reject() {
+        let base = mk_tmp("semver_binding");
+        let v1 = "1111111111111111";
+        let v2 = "2222222222222222";
+        let v3 = "3333333333333333";
+        let dir_v1 = base.join(format!("parse_ctx_v_{v1}"));
+        let dir_v2 = base.join(format!("parse_ctx_v_{v2}"));
+        let dir_v3 = base.join(format!("parse_ctx_v_{v3}"));
+        let k1 = format!("4a{}", "1".repeat(62));
+        let k2 = format!("4a{}", "2".repeat(62));
+        let b1 = br#"{"id":"v1-a"}"#.to_vec();
+        let b2 = br#"{"id":"v1-b"}"#.to_vec();
+
+        // 양성: 버전 규격 디렉터리는 semantic_ver 를 기록하고 일치할 때만 읽힌다.
+        let s1 = ParsePackStore::new(dir_v1.clone());
+        assert_eq!(s1.put_batch(&[(k1.clone(), b1.clone()), (k2.clone(), b2.clone())]).unwrap(), 2);
+        let m1: Value = serde_json::from_slice(&fs::read(dir_v1.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(m1["schema"], json!(MANIFEST_SCHEMA));
+        assert_eq!(m1["semantic_ver"], json!(v1));
+        assert_eq!(s1.get(&k1).as_deref(), Some(b1.as_slice()));
+
+        // 음성: 의미 버전이 다른 디렉터리로 복사된 Pack 은 절대 히트하지 않고, put 시 옛 기록을 salvage 하지 않는다.
+        fs::create_dir_all(&dir_v2).unwrap();
+        for ent in fs::read_dir(&dir_v1).unwrap().flatten() {
+            fs::copy(ent.path(), dir_v2.join(ent.file_name())).unwrap();
+        }
+        let s2 = ParsePackStore::new(dir_v2.clone());
+        assert!(s2.get(&k1).is_none(), "foreign semantic_ver manifest must miss under {v2}");
+        let new_b1 = br#"{"id":"v2-a"}"#.to_vec();
+        assert_eq!(s2.put_batch(&[(k1.clone(), new_b1.clone())]).unwrap(), 1);
+        let m2: Value = serde_json::from_slice(&fs::read(dir_v2.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(m2["semantic_ver"], json!(v2));
+        assert_eq!(s2.get(&k1).as_deref(), Some(new_b1.as_slice()));
+        assert!(s2.get(&k2).is_none(), "untouched foreign bucket record must not survive under {v2}");
+
+        // 음성: 옛 스키마(의미 버전 없음) 매니페스트는 버전 디렉터리에서 다른 의미 버전으로 간주해 거부한다.
+        fs::create_dir_all(&dir_v3).unwrap();
+        for ent in fs::read_dir(&dir_v1).unwrap().flatten() {
+            let name = ent.file_name();
+            if name != MANIFEST_FILE {
+                fs::copy(ent.path(), dir_v3.join(&name)).unwrap();
+            }
+        }
+        let mut old_manifest = m1.clone();
+        old_manifest["schema"] = json!(2);
+        old_manifest.as_object_mut().unwrap().remove("semantic_ver");
+        fs::write(dir_v3.join(MANIFEST_FILE), serde_json::to_vec(&old_manifest).unwrap()).unwrap();
+        let s3 = ParsePackStore::new(dir_v3.clone());
+        assert!(s3.get(&k1).is_none(), "old schema manifest without semantic_ver must be rejected in versioned dir");
+
+        // 양성(대조): 버전 규격이 아닌 임의 이름 디렉터리는 기존처럼 동작한다.
+        let custom = base.join("custom_pack");
+        let sc = ParsePackStore::new(custom.clone());
+        assert_eq!(sc.put_batch(&[(k1.clone(), b1.clone())]).unwrap(), 1);
+        let mc: Value = serde_json::from_slice(&fs::read(custom.join(MANIFEST_FILE)).unwrap()).unwrap();
+        assert_eq!(mc["semantic_ver"], json!(""));
+        assert_eq!(sc.get(&k1).as_deref(), Some(b1.as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
 }
