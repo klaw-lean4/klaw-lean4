@@ -2233,13 +2233,14 @@ struct RustUseIndex {
     /// `[pub] extern crate foo [as bar];` 로 extern prelude 에 등록된 이름 집합
     /// (선행 `::name::...` 재결박 판별용, #1143 이식). `extern crate self as name;` 도 포함한다.
     extern_crate_bindings: std::collections::BTreeSet<String>,
-    /// `extern crate self as name;` 로 현재 크레이트 루트에 재결박된 이름 집합(#1143 BLK-1).
+    /// `extern crate self as name;` 로 크레이트 루트(`usize::MAX`) extern prelude 에 재결박된 이름과
+    /// 전체 선언의 `#[cfg]` 게이트 여부(`false` = 비게이트 선언 존재, `true` = 전부 cfg 게이트, #1143 BLK-1).
     /// 이 이름으로 시작하는 선행 `::` 경로만 `crate` 기준 경로로 리베이스한다. 진짜 외부 crate
     /// 바인딩(`extern crate std;`, `extern crate foo as bar;`)은 리베이스하지 않고 보존한다.
-    extern_crate_self_bindings: std::collections::BTreeSet<String>,
-    /// Self 재결박의 선언 스코프·가시성. 비선행 `::` 경로의 임의 세그먼트와 재수출 경로에서
-    /// 해당 이름이 실제 바인딩 지점에 도달하는지 판정한다(#1151 BLK-1/2).
-    extern_crate_self_rebindings: Vec<(usize, RustVis, String)>,
+    extern_crate_self_bindings: BTreeMap<String, bool>,
+    /// Self 재결박의 선언 스코프·가시성·이름·cfg 게이트 여부. 모듈 스코프 탐색과 글로브 재수출·글로브
+    /// 임포트 경로에서 크레이트 루트(`usize::MAX`) 모듈 후보로 해석한다(#1151 BLK-1).
+    extern_crate_self_rebindings: Vec<(usize, RustVis, String, bool)>,
     /// 모듈·블록 아이템/문장 경계 매크로 호출 목록(#1143 이식).
     item_macro_calls: Vec<ItemMacroCall>,
     /// 로컬 `macro_rules!` 정의 본문 요약(매크로 이름별 합집합, #1143 이식).
@@ -4188,7 +4189,9 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                 let vis = extract_item_vis(toks, start, i);
                 if toks.get(i + 3).is_some_and(|t| t.is_punct(";")) {
                     let bname = toks[i + 2].name().to_string();
-                    out.extern_crate_bindings.insert(bname.clone());
+                    if scope == usize::MAX && !item_is_cfg_empty_any(toks, i) {
+                        out.extern_crate_bindings.insert(bname.clone());
+                    }
                     out.non_value_bindings.push((scope, vis, bname));
                     i += 4;
                     continue;
@@ -4198,18 +4201,29 @@ fn index_rust_uses_with_env(toks: &[RustTok<'_>], parent_env: &ParentCrateEnv) -
                 {
                     if toks[i + 4].text != "_" {
                         let bname = toks[i + 4].name().to_string();
-                        out.extern_crate_bindings.insert(bname.clone());
+                        let cfg_empty_any = item_is_cfg_empty_any(toks, i);
+                        if scope == usize::MAX && !cfg_empty_any {
+                            out.extern_crate_bindings.insert(bname.clone());
+                        }
                         // `extern crate self as name;` 만 현재 크레이트 루트로 리베이스되는
                         // 재결박이다. `extern crate foo as bar;` 는 진짜 외부 crate 바인딩이다(#1143 BLK-1).
-                        if toks[i + 2].is_ident("self") && !item_is_cfg_empty_any(toks, i) {
-                            // `::name::...` 는 Rust 2021 에서 크레이트 루트 extern prelude 만 참조한다.
-                            // 모듈 내부 선언은 선행 `::` 경로를 재결박하지 않으며 `#[cfg(any())]` 는 상시 비활성이다
-                            // (#1151 validNB-1). 일반 `#[cfg(...)]` 는 평가 불가하므로 과소무효화 0 을 위해 유지한다.
+                        if toks[i + 2].is_ident("self") && !cfg_empty_any {
+                            let cfg_gated = item_is_cfg_gated(toks, i);
+                            // `::name::...` 및 하위 모듈 extern prelude 폴백은 Rust 2021 에서 크레이트 루트 선언만 참조한다.
+                            // 모듈 내부 선언은 extern prelude 에 들어가지 않으며 `#[cfg(any())]` 는 상시 비활성이다
+                            // (#1151 validNB-1). 일반 `#[cfg(...)]` 는 평가 불가하므로 불확실 플래그와 함께 유지한다.
                             if scope == usize::MAX {
-                                out.extern_crate_self_bindings.insert(bname.clone());
+                                out.extern_crate_self_bindings
+                                    .entry(bname.clone())
+                                    .and_modify(|prev_cfg| *prev_cfg &= cfg_gated)
+                                    .or_insert(cfg_gated);
                             }
-                            out.extern_crate_self_rebindings
-                                .push((scope, vis, bname.clone()));
+                            out.extern_crate_self_rebindings.push((
+                                scope,
+                                vis,
+                                bname.clone(),
+                                cfg_gated,
+                            ));
                         }
                         out.non_value_bindings.push((scope, vis, bname));
                     }
@@ -4900,6 +4914,19 @@ fn resolve_child_mod_in_scope(
                 }
             }
         }
+        // `extern crate self as name;` 바인딩은 선언 스코프에서 크레이트 루트(`usize::MAX`)를
+        // 가리키는 명시 모듈 후보이며, 글로브 재수출(`pub use a::*;`, `pub use crate::*;`)로
+        // 도달한 스코프에서도 동일하게 해소된다(#1151 BLK-1).
+        for (binding_scope, vis, binding_name, rebind_cfg_gated) in
+            &use_index.extern_crate_self_rebindings
+        {
+            if *binding_scope == cur
+                && binding_name == seg
+                && vis_may_expose(*vis, scopes, cur_decl_mod, viewer_mod)
+            {
+                found.push((usize::MAX, cur_uncertain || *rebind_cfg_gated));
+            }
+        }
         // 명시 후보가 확정적이면 글로브 재수출은 가려지므로 더 펼치지 않는다.
         // 명시 후보가 없거나 cfg 불확실하면 글로브 쪽 후보도 합집합에 넣는다.
         if found.iter().any(|(_, uncertain)| !uncertain) {
@@ -5016,6 +5043,72 @@ fn resolve_inline_mod_path_inner(
                     for (m, uncertain) in res {
                         resolved.push((m, *cur_uncertain || uncertain));
                     }
+                }
+            }
+            // 하위 모듈(`viewer_mod != usize::MAX`)의 상대 경로 첫 세그먼트가 로컬 렉시컬 스코프 및
+            // 현재 모듈 글로브에서 확정적으로 가려지지 않았으면 크레이트 루트 extern prelude 의
+            // `extern crate self as name;` 재결박으로 폴백한다(#1151 BLK-1).
+            if at_origin_scope
+                && viewer_mod != usize::MAX
+                && !resolved.iter().any(|(_, uncertain)| !uncertain)
+            {
+                if let Some(&root_self_cfg) = use_index.extern_crate_self_bindings.get(seg) {
+                    let vis_scopes = collect_visible_lexical_scopes(scopes, origin_scope);
+                    let mut may_be_shadowed = !resolved.is_empty();
+                    for sc in vis_scopes {
+                        let sc_mod = scope_mod(scopes, sc);
+                        if macro_scope_may_bind(use_index, sc, seg)
+                            || use_index.non_value_bindings.iter().any(|(bs, bvis, bname)| {
+                                *bs == sc
+                                    && *bs != usize::MAX
+                                    && bname == seg
+                                    && vis_may_expose(*bvis, scopes, sc_mod, viewer_mod)
+                            })
+                            || use_index.aliases.get(seg).is_some_and(|cands| {
+                                cands.iter().any(|cand| {
+                                    cand.scope == sc
+                                        && vis_may_expose(cand.vis, scopes, sc_mod, viewer_mod)
+                                })
+                            })
+                        {
+                            may_be_shadowed = true;
+                            break;
+                        }
+                        for g in &use_index.scoped_globs {
+                            if g.scope == sc
+                                && vis_may_expose(g.vis, scopes, sc_mod, viewer_mod)
+                            {
+                                let rebased = rebase_extern_self_path(
+                                    scopes,
+                                    use_index,
+                                    g.scope,
+                                    g.leading_colon,
+                                    &g.path,
+                                );
+                                if g.leading_colon && rebased.is_none() {
+                                    may_be_shadowed = true;
+                                    break;
+                                }
+                                let (gms, g_trunc) = resolve_inline_mod_path_inner(
+                                    scopes,
+                                    use_index,
+                                    g.scope,
+                                    rebased.as_deref().unwrap_or(&g.path),
+                                    active_alias_ptrs,
+                                    active_mod_lookups,
+                                );
+                                truncated |= g_trunc;
+                                if gms.is_empty() || gms.iter().any(|(_, u)| *u) {
+                                    may_be_shadowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if may_be_shadowed {
+                            break;
+                        }
+                    }
+                    resolved.push((usize::MAX, root_self_cfg || may_be_shadowed));
                 }
             }
             if resolved.is_empty() {
@@ -5147,129 +5240,28 @@ fn first_seg_may_be_locally_shadowed(
     false
 }
 
-/// `extern crate self as name;` 재결박 경로를 현재 크레이트 루트 기준으로 리베이스한다.
-/// 선행 `::` 는 extern-prelude 첫 세그먼트만, 그 밖에는 선언 모듈 경로의 중간 세그먼트도 판정한다
-/// (예: `crate::inner::myroot::sub` 에서 `inner` 의 `pub extern crate self as myroot;`, #1151 BLK-1/2).
-/// `crate` 접두는 `resolve_inline_mod_path_inner` 가 크레이트 루트(`usize::MAX`)로 해소하며,
-/// 첫 세그먼트에 블록 로컬 별칭 후보를 적용하지 않게 한다. 진짜 외부 crate 바인딩
-/// (`extern crate std;`, `extern crate foo as bar;` 등)은 리베이스하지 않는다.
-fn lexical_scope_shadows_extern_self_alias_head(
-    scopes: &RustBlockScopes,
-    use_index: &RustUseIndex,
-    scope: usize,
-    alias_name: &str,
-) -> bool {
-    let viewer_mod = scope_mod(scopes, scope);
-    use_index
-        .aliases
-        .get(alias_name)
-        .is_some_and(|cands| {
-            cands.iter().any(|cand| {
-                cand.scope == scope
-                    && vis_may_expose(cand.vis, scopes, viewer_mod, viewer_mod)
-            })
-        })
-        || use_index.non_value_bindings.iter().any(|(decl_scope, vis, name)| {
-            *decl_scope == scope
-                && name == alias_name
-                && vis_may_expose(*vis, scopes, viewer_mod, viewer_mod)
-        })
-        || scopes
-            .mod_block_name
-            .iter()
-            .enumerate()
-            .any(|(open_i, name)| {
-                name.as_deref() == Some(alias_name)
-                    && scopes.enclosing_block[open_i] == scope
-                    && vis_may_expose(
-                        scopes.mod_block_vis[open_i],
-                        scopes,
-                        viewer_mod,
-                        viewer_mod,
-                    )
-            })
-}
-
-/// A bare self-alias path can be shadowed by a more-local item/import. Check
-/// lexical declarations directly rather than recursively resolving the same path.
-fn bare_extern_self_alias_reaches_binding(
-    scopes: &RustBlockScopes,
-    use_index: &RustUseIndex,
-    origin_scope: usize,
-    binding_scope: usize,
-    alias_name: &str,
-) -> bool {
-    let lexical_scopes = collect_visible_lexical_scopes(scopes, origin_scope);
-    if !lexical_scopes.contains(&binding_scope)
-        && !scope_chain_contains(scopes, origin_scope, binding_scope)
-    {
-        return false;
-    }
-    for scope in lexical_scopes {
-        if scope == binding_scope {
-            return true;
-        }
-        if lexical_scope_shadows_extern_self_alias_head(scopes, use_index, scope, alias_name) {
-            return false;
-        }
-    }
-    scope_chain_contains(scopes, origin_scope, binding_scope)
-}
-
+/// 선행 `::` 경로의 첫 세그먼트가 크레이트 루트 `extern crate self as name;` 재결박이면
+/// `crate` 기준 경로로 리베이스한다(#1143 BLK-1, #1151 validNB-1).
+/// 비선행 `::` 경로의 `extern crate self` 재결박(글로브 재수출·글로브 임포트·중첩 모듈 포함)은
+/// `resolve_child_mod_in_scope` 와 `resolve_inline_mod_path_inner` 가 스코프·가시성·글로브 차폐를
+/// 보존하며 직접 `usize::MAX` 로 해소한다(#1151 BLK-1).
 fn rebase_extern_self_path(
-    scopes: &RustBlockScopes,
+    _scopes: &RustBlockScopes,
     use_index: &RustUseIndex,
-    origin_scope: usize,
+    _origin_scope: usize,
     leading_colon: bool,
     segs: &[String],
 ) -> Option<Vec<String>> {
-    if segs.is_empty() {
+    if !leading_colon || segs.is_empty() {
         return None;
     }
-    if leading_colon {
-        if !use_index.extern_crate_self_bindings.contains(&segs[0]) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(segs.len());
-        out.push("crate".to_string());
-        out.extend(segs[1..].iter().cloned());
-        return Some(out);
+    if !use_index.extern_crate_self_bindings.contains_key(&segs[0]) {
+        return None;
     }
-
-    for (alias_idx, alias_name) in segs.iter().enumerate() {
-        for (binding_scope, vis, binding_name) in &use_index.extern_crate_self_rebindings {
-            if binding_name != alias_name
-                || !vis_may_expose(
-                    *vis,
-                    scopes,
-                    scope_mod(scopes, *binding_scope),
-                    scope_mod(scopes, origin_scope),
-                )
-            {
-                continue;
-            }
-            let reaches_binding = if alias_idx == 0 {
-                bare_extern_self_alias_reaches_binding(
-                    scopes,
-                    use_index,
-                    origin_scope,
-                    *binding_scope,
-                    alias_name,
-                )
-            } else {
-                let prefix_mods =
-                    resolve_inline_mod_path(scopes, use_index, origin_scope, &segs[..alias_idx]).0;
-                prefix_mods.iter().any(|(prefix_mod, _)| prefix_mod == binding_scope)
-            };
-            if reaches_binding {
-                let mut out = Vec::with_capacity(segs.len() - alias_idx);
-                out.push("crate".to_string());
-                out.extend(segs[alias_idx + 1..].iter().cloned());
-                return Some(out);
-            }
-        }
-    }
-    None
+    let mut out = Vec::with_capacity(segs.len());
+    out.push("crate".to_string());
+    out.extend(segs[1..].iter().cloned());
+    Some(out)
 }
 
 /// 선행 `::` 경로의 첫 세그먼트가 `extern crate` 바인딩(`self` 재결박 포함)인지 판정한다.
@@ -5387,6 +5379,9 @@ fn alias_definitely_binds_value(
                 return false;
             }
             return is_known_external_value_path(eff);
+        }
+        if use_index.extern_crate_self_bindings.get(&ut.roots[0]) == Some(&true) {
+            return false;
         }
     }
     let viewer_mod = scope_mod(scopes, ut.scope);
@@ -5901,19 +5896,32 @@ fn resolve_item_in_inline_mod<'a>(
             let next_uncertain = path_uncertain || matches!(g_access, VisAccess::Uncertain);
             let next_cfg = path_cfg || g.cfg_gated;
             // cfg 분기 모듈이 여럿이면 전부 합집합으로 탐색한다(#1135).
+            let eff_g_path = rebased.as_deref().unwrap_or(&g.path);
             let (next_mods, cap_truncated) = resolve_inline_mod_path(
                 scopes,
                 use_index,
                 m,
-                rebased.as_deref().unwrap_or(&g.path),
+                eff_g_path,
             );
             if next_mods.is_empty() {
                 found_unresolvable_glob = true;
                 if cap_truncated {
                     found_truncated = true;
                 }
-                // 글로브 대상 모듈 자체가 루트 매크로로 생성됐을 가능성.
-                if g.path.first().is_some_and(|p0| p0 == "crate")
+                // 글로브 대상 모듈 자체가 상위 인라인 모듈(루트·self 재결박 포함) 매크로로 생성됐을 가능성.
+                for k in (1..eff_g_path.len()).rev() {
+                    let (anc_mods, _) = resolve_inline_mod_path(scopes, use_index, m, &eff_g_path[..k]);
+                    if !anc_mods.is_empty() {
+                        if anc_mods.iter().any(|(anc_mod, _)| {
+                            macro_scope_may_bind(use_index, *anc_mod, item_name)
+                                || macro_scope_may_bind(use_index, *anc_mod, &eff_g_path[k])
+                        }) {
+                            found_macro_may_bind = true;
+                        }
+                        break;
+                    }
+                }
+                if eff_g_path.first().is_some_and(|p0| p0 == "crate")
                     && macro_scope_may_bind(use_index, usize::MAX, item_name)
                 {
                     found_macro_may_bind = true;
@@ -6380,11 +6388,12 @@ fn collect_active_use_targets<'a>(
                 continue;
             }
             // cfg 분기 모듈이 여럿이면 전부 탐색해 합집합으로 모은다.
+            let eff_g_path = rebased.as_deref().unwrap_or(&g.path);
             let (target_mods, g_truncated) = resolve_inline_mod_path(
                 scopes,
                 use_index,
                 g.scope,
-                rebased.as_deref().unwrap_or(&g.path),
+                eff_g_path,
             );
             if g_truncated {
                 glob_truncated = true;
@@ -6395,8 +6404,21 @@ fn collect_active_use_targets<'a>(
                     glob_unresolvable = true;
                 }
                 // 글로브 대상 모듈 자체가 매크로로 생성됐을 가능성.
+                for k in (1..eff_g_path.len()).rev() {
+                    let (anc_mods, _) =
+                        resolve_inline_mod_path(scopes, use_index, g.scope, &eff_g_path[..k]);
+                    if !anc_mods.is_empty() {
+                        if anc_mods.iter().any(|(anc_mod, _)| {
+                            macro_scope_may_bind(use_index, *anc_mod, ident)
+                                || macro_scope_may_bind(use_index, *anc_mod, &eff_g_path[k])
+                        }) {
+                            macro_may_bind = true;
+                        }
+                        break;
+                    }
+                }
                 if macro_scope_may_bind(use_index, scope_mod(scopes, cur_scope), ident)
-                    || (g.path.first().is_some_and(|p0| p0 == "crate")
+                    || (eff_g_path.first().is_some_and(|p0| p0 == "crate")
                         && macro_scope_may_bind(use_index, usize::MAX, ident))
                 {
                     macro_may_bind = true;
@@ -10373,7 +10395,10 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
             continue;
         }
         if use_index.scoped_globs.iter().any(|g| {
-            !g.leading_colon && g.path.last().map(String::as_str) == Some(d.name.as_str())
+            (!g.leading_colon
+                || rebase_extern_self_path(&enclosing_block, &use_index, g.scope, true, &g.path)
+                    .is_some())
+                && g.path.last().map(String::as_str) == Some(d.name.as_str())
         }) {
             for v in &d.variants {
                 imported_enum_variants
@@ -10439,7 +10464,7 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
             || use_index
                 .extern_crate_self_rebindings
                 .iter()
-                .any(|(_, _, name)| name == s)
+                .any(|(_, _, name, _)| name == s)
     };
     let is_local_qual_ident = |s: &str| -> bool {
         if is_local_root(s) {
@@ -10789,7 +10814,7 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                     match extract_qualified_path_prefix(&toks, idx) {
                         None => candidate_names.push(ident),
                         Some((true, segs))
-                            if !use_index.extern_crate_bindings.contains(&segs[0]) =>
+                            if !use_index.extern_crate_self_bindings.contains_key(&segs[0]) =>
                         {
                             qualifier_is_local = false;
                         }
@@ -11108,6 +11133,14 @@ pub fn extract_fn_normalized_with_parent_and_siblings(
                                     )
                                     .0
                                     .is_empty()
+                                        || !resolve_inline_mod_path(
+                                            &enclosing_block,
+                                            &use_index,
+                                            ut.scope,
+                                            &eff_ut[..1],
+                                        )
+                                        .0
+                                        .is_empty()
                                         || matches!(
                                             eff_ut[0].as_str(),
                                             "Self" | "self" | "super" | "crate"
