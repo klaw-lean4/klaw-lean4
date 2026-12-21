@@ -32,17 +32,21 @@ gov_code() {
         else if (c == "#" && (i == 1 || substr(line, i - 1, 1) ~ /[ \t]/)) break
         else out = out c
       }
+      sub(/[ \t\r]+$/, "", out)
       print out
     }
   ' "$1"
 }
 
-# Print the body of one top-level YAML mapping key (e.g. push, pull_request)
-# from comment-stripped YAML on stdin, stopping at the next top-level key.
+# Print the body of one 2-space trigger mapping key under `on:` (e.g. push,
+# pull_request) from comment-stripped YAML on stdin, stopping at the next
+# sibling `on:` trigger key or top-level YAML key.
 gov_block() {
   awk -v key="$1" '
-    $0 ~ ("^  " key ":$") { inblock = 1; next }
-    inblock && /^[^ ]/ { exit }
+    $0 == "on:" { in_on = 1; next }
+    in_on && /^[^ ]/ { in_on = 0 }
+    inblock && /^([^ ]| [^ ]|  [^ ])/ { exit }
+    in_on && $0 == ("  " key ":") { inblock = 1; next }
     inblock { print }
   '
 }
@@ -122,6 +126,91 @@ if spoof_out=$(
   fail 'INV-10 negative: YAML comment satisfied the pull_request dev/** assertion'
 fi
 printf '%s\n' "$spoof_out" | grep -Fq 'does not attach to dev/** stack PR bases' || fail "INV-10 negative failed for the wrong reason: $spoof_out"
+
+# INV-10 negative controls for `on:` sibling block isolation (NB-1): a sibling
+# 2-space trigger (`merge_group`, `workflow_dispatch`) must never bleed into
+# `pull_request` or `push` block assertions.
+bleed_pr="$tmp/governance-bleed-pr.yml"
+awk '
+  $0 == "    branches: [develop, main, \"dev/**\"]" && !done {
+    print "    branches: [develop, main]"
+    done = 1
+    next
+  }
+  $0 == "permissions:" {
+    print "  merge_group:"
+    print "    branches: [develop, main, \"dev/**\"]"
+  }
+  { print }
+' "$gov" > "$bleed_pr"
+if bleed_pr_out=$(check_workflows "$ci" "$bleed_pr" 2>&1); then
+  fail 'INV-10 negative: sibling merge_group block bled into pull_request dev/** assertion'
+fi
+printf '%s\n' "$bleed_pr_out" | grep -Fq 'does not attach to dev/** stack PR bases' || fail "INV-10 bleed_pr failed for the wrong reason: $bleed_pr_out"
+
+bleed_push="$tmp/governance-bleed-push.yml"
+awk '
+  $0 == "    branches: [develop, main]" && !done {
+    print "    branches: [develop, main, \"dev/**\"]"
+    print "  workflow_dispatch:"
+    print "    branches: [develop, main]"
+    done = 1
+    next
+  }
+  { print }
+' "$gov" > "$bleed_push"
+if bleed_push_out=$(check_workflows "$ci" "$bleed_push" 2>&1); then
+  fail 'INV-10 negative: sibling workflow_dispatch block masked widened push branches'
+fi
+printf '%s\n' "$bleed_push_out" | grep -Fq 'governance push trigger widened beyond develop/main' || fail "INV-10 bleed_push failed for the wrong reason: $bleed_push_out"
+
+# INV-10 non-vacuous negative controls for `gov_code` comment stripping (NB-3):
+# substring (`-Fq`) assertions inside `pull_request` (`types:`) and job steps
+# (`if:`) must reject commented-out/inline-commented duplicates so removing
+# `gov_code` deterministically fails this test suite.
+spoof_types="$tmp/governance-inblock-types-spoof.yml"
+awk '
+  /types: \[opened, synchronize, reopened, edited, labeled, unlabeled\]/ && !done {
+    print "    types: [opened, synchronize] # types: [opened, synchronize, reopened, edited, labeled, unlabeled]"
+    done = 1
+    next
+  }
+  { print }
+' "$gov" > "$spoof_types"
+if spoof_types_out=$(check_workflows "$ci" "$spoof_types" 2>&1); then
+  fail 'INV-10 negative: in-block YAML comment satisfied pull_request types assertion'
+fi
+printf '%s\n' "$spoof_types_out" | grep -Fq 'does not cover PR open/sync/reopen/edit/label events' || fail "INV-10 spoof_types failed for the wrong reason: $spoof_types_out"
+
+spoof_if="$tmp/governance-step-if-spoof.yml"
+awk '
+  /if: github\.event_name == \047pull_request\047/ && !done {
+    sub(/if:/, "# if:")
+    print
+    done = 1
+    next
+  }
+  { print }
+' "$gov" > "$spoof_if"
+if spoof_if_out=$(check_workflows "$ci" "$spoof_if" 2>&1); then
+  fail 'INV-10 negative: commented-out step if: satisfied PR contract step guard'
+fi
+printf '%s\n' "$spoof_if_out" | grep -Fq 'PR contract step must not run on push' || fail "INV-10 spoof_if failed for the wrong reason: $spoof_if_out"
+
+# INV-10 positive control for inline YAML comments (NB-2): valid trailing
+# comments after whitespace on mapping keys, branch arrays, and step guards
+# must not leave trailing spaces that trip `$` or `-Fxq` assertions.
+inline_ok="$tmp/governance-inline-comments.yml"
+awk '
+  $0 == "on:" { print $0 " # workflow triggers"; next }
+  $0 == "  push:" { print $0 "   # protected branches"; next }
+  $0 == "  pull_request:" { print $0 "\t# stack and base PRs"; next }
+  $0 == "    branches: [develop, main, \"dev/**\"]" { print $0 "  # stack PR bases"; next }
+  $0 == "    branches: [develop, main]" { print $0 " # push branches"; next }
+  /if: github\.event_name == \047pull_request\047/ { print $0 " # PR-only gate"; next }
+  { print }
+' "$gov" > "$inline_ok"
+check_workflows "$ci" "$inline_ok"
 
 # The reviewed source comment was already clean at the merged head; prevent replacement characters.
 if LC_ALL=C grep -n $'\xef\xbf\xbd' "$root/crates/klaw-tools/src/pr_check.rs"; then
