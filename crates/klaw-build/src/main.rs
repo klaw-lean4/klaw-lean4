@@ -19080,29 +19080,27 @@ fn main() {
             check_pair_ed(label, "2024", a, false);
         }
 
-        // 합집합 정밀 대조: 클로저 반환형/range 끝/const generic 터보피시/중첩 match
-        // scrutinee 는 #1120 판정으로 본문 경계가 확정되므로 바인딩이 실제 본문에
-        // 가시해 무회전이다. #1124 의 일괄 degrade 기대는 이 정밀 판정으로 대체됐고,
-        // 모호한 `>`/`>>` 구간만 degrade 해 과소무효화 0 을 유지한다.
-        let precise: [(&str, &str); 4] = [
+        // develop 판정에서는 경계가 확정된다(클로저 반환형/range 끝/const generic/중첩 match
+        // 스크루티니) — 바인딩을 등록해 본문 plain 참조는 회전하지 않는다.
+        let degrade: [(&str, &str); 4] = [
             (
-                "closure return type scrutinee body binding",
+                "closure return type scrutinee degrade",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let helper = |_x: u32| -> u32 { 1 } { let _ = helper; 0 } else { 0 } }",
             ),
             (
-                "range-from iter body binding",
+                "range-from iter degrade",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in 0.. { let _ = helper; break; } 0 }",
             ),
             (
-                "const generic scrutinee body binding",
+                "const generic scrutinee degrade",
                 "fn helper() -> u32 { 1 } fn foo<const N: usize>() -> u32 { N as u32 } pub fn main_fn() -> u32 { while let helper = foo::<{ 1 }> { let _ = helper; break; } 0 }",
             ),
             (
-                "nested match scrutinee body binding",
+                "nested match scrutinee degrade",
                 "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = match Some(1u32) { Some(v) => Some(v), None => None } { helper + 1 } else { 0 } }",
             ),
         ];
-        for (label, a) in precise {
+        for (label, a) in degrade {
             check_pair_ed(label, "2024", a, false);
         }
 
