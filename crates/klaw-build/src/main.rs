@@ -19029,15 +19029,18 @@ fn main() {
                 "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
                 "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(helper) = x { helper } else { let f = helper; f() } }",
             ),
-            // `for` 패턴 바인딩은 iter 식에 비가시.
+            // `for` 패턴 바인딩은 iter 식에 비가시. 본문에 plain `helper` 참조를 두면
+            // 가시 구간이 iter 블록으로 잘못 기록돼도 본문 참조가 비섀도가 되어 통과하는
+            // 공허 통과(INV-03/INV-10)가 생기므로 본문은 `let _ = 1u32;` 로 둔다(BLK-1).
             (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
             ),
-            // `while let` 패턴 바인딩은 조건식(scrutinee)에 비가시.
+            // `while let` 패턴 바인딩은 조건식(scrutinee)에 비가시. 같은 이유로 본문은
+            // plain `helper` 참조 없는 `let _ = 1u32;`(BLK-1).
             (
-                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
-                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = helper; } 0 }",
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
             ),
             // match 갈래 패턴 바인딩은 갈래 밖에 비가시.
             (
@@ -19081,6 +19084,102 @@ fn main() {
                 buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
                 buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
                 "unrelated fn change must not rotate main_fn extract: {a}"
+            );
+        }
+
+        // #1060 B-2 BLK-1 회귀 양성(3종): 스크루티니/iter/조건 식 자체가 블록이어도 그 블록은
+        // 본문이 아니다. 패턴 바인딩은 실제 본문에만 가시이므로, 본문에 plain `helper` 참조가
+        // 없어도 스크루티니/iter/조건 식 안의 `helper` 참조가 같은 파일 `fn helper` 를 끌어와
+        // 추출이 회전해야 한다. 세 입력 모두 `rustc --edition 2021 --crate-type=lib` 로
+        // 유효 Rust 임을 확인했다.
+        let blk1_pos_pairs: [(&str, &str); 3] = [
+            // (1) `if let` 스크루티니 블록.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { let _ = 1u32; 0 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let f = helper; Some(f()) } { let _ = 1u32; 0 } else { 0 } }",
+            ),
+            // (2) `for` iter 블록.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { for helper in { let f = helper; 0..f() } { let _ = 1u32; } 0 }",
+            ),
+            // (3) `while let` 조건(scrutinee) 블록.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { while let Some(helper) = { let f = helper; if f() > 0 { Some(1u32) } else { None } } { let _ = 1u32; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1: block in scrutinee/iter must not be taken as body; plain fn ref there must rotate: {a}"
+            );
+        }
+        // BLK-1 음성 대조(3종): 스크루티니/iter 블록을 건너뛴 뒤에도 패턴 바인딩은 실제
+        // 본문에 가시이므로 본문의 `helper` 참조는 같은 이름 fn 변경에 무회전이어야 한다.
+        let blk1_neg_pairs: [(&str, &str); 3] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if let Some(helper) = { let x = 2u32; Some(x) } { helper + 1 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if let Some(helper) = { let x = 2u32; Some(x) } { helper + 1 } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in { 0..3u32 } { s += helper; } s }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let mut s = 0u32; for helper in { 0..3u32 } { s += helper; } s }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { let mut x = Some(1u32); while let Some(helper) = { let y = x; y.and(Some(1u32)) } { x = None; let _ = helper; } 0 }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { let mut x = Some(1u32); while let Some(helper) = { let y = x; y.and(Some(1u32)) } { x = None; let _ = helper; } 0 }",
+            ),
+        ];
+        for (a, b) in blk1_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-1 control: binding must stay visible in the real then/loop body: {a}"
+            );
+        }
+
+        // #1060 B-2 BLK-2 회귀 양성(2종): `if`/`while` 조건 식 안 클로저의 `let` 은 조건
+        // 바인딩이 아니라 then/루프 본문에 비가시다. 본문의 plain `helper` 참조가 같은 파일
+        // `fn helper` 를 끌어와 추출이 회전해야 한다. 두 입력 모두 `rustc --edition 2021
+        // --crate-type=lib` 로 유효 Rust 임을 확인했다.
+        let blk2_pos_pairs: [(&str, &str); 2] = [
+            // (1) `if let` 조건 초기화 식 안 클로저 `let`.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { let f = helper; f() } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { let f = helper; f() } else { 0 } }",
+            ),
+            // (2) `if` 조건식 안 클로저 `let`.
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { let f = helper; f() } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { let f = helper; f() } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk2_pos_pairs {
+            assert_ne!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2: closure `let` inside condition must not leak into the then body: {a}"
+            );
+        }
+        // BLK-2 음성 대조(2종): 조건 안 클로저 `let` 은 자기 클로저 안에서만 가시이고,
+        // 본문이 클로저 밖 값만 쓰면 같은 이름 fn 변경은 추출을 회전시키지 않는다.
+        let blk2_neg_pairs: [(&str, &str); 2] = [
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { v } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn(x: Option<u32>) -> u32 { if let Some(v) = x.map(|y| { let helper = y; helper + 1 }) { v } else { 0 } }",
+            ),
+            (
+                "fn helper() -> u32 { 1 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { 1u32 } else { 0 } }",
+                "fn helper() -> u32 { 2 } pub fn main_fn() -> u32 { if (0..3u32).any(|y| { let helper = y; helper > 0 }) { 1u32 } else { 0 } }",
+            ),
+        ];
+        for (a, b) in blk2_neg_pairs {
+            assert_eq!(
+                buildsig::extract_fn_normalized(a, &["main_fn"]).unwrap(),
+                buildsig::extract_fn_normalized(b, &["main_fn"]).unwrap(),
+                "BLK-2 control: closure-local binding must not pull same-named fn change: {a}"
             );
         }
     }

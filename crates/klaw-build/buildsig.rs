@@ -2191,7 +2191,47 @@ fn find_fn_body_brace(toks: &[RustTok<'_>], from: usize, end: usize) -> Option<u
     None
 }
 
-/// 제어식(`if`/`while`/`for`/`match`) 뒤에서 최상위 여는 `{` 를 찾는다.
+/// `prev` 토큰이 식(피연산자)을 끝내는지 판정한다. 바로 뒤의 `{` 가 블록 식이 아니라
+/// 본문·구조체 블록임을 뜻하는 자리인지 가르는 데 쓴다.
+fn tok_ends_operand(t: &RustTok<'_>) -> bool {
+    match t.kind {
+        RustTokKind::Ident => !matches!(
+            t.text,
+            "if" | "while"
+                | "for"
+                | "match"
+                | "in"
+                | "let"
+                | "mut"
+                | "ref"
+                | "loop"
+                | "unsafe"
+                | "move"
+                | "return"
+                | "break"
+                | "continue"
+                | "async"
+                | "const"
+                | "static"
+                | "else"
+                | "dyn"
+                | "impl"
+                | "yield"
+                | "where"
+        ),
+        RustTokKind::Literal => true,
+        RustTokKind::Lifetime => false,
+        RustTokKind::Punct => matches!(t.text, ")" | "]" | "}" | "?" | ">"),
+    }
+}
+
+/// 제어식(`if`/`while`/`for`/`match`) 뒤에서 본문(또는 match 갈래) 여는 `{` 를 찾는다.
+///
+/// #1060 B-2 BLK-1: 스크루티니/iter/조건 식 자체의 블록 식 `{ ... }` 는 본문이 아니다.
+/// - 식 위치(피연산자가 와야 할 자리)의 `{` 는 대응 `}` 까지 건너뛴다.
+/// - `if let`/`while let` 의 패턴(구조체 패턴 중괄호 포함)은 최상위 `=` 까지 건너뛴 뒤 식을 스캔한다.
+/// - 최상위 중첩 제어식(`if`/`while`/`for`/`match`/`loop`)은 본문 경계를 확정할 수 없으므로
+///   `None`(호출부는 바인딩을 등록하지 않아 과잉무효화 방향으로 degrade).
 fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> Option<usize> {
     let mut paren = 0i32;
     let mut bracket = 0i32;
@@ -2200,15 +2240,88 @@ fn find_control_block_open(toks: &[RustTok<'_>], from: usize, limit: usize) -> O
         let t = &toks[k];
         if t.is_punct("(") {
             paren += 1;
-        } else if t.is_punct(")") {
+            k += 1;
+            continue;
+        }
+        if t.is_punct(")") {
             paren = (paren - 1).max(0);
-        } else if t.is_punct("[") {
+            k += 1;
+            continue;
+        }
+        if t.is_punct("[") {
             bracket += 1;
-        } else if t.is_punct("]") {
+            k += 1;
+            continue;
+        }
+        if t.is_punct("]") {
             bracket = (bracket - 1).max(0);
-        } else if paren == 0 && bracket == 0 && t.is_punct("{") {
-            return Some(k);
-        } else if paren == 0 && bracket == 0 && t.is_punct(";") {
+            k += 1;
+            continue;
+        }
+        if paren > 0 || bracket > 0 {
+            k += 1;
+            continue;
+        }
+        if t.is_ident("let") {
+            // 패턴을 최상위 `=` 까지 건너뛴다(구조체 패턴 중괄호·튜플/슬라이스 패턴 포함).
+            let mut d = 0i32;
+            let mut m = k + 1;
+            let mut eq = None;
+            while m < limit {
+                let tm = &toks[m];
+                if tm.is_punct("(") || tm.is_punct("[") || tm.is_punct("{") {
+                    d += 1;
+                } else if tm.is_punct(")") || tm.is_punct("]") || tm.is_punct("}") {
+                    if d == 0 {
+                        break;
+                    }
+                    d -= 1;
+                } else if d == 0 && tm.is_punct("=") {
+                    eq = Some(m);
+                    break;
+                } else if d == 0 && (tm.is_punct(";") || tm.is_punct("{")) {
+                    break;
+                }
+                m += 1;
+            }
+            let Some(e) = eq else { return None };
+            k = e + 1;
+            continue;
+        }
+        if t.is_ident("if")
+            || t.is_ident("while")
+            || t.is_ident("for")
+            || t.is_ident("match")
+            || t.is_ident("loop")
+        {
+            return None;
+        }
+        if t.is_punct("{") {
+            if k > 0 && tok_ends_operand(&toks[k - 1]) {
+                return Some(k);
+            }
+            // 식 위치의 블록 식(`if { ... }`, `x && { ... }`, `for x in { ... }`, `m! { ... }`,
+            // `unsafe { ... }` 등)은 대응 `}` 까지 건너뛴다.
+            let mut d = 0i32;
+            let mut m = k;
+            let mut close = None;
+            while m < limit {
+                if toks[m].is_punct("{") {
+                    d += 1;
+                } else if toks[m].is_punct("}") {
+                    d -= 1;
+                    if d == 0 {
+                        close = Some(m);
+                        break;
+                    }
+                }
+                m += 1;
+            }
+            let Some(c) = close else { return None };
+            k = c + 1;
+            continue;
+        }
+        if t.is_punct(";") {
             return None;
         }
         k += 1;
@@ -2674,9 +2787,50 @@ fn collect_fn_local_bindings(
         if t.is_ident("if") || t.is_ident("while") {
             if let Some(then_open) = find_control_block_open(toks, i + 1, body_close) {
                 if let Some(then_close) = close_brace(then_open) {
+                    // #1060 B-2 BLK-2: 조건 `let` 스캔은 괄호·대괄호·중괄호 깊이 0 의 `let` 만
+                    // 조건 바인딩으로 본다. 조건 식 안 클로저/블록의 `let` 은 then/루프 본문에
+                    // 비가시이므로 여기서 후보로 삼으면 안 된다.
                     let mut j = i + 1;
+                    let mut c_paren = 0i32;
+                    let mut c_bracket = 0i32;
+                    let mut c_brace = 0i32;
                     while j < then_open {
-                        if toks[j].is_ident("let") {
+                        let tj = &toks[j];
+                        if tj.is_punct("(") {
+                            c_paren += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct(")") {
+                            c_paren = (c_paren - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("[") {
+                            c_bracket += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("]") {
+                            c_bracket = (c_bracket - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("{") {
+                            c_brace += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_punct("}") {
+                            c_brace = (c_brace - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if c_paren > 0 || c_bracket > 0 || c_brace > 0 {
+                            j += 1;
+                            continue;
+                        }
+                        if tj.is_ident("let") {
                             let pat_s = j + 1;
                             let mut m = pat_s;
                             let mut d = 0i32;
